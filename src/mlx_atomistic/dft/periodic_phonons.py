@@ -306,6 +306,7 @@ def evaluate_periodic_phonon_sample(
 
     forces: dict[int, np.ndarray] = {}
     fingerprints: dict[int, str] = {}
+    minus_result = None
     for direction_sign in (-1, 1):
         displaced = periodic_phonon_displaced_system(
             system,
@@ -321,20 +322,41 @@ def evaluate_periodic_phonon_sample(
             config=scf_config,
             xc_functional=xc_functional,
         )
+        scf_kwargs: dict[str, object] = {
+            "cutoff_hartree": cutoff_hartree,
+            "kpoint_mesh": kpoint_mesh,
+            "n_bands": n_bands,
+            "config": scf_config,
+            "xc_functional": xc_functional,
+            "observer": observer,
+        }
+        if direction_sign == 1 and minus_result is not None:
+            density_seed = getattr(minus_result, "density", None)
+            has_spin = bool(getattr(minus_result, "spin_channels", ()))
+            if density_seed is not None:
+                scf_kwargs["initial_density"] = density_seed
+            if not has_spin:
+                try:
+                    coeff_seed = getattr(
+                        minus_result,
+                        "continuation_coefficients",
+                        None,
+                    )
+                except ValueError:
+                    coeff_seed = None
+                if coeff_seed is not None:
+                    scf_kwargs["initial_coefficients"] = coeff_seed
         result = run_periodic_scf(
             displaced,
-            cutoff_hartree=cutoff_hartree,
-            kpoint_mesh=kpoint_mesh,
-            n_bands=n_bands,
-            config=scf_config,
-            xc_functional=xc_functional,
-            observer=observer,
+            **scf_kwargs,
         )
         if not result.converged:
             raise ValueError(
                 "periodic phonon displacement SCF did not converge: "
                 f"dof={representative_dof} sign={direction_sign}"
             )
+        if direction_sign == -1:
+            minus_result = result
         force = periodic_scf_forces(displaced, result)
         forces[direction_sign] = np.asarray(force.forces, dtype=np.float64)
         fingerprints[direction_sign] = sha256_bytes(

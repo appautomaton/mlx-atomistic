@@ -21,7 +21,9 @@ from mlx_atomistic.dft._periodic_pseudopotential import (
 )
 from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft.periodic_gth import (
+    _LOCAL_FORCE_ION_CHUNK_SIZE,
     PeriodicGTHNonlocalOperator,
+    _nonlocal_forces_from_flattened_projectors,
     _ProjectorCache,
     _real_spherical_harmonics,
 )
@@ -660,6 +662,64 @@ def _upf_projector_context_identity(
     return digest.hexdigest()
 
 
+def _upf_local_reciprocal_coefficients_cached(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    species_local_cache: dict[str, np.ndarray] | None = None,
+) -> mx.array:
+    centers = _periodic_positions(positions)
+    per_ion = _periodic_pseudopotentials(
+        pseudopotential,
+        int(centers.shape[0]),
+        expected_format=PseudopotentialFormat.UPF,
+    )
+    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    grouped: dict[str, tuple[PseudopotentialData, list[np.ndarray]]] = {}
+    for pseudo, center in zip(per_ion, centers, strict=True):
+        fingerprint = _pseudopotential_fingerprint(pseudo)
+        if fingerprint not in grouped:
+            grouped[fingerprint] = (pseudo, [])
+        grouped[fingerprint][1].append(center)
+    values = np.zeros(basis.grid.shape, dtype=np.complex128)
+    for fingerprint, (pseudo, species_centers) in grouped.items():
+        single = (
+            None
+            if species_local_cache is None
+            else species_local_cache.get(fingerprint)
+        )
+        if single is None:
+            single = _single_upf_local_coefficients(
+                pseudo,
+                basis,
+                vectors,
+            )
+            if species_local_cache is not None:
+                species_local_cache[fingerprint] = single
+        values += single * _periodic_structure_factor(
+            vectors,
+            np.asarray(species_centers, dtype=np.float64),
+        )
+    return mx.array(values.astype(np.complex64))
+
+
+def _upf_local_potential_grid_cached(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    species_local_cache: dict[str, np.ndarray] | None = None,
+) -> mx.array:
+    coefficients = _upf_local_reciprocal_coefficients_cached(
+        pseudopotential,
+        basis,
+        positions,
+        species_local_cache=species_local_cache,
+    )
+    return mx.real(mx.fft.ifftn(coefficients) * basis.grid.size)
+
+
 def upf_local_reciprocal_coefficients(
     pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
     basis: PlaneWaveBasis,
@@ -681,31 +741,11 @@ def upf_local_reciprocal_coefficients(
         Complex local-potential coefficients with shape ``basis.grid.shape``.
     """
 
-    centers = _periodic_positions(positions)
-    per_ion = _periodic_pseudopotentials(
+    return _upf_local_reciprocal_coefficients_cached(
         pseudopotential,
-        int(centers.shape[0]),
-        expected_format=PseudopotentialFormat.UPF,
+        basis,
+        positions,
     )
-    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    grouped: dict[str, tuple[PseudopotentialData, list[np.ndarray]]] = {}
-    for pseudo, center in zip(per_ion, centers, strict=True):
-        fingerprint = _pseudopotential_fingerprint(pseudo)
-        if fingerprint not in grouped:
-            grouped[fingerprint] = (pseudo, [])
-        grouped[fingerprint][1].append(center)
-    values = np.zeros(basis.grid.shape, dtype=np.complex128)
-    for pseudo, species_centers in grouped.values():
-        single = _single_upf_local_coefficients(
-            pseudo,
-            basis,
-            vectors,
-        )
-        values += single * _periodic_structure_factor(
-            vectors,
-            np.asarray(species_centers, dtype=np.float64),
-        )
-    return mx.array(values.astype(np.complex64))
 
 
 def upf_local_potential_grid(
@@ -751,9 +791,10 @@ def periodic_upf_local_forces(
     """
 
     centers = _periodic_positions(positions)
+    ion_count = int(centers.shape[0])
     per_ion = _periodic_pseudopotentials(
         pseudopotential,
-        int(centers.shape[0]),
+        ion_count,
         expected_format=PseudopotentialFormat.UPF,
     )
     density_array = mx.real(mx.array(density)).astype(mx.float32)
@@ -765,43 +806,42 @@ def periodic_upf_local_forces(
         raise ValueError("density must contain only finite values")
     density_reciprocal = mx.conjugate(mx.fft.fftn(density_array))
     vectors_np = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    vectors_flat_np = vectors_np.reshape(-1, 3)
     vectors = mx.array(vectors_np.astype(np.float32))
     imaginary = mx.array(1j, dtype=mx.complex64)
-    single_by_species: dict[str, np.ndarray] = {}
-    forces = []
-    for pseudo, center in zip(per_ion, centers, strict=True):
+    density_vec = density_reciprocal[..., None] * imaginary * vectors * basis.grid.dv
+
+    grouped: dict[str, tuple[PseudopotentialData, list[int]]] = {}
+    for ion_index, pseudo in enumerate(per_ion):
         fingerprint = _pseudopotential_fingerprint(pseudo)
-        single = single_by_species.get(fingerprint)
-        if single is None:
-            single = _single_upf_local_coefficients(
-                pseudo,
-                basis,
-                vectors_np,
-            )
-            single_by_species[fingerprint] = single
-        phase = np.exp(
-            -1j
-            * np.einsum(
-                "...d,d->...",
-                vectors_np,
-                center,
-                optimize=True,
-            )
+        if fingerprint not in grouped:
+            grouped[fingerprint] = (pseudo, [])
+        grouped[fingerprint][1].append(ion_index)
+
+    forces_by_ion: list[mx.array | None] = [None] * ion_count
+    for pseudo, ion_indices in grouped.values():
+        single = _single_upf_local_coefficients(
+            pseudo,
+            basis,
+            vectors_np,
         )
-        coefficients = mx.array((single * phase).astype(np.complex64))
-        forces.append(
-            mx.real(
-                mx.sum(
-                    density_reciprocal[..., None]
-                    * imaginary
-                    * vectors
-                    * coefficients[..., None],
-                    axis=(0, 1, 2),
-                )
-                * basis.grid.dv
-            )
+        species_kernel = mx.reshape(
+            density_vec * mx.array(single.astype(np.float32))[..., None],
+            (-1, 3),
         )
-    result = mx.stack(forces, axis=0).astype(mx.float32)
+        for start in range(0, len(ion_indices), _LOCAL_FORCE_ION_CHUNK_SIZE):
+            chunk_indices = ion_indices[start : start + _LOCAL_FORCE_ION_CHUNK_SIZE]
+            chunk_centers = centers[chunk_indices]
+            dot_products = chunk_centers @ vectors_flat_np.T
+            phases = mx.array(np.exp(-1j * dot_products).astype(np.complex64))
+            chunk_forces = mx.real(mx.matmul(phases, species_kernel))
+            for local_index, ion_index in enumerate(chunk_indices):
+                forces_by_ion[ion_index] = chunk_forces[local_index]
+
+    result = mx.stack(
+        [force for force in forces_by_ion if force is not None],
+        axis=0,
+    ).astype(mx.float32)
     mx.eval(result)
     return result
 
@@ -826,6 +866,8 @@ class PeriodicUPFNonlocalOperator:
         ...,
     ]
     _coupling_by_ion: tuple[mx.array, ...]
+    _per_ion_projector_counts: tuple[int, ...]
+    _species_base_projectors: dict[str, mx.array] | None
 
     def __init__(
         self,
@@ -836,6 +878,35 @@ class PeriodicUPFNonlocalOperator:
         cache: _ProjectorCache | None = None,
         cache_budget_bytes: int = _ProjectorCache.DEFAULT_BUDGET_BYTES,
     ):
+        self._initialize_operator(
+            pseudopotential,
+            basis,
+            positions,
+            cache=cache,
+            cache_budget_bytes=cache_budget_bytes,
+            species_radial_cache=None,
+            species_base_projectors=None,
+        )
+
+    def _initialize_operator(
+        self,
+        pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+        basis: PlaneWaveBasis,
+        positions: Sequence[Sequence[float]],
+        *,
+        cache: _ProjectorCache | None,
+        cache_budget_bytes: int,
+        species_radial_cache: dict[
+            str,
+            tuple[
+                tuple[mx.array, ...],
+                tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
+                mx.array,
+            ],
+        ]
+        | None,
+        species_base_projectors: dict[str, mx.array] | None,
+    ) -> None:
         centers = _periodic_positions(positions)
         per_ion = _periodic_pseudopotentials(
             pseudopotential,
@@ -859,53 +930,69 @@ class PeriodicUPFNonlocalOperator:
             centers,
         )
         projector_cache.bind(context_identity)
-        vectors = np.asarray(
-            basis._layout._active_shifted_vectors,
-            dtype=np.float64,
-        )
-        q = np.sqrt(np.sum(vectors * vectors, axis=-1))
-        q_max = float(np.max(q)) if q.size else 0.0
+        q: np.ndarray | None = None
+        q_max = 0.0
         radial_by_species: dict[str, tuple[mx.array, ...]] = {}
         blocks_by_species: dict[
             str,
             tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
         ] = {}
         coupling_by_species: dict[str, mx.array] = {}
+        to_eval: list[mx.array] = [flattened_coupling]
         radial_by_ion = []
         angular_blocks_by_ion = []
         coupling_by_ion = []
         for pseudo in per_ion:
             fingerprint = _pseudopotential_fingerprint(pseudo)
-            radials = radial_by_species.get(fingerprint)
-            if radials is None:
-                table = _get_upf_radial_spline_table(
-                    pseudo,
-                    q_max,
-                    need_nonlocal=True,
-                )
-                evaluated = table.evaluate_projectors_np(q, volume=basis.volume)
-                radials = tuple(
-                    mx.array(values.astype(np.float32))
-                    for values in evaluated
-                )
+            cached_species = (
+                None
+                if species_radial_cache is None
+                else species_radial_cache.get(fingerprint)
+            )
+            if cached_species is not None:
+                radials, blocks, coupling = cached_species
                 radial_by_species[fingerprint] = radials
-            blocks = blocks_by_species.get(fingerprint)
-            coupling = coupling_by_species.get(fingerprint)
-            if blocks is None or coupling is None:
-                blocks = _upf_angular_blocks(pseudo)
-                coupling, _projector_count, _group_count = (
-                    _flattened_upf_coupling((pseudo,))
-                )
                 blocks_by_species[fingerprint] = blocks
                 coupling_by_species[fingerprint] = coupling
+            else:
+                radials = radial_by_species.get(fingerprint)
+                if radials is None:
+                    if q is None:
+                        vectors = np.asarray(
+                            basis._layout._active_shifted_vectors,
+                            dtype=np.float64,
+                        )
+                        q = np.sqrt(np.sum(vectors * vectors, axis=-1))
+                        q_max = float(np.max(q)) if q.size else 0.0
+                    table = _get_upf_radial_spline_table(
+                        pseudo,
+                        q_max,
+                        need_nonlocal=True,
+                    )
+                    evaluated = table.evaluate_projectors_np(q, volume=basis.volume)
+                    radials = tuple(
+                        mx.array(values.astype(np.float32))
+                        for values in evaluated
+                    )
+                    radial_by_species[fingerprint] = radials
+                    to_eval.extend(radials)
+                blocks = blocks_by_species.get(fingerprint)
+                coupling = coupling_by_species.get(fingerprint)
+                if blocks is None or coupling is None:
+                    blocks = _upf_angular_blocks(pseudo)
+                    coupling, _projector_count, _group_count = (
+                        _flattened_upf_coupling((pseudo,))
+                    )
+                    blocks_by_species[fingerprint] = blocks
+                    coupling_by_species[fingerprint] = coupling
+                    to_eval.append(coupling)
+                if species_radial_cache is not None:
+                    species_radial_cache[fingerprint] = (radials, blocks, coupling)
             radial_by_ion.append(radials)
             angular_blocks_by_ion.append(blocks)
             coupling_by_ion.append(coupling)
-        mx.eval(
-            flattened_coupling,
-            *(radial for radials in radial_by_species.values() for radial in radials),
-            *coupling_by_species.values(),
-        )
+        mx.eval(*to_eval)
+        per_ion_counts = tuple(int(coupling.shape[0]) for coupling in coupling_by_ion)
         object.__setattr__(self, "pseudopotentials", per_ion)
         object.__setattr__(self, "basis", basis)
         object.__setattr__(self, "positions", centers)
@@ -930,6 +1017,82 @@ class PeriodicUPFNonlocalOperator:
         object.__setattr__(self, "_radial_projectors_by_ion", tuple(radial_by_ion))
         object.__setattr__(self, "_angular_blocks_by_ion", tuple(angular_blocks_by_ion))
         object.__setattr__(self, "_coupling_by_ion", tuple(coupling_by_ion))
+        object.__setattr__(self, "_per_ion_projector_counts", per_ion_counts)
+        object.__setattr__(self, "_species_base_projectors", species_base_projectors)
+
+    @classmethod
+    def _from_fixed_cell_cache(
+        cls,
+        pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+        basis: PlaneWaveBasis,
+        positions: Sequence[Sequence[float]],
+        *,
+        cache: _ProjectorCache,
+        species_radial_cache: dict[
+            str,
+            tuple[
+                tuple[mx.array, ...],
+                tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
+                mx.array,
+            ],
+        ],
+        species_base_projectors: dict[str, mx.array],
+    ) -> PeriodicUPFNonlocalOperator:
+        operator = object.__new__(cls)
+        operator._initialize_operator(
+            pseudopotential,
+            basis,
+            positions,
+            cache=cache,
+            cache_budget_bytes=cache.byte_budget,
+            species_radial_cache=species_radial_cache,
+            species_base_projectors=species_base_projectors,
+        )
+        return operator
+
+    def _rebind_cache(
+        self,
+        cache: _ProjectorCache,
+    ) -> PeriodicUPFNonlocalOperator:
+        """Bind this operator to a replacement live projector cache."""
+
+        rebound = object.__new__(type(self))
+        object.__setattr__(rebound, "pseudopotentials", self.pseudopotentials)
+        object.__setattr__(rebound, "basis", self.basis)
+        object.__setattr__(rebound, "positions", self.positions)
+        object.__setattr__(rebound, "_cache", cache)
+        object.__setattr__(rebound, "_context_identity", self._context_identity)
+        object.__setattr__(rebound, "_owns_cache", False)
+        object.__setattr__(rebound, "_flattened_coupling", self._flattened_coupling)
+        object.__setattr__(rebound, "_projector_count", self._projector_count)
+        object.__setattr__(
+            rebound,
+            "_projector_group_count",
+            self._projector_group_count,
+        )
+        object.__setattr__(rebound, "_harmonic_width", self._harmonic_width)
+        object.__setattr__(
+            rebound,
+            "_radial_projectors_by_ion",
+            self._radial_projectors_by_ion,
+        )
+        object.__setattr__(
+            rebound,
+            "_angular_blocks_by_ion",
+            self._angular_blocks_by_ion,
+        )
+        object.__setattr__(rebound, "_coupling_by_ion", self._coupling_by_ion)
+        object.__setattr__(
+            rebound,
+            "_per_ion_projector_counts",
+            self._per_ion_projector_counts,
+        )
+        object.__setattr__(
+            rebound,
+            "_species_base_projectors",
+            self._species_base_projectors,
+        )
+        return rebound
 
     def _rebind_identical_basis(
         self,
@@ -969,6 +1132,16 @@ class PeriodicUPFNonlocalOperator:
             self._angular_blocks_by_ion,
         )
         object.__setattr__(rebound, "_coupling_by_ion", self._coupling_by_ion)
+        object.__setattr__(
+            rebound,
+            "_per_ion_projector_counts",
+            self._per_ion_projector_counts,
+        )
+        object.__setattr__(
+            rebound,
+            "_species_base_projectors",
+            self._species_base_projectors,
+        )
         return rebound
 
     def _flattened_cache_key(self) -> tuple[object, ...]:
@@ -1054,27 +1227,72 @@ class PeriodicUPFNonlocalOperator:
                 )
         return mx.concatenate(rows, axis=0)
 
+    @staticmethod
+    def _species_base_projector_matrix(
+        radials: tuple[mx.array, ...],
+        angular_blocks: tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
+        harmonics: dict[int, tuple[mx.array, ...]],
+    ) -> mx.array:
+        rows = []
+        for l_value, indices, _block in angular_blocks:
+            radial = mx.stack([radials[index] for index in indices], axis=0)
+            angular_phase = (-1j) ** l_value
+            for harmonic in harmonics[l_value]:
+                rows.append(
+                    (radial * harmonic[None, :] * angular_phase).astype(mx.complex64)
+                )
+        return mx.concatenate(rows, axis=0)
+
     def _generate_flattened_projectors(self, vectors: mx.array) -> mx.array:
-        q = mx.sqrt(mx.sum(vectors * vectors, axis=-1))
-        harmonics = {
-            l_value: _real_spherical_harmonics(l_value, vectors, q)
-            for angular_blocks in self._angular_blocks_by_ion
-            for l_value, _indices, _block in angular_blocks
-        }
-        rows = [
-            self._ion_projectors(
-                position,
-                radials,
-                angular_blocks,
-                harmonics,
-                vectors,
-            )
-            for position, radials, angular_blocks in zip(
-                self.positions,
+        base_cache: dict[str, mx.array] = (
+            {}
+            if self._species_base_projectors is None
+            else self._species_base_projectors
+        )
+        missing_species = [
+            (fingerprint, radials, angular_blocks)
+            for pseudo, radials, angular_blocks in zip(
+                self.pseudopotentials,
                 self._radial_projectors_by_ion,
                 self._angular_blocks_by_ion,
                 strict=True,
             )
+            for fingerprint in (_pseudopotential_fingerprint(pseudo),)
+            if fingerprint not in base_cache
+        ]
+        if missing_species:
+            q = mx.sqrt(mx.sum(vectors * vectors, axis=-1))
+            harmonics = {
+                l_value: _real_spherical_harmonics(l_value, vectors, q)
+                for _fingerprint, _radials, angular_blocks in missing_species
+                for l_value, _indices, _block in angular_blocks
+            }
+            seen_missing: set[str] = set()
+            newly_cached: list[mx.array] = []
+            for fingerprint, radials, angular_blocks in missing_species:
+                if fingerprint in seen_missing:
+                    continue
+                seen_missing.add(fingerprint)
+                base_matrix = self._species_base_projector_matrix(
+                    radials,
+                    angular_blocks,
+                    harmonics,
+                )
+                base_cache[fingerprint] = base_matrix
+                newly_cached.append(base_matrix)
+            if self._species_base_projectors is not None and newly_cached:
+                mx.eval(*newly_cached)
+        centers = mx.array(np.asarray(self.positions, dtype=np.float32))
+        phases = mx.exp(
+            mx.array(-1j, dtype=mx.complex64)
+            * mx.sum(vectors[None, :, :] * centers[:, None, :], axis=-1)
+        )
+        rows = [
+            (
+                base_cache[_pseudopotential_fingerprint(pseudo)]
+                * phases[ion_index : ion_index + 1, :]
+            ).astype(mx.complex64)
+            for ion_index, pseudo in enumerate(self.pseudopotentials)
         ]
         beta = mx.concatenate(rows, axis=0)
         if int(beta.shape[0]) != self._projector_count:
@@ -1137,6 +1355,20 @@ class PeriodicUPFNonlocalOperator:
             expectations * mx.array(np.asarray(occupations, dtype=np.float32))
         )
 
+    def _projectors_compact(self) -> mx.array:
+        """Return cached or freshly built flattened projectors for this lane."""
+
+        self._cache.bind(self._context_identity)
+        key = self._flattened_cache_key()
+        beta = self._cache.get(key)
+        if beta is None:
+            vectors = self.basis._layout._active_shifted_vectors
+            beta = self._generate_flattened_projectors(vectors)
+            self._cache.put(key, beta)
+        if int(beta.shape[0]) != self._projector_count:
+            raise RuntimeError("flattened UPF projector count is inconsistent")
+        return beta
+
     def _forces_compact(
         self,
         coefficients: _CompactLaneState,
@@ -1153,47 +1385,15 @@ class PeriodicUPFNonlocalOperator:
         if not np.all(np.isfinite(occupation_values)):
             raise ValueError("occupations must contain only finite values")
         vectors = self.basis._layout._active_shifted_vectors
-        q = mx.sqrt(mx.sum(vectors * vectors, axis=-1))
-        harmonics = {
-            l_value: _real_spherical_harmonics(l_value, vectors, q)
-            for angular_blocks in self._angular_blocks_by_ion
-            for l_value, _indices, _block in angular_blocks
-        }
-        coefficient_matrix = mx.transpose(coefficients.values)
-        occupation_array = mx.array(occupation_values)
-        imaginary = mx.array(1j, dtype=mx.complex64)
-        forces = []
-        for position, radials, angular_blocks, coupling in zip(
-            self.positions,
-            self._radial_projectors_by_ion,
-            self._angular_blocks_by_ion,
-            self._coupling_by_ion,
-            strict=True,
-        ):
-            beta = self._ion_projectors(
-                position,
-                radials,
-                angular_blocks,
-                harmonics,
-                vectors,
-            )
-            overlaps = mx.matmul(mx.conjugate(beta), coefficient_matrix)
-            mixed = mx.matmul(coupling, overlaps)
-            derivative_bras = (
-                imaginary
-                * mx.transpose(vectors)[:, None, :]
-                * mx.conjugate(beta)[None, :, :]
-            )
-            derivative_overlaps = mx.matmul(derivative_bras, coefficient_matrix)
-            derivative_energy = 2.0 * mx.real(
-                mx.sum(
-                    mx.conjugate(derivative_overlaps)
-                    * (mixed * occupation_array[None, :])[None, :, :],
-                    axis=(1, 2),
-                )
-            )
-            forces.append(-derivative_energy)
-        result = mx.stack(forces, axis=0).astype(mx.float32)
+        beta = self._projectors_compact()
+        result = _nonlocal_forces_from_flattened_projectors(
+            beta,
+            self._flattened_coupling,
+            vectors,
+            coefficients,
+            mx.array(occupation_values),
+            self._per_ion_projector_counts,
+        )
         if evaluate:
             mx.eval(result)
         return result

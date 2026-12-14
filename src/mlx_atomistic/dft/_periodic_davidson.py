@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import mlx.core as mx
@@ -43,7 +43,9 @@ from mlx_atomistic.dft._periodic_hamiltonian import PeriodicKohnShamOperator
 from mlx_atomistic.dft._periodic_models import PeriodicDavidsonConfig, PeriodicEigenResult
 from mlx_atomistic.dft._periodic_orthonormalization import (
     _DAVIDSON_RANK_POLICY,
+    _CompactOrthonormalizer,
     _Complex64RankPolicy,
+    _WaveOrthonormalizeItem,
 )
 from mlx_atomistic.dft._runtime_observer import (
     RuntimeObserver,
@@ -157,6 +159,8 @@ class _DavidsonLaneProgress:
     converged: bool = False
     done: bool = False
     failure: Exception | None = None
+    validated_vectors: _CompactLaneState | None = None
+    validated_orthonormality: float | None = None
 
 
 @dataclass(frozen=True)
@@ -170,6 +174,7 @@ class _DavidsonEngineResult:
     compatibility_groups: tuple[tuple[str, ...], ...]
     submission_groups: tuple[tuple[str, ...], ...]
     scheduler_calls: int
+    max_residuals: dict[str, float] = field(default_factory=dict)
 
     def result_for(self, lane_id: str) -> PeriodicEigenResult:
         failure = self.failures.get(lane_id)
@@ -180,6 +185,16 @@ class _DavidsonEngineResult:
         except KeyError as error:
             msg = f"Davidson engine has no result for lane {lane_id!r}"
             raise ValueError(msg) from error
+
+    def max_residual_for(self, lane_id: str) -> float:
+        """Return the sealed maximum orbital residual for one lane."""
+
+        failure = self.failures.get(lane_id)
+        if failure is not None:
+            raise _detached_failure(failure) from None
+        if lane_id in self.max_residuals:
+            return self.max_residuals[lane_id]
+        return float(mx.max(self.result_for(lane_id).residuals))
 
     def orbital_density_for(self, lane_id: str) -> mx.array:
         """Return the captured final-orbital density for one lane."""
@@ -267,6 +282,7 @@ class _DavidsonEngine:
             capture_orbital_density=(
                 request.capture_orbital_density and purpose == "direct_validation"
             ),
+            validated_finite=True,
         )
 
     def _schedule(
@@ -369,18 +385,26 @@ class _DavidsonEngine:
             )
 
     @staticmethod
-    def _prepare_direct_validation(
+    def _seal_direct_validation_lane(
         progress: _DavidsonLaneProgress,
         ritz_pair: _DavidsonRitzPair,
         *,
         terminal: bool,
+        orthonormality: float,
+        stack_finite: bool,
+        overlap_finite: bool,
     ) -> _DavidsonPendingAction:
         request = progress.request
         paired = progress.paired
         if paired is None:
             msg = "Davidson lane has no paired V/HV state"
             raise RuntimeError(msg)
-        orthonormality = request.rank_policy.overlap_error(ritz_pair.vectors.values)
+        if not stack_finite:
+            msg = "Davidson state must be finite"
+            raise ValueError(msg)
+        if not overlap_finite:
+            msg = "Davidson overlap matrix must be finite"
+            raise ValueError(msg)
         if orthonormality > request.rank_policy.guard_tolerance(request.n_bands):
             with observed_phase(
                 request.observer,
@@ -403,10 +427,21 @@ class _DavidsonEngine:
                 {"orthogonalization_vectors": request.n_bands},
             )
             progress.paired = paired
-        request.rank_policy.validate(
-            ritz_pair.vectors.values,
-            required_count=request.n_bands,
-        )
+            orthonormality = request.rank_policy.validate(
+                ritz_pair.vectors.values,
+                required_count=request.n_bands,
+            )
+        elif (
+            len(ritz_pair.vectors.values.shape) != 2
+            or int(ritz_pair.vectors.values.shape[0]) < request.n_bands
+        ):
+            msg = "Davidson state has insufficient rank"
+            raise ValueError(msg)
+        elif orthonormality > request.rank_policy.orthonormality_tolerance(
+            int(ritz_pair.vectors.values.shape[0])
+        ):
+            msg = "Davidson state violates the complex64 rank policy"
+            raise ValueError(msg)
         pending = _DavidsonPendingAction(
             purpose="direct_validation",
             vectors=ritz_pair.vectors,
@@ -416,7 +451,120 @@ class _DavidsonEngine:
         progress.ritz_pair = ritz_pair
         progress.pending_action = pending
         progress.direct_validated = False
+        progress.validated_vectors = ritz_pair.vectors
+        progress.validated_orthonormality = orthonormality
         return pending
+
+    @staticmethod
+    def _prepare_direct_validation(
+        progress: _DavidsonLaneProgress,
+        ritz_pair: _DavidsonRitzPair,
+        *,
+        terminal: bool,
+    ) -> _DavidsonPendingAction:
+        request = progress.request
+        values = ritz_pair.vectors.values
+        stack_finite = mx.all(mx.isfinite(values))
+        err_array, overlap_finite = request.rank_policy.overlap_error_arrays(values)
+        mx.eval(stack_finite, err_array, overlap_finite)
+        return _DavidsonEngine._seal_direct_validation_lane(
+            progress,
+            ritz_pair,
+            terminal=terminal,
+            orthonormality=float(err_array),
+            stack_finite=bool(stack_finite),
+            overlap_finite=bool(overlap_finite),
+        )
+
+    def _prepare_direct_validation_batch(
+        self,
+        lanes: Sequence[tuple[_DavidsonLaneProgress, _DavidsonRitzPair, bool]],
+        failures: dict[str, Exception],
+    ) -> dict[str, _DavidsonPendingAction]:
+        pending_by_lane: dict[str, _DavidsonPendingAction] = {}
+        if not lanes:
+            return pending_by_lane
+        staged: list[
+            tuple[
+                _DavidsonLaneProgress,
+                _DavidsonRitzPair,
+                bool,
+                mx.array,
+                mx.array,
+                mx.array,
+            ]
+        ] = []
+        for progress, ritz_pair, terminal in lanes:
+            try:
+                values = ritz_pair.vectors.values
+                stack_finite = mx.all(mx.isfinite(values))
+                err_array, overlap_finite = (
+                    progress.request.rank_policy.overlap_error_arrays(values)
+                )
+                staged.append(
+                    (
+                        progress,
+                        ritz_pair,
+                        terminal,
+                        stack_finite,
+                        err_array,
+                        overlap_finite,
+                    )
+                )
+            except Exception as error:
+                self._fail_lane(progress, failures, error)
+        if not staged:
+            return pending_by_lane
+        try:
+            mx.eval(
+                *(
+                    array
+                    for (
+                        _progress,
+                        _ritz_pair,
+                        _terminal,
+                        stack_finite,
+                        err_array,
+                        overlap_finite,
+                    ) in staged
+                    for array in (stack_finite, err_array, overlap_finite)
+                )
+            )
+        except Exception:
+            for progress, ritz_pair, terminal, *_ in staged:
+                try:
+                    pending_by_lane[progress.request.lane_id] = (
+                        self._prepare_direct_validation(
+                            progress,
+                            ritz_pair,
+                            terminal=terminal,
+                        )
+                    )
+                except Exception as error:
+                    self._fail_lane(progress, failures, error)
+            return pending_by_lane
+        for (
+            progress,
+            ritz_pair,
+            terminal,
+            stack_finite,
+            err_array,
+            overlap_finite,
+        ) in staged:
+            try:
+                pending_by_lane[progress.request.lane_id] = (
+                    self._seal_direct_validation_lane(
+                        progress,
+                        ritz_pair,
+                        terminal=terminal,
+                        orthonormality=float(err_array),
+                        stack_finite=bool(stack_finite),
+                        overlap_finite=bool(overlap_finite),
+                    )
+                )
+            except Exception as error:
+                self._fail_lane(progress, failures, error)
+        return pending_by_lane
 
     @staticmethod
     def _raw_corrections(
@@ -475,10 +623,11 @@ class _DavidsonEngine:
             # an orthonormal paired state by a unitary projected eigensolve.
             # Re-orthogonalizing them here changed both through an avoidable
             # complex64 round trip. Rebase directly onto that certified pair.
-            paired = _PairedDavidsonState.initialize(
+            paired = _PairedDavidsonState._initialize_optional_nax(
                 ritz_pair.vectors,
                 ritz_pair.applied,
                 progress.token,
+                allow_nax=request.config.tolerance >= 1.0e-3,
             )
             progress.paired = paired
             if request.config.max_subspace_size - paired.vector_count <= 0:
@@ -536,6 +685,185 @@ class _DavidsonEngine:
         progress.pending_action = pending
         return pending
 
+    def _prepare_correction_batch(
+        self,
+        lanes: Sequence[tuple[_DavidsonLaneProgress, _DavidsonRitzPair]],
+        failures: dict[str, Exception],
+    ) -> tuple[
+        dict[str, _DavidsonPendingAction],
+        list[tuple[_DavidsonLaneProgress, _DavidsonRitzPair, bool]],
+    ]:
+        """Build orthonormal correction blocks across active lanes collectively."""
+
+        pending_by_lane: dict[str, _DavidsonPendingAction] = {}
+        terminal_direct: list[tuple[_DavidsonLaneProgress, _DavidsonRitzPair, bool]] = []
+        if not lanes:
+            return pending_by_lane, terminal_direct
+
+        grouped: dict[
+            tuple[int, int],
+            list[
+                tuple[
+                    _DavidsonLaneProgress,
+                    _DavidsonRitzPair,
+                    _PairedDavidsonState,
+                    mx.array,
+                    int,
+                ]
+            ],
+        ] = defaultdict(list)
+
+        for progress, ritz_pair in lanes:
+            try:
+                request = progress.request
+                paired = progress.paired
+                if paired is None:
+                    msg = "Davidson lane has no paired V/HV state"
+                    raise RuntimeError(msg)
+                raw_corrections, unconverged_count = self._raw_corrections(
+                    progress,
+                    ritz_pair,
+                )
+                if paired.vector_count + unconverged_count > request.config.max_subspace_size:
+                    progress.restart_count += 1
+                    paired = _PairedDavidsonState._initialize_optional_nax(
+                        ritz_pair.vectors,
+                        ritz_pair.applied,
+                        progress.token,
+                        allow_nax=request.config.tolerance >= 1.0e-3,
+                    )
+                    progress.paired = paired
+                    if request.config.max_subspace_size - paired.vector_count <= 0:
+                        if progress.direct_validated:
+                            progress.done = True
+                        else:
+                            terminal_direct.append((progress, ritz_pair, True))
+                        continue
+                grouped[(id(request.rank_policy), id(request.observer))].append(
+                    (progress, ritz_pair, paired, raw_corrections, unconverged_count)
+                )
+            except Exception as error:
+                self._fail_lane(progress, failures, error)
+
+        for group in grouped.values():
+            rank_policy = group[0][0].request.rank_policy
+            observer = group[0][0].request.observer
+            use_collective_wave = (
+                type(rank_policy).orthonormalize is _Complex64RankPolicy.orthonormalize
+            )
+            if not use_collective_wave:
+                for progress, ritz_pair, paired, raw_corrections, unconverged_count in group:
+                    request = progress.request
+                    try:
+                        with observed_phase(
+                            observer,
+                            "orthogonalization",
+                            synchronize=False,
+                        ):
+                            append_rank = rank_policy.orthonormalize(
+                                mx.concatenate(
+                                    [paired.vectors.values, raw_corrections],
+                                    axis=0,
+                                ),
+                                locked_count=paired.vector_count,
+                                required_count=paired.vector_count,
+                                max_count=request.config.max_subspace_size,
+                                single_pass_tolerance=rank_policy.single_pass_tolerance(
+                                    residual_tolerance=request.config.tolerance,
+                                    vector_count=paired.vector_count + unconverged_count,
+                                ),
+                            )
+                        add_observed_work(
+                            observer,
+                            {"orthogonalization_vectors": unconverged_count},
+                        )
+                        correction_values = append_rank.values[paired.vector_count :]
+                        correction_count = int(correction_values.shape[0])
+                        progress.correction_width = correction_count
+                        if correction_count == 0:
+                            if progress.direct_validated:
+                                progress.done = True
+                            else:
+                                terminal_direct.append((progress, ritz_pair, True))
+                            continue
+                        pending = _DavidsonPendingAction(
+                            purpose="correction",
+                            vectors=request.operator.basis._state_from_compact(
+                                correction_values
+                            ),
+                            reused_width=paired.vector_count,
+                        )
+                        progress.pending_action = pending
+                        pending_by_lane[request.lane_id] = pending
+                    except Exception as error:
+                        self._fail_lane(progress, failures, error)
+                continue
+
+            wave_items: list[_WaveOrthonormalizeItem] = []
+            for (
+                progress,
+                _unused_ritz,
+                paired,
+                raw_corrections,
+                unconverged_count,
+            ) in group:
+                request = progress.request
+                wave_items.append(
+                    _WaveOrthonormalizeItem(
+                        lane_id=request.lane_id,
+                        locked_values=paired.vectors.values,
+                        raw_candidates=raw_corrections,
+                        limit=request.config.max_subspace_size,
+                        single_pass_tolerance=rank_policy.single_pass_tolerance(
+                            residual_tolerance=request.config.tolerance,
+                            vector_count=paired.vector_count + unconverged_count,
+                        ),
+                        allow_nax_pass1=True,
+                    )
+                )
+            with observed_phase(
+                observer,
+                "orthogonalization",
+                synchronize=False,
+            ):
+                accepted, wave_failures = _CompactOrthonormalizer(
+                    rank_policy
+                ).orthonormalize_append_wave(wave_items)
+            for progress, ritz_pair, paired, _raw_corrections, unconverged_count in group:
+                request = progress.request
+                lane_id = request.lane_id
+                failure = wave_failures.get(lane_id)
+                if failure is not None:
+                    self._fail_lane(progress, failures, failure)
+                    continue
+                add_observed_work(
+                    observer,
+                    {"orthogonalization_vectors": unconverged_count},
+                )
+                try:
+                    correction_values = accepted[lane_id]
+                    correction_count = int(correction_values.shape[0])
+                    progress.correction_width = correction_count
+                    if correction_count == 0:
+                        if progress.direct_validated:
+                            progress.done = True
+                        else:
+                            terminal_direct.append((progress, ritz_pair, True))
+                        continue
+                    pending = _DavidsonPendingAction(
+                        purpose="correction",
+                        vectors=request.operator.basis._state_from_compact(
+                            correction_values
+                        ),
+                        reused_width=paired.vector_count,
+                    )
+                    progress.pending_action = pending
+                    pending_by_lane[lane_id] = pending
+                except Exception as error:
+                    self._fail_lane(progress, failures, error)
+
+        return pending_by_lane, terminal_direct
+
     @staticmethod
     def _batched_ritz_pairs(
         progresses: Sequence[_DavidsonLaneProgress],
@@ -554,7 +882,25 @@ class _DavidsonEngine:
                 continue
             grouped[(id(progress.request.observer), paired.vector_count)].append(progress)
 
-        for compatible in grouped.values():
+        groups = list(grouped.values())
+        if len(groups) > 1:
+            projected_to_launch = [
+                progress.paired.projected
+                for compatible in groups
+                for progress in compatible
+                if progress.paired is not None
+            ]
+            if projected_to_launch:
+                mx.async_eval(*projected_to_launch)
+
+        staged_groups: list[
+            tuple[
+                RuntimeObserver | None,
+                list[_DavidsonLaneProgress],
+                list[tuple[_DavidsonLaneProgress, _DavidsonRitzCandidate]],
+            ]
+        ] = []
+        for group_index, compatible in enumerate(groups):
             observer = compatible[0].request.observer
             try:
                 with observed_phase(
@@ -574,7 +920,9 @@ class _DavidsonEngine:
                             tuple(state.projected for state in paired_states),
                             observer=observer,
                         )
-                    candidates = []
+                    candidates: list[
+                        tuple[_DavidsonLaneProgress, _DavidsonRitzCandidate]
+                    ] = []
                     for progress, state, (values, eigenvectors) in zip(
                         compatible,
                         paired_states,
@@ -589,22 +937,73 @@ class _DavidsonEngine:
                                     progress.request.n_bands,
                                     values,
                                     eigenvectors,
+                                    allow_nax=progress.request.config.tolerance >= 1.0e-3,
                                 ),
                             )
                         )
+                    if group_index + 1 < len(groups):
+                        # Submit GPU Ritz transforms asynchronously before CPU
+                        # LAPACK runs on the next width group.
+                        mx.async_eval(
+                            *(
+                                value
+                                for _progress, candidate in candidates
+                                for value in (
+                                    candidate.vectors.values,
+                                    candidate.applied.values,
+                                    candidate.residual_stack,
+                                    candidate.residuals,
+                                    candidate.max_residual,
+                                    candidate.finite,
+                                )
+                            )
+                        )
+                    staged_groups.append((observer, compatible, candidates))
+            except Exception:
+                # Preserve lane-local failure isolation. The single-lane path is
+                # only a recovery path for malformed or numerically failed data.
+                for progress in compatible:
+                    try:
+                        paired = progress.paired
+                        if paired is None:
+                            msg = "Davidson lane has no paired V/HV state"
+                            raise RuntimeError(msg)
+                        with observed_phase(
+                            progress.request.observer,
+                            "rayleigh_ritz",
+                            synchronize=False,
+                        ):
+                            pairs[progress.request.lane_id] = _ritz_pair(
+                                paired,
+                                progress.request.n_bands,
+                            )
+                    except Exception as error:
+                        failures[progress.request.lane_id] = _detached_failure(error)
+
+        for observer, compatible, candidates in staged_groups:
+            try:
+                with observed_phase(
+                    observer,
+                    "rayleigh_ritz",
+                    synchronize=False,
+                ):
                     _materialize(
                         observer,
                         *(
                             value
                             for _progress, candidate in candidates
-                            for value in (candidate.max_residual, candidate.finite)
+                            for value in (
+                                candidate.residuals,
+                                candidate.max_residual,
+                                candidate.finite,
+                            )
                         ),
                     )
                     for progress, candidate in candidates:
-                        pairs[progress.request.lane_id] = _seal_ritz_candidate(candidate)
+                        pairs[progress.request.lane_id] = _seal_ritz_candidate(
+                            candidate
+                        )
             except Exception:
-                # Preserve lane-local failure isolation. The single-lane path is
-                # only a recovery path for malformed or numerically failed data.
                 for progress in compatible:
                     try:
                         paired = progress.paired
@@ -727,7 +1126,26 @@ class _DavidsonEngine:
             except Exception as error:
                 failures[lane_id] = _detached_failure(error)
 
-        for compatible in grouped.values():
+        groups = list(grouped.values())
+        if len(groups) > 1:
+            mx.async_eval(*(item[4] for compatible in groups for item in compatible))
+
+        staged_groups: list[
+            tuple[
+                RuntimeObserver | None,
+                list[
+                    tuple[
+                        str,
+                        RuntimeObserver | None,
+                        _DavidsonRitzPair,
+                        _CompactLaneState,
+                        mx.array,
+                    ]
+                ],
+                list[tuple[str, _DavidsonRitzCandidate]],
+            ]
+        ] = []
+        for group_index, compatible in enumerate(groups):
             observer = compatible[0][1]
             try:
                 with observed_phase(
@@ -766,19 +1184,61 @@ class _DavidsonEngine:
                                 ),
                             )
                         )
+                    if group_index + 1 < len(groups):
+                        mx.async_eval(
+                            *(
+                                value
+                                for _lane_id, candidate in candidates
+                                for value in (
+                                    candidate.vectors.values,
+                                    candidate.applied.values,
+                                    candidate.residuals,
+                                    candidate.max_residual,
+                                    candidate.finite,
+                                )
+                            )
+                        )
+                    staged_groups.append((observer, compatible, candidates))
+            except Exception:
+                # Preserve lane-local failure isolation when one lane carries
+                # invalid direct-validation data.
+                for lane_id, lane_observer, ritz_pair, applied, _projected in compatible:
+                    try:
+                        with observed_phase(
+                            lane_observer,
+                            "rayleigh_ritz",
+                            synchronize=False,
+                        ):
+                            pairs[lane_id] = _ritz_pair_with_direct_action(
+                                ritz_pair,
+                                applied,
+                                observer=lane_observer,
+                            )
+                    except Exception as error:
+                        failures[lane_id] = _detached_failure(error)
+
+        for observer, compatible, candidates in staged_groups:
+            try:
+                with observed_phase(
+                    observer,
+                    "rayleigh_ritz",
+                    synchronize=False,
+                ):
                     _materialize(
                         observer,
                         *(
                             value
                             for _lane_id, candidate in candidates
-                            for value in (candidate.max_residual, candidate.finite)
+                            for value in (
+                                candidate.residuals,
+                                candidate.max_residual,
+                                candidate.finite,
+                            )
                         ),
                     )
                     for lane_id, candidate in candidates:
                         pairs[lane_id] = _seal_ritz_candidate(candidate)
             except Exception:
-                # Preserve lane-local failure isolation when one lane carries
-                # invalid direct-validation data.
                 for lane_id, lane_observer, ritz_pair, applied, _projected in compatible:
                     try:
                         with observed_phase(
@@ -821,6 +1281,7 @@ class _DavidsonEngine:
                 pending.vectors,
                 applied,
                 token=progress.token,
+                allow_nax=progress.request.config.tolerance >= 1.0e-3,
             )
             add_observed_work(
                 progress.request.observer,
@@ -876,6 +1337,8 @@ class _DavidsonEngine:
     @staticmethod
     def _finalize_lane(
         progress: _DavidsonLaneProgress,
+        *,
+        prevalidated_orthonormality: float | None = None,
     ) -> PeriodicEigenResult:
         request = progress.request
         paired = progress.paired
@@ -891,10 +1354,20 @@ class _DavidsonEngine:
         if request.capture_orbital_density and progress.orbital_density is None:
             msg = "Davidson result has no final-orbital density"
             raise RuntimeError(msg)
-        orthonormality = request.rank_policy.validate(
-            ritz_pair.vectors.values,
-            required_count=request.n_bands,
-        )
+        if prevalidated_orthonormality is not None:
+            orthonormality = prevalidated_orthonormality
+        elif (
+            progress.validated_vectors is ritz_pair.vectors
+            and progress.validated_orthonormality is not None
+        ):
+            orthonormality = progress.validated_orthonormality
+        else:
+            orthonormality = request.rank_policy.validate(
+                ritz_pair.vectors.values,
+                required_count=request.n_bands,
+            )
+            progress.validated_vectors = ritz_pair.vectors
+            progress.validated_orthonormality = orthonormality
         final_max_residual = ritz_pair.max_residual
         if progress.converged != (final_max_residual <= request.config.tolerance):
             msg = "Davidson convergence disagrees with its final residual"
@@ -936,6 +1409,11 @@ class _DavidsonEngine:
             for lane_id, progress in progress_by_lane.items()
             if lane_id in results and progress.orbital_density is not None
         }
+        max_residuals = {
+            lane_id: progress.ritz_pair.max_residual
+            for lane_id, progress in progress_by_lane.items()
+            if lane_id in results and progress.ritz_pair is not None
+        }
         return _DavidsonEngineResult(
             results=results,
             orbital_densities=orbital_densities,
@@ -944,6 +1422,7 @@ class _DavidsonEngine:
             compatibility_groups=tuple(self._compatibility_groups),
             submission_groups=tuple(self._submission_groups),
             scheduler_calls=self._scheduler_calls,
+            max_residuals=max_residuals,
         )
 
     def _reset_solve(
@@ -981,16 +1460,21 @@ class _DavidsonEngine:
             return progress_by_lane
         self.scheduler.bind(initial_tickets)
         initial_schedule = self._schedule(initial_tickets)
+        projected_to_launch: list[mx.array] = []
         for ticket in initial_tickets:
             progress = progress_by_lane[ticket.lane_id]
             try:
-                progress.paired = _PairedDavidsonState.initialize(
+                progress.paired = _PairedDavidsonState._initialize_optional_nax(
                     progress.initial_vectors,
                     initial_schedule.action_for(ticket.lane_id),
                     progress.token,
+                    allow_nax=progress.request.config.tolerance >= 1.0e-3,
                 )
+                projected_to_launch.append(progress.paired.projected)
             except Exception as error:
                 self._fail_lane(progress, failures, error)
+        if projected_to_launch:
+            mx.async_eval(*projected_to_launch)
         return progress_by_lane
 
     @staticmethod
@@ -1011,7 +1495,8 @@ class _DavidsonEngine:
     ) -> list[_DavidsonApplicationTicket]:
         ritz_pairs, ritz_failures = self._batched_ritz_pairs(active)
         self._emit_summarized_rounds(active, ritz_pairs)
-        pending_tickets: list[_DavidsonApplicationTicket] = []
+        direct_queue: list[tuple[_DavidsonLaneProgress, _DavidsonRitzPair, bool]] = []
+        correction_queue: list[tuple[_DavidsonLaneProgress, _DavidsonRitzPair]] = []
         for progress in active:
             lane_id = progress.request.lane_id
             failure = ritz_failures.get(lane_id)
@@ -1019,14 +1504,71 @@ class _DavidsonEngine:
                 self._fail_lane(progress, failures, failure)
                 continue
             try:
-                pending = self._advance_lane(
-                    progress,
-                    ritz_pair=ritz_pairs[lane_id],
-                )
-                if pending is not None:
-                    pending_tickets.append(self._ticket_for_pending(progress, pending))
+                request = progress.request
+                if progress.paired is None:
+                    msg = "Davidson lane has no paired V/HV state"
+                    raise RuntimeError(msg)
+                if progress.pending_action is not None:
+                    msg = "Davidson lane cannot advance with an unconsumed action"
+                    raise RuntimeError(msg)
+                ritz_pair = ritz_pairs[lane_id]
+                progress.iteration_count += 1
+                progress.direct_validated = False
+                progress.ritz_pair = ritz_pair
+                if (
+                    ritz_pair.max_residual <= request.config.tolerance
+                    or progress.iteration_count >= request.config.max_iterations
+                ):
+                    if not request.require_direct_validation:
+                        progress.converged = (
+                            ritz_pair.max_residual <= request.config.tolerance
+                        )
+                        progress.done = True
+                        self._emit_iteration(
+                            progress,
+                            ritz_pair,
+                            residual_source="paired_subspace",
+                        )
+                    else:
+                        direct_queue.append(
+                            (
+                                progress,
+                                ritz_pair,
+                                progress.iteration_count >= request.config.max_iterations,
+                            )
+                        )
+                else:
+                    correction_queue.append((progress, ritz_pair))
             except Exception as error:
                 self._fail_lane(progress, failures, error)
+
+        correction_pending, terminal_direct = self._prepare_correction_batch(
+            correction_queue,
+            failures,
+        )
+        direct_queue.extend(terminal_direct)
+        direct_pending = self._prepare_direct_validation_batch(
+            direct_queue,
+            failures,
+        )
+
+        pending_tickets: list[_DavidsonApplicationTicket] = []
+        for progress in active:
+            lane_id = progress.request.lane_id
+            if lane_id in failures:
+                continue
+            pending = correction_pending.get(lane_id)
+            if pending is not None:
+                self._emit_iteration(
+                    progress,
+                    ritz_pairs[lane_id],
+                    residual_source="paired_subspace",
+                )
+                pending_tickets.append(self._ticket_for_pending(progress, pending))
+                continue
+            pending = direct_pending.get(lane_id)
+            if pending is not None:
+                pending_tickets.append(self._ticket_for_pending(progress, pending))
         return pending_tickets
 
     @staticmethod
@@ -1089,13 +1631,47 @@ class _DavidsonEngine:
         current_tickets = pending_tickets
         while current_tickets:
             scheduled = self._schedule(current_tickets)
+            # Launch GPU subspace projection updates for completed correction
+            # lanes asynchronously so they overlap with CPU LAPACK eigh on
+            # direct-validation lanes in the same wave.
+            correction_projected: list[mx.array] = []
+            direct_tickets: list[_DavidsonApplicationTicket] = []
+            for ticket in current_tickets:
+                lane_id = ticket.lane_id
+                if ticket.purpose == "direct_validation":
+                    direct_tickets.append(ticket)
+                    continue
+                failure = scheduled.failures.get(lane_id)
+                if failure is not None:
+                    self._fail_lane(progress_by_lane[lane_id], failures, failure)
+                    continue
+                progress = progress_by_lane[lane_id]
+                try:
+                    self._consume_action(
+                        progress,
+                        ticket,
+                        scheduled.action_for(lane_id),
+                        orbital_density=(
+                            scheduled.orbital_density_for(lane_id)
+                            if ticket.capture_orbital_density
+                            else None
+                        ),
+                    )
+                    if progress.paired is not None:
+                        correction_projected.append(progress.paired.projected)
+                except Exception as error:
+                    self._fail_lane(progress, failures, error)
+            if correction_projected:
+                mx.async_eval(*correction_projected)
+            if not direct_tickets:
+                break
             direct_pairs, direct_failures = self._batched_direct_pairs(
-                current_tickets,
+                direct_tickets,
                 scheduled,
                 progress_by_lane,
             )
             current_tickets = self._consume_scheduled_wave(
-                current_tickets,
+                direct_tickets,
                 scheduled,
                 direct_pairs,
                 direct_failures,
@@ -1112,7 +1688,10 @@ class _DavidsonEngine:
         progress_by_lane: dict[str, _DavidsonLaneProgress],
         failures: dict[str, Exception],
     ) -> list[_DavidsonApplicationTicket]:
-        followup_tickets: list[_DavidsonApplicationTicket] = []
+        followup_correction_lanes: list[
+            tuple[_DavidsonLaneProgress, _DavidsonRitzPair]
+        ] = []
+        ordered_followup_ids: list[str] = []
         for ticket in tickets:
             lane_id = ticket.lane_id
             failure = scheduled.failures.get(lane_id) or direct_failures.get(lane_id)
@@ -1125,21 +1704,99 @@ class _DavidsonEngine:
                 continue
             progress = progress_by_lane[lane_id]
             try:
-                followup = self._consume_action(
-                    progress,
-                    ticket,
-                    scheduled.action_for(lane_id),
-                    direct_pair=direct_pairs.get(lane_id),
-                    orbital_density=(
-                        scheduled.orbital_density_for(lane_id)
-                        if ticket.capture_orbital_density
-                        else None
-                    ),
+                pending = progress.pending_action
+                if pending is None or pending.vectors is not ticket.vectors:
+                    msg = "Davidson scheduled action does not match lane state"
+                    raise RuntimeError(msg)
+                if pending.purpose != "direct_validation":
+                    followup = self._consume_action(
+                        progress,
+                        ticket,
+                        scheduled.action_for(lane_id),
+                        direct_pair=direct_pairs.get(lane_id),
+                        orbital_density=(
+                            scheduled.orbital_density_for(lane_id)
+                            if ticket.capture_orbital_density
+                            else None
+                        ),
+                    )
+                    if followup is not None:
+                        ordered_followup_ids.append(lane_id)
+                    continue
+                progress.pending_action = None
+                candidate = pending.ritz_pair
+                if candidate is None:
+                    msg = "Davidson direct validation lost its Ritz state"
+                    raise RuntimeError(msg)
+                applied = scheduled.action_for(lane_id)
+                orbital_density = (
+                    scheduled.orbital_density_for(lane_id)
+                    if ticket.capture_orbital_density
+                    else None
                 )
-                if followup is not None:
-                    followup_tickets.append(self._ticket_for_pending(progress, followup))
+                if ticket.capture_orbital_density:
+                    if orbital_density is None:
+                        msg = "Davidson direct validation lost its orbital density"
+                        raise RuntimeError(msg)
+                    progress.orbital_density = orbital_density
+                elif orbital_density is not None:
+                    msg = "Davidson direct validation captured an unrequested orbital density"
+                    raise RuntimeError(msg)
+                direct_pair = direct_pairs.get(lane_id)
+                if direct_pair is None:
+                    direct_pair = _ritz_pair_with_direct_action(
+                        candidate,
+                        applied,
+                        observer=progress.request.observer,
+                    )
+                elif (
+                    direct_pair.applied.layout is not applied.layout
+                    or direct_pair.applied.vector_count != applied.vector_count
+                ):
+                    msg = "Davidson batched direct residual does not match its scheduled action"
+                    raise RuntimeError(msg)
+                progress.ritz_pair = direct_pair
+                progress.direct_validated = True
+                progress.converged = (
+                    direct_pair.max_residual <= progress.request.config.tolerance
+                )
+                self._emit_iteration(
+                    progress,
+                    direct_pair,
+                    residual_source="direct_operator",
+                )
+                if progress.converged or pending.terminal:
+                    progress.done = True
+                    continue
+                progress.orbital_density = None
+                progress.paired = _PairedDavidsonState.initialize(
+                    direct_pair.vectors,
+                    direct_pair.applied,
+                    progress.token,
+                )
+                followup_correction_lanes.append((progress, direct_pair))
+                ordered_followup_ids.append(lane_id)
             except Exception as error:
                 self._fail_lane(progress, failures, error)
+
+        if not followup_correction_lanes:
+            return []
+        correction_pending, terminal_direct = self._prepare_correction_batch(
+            followup_correction_lanes,
+            failures,
+        )
+        direct_pending = self._prepare_direct_validation_batch(
+            terminal_direct,
+            failures,
+        )
+        followup_tickets: list[_DavidsonApplicationTicket] = []
+        for lane_id in ordered_followup_ids:
+            if lane_id in failures:
+                continue
+            progress = progress_by_lane[lane_id]
+            pending = correction_pending.get(lane_id) or direct_pending.get(lane_id)
+            if pending is not None:
+                followup_tickets.append(self._ticket_for_pending(progress, pending))
         return followup_tickets
 
     def _finalize_lanes(
@@ -1148,11 +1805,94 @@ class _DavidsonEngine:
         failures: dict[str, Exception],
     ) -> dict[str, PeriodicEigenResult]:
         results: dict[str, PeriodicEigenResult] = {}
+        staged: list[
+            tuple[
+                str,
+                _DavidsonLaneProgress,
+                mx.array | None,
+                mx.array | None,
+                mx.array | None,
+            ]
+        ] = []
+        arrays_to_eval: list[mx.array] = []
         for lane_id, progress in progress_by_lane.items():
             if lane_id in failures:
                 continue
             try:
-                results[lane_id] = self._finalize_lane(progress)
+                request = progress.request
+                paired = progress.paired
+                ritz_pair = progress.ritz_pair
+                if paired is None or ritz_pair is None:
+                    msg = "Davidson solver produced no Ritz state"
+                    raise RuntimeError(msg)
+                if progress.pending_action is not None or (
+                    request.require_direct_validation and not progress.direct_validated
+                ):
+                    msg = "Davidson result was not sealed by a direct residual"
+                    raise RuntimeError(msg)
+                if request.capture_orbital_density and progress.orbital_density is None:
+                    msg = "Davidson result has no final-orbital density"
+                    raise RuntimeError(msg)
+                arrays_to_eval.append(ritz_pair.vectors.values)
+                arrays_to_eval.append(ritz_pair.applied.values)
+                if (
+                    progress.validated_vectors is ritz_pair.vectors
+                    and progress.validated_orthonormality is not None
+                ):
+                    staged.append((lane_id, progress, None, None, None))
+                else:
+                    values = ritz_pair.vectors.values
+                    if len(values.shape) != 2 or int(values.shape[0]) < request.n_bands:
+                        msg = "Davidson state has insufficient rank"
+                        raise ValueError(msg)
+                    stack_finite = mx.all(mx.isfinite(values))
+                    err_array, overlap_finite = (
+                        request.rank_policy.overlap_error_arrays(values)
+                    )
+                    arrays_to_eval.extend((stack_finite, err_array, overlap_finite))
+                    staged.append(
+                        (lane_id, progress, stack_finite, err_array, overlap_finite)
+                    )
+            except Exception as error:
+                self._fail_lane(progress, failures, error)
+
+        if not staged:
+            return results
+        try:
+            mx.eval(*arrays_to_eval)
+        except Exception:
+            for lane_id, progress, *_ in staged:
+                try:
+                    results[lane_id] = self._finalize_lane(progress)
+                except Exception as error:
+                    self._fail_lane(progress, failures, error)
+            return results
+
+        for lane_id, progress, stack_finite, err_array, overlap_finite in staged:
+            try:
+                if stack_finite is None:
+                    orthonormality = progress.validated_orthonormality
+                else:
+                    if not bool(stack_finite):
+                        msg = "Davidson state must be finite"
+                        raise ValueError(msg)
+                    if not bool(overlap_finite):
+                        msg = "Davidson overlap matrix must be finite"
+                        raise ValueError(msg)
+                    orthonormality = float(err_array)
+                    ritz_pair = progress.ritz_pair
+                    assert ritz_pair is not None
+                    if orthonormality > progress.request.rank_policy.orthonormality_tolerance(
+                        int(ritz_pair.vectors.values.shape[0])
+                    ):
+                        msg = "Davidson state violates the complex64 rank policy"
+                        raise ValueError(msg)
+                    progress.validated_vectors = ritz_pair.vectors
+                    progress.validated_orthonormality = orthonormality
+                results[lane_id] = self._finalize_lane(
+                    progress,
+                    prevalidated_orthonormality=orthonormality,
+                )
             except Exception as error:
                 self._fail_lane(progress, failures, error)
         return results

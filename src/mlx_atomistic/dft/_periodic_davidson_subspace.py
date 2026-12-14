@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import mlx.core as mx
@@ -11,13 +13,82 @@ import numpy as np
 from mlx_atomistic.dft._compact import _CompactLaneState, _require_layout
 from mlx_atomistic.dft._periodic_davidson_context import _FixedHamiltonianToken
 from mlx_atomistic.dft._periodic_execution import _to_numpy
-from mlx_atomistic.dft._periodic_orthonormalization import _RankResult
+from mlx_atomistic.dft._periodic_orthonormalization import (
+    _complex_matmul,
+    _complex_matmul_nax_tf32,
+    _nax_tf32_matmul_eligible,
+    _RankResult,
+)
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
+
+_EIGH_THREAD_THRESHOLD = 8
+_EIGH_MAX_WORKERS = min(8, os.cpu_count() or 1)
+_EIGH_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _eigh_executor() -> ThreadPoolExecutor:
+    """Return the reusable worker pool for batched complex128 LAPACK solves."""
+
+    global _EIGH_EXECUTOR
+    if _EIGH_EXECUTOR is None:
+        _EIGH_EXECUTOR = ThreadPoolExecutor(
+            max_workers=_EIGH_MAX_WORKERS,
+            thread_name_prefix="mlx-dft-eigh",
+        )
+    return _EIGH_EXECUTOR
+
+
+def _parallel_eigh(projected: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Solve a stack of Hermitian complex128 matrices across CPU threads."""
+
+    batch_size = int(projected.shape[0])
+    if (
+        projected.ndim != 3
+        or batch_size < _EIGH_THREAD_THRESHOLD
+        or _EIGH_MAX_WORKERS <= 1
+    ):
+        return np.linalg.eigh(projected)
+    chunk_count = min(_EIGH_MAX_WORKERS, batch_size)
+    base, remainder = divmod(batch_size, chunk_count)
+    chunks: list[np.ndarray] = []
+    start = 0
+    for index in range(chunk_count):
+        stop = start + base + (1 if index < remainder else 0)
+        chunks.append(projected[start:stop])
+        start = stop
+    solved = list(_eigh_executor().map(np.linalg.eigh, chunks))
+    values = np.concatenate([item[0] for item in solved], axis=0)
+    vectors = np.concatenate([item[1] for item in solved], axis=0)
+    return values, vectors
 
 
 def _subspace_matrix(basis_vectors: mx.array, applied: mx.array) -> mx.array:
     matrix = mx.conjugate(basis_vectors) @ mx.transpose(applied)
     return 0.5 * (matrix + mx.conjugate(mx.transpose(matrix)))
+
+
+def _subspace_matrix_nax(basis_vectors: mx.array, applied: mx.array) -> mx.array:
+    """Build a projected Hermitian matrix via real-split TF32 NAX matmul."""
+
+    matrix = _complex_matmul_nax_tf32(
+        mx.conjugate(basis_vectors),
+        mx.transpose(applied),
+    )
+    return 0.5 * (matrix + mx.conjugate(mx.transpose(matrix)))
+
+
+def _subspace_matrix_optional_nax(
+    basis_vectors: mx.array,
+    applied: mx.array,
+    *,
+    allow_nax: bool = False,
+) -> mx.array:
+    if allow_nax and _nax_tf32_matmul_eligible(
+        basis_vectors,
+        mx.transpose(applied),
+    ):
+        return _subspace_matrix_nax(basis_vectors, applied)
+    return _subspace_matrix(basis_vectors, applied)
 
 
 def _rayleigh_quotients_float64(
@@ -79,6 +150,27 @@ class _PairedDavidsonState:
     ) -> _PairedDavidsonState:
         return cls(vectors, applied, _subspace_matrix(vectors.values, applied.values), token)
 
+    @classmethod
+    def _initialize_optional_nax(
+        cls,
+        vectors: _CompactLaneState,
+        applied: _CompactLaneState,
+        token: _FixedHamiltonianToken,
+        *,
+        allow_nax: bool = False,
+    ) -> _PairedDavidsonState:
+        if allow_nax and _nax_tf32_matmul_eligible(
+            vectors.values,
+            mx.transpose(applied.values),
+        ):
+            return cls(
+                vectors,
+                applied,
+                _subspace_matrix_nax(vectors.values, applied.values),
+                token,
+            )
+        return cls.initialize(vectors, applied, token)
+
     @property
     def vector_count(self) -> int:
         return self.vectors.vector_count
@@ -94,6 +186,7 @@ class _PairedDavidsonState:
         applied: _CompactLaneState,
         *,
         token: _FixedHamiltonianToken,
+        allow_nax: bool = False,
     ) -> _PairedDavidsonState:
         self.require_token(token)
         _require_layout(vectors, self.vectors.layout)
@@ -104,8 +197,16 @@ class _PairedDavidsonState:
         if vectors.vector_count != applied.vector_count:
             msg = "Davidson C and H(C) widths must match"
             raise ValueError(msg)
-        old_new = mx.conjugate(self.vectors.values) @ mx.transpose(applied.values)
-        new_new = _subspace_matrix(vectors.values, applied.values)
+        old_new = _complex_matmul(
+            mx.conjugate(self.vectors.values),
+            mx.transpose(applied.values),
+            allow_nax=allow_nax,
+        )
+        new_new = _subspace_matrix_optional_nax(
+            vectors.values,
+            applied.values,
+            allow_nax=allow_nax,
+        )
         top = mx.concatenate([self.projected, old_new], axis=1)
         bottom = mx.concatenate(
             [mx.conjugate(mx.transpose(old_new)), new_new],
@@ -259,6 +360,8 @@ def _ritz_candidate_from_projected_eigensystem(
     n_bands: int,
     values: mx.array,
     eigenvectors: mx.array,
+    *,
+    allow_nax: bool = False,
 ) -> _DavidsonRitzCandidate:
     """Build lazy Ritz data from an already solved projected eigensystem."""
 
@@ -266,11 +369,11 @@ def _ritz_candidate_from_projected_eigensystem(
     selected_vectors = eigenvectors[:, :n_bands]
     transform = mx.transpose(selected_vectors)
     vectors = _CompactLaneState(
-        transform @ state.vectors.values,
+        _complex_matmul(transform, state.vectors.values, allow_nax=allow_nax),
         state.vectors.layout,
     )
     applied = _CompactLaneState(
-        transform @ state.applied.values,
+        _complex_matmul(transform, state.applied.values, allow_nax=allow_nax),
         state.applied.layout,
         "hamiltonian_action",
     )
@@ -305,7 +408,7 @@ def _ritz_pair_from_projected_eigensystem(
         values,
         eigenvectors,
     )
-    mx.eval(candidate.max_residual, candidate.finite)
+    mx.eval(candidate.residuals, candidate.max_residual, candidate.finite)
     return _seal_ritz_candidate(candidate)
 
 
@@ -408,7 +511,7 @@ def _ritz_pair_with_direct_action(
         applied,
         observer=observer,
     )
-    mx.eval(direct.max_residual, direct.finite)
+    mx.eval(direct.residuals, direct.max_residual, direct.finite)
     return _seal_ritz_candidate(direct)
 
 
@@ -471,7 +574,7 @@ def _projected_eigh_batch(
     if not np.all(np.isfinite(projected)):
         msg = "projected Rayleigh-Ritz batch must be finite"
         raise ValueError(msg)
-    values, vectors = np.linalg.eigh(projected)
+    values, vectors = _parallel_eigh(projected)
     expected_values = (len(matrices), shape[0])
     expected_vectors = (len(matrices), *shape)
     if (

@@ -919,3 +919,68 @@ def test_upf_local_coefficients_reuse_cached_spline_without_precision_loss(
     assert build_calls == 1
     np.testing.assert_allclose(observed, reference, atol=1.0e-8, rtol=1.0e-8)
     np.testing.assert_array_equal(observed, repeated)
+
+
+def test_periodic_upf_nonlocal_forces_reuse_cached_projectors_for_multiple_ions(
+    monkeypatch,
+):
+    grid = RealSpaceGrid((8, 8, 8), (8.0, 8.0, 8.0))
+    basis = PlaneWaveBasis.from_reduced_kpoint(grid, 3.5, (0.25, 0.125, -0.25))
+    pseudo = _synthetic_periodic_upf()
+    positions = np.asarray(
+        ((1.0, 2.0, 3.0), (4.5, 5.2, 1.8)),
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(181)
+    trial = rng.normal(size=(2, *grid.shape)) + 1j * rng.normal(
+        size=(2, *grid.shape)
+    )
+    orbitals = basis.orthonormalize(mx.array(trial.astype(np.complex64)))
+    occupations = (2.0, 0.75)
+
+    operator = PeriodicUPFNonlocalOperator(pseudo, basis, positions)
+    # Prime the projector cache via apply().
+    _ = operator.apply(orbitals)
+    generate_calls = 0
+    original_generate = PeriodicUPFNonlocalOperator._generate_flattened_projectors
+
+    def counted_generate(self, vectors):
+        nonlocal generate_calls
+        generate_calls += 1
+        return original_generate(self, vectors)
+
+    monkeypatch.setattr(
+        PeriodicUPFNonlocalOperator,
+        "_generate_flattened_projectors",
+        counted_generate,
+    )
+    observed = np.asarray(
+        operator.forces(orbitals, occupations=occupations),
+        dtype=np.float64,
+    )
+    assert generate_calls == 0
+
+    reference = np.zeros_like(positions)
+    displacement = 2.0e-3
+    for ion_index in range(positions.shape[0]):
+        for axis in range(3):
+            plus = positions.copy()
+            minus = positions.copy()
+            plus[ion_index, axis] += displacement
+            minus[ion_index, axis] -= displacement
+            e_plus = float(
+                PeriodicUPFNonlocalOperator(pseudo, basis, plus).energy(
+                    orbitals,
+                    occupations=occupations,
+                )
+            )
+            e_minus = float(
+                PeriodicUPFNonlocalOperator(pseudo, basis, minus).energy(
+                    orbitals,
+                    occupations=occupations,
+                )
+            )
+            reference[ion_index, axis] = -(e_plus - e_minus) / (2.0 * displacement)
+
+    np.testing.assert_allclose(observed, reference, atol=8.0e-5, rtol=5.0e-4)
+    operator.close()
