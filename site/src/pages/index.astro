@@ -194,15 +194,15 @@ const PINS = [100, 160, 220];
 const features = [
   {
     title: "Apple Silicon native",
-    desc: "MLX arrays execute through the Metal backend on your machine. No CUDA, no server, no cloud.",
+    desc: "MLX arrays and custom Metal kernels run directly on your Mac GPU, with no CUDA, server, or cloud.",
     span: "wide",
     icon: "chip",
     viz: "cores",
     mask: "corner",
   },
   {
-    title: "Plane-wave DFT",
-    desc: "Γ-point Kohn–Sham SCF, LDA plus public-alpha PBE-PZ81 GGA diagnostics, non-SCF band paths.",
+    title: "Periodic plane-wave DFT",
+    desc: "PBE-PW92 Kohn-Sham SCF with GTH and scalar UPF pseudopotentials, Monkhorst-Pack meshes, collinear spin, Fermi-Dirac smearing, analytic stress, variable-cell relaxation, bands, and finite-displacement phonons.",
     span: "tall",
     icon: "wave",
     viz: "waves",
@@ -210,15 +210,15 @@ const features = [
   },
   {
     title: "Molecular mechanics",
-    desc: "Lennard-Jones, Coulomb, harmonic bonds and angles, periodic + RB torsions, bounded PME, Langevin NVT.",
+    desc: "32-atom Metal nonbonded kernels, order-5 PME, CHARMM NBFIX and CMAP, virtual sites, triclinic Cell support, NVE, Langevin NVT, and orthorhombic Monte Carlo NPT.",
     span: "std",
     icon: "bond",
     viz: "network",
     mask: "lower",
   },
   {
-    title: "Pseudopotentials",
-    desc: "GTH and UPF readers, proof-level projector diagnostics, analytic local forces plus fixed-orbital nonlocal diagnostics.",
+    title: "ASE, Phonopy, and BOMD",
+    desc: "Optional ASE calculator and Phonopy supercell evaluation, native Born-Oppenheimer MD with density extrapolation, and streaming DCD output.",
     span: "std",
     icon: "lattice",
     viz: "rings",
@@ -226,7 +226,7 @@ const features = [
   },
   {
     title: "Python 3.13 · uv",
-    desc: "Reproducible environments, fast sync, Jupyter-first exploration.",
+    desc: "Reproducible environments, lightweight core dependencies, and Jupyter-first visualization.",
     span: "std",
     icon: "terminal",
     viz: "streams",
@@ -234,7 +234,7 @@ const features = [
   },
   {
     title: "Reference validation lanes",
-    desc: "OpenMM and LAMMPS remain opt-in local reference surfaces, not package runtime dependencies.",
+    desc: "OpenMM, LAMMPS, Quantum ESPRESSO, and CP2K stay opt-in reference surfaces outside the MLX runtime path.",
     span: "wide",
     icon: "check",
     viz: "lanes",
@@ -243,10 +243,10 @@ const features = [
 ];
 
 const stats = [
-  { value: "LDA · PBE-PZ81", label: "XC diagnostics" },
-  { value: "NVE · NVT", label: "Integrators" },
-  { value: "PME", label: "Long-range electrostatics" },
-  { value: "Jupyter", label: "First-class visualization" },
+  { value: "1.485x", label: "JAC 94k PME vs OpenMM (M5 Max)" },
+  { value: "0.569 ms", label: "5DFR 24k step wall (M5 Max)" },
+  { value: "NVE · NVT · NPT", label: "MD ensembles and BOMD" },
+  { value: "GTH · UPF · Spin", label: "Periodic plane-wave DFT" },
 ];
 ---
 
@@ -255,18 +255,18 @@ const stats = [
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>mlx-atomistic — Apple Silicon atomistic simulation</title>
+    <title>mlx-atomistic: Apple Silicon atomistic simulation</title>
     <meta
       name="description"
-      content="Apple Silicon-native alpha atomistic simulation: an MLX + Metal DFT and MD runtime that runs the GPU on your Mac."
+      content="Apple Silicon-native alpha atomistic simulation runtime for molecular dynamics and periodic plane-wave DFT built on MLX and Metal."
     />
     <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <link rel="canonical" href={`${SITE}/`} />
-    <meta property="og:title" content="mlx-atomistic — Apple Silicon atomistic simulation" />
+    <meta property="og:title" content="mlx-atomistic: Apple Silicon atomistic simulation" />
     <meta
       property="og:description"
-      content="Apple Silicon-native alpha molecular dynamics and DFT runtime built on MLX and Metal — the GPU on your Mac, no CUDA or cloud."
+      content="Apple Silicon-native alpha molecular dynamics and periodic plane-wave DFT runtime built on MLX and Metal. Runs on the GPU in your Mac with no CUDA or cloud."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content={`${SITE}/`} />
@@ -275,12 +275,12 @@ const stats = [
     <meta property="og:image" content={OG_IMAGE} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="mlx-atomistic — Apple Silicon atomistic simulation" />
+    <meta property="og:image:alt" content="mlx-atomistic: Apple Silicon atomistic simulation" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="mlx-atomistic — Apple Silicon atomistic simulation" />
+    <meta name="twitter:title" content="mlx-atomistic: Apple Silicon atomistic simulation" />
     <meta
       name="twitter:description"
-      content="Apple Silicon-native alpha MD + DFT runtime on MLX and Metal — the GPU on your Mac."
+      content="Apple Silicon-native alpha MD and periodic DFT runtime on MLX and Metal."
     />
     <meta name="twitter:image" content={OG_IMAGE} />
     <link rel="icon" type="image/svg+xml" href="/mlx-atomistic/favicon.svg" />
@@ -347,8 +347,9 @@ const stats = [
             <span class="accent">native to your Mac.</span>
           </h1>
           <p class="lead">
-            An alpha MD and DFT runtime built directly on MLX and Metal — it runs the
-            GPU on your machine, not a wrapper around someone else's cluster.
+            An alpha molecular dynamics and periodic plane-wave DFT runtime built
+            directly on MLX and Metal. Every simulation kernel executes on the GPU
+            in your Mac with no CUDA, remote server, or cloud.
           </p>
           <div class="cta-row">
             <a class="btn btn--primary" href="/mlx-atomistic/overview/">Get started</a>
@@ -512,7 +513,7 @@ const stats = [
         <div class="window">
           <div class="window__bar">
             <span class="traffic"><i class="t-red" /><i class="t-amber" /><i class="t-green" /></span>
-            <span class="window__title">zsh — mlx-atomistic</span>
+            <span class="window__title">zsh · mlx-atomistic</span>
           </div>
           <pre><code><span class="c-comment"># try the PyPI alpha</span>
 <span class="c-prompt">$</span> uv run --no-project --python 3.13 --with mlx-atomistic \

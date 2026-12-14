@@ -1,59 +1,75 @@
 # DFT SCF Core
 
-This page covers the legacy `DFTSystem`/`run_scf` core. It stays intentionally
-small: spin-unpolarized Γ-point SCF, orthorhombic cells, local Gaussian toy
-pseudopotentials, and ion-backed GTH/UPF pseudopotential prototypes. It is not
-the periodic `PeriodicDFTSystem`/`run_periodic_scf` materials path.
+This page describes the self-consistent field (SCF) building blocks shared
+across the legacy `DFTSystem`/`run_scf` prototype and the periodic
+`PeriodicDFTSystem`/`run_periodic_scf` plane-wave runtime.
+
+For full periodic materials workflows (GTH and scalar norm-conserving UPF
+pseudopotentials, collinear spin, Fermi-Dirac smearing, analytic stress,
+variable-cell relaxation, frozen-density bands, DOS, band unfolding, and
+finite-displacement phonons), see [DFT production core](./dft-production-core.md).
 
 ## Exchange-Correlation
 
-DFT does not solve directly for the full many-electron wavefunction. In the
-Kohn-Sham construction, auxiliary orbitals generate the density `ρ(r)`, and the
-unknown many-electron physics is approximated by an exchange-correlation
-functional.
+In Kohn-Sham DFT, auxiliary orbitals generate the electron density `ρ(r)` and
+an exchange-correlation functional approximates the remaining many-electron
+interaction.
 
-This milestone exposes that as a small API:
+The package provides two tiers:
 
-- `DiracExchange`
-- `LDACorrelationPZ81`
-- `LDAExchangeCorrelation`
-- `PBEExchangeCorrelation`
+- **Legacy and diagnostic functionals:** `DiracExchange`, `LDACorrelationPZ81`,
+  `LDACorrelationPW92`, `LDAExchangeCorrelation`, and `PBEExchangeCorrelation`
+  (a PBE gradient form paired with PZ81 uniform correlation).
+- **Periodic production functionals:** `ProductionPBEExchangeCorrelation`
+  (PBE-PW92) and `ProductionSpinPBEExchangeCorrelation` (collinear spin-PBE).
 
-Each functional returns an energy density, total energy, and potential `v_xc`.
-The default SCF path uses LDA exchange plus PZ81 correlation.
-`PBEExchangeCorrelation` is public alpha API: it uses the PBE GGA gradient form
-with the package's PZ81 uniform correlation baseline, so it reports itself as a
-PBE-PZ81 alpha diagnostic rather than full PW92-backed production PBE.
+Each functional returns an energy density, total energy, and real-space
+potential `v_xc`.
 
 ## SCF Mixing
 
-SCF iteration repeatedly maps an input density to a new output density. Directly
-replacing the old density is often unstable, so the code now has two mixers:
+Direct density replacement between SCF steps often oscillates, so both SCF
+loops support two mixers:
 
-- `LinearMixer`: conservative and predictable.
-- `PulayDIISMixer`: uses residual history to accelerate convergence.
+- `LinearMixer`: conservative damping controlled by `mixing_beta`.
+- `PulayDIISMixer`: residual-history extrapolation for faster convergence.
 
-`SCFResult` records density residual, potential residual, energy delta,
-convergence status, failure reason, timing totals, and mixer metadata.
+`SCFResult` and `PeriodicSCFResult` record density residual, energy delta,
+convergence status, cycle count, per-term energy decomposition, and phase
+timings.
 
-## Restartable State
+## Restartable State and Warm Starts
 
-`run_scf(...)` accepts `initial_density` and `initial_orbitals`. This is enough
-for continuation workflows and future geometry steps. A restart density is
-renormalized to the requested electron count so continuation does not silently
-change the number of electrons.
+Both `run_scf(...)` and `run_periodic_scf(...)` accept `initial_density` and
+initial orbital coefficients (`initial_orbitals` or `initial_coefficients`). A
+supplied starting density is renormalized to the target electron count before
+the first cycle so continuation never drifts total charge.
 
-## Forces
+On the periodic path, geometry relaxation (`optimize_periodic_geometry`),
+variable-cell relaxation (`optimize_periodic_cell`), the optional ASE bridge
+(`mlx_atomistic.ase.MLXCalculator.from_periodic_dft`), and Born-Oppenheimer MD
+(`mlx_atomistic.bomd.PeriodicDFTForceTerm`) reuse converged densities and
+orbital continuation coefficients across steps. `PeriodicDFTForceTerm` adds
+clamped, renormalized step-to-step density extrapolation to cut SCF iterations
+during MD trajectories.
 
-`local_pseudopotential_forces(...)` computes Hellmann-Feynman-style forces on
-Gaussian centers from a converged or fixed density. Ion-backed systems add
-center-center forces, and systems that apply nonlocal projectors report a
-fixed-orbital finite-difference nonlocal correction. These are diagnostic alpha
-forces, not production DFT force claims.
+## Forces and Stress
+
+- On the legacy Gamma-point path, `local_pseudopotential_forces(...)` computes
+  diagnostic Hellmann-Feynman forces on Gaussian centers, and
+  `finite_difference_stress(...)` provides an orthorhombic teaching oracle.
+- On the periodic plane-wave path, `periodic_scf_forces(...)` evaluates
+  analytic local, nonlocal, and Ewald forces for both GTH and scalar
+  norm-conserving UPF systems, including Fermi-Dirac occupations and collinear
+  spin. `periodic_analytic_stress(...)` and
+  `periodic_finite_difference_stress(...)` evaluate symmetric stress tensors
+  for GTH periodic systems.
 
 ## Performance Evidence
 
-The DFT benchmark now reports per-case timings for Hartree solves, XC
-evaluation, kinetic application, mixer cost, force evaluation, total SCF time,
-and a compact FFT probe. This makes the next optimization decision evidence
-based instead of speculative.
+The legacy benchmark `python -m mlx_atomistic.benchmarks.dft_scf` reports
+small-grid Hartree, XC, kinetic, mixer, force, and FFT timings. Periodic
+Apple M5 Max SCF performance decisions and the reduction of complete 8-atom
+diamond Si SCF wall time from `152.291 s` (historical baseline) to `44.914 s`
+(paired diagnostic) are recorded in the
+[DFT performance decision ledger](./benchmarks/dft-performance-decisions-m5max.md).
