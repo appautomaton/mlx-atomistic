@@ -8,9 +8,19 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.dft._compact import _CompactLaneState
+from mlx_atomistic.dft._compact import (
+    _CompactBatchPolicy,
+    _CompactLaneState,
+    _remap_initial_coefficients,
+)
 from mlx_atomistic.dft._memory import _bounded_dft_allocator
-from mlx_atomistic.dft._periodic_davidson import solve_periodic_eigenproblem
+from mlx_atomistic.dft._periodic_davidson import (
+    _DavidsonEngine,
+    _DavidsonLaneRequest,
+    _initial_coefficients,
+)
+from mlx_atomistic.dft._periodic_davidson_scheduler import _DavidsonScheduler
+from mlx_atomistic.dft._periodic_execution import _detached_failure
 from mlx_atomistic.dft._periodic_hamiltonian import PeriodicKohnShamOperator
 from mlx_atomistic.dft._periodic_models import (
     PeriodicBandPointResult,
@@ -21,6 +31,7 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicFrozenDensity,
     PeriodicSCFResult,
 )
+from mlx_atomistic.dft._periodic_orthonormalization import _DAVIDSON_RANK_POLICY
 from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
     _periodic_local_potential_grid,
     _periodic_nonlocal_operator,
@@ -33,6 +44,9 @@ from mlx_atomistic.dft.periodic_gth import _ProjectorCache
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
+
+_BAND_WAVE_SIZE = 8
+_BAND_WARM_START_MAX_DISTANCE = 0.15
 
 
 @dataclass(frozen=True)
@@ -260,29 +274,43 @@ class _PeriodicBandController:
         total_start = perf_counter()
         with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
             reciprocal, effective_potential = self._build_effective_potential()
-            points: list[PeriodicBandPointResult] = []
-            solved_points: dict[
-                tuple[float, float, float],
-                tuple[int, PeriodicBandPointResult],
-            ] = {}
+            unique_indices: list[int] = []
+            first_by_vector: dict[tuple[float, float, float], int] = {}
+            reuse_source_by_index: dict[int, int] = {}
             for point_index, point in enumerate(self.request.band_path.points):
-                cached = solved_points.get(point.vector)
-                if cached is None:
-                    result = self._solve_point(
-                        point_index,
-                        point,
-                        reciprocal=reciprocal,
-                        effective_potential=effective_potential,
-                        projector_cache=projector_cache,
-                    )
-                    solved_points[point.vector] = (point_index, result)
+                first = first_by_vector.get(point.vector)
+                if first is None:
+                    first_by_vector[point.vector] = point_index
+                    unique_indices.append(point_index)
                 else:
-                    source_index, source = cached
+                    reuse_source_by_index[point_index] = first
+
+            solved_by_index: dict[int, PeriodicBandPointResult] = {}
+            warm_states: list[tuple[np.ndarray, _CompactLaneState]] = []
+            for wave_start in range(0, len(unique_indices), _BAND_WAVE_SIZE):
+                wave_indices = unique_indices[wave_start : wave_start + _BAND_WAVE_SIZE]
+                wave_results, wave_states = self._solve_wave(
+                    wave_indices,
+                    reciprocal=reciprocal,
+                    effective_potential=effective_potential,
+                    projector_cache=projector_cache,
+                    previous_states=warm_states,
+                )
+                solved_by_index.update(wave_results)
+                warm_states = wave_states
+
+            points: list[PeriodicBandPointResult] = []
+            for point_index, point in enumerate(self.request.band_path.points):
+                source_index = reuse_source_by_index.get(point_index)
+                if source_index is None:
+                    result = solved_by_index[point_index]
+                    self._emit_point_completed(point_index, result.eigen)
+                else:
                     result = self._reuse_point(
                         point_index,
                         point,
                         source_index=source_index,
-                        source=source,
+                        source=solved_by_index[source_index],
                     )
                 points.append(result)
         return self._finalize(tuple(points), total_start=total_start)
@@ -318,58 +346,128 @@ class _PeriodicBandController:
         self.timings["setup"] = (perf_counter() - start) * 1000.0
         return reciprocal, effective
 
-    def _solve_point(
+    def _warm_start_trial(
         self,
-        point_index: int,
         point: KPoint,
+        basis: PlaneWaveBasis,
+        previous_states: list[tuple[np.ndarray, _CompactLaneState]],
+    ) -> _CompactLaneState:
+        request = self.request
+        if previous_states:
+            vector = np.asarray(point.vector, dtype=np.float64)
+            nearest_distance, nearest_state = min(
+                (
+                    float(np.linalg.norm(vector - prev_vector)),
+                    prev_state,
+                )
+                for prev_vector, prev_state in previous_states
+            )
+            if nearest_distance <= _BAND_WARM_START_MAX_DISTANCE:
+                remapped = _remap_initial_coefficients(nearest_state, basis._layout)
+                try:
+                    rank = _DAVIDSON_RANK_POLICY.orthonormalize(
+                        remapped.values,
+                        required_count=request.solved_bands,
+                        max_count=min(
+                            request.solver_config.max_subspace_size,
+                            basis.active_count,
+                        ),
+                    )
+                except ValueError:
+                    pass
+                else:
+                    return basis._state_from_compact(rank.values)
+        return _initial_coefficients(basis, request.solved_bands)
+
+    def _solve_wave(
+        self,
+        wave_indices: list[int],
         *,
         reciprocal: ReciprocalGrid,
         effective_potential: mx.array,
         projector_cache: _ProjectorCache,
-    ) -> PeriodicBandPointResult:
+        previous_states: list[tuple[np.ndarray, _CompactLaneState]],
+    ) -> tuple[
+        dict[int, PeriodicBandPointResult],
+        list[tuple[np.ndarray, _CompactLaneState]],
+    ]:
         request = self.request
-        basis = PlaneWaveBasis.from_reduced_kpoint(
-            request.system.grid,
-            request.source.cutoff_hartree,
-            point.vector,
-            reciprocal_grid=reciprocal,
-            lane_label=f"band:kpoint:{point_index}",
-        )
-        if request.solved_bands > basis.active_count:
-            msg = (
-                f"n_bands plus guard_bands={request.solved_bands} exceeds active "
-                f"basis size {basis.active_count} at path point {point_index}"
+        bases_by_index: dict[int, PlaneWaveBasis] = {}
+        requests: list[_DavidsonLaneRequest] = []
+        for point_index in wave_indices:
+            point = request.band_path.points[point_index]
+            basis = PlaneWaveBasis.from_reduced_kpoint(
+                request.system.grid,
+                request.source.cutoff_hartree,
+                point.vector,
+                reciprocal_grid=reciprocal,
+                lane_label=f"band:kpoint:{point_index}",
             )
-            raise ValueError(msg)
-        nonlocal_operator = _periodic_nonlocal_operator(
-            request.system.pseudopotentials,
-            basis,
-            request.system.positions,
-            cache=projector_cache,
+            if request.solved_bands > basis.active_count:
+                msg = (
+                    f"n_bands plus guard_bands={request.solved_bands} exceeds active "
+                    f"basis size {basis.active_count} at path point {point_index}"
+                )
+                raise ValueError(msg)
+            nonlocal_operator = _periodic_nonlocal_operator(
+                request.system.pseudopotentials,
+                basis,
+                request.system.positions,
+                cache=projector_cache,
+            )
+            operator = PeriodicKohnShamOperator._from_shared_potential(
+                basis,
+                effective_potential,
+                nonlocal_operator,
+                request.observer,
+            )
+            trial = self._warm_start_trial(point, basis, previous_states)
+            bases_by_index[point_index] = basis
+            self._emit_point_started(point_index, point)
+            requests.append(
+                _DavidsonLaneRequest(
+                    lane_id=basis._layout.lane_id,
+                    operator=operator,
+                    n_bands=request.solved_bands,
+                    config=request.solver_config,
+                    trial=trial,
+                    observer=request.observer,
+                    trial_is_orthonormal=True,
+                )
+            )
+        policy = _CompactBatchPolicy(
+            batch_cap=_BAND_WAVE_SIZE,
+            shape_policy="finite-buckets",
         )
-        operator = PeriodicKohnShamOperator._from_shared_potential(
-            basis,
-            effective_potential,
-            nonlocal_operator,
-            request.observer,
-        )
-        self._emit_point_started(point_index, point)
+        engine = _DavidsonEngine(scheduler=_DavidsonScheduler(policy=policy))
         start = perf_counter()
-        eigen = solve_periodic_eigenproblem(
-            operator,
-            n_bands=request.solved_bands,
-            config=request.solver_config,
-            observer=request.observer,
-        )
+        outcome = engine.solve(requests)
         self.timings["eigensolver"] += (perf_counter() - start) * 1000.0
-        eigen = self._trim_guard_bands(eigen, basis)
-        self._validate_point_result(point_index, eigen)
-        self._emit_point_completed(point_index, eigen)
-        return PeriodicBandPointResult(
-            requested_kpoint=point,
-            basis=basis,
-            eigen=eigen,
-        )
+        if outcome.failures:
+            first_failed = next(
+                lane_req.lane_id
+                for lane_req in requests
+                if lane_req.lane_id in outcome.failures
+            )
+            raise _detached_failure(outcome.failures[first_failed]) from None
+
+        results: dict[int, PeriodicBandPointResult] = {}
+        wave_states: list[tuple[np.ndarray, _CompactLaneState]] = []
+        for point_index in wave_indices:
+            point = request.band_path.points[point_index]
+            basis = bases_by_index[point_index]
+            raw_eigen = outcome.result_for(basis._layout.lane_id)
+            compact = raw_eigen._compact_coefficients
+            if isinstance(compact, _CompactLaneState):
+                wave_states.append((np.asarray(point.vector, dtype=np.float64), compact))
+            eigen = self._trim_guard_bands(raw_eigen, basis)
+            self._validate_point_result(point_index, eigen)
+            results[point_index] = PeriodicBandPointResult(
+                requested_kpoint=point,
+                basis=basis,
+                eigen=eigen,
+            )
+        return results, wave_states
 
     def _trim_guard_bands(
         self,
@@ -385,6 +483,11 @@ class _PeriodicBandController:
             raise RuntimeError(msg)
         residuals = eigen.residuals[: request.requested_bands]
         converged = bool(mx.all(residuals <= request.solver_config.tolerance))
+        eig_f64 = (
+            None
+            if eigen._eigenvalues_float64 is None
+            else eigen._eigenvalues_float64[: request.requested_bands]
+        )
         return PeriodicEigenResult._from_compact(
             eigenvalues=eigen.eigenvalues[: request.requested_bands],
             compact_coefficients=basis._state_from_compact(
@@ -397,6 +500,7 @@ class _PeriodicBandController:
             converged=converged,
             subspace_size=eigen.subspace_size,
             restart_count=eigen.restart_count,
+            eigenvalues_float64=eig_f64,
         )
 
     def _reuse_point(

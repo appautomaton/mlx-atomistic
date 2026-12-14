@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import inspect
 import json
-import subprocess
-import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from time import perf_counter
@@ -13,12 +10,28 @@ from typing import Any
 
 import numpy as np
 
-from mlx_atomistic._artifact_identity import canonical_json_bytes, sha256_bytes
+from mlx_atomistic.benchmarks._dft_eos_runner_core import (
+    FULL_INDICES as _FULL_INDICES,
+)
+from mlx_atomistic.benchmarks._dft_eos_runner_core import (
+    SCREEN_INDICES as _SCREEN_INDICES,
+)
+from mlx_atomistic.benchmarks._dft_eos_runner_core import (
+    build_point_spec,
+    build_scf_config,
+    fit_profile_rows,
+    implementation_fingerprint,
+    load_matching_point,
+    run_bounded_point_subprocess,
+    shape_comparison,
+    summarize_scf_point_result,
+    triad_assessment,
+    write_atomic,
+)
 from mlx_atomistic.benchmarks.dft_eos import summarize_eos_point_identities
 from mlx_atomistic.benchmarks.dft_silicon import ANGSTROM_TO_BOHR
 from mlx_atomistic.benchmarks.dft_silicon_eos import (
     EOS_REPORT_SCHEMA,
-    HARTREE_TO_EV,
     REFERENCE_SHA256,
     compare_eos_convergence,
     compare_fit_to_reference,
@@ -33,6 +46,8 @@ MEMORY_LIMIT_BYTES = 40_000_000_000
 _LEGACY_POINT_IMPLEMENTATION_FINGERPRINTS = {
     "135c531070bb09982ccc5dcc824baca699c5b9efe4ea41882286695d50d85dd7",
 }
+_KPOINT_SPOT_CHECK_THRESHOLD_MEV_PER_ATOM = 1.0
+_write_atomic = write_atomic
 
 PROFILE_SPECS: dict[str, dict[str, Any]] = {
     "baseline": {
@@ -65,27 +80,17 @@ PROFILE_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
-_SCREEN_INDICES = (2, 3, 4)
-_FULL_INDICES = tuple(range(7))
-_KPOINT_SPOT_CHECK_THRESHOLD_MEV_PER_ATOM = 1.0
-
-
-def _write_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_bytes(canonical_json_bytes(dict(payload)))
-    temporary.replace(path)
-
 
 def _implementation_fingerprint() -> str:
-    contract = {
-        "schema_version": "mlx-atomistic.silicon-eos-point-execution.v1",
-        "point_schema": POINT_SCHEMA,
-        "profiles": PROFILE_SPECS,
-        "scf_config_source": inspect.getsource(_scf_config),
-        "point_execution_source": inspect.getsource(run_silicon_eos_point),
-    }
-    return sha256_bytes(canonical_json_bytes(contract))
+    return implementation_fingerprint(
+        schema_version="mlx-atomistic.silicon-eos-point-execution.v1",
+        point_schema=POINT_SCHEMA,
+        profiles=PROFILE_SPECS,
+        source_callables={
+            "scf_config_source": _scf_config,
+            "point_execution_source": run_silicon_eos_point,
+        },
+    )
 
 
 def _point_spec(
@@ -97,21 +102,22 @@ def _point_spec(
     lattice_angstrom: float,
     implementation_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    spec = {
-        "workload_fingerprint": workload_fingerprint,
-        "runtime_fingerprint": runtime_fingerprint,
-        "eos_implementation_fingerprint": (
-            _implementation_fingerprint()
-            if implementation_fingerprint is None
-            else implementation_fingerprint
-        ),
-        "reference_sha256": REFERENCE_SHA256,
-        "profile": profile,
-        "volume_index": volume_index,
-        "lattice_constant_angstrom": lattice_angstrom,
-        **PROFILE_SPECS[profile],
-    }
-    return {**spec, "point_fingerprint": sha256_bytes(canonical_json_bytes(spec))}
+    return build_point_spec(
+        {
+            "workload_fingerprint": workload_fingerprint,
+            "runtime_fingerprint": runtime_fingerprint,
+            "eos_implementation_fingerprint": (
+                _implementation_fingerprint()
+                if implementation_fingerprint is None
+                else implementation_fingerprint
+            ),
+            "reference_sha256": REFERENCE_SHA256,
+            "profile": profile,
+            "volume_index": volume_index,
+            "lattice_constant_angstrom": lattice_angstrom,
+            **PROFILE_SPECS[profile],
+        }
+    )
 
 
 def _scf_config(
@@ -119,28 +125,10 @@ def _scf_config(
     *,
     max_batch_transient_bytes: int,
 ) -> Any:
-    from mlx_atomistic.dft import PeriodicDavidsonConfig, PeriodicSCFConfig
-
-    scf = manifest["solver"]["scf"]
-    davidson = manifest["solver"]["davidson"]
-    return PeriodicSCFConfig(
-        max_iterations=int(scf["max_iterations"]),
-        min_iterations=int(scf["min_iterations"]),
-        density_tolerance=float(scf["density_tolerance"]),
-        energy_tolerance=float(scf["energy_tolerance_hartree"]),
-        orbital_tolerance=float(scf["orbital_tolerance"]),
-        mixing_beta=float(scf["mixing_beta"]),
-        mixer=str(scf["mixer"]),
+    return build_scf_config(
+        manifest,
         max_batch_transient_bytes=max_batch_transient_bytes,
-        adaptive_eigensolver_tolerance=bool(scf.get("adaptive_eigensolver_tolerance", True)),
-        initial_eigensolver_tolerance=float(scf.get("initial_eigensolver_tolerance", 1.0e-2)),
-        eigensolver_tolerance_scale=float(scf.get("eigensolver_tolerance_scale", 0.1)),
-        davidson=PeriodicDavidsonConfig(
-            max_iterations=int(davidson["max_iterations"]),
-            tolerance=float(davidson["tolerance"]),
-            max_subspace_size=int(davidson["max_subspace_size"]),
-            preconditioner_floor=float(davidson["preconditioner_floor"]),
-        ),
+        adaptive_defaults=True,
     )
 
 
@@ -208,10 +196,14 @@ def run_silicon_eos_point(
     )
     mx.synchronize()
     elapsed = perf_counter() - started
-    electron_error = abs(float(result.electron_count) - float(system_values["electron_count"]))
-    maximum_overlap = max(float(item.eigen.orthonormality_error) for item in result.owned_kpoints)
-    maximum_residual = max(
-        float(np.max(np.asarray(item.eigen.residuals))) for item in result.owned_kpoints
+    result_payload, electron_error, maximum_overlap, maximum_residual = (
+        summarize_scf_point_result(
+            result,
+            expected_electrons=float(system_values["electron_count"]),
+            observer=observer,
+            elapsed_wall_seconds=elapsed,
+            energy_key="total_energy_hartree",
+        )
     )
     gates = manifest["numerical_gates"]
     numerical_passed = bool(
@@ -221,7 +213,6 @@ def run_silicon_eos_point(
         and maximum_overlap <= float(gates["orthonormality_max"])
         and maximum_residual <= float(manifest["solver"]["davidson"]["tolerance"])
     )
-    observation = observer.snapshot()
     payload = {
         "schema_version": POINT_SCHEMA,
         "status": "ok" if numerical_passed else "failed",
@@ -235,65 +226,30 @@ def run_silicon_eos_point(
             "electrons": int(system_values["electron_count"]),
             "atoms": int(system_values["atom_count"]),
         },
-        "result": {
-            "total_energy_hartree": float(result.total_energy),
-            "converged": bool(result.converged),
-            "scf_iterations": int(result.iterations),
-            "electron_count": float(result.electron_count),
-            "electron_count_error": electron_error,
-            "maximum_orbital_residual": maximum_residual,
-            "maximum_orthonormality_error": maximum_overlap,
-            "density_residual": float(result.density_residual),
-            "energy_delta_hartree": (
-                None if result.energy_delta is None else float(result.energy_delta)
-            ),
-            "explicit_kpoint_count": len(result.kpoints),
-            "representative_kpoint_count": len(result.owned_kpoints),
-            "elapsed_wall_seconds": elapsed,
-            "timings_ms": dict(result.timings),
-            "observation": {
-                "total_elapsed_seconds": observation["total_elapsed_seconds"],
-                "phase_seconds": observation["phase_seconds"],
-                "work_counters": observation["work_counters"],
-                "memory": observation["memory"],
-            },
-        },
+        "result": result_payload,
     }
-    output = Path(out)
-    _write_atomic(output, payload)
+    _write_atomic(Path(out), payload)
     return payload
 
 
 def _triad_assessment(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    if len(rows) != 3:
-        return {"status": "blocked", "blocker": "central_triad_incomplete", "passed": False}
-    ordered = sorted(rows, key=lambda row: int(row["point"]["volume_index"]))
-    if [row["point"]["volume_index"] for row in ordered] != list(_SCREEN_INDICES):
-        return {"status": "blocked", "blocker": "central_triad_indices_mismatch", "passed": False}
-    numerical = all(row.get("numerical_passed") is True for row in ordered)
-    energies = [float(row["result"]["total_energy_hartree"]) for row in ordered]
-    convex = energies[1] < energies[0] and energies[1] < energies[2]
-    return {
-        "status": "ok" if numerical and convex else "failed",
-        "passed": numerical and convex,
-        "numerical_passed": numerical,
-        "center_is_local_minimum": convex,
-        "energies_hartree": energies,
-    }
+    return triad_assessment(
+        rows,
+        screen_indices=_SCREEN_INDICES,
+        separate_index_mismatch_blocker=True,
+    )
 
 
 def _fit_profile(rows: Sequence[Mapping[str, Any]], atom_count: int) -> dict[str, Any]:
-    ordered = sorted(rows, key=lambda row: int(row["point"]["volume_index"]))
-    if len(ordered) != 7 or [row["point"]["volume_index"] for row in ordered] != list(
-        _FULL_INDICES
-    ):
-        return {"status": "blocked", "blocker": "seven_point_profile_incomplete"}
-    if not all(row.get("numerical_passed") is True for row in ordered):
-        return {"status": "blocked", "blocker": "profile_contains_failed_scf"}
-    return fit_cubic_silicon_eos(
-        [float(row["point"]["lattice_constant_angstrom"]) for row in ordered],
-        [float(row["result"]["total_energy_hartree"]) for row in ordered],
+    return fit_profile_rows(
+        rows,
+        profile=None,
         atom_count=atom_count,
+        energy_key="total_energy_hartree",
+        fit_fn=fit_cubic_silicon_eos,
+        full_indices=_FULL_INDICES,
+        incomplete_blocker="seven_point_profile_incomplete",
+        failed_scf_blocker="profile_contains_failed_scf",
     )
 
 
@@ -305,36 +261,16 @@ def _kpoint_spot_check(
 ) -> dict[str, Any]:
     """Compare the central 8-cubed energy shape with the admitted 6-cubed baseline."""
 
-    baseline = sorted(baseline_rows, key=lambda row: int(row["point"]["volume_index"]))
-    candidate = sorted(kpoint_rows, key=lambda row: int(row["point"]["volume_index"]))
-    expected = list(_SCREEN_INDICES)
-    if (
-        [row["point"]["volume_index"] for row in baseline] != expected
-        or [row["point"]["volume_index"] for row in candidate] != expected
-        or not all(row.get("numerical_passed") is True for row in [*baseline, *candidate])
-    ):
-        return {
-            "status": "blocked",
-            "blocker": "central_kpoint_spot_check_incomplete",
-            "passed": False,
-        }
-    baseline_energy = np.asarray([float(row["result"]["total_energy_hartree"]) for row in baseline])
-    candidate_energy = np.asarray(
-        [float(row["result"]["total_energy_hartree"]) for row in candidate]
+    return shape_comparison(
+        baseline_rows,
+        kpoint_rows,
+        atom_count=atom_count,
+        threshold_mev_per_atom=_KPOINT_SPOT_CHECK_THRESHOLD_MEV_PER_ATOM,
+        screen_indices=_SCREEN_INDICES,
+        energy_key="total_energy_hartree",
+        scope="central_three_volume_energy_shape",
+        incomplete_blocker="central_kpoint_spot_check_incomplete",
     )
-    baseline_shape = baseline_energy - baseline_energy[1]
-    candidate_shape = candidate_energy - candidate_energy[1]
-    maximum_change = float(
-        np.max(np.abs(candidate_shape - baseline_shape)) * HARTREE_TO_EV * 1000.0 / atom_count
-    )
-    passed = maximum_change <= _KPOINT_SPOT_CHECK_THRESHOLD_MEV_PER_ATOM
-    return {
-        "status": "ok" if passed else "failed",
-        "scope": "central_three_volume_energy_shape",
-        "passed": passed,
-        "metrics": {"curve_max_mev_per_atom": maximum_change},
-        "thresholds": {"curve_max_mev_per_atom": _KPOINT_SPOT_CHECK_THRESHOLD_MEV_PER_ATOM},
-    }
 
 
 def build_silicon_eos_report(
@@ -484,30 +420,14 @@ def _load_matching_point(
     path: Path,
     expected: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    payload = json.loads(path.read_text())
-    point = payload.get("point", {})
-    if payload.get("schema_version") != POINT_SCHEMA or not isinstance(point, dict):
-        raise ValueError(f"refusing mismatched silicon EOS point artifact: {path}")
-    if point.get("point_fingerprint") == expected["point_fingerprint"]:
-        return payload
-    identity_keys = set(expected).difference(
-        {"eos_implementation_fingerprint", "point_fingerprint"}
+    return load_matching_point(
+        path,
+        expected,
+        point_schema=POINT_SCHEMA,
+        material_label="silicon",
+        legacy_implementation_fingerprints=_LEGACY_POINT_IMPLEMENTATION_FINGERPRINTS,
+        legacy_match_mode="silicon",
     )
-    same_science_identity = all(point.get(key) == expected[key] for key in identity_keys)
-    if same_science_identity:
-        for implementation_fingerprint in _LEGACY_POINT_IMPLEMENTATION_FINGERPRINTS:
-            legacy_spec = {
-                key: value
-                for key, value in expected.items()
-                if key not in {"eos_implementation_fingerprint", "point_fingerprint"}
-            }
-            legacy_spec["eos_implementation_fingerprint"] = implementation_fingerprint
-            legacy_fingerprint = sha256_bytes(canonical_json_bytes(legacy_spec))
-            if point.get("point_fingerprint") == legacy_fingerprint:
-                return payload
-    raise ValueError(f"refusing mismatched silicon EOS point artifact: {path}")
 
 
 def _summarize_existing_points(
@@ -636,44 +556,20 @@ def run_silicon_eos_validation(
         if existing is not None:
             reports.append(existing)
             continue
-        point_root.mkdir(parents=True, exist_ok=True)
-        trace_path = point_root / "memory.json"
-        command = [
-            sys.executable,
-            "scripts/run_bounded_process.py",
-            "--max-bytes",
-            str(MEMORY_LIMIT_BYTES),
-            "--poll-seconds",
-            "0.25",
-            "--timeout-seconds",
-            str(spec["timeout_seconds"]),
-            "--trace-out",
-            str(trace_path),
-            "--",
-            sys.executable,
-            "-m",
-            "mlx_atomistic.benchmarks.dft_silicon",
-            "eos-point",
-            "--manifest",
-            str(manifest_path),
-            "--gth-source",
-            str(gth_source),
-            "--profile",
-            profile,
-            "--volume-index",
-            str(index),
-            "--out",
-            str(point_path),
-        ]
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
+        ok, _failure, completed = run_bounded_point_subprocess(
+            point_root=point_root,
+            report_path=point_path,
+            module_name="mlx_atomistic.benchmarks.dft_silicon",
+            manifest_path=Path(manifest_path),
+            profile=profile,
+            volume_index=index,
+            memory_limit_bytes=MEMORY_LIMIT_BYTES,
+            timeout_seconds=float(spec["timeout_seconds"]),
+            extra_point_args=("--gth-source", str(gth_source)),
+            include_stdout=True,
+            include_memory_trace=True,
         )
-        (point_root / "stdout.txt").write_text(completed.stdout)
-        (point_root / "stderr.txt").write_text(completed.stderr)
-        if completed.returncode != 0 or not point_path.is_file():
+        if not ok:
             failure = {
                 "schema_version": EOS_REPORT_SCHEMA,
                 "status": "failed",
@@ -683,7 +579,7 @@ def run_silicon_eos_validation(
                 "failed_point_ordinal": ordinal,
                 "failed_point": spec,
                 "returncode": completed.returncode,
-                "memory_trace": str(trace_path),
+                "memory_trace": str(point_root / "memory.json"),
             }
             _write_atomic(output / "report.json", failure)
             return failure

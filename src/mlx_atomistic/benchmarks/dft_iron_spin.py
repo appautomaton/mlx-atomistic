@@ -29,6 +29,7 @@ from mlx_atomistic.dft import (
     PeriodicSCFConfig,
     RuntimeObserver,
     cubic_reciprocal_symmetry_operations,
+    periodic_scf_calculation_contract,
     read_gth,
     reciprocal_symmetry_operations_for_cell,
     reduce_kpoint_mesh_by_symmetry,
@@ -497,25 +498,35 @@ def run_iron_spin_point(
         positions,
         pseudo,
     )
+    mesh = _kpoint_mesh(
+        workload,
+        int(spec["kpoint_size"]),
+        mode=kpoint_mode,
+    )
+    scf_config = _scf_config(
+        spec,
+        polarized=polarized,
+        initial_magnetization=float(
+            workload["physics"]["initial_magnetization_per_cell"]
+        ),
+    )
+    calculation_contract = periodic_scf_calculation_contract(
+        system,
+        cutoff_hartree=float(spec["cutoff_hartree"]),
+        kpoint_mesh=mesh,
+        n_bands=int(spec["n_bands"]),
+        config=scf_config,
+    )
+    calculation_fingerprint = sha256_bytes(canonical_json_bytes(calculation_contract))
     observer = RuntimeObserver(synchronize=mx.synchronize, detail_events=False)
     mx.synchronize()
     started = perf_counter()
     result = run_periodic_scf(
         system,
         cutoff_hartree=float(spec["cutoff_hartree"]),
-        kpoint_mesh=_kpoint_mesh(
-            workload,
-            int(spec["kpoint_size"]),
-            mode=kpoint_mode,
-        ),
+        kpoint_mesh=mesh,
         n_bands=int(spec["n_bands"]),
-        config=_scf_config(
-            spec,
-            polarized=polarized,
-            initial_magnetization=float(
-                workload["physics"]["initial_magnetization_per_cell"]
-            ),
-        ),
+        config=scf_config,
         observer=observer,
     )
     mx.synchronize()
@@ -523,9 +534,12 @@ def run_iron_spin_point(
     moment = None if result.integrated_magnetization is None else result.integrated_magnetization
     source_fingerprints = build_source_fingerprints()
     source_fingerprints["material_protocol"] = _material_protocol_record()
+    runtime_fingerprint = str(source_fingerprints["runtime_fingerprint"])
     payload: dict[str, object] = {
         "schema_version": POINT_SCHEMA,
         "workload_fingerprint": workload["workload_fingerprint"],
+        "runtime_fingerprint": runtime_fingerprint,
+        "calculation_fingerprint": calculation_fingerprint,
         "profile": profile,
         "polarized": polarized,
         "kpoint_mode": kpoint_mode,
@@ -572,6 +586,33 @@ def _point_name(
 ) -> str:
     base = f"{profile}-{'spin' if polarized else 'unpolarized'}"
     return base if kpoint_mode == "reduced" else f"{base}-{kpoint_mode}"
+
+
+def _summarize_point_fingerprints(
+    points: Mapping[str, Mapping[str, Any]],
+) -> dict[str, object]:
+    """Roll up runtime and calculation fingerprints across validation points."""
+
+    runtime_values: set[str] = set()
+    calculation_by_point: dict[str, str] = {}
+    for name, point in sorted(points.items()):
+        runtime_value = point.get("runtime_fingerprint")
+        if runtime_value is None:
+            source_map = point.get("source_fingerprints")
+            if isinstance(source_map, Mapping):
+                runtime_value = source_map.get("runtime_fingerprint")
+        if runtime_value is not None:
+            runtime_values.add(str(runtime_value))
+        calculation_value = point.get("calculation_fingerprint")
+        if calculation_value is not None:
+            calculation_by_point[name] = str(calculation_value)
+    runtime_list = sorted(runtime_values)
+    return {
+        "runtime_fingerprint": runtime_list[0] if len(runtime_list) == 1 else None,
+        "runtime_fingerprints": runtime_list,
+        "calculation_fingerprint": calculation_by_point.get("selected-spin"),
+        "calculation_fingerprints": calculation_by_point,
+    }
 
 
 def _load_matching_point(
@@ -730,6 +771,7 @@ def run_iron_spin_validation(
         "status": "verified" if all(gates.values()) else "failed",
         "verified": all(gates.values()),
         "workload_fingerprint": workload["workload_fingerprint"],
+        **_summarize_point_fingerprints(points),
         "gates": gates,
         "symmetry_oracle": {
             "reduced_free_energy_hartree": selected.get("free_energy_hartree"),

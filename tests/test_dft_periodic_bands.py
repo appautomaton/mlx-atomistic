@@ -160,15 +160,14 @@ def test_periodic_band_path_reuses_exact_kpoint_eigensolve(
             KPoint((0.0, 0.0, 0.0), label="repeat", coordinate_system="reduced"),
         ]
     )
-    solve_calls = 0
-    original_solve = _periodic_band.solve_periodic_eigenproblem
+    solved_lanes: list[tuple[str, ...]] = []
+    original_solve = _periodic_band._DavidsonEngine.solve
 
-    def counted_solve(*args, **kwargs):
-        nonlocal solve_calls
-        solve_calls += 1
-        return original_solve(*args, **kwargs)
+    def counted_solve(self, requests):
+        solved_lanes.append(tuple(request.lane_id for request in requests))
+        return original_solve(self, requests)
 
-    monkeypatch.setattr(_periodic_band, "solve_periodic_eigenproblem", counted_solve)
+    monkeypatch.setattr(_periodic_band._DavidsonEngine, "solve", counted_solve)
     events: list[dict[str, object]] = []
     bands = run_periodic_band_structure(
         system,
@@ -184,12 +183,91 @@ def test_periodic_band_path_reuses_exact_kpoint_eigensolve(
         for event in events
         if event["event"] == "band_kpoint" and event["status"] == "completed"
     ]
-    assert solve_calls == 2
+    assert sum(len(wave) for wave in solved_lanes) == 2
+    assert len(solved_lanes) == 1
     assert bands.points[0].basis is bands.points[2].basis
     assert bands.points[0].eigen is bands.points[2].eigen
     assert bands.points[2].requested_kpoint.label == "repeat"
     assert len(completed) == 3
     assert completed[2]["reused_from_point_index"] == 0
+
+
+def test_periodic_band_batched_waves_and_warm_start_match_serial_oracle(
+    converged_gamma_scf,
+):
+    from mlx_atomistic.dft import (
+        PeriodicKohnShamOperator,
+        PlaneWaveBasis,
+        ProductionPBEExchangeCorrelation,
+        solve_periodic_eigenproblem,
+    )
+    from mlx_atomistic.dft.grids import ReciprocalGrid
+    from mlx_atomistic.dft.periodic_gth import (
+        PeriodicGTHNonlocalOperator,
+        gth_local_potential_grid,
+    )
+    from mlx_atomistic.dft.potentials import hartree_potential
+
+    system, scf_result = converged_gamma_scf
+    # 11 unique k-points spans two waves (8 + 3) and exercises cross-wave warm-start.
+    path = BandPath.line(
+        (0.0, 0.0, 0.0),
+        (0.4, 0.2, 0.0),
+        count=11,
+        coordinate_system="reduced",
+    )
+    solver_config = PeriodicDavidsonConfig(
+        max_iterations=40,
+        tolerance=1.0e-5,
+        max_subspace_size=24,
+    )
+    bands = run_periodic_band_structure(
+        system,
+        scf_result,
+        path,
+        n_bands=2,
+        config=solver_config,
+    )
+    reciprocal = ReciprocalGrid.from_real_space(system.grid)
+    gamma_basis = PlaneWaveBasis(system.grid, 2.5, reciprocal_grid=reciprocal)
+    local_pot = gth_local_potential_grid(
+        system.pseudopotentials,
+        gamma_basis,
+        system.positions,
+    )
+    hartree = hartree_potential(scf_result.density, system.grid)
+    xc = ProductionPBEExchangeCorrelation().evaluate(scf_result.density, system.grid)
+    effective = mx.array(local_pot + hartree + xc.potential)
+    serial_eigenvalues = []
+    for point in path.points:
+        basis = PlaneWaveBasis.from_reduced_kpoint(
+            system.grid,
+            2.5,
+            point.vector,
+            reciprocal_grid=reciprocal,
+        )
+        nonlocal_op = PeriodicGTHNonlocalOperator(
+            system.pseudopotentials,
+            basis,
+            system.positions,
+        )
+        op = PeriodicKohnShamOperator(basis, effective, nonlocal_op)
+        serial_eigenvalues.append(
+            np.asarray(
+                solve_periodic_eigenproblem(
+                    op,
+                    n_bands=2,
+                    config=solver_config,
+                ).eigenvalues,
+                dtype=np.float64,
+            )
+        )
+
+    np.testing.assert_allclose(
+        np.asarray(bands.eigenvalues, dtype=np.float64),
+        np.asarray(serial_eigenvalues, dtype=np.float64),
+        atol=1.0e-6,
+    )
 
 
 def test_periodic_guard_bands_are_solved_but_not_published(converged_gamma_scf):

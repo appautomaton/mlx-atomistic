@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,57 @@ CONVERGENCE_THRESHOLDS = {
     "bulk_derivative_relative": 0.10,
 }
 DEFAULT_VOLUME_FACTORS = (0.94, 0.96, 0.98, 1.0, 1.02, 1.04, 1.06)
+
+
+@dataclass(frozen=True)
+class MaterialEOSSpec:
+    """Declarative reference and fit specification for one cubic material EOS."""
+
+    reference_filename: str
+    reference_schema: str
+    reference_sha256: str
+    report_schema: str
+    material: Mapping[str, str]
+    default_atom_count: int
+
+    def reference_path(self) -> Path:
+        """Return the path to the pinned JSON reference bundle."""
+
+        return Path(__file__).with_name("data") / self.reference_filename
+
+    def load_references(self) -> dict[str, Any]:
+        """Load and validate the pinned material EOS reference bundle."""
+
+        return load_eos_reference_bundle(
+            self.reference_path(),
+            expected_sha256=self.reference_sha256,
+            expected_schema=self.reference_schema,
+            expected_material=self.material,
+        )
+
+    def validation_lattice_constants(
+        self,
+        references: Mapping[str, Any] | None = None,
+    ) -> list[float]:
+        """Return the seven conventional-cell lattice constants for validation."""
+
+        payload = self.load_references() if references is None else references
+        return cubic_validation_lattice_constants(payload)
+
+    def fit_cubic(
+        self,
+        lattice_constants_angstrom: Sequence[float],
+        energies_hartree: Sequence[float],
+        *,
+        atom_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Fit a conventional cubic-cell EOS from total or free energies."""
+
+        return fit_cubic_eos(
+            lattice_constants_angstrom,
+            energies_hartree,
+            atom_count=self.default_atom_count if atom_count is None else atom_count,
+        )
 
 
 def summarize_eos_point_identities(

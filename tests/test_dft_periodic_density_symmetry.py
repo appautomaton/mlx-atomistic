@@ -93,6 +93,32 @@ def test_density_symmetry_plan_groups_point_group_orbits_by_owner():
 
     np.testing.assert_allclose(np.asarray(observed), expected, atol=2.0e-5)
 
+    take_calls = 0
+    original_take = mx.take
+
+    def counted_take(*args, **kwargs):
+        nonlocal take_calls
+        take_calls += 1
+        return original_take(*args, **kwargs)
+
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(mx, "take", counted_take)
+        bucketed = plan.expand_all(owner_densities)
+        mx.eval(bucketed)
+    finally:
+        mp.undo()
+
+    # Single-pass permutation gathers are bounded by unique non-identity operations.
+    assert take_calls <= len(plan.permutations)
+    assert take_calls < sum(len(terms) for terms in plan.terms_by_explicit_index)
+    np.testing.assert_allclose(
+        np.asarray(bucketed, dtype=np.float64),
+        np.asarray(observed, dtype=np.float64),
+        atol=1.0e-5,
+        rtol=1.0e-6,
+    )
+
 
 def test_density_symmetry_plan_combines_time_reversal_partner_orbits():
     identity = (((1, 0, 0), (0, 1, 0), (0, 0, 1)),)

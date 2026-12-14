@@ -471,3 +471,124 @@ def test_periodic_stress_fails_closed_on_collinear_spin_config_and_state():
             kpoint_mesh=mesh,
             base_result=spin_result,
         )
+
+
+def test_periodic_analytic_stress_chunked_kpoints_and_upf_match_oracles():
+    from mlx_atomistic.dft import (
+        MonkhorstPackGrid,
+        NonlocalProjectorData,
+        RadialGrid,
+        run_periodic_scf,
+    )
+    from mlx_atomistic.dft._periodic_analytic_stress import (
+        _PeriodicAnalyticStressGraph,
+    )
+    from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+
+    # Verify chunked k-point AD matches unchunked graph across >8 owned k-points.
+    system = _small_silicon_system()
+    # 3x3x2 = 18 k-points -> 9 owned representatives with time-reversal (> chunk size 8).
+    mesh = MonkhorstPackGrid((3, 3, 2))
+    scf_config = PeriodicSCFConfig(
+        max_iterations=25,
+        density_tolerance=2.0e-4,
+        energy_tolerance=2.0e-5,
+        orbital_tolerance=2.0e-4,
+    )
+    base_scf = run_periodic_scf(
+        system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=scf_config,
+    )
+    assert base_scf.converged
+    assert len(base_scf.owned_kpoints) > 8
+    analytic = periodic_analytic_stress(
+        system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=scf_config,
+        base_result=base_scf,
+    )
+    graph = _PeriodicAnalyticStressGraph(
+        system,
+        base_scf,
+        ProductionPBEExchangeCorrelation(),
+    )
+    zero = mx.zeros((3, 3), dtype=mx.float32)
+    unchunked_grad = mx.grad(lambda s: graph.energy_terms(s).total)(zero)
+    mx.eval(unchunked_grad)
+    from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_stress
+
+    raw = -np.asarray(unchunked_grad, dtype=np.float64) / graph.base_volume
+    raw += periodic_ewald_stress(system.charges, system.positions, system.grid.cell)
+    expected_stress = 0.5 * (raw + raw.T)
+    np.testing.assert_allclose(analytic.stress, expected_stress, atol=2.0e-6)
+
+    # Verify analytic UPF stress matches frozen-variational FD stress.
+    gth = system.pseudopotential
+    radii = np.linspace(0.0, 12.0, 4001, dtype=np.float64)
+    dr = float(radii[1] - radii[0])
+    local_grid = RadialGrid(
+        radii,
+        gth.local_potential(radii),
+        integration_weights=np.full(radii.shape, dr),
+    )
+    upf = PseudopotentialData(
+        element="Si",
+        format=PseudopotentialFormat.UPF,
+        valence_charge=4.0,
+        local_grid=local_grid,
+        nonlocal_projectors=(
+            NonlocalProjectorData(
+                angular_momentum=0,
+                values=tuple(radii * np.exp(-0.75 * radii**2)),
+                radial_grid=local_grid,
+                metadata={"radial_representation": "r_beta"},
+            ),
+            NonlocalProjectorData(
+                angular_momentum=1,
+                values=tuple(radii**2 * np.exp(-0.85 * radii**2)),
+                radial_grid=local_grid,
+                metadata={"radial_representation": "r_beta"},
+            ),
+        ),
+        nonlocal_coupling_matrix=((1.1, 0.0), (0.0, 0.6)),
+        metadata={
+            "version": "stress-test-upf",
+            "pseudo_type": "NC",
+            "relativistic": "scalar",
+            "functional": "PBE",
+            "is_ultrasoft": False,
+            "is_paw": False,
+            "has_so": False,
+            "core_correction": False,
+        },
+    )
+    upf_system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((1.2, 1.8, 2.4),),
+        upf,
+    )
+    upf_fd = periodic_finite_difference_stress(
+        upf_system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=_mesh(),
+        n_bands=2,
+        config=PeriodicStressConfig(mode="isotropic"),
+        scf_config=scf_config,
+    )
+    upf_analytic = periodic_analytic_stress(
+        upf_system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=_mesh(),
+        n_bands=2,
+        config=PeriodicStressConfig(mode="isotropic"),
+        scf_config=scf_config,
+        base_result=upf_fd.base_scf,
+    )
+    assert upf_analytic.pressure == pytest.approx(upf_fd.pressure, abs=5.0e-6)

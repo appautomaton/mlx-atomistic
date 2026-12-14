@@ -174,3 +174,133 @@ def test_bcc_primitive_symmetry_preserves_metric_and_exact_unfolded_weights():
     }
     assert len(iron_spin._kpoint_mesh(prepared_mesh, 3, mode="full").points) == 54
     assert len(iron_spin._kpoint_mesh(prepared_mesh, 3, mode="reduced").points) < 54
+
+
+def test_iron_spin_point_and_validation_publish_top_level_fingerprints(
+    tmp_path,
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    prepared = prepare_iron_spin_workload(
+        gth_source=_gth_source(tmp_path / "POTENTIAL_UZH"),
+        out=tmp_path / "workload",
+    )
+    fake_channel = SimpleNamespace(
+        label="up",
+        electron_count=5.0,
+        chemical_potential=0.1,
+        kpoints=(
+            SimpleNamespace(
+                eigen=SimpleNamespace(eigenvalues=np.asarray((-0.5, -0.2))),
+                occupations=(1.0, 1.0),
+            ),
+        ),
+    )
+    fake_result = SimpleNamespace(
+        converged=True,
+        status="converged",
+        iterations=4,
+        total_energy=-20.0,
+        internal_energy=-19.99,
+        electron_count=8.0,
+        integrated_magnetization=2.3,
+        spin_channels=(fake_channel,),
+        density_residual=1.0e-5,
+        energy_delta=1.0e-7,
+        history=({"iteration": 4},),
+    )
+    monkeypatch.setattr(iron_spin, "run_periodic_scf", lambda *args, **kwargs: fake_result)
+    monkeypatch.setattr(iron_spin.mx, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        iron_spin,
+        "collect_host_provenance",
+        lambda: {"power_source": "AC Power"},
+    )
+
+    spin_point = iron_spin.run_iron_spin_point(
+        manifest_path=prepared["manifest"],
+        profile="smoke",
+        polarized=True,
+        out=tmp_path / "smoke-spin.json",
+    )
+    unpolarized_point = iron_spin.run_iron_spin_point(
+        manifest_path=prepared["manifest"],
+        profile="smoke",
+        polarized=False,
+        out=tmp_path / "smoke-unpolarized.json",
+    )
+
+    assert len(str(spin_point["runtime_fingerprint"])) == 64
+    assert spin_point["runtime_fingerprint"] == (
+        spin_point["source_fingerprints"]["runtime_fingerprint"]
+    )
+    assert len(str(spin_point["calculation_fingerprint"])) == 64
+    assert spin_point["calculation_fingerprint"] != unpolarized_point["calculation_fingerprint"]
+
+    runtime_digest = "a" * 64
+
+    def fake_point(*, profile, polarized, kpoint_mode, out, manifest_path):
+        workload, _ = load_iron_spin_workload(manifest_path)
+        name = iron_spin._point_name(profile, polarized, kpoint_mode)
+        calc_digest = iron_spin.sha256_bytes(name.encode("ascii"))
+        moments = {
+            "smoke": 2.2,
+            "selected": 2.31,
+            "cutoff-check": 2.34,
+            "kpoint-check": 2.28,
+        }
+        energy = -20.0 if polarized else -19.8
+        if kpoint_mode == "full":
+            energy += 1.0e-5
+        payload = {
+            "schema_version": iron_spin.POINT_SCHEMA,
+            "workload_fingerprint": workload["workload_fingerprint"],
+            "runtime_fingerprint": runtime_digest,
+            "calculation_fingerprint": calc_digest,
+            "profile": profile,
+            "polarized": polarized,
+            "kpoint_mode": kpoint_mode,
+            "settings": workload["profiles"][profile],
+            "source_fingerprints": {
+                "runtime_fingerprint": runtime_digest,
+                "material_protocol": iron_spin._material_protocol_record(),
+            },
+            "result": {
+                "converged": True,
+                "electron_count": 8.0,
+                "free_energy_hartree": energy,
+                "moment_per_atom": moments[profile] if polarized else None,
+            },
+        }
+        iron_spin._write_json(out, payload)
+        return payload
+
+    monkeypatch.setattr(iron_spin, "run_iron_spin_point", fake_point)
+    report = run_iron_spin_validation(
+        manifest_path=prepared["manifest"],
+        out=tmp_path / "validation",
+    )
+
+    assert report["runtime_fingerprint"] == runtime_digest
+    assert report["runtime_fingerprints"] == [runtime_digest]
+    assert report["calculation_fingerprint"] == iron_spin.sha256_bytes(b"selected-spin")
+    assert set(report["calculation_fingerprints"]) == set(report["points"])
+    assert len(report["calculation_fingerprints"]) == 6
+
+    mixed = iron_spin._summarize_point_fingerprints(
+        {
+            "selected-spin": {
+                "runtime_fingerprint": "1" * 64,
+                "calculation_fingerprint": "c" * 64,
+            },
+            "smoke-spin": {
+                "runtime_fingerprint": "2" * 64,
+                "calculation_fingerprint": "d" * 64,
+            },
+        }
+    )
+    assert mixed["runtime_fingerprint"] is None
+    assert mixed["runtime_fingerprints"] == ["1" * 64, "2" * 64]
+    assert mixed["calculation_fingerprint"] == "c" * 64
+

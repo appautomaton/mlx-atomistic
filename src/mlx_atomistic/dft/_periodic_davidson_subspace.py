@@ -20,6 +20,27 @@ def _subspace_matrix(basis_vectors: mx.array, applied: mx.array) -> mx.array:
     return 0.5 * (matrix + mx.conjugate(mx.transpose(matrix)))
 
 
+def _rayleigh_quotients_float64(
+    vectors: _CompactLaneState,
+    applied: _CompactLaneState,
+) -> np.ndarray:
+    """Return float64 Rayleigh quotients from compact orbitals and H(X)."""
+
+    vec = np.asarray(vectors.values, dtype=np.complex128)
+    act = np.asarray(applied.values, dtype=np.complex128)
+    numerators = np.sum(
+        vec.real * act.real + vec.imag * act.imag,
+        axis=1,
+        dtype=np.float64,
+    )
+    denominators = np.sum(
+        vec.real * vec.real + vec.imag * vec.imag,
+        axis=1,
+        dtype=np.float64,
+    )
+    return np.asarray(numerators / denominators, dtype=np.float64)
+
+
 @dataclass(frozen=True)
 class _PairedDavidsonState:
     """Unpadded lane-local V/HV pair and its incremental projection."""

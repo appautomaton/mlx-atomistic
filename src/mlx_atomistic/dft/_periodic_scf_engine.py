@@ -82,7 +82,20 @@ from mlx_atomistic.dft.periodic_gth import _ProjectorCache
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation, SpinXCResult
-from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional, XCResult
+from mlx_atomistic.dft.xc import (
+    ExchangeCorrelationFunctional,
+    XCResult,
+    _float64_grid_dot,
+    _float64_grid_integral,
+)
+
+
+def _xc_energy_float64(xc_result: XCResult | SpinXCResult, dv: float) -> float:
+    """Reduce exchange-correlation total energy in float64 on CPU."""
+
+    if hasattr(xc_result, "total_energy_float64"):
+        return float(xc_result.total_energy_float64(dv))
+    return _float64_grid_integral(xc_result.energy_density, dv)
 
 
 def _next_scf_eigensolver_tolerance(
@@ -136,8 +149,8 @@ def _scf_eigensolver_tolerance(
 
 
 def _density_residual(current: mx.array, target: mx.array, grid: RealSpaceGrid) -> float:
-    delta = target - current
-    return float(mx.sqrt(mx.sum(delta * delta) * grid.dv))
+    delta = np.asarray(target - current, dtype=np.float64)
+    return float(np.sqrt(np.sum(delta * delta, dtype=np.float64) * grid.dv))
 
 
 def _default_periodic_band_count(
@@ -800,7 +813,7 @@ class _PeriodicSCFController:
         if density.shape != system.grid.shape:
             msg = "initial_density must have shape system.grid.shape"
             raise ValueError(msg)
-        count = float(mx.sum(density) * system.grid.dv)
+        count = _float64_grid_integral(density, system.grid.dv)
         if count <= 0.0:
             msg = "initial_density must integrate to a positive count"
             raise ValueError(msg)
@@ -903,7 +916,7 @@ class _PeriodicSCFController:
         with observed_phase(self.setup.observer, "density"):
             smearing = self.setup.config.smearing
             occupations = _resolve_periodic_occupations(
-                [np.asarray(result.eigen.eigenvalues) for result in owned_results],
+                [result.eigen._eigenvalues_f64 for result in owned_results],
                 [result.integration_weight for result in owned_results],
                 electron_count=self.setup.system.electron_count,
                 smearing_width_hartree=(
@@ -928,30 +941,30 @@ class _PeriodicSCFController:
                 ),
                 symmetry_plan=self.setup.density_symmetry_plan,
             )
-            target_count = float(mx.sum(target_density) * self.setup.system.grid.dv)
+            target_count = _float64_grid_integral(
+                target_density,
+                self.setup.system.grid.dv,
+            )
             target_density = target_density * (self.setup.system.electron_count / target_count)
             density_residual = _density_residual(
                 self.progress.density,
                 target_density,
                 self.setup.system.grid,
             )
+        dv = self.setup.system.grid.dv
         band_energy = sum(
             result.integration_weight
             * float(
                 np.dot(
                     np.asarray(result.occupations, dtype=np.float64),
-                    np.asarray(result.eigen.eigenvalues, dtype=np.float64),
+                    result.eigen._eigenvalues_f64,
                 )
             )
             for result in owned_results
         )
-        hartree_energy = 0.5 * float(
-            mx.sum(self.progress.density * hartree) * self.setup.system.grid.dv
-        )
-        xc_energy = float(xc_result.total_energy)
-        density_xc = float(
-            mx.sum(self.progress.density * xc_result.potential) * self.setup.system.grid.dv
-        )
+        hartree_energy = 0.5 * _float64_grid_dot(self.progress.density, hartree, dv)
+        xc_energy = _xc_energy_float64(xc_result, dv)
+        density_xc = _float64_grid_dot(self.progress.density, xc_result.potential, dv)
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
         )
@@ -1017,11 +1030,11 @@ class _PeriodicSCFController:
             occupations = _resolve_periodic_spin_occupations(
                 (
                     tuple(
-                        np.asarray(result.eigen.eigenvalues)
+                        result.eigen._eigenvalues_f64
                         for result in owned_by_channel[0]
                     ),
                     tuple(
-                        np.asarray(result.eigen.eigenvalues)
+                        result.eigen._eigenvalues_f64
                         for result in owned_by_channel[1]
                     ),
                 ),
@@ -1047,6 +1060,7 @@ class _PeriodicSCFController:
                     strict=True,
                 )
             )
+            dv = self.setup.system.grid.dv
             target_channels = []
             raw_counts = []
             for channel_index, results in enumerate(resolved_channels):
@@ -1058,7 +1072,7 @@ class _PeriodicSCFController:
                     orbital_densities=None,
                     symmetry_plan=self.setup.density_symmetry_plan,
                 )
-                raw_count = float(mx.sum(target) * self.setup.system.grid.dv)
+                raw_count = _float64_grid_integral(target, dv)
                 expected_count = occupations.electron_counts[channel_index]
                 if expected_count == 0.0:
                     target = mx.zeros_like(target)
@@ -1092,25 +1106,25 @@ class _PeriodicSCFController:
             * float(
                 np.dot(
                     np.asarray(result.occupations, dtype=np.float64),
-                    np.asarray(result.eigen.eigenvalues, dtype=np.float64),
+                    result.eigen._eigenvalues_f64,
                 )
             )
             for channel_results in resolved_channels
             for result in channel_results
         )
-        hartree_energy = 0.5 * float(
-            mx.sum(self.progress.density * hartree) * self.setup.system.grid.dv
-        )
-        xc_energy = float(xc_result.total_energy)
+        hartree_energy = 0.5 * _float64_grid_dot(self.progress.density, hartree, dv)
+        xc_energy = _xc_energy_float64(xc_result, dv)
         current_spin = self.progress.spin_densities
         if current_spin is None:
             raise RuntimeError("spin energy evaluation has no channel densities")
-        density_xc = float(
-            mx.sum(
-                current_spin[0] * xc_result.up_potential
-                + current_spin[1] * xc_result.down_potential
-            )
-            * self.setup.system.grid.dv
+        density_xc = _float64_grid_dot(
+            current_spin[0],
+            xc_result.up_potential,
+            dv,
+        ) + _float64_grid_dot(
+            current_spin[1],
+            xc_result.down_potential,
+            dv,
         )
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
@@ -1594,15 +1608,13 @@ class _PeriodicSCFController:
             )
             mixed_finite = mx.all(mx.isfinite(mixed))
             mixed_minimum_array = mx.min(mixed)
-            mixed_count_array = mx.sum(mixed) * self.setup.system.grid.dv
             mx.eval(
                 mixed,
                 mixed_finite,
                 mixed_minimum_array,
-                mixed_count_array,
             )
             mixed_minimum = float(mixed_minimum_array)
-            mixed_count = float(mixed_count_array)
+            mixed_count = _float64_grid_integral(mixed, self.setup.system.grid.dv)
             if (
                 not bool(mixed_finite)
                 or not np.isfinite(mixed_minimum)
@@ -1614,13 +1626,14 @@ class _PeriodicSCFController:
                 raise ValueError(msg)
             normalized_density = mixed * (self.setup.system.electron_count / mixed_count)
             normalized_finite = mx.all(mx.isfinite(normalized_density))
-            normalized_count_array = mx.sum(normalized_density) * self.setup.system.grid.dv
             mx.eval(
                 normalized_density,
                 normalized_finite,
-                normalized_count_array,
             )
-            normalized_count = float(normalized_count_array)
+            normalized_count = _float64_grid_integral(
+                normalized_density,
+                self.setup.system.grid.dv,
+            )
             if (
                 not bool(normalized_finite)
                 or not np.isfinite(normalized_count)
@@ -1651,23 +1664,21 @@ class _PeriodicSCFController:
                 current_spin[0] - current_spin[1],
                 target_spin_densities[0] - target_spin_densities[1],
             )
-            charge_count = mx.sum(mixed_charge) * self.setup.system.grid.dv
             finite = (
                 mx.all(mx.isfinite(mixed_charge))
                 & mx.all(mx.isfinite(mixed_magnetization))
-                & mx.isfinite(charge_count)
             )
-            mx.eval(mixed_charge, mixed_magnetization, charge_count, finite)
-            if not bool(finite) or float(charge_count) <= 0.0:
+            mx.eval(mixed_charge, mixed_magnetization, finite)
+            dv = self.setup.system.grid.dv
+            charge_count = _float64_grid_integral(mixed_charge, dv)
+            if not bool(finite) or not np.isfinite(charge_count) or charge_count <= 0.0:
                 raise ValueError("spin mixer produced a non-finite or empty charge density")
             mixed_charge = mixed_charge * (
-                self.setup.system.electron_count / float(charge_count)
+                self.setup.system.electron_count / charge_count
             )
             raw_up = mx.maximum(0.5 * (mixed_charge + mixed_magnetization), 0.0)
             raw_down = mx.maximum(0.5 * (mixed_charge - mixed_magnetization), 0.0)
-            moment = float(
-                mx.sum(mixed_magnetization) * self.setup.system.grid.dv
-            )
+            moment = _float64_grid_integral(mixed_magnetization, dv)
             spin = self.setup.spin
             if spin is None:
                 raise RuntimeError("spin mixer has no spin configuration")
@@ -1682,7 +1693,7 @@ class _PeriodicSCFController:
             )
 
             def normalize_channel(values: mx.array, expected_count: float) -> mx.array:
-                count = float(mx.sum(values) * self.setup.system.grid.dv)
+                count = _float64_grid_integral(values, dv)
                 if expected_count == 0.0:
                     return mx.zeros_like(values)
                 if not np.isfinite(count) or count <= 0.0:
@@ -1698,10 +1709,10 @@ class _PeriodicSCFController:
                 & (mx.min(up) >= 0.0)
                 & (mx.min(down) >= 0.0)
             )
-            total_count = mx.sum(total) * self.setup.system.grid.dv
-            mx.eval(up, down, total, valid, total_count)
+            mx.eval(up, down, total, valid)
+            total_count = _float64_grid_integral(total, dv)
             if not bool(valid) or abs(
-                float(total_count) - self.setup.system.electron_count
+                total_count - self.setup.system.electron_count
             ) > 1.0e-4:
                 raise ValueError("spin mixer failed charge and positivity validation")
             self.progress.spin_densities = (up, down)

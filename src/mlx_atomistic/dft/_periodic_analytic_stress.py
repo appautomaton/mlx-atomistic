@@ -16,6 +16,11 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicKPointResult,
     PeriodicSCFResult,
 )
+from mlx_atomistic.dft._periodic_pseudopotential import _periodic_pseudopotentials
+from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _periodic_pseudopotential_format,
+)
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft.gga import (
     PBEExchangeCorrelation,
     ProductionPBEExchangeCorrelation,
@@ -32,10 +37,22 @@ from mlx_atomistic.dft.periodic_gth import (
     _per_ion_pseudopotentials,
     _real_spherical_harmonics,
 )
-from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
-from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
+from mlx_atomistic.dft.periodic_upf import (
+    _flattened_upf_coupling,
+    _get_upf_radial_spline_table,
+    _upf_angular_blocks,
+    _UPFRadialSplineTable,
+)
+from mlx_atomistic.dft.pseudopotentials import (
+    PseudopotentialData,
+    PseudopotentialFormat,
+)
+from mlx_atomistic.dft.xc import (
+    ExchangeCorrelationFunctional,
+    _float64_grid_integral,
+)
 
-_ENERGY_TERM_NAMES = (
+_ENERGY_TERM_NAMES_GTH = (
     "kinetic",
     "local_gth",
     "nonlocal_gth",
@@ -45,13 +62,26 @@ _ENERGY_TERM_NAMES = (
     "entropy_correction",
     "total",
 )
+_ENERGY_TERM_NAMES_UPF = (
+    "kinetic",
+    "local_upf",
+    "nonlocal_upf",
+    "hartree",
+    "xc",
+    "ion_ewald",
+    "entropy_correction",
+    "total",
+)
 _MAX_STATIONARY_CALIBRATION_HARTREE_PER_ELECTRON = 1.0e-3
+_KPOINT_AD_CHUNK_SIZE = 8
+_STRAIN_Q_MARGIN_SCALE = 1.25
+_STRAIN_Q_MARGIN_ADD = 2.0
 
 
 class _EnergyTerms(NamedTuple):
     kinetic: mx.array
-    local_gth: mx.array
-    nonlocal_gth: mx.array
+    local_potential: mx.array
+    nonlocal_potential: mx.array
     hartree: mx.array
     xc: mx.array
     ion_ewald: mx.array
@@ -109,6 +139,32 @@ def _inverse_3x3(matrix: mx.array) -> mx.array:
     return adjugate / _determinant_3x3(matrix)
 
 
+def _apply_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
+    """Multiply trailing 3-vectors by a 3 by 3 matrix in full float32 precision."""
+
+    x = vectors[..., 0]
+    y = vectors[..., 1]
+    z = vectors[..., 2]
+    return mx.stack(
+        [
+            x * matrix[0, 0] + y * matrix[1, 0] + z * matrix[2, 0],
+            x * matrix[0, 1] + y * matrix[1, 1] + z * matrix[2, 1],
+            x * matrix[0, 2] + y * matrix[1, 2] + z * matrix[2, 2],
+        ],
+        axis=-1,
+    )
+
+
+def _safe_norm(vectors: mx.array) -> tuple[mx.array, mx.array]:
+    """Return ``(|v|^2, |v|)`` with finite zero derivative at ``v = 0``."""
+
+    q2 = mx.sum(vectors * vectors, axis=-1)
+    nonzero = q2 > 1.0e-20
+    safe_q2 = mx.where(nonzero, q2, mx.ones_like(q2))
+    q = mx.where(nonzero, mx.sqrt(safe_q2), mx.zeros_like(q2))
+    return q2, q
+
+
 def _occupations(point: PeriodicKPointResult, vector_count: int) -> mx.array:
     values = (
         np.full((vector_count,), 2.0, dtype=np.float32)
@@ -120,7 +176,7 @@ def _occupations(point: PeriodicKPointResult, vector_count: int) -> mx.array:
     return mx.array(values)
 
 
-def _local_single_coefficients(
+def _local_single_gth_coefficients(
     pseudopotential: PseudopotentialData,
     g2: mx.array,
     volume: mx.array,
@@ -157,44 +213,53 @@ def _local_single_coefficients(
     return mx.where(g2 > 1.0e-14, nonzero, zero)
 
 
-def _local_gth_energy(
-    density: mx.array,
-    vectors: mx.array,
+def _local_energy_parseval(
+    density_g: mx.array,
+    g2: mx.array,
     volume: mx.array,
     grid_size: int,
-    pseudopotentials: tuple[PseudopotentialData, ...],
-    phases: tuple[mx.array, ...],
+    *,
+    pseudopotential_format: PseudopotentialFormat,
+    species_pseudopotentials: tuple[PseudopotentialData, ...],
+    species_phases: tuple[mx.array, ...],
+    species_upf_tables: tuple[_UPFRadialSplineTable, ...],
 ) -> mx.array:
-    g2 = mx.sum(vectors * vectors, axis=-1)
     coefficients = mx.zeros(g2.shape, dtype=mx.complex64)
-    for pseudopotential, phase in zip(pseudopotentials, phases, strict=True):
-        single = _local_single_coefficients(pseudopotential, g2, volume)
-        coefficients = coefficients + single * phase
-    potential = mx.real(mx.fft.ifftn(coefficients) * grid_size)
-    return mx.sum(density * potential) * volume / grid_size
+    if pseudopotential_format == PseudopotentialFormat.GTH:
+        for pseudopotential, phase in zip(
+            species_pseudopotentials,
+            species_phases,
+            strict=True,
+        ):
+            single = _local_single_gth_coefficients(pseudopotential, g2, volume)
+            coefficients = coefficients + single * phase
+    else:
+        for table, phase in zip(species_upf_tables, species_phases, strict=True):
+            single = table.evaluate_local_mx(g2, volume)
+            coefficients = coefficients + single * phase
+    return (
+        mx.real(mx.sum(mx.conjugate(density_g) * coefficients))
+        * volume
+        / grid_size
+    )
 
 
-def _hartree_energy(
-    density: mx.array,
-    vectors: mx.array,
+def _hartree_energy_parseval(
+    density_g: mx.array,
+    g2: mx.array,
     volume: mx.array,
     grid_size: int,
 ) -> mx.array:
-    density_g = mx.fft.fftn(density)
-    g2 = mx.sum(vectors * vectors, axis=-1)
     safe_g2 = mx.where(g2 > 1.0e-14, g2, 1.0)
-    potential_g = mx.where(
-        g2 > 1.0e-14,
-        4.0 * pi * density_g / safe_g2,
-        mx.zeros_like(density_g),
-    )
-    potential = mx.real(mx.fft.ifftn(potential_g))
-    return 0.5 * mx.sum(density * potential) * volume / grid_size
+    density_g_sq = mx.real(density_g) ** 2 + mx.imag(density_g) ** 2
+    terms = mx.where(g2 > 1.0e-14, density_g_sq / safe_g2, mx.zeros_like(g2))
+    return (2.0 * pi * volume / (grid_size * grid_size)) * mx.sum(terms)
 
 
-def _xc_energy(
+def _xc_energy_from_density_g(
     functional: ExchangeCorrelationFunctional,
     density: mx.array,
+    density_g: mx.array,
     vectors: mx.array,
     volume: mx.array,
     grid_size: int,
@@ -206,7 +271,6 @@ def _xc_energy(
         raise ValueError(
             "analytic periodic stress currently requires an MLX PBE functional"
         )
-    density_g = mx.fft.fftn(density)
     gradient = mx.stack(
         [
             mx.real(mx.fft.ifftn(1j * vectors[..., axis] * density_g))
@@ -222,22 +286,26 @@ def _xc_energy(
     return mx.sum(energy_density) * volume / grid_size
 
 
-def _nonlocal_projectors(
+def _nonlocal_gth_projectors(
     point: _AnalyticKPoint,
     vectors: mx.array,
+    q: mx.array,
     volume: mx.array,
     pseudopotentials: tuple[PseudopotentialData, ...],
 ) -> mx.array:
-    q2 = mx.sum(vectors * vectors, axis=-1)
-    q = mx.sqrt(mx.maximum(q2, 1.0e-20))
+    harmonics_by_l = {
+        channel.angular_momentum: _real_spherical_harmonics(
+            channel.angular_momentum,
+            vectors,
+            q,
+        )
+        for pseudopotential in pseudopotentials
+        for channel in pseudopotential.gth_channels
+    }
     rows = []
     for ion_index, pseudopotential in enumerate(pseudopotentials):
         for channel in pseudopotential.gth_channels:
-            harmonics = _real_spherical_harmonics(
-                channel.angular_momentum,
-                vectors,
-                q,
-            )
+            harmonics = harmonics_by_l[channel.angular_momentum]
             angular_phase = (-1j) ** channel.angular_momentum
             prefactor = (
                 4.0
@@ -249,21 +317,65 @@ def _nonlocal_projectors(
                     / volume
                 )
             )
+            radials = [
+                prefactor * _gth_radial(channel, index, q)
+                for index in range(channel.projector_count)
+            ]
             for harmonic in harmonics:
                 rows.append(
                     mx.stack(
                         [
                             (
-                                prefactor
-                                * _gth_radial(channel, index, q)
+                                radial
                                 * harmonic
                                 * point.phases[ion_index]
                                 * angular_phase
                             ).astype(mx.complex64)
-                            for index in range(channel.projector_count)
+                            for radial in radials
                         ],
                         axis=0,
                     )
+                )
+    return mx.concatenate(rows, axis=0)
+
+
+def _nonlocal_upf_projectors(
+    point: _AnalyticKPoint,
+    vectors: mx.array,
+    q: mx.array,
+    volume: mx.array,
+    *,
+    ion_species_indices: tuple[int, ...],
+    species_upf_tables: tuple[_UPFRadialSplineTable, ...],
+    species_upf_blocks: tuple[
+        tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
+        ...,
+    ],
+) -> mx.array:
+    harmonics_by_l = {
+        l_value: _real_spherical_harmonics(l_value, vectors, q)
+        for blocks in species_upf_blocks
+        for l_value, _indices, _matrix in blocks
+    }
+    species_radials = tuple(
+        table.evaluate_projectors_mx(q, volume) for table in species_upf_tables
+    )
+    rows = []
+    for ion_index, species_index in enumerate(ion_species_indices):
+        radials = species_radials[species_index]
+        blocks = species_upf_blocks[species_index]
+        phase = point.phases[ion_index]
+        for l_value, indices, _matrix in blocks:
+            radial_block = mx.stack([radials[index] for index in indices], axis=0)
+            angular_phase = (-1j) ** l_value
+            for harmonic in harmonics_by_l[l_value]:
+                rows.append(
+                    (
+                        radial_block
+                        * harmonic[None, :]
+                        * phase[None, :]
+                        * angular_phase
+                    ).astype(mx.complex64)
                 )
     return mx.concatenate(rows, axis=0)
 
@@ -272,7 +384,7 @@ def _compensated_projector_overlaps(
     projectors: mx.array,
     coefficients: mx.array,
 ) -> mx.array:
-    """Match the production GTH overlap accumulation for one k-point."""
+    """Match the production nonlocal overlap accumulation for one k-point."""
 
     coefficient_matrix = mx.transpose(coefficients)
     overlaps = mx.zeros(
@@ -305,30 +417,63 @@ class _PeriodicAnalyticStressGraph:
         self.functional = xc_functional
         self.base_volume = float(system.grid.volume)
         self.grid_size = int(system.grid.size)
+        self.pseudopotential_format = _periodic_pseudopotential_format(
+            system.pseudopotentials
+        )
         density = _density_from_kpoints(
             result.owned_kpoints,
             occupation=2.0 if result.smearing_width_hartree is None else None,
         )
-        density_count = float(mx.sum(density) * system.grid.dv)
+        density_count = _float64_grid_integral(density, system.grid.dv)
         if not np.isfinite(density_count) or density_count <= 0.0:
             raise ValueError("analytic stress orbital density is non-finite or empty")
         self.base_density = (
             density * (system.electron_count / density_count)
         ).astype(mx.float32)
-        mx.eval(self.base_density)
+        self.base_density_g = mx.fft.fftn(self.base_density)
+        mx.eval(self.base_density, self.base_density_g)
         reciprocal = ReciprocalGrid.from_real_space(system.grid)
         self.base_reciprocal_vectors = mx.array(reciprocal.vectors)
-        self.pseudopotentials = _per_ion_pseudopotentials(
-            system.pseudopotentials,
-            len(system.positions),
-        )
+        if self.pseudopotential_format == PseudopotentialFormat.GTH:
+            self.pseudopotentials = _per_ion_pseudopotentials(
+                system.pseudopotentials,
+                len(system.positions),
+            )
+        else:
+            self.pseudopotentials = _periodic_pseudopotentials(
+                system.pseudopotentials,
+                len(system.positions),
+                expected_format=PseudopotentialFormat.UPF,
+            )
         positions = np.asarray(system.positions, dtype=np.float32)
         full_vectors = np.asarray(reciprocal.vectors, dtype=np.float32)
-        self.local_phases = tuple(
-            mx.array(np.exp(-1j * np.sum(full_vectors * center, axis=-1)).astype(np.complex64))
-            for center in positions
-        )
+
+        species_index_by_fp: dict[str, int] = {}
+        species_pseudos: list[PseudopotentialData] = []
+        species_phase_sums: list[np.ndarray] = []
+        ion_species_indices: list[int] = []
+        for pseudo, center in zip(self.pseudopotentials, positions, strict=True):
+            fp = _pseudopotential_fingerprint(pseudo)
+            phase_np = np.exp(
+                -1j * np.sum(full_vectors * center, axis=-1)
+            ).astype(np.complex64)
+            species_idx = species_index_by_fp.get(fp)
+            if species_idx is None:
+                species_idx = len(species_pseudos)
+                species_index_by_fp[fp] = species_idx
+                species_pseudos.append(pseudo)
+                species_phase_sums.append(phase_np.copy())
+            else:
+                species_phase_sums[species_idx] = (
+                    species_phase_sums[species_idx] + phase_np
+                )
+            ion_species_indices.append(species_idx)
+        self.species_pseudopotentials = tuple(species_pseudos)
+        self.species_phases = tuple(mx.array(phase) for phase in species_phase_sums)
+        self.ion_species_indices = tuple(ion_species_indices)
+
         points = []
+        max_k_q = 0.0
         for point in result.owned_kpoints:
             state = point.eigen._compact_coefficients
             if not isinstance(state, _CompactLaneState):
@@ -337,6 +482,11 @@ class _PeriodicAnalyticStressGraph:
                 point.basis.active_shifted_vectors,
                 dtype=np.float32,
             )
+            if base_vectors.size:
+                point_q = float(
+                    np.max(np.sqrt(np.sum(base_vectors.astype(np.float64) ** 2, axis=1)))
+                )
+                max_k_q = max(max_k_q, point_q)
             points.append(
                 _AnalyticKPoint(
                     base_vectors=mx.array(base_vectors),
@@ -354,9 +504,40 @@ class _PeriodicAnalyticStressGraph:
         if not points:
             raise ValueError("analytic stress requires at least one owned k-point")
         self.points = tuple(points)
-        self.nonlocal_coupling, _ = _flattened_gth_coupling(
-            self.pseudopotentials
-        )
+
+        if self.pseudopotential_format == PseudopotentialFormat.GTH:
+            self.nonlocal_coupling, _ = _flattened_gth_coupling(
+                self.pseudopotentials
+            )
+            self.species_upf_tables: tuple[_UPFRadialSplineTable, ...] = ()
+            self.species_upf_blocks: tuple[
+                tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
+                ...,
+            ] = ()
+        else:
+            full_q_max = float(
+                np.max(np.sqrt(np.sum(full_vectors.astype(np.float64) ** 2, axis=-1)))
+            )
+            spline_q_max = (
+                max(full_q_max, max_k_q) * _STRAIN_Q_MARGIN_SCALE
+                + _STRAIN_Q_MARGIN_ADD
+            )
+            self.nonlocal_coupling, _proj_count, _group_count = _flattened_upf_coupling(
+                self.pseudopotentials
+            )
+            self.species_upf_tables = tuple(
+                _get_upf_radial_spline_table(
+                    pseudo,
+                    spline_q_max,
+                    need_local=True,
+                    need_nonlocal=True,
+                )
+                for pseudo in self.species_pseudopotentials
+            )
+            self.species_upf_blocks = tuple(
+                _upf_angular_blocks(pseudo)
+                for pseudo in self.species_pseudopotentials
+            )
         self.ewald_energy = periodic_ewald_energy(
             system.charges,
             system.positions,
@@ -368,19 +549,37 @@ class _PeriodicAnalyticStressGraph:
             else result.smearing_width_hartree * result.electronic_entropy
         )
 
-    def energy_terms(self, strain: mx.array) -> _EnergyTerms:
+    @property
+    def term_names(self) -> tuple[str, ...]:
+        """Return format-specific energy-term labels."""
+
+        if self.pseudopotential_format == PseudopotentialFormat.GTH:
+            return _ENERGY_TERM_NAMES_GTH
+        return _ENERGY_TERM_NAMES_UPF
+
+    def _strain_geometry(
+        self,
+        strain: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array]:
         deformation = mx.eye(3) + strain
         volume_scale = _determinant_3x3(deformation)
         volume = self.base_volume * volume_scale
         reciprocal_deformation = mx.transpose(_inverse_3x3(deformation))
-        reciprocal_vectors = self.base_reciprocal_vectors @ reciprocal_deformation
-        density = self.base_density / volume_scale
+        return volume_scale, volume, reciprocal_deformation
 
+    def _kpoint_chunk_terms(
+        self,
+        strain: mx.array,
+        start: int,
+        stop: int,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
+        _volume_scale, volume, reciprocal_deformation = self._strain_geometry(strain)
         kinetic = mx.array(0.0, dtype=mx.float32)
-        nonlocal_gth = mx.array(0.0, dtype=mx.float32)
-        for point in self.points:
-            vectors = point.base_vectors @ reciprocal_deformation
-            q2 = mx.sum(vectors * vectors, axis=1)
+        nonlocal_term = mx.array(0.0, dtype=mx.float32)
+        has_nonlocal = int(self.nonlocal_coupling.shape[0]) > 0
+        for point in self.points[start:stop]:
+            vectors = _apply_3x3(point.base_vectors, reciprocal_deformation)
+            q2, q = _safe_norm(vectors)
             probabilities = mx.abs(point.coefficients) ** 2
             norms = mx.sum(probabilities, axis=1)
             kinetic = kinetic + point.integration_weight * mx.sum(
@@ -388,50 +587,91 @@ class _PeriodicAnalyticStressGraph:
                 * mx.sum(probabilities * (0.5 * q2)[None, :], axis=1)
                 / norms
             )
-            beta = _nonlocal_projectors(
-                point,
-                vectors,
-                volume,
-                self.pseudopotentials,
-            )
+            if not has_nonlocal:
+                continue
+            if self.pseudopotential_format == PseudopotentialFormat.GTH:
+                beta = _nonlocal_gth_projectors(
+                    point,
+                    vectors,
+                    q,
+                    volume,
+                    self.pseudopotentials,
+                )
+            else:
+                beta = _nonlocal_upf_projectors(
+                    point,
+                    vectors,
+                    q,
+                    volume,
+                    ion_species_indices=self.ion_species_indices,
+                    species_upf_tables=self.species_upf_tables,
+                    species_upf_blocks=self.species_upf_blocks,
+                )
             overlaps = _compensated_projector_overlaps(
                 beta,
                 point.coefficients,
             )
             mixed = mx.matmul(self.nonlocal_coupling, overlaps)
             expectations = mx.real(mx.sum(mx.conjugate(overlaps) * mixed, axis=0))
-            nonlocal_gth = nonlocal_gth + point.integration_weight * mx.sum(
+            nonlocal_term = nonlocal_term + point.integration_weight * mx.sum(
                 point.occupations * expectations / norms
             )
+        return kinetic + nonlocal_term, (kinetic, nonlocal_term)
 
-        local_gth = _local_gth_energy(
-            density,
-            reciprocal_vectors,
+    def _grid_terms(
+        self,
+        strain: mx.array,
+    ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
+        volume_scale, volume, reciprocal_deformation = self._strain_geometry(strain)
+        reciprocal_vectors = _apply_3x3(
+            self.base_reciprocal_vectors,
+            reciprocal_deformation,
+        )
+        g2 = mx.sum(reciprocal_vectors * reciprocal_vectors, axis=-1)
+        density = self.base_density / volume_scale
+        density_g = self.base_density_g / volume_scale
+        local_term = _local_energy_parseval(
+            density_g,
+            g2,
             volume,
             self.grid_size,
-            self.pseudopotentials,
-            self.local_phases,
+            pseudopotential_format=self.pseudopotential_format,
+            species_pseudopotentials=self.species_pseudopotentials,
+            species_phases=self.species_phases,
+            species_upf_tables=self.species_upf_tables,
         )
-        hartree = _hartree_energy(
-            density,
-            reciprocal_vectors,
+        hartree = _hartree_energy_parseval(
+            density_g,
+            g2,
             volume,
             self.grid_size,
         )
-        xc = _xc_energy(
+        xc = _xc_energy_from_density_g(
             self.functional,
             density,
+            density_g,
             reciprocal_vectors,
             volume,
             self.grid_size,
         )
+        return local_term + hartree + xc, (local_term, hartree, xc)
+
+    def energy_terms(self, strain: mx.array) -> _EnergyTerms:
+        """Evaluate every strain-dependent frozen energy term."""
+
+        _k_total, (kinetic, nonlocal_term) = self._kpoint_chunk_terms(
+            strain,
+            0,
+            len(self.points),
+        )
+        _grid_total, (local_term, hartree, xc) = self._grid_terms(strain)
         ion_ewald = mx.array(self.ewald_energy, dtype=mx.float32)
         entropy = mx.array(self.entropy_correction, dtype=mx.float32)
-        total = kinetic + local_gth + nonlocal_gth + hartree + xc + ion_ewald + entropy
+        total = kinetic + local_term + nonlocal_term + hartree + xc + ion_ewald + entropy
         return _EnergyTerms(
             kinetic,
-            local_gth,
-            nonlocal_gth,
+            local_term,
+            nonlocal_term,
             hartree,
             xc,
             ion_ewald,
@@ -454,34 +694,66 @@ def _evaluate_periodic_analytic_stress(
     graph = _PeriodicAnalyticStressGraph(system, result, xc_functional)
     zero = mx.zeros((3, 3), dtype=mx.float32)
 
-    base_terms = graph.energy_terms(zero)
-    mx.eval(*base_terms)
-    correction = float(reference_energy) - float(base_terms.total)
+    (grid_total, (local_term, hartree_term, xc_term)), grid_grad = mx.value_and_grad(
+        graph._grid_terms
+    )(zero)
+    mx.eval(grid_total, local_term, hartree_term, xc_term, grid_grad)
+    derivative = np.asarray(grid_grad, dtype=np.float64)
+
+    kinetic_total = 0.0
+    nonlocal_total = 0.0
+    for start in range(0, len(graph.points), _KPOINT_AD_CHUNK_SIZE):
+        stop = min(len(graph.points), start + _KPOINT_AD_CHUNK_SIZE)
+        (chunk_total, (chunk_kinetic, chunk_nonlocal)), chunk_grad = mx.value_and_grad(
+            lambda strain, s=start, e=stop: graph._kpoint_chunk_terms(strain, s, e)
+        )(zero)
+        mx.eval(chunk_total, chunk_kinetic, chunk_nonlocal, chunk_grad)
+        kinetic_total += float(chunk_kinetic)
+        nonlocal_total += float(chunk_nonlocal)
+        derivative = derivative + np.asarray(chunk_grad, dtype=np.float64)
+
+    local_value = float(local_term)
+    hartree_value = float(hartree_term)
+    xc_value = float(xc_term)
+    base_total = (
+        kinetic_total
+        + local_value
+        + nonlocal_total
+        + hartree_value
+        + xc_value
+        + graph.ewald_energy
+        + graph.entropy_correction
+    )
+    correction = float(reference_energy) - base_total
     correction_per_electron = abs(correction) / system.electron_count
     if correction_per_electron > _MAX_STATIONARY_CALIBRATION_HARTREE_PER_ELECTRON:
         raise ValueError(
             "analytic stationary reference correction is too large: "
             f"{correction_per_electron:.6g} Hartree/electron"
         )
-
-    def total_energy(strain: mx.array) -> mx.array:
-        return graph.energy_terms(strain).total + correction
-
-    energy, derivative = mx.value_and_grad(total_energy)(zero)
-    terms = base_terms
-    mx.eval(energy, derivative)
+    calibrated_energy = base_total + correction
+    term_values = (
+        kinetic_total,
+        local_value,
+        nonlocal_total,
+        hartree_value,
+        xc_value,
+        graph.ewald_energy,
+        graph.entropy_correction,
+        calibrated_energy,
+    )
     energy_by_term = {
-        name: float(value) for name, value in zip(_ENERGY_TERM_NAMES, terms, strict=True)
+        name: float(value)
+        for name, value in zip(graph.term_names, term_values, strict=True)
     }
     energy_by_term["stationary_reference_correction"] = correction
-    energy_by_term["total"] = float(energy)
-    base_error = abs(float(energy) - float(result.total_energy))
+    base_error = abs(calibrated_energy - float(result.total_energy))
     if base_error > variational_energy_tolerance:
         raise ValueError(
             "analytic frozen energy differs from the converged SCF by "
             f"{base_error:.6g} Hartree"
         )
-    raw = -np.asarray(derivative, dtype=np.float64) / graph.base_volume
+    raw = -derivative / graph.base_volume
     raw += periodic_ewald_stress(
         system.charges,
         system.positions,

@@ -2,24 +2,37 @@
 
 from __future__ import annotations
 
-import inspect
 import json
-import subprocess
-import sys
 from collections.abc import Mapping, Sequence
-from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 import numpy as np
 
-from mlx_atomistic._artifact_identity import canonical_json_bytes, sha256_bytes
+from mlx_atomistic.benchmarks._dft_eos_runner_core import (
+    FULL_INDICES,
+    SCREEN_INDICES,
+    build_point_spec,
+    build_scf_config,
+    density_file_sha256,
+    existing_point_rows,
+    implementation_fingerprint,
+    load_initial_density,
+    load_matching_point,
+    ordered_rows,
+    run_bounded_point_subprocess,
+    runtime_fingerprint,
+    save_density_artifact,
+    shape_comparison,
+    summarize_scf_point_result,
+    write_atomic,
+    write_failure_report,
+)
 from mlx_atomistic.benchmarks.dft_eos import summarize_eos_point_identities
 from mlx_atomistic.benchmarks.dft_mgo import load_mgo_workload
 from mlx_atomistic.benchmarks.dft_mgo_eos import (
     EOS_REPORT_SCHEMA,
-    HARTREE_TO_EV,
     REFERENCE_SHA256,
     compare_fit_to_reference,
     fit_cubic_mgo_eos,
@@ -32,10 +45,11 @@ from mlx_atomistic.benchmarks.dft_silicon import ANGSTROM_TO_BOHR
 POINT_SCHEMA = "mlx-atomistic.mgo-eos-point.v1"
 MEMORY_LIMIT_BYTES = 40_000_000_000
 POINT_TIMEOUT_SECONDS = 1800.0
-SCREEN_INDICES = (2, 3, 4)
-FULL_INDICES = tuple(range(7))
 KPOINT_SHAPE_THRESHOLD_MEV_PER_ATOM = 1.0
 POINT_GROUP_ENERGY_THRESHOLD_HARTREE_PER_ATOM = 5.0e-5
+_write_atomic = write_atomic
+_runtime_fingerprint = runtime_fingerprint
+_ordered_rows = ordered_rows
 _FFT_SHAPES = {
     25: 40,
     30: 44,
@@ -115,31 +129,18 @@ PROFILE_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
-def _write_atomic(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_bytes(canonical_json_bytes(dict(payload)))
-    temporary.replace(path)
-
-
 def _implementation_fingerprint() -> str:
-    contract = {
-        "schema_version": "mlx-atomistic.mgo-eos-point-execution.v1",
-        "point_schema": POINT_SCHEMA,
-        "profiles": PROFILE_SPECS,
-        "scf_config_source": inspect.getsource(_scf_config),
-        "system_geometry_source": inspect.getsource(_system_geometry),
-        "kpoint_mesh_source": inspect.getsource(_kpoint_mesh),
-        "point_execution_source": inspect.getsource(run_mgo_eos_point),
-    }
-    return sha256_bytes(canonical_json_bytes(contract))
-
-
-@lru_cache(maxsize=1)
-def _runtime_fingerprint() -> str:
-    from mlx_atomistic.benchmarks.dft_runtime_contract import build_source_fingerprints
-
-    return str(build_source_fingerprints()["runtime_fingerprint"])
+    return implementation_fingerprint(
+        schema_version="mlx-atomistic.mgo-eos-point-execution.v1",
+        point_schema=POINT_SCHEMA,
+        profiles=PROFILE_SPECS,
+        source_callables={
+            "scf_config_source": _scf_config,
+            "system_geometry_source": _system_geometry,
+            "kpoint_mesh_source": _kpoint_mesh,
+            "point_execution_source": run_mgo_eos_point,
+        },
+    )
 
 
 def _system_geometry(
@@ -194,22 +195,20 @@ def _point_spec(
     volume_index: int,
     initial_density_sha256: str | None = None,
 ) -> dict[str, Any]:
-    values = {
-        "workload_fingerprint": workload_fingerprint,
-        "runtime_fingerprint": _runtime_fingerprint(),
-        "eos_implementation_fingerprint": _implementation_fingerprint(),
-        "reference_sha256": REFERENCE_SHA256,
-        "profile": profile,
-        "volume_index": volume_index,
-        "lattice_constant_angstrom": validation_lattice_constants()[volume_index],
-        "initial_density_sha256": initial_density_sha256,
-        "timeout_seconds": POINT_TIMEOUT_SECONDS,
-        **PROFILE_SPECS[profile],
-    }
-    return {
-        **values,
-        "point_fingerprint": sha256_bytes(canonical_json_bytes(values)),
-    }
+    return build_point_spec(
+        {
+            "workload_fingerprint": workload_fingerprint,
+            "runtime_fingerprint": _runtime_fingerprint(),
+            "eos_implementation_fingerprint": _implementation_fingerprint(),
+            "reference_sha256": REFERENCE_SHA256,
+            "profile": profile,
+            "volume_index": volume_index,
+            "lattice_constant_angstrom": validation_lattice_constants()[volume_index],
+            "initial_density_sha256": initial_density_sha256,
+            "timeout_seconds": POINT_TIMEOUT_SECONDS,
+            **PROFILE_SPECS[profile],
+        }
+    )
 
 
 def _scf_config(
@@ -217,28 +216,9 @@ def _scf_config(
     *,
     max_batch_transient_bytes: int,
 ) -> Any:
-    from mlx_atomistic.dft import PeriodicDavidsonConfig, PeriodicSCFConfig
-
-    scf = manifest["solver"]["scf"]
-    davidson = manifest["solver"]["davidson"]
-    return PeriodicSCFConfig(
-        max_iterations=int(scf["max_iterations"]),
-        min_iterations=int(scf["min_iterations"]),
-        density_tolerance=float(scf["density_tolerance"]),
-        energy_tolerance=float(scf["energy_tolerance_hartree"]),
-        orbital_tolerance=float(scf["orbital_tolerance"]),
-        mixing_beta=float(scf["mixing_beta"]),
-        mixer=str(scf["mixer"]),
+    return build_scf_config(
+        manifest,
         max_batch_transient_bytes=max_batch_transient_bytes,
-        adaptive_eigensolver_tolerance=bool(scf["adaptive_eigensolver_tolerance"]),
-        initial_eigensolver_tolerance=float(scf["initial_eigensolver_tolerance"]),
-        eigensolver_tolerance_scale=float(scf["eigensolver_tolerance_scale"]),
-        davidson=PeriodicDavidsonConfig(
-            max_iterations=int(davidson["max_iterations"]),
-            tolerance=float(davidson["tolerance"]),
-            max_subspace_size=int(davidson["max_subspace_size"]),
-            preconditioner_floor=float(davidson["preconditioner_floor"]),
-        ),
     )
 
 
@@ -285,15 +265,7 @@ def run_mgo_eos_point(
     electron_key = f"{mode}_electron_count"
     band_key = f"{mode}_occupied_band_count"
 
-    initial_density = None
-    initial_density_sha256 = None
-    if initial_density_path is not None:
-        density_path = Path(initial_density_path)
-        if density_path.is_symlink() or not density_path.is_file():
-            raise ValueError("initial density must be a regular existing file")
-        density_bytes = density_path.read_bytes()
-        initial_density_sha256 = sha256_bytes(density_bytes)
-        initial_density = np.load(density_path, allow_pickle=False)
+    initial_density, initial_density_sha256 = load_initial_density(initial_density_path)
     spec = _point_spec(
         workload_fingerprint=str(manifest["workload_fingerprint"]),
         profile=profile,
@@ -326,15 +298,17 @@ def run_mgo_eos_point(
     )
     mx.synchronize()
     elapsed = perf_counter() - started
-    electron_error = abs(
-        float(result.electron_count) - float(system_values[electron_key])
-    )
-    maximum_overlap = max(
-        float(item.eigen.orthonormality_error) for item in result.owned_kpoints
-    )
-    maximum_residual = max(
-        float(np.max(np.asarray(item.eigen.residuals)))
-        for item in result.owned_kpoints
+    density_artifact = save_density_artifact(out, result.density)
+    result_payload, electron_error, maximum_overlap, maximum_residual = (
+        summarize_scf_point_result(
+            result,
+            expected_electrons=float(system_values[electron_key]),
+            observer=observer,
+            elapsed_wall_seconds=elapsed,
+            energy_key="total_energy_hartree",
+            extra_result={"final_iteration": dict(result.history[-1])},
+            density_artifact=density_artifact,
+        )
     )
     gates = manifest["numerical_gates"]
     numerical_passed = bool(
@@ -344,14 +318,6 @@ def run_mgo_eos_point(
         and maximum_overlap <= float(gates["orthonormality_max"])
         and maximum_residual <= float(manifest["solver"]["davidson"]["tolerance"])
     )
-    observation = observer.snapshot()
-    density_output = Path(out).with_name("density.npy")
-    density_temporary = density_output.with_name(f".{density_output.name}.tmp")
-    density_output.parent.mkdir(parents=True, exist_ok=True)
-    with density_temporary.open("wb") as handle:
-        np.save(handle, np.asarray(result.density), allow_pickle=False)
-    density_temporary.replace(density_output)
-    density_sha256 = sha256_bytes(density_output.read_bytes())
     payload = {
         "schema_version": POINT_SCHEMA,
         "status": "ok" if numerical_passed else "failed",
@@ -383,35 +349,7 @@ def run_mgo_eos_point(
             "symbols": list(system.symbols),
             "system_fingerprint": system.fingerprint,
         },
-        "result": {
-            "total_energy_hartree": float(result.total_energy),
-            "converged": bool(result.converged),
-            "scf_iterations": int(result.iterations),
-            "electron_count": float(result.electron_count),
-            "electron_count_error": electron_error,
-            "maximum_orbital_residual": maximum_residual,
-            "maximum_orthonormality_error": maximum_overlap,
-            "density_residual": float(result.density_residual),
-            "energy_delta_hartree": (
-                None if result.energy_delta is None else float(result.energy_delta)
-            ),
-            "final_iteration": dict(result.history[-1]),
-            "explicit_kpoint_count": len(result.kpoints),
-            "representative_kpoint_count": len(result.owned_kpoints),
-            "elapsed_wall_seconds": elapsed,
-            "timings_ms": dict(result.timings),
-            "observation": {
-                "total_elapsed_seconds": observation["total_elapsed_seconds"],
-                "phase_seconds": observation["phase_seconds"],
-                "work_counters": observation["work_counters"],
-                "memory": observation["memory"],
-            },
-            "density_artifact": {
-                "path": density_output.name,
-                "sha256": density_sha256,
-                "shape": list(result.density.shape),
-            },
-        },
+        "result": result_payload,
     }
     _write_atomic(Path(out), payload)
     return payload
@@ -421,16 +359,12 @@ def _load_matching_point(
     path: Path,
     expected: Mapping[str, Any],
 ) -> dict[str, Any] | None:
-    if not path.is_file():
-        return None
-    payload = json.loads(path.read_text())
-    if (
-        payload.get("schema_version") != POINT_SCHEMA
-        or payload.get("point", {}).get("point_fingerprint")
-        != expected["point_fingerprint"]
-    ):
-        raise ValueError(f"refusing mismatched MgO EOS point artifact: {path}")
-    return payload
+    return load_matching_point(
+        path,
+        expected,
+        point_schema=POINT_SCHEMA,
+        material_label="MgO",
+    )
 
 
 def _run_bounded_point(
@@ -452,50 +386,21 @@ def _run_bounded_point(
             else {"blocker": f"existing_point_numerical_failure:{profile}:v{index}"}
         )
         return existing, failure
-    point_root.mkdir(parents=True, exist_ok=True)
-    trace_path = point_root / "memory.json"
-    command = [
-        sys.executable,
-        "scripts/run_bounded_process.py",
-        "--max-bytes",
-        str(MEMORY_LIMIT_BYTES),
-        "--poll-seconds",
-        "0.25",
-        "--timeout-seconds",
-        str(POINT_TIMEOUT_SECONDS),
-        "--trace-out",
-        str(trace_path),
-        "--",
-        sys.executable,
-        "-m",
-        "mlx_atomistic.benchmarks.dft_mgo",
-        "eos-point",
-        "--manifest",
-        str(manifest_path),
-        "--profile",
-        profile,
-        "--volume-index",
-        str(index),
-        "--out",
-        str(report_path),
-    ]
-    if initial_density_path is not None:
-        command.extend(["--initial-density", str(initial_density_path)])
-    completed = subprocess.run(command, capture_output=True, text=True, check=False)
-    (point_root / "stdout.txt").write_text(completed.stdout)
-    (point_root / "stderr.txt").write_text(completed.stderr)
-    if completed.returncode != 0 or not report_path.is_file():
-        trace = json.loads(trace_path.read_text()) if trace_path.is_file() else {}
-        return None, {
-            "blocker": f"point_execution_failed:{profile}:v{index}",
-            "returncode": completed.returncode,
-            "timed_out": trace.get("bounded_process_timed_out"),
-            "memory_exceeded": trace.get("bounded_process_exceeded"),
-            "peak_physical_bytes": trace.get(
-                "bounded_process_peak_physical_bytes"
-            ),
-            "stderr": str(point_root / "stderr.txt"),
-        }
+    ok, failure, _completed = run_bounded_point_subprocess(
+        point_root=point_root,
+        report_path=report_path,
+        module_name="mlx_atomistic.benchmarks.dft_mgo",
+        manifest_path=manifest_path,
+        profile=profile,
+        volume_index=index,
+        memory_limit_bytes=MEMORY_LIMIT_BYTES,
+        timeout_seconds=POINT_TIMEOUT_SECONDS,
+        initial_density_path=initial_density_path,
+        include_stdout=False,
+        include_memory_trace=False,
+    )
+    if not ok:
+        return None, failure
     report = _load_matching_point(report_path, spec)
     if report is None or report.get("numerical_passed") is not True:
         return report, {"blocker": f"point_numerical_failure:{profile}:v{index}"}
@@ -508,80 +413,44 @@ def _plan_spec(
     index: int,
     initial_density_path: Path | None = None,
 ) -> dict[str, Any]:
-    density_sha256 = (
-        None
-        if initial_density_path is None
-        else sha256_bytes(initial_density_path.read_bytes())
-    )
     return _point_spec(
         workload_fingerprint=str(manifest["workload_fingerprint"]),
         profile=profile,
         volume_index=index,
-        initial_density_sha256=density_sha256,
+        initial_density_sha256=density_file_sha256(initial_density_path),
     )
-
-
-def _ordered_rows(
-    rows: Sequence[Mapping[str, Any]],
-    profile: str,
-    indices: Sequence[int],
-) -> list[Mapping[str, Any]]:
-    selected = [
-        row
-        for row in rows
-        if row["point"]["profile"] == profile
-        and int(row["point"]["volume_index"]) in indices
-    ]
-    return sorted(selected, key=lambda row: int(row["point"]["volume_index"]))
 
 
 def _shape_comparison(
     baseline_rows: Sequence[Mapping[str, Any]],
     candidate_rows: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
-    first = _ordered_rows(baseline_rows, str(baseline_rows[0]["point"]["profile"]), SCREEN_INDICES)
-    second = _ordered_rows(
-        candidate_rows,
-        str(candidate_rows[0]["point"]["profile"]),
-        SCREEN_INDICES,
-    )
-    if (
-        len(first) != 3
-        or len(second) != 3
-        or not all(row.get("numerical_passed") is True for row in [*first, *second])
-    ):
+    if not baseline_rows or not candidate_rows:
         return {
             "status": "blocked",
             "blocker": "kpoint_shape_comparison_incomplete",
             "passed": False,
         }
-    first_energy = np.asarray(
-        [float(row["result"]["total_energy_hartree"]) for row in first]
+    first = _ordered_rows(
+        baseline_rows,
+        str(baseline_rows[0]["point"]["profile"]),
+        SCREEN_INDICES,
     )
-    second_energy = np.asarray(
-        [float(row["result"]["total_energy_hartree"]) for row in second]
+    second = _ordered_rows(
+        candidate_rows,
+        str(candidate_rows[0]["point"]["profile"]),
+        SCREEN_INDICES,
     )
-    maximum = float(
-        np.max(
-            np.abs(
-                (second_energy - second_energy[1])
-                - (first_energy - first_energy[1])
-            )
-        )
-        * HARTREE_TO_EV
-        * 1000.0
-        / 8.0
+    return shape_comparison(
+        first,
+        second,
+        atom_count=8,
+        threshold_mev_per_atom=KPOINT_SHAPE_THRESHOLD_MEV_PER_ATOM,
+        screen_indices=SCREEN_INDICES,
+        energy_key="total_energy_hartree",
+        scope=None,
+        incomplete_blocker="kpoint_shape_comparison_incomplete",
     )
-    return {
-        "status": (
-            "ok" if maximum <= KPOINT_SHAPE_THRESHOLD_MEV_PER_ATOM else "failed"
-        ),
-        "passed": maximum <= KPOINT_SHAPE_THRESHOLD_MEV_PER_ATOM,
-        "metrics": {"curve_max_mev_per_atom": maximum},
-        "thresholds": {
-            "curve_max_mev_per_atom": KPOINT_SHAPE_THRESHOLD_MEV_PER_ATOM
-        },
-    }
 
 
 def _point_group_energy_oracle(
@@ -622,12 +491,7 @@ def _point_group_energy_oracle(
 
 
 def _existing_rows(output: Path) -> list[dict[str, Any]]:
-    rows = []
-    for path in sorted((output / "points").glob("*/v*/report.json")):
-        payload = json.loads(path.read_text())
-        if payload.get("schema_version") == POINT_SCHEMA:
-            rows.append(payload)
-    return rows
+    return existing_point_rows(output, point_schema=POINT_SCHEMA)
 
 
 def _execute_point(
@@ -671,20 +535,19 @@ def _failure_report(
     rows: Sequence[Mapping[str, Any]],
     detail: Mapping[str, Any],
 ) -> dict[str, Any]:
-    payload = {
-        "schema_version": EOS_REPORT_SCHEMA,
-        "status": "failed",
-        "admitted": False,
-        "validation_complete": False,
-        "core_properties_validated": False,
-        "strict_reference_gate_passed": False,
-        "scientifically_verified": False,
-        "blockers": [str(detail["blocker"])],
-        "completed_point_count": len(rows),
-        "detail": dict(detail),
-    }
-    _write_atomic(output / "report.json", payload)
-    return payload
+    return write_failure_report(
+        output,
+        report_schema=EOS_REPORT_SCHEMA,
+        blocker=str(detail["blocker"]),
+        rows=rows,
+        detail=detail,
+        extra_fields={
+            "validation_complete": False,
+            "core_properties_validated": False,
+            "strict_reference_gate_passed": False,
+            "scientifically_verified": False,
+        },
+    )
 
 
 def _completion_assessment(
@@ -738,7 +601,7 @@ def _completion_assessment(
                     "Mg GTH-PBE-q2 pseudopotential transferability"
                 ),
                 "interpretation": (
-                    "Known residual scientific deviation; the strict gate remains "
+                    "Known residual scientific deviation. The strict gate remains "
                     "failed and no Mg-q10 retry is required for this validation."
                 ),
             }
