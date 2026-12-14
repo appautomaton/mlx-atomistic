@@ -1783,3 +1783,109 @@ def test_nonconverged_incremental_result_keeps_public_compatibility(monkeypatch)
     assert np.count_nonzero(coefficients[:, ~np.asarray(basis.mask)]) == 0
     assert np.isfinite(np.asarray(result.eigenvalues)).all()
     assert np.isfinite(np.asarray(result.residuals)).all()
+
+
+def test_choleskyqr2_reprojects_against_locked_block_and_tightens_large_subspace_tolerance():
+    policy = _Complex64RankPolicy()
+    assert policy.orthonormality_tolerance(96) < 2.0e-4
+
+    rng = np.random.default_rng(314)
+    dimension = 256
+    locked_count = 48
+    candidate_count = 16
+    q_matrix, _ = np.linalg.qr(
+        rng.normal(size=(dimension, locked_count + candidate_count))
+        + 1j * rng.normal(size=(dimension, locked_count + candidate_count))
+    )
+    locked = q_matrix[:, :locked_count].T.astype(np.complex64)
+    cand_basis = q_matrix[:, locked_count:].T.astype(np.complex64)
+    scales = np.geomspace(5.0e-2, 4.0e-3, candidate_count).astype(np.float32)
+    unitary, _ = np.linalg.qr(
+        rng.normal(size=(candidate_count, candidate_count))
+        + 1j * rng.normal(size=(candidate_count, candidate_count))
+    )
+    candidates = (unitary.astype(np.complex64) * scales[:, None]) @ cand_basis
+    locked_mix = (
+        rng.normal(size=(candidate_count, locked_count))
+        + 1j * rng.normal(size=(candidate_count, locked_count))
+    ).astype(np.complex64)
+    locked_mix /= np.linalg.norm(locked_mix, axis=1, keepdims=True)
+    candidates = candidates + locked_mix @ locked
+    stack = mx.array(np.concatenate([locked, candidates], axis=0))
+    candidate_norms = mx.sqrt(
+        mx.real(
+            mx.sum(
+                mx.conjugate(stack[locked_count:]) * stack[locked_count:],
+                axis=1,
+            )
+        )
+    )
+
+    result = policy._try_batched_choleskyqr(
+        stack,
+        candidate_norms=candidate_norms,
+        locked_count=locked_count,
+        required_count=locked_count + candidate_count,
+        limit=locked_count + candidate_count,
+    )
+
+    assert result is not None
+    overlap = np.asarray(
+        result.values @ mx.conjugate(mx.transpose(result.values)),
+        dtype=np.complex64,
+    )
+    locked_candidate_error = float(np.max(np.abs(overlap[:locked_count, locked_count:])))
+    assert locked_candidate_error <= 2.0e-6
+    assert policy.overlap_error(result.values) <= policy.guard_tolerance(
+        locked_count + candidate_count
+    )
+
+
+def test_direct_validation_diagonalizes_projected_manifold_and_eliminates_offdiagonal_drift():
+    basis, _operator = _problem(lane_label="direct-residual:manifold-rotation")
+    dimension = basis.active_count
+    vectors_np = np.zeros((3, dimension), dtype=np.complex64)
+    vectors_np[0, 0] = 1.0
+    vectors_np[1, 1] = 1.0
+    vectors_np[2, 2] = 1.0
+    vectors = basis._state_from_compact(mx.array(vectors_np))
+    # Build an exact invariant 3-band semicore manifold with O(3e-6) off-diagonal
+    # coupling inside span(X) and zero orthogonal leakage outside span(X).
+    hamiltonian_block = np.array(
+        [
+            [-2.0, 3.0e-6 + 1.5e-6j, -2.0e-6],
+            [3.0e-6 - 1.5e-6j, -2.0, 2.5e-6j],
+            [-2.0e-6, -2.5e-6j, -1.999995],
+        ],
+        dtype=np.complex64,
+    )
+    applied_np = np.zeros((3, dimension), dtype=np.complex64)
+    applied_np[:, :3] = hamiltonian_block.T
+    applied = basis._state_from_compact(mx.array(applied_np), kind="hamiltonian_action")
+    candidate = periodic_davidson_subspace._DavidsonRitzPair(
+        eigenvalues=mx.array((-2.0, -2.0, -1.999995), dtype=mx.float32),
+        vectors=vectors,
+        applied=applied,
+        residual_stack=mx.zeros_like(vectors.values),
+        residuals=mx.zeros((3,), dtype=mx.float32),
+        max_residual=0.0,
+        transform=mx.eye(3, dtype=mx.float32).astype(mx.complex64),
+    )
+
+    refined = periodic_davidson_subspace._ritz_pair_with_direct_action(
+        candidate,
+        applied,
+    )
+    expected_eigenvalues = np.linalg.eigvalsh(hamiltonian_block.astype(np.complex128))
+
+    assert refined.max_residual <= 3.0e-7
+    np.testing.assert_allclose(
+        np.asarray(refined.eigenvalues),
+        expected_eigenvalues,
+        atol=5.0e-7,
+    )
+    overlap = np.asarray(
+        refined.vectors.values @ mx.conjugate(mx.transpose(refined.vectors.values)),
+        dtype=np.complex64,
+    )
+    np.testing.assert_allclose(overlap, np.eye(3, dtype=np.complex64), atol=1.0e-6)

@@ -267,6 +267,10 @@ def _validate_scf_state(
 ) -> None:
     if not isinstance(result, PeriodicSCFResult):
         raise TypeError(f"{label} must be PeriodicSCFResult")
+    if result.spin_channels:
+        raise ValueError(
+            f"{label} is spin-polarized, which periodic stress does not support"
+        )
     if result.point_group_symmetry_reduced:
         raise ValueError(
             f"{label} uses point-group symmetry reduction, which stress does not support"
@@ -349,6 +353,8 @@ def periodic_analytic_stress(
         raise TypeError("config must be PeriodicStressConfig")
     if not isinstance(resolved_scf, PeriodicSCFConfig):
         raise TypeError("scf_config must be PeriodicSCFConfig")
+    if resolved_scf.spin is not None:
+        raise ValueError("analytic stress does not support collinear spin calculations")
     functional = (
         ProductionPBEExchangeCorrelation()
         if xc_functional is None
@@ -458,6 +464,10 @@ def periodic_finite_difference_stress(
         raise TypeError("config must be PeriodicStressConfig")
     if not isinstance(resolved_scf, PeriodicSCFConfig):
         raise TypeError("scf_config must be PeriodicSCFConfig")
+    if resolved_scf.spin is not None:
+        raise ValueError(
+            "finite-difference stress does not support collinear spin calculations"
+        )
     started = perf_counter()
     scf_evaluations = 0
     continuation_uses = 0

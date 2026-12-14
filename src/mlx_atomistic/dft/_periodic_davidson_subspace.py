@@ -298,12 +298,10 @@ def _ritz_pair(state: _PairedDavidsonState, n_bands: int) -> _DavidsonRitzPair:
     )
 
 
-def _ritz_candidate_with_direct_action(
+def _validate_direct_action(
     candidate: _DavidsonRitzPair,
     applied: _CompactLaneState,
-) -> _DavidsonRitzCandidate:
-    """Build lazy Ritz data from the exact scheduled H(X)."""
-
+) -> None:
     _require_layout(applied, candidate.vectors.layout)
     if applied.kind != "hamiltonian_action":
         msg = "Davidson direct validation requires Hamiltonian actions"
@@ -311,40 +309,84 @@ def _ritz_candidate_with_direct_action(
     if applied.vector_count != candidate.vectors.vector_count:
         msg = "Davidson direct validation width does not match its Ritz vectors"
         raise ValueError(msg)
-    # The scheduled H(X) is authoritative. Refreshing each Rayleigh quotient
-    # removes the residual component parallel to its vector without another
-    # Hamiltonian application or changing the orthogonal convergence error.
+
+
+def _ritz_candidate_from_direct_eigensystem(
+    candidate: _DavidsonRitzPair,
+    applied: _CompactLaneState,
+    eigenvectors: mx.array,
+) -> _DavidsonRitzCandidate:
+    """Rotate (X, H(X)) by eigenvectors of X^H H(X) and build direct residuals."""
+
+    _validate_direct_action(candidate, applied)
+    rotation = mx.transpose(eigenvectors)
+    vectors = _CompactLaneState(
+        rotation @ candidate.vectors.values,
+        candidate.vectors.layout,
+    )
+    rotated_applied = _CompactLaneState(
+        rotation @ applied.values,
+        applied.layout,
+        "hamiltonian_action",
+    )
+    # Refreshing each diagonal Rayleigh quotient after rotating into the
+    # complex128 eigenbasis of X^H H(X) eliminates both off-diagonal manifold
+    # drift and any parallel residual caused by unit-norm float32 roundoff.
     vector_norms = mx.real(
-        mx.sum(mx.conjugate(candidate.vectors.values) * candidate.vectors.values, axis=1)
+        mx.sum(mx.conjugate(vectors.values) * vectors.values, axis=1)
     )
     eigenvalues = mx.real(
-        mx.sum(mx.conjugate(candidate.vectors.values) * applied.values, axis=1)
+        mx.sum(mx.conjugate(vectors.values) * rotated_applied.values, axis=1)
         / vector_norms
     )
     residual_stack, residuals, max_residual, finite = _ritz_residual_arrays(
         eigenvalues,
-        candidate.vectors,
-        applied,
+        vectors,
+        rotated_applied,
     )
     return _DavidsonRitzCandidate(
         eigenvalues=eigenvalues,
-        vectors=candidate.vectors,
-        applied=applied,
+        vectors=vectors,
+        applied=rotated_applied,
         residual_stack=residual_stack,
         residuals=residuals,
         max_residual=max_residual,
         finite=finite,
-        transform=candidate.transform,
+        transform=rotation @ candidate.transform,
+    )
+
+
+def _ritz_candidate_with_direct_action(
+    candidate: _DavidsonRitzPair,
+    applied: _CompactLaneState,
+    *,
+    observer: RuntimeObserver | None = None,
+) -> _DavidsonRitzCandidate:
+    """Build lazy Ritz data from the exact scheduled H(X)."""
+
+    _validate_direct_action(candidate, applied)
+    projected = _subspace_matrix(candidate.vectors.values, applied.values)
+    _values, eigenvectors = _projected_eigh(projected, observer=observer)
+    return _ritz_candidate_from_direct_eigensystem(
+        candidate,
+        applied,
+        eigenvectors,
     )
 
 
 def _ritz_pair_with_direct_action(
     candidate: _DavidsonRitzPair,
     applied: _CompactLaneState,
+    *,
+    observer: RuntimeObserver | None = None,
 ) -> _DavidsonRitzPair:
     """Return one Ritz pair whose residuals use the exact scheduled H(X)."""
 
-    direct = _ritz_candidate_with_direct_action(candidate, applied)
+    direct = _ritz_candidate_with_direct_action(
+        candidate,
+        applied,
+        observer=observer,
+    )
     mx.eval(direct.max_residual, direct.finite)
     return _seal_ritz_candidate(direct)
 

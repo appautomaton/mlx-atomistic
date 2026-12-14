@@ -180,3 +180,69 @@ def test_uniform_spin_pbe_matches_quantum_espresso_pw92_oracle(polarization):
     assert float(result.total_energy) == pytest.approx(expected_energy, abs=3.0e-5)
     np.testing.assert_allclose(np.asarray(result.up_potential), expected_up, atol=3.0e-5)
     np.testing.assert_allclose(np.asarray(result.down_potential), expected_down, atol=3.0e-5)
+
+
+@pytest.mark.parametrize("spike", [10.0, 1.0e6])
+def test_spin_pbe_steep_low_density_tail_stays_finite_and_matches_pbe(spike):
+    grid = RealSpaceGrid((8, 8, 8), (6.0, 6.0, 6.0))
+    density_np = np.full(grid.shape, 4.0e-7, dtype=np.float32)
+    density_np[4, 4, 4] = spike
+    density = mx.array(density_np)
+
+    unpolarized = ProductionPBEExchangeCorrelation().evaluate(density, grid)
+    spin = ProductionSpinPBEExchangeCorrelation().evaluate(
+        0.5 * density,
+        0.5 * density,
+        grid,
+    )
+    mx.eval(
+        unpolarized.total_energy,
+        unpolarized.potential,
+        spin.total_energy,
+        spin.potentials,
+    )
+
+    assert np.all(np.isfinite(np.asarray(spin.potentials)))
+    assert float(spin.total_energy) == pytest.approx(
+        float(unpolarized.total_energy),
+        rel=1.0e-6,
+        abs=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(spin.up_potential),
+        np.asarray(unpolarized.potential),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(spin.down_potential),
+        np.asarray(unpolarized.potential),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+
+
+def test_spin_pbe_polarized_steep_tail_and_empty_minority_channel_stay_finite():
+    grid = RealSpaceGrid((8, 8, 8), (6.0, 6.0, 6.0))
+    spike_np = np.full(grid.shape, 2.0e-7, dtype=np.float32)
+    spike_np[4, 4, 4] = 1.0e6
+    up = mx.array(spike_np)
+    empty_down = mx.zeros(grid.shape, dtype=mx.float32)
+
+    functional = ProductionSpinPBEExchangeCorrelation()
+    polarized = functional.evaluate(0.8 * up, 0.2 * up, grid)
+    empty = functional.evaluate(up, empty_down, grid)
+    mx.eval(
+        polarized.total_energy,
+        polarized.potentials,
+        empty.total_energy,
+        empty.potentials,
+    )
+
+    assert np.isfinite(float(polarized.total_energy))
+    assert np.all(np.isfinite(np.asarray(polarized.potentials)))
+    assert np.isfinite(float(empty.total_energy))
+    assert np.all(np.isfinite(np.asarray(empty.potentials)))
+    # Clamping before autodiff keeps the floored minority potential smooth and
+    # negative rather than jumping discontinuously to zero.
+    assert np.all(np.asarray(empty.down_potential) < 0.0)

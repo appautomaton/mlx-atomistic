@@ -159,3 +159,43 @@ def test_periodic_density_volume_rejects_malformed_no_pickle_archive(tmp_path):
 
     with pytest.raises(ValueError, match="float32"):
         read_periodic_density_volume(path)
+
+
+def test_periodic_density_volume_accepts_float32_quadrature_electron_drift_and_rejects_mismatch():
+    system = _system()
+    source = _result(system)
+    slightly_drifted = PeriodicSCFResult(
+        converged=source.converged,
+        status=source.status,
+        iterations=source.iterations,
+        total_energy=source.total_energy,
+        electron_count=source.electron_count + 2.0e-6,
+        density_residual=source.density_residual,
+        energy_delta=source.energy_delta,
+        density=source.density,
+        kpoints=source.kpoints,
+        energy_by_term=source.energy_by_term,
+        history=source.history,
+        timings=source.timings,
+        system_fingerprint=source.system_fingerprint,
+    )
+    volume = periodic_density_volume(system, slightly_drifted)
+    assert volume.electron_count == pytest.approx(system.electron_count, abs=1.0e-5)
+
+    mismatched = PeriodicSCFResult(
+        converged=source.converged,
+        status=source.status,
+        iterations=source.iterations,
+        total_energy=source.total_energy,
+        electron_count=source.electron_count + 1.0e-2,
+        density_residual=source.density_residual,
+        energy_delta=source.energy_delta,
+        density=source.density,
+        kpoints=source.kpoints,
+        energy_by_term=source.energy_by_term,
+        history=source.history,
+        timings=source.timings,
+        system_fingerprint=source.system_fingerprint,
+    )
+    with pytest.raises(ValueError, match="electron count differs"):
+        periodic_density_volume(system, mismatched)

@@ -529,6 +529,35 @@ class PeriodicGTHNonlocalOperator:
             ),
         )
 
+    def _rebind_identical_basis(
+        self,
+        basis: PlaneWaveBasis,
+    ) -> PeriodicGTHNonlocalOperator:
+        """Bind precomputed coupling tables to a peer lane with the same basis."""
+
+        if (
+            basis.basis_fingerprint != self.basis.basis_fingerprint
+            or basis.order_fingerprint != self.basis.order_fingerprint
+        ):
+            msg = "shared GTH nonlocal operator requires an identical plane-wave basis"
+            raise ValueError(msg)
+        rebound = object.__new__(type(self))
+        object.__setattr__(rebound, "pseudopotentials", self.pseudopotentials)
+        object.__setattr__(rebound, "basis", basis)
+        object.__setattr__(rebound, "positions", self.positions)
+        object.__setattr__(rebound, "_cache", self._cache)
+        object.__setattr__(rebound, "_context_identity", self._context_identity)
+        object.__setattr__(rebound, "_owns_cache", False)
+        object.__setattr__(rebound, "_flattened_coupling", self._flattened_coupling)
+        object.__setattr__(rebound, "_projector_count", self._projector_count)
+        object.__setattr__(
+            rebound,
+            "_projector_group_count",
+            self._projector_group_count,
+        )
+        object.__setattr__(rebound, "_harmonic_width", self._harmonic_width)
+        return rebound
+
     def _projector_group(
         self,
         position: np.ndarray,
@@ -834,14 +863,14 @@ class PeriodicGTHNonlocalOperator:
             lane_metrics["projector_cache_bytes"] = operator._cache.current_bytes
 
     @staticmethod
-    def _apply_compact_batch(
+    def _apply_compact_batch_padded(
         operators: Sequence[PeriodicGTHNonlocalOperator],
         coefficients: Sequence[_CompactLaneState],
         *,
         batch: _CompactBatch,
         evaluate: bool = True,
-    ) -> tuple[tuple[_CompactLaneState, ...], tuple[dict[str, int], ...]]:
-        """Apply separable projectors with one padded k-lane matrix path."""
+    ) -> tuple[mx.array, tuple[dict[str, int], ...]]:
+        """Apply separable projectors and keep the bucket-padded batch shape."""
 
         (
             reference,
@@ -879,12 +908,31 @@ class PeriodicGTHNonlocalOperator:
         )
         mixed = mx.matmul(reference._flattened_coupling[None, :, :], overlaps)
         output = mx.matmul(mx.transpose(mixed, (0, 2, 1)), beta_batch)
+        if evaluate:
+            mx.eval(output)
+        PeriodicGTHNonlocalOperator._finalize_batch_metrics(lane_data, metrics)
+        return output, tuple(metrics)
 
+    @staticmethod
+    def _apply_compact_batch(
+        operators: Sequence[PeriodicGTHNonlocalOperator],
+        coefficients: Sequence[_CompactLaneState],
+        *,
+        batch: _CompactBatch,
+        evaluate: bool = True,
+    ) -> tuple[tuple[_CompactLaneState, ...], tuple[dict[str, int], ...]]:
+        """Apply separable projectors with one padded k-lane matrix path."""
+
+        output, metrics = PeriodicGTHNonlocalOperator._apply_compact_batch_padded(
+            operators,
+            coefficients,
+            batch=batch,
+            evaluate=False,
+        )
         actions = batch.unpad(output, kind="hamiltonian_action")
         if evaluate:
             mx.eval(*(action.values for action in actions))
-        PeriodicGTHNonlocalOperator._finalize_batch_metrics(lane_data, metrics)
-        return actions, tuple(metrics)
+        return actions, metrics
 
     def apply(self, coefficients: mx.array) -> mx.array:
         """Apply the nonlocal operator to one orbital or an orbital stack.
@@ -1075,3 +1123,6 @@ class PeriodicGTHNonlocalOperator:
             "angular_projector_count_total": sum(angular_by_ion),
             "kpoint_cartesian_bohr_inverse": list(self.basis.kpoint_cartesian),
         }
+
+
+PeriodicGTHNonlocalOperator._apply_compact_batch._supports_padded_fast_path = True

@@ -86,10 +86,9 @@ def _pw92_spin_correlation_per_particle(
 def _spin_pbe_energy_density(
     spin_density: mx.array,
     grid: RealSpaceGrid,
-    density_floor: float,
 ) -> mx.array:
-    up = mx.maximum(spin_density[0], density_floor)
-    down = mx.maximum(spin_density[1], density_floor)
+    up = spin_density[0]
+    down = spin_density[1]
     up_gradient = density_gradient(up, grid)
     down_gradient = density_gradient(down, grid)
 
@@ -117,6 +116,7 @@ def _spin_pbe_energy_density(
         (1.0 + polarization) ** (2.0 / 3.0)
         + (1.0 - polarization) ** (2.0 / 3.0)
     )
+    phi3 = phi**3
     uniform_correlation = _pw92_spin_correlation_per_particle(
         density,
         polarization,
@@ -125,14 +125,15 @@ def _spin_pbe_energy_density(
     sigma = mx.sum(total_gradient * total_gradient, axis=0)
     kf = (3.0 * pi * pi * density) ** (1.0 / 3.0)
     ks = mx.sqrt(4.0 * kf / pi)
-    t2 = sigma / (4.0 * phi * phi * ks * ks * density * density)
-    a = (_BETA / _GAMMA) / mx.expm1(
-        -uniform_correlation / (_GAMMA * phi**3)
-    )
-    y = a * t2
-    gradient_ratio = (1.0 + y) / (1.0 + y + y * y)
-    correlation_gradient = _GAMMA * phi**3 * mx.log1p(
-        (_BETA / _GAMMA) * t2 * gradient_ratio
+    a = (_BETA / _GAMMA) / mx.expm1(-uniform_correlation / (_GAMMA * phi3))
+    # Bound the reduced-gradient ratio z in [0, 1] so reverse-mode float32
+    # differentiation never squares a large A * t^2 denominator to infinity.
+    numerator = a * sigma
+    denominator = 4.0 * phi * phi * ks * ks * density * density + numerator
+    z = numerator / denominator
+    reduced_gradient_term = z / (a * (1.0 - z + z * z))
+    correlation_gradient = _GAMMA * phi3 * mx.log1p(
+        (_BETA / _GAMMA) * reduced_gradient_term
     )
     return exchange + density * (uniform_correlation + correlation_gradient)
 
@@ -174,13 +175,18 @@ class ProductionSpinPBEExchangeCorrelation:
             raise ValueError("spin densities must match the real-space grid")
         if density_floor <= 0.0:
             raise ValueError("density_floor must be positive")
-        spin_density = mx.stack((up, down), axis=0)
+        # Clamp each channel before automatic differentiation so points at or
+        # below density_floor evaluate the smooth derivative at the floor
+        # rather than jumping discontinuously to zero.
+        spin_density = mx.stack(
+            (mx.maximum(up, density_floor), mx.maximum(down, density_floor)),
+            axis=0,
+        )
 
         def energy_and_density(field: mx.array) -> tuple[mx.array, mx.array]:
             energy_density = _spin_pbe_energy_density(
                 field,
                 grid,
-                density_floor,
             )
             return mx.sum(energy_density) * grid.dv, energy_density
 

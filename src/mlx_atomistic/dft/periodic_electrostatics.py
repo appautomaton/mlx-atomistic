@@ -52,6 +52,11 @@ def _validated_ewald_parameters(
     if charge.shape != (centers.shape[0],):
         msg = "charges length must match positions"
         raise ValueError(msg)
+    fractional = np.linalg.solve(direct.T, centers.T).T
+    wrapped_fractional = fractional - np.floor(fractional)
+    wrapped_fractional = np.where(wrapped_fractional >= 1.0, 0.0, wrapped_fractional)
+    wrapped_centers = wrapped_fractional @ direct
+    wrapped_centers.setflags(write=False)
     if tolerance <= 0.0 or tolerance >= 1.0:
         msg = "tolerance must lie in (0, 1)"
         raise ValueError(msg)
@@ -81,7 +86,7 @@ def _validated_ewald_parameters(
     reciprocal_cutoff = 2.0 * eta_value * cutoff_factor
     return _EwaldParameters(
         charge=charge,
-        centers=centers,
+        centers=wrapped_centers,
         direct_matrix=direct,
         reciprocal_matrix=reciprocal,
         direct_lengths=lengths,

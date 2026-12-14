@@ -972,6 +972,33 @@ def test_pulay_diis_restarts_when_finite_coefficients_overflow_product(monkeypat
     assert mixer.metadata()["last_coefficients"] == [1.0]
 
 
+def test_pulay_diis_scales_regularization_for_tiny_near_converged_gram_entries():
+    mixer = PulayDIISMixer(beta=0.5, regularization=1.0e-10)
+    base = np.full((8, 8, 8), 1.0e-3, dtype=np.float32)
+    pattern = np.linspace(-1.0, 1.0, base.size, dtype=np.float32).reshape(base.shape)
+    pattern /= float(np.linalg.norm(pattern))
+    # Choose residual norms so diag(gram) is ~1e-11, well below 1e-10.
+    first_residual = 3.0e-6 * pattern
+    second_residual = 1.5e-6 * pattern
+    first_current = mx.array(base)
+    first_target = mx.array(base + first_residual)
+    second_current = mx.array(base + 0.5 * first_residual)
+    second_target = mx.array(base + 0.5 * first_residual + second_residual)
+
+    mixer.mix(first_current, first_target)
+    mixed = mixer.mix(second_current, second_target)
+    mx.eval(mixed)
+
+    # Optimal DIIS combination of r1 and r2 = 0.5 * r1 satisfies c1 + 0.5 * c2 = 0
+    # and c1 + c2 = 1, giving c1 = -1 and c2 = 2.
+    np.testing.assert_allclose(
+        mixer.metadata()["last_coefficients"],
+        [-1.0, 2.0],
+        atol=1.0e-3,
+    )
+    assert np.all(np.isfinite(np.asarray(mixed)))
+
+
 def test_periodic_scf_rejects_nonfinite_xc_before_hpsi():
     system, mesh, config = _paired_scf_problem(batch_size=2)
     observer = RuntimeObserver(synchronize=mx.synchronize)

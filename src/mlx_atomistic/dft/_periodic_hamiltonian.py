@@ -153,6 +153,7 @@ class _CompactHamiltonianExecutor:
         self.orbital_densities: dict[int, mx.array] = {}
         self.ready_indices: list[int] = []
         self.projector_actions: dict[int, _CompactLaneState] = {}
+        self.padded_nonlocal_values: mx.array | None = None
         self.projector_metrics: dict[int, dict[str, int]] = {}
         self.batch: _CompactBatch | None = None
         self.estimated_transient_bytes = 0
@@ -276,11 +277,49 @@ class _CompactHamiltonianExecutor:
                 ].append(lane_index)
         for lane_indices in grouped_nonlocal.values():
             states = [self.coefficients[index] for index in lane_indices]
+            nonlocal_type = type(self.operators[lane_indices[0]].nonlocal_operator)
+            use_padded_fast_path = (
+                lane_indices == self.ready_indices
+                and len(grouped_nonlocal) == 1
+                and not self.projector_actions
+                and getattr(
+                    nonlocal_type._apply_compact_batch,
+                    "_supports_padded_fast_path",
+                    False,
+                )
+            )
+            if use_padded_fast_path:
+                if self.batch is None:
+                    raise RuntimeError("compact Hamiltonian batch was not prepared")
+                try:
+                    padded_output, metrics_by_lane = (
+                        nonlocal_type._apply_compact_batch_padded(
+                            [
+                                self.operators[index].nonlocal_operator
+                                for index in lane_indices
+                            ],
+                            states,
+                            batch=self.batch,
+                            # The combined Hpsi result is materialized below; evaluating
+                            # this contribution alone would add a redundant device barrier.
+                            evaluate=False,
+                        )
+                    )
+                except Exception:
+                    self._apply_separable_projectors_individually(lane_indices)
+                else:
+                    self.padded_nonlocal_values = padded_output
+                    for lane_index, metrics in zip(
+                        lane_indices,
+                        metrics_by_lane,
+                        strict=True,
+                    ):
+                        self.projector_metrics[lane_index] = metrics
+                continue
             if lane_indices == self.ready_indices:
                 nonlocal_batch = self.batch
             else:
                 nonlocal_batch = _CompactBatch.from_states(states, policy=self.policy)
-            nonlocal_type = type(self.operators[lane_indices[0]].nonlocal_operator)
             try:
                 actions, metrics_by_lane = nonlocal_type._apply_compact_batch(
                     [self.operators[index].nonlocal_operator for index in lane_indices],
@@ -324,27 +363,46 @@ class _CompactHamiltonianExecutor:
         scattered = self.batch.scatter()
         kinetic_values, nonlocal_values = self._padded_kinetic_and_nonlocal(ready_states)
         kinetic_action = self.batch.values * kinetic_values[:, None, :]
-        real_orbitals = self.batch.to_real(scattered=scattered)
-        local_action = self.batch.apply_local(
-            self._batched_potentials(),
-            real_orbitals=real_orbitals,
+        needs_real_orbitals = any(
+            self.capture_orbital_densities[lane_index] and lane_index not in self.failures
+            for lane_index in self.ready_indices
         )
+        if needs_real_orbitals:
+            real_orbitals = self.batch.to_real(scattered=scattered)
+            local_action = self.batch.apply_local(
+                self._batched_potentials(),
+                real_orbitals=real_orbitals,
+            )
+        else:
+            real_orbitals = None
+            local_action = self.batch.apply_local(
+                self._batched_potentials(),
+                scattered=scattered,
+            )
         self.executed_fft = True
+        combined_action = kinetic_action + local_action
+        if nonlocal_values is not None:
+            combined_action = combined_action + nonlocal_values
         states = self.batch.unpad(
-            kinetic_action + local_action + nonlocal_values,
+            combined_action,
             kind="hamiltonian_action",
         )
         finite = [mx.all(mx.isfinite(state.values)) for state in states]
-        captured_densities = {
-            lane_index: mx.sum(
-                mx.abs(real_orbitals[batch_index, : state.vector_count]) ** 2,
-                axis=0,
-            ).astype(mx.float32)
-            for batch_index, (lane_index, state) in enumerate(
-                zip(self.ready_indices, ready_states, strict=True)
-            )
-            if self.capture_orbital_densities[lane_index] and lane_index not in self.failures
-        }
+        captured_densities = (
+            {}
+            if real_orbitals is None
+            else {
+                lane_index: mx.sum(
+                    mx.abs(real_orbitals[batch_index, : state.vector_count]) ** 2,
+                    axis=0,
+                ).astype(mx.float32)
+                for batch_index, (lane_index, state) in enumerate(
+                    zip(self.ready_indices, ready_states, strict=True)
+                )
+                if self.capture_orbital_densities[lane_index]
+                and lane_index not in self.failures
+            }
+        )
         _materialize(
             self.observer,
             *(state.values for state in states),
@@ -374,21 +432,42 @@ class _CompactHamiltonianExecutor:
     def _padded_kinetic_and_nonlocal(
         self,
         ready_states: Sequence[_CompactLaneState],
-    ) -> tuple[mx.array, mx.array]:
+    ) -> tuple[mx.array, mx.array | None]:
         if self.batch is None:
             raise RuntimeError("compact Hamiltonian batch was not prepared")
         kinetic_rows = []
+        for state in ready_states:
+            padding = self.batch.bucket_size - state.layout.active_count
+            kinetic = state.layout._active_kinetic_energies
+            if padding:
+                kinetic = mx.concatenate([kinetic, mx.zeros((padding,), dtype=mx.float32)])
+            kinetic_rows.append(kinetic)
+        lane_padding = self.batch.lane_capacity - self.batch.lane_count
+        kinetic_values = mx.stack(kinetic_rows, axis=0)
+        if lane_padding:
+            kinetic_values = mx.concatenate(
+                [
+                    kinetic_values,
+                    mx.zeros(
+                        (lane_padding, self.batch.bucket_size),
+                        dtype=mx.float32,
+                    ),
+                ],
+                axis=0,
+            )
+        if self.padded_nonlocal_values is not None:
+            return kinetic_values, self.padded_nonlocal_values
+        if not self.projector_actions:
+            return kinetic_values, None
         nonlocal_rows = []
         for lane_index, state in zip(self.ready_indices, ready_states, strict=True):
             padding = self.batch.bucket_size - state.layout.active_count
-            kinetic = state.layout._active_kinetic_energies
             nonlocal_values = (
                 self.projector_actions[lane_index].values
                 if lane_index in self.projector_actions
                 else mx.zeros_like(state.values)
             )
             if padding:
-                kinetic = mx.concatenate([kinetic, mx.zeros((padding,), dtype=mx.float32)])
                 nonlocal_values = mx.concatenate(
                     [
                         nonlocal_values,
@@ -411,22 +490,9 @@ class _CompactHamiltonianExecutor:
                     ],
                     axis=0,
                 )
-            kinetic_rows.append(kinetic)
             nonlocal_rows.append(nonlocal_values)
-        lane_padding = self.batch.lane_capacity - self.batch.lane_count
-        kinetic_values = mx.stack(kinetic_rows, axis=0)
         nonlocal_values = mx.stack(nonlocal_rows, axis=0)
         if lane_padding:
-            kinetic_values = mx.concatenate(
-                [
-                    kinetic_values,
-                    mx.zeros(
-                        (lane_padding, self.batch.bucket_size),
-                        dtype=mx.float32,
-                    ),
-                ],
-                axis=0,
-            )
             nonlocal_values = mx.concatenate(
                 [
                     nonlocal_values,

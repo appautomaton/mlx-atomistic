@@ -101,11 +101,13 @@ def _single_upf_local_coefficients(
     vectors: np.ndarray,
 ) -> np.ndarray:
     q = np.sqrt(np.sum(vectors * vectors, axis=-1))
-    return _upf_local_radial_transform(
+    unique_q, inverse = np.unique(q.reshape(-1), return_inverse=True)
+    transformed = _upf_local_radial_transform(
         pseudopotential,
-        q.reshape(-1),
+        unique_q,
         volume=basis.volume,
-    ).reshape(basis.grid.shape)
+    )
+    return transformed[inverse].reshape(basis.grid.shape)
 
 
 def _upf_projector_radial_transforms(
@@ -509,6 +511,46 @@ class PeriodicUPFNonlocalOperator:
         object.__setattr__(self, "_angular_blocks_by_ion", tuple(angular_blocks_by_ion))
         object.__setattr__(self, "_coupling_by_ion", tuple(coupling_by_ion))
 
+    def _rebind_identical_basis(
+        self,
+        basis: PlaneWaveBasis,
+    ) -> PeriodicUPFNonlocalOperator:
+        """Bind precomputed radial transforms to a peer lane with the same basis."""
+
+        if (
+            basis.basis_fingerprint != self.basis.basis_fingerprint
+            or basis.order_fingerprint != self.basis.order_fingerprint
+        ):
+            msg = "shared UPF nonlocal operator requires an identical plane-wave basis"
+            raise ValueError(msg)
+        rebound = object.__new__(type(self))
+        object.__setattr__(rebound, "pseudopotentials", self.pseudopotentials)
+        object.__setattr__(rebound, "basis", basis)
+        object.__setattr__(rebound, "positions", self.positions)
+        object.__setattr__(rebound, "_cache", self._cache)
+        object.__setattr__(rebound, "_context_identity", self._context_identity)
+        object.__setattr__(rebound, "_owns_cache", False)
+        object.__setattr__(rebound, "_flattened_coupling", self._flattened_coupling)
+        object.__setattr__(rebound, "_projector_count", self._projector_count)
+        object.__setattr__(
+            rebound,
+            "_projector_group_count",
+            self._projector_group_count,
+        )
+        object.__setattr__(rebound, "_harmonic_width", self._harmonic_width)
+        object.__setattr__(
+            rebound,
+            "_radial_projectors_by_ion",
+            self._radial_projectors_by_ion,
+        )
+        object.__setattr__(
+            rebound,
+            "_angular_blocks_by_ion",
+            self._angular_blocks_by_ion,
+        )
+        object.__setattr__(rebound, "_coupling_by_ion", self._coupling_by_ion)
+        return rebound
+
     def _flattened_cache_key(self) -> tuple[object, ...]:
         return (
             self._context_identity,
@@ -528,6 +570,23 @@ class PeriodicUPFNonlocalOperator:
         return PeriodicGTHNonlocalOperator._estimated_batch_transient_bytes(
             operators,
             batch,
+        )
+
+    @staticmethod
+    def _apply_compact_batch_padded(
+        operators: Sequence[PeriodicUPFNonlocalOperator],
+        coefficients: Sequence[_CompactLaneState],
+        *,
+        batch: _CompactBatch,
+        evaluate: bool = True,
+    ) -> tuple[mx.array, tuple[dict[str, int], ...]]:
+        """Apply UPF projectors and keep the bucket-padded batch shape."""
+
+        return PeriodicGTHNonlocalOperator._apply_compact_batch_padded(
+            operators,
+            coefficients,
+            batch=batch,
+            evaluate=evaluate,
         )
 
     @staticmethod
@@ -788,3 +847,6 @@ class PeriodicUPFNonlocalOperator:
             "angular_projector_count_total": sum(angular_by_ion),
             "kpoint_cartesian_bohr_inverse": list(self.basis.kpoint_cartesian),
         }
+
+
+PeriodicUPFNonlocalOperator._apply_compact_batch._supports_padded_fast_path = True

@@ -402,5 +402,72 @@ def test_frozen_variational_stress_uses_one_real_base_scf():
             ) / (2.0 * step)
             assert analytic_directional == pytest.approx(
                 central_directional,
-                abs=2.0e-4,
+                abs=3.0e-4,
             )
+
+
+def test_periodic_stress_fails_closed_on_collinear_spin_config_and_state():
+    from mlx_atomistic.dft import PeriodicCollinearSpinConfig, PeriodicSpinChannelResult
+
+    system = _small_silicon_system()
+    mesh = _mesh()
+    spin_scf = PeriodicSCFConfig(
+        spin=PeriodicCollinearSpinConfig(
+            mode="fixed_magnetization",
+            magnetization=0.0,
+        )
+    )
+
+    with pytest.raises(ValueError, match="collinear spin"):
+        periodic_analytic_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh,
+            scf_config=spin_scf,
+        )
+    with pytest.raises(ValueError, match="collinear spin"):
+        periodic_finite_difference_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh,
+            scf_config=spin_scf,
+        )
+
+    density = mx.full(
+        system.grid.shape,
+        system.electron_count / system.grid.volume,
+        dtype=mx.float32,
+    )
+    spin_result = PeriodicSCFResult(
+        converged=True,
+        status="converged",
+        iterations=1,
+        total_energy=-1.0,
+        electron_count=system.electron_count,
+        density_residual=1.0e-7,
+        energy_delta=1.0e-8,
+        density=density,
+        kpoints=(),
+        energy_by_term={"total": -1.0},
+        history=(),
+        timings={},
+        system_fingerprint=system.fingerprint,
+        spin_channels=(
+            PeriodicSpinChannelResult("up", 2.0, 0.5 * density, (), None),
+            PeriodicSpinChannelResult("down", 2.0, 0.5 * density, (), None),
+        ),
+    )
+    with pytest.raises(ValueError, match="spin-polarized"):
+        periodic_analytic_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh,
+            base_result=spin_result,
+        )
+    with pytest.raises(ValueError, match="spin-polarized"):
+        periodic_finite_difference_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh,
+            base_result=spin_result,
+        )

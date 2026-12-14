@@ -182,3 +182,81 @@ def test_unconstrained_spin_scf_uses_one_shared_fermi_level():
         result.chemical_potential,
         abs=1.0e-12,
     )
+
+
+def test_spin_scf_builds_one_nonlocal_operator_per_owned_kpoint_and_shares_across_channels(
+    monkeypatch,
+):
+    import mlx_atomistic.dft._periodic_scf_engine as scf_engine
+
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0)),
+        _hydrogen_gth(),
+    )
+    mesh = KPointMesh(
+        (
+            KPoint((-0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+            KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+        )
+    )
+    calls = 0
+    original_builder = scf_engine._periodic_nonlocal_operator
+
+    def counting_builder(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(scf_engine, "_periodic_nonlocal_operator", counting_builder)
+    result = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=_bounded_config(spin=PeriodicCollinearSpinConfig()),
+    )
+
+    assert result.converged
+    # Time-reversal symmetry leaves 1 owned representative k-point, so spin setup
+    # must build its nonlocal operator once and share it across both channels.
+    assert calls == 1
+
+
+def test_spin_scf_result_fails_closed_on_unpolarized_adapters_and_supports_volume_and_dos():
+    from mlx_atomistic.dft import periodic_density_of_states, periodic_density_volume
+    from mlx_atomistic.dft.runtime_state import serialize_periodic_scf_state
+
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((3.0, 3.0, 3.0),),
+        _hydrogen_gth(),
+    )
+    result = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=_gamma_mesh(),
+        n_bands=1,
+        config=_bounded_config(
+            spin=PeriodicCollinearSpinConfig(
+                mode="fixed_magnetization",
+                magnetization=1.0,
+            )
+        ),
+    )
+
+    with pytest.raises(ValueError, match="unpolarized"):
+        _ = result.continuation_coefficients
+    with pytest.raises(ValueError, match="collinear spin"):
+        serialize_periodic_scf_state(result)
+
+    volume = periodic_density_volume(system, result)
+    assert volume.electron_count == pytest.approx(1.0, abs=1.0e-4)
+    assert volume.integrated_magnetization == pytest.approx(1.0, abs=1.0e-4)
+
+    dos = periodic_density_of_states(result, energy_points=501)
+    assert dos.channels[0].expected_electron_count == pytest.approx(1.0, abs=1.0e-6)
+    assert dos.channels[1].expected_electron_count == pytest.approx(0.0, abs=1.0e-12)
+    assert dos.channels[1].fermi_level_hartree is None

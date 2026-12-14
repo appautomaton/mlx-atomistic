@@ -26,11 +26,13 @@ from mlx_atomistic.dft._periodic_davidson_subspace import (
     _DavidsonRitzPair,
     _PairedDavidsonState,
     _projected_eigh_batch,
+    _ritz_candidate_from_direct_eigensystem,
     _ritz_candidate_from_projected_eigensystem,
-    _ritz_candidate_with_direct_action,
     _ritz_pair,
     _ritz_pair_with_direct_action,
     _seal_ritz_candidate,
+    _subspace_matrix,
+    _validate_direct_action,
 )
 from mlx_atomistic.dft._periodic_execution import (
     _detached_failure,
@@ -678,10 +680,22 @@ class _DavidsonEngine:
         scheduled: _DavidsonScheduleResult,
         progress_by_lane: Mapping[str, _DavidsonLaneProgress],
     ) -> tuple[dict[str, _DavidsonRitzPair], dict[str, Exception]]:
-        """Materialize scheduled direct residuals through one MLX boundary."""
+        """Diagonalize X^H H(X) and materialize direct residuals collectively."""
 
-        candidates: list[tuple[str, _DavidsonRitzCandidate]] = []
+        grouped: dict[
+            tuple[int, int],
+            list[
+                tuple[
+                    str,
+                    RuntimeObserver | None,
+                    _DavidsonRitzPair,
+                    _CompactLaneState,
+                    mx.array,
+                ]
+            ],
+        ] = defaultdict(list)
         failures: dict[str, Exception] = {}
+        pairs: dict[str, _DavidsonRitzPair] = {}
         for ticket in tickets:
             lane_id = ticket.lane_id
             if ticket.purpose != "direct_validation" or lane_id in scheduled.failures:
@@ -692,45 +706,92 @@ class _DavidsonEngine:
                 if pending is None or pending.ritz_pair is None:
                     msg = "Davidson direct validation lost its Ritz state"
                     raise RuntimeError(msg)
-                candidates.append(
+                applied = scheduled.action_for(lane_id)
+                _validate_direct_action(pending.ritz_pair, applied)
+                projected = _subspace_matrix(
+                    pending.ritz_pair.vectors.values,
+                    applied.values,
+                )
+                grouped[
+                    (id(progress.request.observer), applied.vector_count)
+                ].append(
                     (
                         lane_id,
-                        _ritz_candidate_with_direct_action(
-                            pending.ritz_pair,
-                            scheduled.action_for(lane_id),
-                        ),
+                        progress.request.observer,
+                        pending.ritz_pair,
+                        applied,
+                        projected,
                     )
                 )
             except Exception as error:
                 failures[lane_id] = _detached_failure(error)
-        if candidates:
+
+        for compatible in grouped.values():
+            observer = compatible[0][1]
             try:
-                observer = tickets[0].observer if tickets else None
-                _materialize(
+                with observed_phase(
                     observer,
-                    *(
-                        value
-                        for _lane_id, candidate in candidates
-                        for value in (candidate.max_residual, candidate.finite)
-                    ),
-                )
-            except Exception as error:
-                failure = _detached_failure(error)
-                failures.update(
-                    {
-                        lane_id: failure
-                        for lane_id, _candidate in candidates
-                        if lane_id not in failures
-                    }
-                )
-        pairs: dict[str, _DavidsonRitzPair] = {}
-        for lane_id, candidate in candidates:
-            if lane_id in failures:
-                continue
-            try:
-                pairs[lane_id] = _seal_ritz_candidate(candidate)
-            except Exception as error:
-                failures[lane_id] = _detached_failure(error)
+                    "rayleigh_ritz",
+                    synchronize=False,
+                ):
+                    with observed_phase(
+                        observer,
+                        "cpu_small_solve",
+                        synchronize=False,
+                    ):
+                        eigensystems = _projected_eigh_batch(
+                            tuple(item[4] for item in compatible),
+                            observer=observer,
+                        )
+                    candidates: list[tuple[str, _DavidsonRitzCandidate]] = []
+                    for (
+                        lane_id,
+                        _lane_observer,
+                        ritz_pair,
+                        applied,
+                        _projected,
+                    ), (_values, eigenvectors) in zip(
+                        compatible,
+                        eigensystems,
+                        strict=True,
+                    ):
+                        candidates.append(
+                            (
+                                lane_id,
+                                _ritz_candidate_from_direct_eigensystem(
+                                    ritz_pair,
+                                    applied,
+                                    eigenvectors,
+                                ),
+                            )
+                        )
+                    _materialize(
+                        observer,
+                        *(
+                            value
+                            for _lane_id, candidate in candidates
+                            for value in (candidate.max_residual, candidate.finite)
+                        ),
+                    )
+                    for lane_id, candidate in candidates:
+                        pairs[lane_id] = _seal_ritz_candidate(candidate)
+            except Exception:
+                # Preserve lane-local failure isolation when one lane carries
+                # invalid direct-validation data.
+                for lane_id, lane_observer, ritz_pair, applied, _projected in compatible:
+                    try:
+                        with observed_phase(
+                            lane_observer,
+                            "rayleigh_ritz",
+                            synchronize=False,
+                        ):
+                            pairs[lane_id] = _ritz_pair_with_direct_action(
+                                ritz_pair,
+                                applied,
+                                observer=lane_observer,
+                            )
+                    except Exception as error:
+                        failures[lane_id] = _detached_failure(error)
         return pairs, failures
 
     @staticmethod
@@ -780,8 +841,15 @@ class _DavidsonEngine:
             msg = "Davidson direct validation captured an unrequested orbital density"
             raise RuntimeError(msg)
         if direct_pair is None:
-            direct_pair = _ritz_pair_with_direct_action(candidate, applied)
-        elif direct_pair.applied is not applied:
+            direct_pair = _ritz_pair_with_direct_action(
+                candidate,
+                applied,
+                observer=progress.request.observer,
+            )
+        elif (
+            direct_pair.applied.layout is not applied.layout
+            or direct_pair.applied.vector_count != applied.vector_count
+        ):
             msg = "Davidson batched direct residual does not match its scheduled action"
             raise RuntimeError(msg)
         progress.ritz_pair = direct_pair
@@ -798,8 +866,8 @@ class _DavidsonEngine:
 
         progress.orbital_density = None
         progress.paired = _PairedDavidsonState.initialize(
-            candidate.vectors,
-            applied,
+            direct_pair.vectors,
+            direct_pair.applied,
             progress.token,
         )
         return _DavidsonEngine._prepare_correction(progress, direct_pair)

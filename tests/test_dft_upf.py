@@ -688,3 +688,39 @@ def test_periodic_upf_checkpoint_contract_is_content_bound():
     assert len(species["content_sha256"]) == 64
     assert species["dij_dimension"] == 4
     assert contracts[0] != contracts[1]
+
+
+def test_upf_local_coefficients_deduplicate_q_shells_without_precision_loss(
+    tmp_path,
+    monkeypatch,
+):
+    path = tmp_path / "silicon.upf"
+    path.write_text(_upf_text(), encoding="utf-8")
+    pseudo = read_upf(path)
+    grid = RealSpaceGrid((8, 8, 8), (6.0, 6.0, 6.0))
+    basis = PlaneWaveBasis(grid, 2.5)
+    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    q_full = np.sqrt(np.sum(vectors * vectors, axis=-1)).reshape(-1)
+    reference = periodic_upf._upf_local_radial_transform(
+        pseudo,
+        q_full,
+        volume=basis.volume,
+    ).reshape(grid.shape)
+
+    recorded_sizes: list[int] = []
+    original_transform = periodic_upf._upf_local_radial_transform
+
+    def recording_transform(pseudopotential, q, *, volume):
+        recorded_sizes.append(int(np.asarray(q).size))
+        return original_transform(pseudopotential, q, volume=volume)
+
+    monkeypatch.setattr(
+        periodic_upf,
+        "_upf_local_radial_transform",
+        recording_transform,
+    )
+    observed = periodic_upf._single_upf_local_coefficients(pseudo, basis, vectors)
+
+    assert len(recorded_sizes) == 1
+    assert recorded_sizes[0] < grid.size // 10
+    np.testing.assert_allclose(observed, reference, atol=1.0e-14, rtol=1.0e-14)
