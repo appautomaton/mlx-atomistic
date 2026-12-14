@@ -360,7 +360,6 @@ class _CompactHamiltonianExecutor:
     def _assemble_actions(self, ready_states: Sequence[_CompactLaneState]) -> None:
         if self.batch is None:
             raise RuntimeError("compact Hamiltonian batch was not prepared")
-        scattered = self.batch.scatter()
         kinetic_values, nonlocal_values = self._padded_kinetic_and_nonlocal(ready_states)
         kinetic_action = self.batch.values * kinetic_values[:, None, :]
         needs_real_orbitals = any(
@@ -368,16 +367,13 @@ class _CompactHamiltonianExecutor:
             for lane_index in self.ready_indices
         )
         if needs_real_orbitals:
-            real_orbitals = self.batch.to_real(scattered=scattered)
-            local_action = self.batch.apply_local(
+            local_action, unscaled_real = self.batch._apply_local_with_unscaled_real(
                 self._batched_potentials(),
-                real_orbitals=real_orbitals,
             )
         else:
-            real_orbitals = None
+            unscaled_real = None
             local_action = self.batch.apply_local(
                 self._batched_potentials(),
-                scattered=scattered,
             )
         self.executed_fft = True
         combined_action = kinetic_action + local_action
@@ -388,21 +384,31 @@ class _CompactHamiltonianExecutor:
             kind="hamiltonian_action",
         )
         finite = [mx.all(mx.isfinite(state.values)) for state in states]
-        captured_densities = (
-            {}
-            if real_orbitals is None
-            else {
-                lane_index: mx.sum(
-                    mx.abs(real_orbitals[batch_index, : state.vector_count]) ** 2,
-                    axis=0,
-                ).astype(mx.float32)
-                for batch_index, (lane_index, state) in enumerate(
-                    zip(self.ready_indices, ready_states, strict=True)
-                )
-                if self.capture_orbital_densities[lane_index]
-                and lane_index not in self.failures
-            }
-        )
+        if unscaled_real is None:
+            captured_densities: dict[int, mx.array] = {}
+        else:
+            density_scale = mx.array(
+                (self.batch.grid_size * self.batch.grid_size) / self.batch.volume,
+                dtype=mx.float32,
+            )
+            captured_densities = {}
+            for batch_index, (lane_index, state) in enumerate(
+                zip(self.ready_indices, ready_states, strict=True)
+            ):
+                if (
+                    self.capture_orbital_densities[lane_index]
+                    and lane_index not in self.failures
+                ):
+                    orbitals = unscaled_real[batch_index, : state.vector_count]
+                    real_part = mx.real(orbitals)
+                    imag_part = mx.imag(orbitals)
+                    captured_densities[lane_index] = (
+                        mx.sum(
+                            real_part * real_part + imag_part * imag_part,
+                            axis=0,
+                        ).astype(mx.float32)
+                        * density_scale
+                    )
         _materialize(
             self.observer,
             *(state.values for state in states),

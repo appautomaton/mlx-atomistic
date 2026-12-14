@@ -240,33 +240,54 @@ def _validated_reduced_mesh(
 def _reject_duplicate_reduced_points(
     vectors: Sequence[tuple[float, float, float]],
 ) -> None:
-    for first in range(len(vectors)):
-        for second in range(first + 1, len(vectors)):
-            difference = tuple(
-                left - right for left, right in zip(vectors[first], vectors[second], strict=True)
-            )
-            if _reciprocal_shift_if_close(difference) is not None:
-                msg = (
-                    "ambiguous duplicate k-points modulo the reciprocal lattice: "
-                    f"{first} and {second}"
-                )
-                raise ValueError(msg)
+    count = len(vectors)
+    if count < 2:
+        return
+    coords = np.asarray(vectors, dtype=np.float64)
+    differences = coords[:, None, :] - coords[None, :, :]
+    wrapped = np.abs(differences - np.rint(differences))
+    duplicates = np.all(wrapped <= _TIME_REVERSAL_COORDINATE_ATOL, axis=-1)
+    rows, cols = np.nonzero(np.triu(duplicates, k=1))
+    if rows.size:
+        first = int(rows[0])
+        second = int(cols[0])
+        msg = (
+            "ambiguous duplicate k-points modulo the reciprocal lattice: "
+            f"{first} and {second}"
+        )
+        raise ValueError(msg)
 
 
 def _time_reversal_candidates(
     vectors: Sequence[tuple[float, float, float]],
 ) -> list[list[tuple[int, tuple[int, int, int]]]]:
+    count = len(vectors)
+    if count == 0:
+        return []
+    coords = np.asarray(vectors, dtype=np.float64)
+    totals = coords[:, None, :] + coords[None, :, :]
+    shifts = np.rint(totals)
+    matches = np.all(
+        np.abs(totals - shifts) <= _TIME_REVERSAL_COORDINATE_ATOL,
+        axis=-1,
+    )
+    shifts_int = shifts.astype(np.int64)
     partner_candidates: list[list[tuple[int, tuple[int, int, int]]]] = []
-    for index, vector in enumerate(vectors):
-        candidates = []
-        for candidate_index, candidate in enumerate(vectors):
-            shift = _time_reversal_shift(vector, candidate)
-            if shift is not None:
-                candidates.append((candidate_index, shift))
-        if len(candidates) > 1:
+    for index in range(count):
+        matched_indices = np.flatnonzero(matches[index])
+        if matched_indices.size > 1:
             msg = f"k-point {index} has multiple time-reversal partners"
             raise ValueError(msg)
-        partner_candidates.append(candidates)
+        if matched_indices.size == 1:
+            candidate_index = int(matched_indices[0])
+            shift = (
+                int(shifts_int[index, candidate_index, 0]),
+                int(shifts_int[index, candidate_index, 1]),
+                int(shifts_int[index, candidate_index, 2]),
+            )
+            partner_candidates.append([(candidate_index, shift)])
+        else:
+            partner_candidates.append([])
     return partner_candidates
 
 
@@ -430,10 +451,16 @@ def build_time_reversal_ownership(kpoint_mesh: KPointMesh) -> TimeReversalOwners
     return TimeReversalOwnership(entries)
 
 
-def _active_time_reversal_permutation(
+_TIME_REVERSAL_LUT_MAX_GRID_SIZE = 4_000_000
+
+
+def _active_time_reversal_permutation_indices(
     source_basis: Any,
     target_basis: Any,
     shift: tuple[int, int, int],
+    *,
+    lookup: np.ndarray | None = None,
+    arange_buffer: np.ndarray | None = None,
 ) -> np.ndarray | None:
     if (
         source_basis.reciprocal_grid.fingerprint != target_basis.reciprocal_grid.fingerprint
@@ -444,28 +471,86 @@ def _active_time_reversal_permutation(
     target = target_basis._layout._active_integer_g_np
     if source.shape != target.shape or source.ndim != 2 or source.shape[1] != 3:
         return None
-    target_by_g = {tuple(int(value) for value in row): index for index, row in enumerate(target)}
-    if len(target_by_g) != target.shape[0]:
+    count = int(source.shape[0])
+    if count == 0:
+        return np.empty((0,), dtype=np.int32)
+    grid_shape = target_basis._layout.grid_shape
+    nx, ny, nz = (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2]))
+    sx = -source[:, 0].astype(np.int32, copy=False) - np.int32(shift[0])
+    sy = -source[:, 1].astype(np.int32, copy=False) - np.int32(shift[1])
+    sz = -source[:, 2].astype(np.int32, copy=False) - np.int32(shift[2])
+    if (
+        int(sx.min()) < -(nx // 2)
+        or int(sx.max()) > (nx - 1) // 2
+        or int(sy.min()) < -(ny // 2)
+        or int(sy.max()) > (ny - 1) // 2
+        or int(sz.min()) < -(nz // 2)
+        or int(sz.max()) > (nz - 1) // 2
+    ):
         return None
-    permutation = []
-    shift_array = np.asarray(shift, dtype=np.int64)
-    for row in source:
-        signed = tuple(int(value) for value in (-row - shift_array))
-        mapped = target_by_g.get(signed)
-        if mapped is None:
+    signed_flat = (
+        np.where(sx >= 0, sx, sx + nx) * (ny * nz)
+        + np.where(sy >= 0, sy, sy + ny) * nz
+        + np.where(sz >= 0, sz, sz + nz)
+    ).astype(np.int32, copy=False)
+    target_flat = target_basis._layout._active_flat_indices_np
+    if target_flat.size != count:
+        return None
+    if (
+        lookup is not None
+        and arange_buffer is not None
+        and lookup.size == nx * ny * nz
+        and arange_buffer.size >= count
+    ):
+        lookup[target_flat] = arange_buffer[:count]
+        values = lookup[signed_flat]
+        lookup[target_flat] = -1
+        if int(values.min()) < 0:
             return None
-        permutation.append(mapped)
-    values = np.asarray(permutation, dtype=np.int32)
-    if not np.array_equal(np.sort(values), np.arange(values.size, dtype=np.int32)):
+    else:
+        positions = np.searchsorted(target_flat, signed_flat)
+        if int(positions.max()) >= count:
+            return None
+        values = positions.astype(np.int32)
+        if not np.array_equal(target_flat[values], signed_flat):
+            return None
+    seen = np.zeros((count,), dtype=np.bool_)
+    seen[values] = True
+    if not bool(seen.all()):
         return None
+    if (
+        not np.array_equal(target[values, 0], sx)
+        or not np.array_equal(target[values, 1], sy)
+        or not np.array_equal(target[values, 2], sz)
+    ):
+        return None
+    return values
+
+
+def _time_reversal_vector_error(
+    source_basis: Any,
+    target_basis: Any,
+    values: np.ndarray,
+) -> mx.array:
     mapped_target = mx.take(
         target_basis._layout._active_shifted_vectors,
         mx.array(values),
         axis=0,
     )
-    maximum_vector_error = mx.max(
+    return mx.max(
         mx.abs(mapped_target + source_basis._layout._active_shifted_vectors)
     )
+
+
+def _active_time_reversal_permutation(
+    source_basis: Any,
+    target_basis: Any,
+    shift: tuple[int, int, int],
+) -> np.ndarray | None:
+    values = _active_time_reversal_permutation_indices(source_basis, target_basis, shift)
+    if values is None:
+        return None
+    maximum_vector_error = _time_reversal_vector_error(source_basis, target_basis, values)
     if float(maximum_vector_error) > 2e-6:
         return None
     return np.frombuffer(values.tobytes(), dtype=np.int32)
@@ -497,6 +582,24 @@ def admit_time_reversal_bases(
         raise ValueError(msg)
     visited: set[int] = set()
     updated = list(ownership.entries)
+    pending_checks: list[
+        tuple[int, int, np.ndarray, np.ndarray, tuple[mx.array, ...]]
+    ] = []
+    all_error_arrays: list[mx.array] = []
+    lookup_by_grid_size: dict[int, np.ndarray] = {}
+    max_active_count = max((int(basis._layout.active_count) for basis in bases), default=0)
+    arange_buffer = np.arange(max_active_count, dtype=np.int32)
+
+    def lookup_for(basis: Any) -> np.ndarray | None:
+        grid_size = int(basis._layout.grid_size)
+        if grid_size > _TIME_REVERSAL_LUT_MAX_GRID_SIZE:
+            return None
+        table = lookup_by_grid_size.get(grid_size)
+        if table is None:
+            table = np.full((grid_size,), -1, dtype=np.int32)
+            lookup_by_grid_size[grid_size] = table
+        return table
+
     for entry in ownership.entries:
         index = entry.explicit_index
         if index in visited or entry.role == "independent":
@@ -506,7 +609,8 @@ def admit_time_reversal_bases(
             continue
         partner_entry = ownership.entry_for(partner_index)
         shift = entry.reciprocal_shift
-        if shift is None:
+        reverse_shift = partner_entry.reciprocal_shift
+        if shift is None or reverse_shift is None:
             fallback = _independent_pair(
                 TimeReversalOwnership(tuple(updated)),
                 index,
@@ -515,27 +619,58 @@ def admit_time_reversal_bases(
             updated = list(fallback.entries)
             visited.update({index, partner_index})
             continue
-        forward = _active_time_reversal_permutation(
+        forward = _active_time_reversal_permutation_indices(
             bases[index],
             bases[partner_index],
             shift,
+            lookup=lookup_for(bases[partner_index]),
+            arange_buffer=arange_buffer,
         )
-        reverse_shift = partner_entry.reciprocal_shift
-        reverse = (
-            None
-            if reverse_shift is None
-            else _active_time_reversal_permutation(
+        if forward is None:
+            fallback = _independent_pair(
+                TimeReversalOwnership(tuple(updated)),
+                index,
+                "active_basis_time_reversal_mismatch",
+            )
+            updated = list(fallback.entries)
+            visited.update({index, partner_index})
+            continue
+        if partner_index == index:
+            if reverse_shift == shift and np.array_equal(
+                forward[forward],
+                arange_buffer[: forward.size],
+            ):
+                reverse = forward
+                errors = (_time_reversal_vector_error(bases[index], bases[index], forward),)
+            else:
+                reverse = None
+                errors = ()
+        elif reverse_shift == shift:
+            reverse = np.empty_like(forward)
+            reverse[forward] = arange_buffer[: forward.size]
+            errors = (
+                _time_reversal_vector_error(bases[index], bases[partner_index], forward),
+            )
+        else:
+            reverse = _active_time_reversal_permutation_indices(
                 bases[partner_index],
                 bases[index],
                 reverse_shift,
+                lookup=lookup_for(bases[index]),
+                arange_buffer=arange_buffer,
             )
-        )
-        inverse_ok = (
-            forward is not None
-            and reverse is not None
-            and np.array_equal(reverse[forward], np.arange(forward.size))
-        )
-        if not inverse_ok:
+            if reverse is not None and np.array_equal(
+                reverse[forward],
+                arange_buffer[: forward.size],
+            ):
+                errors = (
+                    _time_reversal_vector_error(bases[index], bases[partner_index], forward),
+                    _time_reversal_vector_error(bases[partner_index], bases[index], reverse),
+                )
+            else:
+                reverse = None
+                errors = ()
+        if reverse is None:
             fallback = _independent_pair(
                 TimeReversalOwnership(tuple(updated)),
                 index,
@@ -543,16 +678,30 @@ def admit_time_reversal_bases(
             )
             updated = list(fallback.entries)
         else:
-            updated[index] = replace(
-                updated[index],
-                _time_reversal_permutation=forward,
-            )
-            if partner_index != index:
-                updated[partner_index] = replace(
-                    updated[partner_index],
-                    _time_reversal_permutation=reverse,
-                )
+            pending_checks.append((index, partner_index, forward, reverse, errors))
+            all_error_arrays.extend(errors)
         visited.update({index, partner_index})
+
+    if all_error_arrays:
+        mx.eval(*all_error_arrays)
+    for index, partner_index, forward, reverse, errors in pending_checks:
+        if any(float(error) > 2e-6 for error in errors):
+            fallback = _independent_pair(
+                TimeReversalOwnership(tuple(updated)),
+                index,
+                "active_basis_time_reversal_mismatch",
+            )
+            updated = list(fallback.entries)
+            continue
+        updated[index] = replace(
+            updated[index],
+            _time_reversal_permutation=np.frombuffer(forward.tobytes(), dtype=np.int32),
+        )
+        if partner_index != index:
+            updated[partner_index] = replace(
+                updated[partner_index],
+                _time_reversal_permutation=np.frombuffer(reverse.tobytes(), dtype=np.int32),
+            )
     return TimeReversalOwnership(tuple(updated), active_bases_admitted=True)
 
 

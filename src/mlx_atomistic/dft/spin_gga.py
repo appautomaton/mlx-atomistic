@@ -11,9 +11,9 @@ from mlx_atomistic.dft.gga import (
     _BETA,
     _GAMMA,
     _pbe_exchange_energy_density,
-    density_gradient,
 )
 from mlx_atomistic.dft.grids import RealSpaceGrid
+from mlx_atomistic.dft.potentials import _cached_reciprocal_data
 from mlx_atomistic.dft.xc import _float64_grid_integral
 
 _PW92_UNPOLARIZED = (0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
@@ -99,14 +99,29 @@ def _pw92_spin_correlation_per_particle(
     )
 
 
+def _spin_density_gradients(
+    spin_density: mx.array,
+    grid: RealSpaceGrid,
+) -> mx.array:
+    """Return spin-up and spin-down gradients with one batched FFT pair."""
+
+    cached = _cached_reciprocal_data(grid)
+    spin_reciprocal = mx.fft.fftn(spin_density, axes=(-3, -2, -1))
+    gradient_reciprocal = (
+        cached.i_vectors_axis_first[None, ...] * spin_reciprocal[:, None, ...]
+    )
+    return mx.real(mx.fft.ifftn(gradient_reciprocal, axes=(-3, -2, -1)))
+
+
 def _spin_pbe_energy_density(
     spin_density: mx.array,
     grid: RealSpaceGrid,
 ) -> mx.array:
     up = spin_density[0]
     down = spin_density[1]
-    up_gradient = density_gradient(up, grid)
-    down_gradient = density_gradient(down, grid)
+    gradients = _spin_density_gradients(spin_density, grid)
+    up_gradient = gradients[0]
+    down_gradient = gradients[1]
 
     exchange = 0.5 * (
         _pbe_exchange_energy_density(
@@ -185,8 +200,12 @@ class ProductionSpinPBEExchangeCorrelation:
             ValueError: If density shapes or the floor are invalid.
         """
 
-        up = mx.real(mx.array(up_density)).astype(mx.float32)
-        down = mx.real(mx.array(down_density)).astype(mx.float32)
+        up_raw = up_density if isinstance(up_density, mx.array) else mx.array(up_density)
+        down_raw = (
+            down_density if isinstance(down_density, mx.array) else mx.array(down_density)
+        )
+        up = mx.real(up_raw).astype(mx.float32)
+        down = mx.real(down_raw).astype(mx.float32)
         if up.shape != grid.shape or down.shape != grid.shape:
             raise ValueError("spin densities must match the real-space grid")
         if density_floor <= 0.0:

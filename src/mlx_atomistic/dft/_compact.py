@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from math import ceil, sqrt
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import mlx.core as mx
 import numpy as np
@@ -15,6 +16,214 @@ from mlx_atomistic.dft.grids import ReciprocalGrid
 
 _COMPACT_DEFAULT_MAX_PADDING_FRACTION = 0.25
 _COMPACT_DEFAULT_MAX_TRANSIENT_BYTES = 512 * 1024 * 1024
+_ROD_FFT_PLAN_CACHE_LIMIT = 64
+_ROD_FFT_MIN_GRID_SIZE = 1024
+
+_COMPACT_SCATTER_COMPLEX_KERNEL: Any = None
+_ROD_TO_SLAB_SCATTER_KERNEL: Any = None
+_COMPACT_GATHER_COMPLEX_KERNEL: Any = None
+
+_COMPACT_SCATTER_COMPLEX_SOURCE = """
+    uint tid = thread_position_in_grid.x;
+    uint lanes = uint(dims[0]);
+    uint vectors = uint(dims[1]);
+    uint c_width = uint(dims[2]);
+    uint n_out = uint(dims[3]);
+    uint total = lanes * vectors * c_width;
+    if (tid >= total) {
+        return;
+    }
+    uint col = tid % c_width;
+    uint row = tid / c_width;
+    uint lane = row / vectors;
+    int dst_col = indices[ulong(lane) * ulong(c_width) + ulong(col)];
+    if (dst_col >= 0 && uint(dst_col) < n_out) {
+        ulong src_base = ulong(tid) * 2ul;
+        ulong dst_base = (ulong(row) * ulong(n_out) + ulong(dst_col)) * 2ul;
+        out[dst_base] = values_f2[src_base];
+        out[dst_base + 1ul] = values_f2[src_base + 1ul];
+    }
+"""
+
+_ROD_TO_SLAB_SCATTER_SOURCE = """
+    uint tid = thread_position_in_grid.x;
+    uint m_count = uint(dims[0]);
+    uint n_rods = uint(dims[1]);
+    uint n_xy = uint(dims[2]);
+    uint nz = uint(dims[3]);
+    uint total = m_count * n_rods * nz;
+    if (tid >= total) {
+        return;
+    }
+    uint z = tid % nz;
+    uint rod_total = tid / nz;
+    uint rod = rod_total % n_rods;
+    uint row = rod_total / n_rods;
+    int dst_xy = rod_xy[rod];
+    if (dst_xy >= 0 && uint(dst_xy) < n_xy) {
+        ulong src_base = ulong(tid) * 2ul;
+        ulong dst_base = ((ulong(row) * ulong(n_xy) + ulong(dst_xy)) * ulong(nz) + ulong(z)) * 2ul;
+        out[dst_base] = rods_f2[src_base];
+        out[dst_base + 1ul] = rods_f2[src_base + 1ul];
+    }
+"""
+
+_COMPACT_GATHER_COMPLEX_SOURCE = """
+    uint tid = thread_position_in_grid.x;
+    uint lanes = uint(dims[0]);
+    uint vectors = uint(dims[1]);
+    uint c_width = uint(dims[2]);
+    uint n_in = uint(dims[3]);
+    uint total = lanes * vectors * c_width;
+    if (tid >= total) {
+        return;
+    }
+    uint col = tid % c_width;
+    uint row = tid / c_width;
+    uint lane = row / vectors;
+    int src_col = indices[ulong(lane) * ulong(c_width) + ulong(col)];
+    ulong dst_base = ulong(tid) * 2ul;
+    if (src_col >= 0 && uint(src_col) < n_in) {
+        ulong src_base = (ulong(row) * ulong(n_in) + ulong(src_col)) * 2ul;
+        out[dst_base] = src_f2[src_base];
+        out[dst_base + 1ul] = src_f2[src_base + 1ul];
+    } else {
+        out[dst_base] = 0.0f;
+        out[dst_base + 1ul] = 0.0f;
+    }
+"""
+
+
+def _is_gpu_device() -> bool:
+    return mx.default_device().type == mx.DeviceType.gpu
+
+
+def _as_complex64(values: mx.array) -> mx.array:
+    if isinstance(values, mx.array):
+        return values if values.dtype == mx.complex64 else values.astype(mx.complex64)
+    return mx.array(values, dtype=mx.complex64)
+
+
+def _as_mx_array(values: mx.array) -> mx.array:
+    return values if isinstance(values, mx.array) else mx.array(values)
+
+
+def _compact_scatter_complex_kernel() -> Any:
+    global _COMPACT_SCATTER_COMPLEX_KERNEL
+    if _COMPACT_SCATTER_COMPLEX_KERNEL is None:
+        _COMPACT_SCATTER_COMPLEX_KERNEL = mx.fast.metal_kernel(
+            name="dft_compact_scatter_complex_f2",
+            input_names=["values_f2", "indices", "dims"],
+            output_names=["out"],
+            source=_COMPACT_SCATTER_COMPLEX_SOURCE,
+        )
+    return _COMPACT_SCATTER_COMPLEX_KERNEL
+
+
+def _rod_to_slab_scatter_kernel() -> Any:
+    global _ROD_TO_SLAB_SCATTER_KERNEL
+    if _ROD_TO_SLAB_SCATTER_KERNEL is None:
+        _ROD_TO_SLAB_SCATTER_KERNEL = mx.fast.metal_kernel(
+            name="dft_rod_to_slab_scatter_f2",
+            input_names=["rods_f2", "rod_xy", "dims"],
+            output_names=["out"],
+            source=_ROD_TO_SLAB_SCATTER_SOURCE,
+        )
+    return _ROD_TO_SLAB_SCATTER_KERNEL
+
+
+def _compact_gather_complex_kernel() -> Any:
+    global _COMPACT_GATHER_COMPLEX_KERNEL
+    if _COMPACT_GATHER_COMPLEX_KERNEL is None:
+        _COMPACT_GATHER_COMPLEX_KERNEL = mx.fast.metal_kernel(
+            name="dft_compact_gather_complex_f2",
+            input_names=["src_f2", "indices", "dims"],
+            output_names=["out"],
+            source=_COMPACT_GATHER_COMPLEX_SOURCE,
+        )
+    return _COMPACT_GATHER_COMPLEX_KERNEL
+
+
+def _compact_scatter_complex_gpu(
+    lanes: int,
+    vectors: int,
+    n_out: int,
+    lane_indices: mx.array,
+    values: mx.array,
+) -> mx.array:
+    c_width = int(lane_indices.shape[-1])
+    total = lanes * vectors * c_width
+    if total == 0:
+        return mx.zeros((lanes, vectors, n_out), dtype=mx.complex64)
+    values_c64 = _as_complex64(values)
+    values_f2 = mx.reshape(values_c64, (lanes, vectors, c_width, 1)).view(mx.float32)
+    indices_i32 = (
+        lane_indices
+        if lane_indices.dtype == mx.int32
+        else lane_indices.astype(mx.int32)
+    )
+    dims = mx.array([lanes, vectors, c_width, n_out], dtype=mx.int32)
+    threads = min(256, total)
+    (out_f2,) = _compact_scatter_complex_kernel()(
+        inputs=[values_f2, indices_i32, dims],
+        output_shapes=[(lanes, vectors, n_out, 2)],
+        output_dtypes=[mx.float32],
+        grid=(total, 1, 1),
+        threadgroup=(threads, 1, 1),
+        init_value=0.0,
+    )
+    return mx.squeeze(out_f2.view(mx.complex64), axis=-1)
+
+
+def _rod_to_slab_scatter_gpu(
+    m_count: int,
+    n_rods: int,
+    n_xy: int,
+    nz: int,
+    rod_xy: mx.array,
+    rods_z: mx.array,
+) -> mx.array:
+    total = m_count * n_rods * nz
+    if total == 0:
+        return mx.zeros((m_count, n_xy, nz), dtype=mx.complex64)
+    rods_c64 = _as_complex64(rods_z)
+    rods_f2 = mx.reshape(rods_c64, (m_count, n_rods, nz, 1)).view(mx.float32)
+    dims = mx.array([m_count, n_rods, n_xy, nz], dtype=mx.int32)
+    threads = min(256, total)
+    (out_f2,) = _rod_to_slab_scatter_kernel()(
+        inputs=[rods_f2, rod_xy, dims],
+        output_shapes=[(m_count, n_xy, nz, 2)],
+        output_dtypes=[mx.float32],
+        grid=(total, 1, 1),
+        threadgroup=(threads, 1, 1),
+        init_value=0.0,
+    )
+    return mx.squeeze(out_f2.view(mx.complex64), axis=-1)
+
+
+def _compact_gather_complex_gpu(
+    lanes: int,
+    vectors: int,
+    c_width: int,
+    n_in: int,
+    lane_indices: mx.array,
+    source: mx.array,
+) -> mx.array:
+    total = lanes * vectors * c_width
+    if total == 0:
+        return mx.zeros((lanes, vectors, c_width), dtype=mx.complex64)
+    src_c64 = _as_complex64(source)
+    src_f2 = mx.reshape(src_c64, (lanes, vectors, n_in, 1)).view(mx.float32)
+    dims = mx.array([lanes, vectors, c_width, n_in], dtype=mx.int32)
+    threads = min(256, total)
+    (out_f2,) = _compact_gather_complex_kernel()(
+        inputs=[src_f2, lane_indices, dims],
+        output_shapes=[(lanes, vectors, c_width, 2)],
+        output_dtypes=[mx.float32],
+        grid=(total, 1, 1),
+        threadgroup=(threads, 1, 1),
+    )
+    return mx.squeeze(out_f2.view(mx.complex64), axis=-1)
 
 
 @dataclass(frozen=True)
@@ -66,8 +275,23 @@ def _scatter_complex_zeros(
     *,
     axis: int,
 ) -> mx.array:
-    """Scatter complex64 values through Metal-supported float32 stores."""
+    """Scatter complex64 values into an exact-zero output array."""
 
+    if int(values.size) == 0:
+        return mx.zeros(shape, dtype=mx.complex64)
+    normalized_axis = axis + len(shape) if axis < 0 else axis
+    if _is_gpu_device() and normalized_axis == len(shape) - 1:
+        n_out = int(shape[-1])
+        c_width = int(values.shape[-1])
+        m_count = int(values.size) // c_width
+        scattered = _compact_scatter_complex_gpu(
+            m_count,
+            1,
+            n_out,
+            mx.reshape(indices, (m_count, c_width)),
+            mx.reshape(values, (m_count, 1, c_width)),
+        )
+        return mx.reshape(scattered, shape)
     real = mx.put_along_axis(
         mx.zeros(shape, dtype=mx.float32),
         indices,
@@ -80,16 +304,16 @@ def _scatter_complex_zeros(
         mx.imag(values),
         axis=axis,
     )
-    return real.astype(mx.complex64) + mx.array(
-        1j,
-        dtype=mx.complex64,
-    ) * imaginary.astype(mx.complex64)
+    return mx.squeeze(
+        mx.stack([real, imaginary], axis=-1).view(mx.complex64),
+        axis=-1,
+    )
 
 
 def _ascending_true_indices(mask: mx.array) -> tuple[mx.array, int]:
     """Select true positions on MLX and return them in ascending order."""
 
-    values = mx.reshape(mx.array(mask), (-1,))
+    values = mx.reshape(_as_mx_array(mask), (-1,))
     count = int(mx.sum(values))
     if count == 0:
         return mx.zeros((0,), dtype=mx.int32), 0
@@ -106,23 +330,20 @@ def _first_inactive_indices(
 ) -> np.ndarray:
     """Return the first distinct FFT slots outside one sorted active set."""
 
-    result = np.empty((count,), dtype=np.int32)
     if count == 0:
+        result = np.empty((0,), dtype=np.int32)
         result.setflags(write=False)
         return result
-    active_index = 0
-    result_index = 0
-    for candidate in range(grid_size):
-        if active_index < active.size and active[active_index] == candidate:
-            active_index += 1
-            continue
-        result[result_index] = candidate
-        result_index += 1
-        if result_index == count:
-            break
-    if result_index != count:
+    if grid_size - int(active.size) < count:
         msg = "compact FFT layout has insufficient inactive padding indices"
         raise ValueError(msg)
+    occupied = np.zeros((grid_size,), dtype=np.bool_)
+    occupied[active] = True
+    inactive = np.flatnonzero(~occupied)
+    if inactive.size < count:
+        msg = "compact FFT layout has insufficient inactive padding indices"
+        raise ValueError(msg)
+    result = np.ascontiguousarray(inactive[:count], dtype=np.int32)
     result.setflags(write=False)
     return result
 
@@ -168,12 +389,22 @@ class _CompactBasisLayout:
             raise ValueError(msg)
         kpoint = np.asarray(kpoint_cartesian, dtype=np.float64)
         reciprocal_flat = mx.reshape(reciprocal.vectors, (-1, 3))
-        shifted = reciprocal_flat + mx.array(kpoint.astype(np.float32))[None, :]
-        kinetic = 0.5 * mx.sum(shifted * shifted, axis=1)
+        kpoint_f32 = mx.array(kpoint.astype(np.float32))
         if active_integer_g is None:
-            active_indices, active_count = _ascending_true_indices(
-                kinetic <= float(cutoff_hartree) + 1e-12
+            shifted = reciprocal_flat + kpoint_f32[None, :]
+            kinetic = 0.5 * mx.sum(shifted * shifted, axis=1)
+            mask_np = np.asarray(
+                kinetic <= float(cutoff_hartree) + 1e-12,
+                dtype=np.bool_,
             )
+            active = np.flatnonzero(mask_np).astype(np.int32)
+            active_count = int(active.size)
+            if active_count == 0:
+                msg = "plane-wave cutoff admits no reciprocal coefficients"
+                raise ValueError(msg)
+            active_indices = mx.array(active)
+            active_shifted = mx.take(shifted, active_indices, axis=0)
+            active_kinetic = mx.take(kinetic, active_indices, axis=0)
         else:
             requested = np.asarray(active_integer_g, dtype=np.int32)
             shape = np.asarray(reciprocal.real_grid.shape, dtype=np.int32)
@@ -199,15 +430,10 @@ class _CompactBasisLayout:
             active = np.sort(flat)
             active_indices = mx.array(active)
             active_count = int(active.size)
-        if active_count == 0:
-            msg = "plane-wave cutoff admits no reciprocal coefficients"
-            raise ValueError(msg)
-        active = np.asarray(active_indices, dtype=np.int32)
-        active_integer_g = mx.take(
-            mx.reshape(reciprocal.integer_g, (-1, 3)),
-            active_indices,
-            axis=0,
-        )
+            active_shifted = (
+                mx.take(reciprocal_flat, active_indices, axis=0) + kpoint_f32[None, :]
+            )
+            active_kinetic = 0.5 * mx.sum(active_shifted * active_shifted, axis=1)
         ny, nz = reciprocal.real_grid.shape[1:]
         coordinate_indices = np.stack(
             [
@@ -223,8 +449,7 @@ class _CompactBasisLayout:
             coordinate_indices,
             coordinate_indices - grid_shape[None, :],
         ).astype(np.int32)
-        active_shifted = mx.take(shifted, active_indices, axis=0)
-        active_kinetic = mx.take(kinetic, active_indices, axis=0)
+        active_integer_g = mx.array(integer_g_np)
         padding_count = min(
             reciprocal.real_grid.size - active_count,
             ceil(active_count / 3),
@@ -355,7 +580,7 @@ class _CompactBasisLayout:
     def pack_full(self, coefficients: mx.array) -> tuple[mx.array, bool]:
         """Gather a public full-grid value into canonical compact order."""
 
-        values = mx.array(coefficients).astype(mx.complex64)
+        values = _as_complex64(coefficients)
         was_single = values.shape == self.grid_shape
         if was_single:
             stack = mx.reshape(values, (1, self.grid_size))
@@ -369,23 +594,32 @@ class _CompactBasisLayout:
     def unpack_fresh(self, coefficients: mx.array, *, single: bool = False) -> mx.array:
         """Scatter compact coefficients into a fresh exact-zero full grid."""
 
-        values = mx.array(coefficients).astype(mx.complex64)
+        values = _as_complex64(coefficients)
         if len(values.shape) == 1:
             values = mx.reshape(values, (1, values.shape[0]))
             single = True
         if len(values.shape) != 2 or values.shape[1] != self.active_count:
             msg = "compact coefficients must have shape (vectors, active_count)"
             raise ValueError(msg)
-        indices = mx.broadcast_to(
-            self._active_flat_indices[None, :],
-            values.shape,
-        )
-        flat = _scatter_complex_zeros(
-            (values.shape[0], self.grid_size),
-            indices,
-            values,
-            axis=1,
-        )
+        if _is_gpu_device():
+            flat = _compact_scatter_complex_gpu(
+                1,
+                int(values.shape[0]),
+                self.grid_size,
+                self._active_flat_indices[None, :],
+                values[None, :, :],
+            )[0]
+        else:
+            indices = mx.broadcast_to(
+                self._active_flat_indices[None, :],
+                values.shape,
+            )
+            flat = _scatter_complex_zeros(
+                (values.shape[0], self.grid_size),
+                indices,
+                values,
+                axis=1,
+            )
         full = mx.reshape(flat, (values.shape[0], *self.grid_shape))
         return full[0] if single else full
 
@@ -466,16 +700,25 @@ class _CompatibilityCoefficientState:
                 (self.vector_count, *self.grid_shape),
                 dtype=mx.complex64,
             )
-        indices = mx.broadcast_to(
-            self.flat_indices[None, :],
-            self.values.shape,
-        )
-        flat = _scatter_complex_zeros(
-            (self.vector_count, grid_size),
-            indices,
-            self.values,
-            axis=1,
-        )
+        if _is_gpu_device():
+            flat = _compact_scatter_complex_gpu(
+                1,
+                self.vector_count,
+                grid_size,
+                self.flat_indices[None, :],
+                self.values[None, :, :],
+            )[0]
+        else:
+            indices = mx.broadcast_to(
+                self.flat_indices[None, :],
+                self.values.shape,
+            )
+            flat = _scatter_complex_zeros(
+                (self.vector_count, grid_size),
+                indices,
+                self.values,
+                axis=1,
+            )
         return mx.reshape(flat, (self.vector_count, *self.grid_shape))
 
 
@@ -638,6 +881,181 @@ def _padded_compact_lane(
 
 
 @dataclass(frozen=True)
+class _RodFFTPlan:
+    """Cached 3-axis shifted rod-pruned FFT plan for one compact batch layout."""
+
+    grid_shape: tuple[int, int, int]
+    box_shape: tuple[int, int, int]
+    g_min: tuple[int, int, int]
+    n_rods: int
+    has_padding: bool
+    scatter_slots_gpu: mx.array
+    scatter_slots_cpu: mx.array
+    gather_slots_gpu: mx.array
+    gather_slots_cpu: mx.array
+    rod_xy_slab: mx.array
+    rod_xy_full: mx.array
+    phase_x: mx.array
+    phase_y: mx.array
+    phase_z: mx.array
+
+
+_ROD_FFT_PLAN_CACHE: OrderedDict[tuple[object, ...], _RodFFTPlan | None] = OrderedDict()
+
+
+def _build_rod_fft_plan(
+    layouts: tuple[_CompactBasisLayout, ...],
+    *,
+    lane_capacity: int,
+    bucket_size: int,
+) -> _RodFFTPlan | None:
+    """Build a 3-axis shifted rod-pruned FFT plan when pruning is profitable."""
+
+    grid_shape = layouts[0].grid_shape
+    nx, ny, nz = grid_shape
+    grid_size = nx * ny * nz
+    if grid_size < _ROD_FFT_MIN_GRID_SIZE:
+        return None
+    g_mins = np.min(
+        np.stack([layout._active_integer_g_np.min(axis=0) for layout in layouts], axis=0),
+        axis=0,
+    )
+    g_maxs = np.max(
+        np.stack([layout._active_integer_g_np.max(axis=0) for layout in layouts], axis=0),
+        axis=0,
+    )
+    box_dims = g_maxs - g_mins + 1
+    n_ax, n_ay, n_az = (int(box_dims[0]), int(box_dims[1]), int(box_dims[2]))
+    if (
+        n_ax >= nx
+        or n_ay >= ny
+        or n_az >= nz
+        or n_ax * n_ay * n_az * 2 > grid_size
+    ):
+        return None
+
+    g_xmin, g_ymin, g_zmin = (int(g_mins[0]), int(g_mins[1]), int(g_mins[2]))
+    lane_xy_keys: list[np.ndarray] = []
+    lane_mz_list: list[np.ndarray] = []
+    for layout in layouts:
+        integer_g = layout._active_integer_g_np
+        mx_coord = integer_g[:, 0] - g_xmin
+        my_coord = integer_g[:, 1] - g_ymin
+        mz_coord = integer_g[:, 2] - g_zmin
+        lane_xy_keys.append((mx_coord * n_ay + my_coord).astype(np.int32))
+        lane_mz_list.append(mz_coord.astype(np.int32))
+
+    rod_xy_slab_np = np.unique(np.concatenate(lane_xy_keys, axis=0)).astype(np.int32)
+    n_rods = int(rod_xy_slab_np.size)
+    rod_mx = rod_xy_slab_np // n_ay
+    rod_my = rod_xy_slab_np % n_ay
+    rod_xy_full_np = (rod_mx * ny + rod_my).astype(np.int32)
+
+    has_padding = lane_capacity > len(layouts) or any(
+        layout.active_count < bucket_size for layout in layouts
+    )
+    scatter_sentinel = n_rods * n_az
+    scatter_slots_gpu_np = np.full((lane_capacity, bucket_size), -1, dtype=np.int32)
+    scatter_slots_cpu_np = np.full(
+        (lane_capacity, bucket_size),
+        scatter_sentinel if has_padding else 0,
+        dtype=np.int32,
+    )
+    gather_slots_gpu_np = np.full((lane_capacity, bucket_size), -1, dtype=np.int32)
+    gather_slots_cpu_np = np.zeros((lane_capacity, bucket_size), dtype=np.int32)
+
+    for lane_index, (xy_key, mz_coord) in enumerate(
+        zip(lane_xy_keys, lane_mz_list, strict=True)
+    ):
+        count = int(xy_key.size)
+        rod_indices = np.searchsorted(rod_xy_slab_np, xy_key).astype(np.int32)
+        scatter_lane = rod_indices * n_az + mz_coord
+        gather_lane = rod_indices * nz + mz_coord
+        scatter_slots_gpu_np[lane_index, :count] = scatter_lane
+        scatter_slots_cpu_np[lane_index, :count] = scatter_lane
+        gather_slots_gpu_np[lane_index, :count] = gather_lane
+        gather_slots_cpu_np[lane_index, :count] = gather_lane
+
+    phase_x_np = np.exp(
+        2j * np.pi * np.arange(nx, dtype=np.float64) * g_xmin / nx
+    ).astype(np.complex64)
+    phase_y_np = np.exp(
+        2j * np.pi * np.arange(ny, dtype=np.float64) * g_ymin / ny
+    ).astype(np.complex64)
+    phase_z_np = np.exp(
+        2j * np.pi * np.arange(nz, dtype=np.float64) * g_zmin / nz
+    ).astype(np.complex64)
+
+    scatter_slots_gpu = mx.array(scatter_slots_gpu_np)
+    scatter_slots_cpu = (
+        scatter_slots_gpu if not has_padding else mx.array(scatter_slots_cpu_np)
+    )
+    gather_slots_gpu = mx.array(gather_slots_gpu_np)
+    gather_slots_cpu = (
+        gather_slots_gpu if not has_padding else mx.array(gather_slots_cpu_np)
+    )
+    rod_xy_slab = mx.array(rod_xy_slab_np)
+    rod_xy_full = mx.array(rod_xy_full_np)
+    phase_x = mx.array(phase_x_np)
+    phase_y = mx.array(phase_y_np)
+    phase_z = mx.array(phase_z_np)
+    mx.eval(
+        scatter_slots_gpu,
+        scatter_slots_cpu,
+        gather_slots_gpu,
+        gather_slots_cpu,
+        rod_xy_slab,
+        rod_xy_full,
+        phase_x,
+        phase_y,
+        phase_z,
+    )
+    return _RodFFTPlan(
+        grid_shape=grid_shape,
+        box_shape=(n_ax, n_ay, n_az),
+        g_min=(g_xmin, g_ymin, g_zmin),
+        n_rods=n_rods,
+        has_padding=has_padding,
+        scatter_slots_gpu=scatter_slots_gpu,
+        scatter_slots_cpu=scatter_slots_cpu,
+        gather_slots_gpu=gather_slots_gpu,
+        gather_slots_cpu=gather_slots_cpu,
+        rod_xy_slab=rod_xy_slab,
+        rod_xy_full=rod_xy_full,
+        phase_x=phase_x,
+        phase_y=phase_y,
+        phase_z=phase_z,
+    )
+
+
+def _cached_rod_fft_plan(
+    layouts: tuple[_CompactBasisLayout, ...],
+    *,
+    lane_capacity: int,
+    bucket_size: int,
+) -> _RodFFTPlan | None:
+    key: tuple[object, ...] = (
+        tuple(layout.order_fingerprint for layout in layouts),
+        lane_capacity,
+        bucket_size,
+        str(mx.default_device()),
+    )
+    if key in _ROD_FFT_PLAN_CACHE:
+        _ROD_FFT_PLAN_CACHE.move_to_end(key)
+        return _ROD_FFT_PLAN_CACHE[key]
+    plan = _build_rod_fft_plan(
+        layouts,
+        lane_capacity=lane_capacity,
+        bucket_size=bucket_size,
+    )
+    _ROD_FFT_PLAN_CACHE[key] = plan
+    _ROD_FFT_PLAN_CACHE.move_to_end(key)
+    while len(_ROD_FFT_PLAN_CACHE) > _ROD_FFT_PLAN_CACHE_LIMIT:
+        _ROD_FFT_PLAN_CACHE.popitem(last=False)
+    return plan
+
+
+@dataclass(frozen=True)
 class _CompactBatch:
     """Transient batch-first payload for compact plane-wave operators."""
 
@@ -761,20 +1179,158 @@ class _CompactBatch:
     def _expanded_indices(self) -> mx.array:
         return mx.broadcast_to(self.fft_indices[:, None, :], self.values.shape)
 
+    def _has_padding(self) -> bool:
+        return bool(self.padding_elements or self.lane_padding_elements)
+
+    def _rod_fft_plan(self) -> _RodFFTPlan | None:
+        return _cached_rod_fft_plan(
+            self.layouts,
+            lane_capacity=self.lane_capacity,
+            bucket_size=self.bucket_size,
+        )
+
+    def _rod_inverse_unscaled(self, plan: _RodFFTPlan) -> mx.array:
+        """Transform compact coefficients to phase-shifted unscaled real space."""
+
+        lanes = self.lane_capacity
+        vectors = self.vector_count
+        nx, ny, nz = plan.grid_shape
+        n_ax, n_ay, n_az = plan.box_shape
+        n_rods = plan.n_rods
+        n_rod_slots = n_rods * n_az
+        if _is_gpu_device():
+            rods_flat = _compact_scatter_complex_gpu(
+                lanes,
+                vectors,
+                n_rod_slots,
+                plan.scatter_slots_gpu,
+                self.values,
+            )
+            rods_k = mx.reshape(rods_flat, (lanes, vectors, n_rods, n_az))
+            rods_z = mx.fft.ifft(rods_k, n=nz, axis=-1)
+            slab_flat = _rod_to_slab_scatter_gpu(
+                lanes * vectors,
+                n_rods,
+                n_ax * n_ay,
+                nz,
+                plan.rod_xy_slab,
+                rods_z,
+            )
+            slab_xy = mx.reshape(slab_flat, (lanes, vectors, n_ax, n_ay, nz))
+        else:
+            indices = mx.broadcast_to(
+                plan.scatter_slots_cpu[:, None, :],
+                self.values.shape,
+            )
+            if plan.has_padding:
+                masked = mx.where(
+                    self.valid_mask[:, None, :],
+                    self.values,
+                    mx.zeros_like(self.values),
+                )
+                rods_flat = _scatter_complex_zeros(
+                    (lanes, vectors, n_rod_slots + 1),
+                    indices,
+                    masked,
+                    axis=2,
+                )[:, :, :n_rod_slots]
+            else:
+                rods_flat = _scatter_complex_zeros(
+                    (lanes, vectors, n_rod_slots),
+                    indices,
+                    self.values,
+                    axis=2,
+                )
+            rods_k = mx.reshape(rods_flat, (lanes, vectors, n_rods, n_az))
+            rods_z = mx.fft.ifft(rods_k, n=nz, axis=-1)
+            slab_indices = mx.broadcast_to(
+                plan.rod_xy_slab[None, None, :, None],
+                rods_z.shape,
+            )
+            slab_flat = mx.put_along_axis(
+                mx.zeros((lanes, vectors, n_ax * n_ay, nz), dtype=mx.uint64),
+                slab_indices,
+                rods_z.view(mx.uint64),
+                axis=2,
+            ).view(mx.complex64)
+            slab_xy = mx.reshape(slab_flat, (lanes, vectors, n_ax, n_ay, nz))
+        slab_y = mx.fft.ifft(slab_xy, n=ny, axis=-2)
+        return mx.fft.ifft(slab_y, n=nx, axis=-3)
+
+    def _rod_forward_unscaled(self, plan: _RodFFTPlan, field: mx.array) -> mx.array:
+        """Transform phase-shifted real-space fields back into compact slots."""
+
+        lanes = self.lane_capacity
+        vectors = self.vector_count
+        _, ny, nz = plan.grid_shape
+        n_ax, _, _ = plan.box_shape
+        n_rods = plan.n_rods
+        x_k = mx.fft.fft(field, axis=-3)[..., :n_ax, :, :]
+        xy_k_full = mx.fft.fft(x_k, axis=-2)
+        xy_flat = mx.reshape(xy_k_full, (lanes, vectors, n_ax * ny, nz))
+        rods_z = mx.take(xy_flat, plan.rod_xy_full, axis=2)
+        rods_k_full = mx.fft.fft(rods_z, axis=-1)
+        rods_flat = mx.reshape(rods_k_full, (lanes, vectors, n_rods * nz))
+        if _is_gpu_device():
+            return _compact_gather_complex_gpu(
+                lanes,
+                vectors,
+                self.bucket_size,
+                n_rods * nz,
+                plan.gather_slots_gpu,
+                rods_flat,
+            )
+        indices = mx.broadcast_to(
+            plan.gather_slots_cpu[:, None, :],
+            self.values.shape,
+        )
+        gathered = mx.take_along_axis(rods_flat, indices, axis=2)
+        if plan.has_padding:
+            return mx.where(
+                self.valid_mask[:, None, :],
+                gathered,
+                mx.zeros_like(gathered),
+            )
+        return gathered
+
+    def _to_unscaled_real(self) -> mx.array:
+        """Return unscaled real-space orbitals up to a unit-modulus phase."""
+
+        plan = self._rod_fft_plan()
+        if plan is not None:
+            return self._rod_inverse_unscaled(plan)
+        return mx.fft.ifftn(
+            self.scatter(),
+            s=self.grid_shape,
+            axes=(-3, -2, -1),
+        )
+
     def scatter(self) -> mx.array:
         """Scatter into one bounded batch-first full-grid FFT workspace."""
 
-        masked = mx.where(
-            self.valid_mask[:, None, :],
-            self.values,
-            mx.zeros_like(self.values),
-        )
-        flat = _scatter_complex_zeros(
-            (self.lane_capacity, self.vector_count, self.grid_size),
-            self._expanded_indices(),
-            masked,
-            axis=2,
-        )
+        if self._has_padding():
+            masked = mx.where(
+                self.valid_mask[:, None, :],
+                self.values,
+                mx.zeros_like(self.values),
+            )
+        else:
+            masked = self.values
+        if _is_gpu_device():
+            flat = _compact_scatter_complex_gpu(
+                self.lane_capacity,
+                self.vector_count,
+                self.grid_size,
+                self.fft_indices,
+                masked,
+            )
+        else:
+            flat = _scatter_complex_zeros(
+                (self.lane_capacity, self.vector_count, self.grid_size),
+                self._expanded_indices(),
+                masked,
+                axis=2,
+            )
         return mx.reshape(
             flat,
             (self.lane_capacity, self.vector_count, *self.grid_shape),
@@ -783,7 +1339,7 @@ class _CompactBatch:
     def gather(self, full_grid: mx.array) -> mx.array:
         """Gather a batch-first full grid into padded compact slots."""
 
-        values = mx.array(full_grid).astype(mx.complex64)
+        values = _as_complex64(full_grid)
         expected = (self.lane_capacity, self.vector_count, *self.grid_shape)
         if values.shape != expected:
             msg = "full-grid batch shape does not match the compact batch"
@@ -793,21 +1349,42 @@ class _CompactBatch:
             (self.lane_capacity, self.vector_count, self.grid_size),
         )
         gathered = mx.take_along_axis(flat, self._expanded_indices(), axis=2)
-        return mx.where(
-            self.valid_mask[:, None, :],
-            gathered,
-            mx.zeros_like(gathered),
-        )
+        if self._has_padding():
+            return mx.where(
+                self.valid_mask[:, None, :],
+                gathered,
+                mx.zeros_like(gathered),
+            )
+        return gathered
 
     def to_real(self, *, scattered: mx.array | None = None) -> mx.array:
         """Run one inverse FFT across the final three spatial axes."""
 
-        full_grid = self.scatter() if scattered is None else mx.array(scattered)
         expected = (self.lane_capacity, self.vector_count, *self.grid_shape)
-        if full_grid.shape != expected:
-            msg = "scattered coefficient workspace has the wrong shape"
-            raise ValueError(msg)
         scale = self.grid_size / sqrt(self.volume)
+        if scattered is not None:
+            full_grid = _as_complex64(scattered)
+            if full_grid.shape != expected:
+                msg = "scattered coefficient workspace has the wrong shape"
+                raise ValueError(msg)
+            return (
+                mx.fft.ifftn(
+                    full_grid,
+                    s=self.grid_shape,
+                    axes=(-3, -2, -1),
+                )
+                * scale
+            )
+        plan = self._rod_fft_plan()
+        if plan is not None:
+            tilde_real = self._rod_inverse_unscaled(plan)
+            phase_scale = (
+                (plan.phase_x * mx.array(scale, dtype=mx.float32))[:, None, None]
+                * plan.phase_y[None, :, None]
+                * plan.phase_z[None, None, :]
+            )
+            return tilde_real * phase_scale[None, None, ...]
+        full_grid = self.scatter()
         return (
             mx.fft.ifftn(
                 full_grid,
@@ -820,12 +1397,25 @@ class _CompactBatch:
     def from_real(self, orbitals: mx.array) -> mx.array:
         """Run one forward FFT and gather the canonical compact slots."""
 
-        values = mx.array(orbitals).astype(mx.complex64)
+        values = _as_complex64(orbitals)
         expected = (self.lane_capacity, self.vector_count, *self.grid_shape)
         if values.shape != expected:
             msg = "real-space orbital batch has the wrong shape"
             raise ValueError(msg)
         scale = sqrt(self.volume) / self.grid_size
+        plan = self._rod_fft_plan()
+        if plan is not None:
+            inv_phase_scale = (
+                (mx.conjugate(plan.phase_x) * mx.array(scale, dtype=mx.float32))[
+                    :, None, None
+                ]
+                * mx.conjugate(plan.phase_y)[None, :, None]
+                * mx.conjugate(plan.phase_z)[None, None, :]
+            )
+            return self._rod_forward_unscaled(
+                plan,
+                values * inv_phase_scale[None, None, ...],
+            )
         reciprocal = (
             mx.fft.fftn(
                 values,
@@ -836,23 +1426,11 @@ class _CompactBatch:
         )
         return self.gather(reciprocal)
 
-    def apply_local(
-        self,
-        potential: mx.array,
-        *,
-        scattered: mx.array | None = None,
-        real_orbitals: mx.array | None = None,
-    ) -> mx.array:
-        """Apply lane-local or shared potentials with one FFT pair."""
-
-        if scattered is not None and real_orbitals is not None:
-            msg = "local application accepts either scattered or real orbitals"
-            raise ValueError(msg)
-
-        field = mx.array(potential)
+    def _batched_potential_field(self, potential: mx.array) -> mx.array:
+        field = _as_mx_array(potential)
         if field.shape == self.grid_shape:
-            batched_field = field[None, None, ...]
-        elif field.shape == (self.lane_count, *self.grid_shape):
+            return field[None, None, ...]
+        if field.shape == (self.lane_count, *self.grid_shape):
             if self.lane_capacity > self.lane_count:
                 field = mx.concatenate(
                     [
@@ -867,13 +1445,58 @@ class _CompactBatch:
                     ],
                     axis=0,
                 )
-            batched_field = field[:, None, ...]
-        else:
-            msg = "local potential must be shared grid-shaped or lane-batched"
+            return field[:, None, ...]
+        msg = "local potential must be shared grid-shaped or lane-batched"
+        raise ValueError(msg)
+
+    def _apply_local_with_unscaled_real(
+        self,
+        potential: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        """Apply a local potential and return unscaled phase-shifted orbitals."""
+
+        batched_field = self._batched_potential_field(potential)
+        plan = self._rod_fft_plan()
+        if plan is not None:
+            tilde_real = self._rod_inverse_unscaled(plan)
+            local_action = self._rod_forward_unscaled(
+                plan,
+                _as_complex64(tilde_real * batched_field),
+            )
+            return local_action, tilde_real
+        full_grid = self.scatter()
+        unscaled_real = mx.fft.ifftn(
+            full_grid,
+            s=self.grid_shape,
+            axes=(-3, -2, -1),
+        )
+        reciprocal = mx.fft.fftn(
+            _as_complex64(unscaled_real * batched_field),
+            s=self.grid_shape,
+            axes=(-3, -2, -1),
+        )
+        return self.gather(reciprocal), unscaled_real
+
+    def apply_local(
+        self,
+        potential: mx.array,
+        *,
+        scattered: mx.array | None = None,
+        real_orbitals: mx.array | None = None,
+    ) -> mx.array:
+        """Apply lane-local or shared potentials with one FFT pair."""
+
+        if scattered is not None and real_orbitals is not None:
+            msg = "local application accepts either scattered or real orbitals"
             raise ValueError(msg)
+
+        if real_orbitals is None and scattered is None:
+            local_action, _ = self._apply_local_with_unscaled_real(potential)
+            return local_action
+        batched_field = self._batched_potential_field(potential)
         expected = (self.lane_capacity, self.vector_count, *self.grid_shape)
         if real_orbitals is None:
-            full_grid = self.scatter() if scattered is None else mx.array(scattered)
+            full_grid = _as_complex64(scattered)
             if full_grid.shape != expected:
                 msg = "scattered coefficient workspace has the wrong shape"
                 raise ValueError(msg)
@@ -885,12 +1508,12 @@ class _CompactBatch:
                 axes=(-3, -2, -1),
             )
             reciprocal = mx.fft.fftn(
-                (unscaled_real * batched_field).astype(mx.complex64),
+                _as_complex64(unscaled_real * batched_field),
                 s=self.grid_shape,
                 axes=(-3, -2, -1),
             )
             return self.gather(reciprocal)
-        real = mx.array(real_orbitals).astype(mx.complex64)
+        real = _as_complex64(real_orbitals)
         if real.shape != expected:
             msg = "real-space orbital batch has the wrong shape"
             raise ValueError(msg)
@@ -899,7 +1522,7 @@ class _CompactBatch:
     def unpad(self, values: mx.array, *, kind: str | None = None) -> tuple[_CompactLaneState, ...]:
         """Return unpadded persistent states from a padded operator payload."""
 
-        payload = mx.array(values).astype(mx.complex64)
+        payload = _as_complex64(values)
         if payload.shape != self.values.shape:
             msg = "compact batch payload shape does not match the bucket"
             raise ValueError(msg)

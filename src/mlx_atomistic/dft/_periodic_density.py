@@ -293,15 +293,22 @@ class _PeriodicDensityBuilder:
             batch.lane_capacity,
             vector_capacity=batch.vector_count,
         )
-        orbitals = batch.to_real()
-        orbital_density = mx.abs(orbitals) ** 2
+        unscaled = batch._to_unscaled_real()
+        real_part = mx.real(unscaled)
+        imag_part = mx.imag(unscaled)
+        orbital_density = real_part * real_part + imag_part * imag_part
+        density_scale = mx.array(
+            (batch.grid_size * batch.grid_size) / batch.volume,
+            dtype=mx.float32,
+        )
+        scaled_weights = weights * density_scale
         if self.occupation is None:
             weighted_density = mx.sum(
-                weights[:, :, None, None, None] * orbital_density,
+                scaled_weights[:, :, None, None, None] * orbital_density,
                 axis=1,
             )
         else:
-            weighted_density = weights[:, None, None, None] * mx.sum(
+            weighted_density = scaled_weights[:, None, None, None] * mx.sum(
                 orbital_density,
                 axis=1,
             )

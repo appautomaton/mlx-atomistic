@@ -16,8 +16,8 @@ from math import log, pi
 
 import mlx.core as mx
 
-from mlx_atomistic.dft.fft import fft3, ifft3
-from mlx_atomistic.dft.grids import RealSpaceGrid, ReciprocalGrid
+from mlx_atomistic.dft.grids import RealSpaceGrid
+from mlx_atomistic.dft.potentials import _cached_reciprocal_data
 from mlx_atomistic.dft.xc import LDACorrelationPW92, LDACorrelationPZ81, XCResult
 
 # PBE (Perdew-Burke-Ernzerhof 1996) gradient constants.
@@ -30,13 +30,21 @@ _EnergyDensityFunction = Callable[[mx.array, RealSpaceGrid, float], mx.array]
 
 
 def density_gradient(rho: mx.array, grid: RealSpaceGrid) -> mx.array:
-    """Return ``∇ρ`` (shape ``(3, *grid.shape)``) via reciprocal-space differentiation."""
+    """Return ``∇ρ`` with shape ``(3, *grid.shape)`` via reciprocal-space differentiation.
 
-    reciprocal = ReciprocalGrid.from_real_space(grid)
-    rho_reciprocal = fft3(rho)
-    vectors = reciprocal.vectors
-    components = [mx.real(ifft3(1j * vectors[..., axis] * rho_reciprocal)) for axis in range(3)]
-    return mx.stack(components, axis=0)
+    Args:
+        rho: Electron density sampled on the real-space grid.
+        grid: Periodic real-space grid defining the reciprocal vectors.
+
+    Returns:
+        Cartesian density gradient with shape ``(3, *grid.shape)``.
+    """
+
+    cached = _cached_reciprocal_data(grid)
+    field = rho if isinstance(rho, mx.array) else mx.array(rho)
+    rho_reciprocal = mx.fft.fftn(field, axes=(-3, -2, -1))
+    gradient_reciprocal = cached.i_vectors_axis_first * rho_reciprocal[None, ...]
+    return mx.real(mx.fft.ifftn(gradient_reciprocal, axes=(-3, -2, -1)))
 
 
 def _pbe_exchange_energy_density(rho: mx.array, sigma: mx.array) -> mx.array:
@@ -75,7 +83,8 @@ def _evaluate_pbe(
 ) -> XCResult:
     """Evaluate one PBE variant without repeating its forward energy graph."""
 
-    rho = mx.maximum(mx.array(density), density_floor)
+    field = density if isinstance(density, mx.array) else mx.array(density)
+    rho = mx.maximum(field, density_floor)
 
     def energy_and_density(field: mx.array) -> tuple[mx.array, mx.array]:
         energy_density = energy_density_function(field, grid, density_floor)
