@@ -238,3 +238,49 @@ def test_artifact_rejects_invalid_replica_exchange_ranges(replica_exchange):
 
     with pytest.raises(MLXCompatibilityError, match="replica_exchange"):
         validate_mlx_compatibility(metadata, require_production=False)
+
+
+def test_temperature_remd_reuses_chunk_energies_and_skips_redundant_swap_evals():
+    class CountingHarmonicWell:
+        name = "counting_harmonic"
+        supports_virial = True
+
+        def __init__(self, k: float = 1.0) -> None:
+            self.k = k
+            self.calls = 0
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            self.calls += 1
+            positions = mx.array(positions)
+            return 0.5 * self.k * mx.sum(positions * positions), -self.k * positions
+
+    term = CountingHarmonicWell(k=1.0)
+    result = simulate_replica_exchange(
+        [_state(2.0), _state(0.0)],
+        term,
+        temperatures=[1.0, 2.0],
+        config=SimulationConfig(
+            dt=0.001,
+            steps=1,
+            sample_interval=1,
+            diagnostic_interval=1,
+            compile_force_evaluator=False,
+        ),
+        swap_interval=1,
+        thermostat_friction=0.0,
+        seed=7,
+    )
+
+    assert result.accepted_swaps == 1
+    # 2 initial energies + 2 replicas * (step 0 + step 1 in simulate_nvt) = 6 calls total.
+    # Previously: +2 discarded chunk energy recomputes + 2 cross evals + 2 swap force evals = 12.
+    assert term.calls == 6
+    # Swapped states retain exact forces matching their swapped positions.
+    for state in result.replica_states:
+        _, expected_forces = HarmonicWell(k=1.0).energy_forces(state.positions)
+        np.testing.assert_allclose(
+            np.asarray(state.forces),
+            np.asarray(expected_forces),
+            atol=1e-6,
+        )

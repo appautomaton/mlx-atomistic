@@ -317,3 +317,145 @@ def test_charged_pme_prepare_writes_only_below_output_and_validates_counts(tmp_p
     assert payload["summary"]["atom_count"] == 8
     assert Path(payload["summary_path"]).is_relative_to(out)
     assert load_prepared_system(out).atom_count == 8
+
+
+def test_replicate_prepared_system_preserves_hmr_provenance_for_artifact_loader(tmp_path):
+    from mlx_atomistic.artifacts import load_prepared_mlx_artifact
+    from mlx_atomistic.prep import apply_hydrogen_mass_repartitioning
+
+    base = synthetic_prepared_system()
+    metadata = replace(
+        base.metadata,
+        artifact_version=ARTIFACT_VERSION,
+        units={
+            "coordinates": "angstrom",
+            "mass": "dalton",
+            "charge": "elementary_charge",
+            "energy": "kilojoule_per_mole",
+            "time": "picosecond",
+            "temperature": "kelvin",
+        },
+        parameter_source="hmr_supercell_fixture",
+        compatibility_report={
+            "production_force_field": True,
+            "physical_units": True,
+            "hydrogens_present": True,
+            "hydrogen_count": 2,
+            "supported_terms": ["harmonic_bond", "distance_constraint"],
+            "required_terms": ["harmonic_bond", "distance_constraint"],
+            "unsupported_terms": [],
+        },
+    )
+    source = replace(
+        base,
+        metadata=metadata,
+        symbols=np.asarray(["C", "H", "H"], dtype=str),
+        atom_names=np.asarray(["C1", "H1", "H2"], dtype=str),
+        atom_types=np.asarray(["C", "H", "H"], dtype=str),
+        residue_names=np.asarray(["LIG", "LIG", "LIG"], dtype=str),
+        residue_ids=np.asarray([1, 1, 1], dtype=np.int32),
+        chain_ids=np.asarray(["A", "A", "A"], dtype=str),
+        positions=np.asarray(
+            [[0.5, 0.5, 0.5], [1.59, 0.5, 0.5], [0.5, 1.59, 0.5]],
+            dtype=np.float32,
+        ),
+        velocities=np.zeros((3, 3), dtype=np.float32),
+        masses=np.asarray([12.011, 1.008, 1.008], dtype=np.float32),
+        charges=np.asarray([-0.2, 0.1, 0.1], dtype=np.float32),
+        sigma=np.asarray([3.4, 2.5, 2.5], dtype=np.float32),
+        epsilon=np.asarray([0.1, 0.0, 0.0], dtype=np.float32),
+        bonds=np.asarray([[0, 1], [0, 2]], dtype=np.int32),
+        bond_k=np.asarray([300.0, 300.0], dtype=np.float32),
+        bond_length=np.asarray([1.09, 1.09], dtype=np.float32),
+        constraints=np.asarray([[0, 1], [0, 2]], dtype=np.int32),
+        constraint_distance=np.asarray([1.09, 1.09], dtype=np.float32),
+        ligand_mask=np.asarray([True, True, True]),
+        receptor_mask=np.asarray([False, False, False]),
+        restraint_mask=np.asarray([False, False, False]),
+        reference_positions=np.asarray(
+            [[0.5, 0.5, 0.5], [1.59, 0.5, 0.5], [0.5, 1.59, 0.5]],
+            dtype=np.float32,
+        ),
+        cell_lengths=np.asarray([10.0, 10.0, 10.0], dtype=np.float32),
+        cell_matrix=np.diag([10.0, 10.0, 10.0]).astype(np.float32),
+    )
+
+    hmr_source = apply_hydrogen_mass_repartitioning(source, hydrogen_indices=[1, 2])
+    replicated = replicate_prepared_system(hmr_source, (2, 1, 1))
+    save_prepared_system(replicated, tmp_path)
+
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    hmr_state = artifact.hmr_state
+    assert len(hmr_state["original_masses"]) == 6
+    assert len(hmr_state["transformed_masses"]) == 6
+    assert [r["hydrogen_index"] for r in hmr_state["selected_hydrogens"]] == [1, 2, 4, 5]
+    assert hmr_state["policy"]["hydrogen_indices"] == [1, 2, 4, 5]
+    np.testing.assert_allclose(hmr_state["transformed_masses"], replicated.masses, rtol=1e-6)
+
+
+def test_replicate_prepared_system_keeps_global_nbfix_type_override_count(tmp_path):
+    from mlx_atomistic.artifacts import load_prepared_mlx_artifact
+
+    base = synthetic_prepared_system()
+    metadata = replace(
+        base.metadata,
+        artifact_version=ARTIFACT_VERSION,
+        units={
+            "coordinates": "angstrom",
+            "mass": "dalton",
+            "charge": "elementary_charge",
+            "energy": "kilojoule_per_mole",
+            "time": "picosecond",
+            "temperature": "kelvin",
+        },
+        parameter_source="nbfix_supercell_fixture",
+        compatibility_report={
+            "production_force_field": True,
+            "physical_units": True,
+            "hydrogens_present": True,
+            "hydrogen_count": 1,
+            "supported_terms": ["harmonic_bond", "nbfix_pair_overrides"],
+            "required_terms": ["harmonic_bond", "nbfix_pair_overrides"],
+            "unsupported_terms": [],
+            "term_counts": {"bonds": 1, "nbfix_pair_overrides": 1, "nbfix_type_pairs": 1},
+            "array_term_counts": {"harmonic_bond": 1, "nbfix_pair_overrides": 1},
+        },
+    )
+    source = replace(
+        base,
+        metadata=metadata,
+        symbols=np.asarray(["O", "H"], dtype=str),
+        atom_names=np.asarray(["O1", "H1"], dtype=str),
+        atom_types=np.asarray(["O", "H"], dtype=str),
+        residue_names=np.asarray(["LIG", "LIG"], dtype=str),
+        residue_ids=np.asarray([1, 1], dtype=np.int32),
+        chain_ids=np.asarray(["A", "A"], dtype=str),
+        positions=np.asarray([[0.5, 0.5, 0.5], [1.5, 0.5, 0.5]], dtype=np.float32),
+        velocities=np.zeros((2, 3), dtype=np.float32),
+        masses=np.asarray([15.999, 1.008], dtype=np.float32),
+        charges=np.asarray([-0.2, 0.2], dtype=np.float32),
+        sigma=np.asarray([3.0, 2.5], dtype=np.float32),
+        epsilon=np.asarray([0.2, 0.1], dtype=np.float32),
+        bonds=np.asarray([[0, 1]], dtype=np.int32),
+        bond_k=np.asarray([300.0], dtype=np.float32),
+        bond_length=np.asarray([1.0], dtype=np.float32),
+        ligand_mask=np.asarray([True, True]),
+        receptor_mask=np.asarray([False, False]),
+        restraint_mask=np.asarray([False, False]),
+        reference_positions=np.asarray([[0.5, 0.5, 0.5], [1.5, 0.5, 0.5]], dtype=np.float32),
+        cell_lengths=np.asarray([10.0, 10.0, 10.0], dtype=np.float32),
+        cell_matrix=np.diag([10.0, 10.0, 10.0]).astype(np.float32),
+        nbfix_type_pairs=np.asarray([["O", "H"]], dtype=str),
+        nbfix_type_sigma=np.asarray([2.7], dtype=np.float32),
+        nbfix_type_epsilon=np.asarray([0.15], dtype=np.float32),
+    )
+
+    replicated = replicate_prepared_system(source, (2, 2, 1))
+    save_prepared_system(replicated, tmp_path)
+
+    report = replicated.metadata.compatibility_report
+    assert report["term_counts"]["nbfix_pair_overrides"] == 1
+    assert report["term_counts"]["nbfix_type_pairs"] == 1
+    assert report["array_term_counts"]["nbfix_pair_overrides"] == 1
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    assert artifact.arrays["nbfix_type_pairs"].tolist() == [["O", "H"]]

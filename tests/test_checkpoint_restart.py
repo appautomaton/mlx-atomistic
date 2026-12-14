@@ -938,3 +938,74 @@ def test_restore_checkpoint_neighbor_state_validates_extended_virtual_site_count
             positions_shape=(3, 3),
             virtual_sites=vs_manager,
         )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"pressure_atm": 2.0}, "barostat pressure"),
+        ({"barostat_interval": 10}, "barostat interval"),
+        ({"barostat_mode": "isotropic"}, "barostat mode"),
+        ({"barostat_axes": (True, False, True)}, "barostat axes"),
+    ],
+)
+def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(overrides, match):
+    from types import SimpleNamespace
+
+    from mlx_atomistic.prep.runner import _validate_resume_checkpoint
+    from mlx_atomistic.units import ATM_TO_KJ_PER_MOL_ANGSTROM3, MDUnitSystem
+
+    positions = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    masses = np.asarray([12.0, 1.0], dtype=np.float32)
+    cell = Cell.cubic(10.0)
+    system = SimpleNamespace(
+        positions=positions,
+        cell=cell,
+        molecule_ids=np.asarray([0, 0], dtype=np.int32),
+    )
+    checkpoint = SimpleNamespace(
+        positions=positions,
+        velocities=np.zeros_like(positions),
+        forces=np.zeros_like(positions),
+        masses=masses,
+        step=4,
+        time=0.004,
+        cell=np.asarray([10.0, 10.0, 10.0], dtype=np.float32),
+        cell_history_cursor=2,
+        molecule_ids=np.asarray([0, 0], dtype=np.int32),
+        barostat={
+            "mode": "anisotropic",
+            "pressure": 1.0 * ATM_TO_KJ_PER_MOL_ANGSTROM3,
+            "interval": 25,
+            "axes": {"x": True, "y": True, "z": True},
+        },
+        thermostat={"temperature": 300.0, "friction": 1.0, "seed": 7, "rng_step_offset": 4},
+        neighbor_policy={"skin": 0.5, "check_interval": 1},
+        force_terms=("lj",),
+        metadata={"dt": 0.001},
+        hmr_state={"status": "absent"},
+    )
+    kwargs = {
+        "system": system,
+        "masses": masses,
+        "force_terms": (SimpleNamespace(name="lj"),),
+        "fixed_cell": False,
+        "dt": 0.001,
+        "temperature": 300.0,
+        "friction": 1.0,
+        "seed": 7,
+        "neighbor_skin": 0.5,
+        "neighbor_check_interval": 1,
+        "hmr_state": {"status": "absent"},
+        "pressure_atm": 1.0,
+        "barostat_interval": 25,
+        "barostat_mode": "anisotropic",
+        "barostat_axes": (True, True, True),
+        "unit_system": MDUnitSystem(),
+    }
+    # Baseline matches cleanly.
+    _validate_resume_checkpoint(checkpoint, **kwargs)
+
+    kwargs.update(overrides)
+    with pytest.raises(ValueError, match=match):
+        _validate_resume_checkpoint(checkpoint, **kwargs)

@@ -205,16 +205,29 @@ def _minimize_with_scipy(
 
     energy_history: list[mx.array] = []
     max_force_history: list[mx.array] = []
+    last_flat: np.ndarray | None = None
+    last_result: tuple[float, np.ndarray, mx.array, mx.array, mx.array] | None = None
 
     def evaluate(flat_positions: np.ndarray) -> tuple[float, np.ndarray]:
-        trial_positions = as_mx_array(flat_positions.reshape(shape))
+        nonlocal last_flat, last_result
+        flat_f64 = np.asarray(flat_positions, dtype=np.float64)
+        if last_flat is not None and last_result is not None and np.array_equal(
+            flat_f64,
+            last_flat,
+        ):
+            return last_result[0], last_result[1].copy()
+        trial_positions = as_mx_array(flat_f64.reshape(shape))
         if cell is not None:
             trial_positions = cell.wrap(trial_positions)
         energy, forces = _energy_forces(trial_positions, terms, cell, neighbor_manager)
         max_force = mx.max(mx.abs(forces))
         energy_history.append(energy)
         max_force_history.append(max_force)
-        return float(np.asarray(energy)), -np.asarray(forces, dtype=np.float64).reshape(-1)
+        energy_value = float(np.asarray(energy))
+        gradient = -np.asarray(forces, dtype=np.float64).reshape(-1)
+        last_flat = flat_f64.copy()
+        last_result = (energy_value, gradient, trial_positions, energy, max_force)
+        return energy_value, gradient.copy()
 
     initial_flat = np.asarray(initial_positions, dtype=np.float64).reshape(-1)
     initial_energy, initial_gradient = evaluate(initial_flat)
@@ -236,19 +249,28 @@ def _minimize_with_scipy(
     scipy_method = "L-BFGS-B" if method == "l-bfgs" else "CG"
     result = scipy_minimize(
         fun=evaluate,
-        x0=np.asarray(initial_positions, dtype=np.float64).reshape(-1),
+        x0=initial_flat,
         jac=True,
         method=scipy_method,
         options={"maxiter": max_steps, "gtol": force_tolerance},
     )
 
-    final_positions = as_mx_array(result.x.reshape(shape))
-    if cell is not None:
-        final_positions = cell.wrap(final_positions)
-    final_energy, final_forces = _energy_forces(final_positions, terms, cell, neighbor_manager)
-    final_max_force = mx.max(mx.abs(final_forces))
-    energy_history.append(final_energy)
-    max_force_history.append(final_max_force)
+    result_flat = np.asarray(result.x, dtype=np.float64)
+    if last_flat is not None and last_result is not None and np.array_equal(
+        result_flat,
+        last_flat,
+    ):
+        final_positions = last_result[2]
+        final_energy = last_result[3]
+        final_max_force = last_result[4]
+    else:
+        final_positions = as_mx_array(result_flat.reshape(shape))
+        if cell is not None:
+            final_positions = cell.wrap(final_positions)
+        final_energy, final_forces = _energy_forces(final_positions, terms, cell, neighbor_manager)
+        final_max_force = mx.max(mx.abs(final_forces))
+        energy_history.append(final_energy)
+        max_force_history.append(final_max_force)
     converged = bool(np.asarray(final_max_force) <= force_tolerance)
     if converged:
         convergence_reason = "force_tolerance"

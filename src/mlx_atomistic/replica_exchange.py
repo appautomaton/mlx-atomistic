@@ -148,7 +148,7 @@ def simulate_replica_exchange(
     swap_round = 0
     while completed < config.steps:
         chunk_steps = min(swap_interval, config.steps - completed)
-        current_states = tuple(
+        chunk_results = [
             _run_replica_chunk(
                 state,
                 term_sets[index],
@@ -160,9 +160,10 @@ def simulate_replica_exchange(
                 thermostat_friction=thermostat_friction,
             )
             for index, state in enumerate(current_states)
-        )
+        ]
+        current_states = tuple(state for state, _ in chunk_results)
+        energies = [energy for _, energy in chunk_results]
         completed += chunk_steps
-        energies = _state_energies(current_states, term_sets, cell=cell)
         current_states, state_indices, energies, chunk_attempts = _attempt_adjacent_swaps(
             current_states,
             state_indices,
@@ -201,7 +202,7 @@ def _run_replica_chunk(
     steps: int,
     seed: int | None,
     thermostat_friction: float,
-) -> SimulationState:
+) -> tuple[SimulationState, float]:
     chunk_config = replace(
         config,
         steps=steps,
@@ -221,7 +222,16 @@ def _run_replica_chunk(
             seed=seed,
         ),
     )
-    return result.final_state
+    return result.final_state, float(np.asarray(result.potential_energy[-1]))
+
+
+def _same_term_set(
+    left: tuple[ForceTerm, ...],
+    right: tuple[ForceTerm, ...],
+) -> bool:
+    return len(left) == len(right) and all(
+        term_left is term_right for term_left, term_right in zip(left, right, strict=True)
+    )
 
 
 def _attempt_adjacent_swaps(
@@ -245,16 +255,26 @@ def _attempt_adjacent_swaps(
         right = left + 1
         beta_left = 1.0 / (boltzmann_constant * temperatures[left])
         beta_right = 1.0 / (boltzmann_constant * temperatures[right])
-        energy_left_at_right = _potential_energy(
-            mutable_states[right].positions,
-            term_sets[left],
-            cell=cell,
-        )
-        energy_right_at_left = _potential_energy(
-            mutable_states[left].positions,
-            term_sets[right],
-            cell=cell,
-        )
+        if _same_term_set(term_sets[left], term_sets[right]):
+            energy_left_at_right = mutable_energies[right]
+            energy_right_at_left = mutable_energies[left]
+            forces_left_at_right = mutable_states[right].forces
+            forces_right_at_left = mutable_states[left].forces
+        else:
+            energy_left_at_right_arr, forces_left_at_right = _energy_forces_from_terms(
+                mutable_states[right].positions,
+                term_sets[left],
+                cell=cell,
+                pairs=None,
+            )
+            energy_right_at_left_arr, forces_right_at_left = _energy_forces_from_terms(
+                mutable_states[left].positions,
+                term_sets[right],
+                cell=cell,
+                pairs=None,
+            )
+            energy_left_at_right = float(np.asarray(energy_left_at_right_arr))
+            energy_right_at_left = float(np.asarray(energy_right_at_left_arr))
         probability, log_acceptance = metropolis_acceptance_probability(
             mutable_energies[left],
             mutable_energies[right],
@@ -272,6 +292,7 @@ def _attempt_adjacent_swaps(
                 new_temperature=temperatures[left],
                 terms=term_sets[left],
                 cell=cell,
+                forces=forces_left_at_right,
             )
             right_state = _rescale_state_temperature(
                 mutable_states[left],
@@ -279,6 +300,7 @@ def _attempt_adjacent_swaps(
                 new_temperature=temperatures[right],
                 terms=term_sets[right],
                 cell=cell,
+                forces=forces_right_at_left,
             )
             mutable_states[left], mutable_states[right] = left_state, right_state
             mutable_indices[left], mutable_indices[right] = (
@@ -310,10 +332,12 @@ def _rescale_state_temperature(
     new_temperature: float,
     terms: tuple[ForceTerm, ...],
     cell: Cell | None,
+    forces: mx.array | None = None,
 ) -> SimulationState:
     scale = sqrt(new_temperature / old_temperature)
     velocities = state.velocities * scale
-    _, forces = _energy_forces_from_terms(state.positions, terms, cell=cell, pairs=None)
+    if forces is None:
+        _, forces = _energy_forces_from_terms(state.positions, terms, cell=cell, pairs=None)
     return replace(state, velocities=velocities, forces=forces)
 
 

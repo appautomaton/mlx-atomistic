@@ -180,10 +180,12 @@ def validate_md_protocol_request(
         "semi_isotropic",
         "semiisotropic",
     }
+    barostat_is_supported_mc = (
+        requested_barostat is True or requested_barostat_name in supported_mc_names
+    )
     monte_carlo_npt = npt_barostat_requested and (
-        requested_barostat is True
-        or requested_barostat_name in supported_mc_names
-        or membrane_barostat_requested
+        barostat_is_supported_mc
+        or (membrane_barostat_requested and not barostat_requested)
     )
     blockers: list[str] = []
 
@@ -240,10 +242,13 @@ def validate_md_protocol_request(
             "npt_barostat": npt_barostat_requested,
             "membrane_barostat": membrane_barostat_requested,
             "barostat_mode": "membrane"
-            if membrane_barostat_requested
-            or requested_barostat_name in {"membrane", "semi_isotropic", "semiisotropic"}
+            if monte_carlo_npt
+            and (
+                membrane_barostat_requested
+                or requested_barostat_name in {"membrane", "semi_isotropic", "semiisotropic"}
+            )
             else requested_barostat_name
-            if requested_barostat_name == "anisotropic"
+            if monte_carlo_npt and requested_barostat_name == "anisotropic"
             else "isotropic"
             if monte_carlo_npt
             else "none",
@@ -404,6 +409,12 @@ def run_minimize_then_nvt(
             unit_system=unit_system,
         )
 
+    production_thermostat = LangevinThermostat(
+        temperature=protocol.temperature,
+        friction=protocol.friction,
+        seed=protocol.seed,
+        rng_step_offset=protocol.equilibration_steps,
+    )
     production = simulate_nvt(
         start_positions,
         start_velocities,
@@ -420,7 +431,7 @@ def run_minimize_then_nvt(
             center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
             **simulation_units,
         ),
-        thermostat=thermostat,
+        thermostat=production_thermostat,
         constraints=constraints,
         neighbor_manager=neighbor_manager,
         reporters=reporters,

@@ -67,3 +67,32 @@ def test_l_bfgs_handles_neighbor_list_backed_force_terms():
 def test_minimizer_rejects_unknown_method():
     with pytest.raises(ValueError, match="unknown minimization method"):
         minimize_energy([[0.0, 0.0, 0.0]], HarmonicWell([[0.0, 0.0, 0.0]]), method="magic")
+
+
+@pytest.mark.parametrize("method", ["l-bfgs", "conjugate_gradient"])
+def test_scipy_minimizer_does_not_duplicate_initial_x0_evaluation(method):
+    class CountingHarmonicWell(HarmonicWell):
+        def __init__(self, target):
+            super().__init__(target)
+            self.evaluated_points: list[np.ndarray] = []
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            self.evaluated_points.append(np.asarray(positions, dtype=np.float32).copy())
+            return super().energy_forces(positions, cell=cell, pairs=pairs)
+
+    positions = np.array([[2.0, -1.0, 0.5], [-0.5, 1.5, -2.0]], dtype=np.float32)
+    target = np.zeros_like(positions)
+    term = CountingHarmonicWell(target)
+
+    result = minimize_energy(
+        positions,
+        term,
+        method=method,
+        max_steps=50,
+        force_tolerance=1e-5,
+    )
+
+    assert len(term.evaluated_points) >= 2
+    assert not np.array_equal(term.evaluated_points[0], term.evaluated_points[1])
+    assert len(term.evaluated_points) == int(np.asarray(result.energy_history).shape[0])
+    assert float(np.asarray(result.energy)) < 1e-8

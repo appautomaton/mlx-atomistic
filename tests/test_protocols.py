@@ -205,3 +205,80 @@ def test_run_minimize_then_nvt_exposes_nvt_protocol_metadata():
     assert result.protocol_metadata["proof_mode"] == "short_nvt"
     assert result.protocol_metadata["barostat"] == "none"
     assert result.protocol_metadata["barostat_status"] == "not_required_for_nvt_proof"
+
+
+@pytest.mark.parametrize("membrane_barostat", [True, "xy"])
+def test_protocol_gate_rejects_berendsen_even_with_membrane_barostat(membrane_barostat):
+    report = validate_md_protocol_request(
+        {
+            "ensemble": "NPT",
+            "proof_mode": "short_npt",
+            "barostat": "berendsen",
+            "membrane_barostat": membrane_barostat,
+        }
+    )
+
+    assert report.accepted is False
+    assert "barostat" in report.blockers
+    assert report.barostat == "berendsen"
+    assert report.metadata["barostat"] == "berendsen"
+    assert report.metadata["barostat_mode"] == "none"
+    assert report.metadata["barostat_status"] == "unsupported_requested"
+
+
+def test_run_minimize_then_nvt_advances_production_rng_offset():
+    from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_nvt
+
+    positions, velocities, masses, cell, potential = _small_periodic_fixture()
+    protocol = MinimizeThenNVTProtocol(
+        minimize_steps=0,
+        equilibration_steps=4,
+        production_steps=3,
+        dt=0.001,
+        sample_interval=1,
+        temperature=1.0,
+        friction=1.0,
+        seed=19,
+        compile_force_evaluator=False,
+    )
+
+    result = run_minimize_then_nvt(
+        positions,
+        velocities,
+        masses,
+        potential,
+        protocol=protocol,
+        cell=cell,
+    )
+
+    assert result.equilibration is not None
+    assert result.equilibration.thermostat_metadata["rng_step_offset"] == 4
+    assert result.production.thermostat_metadata["rng_step_offset"] == 7
+
+    start_positions = result.production.sampled_positions[0]
+    start_velocities = result.production.sampled_velocities[0]
+    replayed = simulate_nvt(
+        start_positions,
+        start_velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=potential,
+        config=SimulationConfig(
+            dt=protocol.dt,
+            steps=protocol.production_steps,
+            sample_interval=1,
+            diagnostic_interval=1,
+            compile_force_evaluator=False,
+        ),
+        thermostat=LangevinThermostat(
+            temperature=protocol.temperature,
+            friction=protocol.friction,
+            seed=protocol.seed,
+            rng_step_offset=0,
+        ),
+    )
+    assert not np.allclose(
+        np.asarray(result.production.final_state.velocities),
+        np.asarray(replayed.final_state.velocities),
+        atol=1e-5,
+    )
