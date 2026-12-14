@@ -1477,17 +1477,38 @@ def _term_ignores_neighbor_list(term: ForceTerm) -> bool:
     return getattr(term, "_neighbor_tile_diagnostic_policy", None) == "ignore"
 
 
-def _term_supports_interaction32_energy(term: ForceTerm) -> bool:
-    return bool(
+def _term_supports_interaction32_energy(
+    term: ForceTerm,
+    *,
+    cell: Cell | None,
+    schedule: object | None,
+) -> bool:
+    if (
         getattr(term, "_supports_interaction32_energy", False)
         or getattr(term, "supports_interaction32_energy", False)
         or getattr(term, "supports_neighbor_list_energy", False)
-        or callable(getattr(term, "_runtime_interaction32_energy_forces_with_components", None))
-    )
+    ):
+        return True
+    if not callable(getattr(term, "_runtime_interaction32_energy_forces_with_components", None)):
+        return False
+    if cell is None or not cell.is_orthorhombic:
+        return False
+    if (
+        getattr(term, "electrostatics", None) != "pme"
+        or getattr(term, "pme_config", None) is None
+    ):
+        return False
+    prepare_binding = getattr(term, "_prepare_interaction32_force_binding", None)
+    if callable(prepare_binding) and schedule is not None:
+        return prepare_binding(cell, None, schedule) is not NotImplemented
+    return True
 
 
 def _force_terms_support_interaction32_energy(
     force_terms: tuple[ForceTerm, ...],
+    *,
+    cell: Cell | None = None,
+    schedule: object | None = None,
 ) -> bool:
     """Return whether every term can evaluate energy directly on Interaction32."""
 
@@ -1495,7 +1516,7 @@ def _force_terms_support_interaction32_energy(
     for term in force_terms:
         if _term_ignores_neighbor_list(term):
             continue
-        if not _term_supports_interaction32_energy(term):
+        if not _term_supports_interaction32_energy(term, cell=cell, schedule=schedule):
             return False
         has_consumer = True
     return has_consumer
@@ -1537,7 +1558,11 @@ def _select_diagnostic_pairs(
     if not pressure_diagnostics:
         if (
             neighbor_list.interaction32 is not None
-            and _force_terms_support_interaction32_energy(force_terms)
+            and _force_terms_support_interaction32_energy(
+                force_terms,
+                cell=cell,
+                schedule=neighbor_list.interaction32,
+            )
         ):
             return neighbor_list.interaction32
         if (
@@ -1656,7 +1681,11 @@ def _evaluate_energy_forces_for_neighbor_list(
 
     if (
         neighbor_list.interaction32 is not None
-        and _force_terms_support_interaction32_energy(force_terms)
+        and _force_terms_support_interaction32_energy(
+            force_terms,
+            cell=cell,
+            schedule=neighbor_list.interaction32,
+        )
     ):
         direct = _try_interaction32_energy_forces(
             positions,

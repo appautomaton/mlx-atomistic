@@ -1223,7 +1223,13 @@ def test_interaction32_neighbor_backend_tracks_moving_nvt_control():
     assert observed_manager.neighbor_list.interaction32.generation is not None
     assert observed_manager.neighbor_list.interaction32.generation.value == 1
     assert observed_manager.neighbor_list.diagnostic_pairs_materialized is False
-    assert observed_manager.neighbor_list._diagnostic_tiles is not None
+    assert observed_manager.neighbor_list._diagnostic_tiles is None
+    np.testing.assert_allclose(
+        np.asarray(observed.potential_energy),
+        np.asarray(control.potential_energy),
+        rtol=2.0e-5,
+        atol=2.0e-3,
+    )
     assert observed_manager.neighbor_list.supports_async_force_submission is True
     first_schedule = observed_manager.neighbor_list.interaction32
     np.testing.assert_allclose(
