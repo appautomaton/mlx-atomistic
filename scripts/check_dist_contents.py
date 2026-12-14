@@ -27,6 +27,7 @@ FORBIDDEN_PARTS = {
 }
 FORBIDDEN_NAMES = {
     ".coverage",
+    ".DS_Store",
     "AGENTS.md",
     "CLAUDE.md",
     "uv.lock",

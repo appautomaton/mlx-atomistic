@@ -8,7 +8,11 @@ on:
 jobs:
   build:
     name: Build release distributions
-    runs-on: macos-15
+    # Hosted macOS VMs have no GPU and abort during MLX Metal initialization
+    # (ml-explore/mlx#3148). Ubuntu 22.04 ships g++-11 for mlx-cpu
+    # (ml-explore/mlx#2281), builds the pure-Python py3-none-any wheel cleanly,
+    # and runs the isolated wheel import smoke on mlx-cpu.
+    runs-on: ubuntu-22.04
     permissions:
       contents: read
     steps:
@@ -28,10 +32,15 @@ jobs:
         run: uv sync --locked --no-default-groups --extra prep --group test
 
       - name: Lint
-        run: uv run --locked --no-default-groups --group test ruff check src tests scripts
+        run: uv run --locked --no-default-groups --extra prep --group test ruff check src tests scripts
+
+      - name: Check synced site documentation
+        run: |
+          uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
+          uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py --check
 
       - name: Hosted package boundary tests
-        run: uv run --locked --no-default-groups --group test python -m pytest tests/test_runtime_boundaries.py
+        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest tests/test_runtime_boundaries.py
 
       - name: Generate API documentation
         run: uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py
@@ -46,7 +55,7 @@ jobs:
         run: uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py dist/*
 
       - name: Isolated wheel import smoke
-        run: uv run --no-project --isolated --with dist/mlx_atomistic-*-py3-none-any.whl python -c "import mlx_atomistic as ma; print(ma.__version__)"
+        run: uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -c "import mlx_atomistic as ma; print(ma.__version__)"
 
       - name: Upload package distributions
         uses: actions/upload-artifact@v6
