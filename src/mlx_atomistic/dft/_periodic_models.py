@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -26,6 +26,9 @@ from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
 
 if TYPE_CHECKING:
     from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
+
+
+_ANGSTROM_TO_BOHR = 1.8897261254578281
 
 
 def _eigensolve_provenance() -> dict[str, str]:
@@ -128,6 +131,84 @@ class PeriodicDFTSystem:
         object.__setattr__(self, "positions", positions_np)
         object.__setattr__(self, "pseudopotentials", per_ion)
         object.__setattr__(self, "electron_count", count)
+
+    @classmethod
+    def from_fractional(
+        cls,
+        cell: Cell | Sequence[float] | Sequence[Sequence[float]],
+        grid_shape: Sequence[int],
+        fractional_positions: Sequence[Sequence[float]],
+        pseudopotential: PseudopotentialData | None = None,
+        electron_count: float | None = None,
+        *,
+        pseudopotentials: Sequence[PseudopotentialData] | None = None,
+        units: Literal["bohr", "angstrom"] = "bohr",
+    ) -> PeriodicDFTSystem:
+        """Build a periodic DFT system from fractional ionic coordinates.
+
+        Args:
+            cell: Periodic `Cell`, three orthorhombic lengths, or a 3 by 3
+                row-vector cell matrix expressed in ``units``.
+            grid_shape: FFT grid shape ``(nx, ny, nz)``.
+            fractional_positions: Dimensionless fractional ionic positions
+                with shape ``(n_ions, 3)``.
+            pseudopotential: Shared pseudopotential for every ion. Mutually
+                exclusive with ``pseudopotentials``.
+            electron_count: Total valence electron count. Defaults to the
+                neutral pseudopotential charge sum.
+            pseudopotentials: Ordered one-per-ion pseudopotentials.
+            units: Input length unit for ``cell``, either ``"bohr"`` or
+                ``"angstrom"``. Defaults to ``"bohr"``.
+
+        Returns:
+            A periodic DFT system with cell and Cartesian positions converted
+            to bohr.
+
+        Raises:
+            ValueError: If ``units`` is unsupported or ``fractional_positions``
+                has an invalid shape or non-finite entries.
+        """
+
+        if units not in {"bohr", "angstrom"}:
+            msg = "units must be 'bohr' or 'angstrom'"
+            raise ValueError(msg)
+        fractional_np = np.asarray(fractional_positions, dtype=np.float64)
+        if (
+            fractional_np.ndim != 2
+            or fractional_np.shape[1] != 3
+            or fractional_np.shape[0] == 0
+        ):
+            msg = "fractional_positions must have shape (n_ions, 3)"
+            raise ValueError(msg)
+        if not np.isfinite(fractional_np).all():
+            msg = "fractional_positions must contain only finite values"
+            raise ValueError(msg)
+        if isinstance(cell, Cell):
+            raw_matrix = np.asarray(cell.matrix, dtype=np.float64)
+        else:
+            raw_array = np.asarray(cell, dtype=np.float64)
+            if raw_array.shape == (3,):
+                raw_matrix = np.diag(raw_array)
+            elif raw_array.shape == (3, 3):
+                raw_matrix = raw_array
+            else:
+                msg = "cell must have shape (3,) or (3, 3)"
+                raise ValueError(msg)
+        if units == "angstrom":
+            matrix_bohr = raw_matrix * _ANGSTROM_TO_BOHR
+            cell_bohr = Cell(matrix_bohr)
+        else:
+            matrix_bohr = raw_matrix
+            cell_bohr = cell if isinstance(cell, Cell) else Cell(matrix_bohr)
+        cartesian_positions = fractional_np @ matrix_bohr
+        return cls(
+            cell_bohr,
+            grid_shape,
+            cartesian_positions,
+            pseudopotential,
+            electron_count=electron_count,
+            pseudopotentials=pseudopotentials,
+        )
 
     @property
     def pseudopotential(self) -> PseudopotentialData:
@@ -463,6 +544,7 @@ class PeriodicEigenResult:
     """
 
     eigenvalues: mx.array
+    _eigenvalues_float64: np.ndarray | None
     _compact_coefficients: _CompactLaneState | _CompatibilityCoefficientState | None
     _basis: PlaneWaveBasis | None
     _time_reversal_owner: PeriodicEigenResult | None
@@ -517,6 +599,7 @@ class PeriodicEigenResult:
         converged: bool,
         subspace_size: int,
         restart_count: int,
+        eigenvalues_float64: np.ndarray | None = None,
     ) -> None:
         if basis is None:
             if not isinstance(compact_coefficients, _CompatibilityCoefficientState):
@@ -530,7 +613,12 @@ class PeriodicEigenResult:
             if compact_coefficients.kind != "coefficients":
                 msg = "periodic eigen results must own coefficient state"
                 raise ValueError(msg)
+        eig_f64: np.ndarray | None = None
+        if eigenvalues_float64 is not None:
+            eig_f64 = np.array(eigenvalues_float64, dtype=np.float64, copy=True)
+            eig_f64.setflags(write=False)
         object.__setattr__(self, "eigenvalues", mx.array(eigenvalues))
+        object.__setattr__(self, "_eigenvalues_float64", eig_f64)
         object.__setattr__(self, "_compact_coefficients", compact_coefficients)
         object.__setattr__(self, "_basis", basis)
         object.__setattr__(self, "residuals", mx.array(residuals))
@@ -556,6 +644,7 @@ class PeriodicEigenResult:
         converged: bool,
         subspace_size: int,
         restart_count: int,
+        eigenvalues_float64: np.ndarray | None = None,
     ) -> PeriodicEigenResult:
         result = object.__new__(cls)
         result._set_fields(
@@ -568,6 +657,7 @@ class PeriodicEigenResult:
             converged=converged,
             subspace_size=subspace_size,
             restart_count=restart_count,
+            eigenvalues_float64=eigenvalues_float64,
         )
         return result
 
@@ -601,6 +691,7 @@ class PeriodicEigenResult:
         residuals = mx.array(owner.residuals)
         mx.eval(eigenvalues, residuals)
         object.__setattr__(result, "eigenvalues", eigenvalues)
+        object.__setattr__(result, "_eigenvalues_float64", owner._eigenvalues_float64)
         object.__setattr__(result, "_compact_coefficients", None)
         object.__setattr__(result, "_basis", partner_basis)
         object.__setattr__(result, "residuals", residuals)
@@ -617,6 +708,14 @@ class PeriodicEigenResult:
         object.__setattr__(result, "_time_reversal_permutation", mapping)
         object.__setattr__(result, "_time_reversal_observer", observer)
         return result
+
+    @property
+    def _eigenvalues_f64(self) -> np.ndarray:
+        """Return float64 eigenvalues when retained, else cast stored values."""
+
+        if self._eigenvalues_float64 is not None:
+            return self._eigenvalues_float64
+        return np.asarray(self.eigenvalues, dtype=np.float64)
 
     @property
     def is_time_reversal_view(self) -> bool:

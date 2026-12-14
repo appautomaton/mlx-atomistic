@@ -23,6 +23,7 @@ from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
 )
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_forces
 from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+from mlx_atomistic.dft.xc import _float64_grid_integral
 
 _FORCE_KPOINT_MATERIALIZATION_BATCH_SIZE = 8
 
@@ -108,7 +109,18 @@ def _validated_periodic_force_state(
     ):
         msg = "SCF electron count does not match the periodic force system"
         raise ValueError(msg)
-    owned = result.owned_kpoints
+    if result.spin_channels:
+        owned = tuple(
+            point
+            for channel in result.spin_channels
+            for point in channel.kpoints
+            if not point.eigen.is_time_reversal_view
+        )
+        if any(point.occupations is None for point in owned):
+            msg = "spin-polarized periodic forces require resolved channel occupations"
+            raise ValueError(msg)
+    else:
+        owned = result.owned_kpoints
     if not owned:
         msg = "periodic forces require retained occupied k-point states"
         raise ValueError(msg)
@@ -124,10 +136,10 @@ def _validated_periodic_force_state(
         raise ValueError(msg)
     density = mx.real(mx.array(result.density)).astype(mx.float32)
     density_finite = mx.all(mx.isfinite(density))
-    density_count = mx.sum(density) * system.grid.dv
-    mx.eval(density, density_finite, density_count)
+    mx.eval(density, density_finite)
+    density_count = _float64_grid_integral(density, system.grid.dv)
     if not bool(density_finite) or not np.isclose(
-        float(density_count),
+        density_count,
         system.electron_count,
         rtol=0.0,
         atol=1e-4,

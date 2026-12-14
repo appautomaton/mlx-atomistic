@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -20,6 +20,12 @@ class _DensitySymmetryTerm:
 
 
 @dataclass(frozen=True)
+class _DensitySymmetryBucketTerm:
+    bucket_index: int
+    weight: float
+
+
+@dataclass(frozen=True)
 class _DensitySymmetryPlan:
     """Reusable device permutations that expand representative densities."""
 
@@ -27,6 +33,11 @@ class _DensitySymmetryPlan:
     permutations: tuple[mx.array, ...] = field(repr=False, compare=False)
     terms_by_explicit_index: tuple[tuple[_DensitySymmetryTerm, ...], ...]
     full_point_count: int
+    bucket_index_by_explicit_index: tuple[int | None, ...] = ()
+    owner_weight_by_explicit_index: tuple[float, ...] = ()
+    bucket_terms_by_permutation: tuple[tuple[_DensitySymmetryBucketTerm, ...], ...] = ()
+    bucket_count: int = 0
+    identity_permutation_index: int | None = None
 
     @property
     def persistent_bytes(self) -> int:
@@ -50,13 +61,77 @@ class _DensitySymmetryPlan:
         flat = mx.reshape(values, (-1,))
         expanded = [
             term.weight
-            * mx.reshape(
-                mx.take(flat, self.permutations[term.permutation_index]),
-                self.grid_shape,
+            * (
+                values
+                if term.permutation_index == self.identity_permutation_index
+                else mx.reshape(
+                    mx.take(flat, self.permutations[term.permutation_index]),
+                    self.grid_shape,
+                )
             )
             for term in terms
         ]
         return sum(expanded[1:], expanded[0])
+
+    def finalize_buckets(
+        self,
+        bucket_densities: Sequence[mx.array | None],
+    ) -> mx.array:
+        """Apply each unique permutation once across accumulated orbit buckets."""
+
+        if len(bucket_densities) != self.bucket_count:
+            raise ValueError("symmetry bucket count does not match the plan")
+        total = mx.zeros(self.grid_shape, dtype=mx.float32)
+        for permutation_index, bucket_terms in enumerate(
+            self.bucket_terms_by_permutation
+        ):
+            combined: mx.array | None = None
+            for bucket_term in bucket_terms:
+                bucket = bucket_densities[bucket_term.bucket_index]
+                if bucket is None:
+                    continue
+                weighted = bucket_term.weight * bucket
+                combined = weighted if combined is None else combined + weighted
+            if combined is None:
+                continue
+            if permutation_index == self.identity_permutation_index:
+                total = total + combined
+            else:
+                flat = mx.reshape(combined, (-1,))
+                total = total + mx.reshape(
+                    mx.take(flat, self.permutations[permutation_index]),
+                    self.grid_shape,
+                )
+        return total
+
+    def expand_all(
+        self,
+        densities_by_explicit_index: Mapping[int, mx.array],
+    ) -> mx.array:
+        """Expand all owner densities using bucketed single-pass permutation gathers."""
+
+        buckets: list[mx.array | None] = [None] * self.bucket_count
+        for explicit_index, density in densities_by_explicit_index.items():
+            if not 0 <= explicit_index < len(self.bucket_index_by_explicit_index):
+                raise ValueError(
+                    "symmetry density expansion requires a valid explicit index"
+                )
+            bucket_index = self.bucket_index_by_explicit_index[explicit_index]
+            if bucket_index is None:
+                raise ValueError(
+                    "symmetry density expansion requires an owner k-point"
+                )
+            values = mx.real(mx.array(density))
+            if values.shape != self.grid_shape:
+                raise ValueError(
+                    "symmetry density expansion shape differs from its grid"
+                )
+            weighted = self.owner_weight_by_explicit_index[explicit_index] * values
+            existing = buckets[bucket_index]
+            buckets[bucket_index] = (
+                weighted if existing is None else existing + weighted
+            )
+        return self.finalize_buckets(buckets)
 
 
 def _grid_source_permutation(
@@ -141,6 +216,12 @@ def _build_density_symmetry_plan(
             permutation_by_bytes[permutation_bytes] = permutation_index
             unique_permutations.append(permutation)
         permutation_indices[key] = permutation_index
+    identity_flat = np.arange(int(np.prod(parsed_shape)), dtype=np.int32)
+    identity_permutation_index: int | None = None
+    for index, permutation in enumerate(unique_permutations):
+        if np.array_equal(permutation, identity_flat):
+            identity_permutation_index = index
+            break
     permutations = tuple(
         mx.array(permutation, dtype=mx.int32) for permutation in unique_permutations
     )
@@ -164,9 +245,54 @@ def _build_density_symmetry_plan(
     )
     if not np.isclose(total_weight, 1.0, rtol=1.0e-12, atol=1.0e-15):
         raise ValueError("symmetry density plan does not cover the full k-point mesh")
+
+    bucket_index_by_signature: dict[tuple[tuple[int, float], ...], int] = {}
+    bucket_normalized_terms: list[tuple[_DensitySymmetryTerm, ...]] = []
+    bucket_index_by_explicit: list[int | None] = []
+    owner_weight_by_explicit: list[float] = []
+    for terms in frozen_terms:
+        if not terms:
+            bucket_index_by_explicit.append(None)
+            owner_weight_by_explicit.append(0.0)
+            continue
+        owner_weight = float(sum(term.weight for term in terms))
+        normalized = tuple(
+            _DensitySymmetryTerm(
+                term.weight / owner_weight,
+                term.permutation_index,
+            )
+            for term in terms
+        )
+        signature = tuple(
+            (term.permutation_index, round(term.weight, 12))
+            for term in normalized
+        )
+        bucket_index = bucket_index_by_signature.get(signature)
+        if bucket_index is None:
+            bucket_index = len(bucket_normalized_terms)
+            bucket_index_by_signature[signature] = bucket_index
+            bucket_normalized_terms.append(normalized)
+        bucket_index_by_explicit.append(bucket_index)
+        owner_weight_by_explicit.append(owner_weight)
+
+    per_permutation_buckets: list[list[_DensitySymmetryBucketTerm]] = [
+        [] for _ in permutations
+    ]
+    for bucket_index, normalized_terms in enumerate(bucket_normalized_terms):
+        for term in normalized_terms:
+            per_permutation_buckets[term.permutation_index].append(
+                _DensitySymmetryBucketTerm(bucket_index, term.weight)
+            )
     return _DensitySymmetryPlan(
         grid_shape=parsed_shape,
         permutations=permutations,
         terms_by_explicit_index=frozen_terms,
         full_point_count=reduction.full_point_count,
+        bucket_index_by_explicit_index=tuple(bucket_index_by_explicit),
+        owner_weight_by_explicit_index=tuple(owner_weight_by_explicit),
+        bucket_terms_by_permutation=tuple(
+            tuple(items) for items in per_permutation_buckets
+        ),
+        bucket_count=len(bucket_normalized_terms),
+        identity_permutation_index=identity_permutation_index,
     )

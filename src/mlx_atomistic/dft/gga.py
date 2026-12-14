@@ -87,6 +87,7 @@ def _evaluate_pbe(
         energy_density=energy_density,
         potential=derivative / grid.dv,
         total_energy=total_energy,
+        _dv=grid.dv,
     )
 
 

@@ -267,7 +267,24 @@ def _real_spherical_harmonics(
             sqrt(15.0 / (4.0 * pi)) * x * y / radius_squared,
         )
         return tuple(mx.where(q > 1e-14, value, 0.0) for value in values)
-    msg = f"periodic GTH spherical harmonics currently support l<=2, received {l_value}"
+    if l_value == 3:
+        ux = vectors[..., 0] / safe
+        uy = vectors[..., 1] / safe
+        uz = vectors[..., 2] / safe
+        ux2 = ux * ux
+        uy2 = uy * uy
+        uz2 = uz * uz
+        values = (
+            sqrt(7.0 / (16.0 * pi)) * uz * (5.0 * uz2 - 3.0),
+            -sqrt(21.0 / (32.0 * pi)) * ux * (5.0 * uz2 - 1.0),
+            -sqrt(21.0 / (32.0 * pi)) * uy * (5.0 * uz2 - 1.0),
+            sqrt(105.0 / (16.0 * pi)) * uz * (ux2 - uy2),
+            sqrt(105.0 / (4.0 * pi)) * ux * uy * uz,
+            -sqrt(35.0 / (32.0 * pi)) * ux * (ux2 - 3.0 * uy2),
+            -sqrt(35.0 / (32.0 * pi)) * uy * (3.0 * ux2 - uy2),
+        )
+        return tuple(mx.where(q > 1e-14, value, 0.0) for value in values)
+    msg = f"periodic spherical harmonics currently support l<=3, received {l_value}"
     raise ValueError(msg)
 
 

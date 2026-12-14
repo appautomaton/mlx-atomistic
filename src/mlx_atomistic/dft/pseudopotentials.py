@@ -202,7 +202,7 @@ class PseudopotentialData:
             and bool(self.nonlocal_projectors)
             and bool(self.nonlocal_coupling_matrix)
             and all(
-                0 <= projector.angular_momentum <= 2
+                0 <= projector.angular_momentum <= 3
                 for projector in self.nonlocal_projectors
             )
         )

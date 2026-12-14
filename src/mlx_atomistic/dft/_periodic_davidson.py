@@ -26,6 +26,7 @@ from mlx_atomistic.dft._periodic_davidson_subspace import (
     _DavidsonRitzPair,
     _PairedDavidsonState,
     _projected_eigh_batch,
+    _rayleigh_quotients_float64,
     _ritz_candidate_from_direct_eigensystem,
     _ritz_candidate_from_projected_eigensystem,
     _ritz_pair,
@@ -898,6 +899,10 @@ class _DavidsonEngine:
         if progress.converged != (final_max_residual <= request.config.tolerance):
             msg = "Davidson convergence disagrees with its final residual"
             raise RuntimeError(msg)
+        eigenvalues_float64 = _rayleigh_quotients_float64(
+            ritz_pair.vectors,
+            ritz_pair.applied,
+        )
         return PeriodicEigenResult._from_compact(
             eigenvalues=ritz_pair.eigenvalues,
             compact_coefficients=ritz_pair.vectors,
@@ -908,6 +913,7 @@ class _DavidsonEngine:
             converged=progress.converged,
             subspace_size=paired.vector_count,
             restart_count=progress.restart_count,
+            eigenvalues_float64=eigenvalues_float64,
         )
 
     def solve(

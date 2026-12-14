@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import pi
 
 import mlx.core as mx
@@ -14,6 +14,7 @@ from mlx_atomistic.dft.gga import (
     density_gradient,
 )
 from mlx_atomistic.dft.grids import RealSpaceGrid
+from mlx_atomistic.dft.xc import _float64_grid_integral
 
 _PW92_UNPOLARIZED = (0.0310907, 0.21370, 7.5957, 3.5876, 1.6382, 0.49294)
 _PW92_POLARIZED = (0.01554535, 0.20548, 14.1189, 6.1977, 3.3662, 0.62517)
@@ -31,6 +32,7 @@ class SpinXCResult:
     energy_density: mx.array
     potentials: mx.array
     total_energy: mx.array
+    _dv: float = field(default=1.0, repr=False, compare=False)
 
     @property
     def up_potential(self) -> mx.array:
@@ -43,6 +45,20 @@ class SpinXCResult:
         """Return the spin-down exchange-correlation potential."""
 
         return self.potentials[1]
+
+    def total_energy_float64(self, dv: float | None = None) -> float:
+        """Return the integrated spin exchange-correlation energy in float64.
+
+        Args:
+            dv: Optional grid volume element in bohr cubed. Defaults to the
+                volume element recorded when this result was evaluated.
+
+        Returns:
+            Integrated exchange-correlation energy in Hartree.
+        """
+
+        volume_element = self._dv if dv is None else float(dv)
+        return _float64_grid_integral(self.energy_density, volume_element)
 
 
 def _pw92_energy(
@@ -198,4 +214,5 @@ class ProductionSpinPBEExchangeCorrelation:
             energy_density=energy_density,
             potentials=derivative / grid.dv,
             total_energy=total_energy,
+            _dv=grid.dv,
         )
