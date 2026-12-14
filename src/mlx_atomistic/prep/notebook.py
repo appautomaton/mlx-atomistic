@@ -9,7 +9,7 @@ from typing import Any
 
 import numpy as np
 
-from mlx_atomistic.prep.io import VIEW_PDB_NAME, load_prepared_system
+from mlx_atomistic.prep.io import VIEW_PDB_NAME, load_prepared_system, write_view_pdb
 from mlx_atomistic.prep.schema import PreparedSystem
 
 TRAJECTORY_NAME = "trajectory.npz"
@@ -48,11 +48,23 @@ class PreparedTrajectoryBundle:
     trajectory_path: Path
 
 
+def _decode_npz_json(raw: Any) -> dict[str, Any]:
+    array = np.asarray(raw)
+    if array.dtype == np.uint8:
+        text = array.tobytes().decode("utf-8")
+    elif array.dtype.kind == "S":
+        raw_bytes = array.item() if array.ndim == 0 else array.tobytes()
+        text = raw_bytes.decode("utf-8")
+    else:
+        text = str(array.item() if array.ndim == 0 else array)
+    return json.loads(text)
+
+
 def load_prepared_npz_trajectory(path: str | Path) -> PreparedTrajectoryRecord:
     """Load the trajectory arrays needed by notebook viewers without importing MLX."""
 
     with np.load(path, allow_pickle=False) as data:
-        metadata = json.loads(str(np.asarray(data["metadata_json"])))
+        metadata = _decode_npz_json(data["metadata_json"])
         symbols = tuple(str(item) for item in np.asarray(data["symbols"]).tolist())
         term_names_data = data["energy_term_names"] if "energy_term_names" in data.files else []
         term_names = tuple(str(item) for item in np.asarray(term_names_data).tolist())
@@ -98,14 +110,13 @@ def load_prepared_trajectory_bundle(prepared_dir: str | Path) -> PreparedTraject
     base_dir = Path(prepared_dir)
     view_path = base_dir / VIEW_PDB_NAME
     trajectory_path = base_dir / TRAJECTORY_NAME
-    if not view_path.exists():
-        msg = f"missing prepared visualization structure: {view_path}"
-        raise FileNotFoundError(msg)
     if not trajectory_path.exists():
         msg = f"missing prepared MLX trajectory: {trajectory_path}"
         raise FileNotFoundError(msg)
 
     prepared = load_prepared_system(base_dir)
+    if not view_path.exists():
+        write_view_pdb(view_path, prepared)
     record = load_prepared_npz_trajectory(trajectory_path)
     if record.sampled_positions.ndim != 3 or record.sampled_positions.shape[2] != 3:
         msg = "trajectory sampled_positions must have shape (n_frames, n_atoms, 3)"

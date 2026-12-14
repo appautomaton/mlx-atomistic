@@ -241,7 +241,7 @@ def prepare_openmm_explicit(
         context_payload=context_payload,
         spec=spec,
     )
-    save_prepared_system(prepared, artifact_dir)
+    save_prepared_system(prepared, artifact_dir, write_pdb=True)
 
     artifact = load_prepared_mlx_artifact(artifact_dir, require_production=True)
     runtime_system, _, _ = build_mlx_system_from_artifact(

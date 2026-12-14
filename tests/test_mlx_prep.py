@@ -177,6 +177,49 @@ def test_prepared_artifact_round_trip(tmp_path: Path):
     np.testing.assert_allclose(loaded.positions, prepared.positions)
     np.testing.assert_array_equal(loaded.bonds, prepared.bonds)
     assert loaded.metadata.parameter_source == "synthetic_test"
+    assert not (tmp_path / "view.pdb").exists()
+    assert not list(tmp_path.glob(".*.tmp-*"))
+
+    pdb_dir = tmp_path / "with-pdb"
+    save_prepared_system(prepared, pdb_dir, write_pdb=True)
+    assert (pdb_dir / "view.pdb").exists()
+    assert not list(pdb_dir.glob(".*.tmp-*"))
+
+
+def test_notebook_bundle_loader_lazily_writes_view_pdb(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from mlx_atomistic.prep import notebook
+    from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared = synthetic_prepared_system()
+    save_prepared_system(prepared, tmp_path)
+    assert not (tmp_path / "view.pdb").exists()
+
+    run_mlx(
+        tmp_path,
+        steps=1,
+        sample_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    assert not (tmp_path / "view.pdb").exists()
+
+    def fake_universe(view_path, positions, *, dt=1.0):
+        assert Path(view_path).exists()
+        assert positions.shape[1] == prepared.atom_count
+        return SimpleNamespace(atoms=list(range(prepared.atom_count)), dt=dt)
+
+    monkeypatch.setattr(notebook, "make_mdanalysis_universe", fake_universe)
+    bundle = notebook.load_prepared_trajectory_bundle(tmp_path)
+    assert (tmp_path / "view.pdb").exists()
+    assert bundle.prepared.atom_count == prepared.atom_count
+    assert bundle.trajectory.sampled_positions.shape[1] == prepared.atom_count
 
 
 def test_prepared_artifact_round_trips_rb_arrays(tmp_path: Path):

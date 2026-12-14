@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.artifacts import hmr_mass_array_sha256
 from mlx_atomistic.prep.schema import PreparedSystem
 
 DEFAULT_HMR_TARGET_HYDROGEN_MASS = 3.024
@@ -57,7 +58,6 @@ def apply_hydrogen_mass_repartitioning(
         symbols=symbols,
         bonds=bonds,
     )
-    hydrogen_records: list[dict[str, Any]] = []
     heavy_atoms: set[int] = set()
     for hydrogen_index in selected:
         heavy_index = heavy_atom_by_hydrogen[hydrogen_index]
@@ -86,15 +86,6 @@ def apply_hydrogen_mass_repartitioning(
             )
             raise ValueError(msg)
         heavy_atoms.add(heavy_index)
-        hydrogen_records.append(
-            {
-                "hydrogen_index": int(hydrogen_index),
-                "heavy_atom_index": int(heavy_index),
-                "original_hydrogen_mass": float(original[hydrogen_index]),
-                "transformed_hydrogen_mass": float(transformed[hydrogen_index]),
-                "mass_delta": delta,
-            }
-        )
 
     total_before = float(np.sum(original, dtype=np.float64))
     total_after = float(np.sum(transformed, dtype=np.float64))
@@ -133,24 +124,16 @@ def apply_hydrogen_mass_repartitioning(
             "require_constraints": bool(require_constraints),
             "virtual_sites_supported": False,
         },
-        "original_masses": [float(item) for item in original.tolist()],
-        "transformed_masses": [float(item) for item in final_masses.tolist()],
-        "selected_hydrogens": hydrogen_records,
-        "heavy_atoms": [
-            {
-                "heavy_atom_index": int(index),
-                "original_mass": float(original[index]),
-                "transformed_mass": float(final_masses[index]),
-                "mass_delta": float(final_masses[index] - original[index]),
-            }
-            for index in sorted(heavy_atoms)
-        ],
+        "selected_hydrogen_count": len(selected),
+        "heavy_atom_count": len(heavy_atoms),
         "total_mass_before": total_before,
         "total_mass_after": final_total,
+        "original_masses_sha256": hmr_mass_array_sha256(original),
+        "transformed_masses_sha256": hmr_mass_array_sha256(final_masses),
         "input_mass_dtype": str(input_masses.dtype),
         "stored_mass_dtype": str(final_masses.dtype),
     }
-    if hydrogen_indices is not None:
+    if hydrogen_indices is not None and selection_label != "all_bonded_hydrogens":
         provenance["policy"]["hydrogen_indices"] = [int(index) for index in selected]
     metadata = prepared.metadata
     compatibility_report = dict(metadata.compatibility_report)
@@ -173,6 +156,7 @@ def apply_hydrogen_mass_repartitioning(
             protocol_metadata=protocol_metadata,
         ),
         masses=final_masses,
+        hmr_original_masses=input_masses.copy(),
     )
 
 

@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.artifacts import hmr_mass_array_sha256
 from mlx_atomistic.pme import normalize_pme_background_policy
 from mlx_atomistic.prep.schema import ARTIFACT_VERSION, PreparedSystem
 
@@ -30,6 +31,7 @@ _REPEATED_ATOM_FIELDS = (
     "lipid_mask",
     "gbsa_radius",
     "gbsa_scale",
+    "hmr_original_masses",
 )
 _INDEX_PARAMETER_GROUPS = {
     "bonds": ("bond_k", "bond_length"),
@@ -212,6 +214,8 @@ def replicate_prepared_system(
         pme_config=pme_config,
         atom_count=atom_count * replica_count,
         net_charge=float(np.sum(payload["charges"], dtype=np.float64)),
+        replicated_masses=payload["masses"],
+        replicated_hmr_original_masses=payload["hmr_original_masses"],
     )
     replicated = PreparedSystem(**payload)
     replicated.validate()
@@ -526,6 +530,8 @@ def _replicated_metadata(
     pme_config: dict[str, Any],
     atom_count: int,
     net_charge: float,
+    replicated_masses: np.ndarray,
+    replicated_hmr_original_masses: np.ndarray,
 ):
     replica_count = int(np.prod(replicas, dtype=np.int64))
     source = deepcopy(prepared.metadata.source)
@@ -564,6 +570,8 @@ def _replicated_metadata(
             protocol["hydrogen_mass_repartitioning"],
             source_atom_count=prepared.atom_count,
             replica_count=replica_count,
+            replicated_masses=replicated_masses,
+            replicated_hmr_original_masses=replicated_hmr_original_masses,
         )
     if pme_config:
         nonbonded = dict(protocol.get("nonbonded", {}))
@@ -591,6 +599,8 @@ def _replicated_hmr_provenance(
     *,
     source_atom_count: int,
     replica_count: int,
+    replicated_masses: np.ndarray | None = None,
+    replicated_hmr_original_masses: np.ndarray | None = None,
 ) -> dict[str, Any]:
     replicated = deepcopy(provenance)
     offsets = [replica_index * source_atom_count for replica_index in range(replica_count)]
@@ -598,6 +608,10 @@ def _replicated_hmr_provenance(
         values = replicated.get(mass_key)
         if isinstance(values, list) and len(values) == source_atom_count:
             replicated[mass_key] = list(values) * replica_count
+    for count_key in ("selected_hydrogen_count", "heavy_atom_count"):
+        value = replicated.get(count_key)
+        if not isinstance(value, bool) and isinstance(value, (int, np.integer)):
+            replicated[count_key] = int(value) * replica_count
     selected_hydrogens = replicated.get("selected_hydrogens")
     if isinstance(selected_hydrogens, list):
         replicated_selected: list[dict[str, Any]] = []
@@ -631,9 +645,44 @@ def _replicated_hmr_provenance(
             for offset in offsets
             for index in policy["hydrogen_indices"]
         ]
-    for total_key in ("total_mass_before", "total_mass_after"):
-        if isinstance(replicated.get(total_key), (int, float, np.number)):
-            replicated[total_key] = float(replicated[total_key]) * replica_count
+    if "original_masses_sha256" in replicated:
+        if (
+            replicated_hmr_original_masses is not None
+            and np.asarray(replicated_hmr_original_masses).size != 0
+        ):
+            replicated["original_masses_sha256"] = hmr_mass_array_sha256(
+                replicated_hmr_original_masses
+            )
+        elif isinstance(replicated.get("original_masses"), list):
+            replicated["original_masses_sha256"] = hmr_mass_array_sha256(
+                np.asarray(replicated["original_masses"], dtype=np.float64)
+            )
+    if "transformed_masses_sha256" in replicated:
+        if replicated_masses is not None and np.asarray(replicated_masses).size != 0:
+            replicated["transformed_masses_sha256"] = hmr_mass_array_sha256(
+                replicated_masses
+            )
+        elif isinstance(replicated.get("transformed_masses"), list):
+            replicated["transformed_masses_sha256"] = hmr_mass_array_sha256(
+                np.asarray(replicated["transformed_masses"], dtype=np.float64)
+            )
+    if "total_mass_before" in replicated:
+        if (
+            replicated_hmr_original_masses is not None
+            and np.asarray(replicated_hmr_original_masses).size != 0
+        ):
+            replicated["total_mass_before"] = float(
+                np.sum(np.asarray(replicated_hmr_original_masses, dtype=np.float64))
+            )
+        elif isinstance(replicated.get("total_mass_before"), (int, float, np.number)):
+            replicated["total_mass_before"] = float(replicated["total_mass_before"]) * replica_count
+    if "total_mass_after" in replicated:
+        if replicated_masses is not None and np.asarray(replicated_masses).size != 0:
+            replicated["total_mass_after"] = float(
+                np.sum(np.asarray(replicated_masses, dtype=np.float64))
+            )
+        elif isinstance(replicated.get("total_mass_after"), (int, float, np.number)):
+            replicated["total_mass_after"] = float(replicated["total_mass_after"]) * replica_count
     return replicated
 
 

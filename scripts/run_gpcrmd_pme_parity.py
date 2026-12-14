@@ -707,7 +707,15 @@ def _mlx_manifest(prepared: PreparedSystem, *, source: dict[str, Any]) -> dict[s
         prepared.metadata.protocol_metadata.get("hydrogen_mass_repartitioning", {})
     )
     original_masses = np.asarray(
-        hmr_source.get("original_masses", prepared.masses),
+        (
+            hmr_source["original_masses"]
+            if "original_masses" in hmr_source
+            else (
+                prepared.hmr_original_masses
+                if np.asarray(prepared.hmr_original_masses).size != 0
+                else prepared.masses
+            )
+        ),
         dtype=np.float64,
     )
     hmr = _hmr_manifest(

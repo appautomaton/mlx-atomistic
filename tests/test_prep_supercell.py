@@ -320,7 +320,7 @@ def test_charged_pme_prepare_writes_only_below_output_and_validates_counts(tmp_p
 
 
 def test_replicate_prepared_system_preserves_hmr_provenance_for_artifact_loader(tmp_path):
-    from mlx_atomistic.artifacts import load_prepared_mlx_artifact
+    from mlx_atomistic.artifacts import hmr_mass_array_sha256, load_prepared_mlx_artifact
     from mlx_atomistic.prep import apply_hydrogen_mass_repartitioning
 
     base = synthetic_prepared_system()
@@ -386,11 +386,63 @@ def test_replicate_prepared_system_preserves_hmr_provenance_for_artifact_loader(
 
     artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
     hmr_state = artifact.hmr_state
-    assert len(hmr_state["original_masses"]) == 6
-    assert len(hmr_state["transformed_masses"]) == 6
-    assert [r["hydrogen_index"] for r in hmr_state["selected_hydrogens"]] == [1, 2, 4, 5]
-    assert hmr_state["policy"]["hydrogen_indices"] == [1, 2, 4, 5]
-    np.testing.assert_allclose(hmr_state["transformed_masses"], replicated.masses, rtol=1e-6)
+    assert artifact.hmr_original_masses.shape == (6,)
+    assert hmr_state["selected_hydrogen_count"] == 4
+    assert hmr_state["heavy_atom_count"] == 2
+    assert hmr_state["original_masses_sha256"] == hmr_mass_array_sha256(
+        np.tile(source.masses, 2)
+    )
+    assert hmr_state["transformed_masses_sha256"] == hmr_mass_array_sha256(replicated.masses)
+    assert "original_masses" not in hmr_state
+    assert "transformed_masses" not in hmr_state
+    np.testing.assert_allclose(artifact.hmr_original_masses, np.tile(source.masses, 2))
+
+    subset_source = apply_hydrogen_mass_repartitioning(source, hydrogen_indices=[2])
+    subset_replicated = replicate_prepared_system(subset_source, (2, 1, 1))
+    save_prepared_system(subset_replicated, tmp_path / "subset")
+    subset_artifact = load_prepared_mlx_artifact(tmp_path / "subset", require_production=True)
+    assert subset_artifact.hmr_state["policy"]["hydrogen_indices"] == [2, 5]
+    assert subset_artifact.hmr_state["selected_hydrogen_count"] == 2
+
+    legacy_source = replace(
+        hmr_source,
+        hmr_original_masses=np.asarray([], dtype=np.float64),
+        metadata=replace(
+            hmr_source.metadata,
+            protocol_metadata={
+                "hydrogen_mass_repartitioning": {
+                    "status": "represented_by_masses",
+                    "policy": {
+                        "kind": "hydrogen_mass_repartitioning",
+                        "selection": "all_bonded_hydrogens",
+                        "target_hydrogen_mass": 3.024,
+                        "require_constraints": True,
+                        "virtual_sites_supported": False,
+                        "hydrogen_indices": [1, 2],
+                    },
+                    "original_masses": [float(v) for v in source.masses.tolist()],
+                    "transformed_masses": [float(v) for v in hmr_source.masses.tolist()],
+                    "selected_hydrogens": [
+                        {"hydrogen_index": 1, "heavy_atom_index": 0},
+                        {"hydrogen_index": 2, "heavy_atom_index": 0},
+                    ],
+                    "total_mass_before": float(np.sum(source.masses, dtype=np.float64)),
+                    "total_mass_after": float(np.sum(hmr_source.masses, dtype=np.float64)),
+                }
+            },
+        ),
+    )
+    legacy_replicated = replicate_prepared_system(legacy_source, (2, 1, 1))
+    save_prepared_system(legacy_replicated, tmp_path / "legacy")
+    legacy_artifact = load_prepared_mlx_artifact(tmp_path / "legacy", require_production=True)
+    assert len(legacy_artifact.hmr_state["original_masses"]) == 6
+    assert [r["hydrogen_index"] for r in legacy_artifact.hmr_state["selected_hydrogens"]] == [
+        1,
+        2,
+        4,
+        5,
+    ]
+    assert legacy_artifact.hmr_state["policy"]["hydrogen_indices"] == [1, 2, 4, 5]
 
 
 def test_replicate_prepared_system_keeps_global_nbfix_type_override_count(tmp_path):

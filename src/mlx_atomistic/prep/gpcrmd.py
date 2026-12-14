@@ -831,7 +831,10 @@ def build_gpcrmd_mlx_workload_manifest(
     nonbonded = dict(protocol.get("nonbonded", {}))
     pme_source = dict(protocol.get("pme", {}))
     constraints_source = dict(protocol.get("constraints", {}))
-    hmr = _gpcrmd_hmr_manifest(protocol.get("hydrogen_mass_repartitioning", {}))
+    hmr = _gpcrmd_hmr_manifest(
+        protocol.get("hydrogen_mass_repartitioning", {}),
+        prepared=prepared,
+    )
     source_net_charge = float(
         metadata.selections.get(
             "system_charge_source_precision",
@@ -905,13 +908,16 @@ def build_gpcrmd_mlx_workload_manifest(
         "deconvolve_assignment": bool(prepared.pme_deconvolve_assignment[0]),
         "background_policy": str(prepared.pme_background_policy[0]),
     }
+    artifact_file_names = [JSON_NAME, NPZ_NAME]
+    if (artifact_root / VIEW_PDB_NAME).exists():
+        artifact_file_names.append(VIEW_PDB_NAME)
     artifact_files = {
         name: {
             "path": str(artifact_root / name),
             "size_bytes": (artifact_root / name).stat().st_size,
             "sha256": _sha256_file(artifact_root / name),
         }
-        for name in (JSON_NAME, NPZ_NAME, VIEW_PDB_NAME)
+        for name in artifact_file_names
     }
     uses_interaction32_runtime = bool(
         90_000 <= prepared.atom_count <= 100_000
@@ -1134,21 +1140,45 @@ def _gpcrmd_payload_hash(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _gpcrmd_hmr_manifest(value: Any) -> dict[str, Any]:
+def _gpcrmd_hmr_manifest(
+    value: Any,
+    *,
+    prepared: PreparedSystem | None = None,
+) -> dict[str, Any]:
     hmr = dict(value) if isinstance(value, Mapping) else {}
     policy = dict(hmr.get("policy", {}))
-    original = np.asarray(hmr.get("original_masses", []), dtype=np.float32)
-    transformed = np.asarray(hmr.get("transformed_masses", []), dtype=np.float32)
+    if "original_masses" in hmr:
+        original = np.asarray(hmr["original_masses"], dtype=np.float32)
+    elif prepared is not None and np.asarray(prepared.hmr_original_masses).size != 0:
+        original = np.asarray(prepared.hmr_original_masses, dtype=np.float32)
+    else:
+        original = np.asarray([], dtype=np.float32)
+    if "transformed_masses" in hmr:
+        transformed = np.asarray(hmr["transformed_masses"], dtype=np.float32)
+    elif prepared is not None and hmr.get("status"):
+        transformed = np.asarray(prepared.masses, dtype=np.float32)
+    else:
+        transformed = np.asarray([], dtype=np.float32)
     selected = hmr.get("selected_hydrogens", [])
     heavy_atoms = hmr.get("heavy_atoms", [])
+    selected_count = (
+        int(hmr["selected_hydrogen_count"])
+        if "selected_hydrogen_count" in hmr
+        else (len(selected) if isinstance(selected, list) else 0)
+    )
+    heavy_count = (
+        int(hmr["heavy_atom_count"])
+        if "heavy_atom_count" in hmr
+        else (len(heavy_atoms) if isinstance(heavy_atoms, list) else 0)
+    )
     return {
         "status": hmr.get("status"),
         "selection": policy.get("selection"),
         "target_hydrogen_mass_da": policy.get("target_hydrogen_mass"),
         "require_constraints": policy.get("require_constraints"),
         "virtual_sites_supported": policy.get("virtual_sites_supported"),
-        "selected_hydrogen_count": len(selected) if isinstance(selected, list) else 0,
-        "heavy_atom_count": len(heavy_atoms) if isinstance(heavy_atoms, list) else 0,
+        "selected_hydrogen_count": selected_count,
+        "heavy_atom_count": heavy_count,
         "original_mass_hash": gpcrmd_array_hash(original, dtype=np.float32),
         "transformed_mass_hash": gpcrmd_array_hash(transformed, dtype=np.float32),
         "total_mass_before_da": hmr.get("total_mass_before"),
@@ -2270,7 +2300,6 @@ def _apply_gpcrmd_hmr(
     return apply_hydrogen_mass_repartitioning(
         prepared,
         target_hydrogen_mass=float(hmr["target_hydrogen_mass"]),
-        hydrogen_indices=hydrogen_indices.tolist(),
         selection="all_bonded_hydrogens",
         require_constraints=True,
     )
@@ -3075,11 +3104,16 @@ def _official_gpcrmd_729_baseline_blockers(
             _baseline_mismatch("pme_mesh_shape", mesh_shape, expected["pme_mesh_shape"])
         )
     selected_hydrogens = hmr.get("selected_hydrogens", [])
-    if len(selected_hydrogens) != expected["hydrogen_count"]:
+    selected_hydrogen_count = (
+        int(hmr["selected_hydrogen_count"])
+        if "selected_hydrogen_count" in hmr
+        else (len(selected_hydrogens) if isinstance(selected_hydrogens, list) else 0)
+    )
+    if selected_hydrogen_count != expected["hydrogen_count"]:
         blockers.append(
             _baseline_mismatch(
                 "hmr_selected_hydrogens",
-                len(selected_hydrogens),
+                selected_hydrogen_count,
                 expected["hydrogen_count"],
             )
         )

@@ -1,6 +1,7 @@
 import os
 
 os.environ["MLX_ATOMISTIC_DEVICE"] = "cpu"
+os.environ.setdefault("MLX_ATOMISTIC_SKIP_FSYNC", "1")
 
 import mlx.core as mx
 import pytest

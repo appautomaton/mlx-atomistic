@@ -644,6 +644,7 @@ def _run_source_protocol_phase(
     trajectory_path = phase_dir / TRAJECTORY_NAME
     checkpoint_path = phase_dir / GPCRMD_CHECKPOINT_NAME
     started = time.perf_counter()
+    captured: dict[str, Any] = {}
     try:
         run_mlx(
             prepared,
@@ -675,14 +676,25 @@ def _run_source_protocol_phase(
                 "source_protocol_dynamics_parameters_exact": True,
                 "source_stochastic_sequence_comparable": False,
             },
+            _capture_outputs=captured,
         )
-        record = load_npz_trajectory(trajectory_path)
-        checkpoint = load_simulation_checkpoint(checkpoint_path)
-        input_checkpoint = (
-            None
-            if resume_checkpoint is None
-            else load_simulation_checkpoint(resume_checkpoint)
+        verify_disk_round_trip = phase == "restart"
+        record = (
+            load_npz_trajectory(trajectory_path)
+            if verify_disk_round_trip or captured.get("trajectory") is None
+            else captured["trajectory"]
         )
+        checkpoint = (
+            load_simulation_checkpoint(checkpoint_path)
+            if verify_disk_round_trip or captured.get("checkpoint") is None
+            else captured["checkpoint"]
+        )
+        if resume_checkpoint is None:
+            input_checkpoint = None
+        else:
+            input_checkpoint = captured.get("resumed_checkpoint")
+            if input_checkpoint is None:
+                input_checkpoint = load_simulation_checkpoint(resume_checkpoint)
     except Exception as exc:  # benchmark evidence must retain the first runtime blocker.
         return _source_protocol_blocked_row(
             phase=phase,
@@ -1207,6 +1219,7 @@ def _run_case(
         )
 
     started = time.perf_counter()
+    captured_outputs: dict[str, Any] = {}
     payload = run_gpcrmd_mlx(
         target_id=target_id,
         cache=cache,
@@ -1225,6 +1238,7 @@ def _run_case(
         diagnostic_interval=diagnostic_interval,
         electrostatics="short-range-prototype",
         force=force,
+        _capture_outputs=captured_outputs,
     )
     total_wall_s = time.perf_counter() - started
     if payload.get("status") != "ran":
@@ -1241,8 +1255,12 @@ def _run_case(
             blockers=tuple(str(item) for item in payload.get("blockers", ())),
             total_wall_s=total_wall_s,
         )
-    prepared_system = load_prepared_system(case_dir)
-    record = load_npz_trajectory(case_dir / TRAJECTORY_NAME)
+    prepared_system = captured_outputs.get("prepared")
+    if prepared_system is None:
+        prepared_system = load_prepared_system(case_dir)
+    record = captured_outputs.get("trajectory")
+    if record is None:
+        record = load_npz_trajectory(case_dir / TRAJECTORY_NAME)
     return _completed_row(
         case_dir=case_dir,
         payload=payload,

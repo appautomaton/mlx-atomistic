@@ -24,6 +24,7 @@ import numpy as np
 from mlx_atomistic._artifact_identity import (
     ArtifactIntegrityError,
     AtomicGeneration,
+    _fsync_descriptor,
     canonical_json_bytes,
     generation_root,
     inspect_generation,
@@ -469,7 +470,13 @@ def _report_is_formally_admitted(report: Mapping[str, object]) -> bool:
     return isinstance(declared, dict) and declared == observed and observed["passed"] is True
 
 
-def _copy_extra_tree(generation: AtomicGeneration, extra_tree: str | Path) -> None:
+def _copy_extra_tree(
+    generation: AtomicGeneration,
+    extra_tree: str | Path,
+    *,
+    move: bool = False,
+    precomputed_digests: Mapping[str, Mapping[str, object]] | None = None,
+) -> None:
     tree = Path(extra_tree)
     if tree.is_symlink() or not tree.is_dir():
         msg = f"extra artifact tree must be a regular non-symlink directory: {tree}"
@@ -497,11 +504,31 @@ def _copy_extra_tree(generation: AtomicGeneration, extra_tree: str | Path) -> No
                 msg = f"extra artifact tree payload must be a regular file: {source}"
                 raise ArtifactIntegrityError(msg)
             relative = source.relative_to(root).as_posix()
-            payload_destination = generation.path(relative)
-            with source.open("rb") as reader, payload_destination.open("xb") as writer:
-                shutil.copyfileobj(reader, writer, length=1024 * 1024)
-                writer.flush()
-                os.fsync(writer.fileno())
+            digest_info = (
+                precomputed_digests.get(relative)
+                if precomputed_digests is not None
+                else None
+            )
+            generation.ingest_file(
+                relative,
+                source,
+                move=move,
+                sha256=(
+                    str(digest_info["sha256"])
+                    if isinstance(digest_info, Mapping) and "sha256" in digest_info
+                    else None
+                ),
+                byte_size=(
+                    int(digest_info["byte_size"])
+                    if isinstance(digest_info, Mapping) and "byte_size" in digest_info
+                    else None
+                ),
+                synced=(
+                    bool(digest_info.get("synced", False))
+                    if isinstance(digest_info, Mapping)
+                    else False
+                ),
+            )
 
 
 def _publish_report(
@@ -513,7 +540,10 @@ def _publish_report(
     extra_json: Mapping[str, object] | None = None,
     extra_files: Mapping[str, bytes] | None = None,
     extra_tree: str | Path | None = None,
+    move_extra_tree: bool = False,
+    extra_tree_digests: Mapping[str, Mapping[str, object]] | None = None,
     before_report_write: Callable[[dict[str, object]], None] | None = None,
+    manifest_sink: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
     identity = report.get("identity")
     if not isinstance(identity, dict):
@@ -532,7 +562,12 @@ def _publish_report(
         for relative_path, value in (extra_files or {}).items():
             generation.write_bytes(relative_path, value)
         if extra_tree is not None:
-            _copy_extra_tree(generation, extra_tree)
+            _copy_extra_tree(
+                generation,
+                extra_tree,
+                move=move_extra_tree,
+                precomputed_digests=extra_tree_digests,
+            )
         if before_report_write is not None:
             before_report_write(mutable_report)
         generation.metadata = {
@@ -540,7 +575,9 @@ def _publish_report(
             "formal_admission": mutable_report.get("formal_admission"),
         }
         generation.write_json("report.json", mutable_report)
-        generation.publish()
+        manifest = generation.publish()
+        if manifest_sink is not None:
+            manifest_sink.append(manifest)
     timing_status = mutable_report.get("statuses", {}).get("timing_admission_status")
     command_passed = mutable_report.get("admission", {}).get("passed") is True
     return {
@@ -2445,15 +2482,22 @@ def _full_scf_science(
             <= float(manifest["numerical_gates"]["orthonormality_max"])
         )
         observer.emit("persistence", status="started", stage="full_scf_state")
+        state_file_digests: dict[str, dict[str, object]] = {}
         with observer.phase("persistence"):
             state_directory = Path(state_root) / "final-state"
             for relative, payload in serialize_periodic_scf_state(result).items():
                 destination = state_directory / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
+                digest = sha256_bytes(payload)
                 with destination.open("xb") as handle:
                     handle.write(payload)
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    _fsync_descriptor(handle.fileno())
+                state_file_digests[f"final-state/{relative}"] = {
+                    "sha256": digest,
+                    "byte_size": len(payload),
+                    "synced": True,
+                }
         observer.emit("persistence", status="completed", stage="full_scf_state")
         return {
             "status": "ok" if numerical_passed else "blocked",
@@ -2463,6 +2507,7 @@ def _full_scf_science(
             "electron_count_error": electron_error,
             "maximum_orthonormality_error": maximum_orthonormality,
             "observation": observer.snapshot(),
+            "state_file_digests": state_file_digests,
         }
     except Exception as error:
         observer.emit(
@@ -2688,7 +2733,13 @@ def run_full_scf(
         blockers.append("dirty_checkout")
     if not fresh:
         blockers.append("fresh_namespace_not_requested")
-    temporary_state = Path(tempfile.mkdtemp(prefix="mlx-atomistic-full-scf-"))
+    artifact_destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary_state = Path(
+        tempfile.mkdtemp(
+            prefix=f".{artifact_destination.name}.state-",
+            dir=artifact_destination.parent,
+        )
+    )
     supervision: dict[str, object] = {
         "status": "not-started",
         "timed_out": False,
@@ -2800,6 +2851,15 @@ def run_full_scf(
             )
             _finalize_report(payload)
 
+        published_manifests: list[dict[str, object]] = []
+        raw_state_digests = (
+            result.get("state_file_digests")
+            if isinstance(result, dict)
+            else None
+        )
+        extra_tree_digests = (
+            raw_state_digests if isinstance(raw_state_digests, Mapping) else None
+        )
         published = _publish_report(
             out=artifact_destination,
             artifact_kind="dft-runtime-full-scf",
@@ -2808,7 +2868,10 @@ def run_full_scf(
             extra_tree=(
                 temporary_state if (temporary_state / "final-state").is_dir() else None
             ),
+            move_extra_tree=True,
+            extra_tree_digests=extra_tree_digests,
             before_report_write=finalize_full_scf_report,
+            manifest_sink=published_manifests,
         )
         elapsed = time.monotonic() - command_started
         final_blockers = list(blockers)
@@ -2827,7 +2890,11 @@ def run_full_scf(
             ),
         }
         command_admission = {"passed": not unique, "blockers": unique}
-        artifact_manifest = inspect_generation(artifact_destination)
+        artifact_manifest = (
+            published_manifests[0]
+            if published_manifests
+            else inspect_generation(artifact_destination)
+        )
         publication_contract = {
             "schema_version": FULL_SCF_PUBLICATION_SCHEMA,
             "artifact_name": artifact_destination.name,

@@ -738,7 +738,7 @@ def _prepare_explicit_pme(
                 coords_path=repo_root / case_spec.amber_coordinates_path,
             )
             prepared = _with_pme_metadata(prepared)
-            save_prepared_system(prepared, artifact_dir)
+            save_prepared_system(prepared, artifact_dir, write_pdb=True)
         artifact = load_prepared_mlx_artifact(artifact_dir, require_production=True)
     except (
         TopologyImportError,

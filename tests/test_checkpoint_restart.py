@@ -891,6 +891,90 @@ def test_checkpoint_reports_hmr_state_from_metadata(tmp_path):
     assert checkpoint.hmr_state["transformed_masses"] == [3.024, 13.983]
 
 
+def test_npz_metadata_json_round_trips_uint8_and_legacy_string_encodings(tmp_path):
+    import json
+
+    from mlx_atomistic.prep.notebook import load_prepared_npz_trajectory
+
+    positions = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    state = SimulationState(
+        positions=as_mx_array(positions),
+        velocities=as_mx_array(np.zeros_like(positions)),
+        masses=as_mx_array([12.0, 16.0]),
+        forces=as_mx_array(np.zeros_like(positions)),
+        step=3,
+        time=0.006,
+    )
+    meta = {"workflow": "encoding_check", "label": "café-µs", "count": 42}
+    ckpt_uint8 = tmp_path / "ckpt-uint8.npz"
+    save_simulation_checkpoint(ckpt_uint8, state, metadata=meta)
+
+    with np.load(ckpt_uint8, allow_pickle=False) as archive:
+        assert archive["metadata_json"].dtype == np.uint8
+        assert archive["thermostat_json"].dtype == np.uint8
+        base_payload = {name: np.asarray(archive[name]) for name in archive.files}
+    assert load_simulation_checkpoint(ckpt_uint8).metadata == meta
+
+    # Legacy UTF-32 (<U) and raw bytes (S) checkpoint archives must load cleanly.
+    encoded_text = json.dumps(meta, sort_keys=True)
+    ckpt_unicode = tmp_path / "ckpt-unicode.npz"
+    np.savez_compressed(
+        ckpt_unicode,
+        **{**base_payload, "metadata_json": np.asarray(encoded_text)},
+    )
+    assert load_simulation_checkpoint(ckpt_unicode).metadata == meta
+
+    ckpt_bytes = tmp_path / "ckpt-bytes.npz"
+    np.savez_compressed(
+        ckpt_bytes,
+        **{**base_payload, "metadata_json": np.asarray(encoded_text.encode("utf-8"))},
+    )
+    assert load_simulation_checkpoint(ckpt_bytes).metadata == meta
+
+    # Same check for trajectories (both core loader and notebook loader).
+    from types import SimpleNamespace
+
+    dummy_result = SimpleNamespace(
+        sampled_positions=positions[None, :, :],
+        sampled_velocities=np.zeros((1, 2, 3), dtype=np.float32),
+        sampled_steps=np.asarray([0], dtype=np.int32),
+        sampled_time=np.asarray([0.0], dtype=np.float32),
+        diagnostic_steps=np.asarray([0], dtype=np.int32),
+        diagnostic_time=np.asarray([0.0], dtype=np.float32),
+        potential_energy=np.asarray([1.0], dtype=np.float32),
+        kinetic_energy=np.asarray([0.5], dtype=np.float32),
+        total_energy=np.asarray([1.5], dtype=np.float32),
+        potential_energy_by_term={},
+        temperature=np.asarray([300.0], dtype=np.float32),
+        pair_count=np.asarray([1], dtype=np.int32),
+        rebuild_count=np.asarray([1], dtype=np.int32),
+        constraint_max_error=np.asarray([0.0], dtype=np.float32),
+    )
+    traj_uint8 = tmp_path / "traj-uint8.npz"
+    save_npz_trajectory(traj_uint8, dummy_result, symbols=("C", "O"), metadata=meta)
+    with np.load(traj_uint8, allow_pickle=False) as archive:
+        assert archive["metadata_json"].dtype == np.uint8
+        traj_payload = {name: np.asarray(archive[name]) for name in archive.files}
+    assert load_npz_trajectory(traj_uint8).metadata == meta
+    assert load_prepared_npz_trajectory(traj_uint8).metadata == meta
+
+    traj_unicode = tmp_path / "traj-unicode.npz"
+    np.savez_compressed(
+        traj_unicode,
+        **{**traj_payload, "metadata_json": np.asarray(encoded_text)},
+    )
+    assert load_npz_trajectory(traj_unicode).metadata == meta
+    assert load_prepared_npz_trajectory(traj_unicode).metadata == meta
+
+    traj_bytes = tmp_path / "traj-bytes.npz"
+    np.savez_compressed(
+        traj_bytes,
+        **{**traj_payload, "metadata_json": np.asarray(encoded_text.encode("utf-8"))},
+    )
+    assert load_npz_trajectory(traj_bytes).metadata == meta
+    assert load_prepared_npz_trajectory(traj_bytes).metadata == meta
+
+
 def test_restore_checkpoint_neighbor_state_validates_extended_virtual_site_count():
     from types import SimpleNamespace
 

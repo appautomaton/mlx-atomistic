@@ -79,7 +79,7 @@ def prepare_dhfr_implicit(
         positions=pdb.positions,
         source_pdb=pdb_path,
     )
-    save_prepared_system(prepared, artifact_dir)
+    save_prepared_system(prepared, artifact_dir, write_pdb=True)
     return {
         "status": "ok",
         "artifact_path": str(out_dir),

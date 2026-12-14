@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -11,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic._artifact_identity import _fsync_descriptor
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.md import ReporterEvent, SimulationState
@@ -155,6 +155,23 @@ def _hmr_state_from_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         "provenance_available": False,
         "policy": {"virtual_sites_supported": False},
     }
+
+
+def _encode_npz_json(payload: dict[str, Any] | None) -> np.ndarray:
+    encoded = json.dumps(payload or {}, sort_keys=True).encode("utf-8")
+    return np.frombuffer(encoded, dtype=np.uint8)
+
+
+def _decode_npz_json(raw: Any) -> dict[str, Any]:
+    array = np.asarray(raw)
+    if array.dtype == np.uint8:
+        text = array.tobytes().decode("utf-8")
+    elif array.dtype.kind == "S":
+        raw_bytes = array.item() if array.ndim == 0 else array.tobytes()
+        text = raw_bytes.decode("utf-8")
+    else:
+        text = str(array.item() if array.ndim == 0 else array)
+    return json.loads(text)
 
 
 def _scalar_or_none(value: Any) -> float | int | None:
@@ -350,7 +367,7 @@ def save_npz_trajectory(
         "symbols": np.asarray([] if symbols is None else list(symbols), dtype=str),
         "cell": _cell_payload(cell),
         "cell_history": _cell_history_payload(result, cell),
-        "metadata_json": np.asarray(json.dumps(metadata or {})),
+        "metadata_json": _encode_npz_json(metadata),
         "energy_term_names": np.asarray(
             list(getattr(result, "potential_energy_by_term", {}).keys()),
             dtype=str,
@@ -453,7 +470,7 @@ def load_npz_trajectory(path: str | Path) -> TrajectoryRecord:
         cell_data = np.asarray(data["cell"], dtype=np.float32)
         sampled_positions = np.asarray(data["sampled_positions"])
         symbols = tuple(str(item) for item in data["symbols"].tolist())
-        metadata = json.loads(str(np.asarray(data["metadata_json"])))
+        metadata = _decode_npz_json(data["metadata_json"])
         diagnostic_steps, diagnostic_time = _load_diagnostic_axis(data, metadata)
         return TrajectoryRecord(
             sampled_positions=sampled_positions,
@@ -567,10 +584,10 @@ def save_simulation_checkpoint(
         "step": np.asarray([int(state.step)], dtype=np.int64),
         "time": np.asarray([float(state.time)], dtype=np.float64),
         "cell": _cell_payload(cell),
-        "thermostat_json": np.asarray(json.dumps(thermostat_payload)),
-        "barostat_json": np.asarray(json.dumps(barostat or {})),
-        "neighbor_policy_json": np.asarray(json.dumps(neighbor_policy or {})),
-        "neighbor_state_json": np.asarray(json.dumps(neighbor_state or {})),
+        "thermostat_json": _encode_npz_json(thermostat_payload),
+        "barostat_json": _encode_npz_json(barostat),
+        "neighbor_policy_json": _encode_npz_json(neighbor_policy),
+        "neighbor_state_json": _encode_npz_json(neighbor_state),
         "force_terms": np.asarray([] if force_terms is None else list(force_terms), dtype=str),
         "diagnostic_cursor": np.asarray(
             [int(state.step if diagnostic_cursor is None else diagnostic_cursor)],
@@ -580,7 +597,7 @@ def save_simulation_checkpoint(
             [int(0 if cell_history_cursor is None else cell_history_cursor)],
             dtype=np.int64,
         ),
-        "metadata_json": np.asarray(json.dumps(metadata or {})),
+        "metadata_json": _encode_npz_json(metadata),
     }
     _atomic_savez_compressed(path, payload)
 
@@ -650,15 +667,15 @@ def load_simulation_checkpoint(path: str | Path) -> SimulationCheckpoint:
             step=int(np.asarray(data["step"])[0]),
             time=float(np.asarray(data["time"])[0]),
             cell=None if cell.size == 0 else cell,
-            thermostat=json.loads(str(np.asarray(data["thermostat_json"]))),
-            neighbor_policy=json.loads(str(np.asarray(data["neighbor_policy_json"]))),
+            thermostat=_decode_npz_json(data["thermostat_json"]),
+            neighbor_policy=_decode_npz_json(data["neighbor_policy_json"]),
             force_terms=tuple(str(item) for item in data["force_terms"].tolist()),
             diagnostic_cursor=int(np.asarray(data["diagnostic_cursor"])[0]),
-            metadata=json.loads(str(np.asarray(data["metadata_json"]))),
+            metadata=_decode_npz_json(data["metadata_json"]),
             barostat=(
                 {}
                 if "barostat_json" not in data.files
-                else json.loads(str(np.asarray(data["barostat_json"])))
+                else _decode_npz_json(data["barostat_json"])
             ),
             molecule_ids=(
                 np.asarray([], dtype=np.int32)
@@ -681,7 +698,7 @@ def load_simulation_checkpoint(path: str | Path) -> SimulationCheckpoint:
             neighbor_state=(
                 {}
                 if "neighbor_state_json" not in data.files
-                else json.loads(str(np.asarray(data["neighbor_state_json"])))
+                else _decode_npz_json(data["neighbor_state_json"])
             ),
         )
 
@@ -693,7 +710,7 @@ def _atomic_savez_compressed(path: Path, payload: dict[str, Any]) -> None:
         with temporary.open("wb") as handle:
             np.savez_compressed(handle, **payload)
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno())
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)

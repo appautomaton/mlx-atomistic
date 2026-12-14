@@ -26,7 +26,9 @@ from mlx_atomistic.artifacts import (
 )
 from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
+    SimulationCheckpoint,
     TrajectoryRecord,
+    _cell_payload,
     load_npz_trajectory,
     load_simulation_checkpoint,
     save_npz_trajectory,
@@ -1045,6 +1047,7 @@ def run_mlx(
     dcd_out: str | Path | None = None,
     xtc_out: str | Path | None = None,
     topology_out: str | Path | None = None,
+    _capture_outputs: dict[str, Any] | None = None,
 ):
     """Run an MLX NVT or admitted NPT trajectory and optionally save it."""
 
@@ -1145,6 +1148,8 @@ def run_mlx(
     rng_step_offset = None
     if resume_checkpoint is not None:
         checkpoint = load_simulation_checkpoint(resume_checkpoint)
+        if _capture_outputs is not None:
+            _capture_outputs["resumed_checkpoint"] = checkpoint
         _validate_resume_checkpoint(
             checkpoint,
             system=system,
@@ -1382,84 +1387,125 @@ def run_mlx(
                 int(np.asarray(result.cell_history).shape[0]) - 1,
                 0,
             )
+        checkpoint_cell = result.final_cell if use_npt else run_cell
+        checkpoint_thermostat = {
+            "temperature": temperature,
+            "friction": friction,
+            "seed": seed,
+            "rng_step_offset": int(result.final_state.step),
+        }
+        checkpoint_barostat = result.barostat_metadata if use_npt else None
+        checkpoint_molecule_ids = system.molecule_ids if use_npt else None
+        checkpoint_neighbor_policy = {
+            "skin": neighbor_skin,
+            "check_interval": neighbor_check_interval,
+            "backend": result.nonbonded_report.get("backend"),
+        }
+        checkpoint_neighbor_ref = (
+            None
+            if neighbor_manager is None
+            else neighbor_manager.reference_positions
+        )
+        checkpoint_neighbor_state = (
+            {}
+            if neighbor_manager is None
+            else {
+                "rebuild_count": neighbor_manager.rebuild_count,
+                "last_max_displacement": neighbor_manager.last_max_displacement,
+                "updates_since_check": neighbor_manager.updates_since_check,
+            }
+        )
+        checkpoint_force_terms = tuple(
+            str(getattr(term, "name", type(term).__name__)) for term in force_terms
+        )
+        checkpoint_diagnostic_cursor = int(np.asarray(result.diagnostic_steps)[-1])
+        checkpoint_metadata = {
+            "kind": "mlx_atomistic.checkpoint",
+            "source": "prep.run_mlx",
+            "prepared_artifact": (
+                None if prepared_dir is None else str(prepared_dir)
+            ),
+            "prepared_artifact_version": prepared_system.metadata.artifact_version,
+            "parameter_source": prepared_system.metadata.parameter_source,
+            "atom_count": artifact.atom_count,
+            "dt": dt,
+            "initial_velocity_policy": (
+                "checkpoint"
+                if checkpoint is not None
+                else (
+                    "prepared_constraint_projected_rescaled"
+                    if rescale_initial_velocities
+                    else "prepared_constraint_projected"
+                )
+            ),
+            "initial_step": initial_step,
+            "initial_time_ps": initial_time,
+            "final_step": int(result.final_state.step),
+            "final_time_ps": float(result.final_state.time),
+            "fixed_cell": not use_npt,
+            "molecule_identity_sha256": (
+                artifact.molecule_identity_sha256 if use_npt else None
+            ),
+            "resumed_from": None if checkpoint is None else str(resume_checkpoint),
+            "run_metadata": dict(metadata_overrides or {}),
+            "protocol_identity": protocol_identity,
+            "platform_readiness": {
+                "artifact": artifact_readiness.to_dict(),
+                "protocol": protocol_readiness.to_dict(),
+            },
+            "platform_boundary": platform_boundary,
+            "hydrogen_mass_repartitioning": hmr_state,
+            "pme_execution_plans": pme_execution_plans,
+            "runtime_execution_contract": runtime_execution_contract,
+        }
         save_simulation_checkpoint(
             checkpoint_out,
             result.final_state,
-            cell=result.final_cell if use_npt else run_cell,
-            thermostat={
-                "temperature": temperature,
-                "friction": friction,
-                "seed": seed,
-                "rng_step_offset": int(result.final_state.step),
-            },
-            barostat=result.barostat_metadata if use_npt else None,
-            molecule_ids=system.molecule_ids if use_npt else None,
-            neighbor_policy={
-                "skin": neighbor_skin,
-                "check_interval": neighbor_check_interval,
-                "backend": result.nonbonded_report.get("backend"),
-            },
-            neighbor_reference_positions=(
-                None
-                if neighbor_manager is None
-                else neighbor_manager.reference_positions
-            ),
-            neighbor_state=(
-                {}
-                if neighbor_manager is None
-                else {
-                    "rebuild_count": neighbor_manager.rebuild_count,
-                    "last_max_displacement": neighbor_manager.last_max_displacement,
-                    "updates_since_check": neighbor_manager.updates_since_check,
-                }
-            ),
-            force_terms=tuple(
-                str(getattr(term, "name", type(term).__name__)) for term in force_terms
-            ),
-            diagnostic_cursor=int(np.asarray(result.diagnostic_steps)[-1]),
+            cell=checkpoint_cell,
+            thermostat=checkpoint_thermostat,
+            barostat=checkpoint_barostat,
+            molecule_ids=checkpoint_molecule_ids,
+            neighbor_policy=checkpoint_neighbor_policy,
+            neighbor_reference_positions=checkpoint_neighbor_ref,
+            neighbor_state=checkpoint_neighbor_state,
+            force_terms=checkpoint_force_terms,
+            diagnostic_cursor=checkpoint_diagnostic_cursor,
             cell_history_cursor=result_cell_history_cursor,
-            metadata={
-                "kind": "mlx_atomistic.checkpoint",
-                "source": "prep.run_mlx",
-                "prepared_artifact": (
-                    None if prepared_dir is None else str(prepared_dir)
-                ),
-                "prepared_artifact_version": prepared_system.metadata.artifact_version,
-                "parameter_source": prepared_system.metadata.parameter_source,
-                "atom_count": artifact.atom_count,
-                "dt": dt,
-                "initial_velocity_policy": (
-                    "checkpoint"
-                    if checkpoint is not None
-                    else (
-                        "prepared_constraint_projected_rescaled"
-                        if rescale_initial_velocities
-                        else "prepared_constraint_projected"
-                    )
-                ),
-                "initial_step": initial_step,
-                "initial_time_ps": initial_time,
-                "final_step": int(result.final_state.step),
-                "final_time_ps": float(result.final_state.time),
-                "fixed_cell": not use_npt,
-                "molecule_identity_sha256": (
-                    artifact.molecule_identity_sha256 if use_npt else None
-                ),
-                "resumed_from": None if checkpoint is None else str(resume_checkpoint),
-                "run_metadata": dict(metadata_overrides or {}),
-                "protocol_identity": protocol_identity,
-                "platform_readiness": {
-                    "artifact": artifact_readiness.to_dict(),
-                    "protocol": protocol_readiness.to_dict(),
-                },
-                "platform_boundary": platform_boundary,
-                "hydrogen_mass_repartitioning": hmr_state,
-                "pme_execution_plans": pme_execution_plans,
-                "runtime_execution_contract": runtime_execution_contract,
-            },
+            metadata=checkpoint_metadata,
             runtime_sync_report=result.runtime_sync_report,
             runtime_nonbonded_report=result.nonbonded_report,
         )
+        if _capture_outputs is not None:
+            raw_cell = _cell_payload(checkpoint_cell)
+            _capture_outputs["checkpoint"] = SimulationCheckpoint(
+                positions=np.asarray(result.final_state.positions),
+                velocities=np.asarray(result.final_state.velocities),
+                masses=np.asarray(result.final_state.masses),
+                forces=np.asarray(result.final_state.forces),
+                step=int(result.final_state.step),
+                time=float(result.final_state.time),
+                cell=None if raw_cell.size == 0 else raw_cell,
+                thermostat=dict(checkpoint_thermostat),
+                barostat=dict(checkpoint_barostat or {}),
+                molecule_ids=np.asarray(
+                    [] if checkpoint_molecule_ids is None else checkpoint_molecule_ids,
+                    dtype=np.int32,
+                ),
+                neighbor_policy=dict(checkpoint_neighbor_policy),
+                neighbor_reference_positions=np.asarray(
+                    (
+                        np.empty((0, 3), dtype=np.float32)
+                        if checkpoint_neighbor_ref is None
+                        else checkpoint_neighbor_ref
+                    ),
+                    dtype=np.float32,
+                ),
+                neighbor_state=dict(checkpoint_neighbor_state),
+                force_terms=checkpoint_force_terms,
+                diagnostic_cursor=checkpoint_diagnostic_cursor,
+                cell_history_cursor=result_cell_history_cursor,
+                metadata=dict(checkpoint_metadata),
+            )
     if out is not None:
         metadata: dict[str, Any] = {
             "kind": "mlx_atomistic.prep_nvt",
@@ -1565,25 +1611,42 @@ def run_mlx(
         }
         metadata["platform_boundary"] = platform_boundary
         trajectory_cell = result.final_cell if use_npt else system.cell
+        trajectory_symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
         save_npz_trajectory(
             out,
             result,
-            symbols=tuple(str(item) for item in prepared_system.symbols.tolist()),
+            symbols=trajectory_symbols,
             cell=trajectory_cell,
             metadata=metadata,
         )
+        captured_trajectory = (
+            trajectory_record_from_result(
+                result,
+                symbols=trajectory_symbols,
+                cell=trajectory_cell,
+                metadata=metadata,
+            )
+            if _capture_outputs is not None
+            else None
+        )
+        if _capture_outputs is not None:
+            _capture_outputs["trajectory"] = captured_trajectory
     else:
         metadata = {}
         trajectory_cell = result.final_cell if use_npt else system.cell
+        captured_trajectory = None
     auxiliary_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
     if any(path is not None for path, _ in auxiliary_outputs):
-        symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
-        record = trajectory_record_from_result(
-            result,
-            symbols=symbols,
-            cell=trajectory_cell,
-            metadata=metadata,
-        )
+        if captured_trajectory is not None:
+            record = captured_trajectory
+        else:
+            symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
+            record = trajectory_record_from_result(
+                result,
+                symbols=symbols,
+                cell=trajectory_cell,
+                metadata=metadata,
+            )
         topology_path = _trajectory_topology_path(
             prepared_system,
             prepared_dir=prepared_dir,
@@ -1682,6 +1745,7 @@ def run_gpcrmd_mlx(
     neighbor_check_interval: int = 1,
     force: bool = False,
     electrostatics: str = "pme",
+    _capture_outputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Import or load a GPCRmd prepared artifact and run the short MLX NVT path."""
 
@@ -1930,6 +1994,7 @@ def run_gpcrmd_mlx(
         _write_gpcrmd_run_report(run_report_path, payload)
         return payload
 
+    captured_run_outputs: dict[str, Any] = {}
     try:
         run_mlx(
             prepared_path,
@@ -1965,6 +2030,7 @@ def run_gpcrmd_mlx(
                 ],
                 "electrostatics_readiness_status": electrostatics_report["status"],
             },
+            _capture_outputs=captured_run_outputs,
         )
     except ProtocolCompatibilityError as exc:
         _remove_output_file(trajectory_path)
@@ -2013,7 +2079,12 @@ def run_gpcrmd_mlx(
         _write_gpcrmd_run_report(run_report_path, payload)
         return payload
 
-    record = load_npz_trajectory(trajectory_path)
+    record = captured_run_outputs.get("trajectory")
+    if record is None:
+        record = load_npz_trajectory(trajectory_path)
+    if _capture_outputs is not None:
+        _capture_outputs["trajectory"] = record
+        _capture_outputs["prepared"] = prepared
     payload = _gpcrmd_run_report_payload(
         status="ran",
         target_id=resolved_target_id or None,

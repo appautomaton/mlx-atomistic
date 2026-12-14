@@ -214,6 +214,9 @@ class PreparedSystem:
     molecule_ids: np.ndarray = field(
         default_factory=lambda: np.asarray([], dtype=np.int32)
     )
+    hmr_original_masses: np.ndarray = field(
+        default_factory=lambda: np.asarray([], dtype=np.float64)
+    )
 
     @property
     def atom_count(self) -> int:
@@ -264,6 +267,17 @@ class PreparedSystem:
         from mlx_atomistic.mm import normalize_molecule_ids
 
         normalize_molecule_ids(self.molecule_ids, atom_count=n_atoms)
+        hmr_original_masses = np.asarray(self.hmr_original_masses)
+        if hmr_original_masses.size != 0:
+            if hmr_original_masses.shape != (n_atoms,):
+                msg = f"hmr_original_masses must be empty or have shape ({n_atoms},)"
+                raise ValueError(msg)
+            if not np.issubdtype(hmr_original_masses.dtype, np.floating):
+                msg = "hmr_original_masses must use a floating dtype"
+                raise ValueError(msg)
+            if not np.all(np.isfinite(hmr_original_masses)):
+                msg = "hmr_original_masses values must be finite"
+                raise ValueError(msg)
         self._validate_gbsa_arrays()
         self._validate_index_array("bonds", 2)
         self._validate_index_array("angles", 3)

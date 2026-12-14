@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from mlx_atomistic._artifact_identity import canonical_json_bytes
+from mlx_atomistic._artifact_identity import _fsync_descriptor, canonical_json_bytes
 from mlx_atomistic.dft._periodic_models import PeriodicDFTSystem, PeriodicSCFResult
 
 PERIODIC_DENSITY_VOLUME_SCHEMA = "mlx-atomistic.periodic-density-volume.v1"
@@ -246,7 +245,7 @@ def write_periodic_density_volume(
             temporary_path = Path(handle.name)
             np.savez_compressed(handle, **payloads)
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno())
         temporary_path.replace(destination)
     except Exception:
         if temporary_path is not None:

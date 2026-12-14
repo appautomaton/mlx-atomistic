@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 from dataclasses import dataclass
@@ -338,6 +339,20 @@ class PreparedMLXArtifact:
         return hmr_state_from_metadata(self.metadata)
 
     @property
+    def hmr_original_masses(self) -> np.ndarray:
+        """Original pre-HMR per-atom masses, or an empty float64 vector."""
+
+        stored = np.asarray(
+            self.arrays.get("hmr_original_masses", np.asarray([], dtype=np.float64))
+        )
+        if stored.size != 0:
+            return stored
+        legacy = self.hmr_state.get("original_masses")
+        if isinstance(legacy, list) and legacy:
+            return np.asarray(legacy, dtype=np.float64)
+        return np.asarray([], dtype=np.float64)
+
+    @property
     def molecule_ids(self) -> np.ndarray:
         """Exact per-atom molecule identifiers, or an empty vector."""
 
@@ -356,6 +371,20 @@ class PreparedMLXArtifact:
             self.molecule_ids,
             atom_count=self.atom_count,
         )
+
+
+def hmr_mass_array_sha256(masses: np.ndarray) -> str:
+    """Return a canonical SHA-256 digest for a one-dimensional mass array.
+
+    Args:
+        masses: Per-atom mass array convertible to little-endian float64.
+
+    Returns:
+        Lowercase hexadecimal SHA-256 digest of the contiguous float64 bytes.
+    """
+
+    canonical = np.ascontiguousarray(np.asarray(masses, dtype="<f8"))
+    return hashlib.sha256(canonical.tobytes()).hexdigest()
 
 
 def hmr_state_from_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -1185,38 +1214,144 @@ def _validate_hmr_provenance(
     hmr_state: dict[str, Any],
 ) -> None:
     masses = np.asarray(arrays["masses"], dtype=np.float64)
-    transformed = np.asarray(hmr_state.get("transformed_masses", []), dtype=np.float64)
-    original = np.asarray(hmr_state.get("original_masses", []), dtype=np.float64)
-    if original.shape != masses.shape or transformed.shape != masses.shape:
+    has_inline_transformed = "transformed_masses" in hmr_state
+    has_inline_original = "original_masses" in hmr_state
+    has_transformed_hash = "transformed_masses_sha256" in hmr_state
+    has_original_hash = "original_masses_sha256" in hmr_state
+
+    if has_inline_transformed:
+        transformed = np.asarray(hmr_state["transformed_masses"], dtype=np.float64)
+        if transformed.shape != masses.shape:
+            msg = "hydrogen_mass_repartitioning provenance masses must match artifact masses"
+            raise MLXCompatibilityError(msg)
+        if not np.allclose(transformed, masses, rtol=1e-6, atol=1e-6):
+            msg = "hydrogen_mass_repartitioning transformed masses do not match artifact masses"
+            raise MLXCompatibilityError(msg)
+    if has_transformed_hash:
+        expected_transformed = str(hmr_state["transformed_masses_sha256"])
+        if hmr_mass_array_sha256(masses) != expected_transformed:
+            msg = "hydrogen_mass_repartitioning transformed masses do not match artifact masses"
+            raise MLXCompatibilityError(msg)
+    if not has_inline_transformed and not has_transformed_hash:
         msg = "hydrogen_mass_repartitioning provenance masses must match artifact masses"
         raise MLXCompatibilityError(msg)
-    if not np.allclose(transformed, masses, rtol=1e-6, atol=1e-6):
-        msg = "hydrogen_mass_repartitioning transformed masses do not match artifact masses"
+
+    stored_original = np.asarray(
+        arrays.get("hmr_original_masses", np.asarray([], dtype=np.float64)),
+        dtype=np.float64,
+    )
+    if has_inline_original:
+        original = np.asarray(hmr_state["original_masses"], dtype=np.float64)
+    elif stored_original.size != 0:
+        original = stored_original
+    else:
+        msg = "hydrogen_mass_repartitioning provenance masses must match artifact masses"
         raise MLXCompatibilityError(msg)
-    if not np.isclose(
-        float(np.sum(original, dtype=np.float64)),
-        float(np.sum(transformed, dtype=np.float64)),
+
+    if original.shape != masses.shape or not np.all(np.isfinite(original)):
+        msg = "hydrogen_mass_repartitioning provenance masses must match artifact masses"
+        raise MLXCompatibilityError(msg)
+    if has_original_hash:
+        expected_original = str(hmr_state["original_masses_sha256"])
+        if hmr_mass_array_sha256(original) != expected_original:
+            msg = "hydrogen_mass_repartitioning original masses do not match provenance hash"
+            raise MLXCompatibilityError(msg)
+
+    total_original = float(np.sum(original, dtype=np.float64))
+    total_transformed = float(np.sum(masses, dtype=np.float64))
+    if not np.isclose(total_original, total_transformed, rtol=0.0, atol=1e-6):
+        msg = "hydrogen_mass_repartitioning provenance does not preserve total mass"
+        raise MLXCompatibilityError(msg)
+    if "total_mass_before" in hmr_state and not np.isclose(
+        float(hmr_state["total_mass_before"]),
+        total_original,
         rtol=0.0,
         atol=1e-6,
     ):
-        msg = "hydrogen_mass_repartitioning provenance does not preserve total mass"
+        msg = "hydrogen_mass_repartitioning total_mass_before does not match original masses"
         raise MLXCompatibilityError(msg)
-    selected = hmr_state.get("selected_hydrogens", [])
-    if not isinstance(selected, list) or not selected:
-        msg = "hydrogen_mass_repartitioning provenance must list selected_hydrogens"
+    if "total_mass_after" in hmr_state and not np.isclose(
+        float(hmr_state["total_mass_after"]),
+        total_transformed,
+        rtol=0.0,
+        atol=1e-6,
+    ):
+        msg = "hydrogen_mass_repartitioning total_mass_after does not match artifact masses"
         raise MLXCompatibilityError(msg)
-    for record in selected:
-        if not isinstance(record, dict):
-            msg = "hydrogen_mass_repartitioning selected_hydrogens entries must be objects"
+
+    if "selected_hydrogens" in hmr_state:
+        selected = hmr_state["selected_hydrogens"]
+        if not isinstance(selected, list) or not selected:
+            msg = "hydrogen_mass_repartitioning provenance must list selected_hydrogens"
             raise MLXCompatibilityError(msg)
-        hydrogen_index = int(record.get("hydrogen_index", -1))
+        for record in selected:
+            if not isinstance(record, dict):
+                msg = "hydrogen_mass_repartitioning selected_hydrogens entries must be objects"
+                raise MLXCompatibilityError(msg)
+            hydrogen_index = int(record.get("hydrogen_index", -1))
+            if (
+                hydrogen_index < 0
+                or hydrogen_index >= masses.shape[0]
+                or symbols[hydrogen_index] != "H"
+            ):
+                msg = "hydrogen_mass_repartitioning selected_hydrogens must reference hydrogens"
+                raise MLXCompatibilityError(msg)
+    else:
+        selected_count = hmr_state.get("selected_hydrogen_count")
         if (
-            hydrogen_index < 0
-            or hydrogen_index >= masses.shape[0]
-            or symbols[hydrogen_index] != "H"
+            isinstance(selected_count, bool)
+            or not isinstance(selected_count, int)
+            or selected_count <= 0
         ):
-            msg = "hydrogen_mass_repartitioning selected_hydrogens must reference hydrogens"
+            msg = (
+                "hydrogen_mass_repartitioning provenance must declare a positive "
+                "selected_hydrogen_count"
+            )
             raise MLXCompatibilityError(msg)
+        increased_hydrogens = int(np.count_nonzero((symbols == "H") & (masses > original)))
+        if increased_hydrogens != selected_count:
+            msg = (
+                "hydrogen_mass_repartitioning selected_hydrogen_count does not match "
+                "repartitioned hydrogens"
+            )
+            raise MLXCompatibilityError(msg)
+        heavy_count = hmr_state.get("heavy_atom_count")
+        if "heavy_atom_count" in hmr_state:
+            if (
+                isinstance(heavy_count, bool)
+                or not isinstance(heavy_count, int)
+                or heavy_count <= 0
+            ):
+                msg = (
+                    "hydrogen_mass_repartitioning provenance must declare a positive "
+                    "heavy_atom_count"
+                )
+                raise MLXCompatibilityError(msg)
+            decreased_heavy = int(np.count_nonzero((symbols != "H") & (masses < original)))
+            if decreased_heavy != heavy_count:
+                msg = (
+                    "hydrogen_mass_repartitioning heavy_atom_count does not match "
+                    "repartitioned heavy atoms"
+                )
+                raise MLXCompatibilityError(msg)
+        policy = dict(hmr_state.get("policy", {}))
+        explicit_indices = policy.get("hydrogen_indices")
+        if explicit_indices is not None:
+            if not isinstance(explicit_indices, list) or len(explicit_indices) != selected_count:
+                msg = (
+                    "hydrogen_mass_repartitioning policy hydrogen_indices must match "
+                    "selected_hydrogen_count"
+                )
+                raise MLXCompatibilityError(msg)
+            for raw_index in explicit_indices:
+                hydrogen_index = int(raw_index)
+                if (
+                    hydrogen_index < 0
+                    or hydrogen_index >= masses.shape[0]
+                    or symbols[hydrogen_index] != "H"
+                ):
+                    msg = "hydrogen_mass_repartitioning hydrogen_indices must reference hydrogens"
+                    raise MLXCompatibilityError(msg)
 
 
 def _validate_electrostatics_arrays(
@@ -2419,6 +2554,7 @@ def _reordered_virtual_site_arrays(
         "ion_mask",
         "lipid_mask",
         "molecule_ids",
+        "hmr_original_masses",
     ]:
         if name in reordered and np.asarray(reordered[name]).shape[:1] == (len(permutation),):
             reordered[name] = np.asarray(reordered[name])[permutation]

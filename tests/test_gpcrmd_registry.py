@@ -1029,7 +1029,7 @@ def test_gpcrmd_import_exports_tiny_amber_fixture(tmp_path: Path):
     assert attempt.blockers == ()
     assert (out / "prepared_system.json").exists()
     assert (out / "prepared_system.npz").exists()
-    assert (out / "view.pdb").exists()
+    assert not (out / "view.pdb").exists()
     assert prepared.atom_count == 11
     assert artifact.atom_count == 11
     assert int(prepared.water_mask.sum()) == 3
@@ -1691,3 +1691,85 @@ def test_gpcrmd_source_protocol_benchmark_blocks_manifest_drift(tmp_path: Path):
     assert payload["cases"][0]["phase"] == "validation"
     assert payload["cases"][0]["integration_steps_per_s"] is None
     assert not (tmp_path / "blocked-source-protocol" / "warmup" / "trajectory.npz").exists()
+
+
+def test_gpcrmd_runners_avoid_immediate_post_write_disk_reloads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from mlx_atomistic.prep import gpcrmd_benchmark, runner
+
+    target, registry, cache, source_manifest, _, _ = (
+        _write_source_backed_tiny_gpcrmd_amber_cache(tmp_path)
+    )
+    prepared = tmp_path / "prepared-no-reload"
+    prepare_gpcrmd_artifact(
+        cache_path=cache,
+        out_dir=prepared,
+        report_path=tmp_path / "preparation-report.json",
+        target_id=target.target_id,
+        registry_path=registry,
+        source_manifest_path=source_manifest,
+    )
+    assert not (prepared / "view.pdb").exists()
+
+    # run_gpcrmd_mlx must not reload trajectory.npz immediately after run_mlx writes it.
+    runner_reloads: list[Path] = []
+    real_runner_load = runner.load_npz_trajectory
+
+    def tracked_runner_load(path):
+        runner_reloads.append(Path(path))
+        return real_runner_load(path)
+
+    monkeypatch.setattr(runner, "load_npz_trajectory", tracked_runner_load)
+    run_out = tmp_path / "gpcrmd-run"
+    run_out.mkdir()
+    gpcrmd_benchmark._copy_prepared_artifact(prepared, run_out)
+    run_payload = runner.run_gpcrmd_mlx(
+        out=run_out,
+        target_id=target.target_id,
+        steps=2,
+        sample_interval=1,
+        dt=0.002,
+        minimize_steps=0,
+        equilibration_steps=0,
+        electrostatics="short-range-prototype",
+        force=True,
+    )
+    assert run_payload["status"] == "ran"
+    assert runner_reloads == []
+
+    # benchmark_gpcrmd_source_protocol skips post-write disk reloads in warmup/measured,
+    # keeping disk round-trip verification only in the explicit restart phase.
+    traj_reloads: list[str] = []
+    ckpt_reloads: list[str] = []
+    real_bench_traj = gpcrmd_benchmark.load_npz_trajectory
+    real_bench_ckpt = gpcrmd_benchmark.load_simulation_checkpoint
+
+    def tracked_bench_traj(path):
+        traj_reloads.append(Path(path).parent.name)
+        return real_bench_traj(path)
+
+    def tracked_bench_ckpt(path):
+        ckpt_reloads.append(Path(path).parent.name)
+        return real_bench_ckpt(path)
+
+    monkeypatch.setattr(gpcrmd_benchmark, "load_npz_trajectory", tracked_bench_traj)
+    monkeypatch.setattr(gpcrmd_benchmark, "load_simulation_checkpoint", tracked_bench_ckpt)
+
+    bench_payload = gpcrmd_benchmark.benchmark_gpcrmd_source_protocol(
+        out=tmp_path / "source-protocol-no-reload",
+        target_id=target.target_id,
+        registry_path=registry,
+        prepared=prepared,
+        protocol_manifest=prepared / GPCRMD_WORKLOAD_MANIFEST_NAME,
+        warmups=1,
+        measured_steps=2,
+        checkpoint_restart=True,
+        seed=31,
+        constraint_max_iterations=8,
+        force=True,
+    )
+    assert bench_payload["status"] == "passed"
+    assert traj_reloads == ["restart"]
+    assert ckpt_reloads == ["restart"]

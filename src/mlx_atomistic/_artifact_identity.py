@@ -213,12 +213,44 @@ def inventory_fingerprint(scope: str, files: Iterable[Mapping[str, object]]) -> 
     return sha256_bytes(canonical_json_bytes(envelope))
 
 
-def _sync_file(path: Path) -> None:
+def _should_skip_fsync(*, fault_hook: Callable[[str], None] | None = None) -> bool:
+    if fault_hook is not None:
+        return False
+    return os.environ.get("MLX_ATOMISTIC_SKIP_FSYNC", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _fsync_descriptor(
+    descriptor: int,
+    *,
+    fault_hook: Callable[[str], None] | None = None,
+) -> None:
+    if _should_skip_fsync(fault_hook=fault_hook):
+        return
+    os.fsync(descriptor)
+
+
+def _sync_file(
+    path: Path,
+    *,
+    fault_hook: Callable[[str], None] | None = None,
+) -> None:
+    if _should_skip_fsync(fault_hook=fault_hook):
+        return
     with path.open("rb") as handle:
         os.fsync(handle.fileno())
 
 
-def _sync_directory(path: Path) -> None:
+def _sync_directory(
+    path: Path,
+    *,
+    fault_hook: Callable[[str], None] | None = None,
+) -> None:
+    if _should_skip_fsync(fault_hook=fault_hook):
+        return
     try:
         descriptor = os.open(path, os.O_RDONLY)
     except OSError:
@@ -272,7 +304,23 @@ def _rename_noreplace(source: Path, destination: Path) -> None:
     raise OSError(errno.ENOTSUP, msg, destination)
 
 
-def _payload_inventory(root: Path, *, synchronize: bool = False) -> list[dict[str, object]]:
+@dataclass(frozen=True)
+class _TrackedPayload:
+    dev: int
+    ino: int
+    byte_size: int
+    mtime_ns: int
+    sha256: str
+    synced: bool
+
+
+def _payload_inventory(
+    root: Path,
+    *,
+    synchronize: bool = False,
+    tracked: Mapping[str, _TrackedPayload] | None = None,
+    fault_hook: Callable[[str], None] | None = None,
+) -> list[dict[str, object]]:
     def walk_error(error: OSError) -> None:
         msg = f"artifact payload traversal failed: {error}"
         raise ArtifactIntegrityError(msg) from error
@@ -295,19 +343,35 @@ def _payload_inventory(root: Path, *, synchronize: bool = False) -> list[dict[st
             if path.is_symlink() or not path.is_file():
                 msg = f"artifact payload must be a regular file: {path}"
                 raise ArtifactIntegrityError(msg)
-            if path.stat().st_nlink != 1:
+            stat_result = path.stat()
+            if stat_result.st_nlink != 1:
                 msg = f"artifact payload may not be hard-linked: {path}"
                 raise ArtifactIntegrityError(msg)
             logical_path = path.relative_to(root).as_posix()
             confined_path(root, logical_path, must_exist=True)
-            if synchronize:
-                _sync_file(path)
+            entry = None if tracked is None else tracked.get(logical_path)
+            if (
+                entry is not None
+                and stat_result.st_dev == entry.dev
+                and stat_result.st_ino == entry.ino
+                and stat_result.st_size == entry.byte_size
+                and stat_result.st_mtime_ns == entry.mtime_ns
+            ):
+                if synchronize and not entry.synced:
+                    _sync_file(path, fault_hook=fault_hook)
+                byte_size = entry.byte_size
+                digest = entry.sha256
+            else:
+                if synchronize:
+                    _sync_file(path, fault_hook=fault_hook)
+                byte_size = stat_result.st_size
+                digest = sha256_file(path)
             records.append(
                 {
                     "path": logical_path,
                     "role": "payload",
-                    "byte_size": path.stat().st_size,
-                    "sha256": sha256_file(path),
+                    "byte_size": byte_size,
+                    "sha256": digest,
                 }
             )
     return sorted(records, key=lambda record: str(record["path"]))
@@ -334,6 +398,11 @@ class AtomicGeneration:
     fault_hook: Callable[[str], None] | None = None
     _temporary: Path | None = field(default=None, init=False, repr=False)
     _published: bool = field(default=False, init=False, repr=False)
+    _tracked_payloads: dict[str, _TrackedPayload] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+    )
 
     def __post_init__(self) -> None:
         self.destination = Path(self.destination).expanduser().resolve(strict=False)
@@ -401,11 +470,114 @@ class AtomicGeneration:
         """
 
         path = self.path(relative_path)
+        digest = sha256_bytes(payload)
         with path.open("xb") as handle:
             handle.write(payload)
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno(), fault_hook=self.fault_hook)
+            stat_result = os.fstat(handle.fileno())
+        self._tracked_payloads[relative_path] = _TrackedPayload(
+            dev=stat_result.st_dev,
+            ino=stat_result.st_ino,
+            byte_size=len(payload),
+            mtime_ns=stat_result.st_mtime_ns,
+            sha256=digest,
+            synced=True,
+        )
         return path
+
+    def ingest_file(
+        self,
+        relative_path: str,
+        source: str | Path,
+        *,
+        move: bool = False,
+        sha256: str | None = None,
+        byte_size: int | None = None,
+        synced: bool = False,
+    ) -> Path:
+        """Stage an existing regular file into this temporary generation.
+
+        Args:
+            relative_path: Canonical relative destination payload path.
+            source: Existing regular non-symlink source file.
+            move: Move the file via same-filesystem rename when possible.
+                Defaults to ``False``.
+            sha256: Optional precomputed SHA-256 hex digest of ``source``.
+            byte_size: Optional expected byte size paired with ``sha256``.
+            synced: Whether ``source`` was already synchronized to disk.
+                Defaults to ``False``.
+
+        Returns:
+            Temporary payload path inside this generation.
+
+        Raises:
+            ArtifactIntegrityError: If ``source`` is a symlink, not a regular
+                file, or hard-linked.
+            FileExistsError: If ``relative_path`` already exists in the
+                generation.
+        """
+
+        source_path = Path(source)
+        if source_path.is_symlink() or not source_path.is_file():
+            msg = f"artifact payload must be a regular file: {source_path}"
+            raise ArtifactIntegrityError(msg)
+        if source_path.stat().st_nlink != 1:
+            msg = f"artifact payload may not be hard-linked: {source_path}"
+            raise ArtifactIntegrityError(msg)
+        destination = self.path(relative_path)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(destination)
+
+        moved = False
+        if move:
+            try:
+                os.rename(source_path, destination)
+                moved = True
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+
+        if moved:
+            stat_result = destination.stat()
+            trust_precomputed = (
+                sha256 is not None
+                and (byte_size is None or stat_result.st_size == byte_size)
+            )
+            if not (synced and trust_precomputed):
+                _sync_file(destination, fault_hook=self.fault_hook)
+            digest = str(sha256) if trust_precomputed else sha256_file(destination)
+            self._tracked_payloads[relative_path] = _TrackedPayload(
+                dev=stat_result.st_dev,
+                ino=stat_result.st_ino,
+                byte_size=stat_result.st_size,
+                mtime_ns=stat_result.st_mtime_ns,
+                sha256=digest,
+                synced=True,
+            )
+            return destination
+
+        hasher = hashlib.sha256()
+        written = 0
+        with source_path.open("rb") as reader, destination.open("xb") as writer:
+            for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+                hasher.update(chunk)
+                writer.write(chunk)
+                written += len(chunk)
+            writer.flush()
+            _fsync_descriptor(writer.fileno(), fault_hook=self.fault_hook)
+            stat_result = os.fstat(writer.fileno())
+        if move:
+            source_path.unlink(missing_ok=True)
+        self._tracked_payloads[relative_path] = _TrackedPayload(
+            dev=stat_result.st_dev,
+            ino=stat_result.st_ino,
+            byte_size=written,
+            mtime_ns=stat_result.st_mtime_ns,
+            sha256=hasher.hexdigest(),
+            synced=True,
+        )
+        return destination
 
     def write_json(self, relative_path: str, payload: object) -> Path:
         """Write one canonical JSON payload.
@@ -439,7 +611,12 @@ class AtomicGeneration:
         if manifest_path.exists() or manifest_path.is_symlink():
             msg = f"payloads may not reserve {GENERATION_MANIFEST}"
             raise ArtifactIntegrityError(msg)
-        files = _payload_inventory(temporary, synchronize=True)
+        files = _payload_inventory(
+            temporary,
+            synchronize=True,
+            tracked=self._tracked_payloads,
+            fault_hook=self.fault_hook,
+        )
         if self.fault_hook is not None:
             self.fault_hook("after_payload_sync")
         unsigned: dict[str, object] = {
@@ -456,8 +633,8 @@ class AtomicGeneration:
         with manifest_path.open("xb") as handle:
             handle.write(canonical_json_bytes(manifest) + b"\n")
             handle.flush()
-            os.fsync(handle.fileno())
-        _sync_directory(temporary)
+            _fsync_descriptor(handle.fileno(), fault_hook=self.fault_hook)
+        _sync_directory(temporary, fault_hook=self.fault_hook)
         if self.fault_hook is not None:
             self.fault_hook("after_manifest")
 
@@ -466,7 +643,7 @@ class AtomicGeneration:
         _rename_noreplace(temporary, self.destination)
         self._temporary = None
         self._published = True
-        _sync_directory(self.destination.parent)
+        _sync_directory(self.destination.parent, fault_hook=self.fault_hook)
         if self.fault_hook is not None:
             self.fault_hook("after_rename")
         return manifest

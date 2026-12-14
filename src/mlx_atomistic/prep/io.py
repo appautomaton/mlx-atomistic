@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,7 @@ OPTIONAL_NPZ_ARRAY_DEFAULTS = {
     "virtual_site_weights": lambda: np.empty((0, 4), dtype=np.float32),
     "virtual_site_types": lambda: np.asarray([], dtype=str),
     "molecule_ids": lambda: np.asarray([], dtype=np.int32),
+    "hmr_original_masses": lambda: np.asarray([], dtype=np.float64),
 }
 
 
@@ -117,8 +119,52 @@ def _as_jsonable(payload: dict[str, Any]) -> dict[str, Any]:
     return {str(k): convert(v) for k, v in payload.items()}
 
 
-def save_prepared_system(prepared: PreparedSystem, out_dir: str | Path) -> None:
-    """Write `prepared_system.json`, `prepared_system.npz`, and `view.pdb`."""
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(text)
+            handle.flush()
+        tmp_path.replace(path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _atomic_write_npz(path: Path, array_payload: dict[str, np.ndarray]) -> None:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            np.savez_compressed(handle, **array_payload)
+            handle.flush()
+        tmp_path.replace(path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def save_prepared_system(
+    prepared: PreparedSystem,
+    out_dir: str | Path,
+    *,
+    write_pdb: bool = False,
+) -> None:
+    """Write `prepared_system.json`, `prepared_system.npz`, and optionally `view.pdb`."""
 
     prepared.validate()
     out_path = Path(out_dir)
@@ -135,12 +181,13 @@ def save_prepared_system(prepared: PreparedSystem, out_dir: str | Path) -> None:
         arrays=array_payload,
     )
     metadata = _as_jsonable(metadata)
-    (out_path / JSON_NAME).write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
-    np.savez_compressed(
-        out_path / NPZ_NAME,
-        **array_payload,
+    _atomic_write_text(
+        out_path / JSON_NAME,
+        json.dumps(metadata, indent=2, sort_keys=True) + "\n",
     )
-    write_view_pdb(out_path / VIEW_PDB_NAME, prepared)
+    _atomic_write_npz(out_path / NPZ_NAME, array_payload)
+    if write_pdb:
+        write_view_pdb(out_path / VIEW_PDB_NAME, prepared)
 
 
 def load_prepared_system(path: str | Path) -> PreparedSystem:
@@ -197,7 +244,9 @@ def write_view_pdb(path: str | Path, prepared: PreparedSystem) -> None:
         i, j = int(bond[0]) + 1, int(bond[1]) + 1
         lines.append(f"CONECT{i:5d}{j:5d}")
     lines.append("END")
-    Path(path).write_text("\n".join(lines) + "\n")
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(target, "\n".join(lines) + "\n")
 
 
 def synthetic_prepared_system() -> PreparedSystem:

@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import tempfile
 from pathlib import Path
 
 import numpy as np
 
-from mlx_atomistic._artifact_identity import canonical_json_bytes
+from mlx_atomistic._artifact_identity import _fsync_descriptor, canonical_json_bytes
 from mlx_atomistic.dft._periodic_phonon_models import (
     PeriodicDisplacementPlan,
     PeriodicPhononSample,
@@ -99,7 +98,7 @@ def write_periodic_phonon_samples(
             temporary_path = Path(handle.name)
             np.savez_compressed(handle, **payloads)
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno())
         temporary_path.replace(destination)
     except Exception:
         if temporary_path is not None:

@@ -700,6 +700,128 @@ def test_report_extra_tree_paths_integrity_and_symlink_rejection(tmp_path):
     assert not (tmp_path / "unsafe-published").exists()
 
 
+def test_atomic_generation_single_fsync_no_reread_and_skip_guard(tmp_path, monkeypatch):
+    real_fsync = os.fsync
+    fsync_calls = 0
+
+    def counted_fsync(fd):
+        nonlocal fsync_calls
+        fsync_calls += 1
+        return real_fsync(fd)
+
+    real_sha256_file = artifact_identity.sha256_file
+    disk_hash_calls = 0
+
+    def counted_sha256_file(path):
+        nonlocal disk_hash_calls
+        disk_hash_calls += 1
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(artifact_identity.os, "fsync", counted_fsync)
+    monkeypatch.setattr(artifact_identity, "sha256_file", counted_sha256_file)
+
+    # With fsync enabled, 5 write_bytes files sync once each + 1 manifest + 2 dirs = 8.
+    monkeypatch.setenv("MLX_ATOMISTIC_SKIP_FSYNC", "0")
+    fsync_calls = 0
+    disk_hash_calls = 0
+    gen_synced = tmp_path / "synced-gen"
+    with AtomicGeneration(gen_synced, "unit-test", "unit-test.v1") as generation:
+        for index in range(5):
+            generation.write_bytes(f"p{index}.bin", f"payload-{index}".encode())
+        generation.publish()
+    assert fsync_calls == 8
+    assert disk_hash_calls == 0
+    assert inspect_generation(gen_synced)["complete"] is True
+
+    # Untracked files placed directly on disk still get synced and hashed on publish.
+    fsync_calls = 0
+    disk_hash_calls = 0
+    gen_untracked = tmp_path / "untracked-gen"
+    with AtomicGeneration(gen_untracked, "unit-test", "unit-test.v1") as generation:
+        generation.path("direct.bin").write_bytes(b"direct-payload")
+        generation.publish()
+    assert fsync_calls == 4
+    assert disk_hash_calls == 1
+    assert inspect_generation(gen_untracked)["complete"] is True
+
+    # With MLX_ATOMISTIC_SKIP_FSYNC=1 and no fault_hook, fsync is skipped.
+    monkeypatch.setenv("MLX_ATOMISTIC_SKIP_FSYNC", "1")
+    fsync_calls = 0
+    gen_skipped = tmp_path / "skipped-gen"
+    with AtomicGeneration(gen_skipped, "unit-test", "unit-test.v1") as generation:
+        generation.write_bytes("p0.bin", b"fast-test")
+        generation.publish()
+    assert fsync_calls == 0
+    assert inspect_generation(gen_skipped)["complete"] is True
+
+    # Even with MLX_ATOMISTIC_SKIP_FSYNC=1, fault_hook forces full fsync durability.
+    fsync_calls = 0
+    stages: list[str] = []
+    gen_fault = tmp_path / "fault-hook-gen"
+    with AtomicGeneration(
+        gen_fault,
+        "unit-test",
+        "unit-test.v1",
+        fault_hook=stages.append,
+    ) as generation:
+        generation.write_bytes("p0.bin", b"durable-test")
+        generation.publish()
+    assert fsync_calls == 4
+    assert "after_rename" in stages
+
+
+def test_publish_report_moves_staged_extra_tree_without_reread_or_copy(tmp_path, monkeypatch):
+    report = _finalize_report(
+        {
+            "schema_version": runtime_core.FULL_SCF_SCHEMA,
+            "kind": "unit-report",
+            "identity": {"workload_fingerprint": "w" * 64},
+            "admission": {"passed": True, "blockers": []},
+        }
+    )
+    tree = tmp_path / "staged-state"
+    (tree / "final-state").mkdir(parents=True)
+    payload = b"staged-binary-state-payload"
+    source_file = tree / "final-state/data.bin"
+    source_file.write_bytes(payload)
+    source_inode = source_file.stat().st_ino
+
+    real_sha256_file = artifact_identity.sha256_file
+    disk_hash_calls = 0
+
+    def counted_sha256_file(path):
+        nonlocal disk_hash_calls
+        disk_hash_calls += 1
+        return real_sha256_file(path)
+
+    monkeypatch.setattr(artifact_identity, "sha256_file", counted_sha256_file)
+    manifests: list[dict[str, object]] = []
+    published = _publish_report(
+        out=tmp_path / "moved-published",
+        artifact_kind="unit-report",
+        artifact_schema="unit-report.v1",
+        report=report,
+        extra_tree=tree,
+        move_extra_tree=True,
+        extra_tree_digests={
+            "final-state/data.bin": {
+                "sha256": sha256_bytes(payload),
+                "byte_size": len(payload),
+                "synced": True,
+            }
+        },
+        manifest_sink=manifests,
+    )
+    moved_file = Path(published["artifact"]) / "final-state/data.bin"
+    assert not source_file.exists()
+    assert moved_file.stat().st_ino == source_inode
+    assert disk_hash_calls == 0
+    assert len(manifests) == 1
+    assert inspect_generation(published["artifact"])["manifest_sha256"] == (
+        manifests[0]["manifest_sha256"]
+    )
+
+
 @pytest.mark.parametrize(
     "envelope_override",
     (

@@ -6,6 +6,7 @@ import pytest
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
     build_mlx_system_from_artifact,
+    hmr_mass_array_sha256,
     load_prepared_mlx_artifact,
 )
 from mlx_atomistic.prep import apply_hydrogen_mass_repartitioning
@@ -85,17 +86,19 @@ def test_hmr_repartitions_selected_hydrogen_mass_deterministically():
         "heavy_mass_policy": "subtract_hydrogen_mass_delta_from_bonded_heavy_atom",
         "require_constraints": True,
         "virtual_sites_supported": False,
-        "hydrogen_indices": [1, 2],
     }
-    assert [record["hydrogen_index"] for record in provenance["selected_hydrogens"]] == [1, 2]
-    assert provenance["heavy_atoms"] == [
-        {
-            "heavy_atom_index": 0,
-            "original_mass": pytest.approx(12.01099967956543),
-            "transformed_mass": pytest.approx(7.97899967956543),
-            "mass_delta": pytest.approx(-4.032),
-        }
-    ]
+    assert provenance["selected_hydrogen_count"] == 2
+    assert provenance["heavy_atom_count"] == 1
+    assert provenance["original_masses_sha256"] == hmr_mass_array_sha256(prepared.masses)
+    assert provenance["transformed_masses_sha256"] == hmr_mass_array_sha256(hmr.masses)
+    np.testing.assert_allclose(hmr.hmr_original_masses, prepared.masses, rtol=0.0, atol=0.0)
+    for bloated_key in (
+        "original_masses",
+        "transformed_masses",
+        "selected_hydrogens",
+        "heavy_atoms",
+    ):
+        assert bloated_key not in provenance
 
 
 def test_hmr_promotes_large_float32_mass_arrays_to_preserve_total_mass():
@@ -162,7 +165,9 @@ def test_hmr_explicit_subset_records_explicit_selection_policy():
     provenance = hmr.metadata.protocol_metadata["hydrogen_mass_repartitioning"]
     assert provenance["policy"]["selection"] == "explicit_hydrogen_indices"
     assert provenance["policy"]["hydrogen_indices"] == [2]
-    assert [record["hydrogen_index"] for record in provenance["selected_hydrogens"]] == [2]
+    assert provenance["selected_hydrogen_count"] == 1
+    assert provenance["heavy_atom_count"] == 1
+    assert "selected_hydrogens" not in provenance
     np.testing.assert_allclose(hmr.masses, [9.995, 1.008, 3.024], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(np.sum(hmr.masses), np.sum(prepared.masses), atol=1e-6)
 
@@ -195,9 +200,14 @@ def test_hmr_artifact_round_trip_reports_provenance_without_virtual_sites(tmp_pa
     np.testing.assert_allclose(np.asarray(system.masses), hmr.masses)
     assert artifact.hmr_state["provenance_available"] is True
     assert artifact.hmr_state["policy"]["virtual_sites_supported"] is False
-    assert artifact.hmr_state["original_masses"] == pytest.approx(
-        np.asarray(_hmr_fixture().masses, dtype=float).tolist()
+    assert artifact.hmr_state["selected_hydrogen_count"] == 2
+    assert artifact.hmr_state["heavy_atom_count"] == 1
+    assert artifact.hmr_state["original_masses_sha256"] == hmr_mass_array_sha256(
+        _hmr_fixture().masses
     )
+    assert artifact.hmr_state["transformed_masses_sha256"] == hmr_mass_array_sha256(hmr.masses)
+    assert "original_masses" not in artifact.hmr_state
+    np.testing.assert_allclose(artifact.hmr_original_masses, _hmr_fixture().masses)
     assert artifact.metadata["compatibility_report"]["virtual_sites_present"] is False
 
 
@@ -241,3 +251,175 @@ def test_hmr_provenance_must_match_artifact_masses(tmp_path):
 
     with pytest.raises(MLXCompatibilityError, match="transformed masses"):
         load_prepared_mlx_artifact(tmp_path, require_production=True)
+
+
+def test_hmr_compact_provenance_detects_tampered_hashes_and_counts(tmp_path):
+    hmr = apply_hydrogen_mass_repartitioning(_hmr_fixture())
+    base_prov = hmr.metadata.protocol_metadata["hydrogen_mass_repartitioning"]
+
+    bad_transformed = replace(
+        hmr,
+        metadata=replace(
+            hmr.metadata,
+            protocol_metadata={
+                "hydrogen_mass_repartitioning": {
+                    **base_prov,
+                    "transformed_masses_sha256": "0" * 64,
+                }
+            },
+        ),
+    )
+    save_prepared_system(bad_transformed, tmp_path / "bad-transformed")
+    with pytest.raises(MLXCompatibilityError, match="transformed masses"):
+        load_prepared_mlx_artifact(tmp_path / "bad-transformed", require_production=True)
+
+    bad_original = replace(
+        hmr,
+        metadata=replace(
+            hmr.metadata,
+            protocol_metadata={
+                "hydrogen_mass_repartitioning": {
+                    **base_prov,
+                    "original_masses_sha256": "f" * 64,
+                }
+            },
+        ),
+    )
+    save_prepared_system(bad_original, tmp_path / "bad-original")
+    with pytest.raises(MLXCompatibilityError, match="original masses"):
+        load_prepared_mlx_artifact(tmp_path / "bad-original", require_production=True)
+
+    bad_count = replace(
+        hmr,
+        metadata=replace(
+            hmr.metadata,
+            protocol_metadata={
+                "hydrogen_mass_repartitioning": {
+                    **base_prov,
+                    "selected_hydrogen_count": 1,
+                }
+            },
+        ),
+    )
+    save_prepared_system(bad_count, tmp_path / "bad-count")
+    with pytest.raises(MLXCompatibilityError, match="selected_hydrogen_count"):
+        load_prepared_mlx_artifact(tmp_path / "bad-count", require_production=True)
+
+
+def test_hmr_legacy_inline_provenance_remains_valid_without_npz_array(tmp_path):
+    base = _hmr_fixture()
+    hmr = apply_hydrogen_mass_repartitioning(base)
+    legacy_provenance = {
+        "status": "represented_by_masses",
+        "policy": {
+            "kind": "hydrogen_mass_repartitioning",
+            "selection": "all_bonded_hydrogens",
+            "target_hydrogen_mass": 3.024,
+            "require_constraints": True,
+            "virtual_sites_supported": False,
+        },
+        "original_masses": [float(v) for v in base.masses.tolist()],
+        "transformed_masses": [float(v) for v in hmr.masses.tolist()],
+        "selected_hydrogens": [
+            {"hydrogen_index": 1, "heavy_atom_index": 0},
+            {"hydrogen_index": 2, "heavy_atom_index": 0},
+        ],
+        "total_mass_before": float(np.sum(base.masses, dtype=np.float64)),
+        "total_mass_after": float(np.sum(hmr.masses, dtype=np.float64)),
+    }
+    legacy = replace(
+        hmr,
+        hmr_original_masses=np.asarray([], dtype=np.float64),
+        metadata=replace(
+            hmr.metadata,
+            protocol_metadata={"hydrogen_mass_repartitioning": legacy_provenance},
+        ),
+    )
+    save_prepared_system(legacy, tmp_path)
+
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    assert artifact.hmr_state["provenance_available"] is True
+    assert artifact.hmr_state["original_masses"] == pytest.approx(base.masses.tolist())
+    np.testing.assert_allclose(artifact.hmr_original_masses, base.masses)
+
+
+def test_hmr_large_system_stays_compact_in_json_and_checkpoint(tmp_path):
+    from mlx_atomistic.core import as_mx_array
+    from mlx_atomistic.io import load_simulation_checkpoint, save_simulation_checkpoint
+    from mlx_atomistic.md import SimulationState
+
+    base = _hmr_fixture()
+    pair_count = 600
+    atom_count = pair_count * 2
+    bonds = np.asarray(
+        [[2 * pair, 2 * pair + 1] for pair in range(pair_count)],
+        dtype=np.int32,
+    )
+    positions = np.asarray(
+        [[float(index), 0.0, 0.0] for index in range(atom_count)],
+        dtype=np.float32,
+    )
+    prepared = replace(
+        base,
+        metadata=replace(
+            base.metadata,
+            compatibility_report={
+                **base.metadata.compatibility_report,
+                "hydrogen_count": pair_count,
+            },
+        ),
+        symbols=np.asarray(["C", "H"] * pair_count, dtype=str),
+        atom_names=np.asarray([f"A{index}" for index in range(atom_count)], dtype=str),
+        atom_types=np.asarray(["C", "H"] * pair_count, dtype=str),
+        residue_names=np.asarray(["LIG"] * atom_count, dtype=str),
+        residue_ids=np.arange(atom_count, dtype=np.int32),
+        chain_ids=np.asarray(["A"] * atom_count, dtype=str),
+        positions=positions,
+        velocities=np.zeros((atom_count, 3), dtype=np.float32),
+        masses=np.tile(np.asarray([12.011, 1.008], dtype=np.float32), pair_count),
+        charges=np.zeros(atom_count, dtype=np.float32),
+        sigma=np.ones(atom_count, dtype=np.float32),
+        epsilon=np.zeros(atom_count, dtype=np.float32),
+        bonds=bonds,
+        bond_k=np.full(pair_count, 300.0, dtype=np.float32),
+        bond_length=np.full(pair_count, 1.09, dtype=np.float32),
+        constraints=bonds,
+        constraint_distance=np.full(pair_count, 1.09, dtype=np.float32),
+        ligand_mask=np.ones(atom_count, dtype=bool),
+        receptor_mask=np.zeros(atom_count, dtype=bool),
+        restraint_mask=np.zeros(atom_count, dtype=bool),
+        reference_positions=positions.copy(),
+    )
+    hmr = apply_hydrogen_mass_repartitioning(prepared, target_hydrogen_mass=4.032)
+    save_prepared_system(hmr, tmp_path)
+
+    json_bytes = (tmp_path / "prepared_system.json").stat().st_size
+    assert json_bytes < 10_000
+
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    assert artifact.atom_count == atom_count
+    assert artifact.hmr_state["selected_hydrogen_count"] == pair_count
+    assert artifact.hmr_original_masses.shape == (atom_count,)
+
+    ckpt_path = tmp_path / "checkpoint.npz"
+    state = SimulationState(
+        positions=as_mx_array(positions),
+        velocities=as_mx_array(np.zeros_like(positions)),
+        masses=as_mx_array(hmr.masses),
+        forces=as_mx_array(np.zeros_like(positions)),
+        step=5,
+        time=0.02,
+    )
+    save_simulation_checkpoint(
+        ckpt_path,
+        state,
+        metadata={"hydrogen_mass_repartitioning": artifact.hmr_state},
+    )
+    with np.load(ckpt_path, allow_pickle=False) as archive:
+        metadata_array = archive["metadata_json"]
+        assert metadata_array.dtype == np.uint8
+        assert metadata_array.nbytes < 15_000
+
+    loaded = load_simulation_checkpoint(ckpt_path)
+    assert loaded.hmr_state["selected_hydrogen_count"] == pair_count
+    assert loaded.hmr_state["transformed_masses_sha256"] == hmr_mass_array_sha256(hmr.masses)

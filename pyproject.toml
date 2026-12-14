@@ -137,6 +137,7 @@ exclude = [
 [tool.pytest.ini_options]
 addopts = "-q --strict-markers"
 testpaths = ["tests"]
+tmp_path_retention_count = 1
 markers = [
   "slow: long-running test (>~1s); excluded from the fast CI lane",
   "integration: multi-component end-to-end flow",
