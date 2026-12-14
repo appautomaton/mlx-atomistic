@@ -1154,3 +1154,93 @@ def test_md_performance_batched_replicas_smoke():
     assert case["replicas"] == 2
     assert case["backend"] == "batched_mlx_dense"
     assert case["finite"] is True
+
+
+def test_nonbonded_nbfix_compacts_to_participating_types_only():
+    rng = np.random.default_rng(17)
+    n_atoms = 24
+    positions = mx.array(rng.uniform(0.5, 5.5, size=(n_atoms, 3)).astype(np.float32))
+    cell = Cell.cubic(6.0)
+    all_types = [f"T{index % 20}" for index in range(n_atoms)]
+    sigma = np.linspace(0.28, 0.36, n_atoms, dtype=np.float32)
+    epsilon = np.linspace(0.10, 0.25, n_atoms, dtype=np.float32)
+    charges = np.zeros((n_atoms,), dtype=np.float32)
+    type_pairs = [("T2", "T7"), ("T7", "T15")]
+    type_sigma = [0.42, 0.39]
+    type_epsilon = [0.55, 0.48]
+
+    compacted = NonbondedPotential(
+        sigma=sigma,
+        epsilon=epsilon,
+        charges=charges,
+        cutoff=2.5,
+        atom_types=all_types,
+        nbfix_type_pairs=type_pairs,
+        nbfix_type_sigma=type_sigma,
+        nbfix_type_epsilon=type_epsilon,
+    )
+    assert compacted._nbfix_type_count == 3
+    assert compacted._nbfix_type_sigma_table.shape == (9,)
+    assert compacted._nbfix_type_epsilon_table.shape == (9,)
+    type_ids_np = np.asarray(compacted._nbfix_atom_type_ids)
+    participating_names = {"T2", "T7", "T15"}
+    for atom_idx, name in enumerate(all_types):
+        if name in participating_names:
+            assert 0 <= int(type_ids_np[atom_idx]) < 3
+        else:
+            assert int(type_ids_np[atom_idx]) == -1
+
+    explicit_pairs = []
+    explicit_sigma = []
+    explicit_epsilon = []
+    override_map = {
+        tuple(sorted(pair)): (s_val, e_val)
+        for pair, s_val, e_val in zip(type_pairs, type_sigma, type_epsilon, strict=True)
+    }
+    for i in range(n_atoms):
+        for j in range(i + 1, n_atoms):
+            key = tuple(sorted((all_types[i], all_types[j])))
+            if key in override_map:
+                explicit_pairs.append((i, j))
+                explicit_sigma.append(override_map[key][0])
+                explicit_epsilon.append(override_map[key][1])
+    reference = NonbondedPotential(
+        sigma=sigma,
+        epsilon=epsilon,
+        charges=charges,
+        cutoff=2.5,
+        nbfix_pairs=explicit_pairs,
+        nbfix_sigma=explicit_sigma,
+        nbfix_epsilon=explicit_epsilon,
+    )
+
+    energy_c, forces_c = compacted.energy_forces(positions, cell)
+    energy_r, forces_r = reference.energy_forces(positions, cell)
+    pot_energy_c = compacted.potential_energy(positions, cell)
+    mx.eval(energy_c, forces_c, energy_r, forces_r, pot_energy_c)
+
+    np.testing.assert_allclose(np.asarray(energy_c), np.asarray(energy_r), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(pot_energy_c), np.asarray(energy_c), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(forces_c), np.asarray(forces_r), rtol=1e-5, atol=1e-5)
+
+    blocks = build_neighbor_list(
+        positions,
+        cell,
+        cutoff=2.5,
+        skin=0.0,
+        backend="mlx_cell_blocks",
+    ).interactions
+    block_energy_c, block_forces_c = compacted.energy_forces(positions, cell, pairs=blocks)
+    mx.eval(block_energy_c, block_forces_c)
+    np.testing.assert_allclose(
+        np.asarray(block_energy_c),
+        np.asarray(energy_r),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(block_forces_c),
+        np.asarray(forces_r),
+        rtol=1e-5,
+        atol=1e-5,
+    )

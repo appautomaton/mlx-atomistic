@@ -449,6 +449,8 @@ _interaction32_force_kernel_singleton = None
 _interaction32_canonical_force_kernel_singleton = None
 _interaction32_fused_half_canonical_force_kernel_singleton = None
 _interaction32_fused_half_nbfix_canonical_force_kernel_singleton = None
+_interaction32_fused_half_canonical_energy_force_kernel_singleton = None
+_interaction32_fused_half_nbfix_canonical_energy_force_kernel_singleton = None
 _interaction32_scatter_kernel_singleton = None
 _interaction32_block_geometry_kernel_singleton = None
 _interaction32_ordinary_count_kernel_singleton = None
@@ -467,6 +469,8 @@ _pme_order5_spread_kernel_singleton = None
 _pme_order5_interpolate_kernel_singleton = None
 _pme_order5_force_only_kernel_singleton = None
 _pme_order5_normalized_real_grid_force_only_kernel_singleton = None
+_pme_order5_normalized_real_grid_interpolate_kernel_singleton = None
+_pme_order5_normalized_real_grid_add_force_only_kernel_singleton = None
 _pme_order5_complex_grid_force_only_kernel_singleton = None
 _aligned_topology_lj_scales_kernel_singleton = None
 _neighbor_cell_pair_candidates_kernel_singleton = None
@@ -488,6 +492,8 @@ _shake_cluster_velocity_kernel_singleton = None
 _settle_water_position_kernel_singleton = None
 _settle_water_velocity_kernel_singleton = None
 _langevin_baoab_drift_kernel_singleton = None
+_langevin_baoab_drift_counter_rng_kernel_singleton = None
+_add_forces_and_velocity_kick_kernel_singleton = None
 _dense_constraint_apply_kernel_singleton = None
 _small_constraint_cluster_position_kernel_singleton = None
 _small_constraint_cluster_velocity_kernel_singleton = None
@@ -1200,13 +1206,16 @@ _TILE_PREPARED_PME_DIRECT_SOURCE = r"""
                     float epsilon_ij = left_sqrt_epsilon[lbase + left_slot]
                         * right_sqrt_epsilon_value;
 #ifdef MLX_ATOMISTIC_NBFIX
-                    int nbfix_index =
-                        left_type_ids[lbase + left_slot] * nbfix_type_count
-                        + right_type_id;
-                    float nbfix_sigma_value = nbfix_sigma[nbfix_index];
-                    if (nbfix_sigma_value > 0.0f) {
-                        sigma_ij = nbfix_sigma_value;
-                        epsilon_ij = nbfix_epsilon[nbfix_index];
+                    int left_type_id = left_type_ids[lbase + left_slot];
+                    if (left_type_id >= 0 && right_type_id >= 0) {
+                        int nbfix_index =
+                            left_type_id * nbfix_type_count
+                            + right_type_id;
+                        float nbfix_sigma_value = nbfix_sigma[nbfix_index];
+                        if (nbfix_sigma_value > 0.0f) {
+                            sigma_ij = nbfix_sigma_value;
+                            epsilon_ij = nbfix_epsilon[nbfix_index];
+                        }
                     }
 #endif
                     float sigma2_over_r2 = sigma_ij * sigma_ij * inv_r2;
@@ -1456,8 +1465,9 @@ _INTERACTION32_BLOCK_GEOMETRY_SOURCE = r"""
 """
 
 _INTERACTION32_ORDINARY_COMMON_SOURCE = r"""
-inline bool mlx_atomistic_interaction32_blocks_may_interact(
-    uint left_block,
+inline bool mlx_atomistic_interaction32_blocks_may_interact_preloaded(
+    float4 left_cr,
+    float3 left_ext,
     uint right_block,
     device const float* center_radius,
     device const float* half_extent,
@@ -1466,31 +1476,25 @@ inline bool mlx_atomistic_interaction32_blocks_may_interact(
     float search_radius2
 ) {
     float3 delta = float3(
-        center_radius[4 * right_block + 0]
-            - center_radius[4 * left_block + 0],
-        center_radius[4 * right_block + 1]
-            - center_radius[4 * left_block + 1],
-        center_radius[4 * right_block + 2]
-            - center_radius[4 * left_block + 2]
+        center_radius[4u * right_block + 0u] - left_cr.x,
+        center_radius[4u * right_block + 1u] - left_cr.y,
+        center_radius[4u * right_block + 2u] - left_cr.z
     );
     delta.x -= box[0] * rint(delta.x * box[3]);
     delta.y -= box[1] * rint(delta.y * box[4]);
     delta.z -= box[2] * rint(delta.z * box[5]);
     float sphere_limit = search_radius
-        + center_radius[4 * left_block + 3]
-        + center_radius[4 * right_block + 3];
+        + left_cr.w
+        + center_radius[4u * right_block + 3u];
     if (dot(delta, delta) >= sphere_limit * sphere_limit) {
         return false;
     }
     float3 separated = max(
         abs(delta)
             - float3(
-                half_extent[3 * left_block + 0]
-                    + half_extent[3 * right_block + 0],
-                half_extent[3 * left_block + 1]
-                    + half_extent[3 * right_block + 1],
-                half_extent[3 * left_block + 2]
-                    + half_extent[3 * right_block + 2]
+                left_ext.x + half_extent[3u * right_block + 0u],
+                left_ext.y + half_extent[3u * right_block + 1u],
+                left_ext.z + half_extent[3u * right_block + 2u]
             ),
         float3(0.0f)
     );
@@ -1557,37 +1561,48 @@ _INTERACTION32_ORDINARY_COUNT_SOURCE = r"""
     for (uint axis = 0u; axis < 6u; axis++) {
         local_box[axis] = box[axis];
     }
+    float4 left_cr = float4(
+        center_radius[4u * left_block + 0u],
+        center_radius[4u * left_block + 1u],
+        center_radius[4u * left_block + 2u],
+        center_radius[4u * left_block + 3u]
+    );
+    float3 left_ext = float3(
+        half_extent[3u * left_block + 0u],
+        half_extent[3u * left_block + 1u],
+        half_extent[3u * left_block + 2u]
+    );
     float search_radius = params[0];
     float search_radius2 = params[1];
     uint mode1_count = 0u;
     uint mode2_count = 0u;
     uint mode3_count = 0u;
+    uint start_right = traversal_index + 1u;
 #ifdef MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES
+    uint chunk_words = (uint)counts[1];
     uint pair_row_start = traversal_index
         * (2u * block_count - traversal_index - 1u) / 2u;
 #endif
+    uint chunk_idx = 0u;
     for (
-        uint right_index = traversal_index + 1u;
-        right_index < block_count;
-        right_index++
+        uint chunk = start_right;
+        chunk < block_count;
+        chunk += 32u, chunk_idx++
     ) {
-#ifdef MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES
-        uint pair_index = pair_row_start + right_index - traversal_index - 1u;
-#endif
-        uint right_block = (uint)block_traversal[right_index];
-        uint low_block = min(left_block, right_block);
-        uint high_block = max(left_block, right_block);
-        int block_code = (int)(low_block * block_count + high_block);
-        bool include_lane = false;
-        if (lane == 0u) {
-            uint special_word = special_pair_words[(uint)block_code >> 5u];
-            bool special = (
-                (special_word >> ((uint)block_code & 31u)) & 1u
-            ) != 0u;
+        uint cand_index = chunk + lane;
+        bool may_interact = false;
+        if (cand_index < block_count) {
+            uint cand_block = (uint)block_traversal[cand_index];
+            uint low_block = min(left_block, cand_block);
+            uint high_block = max(left_block, cand_block);
+            uint block_code = low_block * block_count + high_block;
+            uint special_word = special_pair_words[block_code >> 5u];
+            bool special = ((special_word >> (block_code & 31u)) & 1u) != 0u;
             if (!special) {
-                include_lane = mlx_atomistic_interaction32_blocks_may_interact(
-                    left_block,
-                    right_block,
+                may_interact = mlx_atomistic_interaction32_blocks_may_interact_preloaded(
+                    left_cr,
+                    left_ext,
+                    cand_block,
                     center_radius,
                     half_extent,
                     local_box,
@@ -1596,38 +1611,58 @@ _INTERACTION32_ORDINARY_COUNT_SOURCE = r"""
                 );
             }
         }
-        bool include = simd_broadcast(include_lane, 0u);
-        if (!include) {
-            continue;
-        }
-        int right_ordered = 32 * (int)right_block + (int)lane;
-        int right_atom = atom_order[right_ordered];
-        uint mode = mlx_atomistic_interaction32_half_mode(
-            right_atom,
-            positions,
-            left_atoms,
-            left_positions,
-            local_box,
-            search_radius2
-        );
-        // One 32-lane count fits in six bits, so one collective carries all modes.
-        uint packed_count = simd_sum(
-            mode == 1u ? 1u : (mode == 2u ? 64u : (mode == 3u ? 4096u : 0u))
-        );
-        mode1_count += packed_count & 63u;
-        mode2_count += (packed_count >> 6u) & 63u;
-        mode3_count += (packed_count >> 12u) & 63u;
+        uint remaining = (uint)((simd_vote::vote_t)simd_ballot(may_interact));
 #ifdef MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES
-        // Each lane owns a disjoint two-bit field, making these sums exact packs.
-        uint mode_shift = 2u * (lane & 15u);
-        uint packed_low = simd_sum(lane < 16u ? mode << mode_shift : 0u);
-        uint packed_high = simd_sum(lane >= 16u ? mode << mode_shift : 0u);
+        uint non_empty_mask = 0u;
+#endif
+        while (remaining != 0u) {
+            uint bit = ctz(remaining);
+            remaining &= remaining - 1u;
+            uint right_index = chunk + bit;
+            uint right_block = (uint)block_traversal[right_index];
+            int right_ordered = 32 * (int)right_block + (int)lane;
+            int right_atom = atom_order[right_ordered];
+            uint mode = mlx_atomistic_interaction32_half_mode(
+                right_atom,
+                positions,
+                left_atoms,
+                left_positions,
+                local_box,
+                search_radius2
+            );
+            // One 32-lane count fits in six bits, so one collective carries all modes.
+            uint packed_count = simd_sum(
+                mode == 1u ? 1u : (mode == 2u ? 64u : (mode == 3u ? 4096u : 0u))
+            );
+            mode1_count += packed_count & 63u;
+            mode2_count += (packed_count >> 6u) & 63u;
+            mode3_count += (packed_count >> 12u) & 63u;
+#ifdef MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES
+            if (packed_count != 0u) {
+                non_empty_mask |= (1u << bit);
+                uint pair_index = pair_row_start + right_index - start_right;
+                // Each lane owns a disjoint two-bit field, making these sums exact packs.
+                uint mode_shift = 2u * (lane & 15u);
+                uint packed_low = simd_sum(lane < 16u ? mode << mode_shift : 0u);
+                uint packed_high = simd_sum(lane >= 16u ? mode << mode_shift : 0u);
+                if (lane == 0u) {
+                    mode_words[2u * pair_index + 0u] = packed_low;
+                    mode_words[2u * pair_index + 1u] = packed_high;
+                }
+            }
+#endif
+        }
+#ifdef MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES
         if (lane == 0u) {
-            mode_words[2u * pair_index + 0u] = packed_low;
-            mode_words[2u * pair_index + 1u] = packed_high;
+            active_pair_words[traversal_index * chunk_words + chunk_idx] = non_empty_mask;
         }
 #endif
     }
+#ifdef MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES
+    for (uint z = chunk_idx + lane; z < chunk_words; z += 32u) {
+        active_pair_words[traversal_index * chunk_words + z] = 0u;
+    }
+#endif
     if (lane == 0u) {
         mode_counts[3u * traversal_index + 0u] = (int)mode1_count;
         mode_counts[3u * traversal_index + 1u] = (int)mode2_count;
@@ -1660,45 +1695,54 @@ _INTERACTION32_ORDINARY_CACHED_SCATTER_SOURCE = r"""
     uint seen1 = 0u;
     uint seen2 = 0u;
     uint seen3 = 0u;
+    uint start_right = traversal_index + 1u;
+    uint chunk_words = (uint)counts[1];
     uint pair_row_start = traversal_index
         * (2u * block_count - traversal_index - 1u) / 2u;
+    uint chunk_idx = 0u;
     for (
-        uint right_index = traversal_index + 1u;
-        right_index < block_count;
-        right_index++
+        uint chunk = start_right;
+        chunk < block_count;
+        chunk += 32u, chunk_idx++
     ) {
-        uint pair_index = pair_row_start + right_index - traversal_index - 1u;
-        uint right_block = (uint)block_traversal[right_index];
-        int right_ordered = 32 * (int)right_block + (int)lane;
-        uint packed_modes = mode_words[2u * pair_index + (lane >> 4u)];
-        uint mode = (packed_modes >> (2u * (lane & 15u))) & 3u;
-        uint is1 = mode == 1u ? 1u : 0u;
-        uint is2 = mode == 2u ? 1u : 0u;
-        uint is3 = mode == 3u ? 1u : 0u;
-        // Six-bit fields keep all three ranks and counts in one collective.
-        uint packed_flags = is1 | (is2 << 6u) | (is3 << 12u);
-        uint packed_rank = simd_prefix_exclusive_sum(packed_flags);
-        uint packed_count = simd_sum(packed_flags);
-        uint rank1 = packed_rank & 63u;
-        uint rank2 = (packed_rank >> 6u) & 63u;
-        uint rank3 = (packed_rank >> 12u) & 63u;
-        uint count1 = packed_count & 63u;
-        uint count2 = (packed_count >> 6u) & 63u;
-        uint count3 = (packed_count >> 12u) & 63u;
-        uint local_entry = mode == 1u
-            ? seen1 + rank1
-            : (mode == 2u ? seen2 + rank2 : seen3 + rank3);
-        if (mode != 0u) {
-            uint run = run_base + mode - 1u;
-            int tile_count = mode_tile_counts[run];
-            int tile_start = mode_tile_prefix[run] - tile_count;
-            uint tile = (uint)tile_start + local_entry / 32u;
-            uint slot = local_entry & 31u;
-            ordinary_right_atoms[32u * tile + slot] = right_ordered;
+        uint word = active_pair_words[traversal_index * chunk_words + chunk_idx];
+        while (word != 0u) {
+            uint bit = ctz(word);
+            word &= word - 1u;
+            uint right_index = chunk + bit;
+            uint pair_index = pair_row_start + right_index - start_right;
+            uint right_block = (uint)block_traversal[right_index];
+            int right_ordered = 32 * (int)right_block + (int)lane;
+            uint packed_modes = mode_words[2u * pair_index + (lane >> 4u)];
+            uint mode = (packed_modes >> (2u * (lane & 15u))) & 3u;
+            uint is1 = mode == 1u ? 1u : 0u;
+            uint is2 = mode == 2u ? 1u : 0u;
+            uint is3 = mode == 3u ? 1u : 0u;
+            // Six-bit fields keep all three ranks and counts in one collective.
+            uint packed_flags = is1 | (is2 << 6u) | (is3 << 12u);
+            uint packed_rank = simd_prefix_exclusive_sum(packed_flags);
+            uint packed_count = simd_sum(packed_flags);
+            uint rank1 = packed_rank & 63u;
+            uint rank2 = (packed_rank >> 6u) & 63u;
+            uint rank3 = (packed_rank >> 12u) & 63u;
+            uint count1 = packed_count & 63u;
+            uint count2 = (packed_count >> 6u) & 63u;
+            uint count3 = (packed_count >> 12u) & 63u;
+            uint local_entry = mode == 1u
+                ? seen1 + rank1
+                : (mode == 2u ? seen2 + rank2 : seen3 + rank3);
+            if (mode != 0u) {
+                uint run = run_base + mode - 1u;
+                int tile_count = mode_tile_counts[run];
+                int tile_start = mode_tile_prefix[run] - tile_count;
+                uint tile = (uint)tile_start + local_entry / 32u;
+                uint slot = local_entry & 31u;
+                ordinary_right_atoms[32u * tile + slot] = right_ordered;
+            }
+            seen1 += count1;
+            seen2 += count2;
+            seen3 += count3;
         }
-        seen1 += count1;
-        seen2 += count2;
-        seen3 += count3;
     }
 """
 
@@ -1724,6 +1768,17 @@ _INTERACTION32_ORDINARY_SCATTER_SOURCE = r"""
     for (uint axis = 0u; axis < 6u; axis++) {
         local_box[axis] = box[axis];
     }
+    float4 left_cr = float4(
+        center_radius[4u * left_block + 0u],
+        center_radius[4u * left_block + 1u],
+        center_radius[4u * left_block + 2u],
+        center_radius[4u * left_block + 3u]
+    );
+    float3 left_ext = float3(
+        half_extent[3u * left_block + 0u],
+        half_extent[3u * left_block + 1u],
+        half_extent[3u * left_block + 2u]
+    );
     float search_radius = params[0];
     float search_radius2 = params[1];
     uint run_base = 3u * traversal_index;
@@ -1744,24 +1799,24 @@ _INTERACTION32_ORDINARY_SCATTER_SOURCE = r"""
     uint seen2 = 0u;
     uint seen3 = 0u;
     for (
-        uint right_index = traversal_index + 1u;
-        right_index < block_count;
-        right_index++
+        uint chunk = traversal_index + 1u;
+        chunk < block_count;
+        chunk += 32u
     ) {
-        uint right_block = (uint)block_traversal[right_index];
-        uint low_block = min(left_block, right_block);
-        uint high_block = max(left_block, right_block);
-        int block_code = (int)(low_block * block_count + high_block);
-        bool include_lane = false;
-        if (lane == 0u) {
-            uint special_word = special_pair_words[(uint)block_code >> 5u];
-            bool special = (
-                (special_word >> ((uint)block_code & 31u)) & 1u
-            ) != 0u;
+        uint cand_index = chunk + lane;
+        bool may_interact = false;
+        if (cand_index < block_count) {
+            uint cand_block = (uint)block_traversal[cand_index];
+            uint low_block = min(left_block, cand_block);
+            uint high_block = max(left_block, cand_block);
+            uint block_code = low_block * block_count + high_block;
+            uint special_word = special_pair_words[block_code >> 5u];
+            bool special = ((special_word >> (block_code & 31u)) & 1u) != 0u;
             if (!special) {
-                include_lane = mlx_atomistic_interaction32_blocks_may_interact(
-                    left_block,
-                    right_block,
+                may_interact = mlx_atomistic_interaction32_blocks_may_interact_preloaded(
+                    left_cr,
+                    left_ext,
+                    cand_block,
                     center_radius,
                     half_extent,
                     local_box,
@@ -1770,47 +1825,50 @@ _INTERACTION32_ORDINARY_SCATTER_SOURCE = r"""
                 );
             }
         }
-        bool include = simd_broadcast(include_lane, 0u);
-        if (!include) {
-            continue;
+        uint remaining = (uint)((simd_vote::vote_t)simd_ballot(may_interact));
+        while (remaining != 0u) {
+            uint bit = ctz(remaining);
+            remaining &= remaining - 1u;
+            uint right_index = chunk + bit;
+            uint right_block = (uint)block_traversal[right_index];
+            int right_ordered = 32 * (int)right_block + (int)lane;
+            int right_atom = atom_order[right_ordered];
+            uint mode = mlx_atomistic_interaction32_half_mode(
+                right_atom,
+                positions,
+                left_atoms,
+                left_positions,
+                local_box,
+                search_radius2
+            );
+            uint is1 = mode == 1u ? 1u : 0u;
+            uint is2 = mode == 2u ? 1u : 0u;
+            uint is3 = mode == 3u ? 1u : 0u;
+            // Six-bit fields keep all three ranks and counts in one collective.
+            uint packed_flags = is1 | (is2 << 6u) | (is3 << 12u);
+            uint packed_rank = simd_prefix_exclusive_sum(packed_flags);
+            uint packed_count = simd_sum(packed_flags);
+            uint rank1 = packed_rank & 63u;
+            uint rank2 = (packed_rank >> 6u) & 63u;
+            uint rank3 = (packed_rank >> 12u) & 63u;
+            uint count1 = packed_count & 63u;
+            uint count2 = (packed_count >> 6u) & 63u;
+            uint count3 = (packed_count >> 12u) & 63u;
+            uint local_entry = mode == 1u
+                ? seen1 + rank1
+                : (mode == 2u ? seen2 + rank2 : seen3 + rank3);
+            if (mode != 0u) {
+                uint run = run_base + mode - 1u;
+                int tile_count = mode_tile_counts[run];
+                int tile_start = mode_tile_prefix[run] - tile_count;
+                uint tile = (uint)tile_start + local_entry / 32u;
+                uint slot = local_entry & 31u;
+                ordinary_right_atoms[32u * tile + slot] = right_ordered;
+            }
+            seen1 += count1;
+            seen2 += count2;
+            seen3 += count3;
         }
-        int right_ordered = 32 * (int)right_block + (int)lane;
-        int right_atom = atom_order[right_ordered];
-        uint mode = mlx_atomistic_interaction32_half_mode(
-            right_atom,
-            positions,
-            left_atoms,
-            left_positions,
-            local_box,
-            search_radius2
-        );
-        uint is1 = mode == 1u ? 1u : 0u;
-        uint is2 = mode == 2u ? 1u : 0u;
-        uint is3 = mode == 3u ? 1u : 0u;
-        // Six-bit fields keep all three ranks and counts in one collective.
-        uint packed_flags = is1 | (is2 << 6u) | (is3 << 12u);
-        uint packed_rank = simd_prefix_exclusive_sum(packed_flags);
-        uint packed_count = simd_sum(packed_flags);
-        uint rank1 = packed_rank & 63u;
-        uint rank2 = (packed_rank >> 6u) & 63u;
-        uint rank3 = (packed_rank >> 12u) & 63u;
-        uint count1 = packed_count & 63u;
-        uint count2 = (packed_count >> 6u) & 63u;
-        uint count3 = (packed_count >> 12u) & 63u;
-        uint local_entry = mode == 1u
-            ? seen1 + rank1
-            : (mode == 2u ? seen2 + rank2 : seen3 + rank3);
-        if (mode != 0u) {
-            uint run = run_base + mode - 1u;
-            int tile_count = mode_tile_counts[run];
-            int tile_start = mode_tile_prefix[run] - tile_count;
-            uint tile = (uint)tile_start + local_entry / 32u;
-            uint slot = local_entry & 31u;
-            ordinary_right_atoms[32u * tile + slot] = right_ordered;
-        }
-        seen1 += count1;
-        seen2 += count2;
-        seen3 += count3;
     }
 """
 
@@ -2030,6 +2088,203 @@ _INTERACTION32_SPECIAL_WORK_SOURCE = r"""
     }
 """
 
+_INTERACTION32_FORCE_HEADER = r"""
+inline float mlx_atomistic_half_simd_sum(float value) {
+    value += simd_shuffle_xor(value, (ushort)8u);
+    value += simd_shuffle_xor(value, (ushort)4u);
+    value += simd_shuffle_xor(value, (ushort)2u);
+    value += simd_shuffle_xor(value, (ushort)1u);
+    return value;
+}
+
+inline float mlx_atomistic_half_simd_min(float value) {
+    value = min(value, simd_shuffle_xor(value, (ushort)8u));
+    value = min(value, simd_shuffle_xor(value, (ushort)4u));
+    value = min(value, simd_shuffle_xor(value, (ushort)2u));
+    value = min(value, simd_shuffle_xor(value, (ushort)1u));
+    return value;
+}
+
+inline float mlx_atomistic_half_simd_max(float value) {
+    value = max(value, simd_shuffle_xor(value, (ushort)8u));
+    value = max(value, simd_shuffle_xor(value, (ushort)4u));
+    value = max(value, simd_shuffle_xor(value, (ushort)2u));
+    value = max(value, simd_shuffle_xor(value, (ushort)1u));
+    return value;
+}
+
+inline void mlx_atomistic_interaction32_atomic_add_force(
+    device atomic<float>* forces,
+    int atom,
+    float3 force
+) {
+    if (any(force != float3(0.0f))) {
+        atomic_fetch_add_explicit(
+            &forces[3 * atom + 0],
+            force.x,
+            memory_order_relaxed
+        );
+        atomic_fetch_add_explicit(
+            &forces[3 * atom + 1],
+            force.y,
+            memory_order_relaxed
+        );
+        atomic_fetch_add_explicit(
+            &forces[3 * atom + 2],
+            force.z,
+            memory_order_relaxed
+        );
+    }
+}
+
+inline float3 mlx_atomistic_interaction32_pair_force(
+    float4 left_posq,
+    float2 left_lj,
+    float4 right_posq,
+    float2 right_lj,
+    float box_lx,
+    float box_ly,
+    float box_lz,
+    float box_ix,
+    float box_iy,
+    float box_iz,
+    float cutoff2,
+    float shift_flag,
+    float switch_flag,
+    float switch_start,
+    float switch_end,
+    float inv_switch_width,
+    float coulomb,
+    float ewald_alpha,
+    float ewald_self,
+#ifdef MLX_ATOMISTIC_NBFIX
+    bool has_nbfix,
+    int left_type,
+    int right_type,
+    int nbfix_type_count,
+    device const float* nbfix_sigma,
+    device const float* nbfix_epsilon,
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+    thread float& lj_energy_acc,
+    thread float& coulomb_energy_acc,
+#endif
+    bool lj_enabled,
+    float lj_scale
+) {
+    float dx = left_posq.x - right_posq.x;
+    float dy = left_posq.y - right_posq.y;
+    float dz = left_posq.z - right_posq.z;
+    dx -= box_lx * rint(dx * box_ix);
+    dy -= box_ly * rint(dy * box_iy);
+    dz -= box_lz * rint(dz * box_iz);
+    float r2 = dx * dx + dy * dy + dz * dz;
+    if (r2 <= 0.0f || r2 >= cutoff2) {
+        return float3(0.0f);
+    }
+    float inv_distance = rsqrt(r2);
+    float inv_r2 = inv_distance * inv_distance;
+    float distance = r2 * inv_distance;
+    float scalar = 0.0f;
+    if (lj_enabled) {
+        float sigma_ij = left_lj.x + right_lj.x;
+        float epsilon_ij = left_lj.y * right_lj.y;
+#ifdef MLX_ATOMISTIC_NBFIX
+        if (has_nbfix && left_type >= 0 && right_type >= 0) {
+            int nbfix_index = left_type * nbfix_type_count + right_type;
+            float nbfix_sigma_value = nbfix_sigma[nbfix_index];
+            if (nbfix_sigma_value > 0.0f) {
+                sigma_ij = nbfix_sigma_value;
+                epsilon_ij = nbfix_epsilon[nbfix_index];
+            }
+        }
+#endif
+        float sigma2_over_r2 = sigma_ij * sigma_ij * inv_r2;
+        float inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2;
+        float inv_r12 = inv_r6 * inv_r6;
+        float unswitched_energy = 0.0f;
+        float switch_value = 1.0f;
+        float switch_derivative = 0.0f;
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+        unswitched_energy = 4.0f * epsilon_ij * (inv_r12 - inv_r6);
+        if (shift_flag > 0.5f) {
+            float sigma2_over_rc2 = sigma_ij * sigma_ij / cutoff2;
+            float inv_rc6 = sigma2_over_rc2 * sigma2_over_rc2 * sigma2_over_rc2;
+            unswitched_energy -= 4.0f * epsilon_ij * (inv_rc6 * inv_rc6 - inv_rc6);
+        }
+        if (switch_flag > 0.5f) {
+            float x = clamp(
+                (distance - switch_start) * inv_switch_width,
+                0.0f,
+                1.0f
+            );
+            float x2 = x * x;
+            float x3 = x2 * x;
+            float x4 = x3 * x;
+            float x5 = x4 * x;
+            switch_value = 1.0f - (10.0f * x3 - 15.0f * x4 + 6.0f * x5);
+            if (distance > switch_start && distance < switch_end) {
+                switch_derivative = -(
+                    30.0f * x2 - 60.0f * x3 + 30.0f * x4
+                ) * inv_switch_width;
+            }
+        }
+        lj_energy_acc += unswitched_energy * switch_value * lj_scale;
+#else
+        if (switch_flag > 0.5f) {
+            unswitched_energy = 4.0f * epsilon_ij * (inv_r12 - inv_r6);
+            if (shift_flag > 0.5f) {
+                float sigma2_over_rc2 = sigma_ij * sigma_ij / cutoff2;
+                float inv_rc6 = sigma2_over_rc2
+                    * sigma2_over_rc2 * sigma2_over_rc2;
+                unswitched_energy -= 4.0f * epsilon_ij
+                    * (inv_rc6 * inv_rc6 - inv_rc6);
+            }
+            float x = clamp(
+                (distance - switch_start) * inv_switch_width,
+                0.0f,
+                1.0f
+            );
+            float x2 = x * x;
+            float x3 = x2 * x;
+            float x4 = x3 * x;
+            float x5 = x4 * x;
+            switch_value = 1.0f - (10.0f * x3 - 15.0f * x4 + 6.0f * x5);
+            if (distance > switch_start && distance < switch_end) {
+                switch_derivative = -(
+                    30.0f * x2 - 60.0f * x3 + 30.0f * x4
+                ) * inv_switch_width;
+            }
+        }
+#endif
+        scalar += (
+            24.0f * epsilon_ij * (2.0f * inv_r12 - inv_r6)
+                * inv_r2 * switch_value
+            - unswitched_energy * switch_derivative * inv_distance
+        ) * lj_scale;
+    }
+
+    float qij = left_posq.w * right_posq.w;
+    float alpha_distance = ewald_alpha * distance;
+#ifdef MLX_ATOMISTIC_INTERACTION32_SHARED_EWALD_EXP
+    float2 ewald_terms = mlx_atomistic_ewald_erfc_exp(alpha_distance);
+    float erfc_term = ewald_terms.x;
+    float gaussian_term = ewald_terms.y;
+#else
+    float erfc_term = mlx_atomistic_erfc_nonnegative(alpha_distance);
+    float gaussian_term = exp(-ewald_alpha * ewald_alpha * r2);
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+    coulomb_energy_acc += coulomb * qij * erfc_term * inv_distance;
+#endif
+    scalar += coulomb * qij * (
+        erfc_term * inv_r2 * inv_distance
+        + ewald_self * gaussian_term * inv_r2
+    );
+    return float3(scalar * dx, scalar * dy, scalar * dz);
+}
+"""
+
 _INTERACTION32_FORCE_SOURCE = r"""
     uint tg_thread = thread_position_in_threadgroup.x;
     uint lane = tg_thread & 31u;
@@ -2064,9 +2319,9 @@ _INTERACTION32_FORCE_SOURCE = r"""
         ? (uint)special_left_slices[group]
         : (uint)ordinary_left_slices[ordinary_start];
 #endif
-    uint interaction_count = special
-        ? 1u
-        : (uint)ordinary_group_counts[group];
+    uint interaction_count = work_active
+        ? (special ? 1u : (uint)ordinary_group_counts[group])
+        : 0u;
     int left_block = special
         ? special_left_blocks[group]
         : ordinary_left_blocks[ordinary_start];
@@ -2096,6 +2351,8 @@ _INTERACTION32_FORCE_SOURCE = r"""
     threadgroup int active_right_atom_buffer[32 * GROUPS_PER_TG];
     threadgroup float active_right_posq_buffer[128 * GROUPS_PER_TG];
     threadgroup float active_right_lj_buffer[64 * GROUPS_PER_TG];
+    threadgroup uint active_right_mask_buffer[32 * GROUPS_PER_TG];
+    threadgroup ushort active_right_one_four_buffer[32 * GROUPS_PER_TG];
 #ifdef MLX_ATOMISTIC_NBFIX
     threadgroup int active_right_type_buffer[32 * GROUPS_PER_TG];
 #endif
@@ -2160,34 +2417,43 @@ _INTERACTION32_FORCE_SOURCE = r"""
     int nbfix_type_count = (int)params[11];
 #endif
     float3 owned_left_force = float3(0.0f);
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+    float owned_lj_energy = 0.0f;
+    float owned_coulomb_energy = 0.0f;
+#endif
 #ifdef MLX_ATOMISTIC_INTERACTION32_ACTIVE_COMPACTION
-    if (!special) {
-        // The Verlet schedule intentionally retains a wide shell.  Cull right
-        // atoms against the current left-slice AABB, compact the survivors
-        // inside this SIMD group, and transpose the pair loop so the number of
-        // column reductions follows useful right work instead of padded width.
-        uint safe_left_lane = min(lane, left_slice_size - 1u);
+    uint half_lane = lane & 15u;
+    bool is_upper_half = lane >= 16u;
+    if (left_slice_size == 16u) {
+        // Dual-16-lane pairing: mirror the 16 active left atoms into both
+        // half-SIMDs so lanes 0..15 and lanes 16..31 process two active right
+        // atoms simultaneously for both ordinary mode 1/2 and special work.
         bool owned_left_valid = work_active
-            && lane < left_slice_size
-            && left_valid_buffer[left_base + safe_left_lane] != 0u;
-        int owned_left_atom = left_atom_buffer[left_base + safe_left_lane];
+            && left_valid_buffer[left_base + half_lane] != 0u;
+        int owned_left_atom = left_atom_buffer[left_base + half_lane];
         float4 owned_left_posq = float4(
-            left_posq_buffer[posq_base + 4u * safe_left_lane + 0u],
-            left_posq_buffer[posq_base + 4u * safe_left_lane + 1u],
-            left_posq_buffer[posq_base + 4u * safe_left_lane + 2u],
-            left_posq_buffer[posq_base + 4u * safe_left_lane + 3u]
+            left_posq_buffer[posq_base + 4u * half_lane + 0u],
+            left_posq_buffer[posq_base + 4u * half_lane + 1u],
+            left_posq_buffer[posq_base + 4u * half_lane + 2u],
+            left_posq_buffer[posq_base + 4u * half_lane + 3u]
         );
         float2 owned_left_lj = float2(
-            left_lj_buffer[lj_base + 2u * safe_left_lane + 0u],
-            left_lj_buffer[lj_base + 2u * safe_left_lane + 1u]
+            left_lj_buffer[lj_base + 2u * half_lane + 0u],
+            left_lj_buffer[lj_base + 2u * half_lane + 1u]
         );
 #ifdef MLX_ATOMISTIC_NBFIX
-        int owned_left_type = left_type_buffer[left_base + safe_left_lane];
+        int owned_left_type = left_type_buffer[left_base + half_lane];
+        bool group_has_nbfix = simd_any(owned_left_valid && owned_left_type >= 0);
 #endif
+        uint valid_mask = (uint)((simd_vote::vote_t)simd_ballot(owned_left_valid));
+        bool left_has_valid = (valid_mask & 0xFFFFu) != 0u;
+        ushort ref_lane = left_has_valid
+            ? (ushort)ctz(valid_mask & 0xFFFFu)
+            : (ushort)0u;
         float3 left_reference = float3(
-            simd_broadcast(left_posq_buffer[posq_base + 0u], 0u),
-            simd_broadcast(left_posq_buffer[posq_base + 1u], 0u),
-            simd_broadcast(left_posq_buffer[posq_base + 2u], 0u)
+            simd_shuffle(owned_left_posq.x, ref_lane),
+            simd_shuffle(owned_left_posq.y, ref_lane),
+            simd_shuffle(owned_left_posq.z, ref_lane)
         );
         float3 left_delta = owned_left_posq.xyz - left_reference;
         left_delta.x -= box_lx * rint(left_delta.x * box_ix);
@@ -2204,65 +2470,516 @@ _INTERACTION32_FORCE_SOURCE = r"""
             simd_max(owned_left_valid ? left_unwrapped.y : -1.0e20f),
             simd_max(owned_left_valid ? left_unwrapped.z : -1.0e20f)
         );
+        float3 left_center = 0.5f * (left_minimum + left_maximum);
+        float3 left_extent = 0.5f * (left_maximum - left_minimum);
+
+        if (!special) {
+            for (uint interaction = 0u; interaction < interaction_count; interaction++) {
+                uint tile = (uint)ordinary_start + interaction;
+                int owned_right_ordered = ordinary_right_atoms[32 * tile + lane];
+                bool owned_right_valid = work_active
+                    && left_has_valid
+                    && owned_right_ordered >= 0
+                    && owned_right_ordered < counts[2]
+                    && atom_order[owned_right_ordered] >= 0;
+                uint right_active = 0u;
+                int owned_right_atom = 0;
+                float3 owned_right_xyz = float3(0.0f);
+                if (owned_right_valid) {
+                    owned_right_atom = atom_order[owned_right_ordered];
+                    owned_right_xyz = float3(
+                        positions[3 * owned_right_atom + 0],
+                        positions[3 * owned_right_atom + 1],
+                        positions[3 * owned_right_atom + 2]
+                    );
+                    float3 right_delta = owned_right_xyz - left_center;
+                    right_delta.x -= box_lx * rint(right_delta.x * box_ix);
+                    right_delta.y -= box_ly * rint(right_delta.y * box_iy);
+                    right_delta.z -= box_lz * rint(right_delta.z * box_iz);
+                    float3 aabb_gap = max(
+                        abs(right_delta) - left_extent,
+                        float3(0.0f)
+                    );
+                    if (dot(aabb_gap, aabb_gap) < cutoff2) {
+                        right_active = 1u;
+                    }
+                }
+                uint active_rank = simd_prefix_exclusive_sum(right_active);
+                uint active_count = simd_sum(right_active);
+                if (active_count == 0u) {
+                    continue;
+                }
+                if (right_active != 0u) {
+                    active_right_atom_buffer[left_base + active_rank] =
+                        owned_right_atom;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 0u] =
+                        owned_right_xyz.x;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 1u] =
+                        owned_right_xyz.y;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 2u] =
+                        owned_right_xyz.z;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 3u] =
+                        charges[owned_right_atom];
+                    active_right_lj_buffer[lj_base + 2u * active_rank + 0u] =
+                        half_sigma[owned_right_atom];
+                    active_right_lj_buffer[lj_base + 2u * active_rank + 1u] =
+                        sqrt_epsilon[owned_right_atom];
+#ifdef MLX_ATOMISTIC_NBFIX
+                    if (group_has_nbfix) {
+                        active_right_type_buffer[left_base + active_rank] =
+                            atom_type_ids[owned_right_atom];
+                    }
+#endif
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint k = 0u; k < active_count; k += 2u) {
+                    uint right_slot = k + (is_upper_half ? 1u : 0u);
+                    bool slot_valid = right_slot < active_count;
+                    uint safe_slot = slot_valid ? right_slot : k;
+                    int right_atom = active_right_atom_buffer[left_base + safe_slot];
+                    float4 right_posq = float4(
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 0u],
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 1u],
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 2u],
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 3u]
+                    );
+                    float2 right_lj = float2(
+                        active_right_lj_buffer[lj_base + 2u * safe_slot + 0u],
+                        active_right_lj_buffer[lj_base + 2u * safe_slot + 1u]
+                    );
+#ifdef MLX_ATOMISTIC_NBFIX
+                    int right_type = group_has_nbfix
+                        ? active_right_type_buffer[left_base + safe_slot]
+                        : -1;
+#endif
+                    float3 pair_force = float3(0.0f);
+                    if (owned_left_valid && slot_valid) {
+                        pair_force = mlx_atomistic_interaction32_pair_force(
+                            owned_left_posq,
+                            owned_left_lj,
+                            right_posq,
+                            right_lj,
+                            box_lx,
+                            box_ly,
+                            box_lz,
+                            box_ix,
+                            box_iy,
+                            box_iz,
+                            cutoff2,
+                            shift_flag,
+                            switch_flag,
+                            switch_start,
+                            switch_end,
+                            inv_switch_width,
+                            coulomb,
+                            ewald_alpha,
+                            ewald_self,
+#ifdef MLX_ATOMISTIC_NBFIX
+                            group_has_nbfix,
+                            owned_left_type,
+                            right_type,
+                            nbfix_type_count,
+                            nbfix_sigma,
+                            nbfix_epsilon,
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                            owned_lj_energy,
+                            owned_coulomb_energy,
+#endif
+                            true,
+                            1.0f
+                        );
+                    }
+                    owned_left_force += pair_force;
+                    float3 right_force = -float3(
+                        mlx_atomistic_half_simd_sum(pair_force.x),
+                        mlx_atomistic_half_simd_sum(pair_force.y),
+                        mlx_atomistic_half_simd_sum(pair_force.z)
+                    );
+                    if (lane == 0u || (lane == 16u && slot_valid)) {
+                        mlx_atomistic_interaction32_atomic_add_force(
+                            ordered_forces,
+                            right_atom,
+                            right_force
+                        );
+                    }
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            uint tile = group;
+            bool diagonal = special_diagonal[tile] != 0;
+            int left_slice_ordered_base = 32 * left_block + 16 * (int)left_slice;
+            bool group_has_charge = simd_any(
+                owned_left_valid && owned_left_posq.w != 0.0f
+            );
+            int owned_right_ordered = special_right_atoms[32 * tile + lane];
+            bool owned_right_valid = work_active
+                && left_has_valid
+                && owned_right_ordered >= 0
+                && owned_right_ordered < counts[2]
+                && atom_order[owned_right_ordered] >= 0;
+            uint member_mask_16 = 0xFFFFu;
+            if (diagonal && owned_right_valid) {
+                int rel_right = owned_right_ordered - left_slice_ordered_base;
+                if (rel_right <= 0) {
+                    owned_right_valid = false;
+                    member_mask_16 = 0u;
+                } else if (rel_right < 16) {
+                    member_mask_16 = (1u << (uint)rel_right) - 1u;
+                }
+            }
+            uint lj_shift = 16u * left_slice;
+            uint lj_word_16 = 0u;
+            uint one_four_word_16 = 0u;
+            if (owned_right_valid) {
+                lj_word_16 = (
+                    (special_work_lj_enabled[32 * tile + lane] >> lj_shift)
+                    & 0xFFFFu
+                ) & member_mask_16;
+                one_four_word_16 = (
+                    (special_work_lj_one_four[32 * tile + lane] >> lj_shift)
+                    & 0xFFFFu
+                ) & lj_word_16;
+            }
+            bool can_interact = owned_right_valid
+                && (group_has_charge || lj_word_16 != 0u);
+            uint right_active = 0u;
+            int owned_right_atom = 0;
+            float3 owned_right_xyz = float3(0.0f);
+            if (can_interact) {
+                owned_right_atom = atom_order[owned_right_ordered];
+                owned_right_xyz = float3(
+                    positions[3 * owned_right_atom + 0],
+                    positions[3 * owned_right_atom + 1],
+                    positions[3 * owned_right_atom + 2]
+                );
+                float3 right_delta = owned_right_xyz - left_center;
+                right_delta.x -= box_lx * rint(right_delta.x * box_ix);
+                right_delta.y -= box_ly * rint(right_delta.y * box_iy);
+                right_delta.z -= box_lz * rint(right_delta.z * box_iz);
+                float3 aabb_gap = max(
+                    abs(right_delta) - left_extent,
+                    float3(0.0f)
+                );
+                if (dot(aabb_gap, aabb_gap) < cutoff2) {
+                    right_active = 1u;
+                }
+            }
+            uint active_rank = simd_prefix_exclusive_sum(right_active);
+            uint active_count = simd_sum(right_active);
+            if (active_count > 0u) {
+                if (right_active != 0u) {
+                    active_right_atom_buffer[left_base + active_rank] =
+                        owned_right_atom;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 0u] =
+                        owned_right_xyz.x;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 1u] =
+                        owned_right_xyz.y;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 2u] =
+                        owned_right_xyz.z;
+                    active_right_posq_buffer[posq_base + 4u * active_rank + 3u] =
+                        charges[owned_right_atom];
+                    active_right_lj_buffer[lj_base + 2u * active_rank + 0u] =
+                        half_sigma[owned_right_atom];
+                    active_right_lj_buffer[lj_base + 2u * active_rank + 1u] =
+                        sqrt_epsilon[owned_right_atom];
+                    active_right_mask_buffer[left_base + active_rank] =
+                        member_mask_16 | (lj_word_16 << 16u);
+                    active_right_one_four_buffer[left_base + active_rank] =
+                        (ushort)one_four_word_16;
+#ifdef MLX_ATOMISTIC_NBFIX
+                    if (group_has_nbfix) {
+                        active_right_type_buffer[left_base + active_rank] =
+                            atom_type_ids[owned_right_atom];
+                    }
+#endif
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint lane_bit = 1u << half_lane;
+                for (uint k = 0u; k < active_count; k += 2u) {
+                    uint right_slot = k + (is_upper_half ? 1u : 0u);
+                    bool slot_valid = right_slot < active_count;
+                    uint safe_slot = slot_valid ? right_slot : k;
+                    int right_atom = active_right_atom_buffer[left_base + safe_slot];
+                    float4 right_posq = float4(
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 0u],
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 1u],
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 2u],
+                        active_right_posq_buffer[posq_base + 4u * safe_slot + 3u]
+                    );
+                    float2 right_lj = float2(
+                        active_right_lj_buffer[lj_base + 2u * safe_slot + 0u],
+                        active_right_lj_buffer[lj_base + 2u * safe_slot + 1u]
+                    );
+                    uint packed_masks = active_right_mask_buffer[left_base + safe_slot];
+                    uint one_four_bits = (uint)active_right_one_four_buffer[
+                        left_base + safe_slot
+                    ];
+#ifdef MLX_ATOMISTIC_NBFIX
+                    int right_type = group_has_nbfix
+                        ? active_right_type_buffer[left_base + safe_slot]
+                        : -1;
+#endif
+                    bool pair_member = owned_left_valid
+                        && slot_valid
+                        && ((packed_masks & lane_bit) != 0u);
+                    float3 pair_force = float3(0.0f);
+                    if (pair_member) {
+                        bool lj_enabled = ((packed_masks >> 16u) & lane_bit) != 0u;
+                        bool one_four = (one_four_bits & lane_bit) != 0u;
+                        pair_force = mlx_atomistic_interaction32_pair_force(
+                            owned_left_posq,
+                            owned_left_lj,
+                            right_posq,
+                            right_lj,
+                            box_lx,
+                            box_ly,
+                            box_lz,
+                            box_ix,
+                            box_iy,
+                            box_iz,
+                            cutoff2,
+                            shift_flag,
+                            switch_flag,
+                            switch_start,
+                            switch_end,
+                            inv_switch_width,
+                            coulomb,
+                            ewald_alpha,
+                            ewald_self,
+#ifdef MLX_ATOMISTIC_NBFIX
+                            group_has_nbfix,
+                            owned_left_type,
+                            right_type,
+                            nbfix_type_count,
+                            nbfix_sigma,
+                            nbfix_epsilon,
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                            owned_lj_energy,
+                            owned_coulomb_energy,
+#endif
+                            lj_enabled,
+                            one_four ? one_four_scale : 1.0f
+                        );
+                    }
+                    owned_left_force += pair_force;
+                    float3 right_force = -float3(
+                        mlx_atomistic_half_simd_sum(pair_force.x),
+                        mlx_atomistic_half_simd_sum(pair_force.y),
+                        mlx_atomistic_half_simd_sum(pair_force.z)
+                    );
+                    if (lane == 0u || (lane == 16u && slot_valid)) {
+                        mlx_atomistic_interaction32_atomic_add_force(
+                            ordered_forces,
+                            right_atom,
+                            right_force
+                        );
+                    }
+                }
+            }
+        }
+
+        owned_left_force.x += simd_shuffle_down(owned_left_force.x, (ushort)16u);
+        owned_left_force.y += simd_shuffle_down(owned_left_force.y, (ushort)16u);
+        owned_left_force.z += simd_shuffle_down(owned_left_force.z, (ushort)16u);
+        if (!is_upper_half && owned_left_valid) {
+            mlx_atomistic_interaction32_atomic_add_force(
+                ordered_forces,
+                owned_left_atom,
+                owned_left_force
+            );
+        }
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+        float reduced_lj_energy = simd_sum(owned_lj_energy);
+        float reduced_coulomb_energy = simd_sum(owned_coulomb_energy);
+        if (lane == 0u) {
+            if (reduced_lj_energy != 0.0f) {
+                atomic_fetch_add_explicit(
+                    &energy_out[0],
+                    reduced_lj_energy,
+                    memory_order_relaxed
+                );
+            }
+            if (reduced_coulomb_energy != 0.0f) {
+                atomic_fetch_add_explicit(
+                    &energy_out[1],
+                    reduced_coulomb_energy,
+                    memory_order_relaxed
+                );
+            }
+        }
+#endif
+        return;
+    }
+
+    if (!special) {
+        // Mode 3 (left_slice_size == 32): split into two 16-atom periodic AABBs,
+        // classify right atoms into both, h0_only, h1_only, or dead, run both
+        // across 32 lanes, run paired h0/h1 in lockstep, and drain any remainder
+        // two-at-a-time by mirroring the surviving half.
+        bool owned_left_valid = work_active
+            && left_valid_buffer[left_base + lane] != 0u;
+        int owned_left_atom = left_atom_buffer[left_base + lane];
+        float4 owned_left_posq = float4(
+            left_posq_buffer[posq_base + 4u * lane + 0u],
+            left_posq_buffer[posq_base + 4u * lane + 1u],
+            left_posq_buffer[posq_base + 4u * lane + 2u],
+            left_posq_buffer[posq_base + 4u * lane + 3u]
+        );
+        float2 owned_left_lj = float2(
+            left_lj_buffer[lj_base + 2u * lane + 0u],
+            left_lj_buffer[lj_base + 2u * lane + 1u]
+        );
+#ifdef MLX_ATOMISTIC_NBFIX
+        int owned_left_type = left_type_buffer[left_base + lane];
+        bool group_has_nbfix = simd_any(owned_left_valid && owned_left_type >= 0);
+#endif
+        uint valid_mask = (uint)((simd_vote::vote_t)simd_ballot(owned_left_valid));
+        uint h0_mask = valid_mask & 0xFFFFu;
+        uint h1_mask = valid_mask >> 16u;
+        bool h0_has_valid = h0_mask != 0u;
+        bool h1_has_valid = h1_mask != 0u;
+        ushort ref0_lane = h0_has_valid ? (ushort)ctz(h0_mask) : (ushort)0u;
+        ushort ref1_lane = h1_has_valid
+            ? (ushort)(16u + ctz(h1_mask))
+            : (ushort)16u;
+        float3 ref0 = float3(
+            simd_shuffle(owned_left_posq.x, ref0_lane),
+            simd_shuffle(owned_left_posq.y, ref0_lane),
+            simd_shuffle(owned_left_posq.z, ref0_lane)
+        );
+        float3 ref1 = float3(
+            simd_shuffle(owned_left_posq.x, ref1_lane),
+            simd_shuffle(owned_left_posq.y, ref1_lane),
+            simd_shuffle(owned_left_posq.z, ref1_lane)
+        );
+        float3 half_ref = is_upper_half ? ref1 : ref0;
+        float3 left_delta = owned_left_posq.xyz - half_ref;
+        left_delta.x -= box_lx * rint(left_delta.x * box_ix);
+        left_delta.y -= box_ly * rint(left_delta.y * box_iy);
+        left_delta.z -= box_lz * rint(left_delta.z * box_iz);
+        float3 left_unwrapped = half_ref + left_delta;
+        float3 half_min = float3(
+            mlx_atomistic_half_simd_min(owned_left_valid ? left_unwrapped.x : 1.0e20f),
+            mlx_atomistic_half_simd_min(owned_left_valid ? left_unwrapped.y : 1.0e20f),
+            mlx_atomistic_half_simd_min(owned_left_valid ? left_unwrapped.z : 1.0e20f)
+        );
+        float3 half_max = float3(
+            mlx_atomistic_half_simd_max(owned_left_valid ? left_unwrapped.x : -1.0e20f),
+            mlx_atomistic_half_simd_max(owned_left_valid ? left_unwrapped.y : -1.0e20f),
+            mlx_atomistic_half_simd_max(owned_left_valid ? left_unwrapped.z : -1.0e20f)
+        );
+        float3 min0 = float3(
+            simd_shuffle(half_min.x, (ushort)0u),
+            simd_shuffle(half_min.y, (ushort)0u),
+            simd_shuffle(half_min.z, (ushort)0u)
+        );
+        float3 max0 = float3(
+            simd_shuffle(half_max.x, (ushort)0u),
+            simd_shuffle(half_max.y, (ushort)0u),
+            simd_shuffle(half_max.z, (ushort)0u)
+        );
+        float3 min1 = float3(
+            simd_shuffle(half_min.x, (ushort)16u),
+            simd_shuffle(half_min.y, (ushort)16u),
+            simd_shuffle(half_min.z, (ushort)16u)
+        );
+        float3 max1 = float3(
+            simd_shuffle(half_max.x, (ushort)16u),
+            simd_shuffle(half_max.y, (ushort)16u),
+            simd_shuffle(half_max.z, (ushort)16u)
+        );
+        float3 center0 = 0.5f * (min0 + max0);
+        float3 extent0 = 0.5f * (max0 - min0);
+        float3 center1 = 0.5f * (min1 + max1);
+        float3 extent1 = 0.5f * (max1 - min1);
 
         for (uint interaction = 0u; interaction < interaction_count; interaction++) {
             uint tile = (uint)ordinary_start + interaction;
             int owned_right_ordered = ordinary_right_atoms[32 * tile + lane];
             bool owned_right_valid = work_active
+                && (h0_has_valid || h1_has_valid)
                 && owned_right_ordered >= 0
                 && owned_right_ordered < counts[2]
                 && atom_order[owned_right_ordered] >= 0;
-            int owned_right_atom = owned_right_valid
-                ? atom_order[owned_right_ordered]
-                : 0;
-            float4 owned_right_posq = float4(
-                positions[3 * owned_right_atom + 0],
-                positions[3 * owned_right_atom + 1],
-                positions[3 * owned_right_atom + 2],
-                charges[owned_right_atom]
-            );
-            float2 owned_right_lj = float2(
-                half_sigma[owned_right_atom],
-                sqrt_epsilon[owned_right_atom]
-            );
+            bool a0 = false;
+            bool a1 = false;
+            int owned_right_atom = 0;
+            float3 owned_right_xyz = float3(0.0f);
+            if (owned_right_valid) {
+                owned_right_atom = atom_order[owned_right_ordered];
+                owned_right_xyz = float3(
+                    positions[3 * owned_right_atom + 0],
+                    positions[3 * owned_right_atom + 1],
+                    positions[3 * owned_right_atom + 2]
+                );
+                if (h0_has_valid) {
+                    float3 d0 = owned_right_xyz - center0;
+                    d0.x -= box_lx * rint(d0.x * box_ix);
+                    d0.y -= box_ly * rint(d0.y * box_iy);
+                    d0.z -= box_lz * rint(d0.z * box_iz);
+                    float3 gap0 = max(abs(d0) - extent0, float3(0.0f));
+                    a0 = dot(gap0, gap0) < cutoff2;
+                }
+                if (h1_has_valid) {
+                    float3 d1 = owned_right_xyz - center1;
+                    d1.x -= box_lx * rint(d1.x * box_ix);
+                    d1.y -= box_ly * rint(d1.y * box_iy);
+                    d1.z -= box_lz * rint(d1.z * box_iz);
+                    float3 gap1 = max(abs(d1) - extent1, float3(0.0f));
+                    a1 = dot(gap1, gap1) < cutoff2;
+                }
+            }
+            uint is_both = (a0 && a1) ? 1u : 0u;
+            uint is_h0 = (a0 && !a1) ? 1u : 0u;
+            uint is_h1 = (!a0 && a1) ? 1u : 0u;
+            uint packed_flags = is_both | (is_h0 << 6u) | (is_h1 << 12u);
+            uint packed_rank = simd_prefix_exclusive_sum(packed_flags);
+            uint packed_count = simd_sum(packed_flags);
+            uint rank_both = packed_rank & 63u;
+            uint rank_h0 = (packed_rank >> 6u) & 63u;
+            uint rank_h1 = (packed_rank >> 12u) & 63u;
+            uint count_both = packed_count & 63u;
+            uint count_h0 = (packed_count >> 6u) & 63u;
+            uint count_h1 = (packed_count >> 12u) & 63u;
+            if (count_both + count_h0 + count_h1 == 0u) {
+                continue;
+            }
+            if (a0 || a1) {
+                uint dest = is_both != 0u
+                    ? rank_both
+                    : (
+                        is_h0 != 0u
+                            ? (count_both + rank_h0)
+                            : (count_both + count_h0 + rank_h1)
+                    );
+                active_right_atom_buffer[left_base + dest] = owned_right_atom;
+                active_right_posq_buffer[posq_base + 4u * dest + 0u] =
+                    owned_right_xyz.x;
+                active_right_posq_buffer[posq_base + 4u * dest + 1u] =
+                    owned_right_xyz.y;
+                active_right_posq_buffer[posq_base + 4u * dest + 2u] =
+                    owned_right_xyz.z;
+                active_right_posq_buffer[posq_base + 4u * dest + 3u] =
+                    charges[owned_right_atom];
+                active_right_lj_buffer[lj_base + 2u * dest + 0u] =
+                    half_sigma[owned_right_atom];
+                active_right_lj_buffer[lj_base + 2u * dest + 1u] =
+                    sqrt_epsilon[owned_right_atom];
 #ifdef MLX_ATOMISTIC_NBFIX
-            int owned_right_type = atom_type_ids[owned_right_atom];
-#endif
-            float3 right_delta = owned_right_posq.xyz - left_reference;
-            right_delta.x -= box_lx * rint(right_delta.x * box_ix);
-            right_delta.y -= box_ly * rint(right_delta.y * box_iy);
-            right_delta.z -= box_lz * rint(right_delta.z * box_iz);
-            float3 right_unwrapped = left_reference + right_delta;
-            float3 aabb_gap = max(
-                max(left_minimum - right_unwrapped, right_unwrapped - left_maximum),
-                float3(0.0f)
-            );
-            uint right_active = (
-                owned_right_valid && dot(aabb_gap, aabb_gap) < cutoff2
-            ) ? 1u : 0u;
-            uint active_rank = simd_prefix_exclusive_sum(right_active);
-            uint active_count = simd_sum(right_active);
-            if (right_active != 0u) {
-                active_right_atom_buffer[left_base + active_rank] = owned_right_atom;
-                active_right_posq_buffer[posq_base + 4u * active_rank + 0u] =
-                    owned_right_posq.x;
-                active_right_posq_buffer[posq_base + 4u * active_rank + 1u] =
-                    owned_right_posq.y;
-                active_right_posq_buffer[posq_base + 4u * active_rank + 2u] =
-                    owned_right_posq.z;
-                active_right_posq_buffer[posq_base + 4u * active_rank + 3u] =
-                    owned_right_posq.w;
-                active_right_lj_buffer[lj_base + 2u * active_rank + 0u] =
-                    owned_right_lj.x;
-                active_right_lj_buffer[lj_base + 2u * active_rank + 1u] =
-                    owned_right_lj.y;
-#ifdef MLX_ATOMISTIC_NBFIX
-                active_right_type_buffer[left_base + active_rank] = owned_right_type;
+                if (group_has_nbfix) {
+                    active_right_type_buffer[left_base + dest] =
+                        atom_type_ids[owned_right_atom];
+                }
 #endif
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
-            for (uint right_slot = 0u; right_slot < active_count; right_slot++) {
+            for (uint right_slot = 0u; right_slot < count_both; right_slot++) {
                 int right_atom = active_right_atom_buffer[left_base + right_slot];
                 float4 right_posq = float4(
                     active_right_posq_buffer[posq_base + 4u * right_slot + 0u],
@@ -2275,82 +2992,47 @@ _INTERACTION32_FORCE_SOURCE = r"""
                     active_right_lj_buffer[lj_base + 2u * right_slot + 1u]
                 );
 #ifdef MLX_ATOMISTIC_NBFIX
-                int right_type = active_right_type_buffer[left_base + right_slot];
+                int right_type = group_has_nbfix
+                    ? active_right_type_buffer[left_base + right_slot]
+                    : -1;
 #endif
                 float3 pair_force = float3(0.0f);
                 if (owned_left_valid) {
-                    float dx = owned_left_posq.x - right_posq.x;
-                    float dy = owned_left_posq.y - right_posq.y;
-                    float dz = owned_left_posq.z - right_posq.z;
-                    dx -= box_lx * rint(dx * box_ix);
-                    dy -= box_ly * rint(dy * box_iy);
-                    dz -= box_lz * rint(dz * box_iz);
-                    float r2 = dx * dx + dy * dy + dz * dz;
-                    if (r2 > 0.0f && r2 < cutoff2) {
-                        float inv_distance = rsqrt(r2);
-                        float inv_r2 = inv_distance * inv_distance;
-                        float distance = r2 * inv_distance;
-                        float sigma_ij = owned_left_lj.x + right_lj.x;
-                        float epsilon_ij = owned_left_lj.y * right_lj.y;
+                    pair_force = mlx_atomistic_interaction32_pair_force(
+                        owned_left_posq,
+                        owned_left_lj,
+                        right_posq,
+                        right_lj,
+                        box_lx,
+                        box_ly,
+                        box_lz,
+                        box_ix,
+                        box_iy,
+                        box_iz,
+                        cutoff2,
+                        shift_flag,
+                        switch_flag,
+                        switch_start,
+                        switch_end,
+                        inv_switch_width,
+                        coulomb,
+                        ewald_alpha,
+                        ewald_self,
 #ifdef MLX_ATOMISTIC_NBFIX
-                        int nbfix_index = owned_left_type * nbfix_type_count + right_type;
-                        float nbfix_sigma_value = nbfix_sigma[nbfix_index];
-                        if (nbfix_sigma_value > 0.0f) {
-                            sigma_ij = nbfix_sigma_value;
-                            epsilon_ij = nbfix_epsilon[nbfix_index];
-                        }
+                        group_has_nbfix,
+                        owned_left_type,
+                        right_type,
+                        nbfix_type_count,
+                        nbfix_sigma,
+                        nbfix_epsilon,
 #endif
-                        float sigma2_over_r2 = sigma_ij * sigma_ij * inv_r2;
-                        float inv_r6 = sigma2_over_r2
-                            * sigma2_over_r2 * sigma2_over_r2;
-                        float inv_r12 = inv_r6 * inv_r6;
-                        float unswitched_energy = 0.0f;
-                        float switch_value = 1.0f;
-                        float switch_derivative = 0.0f;
-                        if (switch_flag > 0.5f) {
-                            unswitched_energy = 4.0f * epsilon_ij
-                                * (inv_r12 - inv_r6);
-                            if (shift_flag > 0.5f) {
-                                float sigma2_over_rc2 = sigma_ij * sigma_ij / cutoff2;
-                                float inv_rc6 = sigma2_over_rc2
-                                    * sigma2_over_rc2 * sigma2_over_rc2;
-                                unswitched_energy -= 4.0f * epsilon_ij
-                                    * (inv_rc6 * inv_rc6 - inv_rc6);
-                            }
-                            float x = clamp(
-                                (distance - switch_start) * inv_switch_width,
-                                0.0f,
-                                1.0f
-                            );
-                            float x2 = x * x;
-                            float x3 = x2 * x;
-                            float x4 = x3 * x;
-                            float x5 = x4 * x;
-                            switch_value = 1.0f
-                                - (10.0f * x3 - 15.0f * x4 + 6.0f * x5);
-                            if (distance > switch_start && distance < switch_end) {
-                                switch_derivative = -(
-                                    30.0f * x2 - 60.0f * x3 + 30.0f * x4
-                                ) * inv_switch_width;
-                            }
-                        }
-                        float scalar =
-                            24.0f * epsilon_ij * (2.0f * inv_r12 - inv_r6)
-                                * inv_r2 * switch_value
-                            - unswitched_energy * switch_derivative * inv_distance;
-                        float qij = owned_left_posq.w * right_posq.w;
-                        float2 ewald_terms =
-                            mlx_atomistic_ewald_erfc_exp(ewald_alpha * distance);
-                        scalar += coulomb * qij * (
-                            ewald_terms.x * inv_r2 * inv_distance
-                            + ewald_self * ewald_terms.y * inv_r2
-                        );
-                        pair_force = float3(
-                            scalar * dx,
-                            scalar * dy,
-                            scalar * dz
-                        );
-                    }
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                        owned_lj_energy,
+                        owned_coulomb_energy,
+#endif
+                        true,
+                        1.0f
+                    );
                 }
                 owned_left_force += pair_force;
                 float3 right_force = -float3(
@@ -2358,42 +3040,318 @@ _INTERACTION32_FORCE_SOURCE = r"""
                     simd_sum(pair_force.y),
                     simd_sum(pair_force.z)
                 );
-                if (lane == 0u && any(right_force != float3(0.0f))) {
-                    atomic_fetch_add_explicit(
-                        &ordered_forces[3 * right_atom + 0],
-                        right_force.x,
-                        memory_order_relaxed
-                    );
-                    atomic_fetch_add_explicit(
-                        &ordered_forces[3 * right_atom + 1],
-                        right_force.y,
-                        memory_order_relaxed
-                    );
-                    atomic_fetch_add_explicit(
-                        &ordered_forces[3 * right_atom + 2],
-                        right_force.z,
-                        memory_order_relaxed
+                if (lane == 0u) {
+                    mlx_atomistic_interaction32_atomic_add_force(
+                        ordered_forces,
+                        right_atom,
+                        right_force
                     );
                 }
             }
+
+            uint paired_count = min(count_h0, count_h1);
+            uint h0_base = count_both;
+            uint h1_base = count_both + count_h0;
+            for (uint k = 0u; k < paired_count; k++) {
+                uint right_slot = (is_upper_half ? h1_base : h0_base) + k;
+                int right_atom = active_right_atom_buffer[left_base + right_slot];
+                float4 right_posq = float4(
+                    active_right_posq_buffer[posq_base + 4u * right_slot + 0u],
+                    active_right_posq_buffer[posq_base + 4u * right_slot + 1u],
+                    active_right_posq_buffer[posq_base + 4u * right_slot + 2u],
+                    active_right_posq_buffer[posq_base + 4u * right_slot + 3u]
+                );
+                float2 right_lj = float2(
+                    active_right_lj_buffer[lj_base + 2u * right_slot + 0u],
+                    active_right_lj_buffer[lj_base + 2u * right_slot + 1u]
+                );
+#ifdef MLX_ATOMISTIC_NBFIX
+                int right_type = group_has_nbfix
+                    ? active_right_type_buffer[left_base + right_slot]
+                    : -1;
+#endif
+                float3 pair_force = float3(0.0f);
+                if (owned_left_valid) {
+                    pair_force = mlx_atomistic_interaction32_pair_force(
+                        owned_left_posq,
+                        owned_left_lj,
+                        right_posq,
+                        right_lj,
+                        box_lx,
+                        box_ly,
+                        box_lz,
+                        box_ix,
+                        box_iy,
+                        box_iz,
+                        cutoff2,
+                        shift_flag,
+                        switch_flag,
+                        switch_start,
+                        switch_end,
+                        inv_switch_width,
+                        coulomb,
+                        ewald_alpha,
+                        ewald_self,
+#ifdef MLX_ATOMISTIC_NBFIX
+                        group_has_nbfix,
+                        owned_left_type,
+                        right_type,
+                        nbfix_type_count,
+                        nbfix_sigma,
+                        nbfix_epsilon,
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                        owned_lj_energy,
+                        owned_coulomb_energy,
+#endif
+                        true,
+                        1.0f
+                    );
+                }
+                owned_left_force += pair_force;
+                float3 right_force = -float3(
+                    mlx_atomistic_half_simd_sum(pair_force.x),
+                    mlx_atomistic_half_simd_sum(pair_force.y),
+                    mlx_atomistic_half_simd_sum(pair_force.z)
+                );
+                if (lane == 0u || lane == 16u) {
+                    mlx_atomistic_interaction32_atomic_add_force(
+                        ordered_forces,
+                        right_atom,
+                        right_force
+                    );
+                }
+            }
+
+            uint rem_count = count_h0 > count_h1
+                ? (count_h0 - paired_count)
+                : (count_h1 - paired_count);
+            if (rem_count > 0u) {
+                bool rem_is_h0 = count_h0 > count_h1;
+                uint rem_base = (rem_is_h0 ? h0_base : h1_base) + paired_count;
+                if (rem_count == 1u) {
+                    bool lane_owns = rem_is_h0 ? !is_upper_half : is_upper_half;
+                    int right_atom = active_right_atom_buffer[left_base + rem_base];
+                    float4 right_posq = float4(
+                        active_right_posq_buffer[posq_base + 4u * rem_base + 0u],
+                        active_right_posq_buffer[posq_base + 4u * rem_base + 1u],
+                        active_right_posq_buffer[posq_base + 4u * rem_base + 2u],
+                        active_right_posq_buffer[posq_base + 4u * rem_base + 3u]
+                    );
+                    float2 right_lj = float2(
+                        active_right_lj_buffer[lj_base + 2u * rem_base + 0u],
+                        active_right_lj_buffer[lj_base + 2u * rem_base + 1u]
+                    );
+#ifdef MLX_ATOMISTIC_NBFIX
+                    int right_type = group_has_nbfix
+                        ? active_right_type_buffer[left_base + rem_base]
+                        : -1;
+#endif
+                    float3 pair_force = float3(0.0f);
+                    if (lane_owns && owned_left_valid) {
+                        pair_force = mlx_atomistic_interaction32_pair_force(
+                            owned_left_posq,
+                            owned_left_lj,
+                            right_posq,
+                            right_lj,
+                            box_lx,
+                            box_ly,
+                            box_lz,
+                            box_ix,
+                            box_iy,
+                            box_iz,
+                            cutoff2,
+                            shift_flag,
+                            switch_flag,
+                            switch_start,
+                            switch_end,
+                            inv_switch_width,
+                            coulomb,
+                            ewald_alpha,
+                            ewald_self,
+#ifdef MLX_ATOMISTIC_NBFIX
+                            group_has_nbfix,
+                            owned_left_type,
+                            right_type,
+                            nbfix_type_count,
+                            nbfix_sigma,
+                            nbfix_epsilon,
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                            owned_lj_energy,
+                            owned_coulomb_energy,
+#endif
+                            true,
+                            1.0f
+                        );
+                    }
+                    owned_left_force += pair_force;
+                    float3 right_force = -float3(
+                        mlx_atomistic_half_simd_sum(pair_force.x),
+                        mlx_atomistic_half_simd_sum(pair_force.y),
+                        mlx_atomistic_half_simd_sum(pair_force.z)
+                    );
+                    uint writer_lane = rem_is_h0 ? 0u : 16u;
+                    if (lane == writer_lane) {
+                        mlx_atomistic_interaction32_atomic_add_force(
+                            ordered_forces,
+                            right_atom,
+                            right_force
+                        );
+                    }
+                } else {
+                    bool lane_is_native = rem_is_h0 ? !is_upper_half : is_upper_half;
+                    uint mirror_idx = (rem_is_h0 ? 0u : 16u) + half_lane;
+                    bool rem_left_valid = lane_is_native
+                        ? owned_left_valid
+                        : (work_active && left_valid_buffer[left_base + mirror_idx] != 0u);
+                    float4 rem_left_posq = lane_is_native
+                        ? owned_left_posq
+                        : float4(
+                            left_posq_buffer[posq_base + 4u * mirror_idx + 0u],
+                            left_posq_buffer[posq_base + 4u * mirror_idx + 1u],
+                            left_posq_buffer[posq_base + 4u * mirror_idx + 2u],
+                            left_posq_buffer[posq_base + 4u * mirror_idx + 3u]
+                        );
+                    float2 rem_left_lj = lane_is_native
+                        ? owned_left_lj
+                        : float2(
+                            left_lj_buffer[lj_base + 2u * mirror_idx + 0u],
+                            left_lj_buffer[lj_base + 2u * mirror_idx + 1u]
+                        );
+#ifdef MLX_ATOMISTIC_NBFIX
+                    int rem_left_type = lane_is_native
+                        ? owned_left_type
+                        : left_type_buffer[left_base + mirror_idx];
+#endif
+                    float3 rem_helper_force = float3(0.0f);
+                    for (uint k = 0u; k < rem_count; k += 2u) {
+                        uint offset = is_upper_half ? 1u : 0u;
+                        bool slot_valid = (k + offset) < rem_count;
+                        uint safe_slot = rem_base + (slot_valid ? (k + offset) : k);
+                        int right_atom = active_right_atom_buffer[left_base + safe_slot];
+                        float4 right_posq = float4(
+                            active_right_posq_buffer[posq_base + 4u * safe_slot + 0u],
+                            active_right_posq_buffer[posq_base + 4u * safe_slot + 1u],
+                            active_right_posq_buffer[posq_base + 4u * safe_slot + 2u],
+                            active_right_posq_buffer[posq_base + 4u * safe_slot + 3u]
+                        );
+                        float2 right_lj = float2(
+                            active_right_lj_buffer[lj_base + 2u * safe_slot + 0u],
+                            active_right_lj_buffer[lj_base + 2u * safe_slot + 1u]
+                        );
+#ifdef MLX_ATOMISTIC_NBFIX
+                        int right_type = group_has_nbfix
+                            ? active_right_type_buffer[left_base + safe_slot]
+                            : -1;
+#endif
+                        float3 pair_force = float3(0.0f);
+                        if (rem_left_valid && slot_valid) {
+                            pair_force = mlx_atomistic_interaction32_pair_force(
+                                rem_left_posq,
+                                rem_left_lj,
+                                right_posq,
+                                right_lj,
+                                box_lx,
+                                box_ly,
+                                box_lz,
+                                box_ix,
+                                box_iy,
+                                box_iz,
+                                cutoff2,
+                                shift_flag,
+                                switch_flag,
+                                switch_start,
+                                switch_end,
+                                inv_switch_width,
+                                coulomb,
+                                ewald_alpha,
+                                ewald_self,
+#ifdef MLX_ATOMISTIC_NBFIX
+                                group_has_nbfix,
+                                rem_left_type,
+                                right_type,
+                                nbfix_type_count,
+                                nbfix_sigma,
+                                nbfix_epsilon,
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                                owned_lj_energy,
+                                owned_coulomb_energy,
+#endif
+                                true,
+                                1.0f
+                            );
+                        }
+                        if (lane_is_native) {
+                            owned_left_force += pair_force;
+                        } else {
+                            rem_helper_force += pair_force;
+                        }
+                        float3 right_force = -float3(
+                            mlx_atomistic_half_simd_sum(pair_force.x),
+                            mlx_atomistic_half_simd_sum(pair_force.y),
+                            mlx_atomistic_half_simd_sum(pair_force.z)
+                        );
+                        if (lane == 0u || (lane == 16u && slot_valid)) {
+                            mlx_atomistic_interaction32_atomic_add_force(
+                                ordered_forces,
+                                right_atom,
+                                right_force
+                            );
+                        }
+                    }
+                    if (rem_is_h0) {
+                        float3 folded = float3(
+                            simd_shuffle_down(rem_helper_force.x, (ushort)16u),
+                            simd_shuffle_down(rem_helper_force.y, (ushort)16u),
+                            simd_shuffle_down(rem_helper_force.z, (ushort)16u)
+                        );
+                        if (!is_upper_half) {
+                            owned_left_force += folded;
+                        }
+                    } else {
+                        float3 folded = float3(
+                            simd_shuffle_up(rem_helper_force.x, (ushort)16u),
+                            simd_shuffle_up(rem_helper_force.y, (ushort)16u),
+                            simd_shuffle_up(rem_helper_force.z, (ushort)16u)
+                        );
+                        if (is_upper_half) {
+                            owned_left_force += folded;
+                        }
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
-        if (owned_left_valid && any(owned_left_force != float3(0.0f))) {
-            atomic_fetch_add_explicit(
-                &ordered_forces[3 * owned_left_atom + 0],
-                owned_left_force.x,
-                memory_order_relaxed
-            );
-            atomic_fetch_add_explicit(
-                &ordered_forces[3 * owned_left_atom + 1],
-                owned_left_force.y,
-                memory_order_relaxed
-            );
-            atomic_fetch_add_explicit(
-                &ordered_forces[3 * owned_left_atom + 2],
-                owned_left_force.z,
-                memory_order_relaxed
+
+        if (owned_left_valid) {
+            mlx_atomistic_interaction32_atomic_add_force(
+                ordered_forces,
+                owned_left_atom,
+                owned_left_force
             );
         }
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+        float reduced_lj_energy = simd_sum(owned_lj_energy);
+        float reduced_coulomb_energy = simd_sum(owned_coulomb_energy);
+        if (lane == 0u) {
+            if (reduced_lj_energy != 0.0f) {
+                atomic_fetch_add_explicit(
+                    &energy_out[0],
+                    reduced_lj_energy,
+                    memory_order_relaxed
+                );
+            }
+            if (reduced_coulomb_energy != 0.0f) {
+                atomic_fetch_add_explicit(
+                    &energy_out[1],
+                    reduced_coulomb_energy,
+                    memory_order_relaxed
+                );
+            }
+        }
+#endif
         return;
     }
 #endif
@@ -2406,7 +3364,6 @@ _INTERACTION32_FORCE_SOURCE = r"""
             && owned_right >= 0
             && owned_right < counts[2]
             && atom_order[owned_right] >= 0;
-        int safe_right = owned_right_valid ? owned_right : 0;
 #ifdef MLX_ATOMISTIC_INTERACTION32_CANONICAL
         int right_atom = owned_right_valid ? atom_order[owned_right] : 0;
         float4 right_posq = float4(
@@ -2423,6 +3380,7 @@ _INTERACTION32_FORCE_SOURCE = r"""
         int right_type_id = atom_type_ids[right_atom];
 #endif
 #else
+        int safe_right = owned_right_valid ? owned_right : 0;
         int right_atom = safe_right;
         float4 right_posq = float4(
             packed_posq[4 * safe_right + 0],
@@ -2480,20 +3438,56 @@ _INTERACTION32_FORCE_SOURCE = r"""
                         float sigma_ij = left_lj.x + right_lj.x;
                         float epsilon_ij = left_lj.y * right_lj.y;
 #ifdef MLX_ATOMISTIC_NBFIX
-                        int nbfix_index =
-                            left_type_buffer[left_base + left_slot]
-                                * nbfix_type_count
-                            + right_type_id;
-                        float nbfix_sigma_value = nbfix_sigma[nbfix_index];
-                        if (nbfix_sigma_value > 0.0f) {
-                            sigma_ij = nbfix_sigma_value;
-                            epsilon_ij = nbfix_epsilon[nbfix_index];
+                        int left_type_id = left_type_buffer[left_base + left_slot];
+                        if (left_type_id >= 0 && right_type_id >= 0) {
+                            int nbfix_index =
+                                left_type_id * nbfix_type_count + right_type_id;
+                            float nbfix_sigma_value = nbfix_sigma[nbfix_index];
+                            if (nbfix_sigma_value > 0.0f) {
+                                sigma_ij = nbfix_sigma_value;
+                                epsilon_ij = nbfix_epsilon[nbfix_index];
+                            }
                         }
 #endif
                         float sigma2_over_r2 = sigma_ij * sigma_ij * inv_r2;
                         float inv_r6 = sigma2_over_r2
                             * sigma2_over_r2 * sigma2_over_r2;
                         float inv_r12 = inv_r6 * inv_r6;
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                        float unswitched_energy =
+                            4.0f * epsilon_ij * (inv_r12 - inv_r6);
+                        if (shift_flag > 0.5f) {
+                            float sigma2_over_rc2 =
+                                sigma_ij * sigma_ij / cutoff2;
+                            float inv_rc6 = sigma2_over_rc2
+                                * sigma2_over_rc2 * sigma2_over_rc2;
+                            unswitched_energy -= 4.0f * epsilon_ij
+                                * (inv_rc6 * inv_rc6 - inv_rc6);
+                        }
+                        float switch_value = 1.0f;
+                        float switch_derivative = 0.0f;
+                        if (switch_flag > 0.5f) {
+                            float x = clamp(
+                                (distance - switch_start) * inv_switch_width,
+                                0.0f,
+                                1.0f
+                            );
+                            float x2 = x * x;
+                            float x3 = x2 * x;
+                            float x4 = x3 * x;
+                            float x5 = x4 * x;
+                            switch_value = 1.0f
+                                - (10.0f * x3 - 15.0f * x4 + 6.0f * x5);
+                            if (distance > switch_start && distance < switch_end) {
+                                switch_derivative = -(
+                                    30.0f * x2 - 60.0f * x3 + 30.0f * x4
+                                ) * inv_switch_width;
+                            }
+                        }
+                        float lj_scale = one_four ? one_four_scale : 1.0f;
+                        owned_lj_energy +=
+                            unswitched_energy * switch_value * lj_scale;
+#else
                         float unswitched_energy = 0.0f;
                         float switch_value = 1.0f;
                         float switch_derivative = 0.0f;
@@ -2526,6 +3520,7 @@ _INTERACTION32_FORCE_SOURCE = r"""
                             }
                         }
                         float lj_scale = one_four ? one_four_scale : 1.0f;
+#endif
                         scalar += (
                             24.0f * epsilon_ij * (2.0f * inv_r12 - inv_r6)
                                 * inv_r2 * switch_value
@@ -2546,6 +3541,9 @@ _INTERACTION32_FORCE_SOURCE = r"""
                     erfc_term =
                         mlx_atomistic_erfc_nonnegative(alpha_distance);
                     gaussian_term = exp(-ewald_alpha * ewald_alpha * r2);
+#endif
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+                    owned_coulomb_energy += coulomb * qij * erfc_term * inv_distance;
 #endif
                     scalar += coulomb * qij * (
                         erfc_term * inv_r2 * inv_distance
@@ -2582,15 +3580,14 @@ _INTERACTION32_FORCE_SOURCE = r"""
             );
         }
     }
-    int owned_left = left_ordered_buffer[
-        left_base + min(lane, left_slice_size - 1u)
-    ];
 #ifdef MLX_ATOMISTIC_INTERACTION32_CANONICAL
     int left_force_atom = left_atom_buffer[
         left_base + min(lane, left_slice_size - 1u)
     ];
 #else
-    int left_force_atom = owned_left;
+    int left_force_atom = left_ordered_buffer[
+        left_base + min(lane, left_slice_size - 1u)
+    ];
 #endif
     bool owned_left_valid = work_active
         && lane < left_slice_size
@@ -2612,6 +3609,26 @@ _INTERACTION32_FORCE_SOURCE = r"""
             memory_order_relaxed
         );
     }
+#ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
+    float reduced_lj_energy = simd_sum(owned_lj_energy);
+    float reduced_coulomb_energy = simd_sum(owned_coulomb_energy);
+    if (lane == 0u) {
+        if (reduced_lj_energy != 0.0f) {
+            atomic_fetch_add_explicit(
+                &energy_out[0],
+                reduced_lj_energy,
+                memory_order_relaxed
+            );
+        }
+        if (reduced_coulomb_energy != 0.0f) {
+            atomic_fetch_add_explicit(
+                &energy_out[1],
+                reduced_coulomb_energy,
+                memory_order_relaxed
+            );
+        }
+    }
+#endif
 """.replace("GROUPS_PER_TG", str(_INTERACTION32_GROUPS_PER_THREADGROUP))
 
 _INTERACTION32_SCATTER_SOURCE = r"""
@@ -3041,6 +4058,75 @@ _PME_CUTOFF_CORRECTION_VIRIAL_SOURCE = r"""
 """
 
 _PME_ORDER5_HEADER = r"""
+inline int mlx_atomistic_pme_wrap_index(int index, int size) {
+    return index < 0 ? (index + size) : (index >= size ? (index - size) : index);
+}
+
+inline void mlx_atomistic_pme_scaled_anchor(
+    float3 position,
+    float3 inv_cell,
+    int3 mesh_dims,
+    thread int3& anchor,
+    thread float3& fraction
+) {
+    float3 u = position * inv_cell;
+    u -= floor(u);
+    float3 scaled = u * float3(
+        (float)mesh_dims.x,
+        (float)mesh_dims.y,
+        (float)mesh_dims.z
+    );
+    float3 floored = floor(scaled);
+    int3 base = int3((int)floored.x, (int)floored.y, (int)floored.z);
+    fraction = scaled - floored;
+    if (base.x < 0 || base.x >= mesh_dims.x) {
+        base.x = 0;
+        fraction.x = 0.0f;
+    }
+    if (base.y < 0 || base.y >= mesh_dims.y) {
+        base.y = 0;
+        fraction.y = 0.0f;
+    }
+    if (base.z < 0 || base.z >= mesh_dims.z) {
+        base.z = 0;
+        fraction.z = 0.0f;
+    }
+    anchor = base - int3(2, 2, 2);
+}
+
+inline void mlx_atomistic_pme_order5_weights_only(
+    float3 fraction,
+    thread float3* weights
+) {
+    weights[4] = float3(0.0f);
+    weights[1] = fraction;
+    weights[0] = float3(1.0f) - fraction;
+    for (int j = 3; j < 5; j++) {
+        float divisor = 1.0f / (float)(j - 1);
+        weights[j - 1] = divisor * fraction * weights[j - 2];
+        for (int k = 1; k < (j - 1); k++) {
+            weights[j - k - 1] = divisor * (
+                (fraction + float3((float)k)) * weights[j - k - 2]
+                + (float3((float)(j - k)) - fraction)
+                * weights[j - k - 1]
+            );
+        }
+        weights[0] =
+            divisor * (float3(1.0f) - fraction) * weights[0];
+    }
+
+    const float scale = 0.25f;
+    weights[4] = scale * fraction * weights[3];
+    for (int j = 1; j < 4; j++) {
+        weights[4 - j] = scale * (
+            (fraction + float3((float)j)) * weights[3 - j]
+            + (float3((float)(5 - j)) - fraction) * weights[4 - j]
+        );
+    }
+    weights[0] =
+        scale * (float3(1.0f) - fraction) * weights[0];
+}
+
 inline void mlx_atomistic_pme_order5_weights(
     float3 fraction,
     thread float3* weights,
@@ -3090,43 +4176,40 @@ _PME_ORDER5_SPREAD_SOURCE = r"""
     uint atom = lane / 5u;
     int z_offset = (int)(lane - atom * 5u);
 
-    float3 scaled;
-    scaled.x = (
-        positions[3 * atom + 0]
-        - floor(positions[3 * atom + 0] / cell[0]) * cell[0]
-    ) / cell[0] * (float)mesh[0];
-    scaled.y = (
-        positions[3 * atom + 1]
-        - floor(positions[3 * atom + 1] / cell[1]) * cell[1]
-    ) / cell[1] * (float)mesh[1];
-    scaled.z = (
-        positions[3 * atom + 2]
-        - floor(positions[3 * atom + 2] / cell[2]) * cell[2]
-    ) / cell[2] * (float)mesh[2];
-    int3 anchor = int3(
-        (int)floor(scaled.x) - 2,
-        (int)floor(scaled.y) - 2,
-        (int)floor(scaled.z) - 2
-    );
-    float3 fraction = scaled - floor(scaled);
-    float3 weights[5];
-    float3 derivatives[5];
-    mlx_atomistic_pme_order5_weights(
-        fraction,
-        weights,
-        derivatives
-    );
-
-    int nz = mesh[2];
+    int nx = mesh[0];
     int ny = mesh[1];
-    int z = (anchor.z + z_offset + nz) % nz;
+    int nz = mesh[2];
+    float3 pos = float3(
+        positions[3 * atom + 0],
+        positions[3 * atom + 1],
+        positions[3 * atom + 2]
+    );
+    float3 inv_cell_vec = float3(inv_cell[0], inv_cell[1], inv_cell[2]);
+    int3 anchor;
+    float3 fraction;
+    mlx_atomistic_pme_scaled_anchor(
+        pos,
+        inv_cell_vec,
+        int3(nx, ny, nz),
+        anchor,
+        fraction
+    );
+    float3 weights[5];
+    mlx_atomistic_pme_order5_weights_only(fraction, weights);
+
+    int z = mlx_atomistic_pme_wrap_index(anchor.z + z_offset, nz);
+    int ix[5];
+    int iy[5];
+    for (int offset = 0; offset < 5; offset++) {
+        ix[offset] = mlx_atomistic_pme_wrap_index(anchor.x + offset, nx);
+        iy[offset] = mlx_atomistic_pme_wrap_index(anchor.y + offset, ny);
+    }
     float qz = charges[atom] * weights[z_offset].z;
     for (int x_offset = 0; x_offset < 5; x_offset++) {
-        int x = (anchor.x + x_offset + mesh[0]) % mesh[0];
+        int x_row = ix[x_offset] * ny;
         float qzx = qz * weights[x_offset].x;
         for (int y_offset = 0; y_offset < 5; y_offset++) {
-            int y = (anchor.y + y_offset + ny) % ny;
-            int index = (x * ny + y) * nz + z;
+            int index = (x_row + iy[y_offset]) * nz + z;
             float value = qzx * weights[y_offset].y;
             atomic_fetch_add_explicit(
                 &charge_grid[index],
@@ -3143,25 +4226,24 @@ _PME_ORDER5_INTERPOLATE_SOURCE = r"""
         return;
     }
 
-    float3 scaled;
-    scaled.x = (
-        positions[3 * atom + 0]
-        - floor(positions[3 * atom + 0] / cell[0]) * cell[0]
-    ) / cell[0] * (float)mesh[0];
-    scaled.y = (
-        positions[3 * atom + 1]
-        - floor(positions[3 * atom + 1] / cell[1]) * cell[1]
-    ) / cell[1] * (float)mesh[1];
-    scaled.z = (
+    int nx = mesh[0];
+    int ny = mesh[1];
+    int nz = mesh[2];
+    float3 pos = float3(
+        positions[3 * atom + 0],
+        positions[3 * atom + 1],
         positions[3 * atom + 2]
-        - floor(positions[3 * atom + 2] / cell[2]) * cell[2]
-    ) / cell[2] * (float)mesh[2];
-    int3 anchor = int3(
-        (int)floor(scaled.x) - 2,
-        (int)floor(scaled.y) - 2,
-        (int)floor(scaled.z) - 2
     );
-    float3 fraction = scaled - floor(scaled);
+    float3 inv_cell_vec = float3(inv_cell[0], inv_cell[1], inv_cell[2]);
+    int3 anchor;
+    float3 fraction;
+    mlx_atomistic_pme_scaled_anchor(
+        pos,
+        inv_cell_vec,
+        int3(nx, ny, nz),
+        anchor,
+        fraction
+    );
     float3 weights[5];
     float3 derivatives[5];
     mlx_atomistic_pme_order5_weights(
@@ -3170,60 +4252,75 @@ _PME_ORDER5_INTERPOLATE_SOURCE = r"""
         derivatives
     );
 
-    int ny = mesh[1];
-    int nz = mesh[2];
+    int ix[5];
+    int iy[5];
+    int iz[5];
+    for (int offset = 0; offset < 5; offset++) {
+        ix[offset] = mlx_atomistic_pme_wrap_index(anchor.x + offset, nx);
+        iy[offset] = mlx_atomistic_pme_wrap_index(anchor.y + offset, ny);
+        iz[offset] = mlx_atomistic_pme_wrap_index(anchor.z + offset, nz);
+    }
+
 #ifdef MLX_ATOMISTIC_PME_WRITE_ENERGY
     float potential = 0.0f;
 #endif
     float3 gradient = float3(0.0f);
     for (int x_offset = 0; x_offset < 5; x_offset++) {
-        int x = (anchor.x + x_offset + mesh[0]) % mesh[0];
+        int x_row = ix[x_offset] * ny;
+        float sy_w = 0.0f;
+        float sy_dw = 0.0f;
+        float sy_dz = 0.0f;
         for (int y_offset = 0; y_offset < 5; y_offset++) {
-            int y = (anchor.y + y_offset + ny) % ny;
+            int row_base = (x_row + iy[y_offset]) * nz;
+            float vz = 0.0f;
+            float dz = 0.0f;
             for (int z_offset = 0; z_offset < 5; z_offset++) {
-                int z = (anchor.z + z_offset + nz) % nz;
-                int grid_index = (x * ny + y) * nz + z;
+                int grid_index = row_base + iz[z_offset];
 #ifdef MLX_ATOMISTIC_PME_COMPLEX_GRID
                 float grid_value = potential_grid[grid_index].real;
 #else
                 float grid_value = potential_grid[grid_index];
 #endif
-                float wx = weights[x_offset].x;
-                float wy = weights[y_offset].y;
-                float wz = weights[z_offset].z;
-#ifdef MLX_ATOMISTIC_PME_WRITE_ENERGY
-                potential += wx * wy * wz * grid_value;
-#endif
-                gradient.x += (
-                    derivatives[x_offset].x * wy * wz * grid_value
-                );
-                gradient.y += (
-                    wx * derivatives[y_offset].y * wz * grid_value
-                );
-                gradient.z += (
-                    wx * wy * derivatives[z_offset].z * grid_value
-                );
+                vz += weights[z_offset].z * grid_value;
+                dz += derivatives[z_offset].z * grid_value;
             }
+            float wy = weights[y_offset].y;
+            sy_w += wy * vz;
+            sy_dw += derivatives[y_offset].y * vz;
+            sy_dz += wy * dz;
         }
+        float wx = weights[x_offset].x;
+#ifdef MLX_ATOMISTIC_PME_WRITE_ENERGY
+        potential += wx * sy_w;
+#endif
+        gradient.x += derivatives[x_offset].x * sy_w;
+        gradient.y += wx * sy_dw;
+        gradient.z += wx * sy_dz;
     }
 
     float charge = charges[atom];
 #if defined(MLX_ATOMISTIC_PME_COMPLEX_GRID) \
     || defined(MLX_ATOMISTIC_PME_NORMALIZED_REAL_GRID)
     float reciprocal_scale =
-        (float)mesh[0] * (float)mesh[1] * (float)mesh[2];
+        (float)nx * (float)ny * (float)nz;
 #else
     float reciprocal_scale = 1.0f;
 #endif
 #ifdef MLX_ATOMISTIC_PME_WRITE_ENERGY
-    atom_energy[atom] = 0.5f * charge * potential;
+    atom_energy[atom] = 0.5f * charge * reciprocal_scale * potential;
 #endif
-    forces[3 * atom + 0] =
-        -charge * reciprocal_scale * gradient.x * (float)mesh[0] / cell[0];
-    forces[3 * atom + 1] =
-        -charge * reciprocal_scale * gradient.y * (float)mesh[1] / cell[1];
-    forces[3 * atom + 2] =
-        -charge * reciprocal_scale * gradient.z * (float)mesh[2] / cell[2];
+    float prefactor = -charge * reciprocal_scale;
+    float fx = prefactor * gradient.x * (float)nx * inv_cell_vec.x;
+    float fy = prefactor * gradient.y * (float)ny * inv_cell_vec.y;
+    float fz = prefactor * gradient.z * (float)nz * inv_cell_vec.z;
+#ifdef MLX_ATOMISTIC_PME_ADD_BASE_FORCES
+    fx += base_forces[3 * atom + 0];
+    fy += base_forces[3 * atom + 1];
+    fz += base_forces[3 * atom + 2];
+#endif
+    forces[3 * atom + 0] = fx;
+    forces[3 * atom + 1] = fy;
+    forces[3 * atom + 2] = fz;
 """
 
 _ALIGNED_TOPOLOGY_LJ_SCALES_SOURCE = r"""
@@ -4423,6 +5520,70 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
     }
 """
 
+_LANGEVIN_BAOAB_COUNTER_RNG_HEADER = r"""
+inline uint mlx_atomistic_rotl32(uint value, uint shift) {
+    return (value << shift) | (value >> (32u - shift));
+}
+
+inline uint2 mlx_atomistic_threefry2x32_20(uint2 counter, uint2 key) {
+    uint k0 = key.x;
+    uint k1 = key.y;
+    uint k2 = k0 ^ k1 ^ 0x1BD11BDAu;
+    uint x0 = counter.x + k0;
+    uint x1 = counter.y + k1;
+
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 13u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 15u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 26u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 6u) ^ x0;
+    x0 += k1; x1 += k2 + 1u;
+
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 17u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 29u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 16u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 24u) ^ x0;
+    x0 += k2; x1 += k0 + 2u;
+
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 13u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 15u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 26u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 6u) ^ x0;
+    x0 += k0; x1 += k1 + 3u;
+
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 17u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 29u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 16u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 24u) ^ x0;
+    x0 += k1; x1 += k2 + 4u;
+
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 13u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 15u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 26u) ^ x0;
+    x0 += x1; x1 = mlx_atomistic_rotl32(x1, 6u) ^ x0;
+    x0 += k2; x1 += k0 + 5u;
+
+    return uint2(x0, x1);
+}
+
+inline float3 mlx_atomistic_counter_normal3(uint atom, uint3 rng_state) {
+    uint2 key = uint2(rng_state.x, rng_state.y);
+    uint step = rng_state.z;
+    uint2 raw0 = mlx_atomistic_threefry2x32_20(uint2(atom * 2u, step), key);
+    uint2 raw1 = mlx_atomistic_threefry2x32_20(uint2(atom * 2u + 1u, step), key);
+    const float inv_scale = 1.0f / 16777216.0f;
+    const float two_pi = 6.28318530717958647692f;
+    float u0 = ((float)(raw0.x >> 8u) + 0.5f) * inv_scale;
+    float u1 = ((float)(raw0.y >> 8u) + 0.5f) * inv_scale;
+    float u2 = ((float)(raw1.x >> 8u) + 0.5f) * inv_scale;
+    float u3 = ((float)(raw1.y >> 8u) + 0.5f) * inv_scale;
+    float r0 = sqrt(-2.0f * log(u0));
+    float theta0 = two_pi * u1;
+    float r1 = sqrt(-2.0f * log(u2));
+    float theta1 = two_pi * u3;
+    return float3(r0 * cos(theta0), r0 * sin(theta0), r1 * cos(theta1));
+}
+"""
+
 _LANGEVIN_BAOAB_DRIFT_SOURCE = r"""
     uint atom = thread_position_in_grid.x;
     if (atom >= (uint)counts[0]) {
@@ -4435,6 +5596,12 @@ _LANGEVIN_BAOAB_DRIFT_SOURCE = r"""
     bool wrap = params[2] != 0.0f;
     float acceleration_scale = force_scale_over_mass[atom];
     float thermal = thermal_scale[atom];
+#ifdef MLX_ATOMISTIC_LANGEVIN_COUNTER_RNG
+    float3 atom_noise = mlx_atomistic_counter_normal3(
+        atom,
+        uint3(rng_state[0], rng_state[1], rng_state[2])
+    );
+#endif
 
     for (uint axis = 0u; axis < 3u; axis++) {
         float velocity_half = velocities[offset + axis]
@@ -4444,8 +5611,15 @@ _LANGEVIN_BAOAB_DRIFT_SOURCE = r"""
             float length = box[axis];
             position -= length * floor(position / length);
         }
+#ifdef MLX_ATOMISTIC_LANGEVIN_COUNTER_RNG
+        float noise_value = axis == 0u
+            ? atom_noise.x
+            : (axis == 1u ? atom_noise.y : atom_noise.z);
+#else
+        float noise_value = noise[offset + axis];
+#endif
         float middle_velocity = velocity_decay * velocity_half
-            + thermal * noise[offset + axis];
+            + thermal * noise_value;
         position += half_dt * middle_velocity;
         if (wrap) {
             float length = box[axis];
@@ -4453,6 +5627,21 @@ _LANGEVIN_BAOAB_DRIFT_SOURCE = r"""
         }
         next_positions[offset + axis] = position;
         middle_velocities[offset + axis] = middle_velocity;
+    }
+"""
+
+_ADD_FORCES_AND_VELOCITY_KICK_SOURCE = r"""
+    uint atom = thread_position_in_grid.x;
+    if (atom >= (uint)counts[0]) {
+        return;
+    }
+    uint offset = 3u * atom;
+    float scale = half_dt_acc_scale[atom];
+    for (uint axis = 0u; axis < 3u; axis++) {
+        float total = indep_forces[offset + axis] + dep_forces[offset + axis];
+        total_forces[offset + axis] = total;
+        updated_velocities[offset + axis] =
+            velocities[offset + axis] + scale * total;
     }
 """
 
@@ -4790,7 +5979,7 @@ def _interaction32_ordinary_cached_count_kernel():
                 "params",
                 "counts",
             ],
-            output_names=["mode_counts", "mode_words"],
+            output_names=["mode_counts", "mode_words", "active_pair_words"],
             source=(
                 "#define MLX_ATOMISTIC_INTERACTION32_RETAIN_MODES 1\n"
                 + _INTERACTION32_ORDINARY_COUNT_SOURCE
@@ -4841,6 +6030,7 @@ def _interaction32_ordinary_cached_scatter_kernel():
             input_names=[
                 "block_traversal",
                 "mode_words",
+                "active_pair_words",
                 "mode_tile_counts",
                 "mode_tile_prefix",
                 "counts",
@@ -5042,11 +6232,38 @@ def _interaction32_canonical_force_kernel():
     return _interaction32_canonical_force_kernel_singleton
 
 
+def _interaction32_fused_half_defines(*, nbfix: bool, write_energy: bool) -> str:
+    """Return preprocessor feature macros for a fused-half direct kernel."""
+
+    lines = [
+        "#define MLX_ATOMISTIC_INTERACTION32_CANONICAL 1",
+        "#define MLX_ATOMISTIC_INTERACTION32_FUSED_HALF 1",
+        "#define MLX_ATOMISTIC_INTERACTION32_SHARED_EWALD_EXP 1",
+        "#define MLX_ATOMISTIC_INTERACTION32_ACTIVE_COMPACTION 1",
+    ]
+    if nbfix:
+        lines.append("#define MLX_ATOMISTIC_NBFIX 1")
+    if write_energy:
+        lines.append("#define MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY 1")
+    return "\n".join(lines) + "\n"
+
+
+def _interaction32_fused_half_header(*, nbfix: bool, write_energy: bool) -> str:
+    """Build the Metal header for a fused-half direct kernel specialization."""
+
+    return (
+        _interaction32_fused_half_defines(nbfix=nbfix, write_energy=write_energy)
+        + _ERF_HEADER
+        + _INTERACTION32_FORCE_HEADER
+    )
+
+
 def _interaction32_fused_half_canonical_force_kernel():
     """Return the cached half-membership-aware canonical force Metal kernel."""
 
     global _interaction32_fused_half_canonical_force_kernel_singleton
     if _interaction32_fused_half_canonical_force_kernel_singleton is None:
+        defines = _interaction32_fused_half_defines(nbfix=False, write_energy=False)
         _interaction32_fused_half_canonical_force_kernel_singleton = mx.fast.metal_kernel(
             name="interaction32_fused_half_pme_direct_canonical_force",
             input_names=[
@@ -5071,14 +6288,8 @@ def _interaction32_fused_half_canonical_force_kernel():
                 "counts",
             ],
             output_names=["ordered_forces"],
-            source=(
-                "#define MLX_ATOMISTIC_INTERACTION32_CANONICAL 1\n"
-                "#define MLX_ATOMISTIC_INTERACTION32_FUSED_HALF 1\n"
-                "#define MLX_ATOMISTIC_INTERACTION32_SHARED_EWALD_EXP 1\n"
-                "#define MLX_ATOMISTIC_INTERACTION32_ACTIVE_COMPACTION 1\n"
-                + _INTERACTION32_FORCE_SOURCE
-            ),
-            header=_ERF_HEADER,
+            source=defines + _INTERACTION32_FORCE_SOURCE,
+            header=_interaction32_fused_half_header(nbfix=False, write_energy=False),
             atomic_outputs=True,
         )
     return _interaction32_fused_half_canonical_force_kernel_singleton
@@ -5089,6 +6300,7 @@ def _interaction32_fused_half_nbfix_canonical_force_kernel():
 
     global _interaction32_fused_half_nbfix_canonical_force_kernel_singleton
     if _interaction32_fused_half_nbfix_canonical_force_kernel_singleton is None:
+        defines = _interaction32_fused_half_defines(nbfix=True, write_energy=False)
         _interaction32_fused_half_nbfix_canonical_force_kernel_singleton = (
             mx.fast.metal_kernel(
                 name="interaction32_fused_half_nbfix_pme_direct_canonical_force",
@@ -5117,19 +6329,93 @@ def _interaction32_fused_half_nbfix_canonical_force_kernel():
                     "counts",
                 ],
                 output_names=["ordered_forces"],
-                source=(
-                    "#define MLX_ATOMISTIC_INTERACTION32_CANONICAL 1\n"
-                    "#define MLX_ATOMISTIC_INTERACTION32_FUSED_HALF 1\n"
-                    "#define MLX_ATOMISTIC_INTERACTION32_SHARED_EWALD_EXP 1\n"
-                    "#define MLX_ATOMISTIC_INTERACTION32_ACTIVE_COMPACTION 1\n"
-                    "#define MLX_ATOMISTIC_NBFIX 1\n"
-                    + _INTERACTION32_FORCE_SOURCE
-                ),
-                header=_ERF_HEADER,
+                source=defines + _INTERACTION32_FORCE_SOURCE,
+                header=_interaction32_fused_half_header(nbfix=True, write_energy=False),
                 atomic_outputs=True,
             )
         )
     return _interaction32_fused_half_nbfix_canonical_force_kernel_singleton
+
+
+def _interaction32_fused_half_canonical_energy_force_kernel():
+    """Return the energy-capable fused-half canonical direct Metal kernel."""
+
+    global _interaction32_fused_half_canonical_energy_force_kernel_singleton
+    if _interaction32_fused_half_canonical_energy_force_kernel_singleton is None:
+        defines = _interaction32_fused_half_defines(nbfix=False, write_energy=True)
+        _interaction32_fused_half_canonical_energy_force_kernel_singleton = (
+            mx.fast.metal_kernel(
+                name="interaction32_fused_half_pme_direct_canonical_energy_force",
+                input_names=[
+                    "positions",
+                    "atom_order",
+                    "half_sigma",
+                    "sqrt_epsilon",
+                    "charges",
+                    "ordinary_left_blocks",
+                    "ordinary_right_atoms",
+                    "ordinary_half_modes",
+                    "ordinary_group_starts",
+                    "ordinary_group_counts",
+                    "special_left_blocks",
+                    "special_left_slices",
+                    "special_right_atoms",
+                    "special_work_lj_enabled",
+                    "special_work_lj_one_four",
+                    "special_diagonal",
+                    "box",
+                    "params",
+                    "counts",
+                ],
+                output_names=["ordered_forces", "energy_out"],
+                source=defines + _INTERACTION32_FORCE_SOURCE,
+                header=_interaction32_fused_half_header(nbfix=False, write_energy=True),
+                atomic_outputs=True,
+            )
+        )
+    return _interaction32_fused_half_canonical_energy_force_kernel_singleton
+
+
+def _interaction32_fused_half_nbfix_canonical_energy_force_kernel():
+    """Return the NBFIX-aware energy-capable fused-half canonical direct kernel."""
+
+    global _interaction32_fused_half_nbfix_canonical_energy_force_kernel_singleton
+    if _interaction32_fused_half_nbfix_canonical_energy_force_kernel_singleton is None:
+        defines = _interaction32_fused_half_defines(nbfix=True, write_energy=True)
+        _interaction32_fused_half_nbfix_canonical_energy_force_kernel_singleton = (
+            mx.fast.metal_kernel(
+                name="interaction32_fused_half_nbfix_pme_direct_canonical_energy_force",
+                input_names=[
+                    "positions",
+                    "atom_order",
+                    "half_sigma",
+                    "sqrt_epsilon",
+                    "charges",
+                    "atom_type_ids",
+                    "nbfix_sigma",
+                    "nbfix_epsilon",
+                    "ordinary_left_blocks",
+                    "ordinary_right_atoms",
+                    "ordinary_half_modes",
+                    "ordinary_group_starts",
+                    "ordinary_group_counts",
+                    "special_left_blocks",
+                    "special_left_slices",
+                    "special_right_atoms",
+                    "special_work_lj_enabled",
+                    "special_work_lj_one_four",
+                    "special_diagonal",
+                    "box",
+                    "params",
+                    "counts",
+                ],
+                output_names=["ordered_forces", "energy_out"],
+                source=defines + _INTERACTION32_FORCE_SOURCE,
+                header=_interaction32_fused_half_header(nbfix=True, write_energy=True),
+                atomic_outputs=True,
+            )
+        )
+    return _interaction32_fused_half_nbfix_canonical_energy_force_kernel_singleton
 
 
 def _interaction32_scatter_kernel():
@@ -5267,7 +6553,7 @@ def _pme_order5_spread_kernel():
     if _pme_order5_spread_kernel_singleton is None:
         _pme_order5_spread_kernel_singleton = mx.fast.metal_kernel(
             name="pme_order5_spread",
-            input_names=["positions", "charges", "cell", "mesh", "counts"],
+            input_names=["positions", "charges", "inv_cell", "mesh", "counts"],
             output_names=["charge_grid"],
             source=_PME_ORDER5_SPREAD_SOURCE,
             header=_PME_ORDER5_HEADER,
@@ -5287,7 +6573,7 @@ def _pme_order5_interpolate_kernel():
                 "positions",
                 "charges",
                 "potential_grid",
-                "cell",
+                "inv_cell",
                 "mesh",
                 "counts",
             ],
@@ -5309,7 +6595,7 @@ def _pme_order5_force_only_kernel():
                 "positions",
                 "charges",
                 "potential_grid",
-                "cell",
+                "inv_cell",
                 "mesh",
                 "counts",
             ],
@@ -5332,7 +6618,7 @@ def _pme_order5_normalized_real_grid_force_only_kernel():
                     "positions",
                     "charges",
                     "potential_grid",
-                    "cell",
+                    "inv_cell",
                     "mesh",
                     "counts",
                 ],
@@ -5347,6 +6633,63 @@ def _pme_order5_normalized_real_grid_force_only_kernel():
     return _pme_order5_normalized_real_grid_force_only_kernel_singleton
 
 
+def _pme_order5_normalized_real_grid_interpolate_kernel():
+    """Return the energy and force kernel consuming a normalized real FFT grid."""
+
+    global _pme_order5_normalized_real_grid_interpolate_kernel_singleton
+    if _pme_order5_normalized_real_grid_interpolate_kernel_singleton is None:
+        _pme_order5_normalized_real_grid_interpolate_kernel_singleton = (
+            mx.fast.metal_kernel(
+                name="pme_order5_normalized_real_grid_interpolate",
+                input_names=[
+                    "positions",
+                    "charges",
+                    "potential_grid",
+                    "inv_cell",
+                    "mesh",
+                    "counts",
+                ],
+                output_names=["atom_energy", "forces"],
+                source=_PME_ORDER5_INTERPOLATE_SOURCE,
+                header=(
+                    _PME_ORDER5_HEADER
+                    + "\n#define MLX_ATOMISTIC_PME_NORMALIZED_REAL_GRID 1\n"
+                    + "#define MLX_ATOMISTIC_PME_WRITE_ENERGY 1\n"
+                ),
+            )
+        )
+    return _pme_order5_normalized_real_grid_interpolate_kernel_singleton
+
+
+def _pme_order5_normalized_real_grid_add_force_only_kernel():
+    """Return the force kernel adding reciprocal forces onto a base buffer."""
+
+    global _pme_order5_normalized_real_grid_add_force_only_kernel_singleton
+    if _pme_order5_normalized_real_grid_add_force_only_kernel_singleton is None:
+        _pme_order5_normalized_real_grid_add_force_only_kernel_singleton = (
+            mx.fast.metal_kernel(
+                name="pme_order5_normalized_real_grid_add_force_only",
+                input_names=[
+                    "positions",
+                    "charges",
+                    "potential_grid",
+                    "inv_cell",
+                    "mesh",
+                    "counts",
+                    "base_forces",
+                ],
+                output_names=["forces"],
+                source=_PME_ORDER5_INTERPOLATE_SOURCE,
+                header=(
+                    _PME_ORDER5_HEADER
+                    + "\n#define MLX_ATOMISTIC_PME_NORMALIZED_REAL_GRID 1\n"
+                    + "#define MLX_ATOMISTIC_PME_ADD_BASE_FORCES 1\n"
+                ),
+            )
+        )
+    return _pme_order5_normalized_real_grid_add_force_only_kernel_singleton
+
+
 def _pme_order5_complex_grid_force_only_kernel():
     """Return the cached force kernel consuming an unscaled complex FFT grid."""
 
@@ -5358,7 +6701,7 @@ def _pme_order5_complex_grid_force_only_kernel():
                 "positions",
                 "charges",
                 "potential_grid",
-                "cell",
+                "inv_cell",
                 "mesh",
                 "counts",
             ],
@@ -5829,6 +7172,54 @@ def _langevin_baoab_drift_kernel():
             source=_LANGEVIN_BAOAB_DRIFT_SOURCE,
         )
     return _langevin_baoab_drift_kernel_singleton
+
+
+def _langevin_baoab_drift_counter_rng_kernel():
+    """Return the fused Langevin BAOAB drift kernel with inline Threefry RNG."""
+
+    global _langevin_baoab_drift_counter_rng_kernel_singleton
+    if _langevin_baoab_drift_counter_rng_kernel_singleton is None:
+        _langevin_baoab_drift_counter_rng_kernel_singleton = mx.fast.metal_kernel(
+            name="langevin_baoab_drift_counter_rng",
+            input_names=[
+                "positions",
+                "velocities",
+                "forces",
+                "force_scale_over_mass",
+                "thermal_scale",
+                "box",
+                "params",
+                "counts",
+                "rng_state",
+            ],
+            output_names=["next_positions", "middle_velocities"],
+            source=(
+                "#define MLX_ATOMISTIC_LANGEVIN_COUNTER_RNG 1\n"
+                + _LANGEVIN_BAOAB_DRIFT_SOURCE
+            ),
+            header=_LANGEVIN_BAOAB_COUNTER_RNG_HEADER,
+        )
+    return _langevin_baoab_drift_counter_rng_kernel_singleton
+
+
+def _add_forces_and_velocity_kick_kernel():
+    """Return the fused force-addition and half-step velocity-kick kernel."""
+
+    global _add_forces_and_velocity_kick_kernel_singleton
+    if _add_forces_and_velocity_kick_kernel_singleton is None:
+        _add_forces_and_velocity_kick_kernel_singleton = mx.fast.metal_kernel(
+            name="add_forces_and_velocity_kick",
+            input_names=[
+                "indep_forces",
+                "dep_forces",
+                "velocities",
+                "half_dt_acc_scale",
+                "counts",
+            ],
+            output_names=["total_forces", "updated_velocities"],
+            source=_ADD_FORCES_AND_VELOCITY_KICK_SOURCE,
+        )
+    return _add_forces_and_velocity_kick_kernel_singleton
 
 
 def _dense_constraint_apply_kernel():
@@ -7161,6 +8552,163 @@ def _fused_langevin_baoab_drift(
     return next_positions, middle_velocities
 
 
+def metal_langevin_baoab_drift_counter_rng(
+    positions: mx.array,
+    velocities: mx.array,
+    forces: mx.array,
+    force_scale_over_mass: mx.array,
+    thermal_scale: mx.array,
+    box: mx.array,
+    parameters: mx.array,
+    counts: mx.array,
+    seed_u32_0: int,
+    seed_u32_1: int,
+    step_u32: int,
+) -> tuple[mx.array, mx.array]:
+    """Run the fused BAOAB Langevin drift step with inline Threefry2x32-20 RNG.
+
+    Args:
+        positions: Atomic coordinates with shape ``(n_atoms, 3)``.
+        velocities: Atomic velocities with shape ``(n_atoms, 3)``.
+        forces: Current atomic forces with shape ``(n_atoms, 3)``.
+        force_scale_over_mass: Per-atom force-to-acceleration factors with
+            shape ``(n_atoms,)``.
+        thermal_scale: Per-atom Langevin thermostat standard deviations with
+            shape ``(n_atoms,)``.
+        box: Orthorhombic box lengths with shape ``(3,)``.
+        parameters: Three float32 scalars ``(half_dt, velocity_decay, wrap)``.
+        counts: One-element int32 array holding ``n_atoms``.
+        seed_u32_0: First unsigned 32-bit key word for Threefry2x32-20.
+        seed_u32_1: Second unsigned 32-bit key word for Threefry2x32-20.
+        step_u32: Unsigned 32-bit integration step counter.
+
+    Returns:
+        Updated positions and mid-step velocities with shape ``(n_atoms, 3)``.
+
+    Raises:
+        ValueError: If array shapes or unsigned 32-bit RNG parameters are invalid.
+    """
+
+    positions = as_mx_array(positions, dtype=mx.float32)
+    velocities = as_mx_array(velocities, dtype=mx.float32)
+    forces = as_mx_array(forces, dtype=mx.float32)
+    force_scale_over_mass = as_mx_array(force_scale_over_mass, dtype=mx.float32)
+    thermal_scale = as_mx_array(thermal_scale, dtype=mx.float32)
+    box = as_mx_array(box, dtype=mx.float32)
+    parameters = as_mx_array(parameters, dtype=mx.float32)
+    counts = as_mx_array(counts, dtype=mx.int32)
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        msg = "positions must have shape (n_atoms, 3)"
+        raise ValueError(msg)
+    if velocities.shape != positions.shape or forces.shape != positions.shape:
+        msg = "positions, velocities, and forces must have matching shapes"
+        raise ValueError(msg)
+    atom_count = int(positions.shape[0])
+    if force_scale_over_mass.shape != (atom_count,) or thermal_scale.shape != (
+        atom_count,
+    ):
+        msg = "force_scale_over_mass and thermal_scale must have shape (n_atoms,)"
+        raise ValueError(msg)
+    if box.shape != (3,):
+        msg = "box must have shape (3,)"
+        raise ValueError(msg)
+    if parameters.shape != (3,):
+        msg = "parameters must have shape (3,)"
+        raise ValueError(msg)
+    if counts.shape != (1,):
+        msg = "counts must have shape (1,)"
+        raise ValueError(msg)
+    for name, value in (
+        ("seed_u32_0", seed_u32_0),
+        ("seed_u32_1", seed_u32_1),
+        ("step_u32", step_u32),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFFFFFF:
+            msg = f"{name} must be an unsigned 32-bit integer"
+            raise ValueError(msg)
+    if atom_count == 0:
+        return positions, velocities
+    rng_state = mx.array([seed_u32_0, seed_u32_1, step_u32], dtype=mx.uint32)
+    threads = min(256, atom_count)
+    next_positions, middle_velocities = _langevin_baoab_drift_counter_rng_kernel()(
+        inputs=[
+            positions,
+            velocities,
+            forces,
+            force_scale_over_mass,
+            thermal_scale,
+            box,
+            parameters,
+            counts,
+            rng_state,
+        ],
+        output_shapes=[positions.shape, velocities.shape],
+        output_dtypes=[positions.dtype, velocities.dtype],
+        grid=(atom_count, 1, 1),
+        threadgroup=(threads, 1, 1),
+    )
+    return next_positions, middle_velocities
+
+
+def metal_add_forces_and_velocity_kick(
+    indep_forces: mx.array,
+    dep_forces: mx.array,
+    velocities: mx.array,
+    half_dt_acc_scale: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Sum two force buffers and apply a half-step velocity kick in one kernel.
+
+    Args:
+        indep_forces: Neighbor-independent atomic forces with shape ``(n_atoms, 3)``.
+        dep_forces: Neighbor-dependent atomic forces with shape ``(n_atoms, 3)``.
+        velocities: Atomic velocities with shape ``(n_atoms, 3)``.
+        half_dt_acc_scale: Per-atom ``0.5 * dt * force_scale / mass`` factors
+            with shape ``(n_atoms,)`` or ``(n_atoms, 1)``.
+
+    Returns:
+        Tuple ``(total_forces, updated_velocities)``, each with shape
+        ``(n_atoms, 3)``.
+
+    Raises:
+        ValueError: If input array shapes are incompatible.
+    """
+
+    indep_forces = as_mx_array(indep_forces, dtype=mx.float32)
+    dep_forces = as_mx_array(dep_forces, dtype=mx.float32)
+    velocities = as_mx_array(velocities, dtype=mx.float32)
+    half_dt_acc_scale = as_mx_array(half_dt_acc_scale, dtype=mx.float32)
+    if indep_forces.ndim != 2 or indep_forces.shape[1] != 3:
+        msg = "indep_forces must have shape (n_atoms, 3)"
+        raise ValueError(msg)
+    if dep_forces.shape != indep_forces.shape or velocities.shape != indep_forces.shape:
+        msg = "indep_forces, dep_forces, and velocities must have matching shapes"
+        raise ValueError(msg)
+    atom_count = int(indep_forces.shape[0])
+    if half_dt_acc_scale.shape == (atom_count, 1):
+        half_dt_acc_scale = mx.reshape(half_dt_acc_scale, (atom_count,))
+    elif half_dt_acc_scale.shape != (atom_count,):
+        msg = "half_dt_acc_scale must have shape (n_atoms,) or (n_atoms, 1)"
+        raise ValueError(msg)
+    if atom_count == 0:
+        return mx.zeros_like(indep_forces), mx.zeros_like(velocities)
+    counts = mx.array([atom_count], dtype=mx.int32)
+    threads = min(256, atom_count)
+    total_forces, updated_velocities = _add_forces_and_velocity_kick_kernel()(
+        inputs=[
+            indep_forces,
+            dep_forces,
+            velocities,
+            half_dt_acc_scale,
+            counts,
+        ],
+        output_shapes=[indep_forces.shape, velocities.shape],
+        output_dtypes=[mx.float32, mx.float32],
+        grid=(atom_count, 1, 1),
+        threadgroup=(threads, 1, 1),
+    )
+    return total_forces, updated_velocities
+
+
 def aligned_topology_lj_scales(
     pairs: mx.array,
     excluded_pairs: mx.array,
@@ -7237,11 +8785,32 @@ def aligned_topology_lj_scales(
     return scales
 
 
+def _resolve_pme_inv_cell(
+    cell_lengths: mx.array,
+    inv_cell_lengths: mx.array | None,
+) -> mx.array:
+    """Validate orthorhombic cell lengths and return float32 reciprocals."""
+
+    cell_lengths = as_mx_array(cell_lengths, dtype=mx.float32)
+    if cell_lengths.shape != (3,):
+        msg = "cell_lengths must have shape (3,)"
+        raise ValueError(msg)
+    if inv_cell_lengths is None:
+        return 1.0 / cell_lengths
+    inv_cell = as_mx_array(inv_cell_lengths, dtype=mx.float32)
+    if inv_cell.shape != (3,):
+        msg = "inv_cell_lengths must have shape (3,)"
+        raise ValueError(msg)
+    return inv_cell
+
+
 def pme_order5_charge_grid(
     positions: mx.array,
     charges: mx.array,
     cell_lengths: mx.array,
     mesh_shape: tuple[int, int, int],
+    *,
+    inv_cell_lengths: mx.array | None = None,
 ) -> mx.array:
     """Spread particle charges onto a PME mesh with one Metal dispatch.
 
@@ -7250,6 +8819,8 @@ def pme_order5_charge_grid(
         charges: Per-atom charges with shape ``(n_atoms,)``.
         cell_lengths: Orthorhombic cell lengths with shape ``(3,)``.
         mesh_shape: Three positive PME mesh dimensions.
+        inv_cell_lengths: Optional precomputed ``1 / cell_lengths`` with
+            shape ``(3,)``.
 
     Returns:
         The float32 order-five B-spline charge grid.
@@ -7260,16 +8831,13 @@ def pme_order5_charge_grid(
 
     positions = as_mx_array(positions, dtype=mx.float32)
     charges = as_mx_array(charges, dtype=mx.float32)
-    cell_lengths = as_mx_array(cell_lengths, dtype=mx.float32)
+    inv_cell = _resolve_pme_inv_cell(cell_lengths, inv_cell_lengths)
     if positions.ndim != 2 or positions.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
     atom_count = int(positions.shape[0])
     if charges.shape != (atom_count,):
         msg = "charges must have shape (n_atoms,)"
-        raise ValueError(msg)
-    if cell_lengths.shape != (3,):
-        msg = "cell_lengths must have shape (3,)"
         raise ValueError(msg)
     if len(mesh_shape) != 3 or any(int(size) <= 0 for size in mesh_shape):
         msg = "mesh_shape must contain three positive dimensions"
@@ -7283,7 +8851,7 @@ def pme_order5_charge_grid(
         return mx.zeros(normalized_mesh, dtype=mx.float32)
     threads = min(256, work_items)
     (charge_grid,) = _pme_order5_spread_kernel()(
-        inputs=[positions, charges, cell_lengths, mesh, counts],
+        inputs=[positions, charges, inv_cell, mesh, counts],
         output_shapes=[(grid_size,)],
         output_dtypes=[mx.float32],
         grid=(work_items, 1, 1),
@@ -7298,6 +8866,8 @@ def pme_order5_energy_forces(
     charges: mx.array,
     potential_grid: mx.array,
     cell_lengths: mx.array,
+    *,
+    inv_cell_lengths: mx.array | None = None,
 ) -> tuple[mx.array, mx.array]:
     """Interpolate order-five PME energy and forces with one Metal dispatch.
 
@@ -7306,6 +8876,8 @@ def pme_order5_energy_forces(
         charges: Per-atom charges with shape ``(n_atoms,)``.
         potential_grid: Scalar three-dimensional reciprocal potential mesh.
         cell_lengths: Orthorhombic cell lengths with shape ``(3,)``.
+        inv_cell_lengths: Optional precomputed ``1 / cell_lengths`` with
+            shape ``(3,)``.
 
     Returns:
         Scalar reciprocal energy and ``(n_atoms, 3)`` forces.
@@ -7317,7 +8889,7 @@ def pme_order5_energy_forces(
     positions = as_mx_array(positions, dtype=mx.float32)
     charges = as_mx_array(charges, dtype=mx.float32)
     potential_grid = as_mx_array(potential_grid, dtype=mx.float32)
-    cell_lengths = as_mx_array(cell_lengths, dtype=mx.float32)
+    inv_cell = _resolve_pme_inv_cell(cell_lengths, inv_cell_lengths)
     if positions.ndim != 2 or positions.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
@@ -7327,9 +8899,6 @@ def pme_order5_energy_forces(
         raise ValueError(msg)
     if potential_grid.ndim != 3:
         msg = "potential_grid must be three-dimensional"
-        raise ValueError(msg)
-    if cell_lengths.shape != (3,):
-        msg = "cell_lengths must have shape (3,)"
         raise ValueError(msg)
     if atom_count == 0:
         return mx.array(0.0, dtype=mx.float32), mx.zeros_like(positions)
@@ -7341,7 +8910,7 @@ def pme_order5_energy_forces(
             positions,
             charges,
             potential_grid,
-            cell_lengths,
+            inv_cell,
             mesh,
             counts,
         ],
@@ -7349,23 +8918,24 @@ def pme_order5_energy_forces(
         output_dtypes=[mx.float32, mx.float32],
         grid=(atom_count, 1, 1),
         threadgroup=(threads, 1, 1),
-        init_value=0.0,
     )
     return mx.sum(atom_energy), forces
 
 
-def _pme_order5_forces(
+def _pme_order5_energy_forces_from_normalized_real_grid(
     positions: mx.array,
     charges: mx.array,
     potential_grid: mx.array,
     cell_lengths: mx.array,
-) -> mx.array:
-    """Interpolate order-five PME forces without producing particle energies."""
+    *,
+    inv_cell_lengths: mx.array | None = None,
+) -> tuple[mx.array, mx.array]:
+    """Interpolate energy and forces from a normalized real inverse FFT grid."""
 
     positions = as_mx_array(positions, dtype=mx.float32)
     charges = as_mx_array(charges, dtype=mx.float32)
     potential_grid = as_mx_array(potential_grid, dtype=mx.float32)
-    cell_lengths = as_mx_array(cell_lengths, dtype=mx.float32)
+    inv_cell = _resolve_pme_inv_cell(cell_lengths, inv_cell_lengths)
     if positions.ndim != 2 or positions.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
@@ -7376,8 +8946,51 @@ def _pme_order5_forces(
     if potential_grid.ndim != 3:
         msg = "potential_grid must be three-dimensional"
         raise ValueError(msg)
-    if cell_lengths.shape != (3,):
-        msg = "cell_lengths must have shape (3,)"
+    if atom_count == 0:
+        return mx.array(0.0, dtype=mx.float32), mx.zeros_like(positions)
+    mesh = mx.array(potential_grid.shape, dtype=mx.int32)
+    counts = mx.array([atom_count], dtype=mx.int32)
+    threads = min(256, atom_count)
+    atom_energy, forces = _pme_order5_normalized_real_grid_interpolate_kernel()(
+        inputs=[
+            positions,
+            charges,
+            potential_grid,
+            inv_cell,
+            mesh,
+            counts,
+        ],
+        output_shapes=[(atom_count,), (atom_count, 3)],
+        output_dtypes=[mx.float32, mx.float32],
+        grid=(atom_count, 1, 1),
+        threadgroup=(threads, 1, 1),
+    )
+    return mx.sum(atom_energy), forces
+
+
+def _pme_order5_forces(
+    positions: mx.array,
+    charges: mx.array,
+    potential_grid: mx.array,
+    cell_lengths: mx.array,
+    *,
+    inv_cell_lengths: mx.array | None = None,
+) -> mx.array:
+    """Interpolate order-five PME forces without producing particle energies."""
+
+    positions = as_mx_array(positions, dtype=mx.float32)
+    charges = as_mx_array(charges, dtype=mx.float32)
+    potential_grid = as_mx_array(potential_grid, dtype=mx.float32)
+    inv_cell = _resolve_pme_inv_cell(cell_lengths, inv_cell_lengths)
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        msg = "positions must have shape (n_atoms, 3)"
+        raise ValueError(msg)
+    atom_count = int(positions.shape[0])
+    if charges.shape != (atom_count,):
+        msg = "charges must have shape (n_atoms,)"
+        raise ValueError(msg)
+    if potential_grid.ndim != 3:
+        msg = "potential_grid must be three-dimensional"
         raise ValueError(msg)
     if atom_count == 0:
         return mx.zeros_like(positions)
@@ -7389,7 +9002,7 @@ def _pme_order5_forces(
             positions,
             charges,
             potential_grid,
-            cell_lengths,
+            inv_cell,
             mesh,
             counts,
         ],
@@ -7397,7 +9010,6 @@ def _pme_order5_forces(
         output_dtypes=[mx.float32],
         grid=(atom_count, 1, 1),
         threadgroup=(threads, 1, 1),
-        init_value=0.0,
     )
     return forces
 
@@ -7407,13 +9019,16 @@ def _pme_order5_forces_from_normalized_real_grid(
     charges: mx.array,
     potential_grid: mx.array,
     cell_lengths: mx.array,
+    *,
+    inv_cell_lengths: mx.array | None = None,
+    base_forces: mx.array | None = None,
 ) -> mx.array:
     """Interpolate forces directly from a normalized real inverse FFT grid."""
 
     positions = as_mx_array(positions, dtype=mx.float32)
     charges = as_mx_array(charges, dtype=mx.float32)
     potential_grid = as_mx_array(potential_grid, dtype=mx.float32)
-    cell_lengths = as_mx_array(cell_lengths, dtype=mx.float32)
+    inv_cell = _resolve_pme_inv_cell(cell_lengths, inv_cell_lengths)
     if positions.ndim != 2 or positions.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
@@ -7424,20 +9039,39 @@ def _pme_order5_forces_from_normalized_real_grid(
     if potential_grid.ndim != 3:
         msg = "potential_grid must be three-dimensional"
         raise ValueError(msg)
-    if cell_lengths.shape != (3,):
-        msg = "cell_lengths must have shape (3,)"
-        raise ValueError(msg)
+    if base_forces is not None:
+        base_forces = as_mx_array(base_forces, dtype=mx.float32)
+        if base_forces.shape != positions.shape:
+            msg = "base_forces must match positions"
+            raise ValueError(msg)
     if atom_count == 0:
-        return mx.zeros_like(positions)
+        return mx.zeros_like(positions) if base_forces is None else base_forces
     mesh = mx.array(potential_grid.shape, dtype=mx.int32)
     counts = mx.array([atom_count], dtype=mx.int32)
     threads = min(256, atom_count)
+    if base_forces is not None:
+        (forces,) = _pme_order5_normalized_real_grid_add_force_only_kernel()(
+            inputs=[
+                positions,
+                charges,
+                potential_grid,
+                inv_cell,
+                mesh,
+                counts,
+                base_forces,
+            ],
+            output_shapes=[(atom_count, 3)],
+            output_dtypes=[mx.float32],
+            grid=(atom_count, 1, 1),
+            threadgroup=(threads, 1, 1),
+        )
+        return forces
     (forces,) = _pme_order5_normalized_real_grid_force_only_kernel()(
         inputs=[
             positions,
             charges,
             potential_grid,
-            cell_lengths,
+            inv_cell,
             mesh,
             counts,
         ],
@@ -7445,7 +9079,6 @@ def _pme_order5_forces_from_normalized_real_grid(
         output_dtypes=[mx.float32],
         grid=(atom_count, 1, 1),
         threadgroup=(threads, 1, 1),
-        init_value=0.0,
     )
     return forces
 
@@ -7455,13 +9088,15 @@ def _pme_order5_forces_from_complex_grid(
     charges: mx.array,
     potential_grid: mx.array,
     cell_lengths: mx.array,
+    *,
+    inv_cell_lengths: mx.array | None = None,
 ) -> mx.array:
     """Interpolate forces directly from an unscaled complex inverse FFT grid."""
 
     positions = as_mx_array(positions, dtype=mx.float32)
     charges = as_mx_array(charges, dtype=mx.float32)
     potential_grid = as_mx_array(potential_grid, dtype=mx.complex64)
-    cell_lengths = as_mx_array(cell_lengths, dtype=mx.float32)
+    inv_cell = _resolve_pme_inv_cell(cell_lengths, inv_cell_lengths)
     if positions.ndim != 2 or positions.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
@@ -7471,9 +9106,6 @@ def _pme_order5_forces_from_complex_grid(
         raise ValueError(msg)
     if potential_grid.ndim != 3:
         msg = "potential_grid must be three-dimensional"
-        raise ValueError(msg)
-    if cell_lengths.shape != (3,):
-        msg = "cell_lengths must have shape (3,)"
         raise ValueError(msg)
     if atom_count == 0:
         return mx.zeros_like(positions)
@@ -7485,7 +9117,7 @@ def _pme_order5_forces_from_complex_grid(
             positions,
             charges,
             potential_grid,
-            cell_lengths,
+            inv_cell,
             mesh,
             counts,
         ],
@@ -7493,7 +9125,6 @@ def _pme_order5_forces_from_complex_grid(
         output_dtypes=[mx.float32],
         grid=(atom_count, 1, 1),
         threadgroup=(threads, 1, 1),
-        init_value=0.0,
     )
     return forces
 
@@ -7676,6 +9307,76 @@ def _fused_bonded_force_only(
             correction_lj_sigma,
             correction_lj_epsilon,
             mx.array([float(correction_coulomb_constant)], dtype=mx.float32),
+            count_array,
+        ],
+        output_shapes=[positions.shape],
+        output_dtypes=[mx.float32],
+        grid=(total_count, 1, 1),
+        threadgroup=(threads, 1, 1),
+        init_value=0.0,
+    )
+    return forces
+
+
+def _fused_bonded_force_only_prepared(
+    positions: mx.array,
+    box_lengths: mx.array,
+    bond_atoms_flat: mx.array,
+    bond_k: mx.array,
+    bond_length: mx.array,
+    angle_atoms_flat: mx.array,
+    angle_k: mx.array,
+    angle_target: mx.array,
+    dihedral_atoms_flat: mx.array,
+    dihedral_k: mx.array,
+    dihedral_periodicity: mx.array,
+    dihedral_phase: mx.array,
+    improper_atoms_flat: mx.array,
+    improper_k: mx.array,
+    improper_periodicity: mx.array,
+    improper_phase: mx.array,
+    cmap_atoms_flat: mx.array,
+    cmap_indices: mx.array,
+    cmap_coefficients_flat: mx.array,
+    correction_atoms_flat: mx.array,
+    correction_charge_products: mx.array,
+    correction_lj_sigma: mx.array,
+    correction_lj_epsilon: mx.array,
+    correction_coulomb: mx.array,
+    count_array: mx.array,
+    total_count: int,
+) -> mx.array:
+    """Dispatch the fused bonded force kernel from pre-flattened static buffers."""
+
+    if total_count == 0:
+        return mx.zeros_like(positions)
+    threads = min(256, total_count)
+    (forces,) = _fused_bonded_force_only_kernel()(
+        inputs=[
+            positions,
+            box_lengths,
+            bond_atoms_flat,
+            bond_k,
+            bond_length,
+            angle_atoms_flat,
+            angle_k,
+            angle_target,
+            dihedral_atoms_flat,
+            dihedral_k,
+            dihedral_periodicity,
+            dihedral_phase,
+            improper_atoms_flat,
+            improper_k,
+            improper_periodicity,
+            improper_phase,
+            cmap_atoms_flat,
+            cmap_indices,
+            cmap_coefficients_flat,
+            correction_atoms_flat,
+            correction_charge_products,
+            correction_lj_sigma,
+            correction_lj_epsilon,
+            correction_coulomb,
             count_array,
         ],
         output_shapes=[positions.shape],
@@ -8698,8 +10399,8 @@ def _interaction32_ordinary_mode_counts(
     *,
     search_radius: float,
     retain_modes: bool = True,
-) -> tuple[mx.array, mx.array | None]:
-    """Count ordinary modes and retain a packed two-bit membership cache."""
+) -> tuple[mx.array, mx.array | None, mx.array | None]:
+    """Count ordinary modes and retain a packed membership and bitset cache."""
 
     positions = as_mx_array(positions, dtype=mx.float32)
     atom_order = as_mx_array(atom_order, dtype=mx.int32)
@@ -8728,6 +10429,16 @@ def _interaction32_ordinary_mode_counts(
         raise ValueError("search_radius must be finite and positive")
     radius = float(search_radius)
     block_pair_count = block_count * (block_count - 1) // 2
+    chunk_words = max(1, (max(block_count - 1, 0) + 31) // 32)
+    if block_count == 0:
+        empty_counts = mx.zeros((0, 3), dtype=mx.int32)
+        if retain_modes:
+            return (
+                empty_counts,
+                mx.zeros((0,), dtype=mx.uint32),
+                mx.zeros((0, chunk_words), dtype=mx.uint32),
+            )
+        return empty_counts, None, None
     inputs = [
         positions,
         atom_order,
@@ -8737,27 +10448,31 @@ def _interaction32_ordinary_mode_counts(
         special_pair_words,
         box,
         mx.array([radius, radius * radius], dtype=mx.float32),
-        mx.array([block_count], dtype=mx.int32),
+        mx.array([block_count, chunk_words], dtype=mx.int32),
     ]
     if retain_modes:
-        mode_counts, mode_words = _interaction32_ordinary_cached_count_kernel()(
-            inputs=inputs,
-            output_shapes=[(block_count, 3), (2 * block_pair_count,)],
-            output_dtypes=[mx.int32, mx.uint32],
-            grid=(block_count * 32, 1, 1),
-            threadgroup=(32, 1, 1),
-            init_value=0,
+        mode_counts, mode_words, active_pair_words = (
+            _interaction32_ordinary_cached_count_kernel()(
+                inputs=inputs,
+                output_shapes=[
+                    (block_count, 3),
+                    (2 * block_pair_count,),
+                    (block_count, chunk_words),
+                ],
+                output_dtypes=[mx.int32, mx.uint32, mx.uint32],
+                grid=(block_count * 32, 1, 1),
+                threadgroup=(32, 1, 1),
+            )
         )
-        return mode_counts, mode_words
+        return mode_counts, mode_words, active_pair_words
     (mode_counts,) = _interaction32_ordinary_count_kernel()(
         inputs=inputs,
         output_shapes=[(block_count, 3)],
         output_dtypes=[mx.int32],
         grid=(block_count * 32, 1, 1),
         threadgroup=(32, 1, 1),
-        init_value=0,
     )
-    return mode_counts, None
+    return mode_counts, None, None
 
 
 def _interaction32_ordinary_scatter_sized(
@@ -8774,6 +10489,7 @@ def _interaction32_ordinary_scatter_sized(
     *,
     search_radius: float,
     accepted_tile_count: int,
+    active_pair_words: mx.array | None = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Scatter compact ordinary rows from packed two-bit membership modes."""
 
@@ -8785,6 +10501,8 @@ def _interaction32_ordinary_scatter_sized(
     special_pair_words = as_mx_array(special_pair_words, dtype=mx.uint32)
     if mode_words is not None:
         mode_words = as_mx_array(mode_words, dtype=mx.uint32)
+    if active_pair_words is not None:
+        active_pair_words = as_mx_array(active_pair_words, dtype=mx.uint32)
     mode_tile_counts = as_mx_array(mode_tile_counts, dtype=mx.int32)
     mode_tile_prefix = as_mx_array(mode_tile_prefix, dtype=mx.int32)
     box = as_mx_array(box_lengths_and_inverses, dtype=mx.float32)
@@ -8794,6 +10512,7 @@ def _interaction32_ordinary_scatter_sized(
         raise ValueError("atom_order must be a padded vector divisible by 32")
     block_count = int(atom_order.shape[0]) // 32
     block_pair_count = block_count * (block_count - 1) // 2
+    chunk_words = max(1, (max(block_count - 1, 0) + 31) // 32)
     run_shape = (block_count * 3,)
     if mode_tile_counts.shape != run_shape or mode_tile_prefix.shape != run_shape:
         raise ValueError("mode tile counts and prefixes must have shape (3*n_blocks,)")
@@ -8808,6 +10527,11 @@ def _interaction32_ordinary_scatter_sized(
         raise ValueError("special_pair_words must cover the dense block-code space")
     if mode_words is not None and mode_words.shape != (2 * block_pair_count,):
         raise ValueError("mode_words must store two packed words per block pair")
+    if active_pair_words is not None and active_pair_words.shape != (
+        block_count,
+        chunk_words,
+    ):
+        raise ValueError("active_pair_words must match the block chunk bitset shape")
     if box.shape != (6,):
         raise ValueError("box_lengths_and_inverses must have shape (6,)")
     if not isfinite(float(search_radius)) or search_radius <= 0.0:
@@ -8820,14 +10544,15 @@ def _interaction32_ordinary_scatter_sized(
             mx.zeros((0, 32), dtype=mx.int32),
             mx.zeros((0,), dtype=mx.int32),
         )
-    if mode_words is not None:
+    if mode_words is not None and active_pair_words is not None:
         return _interaction32_ordinary_cached_scatter_kernel()(
             inputs=[
                 block_traversal,
                 mode_words,
+                active_pair_words,
                 mode_tile_counts,
                 mode_tile_prefix,
-                mx.array([block_count], dtype=mx.int32),
+                mx.array([block_count, chunk_words], dtype=mx.int32),
             ],
             output_shapes=[
                 (accepted_tile_count,),
@@ -9368,7 +11093,7 @@ def _interaction32_pme_direct_force_only(
     return forces
 
 
-def _interaction32_fused_half_pme_direct_force_only(
+def _interaction32_fused_half_prepare_dispatch(
     positions: mx.array,
     atom_order: mx.array,
     ordinary_left_blocks: mx.array,
@@ -9393,13 +11118,15 @@ def _interaction32_fused_half_pme_direct_force_only(
     one_four_scale: float,
     coulomb_constant: float,
     alpha: float,
-    atom_type_ids: mx.array | None = None,
-    nbfix_type_sigma: mx.array | None = None,
-    nbfix_type_epsilon: mx.array | None = None,
-    nbfix_type_count: int = 0,
-    _simdgroups_per_threadgroup: int = _INTERACTION32_GROUPS_PER_THREADGROUP,
-) -> mx.array:
-    """Evaluate fused 16-atom memberships with one right-force write."""
+    atom_type_ids: mx.array | None,
+    nbfix_type_sigma: mx.array | None,
+    nbfix_type_epsilon: mx.array | None,
+    nbfix_type_count: int,
+    _simdgroups_per_threadgroup: int,
+    _cached_params: mx.array | None,
+    _cached_counts: mx.array | None,
+) -> tuple[mx.array, list[mx.array], bool, int, int]:
+    """Validate and assemble dispatch inputs for fused-half direct kernels."""
 
     positions = as_mx_array(positions, dtype=mx.float32)
     atom_order = as_mx_array(atom_order, dtype=mx.int32)
@@ -9478,62 +11205,68 @@ def _interaction32_fused_half_pme_direct_force_only(
             raise ValueError("NBFIX tables must have shape (nbfix_type_count ** 2,)")
     elif nbfix_type_count != 0:
         raise ValueError("nbfix_type_count requires NBFIX interaction inputs")
-    if not isfinite(float(cutoff)) or cutoff <= 0.0:
-        raise ValueError("cutoff must be finite and positive")
-    if not isfinite(float(alpha)) or alpha <= 0.0:
-        raise ValueError("alpha must be finite and positive")
-    if not isfinite(float(coulomb_constant)):
-        raise ValueError("coulomb_constant must be finite")
-    if not isfinite(float(one_four_scale)) or one_four_scale < 0.0:
-        raise ValueError("one_four_scale must be finite and non-negative")
     if not 1 <= _simdgroups_per_threadgroup <= _INTERACTION32_GROUPS_PER_THREADGROUP:
         raise ValueError("SIMD groups per threadgroup must be between one and four")
-    cutoff_value = float(cutoff)
-    if switch_distance is not None and (
-        not isfinite(float(switch_distance))
-        or float(switch_distance) < 0.0
-        or float(switch_distance) >= cutoff_value
-    ):
-        raise ValueError("switch_distance must be finite, non-negative, and below cutoff")
 
-    switch_value = 0.0 if switch_distance is None else float(switch_distance)
-    switch_width = 1.0 if switch_distance is None else cutoff_value - switch_value
-    alpha_value = float(alpha)
-    parameter_values = [
-        cutoff_value * cutoff_value,
-        float(bool(shift)),
-        float(switch_distance is not None),
-        switch_value,
-        switch_width,
-        cutoff_value,
-        float(coulomb_constant),
-        alpha_value,
-        2.0 * alpha_value / sqrt(pi),
-        1.0 / switch_width,
-        float(one_four_scale),
-    ]
-    if has_nbfix:
-        parameter_values.append(float(nbfix_type_count))
-    params = mx.array(parameter_values, dtype=mx.float32)
-    counts = mx.array(
-        [
-            ordinary_group_count,
-            special_count,
-            padded_count,
-            atom_count,
-            _simdgroups_per_threadgroup,
-            16,
-        ],
-        dtype=mx.int32,
-    )
+    if _cached_params is not None:
+        params = _cached_params
+    else:
+        if not isfinite(float(cutoff)) or cutoff <= 0.0:
+            raise ValueError("cutoff must be finite and positive")
+        if not isfinite(float(alpha)) or alpha <= 0.0:
+            raise ValueError("alpha must be finite and positive")
+        if not isfinite(float(coulomb_constant)):
+            raise ValueError("coulomb_constant must be finite")
+        if not isfinite(float(one_four_scale)) or one_four_scale < 0.0:
+            raise ValueError("one_four_scale must be finite and non-negative")
+        cutoff_value = float(cutoff)
+        if switch_distance is not None and (
+            not isfinite(float(switch_distance))
+            or float(switch_distance) < 0.0
+            or float(switch_distance) >= cutoff_value
+        ):
+            raise ValueError(
+                "switch_distance must be finite, non-negative, and below cutoff"
+            )
+        switch_value = 0.0 if switch_distance is None else float(switch_distance)
+        switch_width = 1.0 if switch_distance is None else cutoff_value - switch_value
+        alpha_value = float(alpha)
+        parameter_values = [
+            cutoff_value * cutoff_value,
+            float(bool(shift)),
+            float(switch_distance is not None),
+            switch_value,
+            switch_width,
+            cutoff_value,
+            float(coulomb_constant),
+            alpha_value,
+            2.0 * alpha_value / sqrt(pi),
+            1.0 / switch_width,
+            float(one_four_scale),
+        ]
+        if has_nbfix:
+            parameter_values.append(float(nbfix_type_count))
+        params = mx.array(parameter_values, dtype=mx.float32)
+
+    if (
+        _cached_counts is not None
+        and _simdgroups_per_threadgroup == _INTERACTION32_GROUPS_PER_THREADGROUP
+    ):
+        counts = _cached_counts
+    else:
+        counts = mx.array(
+            [
+                ordinary_group_count,
+                special_count,
+                padded_count,
+                atom_count,
+                _simdgroups_per_threadgroup,
+                16,
+            ],
+            dtype=mx.int32,
+        )
     work_count = ordinary_group_count + special_count
-    if work_count == 0:
-        return mx.zeros(positions.shape, dtype=mx.float32)
-    threadgroups = (
-        work_count + _simdgroups_per_threadgroup - 1
-    ) // _simdgroups_per_threadgroup
-    dispatch_width = 32 * _simdgroups_per_threadgroup
-    inputs = [
+    inputs: list[mx.array] = [
         positions,
         atom_order,
         half_sigma,
@@ -9541,6 +11274,9 @@ def _interaction32_fused_half_pme_direct_force_only(
         charges,
     ]
     if has_nbfix:
+        assert atom_type_ids is not None
+        assert nbfix_type_sigma is not None
+        assert nbfix_type_epsilon is not None
         inputs.extend((atom_type_ids, nbfix_type_sigma, nbfix_type_epsilon))
     inputs.extend(
         (
@@ -9560,6 +11296,82 @@ def _interaction32_fused_half_pme_direct_force_only(
             counts,
         )
     )
+    return positions, inputs, has_nbfix, work_count, _simdgroups_per_threadgroup
+
+
+def _interaction32_fused_half_pme_direct_force_only(
+    positions: mx.array,
+    atom_order: mx.array,
+    ordinary_left_blocks: mx.array,
+    ordinary_right_atoms: mx.array,
+    ordinary_half_modes: mx.array,
+    ordinary_group_starts: mx.array,
+    ordinary_group_counts: mx.array,
+    special_left_blocks: mx.array,
+    special_left_slices: mx.array,
+    special_right_atoms: mx.array,
+    special_work_lj_enabled: mx.array,
+    special_work_lj_one_four: mx.array,
+    special_diagonal: mx.array,
+    box_lengths_and_inverses: mx.array,
+    half_sigma: mx.array,
+    sqrt_epsilon: mx.array,
+    charges: mx.array,
+    *,
+    cutoff: float,
+    shift: bool,
+    switch_distance: float | None,
+    one_four_scale: float,
+    coulomb_constant: float,
+    alpha: float,
+    atom_type_ids: mx.array | None = None,
+    nbfix_type_sigma: mx.array | None = None,
+    nbfix_type_epsilon: mx.array | None = None,
+    nbfix_type_count: int = 0,
+    _simdgroups_per_threadgroup: int = _INTERACTION32_GROUPS_PER_THREADGROUP,
+    _cached_params: mx.array | None = None,
+    _cached_counts: mx.array | None = None,
+) -> mx.array:
+    """Evaluate fused 16-atom memberships with one right-force write."""
+
+    positions, inputs, has_nbfix, work_count, groups_per_tg = (
+        _interaction32_fused_half_prepare_dispatch(
+            positions,
+            atom_order,
+            ordinary_left_blocks,
+            ordinary_right_atoms,
+            ordinary_half_modes,
+            ordinary_group_starts,
+            ordinary_group_counts,
+            special_left_blocks,
+            special_left_slices,
+            special_right_atoms,
+            special_work_lj_enabled,
+            special_work_lj_one_four,
+            special_diagonal,
+            box_lengths_and_inverses,
+            half_sigma,
+            sqrt_epsilon,
+            charges,
+            cutoff=cutoff,
+            shift=shift,
+            switch_distance=switch_distance,
+            one_four_scale=one_four_scale,
+            coulomb_constant=coulomb_constant,
+            alpha=alpha,
+            atom_type_ids=atom_type_ids,
+            nbfix_type_sigma=nbfix_type_sigma,
+            nbfix_type_epsilon=nbfix_type_epsilon,
+            nbfix_type_count=nbfix_type_count,
+            _simdgroups_per_threadgroup=_simdgroups_per_threadgroup,
+            _cached_params=_cached_params,
+            _cached_counts=_cached_counts,
+        )
+    )
+    if work_count == 0:
+        return mx.zeros(positions.shape, dtype=mx.float32)
+    threadgroups = (work_count + groups_per_tg - 1) // groups_per_tg
+    dispatch_width = 32 * groups_per_tg
     kernel = (
         _interaction32_fused_half_nbfix_canonical_force_kernel()
         if has_nbfix
@@ -9574,6 +11386,104 @@ def _interaction32_fused_half_pme_direct_force_only(
         init_value=0.0,
     )
     return forces
+
+
+def _interaction32_fused_half_pme_direct_energy_forces(
+    positions: mx.array,
+    atom_order: mx.array,
+    ordinary_left_blocks: mx.array,
+    ordinary_right_atoms: mx.array,
+    ordinary_half_modes: mx.array,
+    ordinary_group_starts: mx.array,
+    ordinary_group_counts: mx.array,
+    special_left_blocks: mx.array,
+    special_left_slices: mx.array,
+    special_right_atoms: mx.array,
+    special_work_lj_enabled: mx.array,
+    special_work_lj_one_four: mx.array,
+    special_diagonal: mx.array,
+    box_lengths_and_inverses: mx.array,
+    half_sigma: mx.array,
+    sqrt_epsilon: mx.array,
+    charges: mx.array,
+    *,
+    cutoff: float,
+    shift: bool,
+    switch_distance: float | None,
+    one_four_scale: float,
+    coulomb_constant: float,
+    alpha: float,
+    atom_type_ids: mx.array | None = None,
+    nbfix_type_sigma: mx.array | None = None,
+    nbfix_type_epsilon: mx.array | None = None,
+    nbfix_type_count: int = 0,
+    return_components: bool = False,
+    _simdgroups_per_threadgroup: int = _INTERACTION32_GROUPS_PER_THREADGROUP,
+    _cached_params: mx.array | None = None,
+    _cached_counts: mx.array | None = None,
+) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, mx.array]:
+    """Evaluate direct-space energy and forces from a fused-half schedule."""
+
+    positions, inputs, has_nbfix, work_count, groups_per_tg = (
+        _interaction32_fused_half_prepare_dispatch(
+            positions,
+            atom_order,
+            ordinary_left_blocks,
+            ordinary_right_atoms,
+            ordinary_half_modes,
+            ordinary_group_starts,
+            ordinary_group_counts,
+            special_left_blocks,
+            special_left_slices,
+            special_right_atoms,
+            special_work_lj_enabled,
+            special_work_lj_one_four,
+            special_diagonal,
+            box_lengths_and_inverses,
+            half_sigma,
+            sqrt_epsilon,
+            charges,
+            cutoff=cutoff,
+            shift=shift,
+            switch_distance=switch_distance,
+            one_four_scale=one_four_scale,
+            coulomb_constant=coulomb_constant,
+            alpha=alpha,
+            atom_type_ids=atom_type_ids,
+            nbfix_type_sigma=nbfix_type_sigma,
+            nbfix_type_epsilon=nbfix_type_epsilon,
+            nbfix_type_count=nbfix_type_count,
+            _simdgroups_per_threadgroup=_simdgroups_per_threadgroup,
+            _cached_params=_cached_params,
+            _cached_counts=_cached_counts,
+        )
+    )
+    if work_count == 0:
+        zero = mx.array(0.0, dtype=mx.float32)
+        forces = mx.zeros(positions.shape, dtype=mx.float32)
+        if return_components:
+            return zero, zero, forces
+        return zero, forces
+    threadgroups = (work_count + groups_per_tg - 1) // groups_per_tg
+    dispatch_width = 32 * groups_per_tg
+    kernel = (
+        _interaction32_fused_half_nbfix_canonical_energy_force_kernel()
+        if has_nbfix
+        else _interaction32_fused_half_canonical_energy_force_kernel()
+    )
+    forces, energy_out = kernel(
+        inputs=inputs,
+        output_shapes=[positions.shape, (2,)],
+        output_dtypes=[mx.float32, mx.float32],
+        grid=(threadgroups * dispatch_width, 1, 1),
+        threadgroup=(dispatch_width, 1, 1),
+        init_value=0.0,
+    )
+    lj_energy = energy_out[0]
+    coulomb_energy = energy_out[1]
+    if return_components:
+        return lj_energy, coulomb_energy, forces
+    return lj_energy + coulomb_energy, forces
 
 
 def _owner_compute32_pme_direct_force_only(
