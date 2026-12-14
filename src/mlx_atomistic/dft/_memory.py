@@ -7,8 +7,33 @@ from contextlib import contextmanager
 
 import mlx.core as mx
 
+from mlx_atomistic.core import _bounded_metal_limit_bytes, _metal_working_set_bytes
+
 _DFT_MEMORY_LIMIT_BYTES = 40_000_000_000
+_DFT_MIN_MEMORY_LIMIT_BYTES = 2_000_000_000
+_DFT_MEMORY_WORKING_SET_FRACTION = 0.80
 _DFT_CACHE_LIMIT_BYTES = 4_000_000_000
+_DFT_MIN_CACHE_LIMIT_BYTES = 256_000_000
+_DFT_CACHE_WORKING_SET_FRACTION = 0.125
+
+
+def _effective_dft_allocator_limits() -> tuple[int, int]:
+    """Compute physical-RAM-aware Metal memory and cache limits for DFT."""
+
+    working_set = _metal_working_set_bytes()
+    memory_limit = _bounded_metal_limit_bytes(
+        cap_bytes=_DFT_MEMORY_LIMIT_BYTES,
+        fraction=_DFT_MEMORY_WORKING_SET_FRACTION,
+        floor_bytes=_DFT_MIN_MEMORY_LIMIT_BYTES,
+        working_set_bytes=working_set,
+    )
+    cache_limit = _bounded_metal_limit_bytes(
+        cap_bytes=_DFT_CACHE_LIMIT_BYTES,
+        fraction=_DFT_CACHE_WORKING_SET_FRACTION,
+        floor_bytes=_DFT_MIN_CACHE_LIMIT_BYTES,
+        working_set_bytes=working_set,
+    )
+    return memory_limit, cache_limit
 
 
 @contextmanager
@@ -23,9 +48,10 @@ def _bounded_dft_allocator() -> Iterator[None]:
     except RuntimeError:
         yield
         return
-    previous_memory = mx.set_memory_limit(_DFT_MEMORY_LIMIT_BYTES)
+    memory_limit, cache_limit = _effective_dft_allocator_limits()
+    previous_memory = mx.set_memory_limit(memory_limit)
     try:
-        previous_cache = mx.set_cache_limit(_DFT_CACHE_LIMIT_BYTES)
+        previous_cache = mx.set_cache_limit(cache_limit)
     except Exception:
         mx.set_memory_limit(previous_memory)
         raise

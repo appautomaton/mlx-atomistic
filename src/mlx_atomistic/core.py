@@ -25,6 +25,63 @@ _TRICLINIC_IMAGE_OFFSETS_NP = np.asarray(
 )
 
 
+def _metal_working_set_bytes() -> int | None:
+    """Return the active Metal working-set size in bytes, or physical RAM."""
+
+    info: dict[str, object] | None = None
+    device_info = getattr(mx, "device_info", None)
+    if callable(device_info):
+        try:
+            candidate = device_info()
+            if isinstance(candidate, dict):
+                info = candidate
+        except RuntimeError:
+            info = None
+    if info is None:
+        metal = getattr(mx, "metal", None)
+        metal_info = getattr(metal, "device_info", None)
+        if callable(metal_info):
+            try:
+                candidate = metal_info()
+                if isinstance(candidate, dict):
+                    info = candidate
+            except RuntimeError:
+                info = None
+    if info is not None:
+        for key in ("max_recommended_working_set_size", "max_buffer_length", "memory_size"):
+            raw = info.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+                return int(raw)
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return int(pages * page_size)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _bounded_metal_limit_bytes(
+    *,
+    cap_bytes: int,
+    fraction: float,
+    floor_bytes: int,
+    working_set_bytes: int | None = None,
+) -> int:
+    """Scale a Metal byte cap to physical unified memory with a safe floor."""
+
+    working_set = (
+        _metal_working_set_bytes()
+        if working_set_bytes is None
+        else int(working_set_bytes)
+    )
+    if working_set is None or working_set <= 0:
+        return cap_bytes
+    scaled = int(fraction * working_set)
+    return min(cap_bytes, max(floor_bytes, scaled))
+
+
 def use_cpu_device() -> None:
     """Route subsequent MLX operations to the CPU device.
 

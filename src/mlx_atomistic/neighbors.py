@@ -25,7 +25,7 @@ from mlx_atomistic.cell_list import (
     build_periodic_pair_list,
     estimate_pair_list_bytes,
 )
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.core import Cell, _bounded_metal_limit_bytes, as_mx_array
 from mlx_atomistic.interaction_engine import (
     _DeviceFusedHalfSchedule32,
 )
@@ -94,6 +94,8 @@ _INTERACTION32_TWO_LEVEL_MIN_GENERATION_UPDATES = 24
 # occupancy cannot serialize the direct-grouped scatter.
 _MLX_CELL_TILE_LEFT_GROUPED_SCATTER_MAX_BLOCKS_PER_CELL = 8
 _MLX_MD_CACHE_LIMIT_BYTES = 4_000_000_000
+_MLX_MD_MIN_CACHE_LIMIT_BYTES = 256_000_000
+_MLX_MD_CACHE_WORKING_SET_FRACTION = 0.125
 # Default neighbor backend for systems above the dense-pair limit. Measured on
 # M5 Max (4k/16k/50k LJ, 2026-06-18): compacting candidates to real pairs
 # ("mlx_cell_pairs") beats the fixed-shape padded-block path ("mlx_cell_blocks")
@@ -242,6 +244,16 @@ def _inventory_sample_summary(
     return summary
 
 
+def _effective_metal_md_cache_limit_bytes() -> int:
+    """Compute the physical-RAM-aware Metal buffer cache limit for MD."""
+
+    return _bounded_metal_limit_bytes(
+        cap_bytes=_MLX_MD_CACHE_LIMIT_BYTES,
+        fraction=_MLX_MD_CACHE_WORKING_SET_FRACTION,
+        floor_bytes=_MLX_MD_MIN_CACHE_LIMIT_BYTES,
+    )
+
+
 @contextmanager
 def _bounded_metal_md_cache() -> Iterator[None]:
     """Bound reusable Metal buffers for one MD execution and restore policy."""
@@ -249,7 +261,7 @@ def _bounded_metal_md_cache() -> Iterator[None]:
     if not _uses_metal_device():
         yield
         return
-    previous_limit = mx.set_cache_limit(_MLX_MD_CACHE_LIMIT_BYTES)
+    previous_limit = mx.set_cache_limit(_effective_metal_md_cache_limit_bytes())
     token = _MLX_MD_CACHE_POLICY_ACTIVE.set(True)
     try:
         yield

@@ -1212,3 +1212,43 @@ def test_spatial_binners_clamp_unwrapped_negative_boundary_coordinates():
         search_radius=search_radius,
     )
     assert sorted(order.tolist()) == [0, 1, 2]
+
+
+@pytest.mark.parametrize(
+    ("working_set", "expected_cache"),
+    [
+        (16_000_000_000, 2_000_000_000),
+        (24_000_000_000, 3_000_000_000),
+        (115_448_725_504, 4_000_000_000),
+        (512_000_000, 256_000_000),
+    ],
+)
+def test_bounded_metal_md_cache_scales_to_working_set(
+    monkeypatch,
+    working_set: int,
+    expected_cache: int,
+):
+    from mlx_atomistic import neighbors as neighbors_mod
+
+    state = {"cache": 8_000_000_000}
+    monkeypatch.setattr(neighbors_mod, "_uses_metal_device", lambda: True)
+    monkeypatch.setattr(
+        neighbors_mod.mx,
+        "device_info",
+        lambda: {"max_recommended_working_set_size": working_set},
+        raising=False,
+    )
+
+    def set_cache_limit(value: int) -> int:
+        previous = state["cache"]
+        state["cache"] = value
+        return previous
+
+    monkeypatch.setattr(neighbors_mod.mx, "set_cache_limit", set_cache_limit)
+
+    with neighbors_mod._bounded_metal_md_cache():
+        assert state["cache"] == expected_cache
+        if working_set >= 2_000_000_000:
+            assert state["cache"] < working_set
+
+    assert state["cache"] == 8_000_000_000

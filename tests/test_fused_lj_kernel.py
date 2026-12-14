@@ -53,6 +53,7 @@ from mlx_atomistic.neighbors import (
     NeighborListManager,
     NeighborTiles,
     _bounded_metal_md_cache,
+    _effective_metal_md_cache_limit_bytes,
     _profile_mlx_cell_tile_rebuilds,
     build_neighbor_list,
 )
@@ -1743,7 +1744,8 @@ def test_md_cache_scope_bounds_allocator_without_clearing_each_rebuild(monkeypat
         manager.update(positions)
 
     assert clear_calls == 0
-    assert cache_transitions[0][0] == _MLX_MD_CACHE_LIMIT_BYTES
+    assert cache_transitions[0][0] == _effective_metal_md_cache_limit_bytes()
+    assert cache_transitions[0][0] <= _MLX_MD_CACHE_LIMIT_BYTES
     assert cache_transitions[1][0] == cache_transitions[0][1]
     assert len(cache_transitions) == 2
 
