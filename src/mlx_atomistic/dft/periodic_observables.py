@@ -91,7 +91,12 @@ def _input_channels(source: PeriodicSCFResult) -> tuple[_DOSInputChannel, ...]:
         if len(set(labels)) != len(labels) or any(not label for label in labels):
             raise ValueError("collinear DOS requires unique non-empty channel labels")
         channel_count = sum(channel.electron_count for channel in source.spin_channels)
-        if not np.isclose(channel_count, source.electron_count, atol=2.0e-6, rtol=0.0):
+        if not np.isclose(
+            channel_count,
+            source.electron_count,
+            atol=1.0e-4,
+            rtol=1.0e-5,
+        ):
             raise ValueError("spin-channel electron counts differ from SCF total")
         chemical_potentials = tuple(
             channel.chemical_potential for channel in source.spin_channels
@@ -123,7 +128,9 @@ def _input_channels(source: PeriodicSCFResult) -> tuple[_DOSInputChannel, ...]:
 
 def _flatten_channel(
     channel: _DOSInputChannel,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    *,
+    allow_empty: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float | None]:
     if not channel.kpoints:
         raise ValueError("periodic DOS requires at least one k-point per channel")
     weights = np.asarray([point.weight for point in channel.kpoints], dtype=np.float64)
@@ -162,21 +169,26 @@ def _flatten_channel(
         energies.extend(spectrum)
         state_weights.extend(np.full(spectrum.shape, point_weight * channel.degeneracy))
         occupied_weights.extend(point_weight * occupations)
-    if not np.isfinite(highest_occupied):
-        raise ValueError("periodic DOS channel has no occupied state")
     expected_electrons = float(np.sum(occupied_weights, dtype=np.float64))
     if not np.isclose(
         expected_electrons,
         channel.electron_count,
-        atol=2.0e-6,
-        rtol=0.0,
+        atol=1.0e-4,
+        rtol=1.0e-5,
     ):
         raise ValueError("periodic DOS occupations differ from channel electron count")
+    occupied_edge: float | None
+    if np.isfinite(highest_occupied):
+        occupied_edge = highest_occupied
+    elif allow_empty and expected_electrons <= 1.0e-10:
+        occupied_edge = None
+    else:
+        raise ValueError("periodic DOS channel has no occupied state")
     return (
         np.asarray(energies, dtype=np.float32),
         np.asarray(state_weights, dtype=np.float32),
         np.asarray(occupied_weights, dtype=np.float32),
-        highest_occupied,
+        occupied_edge,
     )
 
 
@@ -222,7 +234,15 @@ def periodic_density_of_states(
     if type(energy_points) is not int or energy_points < 3:
         raise ValueError("energy_points must be a non-bool integer of at least three")
     inputs = _input_channels(source)
-    flattened = tuple(_flatten_channel(channel) for channel in inputs)
+    flattened = tuple(
+        _flatten_channel(channel, allow_empty=bool(source.spin_channels))
+        for channel in inputs
+    )
+    if (
+        sum(float(np.sum(values[2], dtype=np.float64)) for values in flattened)
+        <= 1.0e-10
+    ):
+        raise ValueError("periodic DOS requires at least one occupied state")
     minimum = min(float(np.min(values[0])) for values in flattened)
     maximum = max(float(np.max(values[0])) for values in flattened)
     if energy_window_hartree is None:

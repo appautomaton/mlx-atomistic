@@ -821,6 +821,12 @@ class PeriodicSCFResult:
         sequence neither materializes nor retains partner coefficients.
         """
 
+        if self.spin_channels:
+            msg = (
+                "continuation_coefficients is only defined for unpolarized SCF "
+                "results. Use checkpoint resume for collinear spin continuation."
+            )
+            raise ValueError(msg)
         if self.time_reversal_ownership is None:
             return tuple(item.eigen._compact_coefficients for item in self.kpoints)
         owned = {

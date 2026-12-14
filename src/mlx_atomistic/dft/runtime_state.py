@@ -98,6 +98,15 @@ def serialize_periodic_scf_state(result: Any) -> dict[str, bytes]:
         Relative payload names mapped to deterministic bytes.
     """
 
+    if getattr(result, "spin_channels", ()):
+        msg = (
+            "serialize_periodic_scf_state does not support collinear spin "
+            "results. Use periodic SCF checkpoints for spin state persistence."
+        )
+        raise ValueError(msg)
+    if not result.kpoints:
+        msg = "serialize_periodic_scf_state requires at least one k-point"
+        raise ValueError(msg)
     owned_lanes = []
     owned_states = []
     topology = result.time_reversal_ownership

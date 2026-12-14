@@ -526,14 +526,29 @@ def periodic_scf_calculation_contract(
             stable production-PBE identity.
     """
 
+    from mlx_atomistic.dft._periodic_scf_engine import _default_periodic_band_count
     from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 
     scf_config = PeriodicSCFConfig() if config is None else config
-    bands = int(round(system.electron_count / 2.0)) if n_bands is None else n_bands
-    if xc_functional is not None and type(xc_functional) is not (ProductionPBEExchangeCorrelation):
+    bands = (
+        _default_periodic_band_count(system, scf_config)
+        if n_bands is None
+        else n_bands
+    )
+    if scf_config.spin is not None and xc_functional is not None:
+        msg = "collinear spin does not accept an unpolarized xc_functional"
+        raise ValueError(msg)
+    if xc_functional is not None and type(xc_functional) is not (
+        ProductionPBEExchangeCorrelation
+    ):
         msg = "periodic checkpointing supports only the stable production PBE path"
         raise ValueError(msg)
     mesh_payload = kpoint_mesh.to_dict()
+    xc_identifier = (
+        "production-spin-pbe-v1"
+        if scf_config.spin is not None
+        else "production-pbe-v1"
+    )
     return {
         "schema_version": _CALCULATION_CONTRACT_SCHEMA,
         "system": {
@@ -557,7 +572,7 @@ def periodic_scf_calculation_contract(
             for point in mesh_payload["points"]
         ],
         "point_group_symmetry": mesh_payload.get("point_group_symmetry"),
-        "xc_functional": "production-pbe-v1",
+        "xc_functional": xc_identifier,
         "config": _config_payload(scf_config),
         "precision": "complex64/float32",
         "selected_device": str(mx.default_device()),

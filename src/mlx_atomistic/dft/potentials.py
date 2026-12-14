@@ -10,7 +10,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.core import as_mx_array
-from mlx_atomistic.dft.density import density_from_orbitals
+from mlx_atomistic.dft.density import density_from_orbitals, normalize_orbitals
 from mlx_atomistic.dft.fft import fft3, ifft3
 from mlx_atomistic.dft.grids import RealSpaceGrid, ReciprocalGrid
 from mlx_atomistic.dft.xc import (
@@ -248,7 +248,8 @@ def density_from_normalized_orbitals(
         The electron density ``ρ = Σᵢ fᵢ |ψᵢ|²`` on the grid, shape ``grid.shape``.
     """
 
-    return density_from_orbitals(orbitals, grid, occupations=occupations)
+    normalized = normalize_orbitals(orbitals, grid)
+    return density_from_orbitals(normalized, grid, occupations=occupations)
 
 
 def local_pseudopotential_forces(

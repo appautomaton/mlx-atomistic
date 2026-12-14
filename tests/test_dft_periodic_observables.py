@@ -144,3 +144,34 @@ def test_periodic_dos_fails_closed_on_invalid_source_and_controls():
         )
     with pytest.raises(TypeError, match="PeriodicSCFResult"):
         periodic_density_of_states(object())
+
+
+def test_spin_periodic_dos_supports_empty_minority_channel():
+    up_point = _point((-0.4, 0.3), (1.0, 0.0), lane="spin-up-empty-minority")
+    down_point = _point((-0.1, 0.5), (0.0, 0.0), lane="spin-down-empty-minority")
+    up_density = mx.full((6, 6, 6), 1.0 / 216.0)
+    down_density = mx.zeros((6, 6, 6), dtype=mx.float32)
+    source = _result(
+        electron_count=1.0 + 3.0e-6,
+        spin_channels=(
+            PeriodicSpinChannelResult("up", 1.0 + 3.0e-6, up_density, (up_point,), None),
+            PeriodicSpinChannelResult("down", 0.0, down_density, (down_point,), None),
+        ),
+    )
+
+    result = periodic_density_of_states(source, energy_points=2001)
+
+    assert result.channels[0].fermi_level_hartree == pytest.approx(-0.4, abs=1.0e-7)
+    assert result.channels[1].fermi_level_hartree is None
+    assert result.channels[0].expected_electron_count == pytest.approx(1.0)
+    assert result.channels[1].expected_electron_count == pytest.approx(0.0)
+    assert result.channels[1].integrated_electron_count == pytest.approx(0.0, abs=1.0e-12)
+    assert result.expected_electron_count == pytest.approx(1.0)
+    assert result.integrated_electron_count == pytest.approx(1.0, abs=2.0e-4)
+
+    empty_unpolarized = _result(
+        electron_count=0.0,
+        kpoints=(_point((-0.2,), (0.0,), lane="empty-unpolarized"),),
+    )
+    with pytest.raises(ValueError, match="no occupied state"):
+        periodic_density_of_states(empty_unpolarized)

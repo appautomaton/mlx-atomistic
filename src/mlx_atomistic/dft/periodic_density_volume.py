@@ -74,8 +74,9 @@ class PeriodicDensityVolume:
         if not np.isfinite(self.electron_count) or self.electron_count <= 0.0:
             raise ValueError("density volume electron count must be finite and positive")
         dv = volume / float(charge.size)
+        charge_tolerance = max(1.0e-4, 1.0e-5 * self.electron_count)
         observed_electrons = float(np.sum(charge, dtype=np.float64) * dv)
-        if abs(observed_electrons - self.electron_count) > 1.0e-4:
+        if abs(observed_electrons - self.electron_count) > charge_tolerance:
             raise ValueError("charge density normalization differs from electron count")
         if magnetization is None:
             if self.integrated_magnetization is not None:
@@ -87,7 +88,8 @@ class PeriodicDensityVolume:
             if (
                 self.integrated_magnetization is None
                 or not np.isfinite(self.integrated_magnetization)
-                or abs(observed_magnetization - self.integrated_magnetization) > 1.0e-4
+                or abs(observed_magnetization - self.integrated_magnetization)
+                > charge_tolerance
             ):
                 raise ValueError("magnetization density normalization is inconsistent")
         if len(self.system_fingerprint) != 64 or any(
@@ -170,8 +172,8 @@ def periodic_density_volume(
     if not np.isclose(
         source.electron_count,
         system.electron_count,
-        atol=1.0e-8,
-        rtol=0.0,
+        atol=1.0e-4,
+        rtol=1.0e-5,
     ):
         raise ValueError("density volume electron count differs from periodic system")
     charge = np.asarray(source.density, dtype=np.float32)

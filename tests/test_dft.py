@@ -717,3 +717,21 @@ def test_scf_total_energy_force_check_is_json_safe_for_symmetric_one_center():
     assert check.max_abs_error < 5e-2
     assert check.result.force_consistency is not None
     json.dumps(check.to_dict())
+
+
+def test_density_from_normalized_orbitals_normalizes_unnormalized_input():
+    import mlx.core as mx
+
+    from mlx_atomistic.dft.potentials import density_from_normalized_orbitals
+
+    grid = RealSpaceGrid((6, 6, 6), [6.0, 6.0, 6.0])
+    coordinates = grid.coordinates()
+    raw_orbital = 3.5 * mx.cos(2.0 * np.pi * coordinates[..., 0] / 6.0) + 5.0
+    density = density_from_normalized_orbitals(
+        raw_orbital,
+        grid,
+        occupations=(2.0,),
+    )
+    count = float(mx.sum(density) * grid.dv)
+
+    assert count == pytest.approx(2.0, abs=1.0e-5)

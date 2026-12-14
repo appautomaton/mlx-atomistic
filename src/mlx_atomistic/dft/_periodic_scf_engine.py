@@ -1799,7 +1799,10 @@ class _PeriodicSCFController:
             if spin_densities is None:
                 raise RuntimeError("spin finalization has no channel densities")
             channel_counts = tuple(
-                float(mx.sum(density) * self.setup.system.grid.dv)
+                float(
+                    np.sum(np.asarray(density, dtype=np.float32), dtype=np.float64)
+                    * self.setup.system.grid.dv
+                )
                 for density in spin_densities
             )
             final_history = self.progress.history[-1]
@@ -1823,7 +1826,13 @@ class _PeriodicSCFController:
             )
             magnetization_density = spin_densities[0] - spin_densities[1]
             integrated_magnetization = channel_counts[0] - channel_counts[1]
-        electron_count = float(mx.sum(self.progress.density) * self.setup.system.grid.dv)
+        electron_count = float(
+            np.sum(
+                np.asarray(self.progress.density, dtype=np.float32),
+                dtype=np.float64,
+            )
+            * self.setup.system.grid.dv
+        )
         final_history = self.progress.history[-1]
         self._emit_completion(iteration)
         result_status = self._result_status()

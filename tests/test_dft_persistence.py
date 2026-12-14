@@ -1333,3 +1333,49 @@ def test_docs_only_is_identity_stable_and_hot_path_mismatch_is_runtime_scoped(
     (root / "protocol.py").write_text("PROTOCOL = 2\n")
     changed_protocol = contract_module.build_source_fingerprints(root)
     assert changed_protocol["protocol_fingerprint"] != original["protocol_fingerprint"]
+
+
+def test_spin_calculation_contract_uses_spin_band_default_and_spin_pbe_id():
+    from mlx_atomistic.dft import ProductionPBEExchangeCorrelation
+
+    pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((3.0, 3.0, 3.0),),
+        pseudo,
+    )
+    mesh = KPointMesh(
+        [KPoint((0.0, 0.0, 0.0), weight=1.0, coordinate_system="reduced")]
+    )
+    spin_config = PeriodicSCFConfig(
+        spin=PeriodicCollinearSpinConfig(
+            mode="fixed_magnetization",
+            magnetization=1.0,
+        ),
+    )
+    contract = periodic_scf_calculation_contract(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=None,
+        config=spin_config,
+    )
+
+    assert contract["n_bands"] == 1
+    assert contract["xc_functional"] == "production-spin-pbe-v1"
+    with pytest.raises(ValueError, match="unpolarized xc_functional"):
+        periodic_scf_calculation_contract(
+            system,
+            cutoff_hartree=2.5,
+            kpoint_mesh=mesh,
+            config=spin_config,
+            xc_functional=ProductionPBEExchangeCorrelation(),
+        )
