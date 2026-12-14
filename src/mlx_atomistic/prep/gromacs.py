@@ -24,6 +24,7 @@ from mlx_atomistic.prep.topology_import import (
     _ion_mask_from_residues,
     _ligand_mask_from_residues,
     _lipid_mask_from_residues,
+    _molecule_ids_from_connectivity,
     _normalize_pair,
     _term_counts,
     _water_mask_from_residues,
@@ -193,6 +194,13 @@ def import_gromacs_top_gro(
         symbols=symbols,
         bond_lengths=expanded["bond_length"],
     )
+    molecule_ids = _molecule_ids_from_connectivity(
+        atom_count,
+        bonds=expanded["bonds"],
+        constraints=constraints,
+        virtual_site_parent_atoms=empty_indices(4),
+    )
+    molecule_count = int(np.max(molecule_ids)) + 1
 
     supported_terms = ["nonbonded_lj_coulomb"]
     if expanded["bonds"].shape[0]:
@@ -254,6 +262,7 @@ def import_gromacs_top_gro(
             "ion_atom_count": int(np.count_nonzero(ion_mask)),
             "lipid_atom_count": int(np.count_nonzero(lipid_mask)),
             "system_charge": float(np.sum(expanded["charges"])),
+            "molecule_count": molecule_count,
         },
         units={
             "coordinates": "angstrom",
@@ -282,6 +291,7 @@ def import_gromacs_top_gro(
             "rejected_term_details": {},
             "term_details": term_details,
             "parameter_counts_match_topology": True,
+            "molecule_count": molecule_count,
             "term_counts": term_counts,
             "force_field_provenance": "native GROMACS .top/.gro import",
         },
@@ -341,6 +351,7 @@ def import_gromacs_top_gro(
         nonbonded_exception_charge_product=expanded["nonbonded_exception_charge_product"],
         nonbonded_exception_sigma=expanded["nonbonded_exception_sigma"],
         nonbonded_exception_epsilon=expanded["nonbonded_exception_epsilon"],
+        molecule_ids=molecule_ids,
     )
     try:
         prepared.validate()

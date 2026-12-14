@@ -27,6 +27,14 @@ def _cf_cross(a: mx.array, b: mx.array) -> mx.array:
 
 
 def _cf_parameter_array(value, *, count: int, name: str) -> mx.array:
+    if isinstance(value, mx.array):
+        array = value if value.dtype == mx.float32 else mx.astype(value, mx.float32)
+        if array.ndim == 0:
+            array = mx.broadcast_to(array, (count,))
+        if array.shape != (count,):
+            msg = f"{name} must be scalar or have shape ({count},)"
+            raise ValueError(msg)
+        return array
     array = np.asarray(value, dtype=np.float32)
     if array.ndim == 0:
         array = np.full((count,), float(array), dtype=np.float32)
@@ -312,6 +320,8 @@ class CustomForcePotential:
         Whether the term advertises virial support.
     """
 
+    _neighbor_tile_diagnostic_policy = "ignore"
+
     indices: object
     expression: str
     parameters: object = ()
@@ -319,6 +329,7 @@ class CustomForcePotential:
     name: str = "custom_force"
     term_type: str = "bond"
     supports_virial: bool = True
+    use_autograd: bool = True
 
     def __post_init__(self) -> None:
         valid_types = ("bond", "angle", "pair")
@@ -341,6 +352,21 @@ class CustomForcePotential:
             raise ValueError(msg)
         count = indices.shape[0]
         object.__setattr__(self, "indices", mx.array(indices, dtype=mx.int32))
+        if count > 0:
+            unique_atoms, inverse = np.unique(indices.reshape(-1), return_inverse=True)
+            active_atoms = mx.array(unique_atoms.astype(np.int32, copy=False), dtype=mx.int32)
+            local_indices = mx.array(
+                inverse.reshape(indices.shape).astype(np.int32, copy=False),
+                dtype=mx.int32,
+            )
+        else:
+            active_atoms = mx.array(np.empty((0,), dtype=np.int32), dtype=mx.int32)
+            local_indices = mx.array(
+                np.empty((0, expected_width), dtype=np.int32),
+                dtype=mx.int32,
+            )
+        object.__setattr__(self, "_active_atoms", active_atoms)
+        object.__setattr__(self, "_local_indices", local_indices)
         params: dict[str, mx.array] = {}
         raw_params = (
             dict(self.parameters) if not isinstance(self.parameters, (tuple, list)) else {}
@@ -363,16 +389,18 @@ class CustomForcePotential:
         self,
         positions: mx.array,
         cell: Cell | None,
+        *,
+        term_indices: mx.array | None = None,
     ) -> tuple[list[dict[str, mx.array]], dict[str, Any]]:
-        indices_np = np.asarray(self.indices, dtype=np.int32)
-        n_terms = indices_np.shape[0]
+        active_indices = self.indices if term_indices is None else term_indices
+        n_terms = int(active_indices.shape[0])
         if n_terms == 0:
             return [], {}
         geom: dict[str, Any] = {}
         env: dict[str, mx.array] = {}
         if self.term_type in ("bond", "pair"):
-            i_idxs = self.indices[:, 0]
-            j_idxs = self.indices[:, 1]
+            i_idxs = active_indices[:, 0]
+            j_idxs = active_indices[:, 1]
             displacement = positions[i_idxs] - positions[j_idxs]
             if cell is not None:
                 displacement = cell.minimum_image(displacement)
@@ -386,9 +414,9 @@ class CustomForcePotential:
             env["ry"] = displacement[:, 1]
             env["rz"] = displacement[:, 2]
         elif self.term_type == "angle":
-            i_idxs = self.indices[:, 0]
-            j_idxs = self.indices[:, 1]
-            k_idxs = self.indices[:, 2]
+            i_idxs = active_indices[:, 0]
+            j_idxs = active_indices[:, 1]
+            k_idxs = active_indices[:, 2]
             left = positions[i_idxs] - positions[j_idxs]
             right = positions[k_idxs] - positions[j_idxs]
             if cell is not None:
@@ -424,8 +452,8 @@ class CustomForcePotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell; when given, distances use the minimum-image
-                convention. Defaults to ``None``.
+            cell: Optional periodic cell. When given, distances use the
+                minimum-image convention. Defaults to ``None``.
 
         Returns:
             Total custom force-term energy as a scalar array.
@@ -446,22 +474,40 @@ class CustomForcePotential:
     ) -> tuple[mx.array, mx.array]:
         """Return the custom force-term energy and per-atom forces.
 
+        When ``use_autograd`` is enabled, forces are computed analytically with
+        ``mlx.core.value_and_grad`` over the active participating atom slice so
+        cost scales only with the participating atoms.
+
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell; when given, distances use the minimum-image
-                convention. Defaults to ``None``.
-            pairs: Accepted for interface uniformity and ignored; the term uses its
-                stored index list. Defaults to ``None``.
+            cell: Optional periodic cell. When given, distances use the
+                minimum-image convention. Defaults to ``None``.
+            pairs: Accepted for interface uniformity and ignored. The term uses
+                its stored index list. Defaults to ``None``.
 
         Returns:
-            An ``(energy, forces)`` tuple: scalar energy and per-atom forces of shape
-                ``(n_atoms, 3)``.
+            An ``(energy, forces)`` tuple of scalar energy and per-atom forces
+                with shape ``(n_atoms, 3)``.
         """
 
         del pairs
         positions = as_mx_array(positions)
         if self.indices.shape[0] == 0:
             return _cf_zero_energy(positions), mx.zeros_like(positions)
+        if self.use_autograd:
+            active_positions = positions[self._active_atoms]
+
+            def _active_energy(local_positions: mx.array) -> mx.array:
+                envs, _ = self._build_env(
+                    local_positions,
+                    cell,
+                    term_indices=self._local_indices,
+                )
+                return mx.sum(evaluate_expression(self._expr_ast, envs[0]))
+
+            total_energy, active_grad = mx.value_and_grad(_active_energy)(active_positions)
+            forces = mx.zeros_like(positions).at[self._active_atoms].add(-active_grad)
+            return total_energy, forces
         envs, geom = self._build_env(positions, cell)
         env = envs[0]
         per_term_energy = evaluate_expression(self._expr_ast, env)

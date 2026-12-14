@@ -1252,3 +1252,61 @@ def test_bounded_metal_md_cache_scales_to_working_set(
             assert state["cache"] < working_set
 
     assert state["cache"] == 8_000_000_000
+
+
+def test_neighbor_list_manager_auto_displacement_check_backend_resolves_by_device(monkeypatch):
+    from mlx_atomistic import neighbors as neighbors_mod
+
+    cell = Cell.cubic(6.0)
+    positions = as_mx_array(
+        [[1.0, 1.0, 1.0], [2.2, 1.0, 1.0], [1.0, 2.2, 1.0]],
+    )
+    manager = NeighborListManager(cell, cutoff=1.5, skin=0.4)
+    assert manager.displacement_check_backend == "auto"
+
+    monkeypatch.setattr(neighbors_mod, "_uses_metal_device", lambda: False)
+    assert manager.resolved_displacement_check_backend == "numpy"
+    initial = manager.update(positions)
+    assert manager._begin_speculative_update(positions) is None
+
+    monkeypatch.setattr(neighbors_mod, "_uses_metal_device", lambda: True)
+    assert manager.resolved_displacement_check_backend == "mlx_scalar"
+    probe = manager._begin_speculative_update(positions)
+    assert probe is not None
+    assert manager._finish_speculative_update(probe) is initial
+
+
+def test_neighbor_list_manager_for_system_selects_dual_shell_by_atom_count():
+    from mlx_atomistic.core import Atoms
+
+    cell = Cell.cubic(30.0)
+    small_atoms = Atoms.from_sequences(
+        ["Ar"] * 16,
+        np.zeros((16, 3), dtype=np.float32).tolist(),
+    )
+    small_manager = NeighborListManager.for_system(small_atoms, cell=cell, cutoff=9.0)
+    assert small_manager.cutoff == 9.0
+    assert small_manager.skin == 1.5
+    assert small_manager.inner_skin is None
+    assert small_manager.check_interval == 1
+    assert small_manager.displacement_check_backend == "auto"
+
+    large_atoms = Atoms.from_sequences(
+        ["Ar"] * 1200,
+        np.zeros((1200, 3), dtype=np.float32).tolist(),
+    )
+    large_manager = NeighborListManager.for_system(large_atoms, cell=cell, cutoff=9.0)
+    assert large_manager.skin == 1.5
+    assert large_manager.inner_skin == 0.6
+    assert large_manager.displacement_check_backend == "auto"
+
+    disabled_manager = NeighborListManager.for_system(
+        large_atoms,
+        cell=cell,
+        cutoff=9.0,
+        inner_skin=None,
+    )
+    assert disabled_manager.inner_skin is None
+
+    with pytest.raises(ValueError, match="requires a periodic cell"):
+        NeighborListManager.for_system(small_atoms, cutoff=9.0)

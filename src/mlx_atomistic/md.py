@@ -67,6 +67,7 @@ from mlx_atomistic.force_evaluation import (
     _neighbor_evaluation_positions,
 )
 from mlx_atomistic.force_runtime import (
+    _BoundForcePipeline,
     _ExclusiveRouteProfiler,
     _PreparedForcePipeline,
 )
@@ -1676,6 +1677,139 @@ def _langevin_block_execution_enabled(
     )
 
 
+def _stack_or_empty(
+    items: list[mx.array],
+    *,
+    tail_shape: tuple[int, ...],
+    dtype: mx.Dtype,
+) -> mx.array:
+    if items:
+        return mx.stack(items)
+    return mx.zeros((0, *tail_shape), dtype=dtype)
+
+
+def _array_or_empty(
+    items: list[int] | list[float],
+    *,
+    dtype: mx.Dtype,
+) -> mx.array:
+    if items:
+        return mx.array(items, dtype=dtype)
+    return mx.zeros((0,), dtype=dtype)
+
+
+@dataclass(frozen=True)
+class _SpeculativeForceSubmission:
+    """Own one asynchronously submitted displacement probe and speculative forces."""
+
+    probe: object
+    binding: _BoundForcePipeline
+    forces: mx.array | None = None
+    independent_forces: mx.array | None = None
+    dependent_forces: mx.array | None = None
+
+
+@dataclass
+class _NVTSegmentCarry:
+    """Carry live PRNG state and boundary scalars across internal NPT segments."""
+
+    prng_key: mx.array | None = None
+    boundary_potential_energy: mx.array | None = None
+    boundary_constraint_error: mx.array | None = None
+
+
+def _nve_async_force_submission_enabled(
+    config: SimulationConfig,
+    *,
+    prepared_force_pipeline: _PreparedForcePipeline | None,
+    neighbor_list: NeighborList | None,
+) -> bool:
+    """Whether one NVE step may submit its force graph without blocking."""
+
+    return (
+        not config.runtime_profile
+        and prepared_force_pipeline is not None
+        and neighbor_list is not None
+        and neighbor_list.supports_async_force_submission
+        and "gpu" in str(mx.default_device()).lower()
+        and callable(getattr(mx, "async_eval", None))
+    )
+
+
+def _submit_speculative_step(
+    neighbor_manager: NeighborListManager,
+    force_binding: _BoundForcePipeline,
+    next_positions: mx.array,
+    eval_positions: mx.array,
+) -> tuple[_SpeculativeForceSubmission | None, float]:
+    """Queue a displacement probe and speculative split or unified forces."""
+
+    probe = neighbor_manager._begin_speculative_update(eval_positions)
+    if probe is None:
+        return None, 0.0
+    started = perf_counter()
+    if force_binding.has_split_forces:
+        independent_forces, dependent_forces = force_binding.split_forces(
+            next_positions,
+            evaluation_positions=eval_positions,
+        )
+        mx.async_eval(independent_forces, dependent_forces)
+        return (
+            _SpeculativeForceSubmission(
+                probe=probe,
+                binding=force_binding,
+                independent_forces=independent_forces,
+                dependent_forces=dependent_forces,
+            ),
+            perf_counter() - started,
+        )
+    speculative_forces = force_binding.forces(
+        next_positions,
+        evaluation_positions=eval_positions,
+    )
+    mx.async_eval(speculative_forces)
+    return (
+        _SpeculativeForceSubmission(
+            probe=probe,
+            binding=force_binding,
+            forces=speculative_forces,
+        ),
+        perf_counter() - started,
+    )
+
+
+def _resolve_speculative_step(
+    submission: _SpeculativeForceSubmission | None,
+    force_binding: _BoundForcePipeline | None,
+    next_positions: mx.array,
+    eval_positions: mx.array,
+) -> tuple[mx.array | None, bool]:
+    """Reuse speculative forces on hit, or reuse independent forces on miss."""
+
+    if submission is None:
+        return None, False
+    if force_binding is submission.binding:
+        if (
+            submission.independent_forces is not None
+            and submission.dependent_forces is not None
+        ):
+            return submission.independent_forces + submission.dependent_forces, True
+        if submission.forces is not None:
+            return submission.forces, True
+    if (
+        submission.independent_forces is not None
+        and force_binding is not None
+        and force_binding.has_split_forces
+        and force_binding._split_signature == submission.binding._split_signature
+    ):
+        dependent_forces = force_binding.neighbor_dependent_forces(
+            next_positions,
+            evaluation_positions=eval_positions,
+        )
+        return submission.independent_forces + dependent_forces, False
+    return None, False
+
+
 def _async_force_submission_enabled(
     config: SimulationConfig,
     *,
@@ -2026,7 +2160,7 @@ def simulate_nve(
     )
     prepared_force_pipeline = (
         None
-        if neighbor_manager is None or neighbor_manager.check_interval != 1
+        if neighbor_manager is None
         else _PreparedForcePipeline.prepare(
             unnamed_terms,
             cell=cell,
@@ -2092,15 +2226,16 @@ def simulate_nve(
         time=config.initial_time,
     )
 
-    _materialize_sampled_state(
-        state,
-        runtime_sync=runtime_sync,
-        reason="explicit_user_output",
-    )
-    sampled_positions = [state.positions]
-    sampled_velocities = [state.velocities]
-    sampled_steps = [config.initial_step]
-    sampled_times = [config.initial_time]
+    if config.retain_sampled_frames or reporters_tuple:
+        _materialize_sampled_state(
+            state,
+            runtime_sync=runtime_sync,
+            reason="explicit_user_output",
+        )
+    sampled_positions = [state.positions] if config.retain_sampled_frames else []
+    sampled_velocities = [state.velocities] if config.retain_sampled_frames else []
+    sampled_steps = [config.initial_step] if config.retain_sampled_frames else []
+    sampled_times = [config.initial_time] if config.retain_sampled_frames else []
     diagnostic_steps = [config.initial_step]
     diagnostic_times = [config.initial_time]
     potential_energies = [potential_energy]
@@ -2144,6 +2279,7 @@ def simulate_nve(
             step=config.initial_step,
             time=config.initial_time,
             state=state,
+            cell=cell,
         ),
         runtime_sync=runtime_sync,
     )
@@ -2166,10 +2302,16 @@ def simulate_nve(
             pair_count=pair_count,
             rebuild_count=rebuild_count,
             constraint_max_error=constraint_error,
+            cell=cell,
         ),
         runtime_sync=runtime_sync,
     )
 
+    async_force_submission = _nve_async_force_submission_enabled(
+        config,
+        prepared_force_pipeline=prepared_force_pipeline,
+        neighbor_list=neighbor_list,
+    )
     for local_step in range(1, config.steps + 1):
         current_step = config.initial_step + local_step
         current_time = config.initial_time + local_step * config.dt
@@ -2186,28 +2328,60 @@ def simulate_nve(
                 cell,
             )
 
-        eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
-        neighbor_list = (
-            neighbor_manager.update(eval_positions) if neighbor_manager is not None else None
-        )
-        if prepared_force_pipeline is not None and neighbor_list is not bound_neighbor_list:
-            force_binding = prepared_force_pipeline.bind(neighbor_list)
-            bound_neighbor_list = neighbor_list
-        pairs = (
-            None if neighbor_list is None else neighbor_list.force_candidates(prefer_tiles=False)
-        )
-        pair_count = (
-            _dense_pair_count(eval_positions) if neighbor_list is None else neighbor_list.pair_count
-        )
-        rebuild_count = 0 if neighbor_manager is None else neighbor_manager.rebuild_count
-
         diagnostic_step = _is_diagnostic_step(
             current_step,
             config,
             final=local_step == config.steps,
         )
+        eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
+        speculative_submission = None
+        if (
+            async_force_submission
+            and not diagnostic_step
+            and neighbor_manager is not None
+            and force_binding is not None
+        ):
+            speculative_submission, speculative_elapsed = _submit_speculative_step(
+                neighbor_manager,
+                force_binding,
+                next_positions,
+                eval_positions,
+            )
+            force_evaluation_wall_seconds += speculative_elapsed
+        if neighbor_manager is None:
+            neighbor_list = None
+        elif speculative_submission is None:
+            neighbor_list = neighbor_manager.update(eval_positions)
+        else:
+            neighbor_list = neighbor_manager._finish_speculative_update(
+                speculative_submission.probe
+            )
+        if prepared_force_pipeline is not None and neighbor_list is not bound_neighbor_list:
+            force_binding = prepared_force_pipeline.bind(neighbor_list)
+            bound_neighbor_list = neighbor_list
+        if neighbor_list is None:
+            pairs = None
+        elif (
+            diagnostic_step
+            and not config.pressure_diagnostics
+            and force_binding is not None
+            and force_binding.interactions is None
+            and neighbor_list.supports_tile_diagnostics
+            and _force_terms_support_tile_diagnostics(unnamed_terms)
+        ):
+            pairs = neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
+        elif diagnostic_step or force_binding is None:
+            pairs = neighbor_list.diagnostic_pairs
+        else:
+            pairs = force_binding.interactions
+        pair_count = (
+            _dense_pair_count(eval_positions) if neighbor_list is None else neighbor_list.pair_count
+        )
+        rebuild_count = 0 if neighbor_manager is None else neighbor_manager.rebuild_count
+
         force_start = perf_counter()
         diagnostic_virial = None
+        reused_speculative_forces = False
         if neighbor_manager is None and diagnostic_step:
             (
                 potential_energy,
@@ -2220,10 +2394,14 @@ def simulate_nve(
             next_forces = forces_evaluator(next_positions)
             energy_by_term = None
         elif diagnostic_step:
-            cutoff_strain_pairs = _diagnostic_cutoff_strain_pairs(
-                neighbor_manager,
-                neighbor_list,
-                cell,
+            cutoff_strain_pairs = (
+                _diagnostic_cutoff_strain_pairs(
+                    neighbor_manager,
+                    neighbor_list,
+                    cell,
+                )
+                if config.pressure_diagnostics
+                else None
             )
             (
                 potential_energy,
@@ -2242,22 +2420,40 @@ def simulate_nve(
             )
         else:
             potential_energy = None
-            next_forces = (
-                _forces_from_terms(
-                    next_positions,
-                    unnamed_terms,
-                    cell=cell,
-                    pairs=pairs,
-                    virtual_sites=virtual_sites,
-                )
-                if force_binding is None
-                else force_binding.forces(
-                    next_positions,
-                    evaluation_positions=eval_positions,
-                )
+            resolved_forces, reused_speculative_forces = _resolve_speculative_step(
+                speculative_submission,
+                force_binding,
+                next_positions,
+                eval_positions,
             )
+            if resolved_forces is not None:
+                next_forces = resolved_forces
+            else:
+                next_forces = (
+                    _forces_from_terms(
+                        next_positions,
+                        unnamed_terms,
+                        cell=cell,
+                        pairs=pairs,
+                        virtual_sites=virtual_sites,
+                    )
+                    if force_binding is None
+                    else force_binding.forces(
+                        next_positions,
+                        evaluation_positions=eval_positions,
+                    )
+                )
             energy_by_term = None
         force_evaluation_wall_seconds += perf_counter() - force_start
+        if (
+            async_force_submission
+            and force_binding is not None
+            and neighbor_list is not None
+            and neighbor_list.supports_async_force_submission
+            and not diagnostic_step
+            and not reused_speculative_forces
+        ):
+            mx.async_eval(next_forces)
         next_acceleration = config.force_to_acceleration_scale * next_forces / masses[:, None]
         next_velocities = velocities_half + 0.5 * config.dt * next_acceleration
         if constraints is not None:
@@ -2278,16 +2474,20 @@ def simulate_nve(
 
         sampled_state_evaluated = False
         if current_step % config.sample_interval == 0 or local_step == config.steps:
-            _materialize_sampled_state(
-                state,
-                runtime_sync=runtime_sync,
-                reason="final_state" if local_step == config.steps else "explicit_user_output",
-            )
-            sampled_state_evaluated = True
-            sampled_positions.append(state.positions)
-            sampled_velocities.append(state.velocities)
-            sampled_steps.append(current_step)
-            sampled_times.append(state.time)
+            if config.retain_sampled_frames or reporters_tuple or local_step == config.steps:
+                _materialize_sampled_state(
+                    state,
+                    runtime_sync=runtime_sync,
+                    reason=(
+                        "final_state" if local_step == config.steps else "explicit_user_output"
+                    ),
+                )
+                sampled_state_evaluated = True
+            if config.retain_sampled_frames:
+                sampled_positions.append(state.positions)
+                sampled_velocities.append(state.velocities)
+                sampled_steps.append(current_step)
+                sampled_times.append(state.time)
             _notify_reporters(
                 reporters_tuple,
                 ReporterEvent(
@@ -2296,6 +2496,7 @@ def simulate_nve(
                     step=current_step,
                     time=state.time,
                     state=state,
+                    cell=cell,
                 ),
                 runtime_sync=runtime_sync,
             )
@@ -2356,6 +2557,7 @@ def simulate_nve(
                     pair_count=pair_count,
                     rebuild_count=rebuild_count,
                     constraint_max_error=constraint_error,
+                    cell=cell,
                 ),
                 runtime_sync=runtime_sync,
             )
@@ -2388,10 +2590,18 @@ def simulate_nve(
     kinetic_energy_series = mx.stack(kinetic_energies)
     runtime_sync_report = runtime_sync.to_report()
     return NVEResult(
-        sampled_positions=mx.stack(sampled_positions),
-        sampled_velocities=mx.stack(sampled_velocities),
-        sampled_steps=mx.array(sampled_steps, dtype=mx.int32),
-        sampled_time=mx.array(sampled_times),
+        sampled_positions=_stack_or_empty(
+            sampled_positions,
+            tail_shape=(positions.shape[0], 3),
+            dtype=positions.dtype,
+        ),
+        sampled_velocities=_stack_or_empty(
+            sampled_velocities,
+            tail_shape=(velocities.shape[0], 3),
+            dtype=velocities.dtype,
+        ),
+        sampled_steps=_array_or_empty(sampled_steps, dtype=mx.int32),
+        sampled_time=_array_or_empty(sampled_times, dtype=positions.dtype),
         diagnostic_steps=mx.array(diagnostic_steps, dtype=mx.int32),
         diagnostic_time=mx.array(diagnostic_times),
         potential_energy=potential_energy_series,
@@ -2484,8 +2694,14 @@ def _simulate_nvt(
     constraints: DistanceConstraints | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     initial_diagnostics: _NVTBoundaryDiagnostics | None = None,
+    initial_forces: mx.array | None = None,
+    initial_constraint_error: mx.array | None = None,
     defer_final_diagnostics: bool = False,
     molecule_ids: object | None = None,
+    record_initial_frame: bool = True,
+    record_final_frame_always: bool = True,
+    boundary_energy_term_names: tuple[str, ...] | None = None,
+    segment_carry: _NVTSegmentCarry | None = None,
 ) -> NVTResult:
     """Run the NVT core with optional NPT boundary-diagnostic reuse."""
 
@@ -2516,12 +2732,14 @@ def _simulate_nvt(
     masses = as_mx_array([1.0] * positions.shape[0]) if masses is None else as_mx_array(masses)
     masses_col = masses[:, None]
     zero_constraint_error = _zero_constraint_error(positions)
-    constraint_error = (
-        zero_constraint_error
-        if initial_diagnostics is None
-        else initial_diagnostics.constraint_error
-    )
-    if constraints is not None and initial_diagnostics is None:
+    reuse_boundary = (not record_initial_frame) or (initial_diagnostics is not None)
+    if initial_diagnostics is not None:
+        constraint_error = initial_diagnostics.constraint_error
+    elif initial_constraint_error is not None:
+        constraint_error = initial_constraint_error
+    else:
+        constraint_error = zero_constraint_error
+    if constraints is not None and not reuse_boundary:
         if route_profiler is None:
             positions, constraint_error = constraints.apply_positions(
                 positions,
@@ -2556,7 +2774,7 @@ def _simulate_nvt(
     neighbor_started = None if route_profiler is None else route_profiler.start()
     if neighbor_manager is None:
         neighbor_list = None
-    elif initial_diagnostics is None:
+    elif not reuse_boundary:
         neighbor_list = neighbor_manager.update(eval_positions)
     else:
         _validate_neighbor_manager_cell(neighbor_manager, cell)
@@ -2572,7 +2790,7 @@ def _simulate_nvt(
         )
     prepared_force_pipeline = (
         None
-        if neighbor_manager is None or neighbor_manager.check_interval != 1
+        if neighbor_manager is None
         else _PreparedForcePipeline.prepare(
             unnamed_terms,
             cell=cell,
@@ -2643,7 +2861,18 @@ def _simulate_nvt(
     )
     force_start = perf_counter()
     diagnostic_profile_started = None if route_profiler is None else route_profiler.start()
-    if initial_diagnostics is None:
+    if not record_initial_frame:
+        potential_energy = None
+        if initial_forces is not None:
+            forces = as_mx_array(initial_forces)
+        elif initial_diagnostics is not None:
+            forces = initial_diagnostics.forces
+        else:
+            msg = "NPT segment continuation requires initial_forces or initial_diagnostics"
+            raise RuntimeError(msg)
+        energy_by_term = {}
+        diagnostic_virial = None
+    elif initial_diagnostics is None:
         potential_energy, forces, energy_by_term, diagnostic_virial = energy_forces_by_term(
             positions
         )
@@ -2671,35 +2900,30 @@ def _simulate_nvt(
         time=config.initial_time,
     )
 
-    _materialize_sampled_state(
-        state,
-        runtime_sync=runtime_sync,
-        reason="explicit_user_output",
+    sampled_positions: list[mx.array] = []
+    sampled_velocities: list[mx.array] = []
+    sampled_steps: list[int] = []
+    sampled_times: list[float] = []
+    diagnostic_steps: list[int] = []
+    diagnostic_times: list[float] = []
+    potential_energies: list[mx.array] = []
+    initial_term_names = (
+        tuple(energy_by_term.keys())
+        if record_initial_frame
+        else tuple(boundary_energy_term_names or ())
     )
-    sampled_positions = [state.positions]
-    sampled_velocities = [state.velocities]
-    sampled_steps = [config.initial_step]
-    sampled_times = [config.initial_time]
-    diagnostic_steps = [config.initial_step]
-    diagnostic_times = [config.initial_time]
-    potential_energies = [potential_energy]
-    potential_energy_by_term = {name: [energy] for name, energy in energy_by_term.items()}
-    kinetic_energies = [
-        kinetic_energy(
-            state.velocities,
-            masses,
-            kinetic_energy_scale=config.kinetic_energy_scale,
-        )
-    ]
-    temperatures = [
-        instantaneous_temperature(
-            state.velocities,
-            masses,
-            dof=temperature_dof,
-            kinetic_energy_scale=config.kinetic_energy_scale,
-            boltzmann_constant=config.boltzmann_constant,
-        )
-    ]
+    potential_energy_by_term: dict[str, list[mx.array]] = {
+        name: [] for name in initial_term_names
+    }
+    kinetic_energies: list[mx.array] = []
+    temperatures: list[mx.array] = []
+    virials: list[mx.array] = []
+    pressure_tensors: list[mx.array] = []
+    pressures: list[mx.array] = []
+    pair_counts: list[int] = []
+    rebuild_counts: list[int] = []
+    constraint_errors: list[mx.array] = []
+
     rng_step_offset = None
     key = None
     velocity_decay = None
@@ -2711,13 +2935,16 @@ def _simulate_nvt(
     nh_thermal_mass = None
     nh_target_kinetic = None
     if isinstance(thermostat, LangevinThermostat):
-        key = _local_prng_key(thermostat.seed)
         rng_step_offset = (
             config.initial_step
             if thermostat.rng_step_offset is None
             else thermostat.rng_step_offset
         )
-        key = _advance_prng_key(key, rng_step_offset)
+        if segment_carry is not None and segment_carry.prng_key is not None:
+            key = segment_carry.prng_key
+        else:
+            key = _local_prng_key(thermostat.seed)
+            key = _advance_prng_key(key, rng_step_offset)
         velocity_decay = exp(-thermostat.friction * config.dt)
         noise_scale = sqrt(
             (1.0 - velocity_decay * velocity_decay)
@@ -2771,62 +2998,98 @@ def _simulate_nvt(
             chain_position=float(np.asarray(nh_chain_position)),
             chain_velocity=float(np.asarray(nh_chain_velocity)),
         )
-    if initial_diagnostics is None:
-        virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
-            diagnostic_virial,
-            state.positions,
-            state.velocities,
-            masses,
-            cell=cell,
-            kinetic_energy_scale=config.kinetic_energy_scale,
-            enabled=config.pressure_diagnostics,
-            molecule_ids=molecule_ids,
+
+    if record_initial_frame:
+        if config.retain_sampled_frames or reporters_tuple:
+            _materialize_sampled_state(
+                state,
+                runtime_sync=runtime_sync,
+                reason="explicit_user_output",
+            )
+        if config.retain_sampled_frames:
+            sampled_positions.append(state.positions)
+            sampled_velocities.append(state.velocities)
+            sampled_steps.append(config.initial_step)
+            sampled_times.append(config.initial_time)
+        diagnostic_steps.append(config.initial_step)
+        diagnostic_times.append(config.initial_time)
+        potential_energies.append(potential_energy)
+        for name, energy in energy_by_term.items():
+            potential_energy_by_term[name].append(energy)
+        kinetic_energies.append(
+            kinetic_energy(
+                state.velocities,
+                masses,
+                kinetic_energy_scale=config.kinetic_energy_scale,
+            )
         )
-    else:
-        virial = initial_diagnostics.virial_tensor
-        pressure_tensor_value = initial_diagnostics.pressure_tensor
-        pressure_value = initial_diagnostics.pressure
-    virials = [virial]
-    pressure_tensors = [pressure_tensor_value]
-    pressures = [pressure_value]
-    pair_counts = [pair_count]
-    rebuild_counts = [rebuild_count]
-    constraint_errors = [constraint_error]
-    _notify_reporters(
-        reporters_tuple,
-        ReporterEvent(
-            ensemble="nvt",
-            event_type="sample",
-            step=config.initial_step,
-            time=config.initial_time,
-            state=state,
-            thermostat=thermostat_metadata,
-        ),
-        runtime_sync=runtime_sync,
-    )
-    _notify_reporters(
-        reporters_tuple,
-        ReporterEvent(
-            ensemble="nvt",
-            event_type="diagnostic",
-            step=config.initial_step,
-            time=config.initial_time,
-            state=state,
-            potential_energy=potential_energy,
-            kinetic_energy=kinetic_energies[-1],
-            total_energy=potential_energy + kinetic_energies[-1],
-            temperature=temperatures[-1],
-            energy_by_term=energy_by_term,
-            virial_tensor=virial,
-            pressure_tensor=pressure_tensor_value,
-            pressure=pressure_value,
-            pair_count=pair_count,
-            rebuild_count=rebuild_count,
-            constraint_max_error=constraint_error,
-            thermostat=thermostat_metadata,
-        ),
-        runtime_sync=runtime_sync,
-    )
+        temperatures.append(
+            instantaneous_temperature(
+                state.velocities,
+                masses,
+                dof=temperature_dof,
+                kinetic_energy_scale=config.kinetic_energy_scale,
+                boltzmann_constant=config.boltzmann_constant,
+            )
+        )
+        if initial_diagnostics is None:
+            virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
+                diagnostic_virial,
+                state.positions,
+                state.velocities,
+                masses,
+                cell=cell,
+                kinetic_energy_scale=config.kinetic_energy_scale,
+                enabled=config.pressure_diagnostics,
+                molecule_ids=molecule_ids,
+            )
+        else:
+            virial = initial_diagnostics.virial_tensor
+            pressure_tensor_value = initial_diagnostics.pressure_tensor
+            pressure_value = initial_diagnostics.pressure
+        virials.append(virial)
+        pressure_tensors.append(pressure_tensor_value)
+        pressures.append(pressure_value)
+        pair_counts.append(pair_count)
+        rebuild_counts.append(rebuild_count)
+        constraint_errors.append(constraint_error)
+        _notify_reporters(
+            reporters_tuple,
+            ReporterEvent(
+                ensemble="nvt",
+                event_type="sample",
+                step=config.initial_step,
+                time=config.initial_time,
+                state=state,
+                thermostat=thermostat_metadata,
+                cell=cell,
+            ),
+            runtime_sync=runtime_sync,
+        )
+        _notify_reporters(
+            reporters_tuple,
+            ReporterEvent(
+                ensemble="nvt",
+                event_type="diagnostic",
+                step=config.initial_step,
+                time=config.initial_time,
+                state=state,
+                potential_energy=potential_energy,
+                kinetic_energy=kinetic_energies[-1],
+                total_energy=potential_energy + kinetic_energies[-1],
+                temperature=temperatures[-1],
+                energy_by_term=energy_by_term,
+                virial_tensor=virial,
+                pressure_tensor=pressure_tensor_value,
+                pressure=pressure_value,
+                pair_count=pair_count,
+                rebuild_count=rebuild_count,
+                constraint_max_error=constraint_error,
+                thermostat=thermostat_metadata,
+                cell=cell,
+            ),
+            runtime_sync=runtime_sync,
+        )
 
     _batched = route_profiler is None and _langevin_block_execution_enabled(
         config,
@@ -2923,16 +3186,22 @@ def _simulate_nvt(
                     rng_step_offset=rng_step_offset + local_step,
                 )
 
+                is_final_local = local_step == config.steps
+                is_recorded_final = record_final_frame_always and is_final_local
                 diagnostic_step = _is_diagnostic_step(
-                    current_step, config, final=local_step == config.steps
+                    current_step,
+                    config,
+                    final=is_recorded_final,
                 )
-                deferred_final = defer_final_diagnostics and local_step == config.steps
+                sample_step = current_step % config.sample_interval == 0 or is_recorded_final
+                needs_deferred_barostat_energy = defer_final_diagnostics and is_final_local
+                deferred_final = diagnostic_step and needs_deferred_barostat_energy
                 energy_by_term = None
                 potential_energy = None
                 diagnostic_virial = None
-                if diagnostic_step:
+                if diagnostic_step or needs_deferred_barostat_energy:
                     force_start = perf_counter()
-                    if deferred_final:
+                    if needs_deferred_barostat_energy:
                         potential_energy = _energy_from_terms(
                             pos,
                             unnamed_terms,
@@ -2940,15 +3209,22 @@ def _simulate_nvt(
                             pairs=pairs,
                             virtual_sites=None,
                         )
-                        energy_by_term = {
-                            name: energies[-1]
-                            for name, energies in potential_energy_by_term.items()
-                        }
+                        if segment_carry is not None:
+                            segment_carry.boundary_potential_energy = potential_energy
+                        if deferred_final:
+                            energy_by_term = {
+                                name: mx.array(0.0, dtype=pos.dtype)
+                                for name in potential_energy_by_term
+                            }
                     else:
-                        cutoff_strain_pairs = _diagnostic_cutoff_strain_pairs(
-                            neighbor_manager,
-                            neighbor_list,
-                            cell,
+                        cutoff_strain_pairs = (
+                            _diagnostic_cutoff_strain_pairs(
+                                neighbor_manager,
+                                neighbor_list,
+                                cell,
+                            )
+                            if config.pressure_diagnostics
+                            else None
                         )
                         (
                             potential_energy,
@@ -2971,19 +3247,19 @@ def _simulate_nvt(
                     fe_wall += perf_counter() - force_start
 
                 sampled_state_evaluated = False
-                if current_step % config.sample_interval == 0 or local_step == config.steps:
-                    _materialize_sampled_state(
-                        state,
-                        runtime_sync=runtime_sync,
-                        reason="final_state"
-                        if local_step == config.steps
-                        else "explicit_user_output",
-                    )
-                    sampled_state_evaluated = True
-                    sampled_positions.append(state.positions)
-                    sampled_velocities.append(state.velocities)
-                    sampled_steps.append(current_step)
-                    sampled_times.append(state.time)
+                if sample_step:
+                    if config.retain_sampled_frames or reporters_tuple or is_final_local:
+                        _materialize_sampled_state(
+                            state,
+                            runtime_sync=runtime_sync,
+                            reason="final_state" if is_final_local else "explicit_user_output",
+                        )
+                        sampled_state_evaluated = True
+                    if config.retain_sampled_frames:
+                        sampled_positions.append(state.positions)
+                        sampled_velocities.append(state.velocities)
+                        sampled_steps.append(current_step)
+                        sampled_times.append(state.time)
                     _notify_reporters(
                         reporters_tuple,
                         ReporterEvent(
@@ -2993,6 +3269,7 @@ def _simulate_nvt(
                             time=state.time,
                             state=state,
                             thermostat=thermostat_metadata,
+                            cell=cell,
                         ),
                         runtime_sync=runtime_sync,
                     )
@@ -3001,7 +3278,7 @@ def _simulate_nvt(
                     diagnostic_times.append(state.time)
                     potential_energies.append(potential_energy)
                     for name, energy in energy_by_term.items():
-                        potential_energy_by_term[name].append(energy)
+                        potential_energy_by_term.setdefault(name, []).append(energy)
                     kinetic_energies.append(
                         kinetic_energy(
                             state.velocities,
@@ -3019,9 +3296,9 @@ def _simulate_nvt(
                         )
                     )
                     if deferred_final:
-                        virial = virials[-1]
-                        pressure_tensor_value = pressure_tensors[-1]
-                        pressure_value = pressures[-1]
+                        virial = mx.zeros((3, 3), dtype=pos.dtype)
+                        pressure_tensor_value = mx.zeros((3, 3), dtype=pos.dtype)
+                        pressure_value = mx.array(0.0, dtype=pos.dtype)
                     else:
                         virial, pressure_tensor_value, pressure_value = (
                             _pressure_diagnostics_from_virial(
@@ -3061,6 +3338,7 @@ def _simulate_nvt(
                             rebuild_count=rebuild_count,
                             constraint_max_error=constraint_error,
                             thermostat=thermostat_metadata,
+                            cell=cell,
                         ),
                         runtime_sync=runtime_sync,
                     )
@@ -3134,13 +3412,15 @@ def _simulate_nvt(
         integration_started = None if route_profiler is None else route_profiler.start()
         current_step = config.initial_step + local_step
         current_time = config.initial_time + local_step * config.dt
+        is_final_local = local_step == config.steps
+        is_recorded_final = record_final_frame_always and is_final_local
         diagnostic_step = _is_diagnostic_step(
             current_step,
             config,
-            final=local_step == config.steps,
+            final=is_recorded_final,
         )
-        sample_step = current_step % config.sample_interval == 0 or local_step == config.steps
-        validate_constraint_step = diagnostic_step or sample_step
+        sample_step = current_step % config.sample_interval == 0 or is_recorded_final
+        validate_constraint_step = diagnostic_step or sample_step or is_final_local
         if isinstance(thermostat, LangevinThermostat):
             keys = mx.random.split(key, 2)
             key = keys[0]
@@ -3252,38 +3532,36 @@ def _simulate_nvt(
                 )
 
         eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
-        deferred_final = defer_final_diagnostics and local_step == config.steps
-        full_diagnostic_step = diagnostic_step and not deferred_final
-        speculative_probe = None
-        speculative_forces = None
-        speculative_binding = None
+        needs_deferred_barostat_energy = defer_final_diagnostics and is_final_local
+        deferred_final = diagnostic_step and needs_deferred_barostat_energy
+        full_diagnostic_step = diagnostic_step and not needs_deferred_barostat_energy
+        speculative_submission = None
         # Queue the displacement probe before current-generation force work.
-        # The host can commit the exact Neighbor decision while Metal has useful
-        # work queued; a generation change discards and recomputes that force.
+        # Split pipelines queue independent and dependent forces separately so
+        # inner-to-outer promotion or rebuild reuses the independent half.
         if (
             async_force_submission
             and not full_diagnostic_step
-            and not deferred_final
+            and not needs_deferred_barostat_energy
             and neighbor_manager is not None
             and force_binding is not None
         ):
-            speculative_probe = neighbor_manager._begin_speculative_update(eval_positions)
-            if speculative_probe is not None:
-                speculative_binding = force_binding
-                speculative_started = perf_counter()
-                speculative_forces = force_binding.forces(
-                    next_positions,
-                    evaluation_positions=eval_positions,
-                )
-                mx.async_eval(speculative_forces)
-                force_evaluation_wall_seconds += perf_counter() - speculative_started
+            speculative_submission, speculative_elapsed = _submit_speculative_step(
+                neighbor_manager,
+                force_binding,
+                next_positions,
+                eval_positions,
+            )
+            force_evaluation_wall_seconds += speculative_elapsed
         neighbor_started = None if route_profiler is None else route_profiler.start()
         if neighbor_manager is None:
             neighbor_list = None
-        elif speculative_probe is None:
+        elif speculative_submission is None:
             neighbor_list = neighbor_manager.update(eval_positions)
         else:
-            neighbor_list = neighbor_manager._finish_speculative_update(speculative_probe)
+            neighbor_list = neighbor_manager._finish_speculative_update(
+                speculative_submission.probe
+            )
         if neighbor_started is not None:
             route_profiler.finish(
                 "neighbor_update_rebuild",
@@ -3311,7 +3589,7 @@ def _simulate_nvt(
             and _force_terms_support_tile_diagnostics(unnamed_terms)
         ):
             pairs = neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
-        elif full_diagnostic_step or deferred_final or force_binding is None:
+        elif full_diagnostic_step or needs_deferred_barostat_energy or force_binding is None:
             pairs = neighbor_list.diagnostic_pairs
         else:
             pairs = force_binding.interactions
@@ -3324,10 +3602,15 @@ def _simulate_nvt(
         force_profile_started = (
             None
             if route_profiler is None
-            or (force_binding is not None and not full_diagnostic_step and not deferred_final)
+            or (
+                force_binding is not None
+                and not full_diagnostic_step
+                and not needs_deferred_barostat_energy
+            )
             else route_profiler.start()
         )
         diagnostic_virial = None
+        reused_speculative_forces = False
         if neighbor_manager is None and full_diagnostic_step:
             (
                 potential_energy,
@@ -3335,8 +3618,10 @@ def _simulate_nvt(
                 energy_by_term,
                 diagnostic_virial,
             ) = energy_forces_by_term(next_positions)
-        elif neighbor_manager is None and deferred_final:
+        elif neighbor_manager is None and needs_deferred_barostat_energy:
             potential_energy, next_forces = energy_forces(next_positions)
+            if segment_carry is not None:
+                segment_carry.boundary_potential_energy = potential_energy
             energy_by_term = None
         elif neighbor_manager is None:
             potential_energy = None
@@ -3368,7 +3653,7 @@ def _simulate_nvt(
                 molecule_ids=molecule_ids,
                 cutoff_strain_pairs=cutoff_strain_pairs,
             )
-        elif deferred_final:
+        elif needs_deferred_barostat_energy:
             potential_energy, next_forces = _energy_forces_from_terms(
                 next_positions,
                 unnamed_terms,
@@ -3376,36 +3661,44 @@ def _simulate_nvt(
                 pairs=pairs,
                 virtual_sites=virtual_sites,
             )
-            energy_by_term = None
-        elif speculative_forces is not None and force_binding is speculative_binding:
-            potential_energy = None
-            next_forces = speculative_forces
+            if segment_carry is not None:
+                segment_carry.boundary_potential_energy = potential_energy
             energy_by_term = None
         else:
             potential_energy = None
-            next_forces = (
-                _forces_from_terms(
-                    next_positions,
-                    unnamed_terms,
-                    cell=cell,
-                    pairs=pairs,
-                    virtual_sites=virtual_sites,
-                )
-                if force_binding is None
-                else force_binding.forces(
-                    next_positions,
-                    evaluation_positions=eval_positions,
-                )
+            resolved_forces, reused_speculative_forces = _resolve_speculative_step(
+                speculative_submission,
+                force_binding,
+                next_positions,
+                eval_positions,
             )
+            if resolved_forces is not None:
+                next_forces = resolved_forces
+            else:
+                next_forces = (
+                    _forces_from_terms(
+                        next_positions,
+                        unnamed_terms,
+                        cell=cell,
+                        pairs=pairs,
+                        virtual_sites=virtual_sites,
+                    )
+                    if force_binding is None
+                    else force_binding.forces(
+                        next_positions,
+                        evaluation_positions=eval_positions,
+                    )
+                )
             energy_by_term = None
         if deferred_final:
             energy_by_term = {
-                name: energies[-1] for name, energies in potential_energy_by_term.items()
+                name: mx.array(0.0, dtype=next_positions.dtype)
+                for name in potential_energy_by_term
             }
         if force_profile_started is not None:
             force_profile_name = (
                 "diagnostics_reporting"
-                if full_diagnostic_step or deferred_final
+                if full_diagnostic_step or needs_deferred_barostat_energy
                 else "other_force_terms"
             )
             route_profiler.finish(
@@ -3423,8 +3716,8 @@ def _simulate_nvt(
             and neighbor_list is not None
             and neighbor_list.supports_async_force_submission
             and not full_diagnostic_step
-            and not deferred_final
-            and next_forces is not speculative_forces
+            and not needs_deferred_barostat_energy
+            and not reused_speculative_forces
         ):
             mx.async_eval(next_forces)
         final_integration_started = None if route_profiler is None else route_profiler.start()
@@ -3515,16 +3808,18 @@ def _simulate_nvt(
 
         sampled_state_evaluated = False
         if sample_step:
-            _materialize_sampled_state(
-                state,
-                runtime_sync=runtime_sync,
-                reason="final_state" if local_step == config.steps else "explicit_user_output",
-            )
-            sampled_state_evaluated = True
-            sampled_positions.append(state.positions)
-            sampled_velocities.append(state.velocities)
-            sampled_steps.append(current_step)
-            sampled_times.append(state.time)
+            if config.retain_sampled_frames or reporters_tuple or is_final_local:
+                _materialize_sampled_state(
+                    state,
+                    runtime_sync=runtime_sync,
+                    reason="final_state" if is_final_local else "explicit_user_output",
+                )
+                sampled_state_evaluated = True
+            if config.retain_sampled_frames:
+                sampled_positions.append(state.positions)
+                sampled_velocities.append(state.velocities)
+                sampled_steps.append(current_step)
+                sampled_times.append(state.time)
             _notify_reporters(
                 reporters_tuple,
                 ReporterEvent(
@@ -3534,6 +3829,7 @@ def _simulate_nvt(
                     time=state.time,
                     state=state,
                     thermostat=thermostat_metadata,
+                    cell=cell,
                 ),
                 runtime_sync=runtime_sync,
             )
@@ -3543,7 +3839,7 @@ def _simulate_nvt(
             potential_energies.append(potential_energy)
             if energy_by_term is not None:
                 for name, energy in energy_by_term.items():
-                    potential_energy_by_term[name].append(energy)
+                    potential_energy_by_term.setdefault(name, []).append(energy)
             kinetic_energies.append(
                 kinetic_energy(
                     state.velocities,
@@ -3561,9 +3857,9 @@ def _simulate_nvt(
                 )
             )
             if deferred_final:
-                virial = virials[-1]
-                pressure_tensor_value = pressure_tensors[-1]
-                pressure_value = pressures[-1]
+                virial = mx.zeros((3, 3), dtype=next_positions.dtype)
+                pressure_tensor_value = mx.zeros((3, 3), dtype=next_positions.dtype)
+                pressure_value = mx.array(0.0, dtype=next_positions.dtype)
             else:
                 virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
                     diagnostic_virial,
@@ -3601,6 +3897,7 @@ def _simulate_nvt(
                     rebuild_count=rebuild_count,
                     constraint_max_error=constraint_error,
                     thermostat=thermostat_metadata,
+                    cell=cell,
                 ),
                 runtime_sync=runtime_sync,
             )
@@ -3637,30 +3934,58 @@ def _simulate_nvt(
                     extra_values=thermostat_eval_values,
                 )
 
-    potential_energy_series = mx.stack(potential_energies)
-    kinetic_energy_series = mx.stack(kinetic_energies)
+    if segment_carry is not None:
+        segment_carry.prng_key = key
+        segment_carry.boundary_constraint_error = constraint_error
+    potential_energy_series = _stack_or_empty(
+        potential_energies,
+        tail_shape=(),
+        dtype=positions.dtype,
+    )
+    kinetic_energy_series = _stack_or_empty(
+        kinetic_energies,
+        tail_shape=(),
+        dtype=positions.dtype,
+    )
     runtime_sync_report = runtime_sync.to_report()
     route_profile = {} if route_profiler is None else route_profiler.report()
     return NVTResult(
-        sampled_positions=mx.stack(sampled_positions),
-        sampled_velocities=mx.stack(sampled_velocities),
-        sampled_steps=mx.array(sampled_steps, dtype=mx.int32),
-        sampled_time=mx.array(sampled_times),
-        diagnostic_steps=mx.array(diagnostic_steps, dtype=mx.int32),
-        diagnostic_time=mx.array(diagnostic_times),
+        sampled_positions=_stack_or_empty(
+            sampled_positions,
+            tail_shape=(positions.shape[0], 3),
+            dtype=positions.dtype,
+        ),
+        sampled_velocities=_stack_or_empty(
+            sampled_velocities,
+            tail_shape=(velocities.shape[0], 3),
+            dtype=velocities.dtype,
+        ),
+        sampled_steps=_array_or_empty(sampled_steps, dtype=mx.int32),
+        sampled_time=_array_or_empty(sampled_times, dtype=positions.dtype),
+        diagnostic_steps=_array_or_empty(diagnostic_steps, dtype=mx.int32),
+        diagnostic_time=_array_or_empty(diagnostic_times, dtype=positions.dtype),
         potential_energy=potential_energy_series,
         kinetic_energy=kinetic_energy_series,
         total_energy=potential_energy_series + kinetic_energy_series,
         potential_energy_by_term={
-            name: mx.stack(energies) for name, energies in potential_energy_by_term.items()
+            name: _stack_or_empty(energies, tail_shape=(), dtype=positions.dtype)
+            for name, energies in potential_energy_by_term.items()
         },
-        temperature=mx.stack(temperatures),
-        virial_tensor=mx.stack(virials),
-        pressure_tensor=mx.stack(pressure_tensors),
-        pressure=mx.stack(pressures),
-        pair_count=mx.array(pair_counts, dtype=mx.int32),
-        rebuild_count=mx.array(rebuild_counts, dtype=mx.int32),
-        constraint_max_error=mx.stack(constraint_errors),
+        temperature=_stack_or_empty(temperatures, tail_shape=(), dtype=positions.dtype),
+        virial_tensor=_stack_or_empty(virials, tail_shape=(3, 3), dtype=positions.dtype),
+        pressure_tensor=_stack_or_empty(
+            pressure_tensors,
+            tail_shape=(3, 3),
+            dtype=positions.dtype,
+        ),
+        pressure=_stack_or_empty(pressures, tail_shape=(), dtype=positions.dtype),
+        pair_count=_array_or_empty(pair_counts, dtype=mx.int32),
+        rebuild_count=_array_or_empty(rebuild_counts, dtype=mx.int32),
+        constraint_max_error=_stack_or_empty(
+            constraint_errors,
+            tail_shape=(),
+            dtype=positions.dtype,
+        ),
         final_state=state,
         target_temperature=thermostat.temperature,
         thermostat_metadata=thermostat_metadata,
@@ -3773,6 +4098,11 @@ def simulate_npt(
         if not isinstance(thermostat, LangevinThermostat) or thermostat.rng_step_offset is None
         else thermostat.rng_step_offset
     )
+    live_prng_key = (
+        _advance_prng_key(_local_prng_key(thermostat.seed), base_rng_offset)
+        if isinstance(thermostat, LangevinThermostat)
+        else None
+    )
     active_thermostat: Thermostat = thermostat
     next_barostat_step = ((current_step // barostat.interval) + 1) * barostat.interval
     segments: list[NVTResult] = []
@@ -3796,11 +4126,15 @@ def simulate_npt(
         molecule_count=molecule_count,
         center_of_mass_motion_interval=config.center_of_mass_motion_interval,
     )
-    boundary_diagnostics: _NVTBoundaryDiagnostics | None = None
+    boundary_forces: mx.array | None = None
+    boundary_constraint_error: mx.array | None = None
+    boundary_term_names: tuple[str, ...] | None = None
 
     while not segments or current_step < end_step:
+        is_first_segment = len(segments) == 0
         segment_end = min(end_step, next_barostat_step)
         segment_steps = segment_end - current_step
+        is_final_segment = segment_end == end_step
         should_attempt = (
             segment_steps > 0 and segment_end == next_barostat_step and segment_end <= end_step
         )
@@ -3817,6 +4151,7 @@ def simulate_npt(
                 rng_step_offset=base_rng_offset + (current_step - config.initial_step),
             )
         buffered_events: list[ReporterEvent] = []
+        segment_carry = _NVTSegmentCarry(prng_key=live_prng_key)
         segment = _simulate_nvt(
             current_positions,
             current_velocities,
@@ -3828,16 +4163,25 @@ def simulate_npt(
             thermostat=active_thermostat,
             constraints=constraints,
             reporters=buffered_events.append,
-            initial_diagnostics=boundary_diagnostics,
+            initial_forces=boundary_forces,
+            initial_constraint_error=boundary_constraint_error,
             defer_final_diagnostics=should_attempt,
             molecule_ids=molecule_labels,
+            record_initial_frame=is_first_segment,
+            record_final_frame_always=is_final_segment,
+            boundary_energy_term_names=boundary_term_names,
+            segment_carry=segment_carry,
         )
-        _materialize_npt_segment(segment)
+        live_prng_key = segment_carry.prng_key
+        if boundary_term_names is None:
+            boundary_term_names = tuple(segment.potential_energy_by_term.keys())
+        _materialize_npt_segment(segment, prng_key=live_prng_key)
         mx.clear_cache()
         segment_source_cell = current_cell
         proposal: BarostatProposal | None = None
         accepted = False
         old_volume = float(np.asarray(current_cell.volume))
+        boundary_has_sample = False
         if should_attempt:
             attempts += 1
             (
@@ -3850,7 +4194,7 @@ def simulate_npt(
                 segment.final_state,
                 current_terms,
                 current_cell,
-                current_energy=segment.potential_energy[-1],
+                current_energy=segment_carry.boundary_potential_energy,
                 barostat=barostat,
                 rng=barostat_rng,
                 volume_step=proposal_volume_step,
@@ -3861,6 +4205,14 @@ def simulate_npt(
                 virtual_sites=config.virtual_sites,
                 molecule_ids=molecule_labels,
             )
+            boundary_has_sample = (
+                segment.sampled_steps.shape[0] > 0
+                and int(np.asarray(segment.sampled_steps[-1])) == final_state.step
+            )
+            boundary_has_diagnostic = (
+                segment.diagnostic_steps.shape[0] > 0
+                and int(np.asarray(segment.diagnostic_steps[-1])) == final_state.step
+            )
             segment = _npt_production_with_final_barostat_state(
                 segment,
                 final_state,
@@ -3870,6 +4222,8 @@ def simulate_npt(
                 config=segment_config,
                 neighbor_manager=neighbor_manager,
                 molecule_ids=molecule_labels,
+                update_sampled_frame=boundary_has_sample,
+                update_diagnostic_frame=boundary_has_diagnostic,
             )
             current_cell = final_cell
             accepted_count += int(accepted)
@@ -3909,29 +4263,42 @@ def simulate_npt(
                 "new_volume": float(np.asarray(final_cell.volume)),
             }
             proposal_history.append(proposal_record)
+            boundary_constraint_error = (
+                segment.constraint_max_error[-1]
+                if boundary_has_diagnostic
+                else (
+                    _zero_constraint_error(final_state.positions)
+                    if constraints is None
+                    else constraints.max_error(final_state.positions, current_cell)
+                )
+            )
         else:
             final_state = segment.final_state
-        segment_cells = mx.broadcast_to(
-            segment_source_cell.matrix,
-            (segment.sampled_positions.shape[0], 3, 3),
-        )
-        if should_attempt:
-            segment_cells = _replace_last_frame(
-                segment_cells,
-                current_cell.matrix,
+            boundary_constraint_error = segment_carry.boundary_constraint_error
+        sampled_frame_count = int(segment.sampled_positions.shape[0])
+        if sampled_frame_count > 0:
+            segment_cells = mx.broadcast_to(
+                segment_source_cell.matrix,
+                (sampled_frame_count, 3, 3),
             )
-        if segments:
-            segment_cells = segment_cells[1:]
-        _materialize_npt_segment(segment, segment_cells)
+            if should_attempt and boundary_has_sample:
+                segment_cells = _replace_last_frame(
+                    segment_cells,
+                    current_cell.matrix,
+                )
+        else:
+            segment_cells = mx.zeros((0, 3, 3), dtype=segment_source_cell.matrix.dtype)
+        _materialize_npt_segment(segment, segment_cells, prng_key=live_prng_key)
         cell_history_chunks.append(segment_cells)
         segments.append(segment)
-        boundary_diagnostics = _nvt_boundary_diagnostics(segment)
+        boundary_forces = final_state.forces
         mx.clear_cache()
 
         _forward_npt_segment_events(
             buffered_events,
             reporters_tuple,
             segment=segment,
+            final_cell=current_cell,
             seen=seen_reporter_events,
         )
         if should_attempt and proposal is not None:
@@ -4019,6 +4386,8 @@ def simulate_npt(
 def _materialize_npt_segment(
     segment: NVTResult,
     cell_history: mx.array | None = None,
+    *,
+    prng_key: mx.array | None = None,
 ) -> None:
     arrays = [
         segment.sampled_positions,
@@ -4044,6 +4413,8 @@ def _materialize_npt_segment(
     ]
     if cell_history is not None:
         arrays.append(cell_history)
+    if prng_key is not None:
+        arrays.append(prng_key)
     mx.eval(*arrays)
 
 
@@ -4069,12 +4440,10 @@ def _concatenate_nvt_segments(segments: list[NVTResult]) -> NVTResult:
         raise ValueError(msg)
 
     def concatenate(field_name: str) -> mx.array:
-        chunks = []
-        for index, segment in enumerate(segments):
-            values = getattr(segment, field_name)
-            chunks.append(values if index == 0 else values[1:])
+        chunks = [getattr(segment, field_name) for segment in segments]
         return mx.concatenate(chunks, axis=0)
 
+    first = segments[0]
     final = segments[-1]
     runtime_sync_report: dict[str, int | float] = {}
     for key in final.runtime_sync_report:
@@ -4091,6 +4460,7 @@ def _concatenate_nvt_segments(segments: list[NVTResult]) -> NVTResult:
     )
     potential_energy = concatenate("potential_energy")
     kinetic_energy_values = concatenate("kinetic_energy")
+    term_names = tuple(first.potential_energy_by_term.keys())
     return replace(
         final,
         sampled_positions=concatenate("sampled_positions"),
@@ -4106,13 +4476,12 @@ def _concatenate_nvt_segments(segments: list[NVTResult]) -> NVTResult:
             name: mx.concatenate(
                 [
                     segment.potential_energy_by_term[name]
-                    if index == 0
-                    else segment.potential_energy_by_term[name][1:]
-                    for index, segment in enumerate(segments)
+                    for segment in segments
+                    if name in segment.potential_energy_by_term
                 ],
                 axis=0,
             )
-            for name in final.potential_energy_by_term
+            for name in term_names
         },
         temperature=concatenate("temperature"),
         virial_tensor=concatenate("virial_tensor"),
@@ -4131,6 +4500,7 @@ def _forward_npt_segment_events(
     reporters: tuple[RuntimeReporter, ...],
     *,
     segment: NVTResult,
+    final_cell: Cell,
     seen: set[tuple[str, int]],
 ) -> None:
     for event in events:
@@ -4141,11 +4511,16 @@ def _forward_npt_segment_events(
         forwarded = replace(event, ensemble="npt")
         if event.step == segment.final_state.step:
             if event.event_type == "sample":
-                forwarded = replace(forwarded, state=segment.final_state)
-            elif event.event_type == "diagnostic":
                 forwarded = replace(
                     forwarded,
                     state=segment.final_state,
+                    cell=final_cell,
+                )
+            elif event.event_type == "diagnostic" and segment.diagnostic_steps.shape[0] > 0:
+                forwarded = replace(
+                    forwarded,
+                    state=segment.final_state,
+                    cell=final_cell,
                     potential_energy=segment.potential_energy[-1],
                     kinetic_energy=segment.kinetic_energy[-1],
                     total_energy=segment.total_energy[-1],
@@ -4176,9 +4551,10 @@ def _npt_production_with_final_barostat_state(
     config: SimulationConfig,
     neighbor_manager: NeighborListManager | None,
     molecule_ids: object | None = None,
+    update_sampled_frame: bool = True,
+    update_diagnostic_frame: bool = True,
 ) -> NVTResult:
     virtual_sites = config.virtual_sites
-    named_terms = _named_force_terms(force_terms)
     eval_positions = _neighbor_evaluation_positions(
         final_state.positions,
         virtual_sites,
@@ -4192,6 +4568,37 @@ def _npt_production_with_final_barostat_state(
             raise RuntimeError(msg)
     else:
         neighbor_list = None
+    force_evaluation_wall_seconds = float(
+        production.nonbonded_report.get("force_evaluation_wall_seconds", 0.0)
+    )
+    runtime_sync_report = production.runtime_sync_report
+    updated_sampled_positions = (
+        _replace_last_frame(production.sampled_positions, final_state.positions)
+        if update_sampled_frame and production.sampled_positions.shape[0] > 0
+        else production.sampled_positions
+    )
+    updated_sampled_velocities = (
+        _replace_last_frame(production.sampled_velocities, final_state.velocities)
+        if update_sampled_frame and production.sampled_velocities.shape[0] > 0
+        else production.sampled_velocities
+    )
+    updated_report = _nonbonded_runtime_report(
+        eval_positions,
+        neighbor_manager=neighbor_manager,
+        neighbor_list=neighbor_list,
+        force_evaluation_wall_seconds=force_evaluation_wall_seconds,
+        runtime_sync_report=runtime_sync_report,
+    )
+    if not update_diagnostic_frame or production.diagnostic_steps.shape[0] == 0:
+        return replace(
+            production,
+            sampled_positions=updated_sampled_positions,
+            sampled_velocities=updated_sampled_velocities,
+            final_state=final_state,
+            nonbonded_report=updated_report,
+        )
+
+    named_terms = _named_force_terms(force_terms)
     pairs = None if neighbor_list is None else neighbor_list.diagnostic_pairs
     if config.pressure_diagnostics:
         cutoff_strain_pairs = _diagnostic_cutoff_strain_pairs(
@@ -4261,17 +4668,10 @@ def _npt_production_with_final_barostat_state(
         _dense_pair_count(eval_positions) if neighbor_list is None else neighbor_list.pair_count
     )
     rebuild_count = 0 if neighbor_manager is None else neighbor_manager.rebuild_count
-    force_evaluation_wall_seconds = float(
-        production.nonbonded_report.get("force_evaluation_wall_seconds", 0.0)
-    )
-    runtime_sync_report = production.runtime_sync_report
     return replace(
         production,
-        sampled_positions=_replace_last_frame(production.sampled_positions, final_state.positions),
-        sampled_velocities=_replace_last_frame(
-            production.sampled_velocities,
-            final_state.velocities,
-        ),
+        sampled_positions=updated_sampled_positions,
+        sampled_velocities=updated_sampled_velocities,
         potential_energy=_replace_last_frame(production.potential_energy, potential_energy),
         kinetic_energy=_replace_last_frame(production.kinetic_energy, kinetic_energy_value),
         total_energy=_replace_last_frame(
@@ -4296,13 +4696,7 @@ def _npt_production_with_final_barostat_state(
             constraint_error,
         ),
         final_state=final_state,
-        nonbonded_report=_nonbonded_runtime_report(
-            eval_positions,
-            neighbor_manager=neighbor_manager,
-            neighbor_list=neighbor_list,
-            force_evaluation_wall_seconds=force_evaluation_wall_seconds,
-            runtime_sync_report=runtime_sync_report,
-        ),
+        nonbonded_report=updated_report,
     )
 
 
@@ -4865,6 +5259,7 @@ def _notify_barostat_reporters(
         time=final_state.time,
         state=final_state,
         barostat=event_metadata,
+        cell=final_cell,
     )
     for reporter in _normalize_reporters(reporters):
         reporter(event)

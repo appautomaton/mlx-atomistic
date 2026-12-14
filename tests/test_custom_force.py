@@ -343,7 +343,16 @@ class TestCustomForceNonbondedLike:
             parameters={"c": [1389.35], "q1": [1.0], "q2": [-1.0]},
             term_type="pair",
         )
-        _assert_forces_match_fd(custom, positions, atol=0.1)
+        energy, forces = custom.energy_forces(positions)
+        expected_energy = -1389.35 / 3.0
+        expected_fx = 1389.35 / 9.0
+        assert float(np.array(energy)) == pytest.approx(expected_energy, rel=1e-6)
+        np.testing.assert_allclose(
+            np.array(forces),
+            np.array([[expected_fx, 0.0, 0.0], [-expected_fx, 0.0, 0.0]], dtype=np.float32),
+            rtol=1e-6,
+            atol=1e-4,
+        )
 
     def test_soft_core_like_expression(self):
         positions = np.array([[0.0, 0.0, 0.0], [1.5, 0.2, 0.1]], dtype=np.float32)
@@ -354,3 +363,108 @@ class TestCustomForceNonbondedLike:
             term_type="pair",
         )
         _assert_forces_match_fd(custom, positions, atol=5e-3)
+
+
+class TestCustomForceAutograd:
+    def test_autograd_matches_exact_harmonic_bond_and_angle_forces(self):
+        positions = np.array(
+            [[0.0, 0.0, 0.0], [1.2, 0.15, -0.05], [1.3, 1.05, 0.2]],
+            dtype=np.float32,
+        )
+        bond_custom = CustomForcePotential(
+            indices=[(0, 1), (1, 2)],
+            expression="0.5 * k * (r - r0) ** 2",
+            parameters={"k": [5.0, 8.0], "r0": [1.0, 1.1]},
+            term_type="bond",
+        )
+        bond_ref = HarmonicBondPotential([(0, 1), (1, 2)], k=[5.0, 8.0], length=[1.0, 1.1])
+        e_c, f_c = bond_custom.energy_forces(positions)
+        e_r, f_r = bond_ref.energy_forces(positions)
+        np.testing.assert_allclose(np.array(e_c), np.array(e_r), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.array(f_c), np.array(f_r), rtol=1e-5, atol=1e-5)
+
+        angle_custom = CustomForcePotential(
+            indices=[(0, 1, 2)],
+            expression="0.5 * k * (theta - theta0) ** 2",
+            parameters={"k": [3.5], "theta0": [pi / 2.0]},
+            term_type="angle",
+        )
+        angle_ref = HarmonicAnglePotential([(0, 1, 2)], k=[3.5], angle=[pi / 2.0])
+        ae_c, af_c = angle_custom.energy_forces(positions)
+        ae_r, af_r = angle_ref.energy_forces(positions)
+        np.testing.assert_allclose(np.array(ae_c), np.array(ae_r), rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(np.array(af_c), np.array(af_r), rtol=1e-5, atol=1e-5)
+
+    def test_autograd_handles_anisotropic_displacement_components(self):
+        positions = np.array([[0.1, 0.2, 0.3], [1.1, 0.7, -0.2]], dtype=np.float32)
+        custom = CustomForcePotential(
+            indices=[(0, 1)],
+            expression="0.5 * (kx * rx ** 2 + ky * ry ** 2 + kz * rz ** 2)",
+            parameters={"kx": [2.0], "ky": [4.0], "kz": [6.0]},
+            term_type="bond",
+        )
+        energy, forces = custom.energy_forces(positions)
+        disp = positions[0] - positions[1]
+        expected_energy = 0.5 * (2.0 * disp[0] ** 2 + 4.0 * disp[1] ** 2 + 6.0 * disp[2] ** 2)
+        expected_f0 = -np.array([2.0 * disp[0], 4.0 * disp[1], 6.0 * disp[2]], dtype=np.float32)
+        np.testing.assert_allclose(float(np.array(energy)), expected_energy, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            np.array(forces),
+            np.stack([expected_f0, -expected_f0], axis=0),
+            rtol=1e-5,
+            atol=1e-5,
+        )
+
+    def test_autograd_active_slice_leaves_spectator_atoms_zero(self):
+        rng = np.random.default_rng(11)
+        positions = rng.uniform(0.0, 10.0, size=(2000, 3)).astype(np.float32)
+        positions[10] = [1.0, 1.0, 1.0]
+        positions[1500] = [2.4, 1.0, 1.0]
+        custom = CustomForcePotential(
+            indices=[(10, 1500)],
+            expression="0.5 * k * (r - r0) ** 2",
+            parameters={"k": [10.0], "r0": [1.0]},
+            term_type="bond",
+        )
+        energy, forces = custom.energy_forces(positions)
+        forces_np = np.array(forces)
+        assert float(np.array(energy)) == pytest.approx(0.5 * 10.0 * 0.4 * 0.4, abs=1e-5)
+        np.testing.assert_allclose(forces_np[10], [4.0, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(forces_np[1500], [-4.0, 0.0, 0.0], atol=1e-5)
+        mask = np.ones(2000, dtype=bool)
+        mask[[10, 1500]] = False
+        np.testing.assert_array_equal(forces_np[mask], 0.0)
+
+    def test_finite_difference_fallback_and_parameter_grad(self):
+        import mlx.core as mx
+
+        positions = np.array([[0.0, 0.0, 0.0], [1.25, 0.0, 0.0]], dtype=np.float32)
+        auto_term = CustomForcePotential(
+            indices=[(0, 1)],
+            expression="0.5 * k * (r - r0) ** 2",
+            parameters={"k": [5.0], "r0": [1.0]},
+            term_type="bond",
+            use_autograd=True,
+        )
+        fd_term = CustomForcePotential(
+            indices=[(0, 1)],
+            expression="0.5 * k * (r - r0) ** 2",
+            parameters={"k": [5.0], "r0": [1.0]},
+            term_type="bond",
+            use_autograd=False,
+        )
+        _, f_auto = auto_term.energy_forces(positions)
+        _, f_fd = fd_term.energy_forces(positions)
+        np.testing.assert_allclose(np.array(f_auto), np.array(f_fd), atol=2e-3)
+
+        def param_loss(k):
+            term = CustomForcePotential(
+                indices=[(0, 1)],
+                expression="0.5 * k * (r - r0) ** 2",
+                parameters={"k": k, "r0": [1.0]},
+                term_type="bond",
+            )
+            return term.potential_energy(positions)
+
+        grad_k = mx.grad(param_loss)(mx.array([5.0], dtype=mx.float32))
+        np.testing.assert_allclose(np.asarray(grad_k), [0.5 * 0.25 * 0.25], atol=1e-5)

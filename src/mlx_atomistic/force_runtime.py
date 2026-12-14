@@ -94,6 +94,47 @@ def _profile_arrays(values: tuple[Any, ...]):
             yield from _profile_arrays(tuple(value))
 
 
+def _term_is_neighbor_independent(term: object) -> bool:
+    uses_neighbor_list = getattr(term, "uses_neighbor_list", None)
+    if uses_neighbor_list is False:
+        return True
+    if uses_neighbor_list is True:
+        return False
+    return getattr(term, "_neighbor_tile_diagnostic_policy", None) == "ignore"
+
+
+def _binding_supports_split(term: object, binding: object | NotImplementedType) -> bool:
+    if binding is NotImplemented:
+        return False
+    if not callable(getattr(term, "_neighbor_dependent_forces_from_binding", None)):
+        return False
+    if not callable(getattr(term, "_neighbor_independent_forces_from_binding", None)):
+        return False
+    return not (
+        getattr(binding, "pair_force_ready", True) is False
+        and getattr(binding, "tile_decline_reason", None) is not None
+    )
+
+
+def _accumulate_force_array(
+    total_forces: mx.array | None,
+    force_array: mx.array,
+    *,
+    route_profiler: _ExclusiveRouteProfiler | None = None,
+) -> mx.array:
+    if total_forces is None:
+        return force_array
+    aggregation_started = None if route_profiler is None else route_profiler.start()
+    combined = total_forces + force_array
+    if aggregation_started is not None:
+        route_profiler.finish(
+            "force_term_aggregation",
+            aggregation_started,
+            combined,
+        )
+    return combined
+
+
 @dataclass(frozen=True)
 class _BoundForcePipeline:
     """Force terms bound to one exact neighbor-list generation."""
@@ -107,6 +148,340 @@ class _BoundForcePipeline:
     fused_sparse_correction_term_index: int | None = None
     fused_sparse_correction_binding: object | None = None
     route_profiler: _ExclusiveRouteProfiler | None = None
+
+    @property
+    def _split_signature(self) -> tuple[object, ...]:
+        fused_indices = (
+            frozenset()
+            if self.fused_bonded_binding is None
+            else self.fused_bonded_binding.term_indices
+        )
+        independent_indices: list[int] = []
+        split_indices: list[int] = []
+        dependent_indices: list[int] = []
+        for term_index, (term, binding) in enumerate(
+            zip(self.force_terms, self.term_bindings, strict=True)
+        ):
+            if term_index in fused_indices:
+                continue
+            if _binding_supports_split(term, binding):
+                split_indices.append(term_index)
+            elif _term_is_neighbor_independent(term):
+                independent_indices.append(term_index)
+            else:
+                dependent_indices.append(term_index)
+        return (
+            self.fused_bonded_binding is not None,
+            self.fused_sparse_correction_term_index,
+            tuple(independent_indices),
+            tuple(split_indices),
+            tuple(dependent_indices),
+        )
+
+    @property
+    def has_neighbor_independent_forces(self) -> bool:
+        """Whether this pipeline contains any neighbor-independent force work."""
+
+        has_fused, _, independent_indices, split_indices, _ = self._split_signature
+        return bool(has_fused or independent_indices or split_indices)
+
+    @property
+    def has_neighbor_dependent_forces(self) -> bool:
+        """Whether this pipeline contains any neighbor-dependent force work."""
+
+        _, _, _, split_indices, dependent_indices = self._split_signature
+        return bool(split_indices or dependent_indices)
+
+    @property
+    def has_split_forces(self) -> bool:
+        """Whether this pipeline separates independent and dependent force work."""
+
+        return self.has_neighbor_independent_forces and self.has_neighbor_dependent_forces
+
+    def _evaluate_unsplit_term(
+        self,
+        term_index: int,
+        term: object,
+        binding: object | NotImplementedType,
+        eval_positions: mx.array,
+    ) -> mx.array:
+        fused_sparse_owner = term_index == self.fused_sparse_correction_term_index
+        bound_method = getattr(
+            term,
+            (
+                "_forces_from_binding_without_sparse_corrections"
+                if fused_sparse_owner
+                else "_forces_from_binding"
+            ),
+            None,
+        )
+        profiled_bound_method = getattr(
+            term,
+            (
+                "_profile_forces_from_binding_without_sparse_corrections"
+                if fused_sparse_owner
+                else "_profile_forces_from_binding"
+            ),
+            None,
+        )
+        route_started = None
+        if (
+            self.route_profiler is not None
+            and binding is not NotImplemented
+            and callable(profiled_bound_method)
+        ):
+            forces = profiled_bound_method(
+                eval_positions,
+                binding,
+                self.route_profiler,
+            )
+        else:
+            if self.route_profiler is not None:
+                route_started = self.route_profiler.start()
+            forces = (
+                bound_method(eval_positions, binding)
+                if binding is not NotImplemented and callable(bound_method)
+                else NotImplemented
+            )
+        if forces is NotImplemented:
+            runtime_method = getattr(term, "_runtime_forces", None)
+            forces = (
+                runtime_method(
+                    eval_positions,
+                    cell=self.cell,
+                    pairs=self.interactions,
+                )
+                if callable(runtime_method)
+                else NotImplemented
+            )
+        if forces is NotImplemented:
+            _, forces = term.energy_forces(
+                eval_positions,
+                self.cell,
+                pairs=self.interactions,
+            )
+        if route_started is not None:
+            self.route_profiler.finish(
+                str(getattr(term, "_force_profile_route", "other_force_terms")),
+                route_started,
+                forces,
+            )
+        return as_mx_array(forces)
+
+    def _independent_eval_forces(self, eval_positions: mx.array) -> mx.array | None:
+        total_forces: mx.array | None = None
+        fused_term_indices: frozenset[int] = frozenset()
+        if self.fused_bonded_binding is not None:
+            fused_term_indices = self.fused_bonded_binding.term_indices
+            fused_started = None if self.route_profiler is None else self.route_profiler.start()
+            fused_forces = self.fused_bonded_binding.forces(
+                eval_positions,
+                self.fused_sparse_correction_binding,
+            )
+            if fused_started is not None:
+                self.route_profiler.finish(
+                    "bonded_fused",
+                    fused_started,
+                    fused_forces,
+                )
+            total_forces = as_mx_array(fused_forces)
+        for term_index, (term, binding) in enumerate(
+            zip(self.force_terms, self.term_bindings, strict=True)
+        ):
+            if term_index in fused_term_indices:
+                continue
+            if _binding_supports_split(term, binding):
+                include_sparse = term_index != self.fused_sparse_correction_term_index
+                forces = term._neighbor_independent_forces_from_binding(
+                    eval_positions,
+                    binding,
+                    include_sparse_corrections=include_sparse,
+                )
+                if forces is NotImplemented:
+                    msg = "split-bound force term unexpectedly declined independent evaluation"
+                    raise RuntimeError(msg)
+                total_forces = _accumulate_force_array(
+                    total_forces,
+                    as_mx_array(forces),
+                    route_profiler=self.route_profiler,
+                )
+            elif _term_is_neighbor_independent(term):
+                force_array = self._evaluate_unsplit_term(
+                    term_index,
+                    term,
+                    binding,
+                    eval_positions,
+                )
+                total_forces = _accumulate_force_array(
+                    total_forces,
+                    force_array,
+                    route_profiler=self.route_profiler,
+                )
+        return total_forces
+
+    def _dependent_eval_forces(self, eval_positions: mx.array) -> mx.array | None:
+        total_forces: mx.array | None = None
+        fused_term_indices: frozenset[int] = (
+            frozenset()
+            if self.fused_bonded_binding is None
+            else self.fused_bonded_binding.term_indices
+        )
+        for term_index, (term, binding) in enumerate(
+            zip(self.force_terms, self.term_bindings, strict=True)
+        ):
+            if term_index in fused_term_indices:
+                continue
+            if _binding_supports_split(term, binding):
+                forces = term._neighbor_dependent_forces_from_binding(
+                    eval_positions,
+                    binding,
+                )
+                if forces is NotImplemented:
+                    msg = "split-bound force term unexpectedly declined dependent evaluation"
+                    raise RuntimeError(msg)
+                total_forces = _accumulate_force_array(
+                    total_forces,
+                    as_mx_array(forces),
+                    route_profiler=self.route_profiler,
+                )
+            elif not _term_is_neighbor_independent(term):
+                force_array = self._evaluate_unsplit_term(
+                    term_index,
+                    term,
+                    binding,
+                    eval_positions,
+                )
+                total_forces = _accumulate_force_array(
+                    total_forces,
+                    force_array,
+                    route_profiler=self.route_profiler,
+                )
+        return total_forces
+
+    def _finalize_forces(
+        self,
+        total_forces: mx.array | None,
+        real_positions: mx.array,
+        eval_positions: mx.array,
+    ) -> mx.array:
+        if total_forces is None:
+            return mx.zeros_like(real_positions)
+        redistribution_started = (
+            None
+            if self.route_profiler is None
+            or self.virtual_sites is None
+            or self.virtual_sites.n_virtual_sites == 0
+            else self.route_profiler.start()
+        )
+        redistributed = _redistribute_forces(
+            total_forces,
+            eval_positions,
+            self.virtual_sites,
+            cell=self.cell,
+        )
+        if redistribution_started is not None:
+            self.route_profiler.finish(
+                "virtual_site_force_redistribution",
+                redistribution_started,
+                redistributed,
+            )
+        return redistributed
+
+    def neighbor_independent_forces(
+        self,
+        positions: mx.array,
+        *,
+        evaluation_positions: mx.array | None = None,
+    ) -> mx.array:
+        """Evaluate only the neighbor-list-independent force contributions.
+
+        Args:
+            positions: Real-atom coordinates.
+            evaluation_positions: Already validated coordinates including any
+                virtual sites. ``None`` derives them from ``positions``.
+
+        Returns:
+            Neighbor-independent forces on the real atoms.
+        """
+
+        if not self.force_terms:
+            msg = "force_terms must not be empty"
+            raise ValueError(msg)
+        real_positions = as_mx_array(positions)
+        eval_positions = (
+            _evaluation_positions(real_positions, self.virtual_sites, cell=self.cell)
+            if evaluation_positions is None
+            else as_mx_array(evaluation_positions)
+        )
+        total_forces = self._independent_eval_forces(eval_positions)
+        return self._finalize_forces(total_forces, real_positions, eval_positions)
+
+    def neighbor_dependent_forces(
+        self,
+        positions: mx.array,
+        *,
+        evaluation_positions: mx.array | None = None,
+    ) -> mx.array:
+        """Evaluate only the neighbor-list-dependent force contributions.
+
+        Args:
+            positions: Real-atom coordinates.
+            evaluation_positions: Already validated coordinates including any
+                virtual sites. ``None`` derives them from ``positions``.
+
+        Returns:
+            Neighbor-dependent forces on the real atoms.
+        """
+
+        if not self.force_terms:
+            msg = "force_terms must not be empty"
+            raise ValueError(msg)
+        real_positions = as_mx_array(positions)
+        eval_positions = (
+            _evaluation_positions(real_positions, self.virtual_sites, cell=self.cell)
+            if evaluation_positions is None
+            else as_mx_array(evaluation_positions)
+        )
+        total_forces = self._dependent_eval_forces(eval_positions)
+        return self._finalize_forces(total_forces, real_positions, eval_positions)
+
+    def split_forces(
+        self,
+        positions: mx.array,
+        *,
+        evaluation_positions: mx.array | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Evaluate independent and dependent force contributions as two tensors.
+
+        Args:
+            positions: Real-atom coordinates.
+            evaluation_positions: Already validated coordinates including any
+                virtual sites. ``None`` derives them from ``positions``.
+
+        Returns:
+            A tuple ``(independent_forces, dependent_forces)`` on the real atoms.
+        """
+
+        if not self.force_terms:
+            msg = "force_terms must not be empty"
+            raise ValueError(msg)
+        real_positions = as_mx_array(positions)
+        eval_positions = (
+            _evaluation_positions(real_positions, self.virtual_sites, cell=self.cell)
+            if evaluation_positions is None
+            else as_mx_array(evaluation_positions)
+        )
+        independent = self._finalize_forces(
+            self._independent_eval_forces(eval_positions),
+            real_positions,
+            eval_positions,
+        )
+        dependent = self._finalize_forces(
+            self._dependent_eval_forces(eval_positions),
+            real_positions,
+            eval_positions,
+        )
+        return independent, dependent
 
     def forces(
         self,
@@ -156,107 +531,24 @@ class _BoundForcePipeline:
         ):
             if term_index in fused_term_indices:
                 continue
-            fused_sparse_owner = term_index == self.fused_sparse_correction_term_index
-            bound_method = getattr(
+            force_array = self._evaluate_unsplit_term(
+                term_index,
                 term,
-                (
-                    "_forces_from_binding_without_sparse_corrections"
-                    if fused_sparse_owner
-                    else "_forces_from_binding"
-                ),
-                None,
+                binding,
+                eval_positions,
             )
-            profiled_bound_method = getattr(
-                term,
-                (
-                    "_profile_forces_from_binding_without_sparse_corrections"
-                    if fused_sparse_owner
-                    else "_profile_forces_from_binding"
-                ),
-                None,
+            total_forces = _accumulate_force_array(
+                total_forces,
+                force_array,
+                route_profiler=self.route_profiler,
             )
-            route_started = None
-            if (
-                self.route_profiler is not None
-                and binding is not NotImplemented
-                and callable(profiled_bound_method)
-            ):
-                forces = profiled_bound_method(
-                    eval_positions,
-                    binding,
-                    self.route_profiler,
-                )
-            else:
-                if self.route_profiler is not None:
-                    route_started = self.route_profiler.start()
-                forces = (
-                    bound_method(eval_positions, binding)
-                    if binding is not NotImplemented and callable(bound_method)
-                    else NotImplemented
-                )
-            if forces is NotImplemented:
-                runtime_method = getattr(term, "_runtime_forces", None)
-                forces = (
-                    runtime_method(
-                        eval_positions,
-                        cell=self.cell,
-                        pairs=self.interactions,
-                    )
-                    if callable(runtime_method)
-                    else NotImplemented
-                )
-            if forces is NotImplemented:
-                _, forces = term.energy_forces(
-                    eval_positions,
-                    self.cell,
-                    pairs=self.interactions,
-                )
-            if route_started is not None:
-                self.route_profiler.finish(
-                    str(getattr(term, "_force_profile_route", "other_force_terms")),
-                    route_started,
-                    forces,
-                )
-            force_array = as_mx_array(forces)
-            if total_forces is None:
-                total_forces = force_array
-                continue
-            aggregation_started = (
-                None if self.route_profiler is None else self.route_profiler.start()
-            )
-            total_forces = total_forces + force_array
-            if aggregation_started is not None:
-                self.route_profiler.finish(
-                    "force_term_aggregation",
-                    aggregation_started,
-                    total_forces,
-                )
         if not self.force_terms:
             msg = "force_terms must not be empty"
             raise ValueError(msg)
         if total_forces is None:
             msg = "force pipeline did not produce forces"
             raise RuntimeError(msg)
-        redistribution_started = (
-            None
-            if self.route_profiler is None
-            or self.virtual_sites is None
-            or self.virtual_sites.n_virtual_sites == 0
-            else self.route_profiler.start()
-        )
-        redistributed = _redistribute_forces(
-            total_forces,
-            eval_positions,
-            self.virtual_sites,
-            cell=self.cell,
-        )
-        if redistribution_started is not None:
-            self.route_profiler.finish(
-                "virtual_site_force_redistribution",
-                redistribution_started,
-                redistributed,
-            )
-        return redistributed
+        return self._finalize_forces(total_forces, real_positions, eval_positions)
 
 
 class _PreparedForcePipeline:
@@ -456,6 +748,30 @@ class _PreparedForcePipeline:
         self._cached_binding = bound
         self._cached_context_identity = context_identity
         return bound
+
+    def forces_with_neighbors(
+        self,
+        positions: mx.array,
+        neighbor_list: NeighborList | None,
+        *,
+        evaluation_positions: mx.array | None = None,
+    ) -> mx.array:
+        """Bind a neighbor list if needed and evaluate total forces.
+
+        Args:
+            positions: Real-atom coordinates.
+            neighbor_list: Active neighbor list, or ``None`` for dense evaluation.
+            evaluation_positions: Optional pre-extended coordinates including
+                virtual sites. Defaults to ``None``.
+
+        Returns:
+            Total forces on the real atoms.
+        """
+
+        return self.bind(neighbor_list).forces(
+            positions,
+            evaluation_positions=evaluation_positions,
+        )
 
 
 def _evaluation_positions(

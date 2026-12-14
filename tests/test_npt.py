@@ -385,7 +385,7 @@ def test_npt_fails_closed_before_unsupported_virial_pressure_claim():
             masses=np.asarray([1.0, 1.0], dtype=np.float32),
             cell=Cell.cubic(8.0),
             force_terms=UnsupportedForceTerm(),
-            config=SimulationConfig(dt=0.001, steps=1),
+            config=SimulationConfig(dt=0.001, steps=1, pressure_diagnostics=True),
             thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=11),
             barostat=MonteCarloBarostat(mode="anisotropic"),
         )
@@ -412,6 +412,7 @@ def test_npt_analytic_pressure_fails_before_oracle_only_term_is_evaluated():
             config=SimulationConfig(
                 dt=0.001,
                 steps=1,
+                pressure_diagnostics=True,
                 pressure_virial_mode="analytic",
             ),
             thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=11),
@@ -1195,6 +1196,7 @@ def test_npt_computes_one_pressure_frame_per_committed_boundary(monkeypatch):
             steps=4,
             sample_interval=2,
             diagnostic_interval=2,
+            pressure_diagnostics=True,
         ),
         thermostat=LangevinThermostat(
             temperature=0.0,
@@ -1547,4 +1549,169 @@ def test_npt_pressure_diagnostics_use_molecular_virial_and_kinetic_tensor(virial
         np.asarray(result.pressure)[-1],
         np.asarray(expected_p_f),
         atol=1.0e-5,
+    )
+
+
+def test_npt_threads_live_prng_key_in_o1_across_segments(monkeypatch):
+    advance_calls = []
+    original_advance = md_module._advance_prng_key
+
+    def counting_advance(key, steps):
+        advance_calls.append(int(steps))
+        return original_advance(key, steps)
+
+    monkeypatch.setattr(md_module, "_advance_prng_key", counting_advance)
+    positions = np.asarray(
+        [[1.0, 1.0, 1.0], [2.3, 1.0, 1.0], [1.0, 2.3, 1.0]],
+        dtype=np.float32,
+    )
+    velocities = np.zeros_like(positions)
+    masses = np.ones((3,), dtype=np.float32)
+    cell = Cell.cubic(8.0)
+    barostat = MonteCarloBarostat(
+        pressure=0.0,
+        temperature=1.0,
+        interval=2,
+        seed=7,
+        max_log_volume_scale=0.005,
+    )
+    thermostat = LangevinThermostat(temperature=1.0, friction=1.0, seed=19)
+
+    continuous = simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=LennardJonesPotential(cutoff=3.0),
+        config=SimulationConfig(
+            dt=0.001,
+            steps=20,
+            sample_interval=10,
+            diagnostic_interval=10,
+        ),
+        thermostat=thermostat,
+        barostat=barostat,
+    )
+    assert continuous.barostat_attempts == 10
+    assert advance_calls == [0]
+
+    advance_calls.clear()
+    first = simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=LennardJonesPotential(cutoff=3.0),
+        config=SimulationConfig(
+            dt=0.001,
+            steps=10,
+            sample_interval=10,
+            diagnostic_interval=10,
+        ),
+        thermostat=thermostat,
+        barostat=barostat,
+    )
+    resumed = simulate_npt(
+        first.final_state.positions,
+        first.final_state.velocities,
+        masses=first.final_state.masses,
+        cell=first.final_cell,
+        force_terms=LennardJonesPotential(cutoff=3.0),
+        config=SimulationConfig(
+            dt=0.001,
+            steps=10,
+            sample_interval=10,
+            diagnostic_interval=10,
+            initial_step=first.final_state.step,
+            initial_time=first.final_state.time,
+        ),
+        thermostat=LangevinThermostat(
+            temperature=1.0,
+            friction=1.0,
+            seed=19,
+            rng_step_offset=first.final_state.step,
+        ),
+        barostat=barostat,
+        barostat_state=first.barostat_metadata,
+    )
+    assert advance_calls == [0, 10]
+    np.testing.assert_allclose(
+        np.asarray(resumed.final_state.positions),
+        np.asarray(continuous.final_state.positions),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(resumed.final_state.velocities),
+        np.asarray(continuous.final_state.velocities),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(resumed.final_cell.matrix),
+        np.asarray(continuous.final_cell.matrix),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+
+
+@pytest.mark.parametrize("block_size", [1, 4])
+def test_npt_decouples_barostat_segments_from_sampled_and_diagnostic_steps(block_size):
+    positions = np.asarray(
+        [[1.0, 1.0, 1.0], [2.4, 1.0, 1.0], [1.0, 2.4, 1.0]],
+        dtype=np.float32,
+    )
+    velocities = np.zeros_like(positions)
+    masses = np.ones((3,), dtype=np.float32)
+    cell = Cell.cubic(8.0)
+    neighbor_manager = (
+        NeighborListManager(cell, cutoff=3.0, skin=0.5) if block_size > 1 else None
+    )
+    events = []
+    result = simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=LennardJonesPotential(cutoff=3.0),
+        neighbor_manager=neighbor_manager,
+        config=SimulationConfig(
+            dt=0.001,
+            steps=100,
+            sample_interval=40,
+            diagnostic_interval=30,
+            block_size=block_size,
+        ),
+        thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=13),
+        barostat=MonteCarloBarostat(
+            pressure=0.0,
+            temperature=0.5,
+            interval=25,
+            seed=5,
+            max_log_volume_scale=0.005,
+        ),
+        reporters=events.append,
+    )
+
+    assert result.barostat_attempts == 4
+    assert np.asarray(result.sampled_steps).tolist() == [0, 40, 80, 100]
+    assert np.asarray(result.diagnostic_steps).tolist() == [0, 30, 60, 90, 100]
+    assert result.sampled_positions.shape == (4, 3, 3)
+    assert result.sampled_velocities.shape == (4, 3, 3)
+    assert result.cell_matrix.shape == (4, 3, 3)
+    assert result.volume.shape == (4,)
+    assert result.potential_energy.shape == (5,)
+    for values in result.potential_energy_by_term.values():
+        assert values.shape == (5,)
+    sample_events = [event for event in events if event.event_type == "sample"]
+    diagnostic_events = [event for event in events if event.event_type == "diagnostic"]
+    barostat_events = [event for event in events if event.event_type == "barostat"]
+    assert [event.step for event in sample_events] == [0, 40, 80, 100]
+    assert [event.step for event in diagnostic_events] == [0, 30, 60, 90, 100]
+    assert [event.step for event in barostat_events] == [25, 50, 75, 100]
+    assert all(event.cell is not None for event in events)
+    np.testing.assert_allclose(
+        np.asarray(sample_events[-1].cell.matrix),
+        np.asarray(result.final_cell.matrix),
+        atol=1.0e-6,
     )
