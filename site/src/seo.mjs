@@ -1,4 +1,4 @@
-// Shared SEO/GEO constants — imported by both astro.config.mjs (Starlight pages)
+// Shared SEO/GEO constants imported by both astro.config.mjs (Starlight pages)
 // and src/pages/index.astro (the standalone landing page) so the structured-data
 // entity graph is defined exactly once and never drifts between pages.
 
@@ -8,9 +8,9 @@ export const REPO = "https://github.com/appautomaton/mlx-atomistic";
 export const OG_IMAGE = `${SITE}/og.png`;
 
 const DESCRIPTION =
-  "Apple Silicon-native alpha molecular dynamics and density-functional-theory " +
-  "runtime built directly on MLX and Metal — it runs the GPU on your Mac, " +
-  "with no CUDA, server, or cloud.";
+  "Apple Silicon-native alpha molecular dynamics and periodic plane-wave " +
+  "density-functional-theory runtime built directly on MLX and Metal. " +
+  "It runs on the GPU in your Mac with no CUDA, server, or cloud.";
 
 const KEYWORDS = [
   "MLX",
@@ -19,6 +19,9 @@ const KEYWORDS = [
   "molecular dynamics",
   "density functional theory",
   "DFT",
+  "Born-Oppenheimer MD",
+  "ASE",
+  "PME",
   "computational chemistry",
   "atomistic simulation",
   "GPU",
@@ -86,7 +89,7 @@ export const socialHead = [
   { tag: "meta", attrs: { property: "og:image", content: OG_IMAGE } },
   { tag: "meta", attrs: { property: "og:image:width", content: "1200" } },
   { tag: "meta", attrs: { property: "og:image:height", content: "630" } },
-  { tag: "meta", attrs: { property: "og:image:alt", content: "mlx-atomistic — Apple Silicon atomistic simulation" } },
+  { tag: "meta", attrs: { property: "og:image:alt", content: "mlx-atomistic: Apple Silicon atomistic simulation" } },
   { tag: "meta", attrs: { name: "twitter:card", content: "summary_large_image" } },
   { tag: "meta", attrs: { name: "twitter:image", content: OG_IMAGE } },
   { tag: "script", attrs: { type: "application/ld+json" }, content: JSON.stringify(jsonLd) },

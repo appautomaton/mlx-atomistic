@@ -9,7 +9,7 @@
 <p align="center">
   Apple&nbsp;Silicon-native alpha <b>molecular dynamics</b> and <b>density-functional-theory</b> runtime,
   built directly on <a href="https://github.com/ml-explore/mlx">MLX</a> and Metal.<br>
-  It runs the GPU on your Mac, with no CUDA, server, or cloud.
+  It runs on the GPU in your Mac, with no CUDA, server, or cloud.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
   <b><a href="https://appautomaton.com/mlx-atomistic/">Documentation</a></b> ·
   <a href="https://appautomaton.com/mlx-atomistic/overview/">Overview</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/mm/molecular-mechanics/">Molecular mechanics</a> ·
-  <a href="https://appautomaton.com/mlx-atomistic/dft/dft-scf-core/">DFT</a> ·
+  <a href="https://appautomaton.com/mlx-atomistic/dft/dft-production-core/">DFT</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/api/">API reference</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/benchmarks/">Benchmarks</a>
 </p>
@@ -36,34 +36,56 @@
 
 **mlx-atomistic is an experimental Apple Silicon-native runtime for molecular dynamics (MD)
 and density functional theory (DFT)**, built directly on Apple's [MLX](https://github.com/ml-explore/mlx)
-array framework and the Metal GPU backend. It runs the simulation kernels on the
-GPU in your Mac, with no CUDA, remote cluster, or cloud. The `0.0.1` package is
-a strict alpha preview: early plane-wave DFT building blocks, molecular-mechanics
-force terms, prepared-system imports, and Jupyter-first visualization.
+array framework and Metal kernels. Every simulation kernel executes on the GPU in your Mac,
+with no CUDA, remote cluster, or cloud.
 
-`mlx_atomistic` is the primary trajectory generator and product runtime in this
-repo. OpenMM, LAMMPS, and the source trees under `vendors/` are reference and
-validation surfaces only. They never replace the MLX runtime path.
+`mlx_atomistic` owns trajectory generation and electronic-structure calculations in this
+repository. OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, and the source trees under `vendors/`
+stay strictly on reference and validation lanes. None of them sits on the MLX runtime path.
 
 ## Features
 
-- **Apple Silicon native:** MLX arrays execute through the Metal backend on
-  your machine. No CUDA, no server, no cloud.
-- **Two explicit DFT surfaces:** the legacy `DFTSystem`/`run_scf` path is a
-  small Γ-point teaching and dense-reference surface. The periodic
-  `PeriodicDFTSystem`/`run_periodic_scf` path uses PBE-PW92, GTH
-  pseudopotentials, Monkhorst-Pack meshes, a block-Davidson/Rayleigh-Ritz
-  eigensolver, frozen-density band paths, and periodic forces. Its verified
-  claims are limited to the published material workloads, not broad chemistry.
-- **Molecular-mechanics building blocks:** Lennard-Jones, Coulomb, harmonic
-  bonds and angles, periodic and Ryckaert-Bellemans torsions, NVE/Langevin NVT,
-  bounded PME proof surfaces, and proof-level barostat/NPT diagnostics.
-- **Prepared-system imports:** AMBER `prmtop`/`inpcrd`, CHARMM PSF/parameter, and
-  GROMACS `.top`/`.gro` subsets, with explicit physical-unit metadata.
-- **Reference-validation ready:** OpenMM and LAMMPS surfaces are opt-in local
-  validation lanes, not package/runtime dependencies.
-- **Self-documenting:** Google-style docstrings generate the [API reference](https://appautomaton.com/mlx-atomistic/api/)
-  and an [`llms.txt`](https://appautomaton.com/mlx-atomistic/llms.txt) for agentic tools.
+- **Apple Silicon native:** MLX arrays and custom Metal kernels execute on your local Mac GPU.
+- **Periodic plane-wave DFT:** `PeriodicDFTSystem` and `run_periodic_scf` run PBE-PW92
+  Kohn-Sham SCF with GTH and scalar norm-conserving UPF pseudopotentials, Monkhorst-Pack
+  meshes, block-Davidson/Rayleigh-Ritz eigensolves, collinear spin, Fermi-Dirac smearing,
+  analytic forces and stress, variable-cell relaxation, frozen-density bands and DOS with
+  band unfolding, and finite-displacement phonons. The separate `DFTSystem`/`run_scf`
+  surface stays available for small Gamma-point teaching and dense-reference checks.
+- **Molecular mechanics and Metal PME:** Lennard-Jones, Coulomb, harmonic bonds and angles,
+  periodic and Ryckaert-Bellemans torsions, CHARMM Urey-Bradley, NBFIX, and CMAP, virtual
+  sites, differentiable triclinic `Cell` minimum-image geometry, 32-atom Metal nonbonded
+  kernels (`mlx_interaction32`), order-5 PME, NVE, Langevin NVT, and orthorhombic Monte
+  Carlo NPT (`MonteCarloBarostat`, `simulate_npt`).
+- **Ecosystem bridges and BOMD:** `mlx_atomistic.ase` provides an optional ASE
+  `MLXCalculator` (for classical force terms and periodic DFT) plus Phonopy supercell force
+  evaluation. `mlx_atomistic.bomd` exposes `PeriodicDFTForceTerm` with step-to-step density
+  extrapolation so native MD integrators run Born-Oppenheimer MD directly.
+- **Prepared-system imports and streaming trajectories:** Native subsets for AMBER
+  `prmtop`/`inpcrd`, CHARMM PSF/parameter, and GROMACS `.top`/`.gro` files carry explicit
+  physical-unit metadata, alongside native NPZ trajectories and streaming `.dcd` output.
+- **Self-documenting:** Google-style docstrings generate the
+  [API reference](https://appautomaton.com/mlx-atomistic/api/) and
+  [`llms.txt`](https://appautomaton.com/mlx-atomistic/llms.txt).
+
+## Committed M5 Max Benchmarks
+
+Latest committed normal-power Apple M5 Max baselines (`current-verified` at their recorded
+commits, raw artifacts under gitignored `results/`):
+
+- **MD (750-step 4 fs fixed-cell PME NVT, `a219226`):** `0.5694 ms/step` median on 5DFR
+  (23,558 atoms), `1.8169 ms/step` median on charged JAC 4-cell (94,232 atoms), and
+  `1.9479 ms/step` median on CHARMM NBFIX/CMAP GPCRmd 729 (92,001 atoms). In the
+  manifest-matched JAC comparison against single-precision OpenMM/OpenCL (`1.2221 ms/step`),
+  MLX measured `1.8150 ms/step` for a `1.485x` wall ratio. See the
+  [MD performance decision ledger](docs/benchmarks/md-performance-decisions-m5max.md).
+- **Periodic DFT (8-atom diamond Si, PBE/GTH-q4, 25 Ha, 56x56x56 FFT, 6x6x6 k-mesh):**
+  complete 14-cycle SCF dropped from `152.291 s` (historical baseline) to `44.914 s`
+  (paired diagnostic). Validated material rows include Si, C, MgO, metallic fcc Al
+  (`a0 = 4.039885 A`, `0.024%` error), collinear magnetic bcc Fe (`2.33818 uB/atom` full
+  mesh), Si Gamma phonons, and 2H-Si variable-cell relaxation (`22.707 s`). See the
+  [DFT material-validation ledger](docs/benchmarks/dft-material-validation.md) and
+  [DFT performance ledger](docs/benchmarks/dft-performance-decisions-m5max.md).
 
 ## Quick start
 
@@ -83,19 +105,13 @@ uv run python -m ipykernel install --user --name mlx-atomistic --display-name "m
 uv run jupyter lab
 ```
 
-Plain `uv sync` uses the light test group by default. OpenMM and LAMMPS are
-installed only when you explicitly request the `reference` or `dev` group.
-
-If `uv` cannot use the home cache in a sandboxed run, point it at a writable cache:
-
-```bash
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv sync --extra notebook --extra prep --extra viz
-```
+Plain `uv sync` installs the lightweight `test` dependency group. OpenMM and LAMMPS install
+only when you explicitly request the `reference` or `dev` group.
 
 ## Benchmarks
 
 ```bash
-uv run python -m mlx_atomistic.benchmarks.lj_md --particles 256 --steps 20
+uv run python -m mlx_atomistic.benchmarks.md_suite list
 uv run python -m mlx_atomistic.benchmarks.lj_md --sizes 128,512,2048 --steps 20 --json
 uv run python -m mlx_atomistic.benchmarks.mm_force_terms --evaluations 20 --json
 uv run python -m mlx_atomistic.benchmarks.validation_gauntlet --json
@@ -103,42 +119,39 @@ uv run python -m mlx_atomistic.benchmarks.stability --json
 uv run python -m mlx_atomistic.benchmarks.dft_scf --sizes 8,16,24,32 --iterations 5 --mixer both --json
 ```
 
-The committed [DFT material-validation summary](docs/benchmarks/dft-material-validation.md)
-records the admitted silicon and carbon results, the accepted MgO core
-properties, and each remaining limitation. Generated calculation artifacts stay
-under gitignored `results/`.
+Committed benchmark summaries live under [`docs/benchmarks/`](docs/benchmarks/README.md).
+Generated raw JSON, CSV, and trajectory outputs stay under gitignored `results/`.
 
 ## Documentation
 
 The full documentation (narrative guides plus an auto-generated API reference)
 lives at **[appautomaton.com/mlx-atomistic](https://appautomaton.com/mlx-atomistic/)**:
 
-- [Overview](https://appautomaton.com/mlx-atomistic/overview/): what the runtime is and how the pieces fit.
-- [Molecular mechanics](https://appautomaton.com/mlx-atomistic/mm/molecular-mechanics/): topology, force-field terms, virtual sites, GBSA/OBC, soft-core λ, replica exchange.
-- [Density functional theory](https://appautomaton.com/mlx-atomistic/dft/dft-scf-core/): plane-wave SCF, exchange-correlation, mixing, forces.
-- [API reference](https://appautomaton.com/mlx-atomistic/api/): generated directly from the package docstrings.
-- [Benchmarks](https://appautomaton.com/mlx-atomistic/benchmarks/): validation gauntlet, stability, and performance methodology.
+- [Overview](https://appautomaton.com/mlx-atomistic/overview/): runtime architecture and documentation map.
+- [Molecular mechanics](https://appautomaton.com/mlx-atomistic/mm/molecular-mechanics/): topology, force-field terms, PME, virtual sites, GBSA/OBC, soft-core lambda, and replica exchange.
+- [Density functional theory](https://appautomaton.com/mlx-atomistic/dft/dft-production-core/): periodic plane-wave SCF, GTH/UPF pseudopotentials, spin, smearing, stress, bands, and phonons.
+- [API reference](https://appautomaton.com/mlx-atomistic/api/): generated directly from package docstrings.
+- [Benchmarks](https://appautomaton.com/mlx-atomistic/benchmarks/): validation gauntlet, MD and DFT decision ledgers, and material validation.
 
-Canonical narrative and benchmark source lives in [`docs/`](docs/). The site
-pages are generated by [`scripts/sync_site_docs.py`](scripts/sync_site_docs.py),
-and the API pages are generated from package docstrings by
-[`scripts/gen_api_docs.py`](scripts/gen_api_docs.py). Generated pages under
-`site/src/content/docs/` are build artifacts and are never edited by hand.
+Canonical narrative and benchmark docs live in [`docs/`](docs/). Site narrative pages are
+generated by [`scripts/sync_site_docs.py`](scripts/sync_site_docs.py), and API pages are
+generated from package docstrings by [`scripts/gen_api_docs.py`](scripts/gen_api_docs.py).
+Generated pages under `site/src/content/docs/` are build artifacts and are never edited by
+hand.
 
 The public site is published from `sites/mlx-atomistic/public/` in
 [`appautomaton/appautomaton.github.io`](https://github.com/appautomaton/appautomaton.github.io).
-The source and generators remain here; follow [the site refresh guide](site/README.md)
-to validate and submit a new documentation build to the central repository.
+Follow [the site refresh guide](site/README.md) to validate and submit a new documentation
+build to the central repository.
 
 ## Runtime boundary
 
 `mlx_atomistic` is the product runtime. Low-level MD kernels accept Lennard-Jones
 reduced-unit inputs unless a caller converts at the API boundary. Prepared-system
-artifacts carry explicit physical-unit metadata. Sparse trajectory frames are kept
-separately from dense per-step diagnostics. NVE is available for energy-drift
-checks and Langevin NVT for seeded temperature-controlled runs. See
-[`docs/runtime-boundaries.md`](docs/runtime-boundaries.md) for the dependency roles
-and reference-engine provenance, and [`docs/units.md`](docs/units.md) for the unit policy.
+artifacts carry explicit physical-unit metadata. Sparse trajectory frames stay separate
+from dense per-step diagnostics. See
+[`docs/runtime-boundaries.md`](docs/runtime-boundaries.md) for dependency roles and
+reference-engine provenance, and [`docs/units.md`](docs/units.md) for the unit policy.
 
 ## Part of App Automaton
 
@@ -148,7 +161,7 @@ focused on local-first, Apple-Silicon-native execution.
 
 ## Community and acknowledgements
 
-We are grateful to the vibrant AI community at ⚫️⚪️🟡 [LINUX DO](https://linux.do/)
+We are grateful to the AI community at ⚫️⚪️🟡 [LINUX DO](https://linux.do/)
 for its support, thoughtful discussions, and enthusiasm for open, practical AI
 engineering.
 

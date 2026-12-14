@@ -2,14 +2,22 @@
 
 Date: 2026-07-15
 
-Status: `bounded-pass`. The MLX/Metal product runtime passed independent
-OpenMM fixed-coordinate parity, bounded source-protocol NVT execution, saved
+Evidence status: `historical-frozen` (bounded parity and initial runtime
+closure). The MLX/Metal product runtime passed independent OpenMM
+fixed-coordinate parity, bounded source-protocol NVT execution, saved
 trajectory/checkpoint reload, and checkpoint continuation for the real
 92,001-atom GPCRmd 729 membrane fixture.
 
-This closes the stale fixture-specific topology and PME blockers. It does not
-establish production NPT, analytic PME virial, triclinic PME, production-length
-stability, or broad membrane-system readiness.
+The timing numbers in this closure record predate the fused PME, fused CHARMM
+CMAP, and `mlx_interaction32` optimizations. For the latest committed
+normal-power Apple M5 Max GPCRmd 729 throughput (`current-verified` at commit
+`a219226`, 2026-08-24: `1.9479 ms/step` median across three 750-step 4 fs NVT
+repeats), see the
+[MD performance decision ledger](./md-performance-decisions-m5max.md).
+
+This record closes the stale fixture-specific topology and PME blockers. It
+does not establish production NPT, analytic PME virial, triclinic PME,
+production-length stability, or broad membrane-system readiness.
 
 ## Raw evidence
 
@@ -174,13 +182,13 @@ coverage, or broad membrane-production readiness.
 ## Reproduce
 
 ```bash
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   scripts/acquire_gpcrmd_fixture.py \
   --target-id gpcrmd-729-beta1-5f8u-cyanopindolol \
   --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 \
   --manifest results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   -m mlx_atomistic.prep.gpcrmd prepare \
   --target-id gpcrmd-729-beta1-5f8u-cyanopindolol \
   --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 \
@@ -188,14 +196,14 @@ UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
   --out results/gpcrmd-pme-runtime-closure/prepared \
   --report results/gpcrmd-pme-runtime-closure/preparation-report.json
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --with openmm python \
+uv run --with openmm python \
   scripts/run_gpcrmd_pme_parity.py \
   --source-manifest results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json \
   --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 \
   --mlx-prepared results/gpcrmd-pme-runtime-closure/prepared \
   --platform OpenCL --out results/gpcrmd-pme-runtime-closure/parity
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   -m mlx_atomistic.prep.gpcrmd_benchmark \
   --target-id gpcrmd-729-beta1-5f8u-cyanopindolol \
   --prepared results/gpcrmd-pme-runtime-closure/prepared \
@@ -204,7 +212,7 @@ UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
   --warmups 1 --measured-steps 2 --checkpoint-restart \
   --out results/gpcrmd-pme-runtime-closure/runtime --force --json
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   -m mlx_atomistic.benchmarks.pme_performance \
   --parity-report \
   results/gpcrmd-pme-runtime-closure/parity/gpcrmd_pme_parity_report.json \
@@ -212,7 +220,7 @@ UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
   --iterations 2 --warmups 1 \
   --out-dir results/gpcrmd-pme-runtime-closure/profile --json
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   scripts/build_production_md_blocker_matrix.py \
   --candidate results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json \
   --openmm \

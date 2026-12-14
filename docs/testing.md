@@ -1,26 +1,30 @@
 # Testing
 
-The suite is tiered so the everyday lane is fast and deterministic, while heavier
-or dependency-bound tests run on demand.
+The test suite is split into tiers so everyday pull-request checks finish
+quickly and deterministically on CPU, while heavier or hardware-bound lanes run
+on demand.
 
 ## Tiers (pytest markers)
 
-- *(unmarked)* — fast unit tests: pure functions and tiny synthesized systems
-  (2–10 atoms, 1–5 steps). The default lane; runs in seconds.
-- `slow` — long-running physics / SCF / benchmark tests (>~1s).
-- `integration` — multi-component end-to-end flows. A label, not a speed gate:
-  fast integration tests still run in the fast lane; slow ones also carry `slow`.
-- `reference` — require an external reference engine (OpenMM / LAMMPS). Skipped
-  unless the run includes `--run-reference`.
-- `data` — require a heavy, gitignored dataset (e.g. notebook OpenMM run reports).
-  Skipped unless the run includes `--run-data`.
-- `gpu` — require a visible Metal GPU. Skipped unless the run includes
-  `--run-gpu`.
-- `perf` — exercise DFT performance and formal-evidence governance. Skipped
-  unless the run includes `--run-perf`; performance seals do not gate
-  pre-v0.1 correctness.
+- **(unmarked):** fast unit tests covering pure functions and tiny synthesized
+  systems (2 to 10 atoms, 1 to 5 steps). This default lane finishes in seconds.
+- **`slow`:** long-running physics, SCF, or benchmark tests taking longer than
+  about one second.
+- **`integration`:** multi-component end-to-end flows. This marker is a label
+  rather than a speed gate: fast integration tests still run in the fast lane,
+  and slow ones also carry `slow`.
+- **`reference`:** tests requiring an external reference engine (OpenMM or
+  LAMMPS). Skipped unless `--run-reference` is passed.
+- **`data`:** tests requiring heavy gitignored datasets (such as external
+  topology fixtures or OpenMM run reports). Skipped unless `--run-data` is
+  passed.
+- **`gpu`:** tests requiring a visible Metal GPU. Skipped unless `--run-gpu` is
+  passed.
+- **`perf`:** tests exercising DFT performance and formal-evidence governance.
+  Skipped unless `--run-perf` is passed.
 
-Markers are registered with `--strict-markers`, so a typo'd marker fails fast.
+Markers are enforced with `--strict-markers`, so an unregistered marker fails
+immediately.
 
 ## Commands
 
@@ -30,42 +34,51 @@ Local equivalent of the required pull-request lane:
 uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
 ```
 
-GitHub Actions runs that command on `ubuntu-22.04` with the `mlx-cpu` extra.
-The opt-in `reference`, `data`, `gpu`, and `perf` tests skip unless their
-matching flag is passed.
+GitHub Actions runs this command on `ubuntu-22.04` with the `mlx-cpu` extra.
+The workflow pins `ubuntu-22.04` because its `g++-11` compiles `mlx-cpu`
+runtime CPU kernels cleanly, whereas `ubuntu-24.04` ships `g++-13` and rejects
+them (`ml-explore/mlx#2281`). Hosted macOS virtual machines cannot run the MLX
+suite because Metal initialization aborts without a GPU (`ml-explore/mlx#3148`).
+The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
+their matching flag is passed.
 
-The scheduled/manual CPU lane includes `slow` tests and coverage:
+The scheduled and manual Linux CPU lane includes `slow` tests and coverage:
 
 ```bash
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
 ```
 
-Run explicit reference or data tiers only after provisioning those local
-surfaces:
+Run opt-in local tiers only after provisioning the required dependencies or
+hardware:
 
 ```bash
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --locked --no-default-groups --group dev python -m pytest --run-data -m data
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m gpu
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
+uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
+uv run --locked --no-default-groups --group dev python -m pytest --run-data -m data
+uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m gpu
+uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
 ```
 
-The Linux CPU result is the routine correctness reference. Metal is a local
-development and optimization instrument: use it for real workloads, Metal-path
-changes, and occasional CPU-versus-GPU parity, not as a routine CI tier.
+Linux CPU numerics are the routine correctness baseline. Metal is a local
+development and optimization instrument on Apple Silicon: run `--run-gpu` after
+touching Metal code paths (`metal_kernels.py`, `interaction_engine.py`, or
+`dft/_compact.py`), and verify that Metal fast paths match CPU results within
+declared floating-point tolerances.
 
 ## Dependency groups
 
-- `test` — pytest, pytest-cov, pytest-xdist, ruff. Light and selected as the
-  default `uv` group; no reference engines, so the fast CI lane never has to
-  build LAMMPS.
-- `reference` — OpenMM (PyPI wheel) and LAMMPS (built from source with
-  GPU/OpenCL).
-- `dev` — `test` + `reference` for opt-in local validation.
+- **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, and `ruff`. Installed as
+  the default `uv` group with no external simulators so fast CI never builds
+  LAMMPS.
+- **`reference`:** OpenMM (PyPI wheel) and LAMMPS (built from source with
+  GPU/OpenCL enabled).
+- **`dev`:** combines `test` and `reference` for full local validation.
+- **`docs`:** Griffe for static API documentation generation without importing
+  MLX.
 
 ## Conventions
 
-- Prove physics on tiny synthesized systems; never mock the numerics.
-- Mock or guard only external boundaries: reference engines, file I/O, downloads.
-- Keep heavy/gitignored datasets out of the fast lane; tag such tests `data`.
-- Write outputs under `tmp_path`, never a fixed shared path.
+- Prove physics on tiny synthesized systems and never mock core numerics.
+- Mock or guard only external boundaries such as optional packages, reference
+  engines, file I/O, and network downloads.
+- Keep heavy or gitignored datasets out of the fast lane by tagging them `data`.
+- Write temporary outputs under `tmp_path`, never a fixed shared directory.

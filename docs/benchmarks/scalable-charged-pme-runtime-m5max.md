@@ -1,16 +1,16 @@
 # Scalable Charged PME Runtime (M5 Max)
 
-Date: 2026-07-15; runtime comparison updated 2026-08-01
+Date: 2026-07-15 (runtime comparison updated 2026-08-01)
 
-Status: `validated-envelope`. The MLX/Metal product runtime passed independent
-OpenMM energy/force parity and a bounded fixed-cell NVT gate for the charged
-94,232-atom AMBER20 JAC 2x2x1 supercell. This is the validated workload; it is
-not a GPCRmd membrane run or a general PME production certification. A later
-manifest-bound 75-step MLX/OpenMM run established a historical `9.7586x`
-throughput ratio for this exact workload. A 2026-08-11 same-power-state refresh
-after the retained tile and pair-lifetime work reduced the two-run
-ratio-of-medians to `5.2701x`; see
-the [MD performance decision ledger](./md-performance-decisions-m5max.md).
+Evidence status: `historical-frozen` (initial validated envelope and early
+matched comparisons). The MLX/Metal product runtime passed independent OpenMM
+energy and force parity and a bounded fixed-cell NVT gate for the charged
+94,232-atom AMBER20 JAC 2x2x1 supercell. Earlier manifest-bound 75-step runs
+recorded `9.7586x` (2026-08-01) and `5.2701x` (2026-08-11) MLX/OpenMM wall
+ratios. For the latest committed normal-power Apple M5 Max baseline
+(`current-verified` at commit `a219226`, 2026-08-24: `1.8169 ms/step` median
+and `1.485x` MLX/OpenMM wall ratio across 750 matched 4 fs steps), see the
+[MD performance decision ledger](./md-performance-decisions-m5max.md).
 
 ## Raw evidence
 
@@ -236,14 +236,14 @@ ratio is claimed without a fresh manifest-bound OpenMM comparison.
 ## Reproduce
 
 ```bash
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   -m mlx_atomistic.benchmarks.charged_pme prepare \
   --source results/dhfr-artifacts/dhfr-amber20-jac-pme \
   --replicas 2,2,1 --assignment-order 5 \
   --background-policy uniform_neutralizing_plasma \
   --out results/scalable-charged-pme-runtime/jac-2x2x1/prepared
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --with openmm python \
+uv run --with openmm python \
   scripts/run_charged_pme_parity.py \
   --mlx-prepared results/scalable-charged-pme-runtime/jac-2x2x1/prepared \
   --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop \
@@ -251,19 +251,19 @@ UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --with openmm python \
   --replicas 2,2,1 --platform OpenCL \
   --out results/scalable-charged-pme-runtime/jac-2x2x1
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   -m mlx_atomistic.benchmarks.charged_pme runtime \
   --prepared results/scalable-charged-pme-runtime/jac-2x2x1/prepared \
   --warmups 1 --steps 2 \
   --out results/scalable-charged-pme-runtime/jac-2x2x1/runtime.json
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --no-sync python \
+uv run --no-sync python \
   -m mlx_atomistic.benchmarks.charged_pme runtime \
   --prepared results/larger-system-scaling/jac-2x2x1-modern/prepared \
   --warmups 10 --steps 75 --seed 17 \
   --out results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --no-sync python \
+uv run --no-sync python \
   scripts/run_openmm_charged_pme_runtime.py \
   --mlx-prepared results/larger-system-scaling/jac-2x2x1-modern/prepared \
   --mlx-runtime results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2/mlx_runtime.json \
@@ -272,7 +272,7 @@ UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run --no-sync python \
   --replicas 2,2,1 --platform OpenCL --precision single \
   --warmups 10 --steps 75 --out results/larger-system-scaling/jac-2x2x1-modern/matched-runtime-v2
 
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python \
+uv run python \
   -m mlx_atomistic.benchmarks.pme_performance \
   --fixture-dir results/scalable-charged-pme-runtime/jac-2x2x1 \
   --iterations 2 --warmups 1 \
