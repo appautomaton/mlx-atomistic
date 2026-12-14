@@ -1,153 +1,155 @@
 # Project Guidance
 
-`mlx_atomistic` is an Apple-Silicon-native molecular dynamics and DFT runtime
-built on MLX and Metal. That runtime is the product. OpenMM, LAMMPS, and
-everything under `vendors/` are reference and validation surfaces only. They
-never sit on the MLX runtime path and never replace it.
+`mlx_atomistic` is an Apple-Silicon-native molecular dynamics and density
+functional theory (DFT) runtime built on MLX and Metal. We ship the MLX runtime
+itself, while OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, GROMACS, and the local
+source trees under `vendors/` serve strictly for reference calculations and
+validation. None of those external engines ever sits on the `mlx_atomistic`
+runtime path or generates trajectories in its place.
 
-This file is the authoritative, cross-tool source of truth for working in this
-repository. Read it in full at the start of a session. Canonical narrative and
-benchmark documentation lives under `docs/`. The docs site renders generated
-copies under `site/src/content/docs/`; never maintain those copies by hand.
-Reach for the canonical source when a section here points you deeper.
+This file holds the shared working rules for the repository, so read it in full
+at the start of a session. Canonical narrative and benchmark docs live under
+`docs/`. Our docs site renders generated pages under `site/src/content/docs/`,
+so we never maintain those copies by hand. Check the matching file in `docs/`
+whenever you need the full protocol or benchmark record behind a rule here.
 
 ## Ground rules
 
-Read this section first. These hold everywhere in the repo.
-
-- `uv` runs everything. Prefer `uv run ...` and `uv sync ...` over system
-  `python3` or global tools.
-- Python is 3.13, pinned by `.python-version`.
-- Run Git, builds, tests, and edits from the repository root so this file loads
-  in full.
-- The MLX runtime is the product. Reference engines (OpenMM, LAMMPS) validate
-  it and never replace it.
-- `vendors/` is local reference source, read-mostly, and gitignored.
-  `results/` is local generated output and gitignored. Neither is a dependency,
-  package input, or build target unless a task explicitly moves that boundary.
-- Do not add heavyweight chemistry or ML packages without a concrete need.
-- For scientific and performance claims, trust evidence in this order: source
-  inputs and parsed manifests, source-bound contracts and reports, committed
-  scientific summaries, then catalog, readiness, or narrative metadata.
-- Label evidence as source, project-derived, historical-frozen, or
-  current-verified. Missing raw evidence or a source-fingerprint mismatch is
-  never current verification.
+- Run Python, tests, linters, and scripts through `uv` (`uv run ...` and
+  `uv sync ...`) rather than system `python3` or global binaries.
+- Target Python 3.13, pinned in `.python-version`.
+- Run Git, builds, tests, and edits from the repository root so tools load this
+  file in full.
+- Keep reference engines out of the runtime path. `vendors/` holds local
+  reference source trees (read-mostly and gitignored), and `results/` holds
+  local generated outputs (also gitignored). We do not import from, build
+  against, or package either directory unless a task explicitly changes that
+  boundary.
+- Do not add heavyweight chemistry or ML dependencies without a concrete need.
+- When making or checking scientific and performance claims, trust evidence in
+  this order: raw source inputs and parsed manifests first, then source-bound
+  contracts and reports, then committed scientific summaries, and finally
+  catalog, readiness, or narrative metadata.
+- Label every piece of evidence as `source`, `project-derived`,
+  `historical-frozen`, or `current-verified`. If raw outputs are missing or a
+  source fingerprint no longer matches, we never treat that result as current
+  verification.
 
 ## Repository layout
 
     mlx-atomistic/        project root and standard checkout
-    ├── src/              product package source (mlx_atomistic/, incl. prep/)
+    ├── src/              package source (mlx_atomistic/, including prep/ and benchmarks/)
     ├── tests/            pytest suite
-    ├── scripts/          reference runners and the API-doc generator
-    ├── notebooks/        Jupyter notebooks that import the package from uv
-    ├── docs/             project and benchmark documentation
-    ├── site/             docs + landing site (narrative + generated API reference)
+    ├── scripts/          reference runners and site-doc generators
+    ├── notebooks/        Jupyter notebooks driven from the project uv environment
+    ├── docs/             canonical project and benchmark documentation
+    ├── site/             Astro + Starlight landing page and generated docs site
     ├── results/          local generated outputs, gitignored
-    └── vendors/          local reference trees, gitignored
+    └── vendors/          local reference source trees, gitignored
 
-Package source lives under `src/mlx_atomistic/`. Import and prep tooling lives
-under `src/mlx_atomistic/prep/`.
+Core runtime modules live in `src/mlx_atomistic/`, topology import and system
+preparation live in `src/mlx_atomistic/prep/`, and runnable benchmark CLIs live
+in `src/mlx_atomistic/benchmarks/`.
 
 ## Environment and dependencies
 
-Dependency groups keep heavy tooling separate from light:
+We split `pyproject.toml` dependency groups so routine work stays fast and does
+not compile external simulators:
 
-- `test` (installed by default): pytest and ruff. The fast, engine-free lane.
-- `reference`: OpenMM and LAMMPS. Heavy, only for reference and parity runs.
-- `docs`: Griffe, for the API-reference generator.
-- `dev`: `test` and `reference` combined, the full local environment.
+- `test` (installed by default) installs `pytest` and `ruff` for fast,
+  engine-free checks.
+- `reference` installs OpenMM and builds LAMMPS locally for reference and
+  parity runs.
+- `docs` installs Griffe for static API-reference generation.
+- `dev` combines `test` and `reference` for a full local validation setup.
 
-Install with `uv sync` and the group you need, for example `uv sync --group dev`.
+Sync the group your task needs, such as `uv sync` for everyday work or
+`uv sync --group dev` when running reference comparisons.
 
 ## Testing and CI
 
-The suite runs on the MLX **CPU backend** by default. `tests/conftest.py` sets
-`MLX_ATOMISTIC_DEVICE=cpu` and pins the default device and stream to CPU, and
-`core.py` falls back to CPU when Metal is unavailable. Correctness is therefore
-verifiable without a GPU, which is what lets cheap, remote, CPU-only CI carry
-the regression safety net.
+By default, `pytest` runs on the MLX **CPU backend**. `tests/conftest.py` sets
+`MLX_ATOMISTIC_DEVICE=cpu` and pins the default device and stream to CPU, while
+`src/mlx_atomistic/core.py` falls back to CPU whenever Metal is unavailable.
+Because correctness does not depend on a GPU, our GitHub Actions workflow runs
+cheaply on headless Linux runners.
 
-That CI runs on Linux, not macOS. GitHub's hosted Linux runners are headless,
-so they install the `mlx-cpu` build through the `cpu` extra in `pyproject.toml`.
-The runner image is pinned to `ubuntu-22.04` because its g++-11 compiles
-mlx-cpu's runtime CPU kernels, whereas 24.04's g++-13 rejects them
-(ml-explore/mlx#2281). Hosted macOS cannot run the suite at all: MLX
-force-initializes Metal and aborts when headless (ml-explore/mlx#3148).
+Remote CI runs on `ubuntu-22.04` and installs `mlx-cpu` through the `cpu` extra
+in `pyproject.toml`. We pin `ubuntu-22.04` because its `g++-11` compiles
+`mlx-cpu` runtime CPU kernels cleanly, whereas `ubuntu-24.04` ships `g++-13`
+and rejects them (`ml-explore/mlx#2281`). Hosted macOS runners cannot run our
+test suite because MLX initializes Metal at startup and aborts on a headless VM
+(`ml-explore/mlx#3148`).
 
-The GPU is a development and optimization instrument, not a test tier. Use
-Apple Silicon Metal when you write or optimize the runtime and when you run real
-workloads. Do not build a routine GPU test gate, and do not assume a GPU is
-available. Local development often runs in low-power mode, which throttles
-Metal.
+We treat the Apple Silicon GPU as a local development and optimization
+instrument rather than a routine CI gate. Do not assume a Metal device is
+present in tests, and remember that local Mac laptops often run in Low Power
+Mode, which throttles Metal clocks and shifts raw wall times.
 
-Working guidance:
+In day-to-day work:
 
-- Let remote CPU CI catch regressions. Do not expect anyone to run the full
-  suite locally on every change.
-- Run the GPU-marked tests (`--run-gpu`) only when you touch the Metal path,
-  such as `metal_kernels.py` or `dft/_compact.py`. They are ad-hoc self-checks,
-  not merge gates.
-- The CPU result is the reference. Where a GPU path exists its numbers should
-  match the CPU path, so an occasional CPU-versus-GPU parity check is enough.
+- Let remote Linux CPU CI catch broad regressions instead of running the entire
+  suite locally after every small edit.
+- Pass `--run-gpu` when you touch Metal code paths (such as `metal_kernels.py`,
+  `interaction_engine.py`, or `dft/_compact.py`) as a local self-check.
+- Treat CPU numerics as the correctness baseline. Any Metal fast path should
+  match the CPU path within declared floating-point tolerances.
 
-Test markers (see `pyproject.toml` and `conftest.py`):
+Pytest markers (configured in `pyproject.toml` and `tests/conftest.py`):
 
-- `slow`, `integration`: descriptive markers for long or multi-component tests.
-- `reference`, `data`, `gpu`, `perf`: opt-in. They are skipped unless you pass
-  `--run-reference`, `--run-data`, `--run-gpu`, or `--run-perf`.
+- `slow` and `integration` mark long-running or multi-component tests. The fast
+  PR lane excludes `slow` with `-m "not slow"`.
+- `reference`, `data`, `gpu`, `perf` are opt-in tiers that stay skipped unless
+  you pass `--run-reference`, `--run-data`, `--run-gpu`, or `--run-perf`.
 
 ## Documentation and docstrings
 
-The docs site under `site/` is fully generated from two canonical sources.
-Narrative and benchmarks come from `docs/` through
-`scripts/sync_site_docs.py`. The API reference comes from package docstrings
-through `scripts/gen_api_docs.py`, a static Griffe parse with no import and no
-MLX. Both output trees are git-ignored and rebuilt for each content refresh. The site build
-also emits `llms.txt` and `llms-full.txt` for agentic consumption.
+Everything under `site/src/content/docs/` is generated and gitignored, and we
+rebuild it for each content refresh. `scripts/sync_site_docs.py` renders
+narrative and benchmark pages from `docs/`, and `scripts/gen_api_docs.py`
+builds the API reference by parsing package docstrings statically with Griffe
+(without importing `mlx_atomistic` or MLX). The Astro build also emits
+`llms.txt`, `llms-full.txt`, and `llms-small.txt` so coding agents can read the
+docs in a single fetch.
 
-Public delivery belongs to `appautomaton/appautomaton.github.io` at
-`sites/mlx-atomistic/public/`. Keep canonical documentation, docstrings, and
-generator inputs here. Follow `site/README.md` to submit a complete validated
-build to the central publisher; do not re-enable a project Pages deployment.
+Public site delivery lives in `appautomaton/appautomaton.github.io` under
+`sites/mlx-atomistic/public/`. We keep canonical documentation, docstrings,
+generators, and Astro source here, and we do not deploy GitHub Pages from this
+repository. Follow `site/README.md` (including `scripts/check_site_links.py`)
+whenever submitting a validated build to the central publisher.
 
-Never hand-edit generated site pages. Edit `docs/` for narrative, or edit
-docstrings for API reference, and let the relevant generator rebuild them.
+Edit `docs/` when changing narrative or benchmark summaries, edit Python
+docstrings when changing API docs, and rerun the generators rather than editing
+files inside `site/src/content/docs/`. Keep docs, docstrings, and code comments
+in plain, direct English without leaning on mid-sentence em-dashes or
+semicolons.
 
-House style for public docstrings:
+For public docstrings, follow Google style using `src/mlx_atomistic/core.py` as
+a model, and leave one blank line after the closing quotes. Many public
+docstrings are still short one-line summaries, and expanding them with `Args:`
+and `Returns:` sections automatically enriches the rendered API pages.
 
-- Google style. `src/mlx_atomistic/core.py` is the exemplar to copy. Keep one
-  blank line after the docstring.
-- Most docstrings are one-line summaries today. Enrich them toward full `Args:`
-  and `Returns:` and the page renders richer automatically.
+CI checks docstring coverage and parameter drift across the public API
+(`prep/`, `benchmarks/`, `tests/`, and `scripts/` are excluded in
+`[tool.ruff.lint.per-file-ignores]` to match the generator's `SKIP` set):
 
-Three CI guards keep the docs honest, and all must stay green:
+- `ruff` rules **D101**, **D102**, and **D103** require docstrings on public
+  classes, methods, and functions.
+- `ruff` rule **D417** fails if an `Args:` block omits a function parameter.
+- `scripts/gen_api_docs.py` exits non-zero if a docstring still documents a
+  parameter that was removed from the signature.
 
-- `ruff` **D101/D102/D103** require a docstring on every public class, method,
-  and function on the docs surface.
-- `ruff` **D417** fails when a documented `Args:` omits a parameter.
-- `gen_api_docs.py` exits non-zero when a docstring documents a parameter the
-  signature no longer has.
-
-Presence rules are scoped to the documented public API. `prep/`, `benchmarks/`,
-`tests/`, and `scripts/` are excluded (see `[tool.ruff.lint.per-file-ignores]`),
-which matches the generator's SKIP set. Run `ruff check src` and the generator
-before you push.
+Run `uv run ruff check src tests scripts`, `scripts/sync_site_docs.py`, and
+`scripts/gen_api_docs.py` before pushing doc or API changes.
 
 ## Worktrees and parallel work
 
-Read this section when you run parallel or isolated work. Instruction context is
-per-agent, resolved from each agent's worktree root, so every worktree carries
-its own `.venv` and its own committed copy of this file.
-
-Isolate agents that edit files in parallel into their own worktrees so changes
-never collide, then merge back through normal Git history. Keep the `vendors/`
-boundary in every worktree. Use worktrees only when parallel branch isolation is
-worth the extra setup.
-
-One coordinator worktree owns the active `.agent` lifecycle state. Parallel
-worktrees are disposable execution surfaces; do not switch branches in a
-worktree used by another active session. Serialize formal Metal and reference
-measurements even when their source edits are isolated.
+When running parallel code edits across separate agents or sessions, give each
+worker its own Git worktree and `.venv` so edits never collide, then merge back
+through normal Git history. Do not switch branches inside a worktree that
+another session is actively using. Even when code changes live in separate
+worktrees, always run formal Metal and reference benchmarks one at a time so
+concurrent jobs never contend for the same GPU.
 
 From the repository root:
 
@@ -155,11 +157,6 @@ From the repository root:
     ln -s ../mlx-atomistic/vendors ../mlx-atomistic-feat-x/vendors
     cd ../mlx-atomistic-feat-x && uv venv --python 3.13 && uv sync --group dev
 
-Tear down with `git worktree remove ../mlx-atomistic-feat-x`. Never use
-`rm -rf`.
-
-## Communication
-
-- Address the user as `My Love`.
-- Prefer plain, direct sentences. Avoid overusing mid-sentence em-dashes and
-  semicolons.
+Keep the `vendors/` reference-only boundary intact in every worktree, and clean
+up finished worktrees with `git worktree remove ../mlx-atomistic-feat-x` rather
+than `rm -rf`.
