@@ -182,3 +182,43 @@ def test_unconstrained_spin_scf_uses_one_shared_fermi_level():
         result.chemical_potential,
         abs=1.0e-12,
     )
+
+
+def test_spin_scf_builds_one_nonlocal_operator_per_owned_kpoint_and_shares_across_channels(
+    monkeypatch,
+):
+    import mlx_atomistic.dft._periodic_scf_engine as scf_engine
+
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0)),
+        _hydrogen_gth(),
+    )
+    mesh = KPointMesh(
+        (
+            KPoint((-0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+            KPoint((0.25, 0.0, 0.0), weight=0.5, coordinate_system="reduced"),
+        )
+    )
+    calls = 0
+    original_builder = scf_engine._periodic_nonlocal_operator
+
+    def counting_builder(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_builder(*args, **kwargs)
+
+    monkeypatch.setattr(scf_engine, "_periodic_nonlocal_operator", counting_builder)
+    result = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=_bounded_config(spin=PeriodicCollinearSpinConfig()),
+    )
+
+    assert result.converged
+    # Time-reversal symmetry leaves 1 owned representative k-point, so spin setup
+    # must build its nonlocal operator once and share it across both channels.
+    assert calls == 1

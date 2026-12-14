@@ -818,3 +818,38 @@ def test_weighted_periodic_scf_conserves_electrons_without_dense_fallback():
     assert np.isfinite(result.total_energy)
     assert set(result.timings) == {"effective_potential", "eigensolver", "total"}
     assert 0.0 < result.timings["effective_potential"] <= result.timings["total"]
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        Cell.orthorhombic((6.5, 7.0, 7.5)),
+        Cell.triclinic(_skew_cell_matrix()),
+    ],
+)
+def test_periodic_ewald_is_invariant_under_multi_cell_lattice_translation(cell):
+    charges = (4.0, 2.0, -6.0)
+    direct = np.asarray(cell.matrix, dtype=np.float64)
+    fractional = np.asarray(
+        (
+            (0.15, 0.25, 0.35),
+            (0.55, 0.10, 0.70),
+            (0.80, 0.65, 0.20),
+        ),
+        dtype=np.float64,
+    )
+    base_positions = fractional @ direct
+    shifted_positions = base_positions.copy()
+    shifted_positions[0] += 3.0 * direct[0]
+    shifted_positions[1] -= 2.0 * direct[1] + 4.0 * direct[2]
+
+    base_energy = periodic_ewald_energy(charges, base_positions, cell)
+    shifted_energy = periodic_ewald_energy(charges, shifted_positions, cell)
+    base_forces = periodic_ewald_forces(charges, base_positions, cell)
+    shifted_forces = periodic_ewald_forces(charges, shifted_positions, cell)
+    base_stress = periodic_ewald_stress(charges, base_positions, cell)
+    shifted_stress = periodic_ewald_stress(charges, shifted_positions, cell)
+
+    assert shifted_energy == pytest.approx(base_energy, abs=1.0e-11)
+    np.testing.assert_allclose(shifted_forces, base_forces, atol=1.0e-11)
+    np.testing.assert_allclose(shifted_stress, base_stress, atol=1.0e-11)

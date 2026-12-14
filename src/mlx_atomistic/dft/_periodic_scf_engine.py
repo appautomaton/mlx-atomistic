@@ -549,31 +549,41 @@ class _PeriodicSCFController:
                 reciprocal_grid=shared_reciprocal,
                 lane_label="gamma-local-potential",
             )
-            nonlocal_operators = {
-                point_index: _periodic_nonlocal_operator(
-                    system.pseudopotentials,
-                    bases[point_index],
-                    system.positions,
-                    cache=projector_cache,
+            if spin is None:
+                nonlocal_operators = {
+                    point_index: _periodic_nonlocal_operator(
+                        system.pseudopotentials,
+                        bases[point_index],
+                        system.positions,
+                        cache=projector_cache,
+                    )
+                    for point_index in owned_indices
+                }
+                spin_nonlocal_operators: tuple[
+                    dict[int, _PeriodicNonlocalOperator],
+                    ...,
+                ] = ()
+            else:
+                nonlocal_operators = {}
+                up_nonlocal_operators = {
+                    point_index: _periodic_nonlocal_operator(
+                        system.pseudopotentials,
+                        spin_bases[0][point_index],
+                        system.positions,
+                        cache=projector_cache,
+                    )
+                    for point_index in owned_indices
+                }
+                down_nonlocal_operators = {
+                    point_index: up_nonlocal_operators[
+                        point_index
+                    ]._rebind_identical_basis(spin_bases[1][point_index])
+                    for point_index in owned_indices
+                }
+                spin_nonlocal_operators = (
+                    up_nonlocal_operators,
+                    down_nonlocal_operators,
                 )
-                for point_index in owned_indices
-            }
-            spin_nonlocal_operators = (
-                ()
-                if spin is None
-                else tuple(
-                    {
-                        point_index: _periodic_nonlocal_operator(
-                            system.pseudopotentials,
-                            channel_bases[point_index],
-                            system.positions,
-                            cache=projector_cache,
-                        )
-                        for point_index in owned_indices
-                    }
-                    for channel_bases in spin_bases
-                )
-            )
             local_potential = _periodic_local_potential_grid(
                 system.pseudopotentials,
                 gamma_basis,
