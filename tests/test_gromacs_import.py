@@ -147,3 +147,68 @@ def test_import_gromacs_top_gro_blocks_generated_pairs_without_pair_records(
 
     with pytest.raises(TopologyImportError, match="unsupported_terms:gromacs_generated_pairs"):
         import_gromacs_top_gro(top_path=top, gro_path=fixture_root / "native-mini.gro")
+
+
+def test_import_gromacs_periodic_dihedral_matches_asymmetric_phase_convention(tmp_path: Path):
+    import mlx.core as mx
+
+    from mlx_atomistic.forcefields import PeriodicDihedralPotential
+    from mlx_atomistic.prep import import_gromacs_top_gro
+
+    top = tmp_path / "asymmetric-dihedral.top"
+    gro = tmp_path / "asymmetric-dihedral.gro"
+    phase_deg = 60.0
+    force_k = 2.5
+    periodicity = 1
+    top.write_text(
+        "[ defaults ]\n"
+        "1 2 no 0.5 0.8333333333\n\n"
+        "[ atomtypes ]\n"
+        "C 12.011 0.0 A 0.3400 0.276144\n"
+        "H  1.008 0.0 A 0.2500 0.125520\n\n"
+        "[ moleculetype ]\n"
+        "MOL 3\n\n"
+        "[ atoms ]\n"
+        "1 C 1 LIG C1 1 0.0 12.011\n"
+        "2 C 1 LIG C2 1 0.0 12.011\n"
+        "3 C 1 LIG C3 1 0.0 12.011\n"
+        "4 H 1 LIG H1 1 0.0  1.008\n\n"
+        "[ bonds ]\n"
+        "1 2 1 0.100 100000.0\n"
+        "2 3 1 0.100 100000.0\n"
+        "3 4 1 0.100 100000.0\n\n"
+        "[ dihedrals ]\n"
+        f"1 2 3 4 1 {phase_deg} {force_k} {periodicity}\n\n"
+        "[ system ]\n"
+        "Asymmetric dihedral test\n\n"
+        "[ molecules ]\n"
+        "MOL 1\n"
+    )
+    # IUPAC dihedral for (0,1,0)-(0,0,0)-(1,0,0)-(1,0,1) in Angstrom is +90 degrees.
+    gro.write_text(
+        "Asymmetric dihedral test\n"
+        "4\n"
+        "    1LIG     C1    1   0.000   0.100   0.000\n"
+        "    1LIG     C2    2   0.000   0.000   0.000\n"
+        "    1LIG     C3    3   0.100   0.000   0.000\n"
+        "    1LIG     H1    4   0.100   0.000   0.100\n"
+        "   2.00000   2.00000   2.00000\n"
+    )
+
+    prepared = import_gromacs_top_gro(top_path=top, gro_path=gro)
+    np.testing.assert_allclose(prepared.dihedral_phase, [np.deg2rad(phase_deg)], rtol=1e-6)
+
+    potential = PeriodicDihedralPotential(
+        prepared.dihedrals,
+        k=prepared.dihedral_k,
+        periodicity=prepared.dihedral_periodicity,
+        phase=prepared.dihedral_phase,
+    )
+    energy = float(np.asarray(potential.potential_energy(mx.array(prepared.positions))))
+
+    phi_iupac = np.deg2rad(90.0)
+    expected_energy = force_k * (1.0 + np.cos(periodicity * phi_iupac - np.deg2rad(phase_deg)))
+    wrong_sign_energy = force_k * (1.0 + np.cos(periodicity * phi_iupac + np.deg2rad(phase_deg)))
+
+    assert abs(expected_energy - wrong_sign_energy) > 1.0
+    np.testing.assert_allclose(energy, expected_energy, rtol=1e-5, atol=1e-5)

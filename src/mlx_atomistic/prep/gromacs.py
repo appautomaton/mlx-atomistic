@@ -670,7 +670,7 @@ def _parse_gromacs_dihedrals(
         if function_type == 1:
             if len(fields) != 8:
                 raise TopologyImportError("unsupported_terms:gromacs_malformed_dihedrals")
-            phase = -np.deg2rad(
+            phase = np.deg2rad(
                 _gromacs_float(fields[5], "unsupported_terms:gromacs_malformed_dihedrals")
             )
             force_constant = _gromacs_float(
