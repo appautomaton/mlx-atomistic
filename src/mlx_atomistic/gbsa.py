@@ -21,6 +21,17 @@ def _zero_energy(positions: mx.array) -> mx.array:
     return mx.sum(positions[:, 0] * 0.0)
 
 
+def _build_all_pairs(count: int) -> mx.array:
+    if count < 2:
+        return mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
+    left, right = np.triu_indices(count, k=1)
+    pairs = np.stack(
+        (left.astype(np.int32, copy=False), right.astype(np.int32, copy=False)),
+        axis=1,
+    )
+    return mx.array(pairs, dtype=mx.int32)
+
+
 def _vector_parameter(value: object, *, count: int, name: str) -> mx.array:
     array = np.asarray(value, dtype=np.float32)
     if array.ndim == 0:
@@ -105,6 +116,7 @@ class GBSAForcePotential:
         object.__setattr__(self, "charges", as_mx_array(charges))
         object.__setattr__(self, "radius", _vector_parameter(radius, count=count, name="radius"))
         object.__setattr__(self, "scale", _vector_parameter(scale, count=count, name="scale"))
+        object.__setattr__(self, "_cached_all_pairs", _build_all_pairs(count))
 
     def _validate_positions(self, positions: object) -> mx.array:
         positions_np = np.asarray(positions, dtype=np.float32)
@@ -121,13 +133,9 @@ class GBSAForcePotential:
         return positions
 
     def _all_pairs(self, count: int) -> mx.array:
-        pairs = np.asarray(
-            [(i, j) for i in range(count) for j in range(i + 1, count)],
-            dtype=np.int32,
-        )
-        if pairs.size == 0:
-            pairs = np.empty((0, 2), dtype=np.int32)
-        return mx.array(pairs, dtype=mx.int32)
+        if count == self.charges.shape[0]:
+            return self._cached_all_pairs
+        return _build_all_pairs(count)
 
     def _validated_pairs(self, pairs: object | None, count: int) -> mx.array:
         if pairs is None:
@@ -304,9 +312,8 @@ class GBSAForcePotential:
         def energy_fn(pos: mx.array) -> mx.array:
             return self._potential_energy_from_validated(pos, cell, validated_pairs)
 
-        energy = energy_fn(positions)
-        forces = -mx.grad(energy_fn)(positions)
-        return energy, forces
+        energy, grad = mx.value_and_grad(energy_fn)(positions)
+        return energy, -grad
 
 
 __all__ = [

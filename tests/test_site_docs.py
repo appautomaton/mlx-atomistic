@@ -22,6 +22,26 @@ class PublishedLinkTests(TestCase):
                 "dft-periodic-relaxation.md",
                 "/mlx-atomistic/dft/dft-periodic-relaxation/",
             ),
+            (
+                "dft-roadmap.md",
+                "dft-core-observables.md",
+                "/mlx-atomistic/dft/dft-core-observables/",
+            ),
+            (
+                "dft-roadmap.md",
+                "dft-finite-displacement-phonons.md",
+                "/mlx-atomistic/dft/dft-finite-displacement-phonons/",
+            ),
+            (
+                "dft-roadmap.md",
+                "dft-gth-transferability.md",
+                "/mlx-atomistic/dft/dft-gth-transferability/",
+            ),
+            (
+                "dft-roadmap.md",
+                "dft-periodic-spin.md",
+                "/mlx-atomistic/dft/dft-periodic-spin/",
+            ),
             ("dft-production-core.md", "benchmarks/README.md", "/mlx-atomistic/benchmarks/"),
             ("benchmarks/README.md", "md-suite.md", "/mlx-atomistic/benchmarks/md-suite/"),
         ]

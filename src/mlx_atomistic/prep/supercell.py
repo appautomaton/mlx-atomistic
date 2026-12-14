@@ -549,6 +549,8 @@ def _replicated_metadata(
     compatibility = _replicated_compatibility_report(
         prepared.metadata.compatibility_report,
         replicas,
+        nbfix_pairs_count=int(np.asarray(prepared.nbfix_pairs).shape[0]),
+        nbfix_type_pairs_count=int(np.asarray(prepared.nbfix_type_pairs).shape[0]),
     )
     hydrogen_masses = np.asarray(prepared.masses)[np.asarray(prepared.symbols, dtype=str) == "H"]
     if hydrogen_masses.size and np.any(hydrogen_masses > 1.25):
@@ -557,6 +559,12 @@ def _replicated_metadata(
             "represented_by_masses",
         )
     protocol = deepcopy(prepared.metadata.protocol_metadata)
+    if isinstance(protocol.get("hydrogen_mass_repartitioning"), dict):
+        protocol["hydrogen_mass_repartitioning"] = _replicated_hmr_provenance(
+            protocol["hydrogen_mass_repartitioning"],
+            source_atom_count=prepared.atom_count,
+            replica_count=replica_count,
+        )
     if pme_config:
         nonbonded = dict(protocol.get("nonbonded", {}))
         nonbonded["cutoff"] = float(pme_config["real_cutoff"])
@@ -578,9 +586,90 @@ def _replicated_metadata(
     )
 
 
+def _replicated_hmr_provenance(
+    provenance: dict[str, Any],
+    *,
+    source_atom_count: int,
+    replica_count: int,
+) -> dict[str, Any]:
+    replicated = deepcopy(provenance)
+    offsets = [replica_index * source_atom_count for replica_index in range(replica_count)]
+    for mass_key in ("original_masses", "transformed_masses"):
+        values = replicated.get(mass_key)
+        if isinstance(values, list) and len(values) == source_atom_count:
+            replicated[mass_key] = list(values) * replica_count
+    selected_hydrogens = replicated.get("selected_hydrogens")
+    if isinstance(selected_hydrogens, list):
+        replicated_selected: list[dict[str, Any]] = []
+        for offset in offsets:
+            for record in selected_hydrogens:
+                if not isinstance(record, dict):
+                    continue
+                updated = dict(record)
+                if "hydrogen_index" in updated:
+                    updated["hydrogen_index"] = int(updated["hydrogen_index"]) + offset
+                if "heavy_atom_index" in updated:
+                    updated["heavy_atom_index"] = int(updated["heavy_atom_index"]) + offset
+                replicated_selected.append(updated)
+        replicated["selected_hydrogens"] = replicated_selected
+    heavy_atoms = replicated.get("heavy_atoms")
+    if isinstance(heavy_atoms, list):
+        replicated_heavy: list[dict[str, Any]] = []
+        for offset in offsets:
+            for record in heavy_atoms:
+                if not isinstance(record, dict):
+                    continue
+                updated = dict(record)
+                if "heavy_atom_index" in updated:
+                    updated["heavy_atom_index"] = int(updated["heavy_atom_index"]) + offset
+                replicated_heavy.append(updated)
+        replicated["heavy_atoms"] = replicated_heavy
+    policy = replicated.get("policy")
+    if isinstance(policy, dict) and isinstance(policy.get("hydrogen_indices"), list):
+        policy["hydrogen_indices"] = [
+            int(index) + offset
+            for offset in offsets
+            for index in policy["hydrogen_indices"]
+        ]
+    for total_key in ("total_mass_before", "total_mass_after"):
+        if isinstance(replicated.get(total_key), (int, float, np.number)):
+            replicated[total_key] = float(replicated[total_key]) * replica_count
+    return replicated
+
+
+def _scaled_term_count(
+    key: str,
+    value: int,
+    *,
+    replica_count: int,
+    nbfix_pairs_count: int,
+    nbfix_type_pairs_count: int,
+) -> int:
+    normalized = str(key).strip().lower().replace("-", "_").replace(" ", "_")
+    if normalized.startswith("pme") or normalized == "nbfix_type_pairs":
+        return int(value)
+    if normalized in {
+        "nbfix_pair_overrides",
+        "nbfix_pair_override",
+        "nbfix",
+        "pair_overrides",
+        "charmm_nbfix",
+    }:
+        if nbfix_pairs_count == 0:
+            return int(value)
+        if nbfix_type_pairs_count > 0 and int(value) == (
+            nbfix_pairs_count + nbfix_type_pairs_count
+        ):
+            return nbfix_pairs_count * replica_count + nbfix_type_pairs_count
+    return int(value) * replica_count
+
+
 def _replicated_compatibility_report(
     report: dict[str, Any],
     replicas: tuple[int, int, int],
+    *,
+    nbfix_pairs_count: int = 0,
+    nbfix_type_pairs_count: int = 0,
 ) -> dict[str, Any]:
     replicated = deepcopy(report)
     replica_count = int(np.prod(replicas, dtype=np.int64))
@@ -592,9 +681,13 @@ def _replicated_compatibility_report(
             continue
         replicated[container_name] = {
             key: (
-                int(value)
-                if str(key).lower().startswith("pme")
-                else int(value) * replica_count
+                _scaled_term_count(
+                    key,
+                    int(value),
+                    replica_count=replica_count,
+                    nbfix_pairs_count=nbfix_pairs_count,
+                    nbfix_type_pairs_count=nbfix_type_pairs_count,
+                )
             )
             if isinstance(value, (int, np.integer))
             else value

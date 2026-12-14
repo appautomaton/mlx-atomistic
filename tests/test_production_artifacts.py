@@ -800,10 +800,10 @@ def test_artifact_round_trip_preserves_blockers_and_blocks_advanced_water(tmp_pa
     report = reloaded.metadata.compatibility_report
 
     assert report["unsupported_terms_normalized"] == ["virtual_site"]
-    assert report["rejected_terms_normalized"] == ["virtual_site"]
+    assert report["rejected_terms_normalized"] == ["advanced_water"]
     assert "parser:advanced_water" in report["blockers"]
     assert "unsupported_terms:virtual_site" in report["blockers"]
-    assert "rejected_terms:virtual_site" in report["blockers"]
+    assert "rejected_terms:advanced_water" in report["blockers"]
     assert report["parser_provenance"]["parser"] == "native_amber_prmtop"
     with pytest.raises(MLXCompatibilityError, match="unsupported force-field terms"):
         load_prepared_mlx_artifact(tmp_path, require_production=True)
@@ -2110,3 +2110,117 @@ def test_minimization_lowers_energy_for_harmonic_fixture(tmp_path):
     final_energy = float(np.asarray(result.energy_history[-1]))
     initial_energy = float(np.asarray(result.energy_history[0]))
     assert final_energy < initial_energy
+
+
+@pytest.mark.parametrize(
+    "blocked_term",
+    ["tip5p", "opc", "advanced_water", "advanced_water_model"],
+)
+def test_fail_closed_water_terms_are_not_aliased_to_virtual_site(blocked_term):
+    prepared = _production_fixture()
+    metadata = prepared.metadata.to_json_dict()
+    metadata["compatibility_report"] = {
+        **metadata["compatibility_report"],
+        "supported_terms": [
+            *metadata["compatibility_report"]["supported_terms"],
+            blocked_term,
+        ],
+        "required_terms": [
+            *metadata["compatibility_report"]["required_terms"],
+            blocked_term,
+        ],
+    }
+
+    with pytest.raises(MLXCompatibilityError, match=blocked_term):
+        validate_mlx_compatibility(metadata, require_production=True)
+
+
+def test_reordered_virtual_site_arrays_remaps_cmap_and_custom_force_indices():
+    from mlx_atomistic.artifacts import (
+        _reordered_virtual_site_arrays,
+        _virtual_site_layout,
+        _virtual_sites_from_arrays,
+    )
+
+    # Atom 1 is a virtual site; real atoms [0, 2, 3, 4, 5, 6, 7, 8] shift to [0..7], site moves to 8
+    arrays = {
+        "positions": np.zeros((9, 3), dtype=np.float32),
+        "virtual_site_parent_atoms": np.asarray([[0, 2, 3, 1]], dtype=np.int32),
+        "virtual_site_weights": np.asarray([[0.70, 0.15, 0.15, 0.0]], dtype=np.float32),
+        "virtual_site_types": np.asarray(["tip4p"], dtype=str),
+        "charmm_cmap_terms": np.asarray([[0, 2, 3, 4, 5, 6, 7, 8]], dtype=np.int32),
+        "custom_force_indices": np.asarray([[2, 8]], dtype=np.int32),
+    }
+
+    layout = _virtual_site_layout(arrays)
+    reordered = _reordered_virtual_site_arrays(arrays, layout)
+
+    assert layout["permutation"].tolist() == [0, 2, 3, 4, 5, 6, 7, 8, 1]
+    assert reordered["charmm_cmap_terms"].tolist() == [[0, 1, 2, 3, 4, 5, 6, 7]]
+    assert reordered["custom_force_indices"].tolist() == [[1, 7]]
+    assert reordered["virtual_site_parent_atoms"].tolist() == [[0, 1, 2, 8]]
+
+    sites, site_types = _virtual_sites_from_arrays(reordered)
+    assert site_types == ("tip4p_ew",)
+    assert sites[0].weight1 == pytest.approx(0.70)
+    assert sites[0].weight2 == pytest.approx(0.15)
+    assert sites[0].weight3 == pytest.approx(0.15)
+
+    zero_weight_arrays = {
+        **reordered,
+        "virtual_site_weights": np.zeros((1, 4), dtype=np.float32),
+    }
+    fallback_sites, _ = _virtual_sites_from_arrays(zero_weight_arrays)
+    assert fallback_sites[0].weight1 == pytest.approx(0.78664654, rel=1e-5)
+
+
+def test_rigid_water_constraint_partition_handles_molecule_ids_and_adjacency():
+    from mlx_atomistic.artifacts import _rigid_water_constraint_partition
+
+    # Two rigid waters: atoms (0, 1, 2) and (4, 5, 6), with solute atom 3 in between.
+    arrays = {
+        "symbols": np.asarray(["O", "H", "H", "C", "O", "H", "H"], dtype=str),
+        "water_mask": np.asarray([True, True, True, False, True, True, True], dtype=bool),
+        "molecule_ids": np.asarray([2, 2, 2, 1, 0, 0, 0], dtype=np.int32),
+    }
+    pairs = np.asarray(
+        [[0, 1], [0, 2], [1, 2], [4, 5], [4, 6], [5, 6]],
+        dtype=np.int32,
+    )
+    distances = np.asarray([0.9572, 0.9572, 1.5139, 0.9572, 0.9572, 1.5139], dtype=np.float32)
+
+    with_mids = _rigid_water_constraint_partition(arrays, pairs, distances, system_atom_count=7)
+    assert with_mids is not None
+    waters, water_rows, d_oh, d_hh = with_mids
+    assert waters.tolist() == [[4, 5, 6], [0, 1, 2]]
+    assert sorted(water_rows.tolist()) == [0, 1, 2, 3, 4, 5]
+    assert d_oh == pytest.approx(0.9572)
+    assert d_hh == pytest.approx(1.5139)
+
+    without_mids = _rigid_water_constraint_partition(
+        {"symbols": arrays["symbols"], "water_mask": arrays["water_mask"]},
+        pairs,
+        distances,
+        system_atom_count=7,
+    )
+    assert without_mids is not None
+    assert without_mids[0].tolist() == [[0, 1, 2], [4, 5, 6]]
+
+    # Mixed water/non-water molecule_id must still fail closed.
+    mixed = {
+        **arrays,
+        "molecule_ids": np.asarray([0, 0, 0, 0, 1, 1, 1], dtype=np.int32),
+    }
+    assert _rigid_water_constraint_partition(mixed, pairs, distances, system_atom_count=7) is None
+
+
+def test_build_mlx_system_reuses_force_topology_without_virtual_sites(tmp_path):
+    prepared = _production_fixture()
+    save_prepared_system(prepared, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+
+    system, terms, _ = build_mlx_system_from_artifact(artifact)
+    nonbonded = next(term for term in terms if term.name == "nonbonded")
+
+    assert system.virtual_sites is None
+    assert system.topology is nonbonded.topology

@@ -889,3 +889,123 @@ def test_checkpoint_reports_hmr_state_from_metadata(tmp_path):
     assert checkpoint.hmr_state["status"] == "represented_by_masses"
     assert checkpoint.hmr_state["policy"]["virtual_sites_supported"] is False
     assert checkpoint.hmr_state["transformed_masses"] == [3.024, 13.983]
+
+
+def test_restore_checkpoint_neighbor_state_validates_extended_virtual_site_count():
+    from types import SimpleNamespace
+
+    from mlx_atomistic.neighbors import NeighborListManager
+    from mlx_atomistic.prep.runner import _restore_checkpoint_neighbor_state
+    from mlx_atomistic.virtual_sites import VirtualSiteManager, tip4p_ew_virtual_site
+
+    vs_manager = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), n_real_atoms=3)
+    neighbor_manager = NeighborListManager(Cell.cubic(10.0), cutoff=4.0, skin=0.5)
+    extended_ref = np.asarray(
+        [
+            [0.0, 0.0, 0.0],
+            [0.9572, 0.0, 0.0],
+            [-0.24, 0.92, 0.0],
+            [0.08, 0.10, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    checkpoint = SimpleNamespace(
+        neighbor_reference_positions=extended_ref,
+        neighbor_state={
+            "rebuild_count": 2,
+            "updates_since_check": 0,
+            "last_max_displacement": 0.05,
+        },
+    )
+
+    _restore_checkpoint_neighbor_state(
+        checkpoint,
+        neighbor_manager=neighbor_manager,
+        positions_shape=(3, 3),
+        virtual_sites=vs_manager,
+    )
+    assert neighbor_manager.rebuild_count == 2
+    assert np.asarray(neighbor_manager.reference_positions).shape == (4, 3)
+
+    bad_checkpoint = SimpleNamespace(
+        neighbor_reference_positions=extended_ref[:3],
+        neighbor_state=checkpoint.neighbor_state,
+    )
+    with pytest.raises(ValueError, match="neighbor reference positions"):
+        _restore_checkpoint_neighbor_state(
+            bad_checkpoint,
+            neighbor_manager=neighbor_manager,
+            positions_shape=(3, 3),
+            virtual_sites=vs_manager,
+        )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"pressure_atm": 2.0}, "barostat pressure"),
+        ({"barostat_interval": 10}, "barostat interval"),
+        ({"barostat_mode": "isotropic"}, "barostat mode"),
+        ({"barostat_axes": (True, False, True)}, "barostat axes"),
+    ],
+)
+def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(overrides, match):
+    from types import SimpleNamespace
+
+    from mlx_atomistic.prep.runner import _validate_resume_checkpoint
+    from mlx_atomistic.units import ATM_TO_KJ_PER_MOL_ANGSTROM3, MDUnitSystem
+
+    positions = np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    masses = np.asarray([12.0, 1.0], dtype=np.float32)
+    cell = Cell.cubic(10.0)
+    system = SimpleNamespace(
+        positions=positions,
+        cell=cell,
+        molecule_ids=np.asarray([0, 0], dtype=np.int32),
+    )
+    checkpoint = SimpleNamespace(
+        positions=positions,
+        velocities=np.zeros_like(positions),
+        forces=np.zeros_like(positions),
+        masses=masses,
+        step=4,
+        time=0.004,
+        cell=np.asarray([10.0, 10.0, 10.0], dtype=np.float32),
+        cell_history_cursor=2,
+        molecule_ids=np.asarray([0, 0], dtype=np.int32),
+        barostat={
+            "mode": "anisotropic",
+            "pressure": 1.0 * ATM_TO_KJ_PER_MOL_ANGSTROM3,
+            "interval": 25,
+            "axes": {"x": True, "y": True, "z": True},
+        },
+        thermostat={"temperature": 300.0, "friction": 1.0, "seed": 7, "rng_step_offset": 4},
+        neighbor_policy={"skin": 0.5, "check_interval": 1},
+        force_terms=("lj",),
+        metadata={"dt": 0.001},
+        hmr_state={"status": "absent"},
+    )
+    kwargs = {
+        "system": system,
+        "masses": masses,
+        "force_terms": (SimpleNamespace(name="lj"),),
+        "fixed_cell": False,
+        "dt": 0.001,
+        "temperature": 300.0,
+        "friction": 1.0,
+        "seed": 7,
+        "neighbor_skin": 0.5,
+        "neighbor_check_interval": 1,
+        "hmr_state": {"status": "absent"},
+        "pressure_atm": 1.0,
+        "barostat_interval": 25,
+        "barostat_mode": "anisotropic",
+        "barostat_axes": (True, True, True),
+        "unit_system": MDUnitSystem(),
+    }
+    # Baseline matches cleanly.
+    _validate_resume_checkpoint(checkpoint, **kwargs)
+
+    kwargs.update(overrides)
+    with pytest.raises(ValueError, match=match):
+        _validate_resume_checkpoint(checkpoint, **kwargs)

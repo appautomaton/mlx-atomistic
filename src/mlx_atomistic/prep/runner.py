@@ -18,6 +18,7 @@ import numpy as np
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
     PreparedMLXArtifact,
+    _virtual_site_layout,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
@@ -71,7 +72,11 @@ from mlx_atomistic.runtime import get_platform_boundary_report
 from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
 from mlx_atomistic.topology import DEFAULT_EAGER_NONBONDED_PAIR_LIMIT
 from mlx_atomistic.trajectory_adapters import write_mdtraj_trajectory
-from mlx_atomistic.units import ATM_TO_KJ_PER_MOL_ANGSTROM3, MDUnitSystem
+from mlx_atomistic.units import (
+    ATM_TO_KJ_PER_MOL_ANGSTROM3,
+    ATM_TO_KJ_PER_MOL_NM3,
+    MDUnitSystem,
+)
 
 TRAJECTORY_NAME = "trajectory.npz"
 STEERED_TRAJECTORY_NAME = "steered_trajectory.npz"
@@ -332,6 +337,12 @@ def _run_virtual_site_minimize_then_nvt(
         )
         start_positions = equilibration.final_state.positions
         start_velocities = equilibration.final_state.velocities
+    production_thermostat = LangevinThermostat(
+        temperature=protocol.temperature,
+        friction=protocol.friction,
+        seed=protocol.seed,
+        rng_step_offset=protocol.equilibration_steps,
+    )
     production = simulate_nvt(
         start_positions,
         start_velocities,
@@ -348,7 +359,7 @@ def _run_virtual_site_minimize_then_nvt(
             virtual_sites=virtual_sites,
             **simulation_units,
         ),
-        thermostat=thermostat,
+        thermostat=production_thermostat,
         constraints=constraints,
         reporters=reporters,
     )
@@ -726,6 +737,17 @@ def _runtime_execution_contract(
     }
 
 
+def _pressure_atm_to_internal(
+    pressure_atm: float,
+    unit_system: MDUnitSystem | None,
+) -> float:
+    if unit_system is not None and unit_system.coordinates == "angstrom":
+        return pressure_atm * ATM_TO_KJ_PER_MOL_ANGSTROM3
+    if unit_system is not None and unit_system.coordinates in {"nanometer", "nm"}:
+        return pressure_atm * ATM_TO_KJ_PER_MOL_NM3
+    return pressure_atm
+
+
 def _validate_resume_checkpoint(
     checkpoint,
     *,
@@ -740,6 +762,13 @@ def _validate_resume_checkpoint(
     neighbor_skin: float,
     neighbor_check_interval: int,
     hmr_state: dict[str, Any],
+    protocol_identity: str | None = None,
+    pressure_atm: float | None = None,
+    pressure_internal: float | None = None,
+    barostat_interval: int | None = None,
+    barostat_mode: str | None = None,
+    barostat_axes: tuple[bool, bool, bool] | None = None,
+    unit_system: MDUnitSystem | None = None,
 ) -> None:
     expected_shape = np.asarray(system.positions).shape
     for name in ("positions", "velocities", "forces"):
@@ -765,6 +794,14 @@ def _validate_resume_checkpoint(
     if checkpoint.step < 0 or not np.isfinite(checkpoint.time) or checkpoint.time < 0.0:
         msg = "resume checkpoint step/time must be finite and non-negative"
         raise ValueError(msg)
+    if protocol_identity is not None:
+        checkpoint_protocol_identity = checkpoint.metadata.get("protocol_identity")
+        if (
+            checkpoint_protocol_identity is not None
+            and checkpoint_protocol_identity != protocol_identity
+        ):
+            msg = "resume checkpoint protocol identity does not match the requested run"
+            raise ValueError(msg)
     if fixed_cell and system.cell is not None:
         if checkpoint.cell is None:
             msg = "fixed-cell resume checkpoint requires the prepared periodic cell"
@@ -803,6 +840,59 @@ def _validate_resume_checkpoint(
         if not checkpoint.barostat:
             msg = "NPT resume checkpoint requires persistent barostat state"
             raise ValueError(msg)
+        barostat_state = checkpoint.barostat
+        if (
+            barostat_mode is not None
+            and "mode" in barostat_state
+            and str(barostat_state["mode"]) != str(barostat_mode)
+        ):
+            msg = "resume checkpoint barostat mode does not match the requested run"
+            raise ValueError(msg)
+        expected_pressure = (
+            pressure_internal
+            if pressure_internal is not None
+            else (
+                None
+                if pressure_atm is None
+                else _pressure_atm_to_internal(pressure_atm, unit_system)
+            )
+        )
+        if (
+            expected_pressure is not None
+            and "pressure" in barostat_state
+            and not np.isclose(
+                float(barostat_state["pressure"]),
+                float(expected_pressure),
+                rtol=1e-8,
+                atol=1e-12,
+            )
+        ):
+            msg = "resume checkpoint barostat pressure does not match the requested run"
+            raise ValueError(msg)
+        if (
+            barostat_interval is not None
+            and "interval" in barostat_state
+            and int(barostat_state["interval"]) != int(barostat_interval)
+        ):
+            msg = "resume checkpoint barostat interval does not match the requested run"
+            raise ValueError(msg)
+        if barostat_axes is not None and "axes" in barostat_state:
+            recorded_axes = barostat_state["axes"]
+            expected_axes = {
+                axis: bool(enabled)
+                for axis, enabled in zip(("x", "y", "z"), barostat_axes, strict=True)
+            }
+            if isinstance(recorded_axes, Mapping):
+                axes_match = {
+                    axis: bool(recorded_axes.get(axis)) for axis in ("x", "y", "z")
+                } == expected_axes
+            else:
+                axes_match = tuple(bool(item) for item in recorded_axes) == tuple(
+                    bool(item) for item in barostat_axes
+                )
+            if not axes_match:
+                msg = "resume checkpoint barostat axes do not match the requested run"
+                raise ValueError(msg)
     thermostat = checkpoint.thermostat
     for name, requested in (
         ("temperature", temperature),
@@ -875,6 +965,7 @@ def _restore_checkpoint_neighbor_state(
     *,
     neighbor_manager,
     positions_shape: tuple[int, ...],
+    virtual_sites=None,
 ) -> None:
     reference = np.asarray(
         checkpoint.neighbor_reference_positions,
@@ -886,7 +977,12 @@ def _restore_checkpoint_neighbor_state(
     if neighbor_manager is None:
         msg = "resume checkpoint carries neighbor state without a neighbor manager"
         raise ValueError(msg)
-    if reference.shape != positions_shape or not np.all(np.isfinite(reference)):
+    expected_shape = (
+        positions_shape
+        if virtual_sites is None
+        else (int(virtual_sites.n_total_atoms), *positions_shape[1:])
+    )
+    if reference.shape != expected_shape or not np.all(np.isfinite(reference)):
         msg = "resume checkpoint neighbor reference positions are invalid"
         raise ValueError(msg)
     rebuild_count = int(state.get("rebuild_count", -1))
@@ -1038,6 +1134,7 @@ def run_mlx(
         1.0 if unit_system is None else unit_system.force_to_acceleration_scale
     )
     boltzmann_constant = 1.0 if unit_system is None else unit_system.boltzmann_constant
+    pressure_internal = _pressure_atm_to_internal(pressure_atm, unit_system)
     checkpoint = None
     run_positions = np.asarray(system.positions, dtype=np.float32)
     run_cell = system.cell
@@ -1061,6 +1158,13 @@ def run_mlx(
             neighbor_skin=neighbor_skin,
             neighbor_check_interval=neighbor_check_interval,
             hmr_state=hmr_state,
+            protocol_identity=protocol_identity,
+            pressure_atm=pressure_atm,
+            pressure_internal=pressure_internal,
+            barostat_interval=barostat_interval,
+            barostat_mode=selected_barostat_mode,
+            barostat_axes=barostat_axes,
+            unit_system=unit_system,
         )
         run_positions = np.asarray(checkpoint.positions, dtype=np.float32)
         velocities = np.asarray(checkpoint.velocities, dtype=np.float32)
@@ -1120,14 +1224,10 @@ def run_mlx(
             checkpoint,
             neighbor_manager=neighbor_manager,
             positions_shape=run_positions.shape,
+            virtual_sites=system.virtual_sites,
         )
 
     run_started = time.perf_counter()
-    pressure_internal = (
-        pressure_atm * ATM_TO_KJ_PER_MOL_ANGSTROM3
-        if unit_system is not None and unit_system.coordinates == "angstrom"
-        else pressure_atm
-    )
     if use_npt:
         result = simulate_npt(
             run_positions,
@@ -2230,9 +2330,11 @@ def run_steered_mlx(
         kinetic_energy_scale=kinetic_energy_scale,
         boltzmann_constant=boltzmann_constant,
     )
-    ligand_indices = np.flatnonzero(np.asarray(prepared_system.ligand_mask, dtype=bool)).astype(
-        np.int32
-    )
+    ligand_mask = np.asarray(prepared_system.ligand_mask, dtype=bool)
+    if system.virtual_sites is not None:
+        layout = _virtual_site_layout(artifact.arrays)
+        ligand_mask = ligand_mask[layout["permutation"][: system.atom_count]]
+    ligand_indices = np.flatnonzero(ligand_mask).astype(np.int32)
     if ligand_indices.size == 0:
         msg = "steered MLX requires a non-empty ligand_mask"
         raise ValueError(msg)
@@ -2257,7 +2359,7 @@ def run_steered_mlx(
         k=bias_k,
         masses=masses,
     )
-    start_cv = float(np.asarray(start_bias.collective_variable(system.positions)))
+    start_cv = float(np.asarray(start_bias.collective_variable(system.positions, cell=system.cell)))
 
     run_started = time.perf_counter()
     if minimize_steps > 0 or equilibration_steps > 0:
@@ -2316,7 +2418,7 @@ def run_steered_mlx(
                 target=0.0,
                 k=bias_k,
                 masses=masses,
-            ).collective_variable(start_positions)
+            ).collective_variable(start_positions, cell=system.cell)
         )
     )
     result = simulate_steered_nvt(
@@ -2345,6 +2447,7 @@ def run_steered_mlx(
             temperature=temperature,
             friction=friction,
             seed=seed,
+            rng_step_offset=equilibration_steps,
         ),
         constraints=constraints,
     )

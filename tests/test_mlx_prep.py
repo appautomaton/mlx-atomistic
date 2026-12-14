@@ -1237,7 +1237,10 @@ H   O
 
 
 def test_import_amber_nonperiodic_velocity_only_restart_is_not_box(tmp_path: Path):
-    from mlx_atomistic.prep.topology_import import import_amber_prmtop
+    from mlx_atomistic.prep.topology_import import (
+        AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        import_amber_prmtop,
+    )
 
     prmtop = tmp_path / "tiny.prmtop"
     coords = tmp_path / "tiny.inpcrd"
@@ -1299,7 +1302,9 @@ LIG
 
     np.testing.assert_allclose(
         prepared.velocities,
-        [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+        np.asarray([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=np.float64)
+        * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        rtol=1e-6,
     )
     assert prepared.cell_lengths.size == 0
     assert prepared.cell_matrix.size == 0
@@ -2906,3 +2911,175 @@ def test_gpcrmd_729_ligand_residue_is_masked_as_ligand():
     mask = _ligand_mask_from_residues(np.asarray(["SER", "P32", "TIP3"], dtype=str))
 
     assert mask.tolist() == [False, True, False]
+
+
+def test_amber_restart_converts_akma_velocities_for_ascii_and_netcdf(tmp_path: Path):
+    from scipy.io import netcdf_file
+
+    from mlx_atomistic.prep.topology_import import (
+        AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        _read_amber_restart,
+    )
+
+    raw_positions = np.asarray([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]], dtype=np.float64)
+    raw_velocities = np.asarray([[0.05, -0.10, 0.15], [-0.20, 0.25, -0.30]], dtype=np.float64)
+
+    ascii_path = tmp_path / "restart.rst7"
+    ascii_path.write_text(
+        "akma velocity test\n"
+        "    2\n"
+        "  0.0000000  0.0000000  0.0000000  0.9600000  0.0000000  0.0000000\n"
+        "  0.0500000 -0.1000000  0.1500000 -0.2000000  0.2500000 -0.3000000\n"
+        " 12.0000000 13.0000000 14.0000000 90.0000000 90.0000000 90.0000000\n"
+    )
+    _, ascii_velocities, _, _ = _read_amber_restart(ascii_path, expect_periodic_box=True)
+    np.testing.assert_allclose(
+        ascii_velocities,
+        raw_velocities * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        rtol=1e-6,
+    )
+
+    nc_default_path = tmp_path / "restart-default.ncrst"
+    with netcdf_file(nc_default_path, "w") as restart:
+        restart.createDimension("atom", 2)
+        restart.createDimension("spatial", 3)
+        restart.createDimension("cell_spatial", 3)
+        restart.createDimension("cell_angular", 3)
+        coords_var = restart.createVariable("coordinates", "d", ("atom", "spatial"))
+        coords_var[:] = raw_positions
+        vel_var = restart.createVariable("velocities", "d", ("atom", "spatial"))
+        vel_var[:] = raw_velocities
+        lengths_var = restart.createVariable("cell_lengths", "d", ("cell_spatial",))
+        lengths_var[:] = [12.0, 13.0, 14.0]
+        angles_var = restart.createVariable("cell_angles", "d", ("cell_angular",))
+        angles_var[:] = [90.0, 90.0, 90.0]
+
+    _, nc_default_velocities, _, _ = _read_amber_restart(
+        nc_default_path,
+        expect_periodic_box=True,
+    )
+    np.testing.assert_allclose(
+        nc_default_velocities,
+        raw_velocities * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        rtol=1e-6,
+    )
+
+    nc_scaled_path = tmp_path / "restart-scaled.ncrst"
+    custom_scale = 10.0
+    with netcdf_file(nc_scaled_path, "w") as restart:
+        restart.createDimension("atom", 2)
+        restart.createDimension("spatial", 3)
+        coords_var = restart.createVariable("coordinates", "d", ("atom", "spatial"))
+        coords_var[:] = raw_positions
+        vel_var = restart.createVariable("velocities", "d", ("atom", "spatial"))
+        vel_var[:] = raw_velocities
+        vel_var.scale_factor = custom_scale
+
+    _, nc_scaled_velocities, _, _ = _read_amber_restart(
+        nc_scaled_path,
+        expect_periodic_box=False,
+    )
+    np.testing.assert_allclose(
+        nc_scaled_velocities,
+        raw_velocities * custom_scale,
+        rtol=1e-6,
+    )
+
+
+def test_import_amber_hoists_lj_arrays_and_avoids_duplicate_tip4p_scan(tmp_path: Path, monkeypatch):
+    from mlx_atomistic.prep import topology_import as ti
+
+    prmtop = tmp_path / "hoist-check.prmtop"
+    coords = tmp_path / "hoist-check.inpcrd"
+    prmtop.write_text(
+        """%VERSION  VERSION_STAMP = V0001.000
+%FLAG POINTERS
+%FORMAT(10I8)
+       4       2       0       0       0       0       0       0       0       0
+       0       0       0       0       0       0       0       0       0       0
+       0       0       0       0       0       0       0       0       0       0
+       1
+%FLAG ATOM_NAME
+%FORMAT(20a4)
+O   H1  H2  EPW
+%FLAG CHARGE
+%FORMAT(5E16.8)
+  0.00000000E+00  9.55220000E+00  9.55220000E+00 -1.91044000E+01
+%FLAG MASS
+%FORMAT(5E16.8)
+  1.59990000E+01  1.00800000E+00  1.00800000E+00  3.00000000E+00
+%FLAG ATOM_TYPE_INDEX
+%FORMAT(10I8)
+       1       2       2       2
+%FLAG AMBER_ATOM_TYPE
+%FORMAT(20a4)
+OW  HW  HW  EP
+%FLAG RESIDUE_LABEL
+%FORMAT(20a4)
+WAT
+%FLAG RESIDUE_POINTER
+%FORMAT(10I8)
+       1
+%FLAG NONBONDED_PARM_INDEX
+%FORMAT(10I8)
+       1       3       3       2
+%FLAG LENNARD_JONES_ACOEF
+%FORMAT(5E16.8)
+  4.00000000E+00  0.00000000E+00  0.00000000E+00
+%FLAG LENNARD_JONES_BCOEF
+%FORMAT(5E16.8)
+  4.00000000E+00  0.00000000E+00  0.00000000E+00
+%FLAG BONDS_INC_HYDROGEN
+%FORMAT(10I8)
+       0       3       1       0       6       1
+%FLAG BOND_FORCE_CONSTANT
+%FORMAT(5E16.8)
+  1.00000000E+02
+%FLAG BOND_EQUIL_VALUE
+%FORMAT(5E16.8)
+  9.57200000E-01
+%FLAG DIHEDRALS_WITHOUT_HYDROGEN
+%FORMAT(10I8)
+       0       3       6       9       1       3       0       6       9       1
+%FLAG DIHEDRAL_FORCE_CONSTANT
+%FORMAT(5E16.8)
+  1.00000000E-01
+%FLAG DIHEDRAL_PERIODICITY
+%FORMAT(5E16.8)
+  1.00000000E+00
+%FLAG DIHEDRAL_PHASE
+%FORMAT(5E16.8)
+  0.00000000E+00
+"""
+    )
+    coords.write_text(
+        "tip4p hoist check\n"
+        "    4\n"
+        "  0.0000000  0.0000000  0.0000000  0.9572000  0.0000000  0.0000000\n"
+        " -0.2400000  0.9270000  0.0000000  0.0800000  0.1000000  0.0000000\n"
+    )
+
+    tip4p_calls = 0
+    lj_array_calls = 0
+    orig_tip4p = ti._amber_tip4p_ew_virtual_site_arrays
+    orig_lj = ti._amber_lj_arrays
+
+    def spy_tip4p(*args, **kwargs):
+        nonlocal tip4p_calls
+        tip4p_calls += 1
+        return orig_tip4p(*args, **kwargs)
+
+    def spy_lj(*args, **kwargs):
+        nonlocal lj_array_calls
+        lj_array_calls += 1
+        return orig_lj(*args, **kwargs)
+
+    monkeypatch.setattr(ti, "_amber_tip4p_ew_virtual_site_arrays", spy_tip4p)
+    monkeypatch.setattr(ti, "_amber_lj_arrays", spy_lj)
+
+    prepared = ti.import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
+
+    assert prepared.virtual_site_parent_atoms.tolist() == [[0, 1, 2, 3]]
+    assert tip4p_calls == 1
+    # Once in _amber_lj_self_parameters, once in _amber_exceptions, once in negative pair policy.
+    assert lj_array_calls <= 3

@@ -173,6 +173,15 @@ class Topology:
                 msg = "partial_charges must have shape (n_atoms,)"
                 raise ValueError(msg)
 
+        exclusion_codes = _sorted_pair_codes(
+            np.asarray(tuple(exclusion_pair_set), dtype=np.int32),
+            self.n_atoms,
+        )
+        one_four_codes = _sorted_pair_codes(
+            np.asarray(tuple(one_four_pair_set), dtype=np.int32),
+            self.n_atoms,
+        )
+
         total_pair_count = self.n_atoms * (self.n_atoms - 1) // 2
         nonbonded_pair_count = total_pair_count - len(exclusion_pair_set)
         pair_limit = self.eager_nonbonded_pair_limit
@@ -183,6 +192,8 @@ class Topology:
             nonbonded_pair_array, nonbonded_one_four_mask = self._materialize_nonbonded_pairs(
                 exclusion_pair_set,
                 one_four_pair_set,
+                exclusion_codes=exclusion_codes,
+                one_four_codes=one_four_codes,
             )
 
         object.__setattr__(self, "bonds", bonds)
@@ -195,22 +206,8 @@ class Topology:
         object.__setattr__(self, "nonbonded_exception_pairs", exception_pairs)
         object.__setattr__(self, "_exclusion_set", exclusion_pair_set)
         object.__setattr__(self, "_one_four_set", one_four_pair_set)
-        object.__setattr__(
-            self,
-            "_exclusion_codes",
-            _sorted_pair_codes(
-                np.asarray(tuple(exclusion_pair_set), dtype=np.int32),
-                self.n_atoms,
-            ),
-        )
-        object.__setattr__(
-            self,
-            "_one_four_codes",
-            _sorted_pair_codes(
-                np.asarray(tuple(one_four_pair_set), dtype=np.int32),
-                self.n_atoms,
-            ),
-        )
+        object.__setattr__(self, "_exclusion_codes", exclusion_codes)
+        object.__setattr__(self, "_one_four_codes", one_four_codes)
         object.__setattr__(self, "_nonbonded_pairs", nonbonded_pair_array)
         object.__setattr__(self, "_nonbonded_one_four_mask", nonbonded_one_four_mask)
         object.__setattr__(self, "_nonbonded_pair_count", nonbonded_pair_count)
@@ -233,18 +230,45 @@ class Topology:
         self,
         exclusion_pair_set: frozenset[tuple[int, int]],
         one_four_pair_set: frozenset[tuple[int, int]],
+        *,
+        exclusion_codes: np.ndarray | None = None,
+        one_four_codes: np.ndarray | None = None,
     ) -> tuple[mx.array, mx.array]:
-        nonbonded_pairs = [
-            (i, j)
-            for i in range(self.n_atoms)
-            for j in range(i + 1, self.n_atoms)
-            if (i, j) not in exclusion_pair_set
-        ]
-        nonbonded_pair_array = mx.array(nonbonded_pairs, dtype=mx.int32)
-        if nonbonded_pair_array.size == 0:
-            nonbonded_pair_array = mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
+        if self.n_atoms < 2:
+            return (
+                mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32),
+                as_mx_array(np.empty((0,), dtype=np.float32)),
+            )
+        if exclusion_codes is None:
+            exclusion_codes = _sorted_pair_codes(
+                np.asarray(tuple(exclusion_pair_set), dtype=np.int32),
+                self.n_atoms,
+            )
+        if one_four_codes is None:
+            one_four_codes = _sorted_pair_codes(
+                np.asarray(tuple(one_four_pair_set), dtype=np.int32),
+                self.n_atoms,
+            )
+        left, right = np.triu_indices(self.n_atoms, k=1)
+        left_i32 = left.astype(np.int32, copy=False)
+        right_i32 = right.astype(np.int32, copy=False)
+        codes = left.astype(np.int64, copy=False) * np.int64(self.n_atoms) + right.astype(
+            np.int64,
+            copy=False,
+        )
+        if exclusion_codes.size > 0:
+            keep = ~_isin_sorted_codes(codes, exclusion_codes)
+            left_i32 = left_i32[keep]
+            right_i32 = right_i32[keep]
+            codes = codes[keep]
+        if left_i32.size == 0:
+            return (
+                mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32),
+                as_mx_array(np.empty((0,), dtype=np.float32)),
+            )
+        nonbonded_pair_array = mx.array(np.stack((left_i32, right_i32), axis=1), dtype=mx.int32)
         nonbonded_one_four_mask = as_mx_array(
-            np.asarray([pair in one_four_pair_set for pair in nonbonded_pairs], dtype=np.float32)
+            _isin_sorted_codes(codes, one_four_codes).astype(np.float32)
         )
         return nonbonded_pair_array, nonbonded_one_four_mask
 
@@ -302,6 +326,8 @@ class Topology:
                 nonbonded_pair_array, nonbonded_one_four_mask = self._materialize_nonbonded_pairs(
                     self.exclusion_set,
                     self.one_four_set,
+                    exclusion_codes=self._exclusion_codes,
+                    one_four_codes=self._one_four_codes,
                 )
                 object.__setattr__(self, "_nonbonded_pairs", nonbonded_pair_array)
                 object.__setattr__(self, "_nonbonded_one_four_mask", nonbonded_one_four_mask)

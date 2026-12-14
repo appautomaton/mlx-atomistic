@@ -670,7 +670,7 @@ def _parse_gromacs_dihedrals(
         if function_type == 1:
             if len(fields) != 8:
                 raise TopologyImportError("unsupported_terms:gromacs_malformed_dihedrals")
-            phase = -np.deg2rad(
+            phase = np.deg2rad(
                 _gromacs_float(fields[5], "unsupported_terms:gromacs_malformed_dihedrals")
             )
             force_constant = _gromacs_float(
@@ -831,11 +831,24 @@ def _expand_gromacs_topology(topology: GromacsTopology) -> dict[str, Any]:
 
     atom_offset = 0
     residue_offset = 0
+    exception_cache: dict[
+        str, tuple[dict[tuple[int, int], tuple[float, float, float]], int, int]
+    ] = {}
     for molecule_name, count in topology.molecules:
         molecule = topology.molecule_types[molecule_name]
+        cached_exceptions = exception_cache.get(molecule_name)
+        if cached_exceptions is None:
+            cached_exceptions = _gromacs_exceptions(
+                molecule,
+                topology.atomtypes,
+                topology.defaults,
+            )
+            exception_cache[molecule_name] = cached_exceptions
+        local_exceptions, local_pair_count, local_exclusion_count = cached_exceptions
+        local_residue_ids = [atom.residue_id for atom in molecule.atoms]
+        local_residue_span = max(local_residue_ids, default=0)
         for _instance_index in range(count):
             molecule_instance_count += 1
-            local_residue_ids = [atom.residue_id for atom in molecule.atoms]
             for atom in molecule.atoms:
                 atomtype = topology.atomtypes[atom.atom_type]
                 atom_names.append(atom.atom_name)
@@ -877,17 +890,12 @@ def _expand_gromacs_topology(topology: GromacsTopology) -> dict[str, Any]:
                     )
                 )
                 rb_coefficients.append(rb_dihedral.coefficients)
-            local_exceptions, local_pair_count, local_exclusion_count = _gromacs_exceptions(
-                molecule,
-                topology.atomtypes,
-                topology.defaults,
-            )
             gromacs_pair_exception_count += local_pair_count
             gromacs_exclusion_count += local_exclusion_count
             for (i, j), values in local_exceptions.items():
                 exceptions[(atom_offset + i, atom_offset + j)] = values
             atom_offset += len(molecule.atoms)
-            residue_offset += max(local_residue_ids, default=0)
+            residue_offset += local_residue_span
 
     exception_pairs = np.asarray(sorted(exceptions), dtype=np.int32).reshape((-1, 2))
     exception_values = [exceptions[tuple(pair)] for pair in exception_pairs.tolist()]

@@ -26,6 +26,7 @@ from mlx_atomistic.prep.schema import (
 from mlx_atomistic.virtual_sites import tip4p_ew_m_site_weights
 
 AMBER_CHARGE_SCALE = 18.2223
+AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS = 20.45482706
 KCAL_TO_KJ = 4.184
 RMIN_TO_SIGMA = 2 ** (-1.0 / 6.0)
 STANDARD_AMBER_14_ELECTROSTATIC_SCALE = 1.0 / 1.2
@@ -149,7 +150,7 @@ def import_amber_prmtop(
     prmtop_path = Path(prmtop_path)
     coords_path = Path(coords_path)
     topology = _read_amber_prmtop(prmtop_path)
-    _check_unsupported_amber_records(topology)
+    cached_virtual_sites = _check_unsupported_amber_records(topology)
     expect_periodic_box = _amber_has_periodic_box(topology)
     positions, velocities, cell_lengths, cell_matrix = _read_amber_restart(
         coords_path,
@@ -198,13 +199,16 @@ def import_amber_prmtop(
     sigma, epsilon = _amber_lj_self_parameters(topology, type_indices)
 
     residue_names, residue_ids, chain_ids = _amber_residue_arrays(topology, atom_count)
-    virtual_site_parent_atoms, virtual_site_weights, virtual_site_types = (
-        _amber_tip4p_ew_virtual_site_arrays(
-            atom_names=atom_names,
-            residue_names=residue_names,
-            residue_ids=residue_ids,
+    if cached_virtual_sites is not None:
+        virtual_site_parent_atoms, virtual_site_weights, virtual_site_types = cached_virtual_sites
+    else:
+        virtual_site_parent_atoms, virtual_site_weights, virtual_site_types = (
+            _amber_tip4p_ew_virtual_site_arrays(
+                atom_names=atom_names,
+                residue_names=residue_names,
+                residue_ids=residue_ids,
+            )
         )
-    )
     bonds, bond_k, bond_length = _amber_bonds(topology, atom_count=atom_count)
     angles, angle_k, angle_theta = _amber_angles(topology, atom_count=atom_count)
     dihedrals, dihedral_k, dihedral_periodicity, dihedral_phase, raw_14_scaling = _amber_dihedrals(
@@ -2193,16 +2197,20 @@ def _read_amber_prmtop(path: Path) -> AmberPrmtop:
     return AmberPrmtop(flags=parsed, formats=formats)
 
 
-def _check_unsupported_amber_records(topology: AmberPrmtop) -> None:
+def _check_unsupported_amber_records(
+    topology: AmberPrmtop,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     blockers: set[str] = set()
     pointers = [int(value) for value in topology.optional_values("POINTERS")]
-    has_tip4p_ew_sites = _amber_has_tip4p_ew_virtual_sites(topology)
+    cached_virtual_sites: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     if _amber_pointer_value(pointers, AMBER_POINTER_IFPERT_INDEX) > 0:
         blockers.add("amber_perturbation")
     if _amber_pointer_value(pointers, AMBER_POINTER_IFCAP_INDEX) > 0:
         blockers.add("amber_cap")
-    if _amber_pointer_value(pointers, AMBER_POINTER_NUMEXTRA_INDEX) > 0 and not has_tip4p_ew_sites:
-        blockers.add("amber_extra_points")
+    if _amber_pointer_value(pointers, AMBER_POINTER_NUMEXTRA_INDEX) > 0:
+        cached_virtual_sites = _amber_tip4p_ew_virtual_site_arrays_from_topology(topology)
+        if cached_virtual_sites is None or cached_virtual_sites[0].shape[0] == 0:
+            blockers.add("amber_extra_points")
     if _amber_pointer_value(pointers, AMBER_POINTER_IFBOX_INDEX) not in {0, 1, 2}:
         blockers.add("amber_unknown_box_type")
     for flag, blocker in UNSUPPORTED_AMBER_FLAGS.items():
@@ -2221,6 +2229,7 @@ def _check_unsupported_amber_records(topology: AmberPrmtop) -> None:
     if blockers:
         msg = "unsupported_terms:" + ",".join(sorted(blockers))
         raise TopologyImportError(msg)
+    return cached_virtual_sites
 
 
 def _amber_pointer_value(pointers: Sequence[int], index: int) -> int:
@@ -2229,7 +2238,9 @@ def _amber_pointer_value(pointers: Sequence[int], index: int) -> int:
     return int(pointers[index])
 
 
-def _amber_has_tip4p_ew_virtual_sites(topology: AmberPrmtop) -> bool:
+def _amber_tip4p_ew_virtual_site_arrays_from_topology(
+    topology: AmberPrmtop,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     try:
         atom_names = np.asarray(
             [str(item).strip() for item in topology.values("ATOM_NAME")],
@@ -2238,13 +2249,17 @@ def _amber_has_tip4p_ew_virtual_sites(topology: AmberPrmtop) -> bool:
         atom_count = _amber_atom_count(topology)
         residue_names, residue_ids, _ = _amber_residue_arrays(topology, atom_count)
     except TopologyImportError:
-        return False
-    parents, _, _ = _amber_tip4p_ew_virtual_site_arrays(
+        return None
+    return _amber_tip4p_ew_virtual_site_arrays(
         atom_names=atom_names,
         residue_names=residue_names,
         residue_ids=residue_ids,
     )
-    return bool(parents.shape[0])
+
+
+def _amber_has_tip4p_ew_virtual_sites(topology: AmberPrmtop) -> bool:
+    result = _amber_tip4p_ew_virtual_site_arrays_from_topology(topology)
+    return result is not None and bool(result[0].shape[0])
 
 
 def _amber_tip4p_ew_virtual_site_arrays(
@@ -2259,18 +2274,31 @@ def _amber_tip4p_ew_virtual_site_arrays(
     oxygen_names = {"O", "OW", "OH2"}
     hydrogen_names = {"H", "H1", "H2", "HW1", "HW2", "H01", "H02"}
     site_names = {"M", "MW", "EP", "EPW", "LP"}
+    res_ids = np.asarray(residue_ids, dtype=np.int32)
+    if res_ids.size == 0:
+        return empty_indices(4), np.empty((0, 4), dtype=np.float32), np.asarray([], dtype=str)
+    grouped: dict[int, list[int]] = {}
+    for index, residue_id in enumerate(res_ids.tolist()):
+        grouped.setdefault(residue_id, []).append(index)
     rows: list[list[int]] = []
-    for residue_id in np.unique(np.asarray(residue_ids, dtype=np.int32)):
-        indices = np.where(np.asarray(residue_ids, dtype=np.int32) == residue_id)[0]
-        if indices.size < 4:
+    for residue_id in sorted(grouped):
+        indices = grouped[residue_id]
+        if len(indices) < 4:
             continue
         residue = str(residue_names[indices[0]]).strip().upper()
         if residue not in tip4p_residues:
             continue
-        names = {int(index): str(atom_names[index]).strip().upper() for index in indices}
-        oxygen = [index for index, name in names.items() if name in oxygen_names]
-        hydrogens = [index for index, name in names.items() if name in hydrogen_names]
-        sites = [index for index, name in names.items() if name in site_names]
+        oxygen: list[int] = []
+        hydrogens: list[int] = []
+        sites: list[int] = []
+        for index in indices:
+            name = str(atom_names[index]).strip().upper()
+            if name in oxygen_names:
+                oxygen.append(index)
+            elif name in hydrogen_names:
+                hydrogens.append(index)
+            elif name in site_names:
+                sites.append(index)
         if len(oxygen) != 1 or len(hydrogens) != 2 or len(sites) != 1:
             continue
         rows.append([oxygen[0], hydrogens[0], hydrogens[1], sites[0]])
@@ -2333,10 +2361,16 @@ def _read_amber_restart(
     if expect_periodic_box and len(remainder) in {3, 6, coordinate_count + 3, coordinate_count + 6}:
         box_value_count = 6 if len(remainder) in {6, coordinate_count + 6} else 3
     if len(remainder) - box_value_count == coordinate_count:
-        velocities = np.asarray(
-            remainder[: coordinate_count],
-            dtype=np.float32,
+        raw_velocities = np.asarray(
+            remainder[:coordinate_count],
+            dtype=np.float64,
         ).reshape((atom_count, 3))
+        if not np.all(np.isfinite(raw_velocities)):
+            msg = "unsupported_terms:amber_malformed_topology"
+            raise TopologyImportError(msg)
+        velocities = (raw_velocities * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS).astype(
+            np.float32
+        )
         if not np.all(np.isfinite(velocities)):
             msg = "unsupported_terms:amber_malformed_topology"
             raise TopologyImportError(msg)
@@ -2370,11 +2404,25 @@ def _read_amber_netcdf_restart(
                 msg = "unsupported_terms:amber_netcdf_restart_missing_coordinates"
                 raise TopologyImportError(msg)
             positions = np.asarray(restart.variables["coordinates"].data, dtype=np.float32)
-            velocities = (
-                np.asarray(restart.variables["velocities"].data, dtype=np.float32)
-                if "velocities" in restart.variables
-                else np.asarray([], dtype=np.float32)
-            )
+            if "velocities" in restart.variables:
+                velocity_var = restart.variables["velocities"]
+                raw_scale = getattr(velocity_var, "scale_factor", None)
+                if raw_scale is None:
+                    velocity_scale = AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS
+                else:
+                    scale_values = np.asarray(raw_scale, dtype=np.float64).reshape(-1)
+                    if (
+                        scale_values.size != 1
+                        or not np.isfinite(scale_values[0])
+                        or scale_values[0] <= 0.0
+                    ):
+                        msg = "unsupported_terms:amber_malformed_netcdf_restart"
+                        raise TopologyImportError(msg)
+                    velocity_scale = float(scale_values[0])
+                raw_velocities = np.asarray(velocity_var.data, dtype=np.float64)
+                velocities = (raw_velocities * velocity_scale).astype(np.float32)
+            else:
+                velocities = np.asarray([], dtype=np.float32)
             cell_lengths = (
                 np.asarray(restart.variables["cell_lengths"].data, dtype=np.float32)
                 if "cell_lengths" in restart.variables
@@ -2844,7 +2892,15 @@ def _amber_lj_self_parameters(
         type_sigma[type_id - 1] = sigma_value
         type_epsilon[type_id - 1] = epsilon_value
     _validate_amber_lj_outputs(type_sigma, type_epsilon)
-    _check_amber_lj_combining_rules(topology, type_sigma, type_epsilon, ntypes)
+    _check_amber_lj_combining_rules(
+        topology,
+        type_sigma,
+        type_epsilon,
+        ntypes,
+        nb_index=nb_index,
+        acoef=acoef,
+        bcoef=bcoef,
+    )
     indices = atom_type_indices.astype(np.int32) - 1
     return type_sigma[indices], type_epsilon[indices]
 
@@ -2854,10 +2910,31 @@ def _check_amber_lj_combining_rules(
     type_sigma: np.ndarray,
     type_epsilon: np.ndarray,
     ntypes: int,
+    *,
+    nb_index: np.ndarray | None = None,
+    acoef: np.ndarray | None = None,
+    bcoef: np.ndarray | None = None,
 ) -> None:
+    if nb_index is None or acoef is None or bcoef is None:
+        nb_index, acoef, bcoef = _amber_lj_arrays(topology, ntypes)
+    hbond_zero = _amber_hbond_coefficients_are_zero(topology)
+    type_contexts: dict[int, dict[str, Any]] | None = None
     for type_i in range(1, ntypes + 1):
         for type_j in range(1, ntypes + 1):
-            sigma_ij, epsilon_ij = _amber_lj_type_pair_parameters(topology, type_i, type_j)
+            packed_index = int(nb_index[(type_i - 1) * ntypes + (type_j - 1)])
+            if packed_index <= 0 and type_contexts is None:
+                type_contexts = _amber_all_atom_type_contexts(topology)
+            sigma_ij, epsilon_ij = _amber_lj_type_pair_parameters(
+                topology,
+                type_i,
+                type_j,
+                ntypes=ntypes,
+                nb_index=nb_index,
+                acoef=acoef,
+                bcoef=bcoef,
+                hbond_zero=hbond_zero,
+                type_contexts=type_contexts,
+            )
             expected_sigma = 0.5 * (
                 float(type_sigma[type_i - 1]) + float(type_sigma[type_j - 1])
             )
@@ -2879,21 +2956,49 @@ def _amber_lj_pair_parameters(
     atom_type_indices: np.ndarray,
     i: int,
     j: int,
+    *,
+    ntypes: int | None = None,
+    nb_index: np.ndarray | None = None,
+    acoef: np.ndarray | None = None,
+    bcoef: np.ndarray | None = None,
+    hbond_zero: bool | None = None,
+    type_contexts: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[float, float]:
     type_i = int(atom_type_indices[i])
     type_j = int(atom_type_indices[j])
-    return _amber_lj_type_pair_parameters(topology, type_i, type_j)
+    return _amber_lj_type_pair_parameters(
+        topology,
+        type_i,
+        type_j,
+        ntypes=ntypes,
+        nb_index=nb_index,
+        acoef=acoef,
+        bcoef=bcoef,
+        hbond_zero=hbond_zero,
+        type_contexts=type_contexts,
+    )
 
 
 def _amber_lj_type_pair_parameters(
     topology: AmberPrmtop,
     type_i: int,
     type_j: int,
+    *,
+    ntypes: int | None = None,
+    nb_index: np.ndarray | None = None,
+    acoef: np.ndarray | None = None,
+    bcoef: np.ndarray | None = None,
+    hbond_zero: bool | None = None,
+    type_contexts: dict[int, dict[str, Any]] | None = None,
 ) -> tuple[float, float]:
-    pointers = topology.values("POINTERS")
-    ntypes = int(pointers[1]) if len(pointers) > 1 else max(type_i, type_j)
-    _validate_amber_atom_type_indices(np.asarray([type_i, type_j], dtype=np.int32), ntypes)
-    nb_index, acoef, bcoef = _amber_lj_arrays(topology, ntypes)
+    if ntypes is None:
+        pointers = topology.values("POINTERS")
+        ntypes = int(pointers[1]) if len(pointers) > 1 else max(type_i, type_j)
+    if type_i <= 0 or type_i > ntypes or type_j <= 0 or type_j > ntypes:
+        msg = "unsupported_terms:amber_malformed_atom_types"
+        raise TopologyImportError(msg)
+    if nb_index is None or acoef is None or bcoef is None:
+        nb_index, acoef, bcoef = _amber_lj_arrays(topology, ntypes)
     packed_index = int(nb_index[(type_i - 1) * ntypes + (type_j - 1)])
     if packed_index <= 0:
         if _amber_zero_lj_negative_pair_detail(
@@ -2904,6 +3009,8 @@ def _amber_lj_type_pair_parameters(
             nb_index=nb_index,
             acoef=acoef,
             bcoef=bcoef,
+            hbond_zero=hbond_zero,
+            type_contexts=type_contexts,
         ):
             return 1.0, 0.0
         msg = "unsupported_terms:amber_10_12_nonbonded"
@@ -2929,12 +3036,16 @@ def _amber_allowed_negative_lj_pair_policy(topology: AmberPrmtop) -> dict[str, A
     if ntypes <= 0:
         return {}
     nb_index, acoef, bcoef = _amber_lj_arrays(topology, ntypes)
+    hbond_zero = _amber_hbond_coefficients_are_zero(topology)
+    type_contexts: dict[int, dict[str, Any]] | None = None
     pairs: list[dict[str, Any]] = []
     for type_i in range(1, ntypes + 1):
         for type_j in range(1, ntypes + 1):
             packed_index = int(nb_index[(type_i - 1) * ntypes + (type_j - 1)])
             if packed_index > 0:
                 continue
+            if type_contexts is None:
+                type_contexts = _amber_all_atom_type_contexts(topology)
             detail = _amber_zero_lj_negative_pair_detail(
                 topology,
                 type_i=type_i,
@@ -2943,6 +3054,8 @@ def _amber_allowed_negative_lj_pair_policy(topology: AmberPrmtop) -> dict[str, A
                 nb_index=nb_index,
                 acoef=acoef,
                 bcoef=bcoef,
+                hbond_zero=hbond_zero,
+                type_contexts=type_contexts,
             )
             if detail is not None:
                 pairs.append(detail)
@@ -2967,11 +3080,17 @@ def _amber_zero_lj_negative_pair_detail(
     nb_index: np.ndarray,
     acoef: np.ndarray,
     bcoef: np.ndarray,
+    hbond_zero: bool | None = None,
+    type_contexts: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    if not _amber_hbond_coefficients_are_zero(topology):
+    if hbond_zero is None:
+        hbond_zero = _amber_hbond_coefficients_are_zero(topology)
+    if not hbond_zero:
         return None
-    context_i = _amber_atom_type_context(topology, type_i)
-    context_j = _amber_atom_type_context(topology, type_j)
+    if type_contexts is None:
+        type_contexts = _amber_all_atom_type_contexts(topology)
+    context_i = _amber_atom_type_context(topology, type_i, contexts=type_contexts)
+    context_j = _amber_atom_type_context(topology, type_j, contexts=type_contexts)
     symbols = {context_i["symbol"], context_j["symbol"]}
     if symbols != {"O", "H"}:
         return None
@@ -3023,7 +3142,7 @@ def _amber_lj_self_epsilon(
     return float((b * b / (4.0 * a)) * KCAL_TO_KJ)
 
 
-def _amber_atom_type_context(topology: AmberPrmtop, type_id: int) -> dict[str, Any]:
+def _amber_all_atom_type_contexts(topology: AmberPrmtop) -> dict[int, dict[str, Any]]:
     atom_count = _amber_atom_count(topology)
     type_indices = np.asarray(topology.values("ATOM_TYPE_INDEX"), dtype=np.int32)
     atom_names = [str(item).strip() for item in topology.values("ATOM_NAME")]
@@ -3033,25 +3152,42 @@ def _amber_atom_type_context(topology: AmberPrmtop, type_id: int) -> dict[str, A
     else:
         atom_types = [str(item) for item in type_indices.tolist()]
     residue_names = _amber_residue_arrays(topology, atom_count)[0]
-    selected = np.where(type_indices == int(type_id))[0]
-    if selected.size == 0:
+    grouped: dict[int, list[int]] = {}
+    for index, type_id in enumerate(type_indices.tolist()):
+        grouped.setdefault(type_id, []).append(index)
+    contexts: dict[int, dict[str, Any]] = {}
+    for type_id, selected in grouped.items():
+        symbols = {
+            _infer_symbol(atom_names[index], atom_types[index]).upper()
+            for index in selected
+        }
+        symbol = symbols.pop() if len(symbols) == 1 else ""
+        contexts[int(type_id)] = {
+            "type_id": int(type_id),
+            "atom_types": sorted({atom_types[index] for index in selected}),
+            "atom_names": sorted({atom_names[index] for index in selected}),
+            "residue_names": sorted(
+                {str(residue_names[index]).strip().upper() for index in selected}
+            ),
+            "symbol": symbol,
+            "atom_count": int(len(selected)),
+        }
+    return contexts
+
+
+def _amber_atom_type_context(
+    topology: AmberPrmtop,
+    type_id: int,
+    *,
+    contexts: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    if contexts is None:
+        contexts = _amber_all_atom_type_contexts(topology)
+    context = contexts.get(int(type_id))
+    if context is None:
         msg = "unsupported_terms:amber_malformed_atom_types"
         raise TopologyImportError(msg)
-    symbols = {
-        _infer_symbol(atom_names[index], atom_types[index]).upper()
-        for index in selected.tolist()
-    }
-    symbol = symbols.pop() if len(symbols) == 1 else ""
-    return {
-        "type_id": int(type_id),
-        "atom_types": sorted({atom_types[index] for index in selected.tolist()}),
-        "atom_names": sorted({atom_names[index] for index in selected.tolist()}),
-        "residue_names": sorted(
-            {str(residue_names[index]).strip().upper() for index in selected.tolist()}
-        ),
-        "symbol": symbol,
-        "atom_count": int(selected.size),
-    }
+    return context
 
 
 def _amber_atom_type_context_is_water(context: dict[str, Any]) -> bool:
@@ -3236,13 +3372,45 @@ def _amber_exceptions(
     exceptions: dict[tuple[int, int], tuple[float, float, float]] = {
         pair: (0.0, 0.0, 0.0) for pair in excluded_pairs
     }
-    for (i, j), (electrostatic_scale, lj_scale) in sorted(one_four_scaling.items()):
-        sigma_ij, epsilon_ij = _amber_lj_pair_parameters(topology, type_indices, i, j)
-        exceptions[(i, j)] = (
-            float(charges[i] * charges[j]) * electrostatic_scale,
-            sigma_ij,
-            epsilon_ij * lj_scale,
+    if one_four_scaling:
+        pointers = topology.values("POINTERS")
+        ntypes = (
+            int(pointers[1])
+            if len(pointers) > 1
+            else int(np.max(type_indices))
         )
+        _validate_amber_atom_type_indices(type_indices, ntypes)
+        nb_index, acoef, bcoef = _amber_lj_arrays(topology, ntypes)
+        hbond_zero = _amber_hbond_coefficients_are_zero(topology)
+        type_contexts: dict[int, dict[str, Any]] | None = None
+        pair_param_cache: dict[tuple[int, int], tuple[float, float]] = {}
+        for (i, j), (electrostatic_scale, lj_scale) in sorted(one_four_scaling.items()):
+            type_i = int(type_indices[i])
+            type_j = int(type_indices[j])
+            cache_key = (type_i, type_j)
+            cached_params = pair_param_cache.get(cache_key)
+            if cached_params is None:
+                packed_index = int(nb_index[(type_i - 1) * ntypes + (type_j - 1)])
+                if packed_index <= 0 and type_contexts is None:
+                    type_contexts = _amber_all_atom_type_contexts(topology)
+                cached_params = _amber_lj_type_pair_parameters(
+                    topology,
+                    type_i,
+                    type_j,
+                    ntypes=ntypes,
+                    nb_index=nb_index,
+                    acoef=acoef,
+                    bcoef=bcoef,
+                    hbond_zero=hbond_zero,
+                    type_contexts=type_contexts,
+                )
+                pair_param_cache[cache_key] = cached_params
+            sigma_ij, epsilon_ij = cached_params
+            exceptions[(i, j)] = (
+                float(charges[i] * charges[j]) * electrostatic_scale,
+                sigma_ij,
+                epsilon_ij * lj_scale,
+            )
     if not exceptions:
         return empty_indices(2), *(np.asarray([], dtype=np.float32) for _ in range(3))
     pairs = np.asarray(sorted(exceptions), dtype=np.int32)

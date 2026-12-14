@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from math import exp, sqrt
 
 import mlx.core as mx
@@ -28,6 +28,7 @@ from mlx_atomistic.md import (
     LangevinThermostat,
     SimulationConfig,
     SimulationState,
+    _advance_prng_key,
     _is_diagnostic_step,
     _zero_constraint_error,
 )
@@ -44,8 +45,25 @@ class SteeredCOMBiasPotential:
     k: float
     masses: object | None = None
     name: str = "steered_com_bias"
+    _precomputed: tuple[object, object, object, mx.array] | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
 
     def __post_init__(self) -> None:
+        if self.k < 0.0:
+            msg = "bias force constant k must be non-negative"
+            raise ValueError(msg)
+        if self._precomputed is not None:
+            prev_indices, prev_direction, prev_masses, prev_weights = self._precomputed
+            if (
+                self.ligand_indices is prev_indices
+                and self.direction is prev_direction
+                and self.masses is prev_masses
+            ):
+                object.__setattr__(self, "weights", prev_weights)
+                return
         ligand_indices = np.asarray(self.ligand_indices, dtype=np.int32)
         if ligand_indices.ndim != 1 or ligand_indices.size == 0:
             msg = "ligand_indices must be a non-empty 1D index array"
@@ -61,9 +79,6 @@ class SteeredCOMBiasPotential:
         if norm <= 0.0:
             msg = "direction must be non-zero"
             raise ValueError(msg)
-        if self.k < 0.0:
-            msg = "bias force constant k must be non-negative"
-            raise ValueError(msg)
         if self.masses is None:
             weights = np.full((ligand_indices.size,), 1.0 / ligand_indices.size, dtype=np.float32)
         else:
@@ -76,16 +91,42 @@ class SteeredCOMBiasPotential:
                 msg = "selected ligand masses must be positive"
                 raise ValueError(msg)
             weights = selected / np.sum(selected)
-        object.__setattr__(self, "ligand_indices", mx.array(ligand_indices, dtype=mx.int32))
-        object.__setattr__(self, "direction", as_mx_array(direction / norm))
-        object.__setattr__(self, "weights", as_mx_array(weights))
+        ligand_indices_mx = mx.array(ligand_indices, dtype=mx.int32)
+        direction_mx = as_mx_array(direction / norm)
+        weights_mx = as_mx_array(weights)
+        object.__setattr__(self, "ligand_indices", ligand_indices_mx)
+        object.__setattr__(self, "direction", direction_mx)
+        object.__setattr__(self, "weights", weights_mx)
+        object.__setattr__(
+            self,
+            "_precomputed",
+            (ligand_indices_mx, direction_mx, self.masses, weights_mx),
+        )
 
-    def collective_variable(self, positions: mx.array) -> mx.array:
-        """Return ligand COM projection onto the steering direction."""
+    def collective_variable(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        """Return ligand COM projection onto the steering direction.
+
+        Args:
+            positions: Atomic coordinates, shape ``(n_atoms, 3)``.
+            cell: Optional periodic cell used to unwrap ligand coordinates
+                relative to ``ligand_indices[0]``. Defaults to ``None``.
+
+        Returns:
+            The projected ligand center of mass as a scalar array.
+        """
 
         positions = as_mx_array(positions)
         ligand_positions = positions[self.ligand_indices]
-        center = mx.sum(ligand_positions * self.weights[:, None], axis=0)
+        if cell is not None:
+            anchor = ligand_positions[0]
+            relative = cell.minimum_image(ligand_positions - anchor[None, :])
+            center = anchor + mx.sum(relative * self.weights[:, None], axis=0)
+        else:
+            center = mx.sum(ligand_positions * self.weights[:, None], axis=0)
         return mx.sum(center * self.direction)
 
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
@@ -93,14 +134,14 @@ class SteeredCOMBiasPotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Accepted for interface uniformity but unused. Defaults to ``None``.
+            cell: Optional periodic cell used to unwrap ligand coordinates
+                relative to ``ligand_indices[0]``. Defaults to ``None``.
 
         Returns:
             The bias energy as a scalar array.
         """
 
-        del cell
-        displacement = self.collective_variable(positions) - self.target
+        displacement = self.collective_variable(positions, cell=cell) - self.target
         return 0.5 * self.k * displacement * displacement
 
     def energy_forces(
@@ -113,18 +154,19 @@ class SteeredCOMBiasPotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Accepted for interface uniformity but unused. Defaults to ``None``.
-            pairs: Accepted for interface uniformity and ignored; the term uses its
-                stored index list. Defaults to ``None``.
+            cell: Optional periodic cell used to unwrap ligand coordinates
+                relative to ``ligand_indices[0]``. Defaults to ``None``.
+            pairs: Accepted for interface uniformity and ignored because the term
+                uses its stored index list. Defaults to ``None``.
 
         Returns:
-            An ``(energy, forces)`` tuple: scalar energy and per-atom forces of shape
-                ``(n_atoms, 3)``.
+            An ``(energy, forces)`` tuple containing scalar energy and per-atom
+                forces of shape ``(n_atoms, 3)``.
         """
 
-        del cell, pairs
+        del pairs
         positions = as_mx_array(positions)
-        cv = self.collective_variable(positions)
+        cv = self.collective_variable(positions, cell=cell)
         displacement = cv - self.target
         energy = 0.5 * self.k * displacement * displacement
         ligand_force = -self.k * displacement * self.direction
@@ -219,22 +261,24 @@ def simulate_steered_nvt(
         velocities=velocities,
         masses=masses,
         forces=forces,
+        step=config.initial_step,
+        time=config.initial_time,
     )
 
-    cv = bias.collective_variable(state.positions)
-    bias_energy = bias.potential_energy(state.positions)
+    cv = bias.collective_variable(state.positions, cell=cell)
+    bias_energy = bias.potential_energy(state.positions, cell=cell)
     accumulated_work = cv * 0.0
 
     sampled_positions = [state.positions]
     sampled_velocities = [state.velocities]
-    sampled_steps = [0]
-    sampled_times = [0.0]
+    sampled_steps = [config.initial_step]
+    sampled_times = [config.initial_time]
     sampled_cv = [cv]
     sampled_target = [as_mx_array(target_start)]
     sampled_bias_energy = [bias_energy]
     sampled_work = [accumulated_work]
-    diagnostic_steps = [0]
-    diagnostic_times = [0.0]
+    diagnostic_steps = [config.initial_step]
+    diagnostic_times = [config.initial_time]
     diagnostic_cv = [cv]
     diagnostic_target = [as_mx_array(target_start)]
     diagnostic_bias_energy = [bias_energy]
@@ -258,6 +302,12 @@ def simulate_steered_nvt(
     constraint_errors = [constraint_error]
 
     key = _local_prng_key(thermostat.seed)
+    rng_step_offset = (
+        config.initial_step
+        if thermostat.rng_step_offset is None
+        else thermostat.rng_step_offset
+    )
+    key = _advance_prng_key(key, rng_step_offset)
     velocity_decay = exp(-thermostat.friction * config.dt)
     noise_scale = sqrt(
         (1.0 - velocity_decay * velocity_decay)
@@ -267,7 +317,9 @@ def simulate_steered_nvt(
     )
     previous_target = target_start
 
-    for step in range(1, config.steps + 1):
+    for local_step in range(1, config.steps + 1):
+        current_step = config.initial_step + local_step
+        current_time = config.initial_time + local_step * config.dt
         acceleration = config.force_to_acceleration_scale * state.forces / masses[:, None]
         velocities_half = state.velocities + 0.5 * config.dt * acceleration
         next_positions = state.positions + 0.5 * config.dt * velocities_half
@@ -300,9 +352,13 @@ def simulate_steered_nvt(
         )
         rebuild_count = 0 if neighbor_manager is None else neighbor_manager.rebuild_count
 
-        target = target_start + target_velocity * (step * config.dt)
-        bias = _bias(ligand_indices, direction, target, k, masses)
-        diagnostic_step = _is_diagnostic_step(step, config)
+        target = target_start + target_velocity * (local_step * config.dt)
+        bias = replace(bias, target=float(target))
+        diagnostic_step = _is_diagnostic_step(
+            current_step,
+            config,
+            final=local_step == config.steps,
+        )
         if diagnostic_step:
             potential_energy, next_forces, energy_by_term = _energy_forces_with_bias_by_term(
                 next_positions,
@@ -320,8 +376,8 @@ def simulate_steered_nvt(
                 pairs=pairs,
             )
             energy_by_term = None
-        cv = bias.collective_variable(next_positions)
-        bias_energy = bias.potential_energy(next_positions)
+        cv = bias.collective_variable(next_positions, cell=cell)
+        bias_energy = bias.potential_energy(next_positions, cell=cell)
         target_delta = target - previous_target
         accumulated_work = accumulated_work + (-k * (cv - target)) * target_delta
         previous_target = target
@@ -340,21 +396,21 @@ def simulate_steered_nvt(
             velocities=next_velocities,
             masses=masses,
             forces=next_forces,
-            step=step,
-            time=step * config.dt,
+            step=current_step,
+            time=current_time,
         )
 
-        if step % config.sample_interval == 0 or step == config.steps:
+        if current_step % config.sample_interval == 0 or local_step == config.steps:
             sampled_positions.append(state.positions)
             sampled_velocities.append(state.velocities)
-            sampled_steps.append(step)
+            sampled_steps.append(current_step)
             sampled_times.append(state.time)
             sampled_cv.append(cv)
             sampled_target.append(as_mx_array(target))
             sampled_bias_energy.append(bias_energy)
             sampled_work.append(accumulated_work)
         if diagnostic_step:
-            diagnostic_steps.append(step)
+            diagnostic_steps.append(current_step)
             diagnostic_times.append(state.time)
             diagnostic_cv.append(cv)
             diagnostic_target.append(as_mx_array(target))
@@ -383,7 +439,7 @@ def simulate_steered_nvt(
             pair_counts.append(pair_count)
             rebuild_counts.append(rebuild_count)
             constraint_errors.append(constraint_error)
-        if step % config.evaluation_interval == 0 or step == config.steps:
+        if local_step % config.evaluation_interval == 0 or local_step == config.steps:
             mx.eval(state.positions, state.velocities, state.forces, potential_energy, cv)
 
     potential_energy_series = mx.stack(potential_energies)

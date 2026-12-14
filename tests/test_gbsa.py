@@ -289,3 +289,28 @@ def test_gbsa_prepared_system_save_load_round_trips_parameters(tmp_path: Path):
 
     np.testing.assert_allclose(reloaded.gbsa_radius, gbsa_radius)
     np.testing.assert_allclose(reloaded.gbsa_scale, gbsa_scale)
+
+
+def test_gbsa_caches_all_pairs_and_uses_single_value_and_grad_pass():
+    positions = np.asarray(
+        [[0.0, 0.0, 0.0], [1.8, 0.2, 0.1], [0.4, 2.0, -0.2], [2.5, 2.1, 0.3]],
+        dtype=np.float32,
+    )
+    term = GBSAForcePotential(
+        charges=[0.4, -0.7, 0.3, 0.2],
+        radius=[1.7, 1.55, 1.5, 1.2],
+        scale=[0.72, 0.79, 0.85, 0.85],
+    )
+
+    first_pairs = term._all_pairs(4)
+    second_pairs = term._all_pairs(4)
+    assert first_pairs is second_pairs
+    assert np.asarray(first_pairs).tolist() == [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]]
+
+    energy, forces = term.energy_forces(positions)
+    np.testing.assert_allclose(
+        np.asarray(energy),
+        np.asarray(term.potential_energy(positions)),
+        atol=1e-6,
+    )
+    assert np.all(np.isfinite(np.asarray(forces)))

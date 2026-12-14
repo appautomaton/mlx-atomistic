@@ -165,10 +165,6 @@ TERM_ALIASES = {
     "lambda_nonbonded": "lambda_scaled_nonbonded",
     "lambda_scaled_lj_coulomb": "lambda_scaled_nonbonded",
     "tip4p": "virtual_site",
-    "tip5p": "virtual_site",
-    "opc": "virtual_site",
-    "advanced_water": "virtual_site",
-    "advanced_water_model": "virtual_site",
 }
 
 REQUIRED_ARRAYS = (
@@ -1630,23 +1626,35 @@ def build_mlx_system_from_artifact(
     system_atom_count = (
         virtual_site_manager.n_real_atoms if virtual_site_manager is not None else n_atoms
     )
-    system_topology = Topology.from_sequences(
-        n_atoms=system_atom_count,
-        bonds=_real_only_indices(np.asarray(arrays["bonds"], dtype=np.int32), system_atom_count),
-        angles=_real_only_indices(np.asarray(arrays["angles"], dtype=np.int32), system_atom_count),
-        dihedrals=_real_only_indices(
-            np.concatenate([np.asarray(arrays["dihedrals"], dtype=np.int32), rb_dihedrals], axis=0),
-            system_atom_count,
-        ),
-        impropers=_real_only_indices(impropers, system_atom_count),
-        partial_charges=np.asarray(arrays["charges"], dtype=np.float32)[:system_atom_count],
-        nonbonded_exception_pairs=_real_only_indices(exception_pairs, system_atom_count),
-        exclude_bonds=True,
-        nonbonded_cutoff=nonbonded_cutoff,
-        eager_nonbonded_pair_limit=eager_nonbonded_pair_limit,
-        virtual_sites=virtual_sites,
-        virtual_site_types=virtual_site_types,
-    )
+    if virtual_site_manager is None:
+        system_topology = force_topology
+    else:
+        system_topology = Topology.from_sequences(
+            n_atoms=system_atom_count,
+            bonds=_real_only_indices(
+                np.asarray(arrays["bonds"], dtype=np.int32),
+                system_atom_count,
+            ),
+            angles=_real_only_indices(
+                np.asarray(arrays["angles"], dtype=np.int32),
+                system_atom_count,
+            ),
+            dihedrals=_real_only_indices(
+                np.concatenate(
+                    [np.asarray(arrays["dihedrals"], dtype=np.int32), rb_dihedrals],
+                    axis=0,
+                ),
+                system_atom_count,
+            ),
+            impropers=_real_only_indices(impropers, system_atom_count),
+            partial_charges=np.asarray(arrays["charges"], dtype=np.float32)[:system_atom_count],
+            nonbonded_exception_pairs=_real_only_indices(exception_pairs, system_atom_count),
+            exclude_bonds=True,
+            nonbonded_cutoff=nonbonded_cutoff,
+            eager_nonbonded_pair_limit=eager_nonbonded_pair_limit,
+            virtual_sites=virtual_sites,
+            virtual_site_types=virtual_site_types,
+        )
     system = MMSystem.from_sequences(
         symbols=tuple(str(item) for item in arrays["symbols"][:system_atom_count].tolist()),
         atom_names=tuple(str(item) for item in arrays["atom_names"][:system_atom_count].tolist()),
@@ -2183,10 +2191,17 @@ def _rigid_water_constraint_partition(
 
     if molecule_ids.shape[0] >= system_atom_count:
         molecule_ids = molecule_ids[:system_atom_count]
-        water_groups = [
-            np.flatnonzero(molecule_ids == molecule_id)
-            for molecule_id in np.unique(molecule_ids[water_mask])
-        ]
+        water_mids = np.unique(molecule_ids[water_mask])
+        positions_in_mids = np.searchsorted(water_mids, molecule_ids)
+        matched = positions_in_mids < water_mids.size
+        matched[matched] &= water_mids[positions_in_mids[matched]] == molecule_ids[matched]
+        relevant_atoms = np.flatnonzero(matched).astype(np.int32)
+        relevant_mids = molecule_ids[relevant_atoms]
+        order = np.argsort(relevant_mids, kind="mergesort")
+        sorted_atoms = relevant_atoms[order]
+        sorted_mids = relevant_mids[order]
+        _, group_starts = np.unique(sorted_mids, return_index=True)
+        water_groups = np.split(sorted_atoms, group_starts[1:])
     else:
         adjacency = {int(atom): set() for atom in water_atoms}
         for left, right in edge_rows:
@@ -2198,18 +2213,22 @@ def _rigid_water_constraint_partition(
                 adjacency[left].add(right)
                 adjacency[right].add(left)
         water_groups = []
-        unseen = set(adjacency)
-        while unseen:
-            pending = [min(unseen)]
-            component: set[int] = set()
+        visited: set[int] = set()
+        for start in water_atoms.tolist():
+            if start in visited:
+                continue
+            pending = [start]
+            component: list[int] = []
+            visited.add(start)
             while pending:
                 atom = pending.pop()
-                if atom in component:
-                    continue
-                component.add(atom)
-                unseen.discard(atom)
-                pending.extend(adjacency[atom] - component)
-            water_groups.append(np.asarray(sorted(component), dtype=np.int32))
+                component.append(atom)
+                for neighbor in adjacency[atom]:
+                    if neighbor not in visited:
+                        visited.add(neighbor)
+                        pending.append(neighbor)
+            component.sort()
+            water_groups.append(np.asarray(component, dtype=np.int32))
 
     waters: list[tuple[int, int, int]] = []
     water_rows: list[int] = []
@@ -2313,7 +2332,19 @@ def _virtual_sites_from_arrays(
             if len(active) != 3:
                 msg = "tip4p virtual sites require exactly three parent atoms"
                 raise MLXCompatibilityError(msg)
-            virtual_sites.append(tip4p_ew_virtual_site(active[0], active[1], active[2]))
+            if np.any(row_weights[:3] != 0.0):
+                virtual_sites.append(
+                    ThreeParticleAverage(
+                        particle1=active[0],
+                        particle2=active[1],
+                        particle3=active[2],
+                        weight1=float(row_weights[0]),
+                        weight2=float(row_weights[1]),
+                        weight3=float(row_weights[2]),
+                    )
+                )
+            else:
+                virtual_sites.append(tip4p_ew_virtual_site(active[0], active[1], active[2]))
             virtual_site_types.append("tip4p_ew")
             continue
         if normalized_type == "three_particle_average":
@@ -2349,10 +2380,9 @@ def _virtual_site_layout(arrays: dict[str, np.ndarray]) -> dict[str, np.ndarray]
     parent_atoms = np.asarray(arrays["virtual_site_parent_atoms"], dtype=np.int32)
     n_atoms = int(np.asarray(arrays["positions"]).shape[0])
     site_indices = parent_atoms[:, 3].astype(np.int32)
-    real_indices = np.asarray(
-        [index for index in range(n_atoms) if index not in set(site_indices.tolist())],
-        dtype=np.int32,
-    )
+    mask = np.ones(n_atoms, dtype=bool)
+    mask[site_indices] = False
+    real_indices = np.flatnonzero(mask).astype(np.int32)
     permutation = np.concatenate([real_indices, site_indices])
     inverse = np.empty((n_atoms,), dtype=np.int32)
     inverse[permutation] = np.arange(n_atoms, dtype=np.int32)
@@ -2402,6 +2432,8 @@ def _reordered_virtual_site_arrays(
         ("constraints", 2),
         ("nonbonded_exception_pairs", 2),
         ("urey_bradley_terms", 3),
+        ("charmm_cmap_terms", 8),
+        ("custom_force_indices", 2),
         ("nbfix_pairs", 2),
     ]:
         if name in reordered:
