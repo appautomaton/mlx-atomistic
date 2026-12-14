@@ -13,6 +13,7 @@ from typing import Any, Literal
 import mlx.core as mx
 import numpy as np
 
+import mlx_atomistic.metal_kernels as _metal_kernels
 from mlx_atomistic._md_langevin import (
     _LangevinBlockExecutor,
     _LangevinBlockState,
@@ -1467,6 +1468,241 @@ def _force_terms_support_tile_diagnostics(
     return "consume" in policies and all(policy in {"consume", "ignore"} for policy in policies)
 
 
+def _term_ignores_neighbor_list(term: ForceTerm) -> bool:
+    uses_neighbor_list = getattr(term, "uses_neighbor_list", None)
+    if uses_neighbor_list is False:
+        return True
+    if uses_neighbor_list is True:
+        return False
+    return getattr(term, "_neighbor_tile_diagnostic_policy", None) == "ignore"
+
+
+def _term_supports_interaction32_energy(term: ForceTerm) -> bool:
+    return bool(
+        getattr(term, "_supports_interaction32_energy", False)
+        or getattr(term, "supports_interaction32_energy", False)
+        or getattr(term, "supports_neighbor_list_energy", False)
+        or callable(getattr(term, "_runtime_interaction32_energy_forces_with_components", None))
+    )
+
+
+def _force_terms_support_interaction32_energy(
+    force_terms: tuple[ForceTerm, ...],
+) -> bool:
+    """Return whether every term can evaluate energy directly on Interaction32."""
+
+    has_consumer = False
+    for term in force_terms:
+        if _term_ignores_neighbor_list(term):
+            continue
+        if not _term_supports_interaction32_energy(term):
+            return False
+        has_consumer = True
+    return has_consumer
+
+
+def _terms_accept_tile_energy(
+    force_terms: tuple[ForceTerm, ...],
+    cell: Cell | None,
+) -> bool:
+    """Return whether every consuming term supports tile PME energy evaluation."""
+
+    if cell is None or not cell.is_orthorhombic:
+        return False
+    if not _force_terms_support_tile_diagnostics(force_terms):
+        return False
+    for term in force_terms:
+        if _term_ignores_neighbor_list(term):
+            continue
+        if (
+            getattr(term, "electrostatics", None) != "pme"
+            or getattr(term, "pme_config", None) is None
+        ):
+            return False
+    return True
+
+
+def _select_diagnostic_pairs(
+    neighbor_list: NeighborList | None,
+    force_terms: tuple[ForceTerm, ...],
+    *,
+    cell: Cell | None,
+    pressure_diagnostics: bool,
+    force_binding: _BoundForcePipeline | None = None,
+) -> object | None:
+    """Pick the cheapest exact candidate representation for diagnostics."""
+
+    if neighbor_list is None:
+        return None
+    if not pressure_diagnostics:
+        if (
+            neighbor_list.interaction32 is not None
+            and _force_terms_support_interaction32_energy(force_terms)
+        ):
+            return neighbor_list.interaction32
+        if (
+            force_binding is not None
+            and force_binding.interactions is None
+            and neighbor_list.supports_tile_diagnostics
+            and _force_terms_support_tile_diagnostics(force_terms)
+        ):
+            return neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
+        if (
+            force_binding is None
+            and neighbor_list.tiles is not None
+            and _terms_accept_tile_energy(force_terms, cell)
+        ):
+            return neighbor_list.tiles
+    return neighbor_list.diagnostic_pairs
+
+
+def _try_interaction32_energy_forces(
+    positions: mx.array,
+    force_terms: tuple[ForceTerm, ...],
+    *,
+    cell: Cell | None,
+    schedule: object,
+    virtual_sites: VirtualSiteManager | None,
+    need_forces: bool,
+) -> tuple[mx.array, mx.array | None] | NotImplementedType:
+    """Evaluate energy (and optionally forces) directly on an Interaction32 schedule."""
+
+    real_positions = as_mx_array(positions)
+    eval_positions = _neighbor_evaluation_positions(real_positions, virtual_sites, cell=cell)
+    total_energy: mx.array | None = None
+    total_forces = mx.zeros_like(eval_positions) if need_forces else None
+
+    for term in force_terms:
+        term_pairs = None if _term_ignores_neighbor_list(term) else schedule
+        if not need_forces:
+            energy_hook = getattr(term, "_runtime_energy", None)
+            energy = (
+                energy_hook(eval_positions, cell=cell, pairs=term_pairs)
+                if callable(energy_hook)
+                else NotImplemented
+            )
+            if energy is not NotImplemented:
+                total_energy = energy if total_energy is None else total_energy + energy
+                continue
+        if term_pairs is not None:
+            inter32_hook = getattr(
+                term,
+                "_runtime_interaction32_energy_forces_with_components",
+                None,
+            )
+            if callable(inter32_hook):
+                res = inter32_hook(eval_positions, cell, term_pairs)
+                if res is NotImplemented:
+                    return NotImplemented
+                energy, forces, _ = res
+            else:
+                runtime_hook = getattr(term, "_runtime_energy_forces_with_components", None)
+                if callable(runtime_hook):
+                    res = runtime_hook(eval_positions, cell, term_pairs)
+                    if res is NotImplemented:
+                        return NotImplemented
+                    energy, forces, _ = res
+                else:
+                    res = term.energy_forces(eval_positions, cell, pairs=term_pairs)
+                    if res is NotImplemented:
+                        return NotImplemented
+                    energy, forces = res
+        else:
+            energy, forces = term.energy_forces(eval_positions, cell, pairs=None)
+        total_energy = energy if total_energy is None else total_energy + energy
+        if total_forces is not None:
+            total_forces = total_forces + forces
+
+    if total_energy is None:
+        msg = "force_terms must not be empty"
+        raise ValueError(msg)
+    if not need_forces or total_forces is None:
+        return total_energy, None
+    if virtual_sites is not None and virtual_sites.n_virtual_sites > 0:
+        total_forces = virtual_sites.redistribute_forces(total_forces, eval_positions, cell=cell)
+    return total_energy, total_forces
+
+
+def _evaluate_energy_forces_for_neighbor_list(
+    positions: mx.array,
+    force_terms: tuple[ForceTerm, ...],
+    *,
+    cell: Cell | None,
+    neighbor_list: NeighborList | None,
+    virtual_sites: VirtualSiteManager | None = None,
+    need_forces: bool = True,
+) -> tuple[mx.array, mx.array | None]:
+    """Evaluate potential energy (and optional forces) without forcing pair materialization."""
+
+    if neighbor_list is None:
+        if not need_forces:
+            return (
+                _energy_from_terms(
+                    positions,
+                    force_terms,
+                    cell=cell,
+                    pairs=None,
+                    virtual_sites=virtual_sites,
+                ),
+                None,
+            )
+        return _energy_forces_from_terms(
+            positions,
+            force_terms,
+            cell=cell,
+            pairs=None,
+            virtual_sites=virtual_sites,
+        )
+
+    if (
+        neighbor_list.interaction32 is not None
+        and _force_terms_support_interaction32_energy(force_terms)
+    ):
+        direct = _try_interaction32_energy_forces(
+            positions,
+            force_terms,
+            cell=cell,
+            schedule=neighbor_list.interaction32,
+            virtual_sites=virtual_sites,
+            need_forces=need_forces,
+        )
+        if direct is not NotImplemented:
+            return direct
+
+    if (
+        neighbor_list.tiles is not None
+        and _terms_accept_tile_energy(force_terms, cell)
+    ):
+        energy, forces, _ = _energy_forces_by_term(
+            positions,
+            _named_force_terms(force_terms),
+            cell=cell,
+            pairs=neighbor_list.tiles,
+            virtual_sites=virtual_sites,
+        )
+        return energy, forces if need_forces else None
+
+    pairs = neighbor_list.diagnostic_pairs
+    if not need_forces:
+        return (
+            _energy_from_terms(
+                positions,
+                force_terms,
+                cell=cell,
+                pairs=pairs,
+                virtual_sites=virtual_sites,
+            ),
+            None,
+        )
+    return _energy_forces_from_terms(
+        positions,
+        force_terms,
+        cell=cell,
+        pairs=pairs,
+        virtual_sites=virtual_sites,
+    )
+
+
 def _validate_compact_nonbonded_backend(
     force_terms: tuple[ForceTerm, ...],
     *,
@@ -1711,11 +1947,192 @@ class _SpeculativeForceSubmission:
 
 @dataclass
 class _NVTSegmentCarry:
-    """Carry live PRNG state and boundary scalars across internal NPT segments."""
+    """Carry live PRNG state, prepared pipeline, and boundary scalars across NPT segments."""
 
     prng_key: mx.array | None = None
     boundary_potential_energy: mx.array | None = None
     boundary_constraint_error: mx.array | None = None
+    prepared_force_pipeline: _PreparedForcePipeline | None = None
+
+
+@dataclass(frozen=True)
+class _PreparedBarostatTopology:
+    """Immutable molecule-index metadata hoisted once per NPT run."""
+
+    molecule_labels: np.ndarray
+    molecule_count: int
+    molecule_index: mx.array
+    count_by_molecule_col: mx.array
+    is_monatomic: bool
+    constraint_projection_required: bool
+
+
+def _prepare_barostat_topology(
+    molecule_ids: object | None,
+    *,
+    particle_count: int,
+    dtype: mx.Dtype,
+    constraints: DistanceConstraints | None,
+) -> _PreparedBarostatTopology:
+    """Hoist molecule normalization, counts, and constraint checks out of NPT loops."""
+
+    labels = normalize_molecule_ids(
+        molecule_ids,
+        particle_count=particle_count,
+    )
+    molecule_count = int(np.max(labels)) + 1 if labels.size else 0
+    molecule_index = mx.array(labels, dtype=mx.int32)
+    count_by_molecule = (
+        mx.zeros((molecule_count,), dtype=dtype)
+        .at[molecule_index]
+        .add(mx.ones((particle_count,), dtype=dtype))
+    )
+    is_monatomic = bool(np.array_equal(labels, np.arange(particle_count, dtype=np.int32)))
+    projection_required = (
+        False
+        if constraints is None
+        else _barostat_constraint_projection_required(
+            constraints,
+            molecule_ids=labels,
+            particle_count=particle_count,
+        )
+    )
+    mx.eval(molecule_index, count_by_molecule)
+    return _PreparedBarostatTopology(
+        molecule_labels=labels,
+        molecule_count=molecule_count,
+        molecule_index=molecule_index,
+        count_by_molecule_col=count_by_molecule[:, None],
+        is_monatomic=is_monatomic,
+        constraint_projection_required=projection_required,
+    )
+
+
+def _strained_positions_from_topology(
+    positions: mx.array,
+    *,
+    source_cell: Cell,
+    target_cell: Cell,
+    masses: mx.array | None,
+    topology: _PreparedBarostatTopology,
+) -> mx.array:
+    """Apply molecular barostat strain using precomputed molecule counts."""
+
+    positions = as_mx_array(positions)
+    particle_count = positions.shape[0]
+    if masses is not None and as_mx_array(masses).shape != (particle_count,):
+        msg = "masses must have shape (n_particles,)"
+        raise ValueError(msg)
+    if topology.is_monatomic:
+        fractional_centers = source_cell.fractional_coordinates(positions)
+        fractional_centers = fractional_centers - mx.floor(fractional_centers)
+        target_centers = target_cell.cartesian_coordinates(fractional_centers)
+        return positions + (target_centers - positions)
+    position_by_molecule = (
+        mx.zeros((topology.molecule_count, 3), dtype=positions.dtype)
+        .at[topology.molecule_index]
+        .add(positions)
+    )
+    centers = position_by_molecule / topology.count_by_molecule_col
+    if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
+        target_centers = centers * (target_cell.lengths / source_cell.lengths)
+    else:
+        fractional_centers = source_cell.fractional_coordinates(centers)
+        target_centers = target_cell.cartesian_coordinates(fractional_centers)
+    return positions + (target_centers - centers)[topology.molecule_index]
+
+
+def _reuse_or_prepare_force_pipeline(
+    existing: _PreparedForcePipeline | None,
+    force_terms: tuple[ForceTerm, ...],
+    *,
+    cell: Cell | None,
+    virtual_sites: VirtualSiteManager | None,
+    route_profiler: _ExclusiveRouteProfiler | None,
+) -> _PreparedForcePipeline:
+    """Reuse an existing force pipeline across NPT segments when bonded terms stay fixed."""
+
+    if existing is None:
+        return _PreparedForcePipeline.prepare(
+            force_terms,
+            cell=cell,
+            virtual_sites=virtual_sites,
+            route_profiler=route_profiler,
+        )
+    if existing.virtual_sites is not virtual_sites or len(existing.force_terms) != len(force_terms):
+        return _PreparedForcePipeline.prepare(
+            force_terms,
+            cell=cell,
+            virtual_sites=virtual_sites,
+            route_profiler=route_profiler,
+        )
+    same_terms = all(
+        left is right for left, right in zip(existing.force_terms, force_terms, strict=True)
+    )
+    if same_terms and existing.cell is cell and existing.route_profiler is route_profiler:
+        return existing
+
+    prev_ortho = existing.cell is not None and existing.cell.is_orthorhombic
+    next_ortho = cell is not None and cell.is_orthorhombic
+    fused = existing.fused_bonded_binding
+    if fused is not None:
+        if not next_ortho or not all(
+            force_terms[idx] is existing.force_terms[idx] for idx in fused.term_indices
+        ):
+            return _PreparedForcePipeline.prepare(
+                force_terms,
+                cell=cell,
+                virtual_sites=virtual_sites,
+                route_profiler=route_profiler,
+            )
+        assert cell is not None
+        box_lengths = cell._lengths if cell._lengths is not None else mx.diag(cell.matrix)
+        new_fused = replace(fused, box_lengths=box_lengths)
+    else:
+        same_types = all(
+            type(left) is type(right)
+            for left, right in zip(existing.force_terms, force_terms, strict=True)
+        )
+        if not same_types or prev_ortho != next_ortho:
+            return _PreparedForcePipeline.prepare(
+                force_terms,
+                cell=cell,
+                virtual_sites=virtual_sites,
+                route_profiler=route_profiler,
+            )
+        new_fused = None
+
+    existing.force_terms = force_terms
+    existing.cell = cell
+    existing.route_profiler = route_profiler
+    existing.fused_bonded_binding = new_fused
+    existing._cached_neighbor_list = None
+    existing._cached_binding = None
+    existing._cached_context_identity = None
+    return existing
+
+
+def _add_forces_and_velocity_kick(
+    independent_forces: mx.array,
+    dependent_forces: mx.array,
+    velocities: mx.array,
+    half_dt_acc_scale: mx.array,
+) -> tuple[mx.array, mx.array]:
+    """Combine split forces and apply the half-step velocity kick."""
+
+    fused = getattr(_metal_kernels, "metal_add_forces_and_velocity_kick", None)
+    if (
+        callable(fused)
+        and mx.metal.is_available()
+        and "gpu" in str(mx.default_device()).lower()
+        and independent_forces.dtype == mx.float32
+        and dependent_forces.dtype == mx.float32
+        and velocities.dtype == mx.float32
+    ):
+        scale_1d = half_dt_acc_scale[:, 0] if half_dt_acc_scale.ndim == 2 else half_dt_acc_scale
+        return fused(independent_forces, dependent_forces, velocities, scale_1d)
+    total_forces = independent_forces + dependent_forces
+    return total_forces, velocities + half_dt_acc_scale * total_forces
 
 
 def _nve_async_force_submission_enabled(
@@ -1748,7 +2165,15 @@ def _submit_speculative_step(
     if probe is None:
         return None, 0.0
     started = perf_counter()
-    if force_binding.has_split_forces:
+    check_required = bool(getattr(probe, "check_required", True))
+    use_split = force_binding.has_split_forces and (
+        check_required
+        or (
+            force_binding.virtual_sites is None
+            and callable(getattr(_metal_kernels, "metal_add_forces_and_velocity_kick", None))
+        )
+    )
+    if use_split:
         independent_forces, dependent_forces = force_binding.split_forces(
             next_positions,
             evaluation_positions=eval_positions,
@@ -1778,24 +2203,24 @@ def _submit_speculative_step(
     )
 
 
-def _resolve_speculative_step(
+def _resolve_speculative_step_components(
     submission: _SpeculativeForceSubmission | None,
     force_binding: _BoundForcePipeline | None,
     next_positions: mx.array,
     eval_positions: mx.array,
-) -> tuple[mx.array | None, bool]:
-    """Reuse speculative forces on hit, or reuse independent forces on miss."""
+) -> tuple[mx.array | None, tuple[mx.array, mx.array] | None, bool]:
+    """Reuse speculative forces or split force pairs on hit and partial miss."""
 
     if submission is None:
-        return None, False
+        return None, None, False
     if force_binding is submission.binding:
         if (
             submission.independent_forces is not None
             and submission.dependent_forces is not None
         ):
-            return submission.independent_forces + submission.dependent_forces, True
+            return None, (submission.independent_forces, submission.dependent_forces), True
         if submission.forces is not None:
-            return submission.forces, True
+            return submission.forces, None, True
     if (
         submission.independent_forces is not None
         and force_binding is not None
@@ -1806,8 +2231,27 @@ def _resolve_speculative_step(
             next_positions,
             evaluation_positions=eval_positions,
         )
-        return submission.independent_forces + dependent_forces, False
-    return None, False
+        return None, (submission.independent_forces, dependent_forces), False
+    return None, None, False
+
+
+def _resolve_speculative_step(
+    submission: _SpeculativeForceSubmission | None,
+    force_binding: _BoundForcePipeline | None,
+    next_positions: mx.array,
+    eval_positions: mx.array,
+) -> tuple[mx.array | None, bool]:
+    """Reuse speculative forces on hit, or reuse independent forces on miss."""
+
+    forces, split_pair, reused = _resolve_speculative_step_components(
+        submission,
+        force_binding,
+        next_positions,
+        eval_positions,
+    )
+    if split_pair is not None:
+        return split_pair[0] + split_pair[1], reused
+    return forces, reused
 
 
 def _async_force_submission_enabled(
@@ -2148,7 +2592,9 @@ def simulate_nve(
     positions = as_mx_array(positions)
     velocities = as_mx_array(velocities)
     masses = as_mx_array([1.0] * positions.shape[0]) if masses is None else as_mx_array(masses)
-    constraint_error = _zero_constraint_error(positions)
+    masses_col = masses[:, None]
+    zero_constraint_error = _zero_constraint_error(positions)
+    constraint_error = zero_constraint_error
     if constraints is not None:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
@@ -2171,18 +2617,13 @@ def simulate_nve(
         None if prepared_force_pipeline is None else prepared_force_pipeline.bind(neighbor_list)
     )
     bound_neighbor_list = neighbor_list if force_binding is not None else None
-    if neighbor_list is None:
-        pairs = None
-    elif (
-        not config.pressure_diagnostics
-        and force_binding is not None
-        and force_binding.interactions is None
-        and neighbor_list.supports_tile_diagnostics
-        and _force_terms_support_tile_diagnostics(unnamed_terms)
-    ):
-        pairs = neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
-    else:
-        pairs = neighbor_list.diagnostic_pairs
+    pairs = _select_diagnostic_pairs(
+        neighbor_list,
+        unnamed_terms,
+        cell=cell,
+        pressure_diagnostics=config.pressure_diagnostics,
+        force_binding=force_binding,
+    )
     pair_count = (
         _dense_pair_count(eval_positions) if neighbor_list is None else neighbor_list.pair_count
     )
@@ -2312,27 +2753,35 @@ def simulate_nve(
         prepared_force_pipeline=prepared_force_pipeline,
         neighbor_list=neighbor_list,
     )
+    half_dt_acc_scale = (0.5 * config.dt * config.force_to_acceleration_scale) / masses_col
     for local_step in range(1, config.steps + 1):
         current_step = config.initial_step + local_step
         current_time = config.initial_time + local_step * config.dt
-        acceleration = config.force_to_acceleration_scale * state.forces / masses[:, None]
-        velocities_half = state.velocities + 0.5 * config.dt * acceleration
-        next_positions = state.positions + config.dt * velocities_half
-        if cell is not None and config.wrap_positions:
-            next_positions = cell.wrap(next_positions)
-        constraint_error = _zero_constraint_error(next_positions)
-        if constraints is not None:
-            next_positions, constraint_error = constraints.apply_positions(
-                next_positions,
-                masses,
-                cell,
-            )
-
         diagnostic_step = _is_diagnostic_step(
             current_step,
             config,
             final=local_step == config.steps,
         )
+        velocities_half = state.velocities + half_dt_acc_scale * state.forces
+        next_positions = state.positions + config.dt * velocities_half
+        if cell is not None and config.wrap_positions:
+            next_positions = cell.wrap(next_positions)
+        constraint_error = zero_constraint_error
+        if constraints is not None:
+            if diagnostic_step:
+                next_positions, constraint_error = constraints.apply_positions(
+                    next_positions,
+                    masses,
+                    cell,
+                )
+            else:
+                next_positions = _project_constraint_positions_unchecked(
+                    constraints,
+                    next_positions,
+                    masses,
+                    cell,
+                )
+
         eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
         speculative_submission = None
         if (
@@ -2361,16 +2810,15 @@ def simulate_nve(
             bound_neighbor_list = neighbor_list
         if neighbor_list is None:
             pairs = None
-        elif (
-            diagnostic_step
-            and not config.pressure_diagnostics
-            and force_binding is not None
-            and force_binding.interactions is None
-            and neighbor_list.supports_tile_diagnostics
-            and _force_terms_support_tile_diagnostics(unnamed_terms)
-        ):
-            pairs = neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
-        elif diagnostic_step or force_binding is None:
+        elif diagnostic_step:
+            pairs = _select_diagnostic_pairs(
+                neighbor_list,
+                unnamed_terms,
+                cell=cell,
+                pressure_diagnostics=config.pressure_diagnostics,
+                force_binding=force_binding,
+            )
+        elif force_binding is None:
             pairs = neighbor_list.diagnostic_pairs
         else:
             pairs = force_binding.interactions
@@ -2382,6 +2830,8 @@ def simulate_nve(
         force_start = perf_counter()
         diagnostic_virial = None
         reused_speculative_forces = False
+        split_forces_pair: tuple[mx.array, mx.array] | None = None
+        next_forces: mx.array | None = None
         if neighbor_manager is None and diagnostic_step:
             (
                 potential_energy,
@@ -2420,7 +2870,11 @@ def simulate_nve(
             )
         else:
             potential_energy = None
-            resolved_forces, reused_speculative_forces = _resolve_speculative_step(
+            (
+                resolved_forces,
+                split_forces_pair,
+                reused_speculative_forces,
+            ) = _resolve_speculative_step_components(
                 speculative_submission,
                 force_binding,
                 next_positions,
@@ -2428,7 +2882,7 @@ def simulate_nve(
             )
             if resolved_forces is not None:
                 next_forces = resolved_forces
-            else:
+            elif split_forces_pair is None:
                 next_forces = (
                     _forces_from_terms(
                         next_positions,
@@ -2445,17 +2899,34 @@ def simulate_nve(
                 )
             energy_by_term = None
         force_evaluation_wall_seconds += perf_counter() - force_start
-        if (
-            async_force_submission
-            and force_binding is not None
-            and neighbor_list is not None
-            and neighbor_list.supports_async_force_submission
-            and not diagnostic_step
-            and not reused_speculative_forces
-        ):
-            mx.async_eval(next_forces)
-        next_acceleration = config.force_to_acceleration_scale * next_forces / masses[:, None]
-        next_velocities = velocities_half + 0.5 * config.dt * next_acceleration
+        if split_forces_pair is not None:
+            next_forces, next_velocities = _add_forces_and_velocity_kick(
+                split_forces_pair[0],
+                split_forces_pair[1],
+                velocities_half,
+                half_dt_acc_scale,
+            )
+            if (
+                async_force_submission
+                and force_binding is not None
+                and neighbor_list is not None
+                and neighbor_list.supports_async_force_submission
+                and not diagnostic_step
+                and not reused_speculative_forces
+            ):
+                mx.async_eval(next_forces, next_velocities)
+        else:
+            assert next_forces is not None
+            if (
+                async_force_submission
+                and force_binding is not None
+                and neighbor_list is not None
+                and neighbor_list.supports_async_force_submission
+                and not diagnostic_step
+                and not reused_speculative_forces
+            ):
+                mx.async_eval(next_forces)
+            next_velocities = velocities_half + half_dt_acc_scale * next_forces
         if constraints is not None:
             next_velocities = constraints.apply_velocities(
                 next_positions,
@@ -2788,10 +3259,14 @@ def _simulate_nvt(
             neighbor_started,
             _neighbor_profile_values(neighbor_list),
         )
+    existing_pipeline = (
+        None if segment_carry is None else segment_carry.prepared_force_pipeline
+    )
     prepared_force_pipeline = (
         None
         if neighbor_manager is None
-        else _PreparedForcePipeline.prepare(
+        else _reuse_or_prepare_force_pipeline(
+            existing_pipeline,
             unnamed_terms,
             cell=cell,
             virtual_sites=virtual_sites,
@@ -2808,16 +3283,19 @@ def _simulate_nvt(
             "neighbor_force_binding",
             binding_started,
         )
+    needs_initial_diagnostic = record_initial_frame and initial_diagnostics is None
     if neighbor_list is None:
         pairs = None
-    elif (
-        not config.pressure_diagnostics
-        and force_binding is not None
-        and force_binding.interactions is None
-        and neighbor_list.supports_tile_diagnostics
-        and _force_terms_support_tile_diagnostics(unnamed_terms)
-    ):
-        pairs = neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
+    elif needs_initial_diagnostic:
+        pairs = _select_diagnostic_pairs(
+            neighbor_list,
+            unnamed_terms,
+            cell=cell,
+            pressure_diagnostics=config.pressure_diagnostics,
+            force_binding=force_binding,
+        )
+    elif force_binding is not None:
+        pairs = force_binding.interactions
     else:
         pairs = neighbor_list.diagnostic_pairs
     pair_count = (
@@ -2830,34 +3308,46 @@ def _simulate_nvt(
             neighbor_list,
             cell,
         )
-        if config.pressure_diagnostics
+        if config.pressure_diagnostics and (needs_initial_diagnostic or neighbor_manager is None)
         else None
     )
     force_evaluation_wall_seconds = 0.0
-    energy_forces_by_term = _make_energy_forces_by_term_evaluator(
-        terms,
-        cell=cell,
-        pairs=pairs,
-        compile_evaluator=config.compile_force_evaluator and neighbor_manager is None,
-        virtual_sites=virtual_sites,
-        virial_mode=(config.pressure_virial_mode if config.pressure_diagnostics else None),
-        masses=masses,
-        molecule_ids=molecule_ids,
-        cutoff_strain_pairs=cutoff_strain_pairs,
+    energy_forces_by_term = (
+        _make_energy_forces_by_term_evaluator(
+            terms,
+            cell=cell,
+            pairs=pairs,
+            compile_evaluator=config.compile_force_evaluator and neighbor_manager is None,
+            virtual_sites=virtual_sites,
+            virial_mode=(config.pressure_virial_mode if config.pressure_diagnostics else None),
+            masses=masses,
+            molecule_ids=molecule_ids,
+            cutoff_strain_pairs=cutoff_strain_pairs,
+        )
+        if needs_initial_diagnostic or neighbor_manager is None
+        else None
     )
-    energy_forces = _make_energy_forces_evaluator(
-        unnamed_terms,
-        cell=cell,
-        pairs=pairs,
-        compile_evaluator=config.compile_force_evaluator and neighbor_manager is None,
-        virtual_sites=virtual_sites,
+    energy_forces = (
+        _make_energy_forces_evaluator(
+            unnamed_terms,
+            cell=cell,
+            pairs=pairs,
+            compile_evaluator=config.compile_force_evaluator,
+            virtual_sites=virtual_sites,
+        )
+        if neighbor_manager is None
+        else None
     )
-    forces_evaluator = _make_forces_evaluator(
-        unnamed_terms,
-        cell=cell,
-        pairs=pairs,
-        compile_evaluator=config.compile_force_evaluator and neighbor_manager is None,
-        virtual_sites=virtual_sites,
+    forces_evaluator = (
+        _make_forces_evaluator(
+            unnamed_terms,
+            cell=cell,
+            pairs=pairs,
+            compile_evaluator=config.compile_force_evaluator,
+            virtual_sites=virtual_sites,
+        )
+        if neighbor_manager is None
+        else None
     )
     force_start = perf_counter()
     diagnostic_profile_started = None if route_profiler is None else route_profiler.start()
@@ -2961,7 +3451,11 @@ def _simulate_nvt(
         ):
             metal_langevin_drift = (
                 config.force_to_acceleration_scale / masses,
-                mx.ones((3,), dtype=mx.float32) if cell is None else mx.diag(cell.matrix),
+                (
+                    mx.ones((3,), dtype=mx.float32)
+                    if cell is None
+                    else (cell._lengths if cell._lengths is not None else mx.diag(cell.matrix))
+                ),
                 mx.array(
                     [
                         0.5 * config.dt,
@@ -3376,6 +3870,8 @@ def _simulate_nvt(
                 fe_wall,
             )
 
+        if pairs is None:
+            pairs = neighbor_list.force_candidates(prefer_tiles=False)
         (
             state,
             key,
@@ -3396,6 +3892,7 @@ def _simulate_nvt(
         )
 
     step_range = range(0) if _batched else range(1, config.steps + 1)
+    half_dt_acc_scale = (0.5 * config.dt * config.force_to_acceleration_scale) / masses_col
     pre_force_velocity_projector = (
         None
         if constraints is None
@@ -3426,8 +3923,7 @@ def _simulate_nvt(
             key = keys[0]
             noise = mx.random.normal(state.velocities.shape, key=keys[1])
             if metal_langevin_drift is None:
-                acceleration = config.force_to_acceleration_scale * state.forces / masses_col
-                velocities_half = state.velocities + 0.5 * config.dt * acceleration
+                velocities_half = state.velocities + half_dt_acc_scale * state.forces
                 next_positions = state.positions + 0.5 * config.dt * velocities_half
                 if cell is not None and config.wrap_positions:
                     next_positions = cell.wrap(next_positions)
@@ -3447,7 +3943,6 @@ def _simulate_nvt(
                     metal_counts,
                 )
         else:
-            acceleration = config.force_to_acceleration_scale * state.forces / masses_col
             current_kinetic = kinetic_energy(
                 state.velocities,
                 masses,
@@ -3458,7 +3953,7 @@ def _simulate_nvt(
             )
             thermostat_scale = mx.exp(-0.5 * config.dt * nh_chain_velocity)
             scaled_velocities = state.velocities * thermostat_scale
-            velocities_half = scaled_velocities + 0.5 * config.dt * acceleration
+            velocities_half = scaled_velocities + half_dt_acc_scale * state.forces
             next_positions = state.positions + config.dt * velocities_half
         if cell is not None and config.wrap_positions and metal_langevin_drift is None:
             next_positions = cell.wrap(next_positions)
@@ -3580,16 +4075,17 @@ def _simulate_nvt(
                 )
         if neighbor_list is None:
             pairs = None
-        elif (
-            full_diagnostic_step
-            and not config.pressure_diagnostics
-            and force_binding is not None
-            and force_binding.interactions is None
-            and neighbor_list.supports_tile_diagnostics
-            and _force_terms_support_tile_diagnostics(unnamed_terms)
-        ):
-            pairs = neighbor_list.diagnostic_force_candidates(prefer_tiles=True)
-        elif full_diagnostic_step or needs_deferred_barostat_energy or force_binding is None:
+        elif full_diagnostic_step:
+            pairs = _select_diagnostic_pairs(
+                neighbor_list,
+                unnamed_terms,
+                cell=cell,
+                pressure_diagnostics=config.pressure_diagnostics,
+                force_binding=force_binding,
+            )
+        elif needs_deferred_barostat_energy:
+            pairs = None if force_binding is None else force_binding.interactions
+        elif force_binding is None:
             pairs = neighbor_list.diagnostic_pairs
         else:
             pairs = force_binding.interactions
@@ -3611,6 +4107,8 @@ def _simulate_nvt(
         )
         diagnostic_virial = None
         reused_speculative_forces = False
+        split_forces_pair: tuple[mx.array, mx.array] | None = None
+        next_forces: mx.array | None = None
         if neighbor_manager is None and full_diagnostic_step:
             (
                 potential_energy,
@@ -3654,19 +4152,24 @@ def _simulate_nvt(
                 cutoff_strain_pairs=cutoff_strain_pairs,
             )
         elif needs_deferred_barostat_energy:
-            potential_energy, next_forces = _energy_forces_from_terms(
+            potential_energy, next_forces = _evaluate_energy_forces_for_neighbor_list(
                 next_positions,
                 unnamed_terms,
                 cell=cell,
-                pairs=pairs,
+                neighbor_list=neighbor_list,
                 virtual_sites=virtual_sites,
+                need_forces=True,
             )
             if segment_carry is not None:
                 segment_carry.boundary_potential_energy = potential_energy
             energy_by_term = None
         else:
             potential_energy = None
-            resolved_forces, reused_speculative_forces = _resolve_speculative_step(
+            (
+                resolved_forces,
+                split_forces_pair,
+                reused_speculative_forces,
+            ) = _resolve_speculative_step_components(
                 speculative_submission,
                 force_binding,
                 next_positions,
@@ -3674,7 +4177,7 @@ def _simulate_nvt(
             )
             if resolved_forces is not None:
                 next_forces = resolved_forces
-            else:
+            elif split_forces_pair is None:
                 next_forces = (
                     _forces_from_terms(
                         next_positions,
@@ -3710,24 +4213,41 @@ def _simulate_nvt(
                 diagnostic_virial,
             )
         force_evaluation_wall_seconds += perf_counter() - force_start
-        if (
-            async_force_submission
-            and force_binding is not None
-            and neighbor_list is not None
-            and neighbor_list.supports_async_force_submission
-            and not full_diagnostic_step
-            and not needs_deferred_barostat_energy
-            and not reused_speculative_forces
-        ):
-            mx.async_eval(next_forces)
         final_integration_started = None if route_profiler is None else route_profiler.start()
-        next_acceleration = config.force_to_acceleration_scale * next_forces / masses_col
-        next_velocities = velocity_before_final_kick + 0.5 * config.dt * next_acceleration
+        if split_forces_pair is not None:
+            next_forces, next_velocities = _add_forces_and_velocity_kick(
+                split_forces_pair[0],
+                split_forces_pair[1],
+                velocity_before_final_kick,
+                half_dt_acc_scale,
+            )
+            if (
+                async_force_submission
+                and force_binding is not None
+                and neighbor_list is not None
+                and neighbor_list.supports_async_force_submission
+                and not full_diagnostic_step
+                and not needs_deferred_barostat_energy
+                and not reused_speculative_forces
+            ):
+                mx.async_eval(next_forces, next_velocities)
+        else:
+            assert next_forces is not None
+            if (
+                async_force_submission
+                and force_binding is not None
+                and neighbor_list is not None
+                and neighbor_list.supports_async_force_submission
+                and not full_diagnostic_step
+                and not needs_deferred_barostat_energy
+                and not reused_speculative_forces
+            ):
+                mx.async_eval(next_forces)
+            next_velocities = velocity_before_final_kick + half_dt_acc_scale * next_forces
         if final_integration_started is not None:
             route_profiler.finish(
                 "integration_thermostat",
                 final_integration_started,
-                next_acceleration,
                 next_velocities,
             )
         if constraints is not None:
@@ -3937,6 +4457,7 @@ def _simulate_nvt(
     if segment_carry is not None:
         segment_carry.prng_key = key
         segment_carry.boundary_constraint_error = constraint_error
+        segment_carry.prepared_force_pipeline = prepared_force_pipeline
     potential_energy_series = _stack_or_empty(
         potential_energies,
         tail_shape=(),
@@ -4069,11 +4590,14 @@ def simulate_npt(
         )
     _validate_barostat_cell_support(cell, barostat)
     initial_positions = as_mx_array(positions)
-    molecule_labels = normalize_molecule_ids(
+    barostat_topology = _prepare_barostat_topology(
         molecule_ids,
         particle_count=initial_positions.shape[0],
+        dtype=initial_positions.dtype,
+        constraints=constraints,
     )
-    molecule_count = int(np.max(molecule_labels)) + 1
+    molecule_labels = barostat_topology.molecule_labels
+    molecule_count = barostat_topology.molecule_count
     reporters_tuple = _normalize_reporters(reporters)
     barostat_rng = np.random.default_rng(barostat.seed)
     end_step = config.initial_step + config.steps
@@ -4129,6 +4653,7 @@ def simulate_npt(
     boundary_forces: mx.array | None = None
     boundary_constraint_error: mx.array | None = None
     boundary_term_names: tuple[str, ...] | None = None
+    live_prepared_pipeline: _PreparedForcePipeline | None = None
 
     while not segments or current_step < end_step:
         is_first_segment = len(segments) == 0
@@ -4151,7 +4676,10 @@ def simulate_npt(
                 rng_step_offset=base_rng_offset + (current_step - config.initial_step),
             )
         buffered_events: list[ReporterEvent] = []
-        segment_carry = _NVTSegmentCarry(prng_key=live_prng_key)
+        segment_carry = _NVTSegmentCarry(
+            prng_key=live_prng_key,
+            prepared_force_pipeline=live_prepared_pipeline,
+        )
         segment = _simulate_nvt(
             current_positions,
             current_velocities,
@@ -4173,10 +4701,10 @@ def simulate_npt(
             segment_carry=segment_carry,
         )
         live_prng_key = segment_carry.prng_key
+        live_prepared_pipeline = segment_carry.prepared_force_pipeline
         if boundary_term_names is None:
             boundary_term_names = tuple(segment.potential_energy_by_term.keys())
         _materialize_npt_segment(segment, prng_key=live_prng_key)
-        mx.clear_cache()
         segment_source_cell = current_cell
         proposal: BarostatProposal | None = None
         accepted = False
@@ -4204,6 +4732,7 @@ def simulate_npt(
                 neighbor_manager=neighbor_manager,
                 virtual_sites=config.virtual_sites,
                 molecule_ids=molecule_labels,
+                barostat_topology=barostat_topology,
             )
             boundary_has_sample = (
                 segment.sampled_steps.shape[0] > 0
@@ -4292,7 +4821,6 @@ def simulate_npt(
         cell_history_chunks.append(segment_cells)
         segments.append(segment)
         boundary_forces = final_state.forces
-        mx.clear_cache()
 
         _forward_npt_segment_events(
             buffered_events,
@@ -4599,7 +5127,12 @@ def _npt_production_with_final_barostat_state(
         )
 
     named_terms = _named_force_terms(force_terms)
-    pairs = None if neighbor_list is None else neighbor_list.diagnostic_pairs
+    pairs = _select_diagnostic_pairs(
+        neighbor_list,
+        force_terms,
+        cell=final_cell,
+        pressure_diagnostics=config.pressure_diagnostics,
+    )
     if config.pressure_diagnostics:
         cutoff_strain_pairs = _diagnostic_cutoff_strain_pairs(
             neighbor_manager,
@@ -4722,6 +5255,7 @@ def _attempt_barostat_move(
     neighbor_manager: NeighborListManager | None = None,
     virtual_sites: VirtualSiteManager | None = None,
     molecule_ids: object | None = None,
+    barostat_topology: _PreparedBarostatTopology | None = None,
 ) -> tuple[
     SimulationState,
     Cell,
@@ -4737,21 +5271,35 @@ def _attempt_barostat_move(
         axis_volume_steps=axis_volume_steps,
     )
     proposed_cell = _scaled_cell(cell, np.asarray(proposal.scale_factors))
-    proposed_positions = molecularly_strained_positions(
-        state.positions,
-        source_cell=cell,
-        target_cell=proposed_cell,
-        masses=state.masses,
-        molecule_ids=molecule_ids,
-    )
+    if barostat_topology is not None:
+        proposed_positions = _strained_positions_from_topology(
+            state.positions,
+            source_cell=cell,
+            target_cell=proposed_cell,
+            masses=state.masses,
+            topology=barostat_topology,
+        )
+    else:
+        proposed_positions = molecularly_strained_positions(
+            state.positions,
+            source_cell=cell,
+            target_cell=proposed_cell,
+            masses=state.masses,
+            molecule_ids=molecule_ids,
+        )
     proposed_velocities = state.velocities
     constraint_error = _zero_constraint_error(proposed_positions)
     if constraints is not None:
-        if _barostat_constraint_projection_required(
-            constraints,
-            molecule_ids=molecule_ids,
-            particle_count=state.positions.shape[0],
-        ):
+        projection_required = (
+            barostat_topology.constraint_projection_required
+            if barostat_topology is not None
+            else _barostat_constraint_projection_required(
+                constraints,
+                molecule_ids=molecule_ids,
+                particle_count=state.positions.shape[0],
+            )
+        )
+        if projection_required:
             proposed_positions, constraint_error = constraints.apply_positions(
                 proposed_positions,
                 state.masses,
@@ -4803,38 +5351,40 @@ def _attempt_barostat_move(
     else:
         old_neighbor_list = None
         proposed_neighbor_list = None
-    old_pairs = None if old_neighbor_list is None else old_neighbor_list.diagnostic_pairs
-    proposed_pairs = (
-        None if proposed_neighbor_list is None else proposed_neighbor_list.diagnostic_pairs
-    )
-    old_energy = (
-        _energy_forces_from_terms(
+    if current_energy is None:
+        old_energy, _ = _evaluate_energy_forces_for_neighbor_list(
             state.positions,
             current_force_terms,
             cell=cell,
-            pairs=old_pairs,
+            neighbor_list=old_neighbor_list,
             virtual_sites=virtual_sites,
-        )[0]
-        if current_energy is None
-        else as_mx_array(current_energy)
-    )
-    new_energy, new_forces = _energy_forces_from_terms(
+            need_forces=False,
+        )
+    else:
+        old_energy = as_mx_array(current_energy)
+    new_energy, new_forces = _evaluate_energy_forces_for_neighbor_list(
         proposed_positions,
         proposed_force_terms,
         cell=proposed_cell,
-        pairs=proposed_pairs,
+        neighbor_list=proposed_neighbor_list,
         virtual_sites=virtual_sites,
+        need_forces=True,
     )
+    assert new_forces is not None
     old_volume = float(np.asarray(cell.volume))
     new_volume = float(np.asarray(proposed_cell.volume))
     beta = 1.0 / (boltzmann_constant * barostat.temperature)
-    molecule_count = int(
-        np.unique(
-            normalize_molecule_ids(
-                molecule_ids,
-                particle_count=state.positions.shape[0],
-            )
-        ).size
+    molecule_count = (
+        barostat_topology.molecule_count
+        if barostat_topology is not None
+        else int(
+            np.unique(
+                normalize_molecule_ids(
+                    molecule_ids,
+                    particle_count=state.positions.shape[0],
+                )
+            ).size
+        )
     )
     delta_energy = float(np.asarray(new_energy - old_energy))
     log_acceptance = _barostat_log_acceptance_probability(
@@ -5047,8 +5597,12 @@ def _barostat_proposal(
 
 
 def _scaled_cell(cell: Cell, scale_factors: np.ndarray) -> Cell:
+    factors = np.asarray(scale_factors, dtype=np.float64)
+    if cell._from_1d and cell._lengths is not None:
+        lengths = np.asarray(cell._lengths, dtype=np.float64) * factors
+        return Cell(as_mx_array(lengths))
     matrix = np.asarray(cell.matrix, dtype=np.float64).copy()
-    matrix *= np.asarray(scale_factors, dtype=np.float64)[:, None]
+    matrix *= factors[:, None]
     return Cell(matrix)
 
 

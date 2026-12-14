@@ -1,5 +1,7 @@
+import mlx.core as mx
 import numpy as np
 
+import mlx_atomistic.core as core_module
 from mlx_atomistic.core import Atoms, Cell
 
 
@@ -59,3 +61,63 @@ def test_atoms_from_sequences_defaults_masses():
 
     assert atoms.count == 2
     np.testing.assert_allclose(np.array(atoms.masses), [1.0, 1.0])
+
+
+def test_1d_orthorhombic_cell_fast_path_skips_off_diagonal_matmul_and_preserves_grad(
+    monkeypatch,
+):
+    cell_1d = Cell.orthorhombic([8.0, 9.5, 11.25])
+    cell_3x3 = Cell(np.diag([8.0, 9.5, 11.25]).astype(np.float32))
+    cell_tri = Cell.triclinic([[8.0, 0.0, 0.0], [1.0, 9.5, 0.0], [0.0, 0.0, 11.25]])
+
+    assert cell_1d._from_1d is True
+    assert cell_1d._lengths is not None
+    assert cell_3x3._from_1d is False
+    assert cell_3x3._lengths is not None
+    assert cell_tri._from_1d is False
+    assert cell_tri._lengths is None
+
+    rng = np.random.default_rng(42)
+    points = mx.array(rng.uniform(-15.0, 25.0, size=(64, 3)).astype(np.float32))
+    ref_frac = np.asarray(cell_3x3.fractional_coordinates(points))
+    ref_cart = np.asarray(cell_3x3.cartesian_coordinates(mx.array(ref_frac)))
+    ref_wrap = np.asarray(cell_3x3.wrap(points))
+    ref_min = np.asarray(cell_3x3.minimum_image(points))
+
+    def fail_matmul(*args, **kwargs):
+        raise AssertionError("1D orthorhombic Cell fast path must not call _matmul_3x3")
+
+    monkeypatch.setattr(core_module, "_matmul_3x3", fail_matmul)
+    np.testing.assert_array_equal(np.asarray(cell_1d.fractional_coordinates(points)), ref_frac)
+    np.testing.assert_array_equal(
+        np.asarray(cell_1d.cartesian_coordinates(mx.array(ref_frac))),
+        ref_cart,
+    )
+    np.testing.assert_array_equal(np.asarray(cell_1d.wrap(points)), ref_wrap)
+    np.testing.assert_array_equal(np.asarray(cell_1d.minimum_image(points)), ref_min)
+
+    # Verify exact mx.grad with respect to 1D box lengths matches 3x3 diagonal
+    # gradients across all 4 methods.
+    monkeypatch.undo()
+    lengths = mx.array([8.0, 9.5, 11.25], dtype=mx.float32)
+    sample = mx.array([[5.2, -6.1, 7.3], [-4.8, 12.4, -13.1]], dtype=mx.float32)
+
+    for method_name in (
+        "fractional_coordinates",
+        "cartesian_coordinates",
+        "wrap",
+        "minimum_image",
+    ):
+        def objective_1d(box_lengths: mx.array, name: str = method_name) -> mx.array:
+            out = getattr(Cell(box_lengths), name)(sample)
+            return mx.sum(out * out)
+
+        def objective_3x3(box_matrix: mx.array, name: str = method_name) -> mx.array:
+            out = getattr(Cell(box_matrix), name)(sample)
+            return mx.sum(out * out)
+
+        grad_1d = np.asarray(mx.grad(objective_1d)(lengths), dtype=np.float64)
+        grad_3x3_diag = np.diag(
+            np.asarray(mx.grad(objective_3x3)(mx.diag(lengths)), dtype=np.float64)
+        )
+        np.testing.assert_allclose(grad_1d, grad_3x3_diag, rtol=1e-6, atol=1e-6)

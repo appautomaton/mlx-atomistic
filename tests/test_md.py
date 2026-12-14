@@ -618,3 +618,223 @@ def test_streaming_dcd_reporter_and_retain_sampled_frames_false(tmp_path):
     )
     np.testing.assert_allclose(tri_dcd.unit_cell_lengths[0], expected_lengths, atol=1.0e-5)
     np.testing.assert_allclose(tri_dcd.unit_cell_angles[0], expected_angles, atol=1.0e-5)
+
+
+def test_speculative_overlap_with_check_interval_gt_one_matches_synchronous(monkeypatch):
+    import mlx.core as mx
+
+    import mlx_atomistic.md as md_module
+    from mlx_atomistic.constraints import DistanceConstraints
+    from mlx_atomistic.md import (
+        LangevinThermostat,
+        SimulationConfig,
+        simulate_nve,
+        simulate_nvt,
+    )
+    from mlx_atomistic.neighbors import NeighborListManager
+
+    cell = Cell.cubic(10.0)
+    positions = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.05, 1.0, 1.0],
+            [4.5, 4.2, 4.0],
+            [5.6, 4.3, 4.1],
+        ],
+        dtype=np.float32,
+    )
+    velocities = np.array(
+        [
+            [0.8, 0.0, 0.0],
+            [0.8, 0.0, 0.0],
+            [-0.4, 0.2, 0.0],
+            [-0.4, 0.2, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    masses = np.array([12.0, 12.0, 12.0, 12.0], dtype=np.float32)
+    potential = LennardJonesPotential(cutoff=3.0)
+    constraints = DistanceConstraints([(0, 1)], distances=[1.05], max_iterations=8)
+    config = SimulationConfig(dt=0.005, steps=9, sample_interval=9, diagnostic_interval=9)
+
+    def run_nvt(speculative: bool):
+        manager = NeighborListManager(
+            cell,
+            cutoff=3.0,
+            skin=0.5,
+            check_interval=3,
+            displacement_check_backend="mlx_scalar",
+        )
+        skipped_probes = 0
+        checked_probes = 0
+        orig_begin = manager._begin_speculative_update
+
+        def spy_begin(pos):
+            nonlocal skipped_probes, checked_probes
+            probe = orig_begin(pos)
+            if probe is not None:
+                if probe.check_required:
+                    checked_probes += 1
+                else:
+                    skipped_probes += 1
+            return probe
+
+        monkeypatch.setattr(manager, "_begin_speculative_update", spy_begin)
+        monkeypatch.setattr(
+            md_module,
+            "_async_force_submission_enabled",
+            lambda *args, **kwargs: speculative,
+        )
+        res = simulate_nvt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=potential,
+            neighbor_manager=manager,
+            constraints=constraints,
+            config=config,
+            thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=5),
+        )
+        mx.eval(res.final_state.positions, res.final_state.velocities, res.final_state.forces)
+        return res, skipped_probes, checked_probes
+
+    spec_nvt, skipped_nvt, checked_nvt = run_nvt(True)
+    sync_nvt, _, _ = run_nvt(False)
+    assert skipped_nvt > 0
+    assert checked_nvt > 0
+    np.testing.assert_allclose(
+        np.asarray(spec_nvt.final_state.positions),
+        np.asarray(sync_nvt.final_state.positions),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(spec_nvt.final_state.velocities),
+        np.asarray(sync_nvt.final_state.velocities),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+
+    def run_nve(speculative: bool):
+        manager = NeighborListManager(
+            cell,
+            cutoff=3.0,
+            skin=0.5,
+            check_interval=3,
+            displacement_check_backend="mlx_scalar",
+        )
+        skipped_probes = 0
+        orig_begin = manager._begin_speculative_update
+
+        def spy_begin(pos):
+            nonlocal skipped_probes
+            probe = orig_begin(pos)
+            if probe is not None and not probe.check_required:
+                skipped_probes += 1
+            return probe
+
+        monkeypatch.setattr(manager, "_begin_speculative_update", spy_begin)
+        monkeypatch.setattr(
+            md_module,
+            "_nve_async_force_submission_enabled",
+            lambda *args, **kwargs: speculative,
+        )
+        res = simulate_nve(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=potential,
+            neighbor_manager=manager,
+            constraints=constraints,
+            config=config,
+        )
+        mx.eval(res.final_state.positions, res.final_state.velocities, res.final_state.forces)
+        return res, skipped_probes
+
+    spec_nve, skipped_nve = run_nve(True)
+    sync_nve, _ = run_nve(False)
+    assert skipped_nve > 0
+    np.testing.assert_allclose(
+        np.asarray(spec_nve.final_state.positions),
+        np.asarray(sync_nve.final_state.positions),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+
+
+def test_simulate_nve_skips_constraint_max_error_on_non_diagnostic_steps(monkeypatch):
+    from mlx_atomistic.constraints import DistanceConstraints
+    from mlx_atomistic.md import SimulationConfig, simulate_nve
+
+    constraints = DistanceConstraints([(0, 1)], distances=[1.25], max_iterations=8)
+    max_error_calls = 0
+    orig_max_error = DistanceConstraints.max_error
+
+    def spy_max_error(self, pos, cell=None):
+        nonlocal max_error_calls
+        max_error_calls += 1
+        return orig_max_error(self, pos, cell=cell)
+
+    monkeypatch.setattr(DistanceConstraints, "max_error", spy_max_error)
+    result = simulate_nve(
+        np.array([[1.0, 1.0, 1.0], [2.25, 1.0, 1.0]], dtype=np.float32),
+        np.array([[0.0, 0.01, 0.0], [0.0, -0.01, 0.0]], dtype=np.float32),
+        cell=Cell.cubic(8.0),
+        force_terms=LennardJonesPotential(cutoff=3.0),
+        constraints=constraints,
+        config=SimulationConfig(
+            dt=0.001,
+            steps=10,
+            sample_interval=10,
+            diagnostic_interval=5,
+        ),
+    )
+
+    # Only step 0 (initial projection), step 5, and step 10 call max_error.
+    assert max_error_calls == 3
+    assert float(np.max(np.asarray(result.constraint_max_error))) < 1.0e-4
+
+
+def test_add_forces_and_velocity_kick_fallback_and_optional_metal_hook(monkeypatch):
+    import mlx.core as mx
+
+    import mlx_atomistic.md as md_module
+    import mlx_atomistic.metal_kernels as metal_kernels
+
+    indep = mx.array([[1.0, -2.0, 0.5], [0.25, 0.5, -1.0]], dtype=mx.float32)
+    dep = mx.array([[-0.5, 3.0, 1.5], [0.75, -1.5, 2.0]], dtype=mx.float32)
+    vel = mx.array([[0.1, 0.2, 0.3], [-0.4, 0.5, -0.6]], dtype=mx.float32)
+    scale = mx.array([[0.5], [0.25]], dtype=mx.float32)
+
+    ref_forces, ref_vel = md_module._add_forces_and_velocity_kick(indep, dep, vel, scale)
+    np.testing.assert_allclose(np.asarray(ref_forces), np.asarray(indep + dep), atol=1.0e-6)
+    np.testing.assert_allclose(
+        np.asarray(ref_vel),
+        np.asarray(vel + scale * (indep + dep)),
+        atol=1.0e-6,
+    )
+
+    hook_calls = 0
+
+    def fake_fused(a, b, v, s):
+        nonlocal hook_calls
+        hook_calls += 1
+        assert s.ndim == 1
+        total = a + b
+        return total, v + s[:, None] * total
+
+    monkeypatch.setattr(
+        metal_kernels,
+        "metal_add_forces_and_velocity_kick",
+        fake_fused,
+        raising=False,
+    )
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "default_device", lambda: "Device(gpu, 0)")
+
+    hook_forces, hook_vel = md_module._add_forces_and_velocity_kick(indep, dep, vel, scale)
+    assert hook_calls == 1
+    np.testing.assert_allclose(np.asarray(hook_forces), np.asarray(ref_forces), atol=1.0e-6)
+    np.testing.assert_allclose(np.asarray(hook_vel), np.asarray(ref_vel), atol=1.0e-6)

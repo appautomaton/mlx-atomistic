@@ -1715,3 +1715,161 @@ def test_npt_decouples_barostat_segments_from_sampled_and_diagnostic_steps(block
         np.asarray(result.final_cell.matrix),
         atol=1.0e-6,
     )
+
+
+def test_simulate_npt_avoids_clear_cache_hoists_topology_and_reuses_pipeline(monkeypatch):
+    from mlx_atomistic.force_runtime import _PreparedForcePipeline
+
+    positions = np.asarray(
+        [[1.0, 1.0, 1.0], [2.05, 1.0, 1.0], [4.0, 4.0, 4.0], [5.05, 4.0, 4.0]],
+        dtype=np.float32,
+    )
+    velocities = np.zeros_like(positions)
+    masses = np.asarray([12.0, 1.0, 12.0, 1.0], dtype=np.float32)
+    cell = Cell.cubic(10.0)
+    constraints = DistanceConstraints([(0, 1), (2, 3)], distances=[1.05, 1.05], max_iterations=8)
+    molecule_ids = np.asarray([0, 0, 1, 1], dtype=np.int32)
+    manager = NeighborListManager(cell, cutoff=3.0, skin=0.5)
+
+    clear_cache_calls = 0
+    orig_clear_cache = mx.clear_cache
+
+    def spy_clear_cache(*args, **kwargs):
+        nonlocal clear_cache_calls
+        clear_cache_calls += 1
+        return orig_clear_cache(*args, **kwargs)
+
+    prepare_calls = 0
+    orig_prepare = _PreparedForcePipeline.prepare
+
+    @classmethod
+    def spy_prepare(cls, *args, **kwargs):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        return orig_prepare(*args, **kwargs)
+
+    projection_check_calls = 0
+    orig_proj_check = md_module._barostat_constraint_projection_required
+
+    def spy_proj_check(*args, **kwargs):
+        nonlocal projection_check_calls
+        projection_check_calls += 1
+        return orig_proj_check(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "clear_cache", spy_clear_cache)
+    monkeypatch.setattr(_PreparedForcePipeline, "prepare", spy_prepare)
+    monkeypatch.setattr(
+        md_module,
+        "_barostat_constraint_projection_required",
+        spy_proj_check,
+    )
+
+    result = simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=(
+            HarmonicBondPotential([(0, 1), (2, 3)], k=[50.0, 50.0], length=[1.05, 1.05]),
+            LennardJonesPotential(cutoff=3.0),
+        ),
+        neighbor_manager=manager,
+        constraints=constraints,
+        molecule_ids=molecule_ids,
+        config=SimulationConfig(
+            dt=0.001,
+            steps=20,
+            sample_interval=10,
+            diagnostic_interval=10,
+        ),
+        thermostat=LangevinThermostat(temperature=0.5, friction=1.0, seed=17),
+        barostat=MonteCarloBarostat(
+            pressure=0.0,
+            temperature=0.5,
+            interval=5,
+            seed=7,
+            max_log_volume_scale=0.01,
+        ),
+    )
+
+    assert result.barostat_attempts == 4
+    assert clear_cache_calls == 0
+    assert prepare_calls == 1
+    assert projection_check_calls == 1
+    assert result.final_cell._from_1d is True
+
+
+def test_npt_direct_interaction32_energy_hook_avoids_diagnostic_pairs():
+    class _FakeInteraction32NeighborList:
+        interaction32 = object()
+        tiles = None
+        supports_tile_diagnostics = True
+
+        @property
+        def diagnostic_pairs(self):
+            raise AssertionError("direct Interaction32 energy must not materialize pairs")
+
+    class _BondedTerm:
+        name = "bonded"
+        uses_neighbor_list = False
+
+        def energy_forces(self, pos, cell=None, pairs=None):
+            assert pairs is None
+            return mx.array(1.5, dtype=pos.dtype), mx.ones_like(pos)
+
+    class _Interaction32EnergyTerm:
+        name = "nonbonded"
+        uses_neighbor_list = True
+        _supports_interaction32_energy = True
+
+        def _runtime_energy(self, pos, *, cell=None, pairs=None):
+            assert pairs is fake_list.interaction32
+            return mx.array(2.5, dtype=pos.dtype)
+
+        def _runtime_energy_forces_with_components(self, pos, cell, pairs):
+            assert pairs is fake_list.interaction32
+            return (
+                mx.array(2.5, dtype=pos.dtype),
+                2.0 * mx.ones_like(pos),
+                {"lj": mx.array(2.5, dtype=pos.dtype)},
+            )
+
+        def energy_forces(self, pos, cell=None, pairs=None):
+            raise AssertionError("should use direct Interaction32 hook")
+
+    fake_list = _FakeInteraction32NeighborList()
+    terms = (_BondedTerm(), _Interaction32EnergyTerm())
+    positions = mx.zeros((3, 3), dtype=mx.float32)
+    cell = Cell.cubic(10.0)
+
+    selected = md_module._select_diagnostic_pairs(
+        fake_list,
+        terms,
+        cell=cell,
+        pressure_diagnostics=False,
+    )
+    assert selected is fake_list.interaction32
+
+    energy_only, no_forces = md_module._evaluate_energy_forces_for_neighbor_list(
+        positions,
+        terms,
+        cell=cell,
+        neighbor_list=fake_list,
+        need_forces=False,
+    )
+    assert no_forces is None
+    np.testing.assert_allclose(float(np.asarray(energy_only)), 4.0, atol=1.0e-6)
+
+    energy_both, forces_both = md_module._evaluate_energy_forces_for_neighbor_list(
+        positions,
+        terms,
+        cell=cell,
+        neighbor_list=fake_list,
+        need_forces=True,
+    )
+    np.testing.assert_allclose(float(np.asarray(energy_both)), 4.0, atol=1.0e-6)
+    np.testing.assert_allclose(
+        np.asarray(forces_both),
+        np.full((3, 3), 3.0, dtype=np.float32),
+        atol=1.0e-6,
+    )

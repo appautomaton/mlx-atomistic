@@ -10,17 +10,33 @@ import numpy as np
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.metal_kernels import (
     _dense_constraint_apply,
-    _settle_water_position_deltas,
-    _settle_water_velocity_deltas,
-    _shake_cluster_position_deltas,
-    _shake_cluster_velocity_deltas,
-    _small_constraint_cluster_position_deltas,
-    _small_constraint_cluster_velocity_deltas,
+    _settle_water_position_kernel,
+    _settle_water_velocity_kernel,
+    _shake_cluster_position_kernel,
+    _shake_cluster_velocity_kernel,
+    _small_constraint_cluster_position_kernel,
+    _small_constraint_cluster_velocity_kernel,
 )
 
 
 def _empty_pairs() -> mx.array:
     return mx.array(np.empty((0, 2), dtype=np.int32), dtype=mx.int32)
+
+
+def _orthorhombic_box(
+    cell: Cell | None,
+    unit_box_cache: dict[str, mx.array],
+) -> mx.array:
+    """Return cached orthorhombic box lengths without per-step allocations."""
+
+    if cell is not None:
+        return cell._lengths if cell._lengths is not None else mx.diag(cell.matrix)
+    device = str(mx.default_device())
+    box = unit_box_cache.get(device)
+    if box is None:
+        box = mx.ones((3,), dtype=mx.float32)
+        unit_box_cache[device] = box
+    return box
 
 
 def _build_small_constraint_clusters(
@@ -211,6 +227,8 @@ class DistanceConstraints:
                 "_small_cluster_scatter_slots",
                 mx.array(scatter_slots, dtype=mx.int32),
             )
+        object.__setattr__(self, "_small_cluster_params_cache", {})
+        object.__setattr__(self, "_unit_box_cache", {})
 
     @property
     def _profile_family(self) -> str | None:
@@ -245,9 +263,19 @@ class DistanceConstraints:
             and (cell is None or cell.is_orthorhombic)
         )
 
-    @staticmethod
-    def _small_cluster_box(cell: Cell | None) -> mx.array:
-        return mx.ones((3,), dtype=mx.float32) if cell is None else mx.diag(cell.matrix)
+    def _small_cluster_box(self, cell: Cell | None) -> mx.array:
+        return _orthorhombic_box(cell, self._unit_box_cache)
+
+    def _small_cluster_params(self, *, periodic: bool) -> mx.array:
+        key = (str(mx.default_device()), periodic)
+        params = self._small_cluster_params_cache.get(key)
+        if params is None:
+            params = mx.array(
+                [int(self._small_cluster_atoms.shape[0]), self.max_iterations, int(periodic)],
+                dtype=mx.int32,
+            )
+            self._small_cluster_params_cache[key] = params
+        return params
 
     def _scatter_small_cluster_deltas(
         self,
@@ -273,18 +301,29 @@ class DistanceConstraints:
             cell,
         ):
             return None
-        deltas = _small_constraint_cluster_position_deltas(
-            reference_positions,
-            predicted_positions,
-            masses,
-            self._small_cluster_atoms,
-            self._small_cluster_atom_counts,
-            self._small_cluster_pair_slots,
-            self._small_cluster_pair_counts,
-            self._small_cluster_distances,
-            self._small_cluster_box(cell),
-            max_iterations=self.max_iterations,
-            periodic=cell is not None,
+        cluster_count = int(self._small_cluster_atoms.shape[0])
+        if cluster_count == 0:
+            return predicted_positions
+        if masses.shape != (predicted_positions.shape[0],):
+            raise ValueError("masses must have shape (n_atoms,)")
+        (deltas,) = _small_constraint_cluster_position_kernel()(
+            inputs=[
+                reference_positions,
+                predicted_positions,
+                masses,
+                self._small_cluster_atoms,
+                self._small_cluster_atom_counts,
+                self._small_cluster_pair_slots,
+                self._small_cluster_pair_counts,
+                self._small_cluster_distances,
+                self._small_cluster_box(cell),
+                self._small_cluster_params(periodic=cell is not None),
+            ],
+            output_shapes=[(cluster_count, 4, 3)],
+            output_dtypes=[mx.float32],
+            grid=(cluster_count, 1, 1),
+            threadgroup=(min(256, cluster_count), 1, 1),
+            init_value=0.0,
         )
         return self._scatter_small_cluster_deltas(predicted_positions, deltas)
 
@@ -297,17 +336,30 @@ class DistanceConstraints:
     ) -> mx.array | None:
         if not self._small_cluster_metal_ready((positions, velocities, masses), cell):
             return None
-        deltas = _small_constraint_cluster_velocity_deltas(
-            positions,
-            velocities,
-            masses,
-            self._small_cluster_atoms,
-            self._small_cluster_atom_counts,
-            self._small_cluster_pair_slots,
-            self._small_cluster_pair_counts,
-            self._small_cluster_box(cell),
-            max_iterations=self.max_iterations,
-            periodic=cell is not None,
+        cluster_count = int(self._small_cluster_atoms.shape[0])
+        if cluster_count == 0:
+            return velocities
+        if positions.shape != velocities.shape:
+            raise ValueError("positions and velocities must have matching shapes")
+        if masses.shape != (positions.shape[0],):
+            raise ValueError("masses must have shape (n_atoms,)")
+        (deltas,) = _small_constraint_cluster_velocity_kernel()(
+            inputs=[
+                positions,
+                velocities,
+                masses,
+                self._small_cluster_atoms,
+                self._small_cluster_atom_counts,
+                self._small_cluster_pair_slots,
+                self._small_cluster_pair_counts,
+                self._small_cluster_box(cell),
+                self._small_cluster_params(periodic=cell is not None),
+            ],
+            output_shapes=[(cluster_count, 4, 3)],
+            output_dtypes=[mx.float32],
+            grid=(cluster_count, 1, 1),
+            threadgroup=(min(256, cluster_count), 1, 1),
+            init_value=0.0,
         )
         return self._scatter_small_cluster_deltas(velocities, deltas)
 
@@ -321,18 +373,18 @@ class DistanceConstraints:
         distances = mx.sqrt(mx.maximum(mx.sum(displacement * displacement, axis=-1), 1e-12))
         return mx.max(mx.abs(distances - self.distances))
 
-    def apply_positions(
+    def _apply_positions_unchecked(
         self,
         positions,
         masses,
         cell: Cell | None = None,
-    ) -> tuple[mx.array, mx.array]:
-        """Project positions onto the configured pair distances."""
+    ) -> mx.array:
+        """Project positions onto configured pair distances without an error graph."""
 
         constrained = as_mx_array(positions)
         masses = as_mx_array(masses)
         if self.pairs.shape[0] == 0:
-            return constrained, self.max_error(constrained, cell)
+            return constrained
         if self._max_pair_index >= constrained.shape[0]:
             msg = "constraint pair index outside positions"
             raise ValueError(msg)
@@ -350,6 +402,17 @@ class DistanceConstraints:
             correction = errors[:, None] * unit
             constrained = constrained.at[i].add(-weight_i[:, None] * correction)
             constrained = constrained.at[j].add(weight_j[:, None] * correction)
+        return constrained
+
+    def apply_positions(
+        self,
+        positions,
+        masses,
+        cell: Cell | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Project positions onto the configured pair distances."""
+
+        constrained = self._apply_positions_unchecked(positions, masses, cell)
         return constrained, self.max_error(constrained, cell)
 
     def _apply_position_step_unchecked(
@@ -632,6 +695,9 @@ class _ShakeClusterConstraints:
             max(owned_atoms, default=-1),
         )
         object.__setattr__(self, "_profile_family", "shake_clusters")
+        object.__setattr__(self, "_pos_params_cache", {})
+        object.__setattr__(self, "_vel_params_cache", {})
+        object.__setattr__(self, "_unit_box_cache", {})
 
     @property
     def cluster_count(self) -> int:
@@ -646,13 +712,87 @@ class _ShakeClusterConstraints:
             and (cell is None or cell.is_orthorhombic)
         )
 
-    @staticmethod
-    def _box(cell: Cell | None) -> mx.array:
-        return (
-            mx.ones((3,), dtype=mx.float32)
-            if cell is None
-            else mx.diag(cell.matrix)
+    def _box(self, cell: Cell | None) -> mx.array:
+        return _orthorhombic_box(cell, self._unit_box_cache)
+
+    def _pos_params(self, *, periodic: bool) -> mx.array:
+        key = (str(mx.default_device()), periodic)
+        params = self._pos_params_cache.get(key)
+        if params is None:
+            params = mx.array(
+                [self.cluster_count, self.max_iterations, int(periodic)],
+                dtype=mx.int32,
+            )
+            self._pos_params_cache[key] = params
+        return params
+
+    def _vel_params(self, *, periodic: bool) -> mx.array:
+        key = (str(mx.default_device()), periodic)
+        params = self._vel_params_cache.get(key)
+        if params is None:
+            params = mx.array(
+                [self.cluster_count, 0, int(periodic)],
+                dtype=mx.int32,
+            )
+            self._vel_params_cache[key] = params
+        return params
+
+    def _metal_position_deltas(
+        self,
+        reference_positions: mx.array,
+        predicted_positions: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        cluster_count = self.cluster_count
+        if cluster_count == 0:
+            return mx.zeros((0, 4, 3), dtype=mx.float32)
+        (deltas,) = _shake_cluster_position_kernel()(
+            inputs=[
+                reference_positions,
+                predicted_positions,
+                masses,
+                self.cluster_atoms,
+                self.peripheral_counts,
+                self.distances,
+                self._box(cell),
+                self._pos_params(periodic=cell is not None),
+            ],
+            output_shapes=[(cluster_count, 4, 3)],
+            output_dtypes=[mx.float32],
+            grid=(cluster_count, 1, 1),
+            threadgroup=(min(256, cluster_count), 1, 1),
+            init_value=0.0,
         )
+        return deltas
+
+    def _metal_velocity_deltas(
+        self,
+        positions: mx.array,
+        velocities: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        cluster_count = self.cluster_count
+        if cluster_count == 0:
+            return mx.zeros((0, 4, 3), dtype=mx.float32)
+        (deltas,) = _shake_cluster_velocity_kernel()(
+            inputs=[
+                positions,
+                velocities,
+                masses,
+                self.cluster_atoms,
+                self.peripheral_counts,
+                self._box(cell),
+                self._vel_params(periodic=cell is not None),
+            ],
+            output_shapes=[(cluster_count, 4, 3)],
+            output_dtypes=[mx.float32],
+            grid=(cluster_count, 1, 1),
+            threadgroup=(min(256, cluster_count), 1, 1),
+            init_value=0.0,
+        )
+        return deltas
 
     def _scatter_deltas(self, values: mx.array, deltas: mx.array) -> mx.array:
         return values.at[self._scatter_atoms].add(
@@ -663,6 +803,16 @@ class _ShakeClusterConstraints:
         """Return the maximum absolute distance error across all clusters."""
 
         return self._pair_constraints.max_error(positions, cell)
+
+    def _apply_positions_unchecked(
+        self,
+        positions,
+        masses,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        """Project an arbitrary geometry without constructing an error graph."""
+
+        return self._pair_constraints._apply_positions_unchecked(positions, masses, cell)
 
     def apply_positions(
         self,
@@ -704,17 +854,7 @@ class _ShakeClusterConstraints:
                 masses,
                 cell,
             )
-        deltas = _shake_cluster_position_deltas(
-            reference,
-            predicted,
-            masses,
-            self.cluster_atoms,
-            self.peripheral_counts,
-            self.distances,
-            self._box(cell),
-            max_iterations=self.max_iterations,
-            periodic=cell is not None,
-        )
+        deltas = self._metal_position_deltas(reference, predicted, masses, cell)
         constrained = self._scatter_deltas(predicted, deltas)
         return constrained, None
 
@@ -787,15 +927,7 @@ class _ShakeClusterConstraints:
                 masses,
                 cell,
             )
-        deltas = _shake_cluster_velocity_deltas(
-            positions,
-            velocities,
-            masses,
-            self.cluster_atoms,
-            self.peripheral_counts,
-            self._box(cell),
-            periodic=cell is not None,
-        )
+        deltas = self._metal_velocity_deltas(positions, velocities, masses, cell)
         return self._scatter_deltas(velocities, deltas)
 
 
@@ -874,6 +1006,9 @@ class SettleWaterConstraints:
             len(set(int(value) for value in waters.reshape(-1))) == waters.size,
         )
         object.__setattr__(self, "_profile_family", "settle")
+        object.__setattr__(self, "_geometry_cache", {})
+        object.__setattr__(self, "_params_cache", {})
+        object.__setattr__(self, "_unit_box_cache", {})
 
     def _metal_compatible(self, cell: Cell | None) -> bool:
         return bool(
@@ -883,13 +1018,82 @@ class SettleWaterConstraints:
             and (cell is None or cell.is_orthorhombic)
         )
 
-    @staticmethod
-    def _box(cell: Cell | None) -> mx.array:
-        return (
-            mx.ones((3,), dtype=mx.float32)
-            if cell is None
-            else mx.diag(cell.matrix)
+    def _box(self, cell: Cell | None) -> mx.array:
+        return _orthorhombic_box(cell, self._unit_box_cache)
+
+    def _geometry(self) -> mx.array:
+        device = str(mx.default_device())
+        geometry = self._geometry_cache.get(device)
+        if geometry is None:
+            geometry = mx.array([self.oh_distance, self.hh_distance], dtype=mx.float32)
+            self._geometry_cache[device] = geometry
+        return geometry
+
+    def _params(self, *, periodic: bool) -> mx.array:
+        key = (str(mx.default_device()), periodic)
+        params = self._params_cache.get(key)
+        if params is None:
+            params = mx.array(
+                [int(self.waters.shape[0]), int(periodic)],
+                dtype=mx.int32,
+            )
+            self._params_cache[key] = params
+        return params
+
+    def _metal_position_deltas(
+        self,
+        reference_positions: mx.array,
+        predicted_positions: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        water_count = int(self.waters.shape[0])
+        if water_count == 0:
+            return mx.zeros((0, 3, 3), dtype=mx.float32)
+        (deltas,) = _settle_water_position_kernel()(
+            inputs=[
+                reference_positions,
+                predicted_positions,
+                masses,
+                self.waters,
+                self._geometry(),
+                self._box(cell),
+                self._params(periodic=cell is not None),
+            ],
+            output_shapes=[(water_count, 3, 3)],
+            output_dtypes=[mx.float32],
+            grid=(water_count, 1, 1),
+            threadgroup=(min(256, water_count), 1, 1),
+            init_value=0.0,
         )
+        return deltas
+
+    def _metal_velocity_deltas(
+        self,
+        positions: mx.array,
+        velocities: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        water_count = int(self.waters.shape[0])
+        if water_count == 0:
+            return mx.zeros((0, 3, 3), dtype=mx.float32)
+        (deltas,) = _settle_water_velocity_kernel()(
+            inputs=[
+                positions,
+                velocities,
+                masses,
+                self.waters,
+                self._box(cell),
+                self._params(periodic=cell is not None),
+            ],
+            output_shapes=[(water_count, 3, 3)],
+            output_dtypes=[mx.float32],
+            grid=(water_count, 1, 1),
+            threadgroup=(min(256, water_count), 1, 1),
+            init_value=0.0,
+        )
+        return deltas
 
     def _scatter_deltas(self, values: mx.array, deltas: mx.array) -> mx.array:
         return values.at[self._flat_water_atoms].add(
@@ -901,18 +1105,18 @@ class SettleWaterConstraints:
 
         return self._pair_constraints.max_error(positions, cell)
 
-    def apply_positions(
+    def _apply_positions_unchecked(
         self,
         positions,
         masses,
         cell: Cell | None = None,
-    ) -> tuple[mx.array, mx.array]:
-        """Project water triplets onto the configured rigid geometry."""
+    ) -> mx.array:
+        """Project water triplets onto rigid geometry without an error graph."""
 
         constrained = as_mx_array(positions)
         masses = as_mx_array(masses)
         if self.pairs.shape[0] == 0:
-            return constrained, self.max_error(constrained, cell)
+            return constrained
         if self._max_pair_index >= constrained.shape[0]:
             msg = "SETTLE water atom index outside positions"
             raise ValueError(msg)
@@ -951,12 +1155,8 @@ class SettleWaterConstraints:
         along_bisector = float(
             np.sqrt(float(self.oh_distance) ** 2 - half_hh * half_hh)
         )
-        target_a = (
-            along_bisector * bisector + half_hh * difference
-        )
-        target_b = (
-            along_bisector * bisector - half_hh * difference
-        )
+        target_a = along_bisector * bisector + half_hh * difference
+        target_b = along_bisector * bisector - half_hh * difference
         oxygen_mass = masses[oxygen]
         hydrogen_a_mass = masses[hydrogen_a]
         hydrogen_b_mass = masses[hydrogen_b]
@@ -972,14 +1172,25 @@ class SettleWaterConstraints:
         projected_oxygen = current_center - target_center_offset
         projected_a = projected_oxygen + target_a
         projected_b = projected_oxygen + target_b
-        constrained = (
-            constrained.at[oxygen]
-            .add(projected_oxygen - constrained[oxygen])
-            .at[hydrogen_a]
-            .add(projected_a - constrained[hydrogen_a])
-            .at[hydrogen_b]
-            .add(projected_b - constrained[hydrogen_b])
+        deltas = mx.stack(
+            [
+                projected_oxygen - constrained[oxygen],
+                projected_a - constrained[hydrogen_a],
+                projected_b - constrained[hydrogen_b],
+            ],
+            axis=1,
         )
+        return self._scatter_deltas(constrained, deltas)
+
+    def apply_positions(
+        self,
+        positions,
+        masses,
+        cell: Cell | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Project water triplets onto the configured rigid geometry."""
+
+        constrained = self._apply_positions_unchecked(positions, masses, cell)
         return constrained, self.max_error(constrained, cell)
 
     def _project_position_step(
@@ -1007,16 +1218,7 @@ class SettleWaterConstraints:
             raise ValueError(msg)
 
         if self._metal_compatible(cell):
-            deltas = _settle_water_position_deltas(
-                reference,
-                predicted,
-                masses,
-                self.waters,
-                self._box(cell),
-                oh_distance=self.oh_distance,
-                hh_distance=self.hh_distance,
-                periodic=cell is not None,
-            )
+            deltas = self._metal_position_deltas(reference, predicted, masses, cell)
             constrained = self._scatter_deltas(predicted, deltas)
             return constrained, None
 
@@ -1164,14 +1366,15 @@ class SettleWaterConstraints:
             hydrogen_b_y,
             centered_b_z,
         )
-        constrained = (
-            predicted.at[oxygen]
-            .add(projected_o - predicted[oxygen])
-            .at[hydrogen_a]
-            .add(projected_a - predicted[hydrogen_a])
-            .at[hydrogen_b]
-            .add(projected_b - predicted[hydrogen_b])
+        deltas = mx.stack(
+            [
+                projected_o - predicted[oxygen],
+                projected_a - predicted[hydrogen_a],
+                projected_b - predicted[hydrogen_b],
+            ],
+            axis=1,
         )
+        constrained = self._scatter_deltas(predicted, deltas)
         return constrained, None
 
     def apply_position_step(
@@ -1230,14 +1433,7 @@ class SettleWaterConstraints:
             raise ValueError(msg)
 
         if self._metal_compatible(cell):
-            deltas = _settle_water_velocity_deltas(
-                positions,
-                constrained,
-                masses,
-                self.waters,
-                self._box(cell),
-                periodic=cell is not None,
-            )
+            deltas = self._metal_velocity_deltas(positions, constrained, masses, cell)
             return self._scatter_deltas(constrained, deltas)
 
         oxygen = self.waters[:, 0]
@@ -1342,14 +1538,11 @@ class SettleWaterConstraints:
             -lambda_oh_b[:, None] * q_oh_b
             - lambda_hh[:, None] * q_hh
         )
-        return (
-            constrained.at[oxygen]
-            .add(oxygen_correction)
-            .at[hydrogen_a]
-            .add(hydrogen_a_correction)
-            .at[hydrogen_b]
-            .add(hydrogen_b_correction)
+        deltas = mx.stack(
+            [oxygen_correction, hydrogen_a_correction, hydrogen_b_correction],
+            axis=1,
         )
+        return self._scatter_deltas(constrained, deltas)
 
     def _apply_pre_force_velocities(
         self,
@@ -1526,27 +1719,17 @@ class CompositeConstraints:
 
         settle = self._dense_settle
         shake = self._dense_shake
-        box = settle._box(cell)
-        settle_deltas = _settle_water_position_deltas(
+        settle_deltas = settle._metal_position_deltas(
             reference_positions,
             predicted_positions,
             masses,
-            settle.waters,
-            box,
-            oh_distance=settle.oh_distance,
-            hh_distance=settle.hh_distance,
-            periodic=cell is not None,
+            cell,
         )
-        shake_deltas = _shake_cluster_position_deltas(
+        shake_deltas = shake._metal_position_deltas(
             reference_positions,
             predicted_positions,
             masses,
-            shake.cluster_atoms,
-            shake.peripheral_counts,
-            shake.distances,
-            box,
-            max_iterations=shake.max_iterations,
-            periodic=cell is not None,
+            cell,
         )
         owners, params, _ = self._dense_device_state(
             predicted_positions.shape[0],
@@ -1587,15 +1770,11 @@ class CompositeConstraints:
 
         settle = self._dense_settle
         shake = self._dense_shake
-        box = settle._box(cell)
-        shake_deltas = _shake_cluster_velocity_deltas(
+        shake_deltas = shake._metal_velocity_deltas(
             positions,
             velocities,
             masses,
-            shake.cluster_atoms,
-            shake.peripheral_counts,
-            box,
-            periodic=cell is not None,
+            cell,
         )
         owners, params, settle_placeholder = self._dense_device_state(
             positions.shape[0],
@@ -1603,13 +1782,11 @@ class CompositeConstraints:
             apply_shake=True,
         )
         settle_deltas = (
-            _settle_water_velocity_deltas(
+            settle._metal_velocity_deltas(
                 positions,
                 velocities,
                 masses,
-                settle.waters,
-                box,
-                periodic=cell is not None,
+                cell,
             )
             if apply_settle
             else settle_placeholder
@@ -1790,10 +1967,21 @@ def _project_constraint_positions_unchecked(
         "_apply_position_step_unchecked",
         None,
     )
+    unchecked_position_projector = getattr(
+        constraints,
+        "_apply_positions_unchecked",
+        None,
+    )
     step_projector = getattr(constraints, "apply_position_step", None)
     if reference_positions is not None and unchecked_step_projector is not None:
         constrained = unchecked_step_projector(
             reference_positions,
+            constrained,
+            masses,
+            cell,
+        )
+    elif reference_positions is None and unchecked_position_projector is not None:
+        constrained = unchecked_position_projector(
             constrained,
             masses,
             cell,
