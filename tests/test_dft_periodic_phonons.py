@@ -273,6 +273,50 @@ def test_periodic_phonon_sample_evaluator_runs_exactly_two_displaced_scfs(monkey
     )
 
 
+def test_periodic_phonon_sample_evaluator_warm_starts_plus_from_minus(monkeypatch):
+    import mlx_atomistic.dft.periodic_phonons as module
+
+    system = _system()
+    plan = plan_periodic_phonon_displacements(system)
+    captured_kwargs: list[dict[str, object]] = []
+    minus_density = object()
+    minus_coefficients = ("coeff-owner",)
+
+    def run_scf(displaced, **kwargs):
+        captured_kwargs.append(dict(kwargs))
+        if len(captured_kwargs) == 1:
+            return SimpleNamespace(
+                converged=True,
+                density=minus_density,
+                continuation_coefficients=minus_coefficients,
+                spin_channels=(),
+            )
+        return SimpleNamespace(converged=True)
+
+    def forces(displaced, _result):
+        displacement = np.asarray(displaced.positions) - np.asarray(system.positions)
+        return SimpleNamespace(forces=-displacement)
+
+    monkeypatch.setattr(module, "run_periodic_scf", run_scf)
+    monkeypatch.setattr(module, "periodic_scf_forces", forces)
+    sample = evaluate_periodic_phonon_sample(
+        system,
+        plan,
+        0,
+        cutoff_hartree=4.0,
+        kpoint_mesh=KPointMesh(
+            (KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),)
+        ),
+    )
+
+    assert len(captured_kwargs) == 2
+    assert "initial_density" not in captured_kwargs[0]
+    assert "initial_coefficients" not in captured_kwargs[0]
+    assert captured_kwargs[1]["initial_density"] is minus_density
+    assert captured_kwargs[1]["initial_coefficients"] is minus_coefficients
+    assert sample.minus_calculation_fingerprint != sample.plus_calculation_fingerprint
+
+
 def test_periodic_phonon_samples_round_trip_partial_restart_and_full_result(tmp_path):
     system = _system()
     plan = plan_periodic_phonon_displacements(system)

@@ -92,6 +92,7 @@ class PulayDIISMixer:
             raise ValueError(msg)
         self._densities: list[mx.array] = []
         self._residuals: list[mx.array] = []
+        self._gram: np.ndarray = np.empty((0, 0), dtype=np.float64)
         self._last_coefficients: list[float] = []
 
     def reset(self) -> None:
@@ -99,15 +100,46 @@ class PulayDIISMixer:
 
         self._densities.clear()
         self._residuals.clear()
+        self._gram = np.empty((0, 0), dtype=np.float64)
         self._last_coefficients = []
+
+    @staticmethod
+    def _full_residual_gram(residuals: Sequence[mx.array]) -> np.ndarray:
+        """Build the float64 residual Gram matrix from stored device residuals."""
+
+        count = len(residuals)
+        if count == 0:
+            return np.empty((0, 0), dtype=np.float64)
+        residual_stack = mx.stack(
+            [mx.reshape(values, (-1,)) for values in residuals],
+            axis=0,
+        )
+        gram = mx.stack(
+            [
+                mx.sum(residual_stack[idx : idx + 1] * residual_stack, axis=-1)
+                for idx in range(count)
+            ],
+            axis=0,
+        )
+        mx.eval(gram)
+        gram_np = np.asarray(gram, dtype=np.float64)
+        return 0.5 * (gram_np + gram_np.T)
 
     def _restart_from_linear(
         self,
         candidate: mx.array,
         residual: mx.array,
+        *,
+        residual_norm_sq: float | None = None,
     ) -> mx.array:
         self._densities = [candidate]
         self._residuals = [residual]
+        if residual_norm_sq is None:
+            flat = mx.reshape(residual, (-1,))
+            dot = mx.sum(flat * flat)
+            mx.eval(dot)
+            residual_norm_sq = float(dot)
+        self._gram = np.array([[float(residual_norm_sq)]], dtype=np.float64)
         self._last_coefficients = [1.0]
         return candidate
 
@@ -122,37 +154,85 @@ class PulayDIISMixer:
         linear = ((1.0 - self.beta) * current_values + self.beta * target_values).astype(mx.float32)
         residual = (target_values - current_values).astype(mx.float32)
         candidate = mx.array(linear)
-        # History is runtime-owned device state rather than a lazy alias of a
-        # caller buffer. Only the later, small residual Gram matrix crosses to
-        # NumPy/LAPACK.
         finite = mx.all(mx.isfinite(candidate)) & mx.all(mx.isfinite(residual))
-        mx.eval(candidate, residual, finite)
-        if not bool(finite):
-            msg = "DIIS densities and residuals must be finite"
-            raise ValueError(msg)
-        self._densities.append(candidate)
-        self._residuals.append(residual)
-        if len(self._densities) > self.history_size:
-            self._densities.pop(0)
-            self._residuals.pop(0)
+        new_flat = mx.reshape(residual, (-1,))
+
+        prev_len = len(self._residuals)
+        kept_count = min(prev_len, self.history_size - 1)
+        incremental_ready = self._gram.shape == (prev_len, prev_len)
+        if incremental_ready:
+            prev_residuals = self._residuals[-kept_count:] if kept_count > 0 else []
+            if prev_residuals:
+                residual_stack = mx.stack(
+                    [*(mx.reshape(values, (-1,)) for values in prev_residuals), new_flat],
+                    axis=0,
+                )
+                new_dots = mx.sum(residual_stack * new_flat[None, :], axis=-1)
+            else:
+                new_dots = mx.reshape(mx.sum(new_flat * new_flat), (1,))
+            # History is runtime-owned device state rather than a lazy alias of a
+            # caller buffer. Only the tiny new Gram row crosses to NumPy/LAPACK.
+            mx.eval(candidate, residual, finite, new_dots)
+            if not bool(finite):
+                msg = "DIIS densities and residuals must be finite"
+                raise ValueError(msg)
+            self._densities = (
+                self._densities[-kept_count:] if kept_count > 0 else []
+            )
+            self._residuals = prev_residuals
+            self._densities.append(candidate)
+            self._residuals.append(residual)
+            new_row = np.asarray(new_dots, dtype=np.float64)
+            count = len(self._residuals)
+            gram_np = np.empty((count, count), dtype=np.float64)
+            if kept_count > 0:
+                prev_gram = self._gram[-kept_count:, -kept_count:]
+                gram_np[:kept_count, :kept_count] = prev_gram
+            gram_np[count - 1, :] = new_row
+            gram_np[:, count - 1] = new_row
+            self._gram = gram_np
+        else:
+            mx.eval(candidate, residual, finite)
+            if not bool(finite):
+                msg = "DIIS densities and residuals must be finite"
+                raise ValueError(msg)
+            self._densities.append(candidate)
+            self._residuals.append(residual)
+            if len(self._densities) > self.history_size:
+                self._densities.pop(0)
+                self._residuals.pop(0)
+            self._gram = self._full_residual_gram(self._residuals)
+
         if len(self._densities) < 2:
             self._last_coefficients = [1.0]
             return candidate
 
         count = len(self._residuals)
-        residual_stack = mx.stack(
-            [mx.reshape(values, (-1,)) for values in self._residuals],
-            axis=0,
-        )
-        gram = mx.stack(
-            [
-                mx.sum(residual_stack[idx : idx + 1] * residual_stack, axis=-1)
-                for idx in range(count)
-            ],
-            axis=0,
-        )
-        mx.eval(gram)
-        gram_np = np.asarray(gram, dtype=np.float64)
+        diag = np.diag(self._gram)
+        newest_norm_sq = float(diag[-1])
+        min_prev_norm_sq = float(np.min(diag[:-1]))
+        if newest_norm_sq > 0.0 and newest_norm_sq > 100.0 * min_prev_norm_sq:
+            # Drop stale pre-tightening entries whose artificially tiny residual
+            # would otherwise pin DIIS onto c_0 ~= 1 across the history window.
+            threshold = 0.01 * newest_norm_sq
+            keep = [
+                index
+                for index in range(count - 1)
+                if float(diag[index]) >= threshold
+            ]
+            keep.append(count - 1)
+            self._densities = [self._densities[index] for index in keep]
+            self._residuals = [self._residuals[index] for index in keep]
+            self._gram = np.ascontiguousarray(
+                self._gram[np.ix_(keep, keep)],
+                dtype=np.float64,
+            )
+            count = len(self._residuals)
+            if count < 2:
+                self._last_coefficients = [1.0]
+                return candidate
+
+        gram_np = self._gram
         mean_diag = float(np.mean(np.diag(gram_np)))
         matrix = np.empty((count + 1, count + 1), dtype=np.float64)
         if 0.0 < mean_diag < 1.0:
@@ -173,12 +253,24 @@ class PulayDIISMixer:
         try:
             solution = np.linalg.solve(matrix, rhs)
         except np.linalg.LinAlgError:
-            return self._restart_from_linear(candidate, residual)
+            return self._restart_from_linear(
+                candidate,
+                residual,
+                residual_norm_sq=newest_norm_sq,
+            )
         if not np.all(np.isfinite(solution)):
-            return self._restart_from_linear(candidate, residual)
+            return self._restart_from_linear(
+                candidate,
+                residual,
+                residual_norm_sq=newest_norm_sq,
+            )
         coefficients = solution[:count]
         if np.max(np.abs(coefficients), initial=0.0) > np.finfo(np.float32).max:
-            return self._restart_from_linear(candidate, residual)
+            return self._restart_from_linear(
+                candidate,
+                residual,
+                residual_norm_sq=newest_norm_sq,
+            )
         coefficient_shape = (count,) + (1,) * len(current_values.shape)
         device_coefficients = mx.reshape(
             mx.array(coefficients.astype(np.float32)),
@@ -193,7 +285,11 @@ class PulayDIISMixer:
         valid = mx.all(mx.isfinite(mixed)) & mx.isfinite(minimum) & mx.isfinite(positive_mass)
         mx.eval(mixed, minimum, positive_mass, valid)
         if not bool(valid) or float(minimum) < 0.0 or float(positive_mass) <= 0.0:
-            return self._restart_from_linear(candidate, residual)
+            return self._restart_from_linear(
+                candidate,
+                residual,
+                residual_norm_sq=newest_norm_sq,
+            )
         self._last_coefficients = [float(value) for value in coefficients]
         return mixed
 
@@ -268,4 +364,5 @@ class PulayDIISMixer:
                 raise ValueError(msg)
         self._densities = restored_densities
         self._residuals = restored_residuals
+        self._gram = self._full_residual_gram(restored_residuals)
         self._last_coefficients = list(state.last_coefficients)

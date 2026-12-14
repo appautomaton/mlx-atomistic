@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Sequence, Set
+from collections.abc import Mapping, Sequence, Set
 from dataclasses import dataclass
 from hashlib import sha256
 from math import ceil, pi, sqrt
@@ -11,6 +11,7 @@ from math import ceil, pi, sqrt
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic.core import _bounded_metal_limit_bytes
 from mlx_atomistic.dft._compact import _CompactBatch, _CompactLaneState
 from mlx_atomistic.dft._periodic_pseudopotential import (
     _periodic_positions,
@@ -61,6 +62,95 @@ def _per_ion_pseudopotentials(
 
 _positions = _periodic_positions
 _structure_factor = _periodic_structure_factor
+_LOCAL_FORCE_ION_CHUNK_SIZE = 16
+
+
+def _single_gth_local_coefficients(
+    pseudo: PseudopotentialData,
+    g2: np.ndarray,
+    volume: float,
+) -> np.ndarray:
+    """Return the position-independent GTH local form factor for one species."""
+
+    rloc = float(pseudo.gth_rloc)
+    coefficients = list(pseudo.gth_coefficients) + [0.0] * 4
+    c1, c2, c3, c4 = coefficients[:4]
+    zion = float(pseudo.valence_charge)
+    rq2 = g2 * rloc * rloc
+    gaussian = np.exp(-0.5 * rq2)
+    polynomial = (
+        c1
+        + c2 * (3.0 - rq2)
+        + c3 * (15.0 - 10.0 * rq2 + rq2 * rq2)
+        + c4 * (105.0 - rq2 * (105.0 - rq2 * (21.0 - rq2)))
+    )
+    single = np.empty_like(g2)
+    nonzero = g2 > 1e-14
+    single[nonzero] = (
+        4.0
+        * pi
+        * gaussian[nonzero]
+        * (-zion / g2[nonzero] + sqrt(pi / 2.0) * rloc**3 * polynomial[nonzero])
+        / volume
+    )
+    epsatm = 2.0 * pi * rloc * rloc * zion + (2.0 * pi) ** 1.5 * rloc**3 * (
+        c1 + 3.0 * c2 + 15.0 * c3 + 105.0 * c4
+    )
+    single[~nonzero] = epsatm / volume
+    return single
+
+
+def _gth_local_reciprocal_coefficients_cached(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    species_local_cache: dict[str, np.ndarray] | None = None,
+) -> mx.array:
+    centers = _positions(positions)
+    per_ion = _per_ion_pseudopotentials(pseudopotential, int(centers.shape[0]))
+    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    g2: np.ndarray | None = None
+    grouped: dict[str, tuple[PseudopotentialData, list[np.ndarray]]] = {}
+    for pseudo, center in zip(per_ion, centers, strict=True):
+        fingerprint = _pseudopotential_fingerprint(pseudo)
+        if fingerprint not in grouped:
+            grouped[fingerprint] = (pseudo, [])
+        grouped[fingerprint][1].append(center)
+    values = np.zeros(basis.grid.shape, dtype=np.complex128)
+    for fingerprint, (pseudo, species_centers) in grouped.items():
+        single = (
+            None
+            if species_local_cache is None
+            else species_local_cache.get(fingerprint)
+        )
+        if single is None:
+            if g2 is None:
+                g2 = np.sum(vectors * vectors, axis=-1)
+            single = _single_gth_local_coefficients(pseudo, g2, basis.volume)
+            if species_local_cache is not None:
+                species_local_cache[fingerprint] = single
+        values += single * _structure_factor(
+            vectors,
+            np.asarray(species_centers, dtype=np.float64),
+        )
+    return mx.array(values.astype(np.complex64))
+
+
+def _gth_local_potential_grid_cached(
+    pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+    basis: PlaneWaveBasis,
+    positions: Sequence[Sequence[float]],
+    *,
+    species_local_cache: dict[str, np.ndarray] | None = None,
+) -> mx.array:
+    coefficients = _gth_local_reciprocal_coefficients_cached(
+        pseudopotential,
+        basis,
+        positions,
+        species_local_cache=species_local_cache,
+    )
+    return mx.real(mx.fft.ifftn(coefficients) * basis.grid.size)
 
 
 def gth_local_reciprocal_coefficients(
@@ -82,48 +172,11 @@ def gth_local_reciprocal_coefficients(
         Complex local-potential coefficients with shape ``basis.grid.shape``.
     """
 
-    centers = _positions(positions)
-    per_ion = _per_ion_pseudopotentials(pseudopotential, int(centers.shape[0]))
-    vectors = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
-    g2 = np.sum(vectors * vectors, axis=-1)
-    grouped: dict[str, tuple[PseudopotentialData, list[np.ndarray]]] = {}
-    for pseudo, center in zip(per_ion, centers, strict=True):
-        fingerprint = _pseudopotential_fingerprint(pseudo)
-        if fingerprint not in grouped:
-            grouped[fingerprint] = (pseudo, [])
-        grouped[fingerprint][1].append(center)
-    values = np.zeros(basis.grid.shape, dtype=np.complex128)
-    for pseudo, species_centers in grouped.values():
-        rloc = float(pseudo.gth_rloc)
-        coefficients = list(pseudo.gth_coefficients) + [0.0] * 4
-        c1, c2, c3, c4 = coefficients[:4]
-        zion = float(pseudo.valence_charge)
-        rq2 = g2 * rloc * rloc
-        gaussian = np.exp(-0.5 * rq2)
-        polynomial = (
-            c1
-            + c2 * (3.0 - rq2)
-            + c3 * (15.0 - 10.0 * rq2 + rq2 * rq2)
-            + c4 * (105.0 - rq2 * (105.0 - rq2 * (21.0 - rq2)))
-        )
-        single = np.empty_like(g2)
-        nonzero = g2 > 1e-14
-        single[nonzero] = (
-            4.0
-            * pi
-            * gaussian[nonzero]
-            * (-zion / g2[nonzero] + sqrt(pi / 2.0) * rloc**3 * polynomial[nonzero])
-            / basis.volume
-        )
-        epsatm = 2.0 * pi * rloc * rloc * zion + (2.0 * pi) ** 1.5 * rloc**3 * (
-            c1 + 3.0 * c2 + 15.0 * c3 + 105.0 * c4
-        )
-        single[~nonzero] = epsatm / basis.volume
-        values += single * _structure_factor(
-            vectors,
-            np.asarray(species_centers, dtype=np.float64),
-        )
-    return mx.array(values.astype(np.complex64))
+    return _gth_local_reciprocal_coefficients_cached(
+        pseudopotential,
+        basis,
+        positions,
+    )
 
 
 def gth_local_potential_grid(
@@ -168,7 +221,8 @@ def periodic_gth_local_forces(
     """
 
     centers = _positions(positions)
-    per_ion = _per_ion_pseudopotentials(pseudopotential, int(centers.shape[0]))
+    ion_count = int(centers.shape[0])
+    per_ion = _per_ion_pseudopotentials(pseudopotential, ion_count)
     density_array = mx.real(mx.array(density)).astype(mx.float32)
     if density_array.shape != basis.grid.shape:
         msg = "density shape must match the periodic FFT grid"
@@ -180,26 +234,40 @@ def periodic_gth_local_forces(
         raise ValueError(msg)
 
     density_reciprocal = mx.conjugate(mx.fft.fftn(density_array))
-    vectors = mx.array(
-        np.asarray(basis.reciprocal_vectors, dtype=np.float32),
-    )
+    vectors_np = np.asarray(basis.reciprocal_vectors, dtype=np.float64)
+    vectors_flat_np = vectors_np.reshape(-1, 3)
+    g2 = np.sum(vectors_np * vectors_np, axis=-1)
+    vectors = mx.array(vectors_np.astype(np.float32))
     imaginary = mx.array(1j, dtype=mx.complex64)
-    forces = []
-    for pseudo, center in zip(per_ion, centers, strict=True):
-        coefficients = gth_local_reciprocal_coefficients(
-            pseudo,
-            basis,
-            (center,),
+    density_vec = density_reciprocal[..., None] * imaginary * vectors * basis.grid.dv
+
+    grouped: dict[str, tuple[PseudopotentialData, list[int]]] = {}
+    for ion_index, pseudo in enumerate(per_ion):
+        fingerprint = _pseudopotential_fingerprint(pseudo)
+        if fingerprint not in grouped:
+            grouped[fingerprint] = (pseudo, [])
+        grouped[fingerprint][1].append(ion_index)
+
+    forces_by_ion: list[mx.array | None] = [None] * ion_count
+    for pseudo, ion_indices in grouped.values():
+        single = _single_gth_local_coefficients(pseudo, g2, basis.volume)
+        species_kernel = mx.reshape(
+            density_vec * mx.array(single.astype(np.float32))[..., None],
+            (-1, 3),
         )
-        force = mx.real(
-            mx.sum(
-                density_reciprocal[..., None] * imaginary * vectors * coefficients[..., None],
-                axis=(0, 1, 2),
-            )
-            * basis.grid.dv
-        )
-        forces.append(force)
-    result = mx.stack(forces, axis=0).astype(mx.float32)
+        for start in range(0, len(ion_indices), _LOCAL_FORCE_ION_CHUNK_SIZE):
+            chunk_indices = ion_indices[start : start + _LOCAL_FORCE_ION_CHUNK_SIZE]
+            chunk_centers = centers[chunk_indices]
+            dot_products = chunk_centers @ vectors_flat_np.T
+            phases = mx.array(np.exp(-1j * dot_products).astype(np.complex64))
+            chunk_forces = mx.real(mx.matmul(phases, species_kernel))
+            for local_index, ion_index in enumerate(chunk_indices):
+                forces_by_ion[ion_index] = chunk_forces[local_index]
+
+    result = mx.stack(
+        [force for force in forces_by_ion if force is not None],
+        axis=0,
+    ).astype(mx.float32)
     mx.eval(result)
     return result
 
@@ -294,16 +362,29 @@ class _ProjectorCacheEntry:
     byte_count: int
 
 
+def _default_projector_cache_budget_bytes() -> int:
+    """Return a memory-aware default byte budget for compact nonlocal projectors."""
+
+    return _bounded_metal_limit_bytes(
+        cap_bytes=2 * 1024 * 1024 * 1024,
+        fraction=1.0 / 32.0,
+        floor_bytes=256 * 1024 * 1024,
+    )
+
+
 class _ProjectorCache:
     """Bounded context-owned LRU cache for compact nonlocal projectors."""
 
-    DEFAULT_BUDGET_BYTES = 256 * 1024 * 1024
+    DEFAULT_BUDGET_BYTES = _default_projector_cache_budget_bytes()
 
-    def __init__(self, byte_budget: int = DEFAULT_BUDGET_BYTES):
-        if byte_budget <= 0:
+    def __init__(self, byte_budget: int | None = None):
+        resolved_budget = (
+            self.DEFAULT_BUDGET_BYTES if byte_budget is None else int(byte_budget)
+        )
+        if resolved_budget <= 0:
             msg = "projector cache byte budget must be positive"
             raise ValueError(msg)
-        self.byte_budget = int(byte_budget)
+        self.byte_budget = resolved_budget
         self._entries: OrderedDict[tuple[object, ...], _ProjectorCacheEntry] = OrderedDict()
         self._context_identity: str | None = None
         self._current_bytes = 0
@@ -429,6 +510,19 @@ class _ProjectorCache:
         self._entries.clear()
         self._current_bytes = 0
 
+    def _snapshot_live(self) -> _ProjectorCache:
+        """Return an open cache holding the currently retained projector buffers."""
+
+        if self._closed:
+            msg = "closed projector cache cannot be snapshotted"
+            raise RuntimeError(msg)
+        snapshot = _ProjectorCache(self.byte_budget)
+        snapshot._context_identity = self._context_identity
+        snapshot._entries = OrderedDict(self._entries)
+        snapshot._current_bytes = self._current_bytes
+        snapshot._peak_bytes = self._current_bytes
+        return snapshot
+
     def close(self) -> None:
         """Clear and permanently close this runtime cache context."""
 
@@ -479,6 +573,54 @@ def _flattened_gth_coupling(
     return mx.array(coupling), projector_count
 
 
+def _nonlocal_forces_from_flattened_projectors(
+    beta: mx.array,
+    flattened_coupling: mx.array,
+    vectors: mx.array,
+    coefficients: _CompactLaneState,
+    occupation_array: mx.array,
+    per_ion_counts: tuple[int, ...],
+) -> mx.array:
+    """Compute per-ion nonlocal forces directly from cached flattened projectors."""
+
+    imaginary = mx.array(1j, dtype=mx.complex64)
+    beta_conj = mx.conjugate(beta)
+    coefficient_matrix = mx.transpose(coefficients.values)
+    projector_count = int(beta.shape[0])
+    band_count = int(coefficients.vector_count)
+    overlaps = mx.matmul(beta_conj, coefficient_matrix)
+    mixed = mx.matmul(flattened_coupling, overlaps)
+    deriv_coeff = mx.reshape(
+        (imaginary * vectors[:, :, None]) * coefficient_matrix[:, None, :],
+        (int(vectors.shape[0]), 3 * band_count),
+    )
+    derivative_overlaps = mx.reshape(
+        mx.matmul(beta_conj, deriv_coeff),
+        (projector_count, 3, band_count),
+    )
+    weighted_mixed = mixed * occupation_array[None, :]
+    per_projector_force = -2.0 * mx.real(
+        mx.sum(
+            mx.conjugate(derivative_overlaps) * weighted_mixed[:, None, :],
+            axis=2,
+        )
+    )
+    if len(set(per_ion_counts)) == 1:
+        count = per_ion_counts[0]
+        return mx.sum(
+            mx.reshape(per_projector_force, (len(per_ion_counts), count, 3)),
+            axis=1,
+        ).astype(mx.float32)
+    ion_forces = []
+    offset = 0
+    for count in per_ion_counts:
+        ion_forces.append(
+            mx.sum(per_projector_force[offset : offset + count], axis=0)
+        )
+        offset += count
+    return mx.stack(ion_forces, axis=0).astype(mx.float32)
+
+
 @dataclass(frozen=True)
 class PeriodicGTHNonlocalOperator:
     """Complete compact separable GTH operator at one Bloch k-point."""
@@ -493,6 +635,8 @@ class PeriodicGTHNonlocalOperator:
     _projector_count: int
     _projector_group_count: int
     _harmonic_width: int
+    _per_ion_projector_counts: tuple[int, ...]
+    _species_base_projectors: dict[str, mx.array] | None
 
     def __init__(
         self,
@@ -515,6 +659,13 @@ class PeriodicGTHNonlocalOperator:
             centers,
         )
         flattened_coupling, projector_count = _flattened_gth_coupling(per_ion)
+        per_ion_counts = tuple(
+            sum(
+                channel.projector_count * (2 * channel.angular_momentum + 1)
+                for channel in pseudo.gth_channels
+            )
+            for pseudo in per_ion
+        )
         projector_cache.bind(context_identity)
         object.__setattr__(self, "pseudopotentials", per_ion)
         object.__setattr__(self, "basis", basis)
@@ -545,6 +696,59 @@ class PeriodicGTHNonlocalOperator:
                 }
             ),
         )
+        object.__setattr__(self, "_per_ion_projector_counts", per_ion_counts)
+        object.__setattr__(self, "_species_base_projectors", None)
+
+    @classmethod
+    def _from_fixed_cell_cache(
+        cls,
+        pseudopotential: PseudopotentialData | Sequence[PseudopotentialData],
+        basis: PlaneWaveBasis,
+        positions: Sequence[Sequence[float]],
+        *,
+        cache: _ProjectorCache,
+        species_base_projectors: dict[str, mx.array],
+    ) -> PeriodicGTHNonlocalOperator:
+        operator = cls(pseudopotential, basis, positions, cache=cache)
+        object.__setattr__(
+            operator,
+            "_species_base_projectors",
+            species_base_projectors,
+        )
+        return operator
+
+    def _rebind_cache(
+        self,
+        cache: _ProjectorCache,
+    ) -> PeriodicGTHNonlocalOperator:
+        """Bind this operator to a replacement live projector cache."""
+
+        rebound = object.__new__(type(self))
+        object.__setattr__(rebound, "pseudopotentials", self.pseudopotentials)
+        object.__setattr__(rebound, "basis", self.basis)
+        object.__setattr__(rebound, "positions", self.positions)
+        object.__setattr__(rebound, "_cache", cache)
+        object.__setattr__(rebound, "_context_identity", self._context_identity)
+        object.__setattr__(rebound, "_owns_cache", False)
+        object.__setattr__(rebound, "_flattened_coupling", self._flattened_coupling)
+        object.__setattr__(rebound, "_projector_count", self._projector_count)
+        object.__setattr__(
+            rebound,
+            "_projector_group_count",
+            self._projector_group_count,
+        )
+        object.__setattr__(rebound, "_harmonic_width", self._harmonic_width)
+        object.__setattr__(
+            rebound,
+            "_per_ion_projector_counts",
+            self._per_ion_projector_counts,
+        )
+        object.__setattr__(
+            rebound,
+            "_species_base_projectors",
+            self._species_base_projectors,
+        )
+        return rebound
 
     def _rebind_identical_basis(
         self,
@@ -573,6 +777,16 @@ class PeriodicGTHNonlocalOperator:
             self._projector_group_count,
         )
         object.__setattr__(rebound, "_harmonic_width", self._harmonic_width)
+        object.__setattr__(
+            rebound,
+            "_per_ion_projector_counts",
+            self._per_ion_projector_counts,
+        )
+        object.__setattr__(
+            rebound,
+            "_species_base_projectors",
+            self._species_base_projectors,
+        )
         return rebound
 
     def _projector_group(
@@ -726,37 +940,85 @@ class PeriodicGTHNonlocalOperator:
             )
         return reference, lane_data, metrics, protected_by_cache
 
+    def _species_base_projector_matrix(
+        self,
+        pseudopotential: PseudopotentialData,
+        harmonics: Mapping[int, tuple[mx.array, ...]],
+        q: mx.array,
+    ) -> mx.array:
+        rows = []
+        for channel in pseudopotential.gth_channels:
+            angular_phase = (-1j) ** channel.angular_momentum
+            prefactor = (
+                4.0
+                * pi
+                * pi**0.25
+                * sqrt(
+                    2.0 ** (channel.angular_momentum + 1)
+                    * channel.radius ** (2 * channel.angular_momentum + 3)
+                    / self.basis.volume
+                )
+            )
+            radials = [
+                prefactor * _gth_radial(channel, projector_index, q) * angular_phase
+                for projector_index in range(channel.projector_count)
+            ]
+            radial_stack = mx.stack(radials, axis=0)
+            for harmonic in harmonics[channel.angular_momentum]:
+                rows.append((radial_stack * harmonic[None, :]).astype(mx.complex64))
+        return mx.concatenate(rows, axis=0)
+
     def _generate_flattened_projectors(
         self,
         vectors: mx.array,
     ) -> mx.array:
-        q = mx.sqrt(mx.sum(vectors * vectors, axis=-1))
-        harmonics = {
-            channel.angular_momentum: _real_spherical_harmonics(
-                channel.angular_momentum,
-                vectors,
-                q,
-            )
+        base_cache: dict[str, mx.array] = (
+            {}
+            if self._species_base_projectors is None
+            else self._species_base_projectors
+        )
+        missing_species = [
+            (fingerprint, pseudopotential)
             for pseudopotential in self.pseudopotentials
-            for channel in pseudopotential.gth_channels
-        }
+            for fingerprint in (_pseudopotential_fingerprint(pseudopotential),)
+            if fingerprint not in base_cache
+        ]
+        if missing_species:
+            q = mx.sqrt(mx.sum(vectors * vectors, axis=-1))
+            harmonics = {
+                channel.angular_momentum: _real_spherical_harmonics(
+                    channel.angular_momentum,
+                    vectors,
+                    q,
+                )
+                for _fingerprint, pseudopotential in missing_species
+                for channel in pseudopotential.gth_channels
+            }
+            seen_missing: set[str] = set()
+            newly_cached: list[mx.array] = []
+            for fingerprint, pseudopotential in missing_species:
+                if fingerprint in seen_missing:
+                    continue
+                seen_missing.add(fingerprint)
+                base_matrix = self._species_base_projector_matrix(
+                    pseudopotential,
+                    harmonics,
+                    q,
+                )
+                base_cache[fingerprint] = base_matrix
+                newly_cached.append(base_matrix)
+            if self._species_base_projectors is not None and newly_cached:
+                mx.eval(*newly_cached)
+        centers = mx.array(np.asarray(self.positions, dtype=np.float32))
+        phases = mx.exp(
+            mx.array(-1j, dtype=mx.complex64)
+            * mx.sum(vectors[None, :, :] * centers[:, None, :], axis=-1)
+        )
         rows = []
-        for position, pseudopotential in zip(
-            self.positions,
-            self.pseudopotentials,
-            strict=True,
-        ):
-            for channel in pseudopotential.gth_channels:
-                for harmonic in harmonics[channel.angular_momentum]:
-                    rows.append(
-                        self._projector_group(
-                            position,
-                            channel,
-                            harmonic,
-                            vectors,
-                            q,
-                        )
-                    )
+        for ion_index, pseudopotential in enumerate(self.pseudopotentials):
+            fingerprint = _pseudopotential_fingerprint(pseudopotential)
+            base_beta = base_cache[fingerprint]
+            rows.append((base_beta * phases[ion_index : ion_index + 1, :]).astype(mx.complex64))
         return mx.concatenate(rows, axis=0)
 
     @staticmethod
@@ -989,6 +1251,21 @@ class PeriodicGTHNonlocalOperator:
         expectations = mx.real(mx.sum(mx.conjugate(state.values) * applied.values, axis=1))
         return mx.sum(expectations * mx.array(np.asarray(occupations, dtype=np.float32)))
 
+    def _projectors_compact(self) -> mx.array:
+        """Return cached or freshly built flattened projectors for this lane."""
+
+        self._cache.bind(self._context_identity)
+        key = self._flattened_cache_key()
+        beta = self._cache.get(key)
+        if beta is None:
+            vectors = self.basis._layout._active_shifted_vectors
+            beta = self._generate_flattened_projectors(vectors)
+            self._cache.put(key, beta)
+        if int(beta.shape[0]) != self._projector_count:
+            msg = "flattened nonlocal projector count is inconsistent"
+            raise RuntimeError(msg)
+        return beta
+
     def _forces_compact(
         self,
         coefficients: _CompactLaneState,
@@ -1011,58 +1288,15 @@ class PeriodicGTHNonlocalOperator:
             raise ValueError(msg)
 
         vectors = self.basis._layout._active_shifted_vectors
-        q = mx.sqrt(mx.sum(vectors * vectors, axis=-1))
-        coefficient_matrix = mx.transpose(coefficients.values)
-        occupation_array = mx.array(occupation_values)
-        imaginary = mx.array(1j, dtype=mx.complex64)
-        forces = []
-        for position, pseudo in zip(
-            self.positions,
-            self.pseudopotentials,
-            strict=True,
-        ):
-            harmonics = {
-                channel.angular_momentum: _real_spherical_harmonics(
-                    channel.angular_momentum,
-                    vectors,
-                    q,
-                )
-                for channel in pseudo.gth_channels
-            }
-            rows = [
-                self._projector_group(
-                    position,
-                    channel,
-                    harmonic,
-                    vectors,
-                    q,
-                )
-                for channel in pseudo.gth_channels
-                for harmonic in harmonics[channel.angular_momentum]
-            ]
-            beta = mx.concatenate(rows, axis=0)
-            coupling, projector_count = _flattened_gth_coupling((pseudo,))
-            if int(beta.shape[0]) != projector_count:
-                msg = "per-ion GTH projector count is inconsistent"
-                raise RuntimeError(msg)
-            overlaps = mx.matmul(mx.conjugate(beta), coefficient_matrix)
-            mixed = mx.matmul(coupling, overlaps)
-            derivative_bras = (
-                imaginary * mx.transpose(vectors)[:, None, :] * mx.conjugate(beta)[None, :, :]
-            )
-            derivative_overlaps = mx.matmul(
-                derivative_bras,
-                coefficient_matrix,
-            )
-            derivative_energy = 2.0 * mx.real(
-                mx.sum(
-                    mx.conjugate(derivative_overlaps)
-                    * (mixed * occupation_array[None, :])[None, :, :],
-                    axis=(1, 2),
-                )
-            )
-            forces.append(-derivative_energy)
-        result = mx.stack(forces, axis=0).astype(mx.float32)
+        beta = self._projectors_compact()
+        result = _nonlocal_forces_from_flattened_projectors(
+            beta,
+            self._flattened_coupling,
+            vectors,
+            coefficients,
+            mx.array(occupation_values),
+            self._per_ion_projector_counts,
+        )
         if evaluate:
             mx.eval(result)
         return result
