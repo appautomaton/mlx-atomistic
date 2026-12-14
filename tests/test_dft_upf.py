@@ -814,9 +814,9 @@ def test_periodic_upf_collinear_spin_scf_and_forces():
         config=PeriodicSCFConfig(
             max_iterations=40,
             min_iterations=2,
-            density_tolerance=5.0e-3,
-            energy_tolerance=5.0e-3,
-            orbital_tolerance=5.0e-3,
+            density_tolerance=5.0e-4,
+            energy_tolerance=5.0e-4,
+            orbital_tolerance=5.0e-4,
             mixing_beta=0.35,
             mixer="diis",
             spin=PeriodicCollinearSpinConfig(
@@ -825,7 +825,7 @@ def test_periodic_upf_collinear_spin_scf_and_forces():
             ),
             davidson=PeriodicDavidsonConfig(
                 max_iterations=25,
-                tolerance=2.0e-3,
+                tolerance=1.0e-4,
                 max_subspace_size=20,
             ),
         ),

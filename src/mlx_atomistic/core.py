@@ -302,8 +302,6 @@ class Cell:
         """Cell-vector lengths ``(3,)``: the Euclidean norm of each row of
         `matrix`."""
 
-        if self._from_1d and self._lengths is not None:
-            return self._lengths
         return mx.sqrt(mx.sum(self.matrix * self.matrix, axis=1))
 
     @property
@@ -316,8 +314,6 @@ class Cell:
     def volume(self) -> mx.array:
         """Cell volume, computed as the determinant of `matrix`."""
 
-        if self._from_1d and self._lengths is not None:
-            return self._lengths[0] * self._lengths[1] * self._lengths[2]
         matrix = self.matrix
         determinant = (
             matrix[0, 0] * (matrix[1, 1] * matrix[2, 2] - matrix[1, 2] * matrix[2, 1])
