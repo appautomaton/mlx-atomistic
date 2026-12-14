@@ -102,7 +102,7 @@ def virial_tensor(positions: mx.array, forces: mx.array) -> mx.array:
     if positions.shape != forces.shape or positions.ndim != 2 or positions.shape[1] != 3:
         msg = "positions and forces must both have shape (n_particles, 3)"
         raise ValueError(msg)
-    return mx.transpose(positions) @ forces
+    return mx.sum(positions[:, :, None] * forces[:, None, :], axis=0)
 
 
 def kinetic_pressure_tensor(
@@ -152,9 +152,15 @@ def kinetic_pressure_tensor(
         )
         molecule_velocities = molecule_momenta / molecule_masses[:, None]
         weighted_velocities = molecule_masses[:, None] * molecule_velocities
-        return kinetic_energy_scale * mx.transpose(molecule_velocities) @ weighted_velocities
+        return kinetic_energy_scale * mx.sum(
+            molecule_velocities[:, :, None] * weighted_velocities[:, None, :],
+            axis=0,
+        )
     weighted_velocities = masses[:, None] * velocities
-    return kinetic_energy_scale * mx.transpose(velocities) @ weighted_velocities
+    return kinetic_energy_scale * mx.sum(
+        velocities[:, :, None] * weighted_velocities[:, None, :],
+        axis=0,
+    )
 
 
 def _pressure_diagnostics_from_virial(

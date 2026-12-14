@@ -144,7 +144,13 @@ class PulayDIISMixer:
             [mx.reshape(values, (-1,)) for values in self._residuals],
             axis=0,
         )
-        gram = residual_stack @ mx.transpose(residual_stack)
+        gram = mx.stack(
+            [
+                mx.sum(residual_stack[idx : idx + 1] * residual_stack, axis=-1)
+                for idx in range(count)
+            ],
+            axis=0,
+        )
         mx.eval(gram)
         gram_np = np.asarray(gram, dtype=np.float64)
         mean_diag = float(np.mean(np.diag(gram_np)))

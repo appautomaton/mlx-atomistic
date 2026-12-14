@@ -16,7 +16,7 @@ from typing import Any, Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.core import Atoms, Cell, as_mx_array
+from mlx_atomistic.core import Atoms, Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.dft import (
     ExchangeCorrelationFunctional,
     GammaCenteredGrid,
@@ -780,8 +780,8 @@ class MLXCalculator(_ASECalculatorBase):
 
         def strained_energy(strain: mx.array) -> mx.array:
             deformation = mx.eye(3, dtype=positions_md.dtype) + strain
-            strained_positions = positions_md @ deformation
-            strained_cell = Cell(cell_md.matrix @ deformation)
+            strained_positions = _matmul_3x3(positions_md, deformation)
+            strained_cell = Cell(_matmul_3x3(cell_md.matrix, deformation))
             energy_val, _ = _energy_forces_from_terms(
                 strained_positions,
                 terms,

@@ -2,14 +2,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-import ase
-import ase.calculators.fd
-import ase.filters
-import ase.optimize
 import mlx.core as mx
 import numpy as np
 import pytest
-from ase.calculators.calculator import PropertyNotImplementedError
 
 import mlx_atomistic.ase as ase_bridge
 from mlx_atomistic.ase import (
@@ -74,6 +69,7 @@ def test_missing_ase_raises_clear_import_error(monkeypatch):
     ],
 )
 def test_atoms_and_cell_round_trip_with_ase(cell_matrix):
+    pytest.importorskip("ase")
     cell = Cell(cell_matrix)
     velocities_ang_ps = np.array([[0.8, -0.3, 0.2], [-0.4, 0.5, -0.1]], dtype=np.float32)
     charges = np.array([0.25, -0.25], dtype=np.float32)
@@ -125,6 +121,7 @@ def test_atoms_and_cell_round_trip_with_ase(cell_matrix):
 
 
 def test_cell_from_ase_handles_non_periodic_and_rejects_partial_pbc():
+    ase = pytest.importorskip("ase")
     molecule = ase.Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], pbc=False)
     assert cell_from_ase(molecule) is None
     assert atoms_from_ase(molecule).velocities is None
@@ -141,6 +138,7 @@ def test_cell_from_ase_handles_non_periodic_and_rejects_partial_pbc():
 
 
 def test_trajectory_record_to_ase_converts_record_and_nve_result():
+    pytest.importorskip("ase")
     positions = np.array(
         [
             [[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]],
@@ -216,6 +214,12 @@ def test_trajectory_record_to_ase_converts_record_and_nve_result():
     ],
 )
 def test_force_terms_calculator_forces_stress_and_bfgs_relaxation(cell_matrix):
+    ase = pytest.importorskip("ase")
+    from ase.calculators.calculator import PropertyNotImplementedError
+    from ase.calculators.fd import FiniteDifferenceCalculator
+    from ase.filters import FrechetCellFilter
+    from ase.optimize import BFGS
+
     lj = LennardJonesPotential(epsilon=12.0, sigma=1.8, cutoff=4.2, shift=True, backend="mlx_dense")
     calc = MLXCalculator.from_force_terms(lj, stress_method="autograd")
     atoms = ase.Atoms(
@@ -236,7 +240,7 @@ def test_force_terms_calculator_forces_stress_and_bfgs_relaxation(cell_matrix):
     stress = atoms.get_stress()
 
     assert np.isfinite(energy)
-    fd_calc = ase.calculators.fd.FiniteDifferenceCalculator(calc, eps_disp=1e-3, eps_strain=1e-3)
+    fd_calc = FiniteDifferenceCalculator(calc, eps_disp=1e-3, eps_strain=1e-3)
     fd_atoms = atoms.copy()
     fd_atoms.calc = fd_calc
     num_forces = fd_atoms.get_forces()
@@ -250,7 +254,7 @@ def test_force_terms_calculator_forces_stress_and_bfgs_relaxation(cell_matrix):
     relax_atoms = atoms.copy()
     relax_atoms.calc = MLXCalculator.from_force_terms(lj)
     initial_energy = relax_atoms.get_potential_energy()
-    opt = ase.optimize.BFGS(relax_atoms, logfile=None)
+    opt = BFGS(relax_atoms, logfile=None)
     opt.run(fmax=0.05, steps=40)
     final_energy = relax_atoms.get_potential_energy()
     assert final_energy < initial_energy
@@ -260,8 +264,8 @@ def test_force_terms_calculator_forces_stress_and_bfgs_relaxation(cell_matrix):
     cell_relax_atoms = relax_atoms.copy()
     cell_relax_atoms.calc = MLXCalculator.from_force_terms(lj, stress_method="autograd")
     cell_start_energy = cell_relax_atoms.get_potential_energy()
-    cell_filter = ase.filters.FrechetCellFilter(cell_relax_atoms)
-    cell_opt = ase.optimize.BFGS(cell_filter, logfile=None)
+    cell_filter = FrechetCellFilter(cell_relax_atoms)
+    cell_opt = BFGS(cell_filter, logfile=None)
     cell_opt.run(fmax=0.05, steps=8)
     assert cell_relax_atoms.get_potential_energy() <= cell_start_energy + 1e-6
 
@@ -274,6 +278,9 @@ def test_force_terms_calculator_forces_stress_and_bfgs_relaxation(cell_matrix):
 
 
 def test_periodic_dft_calculator_forces_stress_warm_start_and_phonopy():
+    ase = pytest.importorskip("ase")
+    from ase.calculators.calculator import PropertyNotImplementedError
+
     he_pseudo = _he_gth_pseudo()
     cell_ang = np.diag([6.0, 6.0, 6.0]) * BOHR_TO_ANGSTROM
     base_positions_ang = (

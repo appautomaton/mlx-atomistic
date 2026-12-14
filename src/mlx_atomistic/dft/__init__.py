@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from mlx_atomistic.dft.grids import (
         RealSpaceGrid,
         ReciprocalGrid,
+        recommend_fft_grid,
     )
     from mlx_atomistic.dft.kpoints import (
         BandPath,
@@ -610,6 +611,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "reciprocal_symmetry_operations_for_cell",
     ),
     "reciprocal_to_real": ("mlx_atomistic.dft.fft", "reciprocal_to_real"),
+    "recommend_fft_grid": ("mlx_atomistic.dft.grids", "recommend_fft_grid"),
     "reduce_kpoint_mesh_by_symmetry": (
         "mlx_atomistic.dft.kpoints",
         "reduce_kpoint_mesh_by_symmetry",
@@ -838,6 +840,7 @@ __all__ = [
     "real_to_reciprocal",
     "reciprocal_symmetry_operations_for_cell",
     "reciprocal_to_real",
+    "recommend_fft_grid",
     "reduce_kpoint_mesh_by_symmetry",
     "run_band_structure",
     "run_periodic_band_structure",

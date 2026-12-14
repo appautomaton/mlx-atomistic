@@ -159,6 +159,21 @@ def _inv_3x3(matrix: mx.array) -> mx.array:
     return adjugate / determinant
 
 
+def _matmul_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
+    """Multiply ``(..., 3)`` row vectors by a ``(3, 3)`` matrix in full float32.
+
+    Elementwise contraction preserves 24-bit IEEE-754 float32 mantissa precision
+    on Apple Silicon GPUs where ``mx.matmul`` routes real float32 GEMMs through
+    10-bit TF32 tensor cores.
+    """
+
+    return (
+        vectors[..., 0:1] * matrix[0, :]
+        + vectors[..., 1:2] * matrix[1, :]
+        + vectors[..., 2:3] * matrix[2, :]
+    )
+
+
 @dataclass(frozen=True, init=False)
 class Cell:
     """Periodic simulation cell in MD reduced units.
@@ -218,7 +233,7 @@ class Cell:
                 if is_orthorhombic
                 else as_mx_array(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=matrix.dtype)
             )
-            image_shifts = None if image_offsets is None else image_offsets @ matrix
+            image_shifts = None if image_offsets is None else _matmul_3x3(image_offsets, matrix)
         else:
             msg = "cell must have shape (3,) or (3, 3)"
             raise ValueError(msg)
@@ -310,7 +325,12 @@ class Cell:
         """
 
         positions = as_mx_array(positions)
-        return positions @ self._inv_matrix
+        if self.is_orthorhombic:
+            lengths = mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
+            frac_diag = positions / lengths
+            return frac_diag - _matmul_3x3(frac_diag, off_diag) / lengths
+        return _matmul_3x3(positions, self._inv_matrix)
 
     def cartesian_coordinates(self, fractional: mx.array) -> mx.array:
         """Map fractional cell coordinates back to Cartesian coordinates.
@@ -323,7 +343,11 @@ class Cell:
         """
 
         fractional = as_mx_array(fractional)
-        return fractional @ self.matrix
+        if self.is_orthorhombic:
+            lengths = mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
+            return fractional * lengths + _matmul_3x3(fractional, off_diag)
+        return _matmul_3x3(fractional, self.matrix)
 
     def wrap(self, positions: mx.array) -> mx.array:
         """Wrap positions back into the primary periodic cell.
@@ -351,11 +375,12 @@ class Cell:
             return positions
         if self.is_orthorhombic:
             lengths = mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
             image = mx.stop_gradient(mx.floor(positions / lengths))
-            return positions - image @ self.matrix
+            return positions - lengths * image - _matmul_3x3(image, off_diag)
         fractional = self.fractional_coordinates(positions)
         image = mx.stop_gradient(mx.floor(fractional))
-        return positions - image @ self.matrix
+        return positions - _matmul_3x3(image, self.matrix)
 
     def minimum_image(self, displacement: mx.array) -> mx.array:
         """Apply the minimum-image convention to displacement vectors.
@@ -378,12 +403,13 @@ class Cell:
             return displacement
         if self.is_orthorhombic:
             lengths = mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
             image = mx.stop_gradient(mx.round(displacement / lengths))
-            return displacement - image @ self.matrix
+            return displacement - lengths * image - _matmul_3x3(image, off_diag)
         fractional = self.fractional_coordinates(displacement)
         base_offset = mx.stop_gradient(mx.round(fractional))
-        detached_base = mx.stop_gradient(displacement) - base_offset @ mx.stop_gradient(
-            self.matrix
+        detached_base = mx.stop_gradient(displacement) - _matmul_3x3(
+            base_offset, mx.stop_gradient(self.matrix)
         )
         offsets = self._image_offsets
         shifts = mx.stop_gradient(self._image_shifts)
@@ -391,7 +417,7 @@ class Cell:
         dist_sq = mx.sum(candidates * candidates, axis=-1)
         best_index = mx.argmin(dist_sq, axis=-1)
         chosen_offset = mx.stop_gradient(offsets[best_index])
-        return displacement + (chosen_offset - base_offset) @ self.matrix
+        return displacement + _matmul_3x3(chosen_offset - base_offset, self.matrix)
 
 
 @dataclass(frozen=True)

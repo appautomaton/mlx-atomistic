@@ -289,7 +289,13 @@ class ReciprocalGrid:
                 axis=-1,
             )
         else:
-            vectors = integer_g.astype(mx.float32) @ mx.array(basis_matrix)
+            ig = integer_g.astype(mx.float32)
+            bm = mx.array(basis_matrix)
+            vectors = (
+                ig[..., 0:1] * bm[0, :]
+                + ig[..., 1:2] * bm[1, :]
+                + ig[..., 2:3] * bm[2, :]
+            )
         g2 = mx.sum(vectors * vectors, axis=-1)
         return cls(
             real_grid=grid,
