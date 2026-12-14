@@ -1237,7 +1237,10 @@ H   O
 
 
 def test_import_amber_nonperiodic_velocity_only_restart_is_not_box(tmp_path: Path):
-    from mlx_atomistic.prep.topology_import import import_amber_prmtop
+    from mlx_atomistic.prep.topology_import import (
+        AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        import_amber_prmtop,
+    )
 
     prmtop = tmp_path / "tiny.prmtop"
     coords = tmp_path / "tiny.inpcrd"
@@ -1299,7 +1302,9 @@ LIG
 
     np.testing.assert_allclose(
         prepared.velocities,
-        [[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+        np.asarray([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=np.float64)
+        * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        rtol=1e-6,
     )
     assert prepared.cell_lengths.size == 0
     assert prepared.cell_matrix.size == 0
@@ -2906,3 +2911,76 @@ def test_gpcrmd_729_ligand_residue_is_masked_as_ligand():
     mask = _ligand_mask_from_residues(np.asarray(["SER", "P32", "TIP3"], dtype=str))
 
     assert mask.tolist() == [False, True, False]
+
+
+def test_amber_restart_converts_akma_velocities_for_ascii_and_netcdf(tmp_path: Path):
+    from scipy.io import netcdf_file
+
+    from mlx_atomistic.prep.topology_import import (
+        AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        _read_amber_restart,
+    )
+
+    raw_positions = np.asarray([[0.0, 0.0, 0.0], [0.96, 0.0, 0.0]], dtype=np.float64)
+    raw_velocities = np.asarray([[0.05, -0.10, 0.15], [-0.20, 0.25, -0.30]], dtype=np.float64)
+
+    ascii_path = tmp_path / "restart.rst7"
+    ascii_path.write_text(
+        "akma velocity test\n"
+        "    2\n"
+        "  0.0000000  0.0000000  0.0000000  0.9600000  0.0000000  0.0000000\n"
+        "  0.0500000 -0.1000000  0.1500000 -0.2000000  0.2500000 -0.3000000\n"
+        " 12.0000000 13.0000000 14.0000000 90.0000000 90.0000000 90.0000000\n"
+    )
+    _, ascii_velocities, _, _ = _read_amber_restart(ascii_path, expect_periodic_box=True)
+    np.testing.assert_allclose(
+        ascii_velocities,
+        raw_velocities * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        rtol=1e-6,
+    )
+
+    nc_default_path = tmp_path / "restart-default.ncrst"
+    with netcdf_file(nc_default_path, "w") as restart:
+        restart.createDimension("atom", 2)
+        restart.createDimension("spatial", 3)
+        restart.createDimension("cell_spatial", 3)
+        restart.createDimension("cell_angular", 3)
+        coords_var = restart.createVariable("coordinates", "d", ("atom", "spatial"))
+        coords_var[:] = raw_positions
+        vel_var = restart.createVariable("velocities", "d", ("atom", "spatial"))
+        vel_var[:] = raw_velocities
+        lengths_var = restart.createVariable("cell_lengths", "d", ("cell_spatial",))
+        lengths_var[:] = [12.0, 13.0, 14.0]
+        angles_var = restart.createVariable("cell_angles", "d", ("cell_angular",))
+        angles_var[:] = [90.0, 90.0, 90.0]
+
+    _, nc_default_velocities, _, _ = _read_amber_restart(
+        nc_default_path,
+        expect_periodic_box=True,
+    )
+    np.testing.assert_allclose(
+        nc_default_velocities,
+        raw_velocities * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
+        rtol=1e-6,
+    )
+
+    nc_scaled_path = tmp_path / "restart-scaled.ncrst"
+    custom_scale = 10.0
+    with netcdf_file(nc_scaled_path, "w") as restart:
+        restart.createDimension("atom", 2)
+        restart.createDimension("spatial", 3)
+        coords_var = restart.createVariable("coordinates", "d", ("atom", "spatial"))
+        coords_var[:] = raw_positions
+        vel_var = restart.createVariable("velocities", "d", ("atom", "spatial"))
+        vel_var[:] = raw_velocities
+        vel_var.scale_factor = custom_scale
+
+    _, nc_scaled_velocities, _, _ = _read_amber_restart(
+        nc_scaled_path,
+        expect_periodic_box=False,
+    )
+    np.testing.assert_allclose(
+        nc_scaled_velocities,
+        raw_velocities * custom_scale,
+        rtol=1e-6,
+    )

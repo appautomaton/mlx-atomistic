@@ -26,6 +26,7 @@ from mlx_atomistic.prep.schema import (
 from mlx_atomistic.virtual_sites import tip4p_ew_m_site_weights
 
 AMBER_CHARGE_SCALE = 18.2223
+AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS = 20.45482706
 KCAL_TO_KJ = 4.184
 RMIN_TO_SIGMA = 2 ** (-1.0 / 6.0)
 STANDARD_AMBER_14_ELECTROSTATIC_SCALE = 1.0 / 1.2
@@ -2333,10 +2334,16 @@ def _read_amber_restart(
     if expect_periodic_box and len(remainder) in {3, 6, coordinate_count + 3, coordinate_count + 6}:
         box_value_count = 6 if len(remainder) in {6, coordinate_count + 6} else 3
     if len(remainder) - box_value_count == coordinate_count:
-        velocities = np.asarray(
-            remainder[: coordinate_count],
-            dtype=np.float32,
+        raw_velocities = np.asarray(
+            remainder[:coordinate_count],
+            dtype=np.float64,
         ).reshape((atom_count, 3))
+        if not np.all(np.isfinite(raw_velocities)):
+            msg = "unsupported_terms:amber_malformed_topology"
+            raise TopologyImportError(msg)
+        velocities = (raw_velocities * AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS).astype(
+            np.float32
+        )
         if not np.all(np.isfinite(velocities)):
             msg = "unsupported_terms:amber_malformed_topology"
             raise TopologyImportError(msg)
@@ -2370,11 +2377,25 @@ def _read_amber_netcdf_restart(
                 msg = "unsupported_terms:amber_netcdf_restart_missing_coordinates"
                 raise TopologyImportError(msg)
             positions = np.asarray(restart.variables["coordinates"].data, dtype=np.float32)
-            velocities = (
-                np.asarray(restart.variables["velocities"].data, dtype=np.float32)
-                if "velocities" in restart.variables
-                else np.asarray([], dtype=np.float32)
-            )
+            if "velocities" in restart.variables:
+                velocity_var = restart.variables["velocities"]
+                raw_scale = getattr(velocity_var, "scale_factor", None)
+                if raw_scale is None:
+                    velocity_scale = AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS
+                else:
+                    scale_values = np.asarray(raw_scale, dtype=np.float64).reshape(-1)
+                    if (
+                        scale_values.size != 1
+                        or not np.isfinite(scale_values[0])
+                        or scale_values[0] <= 0.0
+                    ):
+                        msg = "unsupported_terms:amber_malformed_netcdf_restart"
+                        raise TopologyImportError(msg)
+                    velocity_scale = float(scale_values[0])
+                raw_velocities = np.asarray(velocity_var.data, dtype=np.float64)
+                velocities = (raw_velocities * velocity_scale).astype(np.float32)
+            else:
+                velocities = np.asarray([], dtype=np.float32)
             cell_lengths = (
                 np.asarray(restart.variables["cell_lengths"].data, dtype=np.float32)
                 if "cell_lengths" in restart.variables
