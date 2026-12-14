@@ -531,6 +531,23 @@ class PeriodicUPFNonlocalOperator:
         )
 
     @staticmethod
+    def _apply_compact_batch_padded(
+        operators: Sequence[PeriodicUPFNonlocalOperator],
+        coefficients: Sequence[_CompactLaneState],
+        *,
+        batch: _CompactBatch,
+        evaluate: bool = True,
+    ) -> tuple[mx.array, tuple[dict[str, int], ...]]:
+        """Apply UPF projectors and keep the bucket-padded batch shape."""
+
+        return PeriodicGTHNonlocalOperator._apply_compact_batch_padded(
+            operators,
+            coefficients,
+            batch=batch,
+            evaluate=evaluate,
+        )
+
+    @staticmethod
     def _apply_compact_batch(
         operators: Sequence[PeriodicUPFNonlocalOperator],
         coefficients: Sequence[_CompactLaneState],
@@ -788,3 +805,6 @@ class PeriodicUPFNonlocalOperator:
             "angular_projector_count_total": sum(angular_by_ion),
             "kpoint_cartesian_bohr_inverse": list(self.basis.kpoint_cartesian),
         }
+
+
+PeriodicUPFNonlocalOperator._apply_compact_batch._supports_padded_fast_path = True

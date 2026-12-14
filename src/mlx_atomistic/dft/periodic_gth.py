@@ -834,14 +834,14 @@ class PeriodicGTHNonlocalOperator:
             lane_metrics["projector_cache_bytes"] = operator._cache.current_bytes
 
     @staticmethod
-    def _apply_compact_batch(
+    def _apply_compact_batch_padded(
         operators: Sequence[PeriodicGTHNonlocalOperator],
         coefficients: Sequence[_CompactLaneState],
         *,
         batch: _CompactBatch,
         evaluate: bool = True,
-    ) -> tuple[tuple[_CompactLaneState, ...], tuple[dict[str, int], ...]]:
-        """Apply separable projectors with one padded k-lane matrix path."""
+    ) -> tuple[mx.array, tuple[dict[str, int], ...]]:
+        """Apply separable projectors and keep the bucket-padded batch shape."""
 
         (
             reference,
@@ -879,12 +879,31 @@ class PeriodicGTHNonlocalOperator:
         )
         mixed = mx.matmul(reference._flattened_coupling[None, :, :], overlaps)
         output = mx.matmul(mx.transpose(mixed, (0, 2, 1)), beta_batch)
+        if evaluate:
+            mx.eval(output)
+        PeriodicGTHNonlocalOperator._finalize_batch_metrics(lane_data, metrics)
+        return output, tuple(metrics)
 
+    @staticmethod
+    def _apply_compact_batch(
+        operators: Sequence[PeriodicGTHNonlocalOperator],
+        coefficients: Sequence[_CompactLaneState],
+        *,
+        batch: _CompactBatch,
+        evaluate: bool = True,
+    ) -> tuple[tuple[_CompactLaneState, ...], tuple[dict[str, int], ...]]:
+        """Apply separable projectors with one padded k-lane matrix path."""
+
+        output, metrics = PeriodicGTHNonlocalOperator._apply_compact_batch_padded(
+            operators,
+            coefficients,
+            batch=batch,
+            evaluate=False,
+        )
         actions = batch.unpad(output, kind="hamiltonian_action")
         if evaluate:
             mx.eval(*(action.values for action in actions))
-        PeriodicGTHNonlocalOperator._finalize_batch_metrics(lane_data, metrics)
-        return actions, tuple(metrics)
+        return actions, metrics
 
     def apply(self, coefficients: mx.array) -> mx.array:
         """Apply the nonlocal operator to one orbital or an orbital stack.
@@ -1075,3 +1094,6 @@ class PeriodicGTHNonlocalOperator:
             "angular_projector_count_total": sum(angular_by_ion),
             "kpoint_cartesian_bohr_inverse": list(self.basis.kpoint_cartesian),
         }
+
+
+PeriodicGTHNonlocalOperator._apply_compact_batch._supports_padded_fast_path = True

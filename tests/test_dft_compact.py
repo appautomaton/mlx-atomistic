@@ -802,3 +802,97 @@ def test_selected_56_grid_memory_coefficient_reduction_exceeds_tenfold():
     assert basis.active_count == 6461
     assert compact_bytes == 827_008
     assert dense_bytes / compact_bytes >= 10.0
+
+
+def test_compact_apply_local_skips_cancelling_real_space_scales(monkeypatch):
+    grid = RealSpaceGrid((6, 6, 6), (5.5, 6.0, 6.5))
+    basis = PlaneWaveBasis(grid, 2.5)
+    rng = np.random.default_rng(7)
+    raw = (
+        rng.normal(size=(2, basis.active_count))
+        + 1j * rng.normal(size=(2, basis.active_count))
+    ).astype(np.complex64)
+    state = basis._state_from_compact(mx.array(raw))
+    batch = _CompactBatch.from_states((state,))
+    potential = mx.array(rng.normal(size=grid.shape).astype(np.float32))
+    reference = batch.from_real(batch.to_real() * potential[None, None, ...])
+
+    monkeypatch.setattr(
+        _CompactBatch,
+        "to_real",
+        lambda *_args, **_kwargs: pytest.fail("apply_local should skip to_real scale"),
+    )
+    monkeypatch.setattr(
+        _CompactBatch,
+        "from_real",
+        lambda *_args, **_kwargs: pytest.fail("apply_local should skip from_real scale"),
+    )
+    direct = batch.apply_local(potential)
+    mx.eval(reference, direct)
+
+    np.testing.assert_allclose(np.asarray(direct), np.asarray(reference), atol=1.0e-5)
+
+
+def test_compact_hpsi_skips_nonlocal_unpad_repad_and_to_real_without_density_capture(
+    monkeypatch,
+):
+    grid = RealSpaceGrid((6, 6, 6), (6.0, 6.0, 6.0))
+    bases = (
+        PlaneWaveBasis.from_reduced_kpoint(grid, 2.5, (0.0, 0.0, 0.0), lane_label="k0"),
+        PlaneWaveBasis.from_reduced_kpoint(grid, 2.5, (0.25, 0.0, 0.0), lane_label="k1"),
+    )
+    positions = ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0))
+    pseudo = _hydrogen_gth()
+    potential = mx.full(grid.shape, -0.3, dtype=mx.float32)
+    cache = _GTHProjectorCache()
+    operators = tuple(
+        PeriodicKohnShamOperator(
+            basis,
+            potential,
+            PeriodicGTHNonlocalOperator(pseudo, basis, positions, cache=cache),
+        )
+        for basis in bases
+    )
+    rng = np.random.default_rng(19)
+    states = tuple(
+        basis._state_from_compact(
+            mx.array(
+                (
+                    rng.normal(size=(2, basis.active_count))
+                    + 1j * rng.normal(size=(2, basis.active_count))
+                ).astype(np.complex64)
+            )
+        )
+        for basis in bases
+    )
+    reference = tuple(
+        operator._apply_compact(state)
+        for operator, state in zip(operators, states, strict=True)
+    )
+
+    unpad_calls = 0
+    original_unpad = _CompactBatch.unpad
+
+    def counting_unpad(self, values, *, kind=None):
+        nonlocal unpad_calls
+        unpad_calls += 1
+        return original_unpad(self, values, kind=kind)
+
+    monkeypatch.setattr(_CompactBatch, "unpad", counting_unpad)
+    monkeypatch.setattr(
+        _CompactBatch,
+        "to_real",
+        lambda *_args, **_kwargs: pytest.fail(
+            "Hpsi without orbital-density capture should not invoke to_real"
+        ),
+    )
+
+    outcome = PeriodicKohnShamOperator._apply_compact_batch(operators, states)
+    assert not outcome.failures
+    assert unpad_calls == 1
+    for lane_index, expected in enumerate(reference):
+        np.testing.assert_allclose(
+            np.asarray(outcome.action_for(lane_index).values),
+            np.asarray(expected.values),
+            atol=1.0e-5,
+        )

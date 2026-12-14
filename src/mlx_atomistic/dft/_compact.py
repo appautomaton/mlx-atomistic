@@ -871,12 +871,26 @@ class _CompactBatch:
         else:
             msg = "local potential must be shared grid-shaped or lane-batched"
             raise ValueError(msg)
-        real = (
-            self.to_real(scattered=scattered)
-            if real_orbitals is None
-            else mx.array(real_orbitals).astype(mx.complex64)
-        )
         expected = (self.lane_capacity, self.vector_count, *self.grid_shape)
+        if real_orbitals is None:
+            full_grid = self.scatter() if scattered is None else mx.array(scattered)
+            if full_grid.shape != expected:
+                msg = "scattered coefficient workspace has the wrong shape"
+                raise ValueError(msg)
+            # The inverse and forward FFT normalizations cancel when real-space
+            # orbitals are not retained, avoiding two full-grid complex64 scales.
+            unscaled_real = mx.fft.ifftn(
+                full_grid,
+                s=self.grid_shape,
+                axes=(-3, -2, -1),
+            )
+            reciprocal = mx.fft.fftn(
+                (unscaled_real * batched_field).astype(mx.complex64),
+                s=self.grid_shape,
+                axes=(-3, -2, -1),
+            )
+            return self.gather(reciprocal)
+        real = mx.array(real_orbitals).astype(mx.complex64)
         if real.shape != expected:
             msg = "real-space orbital batch has the wrong shape"
             raise ValueError(msg)
