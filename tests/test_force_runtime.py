@@ -275,3 +275,112 @@ def test_bonded_potentials_preserve_mlx_autograd_for_parameters():
         0.5 * 1.3 * 1.3,
         atol=1.0e-5,
     )
+
+
+def test_bound_pipeline_forwards_base_forces_epilogue_to_split_term():
+    from mlx_atomistic.force_runtime import _ExclusiveRouteProfiler
+    from mlx_atomistic.forcefields import HarmonicBondPotential
+
+    class _EpilogueSplitTerm:
+        name = "epilogue_split"
+        _supports_base_forces_epilogue = True
+
+        def __init__(self) -> None:
+            self.base_forces_calls: list[bool] = []
+
+        def _prepare_force_binding(self, cell, pairs):
+            del cell, pairs
+            return ("binding",)
+
+        def _neighbor_independent_forces_from_binding(
+            self,
+            positions,
+            binding,
+            *,
+            include_sparse_corrections=True,
+            base_forces=None,
+        ):
+            del binding, include_sparse_corrections
+            self.base_forces_calls.append(base_forces is not None)
+            indep = mx.ones_like(positions) * 2.0
+            return indep if base_forces is None else base_forces + indep
+
+        def _neighbor_dependent_forces_from_binding(self, positions, binding):
+            del binding
+            return mx.ones_like(positions) * 3.0
+
+        def _forces_from_binding(self, positions, binding):
+            del binding
+            return mx.ones_like(positions) * 5.0
+
+    positions = mx.array([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0]], dtype=mx.float32)
+    bond = HarmonicBondPotential([(0, 1)], k=10.0, length=1.0)
+    term = _EpilogueSplitTerm()
+    pipeline = _PreparedForcePipeline.prepare((bond, term), cell=None)
+    bound = pipeline.bind(None)
+    indep, dep = bound.split_forces(positions)
+    full = bound.forces(positions)
+
+    assert term.base_forces_calls == [True]
+    np.testing.assert_allclose(
+        np.asarray(indep + dep),
+        np.asarray(full),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+    profiled_pipeline = _PreparedForcePipeline.prepare(
+        (bond, term),
+        cell=None,
+        route_profiler=_ExclusiveRouteProfiler(),
+    )
+    profiled_bound = profiled_pipeline.bind(None)
+    profiled_indep = profiled_bound.neighbor_independent_forces(positions)
+    assert term.base_forces_calls == [True, False]
+    np.testing.assert_allclose(
+        np.asarray(profiled_indep),
+        np.asarray(indep),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+
+
+def test_fused_bonded_binding_caches_flattened_buffers_and_counts():
+    from mlx_atomistic.charmm_terms import CHARMMCMAPPotential
+    from mlx_atomistic.forcefields import (
+        HarmonicAnglePotential,
+        HarmonicBondPotential,
+        ImproperDihedralPotential,
+        PeriodicDihedralPotential,
+        _FusedBondedForceBinding,
+        _FusedSparsePMECorrectionBinding,
+    )
+
+    bond = HarmonicBondPotential([(0, 1), (1, 2)], k=[10.0, 20.0], length=[1.0, 1.1])
+    angle = HarmonicAnglePotential([(0, 1, 2)], k=[5.0], angle=[1.5])
+    dihedral = PeriodicDihedralPotential((), k=0.0, periodicity=1.0, phase=0.0)
+    improper = ImproperDihedralPotential((), k=0.0, periodicity=1.0, phase=0.0)
+    cmap = CHARMMCMAPPotential((), np.zeros((1, 4, 4), dtype=np.float32), ())
+    binding = _FusedBondedForceBinding(
+        term_indices=frozenset({0, 1}),
+        box_lengths=mx.array([10.0, 10.0, 10.0], dtype=mx.float32),
+        bond=bond,
+        angle=angle,
+        dihedral=dihedral,
+        improper=improper,
+        cmap=cmap,
+    )
+    corrections = _FusedSparsePMECorrectionBinding(
+        pairs=mx.array([[0, 2]], dtype=mx.int32),
+        charge_products=mx.array([-0.25], dtype=mx.float32),
+        lj_sigma=mx.array([0.3], dtype=mx.float32),
+        lj_epsilon=mx.array([0.1], dtype=mx.float32),
+        coulomb_constant=138.935458,
+    )
+
+    assert binding._bond_atoms_flat.shape == (4,)
+    assert binding._angle_atoms_flat.shape == (3,)
+    assert binding._base_total == 3
+    assert corrections.pairs_flat.shape == (2,)
+    assert corrections.pair_count == 1
+    assert corrections.coulomb_array.shape == (1,)

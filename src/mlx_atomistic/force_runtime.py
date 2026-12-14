@@ -292,19 +292,41 @@ class _BoundForcePipeline:
                 continue
             if _binding_supports_split(term, binding):
                 include_sparse = term_index != self.fused_sparse_correction_term_index
-                forces = term._neighbor_independent_forces_from_binding(
-                    eval_positions,
-                    binding,
-                    include_sparse_corrections=include_sparse,
-                )
-                if forces is NotImplemented:
-                    msg = "split-bound force term unexpectedly declined independent evaluation"
-                    raise RuntimeError(msg)
-                total_forces = _accumulate_force_array(
-                    total_forces,
-                    as_mx_array(forces),
-                    route_profiler=self.route_profiler,
-                )
+                if (
+                    total_forces is not None
+                    and self.route_profiler is None
+                    and getattr(term, "_supports_base_forces_epilogue", False)
+                ):
+                    forces = term._neighbor_independent_forces_from_binding(
+                        eval_positions,
+                        binding,
+                        include_sparse_corrections=include_sparse,
+                        base_forces=total_forces,
+                    )
+                    if forces is NotImplemented:
+                        msg = (
+                            "split-bound force term unexpectedly declined "
+                            "independent evaluation"
+                        )
+                        raise RuntimeError(msg)
+                    total_forces = as_mx_array(forces)
+                else:
+                    forces = term._neighbor_independent_forces_from_binding(
+                        eval_positions,
+                        binding,
+                        include_sparse_corrections=include_sparse,
+                    )
+                    if forces is NotImplemented:
+                        msg = (
+                            "split-bound force term unexpectedly declined "
+                            "independent evaluation"
+                        )
+                        raise RuntimeError(msg)
+                    total_forces = _accumulate_force_array(
+                        total_forces,
+                        as_mx_array(forces),
+                        route_profiler=self.route_profiler,
+                    )
             elif _term_is_neighbor_independent(term):
                 force_array = self._evaluate_unsplit_term(
                     term_index,

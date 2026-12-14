@@ -1327,3 +1327,147 @@ def test_prepared_reciprocal_inputs_reuses_float32_mx_arrays():
     forces = _prepared_pme_reciprocal_space_forces(positions_mx, charges_mx, plan)
     assert forces.dtype == mx.float32
     assert np.isfinite(np.asarray(forces)).all()
+
+
+def test_pme_execution_plan_precomputes_contiguous_rfft_influence_and_inv_cell():
+    cell = Cell(np.diag([10.0, 12.0, 14.0]).astype(np.float32))
+    plan = PMEExecutionPlan(
+        cell,
+        config=PMEConfig(mesh_shape=(8, 10, 9), alpha=0.35, real_cutoff=4.0, assignment_order=5),
+    )
+
+    assert plan._influence_rfft.shape == (8, 10, 5)
+    np.testing.assert_allclose(
+        np.asarray(plan._influence_rfft),
+        np.asarray(plan.influence[..., :5]),
+        rtol=0.0,
+        atol=0.0,
+    )
+    np.testing.assert_allclose(
+        np.asarray(plan._inv_cell_lengths_mx),
+        np.asarray([1.0 / 10.0, 1.0 / 12.0, 1.0 / 14.0], dtype=np.float32),
+        rtol=1e-6,
+        atol=1e-7,
+    )
+    with pytest.raises(AttributeError):
+        plan._influence_rfft = plan._influence_rfft
+    with pytest.raises(AttributeError):
+        plan._inv_cell_lengths_mx = plan._inv_cell_lengths_mx
+
+
+@pytest.mark.parametrize("assignment_order", [2, 4, 5])
+@pytest.mark.parametrize("mesh_shape", [(8, 8, 8), (9, 8, 7)])
+def test_pme_batched_ifftn_and_base_forces_epilogue_cpu(assignment_order, mesh_shape):
+    cell = Cell.cubic(12.0)
+    config = PMEConfig(
+        mesh_shape=mesh_shape,
+        alpha=0.35,
+        real_cutoff=5.0,
+        assignment_order=assignment_order,
+    )
+    plan = PMEExecutionPlan(cell, config=config)
+    positions = as_mx_array(_positions(), dtype=mx.float32)
+    charges = as_mx_array(_charges(), dtype=mx.float32)
+    base_forces = mx.array(
+        np.arange(positions.size, dtype=np.float32).reshape(positions.shape) * 0.1 - 0.5,
+        dtype=mx.float32,
+    )
+
+    energy, forces = pme_coulomb_reciprocal_space_energy_forces(
+        positions,
+        charges,
+        cell,
+        config=config,
+        plan=plan,
+    )
+    force_only = _prepared_pme_reciprocal_space_forces(positions, charges, plan)
+    fused_with_base = _prepared_pme_reciprocal_space_forces(
+        positions,
+        charges,
+        plan,
+        base_forces=base_forces,
+    )
+    mx.eval(energy, forces, force_only, fused_with_base)
+    np.testing.assert_allclose(
+        np.asarray(force_only),
+        np.asarray(forces),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(fused_with_base),
+        np.asarray(base_forces + forces),
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("mesh_shape", [(16, 16, 16), (15, 14, 13)])
+def test_pme_order5_metal_rfft_energy_and_base_forces_epilogue(monkeypatch, mesh_shape):
+    previous = mx.default_device()
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+    device = mx.Device(mx.gpu, 0)
+    cache_key = (mesh_shape, 5, str(device))
+    try:
+        mx.set_default_device(device)
+        mx.set_default_stream(mx.new_stream(device))
+        mx.eval(mx.array([1.0], dtype=mx.float32))
+    except Exception:  # noqa: BLE001 - any Metal load failure means skip.
+        mx.set_default_device(previous)
+        mx.set_default_stream(mx.new_stream(previous))
+        pytest.skip("Metal GPU unavailable")
+    try:
+        pme_module._COMPILED_RECIPROCAL_ADD_FORCE_EVALUATORS.pop(cache_key, None)
+        positions = mx.array(np.asarray(_positions()), dtype=mx.float32)
+        charges = mx.array(np.asarray(_charges()), dtype=mx.float32)
+        base_forces = mx.array(
+            np.arange(positions.size, dtype=np.float32).reshape(positions.shape) * 0.25 - 1.0,
+            dtype=mx.float32,
+        )
+        cell = Cell.cubic(12.0)
+        config = PMEConfig(
+            mesh_shape=mesh_shape,
+            alpha=0.35,
+            real_cutoff=5.0,
+            assignment_order=5,
+        )
+        plan = PMEExecutionPlan(cell, config=config)
+
+        energy, ref_forces = pme_coulomb_reciprocal_space_energy_forces(
+            positions,
+            charges,
+            cell,
+            config=config,
+            plan=plan,
+        )
+        first_fused = _prepared_pme_reciprocal_space_forces(
+            positions,
+            charges,
+            plan,
+            base_forces=base_forces,
+        )
+        second_fused = _prepared_pme_reciprocal_space_forces(
+            positions,
+            charges,
+            plan,
+            base_forces=base_forces,
+        )
+        mx.eval(energy, ref_forces, first_fused, second_fused)
+
+        assert cache_key in pme_module._COMPILED_RECIPROCAL_ADD_FORCE_EVALUATORS
+        np.testing.assert_allclose(
+            np.asarray(first_fused),
+            np.asarray(base_forces + ref_forces),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(
+            np.asarray(second_fused),
+            np.asarray(base_forces + ref_forces),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+    finally:
+        mx.set_default_device(previous)
+        mx.set_default_stream(mx.new_stream(previous))

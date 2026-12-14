@@ -16,7 +16,9 @@ from scipy.spatial import cKDTree
 
 from mlx_atomistic.core import as_mx_array
 from mlx_atomistic.metal_kernels import (
+    _INTERACTION32_GROUPS_PER_THREADGROUP,
     _interaction32_block_geometry,
+    _interaction32_fused_half_pme_direct_energy_forces,
     _interaction32_fused_half_pme_direct_force_only,
     _interaction32_ordinary_mode_counts,
     _interaction32_ordinary_scatter_sized,
@@ -627,6 +629,7 @@ class _DeviceScheduleInventory32:
     mode_tile_prefix: mx.array
     mode_group_counts: mx.array
     mode_group_prefix: mx.array
+    active_pair_words: mx.array | None = None
 
 
 @dataclass(frozen=True)
@@ -748,6 +751,24 @@ class _DeviceFusedHalfSchedule32:
     special_work_lj_one_four: mx.array
     special_work_diagonal: mx.array
     generation: _Interaction32Generation | None = None
+    _cached_counts: mx.array = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_cached_counts",
+            mx.array(
+                [
+                    int(self.ordinary_group_starts.shape[0]),
+                    int(self.special_work_left_blocks.shape[0]),
+                    int(self.atom_order.shape[0]),
+                    int(self.atom_count),
+                    _INTERACTION32_GROUPS_PER_THREADGROUP,
+                    16,
+                ],
+                dtype=mx.int32,
+            ),
+        )
 
     @property
     def special_work_count(self) -> int:
@@ -1022,16 +1043,18 @@ def _count_device_schedule_inventory32(
     box_mx = mx.array(geometry.box_lengths, dtype=mx.float32)
     box_lengths_and_inverses = mx.concatenate((box_mx, 1.0 / box_mx))
     mode_cache_bytes = 4 * geometry.block_count * (geometry.block_count - 1)
-    mode_entry_counts, mode_words = _interaction32_ordinary_mode_counts(
-        positions_mx,
-        geometry.atom_order,
-        geometry.center_radius,
-        geometry.half_extent,
-        geometry.block_traversal,
-        special.special_pair_words,
-        box_lengths_and_inverses,
-        search_radius=geometry.search_radius,
-        retain_modes=0 < mode_cache_bytes <= _mode_cache_limit_bytes,
+    mode_entry_counts, mode_words, active_pair_words = (
+        _interaction32_ordinary_mode_counts(
+            positions_mx,
+            geometry.atom_order,
+            geometry.center_radius,
+            geometry.half_extent,
+            geometry.block_traversal,
+            special.special_pair_words,
+            box_lengths_and_inverses,
+            search_radius=geometry.search_radius,
+            retain_modes=0 < mode_cache_bytes <= _mode_cache_limit_bytes,
+        )
     )
     flat_entry_counts = mode_entry_counts.reshape((-1,))
     mode_tile_counts = (
@@ -1083,6 +1106,7 @@ def _count_device_schedule_inventory32(
         mode_tile_prefix=mode_tile_prefix,
         mode_group_counts=mode_group_counts,
         mode_group_prefix=mode_group_prefix,
+        active_pair_words=active_pair_words,
     )
 
 
@@ -1116,6 +1140,7 @@ def _materialize_device_ordinary_schedule32(
             box_lengths_and_inverses,
             search_radius=geometry.search_radius,
             accepted_tile_count=tile_capacity,
+            active_pair_words=inventory.active_pair_words,
         )
     )
     ordinary_group_starts, ordinary_group_counts = _neighbor_tile_force_groups_sized(
@@ -2243,6 +2268,7 @@ def _fused_half32_direct_force_only(
     nbfix_type_count: int = 0,
     expected_generation: int | None = None,
     _simdgroups_per_threadgroup: int = 4,
+    _cached_params: mx.array | None = None,
 ) -> mx.array:
     if isinstance(schedule, _FusedHalfSchedule32):
         schedule = _fused_half_schedule_to_device32(schedule)
@@ -2287,6 +2313,80 @@ def _fused_half32_direct_force_only(
         nbfix_type_epsilon=nbfix_type_epsilon,
         nbfix_type_count=nbfix_type_count,
         _simdgroups_per_threadgroup=_simdgroups_per_threadgroup,
+        _cached_params=_cached_params,
+        _cached_counts=schedule._cached_counts,
+    )
+
+
+def _fused_half32_direct_energy_forces(
+    positions: mx.array,
+    schedule: _FusedHalfSchedule32 | _DeviceFusedHalfSchedule32,
+    box_lengths_and_inverses: mx.array,
+    half_sigma: mx.array,
+    sqrt_epsilon: mx.array,
+    charges: mx.array,
+    *,
+    cutoff: float,
+    shift: bool,
+    switch_distance: float | None,
+    one_four_scale: float,
+    coulomb_constant: float,
+    alpha: float,
+    atom_type_ids: mx.array | None = None,
+    nbfix_type_sigma: mx.array | None = None,
+    nbfix_type_epsilon: mx.array | None = None,
+    nbfix_type_count: int = 0,
+    expected_generation: int | None = None,
+    return_components: bool = False,
+    _simdgroups_per_threadgroup: int = 4,
+    _cached_params: mx.array | None = None,
+) -> tuple[mx.array, mx.array] | tuple[mx.array, mx.array, mx.array]:
+    if isinstance(schedule, _FusedHalfSchedule32):
+        schedule = _fused_half_schedule_to_device32(schedule)
+    if expected_generation is not None and (
+        schedule.generation is None
+        or schedule.generation.value != expected_generation
+    ):
+        raise ValueError("interaction schedule generation does not match the force binding")
+    positions = as_mx_array(positions, dtype=mx.float32)
+    if positions.shape != (schedule.atom_count, 3):
+        raise ValueError(f"positions must have shape ({schedule.atom_count}, 3) for the schedule")
+    if not isfinite(float(cutoff)) or cutoff <= 0.0:
+        raise ValueError("cutoff must be finite and positive")
+    if cutoff > schedule.search_radius:
+        raise ValueError("cutoff cannot exceed the schedule search radius")
+    return _interaction32_fused_half_pme_direct_energy_forces(
+        positions,
+        schedule.atom_order,
+        schedule.ordinary_left_blocks,
+        schedule.ordinary_right_atoms,
+        schedule.ordinary_half_modes,
+        schedule.ordinary_group_starts,
+        schedule.ordinary_group_counts,
+        schedule.special_work_left_blocks,
+        schedule.special_work_left_slices,
+        schedule.special_work_right_atoms,
+        schedule.special_work_lj_enabled,
+        schedule.special_work_lj_one_four,
+        schedule.special_work_diagonal,
+        box_lengths_and_inverses,
+        half_sigma,
+        sqrt_epsilon,
+        charges,
+        cutoff=cutoff,
+        shift=shift,
+        switch_distance=switch_distance,
+        one_four_scale=one_four_scale,
+        coulomb_constant=coulomb_constant,
+        alpha=alpha,
+        atom_type_ids=atom_type_ids,
+        nbfix_type_sigma=nbfix_type_sigma,
+        nbfix_type_epsilon=nbfix_type_epsilon,
+        nbfix_type_count=nbfix_type_count,
+        return_components=return_components,
+        _simdgroups_per_threadgroup=_simdgroups_per_threadgroup,
+        _cached_params=_cached_params,
+        _cached_counts=schedule._cached_counts,
     )
 
 
