@@ -18,6 +18,7 @@ import numpy as np
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
     PreparedMLXArtifact,
+    _virtual_site_layout,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
@@ -875,6 +876,7 @@ def _restore_checkpoint_neighbor_state(
     *,
     neighbor_manager,
     positions_shape: tuple[int, ...],
+    virtual_sites=None,
 ) -> None:
     reference = np.asarray(
         checkpoint.neighbor_reference_positions,
@@ -886,7 +888,12 @@ def _restore_checkpoint_neighbor_state(
     if neighbor_manager is None:
         msg = "resume checkpoint carries neighbor state without a neighbor manager"
         raise ValueError(msg)
-    if reference.shape != positions_shape or not np.all(np.isfinite(reference)):
+    expected_shape = (
+        positions_shape
+        if virtual_sites is None
+        else (int(virtual_sites.n_total_atoms), *positions_shape[1:])
+    )
+    if reference.shape != expected_shape or not np.all(np.isfinite(reference)):
         msg = "resume checkpoint neighbor reference positions are invalid"
         raise ValueError(msg)
     rebuild_count = int(state.get("rebuild_count", -1))
@@ -1120,6 +1127,7 @@ def run_mlx(
             checkpoint,
             neighbor_manager=neighbor_manager,
             positions_shape=run_positions.shape,
+            virtual_sites=system.virtual_sites,
         )
 
     run_started = time.perf_counter()
@@ -2230,9 +2238,11 @@ def run_steered_mlx(
         kinetic_energy_scale=kinetic_energy_scale,
         boltzmann_constant=boltzmann_constant,
     )
-    ligand_indices = np.flatnonzero(np.asarray(prepared_system.ligand_mask, dtype=bool)).astype(
-        np.int32
-    )
+    ligand_mask = np.asarray(prepared_system.ligand_mask, dtype=bool)
+    if system.virtual_sites is not None:
+        layout = _virtual_site_layout(artifact.arrays)
+        ligand_mask = ligand_mask[layout["permutation"][: system.atom_count]]
+    ligand_indices = np.flatnonzero(ligand_mask).astype(np.int32)
     if ligand_indices.size == 0:
         msg = "steered MLX requires a non-empty ligand_mask"
         raise ValueError(msg)

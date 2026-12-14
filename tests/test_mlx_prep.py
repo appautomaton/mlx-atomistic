@@ -2984,3 +2984,102 @@ def test_amber_restart_converts_akma_velocities_for_ascii_and_netcdf(tmp_path: P
         raw_velocities * custom_scale,
         rtol=1e-6,
     )
+
+
+def test_import_amber_hoists_lj_arrays_and_avoids_duplicate_tip4p_scan(tmp_path: Path, monkeypatch):
+    from mlx_atomistic.prep import topology_import as ti
+
+    prmtop = tmp_path / "hoist-check.prmtop"
+    coords = tmp_path / "hoist-check.inpcrd"
+    prmtop.write_text(
+        """%VERSION  VERSION_STAMP = V0001.000
+%FLAG POINTERS
+%FORMAT(10I8)
+       4       2       0       0       0       0       0       0       0       0
+       0       0       0       0       0       0       0       0       0       0
+       0       0       0       0       0       0       0       0       0       0
+       1
+%FLAG ATOM_NAME
+%FORMAT(20a4)
+O   H1  H2  EPW
+%FLAG CHARGE
+%FORMAT(5E16.8)
+  0.00000000E+00  9.55220000E+00  9.55220000E+00 -1.91044000E+01
+%FLAG MASS
+%FORMAT(5E16.8)
+  1.59990000E+01  1.00800000E+00  1.00800000E+00  3.00000000E+00
+%FLAG ATOM_TYPE_INDEX
+%FORMAT(10I8)
+       1       2       2       2
+%FLAG AMBER_ATOM_TYPE
+%FORMAT(20a4)
+OW  HW  HW  EP
+%FLAG RESIDUE_LABEL
+%FORMAT(20a4)
+WAT
+%FLAG RESIDUE_POINTER
+%FORMAT(10I8)
+       1
+%FLAG NONBONDED_PARM_INDEX
+%FORMAT(10I8)
+       1       3       3       2
+%FLAG LENNARD_JONES_ACOEF
+%FORMAT(5E16.8)
+  4.00000000E+00  0.00000000E+00  0.00000000E+00
+%FLAG LENNARD_JONES_BCOEF
+%FORMAT(5E16.8)
+  4.00000000E+00  0.00000000E+00  0.00000000E+00
+%FLAG BONDS_INC_HYDROGEN
+%FORMAT(10I8)
+       0       3       1       0       6       1
+%FLAG BOND_FORCE_CONSTANT
+%FORMAT(5E16.8)
+  1.00000000E+02
+%FLAG BOND_EQUIL_VALUE
+%FORMAT(5E16.8)
+  9.57200000E-01
+%FLAG DIHEDRALS_WITHOUT_HYDROGEN
+%FORMAT(10I8)
+       0       3       6       9       1       3       0       6       9       1
+%FLAG DIHEDRAL_FORCE_CONSTANT
+%FORMAT(5E16.8)
+  1.00000000E-01
+%FLAG DIHEDRAL_PERIODICITY
+%FORMAT(5E16.8)
+  1.00000000E+00
+%FLAG DIHEDRAL_PHASE
+%FORMAT(5E16.8)
+  0.00000000E+00
+"""
+    )
+    coords.write_text(
+        "tip4p hoist check\n"
+        "    4\n"
+        "  0.0000000  0.0000000  0.0000000  0.9572000  0.0000000  0.0000000\n"
+        " -0.2400000  0.9270000  0.0000000  0.0800000  0.1000000  0.0000000\n"
+    )
+
+    tip4p_calls = 0
+    lj_array_calls = 0
+    orig_tip4p = ti._amber_tip4p_ew_virtual_site_arrays
+    orig_lj = ti._amber_lj_arrays
+
+    def spy_tip4p(*args, **kwargs):
+        nonlocal tip4p_calls
+        tip4p_calls += 1
+        return orig_tip4p(*args, **kwargs)
+
+    def spy_lj(*args, **kwargs):
+        nonlocal lj_array_calls
+        lj_array_calls += 1
+        return orig_lj(*args, **kwargs)
+
+    monkeypatch.setattr(ti, "_amber_tip4p_ew_virtual_site_arrays", spy_tip4p)
+    monkeypatch.setattr(ti, "_amber_lj_arrays", spy_lj)
+
+    prepared = ti.import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
+
+    assert prepared.virtual_site_parent_atoms.tolist() == [[0, 1, 2, 3]]
+    assert tip4p_calls == 1
+    # Once in _amber_lj_self_parameters, once in _amber_exceptions, once in negative pair policy.
+    assert lj_array_calls <= 3

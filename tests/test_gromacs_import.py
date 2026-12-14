@@ -212,3 +212,25 @@ def test_import_gromacs_periodic_dihedral_matches_asymmetric_phase_convention(tm
 
     assert abs(expected_energy - wrong_sign_energy) > 1.0
     np.testing.assert_allclose(energy, expected_energy, rtol=1e-5, atol=1e-5)
+
+
+def test_expand_gromacs_topology_caches_exceptions_per_molecule_type(monkeypatch):
+    from mlx_atomistic.prep import gromacs as gromacs_mod
+
+    fixture_root = Path("tests/fixtures/gromacs")
+    calls = 0
+    original = gromacs_mod._gromacs_exceptions
+
+    def counting_exceptions(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(gromacs_mod, "_gromacs_exceptions", counting_exceptions)
+    prepared = gromacs_mod.import_gromacs_top_gro(
+        top_path=fixture_root / "native-mini.top",
+        gro_path=fixture_root / "native-mini.gro",
+    )
+
+    assert prepared.metadata.compatibility_report["term_counts"]["gromacs_molecule_instances"] == 2
+    assert calls == 1

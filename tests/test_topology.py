@@ -69,3 +69,31 @@ def test_large_topology_defers_dense_nonbonded_pairs_until_requested():
 
     assert np.array(topology.nonbonded_pairs()).tolist() == [[0, 2], [0, 3], [1, 3], [2, 3]]
     assert topology._nonbonded_pairs is not None
+
+
+def test_topology_vectorized_nonbonded_pair_materialization_edge_cases():
+    single = Topology.from_sequences(n_atoms=1)
+    assert np.array(single.nonbonded_pairs()).shape == (0, 2)
+    assert np.array(single.nonbonded_pair_scales(one_four_scale=0.5)).shape == (0,)
+
+    fully_excluded = Topology.from_sequences(n_atoms=2, bonds=[(0, 1)])
+    assert np.array(fully_excluded.nonbonded_pairs()).shape == (0, 2)
+    assert np.array(fully_excluded.nonbonded_pair_scales(one_four_scale=0.5)).shape == (0,)
+
+    chain = Topology.from_sequences(
+        n_atoms=6,
+        bonds=[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)],
+        dihedrals=[(0, 1, 2, 3), (2, 3, 4, 5)],
+    )
+    pairs = np.array(chain.nonbonded_pairs()).tolist()
+    scales = np.array(chain.nonbonded_pair_scales(one_four_scale=0.5))
+    expected_pairs = [
+        [i, j]
+        for i in range(6)
+        for j in range(i + 1, 6)
+        if (i, j) not in {(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)}
+    ]
+    assert pairs == expected_pairs
+    for idx, pair in enumerate(pairs):
+        expected_scale = 0.5 if pair in ([0, 3], [2, 5]) else 1.0
+        assert scales[idx] == pytest.approx(expected_scale)

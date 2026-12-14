@@ -38,10 +38,6 @@ COMPATIBILITY_TERM_ALIASES = {
     "charmm_force_switch": "charmm_force_switch_nonbonded",
     "virtual_sites": "virtual_site",
     "tip4p": "virtual_site",
-    "tip5p": "virtual_site",
-    "opc": "virtual_site",
-    "advanced_water": "virtual_site",
-    "advanced_water_model": "virtual_site",
 }
 
 TERM_COUNT_ALIASES = {
