@@ -2,6 +2,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.md as md_module
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
@@ -757,6 +758,72 @@ def test_nose_hoover_nvt_produces_finite_state_and_metadata():
     assert np.isfinite(np.asarray(result.sampled_velocities)).all()
     assert np.isfinite(np.asarray(result.total_energy)).all()
     assert np.isfinite(np.asarray(result.temperature)).all()
+
+
+def test_nose_hoover_nvt_skips_unused_intermediate_thermostat_metadata_sync(monkeypatch):
+    positions, velocities, cell, potential = _small_system()
+    thermostat = NoseHooverThermostat(temperature=1.0, relaxation_time=0.2)
+    calls = []
+    original = md_module._thermostat_metadata
+
+    def recording_metadata(*args, **kwargs):
+        calls.append((kwargs.get("chain_position"), kwargs.get("chain_velocity")))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(md_module, "_thermostat_metadata", recording_metadata)
+
+    # Without reporters, metadata is needed only at step 0 and the final step.
+    sparse = simulate_nvt(
+        positions,
+        velocities,
+        cell=cell,
+        force_terms=potential,
+        config=SimulationConfig(
+            dt=0.001,
+            steps=8,
+            sample_interval=8,
+            diagnostic_interval=8,
+            pressure_diagnostics=False,
+        ),
+        thermostat=thermostat,
+    )
+    assert len(calls) == 2
+
+    # With a reporter firing at step 4 and step 8, reporter events receive live metadata.
+    calls.clear()
+    events = []
+    reported = simulate_nvt(
+        positions,
+        velocities,
+        cell=cell,
+        force_terms=potential,
+        config=SimulationConfig(
+            dt=0.001,
+            steps=8,
+            sample_interval=4,
+            diagnostic_interval=4,
+            pressure_diagnostics=False,
+        ),
+        thermostat=thermostat,
+        reporters=events.append,
+    )
+    # Initial step 0, step 4, and final step 8 -> 3 metadata materializations (not 9).
+    assert len(calls) == 3
+    sample_events = [event for event in events if event.event_type == "sample"]
+    assert [event.step for event in sample_events] == [0, 4, 8]
+    assert sample_events[1].thermostat["chain_velocity"] != sample_events[0].thermostat[
+        "chain_velocity"
+    ]
+    assert reported.thermostat_metadata["chain_position"] == pytest.approx(
+        sparse.thermostat_metadata["chain_position"],
+        rel=1.0e-6,
+        abs=1.0e-6,
+    )
+    assert reported.thermostat_metadata["chain_velocity"] == pytest.approx(
+        sparse.thermostat_metadata["chain_velocity"],
+        rel=1.0e-6,
+        abs=1.0e-6,
+    )
 
 
 def test_simulate_nvt_sparse_sampling_counts_and_temperature_error():

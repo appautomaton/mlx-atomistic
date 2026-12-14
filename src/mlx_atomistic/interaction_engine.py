@@ -283,7 +283,7 @@ def _cell_atom_order(
     cell_counts = np.maximum(np.floor(box / cell_width).astype(np.int64), 1)
     wrapped = positions - box * np.floor(positions / box)
     cells = np.floor(wrapped * cell_counts / box).astype(np.int64)
-    cells = np.minimum(cells, cell_counts - 1)
+    cells = np.clip(cells, 0, cell_counts - 1)
     keys = cells[:, 0].astype(np.int64) + cell_counts[0] * (
         cells[:, 1].astype(np.int64) + cell_counts[1] * cells[:, 2].astype(np.int64)
     )
@@ -893,7 +893,7 @@ def _build_device_block_geometry32(
     cell_counts_mx = mx.array(cell_counts.astype(np.int32), dtype=mx.int32)
     wrapped = positions_mx - box_mx * mx.floor(positions_mx / box_mx)
     cells = mx.floor(wrapped * cell_counts_mx / box_mx).astype(mx.int32)
-    cells = mx.minimum(cells, cell_counts_mx - 1)
+    cells = mx.clip(cells, 0, cell_counts_mx - 1)
     keys = cells[:, 0] + cell_counts_mx[0] * (
         cells[:, 1] + cell_counts_mx[1] * cells[:, 2]
     )
@@ -1647,6 +1647,11 @@ def _filter_device_fused_half_schedule32(
         accepted_count=capacity.ordinary_groups,
         items_per_group=outer_inventory.ordinary_tiles_per_group,
     )
+    inner_left_blocks = inner_left_blocks[:tile_count]
+    inner_right_atoms = inner_right_atoms[:tile_count]
+    inner_half_modes = inner_half_modes[:tile_count]
+    inner_group_starts = inner_group_starts[:group_count]
+    inner_group_sizes = inner_group_sizes[:group_count]
     mx.eval(
         inner_left_blocks,
         inner_right_atoms,

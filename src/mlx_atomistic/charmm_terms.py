@@ -208,8 +208,8 @@ def _periodic_cubic_grid_values(
     psi_floor = mx.floor(psi_scaled)
     patch = coefficients[
         map_indices,
-        phi_floor.astype(mx.int32),
-        psi_floor.astype(mx.int32),
+        phi_floor.astype(mx.int32) % size,
+        psi_floor.astype(mx.int32) % size,
     ]
     phi_t = phi_scaled - phi_floor
     psi_t = psi_scaled - psi_floor

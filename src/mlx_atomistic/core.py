@@ -4,12 +4,25 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 import numpy as np
 
 DEFAULT_DTYPE = mx.float32
+_TRICLINIC_IMAGE_OFFSETS_NP = np.asarray(
+    [
+        (0, 0, 0),
+        *[
+            (i, j, k)
+            for i in (-1, 0, 1)
+            for j in (-1, 0, 1)
+            for k in (-1, 0, 1)
+            if (i, j, k) != (0, 0, 0)
+        ],
+    ],
+    dtype=np.float32,
+)
 
 
 def use_cpu_device() -> None:
@@ -73,6 +86,8 @@ class Cell:
 
     matrix: mx.array
     _is_orthorhombic: bool
+    _inv_matrix: mx.array = field(repr=False, compare=False)
+    _image_shifts: mx.array | None = field(repr=False, compare=False)
 
     def __init__(self, lengths: Sequence[float] | Sequence[Sequence[float]] | mx.array):
         """Build a cell from edge lengths or a full cell matrix.
@@ -89,11 +104,14 @@ class Cell:
         """
         values = as_mx_array(lengths)
         if values.shape == (3,):
-            if np.any(np.asarray(values) <= 0.0):
+            values_np = np.asarray(values, dtype=np.float64)
+            if np.any(~np.isfinite(values_np)) or np.any(values_np <= 0.0):
                 msg = "positive orthorhombic cell lengths required"
                 raise ValueError(msg)
             matrix = mx.diag(values)
             is_orthorhombic = True
+            inv_matrix = as_mx_array(np.diag(1.0 / values_np), dtype=matrix.dtype)
+            image_shifts = None
         elif values.shape == (3, 3):
             values_np = np.asarray(values, dtype=np.float64)
             determinant = float(np.linalg.det(values_np))
@@ -102,12 +120,22 @@ class Cell:
                 raise ValueError(msg)
             matrix = values
             off_diagonal = values_np - np.diag(np.diag(values_np))
-            is_orthorhombic = bool(np.allclose(off_diagonal, 0.0, atol=1e-7))
+            is_orthorhombic = bool(
+                np.allclose(off_diagonal, 0.0, atol=1e-7) and np.all(np.diag(values_np) > 0.0)
+            )
+            inv_matrix = as_mx_array(np.linalg.inv(values_np), dtype=matrix.dtype)
+            image_shifts = (
+                None
+                if is_orthorhombic
+                else as_mx_array(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=matrix.dtype) @ matrix
+            )
         else:
             msg = "cell must have shape (3,) or (3, 3)"
             raise ValueError(msg)
         object.__setattr__(self, "matrix", matrix)
         object.__setattr__(self, "_is_orthorhombic", is_orthorhombic)
+        object.__setattr__(self, "_inv_matrix", inv_matrix)
+        object.__setattr__(self, "_image_shifts", image_shifts)
 
     @classmethod
     def cubic(cls, length: float) -> Cell:
@@ -193,7 +221,7 @@ class Cell:
         positions = as_mx_array(positions)
         if self.is_orthorhombic:
             return positions / mx.diag(self.matrix)
-        return positions @ mx.linalg.inv(self.matrix)
+        return positions @ self._inv_matrix
 
     def cartesian_coordinates(self, fractional: mx.array) -> mx.array:
         """Map fractional cell coordinates back to Cartesian coordinates.
@@ -256,8 +284,15 @@ class Cell:
         if self.is_orthorhombic:
             lengths = mx.diag(self.matrix)
             return displacement - lengths * mx.round(displacement / lengths)
+        if displacement.size == 0:
+            return displacement
         fractional = self.fractional_coordinates(displacement)
-        return self.cartesian_coordinates(fractional - mx.round(fractional))
+        base = displacement - mx.stop_gradient(mx.round(fractional)) @ self.matrix
+        shifts = self._image_shifts
+        candidates = base[..., None, :] + shifts
+        dist_sq = mx.sum(candidates * candidates, axis=-1)
+        best_index = mx.argmin(dist_sq, axis=-1)
+        return base + mx.stop_gradient(shifts[best_index])
 
 
 @dataclass(frozen=True)

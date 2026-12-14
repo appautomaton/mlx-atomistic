@@ -12,7 +12,7 @@ from typing import Literal, cast
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.core import Cell
+from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.metal_kernels import (
     _pme_order5_forces_from_normalized_real_grid,
     pme_order5_charge_grid,
@@ -985,8 +985,8 @@ def _pme_coulomb_nonreciprocal_strain_components(
     if direct_space_pairs is None:
         msg = "analytic PME virial requires compact direct-space pairs or blocks"
         raise ValueError(msg)
-    positions_mx = mx.array(positions, dtype=mx.float32)
-    charges_mx = mx.array(charges, dtype=mx.float32)
+    positions_mx = as_mx_array(positions, dtype=mx.float32)
+    charges_mx = as_mx_array(charges, dtype=mx.float32)
     if positions_mx.ndim != 2 or positions_mx.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
@@ -1433,7 +1433,10 @@ def pme_coulomb_direct_space_energy_forces(
         coulomb_constant=coulomb_constant,
         pairs=pairs,
     )
-    return energy.astype(mx.float32), forces.astype(mx.float32)
+    return (
+        energy if energy.dtype == mx.float32 else energy.astype(mx.float32),
+        forces if forces.dtype == mx.float32 else forces.astype(mx.float32),
+    )
 
 
 def pme_coulomb_reciprocal_space_energy_forces(
@@ -1505,7 +1508,10 @@ def pme_coulomb_reciprocal_space_energy_forces(
             coulomb_constant=coulomb_constant,
             background_policy=config.background_policy,
         )
-    return energy.astype(mx.float32), forces.astype(mx.float32)
+    return (
+        energy if energy.dtype == mx.float32 else energy.astype(mx.float32),
+        forces if forces.dtype == mx.float32 else forces.astype(mx.float32),
+    )
 
 
 def _prepared_reciprocal_inputs(
@@ -1515,8 +1521,8 @@ def _prepared_reciprocal_inputs(
 ) -> tuple[mx.array, mx.array]:
     """Normalize setup-validated inputs for a bound reciprocal PME plan."""
 
-    positions_mx = mx.array(positions, dtype=mx.float32)
-    charges_mx = mx.array(charges, dtype=mx.float32)
+    positions_mx = as_mx_array(positions, dtype=mx.float32)
+    charges_mx = as_mx_array(charges, dtype=mx.float32)
     if positions_mx.ndim != 2 or positions_mx.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)
@@ -1576,7 +1582,10 @@ def _prepared_pme_reciprocal_space_energy_forces(
             coulomb_constant=plan.coulomb_constant,
             background_policy=config.background_policy,
         )
-    return energy.astype(mx.float32), forces.astype(mx.float32)
+    return (
+        energy if energy.dtype == mx.float32 else energy.astype(mx.float32),
+        forces if forces.dtype == mx.float32 else forces.astype(mx.float32),
+    )
 
 
 def _prepared_pme_reciprocal_space_forces(
@@ -1605,7 +1614,7 @@ def _prepared_pme_reciprocal_space_forces(
         coulomb_constant=plan.coulomb_constant,
         plan=plan,
     )
-    return forces.astype(mx.float32)
+    return forces if forces.dtype == mx.float32 else forces.astype(mx.float32)
 
 
 def _pme_coulomb_energy_forces_impl(
@@ -1969,8 +1978,8 @@ def _validate_inputs_mx(
             "triclinic cell matrices are not supported"
         )
         raise ValueError(msg)
-    positions_mx = mx.array(positions, dtype=mx.float32)
-    charges_mx = mx.array(charges, dtype=mx.float32)
+    positions_mx = as_mx_array(positions, dtype=mx.float32)
+    charges_mx = as_mx_array(charges, dtype=mx.float32)
     if positions_mx.ndim != 2 or positions_mx.shape[1] != 3:
         msg = "positions must have shape (n_atoms, 3)"
         raise ValueError(msg)

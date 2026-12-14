@@ -127,7 +127,7 @@ class _BoundForcePipeline:
 
         real_positions = as_mx_array(positions)
         eval_positions = (
-            _evaluation_positions(real_positions, self.virtual_sites)
+            _evaluation_positions(real_positions, self.virtual_sites, cell=self.cell)
             if evaluation_positions is None
             else as_mx_array(evaluation_positions)
         )
@@ -248,6 +248,7 @@ class _BoundForcePipeline:
             total_forces,
             eval_positions,
             self.virtual_sites,
+            cell=self.cell,
         )
         if redistribution_started is not None:
             self.route_profiler.finish(
@@ -460,20 +461,22 @@ class _PreparedForcePipeline:
 def _evaluation_positions(
     positions: mx.array,
     virtual_sites: VirtualSiteManager | None,
+    cell: Cell | None = None,
 ) -> mx.array:
     if virtual_sites is None or virtual_sites.n_virtual_sites == 0:
         return positions
     if positions.shape[0] != virtual_sites.n_real_atoms:
         msg = "positions must contain real atoms only when virtual sites are configured"
         raise ValueError(msg)
-    return virtual_sites.extend_positions(positions)
+    return virtual_sites.extend_positions(positions, cell=cell)
 
 
 def _redistribute_forces(
     forces: mx.array,
     positions: mx.array,
     virtual_sites: VirtualSiteManager | None,
+    cell: Cell | None = None,
 ) -> mx.array:
     if virtual_sites is None or virtual_sites.n_virtual_sites == 0:
         return forces
-    return virtual_sites.redistribute_forces(forces, positions)
+    return virtual_sites.redistribute_forces(forces, positions, cell=cell)

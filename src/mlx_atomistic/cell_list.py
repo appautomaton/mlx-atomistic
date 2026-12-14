@@ -97,7 +97,7 @@ def build_periodic_cell_list(
     n_cells_array = np.maximum(np.floor(lengths / search_radius).astype(np.int32), 1)
     wrapped = positions_np - np.floor(positions_np / lengths) * lengths
     cell_indices = np.floor(wrapped / lengths * n_cells_array).astype(np.int32)
-    cell_indices = np.minimum(cell_indices, n_cells_array - 1)
+    cell_indices = np.clip(cell_indices, 0, n_cells_array - 1)
 
     bins: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     for particle_index, index in enumerate(cell_indices):

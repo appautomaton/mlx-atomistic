@@ -1,3 +1,4 @@
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -107,3 +108,72 @@ def test_prepared_artifact_cell_preserves_triclinic_matrix(tmp_path):
 
     assert artifact.cell is not None
     np.testing.assert_allclose(np.asarray(artifact.cell.matrix), matrix)
+
+
+def test_triclinic_cell_negative_diagonal_is_not_classified_orthorhombic():
+    matrix = np.diag([-5.0, -5.0, 5.0]).astype(np.float32)
+    cell = Cell.triclinic(matrix)
+
+    assert not cell.is_orthorhombic
+    assert float(np.asarray(cell.volume)) == pytest.approx(125.0, abs=1.0e-5)
+    displacement = np.asarray([[3.0, -4.0, 2.0]], dtype=np.float32)
+    minimum = cell.minimum_image(displacement)
+    np.testing.assert_allclose(np.asarray(minimum), [[-2.0, 1.0, 2.0]], atol=1.0e-5)
+
+
+def test_triclinic_cell_avoids_runtime_mlx_linalg_inv(monkeypatch):
+    matrix = np.array(
+        [
+            [10.0, 0.0, 0.0],
+            [5.0, 5.0 * np.sqrt(3.0), 0.0],
+            [0.0, 0.0, 10.0],
+        ],
+        dtype=np.float32,
+    )
+    cell = Cell.triclinic(matrix)
+
+    def fail_inv(*args, **kwargs):
+        raise AssertionError("Cell must not invoke mx.linalg.inv at runtime")
+
+    monkeypatch.setattr(mx.linalg, "inv", fail_inv)
+    positions = mx.array([[12.0, 6.0, -2.0]], dtype=mx.float32)
+
+    fractional = cell.fractional_coordinates(positions)
+    wrapped = cell.wrap(positions)
+    minimum = cell.minimum_image(positions)
+
+    assert np.isfinite(np.asarray(fractional)).all()
+    assert np.isfinite(np.asarray(wrapped)).all()
+    assert np.isfinite(np.asarray(minimum)).all()
+
+
+def test_triclinic_cell_minimum_image_finds_shortest_vector_and_autodiffs():
+    matrix = np.array(
+        [
+            [10.0, 0.0, 0.0],
+            [5.0, 5.0 * np.sqrt(3.0), 0.0],
+            [0.0, 0.0, 10.0],
+        ],
+        dtype=np.float32,
+    )
+    cell = Cell.triclinic(matrix)
+    displacement = mx.array([7.4, 4.2, 0.0], dtype=mx.float32)
+
+    minimum = cell.minimum_image(displacement)
+    expected = np.asarray([-2.6, 4.2, 0.0], dtype=np.float32)
+    np.testing.assert_allclose(np.asarray(minimum), expected, atol=1.0e-5)
+
+    # Verify arbitrary leading dimensions including empty arrays and mx.grad.
+    batched = mx.broadcast_to(displacement, (2, 3, 3))
+    np.testing.assert_allclose(
+        np.asarray(cell.minimum_image(batched)),
+        np.broadcast_to(expected, (2, 3, 3)),
+        atol=1.0e-5,
+    )
+    empty = mx.zeros((0, 3), dtype=mx.float32)
+    assert cell.minimum_image(empty).shape == (0, 3)
+
+    grad = mx.grad(lambda d: mx.sum(cell.minimum_image(d) ** 2))(displacement)
+    np.testing.assert_allclose(np.asarray(grad), 2.0 * expected, atol=1.0e-5)
+    empty_grad = mx.grad(lambda d: mx.sum(cell.minimum_image(d) ** 2))(empty)
+    assert empty_grad.shape == (0, 3)

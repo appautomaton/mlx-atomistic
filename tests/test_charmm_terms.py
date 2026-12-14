@@ -1,5 +1,6 @@
 from math import pi
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -8,6 +9,7 @@ from mlx_atomistic.charmm_terms import (
     CHARMMForceSwitchNonbondedPotential,
     CHARMMNBFIXPairOverridePotential,
     CHARMMUreyBradleyPotential,
+    _periodic_cubic_grid_values,
 )
 from mlx_atomistic.forcefields import (
     CHARMMCMAPPotential as ForcefieldsCHARMMCMAPPotential,
@@ -422,3 +424,50 @@ def test_charmm_nbfix_component_energies_reject_restricted_pairs():
 def test_charmm_public_names_are_reexported_from_forcefields():
     assert ForcefieldsCHARMMCMAPPotential is CHARMMCMAPPotential
     assert ForcefieldsCHARMMNBFIXPairOverridePotential is CHARMMNBFIXPairOverridePotential
+
+
+def test_charmm_cmap_wraps_tiny_positive_float32_boundary_angles():
+    axis = np.linspace(-pi, pi, 24, endpoint=False, dtype=np.float32)
+    phi_grid, psi_grid = np.meshgrid(axis, axis, indexing="ij")
+    grid0 = (
+        1.5
+        + 0.4 * np.sin(phi_grid)
+        + 0.3 * np.cos(psi_grid)
+        + 0.1 * np.sin(phi_grid + psi_grid)
+    ).astype(np.float32)
+    grid1 = (grid0 + 100.0).astype(np.float32)
+    term = CHARMMCMAPPotential(
+        charmm_cmap_terms=[(0, 1, 2, 3, 4, 5, 6, 7)],
+        cmap_grids=np.stack([grid0, grid1]),
+        cmap_indices=[0],
+    )
+
+    tiny = np.float32(1.0e-7)
+    # Confirm float32 modular wrap hits the grid_size boundary value 24.0.
+    scale = np.float32(24.0 / (2.0 * pi))
+    scaled = np.float32(-tiny * scale)
+    wrapped = np.float32(scaled - np.floor(scaled / np.float32(24.0)) * np.float32(24.0))
+    assert float(np.floor(wrapped)) == 24.0
+
+    tiny_arr = mx.array(np.asarray([tiny], dtype=np.float32), dtype=mx.float32)
+    direct = _periodic_cubic_grid_values(
+        term._coefficients,
+        mx.array([0], dtype=mx.int32),
+        tiny_arr,
+        tiny_arr,
+    )
+    assert float(np.asarray(direct)[0]) == pytest.approx(float(grid0[0, 0]), abs=1.0e-4)
+
+    positions_zero = positions_for_cmap_angles(0.0, 0.0)
+    positions_tiny = positions_for_cmap_angles(tiny, tiny)
+    energy_zero, forces_zero = term.energy_forces(positions_zero)
+    energy_tiny, forces_tiny = term.energy_forces(positions_tiny)
+
+    assert np.isfinite(np.asarray(energy_tiny)).all()
+    assert np.isfinite(np.asarray(forces_tiny)).all()
+    assert float(np.asarray(energy_tiny)) == pytest.approx(float(energy_zero), abs=1.0e-4)
+    np.testing.assert_allclose(
+        np.asarray(forces_tiny),
+        np.asarray(forces_zero),
+        atol=1.0e-4,
+    )

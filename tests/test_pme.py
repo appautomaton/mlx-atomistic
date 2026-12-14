@@ -30,6 +30,7 @@ from mlx_atomistic.pme import (
     _pme_coulomb_reciprocal_virial,
     _prepared_pme_reciprocal_space_energy_forces,
     _prepared_pme_reciprocal_space_forces,
+    _prepared_reciprocal_inputs,
     assign_charges_bspline,
     assign_charges_cic,
     pme_coulomb_direct_space_energy_forces,
@@ -1304,3 +1305,25 @@ def test_ewald_benchmark_payload_includes_pme_comparison():
     assert row["pme_finite"]
     assert row["pme_energy_abs_error"] < 5e-3
     assert row["pme_force_max_abs_error"] < 5e-4
+
+
+def test_prepared_reciprocal_inputs_reuses_float32_mx_arrays():
+    cell = Cell.cubic(12.0)
+    plan = PMEExecutionPlan(
+        cell,
+        config=PMEConfig(mesh_shape=(8, 8, 8), alpha=0.35, real_cutoff=5.0),
+    )
+    positions_mx = as_mx_array(_positions(), dtype=mx.float32)
+    charges_mx = as_mx_array(_charges(), dtype=mx.float32)
+
+    out_positions, out_charges = _prepared_reciprocal_inputs(
+        positions_mx,
+        charges_mx,
+        plan,
+    )
+
+    assert out_positions is positions_mx
+    assert out_charges is charges_mx
+    forces = _prepared_pme_reciprocal_space_forces(positions_mx, charges_mx, plan)
+    assert forces.dtype == mx.float32
+    assert np.isfinite(np.asarray(forces)).all()

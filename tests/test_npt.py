@@ -5,7 +5,7 @@ import pytest
 import mlx_atomistic.md as md_module
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
-from mlx_atomistic.forcefields import NonbondedPotential
+from mlx_atomistic.forcefields import HarmonicBondPotential, NonbondedPotential
 from mlx_atomistic.io import RuntimeTraceReporter, load_npz_trajectory, save_npz_trajectory
 from mlx_atomistic.md import (
     LangevinThermostat,
@@ -15,6 +15,7 @@ from mlx_atomistic.md import (
     SimulationState,
     _attempt_barostat_move,
     _barostat_log_acceptance_probability,
+    pressure_tensor,
     simulate_npt,
     simulate_nvt,
 )
@@ -1418,3 +1419,132 @@ def test_protocol_gate_rejects_npt_with_nvt_proof_mode():
     assert report.metadata["proof_mode"] == "short_npt"
     assert report.blockers == ("unsupported_proof_mode",)
     assert report.metadata["unsupported_protocol_blockers"] == ["unsupported_proof_mode"]
+
+
+@pytest.mark.parametrize("virial_mode", ["analytic", "finite_difference_oracle"])
+def test_npt_pressure_diagnostics_use_molecular_virial_and_kinetic_tensor(virial_mode):
+    # Two stretched diatomic molecules with nonzero internal relative velocities:
+    # molecular bond virial is zero (intramolecular), while atomic bond virial and
+    # atomic kinetic tensor differ substantially from their molecular values.
+    positions = np.asarray(
+        [
+            [1.0, 1.0, 1.0],
+            [2.4, 1.0, 1.0],
+            [5.0, 5.0, 5.0],
+            [6.4, 5.0, 5.0],
+        ],
+        dtype=np.float32,
+    )
+    velocities = np.asarray(
+        [
+            [1.5, 0.0, 0.0],
+            [-1.5, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [0.0, -1.5, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    masses = np.ones((4,), dtype=np.float32)
+    molecule_ids = np.asarray([0, 0, 1, 1], dtype=np.int32)
+    cell = Cell.cubic(10.0)
+    bonds = HarmonicBondPotential(
+        bonds=[(0, 1), (2, 3)],
+        k=[20.0, 20.0],
+        length=[1.0, 1.0],
+    )
+
+    result = simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=(bonds,),
+        molecule_ids=molecule_ids,
+        config=SimulationConfig(
+            dt=0.001,
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            pressure_diagnostics=True,
+            pressure_virial_mode=virial_mode,
+        ),
+        thermostat=LangevinThermostat(temperature=0.0, friction=0.0, seed=11),
+        barostat=MonteCarloBarostat(
+            pressure=0.0,
+            temperature=1.0,
+            interval=2,
+            seed=4,
+            max_log_volume_scale=0.02,
+        ),
+    )
+
+    assert result.barostat_attempts == 1
+    # Initial frame (step 0) and committed barostat boundary (step 2) must match
+    # molecular pressure_tensor(..., molecule_ids=molecule_ids).
+    expected_virial0, expected_ptensor0, expected_p0 = pressure_tensor(
+        mx.array(positions),
+        mx.array(velocities),
+        mx.array(masses),
+        bonds.energy_forces(mx.array(positions), cell)[1],
+        (bonds,),
+        cell=cell,
+        pairs=None,
+        molecule_ids=molecule_ids,
+        virial_mode=virial_mode,
+    )
+    atomic_virial0, _, atomic_p0 = pressure_tensor(
+        mx.array(positions),
+        mx.array(velocities),
+        mx.array(masses),
+        bonds.energy_forces(mx.array(positions), cell)[1],
+        (bonds,),
+        cell=cell,
+        pairs=None,
+        molecule_ids=None,
+        virial_mode=virial_mode,
+    )
+    assert abs(float(np.asarray(atomic_virial0)[0, 0])) > 1.0
+    assert abs(float(np.asarray(atomic_p0))) > 1.0e-3
+
+    np.testing.assert_allclose(
+        np.asarray(result.virial_tensor)[0],
+        np.asarray(expected_virial0),
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(result.pressure_tensor)[0],
+        np.asarray(expected_ptensor0),
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(result.pressure)[0],
+        np.asarray(expected_p0),
+        atol=1.0e-5,
+    )
+
+    expected_virial_f, expected_ptensor_f, expected_p_f = pressure_tensor(
+        result.final_state.positions,
+        result.final_state.velocities,
+        result.final_state.masses,
+        result.final_state.forces,
+        (bonds,),
+        cell=result.final_cell,
+        pairs=None,
+        molecule_ids=molecule_ids,
+        virial_mode=virial_mode,
+    )
+    np.testing.assert_allclose(
+        np.asarray(result.virial_tensor)[-1],
+        np.asarray(expected_virial_f),
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(result.pressure_tensor)[-1],
+        np.asarray(expected_ptensor_f),
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(result.pressure)[-1],
+        np.asarray(expected_p_f),
+        atol=1.0e-5,
+    )

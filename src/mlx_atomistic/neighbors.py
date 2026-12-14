@@ -1900,7 +1900,7 @@ def _build_mlx_spatial_cell_tile_list(
     n_cells_mx = mx.array(n_cells_array, dtype=mx.int32)
     wrapped = positions_mx - mx.floor(positions_mx / lengths_mx) * lengths_mx
     cell_indices = mx.floor(wrapped / lengths_mx * n_cells_mx).astype(mx.int32)
-    cell_indices = mx.minimum(cell_indices, n_cells_mx - 1)
+    cell_indices = mx.clip(cell_indices, 0, n_cells_mx - 1)
     cell_ids = (cell_indices[:, 0] * n_cells[1] + cell_indices[:, 1]) * n_cells[2] + cell_indices[
         :, 2
     ]
@@ -2240,7 +2240,7 @@ def _build_mlx_cell_tiles(
     cell_widths = lengths.astype(np.float64) / n_cells_array.astype(np.float64)
     wrapped = positions_np - np.floor(positions_np / lengths) * lengths
     indices = np.floor(wrapped / lengths * n_cells_array).astype(np.int32)
-    indices = np.minimum(indices, n_cells_array - 1)
+    indices = np.clip(indices, 0, n_cells_array - 1)
     cell_ids = (indices[:, 0] * n_cells[1] + indices[:, 1]) * n_cells[2] + indices[:, 2]
     sorted_atoms = np.argsort(cell_ids, kind="stable").astype(np.int32, copy=False)
     cell_counts = np.bincount(cell_ids, minlength=cell_count).astype(np.int32)
@@ -2506,7 +2506,7 @@ def _build_mlx_spatial_cell_pair_list(
     n_cells_mx = mx.array(n_cells_array, dtype=mx.int32)
     wrapped = positions_mx - mx.floor(positions_mx / lengths_mx) * lengths_mx
     cell_indices = mx.floor(wrapped / lengths_mx * n_cells_mx).astype(mx.int32)
-    cell_indices = mx.minimum(cell_indices, n_cells_mx - 1)
+    cell_indices = mx.clip(cell_indices, 0, n_cells_mx - 1)
     cell_ids = (cell_indices[:, 0] * n_cells[1] + cell_indices[:, 1]) * n_cells[2] + cell_indices[
         :, 2
     ]

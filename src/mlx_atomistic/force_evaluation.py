@@ -56,30 +56,33 @@ def _named_force_terms(force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTer
 def _virtual_site_evaluation_positions(
     positions: mx.array,
     virtual_sites: VirtualSiteManager | None,
+    cell: Cell | None = None,
 ) -> mx.array:
     if virtual_sites is None or virtual_sites.n_virtual_sites == 0:
         return positions
     if positions.shape[0] != virtual_sites.n_real_atoms:
         msg = "positions must contain real atoms only when virtual sites are configured"
         raise ValueError(msg)
-    return virtual_sites.extend_positions(positions)
+    return virtual_sites.extend_positions(positions, cell=cell)
 
 
 def _redistribute_virtual_site_forces(
     forces: mx.array,
     positions: mx.array,
     virtual_sites: VirtualSiteManager | None,
+    cell: Cell | None = None,
 ) -> mx.array:
     if virtual_sites is None or virtual_sites.n_virtual_sites == 0:
         return forces
-    return virtual_sites.redistribute_forces(forces, positions)
+    return virtual_sites.redistribute_forces(forces, positions, cell=cell)
 
 
 def _neighbor_evaluation_positions(
     positions: mx.array,
     virtual_sites: VirtualSiteManager | None,
+    cell: Cell | None = None,
 ) -> mx.array:
-    return _virtual_site_evaluation_positions(positions, virtual_sites)
+    return _virtual_site_evaluation_positions(positions, virtual_sites, cell=cell)
 
 
 def _groupable_potential_terms(
@@ -146,7 +149,11 @@ def _forces_from_term_demands(
     virtual_sites: VirtualSiteManager | None,
 ) -> tuple[mx.array, int, int]:
     real_positions = as_mx_array(positions)
-    eval_positions = _virtual_site_evaluation_positions(real_positions, virtual_sites)
+    eval_positions = _virtual_site_evaluation_positions(
+        real_positions,
+        virtual_sites,
+        cell=cell,
+    )
     grouped_terms = _groupable_potential_terms(force_terms, pairs)
     grouped_ids = {id(term) for term in grouped_terms}
     total_forces = mx.zeros_like(eval_positions)
@@ -181,6 +188,7 @@ def _forces_from_term_demands(
             total_forces,
             eval_positions,
             virtual_sites,
+            cell=cell,
         ),
         optimized_terms,
         fallback_terms,
@@ -196,7 +204,11 @@ def _energy_from_term_demands(
     virtual_sites: VirtualSiteManager | None,
 ) -> tuple[mx.array, int, int]:
     real_positions = as_mx_array(positions)
-    eval_positions = _virtual_site_evaluation_positions(real_positions, virtual_sites)
+    eval_positions = _virtual_site_evaluation_positions(
+        real_positions,
+        virtual_sites,
+        cell=cell,
+    )
     grouped_terms = _groupable_potential_terms(force_terms, pairs)
     grouped_ids = {id(term) for term in grouped_terms}
     total_energy = None
@@ -239,7 +251,11 @@ def _energy_forces_from_terms(
     virtual_sites: VirtualSiteManager | None = None,
 ) -> tuple[mx.array, mx.array]:
     real_positions = as_mx_array(positions)
-    eval_positions = _virtual_site_evaluation_positions(real_positions, virtual_sites)
+    eval_positions = _virtual_site_evaluation_positions(
+        real_positions,
+        virtual_sites,
+        cell=cell,
+    )
     grouped_terms = _groupable_potential_terms(force_terms, pairs)
     grouped_ids = {id(term) for term in grouped_terms}
     total_energy = None
@@ -266,6 +282,7 @@ def _energy_forces_from_terms(
         total_forces,
         eval_positions,
         virtual_sites,
+        cell=cell,
     )
 
 
@@ -278,7 +295,11 @@ def _energy_forces_by_term(
     virtual_sites: VirtualSiteManager | None = None,
 ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
     real_positions = as_mx_array(positions)
-    eval_positions = _virtual_site_evaluation_positions(real_positions, virtual_sites)
+    eval_positions = _virtual_site_evaluation_positions(
+        real_positions,
+        virtual_sites,
+        cell=cell,
+    )
     unnamed_terms = tuple(term for _, term in force_terms)
     grouped_terms = _groupable_potential_terms(unnamed_terms, pairs)
     grouped_ids = {id(term) for term in grouped_terms}
@@ -335,7 +356,12 @@ def _energy_forces_by_term(
         raise ValueError(msg)
     return (
         total_energy,
-        _redistribute_virtual_site_forces(total_forces, eval_positions, virtual_sites),
+        _redistribute_virtual_site_forces(
+            total_forces,
+            eval_positions,
+            virtual_sites,
+            cell=cell,
+        ),
         energy_by_term,
     )
 

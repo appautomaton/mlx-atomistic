@@ -7,6 +7,7 @@ from mlx_atomistic.artifacts import (
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
 )
+from mlx_atomistic.core import Cell
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_npt, simulate_nvt
 from mlx_atomistic.prep.io import load_prepared_system, save_prepared_system
 from mlx_atomistic.prep.schema import (
@@ -602,3 +603,164 @@ class TestTopologyVirtualSites:
         topology = Topology(n_atoms=3, bonds=[(0, 1)])
         assert topology.virtual_sites == ()
         assert topology.virtual_site_types == ()
+
+
+class TestPeriodicVirtualSiteReconstruction:
+    def test_tip4p_boundary_straddling_water_reconstructs_m_site_via_minimum_image(self):
+        cell = Cell.cubic(10.0)
+        ideal = tip4p_ew_reference_positions()
+        # Shift oxygen near the +x box wall so both hydrogens wrap across x=10 to x~0.5.
+        shift = np.asarray([9.95, 5.0, 5.0], dtype=np.float32)
+        unwrapped_real = ideal[:3] + shift
+        wrapped_real = np.asarray(cell.wrap(mx.array(unwrapped_real)), dtype=np.float32)
+        assert float(wrapped_real[0, 0]) > 9.0
+        assert float(wrapped_real[1, 0]) < 1.0
+        assert float(wrapped_real[2, 0]) < 1.0
+
+        site = tip4p_ew_virtual_site(0, 1, 2)
+        manager = VirtualSiteManager((site,), n_real_atoms=3)
+        expected_om = ideal[3] - ideal[0]
+
+        m_periodic = site.compute_position(mx.array(wrapped_real), cell=cell)
+        om_periodic = np.asarray(
+            cell.minimum_image(m_periodic - mx.array(wrapped_real[0])),
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(om_periodic, expected_om, atol=1.0e-5)
+        np.testing.assert_allclose(
+            np.linalg.norm(om_periodic),
+            TIP4P_EW_OM_DISTANCE_ANGSTROM,
+            atol=1.0e-5,
+        )
+
+        # Without periodic reconstruction, the wrapped parents misplace the M site.
+        m_nonperiodic = site.compute_position(mx.array(wrapped_real))
+        om_nonperiodic = np.asarray(
+            cell.minimum_image(m_nonperiodic - mx.array(wrapped_real[0])),
+            dtype=np.float32,
+        )
+        assert np.linalg.norm(om_nonperiodic) > 1.0
+
+        stacked = compute_virtual_site_positions((site,), mx.array(wrapped_real), cell=cell)
+        extended = manager.extend_positions(mx.array(wrapped_real), cell=cell)
+        reconstructed = manager.reconstruct_positions(
+            mx.concatenate([mx.array(wrapped_real), mx.zeros((1, 3), dtype=mx.float32)], axis=0),
+            cell=cell,
+        )
+        np.testing.assert_allclose(np.asarray(stacked[0]), np.asarray(m_periodic), atol=1.0e-6)
+        np.testing.assert_allclose(np.asarray(extended[3]), np.asarray(m_periodic), atol=1.0e-6)
+        np.testing.assert_allclose(
+            np.asarray(reconstructed[3]),
+            np.asarray(m_periodic),
+            atol=1.0e-6,
+        )
+
+    def test_periodic_two_particle_out_of_plane_and_local_coordinates_and_forces(self):
+        cell = Cell.cubic(10.0)
+        unwrapped = np.asarray(
+            [[9.8, 5.0, 5.0], [10.8, 5.0, 5.0], [9.8, 6.0, 5.0]],
+            dtype=np.float32,
+        )
+        wrapped = np.asarray(cell.wrap(mx.array(unwrapped)), dtype=np.float32)
+
+        two = TwoParticleAverage(particle1=0, particle2=1, weight1=0.25, weight2=0.75)
+        oop = OutOfPlane(
+            particle1=0,
+            particle2=1,
+            particle3=2,
+            weight1=0.5,
+            weight2=0.25,
+            weight3=0.25,
+            distance=0.4,
+        )
+        local = LocalCoordinates(
+            particle1=0,
+            particle2=1,
+            particle3=2,
+            weight1=0.5,
+            weight2=0.25,
+            weight3=0.25,
+            local_x=0.2,
+            local_y=-0.1,
+            local_z=0.3,
+        )
+
+        for site in (two, oop, local):
+            unwrapped_pos = site.compute_position(mx.array(unwrapped))
+            wrapped_pos = site.compute_position(mx.array(wrapped), cell=cell)
+            np.testing.assert_allclose(
+                np.asarray(cell.minimum_image(wrapped_pos - unwrapped_pos)),
+                np.zeros((3,), dtype=np.float32),
+                atol=1.0e-5,
+            )
+
+        # Verify VJP force redistribution under periodic cell matches unwrapped VJP.
+        vs_force = mx.array([0.3, -0.7, 1.1], dtype=mx.float32)
+        for site in (oop, local):
+            manager = VirtualSiteManager((site,), n_real_atoms=3)
+            unwrapped_ext = manager.extend_positions(mx.array(unwrapped))
+            wrapped_ext = manager.extend_positions(mx.array(wrapped), cell=cell)
+            forces = mx.zeros((4, 3), dtype=mx.float32).at[3].add(vs_force)
+            expected_real = manager.redistribute_forces(forces, unwrapped_ext)
+            periodic_real = manager.redistribute_forces(forces, wrapped_ext, cell=cell)
+            np.testing.assert_allclose(
+                np.asarray(periodic_real),
+                np.asarray(expected_real),
+                atol=1.0e-5,
+            )
+
+    def test_simulate_nvt_periodic_virtual_site_matches_interior_water(self):
+        class PeriodicProbeForce:
+            name = "periodic_probe"
+            supports_virial = True
+
+            def energy_forces(self, positions, cell=None, pairs=None):
+                del pairs
+                # Distance between O (index 0) and M site (index 3) via minimum image.
+                delta = positions[3] - positions[0]
+                if cell is not None:
+                    delta = cell.minimum_image(delta)
+                energy = 0.5 * mx.sum(delta * delta)
+                forces = mx.zeros_like(positions)
+                forces = forces.at[3].add(-delta)
+                forces = forces.at[0].add(delta)
+                return energy, forces
+
+        cell = Cell.cubic(10.0)
+        ideal = tip4p_ew_reference_positions()
+        interior_real = ideal[:3] + np.asarray([3.0, 5.0, 5.0], dtype=np.float32)
+        boundary_real = np.asarray(
+            cell.wrap(mx.array(ideal[:3] + np.asarray([9.95, 5.0, 5.0], dtype=np.float32))),
+            dtype=np.float32,
+        )
+        manager = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), n_real_atoms=3)
+        config = SimulationConfig(steps=0, pressure_diagnostics=False, virtual_sites=manager)
+        thermostat = LangevinThermostat(temperature=0.0, friction=0.0, seed=1)
+
+        interior_result = simulate_nvt(
+            interior_real,
+            np.zeros_like(interior_real),
+            cell=cell,
+            force_terms=PeriodicProbeForce(),
+            config=config,
+            thermostat=thermostat,
+        )
+        boundary_result = simulate_nvt(
+            boundary_real,
+            np.zeros_like(boundary_real),
+            cell=cell,
+            force_terms=PeriodicProbeForce(),
+            config=config,
+            thermostat=thermostat,
+        )
+
+        np.testing.assert_allclose(
+            np.asarray(boundary_result.potential_energy),
+            np.asarray(interior_result.potential_energy),
+            atol=1.0e-6,
+        )
+        np.testing.assert_allclose(
+            np.asarray(boundary_result.final_state.forces),
+            np.asarray(interior_result.final_state.forces),
+            atol=1.0e-6,
+        )

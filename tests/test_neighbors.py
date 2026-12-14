@@ -2,8 +2,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.cell_list import build_periodic_cell_list, build_periodic_pair_list
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
+from mlx_atomistic.interaction_engine import _cell_atom_order
 from mlx_atomistic.md import LennardJonesPotential, simulate
 from mlx_atomistic.neighbors import (
     _MLX_CELL_TILE_REBUILD_PROFILE_STAGES,
@@ -1165,3 +1167,48 @@ def test_neighbor_list_simulation_runs():
     )
 
     assert np.isfinite(np.array(result.total_energy)).all()
+
+
+def test_spatial_binners_clamp_unwrapped_negative_boundary_coordinates():
+    pos = np.float32(-192.0 - 5 * 2**-16)
+    length = np.float32(64.0 + 3 * 2**-17)
+    wrapped = np.float32(pos - np.floor(pos / length) * length)
+    assert float(wrapped) < 0.0
+    assert int(np.floor(wrapped / length * np.int32(16))) == -1
+
+    positions = np.asarray(
+        [
+            [pos, pos, pos],
+            [np.float32(1.0), np.float32(0.0), np.float32(0.0)],
+            [np.float32(length / 2.0), np.float32(length / 2.0), np.float32(length / 2.0)],
+        ],
+        dtype=np.float32,
+    )
+    cell = Cell.orthorhombic([float(length), float(length), float(length)])
+    cutoff = 3.0
+    skin = 1.0
+    search_radius = cutoff + skin
+
+    cell_list = build_periodic_cell_list(positions, cell, search_radius=search_radius)
+    for key in cell_list.bins:
+        assert all(0 <= axis < count for axis, count in zip(key, cell_list.n_cells, strict=True))
+
+    pair_list, _ = build_periodic_pair_list(positions, cell, search_radius=search_radius)
+    assert {tuple(pair) for pair in pair_list.tolist()} == {(0, 1)}
+
+    for backend in ("periodic_cell_list", "mlx_cell_pairs", "mlx_cell_blocks", "mlx_cell_tiles"):
+        neighbors = build_neighbor_list(
+            positions,
+            cell,
+            cutoff=cutoff,
+            skin=skin,
+            backend=backend,
+        )
+        assert _neighbor_pair_set(neighbors) == {(0, 1)}
+
+    order = _cell_atom_order(
+        positions,
+        np.asarray([length, length, length], dtype=np.float32),
+        search_radius=search_radius,
+    )
+    assert sorted(order.tolist()) == [0, 1, 2]

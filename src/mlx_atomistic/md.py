@@ -418,6 +418,7 @@ def _potential_energy_for_virial(
             evaluation_positions = _neighbor_evaluation_positions(
                 positions,
                 virtual_sites,
+                cell=cell,
             )
             candidate_manager = NeighborListManager(
                 cell,
@@ -1078,6 +1079,7 @@ def _diagnostic_from_terms(
     virtual_sites: VirtualSiteManager | None = None,
     virial_mode: str | None = None,
     masses: mx.array | None = None,
+    molecule_ids: object | None = None,
     cutoff_strain_pairs: mx.array | None = None,
 ) -> tuple[mx.array, mx.array, dict[str, mx.array], mx.array | None]:
     request = (
@@ -1093,6 +1095,7 @@ def _diagnostic_from_terms(
         pairs=pairs,
         virtual_sites=virtual_sites,
         masses=masses,
+        molecule_ids=molecule_ids,
         named_force_terms=force_terms,
         cutoff_strain_pairs=cutoff_strain_pairs,
     )
@@ -1111,6 +1114,7 @@ def _make_energy_forces_by_term_evaluator(
     virtual_sites: VirtualSiteManager | None = None,
     virial_mode: str | None = None,
     masses: mx.array | None = None,
+    molecule_ids: object | None = None,
     cutoff_strain_pairs: mx.array | None = None,
 ):
     unnamed_terms = tuple(term for _, term in force_terms)
@@ -1129,6 +1133,7 @@ def _make_energy_forces_by_term_evaluator(
             pairs=pairs,
             virtual_sites=virtual_sites,
             masses=masses,
+            molecule_ids=molecule_ids,
             named_force_terms=force_terms,
             cutoff_strain_pairs=cutoff_strain_pairs,
         )
@@ -1589,6 +1594,7 @@ def _eval_step_state(
     evaluate_sampled_state: bool = True,
     runtime_sync: _RuntimeSyncRecorder | None = None,
     sync_reason: str = "diagnostic",
+    extra_values: tuple[mx.array, ...] = (),
 ) -> float:
     state_values = (state.positions, state.velocities) if evaluate_sampled_state else ()
     values = (
@@ -1602,6 +1608,7 @@ def _eval_step_state(
         pressure_value,
         constraint_error,
         *energy_by_term.values(),
+        *extra_values,
     )
     if runtime_sync is not None:
         return runtime_sync.record_sync(sync_reason, *values)
@@ -1618,6 +1625,7 @@ def _eval_runtime_state(
     evaluate_sampled_state: bool = True,
     runtime_sync: _RuntimeSyncRecorder | None = None,
     sync_reason: str = "failure_check",
+    extra_values: tuple[mx.array, ...] = (),
 ) -> float:
     state_values = (state.positions, state.velocities) if evaluate_sampled_state else ()
     values = (
@@ -1625,6 +1633,7 @@ def _eval_runtime_state(
         state.forces,
         potential_energy,
         constraint_error,
+        *extra_values,
     )
     if runtime_sync is not None:
         return runtime_sync.record_sync(sync_reason, *values)
@@ -2011,7 +2020,7 @@ def simulate_nve(
         velocities = constraints.apply_velocities(positions, velocities, masses, cell)
     temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
 
-    eval_positions = _neighbor_evaluation_positions(positions, virtual_sites)
+    eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
     neighbor_list = (
         neighbor_manager.update(eval_positions) if neighbor_manager is not None else None
     )
@@ -2177,7 +2186,7 @@ def simulate_nve(
                 cell,
             )
 
-        eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites)
+        eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
         neighbor_list = (
             neighbor_manager.update(eval_positions) if neighbor_manager is not None else None
         )
@@ -2400,7 +2409,7 @@ def simulate_nve(
         constraint_max_error=mx.stack(constraint_errors),
         final_state=state,
         nonbonded_report=_nonbonded_runtime_report(
-            _neighbor_evaluation_positions(state.positions, virtual_sites),
+            _neighbor_evaluation_positions(state.positions, virtual_sites, cell=cell),
             neighbor_manager=neighbor_manager,
             neighbor_list=None if neighbor_manager is None else neighbor_manager.neighbor_list,
             force_evaluation_wall_seconds=force_evaluation_wall_seconds,
@@ -2476,6 +2485,7 @@ def _simulate_nvt(
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     initial_diagnostics: _NVTBoundaryDiagnostics | None = None,
     defer_final_diagnostics: bool = False,
+    molecule_ids: object | None = None,
 ) -> NVTResult:
     """Run the NVT core with optional NPT boundary-diagnostic reuse."""
 
@@ -2542,7 +2552,7 @@ def _simulate_nvt(
             )
     temperature_dof = _temperature_degrees_of_freedom(positions, constraints)
 
-    eval_positions = _neighbor_evaluation_positions(positions, virtual_sites)
+    eval_positions = _neighbor_evaluation_positions(positions, virtual_sites, cell=cell)
     neighbor_started = None if route_profiler is None else route_profiler.start()
     if neighbor_manager is None:
         neighbor_list = None
@@ -2614,6 +2624,7 @@ def _simulate_nvt(
         virtual_sites=virtual_sites,
         virial_mode=(config.pressure_virial_mode if config.pressure_diagnostics else None),
         masses=masses,
+        molecule_ids=molecule_ids,
         cutoff_strain_pairs=cutoff_strain_pairs,
     )
     energy_forces = _make_energy_forces_evaluator(
@@ -2769,6 +2780,7 @@ def _simulate_nvt(
             cell=cell,
             kinetic_energy_scale=config.kinetic_energy_scale,
             enabled=config.pressure_diagnostics,
+            molecule_ids=molecule_ids,
         )
     else:
         virial = initial_diagnostics.virial_tensor
@@ -2953,6 +2965,7 @@ def _simulate_nvt(
                                 config.pressure_virial_mode if config.pressure_diagnostics else None
                             ),
                             masses=masses,
+                            molecule_ids=molecule_ids,
                             cutoff_strain_pairs=cutoff_strain_pairs,
                         )
                     fe_wall += perf_counter() - force_start
@@ -3019,6 +3032,7 @@ def _simulate_nvt(
                                 cell=cell,
                                 kinetic_energy_scale=config.kinetic_energy_scale,
                                 enabled=config.pressure_diagnostics,
+                                molecule_ids=molecule_ids,
                             )
                         )
                     virials.append(virial)
@@ -3237,7 +3251,7 @@ def _simulate_nvt(
                     route_profiler,
                 )
 
-        eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites)
+        eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
         deferred_final = defer_final_diagnostics and local_step == config.steps
         full_diagnostic_step = diagnostic_step and not deferred_final
         speculative_probe = None
@@ -3351,6 +3365,7 @@ def _simulate_nvt(
                 virtual_sites=virtual_sites,
                 virial_mode=(config.pressure_virial_mode if config.pressure_diagnostics else None),
                 masses=masses,
+                molecule_ids=molecule_ids,
                 cutoff_strain_pairs=cutoff_strain_pairs,
             )
         elif deferred_final:
@@ -3468,21 +3483,25 @@ def _simulate_nvt(
             step=current_step,
             time=current_time,
         )
-        if isinstance(thermostat, LangevinThermostat):
-            thermostat_metadata = _thermostat_metadata(
-                thermostat,
-                dof=temperature_dof,
-                boltzmann_constant=config.boltzmann_constant,
-                rng_step_offset=rng_step_offset + local_step,
-            )
-        else:
-            thermostat_metadata = _thermostat_metadata(
-                thermostat,
-                dof=temperature_dof,
-                boltzmann_constant=config.boltzmann_constant,
-                chain_position=float(np.asarray(nh_chain_position)),
-                chain_velocity=float(np.asarray(nh_chain_velocity)),
-            )
+        needs_thermostat_metadata = local_step == config.steps or (
+            bool(reporters_tuple) and (sample_step or diagnostic_step)
+        )
+        if needs_thermostat_metadata:
+            if isinstance(thermostat, LangevinThermostat):
+                thermostat_metadata = _thermostat_metadata(
+                    thermostat,
+                    dof=temperature_dof,
+                    boltzmann_constant=config.boltzmann_constant,
+                    rng_step_offset=rng_step_offset + local_step,
+                )
+            else:
+                thermostat_metadata = _thermostat_metadata(
+                    thermostat,
+                    dof=temperature_dof,
+                    boltzmann_constant=config.boltzmann_constant,
+                    chain_position=float(np.asarray(nh_chain_position)),
+                    chain_velocity=float(np.asarray(nh_chain_velocity)),
+                )
         if post_integration_started is not None:
             route_profiler.finish(
                 "integration_thermostat",
@@ -3554,6 +3573,7 @@ def _simulate_nvt(
                     cell=cell,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     enabled=config.pressure_diagnostics,
+                    molecule_ids=molecule_ids,
                 )
             virials.append(virial)
             pressure_tensors.append(pressure_tensor_value)
@@ -3585,6 +3605,11 @@ def _simulate_nvt(
                 runtime_sync=runtime_sync,
             )
         if current_step % config.evaluation_interval == 0 or local_step == config.steps:
+            thermostat_eval_values = (
+                (nh_chain_position, nh_chain_velocity)
+                if isinstance(thermostat, NoseHooverThermostat)
+                else ()
+            )
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
                     state,
@@ -3599,6 +3624,7 @@ def _simulate_nvt(
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="diagnostic",
+                    extra_values=thermostat_eval_values,
                 )
             else:
                 _eval_runtime_state(
@@ -3608,6 +3634,7 @@ def _simulate_nvt(
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="failure_check",
+                    extra_values=thermostat_eval_values,
                 )
 
     potential_energy_series = mx.stack(potential_energies)
@@ -3638,7 +3665,7 @@ def _simulate_nvt(
         target_temperature=thermostat.temperature,
         thermostat_metadata=thermostat_metadata,
         nonbonded_report=_nonbonded_runtime_report(
-            _neighbor_evaluation_positions(state.positions, virtual_sites),
+            _neighbor_evaluation_positions(state.positions, virtual_sites, cell=cell),
             neighbor_manager=neighbor_manager,
             neighbor_list=None if neighbor_manager is None else neighbor_manager.neighbor_list,
             force_evaluation_wall_seconds=force_evaluation_wall_seconds,
@@ -3803,6 +3830,7 @@ def simulate_npt(
             reporters=buffered_events.append,
             initial_diagnostics=boundary_diagnostics,
             defer_final_diagnostics=should_attempt,
+            molecule_ids=molecule_labels,
         )
         _materialize_npt_segment(segment)
         mx.clear_cache()
@@ -3841,6 +3869,7 @@ def simulate_npt(
                 constraints=constraints,
                 config=segment_config,
                 neighbor_manager=neighbor_manager,
+                molecule_ids=molecule_labels,
             )
             current_cell = final_cell
             accepted_count += int(accepted)
@@ -4146,10 +4175,15 @@ def _npt_production_with_final_barostat_state(
     constraints: DistanceConstraints | None,
     config: SimulationConfig,
     neighbor_manager: NeighborListManager | None,
+    molecule_ids: object | None = None,
 ) -> NVTResult:
     virtual_sites = config.virtual_sites
     named_terms = _named_force_terms(force_terms)
-    eval_positions = _neighbor_evaluation_positions(final_state.positions, virtual_sites)
+    eval_positions = _neighbor_evaluation_positions(
+        final_state.positions,
+        virtual_sites,
+        cell=final_cell,
+    )
     if neighbor_manager is not None:
         _validate_neighbor_manager_cell(neighbor_manager, final_cell)
         neighbor_list = neighbor_manager.neighbor_list
@@ -4178,6 +4212,7 @@ def _npt_production_with_final_barostat_state(
             virtual_sites=virtual_sites,
             virial_mode=config.pressure_virial_mode,
             masses=final_state.masses,
+            molecule_ids=molecule_ids,
             cutoff_strain_pairs=cutoff_strain_pairs,
         )
     else:
@@ -4210,6 +4245,7 @@ def _npt_production_with_final_barostat_state(
         cell=final_cell,
         kinetic_energy_scale=config.kinetic_energy_scale,
         enabled=config.pressure_diagnostics,
+        molecule_ids=molecule_ids,
     )
     constraint_error = (
         _zero_constraint_error(final_state.positions)
@@ -4333,7 +4369,11 @@ def _attempt_barostat_move(
                 proposed_cell,
             )
 
-    proposed_eval_positions = _neighbor_evaluation_positions(proposed_positions, virtual_sites)
+    proposed_eval_positions = _neighbor_evaluation_positions(
+        proposed_positions,
+        virtual_sites,
+        cell=proposed_cell,
+    )
     current_force_terms = _cell_bound_force_terms(
         force_terms,
         cell,
