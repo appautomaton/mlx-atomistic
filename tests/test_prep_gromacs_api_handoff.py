@@ -206,7 +206,7 @@ def test_gromacs_top_continuations_defaults3_atoms67_cgnr0_and_system_titles(
             rtol=1e-6,
         )
 
-    # Identical gro_path and coords_path succeeds; conflicting or missing paths fail cleanly.
+    # Identical gro_path and coords_path succeed, while conflicting or missing paths fail cleanly.
     same = import_gromacs_top_gro(top_path=top, gro_path=gro, coords_path=gro)
     assert same.atom_count == 4
     with pytest.raises(TopologyImportError, match="gromacs_missing_coordinates"):
@@ -440,3 +440,115 @@ def test_end_to_end_configure_prepared_pme_and_simulation_bundle_nvt() -> None:
     assert np.all(np.isfinite(np.asarray(result.potential_energy)))
     assert np.all(np.isfinite(np.asarray(result.final_state.positions)))
     assert float(np.max(np.asarray(result.constraint_max_error))) < 1.0e-4
+
+
+def test_gromacs_system_directive_still_rejects_unexpanded_cpp_directives(tmp_path: Path) -> None:
+    from mlx_atomistic.prep import TopologyImportError, import_gromacs_top_gro
+
+    gro = FIXTURE_ROOT / "native-mini.gro"
+    cpp_after_sys = tmp_path / "cpp-after-system.top"
+    base_top = (FIXTURE_ROOT / "native-mini.top").read_text()
+    injected = base_top.replace(
+        "[ molecules ]",
+        '#include "sneaky.itp"\n\n[ molecules ]',
+    )
+    cpp_after_sys.write_text(injected)
+    with pytest.raises(
+        TopologyImportError,
+        match="unsupported_terms:gromacs_preprocessor_directive:include",
+    ):
+        import_gromacs_top_gro(top_path=cpp_after_sys, gro_path=gro)
+
+
+def test_errors_multi_code_prose_extraction_and_pme_edge_cases() -> None:
+    from mlx_atomistic.md import LangevinThermostat, MonteCarloBarostat, simulate_npt, simulate_nve
+    from mlx_atomistic.prep import (
+        TopologyImportError,
+        build_mlx_simulation_bundle,
+        configure_prepared_pme,
+        import_gromacs_top_gro,
+        initialize_velocities,
+    )
+    from mlx_atomistic.prep._errors import extract_unsupported_term_names
+
+    assert extract_unsupported_term_names(
+        "blocked: unsupported_terms:amber_cap,amber_perturbation"
+    ) == ("amber_cap", "amber_perturbation")
+
+    multi_err = TopologyImportError(
+        "blocked import",
+        codes=("amber_cap", "amber_perturbation"),
+        label="AMBER prmtop",
+        detail="multiple unsupported flags",
+    )
+    assert "blocked import (multiple unsupported flags)" in str(multi_err)
+    assert "code: amber_cap |" not in str(multi_err)
+    assert multi_err.blocker_string == "unsupported_terms:amber_cap,amber_perturbation"
+
+    prepared = import_gromacs_top_gro(
+        top_path=FIXTURE_ROOT / "native-mini.top",
+        coords_path=FIXTURE_ROOT / "native-mini.gro",
+    )
+
+    # Triclinic cell_matrix rejection and oversized cutoff rejection.
+    triclinic = replace(
+        prepared,
+        cell_matrix=np.asarray(
+            [[25.0, 0.0, 0.0], [4.0, 25.0, 0.0], [0.0, 0.0, 25.0]],
+            dtype=np.float32,
+        ),
+    )
+    with pytest.raises(ValueError, match="orthorhombic"):
+        configure_prepared_pme(triclinic)
+    with pytest.raises(ValueError, match="cutoff"):
+        configure_prepared_pme(prepared, cutoff=50.0)
+    with pytest.raises(ValueError, match="integers"):
+        configure_prepared_pme(prepared, grid_shape=(16, 16, True))  # type: ignore[arg-type]
+
+    # Pre-existing `report["electrostatics"] = "cutoff"` is cleared and non-neutral selects plasma.
+    stale_meta = replace(
+        prepared.metadata,
+        compatibility_report={
+            **prepared.metadata.compatibility_report,
+            "electrostatics": "cutoff",
+        },
+    )
+    charged_charges = np.asarray(prepared.charges, dtype=np.float32).copy()
+    charged_charges[0] += 1.0
+    charged = replace(prepared, metadata=stale_meta, charges=charged_charges)
+    pme_charged = configure_prepared_pme(charged, cutoff=9.0)
+    assert "electrostatics" not in pme_charged.metadata.compatibility_report
+    assert str(pme_charged.pme_background_policy[0]) == "uniform_neutralizing_plasma"
+
+    bundle = build_mlx_simulation_bundle(pme_charged)
+    vel = initialize_velocities(
+        pme_charged,
+        np.asarray(bundle.system.masses, dtype=np.float32),
+        temperature=300.0,
+        seed=11,
+        kinetic_energy_scale=bundle.unit_system.kinetic_energy_scale,
+        boltzmann_constant=bundle.unit_system.boltzmann_constant,
+    )
+    nve_res = simulate_nve(
+        bundle.system.positions,
+        vel,
+        masses=bundle.system.masses,
+        cell=bundle.system.cell,
+        force_terms=bundle.force_terms,
+        constraints=bundle.constraints,
+        config=bundle.simulation_config(dt=0.001, steps=2),
+    )
+    assert np.all(np.isfinite(np.asarray(nve_res.potential_energy)))
+
+    npt_res = simulate_npt(
+        bundle.system.positions,
+        vel,
+        masses=bundle.system.masses,
+        cell=bundle.system.cell,
+        force_terms=bundle.force_terms,
+        constraints=bundle.constraints,
+        config=bundle.simulation_config(dt=0.001, steps=2),
+        thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=11),
+        barostat=MonteCarloBarostat(pressure=1.0, temperature=300.0, interval=1, seed=13),
+    )
+    assert np.all(np.isfinite(np.asarray(npt_res.potential_energy)))

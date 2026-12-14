@@ -54,12 +54,16 @@ def _extract_prefixed_codes(raw_text: str) -> tuple[str, ...]:
     if text.startswith(_UNSUPPORTED_PREFIX):
         payload = text.removeprefix(_UNSUPPORTED_PREFIX)
         return tuple(term.strip() for term in payload.split(",") if term.strip())
-    tokens = [
-        tok.removeprefix(_UNSUPPORTED_PREFIX).strip("[]()")
-        for tok in text.replace(",", " ").split()
-        if tok.startswith(_UNSUPPORTED_PREFIX)
-    ]
-    return tuple(tok for tok in tokens if tok)
+    tokens: list[str] = []
+    for word in text.split():
+        cleaned_word = word.strip("[]()")
+        if cleaned_word.startswith(_UNSUPPORTED_PREFIX):
+            payload = cleaned_word.removeprefix(_UNSUPPORTED_PREFIX)
+            for item in payload.split(","):
+                term = item.strip().strip("[]()")
+                if term:
+                    tokens.append(term)
+    return tuple(tokens)
 
 
 class TopologyImportError(ValueError):
@@ -82,11 +86,12 @@ class TopologyImportError(ValueError):
         inferred_codes = _extract_prefixed_codes(message) if message else ()
         legacy_codes = _extract_prefixed_codes(legacy_blocker) if legacy_blocker else ()
 
+        clean_code = None if code is None else (code.strip() or None)
         resolved_codes: tuple[str, ...]
         if codes is not None:
             resolved_codes = tuple(str(item).strip() for item in codes if str(item).strip())
-        elif code is not None:
-            resolved_codes = (code.strip(),) if code.strip() else ()
+        elif clean_code is not None:
+            resolved_codes = (clean_code,)
         elif inferred_codes:
             resolved_codes = inferred_codes
         else:
@@ -94,7 +99,9 @@ class TopologyImportError(ValueError):
 
         self.codes: tuple[str, ...] = resolved_codes
         self.code: str | None = (
-            code if code is not None else (resolved_codes[0] if resolved_codes else None)
+            clean_code
+            if clean_code is not None
+            else (resolved_codes[0] if resolved_codes else None)
         )
         self.category: ImportErrorCategory = (
             category
@@ -131,14 +138,24 @@ class TopologyImportError(ValueError):
             location_parts.append(f"({self.section})")
 
         header = f"{subject} {' '.join(location_parts)}".strip() if location_parts else subject
-        body = f"{header}: {self.detail}" if self.detail else header
+        if self.label and base_message and self.detail:
+            effective_detail: str | None = f"{base_message} ({self.detail})"
+        elif self.detail:
+            effective_detail = self.detail
+        elif self.label and base_message:
+            effective_detail = base_message
+        else:
+            effective_detail = None
+        body = f"{header}: {effective_detail}" if effective_detail else header
 
         trailers: list[str] = []
-        if self.code and (
+        joined_codes = ",".join(self.codes)
+        if self.codes and (
             self.legacy_blocker is None
-            or self.legacy_blocker != f"{_UNSUPPORTED_PREFIX}{self.code}"
+            or self.legacy_blocker != f"{_UNSUPPORTED_PREFIX}{joined_codes}"
         ):
-            trailers.append(f"code: {self.code}")
+            label_key = "code" if len(self.codes) == 1 else "codes"
+            trailers.append(f"{label_key}: {joined_codes}")
         if self.legacy_blocker and self.legacy_blocker not in body:
             trailers.append(self.legacy_blocker)
         if trailers:

@@ -577,9 +577,7 @@ def _read_gromacs_topology(path: Path) -> GromacsTopology:
         if molecule_name not in molecule_types:
             raise _gromacs_top_error(
                 code="gromacs_missing_moleculetype",
-                legacy_blocker=(
-                    f"unsupported_terms:gromacs_missing_moleculetype:{molecule_name}"
-                ),
+                legacy_blocker=(f"unsupported_terms:gromacs_missing_moleculetype:{molecule_name}"),
                 detail=f"undefined moleculetype {molecule_name!r} referenced in [ molecules ]",
                 path=path,
                 line_number=line_number,
@@ -648,7 +646,31 @@ def _gromacs_sections(path: Path) -> tuple[GromacsSection, ...]:
                     section=current_name,
                 )
             continue
+        _GROMACS_CPP_DIRECTIVES = {
+            "include",
+            "define",
+            "undef",
+            "ifdef",
+            "ifndef",
+            "if",
+            "elif",
+            "else",
+            "endif",
+        }
         if current_name == "system":
+            if line.startswith("#"):
+                lead_kw = line.split(maxsplit=1)[0].lstrip("#").lower()
+                if lead_kw in _GROMACS_CPP_DIRECTIVES:
+                    raise _gromacs_top_error(
+                        code=f"gromacs_preprocessor_directive:{lead_kw}",
+                        legacy_blocker=(
+                            f"unsupported_terms:gromacs_preprocessor_directive:{lead_kw}"
+                        ),
+                        detail=f"unexpanded preprocessor directive #{lead_kw}",
+                        path=path,
+                        line_number=line_number,
+                        section=current_name,
+                    )
             current_lines.append((line_number, line))
             continue
         if line.startswith("#"):
@@ -1014,9 +1036,7 @@ def _parse_gromacs_atoms(
             raise _gromacs_top_error(
                 code="gromacs_malformed_atoms",
                 legacy_blocker="unsupported_terms:gromacs_malformed_atoms",
-                detail=(
-                    f"invalid atom numbering, residue_id={residue_id}, or cgnr={charge_group}"
-                ),
+                detail=(f"invalid atom numbering, residue_id={residue_id}, or cgnr={charge_group}"),
                 path=path,
                 line_number=line_number,
                 section=section.name,
@@ -1641,6 +1661,7 @@ def _expand_gromacs_topology(
                 molecule,
                 topology.atomtypes,
                 topology.defaults,
+                path=path,
             )
             exception_cache[molecule_name] = cached_exceptions
         local_exceptions, local_pair_count, local_exclusion_count = cached_exceptions
@@ -1696,7 +1717,6 @@ def _expand_gromacs_topology(
             atom_offset += len(molecule.atoms)
             residue_offset += local_residue_span
 
-    del path
     exception_pairs = np.asarray(sorted(exceptions), dtype=np.int32).reshape((-1, 2))
     exception_values = [exceptions[tuple(pair)] for pair in exception_pairs.tolist()]
     coefficients = np.asarray(rb_coefficients, dtype=np.float32).reshape((-1, 6))
@@ -1751,6 +1771,8 @@ def _gromacs_exceptions(
     molecule: GromacsMoleculeType,
     atomtypes: Mapping[str, GromacsAtomType],
     defaults: GromacsDefaults,
+    *,
+    path: Path | None = None,
 ) -> tuple[dict[tuple[int, int], tuple[float, float, float]], int, int]:
     excluded = set(molecule.exclusions)
     if molecule.nrexcl > 0:
@@ -1772,6 +1794,7 @@ def _gromacs_exceptions(
             sigma,
             epsilon,
             qprod,
+            path=path,
             line_number=molecule.header_line,
             section="pairs",
         )
@@ -1845,8 +1868,7 @@ def _read_gromacs_gro(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, n
             path=path,
             line_number=len(lines),
             detail=(
-                f"expected at least {atom_count + 3} lines for {atom_count} atoms, "
-                f"got {len(lines)}"
+                f"expected at least {atom_count + 3} lines for {atom_count} atoms, got {len(lines)}"
             ),
             legacy_blocker="unsupported_terms:gromacs_malformed_gro",
         )

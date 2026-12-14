@@ -36,21 +36,15 @@ from mlx_atomistic.prep.io import (
 )
 from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.prep.topology_import import (
-    TopologyImportError as _LegacyTopologyImportError,
-)
-from mlx_atomistic.prep.topology_import import (
     import_amber_prmtop,
     import_charmm_psf,
 )
 
 TopologyImportError = _StructuredTopologyImportError
-_TOPOLOGY_IMPORT_ERRORS = (_StructuredTopologyImportError, _LegacyTopologyImportError)
 
 GPCRMD_DATA_DOWNLOAD_DOCS_URL = "https://gpcrmd-docs.readthedocs.io/en/latest/data-download.html"
 GPCRMD_API_DOCS_URL = "https://gpcrmd-docs.readthedocs.io/en/latest/api.html"
-GPCRMD_DYNAMICS_METADATA_URL_TEMPLATE = (
-    "https://www.gpcrmd.org/api/search_dyn/info/{dynamics_id}"
-)
+GPCRMD_DYNAMICS_METADATA_URL_TEMPLATE = "https://www.gpcrmd.org/api/search_dyn/info/{dynamics_id}"
 GPCRMD_FILE_DOWNLOAD_REQUIRES_ACCOUNT = True
 GPCRMD_IMPORT_REPORT_NAME = "gpcrmd_import_report.json"
 GPCRMD_WORKLOAD_MANIFEST_NAME = "mlx-workload-manifest.json"
@@ -151,9 +145,7 @@ class GPCRmdFile:
                 None if payload.get("format_hint") is None else str(payload["format_hint"])
             ),
             filename_hint=(
-                None
-                if payload.get("filename_hint") is None
-                else str(payload["filename_hint"])
+                None if payload.get("filename_hint") is None else str(payload["filename_hint"])
             ),
         )
 
@@ -308,18 +300,14 @@ class GPCRmdReadinessInventory:
             "dynamics_id": self.dynamics_id,
             "target_decision": dict(self.target_decision),
             "required_files": [dict(item) for item in self.required_files],
-            "optional_analysis_features": [
-                dict(item) for item in self.optional_analysis_features
-            ],
+            "optional_analysis_features": [dict(item) for item in self.optional_analysis_features],
             "system_components": dict(self.system_components),
             "required_force_terms": [dict(item) for item in self.required_force_terms],
             "box": dict(self.box),
             "constraints": dict(self.constraints),
             "exceptions": dict(self.exceptions),
             "protocol_requirements": dict(self.protocol_requirements),
-            "first_engine_blockers": [
-                dict(item) for item in self.first_engine_blockers
-            ],
+            "first_engine_blockers": [dict(item) for item in self.first_engine_blockers],
             "validation_gaps": list(self.validation_gaps),
             "missing_input": list(self.missing_input),
         }
@@ -486,9 +474,7 @@ class GPCRmdTarget:
                 else float(payload["accumulated_time_us"])
             ),
             periodic_box_expected=bool(payload.get("periodic_box_expected", False)),
-            files=tuple(
-                GPCRmdFile.from_json_dict(item) for item in payload.get("files", [])
-            ),
+            files=tuple(GPCRmdFile.from_json_dict(item) for item in payload.get("files", [])),
             reference_urls=tuple(str(item) for item in payload.get("reference_urls", [])),
             selection_reason=str(payload.get("selection_reason", "")),
             notes=tuple(str(item) for item in payload.get("notes", [])),
@@ -758,11 +744,7 @@ def prepare_gpcrmd_artifact(
             prepared = load_prepared_system(output)
             target = select_gpcrmd_target(
                 attempt.target_id,
-                targets=(
-                    load_gpcrmd_targets(registry_path)
-                    if registry_path is not None
-                    else None
-                ),
+                targets=(load_gpcrmd_targets(registry_path) if registry_path is not None else None),
             )
             workload = build_gpcrmd_mlx_workload_manifest(
                 prepared,
@@ -891,9 +873,7 @@ def build_gpcrmd_mlx_workload_manifest(
         "nbfix_type_sigma",
         "nbfix_type_epsilon",
     )
-    force_hashes = {
-        name: gpcrmd_array_hash(getattr(prepared, name)) for name in force_array_names
-    }
+    force_hashes = {name: gpcrmd_array_hash(getattr(prepared, name)) for name in force_array_names}
     exception_parameter_hash = _gpcrmd_payload_hash(
         {
             "charge_product": gpcrmd_array_hash(
@@ -954,9 +934,7 @@ def build_gpcrmd_mlx_workload_manifest(
             "fixed_cell": bool(protocol.get("fixed_cell", False)),
         },
         "source": {
-            "manifest_path": (
-                None if source_manifest_path is None else str(source_manifest_path)
-            ),
+            "manifest_path": (None if source_manifest_path is None else str(source_manifest_path)),
             "manifest": metadata.source.get("gpcrmd_source_manifest"),
             "target_url": target.source_url,
             "parser": metadata.source.get("parser", "native_charmm_psf"),
@@ -1023,15 +1001,9 @@ def build_gpcrmd_mlx_workload_manifest(
                 "urey_bradley_terms": int(prepared.urey_bradley_terms.shape[0]),
                 "charmm_cmap_terms": int(prepared.charmm_cmap_terms.shape[0]),
                 "constraints": int(prepared.constraints.shape[0]),
-                "nonbonded_exclusions": int(
-                    exception_details.get("excluded_pair_count", -1)
-                ),
-                "charmm_14_exceptions": int(
-                    exception_details.get("one_four_pair_count", -1)
-                ),
-                "nonbonded_exceptions": int(
-                    prepared.nonbonded_exception_pairs.shape[0]
-                ),
+                "nonbonded_exclusions": int(exception_details.get("excluded_pair_count", -1)),
+                "charmm_14_exceptions": int(exception_details.get("one_four_pair_count", -1)),
+                "nonbonded_exceptions": int(prepared.nonbonded_exception_pairs.shape[0]),
                 "nbfix_applicable_type_pairs": int(prepared.nbfix_type_pairs.shape[0]),
             },
             "force_array_hashes": force_hashes,
@@ -1079,9 +1051,7 @@ def build_gpcrmd_mlx_workload_manifest(
             ),
             "distance_source": constraints_source.get("geometry_source"),
             "tolerance": constraints_source.get("tolerance"),
-            "source_constrained_x_h_bonds": constraints_source.get(
-                "constrained_x_h_bonds"
-            ),
+            "source_constrained_x_h_bonds": constraints_source.get("constrained_x_h_bonds"),
             "source_rigid_water_count": constraints_source.get("rigid_water_count"),
         },
         "hydrogen_mass_repartitioning": hmr,
@@ -1091,15 +1061,11 @@ def build_gpcrmd_mlx_workload_manifest(
             "switching": nonbonded.get("switching"),
             "switch_distance_angstrom": nonbonded.get("switch_distance"),
             "exclusion_count": int(exception_details.get("excluded_pair_count", -1)),
-            "one_four_exception_count": int(
-                exception_details.get("one_four_pair_count", -1)
-            ),
+            "one_four_exception_count": int(exception_details.get("one_four_pair_count", -1)),
             "exception_count": int(prepared.nonbonded_exception_pairs.shape[0]),
             "nbxmod": exception_details.get("nbxmod"),
             "e14fac": exception_details.get("e14fac"),
-            "electrostatic_14_scale": exception_details.get(
-                "electrostatic_14_scale"
-            ),
+            "electrostatic_14_scale": exception_details.get("electrostatic_14_scale"),
         },
         "pme": {
             **pme_arrays,
@@ -1115,13 +1081,9 @@ def build_gpcrmd_mlx_workload_manifest(
             "topology_pair_policy": "lazy",
             "eager_nonbonded_pair_limit": 0,
             "neighbor_backend": (
-                "mlx_interaction32"
-                if uses_interaction32_runtime
-                else "mlx_cell_pairs"
+                "mlx_interaction32" if uses_interaction32_runtime else "mlx_cell_pairs"
             ),
-            "neighbor_representation": (
-                "interaction32" if uses_interaction32_runtime else "pairs"
-            ),
+            "neighbor_representation": ("interaction32" if uses_interaction32_runtime else "pairs"),
             "fixed_cell_pme_plan_reuse": True,
             "dense_or_tiled_fallback_allowed": False,
         },
@@ -1417,8 +1379,7 @@ def _system_component_inventory(target: GPCRmdTarget) -> dict[str, Any]:
             "count": target.molecule_counts.get(str(target.membrane_composition), 0)
             if target.membrane_composition
             else 0,
-            "required_for_mlx_run": target.membrane_type.lower()
-            not in {"", "implicit", "none"},
+            "required_for_mlx_run": target.membrane_type.lower() not in {"", "implicit", "none"},
         },
         "ions": {
             "sodium": target.molecule_counts.get("Sodium ion", 0),
@@ -1442,9 +1403,7 @@ def _required_force_term_items(
                 "name": "pme_mesh_periodic_electrostatics",
                 "required": True,
                 "source": "periodic explicit water/membrane GPCRmd package",
-                "status": _term_status(
-                    "pme_mesh_periodic_electrostatics", unsupported
-                ),
+                "status": _term_status("pme_mesh_periodic_electrostatics", unsupported),
                 "first_slice": "Slice 2 plus Slice 5",
             }
         )
@@ -1599,15 +1558,13 @@ def _first_engine_blockers(
         "membrane_lipid_force_field_terms": {
             "first_slice": "Slice 3",
             "reason": (
-                "POPC membrane bonded/nonbonded terms must be represented before "
-                "import can run"
+                "POPC membrane bonded/nonbonded terms must be represented before import can run"
             ),
         },
         "popc_lipid_topology_and_parameters": {
             "first_slice": "Slice 3 plus Slice 7",
             "reason": (
-                "POPC topology and CHARMM lipid parameters must round-trip into "
-                "strict artifacts"
+                "POPC topology and CHARMM lipid parameters must round-trip into strict artifacts"
             ),
         },
         "large_periodic_system_neighbor_list_scaling": {
@@ -1763,22 +1720,13 @@ def _compatibility_with_prepared_force_terms(
         "term_counts_normalized",
         "source_topology_counts",
     )
-    extra_fields = {
-        key: prepared_report[key]
-        for key in keys
-        if key in prepared_report
-    }
+    extra_fields = {key: prepared_report[key] for key in keys if key in prepared_report}
     if not extra_fields:
         return compatibility
     unsupported_physics = list(compatibility.unsupported_physics)
-    if (
-        prepared_report.get("hydrogen_mass_repartitioning")
-        == "represented_by_masses"
-    ):
+    if prepared_report.get("hydrogen_mass_repartitioning") == "represented_by_masses":
         unsupported_physics = [
-            item
-            for item in unsupported_physics
-            if item != "hmr_or_virtual_site_policy_required"
+            item for item in unsupported_physics if item != "hmr_or_virtual_site_policy_required"
         ]
     prepared_blockers = [
         *prepared_report.get("unsupported_terms", []),
@@ -2087,8 +2035,7 @@ def _parse_gpcrmd_protocol_settings(input_path: Path, log_path: Path) -> dict[st
         r"Number of water molecules:\s*(\d+)",
     )
     constraint_counts = [
-        int(value)
-        for value in re.findall(r"Number of constraints:\s*(\d+)", log_text)
+        int(value) for value in re.findall(r"Number of constraints:\s*(\d+)", log_text)
     ]
     if not constraint_counts or len(set(constraint_counts)) != 1:
         msg = "protocol_constraint_count_missing_or_inconsistent"
@@ -2300,9 +2247,7 @@ def _apply_gpcrmd_hmr(
         )
         raise GPCRmdInspectionError(msg)
     hmr = dict(settings["hydrogen_mass_repartitioning"])
-    hydrogen_indices = np.flatnonzero(
-        np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H"
-    )
+    hydrogen_indices = np.flatnonzero(np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H")
     if hydrogen_indices.shape[0] != int(hmr["hydrogen_count"]):
         msg = (
             "hmr_hydrogen_count_mismatch:"
@@ -2366,7 +2311,7 @@ def _import_prepared_system_from_inspection(
             )
         else:
             return None, [f"unsupported_topology_family:{import_style}"], import_details
-    except _TOPOLOGY_IMPORT_ERRORS as exc:
+    except TopologyImportError as exc:
         import_details["error_detail"] = str(exc)
         blockers = _topology_import_error_blockers(exc)
         if blockers:
@@ -2388,11 +2333,9 @@ def _import_prepared_system_from_inspection(
             protocol_bundle=protocol_bundle,
         )
         prepared = _apply_gpcrmd_hmr(prepared, protocol_bundle)
-    except (GPCRmdInspectionError, *_TOPOLOGY_IMPORT_ERRORS, ValueError) as exc:
+    except (GPCRmdInspectionError, TopologyImportError, ValueError) as exc:
         return None, [f"protocol_semantics:{exc}"], import_details
-    import_details["prepared_compatibility_report"] = dict(
-        prepared.metadata.compatibility_report
-    )
+    import_details["prepared_compatibility_report"] = dict(prepared.metadata.compatibility_report)
     blockers = _prepared_import_blockers(prepared, inspection.target)
     if blockers:
         return None, blockers, import_details
@@ -2434,9 +2377,7 @@ def _gpcrmd_import_details(
 ) -> dict[str, Any]:
     details: dict[str, Any] = {
         "import_style": import_style,
-        "role_paths": {
-            role: [str(path) for path in paths] for role, paths in role_paths.items()
-        },
+        "role_paths": {role: [str(path) for path in paths] for role, paths in role_paths.items()},
         "source_files": _gpcrmd_source_file_payload(inspection),
     }
     box_metadata = _gpcrmd_protocol_box_metadata(role_paths)
@@ -2488,9 +2429,7 @@ def _protocol_bundle_provenance(protocol_bundle: Mapping[str, Any]) -> dict[str,
 
 def _protocol_bundle_box_metadata(protocol_bundle: Mapping[str, Any]) -> dict[str, Any]:
     active = dict(protocol_bundle["box"])
-    replicate_boxes = [
-        dict(item) for item in protocol_bundle.get("replicate_boxes", [active])
-    ]
+    replicate_boxes = [dict(item) for item in protocol_bundle.get("replicate_boxes", [active])]
     return {
         "source": "gpcrmd_protocol_xsc",
         "active_source_path": str(active["source_path"]),
@@ -2563,11 +2502,9 @@ def _parse_failure_role(message: str) -> str:
 
 
 def _topology_import_error_blockers(
-    error: TopologyImportError | _LegacyTopologyImportError | str,
+    error: TopologyImportError | str,
 ) -> list[str]:
-    if isinstance(error, (TopologyImportError, str)):
-        return extract_blocker_tags(error)
-    return extract_blocker_tags(str(error))
+    return extract_blocker_tags(error)
 
 
 def _enrich_gpcrmd_prepared_system(
@@ -2593,9 +2530,7 @@ def _enrich_gpcrmd_prepared_system(
         "gpcrmd_source_url": target.source_url,
         "gpcrmd_cache_path": inspection.cache_path,
         "gpcrmd_files": _gpcrmd_source_file_payload(inspection),
-        "role_paths": {
-            role: [str(path) for path in paths] for role, paths in role_paths.items()
-        },
+        "role_paths": {role: [str(path) for path in paths] for role, paths in role_paths.items()},
     }
     if box_metadata:
         source["gpcrmd_protocol_box_source_files"] = box_metadata["source_files"]
@@ -2627,9 +2562,7 @@ def _enrich_gpcrmd_prepared_system(
             "coordinate_format": "acemd_namd_binary_float64",
             "coordinate_unit": "angstrom",
             "velocity_format": "acemd_namd_binary_float64",
-            "velocity_conversion_to_angstrom_per_ps": (
-                ACEMD_BINARY_VELOCITY_TO_ANGSTROM_PER_PS
-            ),
+            "velocity_conversion_to_angstrom_per_ps": (ACEMD_BINARY_VELOCITY_TO_ANGSTROM_PER_PS),
         }
     if box_metadata:
         protocol_metadata["box_metadata"] = box_metadata
@@ -2661,9 +2594,7 @@ def _enrich_gpcrmd_prepared_system(
         }
     )
     if prepared.impropers.shape[0]:
-        harmonic_count = int(
-            np.count_nonzero(np.asarray(prepared.improper_periodicity) == 0.0)
-        )
+        harmonic_count = int(np.count_nonzero(np.asarray(prepared.improper_periodicity) == 0.0))
         periodic_count = int(prepared.impropers.shape[0]) - harmonic_count
         term_counts.pop("impropers", None)
         if harmonic_count:
@@ -2914,12 +2845,8 @@ def _gpcrmd_pme_config(
         "derivation": {
             "source": "OpenMM_PME_tolerance_mapping",
             "alpha_formula": "sqrt(-ln(2*tolerance))/real_cutoff",
-            "mesh_minimum_formula": (
-                "ceil(2*alpha*box_length/(3*tolerance^0.2))"
-            ),
-            "mesh_formula": (
-                "smallest OpenCL/VkFFT-legal dimension at or above the minimum"
-            ),
+            "mesh_minimum_formula": ("ceil(2*alpha*box_length/(3*tolerance^0.2))"),
+            "mesh_formula": ("smallest OpenCL/VkFFT-legal dimension at or above the minimum"),
             "fft_legal_prime_factors": list(GPCRMD_OPENCL_FFT_PRIME_FACTORS),
             "assignment_order": "OpenMM cardinal B-spline order 5",
             "source_net_charge_e": source_net_charge,
@@ -2967,19 +2894,13 @@ def _derive_gpcrmd_pme_parameters(
     if not math.isfinite(cutoff) or cutoff <= 0.0:
         msg = "invalid_cutoff_for_pme_derivation"
         raise GPCRmdInspectionError(msg)
-    if (
-        not math.isfinite(ewald_tolerance)
-        or ewald_tolerance <= 0.0
-        or ewald_tolerance >= 0.5
-    ):
+    if not math.isfinite(ewald_tolerance) or ewald_tolerance <= 0.0 or ewald_tolerance >= 0.5:
         msg = "invalid_tolerance_for_pme_derivation"
         raise GPCRmdInspectionError(msg)
     alpha = math.sqrt(-math.log(2.0 * ewald_tolerance)) / cutoff
     scale = 2.0 * alpha / (3.0 * ewald_tolerance**0.2)
     mesh_shape = tuple(
-        _openmm_opencl_fft_legal_dimension(
-            max(6, int(math.ceil(scale * float(length))))
-        )
+        _openmm_opencl_fft_legal_dimension(max(6, int(math.ceil(scale * float(length)))))
         for length in lengths
     )
     return mesh_shape, alpha
@@ -3064,21 +2985,13 @@ def _official_gpcrmd_729_baseline_blockers(
         "urey_bradley_terms": int(prepared.urey_bradley_terms.shape[0]),
         "charmm_cmap_terms": int(prepared.charmm_cmap_terms.shape[0]),
         "constraints": int(prepared.constraints.shape[0]),
-        "nonbonded_exclusions": int(
-            exception_details.get("excluded_pair_count", -1)
-        ),
-        "charmm_14_exceptions": int(
-            exception_details.get("one_four_pair_count", -1)
-        ),
+        "nonbonded_exclusions": int(exception_details.get("excluded_pair_count", -1)),
+        "charmm_14_exceptions": int(exception_details.get("one_four_pair_count", -1)),
         "nonbonded_exceptions": int(prepared.nonbonded_exception_pairs.shape[0]),
-        "source_nbfix_overrides": int(
-            nbfix_details.get("source_parameter_override_count", -1)
-        ),
+        "source_nbfix_overrides": int(nbfix_details.get("source_parameter_override_count", -1)),
         "applicable_nbfix_overrides": int(prepared.nbfix_type_pairs.shape[0]),
         "hydrogen_count": int(
-            np.count_nonzero(
-                np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H"
-            )
+            np.count_nonzero(np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H")
         ),
     }
     blockers = [
@@ -3124,9 +3037,7 @@ def _official_gpcrmd_729_baseline_blockers(
         rtol=0.0,
         atol=1.0e-5,
     ):
-        blockers.append(
-            _baseline_mismatch("box_lengths_A", box_lengths, expected["box_lengths_A"])
-        )
+        blockers.append(_baseline_mismatch("box_lengths_A", box_lengths, expected["box_lengths_A"]))
     mesh_shape = tuple(int(value) for value in np.asarray(prepared.pme_mesh_shape).tolist())
     if mesh_shape != expected["pme_mesh_shape"]:
         blockers.append(
@@ -3146,9 +3057,7 @@ def _official_gpcrmd_729_baseline_blockers(
                 expected["hydrogen_count"],
             )
         )
-    hydrogen_mask = (
-        np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H"
-    )
+    hydrogen_mask = np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H"
     if not np.allclose(
         np.asarray(prepared.masses)[hydrogen_mask],
         expected["hmr_target_hydrogen_mass"],
@@ -3205,10 +3114,7 @@ def _directory_file_map(cache: Path) -> dict[int, tuple[Path | None, int | None]
 
 
 def _single_file_map(cache: Path) -> dict[int, tuple[Path | None, int | None]]:
-    return {
-        file_id: (cache, cache.stat().st_size)
-        for file_id in _file_ids_in_name(cache.name)
-    }
+    return {file_id: (cache, cache.stat().st_size) for file_id in _file_ids_in_name(cache.name)}
 
 
 def _manifest_file_map(cache: Path) -> dict[int, tuple[Path | None, int | None]]:
@@ -3307,9 +3213,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 {
                     "status": payload["status"],
                     "target_id": payload["target_id"],
-                    "atom_count": payload["strict_production_load"].get(
-                        "atom_count"
-                    ),
+                    "atom_count": payload["strict_production_load"].get("atom_count"),
                     "out_dir": payload["out_dir"],
                     "report_path": str(args.report),
                     "workload_manifest_path": payload["workload_manifest_path"],

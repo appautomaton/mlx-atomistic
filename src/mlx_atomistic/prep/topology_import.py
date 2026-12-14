@@ -39,10 +39,12 @@ from mlx_atomistic.prep._charmm_io import (
     CharmmPsfTopology,
     _charmm_cell_from_lengths_angles,
     _charmm_cmap_runtime_grid,
+    _charmm_e14fac,
     _charmm_parameter_mass_types,
     _charmm_type_key,
     _psf_atom_type_masses,
     _read_charmm_coordinates,
+    _read_charmm_logical_lines,
     _read_charmm_parameters,
     _read_charmm_psf,
     _read_charmm_xsc_box,
@@ -81,8 +83,6 @@ UNSUPPORTED_AMBER_FLAG_PREFIXES = {
     "CMAP_PARAMETER_": "amber_cmap",
     "CHARMM_CMAP_PARAMETER_": "amber_chamber_cmap",
 }
-
-
 
 
 def import_amber_prmtop(
@@ -233,9 +233,7 @@ def import_amber_prmtop(
     term_counts.update(
         {
             "amber_14_exceptions": int(len(raw_14_scaling)),
-            "amber_excluded_pairs": int(
-                max(0, exception_pairs.shape[0] - len(raw_14_scaling))
-            ),
+            "amber_excluded_pairs": int(max(0, exception_pairs.shape[0] - len(raw_14_scaling))),
             "virtual_site": int(virtual_site_types.shape[0]),
         }
     )
@@ -397,6 +395,11 @@ def import_charmm_with_parmed(
     except Exception as exc:  # pragma: no cover - depends on external parser details
         msg = f"could not parse CHARMM topology/parameters with ParmEd: {exc}"
         raise TopologyImportError(msg) from exc
+    e14fac = 1.0
+    for p_path in normalize_path_sequence(params):
+        if p_path.exists() and p_path.is_file():
+            for _ln, line in _read_charmm_logical_lines(p_path):
+                e14fac = _charmm_e14fac(line.split(), current=e14fac)
     return _prepared_from_parmed_structure(
         structure,
         source={
@@ -408,6 +411,7 @@ def import_charmm_with_parmed(
         },
         parameter_source="charmm_psf_parameters",
         box_path=None if box_path is None else Path(box_path),
+        e14fac=e14fac,
     )
 
 
@@ -469,10 +473,7 @@ def import_charmm_psf(
     _check_charmm_unsupported_atom_records(topology.atoms)
     sigma, epsilon = _charmm_nonbonded_atom_parameters(atom_type_keys, parameters)
     symbols = np.asarray(
-        [
-            _infer_symbol(atom.atom_name, atom.atom_type)
-            for atom in topology.atoms
-        ],
+        [_infer_symbol(atom.atom_name, atom.atom_type) for atom in topology.atoms],
         dtype=str,
     )
     hydrogen_count = int(np.count_nonzero(np.char.upper(symbols.astype(str)) == "H"))
@@ -759,8 +760,6 @@ def build_charmm_psf_mass_prelude(
     )
 
 
-
-
 def _check_charmm_unsupported_atom_records(atoms: Sequence[CharmmPsfAtom]) -> None:
     unsupported_water_models = {"TIP4", "TIP4P", "TIP5", "TIP5P", "SWM4", "SWM4NDP", "OPC"}
     virtual_markers = {"LP", "LP1", "LP2", "EP", "EPW", "DUM", "DUMMY", "VS"}
@@ -792,8 +791,6 @@ def _charmm_residue_ids(atoms: Sequence[CharmmPsfAtom]) -> np.ndarray:
                 fallback_ids[key] = len(fallback_ids) + 1
             ids.append(fallback_ids[key])
     return np.asarray(ids, dtype=np.int32)
-
-
 
 
 def _charmm_nonbonded_atom_parameters(
@@ -1168,6 +1165,17 @@ def _charmm_parameter_key_matches(key: tuple[str, ...], query: tuple[str, ...]) 
     )
 
 
+def _parmed_atom_14_lj(atom: Any) -> tuple[float, float]:
+    raw_sigma14 = getattr(atom, "sigma_14", None)
+    if raw_sigma14 is None or raw_sigma14 == 0:
+        sigma_14 = float(getattr(atom, "sigma", 1.0) or 1.0)
+    else:
+        sigma_14 = float(raw_sigma14)
+    raw_eps14 = getattr(atom, "epsilon_14", None)
+    if raw_eps14 is None:
+        raw_eps14 = getattr(atom, "epsilon", 0.0) or 0.0
+    eps_14 = abs(float(raw_eps14)) * KCAL_TO_KJ
+    return sigma_14, eps_14
 
 
 def _parmed_exceptions(
@@ -1177,33 +1185,61 @@ def _parmed_exceptions(
     bonds: np.ndarray,
     angles: np.ndarray,
     charges: np.ndarray,
+    e14fac: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     atom_index_by_id = {id(atom): idx for idx, atom in enumerate(atoms)}
-    excluded_pairs = _normalized_pairs(bonds) | _pairs_from_angles(angles)
+    pair_12, pair_13, pair_14 = _charmm_connectivity_pairs(bonds, atom_count=len(atoms))
+    excluded_pairs = pair_12 | pair_13 | _pairs_from_angles(angles)
     table: dict[tuple[int, int], tuple[float, float, float]] = {
         pair: (0.0, 0.0, 0.0) for pair in excluded_pairs
     }
-    for adjust in getattr(structure, "adjusts", []) or []:
-        idx1 = atom_index_by_id.get(id(getattr(adjust, "atom1", None)))
-        idx2 = atom_index_by_id.get(id(getattr(adjust, "atom2", None)))
-        if idx1 is None or idx2 is None or idx1 == idx2:
-            continue
-        pair = (min(idx1, idx2), max(idx1, idx2))
-        if pair in excluded_pairs:
-            continue
-        adj_type = getattr(adjust, "type", None)
-        if adj_type is None:
-            continue
-        chgscale = float(getattr(adj_type, "chgscale", 1.0))
-        raw_sigma = getattr(adj_type, "sigma", None)
-        if raw_sigma is None:
-            rmin = float(getattr(adj_type, "rmin", 0.0) or 0.0)
-            sigma_14 = rmin * RMIN_TO_SIGMA
-        else:
-            sigma_14 = float(raw_sigma or 0.0)
-        eps_14 = abs(float(getattr(adj_type, "epsilon", 0.0) or 0.0)) * KCAL_TO_KJ
-        qprod_14 = float(charges[pair[0]] * charges[pair[1]]) * chgscale
-        table[pair] = (qprod_14, sigma_14, eps_14)
+    adjusts = list(getattr(structure, "adjusts", []) or [])
+    if adjusts:
+        for adjust in adjusts:
+            idx1 = atom_index_by_id.get(id(getattr(adjust, "atom1", None)))
+            idx2 = atom_index_by_id.get(id(getattr(adjust, "atom2", None)))
+            if idx1 is None or idx2 is None or idx1 == idx2:
+                continue
+            pair = (min(idx1, idx2), max(idx1, idx2))
+            if pair in excluded_pairs:
+                continue
+            adj_type = getattr(adjust, "type", None)
+            if adj_type is None:
+                continue
+            chgscale = float(getattr(adj_type, "chgscale", 1.0))
+            raw_sigma = getattr(adj_type, "sigma", None)
+            if raw_sigma is None:
+                rmin = float(getattr(adj_type, "rmin", 0.0) or 0.0)
+                sigma_14 = rmin * RMIN_TO_SIGMA
+            else:
+                sigma_14 = float(raw_sigma or 0.0)
+            eps_14 = abs(float(getattr(adj_type, "epsilon", 0.0) or 0.0)) * KCAL_TO_KJ
+            qprod_14 = float(charges[pair[0]] * charges[pair[1]]) * chgscale
+            table[pair] = (qprod_14, sigma_14, eps_14)
+    else:
+        for i, j in sorted(pair_14 - excluded_pairs):
+            atom_type_i = getattr(atoms[i], "atom_type", None)
+            atom_type_j = getattr(atoms[j], "atom_type", None)
+            type_i = _parmed_atom_type_name(atoms[i], atom_type_i)
+            type_j = _parmed_atom_type_name(atoms[j], atom_type_j)
+            nbfix_map_i = getattr(atom_type_i, "nbfix", None)
+            nbfix_map_j = getattr(atom_type_j, "nbfix", None)
+            raw_nbfix = None
+            if isinstance(nbfix_map_i, dict) and type_j in nbfix_map_i:
+                raw_nbfix = nbfix_map_i[type_j]
+            elif isinstance(nbfix_map_j, dict) and type_i in nbfix_map_j:
+                raw_nbfix = nbfix_map_j[type_i]
+            if raw_nbfix is not None:
+                _rmin, _eps, rmin14, eps14_kcal = _parmed_nbfix_values(raw_nbfix)
+                sigma_14 = rmin14 * RMIN_TO_SIGMA
+                eps_14 = abs(eps14_kcal) * KCAL_TO_KJ
+            else:
+                sig_i, eps_i = _parmed_atom_14_lj(atoms[i])
+                sig_j, eps_j = _parmed_atom_14_lj(atoms[j])
+                sigma_14 = 0.5 * (sig_i + sig_j)
+                eps_14 = float(math.sqrt(eps_i * eps_j))
+            qprod_14 = float(charges[i] * charges[j]) * float(e14fac)
+            table[(i, j)] = (qprod_14, sigma_14, eps_14)
 
     if not table:
         return (
@@ -1227,6 +1263,7 @@ def _prepared_from_parmed_structure(
     source: dict[str, Any],
     parameter_source: str,
     box_path: Path | None = None,
+    e14fac: float = 1.0,
 ) -> PreparedSystem:
     unexportable_terms = _unexportable_charmm_terms_from_parmed_structure(structure)
     if unexportable_terms:
@@ -1328,6 +1365,7 @@ def _prepared_from_parmed_structure(
         bonds=bonds,
         angles=angles,
         charges=charges,
+        e14fac=e14fac,
     )
     cell_lengths = np.asarray([], dtype=np.float32)
     cell_matrix = np.asarray([], dtype=np.float32)
@@ -1506,8 +1544,6 @@ def _prepared_from_parmed_structure(
     return prepared
 
 
-
-
 def _check_unsupported_amber_records(
     topology: AmberPrmtop,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
@@ -1629,8 +1665,6 @@ def _amber_has_periodic_box(topology: AmberPrmtop) -> bool:
     return _amber_pointer_value(pointers, AMBER_POINTER_IFBOX_INDEX) > 0 or (
         "BOX_DIMENSIONS" in topology.flags
     )
-
-
 
 
 def _infer_symbol(atom_name: str, atom_type: str = "") -> str:
@@ -2005,9 +2039,7 @@ def _check_amber_lj_combining_rules(
                 hbond_zero=hbond_zero,
                 type_contexts=type_contexts,
             )
-            expected_sigma = 0.5 * (
-                float(type_sigma[type_i - 1]) + float(type_sigma[type_j - 1])
-            )
+            expected_sigma = 0.5 * (float(type_sigma[type_i - 1]) + float(type_sigma[type_j - 1]))
             expected_epsilon = (
                 float(type_epsilon[type_i - 1]) * float(type_epsilon[type_j - 1])
             ) ** 0.5
@@ -2228,8 +2260,7 @@ def _amber_all_atom_type_contexts(topology: AmberPrmtop) -> dict[int, dict[str, 
     contexts: dict[int, dict[str, Any]] = {}
     for type_id, selected in grouped.items():
         symbols = {
-            _infer_symbol(atom_names[index], atom_types[index]).upper()
-            for index in selected
+            _infer_symbol(atom_names[index], atom_types[index]).upper() for index in selected
         }
         symbol = symbols.pop() if len(symbols) == 1 else ""
         contexts[int(type_id)] = {
@@ -2355,9 +2386,7 @@ def _validate_amber_lj_outputs(*arrays: np.ndarray) -> None:
     for array in arrays:
         values = np.asarray(array)
         if values.size and (
-            not np.all(np.isfinite(values))
-            or np.any(values < 0.0)
-            or np.any(values > float32_max)
+            not np.all(np.isfinite(values)) or np.any(values < 0.0) or np.any(values > float32_max)
         ):
             msg = "unsupported_terms:amber_malformed_lj_parameters"
             raise TopologyImportError(msg)
@@ -2444,11 +2473,7 @@ def _amber_exceptions(
     }
     if one_four_scaling:
         pointers = topology.values("POINTERS")
-        ntypes = (
-            int(pointers[1])
-            if len(pointers) > 1
-            else int(np.max(type_indices))
-        )
+        ntypes = int(pointers[1]) if len(pointers) > 1 else int(np.max(type_indices))
         _validate_amber_atom_type_indices(type_indices, ntypes)
         nb_index, acoef, bcoef = _amber_lj_arrays(topology, ntypes)
         hbond_zero = _amber_hbond_coefficients_are_zero(topology)
@@ -2984,9 +3009,7 @@ def _parmed_dihedrals(
         is_improper = bool(getattr(dihedral, "improper", False))
         target_rows = improper_rows if is_improper else proper_rows
         target_k = improper_k if is_improper else proper_k
-        target_periodicity = (
-            improper_periodicity if is_improper else proper_periodicity
-        )
+        target_periodicity = improper_periodicity if is_improper else proper_periodicity
         target_phase = improper_phase if is_improper else proper_phase
         target_rows.append(row)
         target_k.append(float(getattr(dtype, "phi_k", 0.0)) * KCAL_TO_KJ)

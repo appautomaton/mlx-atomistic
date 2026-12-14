@@ -128,10 +128,8 @@ def test_charmm_crd_handles_high_resno_glued_coords_overflow_stars_and_ext():
         "*",
         "    2",
         "3500010000 TIP3 OH2  -10.12345-102.34567  15.67890 1    1      0.00000",
-        "*****10001 TIP3 H1   1000.12345   2.50000  -3.25000 1    1      0.00000",
+        "*****10001 TIP3 H1  1000.12345   2.50000  -3.25000 1    1      0.00000",
     ]
-    # Note `1000.12345` is 10 chars (`F10.5` max positive before 10000): `"1000.12345"`
-    std_lines[4] = "*****10001 TIP3 H1  1000.12345   2.50000  -3.25000 1    1      0.00000"
     pos, _, _ = _read_charmm_crd_coordinates(std_lines)
     assert pos.shape == (2, 3)
     assert np.allclose(pos[0], [-10.12345, -102.34567, 15.6789], atol=1e-4)
@@ -301,3 +299,120 @@ def test_pdb_hybrid36_overflow_preserves_columns_and_glued_conect(tmp_path: Path
     c_atoms, c_bonds = parse_pdb(conect_pdb)
     assert len(c_atoms) == 2
     assert c_bonds == {(10000, 10001)}
+
+
+def test_charmm_psf_canonical_2g14_6_preserves_leading_negative_charge_sign(tmp_path: Path):
+    # Canonical standard PSF: (I8,1X,A4,1X,A4,1X,A4,1X,A4,1X,A4,2G14.6,I8) -> charge at [33:47].
+    std_atom1 = (
+        f"{1:8d} {'':4s} {'1':<4s} {'TIP3':<4s} {'OH2':<4s} {'CG2O':<4s}"
+        f"{'-0.8340000E+00':>14s}{'15.9994000E+00':>14s}{0:8d}"
+    )
+    std_atom2 = (
+        f"{2:8d} {'':4s} {'1':<4s} {'TIP3':<4s} {'H1':<4s} {'HGP1':<4s}"
+        f"{'0.41700000E+00':>14s}{'1.00800000E+00':>14s}{0:8d}"
+    )
+    assert std_atom1[33] == "-"
+    std_psf = tmp_path / "std_2g14.psf"
+    std_psf.write_text(f"PSF\n\n       2 !NATOM\n{std_atom1}\n{std_atom2}\n")
+    parsed_std = _read_charmm_psf(std_psf)
+    assert parsed_std.atoms[0].charge == pytest.approx(-0.834)
+    assert parsed_std.atoms[0].mass == pytest.approx(15.9994)
+
+    # Canonical EXT PSF: (I10,1X,A8,1X,A8,1X,A8,1X,A8,1X,A8,2G14.6,I8) -> charge at [55:69].
+    ext_atom1 = (
+        f"{1:10d} {'':8s} {'1':<8s} {'TIP3':<8s} {'OH2':<8s} {'CG2O1234':<8s}"
+        f"{'-1.2345678E+00':>14s}{'15.9994000E+00':>14s}{0:8d}"
+    )
+    assert ext_atom1[55] == "-"
+    ext_psf = tmp_path / "ext_2g14.psf"
+    ext_psf.write_text(f"PSF EXT\n\n       1 !NATOM\n{ext_atom1}\n")
+    parsed_ext = _read_charmm_psf(ext_psf)
+    assert parsed_ext.atoms[0].charge == pytest.approx(-1.2345678)
+    assert parsed_ext.atoms[0].mass == pytest.approx(15.9994)
+
+
+def test_amber_wide_free_format_tokens_and_malformed_float_restart_headers(tmp_path: Path):
+    from mlx_atomistic.prep._amber_io import _numeric_or_split_values
+
+    # Wide free-format tokens must never be cleaved into two numbers.
+    assert _numeric_or_split_values("   100000000", "%FORMAT(10I8)") == ["100000000"]
+    assert _numeric_or_split_values("  1.000000000000000e-05", "%FORMAT(5E16.8)") == [
+        "1.000000000000000e-05"
+    ]
+
+    # Malformed float headers in AMBER restarts must fail closed instead of slicing at width 5.
+    for bad_header in ("12345.678", "100000E+01"):
+        with pytest.raises(ValueError):
+            parse_amber_restart_header_atom_count(bad_header)
+
+
+def test_parmed_charmm_14_exceptions_match_native_charmm_importer(tmp_path: Path):
+    pytest.importorskip("parmed")
+    from mlx_atomistic.prep.topology_import import import_charmm_with_parmed
+
+    fixture_dir = Path(__file__).resolve().parent / "fixtures" / "charmm"
+    psf = fixture_dir / "pme-mini.psf"
+    rtf = fixture_dir / "pme-mini.rtf"
+    pdb = fixture_dir / "pme-mini.pdb"
+    prm_lines = [
+        "NH1 O -0.1000 3.0000" if line.split()[:2] == ["NH1", "O"] else line
+        for line in (fixture_dir / "pme-mini.prm").read_text().splitlines()
+    ]
+    prm = tmp_path / "pme-no-distinct-nbfix.prm"
+    prm.write_text("\n".join(prm_lines) + "\n")
+
+    native = import_charmm_psf(psf_path=psf, params=prm, coords_path=pdb)
+    via_parmed = import_charmm_with_parmed(psf_path=psf, params=[rtf, prm], coords_path=pdb)
+
+    np.testing.assert_allclose(via_parmed.cell_lengths, native.cell_lengths, rtol=1e-5, atol=1e-6)
+
+    assert (
+        via_parmed.nonbonded_exception_pairs.tolist() == native.nonbonded_exception_pairs.tolist()
+    )
+    np.testing.assert_allclose(
+        via_parmed.nonbonded_exception_charge_product,
+        native.nonbonded_exception_charge_product,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        via_parmed.nonbonded_exception_sigma,
+        native.nonbonded_exception_sigma,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        via_parmed.nonbonded_exception_epsilon,
+        native.nonbonded_exception_epsilon,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+def test_pdb_hybrid36_boundaries_and_conect_hybrid36(tmp_path: Path):
+    from mlx_atomistic.prep._parsing import format_pdb_field_hybrid36, parse_pdb_int_hybrid36
+
+    assert format_pdb_field_hybrid36(100000, 5) == "A0000"
+    assert parse_pdb_int_hybrid36("A0000") == 100000
+    assert format_pdb_field_hybrid36(43770016, 5) == "a0000"
+    assert parse_pdb_int_hybrid36("a0000") == 43770016
+    assert format_pdb_field_hybrid36(-1, 4) == "  -1"
+    assert parse_pdb_int_hybrid36("  -1") == -1
+    assert len(format_pdb_field_hybrid36(-1000, 4)) == 4
+
+    h36_pdb = tmp_path / "h36_conect.pdb"
+    h36_pdb.write_text(
+        "\n".join(
+            [
+                "ATOM  A0000  C   LIG A  -1       1.000   2.000   3.000  1.00  0.00           C",
+                "ATOM  A0001  O   LIG A  -1       2.200   2.000   3.000  1.00  0.00           O",
+                "CONECTA0000A0001",
+                "END",
+            ]
+        )
+        + "\n"
+    )
+    atoms, bonds = parse_pdb(h36_pdb)
+    assert [a.serial for a in atoms] == [100000, 100001]
+    assert [a.resid for a in atoms] == [-1, -1]
+    assert bonds == {(100000, 100001)}

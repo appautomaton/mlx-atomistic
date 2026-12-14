@@ -164,9 +164,7 @@ class PreparedSimulationBundle:
     ) -> SimulationConfig:
         """Construct a `SimulationConfig` pre-populated with physical MD unit scales."""
 
-        kinetic_scale = (
-            1.0 if self.unit_system is None else self.unit_system.kinetic_energy_scale
-        )
+        kinetic_scale = 1.0 if self.unit_system is None else self.unit_system.kinetic_energy_scale
         accel_scale = (
             1.0 if self.unit_system is None else self.unit_system.force_to_acceleration_scale
         )
@@ -219,8 +217,10 @@ def _validated_orthorhombic_box_lengths(prepared: PreparedSystem) -> np.ndarray:
             msg = "prepared cell_lengths do not match cell_matrix diagonal lengths"
             raise ValueError(msg)
         return resolved
-    if cell_lengths.shape == (3,) and np.all(np.isfinite(cell_lengths)) and np.all(
-        cell_lengths > 0.0
+    if (
+        cell_lengths.shape == (3,)
+        and np.all(np.isfinite(cell_lengths))
+        and np.all(cell_lengths > 0.0)
     ):
         return cell_lengths.astype(np.float64)
     msg = "configure_prepared_pme requires a periodic system with positive cell_lengths"
@@ -273,13 +273,20 @@ def configure_prepared_pme(
         if len(grid_shape) != 3:
             msg = "grid_shape must contain exactly three dimensions"
             raise ValueError(msg)
-        resolved_grid_shape = (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2]))
+        checked_dims: list[int] = []
+        for dim in grid_shape:
+            if isinstance(dim, bool) or not isinstance(dim, (int, np.integer)):
+                msg = f"grid_shape entries must be integers, got {dim!r}"
+                raise ValueError(msg)
+            checked_dims.append(int(dim))
+        resolved_grid_shape = (checked_dims[0], checked_dims[1], checked_dims[2])
 
-    charges = np.asarray(prepared.charges, dtype=np.float64)
-    net_charge = float(np.sum(charges)) if charges.size else 0.0
+    charges_f32 = np.asarray(prepared.charges, dtype=np.float32)
+    net_charge = float(np.sum(charges_f32, dtype=np.float64)) if charges_f32.size else 0.0
+    effective_charge_tol = float(np.float32(_DEFAULT_PME_CHARGE_TOLERANCE))
     background_policy = (
         "reject_non_neutral"
-        if abs(net_charge) <= _DEFAULT_PME_CHARGE_TOLERANCE
+        if abs(net_charge) <= effective_charge_tol
         else "uniform_neutralizing_plasma"
     )
     pme_cfg = PMEConfig(
@@ -293,6 +300,7 @@ def configure_prepared_pme(
     )
 
     report = dict(prepared.metadata.compatibility_report)
+    report.pop("electrostatics", None)
     supported_terms = list(report.get("supported_terms", ()))
     if "pme" not in supported_terms:
         supported_terms.append("pme")
@@ -668,9 +676,7 @@ def _production_accelerated_pme_eligible(
 
     if not fixed_cell or "gpu" not in str(mx.default_device()).lower():
         return False
-    pme_terms = tuple(
-        term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme"
-    )
+    pme_terms = tuple(term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme")
     if not pme_terms or not np.isclose(
         neighbor_skin,
         GPCRMD_NEIGHBOR_SKIN,
@@ -691,9 +697,7 @@ def _production_accelerated_pme_eligible(
     for term in pme_terms:
         config = getattr(term, "pme_config", None)
         nbfix_pairs = getattr(term, "nbfix_pairs", None)
-        has_atom_pair_nbfix = bool(
-            nbfix_pairs is not None and int(nbfix_pairs.shape[0]) > 0
-        )
+        has_atom_pair_nbfix = bool(nbfix_pairs is not None and int(nbfix_pairs.shape[0]) > 0)
         if (
             has_atom_pair_nbfix
             or config is None
@@ -774,10 +778,7 @@ def _production_neighbor_manager(
                 msg = "production PME cutoff must not exceed half the minimum box length"
                 raise ValueError(msg)
     reference_cutoff = cutoffs[0]
-    if any(
-        not np.isclose(value, reference_cutoff, rtol=1e-6, atol=1e-7)
-        for value in cutoffs[1:]
-    ):
+    if any(not np.isclose(value, reference_cutoff, rtol=1e-6, atol=1e-7) for value in cutoffs[1:]):
         msg = "production compact-neighbor force terms require one shared cutoff"
         raise ValueError(msg)
     accelerated_pme_eligible = uses_pme and _production_accelerated_pme_eligible(
@@ -786,15 +787,11 @@ def _production_neighbor_manager(
         fixed_cell=fixed_cell,
         neighbor_skin=neighbor_skin,
     )
-    pme_terms = tuple(
-        term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme"
-    )
+    pme_terms = tuple(term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme")
     interaction32_term = pme_terms[0] if len(pme_terms) == 1 else None
     system_positions = getattr(system, "positions", None)
     system_atom_count = (
-        int(system_positions.shape[0])
-        if getattr(system_positions, "ndim", 0) == 2
-        else 0
+        int(system_positions.shape[0]) if getattr(system_positions, "ndim", 0) == 2 else 0
     )
     interaction32_topology = getattr(interaction32_term, "topology", None)
     interaction32_eligible = bool(
@@ -805,9 +802,7 @@ def _production_neighbor_manager(
         and getattr(interaction32_term, "_aligned_lj_exclusion_pairs", None) is not None
         and getattr(interaction32_term, "_aligned_lj_one_four_pairs", None) is not None
         and int(getattr(interaction32_topology, "n_atoms", 0)) == system_atom_count
-        and callable(
-            getattr(interaction32_term, "_prepare_interaction32_force_binding", None)
-        )
+        and callable(getattr(interaction32_term, "_prepare_interaction32_force_binding", None))
     )
     selected_backend = (
         "mlx_interaction32"
@@ -827,8 +822,7 @@ def _production_neighbor_manager(
             raise ValueError(msg)
         if recorded_backend == "mlx_interaction32" and not interaction32_eligible:
             msg = (
-                "resume checkpoint Interaction32 backend is outside the current "
-                "production envelope"
+                "resume checkpoint Interaction32 backend is outside the current production envelope"
             )
             raise ValueError(msg)
         selected_backend = recorded_backend
@@ -863,9 +857,7 @@ def _bind_initial_pme_plans(
     require_production: bool,
 ):
     terms = tuple(force_terms)
-    pme_terms = tuple(
-        term for term in terms if getattr(term, "electrostatics", None) == "pme"
-    )
+    pme_terms = tuple(term for term in terms if getattr(term, "electrostatics", None) == "pme")
     if not require_production or not pme_terms:
         return terms
     if cell is None:
@@ -955,26 +947,17 @@ def _runtime_execution_contract(
         }
     )
     eager_limits = sorted(
-        {
-            getattr(topology, "eager_nonbonded_pair_limit", None)
-            for topology in topologies.values()
-        },
-        key=lambda value: (-1 if value is None else int(value)),
+        {getattr(topology, "eager_nonbonded_pair_limit", None) for topology in topologies.values()},
+        key=lambda value: -1 if value is None else int(value),
     )
-    pme_term_count = sum(
-        getattr(term, "electrostatics", None) == "pme" for term in force_terms
-    )
+    pme_term_count = sum(getattr(term, "electrostatics", None) == "pme" for term in force_terms)
     representation_kind = nonbonded_report.get("representation_kind")
     backend = nonbonded_report.get("backend")
     fallback_reason = nonbonded_report.get("fallback_reason")
     return {
         "fixed_cell": bool(fixed_cell),
-        "topology_pair_policy": (
-            pair_policies[0] if len(pair_policies) == 1 else pair_policies
-        ),
-        "eager_nonbonded_pair_limit": (
-            eager_limits[0] if len(eager_limits) == 1 else eager_limits
-        ),
+        "topology_pair_policy": (pair_policies[0] if len(pair_policies) == 1 else pair_policies),
+        "eager_nonbonded_pair_limit": (eager_limits[0] if len(eager_limits) == 1 else eager_limits),
         "neighbor_backend": backend,
         "neighbor_representation": (
             "NeighborBlocks" if representation_kind == "blocks" else representation_kind
@@ -1199,9 +1182,8 @@ def _validate_resume_checkpoint(
         msg = "resume checkpoint timestep does not match the requested run"
         raise ValueError(msg)
     checkpoint_hmr = checkpoint.hmr_state
-    if (
-        checkpoint_hmr.get("status") != "absent"
-        and checkpoint_hmr.get("status") != hmr_state.get("status")
+    if checkpoint_hmr.get("status") != "absent" and checkpoint_hmr.get("status") != hmr_state.get(
+        "status"
     ):
         msg = "resume checkpoint HMR state does not match the prepared artifact"
         raise ValueError(msg)
@@ -1242,19 +1224,14 @@ def _restore_checkpoint_neighbor_state(
         raise ValueError(msg)
     rebuild_count = int(state.get("rebuild_count", -1))
     updates_since_check = int(state.get("updates_since_check", -1))
-    last_max_displacement = float(
-        state.get("last_max_displacement", np.nan)
-    )
+    last_max_displacement = float(state.get("last_max_displacement", np.nan))
     if rebuild_count < 1:
         msg = "resume checkpoint neighbor rebuild count must be positive"
         raise ValueError(msg)
     if not 0 <= updates_since_check < neighbor_manager.check_interval:
         msg = "resume checkpoint neighbor update cursor is invalid"
         raise ValueError(msg)
-    if (
-        not np.isfinite(last_max_displacement)
-        or last_max_displacement < 0.0
-    ):
+    if not np.isfinite(last_max_displacement) or last_max_displacement < 0.0:
         msg = "resume checkpoint neighbor displacement is invalid"
         raise ValueError(msg)
     neighbor_manager.rebuild(reference)
@@ -1371,17 +1348,14 @@ def run_mlx(
     )
     bound_pme_plan = any(getattr(term, "pme_plan", None) is not None for term in force_terms)
     lazy_nonbonded = any(
-        getattr(getattr(term, "topology", None), "nonbonded_pair_policy", None)
-        == "lazy"
+        getattr(getattr(term, "topology", None), "nonbonded_pair_policy", None) == "lazy"
         for term in force_terms
     )
     pressure_diagnostics = artifact.atom_count <= PRESSURE_DIAGNOSTIC_ATOM_LIMIT and (
         not bound_pme_plan or (use_npt and lazy_nonbonded)
     )
     hmr_state = artifact.hmr_state
-    cmm_interval = center_of_mass_motion_interval(
-        prepared_system.metadata.protocol_metadata
-    )
+    cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     compile_force_evaluator = _compile_force_evaluator_safe(force_terms)
     masses = np.asarray(system.masses, dtype=np.float32)
     unit_system = artifact.unit_system
@@ -1465,9 +1439,7 @@ def run_mlx(
         neighbor_skin=neighbor_skin,
         neighbor_check_interval=neighbor_check_interval,
         recorded_backend=(
-            None
-            if checkpoint is None
-            else checkpoint.neighbor_policy.get("backend")
+            None if checkpoint is None else checkpoint.neighbor_policy.get("backend")
         ),
     )
     if checkpoint is not None:
@@ -1655,9 +1627,7 @@ def run_mlx(
             "backend": result.nonbonded_report.get("backend"),
         }
         checkpoint_neighbor_ref = (
-            None
-            if neighbor_manager is None
-            else neighbor_manager.reference_positions
+            None if neighbor_manager is None else neighbor_manager.reference_positions
         )
         checkpoint_neighbor_state = (
             {}
@@ -1675,9 +1645,7 @@ def run_mlx(
         checkpoint_metadata = {
             "kind": "mlx_atomistic.checkpoint",
             "source": "prep.run_mlx",
-            "prepared_artifact": (
-                None if prepared_dir is None else str(prepared_dir)
-            ),
+            "prepared_artifact": (None if prepared_dir is None else str(prepared_dir)),
             "prepared_artifact_version": prepared_system.metadata.artifact_version,
             "parameter_source": prepared_system.metadata.parameter_source,
             "atom_count": artifact.atom_count,
@@ -1696,9 +1664,7 @@ def run_mlx(
             "final_step": int(result.final_state.step),
             "final_time_ps": float(result.final_state.time),
             "fixed_cell": not use_npt,
-            "molecule_identity_sha256": (
-                artifact.molecule_identity_sha256 if use_npt else None
-            ),
+            "molecule_identity_sha256": (artifact.molecule_identity_sha256 if use_npt else None),
             "resumed_from": None if checkpoint is None else str(resume_checkpoint),
             "run_metadata": dict(metadata_overrides or {}),
             "protocol_identity": protocol_identity,
@@ -1850,9 +1816,7 @@ def run_mlx(
             metadata["barostat_interval"] = barostat_interval
             metadata["barostat_mode"] = selected_barostat_mode
             metadata["barostat_axes"] = list(barostat_axes)
-            metadata["barostat_max_log_volume_scale"] = (
-                barostat_max_log_volume_scale
-            )
+            metadata["barostat_max_log_volume_scale"] = barostat_max_log_volume_scale
             metadata["cell_history_cursor_start"] = cell_history_cursor
             metadata["cell_history_cursor_end"] = cell_history_cursor + max(
                 int(np.asarray(result.cell_history).shape[0]) - 1,
@@ -2267,9 +2231,7 @@ def run_gpcrmd_mlx(
             neighbor_skin=neighbor_skin,
             neighbor_check_interval=neighbor_check_interval,
             runtime_electrostatics_model=(
-                "cutoff"
-                if electrostatics_report["route"] == "short-range-prototype"
-                else None
+                "cutoff" if electrostatics_report["route"] == "short-range-prototype" else None
             ),
             metadata_overrides={
                 "kind": "gpcrmd_mlx_nvt",
@@ -2278,9 +2240,7 @@ def run_gpcrmd_mlx(
                 "gpcrmd_dynamics_id": resolved_dynamics_id,
                 "electrostatics_model": electrostatics_report["metadata_model"],
                 "electrostatics_route": electrostatics_report["route"],
-                "electrostatics_production_ready": electrostatics_report[
-                    "production_ready"
-                ],
+                "electrostatics_production_ready": electrostatics_report["production_ready"],
                 "electrostatics_readiness_status": electrostatics_report["status"],
             },
             _capture_outputs=captured_run_outputs,
@@ -2477,9 +2437,7 @@ def _gpcrmd_electrostatics_report(
             "artifact_electrostatics_model": artifact_mode,
             "production_ready": False,
             "blockers": (),
-            "warnings": (
-                "short-range-prototype is not production GPCRmd PME electrostatics",
-            ),
+            "warnings": ("short-range-prototype is not production GPCRmd PME electrostatics",),
         }
     if requested != "pme":
         return {
@@ -2500,9 +2458,7 @@ def _gpcrmd_electrostatics_report(
     protocol_metadata = dict(artifact.metadata.get("protocol_metadata", {}))
     nonbonded_metadata = dict(protocol_metadata.get("nonbonded", {}))
     nonbonded_cutoff = float(
-        artifact.metadata.get("nonbonded_cutoff")
-        or nonbonded_metadata.get("cutoff")
-        or 10.0
+        artifact.metadata.get("nonbonded_cutoff") or nonbonded_metadata.get("cutoff") or 10.0
     )
     topology = Topology.from_sequences(
         n_atoms=artifact.atom_count,

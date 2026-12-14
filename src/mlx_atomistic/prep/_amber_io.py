@@ -11,6 +11,7 @@ import numpy as np
 
 from mlx_atomistic.prep._errors import TopologyImportError
 from mlx_atomistic.prep._parsing import (
+    cell_matrix_from_lengths_angles,
     fixed_width_chunks,
     is_fortran_float,
     parse_amber_restart_header_atom_count,
@@ -79,16 +80,33 @@ def _fixed_width_chunks(line: str, width: int) -> Iterable[str]:
     return fixed_width_chunks(line, width)
 
 
+def _is_amber_int(token: str) -> bool:
+    try:
+        int(token)
+    except ValueError:
+        return False
+    return True
+
+
 def _numeric_or_split_values(line: str, format_line: str) -> list[str]:
-    split_values = line.split()
-    if _format_kind(format_line) not in {"i", "f", "e", "es", "en", "d", "g"}:
+    body = line.rstrip()
+    if not body:
+        return []
+    split_values = body.split()
+    kind = _format_kind(format_line)
+    if kind not in {"i", "f", "e", "es", "en", "d", "g"}:
+        return split_values
+    if kind != "i" and all(is_fortran_float(token) for token in split_values):
         return split_values
     width = _format_width(format_line, default=0)
-    if width <= 0:
+    if width <= 0 or len(body) % width != 0:
         return split_values
-    fixed_values = [chunk.strip() for chunk in _fixed_width_chunks(line, width) if chunk.strip()]
-    if len(fixed_values) > len(split_values) and all(" " not in val for val in fixed_values):
-        return fixed_values
+    validator = _is_amber_int if kind == "i" else is_fortran_float
+    raw_chunks = [body[start : start + width].strip() for start in range(0, len(body), width)]
+    if len(raw_chunks) > len(split_values) and all(
+        val and " " not in val and validator(val) for val in raw_chunks
+    ):
+        return raw_chunks
     return split_values
 
 
@@ -138,8 +156,7 @@ def _read_amber_prmtop(path: Path) -> AmberPrmtop:
                 continue
             width = _format_width(current_format, default=4)
             data[current_flag].extend(
-                (line_number, chunk.strip())
-                for chunk in _fixed_width_chunks(line.rstrip(), width)
+                (line_number, chunk.strip()) for chunk in _fixed_width_chunks(line.rstrip(), width)
             )
         else:
             data[current_flag].extend(
@@ -470,38 +487,10 @@ def _require_valid_amber_periodic_box(cell_lengths: np.ndarray, cell_matrix: np.
 
 
 def _cell_matrix_from_lengths_angles(lengths: np.ndarray, angles: np.ndarray) -> np.ndarray:
-    lengths = np.asarray(lengths, dtype=np.float64)
-    angles = np.asarray(angles, dtype=np.float64)
-    if lengths.shape != (3,) or angles.shape != (3,):
-        msg = "unsupported_terms:amber_invalid_periodic_box"
-        raise TopologyImportError(msg)
-    if not np.all(np.isfinite(lengths)) or not np.all(np.isfinite(angles)):
-        msg = "unsupported_terms:amber_invalid_periodic_box"
-        raise TopologyImportError(msg)
-    if np.any(lengths <= 0.0):
-        msg = "unsupported_terms:amber_invalid_periodic_box"
-        raise TopologyImportError(msg)
-    alpha, beta, gamma = np.deg2rad(angles)
-    sin_gamma = np.sin(gamma)
-    if abs(float(sin_gamma)) < 1.0e-7:
-        msg = "unsupported_terms:amber_invalid_periodic_box"
-        raise TopologyImportError(msg)
-    ax = lengths[0]
-    bx = lengths[1] * np.cos(gamma)
-    by = lengths[1] * sin_gamma
-    cx = lengths[2] * np.cos(beta)
-    cy = lengths[2] * (np.cos(alpha) - np.cos(beta) * np.cos(gamma)) / sin_gamma
-    cz2 = lengths[2] * lengths[2] - cx * cx - cy * cy
-    if cz2 <= 0.0:
-        msg = "unsupported_terms:amber_invalid_periodic_box"
-        raise TopologyImportError(msg)
-    return np.asarray(
-        [
-            [ax, 0.0, 0.0],
-            [bx, by, 0.0],
-            [cx, cy, np.sqrt(cz2)],
-        ],
-        dtype=np.float32,
+    return cell_matrix_from_lengths_angles(
+        lengths,
+        angles,
+        error_blocker="unsupported_terms:amber_invalid_periodic_box",
     )
 
 

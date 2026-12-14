@@ -180,10 +180,10 @@ def parse_amber_restart_header_atom_count(raw_header_line: str) -> int:
         raw = raw_header_line.rstrip("\r\n")
         count = -1
         for width in (5, 6, 7, 8):
-            if len(raw) >= width:
+            if len(raw) > width and raw[width] in {"-", "+"}:
                 head = raw[:width].strip()
                 tail = raw[width:].strip()
-                if head and " " not in head and (not tail or is_fortran_float(tail.split()[0])):
+                if head and " " not in head and tail and is_fortran_float(tail.split()[0]):
                     try:
                         candidate = int(head)
                     except ValueError:
@@ -209,7 +209,7 @@ def _infer_decimal_field_width(segment: str, *, expected_fields: int, default: i
         start = pos + 1
     if len(dots) >= 2:
         width = dots[1] - dots[0]
-        if width >= 4:
+        if width >= 4 and (len(dots) < 3 or dots[2] - dots[1] == width):
             return width
     return default
 
@@ -335,6 +335,50 @@ def parse_pdb_int_hybrid36(token: str) -> int:
             raw = int(stripped.upper(), 36) - 10 * (36 ** (width - 1))
             return max_decimal + 1 + span + raw
         raise
+
+
+def empty_index_array(columns: int) -> np.ndarray:
+    """Return an empty `int32` index array with shape `(0, columns)`."""
+
+    return np.empty((0, columns), dtype=np.int32)
+
+
+def cell_matrix_from_lengths_angles(
+    lengths: np.ndarray,
+    angles: np.ndarray,
+    *,
+    error_blocker: str = "unsupported_terms:amber_invalid_periodic_box",
+) -> np.ndarray:
+    """Construct a lower-triangular 3x3 periodic cell matrix from lengths (Å) and angles (deg)."""
+
+    lengths_f64 = np.asarray(lengths, dtype=np.float64)
+    angles_f64 = np.asarray(angles, dtype=np.float64)
+    if lengths_f64.shape != (3,) or angles_f64.shape != (3,):
+        raise TopologyImportError(error_blocker)
+    if not np.all(np.isfinite(lengths_f64)) or not np.all(np.isfinite(angles_f64)):
+        raise TopologyImportError(error_blocker)
+    if np.any(lengths_f64 <= 0.0):
+        raise TopologyImportError(error_blocker)
+    alpha, beta, gamma = np.deg2rad(angles_f64)
+    sin_gamma = np.sin(gamma)
+    if abs(float(sin_gamma)) < 1.0e-7:
+        raise TopologyImportError(error_blocker)
+    ax = lengths_f64[0]
+    bx = lengths_f64[1] * np.cos(gamma)
+    by = lengths_f64[1] * sin_gamma
+    cx = lengths_f64[2] * np.cos(beta)
+    cy = lengths_f64[2] * (np.cos(alpha) - np.cos(beta) * np.cos(gamma)) / sin_gamma
+    cz2 = lengths_f64[2] * lengths_f64[2] - cx * cx - cy * cy
+    if cz2 <= 0.0:
+        raise TopologyImportError(error_blocker)
+    return np.asarray(
+        [
+            [ax, 0.0, 0.0],
+            [bx, by, 0.0],
+            [cx, cy, np.sqrt(cz2)],
+        ],
+        dtype=np.float32,
+    )
 
 
 def read_xsc_box_vectors(path: Path) -> tuple[int | None, np.ndarray] | None:

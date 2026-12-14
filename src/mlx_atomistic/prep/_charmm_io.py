@@ -10,9 +10,10 @@ from typing import Any
 
 import numpy as np
 
-from mlx_atomistic.prep._amber_io import _cell_matrix_from_lengths_angles
 from mlx_atomistic.prep._errors import TopologyImportError
 from mlx_atomistic.prep._parsing import (
+    cell_matrix_from_lengths_angles,
+    empty_index_array,
     is_finite_float32,
     is_fortran_float,
     normalize_path_sequence,
@@ -21,7 +22,6 @@ from mlx_atomistic.prep._parsing import (
     read_text_lines,
     read_xsc_box_vectors,
 )
-from mlx_atomistic.prep.schema import empty_indices
 
 KCAL_TO_KJ = 4.184
 RMIN_TO_SIGMA = 2 ** (-1.0 / 6.0)
@@ -221,7 +221,8 @@ def _try_fixed_psf_atom_slice(
     ext_layout: bool,
 ) -> tuple[int, str, str, str, str, str, float, float] | None:
     if ext_layout:
-        if len(body) < 84:
+        # Canonical EXT PSF: (I10,1X,A8,1X,A8,1X,A8,1X,A8,1X,A8,2G14.6,I8) -> charge at 55:69.
+        if len(body) < 83:
             return None
         idx_s = body[0:10].strip()
         segid = body[11:19].strip()
@@ -229,11 +230,13 @@ def _try_fixed_psf_atom_slice(
         resname = body[29:37].strip()
         atomname = body[38:46].strip()
         atomtype = body[47:55].strip()
-        charge_s = body[56:70].strip()
-        mass_s = body[70:84].strip()
         separators = (body[10], body[19], body[28], body[37], body[46])
+        charge_mass_windows = [(55, 69, 69, 83)]
+        if len(body) >= 84 and body[55] == " ":
+            charge_mass_windows.append((56, 70, 70, 84))
     else:
-        if len(body) < 62:
+        # Canonical standard PSF: (I8,1X,A4,1X,A4,1X,A4,1X,A4,1X,A4,2G14.6,I8) -> charge at 33:47.
+        if len(body) < 61:
             return None
         idx_s = body[0:8].strip()
         segid = body[9:13].strip()
@@ -241,25 +244,34 @@ def _try_fixed_psf_atom_slice(
         resname = body[19:23].strip()
         atomname = body[24:28].strip()
         atomtype = body[29:33].strip()
-        charge_s = body[34:48].strip()
-        mass_s = body[48:62].strip()
         separators = (body[8], body[13], body[18], body[23], body[28])
+        charge_mass_windows = [(33, 47, 47, 61)]
+        if len(body) >= 62 and body[33] == " ":
+            charge_mass_windows.append((34, 48, 48, 62))
+
     if any(sep != " " for sep in separators):
         return None
-    if any(
-        not part or " " in part
-        for part in (idx_s, resid, resname, atomname, atomtype, charge_s, mass_s)
-    ):
+    if any(not part or " " in part for part in (idx_s, resid, resname, atomname, atomtype)):
         return None
     if " " in segid:
         return None
     try:
         atom_index = int(idx_s) - 1
-        charge = parse_fortran_float(charge_s)
-        mass = parse_fortran_float(mass_s)
     except ValueError:
         return None
-    return atom_index, segid, resid, resname, atomname, atomtype, charge, mass
+
+    for c_start, c_end, m_start, m_end in charge_mass_windows:
+        charge_s = body[c_start:c_end].strip()
+        mass_s = body[m_start:m_end].strip()
+        if not charge_s or " " in charge_s or not mass_s or " " in mass_s:
+            continue
+        try:
+            charge = parse_fortran_float(charge_s)
+            mass = parse_fortran_float(mass_s)
+        except ValueError:
+            continue
+        return atom_index, segid, resid, resname, atomname, atomtype, charge, mass
+    return None
 
 
 def _looks_like_psf_float_mass(token: str) -> bool:
@@ -523,7 +535,7 @@ def _read_charmm_psf_indices(
         if section_marker != marker:
             continue
         if count == 0:
-            return empty_indices(width)
+            return empty_index_array(width)
         raw_values: list[int] = []
         target = count * width
         for offset, raw_line in enumerate(lines[line_index + 1 :], start=line_index + 2):
@@ -575,7 +587,7 @@ def _read_charmm_psf_indices(
                 legacy_blocker=legacy_blocker,
             )
         return array
-    return empty_indices(width)
+    return empty_index_array(width)
 
 
 def _strip_charmm_comment(line: str) -> str:
@@ -719,7 +731,11 @@ def _read_charmm_parameters(
                 continue
 
             maybe_section = _charmm_parameter_section(keyword)
-            if maybe_section == "ATOMS" and len(fields) > 1:
+            if (
+                maybe_section is not None
+                and len(fields) > 1
+                and maybe_section not in {"NONBONDED", "HBOND"}
+            ):
                 maybe_section = None
             if maybe_section is not None:
                 if maybe_section == "END":
@@ -958,7 +974,7 @@ def _parse_charmm_dihedral_parameter(
         "unsupported_terms:charmm_malformed_dihedral_parameters",
         k,
         periodicity,
-         float(phase),
+        float(phase),
     )
     key = (
         _charmm_type_key(fields[0]),
@@ -1508,11 +1524,11 @@ def _charmm_cell_from_lengths_angles(
         raise TopologyImportError(msg)
     if np.allclose(angles, np.asarray([90.0, 90.0, 90.0], dtype=np.float32), atol=1e-5):
         return lengths.astype(np.float32), np.asarray([], dtype=np.float32)
-    try:
-        matrix = _cell_matrix_from_lengths_angles(lengths, angles)
-    except TopologyImportError as exc:
-        msg = "unsupported_terms:charmm_invalid_periodic_box"
-        raise TopologyImportError(msg) from exc
+    matrix = cell_matrix_from_lengths_angles(
+        lengths,
+        angles,
+        error_blocker="unsupported_terms:charmm_invalid_periodic_box",
+    )
     return _validate_charmm_cell_matrix(matrix)
 
 
