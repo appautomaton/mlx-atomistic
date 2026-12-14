@@ -23,6 +23,11 @@ from mlx_atomistic.forcefields import NonbondedPotential
 from mlx_atomistic.md import analytic_configurational_virial_tensor
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig, pme_readiness_report
+from mlx_atomistic.prep._errors import (
+    TopologyImportError,
+    extract_unsupported_term_names,
+)
+from mlx_atomistic.prep.gromacs import import_gromacs_top_gro
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.schema import (
     ARTIFACT_VERSION,
@@ -31,10 +36,11 @@ from mlx_atomistic.prep.schema import (
     empty_indices,
 )
 from mlx_atomistic.prep.topology_import import (
-    TopologyImportError,
+    TopologyImportError as _LegacyTopologyImportError,
+)
+from mlx_atomistic.prep.topology_import import (
     import_amber_prmtop,
     import_charmm_psf,
-    import_gromacs_top_gro,
 )
 from mlx_atomistic.topology import Topology
 from mlx_atomistic.validation import build_platform_validation_evidence
@@ -233,8 +239,8 @@ def run_amber_openmm_mlx_parity(
 
     try:
         prepared = import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
-    except TopologyImportError as exc:
-        blocker = str(exc)
+    except (TopologyImportError, _LegacyTopologyImportError) as exc:
+        blocker = exc.blocker_string if isinstance(exc, TopologyImportError) else str(exc)
         return _blocked_report(
             fixture=fixture,
             source_kind="amber",
@@ -249,7 +255,7 @@ def run_amber_openmm_mlx_parity(
             ),
             tolerances=tolerances,
             blocker=blocker,
-            unsupported_terms=_unsupported_terms_from_blocker(blocker),
+            unsupported_terms=_unsupported_terms_from_blocker(exc),
             pme_config=pme_config,
         )
     if pme_config is not None:
@@ -788,8 +794,8 @@ def run_charmm_openmm_mlx_parity(
 
     try:
         prepared = import_charmm_psf(psf_path=psf, params=native_params, coords_path=coords)
-    except TopologyImportError as exc:
-        blocker = str(exc)
+    except (TopologyImportError, _LegacyTopologyImportError) as exc:
+        blocker = exc.blocker_string if isinstance(exc, TopologyImportError) else str(exc)
         return _blocked_report(
             fixture=fixture,
             source_kind="charmm",
@@ -800,7 +806,7 @@ def run_charmm_openmm_mlx_parity(
             cutoff=mlx_nonbonded_cutoff_angstrom,
             tolerances=tolerances,
             blocker=blocker,
-            unsupported_terms=_unsupported_terms_from_blocker(blocker),
+            unsupported_terms=_unsupported_terms_from_blocker(exc),
             openmm_nonbonded_method="NoCutoff",
             source_paths=source_paths,
         )
@@ -871,8 +877,8 @@ def run_gromacs_openmm_mlx_parity(
 
     try:
         prepared = import_gromacs_top_gro(top_path=top, gro_path=gro)
-    except TopologyImportError as exc:
-        blocker = str(exc)
+    except (TopologyImportError, _LegacyTopologyImportError) as exc:
+        blocker = exc.blocker_string if isinstance(exc, TopologyImportError) else str(exc)
         return _blocked_report(
             fixture=fixture,
             source_kind="gromacs",
@@ -883,7 +889,7 @@ def run_gromacs_openmm_mlx_parity(
             cutoff=mlx_nonbonded_cutoff_angstrom,
             tolerances=tolerances,
             blocker=blocker,
-            unsupported_terms=_unsupported_terms_from_blocker(blocker),
+            unsupported_terms=_unsupported_terms_from_blocker(exc),
             openmm_nonbonded_method="NoCutoff",
             source_paths=source_paths,
         )
@@ -1397,17 +1403,12 @@ def _first_missing_path(paths: Sequence[Path]) -> Path | None:
     return None
 
 
-def _unsupported_terms_from_blocker(blocker: str) -> tuple[str, ...]:
-    prefix = "unsupported_terms:"
-    if not blocker.startswith(prefix):
-        if blocker.startswith("unsupported AMBER 1-4 scaling"):
-            return ("amber_invalid_14_scaling",)
-        if blocker.startswith("unsupported AMBER exclusions"):
-            return ("amber_malformed_exclusions",)
-        if blocker.startswith("unsupported AMBER periodic box"):
-            return ("amber_invalid_periodic_box",)
-        return ()
-    return tuple(term for term in blocker.removeprefix(prefix).split(",") if term)
+def _unsupported_terms_from_blocker(
+    blocker: TopologyImportError | _LegacyTopologyImportError | str,
+) -> tuple[str, ...]:
+    if isinstance(blocker, (TopologyImportError, str)):
+        return extract_unsupported_term_names(blocker)
+    return extract_unsupported_term_names(str(blocker))
 
 
 def _expected_component_counts(artifact: Any) -> dict[str, int]:

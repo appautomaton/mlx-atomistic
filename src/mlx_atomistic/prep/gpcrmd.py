@@ -18,6 +18,14 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.prep._errors import (
+    TopologyImportError as _StructuredTopologyImportError,
+)
+from mlx_atomistic.prep._errors import (
+    extract_blocker_tags,
+)
+from mlx_atomistic.prep._parsing import parse_fortran_float, read_xsc_box_vectors
+from mlx_atomistic.prep.gromacs import import_gromacs_top_gro
 from mlx_atomistic.prep.hmr import apply_hydrogen_mass_repartitioning
 from mlx_atomistic.prep.io import (
     JSON_NAME,
@@ -28,11 +36,15 @@ from mlx_atomistic.prep.io import (
 )
 from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.prep.topology_import import (
-    TopologyImportError,
+    TopologyImportError as _LegacyTopologyImportError,
+)
+from mlx_atomistic.prep.topology_import import (
     import_amber_prmtop,
     import_charmm_psf,
-    import_gromacs_top_gro,
 )
+
+TopologyImportError = _StructuredTopologyImportError
+_TOPOLOGY_IMPORT_ERRORS = (_StructuredTopologyImportError, _LegacyTopologyImportError)
 
 GPCRMD_DATA_DOWNLOAD_DOCS_URL = "https://gpcrmd-docs.readthedocs.io/en/latest/data-download.html"
 GPCRMD_API_DOCS_URL = "https://gpcrmd-docs.readthedocs.io/en/latest/api.html"
@@ -2354,8 +2366,9 @@ def _import_prepared_system_from_inspection(
             )
         else:
             return None, [f"unsupported_topology_family:{import_style}"], import_details
-    except TopologyImportError as exc:
-        blockers = _topology_import_error_blockers(str(exc))
+    except _TOPOLOGY_IMPORT_ERRORS as exc:
+        import_details["error_detail"] = str(exc)
+        blockers = _topology_import_error_blockers(exc)
         if blockers:
             return None, blockers, import_details
         role = _parse_failure_role(str(exc))
@@ -2375,7 +2388,7 @@ def _import_prepared_system_from_inspection(
             protocol_bundle=protocol_bundle,
         )
         prepared = _apply_gpcrmd_hmr(prepared, protocol_bundle)
-    except (GPCRmdInspectionError, TopologyImportError, ValueError) as exc:
+    except (GPCRmdInspectionError, *_TOPOLOGY_IMPORT_ERRORS, ValueError) as exc:
         return None, [f"protocol_semantics:{exc}"], import_details
     import_details["prepared_compatibility_report"] = dict(
         prepared.metadata.compatibility_report
@@ -2549,12 +2562,12 @@ def _parse_failure_role(message: str) -> str:
     return "topology_parameters_model"
 
 
-def _topology_import_error_blockers(message: str) -> list[str]:
-    if not message.startswith("unsupported_terms:"):
-        return []
-    raw_terms = message.removeprefix("unsupported_terms:")
-    terms = [term.strip() for term in raw_terms.split(",") if term.strip()]
-    return [f"unsupported_terms:{term}" for term in terms]
+def _topology_import_error_blockers(
+    error: TopologyImportError | _LegacyTopologyImportError | str,
+) -> list[str]:
+    if isinstance(error, (TopologyImportError, str)):
+        return extract_blocker_tags(error)
+    return extract_blocker_tags(str(error))
 
 
 def _enrich_gpcrmd_prepared_system(
@@ -2818,8 +2831,34 @@ def _extracted_protocol_dir(protocol_path: Path) -> Path:
     return protocol_path.with_suffix("")
 
 
+def _validated_xsc_box_payload(
+    path: Path,
+    *,
+    step: int,
+    raw_vectors: Any,
+) -> dict[str, Any] | None:
+    box_vectors = np.asarray(raw_vectors, dtype=np.float32).reshape((3, 3))
+    cell_lengths = np.linalg.norm(box_vectors, axis=1).astype(np.float32)
+    if not np.all(np.isfinite(cell_lengths)) or np.any(cell_lengths <= 0.0):
+        return None
+    determinant = float(np.linalg.det(box_vectors.astype(np.float64)))
+    if not np.isfinite(determinant) or determinant <= 0.0:
+        return None
+    return {
+        "source_path": str(path),
+        "step": step,
+        "box_vectors": box_vectors.astype(float).tolist(),
+        "cell_lengths": cell_lengths.astype(float).tolist(),
+    }
+
+
 def _read_gpcrmd_xsc_box(path: Path) -> dict[str, Any]:
-    for raw_line in path.read_text(errors="replace").splitlines():
+    parsed = read_xsc_box_vectors(path)
+    if parsed is not None and parsed[0] is not None:
+        payload = _validated_xsc_box_payload(path, step=parsed[0], raw_vectors=parsed[1])
+        if payload is not None:
+            return payload
+    for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -2827,23 +2866,13 @@ def _read_gpcrmd_xsc_box(path: Path) -> dict[str, Any]:
         if len(values) < 10:
             continue
         try:
-            step = int(float(values[0]))
-            vector_values = [float(value) for value in values[1:10]]
+            step = int(parse_fortran_float(values[0]))
+            vector_values = [parse_fortran_float(value) for value in values[1:10]]
         except ValueError:
             continue
-        box_vectors = np.asarray(vector_values, dtype=np.float32).reshape((3, 3))
-        cell_lengths = np.linalg.norm(box_vectors, axis=1).astype(np.float32)
-        if not np.all(np.isfinite(cell_lengths)) or np.any(cell_lengths <= 0.0):
-            continue
-        determinant = float(np.linalg.det(box_vectors.astype(np.float64)))
-        if not np.isfinite(determinant) or determinant <= 0.0:
-            continue
-        return {
-            "source_path": str(path),
-            "step": step,
-            "box_vectors": box_vectors.astype(float).tolist(),
-            "cell_lengths": cell_lengths.astype(float).tolist(),
-        }
+        payload = _validated_xsc_box_payload(path, step=step, raw_vectors=vector_values)
+        if payload is not None:
+            return payload
     return {}
 
 

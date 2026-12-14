@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -44,8 +45,9 @@ from mlx_atomistic.md import (
     simulate_nvt,
 )
 from mlx_atomistic.minimize import minimize_energy
+from mlx_atomistic.mm import MMSystem
 from mlx_atomistic.neighbors import NeighborListManager
-from mlx_atomistic.pme import pme_readiness_report
+from mlx_atomistic.pme import PMEConfig, pme_readiness_report
 from mlx_atomistic.prep.gpcrmd import (
     GPCRMD_IMPORT_REPORT_NAME,
     GPCRmdInspectionError,
@@ -136,6 +138,257 @@ def _artifact_from_prepared_system(
         base_dir=Path("."),
         metadata=metadata,
         arrays=arrays,
+        unit_system=unit_system,
+    )
+
+
+_FFT_LEGAL_PRIME_FACTORS = (2, 3, 5, 7, 11, 13)
+_DEFAULT_PME_CHARGE_TOLERANCE = 1.0e-4
+
+
+@dataclass(frozen=True)
+class PreparedSimulationBundle:
+    """Runtime handoff bundle pairing an `MMSystem` with force terms, constraints, and units."""
+
+    system: MMSystem
+    force_terms: tuple[Any, ...]
+    constraints: Any | None
+    unit_system: MDUnitSystem | None
+
+    def simulation_config(
+        self,
+        *,
+        dt: float,
+        steps: int = 100,
+        **kwargs: Any,
+    ) -> SimulationConfig:
+        """Construct a `SimulationConfig` pre-populated with physical MD unit scales."""
+
+        kinetic_scale = (
+            1.0 if self.unit_system is None else self.unit_system.kinetic_energy_scale
+        )
+        accel_scale = (
+            1.0 if self.unit_system is None else self.unit_system.force_to_acceleration_scale
+        )
+        boltzmann = 1.0 if self.unit_system is None else self.unit_system.boltzmann_constant
+        config_kwargs: dict[str, Any] = {
+            "dt": dt,
+            "steps": steps,
+            "kinetic_energy_scale": kinetic_scale,
+            "force_to_acceleration_scale": accel_scale,
+            "boltzmann_constant": boltzmann,
+            "virtual_sites": self.system.virtual_sites,
+        }
+        config_kwargs.update(kwargs)
+        return SimulationConfig(**config_kwargs)
+
+
+def _fft_legal_pme_dimension(minimum: int) -> int:
+    candidate = max(4, int(minimum))
+    while True:
+        unfactored = candidate
+        for factor in _FFT_LEGAL_PRIME_FACTORS:
+            while unfactored > 1 and unfactored % factor == 0:
+                unfactored //= factor
+        if unfactored == 1:
+            return candidate
+        candidate += 1
+
+
+def _validated_orthorhombic_box_lengths(prepared: PreparedSystem) -> np.ndarray:
+    cell_matrix = np.asarray(prepared.cell_matrix, dtype=np.float32)
+    cell_lengths = np.asarray(prepared.cell_lengths, dtype=np.float32)
+    if cell_matrix.size != 0:
+        if cell_matrix.shape != (3, 3) or not np.all(np.isfinite(cell_matrix)):
+            msg = "configure_prepared_pme requires a finite (3, 3) cell_matrix"
+            raise ValueError(msg)
+        determinant = float(np.linalg.det(cell_matrix.astype(np.float64)))
+        if not np.isfinite(determinant) or determinant <= 0.0:
+            msg = "configure_prepared_pme requires a positive cell_matrix determinant"
+            raise ValueError(msg)
+        diagonal = np.diag(cell_matrix)
+        off_diagonal = cell_matrix - np.diag(diagonal)
+        if not np.allclose(off_diagonal, 0.0, atol=1.0e-7) or np.any(diagonal <= 0.0):
+            msg = "configure_prepared_pme requires an orthorhombic periodic cell"
+            raise ValueError(msg)
+        resolved = diagonal.astype(np.float64)
+        if cell_lengths.size != 0 and (
+            cell_lengths.shape != (3,)
+            or not np.allclose(cell_lengths, resolved, rtol=1.0e-5, atol=1.0e-5)
+        ):
+            msg = "prepared cell_lengths do not match cell_matrix diagonal lengths"
+            raise ValueError(msg)
+        return resolved
+    if cell_lengths.shape == (3,) and np.all(np.isfinite(cell_lengths)) and np.all(
+        cell_lengths > 0.0
+    ):
+        return cell_lengths.astype(np.float64)
+    msg = "configure_prepared_pme requires a periodic system with positive cell_lengths"
+    raise ValueError(msg)
+
+
+def configure_prepared_pme(
+    prepared: PreparedSystem,
+    *,
+    cutoff: float = 9.0,
+    ewald_error_tolerance: float = 5e-4,
+    alpha: float | None = None,
+    grid_shape: tuple[int, int, int] | None = None,
+    interpolation_order: int = 4,
+) -> PreparedSystem:
+    """Populate PME arrays and compatibility metadata on a periodic `PreparedSystem`."""
+
+    box_lengths = _validated_orthorhombic_box_lengths(prepared)
+    cutoff_value = float(cutoff)
+    if not math.isfinite(cutoff_value) or cutoff_value <= 0.0:
+        msg = "PME cutoff must be finite and positive"
+        raise ValueError(msg)
+    max_cutoff = 0.5 * float(np.min(box_lengths))
+    if cutoff_value > max_cutoff + 1.0e-7:
+        msg = (
+            f"PME cutoff {cutoff_value:g} exceeds half the minimum periodic box length "
+            f"{max_cutoff:g}"
+        )
+        raise ValueError(msg)
+    tol_value = float(ewald_error_tolerance)
+    if not math.isfinite(tol_value) or tol_value <= 0.0 or tol_value >= 0.5:
+        msg = "ewald_error_tolerance must be finite and strictly between 0 and 0.5"
+        raise ValueError(msg)
+
+    resolved_alpha = (
+        math.sqrt(-math.log(2.0 * tol_value)) / cutoff_value if alpha is None else float(alpha)
+    )
+    if not math.isfinite(resolved_alpha) or resolved_alpha <= 0.0:
+        msg = "PME alpha must be finite and positive"
+        raise ValueError(msg)
+
+    if grid_shape is None:
+        mesh_scale = 2.0 * resolved_alpha / (3.0 * tol_value**0.2)
+        resolved_grid_shape = (
+            _fft_legal_pme_dimension(max(6, int(math.ceil(mesh_scale * float(box_lengths[0]))))),
+            _fft_legal_pme_dimension(max(6, int(math.ceil(mesh_scale * float(box_lengths[1]))))),
+            _fft_legal_pme_dimension(max(6, int(math.ceil(mesh_scale * float(box_lengths[2]))))),
+        )
+    else:
+        if len(grid_shape) != 3:
+            msg = "grid_shape must contain exactly three dimensions"
+            raise ValueError(msg)
+        resolved_grid_shape = (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2]))
+
+    charges = np.asarray(prepared.charges, dtype=np.float64)
+    net_charge = float(np.sum(charges)) if charges.size else 0.0
+    background_policy = (
+        "reject_non_neutral"
+        if abs(net_charge) <= _DEFAULT_PME_CHARGE_TOLERANCE
+        else "uniform_neutralizing_plasma"
+    )
+    pme_cfg = PMEConfig(
+        mesh_shape=resolved_grid_shape,
+        alpha=resolved_alpha,
+        real_cutoff=cutoff_value,
+        assignment_order=interpolation_order,
+        charge_tolerance=_DEFAULT_PME_CHARGE_TOLERANCE,
+        deconvolve_assignment=True,
+        background_policy=background_policy,
+    )
+
+    report = dict(prepared.metadata.compatibility_report)
+    supported_terms = list(report.get("supported_terms", ()))
+    if "pme" not in supported_terms:
+        supported_terms.append("pme")
+    required_terms = list(report.get("required_terms", supported_terms))
+    if "pme" not in required_terms:
+        required_terms.append("pme")
+    report.update(
+        {
+            "periodic_box_present": True,
+            "electrostatics_model": "pme",
+            "supported_terms": supported_terms,
+            "required_terms": required_terms,
+        }
+    )
+    pme_config_payload = {
+        "mesh_shape": list(pme_cfg.mesh_shape),
+        "alpha": float(pme_cfg.alpha),
+        "real_cutoff": cutoff_value,
+        "assignment_order": int(pme_cfg.assignment_order),
+        "charge_tolerance": float(pme_cfg.charge_tolerance),
+        "deconvolve_assignment": bool(pme_cfg.deconvolve_assignment),
+        "background_policy": pme_cfg.background_policy,
+        "ewald_error_tolerance": tol_value,
+    }
+    protocol_metadata = dict(prepared.metadata.protocol_metadata)
+    nonbonded_protocol = dict(protocol_metadata.get("nonbonded", {}))
+    nonbonded_protocol["cutoff"] = cutoff_value
+    protocol_metadata["nonbonded"] = nonbonded_protocol
+    pme_protocol = dict(protocol_metadata.get("pme", {}))
+    pme_protocol["ewald_error_tolerance"] = tol_value
+    protocol_metadata["pme"] = pme_protocol
+
+    updated_metadata = replace(
+        prepared.metadata,
+        compatibility_report=report,
+        pme_config=pme_config_payload,
+        protocol_metadata=protocol_metadata,
+    )
+    updated_cell_lengths = (
+        np.asarray(prepared.cell_lengths, dtype=np.float32)
+        if np.asarray(prepared.cell_lengths).size == 3
+        else box_lengths.astype(np.float32)
+    )
+    updated = replace(
+        prepared,
+        metadata=updated_metadata,
+        cell_lengths=updated_cell_lengths,
+        pme_mesh_shape=np.asarray(pme_cfg.mesh_shape, dtype=np.int32),
+        pme_alpha=np.asarray([pme_cfg.alpha], dtype=np.float32),
+        pme_real_cutoff=np.asarray([cutoff_value], dtype=np.float32),
+        pme_assignment_order=np.asarray([pme_cfg.assignment_order], dtype=np.int32),
+        pme_charge_tolerance=np.asarray([pme_cfg.charge_tolerance], dtype=np.float32),
+        pme_deconvolve_assignment=np.asarray([pme_cfg.deconvolve_assignment], dtype=bool),
+        pme_background_policy=np.asarray([pme_cfg.background_policy], dtype=str),
+    )
+    updated.validate()
+    _artifact_from_prepared_system(updated, require_production=False)
+    return updated
+
+
+def build_mlx_simulation_bundle(
+    prepared: PreparedSystem,
+    *,
+    restraint_k: float = 0.0,
+    require_production: bool = False,
+    constraint_max_iterations: int = 20,
+) -> PreparedSimulationBundle:
+    """Build an `MMSystem`, force terms, constraints, and physical unit bundle."""
+
+    artifact = _artifact_from_prepared_system(
+        prepared,
+        require_production=require_production,
+    )
+    system, terms, constraints = build_mlx_system_from_artifact(
+        artifact,
+        restraint_k=restraint_k,
+        constraint_max_iterations=constraint_max_iterations,
+    )
+    if system.cell is not None and system.cell.is_orthorhombic:
+        force_terms = _bind_initial_pme_plans(
+            terms,
+            system.cell,
+            require_production=True,
+        )
+    else:
+        force_terms = tuple(terms)
+    unit_system = artifact.unit_system
+    if unit_system is None:
+        try:
+            unit_system = MDUnitSystem.from_metadata(dict(prepared.metadata.units))
+        except ValueError:
+            unit_system = None
+    return PreparedSimulationBundle(
+        system=system,
+        force_terms=force_terms,
+        constraints=constraints,
         unit_system=unit_system,
     )
 
@@ -2582,9 +2835,12 @@ def run_steered_mlx(
 
 __all__ = [
     "GPCRMD_RUN_REPORT_NAME",
+    "PreparedSimulationBundle",
     "STEERED_TRAJECTORY_NAME",
     "TRAJECTORY_NAME",
+    "build_mlx_simulation_bundle",
     "build_mlx_system",
+    "configure_prepared_pme",
     "initialize_velocities",
     "run_gpcrmd_mlx",
     "run_mlx",

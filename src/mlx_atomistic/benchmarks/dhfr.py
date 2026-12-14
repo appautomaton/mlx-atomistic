@@ -32,8 +32,17 @@ from mlx_atomistic.benchmarks._paths import (
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_nvt
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig, pme_readiness_report
+from mlx_atomistic.prep._errors import (
+    TopologyImportError,
+    extract_unsupported_term_names,
+)
 from mlx_atomistic.prep.io import save_prepared_system
-from mlx_atomistic.prep.topology_import import TopologyImportError, import_amber_prmtop
+from mlx_atomistic.prep.topology_import import (
+    TopologyImportError as _LegacyTopologyImportError,
+)
+from mlx_atomistic.prep.topology_import import (
+    import_amber_prmtop,
+)
 from mlx_atomistic.runtime import get_runtime_info
 
 COMMAND = default_benchmark_command("dhfr")
@@ -742,11 +751,15 @@ def _prepare_explicit_pme(
         artifact = load_prepared_mlx_artifact(artifact_dir, require_production=True)
     except (
         TopologyImportError,
+        _LegacyTopologyImportError,
         subprocess.CalledProcessError,
         ValueError,
         FileNotFoundError,
     ) as exc:
-        unsupported_terms = _unsupported_terms_from_error(str(exc))
+        error_arg: TopologyImportError | str = (
+            exc if isinstance(exc, TopologyImportError) else str(exc)
+        )
+        unsupported_terms = _unsupported_terms_from_error(error_arg)
         payload.update(
             {
                 "status": "blocked",
@@ -970,12 +983,8 @@ def _array_present(array: np.ndarray | None) -> bool:
     return array is not None and np.asarray(array).size > 0
 
 
-def _unsupported_terms_from_error(message: str) -> list[str]:
-    return [
-        item.removeprefix("unsupported_terms:")
-        for item in message.replace(",", " ").replace(";", " ").split()
-        if item.startswith("unsupported_terms:")
-    ]
+def _unsupported_terms_from_error(error: TopologyImportError | str) -> list[str]:
+    return list(extract_unsupported_term_names(error))
 
 
 def _amber_coordinate_format(path: Path) -> str:

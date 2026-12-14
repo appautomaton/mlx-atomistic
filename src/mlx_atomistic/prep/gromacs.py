@@ -1,4 +1,4 @@
-"""Native GROMACS topology/coordinate import for the supported subset."""
+"""Native GROMACS topology and coordinate import for the supported subset."""
 
 from __future__ import annotations
 
@@ -11,6 +11,13 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.prep._errors import ImportErrorCategory, TopologyImportError
+from mlx_atomistic.prep._parsing import (
+    is_finite_float32,
+    parse_fortran_float,
+    parse_gro_numeric_tail,
+    read_text_lines,
+)
 from mlx_atomistic.prep.schema import (
     ARTIFACT_VERSION,
     PreparedSystem,
@@ -18,7 +25,6 @@ from mlx_atomistic.prep.schema import (
     empty_indices,
 )
 from mlx_atomistic.prep.topology_import import (
-    TopologyImportError,
     _hydrogen_bond_constraints,
     _infer_symbol,
     _ion_mask_from_residues,
@@ -49,6 +55,7 @@ GROMACS_SUPPORTED_SECTIONS = frozenset(
 GROMACS_VIRTUAL_SITE_MARKERS = frozenset(
     {"DUM", "DUMMY", "EP", "LP", "LP1", "LP2", "M", "MW", "VS"}
 )
+_DIRECTIVE_HEADER_RE = re.compile(r"\[\s*([A-Za-z0-9_]+)\s*\]")
 
 
 @dataclass(frozen=True)
@@ -79,6 +86,7 @@ class GromacsAtom:
     charge_group: int
     charge: float
     mass: float
+    line_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +130,7 @@ class GromacsRBDihedral:
 class GromacsMoleculeType:
     name: str
     nrexcl: int
+    header_line: int | None = None
     atoms: list[GromacsAtom] = field(default_factory=list)
     bonds: list[GromacsBond] = field(default_factory=list)
     angles: list[GromacsAngle] = field(default_factory=list)
@@ -142,28 +151,109 @@ class GromacsTopology:
 @dataclass(frozen=True)
 class GromacsSection:
     name: str
+    header_line: int
     lines: tuple[tuple[int, str], ...]
+
+
+def _format_section_label(section: str | None) -> str | None:
+    if section is None:
+        return None
+    if section.startswith("["):
+        return section
+    return f"[ {section} ]"
+
+
+def _gromacs_top_error(
+    *,
+    legacy_blocker: str,
+    detail: str,
+    code: str | None = None,
+    category: ImportErrorCategory | None = None,
+    path: Path | None = None,
+    line_number: int | None = None,
+    section: str | None = None,
+) -> TopologyImportError:
+    return TopologyImportError(
+        code=code,
+        category=category,
+        path=path,
+        line_number=line_number,
+        section=_format_section_label(section),
+        label="GROMACS topology file",
+        detail=detail,
+        legacy_blocker=legacy_blocker,
+    )
+
+
+def _gromacs_gro_error(
+    *,
+    legacy_blocker: str,
+    detail: str,
+    code: str | None = None,
+    category: ImportErrorCategory | None = None,
+    path: Path | None = None,
+    line_number: int | None = None,
+) -> TopologyImportError:
+    return TopologyImportError(
+        code=code,
+        category=category,
+        path=path,
+        line_number=line_number,
+        label="GROMACS coordinate file",
+        detail=detail,
+        legacy_blocker=legacy_blocker,
+    )
+
+
+def _resolve_gromacs_gro_path(
+    gro_path: str | Path | None,
+    coords_path: str | Path | None,
+) -> Path:
+    if gro_path is None and coords_path is None:
+        raise _gromacs_gro_error(
+            code="gromacs_missing_coordinates",
+            category="missing_input",
+            detail="provide either gro_path or coords_path",
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        )
+    if gro_path is not None and coords_path is not None and Path(gro_path) != Path(coords_path):
+        raise _gromacs_gro_error(
+            code="gromacs_conflicting_coordinates",
+            category="malformed_input",
+            detail=f"conflicting gro_path={str(gro_path)!r} and coords_path={str(coords_path)!r}",
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        )
+    selected = gro_path if gro_path is not None else coords_path
+    assert selected is not None
+    return Path(selected)
 
 
 def import_gromacs_top_gro(
     *,
     top_path: str | Path,
-    gro_path: str | Path,
+    gro_path: str | Path | None = None,
+    coords_path: str | Path | None = None,
 ) -> PreparedSystem:
     """Import a supported GROMACS `.top` plus `.gro` coordinate pair."""
 
-    top_path = Path(top_path)
-    gro_path = Path(gro_path)
-    topology = _read_gromacs_topology(top_path)
-    positions, velocities, cell_lengths, cell_matrix = _read_gromacs_gro(gro_path)
-    expanded = _expand_gromacs_topology(topology)
+    resolved_top = Path(top_path)
+    resolved_gro = _resolve_gromacs_gro_path(gro_path, coords_path)
+    topology = _read_gromacs_topology(resolved_top)
+    positions, velocities, cell_lengths, cell_matrix = _read_gromacs_gro(resolved_gro)
+    expanded = _expand_gromacs_topology(topology, path=resolved_top)
     atom_count = int(expanded["positions_atom_count"])
     if positions.shape != (atom_count, 3):
-        msg = (
-            "coordinate atom count does not match GROMACS topology: "
-            f"gro={positions.shape[0]}, topology={atom_count}"
+        raise _gromacs_gro_error(
+            code="gromacs_coordinate_atom_count_mismatch",
+            category="malformed_input",
+            path=resolved_gro,
+            line_number=2,
+            detail=(
+                "coordinate atom count does not match GROMACS topology: "
+                f"gro={positions.shape[0]}, topology={atom_count}"
+            ),
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
         )
-        raise TopologyImportError(msg)
     if velocities.size == 0:
         velocities = np.zeros_like(positions, dtype=np.float32)
 
@@ -180,8 +270,13 @@ def import_gromacs_top_gro(
     )
     hydrogen_count = int(np.count_nonzero(np.char.upper(symbols.astype(str)) == "H"))
     if hydrogen_count == 0:
-        msg = "production GROMACS import found no hydrogens"
-        raise TopologyImportError(msg)
+        raise _gromacs_top_error(
+            code="gromacs_missing_hydrogens",
+            category="malformed_input",
+            path=resolved_top,
+            detail="production GROMACS import found no hydrogens",
+            legacy_blocker="unsupported_terms:gromacs_malformed_topology",
+        )
 
     residue_names = np.asarray(expanded["residue_names"], dtype=str)
     ligand_mask = _ligand_mask_from_residues(residue_names)
@@ -251,8 +346,8 @@ def import_gromacs_top_gro(
         source={
             "kind": "gromacs",
             "parser": "native_gromacs_top_gro",
-            "top_path": str(top_path),
-            "gro_path": str(gro_path),
+            "top_path": str(resolved_top),
+            "gro_path": str(resolved_gro),
         },
         selections={
             "atom_count": atom_count,
@@ -356,8 +451,14 @@ def import_gromacs_top_gro(
     try:
         prepared.validate()
     except ValueError as exc:
-        msg = "unsupported_terms:gromacs_malformed_topology"
-        raise TopologyImportError(msg) from exc
+        raise TopologyImportError(
+            code="gromacs_schema_validation",
+            category="schema_validation",
+            path=resolved_top,
+            label="Invalid GROMACS prepared system",
+            detail=str(exc),
+            legacy_blocker="unsupported_terms:gromacs_malformed_topology",
+        ) from exc
     return prepared
 
 
@@ -366,65 +467,127 @@ def _read_gromacs_topology(path: Path) -> GromacsTopology:
     defaults: GromacsDefaults | None = None
     atomtypes: dict[str, GromacsAtomType] = {}
     molecule_types: dict[str, GromacsMoleculeType] = {}
-    molecules: list[tuple[str, int]] = []
+    molecule_records: list[tuple[int, str, int]] = []
     current_molecule: GromacsMoleculeType | None = None
 
     for section in sections:
         if section.name == "defaults":
             if defaults is not None:
-                raise TopologyImportError("unsupported_terms:gromacs_duplicate_defaults")
-            defaults = _parse_gromacs_defaults(section)
+                raise _gromacs_top_error(
+                    code="gromacs_duplicate_defaults",
+                    legacy_blocker="unsupported_terms:gromacs_duplicate_defaults",
+                    detail="duplicate [ defaults ] section",
+                    path=path,
+                    line_number=section.header_line,
+                    section=section.name,
+                )
+            defaults = _parse_gromacs_defaults(section, path=path)
         elif section.name == "atomtypes":
-            atomtypes.update(_parse_gromacs_atomtypes(section))
+            parsed_atomtypes = _parse_gromacs_atomtypes(
+                section,
+                path=path,
+                existing_atomtypes=atomtypes,
+            )
+            atomtypes.update(parsed_atomtypes)
         elif section.name == "moleculetype":
-            current_molecule = _parse_gromacs_moleculetype(section)
+            current_molecule, mol_line = _parse_gromacs_moleculetype(section, path=path)
             if current_molecule.name in molecule_types:
-                msg = f"unsupported_terms:gromacs_duplicate_moleculetype:{current_molecule.name}"
-                raise TopologyImportError(msg)
+                raise _gromacs_top_error(
+                    code="gromacs_duplicate_moleculetype",
+                    legacy_blocker=(
+                        f"unsupported_terms:gromacs_duplicate_moleculetype:{current_molecule.name}"
+                    ),
+                    detail=f"duplicate moleculetype {current_molecule.name!r}",
+                    path=path,
+                    line_number=mol_line,
+                    section=section.name,
+                )
             molecule_types[current_molecule.name] = current_molecule
         elif section.name == "atoms":
-            _require_gromacs_molecule_context(current_molecule, section.name)
-            current_molecule.atoms.extend(_parse_gromacs_atoms(section, atomtypes))
-        elif section.name == "bonds":
-            _require_gromacs_molecule_context(current_molecule, section.name)
-            current_molecule.bonds.extend(_parse_gromacs_bonds(section, current_molecule))
-        elif section.name == "angles":
-            _require_gromacs_molecule_context(current_molecule, section.name)
-            current_molecule.angles.extend(_parse_gromacs_angles(section, current_molecule))
-        elif section.name == "dihedrals":
-            _require_gromacs_molecule_context(current_molecule, section.name)
-            periodic, rb = _parse_gromacs_dihedrals(section, current_molecule)
-            current_molecule.dihedrals.extend(periodic)
-            current_molecule.rb_dihedrals.extend(rb)
-        elif section.name == "pairs":
-            _require_gromacs_molecule_context(current_molecule, section.name)
-            current_molecule.pairs.update(_parse_gromacs_pairs(section, current_molecule))
-        elif section.name == "exclusions":
-            _require_gromacs_molecule_context(current_molecule, section.name)
-            current_molecule.exclusions.update(
-                _parse_gromacs_exclusions(section, current_molecule)
+            mol = _require_gromacs_molecule_context(current_molecule, section, path=path)
+            mol.atoms.extend(
+                _parse_gromacs_atoms(
+                    section,
+                    atomtypes,
+                    path=path,
+                    start_index=len(mol.atoms),
+                )
             )
+        elif section.name == "bonds":
+            mol = _require_gromacs_molecule_context(current_molecule, section, path=path)
+            mol.bonds.extend(_parse_gromacs_bonds(section, mol, path=path))
+        elif section.name == "angles":
+            mol = _require_gromacs_molecule_context(current_molecule, section, path=path)
+            mol.angles.extend(_parse_gromacs_angles(section, mol, path=path))
+        elif section.name == "dihedrals":
+            mol = _require_gromacs_molecule_context(current_molecule, section, path=path)
+            periodic, rb = _parse_gromacs_dihedrals(section, mol, path=path)
+            mol.dihedrals.extend(periodic)
+            mol.rb_dihedrals.extend(rb)
+        elif section.name == "pairs":
+            mol = _require_gromacs_molecule_context(current_molecule, section, path=path)
+            mol.pairs.update(_parse_gromacs_pairs(section, mol, path=path))
+        elif section.name == "exclusions":
+            mol = _require_gromacs_molecule_context(current_molecule, section, path=path)
+            mol.exclusions.update(_parse_gromacs_exclusions(section, mol, path=path))
         elif section.name == "molecules":
-            molecules.extend(_parse_gromacs_molecules(section))
+            molecule_records.extend(_parse_gromacs_molecules(section, path=path))
         elif section.name == "system":
             continue
         else:  # pragma: no cover - _gromacs_sections rejects unsupported sections.
-            raise TopologyImportError(f"unsupported_terms:gromacs_directive_{section.name}")
+            raise _gromacs_top_error(
+                code=f"gromacs_directive_{section.name}",
+                legacy_blocker=f"unsupported_terms:gromacs_directive_{section.name}",
+                detail=f"unsupported directive [ {section.name} ]",
+                path=path,
+                line_number=section.header_line,
+                section=section.name,
+            )
 
     if defaults is None:
-        raise TopologyImportError("unsupported_terms:gromacs_missing_defaults")
+        raise _gromacs_top_error(
+            code="gromacs_missing_defaults",
+            legacy_blocker="unsupported_terms:gromacs_missing_defaults",
+            detail="missing required [ defaults ] section",
+            path=path,
+        )
     if not atomtypes:
-        raise TopologyImportError("unsupported_terms:gromacs_missing_atomtypes")
+        raise _gromacs_top_error(
+            code="gromacs_missing_atomtypes",
+            legacy_blocker="unsupported_terms:gromacs_missing_atomtypes",
+            detail="missing required [ atomtypes ] definitions",
+            path=path,
+        )
     if not molecule_types:
-        raise TopologyImportError("unsupported_terms:gromacs_missing_moleculetype")
-    if not molecules:
-        raise TopologyImportError("unsupported_terms:gromacs_missing_molecules")
-    for molecule_name, _count in molecules:
+        raise _gromacs_top_error(
+            code="gromacs_missing_moleculetype",
+            legacy_blocker="unsupported_terms:gromacs_missing_moleculetype",
+            detail="missing required [ moleculetype ] definitions",
+            path=path,
+        )
+    if not molecule_records:
+        raise _gromacs_top_error(
+            code="gromacs_missing_molecules",
+            legacy_blocker="unsupported_terms:gromacs_missing_molecules",
+            detail="missing required [ molecules ] records",
+            path=path,
+        )
+    molecules: list[tuple[str, int]] = []
+    for line_number, molecule_name, count in molecule_records:
         if molecule_name not in molecule_types:
-            msg = f"unsupported_terms:gromacs_missing_moleculetype:{molecule_name}"
-            raise TopologyImportError(msg)
+            raise _gromacs_top_error(
+                code="gromacs_missing_moleculetype",
+                legacy_blocker=(
+                    f"unsupported_terms:gromacs_missing_moleculetype:{molecule_name}"
+                ),
+                detail=f"undefined moleculetype {molecule_name!r} referenced in [ molecules ]",
+                path=path,
+                line_number=line_number,
+                section="molecules",
+            )
+        molecules.append((molecule_name, count))
     for molecule in molecule_types.values():
-        _validate_gromacs_molecule_type(molecule, atomtypes, defaults)
+        _validate_gromacs_molecule_type(molecule, atomtypes, defaults, path=path)
     return GromacsTopology(
         defaults=defaults,
         atomtypes=atomtypes,
@@ -433,35 +596,91 @@ def _read_gromacs_topology(path: Path) -> GromacsTopology:
     )
 
 
+def _iter_gromacs_logical_lines(raw_lines: list[str]) -> list[tuple[int, str]]:
+    logical_lines: list[tuple[int, str]] = []
+    idx = 0
+    total = len(raw_lines)
+    while idx < total:
+        start_line = idx + 1
+        line = _strip_gromacs_comment(raw_lines[idx])
+        idx += 1
+        while line.endswith("\\"):
+            prefix = line[:-1].rstrip()
+            if idx >= total:
+                line = prefix
+                break
+            continuation = _strip_gromacs_comment(raw_lines[idx])
+            idx += 1
+            line = f"{prefix} {continuation}".strip() if prefix else continuation
+        if line:
+            logical_lines.append((start_line, line))
+    return logical_lines
+
+
 def _gromacs_sections(path: Path) -> tuple[GromacsSection, ...]:
+    raw_lines = read_text_lines(
+        path,
+        label="GROMACS topology file",
+        code="gromacs_missing_file",
+        legacy_blocker="unsupported_terms:gromacs_malformed_topology",
+    )
     sections: list[GromacsSection] = []
     current_name: str | None = None
+    current_header_line = 1
     current_lines: list[tuple[int, str]] = []
-    for line_number, raw_line in enumerate(path.read_text(errors="replace").splitlines(), start=1):
-        line = _strip_gromacs_comment(raw_line)
-        if not line:
+    for line_number, line in _iter_gromacs_logical_lines(raw_lines):
+        directive_match = _DIRECTIVE_HEADER_RE.fullmatch(line)
+        if directive_match is not None:
+            if current_name is not None:
+                sections.append(
+                    GromacsSection(current_name, current_header_line, tuple(current_lines))
+                )
+            current_name = directive_match.group(1).lower()
+            current_header_line = line_number
+            current_lines = []
+            if current_name not in GROMACS_SUPPORTED_SECTIONS:
+                raise _gromacs_top_error(
+                    code=f"gromacs_directive_{current_name}",
+                    legacy_blocker=f"unsupported_terms:gromacs_directive_{current_name}",
+                    detail=f"unsupported GROMACS directive [ {current_name} ]",
+                    path=path,
+                    line_number=line_number,
+                    section=current_name,
+                )
+            continue
+        if current_name == "system":
+            current_lines.append((line_number, line))
             continue
         if line.startswith("#"):
             directive = line.split(maxsplit=1)[0].lstrip("#").lower() or "preprocessor"
-            msg = f"unsupported_terms:gromacs_preprocessor_directive:{directive}"
-            raise TopologyImportError(msg)
+            raise _gromacs_top_error(
+                code=f"gromacs_preprocessor_directive:{directive}",
+                legacy_blocker=f"unsupported_terms:gromacs_preprocessor_directive:{directive}",
+                detail=f"unexpanded preprocessor directive #{directive}",
+                path=path,
+                line_number=line_number,
+                section=current_name,
+            )
         if line.startswith("["):
-            match = re.fullmatch(r"\[\s*([A-Za-z0-9_]+)\s*\]", line)
-            if match is None:
-                raise TopologyImportError("unsupported_terms:gromacs_malformed_directive")
-            if current_name is not None:
-                sections.append(GromacsSection(current_name, tuple(current_lines)))
-            current_name = match.group(1).lower()
-            current_lines = []
-            if current_name not in GROMACS_SUPPORTED_SECTIONS:
-                msg = f"unsupported_terms:gromacs_directive_{current_name}"
-                raise TopologyImportError(msg)
-            continue
+            raise _gromacs_top_error(
+                code="gromacs_malformed_directive",
+                legacy_blocker="unsupported_terms:gromacs_malformed_directive",
+                detail=f"malformed directive header {line!r}",
+                path=path,
+                line_number=line_number,
+                section=current_name,
+            )
         if current_name is None:
-            raise TopologyImportError("unsupported_terms:gromacs_record_outside_section")
+            raise _gromacs_top_error(
+                code="gromacs_record_outside_section",
+                legacy_blocker="unsupported_terms:gromacs_record_outside_section",
+                detail="topology record appears outside any section directive",
+                path=path,
+                line_number=line_number,
+            )
         current_lines.append((line_number, line))
     if current_name is not None:
-        sections.append(GromacsSection(current_name, tuple(current_lines)))
+        sections.append(GromacsSection(current_name, current_header_line, tuple(current_lines)))
     return tuple(sections)
 
 
@@ -469,27 +688,97 @@ def _strip_gromacs_comment(line: str) -> str:
     return line.split(";", maxsplit=1)[0].strip()
 
 
-def _parse_gromacs_defaults(section: GromacsSection) -> GromacsDefaults:
+def _parse_gromacs_defaults(section: GromacsSection, *, path: Path) -> GromacsDefaults:
     rows = _gromacs_data_rows(section)
     if len(rows) != 1:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_defaults")
-    _line_number, fields = rows[0]
-    if len(fields) != 5:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_defaults")
-    nbfunc = _gromacs_int(fields[0], "unsupported_terms:gromacs_malformed_defaults")
-    combination_rule = _gromacs_int(fields[1], "unsupported_terms:gromacs_malformed_defaults")
+        line_number = rows[1][0] if len(rows) > 1 else section.header_line
+        raise _gromacs_top_error(
+            code="gromacs_malformed_defaults",
+            legacy_blocker="unsupported_terms:gromacs_malformed_defaults",
+            detail=f"expected exactly 1 [ defaults ] row, got {len(rows)}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    line_number, fields = rows[0]
+    if len(fields) not in {3, 5}:
+        raise _gromacs_top_error(
+            code="gromacs_malformed_defaults",
+            legacy_blocker="unsupported_terms:gromacs_malformed_defaults",
+            detail=f"expected 3 or 5 columns in [ defaults ], got {len(fields)}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    nbfunc = _gromacs_int(
+        fields[0],
+        "unsupported_terms:gromacs_malformed_defaults",
+        path=path,
+        line_number=line_number,
+        section=section.name,
+    )
+    combination_rule = _gromacs_int(
+        fields[1],
+        "unsupported_terms:gromacs_malformed_defaults",
+        path=path,
+        line_number=line_number,
+        section=section.name,
+    )
     gen_pairs_token = fields[2].lower()
     if nbfunc != 1:
-        raise TopologyImportError(f"unsupported_terms:gromacs_nonbonded_function_{nbfunc}")
+        raise _gromacs_top_error(
+            code=f"gromacs_nonbonded_function_{nbfunc}",
+            legacy_blocker=f"unsupported_terms:gromacs_nonbonded_function_{nbfunc}",
+            detail=f"unsupported nonbonded function {nbfunc}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
     if combination_rule != 2:
-        msg = f"unsupported_terms:gromacs_combination_rule_{combination_rule}"
-        raise TopologyImportError(msg)
+        raise _gromacs_top_error(
+            code=f"gromacs_combination_rule_{combination_rule}",
+            legacy_blocker=f"unsupported_terms:gromacs_combination_rule_{combination_rule}",
+            detail=f"unsupported LJ combination rule {combination_rule}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
     if gen_pairs_token not in {"yes", "no"}:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_defaults")
-    fudge_lj = _gromacs_float(fields[3], "unsupported_terms:gromacs_malformed_defaults")
-    fudge_qq = _gromacs_float(fields[4], "unsupported_terms:gromacs_malformed_defaults")
+        raise _gromacs_top_error(
+            code="gromacs_malformed_defaults",
+            legacy_blocker="unsupported_terms:gromacs_malformed_defaults",
+            detail=f"gen-pairs must be 'yes' or 'no', got {fields[2]!r}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    if len(fields) == 5:
+        fudge_lj = _gromacs_float(
+            fields[3],
+            "unsupported_terms:gromacs_malformed_defaults",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        fudge_qq = _gromacs_float(
+            fields[4],
+            "unsupported_terms:gromacs_malformed_defaults",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    else:
+        fudge_lj = 1.0
+        fudge_qq = 1.0
     if fudge_lj < 0.0 or fudge_qq < 0.0:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_defaults")
+        raise _gromacs_top_error(
+            code="gromacs_malformed_defaults",
+            legacy_blocker="unsupported_terms:gromacs_malformed_defaults",
+            detail="fudgeLJ and fudgeQQ must be non-negative",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
     return GromacsDefaults(
         nbfunc=nbfunc,
         combination_rule=combination_rule,
@@ -499,31 +788,85 @@ def _parse_gromacs_defaults(section: GromacsSection) -> GromacsDefaults:
     )
 
 
-def _parse_gromacs_atomtypes(section: GromacsSection) -> dict[str, GromacsAtomType]:
+def _parse_gromacs_atomtypes(
+    section: GromacsSection,
+    *,
+    path: Path,
+    existing_atomtypes: Mapping[str, GromacsAtomType] | None = None,
+) -> dict[str, GromacsAtomType]:
     atomtypes: dict[str, GromacsAtomType] = {}
-    for _line_number, fields in _gromacs_data_rows(section):
+    prior = existing_atomtypes or {}
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) < 6:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_atomtypes")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_atomtypes",
+                legacy_blocker="unsupported_terms:gromacs_malformed_atomtypes",
+                detail=f"expected at least 6 columns in [ atomtypes ], got {len(fields)}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         atom_type = fields[0]
         ptype = fields[-3].upper()
         if ptype != "A":
-            raise TopologyImportError(f"unsupported_terms:gromacs_particle_type_{ptype.lower()}")
-        mass = _gromacs_float(fields[-5], "unsupported_terms:gromacs_malformed_atomtypes")
-        charge = _gromacs_float(fields[-4], "unsupported_terms:gromacs_malformed_atomtypes")
+            raise _gromacs_top_error(
+                code=f"gromacs_particle_type_{ptype.lower()}",
+                legacy_blocker=f"unsupported_terms:gromacs_particle_type_{ptype.lower()}",
+                detail=f"unsupported particle type {ptype!r} for atomtype {atom_type!r}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        mass = _gromacs_float(
+            fields[-5],
+            "unsupported_terms:gromacs_malformed_atomtypes",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        charge = _gromacs_float(
+            fields[-4],
+            "unsupported_terms:gromacs_malformed_atomtypes",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         sigma = (
-            _gromacs_float(fields[-2], "unsupported_terms:gromacs_malformed_atomtypes")
+            _gromacs_float(
+                fields[-2],
+                "unsupported_terms:gromacs_malformed_atomtypes",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
             * NM_TO_ANGSTROM
         )
-        epsilon = _gromacs_float(fields[-1], "unsupported_terms:gromacs_malformed_atomtypes")
+        epsilon = _gromacs_float(
+            fields[-1],
+            "unsupported_terms:gromacs_malformed_atomtypes",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         _validate_gromacs_nonbonded_values(
             mass=mass,
             charge=charge,
             sigma=sigma,
             epsilon=epsilon,
             blocker="unsupported_terms:gromacs_malformed_atomtypes",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
-        if atom_type in atomtypes:
-            raise TopologyImportError(f"unsupported_terms:gromacs_duplicate_atomtype:{atom_type}")
+        if atom_type in atomtypes or atom_type in prior:
+            raise _gromacs_top_error(
+                code="gromacs_duplicate_atomtype",
+                legacy_blocker=f"unsupported_terms:gromacs_duplicate_atomtype:{atom_type}",
+                detail=f"duplicate atomtype definition {atom_type!r}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         atomtypes[atom_type] = GromacsAtomType(
             name=atom_type,
             mass=mass,
@@ -534,43 +877,168 @@ def _parse_gromacs_atomtypes(section: GromacsSection) -> dict[str, GromacsAtomTy
     return atomtypes
 
 
-def _parse_gromacs_moleculetype(section: GromacsSection) -> GromacsMoleculeType:
+def _parse_gromacs_moleculetype(
+    section: GromacsSection,
+    *,
+    path: Path,
+) -> tuple[GromacsMoleculeType, int]:
     rows = _gromacs_data_rows(section)
     if len(rows) != 1:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_moleculetype")
-    _line_number, fields = rows[0]
+        line_number = rows[1][0] if len(rows) > 1 else section.header_line
+        raise _gromacs_top_error(
+            code="gromacs_malformed_moleculetype",
+            legacy_blocker="unsupported_terms:gromacs_malformed_moleculetype",
+            detail=f"expected exactly 1 [ moleculetype ] row, got {len(rows)}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    line_number, fields = rows[0]
     if len(fields) < 2:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_moleculetype")
-    nrexcl = _gromacs_int(fields[1], "unsupported_terms:gromacs_malformed_moleculetype")
+        raise _gromacs_top_error(
+            code="gromacs_malformed_moleculetype",
+            legacy_blocker="unsupported_terms:gromacs_malformed_moleculetype",
+            detail="expected molecule name and nrexcl in [ moleculetype ]",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    nrexcl = _gromacs_int(
+        fields[1],
+        "unsupported_terms:gromacs_malformed_moleculetype",
+        path=path,
+        line_number=line_number,
+        section=section.name,
+    )
     if nrexcl < 0 or nrexcl > 4:
-        raise TopologyImportError(f"unsupported_terms:gromacs_nrexcl_{nrexcl}")
-    return GromacsMoleculeType(name=fields[0], nrexcl=nrexcl)
+        raise _gromacs_top_error(
+            code=f"gromacs_nrexcl_{nrexcl}",
+            legacy_blocker=f"unsupported_terms:gromacs_nrexcl_{nrexcl}",
+            detail=f"unsupported nrexcl={nrexcl}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+    return (
+        GromacsMoleculeType(name=fields[0], nrexcl=nrexcl, header_line=line_number),
+        line_number,
+    )
 
 
 def _parse_gromacs_atoms(
     section: GromacsSection,
     atomtypes: Mapping[str, GromacsAtomType],
+    *,
+    path: Path,
+    start_index: int = 0,
 ) -> list[GromacsAtom]:
     atoms: list[GromacsAtom] = []
-    for _line_number, fields in _gromacs_data_rows(section):
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) > 8:
-            raise TopologyImportError("unsupported_terms:gromacs_atoms_b_state")
-        if len(fields) < 8:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_atoms")
+            raise _gromacs_top_error(
+                code="gromacs_atoms_b_state",
+                legacy_blocker="unsupported_terms:gromacs_atoms_b_state",
+                detail="free-energy B-state columns in [ atoms ] are not supported",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        if len(fields) < 6:
+            raise _gromacs_top_error(
+                code="gromacs_malformed_atoms",
+                legacy_blocker="unsupported_terms:gromacs_malformed_atoms",
+                detail=f"expected 6 to 8 columns in [ atoms ], got {len(fields)}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         atom_type = fields[1]
         if atom_type not in atomtypes:
-            raise TopologyImportError(f"unsupported_terms:gromacs_missing_atomtype:{atom_type}")
-        index = _gromacs_int(fields[0], "unsupported_terms:gromacs_malformed_atoms") - 1
-        residue_id = _gromacs_int(fields[2], "unsupported_terms:gromacs_malformed_atoms")
-        charge_group = _gromacs_int(fields[5], "unsupported_terms:gromacs_malformed_atoms")
-        charge = _gromacs_float(fields[6], "unsupported_terms:gromacs_malformed_atoms")
-        mass = _gromacs_float(fields[7], "unsupported_terms:gromacs_malformed_atoms")
-        if index != len(atoms) or residue_id <= 0 or charge_group <= 0:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_atoms")
+            raise _gromacs_top_error(
+                code="gromacs_missing_atomtype",
+                legacy_blocker=f"unsupported_terms:gromacs_missing_atomtype:{atom_type}",
+                detail=f"atom references undefined atomtype {atom_type!r}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        type_record = atomtypes[atom_type]
+        index = (
+            _gromacs_int(
+                fields[0],
+                "unsupported_terms:gromacs_malformed_atoms",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+            - 1
+        )
+        residue_id = _gromacs_int(
+            fields[2],
+            "unsupported_terms:gromacs_malformed_atoms",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        charge_group = _gromacs_int(
+            fields[5],
+            "unsupported_terms:gromacs_malformed_atoms",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        charge = (
+            _gromacs_float(
+                fields[6],
+                "unsupported_terms:gromacs_malformed_atoms",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+            if len(fields) >= 7
+            else type_record.charge
+        )
+        mass = (
+            _gromacs_float(
+                fields[7],
+                "unsupported_terms:gromacs_malformed_atoms",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+            if len(fields) == 8
+            else type_record.mass
+        )
+        expected_index = start_index + len(atoms)
+        if index != expected_index or residue_id <= 0 or charge_group < 0:
+            raise _gromacs_top_error(
+                code="gromacs_malformed_atoms",
+                legacy_blocker="unsupported_terms:gromacs_malformed_atoms",
+                detail=(
+                    f"invalid atom numbering, residue_id={residue_id}, or cgnr={charge_group}"
+                ),
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         atom_name = fields[4]
         if mass <= 0.0 or atom_name.upper() in GROMACS_VIRTUAL_SITE_MARKERS:
-            raise TopologyImportError("unsupported_terms:gromacs_virtual_sites")
-        _validate_gromacs_finite("unsupported_terms:gromacs_malformed_atoms", charge, mass)
+            raise _gromacs_top_error(
+                code="gromacs_virtual_sites",
+                legacy_blocker="unsupported_terms:gromacs_virtual_sites",
+                detail=f"virtual site or non-positive mass on atom {atom_name!r}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        _validate_gromacs_finite(
+            "unsupported_terms:gromacs_malformed_atoms",
+            charge,
+            mass,
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         atoms.append(
             GromacsAtom(
                 index=index,
@@ -581,6 +1049,7 @@ def _parse_gromacs_atoms(
                 charge_group=charge_group,
                 charge=charge,
                 mass=mass,
+                line_number=line_number,
             )
         )
     return atoms
@@ -589,26 +1058,86 @@ def _parse_gromacs_atoms(
 def _parse_gromacs_bonds(
     section: GromacsSection,
     molecule: GromacsMoleculeType,
+    *,
+    path: Path,
 ) -> list[GromacsBond]:
     bonds: list[GromacsBond] = []
-    for _line_number, fields in _gromacs_data_rows(section):
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) != 5:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_bonds")
-        i = _gromacs_atom_index(fields[0], molecule, "unsupported_terms:gromacs_malformed_bonds")
-        j = _gromacs_atom_index(fields[1], molecule, "unsupported_terms:gromacs_malformed_bonds")
-        function_type = _gromacs_int(fields[2], "unsupported_terms:gromacs_malformed_bonds")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_bonds",
+                legacy_blocker="unsupported_terms:gromacs_malformed_bonds",
+                detail=f"expected 5 columns in [ bonds ], got {len(fields)}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        i = _gromacs_atom_index(
+            fields[0],
+            molecule,
+            "unsupported_terms:gromacs_malformed_bonds",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        j = _gromacs_atom_index(
+            fields[1],
+            molecule,
+            "unsupported_terms:gromacs_malformed_bonds",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        function_type = _gromacs_int(
+            fields[2],
+            "unsupported_terms:gromacs_malformed_bonds",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         if function_type != 1:
-            raise TopologyImportError(f"unsupported_terms:gromacs_bond_function_{function_type}")
+            raise _gromacs_top_error(
+                code=f"gromacs_bond_function_{function_type}",
+                legacy_blocker=f"unsupported_terms:gromacs_bond_function_{function_type}",
+                detail=f"unsupported bond function type {function_type}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         length = (
-            _gromacs_float(fields[3], "unsupported_terms:gromacs_malformed_bonds")
+            _gromacs_float(
+                fields[3],
+                "unsupported_terms:gromacs_malformed_bonds",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
             * NM_TO_ANGSTROM
         )
-        force_constant = (
-            _gromacs_float(fields[4], "unsupported_terms:gromacs_malformed_bonds")
-            / (NM_TO_ANGSTROM * NM_TO_ANGSTROM)
+        force_constant = _gromacs_float(
+            fields[4],
+            "unsupported_terms:gromacs_malformed_bonds",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        ) / (NM_TO_ANGSTROM * NM_TO_ANGSTROM)
+        _validate_gromacs_finite(
+            "unsupported_terms:gromacs_malformed_bonds",
+            length,
+            force_constant,
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
         if length <= 0.0 or force_constant < 0.0:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_bonds")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_bonds",
+                legacy_blocker="unsupported_terms:gromacs_malformed_bonds",
+                detail="bond length must be positive and force constant non-negative",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         bonds.append(GromacsBond(i=i, j=j, k=force_constant, length=length))
     return bonds
 
@@ -616,33 +1145,94 @@ def _parse_gromacs_bonds(
 def _parse_gromacs_angles(
     section: GromacsSection,
     molecule: GromacsMoleculeType,
+    *,
+    path: Path,
 ) -> list[GromacsAngle]:
     angles: list[GromacsAngle] = []
-    for _line_number, fields in _gromacs_data_rows(section):
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) != 6:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_angles")
-        i = _gromacs_atom_index(fields[0], molecule, "unsupported_terms:gromacs_malformed_angles")
-        j = _gromacs_atom_index(fields[1], molecule, "unsupported_terms:gromacs_malformed_angles")
-        k = _gromacs_atom_index(fields[2], molecule, "unsupported_terms:gromacs_malformed_angles")
-        function_type = _gromacs_int(fields[3], "unsupported_terms:gromacs_malformed_angles")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_angles",
+                legacy_blocker="unsupported_terms:gromacs_malformed_angles",
+                detail=f"expected 6 columns in [ angles ], got {len(fields)}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        i = _gromacs_atom_index(
+            fields[0],
+            molecule,
+            "unsupported_terms:gromacs_malformed_angles",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        j = _gromacs_atom_index(
+            fields[1],
+            molecule,
+            "unsupported_terms:gromacs_malformed_angles",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        k = _gromacs_atom_index(
+            fields[2],
+            molecule,
+            "unsupported_terms:gromacs_malformed_angles",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        function_type = _gromacs_int(
+            fields[3],
+            "unsupported_terms:gromacs_malformed_angles",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         if function_type != 1:
-            raise TopologyImportError(f"unsupported_terms:gromacs_angle_function_{function_type}")
-        theta = np.deg2rad(
-            _gromacs_float(fields[4], "unsupported_terms:gromacs_malformed_angles")
+            raise _gromacs_top_error(
+                code=f"gromacs_angle_function_{function_type}",
+                legacy_blocker=f"unsupported_terms:gromacs_angle_function_{function_type}",
+                detail=f"unsupported angle function type {function_type}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        theta = float(
+            np.deg2rad(
+                _gromacs_float(
+                    fields[4],
+                    "unsupported_terms:gromacs_malformed_angles",
+                    path=path,
+                    line_number=line_number,
+                    section=section.name,
+                )
+            )
         )
         force_constant = _gromacs_float(
             fields[5],
             "unsupported_terms:gromacs_malformed_angles",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
         if force_constant < 0.0:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_angles")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_angles",
+                legacy_blocker="unsupported_terms:gromacs_malformed_angles",
+                detail="angle force constant must be non-negative",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         angles.append(
             GromacsAngle(
                 i=i,
                 j=j,
                 k=k,
                 force_constant=force_constant,
-                theta=float(theta),
+                theta=theta,
             )
         )
     return angles
@@ -651,49 +1241,104 @@ def _parse_gromacs_angles(
 def _parse_gromacs_dihedrals(
     section: GromacsSection,
     molecule: GromacsMoleculeType,
+    *,
+    path: Path,
 ) -> tuple[list[GromacsPeriodicDihedral], list[GromacsRBDihedral]]:
     periodic: list[GromacsPeriodicDihedral] = []
     rb: list[GromacsRBDihedral] = []
-    for _line_number, fields in _gromacs_data_rows(section):
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) < 5:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_dihedrals")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_dihedrals",
+                legacy_blocker="unsupported_terms:gromacs_malformed_dihedrals",
+                detail=f"expected at least 5 columns in [ dihedrals ], got {len(fields)}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         i = _gromacs_atom_index(
             fields[0],
             molecule,
             "unsupported_terms:gromacs_malformed_dihedrals",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
         j = _gromacs_atom_index(
             fields[1],
             molecule,
             "unsupported_terms:gromacs_malformed_dihedrals",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
         k = _gromacs_atom_index(
             fields[2],
             molecule,
             "unsupported_terms:gromacs_malformed_dihedrals",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
         m = _gromacs_atom_index(
             fields[3],
             molecule,
             "unsupported_terms:gromacs_malformed_dihedrals",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
-        function_type = _gromacs_int(fields[4], "unsupported_terms:gromacs_malformed_dihedrals")
+        function_type = _gromacs_int(
+            fields[4],
+            "unsupported_terms:gromacs_malformed_dihedrals",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         if function_type == 1:
             if len(fields) != 8:
-                raise TopologyImportError("unsupported_terms:gromacs_malformed_dihedrals")
-            phase = np.deg2rad(
-                _gromacs_float(fields[5], "unsupported_terms:gromacs_malformed_dihedrals")
+                raise _gromacs_top_error(
+                    code="gromacs_malformed_dihedrals",
+                    legacy_blocker="unsupported_terms:gromacs_malformed_dihedrals",
+                    detail=f"expected 8 columns for periodic dihedral (type 1), got {len(fields)}",
+                    path=path,
+                    line_number=line_number,
+                    section=section.name,
+                )
+            phase = float(
+                np.deg2rad(
+                    _gromacs_float(
+                        fields[5],
+                        "unsupported_terms:gromacs_malformed_dihedrals",
+                        path=path,
+                        line_number=line_number,
+                        section=section.name,
+                    )
+                )
             )
             force_constant = _gromacs_float(
                 fields[6],
                 "unsupported_terms:gromacs_malformed_dihedrals",
+                path=path,
+                line_number=line_number,
+                section=section.name,
             )
             periodicity = _gromacs_float(
                 fields[7],
                 "unsupported_terms:gromacs_malformed_dihedrals",
+                path=path,
+                line_number=line_number,
+                section=section.name,
             )
             if periodicity <= 0.0:
-                raise TopologyImportError("unsupported_terms:gromacs_malformed_dihedrals")
+                raise _gromacs_top_error(
+                    code="gromacs_malformed_dihedrals",
+                    legacy_blocker="unsupported_terms:gromacs_malformed_dihedrals",
+                    detail="periodic dihedral periodicity must be positive",
+                    path=path,
+                    line_number=line_number,
+                    section=section.name,
+                )
             periodic.append(
                 GromacsPeriodicDihedral(
                     i=i,
@@ -702,15 +1347,28 @@ def _parse_gromacs_dihedrals(
                     m=m,
                     force_constant=force_constant,
                     periodicity=periodicity,
-                    phase=float(phase),
+                    phase=phase,
                 )
             )
             continue
         if function_type == 3:
             if len(fields) != 11:
-                raise TopologyImportError("unsupported_terms:gromacs_malformed_rb_dihedrals")
+                raise _gromacs_top_error(
+                    code="gromacs_malformed_rb_dihedrals",
+                    legacy_blocker="unsupported_terms:gromacs_malformed_rb_dihedrals",
+                    detail=f"expected 11 columns for RB dihedral (type 3), got {len(fields)}",
+                    path=path,
+                    line_number=line_number,
+                    section=section.name,
+                )
             coefficients = tuple(
-                _gromacs_float(value, "unsupported_terms:gromacs_malformed_rb_dihedrals")
+                _gromacs_float(
+                    value,
+                    "unsupported_terms:gromacs_malformed_rb_dihedrals",
+                    path=path,
+                    line_number=line_number,
+                    section=section.name,
+                )
                 for value in fields[5:11]
             )
             rb.append(
@@ -719,27 +1377,70 @@ def _parse_gromacs_dihedrals(
                     j=j,
                     k=k,
                     m=m,
-                    coefficients=coefficients,
+                    coefficients=coefficients,  # type: ignore[arg-type]
                 )
             )
             continue
-        raise TopologyImportError(f"unsupported_terms:gromacs_dihedral_function_{function_type}")
+        raise _gromacs_top_error(
+            code=f"gromacs_dihedral_function_{function_type}",
+            legacy_blocker=f"unsupported_terms:gromacs_dihedral_function_{function_type}",
+            detail=f"unsupported dihedral function type {function_type}",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
     return periodic, rb
 
 
 def _parse_gromacs_pairs(
     section: GromacsSection,
     molecule: GromacsMoleculeType,
+    *,
+    path: Path,
 ) -> set[tuple[int, int]]:
     pairs: set[tuple[int, int]] = set()
-    for _line_number, fields in _gromacs_data_rows(section):
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) != 3:
-            raise TopologyImportError("unsupported_terms:gromacs_explicit_pair_parameters")
-        i = _gromacs_atom_index(fields[0], molecule, "unsupported_terms:gromacs_malformed_pairs")
-        j = _gromacs_atom_index(fields[1], molecule, "unsupported_terms:gromacs_malformed_pairs")
-        function_type = _gromacs_int(fields[2], "unsupported_terms:gromacs_malformed_pairs")
+            raise _gromacs_top_error(
+                code="gromacs_explicit_pair_parameters",
+                legacy_blocker="unsupported_terms:gromacs_explicit_pair_parameters",
+                detail="explicit 1-4 pair override parameters in [ pairs ] are not supported",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        i = _gromacs_atom_index(
+            fields[0],
+            molecule,
+            "unsupported_terms:gromacs_malformed_pairs",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        j = _gromacs_atom_index(
+            fields[1],
+            molecule,
+            "unsupported_terms:gromacs_malformed_pairs",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
+        function_type = _gromacs_int(
+            fields[2],
+            "unsupported_terms:gromacs_malformed_pairs",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         if function_type != 1:
-            raise TopologyImportError(f"unsupported_terms:gromacs_pair_function_{function_type}")
+            raise _gromacs_top_error(
+                code=f"gromacs_pair_function_{function_type}",
+                legacy_blocker=f"unsupported_terms:gromacs_pair_function_{function_type}",
+                detail=f"unsupported 1-4 pair function type {function_type}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         pairs.add(_normalize_pair(i, j))
     return pairs
 
@@ -747,35 +1448,74 @@ def _parse_gromacs_pairs(
 def _parse_gromacs_exclusions(
     section: GromacsSection,
     molecule: GromacsMoleculeType,
+    *,
+    path: Path,
 ) -> set[tuple[int, int]]:
     exclusions: set[tuple[int, int]] = set()
-    for _line_number, fields in _gromacs_data_rows(section):
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) < 2:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_exclusions")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_exclusions",
+                legacy_blocker="unsupported_terms:gromacs_malformed_exclusions",
+                detail="expected at least 2 atom indices in [ exclusions ]",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
         i = _gromacs_atom_index(
             fields[0],
             molecule,
             "unsupported_terms:gromacs_malformed_exclusions",
+            path=path,
+            line_number=line_number,
+            section=section.name,
         )
         for token in fields[1:]:
             j = _gromacs_atom_index(
                 token,
                 molecule,
                 "unsupported_terms:gromacs_malformed_exclusions",
+                path=path,
+                line_number=line_number,
+                section=section.name,
             )
             exclusions.add(_normalize_pair(i, j))
     return exclusions
 
 
-def _parse_gromacs_molecules(section: GromacsSection) -> list[tuple[str, int]]:
-    molecules: list[tuple[str, int]] = []
-    for _line_number, fields in _gromacs_data_rows(section):
+def _parse_gromacs_molecules(
+    section: GromacsSection,
+    *,
+    path: Path,
+) -> list[tuple[int, str, int]]:
+    molecules: list[tuple[int, str, int]] = []
+    for line_number, fields in _gromacs_data_rows(section):
         if len(fields) != 2:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_molecules")
-        count = _gromacs_int(fields[1], "unsupported_terms:gromacs_malformed_molecules")
+            raise _gromacs_top_error(
+                code="gromacs_malformed_molecules",
+                legacy_blocker="unsupported_terms:gromacs_malformed_molecules",
+                detail=f"expected molecule name and count in [ molecules ], got {len(fields)}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        count = _gromacs_int(
+            fields[1],
+            "unsupported_terms:gromacs_malformed_molecules",
+            path=path,
+            line_number=line_number,
+            section=section.name,
+        )
         if count <= 0:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_molecules")
-        molecules.append((fields[0], count))
+            raise _gromacs_top_error(
+                code="gromacs_malformed_molecules",
+                legacy_blocker="unsupported_terms:gromacs_malformed_molecules",
+                detail=f"molecule count must be positive, got {count}",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+        molecules.append((line_number, fields[0], count))
     return molecules
 
 
@@ -785,35 +1525,83 @@ def _gromacs_data_rows(section: GromacsSection) -> list[tuple[int, list[str]]]:
 
 def _require_gromacs_molecule_context(
     molecule: GromacsMoleculeType | None,
-    section_name: str,
-) -> None:
+    section: GromacsSection,
+    *,
+    path: Path,
+) -> GromacsMoleculeType:
     if molecule is None:
-        msg = f"unsupported_terms:gromacs_{section_name}_without_moleculetype"
-        raise TopologyImportError(msg)
+        raise _gromacs_top_error(
+            code=f"gromacs_{section.name}_without_moleculetype",
+            legacy_blocker=f"unsupported_terms:gromacs_{section.name}_without_moleculetype",
+            detail=f"[ {section.name} ] appears before any [ moleculetype ] directive",
+            path=path,
+            line_number=section.header_line,
+            section=section.name,
+        )
+    return molecule
 
 
 def _validate_gromacs_molecule_type(
     molecule: GromacsMoleculeType,
     atomtypes: Mapping[str, GromacsAtomType],
     defaults: GromacsDefaults,
+    *,
+    path: Path,
 ) -> None:
     if not molecule.atoms:
-        msg = f"unsupported_terms:gromacs_moleculetype_without_atoms:{molecule.name}"
-        raise TopologyImportError(msg)
+        raise _gromacs_top_error(
+            code="gromacs_moleculetype_without_atoms",
+            legacy_blocker=f"unsupported_terms:gromacs_moleculetype_without_atoms:{molecule.name}",
+            detail=f"moleculetype {molecule.name!r} defines no atoms",
+            path=path,
+            line_number=molecule.header_line,
+            section="moleculetype",
+        )
     if molecule.pairs and not defaults.gen_pairs:
-        raise TopologyImportError("unsupported_terms:gromacs_pairs_without_generated_parameters")
+        raise _gromacs_top_error(
+            code="gromacs_pairs_without_generated_parameters",
+            legacy_blocker="unsupported_terms:gromacs_pairs_without_generated_parameters",
+            detail="[ pairs ] requires gen-pairs='yes' when explicit pair parameters are absent",
+            path=path,
+            line_number=molecule.header_line,
+            section="pairs",
+        )
     for atom in molecule.atoms:
         atomtype = atomtypes.get(atom.atom_type)
         if atomtype is None:
-            msg = f"unsupported_terms:gromacs_missing_atomtype:{atom.atom_type}"
-            raise TopologyImportError(msg)
+            raise _gromacs_top_error(
+                code="gromacs_missing_atomtype",
+                legacy_blocker=f"unsupported_terms:gromacs_missing_atomtype:{atom.atom_type}",
+                detail=f"undefined atomtype {atom.atom_type!r}",
+                path=path,
+                line_number=atom.line_number or molecule.header_line,
+                section="atoms",
+            )
         if atom.atom_type.upper() in GROMACS_VIRTUAL_SITE_MARKERS or atomtype.mass <= 0.0:
-            raise TopologyImportError("unsupported_terms:gromacs_virtual_sites")
+            raise _gromacs_top_error(
+                code="gromacs_virtual_sites",
+                legacy_blocker="unsupported_terms:gromacs_virtual_sites",
+                detail=f"virtual site atomtype {atom.atom_type!r} is not supported",
+                path=path,
+                line_number=atom.line_number or molecule.header_line,
+                section="atoms",
+            )
     if defaults.gen_pairs and not molecule.pairs and (molecule.dihedrals or molecule.rb_dihedrals):
-        raise TopologyImportError("unsupported_terms:gromacs_generated_pairs")
+        raise _gromacs_top_error(
+            code="gromacs_generated_pairs",
+            legacy_blocker="unsupported_terms:gromacs_generated_pairs",
+            detail="gen-pairs='yes' with dihedrals requires explicit [ pairs ] records",
+            path=path,
+            line_number=molecule.header_line,
+            section="moleculetype",
+        )
 
 
-def _expand_gromacs_topology(topology: GromacsTopology) -> dict[str, Any]:
+def _expand_gromacs_topology(
+    topology: GromacsTopology,
+    *,
+    path: Path | None = None,
+) -> dict[str, Any]:
     atom_names: list[str] = []
     atom_types: list[str] = []
     residue_names: list[str] = []
@@ -908,6 +1696,7 @@ def _expand_gromacs_topology(topology: GromacsTopology) -> dict[str, Any]:
             atom_offset += len(molecule.atoms)
             residue_offset += local_residue_span
 
+    del path
     exception_pairs = np.asarray(sorted(exceptions), dtype=np.int32).reshape((-1, 2))
     exception_values = [exceptions[tuple(pair)] for pair in exception_pairs.tolist()]
     coefficients = np.asarray(rb_coefficients, dtype=np.float32).reshape((-1, 6))
@@ -978,7 +1767,14 @@ def _gromacs_exceptions(
         sigma = 0.5 * (type_i.sigma + type_j.sigma)
         epsilon = (type_i.epsilon * type_j.epsilon) ** 0.5 * defaults.fudge_lj
         qprod = atom_i.charge * atom_j.charge * defaults.fudge_qq
-        _validate_gromacs_finite("unsupported_terms:gromacs_malformed_pairs", sigma, epsilon, qprod)
+        _validate_gromacs_finite(
+            "unsupported_terms:gromacs_malformed_pairs",
+            sigma,
+            epsilon,
+            qprod,
+            line_number=molecule.header_line,
+            section="pairs",
+        )
         exceptions[_normalize_pair(i, j)] = (qprod, sigma, epsilon)
     return exceptions, len(molecule.pairs), len(excluded)
 
@@ -1011,107 +1807,292 @@ def _bond_graph_pairs_within(
 
 
 def _read_gromacs_gro(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    lines = path.read_text(errors="replace").splitlines()
+    lines = read_text_lines(
+        path,
+        label="GROMACS coordinate file",
+        code="gromacs_missing_file",
+        legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+    )
     if len(lines) < 3:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_gro")
+        raise _gromacs_gro_error(
+            code="gromacs_malformed_gro",
+            path=path,
+            line_number=max(1, len(lines)),
+            detail="coordinate file must include title, atom count, atom lines, and box line",
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        )
     try:
         atom_count = int(lines[1].strip())
     except ValueError as exc:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_gro") from exc
-    if atom_count <= 0 or len(lines) < atom_count + 3:
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_gro")
+        raise _gromacs_gro_error(
+            code="gromacs_malformed_gro",
+            path=path,
+            line_number=2,
+            detail=f"invalid atom count {lines[1].strip()!r}",
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        ) from exc
+    if atom_count <= 0:
+        raise _gromacs_gro_error(
+            code="gromacs_malformed_gro",
+            path=path,
+            line_number=2,
+            detail=f"atom count must be positive, got {atom_count}",
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        )
+    if len(lines) < atom_count + 3:
+        raise _gromacs_gro_error(
+            code="gromacs_malformed_gro",
+            path=path,
+            line_number=len(lines),
+            detail=(
+                f"expected at least {atom_count + 3} lines for {atom_count} atoms, "
+                f"got {len(lines)}"
+            ),
+            legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+        )
+
     positions: list[tuple[float, float, float]] = []
     velocities: list[tuple[float, float, float]] = []
-    saw_velocity = False
-    for raw_line in lines[2 : 2 + atom_count]:
-        fields = raw_line[20:].split()
-        if len(fields) not in {3, 6}:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_gro")
+    expected_has_velocity: bool | None = None
+    for line_number, raw_line in enumerate(lines[2 : 2 + atom_count], start=3):
         try:
-            position = tuple(float(value) * NM_TO_ANGSTROM for value in fields[:3])
-            velocity = tuple(float(value) * NM_TO_ANGSTROM for value in fields[3:6])
+            pos_nm, vel_nm = parse_gro_numeric_tail(raw_line)
         except ValueError as exc:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_gro") from exc
+            raise _gromacs_gro_error(
+                code="gromacs_malformed_gro",
+                path=path,
+                line_number=line_number,
+                detail=str(exc),
+                legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+            ) from exc
+        position = (
+            pos_nm[0] * NM_TO_ANGSTROM,
+            pos_nm[1] * NM_TO_ANGSTROM,
+            pos_nm[2] * NM_TO_ANGSTROM,
+        )
+        if not all(is_finite_float32(val) for val in position):
+            raise _gromacs_gro_error(
+                code="gromacs_malformed_gro",
+                path=path,
+                line_number=line_number,
+                detail="non-finite or out-of-range float32 coordinate",
+                legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+            )
+        has_velocity = vel_nm is not None
+        if expected_has_velocity is None:
+            expected_has_velocity = has_velocity
+        elif has_velocity != expected_has_velocity:
+            raise _gromacs_gro_error(
+                code="gromacs_malformed_gro",
+                path=path,
+                line_number=line_number,
+                detail="inconsistent velocity columns across GROMACS atom records",
+                legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+            )
         positions.append(position)
-        if len(fields) == 6:
-            saw_velocity = True
+        if vel_nm is not None:
+            velocity = (
+                vel_nm[0] * NM_TO_ANGSTROM,
+                vel_nm[1] * NM_TO_ANGSTROM,
+                vel_nm[2] * NM_TO_ANGSTROM,
+            )
+            if not all(is_finite_float32(val) for val in velocity):
+                raise _gromacs_gro_error(
+                    code="gromacs_malformed_gro",
+                    path=path,
+                    line_number=line_number,
+                    detail="non-finite or out-of-range float32 velocity",
+                    legacy_blocker="unsupported_terms:gromacs_malformed_gro",
+                )
             velocities.append(velocity)
-        elif saw_velocity:
-            raise TopologyImportError("unsupported_terms:gromacs_malformed_gro")
+
     position_array = np.asarray(positions, dtype=np.float32)
-    if not np.all(np.isfinite(position_array)):
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_gro")
     velocity_array = (
         np.asarray(velocities, dtype=np.float32)
-        if saw_velocity
+        if expected_has_velocity
         else np.asarray([], dtype=np.float32)
     )
-    if velocity_array.size and not np.all(np.isfinite(velocity_array)):
-        raise TopologyImportError("unsupported_terms:gromacs_malformed_gro")
-    cell_lengths, cell_matrix = _parse_gromacs_gro_box(lines[2 + atom_count])
+    box_line_number = 3 + atom_count
+    cell_lengths, cell_matrix = _parse_gromacs_gro_box(
+        lines[2 + atom_count],
+        path=path,
+        line_number=box_line_number,
+    )
     return position_array, velocity_array, cell_lengths, cell_matrix
 
 
-def _parse_gromacs_gro_box(line: str) -> tuple[np.ndarray, np.ndarray]:
+def _parse_gromacs_gro_box(
+    line: str,
+    *,
+    path: Path,
+    line_number: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    tokens = line.split()
     try:
-        values = np.asarray([float(value) for value in line.split()], dtype=np.float32)
+        parsed_nm = [parse_fortran_float(token) for token in tokens]
     except ValueError as exc:
-        raise TopologyImportError("unsupported_terms:gromacs_invalid_periodic_box") from exc
+        raise _gromacs_gro_error(
+            code="gromacs_invalid_periodic_box",
+            path=path,
+            line_number=line_number,
+            detail=f"non-numeric periodic box vector values in {line.strip()!r}",
+            legacy_blocker="unsupported_terms:gromacs_invalid_periodic_box",
+        ) from exc
+    scaled_values = [value * NM_TO_ANGSTROM for value in parsed_nm]
+    if not all(is_finite_float32(value) for value in scaled_values):
+        raise _gromacs_gro_error(
+            code="gromacs_invalid_periodic_box",
+            path=path,
+            line_number=line_number,
+            detail="non-finite or out-of-range periodic box vectors",
+            legacy_blocker="unsupported_terms:gromacs_invalid_periodic_box",
+        )
+    values = np.asarray(scaled_values, dtype=np.float32)
     if values.shape == (3,):
-        lengths = values * NM_TO_ANGSTROM
-        _validate_gromacs_box_lengths(lengths)
-        return lengths.astype(np.float32), np.asarray([], dtype=np.float32)
+        _validate_gromacs_box_lengths(values, path=path, line_number=line_number)
+        return values, np.asarray([], dtype=np.float32)
     if values.shape == (9,):
-        scaled = values.astype(np.float32) * NM_TO_ANGSTROM
         matrix = np.asarray(
             [
-                [scaled[0], scaled[3], scaled[4]],
-                [scaled[5], scaled[1], scaled[6]],
-                [scaled[7], scaled[8], scaled[2]],
+                [values[0], values[3], values[4]],
+                [values[5], values[1], values[6]],
+                [values[7], values[8], values[2]],
             ],
             dtype=np.float32,
         )
         lengths = np.linalg.norm(matrix, axis=1).astype(np.float32)
-        _validate_gromacs_box_lengths(lengths)
+        _validate_gromacs_box_lengths(lengths, path=path, line_number=line_number)
         determinant = float(np.linalg.det(matrix.astype(np.float64)))
         if not np.isfinite(determinant) or determinant <= 0.0:
-            raise TopologyImportError("unsupported_terms:gromacs_invalid_periodic_box")
+            raise _gromacs_gro_error(
+                code="gromacs_invalid_periodic_box",
+                path=path,
+                line_number=line_number,
+                detail="periodic box matrix must have positive determinant",
+                legacy_blocker="unsupported_terms:gromacs_invalid_periodic_box",
+            )
         return lengths, matrix
-    raise TopologyImportError("unsupported_terms:gromacs_invalid_periodic_box")
+    raise _gromacs_gro_error(
+        code="gromacs_invalid_periodic_box",
+        path=path,
+        line_number=line_number,
+        detail=f"expected 3 or 9 periodic box values, got {len(tokens)}",
+        legacy_blocker="unsupported_terms:gromacs_invalid_periodic_box",
+    )
 
 
-def _validate_gromacs_box_lengths(lengths: np.ndarray) -> None:
+def _validate_gromacs_box_lengths(
+    lengths: np.ndarray,
+    *,
+    path: Path,
+    line_number: int,
+) -> None:
     if lengths.shape != (3,) or not np.all(np.isfinite(lengths)) or np.any(lengths <= 0.0):
-        raise TopologyImportError("unsupported_terms:gromacs_invalid_periodic_box")
+        raise _gromacs_gro_error(
+            code="gromacs_invalid_periodic_box",
+            path=path,
+            line_number=line_number,
+            detail="periodic box lengths must be finite and positive",
+            legacy_blocker="unsupported_terms:gromacs_invalid_periodic_box",
+        )
 
 
-def _gromacs_atom_index(token: str, molecule: GromacsMoleculeType, blocker: str) -> int:
-    index = _gromacs_int(token, blocker) - 1
+def _gromacs_atom_index(
+    token: str,
+    molecule: GromacsMoleculeType,
+    blocker: str,
+    *,
+    path: Path,
+    line_number: int,
+    section: str,
+) -> int:
+    index = (
+        _gromacs_int(
+            token,
+            blocker,
+            path=path,
+            line_number=line_number,
+            section=section,
+        )
+        - 1
+    )
     if index < 0 or index >= len(molecule.atoms):
-        raise TopologyImportError(blocker)
+        raise _gromacs_top_error(
+            legacy_blocker=blocker,
+            detail=(
+                f"atom index {index + 1} out of range for moleculetype "
+                f"{molecule.name!r} ({len(molecule.atoms)} atoms)"
+            ),
+            path=path,
+            line_number=line_number,
+            section=section,
+        )
     return index
 
 
-def _gromacs_int(token: str, blocker: str) -> int:
+def _gromacs_int(
+    token: str,
+    blocker: str,
+    *,
+    path: Path,
+    line_number: int,
+    section: str,
+) -> int:
     try:
         return int(token)
     except ValueError as exc:
-        raise TopologyImportError(blocker) from exc
+        raise _gromacs_top_error(
+            legacy_blocker=blocker,
+            detail=f"expected integer token, got {token!r}",
+            path=path,
+            line_number=line_number,
+            section=section,
+        ) from exc
 
 
-def _gromacs_float(token: str, blocker: str) -> float:
+def _gromacs_float(
+    token: str,
+    blocker: str,
+    *,
+    path: Path,
+    line_number: int,
+    section: str,
+) -> float:
     try:
-        value = float(token.replace("D", "E").replace("d", "e"))
+        value = parse_fortran_float(token)
     except ValueError as exc:
-        raise TopologyImportError(blocker) from exc
-    _validate_gromacs_finite(blocker, value)
+        raise _gromacs_top_error(
+            legacy_blocker=blocker,
+            detail=f"expected floating-point token, got {token!r}",
+            path=path,
+            line_number=line_number,
+            section=section,
+        ) from exc
+    _validate_gromacs_finite(
+        blocker,
+        value,
+        path=path,
+        line_number=line_number,
+        section=section,
+    )
     return value
 
 
-def _validate_gromacs_finite(blocker: str, *values: float) -> None:
-    array = np.asarray(values, dtype=np.float64)
-    if not np.all(np.isfinite(array)) or np.any(np.abs(array) > np.finfo(np.float32).max):
-        raise TopologyImportError(blocker)
+def _validate_gromacs_finite(
+    blocker: str,
+    *values: float,
+    path: Path | None = None,
+    line_number: int | None = None,
+    section: str | None = None,
+) -> None:
+    if not all(is_finite_float32(value) for value in values):
+        raise _gromacs_top_error(
+            legacy_blocker=blocker,
+            detail="non-finite or out-of-range float32 parameter value",
+            path=path,
+            line_number=line_number,
+            section=section,
+        )
 
 
 def _validate_gromacs_nonbonded_values(
@@ -1121,7 +2102,25 @@ def _validate_gromacs_nonbonded_values(
     sigma: float,
     epsilon: float,
     blocker: str,
+    path: Path,
+    line_number: int,
+    section: str,
 ) -> None:
-    _validate_gromacs_finite(blocker, mass, charge, sigma, epsilon)
+    _validate_gromacs_finite(
+        blocker,
+        mass,
+        charge,
+        sigma,
+        epsilon,
+        path=path,
+        line_number=line_number,
+        section=section,
+    )
     if mass <= 0.0 or sigma <= 0.0 or epsilon < 0.0:
-        raise TopologyImportError(blocker)
+        raise _gromacs_top_error(
+            legacy_blocker=blocker,
+            detail="atomtype requires positive mass, positive sigma, and non-negative epsilon",
+            path=path,
+            line_number=line_number,
+            section=section,
+        )
