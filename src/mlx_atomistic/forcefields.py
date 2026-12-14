@@ -86,6 +86,14 @@ from mlx_atomistic.topology import Topology
 
 
 def _parameter_array(value, *, count: int, name: str) -> mx.array:
+    if isinstance(value, mx.array):
+        array = value if value.dtype == mx.float32 else mx.astype(value, mx.float32)
+        if array.ndim == 0:
+            array = mx.broadcast_to(array, (count,))
+        if array.shape != (count,):
+            msg = f"{name} must be scalar or have shape ({count},)"
+            raise ValueError(msg)
+        return array
     array = np.asarray(value, dtype=np.float32)
     if array.ndim == 0:
         array = np.full((count,), float(array), dtype=np.float32)
@@ -488,7 +496,7 @@ class PositionalRestraintPotential:
         if mask.shape != (reference.shape[0],):
             msg = "mask must have shape (n_atoms,)"
             raise ValueError(msg)
-        if self.k < 0.0:
+        if not isinstance(self.k, mx.array) and self.k < 0.0:
             msg = "restraint k must be non-negative"
             raise ValueError(msg)
         object.__setattr__(self, "reference_positions", reference)
@@ -3706,6 +3714,54 @@ class NonbondedPotential:
         )
         return direct_forces + reciprocal_forces
 
+    def _neighbor_dependent_forces_from_binding(
+        self,
+        positions: mx.array,
+        binding: _NonbondedForceBinding,
+    ) -> mx.array:
+        """Evaluate only the neighbor-list-dependent direct forces from a PME binding."""
+
+        if not isinstance(binding, _NonbondedForceBinding):
+            msg = "nonbonded force binding has an incompatible type"
+            raise TypeError(msg)
+        if not binding.pair_force_ready and binding.tile_decline_reason is not None:
+            return NotImplemented
+        positions = as_mx_array(positions)
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        return self._direct_forces_from_binding(positions, binding)
+
+    def _neighbor_independent_forces_from_binding(
+        self,
+        positions: mx.array,
+        binding: _NonbondedForceBinding,
+        *,
+        include_sparse_corrections: bool = True,
+    ) -> mx.array:
+        """Evaluate reciprocal PME forces and optional sparse corrections without neighbors."""
+
+        if not isinstance(binding, _NonbondedForceBinding):
+            msg = "nonbonded force binding has an incompatible type"
+            raise TypeError(msg)
+        if not binding.pair_force_ready and binding.tile_decline_reason is not None:
+            return NotImplemented
+        positions = as_mx_array(positions)
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        reciprocal_forces = _prepared_pme_reciprocal_space_forces(
+            positions,
+            self.charges,
+            binding.pme_plan,
+        )
+        if not include_sparse_corrections:
+            return reciprocal_forces
+        return reciprocal_forces + self._prepared_sparse_correction_forces(
+            positions,
+            binding,
+        )
+
     def _direct_forces_from_binding(
         self,
         positions: mx.array,
@@ -3770,7 +3826,26 @@ class NonbondedPotential:
                 nbfix_type_epsilon=binding.tile_nbfix_type_epsilon,
                 nbfix_type_count=binding.tile_nbfix_type_count,
             )
-        if binding.aligned_lj_scales is None or binding.pairs is None:
+        if binding.pairs is None:
+            msg = "compact-pair fallback requires explicit pairs"
+            raise RuntimeError(msg)
+        if not binding.pair_force_ready:
+            _, lj_forces = self._regular_lj_components(
+                positions,
+                binding.cell,
+                binding.pairs,
+            )
+            _, coulomb_direct_forces = pme_coulomb_direct_space_energy_forces(
+                positions,
+                self.charges,
+                binding.cell,
+                coulomb_constant=self.coulomb_constant,
+                config=self.pme_config,
+                pairs=binding.pairs,
+                plan=binding.pme_plan,
+            )
+            return lj_forces + coulomb_direct_forces
+        if binding.aligned_lj_scales is None:
             msg = "compact-pair fallback requires aligned LJ scales"
             raise RuntimeError(msg)
         return _prepared_parameterized_pme_direct_force_only(

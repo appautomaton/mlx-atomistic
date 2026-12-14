@@ -49,7 +49,15 @@ class SimulationResult:
 
 @dataclass(frozen=True)
 class SimulationConfig:
-    """Configuration for molecular dynamics."""
+    """Configuration for molecular dynamics.
+
+    When ``retain_sampled_frames`` is ``False``, ``sampled_positions`` and
+    ``sampled_velocities`` have shape ``(0, n_particles, 3)``, ``sampled_steps``
+    and ``sampled_time`` have shape ``(0,)``, and NPT ``cell_matrix`` has shape
+    ``(0, 3, 3)``. The final state is still returned in ``final_state``, scalar
+    diagnostic series are still recorded on ``diagnostic_interval``, and every
+    registered reporter still receives all ``"sample"`` events.
+    """
 
     dt: float = 0.005
     steps: int = 100
@@ -60,7 +68,7 @@ class SimulationConfig:
     evaluation_interval: int = 25
     diagnostic_interval: int = 1
     compile_force_evaluator: bool = False
-    pressure_diagnostics: bool = True
+    pressure_diagnostics: bool = False
     pressure_virial_mode: str = VIRIAL_SUPPORT_FINITE_DIFFERENCE_ORACLE
     initial_step: int = 0
     initial_time: float = 0.0
@@ -69,6 +77,50 @@ class SimulationConfig:
     center_of_mass_motion_interval: int | None = None
     wrap_positions: bool = True
     runtime_profile: bool = False
+    retain_sampled_frames: bool = True
+
+    @classmethod
+    def production(
+        cls,
+        *,
+        steps: int,
+        dt: float,
+        sample_interval: int = 1000,
+        diagnostic_interval: int = 1000,
+        retain_sampled_frames: bool = False,
+        pressure_diagnostics: bool = False,
+        **kwargs: Any,
+    ) -> SimulationConfig:
+        """Build a production MD configuration tuned for long trajectories.
+
+        Args:
+            steps: Total number of integration steps to execute.
+            dt: Integration timestep in the active MD unit system.
+            sample_interval: Step interval between trajectory sample events.
+                Defaults to ``1000``.
+            diagnostic_interval: Step interval between energy and temperature
+                diagnostic evaluations. Defaults to ``1000``.
+            retain_sampled_frames: Whether to accumulate sampled coordinate and
+                velocity frames in memory. Defaults to ``False`` so long runs
+                stream frames through reporters instead of growing RAM.
+            pressure_diagnostics: Whether to compute configurational virial and
+                pressure tensors at each diagnostic step. Defaults to ``False``.
+            **kwargs: Additional `SimulationConfig` fields forwarded directly to
+                the constructor.
+
+        Returns:
+            A validated `SimulationConfig` configured for production runs.
+        """
+
+        return cls(
+            dt=dt,
+            steps=steps,
+            sample_interval=sample_interval,
+            diagnostic_interval=diagnostic_interval,
+            retain_sampled_frames=retain_sampled_frames,
+            pressure_diagnostics=pressure_diagnostics,
+            **kwargs,
+        )
 
     def __post_init__(self) -> None:
         if self.dt <= 0.0:
@@ -151,6 +203,7 @@ class ReporterEvent:
     constraint_max_error: mx.array | None = None
     thermostat: dict[str, Any] = field(default_factory=dict)
     barostat: dict[str, Any] = field(default_factory=dict)
+    cell: Cell | None = None
 
 
 class RuntimeReporter(Protocol):

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -799,12 +801,566 @@ def restart_state_from_trajectory(
     )
 
 
+_DCD_MAGIC = b"CORD"
+_DCD_HEADER_BYTES = 84
+_DCD_CHARMM_VERSION = 24
+_DCD_UNIT_CELL_BYTES = 48
+_DCD_TITLE_LINE_BYTES = 80
+
+
+@dataclass(frozen=True)
+class DCDTrajectory:
+    """Loaded CHARMM/NAMD-compatible binary DCD trajectory."""
+
+    positions: np.ndarray
+    unit_cell_lengths: np.ndarray | None
+    unit_cell_angles: np.ndarray | None
+    n_frames: int
+    n_atoms: int
+    istart: int
+    nsavc: int
+    nstep: int
+    dt: float
+    titles: tuple[str, ...] = ()
+
+
+def _dcd_unit_cell_parameters(cell: Cell) -> tuple[float, float, float, float, float, float]:
+    """Convert a row-vector cell matrix into CHARMM DCD ``[A, gamma, B, beta, alpha, C]``."""
+
+    matrix = np.asarray(cell.matrix, dtype=np.float64)
+    vec_a, vec_b, vec_c = matrix[0], matrix[1], matrix[2]
+    len_a = float(np.linalg.norm(vec_a))
+    len_b = float(np.linalg.norm(vec_b))
+    len_c = float(np.linalg.norm(vec_c))
+    if len_a <= 0.0 or len_b <= 0.0 or len_c <= 0.0:
+        msg = "DCD unit-cell vectors must have positive lengths"
+        raise ValueError(msg)
+    cos_alpha = float(np.clip(np.dot(vec_b, vec_c) / (len_b * len_c), -1.0, 1.0))
+    cos_beta = float(np.clip(np.dot(vec_a, vec_c) / (len_a * len_c), -1.0, 1.0))
+    cos_gamma = float(np.clip(np.dot(vec_a, vec_b) / (len_a * len_b), -1.0, 1.0))
+    alpha_deg = float(np.degrees(np.arccos(cos_alpha)))
+    beta_deg = float(np.degrees(np.arccos(cos_beta)))
+    gamma_deg = float(np.degrees(np.arccos(cos_gamma)))
+    return len_a, gamma_deg, len_b, beta_deg, alpha_deg, len_c
+
+
+def _decode_dcd_unit_cell(
+    raw_values: tuple[float, float, float, float, float, float],
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Decode CHARMM ``[A, gamma, B, beta, alpha, C]`` into lengths and degree angles."""
+
+    len_a, raw_gamma, len_b, raw_beta, raw_alpha, len_c = raw_values
+    if abs(raw_gamma) <= 1.0 and abs(raw_beta) <= 1.0 and abs(raw_alpha) <= 1.0:
+        alpha_deg = float(np.degrees(np.arccos(np.clip(raw_alpha, -1.0, 1.0))))
+        beta_deg = float(np.degrees(np.arccos(np.clip(raw_beta, -1.0, 1.0))))
+        gamma_deg = float(np.degrees(np.arccos(np.clip(raw_gamma, -1.0, 1.0))))
+    else:
+        alpha_deg = float(raw_alpha)
+        beta_deg = float(raw_beta)
+        gamma_deg = float(raw_gamma)
+    return (float(len_a), float(len_b), float(len_c)), (alpha_deg, beta_deg, gamma_deg)
+
+
+def _read_fortran_record(handle: BinaryIO) -> bytes | None:
+    """Read one little-endian 32-bit Fortran unformatted record."""
+
+    lead = handle.read(4)
+    if not lead:
+        return None
+    if len(lead) != 4:
+        msg = "truncated Fortran record length header in DCD file"
+        raise ValueError(msg)
+    (byte_count,) = struct.unpack("<i", lead)
+    if byte_count < 0:
+        msg = "negative Fortran record length in DCD file"
+        raise ValueError(msg)
+    payload = handle.read(byte_count)
+    if len(payload) != byte_count:
+        msg = "truncated Fortran record payload in DCD file"
+        raise ValueError(msg)
+    trail = handle.read(4)
+    if len(trail) != 4:
+        msg = "truncated Fortran record trailing marker in DCD file"
+        raise ValueError(msg)
+    (trailing_count,) = struct.unpack("<i", trail)
+    if trailing_count != byte_count:
+        msg = (
+            f"mismatched Fortran record markers in DCD file: "
+            f"leading={byte_count}, trailing={trailing_count}"
+        )
+        raise ValueError(msg)
+    return payload
+
+
+class StreamingDCDReporter:
+    """Stream sampled MD coordinates directly to a standard 32-bit binary DCD file.
+
+    Writes little-endian CHARMM/NAMD-compatible ``.dcd`` files readable by VMD,
+    MDAnalysis, and MDTraj without external dependencies. Each frame is written
+    directly to disk as it arrives, and the header frame count (``NSET`` at byte
+    offset 8), ``ISTART``, ``NSAVC``, and ``NSTEP`` are updated in place on
+    flush and close so active or interrupted runs remain readable.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        dt: float = 0.001,
+        cell: Cell | None = None,
+        title: str = "Created by mlx_atomistic StreamingDCDReporter",
+        flush_interval: int = 1,
+        n_atoms: int | None = None,
+        has_unit_cell: bool | None = None,
+        istart: int | None = None,
+        nsavc: int | None = None,
+    ) -> None:
+        """Initialize a streaming DCD trajectory reporter.
+
+        Args:
+            path: Destination ``.dcd`` file path. Parent directories are created
+                automatically when the file is opened.
+            dt: Timestep stored in the DCD header ``DELTA`` field.
+                Defaults to ``0.001``.
+            cell: Optional default periodic cell used when a frame event does
+                not carry its own cell. Defaults to ``None``.
+            title: Title line stored in the DCD title block. Defaults to
+                ``"Created by mlx_atomistic StreamingDCDReporter"``.
+            flush_interval: Update header counters and flush the stream every
+                ``flush_interval`` written frames. Defaults to ``1``.
+            n_atoms: Optional expected atom count validated on each frame.
+                Defaults to ``None`` (inferred from the first frame).
+            has_unit_cell: Optional explicit override for whether the DCD
+                crystal unit-cell block is written per frame. Defaults to
+                ``None`` (inferred from the first frame's cell).
+            istart: Optional starting step written into header ``ISTART``.
+                Defaults to ``None`` (inferred from the first frame step).
+            nsavc: Optional frame stride written into header ``NSAVC``.
+                Defaults to ``None`` (inferred from the first two frame steps).
+
+        Raises:
+            ValueError: If ``dt``, ``flush_interval``, ``n_atoms``, or ``nsavc``
+                is not positive.
+        """
+
+        if not np.isfinite(dt) or dt <= 0.0:
+            msg = "dt must be finite and positive"
+            raise ValueError(msg)
+        if flush_interval < 1:
+            msg = "flush_interval must be a positive integer"
+            raise ValueError(msg)
+        if n_atoms is not None and n_atoms <= 0:
+            msg = "n_atoms must be positive when provided"
+            raise ValueError(msg)
+        if nsavc is not None and nsavc <= 0:
+            msg = "nsavc must be positive when provided"
+            raise ValueError(msg)
+        self._path = Path(path)
+        self._dt = float(dt)
+        self._default_cell = cell
+        self._title = str(title)
+        self._flush_interval = int(flush_interval)
+        self._n_atoms = None if n_atoms is None else int(n_atoms)
+        self._has_unit_cell = has_unit_cell
+        self._istart = None if istart is None else int(istart)
+        self._nsavc = None if nsavc is None else int(nsavc)
+        self._explicit_nsavc = nsavc is not None
+        self._last_step: int | None = None
+        self._frame_count = 0
+        self._handle: BinaryIO | None = None
+        self._closed = False
+
+    @property
+    def path(self) -> Path:
+        """Destination path for the DCD file."""
+
+        return self._path
+
+    @property
+    def frame_count(self) -> int:
+        """Number of frames written so far."""
+
+        return self._frame_count
+
+    @property
+    def closed(self) -> bool:
+        """Whether the reporter has been closed."""
+
+        return self._closed
+
+    def __enter__(self) -> StreamingDCDReporter:
+        """Enter a context manager scope for automatic file finalization.
+
+        Returns:
+            This reporter instance.
+        """
+
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Finalize and close the DCD stream on context exit.
+
+        Args:
+            exc_type: Exception type if raised in the managed block.
+            exc: Exception instance if raised in the managed block.
+            tb: Traceback object if raised in the managed block.
+        """
+
+        del exc_type, exc, tb
+        self.close()
+
+    def _open_and_write_header(
+        self,
+        *,
+        n_atoms: int,
+        has_unit_cell: bool,
+        istart: int,
+    ) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        handle = self._path.open("w+b")
+        nsavc = 1 if self._nsavc is None else self._nsavc
+        header = struct.pack(
+            "<i4s9if10ii",
+            _DCD_HEADER_BYTES,
+            _DCD_MAGIC,
+            0,
+            int(istart),
+            int(nsavc),
+            int(istart),
+            0,
+            0,
+            0,
+            0,
+            0,
+            float(self._dt),
+            1 if has_unit_cell else 0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            _DCD_CHARMM_VERSION,
+            _DCD_HEADER_BYTES,
+        )
+        handle.write(header)
+
+        raw_lines = [line for line in self._title.splitlines() if line] or [
+            "Created by mlx_atomistic StreamingDCDReporter"
+        ]
+        encoded_lines = [
+            line.encode("ascii", errors="replace")[:_DCD_TITLE_LINE_BYTES].ljust(
+                _DCD_TITLE_LINE_BYTES,
+                b" ",
+            )
+            for line in raw_lines
+        ]
+        title_payload_bytes = 4 + _DCD_TITLE_LINE_BYTES * len(encoded_lines)
+        handle.write(struct.pack("<ii", title_payload_bytes, len(encoded_lines)))
+        for line_bytes in encoded_lines:
+            handle.write(line_bytes)
+        handle.write(struct.pack("<i", title_payload_bytes))
+
+        handle.write(struct.pack("<iii", 4, int(n_atoms), 4))
+        handle.flush()
+        self._handle = handle
+
+    def _update_header_counts(self) -> None:
+        if self._handle is None:
+            return
+        istart = 0 if self._istart is None else self._istart
+        nsavc = 1 if self._nsavc is None else self._nsavc
+        if self._last_step is not None:
+            nstep = self._last_step
+        elif self._frame_count > 0:
+            nstep = istart + (self._frame_count - 1) * nsavc
+        else:
+            nstep = istart
+        self._handle.seek(8, os.SEEK_SET)
+        self._handle.write(struct.pack("<4i", self._frame_count, istart, nsavc, nstep))
+        self._handle.seek(0, os.SEEK_END)
+        self._handle.flush()
+
+    def write_frame(
+        self,
+        positions: Any,
+        *,
+        cell: Cell | None = None,
+        step: int | None = None,
+    ) -> None:
+        """Append one coordinate frame (and optional unit cell) to the DCD file.
+
+        Args:
+            positions: Atomic coordinates in Angstroms, shape ``(n_atoms, 3)``.
+            cell: Optional periodic cell for this frame. Falls back to the
+                reporter's default ``cell`` when ``None``. Defaults to ``None``.
+            step: Optional integer step index used to populate header
+                ``ISTART``, ``NSAVC``, and ``NSTEP``. Defaults to ``None``.
+
+        Raises:
+            ValueError: If the reporter is closed, coordinates have invalid
+                shape or non-finite values, atom count changes between frames,
+                or unit-cell presence conflicts with the DCD header.
+        """
+
+        if self._closed:
+            msg = "cannot write to a closed StreamingDCDReporter"
+            raise ValueError(msg)
+        coords = np.asarray(positions, dtype="<f4")
+        if coords.ndim != 2 or coords.shape[1] != 3 or coords.shape[0] <= 0:
+            msg = "positions must have shape (n_atoms, 3) with n_atoms > 0"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(coords)):
+            msg = "positions written to DCD must be finite"
+            raise ValueError(msg)
+
+        frame_cell = cell if cell is not None else self._default_cell
+        n_atoms = int(coords.shape[0])
+        if self._handle is None:
+            if self._n_atoms is not None and self._n_atoms != n_atoms:
+                msg = f"expected {self._n_atoms} atoms for DCD stream, got {n_atoms}"
+                raise ValueError(msg)
+            self._n_atoms = n_atoms
+            if self._has_unit_cell is None:
+                self._has_unit_cell = frame_cell is not None
+            elif self._has_unit_cell and frame_cell is None:
+                msg = "DCD stream configured with unit cells requires a periodic cell"
+                raise ValueError(msg)
+            if self._istart is None:
+                self._istart = 0 if step is None else int(step)
+            self._open_and_write_header(
+                n_atoms=self._n_atoms,
+                has_unit_cell=bool(self._has_unit_cell),
+                istart=self._istart,
+            )
+        else:
+            if n_atoms != self._n_atoms:
+                msg = f"DCD frame atom count {n_atoms} does not match header count {self._n_atoms}"
+                raise ValueError(msg)
+            if self._has_unit_cell and frame_cell is None:
+                msg = "periodic DCD stream requires a cell for every frame"
+                raise ValueError(msg)
+
+        if (
+            self._frame_count == 1
+            and not self._explicit_nsavc
+            and step is not None
+            and self._istart is not None
+            and int(step) > self._istart
+        ):
+            self._nsavc = int(step) - self._istart
+
+        assert self._handle is not None
+        if self._has_unit_cell:
+            assert frame_cell is not None
+            len_a, gamma_deg, len_b, beta_deg, alpha_deg, len_c = _dcd_unit_cell_parameters(
+                frame_cell
+            )
+            self._handle.write(
+                struct.pack(
+                    "<i6di",
+                    _DCD_UNIT_CELL_BYTES,
+                    len_a,
+                    gamma_deg,
+                    len_b,
+                    beta_deg,
+                    alpha_deg,
+                    len_c,
+                    _DCD_UNIT_CELL_BYTES,
+                )
+            )
+        coord_bytes = n_atoms * 4
+        marker = struct.pack("<i", coord_bytes)
+        for axis in range(3):
+            axis_values = np.ascontiguousarray(coords[:, axis], dtype="<f4")
+            self._handle.write(marker)
+            self._handle.write(axis_values.tobytes())
+            self._handle.write(marker)
+
+        self._frame_count += 1
+        if step is not None:
+            self._last_step = int(step)
+        if self._frame_count % self._flush_interval == 0:
+            self._update_header_counts()
+
+    def __call__(self, event: ReporterEvent) -> None:
+        """Consume a runtime reporter event, streaming ``"sample"`` frames to disk.
+
+        Args:
+            event: Runtime event emitted by `simulate_nve`, `simulate_nvt`, or
+                `simulate_npt`.
+        """
+
+        if event.event_type != "sample":
+            return
+        self.write_frame(
+            event.state.positions,
+            cell=event.cell,
+            step=int(event.step),
+        )
+
+    def flush(self) -> None:
+        """Update DCD header frame counts in place and flush buffered bytes."""
+
+        if not self._closed:
+            self._update_header_counts()
+
+    def close(self) -> None:
+        """Finalize DCD header counts and close the underlying binary file."""
+
+        if self._closed:
+            return
+        try:
+            if self._handle is not None:
+                self._update_header_counts()
+                self._handle.close()
+                self._handle = None
+        finally:
+            self._closed = True
+
+
+def read_dcd_frames(path: str | Path) -> DCDTrajectory:
+    """Read coordinates and optional unit cells from a 32-bit binary DCD file.
+
+    Args:
+        path: Path to a CHARMM/NAMD-compatible ``.dcd`` file.
+
+    Returns:
+        A `DCDTrajectory` containing ``(n_frames, n_atoms, 3)`` float32
+        coordinates, optional ``(n_frames, 3)`` cell lengths and degree angles,
+        and parsed header metadata.
+
+    Raises:
+        ValueError: If the DCD header, Fortran record framing, or frame records
+            are malformed or truncated.
+    """
+
+    with Path(path).open("rb") as handle:
+        header_payload = _read_fortran_record(handle)
+        if header_payload is None or len(header_payload) != _DCD_HEADER_BYTES:
+            msg = "invalid or truncated DCD main header record"
+            raise ValueError(msg)
+        magic = header_payload[:4]
+        if magic != _DCD_MAGIC:
+            msg = f"unsupported DCD magic {magic!r}, expected b'CORD'"
+            raise ValueError(msg)
+        icntrl_head = struct.unpack("<9i", header_payload[4:40])
+        (dt_value,) = struct.unpack("<f", header_payload[40:44])
+        icntrl_tail = struct.unpack("<10i", header_payload[44:84])
+        nset, istart, nsavc, nstep = icntrl_head[0], icntrl_head[1], icntrl_head[2], icntrl_head[3]
+        namnf = icntrl_head[8]
+        if namnf != 0:
+            msg = f"DCD fixed atoms (NAMNF={namnf}) are not supported"
+            raise ValueError(msg)
+        has_unit_cell = icntrl_tail[0] != 0
+
+        title_payload = _read_fortran_record(handle)
+        if title_payload is None or len(title_payload) < 4:
+            msg = "invalid or truncated DCD title block"
+            raise ValueError(msg)
+        (ntitle,) = struct.unpack("<i", title_payload[:4])
+        expected_title_bytes = 4 + _DCD_TITLE_LINE_BYTES * ntitle
+        if ntitle < 0 or len(title_payload) != expected_title_bytes:
+            msg = "DCD title block length does not match declared line count"
+            raise ValueError(msg)
+        titles = tuple(
+            title_payload[
+                4 + idx * _DCD_TITLE_LINE_BYTES : 4 + (idx + 1) * _DCD_TITLE_LINE_BYTES
+            ]
+            .decode("ascii", errors="replace")
+            .rstrip()
+            for idx in range(ntitle)
+        )
+
+        natom_payload = _read_fortran_record(handle)
+        if natom_payload is None or len(natom_payload) != 4:
+            msg = "invalid or truncated DCD atom-count block"
+            raise ValueError(msg)
+        (n_atoms,) = struct.unpack("<i", natom_payload)
+        if n_atoms <= 0:
+            msg = "DCD atom count must be positive"
+            raise ValueError(msg)
+
+        frames: list[np.ndarray] = []
+        cell_lengths_list: list[tuple[float, float, float]] = []
+        cell_angles_list: list[tuple[float, float, float]] = []
+        expected_coord_bytes = n_atoms * 4
+
+        while True:
+            if has_unit_cell:
+                cell_payload = _read_fortran_record(handle)
+                if cell_payload is None:
+                    break
+                if len(cell_payload) != _DCD_UNIT_CELL_BYTES:
+                    msg = "invalid DCD unit-cell record size"
+                    raise ValueError(msg)
+                lengths, angles = _decode_dcd_unit_cell(struct.unpack("<6d", cell_payload))
+                cell_lengths_list.append(lengths)
+                cell_angles_list.append(angles)
+                x_payload = _read_fortran_record(handle)
+            else:
+                x_payload = _read_fortran_record(handle)
+                if x_payload is None:
+                    break
+            y_payload = _read_fortran_record(handle)
+            z_payload = _read_fortran_record(handle)
+            if (
+                x_payload is None
+                or y_payload is None
+                or z_payload is None
+                or len(x_payload) != expected_coord_bytes
+                or len(y_payload) != expected_coord_bytes
+                or len(z_payload) != expected_coord_bytes
+            ):
+                msg = "truncated or mismatched DCD coordinate frame"
+                raise ValueError(msg)
+            frame = np.empty((n_atoms, 3), dtype=np.float32)
+            frame[:, 0] = np.frombuffer(x_payload, dtype="<f4")
+            frame[:, 1] = np.frombuffer(y_payload, dtype="<f4")
+            frame[:, 2] = np.frombuffer(z_payload, dtype="<f4")
+            frames.append(frame)
+
+    if nset > 0 and len(frames) != nset:
+        msg = f"DCD header declares {nset} frames, but file contains {len(frames)}"
+        raise ValueError(msg)
+    positions_array = (
+        np.stack(frames, axis=0) if frames else np.empty((0, n_atoms, 3), dtype=np.float32)
+    )
+    unit_cell_lengths = (
+        np.asarray(cell_lengths_list, dtype=np.float64).reshape((-1, 3))
+        if has_unit_cell
+        else None
+    )
+    unit_cell_angles = (
+        np.asarray(cell_angles_list, dtype=np.float64).reshape((-1, 3))
+        if has_unit_cell
+        else None
+    )
+    return DCDTrajectory(
+        positions=positions_array,
+        unit_cell_lengths=unit_cell_lengths,
+        unit_cell_angles=unit_cell_angles,
+        n_frames=len(frames),
+        n_atoms=n_atoms,
+        istart=istart,
+        nsavc=nsavc,
+        nstep=nstep,
+        dt=float(dt_value),
+        titles=titles,
+    )
+
+
 __all__ = [
+    "DCDTrajectory",
     "RuntimeTraceReporter",
     "SimulationCheckpoint",
+    "StreamingDCDReporter",
     "TrajectoryRecord",
     "load_simulation_checkpoint",
     "load_npz_trajectory",
+    "read_dcd_frames",
     "read_xyz",
     "restart_state_from_trajectory",
     "save_npz_trajectory",

@@ -98,3 +98,180 @@ def test_prepared_pipeline_binds_once_per_neighbor_generation():
     assert term.force_calls == 2
     np.testing.assert_array_equal(np.asarray(first_forces), np.ones_like(positions))
     np.testing.assert_array_equal(np.asarray(second_forces), np.ones_like(positions))
+
+
+def test_bound_pipeline_splits_pme_and_bonded_forces_across_neighbor_changes():
+    from mlx_atomistic.forcefields import (
+        HarmonicAnglePotential,
+        HarmonicBondPotential,
+        NonbondedPotential,
+    )
+    from mlx_atomistic.pme import PMEConfig
+
+    cell = Cell.cubic(12.0)
+    positions = mx.array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.1, 1.05, 1.0],
+            [2.5, 2.1, 1.2],
+            [6.0, 6.2, 5.8],
+        ],
+        dtype=mx.float32,
+    )
+    bond = HarmonicBondPotential([(0, 1), (1, 2)], k=[300.0, 250.0], length=[1.1, 1.2])
+    angle = HarmonicAnglePotential([(0, 1, 2)], k=[50.0], angle=[1.9])
+    pme_term = NonbondedPotential(
+        sigma=[3.0, 3.0, 3.0, 3.2],
+        epsilon=[0.1, 0.1, 0.1, 0.15],
+        charges=[0.5, -0.5, 0.25, -0.25],
+        cutoff=4.0,
+        electrostatics="pme",
+        pme_config=PMEConfig(mesh_shape=(12, 12, 12), alpha=0.35, real_cutoff=4.0),
+    ).bind_pme_plan(cell)
+
+    inner_manager = NeighborListManager(cell, cutoff=4.0, skin=0.5)
+    outer_manager = NeighborListManager(cell, cutoff=4.0, skin=1.5)
+    inner_list = inner_manager.update(positions)
+    outer_list = outer_manager.update(positions)
+
+    pipeline = _PreparedForcePipeline.prepare((bond, angle, pme_term), cell=cell)
+    inner_bound = pipeline.bind(inner_list)
+    outer_bound = pipeline.bind(outer_list)
+
+    assert inner_bound.has_split_forces is True
+    assert outer_bound.has_split_forces is True
+    assert inner_bound._split_signature == outer_bound._split_signature
+
+    indep_inner, dep_inner = inner_bound.split_forces(positions)
+    full_inner = inner_bound.forces(positions)
+    np.testing.assert_allclose(
+        np.asarray(indep_inner + dep_inner),
+        np.asarray(full_inner),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+
+    # Reusing the neighbor-independent half with a newly bound neighbor list
+    # (outer promotion or rebuild at the same positions) matches full forces.
+    dep_outer = outer_bound.neighbor_dependent_forces(positions)
+    full_outer = outer_bound.forces(positions)
+    np.testing.assert_allclose(
+        np.asarray(indep_inner + dep_outer),
+        np.asarray(full_outer),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(pipeline.forces_with_neighbors(positions, outer_list)),
+        np.asarray(full_outer),
+        rtol=1.0e-6,
+        atol=1.0e-6,
+    )
+
+
+def test_bound_pipeline_has_split_forces_only_when_both_partitions_present():
+    from mlx_atomistic.forcefields import HarmonicBondPotential
+
+    bond_only = _PreparedForcePipeline.prepare(
+        (HarmonicBondPotential([(0, 1)], k=10.0, length=1.0),),
+        cell=None,
+    ).bind(None)
+    assert bond_only.has_neighbor_independent_forces is True
+    assert bond_only.has_neighbor_dependent_forces is False
+    assert bond_only.has_split_forces is False
+
+    dependent_only = _PreparedForcePipeline.prepare(
+        (_FallbackTerm(),),
+        cell=None,
+    ).bind(None)
+    assert dependent_only.has_neighbor_independent_forces is False
+    assert dependent_only.has_neighbor_dependent_forces is True
+    assert dependent_only.has_split_forces is False
+
+    mixed = _PreparedForcePipeline.prepare(
+        (HarmonicBondPotential([(0, 1)], k=10.0, length=1.0), _FallbackTerm()),
+        cell=None,
+    ).bind(None)
+    assert mixed.has_split_forces is True
+
+
+def test_bonded_potentials_preserve_mlx_autograd_for_parameters():
+    from mlx_atomistic.forcefields import (
+        HarmonicAnglePotential,
+        HarmonicBondPotential,
+        PeriodicDihedralPotential,
+        PositionalRestraintPotential,
+        RBDihedralPotential,
+    )
+
+    positions = mx.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.3, 0.0, 0.0],
+            [1.3, 1.1, 0.0],
+            [1.3, 1.1, 1.2],
+        ],
+        dtype=mx.float32,
+    )
+
+    def bond_energy_k(k):
+        return HarmonicBondPotential([(0, 1)], k=k, length=1.0).potential_energy(positions)
+
+    def bond_energy_r0(r0):
+        return HarmonicBondPotential([(0, 1)], k=5.0, length=r0).potential_energy(positions)
+
+    grad_k_scalar = mx.grad(bond_energy_k)(mx.array(5.0, dtype=mx.float32))
+    grad_k_vec = mx.grad(bond_energy_k)(mx.array([5.0], dtype=mx.float32))
+    grad_r0 = mx.grad(bond_energy_r0)(mx.array([1.0], dtype=mx.float32))
+
+    # r = 1.3, r0 = 1.0 => dE/dk = 0.5 * (0.3)^2 = 0.045, dE/dr0 = -k * (r - r0) = -1.5
+    np.testing.assert_allclose(float(grad_k_scalar), 0.5 * 0.3 * 0.3, atol=1.0e-5)
+    np.testing.assert_allclose(np.asarray(grad_k_vec), [0.5 * 0.3 * 0.3], atol=1.0e-5)
+    np.testing.assert_allclose(np.asarray(grad_r0), [-1.5], atol=1.0e-5)
+
+    def angle_energy_k(k):
+        return HarmonicAnglePotential([(0, 1, 2)], k=k, angle=1.0).potential_energy(positions)
+
+    grad_angle_k = float(mx.grad(angle_energy_k)(mx.array(2.0, dtype=mx.float32)))
+    expected_theta = 0.5 * np.pi
+    np.testing.assert_allclose(grad_angle_k, 0.5 * (expected_theta - 1.0) ** 2, atol=1.0e-5)
+
+    def dihedral_energy_k(k):
+        return PeriodicDihedralPotential(
+            [(0, 1, 2, 3)],
+            k=k,
+            periodicity=1.0,
+            phase=0.0,
+        ).potential_energy(positions)
+
+    grad_dihedral_k = float(mx.grad(dihedral_energy_k)(mx.array(2.0, dtype=mx.float32)))
+    assert np.isfinite(grad_dihedral_k)
+    assert grad_dihedral_k > 0.0
+
+    def rb_energy_c0(c0):
+        return RBDihedralPotential(
+            [(0, 1, 2, 3)],
+            c0=c0,
+            c1=0.0,
+            c2=0.0,
+            c3=0.0,
+            c4=0.0,
+            c5=0.0,
+        ).potential_energy(positions)
+
+    np.testing.assert_allclose(float(mx.grad(rb_energy_c0)(mx.array(1.0))), 1.0, atol=1.0e-6)
+
+    ref = mx.zeros_like(positions)
+
+    def restraint_energy_k(k):
+        return PositionalRestraintPotential(
+            ref,
+            [False, True, False, False],
+            k=k,
+        ).potential_energy(positions)
+
+    np.testing.assert_allclose(
+        float(mx.grad(restraint_energy_k)(mx.array(2.0))),
+        0.5 * 1.3 * 1.3,
+        atol=1.0e-5,
+    )

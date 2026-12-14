@@ -2565,12 +2565,16 @@ def test_import_charmm_psf_native_fixture_maps_supported_terms(tmp_path: Path):
         "lj_14_source": "per-type 1-4 parameters with NBFIX 1-4 overrides",
     }
     assert report["unsupported_terms"] == []
+    assert report["molecule_count"] == 1
+    assert prepared.metadata.selections["molecule_count"] == 1
+    assert prepared.molecule_ids.tolist() == [0] * 8
 
     save_prepared_system(prepared, tmp_path)
     reloaded = load_prepared_system(tmp_path)
     assert reloaded.metadata.source["parser"] == "native_charmm_psf"
     assert reloaded.charmm_cmap_terms.tolist() == prepared.charmm_cmap_terms.tolist()
     assert reloaded.nbfix_type_pairs.tolist() == [["NH1", "O"]]
+    np.testing.assert_array_equal(reloaded.molecule_ids, prepared.molecule_ids)
 
 
 def test_import_charmm_psf_applies_e14fac_to_one_four_charge_products(
@@ -3126,3 +3130,73 @@ WAT
     assert tip4p_calls == 1
     # Once in _amber_lj_self_parameters, once in _amber_exceptions, once in negative pair policy.
     assert lj_array_calls <= 3
+
+
+def test_import_charmm_psf_populates_connected_component_molecule_ids(tmp_path: Path):
+    from mlx_atomistic.core import Cell
+    from mlx_atomistic.nonbonded import molecularly_strained_positions
+    from mlx_atomistic.prep import import_charmm_psf
+
+    psf = tmp_path / "two-waters.psf"
+    prm = tmp_path / "two-waters.prm"
+    pdb = tmp_path / "two-waters.pdb"
+    psf.write_text(
+        "PSF\n\n"
+        "       1 !NTITLE\n"
+        " Two disconnected TIP3P water molecules\n\n"
+        "       6 !NATOM\n"
+        "       1 WAT  1    TIP3 OH2  OT    -0.834000       15.9994           0\n"
+        "       2 WAT  1    TIP3 H1   HT     0.417000        1.0080           0\n"
+        "       3 WAT  1    TIP3 H2   HT     0.417000        1.0080           0\n"
+        "       4 WAT  2    TIP3 OH2  OT    -0.834000       15.9994           0\n"
+        "       5 WAT  2    TIP3 H1   HT     0.417000        1.0080           0\n"
+        "       6 WAT  2    TIP3 H2   HT     0.417000        1.0080           0\n\n"
+        "       4 !NBOND: bonds\n"
+        "       1       2       1       3       4       5       4       6\n\n"
+        "       2 !NTHETA: angles\n"
+        "       2       1       3       5       4       6\n\n"
+        "       0 !NPHI: dihedrals\n\n"
+        "       0 !NIMPHI: impropers\n\n"
+    )
+    prm.write_text(
+        "BONDS\n"
+        "OT HT 450.0 0.9572\n"
+        "ANGLES\n"
+        "HT OT HT 55.0 104.52\n"
+        "NONBONDED nbxmod 5 atom cdiel fshift vatom vdistance vfswitch -\n"
+        "cutnb 14.0 ctofnb 12.0 ctonnb 10.0 eps 1.0 e14fac 1.0 wmin 1.5\n"
+        "OT 0.0 -0.1521 1.7682\n"
+        "HT 0.0 -0.0460 0.2245\n"
+        "END\n"
+    )
+    pdb.write_text(
+        "CRYST1   20.000   20.000   20.000  90.00  90.00  90.00 P 1           1\n"
+        "ATOM      1  OH2 TIP3    1       1.000   1.000   1.000  1.00  0.00      WAT\n"
+        "ATOM      2  H1  TIP3    1       1.957   1.000   1.000  1.00  0.00      WAT\n"
+        "ATOM      3  H2  TIP3    1       0.760   1.927   1.000  1.00  0.00      WAT\n"
+        "ATOM      4  OH2 TIP3    2       8.000   8.000   8.000  1.00  0.00      WAT\n"
+        "ATOM      5  H1  TIP3    2       8.957   8.000   8.000  1.00  0.00      WAT\n"
+        "ATOM      6  H2  TIP3    2       7.760   8.927   8.000  1.00  0.00      WAT\n"
+        "END\n"
+    )
+
+    prepared = import_charmm_psf(psf_path=psf, params=[prm], coords_path=pdb)
+    assert prepared.molecule_ids.tolist() == [0, 0, 0, 1, 1, 1]
+    assert prepared.metadata.selections["molecule_count"] == 2
+    assert prepared.metadata.compatibility_report["molecule_count"] == 2
+
+    source_cell = Cell.orthorhombic(prepared.cell_lengths.tolist())
+    target_cell = Cell.orthorhombic((prepared.cell_lengths * 1.05).tolist())
+    strained = np.asarray(
+        molecularly_strained_positions(
+            prepared.positions,
+            source_cell=source_cell,
+            target_cell=target_cell,
+            masses=prepared.masses,
+            molecule_ids=prepared.molecule_ids,
+        )
+    )
+    for left, right in prepared.bonds.tolist():
+        before = np.linalg.norm(prepared.positions[left] - prepared.positions[right])
+        after = np.linalg.norm(strained[left] - strained[right])
+        np.testing.assert_allclose(after, before, atol=1.0e-5)
