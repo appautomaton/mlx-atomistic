@@ -146,9 +146,19 @@ class PulayDIISMixer:
         )
         gram = residual_stack @ mx.transpose(residual_stack)
         mx.eval(gram)
+        gram_np = np.asarray(gram, dtype=np.float64)
+        mean_diag = float(np.mean(np.diag(gram_np)))
         matrix = np.empty((count + 1, count + 1), dtype=np.float64)
-        matrix[:count, :count] = np.asarray(gram, dtype=np.float64)
-        matrix[:count, :count] += self.regularization * np.eye(count)
+        if 0.0 < mean_diag < 1.0:
+            # Rescale small residual Gram matrices so the fixed regularization
+            # stays relative to diag(gram) rather than drowning out fine-grid
+            # residuals near SCF convergence.
+            gram_scale = max(mean_diag, 1.0e-30)
+            matrix[:count, :count] = gram_np / gram_scale
+            matrix[:count, :count] += self.regularization * np.eye(count)
+        else:
+            matrix[:count, :count] = gram_np
+            matrix[:count, :count] += self.regularization * np.eye(count)
         matrix[:count, count] = -1.0
         matrix[count, :count] = -1.0
         matrix[count, count] = 0.0

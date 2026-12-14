@@ -101,7 +101,9 @@ class _Complex64RankPolicy:
     relative_tolerance: float = 32.0 * float(np.finfo(np.float32).eps)
 
     def orthonormality_tolerance(self, vector_count: int) -> float:
-        return 64.0 * float(np.finfo(np.float32).eps) * max(vector_count, 1)
+        eps = float(np.finfo(np.float32).eps)
+        count = max(vector_count, 1)
+        return min(64.0 * eps * count, max(64.0 * eps * 4.0, 16.0 * eps * count))
 
     def guard_tolerance(self, vector_count: int) -> float:
         return 8.0 * float(np.finfo(np.float32).eps) * max(vector_count, 1)
@@ -178,10 +180,13 @@ class _Complex64RankPolicy:
         locked_transforms = identity[:locked_count]
         candidate_values = stack[locked_count:retained_count]
         candidate_transforms = identity[locked_count:retained_count]
-        for _ in range(2):
-            overlaps = mx.conjugate(locked_values) @ mx.transpose(candidate_values)
-            candidate_values = candidate_values - mx.transpose(overlaps) @ locked_values
-            candidate_transforms = candidate_transforms - mx.transpose(overlaps) @ locked_transforms
+        if locked_count > 0:
+            for _ in range(2):
+                overlaps = mx.conjugate(locked_values) @ mx.transpose(candidate_values)
+                candidate_values = candidate_values - mx.transpose(overlaps) @ locked_values
+                candidate_transforms = (
+                    candidate_transforms - mx.transpose(overlaps) @ locked_transforms
+                )
 
         norms = mx.array(candidate_norms).astype(mx.float32)
         if norms.shape != (input_count - locked_count,):
@@ -234,6 +239,16 @@ class _Complex64RankPolicy:
                     deflated_count=input_count - retained_count,
                 )
 
+        if locked_count > 0:
+            # First-pass conditioning can amplify complex64 locked-subspace
+            # roundoff. Re-project against locked vectors before Pass 2 so the
+            # second Cholesky normalizer operates on a clean orthogonal complement.
+            overlaps = mx.conjugate(locked_values) @ mx.transpose(candidate_values)
+            candidate_values = candidate_values - mx.transpose(overlaps) @ locked_values
+            candidate_transforms = (
+                candidate_transforms - mx.transpose(overlaps) @ locked_transforms
+            )
+
         second = _cholesky_row_normalizer(
             candidate_values,
             row_count=candidate_count,
@@ -252,7 +267,20 @@ class _Complex64RankPolicy:
             [locked_transforms, candidate_transforms],
             axis=0,
         )
-        if self.overlap_error(result_values) > tolerance:
+        overlap = result_values @ mx.conjugate(mx.transpose(result_values))
+        overlap_np = np.asarray(overlap, dtype=np.complex64)
+        if not np.all(np.isfinite(overlap_np)):
+            return None
+        residual_matrix = np.abs(overlap_np - np.eye(retained_count))
+        full_tolerance = min(tolerance, self.guard_tolerance(retained_count))
+        if float(np.max(residual_matrix)) > full_tolerance:
+            return None
+        eps = float(np.finfo(np.float32).eps)
+        candidate_tolerance = min(
+            full_tolerance,
+            32.0 * eps * float(np.sqrt(max(retained_count, 1))),
+        )
+        if float(np.max(residual_matrix[locked_count:, :])) > candidate_tolerance:
             return None
         return _RankResult(
             values=result_values,
