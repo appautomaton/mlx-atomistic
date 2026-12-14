@@ -27,6 +27,7 @@ from mlx_atomistic.virtual_sites import (
     TwoParticleAverage,
     VirtualSiteManager,
     compute_virtual_site_positions,
+    redistribute_virtual_site_force,
     tip4p_ew_reference_positions,
     tip4p_ew_virtual_site,
 )
@@ -764,3 +765,269 @@ class TestPeriodicVirtualSiteReconstruction:
             np.asarray(interior_result.final_state.forces),
             atol=1.0e-6,
         )
+
+
+class TestVectorizedVirtualSiteManager:
+    @staticmethod
+    def _reference_positions_and_forces(sites, positions, forces, cell=None):
+        n_real = int(positions.shape[0])
+        ref_vs_pos = mx.stack([site.compute_position(positions, cell=cell) for site in sites])
+        ref_extended = mx.concatenate([positions, ref_vs_pos], axis=0)
+        ref_real_forces = forces[:n_real]
+        for idx, site in enumerate(sites):
+            contributions = redistribute_virtual_site_force(
+                site,
+                ref_extended,
+                forces[n_real + idx],
+                cell=cell,
+            )
+            for parent_idx, parent_force in contributions.items():
+                ref_real_forces = ref_real_forces.at[parent_idx].add(parent_force)
+        return ref_extended, ref_real_forces
+
+    @pytest.mark.parametrize(
+        "cell",
+        [
+            None,
+            Cell.orthorhombic([9.0, 10.0, 11.0]),
+            Cell.triclinic([[10.0, 0.0, 0.0], [2.5, 9.0, 0.0], [1.0, 1.5, 9.5]]),
+        ],
+    )
+    def test_mixed_families_and_shared_parents_match_single_site_reference(
+        self,
+        cell,
+        monkeypatch,
+    ):
+        rng = np.random.default_rng(123)
+        # Cluster atoms near a periodic corner so parents straddle box boundaries.
+        base_positions = np.asarray(
+            [
+                [8.9, 0.2, 0.3],
+                [9.9, 0.4, -0.1],
+                [8.7, 1.3, 0.5],
+                [9.1, -0.4, 1.2],
+                [4.0, 5.0, 6.0],
+                [5.1, 5.2, 6.1],
+                [4.2, 6.1, 5.7],
+                [3.6, 4.7, 7.1],
+            ],
+            dtype=np.float32,
+        )
+        real_positions = (
+            cell.wrap(mx.array(base_positions)) if cell is not None else mx.array(base_positions)
+        )
+        # Interleave all 4 families, including shared-parent lone pairs on atoms
+        # (0, 1, 2) and non-unit weight sums.
+        sites = (
+            TwoParticleAverage(particle1=0, particle2=1, weight1=0.35, weight2=0.65),
+            OutOfPlane(
+                particle1=0,
+                particle2=1,
+                particle3=2,
+                weight1=0.6,
+                weight2=0.2,
+                weight3=0.2,
+                distance=0.35,
+            ),
+            OutOfPlane(
+                particle1=0,
+                particle2=1,
+                particle3=2,
+                weight1=0.5,
+                weight2=0.3,
+                weight3=0.1,
+                distance=-0.42,
+            ),
+            ThreeParticleAverage(
+                particle1=4,
+                particle2=5,
+                particle3=6,
+                weight1=0.78664654,
+                weight2=0.10667673,
+                weight3=0.10667673,
+            ),
+            LocalCoordinates(
+                particle1=0,
+                particle2=1,
+                particle3=2,
+                weight1=0.7,
+                weight2=0.15,
+                weight3=0.15,
+                local_x=0.25,
+                local_y=-0.18,
+                local_z=0.31,
+            ),
+            LocalCoordinates(
+                particle1=1,
+                particle2=2,
+                particle3=3,
+                weight1=0.4,
+                weight2=0.25,
+                weight3=0.25,
+                local_x=-0.12,
+                local_y=0.34,
+                local_z=-0.22,
+            ),
+            TwoParticleAverage(particle1=5, particle2=7, weight1=0.2, weight2=0.6),
+            ThreeParticleAverage(
+                particle1=0,
+                particle2=2,
+                particle3=3,
+                weight1=0.5,
+                weight2=0.25,
+                weight3=0.25,
+            ),
+        )
+        forces = mx.array(
+            rng.normal(size=(len(base_positions) + len(sites), 3)).astype(np.float32)
+        )
+        ref_extended, ref_real_forces = self._reference_positions_and_forces(
+            sites,
+            real_positions,
+            forces,
+            cell=cell,
+        )
+        mx.eval(ref_extended, ref_real_forces)
+
+        manager = VirtualSiteManager(sites, n_real_atoms=len(base_positions))
+
+        def fail_grad(*args, **kwargs):
+            raise AssertionError("Vectorized VirtualSiteManager must not invoke mx.grad")
+
+        monkeypatch.setattr(mx, "grad", fail_grad)
+
+        batched_extended = manager.extend_positions(real_positions, cell=cell)
+        stale_full = mx.concatenate(
+            [real_positions, mx.zeros((len(sites), 3), dtype=mx.float32)],
+            axis=0,
+        )
+        batched_reconstructed = manager.reconstruct_positions(stale_full, cell=cell)
+        batched_vs_only = compute_virtual_site_positions(sites, real_positions, cell=cell)
+        batched_real_forces = manager.redistribute_forces(forces, batched_extended, cell=cell)
+        mx.eval(
+            batched_extended,
+            batched_reconstructed,
+            batched_vs_only,
+            batched_real_forces,
+        )
+
+        np.testing.assert_allclose(
+            np.asarray(batched_extended),
+            np.asarray(ref_extended),
+            atol=1.0e-6,
+            rtol=1.0e-6,
+        )
+        np.testing.assert_allclose(
+            np.asarray(batched_reconstructed),
+            np.asarray(ref_extended),
+            atol=1.0e-6,
+            rtol=1.0e-6,
+        )
+        np.testing.assert_allclose(
+            np.asarray(batched_vs_only),
+            np.asarray(ref_extended[len(base_positions) :]),
+            atol=1.0e-6,
+            rtol=1.0e-6,
+        )
+        np.testing.assert_allclose(
+            np.asarray(batched_real_forces),
+            np.asarray(ref_real_forces),
+            atol=1.0e-6,
+            rtol=1.0e-6,
+        )
+
+    def test_single_family_out_of_plane_and_local_coordinates_fast_paths(self, monkeypatch):
+        cell = Cell.orthorhombic([10.0, 10.0, 10.0])
+        positions = cell.wrap(
+            mx.array(
+                [
+                    [9.8, 1.0, 2.0],
+                    [10.8, 1.2, 1.9],
+                    [9.7, 2.1, 2.3],
+                    [3.0, 4.0, 5.0],
+                    [4.2, 4.1, 5.2],
+                    [3.1, 5.2, 4.8],
+                ],
+                dtype=mx.float32,
+            )
+        )
+        forces = mx.array(
+            [
+                [0.1, -0.2, 0.3],
+                [-0.4, 0.5, -0.1],
+                [0.2, 0.1, -0.3],
+                [-0.1, 0.3, 0.2],
+                [0.5, -0.4, 0.1],
+                [-0.2, 0.2, 0.4],
+                [1.2, -0.7, 0.9],
+                [-0.8, 1.1, -0.5],
+            ],
+            dtype=mx.float32,
+        )
+        for sites in (
+            (
+                OutOfPlane(0, 1, 2, 0.6, 0.2, 0.2, 0.3),
+                OutOfPlane(3, 4, 5, 0.5, 0.25, 0.25, -0.4),
+            ),
+            (
+                LocalCoordinates(0, 1, 2, 0.6, 0.2, 0.2, 0.2, -0.1, 0.3),
+                LocalCoordinates(3, 4, 5, 0.5, 0.25, 0.25, -0.2, 0.3, -0.1),
+            ),
+        ):
+            ref_ext, ref_f = self._reference_positions_and_forces(
+                sites,
+                positions,
+                forces,
+                cell=cell,
+            )
+            mx.eval(ref_ext, ref_f)
+
+            manager = VirtualSiteManager(sites, n_real_atoms=6)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(
+                    mx,
+                    "grad",
+                    lambda *args, **kwargs: (_ for _ in ()).throw(
+                        AssertionError("must not call mx.grad")
+                    ),
+                )
+                ext = manager.extend_positions(positions, cell=cell)
+                out_f = manager.redistribute_forces(forces, ext, cell=cell)
+                mx.eval(ext, out_f)
+            np.testing.assert_allclose(np.asarray(ext), np.asarray(ref_ext), atol=1.0e-6)
+            np.testing.assert_allclose(np.asarray(out_f), np.asarray(ref_f), atol=1.0e-6)
+
+    def test_1024_tip4p_waters_batched_reconstruction_and_redistribution(self):
+        n_waters = 1024
+        ideal = tip4p_ew_reference_positions()
+        rng = np.random.default_rng(7)
+        cell = Cell.cubic(32.0)
+        offsets = rng.uniform(0.0, 32.0, size=(n_waters, 1, 3)).astype(np.float32)
+        unwrapped_real = (offsets + ideal[:3][None, :, :]).reshape((-1, 3))
+        wrapped_real = cell.wrap(mx.array(unwrapped_real))
+        sites = tuple(
+            tip4p_ew_virtual_site(3 * i, 3 * i + 1, 3 * i + 2) for i in range(n_waters)
+        )
+        manager = VirtualSiteManager(sites, n_real_atoms=3 * n_waters)
+        assert manager._three_particle is not None
+        assert manager._three_particle.is_contiguous_all
+        assert manager._three_particle.unit_weight_sum
+
+        extended = manager.extend_positions(wrapped_real, cell=cell)
+        forces = mx.array(
+            rng.normal(size=(4 * n_waters, 3)).astype(np.float32)
+        )
+        redistributed = manager.redistribute_forces(forces, extended, cell=cell)
+        mx.eval(extended, redistributed)
+
+        # Every water's O-M vector matches the ideal TIP4P-Ew geometry.
+        oxygen_pos = extended[0 : 3 * n_waters : 3]
+        m_pos = extended[3 * n_waters :]
+        om = np.asarray(cell.minimum_image(m_pos - oxygen_pos), dtype=np.float32)
+        expected_om = np.broadcast_to(ideal[3] - ideal[0], (n_waters, 3))
+        np.testing.assert_allclose(om, expected_om, atol=1.0e-5)
+
+        # Total force across real atoms equals total force across real + virtual sites.
+        total_before = np.sum(np.asarray(forces, dtype=np.float64), axis=0)
+        total_after = np.sum(np.asarray(redistributed, dtype=np.float64), axis=0)
+        np.testing.assert_allclose(total_after, total_before, atol=1.0e-3)

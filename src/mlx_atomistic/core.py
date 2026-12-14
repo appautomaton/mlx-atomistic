@@ -188,6 +188,8 @@ class Cell:
 
     matrix: mx.array
     _is_orthorhombic: bool
+    _from_1d: bool = field(repr=False, compare=False)
+    _lengths: mx.array | None = field(repr=False, compare=False)
     _inv_matrix: mx.array = field(repr=False, compare=False)
     _image_offsets: mx.array | None = field(repr=False, compare=False)
     _image_shifts: mx.array | None = field(repr=False, compare=False)
@@ -205,6 +207,7 @@ class Cell:
                 has a non-positive determinant, or the shape is neither ``(3,)``
                 nor ``(3, 3)``.
         """
+
         values = as_mx_array(lengths)
         if values.shape == (3,):
             values_np = np.asarray(values, dtype=np.float64)
@@ -213,6 +216,8 @@ class Cell:
                 raise ValueError(msg)
             matrix = mx.diag(values)
             is_orthorhombic = True
+            from_1d = True
+            lengths_vec: mx.array | None = values
             inv_matrix = mx.diag(1.0 / values)
             image_offsets = None
             image_shifts = None
@@ -227,6 +232,8 @@ class Cell:
             is_orthorhombic = bool(
                 np.allclose(off_diagonal, 0.0, atol=1e-7) and np.all(np.diag(values_np) > 0.0)
             )
+            from_1d = False
+            lengths_vec = mx.diag(matrix) if is_orthorhombic else None
             inv_matrix = _inv_3x3(matrix)
             image_offsets = (
                 None
@@ -239,6 +246,8 @@ class Cell:
             raise ValueError(msg)
         object.__setattr__(self, "matrix", matrix)
         object.__setattr__(self, "_is_orthorhombic", is_orthorhombic)
+        object.__setattr__(self, "_from_1d", from_1d)
+        object.__setattr__(self, "_lengths", lengths_vec)
         object.__setattr__(self, "_inv_matrix", inv_matrix)
         object.__setattr__(self, "_image_offsets", image_offsets)
         object.__setattr__(self, "_image_shifts", image_shifts)
@@ -293,6 +302,8 @@ class Cell:
         """Cell-vector lengths ``(3,)``: the Euclidean norm of each row of
         `matrix`."""
 
+        if self._from_1d and self._lengths is not None:
+            return self._lengths
         return mx.sqrt(mx.sum(self.matrix * self.matrix, axis=1))
 
     @property
@@ -305,6 +316,8 @@ class Cell:
     def volume(self) -> mx.array:
         """Cell volume, computed as the determinant of `matrix`."""
 
+        if self._from_1d and self._lengths is not None:
+            return self._lengths[0] * self._lengths[1] * self._lengths[2]
         matrix = self.matrix
         determinant = (
             matrix[0, 0] * (matrix[1, 1] * matrix[2, 2] - matrix[1, 2] * matrix[2, 1])
@@ -325,8 +338,10 @@ class Cell:
         """
 
         positions = as_mx_array(positions)
+        if self._from_1d and self._lengths is not None:
+            return positions / self._lengths
         if self.is_orthorhombic:
-            lengths = mx.diag(self.matrix)
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
             off_diag = self.matrix - mx.diag(lengths)
             frac_diag = positions / lengths
             return frac_diag - _matmul_3x3(frac_diag, off_diag) / lengths
@@ -343,8 +358,10 @@ class Cell:
         """
 
         fractional = as_mx_array(fractional)
+        if self._from_1d and self._lengths is not None:
+            return fractional * self._lengths
         if self.is_orthorhombic:
-            lengths = mx.diag(self.matrix)
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
             off_diag = self.matrix - mx.diag(lengths)
             return fractional * lengths + _matmul_3x3(fractional, off_diag)
         return _matmul_3x3(fractional, self.matrix)
@@ -373,8 +390,11 @@ class Cell:
         positions = as_mx_array(positions)
         if positions.size == 0:
             return positions
+        if self._from_1d and self._lengths is not None:
+            image = mx.stop_gradient(mx.floor(positions / self._lengths))
+            return positions - self._lengths * image
         if self.is_orthorhombic:
-            lengths = mx.diag(self.matrix)
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
             off_diag = self.matrix - mx.diag(lengths)
             image = mx.stop_gradient(mx.floor(positions / lengths))
             return positions - lengths * image - _matmul_3x3(image, off_diag)
@@ -401,8 +421,11 @@ class Cell:
         displacement = as_mx_array(displacement)
         if displacement.size == 0:
             return displacement
+        if self._from_1d and self._lengths is not None:
+            image = mx.stop_gradient(mx.round(displacement / self._lengths))
+            return displacement - self._lengths * image
         if self.is_orthorhombic:
-            lengths = mx.diag(self.matrix)
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
             off_diag = self.matrix - mx.diag(lengths)
             image = mx.stop_gradient(mx.round(displacement / lengths))
             return displacement - lengths * image - _matmul_3x3(image, off_diag)

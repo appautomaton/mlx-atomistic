@@ -961,11 +961,12 @@ class NeighborList:
 
 @dataclass(frozen=True)
 class _NeighborUpdateProbe:
-    """Own one asynchronously submitted MLX displacement check."""
+    """Own one asynchronously submitted MLX displacement check or skipped step."""
 
     positions: mx.array
-    finite: mx.array
-    max_displacement: mx.array
+    finite: mx.array | None
+    max_displacement: mx.array | None
+    check_required: bool = True
 
 
 @dataclass
@@ -1141,13 +1142,44 @@ class NeighborListManager:
 
         return 0.5 * self.skin
 
+    @property
+    def active_rebuild_threshold(self) -> float:
+        """Displacement threshold before the active schedule promotes or rebuilds."""
+
+        return self._interaction32.active_rebuild_threshold(
+            self.neighbor_list,
+            self.rebuild_threshold,
+        )
+
+    @property
+    def effective_check_interval(self) -> int:
+        """Active displacement-check cadence, tightening near the skin boundary."""
+
+        if self.check_interval <= 1:
+            return 1
+        if (
+            self.neighbor_list is not None
+            and np.isfinite(self.last_max_displacement)
+            and self.last_max_displacement > 0.5 * self.active_rebuild_threshold
+        ):
+            return 1
+        return self.check_interval
+
+    def can_reuse_current_neighbors(self) -> bool:
+        """Return whether the next step can reuse the current list without checking."""
+
+        return (
+            self.neighbor_list is not None
+            and self.reference_positions is not None
+            and self.updates_since_check + 1 < self.effective_check_interval
+        )
+
     def _interaction32_inner_skin(self, atom_count: int) -> float | None:
         """Return the admitted two-level inner skin for this manager."""
 
         if (
             self.backend != "mlx_interaction32"
             or self._interaction32.two_level_admitted is False
-            or self.check_interval != 1
         ):
             return None
         if self.inner_skin is not None:
@@ -1180,8 +1212,9 @@ class NeighborListManager:
                 raise ValueError(msg)
             self.last_max_displacement = float("inf")
             return True
+        effective_interval = self.effective_check_interval
         self.updates_since_check += 1
-        if self.updates_since_check < self.check_interval:
+        if self.updates_since_check < effective_interval:
             if isinstance(positions, np.ndarray):
                 positions_np = np.asarray(positions, dtype=np.float32)
                 if positions_np.ndim != 2 or positions_np.shape[1] != 3:
@@ -1227,8 +1260,9 @@ class NeighborListManager:
             self.last_max_displacement = float("inf")
             return True
 
+        effective_interval = self.effective_check_interval
         self.updates_since_check += 1
-        if self.updates_since_check < self.check_interval:
+        if self.updates_since_check < effective_interval:
             return False
         self.updates_since_check = 0
 
@@ -1263,7 +1297,6 @@ class NeighborListManager:
 
         if (
             self.resolved_displacement_check_backend != "mlx_scalar"
-            or self.check_interval != 1
             or self.neighbor_list is None
             or self.reference_positions is None
         ):
@@ -1276,6 +1309,14 @@ class NeighborListManager:
                 msg = "positions must have shape (n_particles, 3)"
                 raise ValueError(msg)
             self._interaction32.record_updates(1)
+            if self.can_reuse_current_neighbors():
+                self.updates_since_check += 1
+                return _NeighborUpdateProbe(
+                    positions=positions_mx,
+                    finite=None,
+                    max_displacement=None,
+                    check_required=False,
+                )
             self.updates_since_check = 0
             finite, max_displacement = self._mlx_scalar_displacement_values(positions_mx)
             mx.async_eval(finite, max_displacement)
@@ -1283,6 +1324,7 @@ class NeighborListManager:
                 positions=positions_mx,
                 finite=finite,
                 max_displacement=max_displacement,
+                check_required=True,
             )
         finally:
             self.update_wall_seconds += perf_counter() - started
@@ -1292,6 +1334,14 @@ class NeighborListManager:
 
         started = perf_counter()
         try:
+            if not probe.check_required:
+                if self.neighbor_list is None:
+                    msg = "neighbor list manager has no current neighbor list"
+                    raise RuntimeError(msg)
+                return self.neighbor_list
+            if probe.finite is None or probe.max_displacement is None:
+                msg = "checked speculative probe requires finite and displacement scalars"
+                raise RuntimeError(msg)
             mx.eval(probe.finite, probe.max_displacement)
             if not bool(np.asarray(probe.finite)):
                 msg = "positions must be finite"

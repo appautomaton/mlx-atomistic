@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 import numpy as np
@@ -330,6 +330,405 @@ class LocalCoordinates:
         return base + self.local_x * u1 + self.local_y * u2 + self.local_z * u3
 
 
+@dataclass(frozen=True)
+class _TwoParticleBatch:
+    """Structure-of-arrays batch for two-particle average virtual sites."""
+
+    site_indices: mx.array
+    p1: mx.array
+    p2: mx.array
+    w1: mx.array
+    w2: mx.array
+    w_sum: mx.array
+    unit_weight_sum: bool
+    is_contiguous_all: bool
+
+
+@dataclass(frozen=True)
+class _ThreeParticleBatch:
+    """Structure-of-arrays batch for three-particle average virtual sites."""
+
+    site_indices: mx.array
+    p1: mx.array
+    p2: mx.array
+    p3: mx.array
+    w1: mx.array
+    w2: mx.array
+    w3: mx.array
+    w_sum: mx.array
+    unit_weight_sum: bool
+    is_contiguous_all: bool
+
+
+@dataclass(frozen=True)
+class _OutOfPlaneBatch:
+    """Structure-of-arrays batch for out-of-plane virtual sites."""
+
+    site_indices: mx.array
+    p1: mx.array
+    p2: mx.array
+    p3: mx.array
+    w1: mx.array
+    w2: mx.array
+    w3: mx.array
+    w_sum: mx.array
+    distance: mx.array
+    unit_weight_sum: bool
+    is_contiguous_all: bool
+
+
+@dataclass(frozen=True)
+class _LocalCoordinatesBatch:
+    """Structure-of-arrays batch for local-coordinate virtual sites."""
+
+    site_indices: mx.array
+    p1: mx.array
+    p2: mx.array
+    p3: mx.array
+    w1: mx.array
+    w2: mx.array
+    w3: mx.array
+    w_sum: mx.array
+    local_x: mx.array
+    local_y: mx.array
+    local_z: mx.array
+    unit_weight_sum: bool
+    is_contiguous_all: bool
+
+
+def _is_contiguous_full(indices: list[int], total: int) -> bool:
+    return len(indices) == total and indices == list(range(total))
+
+
+def _compile_virtual_site_batches(
+    virtual_sites: tuple,
+) -> tuple[
+    _TwoParticleBatch | None,
+    _ThreeParticleBatch | None,
+    _OutOfPlaneBatch | None,
+    _LocalCoordinatesBatch | None,
+    tuple[tuple[int, object], ...],
+]:
+    """Group virtual sites into vectorized structure-of-arrays family batches."""
+
+    total = len(virtual_sites)
+    two_idx: list[int] = []
+    two_sites: list[TwoParticleAverage] = []
+    three_idx: list[int] = []
+    three_sites: list[ThreeParticleAverage] = []
+    oop_idx: list[int] = []
+    oop_sites: list[OutOfPlane] = []
+    local_idx: list[int] = []
+    local_sites: list[LocalCoordinates] = []
+    fallback: list[tuple[int, object]] = []
+
+    for idx, site in enumerate(virtual_sites):
+        if type(site) is TwoParticleAverage:
+            two_idx.append(idx)
+            two_sites.append(site)
+        elif type(site) is ThreeParticleAverage:
+            three_idx.append(idx)
+            three_sites.append(site)
+        elif type(site) is OutOfPlane:
+            oop_idx.append(idx)
+            oop_sites.append(site)
+        elif type(site) is LocalCoordinates:
+            local_idx.append(idx)
+            local_sites.append(site)
+        else:
+            fallback.append((idx, site))
+
+    two_batch: _TwoParticleBatch | None = None
+    if two_sites:
+        w1_f64 = np.asarray([s.weight1 for s in two_sites], dtype=np.float64)
+        w2_f64 = np.asarray([s.weight2 for s in two_sites], dtype=np.float64)
+        w_sum_f64 = w1_f64 + w2_f64
+        two_batch = _TwoParticleBatch(
+            site_indices=mx.array(np.asarray(two_idx, dtype=np.int32), dtype=mx.int32),
+            p1=mx.array(
+                np.asarray([s.particle1 for s in two_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p2=mx.array(
+                np.asarray([s.particle2 for s in two_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            w1=as_mx_array(w1_f64.astype(np.float32)[:, None]),
+            w2=as_mx_array(w2_f64.astype(np.float32)[:, None]),
+            w_sum=as_mx_array(w_sum_f64.astype(np.float32)[:, None]),
+            unit_weight_sum=bool(np.all(w_sum_f64 == 1.0)),
+            is_contiguous_all=_is_contiguous_full(two_idx, total),
+        )
+
+    three_batch: _ThreeParticleBatch | None = None
+    if three_sites:
+        w1_f64 = np.asarray([s.weight1 for s in three_sites], dtype=np.float64)
+        w2_f64 = np.asarray([s.weight2 for s in three_sites], dtype=np.float64)
+        w3_f64 = np.asarray([s.weight3 for s in three_sites], dtype=np.float64)
+        w_sum_f64 = w1_f64 + w2_f64 + w3_f64
+        three_batch = _ThreeParticleBatch(
+            site_indices=mx.array(np.asarray(three_idx, dtype=np.int32), dtype=mx.int32),
+            p1=mx.array(
+                np.asarray([s.particle1 for s in three_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p2=mx.array(
+                np.asarray([s.particle2 for s in three_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p3=mx.array(
+                np.asarray([s.particle3 for s in three_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            w1=as_mx_array(w1_f64.astype(np.float32)[:, None]),
+            w2=as_mx_array(w2_f64.astype(np.float32)[:, None]),
+            w3=as_mx_array(w3_f64.astype(np.float32)[:, None]),
+            w_sum=as_mx_array(w_sum_f64.astype(np.float32)[:, None]),
+            unit_weight_sum=bool(np.all(w_sum_f64 == 1.0)),
+            is_contiguous_all=_is_contiguous_full(three_idx, total),
+        )
+
+    oop_batch: _OutOfPlaneBatch | None = None
+    if oop_sites:
+        w1_f64 = np.asarray([s.weight1 for s in oop_sites], dtype=np.float64)
+        w2_f64 = np.asarray([s.weight2 for s in oop_sites], dtype=np.float64)
+        w3_f64 = np.asarray([s.weight3 for s in oop_sites], dtype=np.float64)
+        w_sum_f64 = w1_f64 + w2_f64 + w3_f64
+        dist_f32 = np.asarray([s.distance for s in oop_sites], dtype=np.float32)[:, None]
+        oop_batch = _OutOfPlaneBatch(
+            site_indices=mx.array(np.asarray(oop_idx, dtype=np.int32), dtype=mx.int32),
+            p1=mx.array(
+                np.asarray([s.particle1 for s in oop_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p2=mx.array(
+                np.asarray([s.particle2 for s in oop_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p3=mx.array(
+                np.asarray([s.particle3 for s in oop_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            w1=as_mx_array(w1_f64.astype(np.float32)[:, None]),
+            w2=as_mx_array(w2_f64.astype(np.float32)[:, None]),
+            w3=as_mx_array(w3_f64.astype(np.float32)[:, None]),
+            w_sum=as_mx_array(w_sum_f64.astype(np.float32)[:, None]),
+            distance=as_mx_array(dist_f32),
+            unit_weight_sum=bool(np.all(w_sum_f64 == 1.0)),
+            is_contiguous_all=_is_contiguous_full(oop_idx, total),
+        )
+
+    local_batch: _LocalCoordinatesBatch | None = None
+    if local_sites:
+        w1_f64 = np.asarray([s.weight1 for s in local_sites], dtype=np.float64)
+        w2_f64 = np.asarray([s.weight2 for s in local_sites], dtype=np.float64)
+        w3_f64 = np.asarray([s.weight3 for s in local_sites], dtype=np.float64)
+        w_sum_f64 = w1_f64 + w2_f64 + w3_f64
+        local_batch = _LocalCoordinatesBatch(
+            site_indices=mx.array(np.asarray(local_idx, dtype=np.int32), dtype=mx.int32),
+            p1=mx.array(
+                np.asarray([s.particle1 for s in local_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p2=mx.array(
+                np.asarray([s.particle2 for s in local_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            p3=mx.array(
+                np.asarray([s.particle3 for s in local_sites], dtype=np.int32), dtype=mx.int32
+            ),
+            w1=as_mx_array(w1_f64.astype(np.float32)[:, None]),
+            w2=as_mx_array(w2_f64.astype(np.float32)[:, None]),
+            w3=as_mx_array(w3_f64.astype(np.float32)[:, None]),
+            w_sum=as_mx_array(w_sum_f64.astype(np.float32)[:, None]),
+            local_x=as_mx_array(
+                np.asarray([s.local_x for s in local_sites], dtype=np.float32)[:, None]
+            ),
+            local_y=as_mx_array(
+                np.asarray([s.local_y for s in local_sites], dtype=np.float32)[:, None]
+            ),
+            local_z=as_mx_array(
+                np.asarray([s.local_z for s in local_sites], dtype=np.float32)[:, None]
+            ),
+            unit_weight_sum=bool(np.all(w_sum_f64 == 1.0)),
+            is_contiguous_all=_is_contiguous_full(local_idx, total),
+        )
+
+    return two_batch, three_batch, oop_batch, local_batch, tuple(fallback)
+
+
+def _batch_two_particle_positions(
+    batch: _TwoParticleBatch,
+    positions: mx.array,
+    cell: Cell | None,
+) -> mx.array:
+    r1 = positions[batch.p1]
+    r2 = positions[batch.p2]
+    if cell is None:
+        return batch.w1 * r1 + batch.w2 * r2
+    d12 = cell.minimum_image(r2 - r1)
+    base = r1 if batch.unit_weight_sum else batch.w_sum * r1
+    return base + batch.w2 * d12
+
+
+def _batch_three_particle_positions(
+    batch: _ThreeParticleBatch,
+    positions: mx.array,
+    cell: Cell | None,
+) -> mx.array:
+    r1 = positions[batch.p1]
+    r2 = positions[batch.p2]
+    r3 = positions[batch.p3]
+    if cell is None:
+        return batch.w1 * r1 + batch.w2 * r2 + batch.w3 * r3
+    d12 = cell.minimum_image(r2 - r1)
+    d13 = cell.minimum_image(r3 - r1)
+    base = r1 if batch.unit_weight_sum else batch.w_sum * r1
+    return base + batch.w2 * d12 + batch.w3 * d13
+
+
+def _batch_out_of_plane_positions(
+    batch: _OutOfPlaneBatch,
+    positions: mx.array,
+    cell: Cell | None,
+) -> mx.array:
+    r1 = positions[batch.p1]
+    r2 = positions[batch.p2]
+    r3 = positions[batch.p3]
+    v12 = r2 - r1 if cell is None else cell.minimum_image(r2 - r1)
+    v13 = r3 - r1 if cell is None else cell.minimum_image(r3 - r1)
+    cross = _cross(v12, v13)
+    cross_sq = mx.sum(cross * cross, axis=-1, keepdims=True)
+    cross_unit = cross / mx.sqrt(mx.maximum(cross_sq, 1e-12))
+    if cell is None:
+        base = batch.w1 * r1 + batch.w2 * r2 + batch.w3 * r3
+    else:
+        origin = r1 if batch.unit_weight_sum else batch.w_sum * r1
+        base = origin + batch.w2 * v12 + batch.w3 * v13
+    return base + batch.distance * cross_unit
+
+
+def _batch_local_coordinates_positions(
+    batch: _LocalCoordinatesBatch,
+    positions: mx.array,
+    cell: Cell | None,
+) -> mx.array:
+    r1 = positions[batch.p1]
+    r2 = positions[batch.p2]
+    r3 = positions[batch.p3]
+    v12 = r2 - r1 if cell is None else cell.minimum_image(r2 - r1)
+    v13 = r3 - r1 if cell is None else cell.minimum_image(r3 - r1)
+    v12_sq = mx.sum(v12 * v12, axis=-1, keepdims=True)
+    u1 = v12 / mx.sqrt(mx.maximum(v12_sq, 1e-12))
+    cross = _cross(u1, v13)
+    cross_sq = mx.sum(cross * cross, axis=-1, keepdims=True)
+    u3 = cross / mx.sqrt(mx.maximum(cross_sq, 1e-12))
+    u2 = _cross(u3, u1)
+    if cell is None:
+        base = batch.w1 * r1 + batch.w2 * r2 + batch.w3 * r3
+    else:
+        origin = r1 if batch.unit_weight_sum else batch.w_sum * r1
+        base = origin + batch.w2 * v12 + batch.w3 * v13
+    return base + batch.local_x * u1 + batch.local_y * u2 + batch.local_z * u3
+
+
+def _batch_out_of_plane_forces(
+    batch: _OutOfPlaneBatch,
+    positions: mx.array,
+    vs_forces: mx.array,
+    cell: Cell | None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    r1 = positions[batch.p1]
+    r2 = positions[batch.p2]
+    r3 = positions[batch.p3]
+    v12 = r2 - r1 if cell is None else cell.minimum_image(r2 - r1)
+    v13 = r3 - r1 if cell is None else cell.minimum_image(r3 - r1)
+    cross = _cross(v12, v13)
+    cross_sq = mx.sum(cross * cross, axis=-1, keepdims=True)
+    cross_norm = mx.sqrt(mx.maximum(cross_sq, 1e-12))
+    cross_unit = cross / cross_norm
+    g_unit = batch.distance * vs_forces
+    dot = mx.sum(g_unit * cross_unit, axis=-1, keepdims=True)
+    g_cross = mx.where(cross_sq > 1e-12, g_unit - dot * cross_unit, g_unit) / cross_norm
+    g_v12 = _cross(v13, g_cross)
+    g_v13 = _cross(g_cross, v12)
+    f1 = batch.w1 * vs_forces - g_v12 - g_v13
+    f2 = batch.w2 * vs_forces + g_v12
+    f3 = batch.w3 * vs_forces + g_v13
+    return f1, f2, f3
+
+
+def _batch_local_coordinates_forces(
+    batch: _LocalCoordinatesBatch,
+    positions: mx.array,
+    vs_forces: mx.array,
+    cell: Cell | None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    r1 = positions[batch.p1]
+    r2 = positions[batch.p2]
+    r3 = positions[batch.p3]
+    v12 = r2 - r1 if cell is None else cell.minimum_image(r2 - r1)
+    v13 = r3 - r1 if cell is None else cell.minimum_image(r3 - r1)
+    v12_sq = mx.sum(v12 * v12, axis=-1, keepdims=True)
+    v12_norm = mx.sqrt(mx.maximum(v12_sq, 1e-12))
+    u1 = v12 / v12_norm
+    cross = _cross(u1, v13)
+    cross_sq = mx.sum(cross * cross, axis=-1, keepdims=True)
+    cross_norm = mx.sqrt(mx.maximum(cross_sq, 1e-12))
+    u3 = cross / cross_norm
+    g_u1 = batch.local_x * vs_forces
+    g_u2 = batch.local_y * vs_forces
+    g_u3 = batch.local_z * vs_forces
+    g_u3 = g_u3 + _cross(u1, g_u2)
+    g_u1 = g_u1 + _cross(g_u2, u3)
+    dot_u3 = mx.sum(g_u3 * u3, axis=-1, keepdims=True)
+    g_cross = mx.where(cross_sq > 1e-12, g_u3 - dot_u3 * u3, g_u3) / cross_norm
+    g_u1 = g_u1 + _cross(v13, g_cross)
+    g_v13 = _cross(g_cross, u1)
+    dot_u1 = mx.sum(g_u1 * u1, axis=-1, keepdims=True)
+    g_v12 = mx.where(v12_sq > 1e-12, g_u1 - dot_u1 * u1, g_u1) / v12_norm
+    f1 = batch.w1 * vs_forces - g_v12 - g_v13
+    f2 = batch.w2 * vs_forces + g_v12
+    f3 = batch.w3 * vs_forces + g_v13
+    return f1, f2, f3
+
+
+def _compute_batched_positions(
+    n_virtual_sites: int,
+    positions: mx.array,
+    cell: Cell | None,
+    *,
+    two_particle: _TwoParticleBatch | None,
+    three_particle: _ThreeParticleBatch | None,
+    out_of_plane: _OutOfPlaneBatch | None,
+    local_coordinates: _LocalCoordinatesBatch | None,
+    fallback_sites: tuple[tuple[int, object], ...],
+) -> mx.array:
+    """Compute all virtual-site positions from compiled family batches."""
+
+    if n_virtual_sites == 0:
+        return mx.zeros((0, 3), dtype=positions.dtype)
+    if two_particle is not None and two_particle.is_contiguous_all:
+        return _batch_two_particle_positions(two_particle, positions, cell)
+    if three_particle is not None and three_particle.is_contiguous_all:
+        return _batch_three_particle_positions(three_particle, positions, cell)
+    if out_of_plane is not None and out_of_plane.is_contiguous_all:
+        return _batch_out_of_plane_positions(out_of_plane, positions, cell)
+    if local_coordinates is not None and local_coordinates.is_contiguous_all:
+        return _batch_local_coordinates_positions(local_coordinates, positions, cell)
+
+    vs_positions = mx.zeros((n_virtual_sites, 3), dtype=positions.dtype)
+    if two_particle is not None:
+        vs_positions = vs_positions.at[two_particle.site_indices].add(
+            _batch_two_particle_positions(two_particle, positions, cell)
+        )
+    if three_particle is not None:
+        vs_positions = vs_positions.at[three_particle.site_indices].add(
+            _batch_three_particle_positions(three_particle, positions, cell)
+        )
+    if out_of_plane is not None:
+        vs_positions = vs_positions.at[out_of_plane.site_indices].add(
+            _batch_out_of_plane_positions(out_of_plane, positions, cell)
+        )
+    if local_coordinates is not None:
+        vs_positions = vs_positions.at[local_coordinates.site_indices].add(
+            _batch_local_coordinates_positions(local_coordinates, positions, cell)
+        )
+    for idx, site in fallback_sites:
+        vs_positions = vs_positions.at[idx].add(site.compute_position(positions, cell=cell))
+    return vs_positions
+
+
 def compute_virtual_site_positions(
     virtual_sites: tuple,
     positions: mx.array,
@@ -348,10 +747,22 @@ def compute_virtual_site_positions(
         ``(len(virtual_sites), 3)``.
     """
 
+    positions = as_mx_array(positions)
     if not virtual_sites:
-        return mx.array(np.empty((0, 3), dtype=np.float32), dtype=mx.float32)
-    site_positions = [site.compute_position(positions, cell=cell) for site in virtual_sites]
-    return mx.stack(site_positions)
+        return mx.zeros((0, 3), dtype=positions.dtype)
+    two_batch, three_batch, oop_batch, local_batch, fallback = _compile_virtual_site_batches(
+        tuple(virtual_sites)
+    )
+    return _compute_batched_positions(
+        len(virtual_sites),
+        positions,
+        cell,
+        two_particle=two_batch,
+        three_particle=three_batch,
+        out_of_plane=oop_batch,
+        local_coordinates=local_batch,
+        fallback_sites=fallback,
+    )
 
 
 def _redistribute_vs_forces_linear(
@@ -431,13 +842,40 @@ def redistribute_virtual_site_force(
 class VirtualSiteManager:
     """Manages virtual site position reconstruction and force redistribution.
 
-    Real atom indices occupy positions ``0 .. n_real_atoms - 1``.  Virtual
+    Real atom indices occupy positions ``0 .. n_real_atoms - 1``. Virtual
     site indices follow at ``n_real_atoms .. n_real_atoms + n_virtual_sites - 1``
     in the same order as ``virtual_sites``.
     """
 
     virtual_sites: tuple
     n_real_atoms: int
+    _two_particle: _TwoParticleBatch | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _three_particle: _ThreeParticleBatch | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _out_of_plane: _OutOfPlaneBatch | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _local_coordinates: _LocalCoordinatesBatch | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _fallback_sites: tuple[tuple[int, object], ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        sites = tuple(self.virtual_sites)
+        object.__setattr__(self, "virtual_sites", sites)
+        two_batch, three_batch, oop_batch, local_batch, fallback = _compile_virtual_site_batches(
+            sites
+        )
+        object.__setattr__(self, "_two_particle", two_batch)
+        object.__setattr__(self, "_three_particle", three_batch)
+        object.__setattr__(self, "_out_of_plane", oop_batch)
+        object.__setattr__(self, "_local_coordinates", local_batch)
+        object.__setattr__(self, "_fallback_sites", fallback)
 
     @property
     def n_virtual_sites(self) -> int:
@@ -450,6 +888,22 @@ class VirtualSiteManager:
         """Total atom count: real atoms plus virtual sites."""
 
         return self.n_real_atoms + len(self.virtual_sites)
+
+    def _compute_vs_positions(
+        self,
+        real_positions: mx.array,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        return _compute_batched_positions(
+            len(self.virtual_sites),
+            real_positions,
+            cell,
+            two_particle=self._two_particle,
+            three_particle=self._three_particle,
+            out_of_plane=self._out_of_plane,
+            local_coordinates=self._local_coordinates,
+            fallback_sites=self._fallback_sites,
+        )
 
     def extend_positions(
         self,
@@ -474,11 +928,7 @@ class VirtualSiteManager:
         positions = as_mx_array(positions)
         if not self.virtual_sites:
             return positions
-        vs_positions = compute_virtual_site_positions(
-            self.virtual_sites,
-            positions,
-            cell=cell,
-        )
+        vs_positions = self._compute_vs_positions(positions, cell=cell)
         return mx.concatenate([positions, vs_positions], axis=0)
 
     def reconstruct_positions(
@@ -503,12 +953,9 @@ class VirtualSiteManager:
         positions = as_mx_array(positions)
         if not self.virtual_sites:
             return positions
-        vs_positions = compute_virtual_site_positions(
-            self.virtual_sites,
-            positions[: self.n_real_atoms],
-            cell=cell,
-        )
-        return mx.concatenate([positions[: self.n_real_atoms], vs_positions], axis=0)
+        real_positions = positions[: self.n_real_atoms]
+        vs_positions = self._compute_vs_positions(real_positions, cell=cell)
+        return mx.concatenate([real_positions, vs_positions], axis=0)
 
     def redistribute_forces(
         self,
@@ -532,20 +979,70 @@ class VirtualSiteManager:
             site's force accumulated onto its parent atoms.
         """
 
+        forces = as_mx_array(forces)
         if not self.virtual_sites:
             return forces[: self.n_real_atoms]
         real_forces = forces[: self.n_real_atoms]
-        for i, vs in enumerate(self.virtual_sites):
-            vs_idx = self.n_real_atoms + i
-            vs_force = forces[vs_idx]
-            contributions = redistribute_virtual_site_force(
-                vs,
-                positions,
-                vs_force,
-                cell=cell,
+        vs_forces = forces[self.n_real_atoms :]
+
+        if self._two_particle is not None:
+            batch = self._two_particle
+            f_vs = vs_forces if batch.is_contiguous_all else vs_forces[batch.site_indices]
+            real_forces = (
+                real_forces.at[batch.p1]
+                .add(batch.w1 * f_vs)
+                .at[batch.p2]
+                .add(batch.w2 * f_vs)
             )
-            for parent_idx, parent_force in contributions.items():
-                real_forces = real_forces.at[parent_idx].add(parent_force)
+        if self._three_particle is not None:
+            batch = self._three_particle
+            f_vs = vs_forces if batch.is_contiguous_all else vs_forces[batch.site_indices]
+            real_forces = (
+                real_forces.at[batch.p1]
+                .add(batch.w1 * f_vs)
+                .at[batch.p2]
+                .add(batch.w2 * f_vs)
+                .at[batch.p3]
+                .add(batch.w3 * f_vs)
+            )
+        if self._out_of_plane is not None:
+            positions = as_mx_array(positions)
+            batch = self._out_of_plane
+            f_vs = vs_forces if batch.is_contiguous_all else vs_forces[batch.site_indices]
+            f1, f2, f3 = _batch_out_of_plane_forces(batch, positions, f_vs, cell)
+            real_forces = (
+                real_forces.at[batch.p1]
+                .add(f1)
+                .at[batch.p2]
+                .add(f2)
+                .at[batch.p3]
+                .add(f3)
+            )
+        if self._local_coordinates is not None:
+            positions = as_mx_array(positions)
+            batch = self._local_coordinates
+            f_vs = vs_forces if batch.is_contiguous_all else vs_forces[batch.site_indices]
+            f1, f2, f3 = _batch_local_coordinates_forces(batch, positions, f_vs, cell)
+            real_forces = (
+                real_forces.at[batch.p1]
+                .add(f1)
+                .at[batch.p2]
+                .add(f2)
+                .at[batch.p3]
+                .add(f3)
+            )
+        if self._fallback_sites:
+            positions = as_mx_array(positions)
+            for idx, vs in self._fallback_sites:
+                vs_force = vs_forces[idx]
+                contributions = redistribute_virtual_site_force(
+                    vs,
+                    positions,
+                    vs_force,
+                    cell=cell,
+                )
+                for parent_idx, parent_force in contributions.items():
+                    real_forces = real_forces.at[parent_idx].add(parent_force)
         return real_forces
 
 
