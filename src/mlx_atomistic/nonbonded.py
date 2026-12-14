@@ -1435,7 +1435,7 @@ def _ewald_reciprocal_energy(
 ) -> mx.array:
     if k_vectors.shape[0] == 0:
         return _zero_energy(positions)
-    k_dot_r = positions @ mx.transpose(k_vectors)
+    k_dot_r = mx.sum(positions[:, None, :] * k_vectors[None, :, :], axis=-1)
     structure_cos = mx.sum(charges[:, None] * mx.cos(k_dot_r), axis=0)
     structure_sin = mx.sum(charges[:, None] * mx.sin(k_dot_r), axis=0)
     structure2 = structure_cos * structure_cos + structure_sin * structure_sin
@@ -1463,7 +1463,7 @@ def _ewald_reciprocal_energy_forces(
 ) -> tuple[mx.array, mx.array]:
     if k_vectors.shape[0] == 0:
         return _zero_energy(positions), mx.zeros_like(positions)
-    k_dot_r = positions @ mx.transpose(k_vectors)
+    k_dot_r = mx.sum(positions[:, None, :] * k_vectors[None, :, :], axis=-1)
     cos_phase = mx.cos(k_dot_r)
     sin_phase = mx.sin(k_dot_r)
     structure_cos = mx.sum(charges[:, None] * cos_phase, axis=0)

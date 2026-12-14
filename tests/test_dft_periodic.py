@@ -853,3 +853,393 @@ def test_periodic_ewald_is_invariant_under_multi_cell_lattice_translation(cell):
     assert shifted_energy == pytest.approx(base_energy, abs=1.0e-11)
     np.testing.assert_allclose(shifted_forces, base_forces, atol=1.0e-11)
     np.testing.assert_allclose(shifted_stress, base_stress, atol=1.0e-11)
+
+
+def test_float64_energy_reduction_achieves_tight_fd_force_consistency():
+    from mlx_atomistic.dft import periodic_scf_forces
+
+    pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    base_positions = np.asarray(((2.2, 3.0, 3.0), (3.8, 3.0, 3.0)), dtype=np.float64)
+    system = PeriodicDFTSystem((6.0, 6.0, 6.0), (12, 12, 12), base_positions, pseudo)
+    mesh = KPointMesh(
+        (KPoint((0.0, 0.0, 0.0), weight=1.0, coordinate_system="reduced"),)
+    )
+    config = PeriodicSCFConfig(
+        max_iterations=60,
+        min_iterations=2,
+        density_tolerance=1.0e-6,
+        energy_tolerance=1.0e-7,
+        orbital_tolerance=5.0e-6,
+        mixing_beta=0.35,
+        mixer="diis",
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=50,
+            tolerance=2.0e-6,
+            max_subspace_size=24,
+        ),
+    )
+    base = run_periodic_scf(
+        system,
+        cutoff_hartree=8.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+    )
+    assert base.converged
+    analytic_force = float(periodic_scf_forces(system, base).forces[0, 0])
+    step = 0.01
+    plus_pos = base_positions.copy()
+    minus_pos = base_positions.copy()
+    plus_pos[0, 0] += step
+    minus_pos[0, 0] -= step
+    energy_plus = run_periodic_scf(
+        system.with_positions(plus_pos),
+        cutoff_hartree=8.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+        initial_density=base.density,
+        initial_coefficients=base.continuation_coefficients,
+    ).total_energy
+    energy_minus = run_periodic_scf(
+        system.with_positions(minus_pos),
+        cutoff_hartree=8.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+        initial_density=base.density,
+        initial_coefficients=base.continuation_coefficients,
+    ).total_energy
+    fd_force = -(energy_plus - energy_minus) / (2.0 * step)
+
+    assert abs(analytic_force - fd_force) < 5.0e-5
+
+
+def test_recommend_fft_grid_returns_smooth_aliasing_free_shapes():
+    from mlx_atomistic.dft.grids import recommend_fft_grid
+
+    def is_five_smooth(value: int) -> bool:
+        reduced = value
+        for factor in (2, 3, 5):
+            while reduced % factor == 0:
+                reduced //= factor
+        return reduced == 1
+
+    cubic = Cell.orthorhombic((10.26, 10.26, 10.26))
+    cubic_shape = recommend_fft_grid(cubic, 25.0)
+    assert len(cubic_shape) == 3
+    assert cubic_shape[0] == cubic_shape[1] == cubic_shape[2]
+    assert all(is_five_smooth(dim) for dim in cubic_shape)
+
+    # Check dual-grid bound and PlaneWaveBasis admission on a skewed cell.
+    skew = Cell.triclinic(_skew_cell_matrix())
+    skew_shape = recommend_fft_grid(skew, 12.0, density_factor=2.0)
+    assert all(is_five_smooth(dim) for dim in skew_shape)
+    basis = PlaneWaveBasis(RealSpaceGrid(skew_shape, skew), 12.0)
+    assert basis.active_count > 0
+    integer_g = np.asarray(basis.active_integer_g)
+    for axis, count in enumerate(skew_shape):
+        assert int(np.max(np.abs(integer_g[:, axis]))) * 2 < count
+
+    tighter = recommend_fft_grid(cubic, 25.0, density_factor=1.5)
+    assert tighter[0] <= cubic_shape[0]
+
+    with pytest.raises(ValueError, match="cutoff_hartree"):
+        recommend_fft_grid(cubic, 0.0)
+    with pytest.raises(ValueError, match="cutoff_hartree"):
+        recommend_fft_grid(cubic, True)
+    with pytest.raises(ValueError, match="density_factor"):
+        recommend_fft_grid(cubic, 25.0, density_factor=0.5)
+
+
+def test_periodic_dft_system_from_fractional_handles_bohr_and_angstrom():
+    from mlx_atomistic.dft._periodic_models import _ANGSTROM_TO_BOHR
+
+    matrix_bohr = _skew_cell_matrix()
+    fractional = np.asarray(((0.15, 0.25, 0.35), (0.65, 0.75, 0.85)), dtype=np.float64)
+    pseudo = _silicon_gth()
+
+    from_bohr = PeriodicDFTSystem.from_fractional(
+        matrix_bohr,
+        (8, 8, 8),
+        fractional,
+        pseudo,
+        units="bohr",
+    )
+    direct = PeriodicDFTSystem(
+        matrix_bohr,
+        (8, 8, 8),
+        fractional @ matrix_bohr,
+        pseudo,
+    )
+    assert from_bohr.fingerprint == direct.fingerprint
+    np.testing.assert_allclose(from_bohr.positions, fractional @ matrix_bohr, atol=1.0e-12)
+
+    matrix_angstrom = matrix_bohr / _ANGSTROM_TO_BOHR
+    from_angstrom = PeriodicDFTSystem.from_fractional(
+        matrix_angstrom,
+        (8, 8, 8),
+        fractional,
+        pseudopotentials=(pseudo, pseudo),
+        units="angstrom",
+    )
+    np.testing.assert_allclose(
+        np.asarray(from_angstrom.grid.cell.matrix, dtype=np.float64),
+        matrix_bohr,
+        atol=1.0e-11,
+    )
+    np.testing.assert_allclose(
+        from_angstrom.positions,
+        fractional @ matrix_bohr,
+        atol=1.0e-11,
+    )
+
+    with pytest.raises(ValueError, match="units"):
+        PeriodicDFTSystem.from_fractional(
+            matrix_bohr,
+            (8, 8, 8),
+            fractional,
+            pseudo,
+            units="nm",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="fractional_positions"):
+        PeriodicDFTSystem.from_fractional(
+            matrix_bohr,
+            (8, 8, 8),
+            ((0.1, 0.2),),
+            pseudo,
+        )
+
+
+@pytest.mark.parametrize(
+    ("cell", "shape", "cutoff", "kpoints", "lane_capacity", "vector_capacity"),
+    [
+        (
+            Cell.orthorhombic((10.0, 10.0, 10.0)),
+            (24, 24, 24),
+            6.0,
+            ((0.0, 0.0, 0.0), (0.25, -0.125, 0.375)),
+            3,
+            4,
+        ),
+        (
+            Cell.triclinic(
+                np.asarray(
+                    (
+                        (10.0, 0.0, 0.0),
+                        (1.6, 9.4, 0.0),
+                        (0.7, 1.2, 10.3),
+                    )
+                )
+            ),
+            (24, 24, 24),
+            6.0,
+            ((0.0, 0.0, 0.0), (0.25, -0.25, 0.125)),
+            None,
+            None,
+        ),
+    ],
+)
+def test_rod_pruned_fft_matches_full_grid_for_orthorhombic_and_triclinic_cells(
+    cell,
+    shape,
+    cutoff,
+    kpoints,
+    lane_capacity,
+    vector_capacity,
+):
+    from mlx_atomistic.dft._compact import _CompactBatch
+    from mlx_atomistic.dft._periodic_density import _density_from_kpoints
+    from mlx_atomistic.dft.periodic_scf import PeriodicEigenResult, PeriodicKPointResult
+
+    grid = RealSpaceGrid(shape, cell)
+    bases = [
+        PlaneWaveBasis.from_reduced_kpoint(
+            grid,
+            cutoff,
+            kpoint,
+            lane_label=f"rod:{index}",
+        )
+        for index, kpoint in enumerate(kpoints)
+    ]
+    rng = np.random.default_rng(20261214)
+    states = []
+    for index, basis in enumerate(bases):
+        vectors = 2 if index == 0 else 3
+        raw = (
+            rng.normal(size=(vectors, basis.active_count))
+            + 1j * rng.normal(size=(vectors, basis.active_count))
+        ).astype(np.complex64)
+        raw /= np.linalg.norm(raw, axis=1, keepdims=True)
+        states.append(basis._state_from_compact(mx.array(raw)))
+
+    batch = _CompactBatch.from_states(
+        states,
+        lane_capacity=lane_capacity,
+        vector_capacity=vector_capacity,
+    )
+    plan = batch._rod_fft_plan()
+    assert plan is not None
+    assert plan.n_rods < shape[0] * shape[1]
+
+    potential = mx.array(rng.normal(size=shape).astype(np.float32))
+    scattered = batch.scatter()
+    ref_real = batch.to_real(scattered=scattered)
+    rod_real = batch.to_real()
+    ref_local = batch.apply_local(potential, scattered=scattered)
+    rod_local = batch.apply_local(potential)
+    round_trip = batch.from_real(rod_real)
+    operators = tuple(
+        PeriodicKohnShamOperator._from_shared_potential(basis, potential)
+        for basis in bases
+    )
+    hpsi = PeriodicKohnShamOperator._apply_compact_batch(
+        operators,
+        states,
+        prepared_batch=batch,
+        capture_orbital_densities=(True,) * len(bases),
+    )
+    mx.eval(ref_real, rod_real, ref_local, rod_local, round_trip)
+
+    assert not hpsi.failures
+    np.testing.assert_allclose(
+        np.asarray(rod_real),
+        np.asarray(ref_real),
+        atol=1.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(rod_local),
+        np.asarray(ref_local),
+        atol=1.0e-6,
+    )
+    for expected_state, restored_state in zip(
+        states,
+        batch.unpad(round_trip),
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            np.asarray(restored_state.values),
+            np.asarray(expected_state.values),
+            atol=1.0e-6,
+        )
+
+    kp_results = []
+    ref_total_density = mx.zeros(shape, dtype=mx.float32)
+    weight = 1.0 / len(bases)
+    for lane_index, (basis, state) in enumerate(zip(bases, states, strict=True)):
+        ref_lane_density = mx.sum(
+            mx.abs(ref_real[lane_index, : state.vector_count]) ** 2,
+            axis=0,
+        ).astype(mx.float32)
+        captured_density = hpsi.orbital_density_for(lane_index)
+        mx.eval(ref_lane_density, captured_density)
+        np.testing.assert_allclose(
+            np.asarray(captured_density),
+            np.asarray(ref_lane_density),
+            atol=1.0e-7,
+        )
+        ref_total_density = ref_total_density + (2.0 * weight) * ref_lane_density
+        eigen = PeriodicEigenResult._from_compact(
+            eigenvalues=mx.zeros((state.vector_count,), dtype=mx.float32),
+            compact_coefficients=state,
+            basis=basis,
+            residuals=mx.zeros((state.vector_count,), dtype=mx.float32),
+            orthonormality_error=0.0,
+            iterations=1,
+            converged=True,
+            subspace_size=state.vector_count,
+            restart_count=0,
+        )
+        kp_results.append(
+            PeriodicKPointResult(
+                reduced_kpoint=kpoints[lane_index],
+                weight=weight,
+                basis=basis,
+                eigen=eigen,
+            )
+        )
+
+    rod_total_density = _density_from_kpoints(kp_results, occupation=2.0)
+    mx.eval(rod_total_density, ref_total_density)
+    np.testing.assert_allclose(
+        np.asarray(rod_total_density),
+        np.asarray(ref_total_density),
+        atol=1.0e-7,
+    )
+
+
+def test_batched_gga_and_spin_gga_fft_dispatch_and_reciprocal_cache(monkeypatch):
+    from mlx_atomistic.dft import (
+        ProductionSpinPBEExchangeCorrelation,
+        ReciprocalGrid,
+        hartree_potential,
+    )
+    from mlx_atomistic.dft.gga import density_gradient
+
+    grid = RealSpaceGrid((12, 12, 12), (8.0, 8.5, 9.0))
+    rng = np.random.default_rng(314)
+    rho = mx.array((0.08 + 0.01 * rng.uniform(size=grid.shape)).astype(np.float32))
+    mx.eval(rho)
+
+    reciprocal = ReciprocalGrid.from_real_space(grid)
+    rho_g = mx.fft.fftn(rho, axes=(-3, -2, -1))
+    ref_grad = mx.stack(
+        [
+            mx.real(
+                mx.fft.ifftn(
+                    1j * reciprocal.vectors[..., axis] * rho_g,
+                    axes=(-3, -2, -1),
+                )
+            )
+            for axis in range(3)
+        ],
+        axis=0,
+    )
+    got_grad = density_gradient(rho, grid)
+    mx.eval(ref_grad, got_grad)
+    np.testing.assert_allclose(np.asarray(got_grad), np.asarray(ref_grad), atol=1.0e-7)
+
+    # Second calls on the same grid must reuse the cached reciprocal data.
+    _ = hartree_potential(rho, grid)
+    builds = 0
+    original_from_real = ReciprocalGrid.from_real_space
+
+    def counted_from_real(cls, target_grid):
+        nonlocal builds
+        builds += 1
+        return original_from_real(target_grid)
+
+    monkeypatch.setattr(
+        ReciprocalGrid,
+        "from_real_space",
+        classmethod(counted_from_real),
+    )
+    calls = {"fftn": 0, "ifftn": 0}
+    original_fftn = mx.fft.fftn
+    original_ifftn = mx.fft.ifftn
+
+    def counted_fftn(*args, **kwargs):
+        calls["fftn"] += 1
+        return original_fftn(*args, **kwargs)
+
+    def counted_ifftn(*args, **kwargs):
+        calls["ifftn"] += 1
+        return original_ifftn(*args, **kwargs)
+
+    monkeypatch.setattr(mx.fft, "fftn", counted_fftn)
+    monkeypatch.setattr(mx.fft, "ifftn", counted_ifftn)
+
+    _ = hartree_potential(rho, grid)
+    pbe = ProductionPBEExchangeCorrelation().evaluate(rho, grid)
+    spin = ProductionSpinPBEExchangeCorrelation().evaluate(0.6 * rho, 0.4 * rho, grid)
+    mx.eval(pbe.potential, spin.potentials)
+
+    assert builds == 0
+    assert calls == {"fftn": 3, "ifftn": 3}

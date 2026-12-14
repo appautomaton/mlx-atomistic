@@ -48,6 +48,14 @@ jobs:
       - name: Lint
         run: uv run --locked --no-default-groups --extra prep --group test ruff check src tests scripts
 
+      - name: Sync site docs check
+        run: |
+          uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
+          uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py --check
+
+      - name: API docs drift check
+        run: uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py
+
       # CPU-first correctness gate. Linux runners install mlx-cpu (via the cpu
       # extra), the headless CPU backend, so the suite runs with no GPU and no
       # Metal. The macOS Metal build aborts in a GPU-less VM (ml-explore/mlx#3148),

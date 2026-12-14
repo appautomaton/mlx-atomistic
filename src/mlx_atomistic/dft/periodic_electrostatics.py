@@ -2,14 +2,28 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import product
-from math import erfc, pi, sqrt
+from math import floor, pi, sqrt
 
 import numpy as np
+from scipy.special import erfc
 
 from mlx_atomistic.core import Cell
+
+_EWALD_LATTICE_CACHE_LIMIT = 32
+_REAL_PAIR_CHUNK_BUDGET = 250_000
+_RECIPROCAL_PHASE_CHUNK_BUDGET = 2_000_000
+_CORNER_SIGNS = np.asarray(
+    (
+        (1.0, 1.0, 1.0),
+        (1.0, 1.0, -1.0),
+        (1.0, -1.0, 1.0),
+        (1.0, -1.0, -1.0),
+    ),
+    dtype=np.float64,
+)
 
 
 def _positions(positions: Sequence[Sequence[float]]) -> np.ndarray:
@@ -21,19 +35,184 @@ def _positions(positions: Sequence[Sequence[float]]) -> np.ndarray:
     return values
 
 
+def _cell_matrix_and_orthorhombic(
+    cell_lengths: Cell | Sequence[float] | Sequence[Sequence[float]],
+) -> tuple[np.ndarray, bool]:
+    if isinstance(cell_lengths, Cell):
+        return np.asarray(cell_lengths.matrix, dtype=np.float64), cell_lengths.is_orthorhombic
+    raw = np.asarray(cell_lengths, dtype=np.float64)
+    if raw.shape == (3,) and np.all(np.isfinite(raw)) and np.all(raw > 0.0):
+        return np.diag(raw), True
+    if raw.shape == (3, 3) and np.all(np.isfinite(raw)) and float(np.linalg.det(raw)) > 0.0:
+        off_diagonal = raw - np.diag(np.diag(raw))
+        is_ortho = bool(np.all(off_diagonal == 0.0) and np.all(np.diag(raw) > 0.0))
+        return np.ascontiguousarray(raw, dtype=np.float64), is_ortho
+    cell = Cell(cell_lengths)
+    return np.asarray(cell.matrix, dtype=np.float64), cell.is_orthorhombic
+
+
+@dataclass(frozen=True)
+class _EwaldLatticeCache:
+    """Cached cell-only real-space half translations and reciprocal vectors."""
+
+    half_real_translations: np.ndarray
+    half_real_norm2: np.ndarray
+    self_image_energy_factor: float
+    self_image_stress_matrix: np.ndarray
+    g_vectors: np.ndarray
+    g_damping: np.ndarray
+    g_stress_factor: np.ndarray
+
+
+_EWALD_LATTICE_CACHE: OrderedDict[tuple[object, ...], _EwaldLatticeCache] = OrderedDict()
+
+
 @dataclass(frozen=True)
 class _EwaldParameters:
     charge: np.ndarray
     centers: np.ndarray
+    wrapped_fractional: np.ndarray
     direct_matrix: np.ndarray
     reciprocal_matrix: np.ndarray
     direct_lengths: np.ndarray
     eta: float
     real_cutoff: float
-    real_ranges: tuple[range, ...]
     reciprocal_cutoff: float
-    max_indices: np.ndarray
     volume: float
+    lattice: _EwaldLatticeCache
+
+
+def _build_ewald_lattice_cache(
+    direct_matrix: np.ndarray,
+    reciprocal_matrix: np.ndarray,
+    *,
+    eta: float,
+    real_cutoff: float,
+    reciprocal_cutoff: float,
+    volume: float,
+    is_orthorhombic: bool,
+    lengths: np.ndarray,
+) -> _EwaldLatticeCache:
+    key: tuple[object, ...] = (
+        np.ascontiguousarray(direct_matrix, dtype=np.float64).tobytes(),
+        float(eta),
+        float(real_cutoff),
+        float(reciprocal_cutoff),
+    )
+    cached = _EWALD_LATTICE_CACHE.get(key)
+    if cached is not None:
+        _EWALD_LATTICE_CACHE.move_to_end(key)
+        return cached
+
+    if is_orthorhombic:
+        real_max_indices = [
+            int(floor(real_cutoff / float(length) + 0.5 + 1.0e-12))
+            for length in lengths
+        ]
+    else:
+        reciprocal_norms = np.linalg.norm(reciprocal_matrix, axis=1)
+        real_max_indices = [
+            int(floor(real_cutoff * float(norm) / (2.0 * pi) + 0.5 + 1.0e-12))
+            for norm in reciprocal_norms
+        ]
+    real_axes = [np.arange(-bound, bound + 1, dtype=np.int64) for bound in real_max_indices]
+    real_mesh = np.stack(np.meshgrid(*real_axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    half_real_mask = (
+        (real_mesh[:, 0] > 0)
+        | ((real_mesh[:, 0] == 0) & (real_mesh[:, 1] > 0))
+        | ((real_mesh[:, 0] == 0) & (real_mesh[:, 1] == 0) & (real_mesh[:, 2] > 0))
+    )
+    half_real_indices = real_mesh[half_real_mask].astype(np.float64)
+    if half_real_indices.size == 0:
+        half_translations = np.empty((0, 3), dtype=np.float64)
+        half_norm2 = np.empty((0,), dtype=np.float64)
+        self_energy_factor = 0.0
+        self_stress_matrix = np.zeros((3, 3), dtype=np.float64)
+    else:
+        all_translations = half_real_indices @ direct_matrix
+        all_norms = np.linalg.norm(all_translations, axis=1)
+        half_cell_diagonal = 0.5 * float(
+            np.max(np.linalg.norm(_CORNER_SIGNS @ direct_matrix, axis=1))
+        )
+        keep_translations = all_norms <= real_cutoff + half_cell_diagonal + 1.0e-9
+        half_translations = np.ascontiguousarray(
+            all_translations[keep_translations],
+            dtype=np.float64,
+        )
+        half_norms = all_norms[keep_translations]
+        half_norm2 = np.ascontiguousarray(half_norms * half_norms, dtype=np.float64)
+
+        self_mask = (half_norms > 1.0e-14) & (half_norms <= real_cutoff)
+        if np.any(self_mask):
+            d_self = half_norms[self_mask]
+            t_self = half_translations[self_mask]
+            eta_d = eta * d_self
+            erfc_d = erfc(eta_d)
+            self_energy_factor = float(np.sum(erfc_d / d_self))
+            inv_d2 = 1.0 / (d_self * d_self)
+            coeff_self = (
+                erfc_d * inv_d2 / d_self
+                + (2.0 * eta / sqrt(pi)) * np.exp(-(eta_d * eta_d)) * inv_d2
+            )
+            self_stress_matrix = np.ascontiguousarray(
+                ((coeff_self[:, None] * t_self).T @ t_self) / volume,
+                dtype=np.float64,
+            )
+        else:
+            self_energy_factor = 0.0
+            self_stress_matrix = np.zeros((3, 3), dtype=np.float64)
+    half_translations.setflags(write=False)
+    half_norm2.setflags(write=False)
+    self_stress_matrix.setflags(write=False)
+
+    max_g_indices = np.ceil(reciprocal_cutoff * lengths / (2.0 * pi)).astype(int)
+    g_axes = [
+        np.arange(-int(bound), int(bound) + 1, dtype=np.int64) for bound in max_g_indices
+    ]
+    g_mesh = np.stack(np.meshgrid(*g_axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    half_g_mask = (
+        (g_mesh[:, 0] > 0)
+        | ((g_mesh[:, 0] == 0) & (g_mesh[:, 1] > 0))
+        | ((g_mesh[:, 0] == 0) & (g_mesh[:, 1] == 0) & (g_mesh[:, 2] > 0))
+    )
+    half_g_indices = g_mesh[half_g_mask].astype(np.float64)
+    if half_g_indices.size == 0:
+        g_vectors = np.empty((0, 3), dtype=np.float64)
+        g_damping = np.empty((0,), dtype=np.float64)
+        g_stress_factor = np.empty((0,), dtype=np.float64)
+    else:
+        all_vectors = half_g_indices @ reciprocal_matrix
+        all_g2 = np.sum(all_vectors * all_vectors, axis=1)
+        within_cutoff = np.sqrt(all_g2) <= reciprocal_cutoff
+        g_vectors = np.ascontiguousarray(all_vectors[within_cutoff], dtype=np.float64)
+        g2 = all_g2[within_cutoff]
+        inv_four_eta2 = 1.0 / (4.0 * eta * eta)
+        g_damping = np.ascontiguousarray(
+            np.exp(-g2 * inv_four_eta2) / g2,
+            dtype=np.float64,
+        )
+        g_stress_factor = np.ascontiguousarray(
+            inv_four_eta2 + 1.0 / g2,
+            dtype=np.float64,
+        )
+    g_vectors.setflags(write=False)
+    g_damping.setflags(write=False)
+    g_stress_factor.setflags(write=False)
+
+    entry = _EwaldLatticeCache(
+        half_real_translations=half_translations,
+        half_real_norm2=half_norm2,
+        self_image_energy_factor=self_energy_factor,
+        self_image_stress_matrix=self_stress_matrix,
+        g_vectors=g_vectors,
+        g_damping=g_damping,
+        g_stress_factor=g_stress_factor,
+    )
+    _EWALD_LATTICE_CACHE[key] = entry
+    _EWALD_LATTICE_CACHE.move_to_end(key)
+    while len(_EWALD_LATTICE_CACHE) > _EWALD_LATTICE_CACHE_LIMIT:
+        _EWALD_LATTICE_CACHE.popitem(last=False)
+    return entry
 
 
 def _validated_ewald_parameters(
@@ -44,25 +223,24 @@ def _validated_ewald_parameters(
     eta: float | None,
     tolerance: float,
 ) -> _EwaldParameters:
-    cell = cell_lengths if isinstance(cell_lengths, Cell) else Cell(cell_lengths)
-    direct = np.asarray(cell.matrix, dtype=np.float64)
-    reciprocal = 2.0 * pi * np.linalg.inv(direct).T
-    lengths = np.linalg.norm(direct, axis=1)
-    volume = float(np.linalg.det(direct))
+    direct, is_orthorhombic = _cell_matrix_and_orthorhombic(cell_lengths)
     if charge.shape != (centers.shape[0],):
         msg = "charges length must match positions"
         raise ValueError(msg)
-    fractional = np.linalg.solve(direct.T, centers.T).T
-    wrapped_fractional = fractional - np.floor(fractional)
-    wrapped_fractional = np.where(wrapped_fractional >= 1.0, 0.0, wrapped_fractional)
-    wrapped_centers = wrapped_fractional @ direct
-    wrapped_centers.setflags(write=False)
     if tolerance <= 0.0 or tolerance >= 1.0:
         msg = "tolerance must lie in (0, 1)"
         raise ValueError(msg)
-    if cell.is_orthorhombic:
+    if is_orthorhombic:
+        lengths = np.diag(direct).copy()
+        volume = float(lengths[0] * lengths[1] * lengths[2])
+        reciprocal = np.diag(2.0 * pi / lengths)
+        fractional = centers / lengths[None, :]
         minimum_height = float(np.min(lengths))
     else:
+        lengths = np.linalg.norm(direct, axis=1)
+        volume = float(np.linalg.det(direct))
+        reciprocal = 2.0 * pi * np.linalg.inv(direct).T
+        fractional = np.linalg.solve(direct.T, centers.T).T
         face_areas = np.asarray(
             [
                 np.linalg.norm(np.cross(direct[1], direct[2])),
@@ -71,109 +249,203 @@ def _validated_ewald_parameters(
             ]
         )
         minimum_height = float(np.min(volume / face_areas))
+    wrapped_fractional = fractional - np.floor(fractional)
+    wrapped_fractional = np.where(wrapped_fractional >= 1.0, 0.0, wrapped_fractional)
+    wrapped_centers = wrapped_fractional @ direct
+    wrapped_centers.setflags(write=False)
+    wrapped_fractional.setflags(write=False)
     eta_value = float(eta) if eta is not None else 5.0 / minimum_height
     if eta_value <= 0.0:
         msg = "eta must be positive"
         raise ValueError(msg)
     cutoff_factor = sqrt(-np.log(tolerance))
     real_cutoff = cutoff_factor / eta_value
-    if cell.is_orthorhombic:
-        real_max_indices = np.ceil(real_cutoff / lengths).astype(int) + 1
-    else:
-        reciprocal_norms = np.linalg.norm(reciprocal, axis=1)
-        real_max_indices = np.ceil(real_cutoff * reciprocal_norms / (2.0 * pi)).astype(int) + 1
-    real_ranges = tuple(range(-int(value), int(value) + 1) for value in real_max_indices)
     reciprocal_cutoff = 2.0 * eta_value * cutoff_factor
+    lattice = _build_ewald_lattice_cache(
+        direct,
+        reciprocal,
+        eta=eta_value,
+        real_cutoff=real_cutoff,
+        reciprocal_cutoff=reciprocal_cutoff,
+        volume=volume,
+        is_orthorhombic=is_orthorhombic,
+        lengths=lengths,
+    )
     return _EwaldParameters(
         charge=charge,
         centers=wrapped_centers,
+        wrapped_fractional=wrapped_fractional,
         direct_matrix=direct,
         reciprocal_matrix=reciprocal,
         direct_lengths=lengths,
         eta=eta_value,
         real_cutoff=real_cutoff,
-        real_ranges=real_ranges,
         reciprocal_cutoff=reciprocal_cutoff,
-        max_indices=np.ceil(reciprocal_cutoff * lengths / (2.0 * pi)).astype(int),
         volume=volume,
+        lattice=lattice,
     )
 
 
-def _ewald_translation(
+def _minimum_image_pair_displacements(
     parameters: _EwaldParameters,
-    image: tuple[int, ...],
-) -> np.ndarray:
-    return np.asarray(image, dtype=np.float64) @ parameters.direct_matrix
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return upper-triangle pair indices and minimum-image Cartesian vectors."""
 
-
-def _ewald_reciprocal_vectors(
-    parameters: _EwaldParameters,
-):
-    ranges = tuple(
-        range(-int(value), int(value) + 1) for value in parameters.max_indices
+    n_ions = int(parameters.centers.shape[0])
+    i_upper, j_upper = np.triu_indices(n_ions, k=1)
+    if i_upper.size == 0:
+        return i_upper, j_upper, np.empty((0, 3), dtype=np.float64)
+    delta_frac = (
+        parameters.wrapped_fractional[i_upper] - parameters.wrapped_fractional[j_upper]
     )
-    for indices in product(*ranges):
-        if indices == (0, 0, 0):
-            continue
-        vector = np.asarray(indices, dtype=np.float64) @ parameters.reciprocal_matrix
-        g2 = float(np.dot(vector, vector))
-        if sqrt(g2) <= parameters.reciprocal_cutoff:
-            yield vector, g2
+    delta_frac -= np.rint(delta_frac)
+    return i_upper, j_upper, delta_frac @ parameters.direct_matrix
 
 
 def _ewald_real_energy(parameters: _EwaldParameters) -> float:
-    energy = 0.0
-    for ion_index, first in enumerate(parameters.centers):
-        for other_index, second in enumerate(parameters.centers):
-            for image in product(*parameters.real_ranges):
-                displacement = first - second + _ewald_translation(parameters, image)
-                distance = float(np.linalg.norm(displacement))
-                if distance <= 1e-14 or distance > parameters.real_cutoff:
-                    continue
-                energy += (
-                    parameters.charge[ion_index]
-                    * parameters.charge[other_index]
-                    * erfc(parameters.eta * distance)
-                    / distance
-                )
-    return 0.5 * energy
+    charge = parameters.charge
+    eta = parameters.eta
+    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
+    energy = float(np.dot(charge, charge)) * parameters.lattice.self_image_energy_factor
+
+    i_upper, j_upper, diff_upper = _minimum_image_pair_displacements(parameters)
+    n_pairs = int(i_upper.size)
+    if n_pairs == 0:
+        return energy
+    q_upper = charge[i_upper] * charge[j_upper]
+    norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
+
+    mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
+    if np.any(mask0):
+        d0 = np.sqrt(norm2_upper[mask0])
+        energy += float(np.sum(q_upper[mask0] * erfc(eta * d0) / d0))
+
+    shifts = parameters.lattice.half_real_translations
+    shift_norm2 = parameters.lattice.half_real_norm2
+    n_shifts = int(shifts.shape[0])
+    if n_shifts == 0:
+        return energy
+    chunk_pairs = max(1, _REAL_PAIR_CHUNK_BUDGET // n_shifts)
+    for start in range(0, n_pairs, chunk_pairs):
+        end = start + chunk_pairs
+        du = diff_upper[start:end]
+        n2 = norm2_upper[start:end]
+        qu = q_upper[start:end]
+        dot = du @ shifts.T
+        base_plus_shift2 = n2[:, None] + shift_norm2[None, :]
+        for sign in (1.0, -1.0):
+            dist2 = base_plus_shift2 + (2.0 * sign) * dot
+            mask = (dist2 > 1.0e-28) & (dist2 <= cutoff2)
+            if not np.any(mask):
+                continue
+            p_idx, s_idx = np.nonzero(mask)
+            distances = np.sqrt(dist2[p_idx, s_idx])
+            energy += float(np.sum(qu[p_idx] * erfc(eta * distances) / distances))
+    return energy
 
 
 def _ewald_reciprocal_energy(parameters: _EwaldParameters) -> float:
+    g_vectors = parameters.lattice.g_vectors
+    g_damping = parameters.lattice.g_damping
+    n_g = int(g_vectors.shape[0])
+    if n_g == 0:
+        return 0.0
+    centers = parameters.centers
+    charge = parameters.charge
+    chunk_g = max(1, _RECIPROCAL_PHASE_CHUNK_BUDGET // max(1, int(centers.shape[0])))
     energy = 0.0
-    for vector, g2 in _ewald_reciprocal_vectors(parameters):
-        structure = np.sum(parameters.charge * np.exp(-1j * (parameters.centers @ vector)))
-        energy += (
-            np.exp(-g2 / (4.0 * parameters.eta * parameters.eta))
-            * float(abs(structure) ** 2)
-            / g2
-        )
-    return energy * 2.0 * pi / parameters.volume
+    for start in range(0, n_g, chunk_g):
+        end = start + chunk_g
+        gv = g_vectors[start:end]
+        gd = g_damping[start:end]
+        phases = centers @ gv.T
+        s_real = charge @ np.cos(phases)
+        s_imag = -(charge @ np.sin(phases))
+        s_abs2 = s_real * s_real + s_imag * s_imag
+        energy += float(np.dot(gd, s_abs2))
+    return energy * (4.0 * pi / parameters.volume)
+
+
+def _accumulate_pair_forces(
+    forces: np.ndarray,
+    i_idx: np.ndarray,
+    j_idx: np.ndarray,
+    pair_forces: np.ndarray,
+    n_ions: int,
+) -> None:
+    for axis in range(3):
+        column = pair_forces[:, axis]
+        forces[:, axis] += np.bincount(i_idx, weights=column, minlength=n_ions)
+        forces[:, axis] -= np.bincount(j_idx, weights=column, minlength=n_ions)
 
 
 def _ewald_real_forces(parameters: _EwaldParameters) -> np.ndarray:
+    charge = parameters.charge
+    n_ions = int(parameters.centers.shape[0])
     forces = np.zeros_like(parameters.centers)
-    for ion_index, first in enumerate(parameters.centers):
-        for other_index, second in enumerate(parameters.centers):
-            for image in product(*parameters.real_ranges):
-                displacement = first - second + _ewald_translation(parameters, image)
-                distance = float(np.linalg.norm(displacement))
-                if distance <= 1e-14 or distance > parameters.real_cutoff:
-                    continue
-                coefficient = (
-                    erfc(parameters.eta * distance) / distance**3
-                    + 2.0
-                    * parameters.eta
-                    / sqrt(pi)
-                    * np.exp(-((parameters.eta * distance) ** 2))
-                    / distance**2
-                )
-                forces[ion_index] += (
-                    parameters.charge[ion_index]
-                    * parameters.charge[other_index]
-                    * coefficient
-                    * displacement
-                )
+    i_upper, j_upper, diff_upper = _minimum_image_pair_displacements(parameters)
+    n_pairs = int(i_upper.size)
+    if n_pairs == 0:
+        return forces
+
+    eta = parameters.eta
+    eta_coeff = 2.0 * eta / sqrt(pi)
+    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
+    q_upper = charge[i_upper] * charge[j_upper]
+    norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
+
+    mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
+    if np.any(mask0):
+        d0 = np.sqrt(norm2_upper[mask0])
+        eta_d = eta * d0
+        inv_d2 = 1.0 / (d0 * d0)
+        coeff = q_upper[mask0] * (
+            erfc(eta_d) * inv_d2 / d0 + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
+        )
+        _accumulate_pair_forces(
+            forces,
+            i_upper[mask0],
+            j_upper[mask0],
+            coeff[:, None] * diff_upper[mask0],
+            n_ions,
+        )
+
+    shifts = parameters.lattice.half_real_translations
+    shift_norm2 = parameters.lattice.half_real_norm2
+    n_shifts = int(shifts.shape[0])
+    if n_shifts == 0:
+        return forces
+    chunk_pairs = max(1, _REAL_PAIR_CHUNK_BUDGET // n_shifts)
+    for start in range(0, n_pairs, chunk_pairs):
+        end = start + chunk_pairs
+        iu = i_upper[start:end]
+        ju = j_upper[start:end]
+        du = diff_upper[start:end]
+        n2 = norm2_upper[start:end]
+        qu = q_upper[start:end]
+        dot = du @ shifts.T
+        base_plus_shift2 = n2[:, None] + shift_norm2[None, :]
+        for sign in (1.0, -1.0):
+            dist2 = base_plus_shift2 + (2.0 * sign) * dot
+            mask = (dist2 > 1.0e-28) & (dist2 <= cutoff2)
+            if not np.any(mask):
+                continue
+            p_idx, s_idx = np.nonzero(mask)
+            distances = np.sqrt(dist2[p_idx, s_idx])
+            disp = du[p_idx] + sign * shifts[s_idx]
+            eta_d = eta * distances
+            inv_d2 = 1.0 / (distances * distances)
+            coeff = qu[p_idx] * (
+                erfc(eta_d) * inv_d2 / distances
+                + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
+            )
+            _accumulate_pair_forces(
+                forces,
+                iu[p_idx],
+                ju[p_idx],
+                coeff[:, None] * disp,
+                n_ions,
+            )
     return forces
 
 
@@ -181,19 +453,28 @@ def _add_ewald_reciprocal_forces(
     parameters: _EwaldParameters,
     forces: np.ndarray,
 ) -> np.ndarray:
-    for vector, g2 in _ewald_reciprocal_vectors(parameters):
-        damping = np.exp(-g2 / (4.0 * parameters.eta * parameters.eta)) / g2
-        structure = np.sum(parameters.charge * np.exp(-1j * (parameters.centers @ vector)))
-        phase_imaginary = np.imag(np.exp(1j * (parameters.centers @ vector)) * structure)
-        forces += (
-            4.0
-            * pi
-            / parameters.volume
-            * damping
-            * parameters.charge[:, None]
-            * phase_imaginary[:, None]
-            * vector[None, :]
-        )
+    g_vectors = parameters.lattice.g_vectors
+    g_damping = parameters.lattice.g_damping
+    n_g = int(g_vectors.shape[0])
+    if n_g == 0:
+        return forces
+    centers = parameters.centers
+    charge = parameters.charge
+    chunk_g = max(1, _RECIPROCAL_PHASE_CHUNK_BUDGET // max(1, int(centers.shape[0])))
+    accum = np.zeros_like(centers)
+    for start in range(0, n_g, chunk_g):
+        end = start + chunk_g
+        gv = g_vectors[start:end]
+        gd = g_damping[start:end]
+        phases = centers @ gv.T
+        cos_p = np.cos(phases)
+        sin_p = np.sin(phases)
+        s_real = charge @ cos_p
+        s_imag = -(charge @ sin_p)
+        w_imag = gd * s_imag
+        w_real = gd * s_real
+        accum += cos_p @ (w_imag[:, None] * gv) + sin_p @ (w_real[:, None] * gv)
+    forces += (8.0 * pi / parameters.volume) * charge[:, None] * accum
     return forces
 
 
@@ -203,58 +484,89 @@ def _ewald_analytic_forces(parameters: _EwaldParameters) -> np.ndarray:
 
 
 def _ewald_analytic_stress(parameters: _EwaldParameters) -> np.ndarray:
-    stress = np.zeros((3, 3), dtype=np.float64)
-    for ion_index, first in enumerate(parameters.centers):
-        for other_index, second in enumerate(parameters.centers):
-            for image in product(*parameters.real_ranges):
-                displacement = first - second + _ewald_translation(parameters, image)
-                distance = float(np.linalg.norm(displacement))
-                if distance <= 1e-14 or distance > parameters.real_cutoff:
-                    continue
-                coefficient = (
-                    erfc(parameters.eta * distance) / distance**3
-                    + 2.0
-                    * parameters.eta
-                    / sqrt(pi)
-                    * np.exp(-((parameters.eta * distance) ** 2))
-                    / distance**2
-                )
-                stress += (
-                    0.5
-                    * parameters.charge[ion_index]
-                    * parameters.charge[other_index]
-                    * coefficient
-                    * np.outer(displacement, displacement)
-                    / parameters.volume
-                )
+    centers = parameters.centers
+    charge = parameters.charge
+    n_ions = int(centers.shape[0])
+    volume = parameters.volume
+    eta = parameters.eta
+    eta_coeff = 2.0 * eta / sqrt(pi)
+    cutoff2 = parameters.real_cutoff * parameters.real_cutoff
+    stress = float(np.dot(charge, charge)) * parameters.lattice.self_image_stress_matrix
+
+    i_upper, j_upper, diff_upper = _minimum_image_pair_displacements(parameters)
+    n_pairs = int(i_upper.size)
+    if n_pairs > 0:
+        q_upper = charge[i_upper] * charge[j_upper]
+        norm2_upper = np.sum(diff_upper * diff_upper, axis=1)
+
+        mask0 = (norm2_upper > 1.0e-28) & (norm2_upper <= cutoff2)
+        if np.any(mask0):
+            d0 = np.sqrt(norm2_upper[mask0])
+            disp0 = diff_upper[mask0]
+            eta_d = eta * d0
+            inv_d2 = 1.0 / (d0 * d0)
+            coeff = q_upper[mask0] * (
+                erfc(eta_d) * inv_d2 / d0
+                + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
+            )
+            stress += ((coeff[:, None] * disp0).T @ disp0) / volume
+
+        shifts = parameters.lattice.half_real_translations
+        shift_norm2 = parameters.lattice.half_real_norm2
+        n_shifts = int(shifts.shape[0])
+        if n_shifts > 0:
+            chunk_pairs = max(1, _REAL_PAIR_CHUNK_BUDGET // n_shifts)
+            for start in range(0, n_pairs, chunk_pairs):
+                end = start + chunk_pairs
+                du = diff_upper[start:end]
+                n2 = norm2_upper[start:end]
+                qu = q_upper[start:end]
+                dot = du @ shifts.T
+                base_plus_shift2 = n2[:, None] + shift_norm2[None, :]
+                for sign in (1.0, -1.0):
+                    dist2 = base_plus_shift2 + (2.0 * sign) * dot
+                    mask = (dist2 > 1.0e-28) & (dist2 <= cutoff2)
+                    if not np.any(mask):
+                        continue
+                    p_idx, s_idx = np.nonzero(mask)
+                    distances = np.sqrt(dist2[p_idx, s_idx])
+                    disp = du[p_idx] + sign * shifts[s_idx]
+                    eta_d = eta * distances
+                    inv_d2 = 1.0 / (distances * distances)
+                    coeff = qu[p_idx] * (
+                        erfc(eta_d) * inv_d2 / distances
+                        + eta_coeff * np.exp(-(eta_d * eta_d)) * inv_d2
+                    )
+                    stress += ((coeff[:, None] * disp).T @ disp) / volume
+
+    g_vectors = parameters.lattice.g_vectors
+    g_damping = parameters.lattice.g_damping
+    g_stress_factor = parameters.lattice.g_stress_factor
+    n_g = int(g_vectors.shape[0])
     reciprocal_diagonal = 0.0
-    for vector, g2 in _ewald_reciprocal_vectors(parameters):
-        structure = np.sum(
-            parameters.charge * np.exp(-1j * (parameters.centers @ vector))
-        )
-        energy = (
-            2.0
-            * pi
-            / parameters.volume
-            * np.exp(-g2 / (4.0 * parameters.eta * parameters.eta))
-            * float(abs(structure) ** 2)
-            / g2
-        )
-        reciprocal_diagonal += energy / parameters.volume
-        stress -= (
-            2.0
-            * energy
-            / parameters.volume
-            * (1.0 / (4.0 * parameters.eta * parameters.eta) + 1.0 / g2)
-            * np.outer(vector, vector)
-        )
+    if n_g > 0:
+        chunk_g = max(1, _RECIPROCAL_PHASE_CHUNK_BUDGET // max(1, n_ions))
+        for start in range(0, n_g, chunk_g):
+            end = start + chunk_g
+            gv = g_vectors[start:end]
+            gd = g_damping[start:end]
+            gsf = g_stress_factor[start:end]
+            phases = centers @ gv.T
+            s_real = charge @ np.cos(phases)
+            s_imag = -(charge @ np.sin(phases))
+            s_abs2 = s_real * s_real + s_imag * s_imag
+            energy_g = (4.0 * pi / volume) * gd * s_abs2
+            reciprocal_diagonal += float(np.sum(energy_g)) / volume
+            stress_weights = (2.0 / volume) * energy_g * gsf
+            stress -= (stress_weights[:, None] * gv).T @ gv
+
     stress += reciprocal_diagonal * np.eye(3)
     background = -(
         pi
-        * float(np.sum(parameters.charge)) ** 2
-        / (2.0 * parameters.eta**2 * parameters.volume)
+        * float(np.sum(charge)) ** 2
+        / (2.0 * eta * eta * volume)
     )
-    stress += background / parameters.volume * np.eye(3)
+    stress += background / volume * np.eye(3)
     return 0.5 * (stress + stress.T)
 
 

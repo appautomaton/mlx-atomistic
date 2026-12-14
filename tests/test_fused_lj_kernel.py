@@ -2247,3 +2247,166 @@ def test_fused_nvt_matches_op_chain_end_to_end():
         rtol=0.0,
         atol=1e-3,
     )
+
+
+def test_metal_helper_kernel_input_validation():
+    from mlx_atomistic.metal_kernels import (
+        metal_add_forces_and_velocity_kick,
+        metal_langevin_baoab_drift_counter_rng,
+    )
+
+    empty_xyz = mx.zeros((0, 3), dtype=mx.float32)
+    empty_1d = mx.zeros((0,), dtype=mx.float32)
+    box = mx.array([5.0, 5.0, 5.0], dtype=mx.float32)
+    params = mx.array([0.001, 0.99, 1.0], dtype=mx.float32)
+    counts = mx.array([0], dtype=mx.int32)
+
+    out_pos, out_vel = metal_langevin_baoab_drift_counter_rng(
+        empty_xyz,
+        empty_xyz,
+        empty_xyz,
+        empty_1d,
+        empty_1d,
+        box,
+        params,
+        counts,
+        1,
+        2,
+        0,
+    )
+    assert out_pos.shape == (0, 3)
+    assert out_vel.shape == (0, 3)
+
+    with pytest.raises(ValueError, match="unsigned 32-bit"):
+        metal_langevin_baoab_drift_counter_rng(
+            empty_xyz,
+            empty_xyz,
+            empty_xyz,
+            empty_1d,
+            empty_1d,
+            box,
+            params,
+            counts,
+            -1,
+            2,
+            0,
+        )
+
+    tot_f, upd_v = metal_add_forces_and_velocity_kick(
+        empty_xyz,
+        empty_xyz,
+        empty_xyz,
+        empty_1d,
+    )
+    assert tot_f.shape == (0, 3)
+    assert upd_v.shape == (0, 3)
+
+    with pytest.raises(ValueError, match="half_dt_acc_scale"):
+        metal_add_forces_and_velocity_kick(
+            mx.zeros((2, 3), dtype=mx.float32),
+            mx.zeros((2, 3), dtype=mx.float32),
+            mx.zeros((2, 3), dtype=mx.float32),
+            mx.zeros((3,), dtype=mx.float32),
+        )
+
+
+@pytest.mark.gpu
+def test_metal_langevin_baoab_drift_counter_rng_statistics_and_determinism():
+    from mlx_atomistic.metal_kernels import metal_langevin_baoab_drift_counter_rng
+
+    n_atoms = 4096
+    positions = mx.zeros((n_atoms, 3), dtype=mx.float32)
+    velocities = mx.zeros((n_atoms, 3), dtype=mx.float32)
+    forces = mx.zeros((n_atoms, 3), dtype=mx.float32)
+    acc_scale = mx.ones((n_atoms,), dtype=mx.float32)
+    thermal_scale = mx.ones((n_atoms,), dtype=mx.float32)
+    box = mx.array([20.0, 20.0, 20.0], dtype=mx.float32)
+    params = mx.array([0.001, 0.99, 0.0], dtype=mx.float32)
+    counts = mx.array([n_atoms], dtype=mx.int32)
+
+    pos_a, vel_a = metal_langevin_baoab_drift_counter_rng(
+        positions,
+        velocities,
+        forces,
+        acc_scale,
+        thermal_scale,
+        box,
+        params,
+        counts,
+        12345,
+        67890,
+        7,
+    )
+    pos_b, vel_b = metal_langevin_baoab_drift_counter_rng(
+        positions,
+        velocities,
+        forces,
+        acc_scale,
+        thermal_scale,
+        box,
+        params,
+        counts,
+        12345,
+        67890,
+        7,
+    )
+    _, vel_next_step = metal_langevin_baoab_drift_counter_rng(
+        positions,
+        velocities,
+        forces,
+        acc_scale,
+        thermal_scale,
+        box,
+        params,
+        counts,
+        12345,
+        67890,
+        8,
+    )
+    mx.eval(pos_a, vel_a, pos_b, vel_b, vel_next_step)
+
+    vel_a_np = np.asarray(vel_a)
+    np.testing.assert_array_equal(np.asarray(pos_a), np.asarray(pos_b))
+    np.testing.assert_array_equal(vel_a_np, np.asarray(vel_b))
+    assert not np.allclose(vel_a_np, np.asarray(vel_next_step))
+    assert np.isfinite(vel_a_np).all()
+    assert abs(float(np.mean(vel_a_np))) < 0.05
+    assert abs(float(np.std(vel_a_np)) - 1.0) < 0.05
+
+
+@pytest.mark.gpu
+def test_metal_add_forces_and_velocity_kick_matches_reference():
+    from mlx_atomistic.metal_kernels import metal_add_forces_and_velocity_kick
+
+    rng = np.random.default_rng(42)
+    n_atoms = 128
+    indep = mx.array(rng.normal(size=(n_atoms, 3)).astype(np.float32))
+    dep = mx.array(rng.normal(size=(n_atoms, 3)).astype(np.float32))
+    velocities = mx.array(rng.normal(size=(n_atoms, 3)).astype(np.float32))
+    scale = mx.array(rng.uniform(0.01, 0.2, size=(n_atoms,)).astype(np.float32))
+
+    total_1d, vel_1d = metal_add_forces_and_velocity_kick(indep, dep, velocities, scale)
+    total_2d, vel_2d = metal_add_forces_and_velocity_kick(
+        indep,
+        dep,
+        velocities,
+        scale[:, None],
+    )
+    expected_total = indep + dep
+    expected_vel = velocities + scale[:, None] * expected_total
+    mx.eval(total_1d, vel_1d, total_2d, vel_2d, expected_total, expected_vel)
+
+    np.testing.assert_allclose(
+        np.asarray(total_1d),
+        np.asarray(expected_total),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(vel_1d),
+        np.asarray(expected_vel),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_array_equal(np.asarray(total_1d), np.asarray(total_2d))
+    np.testing.assert_array_equal(np.asarray(vel_1d), np.asarray(vel_2d))

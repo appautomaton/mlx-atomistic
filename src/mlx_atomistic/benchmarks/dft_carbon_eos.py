@@ -9,14 +9,12 @@ from typing import Any
 from mlx_atomistic.benchmarks.dft_eos import (
     CONVERGENCE_THRESHOLDS,
     HARTREE_TO_EV,
+    MaterialEOSSpec,
     birch_murnaghan_energy,
     compare_eos_convergence,
     compare_fit_to_reference,
-    cubic_validation_lattice_constants,
     delta_factor_mev_per_atom,
     fit_birch_murnaghan,
-    fit_cubic_eos,
-    load_eos_reference_bundle,
     reference_fit,
 )
 
@@ -24,24 +22,28 @@ REFERENCE_SCHEMA = "mlx-atomistic.carbon-eos-references.v1"
 REFERENCE_SHA256 = "8414886566bf47ed231d285293a586e0a7a6ee9f45cff44ce5944e1f502f76c6"
 EOS_REPORT_SCHEMA = "mlx-atomistic.carbon-eos-report.v1"
 
+MATERIAL_EOS_SPEC = MaterialEOSSpec(
+    reference_filename="carbon_eos_references.json",
+    reference_schema=REFERENCE_SCHEMA,
+    reference_sha256=REFERENCE_SHA256,
+    report_schema=EOS_REPORT_SCHEMA,
+    material={
+        "cell": "diamond-carbon",
+        "functional": "PBE",
+        "spin": "unpolarized",
+    },
+    default_atom_count=8,
+)
+
 
 def _reference_path() -> Path:
-    return Path(__file__).with_name("data") / "carbon_eos_references.json"
+    return MATERIAL_EOS_SPEC.reference_path()
 
 
 def load_carbon_eos_references() -> dict[str, Any]:
     """Load the pinned, source-attributed diamond-carbon reference bundle."""
 
-    return load_eos_reference_bundle(
-        _reference_path(),
-        expected_sha256=REFERENCE_SHA256,
-        expected_schema=REFERENCE_SCHEMA,
-        expected_material={
-            "cell": "diamond-carbon",
-            "functional": "PBE",
-            "spin": "unpolarized",
-        },
-    )
+    return MATERIAL_EOS_SPEC.load_references()
 
 
 def validation_lattice_constants(
@@ -49,8 +51,7 @@ def validation_lattice_constants(
 ) -> list[float]:
     """Return the seven conventional-cell lattice constants for validation."""
 
-    payload = load_carbon_eos_references() if references is None else references
-    return cubic_validation_lattice_constants(payload)
+    return MATERIAL_EOS_SPEC.validation_lattice_constants(references)
 
 
 def fit_cubic_carbon_eos(
@@ -61,7 +62,7 @@ def fit_cubic_carbon_eos(
 ) -> dict[str, Any]:
     """Fit a conventional cubic-cell diamond-carbon EOS."""
 
-    return fit_cubic_eos(
+    return MATERIAL_EOS_SPEC.fit_cubic(
         lattice_constants_angstrom,
         total_energies_hartree,
         atom_count=atom_count,

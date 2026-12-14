@@ -1252,3 +1252,197 @@ def test_bounded_metal_md_cache_scales_to_working_set(
             assert state["cache"] < working_set
 
     assert state["cache"] == 8_000_000_000
+
+
+def test_neighbor_list_manager_auto_displacement_check_backend_resolves_by_device(monkeypatch):
+    from mlx_atomistic import neighbors as neighbors_mod
+
+    cell = Cell.cubic(6.0)
+    positions = as_mx_array(
+        [[1.0, 1.0, 1.0], [2.2, 1.0, 1.0], [1.0, 2.2, 1.0]],
+    )
+    manager = NeighborListManager(cell, cutoff=1.5, skin=0.4)
+    assert manager.displacement_check_backend == "auto"
+
+    monkeypatch.setattr(neighbors_mod, "_uses_metal_device", lambda: False)
+    assert manager.resolved_displacement_check_backend == "numpy"
+    initial = manager.update(positions)
+    assert manager._begin_speculative_update(positions) is None
+
+    monkeypatch.setattr(neighbors_mod, "_uses_metal_device", lambda: True)
+    assert manager.resolved_displacement_check_backend == "mlx_scalar"
+    probe = manager._begin_speculative_update(positions)
+    assert probe is not None
+    assert manager._finish_speculative_update(probe) is initial
+
+
+def test_neighbor_list_manager_for_system_selects_dual_shell_by_atom_count():
+    from mlx_atomistic.core import Atoms
+
+    cell = Cell.cubic(30.0)
+    small_atoms = Atoms.from_sequences(
+        ["Ar"] * 16,
+        np.zeros((16, 3), dtype=np.float32).tolist(),
+    )
+    small_manager = NeighborListManager.for_system(small_atoms, cell=cell, cutoff=9.0)
+    assert small_manager.cutoff == 9.0
+    assert small_manager.skin == 1.5
+    assert small_manager.inner_skin is None
+    assert small_manager.check_interval == 1
+    assert small_manager.displacement_check_backend == "auto"
+
+    large_atoms = Atoms.from_sequences(
+        ["Ar"] * 1200,
+        np.zeros((1200, 3), dtype=np.float32).tolist(),
+    )
+    large_manager = NeighborListManager.for_system(large_atoms, cell=cell, cutoff=9.0)
+    assert large_manager.skin == 1.5
+    assert large_manager.inner_skin == 0.6
+    assert large_manager.displacement_check_backend == "auto"
+
+    disabled_manager = NeighborListManager.for_system(
+        large_atoms,
+        cell=cell,
+        cutoff=9.0,
+        inner_skin=None,
+    )
+    assert disabled_manager.inner_skin is None
+
+    with pytest.raises(ValueError, match="requires a periodic cell"):
+        NeighborListManager.for_system(small_atoms, cutoff=9.0)
+
+
+def test_interaction32_inner_skin_enabled_for_check_interval_gt_one():
+    cell = Cell.cubic(40.0)
+    explicit = NeighborListManager(
+        cell,
+        cutoff=9.0,
+        skin=1.5,
+        inner_skin=0.6,
+        check_interval=4,
+        backend="mlx_interaction32",
+    )
+    assert explicit._interaction32_inner_skin(2000) == pytest.approx(0.6)
+
+    large_default = NeighborListManager(
+        cell,
+        cutoff=9.0,
+        skin=5.5,
+        check_interval=4,
+        backend="mlx_interaction32",
+    )
+    assert large_default._interaction32_inner_skin(85_000) == pytest.approx(3.0)
+
+
+def test_speculative_update_check_interval_gt_one_skips_sync_and_tightens_near_skin(
+    monkeypatch,
+):
+    positions = as_mx_array(
+        [
+            [1.0, 1.0, 1.0],
+            [2.2, 1.0, 1.0],
+            [1.0, 2.2, 1.0],
+        ]
+    )
+    # skin=0.8 -> rebuild_threshold=0.4, tighten threshold=0.2.
+    manager = NeighborListManager(
+        Cell.cubic(6.0),
+        cutoff=1.5,
+        skin=0.8,
+        check_interval=3,
+        displacement_check_backend="mlx_scalar",
+    )
+    initial = manager.update(positions)
+    assert manager.effective_check_interval == 3
+    assert manager.can_reuse_current_neighbors() is True
+
+    eval_calls = 0
+    async_eval_calls = 0
+    orig_eval = mx.eval
+    orig_async_eval = mx.async_eval
+
+    def spy_eval(*args, **kwargs):
+        nonlocal eval_calls
+        eval_calls += 1
+        return orig_eval(*args, **kwargs)
+
+    def spy_async_eval(*args, **kwargs):
+        nonlocal async_eval_calls
+        async_eval_calls += 1
+        return orig_async_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "eval", spy_eval)
+    monkeypatch.setattr(mx, "async_eval", spy_async_eval)
+
+    # Steps 1 and 2 skip both mx.async_eval and mx.eval completely.
+    small = positions + mx.array([[0.05, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    for expected_updates in (1, 2):
+        probe = manager._begin_speculative_update(small)
+        assert probe is not None
+        assert probe.check_required is False
+        assert manager._finish_speculative_update(probe) is initial
+        assert manager.updates_since_check == expected_updates
+    assert eval_calls == 0
+    assert async_eval_calls == 0
+
+    # Step 3 runs a displacement check. Move past 0.5 * rebuild_threshold (0.2)
+    # but below rebuild_threshold (0.4), triggering margin-adaptive tightening.
+    approaching = positions + mx.array([[0.25, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    probe3 = manager._begin_speculative_update(approaching)
+    assert probe3 is not None
+    assert probe3.check_required is True
+    assert async_eval_calls == 1
+    assert manager._finish_speculative_update(probe3) is initial
+    assert eval_calls == 1
+    assert manager.effective_check_interval == 1
+    assert manager.can_reuse_current_neighbors() is False
+
+    # Step 4 immediately checks again because effective_check_interval tightened to 1.
+    beyond = positions + mx.array([[0.45, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    probe4 = manager._begin_speculative_update(beyond)
+    assert probe4 is not None
+    assert probe4.check_required is True
+    rebuilt = manager._finish_speculative_update(probe4)
+    assert rebuilt is not initial
+    assert manager.rebuild_count == 2
+    assert manager.last_max_displacement == 0.0
+    # After rebuild, cadence relaxes back to configured check_interval.
+    assert manager.effective_check_interval == 3
+    assert manager.can_reuse_current_neighbors() is True
+
+
+def test_margin_adaptive_cadence_tightens_against_inner_threshold_and_relaxes_on_promotion():
+    cell = Cell.cubic(10.0)
+    positions = as_mx_array([[1.0, 1.0, 1.0], [2.2, 1.0, 1.0], [1.0, 2.2, 1.0]])
+    manager = NeighborListManager(
+        cell,
+        cutoff=1.5,
+        skin=1.6,
+        inner_skin=0.6,
+        check_interval=4,
+        displacement_check_backend="mlx_scalar",
+    )
+    outer = manager.update(positions)
+    inner = build_neighbor_list(positions, cell, cutoff=1.5, skin=0.6)
+    manager._interaction32.outer_neighbor_list = outer
+    manager._interaction32.inner_neighbor_list = inner
+    manager._interaction32.inner_threshold = 0.3
+    manager.neighbor_list = inner
+
+    assert manager.active_rebuild_threshold == pytest.approx(0.3)
+    assert manager.effective_check_interval == 4
+
+    # Move past 0.5 * inner_threshold (0.15) -> tightens to 1.
+    manager.last_max_displacement = 0.2
+    assert manager.effective_check_interval == 1
+
+    # Promote to outer schedule at displacement 0.32 (< 0.5 * outer rebuild_threshold 0.4)
+    # -> cadence relaxes back to check_interval=4 until displacement > 0.4.
+    promoted_pos = positions + mx.array([[0.32, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    probe = manager._begin_speculative_update(promoted_pos)
+    assert probe is not None
+    assert probe.check_required is True
+    selected = manager._finish_speculative_update(probe)
+    assert selected is outer
+    assert manager.active_rebuild_threshold == pytest.approx(0.8)
+    assert manager.effective_check_interval == 4

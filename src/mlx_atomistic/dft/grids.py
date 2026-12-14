@@ -5,12 +5,87 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from math import pi
+from math import floor, pi, sqrt
 
 import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.core import Cell, as_mx_array
+
+
+def _next_smooth_fft_size(minimum: int) -> int:
+    """Return the smallest integer >= max(2, minimum) with factors in {2, 3, 5}."""
+
+    candidate = max(2, int(minimum))
+    while True:
+        reduced = candidate
+        for factor in (2, 3, 5):
+            while reduced % factor == 0:
+                reduced //= factor
+        if reduced == 1:
+            return candidate
+        candidate += 1
+
+
+def recommend_fft_grid(
+    cell: Cell | Sequence[float] | Sequence[Sequence[float]],
+    cutoff_hartree: float,
+    *,
+    density_factor: float = 2.0,
+) -> tuple[int, int, int]:
+    """Recommend an FFT-friendly 5-smooth 3D grid shape for a plane-wave cutoff.
+
+    The minimum grid count along each cell vector ``a_i`` follows the standard
+    dual-grid plane-wave rule ``2 * floor(sqrt(2 * E_cut) * |a_i| / (2 * pi) *
+    density_factor) + 1`` and rounds up to the next ``2^a * 3^b * 5^c`` integer
+    so the resulting grid avoids density aliasing and passes `PlaneWaveBasis`
+    validation.
+
+    Args:
+        cell: Periodic `Cell`, three orthorhombic lengths, or a 3 by 3
+            row-vector cell matrix in bohr.
+        cutoff_hartree: Plane-wave kinetic energy cutoff in Hartree.
+        density_factor: Reciprocal-radius multiplier relative to the
+            wavefunction cutoff radius. Defaults to ``2.0`` for aliasing-free
+            charge densities.
+
+    Returns:
+        Three 5-smooth positive integers ``(nx, ny, nz)`` suitable for
+        `RealSpaceGrid` and `PlaneWaveBasis`.
+
+    Raises:
+        ValueError: If ``cutoff_hartree`` is not finite and positive,
+            ``density_factor`` is below ``1.0``, or cell lengths are invalid.
+    """
+
+    if (
+        isinstance(cutoff_hartree, (bool, np.bool_))
+        or not isinstance(cutoff_hartree, (int, float, np.integer, np.floating))
+        or not np.isfinite(float(cutoff_hartree))
+        or float(cutoff_hartree) <= 0.0
+    ):
+        msg = "cutoff_hartree must be finite and positive"
+        raise ValueError(msg)
+    if (
+        isinstance(density_factor, (bool, np.bool_))
+        or not isinstance(density_factor, (int, float, np.integer, np.floating))
+        or not np.isfinite(float(density_factor))
+        or float(density_factor) < 1.0
+    ):
+        msg = "density_factor must be finite and at least 1.0"
+        raise ValueError(msg)
+    parsed_cell = cell if isinstance(cell, Cell) else Cell(cell)
+    lengths = np.asarray(parsed_cell.lengths, dtype=np.float64)
+    if np.any(lengths <= 0.0) or not np.isfinite(lengths).all():
+        msg = "cell lengths must be finite and positive"
+        raise ValueError(msg)
+    g_max = sqrt(2.0 * float(cutoff_hartree))
+    scale = g_max * float(density_factor) / (2.0 * pi)
+    counts = tuple(
+        _next_smooth_fft_size(2 * int(floor(scale * float(length))) + 1)
+        for length in lengths
+    )
+    return (counts[0], counts[1], counts[2])
 
 
 def _shape_tuple(shape: Sequence[int]) -> tuple[int, int, int]:
@@ -214,7 +289,13 @@ class ReciprocalGrid:
                 axis=-1,
             )
         else:
-            vectors = integer_g.astype(mx.float32) @ mx.array(basis_matrix)
+            ig = integer_g.astype(mx.float32)
+            bm = mx.array(basis_matrix)
+            vectors = (
+                ig[..., 0:1] * bm[0, :]
+                + ig[..., 1:2] * bm[1, :]
+                + ig[..., 2:3] * bm[2, :]
+            )
         g2 = mx.sum(vectors * vectors, axis=-1)
         return cls(
             real_grid=grid,

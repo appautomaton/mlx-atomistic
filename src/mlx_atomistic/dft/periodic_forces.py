@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from time import perf_counter
 
@@ -23,6 +24,7 @@ from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
 )
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_forces
 from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+from mlx_atomistic.dft.xc import _float64_grid_integral
 
 _FORCE_KPOINT_MATERIALIZATION_BATCH_SIZE = 8
 
@@ -108,7 +110,18 @@ def _validated_periodic_force_state(
     ):
         msg = "SCF electron count does not match the periodic force system"
         raise ValueError(msg)
-    owned = result.owned_kpoints
+    if result.spin_channels:
+        owned = tuple(
+            point
+            for channel in result.spin_channels
+            for point in channel.kpoints
+            if not point.eigen.is_time_reversal_view
+        )
+        if any(point.occupations is None for point in owned):
+            msg = "spin-polarized periodic forces require resolved channel occupations"
+            raise ValueError(msg)
+    else:
+        owned = result.owned_kpoints
     if not owned:
         msg = "periodic forces require retained occupied k-point states"
         raise ValueError(msg)
@@ -124,10 +137,10 @@ def _validated_periodic_force_state(
         raise ValueError(msg)
     density = mx.real(mx.array(result.density)).astype(mx.float32)
     density_finite = mx.all(mx.isfinite(density))
-    density_count = mx.sum(density) * system.grid.dv
-    mx.eval(density, density_finite, density_count)
+    mx.eval(density, density_finite)
+    density_count = _float64_grid_integral(density, system.grid.dv)
     if not bool(density_finite) or not np.isclose(
-        float(density_count),
+        density_count,
         system.electron_count,
         rtol=0.0,
         atol=1e-4,
@@ -142,6 +155,7 @@ def _periodic_nonlocal_forces(
     owned: Sequence[PeriodicKPointResult],
     *,
     projector_cache: _ProjectorCache,
+    retained_operators: Mapping[tuple[str, str], object] | None = None,
 ) -> mx.array:
     force = mx.zeros((system.ion_count, 3), dtype=mx.float32)
     for point_index, point in enumerate(owned, start=1):
@@ -149,12 +163,31 @@ def _periodic_nonlocal_forces(
         if not isinstance(compact, _CompactLaneState):
             msg = "periodic forces require compact occupied k-point states"
             raise ValueError(msg)
-        operator = _periodic_nonlocal_operator(
-            system.pseudopotentials,
-            point.basis,
-            system.positions,
-            cache=projector_cache,
+        basis_key = (
+            point.basis.basis_fingerprint,
+            point.basis.order_fingerprint,
         )
+        candidate = (
+            None
+            if retained_operators is None
+            else retained_operators.get(basis_key)
+        )
+        if candidate is not None and np.array_equal(
+            candidate.positions,
+            system.positions,
+        ):
+            operator = (
+                candidate
+                if candidate.basis is point.basis
+                else candidate._rebind_identical_basis(point.basis)
+            )
+        else:
+            operator = _periodic_nonlocal_operator(
+                system.pseudopotentials,
+                point.basis,
+                system.positions,
+                cache=projector_cache,
+            )
         occupations = point.occupations
         if occupations is None:
             occupations = (2.0,) * compact.vector_count
@@ -241,7 +274,13 @@ def periodic_scf_forces(
     pseudopotential_format = _periodic_pseudopotential_format(
         system.pseudopotentials
     ).value
-    with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
+    retained_cache = getattr(result, "_retained_projector_cache", None)
+    retained_operators = getattr(result, "_retained_nonlocal_operators", None)
+    use_retained = isinstance(retained_cache, _ProjectorCache) and not retained_cache._closed
+    cache_context = (
+        nullcontext(retained_cache) if use_retained else _ProjectorCache()
+    )
+    with _bounded_dft_allocator(), cache_context as projector_cache:
         phase_start = perf_counter()
         local = _periodic_local_forces(
             density,
@@ -256,6 +295,7 @@ def periodic_scf_forces(
             system,
             owned,
             projector_cache=projector_cache,
+            retained_operators=retained_operators if use_retained else None,
         )
         timings["nonlocal"] = (perf_counter() - phase_start) * 1000.0
 

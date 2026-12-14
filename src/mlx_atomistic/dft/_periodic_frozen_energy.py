@@ -8,6 +8,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.dft._compact import _CompactLaneState, _remap_initial_coefficients
+from mlx_atomistic.dft._periodic_davidson_subspace import _rayleigh_quotients_float64
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
 from mlx_atomistic.dft._periodic_hamiltonian import PeriodicKohnShamOperator
 from mlx_atomistic.dft._periodic_models import (
@@ -17,19 +18,23 @@ from mlx_atomistic.dft._periodic_models import (
     PeriodicSCFConfig,
     PeriodicSCFResult,
 )
+from mlx_atomistic.dft._periodic_pseudopotential_runtime import (
+    _periodic_local_potential_grid,
+    _periodic_nonlocal_operator,
+)
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
 from mlx_atomistic.dft.grids import ReciprocalGrid
 from mlx_atomistic.dft.kpoints import KPointMesh
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_energy
-from mlx_atomistic.dft.periodic_gth import (
-    PeriodicGTHNonlocalOperator,
-    _GTHProjectorCache,
-    gth_local_potential_grid,
-)
+from mlx_atomistic.dft.periodic_gth import _ProjectorCache
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
-from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
+from mlx_atomistic.dft.xc import (
+    ExchangeCorrelationFunctional,
+    _float64_grid_dot,
+    _float64_grid_integral,
+)
 
 
 @dataclass(frozen=True)
@@ -113,12 +118,12 @@ def _frozen_band_energy(
 ) -> float:
     policy = config._compact_batch_policy()
     total = 0.0
-    with _GTHProjectorCache() as cache:
+    with _ProjectorCache() as cache:
         operators = [
             PeriodicKohnShamOperator._from_shared_potential(
                 point.basis,
                 effective_potential,
-                PeriodicGTHNonlocalOperator(
+                _periodic_nonlocal_operator(
                     system.pseudopotentials,
                     point.basis,
                     system.positions,
@@ -144,9 +149,7 @@ def _frozen_band_energy(
                 zip(results[start:stop], group_states, strict=True)
             ):
                 action = outcome.action_for(offset)
-                numerator = mx.sum(mx.conjugate(state.values) * action.values, axis=1)
-                denominator = mx.sum(mx.abs(state.values) ** 2, axis=1)
-                rayleigh = np.asarray(mx.real(numerator / denominator), dtype=np.float64)
+                rayleigh = _rayleigh_quotients_float64(state, action)
                 occupations = point.occupations
                 if occupations is None:
                     occupation_values = np.full(rayleigh.shape, 2.0, dtype=np.float64)
@@ -183,9 +186,10 @@ def _evaluate_periodic_frozen_energy(
         policy=config._compact_batch_policy(),
         observer=observer,
     )
-    electron_count = float(mx.sum(density) * system.grid.dv)
+    dv = system.grid.dv
+    electron_count = _float64_grid_integral(density, dv)
     density = density * (system.electron_count / electron_count)
-    electron_count = float(mx.sum(density) * system.grid.dv)
+    electron_count = _float64_grid_integral(density, dv)
     xc = ProductionPBEExchangeCorrelation() if xc_functional is None else xc_functional
     hartree = hartree_potential(density, system.grid)
     xc_result = xc.evaluate(density, system.grid)
@@ -194,7 +198,7 @@ def _evaluate_periodic_frozen_energy(
         cutoff_hartree,
         lane_label="gamma-local-potential",
     )
-    local = gth_local_potential_grid(
+    local = _periodic_local_potential_grid(
         system.pseudopotentials,
         gamma_basis,
         system.positions,
@@ -207,9 +211,13 @@ def _evaluate_periodic_frozen_energy(
         config=config,
         observer=observer,
     )
-    hartree_energy = 0.5 * float(mx.sum(density * hartree) * system.grid.dv)
-    xc_energy = float(xc_result.total_energy)
-    density_xc = float(mx.sum(density * xc_result.potential) * system.grid.dv)
+    hartree_energy = 0.5 * _float64_grid_dot(density, hartree, dv)
+    xc_energy = (
+        float(xc_result.total_energy_float64(dv))
+        if hasattr(xc_result, "total_energy_float64")
+        else _float64_grid_integral(xc_result.energy_density, dv)
+    )
+    density_xc = _float64_grid_dot(density, xc_result.potential, dv)
     ewald = periodic_ewald_energy(system.charges, system.positions, system.grid.cell)
     internal = band_energy - hartree_energy + xc_energy - density_xc + ewald
     entropy_correction = -(

@@ -7,8 +7,23 @@ from math import pi
 from typing import Protocol
 
 import mlx.core as mx
+import numpy as np
 
 from mlx_atomistic.dft.grids import RealSpaceGrid
+
+
+def _float64_grid_integral(field: mx.array, dv: float) -> float:
+    """Integrate a real-space grid field in float64 on CPU."""
+
+    return float(np.sum(np.asarray(field, dtype=np.float64), dtype=np.float64) * float(dv))
+
+
+def _float64_grid_dot(left: mx.array, right: mx.array, dv: float) -> float:
+    """Integrate the pointwise product of two grid fields in float64 on CPU."""
+
+    left_np = np.asarray(left, dtype=np.float64).ravel()
+    right_np = np.asarray(right, dtype=np.float64).ravel()
+    return float(np.dot(left_np, right_np) * float(dv))
 
 
 @dataclass(frozen=True)
@@ -19,6 +34,21 @@ class XCResult:
     energy_density: mx.array
     potential: mx.array
     total_energy: mx.array
+    _dv: float = field(default=1.0, repr=False, compare=False)
+
+    def total_energy_float64(self, dv: float | None = None) -> float:
+        """Return the integrated exchange-correlation energy reduced in float64.
+
+        Args:
+            dv: Optional grid volume element in bohr cubed. Defaults to the
+                volume element recorded when this result was evaluated.
+
+        Returns:
+            Integrated exchange-correlation energy in Hartree.
+        """
+
+        volume_element = self._dv if dv is None else float(dv)
+        return _float64_grid_integral(self.energy_density, volume_element)
 
 
 class ExchangeCorrelationFunctional(Protocol):
@@ -72,6 +102,7 @@ class DiracExchange:
             energy_density=energy_density,
             potential=potential,
             total_energy=mx.sum(energy_density) * dv,
+            _dv=dv,
         )
 
 
@@ -133,6 +164,7 @@ class LDACorrelationPZ81:
             energy_density=energy_density,
             potential=potential,
             total_energy=mx.sum(energy_density) * dv,
+            _dv=dv,
         )
 
 
@@ -207,6 +239,7 @@ class LDACorrelationPW92:
             energy_density=energy_density,
             potential=potential,
             total_energy=mx.sum(energy_density) * dv,
+            _dv=dv,
         )
 
 
@@ -248,4 +281,5 @@ class LDAExchangeCorrelation:
             energy_density=energy_density,
             potential=potential,
             total_energy=mx.sum(energy_density) * dv,
+            _dv=dv,
         )

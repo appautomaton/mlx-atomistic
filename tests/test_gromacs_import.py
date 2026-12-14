@@ -53,12 +53,16 @@ def test_import_gromacs_top_gro_fixture_maps_supported_terms(tmp_path: Path):
     assert "nonbonded_exception" in report["supported_terms"]
     assert report["term_counts"]["rb_dihedrals"] == 2
     assert report["term_counts"]["gromacs_molecule_instances"] == 2
+    assert report["molecule_count"] == 2
+    assert prepared.metadata.selections["molecule_count"] == 2
+    assert prepared.molecule_ids.tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
     assert report["unsupported_terms"] == []
 
     save_prepared_system(prepared, tmp_path)
     reloaded = load_prepared_system(tmp_path)
     assert reloaded.metadata.source["parser"] == "native_gromacs_top_gro"
     np.testing.assert_array_equal(reloaded.rb_dihedrals, prepared.rb_dihedrals)
+    np.testing.assert_array_equal(reloaded.molecule_ids, prepared.molecule_ids)
 
     artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
     assert "rb_dihedral" in artifact.metadata["compatibility_report"]["required_terms"]
@@ -234,3 +238,32 @@ def test_expand_gromacs_topology_caches_exceptions_per_molecule_type(monkeypatch
 
     assert prepared.metadata.compatibility_report["term_counts"]["gromacs_molecule_instances"] == 2
     assert calls == 1
+
+
+def test_import_gromacs_molecule_ids_preserve_internal_bonds_under_npt_scaling():
+    from mlx_atomistic.core import Cell
+    from mlx_atomistic.nonbonded import molecularly_strained_positions
+    from mlx_atomistic.prep import import_gromacs_top_gro
+
+    fixture_root = Path("tests/fixtures/gromacs")
+    prepared = import_gromacs_top_gro(
+        top_path=fixture_root / "native-mini.top",
+        gro_path=fixture_root / "native-mini.gro",
+    )
+    assert prepared.molecule_ids.tolist() == [0, 0, 0, 0, 1, 1, 1, 1]
+
+    source_cell = Cell.orthorhombic(prepared.cell_lengths.tolist())
+    target_cell = Cell.orthorhombic((prepared.cell_lengths * 1.05).tolist())
+    strained = np.asarray(
+        molecularly_strained_positions(
+            prepared.positions,
+            source_cell=source_cell,
+            target_cell=target_cell,
+            masses=prepared.masses,
+            molecule_ids=prepared.molecule_ids,
+        )
+    )
+    for left, right in prepared.bonds.tolist():
+        before = np.linalg.norm(prepared.positions[left] - prepared.positions[right])
+        after = np.linalg.norm(strained[left] - strained[right])
+        np.testing.assert_allclose(after, before, atol=1.0e-5)

@@ -84,7 +84,12 @@ def test_nve_reports_finite_periodic_virial_and_pressure_with_pme_terms():
         velocities,
         cell=cell,
         force_terms=terms,
-        config=SimulationConfig(dt=0.001, steps=2, sample_interval=1),
+        config=SimulationConfig(
+            dt=0.001,
+            steps=2,
+            sample_interval=1,
+            pressure_diagnostics=True,
+        ),
     )
 
     assert np.asarray(result.virial_tensor).shape == (3, 3, 3)
@@ -110,6 +115,7 @@ def test_nvt_pressure_diagnostics_follow_sparse_diagnostic_axis():
             steps=3,
             sample_interval=3,
             diagnostic_interval=2,
+            pressure_diagnostics=True,
         ),
     )
 
@@ -126,7 +132,12 @@ def test_trajectory_round_trips_virial_and_pressure_diagnostics(tmp_path):
         velocities,
         cell=cell,
         force_terms=terms,
-        config=SimulationConfig(dt=0.001, steps=1, sample_interval=1),
+        config=SimulationConfig(
+            dt=0.001,
+            steps=1,
+            sample_interval=1,
+            pressure_diagnostics=True,
+        ),
     )
 
     path = tmp_path / "trajectory.npz"
@@ -147,14 +158,14 @@ def test_periodic_virial_is_invariant_to_equivalent_wrapped_positions():
         velocities,
         cell=cell,
         force_terms=potential,
-        config=SimulationConfig(steps=0),
+        config=SimulationConfig(steps=0, pressure_diagnostics=True),
     )
     equivalent = simulate_nve(
         np.asarray([[1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]], dtype=np.float32),
         velocities,
         cell=cell,
         force_terms=potential,
-        config=SimulationConfig(steps=0),
+        config=SimulationConfig(steps=0, pressure_diagnostics=True),
     )
 
     np.testing.assert_allclose(
@@ -169,12 +180,50 @@ def test_periodic_virial_is_invariant_to_equivalent_wrapped_positions():
         rtol=1e-5,
         atol=1e-5,
     )
+    assert np.asarray(first.pressure)[0] != 0.0
     np.testing.assert_allclose(
         np.asarray(first.pressure),
         np.asarray(equivalent.pressure),
         rtol=1e-5,
         atol=1e-5,
     )
+
+
+def test_simulation_config_defaults_and_production_preset():
+    default = SimulationConfig()
+    assert default.pressure_diagnostics is False
+    assert default.retain_sampled_frames is True
+
+    prod = SimulationConfig.production(steps=5000, dt=0.002)
+    assert prod.steps == 5000
+    assert prod.dt == 0.002
+    assert prod.sample_interval == 1000
+    assert prod.diagnostic_interval == 1000
+    assert prod.retain_sampled_frames is False
+    assert prod.pressure_diagnostics is False
+
+    cell = Cell.cubic(6.0)
+    positions = np.asarray([[1.0, 1.0, 1.0], [2.1, 1.0, 1.0]], dtype=np.float32)
+    velocities = np.zeros_like(positions)
+    default_run = simulate_nve(
+        positions,
+        velocities,
+        cell=cell,
+        force_terms=LennardJonesPotential(cutoff=2.5),
+        config=SimulationConfig(steps=0),
+    )
+    enabled_run = simulate_nve(
+        positions,
+        velocities,
+        cell=cell,
+        force_terms=LennardJonesPotential(cutoff=2.5),
+        config=SimulationConfig(steps=0, pressure_diagnostics=True),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(default_run.pressure),
+        np.zeros((1,), dtype=np.float32),
+    )
+    assert abs(float(np.asarray(enabled_run.pressure)[0])) > 1.0e-4
 
 
 def test_triclinic_pressure_uses_matrix_volume():

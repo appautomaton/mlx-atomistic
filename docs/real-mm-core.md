@@ -1,13 +1,12 @@
 # Real Molecular Mechanics Core
 
-This milestone adds the first system-level molecular mechanics layer. The engine
-can now represent typed systems, assign force-field parameters, run a combined
-LJ+Coulomb nonbonded path, apply pair-distance constraints, and save/load simple
-structures and trajectories.
+This page covers the system-level molecular mechanics layer: typed systems,
+force-field parameter assignment, combined nonbonded and bonded kernels,
+constraints, ensembles, I/O, and ecosystem bridges.
 
-## Systems And Parameters
+## Systems and Parameters
 
-`MMSystem` stores the molecular state:
+`MMSystem` stores molecular state:
 
 ```text
 symbols, atom_names, atom_types
@@ -26,77 +25,91 @@ topology, optional cell
 
 Bond parameters match atom-type pairs without order sensitivity. Angle and
 dihedral parameters match forward or reverse type tuples. Missing parameters
-raise errors with atom indices and type tuples so mistakes are visible.
+raise errors naming the atom indices and type tuples.
 
-## Production Nonbonded Path
+## Force Terms and Periodic Geometry
 
-`NonbondedPotential` combines Lennard-Jones and direct Coulomb terms in one pair
-loop. It supports:
+`NonbondedPotential` combines Lennard-Jones and direct or PME Coulomb terms in
+one evaluation path. It supports:
 
 - per-atom `σ`, `ε`, and charge
-- Lorentz-Berthelot mixing
-- topology exclusions
+- Lorentz-Berthelot mixing and CHARMM NBFIX overrides
+- topology exclusions and explicit nonbonded exceptions
 - independent LJ and Coulomb 1-4 scaling
-- cutoff and minimum-image behavior
-- optional LJ and Coulomb energy shifts
+- switching functions, cutoffs, and order-2, order-4, or order-5 PME
+- orthorhombic and full-rank triclinic `Cell` minimum-image geometry (with
+  exact MLX gradients through `Cell.matrix` for stress and cell optimization)
 
-NVE/NVT diagnostics record component terms as:
+Bonded and specialized force terms compose alongside `NonbondedPotential`:
+harmonic bonds and angles, periodic and Ryckaert-Bellemans torsions, harmonic
+impropers, CHARMM Urey-Bradley and bicubic spline CMAP terms, positional
+restraints, virtual sites (`VirtualSiteManager`, including TIP4P-Ew M-sites),
+implicit GBSA/OBC solvent, and symbolic `CustomForcePotential` expressions.
+
+MD diagnostics record combined nonbonded components as:
 
 ```text
 nonbonded.lj
 nonbonded.coulomb
 ```
 
-This gives a realistic target for the future custom Metal pair kernel.
+For large fixed-cell orthorhombic PME workloads on Apple Silicon, the runtime
+automatically promotes eligible systems to the 32-atom Metal interaction engine
+(`mlx_interaction32`) documented in
+[Metal interaction engine](./metal-interaction-engine.md).
 
-## Constraints
+## Constraints and Ensembles
 
-`DistanceConstraints` supports fixed pair distances. The current implementation
-uses iterative position projection and velocity projection:
+`DistanceConstraints`, `SettleWaterConstraints`, and `CompositeConstraints`
+enforce rigid bonds and rigid water geometry with iterative position and
+velocity projection and analytical SETTLE for O-H-H water triangles. Dense
+`constraint_max_error` diagnostics track residuals on every step.
 
-- position correction after position updates
-- velocity correction after force/velocity updates
-- dense `constraint_max_error` diagnostics for every step
+Available integrators and ensembles:
 
-This is intentionally limited to pair-distance constraints. It is enough for
-water-like toy systems and for measuring constraint overhead.
+- `simulate_nve(...)` for microcanonical dynamics and energy-drift verification
+- `simulate_nvt(...)` with `LangevinThermostat` or `NoseHooverThermostat`
+- `simulate_npt(...)` with `MonteCarloBarostat` for orthorhombic isotropic,
+  anisotropic, and membrane-mode constant-pressure sampling
+- Born-Oppenheimer MD by passing `mlx_atomistic.bomd.PeriodicDFTForceTerm` as
+  a `ForceTerm` into `simulate_nve(...)` or `simulate_nvt(...)`
 
-## I/O
+## I/O and Ecosystem Bridges
 
-The I/O layer is deliberately small:
+Native structure and trajectory helpers include:
 
-- `read_xyz(...)`
-- `write_xyz(...)`
-- `save_npz_trajectory(...)`
-- `load_npz_trajectory(...)`
-- `restart_state_from_trajectory(...)`
-
-XYZ is for quick structure interchange. NPZ is the native trajectory format and
-stores sampled frames, scalar diagnostics, energy decomposition, optional cell,
-symbols, and JSON metadata.
+- `read_xyz(...)` and `write_xyz(...)` for quick coordinate interchange
+- `save_npz_trajectory(...)`, `load_npz_trajectory(...)`, and
+  `restart_state_from_trajectory(...)` for full-fidelity native trajectories
+  and checkpoints
+- `.dcd` and `.xtc` trajectory export alongside optional MDAnalysis and
+  MDTraj adapters (`mlx_atomistic.trajectory_adapters`) and streaming `.dcd`
+  output
+- Optional ASE and Phonopy bridges in `mlx_atomistic.ase` (`atoms_from_ase`,
+  `atoms_to_ase`, `trajectory_record_to_ase`, `MLXCalculator`, and
+  `evaluate_phonopy_supercells`)
 
 ## Examples
 
-Programmatic examples now include:
+Programmatic examples include:
 
 - water-like constrained molecule
 - butane-like torsion system
 - small ionic cluster
 - mixed typed LJ fluid
 
-The notebook `notebooks/workflows/01-md-molecular-mechanics.ipynb` demonstrates
-the active MM workflow: system construction, force-field assignment,
-constraints, trajectory diagnostics, and energy decomposition.
+The notebook `notebooks/workflows/01-md-molecular-mechanics.ipynb` walks
+through system construction, force-field assignment, constraints, trajectory
+diagnostics, and energy decomposition.
 
 ## Remaining Boundaries
 
-Still out of scope:
+Current boundaries still outside production certification:
 
-- unrestricted PME/Ewald production coverage beyond the accepted artifact gate
-- mature production NPT/barostat certification
-- unrestricted AMBER/CHARMM/GROMACS parsing beyond the accepted native subsets
-- DFT
-- custom Metal kernels
-
-The next optimization decision should be based on benchmark evidence from the
-combined nonbonded and constraint paths.
+- triclinic PME (triclinic `Cell` minimum-image geometry and autodiff work for
+  direct nonbonded and bonded terms, while production PME stays orthorhombic)
+- broad production NPT workload certification beyond the validated orthorhombic
+  Monte Carlo barostat gates
+- unrestricted AMBER, CHARMM, and GROMACS force-field coverage beyond the
+  accepted fail-closed native importer subsets
+- polarizable and Drude force fields

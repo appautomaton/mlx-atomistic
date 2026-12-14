@@ -268,3 +268,66 @@ def test_periodic_relaxation_checkpoint_resume_matches_uninterrupted(
             **{**kwargs, "cutoff_hartree": 2.0},
             resume_from=checkpoint,
         )
+
+
+def test_warm_start_adaptive_scf_caps_initial_eigensolver_tolerance():
+    from mlx_atomistic.dft import (
+        GTHProjectorChannel,
+        PeriodicDavidsonConfig,
+        run_periodic_scf,
+    )
+
+    pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0),
+        (6, 6, 6),
+        ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0)),
+        pseudo,
+    )
+    mesh = KPointMesh((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
+    config = PeriodicSCFConfig(
+        max_iterations=25,
+        min_iterations=2,
+        density_tolerance=1.0e-4,
+        energy_tolerance=1.0e-5,
+        orbital_tolerance=1.0e-4,
+        mixer="diis",
+        adaptive_eigensolver_tolerance=True,
+        initial_eigensolver_tolerance=1.0e-2,
+        eigensolver_tolerance_scale=0.1,
+        davidson=PeriodicDavidsonConfig(
+            max_iterations=25,
+            tolerance=1.0e-5,
+            max_subspace_size=12,
+        ),
+    )
+    initial = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+    )
+    assert initial.converged
+    assert float(initial.history[0]["eigensolver_tolerance"]) == pytest.approx(1.0e-2)
+
+    displaced = system.with_positions(((2.08, 3.0, 3.0), (4.0, 3.0, 3.0)))
+    warm = run_periodic_scf(
+        displaced,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+        initial_density=initial.density,
+        initial_coefficients=initial.continuation_coefficients,
+    )
+    assert warm.converged
+    assert float(warm.history[0]["eigensolver_tolerance"]) == pytest.approx(1.0e-4)
+    assert warm.iterations <= initial.iterations

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import pi
@@ -18,6 +19,76 @@ from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
     LDAExchangeCorrelation,
 )
+
+_RECIPROCAL_DATA_CACHE_LIMIT = 8
+
+
+@dataclass(frozen=True)
+class _CachedReciprocalData:
+    """Cached reciprocal descriptor and precomputed FFT operator arrays."""
+
+    reciprocal: ReciprocalGrid
+    vectors_axis_first: mx.array
+    i_vectors_axis_first: mx.array
+    hartree_kernel: mx.array
+
+
+_RECIPROCAL_DATA_CACHE: OrderedDict[tuple[object, ...], _CachedReciprocalData] = (
+    OrderedDict()
+)
+
+
+def _reciprocal_data_cache_key(grid: RealSpaceGrid) -> tuple[object, ...]:
+    matrix = np.asarray(grid.cell.matrix, dtype=np.float64)
+    return (
+        grid.shape,
+        matrix.tobytes(),
+        str(mx.default_device()),
+    )
+
+
+def _cached_reciprocal_data(grid: RealSpaceGrid) -> _CachedReciprocalData:
+    """Return cached reciprocal-space descriptors and FFT multipliers for a grid."""
+
+    key = _reciprocal_data_cache_key(grid)
+    cached = _RECIPROCAL_DATA_CACHE.get(key)
+    if cached is not None:
+        _RECIPROCAL_DATA_CACHE.move_to_end(key)
+        return cached
+    reciprocal = ReciprocalGrid.from_real_space(grid)
+    vectors_axis_first = mx.transpose(reciprocal.vectors, (3, 0, 1, 2))
+    i_vectors_axis_first = mx.array(1j, dtype=mx.complex64) * vectors_axis_first
+    safe_g2 = mx.where(reciprocal.zero_mask, mx.ones_like(reciprocal.g2), reciprocal.g2)
+    hartree_kernel = mx.where(
+        reciprocal.zero_mask,
+        mx.zeros_like(reciprocal.g2),
+        mx.array(4.0 * pi, dtype=mx.float32) / safe_g2,
+    )
+    mx.eval(
+        reciprocal.vectors,
+        reciprocal.g2,
+        reciprocal.zero_mask,
+        vectors_axis_first,
+        i_vectors_axis_first,
+        hartree_kernel,
+    )
+    entry = _CachedReciprocalData(
+        reciprocal=reciprocal,
+        vectors_axis_first=vectors_axis_first,
+        i_vectors_axis_first=i_vectors_axis_first,
+        hartree_kernel=hartree_kernel,
+    )
+    _RECIPROCAL_DATA_CACHE[key] = entry
+    _RECIPROCAL_DATA_CACHE.move_to_end(key)
+    while len(_RECIPROCAL_DATA_CACHE) > _RECIPROCAL_DATA_CACHE_LIMIT:
+        _RECIPROCAL_DATA_CACHE.popitem(last=False)
+    return entry
+
+
+def _cached_reciprocal_grid(grid: RealSpaceGrid) -> ReciprocalGrid:
+    """Return a cached `ReciprocalGrid` for one periodic real-space grid."""
+
+    return _cached_reciprocal_data(grid).reciprocal
 
 
 @dataclass(frozen=True)
@@ -84,12 +155,11 @@ def hartree_potential(density: mx.array, grid: RealSpaceGrid) -> mx.array:
             ``G = 0`` term is dropped against a neutralizing background).
     """
 
-    reciprocal = ReciprocalGrid.from_real_space(grid)
-    density_g = fft3(density)
-    safe_g2 = mx.where(reciprocal.zero_mask, mx.ones_like(reciprocal.g2), reciprocal.g2)
-    potential_g = 4.0 * pi * density_g / safe_g2
-    potential_g = mx.where(reciprocal.zero_mask, mx.zeros_like(potential_g), potential_g)
-    return mx.real(ifft3(potential_g))
+    cached = _cached_reciprocal_data(grid)
+    field = density if isinstance(density, mx.array) else mx.array(density)
+    density_g = mx.fft.fftn(field, axes=(-3, -2, -1))
+    potential_g = density_g * cached.hartree_kernel
+    return mx.real(mx.fft.ifftn(potential_g, axes=(-3, -2, -1)))
 
 
 def lda_exchange_energy_potential(
@@ -127,7 +197,7 @@ def apply_kinetic(orbital: mx.array, grid: RealSpaceGrid) -> mx.array:
         The kinetic operator applied to the orbital (real part), shape ``grid.shape``.
     """
 
-    reciprocal = ReciprocalGrid.from_real_space(grid)
+    reciprocal = _cached_reciprocal_grid(grid)
     return mx.real(ifft3(0.5 * reciprocal.g2 * fft3(orbital)))
 
 

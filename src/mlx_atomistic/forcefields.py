@@ -35,10 +35,11 @@ from mlx_atomistic.custom_force import (
 from mlx_atomistic.gbsa import GBSAForcePotential as GBSAForcePotential
 from mlx_atomistic.interaction_engine import (
     _DeviceFusedHalfSchedule32,
+    _fused_half32_direct_energy_forces,
     _fused_half32_direct_force_only,
 )
 from mlx_atomistic.metal_kernels import (
-    _fused_bonded_force_only,
+    _fused_bonded_force_only_prepared,
     _prepared_parameterized_pme_direct_force_only,
     _tile_parameterized_pme_direct_force_only,
     aligned_topology_lj_scales,
@@ -86,6 +87,14 @@ from mlx_atomistic.topology import Topology
 
 
 def _parameter_array(value, *, count: int, name: str) -> mx.array:
+    if isinstance(value, mx.array):
+        array = value if value.dtype == mx.float32 else mx.astype(value, mx.float32)
+        if array.ndim == 0:
+            array = mx.broadcast_to(array, (count,))
+        if array.shape != (count,):
+            msg = f"{name} must be scalar or have shape ({count},)"
+            raise ValueError(msg)
+        return array
     array = np.asarray(value, dtype=np.float32)
     if array.ndim == 0:
         array = np.full((count,), float(array), dtype=np.float32)
@@ -146,6 +155,7 @@ class _NonbondedForceBinding:
     tile_nbfix_type_count: int = 0
     tile_decline_reason: str | None = None
     interaction32_schedule: _DeviceFusedHalfSchedule32 | None = None
+    interaction32_params: mx.array | None = None
 
 
 def _topology_pair_scales(
@@ -488,7 +498,7 @@ class PositionalRestraintPotential:
         if mask.shape != (reference.shape[0],):
             msg = "mask must have shape (n_atoms,)"
             raise ValueError(msg)
-        if self.k < 0.0:
+        if not isinstance(self.k, mx.array) and self.k < 0.0:
             msg = "restraint k must be non-negative"
             raise ValueError(msg)
         object.__setattr__(self, "reference_positions", reference)
@@ -954,6 +964,35 @@ class _FusedSparsePMECorrectionBinding:
     lj_sigma: mx.array
     lj_epsilon: mx.array
     coulomb_constant: float
+    pairs_flat: mx.array = field(init=False, repr=False, compare=False)
+    coulomb_array: mx.array = field(init=False, repr=False, compare=False)
+    pair_count: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        pairs_i32 = as_mx_array(self.pairs, dtype=mx.int32)
+        object.__setattr__(self, "pairs", pairs_i32)
+        object.__setattr__(
+            self,
+            "charge_products",
+            as_mx_array(self.charge_products, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "lj_sigma",
+            as_mx_array(self.lj_sigma, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "lj_epsilon",
+            as_mx_array(self.lj_epsilon, dtype=mx.float32),
+        )
+        object.__setattr__(self, "pairs_flat", mx.reshape(pairs_i32, (-1,)))
+        object.__setattr__(
+            self,
+            "coulomb_array",
+            mx.array([float(self.coulomb_constant)], dtype=mx.float32),
+        )
+        object.__setattr__(self, "pair_count", int(pairs_i32.shape[0]))
 
 
 @dataclass(frozen=True)
@@ -967,6 +1006,121 @@ class _FusedBondedForceBinding:
     dihedral: PeriodicDihedralPotential
     improper: ImproperDihedralPotential
     cmap: CHARMMCMAPPotential
+    _bond_atoms_flat: mx.array = field(init=False, repr=False, compare=False)
+    _bond_k: mx.array = field(init=False, repr=False, compare=False)
+    _bond_length: mx.array = field(init=False, repr=False, compare=False)
+    _angle_atoms_flat: mx.array = field(init=False, repr=False, compare=False)
+    _angle_k: mx.array = field(init=False, repr=False, compare=False)
+    _angle_target: mx.array = field(init=False, repr=False, compare=False)
+    _dihedral_atoms_flat: mx.array = field(init=False, repr=False, compare=False)
+    _dihedral_k: mx.array = field(init=False, repr=False, compare=False)
+    _dihedral_periodicity: mx.array = field(init=False, repr=False, compare=False)
+    _dihedral_phase: mx.array = field(init=False, repr=False, compare=False)
+    _improper_atoms_flat: mx.array = field(init=False, repr=False, compare=False)
+    _improper_k: mx.array = field(init=False, repr=False, compare=False)
+    _improper_periodicity: mx.array = field(init=False, repr=False, compare=False)
+    _improper_phase: mx.array = field(init=False, repr=False, compare=False)
+    _cmap_atoms_flat: mx.array = field(init=False, repr=False, compare=False)
+    _cmap_indices: mx.array = field(init=False, repr=False, compare=False)
+    _cmap_coefficients_flat: mx.array = field(init=False, repr=False, compare=False)
+    _base_counts: tuple[int, int, int, int, int, int] = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _base_total: int = field(init=False, repr=False, compare=False)
+    _empty_correction_atoms_flat: mx.array = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
+    _empty_correction_f32: mx.array = field(init=False, repr=False, compare=False)
+    _zero_coulomb: mx.array = field(init=False, repr=False, compare=False)
+    _count_array_cache: dict[int, mx.array] = field(
+        init=False,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        bond_atoms = as_mx_array(self.bond.bonds, dtype=mx.int32)
+        angle_atoms = as_mx_array(self.angle.angles, dtype=mx.int32)
+        dihedral_atoms = as_mx_array(self.dihedral.dihedrals, dtype=mx.int32)
+        improper_atoms = as_mx_array(self.improper.dihedrals, dtype=mx.int32)
+        cmap_atoms = as_mx_array(self.cmap.charmm_cmap_terms, dtype=mx.int32)
+        cmap_coefficients = as_mx_array(self.cmap._coefficients, dtype=mx.float32)
+        object.__setattr__(self, "box_lengths", as_mx_array(self.box_lengths, dtype=mx.float32))
+        object.__setattr__(self, "_bond_atoms_flat", mx.reshape(bond_atoms, (-1,)))
+        object.__setattr__(self, "_bond_k", as_mx_array(self.bond.k, dtype=mx.float32))
+        object.__setattr__(self, "_bond_length", as_mx_array(self.bond.length, dtype=mx.float32))
+        object.__setattr__(self, "_angle_atoms_flat", mx.reshape(angle_atoms, (-1,)))
+        object.__setattr__(self, "_angle_k", as_mx_array(self.angle.k, dtype=mx.float32))
+        object.__setattr__(self, "_angle_target", as_mx_array(self.angle.angle, dtype=mx.float32))
+        object.__setattr__(self, "_dihedral_atoms_flat", mx.reshape(dihedral_atoms, (-1,)))
+        object.__setattr__(self, "_dihedral_k", as_mx_array(self.dihedral.k, dtype=mx.float32))
+        object.__setattr__(
+            self,
+            "_dihedral_periodicity",
+            as_mx_array(self.dihedral.periodicity, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_dihedral_phase",
+            as_mx_array(self.dihedral.phase, dtype=mx.float32),
+        )
+        object.__setattr__(self, "_improper_atoms_flat", mx.reshape(improper_atoms, (-1,)))
+        object.__setattr__(self, "_improper_k", as_mx_array(self.improper.k, dtype=mx.float32))
+        object.__setattr__(
+            self,
+            "_improper_periodicity",
+            as_mx_array(self.improper.periodicity, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_improper_phase",
+            as_mx_array(self.improper.phase, dtype=mx.float32),
+        )
+        object.__setattr__(self, "_cmap_atoms_flat", mx.reshape(cmap_atoms, (-1,)))
+        object.__setattr__(
+            self,
+            "_cmap_indices",
+            as_mx_array(self.cmap.cmap_indices, dtype=mx.int32),
+        )
+        object.__setattr__(
+            self,
+            "_cmap_coefficients_flat",
+            mx.reshape(cmap_coefficients, (-1,)),
+        )
+        base_counts = (
+            int(bond_atoms.shape[0]),
+            int(angle_atoms.shape[0]),
+            int(dihedral_atoms.shape[0]),
+            int(improper_atoms.shape[0]),
+            int(cmap_atoms.shape[0]),
+            int(cmap_coefficients.shape[1]),
+        )
+        object.__setattr__(self, "_base_counts", base_counts)
+        object.__setattr__(self, "_base_total", sum(base_counts[:5]))
+        object.__setattr__(
+            self,
+            "_empty_correction_atoms_flat",
+            mx.zeros((0,), dtype=mx.int32),
+        )
+        object.__setattr__(
+            self,
+            "_empty_correction_f32",
+            mx.zeros((0,), dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_zero_coulomb",
+            mx.array([0.0], dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_count_array_cache",
+            {0: mx.array((*base_counts, 0), dtype=mx.int32)},
+        )
 
     def forces(
         self,
@@ -975,37 +1129,53 @@ class _FusedBondedForceBinding:
     ) -> mx.array:
         """Evaluate bound bonded interactions and optional PME corrections."""
 
+        positions = as_mx_array(positions, dtype=mx.float32)
         corrections = sparse_pme_corrections
-
-        return _fused_bonded_force_only(
+        if corrections is None:
+            corr_count = 0
+            corr_atoms_flat = self._empty_correction_atoms_flat
+            corr_charge_products = self._empty_correction_f32
+            corr_lj_sigma = self._empty_correction_f32
+            corr_lj_epsilon = self._empty_correction_f32
+            corr_coulomb = self._zero_coulomb
+        else:
+            corr_count = corrections.pair_count
+            corr_atoms_flat = corrections.pairs_flat
+            corr_charge_products = corrections.charge_products
+            corr_lj_sigma = corrections.lj_sigma
+            corr_lj_epsilon = corrections.lj_epsilon
+            corr_coulomb = corrections.coulomb_array
+        count_array = self._count_array_cache.get(corr_count)
+        if count_array is None:
+            count_array = mx.array((*self._base_counts, corr_count), dtype=mx.int32)
+            self._count_array_cache[corr_count] = count_array
+        return _fused_bonded_force_only_prepared(
             positions,
             self.box_lengths,
-            self.bond.bonds,
-            self.bond.k,
-            self.bond.length,
-            self.angle.angles,
-            self.angle.k,
-            self.angle.angle,
-            self.dihedral.dihedrals,
-            self.dihedral.k,
-            self.dihedral.periodicity,
-            self.dihedral.phase,
-            self.improper.dihedrals,
-            self.improper.k,
-            self.improper.periodicity,
-            self.improper.phase,
-            self.cmap.charmm_cmap_terms,
-            self.cmap.cmap_indices,
-            self.cmap._coefficients,
-            correction_atoms=None if corrections is None else corrections.pairs,
-            correction_charge_products=(
-                None if corrections is None else corrections.charge_products
-            ),
-            correction_lj_sigma=None if corrections is None else corrections.lj_sigma,
-            correction_lj_epsilon=(None if corrections is None else corrections.lj_epsilon),
-            correction_coulomb_constant=(
-                0.0 if corrections is None else corrections.coulomb_constant
-            ),
+            self._bond_atoms_flat,
+            self._bond_k,
+            self._bond_length,
+            self._angle_atoms_flat,
+            self._angle_k,
+            self._angle_target,
+            self._dihedral_atoms_flat,
+            self._dihedral_k,
+            self._dihedral_periodicity,
+            self._dihedral_phase,
+            self._improper_atoms_flat,
+            self._improper_k,
+            self._improper_periodicity,
+            self._improper_phase,
+            self._cmap_atoms_flat,
+            self._cmap_indices,
+            self._cmap_coefficients_flat,
+            corr_atoms_flat,
+            corr_charge_products,
+            corr_lj_sigma,
+            corr_lj_epsilon,
+            corr_coulomb,
+            count_array,
+            self._base_total + corr_count,
         )
 
 
@@ -1268,6 +1438,7 @@ class NonbondedPotential:
     """Combined Lennard-Jones and Coulomb pair potential."""
 
     _neighbor_tile_diagnostic_policy = "consume"
+    _supports_base_forces_epilogue = True
 
     sigma: object
     epsilon: object
@@ -1341,6 +1512,7 @@ class NonbondedPotential:
             )
         )
         state.install(self)
+        self._compact_participating_nbfix_tables()
         object.__setattr__(
             self,
             "_dispersion_coefficient",
@@ -1353,6 +1525,62 @@ class NonbondedPotential:
         object.__setattr__(self, "_force_binding_cache", None)
         object.__setattr__(self, "_prepared_lj_invariants_cache", None)
         object.__setattr__(self, "_prepared_box_cache", None)
+
+    def _compact_participating_nbfix_tables(self) -> None:
+        """Remap NBFIX type IDs to only the K types appearing in NBFIX pairs."""
+
+        if int(self.nbfix_type_pairs.shape[0]) == 0:
+            object.__setattr__(self, "_nbfix_atom_type_ids", self._atom_type_ids)
+            return
+        old_atom_type_ids = np.asarray(self._atom_type_ids, dtype=np.int32)
+        old_pair_ids = np.asarray(self._nbfix_type_pair_ids, dtype=np.int32)
+        participating = np.unique(old_pair_ids.reshape(-1))
+        compact_count = int(participating.size)
+        remap = np.full((int(self._nbfix_type_count),), -1, dtype=np.int32)
+        remap[participating] = np.arange(compact_count, dtype=np.int32)
+        compact_atom_type_ids = remap[old_atom_type_ids]
+        compact_pair_ids = remap[old_pair_ids]
+        sigma_values = np.asarray(self.nbfix_type_sigma, dtype=np.float32)
+        epsilon_values = np.asarray(self.nbfix_type_epsilon, dtype=np.float32)
+        compact_sigma_table = np.zeros(
+            (compact_count * compact_count,),
+            dtype=np.float32,
+        )
+        compact_epsilon_table = np.zeros(
+            (compact_count * compact_count,),
+            dtype=np.float32,
+        )
+        for (left_id, right_id), sigma_value, epsilon_value in zip(
+            compact_pair_ids.tolist(),
+            sigma_values.tolist(),
+            epsilon_values.tolist(),
+            strict=True,
+        ):
+            forward = left_id * compact_count + right_id
+            reverse = right_id * compact_count + left_id
+            compact_sigma_table[forward] = sigma_value
+            compact_sigma_table[reverse] = sigma_value
+            compact_epsilon_table[forward] = epsilon_value
+            compact_epsilon_table[reverse] = epsilon_value
+        compact_atom_type_ids_mx = mx.array(compact_atom_type_ids, dtype=mx.int32)
+        object.__setattr__(self, "_atom_type_ids", compact_atom_type_ids_mx)
+        object.__setattr__(self, "_nbfix_atom_type_ids", compact_atom_type_ids_mx)
+        object.__setattr__(
+            self,
+            "_nbfix_type_pair_ids",
+            mx.array(compact_pair_ids, dtype=mx.int32),
+        )
+        object.__setattr__(self, "_nbfix_type_count", compact_count)
+        object.__setattr__(
+            self,
+            "_nbfix_type_sigma_table",
+            mx.array(compact_sigma_table, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_nbfix_type_epsilon_table",
+            mx.array(compact_epsilon_table, dtype=mx.float32),
+        )
 
     def _openmm_dispersion_coefficient(self) -> float:
         """Return OpenMM's unswitched long-range LJ correction coefficient."""
@@ -2765,7 +2993,7 @@ class NonbondedPotential:
         self,
         positions: mx.array,
         cell: Cell | None,
-        pairs: mx.array | NeighborBlocks | None,
+        pairs: mx.array | NeighborBlocks | NeighborTiles | _DeviceFusedHalfSchedule32 | None,
     ) -> tuple[mx.array, mx.array, dict[str, mx.array | object]]:
         if cell is None:
             msg = "PME electrostatics requires a periodic cell"
@@ -2773,6 +3001,18 @@ class NonbondedPotential:
         if self.pme_config is None:
             msg = "PME electrostatics requires pme_config"
             raise ValueError(msg)
+        if isinstance(pairs, _DeviceFusedHalfSchedule32):
+            return self._runtime_interaction32_energy_forces_with_components(
+                positions,
+                cell,
+                pairs,
+            )
+        if isinstance(pairs, NeighborTiles):
+            return self._runtime_tile_energy_forces_with_components(
+                positions,
+                cell,
+                pairs,
+            )
 
         direct_space_pairs = self._validated_pme_direct_space_pairs(cell, pairs)
         lj_energy, lj_forces = self._regular_lj_components(
@@ -2832,6 +3072,12 @@ class NonbondedPotential:
         if self.pme_config is None:
             msg = "PME electrostatics requires pme_config"
             raise ValueError(msg)
+        if isinstance(pairs, _DeviceFusedHalfSchedule32):
+            return self._runtime_interaction32_energy_forces_with_components(
+                positions,
+                cell,
+                pairs,
+            )
         if isinstance(pairs, NeighborTiles):
             return self._runtime_tile_energy_forces_with_components(
                 positions,
@@ -2969,6 +3215,79 @@ class NonbondedPotential:
             nbfix_type_epsilon=binding.tile_nbfix_type_epsilon,
             nbfix_type_count=binding.tile_nbfix_type_count,
             _return_energy=True,
+        )
+        exception_lj, exception_lj_forces = self._exception_lj_components(
+            positions,
+            cell,
+        )
+        dispersion_energy = self._dispersion_correction_energy(cell)
+        lj_energy = lj_direct + exception_lj + dispersion_energy
+        reciprocal_energy, reciprocal_forces = pme_coulomb_reciprocal_space_energy_forces(
+            positions,
+            self.charges,
+            cell,
+            coulomb_constant=self.coulomb_constant,
+            config=self.pme_config,
+            include_self_correction=False,
+            plan=self.pme_plan,
+        )
+        self_energy = (
+            -float(self.coulomb_constant)
+            * self.pme_config.alpha
+            / float(np.sqrt(np.pi))
+            * mx.sum(self.charges * self.charges)
+        )
+        if self.pme_config.background_policy == "uniform_neutralizing_plasma":
+            net_charge = mx.sum(self.charges)
+            background_energy = (
+                -float(self.coulomb_constant)
+                * float(np.pi)
+                / (2.0 * cell.volume * self.pme_config.alpha * self.pme_config.alpha)
+                * net_charge
+                * net_charge
+            )
+        else:
+            background_energy = mx.sum(self.charges * 0.0)
+        correction_energy, correction_forces, correction_components = (
+            self._periodic_coulomb_corrections(
+                positions,
+                cell,
+            )
+        )
+        coulomb_energy = (
+            coulomb_real_energy
+            + reciprocal_energy
+            + self_energy
+            + background_energy
+            + correction_energy
+        )
+        components = {
+            "lj": lj_energy,
+            "lj_dispersion_correction": dispersion_energy,
+            "coulomb": coulomb_energy,
+            "coulomb_real": coulomb_real_energy,
+            "coulomb_reciprocal": reciprocal_energy,
+            "coulomb_self": self_energy,
+            "coulomb_background": background_energy,
+            **correction_components,
+        }
+        forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
+        return lj_energy + coulomb_energy, forces, components
+
+    def _runtime_interaction32_energy_forces_with_components(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        schedule: _DeviceFusedHalfSchedule32,
+    ) -> tuple[mx.array, mx.array, dict[str, mx.array | object]]:
+        """Evaluate a pair-free diagnostic pass from an Interaction32 schedule."""
+
+        binding = self._prepare_interaction32_force_binding(cell, None, schedule)
+        if binding is NotImplemented:
+            msg = "Interaction32 schedule does not support the requested PME diagnostic"
+            raise ValueError(msg)
+        lj_direct, coulomb_real_energy, direct_forces = (
+            self._direct_energy_forces_from_binding(positions, binding)
         )
         exception_lj, exception_lj_forces = self._exception_lj_components(
             positions,
@@ -3434,6 +3753,30 @@ class NonbondedPotential:
             mx.eval(box_lengths_and_inverses)
             box_cache = (cell, box_lengths_and_inverses)
             object.__setattr__(self, "_prepared_box_cache", box_cache)
+        has_type_nbfix = int(self.nbfix_type_pairs.shape[0]) > 0
+        cutoff_value = float(self.cutoff)
+        switch_value = 0.0 if self.switch_distance is None else float(self.switch_distance)
+        switch_width = (
+            1.0 if self.switch_distance is None else cutoff_value - switch_value
+        )
+        alpha_value = float(self.pme_config.alpha)
+        parameter_values = [
+            cutoff_value * cutoff_value,
+            float(bool(self.lj_shift)),
+            float(self.switch_distance is not None),
+            switch_value,
+            switch_width,
+            cutoff_value,
+            float(self.coulomb_constant),
+            alpha_value,
+            float(2.0 * alpha_value / np.sqrt(np.pi)),
+            1.0 / switch_width,
+            float(self.lj_one_four_scale),
+        ]
+        if has_type_nbfix:
+            parameter_values.append(float(self._nbfix_type_count))
+        interaction32_params = mx.array(parameter_values, dtype=mx.float32)
+        mx.eval(interaction32_params)
         binding = _NonbondedForceBinding(
             cell=cell,
             pairs=None,
@@ -3444,17 +3787,16 @@ class NonbondedPotential:
             sqrt_epsilon=lj_invariants[3],
             cache_identity=identity,
             pair_force_ready=False,
-            tile_atom_type_ids=(
-                self._atom_type_ids if int(self.nbfix_type_pairs.shape[0]) > 0 else None
-            ),
+            tile_atom_type_ids=self._nbfix_atom_type_ids if has_type_nbfix else None,
             tile_nbfix_type_sigma=(
-                self._nbfix_type_sigma_table if int(self.nbfix_type_pairs.shape[0]) > 0 else None
+                self._nbfix_type_sigma_table if has_type_nbfix else None
             ),
             tile_nbfix_type_epsilon=(
-                self._nbfix_type_epsilon_table if int(self.nbfix_type_pairs.shape[0]) > 0 else None
+                self._nbfix_type_epsilon_table if has_type_nbfix else None
             ),
             tile_nbfix_type_count=self._nbfix_type_count,
             interaction32_schedule=schedule,
+            interaction32_params=interaction32_params,
         )
         object.__setattr__(self, "_force_binding_cache", binding)
         return binding
@@ -3706,6 +4048,56 @@ class NonbondedPotential:
         )
         return direct_forces + reciprocal_forces
 
+    def _neighbor_dependent_forces_from_binding(
+        self,
+        positions: mx.array,
+        binding: _NonbondedForceBinding,
+    ) -> mx.array:
+        """Evaluate only the neighbor-list-dependent direct forces from a PME binding."""
+
+        if not isinstance(binding, _NonbondedForceBinding):
+            msg = "nonbonded force binding has an incompatible type"
+            raise TypeError(msg)
+        if not binding.pair_force_ready and binding.tile_decline_reason is not None:
+            return NotImplemented
+        positions = as_mx_array(positions)
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        return self._direct_forces_from_binding(positions, binding)
+
+    def _neighbor_independent_forces_from_binding(
+        self,
+        positions: mx.array,
+        binding: _NonbondedForceBinding,
+        *,
+        include_sparse_corrections: bool = True,
+        base_forces: mx.array | None = None,
+    ) -> mx.array:
+        """Evaluate reciprocal PME forces and optional sparse corrections without neighbors."""
+
+        if not isinstance(binding, _NonbondedForceBinding):
+            msg = "nonbonded force binding has an incompatible type"
+            raise TypeError(msg)
+        if not binding.pair_force_ready and binding.tile_decline_reason is not None:
+            return NotImplemented
+        positions = as_mx_array(positions)
+        if positions.ndim != 2 or positions.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        reciprocal_forces = _prepared_pme_reciprocal_space_forces(
+            positions,
+            self.charges,
+            binding.pme_plan,
+            base_forces=base_forces,
+        )
+        if not include_sparse_corrections:
+            return reciprocal_forces
+        return reciprocal_forces + self._prepared_sparse_correction_forces(
+            positions,
+            binding,
+        )
+
     def _direct_forces_from_binding(
         self,
         positions: mx.array,
@@ -3737,6 +4129,7 @@ class NonbondedPotential:
                 nbfix_type_epsilon=binding.tile_nbfix_type_epsilon,
                 nbfix_type_count=binding.tile_nbfix_type_count,
                 expected_generation=generation.value,
+                _cached_params=binding.interaction32_params,
             )
         tiles = binding.tile_geometry
         if (
@@ -3770,7 +4163,26 @@ class NonbondedPotential:
                 nbfix_type_epsilon=binding.tile_nbfix_type_epsilon,
                 nbfix_type_count=binding.tile_nbfix_type_count,
             )
-        if binding.aligned_lj_scales is None or binding.pairs is None:
+        if binding.pairs is None:
+            msg = "compact-pair fallback requires explicit pairs"
+            raise RuntimeError(msg)
+        if not binding.pair_force_ready:
+            _, lj_forces = self._regular_lj_components(
+                positions,
+                binding.cell,
+                binding.pairs,
+            )
+            _, coulomb_direct_forces = pme_coulomb_direct_space_energy_forces(
+                positions,
+                self.charges,
+                binding.cell,
+                coulomb_constant=self.coulomb_constant,
+                config=self.pme_config,
+                pairs=binding.pairs,
+                plan=binding.pme_plan,
+            )
+            return lj_forces + coulomb_direct_forces
+        if binding.aligned_lj_scales is None:
             msg = "compact-pair fallback requires aligned LJ scales"
             raise RuntimeError(msg)
         return _prepared_parameterized_pme_direct_force_only(
@@ -3787,6 +4199,76 @@ class NonbondedPotential:
             coulomb_constant=self.coulomb_constant,
             alpha=self.pme_config.alpha,
         )
+
+    def _direct_energy_forces_from_binding(
+        self,
+        positions: mx.array,
+        binding: _NonbondedForceBinding,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Evaluate direct LJ energy, direct Coulomb energy, and forces from a binding."""
+
+        interaction32 = binding.interaction32_schedule
+        if interaction32 is not None:
+            generation = interaction32.generation
+            if generation is None:
+                msg = "Interaction32 binding requires generation ownership"
+                raise RuntimeError(msg)
+            return _fused_half32_direct_energy_forces(
+                positions,
+                interaction32,
+                binding.box_lengths_and_inverses,
+                binding.half_sigma,
+                binding.sqrt_epsilon,
+                self.charges,
+                cutoff=self.cutoff,
+                shift=self.lj_shift,
+                switch_distance=self.switch_distance,
+                one_four_scale=self.lj_one_four_scale,
+                coulomb_constant=self.coulomb_constant,
+                alpha=self.pme_config.alpha,
+                atom_type_ids=binding.tile_atom_type_ids,
+                nbfix_type_sigma=binding.tile_nbfix_type_sigma,
+                nbfix_type_epsilon=binding.tile_nbfix_type_epsilon,
+                nbfix_type_count=binding.tile_nbfix_type_count,
+                expected_generation=generation.value,
+                return_components=True,
+                _cached_params=binding.interaction32_params,
+            )
+        tiles = binding.tile_geometry
+        if (
+            tiles is not None
+            and binding.tile_decline_reason is None
+            and binding.tile_lj_enabled_mask is not None
+            and binding.tile_lj_one_four_mask is not None
+        ):
+            return _tile_parameterized_pme_direct_force_only(
+                positions,
+                tiles.atom_blocks,
+                tiles.tile_blocks,
+                tiles.member_mask,
+                binding.tile_lj_enabled_mask,
+                binding.tile_lj_one_four_mask,
+                tiles.force_columns,
+                tiles.force_group_starts,
+                tiles.force_group_counts,
+                binding.box_lengths_and_inverses,
+                binding.half_sigma,
+                binding.sqrt_epsilon,
+                self.charges,
+                cutoff=self.cutoff,
+                shift=self.lj_shift,
+                switch_distance=self.switch_distance,
+                one_four_scale=self.lj_one_four_scale,
+                coulomb_constant=self.coulomb_constant,
+                alpha=self.pme_config.alpha,
+                atom_type_ids=binding.tile_atom_type_ids,
+                nbfix_type_sigma=binding.tile_nbfix_type_sigma,
+                nbfix_type_epsilon=binding.tile_nbfix_type_epsilon,
+                nbfix_type_count=binding.tile_nbfix_type_count,
+                _return_energy=True,
+            )
+        msg = "direct energy-force binding requires an Interaction32 or spatial-tile schedule"
+        raise RuntimeError(msg)
 
     def _profile_forces_from_binding(
         self,
@@ -3913,7 +4395,7 @@ class NonbondedPotential:
         self,
         positions: mx.array,
         cell: Cell | None,
-        pairs: mx.array | NeighborBlocks | None,
+        pairs: mx.array | NeighborBlocks | NeighborTiles | _DeviceFusedHalfSchedule32 | None,
     ) -> tuple[mx.array, mx.array]:
         if cell is None:
             msg = "PME electrostatics requires a periodic cell"
@@ -3921,6 +4403,20 @@ class NonbondedPotential:
         if self.pme_config is None:
             msg = "PME electrostatics requires pme_config"
             raise ValueError(msg)
+        if isinstance(pairs, _DeviceFusedHalfSchedule32):
+            energy, forces, _ = self._runtime_interaction32_energy_forces_with_components(
+                positions,
+                cell,
+                pairs,
+            )
+            return energy, forces
+        if isinstance(pairs, NeighborTiles):
+            energy, forces, _ = self._runtime_tile_energy_forces_with_components(
+                positions,
+                cell,
+                pairs,
+            )
+            return energy, forces
 
         direct_space_pairs = self._validated_pme_direct_space_pairs(cell, pairs)
         fused_direct = self._supports_fused_pme_direct(
@@ -4823,6 +5319,49 @@ class NonbondedPotential:
         return lj_energy + exception_lj + coulomb_energy + exception_coulomb, (
             forces + exception_forces
         )
+
+    def _runtime_energy(
+        self,
+        positions: mx.array,
+        *,
+        cell: Cell | None = None,
+        pairs: mx.array | NeighborBlocks | NeighborTiles | _DeviceFusedHalfSchedule32 | None = None,
+    ) -> mx.array | NotImplementedType:
+        """Return runtime PME energy without materializing pair lists when possible."""
+
+        if (
+            self.electrostatics == "pme"
+            and cell is not None
+            and isinstance(pairs, (_DeviceFusedHalfSchedule32, NeighborTiles))
+        ):
+            energy, _ = self._pme_energy_forces(as_mx_array(positions), cell, pairs)
+            return energy
+        return NotImplemented
+
+    def potential_energy(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: mx.array | None = None,
+    ) -> mx.array:
+        """Return total nonbonded potential energy.
+
+        Args:
+            positions: Atomic coordinates with shape ``(n_atoms, 3)``.
+            cell: Optional periodic cell for minimum-image distances. Defaults
+                to ``None``.
+            pairs: Optional precomputed neighbor list, tile schedule, or
+                Interaction32 schedule. Defaults to ``None``.
+
+        Returns:
+            Total nonbonded potential energy as a scalar array.
+
+        Raises:
+            ValueError: If ``positions`` does not have shape ``(n_atoms, 3)``.
+        """
+
+        energy, _ = self.energy_forces(positions, cell, pairs)
+        return energy
 
 
 @dataclass(frozen=True)

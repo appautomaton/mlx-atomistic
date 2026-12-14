@@ -11,16 +11,34 @@ The backend owns retained device capacity, fail-closed overflow,
 Neighbor generation identity, the recurring direct-force schedule, and lazy
 diagnostic tiles. It has improved complete constrained Particle Mesh Ewald
 (PME) trajectories across proteins, pure water, a membrane protein, a
-protein-lipid-water system, AMBER, and CHARMM NBFIX. The promotion envelope is
-deliberately bounded; unsupported devices, cells, PME settings, atom counts,
-or topology surfaces retain the previous routes.
+protein-lipid-water system, AMBER, and CHARMM NBFIX and CMAP workloads.
 
-The sustained force gate was reopened on 2026-08-14. Earlier 16-call timing
-blocks showed only a small advantage and correctly blocked production work at
-that time. New 750-call, direction-balanced blocks expose a repeatable benefit
-under the same sustained memory and power pressure as long trajectories. The
-`fused_half32` candidate now also applies the production CHARMM NBFIX type
-table, so the force surface covers 5DFR, JAC, and GPCRmd.
+In the latest committed normal-power Apple M5 Max baseline (`current-verified`
+at commit `a219226`, 750-step 4 fs fixed-cell PME NVT repeats), `mlx_interaction32`
+measured `0.5694 ms/step` median on 5DFR (23,558 atoms), `1.8169 ms/step`
+median on charged JAC 4-cell (94,232 atoms), and `1.9479 ms/step` median on
+GPCRmd 729 (92,001 atoms, CHARMM NBFIX and CMAP). Against single-precision
+OpenMM/OpenCL (`1.2221 ms/step`) on the matched JAC 94k protocol, MLX measured
+`1.8150 ms/step` for a `1.485x` wall ratio. See the
+[MD performance decision ledger](./benchmarks/md-performance-decisions-m5max.md)
+for the complete decision history.
+
+Workloads outside the fixed-cell orthorhombic PME envelope (such as triclinic
+`Cell` minimum-image runs, orthorhombic Monte Carlo NPT via `MonteCarloBarostat`
+and `simulate_npt`, virtual-site systems, streaming `.dcd` export, or optional
+`mlx_atomistic.ase` and `mlx_atomistic.bomd` workflows) retain their exact MLX
+or fallback tile/pair paths cleanly without invoking `mlx_interaction32`.
+
+The historical checkpoint numbers below (`historical-frozen` milestones from
+2026-08-14 through 2026-08-16) document the staged evidence that authorized
+each promotion gate.
+
+The sustained force gate was reopened on 2026-08-14 (`historical-frozen`).
+Earlier 16-call timing blocks showed only a small advantage and blocked
+production work at that time. New 750-call, direction-balanced blocks exposed a
+repeatable benefit under the same sustained memory and power pressure as long
+trajectories. The `fused_half32` candidate also applied the production CHARMM
+NBFIX type table, so the force surface covered 5DFR, JAC, and GPCRmd.
 
 | Workload | Production direct force | `fused_half32` | Reduction | RMS / maximum force delta |
 | --- | ---: | ---: | ---: | ---: |
@@ -324,7 +342,7 @@ ordinary scatter are its next shared targets. Capacity admission is already a
 microsecond-scale host boundary, so this checkpoint does not authorize a C++
 MLX primitive.
 
-### C1 packed membership checkpoint
+### C1 packed membership checkpoint (`historical-frozen`, 2026-08-15)
 
 The post-snapshot whole-step profile selected Direct Space as the largest
 shared route and retained the Neighbor lifecycle as a material secondary cost.
@@ -333,14 +351,18 @@ Inside rebuilds, ordinary count/prefix and ordinary scatter represented about
 scatter repeated the count kernel's periodic block rejection and 32-by-32 atom
 membership calculation.
 
-The retained builder now packs each right atom's membership mode into two bits
+The retained builder packs each right atom's membership mode into two bits
 during count. Sixteen modes fit in one `uint32`, so each upper-triangular block
 pair uses two words. Scatter decodes those words and performs only prefix-local
 schedule writes. The packed path is admitted only when its temporary storage is
-at most 64 MiB; larger systems use the unchanged sparse two-pass path. The
-measured caches were 2.17 MB on 5DFR, 34.68 MB on JAC, and 33.07 MB on GPCRmd.
+at most 64 MiB, while larger systems use the unchanged sparse two-pass path.
+The measured caches were 2.17 MB on 5DFR, 34.68 MB on JAC, and 33.07 MB on
+GPCRmd.
 
-Synchronized rebuild medians changed as follows:
+Synchronized rebuild medians at this 2026-08-15 checkpoint (`historical-frozen`,
+superseded by the 2026-08-24 post-bitset baseline in
+[`md-performance-decisions-m5max.md`](./benchmarks/md-performance-decisions-m5max.md))
+changed as follows:
 
 | Workload | Snapshot builder | Packed-mode builder | Reduction |
 | --- | ---: | ---: | ---: |

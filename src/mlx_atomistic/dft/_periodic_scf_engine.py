@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from time import perf_counter
@@ -61,6 +62,7 @@ from mlx_atomistic.dft._periodic_spin_occupations import (
     _resolve_periodic_spin_occupations,
 )
 from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
+from mlx_atomistic.dft._pseudopotential_identity import _pseudopotential_fingerprint
 from mlx_atomistic.dft._runtime_observer import (
     RuntimeObserver,
     add_observed_work,
@@ -78,11 +80,184 @@ from mlx_atomistic.dft.kpoints import (
 )
 from mlx_atomistic.dft.mixing import LinearMixer, PulayDIISMixer
 from mlx_atomistic.dft.periodic_electrostatics import periodic_ewald_energy
-from mlx_atomistic.dft.periodic_gth import _ProjectorCache
+from mlx_atomistic.dft.periodic_gth import (
+    PeriodicGTHNonlocalOperator,
+    _gth_local_potential_grid_cached,
+    _ProjectorCache,
+)
+from mlx_atomistic.dft.periodic_upf import (
+    PeriodicUPFNonlocalOperator,
+    _upf_local_potential_grid_cached,
+)
 from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.potentials import hartree_potential
+from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
 from mlx_atomistic.dft.spin_gga import ProductionSpinPBEExchangeCorrelation, SpinXCResult
-from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional, XCResult
+from mlx_atomistic.dft.xc import (
+    ExchangeCorrelationFunctional,
+    XCResult,
+    _float64_grid_dot,
+    _float64_grid_integral,
+)
+
+_ORIGINAL_NONLOCAL_BUILDER = _periodic_nonlocal_operator
+_ORIGINAL_LOCAL_POTENTIAL_BUILDER = _periodic_local_potential_grid
+_ORIGINAL_BUILD_TIME_REVERSAL = build_time_reversal_ownership
+_ORIGINAL_ADMIT_TIME_REVERSAL = admit_time_reversal_bases
+_ORIGINAL_BUILD_DENSITY_SYMMETRY_PLAN = _build_density_symmetry_plan
+_FIXED_CELL_PLAN_CACHE_LIMIT = 2
+
+
+@dataclass
+class _FixedCellSCFPlan:
+    """Reusable position-independent setup state for fixed-cell SCF moves."""
+
+    shared_reciprocal: ReciprocalGrid
+    bases: tuple[PlaneWaveBasis, ...]
+    spin_bases: tuple[tuple[PlaneWaveBasis, ...], ...]
+    gamma_basis: PlaneWaveBasis
+    base_ownership: TimeReversalOwnership
+    base_density_symmetry_plan: _DensitySymmetryPlan | None
+    species_local_cache: dict[str, np.ndarray] = field(default_factory=dict)
+    gth_species_base_projectors: dict[int, dict[str, mx.array]] = field(
+        default_factory=dict
+    )
+    upf_species_radials: dict[
+        int,
+        dict[
+            str,
+            tuple[
+                tuple[mx.array, ...],
+                tuple[tuple[int, tuple[int, ...], np.ndarray], ...],
+                mx.array,
+            ],
+        ],
+    ] = field(default_factory=dict)
+    upf_species_base_projectors: dict[int, dict[str, mx.array]] = field(
+        default_factory=dict
+    )
+
+
+_FIXED_CELL_PLAN_CACHE: OrderedDict[tuple[object, ...], _FixedCellSCFPlan] = (
+    OrderedDict()
+)
+
+
+def _clear_fixed_cell_plan_cache() -> None:
+    """Clear the process-level fixed-cell SCF setup plan cache."""
+
+    _FIXED_CELL_PLAN_CACHE.clear()
+
+
+def _kpoint_mesh_cache_key(kpoint_mesh: KPointMesh) -> tuple[object, ...]:
+    return (
+        tuple(
+            (point.vector, point.weight, point.coordinate_system)
+            for point in kpoint_mesh.points
+        ),
+        kpoint_mesh._symmetry_reduction,
+    )
+
+
+def _basis_integer_g_cache_key(
+    basis_integer_g: Sequence[np.ndarray] | None,
+) -> tuple[tuple[tuple[int, ...], bytes], ...] | None:
+    if basis_integer_g is None:
+        return None
+    entries = []
+    for array in basis_integer_g:
+        values = np.ascontiguousarray(array, dtype=np.int32)
+        entries.append((values.shape, values.tobytes()))
+    return tuple(entries)
+
+
+def _get_or_build_fixed_cell_plan(
+    system: PeriodicDFTSystem,
+    *,
+    cutoff_hartree: float,
+    kpoint_mesh: KPointMesh,
+    basis_integer_g: Sequence[np.ndarray] | None,
+    spin_enabled: bool,
+) -> _FixedCellSCFPlan:
+    key: tuple[object, ...] = (
+        np.asarray(system.grid.cell.matrix, dtype=np.float64).tobytes(),
+        tuple(int(dim) for dim in system.grid.shape),
+        float(cutoff_hartree),
+        _kpoint_mesh_cache_key(kpoint_mesh),
+        _basis_integer_g_cache_key(basis_integer_g),
+        tuple(
+            _pseudopotential_fingerprint(pseudo) for pseudo in system.pseudopotentials
+        ),
+        spin_enabled,
+    )
+    cached = _FIXED_CELL_PLAN_CACHE.get(key)
+    if cached is not None:
+        _FIXED_CELL_PLAN_CACHE.move_to_end(key)
+        return cached
+
+    ownership = build_time_reversal_ownership(kpoint_mesh)
+    shared_reciprocal = ReciprocalGrid.from_real_space(system.grid)
+
+    def build_bases(channel_label: str | None) -> tuple[PlaneWaveBasis, ...]:
+        return tuple(
+            PlaneWaveBasis.from_reduced_kpoint(
+                system.grid,
+                cutoff_hartree,
+                point.vector,
+                reciprocal_grid=shared_reciprocal,
+                lane_label=(
+                    f"kpoint:{point_index}"
+                    if channel_label is None
+                    else f"spin:{channel_label}:kpoint:{point_index}"
+                ),
+                active_integer_g=(
+                    None
+                    if basis_integer_g is None
+                    else basis_integer_g[point_index]
+                ),
+            )
+            for point_index, point in enumerate(kpoint_mesh.points)
+        )
+
+    if not spin_enabled:
+        bases = build_bases(None)
+        spin_bases: tuple[tuple[PlaneWaveBasis, ...], ...] = ()
+    else:
+        spin_bases = (build_bases("up"), build_bases("down"))
+        bases = spin_bases[0]
+    base_ownership = admit_time_reversal_bases(ownership, bases)
+    base_density_symmetry_plan = _build_density_symmetry_plan(
+        kpoint_mesh,
+        base_ownership,
+        system.grid.shape,
+    )
+    gamma_basis = PlaneWaveBasis(
+        system.grid,
+        cutoff_hartree,
+        reciprocal_grid=shared_reciprocal,
+        lane_label="gamma-local-potential",
+    )
+    plan = _FixedCellSCFPlan(
+        shared_reciprocal=shared_reciprocal,
+        bases=bases,
+        spin_bases=spin_bases,
+        gamma_basis=gamma_basis,
+        base_ownership=base_ownership,
+        base_density_symmetry_plan=base_density_symmetry_plan,
+    )
+    _FIXED_CELL_PLAN_CACHE[key] = plan
+    _FIXED_CELL_PLAN_CACHE.move_to_end(key)
+    while len(_FIXED_CELL_PLAN_CACHE) > _FIXED_CELL_PLAN_CACHE_LIMIT:
+        _FIXED_CELL_PLAN_CACHE.popitem(last=False)
+    return plan
+
+
+def _xc_energy_float64(xc_result: XCResult | SpinXCResult, dv: float) -> float:
+    """Reduce exchange-correlation total energy in float64 on CPU."""
+
+    if hasattr(xc_result, "total_energy_float64"):
+        return float(xc_result.total_energy_float64(dv))
+    return _float64_grid_integral(xc_result.energy_density, dv)
 
 
 def _next_scf_eigensolver_tolerance(
@@ -136,8 +311,8 @@ def _scf_eigensolver_tolerance(
 
 
 def _density_residual(current: mx.array, target: mx.array, grid: RealSpaceGrid) -> float:
-    delta = target - current
-    return float(mx.sqrt(mx.sum(delta * delta) * grid.dv))
+    delta = np.asarray(target - current, dtype=np.float64)
+    return float(np.sqrt(np.sum(delta * delta, dtype=np.float64) * grid.dv))
 
 
 def _default_periodic_band_count(
@@ -346,6 +521,7 @@ class _PeriodicSCFSetup:
     magnetization_mixer: LinearMixer | None
     ewald_energy: float
     resumed: bool
+    projector_cache: _ProjectorCache
 
 
 @dataclass
@@ -469,7 +645,6 @@ class _PeriodicSCFController:
             resume_state=resume_state,
             config=scf_config,
         )
-        ownership = build_time_reversal_ownership(kpoint_mesh)
         if observer is not None:
             observer.emit(
                 "setup",
@@ -478,35 +653,25 @@ class _PeriodicSCFController:
                 grid_shape=list(system.grid.shape),
             )
         with observed_phase(observer, "setup"):
-            shared_reciprocal = ReciprocalGrid.from_real_space(system.grid)
-            def build_bases(channel_label: str | None) -> tuple[PlaneWaveBasis, ...]:
-                return tuple(
-                    PlaneWaveBasis.from_reduced_kpoint(
-                        system.grid,
-                        cutoff_hartree,
-                        point.vector,
-                        reciprocal_grid=shared_reciprocal,
-                        lane_label=(
-                            f"kpoint:{point_index}"
-                            if channel_label is None
-                            else f"spin:{channel_label}:kpoint:{point_index}"
-                        ),
-                        active_integer_g=(
-                            None
-                            if basis_integer_g is None
-                            else basis_integer_g[point_index]
-                        ),
-                    )
-                    for point_index, point in enumerate(kpoint_mesh.points)
-                )
-
-            if spin is None:
-                bases = build_bases(None)
-                spin_bases: tuple[tuple[PlaneWaveBasis, ...], ...] = ()
+            fixed_plan = _get_or_build_fixed_cell_plan(
+                system,
+                cutoff_hartree=cutoff_hartree,
+                kpoint_mesh=kpoint_mesh,
+                basis_integer_g=basis_integer_g,
+                spin_enabled=spin is not None,
+            )
+            bases = fixed_plan.bases
+            spin_bases = fixed_plan.spin_bases
+            if (
+                admit_time_reversal_bases is _ORIGINAL_ADMIT_TIME_REVERSAL
+                and build_time_reversal_ownership is _ORIGINAL_BUILD_TIME_REVERSAL
+            ):
+                ownership = fixed_plan.base_ownership
             else:
-                spin_bases = (build_bases("up"), build_bases("down"))
-                bases = spin_bases[0]
-            ownership = admit_time_reversal_bases(ownership, bases)
+                ownership = admit_time_reversal_bases(
+                    build_time_reversal_ownership(kpoint_mesh),
+                    bases,
+                )
             if resume_state is None:
                 if spin is None:
                     ownership, previous_states = _admit_initial_time_reversal(
@@ -537,26 +702,66 @@ class _PeriodicSCFController:
                     resume_state.ownership,
                 )
                 spin_previous_states = None
-            density_symmetry_plan = _build_density_symmetry_plan(
-                kpoint_mesh,
-                ownership,
-                system.grid.shape,
-            )
+            if (
+                _build_density_symmetry_plan is _ORIGINAL_BUILD_DENSITY_SYMMETRY_PLAN
+                and (
+                    ownership is fixed_plan.base_ownership
+                    or ownership.to_dict() == fixed_plan.base_ownership.to_dict()
+                )
+            ):
+                density_symmetry_plan = fixed_plan.base_density_symmetry_plan
+            else:
+                density_symmetry_plan = _build_density_symmetry_plan(
+                    kpoint_mesh,
+                    ownership,
+                    system.grid.shape,
+                )
             owned_indices = ownership.owned_indices
-            gamma_basis = PlaneWaveBasis(
-                system.grid,
-                cutoff_hartree,
-                reciprocal_grid=shared_reciprocal,
-                lane_label="gamma-local-potential",
+            gamma_basis = fixed_plan.gamma_basis
+            pseudopotential_format = _periodic_pseudopotential_format(
+                system.pseudopotentials
             )
-            if spin is None:
-                nonlocal_operators = {
-                    point_index: _periodic_nonlocal_operator(
+
+            def build_nonlocal(
+                point_index: int,
+                basis: PlaneWaveBasis,
+            ) -> _PeriodicNonlocalOperator:
+                if _periodic_nonlocal_operator is not _ORIGINAL_NONLOCAL_BUILDER:
+                    return _periodic_nonlocal_operator(
                         system.pseudopotentials,
-                        bases[point_index],
+                        basis,
                         system.positions,
                         cache=projector_cache,
                     )
+                if pseudopotential_format == PseudopotentialFormat.GTH:
+                    return PeriodicGTHNonlocalOperator._from_fixed_cell_cache(
+                        system.pseudopotentials,
+                        basis,
+                        system.positions,
+                        cache=projector_cache,
+                        species_base_projectors=fixed_plan.gth_species_base_projectors.setdefault(
+                            point_index,
+                            {},
+                        ),
+                    )
+                return PeriodicUPFNonlocalOperator._from_fixed_cell_cache(
+                    system.pseudopotentials,
+                    basis,
+                    system.positions,
+                    cache=projector_cache,
+                    species_radial_cache=fixed_plan.upf_species_radials.setdefault(
+                        point_index,
+                        {},
+                    ),
+                    species_base_projectors=fixed_plan.upf_species_base_projectors.setdefault(
+                        point_index,
+                        {},
+                    ),
+                )
+
+            if spin is None:
+                nonlocal_operators = {
+                    point_index: build_nonlocal(point_index, bases[point_index])
                     for point_index in owned_indices
                 }
                 spin_nonlocal_operators: tuple[
@@ -566,12 +771,7 @@ class _PeriodicSCFController:
             else:
                 nonlocal_operators = {}
                 up_nonlocal_operators = {
-                    point_index: _periodic_nonlocal_operator(
-                        system.pseudopotentials,
-                        spin_bases[0][point_index],
-                        system.positions,
-                        cache=projector_cache,
-                    )
+                    point_index: build_nonlocal(point_index, spin_bases[0][point_index])
                     for point_index in owned_indices
                 }
                 down_nonlocal_operators = {
@@ -584,11 +784,26 @@ class _PeriodicSCFController:
                     up_nonlocal_operators,
                     down_nonlocal_operators,
                 )
-            local_potential = _periodic_local_potential_grid(
-                system.pseudopotentials,
-                gamma_basis,
-                system.positions,
-            )
+            if _periodic_local_potential_grid is not _ORIGINAL_LOCAL_POTENTIAL_BUILDER:
+                local_potential = _periodic_local_potential_grid(
+                    system.pseudopotentials,
+                    gamma_basis,
+                    system.positions,
+                )
+            elif pseudopotential_format == PseudopotentialFormat.GTH:
+                local_potential = _gth_local_potential_grid_cached(
+                    system.pseudopotentials,
+                    gamma_basis,
+                    system.positions,
+                    species_local_cache=fixed_plan.species_local_cache,
+                )
+            else:
+                local_potential = _upf_local_potential_grid_cached(
+                    system.pseudopotentials,
+                    gamma_basis,
+                    system.positions,
+                    species_local_cache=fixed_plan.species_local_cache,
+                )
             mixer = (
                 PulayDIISMixer(beta=scf_config.mixing_beta)
                 if scf_config.mixer == "diis"
@@ -666,6 +881,20 @@ class _PeriodicSCFController:
                 history,
                 system.electron_count,
             )
+            if (
+                resume_state is None
+                and scf_config.adaptive_eigensolver_tolerance
+                and initial_density is not None
+                and initial_coefficients is not None
+            ):
+                # Cap the initial adaptive solver tolerance on warm-started
+                # continuation runs so stale orbitals relax toward the new
+                # ionic potential instead of feeding an artificially tiny
+                # residual into Pulay DIIS.
+                eigensolver_tolerance = max(
+                    float(scf_config.davidson.tolerance),
+                    min(eigensolver_tolerance, 1.0e-4),
+                )
         setup = _PeriodicSCFSetup(
             system=system,
             kpoint_mesh=kpoint_mesh,
@@ -688,6 +917,7 @@ class _PeriodicSCFController:
             magnetization_mixer=magnetization_mixer,
             ewald_energy=ewald,
             resumed=resume_state is not None,
+            projector_cache=projector_cache,
         )
         progress = _PeriodicSCFProgress(
             density=density,
@@ -800,7 +1030,7 @@ class _PeriodicSCFController:
         if density.shape != system.grid.shape:
             msg = "initial_density must have shape system.grid.shape"
             raise ValueError(msg)
-        count = float(mx.sum(density) * system.grid.dv)
+        count = _float64_grid_integral(density, system.grid.dv)
         if count <= 0.0:
             msg = "initial_density must integrate to a positive count"
             raise ValueError(msg)
@@ -903,7 +1133,7 @@ class _PeriodicSCFController:
         with observed_phase(self.setup.observer, "density"):
             smearing = self.setup.config.smearing
             occupations = _resolve_periodic_occupations(
-                [np.asarray(result.eigen.eigenvalues) for result in owned_results],
+                [result.eigen._eigenvalues_f64 for result in owned_results],
                 [result.integration_weight for result in owned_results],
                 electron_count=self.setup.system.electron_count,
                 smearing_width_hartree=(
@@ -928,30 +1158,33 @@ class _PeriodicSCFController:
                 ),
                 symmetry_plan=self.setup.density_symmetry_plan,
             )
-            target_count = float(mx.sum(target_density) * self.setup.system.grid.dv)
-            target_density = target_density * (self.setup.system.electron_count / target_count)
-            density_residual = _density_residual(
-                self.progress.density,
-                target_density,
-                self.setup.system.grid,
+            mx.eval(target_density, self.progress.density)
+            dv = self.setup.system.grid.dv
+            target_raw_np = np.asarray(target_density, dtype=np.float64)
+            current_np = np.asarray(self.progress.density, dtype=np.float64)
+            target_count = float(np.sum(target_raw_np, dtype=np.float64) * dv)
+            scale = self.setup.system.electron_count / target_count
+            target_density = target_density * scale
+            delta_np = target_raw_np * scale - current_np
+            density_residual = float(
+                np.sqrt(np.sum(delta_np * delta_np, dtype=np.float64) * dv)
             )
         band_energy = sum(
             result.integration_weight
             * float(
                 np.dot(
                     np.asarray(result.occupations, dtype=np.float64),
-                    np.asarray(result.eigen.eigenvalues, dtype=np.float64),
+                    result.eigen._eigenvalues_f64,
                 )
             )
             for result in owned_results
         )
-        hartree_energy = 0.5 * float(
-            mx.sum(self.progress.density * hartree) * self.setup.system.grid.dv
-        )
-        xc_energy = float(xc_result.total_energy)
-        density_xc = float(
-            mx.sum(self.progress.density * xc_result.potential) * self.setup.system.grid.dv
-        )
+        current_flat = current_np.ravel()
+        hartree_flat = np.asarray(hartree, dtype=np.float64).ravel()
+        xc_pot_flat = np.asarray(xc_result.potential, dtype=np.float64).ravel()
+        hartree_energy = 0.5 * float(np.dot(current_flat, hartree_flat) * dv)
+        xc_energy = _xc_energy_float64(xc_result, dv)
+        density_xc = float(np.dot(current_flat, xc_pot_flat) * dv)
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
         )
@@ -1017,11 +1250,11 @@ class _PeriodicSCFController:
             occupations = _resolve_periodic_spin_occupations(
                 (
                     tuple(
-                        np.asarray(result.eigen.eigenvalues)
+                        result.eigen._eigenvalues_f64
                         for result in owned_by_channel[0]
                     ),
                     tuple(
-                        np.asarray(result.eigen.eigenvalues)
+                        result.eigen._eigenvalues_f64
                         for result in owned_by_channel[1]
                     ),
                 ),
@@ -1047,6 +1280,7 @@ class _PeriodicSCFController:
                     strict=True,
                 )
             )
+            dv = self.setup.system.grid.dv
             target_channels = []
             raw_counts = []
             for channel_index, results in enumerate(resolved_channels):
@@ -1058,7 +1292,7 @@ class _PeriodicSCFController:
                     orbital_densities=None,
                     symmetry_plan=self.setup.density_symmetry_plan,
                 )
-                raw_count = float(mx.sum(target) * self.setup.system.grid.dv)
+                raw_count = _float64_grid_integral(target, dv)
                 expected_count = occupations.electron_counts[channel_index]
                 if expected_count == 0.0:
                     target = mx.zeros_like(target)
@@ -1092,25 +1326,25 @@ class _PeriodicSCFController:
             * float(
                 np.dot(
                     np.asarray(result.occupations, dtype=np.float64),
-                    np.asarray(result.eigen.eigenvalues, dtype=np.float64),
+                    result.eigen._eigenvalues_f64,
                 )
             )
             for channel_results in resolved_channels
             for result in channel_results
         )
-        hartree_energy = 0.5 * float(
-            mx.sum(self.progress.density * hartree) * self.setup.system.grid.dv
-        )
-        xc_energy = float(xc_result.total_energy)
+        hartree_energy = 0.5 * _float64_grid_dot(self.progress.density, hartree, dv)
+        xc_energy = _xc_energy_float64(xc_result, dv)
         current_spin = self.progress.spin_densities
         if current_spin is None:
             raise RuntimeError("spin energy evaluation has no channel densities")
-        density_xc = float(
-            mx.sum(
-                current_spin[0] * xc_result.up_potential
-                + current_spin[1] * xc_result.down_potential
-            )
-            * self.setup.system.grid.dv
+        density_xc = _float64_grid_dot(
+            current_spin[0],
+            xc_result.up_potential,
+            dv,
+        ) + _float64_grid_dot(
+            current_spin[1],
+            xc_result.down_potential,
+            dv,
         )
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
@@ -1184,7 +1418,15 @@ class _PeriodicSCFController:
             & mx.all(mx.isfinite(snapshots[0]))
             & mx.all(mx.isfinite(snapshots[1]))
         )
-        mx.eval(snapshots[0], snapshots[1], finite)
+        mx.eval(
+            snapshots[0],
+            snapshots[1],
+            hartree,
+            xc_result.energy_density,
+            xc_result.up_potential,
+            xc_result.down_potential,
+            finite,
+        )
         self.progress.timings["effective_potential"] += (
             perf_counter() - start
         ) * 1000.0
@@ -1208,7 +1450,14 @@ class _PeriodicSCFController:
             & mx.isfinite(xc_result.total_energy)
         )
         effective_finite = mx.all(mx.isfinite(effective_snapshot))
-        mx.eval(effective_snapshot, xc_finite, effective_finite)
+        mx.eval(
+            effective_snapshot,
+            hartree,
+            xc_result.energy_density,
+            xc_result.potential,
+            xc_finite,
+            effective_finite,
+        )
         self.progress.timings["effective_potential"] += (
             perf_counter() - start
         ) * 1000.0
@@ -1334,7 +1583,7 @@ class _PeriodicSCFController:
                 )
             max_orbital_residual = max(
                 max_orbital_residual,
-                float(mx.max(eigen.residuals)),
+                eigen_outcome.max_residual_for(basis._layout.lane_id),
             )
             owned_by_index[point_index] = _owned_kpoint_result(
                 entry=entry,
@@ -1592,19 +1841,16 @@ class _PeriodicSCFController:
                 self.progress.density,
                 target_density,
             )
-            mixed_finite = mx.all(mx.isfinite(mixed))
-            mixed_minimum_array = mx.min(mixed)
-            mixed_count_array = mx.sum(mixed) * self.setup.system.grid.dv
-            mx.eval(
-                mixed,
-                mixed_finite,
-                mixed_minimum_array,
-                mixed_count_array,
+            mx.eval(mixed)
+            dv = self.setup.system.grid.dv
+            mixed_np = np.asarray(mixed, dtype=np.float64)
+            mixed_finite = bool(np.all(np.isfinite(mixed_np)))
+            mixed_minimum = (
+                float(np.min(mixed_np)) if mixed_np.size else float("nan")
             )
-            mixed_minimum = float(mixed_minimum_array)
-            mixed_count = float(mixed_count_array)
+            mixed_count = float(np.sum(mixed_np, dtype=np.float64) * dv)
             if (
-                not bool(mixed_finite)
+                not mixed_finite
                 or not np.isfinite(mixed_minimum)
                 or mixed_minimum < 0.0
                 or not np.isfinite(mixed_count)
@@ -1612,15 +1858,20 @@ class _PeriodicSCFController:
             ):
                 msg = "SCF mixer produced a non-finite, negative, or empty density"
                 raise ValueError(msg)
-            normalized_density = mixed * (self.setup.system.electron_count / mixed_count)
+            scale = self.setup.system.electron_count / mixed_count
+            normalized_density = mixed * scale
             normalized_finite = mx.all(mx.isfinite(normalized_density))
-            normalized_count_array = mx.sum(normalized_density) * self.setup.system.grid.dv
             mx.eval(
                 normalized_density,
                 normalized_finite,
-                normalized_count_array,
             )
-            normalized_count = float(normalized_count_array)
+            normalized_count = float(
+                np.sum(
+                    (mixed_np * scale).astype(np.float32),
+                    dtype=np.float64,
+                )
+                * dv
+            )
             if (
                 not bool(normalized_finite)
                 or not np.isfinite(normalized_count)
@@ -1651,23 +1902,21 @@ class _PeriodicSCFController:
                 current_spin[0] - current_spin[1],
                 target_spin_densities[0] - target_spin_densities[1],
             )
-            charge_count = mx.sum(mixed_charge) * self.setup.system.grid.dv
             finite = (
                 mx.all(mx.isfinite(mixed_charge))
                 & mx.all(mx.isfinite(mixed_magnetization))
-                & mx.isfinite(charge_count)
             )
-            mx.eval(mixed_charge, mixed_magnetization, charge_count, finite)
-            if not bool(finite) or float(charge_count) <= 0.0:
+            mx.eval(mixed_charge, mixed_magnetization, finite)
+            dv = self.setup.system.grid.dv
+            charge_count = _float64_grid_integral(mixed_charge, dv)
+            if not bool(finite) or not np.isfinite(charge_count) or charge_count <= 0.0:
                 raise ValueError("spin mixer produced a non-finite or empty charge density")
             mixed_charge = mixed_charge * (
-                self.setup.system.electron_count / float(charge_count)
+                self.setup.system.electron_count / charge_count
             )
             raw_up = mx.maximum(0.5 * (mixed_charge + mixed_magnetization), 0.0)
             raw_down = mx.maximum(0.5 * (mixed_charge - mixed_magnetization), 0.0)
-            moment = float(
-                mx.sum(mixed_magnetization) * self.setup.system.grid.dv
-            )
+            moment = _float64_grid_integral(mixed_magnetization, dv)
             spin = self.setup.spin
             if spin is None:
                 raise RuntimeError("spin mixer has no spin configuration")
@@ -1682,7 +1931,7 @@ class _PeriodicSCFController:
             )
 
             def normalize_channel(values: mx.array, expected_count: float) -> mx.array:
-                count = float(mx.sum(values) * self.setup.system.grid.dv)
+                count = _float64_grid_integral(values, dv)
                 if expected_count == 0.0:
                     return mx.zeros_like(values)
                 if not np.isfinite(count) or count <= 0.0:
@@ -1698,10 +1947,10 @@ class _PeriodicSCFController:
                 & (mx.min(up) >= 0.0)
                 & (mx.min(down) >= 0.0)
             )
-            total_count = mx.sum(total) * self.setup.system.grid.dv
-            mx.eval(up, down, total, valid, total_count)
+            mx.eval(up, down, total, valid)
+            total_count = _float64_grid_integral(total, dv)
             if not bool(valid) or abs(
-                float(total_count) - self.setup.system.electron_count
+                total_count - self.setup.system.electron_count
             ) > 1.0e-4:
                 raise ValueError("spin mixer failed charge and positivity validation")
             self.progress.spin_densities = (up, down)
@@ -1843,7 +2092,7 @@ class _PeriodicSCFController:
             if self.progress.stopped_for_checkpoint
             else "fresh"
         )
-        return PeriodicSCFResult(
+        result = PeriodicSCFResult(
             converged=self.progress.converged,
             status=result_status,
             iterations=iteration,
@@ -1895,6 +2144,31 @@ class _PeriodicSCFController:
                 None if self.progress.converged else self.progress.final_checkpoint_state
             ),
         )
+        if (
+            self.progress.converged
+            and self.setup.density_symmetry_plan is None
+            and not self.setup.projector_cache._closed
+        ):
+            retained_cache = self.setup.projector_cache._snapshot_live()
+            source_operators = (
+                self.setup.nonlocal_operators
+                if self.setup.spin is None
+                else self.setup.spin_nonlocal_operators[0]
+            )
+            retained_operators = {
+                (
+                    operator.basis.basis_fingerprint,
+                    operator.basis.order_fingerprint,
+                ): operator._rebind_cache(retained_cache)
+                for operator in source_operators.values()
+            }
+            object.__setattr__(result, "_retained_projector_cache", retained_cache)
+            object.__setattr__(
+                result,
+                "_retained_nonlocal_operators",
+                retained_operators,
+            )
+        return result
 
     def _emit_completion(self, iteration: int) -> None:
         observer = self.setup.observer

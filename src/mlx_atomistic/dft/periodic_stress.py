@@ -29,7 +29,6 @@ from mlx_atomistic.dft.periodic_scf import (
     _run_periodic_scf_fixed_topology,
     run_periodic_scf,
 )
-from mlx_atomistic.dft.pseudopotentials import PseudopotentialFormat
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
 HARTREE_PER_BOHR3_TO_GPA = 29421.02648438959
@@ -311,7 +310,8 @@ def periodic_analytic_stress(
     """Evaluate compression-positive periodic stress by energy differentiation.
 
     Args:
-        system: Periodic GTH system at the current cell.
+        system: Periodic GTH or scalar norm-conserving UPF system at the
+            current cell.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
         n_bands: Fixed computed band count.
@@ -334,11 +334,7 @@ def periodic_analytic_stress(
         raise TypeError("system must be PeriodicDFTSystem")
     if not isinstance(kpoint_mesh, KPointMesh):
         raise TypeError("kpoint_mesh must be KPointMesh")
-    if (
-        _periodic_pseudopotential_format(system.pseudopotentials)
-        != PseudopotentialFormat.GTH
-    ):
-        raise ValueError("analytic periodic stress currently requires GTH input")
+    _periodic_pseudopotential_format(system.pseudopotentials)
     if kpoint_mesh.point_group_symmetry_reduced:
         raise ValueError("analytic stress does not support point-group-reduced k-point meshes")
     if (
@@ -421,7 +417,8 @@ def periodic_finite_difference_stress(
     """Evaluate compression-positive periodic stress by central strain.
 
     Args:
-        system: Periodic GTH system at the unstrained cell.
+        system: Periodic GTH or scalar norm-conserving UPF system at the
+            unstrained cell.
         cutoff_hartree: Fixed plane-wave kinetic cutoff in Hartree.
         kpoint_mesh: Fixed reduced-coordinate k-point mesh.
         n_bands: Fixed computed band count.
@@ -443,11 +440,7 @@ def periodic_finite_difference_stress(
         raise TypeError("system must be PeriodicDFTSystem")
     if not isinstance(kpoint_mesh, KPointMesh):
         raise TypeError("kpoint_mesh must be KPointMesh")
-    if (
-        _periodic_pseudopotential_format(system.pseudopotentials)
-        != PseudopotentialFormat.GTH
-    ):
-        raise ValueError("periodic stress currently requires GTH input")
+    _periodic_pseudopotential_format(system.pseudopotentials)
     if kpoint_mesh.point_group_symmetry_reduced:
         raise ValueError(
             "finite-difference stress does not support point-group-reduced k-point meshes"

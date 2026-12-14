@@ -1223,7 +1223,13 @@ def test_interaction32_neighbor_backend_tracks_moving_nvt_control():
     assert observed_manager.neighbor_list.interaction32.generation is not None
     assert observed_manager.neighbor_list.interaction32.generation.value == 1
     assert observed_manager.neighbor_list.diagnostic_pairs_materialized is False
-    assert observed_manager.neighbor_list._diagnostic_tiles is not None
+    assert observed_manager.neighbor_list._diagnostic_tiles is None
+    np.testing.assert_allclose(
+        np.asarray(observed.potential_energy),
+        np.asarray(control.potential_energy),
+        rtol=2.0e-5,
+        atol=2.0e-3,
+    )
     assert observed_manager.neighbor_list.supports_async_force_submission is True
     first_schedule = observed_manager.neighbor_list.interaction32
     np.testing.assert_allclose(
@@ -1273,3 +1279,150 @@ def test_interaction32_neighbor_backend_tracks_moving_nvt_control():
             None,
             wrong_topology.interaction32,
         )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("lj_shift", "switch_distance"),
+    [
+        (True, None),
+        (False, 3.2),
+        (True, 3.2),
+    ],
+)
+def test_interaction32_energy_forces_and_compact_nbfix_match_reference(
+    lj_shift,
+    switch_distance,
+):
+    """Energy-capable Interaction32 with compact NBFIX matches compact-pair reference."""
+
+    rng = np.random.default_rng(123)
+    grid = np.stack(
+        np.meshgrid(np.arange(5), np.arange(5), np.arange(6), indexing="ij"),
+        axis=-1,
+    )
+    positions_np = 1.0 + 1.45 * grid.reshape((-1, 3)).astype(np.float32)
+    positions_np += rng.uniform(-0.15, 0.15, size=positions_np.shape).astype(np.float32)
+    atom_count = positions_np.shape[0]
+    cell = Cell.cubic(14.0)
+    cutoff = 4.0
+    skin = 0.5
+    exclusions = np.asarray([[0, 1], [1, 2], [31, 32], [63, 64]], dtype=np.int32)
+    one_four = np.asarray([[0, 3], [2, 5], [33, 37], [65, 69]], dtype=np.int32)
+    atom_types = [f"T{index % 16}" for index in range(atom_count)]
+    charges = np.linspace(-0.4, 0.4, atom_count, dtype=np.float32)
+    charges -= np.mean(charges)
+
+    potential = NonbondedPotential(
+        sigma=np.linspace(0.30, 0.38, atom_count, dtype=np.float32),
+        epsilon=np.linspace(0.10, 0.28, atom_count, dtype=np.float32),
+        charges=charges,
+        cutoff=cutoff,
+        lj_shift=lj_shift,
+        switch_distance=switch_distance,
+        electrostatics="pme",
+        pme_config=PMEConfig(
+            mesh_shape=(16, 16, 16),
+            alpha=0.35,
+            real_cutoff=cutoff,
+            assignment_order=5,
+        ),
+        topology=Topology.from_sequences(
+            n_atoms=atom_count,
+            exclusions=exclusions,
+            one_four_pairs=one_four,
+            eager_nonbonded_pair_limit=0,
+        ),
+        atom_types=atom_types,
+        nbfix_type_pairs=[("T1", "T5"), ("T5", "T11")],
+        nbfix_type_sigma=[0.44, 0.41],
+        nbfix_type_epsilon=[0.52, 0.46],
+        lj_one_four_scale=0.5,
+        coulomb_one_four_scale=0.8,
+    ).bind_pme_plan(cell)
+
+    assert potential._nbfix_type_count == 3
+    positions = mx.array(positions_np)
+    manager = NeighborListManager(
+        cell,
+        cutoff=cutoff,
+        skin=skin,
+        backend="mlx_interaction32",
+        displacement_check_backend="mlx_scalar",
+        interaction32_exclusion_pairs=potential._aligned_lj_exclusion_pairs,
+        interaction32_one_four_pairs=potential._aligned_lj_one_four_pairs,
+    )
+    neighbor_list = manager.update(positions)
+    schedule = neighbor_list.interaction32
+    assert schedule is not None
+
+    pair_list = NeighborListManager(
+        cell,
+        cutoff=cutoff,
+        skin=skin,
+        backend="mlx_cell_pairs",
+    ).update(positions)
+    ref_energy, ref_forces, ref_components = potential._pme_energy_forces_with_components(
+        positions,
+        cell,
+        pair_list.interactions,
+    )
+    i32_energy, i32_forces, i32_components = (
+        potential._runtime_energy_forces_with_components(
+            positions,
+            cell,
+            schedule,
+        )
+    )
+    pot_energy = potential.potential_energy(positions, cell, schedule)
+    runtime_energy = potential._runtime_energy(positions, cell=cell, pairs=schedule)
+    assert runtime_energy is not NotImplemented
+
+    mx.eval(
+        ref_energy,
+        ref_forces,
+        i32_energy,
+        i32_forces,
+        pot_energy,
+        runtime_energy,
+        ref_components["lj"],
+        ref_components["coulomb_real"],
+        i32_components["lj"],
+        i32_components["coulomb_real"],
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_energy),
+        np.asarray(ref_energy),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(pot_energy),
+        np.asarray(i32_energy),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(runtime_energy),
+        np.asarray(i32_energy),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_components["lj"]),
+        np.asarray(ref_components["lj"]),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_components["coulomb_real"]),
+        np.asarray(ref_components["coulomb_real"]),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_forces),
+        np.asarray(ref_forces),
+        rtol=2e-5,
+        atol=5e-4,
+    )

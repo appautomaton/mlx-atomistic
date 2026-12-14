@@ -250,6 +250,7 @@ def import_amber_prmtop(
     molecule_ids = _molecule_ids_from_connectivity(
         atom_count,
         bonds=bonds,
+        constraints=constraints,
         virtual_site_parent_atoms=virtual_site_parent_atoms,
     )
     molecule_count = int(np.max(molecule_ids)) + 1
@@ -552,6 +553,13 @@ def import_charmm_psf(
         symbols=symbols,
         bond_lengths=bond_length,
     )
+    molecule_ids = _molecule_ids_from_connectivity(
+        atom_count,
+        bonds=bonds,
+        constraints=constraints,
+        virtual_site_parent_atoms=empty_indices(4),
+    )
+    molecule_count = int(np.max(molecule_ids)) + 1
 
     supported_terms = ["nonbonded_lj_coulomb"]
     if bonds.shape[0]:
@@ -617,6 +625,7 @@ def import_charmm_psf(
             "system_charge": source_net_charge,
             "system_charge_source_precision": source_net_charge,
             "system_charge_stored_float32": stored_net_charge,
+            "molecule_count": molecule_count,
         },
         units={
             "coordinates": "angstrom",
@@ -645,6 +654,7 @@ def import_charmm_psf(
             "rejected_term_details": {},
             "term_details": term_details,
             "parameter_counts_match_topology": True,
+            "molecule_count": molecule_count,
             "term_counts": term_counts,
             "source_topology_counts": {
                 "atoms": atom_count,
@@ -714,6 +724,7 @@ def import_charmm_psf(
         nbfix_type_pairs=nbfix_type_pairs,
         nbfix_type_sigma=nbfix_type_sigma,
         nbfix_type_epsilon=nbfix_type_epsilon,
+        molecule_ids=molecule_ids,
     )
     try:
         prepared.validate()
@@ -1964,6 +1975,13 @@ def _prepared_from_parmed_structure(
         symbols=symbols,
         bond_lengths=bond_length,
     )
+    molecule_ids = _molecule_ids_from_connectivity(
+        atom_count,
+        bonds=bonds,
+        constraints=constraints,
+        virtual_site_parent_atoms=empty_indices(4),
+    )
+    molecule_count = int(np.max(molecule_ids)) + 1
     supported_terms = [
         "harmonic_bond",
         "harmonic_angle",
@@ -2013,6 +2031,7 @@ def _prepared_from_parmed_structure(
             "ion_atom_count": int(np.count_nonzero(ion_mask)),
             "lipid_atom_count": int(np.count_nonzero(lipid_mask)),
             "system_charge": float(np.sum(charges)),
+            "molecule_count": molecule_count,
         },
         units={
             "coordinates": "angstrom",
@@ -2040,6 +2059,7 @@ def _prepared_from_parmed_structure(
             "rejected_term_details": {},
             "term_details": term_details,
             "parameter_counts_match_topology": True,
+            "molecule_count": molecule_count,
             "term_counts": term_counts,
         },
         warnings=[
@@ -2097,6 +2117,7 @@ def _prepared_from_parmed_structure(
         nbfix_type_pairs=nbfix_type_pairs,
         nbfix_type_sigma=nbfix_type_sigma,
         nbfix_type_epsilon=nbfix_type_epsilon,
+        molecule_ids=molecule_ids,
     )
     prepared.validate()
     return prepared
@@ -3788,8 +3809,9 @@ def _molecule_ids_from_connectivity(
     *,
     bonds: np.ndarray,
     virtual_site_parent_atoms: np.ndarray,
+    constraints: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Return contiguous molecule labels from bonds and virtual-site parents."""
+    """Return contiguous molecule labels from bonds, constraints, and virtual sites."""
 
     parents = np.arange(atom_count, dtype=np.int32)
 
@@ -3811,6 +3833,9 @@ def _molecule_ids_from_connectivity(
 
     for left, right in np.asarray(bonds, dtype=np.int32).reshape((-1, 2)):
         union(int(left), int(right))
+    if constraints is not None:
+        for left, right in np.asarray(constraints, dtype=np.int32).reshape((-1, 2)):
+            union(int(left), int(right))
     for row in np.asarray(
         virtual_site_parent_atoms,
         dtype=np.int32,

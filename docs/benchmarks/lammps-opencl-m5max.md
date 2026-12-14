@@ -28,7 +28,7 @@ the shared vendor tree stays unchanged.
 | GPU API | `opencl` |
 | GPU precision | `single` |
 | Device | Apple M5 Max |
-| Run command root | `UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py` |
+| Run command root | `uv run python scripts/benchmark_m5max_reference.py` |
 
 Do not rely on `.venv/bin/lmp` as the final reproducer. The harness bypasses the
 console script and records the active packaged executable.
@@ -63,9 +63,9 @@ validates structurally. The failure is preserved in
 ## Reproducer
 
 ```bash
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py lammps --classify-only --json
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py lammps --json
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
+uv run python scripts/benchmark_m5max_reference.py lammps --classify-only --json
+uv run python scripts/benchmark_m5max_reference.py lammps --json
+uv run python scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
 ```
 
 Use a host terminal or approved outside-sandbox command for final GPU/OpenCL

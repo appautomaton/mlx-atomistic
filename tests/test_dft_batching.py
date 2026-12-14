@@ -36,16 +36,30 @@ from mlx_atomistic.dft._periodic_davidson_planner import (
     _plan_compact_submissions,
     _stable_compact_capacity_groups,
 )
-from mlx_atomistic.dft._periodic_davidson_scheduler import _DavidsonScheduler
+from mlx_atomistic.dft._periodic_davidson_scheduler import (
+    _DavidsonApplicationTicket,
+    _DavidsonScheduler,
+)
+from mlx_atomistic.dft._periodic_davidson_subspace import _projected_eigh_batch
 from mlx_atomistic.dft._periodic_density import _density_from_kpoints
 from mlx_atomistic.dft._periodic_density_symmetry import _build_density_symmetry_plan
+from mlx_atomistic.dft._periodic_orthonormalization import (
+    _CompactOrthonormalizer,
+    _Complex64RankPolicy,
+    _complex_matmul_nax_tf32,
+    _WaveOrthonormalizeItem,
+)
 from mlx_atomistic.dft._periodic_scf_engine import (
     _next_scf_eigensolver_tolerance,
     _scf_eigensolver_tolerance,
 )
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.mixing import PulayDIISMixer
-from mlx_atomistic.dft.periodic_gth import _GTHProjectorCache
+from mlx_atomistic.dft.periodic_forces import periodic_scf_forces
+from mlx_atomistic.dft.periodic_gth import (
+    _default_projector_cache_budget_bytes,
+    _GTHProjectorCache,
+)
 from mlx_atomistic.dft.periodic_scf import (
     PeriodicEigenResult,
     PeriodicKPointResult,
@@ -173,7 +187,12 @@ def test_default_batch_and_projector_cache_policy_stays_bounded():
         "hpsi_lane_capacity_buckets": [1, 2, 4, 8],
         "hpsi_vector_capacity_buckets": [4, 8, 16],
     }
-    assert _GTHProjectorCache.DEFAULT_BUDGET_BYTES == 256 * 1024 * 1024
+    assert (
+        256 * 1024 * 1024
+        <= _GTHProjectorCache.DEFAULT_BUDGET_BYTES
+        <= 2 * 1024 * 1024 * 1024
+    )
+    assert _default_projector_cache_budget_bytes() == _GTHProjectorCache.DEFAULT_BUDGET_BYTES
 
 
 @pytest.mark.parametrize(
@@ -1228,3 +1247,213 @@ def test_representative_k_batch_failure_event_identifies_only_failed_lane(
     failure_events = [event for event in events if event["event"] == "failure"]
     assert len(failure_events) == 1
     assert failure_events[0]["failed_explicit_indices"] == [2]
+
+
+@pytest.mark.parametrize(
+    ("lane_count", "expected_capacity"),
+    [(1, 1), (2, 2), (3, 4), (4, 4), (5, 8)],
+)
+def test_scheduler_bind_clamps_lane_capacity_below_batch_cap(
+    lane_count: int,
+    expected_capacity: int,
+):
+    from mlx_atomistic.dft._periodic_davidson_context import _FixedHamiltonianToken
+
+    basis, _second = _bases()
+    operator = PeriodicKohnShamOperator(basis, mx.zeros(basis.grid.shape))
+    config = PeriodicDavidsonConfig(max_iterations=1, max_subspace_size=4)
+    policy = _Complex64RankPolicy()
+    token = _FixedHamiltonianToken.create(operator, config, 1, policy)
+    tickets = tuple(
+        _DavidsonApplicationTicket(
+            lane_id=f"lane-{index}",
+            operator=operator,
+            config=config,
+            n_bands=1,
+            rank_policy=policy,
+            token=token,
+            vectors=_initial_coefficients(basis, 1),
+            observer=None,
+        )
+        for index in range(lane_count)
+    )
+    scheduler = _DavidsonScheduler(
+        policy=_CompactBatchPolicy(batch_cap=8, shape_policy="stable")
+    )
+    scheduler.bind(tickets)
+
+    capacities = {
+        scheduler._capacity_by_lane[ticket.lane_id].lanes for ticket in tickets
+    }
+    assert capacities == {expected_capacity}
+
+
+def test_parallel_projected_eigh_batch_matches_serial_to_zero_ulp():
+    rng = np.random.default_rng(2026)
+    matrices_np = []
+    matrices_mx = []
+    for _ in range(16):
+        raw = rng.normal(size=(24, 24)) + 1j * rng.normal(size=(24, 24))
+        hermitian = (0.5 * (raw + raw.conj().T)).astype(np.complex64)
+        matrices_np.append(hermitian.astype(np.complex128))
+        matrices_mx.append(mx.array(hermitian))
+
+    batched = _projected_eigh_batch(matrices_mx)
+
+    assert len(batched) == len(matrices_np)
+    for (vals_mx, vecs_mx), matrix_f64 in zip(batched, matrices_np, strict=True):
+        ref_vals, ref_vecs = np.linalg.eigh(matrix_f64)
+        np.testing.assert_array_equal(
+            np.asarray(vals_mx),
+            ref_vals.astype(np.float32),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(vecs_mx),
+            ref_vecs.astype(np.complex64),
+        )
+
+
+def test_compact_orthonormalizer_collective_wave_handles_ragged_and_fallback_lanes():
+    policy = _Complex64RankPolicy()
+    orthonormalizer = _CompactOrthonormalizer(policy)
+    rng = np.random.default_rng(77)
+
+    items = []
+    for lane_index, (locked_n, cand_n, dim) in enumerate(
+        [(4, 4, 64), (6, 3, 71), (3, 5, 59)]
+    ):
+        q_mat, _ = np.linalg.qr(
+            rng.normal(size=(dim, locked_n)) + 1j * rng.normal(size=(dim, locked_n))
+        )
+        locked = mx.array(q_mat.T.astype(np.complex64))
+        raw = mx.array(
+            (
+                rng.normal(size=(cand_n, dim)) + 1j * rng.normal(size=(cand_n, dim))
+            ).astype(np.complex64)
+        )
+        items.append(
+            _WaveOrthonormalizeItem(
+                lane_id=f"healthy-{lane_index}",
+                locked_values=locked,
+                raw_candidates=raw,
+                limit=locked_n + cand_n,
+                single_pass_tolerance=policy.guard_tolerance(locked_n + cand_n)
+                if lane_index == 0
+                else None,
+            )
+        )
+
+    # Add one rank-deficient lane to exercise per-lane fallback isolation.
+    locked_def = mx.array(np.eye(2, 16, dtype=np.complex64))
+    raw_def = np.zeros((2, 16), dtype=np.complex64)
+    raw_def[0, 0] = 1.0
+    raw_def[0, 2] = 1.0e-8
+    raw_def[1, 3] = 1.0
+    items.append(
+        _WaveOrthonormalizeItem(
+            lane_id="deficient",
+            locked_values=locked_def,
+            raw_candidates=mx.array(raw_def),
+            limit=4,
+            single_pass_tolerance=None,
+        )
+    )
+
+    accepted, failures = orthonormalizer.orthonormalize_append_wave(items)
+
+    assert not failures
+    assert set(accepted) == {"healthy-0", "healthy-1", "healthy-2", "deficient"}
+    for item in items[:3]:
+        combined = mx.concatenate([item.locked_values, accepted[item.lane_id]], axis=0)
+        assert accepted[item.lane_id].shape[0] == item.raw_candidates.shape[0]
+        assert policy.overlap_error(combined) <= policy.orthonormality_tolerance(
+            int(combined.shape[0])
+        )
+    assert accepted["deficient"].shape == (1, 16)
+    combined_def = mx.concatenate([locked_def, accepted["deficient"]], axis=0)
+    assert policy.overlap_error(combined_def) <= policy.orthonormality_tolerance(3)
+
+
+def test_nax_tf32_hybrid_choleskyqr2_achieves_tight_orthonormality_on_64_vectors():
+    policy = _Complex64RankPolicy()
+    rng = np.random.default_rng(1234)
+    m = 64
+    n_pw = 512
+    raw = (
+        rng.normal(size=(m, n_pw)) + 1j * rng.normal(size=(m, n_pw))
+    ).astype(np.complex64)
+    a = mx.array(raw)
+    b = mx.conjugate(mx.transpose(a))
+    nax_gram = _complex_matmul_nax_tf32(a, b)
+    ref_gram = a @ b
+    mx.eval(nax_gram, ref_gram)
+    is_cpu = mx.default_device().type == mx.DeviceType.cpu
+    np.testing.assert_allclose(
+        np.asarray(nax_gram),
+        np.asarray(ref_gram),
+        rtol=5.0e-5 if is_cpu else 3.0e-2,
+        atol=5.0e-4 if is_cpu else 1.5,
+    )
+
+    # Induce moderate conditioning so Pass 1 NAX TF32 must be healed by 24-bit Pass 2.
+    scales = np.geomspace(1.0, 0.05, m).astype(np.float32)
+    conditioned = mx.array((raw * scales[:, None]).astype(np.complex64))
+    norms = mx.sqrt(
+        mx.real(mx.sum(mx.conjugate(conditioned) * conditioned, axis=1))
+    )
+    result = policy._try_batched_choleskyqr(
+        conditioned,
+        candidate_norms=norms,
+        locked_count=0,
+        required_count=m,
+        limit=m,
+        single_pass_tolerance=1.0e-2,
+        locked_is_certified=True,
+        force_nax_pass1=True,
+    )
+
+    assert result is not None
+    assert result.values.shape == (m, n_pw)
+    error = policy.overlap_error(result.values)
+    assert error < 5.0e-6
+
+
+def test_scf_retains_projector_cache_for_forces_without_regeneration(monkeypatch):
+    system, mesh, config = _paired_scf_problem(batch_size=2)
+    result = run_periodic_scf(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+    )
+    assert result.converged
+    retained_cache = getattr(result, "_retained_projector_cache", None)
+    assert isinstance(retained_cache, _GTHProjectorCache)
+    assert retained_cache.entry_count > 0
+
+    generate_calls = 0
+    original_generate = PeriodicGTHNonlocalOperator._generate_flattened_projectors
+
+    def counted_generate(self, vectors):
+        nonlocal generate_calls
+        generate_calls += 1
+        return original_generate(self, vectors)
+
+    monkeypatch.setattr(
+        PeriodicGTHNonlocalOperator,
+        "_generate_flattened_projectors",
+        counted_generate,
+    )
+    cached_forces = periodic_scf_forces(system, result)
+    assert generate_calls == 0
+
+    # Compare against an uncached force evaluation.
+    uncached_result = replace(result)
+    uncached_forces = periodic_scf_forces(system, uncached_result)
+    assert generate_calls > 0
+    np.testing.assert_allclose(
+        np.asarray(cached_forces.forces),
+        np.asarray(uncached_forces.forces),
+        atol=1.0e-6,
+    )

@@ -129,13 +129,58 @@ def as_mx_array(
             return mx.array(value, dtype=dtype)
 
 
+def _inv_3x3(matrix: mx.array) -> mx.array:
+    """Compute the exact inverse of a 3x3 matrix via cofactors in pure MLX ops."""
+
+    m00, m01, m02 = matrix[0, 0], matrix[0, 1], matrix[0, 2]
+    m10, m11, m12 = matrix[1, 0], matrix[1, 1], matrix[1, 2]
+    m20, m21, m22 = matrix[2, 0], matrix[2, 1], matrix[2, 2]
+
+    c00 = m11 * m22 - m12 * m21
+    c01 = m12 * m20 - m10 * m22
+    c02 = m10 * m21 - m11 * m20
+
+    c10 = m02 * m21 - m01 * m22
+    c11 = m00 * m22 - m02 * m20
+    c12 = m01 * m20 - m00 * m21
+
+    c20 = m01 * m12 - m02 * m11
+    c21 = m02 * m10 - m00 * m12
+    c22 = m00 * m11 - m01 * m10
+
+    determinant = m00 * c00 + m01 * c01 + m02 * c02
+    adjugate = mx.stack(
+        [
+            mx.stack([c00, c10, c20]),
+            mx.stack([c01, c11, c21]),
+            mx.stack([c02, c12, c22]),
+        ]
+    )
+    return adjugate / determinant
+
+
+def _matmul_3x3(vectors: mx.array, matrix: mx.array) -> mx.array:
+    """Multiply ``(..., 3)`` row vectors by a ``(3, 3)`` matrix in full float32.
+
+    Elementwise contraction preserves 24-bit IEEE-754 float32 mantissa precision
+    on Apple Silicon GPUs where ``mx.matmul`` routes real float32 GEMMs through
+    10-bit TF32 tensor cores.
+    """
+
+    return (
+        vectors[..., 0:1] * matrix[0, :]
+        + vectors[..., 1:2] * matrix[1, :]
+        + vectors[..., 2:3] * matrix[2, :]
+    )
+
+
 @dataclass(frozen=True, init=False)
 class Cell:
     """Periodic simulation cell in MD reduced units.
 
-    The cell is stored as a row-vector matrix: row ``i`` is the ``i``-th cell
-    vector. One-dimensional input preserves the historical orthorhombic API; a
-    full ``(3, 3)`` matrix stores an arbitrary triclinic box.
+    The cell is stored as a row-vector matrix where row ``i`` is the ``i``-th
+    cell vector. One-dimensional input preserves the historical orthorhombic
+    API, while a full ``(3, 3)`` matrix stores an arbitrary triclinic box.
 
     Attributes:
         matrix: ``(3, 3)`` row-vector cell matrix.
@@ -143,7 +188,10 @@ class Cell:
 
     matrix: mx.array
     _is_orthorhombic: bool
+    _from_1d: bool = field(repr=False, compare=False)
+    _lengths: mx.array | None = field(repr=False, compare=False)
     _inv_matrix: mx.array = field(repr=False, compare=False)
+    _image_offsets: mx.array | None = field(repr=False, compare=False)
     _image_shifts: mx.array | None = field(repr=False, compare=False)
 
     def __init__(self, lengths: Sequence[float] | Sequence[Sequence[float]] | mx.array):
@@ -159,6 +207,7 @@ class Cell:
                 has a non-positive determinant, or the shape is neither ``(3,)``
                 nor ``(3, 3)``.
         """
+
         values = as_mx_array(lengths)
         if values.shape == (3,):
             values_np = np.asarray(values, dtype=np.float64)
@@ -167,7 +216,10 @@ class Cell:
                 raise ValueError(msg)
             matrix = mx.diag(values)
             is_orthorhombic = True
-            inv_matrix = as_mx_array(np.diag(1.0 / values_np), dtype=matrix.dtype)
+            from_1d = True
+            lengths_vec: mx.array | None = values
+            inv_matrix = mx.diag(1.0 / values)
+            image_offsets = None
             image_shifts = None
         elif values.shape == (3, 3):
             values_np = np.asarray(values, dtype=np.float64)
@@ -180,18 +232,24 @@ class Cell:
             is_orthorhombic = bool(
                 np.allclose(off_diagonal, 0.0, atol=1e-7) and np.all(np.diag(values_np) > 0.0)
             )
-            inv_matrix = as_mx_array(np.linalg.inv(values_np), dtype=matrix.dtype)
-            image_shifts = (
+            from_1d = False
+            lengths_vec = mx.diag(matrix) if is_orthorhombic else None
+            inv_matrix = _inv_3x3(matrix)
+            image_offsets = (
                 None
                 if is_orthorhombic
-                else as_mx_array(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=matrix.dtype) @ matrix
+                else as_mx_array(_TRICLINIC_IMAGE_OFFSETS_NP, dtype=matrix.dtype)
             )
+            image_shifts = None if image_offsets is None else _matmul_3x3(image_offsets, matrix)
         else:
             msg = "cell must have shape (3,) or (3, 3)"
             raise ValueError(msg)
         object.__setattr__(self, "matrix", matrix)
         object.__setattr__(self, "_is_orthorhombic", is_orthorhombic)
+        object.__setattr__(self, "_from_1d", from_1d)
+        object.__setattr__(self, "_lengths", lengths_vec)
         object.__setattr__(self, "_inv_matrix", inv_matrix)
+        object.__setattr__(self, "_image_offsets", image_offsets)
         object.__setattr__(self, "_image_shifts", image_shifts)
 
     @classmethod
@@ -276,9 +334,14 @@ class Cell:
         """
 
         positions = as_mx_array(positions)
+        if self._from_1d and self._lengths is not None:
+            return positions / self._lengths
         if self.is_orthorhombic:
-            return positions / mx.diag(self.matrix)
-        return positions @ self._inv_matrix
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
+            frac_diag = positions / lengths
+            return frac_diag - _matmul_3x3(frac_diag, off_diag) / lengths
+        return _matmul_3x3(positions, self._inv_matrix)
 
     def cartesian_coordinates(self, fractional: mx.array) -> mx.array:
         """Map fractional cell coordinates back to Cartesian coordinates.
@@ -291,23 +354,26 @@ class Cell:
         """
 
         fractional = as_mx_array(fractional)
+        if self._from_1d and self._lengths is not None:
+            return fractional * self._lengths
         if self.is_orthorhombic:
-            return fractional * mx.diag(self.matrix)
-        return fractional @ self.matrix
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
+            return fractional * lengths + _matmul_3x3(fractional, off_diag)
+        return _matmul_3x3(fractional, self.matrix)
 
     def wrap(self, positions: mx.array) -> mx.array:
         """Wrap positions back into the primary periodic cell.
 
-        For orthorhombic cells this subtracts an integer number of box lengths
-        directly (``x - L*floor(x/L)``) instead of round-tripping through
-        fractional coordinates. The round-trip form ``(x/L - floor(x/L))*L`` is
-        algebraically identical but, in float32, does not return a position that
-        is exactly ``x`` minus an integer multiple of ``L`` -- it nudges atoms
-        near a cell boundary by up to ~1e-2. Applied every MD step, that spurious
+        Both orthorhombic and triclinic branches subtract an integer lattice
+        vector directly (``x - n @ matrix``) instead of round-tripping through
+        fractional coordinates. The round-trip form ``(x @ H^-1 - floor(x @ H^-1)) @ H``
+        is algebraically identical but, in float32, can nudge atoms near a cell
+        boundary by up to ~1e-2. Applied every MD step, that spurious
         displacement does work against the forces and injects energy, breaking
-        energy conservation over long runs (invisible in short-run tests). The
-        direct form keeps the wrap a pure lattice translation, consistent with
-        `minimum_image`.
+        energy conservation over long runs. Stopping gradients only on the
+        integer image index keeps the wrap a pure lattice translation and
+        preserves exact gradients with respect to ``matrix``.
 
         Args:
             positions: Cartesian row-vector coordinates, shape ``(..., 3)``.
@@ -318,17 +384,28 @@ class Cell:
         """
 
         positions = as_mx_array(positions)
+        if positions.size == 0:
+            return positions
+        if self._from_1d and self._lengths is not None:
+            image = mx.stop_gradient(mx.floor(positions / self._lengths))
+            return positions - self._lengths * image
         if self.is_orthorhombic:
-            lengths = mx.diag(self.matrix)
-            return positions - lengths * mx.floor(positions / lengths)
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
+            image = mx.stop_gradient(mx.floor(positions / lengths))
+            return positions - lengths * image - _matmul_3x3(image, off_diag)
         fractional = self.fractional_coordinates(positions)
-        return self.cartesian_coordinates(fractional - mx.floor(fractional))
+        image = mx.stop_gradient(mx.floor(fractional))
+        return positions - _matmul_3x3(image, self.matrix)
 
     def minimum_image(self, displacement: mx.array) -> mx.array:
         """Apply the minimum-image convention to displacement vectors.
 
         Returns the shortest periodic image of each displacement, so that pair
         distances use the nearest copy of each atom across cell boundaries.
+        Gradients are stopped only on the discrete integer lattice-image
+        selection so ``mx.grad`` with respect to ``matrix`` stays exact for
+        both orthorhombic and triclinic cells.
 
         Args:
             displacement: Cartesian displacement vectors, shape ``(..., 3)``.
@@ -338,18 +415,28 @@ class Cell:
         """
 
         displacement = as_mx_array(displacement)
-        if self.is_orthorhombic:
-            lengths = mx.diag(self.matrix)
-            return displacement - lengths * mx.round(displacement / lengths)
         if displacement.size == 0:
             return displacement
+        if self._from_1d and self._lengths is not None:
+            image = mx.stop_gradient(mx.round(displacement / self._lengths))
+            return displacement - self._lengths * image
+        if self.is_orthorhombic:
+            lengths = self._lengths if self._lengths is not None else mx.diag(self.matrix)
+            off_diag = self.matrix - mx.diag(lengths)
+            image = mx.stop_gradient(mx.round(displacement / lengths))
+            return displacement - lengths * image - _matmul_3x3(image, off_diag)
         fractional = self.fractional_coordinates(displacement)
-        base = displacement - mx.stop_gradient(mx.round(fractional)) @ self.matrix
-        shifts = self._image_shifts
-        candidates = base[..., None, :] + shifts
+        base_offset = mx.stop_gradient(mx.round(fractional))
+        detached_base = mx.stop_gradient(displacement) - _matmul_3x3(
+            base_offset, mx.stop_gradient(self.matrix)
+        )
+        offsets = self._image_offsets
+        shifts = mx.stop_gradient(self._image_shifts)
+        candidates = detached_base[..., None, :] + shifts
         dist_sq = mx.sum(candidates * candidates, axis=-1)
         best_index = mx.argmin(dist_sq, axis=-1)
-        return base + mx.stop_gradient(shifts[best_index])
+        chosen_offset = mx.stop_gradient(offsets[best_index])
+        return displacement + _matmul_3x3(chosen_offset - base_offset, self.matrix)
 
 
 @dataclass(frozen=True)

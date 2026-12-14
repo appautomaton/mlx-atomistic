@@ -80,6 +80,7 @@ class _PeriodicDensityBuilder:
     orbital_densities: tuple[mx.array, ...] | None
     symmetry_plan: _DensitySymmetryPlan | None
     density: mx.array
+    symmetry_buckets: list[mx.array | None]
 
     @classmethod
     def create(
@@ -110,6 +111,7 @@ class _PeriodicDensityBuilder:
             grid_shape=grid_shape,
             symmetry_plan=symmetry_plan,
         )
+        bucket_count = 0 if symmetry_plan is None else symmetry_plan.bucket_count
         return cls(
             results=owned_results,
             occupation=occupation,
@@ -120,6 +122,7 @@ class _PeriodicDensityBuilder:
             orbital_densities=cached_densities,
             symmetry_plan=symmetry_plan,
             density=mx.zeros(grid_shape, dtype=mx.float32),
+            symmetry_buckets=[None] * bucket_count,
         )
 
     @staticmethod
@@ -195,6 +198,18 @@ class _PeriodicDensityBuilder:
 
         for indices in _compatible_density_groups(self.states):
             self._accumulate_compatible_group(indices)
+        if self.symmetry_plan is not None:
+            self.density = self.symmetry_plan.finalize_buckets(
+                self.symmetry_buckets
+            )
+            mx.eval(self.density)
+            if self.observer is not None:
+                self.observer.record_peak_memory(
+                    "peak_temporary_bytes",
+                    (self.symmetry_plan.bucket_count + 2)
+                    * int(np.prod(self.grid_shape))
+                    * 4,
+                )
         return mx.real(self.density)
 
     def _accumulate_compatible_group(self, indices: tuple[int, ...]) -> None:
@@ -244,15 +259,13 @@ class _PeriodicDensityBuilder:
     def _symmetry_expansion_bytes(self, indices: Sequence[int]) -> int:
         if self.symmetry_plan is None:
             return 0
-        term_count = sum(
-            len(
-                self.symmetry_plan.terms_by_explicit_index[
-                    self.results[index].explicit_index
-                ]
-            )
+        buckets = {
+            self.symmetry_plan.bucket_index_by_explicit_index[
+                self.results[index].explicit_index
+            ]
             for index in indices
-        )
-        return (term_count + len(indices)) * int(np.prod(self.grid_shape)) * 4
+        }
+        return (len(buckets) + 1) * int(np.prod(self.grid_shape)) * 4
 
     def _accumulate_submission(
         self,
@@ -280,20 +293,27 @@ class _PeriodicDensityBuilder:
             batch.lane_capacity,
             vector_capacity=batch.vector_count,
         )
-        orbitals = batch.to_real()
-        orbital_density = mx.abs(orbitals) ** 2
+        unscaled = batch._to_unscaled_real()
+        real_part = mx.real(unscaled)
+        imag_part = mx.imag(unscaled)
+        orbital_density = real_part * real_part + imag_part * imag_part
+        density_scale = mx.array(
+            (batch.grid_size * batch.grid_size) / batch.volume,
+            dtype=mx.float32,
+        )
+        scaled_weights = weights * density_scale
         if self.occupation is None:
             weighted_density = mx.sum(
-                weights[:, :, None, None, None] * orbital_density,
+                scaled_weights[:, :, None, None, None] * orbital_density,
                 axis=1,
             )
         else:
-            weighted_density = weights[:, None, None, None] * mx.sum(
+            weighted_density = scaled_weights[:, None, None, None] * mx.sum(
                 orbital_density,
                 axis=1,
             )
         self._accumulate_lane_densities(indices, weighted_density)
-        mx.eval(self.density)
+        self._materialize_accumulators()
         self._record_submission(batch, estimated_transient_bytes)
 
     def _accumulate_cached_submission(
@@ -323,7 +343,7 @@ class _PeriodicDensityBuilder:
         weights = self._padded_weights(indices, capacity.lanes)
         weighted_density = weights[:, None, None, None] * densities
         self._accumulate_lane_densities(indices, weighted_density)
-        mx.eval(self.density)
+        self._materialize_accumulators()
         if self.observer is not None:
             self.observer.record_peak_memory(
                 "peak_temporary_bytes",
@@ -343,7 +363,10 @@ class _PeriodicDensityBuilder:
     ) -> mx.array:
         def integration_weight(index: int) -> float:
             if self.symmetry_plan is not None:
-                return 1.0
+                explicit_index = self.results[index].explicit_index
+                if explicit_index is None:
+                    raise RuntimeError("symmetry density requires explicit k-point indices")
+                return self.symmetry_plan.owner_weight_by_explicit_index[explicit_index]
             return self.results[index].integration_weight
 
         if self.occupation is None:
@@ -371,6 +394,14 @@ class _PeriodicDensityBuilder:
             weights = mx.concatenate([weights, mx.zeros((padding,), dtype=mx.float32)])
         return weights
 
+    def _materialize_accumulators(self) -> None:
+        if self.symmetry_plan is None:
+            mx.eval(self.density)
+            return
+        active = [bucket for bucket in self.symmetry_buckets if bucket is not None]
+        if active:
+            mx.eval(*active)
+
     def _accumulate_lane_densities(
         self,
         indices: tuple[int, ...],
@@ -379,14 +410,20 @@ class _PeriodicDensityBuilder:
         if self.symmetry_plan is None:
             self.density = self.density + mx.sum(lane_densities, axis=0)
             return
-        expanded = tuple(
-            self.symmetry_plan.expand(
-                self.results[index].explicit_index,
-                lane_densities[lane],
+        for lane, index in enumerate(indices):
+            explicit_index = self.results[index].explicit_index
+            if explicit_index is None:
+                raise ValueError("symmetry density requires explicit k-point indices")
+            bucket_index = self.symmetry_plan.bucket_index_by_explicit_index[
+                explicit_index
+            ]
+            if bucket_index is None:
+                raise ValueError("symmetry density requires an owner k-point")
+            existing = self.symmetry_buckets[bucket_index]
+            contribution = lane_densities[lane]
+            self.symmetry_buckets[bucket_index] = (
+                contribution if existing is None else existing + contribution
             )
-            for lane, index in enumerate(indices)
-        )
-        self.density = self.density + sum(expanded[1:], expanded[0])
 
     def _record_submission(
         self,

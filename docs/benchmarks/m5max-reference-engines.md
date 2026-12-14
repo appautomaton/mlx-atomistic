@@ -1,8 +1,10 @@
 # M5 Max Reference Engines
 
-This page is the current single-machine reference benchmark map for OpenMM and
-LAMMPS on the Apple M5 Max host. These are reference-engine results, not
-`mlx_atomistic` runtime performance.
+Evidence status: `historical-frozen` (captured 2026-06-01). This page records
+the single-machine reference benchmark map for OpenMM and LAMMPS on the Apple
+M5 Max host. These are reference-engine ceilings rather than `mlx_atomistic`
+runtime performance. For matched `mlx_atomistic` vs OpenMM PME comparisons,
+see the [MD performance decision ledger](./md-performance-decisions-m5max.md).
 
 ## Run Summary
 
@@ -87,11 +89,11 @@ outside-sandbox command. Sandboxed sessions can hide GPU devices or trigger
 Metal/OpenCL cleanup errors.
 
 ```bash
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py environment --json
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py openmm --dry-run --json
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py lammps --classify-only --json
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py run --seconds 30 --json
-UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
+uv run python scripts/benchmark_m5max_reference.py environment --json
+uv run python scripts/benchmark_m5max_reference.py openmm --dry-run --json
+uv run python scripts/benchmark_m5max_reference.py lammps --classify-only --json
+uv run python scripts/benchmark_m5max_reference.py run --seconds 30 --json
+uv run python scripts/benchmark_m5max_reference.py validate --manifest results/m5max-reference/manifest.json --json
 ```
 
 Amber20 inputs are external and gitignored. For this run, the official

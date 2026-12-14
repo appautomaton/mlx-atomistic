@@ -14,9 +14,9 @@ import numpy as np
 
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.metal_kernels import (
+    _pme_order5_energy_forces_from_normalized_real_grid,
     _pme_order5_forces_from_normalized_real_grid,
     pme_order5_charge_grid,
-    pme_order5_energy_forces,
 )
 from mlx_atomistic.neighbors import NeighborBlocks
 from mlx_atomistic.nonbonded import (
@@ -45,6 +45,10 @@ _COMPILED_RECIPROCAL_EVALUATORS: dict[
     object,
 ] = {}
 _COMPILED_RECIPROCAL_FORCE_EVALUATORS: dict[
+    tuple[tuple[int, int, int], int, str],
+    object,
+] = {}
+_COMPILED_RECIPROCAL_ADD_FORCE_EVALUATORS: dict[
     tuple[tuple[int, int, int], int, str],
     object,
 ] = {}
@@ -177,6 +181,9 @@ class PMEExecutionPlan:
             "_signature",
             "_cell_lengths_np",
             "_cell_lengths_mx",
+            "_inv_cell_lengths_mx",
+            "_influence_rfft",
+            "_is_gpu",
         }
     )
 
@@ -236,7 +243,10 @@ class PMEExecutionPlan:
             deconvolve_assignment=config.deconvolve_assignment,
             assignment_order=config.assignment_order,
         )
-        mx.eval(influence, *wavevectors)
+        last_axis_modes = config.mesh_shape[-1] // 2 + 1
+        influence_rfft = mx.contiguous(influence[..., :last_axis_modes])
+        inv_cell_lengths_mx = mx.array(1.0 / cell_lengths, dtype=mx.float32)
+        mx.eval(influence, influence_rfft, inv_cell_lengths_mx, *wavevectors)
         setup_seconds = time.perf_counter() - setup_started
 
         self.cell = cell
@@ -244,13 +254,16 @@ class PMEExecutionPlan:
         self.cell_lengths = tuple(float(value) for value in cell_lengths)
         self._cell_lengths_np = np.asarray(cell_lengths, dtype=np.float64)
         self._cell_lengths_mx = mx.array(cell_lengths, dtype=mx.float32)
+        self._inv_cell_lengths_mx = inv_cell_lengths_mx
         self.config = config
         self.real_cutoff = float(real_cutoff)
         self.coulomb_constant = coulomb_constant
         self.dtype = dtype_name
         self.backend = backend_name
         self.device = device
+        self._is_gpu = "gpu" in device.lower()
         self.influence = influence
+        self._influence_rfft = influence_rfft
         self.wavevectors = wavevectors
         self.grid_size = int(np.prod(config.mesh_shape, dtype=np.int64))
         self.reciprocal_modes = reciprocal_modes
@@ -1245,6 +1258,9 @@ def _pme_coulomb_reciprocal_energy_forces_virial(
             assignment_order=config.assignment_order,
             grid_size=execution_plan.grid_size,
             allow_order5_metal=True,
+            influence_rfft=execution_plan._influence_rfft,
+            inv_cell_lengths=execution_plan._inv_cell_lengths_mx,
+            is_gpu=execution_plan._is_gpu,
         )
     )
 
@@ -1258,10 +1274,21 @@ def _pme_coulomb_reciprocal_energy_forces_virial(
             deconvolve_assignment=config.deconvolve_assignment,
             assignment_order=config.assignment_order,
         )
-        potential_grid = (
-            mx.real(mx.fft.ifftn(influence * rho_hat))
-            * float(execution_plan.grid_size)
-        )
+        if rho_hat.shape[-1] != config.mesh_shape[-1]:
+            last_axis_modes = rho_hat.shape[-1]
+            potential_grid = (
+                mx.fft.irfftn(
+                    influence[..., :last_axis_modes] * rho_hat,
+                    s=config.mesh_shape,
+                    axes=(0, 1, 2),
+                )
+                * float(execution_plan.grid_size)
+            )
+        else:
+            potential_grid = (
+                mx.real(mx.fft.ifftn(influence * rho_hat))
+                * float(execution_plan.grid_size)
+            )
         return 0.5 * mx.sum(charge_grid * potential_grid)
 
     atomic_diagonal = -mx.grad(atomically_strained_energy)(
@@ -1592,6 +1619,8 @@ def _prepared_pme_reciprocal_space_forces(
     positions: mx.array,
     charges: mx.array,
     plan: PMEExecutionPlan,
+    *,
+    base_forces: mx.array | None = None,
 ) -> mx.array:
     """Evaluate only reciprocal PME forces from a validated fixed-cell plan.
 
@@ -1613,6 +1642,7 @@ def _prepared_pme_reciprocal_space_forces(
         config=plan.config,
         coulomb_constant=plan.coulomb_constant,
         plan=plan,
+        base_forces=base_forces,
     )
     return forces if forces.dtype == mx.float32 else forces.astype(mx.float32)
 
@@ -2373,34 +2403,66 @@ def _mesh_reciprocal_forces_mx(
     config: PMEConfig,
     coulomb_constant: float,
     plan: PMEExecutionPlan,
+    base_forces: mx.array | None = None,
 ) -> mx.array:
     """Evaluate the recurring reciprocal force graph without scalar energy."""
 
     del cell_lengths_np, coulomb_constant
+    has_plan = isinstance(plan, PMEExecutionPlan)
+    device_name = plan.device if has_plan else str(mx.default_device())
+    is_gpu = plan._is_gpu if has_plan else ("gpu" in device_name.lower())
+    inv_cell_lengths = plan._inv_cell_lengths_mx if has_plan else None
+    influence_rfft = plan._influence_rfft if has_plan else None
     cache_key = (
         config.mesh_shape,
         config.assignment_order,
-        str(mx.default_device()),
+        device_name,
     )
-    if (
-        "gpu" in str(mx.default_device()).lower()
-        and isinstance(plan, PMEExecutionPlan)
-        and (
+    if is_gpu and has_plan:
+        if base_forces is not None and config.assignment_order == 5:
+            if (
+                cache_key in _COMPILED_RECIPROCAL_ADD_FORCE_EVALUATORS
+                or plan.reuse_count > 1
+            ):
+                evaluator = _compiled_reciprocal_add_force_evaluator(
+                    config.mesh_shape,
+                    assignment_order=config.assignment_order,
+                    device_name=device_name,
+                )
+                return evaluator(
+                    positions,
+                    charges,
+                    cell_lengths,
+                    inv_cell_lengths,
+                    influence_rfft,
+                    base_forces,
+                )
+        elif (
             cache_key in _COMPILED_RECIPROCAL_FORCE_EVALUATORS
             or plan.reuse_count > 1
-        )
-    ):
-        evaluator = _compiled_reciprocal_force_evaluator(
-            config.mesh_shape,
-            assignment_order=config.assignment_order,
-        )
-        return evaluator(
-            positions,
-            charges,
-            cell_lengths,
-            plan.influence,
-            *plan.wavevectors,
-        )
+        ):
+            evaluator = _compiled_reciprocal_force_evaluator(
+                config.mesh_shape,
+                assignment_order=config.assignment_order,
+                device_name=device_name,
+            )
+            if config.assignment_order == 5:
+                forces = evaluator(
+                    positions,
+                    charges,
+                    cell_lengths,
+                    inv_cell_lengths,
+                    influence_rfft,
+                )
+            else:
+                forces = evaluator(
+                    positions,
+                    charges,
+                    cell_lengths,
+                    plan.influence,
+                    *plan.wavevectors,
+                )
+            return forces if base_forces is None else base_forces + forces
 
     _, forces, _, _ = _mesh_reciprocal_energy_forces_core_mx(
         positions,
@@ -2411,8 +2473,12 @@ def _mesh_reciprocal_forces_mx(
         mesh_shape=config.mesh_shape,
         assignment_order=config.assignment_order,
         grid_size=plan.grid_size,
-        allow_order5_metal=isinstance(plan, PMEExecutionPlan),
+        allow_order5_metal=has_plan,
         include_energy=False,
+        influence_rfft=influence_rfft,
+        inv_cell_lengths=inv_cell_lengths,
+        base_forces=base_forces,
+        is_gpu=is_gpu,
     )
     return forces
 
@@ -2430,15 +2496,20 @@ def _mesh_reciprocal_energy_forces_mx(
 ) -> tuple[mx.array, mx.array, dict[str, float | int] | None]:
     # Validation already folded these host values into ``plan``.
     del cell_lengths_np, coulomb_constant
+    has_plan = isinstance(plan, PMEExecutionPlan)
+    device_name = plan.device if has_plan else str(mx.default_device())
+    is_gpu = plan._is_gpu if has_plan else ("gpu" in device_name.lower())
+    inv_cell_lengths = plan._inv_cell_lengths_mx if has_plan else None
+    influence_rfft = plan._influence_rfft if has_plan else None
     cache_key = (
         config.mesh_shape,
         config.assignment_order,
-        str(mx.default_device()),
+        device_name,
     )
     if (
         not return_mesh_info
-        and "gpu" in str(mx.default_device()).lower()
-        and isinstance(plan, PMEExecutionPlan)
+        and is_gpu
+        and has_plan
         and (
             cache_key in _COMPILED_RECIPROCAL_EVALUATORS
             or plan.reuse_count > 1
@@ -2447,14 +2518,24 @@ def _mesh_reciprocal_energy_forces_mx(
         evaluator = _compiled_reciprocal_evaluator(
             config.mesh_shape,
             assignment_order=config.assignment_order,
+            device_name=device_name,
         )
-        energy, forces = evaluator(
-            positions,
-            charges,
-            cell_lengths,
-            plan.influence,
-            *plan.wavevectors,
-        )
+        if config.assignment_order == 5:
+            energy, forces = evaluator(
+                positions,
+                charges,
+                cell_lengths,
+                inv_cell_lengths,
+                influence_rfft,
+            )
+        else:
+            energy, forces = evaluator(
+                positions,
+                charges,
+                cell_lengths,
+                plan.influence,
+                *plan.wavevectors,
+            )
         return energy, forces, None
 
     energy, forces, charge_grid, _ = _mesh_reciprocal_energy_forces_core_mx(
@@ -2466,7 +2547,10 @@ def _mesh_reciprocal_energy_forces_mx(
         mesh_shape=config.mesh_shape,
         assignment_order=config.assignment_order,
         grid_size=plan.grid_size,
-        allow_order5_metal=isinstance(plan, PMEExecutionPlan),
+        allow_order5_metal=has_plan,
+        influence_rfft=influence_rfft,
+        inv_cell_lengths=inv_cell_lengths,
+        is_gpu=is_gpu,
     )
     if not return_mesh_info:
         return energy, forces, None
@@ -2490,18 +2574,26 @@ def _mesh_reciprocal_energy_forces_core_mx(
     cell_lengths: mx.array,
     *,
     influence: mx.array,
-    wavevectors: tuple[mx.array, mx.array, mx.array],
+    wavevectors: tuple[mx.array, mx.array, mx.array] | None,
     mesh_shape: tuple[int, int, int],
     assignment_order: int,
     grid_size: int,
     allow_order5_metal: bool,
     include_energy: bool = True,
+    influence_rfft: mx.array | None = None,
+    inv_cell_lengths: mx.array | None = None,
+    base_forces: mx.array | None = None,
+    is_gpu: bool | None = None,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    gpu_active = (
+        "gpu" in str(mx.default_device()).lower()
+        if is_gpu is None
+        else is_gpu
+    )
     use_order5_metal = (
         allow_order5_metal
-        and
-        assignment_order == 5
-        and "gpu" in str(mx.default_device()).lower()
+        and assignment_order == 5
+        and gpu_active
     )
     if use_order5_metal:
         charge_grid = pme_order5_charge_grid(
@@ -2509,49 +2601,69 @@ def _mesh_reciprocal_energy_forces_core_mx(
             charges,
             cell_lengths,
             mesh_shape,
+            inv_cell_lengths=inv_cell_lengths,
         )
-    else:
-        charge_grid = _assign_charges_bspline_mx(
-            positions,
-            charges,
-            cell_lengths,
-            mesh_shape,
-            assignment_order=assignment_order,
+        rfft_influence = (
+            influence[..., : mesh_shape[-1] // 2 + 1]
+            if influence_rfft is None
+            else influence_rfft
         )
-    if use_order5_metal and not include_energy:
-        last_axis_modes = mesh_shape[-1] // 2 + 1
         rho_hat = mx.fft.rfftn(charge_grid)
-        phi_hat = influence[..., :last_axis_modes] * rho_hat
+        phi_hat = rfft_influence * rho_hat
         potential_grid = mx.fft.irfftn(
             phi_hat,
             s=mesh_shape,
             axes=(0, 1, 2),
         )
-        energy = mx.array(0.0, dtype=mx.float32)
-        forces = _pme_order5_forces_from_normalized_real_grid(
-            positions,
-            charges,
-            potential_grid,
-            cell_lengths,
-        )
-        return energy, forces, charge_grid, rho_hat
-    rho_hat = mx.fft.fftn(charge_grid)
-    phi_hat = influence * rho_hat
-    if use_order5_metal:
         if include_energy:
-            potential_grid = mx.real(mx.fft.ifftn(phi_hat)) * float(grid_size)
-            energy, forces = pme_order5_energy_forces(
+            energy, forces = _pme_order5_energy_forces_from_normalized_real_grid(
                 positions,
                 charges,
                 potential_grid,
                 cell_lengths,
+                inv_cell_lengths=inv_cell_lengths,
+            )
+            if base_forces is not None:
+                forces = base_forces + forces
+        else:
+            energy = mx.array(0.0, dtype=mx.float32)
+            forces = _pme_order5_forces_from_normalized_real_grid(
+                positions,
+                charges,
+                potential_grid,
+                cell_lengths,
+                inv_cell_lengths=inv_cell_lengths,
+                base_forces=base_forces,
             )
         return energy, forces, charge_grid, rho_hat
-    field_grids = [
-        mx.real(mx.fft.ifftn((-1j * k_axis) * phi_hat)) * float(grid_size)
-        for k_axis in wavevectors
-    ]
-    field_grid = mx.stack(field_grids, axis=-1)
+
+    charge_grid = _assign_charges_bspline_mx(
+        positions,
+        charges,
+        cell_lengths,
+        mesh_shape,
+        assignment_order=assignment_order,
+    )
+    rho_hat = mx.fft.fftn(charge_grid)
+    phi_hat = influence * rho_hat
+    assert wavevectors is not None
+    kx, ky, kz = wavevectors
+    field_hat = mx.stack(
+        (
+            (-1j * kx) * phi_hat,
+            (-1j * ky) * phi_hat,
+            (-1j * kz) * phi_hat,
+        ),
+        axis=0,
+    )
+    field_grid = (
+        mx.moveaxis(
+            mx.real(mx.fft.ifftn(field_hat, axes=(-3, -2, -1))),
+            0,
+            -1,
+        )
+        * float(grid_size)
+    )
     field_at_atoms = _interpolate_bspline_mx(
         positions,
         field_grid,
@@ -2570,6 +2682,8 @@ def _mesh_reciprocal_energy_forces_core_mx(
     else:
         energy = mx.array(0.0, dtype=mx.float32)
     forces = charges[:, None] * field_at_atoms
+    if base_forces is not None:
+        forces = base_forces + forces
     return energy, forces, charge_grid, rho_hat
 
 
@@ -2577,18 +2691,50 @@ def _compiled_reciprocal_force_evaluator(
     mesh_shape: tuple[int, int, int],
     *,
     assignment_order: int,
+    device_name: str | None = None,
 ):
     """Return a cached compiled reciprocal PME force-only graph."""
 
+    resolved_device = str(mx.default_device()) if device_name is None else device_name
     cache_key = (
         mesh_shape,
         assignment_order,
-        str(mx.default_device()),
+        resolved_device,
     )
     cached = _COMPILED_RECIPROCAL_FORCE_EVALUATORS.get(cache_key)
     if cached is not None:
         return cached
     grid_size = int(np.prod(mesh_shape, dtype=np.int64))
+    is_gpu = "gpu" in resolved_device.lower()
+
+    if assignment_order == 5 and is_gpu:
+        def evaluate_order5(
+            positions: mx.array,
+            charges: mx.array,
+            cell_lengths: mx.array,
+            inv_cell_lengths: mx.array,
+            influence_rfft: mx.array,
+        ) -> mx.array:
+            _, forces, _, _ = _mesh_reciprocal_energy_forces_core_mx(
+                positions,
+                charges,
+                cell_lengths,
+                influence=influence_rfft,
+                wavevectors=None,
+                mesh_shape=mesh_shape,
+                assignment_order=5,
+                grid_size=grid_size,
+                allow_order5_metal=True,
+                include_energy=False,
+                influence_rfft=influence_rfft,
+                inv_cell_lengths=inv_cell_lengths,
+                is_gpu=True,
+            )
+            return forces
+
+        compiled = mx.compile(evaluate_order5)
+        _COMPILED_RECIPROCAL_FORCE_EVALUATORS[cache_key] = compiled
+        return compiled
 
     def evaluate(
         positions: mx.array,
@@ -2610,6 +2756,7 @@ def _compiled_reciprocal_force_evaluator(
             grid_size=grid_size,
             allow_order5_metal=True,
             include_energy=False,
+            is_gpu=is_gpu,
         )
         return forces
 
@@ -2618,20 +2765,102 @@ def _compiled_reciprocal_force_evaluator(
     return compiled
 
 
+def _compiled_reciprocal_add_force_evaluator(
+    mesh_shape: tuple[int, int, int],
+    *,
+    assignment_order: int,
+    device_name: str | None = None,
+):
+    """Return a cached compiled order-five force graph with base-force epilogue."""
+
+    resolved_device = str(mx.default_device()) if device_name is None else device_name
+    cache_key = (
+        mesh_shape,
+        assignment_order,
+        resolved_device,
+    )
+    cached = _COMPILED_RECIPROCAL_ADD_FORCE_EVALUATORS.get(cache_key)
+    if cached is not None:
+        return cached
+    grid_size = int(np.prod(mesh_shape, dtype=np.int64))
+
+    def evaluate_add_order5(
+        positions: mx.array,
+        charges: mx.array,
+        cell_lengths: mx.array,
+        inv_cell_lengths: mx.array,
+        influence_rfft: mx.array,
+        base_forces: mx.array,
+    ) -> mx.array:
+        _, forces, _, _ = _mesh_reciprocal_energy_forces_core_mx(
+            positions,
+            charges,
+            cell_lengths,
+            influence=influence_rfft,
+            wavevectors=None,
+            mesh_shape=mesh_shape,
+            assignment_order=5,
+            grid_size=grid_size,
+            allow_order5_metal=True,
+            include_energy=False,
+            influence_rfft=influence_rfft,
+            inv_cell_lengths=inv_cell_lengths,
+            base_forces=base_forces,
+            is_gpu=True,
+        )
+        return forces
+
+    compiled = mx.compile(evaluate_add_order5)
+    _COMPILED_RECIPROCAL_ADD_FORCE_EVALUATORS[cache_key] = compiled
+    return compiled
+
+
 def _compiled_reciprocal_evaluator(
     mesh_shape: tuple[int, int, int],
     *,
     assignment_order: int,
+    device_name: str | None = None,
 ):
+    resolved_device = str(mx.default_device()) if device_name is None else device_name
     cache_key = (
         mesh_shape,
         assignment_order,
-        str(mx.default_device()),
+        resolved_device,
     )
     cached = _COMPILED_RECIPROCAL_EVALUATORS.get(cache_key)
     if cached is not None:
         return cached
     grid_size = int(np.prod(mesh_shape, dtype=np.int64))
+    is_gpu = "gpu" in resolved_device.lower()
+
+    if assignment_order == 5 and is_gpu:
+        def evaluate_order5(
+            positions: mx.array,
+            charges: mx.array,
+            cell_lengths: mx.array,
+            inv_cell_lengths: mx.array,
+            influence_rfft: mx.array,
+        ) -> tuple[mx.array, mx.array]:
+            energy, forces, _, _ = _mesh_reciprocal_energy_forces_core_mx(
+                positions,
+                charges,
+                cell_lengths,
+                influence=influence_rfft,
+                wavevectors=None,
+                mesh_shape=mesh_shape,
+                assignment_order=5,
+                grid_size=grid_size,
+                allow_order5_metal=True,
+                include_energy=True,
+                influence_rfft=influence_rfft,
+                inv_cell_lengths=inv_cell_lengths,
+                is_gpu=True,
+            )
+            return energy, forces
+
+        compiled = mx.compile(evaluate_order5)
+        _COMPILED_RECIPROCAL_EVALUATORS[cache_key] = compiled
+        return compiled
 
     def evaluate(
         positions: mx.array,
@@ -2652,6 +2881,7 @@ def _compiled_reciprocal_evaluator(
             assignment_order=assignment_order,
             grid_size=grid_size,
             allow_order5_metal=True,
+            is_gpu=is_gpu,
         )
         return energy, forces
 

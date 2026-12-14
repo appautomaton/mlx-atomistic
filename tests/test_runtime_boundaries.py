@@ -423,6 +423,7 @@ def test_dist_content_checker_rejects_documented_forbidden_surfaces(tmp_path):
     forbidden_members = [
         "mlx_atomistic-0.0.1/.github/workflow.yml",
         "mlx_atomistic-0.0.1/.coverage",
+        "mlx_atomistic-0.0.1/.DS_Store",
         "mlx_atomistic-0.0.1/.venv/bin/python",
         "mlx_atomistic-0.0.1/artifacts/report.json",
         "mlx_atomistic-0.0.1/docs/index.md",
@@ -454,6 +455,7 @@ def test_dist_content_checker_rejects_documented_forbidden_surfaces(tmp_path):
     for expected in [
         ".github",
         ".coverage",
+        ".DS_Store",
         ".venv",
         "artifacts",
         "docs",
@@ -541,3 +543,113 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     assert "`reference`, `data`, `gpu`, `perf`" in agents_doc
     assert "scripts/sync_site_docs.py" in agents_doc
     assert "never maintain those copies by hand" in agents_doc
+
+
+def test_importing_package_stays_lazy_and_caches_resolved_exports():
+    code = """
+import sys
+import mlx_atomistic
+
+eager_forbidden = [
+    "mlx_atomistic.md",
+    "mlx_atomistic.metal_kernels",
+    "mlx_atomistic.dft",
+    "mlx_atomistic.forcefields",
+]
+loaded_before = [name for name in eager_forbidden if name in sys.modules]
+assert loaded_before == [], loaded_before
+assert isinstance(mlx_atomistic.__version__, str) and mlx_atomistic.__version__
+
+assert "simulate_nvt" not in mlx_atomistic.__dict__
+simulate_nvt = mlx_atomistic.simulate_nvt
+assert "mlx_atomistic.md" in sys.modules
+assert "mlx_atomistic.dft" not in sys.modules
+assert mlx_atomistic.__dict__["simulate_nvt"] is simulate_nvt
+assert mlx_atomistic.simulate_nvt is simulate_nvt
+
+assert "PeriodicSCFConfig" not in mlx_atomistic.__dict__
+periodic_scf_config = mlx_atomistic.PeriodicSCFConfig
+assert "mlx_atomistic.dft" in sys.modules
+assert mlx_atomistic.__dict__["PeriodicSCFConfig"] is periodic_scf_config
+assert mlx_atomistic.PeriodicSCFConfig is periodic_scf_config
+
+# Guard against submodule import shadowing an identically named DFT export.
+from mlx_atomistic.dft import PERIODIC_DENSITY_VOLUME_SCHEMA, periodic_density_volume
+
+assert isinstance(PERIODIC_DENSITY_VOLUME_SCHEMA, str)
+assert callable(periodic_density_volume)
+assert callable(mlx_atomistic.dft.periodic_density_volume)
+
+for module in (mlx_atomistic, mlx_atomistic.dft):
+    try:
+        getattr(module, "_nonexistent_lazy_symbol_check")
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError(f"{module.__name__} failed to raise AttributeError")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_all_public_exports_resolve_and_match_dir():
+    import mlx_atomistic
+    import mlx_atomistic.dft
+
+    expected_new_dft = {
+        "GammaCenteredGrid",
+        "PeriodicCollinearSpinConfig",
+        "PeriodicDensityVolume",
+        "PeriodicFermiDiracSmearing",
+        "PeriodicPhononConfig",
+        "PeriodicUPFNonlocalOperator",
+        "ProductionSpinPBEExchangeCorrelation",
+        "assemble_periodic_phonons",
+        "compare_periodic_convergence",
+        "evaluate_periodic_phonon_sample",
+        "periodic_analytic_stress",
+        "periodic_density_of_states",
+        "periodic_ewald_stress",
+        "plan_periodic_phonon_displacements",
+        "reduce_kpoint_mesh_by_symmetry",
+        "run_periodic_band_structure",
+        "unfold_periodic_band_structure",
+    }
+    expected_new_md = {
+        "LangevinThermostat",
+        "LennardJonesPotential",
+        "MonteCarloBarostat",
+        "NeighborListManager",
+        "NoseHooverThermostat",
+        "SimulationConfig",
+        "simulate_npt",
+        "simulate_nve",
+        "simulate_nvt",
+    }
+
+    root_all = set(mlx_atomistic.__all__)
+    dft_all = set(mlx_atomistic.dft.__all__)
+    assert expected_new_dft.issubset(dft_all)
+    assert expected_new_dft.issubset(root_all)
+    assert expected_new_md.issubset(root_all)
+    assert root_all == set(mlx_atomistic._EXPORTS) | {"__version__"}
+    assert dft_all == set(mlx_atomistic.dft._EXPORTS)
+
+    root_dir = set(dir(mlx_atomistic))
+    dft_dir = set(dir(mlx_atomistic.dft))
+    assert root_all.issubset(root_dir)
+    assert dft_all.issubset(dft_dir)
+
+    for name in mlx_atomistic.__all__:
+        assert getattr(mlx_atomistic, name) is not None
+    for name in mlx_atomistic.dft.__all__:
+        assert getattr(mlx_atomistic.dft, name) is not None
+    assert callable(mlx_atomistic.dft.periodic_density_volume)
+

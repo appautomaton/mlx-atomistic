@@ -46,6 +46,7 @@ class _DavidsonApplicationTicket:
     observer: RuntimeObserver | None
     purpose: Literal["initial", "correction", "direct_validation"] = "initial"
     capture_orbital_density: bool = False
+    validated_finite: bool = False
 
 
 _DavidsonSubmissionCallback = Callable[
@@ -167,6 +168,19 @@ class _DavidsonScheduler:
             )
         return (*self._physical_group_key(ticket), shape)
 
+    def _bounded_lane_capacity(self, lane_count: int) -> int:
+        if lane_count >= self.batch_cap:
+            return self.batch_cap
+        bucket = next(
+            (
+                value
+                for value in self._policy.LANE_CAPACITY_BUCKETS
+                if value >= lane_count
+            ),
+            self.batch_cap,
+        )
+        return min(bucket, _finite_lane_capacity(lane_count, self.batch_cap))
+
     def bind(self, tickets: Sequence[_DavidsonApplicationTicket]) -> None:
         """Freeze compatible submission capacities for one Davidson solve."""
 
@@ -182,15 +196,26 @@ class _DavidsonScheduler:
             vector_capacity = max(
                 max(ticket.n_bands, ticket.vectors.vector_count) for ticket in compatible
             )
+            group_lane_capacity = self._bounded_lane_capacity(len(states))
             for indices, capacity in _stable_compact_capacity_groups(
                 states,
                 range(len(states)),
-                lane_capacity=self.batch_cap,
+                lane_capacity=group_lane_capacity,
                 vector_capacity=vector_capacity,
                 max_padding_fraction=self.max_padding_fraction,
             ):
+                clamped_lanes = self._bounded_lane_capacity(len(indices))
+                group_capacity = (
+                    capacity
+                    if clamped_lanes == capacity.lanes
+                    else _CompactBatchCapacity(
+                        lanes=clamped_lanes,
+                        vectors=capacity.vectors,
+                        active=capacity.active,
+                    )
+                )
                 for index in indices:
-                    self._capacity_by_lane[compatible[index].lane_id] = capacity
+                    self._capacity_by_lane[compatible[index].lane_id] = group_capacity
 
     def apply(
         self,
@@ -250,7 +275,7 @@ class _DavidsonScheduler:
             raise ValueError(msg)
         seen: set[str] = set()
         failures: dict[str, Exception] = {}
-        validated: list[tuple[_DavidsonApplicationTicket, mx.array]] = []
+        validated: list[tuple[_DavidsonApplicationTicket, mx.array | None]] = []
         for ticket in tickets:
             if ticket.lane_id in seen:
                 msg = f"duplicate Davidson scheduler lane: {ticket.lane_id!r}"
@@ -265,21 +290,30 @@ class _DavidsonScheduler:
         ready: list[_DavidsonApplicationTicket] = []
         if not validated:
             return ready, failures
-        try:
-            mx.eval(*(finite for _, finite in validated))
-        except Exception as error:
-            failure = _detached_failure(error)
-            failures.update({ticket.lane_id: failure for ticket, _ in validated})
-            return ready, failures
+        unchecked = [
+            (ticket, finite) for ticket, finite in validated if finite is not None
+        ]
+        if unchecked:
+            try:
+                mx.eval(*(finite for _, finite in unchecked))
+            except Exception as error:
+                failure = _detached_failure(error)
+                failures.update({ticket.lane_id: failure for ticket, _ in unchecked})
+                for ticket, finite in validated:
+                    if finite is None:
+                        ready.append(ticket)
+                return ready, failures
         for ticket, finite in validated:
-            if bool(finite):
+            if finite is None or bool(finite):
                 ready.append(ticket)
             else:
-                failures[ticket.lane_id] = ValueError("Davidson application block must be finite")
+                failures[ticket.lane_id] = ValueError(
+                    "Davidson application block must be finite"
+                )
         return ready, failures
 
     @staticmethod
-    def _validate_ticket(ticket: _DavidsonApplicationTicket) -> mx.array:
+    def _validate_ticket(ticket: _DavidsonApplicationTicket) -> mx.array | None:
         if ticket.purpose not in {"initial", "correction", "direct_validation"}:
             msg = "Davidson application purpose is invalid"
             raise ValueError(msg)
@@ -298,6 +332,8 @@ class _DavidsonScheduler:
         if ticket.vectors.kind != "coefficients":
             msg = "Davidson scheduler accepts coefficient blocks only"
             raise ValueError(msg)
+        if ticket.validated_finite:
+            return None
         return mx.all(mx.isfinite(ticket.vectors.values))
 
     def _compatible_batches(

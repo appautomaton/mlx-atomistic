@@ -216,6 +216,7 @@ def test_periodic_upf_local_transform_matches_qe_gth_oracle():
 
 
 def test_periodic_upf_local_force_matches_qe_gth_oracle(monkeypatch):
+    periodic_upf._clear_upf_spline_cache()
     gth, upf = _matched_gth_and_numerical_upf()
     grid = RealSpaceGrid((8, 8, 8), (8.0, 8.0, 8.0))
     basis = PlaneWaveBasis(grid, 4.0)
@@ -226,7 +227,7 @@ def test_periodic_upf_local_force_matches_qe_gth_oracle(monkeypatch):
         + 0.004 * np.cos(2.0 * np.pi * coordinates[..., 0] / 8.0)
         + 0.003 * np.sin(2.0 * np.pi * coordinates[..., 1] / 8.0)
     ).astype(np.float32)
-    transform = periodic_upf._upf_local_radial_transform
+    transform = periodic_upf._upf_local_short_range_radial_transform
     transform_calls = 0
 
     def observed_transform(*args, **kwargs):
@@ -236,7 +237,7 @@ def test_periodic_upf_local_force_matches_qe_gth_oracle(monkeypatch):
 
     monkeypatch.setattr(
         periodic_upf,
-        "_upf_local_radial_transform",
+        "_upf_local_short_range_radial_transform",
         observed_transform,
     )
 
@@ -272,7 +273,7 @@ def test_periodic_upf_identity_is_content_bound_and_path_independent(tmp_path):
     assert system(first_path).fingerprint != system(changed_path).fingerprint
 
 
-@pytest.mark.parametrize("angular_momentum", (0, 1, 2))
+@pytest.mark.parametrize("angular_momentum", (0, 1, 2, 3))
 def test_upf_nonlocal_radial_transform_matches_analytic_oracle(
     angular_momentum,
 ):
@@ -310,27 +311,119 @@ def test_upf_nonlocal_radial_transform_matches_analytic_oracle(
     np.testing.assert_allclose(observed, expected, rtol=2.0e-11, atol=2.0e-12)
 
 
-def test_periodic_upf_batches_radial_setup_by_q_and_angular_channel(monkeypatch):
-    grid = RealSpaceGrid((12, 12, 12), (8.0, 8.0, 8.0))
-    basis = PlaneWaveBasis(grid, 8.0)
-    pseudo = _synthetic_periodic_upf()
-    calls = []
-    original = periodic_upf.spherical_jn
-
-    def observed_spherical_jn(angular_momentum, values):
-        calls.append((angular_momentum, values.shape[0]))
-        return original(angular_momentum, values)
-
-    monkeypatch.setattr(periodic_upf, "spherical_jn", observed_spherical_jn)
-    operator = PeriodicUPFNonlocalOperator(
-        pseudo,
-        basis,
-        ((1.0, 2.0, 3.0),),
+def test_upf_radial_spline_table_matches_simpson_oracle_across_spdf_and_caches(
+    monkeypatch,
+):
+    periodic_upf._clear_upf_spline_cache()
+    _gth, local_upf = _matched_gth_and_numerical_upf()
+    radii = local_upf.local_grid.radii
+    projectors = tuple(
+        NonlocalProjectorData(
+            angular_momentum=l_value,
+            values=tuple(radii ** (l_value + 1) * np.exp(-0.75 * radii**2)),
+            radial_grid=local_upf.local_grid,
+            metadata={"radial_representation": "r_beta"},
+        )
+        for l_value in (0, 1, 2, 3)
     )
+    pseudo = replace(
+        local_upf,
+        nonlocal_projectors=projectors,
+        nonlocal_coupling_matrix=tuple(
+            tuple(0.8 if i == j else 0.0 for j in range(4)) for i in range(4)
+        ),
+        metadata={
+            "version": "synthetic-spdf-v1",
+            "pseudo_type": "NC",
+            "relativistic": "scalar",
+            "functional": "PBE",
+            "is_ultrasoft": False,
+            "is_paw": False,
+            "has_so": False,
+            "core_correction": False,
+        },
+    )
+    assert pseudo.periodic_upf_compatible is True
+    calls: list[int] = []
+    original_spherical_jn = periodic_upf.spherical_jn
 
-    assert [angular_momentum for angular_momentum, _size in calls] == [0, 1, 2]
-    assert max(size for _angular_momentum, size in calls) < basis.active_count
-    operator.close()
+    def counted_spherical_jn(angular_momentum, values):
+        calls.append(angular_momentum)
+        return original_spherical_jn(angular_momentum, values)
+
+    monkeypatch.setattr(periodic_upf, "spherical_jn", counted_spherical_jn)
+    grid = RealSpaceGrid((8, 8, 8), (8.0, 8.0, 8.0))
+    basis_a = PlaneWaveBasis.from_reduced_kpoint(grid, 4.0, (0.0, 0.0, 0.0))
+    basis_b = PlaneWaveBasis.from_reduced_kpoint(grid, 4.0, (0.25, 0.125, -0.25))
+
+    op_a = PeriodicUPFNonlocalOperator(pseudo, basis_a, ((1.0, 2.0, 3.0),))
+    first_build_calls = list(calls)
+    op_b = PeriodicUPFNonlocalOperator(pseudo, basis_b, ((1.0, 2.0, 3.0),))
+    assert set(first_build_calls) == {0, 1, 2, 3}
+    assert len(calls) == len(first_build_calls)
+
+    # Verify float64 and float32 parity against direct Simpson oracles across s, p, d, f.
+    q_test = np.linspace(0.0, 7.5, 509, dtype=np.float64)
+    table = periodic_upf._get_upf_radial_spline_table(
+        pseudo,
+        7.5,
+        need_local=True,
+        need_nonlocal=True,
+    )
+    local_spline = table.evaluate_local_np(q_test, volume=grid.volume)
+    local_oracle = periodic_upf._upf_local_radial_transform(
+        pseudo,
+        q_test,
+        volume=grid.volume,
+    )
+    np.testing.assert_allclose(local_spline, local_oracle, atol=1.0e-8, rtol=1.0e-8)
+
+    proj_spline = table.evaluate_projectors_np(q_test, volume=grid.volume)
+    proj_oracle = periodic_upf._upf_projector_radial_transforms(
+        projectors,
+        q_test,
+        volume=grid.volume,
+    )
+    for observed_p, expected_p in zip(proj_spline, proj_oracle, strict=True):
+        np.testing.assert_allclose(observed_p, expected_p, atol=1.0e-8, rtol=1.0e-8)
+
+    # Verify MLX evaluation and reverse-mode AD at q = 0 produce zero NaNs.
+    q_mx = mx.array(q_test.astype(np.float32))
+    proj_mx = table.evaluate_projectors_mx(q_mx, mx.array(grid.volume, dtype=mx.float32))
+    local_mx = table.evaluate_local_mx(q_mx * q_mx, mx.array(grid.volume, dtype=mx.float32))
+    mx.eval(proj_mx, local_mx)
+    np.testing.assert_allclose(
+        np.asarray(proj_mx, dtype=np.float64),
+        np.asarray(proj_oracle, dtype=np.float64),
+        atol=5.0e-7,
+        rtol=5.0e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(local_mx, dtype=np.float64),
+        local_oracle,
+        atol=5.0e-7,
+        rtol=5.0e-6,
+    )
+    grad_local = mx.grad(
+        lambda g2: mx.sum(table.evaluate_local_mx(g2, mx.array(grid.volume, dtype=mx.float32)))
+    )(mx.array([0.0, 0.25, 4.0], dtype=mx.float32))
+    grad_proj = mx.grad(
+        lambda q: mx.sum(table.evaluate_projectors_mx(q, mx.array(grid.volume, dtype=mx.float32)))
+    )(mx.array([0.0, 0.5, 2.0], dtype=mx.float32))
+    mx.eval(grad_local, grad_proj)
+    assert np.isfinite(np.asarray(grad_local)).all()
+    assert np.isfinite(np.asarray(grad_proj)).all()
+
+    # Requesting a larger q_max automatically grows the cached spline table.
+    grown = periodic_upf._get_upf_radial_spline_table(
+        pseudo,
+        table.q_max + 2.0,
+        need_nonlocal=True,
+    )
+    assert grown.q_max >= table.q_max + 2.0
+    assert len(calls) > len(first_build_calls)
+    op_a.close()
+    op_b.close()
 
 
 def test_periodic_upf_nonlocal_is_hermitian_and_preserves_full_dij():
@@ -627,26 +720,125 @@ def test_periodic_scf_rejects_mixed_pseudopotential_formats_before_execution():
         )
 
 
-def test_periodic_upf_stress_fails_closed_before_electronic_work():
+def test_periodic_upf_analytic_and_fd_stress_agree_and_reject_unsupported_upf():
+    from mlx_atomistic.core import Cell
+    from mlx_atomistic.dft import PeriodicStressConfig
+
+    pseudo = _synthetic_periodic_upf()
+    cell = Cell.triclinic(
+        (
+            (6.0, 0.0, 0.0),
+            (0.5, 5.8, 0.0),
+            (0.2, 0.4, 6.2),
+        )
+    )
+    positions = np.asarray(((0.2, 0.3, 0.4),), dtype=np.float64) @ np.asarray(
+        cell.matrix, dtype=np.float64
+    )
+    system = PeriodicDFTSystem(cell, (6, 6, 6), positions, pseudo)
+    mesh = KPointMesh(
+        [KPoint((0.0, 0.0, 0.0), coordinate_system="reduced")]
+    )
+    scf_config = PeriodicSCFConfig(
+        max_iterations=30,
+        density_tolerance=2.0e-4,
+        energy_tolerance=2.0e-5,
+        orbital_tolerance=2.0e-4,
+    )
+    fd = periodic_finite_difference_stress(
+        system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=scf_config,
+    )
+    analytic = periodic_analytic_stress(
+        system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=mesh,
+        n_bands=2,
+        config=PeriodicStressConfig(mode="symmetric"),
+        scf_config=scf_config,
+        base_result=fd.base_scf,
+    )
+
+    assert analytic.method == "analytic"
+    assert set(analytic.base_energy_by_term) == {
+        "kinetic",
+        "local_upf",
+        "nonlocal_upf",
+        "hartree",
+        "xc",
+        "ion_ewald",
+        "entropy_correction",
+        "stationary_reference_correction",
+        "total",
+    }
+    np.testing.assert_allclose(analytic.stress, fd.stress, atol=1.0e-5, rtol=1.0e-3)
+    assert analytic.pressure == pytest.approx(fd.pressure, abs=5.0e-6)
+
+    unsupported = replace(
+        pseudo,
+        metadata={**pseudo.metadata, "is_paw": True},
+    )
+    bad_system = PeriodicDFTSystem((6.0, 6.0, 6.0), (6, 6, 6), ((3.0, 3.0, 3.0),), unsupported)
+    for evaluator in (periodic_analytic_stress, periodic_finite_difference_stress):
+        with pytest.raises(ValueError, match="scalar norm-conserving"):
+            evaluator(
+                bad_system,
+                cutoff_hartree=2.0,
+                kpoint_mesh=mesh,
+                n_bands=2,
+            )
+
+
+def test_periodic_upf_collinear_spin_scf_and_forces():
+    from mlx_atomistic.dft import PeriodicCollinearSpinConfig
+
     pseudo = _synthetic_periodic_upf()
     system = PeriodicDFTSystem(
         (6.0, 6.0, 6.0),
         (6, 6, 6),
-        ((3.0, 3.0, 3.0),),
+        ((2.2, 3.0, 3.0), (3.8, 3.0, 3.0)),
         pseudo,
     )
     mesh = KPointMesh(
         [KPoint((0.0, 0.0, 0.0), coordinate_system="reduced")]
     )
+    result = run_periodic_scf(
+        system,
+        cutoff_hartree=2.0,
+        kpoint_mesh=mesh,
+        n_bands=5,
+        config=PeriodicSCFConfig(
+            max_iterations=40,
+            min_iterations=2,
+            density_tolerance=5.0e-4,
+            energy_tolerance=5.0e-4,
+            orbital_tolerance=5.0e-4,
+            mixing_beta=0.35,
+            mixer="diis",
+            spin=PeriodicCollinearSpinConfig(
+                mode="fixed_magnetization",
+                magnetization=2.0,
+            ),
+            davidson=PeriodicDavidsonConfig(
+                max_iterations=25,
+                tolerance=1.0e-4,
+                max_subspace_size=20,
+            ),
+        ),
+    )
 
-    for evaluator in (periodic_analytic_stress, periodic_finite_difference_stress):
-        with pytest.raises(ValueError, match="requires GTH input"):
-            evaluator(
-                system,
-                cutoff_hartree=2.0,
-                kpoint_mesh=mesh,
-                n_bands=2,
-            )
+    assert result.converged
+    assert len(result.spin_channels) == 2
+    assert result.electron_count == pytest.approx(8.0, abs=1.0e-4)
+    assert result.integrated_magnetization == pytest.approx(2.0, abs=1.0e-4)
+    forces = periodic_scf_forces(system, result)
+    assert forces.provenance["pseudopotential_format"] == "upf"
+    assert np.isfinite(np.asarray(forces.forces)).all()
+    np.testing.assert_allclose(forces.net_force, (0.0, 0.0, 0.0), atol=5.0e-4)
 
 
 def test_periodic_upf_checkpoint_contract_is_content_bound():
@@ -690,10 +882,11 @@ def test_periodic_upf_checkpoint_contract_is_content_bound():
     assert contracts[0] != contracts[1]
 
 
-def test_upf_local_coefficients_deduplicate_q_shells_without_precision_loss(
+def test_upf_local_coefficients_reuse_cached_spline_without_precision_loss(
     tmp_path,
     monkeypatch,
 ):
+    periodic_upf._clear_upf_spline_cache()
     path = tmp_path / "silicon.upf"
     path.write_text(_upf_text(), encoding="utf-8")
     pseudo = read_upf(path)
@@ -707,20 +900,87 @@ def test_upf_local_coefficients_deduplicate_q_shells_without_precision_loss(
         volume=basis.volume,
     ).reshape(grid.shape)
 
-    recorded_sizes: list[int] = []
-    original_transform = periodic_upf._upf_local_radial_transform
+    build_calls = 0
+    original_transform = periodic_upf._upf_local_short_range_radial_transform
 
-    def recording_transform(pseudopotential, q, *, volume):
-        recorded_sizes.append(int(np.asarray(q).size))
-        return original_transform(pseudopotential, q, volume=volume)
+    def recording_transform(pseudopotential, q):
+        nonlocal build_calls
+        build_calls += 1
+        return original_transform(pseudopotential, q)
 
     monkeypatch.setattr(
         periodic_upf,
-        "_upf_local_radial_transform",
+        "_upf_local_short_range_radial_transform",
         recording_transform,
     )
     observed = periodic_upf._single_upf_local_coefficients(pseudo, basis, vectors)
+    repeated = periodic_upf._single_upf_local_coefficients(pseudo, basis, vectors)
 
-    assert len(recorded_sizes) == 1
-    assert recorded_sizes[0] < grid.size // 10
-    np.testing.assert_allclose(observed, reference, atol=1.0e-14, rtol=1.0e-14)
+    assert build_calls == 1
+    np.testing.assert_allclose(observed, reference, atol=1.0e-8, rtol=1.0e-8)
+    np.testing.assert_array_equal(observed, repeated)
+
+
+def test_periodic_upf_nonlocal_forces_reuse_cached_projectors_for_multiple_ions(
+    monkeypatch,
+):
+    grid = RealSpaceGrid((8, 8, 8), (8.0, 8.0, 8.0))
+    basis = PlaneWaveBasis.from_reduced_kpoint(grid, 3.5, (0.25, 0.125, -0.25))
+    pseudo = _synthetic_periodic_upf()
+    positions = np.asarray(
+        ((1.0, 2.0, 3.0), (4.5, 5.2, 1.8)),
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(181)
+    trial = rng.normal(size=(2, *grid.shape)) + 1j * rng.normal(
+        size=(2, *grid.shape)
+    )
+    orbitals = basis.orthonormalize(mx.array(trial.astype(np.complex64)))
+    occupations = (2.0, 0.75)
+
+    operator = PeriodicUPFNonlocalOperator(pseudo, basis, positions)
+    # Prime the projector cache via apply().
+    _ = operator.apply(orbitals)
+    generate_calls = 0
+    original_generate = PeriodicUPFNonlocalOperator._generate_flattened_projectors
+
+    def counted_generate(self, vectors):
+        nonlocal generate_calls
+        generate_calls += 1
+        return original_generate(self, vectors)
+
+    monkeypatch.setattr(
+        PeriodicUPFNonlocalOperator,
+        "_generate_flattened_projectors",
+        counted_generate,
+    )
+    observed = np.asarray(
+        operator.forces(orbitals, occupations=occupations),
+        dtype=np.float64,
+    )
+    assert generate_calls == 0
+
+    reference = np.zeros_like(positions)
+    displacement = 2.0e-3
+    for ion_index in range(positions.shape[0]):
+        for axis in range(3):
+            plus = positions.copy()
+            minus = positions.copy()
+            plus[ion_index, axis] += displacement
+            minus[ion_index, axis] -= displacement
+            e_plus = float(
+                PeriodicUPFNonlocalOperator(pseudo, basis, plus).energy(
+                    orbitals,
+                    occupations=occupations,
+                )
+            )
+            e_minus = float(
+                PeriodicUPFNonlocalOperator(pseudo, basis, minus).energy(
+                    orbitals,
+                    occupations=occupations,
+                )
+            )
+            reference[ion_index, axis] = -(e_plus - e_minus) / (2.0 * displacement)
+
+    np.testing.assert_allclose(observed, reference, atol=8.0e-5, rtol=5.0e-4)
+    operator.close()

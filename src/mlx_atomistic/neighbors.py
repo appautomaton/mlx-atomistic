@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import product
 from time import perf_counter
-from typing import Literal
+from typing import Any, Literal
 
 import mlx.core as mx
 import numpy as np
@@ -25,7 +25,7 @@ from mlx_atomistic.cell_list import (
     build_periodic_pair_list,
     estimate_pair_list_bytes,
 )
-from mlx_atomistic.core import Cell, _bounded_metal_limit_bytes, as_mx_array
+from mlx_atomistic.core import Atoms, Cell, _bounded_metal_limit_bytes, as_mx_array
 from mlx_atomistic.interaction_engine import (
     _DeviceFusedHalfSchedule32,
 )
@@ -57,7 +57,7 @@ NeighborBackend = Literal[
     "mlx_cell_tiles",
     "mlx_interaction32",
 ]
-NeighborCheckBackend = Literal["numpy", "mlx_scalar"]
+NeighborCheckBackend = Literal["auto", "numpy", "mlx_scalar"]
 _ALLOWED_NEIGHBOR_BACKENDS = {
     "auto",
     "periodic_cell_list",
@@ -67,7 +67,8 @@ _ALLOWED_NEIGHBOR_BACKENDS = {
     "mlx_cell_tiles",
     "mlx_interaction32",
 }
-_ALLOWED_NEIGHBOR_CHECK_BACKENDS = {"numpy", "mlx_scalar"}
+_ALLOWED_NEIGHBOR_CHECK_BACKENDS = {"auto", "numpy", "mlx_scalar"}
+_FOR_SYSTEM_DUAL_SHELL_MIN_ATOMS = 1000
 DEFAULT_MLX_DENSE_PAIR_LIMIT = 4096
 DEFAULT_MLX_CELL_PAIR_CANDIDATE_CHUNK = 1_000_000
 DEFAULT_MLX_SPATIAL_CANDIDATE_BATCH = 16_000_000
@@ -960,11 +961,12 @@ class NeighborList:
 
 @dataclass(frozen=True)
 class _NeighborUpdateProbe:
-    """Own one asynchronously submitted MLX displacement check."""
+    """Own one asynchronously submitted MLX displacement check or skipped step."""
 
     positions: mx.array
-    finite: mx.array
-    max_displacement: mx.array
+    finite: mx.array | None
+    max_displacement: mx.array | None
+    check_required: bool = True
 
 
 @dataclass
@@ -987,7 +989,8 @@ class NeighborListManager:
     backend: NeighborBackend = "auto"
     max_mlx_dense_atoms: int = DEFAULT_MLX_DENSE_PAIR_LIMIT
     block_size: int = DEFAULT_MLX_CELL_BLOCK_SIZE
-    displacement_check_backend: NeighborCheckBackend = "numpy"
+    displacement_check_backend: NeighborCheckBackend = "auto"
+    inner_skin: float | None = None
     interaction32_exclusion_pairs: object = ()
     interaction32_one_four_pairs: object = ()
     interaction32_ordinary_tiles_per_group: int = 3
@@ -1019,6 +1022,13 @@ class NeighborListManager:
         self.displacement_check_backend = validate_neighbor_check_backend(
             self.displacement_check_backend
         )
+        if self.inner_skin is not None:
+            if not np.isfinite(self.inner_skin) or self.inner_skin <= 0.0:
+                msg = "inner_skin must be finite and positive when provided"
+                raise ValueError(msg)
+            if self.inner_skin >= self.skin:
+                msg = "inner_skin must be smaller than skin"
+                raise ValueError(msg)
         if self.max_mlx_dense_atoms <= 0:
             msg = "max_mlx_dense_atoms must be positive"
             raise ValueError(msg)
@@ -1029,20 +1039,153 @@ class NeighborListManager:
             msg = "interaction32_ordinary_tiles_per_group must be positive"
             raise ValueError(msg)
 
+    @classmethod
+    def for_system(
+        cls,
+        atoms: Atoms,
+        *,
+        cutoff: float,
+        skin: float = 1.5,
+        inner_skin: float | None = 0.6,
+        check_interval: int = 1,
+        displacement_check_backend: NeighborCheckBackend = "auto",
+        cell: Cell | None = None,
+        **kwargs: Any,
+    ) -> NeighborListManager:
+        """Create a manager with size-aware defaults for a periodic system.
+
+        Dual-shell ``inner_skin`` is enabled for periodic systems at or above
+        1,000 atoms when ``inner_skin`` is smaller than ``skin``, and disabled
+        (``None``) for smaller systems where dual-shell maintenance adds overhead.
+
+        Args:
+            atoms: Atom collection or prepared system describing the particle
+                count and optional periodic cell.
+            cutoff: Nonbonded interaction cutoff distance.
+            skin: Outer Verlet-list skin thickness. Defaults to ``1.5``.
+            inner_skin: Optional inner Verlet-list skin for dual-shell
+                schedules on larger systems. Defaults to ``0.6``.
+            check_interval: Step interval between displacement checks.
+                Defaults to ``1``.
+            displacement_check_backend: Backend used for displacement checks
+                (``"auto"``, ``"numpy"``, or ``"mlx_scalar"``). Defaults to
+                ``"auto"``.
+            cell: Optional periodic cell overriding any cell attribute on
+                ``atoms``. Defaults to ``None``.
+            **kwargs: Additional `NeighborListManager` fields forwarded directly
+                to the constructor.
+
+        Returns:
+            A configured `NeighborListManager` for the periodic system.
+
+        Raises:
+            ValueError: If no periodic cell is provided or ``inner_skin`` is
+                non-positive.
+        """
+
+        resolved_cell = cell if cell is not None else getattr(atoms, "cell", None)
+        if resolved_cell is None:
+            cell_matrix = getattr(atoms, "cell_matrix", None)
+            cell_lengths = getattr(atoms, "cell_lengths", None)
+            if cell_matrix is not None and np.asarray(cell_matrix).size == 9:
+                resolved_cell = Cell(np.asarray(cell_matrix, dtype=np.float32))
+            elif cell_lengths is not None and np.asarray(cell_lengths).size == 3:
+                resolved_cell = Cell.orthorhombic(
+                    np.asarray(cell_lengths, dtype=np.float32).tolist()
+                )
+        if resolved_cell is None:
+            msg = "NeighborListManager.for_system requires a periodic cell"
+            raise ValueError(msg)
+
+        if hasattr(atoms, "count"):
+            atom_count = int(atoms.count)
+        elif hasattr(atoms, "atom_count"):
+            atom_count = int(atoms.atom_count)
+        elif hasattr(atoms, "positions"):
+            atom_count = int(np.asarray(atoms.positions).shape[0])
+        else:
+            atom_count = len(atoms)
+
+        if inner_skin is not None and (not np.isfinite(inner_skin) or inner_skin <= 0.0):
+            msg = "inner_skin must be finite and positive when provided"
+            raise ValueError(msg)
+        if (
+            atom_count < _FOR_SYSTEM_DUAL_SHELL_MIN_ATOMS
+            or inner_skin is None
+            or inner_skin >= skin
+        ):
+            resolved_inner_skin = None
+        else:
+            resolved_inner_skin = float(inner_skin)
+
+        return cls(
+            resolved_cell,
+            cutoff=cutoff,
+            skin=skin,
+            inner_skin=resolved_inner_skin,
+            check_interval=check_interval,
+            displacement_check_backend=displacement_check_backend,
+            **kwargs,
+        )
+
+    @property
+    def resolved_displacement_check_backend(self) -> Literal["numpy", "mlx_scalar"]:
+        """Concrete displacement-check backend resolved for the active device."""
+
+        if self.displacement_check_backend == "auto":
+            return "mlx_scalar" if _uses_metal_device() else "numpy"
+        return self.displacement_check_backend
+
     @property
     def rebuild_threshold(self) -> float:
         """Maximum displacement before the Verlet list must be rebuilt."""
 
         return 0.5 * self.skin
 
+    @property
+    def active_rebuild_threshold(self) -> float:
+        """Displacement threshold before the active schedule promotes or rebuilds."""
+
+        return self._interaction32.active_rebuild_threshold(
+            self.neighbor_list,
+            self.rebuild_threshold,
+        )
+
+    @property
+    def effective_check_interval(self) -> int:
+        """Active displacement-check cadence, tightening near the skin boundary."""
+
+        if self.check_interval <= 1:
+            return 1
+        if (
+            self.neighbor_list is not None
+            and np.isfinite(self.last_max_displacement)
+            and self.last_max_displacement > 0.5 * self.active_rebuild_threshold
+        ):
+            return 1
+        return self.check_interval
+
+    def can_reuse_current_neighbors(self) -> bool:
+        """Return whether the next step can reuse the current list without checking."""
+
+        return (
+            self.neighbor_list is not None
+            and self.reference_positions is not None
+            and self.updates_since_check + 1 < self.effective_check_interval
+        )
+
     def _interaction32_inner_skin(self, atom_count: int) -> float | None:
         """Return the admitted two-level inner skin for this manager."""
 
         if (
-            self.backend == "mlx_interaction32"
-            and self._interaction32.two_level_admitted is not False
-            and atom_count >= _INTERACTION32_TWO_LEVEL_MIN_ATOMS
-            and self.check_interval == 1
+            self.backend != "mlx_interaction32"
+            or self._interaction32.two_level_admitted is False
+        ):
+            return None
+        if self.inner_skin is not None:
+            return float(self.inner_skin)
+        if (
+            atom_count >= _INTERACTION32_TWO_LEVEL_MIN_ATOMS
             and np.isclose(self.cutoff, _INTERACTION32_TWO_LEVEL_CUTOFF)
             and np.isclose(self.skin, _INTERACTION32_TWO_LEVEL_OUTER_SKIN)
         ):
@@ -1052,7 +1195,7 @@ class NeighborListManager:
     def needs_rebuild(self, positions) -> bool:
         """Return true when positions have moved too far from the reference frame."""
 
-        if self.displacement_check_backend == "mlx_scalar":
+        if self.resolved_displacement_check_backend == "mlx_scalar":
             return self._needs_rebuild_mlx_scalar(positions)
         return self._needs_rebuild_numpy(positions)
 
@@ -1069,8 +1212,9 @@ class NeighborListManager:
                 raise ValueError(msg)
             self.last_max_displacement = float("inf")
             return True
+        effective_interval = self.effective_check_interval
         self.updates_since_check += 1
-        if self.updates_since_check < self.check_interval:
+        if self.updates_since_check < effective_interval:
             if isinstance(positions, np.ndarray):
                 positions_np = np.asarray(positions, dtype=np.float32)
                 if positions_np.ndim != 2 or positions_np.shape[1] != 3:
@@ -1116,8 +1260,9 @@ class NeighborListManager:
             self.last_max_displacement = float("inf")
             return True
 
+        effective_interval = self.effective_check_interval
         self.updates_since_check += 1
-        if self.updates_since_check < self.check_interval:
+        if self.updates_since_check < effective_interval:
             return False
         self.updates_since_check = 0
 
@@ -1151,8 +1296,7 @@ class NeighborListManager:
         """Submit a current-list displacement check before speculative force work."""
 
         if (
-            self.displacement_check_backend != "mlx_scalar"
-            or self.check_interval != 1
+            self.resolved_displacement_check_backend != "mlx_scalar"
             or self.neighbor_list is None
             or self.reference_positions is None
         ):
@@ -1165,6 +1309,14 @@ class NeighborListManager:
                 msg = "positions must have shape (n_particles, 3)"
                 raise ValueError(msg)
             self._interaction32.record_updates(1)
+            if self.can_reuse_current_neighbors():
+                self.updates_since_check += 1
+                return _NeighborUpdateProbe(
+                    positions=positions_mx,
+                    finite=None,
+                    max_displacement=None,
+                    check_required=False,
+                )
             self.updates_since_check = 0
             finite, max_displacement = self._mlx_scalar_displacement_values(positions_mx)
             mx.async_eval(finite, max_displacement)
@@ -1172,6 +1324,7 @@ class NeighborListManager:
                 positions=positions_mx,
                 finite=finite,
                 max_displacement=max_displacement,
+                check_required=True,
             )
         finally:
             self.update_wall_seconds += perf_counter() - started
@@ -1181,6 +1334,14 @@ class NeighborListManager:
 
         started = perf_counter()
         try:
+            if not probe.check_required:
+                if self.neighbor_list is None:
+                    msg = "neighbor list manager has no current neighbor list"
+                    raise RuntimeError(msg)
+                return self.neighbor_list
+            if probe.finite is None or probe.max_displacement is None:
+                msg = "checked speculative probe requires finite and displacement scalars"
+                raise RuntimeError(msg)
             mx.eval(probe.finite, probe.max_displacement)
             if not bool(np.asarray(probe.finite)):
                 msg = "positions must be finite"
@@ -1390,6 +1551,7 @@ class NeighborListManager:
             max_mlx_dense_atoms=self.max_mlx_dense_atoms,
             block_size=self.block_size,
             displacement_check_backend=self.displacement_check_backend,
+            inner_skin=self.inner_skin,
             interaction32_exclusion_pairs=self.interaction32_exclusion_pairs,
             interaction32_one_four_pairs=self.interaction32_one_four_pairs,
             interaction32_ordinary_tiles_per_group=(
@@ -1427,6 +1589,7 @@ class NeighborListManager:
             "max_mlx_dense_atoms",
             "block_size",
             "displacement_check_backend",
+            "inner_skin",
             "interaction32_ordinary_tiles_per_group",
         )
         mismatches = tuple(
