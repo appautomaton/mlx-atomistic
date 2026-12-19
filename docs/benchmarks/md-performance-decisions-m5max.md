@@ -20,10 +20,20 @@ git show <commit>:docs/benchmarks/<historical-file>.md
 
 ## DHFR NPT integration check
 
-`project-derived`, 2026-12-19. **Keep the 5.5 Å neighbor skin. Performance
-parity remains unconfirmed.** The [restart check](../production-md.md#dhfr-npt-restart-on-metal)
-also found differences between uninterrupted trajectories at fixed seed.
-These measurements do not qualify the workload for production.
+`project-derived`, 2026-12-19. **Keep the 5.5 Å neighbor skin.** At
+`4bbc7da` the [restart check](../production-md.md#dhfr-npt-restart-on-metal)
+passed for the 750-step seed-313 input. An ABBABAAB comparison against
+the pre-fix integration revision `89df5e2` measured median wall of
+14.908 s before and 14.636 s after the repair (−1.82%). Median peak physical
+memory was 5.147 and 5.157 GB respectively (+0.20%). All eight runs passed
+the memory plateau, constraint and finite-value checks. The new revision
+accepted 4 moves in every run. The earlier revision accepted 5.
+A preliminary run at `cabaef0` recorded 13.868 s and 13.648 s per arm
+before the rounding and batched-replica corrections. Low-power operation
+and drift in the control timings limit performance conclusions.
+The samples and final comparison are under
+`results/replay-89df5e2/final-timed/` and
+`results/replay-89df5e2/final-validated.json`.
 
 The M5 Max was on AC power in Low Power Mode. Each comparison used a
 separate 75-step warmup per arm, then four fresh processes per arm. Each
@@ -32,7 +42,7 @@ process ran 750 steps with seed 313 on the same DHFR workload
 Wall time includes `run_mlx`, trajectory and checkpoint writes, and final
 array evaluation. It excludes interpreter startup and prepared input loading.
 The table shows medians. A and B denote the first and second settings in
-each row.
+each row. The following exploratory rounds predate the replay repair.
 
 | A vs B | Order | A wall | B wall | Wall change | Median peak memory A / B |
 | --- | --- | ---: | ---: | ---: | ---: |

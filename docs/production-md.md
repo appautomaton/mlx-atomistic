@@ -39,10 +39,9 @@ must fit the measured atom/mesh/cutoff/cell envelope. NPT remains a proof
 surface: `simulate_npt()` schedules molecule-aware Monte Carlo cell proposals
 at exact in-loop intervals, transactionally rebuilds cell-bound force and
 neighbor state, and persists barostat state for checkpoint continuation.
-The [large-system Metal check](#dhfr-npt-restart-on-metal) below failed
-strict trajectory replay. GPCRmd readiness reports this runtime capability separately from
-the `npt_workload_certification` validation gap; it is not classified as
-unsupported physics. Unsupported production cases remain blockers.
+The [DHFR Metal check](#dhfr-npt-restart-on-metal) passed strict replay
+for one measured protocol. GPCRmd readiness tracks the remaining
+`npt_workload_certification` gap separately from runtime support.
 
 Project-defined NPT transfer runs use `run_mlx(..., protocol_overrides=...)`
 instead of rewriting prepared source metadata. Trajectories and checkpoints
@@ -88,9 +87,17 @@ same prepared force field and protocol. The first resumed frame reports
 the saved constraint error by measuring the restored coordinates without
 projecting them again. `run_mlx()` verifies the force and constraint inputs
 and checks PME plans against the restored cell. An explicit `barostat_mode`
-must agree with the resolved protocol. Older NPT checkpoints without
-`force_identity_sha256` remain readable with `load_simulation_checkpoint()`.
-Start a new run to create a checkpoint with verifiable force inputs.
+must agree with the resolved protocol.
+
+New prepared NPT checkpoints bind the integration force to the positions,
+velocities, cell, step, time, force identity and neighbor state with
+`npt_boundary_sha256`. Resume verifies that checksum before using the saved
+force for the first kick. It refreshes diagnostics without advancing the
+neighbor check interval. A mismatch stops the run. Older checkpoints with
+`force_identity_sha256` but no boundary checksum recompute the force.
+Checkpoints without a force identity remain readable with
+`load_simulation_checkpoint()`. Start a new run to create a checkpoint with
+verifiable force inputs.
 
 The split-run regression in `tests/test_checkpoint_restart.py` exercises all
 three modes. The separate `scripts/run_openmm_mlx_npt_parity.py` command
@@ -106,34 +113,52 @@ settings through `protocol_overrides`. The 750-step test used seed 313,
 1 fs steps, 300 K, 1 bar, a 9 Å real-space cutoff, order-5 PME on a 56³
 mesh and an anisotropic box proposal every 25 steps.
 
-`current-verified` at `5e3b35f` on Apple M5 Max, 2026-12-19. Two continuous
-runs and a 375 + 375 split each finished with 30 proposals and 5 acceptances.
-All passed the short-run temperature, pressure, energy and volume checks.
-The maximum distance constraint error was below `1.783e-5 Å`. These checks
-cover 0.75 ps and cannot establish equilibrium sampling.
+`current-verified` at `4bbc7da` on Apple M5 Max, 2026-12-19. Two continuous
+runs and a 375 + 375 split produced identical sampled positions, velocities,
+cell history, energies, temperature, pressure and virial tensors. The final
+forces, barostat history and random state agreed. Each completed 30 proposals
+and accepted 4. The largest distance constraint error was `1.795e-5 Å` or
+less. Four additional fresh processes reproduced all 31 sampled frames and
+final forces. The strict restart tolerance stayed at `1e-6`.
 
-| Comparison | Maximum absolute position difference |
-| --- | ---: |
-| Saved step 375 vs first resumed frame | 0 Å |
-| Continuous vs split at step 750 | 3.794872 Å |
-| Two continuous runs with the same seed at step 750 | 3.804667 Å |
+| Maximum absolute position difference | Before, `5e3b35f` | After, `4bbc7da` |
+| --- | ---: | ---: |
+| Saved step 375 vs first resumed frame | 0 Å | 0 Å |
+| Continuous vs split at step 750 | 3.794872 Å | 0 Å |
+| Two continuous runs with the same seed at step 750 | 3.804667 Å | 0 Å |
 
-The restored velocities and cell also matched exactly. The force input
-fingerprint and proposal history through step 375 agreed. Strict replay
-failed at the existing `1e-6` tolerance. The two continuous trajectories
-already differed by `5.264e-4 Å` at step 25, before any checkpoint reload.
+`historical-frozen` at `5e3b35f`. Two uninterrupted runs already differed
+at step 25. Eight evaluations on the same coordinates and neighbor list
+showed differences up to `7.324e-4 kJ/mol/Å` in direct space. At `4bbc7da`
+all eight evaluations agreed exactly for compact direct space, order-5
+PME, and the fused bonded and sparse forces.
 
-Eight force evaluations with identical coordinates and the same bound
-neighbor list also differed. The maximum absolute component differences
-from the first evaluation were `7.324e-4` for direct space, `2.441e-4` for
-bonded terms with sparse corrections and `2.086e-5 kJ/mol/Å` for reciprocal
-PME. These observations show that Metal force evaluation contributes a
-source of variation. They do not isolate every source of trajectory drift.
+The compact Metal path rounds each force contribution to a multiple of
+`2^-28` in runtime force units and mesh contributions to `2^-40` in charge
+units. It adds the resulting signed integers using two 32-bit atomic words
+and a carry. A third word tracks overflow and invalid inputs. A nonfinite
+or out-of-range contribution or a sum outside the signed 64-bit range
+produces a nonfinite result. The runtime converts each sum back to float32
+before integration. NPT uses the same reduction for indexed diagnostic
+forces. Batched replica evaluations keep MLX's native scatter because
+`vmap` cannot transform this custom Metal kernel.
 
-Local evidence lives under `results/validation-d29dba3/` in
-`npt-750/report.json`, `npt-75/report.json` and `frozen-forces/report.json`.
-The [timing record](./benchmarks/md-performance-decisions-m5max.md#dhfr-npt-integration-check)
-describes the paired measurements and memory checks.
+Molecular centers and momenta use fixed-order gathers.
+The pressure calculation contracts sparse pair forces directly with the
+molecular strain displacement, including periodic image shifts.
+
+The result covers 0.75 ps on one device with the compact `mlx_cell_pairs`
+backend. It establishes replay for this workload. Equilibrium sampling,
+different hardware, other neighbor schedules and other PME orders require
+separate checks. A change in floating-point summation can change which
+moves are accepted compared with earlier versions.
+
+Local records are in `results/replay-89df5e2/final-750/report.json`,
+`results/replay-89df5e2/final/forces.json` and
+`results/replay-89df5e2/final-validated.json`. The earlier runs remain under
+`results/validation-d29dba3/`. See the
+[paired timings](./benchmarks/md-performance-decisions-m5max.md#dhfr-npt-integration-check)
+for resource measurements.
 
 ## Bounded GPCRmd 729 Fixed-Cell Result
 
