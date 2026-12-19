@@ -126,10 +126,12 @@ That check cannot establish equilibrium sampling or large-system performance.
 fingerprint is `40a429ec99304f001391704a053e9b4e9f73b3da927f942952607dbd39bb3bff`.
 The DHFR runners preserve the source protocol and apply the validation
 settings through `protocol_overrides`. The 750-step test used seed 313,
-1 fs steps, 300 K, 1 bar, a 9 Å real-space cutoff, order-5 PME on a 56³
+1 fs steps, 300 K, a nominal 1 bar, a 9 Å cutoff, order-5 PME on a 56³
 mesh and an anisotropic box proposal every 25 steps.
 
-`current-verified` at `4bbc7da` on Apple M5 Max, 2026-12-19. Two continuous
+`historical-frozen` at `4bbc7da` on Apple M5 Max, 2026-12-19. The
+[old atmosphere conversion](./units.md#pressure-in-prepared-npt-simulations)
+made the effective MLX target 0.986923 bar. Two continuous
 runs and a 375 + 375 split produced identical sampled positions, velocities,
 cell history, energies, temperature, pressure and virial tensors. The final
 forces, barostat history and random state agreed. Each completed 30 proposals
@@ -175,6 +177,90 @@ Local records are in `results/replay-89df5e2/final-750/report.json`,
 `results/validation-d29dba3/`. See the
 [paired timings](./benchmarks/md-performance-decisions-m5max.md#dhfr-npt-integration-check)
 for resource measurements.
+
+### Replay at the corrected pressure
+
+`current-verified` at `e8ffe4b`, 2026-12-19. The saved MLX target was
+`6.02214076e-5 kJ/mol/Å³`, exactly 1 bar. Two 750-step runs reproduced the
+same final positions, velocities and forces. Restarting after 375 steps
+gave zero maximum absolute difference in the sampled series and final
+state. The continuous trajectory accepted 4 of 30 proposals and had a
+maximum distance constraint error of `1.7941e-5 Å`. The source-bound
+report is under `results/science-c361d1e/npt-750/`.
+
+### Extended 5DFR sampling
+
+`project-derived` on Apple M5 Max, 2026-12-19. Both engines remained
+numerically stable. **The retained windows do not establish equilibrium.**
+In the 15 ps run, the mean volume in the second half of the retained window
+was 963 Å³ lower than in the first half for MLX and 948 Å³ higher for
+OpenMM. The volume standard deviations agreed closely despite this motion.
+
+The two runs used independent initializations at 300 K and the corrected
+1 bar target. The 5 ps run used seed 313 and retained (2.5, 5] ps. The
+15 ps run used seed 7 and retained (10, 15] ps. These are separate
+trajectories, with 100 and 200 retained samples per engine at 25 fs spacing.
+The means and sample standard deviations below include autocorrelated
+frames. The ± values describe the distributions, not uncertainty in the means.
+
+| Window (ps) | Engine | Density (g/cm³) | Volume (Å³) | Temperature (K) | Pressure (bar) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| (2.5, 5] | MLX | 1.013684 ± 0.001928 | 236727 ± 451 | 299.94 ± 1.99 | −127.03 ± 172.11 |
+| (2.5, 5] | OpenMM | 1.013637 ± 0.000322 | 236737 ± 75 | 301.96 ± 1.98 | −42.24 ± 138.69 |
+| (10, 15] | MLX | 1.020349 ± 0.002975 | 235182 ± 687 | 299.72 ± 1.80 | −0.26 ± 186.16 |
+| (10, 15] | OpenMM | 1.016789 ± 0.002968 | 236005 ± 687 | 301.27 ± 1.77 | −71.57 ± 185.28 |
+
+| Full run | Observed box changes / attempts | Maximum constraint error (Å) | Maximum energy excursion (kJ/mol per atom) |
+| --- | ---: | ---: | ---: |
+| MLX 5 ps | 22 / 200 | 1.955e-5 | 0.1424 |
+| OpenMM 5 ps | 24 / 200 | 1.895e-6 | 0.0835 |
+| MLX 15 ps | 124 / 600 | 1.955e-5 | 0.1622 |
+| OpenMM 15 ps | 118 / 600 | 2.296e-6 | 0.1574 |
+
+The empirical volume Wasserstein distances were 336 and 823 Å³. The
+maximum empirical CDF gaps were 0.560 and 0.545. These quantities describe
+the two finite samples. No equivalence threshold was applied. The MLX
+BAOAB integrator reports full-step projected velocities. OpenMM
+LangevinMiddle uses half-step velocities. Native kinetic energies and
+temperatures can therefore differ. The thermostatted NPT energy excursion
+is a stability check, not an NVE conservation test.
+
+`source` The physical comparison uses the prepared v2 inputs, 1 fs steps,
+order-5 PME on 56³, a 9 Å cutoff and anisotropic volume proposals every
+25 steps. It runs MLX on Metal and OpenMM 8.5.1 on CPU with four threads.
+The frozen v2 contract binds an older implementation, a 750-step schedule
+and the Reference platform. These extended runs are separate diagnostics
+and do not certify that contract. AC power and Low Power Mode were both
+active. No performance comparison is implied.
+
+The reports, trajectories, MLX checkpoints and process traces are in
+`results/science-c361d1e/dhfr-long/seed-{313,7}/`. Both comparisons bind
+implementation inventory
+`3da85eea86b765853c3976687daefcba5cab473a435071b17094fb34a82300ff`.
+The comparison stage rechecks the source and trajectory hashes and recomputes
+the statistics. Use a fresh output root when the implementation changes.
+
+```bash
+out=results/dhfr-physical-check
+prepared=results/dhfr-npt-closure/prepared
+run_dhfr_window() {
+  seed="$1"
+  steps="$2"
+  discard="$3"
+  mkdir -p "$out/seed-$seed"
+  for engine in mlx openmm; do
+    MLX_ATOMISTIC_DEVICE=gpu uv run --locked --extra prep --with openmm==8.5.1 \
+      python scripts/run_bounded_process.py --max-bytes 40000000000 --timeout-seconds 2400 \
+      --trace-out "$out/seed-$seed/$engine-memory.json" -- \
+      python -m scripts.run_dhfr_npt_physical --stage "$engine" --prepared "$prepared" \
+      --out "$out" --seed "$seed" --steps "$steps" --discard-steps "$discard" || return 1
+  done
+  uv run --locked --extra prep python -m scripts.run_dhfr_npt_physical --stage compare \
+    --prepared "$prepared" --out "$out" --seed "$seed" --steps "$steps" --discard-steps "$discard"
+}
+run_dhfr_window 313 5000 2500
+run_dhfr_window 7 15000 10000
+```
 
 ## Bounded GPCRmd 729 Fixed-Cell Result
 

@@ -36,8 +36,9 @@
 
 **mlx-atomistic is an experimental Apple Silicon-native runtime for molecular dynamics (MD)
 and density functional theory (DFT)**, built directly on Apple's [MLX](https://github.com/ml-explore/mlx)
-array framework and Metal kernels. Every simulation kernel executes on the GPU in your Mac,
-with no CUDA, remote cluster, or cloud.
+array framework and Metal kernels. The [engineering roadmap](docs/roadmap.md)
+focuses on local ML/MM, differentiable simulations and small-cell DFT reference
+calculations. The features below describe the current runtime.
 
 `mlx_atomistic` owns trajectory generation and electronic-structure calculations in this
 repository. OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, and the source trees under `vendors/`
@@ -46,6 +47,10 @@ stay strictly on reference and validation lanes. None of them sits on the MLX ru
 ## Features
 
 - **Apple Silicon native:** MLX arrays and custom Metal kernels execute on your local Mac GPU.
+- **Differentiable active regions** use [`MLIPForceTerm`](docs/roadmap.md#try-a-differentiable-active-region)
+  to add a caller-supplied MLX energy to fixed-cell MD. The periodic graph carries
+  integer image shifts, directed edges and a physical cutoff mask. The term
+  differentiates the energy with respect to coordinates. No weights are bundled.
 - **Periodic plane-wave DFT:** `PeriodicDFTSystem` and `run_periodic_scf` run PBE-PW92
   Kohn-Sham SCF with GTH and scalar norm-conserving UPF pseudopotentials, Monkhorst-Pack
   meshes, block-Davidson/Rayleigh-Ritz eigensolves, collinear spin, Fermi-Dirac smearing,

@@ -100,8 +100,11 @@ rho'(s) = rho(s) / det(F)
 
 This produces the electronic first derivative directly from the existing
 energy definitions. It does not subtract nearby float32 total energies. The
-MLX graph contains kinetic, local GTH, nonlocal GTH, Hartree, and PBE
-exchange-correlation including its density-gradient response. The ion-ion
+MLX graph contains kinetic, local and nonlocal pseudopotential, Hartree
+and PBE exchange-correlation terms, including the density-gradient
+response. It accepts GTH or scalar norm-conserving UPF for unpolarized
+PBE with no point-group reduction. The material gate below uses GTH.
+UPF evidence covers synthetic derivative checks. The ion-ion
 Ewald tensor is evaluated analytically with float64 real and reciprocal sums
 and added once. The converged electronic coefficients and occupations are held
 fixed because their first-order response vanishes at a stationary free-energy

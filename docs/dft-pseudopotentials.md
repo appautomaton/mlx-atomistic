@@ -40,7 +40,7 @@ quadrature, restore the analytic reciprocal-space Coulomb tail, and use the
 finite `G=0` alpha term. Literal source oracles and a numerical GTH-equivalence
 test cover the transform and fixed-cell local force. The compact nonlocal
 operator preserves the complete symmetric `PP_DIJ`, evaluates radial
-projectors with normalized real harmonics through `l=2`, and reuses the same
+projectors with normalized real harmonics through `l=3`, and reuses the same
 bounded k-point batch backend as periodic GTH. Periodic SCF, frozen-density
 bands, analytic fixed-cell forces, and checkpoint identity dispatch through
 that format-neutral runtime boundary.
@@ -48,14 +48,20 @@ that format-neutral runtime boundary.
 The periodic boundary is fail-closed. Only scalar norm-conserving input
 without ultrasoft augmentation, PAW, spin-orbit terms, or nonlinear core
 correction is currently eligible. Parsing an unsupported file preserves its
-identity; it does not make that physics executable. Analytic stress and
-variable-cell workflows also remain GTH-only.
+identity while execution still rejects the unsupported physics.
 
-UPF setup deduplicates identical `|G+k|` magnitudes and batches radial
-transforms by angular channel and radial grid. This removes repeated spherical
-Bessel evaluation without moving any SCF hot-path work off the device. A
-source-bound Quantum ESPRESSO Si ONCV input passes the periodic SCF smoke gate;
-that execution check is not material-accuracy certification.
+`source` Periodic UPF caches radial transforms on uniform momentum nodes
+and evaluates cubic splines for local and nonlocal contributions.
+[Analytic stress](./dft-stress-variable-cell.md) accepts scalar
+norm-conserving UPF with unpolarized MLX PBE and no point-group mesh
+reduction. Synthetic tests cover a triclinic tensor and an isotropic
+finite difference. The variable-cell controller uses this stress API.
+No UPF material relaxation is certified.
+
+The real-file Si ONCVPSP test runs one Γ-only SCF iteration at 4 Ha.
+It checks execution and projector use. The [next material check](./roadmap.md#3-establish-a-small-cell-dft-reference)
+requires converged relative energies, forces and stress against a
+same-file reference.
 
 ## GTH
 
@@ -72,8 +78,8 @@ GTH nonlocal channel metadata is parsed and applied by the same separable
 operator path when projector metadata is present.
 
 The periodic plane-wave GTH path implements normalized real spherical
-harmonics through `l=2`, including the five d-channel projectors in the
-Quantum ESPRESSO ordering. Analytic harmonic identities, Hermiticity, and cell
+harmonics including the five d-channel projectors in Quantum ESPRESSO
+ordering. The f channel admits only its first radial projector. Analytic harmonic identities, Hermiticity, and cell
 translation invariance are deterministic gates. This implementation support
 does not by itself certify d-block material transferability. The bcc Iron
 PBE/GTH-q16 cutoff and k-point study now passes the Phase 5 material gate,
@@ -100,10 +106,9 @@ consistency gates do not by themselves establish broad material accuracy.
 ## Current Limits
 
 - The legacy UPF nonlocal operator remains proof-level and diagonal-only. The
-  separate periodic implementation consumes full `PP_DIJ` but is scientifically
-  verified only at source-oracle and execution-smoke level.
-- Ultrasoft, PAW, spin-orbit, nonlinear-core-correction, and UPF analytic-stress
-  terms are not implemented.
+  periodic implementation consumes full same-channel `PP_DIJ` and has
+  synthetic operator, force and stress checks.
+- Ultrasoft, PAW, spin-orbit and nonlinear core correction remain unsupported.
 - This pseudopotential milestone does not certify geometry or stress. The
   current periodic runtime separately provides verified fixed-cell Silicon
   relaxation and one bounded analytic-stress/variable-cell 2H-Silicon path;

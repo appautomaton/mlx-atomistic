@@ -40,6 +40,7 @@ NARRATIVE_TARGETS = {
     "dft-scf-core.md": "dft/dft-scf-core.md",
     "dft-stress-variable-cell.md": "dft/dft-stress-variable-cell.md",
     "release.md": "project/release.md",
+    "roadmap.md": "project/roadmap.md",
     "validation-and-performance.md": "project/validation-and-performance.md",
 }
 
