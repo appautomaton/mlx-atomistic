@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -16,6 +17,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic._md_state import _normalize_barostat_mode
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
@@ -995,6 +997,42 @@ def _pressure_atm_to_internal(
     return pressure_atm
 
 
+def _npt_boundary_sha256(
+    state,
+    *,
+    force_identity: str,
+    cell: np.ndarray,
+    neighbor_reference_positions,
+    neighbor_policy: Mapping[str, Any],
+    neighbor_state: Mapping[str, Any],
+) -> str:
+    """Bind the saved integration force and neighbor cursor to one committed state."""
+
+    digest = hashlib.sha256(
+        canonical_json_bytes(
+            {
+                "schema": "mlx-atomistic.npt-boundary.v1",
+                "force_identity": force_identity,
+                "step": int(state.step),
+                "time": float(state.time),
+                "neighbor_policy": neighbor_policy,
+                "neighbor_state": neighbor_state,
+            }
+        )
+    )
+    reference = (
+        np.empty((0, 3), dtype=np.float32)
+        if neighbor_reference_positions is None
+        else neighbor_reference_positions
+    )
+    for values in (state.positions, state.velocities, state.forces, cell, reference):
+        array = np.ascontiguousarray(values)
+        digest.update(canonical_json_bytes([array.dtype.str, array.shape]))
+        if array.size:
+            digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
+
+
 def _validate_resume_checkpoint(
     checkpoint,
     *,
@@ -1389,6 +1427,7 @@ def run_mlx(
     run_positions = np.asarray(system.positions, dtype=np.float32)
     run_cell = system.cell
     barostat_state = None
+    resume_forces = None
     cell_history_cursor = 0
     initial_step = 0
     initial_time = 0.0
@@ -1436,6 +1475,20 @@ def run_mlx(
             force_terms = _rebind_pme_plans_for_cell(force_terms, run_cell)
             barostat_state = checkpoint.barostat
             cell_history_cursor = checkpoint.cell_history_cursor
+            # Older checkpoints identify the force field but do not bind their
+            # force array to the saved coordinates. Recompute those forces.
+            if "npt_boundary_sha256" in checkpoint.metadata:
+                observed = _npt_boundary_sha256(
+                    checkpoint,
+                    force_identity=force_identity,
+                    cell=checkpoint.cell,
+                    neighbor_reference_positions=checkpoint.neighbor_reference_positions,
+                    neighbor_policy=checkpoint.neighbor_policy,
+                    neighbor_state=checkpoint.neighbor_state,
+                )
+                if observed != checkpoint.metadata["npt_boundary_sha256"]:
+                    raise ValueError("NPT resume checkpoint boundary checksum mismatch")
+                resume_forces = checkpoint.forces
         minimize_steps = 0
         equilibration_steps = 0
     else:
@@ -1518,6 +1571,7 @@ def run_mlx(
                 axes=barostat_axes,
             ),
             barostat_state=barostat_state,
+            _resume_forces=resume_forces,
             constraints=constraints,
             neighbor_manager=neighbor_manager,
             molecule_ids=system.molecule_ids,
@@ -1699,6 +1753,15 @@ def run_mlx(
             "pme_execution_plans": pme_execution_plans,
             "runtime_execution_contract": runtime_execution_contract,
         }
+        if use_npt:
+            checkpoint_metadata["npt_boundary_sha256"] = _npt_boundary_sha256(
+                result.final_state,
+                force_identity=force_identity,
+                cell=_cell_payload(checkpoint_cell),
+                neighbor_reference_positions=checkpoint_neighbor_ref,
+                neighbor_policy=checkpoint_neighbor_policy,
+                neighbor_state=checkpoint_neighbor_state,
+            )
         save_simulation_checkpoint(
             checkpoint_out,
             result.final_state,

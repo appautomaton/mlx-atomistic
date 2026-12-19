@@ -557,6 +557,91 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path,
         )
 
 
+def test_npt_resume_uses_saved_force_and_preserves_neighbor_cursor(tmp_path, monkeypatch):
+    import mlx_atomistic.md as md
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    options["neighbor_check_interval"] = 7
+    split = tmp_path / "split.npz"
+    reference = tmp_path / "continuous.npz"
+    restarted = tmp_path / "restarted.npz"
+    continuous = run_mlx(prepared, steps=3, checkpoint_out=reference, **options)
+    first = run_mlx(prepared, steps=2, checkpoint_out=split, **options)
+
+    # Exaggerate the rounding difference between a diagnostic force and the
+    # force committed by the barostat. Only the diagnostic energy should change.
+    make_evaluator = md._make_energy_forces_by_term_evaluator
+
+    def make_probe(*args, **kwargs):
+        evaluate = make_evaluator(*args, **kwargs)
+
+        def probe(positions):
+            energy, forces, terms, virial = evaluate(positions)
+            return energy + 1.0, forces + 10.0, terms, virial
+
+        return probe
+
+    monkeypatch.setattr(md, "_make_energy_forces_by_term_evaluator", make_probe)
+    resumed = run_mlx(
+        prepared, steps=1, resume_checkpoint=split, checkpoint_out=restarted, **options
+    )
+    np.testing.assert_array_equal(resumed.potential_energy[0], first.potential_energy[-1] + 1.0)
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            getattr(resumed.final_state, name), getattr(continuous.final_state, name)
+        )
+    expected = load_simulation_checkpoint(reference)
+    observed = load_simulation_checkpoint(restarted)
+    assert observed.neighbor_state == expected.neighbor_state
+    np.testing.assert_array_equal(
+        observed.neighbor_reference_positions, expected.neighbor_reference_positions
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "delta", "message"),
+    [
+        ("forces", 1.0, "boundary checksum"),
+        ("forces", np.nan, "forces must be finite"),
+        ("positions", 1.0, "boundary checksum"),
+        ("neighbor_reference_positions", 1.0, "boundary checksum"),
+    ],
+)
+def test_npt_resume_rejects_corrupted_force_boundary(tmp_path, field, delta, message):
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "split.npz"
+    run_mlx(prepared, steps=2, checkpoint_out=checkpoint, **options)
+    with np.load(checkpoint, allow_pickle=False) as data:
+        arrays = dict(data)
+    arrays[field][0, 0] += delta
+    np.savez(checkpoint, **arrays)
+    with pytest.raises(ValueError, match=message):
+        run_mlx(prepared, steps=1, resume_checkpoint=checkpoint, **options)
+
+
+def test_npt_resume_recomputes_forces_for_legacy_checkpoint(tmp_path):
+    from mlx_atomistic.io import _decode_npz_json, _encode_npz_json
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "split.npz"
+    first = run_mlx(prepared, steps=2, checkpoint_out=checkpoint, **options)
+    with np.load(checkpoint, allow_pickle=False) as data:
+        arrays = dict(data)
+    metadata = _decode_npz_json(arrays["metadata_json"])
+    del metadata["npt_boundary_sha256"]
+    arrays["metadata_json"] = _encode_npz_json(metadata)
+    arrays["forces"].fill(1e6)
+    np.savez(checkpoint, **arrays)
+    resumed = run_mlx(prepared, steps=0, resume_checkpoint=checkpoint, **options)
+    np.testing.assert_allclose(
+        resumed.final_state.forces, first.final_state.forces, rtol=1e-5, atol=1e-5
+    )
+
+
 @pytest.mark.parametrize("field", ["charges", "bond_k", "constraint_distance", "pme_alpha"])
 def test_npt_resume_rejects_changed_force_inputs(tmp_path, field):
     from mlx_atomistic.prep.runner import run_mlx

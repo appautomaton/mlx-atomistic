@@ -3279,14 +3279,20 @@ def _simulate_nvt(
     neighbor_started = None if route_profiler is None else route_profiler.start()
     if neighbor_manager is None:
         neighbor_list = None
-    elif not reuse_boundary:
-        neighbor_list = neighbor_manager.update(eval_positions)
-    else:
+    elif reuse_boundary or (
+        resumed_boundary
+        and initial_forces is not None
+        and neighbor_manager.neighbor_list is not None
+    ):
+        # A restored list already includes this step's displacement check.
+        # Recording the boundary again must not advance the check interval.
         _validate_neighbor_manager_cell(neighbor_manager, cell)
         neighbor_list = neighbor_manager.neighbor_list
         if neighbor_list is None:
             msg = "NPT boundary reuse requires an initialized neighbor list"
             raise RuntimeError(msg)
+    else:
+        neighbor_list = neighbor_manager.update(eval_positions)
     if neighbor_started is not None:
         route_profiler.finish(
             "neighbor_update_rebuild",
@@ -3400,6 +3406,10 @@ def _simulate_nvt(
         potential_energy, forces, energy_by_term, diagnostic_virial = energy_forces_by_term(
             positions
         )
+        if resumed_boundary and initial_forces is not None:
+            # Diagnostics may sum the force components in a different order
+            # from the force committed by the preceding barostat move.
+            forces = initial_forces
     else:
         potential_energy = initial_diagnostics.potential_energy
         forces = initial_diagnostics.forces
@@ -4569,6 +4579,7 @@ def simulate_npt(
     thermostat: Thermostat | None = None,
     barostat: MonteCarloBarostat | None = None,
     barostat_state: dict[str, Any] | None = None,
+    _resume_forces: np.ndarray | None = None,
     constraints: DistanceConstraints | None = None,
     molecule_ids: object | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
@@ -4591,6 +4602,9 @@ def simulate_npt(
             thermostat temperature. Defaults to ``None``.
         barostat_state: Optional serialized persistent barostat state from a
             prior committed NPT boundary. Defaults to ``None``.
+        _resume_forces: Integration forces from a prepared checkpoint whose
+            boundary checksum and force identity the runner has validated.
+            Defaults to ``None``, which evaluates forces at the initial frame.
         constraints: Optional distance constraints applied each step.
             Defaults to ``None``.
         molecule_ids: Optional contiguous per-particle molecule identifiers.
@@ -4690,6 +4704,14 @@ def simulate_npt(
         msg = "barostat checkpoint PME plan does not match the restored cell and force terms"
         raise ValueError(msg)
     boundary_forces: mx.array | None = None
+    if _resume_forces is not None:
+        if barostat_state is None:
+            raise ValueError("NPT checkpoint forces require restored barostat state")
+        if _resume_forces.shape != initial_positions.shape or not np.all(
+            np.isfinite(_resume_forces)
+        ):
+            raise ValueError("NPT checkpoint forces must be finite and match positions")
+        boundary_forces = as_mx_array(_resume_forces)
     boundary_constraint_error: mx.array | None = None
     boundary_term_names: tuple[str, ...] | None = None
     live_prepared_pipeline: _PreparedForcePipeline | None = None
