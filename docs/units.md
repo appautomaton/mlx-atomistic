@@ -40,6 +40,20 @@ coordinate, mass, charge, energy, time, and temperature units, and the artifact
 gate converts accepted AMBER, CHARMM, and GROMACS subsets into runtime force
 terms that preserve that declared unit contract.
 
+## Pressure in prepared NPT simulations
+
+`source` The prepared runner accepts `pressure_atm` in standard atmospheres.
+One atmosphere is 101,325 Pa and one bar is 100,000 Pa. For a one-bar target
+pass `pressure_atm=100000 / 101325`. Internal pressure is energy per volume.
+One bar equals `6.02214076e-5 kJ/mol/Å³` or `0.0602214076 kJ/mol/nm³`.
+
+`historical-frozen` Before `e8ffe4b`, atmosphere inputs used the bar
+conversion. A requested 1 bar therefore imposed 0.986923 bar on MLX.
+The DHFR runner also overstated the reported pressures of both engines
+by a factor of 1.01325. Convert archived raw internal pressure using the
+units above. Correcting a reported value cannot change the pressure that
+generated an archived trajectory.
+
 ## NVE Output Contract
 
 `simulate_nve()` separates trajectory storage from diagnostics:
