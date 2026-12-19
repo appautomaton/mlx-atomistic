@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -27,11 +28,20 @@ from mlx_atomistic.md import (
 )
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.runner import initialize_velocities
+from mlx_atomistic.prep.schema import PreparedSystem
 from mlx_atomistic.prep.topology_import import import_amber_prmtop
 from mlx_atomistic.units import ATM_TO_KJ_PER_MOL_ANGSTROM3
 
 REPORT_NAME = "openmm_mlx_npt_parity_report.json"
 CENTER_OF_MASS_MOTION_INTERVAL = 1
+OPENMM_PME_ORDER = 5
+USE_DISPERSION_CORRECTION = True
+# OpenMM MonteCarloBarostatImpl starts with a uniform proposal over ±1% of the volume.
+INITIAL_VOLUME_FRACTION = 0.01
+
+
+class _ProtocolMismatch(ValueError):
+    """The reference and runtime would simulate different systems."""
 
 
 @dataclass(frozen=True)
@@ -45,6 +55,8 @@ class NPTParityReport:
     prmtop_path: str
     coords_path: str
     steps: int
+    seed: int
+    friction_per_ps: float
     dt_ps: float
     temperature_K: float
     pressure_atm: float
@@ -63,6 +75,10 @@ class NPTParityReport:
     mlx_barostat_accepted: int
     volume_ratio_tolerance: float
     passed: bool
+    initial_volume_fraction: float = INITIAL_VOLUME_FRACTION
+    dispersion_correction: bool = USE_DISPERSION_CORRECTION
+    molecule_count: int | None = None
+    constraint_count: int | None = None
     blockers: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
@@ -114,69 +130,65 @@ def run_npt_parity(
 ) -> NPTParityReport:
     """Compare short-run volume behavior for the same periodic AMBER fixture."""
 
-    pme_config = PMEParityConfig() if pme_config is None else pme_config
+    if pme_config is None:
+        pme_config = PMEParityConfig(assignment_order=OPENMM_PME_ORDER)
     prmtop = Path(prmtop_path)
     coords = Path(coords_path)
     out = Path(out_dir)
     prepared_dir = out / "prepared"
     out.mkdir(parents=True, exist_ok=True)
+    blocked = partial(
+        _blocked_report,
+        fixture=fixture,
+        prmtop_path=prmtop,
+        coords_path=coords,
+        prepared_dir=prepared_dir,
+        steps=steps,
+        seed=seed,
+        friction_per_ps=friction_per_ps,
+        dt_ps=dt_ps,
+        temperature_K=temperature_K,
+        pressure_atm=pressure_atm,
+        pme_config=pme_config,
+        volume_ratio_tolerance=volume_ratio_tolerance,
+    )
     if not prmtop.exists():
-        return _blocked_report(
-            fixture=fixture,
-            prmtop_path=prmtop,
-            coords_path=coords,
-            prepared_dir=prepared_dir,
-            steps=steps,
-            dt_ps=dt_ps,
-            temperature_K=temperature_K,
-            pressure_atm=pressure_atm,
-            pme_config=pme_config,
-            blocker=f"missing AMBER prmtop: {prmtop}",
-            volume_ratio_tolerance=volume_ratio_tolerance,
-        )
+        return blocked(blocker=f"missing AMBER prmtop: {prmtop}")
     if not coords.exists():
-        return _blocked_report(
-            fixture=fixture,
-            prmtop_path=prmtop,
-            coords_path=coords,
-            prepared_dir=prepared_dir,
-            steps=steps,
-            dt_ps=dt_ps,
-            temperature_K=temperature_K,
-            pressure_atm=pressure_atm,
-            pme_config=pme_config,
-            blocker=f"missing AMBER coordinates: {coords}",
-            volume_ratio_tolerance=volume_ratio_tolerance,
-        )
+        return blocked(blocker=f"missing AMBER coordinates: {coords}")
+    if steps <= 0:
+        return blocked(blocker="NPT comparison requires at least one integration step")
+    if pme_config.assignment_order != OPENMM_PME_ORDER or not pme_config.deconvolve_assignment:
+        return blocked(blocker="OpenMM PME requires order-5 assignment with deconvolution")
 
     prepared = _with_pme_artifact_settings(
         import_amber_prmtop(prmtop_path=prmtop, coords_path=coords),
         pme_config,
     )
+    protocol = dict(prepared.metadata.protocol_metadata)
+    protocol["nonbonded"] = {
+        "cutoff": pme_config.real_cutoff_angstrom,
+        "dispersion_correction": USE_DISPERSION_CORRECTION,
+    }
+    prepared = replace(prepared, metadata=replace(prepared.metadata, protocol_metadata=protocol))
     save_prepared_system(prepared, prepared_dir)
     artifact = load_prepared_mlx_artifact(prepared_dir, require_production=True)
-    artifact.metadata["nonbonded_cutoff"] = float(pme_config.real_cutoff_angstrom)
-    artifact.metadata["electrostatics_model"] = "pme"
-    artifact.metadata["pme_config"] = _pme_config_payload(pme_config)
     readiness = _pme_readiness(artifact, pme_config)
+    blocked = partial(blocked, atom_count=artifact.atom_count, pme_readiness=readiness)
     if readiness is not None and readiness["status"] != "ready":
-        return _blocked_report(
-            fixture=fixture,
-            prmtop_path=prmtop,
-            coords_path=coords,
-            prepared_dir=prepared_dir,
-            steps=steps,
-            dt_ps=dt_ps,
-            temperature_K=temperature_K,
-            pressure_atm=pressure_atm,
-            pme_config=pme_config,
-            pme_readiness=readiness,
-            blocker="PME readiness blocked: " + ", ".join(readiness["blockers"]),
-            volume_ratio_tolerance=volume_ratio_tolerance,
-            atom_count=artifact.atom_count,
-        )
+        return blocked(blocker="PME readiness blocked: " + ", ".join(readiness["blockers"]))
 
     system, force_terms, constraints = build_mlx_system_from_artifact(artifact)
+    if system.virtual_sites is not None:
+        return blocked(blocker="this AMBER NPT comparison does not support virtual sites")
+    if system.molecule_ids is None or not np.array_equal(
+        system.molecule_ids, prepared.molecule_ids
+    ):
+        return blocked(blocker="MLX molecule membership differs from the prepared system")
+    molecule_count = len(np.unique(system.molecule_ids))
+    runtime_pairs = [] if constraints is None else np.asarray(constraints.pairs).tolist()
+    if sorted(map(sorted, runtime_pairs)) != sorted(map(sorted, prepared.constraints.tolist())):
+        return blocked(blocker="MLX constraint pairs differ from the prepared system")
     unit_system = artifact.unit_system
     kinetic_energy_scale = 1.0 if unit_system is None else unit_system.kinetic_energy_scale
     force_to_acceleration_scale = (
@@ -191,18 +203,36 @@ def run_npt_parity(
         kinetic_energy_scale=kinetic_energy_scale,
         boltzmann_constant=boltzmann_constant,
     )
+    try:
+        openmm_result = _run_openmm_npt(
+            prmtop_path=prmtop,
+            coords_path=coords,
+            prepared=prepared,
+            velocities=velocities,
+            pme_config=pme_config,
+            platform_name=platform_name,
+            steps=steps,
+            dt_ps=dt_ps,
+            temperature_K=temperature_K,
+            pressure_atm=pressure_atm,
+            friction_per_ps=friction_per_ps,
+            seed=seed,
+        )
+    except _ProtocolMismatch as exc:
+        return blocked(blocker=str(exc))
     mlx_result = simulate_npt(
         system.positions,
         velocities,
         masses=system.masses,
         cell=system.cell,
+        molecule_ids=system.molecule_ids,
         force_terms=force_terms,
         constraints=constraints,
         config=SimulationConfig(
             dt=dt_ps,
             steps=steps,
-            sample_interval=max(1, steps),
-            diagnostic_interval=max(1, steps),
+            sample_interval=steps,
+            diagnostic_interval=steps,
             kinetic_energy_scale=kinetic_energy_scale,
             force_to_acceleration_scale=force_to_acceleration_scale,
             boltzmann_constant=boltzmann_constant,
@@ -218,26 +248,33 @@ def run_npt_parity(
         barostat=MonteCarloBarostat(
             pressure=pressure_atm * ATM_TO_KJ_PER_MOL_ANGSTROM3,
             temperature=temperature_K,
-            interval=max(1, steps),
+            interval=steps,
+            max_log_volume_scale=float(np.log1p(INITIAL_VOLUME_FRACTION)),
             seed=seed,
         ),
     )
-    openmm_result = _run_openmm_npt(
-        prmtop_path=prmtop,
-        coords_path=coords,
-        pme_config=pme_config,
-        platform_name=platform_name,
-        steps=steps,
-        dt_ps=dt_ps,
-        temperature_K=temperature_K,
-        pressure_atm=pressure_atm,
-        friction_per_ps=friction_per_ps,
-        seed=seed,
-    )
+    if mlx_result.barostat_metadata["molecule_count"] != molecule_count:
+        return blocked(blocker="MLX barostat used a different molecule count")
+    if mlx_result.barostat_attempts != 1:
+        return blocked(blocker="expected exactly one scheduled MLX volume proposal")
+    if not all(
+        np.isfinite(np.asarray(values)).all()
+        for values in (
+            mlx_result.final_state.positions,
+            mlx_result.final_state.velocities,
+            mlx_result.total_energy,
+        )
+    ):
+        return blocked(blocker="non-finite MLX NPT state")
     mlx_initial_volume = float(np.asarray(mlx_result.volume[0]))
     mlx_final_volume = float(np.asarray(mlx_result.volume[-1]))
     openmm_initial_volume = float(openmm_result["initial_volume_angstrom3"])
     openmm_final_volume = float(openmm_result["final_volume_angstrom3"])
+    volumes = [mlx_initial_volume, mlx_final_volume, openmm_initial_volume, openmm_final_volume]
+    if not np.isfinite(volumes).all() or min(volumes) <= 0.0:
+        return blocked(blocker="invalid NPT volume")
+    if not np.isclose(mlx_initial_volume, openmm_initial_volume, rtol=1e-6, atol=0):
+        return blocked(blocker="initial NPT volumes differ")
     mlx_ratio = mlx_final_volume / mlx_initial_volume
     openmm_ratio = openmm_final_volume / openmm_initial_volume
     ratio_delta = abs(mlx_ratio - openmm_ratio)
@@ -249,10 +286,14 @@ def run_npt_parity(
         status="passed" if passed else "failed",
         fixture=fixture,
         atom_count=int(system.atom_count),
+        molecule_count=molecule_count,
+        constraint_count=len(runtime_pairs),
         prepared_dir=str(prepared_dir),
         prmtop_path=str(prmtop),
         coords_path=str(coords),
         steps=int(steps),
+        seed=int(seed),
+        friction_per_ps=float(friction_per_ps),
         dt_ps=float(dt_ps),
         temperature_K=float(temperature_K),
         pressure_atm=float(pressure_atm),
@@ -276,10 +317,37 @@ def run_npt_parity(
     return report
 
 
+def _check_molecular_protocol(
+    prepared: PreparedSystem,
+    molecules: tuple[tuple[int, ...], ...],
+    constraints: list[tuple[int, int, float]],
+) -> None:
+    """Compare molecular membership and constrained pairs independent of label order."""
+
+    groups: dict[int, list[int]] = {}
+    for atom, label in enumerate(prepared.molecule_ids):
+        groups.setdefault(int(label), []).append(atom)
+    if sorted(groups.values()) != sorted(sorted(group) for group in molecules):
+        raise _ProtocolMismatch("OpenMM and MLX molecule memberships differ")
+
+    expected = sorted(
+        (min(i, j), max(i, j), distance)
+        for (i, j), distance in zip(prepared.constraints, prepared.constraint_distance, strict=True)
+    )
+    actual = sorted((min(i, j), max(i, j), distance) for i, j, distance in constraints)
+    if len(actual) != len(expected) or any(
+        (i, j) != (a, b) or not np.isclose(distance, target, rtol=1e-6, atol=1e-7)
+        for (i, j, distance), (a, b, target) in zip(actual, expected, strict=True)
+    ):
+        raise _ProtocolMismatch("OpenMM and MLX constraint pairs or distances differ")
+
+
 def _run_openmm_npt(
     *,
     prmtop_path: Path,
     coords_path: Path,
+    prepared: PreparedSystem,
+    velocities: np.ndarray,
     pme_config: PMEParityConfig,
     platform_name: str,
     steps: int,
@@ -304,25 +372,26 @@ def _run_openmm_npt(
     system = prmtop.createSystem(
         nonbondedMethod=app.PME,
         nonbondedCutoff=pme_config.real_cutoff_angstrom * 0.1 * unit.nanometer,
-        constraints=None,
+        # The native importer constrains bonds to H and retains their harmonic terms.
+        constraints=app.HBonds,
+        rigidWater=False,
+        flexibleConstraints=True,
         removeCMMotion=True,
     )
     system.setDefaultPeriodicBoxVectors(*box_vectors)
-    for force_index in range(system.getNumForces()):
-        force = system.getForce(force_index)
+    for force in system.getForces():
         if isinstance(force, mm.CMMotionRemover):
             force.setFrequency(CENTER_OF_MASS_MOTION_INTERVAL)
-    for force_index in range(system.getNumForces()):
-        force = system.getForce(force_index)
-        if isinstance(force, mm.NonbondedForce):
-            force.setPMEParameters(
-                pme_config.alpha_per_angstrom * 10.0 / unit.nanometer,
-                *pme_config.mesh_shape,
-            )
+    (nonbonded,) = (force for force in system.getForces() if isinstance(force, mm.NonbondedForce))
+    nonbonded.setUseDispersionCorrection(USE_DISPERSION_CORRECTION)
+    nonbonded.setPMEParameters(
+        pme_config.alpha_per_angstrom * 10.0 / unit.nanometer,
+        *pme_config.mesh_shape,
+    )
     barostat = mm.MonteCarloBarostat(
         pressure_atm * unit.atmospheres,
         temperature_K * unit.kelvin,
-        max(1, steps),
+        steps,
     )
     barostat.setRandomNumberSeed(seed)
     system.addForce(barostat)
@@ -337,12 +406,36 @@ def _run_openmm_npt(
         integrator,
         mm.Platform.getPlatformByName(platform_name),
     )
+    alpha, *mesh = nonbonded.getPMEParametersInContext(context)
+    if hasattr(alpha, "value_in_unit"):
+        alpha = alpha.value_in_unit(unit.nanometer**-1)
+    if tuple(mesh) != pme_config.mesh_shape or not np.isclose(
+        alpha / 10, pme_config.alpha_per_angstrom, rtol=1e-6, atol=0
+    ):
+        raise _ProtocolMismatch("OpenMM resolved a different PME grid or alpha")
+    reference_constraints = []
+    for index in range(system.getNumConstraints()):
+        i, j, distance = system.getConstraintParameters(index)
+        reference_constraints.append((i, j, distance.value_in_unit(unit.angstrom)))
+    _check_molecular_protocol(prepared, context.getMolecules(), reference_constraints)
     context.setPeriodicBoxVectors(*box_vectors)
     context.setPositions(coords.positions)
-    context.setVelocitiesToTemperature(temperature_K * unit.kelvin, seed)
+    context.applyConstraints(integrator.getConstraintTolerance())
+    context.setVelocities(velocities * unit.angstrom / unit.picosecond)
+    context.applyVelocityConstraints(integrator.getConstraintTolerance())
     initial = context.getState()
     integrator.step(int(steps))
-    final = context.getState()
+    final = context.getState(getPositions=True, getVelocities=True, getEnergy=True)
+    if not all(
+        np.isfinite(values).all()
+        for values in (
+            final.getPositions(asNumpy=True).value_in_unit(unit.angstrom),
+            final.getVelocities(asNumpy=True).value_in_unit(unit.angstrom / unit.picosecond),
+            final.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole),
+            final.getKineticEnergy().value_in_unit(unit.kilojoule_per_mole),
+        )
+    ):
+        raise _ProtocolMismatch("non-finite OpenMM NPT state")
     return {
         "platform": context.getPlatform().getName(),
         "initial_volume_angstrom3": _state_volume_angstrom3(initial),
@@ -363,6 +456,8 @@ def _blocked_report(
     coords_path: Path,
     prepared_dir: Path,
     steps: int,
+    seed: int,
+    friction_per_ps: float,
     dt_ps: float,
     temperature_K: float,
     pressure_atm: float,
@@ -380,6 +475,8 @@ def _blocked_report(
         prmtop_path=str(prmtop_path),
         coords_path=str(coords_path),
         steps=int(steps),
+        seed=int(seed),
+        friction_per_ps=float(friction_per_ps),
         dt_ps=float(dt_ps),
         temperature_K=float(temperature_K),
         pressure_atm=float(pressure_atm),
@@ -458,6 +555,7 @@ def _parse_args() -> argparse.Namespace:
 
 def _pme_config(args: argparse.Namespace) -> PMEParityConfig:
     return PMEParityConfig(
+        assignment_order=OPENMM_PME_ORDER,
         mesh_shape=_parse_triplet(args.pme_mesh, cast=int),
         alpha_per_angstrom=args.pme_alpha_per_angstrom,
         real_cutoff_angstrom=args.pme_real_cutoff_angstrom,
