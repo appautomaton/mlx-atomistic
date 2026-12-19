@@ -15,9 +15,11 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._md_state import _normalize_barostat_mode
 from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
     PreparedMLXArtifact,
+    _checkpoint_force_identity,
     _virtual_site_layout,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
@@ -764,7 +766,8 @@ def _validate_resume_checkpoint(
     neighbor_skin: float,
     neighbor_check_interval: int,
     hmr_state: dict[str, Any],
-    protocol_identity: str | None = None,
+    protocol_identity: Mapping[str, Any] | None = None,
+    force_identity: str | None = None,
     pressure_atm: float | None = None,
     pressure_internal: float | None = None,
     barostat_interval: int | None = None,
@@ -799,7 +802,7 @@ def _validate_resume_checkpoint(
     if protocol_identity is not None:
         checkpoint_protocol_identity = checkpoint.metadata.get("protocol_identity")
         if (
-            checkpoint_protocol_identity is not None
+            (checkpoint_protocol_identity is not None or not fixed_cell)
             and checkpoint_protocol_identity != protocol_identity
         ):
             msg = "resume checkpoint protocol identity does not match the requested run"
@@ -936,6 +939,14 @@ def _validate_resume_checkpoint(
     if checkpoint.force_terms and checkpoint.force_terms != expected_force_terms:
         msg = "resume checkpoint force terms do not match the prepared artifact"
         raise ValueError(msg)
+    if force_identity is not None:
+        saved_identity = checkpoint.metadata.get("force_identity_sha256")
+        if saved_identity is None and not fixed_cell:
+            msg = "NPT resume checkpoint lacks a force identity. Start a new run."
+            raise ValueError(msg)
+        if saved_identity is not None and saved_identity != force_identity:
+            msg = "resume checkpoint force identity does not match the prepared artifact"
+            raise ValueError(msg)
     checkpoint_dt = checkpoint.metadata.get("dt")
     if checkpoint_dt is not None and not np.isclose(
         float(checkpoint_dt),
@@ -1077,11 +1088,13 @@ def run_mlx(
         effective_protocol,
         raise_on_blockers=True,
     )
-    selected_barostat_mode = (
-        str(protocol_report.metadata["barostat_mode"])
-        if barostat_mode is None
-        else str(barostat_mode)
-    )
+    selected_barostat_mode = str(protocol_report.metadata["barostat_mode"])
+    if (
+        barostat_mode is not None
+        and _normalize_barostat_mode(barostat_mode) != selected_barostat_mode
+    ):
+        msg = "barostat mode does not match the resolved protocol"
+        raise ValueError(msg)
     if not np.isfinite(neighbor_skin) or neighbor_skin < 0.0:
         msg = "neighbor_skin must be finite and non-negative"
         raise ValueError(msg)
@@ -1146,6 +1159,13 @@ def run_mlx(
     initial_step = 0
     initial_time = 0.0
     rng_step_offset = None
+    force_identity = None
+    if checkpoint_out is not None or resume_checkpoint is not None:
+        force_identity = _checkpoint_force_identity(
+            artifact,
+            restraint_k=restraint_k,
+            constraint_max_iterations=constraint_max_iterations,
+        )
     if resume_checkpoint is not None:
         checkpoint = load_simulation_checkpoint(resume_checkpoint)
         if _capture_outputs is not None:
@@ -1164,6 +1184,7 @@ def run_mlx(
             neighbor_check_interval=neighbor_check_interval,
             hmr_state=hmr_state,
             protocol_identity=protocol_identity,
+            force_identity=force_identity,
             pressure_atm=pressure_atm,
             pressure_internal=pressure_internal,
             barostat_interval=barostat_interval,
@@ -1218,13 +1239,6 @@ def run_mlx(
         ),
     )
     if checkpoint is not None:
-        checkpoint_protocol_identity = checkpoint.metadata.get("protocol_identity")
-        if (
-            checkpoint_protocol_identity is not None
-            and checkpoint_protocol_identity != protocol_identity
-        ):
-            msg = "resume checkpoint protocol identity does not match the requested run"
-            raise ValueError(msg)
         _restore_checkpoint_neighbor_state(
             checkpoint,
             neighbor_manager=neighbor_manager,
@@ -1427,6 +1441,7 @@ def run_mlx(
             ),
             "prepared_artifact_version": prepared_system.metadata.artifact_version,
             "parameter_source": prepared_system.metadata.parameter_source,
+            "force_identity_sha256": force_identity,
             "atom_count": artifact.atom_count,
             "dt": dt,
             "initial_velocity_policy": (

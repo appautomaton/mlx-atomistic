@@ -3196,6 +3196,7 @@ def _simulate_nvt(
     initial_diagnostics: _NVTBoundaryDiagnostics | None = None,
     initial_forces: mx.array | None = None,
     initial_constraint_error: mx.array | None = None,
+    resumed_boundary: bool = False,
     defer_final_diagnostics: bool = False,
     molecule_ids: object | None = None,
     record_initial_frame: bool = True,
@@ -3239,7 +3240,11 @@ def _simulate_nvt(
         constraint_error = initial_constraint_error
     else:
         constraint_error = zero_constraint_error
-    if constraints is not None and not reuse_boundary:
+    if constraints is not None and resumed_boundary:
+        # A saved step has already been constrained. Projecting it again can
+        # change float32 coordinates before the first resumed force evaluation.
+        constraint_error = constraints.max_error(positions, cell)
+    elif constraints is not None and not reuse_boundary:
         if route_profiler is None:
             positions, constraint_error = constraints.apply_positions(
                 positions,
@@ -4679,6 +4684,11 @@ def simulate_npt(
         molecule_count=molecule_count,
         center_of_mass_motion_interval=config.center_of_mass_motion_interval,
     )
+    if barostat_state is not None and barostat_state.get(
+        "final_pme_plan_fingerprints", []
+    ) != list(_pme_plan_fingerprints(current_terms)):
+        msg = "barostat checkpoint PME plan does not match the restored cell and force terms"
+        raise ValueError(msg)
     boundary_forces: mx.array | None = None
     boundary_constraint_error: mx.array | None = None
     boundary_term_names: tuple[str, ...] | None = None
@@ -4722,6 +4732,7 @@ def simulate_npt(
             reporters=buffered_events.append,
             initial_forces=boundary_forces,
             initial_constraint_error=boundary_constraint_error,
+            resumed_boundary=is_first_segment and barostat_state is not None,
             defer_final_diagnostics=should_attempt,
             molecule_ids=molecule_labels,
             record_initial_frame=is_first_segment,

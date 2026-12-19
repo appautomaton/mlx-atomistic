@@ -50,6 +50,52 @@ and their exact diff. Resume fails closed when that protocol identity changes.
 The GPCRmd 729 source workload remains fixed-cell NVT; an NPT transfer run is a
 separate validation protocol, not a source-protocol reproduction.
 
+## How an NPT restart works
+
+In NPT molecular dynamics, particle count stays fixed. A thermostat controls
+temperature and a barostat samples changes in box volume at a target pressure.
+Instantaneous temperature and pressure fluctuate.
+
+`run_mlx()` resolves the protocol and builds the system, constraints and
+force terms. For NPT it calls `simulate_npt()`, which advances fixed-cell
+segments with the NVT integrator. When the barostat interval is two steps,
+a checkpoint at step 3 splits the run like this.
+
+| Absolute step | What happens |
+| --- | --- |
+| 0 | Prepare the initial constrained state. |
+| 1–2 | Integrate at fixed volume, then try a box change at step 2. |
+| 3 | Save the committed state. The next attempt remains due at step 4. |
+| 4–6 | Resume from the saved positions and velocities. Try box changes at steps 4 and 6. |
+
+An isotropic proposal scales all lengths together. An anisotropic proposal
+changes one enabled axis. A membrane proposal varies the area of the plane
+and the length along its normal independently under scalar pressure.
+With `molecule_ids`, a box change translates each molecule by the movement
+of its geometric center. Omitting these IDs in a direct `simulate_npt()`
+call treats every atom as its own molecule, which also changes the
+acceptance probability.
+
+Each proposal uses the energy difference, pressure work, molecular volume
+factor and proposal probabilities. Acceptance installs the new cell,
+coordinates, forces, PME plans and neighbor state together. Rejection keeps
+the previous physical state. Both outcomes advance the random stream and
+attempt counters.
+
+Use `checkpoint_out` to save and `resume_checkpoint` to continue with the
+same prepared force field and protocol. The first resumed frame reports
+the saved constraint error by measuring the restored coordinates without
+projecting them again. `run_mlx()` verifies the force and constraint inputs
+and checks PME plans against the restored cell. An explicit `barostat_mode`
+must agree with the resolved protocol. Older NPT checkpoints without
+`force_identity_sha256` remain readable with `load_simulation_checkpoint()`.
+Start a new run to create a checkpoint with verifiable force inputs.
+
+The split-run regression in `tests/test_checkpoint_restart.py` exercises all
+three modes. The separate `scripts/run_openmm_mlx_npt_parity.py` command
+compares one scheduled isotropic volume proposal on a small AMBER system.
+That check cannot establish equilibrium sampling or large-system performance.
+
 ## Bounded GPCRmd 729 Fixed-Cell Result
 
 The fresh production-readiness row uses

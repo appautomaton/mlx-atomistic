@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import (
     CompositeConstraints,
@@ -1673,6 +1674,73 @@ def _validate_term_count_metadata(
         joined = ", ".join(mismatches)
         msg = f"prepared artifact term_counts metadata does not match arrays: {joined}"
         raise MLXCompatibilityError(msg)
+
+
+def _checkpoint_force_identity(
+    artifact: PreparedMLXArtifact, *, restraint_k: float, constraint_max_iterations: int
+) -> str:
+    """Identify force and constraint inputs independently of paths and starting state."""
+
+    metadata = artifact.metadata
+    arrays = artifact.arrays
+    electrostatics = _metadata_electrostatics_mode(metadata)
+    pme = (
+        _pme_config_from_artifact(metadata, arrays, required=True)
+        if electrostatics == "pme"
+        else None
+    )
+    settings = {
+        "schema": "mlx-atomistic.checkpoint-forces.v1",
+        "terms": sorted(_metadata_terms(metadata)),
+        "units": None if artifact.unit_system is None else asdict(artifact.unit_system),
+        "electrostatics": electrostatics,
+        "pme": None if pme is None else asdict(pme),
+        "restraint_k": float(restraint_k) if restraint_k > 0 else 0.0,
+        "constraint_max_iterations": (
+            int(constraint_max_iterations) if np.size(arrays.get("constraints", [])) else None
+        ),
+        # Nested settings are already checked as part of the protocol identity.
+        "overrides": {
+            key: metadata[key]
+            for key in (
+                "nonbonded_cutoff",
+                "switch_distance",
+                "gbsa",
+                "custom_force",
+                "lambda_lj",
+                "lambda_electrostatics",
+                "soft_core_lj",
+                "lambda_scaled_nonbonded",
+            )
+            if key in metadata
+        },
+    }
+    digest = hashlib.sha256(canonical_json_bytes(settings))
+    # Checkpoint coordinates and cell replace these initial values. Exclude
+    # descriptive labels and use the resolved PME settings from either storage form.
+    excluded = {
+        "positions",
+        "velocities",
+        "cell_lengths",
+        "cell_matrix",
+        "atom_names",
+        "residue_names",
+        "residue_ids",
+        "chain_ids",
+        "ligand_mask",
+        "receptor_mask",
+        "hmr_original_masses",
+    }
+    if restraint_k <= 0:
+        excluded.update(("reference_positions", "restraint_mask"))
+    for name in sorted(arrays):
+        values = arrays[name]
+        if name in excluded or name.startswith("pme_") or not values.size:
+            continue
+        array = np.ascontiguousarray(values, dtype=str if values.dtype.hasobject else None)
+        digest.update(canonical_json_bytes([name, array.dtype.str, array.shape]))
+        digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
 
 
 def build_mlx_system_from_artifact(
