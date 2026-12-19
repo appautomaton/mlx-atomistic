@@ -38,8 +38,9 @@ accepted artifacts must provide complete configuration/readiness metadata and
 must fit the measured atom/mesh/cutoff/cell envelope. NPT remains a proof
 surface: `simulate_npt()` schedules molecule-aware Monte Carlo cell proposals
 at exact in-loop intervals, transactionally rebuilds cell-bound force and
-Neighbor state, and persists barostat state for deterministic MLX checkpoint
-continuation. GPCRmd readiness reports this runtime capability separately from
+neighbor state, and persists barostat state for checkpoint continuation.
+The [large-system Metal check](#dhfr-npt-restart-on-metal) below failed
+strict trajectory replay. GPCRmd readiness reports this runtime capability separately from
 the `npt_workload_certification` validation gap; it is not classified as
 unsupported physics. Unsupported production cases remain blockers.
 
@@ -95,6 +96,44 @@ The split-run regression in `tests/test_checkpoint_restart.py` exercises all
 three modes. The separate `scripts/run_openmm_mlx_npt_parity.py` command
 compares one scheduled isotropic volume proposal on a small AMBER system.
 That check cannot establish equilibrium sampling or large-system performance.
+
+## DHFR NPT restart on Metal
+
+`source` 5DFR has 23,558 atoms and 7,024 molecules. Its prepared manifest
+fingerprint is `40a429ec99304f001391704a053e9b4e9f73b3da927f942952607dbd39bb3bff`.
+The DHFR runners preserve the source protocol and apply the validation
+settings through `protocol_overrides`. The 750-step test used seed 313,
+1 fs steps, 300 K, 1 bar, a 9 Å real-space cutoff, order-5 PME on a 56³
+mesh and an anisotropic box proposal every 25 steps.
+
+`current-verified` at `5e3b35f` on Apple M5 Max, 2026-12-19. Two continuous
+runs and a 375 + 375 split each finished with 30 proposals and 5 acceptances.
+All passed the short-run temperature, pressure, energy and volume checks.
+The maximum distance constraint error was below `1.783e-5 Å`. These checks
+cover 0.75 ps and cannot establish equilibrium sampling.
+
+| Comparison | Maximum absolute position difference |
+| --- | ---: |
+| Saved step 375 vs first resumed frame | 0 Å |
+| Continuous vs split at step 750 | 3.794872 Å |
+| Two continuous runs with the same seed at step 750 | 3.804667 Å |
+
+The restored velocities and cell also matched exactly. The force input
+fingerprint and proposal history through step 375 agreed. Strict replay
+failed at the existing `1e-6` tolerance. The two continuous trajectories
+already differed by `5.264e-4 Å` at step 25, before any checkpoint reload.
+
+Eight force evaluations with identical coordinates and the same bound
+neighbor list also differed. The maximum absolute component differences
+from the first evaluation were `7.324e-4` for direct space, `2.441e-4` for
+bonded terms with sparse corrections and `2.086e-5 kJ/mol/Å` for reciprocal
+PME. These observations show that Metal force evaluation contributes a
+source of variation. They do not isolate every source of trajectory drift.
+
+Local evidence lives under `results/validation-d29dba3/` in
+`npt-750/report.json`, `npt-75/report.json` and `frozen-forces/report.json`.
+The [timing record](./benchmarks/md-performance-decisions-m5max.md#dhfr-npt-integration-check)
+describes the paired measurements and memory checks.
 
 ## Bounded GPCRmd 729 Fixed-Cell Result
 

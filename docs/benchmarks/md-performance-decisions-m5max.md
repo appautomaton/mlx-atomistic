@@ -1,6 +1,6 @@
 # MD Performance Decision Ledger on Apple M5 Max
 
-Date: 2026-08-15
+Last updated 2026-12-19
 
 This ledger is the compact history of production Molecular Dynamics (MD)
 performance work. It replaces one report per micro-optimization while
@@ -17,6 +17,44 @@ Detailed retired reports remain available in Git history:
 ```bash
 git show <commit>:docs/benchmarks/<historical-file>.md
 ```
+
+## DHFR NPT integration check
+
+`project-derived`, 2026-12-19. **Keep the 5.5 Å neighbor skin. Performance
+parity remains unconfirmed.** The [restart check](../production-md.md#dhfr-npt-restart-on-metal)
+also found differences between uninterrupted trajectories at fixed seed.
+These measurements do not qualify the workload for production.
+
+The M5 Max was on AC power in Low Power Mode. Each comparison used a
+separate 75-step warmup per arm, then four fresh processes per arm. Each
+process ran 750 steps with seed 313 on the same DHFR workload
+(`fab2aba7323039ea2da349db48a86c892c23369da84a28e5942a69177b6a2f00`).
+Wall time includes `run_mlx`, trajectory and checkpoint writes, and final
+array evaluation. It excludes interpreter startup and prepared input loading.
+The table shows medians. A and B denote the first and second settings in
+each row.
+
+| A vs B | Order | A wall | B wall | Wall change | Median peak memory A / B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `88f8c52` vs `5e3b35f` | BAABABBA | 8.456 s | 9.549 s | +12.93% | 5.112 / 5.104 GB |
+| `88f8c52` vs `7a8df14`, with phase timers | ABBABAAB | 12.075 s | 12.036 s | −0.32% | 5.376 / 5.148 GB |
+| 5.5 Å vs 2.0 Å skin at `7a8df14` | ABBABAAB | 11.499 s | 12.860 s | +11.84% | 5.120 / 4.737 GB |
+
+The two integrated revisions share the same MD runtime. The control
+median shifted by more than 3.6 seconds between rounds. The first round
+was slower in all four adjacent pairs, while the second was slower in
+one pair. Repeat on a stable normal-power host before drawing a performance
+conclusion. A preliminary whole-process screen at `d29dba3` also ran
+slower (10.834 vs 10.073 s). That runner rewrote source protocol metadata
+before `830dd0a`, so keep its results separate.
+
+The smaller skin cut median peak memory by 7.47% but increased neighbor
+rebuilds from 9–10 to 43–44. All 24 measured runs used `mlx_cell_pairs`,
+completed 30 barostat attempts, kept distance errors below `1e-4 Å` and
+passed the memory plateau check. Their saved array and checkpoint files
+matched their recorded hashes. Local measurements and individual samples
+are under `results/validation-d29dba3/` in `measurements.json`, `paired/`,
+`timed/`, `skin/` and `npt-perf/`.
 
 ## Retained Architecture
 

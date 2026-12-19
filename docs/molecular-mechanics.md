@@ -134,6 +134,38 @@ Catch `mlx_atomistic.prep.TopologyImportError` for import failures. Use
 unsupported terms. The exception carries `path`, `line_number` and `section`
 when available. Existing reports can continue to use `blocker_string`.
 
+### Import checks on large inputs
+
+`current-verified` on 2026-12-19. At `6771298`, AMBER topology records
+are converted as they are read, keeping the source line available for
+errors. Each section must declare its format before data. Duplicate
+sections and duplicate format directives raise `TopologyImportError`.
+The CHARMM PSF reader checks charge and mass without allocating
+a NumPy array per atom. For each input below, all 75 prepared arrays
+matched `88f8c52` in name, dtype, shape and bytes. The comparison covered
+ten source files. It checks compatibility with the earlier importer.
+
+`project-derived` timings on an M5 Max in Low Power Mode. Four fresh CPU
+processes per revision imported all four systems in the order shown.
+The revisions ran in order BAABABBA, with A at `88f8c52` and B at `6771298`.
+Each value is a median. Timing covers the public import calls and excludes
+interpreter startup and fingerprinting.
+
+| System | Atoms | A | B |
+| --- | ---: | ---: | ---: |
+| AMBER JAC | 23,558 | 0.370 s | 0.289 s |
+| AMBER FactorIX | 90,906 | 1.453 s | 1.033 s |
+| AMBER Cellulose | 408,609 | 9.905 s | 7.176 s |
+| CHARMM GPCRmd 729 | 92,001 | 2.229 s | 2.159 s |
+| Sum of import times per process | | 13.946 s | 10.643 s |
+
+Median process peak resident memory fell from 1.216 to 1.001 GB. A prior
+comparison at `7a8df14` had reached 1.748 GB while holding both raw tokens
+and parsed values. The local source hashes, outputs and timings are in
+`results/validation-d29dba3/imports/`. These measurements cover file
+import only. [MD timings](./benchmarks/md-performance-decisions-m5max.md#dhfr-npt-integration-check)
+are measured separately.
+
 ## Energy Decomposition
 
 NVE and NVT results expose:

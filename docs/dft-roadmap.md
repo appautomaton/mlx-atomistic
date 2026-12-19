@@ -239,9 +239,11 @@ calculation/runtime identities for older project-derived summaries. The current
 Fe q16 full-versus-reduced SCF oracle passes after rotated-density
 reconstruction, but its broader legacy evidence still lacks refreshed v2
 identities. The original Mg q10 screen failed its orbital-residual gate.
-The [updated central-point check](./dft-gth-transferability.md#mgo-q10-central-point-after-the-davidson-correction)
-passes on both reduced and full meshes at `6eb460a`. The q10 EOS and force
-gates remain open. A bounded CP2K 2026.1
+The updated central-point check passes on both reduced and full meshes.
+The [current-verified seven-volume result](./dft-gth-transferability.md#mgo-q10-seven-volume-result)
+fails the locked EOS comparison at 40 Ha. One displaced Mg-x force passes
+its finite-difference check. The net force and cutoff sensitivity remain
+unresolved. A bounded CP2K 2026.1
 UZH q2 alternative passed its conventional-cell reduced/full method oracle but
 was rejected because its seven-point bulk-derivative error was `18.09%`, above
 the unchanged `15%` gate. Its prepared UZH q10 alternative was also rejected
@@ -315,7 +317,7 @@ solid-state DFT only when all of the following hold:
 Current exit audit: every criterion above is implemented and has bounded
 evidence except the broad GTH production envelope. Phase 7 has complete
 coverage, but its strict matrix remains failed by the locked MgO q2
-bulk-derivative and total-force residuals, the incomplete q10 validation, and
+bulk-derivative and total-force residuals, the failed q10 EOS comparison, and
 the rejected UZH q2/q10 alternatives, plus missing exact calculation/runtime
 identities in older summaries. The Fe q16
 point-group method oracle now passes, but that does not erase the remaining
