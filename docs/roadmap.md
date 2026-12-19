@@ -34,10 +34,12 @@ Select the first port by measured force accuracy, supported chemistry,
 weight licensing and complete-step latency. As of December 2026, the plan runs
 in this order:
 
-- **Prerequisite blocker (before learned weights):** Fix topology element-symbol
-  inference in the AMBER, CHARMM and GROMACS importers (for example, protein
-  `CA` and `CT` misclassified as `Ca`). That fix lives on a separate branch and
-  is not yet merged, so it must land before any MLIP weight runs.
+- **Prerequisite (resolved in source):** Topology element-symbol inference in
+  the AMBER, CHARMM and GROMACS importers now prioritizes explicit atomic
+  numbers and falls back to mass-aware disambiguation (fixing collisions such
+  as protein `CA` labeled `Ca`, lipid `CL` labeled `Cl`, and ion names `CHL`
+  and `SOD`). Re-prepare any cached `results/` artifacts created before this
+  fix before running MLIP weights against them.
 - **First MLIP milestone (1-2 weeks): `AceFF-2.0`.** Build a native MLX port of
   `AceFF-2.0` (`TensorNet2`, Apache 2.0, 2 layers, width 128, 5 Å cutoff,
   `q_dim=16`, weighted Coulomb plus atom reference energies, registered in
