@@ -2,9 +2,9 @@
 
 The fused kernel runs only on a Metal GPU; ``conftest.py`` forces the CPU device,
 so each test switches to the GPU and skips when Metal is unavailable (headless CI).
-Equivalence is locked with loose tolerances, not bit-identical results: the kernel's
-atomic scatter is summation-order non-deterministic, the same property as the existing
-``.at[].add()`` op-chain (see tests/test_neighbors.py).
+The scalar LJ and tile paths use floating-point atomics. Compact PME paths
+also check exact replay on the same device, independently of the tolerance
+checks against the decomposed force formulas.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from mlx_atomistic.md import (
     simulate_nvt,
 )
 from mlx_atomistic.metal_kernels import (
+    _npt_force_scatter,
     _prepared_parameterized_pme_direct_force_only,
     _tile_parameterized_pme_direct_force_only,
     fused_lj_forces,
@@ -2410,3 +2411,120 @@ def test_metal_add_forces_and_velocity_kick_matches_reference():
     )
     np.testing.assert_array_equal(np.asarray(total_1d), np.asarray(total_2d))
     np.testing.assert_array_equal(np.asarray(vel_1d), np.asarray(vel_2d))
+
+
+@pytest.mark.gpu
+@_npt_force_scatter()
+def test_metal_indexed_force_sum_handles_carries_cancellation_and_reverse_gradient():
+    from mlx_atomistic.metal_kernels import _sum_atom_vectors
+
+    rng = np.random.default_rng(313)
+    ids = np.repeat(np.arange(5, dtype=np.int32), 2048)
+    data = rng.integers(-8192, 8192, size=(ids.size, 3)).astype(np.float32) / 256
+    # Both signs cross a signed 64-bit limit transiently. Their net sum fits.
+    data[:4] = np.array([[1, -1, 1], [1, -1, 1], [-1, 1, -1], [-1, 1, -1]]) * 2.0**34
+    data[4] = [2.0**-19, -2.0**-19, 0]
+    target = np.zeros((5, 3), dtype=np.float64)
+    np.add.at(target, ids, data)
+    template = mx.zeros((5, 3))
+    for _ in range(5):
+        order = rng.permutation(ids.size)
+        index = mx.array(ids[order])
+        values = mx.array(data[order])
+        result = _sum_atom_vectors(template, (index, values))
+        np.testing.assert_array_equal(result, target.astype(np.float32))
+
+    def loss(updates):
+        return mx.sum(_sum_atom_vectors(template, (index, updates)) ** 2)
+
+    expected_gradient = (2 * target[ids[order]]).astype(np.float32)
+    np.testing.assert_array_equal(mx.grad(loss)(values), expected_gradient)
+
+    # One low-word bit above the midpoint must survive the final float conversion.
+    pieces = mx.array([[x] * 3 for x in (16.0, 1.0, 2.0**-20, 2.0**-28)])
+    rounded = _sum_atom_vectors(mx.zeros((1, 3)), (mx.zeros((4,), dtype=mx.int32), pieces))
+    np.testing.assert_array_equal(rounded, np.full((1, 3), np.nextafter(np.float32(17), 18)))
+
+
+@pytest.mark.gpu
+@_npt_force_scatter()
+def test_metal_indexed_force_sum_signals_invalid_values_without_corrupting_neighbors():
+    from mlx_atomistic.metal_kernels import _sum_atom_vectors
+
+    updates = mx.array(
+        [[float("nan"), float("inf"), 2.0**36], [2.0**34] * 3, [2.0**34] * 3, [1.0, -2.0, 3.0]]
+    )
+    result = np.asarray(_sum_atom_vectors(mx.zeros((3, 3)), (mx.array([0, 1, 1, 2]), updates)))
+    assert np.isnan(result[:2]).all()
+    np.testing.assert_array_equal(result[2], [1.0, -2.0, 3.0])
+
+
+@pytest.mark.gpu
+@_npt_force_scatter()
+def test_compact_pme_force_paths_replay_with_shared_atoms():
+    """Exercise recurring and diagnostic forces with many concurrent writes per atom."""
+
+    rng = np.random.default_rng(313)
+    xyz = np.indices((8, 8, 8)).reshape(3, -1).T * 1.5 + 0.75
+    xyz += rng.uniform(-0.1, 0.1, size=xyz.shape)
+    positions = mx.array(xyz, dtype=mx.float32)
+    count = len(xyz)
+    cell = Cell.cubic(12.0)
+    bonds = [(i, i + 1) for i in range(count - 1)]
+    angles = [(i, i + 1, i + 2) for i in range(count - 2)]
+    nb = NonbondedPotential(
+        sigma=np.full(count, 1.0),
+        epsilon=np.full(count, 0.2),
+        charges=np.tile([0.7, -0.7], count // 2),
+        cutoff=4.5,
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=PMEConfig(
+            mesh_shape=(16, 16, 16), real_cutoff=4.5, alpha=0.45, assignment_order=5
+        ),
+        topology=Topology.from_sequences(n_atoms=count, bonds=bonds, eager_nonbonded_pair_limit=0),
+    ).bind_pme_plan(cell)
+    terms = (
+        HarmonicBondPotential(bonds, k=60.0, length=1.5),
+        HarmonicAnglePotential(angles, k=4.0, angle=2.4),
+        nb,
+    )
+    neighbors = build_neighbor_list(
+        positions, cell, cutoff=4.5, skin=0.5, backend="mlx_cell_pairs", sort_pairs=False
+    )
+    binding = _PreparedForcePipeline.prepare(terms, cell=cell).bind(neighbors)
+    assert binding.fused_bonded_binding is not None
+    assert binding.has_split_forces
+
+    def sample():
+        independent, direct = binding.split_forces(positions)
+        energy, forces = nb.energy_forces(positions, cell, pairs=neighbors.diagnostic_pairs)
+        mx.eval(independent, direct, energy, forces)
+        return [np.asarray(x).copy() for x in (independent, direct, energy, forces)]
+
+    baseline = sample()
+    for item in baseline:
+        assert np.isfinite(item).all() and np.any(item != 0)
+    for _ in range(5):
+        for actual, expected in zip(sample(), baseline, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.gpu
+def test_metal_bonded_scatter_preserves_negative_indices_and_replica_batching():
+    from mlx_atomistic.prep.replicas import _make_batched_force_evaluator
+
+    term = HarmonicBondPotential([(0, -1)], k=1.0, length=1.0)
+    replicas = mx.array(
+        [[[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]]
+    )
+    expected = np.array(
+        [[[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], [[2.0, 0.0, 0.0], [-2.0, 0.0, 0.0]]]
+    )
+    with _npt_force_scatter():
+        np.testing.assert_array_equal(term.energy_forces(replicas[0])[1], expected[0])
+    for compiled in (False, True):
+        evaluate = _make_batched_force_evaluator((term,), cell=None, compile_evaluator=compiled)
+        energy, forces = evaluate(replicas)
+        np.testing.assert_array_equal(energy, [0.5, 2.0])
+        np.testing.assert_array_equal(forces, expected)

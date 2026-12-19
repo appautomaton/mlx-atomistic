@@ -1290,3 +1290,45 @@ def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(o
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=match):
         _validate_resume_checkpoint(checkpoint, **kwargs)
+
+
+@pytest.mark.gpu
+def test_metal_order5_npt_replays_diagnostics_and_forces_across_checkpoint(tmp_path, monkeypatch):
+    import mlx.core as mx
+
+    from mlx_atomistic.prep.runner import run_mlx
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+    with mx.stream(mx.gpu):
+        prepared, common = _npt_checkpoint_case()
+        prepared = replace(
+            prepared,
+            metadata=replace(
+                prepared.metadata,
+                pme_config={**prepared.metadata.pme_config, "assignment_order": 5},
+            ),
+            pme_assignment_order=np.asarray([5], dtype=np.int32),
+        )
+        checkpoint = tmp_path / "npt-metal.npz"
+        full = run_mlx(prepared, steps=8, **common)
+        first = run_mlx(prepared, steps=4, checkpoint_out=checkpoint, **common)
+        last = run_mlx(prepared, steps=4, resume_checkpoint=checkpoint, **common)
+        for name in ("positions", "velocities", "forces"):
+            np.testing.assert_array_equal(
+                getattr(full.final_state, name), getattr(last.final_state, name)
+            )
+        for name in (
+            "sampled_positions",
+            "sampled_velocities",
+            "cell_history",
+            "total_energy",
+            "pressure_tensor",
+            "virial_tensor",
+        ):
+            joined = np.concatenate([getattr(first, name), getattr(last, name)[1:]])
+            np.testing.assert_array_equal(getattr(full, name), joined)
+        assert full.barostat_metadata["proposal_history"] == (
+            last.barostat_metadata["proposal_history"]
+        )

@@ -18,6 +18,8 @@ device load.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import cache
 from math import isfinite, pi, sqrt
 from typing import NamedTuple
@@ -125,10 +127,8 @@ def _fixed_sum_result_kernel():
             uint i = thread_position_in_grid.x;
             uint low = words[3u * i];
             uint high = words[3u * i + 1u];
-            // Center the low word before conversion to avoid cancellation
-            // when a small negative value borrows from the high word.
-            float upper = float(as_type<int>(high)) + float(low >> 31);
-            float value = upper * 0x1p32f + float(as_type<int>(low));
+            ulong bits = (ulong(high) << 32) | ulong(low);
+            float value = float(as_type<long>(bits));
             result[i] = words[3u * i + 2u] ? as_type<float>(0x7fc00000u) : value * scale[0];
         """,
     )
@@ -155,8 +155,9 @@ def _atom_vector_sum_kernel():
         header=_FIXED_SUM_HEADER,
         source=r"""
             uint i = thread_position_in_grid.x;
-            uint atom = uint(indices[i]);
-            if (atom >= atom_count[0]) return;
+            int atom = int(indices[i]);
+            if (atom < 0) atom += int(atom_count[0]);
+            if (uint(atom) >= atom_count[0]) return;
             for (uint axis = 0; axis < 3; ++axis) {
                 mlx_atomistic_add_force(sums, 3 * atom + axis, vectors[3 * i + axis]);
             }
@@ -165,13 +166,31 @@ def _atom_vector_sum_kernel():
     )
 
 
+_NPT_FORCE_SCATTER = ContextVar("mlx_atomistic_npt_force_scatter", default=False)
+
+
+@contextmanager
+def _npt_force_scatter():
+    """Scope fixed diagnostic sums to NPT. MLX vmap needs the native scatter."""
+
+    token = _NPT_FORCE_SCATTER.set(True)
+    try:
+        yield
+    finally:
+        _NPT_FORCE_SCATTER.reset(token)
+
+
 def _sum_atom_vectors(
     positions: mx.array,
     *terms: tuple[mx.array, mx.array],
 ) -> mx.array:
     """Sum indexed three-vectors, including repeated atoms in diagnostic force paths."""
 
-    if positions.dtype != mx.float32 or mx.default_device() != mx.gpu:
+    if (
+        not _NPT_FORCE_SCATTER.get()
+        or positions.dtype != mx.float32
+        or mx.default_device() != mx.gpu
+    ):
         result = mx.zeros_like(positions)
         for idx, values in terms:
             result = result.at[idx].add(values)

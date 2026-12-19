@@ -4552,6 +4552,7 @@ def _simulate_nvt(
 
 
 @_bounded_metal_md_cache()
+@_metal_kernels._npt_force_scatter()
 def simulate_npt(
     positions,
     velocities,
