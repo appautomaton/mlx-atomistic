@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic._artifact_identity import sha256_file
 from mlx_atomistic.benchmarks._dft_eos_runner_core import (
     FULL_INDICES,
     SCREEN_INDICES,
@@ -30,11 +31,14 @@ from mlx_atomistic.benchmarks._dft_eos_runner_core import (
     write_failure_report,
 )
 from mlx_atomistic.benchmarks.dft_eos import summarize_eos_point_identities
+from mlx_atomistic.benchmarks.dft_gth_transferability import load_gth_transferability_contract
 from mlx_atomistic.benchmarks.dft_mgo import load_mgo_workload
 from mlx_atomistic.benchmarks.dft_mgo_eos import (
     EOS_REPORT_SCHEMA,
+    HARTREE_TO_EV,
     REFERENCE_SHA256,
     compare_fit_to_reference,
+    fit_birch_murnaghan,
     fit_cubic_mgo_eos,
     load_mgo_eos_references,
     reference_fit,
@@ -553,6 +557,8 @@ def _failure_report(
 def _completion_assessment(
     selected_fit: Mapping[str, Any],
     scientific: Mapping[str, Any],
+    *,
+    pseudopotential_mode: str = "q2",
 ) -> dict[str, Any]:
     """Classify strict verification separately from an accepted B-prime residual."""
 
@@ -582,7 +588,8 @@ def _completion_assessment(
         )
     )
     accepted_bprime_residual = (
-        core_properties_validated
+        pseudopotential_mode == "q2"
+        and core_properties_validated
         and failed_metrics == ["bulk_derivative_relative"]
     )
     validation_complete = strict_passed or accepted_bprime_residual
@@ -934,6 +941,220 @@ def run_mgo_eos_validation(
         "point_fingerprints": sorted(
             str(row["point"]["point_fingerprint"]) for row in rows
         ),
+    }
+    _write_atomic(output / "report.json", payload)
+    return payload
+
+
+_Q10_PROFILE = "q10-primitive-c40-k4"
+
+
+def _q10_point_evidence(
+    directory: Path,
+    report: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    manifest: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Check cold point identity, direct residuals and persisted process bounds."""
+
+    method = report["method"]
+    result = report["result"]
+    reduced = expected["profile"] == _Q10_PROFILE
+    system = manifest["primitive_system"]
+    physics = manifest["physics"]
+    if (
+        report["point"] != expected
+        or method["atoms"] != system["atom_count"]
+        or method["symbols"] != system["symbols"]
+        or method["electrons"] != system["q10_electron_count"]
+        or method["bands"] != system["q10_occupied_band_count"]
+        or len(method["system_fingerprint"]) != 64
+        or method["functional"] != physics["exchange_correlation"]
+        or method["occupation"] != physics["occupation"]
+        or method["pseudopotentials"] != physics["high_accuracy_feasibility_pseudopotentials"]
+        or method["cell_representation"] != "primitive"
+        or method["pseudopotential_mode"] != "q10"
+        or method["kpoint_sampling"] != expected.get("symmetry_reduction", "full_mesh")
+        or method["point_group_density_reconstruction"] is not reduced
+        or result["explicit_kpoint_count"] != (8 if reduced else 64)
+    ):
+        raise ValueError("q10 point identity mismatch")
+
+    scf = manifest["solver"]["scf"]
+    gates = manifest["numerical_gates"]
+    final = result["final_iteration"]
+    if not (
+        report["status"] == "ok"
+        and report["numerical_passed"] is True
+        and result["converged"] is True
+        and scf["min_iterations"] <= result["scf_iterations"] < scf["max_iterations"]
+        and final["iteration"] == result["scf_iterations"]
+        and final["orbital_residual_source"] == "direct_operator"
+        and final["max_orbital_residual"] == result["maximum_orbital_residual"]
+        and final["total_energy_hartree"] == result["total_energy_hartree"]
+        and np.isfinite(result["total_energy_hartree"])
+        and 0 <= result["maximum_orbital_residual"] <= manifest["solver"]["davidson"]["tolerance"]
+        and 0 <= result["density_residual"] <= scf["density_tolerance"]
+        and abs(result["energy_delta_hartree"]) <= scf["energy_tolerance_hartree"]
+        and 0 <= result["electron_count_error"] <= gates["electron_count_abs_per_cell"]
+        and 0 <= result["maximum_orthonormality_error"] <= gates["orthonormality_max"]
+    ):
+        raise ValueError("q10 point numerical gate failed")
+
+    density = result["density_artifact"]
+    density_path = directory / "density.npy"
+    if (
+        density["path"] != density_path.name
+        or density["shape"] != expected["fft_shape"]
+        or density_path.is_symlink()
+        or density_file_sha256(density_path) != density["sha256"]
+    ):
+        raise ValueError("q10 density artifact mismatch")
+    trace = json.loads((directory / "memory.json").read_text())
+    peak = trace["bounded_process_peak_physical_bytes"]
+    if not (
+        trace["bounded_process_limit_bytes"] == MEMORY_LIMIT_BYTES
+        and trace["bounded_process_timeout_seconds"] == POINT_TIMEOUT_SECONDS
+        and trace["bounded_process_returncode"] == 0
+        and trace["bounded_process_timed_out"] is False
+        and trace["bounded_process_exceeded"] is False
+        and 0 < peak <= MEMORY_LIMIT_BYTES
+        and 0 < result["elapsed_wall_seconds"] <= POINT_TIMEOUT_SECONDS
+    ):
+        raise ValueError("q10 point process bounds failed")
+    return {
+        "profile": expected["profile"],
+        "volume_index": expected["volume_index"],
+        "point_fingerprint": expected["point_fingerprint"],
+        "system_fingerprint": method["system_fingerprint"],
+        "density_sha256": density["sha256"],
+        "report_sha256": sha256_file(directory / "report.json"),
+        "memory_trace_sha256": sha256_file(directory / "memory.json"),
+        "total_energy_hartree": result["total_energy_hartree"],
+        "scf_iterations": result["scf_iterations"],
+        "maximum_orbital_residual": result["maximum_orbital_residual"],
+        "elapsed_wall_seconds": result["elapsed_wall_seconds"],
+        "peak_physical_bytes": peak,
+    }
+
+
+def run_mgo_q10_eos_validation(
+    *,
+    manifest_path: str | Path,
+    out: str | Path,
+) -> dict[str, Any]:
+    """Validate the registered cold, primitive Mg-q10/O-q6 curve at 40 Ha.
+
+    Args:
+        manifest_path: Prepared workload matching the GTH transferability candidate.
+        out: Isolated directory for bounded points and the aggregate report.
+
+    Returns:
+        The strict seven-volume comparison or the first failed prerequisite.
+    """
+
+    manifest_file = Path(manifest_path).resolve()
+    manifest, _ = load_mgo_workload(manifest_file)
+    if not any(
+        candidate["candidate_id"] == "rocksalt-mgo-primitive-q10-q6-c40-k4"
+        and candidate["workload_fingerprint"] == manifest["workload_fingerprint"]
+        for candidate in load_gth_transferability_contract()["candidates"]
+    ):
+        raise ValueError("MgO q10 workload does not match the registered candidate")
+    output = Path(out)
+    # Start empty so every resumed point passes the bounded runner's identity check.
+    rows: list[dict[str, Any]] = []
+    evidence: list[dict[str, Any]] = []
+    primitive_atoms = manifest["primitive_system"]["atom_count"]
+    full_profile = f"{_Q10_PROFILE}-full"
+    plan = [(_Q10_PROFILE, 3), (full_profile, 3)]
+    plan.extend((_Q10_PROFILE, index) for index in (2, 4, 1, 5, 0, 6))
+    for profile, index in plan:
+        try:
+            failure = _execute_point(
+                manifest_file=manifest_file,
+                manifest=manifest,
+                output=output,
+                rows=rows,
+                profile=profile,
+                index=index,
+            )
+            if failure is not None:
+                return _failure_report(output, rows=rows, detail=failure)
+            evidence.append(
+                _q10_point_evidence(
+                    output / "points" / profile / f"v{index}",
+                    rows[-1],
+                    _plan_spec(manifest, profile, index),
+                    manifest,
+                )
+            )
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            return _failure_report(
+                output,
+                rows=rows,
+                detail={"blocker": f"invalid_q10_point:{profile}:v{index}", "error": str(error)},
+            )
+        if profile == full_profile:
+            reduced, full = rows
+            if full["method"]["system_fingerprint"] != reduced["method"]["system_fingerprint"]:
+                return _failure_report(
+                    output, rows=rows, detail={"blocker": "q10_central_system_mismatch"}
+                )
+            oracle = _point_group_energy_oracle(full, reduced, atom_count=primitive_atoms)
+            if not oracle["passed"]:
+                return _failure_report(
+                    output,
+                    rows=rows,
+                    detail={"blocker": "q10_point_group_oracle_failed", "oracle": oracle},
+                )
+
+    curve = _ordered_rows(rows, _Q10_PROFILE, FULL_INDICES)
+    # The lattice parameter spans the cubic conventional cell, while each
+    # energy is for a single MgO pair in one quarter of that cell.
+    conventional_atoms = manifest["system"]["atom_count"]
+    fit = fit_birch_murnaghan(
+        [row["point"]["lattice_constant_angstrom"] ** 3 / conventional_atoms for row in curve],
+        [row["result"]["total_energy_hartree"] * HARTREE_TO_EV / primitive_atoms for row in curve],
+    )
+    if fit["status"] == "ok":
+        fit["equilibrium_lattice_constant_angstrom"] = (
+            fit["equilibrium_volume_angstrom3_per_atom"] * conventional_atoms
+        ) ** (1.0 / 3.0)
+    references = load_mgo_eos_references()
+    primary = references["references"]["all_electron_average"]
+    scientific = compare_fit_to_reference(fit, reference_fit(primary))
+    completion = _completion_assessment(fit, scientific, pseudopotential_mode="q10")
+    workload = {
+        "profile": _Q10_PROFILE,
+        **PROFILE_SPECS[_Q10_PROFILE],
+        "atom_count": primitive_atoms,
+        "conventional_cell_atom_count": conventional_atoms,
+        "pseudopotentials": manifest["physics"]["high_accuracy_feasibility_pseudopotentials"],
+        "volume_point_count": len(curve),
+        "cold_start": True,
+    }
+    payload = {
+        "schema_version": EOS_REPORT_SCHEMA,
+        **completion,
+        "workload_fingerprint": manifest["workload_fingerprint"],
+        **summarize_eos_point_identities(rows),
+        "evidence_class": "current-verified",
+        "evaluated_workload": workload,
+        "accepted_workload": workload if completion["admitted"] else {},
+        "point_group_oracle": oracle,
+        "selected_fit": fit,
+        "scientific_comparison": scientific,
+        "reference_bundle": {
+            "sha256": REFERENCE_SHA256,
+            "license": references["license"],
+            "primary": primary,
+        },
+        "memory_limit_bytes": MEMORY_LIMIT_BYTES,
+        "point_timeout_seconds": POINT_TIMEOUT_SECONDS,
+        "completed_point_count": len(rows),
+        "point_fingerprints": sorted(item["point_fingerprint"] for item in evidence),
+        "points": evidence,
     }
     _write_atomic(output / "report.json", payload)
     return payload
