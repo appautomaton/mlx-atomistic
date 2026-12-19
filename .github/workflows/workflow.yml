@@ -54,8 +54,8 @@ jobs:
       - name: Check package distribution contents
         run: uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py dist/*
 
-      - name: Isolated wheel import smoke
-        run: uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -c "import mlx_atomistic as ma; print(ma.__version__)"
+      - name: Exercise the core wheel without optional extras
+        run: uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
 
       - name: Upload package distributions
         uses: actions/upload-artifact@v6
