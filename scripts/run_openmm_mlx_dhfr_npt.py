@@ -9,7 +9,6 @@ import json
 import math
 import os
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -595,7 +594,7 @@ def _run_npt_stage(
     started = time.perf_counter()
     workload = contract["workload"]
     gates = contract["npt_gates"]
-    prepared = _npt_prepared(load_prepared_system(prepared_dir))
+    prepared = load_prepared_system(prepared_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     mlx_trajectory = stage_dir / "mlx_trajectory.npz"
     mlx_checkpoint = stage_dir / "mlx_checkpoint.npz"
@@ -770,6 +769,12 @@ def _run_mlx_npt(
         out=out,
         checkpoint_out=checkpoint_out,
         resume_checkpoint=resume_checkpoint,
+        protocol_overrides={
+            "ensemble": "NPT",
+            "proof_mode": "short_npt",
+            "barostat": "anisotropic",
+            "npt_barostat": True,
+        },
         steps=steps,
         sample_interval=int(workload["sample_interval"]),
         diagnostic_interval=int(workload["diagnostic_interval"]),
@@ -1011,20 +1016,6 @@ def _mlx_resume_parity_evidence(
         "index_fields_match": index_fields_match,
         "barostat_and_rng_state_match": metadata_match,
     }
-
-
-def _npt_prepared(prepared):
-    protocol = {
-        **prepared.metadata.protocol_metadata,
-        "ensemble": "NPT",
-        "proof_mode": "short_npt",
-        "barostat": "anisotropic",
-        "npt_barostat": True,
-    }
-    return replace(
-        prepared,
-        metadata=replace(prepared.metadata, protocol_metadata=protocol),
-    )
 
 
 def _mlx_npt_summary(result, *, atom_count: int) -> dict[str, Any]:
