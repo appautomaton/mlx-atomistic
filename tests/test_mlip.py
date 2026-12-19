@@ -6,7 +6,7 @@ import pytest
 
 from mlx_atomistic.core import Cell
 from mlx_atomistic.forcefields import HarmonicBondPotential
-from mlx_atomistic.md import SimulationConfig, simulate_nve
+from mlx_atomistic.md import SimulationConfig, simulate_npt, simulate_nve, simulate_nvt
 from mlx_atomistic.mlip import MLIPForceTerm, MLIPGraph
 from mlx_atomistic.neighbors import NeighborListManager, build_neighbor_list
 
@@ -229,4 +229,36 @@ def test_pressure_diagnostics_reject_model_without_virial():
             force_terms=term,
             cell=Cell.cubic(5.0),
             config=SimulationConfig(steps=1, pressure_diagnostics=True),
+        )
+
+
+@pytest.mark.parametrize("simulate", [simulate_nve, simulate_nvt])
+def test_manager_must_cover_physical_cutoff_in_the_same_cell(simulate):
+    cell = Cell.cubic(10.0)
+    term = MLIPForceTerm(_quadratic, [1, 1], 2.0)
+    kwargs = dict(
+        force_terms=term,
+        cell=cell,
+        config=SimulationConfig(steps=1, pressure_diagnostics=False),
+    )
+    x = mx.array([[0.0, 0, 0], [1.5, 0, 0]])
+    for manager in (None, NeighborListManager(cell=cell, cutoff=1.0, skin=2.0)):
+        with pytest.raises(ValueError, match="mlip requires a neighbor manager with cutoff"):
+            simulate(x, mx.zeros_like(x), neighbor_manager=manager, **kwargs)
+    manager = NeighborListManager(cell=Cell.cubic(11.0), cutoff=2.0)
+    with pytest.raises(ValueError, match="share a periodic cell"):
+        simulate(x, mx.zeros_like(x), neighbor_manager=manager, **kwargs)
+
+
+def test_npt_rejects_fixed_cell_model_even_without_pressure_diagnostics():
+    cell = Cell.cubic(10.0)
+    term = MLIPForceTerm(_quadratic, [1, 1], 2.0)
+    with pytest.raises(ValueError, match="mlip does not support NPT"):
+        simulate_npt(
+            mx.array([[0.0, 0.0, 0.0], [1.5, 0.0, 0.0]]),
+            mx.zeros((2, 3)),
+            cell=cell,
+            force_terms=term,
+            neighbor_manager=NeighborListManager(cell=cell, cutoff=2.0),
+            config=SimulationConfig(steps=1, pressure_diagnostics=False),
         )

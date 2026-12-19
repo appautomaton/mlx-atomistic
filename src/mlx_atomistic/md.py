@@ -1743,9 +1743,20 @@ def _evaluate_energy_forces_for_neighbor_list(
 def _validate_compact_nonbonded_backend(
     force_terms: tuple[ForceTerm, ...],
     *,
+    cell: Cell | None,
     neighbor_manager: NeighborListManager | None,
 ) -> None:
     for term in force_terms:
+        required = getattr(term, "required_neighbor_cutoff", None)
+        if required is not None:
+            # Skin protects a list between rebuilds and cannot extend its physical reach.
+            if neighbor_manager is None or neighbor_manager.cutoff < required:
+                name = getattr(term, "name", type(term).__name__)
+                raise ValueError(f"{name} requires a neighbor manager with cutoff >= {required}")
+            if cell is None or not np.array_equal(
+                np.asarray(neighbor_manager.cell.matrix), np.asarray(cell.matrix)
+            ):
+                raise ValueError("neighbor manager and force term must share a periodic cell")
         topology = getattr(term, "topology", None)
         if topology is None or getattr(topology, "nonbonded_pair_policy", None) != "lazy":
             continue
@@ -2607,6 +2618,7 @@ def simulate_nve(
         )
     _validate_compact_nonbonded_backend(
         unnamed_terms,
+        cell=cell,
         neighbor_manager=neighbor_manager,
     )
 
@@ -3217,6 +3229,7 @@ def _simulate_nvt(
         )
     _validate_compact_nonbonded_backend(
         unnamed_terms,
+        cell=cell,
         neighbor_manager=neighbor_manager,
     )
 
@@ -4624,6 +4637,10 @@ def simulate_npt(
     if force_terms is None:
         force_terms = LennardJonesPotential()
     terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
+    for term in terms:
+        if getattr(term, "supports_npt", None) is False:
+            name = getattr(term, "name", type(term).__name__)
+            raise ValueError(f"{name} does not support NPT")
     if config.pressure_diagnostics:
         _validate_pressure_virial_support(
             terms,

@@ -133,6 +133,12 @@ class MLIPForceTerm:
         self._numbers = as_mx_array(numbers[active], dtype=mx.int32)
         self._cached_edges: tuple[mx.array, mx.array] | None = None
 
+    @property
+    def required_neighbor_cutoff(self) -> float:
+        """Return the physical radius that the MD neighbor list must cover."""
+
+        return self.cutoff
+
     def _edge_index(self, pairs: object | None) -> mx.array:
         if not isinstance(pairs, mx.array) or pairs.ndim != 2 or pairs.shape[1] != 2:
             raise ValueError("MLIP requires compact periodic neighbor pairs of shape (P, 2)")
