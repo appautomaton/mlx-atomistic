@@ -29,8 +29,9 @@ The UPF parser preserves radial quadrature and the complete `PP_DIJ` matrix
 after Ry-to-Hartree conversion, while the legacy proof operator still consumes
 only its diagonal. The periodic scalar norm-conserving path implements the
 source-matched local transform, compact nonlocal SCF and bands, analytic
-fixed-cell forces, and content-bound checkpoints. Ultrasoft augmentation, PAW,
-spin-orbit terms, nonlinear core correction, and UPF analytic stress fail
+fixed-cell forces, unpolarized analytic stress and content-bound checkpoints.
+Synthetic UPF stress checks do not establish material accuracy. Ultrasoft
+augmentation, PAW, spin-orbit terms and nonlinear core correction fail
 closed. The production periodic GTH path retains its separate analytic radial
 operators.
 

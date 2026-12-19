@@ -67,7 +67,8 @@ during MD trajectories.
   norm-conserving UPF systems, including Fermi-Dirac occupations and collinear
   spin. `periodic_analytic_stress(...)` and
   `periodic_finite_difference_stress(...)` evaluate symmetric stress tensors
-  for GTH periodic systems.
+  for unpolarized GTH and scalar norm-conserving UPF systems without
+  point-group mesh reduction. Analytic stress requires MLX PBE.
 
 ## Performance Evidence
 

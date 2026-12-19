@@ -1,0 +1,177 @@
+# Local ML/MM and differentiable atomistics
+
+The next engineering goal is to run a learned interatomic potential on an
+active region, classical molecular mechanics (MM) on the surrounding system,
+and their coupling in one MLX calculation on a Mac. A user should be able to
+inspect each energy term, differentiate a short trajectory and reproduce a
+small periodic DFT reference calculation on the same machine.
+
+This is the engineering plan. The [runtime boundaries](./runtime-boundaries.md)
+and [validation ledger](./validation-and-performance.md) describe what users
+can rely on today. The [GTH transferability failure](./dft-gth-transferability.md)
+remains part of that record.
+
+## 1. Couple a learned energy to a real solvated system
+
+Start with an additive energy correction on a named atom selection. The
+reference MM energy still covers the whole system. The learned contribution
+must be trained as a correction to that baseline. Adding an independently
+trained absolute energy would count interactions twice.
+
+| Milestone | Evidence needed before moving on |
+| --- | --- |
+| Periodic neighbor graph | Reconstruct directed edge vectors from integer image shifts. Check skin crossings, atom reordering, active-region indices and zero gradients on excluded atoms against independent geometry. |
+| Native energy and forces | Compare energy, forces and a parameter gradient with a reference model on identical structures. Check finite differences, total force, translations, rotations and permutations. Exercise an actual MD step with an MM term. |
+| Hybrid energy accounting | Specify which MM interactions are removed. Differentiate link-atom placement back to both boundary atoms. Validate mechanical embedding first, then PME electrostatic embedding with charge, exclusions and reciprocal corrections accounted for once. |
+| Pressure and long trajectories | Verify the full virial against cell derivatives, including embedding and constraints. Reject NPT for any term without that support. Compare single-rate integration with BAOAB-RESPA using energy drift and sampled distributions before choosing a force-update ratio. |
+
+Use an optional inbound ASE calculator for independent parity and prototyping.
+The existing ASE adapter exposes MLX calculations to ASE. It does not load
+an ASE model into the native simulation graph. Keep PyTorch and JAX out of
+the core installation.
+
+Select the first port by measured force accuracy, supported chemistry,
+weight licensing and complete-step latency. Evaluate Orb-v3 and a
+biomolecular candidate such as AIMNet2 or FeNNix-Bio1 first. Consider
+MACE-OFF24, UMA-S and eSEN only with verified model metadata, unit
+conventions, tensor layouts and source-to-MLX numerical comparisons.
+A weight loader alone does not establish model fidelity.
+
+### Try a differentiable active region
+
+`source` The first interface is `mlx_atomistic.mlip.MLIPForceTerm`. Pass a
+callable that maps an `MLIPGraph` to one scalar MLX energy in the simulation's
+units. The following example uses an analytic energy to make the force
+derivative easy to inspect. No model weights are included.
+
+```python
+import mlx.core as mx
+from mlx_atomistic.core import Cell
+from mlx_atomistic.mlip import MLIPForceTerm
+from mlx_atomistic.neighbors import build_neighbor_list
+
+def correction(g):
+    distance2 = mx.sum(g.edge_vectors**2, axis=1)
+    envelope = 1.0 - distance2 / 25.0
+    return 0.5 * mx.sum(mx.where(g.edge_mask, envelope**3, 0.0))
+
+cell = Cell.cubic(20.0)
+x = mx.array([[0.5, 0, 0], [19.0, 0, 0], [2.0, 1, 0]])
+pairs = build_neighbor_list(x, cell, cutoff=5.0, skin=1.0).pairs
+term = MLIPForceTerm(correction, [6, 8, 1], cutoff=5.0, active_indices=[0, 1])
+energy, forces = term.energy_forces(x, cell, pairs)
+```
+
+Each active pair produces two directed edges, hence the one-half factor
+for this symmetric pair energy. The edge indices refer to local nodes in
+the requested order. The integer destination shift is in lattice units.
+Use `edge_mask` before summing messages, since the Verlet list can contain
+pairs outside the model cutoff. The edge mask and images update with
+positions. The active pair mapping is reused for the lifetime of the
+immutable pair array.
+
+For MD, supply a matching periodic `NeighborListManager` with a physical
+cutoff at least as large as the model cutoff. Use fixed-cell NVE or NVT
+and disable pressure diagnostics. Only the nearest image of each pair is
+present. This term supplies no virial, link atoms or solvent embedding.
+Neighbor construction can synchronize with the host. An end-to-end
+zero-copy or speed claim requires separate profiling.
+
+### 5DFR graph check
+
+`current-verified` at `e4bacfb` on CPU and M5 Max Metal. A 5 Å model cutoff
+and 1 Å skin gave 1,034,062 candidate pairs on the 23,558-atom prepared
+system. Selecting the 2,489 non-water atoms in reverse order produced
+104,030 directed edges inside the cutoff. After a rigid translation,
+wrapping and small independent displacements, 103,972 edges remained
+inside, including 21,470 periodic crossings. Both edge sets matched a
+separate periodic SciPy tree search exactly.
+
+For this test, weight the cubic envelope above by the product of the
+endpoint atomic numbers divided by 100 and sum in blocks of 128.
+Against the independent float64 analytic derivative, the largest force
+component error across the two frames was `4.04e-7` on CPU and `3.45e-7`
+on Metal in runtime force units. Inactive forces were exactly zero.
+This checks the graph and differentiation with a known energy. It gives
+no accuracy or performance result for learned weights.
+
+```bash
+uv run --locked --extra prep python -m pytest tests/test_mlip.py tests/test_mlip_dhfr.py \
+  --run-data --run-gpu
+```
+
+### How to measure the benefit
+
+`current-verified` at `a219226`. The classical fixed-cell JAC 4-cell
+workload with 94,232 atoms took 1.8169 ms per step on M5 Max in normal
+power mode. The [measurement](./benchmarks/md-performance-decisions-m5max.md)
+does not predict a hybrid step time.
+
+Measure MM alone, the model alone, an adapter-based calculation and the
+combined MLX step on matched frames. Keep the cutoff, neighbor rebuilds,
+time step and diagnostics fixed. Record warm-up, median and tail latency,
+peak physical memory, host transfers, synchronization, device, power mode
+and model precision. Verify graph residency before claiming zero-copy
+execution. Compare with OpenMM on Metal when a verified Metal platform is
+available, and label CPU and OpenCL measurements separately.
+
+## 2. Make derivatives and numerical precision observable
+
+Keep a pure MLX energy path as the derivative reference. Check forces with
+coordinate perturbations, virials with homogeneous strain and parameter
+gradients with a short fixed-seed trajectory. Track the validity of the
+neighbor list over the entire perturbation. Keep discrete choices such as
+image indices outside the gradient. Add custom vector-Jacobian products for
+individual kernels only after matching that reference.
+
+| Operation | Precision experiment | Decision criterion |
+| --- | --- | --- |
+| Model message passing | Compare FP16 and BF16 with FP32 on supported hardware | Force tails and derivative errors at a measured latency and memory cost |
+| Geometry and integration | Compare FP32 with dual-single position and velocity updates | Long-run drift, constraint errors and restart reproducibility |
+| Compact DFT and reductions | Compare device sums with selective CPU FP64 over shared memory | Residuals, force balance, stress and wall time including synchronization |
+
+Do not infer storage traffic, accelerator use, power or throughput from
+unified memory capacity. The [MgO frozen-operator study](./dft-gth-transferability.md#precision-at-higher-cutoffs)
+shows why an accurate final scalar sum alone can leave inaccurate orbital
+actions. Test higher-precision kernels where the measured error originates.
+
+## 3. Establish a small-cell DFT reference
+
+The next periodic benchmark uses the **same scalar norm-conserving ONCVPSP
+file** in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a
+nonzero atomic displacement and a cell strain. Lock input hashes, PBE
+conventions, k points, occupations, cutoff and grid convergence, pressure
+sign, reference build and tolerances before collecting results. Compare
+relative energies, forces and the full stress tensor.
+
+The Si ONCV execution fixture exercises a real file without nonlinear core
+correction (NLCC). Before admitting PseudoDojo inputs that require NLCC,
+implement core density in the exchange-correlation energy and potential,
+its force and strain derivatives, then verify against a matched source.
+Do not label an arbitrary ONCV file as a PseudoDojo release. See the
+[DFT roadmap](./dft-roadmap.md) for the separate GTH exit criteria.
+
+Prioritize Kerker preconditioning for charge mixing, superposition of
+atomic densities for initialization and an analytic PBE potential checked
+against the current autodiff derivative. Compare iterations and full SCF
+wall time at identical residual gates. Cold and Methfessel-Paxton smearing
+need separate occupation, energy and stress checks. r²SCAN and D3/D4
+dispersion follow with independent force and stress references. Only
+validated configurations should supply active-learning labels.
+
+## 4. Extend the classical and data paths where they enable these runs
+
+- Validate triclinic PME and a full 3 × 3 virial before measuring solvent
+  savings on equivalent cells. Retain the current orthorhombic NPT boundary.
+- Require deterministic accumulation and direct replay checks before
+  expanding `mlx_interaction32`. Extend the [5DFR sampling study](./production-md.md#extended-5dfr-sampling)
+  with a stochastic cell-rescaling barostat and multi-seed, multi-nanosecond equilibrium tests over small
+  isolated arithmetic speedups. Include block uncertainties and effective
+  sample sizes for density, volume and pressure.
+- Evaluate an optional OpenFF Interchange import with term-by-term parity
+  on a pinned system. Audit the preparation dependencies against those
+  actual imports. Keep each native parser's existing acceptance boundary.
+- Connect the streaming DCD reporter to prepared runs. Evaluate H5MD or
+  Zarr for chunked trajectories with cell, units, step and restart metadata.
+  Add optional spglib or pymatgen adapters where symmetry or material
+  datasets require them.

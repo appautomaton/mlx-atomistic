@@ -1,9 +1,9 @@
 # DFT Roadmap
 
-This roadmap defines the bounded path from the current specialized periodic
-runtime to a general core for common solid-state DFT. It does not target full
-feature parity with Quantum ESPRESSO or CP2K. MLX remains the product runtime;
-reference engines remain validation surfaces.
+The next DFT priority is a reproducible small-cell reference for the
+[local ML/MM workbench](./roadmap.md#3-establish-a-small-cell-dft-reference).
+The original general-core gates below remain in force. A successful UPF
+benchmark cannot close the GTH transferability matrix.
 
 ## Current Baseline
 
@@ -30,10 +30,10 @@ material gate.
 Real and reciprocal grids, k-points, Ewald terms, GTH operators, forces, and
 state identity share one full-rank periodic cell matrix contract.
 Scalar norm-conserving UPF now has a separate periodic local/nonlocal path
-through SCF, bands, analytic fixed-cell forces, and content-bound checkpoints.
-Its current evidence is source-oracle and execution-smoke level, not material
-certification; ultrasoft, PAW, spin-orbit, nonlinear-core-correction, and UPF
-analytic-stress physics remain outside the admitted boundary.
+through SCF, bands, analytic fixed-cell forces, unpolarized analytic stress
+and content-bound checkpoints. Synthetic stress tensors have derivative
+checks. Real-file evidence covers execution only. Ultrasoft, PAW, spin-orbit
+and nonlinear core correction remain outside the admitted boundary.
 Material-level verification remains narrow: Silicon, Carbon, and simple-metal
 Aluminum have accepted equation-of-state workloads, Silicon has one accepted
 orthorhombic relaxation and one accepted hexagonal relaxation, and MgO retains
@@ -222,9 +222,12 @@ Status: implementation complete; scientific exit blocked. The fail-closed
 matrix and efficient material decision policy are defined in
 [Periodic GTH Transferability](./dft-gth-transferability.md).
 
-- Strengthen periodic GTH convention fidelity instead of treating parser
-  success as scientific validation. Scalar norm-conserving periodic UPF retains
-  a separate implemented but scientifically proof-level boundary.
+- Keep the failed GTH profiles as regression evidence. Require a new
+  numerical method or independently qualified resource before another
+  hard semicore cutoff campaign.
+- Validate a matched scalar ONCVPSP Si file against Quantum ESPRESSO on
+  the same displaced and strained primitive cell. Qualify any additional
+  PseudoDojo species separately, including NLCC when the file requires it.
 - Cover representative `s`, `p`, and `d`-block elements, ionic compounds,
   multiple oxidation environments, and both local and nonlocal force terms.
 - Bind every claim to an exact resource fingerprint and matching reference
@@ -241,9 +244,11 @@ reconstruction, but its broader legacy evidence still lacks refreshed v2
 identities. The original Mg q10 screen failed its orbital-residual gate.
 The updated central-point check passes on both reduced and full meshes.
 The [current-verified seven-volume result](./dft-gth-transferability.md#mgo-q10-seven-volume-result)
-fails the locked EOS comparison at 40 Ha. One displaced Mg-x force passes
-its finite-difference check. The net force and cutoff sensitivity remain
-unresolved. A bounded CP2K 2026.1
+fails the locked EOS comparison at 40 Ha. Both displaced x forces agree
+with finite differences. Independent rigid translation isolates a PBE
+quadrature error. Holding the integer basis fixed isolates shell crossings
+as the dominant source of oscillations. Higher cutoffs meet a separate
+[operator precision limit](./dft-gth-transferability.md#precision-at-higher-cutoffs). A bounded CP2K 2026.1
 UZH q2 alternative passed its conventional-cell reduced/full method oracle but
 was rejected because its seven-point bulk-derivative error was `18.09%`, above
 the unchanged `15%` gate. Its prepared UZH q10 alternative was also rejected
@@ -325,10 +330,11 @@ identity and MgO blockers. The project therefore must not yet claim the general
 core defined here. No Phase 6 or Phase 8 implementation gap remains hidden
 behind that blocker.
 
-## Deferred Beyond The General Core
+## Separate extensions
 
-The following are named post-core programs, not hidden work inside the phases
-above:
+The [engineering priorities](./roadmap.md) can advance independently of
+the historical general-core claim. The following extensions each need
+their own numerical acceptance criteria.
 
 - functional breadth: DFT+U, nonlocal dispersion, meta-GGA, and hybrid
   functionals;
@@ -345,12 +351,11 @@ above:
 - platform scale: automatic crystallographic symmetry discovery, distributed
   execution, multi-device scheduling, and broad molecular DFT;
 - broader periodic pseudopotential envelopes: ultrasoft augmentation, PAW,
-  spin-orbit coupling, nonlinear core correction, analytic UPF stress, and
+  spin-orbit coupling, nonlinear core correction and
   material-level transferability beyond the implemented scalar
   norm-conserving boundary.
 
-Each item requires its own roadmap or bounded extension after the general-core
-exit audit. None is an implied blocker for the claim defined here.
+None of these extensions changes the original general-core exit criteria.
 
 ## Delivery Rule
 
