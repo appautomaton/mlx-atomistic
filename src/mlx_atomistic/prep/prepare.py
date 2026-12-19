@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from mlx_atomistic.prep._parsing import parse_pdb_int_hybrid36
 from mlx_atomistic.prep.schema import (
     ARTIFACT_VERSION,
     PreparedSystem,
@@ -157,27 +158,62 @@ class ProductionPrepNotImplementedError(NotImplementedError):
     """Raised when production prep cannot export a faithful MLX artifact yet."""
 
 
+def _parse_conect_serials(line: str) -> list[int]:
+    """Parse 1-based atom serials from a PDB CONECT record.
+
+    Uses fixed 5-column PDB slices across columns 6..31 (up to 4 covalent bonds
+    after the source serial), falling back to whitespace splitting only when
+    short hand-written lines do not adhere to 5-column alignment.
+    """
+
+    try:
+        serials: list[int] = []
+        for index, start in enumerate(range(6, min(len(line), 31), 5)):
+            chunk = line[start : start + 5]
+            if not chunk.strip():
+                if index == 0:
+                    raise ValueError("missing source serial in CONECT record")
+                continue
+            if len(chunk) < 5 or " " in chunk.strip():
+                raise ValueError("non-fixed-width CONECT slice")
+            serials.append(parse_pdb_int_hybrid36(chunk))
+        return serials
+    except ValueError:
+        tokens = line.split()[1:]
+        return [parse_pdb_int_hybrid36(tok) for tok in tokens]
+
+
 def parse_pdb(path: str | Path) -> tuple[list[PDBAtom], set[tuple[int, int]]]:
     """Parse the atom records and CONECT bonds needed by the pocket workflow."""
 
     atoms: list[PDBAtom] = []
     conect_pairs: set[tuple[int, int]] = set()
-    for line in Path(path).read_text().splitlines():
+    first_model_done = False
+    for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
         record = line[:6].strip()
+        if record == "ENDMDL":
+            if atoms:
+                first_model_done = True
+            continue
         if record in {"ATOM", "HETATM"}:
+            if first_model_done:
+                continue
+            if len(line) < 54:
+                msg = f"PDB {record} record shorter than 54 columns: {line!r}"
+                raise ValueError(msg)
             altloc = line[16:17].strip()
-            if altloc not in {"", "A"}:
+            if altloc not in {"", "A", "1"}:
                 continue
             element = line[76:78].strip().upper() if len(line) >= 78 else ""
             name = line[12:16].strip()
             if not element:
                 element = infer_element(name, record=record)
             atom = PDBAtom(
-                serial=int(line[6:11]),
+                serial=parse_pdb_int_hybrid36(line[6:11]),
                 name=name,
                 resname=line[17:20].strip(),
                 chain_id=line[21:22].strip() or "A",
-                resid=int(line[22:26]),
+                resid=parse_pdb_int_hybrid36(line[22:26]),
                 insertion_code=line[26:27].strip(),
                 element=element,
                 position=np.asarray(
@@ -188,14 +224,14 @@ def parse_pdb(path: str | Path) -> tuple[list[PDBAtom], set[tuple[int, int]]]:
             )
             atoms.append(atom)
         elif record == "CONECT":
-            fields = line.split()
-            if len(fields) < 3:
+            serials = _parse_conect_serials(line)
+            if len(serials) < 2:
                 continue
-            source = int(fields[1])
-            for target_text in fields[2:]:
-                target = int(target_text)
+            source = serials[0]
+            for target in serials[1:]:
                 if source != target:
-                    conect_pairs.add(tuple(sorted((source, target))))
+                    left, right = sorted((source, target))
+                    conect_pairs.add((left, right))
     return atoms, conect_pairs
 
 

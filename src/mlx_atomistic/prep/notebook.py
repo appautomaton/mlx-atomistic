@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.prep._parsing import format_pdb_field_hybrid36
 from mlx_atomistic.prep.io import VIEW_PDB_NAME, load_prepared_system, write_view_pdb
 from mlx_atomistic.prep.schema import PreparedSystem
 
@@ -217,22 +218,23 @@ def trajectory_to_multimodel_pdb(
         frame = positions[frame_index]
         for atom_index in range(prepared.atom_count):
             record = "HETATM" if bool(prepared.ligand_mask[atom_index]) else "ATOM  "
-            serial = atom_index + 1
+            serial = format_pdb_field_hybrid36(atom_index + 1, 5)
             atom_name = str(prepared.atom_names[atom_index])[:4]
             resname = str(prepared.residue_names[atom_index])[:3]
             chain = (str(prepared.chain_ids[atom_index]) or "A")[:1]
-            resid = int(prepared.residue_ids[atom_index])
+            resid = format_pdb_field_hybrid36(int(prepared.residue_ids[atom_index]), 4)
             x, y, z = frame[atom_index]
             element = str(prepared.symbols[atom_index]).strip().upper()[:2].rjust(2)
             lines.append(
-                f"{record}{serial:5d} {atom_name:^4s} {resname:>3s} {chain:1s}"
-                f"{resid:4d}    {x:8.3f}{y:8.3f}{z:8.3f}"
+                f"{record}{serial} {atom_name:^4s} {resname:>3s} {chain:1s}"
+                f"{resid}    {x:8.3f}{y:8.3f}{z:8.3f}"
                 f"  1.00  0.00          {element:>2s}"
             )
         lines.append("ENDMDL")
     for bond in np.asarray(prepared.bonds, dtype=np.int32):
-        i, j = int(bond[0]) + 1, int(bond[1]) + 1
-        lines.append(f"CONECT{i:5d}{j:5d}")
+        i = format_pdb_field_hybrid36(int(bond[0]) + 1, 5)
+        j = format_pdb_field_hybrid36(int(bond[1]) + 1, 5)
+        lines.append(f"CONECT{i}{j}")
     lines.append("END")
     return "\n".join(lines) + "\n"
 

@@ -23,6 +23,11 @@ from mlx_atomistic.forcefields import NonbondedPotential
 from mlx_atomistic.md import analytic_configurational_virial_tensor
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig, pme_readiness_report
+from mlx_atomistic.prep._errors import (
+    TopologyImportError,
+    extract_unsupported_term_names,
+)
+from mlx_atomistic.prep.gromacs import import_gromacs_top_gro
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.schema import (
     ARTIFACT_VERSION,
@@ -31,10 +36,8 @@ from mlx_atomistic.prep.schema import (
     empty_indices,
 )
 from mlx_atomistic.prep.topology_import import (
-    TopologyImportError,
     import_amber_prmtop,
     import_charmm_psf,
-    import_gromacs_top_gro,
 )
 from mlx_atomistic.topology import Topology
 from mlx_atomistic.validation import build_platform_validation_evidence
@@ -234,7 +237,7 @@ def run_amber_openmm_mlx_parity(
     try:
         prepared = import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
     except TopologyImportError as exc:
-        blocker = str(exc)
+        blocker = exc.blocker_string
         return _blocked_report(
             fixture=fixture,
             source_kind="amber",
@@ -249,7 +252,7 @@ def run_amber_openmm_mlx_parity(
             ),
             tolerances=tolerances,
             blocker=blocker,
-            unsupported_terms=_unsupported_terms_from_blocker(blocker),
+            unsupported_terms=_unsupported_terms_from_blocker(exc),
             pme_config=pme_config,
         )
     if pme_config is not None:
@@ -299,6 +302,7 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
         alpha_per_angstrom=0.35,
         real_cutoff_angstrom=8.0,
         cell_lengths_angstrom=(20.0, 20.0, 20.0),
+        assignment_order=5,  # OpenMM Reference uses fifth-order PME interpolation.
     )
     prepared = _tip4p_ew_prepared_artifact(pme_config)
     with tempfile.TemporaryDirectory() as tmp:
@@ -347,6 +351,7 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
     nonbonded = mm.NonbondedForce()
     nonbonded.setNonbondedMethod(mm.NonbondedForce.PME)
     nonbonded.setCutoffDistance(pme_config.real_cutoff_angstrom * 0.1 * unit.nanometer)
+    nonbonded.setUseDispersionCorrection(True)
     nonbonded.setPMEParameters(
         pme_config.alpha_per_angstrom * 10.0 / unit.nanometer,
         *pme_config.mesh_shape,
@@ -372,8 +377,8 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
     context.setPeriodicBoxVectors(*box_vectors)
     context.setPositions(positions_angstrom * 0.1 * unit.nanometer)
     context.computeVirtualSites()
-    openmm_energy = context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(
-        unit.kilojoule_per_mole
+    openmm_energy = (
+        context.getState(getEnergy=True).getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
     )
     mlx_energy_value = float(mlx_total)
     return {
@@ -386,6 +391,7 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
         "artifact_atom_count": artifact.atom_count,
         "runtime_atom_count": mlx_system.atom_count,
         "runtime_virtual_site_count": mlx_system.virtual_sites.n_virtual_sites,
+        "pme_assignment_order": int(artifact.arrays["pme_assignment_order"][0]),
     }
 
 
@@ -515,13 +521,9 @@ def evaluate_periodic_nonbonded_virial_parity(
     context.setPeriodicBoxVectors(*box_vectors)
     context.setPositions(positions_angstrom * 0.1 * unit.nanometer)
     state = context.getState(getEnergy=True, getForces=True)
-    openmm_energy = float(
-        state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
-    )
+    openmm_energy = float(state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
     openmm_forces = np.asarray(
-        state.getForces(asNumpy=True).value_in_unit(
-            unit.kilojoule_per_mole / unit.nanometer
-        ),
+        state.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer),
         dtype=np.float64,
     )
     openmm_virial = _openmm_molecular_strain_virial(
@@ -554,12 +556,8 @@ def evaluate_periodic_nonbonded_virial_parity(
         "reference_engine_role": OPENMM_REFERENCE_ROLE,
         "total_energy_openmm_kj_mol": openmm_energy,
         "total_energy_mlx_kj_mol": float(np.asarray(mlx_energy)),
-        "total_energy_abs_error_kj_mol": abs(
-            float(np.asarray(mlx_energy)) - openmm_energy
-        ),
-        "force_max_abs_error_kj_mol_nm": float(
-            np.max(np.abs(mlx_forces_nm - openmm_forces))
-        ),
+        "total_energy_abs_error_kj_mol": abs(float(np.asarray(mlx_energy)) - openmm_energy),
+        "force_max_abs_error_kj_mol_nm": float(np.max(np.abs(mlx_forces_nm - openmm_forces))),
         "force_rms_abs_error_kj_mol_nm": float(
             np.sqrt(np.mean((mlx_forces_nm - openmm_forces) ** 2))
         ),
@@ -568,12 +566,8 @@ def evaluate_periodic_nonbonded_virial_parity(
         "virial_max_abs_error_kj_mol": float(
             np.max(np.abs(np.diag(mlx_virial_np - openmm_virial)))
         ),
-        "pressure_diagonal_openmm_kj_mol_a3": (
-            np.diag(openmm_virial) / volume
-        ).tolist(),
-        "pressure_diagonal_mlx_kj_mol_a3": (
-            np.diag(mlx_virial_np) / volume
-        ).tolist(),
+        "pressure_diagonal_openmm_kj_mol_a3": (np.diag(openmm_virial) / volume).tolist(),
+        "pressure_diagonal_mlx_kj_mol_a3": (np.diag(mlx_virial_np) / volume).tolist(),
         "pressure_max_abs_error_kj_mol_a3": float(
             np.max(np.abs(np.diag(mlx_virial_np - openmm_virial))) / volume
         ),
@@ -685,6 +679,12 @@ def _tip4p_ew_prepared_artifact(pme_config: PMEParityConfig) -> PreparedSystem:
             "water_model": "tip4p_ew",
             "term_counts": {"virtual_site": 2},
         },
+        protocol_metadata={
+            "nonbonded": {
+                "cutoff": pme_config.real_cutoff_angstrom,
+                "dispersion_correction": True,
+            },
+        },
         pme_config=_pme_config_payload(pme_config),
     )
     return PreparedSystem(
@@ -756,9 +756,7 @@ def run_charmm_openmm_mlx_parity(
     coords = Path(coords_path)
     native_params = tuple(Path(path) for path in params)
     reference_params = (
-        tuple(Path(path) for path in openmm_params)
-        if openmm_params is not None
-        else native_params
+        tuple(Path(path) for path in openmm_params) if openmm_params is not None else native_params
     )
     out = Path(out_dir)
     prepared_dir = out / "prepared"
@@ -789,7 +787,7 @@ def run_charmm_openmm_mlx_parity(
     try:
         prepared = import_charmm_psf(psf_path=psf, params=native_params, coords_path=coords)
     except TopologyImportError as exc:
-        blocker = str(exc)
+        blocker = exc.blocker_string
         return _blocked_report(
             fixture=fixture,
             source_kind="charmm",
@@ -800,7 +798,7 @@ def run_charmm_openmm_mlx_parity(
             cutoff=mlx_nonbonded_cutoff_angstrom,
             tolerances=tolerances,
             blocker=blocker,
-            unsupported_terms=_unsupported_terms_from_blocker(blocker),
+            unsupported_terms=_unsupported_terms_from_blocker(exc),
             openmm_nonbonded_method="NoCutoff",
             source_paths=source_paths,
         )
@@ -872,7 +870,7 @@ def run_gromacs_openmm_mlx_parity(
     try:
         prepared = import_gromacs_top_gro(top_path=top, gro_path=gro)
     except TopologyImportError as exc:
-        blocker = str(exc)
+        blocker = exc.blocker_string
         return _blocked_report(
             fixture=fixture,
             source_kind="gromacs",
@@ -883,7 +881,7 @@ def run_gromacs_openmm_mlx_parity(
             cutoff=mlx_nonbonded_cutoff_angstrom,
             tolerances=tolerances,
             blocker=blocker,
-            unsupported_terms=_unsupported_terms_from_blocker(blocker),
+            unsupported_terms=_unsupported_terms_from_blocker(exc),
             openmm_nonbonded_method="NoCutoff",
             source_paths=source_paths,
         )
@@ -936,9 +934,7 @@ def _blocked_report(
         unsupported_terms=unsupported_terms,
         blockers=(blocker,),
     )
-    nonbonded_method = openmm_nonbonded_method or (
-        "PME" if pme_config is not None else "NoCutoff"
-    )
+    nonbonded_method = openmm_nonbonded_method or ("PME" if pme_config is not None else "NoCutoff")
     report = OpenMMMLXParityReport(
         status="blocked",
         fixture=fixture,
@@ -1093,8 +1089,7 @@ def _run_prepared_openmm_mlx_parity(
         openmm_result = openmm_evaluator(expected_component_counts)
     except Exception as exc:  # pragma: no cover - covered through blocked report shape.
         blocker = (
-            f"OpenMM {source_kind} reference load/evaluation failed: "
-            f"{type(exc).__name__}: {exc}"
+            f"OpenMM {source_kind} reference load/evaluation failed: {type(exc).__name__}: {exc}"
         )
         return _blocked_report(
             fixture=fixture,
@@ -1158,8 +1153,7 @@ def _run_prepared_openmm_mlx_parity(
         not missing_components
         and total_error <= tolerances.total_energy_abs_kj_mol
         and all(
-            error <= tolerances.component_energy_abs_kj_mol
-            for error in component_errors.values()
+            error <= tolerances.component_energy_abs_kj_mol for error in component_errors.values()
         )
         and force_max <= tolerances.force_max_abs_kj_mol_nm
         and force_rms <= tolerances.force_rms_abs_kj_mol_nm
@@ -1342,9 +1336,7 @@ def _pme_config_payload(config: PMEParityConfig) -> dict[str, Any]:
     return {
         "mesh_shape": list(pme_config.mesh_shape),
         "alpha": float(pme_config.alpha),
-        "real_cutoff": (
-            None if pme_config.real_cutoff is None else float(pme_config.real_cutoff)
-        ),
+        "real_cutoff": (None if pme_config.real_cutoff is None else float(pme_config.real_cutoff)),
         "assignment_order": int(pme_config.assignment_order),
         "charge_tolerance": float(pme_config.charge_tolerance),
         "deconvolve_assignment": bool(pme_config.deconvolve_assignment),
@@ -1397,17 +1389,10 @@ def _first_missing_path(paths: Sequence[Path]) -> Path | None:
     return None
 
 
-def _unsupported_terms_from_blocker(blocker: str) -> tuple[str, ...]:
-    prefix = "unsupported_terms:"
-    if not blocker.startswith(prefix):
-        if blocker.startswith("unsupported AMBER 1-4 scaling"):
-            return ("amber_invalid_14_scaling",)
-        if blocker.startswith("unsupported AMBER exclusions"):
-            return ("amber_malformed_exclusions",)
-        if blocker.startswith("unsupported AMBER periodic box"):
-            return ("amber_invalid_periodic_box",)
-        return ()
-    return tuple(term for term in blocker.removeprefix(prefix).split(",") if term)
+def _unsupported_terms_from_blocker(
+    blocker: TopologyImportError | str,
+) -> tuple[str, ...]:
+    return extract_unsupported_term_names(blocker)
 
 
 def _expected_component_counts(artifact: Any) -> dict[str, int]:
@@ -1416,8 +1401,7 @@ def _expected_component_counts(artifact: Any) -> dict[str, int]:
         "bond": _array_row_count(arrays.get("bonds")),
         "angle": _array_row_count(arrays.get("angles")),
         "torsion": (
-            _array_row_count(arrays.get("dihedrals"))
-            + _array_row_count(arrays.get("impropers"))
+            _array_row_count(arrays.get("dihedrals")) + _array_row_count(arrays.get("impropers"))
         ),
         "rb_dihedral": _array_row_count(arrays.get("rb_dihedrals")),
         "urey_bradley": _array_row_count(arrays.get("urey_bradley_terms")),
@@ -1505,9 +1489,7 @@ def _evaluate_openmm_amber(
         "removeCMMotion": False,
     }
     if pme_config is not None:
-        system_kwargs["nonbondedCutoff"] = (
-            pme_config.real_cutoff_angstrom * 0.1 * unit.nanometer
-        )
+        system_kwargs["nonbondedCutoff"] = pme_config.real_cutoff_angstrom * 0.1 * unit.nanometer
     openmm_system = prmtop.createSystem(**system_kwargs)
     if box_vectors is not None:
         openmm_system.setDefaultPeriodicBoxVectors(*box_vectors)
@@ -1633,9 +1615,7 @@ def _evaluate_openmm_system(
             group_state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
         )
     forces = np.asarray(
-        state.getForces(asNumpy=True).value_in_unit(
-            unit.kilojoule_per_mole / unit.nanometer
-        ),
+        state.getForces(asNumpy=True).value_in_unit(unit.kilojoule_per_mole / unit.nanometer),
         dtype=np.float64,
     )
     return {

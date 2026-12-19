@@ -633,10 +633,13 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "write_xyz": ("mlx_atomistic.io", "write_xyz"),
 }
 
-_SUBMODULES: frozenset[str] = frozenset(
-    module_name.split(".", 2)[1]
-    for module_name, _ in _EXPORTS.values()
-    if module_name.startswith("mlx_atomistic.")
+_SUBMODULES: frozenset[str] = (
+    frozenset(
+        module_name.split(".", 2)[1]
+        for module_name, _ in _EXPORTS.values()
+        if module_name.startswith("mlx_atomistic.")
+    )
+    | {"prep"}
 )
 
 __all__ = [

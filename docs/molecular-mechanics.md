@@ -96,20 +96,43 @@ independent LJ/Coulomb 1-4 scaling, and reports component energies as
 
 ## Force-Field Imports
 
-The optional prep layer exposes native accepted-subset importers:
+The native importers in `mlx_atomistic.prep` return a `PreparedSystem`. They
+accept AMBER topology and restart files, CHARMM PSF files with parameters
+and coordinates, or a GROMACS topology with GRO coordinates. Expand GROMACS
+preprocessor directives before import.
+
+This example uses the small periodic GROMACS fixture from the checkout.
+The importer converts GRO distances from nanometers to angstroms. Specify
+the real-space cutoff in the prepared system's length unit.
 
 ```python
 from mlx_atomistic.prep import (
-    import_amber_prmtop,
-    import_charmm_psf,
+    build_mlx_simulation_bundle,
+    configure_prepared_pme,
     import_gromacs_top_gro,
 )
+
+prepared = import_gromacs_top_gro(
+    top_path="tests/fixtures/gromacs/native-mini.top",
+    gro_path="tests/fixtures/gromacs/native-mini.gro",
+)
+periodic = configure_prepared_pme(prepared, cutoff=9.0)
+bundle = build_mlx_simulation_bundle(periodic)
+config = bundle.simulation_config(dt=0.001, steps=2)
 ```
 
-These importers produce prepared-system artifacts for AMBER `prmtop`/`inpcrd`,
-CHARMM PSF/parameter, and GROMACS `.top`/`.gro` inputs. The production artifact
-gate remains fail-closed for unsupported terms such as virtual sites, advanced
-water models, polarizable terms, or incomplete PME metadata.
+`configure_prepared_pme` returns a new system and requires an orthorhombic
+cell. The cutoff must fit within half the shortest box length. The bundle
+provides the system, force terms, constraints and units. For molecular NPT,
+pass `molecule_ids=bundle.system.molecule_ids` to `simulate_npt` so each
+molecule moves as a unit during a volume proposal. The
+[production artifact checks](./production-md.md#production-artifact-contract)
+apply separately.
+
+Catch `mlx_atomistic.prep.TopologyImportError` for import failures. Use
+`category` and `codes` to distinguish missing files, malformed records and
+unsupported terms. The exception carries `path`, `line_number` and `section`
+when available. Existing reports can continue to use `blocker_string`.
 
 ## Energy Decomposition
 

@@ -530,6 +530,7 @@ def test_tip4p_ew_openmm_mlx_fixed_pair_energy_parity():
     assert result["artifact_atom_count"] == 8
     assert result["runtime_atom_count"] == 6
     assert result["runtime_virtual_site_count"] == 2
+    assert result["pme_assignment_order"] == 5
     assert result["total_energy_abs_error_kj_mol"] <= 5.0e-1
 
 
