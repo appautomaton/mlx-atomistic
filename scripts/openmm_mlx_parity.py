@@ -302,6 +302,7 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
         alpha_per_angstrom=0.35,
         real_cutoff_angstrom=8.0,
         cell_lengths_angstrom=(20.0, 20.0, 20.0),
+        assignment_order=5,  # OpenMM Reference uses fifth-order PME interpolation.
     )
     prepared = _tip4p_ew_prepared_artifact(pme_config)
     with tempfile.TemporaryDirectory() as tmp:
@@ -350,6 +351,7 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
     nonbonded = mm.NonbondedForce()
     nonbonded.setNonbondedMethod(mm.NonbondedForce.PME)
     nonbonded.setCutoffDistance(pme_config.real_cutoff_angstrom * 0.1 * unit.nanometer)
+    nonbonded.setUseDispersionCorrection(True)
     nonbonded.setPMEParameters(
         pme_config.alpha_per_angstrom * 10.0 / unit.nanometer,
         *pme_config.mesh_shape,
@@ -389,6 +391,7 @@ def evaluate_tip4p_ew_openmm_mlx_parity(*, platform_name: str = "Reference") -> 
         "artifact_atom_count": artifact.atom_count,
         "runtime_atom_count": mlx_system.atom_count,
         "runtime_virtual_site_count": mlx_system.virtual_sites.n_virtual_sites,
+        "pme_assignment_order": int(artifact.arrays["pme_assignment_order"][0]),
     }
 
 
@@ -675,6 +678,12 @@ def _tip4p_ew_prepared_artifact(pme_config: PMEParityConfig) -> PreparedSystem:
             "virtual_sites_present": True,
             "water_model": "tip4p_ew",
             "term_counts": {"virtual_site": 2},
+        },
+        protocol_metadata={
+            "nonbonded": {
+                "cutoff": pme_config.real_cutoff_angstrom,
+                "dispersion_correction": True,
+            },
         },
         pme_config=_pme_config_payload(pme_config),
     )
