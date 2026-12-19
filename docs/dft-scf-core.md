@@ -58,6 +58,10 @@ during MD trajectories.
 - On the legacy Gamma-point path, `local_pseudopotential_forces(...)` computes
   diagnostic Hellmann-Feynman forces on Gaussian centers, and
   `finite_difference_stress(...)` provides an orthorhombic teaching oracle.
+  Both DFT paths take compression as positive. Hydrostatic pressure is the
+  mean of the three diagonal stresses, equal to `-dE/dV` under uniform
+  scaling. Earlier versions of the Gamma-point diagnostic negated the mean
+  a second time. For old records, recover pressure from the stored diagonal.
 - On the periodic plane-wave path, `periodic_scf_forces(...)` evaluates
   analytic local, nonlocal, and Ewald forces for both GTH and scalar
   norm-conserving UPF systems, including Fermi-Dirac occupations and collinear

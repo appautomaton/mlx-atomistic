@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -232,6 +233,21 @@ def test_band_structure_applies_nonlocal_projectors_for_ion_system():
         run_band_structure(system, result, BandPath([KPoint((0.25, 0.0, 0.0))]), n_bands=1)
 
 
+@pytest.mark.parametrize("pressure", [1.0, -0.5])
+def test_finite_difference_pressure_is_negative_volume_derivative(monkeypatch, pressure):
+    # For E = -P V each diagonal component is P, even for unequal edge lengths.
+    system = DFTSystem.one_center(cell=(4.0, 6.0, 8.0), grid_shape=(4, 4, 4))
+
+    def volume_energy(strained, **kwargs):
+        return SimpleNamespace(total_energy=-pressure * float(strained.cell.volume))
+
+    monkeypatch.setattr("mlx_atomistic.dft.stress.run_scf", volume_energy)
+    result = finite_difference_stress(system, displacement=0.125)
+    np.testing.assert_allclose(result.stress, pressure)
+    assert result.pressure == pytest.approx(pressure)
+    assert result.to_dict()["pressure"] == pytest.approx(pressure)
+
+
 def test_stress_restart_and_reference_comparison(tmp_path):
     system = DFTSystem.one_center(grid_shape=(4, 4, 4))
     config = SCFConfig(max_iterations=1, solver="dense", seed=13)
@@ -256,6 +272,7 @@ def test_stress_restart_and_reference_comparison(tmp_path):
     comparison = compare_reference_case(reference, observed_energy=result.total_energy)
 
     assert stress.stress.shape == (3,)
+    assert stress.pressure == pytest.approx(float(np.asarray(stress.stress).mean()), abs=1e-8)
     assert restart.density.shape == system.grid.shape
     assert restart.metadata["user"]["case"] == "one-center"
     assert comparison.passed
