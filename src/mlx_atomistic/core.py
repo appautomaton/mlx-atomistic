@@ -85,13 +85,12 @@ def _bounded_metal_limit_bytes(
 def use_cpu_device() -> None:
     """Route subsequent MLX operations to the CPU device.
 
-    Sets the default MLX device and stream to the CPU. This supports CPU-preferred
-    test paths; release validation still runs on Apple Silicon with visible Metal.
+    MLX keeps a default stream per device. Selecting the CPU reuses that stream,
+    including any stream the caller selected.
     """
 
-    cpu = mx.Device(mx.cpu, 0)
-    mx.set_default_device(cpu)
-    mx.set_default_stream(mx.new_stream(cpu))
+    if mx.default_device() != mx.cpu:
+        mx.set_default_device(mx.Device(mx.cpu, 0))
 
 
 def as_mx_array(
@@ -99,10 +98,9 @@ def as_mx_array(
 ) -> mx.array:
     """Convert a value to an MLX array in the project's default dtype.
 
-    An existing ``mx.array`` is returned unchanged unless its dtype differs. When
-    ``MLX_ATOMISTIC_DEVICE=cpu`` is set, or when MLX reports that no Metal device is
-    available during conversion, the function routes MLX to its CPU device and
-    retries the conversion.
+    An existing ``mx.array`` is returned unchanged unless its dtype differs.
+    Other inputs use the CPU when ``MLX_ATOMISTIC_DEVICE=cpu`` is set. If MLX
+    reports that no Metal device is available, conversion retries on the CPU.
 
     Args:
         value: Array-like data to convert (a sequence, NumPy array, or
@@ -117,16 +115,14 @@ def as_mx_array(
         return value if value.dtype == dtype else value.astype(dtype)
     if os.environ.get("MLX_ATOMISTIC_DEVICE") == "cpu":
         use_cpu_device()
-        with mx.stream(mx.cpu):
-            return mx.array(value, dtype=dtype)
+        return mx.array(value, dtype=dtype)
     try:
         return mx.array(value, dtype=dtype)
     except RuntimeError as err:
         if "No Metal device available" not in str(err):
             raise
         use_cpu_device()
-        with mx.stream(mx.cpu):
-            return mx.array(value, dtype=dtype)
+        return mx.array(value, dtype=dtype)
 
 
 def _inv_3x3(matrix: mx.array) -> mx.array:

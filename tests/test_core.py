@@ -1,8 +1,64 @@
 import mlx.core as mx
 import numpy as np
+import pytest
 
 import mlx_atomistic.core as core_module
 from mlx_atomistic.core import Atoms, Cell
+
+
+def test_as_mx_array_reuses_selected_cpu_stream(monkeypatch):
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "cpu")
+    selected = mx.new_stream(mx.cpu)
+
+    def unexpected_stream(*args, **kwargs):
+        raise AssertionError("CPU conversion should reuse the selected stream")
+
+    monkeypatch.setattr(mx, "new_stream", unexpected_stream)
+    with mx.stream(selected):
+        for j in range(5):
+            result = core_module.as_mx_array([j])
+            assert result.tolist() == [float(j)]
+            assert mx.default_stream(mx.cpu) == selected
+
+
+def test_as_mx_array_only_casts_existing_arrays_when_needed():
+    value = mx.array([3.0], dtype=mx.float32)
+    assert core_module.as_mx_array(value) is value
+    converted = core_module.as_mx_array(value, dtype=mx.int32)
+    assert converted.dtype == mx.int32
+    assert converted.tolist() == [3]
+
+
+@pytest.mark.parametrize("force_cpu", [True, False])
+def test_as_mx_array_selects_cpu_explicitly_or_on_missing_metal(monkeypatch, force_cpu):
+    if force_cpu:
+        monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "cpu")
+    else:
+        monkeypatch.delenv("MLX_ATOMISTIC_DEVICE", raising=False)
+    attempts = []
+    original_array = mx.array
+    device = mx.gpu
+
+    def set_device(selected):
+        nonlocal device
+        device = selected
+
+    class Array:
+        def __new__(cls, value, *, dtype):
+            attempts.append(device)
+            if device != mx.cpu:
+                raise RuntimeError("No Metal device available")
+            return original_array(value, dtype=dtype)
+
+    monkeypatch.setattr(mx, "default_device", lambda: device)
+    monkeypatch.setattr(mx, "set_default_device", set_device)
+    monkeypatch.setattr(mx, "array", Array)
+    selected = mx.default_stream(mx.cpu)
+    result = core_module.as_mx_array(np.array([3]), dtype=mx.int32)
+    assert result.tolist() == [3]
+    assert result.dtype == mx.int32
+    assert attempts == ([mx.cpu] if force_cpu else [mx.gpu, mx.cpu])
+    assert mx.default_stream(mx.cpu) == selected
 
 
 def test_wrap_is_exact_lattice_translation():
