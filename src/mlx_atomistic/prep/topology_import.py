@@ -134,10 +134,18 @@ def import_amber_prmtop(
         masses=masses,
         type_indices=type_indices,
     )
+    atomic_numbers = _amber_atomic_numbers(topology, atom_count=atom_count)
     symbols = np.asarray(
         [
-            _infer_symbol(name, atom_type)
-            for name, atom_type in zip(atom_names, atom_types, strict=True)
+            _infer_symbol(
+                name,
+                atom_type,
+                mass=float(mass),
+                atomic_number=None if atomic_numbers is None else int(atomic_numbers[idx]),
+            )
+            for idx, (name, atom_type, mass) in enumerate(
+                zip(atom_names, atom_types, masses, strict=True)
+            )
         ],
         dtype=str,
     )
@@ -473,7 +481,10 @@ def import_charmm_psf(
     _check_charmm_unsupported_atom_records(topology.atoms)
     sigma, epsilon = _charmm_nonbonded_atom_parameters(atom_type_keys, parameters)
     symbols = np.asarray(
-        [_infer_symbol(atom.atom_name, atom.atom_type) for atom in topology.atoms],
+        [
+            _infer_symbol(atom.atom_name, str(atom_types[idx]), mass=float(atom.mass))
+            for idx, atom in enumerate(topology.atoms)
+        ],
         dtype=str,
     )
     hydrogen_count = int(np.count_nonzero(np.char.upper(symbols.astype(str)) == "H"))
@@ -1280,10 +1291,7 @@ def _prepared_from_parmed_structure(
         raise TopologyImportError(msg)
 
     positions = np.asarray(structure.coordinates, dtype=np.float32).reshape((atom_count, 3))
-    symbols = np.asarray(
-        [_infer_symbol(getattr(atom, "name", ""), getattr(atom, "type", "")) for atom in atoms],
-        dtype=str,
-    )
+    symbols = np.asarray([_parmed_atom_symbol(atom) for atom in atoms], dtype=str)
     hydrogen_count = int(np.count_nonzero(np.char.upper(symbols.astype(str)) == "H"))
     if hydrogen_count == 0:
         msg = "production topology import found no hydrogens"
@@ -1667,12 +1675,169 @@ def _amber_has_periodic_box(topology: AmberPrmtop) -> bool:
     )
 
 
-def _infer_symbol(atom_name: str, atom_type: str = "") -> str:
+_ELEMENT_SYMBOLS: tuple[str, ...] = (
+    "",
+    "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne",
+    "Na", "Mg", "Al", "Si", "P", "S", "Cl", "Ar",
+    "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn",
+    "Ga", "Ge", "As", "Se", "Br", "Kr",
+    "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd",
+    "In", "Sn", "Sb", "Te", "I", "Xe",
+    "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy",
+    "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os", "Ir", "Pt",
+    "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn",
+    "Fr", "Ra", "Ac", "Th", "Pa", "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf",
+    "Es", "Fm", "Md", "No", "Lr", "Rf", "Db", "Sg", "Bh", "Hs", "Mt", "Ds",
+    "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+)
+_ELEMENT_MASSES: dict[str, float] = {
+    "H": 1.008, "He": 4.0026, "Li": 6.94, "Be": 9.012, "B": 10.811,
+    "C": 12.011, "N": 14.007, "O": 15.999, "F": 18.998, "Ne": 20.180,
+    "Na": 22.990, "Mg": 24.305, "Al": 26.982, "Si": 28.085, "P": 30.974,
+    "S": 32.06, "Cl": 35.45, "Ar": 39.948, "K": 39.098, "Ca": 40.078,
+    "Sc": 44.956, "Ti": 47.867, "V": 50.942, "Cr": 51.996, "Mn": 54.938,
+    "Fe": 55.845, "Co": 58.933, "Ni": 58.693, "Cu": 63.546, "Zn": 65.38,
+    "Ga": 69.723, "Ge": 72.630, "As": 74.922, "Se": 78.971, "Br": 79.904,
+    "Kr": 83.798, "Rb": 85.468, "Sr": 87.62, "Y": 88.906, "Zr": 91.224,
+    "Nb": 92.906, "Mo": 95.95, "Tc": 98.0, "Ru": 101.07, "Rh": 102.906,
+    "Pd": 106.42, "Ag": 107.868, "Cd": 112.414, "In": 114.818, "Sn": 118.710,
+    "Sb": 121.760, "Te": 127.60, "I": 126.904, "Xe": 131.293, "Cs": 132.905,
+    "Ba": 137.327, "La": 138.905, "Ce": 140.116, "Pr": 140.908, "Nd": 144.242,
+    "Pm": 145.0, "Sm": 150.36, "Eu": 151.964, "Gd": 157.25, "Tb": 158.925,
+    "Dy": 162.500, "Ho": 164.930, "Er": 167.259, "Tm": 168.934, "Yb": 173.045,
+    "Lu": 174.967, "Hf": 178.49, "Ta": 180.948, "W": 183.84, "Re": 186.207,
+    "Os": 190.23, "Ir": 192.217, "Pt": 195.084, "Au": 196.967, "Hg": 200.592,
+    "Tl": 204.38, "Pb": 207.2, "Bi": 208.980, "Po": 209.0, "At": 210.0,
+    "Rn": 222.0, "Fr": 223.0, "Ra": 226.0, "Ac": 227.0, "Th": 232.038,
+    "Pa": 231.036, "U": 238.029, "Np": 237.0, "Pu": 244.0, "Am": 243.0,
+    "Cm": 247.0, "Bk": 247.0, "Cf": 251.0, "Es": 252.0, "Fm": 257.0,
+    "Md": 258.0, "No": 259.0, "Lr": 266.0, "Rf": 267.0, "Db": 268.0,
+    "Sg": 269.0, "Bh": 270.0, "Hs": 277.0, "Mt": 278.0, "Ds": 281.0,
+    "Rg": 282.0, "Cn": 285.0, "Nh": 286.0, "Fl": 289.0, "Mc": 290.0,
+    "Lv": 293.0, "Ts": 294.0, "Og": 294.0,
+}
+_LEGACY_TWO_LETTER_SYMBOLS = ("CL", "BR", "NA", "MG", "ZN", "FE", "CA")
+_ION_SYMBOL_ALIASES = {
+    "SOD": "Na",
+    "POT": "K",
+    "CHL": "Cl",
+    "CES": "Cs",
+    "BAR": "Ba",
+    "LIT": "Li",
+    "RUB": "Rb",
+}
+
+
+def _element_from_atomic_number(atomic_number: int) -> str | None:
+    if isinstance(atomic_number, bool) or not isinstance(atomic_number, (int, np.integer)):
+        msg = f"atomic_number must be an integer, got {atomic_number!r}"
+        raise ValueError(msg)
+    number = int(atomic_number)
+    if number <= 0:
+        return None
+    if number >= len(_ELEMENT_SYMBOLS):
+        msg = f"atomic_number out of supported range [1, {len(_ELEMENT_SYMBOLS) - 1}]: {number}"
+        raise ValueError(msg)
+    return _ELEMENT_SYMBOLS[number]
+
+
+def _two_letter_mass_matches(symbol: str, mass: float, fallback_symbol: str = "") -> bool:
+    expected = _ELEMENT_MASSES[symbol]
+    # Keep He tight enough to reject both 3.024 Da and 4.032 Da HMR hydrogens.
+    tolerance = 0.02 if symbol == "He" else max(0.5, 0.05 * expected)
+    delta = abs(mass - expected)
+    if delta > tolerance:
+        return False
+    fallback_mass = _ELEMENT_MASSES.get(fallback_symbol)
+    return fallback_mass is None or delta < abs(mass - fallback_mass)
+
+
+def _infer_symbol_with_mass(text: str, atom_type_text: str, mass: float) -> str | None:
+    matches: list[tuple[float, int, int, str]] = []
+    for priority, candidate in enumerate((text, atom_type_text)):
+        if not candidate:
+            continue
+        first_symbol = candidate[0].upper() if candidate[0].isalpha() else ""
+        if len(candidate) >= 2 and candidate[:2].isalpha():
+            two_letter = candidate[:2].title()
+            if two_letter in _ELEMENT_MASSES and _two_letter_mass_matches(
+                two_letter, mass, first_symbol
+            ):
+                matches.append(
+                    (abs(mass - _ELEMENT_MASSES[two_letter]), priority, 0, two_letter)
+                )
+        if len(candidate) >= 3:
+            alias_symbol = _ION_SYMBOL_ALIASES.get(candidate[:3])
+            if alias_symbol is not None and _two_letter_mass_matches(
+                alias_symbol, mass, first_symbol
+            ):
+                matches.append(
+                    (abs(mass - _ELEMENT_MASSES[alias_symbol]), priority, 0, alias_symbol)
+                )
+        if first_symbol in _ELEMENT_MASSES:
+            matches.append((abs(mass - _ELEMENT_MASSES[first_symbol]), priority, 1, first_symbol))
+    if not matches:
+        return None
+    matches.sort()
+    return matches[0][3]
+
+
+def _parmed_atom_symbol(atom: Any) -> str:
+    name = getattr(atom, "name", "")
+    atom_type = getattr(atom, "type", "")
+    raw_mass = getattr(atom, "mass", None)
+    mass = None if raw_mass is None else float(raw_mass)
+    raw_atomic_number = getattr(atom, "atomic_number", None)
+    try:
+        return _infer_symbol(name, atom_type, mass=mass, atomic_number=raw_atomic_number)
+    except ValueError as exc:
+        msg = f"invalid atomic_number for atom {name!r}: {exc}"
+        raise TopologyImportError(msg) from exc
+
+
+def _amber_atomic_numbers(topology: AmberPrmtop, *, atom_count: int) -> np.ndarray | None:
+    if "ATOMIC_NUMBER" not in topology.flags:
+        return None
+    raw_values = topology.values("ATOMIC_NUMBER")
+    if len(raw_values) != atom_count:
+        msg = "unsupported_terms:amber_malformed_atom_arrays"
+        raise TopologyImportError(msg)
+    numbers: list[int] = []
+    for raw in raw_values:
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            msg = "unsupported_terms:amber_malformed_atom_arrays"
+            raise TopologyImportError(msg)
+        value = int(raw)
+        if value >= len(_ELEMENT_SYMBOLS):
+            msg = "unsupported_terms:amber_malformed_atom_arrays"
+            raise TopologyImportError(msg)
+        numbers.append(value)
+    return np.asarray(numbers, dtype=np.int32)
+
+
+def _infer_symbol(
+    atom_name: str,
+    atom_type: str = "",
+    *,
+    mass: float | None = None,
+    atomic_number: int | None = None,
+) -> str:
+    if atomic_number is not None:
+        resolved = _element_from_atomic_number(atomic_number)
+        if resolved is not None:
+            return resolved
+
     text = str(atom_name or atom_type).strip().upper().lstrip("0123456789")
     atom_type_text = str(atom_type).strip().upper().lstrip("0123456789")
-    for candidate in (text, atom_type_text):
-        if candidate.startswith(("CL", "BR", "NA", "MG", "ZN", "FE", "CA")):
-            return candidate[:2].title()
+    resolved_mass = None if mass is None else float(mass)
+    if resolved_mass is not None and math.isfinite(resolved_mass) and resolved_mass > 0.0:
+        symbol = _infer_symbol_with_mass(text, atom_type_text, resolved_mass)
+        if symbol is not None:
+            return symbol
+    else:
+        for candidate in (text, atom_type_text):
+            if candidate.startswith(_LEGACY_TWO_LETTER_SYMBOLS):
+                return candidate[:2].title()
     for character in text or atom_type_text:
         if character.isalpha():
             return character.upper()
@@ -2253,6 +2418,13 @@ def _amber_all_atom_type_contexts(topology: AmberPrmtop) -> dict[int, dict[str, 
         atom_types = [str(item).strip() for item in atom_type_values]
     else:
         atom_types = [str(item) for item in type_indices.tolist()]
+    masses: np.ndarray | None = None
+    if "MASS" in topology.flags:
+        masses = np.asarray(topology.values("MASS"), dtype=np.float32)
+        if masses.shape[0] != atom_count or not np.all(np.isfinite(masses)):
+            msg = "unsupported_terms:amber_malformed_atom_arrays"
+            raise TopologyImportError(msg)
+    atomic_numbers = _amber_atomic_numbers(topology, atom_count=atom_count)
     residue_names = _amber_residue_arrays(topology, atom_count)[0]
     grouped: dict[int, list[int]] = {}
     for index, type_id in enumerate(type_indices.tolist()):
@@ -2260,7 +2432,13 @@ def _amber_all_atom_type_contexts(topology: AmberPrmtop) -> dict[int, dict[str, 
     contexts: dict[int, dict[str, Any]] = {}
     for type_id, selected in grouped.items():
         symbols = {
-            _infer_symbol(atom_names[index], atom_types[index]).upper() for index in selected
+            _infer_symbol(
+                atom_names[index],
+                atom_types[index],
+                mass=None if masses is None else float(masses[index]),
+                atomic_number=None if atomic_numbers is None else int(atomic_numbers[index]),
+            ).upper()
+            for index in selected
         }
         symbol = symbols.pop() if len(symbols) == 1 else ""
         contexts[int(type_id)] = {
