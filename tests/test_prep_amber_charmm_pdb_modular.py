@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -85,6 +86,34 @@ def test_amber_prmtop_reports_bad_field_before_later_malformed_directive(tmp_pat
         _read_amber_prmtop(prmtop)
     assert info.value.line_number == 4
     assert info.value.section == "%FLAG MASS"
+
+
+@pytest.mark.parametrize(
+    "records, bad_line",
+    [
+        (" 1.5\n%FORMAT(10I8)\n 2", 2),
+        ("%FORMAT(5E16.8)\n 1.5\n%FORMAT(10I8)\n 2", 4),
+        ("%FORMAT(10I8)\n 1\n%FLAG POINTERS\n 1.5", 4),
+    ],
+)
+def test_amber_prmtop_rejects_ambiguous_section_types(tmp_path: Path, records, bad_line):
+    prmtop = tmp_path / "ambiguous.prmtop"
+    prmtop.write_text(f"%FLAG POINTERS\n{records}\n")
+    with pytest.raises(TopologyImportError) as info:
+        _read_amber_prmtop(prmtop)
+    assert info.value.line_number == bad_line
+    assert info.value.section == "%FLAG POINTERS"
+    assert info.value.path == prmtop
+    assert "amber_malformed_prmtop" in info.value.codes
+
+
+def test_amber_prmtop_closes_input_with_a_retained_error(monkeypatch):
+    stream = StringIO("%FLAG POINTERS\n%FORMAT(10I8)\n bad\n")
+    monkeypatch.setattr(Path, "open", lambda *args, **kwargs: stream)
+    with pytest.raises(TopologyImportError) as info:
+        _read_amber_prmtop(Path("bad.prmtop"))
+    assert info.value.line_number == 3
+    assert stream.closed
 
 
 def test_amber_prmtop_switches_formats_without_losing_record_boundaries(tmp_path: Path):

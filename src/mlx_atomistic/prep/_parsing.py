@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 import numpy as np
 
@@ -46,19 +48,19 @@ def read_magic_bytes(
         ) from exc
 
 
-def iter_text_lines(
+@contextmanager
+def open_text_input(
     path: Path,
     *,
     label: str,
     code: str,
     legacy_blocker: str | None = None,
-) -> Iterator[str]:
-    """Stream records from large inputs and retain structured read errors."""
+) -> Iterator[TextIO]:
+    """Open a UTF-8 input with replacement decoding and structured read errors."""
 
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                yield line.removesuffix("\n")
+            yield handle
     except OSError as exc:
         raise TopologyImportError(
             code=code,
@@ -79,17 +81,8 @@ def read_text_lines(
 ) -> list[str]:
     """Read UTF-8 text lines with safe replacement decoding and structured I/O errors."""
 
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError as exc:
-        raise TopologyImportError(
-            code=code,
-            category="missing_input" if isinstance(exc, FileNotFoundError) else "malformed_input",
-            path=path,
-            label=label,
-            detail=str(exc),
-            legacy_blocker=legacy_blocker,
-        ) from exc
+    with open_text_input(path, label=label, code=code, legacy_blocker=legacy_blocker) as handle:
+        return handle.read().splitlines()
 
 
 def parse_fortran_float(token: str) -> float:

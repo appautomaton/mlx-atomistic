@@ -14,7 +14,7 @@ from mlx_atomistic.prep._parsing import (
     cell_matrix_from_lengths_angles,
     fixed_width_chunks,
     is_fortran_float,
-    iter_text_lines,
+    open_text_input,
     parse_amber_restart_header_atom_count,
     parse_fixed_width_floats,
     parse_fortran_float,
@@ -116,12 +116,16 @@ def _split_numeric_fields(line: str, kind: str, width: int) -> list[str]:
 
 def _read_amber_prmtop(path: Path) -> AmberPrmtop:
     path = Path(path)
-    lines = iter_text_lines(
+    with open_text_input(
         path,
         label="AMBER prmtop",
         code="amber_missing_file",
         legacy_blocker="unsupported_terms:amber_malformed_topology",
-    )
+    ) as lines:
+        return _parse_amber_prmtop_lines(path, lines)
+
+
+def _parse_amber_prmtop_lines(path: Path, lines: Iterable[str]) -> AmberPrmtop:
     current_flag: str | None = None
     kind = ""
     width = 0
@@ -129,21 +133,28 @@ def _read_amber_prmtop(path: Path) -> AmberPrmtop:
     formats: dict[str, str] = {}
     flag_lines: dict[str, int] = {}
 
-    for line_number, line in enumerate(lines, start=1):
+    def malformed(line_number: int, detail: str) -> TopologyImportError:
+        return TopologyImportError(
+            code="amber_malformed_prmtop",
+            path=path,
+            line_number=line_number,
+            section=f"%FLAG {current_flag}" if current_flag else None,
+            label="AMBER prmtop",
+            detail=detail,
+            legacy_blocker="unsupported_terms:amber_malformed_topology",
+        )
+
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.removesuffix("\n")
         if line.startswith(("%COMMENT", "%VERSION")):
             continue
         if line.startswith("%FLAG"):
             parts = line.split(maxsplit=1)
-            if len(parts) < 2 or not parts[1].strip():
-                raise TopologyImportError(
-                    code="amber_malformed_prmtop",
-                    path=path,
-                    line_number=line_number,
-                    label="AMBER prmtop",
-                    detail="bare %FLAG directive without a section name",
-                    legacy_blocker="unsupported_terms:amber_malformed_topology",
-                )
-            current_flag = parts[1].strip()
+            current_flag = parts[1].strip() if len(parts) == 2 else ""
+            if not current_flag:
+                raise malformed(line_number, "bare %FLAG directive without a section name")
+            if current_flag in parsed:
+                raise malformed(line_number, "duplicate %FLAG section")
             parsed[current_flag] = []
             flag_lines[current_flag] = line_number
             kind = ""
@@ -151,12 +162,19 @@ def _read_amber_prmtop(path: Path) -> AmberPrmtop:
             continue
         if line.startswith("%FORMAT"):
             if current_flag is not None:
+                if current_flag in formats:
+                    raise malformed(line_number, "duplicate %FORMAT directive")
                 formats[current_flag] = line
                 kind = _format_kind(line)
                 width = _format_width(line, default=4 if kind == "a" else 0)
             continue
         if current_flag is None or not line:
             continue
+
+        if not kind:
+            if not line.strip():
+                continue
+            raise malformed(line_number, "expected a valid %FORMAT before section data")
 
         # Convert each record while its line number is available. Large topologies
         # contain millions of fields, so retaining a source tuple per value is costly.
@@ -168,15 +186,7 @@ def _read_amber_prmtop(path: Path) -> AmberPrmtop:
                 tokens = _split_numeric_fields(line, kind, width)
                 values.extend(map(int if kind == "i" else parse_fortran_float, tokens))
         except ValueError as exc:
-            raise TopologyImportError(
-                code="amber_malformed_prmtop",
-                path=path,
-                line_number=line_number,
-                section=f"%FLAG {current_flag}",
-                label="AMBER prmtop",
-                detail=str(exc),
-                legacy_blocker="unsupported_terms:amber_malformed_topology",
-            ) from exc
+            raise malformed(line_number, str(exc)) from exc
 
     return AmberPrmtop(flags=parsed, formats=formats, path=path, flag_lines=flag_lines)
 
