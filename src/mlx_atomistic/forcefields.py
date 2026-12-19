@@ -3319,6 +3319,49 @@ class NonbondedPotential:
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
         return lj_energy + coulomb_energy, forces, components
 
+    def _sparse_pme_virial_diagonal(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        strain_centers: mx.array,
+        *,
+        dispersion_energy: mx.array,
+        background_energy: mx.array,
+    ) -> mx.array:
+        """Return the molecular strain virial of sparse PME and volume terms.
+
+        A molecular strain translates each atom with its geometric center.
+        The periodic image also scales with the orthorhombic box. Contract
+        each pair force with that displacement derivative before reduction
+        so shared atoms need no reverse-mode scatter on Metal.
+        """
+
+        # For U = C / V, the negative derivative along each axis is U.
+        volume_terms = dispersion_energy + background_energy
+        pairs = self._sparse_correction_pairs
+        if pairs.shape[0] == 0:
+            return mx.broadcast_to(volume_terms, (3,))
+
+        left, right = pairs[:, 0], pairs[:, 1]
+        separation = positions[left] - positions[right]
+        lengths = cell.lengths
+        image_shift = lengths * mx.stop_gradient(mx.round(separation / lengths))
+        displacement = separation - image_shift
+        strain_displacement = strain_centers[left] - strain_centers[right] - image_shift
+        r2 = mx.sum(displacement * displacement, axis=-1)
+        safe_r2 = mx.where(r2 > 0.0, r2, 1.0)
+        coulomb = self.coulomb_constant * self._sparse_correction_charge_products
+        sigma = self._sparse_correction_lj_sigma
+        epsilon = self._sparse_correction_lj_epsilon
+        sigma2_over_r2 = sigma * sigma / safe_r2
+        lj6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+        scalar = (
+            coulomb / (safe_r2 * mx.sqrt(safe_r2))
+            + 24.0 * epsilon * (2.0 * lj6 * lj6 - lj6) / safe_r2
+        )
+        pair_forces = mx.where(r2 > 0.0, scalar, 0.0)[:, None] * displacement
+        return mx.sum(pair_forces * strain_displacement, axis=0) + volume_terms
+
     def _runtime_energy_forces_with_components_virial(
         self,
         positions: mx.array,
@@ -3464,43 +3507,14 @@ class NonbondedPotential:
                 axis=0,
             )
 
-        def small_strain_energy(
-            strained_positions: mx.array,
-            strained_cell: Cell,
-        ) -> mx.array:
-            strained_exception_lj, _ = self._exception_lj_components(
-                strained_positions,
-                strained_cell,
-            )
-            strained_correction, _, _ = self._periodic_coulomb_corrections(
-                strained_positions,
-                strained_cell,
-            )
-            if self.pme_config.background_policy == "uniform_neutralizing_plasma":
-                strained_background = (
-                    -float(self.coulomb_constant)
-                    * float(np.pi)
-                    / (2.0 * strained_cell.volume * self.pme_config.alpha * self.pme_config.alpha)
-                    * net_charge
-                    * net_charge
-                )
-            else:
-                strained_background = mx.sum(self.charges * 0.0)
-            return (
-                strained_exception_lj
-                + self._dispersion_correction_energy(strained_cell)
-                + strained_correction
-                + strained_background
-            )
-
-        small_virial = diagonal_strain_virial(
+        sparse_diagonal = self._sparse_pme_virial_diagonal(
             positions,
             cell,
-            small_strain_energy,
-            masses=masses,
-            molecule_ids=molecule_ids,
+            strain_centers,
+            dispersion_energy=dispersion_energy,
+            background_energy=background_energy,
         )
-        local_virial = mx.diag(direct_atomic_diagonal + molecular_correction) + small_virial
+        local_virial = mx.diag(direct_atomic_diagonal + molecular_correction + sparse_diagonal)
         strain_pairs = cutoff_strain_pairs
         if strain_pairs is None:
             strain_pairs = self._compact_cutoff_strain_pairs(
