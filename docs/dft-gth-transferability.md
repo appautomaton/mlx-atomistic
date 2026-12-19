@@ -176,17 +176,16 @@ and a matched full-mesh center each.
 | 5 | −30.51 | −30.61 | +168.54 |
 
 Refining the FFT grid alone preserved the dip. The relative energies
-changed sharply with the plane-wave cutoff. A cutoff convergence study
-is needed before selecting a new profile.
+changed sharply with the plane-wave cutoff. The extended cutoff study below tests this
+sensitivity across the full curve.
 
 `current-verified` force diagnostic at `46690fe`. With Mg displaced by
 `0.05 bohr` along x at volume index 3, three cold full-mesh calculations
 gave an analytic Mg-x force of `−0.00152444 Ha/bohr` and a centered
 finite difference of `−0.00149037 Ha/bohr` at ±0.01 bohr. The absolute
 error of `3.407e-5 Ha/bohr` passed the `1e-4` component limit. The
-analytic forces summed to `+0.003479 Ha/bohr` along x. This imbalance
-needs investigation. The single-component check leaves full force
-validation open.
+analytic forces summed to `+0.003479 Ha/bohr` along x. The two-ion check below separates numerical
+derivative accuracy from translation invariance.
 
 `source` identities. Both calculations used the workload fingerprint
 above and runtime
@@ -207,6 +206,152 @@ MLX_ATOMISTIC_DEVICE=gpu uv run --locked python scripts/run_bounded_process.py \
   --max-bytes 40000000000 --timeout-seconds 1800 --trace-out "$out/force/memory.json" \
   -- .venv/bin/python -m mlx_atomistic.benchmarks.dft_mgo_q10_forces \
   --manifest "$manifest" --out "$out/force/report.json"
+```
+
+### Why the displaced cell has a net force
+
+`current-verified` on the two-atom Mg-q10/O-q6 cell on 2026-12-19. Five cold
+full-mesh SCFs used the same Mg offset of +0.05 bohr and independent ±0.01
+bohr x displacements of each ion. The signed x components below are in
+Ha/bohr. The bottom row sums the two ions. A passing component derivative
+can coexist with a grid-dependent total energy.
+
+| Ion | Local GTH | Nonlocal GTH | Ion Ewald | Analytic | Energy difference |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mg | +0.11907445 | −0.02376351 | −0.09683538 | −0.00152444 | −0.00149037 |
+| O | −0.09684972 | +0.00501761 | +0.09683538 | +0.00500327 | +0.00504727 |
+| Sum | +0.02222472 | −0.01874589 | 0 | +0.00347883 | +0.00355690 |
+
+The absolute component errors were `3.407e-5` and `4.400e-5`, both below
+`1e-4`. Subtracting a mean force would hide the translation dependence.
+The full force gate remains open.
+
+`project-derived` independent check. A NumPy float64 calculation translated
+the **same Fourier series** of the converged density along x, rebuilt its
+Cartesian gradient and differenced the PBE-PW92 energy at ±1e-5 bohr.
+The continuous integral is translation invariant. Sampling the nonlinear
+functional on the native grid gives a derivative that accounts for the
+analytic net force to within `5.1e-6 Ha/bohr`. The gradient part of exchange
+alone contributed `+0.00393330 Ha/bohr`. This isolates a grid integration
+error without changing the kinetic cutoff, ion potentials or SCF solution.
+
+| FFT grid | −dEₓ꜀/dx at saved geometry (Ha/bohr) | Largest magnitude over four sampled shifts (Ha/bohr) |
+| --- | ---: | ---: |
+| 36³ | +0.00348390 | 0.00348390 |
+| 48³ | +0.00086850 | 0.00086850 |
+| 60³ | +0.00026689 | 0.00059726 |
+| 72³ | +0.00005289 | 0.00018542 |
+| 96³ | −0.00001624 | 0.00007638 |
+
+The additional shifts were 0, 0.0125, 0.025 and 0.05 bohr. The 72³ result
+illustrates the risk of checking only one phase. This fixed-density probe
+does not certify a self-consistent 96³ profile.
+
+### Why the equation of state oscillates
+
+`project-derived` cold reduced-mesh study. The primitive cell, 4³
+Gamma-centered sampling, PBE-PW92, eight occupied bands and numerical
+tolerances stayed fixed. All fits use the unmodified seven energies.
+The last column compares the residuals of energy and fractional plane-wave
+count error after removing a separate quadratic trend in volume from each.
+Counts were enumerated over the eight FCC k-point orbits, checked against
+the actual coefficient payload and weighted by multiplicity.
+
+| Cutoff | Grid | Birch–Murnaghan RMS (meV/atom) | Δ (meV/atom) | B₀′ relative error | Correlation |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 40 Ha | 36³ | 56.497 | 70.255 | 100% | −0.999296 |
+| 40 Ha | 48³ | 56.494 | 70.245 | 100% | −0.999297 |
+| 50 Ha | 48³ | 41.272 | 38.490 | 144.44% | −0.999024 |
+
+Increasing the grid alone moved Δ by only 0.010 meV/atom. Increasing the
+cutoff changed the energy at volume 4 relative to the center from −139.25
+to +20.56 meV/atom. The fitted B₀′ hit the lower or upper bound in all
+three cases. Each curve fails the 3 meV/atom and 15% gates.
+
+A causal control held the integer G indices fixed by scaling the cutoff as
+`40 × (a₃/a)²` Ha at each lattice constant. Each of the seven cold 36³ SCFs
+passed and stored 798,208 bytes of coefficients. With the same quadratic
+detrending, the energy RMS fell from 55.899 to 0.158 meV/atom. This isolates
+the jumps in basis membership as the dominant source of oscillations. The
+cutoff ranges from 41.685 to 38.476 Ha. Its strain dependence changes the
+pressure derivative, so this control cannot qualify an EOS.
+
+#### Precision at higher cutoffs
+
+`current-verified` on Metal. The remaining curves stopped at the first SCF
+failure. Each reached 80 iterations with density and energy within tolerance.
+The direct orbital residual exceeded the unchanged `2e-6` limit.
+No fit includes any of these points.
+
+| Cutoff | Grid | First failed volume index | Direct residual |
+| --- | --- | ---: | ---: |
+| 60 Ha | 48³ | 5, after 3 and 4 passed | 5.248e-6 |
+| 80 Ha | 48³ | 3 | 3.823e-6 |
+| 100 Ha | 60³ | 3 | 5.578e-6 |
+
+`project-derived` frozen-operator check at Γ. For each device, rebuild
+the potential from the saved density and take the runtime kinetic energies,
+projectors and couplings as given. Form the Hermitian matrix explicitly
+in complex128 and diagonalize for the eight occupied bands. Its largest
+residual was below `6e-13`. Round the eigenpairs once and evaluate them
+against the same matrix, then apply the MLX operator. Each column below
+is a maximum norm over the eight bands in atomic units. Term errors
+compare actions on identical rounded orbitals.
+
+| Point and device | Rounded residual | MLX residual | Local + kinetic error | Nonlocal error |
+| --- | ---: | ---: | ---: | ---: |
+| 60 Ha v5 CPU | 2.67e-7 | 6.82e-6 | 7.02e-7 | 6.68e-6 |
+| 60 Ha v5 Metal | 2.75e-7 | 3.19e-6 | 3.04e-6 | 8.34e-7 |
+| 80 Ha v3 Metal | 3.03e-7 | 3.48e-6 | 3.42e-6 | 8.82e-7 |
+
+One application can exceed the gate even on rounded dense eigenvectors.
+The largest term differs by backend. This measures a precision limit for
+these applications and does not identify a universal float32 floor, the
+worst SCF lane or a converged cutoff. No registered profile, force, fit
+energy or tolerance was adjusted. MgO q10 remains rejected.
+
+### Repeating the diagnostics
+
+`source` inputs use the q10 workload fingerprint above and DFT runtime
+`ede35a8b51b319b0089668f72e31359ce20f4cd67e58579dddd9b87474773bf3`.
+The local run directory is `results/science-c361d1e/`. It contains the
+five-point stencil in `q40g36/`, the repeated center in `center40/`,
+`xc-translation.json`, the raw curves in `study/` and the basis control
+in `control/`. The saved displaced density SHA-256 is
+`368f8adda7ceae4955c2df90435c87e4155ee6789d616725942c54f64f70d965`.
+
+Run these diagnostics serially. Use fresh output paths. The study command
+stops at the first failed point and returns a nonzero exit code for that
+curve. Run the shell analysis only on complete, constant-cutoff curves.
+
+```bash
+manifest=results/dft-mgo-transferability/workload-v2/manifest.json
+out=results/mgo-q10-diagnostics
+mkdir -p "$out/force"
+run_bounded_mgo() {
+  trace="$1"
+  shift
+  MLX_ATOMISTIC_DEVICE=gpu uv run --locked python scripts/run_bounded_process.py \
+    --max-bytes 40000000000 --timeout-seconds 1800 --trace-out "$trace" \
+    -- .venv/bin/python "$@"
+}
+run_bounded_mgo "$out/force/memory.json" -m mlx_atomistic.benchmarks.dft_mgo_q10_forces \
+  --manifest "$manifest" --out "$out/force/report.json" --both-x --save-density
+a=4.019683837890625
+uv run --locked python scripts/diagnose_pbe_translation.py \
+  --density "$out/force/density.npy" --cell-bohr 0 "$a" "$a" "$a" 0 "$a" "$a" "$a" 0 \
+  --grids 36 48 60 72 96 --shifts-bohr 0 0.0125 0.025 0.05
+for spec in 40:36 40:48 50:48 60:48 80:48 100:60; do
+  run_bounded_mgo "$out/$spec.json" scripts/run_mgo_q10_cutoff_study.py \
+    --manifest "$manifest" --out "$out" --cutoff "${spec%:*}" --grid "${spec#*:}"
+done
+run_bounded_mgo "$out/held.json" scripts/run_mgo_q10_cutoff_study.py \
+  --manifest "$manifest" --out "$out" --cutoff 40 --grid 36 --hold-shells
+uv run --locked python scripts/diagnose_mgo_basis_shells.py \
+  "$out/diagnostic-primitive-c40-k4-grid36"
+run_bounded_mgo "$out/operator.json" scripts/diagnose_mgo_frozen_operator.py \
+  --manifest "$manifest" --point "$out/diagnostic-primitive-c60-k4-grid48/v5/report.json" \
+  --device gpu --lane 0
 ```
 
 ### Other transferability checks
