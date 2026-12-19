@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +35,30 @@ def read_magic_bytes(
     try:
         with path.open("rb") as handle:
             return handle.read(count)
+    except OSError as exc:
+        raise TopologyImportError(
+            code=code,
+            category="missing_input" if isinstance(exc, FileNotFoundError) else "malformed_input",
+            path=path,
+            label=label,
+            detail=str(exc),
+            legacy_blocker=legacy_blocker,
+        ) from exc
+
+
+def iter_text_lines(
+    path: Path,
+    *,
+    label: str,
+    code: str,
+    legacy_blocker: str | None = None,
+) -> Iterator[str]:
+    """Stream records from large inputs and retain structured read errors."""
+
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                yield line.removesuffix("\n")
     except OSError as exc:
         raise TopologyImportError(
             code=code,
@@ -92,7 +116,7 @@ def is_fortran_float(token: str) -> bool:
 def is_finite_float32(value: float) -> bool:
     """Return whether `value` is finite and representable in IEEE float32."""
 
-    return np.isfinite(value) and abs(value) <= _FLOAT32_MAX
+    return -_FLOAT32_MAX <= value <= _FLOAT32_MAX
 
 
 def fixed_width_chunks(raw_line: str, width: int) -> Iterable[str]:

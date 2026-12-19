@@ -78,6 +78,41 @@ def test_amber_prmtop_reports_structured_path_line_and_flag_on_bad_number(tmp_pa
     assert err.blocker_string == "unsupported_terms:amber_malformed_topology"
 
 
+def test_amber_prmtop_reports_bad_field_before_later_malformed_directive(tmp_path: Path):
+    prmtop = tmp_path / "first-error.prmtop"
+    prmtop.write_text("%FLAG MASS\n%FORMAT(5E16.8)\n 1.0D+01\n bad_mass\n%FLAG\n")
+    with pytest.raises(TopologyImportError) as info:
+        _read_amber_prmtop(prmtop)
+    assert info.value.line_number == 4
+    assert info.value.section == "%FLAG MASS"
+
+
+def test_amber_prmtop_switches_formats_without_losing_record_boundaries(tmp_path: Path):
+    prmtop = tmp_path / "mixed.prmtop"
+    prmtop.write_bytes(
+        b"%FLAG IDS\r\n%FORMAT(10I8)\r\n1234567887654321\r\n"
+        b"%COMMENT next line is free format\r\n 1 2\r\n"
+        b"%FLAG MASS\r\n%FORMAT(5E16.8)\r\n 1.0D+01 2.5d-01\r\n"
+        b"%FLAG ATOM_NAME\r\n%FORMAT(20a4)\r\nN       H2  "
+    )
+    parsed = _read_amber_prmtop(prmtop)
+    assert parsed.flags == {
+        "IDS": [12345678, 87654321, 1, 2],
+        "MASS": [10.0, 0.25],
+        "ATOM_NAME": ["N", "", "H2"],
+    }
+    assert parsed.flag_lines == {"IDS": 1, "MASS": 6, "ATOM_NAME": 9}
+    assert parsed.formats["MASS"] == "%FORMAT(5E16.8)"
+
+
+@pytest.mark.parametrize("charge, mass", [("nan", "12"), ("1e40", "12"), ("0", "-inf")])
+def test_charmm_psf_rejects_invalid_scalar_atom_parameters(tmp_path: Path, charge, mass):
+    psf = tmp_path / "invalid.psf"
+    psf.write_text(f"PSF\n\n 1 !NATOM\n 1 SEG 1 RES C CT {charge} {mass} 0\n")
+    with pytest.raises(TopologyImportError, match="charmm_malformed_psf_atom_parameters"):
+        _read_charmm_psf(psf)
+
+
 def test_amber_restart_glued_header_netcdf4_rejection_and_two_atom_velocities(tmp_path: Path):
     assert parse_amber_restart_header_atom_count("100000-0.1000000E+01") == 100000
 

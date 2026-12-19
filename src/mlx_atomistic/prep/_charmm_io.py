@@ -482,11 +482,8 @@ def _read_charmm_psf_atoms(
                     legacy_blocker="unsupported_terms:charmm_malformed_psf",
                 )
             atom_index, segid, resid, resname, atomname, atomtype, charge, mass = parsed
-            _validate_charmm_finite(
-                "unsupported_terms:charmm_malformed_psf_atom_parameters",
-                charge,
-                mass,
-            )
+            if not (is_finite_float32(charge) and is_finite_float32(mass)):
+                raise TopologyImportError("unsupported_terms:charmm_malformed_psf_atom_parameters")
             if atom_index != len(atoms):
                 raise TopologyImportError(
                     code="charmm_malformed_psf",

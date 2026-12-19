@@ -14,6 +14,7 @@ from mlx_atomistic.prep._parsing import (
     cell_matrix_from_lengths_angles,
     fixed_width_chunks,
     is_fortran_float,
+    iter_text_lines,
     parse_amber_restart_header_atom_count,
     parse_fixed_width_floats,
     parse_fortran_float,
@@ -89,43 +90,46 @@ def _is_amber_int(token: str) -> bool:
 
 
 def _numeric_or_split_values(line: str, format_line: str) -> list[str]:
+    return _split_numeric_fields(
+        line, _format_kind(format_line), _format_width(format_line, default=0)
+    )
+
+
+def _split_numeric_fields(line: str, kind: str, width: int) -> list[str]:
     body = line.rstrip()
     if not body:
         return []
     split_values = body.split()
-    kind = _format_kind(format_line)
     if kind not in {"i", "f", "e", "es", "en", "d", "g"}:
+        return split_values
+    # Only touching fields can yield more values than whitespace splitting.
+    if width <= 0 or len(body) % width or len(body) // width <= len(split_values):
         return split_values
     if kind != "i" and all(is_fortran_float(token) for token in split_values):
         return split_values
-    width = _format_width(format_line, default=0)
-    if width <= 0 or len(body) % width != 0:
-        return split_values
     validator = _is_amber_int if kind == "i" else is_fortran_float
     raw_chunks = [body[start : start + width].strip() for start in range(0, len(body), width)]
-    if len(raw_chunks) > len(split_values) and all(
-        val and " " not in val and validator(val) for val in raw_chunks
-    ):
+    if all(val and " " not in val and validator(val) for val in raw_chunks):
         return raw_chunks
     return split_values
 
 
 def _read_amber_prmtop(path: Path) -> AmberPrmtop:
     path = Path(path)
-    lines = read_text_lines(
+    lines = iter_text_lines(
         path,
         label="AMBER prmtop",
         code="amber_missing_file",
         legacy_blocker="unsupported_terms:amber_malformed_topology",
     )
     current_flag: str | None = None
-    current_format = ""
-    data: dict[str, list[tuple[int, str]]] = {}
+    kind = ""
+    width = 0
+    parsed: dict[str, list[str] | list[int] | list[float]] = {}
     formats: dict[str, str] = {}
     flag_lines: dict[str, int] = {}
 
-    for line_number, raw_line in enumerate(lines, start=1):
-        line = raw_line.rstrip("\r\n")
+    for line_number, line in enumerate(lines, start=1):
         if line.startswith(("%COMMENT", "%VERSION")):
             continue
         if line.startswith("%FLAG"):
@@ -140,67 +144,39 @@ def _read_amber_prmtop(path: Path) -> AmberPrmtop:
                     legacy_blocker="unsupported_terms:amber_malformed_topology",
                 )
             current_flag = parts[1].strip()
-            data[current_flag] = []
+            parsed[current_flag] = []
             flag_lines[current_flag] = line_number
-            current_format = ""
+            kind = ""
+            width = 0
             continue
         if line.startswith("%FORMAT"):
-            current_format = line
             if current_flag is not None:
                 formats[current_flag] = line
+                kind = _format_kind(line)
+                width = _format_width(line, default=4 if kind == "a" else 0)
             continue
         if current_flag is None or not line:
             continue
-        if _format_kind(current_format) == "a":
-            if not line.strip():
-                continue
-            width = _format_width(current_format, default=4)
-            data[current_flag].extend(
-                (line_number, chunk.strip()) for chunk in _fixed_width_chunks(line.rstrip(), width)
-            )
-        else:
-            data[current_flag].extend(
-                (line_number, token) for token in _numeric_or_split_values(line, current_format)
-            )
 
-    parsed: dict[str, list[str] | list[int] | list[float]] = {}
-    for flag, entries in data.items():
-        fmt = formats.get(flag, "")
-        kind = _format_kind(fmt)
-        if kind == "a":
-            parsed[flag] = [value for _ln, value in entries]
-        elif kind == "i":
-            int_values: list[int] = []
-            for token_line, value in entries:
-                try:
-                    int_values.append(int(value))
-                except ValueError as exc:
-                    raise TopologyImportError(
-                        code="amber_malformed_prmtop",
-                        path=path,
-                        line_number=token_line,
-                        section=f"%FLAG {flag}",
-                        label="AMBER prmtop",
-                        detail=str(exc),
-                        legacy_blocker="unsupported_terms:amber_malformed_topology",
-                    ) from exc
-            parsed[flag] = int_values
-        else:
-            float_values: list[float] = []
-            for token_line, value in entries:
-                try:
-                    float_values.append(parse_fortran_float(value))
-                except ValueError as exc:
-                    raise TopologyImportError(
-                        code="amber_malformed_prmtop",
-                        path=path,
-                        line_number=token_line,
-                        section=f"%FLAG {flag}",
-                        label="AMBER prmtop",
-                        detail=str(exc),
-                        legacy_blocker="unsupported_terms:amber_malformed_topology",
-                    ) from exc
-            parsed[flag] = float_values
+        # Convert each record while its line number is available. Large topologies
+        # contain millions of fields, so retaining a source tuple per value is costly.
+        values = parsed[current_flag]
+        try:
+            if kind == "a":
+                values.extend(chunk.strip() for chunk in fixed_width_chunks(line.rstrip(), width))
+            else:
+                tokens = _split_numeric_fields(line, kind, width)
+                values.extend(map(int if kind == "i" else parse_fortran_float, tokens))
+        except ValueError as exc:
+            raise TopologyImportError(
+                code="amber_malformed_prmtop",
+                path=path,
+                line_number=line_number,
+                section=f"%FLAG {current_flag}",
+                label="AMBER prmtop",
+                detail=str(exc),
+                legacy_blocker="unsupported_terms:amber_malformed_topology",
+            ) from exc
 
     return AmberPrmtop(flags=parsed, formats=formats, path=path, flag_lines=flag_lines)
 
