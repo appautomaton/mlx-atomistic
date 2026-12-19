@@ -23,6 +23,7 @@ from mlx_atomistic.artifacts import (
     MLXCompatibilityError,
     PreparedMLXArtifact,
     _checkpoint_force_identity,
+    _metadata_nonbonded_cutoff,
     _virtual_site_layout,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
@@ -2595,11 +2596,7 @@ def _gpcrmd_electrostatics_report(
 
     arrays = artifact.arrays
     config = _pme_config_from_artifact(artifact.metadata, arrays, required=False)
-    protocol_metadata = dict(artifact.metadata.get("protocol_metadata", {}))
-    nonbonded_metadata = dict(protocol_metadata.get("nonbonded", {}))
-    nonbonded_cutoff = float(
-        artifact.metadata.get("nonbonded_cutoff") or nonbonded_metadata.get("cutoff") or 10.0
-    )
+    nonbonded_cutoff = _metadata_nonbonded_cutoff(artifact.metadata)
     topology = Topology.from_sequences(
         n_atoms=artifact.atom_count,
         bonds=np.asarray(arrays["bonds"], dtype=np.int32),

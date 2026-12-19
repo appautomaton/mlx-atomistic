@@ -43,6 +43,22 @@ The [DHFR Metal check](#dhfr-npt-restart-on-metal) passed strict replay
 for one measured protocol. GPCRmd readiness tracks the remaining
 `npt_workload_certification` gap separately from runtime support.
 
+Readiness checks validate bond, angle and dihedral indices before converting
+them to 32-bit integers. Pass the arrays with the metadata to check atom
+bounds and parameter lengths. An explicit `nonbonded_cutoff` overrides
+`protocol_metadata.nonbonded.cutoff`. The default of 10 in the prepared
+length unit applies only when both are absent. A zero, negative, nonfinite,
+boolean or null cutoff blocks the artifact.
+
+Prepared trajectories and checkpoints keep the requested
+`constraint_max_iterations` and record the solver configuration in
+`constraint_solver_report`. The report lists the constraint count and
+effective iteration limit for each position solver. SETTLE is analytic
+and has no iteration limit. The SHAKE cluster solver and the remaining
+distance solver in a partitioned system cap the requested limit at eight.
+A standalone distance solver keeps the requested limit. These are
+configured limits. They do not measure iterations taken to converge.
+
 Project-defined NPT transfer runs use `run_mlx(..., protocol_overrides=...)`
 instead of rewriting prepared source metadata. Trajectories and checkpoints
 record the raw and resolved source protocol, the effective validation protocol,
