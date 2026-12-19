@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from time import perf_counter
 from types import NotImplementedType
 from typing import Any
@@ -149,8 +150,10 @@ class _BoundForcePipeline:
     fused_sparse_correction_binding: object | None = None
     route_profiler: _ExclusiveRouteProfiler | None = None
 
-    @property
+    @cached_property
     def _split_signature(self) -> tuple[object, ...]:
+        """Classify the fixed terms once for this neighbor-list generation."""
+
         fused_indices = (
             frozenset()
             if self.fused_bonded_binding is None

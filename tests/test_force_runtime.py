@@ -195,6 +195,29 @@ def test_bound_pipeline_has_split_forces_only_when_both_partitions_present():
     assert mixed.has_split_forces is True
 
 
+def test_split_capabilities_are_inspected_once_per_neighbor_binding(monkeypatch):
+    import mlx_atomistic.force_runtime as runtime
+
+    calls = []
+    supports_split = runtime._binding_supports_split
+
+    def record(term, binding):
+        calls.append(term)
+        return supports_split(term, binding)
+
+    monkeypatch.setattr(runtime, "_binding_supports_split", record)
+    cell = Cell.cubic(10.0)
+    pipeline = _PreparedForcePipeline.prepare((_FallbackTerm(),), cell=cell)
+    manager = NeighborListManager(cell, cutoff=3.0, skin=0.5)
+    for distance in (1.0, 2.0):
+        positions = mx.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]])
+        binding = pipeline.bind(manager.update(positions))
+        assert binding.has_neighbor_dependent_forces
+        assert not binding.has_neighbor_independent_forces
+        assert not binding.has_split_forces
+    assert len(calls) == 2
+
+
 def test_bonded_potentials_preserve_mlx_autograd_for_parameters():
     from mlx_atomistic.forcefields import (
         HarmonicAnglePotential,
