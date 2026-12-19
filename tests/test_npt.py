@@ -1873,3 +1873,43 @@ def test_npt_direct_interaction32_energy_hook_avoids_diagnostic_pairs():
         np.full((3, 3), 3.0, dtype=np.float32),
         atol=1.0e-6,
     )
+
+
+def test_prepared_cutoff_npt_runs_analytic_pressure_without_tracing_eager_virial(tmp_path):
+    from dataclasses import replace
+
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+    from mlx_atomistic.prep.runner import run_mlx
+
+    source = synthetic_prepared_system()
+    prepared = replace(
+        source,
+        constraints=source.bonds,
+        constraint_distance=source.bond_length,
+        molecule_ids=np.zeros(2, dtype=np.int32),
+        cell_lengths=np.full(3, 24.0, dtype=np.float32),
+    )
+    result = run_mlx(
+        prepared,
+        out=tmp_path / "cutoff-npt.npz",
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        temperature=1.0,
+        restraint_k=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        constraint_max_iterations=40,
+        protocol_overrides={
+            "ensemble": "NPT",
+            "proof_mode": "short_npt",
+            "barostat": "monte_carlo",
+            "npt_barostat": True,
+        },
+        barostat_interval=1,
+    )
+    assert result.barostat_attempts == 2
+    assert result.pressure.shape == (3,)
+    assert np.isfinite(np.asarray(result.pressure)).all()
+    assert np.isfinite(np.asarray(result.virial_tensor)).all()
+    assert load_npz_trajectory(tmp_path / "cutoff-npt.npz").metadata["pressure_diagnostics"]

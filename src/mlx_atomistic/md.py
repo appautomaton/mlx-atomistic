@@ -1145,7 +1145,14 @@ def _make_energy_forces_by_term_evaluator(
             raise RuntimeError(msg)
         return result.energy, result.forces, result.components, result.virial
 
-    if compile_evaluator and pairs is None and virtual_sites is None:
+    # Analytic pressure diagnostics can materialize the virial and rebuild
+    # cutoff pairs. Keep these host operations out of the compiled graph.
+    if (
+        compile_evaluator
+        and pairs is None
+        and virtual_sites is None
+        and virial_mode != VIRIAL_SUPPORT_ANALYTIC
+    ):
         return mx.compile(evaluate)
     return evaluate
 
