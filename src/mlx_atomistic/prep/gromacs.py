@@ -25,6 +25,7 @@ from mlx_atomistic.prep.schema import (
     empty_indices,
 )
 from mlx_atomistic.prep.topology_import import (
+    _ELEMENT_SYMBOLS,
     _hydrogen_bond_constraints,
     _infer_symbol,
     _ion_mask_from_residues,
@@ -56,6 +57,7 @@ GROMACS_VIRTUAL_SITE_MARKERS = frozenset(
     {"DUM", "DUMMY", "EP", "LP", "LP1", "LP2", "M", "MW", "VS"}
 )
 _DIRECTIVE_HEADER_RE = re.compile(r"\[\s*([A-Za-z0-9_]+)\s*\]")
+_INTEGER_TOKEN_RE = re.compile(r"[+-]?\d+")
 _GROMACS_CPP_DIRECTIVES = frozenset(
     {"include", "define", "undef", "ifdef", "ifndef", "if", "elif", "else", "endif"}
 )
@@ -77,6 +79,7 @@ class GromacsAtomType:
     charge: float
     sigma: float
     epsilon: float
+    atomic_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -262,10 +265,17 @@ def import_gromacs_top_gro(
 
     symbols = np.asarray(
         [
-            _infer_symbol(atom_name, atom_type)
-            for atom_name, atom_type in zip(
+            _infer_symbol(
+                atom_name,
+                atom_type,
+                mass=float(mass),
+                atomic_number=atomic_number,
+            )
+            for atom_name, atom_type, mass, atomic_number in zip(
                 expanded["atom_names"],
                 expanded["atom_types"],
+                expanded["masses"],
+                expanded["atomic_numbers"],
                 strict=True,
             )
         ],
@@ -870,12 +880,36 @@ def _parse_gromacs_atomtypes(
                 line_number=line_number,
                 section=section.name,
             )
+        atomic_number: int | None = None
+        if len(fields) == 8 or (len(fields) == 7 and _INTEGER_TOKEN_RE.fullmatch(fields[1])):
+            raw_token = fields[2] if len(fields) == 8 else fields[1]
+            parsed_number = _gromacs_int(
+                raw_token,
+                "unsupported_terms:gromacs_malformed_atomtypes",
+                path=path,
+                line_number=line_number,
+                section=section.name,
+            )
+            if parsed_number >= len(_ELEMENT_SYMBOLS):
+                raise _gromacs_top_error(
+                    code="gromacs_malformed_atomtypes",
+                    legacy_blocker="unsupported_terms:gromacs_malformed_atomtypes",
+                    detail=(
+                        f"atomic number {parsed_number} out of supported range "
+                        f"[1, {len(_ELEMENT_SYMBOLS) - 1}] for atomtype {atom_type!r}"
+                    ),
+                    path=path,
+                    line_number=line_number,
+                    section=section.name,
+                )
+            atomic_number = parsed_number if parsed_number > 0 else None
         atomtypes[atom_type] = GromacsAtomType(
             name=atom_type,
             mass=mass,
             charge=charge,
             sigma=sigma,
             epsilon=epsilon,
+            atomic_number=atomic_number,
         )
     return atomtypes
 
@@ -1611,6 +1645,7 @@ def _expand_gromacs_topology(
     residue_ids: list[int] = []
     chain_ids: list[str] = []
     masses: list[float] = []
+    atomic_numbers: list[int | None] = []
     charges: list[float] = []
     sigma: list[float] = []
     epsilon: list[float] = []
@@ -1660,6 +1695,7 @@ def _expand_gromacs_topology(
                 residue_ids.append(atom.residue_id + residue_offset)
                 chain_ids.append("A")
                 masses.append(atom.mass if atom.mass > 0.0 else atomtype.mass)
+                atomic_numbers.append(atomtype.atomic_number)
                 charges.append(atom.charge)
                 sigma.append(atomtype.sigma)
                 epsilon.append(atomtype.epsilon)
@@ -1714,6 +1750,7 @@ def _expand_gromacs_topology(
         "residue_ids": residue_ids,
         "chain_ids": chain_ids,
         "masses": np.asarray(masses, dtype=np.float32),
+        "atomic_numbers": atomic_numbers,
         "charges": np.asarray(charges, dtype=np.float32),
         "sigma": np.asarray(sigma, dtype=np.float32),
         "epsilon": np.asarray(epsilon, dtype=np.float32),
