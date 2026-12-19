@@ -197,9 +197,15 @@ class _PairedDavidsonState:
         if vectors.vector_count != applied.vector_count:
             msg = "Davidson C and H(C) widths must match"
             raise ValueError(msg)
+        # For Hermitian H, (HV)^H C = V^H (HC). In tight solves, projecting
+        # the low-energy retained actions avoids losing weak couplings to
+        # roundoff in HC. Loose mixed-precision solves use the fresh HC
+        # because their cached actions can have accumulated rotation error.
+        left = self.vectors if allow_nax else self.applied
+        right = applied if allow_nax else vectors
         old_new = _complex_matmul(
-            mx.conjugate(self.vectors.values),
-            mx.transpose(applied.values),
+            mx.conjugate(left.values),
+            mx.transpose(right.values),
             allow_nax=allow_nax,
         )
         new_new = _subspace_matrix_optional_nax(

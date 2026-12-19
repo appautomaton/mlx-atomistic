@@ -283,6 +283,39 @@ def test_adaptive_scf_records_the_tolerance_and_keeps_the_strict_final_gate():
     assert [event["eigensolver_tolerance"] for event in iteration_events[1::2]] == tolerances
 
 
+def test_direct_scf_refreshes_small_norm_drift_in_reused_orbitals(monkeypatch):
+    from mlx_atomistic.dft import _periodic_scf_engine as scf_engine
+
+    system, mesh, config = _paired_scf_problem(batch_size=2)
+    initial_trial = scf_engine._initial_trial
+    prepare_lane = _DavidsonEngine._prepare_lane
+    refreshed_errors = []
+
+    def trial_with_drift(basis, n_bands, previous):
+        trial = initial_trial(basis, n_bands, previous)
+        if previous is None:
+            return trial
+        # A scale error below the single-band orthogonality guard can build
+        # up when each SCF iteration reuses the preceding Ritz vectors.
+        values = trial.values / mx.linalg.norm(trial.values)
+        return basis._state_from_compact(values * (1.0 + 3.0 * np.finfo(np.float32).eps))
+
+    def inspect_lane(engine, request):
+        progress = prepare_lane(engine, request)
+        if request.rank_policy.overlap_error(request.trial.values) > 5e-7:
+            refreshed_errors.append(
+                request.rank_policy.overlap_error(progress.initial_vectors.values)
+            )
+        return progress
+
+    monkeypatch.setattr(scf_engine, "_initial_trial", trial_with_drift)
+    monkeypatch.setattr(_DavidsonEngine, "_prepare_lane", inspect_lane)
+    run_periodic_scf(system, cutoff_hartree=2.5, kpoint_mesh=mesh, n_bands=1, config=config)
+
+    assert refreshed_errors
+    assert max(refreshed_errors) < 5e-7
+
+
 def test_compact_hpsi_batches_ragged_lanes_with_one_fft_pair(monkeypatch):
     first, second = _bases()
     states = (_state(first, seed=10), _state(second, seed=11))
