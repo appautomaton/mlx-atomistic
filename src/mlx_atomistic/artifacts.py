@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._artifact_identity import canonical_json_bytes
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import (
     CompositeConstraints,
@@ -190,6 +191,11 @@ REQUIRED_ARRAYS = (
     "dihedral_phase",
 )
 
+_CORE_BONDED_ARRAYS = {
+    "bonds": (2, ("bond_k", "bond_length")),
+    "angles": (3, ("angle_k", "angle_theta")),
+    "dihedrals": (4, ("dihedral_k", "dihedral_periodicity", "dihedral_phase")),
+}
 RB_COEFFICIENT_ARRAYS = ("rb_c0", "rb_c1", "rb_c2", "rb_c3", "rb_c4", "rb_c5")
 PME_CONFIG_ARRAYS = (
     "pme_mesh_shape",
@@ -486,6 +492,25 @@ def _metadata_electrostatics_mode(metadata: dict[str, Any]) -> str:
     except ValueError as err:
         raise MLXCompatibilityError(str(err)) from err
     return mode
+
+
+def _metadata_nonbonded_cutoff(metadata: dict[str, Any]) -> float:
+    protocol = metadata.get("protocol_metadata", {})
+    if not isinstance(protocol, dict) or not isinstance(protocol.get("nonbonded", {}), dict):
+        msg = "protocol_metadata and protocol_metadata.nonbonded must be objects"
+        raise MLXCompatibilityError(msg)
+    nonbonded = protocol.get("nonbonded", {})
+    value = metadata.get("nonbonded_cutoff", nonbonded.get("cutoff", 10.0))
+    msg = "nonbonded_cutoff must be a finite positive number"
+    if isinstance(value, (bool, np.bool_)):
+        raise MLXCompatibilityError(msg)
+    try:
+        cutoff = float(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise MLXCompatibilityError(msg) from err
+    if not np.isfinite(cutoff) or cutoff <= 0.0:
+        raise MLXCompatibilityError(msg)
+    return cutoff
 
 
 def _metadata_pme_config_payload(metadata: dict[str, Any]) -> dict[str, Any]:
@@ -805,6 +830,7 @@ def validate_mlx_compatibility(
     requested_terms = _metadata_terms(metadata)
     _validate_declared_term_arrays(metadata, requested_terms=requested_terms, arrays=arrays)
     if arrays is not None:
+        _validate_core_shapes(arrays)
         _validate_term_count_metadata(metadata, arrays)
 
     blockers = sorted((unsupported | requested_terms) & FAIL_CLOSED_TERMS)
@@ -829,6 +855,7 @@ def validate_mlx_compatibility(
         raise MLXCompatibilityError(msg)
 
     _metadata_replica_exchange_payload(metadata)
+    _metadata_nonbonded_cutoff(metadata)
 
     electrostatics_mode = _metadata_electrostatics_mode(metadata)
     if electrostatics_mode == "pme" or "pme" in requested_terms:
@@ -856,22 +883,23 @@ def artifact_readiness_report(
 ) -> ReadinessReport:
     """Return the artifact compatibility gate as a shared readiness report."""
 
-    metadata = _metadata_with_normalized_report(metadata, arrays)
-    report = dict(metadata.get("compatibility_report", {}))
-    readiness_metadata = {
-        "require_production": bool(require_production),
-        "production_force_field": bool(report.get("production_force_field", False)),
-        "physical_units": bool(report.get("physical_units", False)),
-        "electrostatics_model": _metadata_electrostatics_mode(metadata),
-        "required_terms": sorted(_metadata_terms(metadata)),
-    }
+    readiness_metadata: dict[str, Any] = {"require_production": bool(require_production)}
     try:
+        metadata = _metadata_with_normalized_report(metadata, arrays)
+        report = metadata["compatibility_report"]
+        readiness_metadata.update(
+            production_force_field=bool(report.get("production_force_field", False)),
+            physical_units=bool(report.get("physical_units", False)),
+            required_terms=sorted(_metadata_terms(metadata)),
+            electrostatics_model=None,
+        )
+        readiness_metadata["electrostatics_model"] = _metadata_electrostatics_mode(metadata)
         validate_mlx_compatibility(
             metadata,
             require_production=require_production,
             arrays=arrays,
         )
-    except MLXCompatibilityError as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         return ReadinessReport(
             name="artifact",
             status="blocked",
@@ -1018,7 +1046,6 @@ def load_prepared_mlx_artifact(
         require_production=require_production,
         arrays=arrays,
     )
-    _validate_core_shapes(arrays)
     _validate_molecule_identity_metadata(metadata, arrays)
     _validate_electrostatics_arrays(metadata, arrays)
     _validate_requested_term_arrays(metadata, arrays)
@@ -1034,19 +1061,57 @@ def load_prepared_mlx_artifact(
     )
 
 
+def _validate_core_bonded_arrays(
+    arrays: dict[str, np.ndarray],
+    n_atoms: int | None,
+) -> None:
+    # Check original values before any int32 conversion or virtual-site permutation.
+    for name, (width, parameters) in _CORE_BONDED_ARRAYS.items():
+        if name not in arrays:
+            continue
+        indices = np.asarray(arrays[name])
+        if indices.ndim != 2 or indices.shape[1] != width:
+            msg = f"{name} must have shape (n, {width})"
+            raise MLXCompatibilityError(msg)
+        if indices.dtype.kind not in "iu" and (
+            indices.dtype.kind != "f"
+            or not np.all(np.isfinite(indices))
+            or not np.all(indices == np.floor(indices))
+        ):
+            msg = f"{name} must contain finite integer atom indices"
+            raise MLXCompatibilityError(msg)
+        if np.any(indices < 0) or (n_atoms is not None and np.any(indices >= n_atoms)):
+            msg = f"{name} contain atom indices outside [0, atom_count)"
+            raise MLXCompatibilityError(msg)
+        if name in {"bonds", "dihedrals"} and np.any(indices[:, 0] == indices[:, -1]):
+            msg = f"{name} cannot reference the same atom at both endpoints"
+            raise MLXCompatibilityError(msg)
+        for parameter in parameters:
+            if parameter in arrays:
+                _required_vector(arrays, parameter, indices.shape[0], _normalize_term(name))
+
+
 def _validate_core_shapes(arrays: dict[str, np.ndarray]) -> None:
-    n_atoms = int(np.asarray(arrays["positions"]).shape[0])
-    if n_atoms <= 0:
+    # Compatibility reports may provide only a subset of the artifact arrays.
+    if "positions" not in arrays:
+        _validate_core_bonded_arrays(arrays, n_atoms=None)
+        return
+    positions = np.asarray(arrays["positions"])
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        msg = "positions must have shape (n, 3)"
+        raise MLXCompatibilityError(msg)
+    n_atoms = positions.shape[0]
+    if n_atoms == 0:
         msg = "prepared artifact must contain at least one atom"
-        raise ValueError(msg)
+        raise MLXCompatibilityError(msg)
+    _validate_core_bonded_arrays(arrays, n_atoms)
     for name in ["symbols", "atom_names", "atom_types", "masses", "charges", "sigma", "epsilon"]:
-        if np.asarray(arrays[name]).shape != (n_atoms,):
+        if name in arrays and np.asarray(arrays[name]).shape != (n_atoms,):
             msg = f"{name} must have shape ({n_atoms},)"
-            raise ValueError(msg)
-    for name in ["positions", "velocities"]:
-        if np.asarray(arrays[name]).shape != (n_atoms, 3):
-            msg = f"{name} must have shape ({n_atoms}, 3)"
-            raise ValueError(msg)
+            raise MLXCompatibilityError(msg)
+    if "velocities" in arrays and np.asarray(arrays["velocities"]).shape != (n_atoms, 3):
+        msg = f"velocities must have shape ({n_atoms}, 3)"
+        raise MLXCompatibilityError(msg)
     for name in [
         "ligand_mask",
         "receptor_mask",
@@ -1061,11 +1126,7 @@ def _validate_core_shapes(arrays: dict[str, np.ndarray]) -> None:
             and np.asarray(arrays[name]).shape != (n_atoms,)
         ):
             msg = f"{name} must have shape ({n_atoms},)"
-            raise ValueError(msg)
-    normalize_molecule_ids(
-        arrays.get("molecule_ids", np.asarray([], dtype=np.int32)),
-        atom_count=n_atoms,
-    )
+            raise MLXCompatibilityError(msg)
 
 
 def _validate_molecule_identity_metadata(
@@ -1090,8 +1151,6 @@ def _validate_molecule_identity_metadata(
         )
         if value is not None
     }
-    if not declared_counts and not declared_hashes:
-        return
     if len(declared_counts) > 1 or len(declared_hashes) > 1:
         msg = "prepared artifact molecule identity metadata is internally inconsistent"
         raise ValueError(msg)
@@ -1099,8 +1158,10 @@ def _validate_molecule_identity_metadata(
     molecule_ids = normalize_molecule_ids(
         arrays.get("molecule_ids", np.asarray([], dtype=np.int32)),
         atom_count=atom_count,
-        required=True,
+        required=bool(declared_counts or declared_hashes),
     )
+    if not declared_counts and not declared_hashes:
+        return
     actual_count = int(np.max(molecule_ids)) + 1
     actual_hash = molecule_identity_sha256(
         molecule_ids,
@@ -1664,6 +1725,11 @@ def _validate_term_count_metadata(
             )
         ).items()
     }
+    # Normalized reports omit zero counts. An explicitly empty table still
+    # contradicts a declared positive count, unlike an omitted partial input.
+    for name in _CORE_BONDED_ARRAYS:
+        if name in arrays:
+            actual[_normalize_term(name)] = int(np.asarray(arrays[name]).shape[0])
     mismatches = [
         f"{term}:metadata={declared[term]}:arrays={actual_count}"
         for term, actual_count in sorted(actual.items())
@@ -1673,6 +1739,73 @@ def _validate_term_count_metadata(
         joined = ", ".join(mismatches)
         msg = f"prepared artifact term_counts metadata does not match arrays: {joined}"
         raise MLXCompatibilityError(msg)
+
+
+def _checkpoint_force_identity(
+    artifact: PreparedMLXArtifact, *, restraint_k: float, constraint_max_iterations: int
+) -> str:
+    """Identify force and constraint inputs independently of paths and starting state."""
+
+    metadata = artifact.metadata
+    arrays = artifact.arrays
+    electrostatics = _metadata_electrostatics_mode(metadata)
+    pme = (
+        _pme_config_from_artifact(metadata, arrays, required=True)
+        if electrostatics == "pme"
+        else None
+    )
+    settings = {
+        "schema": "mlx-atomistic.checkpoint-forces.v1",
+        "terms": sorted(_metadata_terms(metadata)),
+        "units": None if artifact.unit_system is None else asdict(artifact.unit_system),
+        "electrostatics": electrostatics,
+        "pme": None if pme is None else asdict(pme),
+        "restraint_k": float(restraint_k) if restraint_k > 0 else 0.0,
+        "constraint_max_iterations": (
+            int(constraint_max_iterations) if np.size(arrays.get("constraints", [])) else None
+        ),
+        # Nested settings are already checked as part of the protocol identity.
+        "overrides": {
+            key: metadata[key]
+            for key in (
+                "nonbonded_cutoff",
+                "switch_distance",
+                "gbsa",
+                "custom_force",
+                "lambda_lj",
+                "lambda_electrostatics",
+                "soft_core_lj",
+                "lambda_scaled_nonbonded",
+            )
+            if key in metadata
+        },
+    }
+    digest = hashlib.sha256(canonical_json_bytes(settings))
+    # Checkpoint coordinates and cell replace these initial values. Exclude
+    # descriptive labels and use the resolved PME settings from either storage form.
+    excluded = {
+        "positions",
+        "velocities",
+        "cell_lengths",
+        "cell_matrix",
+        "atom_names",
+        "residue_names",
+        "residue_ids",
+        "chain_ids",
+        "ligand_mask",
+        "receptor_mask",
+        "hmr_original_masses",
+    }
+    if restraint_k <= 0:
+        excluded.update(("reference_positions", "restraint_mask"))
+    for name in sorted(arrays):
+        values = arrays[name]
+        if name in excluded or name.startswith("pme_") or not values.size:
+            continue
+        array = np.ascontiguousarray(values, dtype=str if values.dtype.hasobject else None)
+        digest.update(canonical_json_bytes([name, array.dtype.str, array.shape]))
+        digest.update(memoryview(array).cast("B"))
+    return digest.hexdigest()
 
 
 def build_mlx_system_from_artifact(
@@ -1689,6 +1822,8 @@ def build_mlx_system_from_artifact(
     """Convert a prepared artifact into `MMSystem`, force terms, and constraints."""
 
     arrays = dict(artifact.arrays)
+    _validate_core_shapes(arrays)
+    nonbonded_cutoff = _metadata_nonbonded_cutoff(artifact.metadata)
     requested_terms = _metadata_terms(artifact.metadata)
     layout = _virtual_site_layout(arrays) if "virtual_site" in requested_terms else None
     if layout is not None:
@@ -1726,11 +1861,6 @@ def build_mlx_system_from_artifact(
     )
     protocol_metadata = dict(artifact.metadata.get("protocol_metadata", {}))
     nonbonded_metadata = dict(protocol_metadata.get("nonbonded", {}))
-    nonbonded_cutoff = float(
-        artifact.metadata.get("nonbonded_cutoff")
-        or nonbonded_metadata.get("cutoff")
-        or 10.0
-    )
     switch_distance = artifact.metadata.get("switch_distance")
     if switch_distance is None:
         switch_distance = nonbonded_metadata.get("switch_distance")

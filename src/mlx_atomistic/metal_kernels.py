@@ -18,6 +18,9 @@ device load.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import cache
 from math import isfinite, pi, sqrt
 from typing import NamedTuple
 
@@ -26,8 +29,8 @@ import mlx.core as mx
 from mlx_atomistic.core import as_mx_array
 
 # Kernel body only; mx.fast.metal_kernel generates the signature from the input/output
-# names. ``atomic_outputs=True`` makes every output a ``device atomic<float>*`` -- forces
-# accumulate via atomic_fetch_add; pair_energy is written once per thread to its own slot.
+# names. Atomic output pointers take the requested dtype. Each pair writes its
+# own energy slot, but many interactions may contribute to one atom's force.
 _LJ_FORCE_SOURCE = r"""
     uint t = thread_position_in_grid.x;
     if (t >= (uint)npair[0]) {
@@ -76,6 +79,150 @@ _LJ_FORCE_SOURCE = r"""
     atomic_store_explicit(&pair_energy[t], e, memory_order_relaxed);
 """
 
+# Metal lacks 64-bit atomic addition. A low-word fetch-add tells each writer
+# whether to carry into the high word. Readers run in a separate dispatch, so
+# no writer needs a coherent snapshot of both words. Word 3 counts signed
+# overflows in units of two. Opposite wraps cancel even if writes interleave.
+# Its low bit flags inputs outside the signed 64-bit range, including NaNs.
+# Quantize at 2^-28 for forces and 2^-40 for the much smaller mesh charges.
+_FIXED_SUM_HEADER = r"""
+inline void mlx_atomistic_add_fixed(
+    device atomic<uint>* sums, uint index, float scaled
+) {
+    device atomic<uint>* words = sums + 3u * index;
+    // Inspect the exponent directly so fast math cannot remove the NaN check.
+    if ((as_type<uint>(scaled) & 0x7fffffffu) >= as_type<uint>(0x1p63f)) {
+        atomic_fetch_or_explicit(words + 2, 1u, memory_order_relaxed);
+        return;
+    }
+    long value = long(rint(scaled));
+    uint low = uint(value);
+    uint prior = atomic_fetch_add_explicit(words, low, memory_order_relaxed);
+    uint high = uint(value >> 32) + uint(prior + low < prior);
+    if (high != 0u) {
+        uint old = atomic_fetch_add_explicit(words + 1, high, memory_order_relaxed);
+        uint next = old + high;
+        if (((old ^ next) & (high ^ next) & 0x80000000u) != 0u) {
+            uint wrap = (old >> 31) ? 0xfffffffeu : 2u;
+            atomic_fetch_add_explicit(words + 2, wrap, memory_order_relaxed);
+        }
+    }
+}
+
+inline void mlx_atomistic_add_force(
+    device atomic<uint>* forces, uint index, float value
+) {
+    mlx_atomistic_add_fixed(forces, index, value * 0x1p28f);
+}
+"""
+
+
+@cache
+def _fixed_sum_result_kernel():
+    return mx.fast.metal_kernel(
+        name="fixed_sum_result",
+        input_names=["words", "scale"],
+        output_names=["result"],
+        source=r"""
+            uint i = thread_position_in_grid.x;
+            uint low = words[3u * i];
+            uint high = words[3u * i + 1u];
+            ulong bits = (ulong(high) << 32) | ulong(low);
+            float value = float(as_type<long>(bits));
+            result[i] = words[3u * i + 2u] ? as_type<float>(0x7fc00000u) : value * scale[0];
+        """,
+    )
+
+
+def _fixed_sum_result(words: mx.array, *, fraction_bits: int = 28) -> mx.array:
+    size = words.size // 3
+    (result,) = _fixed_sum_result_kernel()(
+        inputs=[words, mx.array([2.0**-fraction_bits], dtype=mx.float32)],
+        output_shapes=[words.shape[:-1]],
+        output_dtypes=[mx.float32],
+        grid=(size, 1, 1),
+        threadgroup=(min(256, size), 1, 1),
+    )
+    return result
+
+
+@cache
+def _atom_vector_sum_kernel():
+    return mx.fast.metal_kernel(
+        name="atom_vector_sum",
+        input_names=["indices", "vectors", "atom_count"],
+        output_names=["sums"],
+        header=_FIXED_SUM_HEADER,
+        source=r"""
+            uint i = thread_position_in_grid.x;
+            int atom = int(indices[i]);
+            if (atom < 0) atom += int(atom_count[0]);
+            if (uint(atom) >= atom_count[0]) return;
+            for (uint axis = 0; axis < 3; ++axis) {
+                mlx_atomistic_add_force(sums, 3 * atom + axis, vectors[3 * i + axis]);
+            }
+        """,
+        atomic_outputs=True,
+    )
+
+
+_NPT_FORCE_SCATTER = ContextVar("mlx_atomistic_npt_force_scatter", default=False)
+
+
+@contextmanager
+def _npt_force_scatter():
+    """Scope fixed diagnostic sums to NPT. MLX vmap needs the native scatter."""
+
+    token = _NPT_FORCE_SCATTER.set(True)
+    try:
+        yield
+    finally:
+        _NPT_FORCE_SCATTER.reset(token)
+
+
+def _sum_atom_vectors(
+    positions: mx.array,
+    *terms: tuple[mx.array, mx.array],
+) -> mx.array:
+    """Sum indexed three-vectors, including repeated atoms in diagnostic force paths."""
+
+    if (
+        not _NPT_FORCE_SCATTER.get()
+        or positions.dtype != mx.float32
+        or mx.default_device() != mx.gpu
+    ):
+        result = mx.zeros_like(positions)
+        for idx, values in terms:
+            result = result.at[idx].add(values)
+        return result
+    indices = mx.concatenate([idx for idx, _ in terms])
+    if not indices.size:
+        return mx.zeros_like(positions)
+    vectors = mx.concatenate([values for _, values in terms])
+    return _indexed_vector_sum(positions, indices, vectors)
+
+
+@mx.custom_function
+def _indexed_vector_sum(positions: mx.array, indices: mx.array, vectors: mx.array) -> mx.array:
+    """Use fixed-point summation with the same linear derivative as scatter-add."""
+
+    (words,) = _atom_vector_sum_kernel()(
+        inputs=[indices, vectors, mx.array([positions.shape[0]], dtype=mx.uint32)],
+        output_shapes=[(*positions.shape, 3)],
+        output_dtypes=[mx.uint32],
+        grid=(indices.size, 1, 1),
+        threadgroup=(min(256, indices.size), 1, 1),
+        init_value=0,
+    )
+    return _fixed_sum_result(words)
+
+
+@_indexed_vector_sum.vjp
+def _indexed_vector_sum_vjp(primals, cotangent, output):
+    positions, indices, _ = primals
+    return mx.zeros_like(positions), mx.zeros_like(indices), cotangent[indices]
+
+
 _BONDED_FORCE_HEADER = r"""
 struct MLXAtomisticDihedralGeometry {
     float phi;
@@ -104,19 +251,13 @@ float3 mlx_atomistic_bonded_displacement(
 }
 
 void mlx_atomistic_add_bonded_force(
-    device atomic<float>* forces,
+    device atomic<uint>* forces,
     int atom,
     float3 force
 ) {
-    atomic_fetch_add_explicit(
-        &forces[3 * atom + 0], force.x, memory_order_relaxed
-    );
-    atomic_fetch_add_explicit(
-        &forces[3 * atom + 1], force.y, memory_order_relaxed
-    );
-    atomic_fetch_add_explicit(
-        &forces[3 * atom + 2], force.z, memory_order_relaxed
-    );
+    mlx_atomistic_add_force(forces, 3 * atom + 0, force.x);
+    mlx_atomistic_add_force(forces, 3 * atom + 1, force.y);
+    mlx_atomistic_add_force(forces, 3 * atom + 2, force.z);
 }
 
 MLXAtomisticDihedralGeometry mlx_atomistic_dihedral_geometry(
@@ -160,7 +301,7 @@ MLXAtomisticDihedralGeometry mlx_atomistic_dihedral_geometry(
 }
 
 void mlx_atomistic_apply_dihedral_force(
-    device atomic<float>* forces,
+    device atomic<uint>* forces,
     int atom_i,
     int atom_j,
     int atom_k,
@@ -967,21 +1108,9 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
 #ifdef MLX_ATOMISTIC_PAIRS_PER_WORKER
         if (accumulated_i != i) {
             if (accumulated_i >= 0) {
-                atomic_fetch_add_explicit(
-                    &forces[3 * accumulated_i + 0],
-                    accumulated_fx,
-                    memory_order_relaxed
-                );
-                atomic_fetch_add_explicit(
-                    &forces[3 * accumulated_i + 1],
-                    accumulated_fy,
-                    memory_order_relaxed
-                );
-                atomic_fetch_add_explicit(
-                    &forces[3 * accumulated_i + 2],
-                    accumulated_fz,
-                    memory_order_relaxed
-                );
+                mlx_atomistic_add_force(forces, 3 * accumulated_i + 0, accumulated_fx);
+                mlx_atomistic_add_force(forces, 3 * accumulated_i + 1, accumulated_fy);
+                mlx_atomistic_add_force(forces, 3 * accumulated_i + 2, accumulated_fz);
             }
             accumulated_i = i;
             accumulated_fx = 0.0f;
@@ -992,25 +1121,13 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
         accumulated_fy += fy;
         accumulated_fz += fz;
 #else
-        atomic_fetch_add_explicit(
-            &forces[3 * i + 0], fx, memory_order_relaxed
-        );
-        atomic_fetch_add_explicit(
-            &forces[3 * i + 1], fy, memory_order_relaxed
-        );
-        atomic_fetch_add_explicit(
-            &forces[3 * i + 2], fz, memory_order_relaxed
-        );
+        mlx_atomistic_add_force(forces, 3 * i + 0, fx);
+        mlx_atomistic_add_force(forces, 3 * i + 1, fy);
+        mlx_atomistic_add_force(forces, 3 * i + 2, fz);
 #endif
-        atomic_fetch_add_explicit(
-            &forces[3 * j + 0], -fx, memory_order_relaxed
-        );
-        atomic_fetch_add_explicit(
-            &forces[3 * j + 1], -fy, memory_order_relaxed
-        );
-        atomic_fetch_add_explicit(
-            &forces[3 * j + 2], -fz, memory_order_relaxed
-        );
+        mlx_atomistic_add_force(forces, 3 * j + 0, -fx);
+        mlx_atomistic_add_force(forces, 3 * j + 1, -fy);
+        mlx_atomistic_add_force(forces, 3 * j + 2, -fz);
     }
 #ifndef MLX_ATOMISTIC_FORCE_ONLY
     atomic_store_explicit(
@@ -1036,21 +1153,9 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
 #ifdef MLX_ATOMISTIC_PAIRS_PER_WORKER
     }
     if (accumulated_i >= 0) {
-        atomic_fetch_add_explicit(
-            &forces[3 * accumulated_i + 0],
-            accumulated_fx,
-            memory_order_relaxed
-        );
-        atomic_fetch_add_explicit(
-            &forces[3 * accumulated_i + 1],
-            accumulated_fy,
-            memory_order_relaxed
-        );
-        atomic_fetch_add_explicit(
-            &forces[3 * accumulated_i + 2],
-            accumulated_fz,
-            memory_order_relaxed
-        );
+        mlx_atomistic_add_force(forces, 3 * accumulated_i + 0, accumulated_fx);
+        mlx_atomistic_add_force(forces, 3 * accumulated_i + 1, accumulated_fy);
+        mlx_atomistic_add_force(forces, 3 * accumulated_i + 2, accumulated_fz);
     }
 #endif
 """
@@ -3915,12 +4020,12 @@ _SPARSE_PME_CORRECTION_FORCE_ONLY_SOURCE = r"""
     float fx = scalar * dx;
     float fy = scalar * dy;
     float fz = scalar * dz;
-    atomic_fetch_add_explicit(&forces[3 * atom_i + 0], fx, memory_order_relaxed);
-    atomic_fetch_add_explicit(&forces[3 * atom_i + 1], fy, memory_order_relaxed);
-    atomic_fetch_add_explicit(&forces[3 * atom_i + 2], fz, memory_order_relaxed);
-    atomic_fetch_add_explicit(&forces[3 * atom_j + 0], -fx, memory_order_relaxed);
-    atomic_fetch_add_explicit(&forces[3 * atom_j + 1], -fy, memory_order_relaxed);
-    atomic_fetch_add_explicit(&forces[3 * atom_j + 2], -fz, memory_order_relaxed);
+    mlx_atomistic_add_force(forces, 3 * atom_i + 0, fx);
+    mlx_atomistic_add_force(forces, 3 * atom_i + 1, fy);
+    mlx_atomistic_add_force(forces, 3 * atom_i + 2, fz);
+    mlx_atomistic_add_force(forces, 3 * atom_j + 0, -fx);
+    mlx_atomistic_add_force(forces, 3 * atom_j + 1, -fy);
+    mlx_atomistic_add_force(forces, 3 * atom_j + 2, -fz);
 """
 
 _PME_CUTOFF_CORRECTION_VIRIAL_SOURCE = r"""
@@ -4211,11 +4316,7 @@ _PME_ORDER5_SPREAD_SOURCE = r"""
         for (int y_offset = 0; y_offset < 5; y_offset++) {
             int index = (x_row + iy[y_offset]) * nz + z;
             float value = qzx * weights[y_offset].y;
-            atomic_fetch_add_explicit(
-                &charge_grid[index],
-                value,
-                memory_order_relaxed
-            );
+            mlx_atomistic_add_fixed(charge_grid, index, value * 0x1p40f);
         }
     }
 """
@@ -5711,7 +5812,7 @@ def _parameterized_pme_direct_kernel():
                 "pair_coulomb_energy",
             ],
             source=_PARAMETERIZED_PME_DIRECT_SOURCE,
-            header=_ERF_HEADER,
+            header=_FIXED_SUM_HEADER + _ERF_HEADER,
             atomic_outputs=True,
         )
     return _pme_direct_kernel_singleton
@@ -5738,7 +5839,7 @@ def _parameterized_pme_direct_force_only_kernel():
             ],
             output_names=["forces"],
             source=_PARAMETERIZED_PME_DIRECT_FORCE_ONLY_SOURCE,
-            header=_ERF_HEADER,
+            header=_FIXED_SUM_HEADER + _ERF_HEADER,
             atomic_outputs=True,
         )
     return _pme_direct_force_only_kernel_singleton
@@ -5765,7 +5866,7 @@ def _prepared_pme_direct_force_only_kernel():
             ],
             output_names=["forces"],
             source=_PREPARED_PME_DIRECT_FORCE_ONLY_SOURCE,
-            header=_ERF_HEADER,
+            header=_FIXED_SUM_HEADER + _ERF_HEADER,
             atomic_outputs=True,
         )
     return _prepared_pme_direct_force_only_kernel_singleton
@@ -6481,6 +6582,7 @@ def _sparse_pme_correction_force_only_kernel():
             ],
             output_names=["forces"],
             source=_SPARSE_PME_CORRECTION_FORCE_ONLY_SOURCE,
+            header=_FIXED_SUM_HEADER,
             atomic_outputs=True,
         )
     return _sparse_pme_correction_force_only_kernel_singleton
@@ -6512,7 +6614,7 @@ def _parameterized_pme_direct_virial_kernel():
                 "pair_virial",
             ],
             source=_PARAMETERIZED_PME_DIRECT_VIRIAL_SOURCE,
-            header=_ERF_HEADER,
+            header=_FIXED_SUM_HEADER + _ERF_HEADER,
             atomic_outputs=True,
         )
     return _pme_direct_virial_kernel_singleton
@@ -6556,7 +6658,7 @@ def _pme_order5_spread_kernel():
             input_names=["positions", "charges", "inv_cell", "mesh", "counts"],
             output_names=["charge_grid"],
             source=_PME_ORDER5_SPREAD_SOURCE,
-            header=_PME_ORDER5_HEADER,
+            header=_FIXED_SUM_HEADER + _PME_ORDER5_HEADER,
             atomic_outputs=True,
         )
     return _pme_order5_spread_kernel_singleton
@@ -7281,7 +7383,7 @@ def _fused_bonded_force_only_kernel():
             ],
             output_names=["forces"],
             source=_BONDED_FORCE_SOURCE,
-            header=_BONDED_FORCE_HEADER,
+            header=_FIXED_SUM_HEADER + _BONDED_FORCE_HEADER,
             atomic_outputs=True,
         )
     return _fused_bonded_force_only_kernel_singleton
@@ -8852,13 +8954,13 @@ def pme_order5_charge_grid(
     threads = min(256, work_items)
     (charge_grid,) = _pme_order5_spread_kernel()(
         inputs=[positions, charges, inv_cell, mesh, counts],
-        output_shapes=[(grid_size,)],
-        output_dtypes=[mx.float32],
+        output_shapes=[(grid_size, 3)],
+        output_dtypes=[mx.uint32],
         grid=(work_items, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
-    return mx.reshape(charge_grid, normalized_mesh)
+    return mx.reshape(_fixed_sum_result(charge_grid, fraction_bits=40), normalized_mesh)
 
 
 def pme_order5_energy_forces(
@@ -9309,13 +9411,13 @@ def _fused_bonded_force_only(
             mx.array([float(correction_coulomb_constant)], dtype=mx.float32),
             count_array,
         ],
-        output_shapes=[positions.shape],
-        output_dtypes=[mx.float32],
+        output_shapes=[(*positions.shape, 3)],
+        output_dtypes=[mx.uint32],
         grid=(total_count, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
-    return forces
+    return _fixed_sum_result(forces)
 
 
 def _fused_bonded_force_only_prepared(
@@ -9379,13 +9481,13 @@ def _fused_bonded_force_only_prepared(
             correction_coulomb,
             count_array,
         ],
-        output_shapes=[positions.shape],
-        output_dtypes=[mx.float32],
+        output_shapes=[(*positions.shape, 3)],
+        output_dtypes=[mx.uint32],
         grid=(total_count, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
-    return forces
+    return _fixed_sum_result(forces)
 
 
 def fused_lj_forces(
@@ -9632,15 +9734,16 @@ def fused_parameterized_pme_direct_components(
             npair,
         ],
         output_shapes=[
-            (n_atoms, 3),
+            (n_atoms, 3, 3),
             (n_pairs,),
             (n_pairs,),
         ],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        output_dtypes=[mx.uint32, mx.float32, mx.float32],
         grid=(n_pairs, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
+    forces = _fixed_sum_result(forces)
     lj_energy = mx.sum(pair_lj_energy)
     coulomb_energy = mx.sum(pair_coulomb_energy)
     return lj_energy + coulomb_energy, forces, lj_energy, coulomb_energy
@@ -9750,13 +9853,13 @@ def fused_parameterized_pme_direct_components_virial(
                 npair,
             ],
             output_shapes=[
-                (n_atoms, 3),
+                (n_atoms, 3, 3),
                 (n_pairs,),
                 (n_pairs,),
                 (n_pairs, 3),
             ],
             output_dtypes=[
-                mx.float32,
+                mx.uint32,
                 mx.float32,
                 mx.float32,
                 mx.float32,
@@ -9766,6 +9869,7 @@ def fused_parameterized_pme_direct_components_virial(
             init_value=0.0,
         )
     )
+    forces = _fixed_sum_result(forces)
     lj_energy = mx.sum(pair_lj_energy)
     coulomb_energy = mx.sum(pair_coulomb_energy)
     return (
@@ -10037,13 +10141,13 @@ def fused_parameterized_pme_direct_force_only(
             params,
             npair,
         ],
-        output_shapes=[(n_atoms, 3)],
-        output_dtypes=[mx.float32],
+        output_shapes=[(n_atoms, 3, 3)],
+        output_dtypes=[mx.uint32],
         grid=(n_pairs, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
-    return forces
+    return _fixed_sum_result(forces)
 
 
 def _prepared_parameterized_pme_direct_force_only(
@@ -10130,13 +10234,13 @@ def _prepared_parameterized_pme_direct_force_only(
             params,
             npair,
         ],
-        output_shapes=[(n_atoms, 3)],
-        output_dtypes=[mx.float32],
+        output_shapes=[(n_atoms, 3, 3)],
+        output_dtypes=[mx.uint32],
         grid=(worker_count, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
-    return forces
+    return _fixed_sum_result(forces)
 
 
 def _tile_parameterized_pme_direct_force_only(
@@ -11667,10 +11771,10 @@ def fused_sparse_pme_correction_forces(
             mx.array([float(coulomb_constant)], dtype=mx.float32),
             mx.array([pair_count], dtype=mx.int32),
         ],
-        output_shapes=[positions.shape],
-        output_dtypes=[mx.float32],
+        output_shapes=[(*positions.shape, 3)],
+        output_dtypes=[mx.uint32],
         grid=(pair_count, 1, 1),
         threadgroup=(min(256, pair_count), 1, 1),
         init_value=0.0,
     )
-    return forces
+    return _fixed_sum_result(forces)

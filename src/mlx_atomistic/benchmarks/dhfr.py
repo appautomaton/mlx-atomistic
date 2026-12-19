@@ -32,17 +32,21 @@ from mlx_atomistic.benchmarks._paths import (
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_nvt
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig, pme_readiness_report
+from mlx_atomistic.prep._errors import (
+    TopologyImportError,
+    extract_unsupported_term_names,
+)
 from mlx_atomistic.prep.io import save_prepared_system
-from mlx_atomistic.prep.topology_import import TopologyImportError, import_amber_prmtop
+from mlx_atomistic.prep.topology_import import (
+    import_amber_prmtop,
+)
 from mlx_atomistic.runtime import get_runtime_info
 
 COMMAND = default_benchmark_command("dhfr")
 
 DEFAULT_ARTIFACT_ROOT = DHFR_ARTIFACT_ROOT
 AMBER20_JAC_CASE = "dhfr-amber20-jac-pme"
-OPENMM_DHFR_SOLVATED = Path(
-    "vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb"
-)
+OPENMM_DHFR_SOLVATED = Path("vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb")
 OPENMM_5DFR_CASE = "dhfr-5dfr-pme"
 OPENMM_5DFR_ARTIFACT_DIR = Path("results/dhfr-npt-closure/prepared")
 OPENMM_5DFR_PREP_SCRIPT = Path("scripts/prepare_openmm_dhfr_explicit.py")
@@ -209,9 +213,7 @@ def readiness_payload(
         status="blocked" if blocker else "ok",
         blocker=blocker,
         command=COMMAND,
-        raw_output_path=(
-            f"{SAME_WORKLOAD_OUTPUT_ROOT.as_posix()}/mlx-{case_spec.case}.json"
-        ),
+        raw_output_path=(f"{SAME_WORKLOAD_OUTPUT_ROOT.as_posix()}/mlx-{case_spec.case}.json"),
     )
 
 
@@ -246,9 +248,7 @@ def _prepare_payload(
     payload["readiness_only"] = False
     payload["prepare"] = True
     payload["artifact_status"] = "not_attempted"
-    payload["artifact_path"] = str(
-        _artifact_relative_path(case_spec, artifact_root=artifact_root)
-    )
+    payload["artifact_path"] = str(_artifact_relative_path(case_spec, artifact_root=artifact_root))
     payload["required_arrays"] = list(REQUIRED_ARRAYS)
     payload["force_term_required_arrays"] = _force_term_required_arrays(case_spec)
     payload["unsupported_terms"] = []
@@ -516,9 +516,7 @@ def _run_prepared_artifact_runtime(
         steps=steps,
         sample_interval=steps,
         diagnostic_interval=steps,
-        kinetic_energy_scale=(
-            1.0 if unit_system is None else unit_system.kinetic_energy_scale
-        ),
+        kinetic_energy_scale=(1.0 if unit_system is None else unit_system.kinetic_energy_scale),
         force_to_acceleration_scale=(
             1.0 if unit_system is None else unit_system.force_to_acceleration_scale
         ),
@@ -595,17 +593,14 @@ def _run_prepared_artifact_runtime(
             "constraint_max_error": constraint_max_error,
             "force_term_count": len(force_terms),
             "force_terms": [
-                str(getattr(term, "name", type(term).__name__))
-                for term in force_terms
+                str(getattr(term, "name", type(term).__name__)) for term in force_terms
             ],
             "operation": "fixed_cell_nvt_step",
             "precision": "float32",
             "pme_parameters": _runtime_pme_parameters(force_terms),
             "pme_plan": _runtime_pme_plan(force_terms),
             "nonbonded_topology": _runtime_topology_report(force_terms),
-            "neighbor_backend": (
-                None if neighbor_manager is None else neighbor_manager.backend
-            ),
+            "neighbor_backend": (None if neighbor_manager is None else neighbor_manager.backend),
             "neighbor_representation": (
                 None
                 if neighbor_manager is None or neighbor_manager.neighbor_list is None
@@ -637,8 +632,7 @@ def _runtime_neighbor_manager(
     lazy_terms = [
         term
         for term in force_terms
-        if getattr(getattr(term, "topology", None), "nonbonded_pair_policy", None)
-        == "lazy"
+        if getattr(getattr(term, "topology", None), "nonbonded_pair_policy", None) == "lazy"
     ]
     if not lazy_terms:
         return None
@@ -683,8 +677,7 @@ def _runtime_topology_report(force_terms: tuple[Any, ...]) -> dict[str, Any] | N
             continue
         return {
             "pair_policy": topology.nonbonded_pair_policy,
-            "pair_cache_materialized": getattr(topology, "_nonbonded_pairs", None)
-            is not None,
+            "pair_cache_materialized": getattr(topology, "_nonbonded_pairs", None) is not None,
             "nonbonded_pair_count": topology.nonbonded_pair_count,
         }
     return None
@@ -705,12 +698,8 @@ def _prepare_explicit_pme(
     artifact_root: Path,
 ) -> dict[str, Any]:
     is_openmm_5dfr = case_spec.case == OPENMM_5DFR_CASE
-    if (
-        not is_openmm_5dfr
-        and (
-            case_spec.amber_topology_path is None
-            or case_spec.amber_coordinates_path is None
-        )
+    if not is_openmm_5dfr and (
+        case_spec.amber_topology_path is None or case_spec.amber_coordinates_path is None
     ):
         payload.update(
             {
@@ -746,7 +735,10 @@ def _prepare_explicit_pme(
         ValueError,
         FileNotFoundError,
     ) as exc:
-        unsupported_terms = _unsupported_terms_from_error(str(exc))
+        error_arg: TopologyImportError | str = (
+            exc if isinstance(exc, TopologyImportError) else str(exc)
+        )
+        unsupported_terms = _unsupported_terms_from_error(error_arg)
         payload.update(
             {
                 "status": "blocked",
@@ -796,9 +788,7 @@ def _prepare_explicit_pme(
             .get("term_counts", {})
             .get("amber_14_exceptions", 0)
         ),
-        explicit_exception_count=int(
-            np.asarray(arrays["nonbonded_exception_pairs"]).shape[0]
-        ),
+        explicit_exception_count=int(np.asarray(arrays["nonbonded_exception_pairs"]).shape[0]),
     )
     missing_pme_arrays = _missing_arrays(arrays, PME_REQUIRED_ARRAYS)
     blocker = None
@@ -970,12 +960,8 @@ def _array_present(array: np.ndarray | None) -> bool:
     return array is not None and np.asarray(array).size > 0
 
 
-def _unsupported_terms_from_error(message: str) -> list[str]:
-    return [
-        item.removeprefix("unsupported_terms:")
-        for item in message.replace(",", " ").replace(";", " ").split()
-        if item.startswith("unsupported_terms:")
-    ]
+def _unsupported_terms_from_error(error: TopologyImportError | str) -> list[str]:
+    return list(extract_unsupported_term_names(error))
 
 
 def _amber_coordinate_format(path: Path) -> str:
@@ -1067,14 +1053,8 @@ def _case_spec_from_args(args: argparse.Namespace) -> BenchmarkCaseSpec:
         if args.amber_topology is not None or args.amber_coordinates is not None:
             msg = f"{OPENMM_5DFR_CASE} does not accept JAC AMBER inputs"
             raise ValueError(msg)
-        if (
-            args.primary_structure is not None
-            and args.primary_structure != OPENMM_DHFR_SOLVATED
-        ):
-            msg = (
-                f"{OPENMM_5DFR_CASE} requires exactly "
-                f"{OPENMM_DHFR_SOLVATED}"
-            )
+        if args.primary_structure is not None and args.primary_structure != OPENMM_DHFR_SOLVATED:
+            msg = f"{OPENMM_5DFR_CASE} requires exactly {OPENMM_DHFR_SOLVATED}"
             raise ValueError(msg)
         return spec
     amber_topology = args.amber_topology

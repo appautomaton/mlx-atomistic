@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -754,6 +755,77 @@ def test_artifact_electrostatics_modes_are_validated():
     metadata["compatibility_report"]["electrostatics_model"] = "reaction_field"
     with pytest.raises(MLXCompatibilityError, match="unknown electrostatics mode"):
         validate_mlx_compatibility(metadata, require_production=True)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "reason"),
+    [
+        ({"electrostatics_model": "reaction_field"}, "reaction_field"),
+        ({"compatibility_report": {"physical_units": True}}, "units must define"),
+    ],
+)
+def test_artifact_readiness_reports_invalid_metadata_as_blocked(metadata, reason):
+    report = artifact_readiness_report(metadata)
+
+    assert report.status == "blocked"
+    assert reason in report.blockers[0]
+    json.dumps(report.to_dict(), allow_nan=False)
+
+
+def test_artifact_readiness_accepts_partial_inputs():
+    metadata = _production_fixture().metadata.to_json_dict()
+    for arrays in (None, {}, {"bonds": np.asarray([[0.0, 1.0]])}):
+        report = artifact_readiness_report(metadata, arrays=arrays, require_production=True)
+
+        assert report.status == "ready"
+        assert report.metadata["electrostatics_model"] == "cutoff"
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, np.inf, False, True, None, "invalid"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_artifact_rejects_invalid_cutoff_before_build(tmp_path, value, nested):
+    prepared = _production_fixture()
+    save_prepared_system(prepared, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path)
+    metadata = dict(artifact.metadata)
+    metadata["protocol_metadata"] = {"nonbonded": {"cutoff": value if nested else 8.5}}
+    if not nested:
+        metadata["nonbonded_cutoff"] = value
+    (tmp_path / "prepared_system.json").write_text(json.dumps(metadata))
+
+    report = artifact_readiness_report(metadata)
+    assert report.status == "blocked"
+    assert "cutoff" in report.blockers[0]
+    with pytest.raises(MLXCompatibilityError, match="cutoff"):
+        load_prepared_mlx_artifact(tmp_path)
+    with pytest.raises(MLXCompatibilityError, match="cutoff"):
+        build_mlx_system_from_artifact(replace(artifact, metadata=metadata))
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, 10.0),
+        ({"protocol_metadata": {"nonbonded": {"cutoff": 8.5}}}, 8.5),
+        (
+            {
+                "nonbonded_cutoff": 9.0,
+                "protocol_metadata": {"nonbonded": {"cutoff": 8.5}},
+            },
+            9.0,
+        ),
+    ],
+)
+def test_artifact_cutoff_default_and_precedence(tmp_path, overrides, expected):
+    save_prepared_system(_production_fixture(), tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path)
+
+    system, terms, _ = build_mlx_system_from_artifact(
+        replace(artifact, metadata=artifact.metadata | overrides)
+    )
+
+    assert system.topology.nonbonded_cutoff == expected
+    assert terms[-1].cutoff == expected
 
 
 def test_artifact_required_pme_term_requires_config():
@@ -1552,6 +1624,54 @@ def _drop_npz_array(artifact_dir, name):
             if array_name != name
         }
     np.savez_compressed(npz_path, **payload)
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "reason"),
+    [
+        ("positions", np.asarray(0.0), "shape"),
+        ("velocities", np.ones(3), "shape"),
+        ("masses", np.ones(1), "shape"),
+        ("bonds", np.asarray([[0, 2]]), "outside"),
+        ("bonds", np.asarray([[0, 2**32 + 1]], dtype=np.int64), "outside"),
+        ("bonds", np.asarray([[0, 1.25]]), "integer"),
+        ("bonds", np.asarray([[0, np.nan]]), "integer"),
+        ("bonds", np.asarray([[False, True]]), "integer"),
+        ("bonds", np.asarray([[0, 0]]), "same atom"),
+        ("angles", np.asarray([[0, -1, 1]]), "outside"),
+        ("angles", np.empty((0, 2), dtype=np.int32), "shape"),
+        ("dihedrals", np.asarray([0, 1, 0, 1]), "shape"),
+        ("dihedrals", np.asarray([[0, 1, 0, 2]]), "outside"),
+        ("bond_k", np.asarray([1.0, 1.0]), "shape"),
+        ("bond_length", np.asarray([np.nan]), "finite"),
+    ],
+)
+def test_core_artifact_arrays_fail_before_index_conversion(tmp_path, name, value, reason):
+    save_prepared_system(_production_fixture(), tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path)
+    arrays = artifact.arrays | {name: value}
+    _replace_npz_array(tmp_path, name, value)
+
+    report = artifact_readiness_report(artifact.metadata, arrays=arrays)
+    assert report.status == "blocked"
+    assert name in report.blockers[0]
+    assert reason in report.blockers[0]
+    with pytest.raises(MLXCompatibilityError, match=reason):
+        validate_mlx_compatibility(artifact.metadata, arrays=arrays)
+    with pytest.raises(MLXCompatibilityError, match=reason):
+        load_prepared_mlx_artifact(tmp_path)
+    with pytest.raises(MLXCompatibilityError, match=reason):
+        build_mlx_system_from_artifact(replace(artifact, arrays=arrays))
+
+
+def test_empty_core_array_cannot_hide_declared_term_count():
+    metadata = {"compatibility_report": {"term_counts": {"bonds": 1}}}
+    arrays = {"bonds": np.empty((0, 2), dtype=np.int32)}
+
+    report = artifact_readiness_report(metadata, arrays=arrays)
+
+    assert report.status == "blocked"
+    assert "harmonic_bond:metadata=1:arrays=0" in report.blockers[0]
 
 
 def test_required_rb_artifact_fails_when_coefficient_array_missing(tmp_path):

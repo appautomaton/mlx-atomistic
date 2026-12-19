@@ -400,9 +400,7 @@ def test_production_pme_checkpoint_split_matches_uninterrupted_run(tmp_path):
         assert plan["reuse_count"] > 0
 
 
-def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path):
-    from mlx_atomistic.prep.runner import run_mlx
-
+def _npt_checkpoint_case(mode="anisotropic"):
     source = _production_pme_checkpoint_fixture()
     prepared = replace(
         source,
@@ -411,7 +409,7 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
     protocol_overrides = {
         "ensemble": "NPT",
         "proof_mode": "short_npt",
-        "barostat": "anisotropic",
+        "barostat": "monte_carlo" if mode == "isotropic" else mode,
         "npt_barostat": True,
     }
     common = {
@@ -424,7 +422,7 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
         "seed": 29,
         "pressure_atm": 1.0,
         "barostat_interval": 2,
-        "barostat_mode": "anisotropic",
+        "barostat_mode": mode,
         "barostat_axes": (True, True, True),
         "barostat_max_log_volume_scale": 0.001,
         "restraint_k": 0.0,
@@ -433,6 +431,14 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
         "eager_nonbonded_pair_limit": 0,
         "protocol_overrides": protocol_overrides,
     }
+    return prepared, common
+
+
+@pytest.mark.parametrize("mode", ["isotropic", "anisotropic", "membrane"])
+def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path, mode):
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, common = _npt_checkpoint_case(mode)
     continuous = run_mlx(
         prepared,
         out=tmp_path / "npt-continuous.npz",
@@ -479,7 +485,7 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
     continuous_record = load_npz_trajectory(tmp_path / "npt-continuous.npz")
     assert continuous_record.metadata["pressure_atm"] == 1.0
     assert continuous_record.metadata["barostat_interval"] == 2
-    assert continuous_record.metadata["barostat_mode"] == "anisotropic"
+    assert continuous_record.metadata["barostat_mode"] == mode
     assert continuous_record.metadata["barostat_axes"] == [True, True, True]
     protocol_identity = continuous_record.metadata["protocol_identity"]
     assert protocol_identity["kind"] == "project_defined_validation"
@@ -487,6 +493,7 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
     assert protocol_identity["source_protocol_resolved"]["ensemble"] == "NVT"
     assert protocol_identity["validation_protocol"]["ensemble"] == "NPT"
     assert protocol_identity["validation_protocol_resolved"]["ensemble"] == "NPT"
+    assert protocol_identity["validation_protocol_resolved"]["barostat_mode"] == mode
     assert protocol_identity["protocol_diff"]["ensemble"] == {
         "source": None,
         "validation": "NPT",
@@ -518,15 +525,21 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
     assert resumed_checkpoint.cell_history_cursor == 6
     np.testing.assert_array_equal(
         first_checkpoint.molecule_ids,
-        np.zeros((source.atom_count,), dtype=np.int32),
+        prepared.molecule_ids,
     )
     assert resumed_checkpoint.barostat["attempts"] == continuous.barostat_attempts
     assert resumed_checkpoint.barostat["final_pme_plan_fingerprints"]
+    assert resumed_checkpoint.barostat["final_pme_plan_fingerprints"] == (
+        continuous.barostat_metadata["final_pme_plan_fingerprints"]
+    )
+    np.testing.assert_array_equal(resumed_record.sampled_positions[0], first_checkpoint.positions)
+    np.testing.assert_array_equal(resumed_record.sampled_velocities[0], first_checkpoint.velocities)
     for result in (continuous, first, resumed):
         assert result.nonbonded_report["fixed_cell"] is False
         assert result.nonbonded_report["pme_execution_plan_count"] == 1
         assert np.all(np.isfinite(np.asarray(result.pressure)))
 
+    other_mode = "anisotropic" if mode == "isotropic" else "isotropic"
     with pytest.raises(ValueError, match="protocol identity"):
         run_mlx(
             prepared,
@@ -535,13 +548,197 @@ def test_production_pme_npt_checkpoint_split_matches_uninterrupted_run(tmp_path)
             steps=1,
             **{
                 **common,
-                "barostat_mode": "isotropic",
+                "barostat_mode": other_mode,
                 "protocol_overrides": {
-                    **protocol_overrides,
-                    "barostat": "monte_carlo",
+                    **common["protocol_overrides"],
+                    "barostat": other_mode,
                 },
             },
         )
+
+
+def test_npt_resume_uses_saved_force_and_preserves_neighbor_cursor(tmp_path, monkeypatch):
+    import mlx_atomistic.md as md
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    options["neighbor_check_interval"] = 7
+    split = tmp_path / "split.npz"
+    reference = tmp_path / "continuous.npz"
+    restarted = tmp_path / "restarted.npz"
+    continuous = run_mlx(prepared, steps=3, checkpoint_out=reference, **options)
+    first = run_mlx(prepared, steps=2, checkpoint_out=split, **options)
+
+    # Exaggerate the rounding difference between a diagnostic force and the
+    # force committed by the barostat. Only the diagnostic energy should change.
+    make_evaluator = md._make_energy_forces_by_term_evaluator
+
+    def make_probe(*args, **kwargs):
+        evaluate = make_evaluator(*args, **kwargs)
+
+        def probe(positions):
+            energy, forces, terms, virial = evaluate(positions)
+            return energy + 1.0, forces + 10.0, terms, virial
+
+        return probe
+
+    monkeypatch.setattr(md, "_make_energy_forces_by_term_evaluator", make_probe)
+    resumed = run_mlx(
+        prepared, steps=1, resume_checkpoint=split, checkpoint_out=restarted, **options
+    )
+    np.testing.assert_array_equal(resumed.potential_energy[0], first.potential_energy[-1] + 1.0)
+    for name in ("positions", "velocities", "forces"):
+        np.testing.assert_array_equal(
+            getattr(resumed.final_state, name), getattr(continuous.final_state, name)
+        )
+    expected = load_simulation_checkpoint(reference)
+    observed = load_simulation_checkpoint(restarted)
+    assert observed.neighbor_state == expected.neighbor_state
+    np.testing.assert_array_equal(
+        observed.neighbor_reference_positions, expected.neighbor_reference_positions
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "delta", "message"),
+    [
+        ("forces", 1.0, "boundary checksum"),
+        ("forces", np.nan, "forces must be finite"),
+        ("positions", 1.0, "boundary checksum"),
+        ("neighbor_reference_positions", 1.0, "boundary checksum"),
+    ],
+)
+def test_npt_resume_rejects_corrupted_force_boundary(tmp_path, field, delta, message):
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "split.npz"
+    run_mlx(prepared, steps=2, checkpoint_out=checkpoint, **options)
+    with np.load(checkpoint, allow_pickle=False) as data:
+        arrays = dict(data)
+    arrays[field][0, 0] += delta
+    np.savez(checkpoint, **arrays)
+    with pytest.raises(ValueError, match=message):
+        run_mlx(prepared, steps=1, resume_checkpoint=checkpoint, **options)
+
+
+def test_npt_resume_recomputes_forces_for_legacy_checkpoint(tmp_path):
+    from mlx_atomistic.io import _decode_npz_json, _encode_npz_json
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "split.npz"
+    first = run_mlx(prepared, steps=2, checkpoint_out=checkpoint, **options)
+    with np.load(checkpoint, allow_pickle=False) as data:
+        arrays = dict(data)
+    metadata = _decode_npz_json(arrays["metadata_json"])
+    del metadata["npt_boundary_sha256"]
+    arrays["metadata_json"] = _encode_npz_json(metadata)
+    arrays["forces"].fill(1e6)
+    np.savez(checkpoint, **arrays)
+    resumed = run_mlx(prepared, steps=0, resume_checkpoint=checkpoint, **options)
+    np.testing.assert_allclose(
+        resumed.final_state.forces, first.final_state.forces, rtol=1e-5, atol=1e-5
+    )
+
+
+@pytest.mark.parametrize("field", ["charges", "bond_k", "constraint_distance", "pme_alpha"])
+def test_npt_resume_rejects_changed_force_inputs(tmp_path, field):
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "step3.npz"
+    run_mlx(prepared, steps=3, checkpoint_out=checkpoint, **options)
+    changed = replace(prepared, **{field: getattr(prepared, field) * 2})
+    if field == "pme_alpha":
+        changed = replace(
+            changed,
+            metadata=replace(
+                changed.metadata,
+                pme_config={**prepared.metadata.pme_config, "alpha": float(changed.pme_alpha[0])},
+            ),
+        )
+    out = tmp_path / "resumed.npz"
+    with pytest.raises(ValueError, match="force identity|PME plan"):
+        run_mlx(changed, steps=1, resume_checkpoint=checkpoint, out=out, **options)
+    assert not out.exists()
+
+
+def test_run_mlx_rejects_conflicting_barostat_mode(tmp_path):
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    out = tmp_path / "conflict.npz"
+    with pytest.raises(ValueError, match="barostat mode"):
+        run_mlx(prepared, steps=2, out=out, **{**options, "barostat_mode": "membrane"})
+    assert not out.exists()
+
+
+def test_npt_resume_accepts_equivalent_mode_and_reloaded_artifact(tmp_path):
+    from mlx_atomistic.prep.io import save_prepared_system
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "step3.npz"
+    save_prepared_system(prepared, tmp_path)
+    run_mlx(prepared, steps=3, checkpoint_out=checkpoint, **options)
+    resumed = run_mlx(
+        tmp_path, steps=1, resume_checkpoint=checkpoint, **{**options, "barostat_mode": "aniso"}
+    )
+    assert resumed.final_state.step == 4
+    assert resumed.barostat_metadata["mode"] == "anisotropic"
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("force_identity_sha256", "force identity"),
+        ("protocol_identity", "protocol identity"),
+        ("final_pme_plan_fingerprints", "PME plan"),
+    ],
+)
+def test_npt_resume_requires_persisted_identity(tmp_path, field, message):
+    from mlx_atomistic.io import _decode_npz_json, _encode_npz_json
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared, options = _npt_checkpoint_case()
+    checkpoint = tmp_path / "step3.npz"
+    run_mlx(prepared, steps=3, checkpoint_out=checkpoint, **options)
+    with np.load(checkpoint, allow_pickle=False) as data:
+        arrays = dict(data)
+    key = "barostat_json" if field == "final_pme_plan_fingerprints" else "metadata_json"
+    payload = _decode_npz_json(arrays[key])
+    del payload[field]
+    arrays[key] = _encode_npz_json(payload)
+    np.savez(checkpoint, **arrays)
+    assert load_simulation_checkpoint(checkpoint).step == 3
+    with pytest.raises(ValueError, match=message):
+        run_mlx(prepared, steps=1, resume_checkpoint=checkpoint, **options)
+
+
+def test_checkpoint_force_identity_excludes_starting_state_and_tracks_restraints(tmp_path):
+    from mlx_atomistic.prep.runner import run_mlx
+
+    prepared = _production_pme_checkpoint_fixture()
+    options = dict(
+        require_production=True,
+        minimize_steps=0,
+        equilibration_steps=0,
+        eager_nonbonded_pair_limit=0,
+        restraint_k=1.0,
+    )
+    checkpoint = tmp_path / "step3.npz"
+    prepared = replace(prepared, restraint_mask=np.asarray([True, False, False]))
+    run_mlx(prepared, steps=3, checkpoint_out=checkpoint, **options)
+    moved = replace(
+        prepared,
+        positions=prepared.positions + 0.1,
+        velocities=prepared.velocities + 0.1,
+        metadata=replace(prepared.metadata, created_at="relocated"),
+    )
+    assert run_mlx(moved, steps=1, resume_checkpoint=checkpoint, **options).final_state.step == 4
+    with pytest.raises(ValueError, match="force identity"):
+        run_mlx(moved, steps=1, resume_checkpoint=checkpoint, **{**options, "restraint_k": 2.0})
 
 
 @pytest.mark.parametrize(
@@ -1093,3 +1290,45 @@ def test_validate_resume_checkpoint_rejects_mismatched_npt_barostat_parameters(o
     kwargs.update(overrides)
     with pytest.raises(ValueError, match=match):
         _validate_resume_checkpoint(checkpoint, **kwargs)
+
+
+@pytest.mark.gpu
+def test_metal_order5_npt_replays_diagnostics_and_forces_across_checkpoint(tmp_path, monkeypatch):
+    import mlx.core as mx
+
+    from mlx_atomistic.prep.runner import run_mlx
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+    with mx.stream(mx.gpu):
+        prepared, common = _npt_checkpoint_case()
+        prepared = replace(
+            prepared,
+            metadata=replace(
+                prepared.metadata,
+                pme_config={**prepared.metadata.pme_config, "assignment_order": 5},
+            ),
+            pme_assignment_order=np.asarray([5], dtype=np.int32),
+        )
+        checkpoint = tmp_path / "npt-metal.npz"
+        full = run_mlx(prepared, steps=8, **common)
+        first = run_mlx(prepared, steps=4, checkpoint_out=checkpoint, **common)
+        last = run_mlx(prepared, steps=4, resume_checkpoint=checkpoint, **common)
+        for name in ("positions", "velocities", "forces"):
+            np.testing.assert_array_equal(
+                getattr(full.final_state, name), getattr(last.final_state, name)
+            )
+        for name in (
+            "sampled_positions",
+            "sampled_velocities",
+            "cell_history",
+            "total_energy",
+            "pressure_tensor",
+            "virial_tensor",
+        ):
+            joined = np.concatenate([getattr(first, name), getattr(last, name)[1:]])
+            np.testing.assert_array_equal(getattr(full, name), joined)
+        assert full.barostat_metadata["proposal_history"] == (
+            last.barostat_metadata["proposal_history"]
+        )

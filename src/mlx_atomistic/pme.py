@@ -22,6 +22,7 @@ from mlx_atomistic.neighbors import NeighborBlocks
 from mlx_atomistic.nonbonded import (
     FORCE_EVALUATION_SCOPES,
     ForceScopeReport,
+    _MoleculeReduction,
     normalize_force_scope,
     normalize_molecule_ids,
 )
@@ -1301,22 +1302,10 @@ def _pme_coulomb_reciprocal_energy_forces_virial(
     if np.array_equal(ids, np.arange(particle_count, dtype=np.int32)):
         reciprocal_virial = mx.diag(atomic_diagonal)
     else:
-        molecule_count = int(np.max(ids)) + 1
-        molecule_index = mx.array(ids, dtype=mx.int32)
-        counts = (
-            mx.zeros((molecule_count,), dtype=original_positions.dtype)
-            .at[molecule_index]
-            .add(mx.ones((particle_count,), dtype=original_positions.dtype))
-        )
-        centers = (
-            mx.zeros((molecule_count, 3), dtype=original_positions.dtype)
-            .at[molecule_index]
-            .add(original_positions)
-            / counts[:, None]
-        )
+        reduction = _MoleculeReduction.from_ids(ids, dtype=original_positions.dtype)
+        centers = reduction.centers_by_atom(original_positions)
         molecular_correction = mx.sum(
-            reciprocal_forces
-            * (centers[molecule_index] - original_positions),
+            reciprocal_forces * (centers - original_positions),
             axis=0,
         )
         reciprocal_virial = mx.diag(

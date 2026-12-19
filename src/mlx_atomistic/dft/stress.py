@@ -15,7 +15,7 @@ from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
 @dataclass(frozen=True)
 class StressResult:
-    """Diagonal orthorhombic stress estimate."""
+    """Compression-positive diagonal stress and its mean hydrostatic pressure."""
 
     stress: mx.array
     pressure: float
@@ -40,7 +40,18 @@ def finite_difference_stress(
     xc_functional: ExchangeCorrelationFunctional | None = None,
     displacement: float = 1e-3,
 ) -> StressResult:
-    """Estimate diagonal stress by finite-differencing orthorhombic cell lengths."""
+    """Estimate compression-positive stress by varying one cell length at a time.
+
+    Args:
+        system: Orthorhombic system whose centers follow the cell strain.
+        config: SCF settings shared by all six calculations.
+        xc_functional: Exchange-correlation functional for each strained system.
+        displacement: Positive change in length used for central differences.
+
+    Returns:
+        The diagonal stresses and their mean, the pressure ``-dE/dV`` under
+        uniform scaling. Both use the periodic solver's sign convention.
+    """
 
     if displacement <= 0.0:
         msg = "displacement must be positive"
@@ -80,7 +91,7 @@ def finite_difference_stress(
         )
     return StressResult(
         stress=mx.array(stress.astype(np.float32)),
-        pressure=float(-np.mean(stress)),
+        pressure=float(np.mean(stress)),
         displacement=displacement,
         samples=tuple(samples),
     )

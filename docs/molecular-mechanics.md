@@ -96,20 +96,75 @@ independent LJ/Coulomb 1-4 scaling, and reports component energies as
 
 ## Force-Field Imports
 
-The optional prep layer exposes native accepted-subset importers:
+The native importers in `mlx_atomistic.prep` return a `PreparedSystem`. They
+accept AMBER topology and restart files, CHARMM PSF files with parameters
+and coordinates, or a GROMACS topology with GRO coordinates. Expand GROMACS
+preprocessor directives before import.
+
+This example uses the small periodic GROMACS fixture from the checkout.
+The importer converts GRO distances from nanometers to angstroms. Specify
+the real-space cutoff in the prepared system's length unit.
 
 ```python
 from mlx_atomistic.prep import (
-    import_amber_prmtop,
-    import_charmm_psf,
+    build_mlx_simulation_bundle,
+    configure_prepared_pme,
     import_gromacs_top_gro,
 )
+
+prepared = import_gromacs_top_gro(
+    top_path="tests/fixtures/gromacs/native-mini.top",
+    gro_path="tests/fixtures/gromacs/native-mini.gro",
+)
+periodic = configure_prepared_pme(prepared, cutoff=9.0)
+bundle = build_mlx_simulation_bundle(periodic)
+config = bundle.simulation_config(dt=0.001, steps=2)
 ```
 
-These importers produce prepared-system artifacts for AMBER `prmtop`/`inpcrd`,
-CHARMM PSF/parameter, and GROMACS `.top`/`.gro` inputs. The production artifact
-gate remains fail-closed for unsupported terms such as virtual sites, advanced
-water models, polarizable terms, or incomplete PME metadata.
+`configure_prepared_pme` returns a new system and requires an orthorhombic
+cell. The cutoff must fit within half the shortest box length. The bundle
+provides the system, force terms, constraints and units. For molecular NPT,
+pass `molecule_ids=bundle.system.molecule_ids` to `simulate_npt` so each
+molecule moves as a unit during a volume proposal. The
+[production artifact checks](./production-md.md#production-artifact-contract)
+apply separately.
+
+Catch `mlx_atomistic.prep.TopologyImportError` for import failures. Use
+`category` and `codes` to distinguish missing files, malformed records and
+unsupported terms. The exception carries `path`, `line_number` and `section`
+when available. Existing reports can continue to use `blocker_string`.
+
+### Import checks on large inputs
+
+`current-verified` on 2026-12-19. At `6771298`, AMBER topology records
+are converted as they are read, keeping the source line available for
+errors. Each section must declare its format before data. Duplicate
+sections and duplicate format directives raise `TopologyImportError`.
+The CHARMM PSF reader checks charge and mass without allocating
+a NumPy array per atom. For each input below, all 75 prepared arrays
+matched `88f8c52` in name, dtype, shape and bytes. The comparison covered
+ten source files. It checks compatibility with the earlier importer.
+
+`project-derived` timings on an M5 Max in Low Power Mode. Four fresh CPU
+processes per revision imported all four systems in the order shown.
+The revisions ran in order BAABABBA, with A at `88f8c52` and B at `6771298`.
+Each value is a median. Timing covers the public import calls and excludes
+interpreter startup and fingerprinting.
+
+| System | Atoms | A | B |
+| --- | ---: | ---: | ---: |
+| AMBER JAC | 23,558 | 0.370 s | 0.289 s |
+| AMBER FactorIX | 90,906 | 1.453 s | 1.033 s |
+| AMBER Cellulose | 408,609 | 9.905 s | 7.176 s |
+| CHARMM GPCRmd 729 | 92,001 | 2.229 s | 2.159 s |
+| Sum of import times per process | | 13.946 s | 10.643 s |
+
+Median process peak resident memory fell from 1.216 to 1.001 GB. A prior
+comparison at `7a8df14` had reached 1.748 GB while holding both raw tokens
+and parsed values. The local source hashes, outputs and timings are in
+`results/validation-d29dba3/imports/`. These measurements cover file
+import only. [MD timings](./benchmarks/md-performance-decisions-m5max.md#dhfr-npt-integration-check)
+are measured separately.
 
 ## Energy Decomposition
 

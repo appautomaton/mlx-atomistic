@@ -103,16 +103,113 @@ The committed contract currently reports:
   summaries do not retain exact calculation and runtime fingerprints;
 - `production_envelope_verified = false`.
 
-The current Mg-q10/O-q6 feasibility point used the two-atom primitive cell, a
+The historical-frozen Mg-q10/O-q6 feasibility point used the two-atom primitive cell, a
 36-cubed FFT grid, eight occupied bands, and point-group density reconstruction.
 It took `39.892 s`, used `63,770,520` peak temporary bytes, and stopped after 80
 SCF iterations with a `3.5695e-6` direct orbital residual above the locked
 `2e-6` limit. A continuation seeded from that final density and using direct
 Rayleigh-quotient refinement improved the residual to `3.0126e-6` without an
 extra Hamiltonian application, but it also reached 80 iterations and remained
-outside the gate. The remaining blocker is orthogonal subspace convergence,
-not stale projected eigenvalues. The fail-early policy therefore skipped the
-matched full-mesh oracle and seven-point q10 EOS.
+outside the gate. That study stopped before the full-mesh comparison and
+seven-point q10 EOS.
+
+### MgO q10 central point after the Davidson correction
+
+`current-verified` at `6eb460a` on Apple M5 Max, 2026-12-19. Tight Davidson
+iterations use Hermitian symmetry to compute weak couplings from retained
+Hamiltonian actions. Before direct validation, the solver reorthonormalizes
+orbitals reused from the previous SCF iteration.
+
+Two cold reduced-mesh runs each converged in 15 iterations with a maximum
+direct orbital residual of `1.986623e-6`. The matched full mesh converged in
+18 iterations at `1.997418e-6`. Both met the unchanged `2e-6` limit. Their
+energy difference was `3.826013e-7 Ha/atom`, below the `5e-5 Ha/atom` limit.
+This diagnostic covers one volume at 40 Ha. The subsequent seven-volume
+comparison below rejected this profile. The locked transferability matrix
+retains its original evidence.
+
+The raw reports and their SHA-256 digests are under
+`results/dft-mgo-transferability/6eb460a-central/` in the local checkout.
+The workload fingerprint is
+`74453bf759a19229384de6bbd101c17921531c6d93d0e361e5366904a50d6cf1` and
+the runtime fingerprint is
+`a33608cbc42810c9e097cc86945853c91d0818455ecd6c0a3c957658aa9b485c`.
+To repeat the two profiles serially with the same prepared workload, use
+an empty output directory for each report and its density file.
+
+```bash
+for profile in q10-primitive-c40-k4 q10-primitive-c40-k4-full; do
+  uv run --locked python -m mlx_atomistic.benchmarks.dft_mgo eos-point \
+    --manifest results/dft-mgo-transferability/workload-v2/manifest.json \
+    --profile "$profile" --volume-index 3 \
+    --out "results/mgo-check/$profile/report.json" --json
+done
+```
+
+Check `numerical_passed` in both reports before comparing energies.
+
+### MgO q10 seven-volume result
+
+`current-verified` on Apple M5 Max, 2026-12-19. The registered primitive
+Mg-q10/O-q6 profile **failed the equation-of-state comparison**. All seven
+cold reduced-mesh calculations passed the numerical checks in 15–17 SCF
+iterations. The full central mesh took 18 iterations. Peak physical memory
+across the eight isolated processes was 1.872 GB. The reduced and full
+meshes agreed to `3.826e-7 Ha/atom` at the center and `6.096e-7 Ha/atom`
+in a separate check at the anomalous volume index 4. Both differences
+were below the locked `5e-5 Ha/atom` limit.
+
+The fit had an RMS residual of `56.50 meV/atom`. Its Δ against the
+all-electron PBE reference was `70.25 meV/atom` against a `3 meV/atom`
+limit. The bulk modulus and its pressure derivative ran into opposite fit
+bounds and failed their relative-error limits. Do not use these fitted
+values as material properties.
+
+`project-derived` sensitivity check. Each column below uses its own
+central energy as zero. The last two columns cover just three volumes
+and a matched full-mesh center each.
+
+| Volume index | 40 Ha, 36³ FFT (meV/atom) | 40 Ha, 48³ FFT (meV/atom) | 50 Ha, 48³ FFT (meV/atom) |
+| --- | ---: | ---: | ---: |
+| 3 | 0.00 | 0.00 | 0.00 |
+| 4 | −139.20 | −139.25 | +20.56 |
+| 5 | −30.51 | −30.61 | +168.54 |
+
+Refining the FFT grid alone preserved the dip. The relative energies
+changed sharply with the plane-wave cutoff. A cutoff convergence study
+is needed before selecting a new profile.
+
+`current-verified` force diagnostic at `46690fe`. With Mg displaced by
+`0.05 bohr` along x at volume index 3, three cold full-mesh calculations
+gave an analytic Mg-x force of `−0.00152444 Ha/bohr` and a centered
+finite difference of `−0.00149037 Ha/bohr` at ±0.01 bohr. The absolute
+error of `3.407e-5 Ha/bohr` passed the `1e-4` component limit. The
+analytic forces summed to `+0.003479 Ha/bohr` along x. This imbalance
+needs investigation. The single-component check leaves full force
+validation open.
+
+`source` identities. Both calculations used the workload fingerprint
+above and runtime
+`c94d21a2976999eb7b63ba73b6fbb811ae3236c4f6f38148d3ef0696a0acb998`.
+The local reports are in `results/validation-d29dba3/` under `mgo/`,
+`mgo-vol4-oracle/`, `grid48-c40/`, `grid48-c50/` and `q10-force/`.
+To repeat the registered checks, run the commands separately from the
+repository root. The EOS command at `7a8df14` writes `report.json` and
+exits with status 1 for the rejected curve.
+
+```bash
+manifest=results/dft-mgo-transferability/workload-v2/manifest.json
+out=results/mgo-q10-check
+MLX_ATOMISTIC_DEVICE=gpu uv run --locked python -m mlx_atomistic.benchmarks.dft_mgo \
+  validate-q10-eos --manifest "$manifest" --out "$out/eos" --json
+
+MLX_ATOMISTIC_DEVICE=gpu uv run --locked python scripts/run_bounded_process.py \
+  --max-bytes 40000000000 --timeout-seconds 1800 --trace-out "$out/force/memory.json" \
+  -- .venv/bin/python -m mlx_atomistic.benchmarks.dft_mgo_q10_forces \
+  --manifest "$manifest" --out "$out/force/report.json"
+```
+
+### Other transferability checks
 
 The primitive geometry and reciprocal-basis transform remain valid. A future
 MgO candidate may use a v2 point-group mesh only after a matched full-versus-

@@ -1532,10 +1532,15 @@ class _PeriodicSCFController:
                     previous_states.get(point_index),
                 ),
                 observer=self.setup.observer,
+                # Repeated complex64 rotations can leave a warm start within
+                # the rank guard but outside the final residual tolerance.
+                # Refresh its Gram matrix before direct validation.
                 trial_is_orthonormal=(
                     previous_states.get(point_index) is None
-                    or self.setup.resumed
-                    or iteration > self.progress.iteration_start
+                    or (
+                        not require_direct_validation
+                        and (self.setup.resumed or iteration > self.progress.iteration_start)
+                    )
                 ),
                 require_direct_validation=require_direct_validation,
                 capture_orbital_density=capture_orbital_density,

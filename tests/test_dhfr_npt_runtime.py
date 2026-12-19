@@ -18,6 +18,37 @@ def _workload(*, steps=runtime.BASELINE_STEPS):
     )
 
 
+def test_runtime_applies_npt_as_a_validation_protocol(monkeypatch, tmp_path):
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+    from mlx_atomistic.prep.runner import _protocol_with_overrides
+
+    v1 = runner._load_v1_runner()
+    prepared = synthetic_prepared_system()
+    workload = _workload()
+    captured = {}
+
+    def capture(source, **kwargs):
+        assert source is prepared
+        _, identity = _protocol_with_overrides(
+            source.metadata.protocol_metadata, kwargs.get("protocol_overrides")
+        )
+        captured.update(identity)
+
+    monkeypatch.setattr(v1, "run_mlx", capture)
+    v1._run_mlx_npt(
+        prepared,
+        workload=workload["protocol"],
+        seed=workload["seed"],
+        out=tmp_path / "trajectory.npz",
+        checkpoint_out=tmp_path / "checkpoint.npz",
+        steps=workload["steps"],
+    )
+    assert captured["kind"] == "project_defined_validation"
+    assert captured["source_protocol_resolved"]["ensemble"] == "NVT"
+    assert captured["validation_protocol_resolved"]["ensemble"] == "NPT"
+    assert captured["validation_protocol_resolved"]["barostat_mode"] == "anisotropic"
+
+
 def _worker(tmp_path, *, engine="openmm", steps=runtime.BASELINE_STEPS):
     tmp_path.mkdir(parents=True, exist_ok=True)
     artifact = tmp_path / "samples.npz"

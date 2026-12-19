@@ -301,7 +301,7 @@ def _run_diagnostic(
     report_path.parent.mkdir(parents=True, exist_ok=True)
     trajectory = report_path.parent / "mlx_trajectory.npz"
     checkpoint = report_path.parent / "mlx_checkpoint.npz"
-    prepared = v1_runner._npt_prepared(load_prepared_system(prepared_dir))
+    prepared = load_prepared_system(prepared_dir)
     started = perf_counter()
     result = v1_runner._run_mlx_npt(
         prepared,
@@ -403,7 +403,7 @@ def _run_formal_mlx(
     split_resume: bool,
 ) -> dict[str, Any]:
     workload = contract["workload"]
-    prepared = v1_runner._npt_prepared(load_prepared_system(prepared_dir))
+    prepared = load_prepared_system(prepared_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     trajectory = stage_dir / "mlx_trajectory.npz"
     checkpoint = stage_dir / "mlx_checkpoint.npz"
@@ -484,7 +484,7 @@ def _run_formal_openmm(
         raise DHFRNPTValidationError(
             "formal OpenMM version does not match the frozen contract"
         )
-    prepared = v1_runner._npt_prepared(load_prepared_system(prepared_dir))
+    prepared = load_prepared_system(prepared_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
     started = perf_counter()
     result = v1_runner._run_openmm_npt(

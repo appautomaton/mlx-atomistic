@@ -42,6 +42,17 @@ suite because Metal initialization aborts without a GPU (`ml-explore/mlx#3148`).
 The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 
+The pull-request and release workflows also install the wheel in an
+isolated environment with only its core dependencies. The check verifies
+the installed module path, runs a two-atom MD trajectory and evaluates
+Gamma-point DFT stress on CPU. To run the same check locally, use a clean
+wheel output directory.
+
+```bash
+uv build --wheel
+uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
+```
+
 The scheduled and manual Linux CPU lane includes `slow` tests and coverage:
 
 ```bash

@@ -81,6 +81,7 @@ from mlx_atomistic.neighbors import (
     _bounded_metal_md_cache,
 )
 from mlx_atomistic.nonbonded import (
+    _MoleculeReduction,
     molecularly_strained_positions,
     normalize_molecule_ids,
 )
@@ -1144,7 +1145,14 @@ def _make_energy_forces_by_term_evaluator(
             raise RuntimeError(msg)
         return result.energy, result.forces, result.components, result.virial
 
-    if compile_evaluator and pairs is None and virtual_sites is None:
+    # Analytic pressure diagnostics can materialize the virial and rebuild
+    # cutoff pairs. Keep these host operations out of the compiled graph.
+    if (
+        compile_evaluator
+        and pairs is None
+        and virtual_sites is None
+        and virial_mode != VIRIAL_SUPPORT_ANALYTIC
+    ):
         return mx.compile(evaluate)
     return evaluate
 
@@ -1990,9 +1998,7 @@ class _PreparedBarostatTopology:
 
     molecule_labels: np.ndarray
     molecule_count: int
-    molecule_index: mx.array
-    count_by_molecule_col: mx.array
-    is_monatomic: bool
+    reduction: _MoleculeReduction | None
     constraint_projection_required: bool
 
 
@@ -2010,12 +2016,6 @@ def _prepare_barostat_topology(
         particle_count=particle_count,
     )
     molecule_count = int(np.max(labels)) + 1 if labels.size else 0
-    molecule_index = mx.array(labels, dtype=mx.int32)
-    count_by_molecule = (
-        mx.zeros((molecule_count,), dtype=dtype)
-        .at[molecule_index]
-        .add(mx.ones((particle_count,), dtype=dtype))
-    )
     is_monatomic = bool(np.array_equal(labels, np.arange(particle_count, dtype=np.int32)))
     projection_required = (
         False
@@ -2026,13 +2026,10 @@ def _prepare_barostat_topology(
             particle_count=particle_count,
         )
     )
-    mx.eval(molecule_index, count_by_molecule)
     return _PreparedBarostatTopology(
         molecule_labels=labels,
         molecule_count=molecule_count,
-        molecule_index=molecule_index,
-        count_by_molecule_col=count_by_molecule[:, None],
-        is_monatomic=is_monatomic,
+        reduction=None if is_monatomic else _MoleculeReduction.from_ids(labels, dtype=dtype),
         constraint_projection_required=projection_required,
     )
 
@@ -2052,23 +2049,18 @@ def _strained_positions_from_topology(
     if masses is not None and as_mx_array(masses).shape != (particle_count,):
         msg = "masses must have shape (n_particles,)"
         raise ValueError(msg)
-    if topology.is_monatomic:
+    if topology.reduction is None:
         fractional_centers = source_cell.fractional_coordinates(positions)
         fractional_centers = fractional_centers - mx.floor(fractional_centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
         return positions + (target_centers - positions)
-    position_by_molecule = (
-        mx.zeros((topology.molecule_count, 3), dtype=positions.dtype)
-        .at[topology.molecule_index]
-        .add(positions)
-    )
-    centers = position_by_molecule / topology.count_by_molecule_col
+    centers = topology.reduction.centers_by_atom(positions)
     if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
         target_centers = centers * (target_cell.lengths / source_cell.lengths)
     else:
         fractional_centers = source_cell.fractional_coordinates(centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
-    return positions + (target_centers - centers)[topology.molecule_index]
+    return positions + (target_centers - centers)
 
 
 def _reuse_or_prepare_force_pipeline(
@@ -3196,6 +3188,7 @@ def _simulate_nvt(
     initial_diagnostics: _NVTBoundaryDiagnostics | None = None,
     initial_forces: mx.array | None = None,
     initial_constraint_error: mx.array | None = None,
+    resumed_boundary: bool = False,
     defer_final_diagnostics: bool = False,
     molecule_ids: object | None = None,
     record_initial_frame: bool = True,
@@ -3239,7 +3232,11 @@ def _simulate_nvt(
         constraint_error = initial_constraint_error
     else:
         constraint_error = zero_constraint_error
-    if constraints is not None and not reuse_boundary:
+    if constraints is not None and resumed_boundary:
+        # A saved step has already been constrained. Projecting it again can
+        # change float32 coordinates before the first resumed force evaluation.
+        constraint_error = constraints.max_error(positions, cell)
+    elif constraints is not None and not reuse_boundary:
         if route_profiler is None:
             positions, constraint_error = constraints.apply_positions(
                 positions,
@@ -3274,14 +3271,20 @@ def _simulate_nvt(
     neighbor_started = None if route_profiler is None else route_profiler.start()
     if neighbor_manager is None:
         neighbor_list = None
-    elif not reuse_boundary:
-        neighbor_list = neighbor_manager.update(eval_positions)
-    else:
+    elif reuse_boundary or (
+        resumed_boundary
+        and initial_forces is not None
+        and neighbor_manager.neighbor_list is not None
+    ):
+        # A restored list already includes this step's displacement check.
+        # Recording the boundary again must not advance the check interval.
         _validate_neighbor_manager_cell(neighbor_manager, cell)
         neighbor_list = neighbor_manager.neighbor_list
         if neighbor_list is None:
             msg = "NPT boundary reuse requires an initialized neighbor list"
             raise RuntimeError(msg)
+    else:
+        neighbor_list = neighbor_manager.update(eval_positions)
     if neighbor_started is not None:
         route_profiler.finish(
             "neighbor_update_rebuild",
@@ -3395,6 +3398,10 @@ def _simulate_nvt(
         potential_energy, forces, energy_by_term, diagnostic_virial = energy_forces_by_term(
             positions
         )
+        if resumed_boundary and initial_forces is not None:
+            # Diagnostics may sum the force components in a different order
+            # from the force committed by the preceding barostat move.
+            forces = initial_forces
     else:
         potential_energy = initial_diagnostics.potential_energy
         forces = initial_diagnostics.forces
@@ -4552,6 +4559,7 @@ def _simulate_nvt(
 
 
 @_bounded_metal_md_cache()
+@_metal_kernels._npt_force_scatter()
 def simulate_npt(
     positions,
     velocities,
@@ -4564,6 +4572,7 @@ def simulate_npt(
     thermostat: Thermostat | None = None,
     barostat: MonteCarloBarostat | None = None,
     barostat_state: dict[str, Any] | None = None,
+    _resume_forces: np.ndarray | None = None,
     constraints: DistanceConstraints | None = None,
     molecule_ids: object | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
@@ -4586,6 +4595,9 @@ def simulate_npt(
             thermostat temperature. Defaults to ``None``.
         barostat_state: Optional serialized persistent barostat state from a
             prior committed NPT boundary. Defaults to ``None``.
+        _resume_forces: Integration forces from a prepared checkpoint whose
+            boundary checksum and force identity the runner has validated.
+            Defaults to ``None``, which evaluates forces at the initial frame.
         constraints: Optional distance constraints applied each step.
             Defaults to ``None``.
         molecule_ids: Optional contiguous per-particle molecule identifiers.
@@ -4679,7 +4691,20 @@ def simulate_npt(
         molecule_count=molecule_count,
         center_of_mass_motion_interval=config.center_of_mass_motion_interval,
     )
+    if barostat_state is not None and barostat_state.get(
+        "final_pme_plan_fingerprints", []
+    ) != list(_pme_plan_fingerprints(current_terms)):
+        msg = "barostat checkpoint PME plan does not match the restored cell and force terms"
+        raise ValueError(msg)
     boundary_forces: mx.array | None = None
+    if _resume_forces is not None:
+        if barostat_state is None:
+            raise ValueError("NPT checkpoint forces require restored barostat state")
+        if _resume_forces.shape != initial_positions.shape or not np.all(
+            np.isfinite(_resume_forces)
+        ):
+            raise ValueError("NPT checkpoint forces must be finite and match positions")
+        boundary_forces = as_mx_array(_resume_forces)
     boundary_constraint_error: mx.array | None = None
     boundary_term_names: tuple[str, ...] | None = None
     live_prepared_pipeline: _PreparedForcePipeline | None = None
@@ -4722,6 +4747,7 @@ def simulate_npt(
             reporters=buffered_events.append,
             initial_forces=boundary_forces,
             initial_constraint_error=boundary_constraint_error,
+            resumed_boundary=is_first_segment and barostat_state is not None,
             defer_final_diagnostics=should_attempt,
             molecule_ids=molecule_labels,
             record_initial_frame=is_first_segment,

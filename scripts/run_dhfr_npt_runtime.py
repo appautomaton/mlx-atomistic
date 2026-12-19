@@ -963,9 +963,7 @@ def _run_openmm_worker(
         seed=seed,
         contract_path=contract_path,
     )
-    prepared_system = v1_runner._npt_prepared(
-        v1_runner.load_prepared_system(prepared)
-    )
+    prepared_system = v1_runner.load_prepared_system(prepared)
     api, system = v1_runner._build_openmm_system(contract)
     mm = api.openmm
     unit = api.unit
@@ -1137,9 +1135,7 @@ def _run_mlx_worker(
         seed=seed,
         contract_path=contract_path,
     )
-    prepared_system = v1_runner._npt_prepared(
-        v1_runner.load_prepared_system(prepared)
-    )
+    prepared_system = v1_runner.load_prepared_system(prepared)
     trajectory = out / "trajectory.npz"
     checkpoint = out / "checkpoint.npz"
     setup_seconds = time.perf_counter() - setup_started

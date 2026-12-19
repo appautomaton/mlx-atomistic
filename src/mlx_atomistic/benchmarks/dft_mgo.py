@@ -300,6 +300,13 @@ def main(argv: list[str] | None = None) -> None:
     validate.add_argument("--summarize-only", action="store_true")
     validate.add_argument("--json", action="store_true")
 
+    q10 = subparsers.add_parser(
+        "validate-q10-eos", help="Check the primitive q10 central pair and seven cold volumes"
+    )
+    q10.add_argument("--manifest", type=Path, required=True)
+    q10.add_argument("--out", type=Path, required=True)
+    q10.add_argument("--json", action="store_true")
+
     force_point = subparsers.add_parser("force-point")
     force_point.add_argument("--manifest", type=Path, required=True)
     force_point.add_argument("--eos-report", type=Path, required=True)
@@ -365,6 +372,10 @@ def main(argv: list[str] | None = None) -> None:
             dry_run=args.dry_run,
             summarize_only=args.summarize_only,
         )
+    elif args.command == "validate-q10-eos":
+        from mlx_atomistic.benchmarks.dft_mgo_eos_runner import run_mgo_q10_eos_validation
+
+        result = run_mgo_q10_eos_validation(manifest_path=args.manifest, out=args.out)
     elif args.command == "force-point":
         from mlx_atomistic.benchmarks.dft_mgo_forces import (
             run_mgo_force_point,
@@ -408,6 +419,8 @@ def main(argv: list[str] | None = None) -> None:
             accept_precision_limit=args.accept_float32_precision_limit,
         )
     _print_payload(result, as_json=args.json)
+    if args.command == "validate-q10-eos" and not result["admitted"]:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

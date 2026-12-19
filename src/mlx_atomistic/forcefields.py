@@ -41,6 +41,7 @@ from mlx_atomistic.interaction_engine import (
 from mlx_atomistic.metal_kernels import (
     _fused_bonded_force_only_prepared,
     _prepared_parameterized_pme_direct_force_only,
+    _sum_atom_vectors,
     _tile_parameterized_pme_direct_force_only,
     aligned_topology_lj_scales,
     fused_parameterized_lj_forces,
@@ -59,6 +60,7 @@ from mlx_atomistic.nonbonded import (
     ForceScopeReport,
     NonbondedBackend,
     NonbondedElectrostatics,
+    _MoleculeReduction,
     choose_nonbonded_backend,
     dense_combined_energy_forces,
     diagonal_strain_virial,
@@ -300,7 +302,7 @@ class HarmonicBondPotential:
         energy = 0.5 * mx.sum(self.k * delta * delta)
         scalar = -self.k * delta / distance
         pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
         return energy, forces
 
     def analytic_virial_tensor(
@@ -436,14 +438,8 @@ class HarmonicAnglePotential:
             - cosine[:, None] * right / (right_norm * right_norm)[:, None]
         )
         center_force = -(left_force + right_force)
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(left_force)
-            .at[j]
-            .add(center_force)
-            .at[k]
-            .add(right_force)
+        forces = _sum_atom_vectors(
+            positions, (i, left_force), (j, center_force), (k, right_force)
         )
         return energy, forces
 
@@ -678,16 +674,8 @@ class PeriodicDihedralPotential:
         force_j = -(force_i - shared)
         force_k = -(force_m + shared)
 
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(force_i)
-            .at[j]
-            .add(force_j)
-            .at[k]
-            .add(force_k)
-            .at[m]
-            .add(force_m)
+        forces = _sum_atom_vectors(
+            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
         )
         return energy, forces
 
@@ -851,16 +839,8 @@ class RBDihedralPotential:
         force_j = -(force_i - shared)
         force_k = -(force_m + shared)
 
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(force_i)
-            .at[j]
-            .add(force_j)
-            .at[k]
-            .add(force_k)
-            .at[m]
-            .add(force_m)
+        forces = _sum_atom_vectors(
+            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
         )
         return mx.sum(energy), forces
 
@@ -941,16 +921,8 @@ class ImproperDihedralPotential(PeriodicDihedralPotential):
         force_j = -(force_i - shared)
         force_k = -(force_m + shared)
 
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(force_i)
-            .at[j]
-            .add(force_j)
-            .at[k]
-            .add(force_k)
-            .at[m]
-            .add(force_m)
+        forces = _sum_atom_vectors(
+            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
         )
         return energy, forces
 
@@ -2756,7 +2728,7 @@ class NonbondedPotential:
         scalar = 24.0 * self.exception_epsilon * (2.0 * inv_r12 - inv_r6) / safe_r2
         scalar = mx.where(mask, scalar, 0.0)
         pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
         return mx.sum(lj_pair_energy), forces
 
     def _exception_lj_forces(
@@ -2807,7 +2779,7 @@ class NonbondedPotential:
         scalar = self.coulomb_constant * charge_products / (safe_r2 * distance)
         scalar = mx.where(mask, scalar, 0.0)
         pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
         return mx.sum(pair_energy), forces
 
     def _bare_coulomb_forces(
@@ -3347,6 +3319,49 @@ class NonbondedPotential:
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
         return lj_energy + coulomb_energy, forces, components
 
+    def _sparse_pme_virial_diagonal(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        strain_centers: mx.array,
+        *,
+        dispersion_energy: mx.array,
+        background_energy: mx.array,
+    ) -> mx.array:
+        """Return the molecular strain virial of sparse PME and volume terms.
+
+        A molecular strain translates each atom with its geometric center.
+        The periodic image also scales with the orthorhombic box. Contract
+        each pair force with that displacement derivative before reduction
+        so shared atoms need no reverse-mode scatter on Metal.
+        """
+
+        # For U = C / V, the negative derivative along each axis is U.
+        volume_terms = dispersion_energy + background_energy
+        pairs = self._sparse_correction_pairs
+        if pairs.shape[0] == 0:
+            return mx.broadcast_to(volume_terms, (3,))
+
+        left, right = pairs[:, 0], pairs[:, 1]
+        separation = positions[left] - positions[right]
+        lengths = cell.lengths
+        image_shift = lengths * mx.stop_gradient(mx.round(separation / lengths))
+        displacement = separation - image_shift
+        strain_displacement = strain_centers[left] - strain_centers[right] - image_shift
+        r2 = mx.sum(displacement * displacement, axis=-1)
+        safe_r2 = mx.where(r2 > 0.0, r2, 1.0)
+        coulomb = self.coulomb_constant * self._sparse_correction_charge_products
+        sigma = self._sparse_correction_lj_sigma
+        epsilon = self._sparse_correction_lj_epsilon
+        sigma2_over_r2 = sigma * sigma / safe_r2
+        lj6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+        scalar = (
+            coulomb / (safe_r2 * mx.sqrt(safe_r2))
+            + 24.0 * epsilon * (2.0 * lj6 * lj6 - lj6) / safe_r2
+        )
+        pair_forces = mx.where(r2 > 0.0, scalar, 0.0)[:, None] * displacement
+        return mx.sum(pair_forces * strain_displacement, axis=0) + volume_terms
+
     def _runtime_energy_forces_with_components_virial(
         self,
         positions: mx.array,
@@ -3478,7 +3493,6 @@ class NonbondedPotential:
             molecule_ids,
             particle_count=particle_count,
         )
-        molecule_index = mx.array(ids, dtype=mx.int32)
         if np.array_equal(
             ids,
             np.arange(particle_count, dtype=np.int32),
@@ -3486,61 +3500,21 @@ class NonbondedPotential:
             strain_centers = positions
             molecular_correction = mx.zeros((3,), dtype=positions.dtype)
         else:
-            molecule_count = int(np.max(ids)) + 1
-            counts = (
-                mx.zeros((molecule_count,), dtype=positions.dtype)
-                .at[molecule_index]
-                .add(mx.ones((particle_count,), dtype=positions.dtype))
-            )
-            centers = (
-                mx.zeros((molecule_count, 3), dtype=positions.dtype)
-                .at[molecule_index]
-                .add(positions)
-                / counts[:, None]
-            )
-            strain_centers = centers[molecule_index]
+            reduction = _MoleculeReduction.from_ids(ids, dtype=positions.dtype)
+            strain_centers = reduction.centers_by_atom(positions)
             molecular_correction = mx.sum(
                 direct_forces * (strain_centers - positions),
                 axis=0,
             )
 
-        def small_strain_energy(
-            strained_positions: mx.array,
-            strained_cell: Cell,
-        ) -> mx.array:
-            strained_exception_lj, _ = self._exception_lj_components(
-                strained_positions,
-                strained_cell,
-            )
-            strained_correction, _, _ = self._periodic_coulomb_corrections(
-                strained_positions,
-                strained_cell,
-            )
-            if self.pme_config.background_policy == "uniform_neutralizing_plasma":
-                strained_background = (
-                    -float(self.coulomb_constant)
-                    * float(np.pi)
-                    / (2.0 * strained_cell.volume * self.pme_config.alpha * self.pme_config.alpha)
-                    * net_charge
-                    * net_charge
-                )
-            else:
-                strained_background = mx.sum(self.charges * 0.0)
-            return (
-                strained_exception_lj
-                + self._dispersion_correction_energy(strained_cell)
-                + strained_correction
-                + strained_background
-            )
-
-        small_virial = diagonal_strain_virial(
+        sparse_diagonal = self._sparse_pme_virial_diagonal(
             positions,
             cell,
-            small_strain_energy,
-            masses=masses,
-            molecule_ids=molecule_ids,
+            strain_centers,
+            dispersion_energy=dispersion_energy,
+            background_energy=background_energy,
         )
-        local_virial = mx.diag(direct_atomic_diagonal + molecular_correction) + small_virial
+        local_virial = mx.diag(direct_atomic_diagonal + molecular_correction + sparse_diagonal)
         strain_pairs = cutoff_strain_pairs
         if strain_pairs is None:
             strain_pairs = self._compact_cutoff_strain_pairs(
