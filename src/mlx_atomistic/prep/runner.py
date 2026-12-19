@@ -29,6 +29,12 @@ from mlx_atomistic.artifacts import (
     load_prepared_mlx_artifact,
     validate_mlx_compatibility,
 )
+from mlx_atomistic.constraints import (
+    CompositeConstraints,
+    DistanceConstraints,
+    SettleWaterConstraints,
+    _ShakeClusterConstraints,
+)
 from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
     SimulationCheckpoint,
@@ -939,6 +945,48 @@ def _checkpoint_cell(cell_payload: np.ndarray | None) -> Cell:
     raise ValueError(msg)
 
 
+def _constraint_solver_report(
+    constraints,
+    *,
+    requested_max_iterations: int,
+) -> dict[str, Any]:
+    """Report configured position projection limits for each prepared solver."""
+
+    if constraints is None:
+        children = ()
+    elif isinstance(constraints, CompositeConstraints):
+        children = constraints.constraints
+    else:
+        children = (constraints,)
+
+    solvers = []
+    for child in children:
+        if isinstance(child, SettleWaterConstraints):
+            solver = "settle"
+            limit = None
+        elif isinstance(child, _ShakeClusterConstraints):
+            solver = "shake_clusters"
+            limit = int(child.max_iterations)
+        elif isinstance(child, DistanceConstraints):
+            solver = "distance"
+            limit = int(child.max_iterations)
+        else:
+            raise TypeError(f"Unknown prepared constraint solver {type(child).__name__}")
+        solvers.append(
+            {
+                "solver": solver,
+                "method": "analytic" if limit is None else "iterative",
+                "pair_count": int(child.pairs.shape[0]),
+                "effective_max_iterations": limit,
+            }
+        )
+    return {
+        "requested_max_iterations": int(requested_max_iterations),
+        "pair_count": sum(row["pair_count"] for row in solvers),
+        "solvers": solvers,
+    }
+
+
 def _runtime_execution_contract(
     force_terms,
     *,
@@ -1661,6 +1709,9 @@ def run_mlx(
     if use_npt:
         force_terms = result.final_force_terms
     pme_execution_plans = _pme_execution_plan_diagnostics(force_terms)
+    constraint_solver_report = _constraint_solver_report(
+        constraints, requested_max_iterations=constraint_max_iterations
+    )
     nonbonded_report = getattr(result, "nonbonded_report", None)
     if nonbonded_report is None:
         if pme_execution_plans:
@@ -1678,6 +1729,7 @@ def run_mlx(
             fixed_cell=not use_npt,
         )
         nonbonded_report.update(runtime_execution_contract)
+        nonbonded_report["constraint_solver_report"] = constraint_solver_report
     if out is None and prepared_dir is not None:
         out = prepared_dir / TRAJECTORY_NAME
     if checkpoint_out is not None:
@@ -1724,6 +1776,8 @@ def run_mlx(
             "prepared_artifact_version": prepared_system.metadata.artifact_version,
             "parameter_source": prepared_system.metadata.parameter_source,
             "force_identity_sha256": force_identity,
+            "constraint_max_iterations": constraint_max_iterations,
+            "constraint_solver_report": constraint_solver_report,
             "atom_count": artifact.atom_count,
             "dt": dt,
             "initial_velocity_policy": (
@@ -1832,7 +1886,6 @@ def run_mlx(
             "restraint_k": restraint_k,
             "minimize_steps": minimize_steps,
             "equilibration_steps": equilibration_steps,
-            "constraint_max_iterations": constraint_max_iterations,
             "diagnostic_interval": diagnostic_interval,
             "pressure_diagnostics": pressure_diagnostics,
             "neighbor_skin": neighbor_skin,
@@ -1892,6 +1945,8 @@ def run_mlx(
             metadata.update(metadata_overrides)
         metadata.update(protocol_report.metadata)
         metadata["protocol_identity"] = protocol_identity
+        metadata["constraint_max_iterations"] = constraint_max_iterations
+        metadata["constraint_solver_report"] = constraint_solver_report
         if use_npt:
             metadata["kind"] = "mlx_atomistic.prep_npt"
             metadata["barostat_attempts"] = result.barostat_attempts
@@ -2846,6 +2901,9 @@ def run_steered_mlx(
             "minimize_steps": minimize_steps,
             "equilibration_steps": equilibration_steps,
             "constraint_max_iterations": constraint_max_iterations,
+            "constraint_solver_report": _constraint_solver_report(
+                constraints, requested_max_iterations=constraint_max_iterations
+            ),
             "diagnostic_interval": diagnostic_interval,
             "elapsed_wall_seconds": elapsed_wall_seconds,
             "integration_steps_per_second": (
