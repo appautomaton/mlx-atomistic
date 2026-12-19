@@ -577,6 +577,32 @@ def test_davidson_only_builds_corrections_for_unconverged_bands(monkeypatch):
     assert observer.snapshot()["work_counters"]["orthogonalization_vectors"] == 3
 
 
+def test_incremental_projection_preserves_small_hermitian_couplings():
+    basis, operator = _problem(lane_label="incremental:coupling")
+    token = _FixedHamiltonianToken.create(operator, PeriodicDavidsonConfig(), 1)
+    # The orthonormal rows V and C span a Hermitian two-level system. At
+    # complex64 precision the weak coupling rounds away in HC but survives in HV.
+    rows = np.zeros((2, basis.active_count), dtype=np.complex128)
+    rows[0, :4] = [0.5, 0.5, 0.5j, 0.5j]
+    rows[1, :4] = [0.5j, -0.5j, 0.5, -0.5]
+    coupling = 1j * 2.0**-20
+    projected = np.array([[1.0, coupling], [coupling.conjugate(), 40.0]])
+    actions = projected.T @ rows
+
+    def pair(i):
+        return (
+            basis._state_from_compact(mx.array(rows[i : i + 1], dtype=mx.complex64)),
+            basis._state_from_compact(
+                mx.array(actions[i : i + 1], dtype=mx.complex64),
+                kind="hamiltonian_action",
+            ),
+        )
+
+    state = _PairedDavidsonState.initialize(*pair(0), token)
+    expanded = state.append(*pair(1), token=token)
+    np.testing.assert_allclose(np.asarray(expanded.projected), projected, rtol=1e-6, atol=0)
+
+
 def test_ranked_rebase_keeps_authoritative_vectors_and_transforms_only_hv():
     basis, operator = _problem(lane_label="ranked-rebase")
     config = PeriodicDavidsonConfig(max_iterations=3, max_subspace_size=6)
