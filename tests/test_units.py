@@ -113,3 +113,21 @@ def test_nanometer_unit_system_defaults_coulomb_constant_and_pressure_scale():
         _pressure_atm_to_internal(1.5, angstrom_units),
         1.5 * ATM_TO_KJ_PER_MOL_ANGSTROM3,
     )
+
+
+def test_pressure_targets_distinguish_standard_atmospheres_from_bars():
+    from mlx_atomistic.prep.runner import _pressure_atm_to_internal
+    from mlx_atomistic.units import BAR_TO_KJ_PER_MOL_ANGSTROM3
+
+    avogadro = 6.02214076e23
+    bar = 100_000 * 1e-30 * avogadro / 1000
+    np.testing.assert_allclose(BAR_TO_KJ_PER_MOL_ANGSTROM3, bar, rtol=1e-14)
+    for length, cubic_meters in (("angstrom", 1e-30), ("nm", 1e-27)):
+        units = MDUnitSystem(coordinates=length)
+        atm = 101_325 * cubic_meters * avogadro / 1000
+        np.testing.assert_allclose(_pressure_atm_to_internal(1.0, units), atm, rtol=1e-14)
+        np.testing.assert_allclose(
+            _pressure_atm_to_internal(100_000 / 101_325, units),
+            100_000 * cubic_meters * avogadro / 1000,
+            rtol=1e-14,
+        )

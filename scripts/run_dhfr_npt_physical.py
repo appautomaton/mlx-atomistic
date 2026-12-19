@@ -135,7 +135,10 @@ def _run_mlx(prepared, plan, directory):
         "device": str(mx.default_device()),
         "version": importlib.metadata.version("mlx"),
         "pme_plans": list(result.barostat_metadata["final_pme_plan_fingerprints"]),
-        "pressure_method": "Trace of the analytic molecular pressure tensor divided by three",
+        "pressure_method": (
+            "Mean molecular pressure from the analytic virial with cutoff crossing correction"
+        ),
+        "velocity_sampling": "Full-step projected BAOAB velocities",
     }
 
 
@@ -212,6 +215,7 @@ def _run_openmm(prepared, plan, directory, contract):
     )
     return {
         "platform": context.getPlatform().getName(),
+        "velocity_sampling": "LangevinMiddle half-step leapfrog velocities",
         "properties": props,
         "version": mm.version.version,
         "forcefield_sha256": actual,
@@ -332,6 +336,7 @@ def _analyze(directory, plan, prepared, contract, engine):
         contract=contract,
         expected_attempts=plan["protocol"]["barostat"]["expected_attempts"],
     )
+    checks["post_discard_cell_motion"] = summary["post_discard_observed_cell_changes"] > 0
     analysis = {
         "full_trajectory": summary,
         "stability_checks": checks,
@@ -372,6 +377,7 @@ def _compare(root, plan, prepared, contract):
         "evidence": "project-derived",
         "engines": reports,
         "interpretation": (
+            "Seeds label independent paths. Native velocity sampling differs between integrators. "
             "Frames are autocorrelated. Distances describe marginal distributions in the "
             "retained window. Wasserstein distances use observable units. CDF gaps are "
             "dimensionless. No significance or equivalence threshold is applied."

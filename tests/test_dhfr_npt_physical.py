@@ -131,7 +131,7 @@ def test_serial_cli_replays_both_trajectories_without_engines(inputs, monkeypatc
         assert analysis["full_trajectory"]["maximum_abs_pressure_bar"] == pytest.approx(900.0)
         assert analysis["first_retained_step"] == 2525
         assert analysis["retained_samples"] == 100
-        assert analysis["stability_flags"] == []
+        assert analysis["stability_flags"] == ["post_discard_cell_motion"]
         stats = analysis["post_discard"]
         assert stats["pressure_bar"]["mean"] == pytest.approx(1.0)
         assert stats["temperature_K"]["mean"] == pytest.approx(300.0)
@@ -180,3 +180,10 @@ def test_empirical_distances_ignore_order_and_handle_ties():
         "wasserstein_1": 1.0,
         "max_empirical_cdf_gap": 0.5,
     }
+
+
+def test_locked_dhfr_atmosphere_target_and_pressure_reporting_are_one_bar(inputs):
+    _, _, plan = physical._inputs(inputs)
+    assert plan["mlx_api_pressure_atm"] == pytest.approx(100000 / 101325, rel=1e-14)
+    assert plan["mlx_api_pressure_atm"] == pytest.approx(plan["protocol"]["pressure_atm"])
+    assert pytest.approx(1.0) == physical.runner.PRESSURE_KJ_MOL_A3_TO_BAR * 6.02214076e-5
