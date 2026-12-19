@@ -822,6 +822,9 @@ def test_periodic_upf_collinear_spin_scf_and_forces():
             spin=PeriodicCollinearSpinConfig(
                 mode="fixed_magnetization",
                 magnetization=2.0,
+                # Mix the spin density at the charge rate. With the default
+                # 0.2 damping this fixture can exhaust all 40 CPU iterations.
+                magnetization_mixing_beta=0.35,
             ),
             davidson=PeriodicDavidsonConfig(
                 max_iterations=25,
@@ -831,7 +834,7 @@ def test_periodic_upf_collinear_spin_scf_and_forces():
         ),
     )
 
-    assert result.converged
+    assert result.converged, result.history[-1]
     assert len(result.spin_channels) == 2
     assert result.electron_count == pytest.approx(8.0, abs=1.0e-4)
     assert result.integrated_magnetization == pytest.approx(2.0, abs=1.0e-4)

@@ -40,7 +40,7 @@ from mlx_atomistic.nonbonded import molecularly_strained_positions
 from mlx_atomistic.pme import pme_coulomb_strain_components
 from mlx_atomistic.prep.io import load_prepared_system
 from mlx_atomistic.prep.runner import run_mlx
-from mlx_atomistic.units import ATM_TO_KJ_PER_MOL_ANGSTROM3
+from mlx_atomistic.units import BAR_TO_KJ_PER_MOL_ANGSTROM3
 
 try:
     from scripts import openmm_mlx_parity as _parity
@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - direct script execution.
     import openmm_mlx_parity as _parity
     import prepare_openmm_dhfr_explicit as _preparation
 
-PRESSURE_KJ_MOL_A3_TO_BAR = 1.0 / (0.9869232667160128 * ATM_TO_KJ_PER_MOL_ANGSTROM3)
+PRESSURE_KJ_MOL_A3_TO_BAR = 1.0 / BAR_TO_KJ_PER_MOL_ANGSTROM3
 GAS_CONSTANT_KJ_MOL_K = 0.00831446261815324
 
 
