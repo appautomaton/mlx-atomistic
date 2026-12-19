@@ -79,16 +79,18 @@ _LJ_FORCE_SOURCE = r"""
 
 # Metal lacks 64-bit atomic addition. A low-word fetch-add tells each writer
 # whether to carry into the high word. Readers run in a separate dispatch, so
-# no writer needs a coherent snapshot of both words. The third word marks a
-# nonfinite input or an out-of-range sum instead of silently wrapping a force.
+# no writer needs a coherent snapshot of both words. Word 3 counts signed
+# overflows in units of two. Opposite wraps cancel even if writes interleave.
+# Its low bit flags inputs outside the signed 64-bit range, including NaNs.
 # Quantize at 2^-28 for forces and 2^-40 for the much smaller mesh charges.
 _FIXED_SUM_HEADER = r"""
 inline void mlx_atomistic_add_fixed(
     device atomic<uint>* sums, uint index, float scaled
 ) {
     device atomic<uint>* words = sums + 3u * index;
-    if ((as_type<uint>(scaled) & 0x7fffffffu) >= 0x5f000000u) {
-        atomic_store_explicit(words + 2, 1u, memory_order_relaxed);
+    // Inspect the exponent directly so fast math cannot remove the NaN check.
+    if ((as_type<uint>(scaled) & 0x7fffffffu) >= as_type<uint>(0x1p63f)) {
+        atomic_fetch_or_explicit(words + 2, 1u, memory_order_relaxed);
         return;
     }
     long value = long(rint(scaled));
@@ -99,7 +101,8 @@ inline void mlx_atomistic_add_fixed(
         uint old = atomic_fetch_add_explicit(words + 1, high, memory_order_relaxed);
         uint next = old + high;
         if (((old ^ next) & (high ^ next) & 0x80000000u) != 0u) {
-            atomic_store_explicit(words + 2, 1u, memory_order_relaxed);
+            uint wrap = (old >> 31) ? 0xfffffffeu : 2u;
+            atomic_fetch_add_explicit(words + 2, wrap, memory_order_relaxed);
         }
     }
 }
@@ -110,6 +113,7 @@ inline void mlx_atomistic_add_force(
     mlx_atomistic_add_fixed(forces, index, value * 0x1p28f);
 }
 """
+
 
 @cache
 def _fixed_sum_result_kernel():
@@ -123,7 +127,7 @@ def _fixed_sum_result_kernel():
             uint high = words[3u * i + 1u];
             // Center the low word before conversion to avoid cancellation
             // when a small negative value borrows from the high word.
-            float upper = float(as_type<int>(high + (low >> 31)));
+            float upper = float(as_type<int>(high)) + float(low >> 31);
             float value = upper * 0x1p32f + float(as_type<int>(low));
             result[i] = words[3u * i + 2u] ? as_type<float>(0x7fc00000u) : value * scale[0];
         """,
@@ -133,7 +137,7 @@ def _fixed_sum_result_kernel():
 def _fixed_sum_result(words: mx.array, *, fraction_bits: int = 28) -> mx.array:
     size = words.size // 3
     (result,) = _fixed_sum_result_kernel()(
-        inputs=[words, mx.array([2.0 ** -fraction_bits], dtype=mx.float32)],
+        inputs=[words, mx.array([2.0**-fraction_bits], dtype=mx.float32)],
         output_shapes=[words.shape[:-1]],
         output_dtypes=[mx.float32],
         grid=(size, 1, 1),
@@ -176,6 +180,13 @@ def _sum_atom_vectors(
     if not indices.size:
         return mx.zeros_like(positions)
     vectors = mx.concatenate([values for _, values in terms])
+    return _indexed_vector_sum(positions, indices, vectors)
+
+
+@mx.custom_function
+def _indexed_vector_sum(positions: mx.array, indices: mx.array, vectors: mx.array) -> mx.array:
+    """Use fixed-point summation with the same linear derivative as scatter-add."""
+
     (words,) = _atom_vector_sum_kernel()(
         inputs=[indices, vectors, mx.array([positions.shape[0]], dtype=mx.uint32)],
         output_shapes=[(*positions.shape, 3)],
@@ -185,6 +196,12 @@ def _sum_atom_vectors(
         init_value=0,
     )
     return _fixed_sum_result(words)
+
+
+@_indexed_vector_sum.vjp
+def _indexed_vector_sum_vjp(primals, cotangent, output):
+    positions, indices, _ = primals
+    return mx.zeros_like(positions), mx.zeros_like(indices), cotangent[indices]
 
 
 _BONDED_FORCE_HEADER = r"""
