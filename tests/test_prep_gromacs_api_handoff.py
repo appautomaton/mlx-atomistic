@@ -442,7 +442,11 @@ def test_end_to_end_configure_prepared_pme_and_simulation_bundle_nvt() -> None:
     assert float(np.max(np.asarray(result.constraint_max_error))) < 1.0e-4
 
 
-def test_gromacs_system_directive_still_rejects_unexpanded_cpp_directives(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prefix", ["#include", "# include", "#\tinclude"])
+def test_gromacs_system_directive_still_rejects_unexpanded_cpp_directives(
+    tmp_path: Path,
+    prefix: str,
+) -> None:
     from mlx_atomistic.prep import TopologyImportError, import_gromacs_top_gro
 
     gro = FIXTURE_ROOT / "native-mini.gro"
@@ -450,7 +454,7 @@ def test_gromacs_system_directive_still_rejects_unexpanded_cpp_directives(tmp_pa
     base_top = (FIXTURE_ROOT / "native-mini.top").read_text()
     injected = base_top.replace(
         "[ molecules ]",
-        '#include "sneaky.itp"\n\n[ molecules ]',
+        f'{prefix} "sneaky.itp"\n\n[ molecules ]',
     )
     cpp_after_sys.write_text(injected)
     with pytest.raises(
@@ -458,6 +462,88 @@ def test_gromacs_system_directive_still_rejects_unexpanded_cpp_directives(tmp_pa
         match="unsupported_terms:gromacs_preprocessor_directive:include",
     ):
         import_gromacs_top_gro(top_path=cpp_after_sys, gro_path=gro)
+
+
+def test_gromacs_dihedral_requires_integer_multiplicity(tmp_path: Path) -> None:
+    from mlx_atomistic.prep import TopologyImportError, import_gromacs_top_gro
+
+    top = tmp_path / "torsion.top"
+    gro = FIXTURE_ROOT / "native-mini.gro"
+    original = (FIXTURE_ROOT / "native-mini.top").read_text()
+    row = "1 2 3 4 1 0.0 1.5 3"
+    top.write_text(original.replace(row, row[:-1] + "2.5"))
+    with pytest.raises(TopologyImportError, match="gromacs_malformed_dihedrals") as error:
+        import_gromacs_top_gro(top_path=top, gro_path=gro)
+    assert error.value.section == "[ dihedrals ]"
+    assert error.value.line_number == original.splitlines().index(row) + 1
+
+    top.write_text(original.replace(row, row[:-1] + "2.999"))
+    prepared = import_gromacs_top_gro(top_path=top, gro_path=gro)
+    np.testing.assert_array_equal(prepared.dihedral_periodicity, [3, 3])
+
+
+def test_bundle_resolves_physical_units_before_constructing_pme() -> None:
+    from mlx_atomistic.prep import (
+        build_mlx_simulation_bundle,
+        configure_prepared_pme,
+        import_gromacs_top_gro,
+    )
+    from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_NM
+
+    prepared = import_gromacs_top_gro(
+        top_path=FIXTURE_ROOT / "native-mini.top",
+        gro_path=FIXTURE_ROOT / "native-mini.gro",
+    )
+    report = dict(prepared.metadata.compatibility_report)
+    report.pop("production_force_field", None)
+    report.pop("physical_units", None)
+    metadata = replace(
+        prepared.metadata,
+        units={**prepared.metadata.units, "coordinates": "nm"},
+        compatibility_report=report,
+    )
+    in_nm = replace(
+        prepared,
+        metadata=metadata,
+        positions=prepared.positions / 10,
+        reference_positions=prepared.reference_positions / 10,
+        velocities=prepared.velocities / 10,
+        cell_lengths=prepared.cell_lengths / 10,
+        cell_matrix=prepared.cell_matrix / 10,
+        sigma=prepared.sigma / 10,
+        nonbonded_exception_sigma=prepared.nonbonded_exception_sigma / 10,
+        bond_length=prepared.bond_length / 10,
+        bond_k=prepared.bond_k * 100,
+        constraint_distance=prepared.constraint_distance / 10,
+    )
+    bundle = build_mlx_simulation_bundle(configure_prepared_pme(in_nm, cutoff=0.9))
+    term = next(t for t in bundle.force_terms if getattr(t, "electrostatics", None) == "pme")
+    assert bundle.unit_system.coulomb_constant == pytest.approx(COULOMB_CONSTANT_KJ_MOL_NM)
+    assert term.coulomb_constant == pytest.approx(COULOMB_CONSTANT_KJ_MOL_NM)
+    assert term.pme_plan.coulomb_constant == pytest.approx(COULOMB_CONSTANT_KJ_MOL_NM)
+    assert bundle.simulation_config(dt=0.001).kinetic_energy_scale == 1.0
+
+    original = build_mlx_simulation_bundle(configure_prepared_pme(prepared, cutoff=9.0))
+    original_term = next(
+        t for t in original.force_terms if getattr(t, "electrostatics", None) == "pme"
+    )
+    energy, forces = term.energy_forces(bundle.system.positions, cell=bundle.system.cell)
+    energy_a, forces_a = original_term.energy_forces(
+        original.system.positions, cell=original.system.cell
+    )
+    np.testing.assert_allclose(float(energy), float(energy_a), atol=2e-5)
+    np.testing.assert_allclose(np.asarray(forces) / 10, np.asarray(forces_a), atol=2e-5)
+
+
+def test_reduced_bundle_preserves_dimensionless_scales() -> None:
+    from mlx_atomistic.prep import build_mlx_simulation_bundle
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+
+    bundle = build_mlx_simulation_bundle(synthetic_prepared_system())
+    assert bundle.unit_system is None
+    config = bundle.simulation_config(dt=0.001)
+    assert config.kinetic_energy_scale == config.force_to_acceleration_scale == 1.0
+    assert config.boltzmann_constant == 1.0
 
 
 def test_errors_multi_code_prose_extraction_and_pme_edge_cases() -> None:
@@ -545,10 +631,12 @@ def test_errors_multi_code_prose_extraction_and_pme_edge_cases() -> None:
         vel,
         masses=bundle.system.masses,
         cell=bundle.system.cell,
+        molecule_ids=bundle.system.molecule_ids,
         force_terms=bundle.force_terms,
         constraints=bundle.constraints,
         config=bundle.simulation_config(dt=0.001, steps=2),
         thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=11),
         barostat=MonteCarloBarostat(pressure=1.0, temperature=300.0, interval=1, seed=13),
     )
+    assert npt_res.barostat_metadata["molecule_count"] == 2
     assert np.all(np.isfinite(np.asarray(npt_res.potential_energy)))

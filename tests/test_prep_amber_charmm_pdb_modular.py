@@ -121,6 +121,30 @@ def test_amber_restart_glued_header_netcdf4_rejection_and_two_atom_velocities(tm
     assert bad_info.value.path == bad_rst
 
 
+def test_amber_single_atom_box_is_not_a_velocity_record(tmp_path: Path):
+    restart = tmp_path / "single.rst7"
+    restart.write_text("ion\n 1\n 1.0 2.0 3.0\n 20.0 21.0 22.0 90.0 90.0 90.0\n")
+    _, velocities, lengths, matrix = _read_amber_restart(restart, expect_periodic_box=True)
+    assert velocities.size == 0
+    np.testing.assert_allclose(lengths, [20, 21, 22])
+    np.testing.assert_allclose(matrix, np.diag(lengths), atol=1e-6)
+
+    restart.write_text("ion\n 1\n 1.0 2.0 3.0\n 0.1 0.2 0.3\n 20.0 21.0 22.0\n")
+    _, velocities, lengths, _ = _read_amber_restart(restart, expect_periodic_box=True)
+    np.testing.assert_allclose(velocities, [[2.045482706, 4.090965412, 6.136448118]])
+    np.testing.assert_allclose(lengths, [20, 21, 22])
+
+
+@pytest.mark.parametrize("angles", ["-90 90 90", "90 270 90", "90 90 450", "60 60 120"])
+def test_invalid_cell_angles_rejected_by_amber_and_charmm(tmp_path: Path, angles: str):
+    restart = tmp_path / "invalid.rst7"
+    restart.write_text(f"box\n 2\n 0 0 0 1 1 1\n 20 21 22 {angles}\n")
+    with pytest.raises(TopologyImportError, match="amber_invalid_periodic_box"):
+        _read_amber_restart(restart, expect_periodic_box=True)
+    with pytest.raises(TopologyImportError, match="charmm_invalid_periodic_box"):
+        _read_charmm_pdb_coordinates([f"CRYST1 20 21 22 {angles}"])
+
+
 def test_charmm_crd_handles_high_resno_glued_coords_overflow_stars_and_ext():
     # Standard 3F10.5 with glued atomno+resno (`3500010000`), `*****` overflow, and <= -100 coords.
     std_lines = [
@@ -299,6 +323,30 @@ def test_pdb_hybrid36_overflow_preserves_columns_and_glued_conect(tmp_path: Path
     c_atoms, c_bonds = parse_pdb(conect_pdb)
     assert len(c_atoms) == 2
     assert c_bonds == {(10000, 10001)}
+
+
+@pytest.mark.parametrize("count", [0, 4, 6, 8])
+def test_charmm_psf_requires_exact_bond_count(tmp_path: Path, count: int):
+    fixture = Path(__file__).parent / "fixtures/charmm/pme-mini.psf"
+    psf = tmp_path / "bonds.psf"
+    psf.write_text(fixture.read_text().replace("7 !NBOND", f"{count} !NBOND"))
+    with pytest.raises(TopologyImportError, match="charmm_malformed_psf_nbond") as error:
+        _read_charmm_psf(psf)
+    assert error.value.path == psf
+    assert error.value.section == "!NBOND"
+    assert error.value.line_number == next(
+        i for i, line in enumerate(psf.read_text().splitlines(), 1) if "!NBOND" in line
+    )
+
+
+def test_charmm_rejects_incomplete_urey_bradley_parameters(tmp_path: Path):
+    params = tmp_path / "angles.prm"
+    params.write_text("ANGLES\nNH1 CT1 C 50.0 110.0 5.0 ! missing distance\nEND\n")
+    with pytest.raises(TopologyImportError, match="charmm_malformed_angle_parameters") as error:
+        _read_charmm_parameters(params)
+    assert error.value.path == params
+    assert error.value.section == "ANGLES"
+    assert error.value.line_number == 2
 
 
 def test_charmm_psf_canonical_2g14_6_preserves_leading_negative_charge_sign(tmp_path: Path):

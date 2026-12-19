@@ -359,6 +359,10 @@ def cell_matrix_from_lengths_angles(
         raise TopologyImportError(error_blocker)
     if np.any(lengths_f64 <= 0.0):
         raise TopologyImportError(error_blocker)
+    # The three inter-vector angles must form a non-degenerate spherical triangle.
+    angle_sum = float(angles_f64.sum())
+    if np.any(angles_f64 <= 0) or angle_sum >= 360 or 2 * max(angles_f64) >= angle_sum:
+        raise TopologyImportError(error_blocker)
     alpha, beta, gamma = np.deg2rad(angles_f64)
     sin_gamma = np.sin(gamma)
     if abs(float(sin_gamma)) < 1.0e-7:

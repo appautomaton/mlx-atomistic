@@ -148,7 +148,11 @@ _DEFAULT_PME_CHARGE_TOLERANCE = 1.0e-4
 
 @dataclass(frozen=True)
 class PreparedSimulationBundle:
-    """Runtime handoff bundle pairing an `MMSystem` with force terms, constraints, and units."""
+    """Pair an `MMSystem` with its force terms, constraints, and integration units.
+
+    For molecular NPT, pass `molecule_ids=bundle.system.molecule_ids` to
+    `simulate_npt` so the barostat rescales molecule centers.
+    """
 
     system: MMSystem
     force_terms: tuple[Any, ...]
@@ -374,6 +378,15 @@ def build_mlx_simulation_bundle(
         prepared,
         require_production=require_production,
     )
+    # Legacy inputs can declare physical units without the compatibility flag.
+    # Resolve them before constructing Coulomb terms and binding their PME plans.
+    if artifact.unit_system is None:
+        try:
+            units = MDUnitSystem.from_metadata(prepared.metadata.units)
+        except ValueError:
+            pass  # Reduced-unit examples have no physical MDUnitSystem.
+        else:
+            artifact = replace(artifact, unit_system=units)
     system, terms, constraints = build_mlx_system_from_artifact(
         artifact,
         restraint_k=restraint_k,
@@ -387,17 +400,11 @@ def build_mlx_simulation_bundle(
         )
     else:
         force_terms = tuple(terms)
-    unit_system = artifact.unit_system
-    if unit_system is None:
-        try:
-            unit_system = MDUnitSystem.from_metadata(dict(prepared.metadata.units))
-        except ValueError:
-            unit_system = None
     return PreparedSimulationBundle(
         system=system,
         force_terms=force_terms,
         constraints=constraints,
-        unit_system=unit_system,
+        unit_system=artifact.unit_system,
     )
 
 

@@ -321,7 +321,10 @@ def _read_amber_restart(
     cell_matrix = np.asarray([], dtype=np.float32)
     box_value_count = 0
     if expect_periodic_box:
-        if len(remainder) == coordinate_count + 6:
+        # For one atom, a six-field box and a velocity row plus three lengths
+        # have the same value count. A complete box occupies its own record.
+        single_atom_box = atom_count == 1 and len(remainder) == 6 and last_line_count == 6
+        if single_atom_box or len(remainder) == coordinate_count + 6:
             box_value_count = 6
         elif len(remainder) == coordinate_count + 3:
             box_value_count = 3

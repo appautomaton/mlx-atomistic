@@ -56,6 +56,9 @@ GROMACS_VIRTUAL_SITE_MARKERS = frozenset(
     {"DUM", "DUMMY", "EP", "LP", "LP1", "LP2", "M", "MW", "VS"}
 )
 _DIRECTIVE_HEADER_RE = re.compile(r"\[\s*([A-Za-z0-9_]+)\s*\]")
+_GROMACS_CPP_DIRECTIVES = frozenset(
+    {"include", "define", "undef", "ifdef", "ifndef", "if", "elif", "else", "endif"}
+)
 
 
 @dataclass(frozen=True)
@@ -646,43 +649,21 @@ def _gromacs_sections(path: Path) -> tuple[GromacsSection, ...]:
                     section=current_name,
                 )
             continue
-        _GROMACS_CPP_DIRECTIVES = {
-            "include",
-            "define",
-            "undef",
-            "ifdef",
-            "ifndef",
-            "if",
-            "elif",
-            "else",
-            "endif",
-        }
+        if line.startswith("#"):
+            tokens = line[1:].split(maxsplit=1)
+            directive = tokens[0].lower() if tokens else "preprocessor"
+            if current_name != "system" or directive in _GROMACS_CPP_DIRECTIVES:
+                raise _gromacs_top_error(
+                    code=f"gromacs_preprocessor_directive:{directive}",
+                    legacy_blocker=f"unsupported_terms:gromacs_preprocessor_directive:{directive}",
+                    detail=f"unexpanded preprocessor directive #{directive}",
+                    path=path,
+                    line_number=line_number,
+                    section=current_name,
+                )
         if current_name == "system":
-            if line.startswith("#"):
-                lead_kw = line.split(maxsplit=1)[0].lstrip("#").lower()
-                if lead_kw in _GROMACS_CPP_DIRECTIVES:
-                    raise _gromacs_top_error(
-                        code=f"gromacs_preprocessor_directive:{lead_kw}",
-                        legacy_blocker=(
-                            f"unsupported_terms:gromacs_preprocessor_directive:{lead_kw}"
-                        ),
-                        detail=f"unexpanded preprocessor directive #{lead_kw}",
-                        path=path,
-                        line_number=line_number,
-                        section=current_name,
-                    )
             current_lines.append((line_number, line))
             continue
-        if line.startswith("#"):
-            directive = line.split(maxsplit=1)[0].lstrip("#").lower() or "preprocessor"
-            raise _gromacs_top_error(
-                code=f"gromacs_preprocessor_directive:{directive}",
-                legacy_blocker=f"unsupported_terms:gromacs_preprocessor_directive:{directive}",
-                detail=f"unexpanded preprocessor directive #{directive}",
-                path=path,
-                line_number=line_number,
-                section=current_name,
-            )
         if line.startswith("["):
             raise _gromacs_top_error(
                 code="gromacs_malformed_directive",
@@ -1350,11 +1331,13 @@ def _parse_gromacs_dihedrals(
                 line_number=line_number,
                 section=section.name,
             )
-            if periodicity <= 0.0:
+            # GROMACS convparm.cpp accepts multiplicities within 0.01 of an integer.
+            multiplicity = round(periodicity)
+            if multiplicity <= 0 or abs(periodicity - multiplicity) > 0.01:
                 raise _gromacs_top_error(
                     code="gromacs_malformed_dihedrals",
                     legacy_blocker="unsupported_terms:gromacs_malformed_dihedrals",
-                    detail="periodic dihedral periodicity must be positive",
+                    detail="periodic dihedral multiplicity must be a positive integer",
                     path=path,
                     line_number=line_number,
                     section=section.name,
@@ -1366,7 +1349,7 @@ def _parse_gromacs_dihedrals(
                     k=k,
                     m=m,
                     force_constant=force_constant,
-                    periodicity=periodicity,
+                    periodicity=multiplicity,
                     phase=phase,
                 )
             )

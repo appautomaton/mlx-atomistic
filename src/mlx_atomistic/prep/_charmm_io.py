@@ -534,8 +534,6 @@ def _read_charmm_psf_indices(
     for section_marker, count, line_index in _charmm_psf_section_headers(lines):
         if section_marker != marker:
             continue
-        if count == 0:
-            return empty_index_array(width)
         raw_values: list[int] = []
         target = count * width
         for offset, raw_line in enumerate(lines[line_index + 1 :], start=line_index + 2):
@@ -559,12 +557,7 @@ def _read_charmm_psf_indices(
                         detail=str(exc),
                         legacy_blocker=legacy_blocker,
                     ) from exc
-            for value in row_ints:
-                raw_values.append(value)
-                if len(raw_values) == target:
-                    break
-            if len(raw_values) == target:
-                break
+            raw_values.extend(row_ints)
         if len(raw_values) != target:
             raise TopologyImportError(
                 code="charmm_malformed_psf_indices",
@@ -575,8 +568,7 @@ def _read_charmm_psf_indices(
                 detail=f"expected {target} indices in !{marker}, got {len(raw_values)}",
                 legacy_blocker=legacy_blocker,
             )
-        array = np.asarray(raw_values, dtype=np.int32).reshape((count, width)) - 1
-        if np.any(array < 0) or np.any(array >= atom_count):
+        if raw_values and (min(raw_values) < 1 or max(raw_values) > atom_count):
             raise TopologyImportError(
                 code="charmm_malformed_psf_indices",
                 path=path,
@@ -586,7 +578,7 @@ def _read_charmm_psf_indices(
                 detail=f"out-of-range atom index in !{marker}",
                 legacy_blocker=legacy_blocker,
             )
-        return array
+        return np.asarray(raw_values, dtype=np.int32).reshape((count, width)) - 1
     return empty_index_array(width)
 
 
@@ -783,7 +775,9 @@ def _read_charmm_parameters(
                 canon_bond = min(key_b, key_b[::-1])
                 bonds[canon_bond] = val_b
             elif section == "ANGLES":
-                key_a, val_a = _parse_charmm_angle_parameter(fields)
+                key_a, val_a = _parse_charmm_angle_parameter(
+                    fields, path=path, line_number=line_number
+                )
                 canon_angle = min(key_a, key_a[::-1])
                 angles[canon_angle] = val_a
             elif section == "DIHEDRALS":
@@ -932,18 +926,27 @@ def _parse_charmm_bond_parameter(
 
 def _parse_charmm_angle_parameter(
     fields: Sequence[str],
+    *,
+    path: Path,
+    line_number: int,
 ) -> tuple[tuple[str, str, str], tuple[float, float, float | None, float | None]]:
-    if len(fields) < 5:
-        msg = "unsupported_terms:charmm_malformed_angle_parameters"
-        raise TopologyImportError(msg)
     try:
+        if len(fields) not in {5, 7}:
+            msg = f"expected 5 fields or 7 with Urey-Bradley parameters, got {len(fields)}"
+            raise ValueError(msg)
         k = 2.0 * parse_fortran_float(fields[3]) * KCAL_TO_KJ
         theta = np.deg2rad(parse_fortran_float(fields[4]))
-        urey_k = 2.0 * parse_fortran_float(fields[5]) * KCAL_TO_KJ if len(fields) >= 7 else None
-        urey_distance = parse_fortran_float(fields[6]) if len(fields) >= 7 else None
+        urey_k = 2.0 * parse_fortran_float(fields[5]) * KCAL_TO_KJ if len(fields) == 7 else None
+        urey_distance = parse_fortran_float(fields[6]) if len(fields) == 7 else None
     except ValueError as exc:
-        msg = "unsupported_terms:charmm_malformed_angle_parameters"
-        raise TopologyImportError(msg) from exc
+        raise TopologyImportError(
+            code="charmm_malformed_angle_parameters",
+            path=path,
+            line_number=line_number,
+            section="ANGLES",
+            label="CHARMM parameter file",
+            detail=str(exc),
+        ) from exc
     values = [k, float(theta)]
     if urey_k is not None and urey_distance is not None:
         values.extend([urey_k, urey_distance])
