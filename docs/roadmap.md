@@ -31,11 +31,75 @@ an ASE model into the native simulation graph. Keep PyTorch and JAX out of
 the core installation.
 
 Select the first port by measured force accuracy, supported chemistry,
-weight licensing and complete-step latency. Evaluate Orb-v3 and a
-biomolecular candidate such as AIMNet2 or FeNNix-Bio1 first. Consider
-MACE-OFF24, UMA-S and eSEN only with verified model metadata, unit
-conventions, tensor layouts and source-to-MLX numerical comparisons.
-A weight loader alone does not establish model fidelity.
+weight licensing and complete-step latency. As of December 2026, the plan runs
+in this order:
+
+- **Prerequisite blocker (before learned weights):** Fix topology element-symbol
+  inference in the AMBER, CHARMM and GROMACS importers (for example, protein
+  `CA` and `CT` misclassified as `Ca`). That fix lives on a separate branch and
+  is not yet merged, so it must land before any MLIP weight runs.
+- **First MLIP milestone (1-2 weeks): `AceFF-2.0`.** Build a native MLX port of
+  `AceFF-2.0` (`TensorNet2`, Apache 2.0, 2 layers, width 128, 5 Å cutoff,
+  `q_dim=16`, weighted Coulomb plus atom reference energies, registered in
+  `OpenMM-ML 1.9`) as a local ligand conformer scorer and geometry relaxer
+  reusing `minimize_energy` and `MLIPForceTerm`. Keep gas-phase direct Coulomb
+  distinct from the upstream `OpenMM-ML` toluene test's `12 Å` reaction-field
+  setting. Verify full-atom forces, relative conformer energies, finite
+  differences, rotation and permutation checks, one parameter-gradient check,
+  and M5 Max `batch=1` and `batch=32` CPU-vs-Metal latency and peak memory
+  against upstream CPU implementations on toluene (15 atoms), alanine
+  dipeptide (22 atoms), upstream `ejm_31` (32 atoms) and a charged molecule.
+- **Next target after `AceFF-2.0` numbers land: `OrbMol-v2`.** Scope Orbital
+  Materials' May 2026 `OrbMol-v2` (Apache 2.0, OMol25 and OPoly26, 256-dim
+  latent, 1024-dim MLP, 5 message-passing layers, `ChargeSpinConditioner`,
+  `LatentChargeHead` and `CoulombModule`, not yet registered in `OpenMM-ML 1.9`)
+  to 20-150 active atoms before profiling above 500 atoms.
+- **Secondary and deferred models:** Keep `AIMNet2-2025` (MIT, safetensors, in
+  `OpenMM-ML 1.9`) as an optional apples-to-apples latency benchmark. Defer
+  `PET-MAD v1.0.2` (BSD-3-Clause, conservative forces) for periodic materials
+  and avoid the `v1.1.0` dev non-conservative default. Defer `AceFF-2-OMOL`
+  (`CC BY-ND 4.0`, where Section 2(a)(4) separates technical conversion from
+  derivative redistribution), `UMA-1.2.1` (`FAIR Chemistry License v1`, higher
+  runtime complexity), `MACE-POLAR-1` (`ASL`) and `FeNNix-Bio1` (`ASL`) on
+  license or runtime complexity grounds.
+
+Always benchmark small-molecule MLX runs against CPU rather than assuming
+native Metal alone is a differentiator. Recent upstream releases (December 2026)
+shape both benchmarking and porting:
+
+- `SMTG-Bham/TurboMACE` `v0.1.1` (December 12, 2026, `arXiv:2612.18790`)
+  already ships an Apple Metal FP32 backend.
+- `materialyzeai/matgl` `v4.2.0` (November 30, 2026) reports directional M5 Pro
+  timings on 64-atom TensorNet where JAX CPU (6.6 ms) beats Metal (12.6 ms). Do
+  not extrapolate those numbers directly, but treat them as evidence that
+  small-molecule workloads need head-to-head CPU baselines.
+- `Acellera/tensornet` `v2.0.0` (December 18, 2026) documents old-layout weight
+  remapping.
+- Upstream `openmm/openmm` merged a native `platforms/metal` (`#5488`,
+  October 14, 2026) and DF64 mixed precision (`#5519`, October 22, 2026) on
+  `master` (not yet in release `8.6.1`), distinct from the older
+  `philipturner/openmm-metal` plugin (last pushed August 2024).
+
+A weight loader alone does not establish model fidelity. Verify model metadata,
+unit conventions, tensor layouts and source-to-MLX numerics for every port.
+
+### Deferred `Graph v2` and embedding notes
+
+Defer full `Graph v2`, link atoms, embedding and `EMLE` until `AceFF-2.0`
+returns concrete M5 Max numbers. `EMLE` also carries a periodic re-imaging gap
+on whole-protein DHFR and `3A x 3A` cubic scaling. When `Graph v2` opens, its
+contract covers:
+
+- separate MM, ML and embedding neighbor managers
+- multi-image crystal graphs alongside a non-periodic mode
+- batch tensor semantics
+- `E_total = E_ref + E_interaction(R)` decomposition to avoid FP32
+  `0.094-0.754 kJ/mol` ULP loss at `1e4-1e5 eV`
+- explicit charge semantics, including `-(dq/dR)^T (dE/dq)` when charges
+  depend on positions
+- bucketed NaN-safe padding that distinguishes capacity growth from
+  degree-limit rejection
+- fixed-fractional-coordinate cell and strain differentiation
 
 ### Try a differentiable active region
 
@@ -112,8 +176,9 @@ combined MLX step on matched frames. Keep the cutoff, neighbor rebuilds,
 time step and diagnostics fixed. Record warm-up, median and tail latency,
 peak physical memory, host transfers, synchronization, device, power mode
 and model precision. Verify graph residency before claiming zero-copy
-execution. Compare with OpenMM on Metal when a verified Metal platform is
-available, and label CPU and OpenCL measurements separately.
+execution. Label OpenMM CPU, OpenCL and Metal measurements separately, and
+note whether a Metal baseline comes from upstream `openmm/openmm` `master`
+(`#5488`) or a released build.
 
 ## 2. Make derivatives and numerical precision observable
 
@@ -134,22 +199,29 @@ Do not infer storage traffic, accelerator use, power or throughput from
 unified memory capacity. The [MgO frozen-operator study](./dft-gth-transferability.md#precision-at-higher-cutoffs)
 shows why an accurate final scalar sum alone can leave inaccurate orbital
 actions. Test higher-precision kernels where the measured error originates.
+Defer `DF64` and `Ozaki-II` (`Metal-Ozaki-FP64`) work until `AceFF-2.0` returns
+concrete M5 Max numbers.
 
 ## 3. Establish a small-cell DFT reference
 
-The next periodic benchmark uses the **same scalar norm-conserving ONCVPSP
-file** in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a
-nonzero atomic displacement and a cell strain. Lock input hashes, PBE
-conventions, k points, occupations, cutoff and grid convergence, pressure
-sign, reference build and tolerances before collecting results. Compare
-relative energies, forces and the full stress tensor.
+Keep existing periodic DFT code and gates intact, and pause expansion until
+`AceFF-2.0` returns concrete M5 Max numbers. When DFT work resumes, the
+bounded return point is the **same scalar norm-conserving ONCVPSP (UPF) file**
+in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a nonzero atomic
+displacement and a cell strain. Lock input hashes, PBE conventions, k points,
+occupations, cutoff and grid convergence, pressure sign, reference build and
+tolerances before collecting results. Compare relative energies, forces and the
+full stress tensor.
 
 The Si ONCV execution fixture exercises a real file without nonlinear core
 correction (NLCC). Before admitting PseudoDojo inputs that require NLCC,
 implement core density in the exchange-correlation energy and potential,
 its force and strain derivatives, then verify against a matched source.
-Do not label an arbitrary ONCV file as a PseudoDojo release. See the
-[DFT roadmap](./dft-roadmap.md) for the separate GTH exit criteria.
+PseudoDojo PBE Standard v0.5 keeps `Mg` as q10 at 42 Ha and requires NLCC for
+`Si` and `O`, so switching pseudopotentials alone does not eliminate
+high-cutoff or NLCC work. Do not label an arbitrary ONCV file as a PseudoDojo
+release. See the [DFT roadmap](./dft-roadmap.md) for the separate GTH exit
+criteria.
 
 Prioritize Kerker preconditioning for charge mixing, superposition of
 atomic densities for initialization and an analytic PBE potential checked
@@ -167,7 +239,8 @@ validated configurations should supply active-learning labels.
   expanding `mlx_interaction32`. Extend the [5DFR sampling study](./production-md.md#extended-5dfr-sampling)
   with a stochastic cell-rescaling barostat and multi-seed, multi-nanosecond equilibrium tests over small
   isolated arithmetic speedups. Include block uncertainties and effective
-  sample sizes for density, volume and pressure.
+  sample sizes for density, volume and pressure. Multi-nanosecond equilibrium
+  sampling is deferred until `AceFF-2.0` returns concrete M5 Max numbers.
 - Evaluate an optional OpenFF Interchange import with term-by-term parity
   on a pinned system. Audit the preparation dependencies against those
   actual imports. Keep each native parser's existing acceptance boundary.
