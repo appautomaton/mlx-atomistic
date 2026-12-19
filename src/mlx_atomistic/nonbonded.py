@@ -100,6 +100,61 @@ def normalize_molecule_ids(
     return normalized
 
 
+@dataclass(frozen=True)
+class _MoleculeReduction:
+    """Group atoms by molecule size so each sum has a fixed input order.
+
+    A repeated-index float scatter can accumulate contributions in different
+    orders on Metal. Each atom appears once in the gather tables, even when
+    a protein shares the box with thousands of water molecules.
+    """
+
+    atom_groups: tuple[mx.array, ...]
+    restore_order: mx.array | None
+    molecule_index: mx.array
+    counts: mx.array
+
+    @classmethod
+    def from_ids(cls, ids: np.ndarray, *, dtype: mx.Dtype) -> _MoleculeReduction:
+        """Prepare fixed gather indices from normalized molecule labels."""
+
+        counts = np.bincount(ids)
+        atoms = np.argsort(ids, kind="stable")
+        starts = np.cumsum(counts) - counts
+        groups = []
+        molecule_order = []
+        for size in np.unique(counts):
+            molecules = np.flatnonzero(counts == size)
+            rows = starts[molecules, None] + np.arange(size)
+            groups.append(mx.array(atoms[rows], dtype=mx.int32))
+            molecule_order.append(molecules)
+        restore_order = None
+        if len(groups) > 1:
+            restore_order = mx.array(np.argsort(np.concatenate(molecule_order)), dtype=mx.int32)
+        return cls(
+            atom_groups=tuple(groups),
+            restore_order=restore_order,
+            molecule_index=mx.array(ids, dtype=mx.int32),
+            counts=mx.array(counts, dtype=dtype),
+        )
+
+    def sums(self, values: mx.array) -> mx.array:
+        """Sum scalar or vector particle data in molecule label order."""
+
+        if not self.atom_groups:
+            return values
+        totals = [mx.sum(values[group], axis=1) for group in self.atom_groups]
+        if self.restore_order is None:
+            return totals[0]
+        return mx.concatenate(totals, axis=0)[self.restore_order]
+
+    def centers_by_atom(self, positions: mx.array) -> mx.array:
+        """Return the geometric center of the molecule containing each atom."""
+
+        centers = self.sums(positions) / self.counts[:, None]
+        return centers[self.molecule_index]
+
+
 def molecularly_strained_positions(
     positions: mx.array,
     *,
@@ -140,27 +195,21 @@ def molecularly_strained_positions(
     if masses is not None and as_mx_array(masses).shape != (particle_count,):
         msg = "masses must have shape (n_particles,)"
         raise ValueError(msg)
-    molecule_count = int(np.max(ids)) + 1
-    molecule_index = mx.array(ids, dtype=mx.int32)
-    count_by_molecule = mx.zeros(
-        (molecule_count,),
-        dtype=positions.dtype,
-    ).at[molecule_index].add(mx.ones((particle_count,), dtype=positions.dtype))
-    position_by_molecule = mx.zeros(
-        (molecule_count, 3),
-        dtype=positions.dtype,
-    ).at[molecule_index].add(positions)
-    centers = position_by_molecule / count_by_molecule[:, None]
     if np.array_equal(ids, np.arange(particle_count, dtype=np.int32)):
-        fractional_centers = source_cell.fractional_coordinates(centers)
+        fractional_centers = source_cell.fractional_coordinates(positions)
         fractional_centers = fractional_centers - mx.floor(fractional_centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
-    elif source_cell.is_orthorhombic and target_cell.is_orthorhombic:
+        return positions + (target_centers - positions)
+
+    # Expand centers before applying strain so differentiation with respect
+    # to the cell does not scatter per-atom gradients back to a shared center.
+    centers = _MoleculeReduction.from_ids(ids, dtype=positions.dtype).centers_by_atom(positions)
+    if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
         target_centers = centers * (target_cell.lengths / source_cell.lengths)
     else:
         fractional_centers = source_cell.fractional_coordinates(centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
-    return positions + (target_centers - centers)[molecule_index]
+    return positions + (target_centers - centers)
 
 
 def diagonal_strain_virial(

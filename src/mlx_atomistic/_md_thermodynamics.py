@@ -7,7 +7,7 @@ import numpy as np
 
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
-from mlx_atomistic.nonbonded import normalize_molecule_ids
+from mlx_atomistic.nonbonded import _MoleculeReduction, normalize_molecule_ids
 
 
 def kinetic_energy(
@@ -143,13 +143,9 @@ def kinetic_pressure_tensor(
             molecule_ids,
             particle_count=velocities.shape[0],
         )
-        molecule_count = int(np.max(ids)) + 1
-        indices = mx.array(ids, dtype=mx.int32)
-        molecule_masses = mx.zeros((molecule_count,), dtype=masses.dtype).at[indices].add(masses)
-        momenta = masses[:, None] * velocities
-        molecule_momenta = (
-            mx.zeros((molecule_count, 3), dtype=velocities.dtype).at[indices].add(momenta)
-        )
+        reduction = _MoleculeReduction.from_ids(ids, dtype=masses.dtype)
+        molecule_masses = reduction.sums(masses)
+        molecule_momenta = reduction.sums(masses[:, None] * velocities)
         molecule_velocities = molecule_momenta / molecule_masses[:, None]
         weighted_velocities = molecule_masses[:, None] * molecule_velocities
         return kinetic_energy_scale * mx.sum(

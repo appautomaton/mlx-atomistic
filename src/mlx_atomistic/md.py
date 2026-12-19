@@ -81,6 +81,7 @@ from mlx_atomistic.neighbors import (
     _bounded_metal_md_cache,
 )
 from mlx_atomistic.nonbonded import (
+    _MoleculeReduction,
     molecularly_strained_positions,
     normalize_molecule_ids,
 )
@@ -1990,9 +1991,7 @@ class _PreparedBarostatTopology:
 
     molecule_labels: np.ndarray
     molecule_count: int
-    molecule_index: mx.array
-    count_by_molecule_col: mx.array
-    is_monatomic: bool
+    reduction: _MoleculeReduction | None
     constraint_projection_required: bool
 
 
@@ -2010,12 +2009,6 @@ def _prepare_barostat_topology(
         particle_count=particle_count,
     )
     molecule_count = int(np.max(labels)) + 1 if labels.size else 0
-    molecule_index = mx.array(labels, dtype=mx.int32)
-    count_by_molecule = (
-        mx.zeros((molecule_count,), dtype=dtype)
-        .at[molecule_index]
-        .add(mx.ones((particle_count,), dtype=dtype))
-    )
     is_monatomic = bool(np.array_equal(labels, np.arange(particle_count, dtype=np.int32)))
     projection_required = (
         False
@@ -2026,13 +2019,10 @@ def _prepare_barostat_topology(
             particle_count=particle_count,
         )
     )
-    mx.eval(molecule_index, count_by_molecule)
     return _PreparedBarostatTopology(
         molecule_labels=labels,
         molecule_count=molecule_count,
-        molecule_index=molecule_index,
-        count_by_molecule_col=count_by_molecule[:, None],
-        is_monatomic=is_monatomic,
+        reduction=None if is_monatomic else _MoleculeReduction.from_ids(labels, dtype=dtype),
         constraint_projection_required=projection_required,
     )
 
@@ -2052,23 +2042,18 @@ def _strained_positions_from_topology(
     if masses is not None and as_mx_array(masses).shape != (particle_count,):
         msg = "masses must have shape (n_particles,)"
         raise ValueError(msg)
-    if topology.is_monatomic:
+    if topology.reduction is None:
         fractional_centers = source_cell.fractional_coordinates(positions)
         fractional_centers = fractional_centers - mx.floor(fractional_centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
         return positions + (target_centers - positions)
-    position_by_molecule = (
-        mx.zeros((topology.molecule_count, 3), dtype=positions.dtype)
-        .at[topology.molecule_index]
-        .add(positions)
-    )
-    centers = position_by_molecule / topology.count_by_molecule_col
+    centers = topology.reduction.centers_by_atom(positions)
     if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
         target_centers = centers * (target_cell.lengths / source_cell.lengths)
     else:
         fractional_centers = source_cell.fractional_coordinates(centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
-    return positions + (target_centers - centers)[topology.molecule_index]
+    return positions + (target_centers - centers)
 
 
 def _reuse_or_prepare_force_pipeline(
