@@ -103,16 +103,52 @@ The committed contract currently reports:
   summaries do not retain exact calculation and runtime fingerprints;
 - `production_envelope_verified = false`.
 
-The current Mg-q10/O-q6 feasibility point used the two-atom primitive cell, a
+The historical-frozen Mg-q10/O-q6 feasibility point used the two-atom primitive cell, a
 36-cubed FFT grid, eight occupied bands, and point-group density reconstruction.
 It took `39.892 s`, used `63,770,520` peak temporary bytes, and stopped after 80
 SCF iterations with a `3.5695e-6` direct orbital residual above the locked
 `2e-6` limit. A continuation seeded from that final density and using direct
 Rayleigh-quotient refinement improved the residual to `3.0126e-6` without an
 extra Hamiltonian application, but it also reached 80 iterations and remained
-outside the gate. The remaining blocker is orthogonal subspace convergence,
-not stale projected eigenvalues. The fail-early policy therefore skipped the
-matched full-mesh oracle and seven-point q10 EOS.
+outside the gate. That study stopped before the full-mesh comparison and
+seven-point q10 EOS.
+
+### MgO q10 central point after the Davidson correction
+
+`current-verified` at `6eb460a` on Apple M5 Max, 2026-12-19. Tight Davidson
+iterations use Hermitian symmetry to compute weak couplings from retained
+Hamiltonian actions. Before direct validation, the solver reorthonormalizes
+orbitals reused from the previous SCF iteration.
+
+Two cold reduced-mesh runs each converged in 15 iterations with a maximum
+direct orbital residual of `1.986623e-6`. The matched full mesh converged in
+18 iterations at `1.997418e-6`. Both met the unchanged `2e-6` limit. Their
+energy difference was `3.826013e-7 Ha/atom`, below the `5e-5 Ha/atom` limit.
+This diagnostic covers one volume at 40 Ha. A seven-volume q10 EOS, force
+validation and production resource qualification remain open. The locked
+transferability matrix retains its original evidence.
+
+The raw reports and their SHA-256 digests are under
+`results/dft-mgo-transferability/6eb460a-central/` in the local checkout.
+The workload fingerprint is
+`74453bf759a19229384de6bbd101c17921531c6d93d0e361e5366904a50d6cf1` and
+the runtime fingerprint is
+`a33608cbc42810c9e097cc86945853c91d0818455ecd6c0a3c957658aa9b485c`.
+To repeat the two profiles serially with the same prepared workload, use
+an empty output directory for each report and its density file.
+
+```bash
+for profile in q10-primitive-c40-k4 q10-primitive-c40-k4-full; do
+  uv run --locked python -m mlx_atomistic.benchmarks.dft_mgo eos-point \
+    --manifest results/dft-mgo-transferability/workload-v2/manifest.json \
+    --profile "$profile" --volume-index 3 \
+    --out "results/mgo-check/$profile/report.json" --json
+done
+```
+
+Check `numerical_passed` in both reports before comparing energies.
+
+### Other transferability checks
 
 The primitive geometry and reciprocal-basis transform remain valid. A future
 MgO candidate may use a v2 point-group mesh only after a matched full-versus-
