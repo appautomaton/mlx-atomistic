@@ -59,6 +59,7 @@ from mlx_atomistic.nonbonded import (
     ForceScopeReport,
     NonbondedBackend,
     NonbondedElectrostatics,
+    _MoleculeReduction,
     choose_nonbonded_backend,
     dense_combined_energy_forces,
     diagonal_strain_virial,
@@ -3478,7 +3479,6 @@ class NonbondedPotential:
             molecule_ids,
             particle_count=particle_count,
         )
-        molecule_index = mx.array(ids, dtype=mx.int32)
         if np.array_equal(
             ids,
             np.arange(particle_count, dtype=np.int32),
@@ -3486,19 +3486,8 @@ class NonbondedPotential:
             strain_centers = positions
             molecular_correction = mx.zeros((3,), dtype=positions.dtype)
         else:
-            molecule_count = int(np.max(ids)) + 1
-            counts = (
-                mx.zeros((molecule_count,), dtype=positions.dtype)
-                .at[molecule_index]
-                .add(mx.ones((particle_count,), dtype=positions.dtype))
-            )
-            centers = (
-                mx.zeros((molecule_count, 3), dtype=positions.dtype)
-                .at[molecule_index]
-                .add(positions)
-                / counts[:, None]
-            )
-            strain_centers = centers[molecule_index]
+            reduction = _MoleculeReduction.from_ids(ids, dtype=positions.dtype)
+            strain_centers = reduction.centers_by_atom(positions)
             molecular_correction = mx.sum(
                 direct_forces * (strain_centers - positions),
                 axis=0,
