@@ -190,3 +190,25 @@ def test_q10_rejects_unregistered_workload_before_execution(tmp_path, cold_point
     with pytest.raises(ValueError, match="registered candidate"):
         _run(tmp_path)
     assert calls == []
+
+
+def test_q10_cli_reports_failed_reference_gate(tmp_path, cold_points, capsys):
+    from mlx_atomistic.benchmarks.dft_mgo import main
+
+    _, _, reference = cold_points
+    reference["bulk_derivative"] *= 0.8
+    with pytest.raises(SystemExit) as error:
+        main(
+            [
+                "validate-q10-eos",
+                "--manifest",
+                str(tmp_path / "m.json"),
+                "--out",
+                str(tmp_path),
+                "--json",
+            ]
+        )
+    assert error.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["failed_strict_metrics"] == ["bulk_derivative_relative"]
+    assert result == json.loads((tmp_path / "report.json").read_text())
