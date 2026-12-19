@@ -1,4 +1,4 @@
-"""Exercise the Mg-x diagnostic with a harmonic energy and no material SCFs."""
+"""Exercise cold Mg and O displacements with a harmonic energy oracle."""
 
 import json
 from types import SimpleNamespace
@@ -36,6 +36,7 @@ def harmonic_probe(monkeypatch, workload, tmp_path):
         systems=[],
         stiffness=0.2,
         force_error=0.0,
+        oxygen_error=0.0,
         residual=2e-6,
         overlap=1e-6,
         electrons=16.0,
@@ -53,9 +54,13 @@ def harmonic_probe(monkeypatch, workload, tmp_path):
         assert config.density_tolerance == 4e-7 and config.energy_tolerance == 5e-7
         assert config.davidson.tolerance == config.orbital_tolerance == 2e-6
         eigen = SimpleNamespace(orthonormality_error=state.overlap, residuals=[state.residual])
+        relative = system.positions[0, 0] - (
+            system.positions[1, 0] - state.systems[0].positions[1, 0]
+        )
         return SimpleNamespace(
             electron_count=state.electrons,
-            total_energy=-75.0 + 0.5 * state.stiffness * system.positions[0, 0] ** 2,
+            total_energy=-75.0 + 0.5 * state.stiffness * relative**2,
+            density=np.ones(system.grid.shape, dtype=np.float32),
             system_fingerprint=(
                 "mismatched" if len(state.systems) == state.mismatched_point else system.fingerprint
             ),
@@ -75,7 +80,7 @@ def harmonic_probe(monkeypatch, workload, tmp_path):
         value = float(-state.stiffness * system.positions[0, 0] + state.force_error)
         return SimpleNamespace(
             to_dict=lambda: {
-                "forces_hartree_per_bohr": [[value, 0, 0], [-value, 0, 0]],
+                "forces_hartree_per_bohr": [[value, 0, 0], [-value + state.oxygen_error, 0, 0]],
             }
         )
 
@@ -83,8 +88,10 @@ def harmonic_probe(monkeypatch, workload, tmp_path):
     monkeypatch.setattr(dft, "periodic_scf_forces", forces)
     out = tmp_path / "report.json"
 
-    def run():
-        report = probe.run_mgo_q10_force_diagnostic(manifest_path=workload["manifest"], out=out)
+    def run(**kwargs):
+        report = probe.run_mgo_q10_force_diagnostic(
+            manifest_path=workload["manifest"], out=out, **kwargs
+        )
         assert json.loads(out.read_text()) == report
         return report
 
@@ -138,3 +145,22 @@ def test_bad_displaced_identity_blocks_comparison(harmonic_probe):
     assert report["blocker"] == "scf_gate_failed:minus"
     assert set(report["points"]) == {"center", "minus"}
     assert "numerical_hartree_per_bohr" not in report
+
+
+@pytest.mark.parametrize("oxygen_error", [0.0, 1.01e-4])
+def test_both_x_uses_one_center_and_an_independent_oxygen_stencil(
+    harmonic_probe, tmp_path, oxygen_error
+):
+    state, run = harmonic_probe
+    state.oxygen_error = oxygen_error
+    report = run(both_x=True, save_density=True)
+    assert len(state.systems) == 5
+    assert report["passed"] is (oxygen_error == 0.0)
+    assert report["validation_complete"] is False
+    assert report["components_x"]["O"]["numerical_hartree_per_bohr"] == pytest.approx(0.01)
+    assert abs(report["numerical_net_x_hartree_per_bohr"]) < 1e-10
+    for system, dx in zip(state.systems[3:], [-0.01, 0.01], strict=True):
+        delta = np.asarray(system.positions) - state.systems[0].positions
+        np.testing.assert_allclose(delta, [[0, 0, 0], [dx, 0, 0]], atol=1e-10)
+    assert probe.sha256_file(tmp_path / "density.npy") == report["density_artifact"]["sha256"]
+    np.testing.assert_array_equal(report["cell_bohr"], state.systems[0].grid.cell.matrix)

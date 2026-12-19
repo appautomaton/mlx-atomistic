@@ -1,7 +1,8 @@
-"""Check one off-symmetry Mg-x force at the central ACWF volume.
+"""Check off-symmetry Mg and O forces along x at the central ACWF volume.
 
 Run this opt-in diagnostic under scripts/run_bounded_process.py. Each energy
-uses a cold SCF on the full mesh. The scope is one force component.
+uses a cold SCF on the full mesh. By default only Mg moves.
+With --both-x, displace each ion independently around the same geometry.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from mlx_atomistic._artifact_identity import canonical_json_bytes, sha256_bytes,
 from mlx_atomistic.benchmarks._dft_eos_runner_core import (
     build_point_spec,
     runtime_fingerprint,
+    save_density_artifact,
     summarize_scf_point_result,
     write_atomic,
 )
@@ -51,8 +53,10 @@ def _check_workload(fingerprint: str) -> None:
         raise ValueError("expected the registered primitive MgO q10 workload")
 
 
-def run_mgo_q10_force_diagnostic(*, manifest_path: Path, out: Path) -> dict[str, Any]:
-    """Compare the analytic force with a cold three-point Mg-x stencil."""
+def run_mgo_q10_force_diagnostic(
+    *, manifest_path: Path, out: Path, both_x: bool = False, save_density: bool = False
+) -> dict[str, Any]:
+    """Compare x forces with cold finite differences around a displaced Mg atom."""
 
     import mlx.core as mx
 
@@ -110,6 +114,7 @@ def run_mgo_q10_force_diagnostic(*, manifest_path: Path, out: Path) -> dict[str,
             "selected_device": str(mx.default_device()),
             "numerical_gates": gates,
             "mg_x_center_offset_bohr": CENTER_OFFSET_BOHR,
+            "displaced_atoms": ["Mg", "O"] if both_x else ["Mg"],
             "displacement_bohr": DISPLACEMENT_BOHR,
             "force_threshold_hartree_per_bohr": FORCE_THRESHOLD_HARTREE_PER_BOHR,
         }
@@ -123,17 +128,24 @@ def run_mgo_q10_force_diagnostic(*, manifest_path: Path, out: Path) -> dict[str,
     points = {}
     report = {
         "schema_version": REPORT_SCHEMA,
-        "scope": "single displaced Mg-x component at ACWF central volume",
+        "scope": (
+            "Mg-x and O-x at the same displaced ACWF central geometry"
+            if both_x
+            else "single displaced Mg-x component at ACWF central volume"
+        ),
         "validation_complete": False,
         "status": "blocked",
         "passed": False,
         "point": spec,
         "points": points,
     }
-    for label, sign in (("center", 0), ("minus", -1), ("plus", 1)):
-        offset = CENTER_OFFSET_BOHR + sign * DISPLACEMENT_BOHR
+    stencil = [("center", 0, 0), ("minus", 0, -1), ("plus", 0, 1)]
+    if both_x:
+        stencil.extend([("o_minus", 1, -1), ("o_plus", 1, 1)])
+    for label, atom, sign in stencil:
         displaced = positions.copy()
-        displaced[0, 0] += offset
+        displaced[0, 0] += CENTER_OFFSET_BOHR
+        displaced[atom, 0] += sign * DISPLACEMENT_BOHR
         system = PeriodicDFTSystem(
             cell,
             spec["fft_shape"],
@@ -167,7 +179,8 @@ def run_mgo_q10_force_diagnostic(*, manifest_path: Path, out: Path) -> dict[str,
         points[label] = {
             "calculation_fingerprint": sha256_bytes(canonical_json_bytes(contract)),
             "system_fingerprint": system.fingerprint,
-            "mg_x_offset_bohr": offset,
+            "mg_x_offset_bohr": CENTER_OFFSET_BOHR + (sign * DISPLACEMENT_BOHR if atom == 0 else 0),
+            "o_x_offset_bohr": sign * DISPLACEMENT_BOHR if atom == 1 else 0.0,
             "numerical_passed": passed,
             "result": summary,
         }
@@ -178,22 +191,40 @@ def run_mgo_q10_force_diagnostic(*, manifest_path: Path, out: Path) -> dict[str,
         if label == "center":
             report["analytic_forces"] = periodic_scf_forces(system, result).to_dict()
 
-    analytic = report["analytic_forces"]["forces_hartree_per_bohr"][0][0]
-    numerical = (
-        points["minus"]["result"]["total_energy_hartree"]
-        - points["plus"]["result"]["total_energy_hartree"]
-    ) / (2.0 * DISPLACEMENT_BOHR)
-    error = abs(analytic - numerical)
-    # An identically zero force must never pass this off-symmetry check.
-    resolved = abs(numerical) > FORCE_THRESHOLD_HARTREE_PER_BOHR
-    passed = resolved and error <= FORCE_THRESHOLD_HARTREE_PER_BOHR
-    report.update(
-        status="passed" if passed else "failed",
-        passed=passed,
-        analytic_hartree_per_bohr=analytic,
-        numerical_hartree_per_bohr=numerical,
-        absolute_deviation_hartree_per_bohr=error,
+            if save_density:
+                report["cell_bohr"] = np.asarray(system.grid.cell.matrix).tolist()
+                report["density_artifact"] = save_density_artifact(out, result.density)
+
+    comparisons = {}
+    for atom, symbol in enumerate(spec["displaced_atoms"]):
+        prefix = "" if atom == 0 else "o_"
+        analytic = report["analytic_forces"]["forces_hartree_per_bohr"][atom][0]
+        numerical = (
+            points[prefix + "minus"]["result"]["total_energy_hartree"]
+            - points[prefix + "plus"]["result"]["total_energy_hartree"]
+        ) / (2.0 * DISPLACEMENT_BOHR)
+        error = abs(analytic - numerical)
+        comparisons[symbol] = {
+            "analytic_hartree_per_bohr": analytic,
+            "numerical_hartree_per_bohr": numerical,
+            "absolute_deviation_hartree_per_bohr": error,
+        }
+    # Preserve the original Mg-x fields for existing readers.
+    report.update(comparisons["Mg"])
+    report["components_x"] = comparisons
+    if both_x:
+        report["numerical_net_x_hartree_per_bohr"] = sum(
+            row["numerical_hartree_per_bohr"] for row in comparisons.values()
+        )
+    resolved = all(
+        abs(row["numerical_hartree_per_bohr"]) > FORCE_THRESHOLD_HARTREE_PER_BOHR
+        for row in comparisons.values()
     )
+    passed = resolved and all(
+        row["absolute_deviation_hartree_per_bohr"] <= FORCE_THRESHOLD_HARTREE_PER_BOHR
+        for row in comparisons.values()
+    )
+    report.update(status="passed" if passed else "failed", passed=passed)
     if not resolved:
         report.update(status="blocked", blocker="unresolved_force_signal")
     write_atomic(out, report)
@@ -204,8 +235,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--both-x", action="store_true", help="Also check O at the same center")
+    parser.add_argument("--save-density", action="store_true", help="Keep the displaced density")
     args = parser.parse_args()
-    report = run_mgo_q10_force_diagnostic(manifest_path=args.manifest, out=args.out)
+    report = run_mgo_q10_force_diagnostic(
+        manifest_path=args.manifest,
+        out=args.out,
+        both_x=args.both_x,
+        save_density=args.save_density,
+    )
     return 0 if report["passed"] else 1
 
 
