@@ -41,6 +41,7 @@ from mlx_atomistic.interaction_engine import (
 from mlx_atomistic.metal_kernels import (
     _fused_bonded_force_only_prepared,
     _prepared_parameterized_pme_direct_force_only,
+    _sum_atom_vectors,
     _tile_parameterized_pme_direct_force_only,
     aligned_topology_lj_scales,
     fused_parameterized_lj_forces,
@@ -300,7 +301,7 @@ class HarmonicBondPotential:
         energy = 0.5 * mx.sum(self.k * delta * delta)
         scalar = -self.k * delta / distance
         pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
         return energy, forces
 
     def analytic_virial_tensor(
@@ -436,14 +437,8 @@ class HarmonicAnglePotential:
             - cosine[:, None] * right / (right_norm * right_norm)[:, None]
         )
         center_force = -(left_force + right_force)
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(left_force)
-            .at[j]
-            .add(center_force)
-            .at[k]
-            .add(right_force)
+        forces = _sum_atom_vectors(
+            positions, (i, left_force), (j, center_force), (k, right_force)
         )
         return energy, forces
 
@@ -678,16 +673,8 @@ class PeriodicDihedralPotential:
         force_j = -(force_i - shared)
         force_k = -(force_m + shared)
 
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(force_i)
-            .at[j]
-            .add(force_j)
-            .at[k]
-            .add(force_k)
-            .at[m]
-            .add(force_m)
+        forces = _sum_atom_vectors(
+            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
         )
         return energy, forces
 
@@ -851,16 +838,8 @@ class RBDihedralPotential:
         force_j = -(force_i - shared)
         force_k = -(force_m + shared)
 
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(force_i)
-            .at[j]
-            .add(force_j)
-            .at[k]
-            .add(force_k)
-            .at[m]
-            .add(force_m)
+        forces = _sum_atom_vectors(
+            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
         )
         return mx.sum(energy), forces
 
@@ -941,16 +920,8 @@ class ImproperDihedralPotential(PeriodicDihedralPotential):
         force_j = -(force_i - shared)
         force_k = -(force_m + shared)
 
-        forces = (
-            mx.zeros_like(positions)
-            .at[i]
-            .add(force_i)
-            .at[j]
-            .add(force_j)
-            .at[k]
-            .add(force_k)
-            .at[m]
-            .add(force_m)
+        forces = _sum_atom_vectors(
+            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
         )
         return energy, forces
 
@@ -2756,7 +2727,7 @@ class NonbondedPotential:
         scalar = 24.0 * self.exception_epsilon * (2.0 * inv_r12 - inv_r6) / safe_r2
         scalar = mx.where(mask, scalar, 0.0)
         pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
         return mx.sum(lj_pair_energy), forces
 
     def _exception_lj_forces(
@@ -2807,7 +2778,7 @@ class NonbondedPotential:
         scalar = self.coulomb_constant * charge_products / (safe_r2 * distance)
         scalar = mx.where(mask, scalar, 0.0)
         pair_forces = scalar[:, None] * displacement
-        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
         return mx.sum(pair_energy), forces
 
     def _bare_coulomb_forces(
