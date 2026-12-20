@@ -791,3 +791,61 @@ def test_zero_item_calls_and_mx_compile_compatibility():
     e_comp, q_comp = compiled_forward(pos_mx)
     np.testing.assert_allclose(np.asarray(e_comp), np.asarray(e_eager), atol=1e-5)
     np.testing.assert_allclose(np.asarray(q_comp), np.asarray(q_eager), atol=1e-5)
+
+
+def test_aceff_v2_checkpoint_schema_compatibility():
+    raw_config = {
+        "raw_model": "tensornetv2_alt",
+        "model": "tensornet2",
+        "embedding_dimension": 128,
+        "num_layers": 2,
+        "num_rbf": 32,
+        "rbf_type": "expnorm",
+        "trainable_rbf": False,
+        "activation": "silu",
+        "cutoff_lower": 0.0,
+        "cutoff_upper": 5.0,
+        "max_z": 128,
+        "equivariance_invariance_group": "O(3)",
+        "q_dim": 16,
+        "output_model": "ScalarPlusWeightedCoulomb",
+        "output_mlp_num_layers": 1,
+        "reduce_op": "add",
+        "q_weights": [0.1, 0.2, 1.0],
+        "coulomb_cutoff": None,
+        "coulomb_epsilon_solvent": None,
+        "standardize": False,
+        "mean": 0.0,
+        "std": 1.0,
+        "remove_ref_energy": True,
+        "repulsion": False,
+        "prior_model": ["Atomref", {"Atomref": {"enable": False}}],
+        "prior_args": [
+            {"enable": False, "max_z": 100, "trainable": False},
+            {"enable": False, "max_z": 100, "trainable": False},
+        ],
+    }
+    config = TensorNet2Config.from_mapping(raw_config)
+    assert config.reduce_op == "sum"
+    assert config.coulomb_cutoff is None
+    assert config.coulomb_epsilon_solvent == 78.3
+    assert config.output_mlp_num_layers == 1
+    assert config.remove_ref_energy is True
+
+    state = _make_state_dict(config, seed=79, scale=0.05)
+    state["mean"] = mx.array(0.0, dtype=mx.float32)
+    state["std"] = mx.array(1.0, dtype=mx.float32)
+    state["representation_model.distance.box"] = mx.zeros((3, 3), dtype=mx.float32)
+    for idx in (0, 1):
+        table = np.zeros((100, 1), dtype=np.float32)
+        table[6, 0] = -10.0 * (idx + 1)
+        state[f"prior_model.{idx}.initial_atomref"] = mx.array(table)
+        state[f"prior_model.{idx}.atomref.weight"] = mx.array(table)
+    assert len(state) == 86
+
+    weights = TensorNet2Weights.from_state_dict(state, config)
+    z, pos = _sample_molecule()
+    out = tensornet2_energy(weights, config, z, pos, total_charge=0.0)
+    assert np.isfinite(float(np.asarray(out.energy_interaction)))
+    assert float(out.energy_ref_f64) == 0.0
+    assert out.charges.shape == (len(z), 48)
