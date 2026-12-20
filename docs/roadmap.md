@@ -25,17 +25,184 @@ trained absolute energy would count interactions twice.
 | Hybrid energy accounting | Specify which MM interactions are removed. Differentiate link-atom placement back to both boundary atoms. Validate mechanical embedding first, then PME electrostatic embedding with charge, exclusions and reciprocal corrections accounted for once. |
 | Pressure and long trajectories | Verify the full virial against cell derivatives, including embedding and constraints. Reject NPT for any term without that support. Compare single-rate integration with BAOAB-RESPA using energy drift and sampled distributions before choosing a force-update ratio. |
 
-Use an optional inbound ASE calculator for independent parity and prototyping.
-The existing ASE adapter exposes MLX calculations to ASE. It does not load
-an ASE model into the native simulation graph. Keep PyTorch and JAX out of
-the core installation.
+Use an optional inbound ASE calculator outside the core runtime when running
+external parity checks. The existing ASE adapter exposes MLX calculations to
+ASE. It does not load an ASE model into the native simulation graph. Keep
+PyTorch and JAX out of the core installation, verification suite and benchmark
+runners.
 
-Select the first port by measured force accuracy, supported chemistry,
-weight licensing and complete-step latency. Evaluate Orb-v3 and a
-biomolecular candidate such as AIMNet2 or FeNNix-Bio1 first. Consider
-MACE-OFF24, UMA-S and eSEN only with verified model metadata, unit
-conventions, tensor layouts and source-to-MLX numerical comparisons.
-A weight loader alone does not establish model fidelity.
+Choose additional ports by measured force accuracy, supported chemistry,
+weight licensing and complete-step latency.
+
+- **Prerequisite (resolved in source):** Topology element-symbol inference in
+  the AMBER, CHARMM and GROMACS importers now prioritizes explicit atomic
+  numbers and falls back to mass-aware disambiguation (fixing collisions such
+  as protein `CA` labeled `Ca`, lipid `CL` labeled `Cl`, and ion names `CHL`
+  and `SOD`). Re-prepare any cached `results/` artifacts created before this
+  fix before running MLIP weights against them.
+- **First native model.** [AceFF-2.0](#run-aceff-20-locally) scores and relaxes
+  isolated molecules in MLX. The two-layer TensorNet2 model uses a 5 Å local
+  cutoff, width 128, 16 charge channels per prediction and weighted Coulomb
+  interactions. Its absolute molecular energy cannot serve as an additive
+  correction to an existing MM energy. The next hybrid test needs to specify
+  which MM terms it replaces.
+- **Next model candidate, `OrbMol-v2`.** Scope Orbital
+  Materials' May 2026 `OrbMol-v2` (Apache 2.0, OMol25 and OPoly26, 256-dim
+  latent, 1024-dim MLP, 5 message-passing layers, `ChargeSpinConditioner`,
+  `LatentChargeHead` and `CoulombModule`, not yet registered in `OpenMM-ML 1.9`)
+  to 20-150 active atoms before profiling above 500 atoms.
+- **Secondary and deferred models:** Keep `AIMNet2-2025` (MIT, safetensors, in
+  `OpenMM-ML 1.9`) as an optional apples-to-apples latency benchmark. Defer
+  `PET-MAD v1.0.2` (BSD-3-Clause, conservative forces) for periodic materials
+  and avoid the `v1.1.0` dev non-conservative default. Defer `AceFF-2-OMOL`
+  (`CC BY-ND 4.0`, where Section 2(a)(4) separates technical conversion from
+  derivative redistribution), `UMA-1.2.1` (`FAIR Chemistry License v1`, higher
+  runtime complexity), `MACE-POLAR-1` (`ASL`) and `FeNNix-Bio1` (`ASL`) on
+  license or runtime complexity grounds.
+
+Always benchmark small-molecule MLX runs against CPU rather than assuming
+native Metal alone is a differentiator. Recent upstream releases (December 2026)
+shape both benchmarking and porting:
+
+- `SMTG-Bham/TurboMACE` `v0.1.1` (December 12, 2026, `arXiv:2612.18790`)
+  already ships an Apple Metal FP32 backend.
+- `materialyzeai/matgl` `v4.2.0` (November 30, 2026) reports directional M5 Pro
+  timings on 64-atom TensorNet where JAX CPU (6.6 ms) beats Metal (12.6 ms). Do
+  not extrapolate those numbers directly, but treat them as evidence that
+  small-molecule workloads need head-to-head CPU baselines.
+- `Acellera/tensornet` `v2.0.0` (December 18, 2026) documents old-layout weight
+  remapping.
+- Upstream `openmm/openmm` merged a native `platforms/metal` (`#5488`,
+  October 14, 2026) and DF64 mixed precision (`#5519`, October 22, 2026) on
+  `master` (not yet in release `8.6.1`), distinct from the older
+  `philipturner/openmm-metal` plugin (last pushed August 2024).
+
+A weight loader alone does not establish model fidelity. Verify model metadata,
+unit conventions, tensor layouts and source-to-MLX numerics for every port.
+
+### Run AceFF 2.0 locally
+
+`source` [Acellera/AceFF-2.0](https://huggingface.co/Acellera/AceFF-2.0/tree/67ad6a3b06ee9b44cfbac3bc32117dd6276e9122)
+provides the checkpoint under Apache 2.0. The trained elements are H, B, C,
+N, O, F, Si, P, S, Cl, Br and I. Molecular charges range from −2 to +2 in
+integer steps. The force term supports isolated molecules. It has no periodic
+embedding, cell virial or NPT support.
+
+From a checkout with the Hugging Face CLI, download and convert once. The
+converter checks the source size and SHA-256 before reading any tensors.
+Use a new output directory. An existing shared package can be linked at
+`results/models/aceff_2_0` with `mlx-fp32/` inside it.
+
+```bash
+model=results/models/aceff_2_0
+hf download Acellera/AceFF-2.0 aceff_v2.0.ckpt \
+  --revision 67ad6a3b06ee9b44cfbac3bc32117dd6276e9122 \
+  --local-dir "$model/original"
+uv run --locked python scripts/convert_aceff2_weights.py \
+  --ckpt "$model/original/aceff_v2.0.ckpt" --output "$model/mlx-fp32"
+```
+
+Run the two gas-phase examples at a force tolerance of 0.001 eV/Å. Each JSON file contains atomic numbers,
+relaxed coordinates in Å, interaction energies in eV, the largest absolute
+force component and the reason each optimization stopped. Only structures
+that meet the force tolerance receive a final rank. Labels identify starting
+torsions. Relaxations can end in the same basin.
+
+```bash
+uv run --locked python scripts/demo_aceff_conformers.py --system alanine \
+  --force-tolerance 0.001 --output results/demos/alanine.json
+uv run --locked python scripts/demo_aceff_conformers.py --system ejm_31 \
+  --force-tolerance 0.001 --output results/demos/ejm_31.json
+```
+
+`source` The runtime reads 86 tensors from MLX safetensors. It keeps
+coordinate-independent reference energies separate from the FP32 interaction
+energy. The demos use `AceFFForceTerm` and `minimize_energy` with L-BFGS,
+gas-phase all-pairs Coulomb and reference energies removed. On Metal a
+one-time numerical check selects an FP32 matrix product when the default
+kernel rounds inputs to TF32. The scripts default to `MLX_ENABLE_TF32=0`
+before importing MLX to use the direct FP32 kernel.
+
+`historical-frozen` The [OpenMM-ML 1.9 toluene test](https://github.com/openmm/openmm-ml/blob/1.9/test/TestTorchMDNetPotential.py)
+supplies one energy and the first atom's three force components. Its
+12 Å reaction field uses a solvent dielectric of 78.3 and omits atom references.
+The published conversion is 96.48533212331002 kJ/mol per eV. The adapter's
+96.4916 factor and the gas-phase energy are separate comparisons.
+
+```bash
+MLX_ENABLE_TF32=0 uv run --locked python -m pytest tests/test_aceff2_verification.py \
+  --run-data --run-gpu
+for molecule in toluene alanine ejm_31 acetate methylammonium; do
+  uv run --locked python scripts/benchmark_aceff2.py --fixture "$molecule" \
+    --batch-sizes 1 32 --warmup 3 --repeats 9
+done
+```
+
+`current-verified` at `e0c8759` on an M5 Max with MLX 0.31.2. Converting the
+12,047,031-byte source twice produced the same 3,989,651-byte safetensors
+file (SHA-256 `09b0fc5b2d30a79a4c7dcc1699531793e56c5a86f48146848313ddd54fd2a66c`).
+The frozen toluene energy was −362.461298 kJ/mol. MLX returned −362.461243
+on CPU, −362.461456 on default Metal with the precision check, and −362.461395
+on Metal with TF32 disabled. The largest relative error in the first atom's
+three force components fell from 1.04% on unguarded Metal to 0.000142% with
+the check. These are comparisons on the same coordinates.
+
+Across the five systems below, in both Coulomb modes, the largest absolute
+difference from the NumPy FP64 implementation was 3.73 × 10⁻⁶ eV for energy,
+8.65 × 10⁻⁵ eV/Å for a force component and 4.09 × 10⁻⁶ e for a charge
+channel. The force check uses central differences with a 10⁻⁶ Å displacement.
+These are implementation checks. They do not establish accuracy against
+experiment or a quantum reference.
+
+All nine starts met the 0.01 eV/Å force-component tolerance in 66–259
+iterations. Five were unfinished at 120 iterations. At the stated tolerance,
+the lowest energies came from `ppii` for alanine dipeptide and `twist_180`
+for `ejm_31`. These rankings are sensitive to the stopping criterion.
+
+`current-verified` at `0d0d98a`. At 0.001 eV/Å, L-BFGS reported success
+before any of the nine starts met the force target. The demo now uses
+[FIRE](https://doi.org/10.1103/PhysRevLett.97.170201) in that case, within
+the same 500-step budget. All nine reached the tighter target with 27–75
+additional iterations. The four `ejm_31` energies then spanned just
+0.000123 eV and the order changed. Treat these structures as near ties.
+The shared `minimize_energy` API retains its original stopping behavior.
+
+The table gives both slot medians in **ms per batch** for energy and forces
+together, including synchronization. Each batch size ran CPU, Metal, Metal,
+CPU in one process per molecule, with three warm-ups and nine timed calls per
+slot. The last column is the larger MLX peak across the two batch-32 Metal
+slots, in decimal MB. The Mac was on AC power in Low Power Mode. Thermal
+pressure was unavailable. The two Metal slots differed substantially for
+some batches, even without concurrent benchmark work.
+
+| Molecule | Atoms | CPU ×1 | Metal ×1 | CPU ×32 | Metal ×32 | Peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Acetate (−1) | 7 | 6.61 / 6.58 | 5.59 / 5.58 | 42.31 / 42.14 | 8.76 / 8.80 | 326 |
+| Methylammonium (+1) | 8 | 6.89 / 6.79 | 5.81 / 5.88 | 50.21 / 50.64 | 9.18 / 9.31 | 392 |
+| Toluene | 15 | 8.35 / 8.42 | 6.37 / 5.28 | 125.15 / 126.90 | 15.83 / 26.14 | 990 |
+| Alanine dipeptide | 22 | 11.52 / 11.75 | 5.87 / 5.69 | 240.01 / 235.79 | 23.50 / 51.60 | 1,619 |
+| `ejm_31` | 32 | 17.16 / 17.24 | 6.33 / 6.33 | 440.90 / 440.25 | 80.26 / 99.37 | 2,214 |
+
+These measurements cover isolated molecules. Hybrid MD step latency and
+normal-power performance remain unmeasured.
+
+### Deferred `Graph v2` and embedding notes
+
+The first port covers isolated molecules. Full `Graph v2`, link atoms and
+embedding remain open. `EMLE` also carries a periodic re-imaging gap
+on whole-protein DHFR and `3A x 3A` cubic scaling. When `Graph v2` opens, its
+contract covers:
+
+- separate MM, ML and embedding neighbor managers
+- multi-image crystal graphs alongside a non-periodic mode
+- batch tensor semantics
+- `E_total = E_ref + E_interaction(R)` decomposition to avoid FP32
+  `0.094-0.754 kJ/mol` ULP loss at `1e4-1e5 eV`
+- explicit charge semantics, including `-(dq/dR)^T (dE/dq)` when charges
+  depend on positions
+- bucketed NaN-safe padding that distinguishes capacity growth from
+  degree-limit rejection
+- fixed-fractional-coordinate cell and strain differentiation
 
 ### Try a differentiable active region
 
@@ -107,13 +274,15 @@ workload with 94,232 atoms took 1.8169 ms per step on M5 Max in normal
 power mode. The [measurement](./benchmarks/md-performance-decisions-m5max.md)
 does not predict a hybrid step time.
 
-Measure MM alone, the model alone, an adapter-based calculation and the
-combined MLX step on matched frames. Keep the cutoff, neighbor rebuilds,
-time step and diagnostics fixed. Record warm-up, median and tail latency,
-peak physical memory, host transfers, synchronization, device, power mode
-and model precision. Verify graph residency before claiming zero-copy
-execution. Compare with OpenMM on Metal when a verified Metal platform is
-available, and label CPU and OpenCL measurements separately.
+Measure MLX CPU and MLX Metal head-to-head on matched non-periodic frames
+before evaluating hybrid MM-plus-model steps. Keep the cutoff, neighbor
+rebuilds, time step and diagnostics fixed. Record cold first call, graph build,
+warm-up, median and tail latency, peak physical memory (`mx.get_peak_memory`
+and `ru_maxrss`), host transfers, synchronization, device, power mode, thermal
+pressure and model precision. Verify graph residency before claiming zero-copy
+execution. Label any optional external OpenMM CPU, OpenCL or Metal baseline
+separately, and note whether a Metal baseline comes from upstream
+`openmm/openmm` `master` (`#5488`) or a released build.
 
 ## 2. Make derivatives and numerical precision observable
 
@@ -134,22 +303,27 @@ Do not infer storage traffic, accelerator use, power or throughput from
 unified memory capacity. The [MgO frozen-operator study](./dft-gth-transferability.md#precision-at-higher-cutoffs)
 shows why an accurate final scalar sum alone can leave inaccurate orbital
 actions. Test higher-precision kernels where the measured error originates.
+Keep `DF64` and `Ozaki-II` experiments deferred until a measured error warrants them.
 
 ## 3. Establish a small-cell DFT reference
 
-The next periodic benchmark uses the **same scalar norm-conserving ONCVPSP
-file** in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a
-nonzero atomic displacement and a cell strain. Lock input hashes, PBE
-conventions, k points, occupations, cutoff and grid convergence, pressure
-sign, reference build and tolerances before collecting results. Compare
-relative energies, forces and the full stress tensor.
+Keep existing periodic DFT code and gates intact. When DFT work resumes, the
+bounded return point is the **same scalar norm-conserving ONCVPSP (UPF) file**
+in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a nonzero atomic
+displacement and a cell strain. Lock input hashes, PBE conventions, k points,
+occupations, cutoff and grid convergence, pressure sign, reference build and
+tolerances before collecting results. Compare relative energies, forces and the
+full stress tensor.
 
 The Si ONCV execution fixture exercises a real file without nonlinear core
 correction (NLCC). Before admitting PseudoDojo inputs that require NLCC,
 implement core density in the exchange-correlation energy and potential,
 its force and strain derivatives, then verify against a matched source.
-Do not label an arbitrary ONCV file as a PseudoDojo release. See the
-[DFT roadmap](./dft-roadmap.md) for the separate GTH exit criteria.
+PseudoDojo PBE Standard v0.5 keeps `Mg` as q10 at 42 Ha and requires NLCC for
+`Si` and `O`, so switching pseudopotentials alone does not eliminate
+high-cutoff or NLCC work. Do not label an arbitrary ONCV file as a PseudoDojo
+release. See the [DFT roadmap](./dft-roadmap.md) for the separate GTH exit
+criteria.
 
 Prioritize Kerker preconditioning for charge mixing, superposition of
 atomic densities for initialization and an analytic PBE potential checked
@@ -167,7 +341,8 @@ validated configurations should supply active-learning labels.
   expanding `mlx_interaction32`. Extend the [5DFR sampling study](./production-md.md#extended-5dfr-sampling)
   with a stochastic cell-rescaling barostat and multi-seed, multi-nanosecond equilibrium tests over small
   isolated arithmetic speedups. Include block uncertainties and effective
-  sample sizes for density, volume and pressure.
+  sample sizes for density, volume and pressure. Multi-nanosecond equilibrium
+  sampling remains a separate validation milestone.
 - Evaluate an optional OpenFF Interchange import with term-by-term parity
   on a pinned system. Audit the preparation dependencies against those
   actual imports. Keep each native parser's existing acceptance boundary.

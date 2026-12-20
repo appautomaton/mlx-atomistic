@@ -1,0 +1,168 @@
+{
+  "name": "toluene",
+  "evidence_label": "source",
+  "source": {
+    "repo": "openmm/openmm-ml",
+    "ref": "1.9",
+    "path": "test/data/toluene/toluene.pdb",
+    "sha256": "bcb9195b128dcf285a028a01f367949b8d1adcb4c7674341dfbed9207155dd63",
+    "frozen_reference_path": "test/TestTorchMDNetPotential.py",
+    "reference_generator_path": "test/data/aceff_energies.py"
+  },
+  "units": {
+    "coordinates": "angstrom",
+    "energy_frozen": "kilojoule_per_mole",
+    "force_frozen": "kilojoule_per_mole_per_nanometer",
+    "ev_to_kj_mol_openmm_unit": 96.48533212331002,
+    "ev_to_kj_mol_openmm_ml_adapter": 96.4916,
+    "unit_note": "aceff_energies.py converts TMDNETCalculator eV outputs using openmm.unit (eV/item -> kJ/mol = 96.48533212331002), whereas TorchMDNetPotentialImplFactory.createImpl defaults to energyScale=96.4916 (~65 ppm higher)."
+  },
+  "charge": 0,
+  "atom_names": [
+    "C1",
+    "C2",
+    "C3",
+    "C4",
+    "C5",
+    "C6",
+    "C7",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "H7",
+    "H8"
+  ],
+  "symbols": [
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "C",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H",
+    "H"
+  ],
+  "atomic_numbers": [
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1,
+    1
+  ],
+  "positions_angstrom": [
+    [
+      2.199,
+      -0.143,
+      0.062
+    ],
+    [
+      0.713,
+      -0.073,
+      0.011
+    ],
+    [
+      0.076,
+      1.155,
+      0.101
+    ],
+    [
+      -1.298,
+      1.288,
+      0.06
+    ],
+    [
+      -2.077,
+      0.159,
+      -0.076
+    ],
+    [
+      -1.445,
+      -1.066,
+      -0.167
+    ],
+    [
+      -0.07,
+      -1.2,
+      -0.126
+    ],
+    [
+      2.463,
+      -0.598,
+      1.048
+    ],
+    [
+      2.621,
+      0.858,
+      0.021
+    ],
+    [
+      2.604,
+      -0.841,
+      -0.701
+    ],
+    [
+      0.727,
+      2.035,
+      0.209
+    ],
+    [
+      -1.731,
+      2.295,
+      0.138
+    ],
+    [
+      -3.158,
+      0.259,
+      -0.109
+    ],
+    [
+      -2.051,
+      -1.972,
+      -0.275
+    ],
+    [
+      0.429,
+      -2.158,
+      -0.196
+    ]
+  ],
+  "frozen_references": {
+    "aceff-2.0": {
+      "evidence_label": "historical-frozen",
+      "energy_kj_mol": -362.4612980692178,
+      "force_atom0_kj_mol_nm": [
+        387.4684753417969,
+        -1090.3306884765625,
+        799.9639892578125
+      ],
+      "energy_ev_openmm_unit": -3.756646633148193,
+      "coulomb_mode": "reaction_field",
+      "coulomb_cutoff_angstrom": 12.0,
+      "coulomb_epsilon_solvent": 78.3,
+      "remove_ref_energy": true,
+      "periodic": false,
+      "tolerance_rtol": 0.0001,
+      "note": "Computed upstream with TMDNETCalculator(..., coulomb_cutoff=12) using OpenMM reaction-field Coulomb (default epsilon_solvent=78.3), NOT gas-phase all-to-all direct Coulomb."
+    }
+  }
+}
