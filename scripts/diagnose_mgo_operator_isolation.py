@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import platform
 import resource
 import sys
@@ -35,6 +36,10 @@ from scipy.linalg import eigh
 from mlx_atomistic._artifact_identity import sha256_file
 from mlx_atomistic.benchmarks._dft_eos_runner_core import runtime_fingerprint
 from mlx_atomistic.benchmarks.dft_mgo import load_mgo_workload
+from mlx_atomistic.benchmarks.dft_mgo_eos import (
+    load_mgo_eos_references,
+    validation_lattice_constants,
+)
 from mlx_atomistic.benchmarks.dft_mgo_eos_runner import (
     _kpoint_mesh,
     _scf_config,
@@ -1484,6 +1489,9 @@ def _davidson_c128(
 
     def apply_h(vecs: np.ndarray) -> np.ndarray:
         m = vecs.shape[1]
+        if m > n_bands:
+            chunks = [apply_h(vecs[:, start : start + n_bands]) for start in range(0, m, n_bands)]
+            return np.concatenate(chunks, axis=1)
         grid = np.zeros((m, grid_size), dtype=np.complex128)
         grid[:, active_idx] = vecs.T
         real = np.fft.ifftn(grid.reshape((m, *grid_shape)), axes=(-3, -2, -1))
@@ -1563,23 +1571,29 @@ def _davidson_c128(
     return evals, evecs, res_norms, h_calls
 
 
-def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
-    """Run and time one small complex128 CPU iterative SCF against a saved report."""
+def _run_cpu_c128_scf_point(
+    manifest: Path,
+    *,
+    cutoff_hartree: float,
+    fft_shape: tuple[int, int, int],
+    volume_index: int,
+    lattice_constant_angstrom: float,
+    profile: str,
+    max_batch_transient_bytes: int = 536870912,
+    compare_report: Path | None = None,
+) -> dict[str, Any]:
+    """Run one cold CPU complex128 iterative SCF point for primitive MgO q10."""
 
     _require_cpu_device()
     tracemalloc.start()
     t_total_start = perf_counter()
     workload, resources = load_mgo_workload(manifest)
     _check_workload(workload["workload_fingerprint"])
-    report = json.loads(point.read_text())
-    spec = report["point"]
-    cell, positions = _system_geometry(
-        workload["primitive_system"],
-        spec["lattice_constant_angstrom"] * ANGSTROM_TO_BOHR,
-    )
+    a_bohr = float(lattice_constant_angstrom) * ANGSTROM_TO_BOHR
+    cell, positions = _system_geometry(workload["primitive_system"], a_bohr)
     system = PeriodicDFTSystem(
         cell,
-        spec["fft_shape"],
+        fft_shape,
         positions,
         electron_count=16,
         pseudopotentials=(
@@ -1587,6 +1601,11 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
             read_gth(resources["o_q6"], element="O", name="GTH-PBE-q6"),
         ),
     )
+    spec = {
+        "kpoint_centering": "gamma",
+        "kpoint_mesh": [4, 4, 4],
+        "symmetry_reduction": "full_cubic_point_group",
+    }
     grid_shape = system.grid.shape
     grid_size = int(system.grid.size)
     volume = float(system.grid.volume)
@@ -1598,15 +1617,22 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
     rec_vecs_f64 = _reciprocal_vectors_f64(cell_matrix, grid_shape)
     b_rows = 2.0 * math.pi * np.linalg.inv(cell_matrix).T
 
+    # Non-aliasing bound for primitive FCC cell (|a_i| = a / sqrt(2)).
+    non_aliasing_bound_4r = 4.0 * a_bohr * math.sqrt(float(cutoff_hartree)) / (2.0 * math.pi)
+    cubic_4r_info = 4.0 * a_bohr * math.sqrt(2.0 * float(cutoff_hartree)) / (2.0 * math.pi)
+    min_grid = min(grid_shape)
+    max_abs_g = 0
+    max_g_span = 0
+
     with _ProjectorCache() as cache:
         ctrl = _PeriodicSCFController.create(
             system,
-            cutoff_hartree=spec["cutoff_hartree"],
+            cutoff_hartree=float(cutoff_hartree),
             kpoint_mesh=_kpoint_mesh(spec, cell),
             n_bands=n_bands,
             config=_scf_config(
                 workload,
-                max_batch_transient_bytes=spec["max_batch_transient_bytes"],
+                max_batch_transient_bytes=max_batch_transient_bytes,
             ),
             xc_functional=None,
             initial_density=None,
@@ -1632,7 +1658,11 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
             basis = ctrl.setup.bases[lane]
             layout = basis._layout
             active_idx = layout._active_flat_indices_np.astype(np.int64)
-            integer_g = layout._active_integer_g_np.astype(np.float64)
+            integer_g_int = layout._active_integer_g_np
+            max_abs_g = max(max_abs_g, int(np.max(np.abs(integer_g_int))))
+            span = integer_g_int.max(axis=0) - integer_g_int.min(axis=0) + 1
+            max_g_span = max(max_g_span, int(np.max(span)))
+            integer_g = integer_g_int.astype(np.float64)
             k_red = np.asarray(ctrl.setup.kpoint_mesh.points[lane].vector, dtype=np.float64)
             shifted = (integer_g + k_red[None, :]) @ b_rows
             kinetic = 0.5 * np.sum(shifted * shifted, axis=1)
@@ -1674,11 +1704,17 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
     density_residual = math.inf
     max_orb_res = math.inf
     max_ortho_err = 0.0
+    raw_target_electron_count = math.nan
+    raw_electron_count_error = math.nan
+    all_finite = True
     total_energy = math.nan
     converged = False
     iters_done = 0
     iter_times: list[float] = []
     density_scale = (grid_size * grid_size) / volume
+    v_eff_min = math.nan
+    v_eff_max = math.nan
+    v_eff_rms = math.nan
 
     for iteration in range(1, int(scf_cfg["max_iterations"]) + 1):
         t_iter = perf_counter()
@@ -1687,6 +1723,9 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
         v_h, e_h = _hartree_potential_f64(density, rec_vecs_f64, dv)
         _, v_xc, e_xc = _pbe_pw92_f64(density, rec_vecs_f64, dv)
         v_eff = v_loc_f64 + v_h + v_xc
+        v_eff_min = float(np.min(v_eff))
+        v_eff_max = float(np.max(v_eff))
+        v_eff_rms = float(np.sqrt(np.mean(v_eff * v_eff)))
         pot_seconds += perf_counter() - t_p
 
         if (
@@ -1752,9 +1791,25 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
                     permuted = owner_rho[perms_np[term.permutation_index]].reshape(grid_shape)
                     target_density += term.weight * permuted
         target_count = float(np.sum(target_density) * dv)
+        raw_target_electron_count = target_count
+        raw_electron_count_error = abs(target_count - n_electrons)
+        if not (
+            np.all(np.isfinite(v_eff))
+            and np.all(np.isfinite(target_density))
+            and math.isfinite(target_count)
+            and target_count > 0.0
+            and math.isfinite(band_energy)
+            and math.isfinite(e_h)
+            and math.isfinite(e_xc)
+        ):
+            all_finite = False
+            raise RuntimeError(f"non-finite SCF state at iteration {iteration}")
         target_density *= n_electrons / target_count
         density_xc = float(np.sum(density * v_xc) * dv)
         total_energy = band_energy - e_h + e_xc - density_xc + ewald_energy
+        if not math.isfinite(total_energy):
+            all_finite = False
+            raise RuntimeError(f"non-finite total energy at iteration {iteration}")
         delta_rho = target_density - density
         density_residual = float(np.sqrt(np.sum(delta_rho * delta_rho, dtype=np.float64) * dv))
         energy_delta = total_energy - prev_energy if math.isfinite(prev_energy) else math.inf
@@ -1790,29 +1845,78 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
     total_wall = perf_counter() - t_total_start
     _, peak_traced_bytes = tracemalloc.get_traced_memory()
     tracemalloc.stop()
-    saved_energy = float(report["result"]["total_energy_hartree"])
     electron_count = float(np.sum(density) * dv)
+
+    saved_block: dict[str, Any] = {}
+    if compare_report is not None:
+        report = json.loads(compare_report.read_text())
+        saved_energy = float(report["result"]["total_energy_hartree"])
+        saved_wall = float(report["result"]["elapsed_wall_seconds"])
+        saved_converged = bool(report["result"]["converged"])
+        saved_block = {
+            "report_path": str(compare_report),
+            "report_sha256": sha256_file(compare_report),
+            "saved_metal_energy_hartree": saved_energy,
+            "saved_metal_converged": saved_converged,
+            "saved_metal_energy_role": (
+                "converged_reference" if saved_converged else "unconverged_diagnostic_only"
+            ),
+            "saved_metal_scf_iterations": int(report["result"]["scf_iterations"]),
+            "saved_metal_max_orbital_residual": float(report["result"]["maximum_orbital_residual"]),
+            "saved_metal_wall_seconds": saved_wall,
+            "energy_diff_hartree": float(total_energy - saved_energy),
+            "energy_diff_mev_per_atom": float(
+                (total_energy - saved_energy) * 27211.386245988 / 2.0
+            ),
+            "cpu_c128_over_metal_ratio": float(total_wall / max(saved_wall, 1e-12)),
+        }
+
     return {
         "evidence": "project-derived",
         "device": "cpu-numpy-scipy-complex128",
-        "report_path": str(point),
-        "report_sha256": sha256_file(point),
-        "profile": spec["profile"],
-        "volume_index": int(spec["volume_index"]),
-        "cutoff_hartree": float(spec["cutoff_hartree"]),
+        "initial_guess": "cold-uniform-density-kinetic-orbitals",
+        "thread_env": {
+            "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
+            "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS"),
+            "VECLIB_MAXIMUM_THREADS": os.environ.get("VECLIB_MAXIMUM_THREADS"),
+            "MLX_ATOMISTIC_DEVICE": os.environ.get("MLX_ATOMISTIC_DEVICE"),
+        },
+        "profile": profile,
+        "volume_index": int(volume_index),
+        "lattice_constant_angstrom": float(lattice_constant_angstrom),
+        "lattice_constant_bohr": float(a_bohr),
+        "cutoff_hartree": float(cutoff_hartree),
         "fft_shape": list(grid_shape),
         "explicit_kpoint_count": len(owned),
         "basis_sizes": [int(len(item["active_idx"])) for item in lane_data],
+        "aliasing_check": {
+            "non_aliasing_bound_4r": float(non_aliasing_bound_4r),
+            "non_aliasing_margin": float(min_grid - non_aliasing_bound_4r),
+            "non_aliasing_ok": bool(min_grid > non_aliasing_bound_4r),
+            "max_abs_integer_g": int(max_abs_g),
+            "density_conv_min_grid": int(2 * max_g_span - 1),
+            "density_conv_ok": bool(min_grid >= 2 * max_g_span - 1),
+            "cubic_4r_informational": float(cubic_4r_info),
+            "pbe_translation_error_note": (
+                "Separate from linear wavefunction/density aliasing, nonlinear PBE-PW92 "
+                "grid sampling requires ~96^3 even at 40 Ha for sub-1e-4 Ha/bohr net force."
+            ),
+        },
+        "potential_stats": {
+            "v_eff_min": v_eff_min,
+            "v_eff_max": v_eff_max,
+            "v_eff_rms": v_eff_rms,
+        },
         "converged": converged,
         "scf_iterations": iters_done,
         "total_energy_hartree": float(total_energy),
-        "saved_metal_energy_hartree": saved_energy,
-        "energy_diff_hartree": float(total_energy - saved_energy),
-        "energy_diff_mev_per_atom": float((total_energy - saved_energy) * 27211.386245988 / 2.0),
         "density_residual": float(density_residual),
         "energy_delta_hartree": float(energy_delta),
+        "all_finite": bool(all_finite and np.all(np.isfinite(density))),
         "max_orbital_residual": float(max_orb_res),
         "max_orthonormality_error": float(max_ortho_err),
+        "raw_target_electron_count": float(raw_target_electron_count),
+        "raw_electron_count_error": float(raw_electron_count_error),
         "electron_count_error": float(abs(electron_count - n_electrons)),
         "total_h_vector_applies": int(total_h_calls),
         "timings_seconds": {
@@ -1822,29 +1926,110 @@ def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
             "density_and_mixing": float(den_seconds),
             "total_wall": float(total_wall),
             "mean_per_iteration": float(np.mean(iter_times)) if iter_times else 0.0,
-            "saved_metal_wall_seconds": float(report["result"]["elapsed_wall_seconds"]),
-            "cpu_c128_over_metal_ratio": float(
-                total_wall / max(float(report["result"]["elapsed_wall_seconds"]), 1e-12)
-            ),
         },
         "memory": {
             "peak_rss_bytes": _rss_bytes(),
             "tracemalloc_peak_bytes": int(peak_traced_bytes),
         },
+        "comparison": saved_block or None,
     }
+
+
+def run_cpu_c128_scf_baseline(manifest: Path, point: Path) -> dict[str, Any]:
+    """Run and time one small complex128 CPU iterative SCF against a saved report."""
+
+    report = json.loads(point.read_text())
+    spec = report["point"]
+    result = _run_cpu_c128_scf_point(
+        manifest,
+        cutoff_hartree=float(spec["cutoff_hartree"]),
+        fft_shape=tuple(int(n) for n in spec["fft_shape"]),
+        volume_index=int(spec["volume_index"]),
+        lattice_constant_angstrom=float(spec["lattice_constant_angstrom"]),
+        profile=str(spec["profile"]),
+        max_batch_transient_bytes=int(spec["max_batch_transient_bytes"]),
+        compare_report=point,
+    )
+    cmp = result.pop("comparison") or {}
+    # Preserve top-level v1 keys used by earlier scf-baseline output.
+    for key in (
+        "report_path",
+        "report_sha256",
+        "saved_metal_energy_hartree",
+        "energy_diff_hartree",
+        "energy_diff_mev_per_atom",
+    ):
+        if key in cmp:
+            result[key] = cmp[key]
+    if "saved_metal_wall_seconds" in cmp:
+        result["timings_seconds"]["saved_metal_wall_seconds"] = cmp["saved_metal_wall_seconds"]
+        result["timings_seconds"]["cpu_c128_over_metal_ratio"] = cmp["cpu_c128_over_metal_ratio"]
+    return result
+
+
+def run_cpu_c128_scf_point(
+    manifest: Path,
+    *,
+    cutoff_hartree: float,
+    grid: int,
+    volume_index: int,
+    compare_report: Path | None = None,
+) -> dict[str, Any]:
+    """Run one opt-in CPU complex128 SCF point using reference EOS lattice constants."""
+
+    if grid <= 0:
+        raise ValueError("grid must be a positive integer")
+    if cutoff_hartree <= 0.0:
+        raise ValueError("cutoff_hartree must be positive")
+    lattices = validation_lattice_constants(load_mgo_eos_references())
+    if not 0 <= volume_index < len(lattices):
+        raise ValueError(f"volume_index must be in [0, {len(lattices) - 1}]")
+    lattice_a = float(lattices[volume_index])
+    profile = f"cpu-c128-primitive-c{cutoff_hartree:g}-k4-grid{grid}"
+    return _run_cpu_c128_scf_point(
+        manifest,
+        cutoff_hartree=float(cutoff_hartree),
+        fft_shape=(int(grid), int(grid), int(grid)),
+        volume_index=int(volume_index),
+        lattice_constant_angstrom=lattice_a,
+        profile=profile,
+        compare_report=compare_report,
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument("--point", type=Path, required=True)
+    parser.add_argument("--point", type=Path, default=None)
     parser.add_argument("--lanes", type=int, nargs="*", default=None)
-    parser.add_argument("--mode", choices=("isolate", "scf-baseline"), default="isolate")
+    parser.add_argument(
+        "--mode",
+        choices=("isolate", "scf-baseline", "scf-point"),
+        default="isolate",
+    )
+    parser.add_argument("--cutoff", type=float, default=None)
+    parser.add_argument("--grid", type=int, default=None)
+    parser.add_argument("--volume-index", type=int, default=None)
+    parser.add_argument("--compare-report", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
-    if args.mode == "scf-baseline":
+    if args.mode == "scf-point":
+        if args.cutoff is None or args.grid is None or args.volume_index is None:
+            parser.error("--mode scf-point requires --cutoff, --grid, and --volume-index")
+        payload = run_cpu_c128_scf_point(
+            args.manifest,
+            cutoff_hartree=args.cutoff,
+            grid=args.grid,
+            volume_index=args.volume_index,
+            compare_report=args.compare_report,
+        )
+    elif args.mode == "scf-baseline":
+        if args.point is None:
+            parser.error("--mode scf-baseline requires --point")
         payload = run_cpu_c128_scf_baseline(args.manifest, args.point)
     else:
+        if args.point is None:
+            parser.error("--mode isolate requires --point")
         payload = diagnose_point_all_lanes(args.manifest, args.point, args.lanes)
     text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
     if args.out is not None:

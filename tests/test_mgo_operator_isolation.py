@@ -241,3 +241,13 @@ def test_davidson_c128_matches_dense_eigh():
     np.testing.assert_allclose(evals, ref_evals, atol=1e-10)
     assert float(np.max(res_norms)) < 1e-10
     np.testing.assert_allclose(evecs.conj().T @ evecs, np.eye(2), atol=1e-12)
+
+
+def test_scf_point_input_validation(tmp_path: Path):
+    manifest = tmp_path / "manifest.json"
+    with pytest.raises(ValueError, match="grid"):
+        iso.run_cpu_c128_scf_point(manifest, cutoff_hartree=60.0, grid=0, volume_index=3)
+    with pytest.raises(ValueError, match="cutoff_hartree"):
+        iso.run_cpu_c128_scf_point(manifest, cutoff_hartree=0.0, grid=48, volume_index=3)
+    with pytest.raises(ValueError, match="volume_index"):
+        iso.run_cpu_c128_scf_point(manifest, cutoff_hartree=60.0, grid=48, volume_index=99)
