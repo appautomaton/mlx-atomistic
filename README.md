@@ -47,6 +47,10 @@ stay strictly on reference and validation lanes. None of them sits on the MLX ru
 ## Features
 
 - **Apple Silicon native:** MLX arrays and custom Metal kernels execute on your local Mac GPU.
+- **Small-molecule conformers** use [AceFF-2.0 on MLX](docs/roadmap.md#run-aceff-20-locally)
+  to score and relax isolated molecules with a pretrained TensorNet2 model.
+  The converter verifies a separate 12 MB checkpoint. Evaluation loads the
+  resulting 4 MB safetensors file and differentiates the energy in MLX.
 - **Differentiable active regions** use [`MLIPForceTerm`](docs/roadmap.md#try-a-differentiable-active-region)
   to add a caller-supplied MLX energy to fixed-cell MD. The periodic graph carries
   integer image shifts, directed edges and a physical cutoff mask. The term

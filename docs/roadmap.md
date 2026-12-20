@@ -31,9 +31,8 @@ ASE. It does not load an ASE model into the native simulation graph. Keep
 PyTorch and JAX out of the core installation, verification suite and benchmark
 runners.
 
-Select the first port by measured force accuracy, supported chemistry,
-weight licensing and complete-step latency. As of December 2026, the plan runs
-in this order:
+Choose additional ports by measured force accuracy, supported chemistry,
+weight licensing and complete-step latency.
 
 - **Prerequisite (resolved in source):** Topology element-symbol inference in
   the AMBER, CHARMM and GROMACS importers now prioritizes explicit atomic
@@ -41,28 +40,13 @@ in this order:
   as protein `CA` labeled `Ca`, lipid `CL` labeled `Cl`, and ion names `CHL`
   and `SOD`). Re-prepare any cached `results/` artifacts created before this
   fix before running MLIP weights against them.
-- **First MLIP milestone (1-2 weeks): `AceFF-2.0`.** Build a native MLX port of
-  `AceFF-2.0` (`TensorNet2`, Apache 2.0, 2 layers, width 128, 5 Å cutoff,
-  `q_dim=16`, weighted Coulomb plus atom reference energies, registered in
-  `OpenMM-ML 1.9`) as a non-periodic local ligand conformer scorer and geometry
-  relaxer reusing `minimize_energy(..., cell=None, method="l-bfgs")` and
-  `AceFFForceTerm` (without weakening periodic `MLIPForceTerm` or advertising
-  NPT). Set `MLX_ENABLE_TF32=0` before importing MLX when running strict IEEE
-  FP32 parity or benchmarks on Apple M5 NAX GPUs. Keep gas-phase direct Coulomb distinct from the upstream
-  `OpenMM-ML 1.9` toluene test's `coulomb_cutoff=12.0 Å, epsilon_solvent=78.3`
-  reaction-field setting. Match the upstream `Acellera/tensornet@v2.0.0`
-  (`model.py:558-575`) readout order (`std -> prior -> reduce -> +mean` once
-  per molecule) and keep exact `openmm.unit` conversion
-  (`96.48533212331002 kJ/mol/eV` in `test/data/aceff_energies.py`) distinct
-  from the live `OpenMM-ML` adapter default (`96.4916`). Verify full-atom
-  forces, relative conformer energies, finite differences including `dq/dR`,
-  rotation and permutation checks, one parameter-gradient check, and serialized
-  ABBA M5 Max `batch=1` and `batch=32` MLX CPU-vs-Metal latency and peak
-  memory on toluene (15 atoms), fresh non-periodic `alanine-dipeptide-implicit`
-  (22 atoms, distinct from `OpenMM-ML`'s periodic
-  `alanine-dipeptide-explicit.pdb`), upstream `ejm_31` (32 atoms), acetate
-  (`Q=-1`) and methylammonium (`Q=+1`).
-- **Next target after `AceFF-2.0` numbers land: `OrbMol-v2`.** Scope Orbital
+- **First native model.** [AceFF-2.0](#run-aceff-20-locally) scores and relaxes
+  isolated molecules in MLX. The two-layer TensorNet2 model uses a 5 Å local
+  cutoff, width 128, 16 charge channels per prediction and weighted Coulomb
+  interactions. Its absolute molecular energy cannot serve as an additive
+  correction to an existing MM energy. The next hybrid test needs to specify
+  which MM terms it replaces.
+- **Next model candidate, `OrbMol-v2`.** Scope Orbital
   Materials' May 2026 `OrbMol-v2` (Apache 2.0, OMol25 and OPoly26, 256-dim
   latent, 1024-dim MLP, 5 message-passing layers, `ChargeSpinConditioner`,
   `LatentChargeHead` and `CoulombModule`, not yet registered in `OpenMM-ML 1.9`)
@@ -96,10 +80,116 @@ shape both benchmarking and porting:
 A weight loader alone does not establish model fidelity. Verify model metadata,
 unit conventions, tensor layouts and source-to-MLX numerics for every port.
 
+### Run AceFF 2.0 locally
+
+`source` [Acellera/AceFF-2.0](https://huggingface.co/Acellera/AceFF-2.0/tree/67ad6a3b06ee9b44cfbac3bc32117dd6276e9122)
+provides the checkpoint under Apache 2.0. The trained elements are H, B, C,
+N, O, F, Si, P, S, Cl, Br and I. Molecular charges range from −2 to +2 in
+integer steps. The force term supports isolated molecules. It has no periodic
+embedding, cell virial or NPT support.
+
+From a checkout with the Hugging Face CLI, download and convert once. The
+converter checks the source size and SHA-256 before reading any tensors.
+Use a new output directory. An existing shared package can be linked at
+`results/models/aceff_2_0` with `mlx-fp32/` inside it.
+
+```bash
+model=results/models/aceff_2_0
+hf download Acellera/AceFF-2.0 aceff_v2.0.ckpt \
+  --revision 67ad6a3b06ee9b44cfbac3bc32117dd6276e9122 \
+  --local-dir "$model/original"
+uv run --locked python scripts/convert_aceff2_weights.py \
+  --ckpt "$model/original/aceff_v2.0.ckpt" --output "$model/mlx-fp32"
+```
+
+Run the two gas-phase examples at a force tolerance of 0.001 eV/Å. Each JSON file contains atomic numbers,
+relaxed coordinates in Å, interaction energies in eV, the largest absolute
+force component and the reason each optimization stopped. Only structures
+that meet the force tolerance receive a final rank. Labels identify starting
+torsions. Relaxations can end in the same basin.
+
+```bash
+uv run --locked python scripts/demo_aceff_conformers.py --system alanine \
+  --force-tolerance 0.001 --output results/demos/alanine.json
+uv run --locked python scripts/demo_aceff_conformers.py --system ejm_31 \
+  --force-tolerance 0.001 --output results/demos/ejm_31.json
+```
+
+`source` The runtime reads 86 tensors from MLX safetensors. It keeps
+coordinate-independent reference energies separate from the FP32 interaction
+energy. The demos use `AceFFForceTerm` and `minimize_energy` with L-BFGS,
+gas-phase all-pairs Coulomb and reference energies removed. On Metal a
+one-time numerical check selects an FP32 matrix product when the default
+kernel rounds inputs to TF32. The scripts default to `MLX_ENABLE_TF32=0`
+before importing MLX to use the direct FP32 kernel.
+
+`historical-frozen` The [OpenMM-ML 1.9 toluene test](https://github.com/openmm/openmm-ml/blob/1.9/test/TestTorchMDNetPotential.py)
+supplies one energy and the first atom's three force components. Its
+12 Å reaction field uses a solvent dielectric of 78.3 and omits atom references.
+The published conversion is 96.48533212331002 kJ/mol per eV. The adapter's
+96.4916 factor and the gas-phase energy are separate comparisons.
+
+```bash
+MLX_ENABLE_TF32=0 uv run --locked python -m pytest tests/test_aceff2_verification.py \
+  --run-data --run-gpu
+for molecule in toluene alanine ejm_31 acetate methylammonium; do
+  uv run --locked python scripts/benchmark_aceff2.py --fixture "$molecule" \
+    --batch-sizes 1 32 --warmup 3 --repeats 9
+done
+```
+
+`current-verified` at `e0c8759` on an M5 Max with MLX 0.31.2. Converting the
+12,047,031-byte source twice produced the same 3,989,651-byte safetensors
+file (SHA-256 `09b0fc5b2d30a79a4c7dcc1699531793e56c5a86f48146848313ddd54fd2a66c`).
+The frozen toluene energy was −362.461298 kJ/mol. MLX returned −362.461243
+on CPU, −362.461456 on default Metal with the precision check, and −362.461395
+on Metal with TF32 disabled. The largest relative error in the first atom's
+three force components fell from 1.04% on unguarded Metal to 0.000142% with
+the check. These are comparisons on the same coordinates.
+
+Across the five systems below, in both Coulomb modes, the largest absolute
+difference from the NumPy FP64 implementation was 3.73 × 10⁻⁶ eV for energy,
+8.65 × 10⁻⁵ eV/Å for a force component and 4.09 × 10⁻⁶ e for a charge
+channel. The force check uses central differences with a 10⁻⁶ Å displacement.
+These are implementation checks. They do not establish accuracy against
+experiment or a quantum reference.
+
+All nine starts met the 0.01 eV/Å force-component tolerance in 66–259
+iterations. Five were unfinished at 120 iterations. At the stated tolerance,
+the lowest energies came from `ppii` for alanine dipeptide and `twist_180`
+for `ejm_31`. These rankings are sensitive to the stopping criterion.
+
+`current-verified` at `0d0d98a`. At 0.001 eV/Å, L-BFGS reported success
+before any of the nine starts met the force target. The demo now uses
+[FIRE](https://doi.org/10.1103/PhysRevLett.97.170201) in that case, within
+the same 500-step budget. All nine reached the tighter target with 27–75
+additional iterations. The four `ejm_31` energies then spanned just
+0.000123 eV and the order changed. Treat these structures as near ties.
+The shared `minimize_energy` API retains its original stopping behavior.
+
+The table gives both slot medians in **ms per batch** for energy and forces
+together, including synchronization. Each batch size ran CPU, Metal, Metal,
+CPU in one process per molecule, with three warm-ups and nine timed calls per
+slot. The last column is the larger MLX peak across the two batch-32 Metal
+slots, in decimal MB. The Mac was on AC power in Low Power Mode. Thermal
+pressure was unavailable. The two Metal slots differed substantially for
+some batches, even without concurrent benchmark work.
+
+| Molecule | Atoms | CPU ×1 | Metal ×1 | CPU ×32 | Metal ×32 | Peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Acetate (−1) | 7 | 6.61 / 6.58 | 5.59 / 5.58 | 42.31 / 42.14 | 8.76 / 8.80 | 326 |
+| Methylammonium (+1) | 8 | 6.89 / 6.79 | 5.81 / 5.88 | 50.21 / 50.64 | 9.18 / 9.31 | 392 |
+| Toluene | 15 | 8.35 / 8.42 | 6.37 / 5.28 | 125.15 / 126.90 | 15.83 / 26.14 | 990 |
+| Alanine dipeptide | 22 | 11.52 / 11.75 | 5.87 / 5.69 | 240.01 / 235.79 | 23.50 / 51.60 | 1,619 |
+| `ejm_31` | 32 | 17.16 / 17.24 | 6.33 / 6.33 | 440.90 / 440.25 | 80.26 / 99.37 | 2,214 |
+
+These measurements cover isolated molecules. Hybrid MD step latency and
+normal-power performance remain unmeasured.
+
 ### Deferred `Graph v2` and embedding notes
 
-Defer full `Graph v2`, link atoms, embedding and `EMLE` until `AceFF-2.0`
-returns concrete M5 Max numbers. `EMLE` also carries a periodic re-imaging gap
+The first port covers isolated molecules. Full `Graph v2`, link atoms and
+embedding remain open. `EMLE` also carries a periodic re-imaging gap
 on whole-protein DHFR and `3A x 3A` cubic scaling. When `Graph v2` opens, its
 contract covers:
 
@@ -213,13 +303,11 @@ Do not infer storage traffic, accelerator use, power or throughput from
 unified memory capacity. The [MgO frozen-operator study](./dft-gth-transferability.md#precision-at-higher-cutoffs)
 shows why an accurate final scalar sum alone can leave inaccurate orbital
 actions. Test higher-precision kernels where the measured error originates.
-Defer `DF64` and `Ozaki-II` (`Metal-Ozaki-FP64`) work until `AceFF-2.0` returns
-concrete M5 Max numbers.
+Keep `DF64` and `Ozaki-II` experiments deferred until a measured error warrants them.
 
 ## 3. Establish a small-cell DFT reference
 
-Keep existing periodic DFT code and gates intact, and pause expansion until
-`AceFF-2.0` returns concrete M5 Max numbers. When DFT work resumes, the
+Keep existing periodic DFT code and gates intact. When DFT work resumes, the
 bounded return point is the **same scalar norm-conserving ONCVPSP (UPF) file**
 in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a nonzero atomic
 displacement and a cell strain. Lock input hashes, PBE conventions, k points,
@@ -254,7 +342,7 @@ validated configurations should supply active-learning labels.
   with a stochastic cell-rescaling barostat and multi-seed, multi-nanosecond equilibrium tests over small
   isolated arithmetic speedups. Include block uncertainties and effective
   sample sizes for density, volume and pressure. Multi-nanosecond equilibrium
-  sampling is deferred until `AceFF-2.0` returns concrete M5 Max numbers.
+  sampling remains a separate validation milestone.
 - Evaluate an optional OpenFF Interchange import with term-by-term parity
   on a pinned system. Audit the preparation dependencies against those
   actual imports. Keep each native parser's existing acceptance boundary.
