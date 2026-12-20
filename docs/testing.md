@@ -60,11 +60,22 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest -
 ```
 
 Run opt-in local tiers only after provisioning the required dependencies or
-hardware:
+hardware. Keep everyday checks on the lightweight `test` group. For targeted
+OpenMM-only comparisons, pass `--with openmm==8.5.1` to `uv run` instead of
+syncing `dev` or `reference`, which compile LAMMPS locally:
 
 ```bash
+# Targeted OpenMM-only reference tests (no local LAMMPS build)
+uv run --locked --no-default-groups --extra prep --group test --with openmm==8.5.1 \
+  python -m pytest --run-reference -m reference tests/test_openmm_mlx_parity.py
+
+# Local data tests (for example AceFF or prepared-system fixtures, no dev group needed)
+uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-data -m data
+
+# Full local reference suite including LAMMPS benchmarks (builds LAMMPS locally)
 uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
-uv run --locked --no-default-groups --group dev python -m pytest --run-data -m data
+
+# Local Metal GPU and DFT performance tiers
 uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m gpu
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
 ```

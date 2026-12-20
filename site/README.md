@@ -25,6 +25,29 @@ npm run preview  # preview the build
 - `src/content/docs/` — generated from canonical `../docs/` plus package docstrings
 - `astro.config.mjs` — site config, sidebar, base path
 
+## Docstrings and lint gates
+
+`scripts/sync_site_docs.py` renders narrative and benchmark pages from `../docs/`,
+and `scripts/gen_api_docs.py` builds the API reference statically with Griffe
+without importing `mlx_atomistic` or MLX. The Astro build also emits `llms.txt`,
+`llms-full.txt`, and `llms-small.txt`.
+
+Follow Google docstring style for public APIs using `src/mlx_atomistic/core.py`
+as a model, leaving one blank line after closing quotes. CI checks docstring
+coverage and parameter drift across the public API (`prep/`, `benchmarks/`,
+`tests/`, and `scripts/` are excluded in `[tool.ruff.lint.per-file-ignores]` to
+match the generator's `SKIP` set):
+
+- `ruff` rules **D101**, **D102**, and **D103** require docstrings on public
+  classes, methods, and functions.
+- `ruff` rule **D417** fails if an `Args:` block omits a function parameter.
+- `scripts/gen_api_docs.py` exits non-zero if a docstring still documents a
+  parameter removed from the signature.
+
+Run `uv run ruff check src tests scripts`, `scripts/sync_site_docs.py`, and
+`scripts/gen_api_docs.py` from the repository root before pushing doc or API
+changes.
+
 ## Central publication
 
 The public website is published by `appautomaton/appautomaton.github.io` from
