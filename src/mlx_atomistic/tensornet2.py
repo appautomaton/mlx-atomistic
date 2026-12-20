@@ -160,8 +160,10 @@ class TensorNet2Config:
             )
         if self.output_mlp_num_layers < 0:
             raise ValueError("output_mlp_num_layers must be non-negative")
-        if self.reduce_op not in ("sum", "mean"):
-            raise ValueError(f"Unsupported reduce_op {self.reduce_op!r}; expected 'sum' or 'mean'")
+        if self.reduce_op not in ("sum", "add", "mean"):
+            raise ValueError(
+                f"Unsupported reduce_op {self.reduce_op!r}; expected 'sum', 'add', or 'mean'"
+            )
         if len(self.q_weights) != self.num_layers + 1:
             raise ValueError(
                 f"q_weights must have length num_layers + 1 ({self.num_layers + 1}), "
@@ -221,6 +223,12 @@ class TensorNet2Config:
 
         raw_coulomb_cutoff = config.get("coulomb_cutoff")
         coulomb_cutoff = None if raw_coulomb_cutoff is None else float(raw_coulomb_cutoff)
+        raw_eps = config.get("coulomb_epsilon_solvent")
+        coulomb_epsilon_solvent = 78.3 if raw_eps is None else float(raw_eps)
+        raw_damping = config.get("coulomb_damping_cutoff")
+        coulomb_damping_cutoff = 4.6 if raw_damping is None else float(raw_damping)
+        raw_reduce_op = str(config.get("reduce_op", "sum"))
+        reduce_op = "sum" if raw_reduce_op == "add" else raw_reduce_op
 
         return cls(
             embedding_dimension=int(config.get("embedding_dimension", 128)),
@@ -236,11 +244,11 @@ class TensorNet2Config:
             q_dim=int(config.get("q_dim", 16)),
             output_model=str(config.get("output_model", "ScalarPlusWeightedCoulomb")),
             output_mlp_num_layers=int(config.get("output_mlp_num_layers", 0)),
-            reduce_op=str(config.get("reduce_op", "sum")),
+            reduce_op=reduce_op,
             q_weights=q_weights,
             coulomb_cutoff=coulomb_cutoff,
-            coulomb_epsilon_solvent=float(config.get("coulomb_epsilon_solvent", 78.3)),
-            coulomb_damping_cutoff=float(config.get("coulomb_damping_cutoff", 4.6)),
+            coulomb_epsilon_solvent=coulomb_epsilon_solvent,
+            coulomb_damping_cutoff=coulomb_damping_cutoff,
             standardize=standardize,
             mean=0.0 if raw_mean is None else float(raw_mean),
             std=1.0 if raw_std is None else float(raw_std),
@@ -584,10 +592,12 @@ class TensorNet2Weights:
 
         atomref_f64 = _parse_atomref_priors(weights, consumed)
 
-        # Allow top-level mean/std buffers if exported directly from TensorNetModel.state_dict().
+        # Allow nonperiodic/export metadata buffers if present in model.safetensors.
         for optional_key in ("mean", "std"):
             if optional_key in weights:
                 consumed.add(optional_key)
+        if "representation_model.distance.box" in weights:
+            _expect_tensor(weights, consumed, "representation_model.distance.box", (3, 3))
 
         unexpected = sorted(set(weights) - consumed)
         if unexpected:
@@ -1234,7 +1244,7 @@ def _forward_interaction_and_charges(
     mask_f = atom_mask.astype(e_short.dtype)
     # Upstream order: scale per atom by std, apply atomwise priors, reduce, then add mean once.
     e_atom = (e_short + e_coul) * config.effective_std * mask_f
-    if config.reduce_op == "sum":
+    if config.reduce_op in ("sum", "add"):
         e_mol = mx.sum(e_atom, axis=1)
     else:
         n_valid = mx.maximum(mx.sum(mask_f, axis=1), 1.0)
@@ -1266,7 +1276,7 @@ def _compute_energy_ref_f64(
                 f"Atomic numbers {bad} exceed atomref table size {table.shape[0]}"
             )
         per_atom = np.where(mask_np, table[safe_z], 0.0)
-        if config.reduce_op == "sum":
+        if config.reduce_op in ("sum", "add"):
             atom_ref_sum = np.sum(per_atom, axis=1, dtype=np.float64)
         else:
             n_valid = np.maximum(np.sum(mask_np, axis=1, dtype=np.float64), 1.0)
