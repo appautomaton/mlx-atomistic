@@ -25,10 +25,11 @@ trained absolute energy would count interactions twice.
 | Hybrid energy accounting | Specify which MM interactions are removed. Differentiate link-atom placement back to both boundary atoms. Validate mechanical embedding first, then PME electrostatic embedding with charge, exclusions and reciprocal corrections accounted for once. |
 | Pressure and long trajectories | Verify the full virial against cell derivatives, including embedding and constraints. Reject NPT for any term without that support. Compare single-rate integration with BAOAB-RESPA using energy drift and sampled distributions before choosing a force-update ratio. |
 
-Use an optional inbound ASE calculator for independent parity and prototyping.
-The existing ASE adapter exposes MLX calculations to ASE. It does not load
-an ASE model into the native simulation graph. Keep PyTorch and JAX out of
-the core installation.
+Use an optional inbound ASE calculator outside the core runtime when running
+external parity checks. The existing ASE adapter exposes MLX calculations to
+ASE. It does not load an ASE model into the native simulation graph. Keep
+PyTorch and JAX out of the core installation, verification suite and benchmark
+runners.
 
 Select the first port by measured force accuracy, supported chemistry,
 weight licensing and complete-step latency. As of December 2026, the plan runs
@@ -43,14 +44,22 @@ in this order:
 - **First MLIP milestone (1-2 weeks): `AceFF-2.0`.** Build a native MLX port of
   `AceFF-2.0` (`TensorNet2`, Apache 2.0, 2 layers, width 128, 5 Å cutoff,
   `q_dim=16`, weighted Coulomb plus atom reference energies, registered in
-  `OpenMM-ML 1.9`) as a local ligand conformer scorer and geometry relaxer
-  reusing `minimize_energy` and `MLIPForceTerm`. Keep gas-phase direct Coulomb
-  distinct from the upstream `OpenMM-ML` toluene test's `12 Å` reaction-field
-  setting. Verify full-atom forces, relative conformer energies, finite
-  differences, rotation and permutation checks, one parameter-gradient check,
-  and M5 Max `batch=1` and `batch=32` CPU-vs-Metal latency and peak memory
-  against upstream CPU implementations on toluene (15 atoms), alanine
-  dipeptide (22 atoms), upstream `ejm_31` (32 atoms) and a charged molecule.
+  `OpenMM-ML 1.9`) as a non-periodic local ligand conformer scorer and geometry
+  relaxer reusing `minimize_energy(..., cell=None, method="l-bfgs")` and
+  `MLIPForceTerm`. Keep gas-phase direct Coulomb distinct from the upstream
+  `OpenMM-ML 1.9` toluene test's `coulomb_cutoff=12.0 Å, epsilon_solvent=78.3`
+  reaction-field setting. Match the upstream `Acellera/tensornet@v2.0.0`
+  (`model.py:558-575`) readout order (`std -> prior -> reduce -> +mean` once
+  per molecule) and keep exact `openmm.unit` conversion
+  (`96.48533212331002 kJ/mol/eV` in `test/data/aceff_energies.py`) distinct
+  from the live `OpenMM-ML` adapter default (`96.4916`). Verify full-atom
+  forces, relative conformer energies, finite differences including `dq/dR`,
+  rotation and permutation checks, one parameter-gradient check, and serialized
+  ABBA M5 Max `batch=1` and `batch=32` MLX CPU-vs-Metal latency and peak
+  memory on toluene (15 atoms), fresh non-periodic `alanine-dipeptide-implicit`
+  (22 atoms, distinct from `OpenMM-ML`'s periodic
+  `alanine-dipeptide-explicit.pdb`), upstream `ejm_31` (32 atoms), acetate
+  (`Q=-1`) and methylammonium (`Q=+1`).
 - **Next target after `AceFF-2.0` numbers land: `OrbMol-v2`.** Scope Orbital
   Materials' May 2026 `OrbMol-v2` (Apache 2.0, OMol25 and OPoly26, 256-dim
   latent, 1024-dim MLP, 5 message-passing layers, `ChargeSpinConditioner`,
@@ -173,14 +182,15 @@ workload with 94,232 atoms took 1.8169 ms per step on M5 Max in normal
 power mode. The [measurement](./benchmarks/md-performance-decisions-m5max.md)
 does not predict a hybrid step time.
 
-Measure MM alone, the model alone, an adapter-based calculation and the
-combined MLX step on matched frames. Keep the cutoff, neighbor rebuilds,
-time step and diagnostics fixed. Record warm-up, median and tail latency,
-peak physical memory, host transfers, synchronization, device, power mode
-and model precision. Verify graph residency before claiming zero-copy
-execution. Label OpenMM CPU, OpenCL and Metal measurements separately, and
-note whether a Metal baseline comes from upstream `openmm/openmm` `master`
-(`#5488`) or a released build.
+Measure MLX CPU and MLX Metal head-to-head on matched non-periodic frames
+before evaluating hybrid MM-plus-model steps. Keep the cutoff, neighbor
+rebuilds, time step and diagnostics fixed. Record cold first call, graph build,
+warm-up, median and tail latency, peak physical memory (`mx.get_peak_memory`
+and `ru_maxrss`), host transfers, synchronization, device, power mode, thermal
+pressure and model precision. Verify graph residency before claiming zero-copy
+execution. Label any optional external OpenMM CPU, OpenCL or Metal baseline
+separately, and note whether a Metal baseline comes from upstream
+`openmm/openmm` `master` (`#5488`) or a released build.
 
 ## 2. Make derivatives and numerical precision observable
 

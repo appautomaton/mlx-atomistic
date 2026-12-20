@@ -1,0 +1,347 @@
+"""Conformer ranking and L-BFGS relaxation demo using MLX AceFF-2.0 / TensorNet2.
+
+Uses the freshly imported 22-atom ``alanine-dipeptide-implicit`` fixture (verifying
+that ``CA`` imports as ``"C"``) with pure-NumPy Rodrigues ``(phi, psi)`` twists,
+optional ``ejm_31`` ligand twists, Kabsch RMSD, initial vs relaxed ranking, and
+separated MLX evaluation vs SciPy optimizer wall time. Requires no RDKit or PyTorch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+
+from mlx_atomistic.minimize import minimize_energy
+from mlx_atomistic.prep import import_amber_prmtop
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ALANINE_PRMTOP = REPO_ROOT / "tests" / "fixtures" / "amber" / "alanine-dipeptide-implicit.prmtop"
+ALANINE_INPCRD = REPO_ROOT / "tests" / "fixtures" / "amber" / "alanine-dipeptide-implicit.inpcrd"
+EJM31_JSON = REPO_ROOT / "tests" / "fixtures" / "mlip" / "ejm_31.json"
+DEFAULT_ACEFF2_DIR = REPO_ROOT / "results" / "models" / "aceff_2_0" / "mlx-fp32"
+
+SYMBOL_TO_Z = {
+    "H": 1,
+    "B": 5,
+    "C": 6,
+    "N": 7,
+    "O": 8,
+    "F": 9,
+    "Si": 14,
+    "P": 15,
+    "S": 16,
+    "Cl": 17,
+    "Br": 35,
+    "I": 53,
+}
+
+# Standard backbone conformer seeds: (label, phi_deg, psi_deg)
+ALANINE_CONFORMER_SEEDS: tuple[tuple[str, float, float], ...] = (
+    ("c7_eq", -82.0, 79.0),
+    ("alpha_r", -60.0, -45.0),
+    ("beta_ext", -139.0, 135.0),
+    ("ppii", -75.0, 145.0),
+    ("alpha_l", 60.0, 45.0),
+)
+
+
+def _downstream_atoms(n_atoms: int, bonds: np.ndarray, anchor: int, pivot: int) -> np.ndarray:
+    """Return atom indices reachable from ``pivot`` without crossing ``(anchor, pivot)``."""
+
+    adj: dict[int, list[int]] = defaultdict(list)
+    for a, b in bonds:
+        ia, ib = int(a), int(b)
+        if (ia == anchor and ib == pivot) or (ia == pivot and ib == anchor):
+            continue
+        adj[ia].append(ib)
+        adj[ib].append(ia)
+
+    visited = {pivot}
+    queue = deque([pivot])
+    while queue:
+        node = queue.popleft()
+        for nbr in adj[node]:
+            if nbr not in visited:
+                visited.add(nbr)
+                queue.append(nbr)
+    if anchor in visited:
+        raise ValueError(f"Bond ({anchor}, {pivot}) belongs to a ring; cannot rigidly twist")
+    visited.discard(pivot)
+    return np.asarray(sorted(visited), dtype=np.int64)
+
+
+def _rodrigues_rotate(
+    points: np.ndarray, origin: np.ndarray, axis: np.ndarray, angle_rad: float
+) -> np.ndarray:
+    """Rotate ``points`` around the axis through ``origin`` using Rodrigues' formula."""
+
+    k = axis / np.linalg.norm(axis)
+    v = points - origin
+    cos_a = float(np.cos(angle_rad))
+    sin_a = float(np.sin(angle_rad))
+    cross = np.cross(k, v)
+    dot = np.sum(v * k, axis=-1, keepdims=True)
+    rotated = v * cos_a + cross * sin_a + k * dot * (1.0 - cos_a)
+    return origin + rotated
+
+
+def _dihedral_rad(pos: np.ndarray, i: int, j: int, k: int, l_idx: int) -> float:
+    b0 = pos[i] - pos[j]
+    b1 = pos[k] - pos[j]
+    b2 = pos[l_idx] - pos[k]
+    b1_u = b1 / np.linalg.norm(b1)
+    v = b0 - np.dot(b0, b1_u) * b1_u
+    w = b2 - np.dot(b2, b1_u) * b1_u
+    x = np.dot(v, w)
+    y = np.dot(np.cross(b1_u, v), w)
+    return float(np.arctan2(y, x))
+
+
+def set_dihedral(
+    pos: np.ndarray,
+    bonds: np.ndarray,
+    i: int,
+    j: int,
+    k: int,
+    l_idx: int,
+    target_deg: float,
+) -> np.ndarray:
+    """Set dihedral ``(i, j, k, l)`` to ``target_deg`` using a pure-NumPy Rodrigues twist."""
+
+    out = pos.copy()
+    current = _dihedral_rad(out, i, j, k, l_idx)
+    delta = np.deg2rad(target_deg) - current
+    moving = _downstream_atoms(out.shape[0], bonds, j, k)
+    out[moving] = _rodrigues_rotate(out[moving], out[j], out[k] - out[j], delta)
+    return out
+
+
+def kabsch_rmsd(pos_a: np.ndarray, pos_b: np.ndarray) -> float:
+    """Compute optimal superposition RMSD between two ``(N, 3)`` geometries."""
+
+    a = pos_a - np.mean(pos_a, axis=0, keepdims=True)
+    b = pos_b - np.mean(pos_b, axis=0, keepdims=True)
+    cov = a.T @ b
+    u, _, vt = np.linalg.svd(cov)
+    d = np.sign(np.linalg.det(vt.T @ u.T))
+    corr = np.diag([1.0, 1.0, d])
+    rot = vt.T @ corr @ u.T
+    aligned = a @ rot.T
+    return float(np.sqrt(np.mean(np.sum((aligned - b) ** 2, axis=-1))))
+
+
+class _TimedTensorNet2ForceTerm:
+    """Non-periodic ``ForceTerm`` wrapper separating MLX eval time from SciPy overhead."""
+
+    uses_neighbor_list = False
+    supports_virial = False
+    supports_npt = False
+
+    def __init__(
+        self,
+        model: Any,
+        atomic_numbers: np.ndarray,
+        total_charge: float = 0.0,
+        name: str = "aceff2",
+    ) -> None:
+        self.model = model
+        self.name = name
+        self._z = mx.array(atomic_numbers.astype(np.int32))
+        self._q = mx.array([float(total_charge)], dtype=mx.float32)
+        self.eval_count = 0
+        self.mlx_eval_s = 0.0
+
+    def reset_timers(self) -> None:
+        self.eval_count = 0
+        self.mlx_eval_s = 0.0
+
+    def energy_forces(
+        self, positions: mx.array, cell: Any = None, pairs: Any = None
+    ) -> tuple[mx.array, mx.array]:
+        del cell, pairs
+        t0 = time.perf_counter()
+
+        def _energy(pos: mx.array) -> mx.array:
+            return mx.sum(self.model(self._z, pos, q=self._q))
+
+        energy, grad = mx.value_and_grad(_energy)(positions)
+        forces = -grad
+        mx.eval(energy, forces)
+        self.mlx_eval_s += time.perf_counter() - t0
+        self.eval_count += 1
+        return energy, forces
+
+
+def _load_alanine_fixture() -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    ps = import_amber_prmtop(prmtop_path=ALANINE_PRMTOP, coords_path=ALANINE_INPCRD)
+    ca_idx = list(ps.atom_names).index("CA")
+    ca_symbol = ps.symbols[ca_idx]
+    if ca_symbol != "C":
+        raise RuntimeError(f"Expected alanine CA to import as 'C', got {ca_symbol!r}")
+    z = np.asarray([SYMBOL_TO_Z[s] for s in ps.symbols], dtype=np.int64)
+    pos = np.asarray(ps.positions, dtype=np.float64)
+    bonds = np.asarray(ps.bonds, dtype=np.int64)
+    return z, pos, bonds, list(ps.symbols)
+
+
+def _load_ejm31_fixture() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    data = json.loads(EJM31_JSON.read_text(encoding="utf-8"))
+    z = np.asarray(data["atomic_numbers"], dtype=np.int64)
+    pos = np.asarray(data["positions_angstrom"], dtype=np.float64)
+    bonds = np.asarray([[b[0], b[1]] for b in data["bonds"]], dtype=np.int64)
+    return z, pos, bonds
+
+
+def _build_model(model_dir: Path | None, synthetic: bool) -> Any:
+    if synthetic:
+        from mlx_atomistic.tensornet2 import TensorNet2Model
+
+        from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
+
+        cfg, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
+        return TensorNet2Model.from_state_dict(config=cfg, state_dict=sd)
+
+    from mlx_atomistic.mlip_weights import load_aceff2_mlx_dir
+
+    target = DEFAULT_ACEFF2_DIR if model_dir is None else model_dir
+    model, _, _ = load_aceff2_mlx_dir(target, coulomb_cutoff=None, remove_ref_energy=True)
+    return model
+
+
+def _rank_map(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
+    ordered = sorted(rows, key=lambda r: r[key])
+    return {r["label"]: idx + 1 for idx, r in enumerate(ordered)}
+
+
+def run_conformer_demo(
+    *,
+    system: str = "alanine",
+    model_dir: Path | None = None,
+    synthetic: bool = False,
+    max_steps: int = 30,
+    force_tolerance: float = 1e-2,
+) -> dict[str, Any]:
+    """Run conformer twisting, L-BFGS relaxation, and Kabsch RMSD ranking."""
+
+    model = _build_model(model_dir, synthetic=synthetic)
+    if system == "alanine":
+        z, base_pos, bonds, symbols = _load_alanine_fixture()
+        conformers = [
+            (
+                label,
+                set_dihedral(
+                    set_dihedral(base_pos, bonds, 4, 6, 8, 14, phi),
+                    bonds,
+                    6,
+                    8,
+                    14,
+                    16,
+                    psi,
+                ),
+            )
+            for label, phi, psi in ALANINE_CONFORMER_SEEDS
+        ]
+        ca_check = symbols[8]
+    elif system == "ejm_31":
+        z, base_pos, bonds = _load_ejm31_fixture()
+        # Amide-adjacent rotatable bonds in ejm_31 (indices verified from SDF bond table)
+        conformers = [
+            ("native", base_pos.copy()),
+            ("twist_p60", set_dihedral(base_pos, bonds, 2, 3, 7, 8, 60.0)),
+            ("twist_m60", set_dihedral(base_pos, bonds, 2, 3, 7, 8, -60.0)),
+            ("twist_180", set_dihedral(base_pos, bonds, 2, 3, 7, 8, 180.0)),
+        ]
+        ca_check = None
+    else:
+        raise ValueError(f"Unsupported system {system!r}; expected 'alanine' or 'ejm_31'")
+
+    term = _TimedTensorNet2ForceTerm(model, z, total_charge=0.0)
+    rows: list[dict[str, Any]] = []
+    for label, pos0 in conformers:
+        term.reset_timers()
+        e0, _ = term.energy_forces(mx.array(pos0.astype(np.float32)))
+        e_init = float(e0.item())
+
+        term.reset_timers()
+        t_total_0 = time.perf_counter()
+        result = minimize_energy(
+            mx.array(pos0.astype(np.float32)),
+            term,
+            cell=None,
+            method="l-bfgs",
+            max_steps=max_steps,
+            force_tolerance=force_tolerance,
+        )
+        total_wall_s = time.perf_counter() - t_total_0
+        pos_final = np.asarray(result.positions, dtype=np.float64)
+        e_final = float(result.energy.item())
+        rows.append(
+            {
+                "label": label,
+                "initial_energy_ev": e_init,
+                "final_energy_ev": e_final,
+                "delta_energy_ev": e_final - e_init,
+                "kabsch_rmsd_angstrom": kabsch_rmsd(pos0, pos_final),
+                "steps": int(result.steps),
+                "converged": bool(result.converged),
+                "eval_count": int(term.eval_count),
+                "mlx_eval_ms": term.mlx_eval_s * 1000.0,
+                "scipy_overhead_ms": max(0.0, (total_wall_s - term.mlx_eval_s) * 1000.0),
+                "total_wall_ms": total_wall_s * 1000.0,
+            }
+        )
+
+    init_rank = _rank_map(rows, "initial_energy_ev")
+    final_rank = _rank_map(rows, "final_energy_ev")
+    for row in rows:
+        row["initial_rank"] = init_rank[row["label"]]
+        row["final_rank"] = final_rank[row["label"]]
+
+    return {
+        "system": system,
+        "atom_count": int(z.shape[0]),
+        "ca_symbol": ca_check,
+        "synthetic_weights": synthetic,
+        "model_dir": (
+            None if synthetic else str(DEFAULT_ACEFF2_DIR if model_dir is None else model_dir)
+        ),
+        "conformers": rows,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="AceFF-2.0 conformer ranking and L-BFGS demo.")
+    parser.add_argument("--system", choices=("alanine", "ejm_31"), default="alanine")
+    parser.add_argument("--model-dir", type=Path, default=None)
+    parser.add_argument(
+        "--synthetic", action="store_true", help="Use tiny synthetic weights (no download)."
+    )
+    parser.add_argument("--max-steps", type=int, default=30)
+    parser.add_argument("--force-tolerance", type=float, default=1e-2)
+    parser.add_argument("--output", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    payload = run_conformer_demo(
+        system=args.system,
+        model_dir=args.model_dir,
+        synthetic=args.synthetic,
+        max_steps=args.max_steps,
+        force_tolerance=args.force_tolerance,
+    )
+    rendered = json.dumps(payload, indent=2)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
