@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -209,7 +210,12 @@ def _build_bundle(
     model_dir: Path | None, synthetic: bool
 ) -> tuple[TensorNet2Weights, TensorNet2Config]:
     if synthetic:
-        from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
+        # Direct script execution puts scripts/ rather than the checkout on sys.path.
+        sys.path.insert(0, str(REPO_ROOT))
+        try:
+            from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
+        finally:
+            sys.path.pop(0)
 
         cfg_dict, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
         cfg = TensorNet2Config.from_mapping(cfg_dict)
@@ -232,7 +238,7 @@ def run_conformer_demo(
     system: str = "alanine",
     model_dir: Path | None = None,
     synthetic: bool = False,
-    max_steps: int = 30,
+    max_steps: int = 500,
     force_tolerance: float = 1e-2,
 ) -> dict[str, Any]:
     """Run conformer twisting, L-BFGS relaxation, and Kabsch RMSD ranking."""
@@ -298,6 +304,9 @@ def run_conformer_demo(
                 "kabsch_rmsd_angstrom": kabsch_rmsd(pos0, pos_final),
                 "steps": int(result.steps),
                 "converged": bool(result.converged),
+                "convergence_reason": result.convergence_reason,
+                "max_force_component_ev_angstrom": float(result.max_force_history[-1].item()),
+                "final_positions_angstrom": pos_final.tolist(),
                 "eval_count": int(term.eval_count),
                 "mlx_eval_ms": term.mlx_eval_s * 1000.0,
                 "scipy_overhead_ms": max(0.0, (total_wall_s - term.mlx_eval_s) * 1000.0),
@@ -306,14 +315,20 @@ def run_conformer_demo(
         )
 
     init_rank = _rank_map(rows, "initial_energy_ev")
-    final_rank = _rank_map(rows, "final_energy_ev")
+    # An unfinished relaxation cannot establish a minimum or outrank one.
+    final_rank = _rank_map([row for row in rows if row["converged"]], "final_energy_ev")
     for row in rows:
         row["initial_rank"] = init_rank[row["label"]]
-        row["final_rank"] = final_rank[row["label"]]
+        row["final_rank"] = final_rank.get(row["label"])
 
     return {
         "system": system,
         "atom_count": int(z.shape[0]),
+        "atomic_numbers": z.tolist(),
+        "max_steps": max_steps,
+        "force_tolerance_ev_angstrom": force_tolerance,
+        "converged_count": len(final_rank),
+        "device": str(mx.default_device()),
         "ca_symbol": ca_check,
         "synthetic_weights": synthetic,
         "coulomb_mode": "gas_phase_all_to_all",
@@ -333,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--synthetic", action="store_true", help="Use tiny synthetic weights (no download)."
     )
-    parser.add_argument("--max-steps", type=int, default=30)
+    parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--force-tolerance", type=float, default=1e-2)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)

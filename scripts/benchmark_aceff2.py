@@ -15,6 +15,7 @@ import json
 import os
 import resource
 import statistics
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from mlx_atomistic.tensornet2 import (  # noqa: E402
     AceFFForceTerm,
     TensorNet2Config,
     TensorNet2Weights,
+    _pairwise_geometry,
     tensornet2_energy,
     tensornet2_energy_forces,
 )
@@ -64,15 +66,12 @@ ABBA_ORDER: tuple[str, ...] = ("cpu", "gpu", "gpu", "cpu")
 
 
 def _load_fixture_geometry(name: str) -> tuple[np.ndarray, np.ndarray, float]:
-    if name == "toluene":
-        data = json.loads((FIXTURE_DIR / "toluene.json").read_text(encoding="utf-8"))
-        return (
-            np.asarray(data["atomic_numbers"], dtype=np.int64),
-            np.asarray(data["positions_angstrom"], dtype=np.float64),
-            float(data["charge"]),
-        )
-    if name == "ejm_31":
-        data = json.loads((FIXTURE_DIR / "ejm_31.json").read_text(encoding="utf-8"))
+    if name in ("toluene", "ejm_31", "acetate", "methylammonium"):
+        if name in ("acetate", "methylammonium"):
+            path = FIXTURE_DIR / "charged_molecules.json"
+            data = json.loads(path.read_text(encoding="utf-8"))["molecules"][name]
+        else:
+            data = json.loads((FIXTURE_DIR / f"{name}.json").read_text(encoding="utf-8"))
         return (
             np.asarray(data["atomic_numbers"], dtype=np.int64),
             np.asarray(data["positions_angstrom"], dtype=np.float64),
@@ -103,7 +102,12 @@ def _build_bundle(
     model_dir: Path | None, synthetic: bool
 ) -> tuple[TensorNet2Weights, TensorNet2Config]:
     if synthetic:
-        from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
+        # Direct script execution puts scripts/ rather than the checkout on sys.path.
+        sys.path.insert(0, str(REPO_ROOT))
+        try:
+            from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
+        finally:
+            sys.path.pop(0)
 
         cfg_dict, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
         cfg = TensorNet2Config.from_mapping(cfg_dict)
@@ -116,12 +120,12 @@ def _build_bundle(
     return TensorNet2Weights.from_state_dict(pkg.weights, cfg), cfg
 
 
-def _measure_graph_build_ms(pos_batch: np.ndarray, cutoff: float = 5.0) -> float:
+def _measure_graph_build_ms(positions: mx.array, mask: mx.array, cfg: TensorNet2Config) -> float:
+    """Time the same dense MLX geometry as the model, including synchronization."""
+
     t0 = time.perf_counter()
-    diff = pos_batch[:, :, None, :] - pos_batch[:, None, :, :]
-    dist = np.linalg.norm(diff, axis=-1)
-    mask = dist < cutoff
-    _ = np.nonzero(mask)
+    geometry = _pairwise_geometry(positions, mask, cfg.cutoff_lower, cfg.cutoff_upper)
+    mx.eval(*geometry)
     return (time.perf_counter() - t0) * 1000.0
 
 
@@ -141,6 +145,7 @@ def _reset_mlx_peak_memory() -> None:
 def _stats_ms(samples: list[float]) -> dict[str, float]:
     return {
         "median_ms": float(statistics.median(samples)),
+        "p95_ms": float(np.percentile(samples, 95)),
         "mean_ms": float(statistics.fmean(samples)),
         "min_ms": float(min(samples)),
         "max_ms": float(max(samples)),
@@ -204,7 +209,9 @@ def _run_slot(
         )
         mx.eval(ow_f.energy_interaction, fw)
 
-    graph_build_samples = [_measure_graph_build_ms(pos_np) for _ in range(repeats)]
+    mask = mx.ones(z_mx.shape, dtype=mx.bool_)
+    mx.eval(mask)
+    graph_build_samples = [_measure_graph_build_ms(pos_mx, mask, cfg) for _ in range(repeats)]
 
     fwd_samples: list[float] = []
     for _ in range(repeats):
@@ -260,7 +267,11 @@ def _run_slot(
         minimize_step_ms = (time.perf_counter() - t_min) * 1000.0
         min_finite = bool(np.isfinite(float(min_res.energy.item())))
 
+    if mx.default_device() != device:
+        raise RuntimeError(f"Device changed during {device_name} timing: {mx.default_device()}")
     ru_maxrss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    if sys.platform == "linux":
+        ru_maxrss *= 1024
     peak_mem = _peak_mlx_memory_bytes()
     e_cold_arr = np.asarray(out_cold.total_energy_f64(), dtype=np.float64)
     finite = bool(np.all(np.isfinite(e_cold_arr)) and np.all(np.isfinite(np.asarray(f_cold))))
@@ -298,7 +309,23 @@ def run_benchmark(
 ) -> dict[str, Any]:
     """Run serialized ABBA AceFF-2.0 CPU vs Metal benchmark and return normalized payload."""
 
+    if not batch_sizes or min(batch_sizes) < 1 or not order or repeats < 1 or warmup < 0:
+        raise ValueError("Specify positive batch sizes and repeats, devices and nonnegative warmup")
+    if "gpu" in order and os.environ.get("MLX_ATOMISTIC_DEVICE") == "cpu":
+        raise ValueError("Unset MLX_ATOMISTIC_DEVICE=cpu or run with --devices cpu")
     host = collect_host_provenance()
+    identity = {}
+    if not synthetic:
+        package = load_mlip_safetensors_package(model_dir or DEFAULT_ACEFF2_DIR)
+        identity = {
+            "source_sha256": package.manifest["identity"]["source_sha256"],
+            "model_sha256": next(
+                entry["sha256"]
+                for entry in package.manifest["files"]
+                if entry["path"] == "model.safetensors"
+            ),
+        }
+        del package
     cases: list[dict[str, Any]] = []
     for batch_size in batch_sizes:
         for slot_idx, device_name in enumerate(order):
@@ -319,7 +346,10 @@ def run_benchmark(
     )
     payload = normalize_benchmark_payload(
         {
-            "protocol": "ABBA_serialized",
+            "protocol": "ABBA_serialized" if order == ABBA_ORDER else "serial",
+            "timing_unit": "ms",
+            "warmup": warmup,
+            "repeats": repeats,
             "abba_order": list(order),
             "batch_sizes": list(batch_sizes),
             "synthetic_weights": synthetic,
@@ -330,6 +360,7 @@ def run_benchmark(
         timing_metric="forward_and_forces_ms",
         hardware=host,
         runtime={
+            **identity,
             "mlx_version": getattr(mx, "__version__", None),
             "precision": "float32",
             "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32"),
@@ -338,7 +369,14 @@ def run_benchmark(
         },
         atom_count=cases[0]["atom_count"] if cases else None,
         evaluation_count=repeats,
-        command="uv run python scripts/benchmark_aceff2.py",
+        command=(
+            f"uv run python scripts/benchmark_aceff2.py --fixture {fixture}"
+            f" --batch-sizes {' '.join(map(str, batch_sizes))}"
+            f" --warmup {warmup} --repeats {repeats}"
+            + (" --devices cpu" if order == ("cpu",) else "")
+            + (" --synthetic" if synthetic else "")
+            + (f" --model-dir {model_dir}" if model_dir else "")
+        ),
         raw_output_path=target_out,
     )
     target_out.parent.mkdir(parents=True, exist_ok=True)
@@ -348,7 +386,11 @@ def run_benchmark(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Serialized ABBA AceFF-2.0 MLX benchmark.")
-    parser.add_argument("--fixture", choices=("toluene", "alanine", "ejm_31"), default="toluene")
+    parser.add_argument(
+        "--fixture",
+        choices=("toluene", "alanine", "ejm_31", "acetate", "methylammonium"),
+        default="toluene",
+    )
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[1, 32])
     parser.add_argument(
         "--devices",
