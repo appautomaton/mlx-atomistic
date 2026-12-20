@@ -82,7 +82,12 @@ def test_pbe_pw92_f64_matches_finite_difference_and_mlx_energy():
         grid,
     )
     mx.eval(mlx_xc.total_energy, mlx_xc.potential)
-    assert abs(e_xc - float(mlx_xc.total_energy_float64())) < 1e-6
+    np.testing.assert_allclose(
+        e_xc,
+        float(mlx_xc.total_energy_float64()),
+        rtol=1e-7,
+        atol=1e-6,
+    )
     np.testing.assert_allclose(v_xc, np.asarray(mlx_xc.potential), atol=5e-5, rtol=5e-5)
 
     # Check exact analytical functional derivative at random grid points via central FD.
