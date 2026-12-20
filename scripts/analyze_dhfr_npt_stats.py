@@ -34,6 +34,7 @@ BOLTZMANN_KJ_MOL_K = 0.00831446261815324
 BAR_KJ_MOL_ANGSTROM3 = 1e5 * 1e-30 * AVOGADRO / 1e3
 CELL_CHANGE_TOL_ANGSTROM = 1e-7
 ORTHO_OFF_DIAG_TOL_ANGSTROM = 1e-6
+SCALARS_V1_SCHEMA = "mlx-atomistic.dhfr-npt-scalars.v1"
 
 # Diagnostic heuristics only. These are NOT formal pass/fail validation gates.
 MIN_ESS_ADEQUATE = 20.0
@@ -1892,6 +1893,307 @@ def load_dhfr_trajectory_npz(
     }
 
 
+def load_dhfr_scalars_npz(
+    path: Path,
+    *,
+    engine: str | None = None,
+    report: Mapping[str, Any] | None = None,
+    total_mass_dalton: float | None = None,
+    dt_ps: float | None = None,
+    barostat_interval: int | None = None,
+    velocity_convention: str | None = None,
+    label: str | None = None,
+    verify_hashes: bool = True,
+) -> dict[str, Any]:
+    """Load scalar NPT series from a streaming ``scalars.npz`` archive.
+
+    Supports schema ``mlx-atomistic.dhfr-npt-scalars.v1``. When
+    ``metadata_json`` sets ``has_pressure_diagonal=false``, skips
+    ``pressure_diagonal_bar`` cleanly even when all entries are NaN. When
+    ``has_barostat_accepted=false``, treats the ``-1`` sentinel in
+    ``barostat_accepted`` as unavailable rather than a count.
+
+    Args:
+        path: Path to ``scalars.npz``.
+        engine: Optional explicit engine label override.
+        report: Optional ``report.json`` dictionary for artifact verification.
+        total_mass_dalton: Optional total mass override in daltons.
+        dt_ps: Optional timestep override in picoseconds.
+        barostat_interval: Optional barostat interval override in MD steps.
+        velocity_convention: Optional velocity convention override.
+        label: Optional engine/dataset label override for generic ``--input`` use.
+        verify_hashes: If True and ``report`` lists ``scalars.npz``, verify SHA-256.
+
+    Returns:
+        Normalized dataset dictionary suitable for :func:`analyze_dataset`.
+
+    Raises:
+        ValueError: If schema, shapes, sentinels, or finite-value checks fail.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+
+    artifact_check: dict[str, Any] = {"checked": False}
+    if report is not None and verify_hashes:
+        matching = [
+            rec for rec in report.get("artifacts", []) if rec.get("path") == path.name
+        ]
+        if matching:
+            rec = matching[0]
+            actual_size = path.stat().st_size
+            actual_sha = _sha256(path)
+            if actual_size != rec.get("byte_size") or actual_sha != rec.get("sha256"):
+                raise ValueError(
+                    f"artifact mismatch for {path}: expected {rec}, "
+                    f"got size={actual_size} sha256={actual_sha}"
+                )
+            artifact_check = {
+                "checked": True,
+                "byte_size": actual_size,
+                "sha256": actual_sha,
+                "matches_report": True,
+            }
+
+    effective_plan = dict((report or {}).get("plan", {}))
+    protocol = dict(effective_plan.get("protocol", {}))
+    barostat_cfg = dict(protocol.get("barostat", {}))
+
+    with np.load(path, allow_pickle=False) as data:
+        files = set(data.files)
+        meta = _read_metadata_json(data)
+        schema = meta.get("schema")
+        if schema != SCALARS_V1_SCHEMA:
+            raise ValueError(
+                f"expected scalars schema {SCALARS_V1_SCHEMA!r}, got {schema!r}"
+            )
+
+        required = (
+            "step",
+            "time_ps",
+            "cell_matrix_angstrom",
+            "volume_angstrom3",
+            "density_g_cm3",
+            "pressure_bar",
+            "potential_energy_kj_mol",
+            "kinetic_energy_kj_mol",
+            "total_energy_kj_mol",
+            "temperature_K",
+            "constraint_max_error_angstrom",
+        )
+        missing = [key for key in required if key not in files]
+        if missing:
+            raise ValueError(f"scalars.npz missing required keys: {missing}")
+
+        steps = np.asarray(data["step"], dtype=np.int64)
+        if steps.ndim != 1 or steps.size < 2:
+            raise ValueError(f"invalid step shape {steps.shape}")
+
+        if dt_ps is not None:
+            time_ps = steps.astype(np.float64) * float(dt_ps)
+        else:
+            time_ps = _to_1d_float64(data["time_ps"], name="time_ps")
+            if time_ps.size != steps.size:
+                raise ValueError(f"time_ps length {time_ps.size} != step length {steps.size}")
+
+        cells = np.asarray(data["cell_matrix_angstrom"], dtype=np.float64)
+        if cells.shape != (steps.size, 3, 3):
+            raise ValueError(
+                f"cell_matrix_angstrom shape {cells.shape} does not match {steps.size} steps"
+            )
+        eff_mass = (
+            total_mass_dalton
+            if total_mass_dalton is not None
+            else meta.get("total_mass_dalton", effective_plan.get("total_mass_dalton"))
+        )
+        cell_series, box_info = _derive_cell_observables(cells, total_mass_dalton=eff_mass)
+
+        if "cell_lengths_angstrom" in files:
+            cell_lengths = np.asarray(data["cell_lengths_angstrom"], dtype=np.float64)
+            if cell_lengths.shape != (steps.size, 3) or not np.isfinite(cell_lengths).all():
+                raise ValueError(f"invalid cell_lengths_angstrom shape {cell_lengths.shape}")
+            cell_series["lx_angstrom"] = cell_lengths[:, 0]
+            cell_series["ly_angstrom"] = cell_lengths[:, 1]
+            cell_series["lz_angstrom"] = cell_lengths[:, 2]
+            cell_series["aspect_lx_lz"] = cell_lengths[:, 0] / cell_lengths[:, 2]
+            cell_series["aspect_ly_lz"] = cell_lengths[:, 1] / cell_lengths[:, 2]
+            cell_series["aspect_lx_ly"] = cell_lengths[:, 0] / cell_lengths[:, 1]
+
+        series: dict[str, np.ndarray] = {
+            **cell_series,
+            "volume_angstrom3": _to_1d_float64(
+                data["volume_angstrom3"], name="volume_angstrom3"
+            ),
+            "density_g_cm3": _to_1d_float64(data["density_g_cm3"], name="density_g_cm3"),
+            "potential_energy_kj_mol": _to_1d_float64(
+                data["potential_energy_kj_mol"], name="potential_energy_kj_mol"
+            ),
+            "kinetic_energy_kj_mol": _to_1d_float64(
+                data["kinetic_energy_kj_mol"], name="kinetic_energy_kj_mol"
+            ),
+            "total_energy_kj_mol": _to_1d_float64(
+                data["total_energy_kj_mol"], name="total_energy_kj_mol"
+            ),
+            "temperature_K": _to_1d_float64(data["temperature_K"], name="temperature_K"),
+            "pressure_bar": _to_1d_float64(data["pressure_bar"], name="pressure_bar"),
+            "constraint_error_angstrom": _to_1d_float64(
+                data["constraint_max_error_angstrom"], name="constraint_max_error_angstrom"
+            ),
+        }
+
+        has_pdiag = meta.get("has_pressure_diagonal", "pressure_diagonal_bar" in files)
+        pressure_extra: dict[str, Any] = {
+            "diagonal_pressure_available": False,
+            "off_diagonal_shear_available": False,
+        }
+        if has_pdiag is False:
+            pressure_extra["diagonal_pressure_reason"] = "has_pressure_diagonal=false"
+        elif "pressure_diagonal_bar" in files:
+            p_diag = np.asarray(data["pressure_diagonal_bar"], dtype=np.float64)
+            if p_diag.shape != (steps.size, 3) or not np.isfinite(p_diag).all():
+                raise ValueError(
+                    "pressure_diagonal_bar must have finite shape "
+                    f"({steps.size}, 3) when has_pressure_diagonal is not false"
+                )
+            series["pressure_xx_bar"] = p_diag[:, 0]
+            series["pressure_yy_bar"] = p_diag[:, 1]
+            series["pressure_zz_bar"] = p_diag[:, 2]
+            series["pressure_anisotropy_spread_bar"] = (
+                np.max(p_diag, axis=1) - np.min(p_diag, axis=1)
+            )
+            pressure_extra["diagonal_pressure_available"] = True
+            pressure_extra["max_abs_iso_minus_diag_mean_bar"] = float(
+                np.max(np.abs(series["pressure_bar"] - p_diag.mean(axis=1)))
+            )
+
+        attempts_arr = (
+            np.asarray(data["barostat_attempts"], dtype=np.int64)
+            if "barostat_attempts" in files
+            else None
+        )
+        accepted_arr = (
+            np.asarray(data["barostat_accepted"], dtype=np.int64)
+            if "barostat_accepted" in files
+            else None
+        )
+        observed_arr = (
+            np.asarray(data["barostat_observed_cell_changes"], dtype=np.int64)
+            if "barostat_observed_cell_changes" in files
+            else None
+        )
+
+    for name, arr in series.items():
+        if arr.shape != steps.shape or not np.isfinite(arr).all():
+            raise ValueError(f"invalid or non-finite series {name}")
+
+    # Cell-change acceptance tracking (overall and per axis).
+    cell_diffs = np.abs(np.diff(cells, axis=0))
+    any_changed = np.max(cell_diffs, axis=(1, 2)) > CELL_CHANGE_TOL_ANGSTROM
+    axis_changed = {
+        "x": np.abs(np.diff(cell_series["lx_angstrom"])) > CELL_CHANGE_TOL_ANGSTROM,
+        "y": np.abs(np.diff(cell_series["ly_angstrom"])) > CELL_CHANGE_TOL_ANGSTROM,
+        "z": np.abs(np.diff(cell_series["lz_angstrom"])) > CELL_CHANGE_TOL_ANGSTROM,
+    }
+    cadence = _check_uniform_cadence(steps, time_ps)
+    eff_baro_interval = (
+        barostat_interval
+        if barostat_interval is not None
+        else meta.get("barostat_interval", barostat_cfg.get("interval"))
+    )
+    if (
+        eff_baro_interval is not None
+        and cadence["sample_step_stride"] is not None
+        and cadence["sample_step_stride"] == int(eff_baro_interval)
+    ):
+        acceptance_method = "observed_cell_changes_gt_1e-7A_per_scheduled_attempt"
+        acceptance_cadence_matched = True
+    else:
+        acceptance_method = "unavailable_or_cadence_mismatch"
+        acceptance_cadence_matched = False
+
+    meta_attempts = int(attempts_arr[-1]) if attempts_arr is not None else None
+    has_accepted = meta.get("has_barostat_accepted")
+    if has_accepted is False:
+        meta_accepted = None
+    elif accepted_arr is not None:
+        if np.any(accepted_arr < 0):
+            raise ValueError(
+                "negative barostat_accepted sentinel found while has_barostat_accepted is not false"
+            )
+        meta_accepted = int(accepted_arr[-1])
+    else:
+        meta_accepted = None
+
+    observed_total = int(np.count_nonzero(any_changed))
+    observed_arr_final = int(observed_arr[-1]) if observed_arr is not None else None
+    observed_arr_match = (
+        None if observed_arr_final is None else bool(observed_arr_final == observed_total)
+    )
+
+    detected_engine = engine or label or str(meta.get("engine", "generic"))
+    engine_details = dict((report or {}).get("engine_details", {}))
+    velocity_conv = (
+        velocity_convention
+        if velocity_convention is not None
+        else engine_details.get(
+            "velocity_sampling",
+            VELOCITY_CONVENTIONS.get(detected_engine, "unspecified"),
+        )
+    )
+    pressure_method = engine_details.get(
+        "pressure_method",
+        PRESSURE_METHODS.get(detected_engine, "unspecified"),
+    )
+
+    return {
+        "source_path": str(path),
+        "source_kind": "dhfr_scalars_v1_npz",
+        "engine": detected_engine,
+        "evidence": "project-derived",
+        "artifact_check": artifact_check,
+        "steps": steps,
+        "time_ps": time_ps,
+        "cadence": cadence,
+        "series": series,
+        "post_discard_override_steps": None,
+        "post_discard_override_series": {},
+        "box_info": box_info,
+        "cell_changes": {
+            "any": any_changed,
+            "axes": axis_changed,
+            "acceptance_method": acceptance_method,
+            "cadence_matched": acceptance_cadence_matched,
+            "barostat_interval": eff_baro_interval,
+            "metadata_barostat_attempts": meta_attempts,
+            "metadata_barostat_accepted": meta_accepted,
+            "has_barostat_accepted": has_accepted,
+            "barostat_observed_cell_changes_final": observed_arr_final,
+            "observed_vs_array_match": observed_arr_match,
+            "observed_vs_metadata_accepted_match": (
+                None if meta_accepted is None else bool(observed_total == meta_accepted)
+            ),
+        },
+        "pressure_metadata": pressure_extra,
+        "constraint_provenance": "scalars.npz:constraint_max_error_angstrom",
+        "constraint_full_max_summary_only": None,
+        "temperature_provenance": "scalars.npz:temperature_K",
+        "velocity_convention": velocity_conv,
+        "pressure_method": pressure_method,
+        "target_temperature_K": meta.get(
+            "target_temperature_K",
+            meta.get("temperature_K", protocol.get("temperature_K", meta.get("temperature"))),
+        ),
+        "target_pressure_bar": meta.get("target_pressure_bar", protocol.get("pressure_bar")),
+        "discard_through_step": effective_plan.get(
+            "discard_through_step", meta.get("discard_through_step")
+        ),
+        "seed": meta.get("seed", (protocol.get("seeds") or [None])[0]),
+        "plan": effective_plan or None,
+        "report": dict(report) if report is not None else None,
+        "metadata": meta,
+    }
+
+
 def load_generic_scalar_series(
     path: Path,
     *,
@@ -1934,6 +2236,16 @@ def load_generic_scalar_series(
     if suffix == ".npz":
         with np.load(path, allow_pickle=False) as data:
             meta = _read_metadata_json(data)
+            if meta.get("schema") == SCALARS_V1_SCHEMA:
+                return load_dhfr_scalars_npz(
+                    path,
+                    dt_ps=dt_ps,
+                    total_mass_dalton=total_mass_dalton,
+                    velocity_convention=(
+                        None if velocity_convention == "unspecified" else velocity_convention
+                    ),
+                    label=label,
+                )
             for key in data.files:
                 if key == "metadata_json":
                     continue
@@ -2621,13 +2933,27 @@ def analyze_seed_dir(
         rep_path = eng_dir / "report.json"
         rep_meta = json.loads(rep_path.read_text(encoding="utf-8")) if rep_path.is_file() else None
         pd_path = eng_dir / "post_discard.npz"
-        ds = load_dhfr_trajectory_npz(
-            eng_dir / "trajectory.npz",
-            engine=eng,
-            report=rep_meta,
-            post_discard_path=pd_path if pd_path.is_file() else None,
-            verify_hashes=verify_hashes,
-        )
+        traj_path = eng_dir / "trajectory.npz"
+        scalars_path = eng_dir / "scalars.npz"
+        if traj_path.is_file():
+            ds = load_dhfr_trajectory_npz(
+                traj_path,
+                engine=eng,
+                report=rep_meta,
+                post_discard_path=pd_path if pd_path.is_file() else None,
+                verify_hashes=verify_hashes,
+            )
+        elif scalars_path.is_file():
+            ds = load_dhfr_scalars_npz(
+                scalars_path,
+                engine=eng,
+                report=rep_meta,
+                verify_hashes=verify_hashes,
+            )
+        else:
+            raise FileNotFoundError(
+                f"neither trajectory.npz nor scalars.npz found under {eng_dir}"
+            )
         datasets[eng] = ds
         reports[eng] = analyze_dataset(
             ds,

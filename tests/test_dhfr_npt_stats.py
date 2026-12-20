@@ -13,6 +13,9 @@ import pytest
 from scripts import analyze_dhfr_npt_stats as stats
 
 HISTORICAL_ROOT = Path("/Users/ac/dev/ai/science/mlx-atomistic/results/science-c361d1e/dhfr-long")
+SMOKE_SCALARS_ROOT = Path(
+    "/Users/ac/dev/ai/science/mlx-atomistic/results/dhfr-stream-smoke-a6f1022/stream/seed-7"
+)
 
 
 def _simulate_ar1(
@@ -543,3 +546,205 @@ def test_historical_dhfr_runs_reproduce_comparison_and_coordinator_figures(
     assert omm_v["geyer_ips"]["ess"] == pytest.approx(3.86, abs=0.02)
     assert mlx_v["diagnostics"]["sampling_status"].startswith("insufficient")
     assert omm_v["diagnostics"]["sampling_status"].startswith("insufficient")
+
+
+def _write_synthetic_scalars_npz(
+    path: Path,
+    *,
+    engine: str,
+    has_pressure_diagonal: bool,
+    has_barostat_accepted: bool,
+    p_diag_override: np.ndarray | None = None,
+    accepted_override: np.ndarray | None = None,
+    schema: str = stats.SCALARS_V1_SCHEMA,
+) -> None:
+    """Create a synthetic mlx-atomistic.dhfr-npt-scalars.v1 archive."""
+    n = 12
+    steps = np.arange(n, dtype=np.int64) * 25
+    time_ps = steps.astype(np.float64) * 0.001
+    lengths = np.tile(np.array([62.0, 62.1, 61.9], dtype=np.float64), (n, 1))
+    lengths[4:, 0] -= 0.05
+    lengths[8:, 2] += 0.04
+    cells = np.zeros((n, 3, 3), dtype=np.float64)
+    for idx in range(n):
+        cells[idx] = np.diag(lengths[idx])
+    vols = np.linalg.det(cells)
+    total_mass = 144510.7723903656
+    densities = (total_mass / stats.AVOGADRO) / (vols * 1e-24)
+    if p_diag_override is not None:
+        p_diag = p_diag_override
+    elif has_pressure_diagonal:
+        p_diag = np.tile(np.array([-10.0, 2.0, 14.0], dtype=np.float64), (n, 1))
+    else:
+        p_diag = np.full((n, 3), np.nan, dtype=np.float64)
+    p_iso = (
+        p_diag.mean(axis=1)
+        if has_pressure_diagonal and np.isfinite(p_diag).all()
+        else np.linspace(-50.0, 20.0, n)
+    )
+    attempts = np.arange(n, dtype=np.int64)
+    obs_changes = np.zeros(n, dtype=np.int64)
+    obs_changes[4:8] = 1
+    obs_changes[8:] = 2
+    if accepted_override is not None:
+        accepted = accepted_override
+    elif has_barostat_accepted:
+        accepted = obs_changes.copy()
+    else:
+        accepted = np.full(n, -1, dtype=np.int64)
+    meta = {
+        "schema": schema,
+        "engine": engine,
+        "dt_ps": 0.001,
+        "sample_interval": 25,
+        "barostat_interval": 25,
+        "total_steps": int(steps[-1]),
+        "total_mass_dalton": total_mass,
+        "thermal_degrees_of_freedom": 48381,
+        "target_pressure_bar": 1.0,
+        "seed": 7,
+        "has_pressure_diagonal": has_pressure_diagonal,
+        "has_barostat_accepted": has_barostat_accepted,
+        "pressure_diagnostics": True,
+    }
+    np.savez(
+        path,
+        step=steps,
+        time_ps=time_ps,
+        cell_matrix_angstrom=cells,
+        cell_lengths_angstrom=lengths,
+        volume_angstrom3=vols,
+        density_g_cm3=densities,
+        pressure_bar=p_iso,
+        pressure_diagonal_bar=p_diag,
+        potential_energy_kj_mol=np.linspace(-300000.0, -300200.0, n),
+        kinetic_energy_kj_mol=np.linspace(60300.0, 60350.0, n),
+        total_energy_kj_mol=np.linspace(-239700.0, -239850.0, n),
+        temperature_K=np.linspace(299.8, 300.2, n),
+        constraint_max_error_angstrom=np.full(n, 1.2e-5, dtype=np.float64),
+        barostat_attempts=attempts,
+        barostat_accepted=accepted,
+        barostat_observed_cell_changes=obs_changes,
+        metadata_json=np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8),
+    )
+
+
+def test_scalars_v1_loader_finite_and_all_nan_diagonal(tmp_path: Path) -> None:
+    mlx_path = tmp_path / "mlx_scalars.npz"
+    _write_synthetic_scalars_npz(
+        mlx_path,
+        engine="mlx",
+        has_pressure_diagonal=True,
+        has_barostat_accepted=True,
+    )
+    ds_mlx = stats.load_dhfr_scalars_npz(mlx_path)
+    assert ds_mlx["source_kind"] == "dhfr_scalars_v1_npz"
+    assert ds_mlx["engine"] == "mlx"
+    assert ds_mlx["constraint_provenance"] == "scalars.npz:constraint_max_error_angstrom"
+    assert ds_mlx["series"]["constraint_error_angstrom"][0] == pytest.approx(1.2e-5)
+    assert ds_mlx["series"]["pressure_xx_bar"][0] == pytest.approx(-10.0)
+    assert ds_mlx["series"]["pressure_anisotropy_spread_bar"][0] == pytest.approx(24.0)
+    assert ds_mlx["pressure_metadata"]["diagonal_pressure_available"] is True
+    assert ds_mlx["cell_changes"]["metadata_barostat_accepted"] == 2
+    assert ds_mlx["cell_changes"]["observed_vs_metadata_accepted_match"] is True
+    assert ds_mlx["cell_changes"]["observed_vs_array_match"] is True
+    assert "barostat_attempts" not in ds_mlx["series"]
+    assert "barostat_accepted" not in ds_mlx["series"]
+
+    # Generic loader and CLI delegate natively to the scalars.v1 reader.
+    delegated = stats.load_generic_scalar_series(mlx_path)
+    assert delegated["source_kind"] == "dhfr_scalars_v1_npz"
+    out_json = tmp_path / "scalars_cli.json"
+    assert stats.main(["--input", str(mlx_path), "--out-json", str(out_json)]) == 0
+    cli_rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert cli_rep["source_kind"] == "dhfr_scalars_v1_npz"
+    assert cli_rep["barostat_metadata"]["metadata_barostat_accepted"] == 2
+
+    # All-NaN diagonal pressure + -1 barostat_accepted sentinel must skip cleanly.
+    omm_path = tmp_path / "openmm_scalars_nodiag.npz"
+    _write_synthetic_scalars_npz(
+        omm_path,
+        engine="openmm",
+        has_pressure_diagonal=False,
+        has_barostat_accepted=False,
+    )
+    ds_omm = stats.load_dhfr_scalars_npz(omm_path)
+    assert ds_omm["engine"] == "openmm"
+    assert ds_omm["pressure_metadata"]["diagonal_pressure_available"] is False
+    assert "pressure_xx_bar" not in ds_omm["series"]
+    assert "pressure_yy_bar" not in ds_omm["series"]
+    assert "pressure_zz_bar" not in ds_omm["series"]
+    assert "pressure_anisotropy_spread_bar" not in ds_omm["series"]
+    assert ds_omm["cell_changes"]["metadata_barostat_accepted"] is None
+    assert ds_omm["cell_changes"]["observed_vs_metadata_accepted_match"] is None
+    assert ds_omm["cell_changes"]["observed_vs_array_match"] is True
+
+    rep_omm = stats.analyze_dataset(ds_omm, discard_through_step=100)
+    assert rep_omm["barostat_metadata"]["metadata_barostat_accepted"] is None
+    assert "pressure_bar" in rep_omm["full_trajectory"]["observables"]
+    assert "pressure_xx_bar" not in rep_omm["full_trajectory"]["observables"]
+    assert "constraint_error_angstrom" in rep_omm["full_trajectory"]["observables"]
+
+
+def test_scalars_v1_loader_rejects_bad_sentinels_and_schema(tmp_path: Path) -> None:
+    bad_pdiag = tmp_path / "bad_pdiag.npz"
+    _write_synthetic_scalars_npz(
+        bad_pdiag,
+        engine="mlx",
+        has_pressure_diagonal=True,
+        has_barostat_accepted=True,
+        p_diag_override=np.full((12, 3), np.nan, dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="pressure_diagonal_bar"):
+        stats.load_dhfr_scalars_npz(bad_pdiag)
+
+    bad_acc = tmp_path / "bad_acc.npz"
+    _write_synthetic_scalars_npz(
+        bad_acc,
+        engine="mlx",
+        has_pressure_diagonal=True,
+        has_barostat_accepted=True,
+        accepted_override=np.full(12, -1, dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="barostat_accepted"):
+        stats.load_dhfr_scalars_npz(bad_acc)
+
+    bad_schema = tmp_path / "bad_schema.npz"
+    _write_synthetic_scalars_npz(
+        bad_schema,
+        engine="mlx",
+        has_pressure_diagonal=True,
+        has_barostat_accepted=True,
+        schema="unexpected.schema.v0",
+    )
+    with pytest.raises(ValueError, match="schema"):
+        stats.load_dhfr_scalars_npz(bad_schema)
+
+
+def test_real_smoke_scalars_v1_read_only() -> None:
+    if not SMOKE_SCALARS_ROOT.is_dir():
+        pytest.skip(f"Smoke scalars inputs unavailable at {SMOKE_SCALARS_ROOT}")
+
+    seed_rep = stats.analyze_seed_dir(
+        SMOKE_SCALARS_ROOT, discard_steps=500, verify_hashes=False
+    )
+    assert seed_rep["engines"]["mlx"]["source_kind"] == "dhfr_scalars_v1_npz"
+    assert seed_rep["engines"]["openmm"]["source_kind"] == "dhfr_scalars_v1_npz"
+    assert seed_rep["engines"]["mlx"]["full_trajectory"]["n_samples"] == 41
+    assert seed_rep["engines"]["openmm"]["full_trajectory"]["n_samples"] == 41
+    assert seed_rep["engines"]["mlx"]["barostat_metadata"]["metadata_barostat_accepted"] == 4
+    assert (
+        seed_rep["engines"]["mlx"]["barostat_metadata"]["observed_vs_metadata_accepted_match"]
+        is True
+    )
+    assert seed_rep["engines"]["openmm"]["barostat_metadata"]["metadata_barostat_accepted"] is None
+    assert seed_rep["engines"]["mlx"]["pressure_metadata"]["diagonal_pressure_available"] is True
+    assert seed_rep["engines"]["openmm"]["pressure_metadata"]["diagonal_pressure_available"] is True
+    assert "constraint_error_angstrom" in (
+        seed_rep["engines"]["openmm"]["full_trajectory"]["observables"]
+    )
+    assert seed_rep["formal_pass_fail"] is False
+    # Delegating via load_generic_scalar_series produces the same schema.
+    gen_omm = stats.load_generic_scalar_series(SMOKE_SCALARS_ROOT / "openmm" / "scalars.npz")
+    assert gen_omm["source_kind"] == "dhfr_scalars_v1_npz"
+    assert gen_omm["cell_changes"]["metadata_barostat_accepted"] is None
