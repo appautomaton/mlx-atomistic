@@ -1,0 +1,280 @@
+"""Focused tests for scripts/worktree.py using tiny temporary Git repos."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "worktree.py"
+
+
+def _load_mod():
+    spec = importlib.util.spec_from_file_location("worktree_cli", SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+wt = _load_mod()
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, text=True, capture_output=True, check=True
+    ).stdout.strip()
+
+
+def _init_repo(tmp_path: Path, *, vendors: bool = True, models: bool = True) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@example.com")
+    ignores = [
+        ".agent/",
+        ".venv/",
+        "__pycache__/",
+        "*.pyc",
+        ".pytest_cache/",
+        ".ruff_cache/",
+        ".DS_Store",
+        "outputs/",
+        "*.npz",
+        ".env",
+        "vendors",
+        "results/",
+    ]
+    (repo / ".gitignore").write_text("\n".join(ignores) + "\n", encoding="utf-8")
+    (repo / "README.md").write_text("demo\n", encoding="utf-8")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init")
+    if vendors:
+        (repo / "vendors" / "openmm").mkdir(parents=True)
+        (repo / "vendors" / "openmm" / "ref.txt").write_text("ref\n", encoding="utf-8")
+    if models:
+        (repo / "results" / "models" / "aceff").mkdir(parents=True)
+        (repo / "results" / "models" / "aceff" / "w.bin").write_text("w\n", encoding="utf-8")
+    return repo.resolve()
+
+
+def _make_uv_stub(tmp_path: Path, mode: str) -> tuple[Path, Path]:
+    log = tmp_path / f"uv-{mode}.json"
+    stub = tmp_path / f"uv-{mode}.py"
+    stub.write_text(
+        f"""#!{sys.executable}
+import json, os, pathlib, sys
+cwd = pathlib.Path.cwd()
+pathlib.Path({str(log)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "cwd": str(cwd.resolve()),
+    "env": {{
+        k: os.environ.get(k) for k in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV", "UV_CACHE_DIR")
+    }},
+}}))
+mode = {mode!r}
+if mode == "ok":
+    (cwd / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
+    sys.exit(0)
+if mode == "fail_dirty":
+    (cwd / "notes.txt").write_text("keep\\n")
+    (cwd / ".env").write_text("SECRET=1\\n")
+    sys.exit(42)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
+    return stub, log
+
+
+def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Dirty edits in primary must never leak into new worktrees or be modified.
+    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+    (repo / "untracked.txt").write_text("wip\n", encoding="utf-8")
+
+    a = wt.create_worktree("alpha", repo=repo, sync=False)
+    wt_a = Path(a["path"])
+    assert wt_a == repo / ".agent" / "worktrees" / "alpha"
+    assert a["branch"] == "feat/alpha"
+    assert a["base_commit"] == base_sha
+    assert (wt_a / "README.md").read_text(encoding="utf-8") == "demo\n"
+    assert _git(wt_a, "status", "--porcelain") == ""
+
+    # Real results/ dir keeps git check-ignore working inside worktrees, and git add -A stays empty.
+    assert (wt_a / "results").is_dir() and not (wt_a / "results").is_symlink()
+    assert _git(wt_a, "check-ignore", "results/run/out.json") == "results/run/out.json"
+    _git(wt_a, "add", "-A")
+    assert _git(wt_a, "diff", "--cached", "--name-only") == ""
+    assert (wt_a / "vendors").resolve() == (repo / "vendors").resolve()
+    assert (wt_a / "results" / "models").resolve() == (repo / "results" / "models").resolve()
+
+    # Creating from a subdirectory inside linked worktree alpha still targets PRIMARY.
+    b = wt.create_worktree("beta", repo=wt_a / "pkg", sync=False)
+    wt_b = Path(b["path"])
+    assert wt_b == repo / ".agent" / "worktrees" / "beta"
+    assert not (wt_a / ".agent").exists()
+
+    # Per-tree results stay isolated, and unarchived results block removal until moved/cleaned.
+    (wt_a / "results" / "out.json").write_text('{"a": 1}\n', encoding="utf-8")
+    assert not (wt_b / "results" / "out.json").exists()
+    assert not (repo / "results" / "out.json").exists()
+    assert [m["name"] for m in wt.list_worktrees(repo=wt_a)["managed"]] == ["alpha", "beta"]
+
+    with pytest.raises(wt.WorktreeError, match="results/out.json"):
+        wt.remove_worktree("alpha", repo=repo)
+    assert (wt_a / "results" / "out.json").exists()
+
+    # Same-volume rename to primary results/ unblocks removal while keeping branches intact.
+    archived = repo / "results" / "alpha-out.json"
+    os.replace(wt_a / "results" / "out.json", archived)
+    wt.remove_worktree("alpha", repo=repo)
+    wt.remove_worktree("beta", repo=repo)
+    assert not wt_a.exists() and not wt_b.exists()
+    assert archived.read_text(encoding="utf-8") == '{"a": 1}\n'
+    assert (repo / "vendors" / "openmm" / "ref.txt").exists()
+    assert (repo / "results" / "models" / "aceff" / "w.bin").exists()
+    assert _git(repo, "branch", "--list", "feat/alpha") != ""
+    assert _git(repo, "branch", "--show-current") == "main"
+
+
+def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    for bad in ("", "../x", "a/b", ".dot", "-dash", "Upper", "a..b", "a.", "a.lock"):
+        with pytest.raises(wt.WorktreeError):
+            wt.create_worktree(bad, repo=repo, sync=False)
+        with pytest.raises(wt.WorktreeError):
+            wt.remove_worktree(bad, repo=repo)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    os.symlink(outside, repo / ".agent")
+    with pytest.raises(wt.WorktreeError, match="symlinked directory"):
+        wt.create_worktree("ok", repo=repo, sync=False)
+    (repo / ".agent").unlink()
+
+    # Preexisting path and preexisting branch are never touched or destroyed.
+    pre = repo / ".agent" / "worktrees" / "taken"
+    pre.mkdir(parents=True)
+    (pre / "keep.txt").write_text("safe\n", encoding="utf-8")
+    with pytest.raises(wt.WorktreeError, match="already exists"):
+        wt.create_worktree("taken", repo=repo, sync=False)
+    assert (pre / "keep.txt").read_text(encoding="utf-8") == "safe\n"
+
+    _git(repo, "branch", "feat/used")
+    used_sha = _git(repo, "rev-parse", "refs/heads/feat/used")
+    with pytest.raises(wt.WorktreeError, match="Branch .* already exists"):
+        wt.create_worktree("used", repo=repo, sync=False)
+    assert _git(repo, "rev-parse", "refs/heads/feat/used") == used_sha
+
+
+def test_uv_env_sanitization_and_failed_setup_preserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/tmp/wrong")
+    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/wrong")
+    monkeypatch.setenv("UV_CACHE_DIR", "/tmp/shared-cache")
+
+    ok_stub, ok_log = _make_uv_stub(tmp_path, "ok")
+    created = wt.create_worktree("synced", repo=repo, sync=True, uv_bin=str(ok_stub))
+    data = json.loads(ok_log.read_text(encoding="utf-8"))
+    assert data["argv"] == ["sync", "--locked"]
+    assert data["cwd"] == str(Path(created["path"]).resolve())
+    assert data["env"]["UV_PROJECT_ENVIRONMENT"] is None
+    assert data["env"]["VIRTUAL_ENV"] is None
+    assert data["env"]["UV_CACHE_DIR"] == "/tmp/shared-cache"
+
+    # Failed uv sync preserves checkout, new files, links, metadata, and branch (no force delete).
+    dirty_stub, _ = _make_uv_stub(tmp_path, "fail_dirty")
+    with pytest.raises(wt.WorktreeError, match="Worktree preserved"):
+        wt.create_worktree("failed", repo=repo, sync=True, uv_bin=str(dirty_stub))
+    wt_fail = repo / ".agent" / "worktrees" / "failed"
+    assert (wt_fail / "notes.txt").read_text(encoding="utf-8") == "keep\n"
+    assert (wt_fail / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
+    assert (wt_fail / "results" / "models").is_symlink()
+    assert (repo / ".agent" / "worktrees" / ".meta" / "failed.json").is_file()
+    assert _git(repo, "branch", "--list", "feat/failed") != ""
+
+
+def test_remove_guards_and_unconditional_branch_preservation(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    ok_stub, _ = _make_uv_stub(tmp_path, "ok")
+    created = wt.create_worktree("guard", repo=repo, sync=True, uv_bin=str(ok_stub))
+    wt_path = Path(created["path"])
+
+    # Ephemeral caches are allowed on clean removal.
+    (wt_path / ".pytest_cache").mkdir()
+    (wt_path / "pkg" / "__pycache__").mkdir()
+    (wt_path / "pkg" / "__pycache__" / "mod.pyc").write_bytes(b"x")
+
+    # Dirty tracked edit and unexpected ignored outputs block removal.
+    (wt_path / "README.md").write_text("mod\n", encoding="utf-8")
+    with pytest.raises(wt.WorktreeError, match="dirty worktree"):
+        wt.remove_worktree("guard", repo=repo)
+    (wt_path / "README.md").write_text("demo\n", encoding="utf-8")
+
+    (wt_path / "outputs").mkdir()
+    (wt_path / "outputs" / "x.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(wt.WorktreeError, match="unarchived outputs or ignored data"):
+        wt.remove_worktree("guard", repo=repo)
+    (wt_path / "outputs" / "x.json").unlink()
+    (wt_path / "outputs").rmdir()
+
+    # Running from inside target, locked tree, and unmanaged directories are refused.
+    with pytest.raises(wt.WorktreeError, match="outside"):
+        wt.remove_worktree("guard", repo=wt_path)
+    _git(repo, "worktree", "lock", str(wt_path))
+    with pytest.raises(wt.WorktreeError, match="locked"):
+        wt.remove_worktree("guard", repo=repo)
+    _git(repo, "worktree", "unlock", str(wt_path))
+
+    stray = repo / ".agent" / "worktrees" / "stray"
+    stray.mkdir()
+    with pytest.raises(wt.WorktreeError, match="not a registered Git worktree"):
+        wt.remove_worktree("stray", repo=repo)
+
+    # Switching to an unrelated branch or holding unmerged commits never deletes any branch.
+    _git(repo, "branch", "private-unrelated", "main")
+    (wt_path / "feat.txt").write_text("work\n", encoding="utf-8")
+    _git(wt_path, "add", "feat.txt")
+    _git(wt_path, "commit", "-m", "unmerged")
+    unmerged_sha = _git(wt_path, "rev-parse", "HEAD")
+    _git(wt_path, "switch", "private-unrelated")
+
+    wt.remove_worktree("guard", repo=repo)
+    assert not wt_path.exists()
+    assert _git(repo, "rev-parse", "refs/heads/feat/guard") == unmerged_sha
+    assert _git(repo, "branch", "--list", "private-unrelated") != ""
+
+
+def test_cli_subprocess_smoke(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path, vendors=False, models=False)
+    for args in (
+        ["--help"],
+        ["create", "cli-ok", "--no-sync"],
+        ["list"],
+        ["remove", "cli-ok"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *args],
+            cwd=repo,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert proc.returncode == 0
+    assert not (repo / ".agent" / "worktrees" / "cli-ok").exists()

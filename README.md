@@ -105,17 +105,51 @@ uv run --no-project --python 3.13 --with mlx-atomistic \
   python -c "import mlx_atomistic as ma; print(ma.__version__)"
 ```
 
-For notebook or development work from a checkout:
+For minimal everyday development from a checkout (uses `.python-version` 3.13 and installs
+the core package plus the lightweight `test` group into the checkout's single `.venv`):
 
 ```bash
-uv venv --python 3.13
-uv sync --extra notebook --extra prep --extra viz
+uv sync --locked
+uv run python -m pytest -m "not slow"
+```
+
+Only when running Jupyter notebooks, add the optional notebook and visualization extras into
+the same checkout environment instead of creating a second `.venv`:
+
+```bash
+uv sync --locked --extra notebook --extra prep --extra viz
 uv run python -m ipykernel install --user --name mlx-atomistic --display-name "mlx-atomistic"
 uv run jupyter lab
 ```
 
-Plain `uv sync` installs the lightweight `test` dependency group. OpenMM and LAMMPS install
-only when you explicitly request the `reference` or `dev` group.
+For OpenMM-only reference comparisons, pass `--with openmm==8.5.1` to `uv run` (see
+[`docs/production-md.md`](docs/production-md.md)) instead of syncing `reference` or `dev`,
+which build LAMMPS locally for selected MD benchmarks.
+
+For isolated feature branches or parallel agent work, create a linked worktree under
+`.agent/worktrees/<name>` instead of cloning sibling checkouts or syncing `dev`:
+
+```bash
+uv run --no-project scripts/worktree.py create my-feature
+uv run --no-project scripts/worktree.py list
+uv run --no-project scripts/worktree.py remove my-feature
+```
+
+`scripts/worktree.py` resolves the primary checkout via Git even from a linked tree, branches
+`feat/<name>` (or `--branch`) from the current committed `HEAD` (or `--base`), and runs
+`uv sync --locked` with inherited `UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` stripped so the
+worktree gets its own test `.venv` from the global `uv` cache via copy-on-write. Pass
+`--no-sync` to skip syncing or `--offline` to use only cached wheels. Shared `vendors/` and
+`results/models` are linked by symlink when present (read-only by convention, not enforced by
+the OS), per-tree outputs stay isolated inside the worktree's own `results/` directory, failed
+setup leaves the checkout intact for recovery, and `remove` blocks on dirty or unarchived
+outputs while keeping the Git branch intact.
+
+For short one-off runs where local bytecode or pytest caches are unwanted, pass
+`PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider` rather than disabling the global
+`uv` cache. `.agent/` is already gitignored, and you can exclude `.agent/worktrees/**` from
+IDE watchers and OS search indexers. See [`AGENTS.md`](AGENTS.md#worktrees-and-parallel-work)
+for worker handoff and ownership rules.
 
 ## Benchmarks
 
