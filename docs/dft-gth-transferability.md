@@ -310,6 +310,84 @@ these applications and does not identify a universal float32 floor, the
 worst SCF lane or a converged cutoff. No registered profile, force, fit
 energy or tolerance was adjusted. MgO q10 remains rejected.
 
+#### Deconfounding grid and cutoff at 120 and 160 Ha
+
+`project-derived` CPU `complex128` control at git base `824e991`. Earlier
+probes moved from `120 Ha / 72³` to `160 Ha / 80³` in one step. Adding
+the matched `120 Ha / 80³` control separates the FFT-grid change from
+the plane-wave cutoff change using identical cold uniform-density starts,
+eight explicit k-point orbits and locked tolerances. All nine runs passed
+fail-closed verification in `scripts/compare_mgo_120g80_control.py`
+(`verification_passed = true`, `converged = true`, `all_finite = true`,
+`non_aliasing_ok = true`, `density_conv_ok = true`, `plateau_passed = true`,
+raw electron error `<= 6.40e-14`, orthonormality error `<= 7.48e-14` and
+orbital residual `<= 2.00e-6`). Archive checksums matched
+`results/archive-a6f1022/SHA256SUMS`, and control `source-hashes.txt`
+matched `workload-v2/manifest.json` and
+`scripts/diagnose_mgo_operator_isolation.py`.
+
+Each relative energy below uses its own `v3` energy as zero. Peak
+bounded memory is the largest `bounded_process_peak_physical_bytes`
+across `v3`, `v4` and `v5`, and wall time sums the three sequential runs.
+The ACWF all-electron PBE reference curvature is `+1.730729 meV/atom` at
+`v4 − v3` and `+6.698226 meV/atom` at `v5 − v3` (2 atoms per primitive
+cell, computed from `mgo_eos_references.json`).
+
+| Cutoff / grid | E(v3) (Ha) | v4 − v3 (meV/atom) | v5 − v3 (meV/atom) | SCF iters (v3/v4/v5) | Peak bounded (GB) | Total wall (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 120 Ha / 72³ | −79.015607168994 | −4.544132 | −11.900183 | 20 / 32 / 78 | 1.195 | 211.31 |
+| 120 Ha / 80³ | −79.015595918358 | −4.532264 | −11.875538 | 21 / 23 / 47 | 1.482 | 314.20 |
+| 160 Ha / 80³ | −79.298274044195 | +2.688675 | +3.237668 | 40 / 20 / 21 | 1.506 | 244.37 |
+
+Isolated shifts decompose with zero additivity residual (`0.0 meV/atom`
+on `E(v3)`, `v4 − v3` and `v5 − v3`):
+
+| Transition | E(v3) shift (meV/atom) | v4 − v3 shift (meV/atom) | v5 − v3 shift (meV/atom) | Share of v4−v3 / v5−v3 |
+| --- | ---: | ---: | ---: | ---: |
+| Grid-only (120/72³ to 120/80³) | +0.153073 | +0.011868 | +0.024645 | 0.16% / 0.16% |
+| Cutoff-only (120/80³ to 160/80³) | −3846.031833 | +7.220939 | +15.113206 | 99.84% / 99.84% |
+| Confounded total (120/72³ to 160/80³) | −3845.878760 | +7.232807 | +15.137852 | 100.00% / 100.00% |
+
+The `2 meV/atom` figure used in planning is strictly a resource
+heuristic and not a locked scientific gate. Single-point `E(v3)` offsets
+are never compared against the locked `3 meV/atom` fitted
+Birch-Murnaghan Δ gate. No 200 Ha run and no seven-point EOS campaign
+were launched.
+
+Two companion `project-derived` frozen-operator checks at `60 Ha v5`
+narrow the Metal precision picture at `a6f1022`:
+
+- In `results/mgo-tf32-ab-a6f1022/`, disabling versus enabling TF32 at Γ
+  (lane 0) produced bit-for-bit identical residuals and term errors
+  (max MLX residual `3.19e-6`, local plus kinetic error `3.04e-6`,
+  nonlocal error `8.34e-7`), ruling out TF32 at that probe point.
+- In `results/mgo-metal-all8-a6f1022/`, the all-8-lane one-term
+  replacement probe recorded a worst full Metal residual of `3.46e-6`
+  at lane 7. Replacing only nonlocal with `complex128` (`gpuLK+exNL`)
+  left 0 of 8 lanes below `2e-6` (`3.02e-6` to `3.12e-6`). Replacing
+  only local plus kinetic with `complex128` (`exLK+gpuNL`) brought 8 of
+  8 lanes below `2e-6` (`5.59e-7` to `1.92e-6`), with a thin margin at
+  lane 3 (`1.92e-6`).
+
+Phase 7 remains blocked in `dft_gth_transferability`
+(`production_envelope_verified = false`). The failing locked metrics
+remain `rocksalt-mgo-q2-q6` bulk derivative relative error (`0.1689` vs
+`0.15`) and total force (`0.0002246` vs `0.0001 Ha/bohr`), both q10
+candidates remain not admitted, and all five matrix cases still lack
+complete v2 calculation and runtime fingerprints. Any future q10
+admission also still requires a matched full-versus-reduced oracle and
+resolution of PBE grid translation error (`~96³` or finer for sub-`1e-4
+Ha/bohr` net force).
+
+To reproduce the comparison report on CPU:
+
+```bash
+MLX_ATOMISTIC_DEVICE=cpu uv run --no-sync python scripts/compare_mgo_120g80_control.py \
+  --archive-dir /Users/ac/dev/ai/science/mlx-atomistic/results/archive-a6f1022/mgo-iso-cutoff-probe-a6f1022 \
+  --control-dir /Users/ac/dev/ai/science/mlx-atomistic/results/mgo-120g80-control-824e991 \
+  --json
+```
+
 ### Repeating the diagnostics
 
 `source` inputs use the q10 workload fingerprint above and DFT runtime
