@@ -12,9 +12,10 @@ import pytest
 
 from scripts import analyze_dhfr_npt_stats as stats
 
-HISTORICAL_ROOT = Path("/Users/ac/dev/ai/science/mlx-atomistic/results/science-c361d1e/dhfr-long")
-SMOKE_SCALARS_ROOT = Path(
-    "/Users/ac/dev/ai/science/mlx-atomistic/results/dhfr-stream-smoke-a6f1022/stream/seed-7"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+HISTORICAL_ROOT = REPO_ROOT / "results" / "science-c361d1e" / "dhfr-long"
+SMOKE_SCALARS_ROOT = (
+    REPO_ROOT / "results" / "dhfr-stream-smoke-a6f1022" / "stream" / "seed-7"
 )
 
 
