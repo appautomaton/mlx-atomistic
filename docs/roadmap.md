@@ -46,7 +46,9 @@ in this order:
   `q_dim=16`, weighted Coulomb plus atom reference energies, registered in
   `OpenMM-ML 1.9`) as a non-periodic local ligand conformer scorer and geometry
   relaxer reusing `minimize_energy(..., cell=None, method="l-bfgs")` and
-  `MLIPForceTerm`. Keep gas-phase direct Coulomb distinct from the upstream
+  `AceFFForceTerm` (without weakening periodic `MLIPForceTerm` or advertising
+  NPT). Set `MLX_ENABLE_TF32=0` before importing MLX when running strict IEEE
+  FP32 parity or benchmarks on Apple M5 NAX GPUs. Keep gas-phase direct Coulomb distinct from the upstream
   `OpenMM-ML 1.9` toluene test's `coulomb_cutoff=12.0 Å, epsilon_solvent=78.3`
   reaction-field setting. Match the upstream `Acellera/tensornet@v2.0.0`
   (`model.py:558-575`) readout order (`std -> prior -> reduce -> +mean` once

@@ -543,8 +543,9 @@ def tensornet2_numpy_forward(
     eff_coulomb_cutoff = (
         config.get("coulomb_cutoff") if coulomb_cutoff is ... else coulomb_cutoff
     )
+    raw_eps = config.get("coulomb_epsilon_solvent")
     eff_epsilon = (
-        float(config.get("coulomb_epsilon_solvent", 78.3))
+        (78.3 if raw_eps is None else float(raw_eps))
         if coulomb_epsilon_solvent is None
         else float(coulomb_epsilon_solvent)
     )
@@ -695,7 +696,8 @@ def tensornet2_numpy_forward(
         A_c = _linear(A_c, _as_f64(state_dict[f"{lp}.linears_tensor.4.weight"]))
         S_c = _linear(S_c, _as_f64(state_dict[f"{lp}.linears_tensor.5.weight"]))
         dX = _compose_tensor(I_c, A_c, S_c)
-        X = X + dX + _tensor_matmul_so3(dX, dX)
+        # Upstream overwrites X = X / (tensor_norm(X) + 1) before the residual update.
+        X = X_n + dX + _tensor_matmul_so3(dX, dX)
 
         new_charges = _charge_predict(
             X, batch_arr, Q_atom, num_systems, state_dict,

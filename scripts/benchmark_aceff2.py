@@ -12,19 +12,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import resource
 import statistics
 import time
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
-import numpy as np
+# Default to strict IEEE FP32 on Apple M5 NAX GPUs before MLX initializes.
+os.environ.setdefault("MLX_ENABLE_TF32", "0")
 
-from mlx_atomistic.benchmarks.dft_runtime_contract import collect_host_provenance
-from mlx_atomistic.benchmarks.schema import normalize_benchmark_payload
-from mlx_atomistic.minimize import minimize_energy
-from mlx_atomistic.prep import import_amber_prmtop
+import mlx.core as mx  # noqa: E402
+import numpy as np  # noqa: E402
+
+from mlx_atomistic.benchmarks.dft_runtime_contract import collect_host_provenance  # noqa: E402
+from mlx_atomistic.benchmarks.schema import normalize_benchmark_payload  # noqa: E402
+from mlx_atomistic.minimize import minimize_energy  # noqa: E402
+from mlx_atomistic.mlip_weights import load_mlip_safetensors_package  # noqa: E402
+from mlx_atomistic.prep import import_amber_prmtop  # noqa: E402
+from mlx_atomistic.tensornet2 import (  # noqa: E402
+    AceFFForceTerm,
+    TensorNet2Config,
+    TensorNet2Weights,
+    tensornet2_energy,
+    tensornet2_energy_forces,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = REPO_ROOT / "tests" / "fixtures" / "mlip"
@@ -75,43 +87,40 @@ def _load_fixture_geometry(name: str) -> tuple[np.ndarray, np.ndarray, float]:
 
 def _tile_batch(
     z: np.ndarray, pos: np.ndarray, charge: float, batch_size: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(42)
-    z_all = np.tile(z, batch_size)
+    z_all = np.broadcast_to(z[None, :], (batch_size, z.shape[0])).copy()
     pos_chunks = []
-    batch_chunks = []
     for b in range(batch_size):
         jitter = rng.normal(0.0, 0.02, size=pos.shape) if b > 0 else 0.0
         pos_chunks.append(pos + jitter)
-        batch_chunks.append(np.full((z.shape[0],), b, dtype=np.int64))
-    pos_all = np.concatenate(pos_chunks, axis=0)
-    batch_all = np.concatenate(batch_chunks, axis=0)
+    pos_all = np.stack(pos_chunks, axis=0)
     q_all = np.full((batch_size,), charge, dtype=np.float64)
-    return z_all, pos_all, batch_all, q_all
+    return z_all, pos_all, q_all
 
 
-def _build_model(model_dir: Path | None, synthetic: bool) -> Any:
+def _build_bundle(
+    model_dir: Path | None, synthetic: bool
+) -> tuple[TensorNet2Weights, TensorNet2Config]:
     if synthetic:
-        from mlx_atomistic.tensornet2 import TensorNet2Model
-
         from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
 
-        cfg, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
-        return TensorNet2Model.from_state_dict(config=cfg, state_dict=sd)
-
-    from mlx_atomistic.mlip_weights import load_aceff2_mlx_dir
+        cfg_dict, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
+        cfg = TensorNet2Config.from_mapping(cfg_dict)
+        mx_sd = {k: mx.array(np.asarray(v, dtype=np.float32)) for k, v in sd.items()}
+        return TensorNet2Weights.from_state_dict(mx_sd, cfg), cfg
 
     target = DEFAULT_ACEFF2_DIR if model_dir is None else model_dir
-    model, _, _ = load_aceff2_mlx_dir(target, coulomb_cutoff=None, remove_ref_energy=True)
-    return model
+    pkg = load_mlip_safetensors_package(target)
+    cfg = TensorNet2Config.from_mapping(pkg.config)
+    return TensorNet2Weights.from_state_dict(pkg.weights, cfg), cfg
 
 
-def _measure_graph_build_ms(pos: np.ndarray, batch: np.ndarray, cutoff: float = 5.0) -> float:
+def _measure_graph_build_ms(pos_batch: np.ndarray, cutoff: float = 5.0) -> float:
     t0 = time.perf_counter()
-    diff = pos[:, None, :] - pos[None, :, :]
+    diff = pos_batch[:, :, None, :] - pos_batch[:, None, :, :]
     dist = np.linalg.norm(diff, axis=-1)
-    same_mol = batch[:, None] == batch[None, :]
-    mask = same_mol & (dist < cutoff)
+    mask = dist < cutoff
     _ = np.nonzero(mask)
     return (time.perf_counter() - t0) * 1000.0
 
@@ -138,32 +147,6 @@ def _stats_ms(samples: list[float]) -> dict[str, float]:
     }
 
 
-class _SingleForceTerm:
-    uses_neighbor_list = False
-    supports_virial = False
-    supports_npt = False
-
-    def __init__(self, model: Any, z_mx: mx.array, batch_mx: mx.array, q_mx: mx.array) -> None:
-        self.model = model
-        self.name = "aceff2"
-        self._z = z_mx
-        self._batch = batch_mx
-        self._q = q_mx
-
-    def energy_forces(
-        self, positions: mx.array, cell: Any = None, pairs: Any = None
-    ) -> tuple[mx.array, mx.array]:
-        del cell, pairs
-
-        def _fn(p: mx.array) -> mx.array:
-            return mx.sum(self.model(self._z, p, batch=self._batch, q=self._q))
-
-        e, g = mx.value_and_grad(_fn)(positions)
-        f = -g
-        mx.eval(e, f)
-        return e, f
-
-
 def _run_slot(
     *,
     device_name: str,
@@ -178,64 +161,117 @@ def _run_slot(
     mx.set_default_device(device)
     _reset_mlx_peak_memory()
 
-    model = _build_model(model_dir, synthetic=synthetic)
+    weights, cfg = _build_bundle(model_dir, synthetic=synthetic)
     z1, pos1, charge = _load_fixture_geometry(fixture)
-    z_np, pos_np, batch_np, q_np = _tile_batch(z1, pos1, charge, batch_size)
+    z_np, pos_np, q_np = _tile_batch(z1, pos1, charge, batch_size)
     z_mx = mx.array(z_np.astype(np.int32))
     pos_mx = mx.array(pos_np.astype(np.float32))
-    batch_mx = mx.array(batch_np.astype(np.int32))
     q_mx = mx.array(q_np.astype(np.float32))
-
-    def _energy_only(p: mx.array) -> mx.array:
-        return mx.sum(model(z_mx, p, batch=batch_mx, q=q_mx))
-
-    e_and_g = mx.value_and_grad(_energy_only)
 
     # Cold first call (includes compilation/kernel setup)
     t_cold = time.perf_counter()
-    e_cold, g_cold = e_and_g(pos_mx)
-    mx.eval(e_cold, g_cold)
+    out_cold, f_cold = tensornet2_energy_forces(
+        weights,
+        cfg,
+        z_mx,
+        pos_mx,
+        total_charge=q_mx,
+        coulomb_cutoff=None,
+        remove_ref_energy=True,
+    )
+    mx.eval(out_cold.energy_interaction, f_cold)
     cold_first_call_ms = (time.perf_counter() - t_cold) * 1000.0
 
     for _ in range(warmup):
-        ew = _energy_only(pos_mx)
-        mx.eval(ew)
-        e_w, g_w = e_and_g(pos_mx)
-        mx.eval(e_w, g_w)
+        ow = tensornet2_energy(
+            weights,
+            cfg,
+            z_mx,
+            pos_mx,
+            total_charge=q_mx,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+        )
+        mx.eval(ow.energy_interaction)
+        ow_f, fw = tensornet2_energy_forces(
+            weights,
+            cfg,
+            z_mx,
+            pos_mx,
+            total_charge=q_mx,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+        )
+        mx.eval(ow_f.energy_interaction, fw)
 
-    graph_build_samples = [_measure_graph_build_ms(pos_np, batch_np) for _ in range(repeats)]
+    graph_build_samples = [_measure_graph_build_ms(pos_np) for _ in range(repeats)]
 
     fwd_samples: list[float] = []
     for _ in range(repeats):
         t0 = time.perf_counter()
-        e_out = _energy_only(pos_mx)
-        mx.eval(e_out)
+        out_e = tensornet2_energy(
+            weights,
+            cfg,
+            z_mx,
+            pos_mx,
+            total_charge=q_mx,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+        )
+        mx.eval(out_e.energy_interaction)
         fwd_samples.append((time.perf_counter() - t0) * 1000.0)
 
     ff_samples: list[float] = []
     for _ in range(repeats):
         t0 = time.perf_counter()
-        e_out, g_out = e_and_g(pos_mx)
-        mx.eval(e_out, g_out)
+        out_f, forces = tensornet2_energy_forces(
+            weights,
+            cfg,
+            z_mx,
+            pos_mx,
+            total_charge=q_mx,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+        )
+        mx.eval(out_f.energy_interaction, forces)
         ff_samples.append((time.perf_counter() - t0) * 1000.0)
 
-    # Single L-BFGS minimize step on batch=1 (avoid huge multi-mol minimize overhead on batch=32)
-    term = _SingleForceTerm(model, z_mx, batch_mx, q_mx)
-    t_min = time.perf_counter()
-    min_res = minimize_energy(
-        pos_mx, term, cell=None, method="l-bfgs", max_steps=1, force_tolerance=1e-6
-    )
-    minimize_step_ms = (time.perf_counter() - t_min) * 1000.0
+    # Single-molecule L-BFGS minimize step via AceFFForceTerm (batch=1 only).
+    minimize_step_ms: float | None = None
+    min_finite = True
+    if batch_size == 1:
+        term = AceFFForceTerm(
+            weights,
+            cfg,
+            z1.astype(np.int32),
+            total_charge=charge,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+        )
+        t_min = time.perf_counter()
+        min_res = minimize_energy(
+            mx.array(pos1.astype(np.float32)),
+            term,
+            cell=None,
+            method="l-bfgs",
+            max_steps=1,
+            force_tolerance=1e-6,
+        )
+        minimize_step_ms = (time.perf_counter() - t_min) * 1000.0
+        min_finite = bool(np.isfinite(float(min_res.energy.item())))
 
     ru_maxrss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
     peak_mem = _peak_mlx_memory_bytes()
-    finite = bool(np.isfinite(float(e_cold.item())) and np.isfinite(float(min_res.energy.item())))
+    e_cold_arr = np.asarray(out_cold.total_energy_f64(), dtype=np.float64)
+    finite = bool(np.all(np.isfinite(e_cold_arr)) and np.all(np.isfinite(np.asarray(f_cold))))
+    finite = finite and min_finite
 
     return {
         "device": device_name,
         "fixture": fixture,
         "batch_size": batch_size,
-        "atom_count": int(z_np.shape[0]),
+        "atom_count_per_molecule": int(z1.shape[0]),
+        "atom_count": int(z_np.size),
         "cold_first_call_ms": cold_first_call_ms,
         "graph_build_ms": _stats_ms(graph_build_samples)["median_ms"],
         "forward_energy_ms": _stats_ms(fwd_samples)["median_ms"],
@@ -296,6 +332,7 @@ def run_benchmark(
         runtime={
             "mlx_version": getattr(mx, "__version__", None),
             "precision": "float32",
+            "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32"),
             "coulomb_mode": "gas_phase_all_to_all",
             "remove_ref_energy": True,
         },

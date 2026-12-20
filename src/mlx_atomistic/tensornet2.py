@@ -1149,7 +1149,8 @@ def _interaction_layer(
     skew = _linear(skew / norm_p1[..., None, None, :], layer_w.linears_tensor[4].weight)
     sym = _linear(sym / norm_p1[..., None, None, :], layer_w.linears_tensor[5].weight)
     dx = compose_tensor(iso, skew, sym)
-    x_out = x + dx + tensor_matmul_so3(dx, dx)
+    # Upstream overwrites X = X / (tensor_norm(X) + 1) before the residual update.
+    x_out = x_norm + dx + tensor_matmul_so3(dx, dx)
     return x_out * atom_mask[..., None, None, None].astype(dtype)
 
 

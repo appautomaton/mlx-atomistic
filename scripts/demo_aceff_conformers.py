@@ -10,16 +10,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
-import mlx.core as mx
-import numpy as np
+# Default to strict IEEE FP32 on Apple M5 NAX GPUs before MLX initializes.
+os.environ.setdefault("MLX_ENABLE_TF32", "0")
 
-from mlx_atomistic.minimize import minimize_energy
-from mlx_atomistic.prep import import_amber_prmtop
+import mlx.core as mx  # noqa: E402
+import numpy as np  # noqa: E402
+
+from mlx_atomistic.minimize import minimize_energy  # noqa: E402
+from mlx_atomistic.mlip_weights import load_mlip_safetensors_package  # noqa: E402
+from mlx_atomistic.prep import import_amber_prmtop  # noqa: E402
+from mlx_atomistic.tensornet2 import (  # noqa: E402
+    AceFFForceTerm,
+    TensorNet2Config,
+    TensorNet2Weights,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ALANINE_PRMTOP = REPO_ROOT / "tests" / "fixtures" / "amber" / "alanine-dipeptide-implicit.prmtop"
@@ -137,24 +147,26 @@ def kabsch_rmsd(pos_a: np.ndarray, pos_b: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.sum((aligned - b) ** 2, axis=-1))))
 
 
-class _TimedTensorNet2ForceTerm:
-    """Non-periodic ``ForceTerm`` wrapper separating MLX eval time from SciPy overhead."""
-
-    uses_neighbor_list = False
-    supports_virial = False
-    supports_npt = False
+class _TimedAceFFForceTerm(AceFFForceTerm):
+    """Nonperiodic ``AceFFForceTerm`` subclass tracking MLX eval time separately from SciPy."""
 
     def __init__(
         self,
-        model: Any,
+        weights: TensorNet2Weights,
+        config: TensorNet2Config,
         atomic_numbers: np.ndarray,
         total_charge: float = 0.0,
         name: str = "aceff2",
     ) -> None:
-        self.model = model
-        self.name = name
-        self._z = mx.array(atomic_numbers.astype(np.int32))
-        self._q = mx.array([float(total_charge)], dtype=mx.float32)
+        super().__init__(
+            weights,
+            config,
+            atomic_numbers.astype(np.int32),
+            total_charge=total_charge,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+            name=name,
+        )
         self.eval_count = 0
         self.mlx_eval_s = 0.0
 
@@ -165,14 +177,8 @@ class _TimedTensorNet2ForceTerm:
     def energy_forces(
         self, positions: mx.array, cell: Any = None, pairs: Any = None
     ) -> tuple[mx.array, mx.array]:
-        del cell, pairs
         t0 = time.perf_counter()
-
-        def _energy(pos: mx.array) -> mx.array:
-            return mx.sum(self.model(self._z, pos, q=self._q))
-
-        energy, grad = mx.value_and_grad(_energy)(positions)
-        forces = -grad
+        energy, forces = super().energy_forces(positions, cell=cell, pairs=pairs)
         mx.eval(energy, forces)
         self.mlx_eval_s += time.perf_counter() - t0
         self.eval_count += 1
@@ -199,20 +205,21 @@ def _load_ejm31_fixture() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return z, pos, bonds
 
 
-def _build_model(model_dir: Path | None, synthetic: bool) -> Any:
+def _build_bundle(
+    model_dir: Path | None, synthetic: bool
+) -> tuple[TensorNet2Weights, TensorNet2Config]:
     if synthetic:
-        from mlx_atomistic.tensornet2 import TensorNet2Model
-
         from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
 
-        cfg, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
-        return TensorNet2Model.from_state_dict(config=cfg, state_dict=sd)
-
-    from mlx_atomistic.mlip_weights import load_aceff2_mlx_dir
+        cfg_dict, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
+        cfg = TensorNet2Config.from_mapping(cfg_dict)
+        mx_sd = {k: mx.array(np.asarray(v, dtype=np.float32)) for k, v in sd.items()}
+        return TensorNet2Weights.from_state_dict(mx_sd, cfg), cfg
 
     target = DEFAULT_ACEFF2_DIR if model_dir is None else model_dir
-    model, _, _ = load_aceff2_mlx_dir(target, coulomb_cutoff=None, remove_ref_energy=True)
-    return model
+    pkg = load_mlip_safetensors_package(target)
+    cfg = TensorNet2Config.from_mapping(pkg.config)
+    return TensorNet2Weights.from_state_dict(pkg.weights, cfg), cfg
 
 
 def _rank_map(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
@@ -230,7 +237,7 @@ def run_conformer_demo(
 ) -> dict[str, Any]:
     """Run conformer twisting, L-BFGS relaxation, and Kabsch RMSD ranking."""
 
-    model = _build_model(model_dir, synthetic=synthetic)
+    weights, cfg = _build_bundle(model_dir, synthetic=synthetic)
     if system == "alanine":
         z, base_pos, bonds, symbols = _load_alanine_fixture()
         conformers = [
@@ -262,7 +269,7 @@ def run_conformer_demo(
     else:
         raise ValueError(f"Unsupported system {system!r}; expected 'alanine' or 'ejm_31'")
 
-    term = _TimedTensorNet2ForceTerm(model, z, total_charge=0.0)
+    term = _TimedAceFFForceTerm(weights, cfg, z, total_charge=0.0)
     rows: list[dict[str, Any]] = []
     for label, pos0 in conformers:
         term.reset_timers()
@@ -309,6 +316,9 @@ def run_conformer_demo(
         "atom_count": int(z.shape[0]),
         "ca_symbol": ca_check,
         "synthetic_weights": synthetic,
+        "coulomb_mode": "gas_phase_all_to_all",
+        "remove_ref_energy": True,
+        "mlx_enable_tf32": os.environ.get("MLX_ENABLE_TF32"),
         "model_dir": (
             None if synthetic else str(DEFAULT_ACEFF2_DIR if model_dir is None else model_dir)
         ),
