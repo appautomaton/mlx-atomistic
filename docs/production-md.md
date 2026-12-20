@@ -262,6 +262,60 @@ run_dhfr_window 313 5000 2500
 run_dhfr_window 7 15000 10000
 ```
 
+#### Predefined paired-window audit (seed 7 and seed 19)
+
+`project-derived` from raw `scalars.npz` archives (git base `824e991`, SHA-256 verified against each engine `report.json`). This audit slices frozen, zero-post-selection windows from the 50 ps seed-7 pilot (`results/dhfr-pilot50-seed7-a6f1022/seed-7/`, implementation inventory `d436faa4b114077779cce1045948c0d7743762912488be5b7844fc1a96094c75`) and the 100 ps seed-19 run (`results/dhfr-seed19-100ps-824e991/seed-19/`, implementation inventory `f341f4829dea5601bc03823cab813636f1be41228460a2f0655730a32df3376a`). Output lives under `results/dhfr-seed19-100ps-824e991/paired-audit/report.{json,md}`.
+
+All four post-25 ps windows share one prepared starting structure and overlap temporally on seed 19. They are **not four independent replicates**. The audit keeps `formal_pass_fail=false`, applies no density margin, certifies no bulk-water compressibility, and treats `insufficient_data` as a valid outcome. No multi-seed campaign exists beyond this pair.
+
+| Window (ps) | Seed | Engine | V (Å³) [N_eff, FP] | ρ (g/cm³) | PE (kJ/mol) [N_eff, FP, dz/hz] | P (bar) [N_eff] | Lx, Ly, Lz start to end (Å) |
+| --- | ---: | --- | --- | ---: | --- | --- | --- |
+| (25, 50] | 7 | MLX | 234939 [10.5, F] | 1.02140 | -301659 [12.8, F, 0.46/-0.17] | 5.11 [178.0] | 61.40, 61.77, 61.64 to 60.50, 62.02, 62.32 |
+| (25, 50] | 7 | OpenMM | 234808 [19.9, T] | 1.02197 | -301750 [9.8, F, -0.66/0.24] | 16.52 [213.0] | 61.77, 61.75, 61.64 to 60.42, 62.21, 62.30 |
+| (25, 50] | 19 | MLX | 234917 [12.7, F] | 1.02149 | -301698 [12.4, F, 1.58/0.90] | -7.47 [184.9] | 61.28, 62.52, 61.01 to 61.65, 62.69, 60.68 |
+| (25, 50] | 19 | OpenMM | 234955 [8.6, F] | 1.02133 | -301880 [17.2, F, -1.05/-0.15] | -24.92 [381.7] | 61.50, 61.66, 61.99 to 61.24, 62.18, 61.36 |
+| (50, 100] | 19 | MLX | 234948 [21.5, F] | 1.02136 | -301488 [26.9, T, -0.25/-0.54] | 1.42 [353.9] | 61.65, 62.69, 60.68 to 62.07, 62.39, 60.57 |
+| (50, 100] | 19 | OpenMM | 234413 [10.7, F] | 1.02370 | -301986 [18.5, F, 0.28/0.25] | 18.32 [468.9] | 61.24, 62.18, 61.36 to 60.93, 62.06, 62.03 |
+| (50, 75] | 19 | MLX | 234809 [15.7, F] | 1.02197 | -301433 [19.6, F, 1.30/0.27] | 14.18 [200.9] | 61.65, 62.69, 60.68 to 62.03, 62.48, 60.63 |
+| (50, 75] | 19 | OpenMM | 234351 [5.6, F] | 1.02397 | -302021 [7.2, F, 0.79/1.06] | 15.34 [252.6] | 61.24, 62.18, 61.36 to 60.98, 62.29, 61.35 |
+| (75, 100] | 19 | MLX | 235088 [7.9, F] | 1.02076 | -301543 [10.0, F, -0.34/-0.67] | -11.33 [243.3] | 62.03, 62.48, 60.75 to 62.07, 62.39, 60.57 |
+| (75, 100] | 19 | OpenMM | 234475 [7.8, F] | 1.02343 | -301951 [14.1, F, -1.09/-1.49] | 21.29 [206.8] | 60.98, 62.29, 61.35 to 60.93, 62.06, 62.03 |
+
+`N_eff` is the Geyer initial positive sequence effective sample size, `FP` indicates whether Flyvbjerg-Petersen blocking observed a plateau (`T` or `F`), `dz` is the autocorrelation-adjusted linear drift z-score, and `hz` is the within-half Geyer difference z-score.
+
+Key findings and open boundaries:
+
+- **Bulk volume and density:** Cross-engine differences remain within estimated uncertainty (for example `+535.3 ± 295.1 Å³` and `-0.00234 ± 0.00129 g/cm³`, `z = +1.81 / -1.82` on seed-19 `(50, 100] ps`), yet stay `insufficient_data` because volume Geyer `N_eff` spans `8.6` to `21.5` across the predefined 25 ps and 50 ps windows (and `5.6` to `15.7` on the 25 ps sub-windows) with missing blocking plateaus on most series.
+- **Anisotropic box shape:** The trajectories show variable axis histories, compatible with diffusive shape modes. Two seeds from one starting structure do not prove free diffusion or rule out engine bias, and shape stationarity is not declared a universal liquid requirement.
+- **Potential energy open hypothesis:** On seed-19 `(50, 100] ps`, `PE(MLX) - PE(OpenMM) = +498.560 ± 178.708 kJ/mol` (`z_G = +2.790`, `z_B = +3.135`, status `insufficient_data`). This is neither a proven bias nor a pass. At step 0 on the shared structure, MLX and OpenMM differ by only `+2.236 kJ/mol` (`-299656.750` vs `-299658.986 kJ/mol`, and `scalars.npz` stores no per-term decomposition). Within-window volume coupling is strong (`r(V, PE) = +0.454` MLX, `+0.537` OpenMM, common within-engine slope `+0.3908 kJ/mol/Å³`), so the `+535.3 Å³` volume gap accounts for roughly `+209 kJ/mol` and leaves `+289.4 ± 148.8 kJ/mol` (`z_G = +1.94`, both residual series still `insufficient`). Internally from `(25, 50]` to `(50, 100] ps`, MLX PE rose `+210.2 ± 174.2 kJ/mol` (`z_G = +1.21`) at nearly constant volume (`dV = +30.8 Å³`, `V`-adjusted `+200.6 kJ/mol`, `dT = +0.91 K`, `V+T`-adjusted `+194.7 kJ/mol`), while OpenMM shifted `-106.4 ± 187.0 kJ/mol` with `dV = -542.3 Å³` (`V`-adjusted `+83.9 kJ/mol`). The next discriminating evidence for the `+498.560 ± 178.708 kJ/mol` (`z = +2.790`) observation is a same-positions, same-cell single-point energy and force comparison on saved frames from both engines, rather than a prolonged trajectory or larger campaign now.
+- **Constraint error:** MLX sits at `1.56e-5 Å` mean on seed-19 `(50, 100] ps` (max `2.05e-5 Å` in seed 19 and `2.15e-5 Å` in seed 7), roughly `20x` OpenMM (`7.58e-7 Å` mean, max `3.27e-6 Å` across full runs), matching the partitioned SHAKE cluster and remaining distance cap of eight iterations. Seed-19 MLX constraint error shows a small upward drift over `(25, 100] ps` (`+7.59e-7 Å` span, `dz = +9.68`), with negligible correlation against PE (`r = +0.029` on `(50, 100] ps`).
+- **Barostat adaptation context:** Full-run acceptance crossed the `[0.25, 0.75]` reference band from below in Q1 on both engines and seeds (seed-19 MLX `230/1000 = 0.230` to `0.259..0.283`, OpenMM `246/1000 = 0.246` to `0.314..0.331`). Internal proposal step sizes and rejected-proposal axis picks are not logged in `scalars.npz`.
+- **Shared-start and velocity caveats:** Comparing MLX and OpenMM (or seeds from the same prepared coordinates) never yields independent equilibrium replicas. MLX stores full-step projected BAOAB velocities while OpenMM stores LangevinMiddle half-step leapfrog velocities, so raw temperature and kinetic-energy offsets cannot be read as thermostat bias without matching velocity conventions.
+- **No matched-speed claim:** Seed-19 MLX ran on AC power (`powermode=1`, `1421.35 s`). Seed-19 OpenMM started on AC power (`powermode=1`) and ended on Battery Power (`powermode=1`, `1916.05 s`) with `Threads=4`, `OPENMM_CPU_THREADS` unset (`openmm_cpu_threads_env=null`), and `deterministic_forces="false"`.
+
+```bash
+prep=results/dhfr-npt-closure/prepared
+out=results/dhfr-seed19-100ps-824e991
+MLX_ATOMISTIC_DEVICE=gpu uv run --offline --no-sync python scripts/run_bounded_process.py \
+  --max-bytes 40000000000 --timeout-seconds 3600 --trace-out "$out/seed-19-mlx-memory.json" -- \
+  .venv/bin/python -m scripts.run_dhfr_npt_physical --stage mlx --prepared "$prep" \
+  --out "$out" --seed 19 --steps 100000 --discard-steps 25000 \
+  --mode streaming --chunk-steps 2500 --frame-interval 2500
+MLX_ATOMISTIC_DEVICE=gpu uv run --offline --locked --extra prep --with openmm==8.5.1 \
+  python scripts/run_bounded_process.py \
+  --max-bytes 40000000000 --timeout-seconds 4800 --trace-out "$out/seed-19-openmm-memory.json" -- \
+  python -m scripts.run_dhfr_npt_physical --stage openmm --prepared "$prep" \
+  --out "$out" --seed 19 --steps 100000 --discard-steps 25000 \
+  --mode streaming --chunk-steps 2500 --frame-interval 2500
+MLX_ATOMISTIC_DEVICE=cpu uv run --offline --no-sync python -m scripts.run_dhfr_npt_physical \
+  --stage compare --prepared "$prep" --out "$out" --seed 19 --steps 100000 --discard-steps 25000 \
+  --mode streaming --chunk-steps 2500 --frame-interval 2500
+MLX_ATOMISTIC_DEVICE=cpu uv run --no-sync python scripts/analyze_dhfr_paired_windows.py \
+  --seed7-dir results/dhfr-pilot50-seed7-a6f1022/seed-7 \
+  --seed19-dir "$out/seed-19" \
+  --out-dir "$out/paired-audit"
+```
+
 ## Bounded GPCRmd 729 Fixed-Cell Result
 
 The fresh production-readiness row uses
