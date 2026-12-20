@@ -93,8 +93,20 @@ class _FakeOpenMM:
 
 
 class _FakePlatform:
+    def __init__(self, properties=None):
+        self._properties = (
+            {"Threads": "4", "DeterministicForces": "false"}
+            if properties is None
+            else dict(properties)
+        )
+
+    def getPropertyNames(self):
+        return list(self._properties)
+
     def getPropertyValue(self, _context, name):
-        return "4" if name == "Threads" else ""
+        if name not in self._properties:
+            raise ValueError(f"unknown property: {name}")
+        return self._properties[name]
 
 
 class _FakeBarostat:
@@ -474,8 +486,18 @@ def test_default_dense_mode_rejects_streaming_flags_and_keeps_v1_schema(stream_i
     compare_resume.stage = "compare"
     compare_resume.mode = "streaming"
     compare_resume.resume = True
-    with pytest.raises(ValueError, match="only valid for simulation stages"):
+    with pytest.raises(ValueError, match="only valid for simulation stage mlx"):
         physical._inputs(compare_resume)
+
+    openmm_resume = copy.copy(args)
+    openmm_resume.stage = "openmm"
+    openmm_resume.mode = "streaming"
+    openmm_resume.resume = True
+    with pytest.raises(
+        ValueError,
+        match=r"ContextImpl\.cpp:458-497.*MonteCarloAnisotropicBarostatImpl",
+    ):
+        physical._inputs(openmm_resume)
 
 
 def test_openmm_dense_vs_streaming_parity_including_non_dividing_steps(stream_inputs, monkeypatch):
@@ -580,7 +602,7 @@ def test_openmm_streaming_bounds_velocity_queries_and_checkpoints(stream_inputs,
         assert scalars["barostat_observed_cell_changes"][-1] == 80
 
 
-def test_openmm_streaming_resumes_without_duplicate_or_dropped_steps(stream_inputs, monkeypatch):
+def test_openmm_streaming_disallows_resume_and_records_runtime_details(stream_inputs, monkeypatch):
     contract, prepared, tmp_path = stream_inputs
     created = _install_fake_openmm(monkeypatch, contract)
 
@@ -599,45 +621,74 @@ def test_openmm_streaming_resumes_without_duplicate_or_dropped_steps(stream_inpu
     )
     _, _, plan = physical._inputs(args)
 
-    # Full uninterrupted streaming run.
-    full_dir = tmp_path / "full"
-    full_dir.mkdir()
-    physical._run_openmm_stream(prepared, plan, full_dir, contract, resume=False)
-    full_analysis, _, _ = physical._finalize_stream(full_dir, plan, prepared, contract, "openmm")
-
-    # Partial run: simulate crash after chunk [50, 100] commits, leaving uncommitted junk.
-    partial_dir = tmp_path / "partial"
-    partial_dir.mkdir()
-    partial_args = copy.copy(args)
-    partial_args.steps = 100
-    partial_args.discard_steps = 50
-    _, _, partial_plan = physical._inputs(partial_args)
-    physical._run_openmm_stream(prepared, partial_plan, partial_dir, contract, resume=False)
-
-    # Rebind manifest plan to the full 200-step plan (simulating a real crash mid-200-step run).
-    manifest_path = partial_dir / "stream_state.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["plan"] = plan
-    manifest["completed"] = False
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
-    # Drop stray uncommitted chunk/frame/checkpoint files from a crashed chunk [100, 150].
-    (partial_dir / "chunks" / "chunk-00000100-00000150.npz").write_bytes(b"stray")
-    (partial_dir / "checkpoints" / "openmm-ckpt-00000150.chk").write_bytes(b"stray")
-
-    physical._run_openmm_stream(prepared, plan, partial_dir, contract, resume=True)
-    resumed_analysis, _, _ = physical._finalize_stream(
-        partial_dir, plan, prepared, contract, "openmm"
-    )
-
-    assert len(created[-1].checkpoint_loads) == 1
-    assert created[-1].checkpoint_loads[0][0] == 100
-    assert resumed_analysis == full_analysis
-    with (
-        np.load(full_dir / "scalars.npz", allow_pickle=False) as full_s,
-        np.load(partial_dir / "scalars.npz", allow_pickle=False) as res_s,
+    # CLI and direct runner entry points both fail closed on OpenMM --resume without loading it.
+    with pytest.raises(
+        ValueError,
+        match=r"ContextImpl\.cpp:458-497.*MonteCarloAnisotropicBarostatImpl.*volumeScale",
     ):
-        for key in physical.SCALAR_ARRAY_KEYS:
-            np.testing.assert_array_equal(res_s[key], full_s[key])
+        physical.main(
+            [
+                "--stage",
+                "openmm",
+                "--prepared",
+                str(tmp_path),
+                "--out",
+                str(tmp_path / "out"),
+                "--steps",
+                "200",
+                "--discard-steps",
+                "100",
+                "--mode",
+                "streaming",
+                "--chunk-steps",
+                "50",
+                "--frame-interval",
+                "100",
+                "--resume",
+            ]
+        )
+    direct_dir = tmp_path / "direct_resume"
+    direct_dir.mkdir()
+    with pytest.raises(
+        ValueError,
+        match=r"ContextImpl\.cpp:458-497.*MonteCarloAnisotropicBarostatImpl.*volumeScale",
+    ):
+        physical._run_openmm_stream(prepared, plan, direct_dir, contract, resume=True)
+    assert created == []
+
+    # Uninterrupted streaming works in one Context and records env + DeterministicForces (unset).
+    monkeypatch.delenv("OPENMM_CPU_THREADS", raising=False)
+    stream_unset = tmp_path / "stream_unset"
+    stream_unset.mkdir()
+    details_unset = physical._run_openmm_stream(
+        prepared, plan, stream_unset, contract, resume=False
+    )
+    assert len(created) == 1
+    assert created[0].checkpoint_loads == []
+    assert details_unset["resumed"] is False
+    assert details_unset["properties"] == {"Threads": "4"}
+    assert details_unset["openmm_cpu_threads_env"] is None
+    assert details_unset["deterministic_forces"] == "false"
+
+    # When OPENMM_CPU_THREADS is set, it is recorded without changing Context Threads.
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "2")
+    stream_set = tmp_path / "stream_set"
+    stream_set.mkdir()
+    details_set = physical._run_openmm_stream(prepared, plan, stream_set, contract, resume=False)
+    assert details_set["properties"] == {"Threads": "4"}
+    assert details_set["openmm_cpu_threads_env"] == "2"
+    assert details_set["deterministic_forces"] == "false"
+
+    # Dense OpenMM run also records both fields without changing default properties.
+    dense_dir = tmp_path / "dense_env"
+    dense_dir.mkdir()
+    dense_details = physical._run_openmm(prepared, plan, dense_dir, contract)
+    assert dense_details["properties"] == {"Threads": "4"}
+    assert dense_details["openmm_cpu_threads_env"] == "2"
+    assert dense_details["deterministic_forces"] == "false"
+
+    # Platforms without DeterministicForces (e.g. Reference) report None cleanly.
+    assert physical._openmm_property_value(_FakePlatform({}), None, "DeterministicForces") is None
 
 
 def test_mlx_streaming_bounded_frames_resume_and_optional_diagonal(stream_inputs):

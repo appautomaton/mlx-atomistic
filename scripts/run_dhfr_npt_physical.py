@@ -80,6 +80,13 @@ SCALAR_ARRAY_KEYS = (
 )
 CELL_CHANGE_TOLERANCE_ANGSTROM = 1.0e-7
 DEFAULT_STREAM_CHUNK_STEPS = 500
+OPENMM_RESUME_DISABLED_REASON = (
+    "OpenMM --resume is disallowed: OpenMM ContextImpl.cpp:458-497 (f7fa0c2) does not "
+    "checkpoint ForceImpl private members, so MonteCarloAnisotropicBarostatImpl.h:61-62 "
+    "and .cpp:56-58,129-141 silently reset adaptive volumeScale, numAttempted, and "
+    "numAccepted on Context reconstruction. Run OpenMM streaming uninterrupted in one "
+    "Context (MLX --resume remains supported)."
+)
 
 
 def _sha(path):
@@ -126,7 +133,9 @@ def _resolve_streaming_options(args, interval):
     if mode != "streaming":
         raise ValueError(f"unsupported mode: {mode!r}")
     if resume and getattr(args, "stage", None) == "compare":
-        raise ValueError("--resume is only valid for simulation stages mlx and openmm")
+        raise ValueError("--resume is only valid for simulation stage mlx")
+    if resume and getattr(args, "stage", None) == "openmm":
+        raise ValueError(OPENMM_RESUME_DISABLED_REASON)
     if chunk_steps is None:
         if args.steps >= DEFAULT_STREAM_CHUNK_STEPS and DEFAULT_STREAM_CHUNK_STEPS % interval == 0:
             chunk_steps = DEFAULT_STREAM_CHUNK_STEPS
@@ -226,6 +235,15 @@ def _run_mlx(prepared, plan, directory):
     }
 
 
+def _openmm_property_value(platform, context, name):
+    if hasattr(platform, "getPropertyNames") and name not in platform.getPropertyNames():
+        return None
+    try:
+        return platform.getPropertyValue(context, name)
+    except (KeyError, ValueError):
+        return None
+
+
 def _run_openmm(prepared, plan, directory, contract):
     # Use the same PDB construction and PME setup as the staged validation runner.
     api = runner._preparation._common._load_openmm()
@@ -301,6 +319,8 @@ def _run_openmm(prepared, plan, directory, contract):
         "platform": context.getPlatform().getName(),
         "velocity_sampling": "LangevinMiddle half-step leapfrog velocities",
         "properties": props,
+        "openmm_cpu_threads_env": os.environ.get("OPENMM_CPU_THREADS"),
+        "deterministic_forces": _openmm_property_value(platform, context, "DeterministicForces"),
         "version": mm.version.version,
         "forcefield_sha256": actual,
         "pressure_method": "Mean of OpenMM anisotropic barostat computeCurrentPressure in bar",
@@ -1107,6 +1127,8 @@ def _run_mlx_stream(prepared, plan, directory, *, resume):
 
 
 def _run_openmm_stream(prepared, plan, directory, contract, *, resume):
+    if resume:
+        raise ValueError(OPENMM_RESUME_DISABLED_REASON)
     api = runner._preparation._common._load_openmm()
     mm, unit = api.openmm, api.unit
     if mm.version.version != contract["engines"]["openmm_version"]:
@@ -1145,40 +1167,20 @@ def _run_openmm_stream(prepared, plan, directory, contract, *, resume):
         if platform.getPropertyValue(context, name) != expected:
             raise RuntimeError(f"OpenMM did not honor {name}={expected}")
 
-    if resume:
-        manifest = _load_and_validate_stream_manifest(
-            directory, plan, "openmm", require_complete=False
-        )
-        start_step = int(manifest["last_committed_step"])
-        prev_ckpt_rel = manifest["latest_checkpoint"]["artifact"]["path"]
-        prev_ckpt_path = directory / prev_ckpt_rel
-        context.loadCheckpoint(prev_ckpt_path.read_bytes())
-        restored_step = int(context.getState().getStepCount())
-        if restored_step != start_step:
-            raise ValueError(
-                f"OpenMM checkpoint step mismatch: expected {start_step}, got {restored_step}"
-            )
-        prev_cell = np.asarray(manifest["last_cell_matrix_angstrom"], dtype=np.float64)
-        prev_observed_changes = int(manifest["barostat_observed_cell_changes"])
-        prev_attempts = int(manifest["barostat_attempts"])
-        elapsed_total = float(manifest.get("elapsed_seconds", 0.0))
-        chunks = list(manifest["chunks"])
-        all_frame_steps = list(manifest["frame_steps"])
-    else:
-        context.setPeriodicBoxVectors(*runner._openmm_box(mm, unit, np.diag(prepared.cell_matrix)))
-        context.setPositions(np.asarray(prepared.positions, dtype=np.float64) * unit.angstrom)
-        context.applyConstraints(integrator.getConstraintTolerance())
-        context.setVelocitiesToTemperature(temperature, seed)
-        context.applyVelocityConstraints(integrator.getConstraintTolerance())
-        manifest = None
-        start_step = 0
-        prev_ckpt_rel = None
-        prev_cell = None
-        prev_observed_changes = 0
-        prev_attempts = 0
-        elapsed_total = 0.0
-        chunks = []
-        all_frame_steps = []
+    context.setPeriodicBoxVectors(*runner._openmm_box(mm, unit, np.diag(prepared.cell_matrix)))
+    context.setPositions(np.asarray(prepared.positions, dtype=np.float64) * unit.angstrom)
+    context.applyConstraints(integrator.getConstraintTolerance())
+    context.setVelocitiesToTemperature(temperature, seed)
+    context.applyVelocityConstraints(integrator.getConstraintTolerance())
+    manifest = None
+    start_step = 0
+    prev_ckpt_rel = None
+    prev_cell = None
+    prev_observed_changes = 0
+    prev_attempts = 0
+    elapsed_total = 0.0
+    chunks = []
+    all_frame_steps = []
 
     for chunk_start, chunk_end in _stream_chunk_ranges(start_step, total_steps, chunk_steps):
         chunk_started = perf_counter()
@@ -1343,6 +1345,8 @@ def _run_openmm_stream(prepared, plan, directory, contract, *, resume):
         "platform": context.getPlatform().getName(),
         "velocity_sampling": "LangevinMiddle half-step leapfrog velocities",
         "properties": props,
+        "openmm_cpu_threads_env": os.environ.get("OPENMM_CPU_THREADS"),
+        "deterministic_forces": _openmm_property_value(platform, context, "DeterministicForces"),
         "version": mm.version.version,
         "forcefield_sha256": actual,
         "pressure_method": "Mean of OpenMM anisotropic barostat computeCurrentPressure in bar",
@@ -1350,7 +1354,7 @@ def _run_openmm_stream(prepared, plan, directory, contract, *, resume):
         "mode": "streaming",
         "chunk_steps": int(chunk_steps),
         "frame_interval": int(frame_interval),
-        "resumed": bool(resume),
+        "resumed": False,
         "sparse_frame_count": len(manifest["frame_steps"]),
         "scalar_step_count": int(total_steps) // int(interval) + 1,
     }
