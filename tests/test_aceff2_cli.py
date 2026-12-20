@@ -59,3 +59,27 @@ def test_aceff_cpu_benchmark_reports_charged_case(tmp_path):
     assert row["atom_count"] == 7 and row["device"] == "cpu"
     assert row["graph_build_ms"] > 0
     assert row["forward_and_forces_stats"]["p95_ms"] >= row["forward_and_forces_ms"]
+
+
+def test_fire_refinement_respects_force_target_and_remaining_steps():
+    import mlx.core as mx
+    import numpy as np
+
+    from scripts.demo_aceff_conformers import _finish_with_fire
+
+    class RoundedEnergy:
+        def energy_forces(self, coords):
+            # Near a minimum the energy may stop changing while the gradient remains resolved.
+            return mx.array(1.0, dtype=mx.float32), -coords
+
+    start = np.array([[0.02, -0.03, 0.01]], dtype=np.float64)
+    term = RoundedEnergy()
+    for budget in (1, 200):
+        final, energy, max_force, steps = _finish_with_fire(term, start, budget, 1e-4)
+        assert steps <= budget
+        assert energy == 1.0
+        assert max_force == np.max(np.abs(final))
+        if budget == 1:
+            assert steps == 1 and max_force > 1e-4
+        else:
+            assert steps > 1 and max_force <= 1e-4

@@ -3,7 +3,7 @@
 Uses the freshly imported 22-atom ``alanine-dipeptide-implicit`` fixture (verifying
 that ``CA`` imports as ``"C"``) with pure-NumPy Rodrigues ``(phi, psi)`` twists,
 optional ``ejm_31`` ligand twists, Kabsch RMSD, initial vs relaxed ranking, and
-separated MLX evaluation vs SciPy optimizer wall time. Requires no RDKit or PyTorch.
+separate MLX and optimizer timings. FIRE can finish an early L-BFGS stop.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 
 # Default to strict IEEE FP32 on Apple M5 NAX GPUs before MLX initializes.
-os.environ.setdefault("MLX_ENABLE_TF32", "0")
+if __name__ == "__main__":
+    os.environ.setdefault("MLX_ENABLE_TF32", "0")
 
 import mlx.core as mx  # noqa: E402
 import numpy as np  # noqa: E402
@@ -233,6 +234,44 @@ def _rank_map(rows: list[dict[str, Any]], key: str) -> dict[str, int]:
     return {r["label"]: idx + 1 for idx, r in enumerate(ordered)}
 
 
+def _finish_with_fire(
+    term: AceFFForceTerm, positions: np.ndarray, remaining: int, tolerance: float
+) -> tuple[np.ndarray, float, float, int]:
+    """Refine a stalled FP32 energy line search using FIRE and the original force target.
+
+    Use unit fictitious masses and reduced time units. FIRE (Bitzek et al.,
+    doi:10.1103/PhysRevLett.97.170201) follows forces without resolving small
+    differences between rounded energies. The step count has no physical
+    time interpretation.
+    """
+
+    x = positions.copy()
+    velocity = np.zeros_like(x)
+    dt, mixing, downhill = 0.02, 0.1, 0
+    for step in range(remaining + 1):
+        energy, forces = term.energy_forces(mx.array(x, dtype=mx.float32))
+        force = np.asarray(forces, dtype=np.float64)
+        max_force = float(np.max(np.abs(force)))
+        if not np.isfinite(max_force):
+            raise FloatingPointError("Non-finite force in FIRE refinement")
+        if max_force <= tolerance or step == remaining:
+            return x.astype(np.float32), float(energy.item()), max_force, step
+        if np.sum(force * velocity) > 0.0:
+            downhill += 1
+            speed = np.linalg.norm(velocity)
+            velocity = (1 - mixing) * velocity + mixing * speed * force / np.linalg.norm(force)
+            if downhill > 5:
+                dt = min(dt * 1.1, 0.1)
+                mixing *= 0.99
+        else:
+            velocity.fill(0)
+            dt *= 0.5
+            mixing, downhill = 0.1, 0
+        velocity += dt * force
+        x += dt * velocity
+    raise ValueError("FIRE requires a nonnegative step budget")
+
+
 def run_conformer_demo(
     *,
     system: str = "alanine",
@@ -292,9 +331,17 @@ def run_conformer_demo(
             max_steps=max_steps,
             force_tolerance=force_tolerance,
         )
-        total_wall_s = time.perf_counter() - t_total_0
         pos_final = np.asarray(result.positions, dtype=np.float64)
         e_final = float(result.energy.item())
+        max_force = float(result.max_force_history[-1].item())
+        reason = result.convergence_reason
+        fire_steps = 0
+        if reason == "optimizer_success" and result.steps < max_steps and not result.converged:
+            pos_final, e_final, max_force, fire_steps = _finish_with_fire(
+                term, pos_final, max_steps - result.steps, force_tolerance
+            )
+            reason = "force_tolerance" if max_force <= force_tolerance else "max_steps"
+        total_wall_s = time.perf_counter() - t_total_0
         rows.append(
             {
                 "label": label,
@@ -302,14 +349,17 @@ def run_conformer_demo(
                 "final_energy_ev": e_final,
                 "delta_energy_ev": e_final - e_init,
                 "kabsch_rmsd_angstrom": kabsch_rmsd(pos0, pos_final),
-                "steps": int(result.steps),
-                "converged": bool(result.converged),
-                "convergence_reason": result.convergence_reason,
-                "max_force_component_ev_angstrom": float(result.max_force_history[-1].item()),
+                "steps": int(result.steps) + fire_steps,
+                "lbfgs_steps": int(result.steps),
+                "lbfgs_stop_reason": result.convergence_reason,
+                "fire_steps": fire_steps,
+                "converged": max_force <= force_tolerance,
+                "convergence_reason": reason,
+                "max_force_component_ev_angstrom": max_force,
                 "final_positions_angstrom": pos_final.tolist(),
                 "eval_count": int(term.eval_count),
                 "mlx_eval_ms": term.mlx_eval_s * 1000.0,
-                "scipy_overhead_ms": max(0.0, (total_wall_s - term.mlx_eval_s) * 1000.0),
+                "optimizer_overhead_ms": max(0.0, (total_wall_s - term.mlx_eval_s) * 1000.0),
                 "total_wall_ms": total_wall_s * 1000.0,
             }
         )
