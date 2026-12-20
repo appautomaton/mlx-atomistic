@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._metal_precision import linear_fp32
 from mlx_atomistic.core import as_mx_array
 
 EV_TO_KJ_MOL_CODATA = 96.48533212331002
@@ -968,7 +969,7 @@ def _layer_norm(
 
 
 def _linear(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> mx.array:
-    y = mx.matmul(x, weight.T)
+    y = linear_fp32(x, weight)
     return y if bias is None else y + bias
 
 
@@ -1199,7 +1200,7 @@ def _forward_interaction_and_charges(
     coulomb_cutoff: float | None,
     energy_scale: float,
 ) -> tuple[mx.array, mx.array]:
-    """Pure-MLX batched forward pass with zero host syncs or ``.item()`` calls."""
+    """Run the batched MLX graph without host syncs after the first Metal precision probe."""
 
     edge_weight, inv_dist, edge_vec_norm, edge_mask, positive_mask = _pairwise_geometry(
         positions, atom_mask, config.cutoff_lower, config.cutoff_upper

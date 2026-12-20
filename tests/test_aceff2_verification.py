@@ -24,6 +24,7 @@ from mlx_atomistic.tensornet2 import (
     OPENMM_ML_ADAPTER_EV_TO_KJ_MOL,
     TensorNet2Config,
     TensorNet2Weights,
+    _linear,
     tensornet2_energy,
     tensornet2_energy_forces,
 )
@@ -181,9 +182,7 @@ def test_mlx_synthetic_reaction_field_vs_gas_and_charged_batch():
         )
         cfg_rf, w_rf = _build_mlx_bundle(cfg_rf_d, sd_rf)
         e_rf_ref = tensornet2_numpy_forward(cfg_rf_d, sd_rf, z, pos, q=np.array([q]))
-        e_rf_mlx, _, _ = _mlx_eval_single(
-            w_rf, cfg_rf, z, pos, total_charge=q, coulomb_cutoff=12.0
-        )
+        e_rf_mlx, _, _ = _mlx_eval_single(w_rf, cfg_rf, z, pos, total_charge=q, coulomb_cutoff=12.0)
         np.testing.assert_allclose(e_rf_mlx, float(e_rf_ref[0]), rtol=1e-4, atol=1e-4)
         assert abs(e_gas_mlx - e_rf_mlx) > 1e-4, f"{name} gas and RF should differ"
 
@@ -305,9 +304,7 @@ def test_aceff2_real_weights_toluene_frozen_and_cross_molecule_checks():
     def _weight_loss(w_val: mx.array) -> mx.array:
         last = replace(weights.output_network[-1], weight=w_val)
         w_tmp = replace(weights, output_network=(*weights.output_network[:-1], last))
-        out = tensornet2_energy(
-            w_tmp, cfg, z_mx, p_mx, coulomb_cutoff=12.0, remove_ref_energy=True
-        )
+        out = tensornet2_energy(w_tmp, cfg, z_mx, p_mx, coulomb_cutoff=12.0, remove_ref_energy=True)
         return out.energy_interaction
 
     g_w = mx.grad(_weight_loss)(mx.array(base_w, dtype=mx.float32))
@@ -368,18 +365,36 @@ def test_aceff2_real_weights_toluene_frozen_and_cross_molecule_checks():
 
 
 @pytest.mark.gpu
+def test_metal_linear_preserves_fp32_inputs_and_gradients():
+    """Detect TF32 rounding on the forward, position and weight gradient paths."""
+
+    with mx.stream(mx.gpu):
+        x = mx.full((2, 32, 128), 1.0 + 2.0**-12)
+        w = mx.full((128, 128), 1.0 + 2.0**-12)
+        ones = mx.ones_like(w)
+        y = _linear(x, ones)
+        dx, dw = mx.grad(lambda a, b: mx.sum(_linear(a, b)), argnums=(0, 1))(x, w)
+        np.testing.assert_array_equal(np.asarray(y), 128.03125)
+        np.testing.assert_array_equal(np.asarray(dx), 128.03125)
+        np.testing.assert_array_equal(np.asarray(dw), 64.015625)
+
+
+@pytest.mark.gpu
 @pytest.mark.data
-def test_aceff2_real_weights_metal_matches_cpu_strict_fp32():
-    """Verify MLX Metal matches MLX CPU on real AceFF-2.0 weights (requires MLX_ENABLE_TF32=0)."""
+def test_aceff2_real_weights_metal_matches_cpu_strict_fp32(monkeypatch):
+    """Compare real Metal with CPU under both default and strict MLX startup flags."""
 
     model_dir = _aceff2_model_dir()
     if not model_dir.exists():
         pytest.skip(f"Converted AceFF-2.0 weights not found at {model_dir}")
-    if os.environ.get("MLX_ENABLE_TF32") != "0":
-        pytest.skip(
-            "Set MLX_ENABLE_TF32=0 at startup for strict IEEE FP32 parity on Apple M5 NAX GPUs"
-        )
 
+    # conftest pins NumPy conversions to CPU. Unpin inside this test only.
+    monkeypatch.delenv("MLX_ATOMISTIC_DEVICE", raising=False)
+    with mx.stream(mx.cpu):
+        _compare_metal_with_cpu(model_dir)
+
+
+def _compare_metal_with_cpu(model_dir):
     pkg = load_mlip_safetensors_package(model_dir)
     cfg = TensorNet2Config.from_mapping(pkg.config)
     weights = TensorNet2Weights.from_state_dict(pkg.weights, cfg)
@@ -409,6 +424,7 @@ def test_aceff2_real_weights_metal_matches_cpu_strict_fp32():
         remove_ref_energy=True,
         energy_scale=EV_TO_KJ_MOL_CODATA,
     )
+    assert mx.default_device() == mx.gpu
     np.testing.assert_allclose(e_gpu, e_cpu, rtol=1e-5, atol=1e-3)
     np.testing.assert_allclose(f_gpu, f_cpu, rtol=1e-4, atol=1e-2)
     np.testing.assert_allclose(q_gpu, q_cpu, rtol=1e-4, atol=1e-4)
@@ -452,6 +468,7 @@ def test_aceff2_real_weights_metal_matches_cpu_strict_fp32():
         ec, fc, qc = _mlx_eval_single(weights, cfg, z_c, p_c, total_charge=q_c, coulomb_cutoff=None)
         mx.set_default_device(mx.gpu)
         eg, fg, qg = _mlx_eval_single(weights, cfg, z_c, p_c, total_charge=q_c, coulomb_cutoff=None)
+        assert mx.default_device() == mx.gpu
         np.testing.assert_allclose(eg, ec, rtol=1e-4, atol=1e-3)
         np.testing.assert_allclose(fg, fc, rtol=1e-3, atol=1e-2)
         np.testing.assert_allclose(qg, qc, rtol=1e-4, atol=1e-4)
@@ -473,7 +490,60 @@ def test_aceff2_real_weights_metal_matches_cpu_strict_fp32():
     fc32_np = np.asarray(fc32).copy()
     mx.set_default_device(mx.gpu)
     og, fg32 = tensornet2_energy_forces(weights, cfg, z_b32, p_b32, coulomb_cutoff=None)
+    assert mx.default_device() == mx.gpu
     mx.eval(og.energy_interaction, fg32)
     np.testing.assert_allclose(og.total_energy_f64(), ec32, rtol=1e-4, atol=1e-3)
     np.testing.assert_allclose(np.asarray(fg32), fc32_np, rtol=1e-3, atol=1e-2)
 
+
+@pytest.mark.data
+@pytest.mark.slow
+@pytest.mark.parametrize("name", ["toluene", "alanine", "ejm_31", "acetate", "methylammonium"])
+@pytest.mark.parametrize("cutoff", [None, 12.0], ids=["gas", "reaction-field"])
+def test_real_weight_all_atom_derivatives(name, cutoff, request, monkeypatch):
+    """Check every force component and charge channel against the independent FP64 graph."""
+
+    model_dir = _aceff2_model_dir()
+    if not model_dir.exists():
+        pytest.skip(f"Converted AceFF-2.0 weights not found at {model_dir}")
+    pkg = load_mlip_safetensors_package(model_dir)
+    cfg = TensorNet2Config.from_mapping(pkg.config)
+    weights = TensorNet2Weights.from_state_dict(pkg.weights, cfg)
+    sd = {k: np.asarray(v, dtype=np.float64) for k, v in pkg.weights.items()}
+    if name == "alanine":
+        ala = import_amber_prmtop(prmtop_path=ALANINE_PRMTOP, coords_path=ALANINE_INPCRD)
+        z = np.array([SYMBOL_TO_Z[s] for s in ala.symbols], dtype=np.int32)
+        pos = np.asarray(ala.positions, dtype=np.float64)
+        charge = 0.0
+    else:
+        mol = (
+            _load_json("charged_molecules.json")["molecules"][name]
+            if name in ("acetate", "methylammonium")
+            else _load_json(f"{name}.json")
+        )
+        z = np.asarray(mol["atomic_numbers"], dtype=np.int32)
+        pos = np.asarray(mol["positions_angstrom"], dtype=np.float64)
+        charge = float(mol["charge"])
+
+    kwargs = dict(q=np.array([charge]), coulomb_cutoff=cutoff, remove_ref_energy=True)
+    energies, forces = tensornet2_numpy_forces_fd(pkg.config, sd, z, pos, eps=1e-6, **kwargs)
+    _, details = tensornet2_numpy_forward(pkg.config, sd, z, pos, return_details=True, **kwargs)
+    # Reuse each expensive central difference for both backends.
+    monkeypatch.delenv("MLX_ATOMISTIC_DEVICE", raising=False)
+    for device in (mx.cpu, mx.gpu) if request.config.getoption("--run-gpu") else (mx.cpu,):
+        with mx.stream(device):
+            e, f, q = _mlx_eval_single(
+                weights,
+                cfg,
+                z,
+                pos,
+                total_charge=charge,
+                coulomb_cutoff=cutoff,
+                remove_ref_energy=True,
+            )
+            assert mx.default_device() == device
+        np.testing.assert_allclose(e, energies[0], rtol=0, atol=5e-5)
+        np.testing.assert_allclose(f, forces, rtol=0, atol=5e-4)
+        np.testing.assert_allclose(q, details["charges"], rtol=0, atol=1e-5)
+        np.testing.assert_allclose(q.sum(axis=0), charge, rtol=0, atol=1e-4)
+        assert np.linalg.norm(f.sum(axis=0)) <= 5e-4
