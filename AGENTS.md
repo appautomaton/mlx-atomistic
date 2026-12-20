@@ -145,18 +145,56 @@ Run `uv run ruff check src tests scripts`, `scripts/sync_site_docs.py`, and
 ## Worktrees and parallel work
 
 When running parallel code edits across separate agents or sessions, give each
-worker its own Git worktree and `.venv` so edits never collide, then merge back
-through normal Git history. Do not switch branches inside a worktree that
-another session is actively using. Even when code changes live in separate
-worktrees, always run formal Metal and reference benchmarks one at a time so
-concurrent jobs never contend for the same GPU.
+worker its own linked Git worktree and `.venv` under the primary checkout's
+gitignored `.agent/worktrees/<name>` directory, then merge back through normal
+Git history. Use [`scripts/worktree.py`](scripts/worktree.py) instead of manual
+sibling checkouts (`../mlx-atomistic-*`) or `uv sync --group dev` by default:
 
-From the repository root:
+    uv run --no-project scripts/worktree.py create feat-x
+    uv run --no-project scripts/worktree.py list
+    uv run --no-project scripts/worktree.py remove feat-x
 
-    git worktree add ../mlx-atomistic-feat-x -b feat/x
-    ln -s ../mlx-atomistic/vendors ../mlx-atomistic-feat-x/vendors
-    cd ../mlx-atomistic-feat-x && uv venv --python 3.13 && uv sync --group dev
+Key behavior and rules:
 
-Keep the `vendors/` reference-only boundary intact in every worktree, and clean
-up finished worktrees with `git worktree remove ../mlx-atomistic-feat-x` rather
-than `rm -rf`.
+- **Primary resolution and base semantics:** `scripts/worktree.py` resolves the
+  primary checkout via Git even when invoked from a linked worktree, so trees
+  always live at `PRIMARY/.agent/worktrees/<name>` with no nested recursion.
+  `create NAME` branches `feat/<name>` (or `--branch`) from the invoking
+  checkout's committed `HEAD` (typically primary `main`, never uncommitted
+  edits), or from an explicit `--base <ref>`.
+- **Lightweight default environment:** `create` strips inherited
+  `UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` variables and runs
+  `uv sync --locked` inside the worktree. That installs only the core package
+  and default `test` group (`pytest`, `ruff`) by reusing the default global
+  `uv` cache and platform copy-on-write, avoiding duplicate LAMMPS builds,
+  `node_modules`, model downloads, or cache copies. Add `--group reference` or
+  `--group dev` only when a task explicitly requires OpenMM or LAMMPS.
+- **Shared read-only inputs and isolated outputs:** `create` symlinks shared
+  reference-only `vendors/` and `results/models` when available, while routing
+  each worktree's `results` symlink to its own durable same-volume directory
+  under `PRIMARY/results/worktrees/<run-id>`. Keep the `vendors/` reference-only
+  boundary intact in every worktree.
+- **Safe cleanup:** `remove NAME` only removes registered, clean managed trees
+  without `--force`. It blocks on dirty or untracked changes and on unexpected
+  ignored user files (such as `outputs/`, `scratch/`, `*.npz`, or a replaced
+  `results/` directory), preserves non-empty durable outputs under
+  `PRIMARY/results/worktrees/<run-id>`, prunes empty run wrappers, and keeps the
+  Git branch unless `--delete-branch` is passed for an already-merged branch.
+- **Optional low-write cache flags for short jobs:** Keep the global `uv` wheel
+  cache enabled so worktrees reuse cached wheels cleanly. For short one-off
+  script or test runs where local bytecode or pytest caches are unnecessary,
+  pass `PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider` rather than
+  disabling global `uv` caching.
+- **Resource ownership:** Keep the primary checkout on `main` and never switch
+  branches inside a worktree another session is using. Each worker owns its
+  `.agent/worktrees/<name>` tree, its `.venv`, and its
+  `results/worktrees/<run-id>` output directory, while treating shared
+  `vendors/` and `results/models` as read-only inputs. Run formal Metal and
+  reference benchmarks one at a time across all worktrees so concurrent jobs
+  never contend for the same GPU.
+- **Editor and indexer exclusions:** `.agent/` is already in `.gitignore`, so
+  Git, `rg`, and `ruff` skip `.agent/worktrees/` automatically. Exclude
+  `.agent/worktrees/**` from IDE file watchers and search indexers (such as VS
+  Code `files.watcherExclude`, `search.exclude`, and `python.analysis.exclude`,
+  plus macOS Spotlight privacy exclusions if desired) to avoid re-indexing
+  disposable checkouts and virtual environments.

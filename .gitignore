@@ -52,6 +52,7 @@ wheelhouse/
 # Keep only small fixtures that a future spec approves.
 artifacts/
 outputs/
+/results
 results/
 scratch/
 tmp/

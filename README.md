@@ -117,6 +117,22 @@ uv run jupyter lab
 Plain `uv sync` installs the lightweight `test` dependency group. OpenMM and LAMMPS install
 only when you explicitly request the `reference` or `dev` group.
 
+For isolated feature branches or parallel agent sessions, create a lightweight linked worktree
+under `.agent/worktrees/<name>` instead of cloning sibling checkouts or syncing `dev`:
+
+```bash
+uv run --no-project scripts/worktree.py create my-feature
+uv run --no-project scripts/worktree.py list
+uv run --no-project scripts/worktree.py remove my-feature
+```
+
+`scripts/worktree.py` branches from the current committed `HEAD`, syncs a per-worktree `.venv`
+with `uv sync --locked` (reusing the global `uv` cache and platform copy-on-write), symlinks
+shared `vendors/` and `results/models`, and isolates per-worktree outputs in durable
+`results/worktrees/<run-id>` directories that survive clean removal. See
+[`AGENTS.md`](AGENTS.md#worktrees-and-parallel-work) for base-commit rules, cache options,
+resource ownership, and editor exclusions.
+
 ## Benchmarks
 
 ```bash
