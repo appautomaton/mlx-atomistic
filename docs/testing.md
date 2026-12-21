@@ -69,8 +69,16 @@ syncing `dev` or `reference`, which compile LAMMPS locally:
 uv run --locked --no-default-groups --extra prep --group test --with openmm==8.5.1 \
   python -m pytest --run-reference -m reference tests/test_openmm_mlx_parity.py
 
-# Local data tests (for example AceFF or prepared-system fixtures, no dev group needed)
+# Local data tests (for example AceFF, BioEmu-2, or prepared-system fixtures, no dev group needed)
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-data -m data
+
+# Targeted ML and BioEmu-2 data and Metal GPU verification lanes
+MLX_ENABLE_TF32=0 uv run --locked --no-default-groups --group test \
+  python -m pytest --run-data --run-gpu tests/test_aceff2_verification.py
+uv run --locked --no-default-groups --extra prep --group test \
+  python -m pytest --run-data --run-gpu tests/test_mlip.py tests/test_mlip_dhfr.py
+MLX_ENABLE_TF32=0 uv run --locked --no-default-groups --group test \
+  python -m pytest --run-data --run-gpu tests/test_bioemu2_smoke.py
 
 # Full local reference suite including LAMMPS benchmarks (builds LAMMPS locally)
 uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
@@ -82,8 +90,9 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest -
 
 Linux CPU numerics are the routine correctness baseline. Metal is a local
 development and optimization instrument on Apple Silicon: run `--run-gpu` after
-touching Metal code paths (`metal_kernels.py`, `interaction_engine.py`, or
-`dft/_compact.py`), and verify that Metal fast paths match CPU results within
+touching Metal code paths (`metal_kernels.py`, `interaction_engine.py`,
+`dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, or
+`_bioemu2_model.py`), and verify that Metal fast paths match CPU results within
 declared floating-point tolerances.
 
 ## Dependency groups

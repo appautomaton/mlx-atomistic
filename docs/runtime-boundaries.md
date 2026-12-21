@@ -21,7 +21,27 @@ future spec explicitly changes that boundary.
 mini-platform boundary without importing reference engines. The report names the
 product runtime, active MLX runtime information, reference-engine policy, and
 local concept groups for runtime/backend, system/artifact, protocol, readiness,
-validation, and DFT/QM scope.
+validation, DFT/QM scope, and ML runtime scope.
+
+## ML Runtime and Weight-Loading Boundary
+
+ML interatomic potentials and conformational sampling run directly in MLX with
+no PyTorch or JAX in `project.dependencies`, the core runtime, or the test
+suite.
+
+- `mlx_atomistic.mlip_weights` loads checksummed `model.safetensors` and
+  `config.json` packages at runtime without importing `torch`, `pickle`, or
+  `zipfile`. Its offline converter reads pinned `Acellera/AceFF-2.0`
+  checkpoints through size checks, SHA-256 verification, hardened ZIP checks,
+  and an opcode-restricted unpickler.
+- `mlx_atomistic._bioemu2_weights` reads pinned `microsoft/bioemu2`
+  `config.yaml` and `checkpoint.ckpt` archives directly into MLX arrays using
+  the same Torch-free, restricted-unpickling model and writes no converted
+  weight files to disk.
+- No model weights are bundled in the package. Local checkpoints and generated
+  safetensors stay under gitignored `results/models/`.
+- Upstream MIT and BSD attributions for the BioEmu-2 MLX adaptation live in
+  [`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](../src/mlx_atomistic/BIOEMU2_NOTICES.txt).
 
 ## Reference Engines
 
@@ -36,7 +56,7 @@ validation, and DFT/QM scope.
   shape, preprocessing boundaries, and trajectory-analysis conventions.
 - CP2K and Quantum ESPRESSO are references for DFT/QM suite boundaries and force
   environment discipline, not product runtime engines for this package.
-- OpenMM and LAMMPS remain outside `project.dependencies`; reference engines
+- OpenMM and LAMMPS remain outside `project.dependencies`. Reference engines
   belong to dev/reference workflows unless a future spec explicitly changes
   that boundary.
 

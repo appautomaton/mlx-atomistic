@@ -43,7 +43,7 @@ validation and a median wall of 55.384 seconds, compared with 56.855 seconds
 for the two CholeskyQR2 controls. These were same-session diagnostic runs; they
 are not a formal low-power publication pair.
 
-The current route retains each final Davidson inverse FFT long enough to form
+The earlier retained Davidson-to-density reuse route still applies on exact cycles and retains each final Davidson inverse FFT long enough to form
 its occupied-orbital density. The density stage previously repeated the same
 inverse transform immediately after direct residual validation. A same-session
 complete A/B pair preserved the 14-cycle trajectory, final energy, density

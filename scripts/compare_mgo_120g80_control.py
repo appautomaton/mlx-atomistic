@@ -19,10 +19,10 @@ from mlx_atomistic.benchmarks.dft_gth_transferability import (
 from mlx_atomistic.benchmarks.dft_mgo_eos import load_mgo_eos_references
 
 DEFAULT_ARCHIVE_DIR = Path(
-    "/Users/ac/dev/ai/science/mlx-atomistic/results/archive-a6f1022/mgo-iso-cutoff-probe-a6f1022"
+    "results/archive-a6f1022/mgo-iso-cutoff-probe-a6f1022"
 )
 DEFAULT_CONTROL_DIR = Path(
-    "/Users/ac/dev/ai/science/mlx-atomistic/results/mgo-120g80-control-824e991"
+    "results/mgo-120g80-control-824e991"
 )
 DEFAULT_DEVICE = "cpu-numpy-scipy-complex128"
 DEFAULT_INITIAL_GUESS = "cold-uniform-density-kinetic-orbitals"

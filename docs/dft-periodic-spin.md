@@ -11,8 +11,9 @@ densities, potentials, occupations, and diagnostics. Preserve the current
 unpolarized trajectory byte-for-byte at the public contract boundary wherever
 floating execution order is unchanged.
 
-Non-collinear magnetism, spin-orbit coupling, constrained local moments,
-DFT+U, and magnetic forces or stress are separate phases.
+Collinear spin forces are implemented in `periodic_forces.py`, while
+non-collinear magnetism, spin-orbit coupling, constrained local moments,
+DFT+U, and magnetic stress remain separate phases.
 
 ## Public Contract
 

@@ -63,7 +63,7 @@ protocol evidence, not a substitute for the source result files above.
 ## Local Protocol
 
 The source primitive cell is represented locally as the equivalent four-atom
-conventional cubic cell because the current DFT grid is orthorhombic. The
+conventional cubic cell because the DFT grid was orthorhombic in Phase 1, before Phase 3 generalized `RealSpaceGrid` to full-rank cells. The
 seven volumes are the source lattice scaled by volume factors
 `0.94, 0.96, 0.98, 1.00, 1.02, 1.04, 1.06` around
 `4.040422065345 A`.

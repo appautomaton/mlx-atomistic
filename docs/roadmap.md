@@ -8,8 +8,7 @@ small periodic DFT reference calculation on the same machine.
 
 This is the engineering plan. The [runtime boundaries](./runtime-boundaries.md)
 and [validation ledger](./validation-and-performance.md) describe what users
-can rely on today. The [GTH transferability failure](./dft-gth-transferability.md)
-remains part of that record.
+can rely on today.
 
 ## 1. Couple a learned energy to a real solvated system
 
@@ -34,12 +33,10 @@ runners.
 Choose additional ports by measured force accuracy, supported chemistry,
 weight licensing and complete-step latency.
 
-- **Prerequisite (resolved in source):** Topology element-symbol inference in
-  the AMBER, CHARMM and GROMACS importers now prioritizes explicit atomic
-  numbers and falls back to mass-aware disambiguation (fixing collisions such
-  as protein `CA` labeled `Ca`, lipid `CL` labeled `Cl`, and ion names `CHL`
-  and `SOD`). Re-prepare any cached `results/` artifacts created before this
-  fix before running MLIP weights against them.
+- **Topology element inference (resolved):** AMBER, CHARMM, and GROMACS
+  importers prioritize explicit atomic numbers with mass-aware fallback.
+  Re-prepare cached `results/` artifacts created before that fix before
+  running MLIP weights against them.
 - **First native model.** [AceFF-2.0](#run-aceff-20-locally) scores and relaxes
   isolated molecules in MLX. The two-layer TensorNet2 model uses a 5 Å local
   cutoff, width 128, 16 charge channels per prediction and weighted Coulomb
@@ -59,6 +56,15 @@ weight licensing and complete-step latency.
   derivative redistribution), `UMA-1.2.1` (`FAIR Chemistry License v1`, higher
   runtime complexity), `MACE-POLAR-1` (`ASL`) and `FeNNix-Bio1` (`ASL`) on
   license or runtime complexity grounds.
+- **Conformational sampling demo (landed):**
+  [`scripts/demo_bioemu2_chignolin.py`](../scripts/demo_bioemu2_chignolin.py)
+  runs BioEmu-2 directly in strict FP32 MLX (`MLX_ENABLE_TF32=0`) via
+  `_bioemu2_features.py`, `_bioemu2_model.py`, and `_bioemu2_weights.py`,
+  with bundled upstream notices in
+  [`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](../src/mlx_atomistic/BIOEMU2_NOTICES.txt).
+  Scope covers fixed Chignolin (`GYDPETGTWG`), a single sample, and a
+  single-row query-only MSA from a local pinned `microsoft/bioemu2`
+  checkpoint under `results/models/bioemu2-preview`.
 
 Always benchmark small-molecule MLX runs against CPU rather than assuming
 native Metal alone is a differentiator. Recent upstream releases (December 2026)
@@ -263,8 +269,8 @@ This checks the graph and differentiation with a known energy. It gives
 no accuracy or performance result for learned weights.
 
 ```bash
-uv run --locked --extra prep python -m pytest tests/test_mlip.py tests/test_mlip_dhfr.py \
-  --run-data --run-gpu
+uv run --locked --no-default-groups --extra prep --group test python -m pytest \
+  tests/test_mlip.py tests/test_mlip_dhfr.py --run-data --run-gpu
 ```
 
 ### How to measure the benefit

@@ -1,13 +1,14 @@
 <p align="center">
   <a href="https://appautomaton.com/mlx-atomistic/">
-    <img src="https://appautomaton.com/mlx-atomistic/og.png" alt="mlx-atomistic: Apple Silicon-native molecular dynamics and DFT runtime on MLX and Metal" width="760">
+    <img src="https://appautomaton.com/mlx-atomistic/og.png" alt="mlx-atomistic: Apple Silicon-native molecular dynamics, DFT, ML interatomic potentials, and conformational sampling on MLX and Metal" width="760">
   </a>
 </p>
 
 <h1 align="center">mlx-atomistic</h1>
 
 <p align="center">
-  Apple&nbsp;Silicon-native alpha <b>molecular dynamics</b> and <b>density-functional-theory</b> runtime,
+  Apple Silicon-native alpha <b>molecular dynamics</b>, <b>DFT</b>,
+  <b>ML interatomic potentials</b>, and <b>conformational sampling</b> runtime,
   built directly on <a href="https://github.com/ml-explore/mlx">MLX</a> and Metal.<br>
   It runs on the GPU in your Mac, with no CUDA, server, or cloud.
 </p>
@@ -26,6 +27,7 @@
   <a href="https://appautomaton.com/mlx-atomistic/overview/">Overview</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/mm/molecular-mechanics/">Molecular mechanics</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/dft/dft-production-core/">DFT</a> ·
+  <a href="https://appautomaton.com/mlx-atomistic/project/roadmap/">ML and roadmap</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/api/">API reference</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/benchmarks/">Benchmarks</a>
 </p>
@@ -34,14 +36,15 @@
 
 ## What is mlx-atomistic?
 
-**mlx-atomistic is an experimental Apple Silicon-native runtime for molecular dynamics (MD)
-and density functional theory (DFT)**, built directly on Apple's [MLX](https://github.com/ml-explore/mlx)
+**mlx-atomistic is an experimental Apple Silicon-native runtime for molecular dynamics (MD),
+density functional theory (DFT), Torch-free ML interatomic potentials, and conformational
+sampling**, built directly on Apple's [MLX](https://github.com/ml-explore/mlx)
 array framework and Metal kernels. The [engineering roadmap](docs/roadmap.md)
-focuses on local ML/MM, differentiable simulations and small-cell DFT reference
-calculations. The features below describe the current runtime.
+tracks local ML/MM, differentiable simulations, conformational sampling, and
+small-cell DFT reference calculations. The features below describe the current runtime.
 
 `mlx_atomistic` owns trajectory generation and electronic-structure calculations in this
-repository. OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, and the source trees under `vendors/`
+repository. OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, GROMACS, and the source trees under `vendors/`
 stay strictly on reference and validation lanes. None of them sits on the MLX runtime path.
 
 ## Features
@@ -49,12 +52,18 @@ stay strictly on reference and validation lanes. None of them sits on the MLX ru
 - **Apple Silicon native:** MLX arrays and custom Metal kernels execute on your local Mac GPU.
 - **Small-molecule conformers** use [AceFF-2.0 on MLX](docs/roadmap.md#run-aceff-20-locally)
   to score and relax isolated molecules with a pretrained TensorNet2 model.
-  The converter verifies a separate 12 MB checkpoint. Evaluation loads the
-  resulting 4 MB safetensors file and differentiates the energy in MLX.
+  Offline conversion in `mlip_weights` verifies the separate 12 MB checkpoint
+  without PyTorch. Evaluation loads the resulting 4 MB safetensors file and
+  differentiates the energy in MLX.
 - **Differentiable active regions** use [`MLIPForceTerm`](docs/roadmap.md#try-a-differentiable-active-region)
   to add a caller-supplied MLX energy to fixed-cell MD. The periodic graph carries
   integer image shifts, directed edges and a physical cutoff mask. The term
   differentiates the energy with respect to coordinates. No weights are bundled.
+- **Conformational sampling demo:** [`scripts/demo_bioemu2_chignolin.py`](scripts/demo_bioemu2_chignolin.py)
+  runs a Torch-free BioEmu-2 Chignolin (`GYDPETGTWG`) single-sample demo and
+  Gate A smoke checks in strict FP32 MLX. A restricted loader in
+  `_bioemu2_weights` reads the pinned local `microsoft/bioemu2` checkpoint with
+  no PyTorch dependency and no weights bundled in this package.
 - **Periodic plane-wave DFT:** `PeriodicDFTSystem` and `run_periodic_scf` run PBE-PW92
   Kohn-Sham SCF with GTH and scalar norm-conserving UPF pseudopotentials, Monkhorst-Pack
   meshes, block-Davidson/Rayleigh-Ritz eigensolves, collinear spin, Fermi-Dirac smearing,
@@ -175,6 +184,7 @@ lives at **[appautomaton.com/mlx-atomistic](https://appautomaton.com/mlx-atomist
 - [Density functional theory](https://appautomaton.com/mlx-atomistic/dft/dft-production-core/): periodic plane-wave SCF, GTH/UPF pseudopotentials, spin, smearing, stress, bands, and phonons.
 - [API reference](https://appautomaton.com/mlx-atomistic/api/): generated directly from package docstrings.
 - [Benchmarks](https://appautomaton.com/mlx-atomistic/benchmarks/): validation gauntlet, MD and DFT decision ledgers, and material validation.
+- [Roadmap](https://appautomaton.com/mlx-atomistic/project/roadmap/): local ML/MM, AceFF-2.0, `MLIPForceTerm`, BioEmu-2 Chignolin, and MLIP porting rules.
 
 Canonical narrative and benchmark docs live in [`docs/`](docs/). Site narrative pages are
 generated by [`scripts/sync_site_docs.py`](scripts/sync_site_docs.py), and API pages are
@@ -210,4 +220,5 @@ engineering.
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). Bundled upstream notices for the BioEmu-2 adaptation live in
+[`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](src/mlx_atomistic/BIOEMU2_NOTICES.txt).
