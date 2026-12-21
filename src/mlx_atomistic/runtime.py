@@ -214,6 +214,24 @@ def get_platform_boundary_report(
             responsibility="Classify local DFT/QM proofs without production-suite parity claims.",
             vendor_references=("CP2K Quickstep", "Quantum ESPRESSO PW/PH/EPW suites"),
         ),
+        PlatformBoundarySection(
+            name="ml_runtime_scope",
+            status="proof-level",
+            local_concepts=(
+                "MLIPForceTerm",
+                "AceFFForceTerm",
+                "TensorNet2",
+                "mlip_weights",
+                "BioEmu-2 Chignolin demo",
+                "BIOEMU2_NOTICES.txt",
+            ),
+            responsibility=(
+                "Run Torch-free and JAX-free ML potentials and BioEmu-2 Chignolin "
+                "sampling directly in MLX with restricted checkpoint loaders and "
+                "no bundled weights."
+            ),
+            vendor_references=("Acellera/AceFF-2.0", "microsoft/bioemu2"),
+        ),
     )
     return PlatformBoundaryReport(
         product_runtime="mlx_atomistic",

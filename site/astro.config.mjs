@@ -12,7 +12,7 @@ export default defineConfig({
     starlight({
       title: "mlx-atomistic",
       description:
-        "Apple Silicon-native atomistic simulation: MLX + Metal DFT and MD runtime.",
+        "Apple Silicon-native atomistic simulation runtime on MLX and Metal for MD, periodic DFT, and Torch-free ML potentials and conformational sampling.",
       // Social-card image + structured-data (@graph) on every docs page; the
       // entity graph lives in src/seo.mjs so it stays identical to the landing.
       head: socialHead,
@@ -34,7 +34,7 @@ export default defineConfig({
       plugins: [
         starlightLlmsTxt({
           description:
-            "Apple Silicon-native atomistic simulation: an MLX + Metal DFT and MD runtime that runs the GPU on your Mac.",
+            "Apple Silicon-native atomistic simulation runtime on MLX and Metal for MD, periodic DFT, and Torch-free ML interatomic potentials and conformational sampling on your Mac GPU.",
           promote: ["overview", "foundations/**"],
         }),
       ],

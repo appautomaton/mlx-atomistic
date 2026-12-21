@@ -12,6 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FORBIDDEN_ENGINE_ROOTS = {"cp2k", "lammps", "openmm", "qe", "quantum_espresso"}
+FORBIDDEN_ML_FRAMEWORK_ROOTS = {"jax", "torch"}
 NETWORK_IMPORT_PREFIXES = (
     "aiohttp",
     "http.client",
@@ -99,6 +100,25 @@ def test_core_runtime_does_not_import_reference_engines():
     }
 
     assert offenders == {}
+
+
+def test_core_runtime_does_not_import_torch_or_jax():
+    offenders = {
+        path.relative_to(ROOT): sorted(_import_roots(path) & FORBIDDEN_ML_FRAMEWORK_ROOTS)
+        for path in _python_files(ROOT / "src/mlx_atomistic")
+        if _import_roots(path) & FORBIDDEN_ML_FRAMEWORK_ROOTS
+    }
+
+    assert offenders == {}
+
+
+def test_bioemu2_notices_file_is_bundled():
+    notices = ROOT / "src/mlx_atomistic/BIOEMU2_NOTICES.txt"
+    assert notices.is_file()
+    text = notices.read_text()
+    assert "microsoft/bioemu2" in text
+    assert "Boltz" in text
+    assert "PyTorch3D" in text
 
 
 def test_dft_runtime_evidence_and_oracle_never_import_external_or_product_kernels():

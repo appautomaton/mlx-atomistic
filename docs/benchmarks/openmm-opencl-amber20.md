@@ -70,9 +70,10 @@ These tests require the AMBER 20 Benchmark Suite (not shipped with OpenMM):
 | Local path | `results/inputs/Amber20_Benchmark_Suite/` (gitignored) |
 | Fetched | 2026-05-15 |
 
-`results/inputs/README.md` records what is in that directory and why. The
-benchmark script handles the download automatically on first run; subsequent
-runs reuse the local copy. See the reproducer below.
+When present locally, the gitignored `results/inputs/README.md` records what
+is in that directory and why. The benchmark script handles the download
+automatically on first run, and subsequent runs reuse the local copy. See
+`scripts/benchmark_m5max_reference.py` for the repository reference harness.
 
 ## Config
 

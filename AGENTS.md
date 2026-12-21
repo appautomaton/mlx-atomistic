@@ -1,11 +1,12 @@
 # Project Guidance
 
-`mlx_atomistic` is an Apple-Silicon-native molecular dynamics and density
-functional theory (DFT) runtime built on MLX and Metal. We ship the MLX runtime
-itself, while OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, GROMACS, and the local
-source trees under `vendors/` stay strictly on reference and validation lanes.
-None of those external engines sits on the `mlx_atomistic` runtime path or
-generates trajectories in its place.
+`mlx_atomistic` is an Apple-Silicon-native runtime for molecular dynamics (MD),
+density functional theory (DFT), Torch-free ML interatomic potentials (`mlip`,
+AceFF-2.0 / `TensorNet2`), and conformational sampling (BioEmu-2 Chignolin),
+built on MLX and Metal. We ship the MLX runtime itself, while OpenMM, LAMMPS,
+Quantum ESPRESSO, CP2K, GROMACS, and the local source trees under `vendors/`
+stay strictly on reference and validation lanes. None of those external engines
+sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
 
 ## Shared rules
 
@@ -26,8 +27,9 @@ generates trajectories in its place.
 - CPU numerics are the routine correctness baseline, and `pytest` defaults to
   the CPU backend. The opt-in markers `reference`, `data`, `gpu`, `perf` stay
   skipped unless their matching flag is passed. Pass `--run-gpu` after touching
-  Metal code paths (`metal_kernels.py`, `interaction_engine.py`, or
-  `dft/_compact.py`) and verify Metal paths match CPU within declared
+  Metal code paths (`metal_kernels.py`, `interaction_engine.py`,
+  `dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, or
+  `_bioemu2_model.py`) and verify Metal paths match CPU within declared
   tolerances. Run formal Metal and reference benchmarks one at a time across all
   worktrees so concurrent jobs never contend for the same GPU.
 - Edit canonical prose under `docs/` and public docstrings under
@@ -35,8 +37,9 @@ generates trajectories in its place.
   `scripts/sync_site_docs.py` and `scripts/gen_api_docs.py`. We never maintain those copies by hand.
   Keep docs, docstrings, and code comments in plain, direct English without
   mid-sentence em dashes or semicolons. Run `uv run ruff check src tests scripts`,
-  `scripts/sync_site_docs.py`, and `scripts/gen_api_docs.py` before pushing doc
-  or API changes.
+  `uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py`, and
+  `uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py`
+  (or `--group docs`) before pushing doc or API changes.
 
 ## Worktrees and parallel work
 
@@ -78,11 +81,15 @@ merge. Leave host-managed or detached checkouts with their owner.
   dependency groups, and opt-in reference, data, and GPU commands.
 - [`docs/production-md.md`](docs/production-md.md): prepared macromolecular MD
   workflows and OpenMM runner commands.
-- [`docs/roadmap.md`](docs/roadmap.md): local ML/MM, AceFF, differentiable
-  active regions, and MLIP porting rules.
-- [`docs/dft-roadmap.md`](docs/dft-roadmap.md) and
-  [`docs/dft-gth-transferability.md`](docs/dft-gth-transferability.md): periodic
-  DFT roadmap, pseudopotential gates, and MgO transferability record.
+- [`docs/roadmap.md`](docs/roadmap.md): local ML/MM, AceFF-2.0,
+  `MLIPForceTerm` differentiable active regions, BioEmu-2 Chignolin, and MLIP
+  porting rules.
+- [`scripts/demo_bioemu2_chignolin.py`](scripts/demo_bioemu2_chignolin.py) and
+  [`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](src/mlx_atomistic/BIOEMU2_NOTICES.txt):
+  Torch-free BioEmu-2 Chignolin demo runner, Gate A smoke checks, and bundled
+  upstream notices.
+- [`docs/dft-roadmap.md`](docs/dft-roadmap.md): periodic DFT roadmap and
+  pseudopotential gates (links to the GTH transferability record).
 - [`docs/benchmarks/README.md`](docs/benchmarks/README.md): benchmark suites and
   Apple Silicon decision ledgers.
 - [`site/README.md`](site/README.md): Google-style docstring and `ruff` checks,

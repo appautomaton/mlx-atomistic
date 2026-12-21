@@ -383,8 +383,8 @@ To reproduce the comparison report on CPU:
 
 ```bash
 MLX_ATOMISTIC_DEVICE=cpu uv run --no-sync python scripts/compare_mgo_120g80_control.py \
-  --archive-dir /Users/ac/dev/ai/science/mlx-atomistic/results/archive-a6f1022/mgo-iso-cutoff-probe-a6f1022 \
-  --control-dir /Users/ac/dev/ai/science/mlx-atomistic/results/mgo-120g80-control-824e991 \
+  --archive-dir results/archive-a6f1022/mgo-iso-cutoff-probe-a6f1022 \
+  --control-dir results/mgo-120g80-control-824e991 \
   --json
 ```
 

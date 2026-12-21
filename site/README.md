@@ -20,17 +20,17 @@ npm run preview  # preview the build
 
 ## Structure
 
-- `src/pages/index.astro` — custom landing page (floating nav + bento grid + hero)
-- `src/styles/custom.css` — 2026 palette overrides for Starlight
-- `src/content/docs/` — generated from canonical `../docs/` plus package docstrings
-- `astro.config.mjs` — site config, sidebar, base path
+- `src/pages/index.astro`: custom landing page (floating nav, bento grid, and hero)
+- `src/styles/custom.css`: 2026 palette overrides for Starlight
+- `src/content/docs/`: generated from canonical `../docs/` plus package docstrings
+- `astro.config.mjs`: site config, sidebar, and base path
 
 ## Docstrings and lint gates
 
 `scripts/sync_site_docs.py` renders narrative and benchmark pages from `../docs/`,
-and `scripts/gen_api_docs.py` builds the API reference statically with Griffe
-without importing `mlx_atomistic` or MLX. The Astro build also emits `llms.txt`,
-`llms-full.txt`, and `llms-small.txt`.
+and `scripts/gen_api_docs.py` builds the grouped MD, DFT, and ML API reference
+statically with Griffe without importing `mlx_atomistic` or MLX. The Astro
+build also emits `llms.txt`, `llms-full.txt`, and `llms-small.txt`.
 
 Follow Google docstring style for public APIs using `src/mlx_atomistic/core.py`
 as a model, leaving one blank line after closing quotes. CI checks docstring
@@ -44,9 +44,9 @@ match the generator's `SKIP` set):
 - `scripts/gen_api_docs.py` exits non-zero if a docstring still documents a
   parameter removed from the signature.
 
-Run `uv run ruff check src tests scripts`, `scripts/sync_site_docs.py`, and
-`scripts/gen_api_docs.py` from the repository root before pushing doc or API
-changes.
+Run `uv run ruff check src tests scripts`, `scripts/sync_site_docs.py`,
+`scripts/sync_site_docs.py --check`, and `scripts/gen_api_docs.py` from the
+repository root before pushing doc or API changes.
 
 ## Central publication
 
@@ -59,7 +59,7 @@ Update `../docs/` or package docstrings, run both generators, and build using
 the commands above. Validate the generated output, then replace the complete
 central `sites/mlx-atomistic/public/` tree with this build's `site/dist/` in a
 reviewed central PR. Copy the full Pagefind index together with its entry and
-metadata files; never mix files from different builds. Existing central
+metadata files. Never mix files from different builds. Existing central
 baseline hashes describe the historical import, so document intentional later
 content changes rather than silently replacing that baseline.
 
@@ -73,5 +73,5 @@ uv run --no-project --python 3.13.12 python scripts/check_site_links.py
 ```
 
 Run this check before proposing a central content refresh. Central CI validates
-the assembled artifact before publishing; runtime changes alone do not update
+the assembled artifact before publishing. Runtime changes alone do not update
 the published documentation snapshot.

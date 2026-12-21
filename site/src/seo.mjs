@@ -8,9 +8,10 @@ export const REPO = "https://github.com/appautomaton/mlx-atomistic";
 export const OG_IMAGE = `${SITE}/og.png`;
 
 const DESCRIPTION =
-  "Apple Silicon-native alpha molecular dynamics and periodic plane-wave " +
-  "density-functional-theory runtime built directly on MLX and Metal. " +
-  "It runs on the GPU in your Mac with no CUDA, server, or cloud.";
+  "Apple Silicon-native alpha atomistic simulation runtime built directly on " +
+  "MLX and Metal for molecular dynamics, periodic plane-wave DFT, Torch-free " +
+  "ML interatomic potentials (AceFF-2.0 / TensorNet2), and conformational " +
+  "sampling. It runs on your Mac GPU with no CUDA, server, or cloud.";
 
 const KEYWORDS = [
   "MLX",
@@ -19,6 +20,10 @@ const KEYWORDS = [
   "molecular dynamics",
   "density functional theory",
   "DFT",
+  "ML interatomic potentials",
+  "AceFF-2.0",
+  "TensorNet2",
+  "conformational sampling",
   "Born-Oppenheimer MD",
   "ASE",
   "PME",

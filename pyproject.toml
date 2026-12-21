@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mlx-atomistic"
 version = "0.0.1"
-description = "Apple Silicon-native atomistic simulation experiments built on MLX and Metal."
+description = "Apple Silicon-native molecular dynamics, DFT, ML interatomic potentials, and conformational sampling built on MLX and Metal."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
 license = { text = "MIT" }
@@ -15,8 +15,11 @@ authors = [
 keywords = [
   "apple-silicon",
   "atomistic-simulation",
+  "conformational-sampling",
   "density-functional-theory",
+  "machine-learning-potentials",
   "metal",
+  "mlip",
   "mlx",
   "molecular-dynamics",
 ]
@@ -79,7 +82,7 @@ viz = [
 ]
 
 [dependency-groups]
-# Test tooling only — light, no reference engines. Used by the fast CI lane so it
+# Test tooling only (lightweight, no reference engines). Used by the fast CI lane so it
 # never has to build LAMMPS. pytest-xdist stays available for local sharding.
 test = [
   "pytest>=8.3",
@@ -88,8 +91,8 @@ test = [
   "ruff>=0.8",
 ]
 # Reference engines stay out of project.dependencies. OpenMM is a PyPI reference
-# wheel; LAMMPS is locally built from the upstream source package with GPU/OpenCL
-# enabled by the tool.uv settings below. Heavy — only needed for reference/full runs.
+# wheel. LAMMPS is locally built from the upstream source package with GPU/OpenCL
+# enabled by the tool.uv settings below. Heavy, only needed for reference/full runs.
 reference = [
   "lammps>=2025.7.22.4.0",
   "mpich>=5.0.1",
@@ -101,7 +104,7 @@ dev = [
   { include-group = "reference" },
 ]
 # Docs tooling. Griffe statically parses the package source (no import, no MLX),
-# so the API-reference generator runs anywhere — including Linux Pages CI via
+# so the API-reference generator runs anywhere, including Linux Pages CI via
 # `uv run --no-project --with griffe`.
 docs = [
   "griffe>=1.5",
@@ -139,12 +142,12 @@ addopts = "-q --strict-markers"
 testpaths = ["tests"]
 tmp_path_retention_count = 1
 markers = [
-  "slow: long-running test (>~1s); excluded from the fast CI lane",
+  "slow: long-running test (>~1s), excluded from the fast CI lane",
   "integration: multi-component end-to-end flow",
-  "reference: requires an external reference engine (openmm/lammps); run with --run-reference",
-  "data: requires a heavy/gitignored dataset; run with --run-data",
-  "gpu: requires a Metal GPU; skipped if unavailable",
-  "perf: exercises DFT performance and formal-evidence governance; run with --run-perf",
+  "reference: requires an external reference engine (openmm/lammps), run with --run-reference",
+  "data: requires a heavy/gitignored dataset, run with --run-data",
+  "gpu: requires a Metal GPU, run with --run-gpu (skipped if unavailable)",
+  "perf: exercises DFT performance and formal-evidence governance, run with --run-perf",
 ]
 
 [tool.ruff]
@@ -154,9 +157,9 @@ target-version = "py313"
 
 [tool.ruff.lint]
 # Docstrings: D417 welds Args↔signature sync (every documented Args param must be
-# described); D101/D102/D103 weld *presence* — every public class/method/function
+# described). D101/D102/D103 weld *presence* so every public class/method/function
 # on the docs surface must have a docstring. The presence rules are scoped (see
-# per-file-ignores) to the package's documented API; prep/, benchmarks/, tests/,
+# per-file-ignores) to the package's documented API. prep/, benchmarks/, tests/,
 # and scripts/ are internal tooling and excluded, matching the docs generator's
 # SKIP set. gen_api_docs.py adds the complementary drift guard on removed params.
 select = ["E", "F", "I", "UP", "B", "SIM", "D101", "D102", "D103", "D417"]

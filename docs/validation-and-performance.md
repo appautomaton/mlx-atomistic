@@ -127,6 +127,27 @@ uv run python scripts/benchmark_openmm_opencl.py --particles 4096 --steps 1000 -
 The script emits OpenMM version, available platforms, selected platform
 properties, steps/s, ns/day, and final energy and finite-state diagnostics.
 
+## ML Verification and Demos
+
+The Torch-free ML interatomic potential and conformational sampling lanes keep
+weights under gitignored `results/models/`. Local verification scripts and test
+files cover:
+
+- **AceFF-2.0 (`TensorNet2`):** `tests/test_aceff2_verification.py` (parity,
+  precision check, and conversion checks with `--run-data --run-gpu` and
+  `MLX_ENABLE_TF32=0`) and `scripts/benchmark_aceff2.py` (batch latency and
+  memory across isolated molecules). See
+  [`docs/roadmap.md#run-aceff-20-locally`](./roadmap.md#run-aceff-20-locally).
+- **Differentiable active regions (`MLIPForceTerm`):** `tests/test_mlip.py`
+  (unit and MD integration checks on CPU) and `tests/test_mlip_dhfr.py`
+  (periodic 5DFR graph and analytic derivative check with `--run-data --run-gpu`).
+  See [`docs/roadmap.md#try-a-differentiable-active-region`](./roadmap.md#try-a-differentiable-active-region).
+- **BioEmu-2 Chignolin:** `tests/test_bioemu2_smoke.py` (contract tests in the
+  default lane, plus real-weight Gate A smoke check with `--run-data --run-gpu`
+  and `MLX_ENABLE_TF32=0`) and `scripts/demo_bioemu2_chignolin.py`
+  (single-sample `GYDPETGTWG` PDB generation and `--smoke-only`). Upstream
+  notices live in `src/mlx_atomistic/BIOEMU2_NOTICES.txt`.
+
 ## Benchmark Reports
 
 Per-run benchmark write-ups live under [`docs/benchmarks/`](./benchmarks/),

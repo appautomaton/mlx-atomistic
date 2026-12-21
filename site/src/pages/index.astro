@@ -194,7 +194,7 @@ const PINS = [100, 160, 220];
 const features = [
   {
     title: "Apple Silicon native",
-    desc: "MLX arrays and custom Metal kernels run directly on your Mac GPU, with no CUDA, server, or cloud.",
+    desc: "MLX arrays and custom Metal kernels run directly on your Mac GPU, with Python 3.13, uv, and no CUDA, server, or cloud.",
     span: "wide",
     icon: "chip",
     viz: "cores",
@@ -225,8 +225,8 @@ const features = [
     mask: "lower",
   },
   {
-    title: "Python 3.13 · uv",
-    desc: "Reproducible environments, lightweight core dependencies, and Jupyter-first visualization.",
+    title: "ML potentials & sampling",
+    desc: "Torch-free active-region MLIPForceTerm, pure-MLX AceFF-2.0 (TensorNet2) scoring and relaxation, and a BioEmu-2 Chignolin sampling demo.",
     span: "std",
     icon: "terminal",
     viz: "streams",
@@ -258,7 +258,7 @@ const stats = [
     <title>mlx-atomistic: Apple Silicon atomistic simulation</title>
     <meta
       name="description"
-      content="Apple Silicon-native alpha atomistic simulation runtime for molecular dynamics and periodic plane-wave DFT built on MLX and Metal."
+      content="Apple Silicon-native alpha atomistic simulation runtime on MLX and Metal for molecular dynamics, periodic plane-wave DFT, Torch-free ML interatomic potentials, and conformational sampling."
     />
     <meta name="theme-color" content="#fbfbfd" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
@@ -266,7 +266,7 @@ const stats = [
     <meta property="og:title" content="mlx-atomistic: Apple Silicon atomistic simulation" />
     <meta
       property="og:description"
-      content="Apple Silicon-native alpha molecular dynamics and periodic plane-wave DFT runtime built on MLX and Metal. Runs on the GPU in your Mac with no CUDA or cloud."
+      content="Apple Silicon-native alpha runtime on MLX and Metal for molecular dynamics, periodic plane-wave DFT, Torch-free ML interatomic potentials, and conformational sampling. Runs on your Mac GPU with no CUDA or cloud."
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content={`${SITE}/`} />
@@ -280,7 +280,7 @@ const stats = [
     <meta name="twitter:title" content="mlx-atomistic: Apple Silicon atomistic simulation" />
     <meta
       name="twitter:description"
-      content="Apple Silicon-native alpha MD and periodic DFT runtime on MLX and Metal."
+      content="Apple Silicon-native alpha MD, periodic DFT, and Torch-free ML potentials and sampling on MLX and Metal."
     />
     <meta name="twitter:image" content={OG_IMAGE} />
     <link rel="icon" type="image/svg+xml" href="/mlx-atomistic/favicon.svg" />
@@ -347,9 +347,10 @@ const stats = [
             <span class="accent">native to your Mac.</span>
           </h1>
           <p class="lead">
-            An alpha molecular dynamics and periodic plane-wave DFT runtime built
-            directly on MLX and Metal. Every simulation kernel executes on the GPU
-            in your Mac with no CUDA, remote server, or cloud.
+            An alpha runtime on MLX and Metal for molecular dynamics, periodic
+            plane-wave DFT, Torch-free ML interatomic potentials, and
+            conformational sampling. Everything runs on your Mac GPU with no
+            CUDA, remote server, or cloud.
           </p>
           <div class="cta-row">
             <a class="btn btn--primary" href="/mlx-atomistic/overview/">Get started</a>

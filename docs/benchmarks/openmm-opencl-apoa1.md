@@ -56,9 +56,9 @@ This is an internal reference run, not a package workflow. Use the repository
 reference harness to recreate the OpenMM command plan and keep raw outputs under
 gitignored `results/`.
 
-OpenCL device access on macOS requires running outside the default Claude
-Code sandbox; from a normal terminal session no special permission is
-needed. See `docs/runtime-boundaries.md` for the broader OpenMM-as-reference
+Run OpenCL measurements from a host terminal or an approved outside-sandbox
+command. Sandboxed sessions can hide GPU devices or trigger OpenCL cleanup
+errors. See `docs/runtime-boundaries.md` for the broader OpenMM-as-reference
 boundary statement.
 
 ## Notes worth keeping
@@ -89,15 +89,8 @@ boundary statement.
 
 ## Open questions for follow-up benchmarks
 
-- **DHFR (23k atoms)** — same script with `--test rf,pme` exercises the
-  smaller hello-world system. Would let M5 Max land in *every* column of the
-  OpenMM official table, not just ApoA1.
 - **Mixed precision on Apple GPU** — `--precision mixed` to test whether
   Apple's FP16 path measurably helps; most NVIDIA reference numbers use
   mixed by default.
-- **STMV (1M atoms)** — large-system scaling on Apple Silicon. Likely the
-  point where unified memory either pays off or hits a wall vs A100 80 GB.
-- **mlx-atomistic on the same system** — once the `mlx_atomistic` runtime
-  can run ApoA1, that result lives at
-  `docs/benchmarks/mlx-atomistic-apoa1.md` and is directly comparable to
-  this file.
+- **mlx-atomistic on the same system**: once a matching `mlx_atomistic`
+  runtime row is tracked, record it through `docs/benchmarks/md-suite.md`.

@@ -13,7 +13,7 @@ needs neither MLX nor a Metal GPU. That keeps it runnable on Linux Pages CI.
 Docstrings are parsed as Google style: ``Args:`` descriptions are merged with the
 real signature (types/defaults come from the code), and ``Returns:``/``Raises:``/
 ``Examples:`` render as their own sections. Output lands in
-site/src/content/docs/api/ and is git-ignored — a build artifact regenerated
+site/src/content/docs/api/ and is git-ignored. It is a build artifact regenerated
 from source every time.
 """
 
@@ -37,18 +37,63 @@ PACKAGE = "mlx_atomistic"
 # Subpackages whose internals we do not surface as reference pages.
 SKIP = {"benchmarks", "prep"}
 
-# Curated lead ordering; anything unlisted falls in afterwards, alphabetically.
+# Curated lead ordering. Unlisted modules follow alphabetically.
 ORDER_HINT = [
+    # Core & MD
     "core",
     "units",
     "topology",
+    "mm",
     "forcefields",
     "nonbonded",
     "neighbors",
+    "pme",
     "md",
     "minimize",
+    "bomd",
+    # ML & Potentials
+    "mlip",
+    "tensornet2",
+    "mlip_weights",
+    # Periodic & Molecular DFT
+    "dft.system",
+    "dft.periodic_scf",
+    "dft.periodic_forces",
+    "dft.periodic_stress",
+    "dft.periodic_gth",
+    "dft.periodic_upf",
+    "dft.periodic_optimization",
+    "dft.periodic_phonons",
+    "dft.scf",
+    # Preparation & Integrations
     "runtime",
+    "ase",
+    "io",
+    "visualization",
 ]
+
+SECTION_ORDER = (
+    "Core & MD",
+    "ML & Potentials",
+    "Periodic & Molecular DFT",
+    "Preparation & Integrations",
+)
+
+_ML_MODULES = frozenset({"mlip", "mlip_weights", "tensornet2"})
+_PREP_INTEGRATION_MODULES = frozenset(
+    {
+        "artifacts",
+        "ase",
+        "compatibility",
+        "diagnostics",
+        "examples",
+        "io",
+        "runtime",
+        "trajectory_adapters",
+        "validation",
+        "visualization",
+    }
+)
 
 _VAR_POSITIONAL = ParameterKind.var_positional
 _VAR_KEYWORD = ParameterKind.var_keyword
@@ -56,20 +101,27 @@ _KEYWORD_ONLY = ParameterKind.keyword_only
 
 
 # Sphinx/RST cross-reference roles like :class:`~pkg.mod.Name`. Starlight renders
-# Markdown, not RST, so these never resolve to links — strip the role to plain
-# inline code. A leading ``~`` keeps only the last dotted component, per RST.
+# Markdown instead of RST, so these never resolve to links. Strip the role to
+# plain inline code. A leading ``~`` keeps only the last dotted component.
 _ROLE_RE = re.compile(r":(?:class|func|meth|mod|obj|data|attr|exc|ref):`(~?)([^`]+)`")
+_FENCE_RE = re.compile(r"(```[\s\S]*?```)")
+_RST_LITERAL_RE = re.compile(r"(?<!`)``(?!`)(\S|\S(?:(?!\n\n)[^`])*?\S)``(?!`)")
 
 
 def clean(text: str) -> str:
-    """Downgrade RST cross-reference roles in docstring prose to inline code."""
+    """Convert RST roles and double-backtick literals to Markdown inline code."""
+
     def repl(match: re.Match) -> str:
         name = match.group(2)
         if match.group(1):
             name = name.split(".")[-1]
         return f"`{name}`"
 
-    return _ROLE_RE.sub(repl, text)
+    parts = _FENCE_RE.split(text)
+    for idx in range(0, len(parts), 2):
+        segment = _ROLE_RE.sub(repl, parts[idx])
+        parts[idx] = _RST_LITERAL_RE.sub(r"`\1`", segment)
+    return "".join(parts)
 
 
 def esc(text: str) -> str:
@@ -170,16 +222,24 @@ def render_returns_raises(doc: dict, func) -> list[str]:
         lines += ["**Returns**", ""]
         for ann, desc in doc["returns"]:
             ann = ann or (str(func.returns) if func.returns is not None else "")
-            tag = f"`{ann}` — " if ann else ""
-            lines.append(f"- {tag}{desc}".rstrip(" —"))
+            if ann and desc:
+                lines.append(f"- `{ann}`: {desc}")
+            elif ann:
+                lines.append(f"- `{ann}`")
+            elif desc:
+                lines.append(f"- {desc}")
         lines.append("")
     elif func.returns is not None:
         lines += ["**Returns**", "", f"- `{func.returns}`", ""]
     if doc["raises"]:
         lines += ["**Raises**", ""]
         for ann, desc in doc["raises"]:
-            tag = f"`{ann}` — " if ann else ""
-            lines.append(f"- {tag}{desc}".rstrip(" —"))
+            if ann and desc:
+                lines.append(f"- `{ann}`: {desc}")
+            elif ann:
+                lines.append(f"- `{ann}`")
+            elif desc:
+                lines.append(f"- {desc}")
         lines.append("")
     return lines
 
@@ -243,7 +303,7 @@ def render_class(cls, *, level: int = 3) -> list[str]:
         for p in sorted(props, key=lambda x: x.name):
             ann = f" `{p.annotation}`" if p.annotation is not None else ""
             desc = parse_doc(p)["summary"]
-            tail = f" — {desc}" if desc else ""
+            tail = f": {desc}" if desc else ""
             lines.append(f"- `{p.name}`{ann}{tail}")
         lines.append("")
 
@@ -335,11 +395,23 @@ def iter_target_modules(package):
             yield member
 
 
-def order_for(name: str) -> int:
-    leaf = name.replace(f"{PACKAGE}.", "").split(".")[-1]
-    if leaf in ORDER_HINT:
-        return ORDER_HINT.index(leaf)
-    return 100 + sum(ord(c) for c in leaf[:3])
+def order_for(name: str) -> tuple[int, str]:
+    """Return a deterministic sort key placing curated modules first."""
+    short = name.replace(f"{PACKAGE}.", "")
+    if short in ORDER_HINT:
+        return (ORDER_HINT.index(short), short)
+    return (len(ORDER_HINT), short)
+
+
+def section_for(short: str) -> str:
+    """Assign a short module name to one API index section."""
+    if short in _ML_MODULES:
+        return "ML & Potentials"
+    if short == "dft" or short.startswith("dft."):
+        return "Periodic & Molecular DFT"
+    if short in _PREP_INTEGRATION_MODULES:
+        return "Preparation & Integrations"
+    return "Core & MD"
 
 
 class _DriftHandler(logging.Handler):
@@ -359,7 +431,7 @@ class _DriftHandler(logging.Handler):
 
 def main() -> None:
     # Fail the build if a docstring documents a parameter the signature no longer
-    # has — the rename-style drift that structural auto-sync cannot catch.
+    # has. Structural auto-sync cannot catch rename-style drift.
     drift = _DriftHandler()
     griffe_logger = logging.getLogger("griffe")
     griffe_logger.addHandler(drift)
@@ -374,13 +446,16 @@ def main() -> None:
     modules = sorted(set(iter_target_modules(package)), key=lambda m: order_for(m.path))
 
     written: list[str] = []
+    # Reserve sidebar.order 0 for api/index.md and assign contiguous ranks 1..N.
+    next_order = 1
     for mod in modules:
-        page = render_module(mod, order_for(mod.path))
+        page = render_module(mod, next_order)
         if page is None:
             continue
         slug = mod.path.replace(f"{PACKAGE}.", "").replace(".", "-")
         (OUT / f"{slug}.md").write_text(page, encoding="utf-8")
         written.append(mod.path)
+        next_order += 1
 
     index = [
         "---",
@@ -391,23 +466,31 @@ def main() -> None:
         "---",
         "",
         "Reference pages below are generated directly from the package source with",
-        "[Griffe](https://mkdocstrings.github.io/griffe/) — signatures and docstrings",
-        "stay in lockstep with the code, regenerated on every build.",
-        "",
-        "## Modules",
+        "[Griffe](https://mkdocstrings.github.io/griffe/). Signatures and docstrings",
+        "stay in lockstep with the code and regenerate on every build.",
         "",
     ]
+    grouped: dict[str, list[str]] = {name: [] for name in SECTION_ORDER}
     for path in sorted(written):
         short = path.replace(f"{PACKAGE}.", "")
-        slug = short.replace(".", "-")
-        index.append(f"- [`{short}`](./{slug}/)")
-    (OUT / "index.md").write_text("\n".join(index) + "\n", encoding="utf-8")
+        grouped[section_for(short)].append(short)
+
+    for section in SECTION_ORDER:
+        entries = grouped[section]
+        if not entries:
+            continue
+        index += [f"## {section}", ""]
+        for short in entries:
+            slug = short.replace(".", "-")
+            index.append(f"- [`{short}`](./{slug}/)")
+        index.append("")
+    (OUT / "index.md").write_text("\n".join(index).rstrip() + "\n", encoding="utf-8")
 
     print(f"Generated {len(written)} API page(s) into {OUT.relative_to(ROOT)}")
 
     if drift.drift:
         print(
-            "\nDocstring drift detected — documented parameters absent from the "
+            "\nDocstring drift detected. Documented parameters absent from the "
             "signature:",
             file=sys.stderr,
         )

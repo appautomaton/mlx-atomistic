@@ -105,9 +105,6 @@ OpenMM source in this directory — no downloads required.
 
 ## Open questions for follow-up benchmarks
 
-- **STMV (1M atoms)** — the natural other extreme. Would test whether
-  Apple's unified-memory advantage shows up at large scale, or whether the
-  PME-FFT deficit dominates further.
 - **Mixed precision** — `--precision mixed` on DHFR PME to see if FP16
   intermediate accumulation moves the needle on Apple GPU.
 - **AMOEBA polarizable on DHFR** — `--test amoebagk,amoebapme` exercises a
