@@ -280,23 +280,13 @@ MLXAtomisticDihedralGeometry mlx_atomistic_dihedral_geometry(
     );
     geometry.cross_ab_bc = cross(geometry.delta_ab, geometry.delta_bc);
     geometry.cross_bc_cd = cross(geometry.delta_bc, geometry.delta_cd);
-    float norm_cross_1 = sqrt(max(
-        dot(geometry.cross_ab_bc, geometry.cross_ab_bc), 1.0e-12f
-    ));
-    float norm_cross_2 = sqrt(max(
-        dot(geometry.cross_bc_cd, geometry.cross_bc_cd), 1.0e-12f
-    ));
-    float cosine = clamp(
-        dot(geometry.cross_ab_bc, geometry.cross_bc_cd)
-            / (norm_cross_1 * norm_cross_2),
-        -0.999999f,
-        0.999999f
-    );
-    float angle = acos(cosine);
-    float sign = dot(geometry.delta_ab, geometry.cross_bc_cd) < 0.0f
-        ? -1.0f
-        : 1.0f;
-    geometry.phi = angle * sign;
+    // The two-argument arctangent stays exact at planar geometries. This is the
+    // same formula and sign as _signed_dihedral_angle in charmm_terms.py.
+    float sine = length(geometry.delta_bc)
+        * dot(geometry.delta_ab, geometry.cross_bc_cd);
+    float cosine = dot(geometry.cross_ab_bc, geometry.cross_bc_cd);
+    bool undefined = sine == 0.0f && cosine == 0.0f;
+    geometry.phi = undefined ? 0.0f : atan2(sine, cosine);
     return geometry;
 }
 
