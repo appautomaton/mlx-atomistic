@@ -1310,18 +1310,6 @@ def _matmul_transpose_no_tf32(a: mx.array, b: mx.array) -> mx.array:
     return mx.sum(a[..., :, None, :] * b[..., None, :, :], axis=-1)
 
 
-def _det_3x3(mat: mx.array) -> mx.array:
-    """Compute the closed-form 6-term determinant of a batch of 3x3 matrices."""
-    a00, a01, a02 = mat[..., 0, 0], mat[..., 0, 1], mat[..., 0, 2]
-    a10, a11, a12 = mat[..., 1, 0], mat[..., 1, 1], mat[..., 1, 2]
-    a20, a21, a22 = mat[..., 2, 0], mat[..., 2, 1], mat[..., 2, 2]
-    return (
-        a00 * (a11 * a22 - a12 * a21)
-        - a01 * (a10 * a22 - a12 * a20)
-        + a02 * (a10 * a21 - a11 * a20)
-    )
-
-
 def weighted_rigid_align(
     source_coords: mx.array,
     dest_coords: mx.array,
@@ -1352,26 +1340,21 @@ def weighted_rigid_align(
     dst_c = dst - dst_centroid
 
     cov = mx.einsum("bni,bnj->bij", w * dst_c, src_c)
+    cov_np = np.asarray(cov, dtype=np.float64)
     batch = src.shape[0]
-    eye = mx.broadcast_to(mx.eye(3, dtype=mx.float32)[None, :, :], (batch, 3, 3))
-
-    try:
-        u, _, vt = mx.linalg.svd(cov, stream=mx.cpu)
-        mx.eval(u, vt)
-        finite = bool(mx.all(mx.isfinite(u)).item() and mx.all(mx.isfinite(vt)).item())
-    except RuntimeError:
-        finite = False
-
-    if finite:
-        v = mx.swapaxes(vt, -1, -2)
-        rotation = _matmul_transpose_no_tf32(u, v)
-        det = _det_3x3(rotation)
-        sign_corr = mx.where(det < 0.0, -2.0, 0.0)
-        # Flipping the last singular vector yields the optimal proper SO(3) rotation.
-        rank1 = u[..., :, 2:3] * v[..., None, :, 2]
-        rotation = rotation + sign_corr[..., None, None] * rank1
-    else:
-        rotation = eye
+    rot_np = np.broadcast_to(np.eye(3, dtype=np.float64), (batch, 3, 3)).copy()
+    if np.all(np.isfinite(cov_np)):
+        try:
+            u_np, _, vt_np = np.linalg.svd(cov_np)
+        except np.linalg.LinAlgError:
+            u_np = vt_np = None
+        if u_np is not None and np.all(np.isfinite(u_np)) and np.all(np.isfinite(vt_np)):
+            det_np = np.linalg.det(u_np @ vt_np)
+            u_signed = u_np.copy()
+            # Flipping the last singular vector yields the optimal proper SO(3) rotation.
+            u_signed[det_np < 0.0, :, 2] *= -1.0
+            rot_np = u_signed @ vt_np
+    rotation = mx.array(rot_np.astype(np.float32), dtype=mx.float32)
 
     aligned = _matmul_transpose_no_tf32(src_c, rotation) + dst_centroid
     translation = (dst_centroid - _matmul_transpose_no_tf32(src_centroid, rotation)).squeeze(1)
