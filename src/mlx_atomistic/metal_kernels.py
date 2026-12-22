@@ -4568,7 +4568,9 @@ _NEIGHBOR_CELL_ATOM_BLOCKS_SOURCE = r"""
 
 _NEIGHBOR_CELL_TILE_CANDIDATES_SOURCE = r"""
     uint task = thread_position_in_grid.x;
-    if (task >= (uint)counts[0]) {
+    // A task without tiles shares its offset with the next task, or points past
+    // the buffer when it is last. A cell with one atom has such a self task.
+    if (task >= (uint)counts[0] || task_tile_counts[task] == 0) {
         return;
     }
 
@@ -6901,6 +6903,7 @@ def _neighbor_cell_tile_candidates_kernel():
                 "cell_block_counts",
                 "cell_pairs",
                 "task_offsets",
+                "task_tile_counts",
                 "counts",
             ],
             output_names=["tile_left", "tile_right"],
@@ -7570,6 +7573,7 @@ def _neighbor_cell_tile_candidates(
     cell_block_counts: mx.array,
     cell_pairs: mx.array,
     task_offsets: mx.array,
+    task_tile_counts: mx.array,
     *,
     candidate_count: int,
 ) -> mx.array:
@@ -7579,14 +7583,18 @@ def _neighbor_cell_tile_candidates(
     cell_block_counts = as_mx_array(cell_block_counts, dtype=mx.int32)
     cell_pairs = as_mx_array(cell_pairs, dtype=mx.int32)
     task_offsets = as_mx_array(task_offsets, dtype=mx.int32)
+    task_tile_counts = as_mx_array(task_tile_counts, dtype=mx.int32)
     if cell_block_starts.ndim != 1 or cell_block_counts.shape != cell_block_starts.shape:
         msg = "cell block starts and counts must have matching one-dimensional shapes"
         raise ValueError(msg)
     if cell_pairs.ndim != 2 or cell_pairs.shape[1] != 2:
         msg = "cell_pairs must have shape (n_tasks, 2)"
         raise ValueError(msg)
-    if task_offsets.shape != (cell_pairs.shape[0],):
-        msg = "task_offsets must contain one output offset per cell-pair task"
+    if (
+        task_offsets.shape != (cell_pairs.shape[0],)
+        or task_tile_counts.shape != task_offsets.shape
+    ):
+        msg = "task_offsets and task_tile_counts must contain one value per cell-pair task"
         raise ValueError(msg)
     if candidate_count < 0:
         msg = "candidate_count must be non-negative"
@@ -7601,6 +7609,7 @@ def _neighbor_cell_tile_candidates(
             cell_block_counts,
             cell_pairs,
             task_offsets,
+            task_tile_counts,
             mx.array([task_count], dtype=mx.int32),
         ],
         output_shapes=[(candidate_count,), (candidate_count,)],
