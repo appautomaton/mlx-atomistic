@@ -76,6 +76,8 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest -
 # Targeted ML and BioEmu-2 data and Metal GPU verification lanes
 MLX_ENABLE_TF32=0 uv run --locked --no-default-groups --group test \
   python -m pytest --run-data --run-gpu tests/test_aceff2_verification.py
+MLX_ENABLE_TF32=0 uv run --locked --no-default-groups --group test \
+  python -m pytest --run-data --run-gpu tests/test_tensornet2_resp.py tests/test_mlmm_resp.py
 uv run --locked --no-default-groups --extra prep --group test \
   python -m pytest --run-data --run-gpu tests/test_mlip.py tests/test_mlip_dhfr.py
 MLX_ENABLE_TF32=0 uv run --locked --no-default-groups --group test \

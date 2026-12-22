@@ -349,6 +349,11 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
                 ``alpha`` up to 0.28 per Angstrom. A larger ``alpha`` needs a cutoff that
                 grows in proportion.
             name: Energy component label for MD diagnostics.
+
+        Raises:
+            ValueError: If the model is not AceFF-2-RESP-1, the arm and
+                ``static_charges`` do not fit together, a charge set is not neutral on
+                the solute, or ``reciprocal_cutoff`` is too small for ``alpha``.
         """
 
         super().__init__(
@@ -694,6 +699,8 @@ def conformer_averaged_charges(
         One FP64 charge for each atom in model order.
 
     Raises:
+        ValueError: If the model is not AceFF-2-RESP-1, there is no conformer or
+            ``active_indices`` has the wrong length.
         SoluteGeometryError: If the bonds do not connect exactly the solute atoms.
     """
 

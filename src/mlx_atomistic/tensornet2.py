@@ -86,10 +86,11 @@ class TensorNet2Config:
     """Architecture and physical configuration for a TensorNet2 model.
 
     ``model`` selects the equations. ``"tensornet2"`` is AceFF-2.0. ``"tensornet2_resp"``
-    is AceFF-2-RESP-1, which differs in four ways. Messages use the narrower widths in
+    is AceFF-2-RESP-1, which differs in five ways. Messages use the narrower widths in
     ``mp_dim``. The charge head reads one norm of the whole tensor. Each layer adds a
-    charge change that it computes from the change of the features. The energy has a ZBL
-    term, and only the final charges enter the Coulomb energy.
+    charge change that it computes from the change of the features. Only the final
+    charges enter the Coulomb energy. The energy also has a Ziegler-Biersack-Littmark
+    (ZBL) repulsion.
 
     Attributes:
         embedding_dimension: Hidden feature width ``H``.
@@ -107,7 +108,8 @@ class TensorNet2Config:
         output_model: Output head name. ``"ScalarPlusWeightedCoulomb"`` for AceFF-2.0 and
             ``"ScalarPlusCoulombZBL"`` for AceFF-2-RESP-1.
         output_mlp_num_layers: Number of extra hidden layers in the output MLP.
-        reduce_op: Per-molecule reduction, ``"sum"`` or ``"mean"``.
+        reduce_op: Per-molecule reduction, ``"sum"`` or ``"mean"``. ``"add"`` means
+            the same as ``"sum"``.
         q_weights: Per-step Coulomb weights of length ``num_layers + 1``. For
             AceFF-2-RESP-1 only the last weight is nonzero.
         coulomb_cutoff: Reaction-field cutoff in Angstrom, or ``None`` for gas-phase

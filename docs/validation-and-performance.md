@@ -152,6 +152,14 @@ files cover:
   without weights. `tests/test_mlmm_openmm_reference.py` and
   `tests/test_mlmm_hybrid_gates.py` compare with OpenMM and the real weights, and
   `scripts/run_mlmm_gate8_nve.py` runs the energy conservation test on Metal.
+- **AceFF-2-RESP-1 (`TensorNet2`, `AceFFRespSoluteForceTerm`):**
+  `tests/test_tensornet2_resp.py` checks the model and `tests/test_mlmm_resp.py`
+  checks the coupling to the water. Both use synthetic weights by default and the
+  real weights with `--run-data`. `scripts/run_resp1_gates.py` runs short dynamics
+  and compares the three charge arms on Metal, and `tests/test_resp1_gates.py`
+  checks its analysis. The
+  [gate commands](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) list the
+  flags for each gate.
 
 ## Explicit-Water ML/MM Gates
 
@@ -193,6 +201,29 @@ second-order integration for the hybrid.
 These gates cover mechanical embedding with fixed solute charges, one neutral
 molecule and a fixed cell. They support no claim about sampling, conformer
 populations, free energies, constant pressure or performance.
+
+### AceFF-2-RESP-1 Gates
+
+AceFF-2-RESP-1 gives the same solute charges that follow its geometry. Its gates R0 to
+R7 cover the checkpoint, model, charges, forces, Ewald coupling, Metal backend, short
+dynamics and the comparison of the charge arms. **All eight pass.**
+`current-verified` at `07b4c64` with MLX 0.33.0 on an Apple M5 Max. The
+[explicit-water plan](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) holds every
+limit, the commands and the evidence labels.
+
+- **Model.** It reproduces the published Wiggle150 errors, 2.67 and 3.41 kcal/mol.
+- **Coupling.** The Coulomb correction `dE` agrees with an FP64 Ewald reference from
+  OpenMM within 8.6 × 10⁻⁵ kJ/mol on the CPU and 3.1 × 10⁻⁵ kJ/mol on Metal. The limit is
+  10⁻⁴. These ten-frame values are `project-derived`.
+- **Forces.** The work of the learned force follows the learned energy along 1 ps of
+  dynamics with second-order error, at a ratio of 3.92. Without the charge response the
+  ratio is 1.02 and the gate rejects it.
+- **Drift.** Two 5 ps NVE runs drift by at most 0.030 kJ/mol/ps without cutoff steps. The
+  limit is 0.1.
+
+Gate R6 tests the learned force and not the integrator. It does not turn the gate 8
+verdict into a pass. The gates support no claim about accuracy against experiment,
+sampling, charged solutes or constant pressure.
 
 ## Runtime Corrections Found by the ML/MM Gates
 

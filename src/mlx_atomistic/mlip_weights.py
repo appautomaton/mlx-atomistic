@@ -5,11 +5,10 @@ generations via native MLX APIs. It never imports or invokes ``zipfile``,
 ``pickle``, or ``torch``.
 
 Offline conversion supports the pinned checkpoints in ``MLIP_CHECKPOINTS``, which are
-AceFF-2.0 and AceFF-2-RESP-1. It uses a narrow,
-non-executing tensor reader that enforces byte-size and SHA-256 pinning before
-opening the ZIP archive, hardens ZIP member checks, pre-flights pickle opcodes
-with ``pickletools.genops``, and restricts unpickling to explicit container,
-storage, and tensor reconstruction tokens.
+AceFF-2.0 and AceFF-2-RESP-1. It uses a narrow, non-executing tensor reader that
+enforces byte-size and SHA-256 pinning before opening the ZIP archive, hardens ZIP
+member checks, pre-flights pickle opcodes with ``pickletools.genops``, and restricts
+unpickling to explicit container, storage, and tensor reconstruction tokens.
 """
 
 from __future__ import annotations
@@ -639,7 +638,7 @@ def load_aceff2_zip_checkpoint(
     expected_sha256: str | None = ACEFF2_CHECKPOINT_SHA256,
     expected_byte_size: int | None = ACEFF2_CHECKPOINT_BYTE_SIZE,
 ) -> dict[str, Any]:
-    """Read an AceFF-2.0 PyTorch ZIP checkpoint without Torch or arbitrary pickle.
+    """Read an AceFF PyTorch ZIP checkpoint without Torch or arbitrary pickle.
 
     Verifies exact byte size and SHA-256 on the opened file handle before
     opening it as a ZIP archive. Enforces hardened ZIP checks, runs a
@@ -649,11 +648,13 @@ def load_aceff2_zip_checkpoint(
     and recording their keys under ``_bfloat16_keys``).
 
     Args:
-        path: Path to the ``aceff_v2.0.ckpt`` file.
+        path: Path to the checkpoint file.
         expected_sha256: Expected SHA-256 hex digest. Defaults to the pinned
-            AceFF-2.0 checkpoint digest. Pass ``None`` only for synthetic tests.
+            AceFF-2.0 checkpoint digest. For AceFF-2-RESP-1 pass the value in
+            ``MLIP_CHECKPOINTS``. Pass ``None`` only for synthetic tests.
         expected_byte_size: Expected exact file size in bytes. Defaults to the
-            pinned AceFF-2.0 checkpoint size. Pass ``None`` only for synthetic tests.
+            pinned AceFF-2.0 checkpoint size, with the same rule for AceFF-2-RESP-1.
+            Pass ``None`` only for synthetic tests.
 
     Returns:
         Dictionary containing ``state_dict`` (NumPy arrays), ``hyper_parameters``,
