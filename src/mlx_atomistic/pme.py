@@ -41,6 +41,7 @@ PME_BACKGROUND_POLICIES = (
     "uniform_neutralizing_plasma",
 )
 PME_EXECUTION_PLAN_SCHEMA_VERSION = 1
+_ENERGY_SUM_ROW = 1024
 _COMPILED_RECIPROCAL_EVALUATORS: dict[
     tuple[tuple[int, int, int], int, str],
     object,
@@ -2267,6 +2268,22 @@ def _real_space_energy_forces_with_policy_mx(
     return energy, forces, report
 
 
+def _sum_pair_energies(pair_energy: mx.array) -> mx.array:
+    """Return the sum of many FP32 pair energies without accumulated rounding.
+
+    The CPU backend adds values one after another. Close to a million pairs, that
+    loses several kJ/mol. Summing short rows first keeps the error near one FP32
+    step of the total.
+    """
+
+    values = mx.reshape(pair_energy, (-1,))
+    while values.size > _ENERGY_SUM_ROW:
+        padding = -values.size % _ENERGY_SUM_ROW
+        rows = mx.reshape(mx.pad(values, (0, padding)), (-1, _ENERGY_SUM_ROW))
+        values = mx.sum(rows, axis=1)
+    return mx.sum(values)
+
+
 def _real_space_energy_forces_mx(
     positions: mx.array,
     charges: mx.array,
@@ -2304,7 +2321,7 @@ def _real_space_energy_forces_mx(
         )
         scalar = mx.where(pair_mask, scalar, 0.0)
         forces = forces + mx.sum(scalar[:, :, None] * displacement, axis=1)
-        total_energy = total_energy + 0.5 * mx.sum(pair_energy)
+        total_energy = total_energy + 0.5 * _sum_pair_energies(pair_energy)
     return total_energy, forces
 
 
@@ -2340,7 +2357,7 @@ def _real_space_pair_energy_forces_mx(
     scalar = mx.where(pair_mask, scalar, 0.0)
     pair_forces = scalar[:, None] * displacement
     forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
-    return mx.sum(pair_energy), forces
+    return _sum_pair_energies(pair_energy), forces
 
 
 def _real_space_block_energy_forces_mx(
@@ -2380,7 +2397,7 @@ def _real_space_block_energy_forces_mx(
     forces = mx.zeros_like(positions).at[flat_i].add(flat_forces).at[flat_j].add(
         -flat_forces
     )
-    return mx.sum(pair_energy), forces
+    return _sum_pair_energies(pair_energy), forces
 
 
 def _mesh_reciprocal_forces_mx(
