@@ -24,6 +24,12 @@ COULOMB = 1389.3545764438198
 EV = 96.48533212331002
 # Gate R4: largest minus smallest value of the missing energy over the ten frames.
 R4_SPREAD_LIMIT_KJ_MOL = 1.0
+# Gate R4 with the reciprocal part, set before its first run. The energy limit holds for
+# the FP32 term itself. The force limit is the one of gate R3.
+R4_RESIDUAL_LIMIT_KJ_MOL = 1.0e-4
+R4_FORCE_LIMIT_EV_ANGSTROM = 5.0e-4
+# Each alpha may miss the full Ewald energy by the limit above, in either direction.
+R4_ALPHA_LIMIT_KJ_MOL = 2.0e-4
 
 
 def load_resp1():
@@ -59,48 +65,49 @@ def direct_potential(positions, box, solute, charges, alpha) -> np.ndarray:
     return COULOMB * np.sum(charges[others] * erfc(alpha * distance) / distance, axis=1)
 
 
-def reciprocal_potential(positions, box, solute, charges, alpha) -> np.ndarray:
+def structure_factors(points, charges, box, alpha, cutoff=None):
+    """Return the weighted Ewald structure factor of point charges.
+
+    The sum covers the full sphere of lattice vectors, so no symmetry factor enters. It
+    shares nothing with OpenMM or with the PME code of the runtime. Without ``cutoff`` the
+    first neglected Gaussian weight is smaller than exp(-32).
+
+    Returns:
+        The three axes of the lattice and the complex values on it.
+    """
+
+    cutoff = 2.0 * alpha * np.sqrt(32.0) if cutoff is None else cutoff
+    axes = []
+    for edge in box:
+        count = int(np.ceil(cutoff * edge / (2.0 * np.pi)))
+        axes.append(2.0 * np.pi / edge * np.arange(-count, count + 1))
+    k2 = axes[0][:, None, None] ** 2 + axes[1][:, None] ** 2 + axes[2] ** 2
+    inside = (k2 > 0.0) & (k2 < cutoff**2)
+    green = np.zeros_like(k2)
+    green[inside] = np.exp(-k2[inside] / (4.0 * alpha**2)) / k2[inside]
+    x, y, z = (np.exp(1.0j * np.outer(points[:, i], axis)) for i, axis in enumerate(axes))
+    values = np.einsum("j,ja,jb,jc->abc", charges, x, y, z, optimize=True)
+    return axes, 4.0 * np.pi * COULOMB / np.prod(box) * green * values
+
+
+def potential_at(points, structure) -> np.ndarray:
+    """Return the potential of a weighted structure factor at each point."""
+
+    axes, values = structure
+    x, y, z = (np.exp(-1.0j * np.outer(points[:, i], axis)) for i, axis in enumerate(axes))
+    return np.einsum("ia,ib,ic,abc->i", x, y, z, values, optimize=True).real
+
+
+def reciprocal_potential(positions, box, solute, charges, alpha, cutoff=None) -> np.ndarray:
     """Return the Ewald reciprocal-space potential of all other atoms on the solute.
 
-    This plain sum over lattice vectors is the part that the direct-space coupling
-    leaves out. It is the ``erf(alpha r) / r`` part of every pair, near and far. It
-    shares nothing with OpenMM or with the PME code of the runtime.
+    This is the ``erf(alpha r) / r`` part of every pair, near and far, which the
+    direct-space coupling leaves out.
     """
 
     others = np.setdiff1d(np.arange(len(positions)), solute)
-    # The first neglected term is smaller than exp(-32).
-    limit = 2.0 * alpha * np.sqrt(32.0)
-    counts = np.ceil(limit * box / (2.0 * np.pi)).astype(int)
-    waves = [np.arange(-n, n + 1) for n in counts]
-    phases = [
-        np.exp(2.0j * np.pi / box[axis] * np.outer(positions[:, axis], waves[axis]))
-        for axis in range(3)
-    ]
-    kx, ky, kz = (2.0 * np.pi / box[axis] * waves[axis] for axis in range(3))
-    potential = np.zeros(len(solute))
-    for a, wave in enumerate(kx):
-        k2 = wave**2 + ky[:, None] ** 2 + kz[None] ** 2
-        inside = (k2 > 0.0) & (k2 < limit**2)
-        green = np.zeros_like(k2)
-        green[inside] = np.exp(-k2[inside] / (4.0 * alpha**2)) / k2[inside]
-        plane = phases[0][:, a]
-        structure = np.einsum(
-            "j,jb,jc->bc",
-            charges[others] * plane[others],
-            phases[1][others],
-            phases[2][others],
-            optimize=True,
-        )
-        local = np.einsum(
-            "i,ib,ic,bc->i",
-            plane[solute].conj(),
-            phases[1][solute].conj(),
-            phases[2][solute].conj(),
-            green * structure,
-            optimize=True,
-        )
-        potential += local.real
-    return 4.0 * np.pi * COULOMB / np.prod(box) * potential
+    structure = structure_factors(positions[others], charges[others], box, alpha, cutoff)
+    return potential_at(positions[solute], structure)
 
 
 class OpenMMEwaldCoupling:
@@ -134,22 +141,28 @@ class OpenMMEwaldCoupling:
             system, mm.VerletIntegrator(0.001), mm.Platform.getPlatformByName("Reference")
         )
 
-    def _energy(self, charges) -> float:
+    def _evaluate(self, charges) -> tuple[float, np.ndarray]:
         for index, charge in enumerate(charges):
             self.force.setParticleParameters(index, charge, 0.1, 0.0)
         self.force.updateParametersInContext(self.context)
-        state = self.context.getState(getEnergy=True)
-        return state.getPotentialEnergy()._value
+        state = self.context.getState(getEnergy=True, getForces=True)
+        # Forces come in kJ/mol/nm.
+        forces = np.array(state.getForces(asNumpy=True)._value)
+        return state.getPotentialEnergy()._value, 0.1 * forces
 
-    def __call__(self, positions, solute_charges) -> list[float]:
-        """Return the coupling energy of each row of ``solute_charges``."""
+    def __call__(self, positions, solute_charges) -> tuple[np.ndarray, np.ndarray]:
+        """Return the coupling energy and forces for each row of ``solute_charges``.
+
+        The forces have shape ``(rows, N, 3)`` and hold the charges fixed.
+        """
 
         self.context.setPositions(np.asarray(positions, dtype=np.float64) * 0.1)
-        others = self._energy(self.others)
-        coupling = []
+        others = self._evaluate(self.others)
+        energies, forces = [], []
         for row in np.atleast_2d(solute_charges):
             alone = np.zeros_like(self.others)
             alone[self.solute] = row
-            both = self._energy(self.others + alone)
-            coupling.append(both - self._energy(alone) - others)
-        return coupling
+            both, single = self._evaluate(self.others + alone), self._evaluate(alone)
+            energies.append(both[0] - single[0] - others[0])
+            forces.append(both[1] - single[1] - others[1])
+        return np.array(energies), np.array(forces)

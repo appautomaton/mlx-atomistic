@@ -37,15 +37,21 @@ from tests.helpers.mlmm_alanine import (
 )
 from tests.helpers.mlmm_resp import (
     EV,
+    R4_ALPHA_LIMIT_KJ_MOL,
+    R4_FORCE_LIMIT_EV_ANGSTROM,
+    R4_RESIDUAL_LIMIT_KJ_MOL,
     OpenMMEwaldCoupling,
     alanine_conformers,
     direct_potential,
     load_resp1,
+    potential_at,
     reciprocal_potential,
+    structure_factors,
 )
 from tests.helpers.tensornet2_numpy_oracle import (
     make_synthetic_resp_fixture,
     make_synthetic_tensornet2_fixture,
+    tensornet2_resp_numpy_forces,
     tensornet2_resp_numpy_forward,
 )
 from tests.test_mlmm_hybrid_gates import FD_STEPS, _selected_water
@@ -62,7 +68,14 @@ ATOM_COUNT = 40
 # The solute is scattered over the system and out of order on purpose.
 ACTIVE = np.random.default_rng(3).permutation(ATOM_COUNT)[: SOLUTE.size]
 OTHERS = np.setdiff1d(np.arange(ATOM_COUNT), ACTIVE)
-ARMS = ("control", "static", "dynamic")
+CASES = [
+    ("control", True),
+    ("static", False),
+    ("static", True),
+    ("dynamic", False),
+    ("dynamic", True),
+]
+CASE_IDS = [f"{arm}-{'full' if reciprocal else 'direct'}" for arm, reciprocal in CASES]
 
 
 @pytest.fixture(scope="module")
@@ -148,16 +161,27 @@ def _molecule(solute, positions):
     return molecule + BOX * np.round((solute[0] - molecule) / BOX)
 
 
+def _potential(positions, box, solute, charges, reciprocal):
+    """Return the FP64 potential of the direct sum or of the full Ewald sum."""
+
+    potential = direct_potential(positions, box, np.asarray(solute), charges, ALPHA)
+    if reciprocal:
+        potential += reciprocal_potential(positions, box, np.asarray(solute), charges, ALPHA)
+    return potential
+
+
 # --- Contract ----------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("length", [1.0, 0.1], ids=["angstrom", "nanometer"])
-@pytest.mark.parametrize("arm", ARMS)
-def test_energy_and_forces_match_fp64(synthetic, solute, system, frozen, arm, length):
+@pytest.mark.parametrize(("arm", "reciprocal"), CASES, ids=CASE_IDS)
+def test_energy_and_forces_match_fp64(synthetic, solute, system, frozen, arm, reciprocal, length):
     _, _, raw, state = synthetic
     stored = (length * system[0]).astype(np.float32)
     options = {"static_charges": frozen} if arm == "static" else {}
+    options["include_reciprocal"] = reciprocal
     term = _term(synthetic, solute, system, arm, length=length, **options)
+    assert term.reciprocal_cutoff == pytest.approx(2.0 / length)
     energy, forces, parts = _evaluate(term, stored, length * BOX)
     start = stored.astype(np.float64) / length
     start[ACTIVE] = _molecule(solute, start)
@@ -165,7 +189,7 @@ def test_energy_and_forces_match_fp64(synthetic, solute, system, frozen, arm, le
     def reference(positions):
         model, charges = tensornet2_resp_numpy_forward(raw, state, solute[1], positions[ACTIVE])
         used = {"control": system[1][ACTIVE], "static": frozen, "dynamic": charges[:, -1]}[arm]
-        potential = direct_potential(positions, BOX, np.asarray(ACTIVE), system[1], ALPHA)
+        potential = _potential(positions, BOX, ACTIVE, system[1], reciprocal)
         return EV * model.item(), float((used - system[1][ACTIVE]) @ potential)
 
     model_energy, embedding = reference(start)
@@ -243,9 +267,10 @@ def test_arms_share_the_model_energy_and_differ_by_their_charges(
         assert np.abs(pair.sum(axis=0)).max() <= limit
 
 
-@pytest.mark.parametrize("arm", ["static", "dynamic"])
-def test_periodic_images_change_nothing(synthetic, solute, system, frozen, arm):
+@pytest.mark.parametrize(("arm", "reciprocal"), CASES[1:], ids=CASE_IDS[1:])
+def test_periodic_images_change_nothing(synthetic, solute, system, frozen, arm, reciprocal):
     options = {"static_charges": frozen} if arm == "static" else {}
+    options["include_reciprocal"] = reciprocal
     term = _term(synthetic, solute, system, arm, **options)
     # Atoms can end up five box edges apart. On this grid all such differences are exact
     # FP32 values, so every input describes the same configuration.
@@ -298,6 +323,11 @@ def test_static_charges_average_conformers_and_equivalent_atoms(synthetic, solut
         ("Dynamic", {}, "arm must be one of"),
         ("dynamic", {"alpha": 0.0}, "alpha must be positive"),
         ("dynamic", {"alpha": np.nan}, "alpha must be positive"),
+        ("dynamic", {"reciprocal_cutoff": 1.6}, "reciprocal_cutoff 1.6 is too small"),
+        ("dynamic", {"reciprocal_cutoff": -2.0}, "reciprocal_cutoff must be positive"),
+        ("dynamic", {"reciprocal_cutoff": np.nan}, "reciprocal_cutoff must be positive"),
+        ("dynamic", {"reciprocal_cutoff": np.inf}, "reciprocal_cutoff must be positive"),
+        ("dynamic", {"alpha": 0.281}, "too small for alpha 0.281, use at least 2.004"),
         ("dynamic", {"charges": np.zeros(39)}, "charges must hold 40"),
         ("dynamic", {"charges": np.full(40, 0.1)}, "classical solute charges must sum to zero"),
     ],
@@ -305,6 +335,27 @@ def test_static_charges_average_conformers_and_equivalent_atoms(synthetic, solut
 def test_wrong_settings_are_rejected(synthetic, solute, system, arm, setting, message):
     with pytest.raises(ValueError, match=message):
         _term(synthetic, solute, system, arm, **setting)
+
+
+def test_full_coupling_follows_the_cell_and_not_alpha(synthetic, solute, system, frozen):
+    def build(alpha, **options):
+        options |= {"alpha": alpha, "static_charges": frozen}
+        return _term(synthetic, solute, system, "static", **options)
+
+    # Without the reciprocal part the default cutoff puts no limit on alpha.
+    assert build(0.35, include_reciprocal=False).alpha == 0.35
+    alphas = (0.25, ALPHA, 0.32)
+    terms = [build(alpha, reciprocal_cutoff=9.0 * alpha) for alpha in alphas]
+    direct = [build(alpha, include_reciprocal=False) for alpha in alphas]
+    # The second cell replaces the lattice vectors of the first.
+    for box in (BOX, BOX + np.array([1.0, 0.5, 0.0])):
+        positions = system[0].astype(np.float64)
+        potential = _potential(positions, box, ACTIVE, system[1], True)
+        expected = (frozen - system[1][ACTIVE]) @ potential
+        full = [_evaluate(term, positions, box)[2]["embedding"] for term in terms]
+        assert full == pytest.approx([expected] * 3, abs=EMBEDDING_LIMIT_KJ_MOL)
+        published = [_evaluate(term, positions, box)[2]["embedding"] for term in direct]
+        assert np.ptp(published) > 100.0 * EMBEDDING_LIMIT_KJ_MOL
 
 
 def test_aceff2_weights_are_rejected(solute, system):
@@ -355,9 +406,18 @@ def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
         raw, state, solute[1], positions[SOLUTE].astype(np.float64)
     )
     box = np.asarray(alanine.cell_lengths, dtype=np.float64)
-    potential = direct_potential(positions.astype(np.float64), box, SOLUTE, charges, ALPHA)
+    potential = _potential(positions.astype(np.float64), box, SOLUTE, charges, True)
     expected = (model_charges[:, -1] - charges[SOLUTE]) @ potential
     assert parts["embedding"] == pytest.approx(expected, abs=EMBEDDING_LIMIT_KJ_MOL)
+    options = {"arm": "dynamic", "reciprocal_cutoff": 2.5}
+    published = AceFFRespSoluteForceTerm.from_artifact(
+        artifact, weights, config, include_reciprocal=False, **options
+    )
+    assert (published.include_reciprocal, published.reciprocal_cutoff) == (False, 2.5)
+    potential = _potential(positions.astype(np.float64), box, SOLUTE, charges, False)
+    expected = (model_charges[:, -1] - charges[SOLUTE]) @ potential
+    _, _, direct = _evaluate(published, positions, box)
+    assert direct["embedding"] == pytest.approx(expected, abs=EMBEDDING_LIMIT_KJ_MOL)
 
     events = []
     result = simulate_nve(
@@ -404,12 +464,12 @@ def hybrid(alanine, tmp_path_factory):
         model, alanine_conformers(), record["solute_indices"], record["solute_bonds"]
     )
 
-    def build(arm, charges=None):
+    def build(arm, charges=None, **options):
         return AceFFRespSoluteForceTerm.from_artifact(
-            artifact, weights, config, arm=arm, static_charges=charges
+            artifact, weights, config, arm=arm, static_charges=charges, **options
         )
 
-    return build, static, lambda x: tensornet2_resp_numpy_forward(raw, state, numbers, x)
+    return build, static, (raw, state, numbers)
 
 
 def _alanine_positions(alanine, geometry):
@@ -425,19 +485,38 @@ def _alanine_positions(alanine, geometry):
 
 @pytest.mark.data
 @pytest.mark.parametrize("geometry", ["original", "displaced"])
-@pytest.mark.parametrize("arm", ["static", "dynamic"])
-def test_gate_r3_forces_are_the_derivative_of_the_energy(alanine, hybrid, arm, geometry):
-    build, static, oracle = hybrid
+@pytest.mark.parametrize(("arm", "reciprocal"), CASES[1:], ids=CASE_IDS[1:])
+def test_gate_r3_forces_are_the_derivative_of_the_energy(
+    alanine, hybrid, arm, reciprocal, geometry
+):
+    build, static, inputs = hybrid
     box = np.asarray(alanine.cell_lengths, dtype=np.float64)
     classical = np.asarray(alanine.charges, dtype=np.float64)
     positions = _alanine_positions(alanine, geometry)
-    energy, start_charges = oracle(positions[SOLUTE])
+    energy, start_charges = tensornet2_resp_numpy_forward(*inputs, positions[SOLUTE])
     start_charges = start_charges[:, -1]
-    phi = direct_potential(positions, box, SOLUTE, classical, ALPHA)
-    term = build(arm, static if arm == "static" else None)
+    phi = _potential(positions, box, SOLUTE, classical, reciprocal)
+    options = {"include_reciprocal": reciprocal}
+    term = build(arm, static if arm == "static" else None, **options)
     _, forces, parts = _evaluate(term, positions, box)
     # Same charges, but held fixed. This leaves out the charge response.
-    _, without_response, _ = _evaluate(build("static", start_charges), positions, box)
+    _, without_response, _ = _evaluate(
+        build("static", start_charges, **options), positions, box
+    )
+    # The structure factor is linear in the atoms, so one moved atom updates it exactly.
+    others = np.arange(SOLUTE.size, len(positions))
+    structure = structure_factors(positions[others], classical[others], box, ALPHA)
+
+    def moved_potential(moved, atom):
+        potential = direct_potential(moved, box, SOLUTE, classical, ALPHA)
+        if not reciprocal:
+            return potential
+        axes, values = structure
+        if atom >= SOLUTE.size:
+            points = np.array([moved[atom], positions[atom]])
+            charges = classical[atom] * np.array([1.0, -1.0])
+            values = values + structure_factors(points, charges, box, ALPHA)[1]
+        return potential + potential_at(moved[SOLUTE], (axes, values))
 
     used = static if arm == "static" else start_charges
     embedding = float((used - classical[SOLUTE]) @ phi)
@@ -454,9 +533,9 @@ def test_gate_r3_forces_are_the_derivative_of_the_energy(alanine, hybrid, arm, g
             moved[atom, axis] += sign * step
             charges, model = start_charges, 0.0
             if atom < SOLUTE.size:
-                model, charges = oracle(moved[SOLUTE])
+                model, charges = tensornet2_resp_numpy_forward(*inputs, moved[SOLUTE])
                 model, charges = EV * model.item(), charges[:, -1]
-            potential = direct_potential(moved, box, SOLUTE, classical, ALPHA)
+            potential = moved_potential(moved, atom)
             difference = (static if arm == "static" else charges) - classical[SOLUTE]
             totals.append(model + difference @ potential)
             responses.append(charges @ phi)
@@ -483,6 +562,7 @@ def test_gate_r3_forces_are_the_derivative_of_the_energy(alanine, hybrid, arm, g
     _report(
         gate="R3",
         arm=arm,
+        include_reciprocal=reciprocal,
         geometry=geometry,
         solute_coordinates=3 * SOLUTE.size,
         water_coordinates=3 * water.size,
@@ -505,32 +585,71 @@ def test_gate_r3_forces_are_the_derivative_of_the_energy(alanine, hybrid, arm, g
 @pytest.mark.data
 @pytest.mark.reference
 @pytest.mark.parametrize("geometry", ["original", "displaced"])
-def test_gate_r4_missing_part_is_the_reciprocal_sum(alanine, hybrid, geometry):
-    """Two independent routes to the energy that the direct-space coupling leaves out.
+def test_gate_r4_coupling_is_the_full_ewald_energy(alanine, hybrid, geometry):
+    """The term against OpenMM, for energies and for the forces on all atoms.
 
-    Gate R4 itself is a measurement on ten frames. This checks that the measured
-    quantity is what the plan says it is.
+    The ten-frame record of gate R4 uses the same comparison.
     """
 
     pytest.importorskip("openmm")
-    _, static, oracle = hybrid
+    build, static, inputs = hybrid
     box = np.asarray(alanine.cell_lengths, dtype=np.float64)
     classical = np.asarray(alanine.charges, dtype=np.float64)
     positions = _alanine_positions(alanine, geometry)
-    rows = np.array([oracle(positions[SOLUTE])[1][:, -1], static]) - classical[SOLUTE]
-    full = np.array(OpenMMEwaldCoupling(box, SOLUTE, classical)(positions, rows))
-    direct = rows @ direct_potential(positions, box, SOLUTE, classical, ALPHA)
-    missing = rows @ reciprocal_potential(positions, box, SOLUTE, classical, ALPHA)
-    _report(
-        gate="R4",
-        geometry=geometry,
-        arms=["dynamic", "static"],
-        full_kj_mol=full.tolist(),
-        direct_kj_mol=direct.tolist(),
-        missing_kj_mol=(full - direct).tolist(),
-        reciprocal_sum_kj_mol=missing.tolist(),
+    charges = tensornet2_resp_numpy_forward(*inputs, positions[SOLUTE])[1][:, -1]
+    rows = np.array([charges, static]) - classical[SOLUTE]
+    full, pair_forces = OpenMMEwaldCoupling(box, SOLUTE, classical)(positions, rows)
+    potential = _potential(positions, box, SOLUTE, classical, True)
+    response = np.zeros_like(pair_forces)
+    response[0, SOLUTE] = EV * (
+        tensornet2_resp_numpy_forces(
+            *inputs, positions[SOLUTE], charge_cotangent=potential / EV, eps=1.0e-4
+        )
+        - tensornet2_resp_numpy_forces(*inputs, positions[SOLUTE], eps=1.0e-4)
     )
-    np.testing.assert_allclose(full - direct, missing, rtol=0, atol=EWALD_AGREEMENT_KJ_MOL)
+    control = build("control")
+    _, model_forces, _ = _evaluate(control, positions, box)
+
+    def at_alpha(alpha, arm, given):
+        # The cutoff grows with alpha, so every alpha keeps the same accuracy.
+        term = AceFFRespSoluteForceTerm(
+            control.model,
+            SOLUTE,
+            control._bonds,
+            atom_count=len(classical),
+            real_cutoff=REAL_CUTOFF,
+            units=MDUnitSystem(),
+            charges=classical,
+            alpha=alpha,
+            arm=arm,
+            static_charges=given,
+            reciprocal_cutoff=2.0 * alpha / ALPHA,
+        )
+        return _evaluate(term, positions, box)[2]["embedding"]
+
+    measured = {}
+    for index, arm in enumerate(("dynamic", "static")):
+        given = static if arm == "static" else None
+        _, forces, parts = _evaluate(build(arm, given), positions, box)
+        error = forces - model_forces - pair_forces[index] - response[index]
+        _, _, direct = _evaluate(build(arm, given, include_reciprocal=False), positions, box)
+        energies = [at_alpha(alpha, arm, given) for alpha in (0.25, ALPHA, 0.32)]
+        measured[arm] = {
+            "full_kj_mol": full[index],
+            "missing_kj_mol": full[index] - parts["embedding"],
+            "missing_without_reciprocal_kj_mol": full[index] - direct["embedding"],
+            "solute_force_error_ev_angstrom": np.abs(error[SOLUTE]).max() / EV,
+            "water_force_error_ev_angstrom": np.abs(error[SOLUTE.size :]).max() / EV,
+            "alpha_range_kj_mol": float(np.ptp(energies)),
+        }
+    _report(gate="R4", geometry=geometry, fp64_kj_mol=(rows @ potential).tolist(), **measured)
+    np.testing.assert_allclose(rows @ potential, full, rtol=0, atol=EWALD_AGREEMENT_KJ_MOL)
+    for values in measured.values():
+        assert abs(values["missing_kj_mol"]) <= R4_RESIDUAL_LIMIT_KJ_MOL
+        assert abs(values["missing_without_reciprocal_kj_mol"]) > 0.1
+        assert values["solute_force_error_ev_angstrom"] <= R4_FORCE_LIMIT_EV_ANGSTROM
+        assert values["water_force_error_ev_angstrom"] <= R4_FORCE_LIMIT_EV_ANGSTROM
+        assert values["alpha_range_kj_mol"] <= R4_ALPHA_LIMIT_KJ_MOL
 
 
 def _report(**values):

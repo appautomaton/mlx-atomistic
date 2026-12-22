@@ -4,13 +4,13 @@
 `AceFFSoluteForceTerm` supplies the replacement at run time with mechanical
 embedding. The solute keeps fixed classical charges for every interaction with
 its surroundings. `AceFFRespSoluteForceTerm` uses AceFF-2-RESP-1 and can replace
-those charges in the short-range solute-environment Coulomb energy.
+those charges in the Coulomb energy between the solute and its environment.
 """
 
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import mlx.core as mx
 import numpy as np
@@ -30,6 +30,12 @@ from mlx_atomistic.units import MDUnitSystem
 STRIP_SCHEMA = "mlx-atomistic.mlmm-solute-strip.v1"
 EMBEDDING_ARMS = ("control", "static", "dynamic")
 _NEUTRAL_LIMIT_E = 1.0e-3
+_RECIPROCAL_CUTOFF_PER_ANGSTROM = 2.0
+# Largest Gaussian weight exp(-k^2 / 4 alpha^2) that the reciprocal cutoff may drop. The
+# default cutoff reaches it at alpha 0.28 per Angstrom, where gate R4 checks the energy.
+_RECIPROCAL_TAIL_LIMIT = 3.0e-6
+# Forces on the solute and on its environment for given charge differences.
+_PartForces = Callable[[mx.array], tuple[mx.array, mx.array]]
 
 
 class SoluteGeometryError(ValueError):
@@ -278,10 +284,21 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
     """Add the AceFF-2-RESP-1 energy of one molecule and a charge correction.
 
     The classical system keeps its fixed solute charges in PME. This term adds the
-    vacuum energy of the solute and, for every solute atom ``i`` and every other atom
-    ``j`` at its nearest image, the short-range Coulomb energy of the charge difference::
+    vacuum energy of the solute and the periodic Coulomb energy ``dE`` between the charge
+    differences ``d_i = q_i - q_i_classical`` of the solute atoms ``i`` and the charges
+    ``q_j`` of all other atoms ``j``. It is an Ewald sum with two parts::
 
-        dE = k_e * sum_ij (q_i - q_i_classical) * q_j * erfc(alpha * r_ij) / r_ij
+        direct     = k_e * sum_ij d_i * q_j * erfc(alpha * r_ij) / r_ij
+        reciprocal = (4 pi k_e / V) * sum_k exp(-k^2 / (4 alpha^2)) / k^2
+                     * Re[conj(sum_i d_i exp(i k r_i)) * sum_j q_j exp(i k r_j)]
+
+    The direct sum takes every pair once, at its nearest image and without a cutoff. The
+    reciprocal sum runs over all nonzero lattice vectors up to ``reciprocal_cutoff``. It
+    has no background term, because the charge differences sum to zero. The total does
+    not depend on ``alpha`` while ``erfc(alpha * L / 2)`` is negligible for the shortest
+    box edge ``L``. With ``include_reciprocal=False`` the term keeps only the direct part,
+    which is the published formula. That value depends on ``alpha``. The solute's
+    interaction with its own periodic images keeps the classical charges.
 
     ``arm`` selects ``q_i``:
 
@@ -290,10 +307,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
     - ``"dynamic"`` uses the model charges at the current geometry. The forces then
       include the response of the charges to the solute coordinates.
 
-    The environment also receives forces from ``dE``. The pair sum has no cutoff.
-    ``erfc`` removes part of the interaction at every distance, and PME adds that part
-    back only for the classical charges. The value of ``dE`` therefore depends on
-    ``alpha``. The checks and limits of `AceFFSoluteForceTerm` apply here too.
+    The environment also receives forces from ``dE``. The checks and limits of
+    `AceFFSoluteForceTerm` apply here too.
     """
 
     def __init__(
@@ -309,6 +324,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         alpha: float,
         arm: str,
         static_charges: Sequence[float] | np.ndarray | None = None,
+        include_reciprocal: bool = True,
+        reciprocal_cutoff: float | None = None,
         name: str = "aceff_resp_solute",
     ) -> None:
         """Bind an AceFF-2-RESP-1 model to the solute atoms of a larger system.
@@ -326,6 +343,11 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             arm: ``"control"``, ``"static"`` or ``"dynamic"``.
             static_charges: Solute charges in model order for the static arm, for
                 example from `conformer_averaged_charges`. Other arms reject them.
+            include_reciprocal: Add the reciprocal part of ``dE``.
+            reciprocal_cutoff: Largest lattice vector in the inverse of the system's
+                length unit. Defaults to 2.0 per Angstrom, which is enough for
+                ``alpha`` up to 0.28 per Angstrom. A larger ``alpha`` needs a cutoff that
+                grows in proportion.
             name: Energy component label for MD diagnostics.
         """
 
@@ -346,6 +368,17 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             raise ValueError("static_charges are required by the static arm and only there")
         if not (np.isfinite(alpha) and alpha > 0.0):
             raise ValueError(f"alpha must be positive, got {alpha:g}")
+        if reciprocal_cutoff is None:
+            reciprocal_cutoff = _RECIPROCAL_CUTOFF_PER_ANGSTROM * self.length_scale
+        smallest_cutoff = 2.0 * alpha * np.sqrt(-np.log(_RECIPROCAL_TAIL_LIMIT))
+        if include_reciprocal and not 0.0 < reciprocal_cutoff < np.inf:
+            raise ValueError(f"reciprocal_cutoff must be positive, got {reciprocal_cutoff:g}")
+        if include_reciprocal and reciprocal_cutoff < smallest_cutoff:
+            msg = (
+                f"reciprocal_cutoff {reciprocal_cutoff:g} is too small for alpha {alpha:g}, "
+                f"use at least {smallest_cutoff:.4g}"
+            )
+            raise ValueError(msg)
         classical = np.asarray(charges, dtype=np.float64)
         if classical.shape != (self._atom_count,) or not np.all(np.isfinite(classical)):
             raise ValueError(f"charges must hold {self._atom_count} finite values")
@@ -353,6 +386,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
 
         self.arm = arm
         self.alpha = float(alpha)
+        self.include_reciprocal = bool(include_reciprocal)
+        self.reciprocal_cutoff = float(reciprocal_cutoff)
+        self._lattice: _ReciprocalLattice | None = None
         self.static_charges = None
         if static_charges is not None:
             frozen = np.asarray(static_charges, dtype=np.float64)
@@ -378,6 +414,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         *,
         arm: str,
         static_charges: Sequence[float] | np.ndarray | None = None,
+        include_reciprocal: bool = True,
+        reciprocal_cutoff: float | None = None,
         name: str = "aceff_resp_solute",
     ) -> AceFFRespSoluteForceTerm:
         """Build the term from an artifact whose solute was stripped.
@@ -390,6 +428,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             config: Validated AceFF-2-RESP-1 configuration.
             arm: ``"control"``, ``"static"`` or ``"dynamic"``.
             static_charges: Solute charges in model order for the static arm.
+            include_reciprocal: Add the reciprocal part of ``dE``.
+            reciprocal_cutoff: Largest lattice vector in the inverse of the artifact's
+                length unit. Defaults to 2.0 per Angstrom.
             name: Energy component label for MD diagnostics.
 
         Returns:
@@ -415,6 +456,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             alpha=float(alpha.item()),
             arm=arm,
             static_charges=static_charges,
+            include_reciprocal=include_reciprocal,
+            reciprocal_cutoff=reciprocal_cutoff,
             name=name,
         )
 
@@ -463,10 +506,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         if self.arm == "control":
             components = {"model": model_energy, "embedding": mx.zeros_like(model_energy)}
             return model_energy, forces, components
-        potential, unit_forces = self._environment_field(positions, self._cell_lengths(cell))
-        embedding, pair_forces = self._pair_energy_forces(
-            self.static_charges, potential, unit_forces, positions
-        )
+        potential, forces_at = self._coupling(positions, self._cell_lengths(cell))
+        difference = self.static_charges - self._classical_charges
+        embedding, pair_forces = mx.sum(difference * potential), forces_at(difference)
         components = {"model": model_energy, "embedding": embedding}
         return model_energy + embedding, forces + pair_forces, components
 
@@ -481,7 +523,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         lengths = self._cell_lengths(cell)
         molecule = self._unwrapped_solute(positions, lengths)
         self._require_within_cutoff(molecule, positions, lengths)
-        potential, unit_forces = self._environment_field(positions, lengths)
+        potential, forces_at = self._coupling(positions, lengths)
         # The potential is dE/dq and depends only on positions. As the cotangent of the
         # charges it gives the charge-response force in the model's own backward pass.
         output, model_forces = tensornet2_energy_forces(
@@ -493,23 +535,41 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             remove_ref_energy=True,
             charge_cotangent=potential / self.energy_scale,
         )
-        embedding, forces = self._pair_energy_forces(
-            output.final_charges[:, 0], potential, unit_forces, positions
-        )
+        difference = output.final_charges[:, 0] - self._classical_charges
+        embedding, forces = mx.sum(difference * potential), forces_at(difference)
         solute_forces = (self.length_scale * self.energy_scale) * model_forces
         model_energy = self.energy_scale * output.energy_interaction
         components = {"model": model_energy, "embedding": embedding}
         forces = forces.at[self._active].add(solute_forces)
         return model_energy + embedding, forces, components
 
-    def _environment_field(
+    def _coupling(
         self, positions: mx.array, lengths: mx.array
-    ) -> tuple[mx.array, mx.array]:
-        """Return the screened potential on each solute atom and its pair forces.
+    ) -> tuple[mx.array, Callable[[mx.array], mx.array]]:
+        """Return ``d(dE)/dq`` on each solute atom and the forces of ``dE``.
 
-        The potential has shape ``(n,)``. Entry ``(i, j)`` of the second array is the
-        force on solute atom ``i`` from environment atom ``j`` for unit charge on ``i``.
+        The forces come as a function of the charge differences and hold them fixed. The
+        potential is available before the model has computed the charges.
         """
+
+        parts = [self._direct_part(positions, lengths)]
+        if self.include_reciprocal:
+            parts.append(self._reciprocal_part(positions, lengths))
+
+        def forces_at(difference: mx.array) -> mx.array:
+            forces = mx.zeros_like(positions)
+            for _, part_forces in parts:
+                on_solute, on_environment = part_forces(difference)
+                forces = forces.at[self._active].add(on_solute)
+                forces = forces.at[self._environment].add(on_environment)
+            return forces
+
+        return sum(potential for potential, _ in parts), forces_at
+
+    def _direct_part(
+        self, positions: mx.array, lengths: mx.array
+    ) -> tuple[mx.array, _PartForces]:
+        """Return the screened nearest-image potential and its force function."""
 
         delta = positions[self._active][:, None] - positions[self._environment][None]
         delta = delta - lengths * mx.round(delta / lengths)
@@ -518,22 +578,99 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         pair_potential = self._sources * (1.0 - mx.erf(self.alpha * distance)) / distance
         gaussian = (2.0 * self.alpha / float(np.sqrt(np.pi))) * mx.exp(-(self.alpha**2) * r2)
         radial = (pair_potential + self._sources * gaussian) / r2
-        return mx.sum(pair_potential, axis=1), radial[..., None] * delta
+        # Force on solute atom i from environment atom j for unit charge on i.
+        unit_forces = radial[..., None] * delta
 
-    def _pair_energy_forces(
-        self,
-        solute_charges: mx.array,
-        potential: mx.array,
-        unit_forces: mx.array,
-        positions: mx.array,
+        def forces(difference: mx.array) -> tuple[mx.array, mx.array]:
+            pair_forces = difference[:, None, None] * unit_forces
+            return mx.sum(pair_forces, axis=1), -mx.sum(pair_forces, axis=0)
+
+        return mx.sum(pair_potential, axis=1), forces
+
+    def _reciprocal_part(
+        self, positions: mx.array, lengths: mx.array
+    ) -> tuple[mx.array, _PartForces]:
+        """Return the reciprocal-space potential and its force function."""
+
+        # The cell check returns the same array until it gets another cell object.
+        if self._lattice is None or self._lattice.lengths is not lengths:
+            self._lattice = _ReciprocalLattice(lengths, self.alpha, self.reciprocal_cutoff)
+        lattice = self._lattice
+        # Small phases keep their FP32 accuracy however far a molecule has moved.
+        wrapped = positions - lengths * mx.round(positions / lengths)
+        solute = lattice.waves(wrapped[self._active])
+        environment = lattice.waves(wrapped[self._environment])
+        potential, field = lattice.field(solute, lattice.density(environment, self._sources))
+
+        def forces(difference: mx.array) -> tuple[mx.array, mx.array]:
+            _, reaction = lattice.field(environment, lattice.density(solute, difference))
+            return difference[:, None] * field, self._sources[:, None] * reaction
+
+        return potential, forces
+
+
+class _ReciprocalLattice:
+    """Evaluate Ewald reciprocal-space fields between two sets of point charges.
+
+    On an orthorhombic cell ``exp(i k r)`` is a product of one factor for each axis. The
+    lattice is a grid of ``(kx, ky)`` rows and ``kz`` columns, so every sum over atoms or
+    lattice vectors is a matrix product. The vectors ``k`` and ``-k`` contribute equally.
+    The grid therefore holds one of each pair with twice its weight.
+    """
+
+    def __init__(self, lengths: mx.array, alpha: float, cutoff: float) -> None:
+        """Tabulate the lattice vectors and weights of one cell."""
+
+        self.lengths = lengths
+        edges = np.asarray(lengths, dtype=np.float64)
+        spacing = 2.0 * np.pi / edges
+        top = np.floor(cutoff / spacing).astype(int)
+        nx, ny, nz = np.meshgrid(
+            np.arange(top[0] + 1),
+            np.arange(-top[1], top[1] + 1),
+            np.arange(-top[2], top[2] + 1),
+            indexing="ij",
+        )
+        kx, ky, kz = nx * spacing[0], ny * spacing[1], nz * spacing[2]
+        k2 = kx**2 + ky**2 + kz**2
+        one_of_each_pair = (nx > 0) | ((nx == 0) & ((ny > 0) | ((ny == 0) & (nz > 0))))
+        used = one_of_each_pair & (k2 <= cutoff**2)
+        weights = np.zeros_like(k2)
+        weights[used] = 2.0 * np.exp(-k2[used] / (4.0 * alpha**2)) / k2[used]
+        weights *= 4.0 * np.pi / edges.prod()
+        rows = k2.shape[0] * k2.shape[1]
+        self._axes = tuple(
+            as_mx_array(values.astype(np.float32))
+            for values in (kx[:, 0, 0], ky[0, :, 0], kz[0, 0])
+        )
+        self._k_rows = as_mx_array(
+            np.stack([kx[:, :, 0].ravel(), ky[:, :, 0].ravel()], axis=1).astype(np.float32)
+        )
+        self._weights = as_mx_array(weights.reshape(rows, -1).astype(np.float32))
+
+    def waves(self, points: mx.array) -> tuple[mx.array, mx.array]:
+        """Return ``exp(i k r)`` of each point as its row factor and column factor."""
+
+        x, y, z = (mx.exp(1j * points[:, axis, None] * k) for axis, k in enumerate(self._axes))
+        return (x[:, :, None] * y[:, None]).reshape(points.shape[0], -1), z
+
+    def density(self, waves: tuple[mx.array, mx.array], charges: mx.array) -> mx.array:
+        """Return the weighted structure factor of point charges on the grid."""
+
+        rows, columns = waves
+        return self._weights * mx.matmul((charges[:, None] * rows).T, columns)
+
+    def field(
+        self, waves: tuple[mx.array, mx.array], density: mx.array
     ) -> tuple[mx.array, mx.array]:
-        """Return ``dE`` and its forces at fixed solute charges."""
+        """Return the potential of a density at each point and minus its gradient."""
 
-        difference = solute_charges - self._classical_charges
-        pair_forces = difference[:, None, None] * unit_forces
-        forces = mx.zeros_like(positions).at[self._active].add(mx.sum(pair_forces, axis=1))
-        forces = forces.at[self._environment].add(-mx.sum(pair_forces, axis=0))
-        return mx.sum(difference * potential), forces
+        rows, columns = (mx.conj(factor) for factor in waves)
+        terms = rows * mx.matmul(columns, density.T)
+        terms_z = rows * mx.matmul(columns, (density * self._axes[2]).T)
+        field_xy = -mx.matmul(mx.imag(terms), self._k_rows)
+        field_z = -mx.sum(mx.imag(terms_z), axis=1, keepdims=True)
+        return mx.sum(mx.real(terms), axis=1), mx.concatenate([field_xy, field_z], axis=1)
 
 
 def conformer_averaged_charges(
