@@ -24,6 +24,9 @@ COULOMB = 1389.3545764438198
 EV = 96.48533212331002
 # Gate R4: largest minus smallest value of the missing energy over the ten frames.
 R4_SPREAD_LIMIT_KJ_MOL = 1.0
+# Contraction orders that use matrix products. NumPy picks a much slower order by itself.
+STRUCTURE_ORDER = ["einsum_path", (0, 1), (0, 2), (0, 1)]
+POTENTIAL_ORDER = ["einsum_path", (2, 3), (1, 2), (0, 1)]
 # Gate R4 with the reciprocal part, set before its first run. The energy limit holds for
 # the FP32 term itself. The force limit is the one of gate R3.
 R4_RESIDUAL_LIMIT_KJ_MOL = 1.0e-4
@@ -86,7 +89,7 @@ def structure_factors(points, charges, box, alpha, cutoff=None):
     green = np.zeros_like(k2)
     green[inside] = np.exp(-k2[inside] / (4.0 * alpha**2)) / k2[inside]
     x, y, z = (np.exp(1.0j * np.outer(points[:, i], axis)) for i, axis in enumerate(axes))
-    values = np.einsum("j,ja,jb,jc->abc", charges, x, y, z, optimize=True)
+    values = np.einsum("j,ja,jb,jc->abc", charges, x, y, z, optimize=STRUCTURE_ORDER)
     return axes, 4.0 * np.pi * COULOMB / np.prod(box) * green * values
 
 
@@ -95,7 +98,7 @@ def potential_at(points, structure) -> np.ndarray:
 
     axes, values = structure
     x, y, z = (np.exp(-1.0j * np.outer(points[:, i], axis)) for i, axis in enumerate(axes))
-    return np.einsum("ia,ib,ic,abc->i", x, y, z, values, optimize=True).real
+    return np.einsum("ia,ib,ic,abc->i", x, y, z, values, optimize=POTENTIAL_ORDER).real
 
 
 def reciprocal_potential(positions, box, solute, charges, alpha, cutoff=None) -> np.ndarray:

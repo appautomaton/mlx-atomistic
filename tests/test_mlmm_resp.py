@@ -1,8 +1,9 @@
-"""Contract of the RESP-1 solute term and gates R3 and R4, on the CPU.
+"""Contract of the RESP-1 solute term and gates R3 to R5.
 
-The default tests use random weights. The gates use the released weights and need
-``--run-data``. Gate R4 also needs OpenMM and ``--run-reference``. All limits were written
-before the first run. Run with ``-s`` to print the measured values.
+The default tests use random weights on the CPU. The gates use the released weights and
+need ``--run-data``. Gate R4 also needs OpenMM and ``--run-reference``. Gate R5 runs on
+Metal and needs ``--run-gpu`` and ``MLX_ENABLE_TF32=0``. All limits were written before the
+first run. Run with ``-s`` to print the measured values.
 """
 
 import json
@@ -26,13 +27,16 @@ from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.mlmm import strip_solute_internal_terms
 from mlx_atomistic.tensornet2 import AceFFForceTerm, TensorNet2Config, TensorNet2Weights
 from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, MDUnitSystem
+from tests.helpers.metal import metal_device, require_strict_fp32
 from tests.helpers.mlmm_alanine import (
     ALPHA,
+    PLACEMENTS,
     REAL_CUTOFF,
     SOLUTE,
     artifact_from_disk,
     displaced_positions,
     load_full_system,
+    placed_positions,
     solute_atomic_numbers,
 )
 from tests.helpers.mlmm_resp import (
@@ -54,7 +58,14 @@ from tests.helpers.tensornet2_numpy_oracle import (
     tensornet2_resp_numpy_forces,
     tensornet2_resp_numpy_forward,
 )
-from tests.test_mlmm_hybrid_gates import FD_STEPS, _selected_water
+from tests.test_mlmm_hybrid_gates import (
+    FD_STEPS,
+    _assert_within_limits,
+    _classical,
+    _compare_with_rebuilds,
+    _selected_water,
+)
+from tests.test_mlmm_hybrid_gates import _evaluate as _evaluate_hybrid
 
 ENERGY_LIMIT_EV = 1.0e-5
 FORCE_LIMIT_EV_ANGSTROM = 5.0e-4
@@ -62,6 +73,8 @@ EMBEDDING_LIMIT_KJ_MOL = 5.0e-3
 # Without the charge response the forces must miss the reference by this factor.
 REJECTION_FACTOR = 10.0
 EWALD_AGREEMENT_KJ_MOL = 1.0e-3
+# Gate R5. A charge difference of 0.1 e turns this into the energy limit of gate R4.
+METAL_POTENTIAL_LIMIT_KJ_MOL_E = 1.0e-3
 
 BOX = np.array([30.0, 32.0, 34.0])
 ATOM_COUNT = 40
@@ -176,6 +189,21 @@ def _potential(positions, box, solute, charges, reciprocal):
 @pytest.mark.parametrize("length", [1.0, 0.1], ids=["angstrom", "nanometer"])
 @pytest.mark.parametrize(("arm", "reciprocal"), CASES, ids=CASE_IDS)
 def test_energy_and_forces_match_fp64(synthetic, solute, system, frozen, arm, reciprocal, length):
+    _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("length", [1.0, 0.1], ids=["angstrom", "nanometer"])
+@pytest.mark.parametrize(("arm", "reciprocal"), CASES, ids=CASE_IDS)
+def test_gate_r5_metal_energy_and_forces_match_fp64(
+    synthetic, solute, system, frozen, arm, reciprocal, length, monkeypatch
+):
+    require_strict_fp32()
+    with metal_device(monkeypatch):
+        _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length)
+
+
+def _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length):
     _, _, raw, state = synthetic
     stored = (length * system[0]).astype(np.float32)
     options = {"static_charges": frozen} if arm == "static" else {}
@@ -450,13 +478,17 @@ def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
 
 
 @pytest.fixture(scope="module")
-def hybrid(alanine, tmp_path_factory):
-    """Return the stripped artifact, the weights and the static charges."""
-
-    config, weights, raw, state = load_resp1()
-    artifact = artifact_from_disk(
+def artifact(alanine, tmp_path_factory):
+    return artifact_from_disk(
         strip_solute_internal_terms(alanine, SOLUTE), tmp_path_factory.mktemp("stripped")
     )
+
+
+@pytest.fixture(scope="module")
+def hybrid(alanine, artifact):
+    """Return a builder for the term, the static charges and the FP64 model inputs."""
+
+    config, weights, raw, state = load_resp1()
     numbers = solute_atomic_numbers(alanine)
     model = AceFFForceTerm(weights, config, numbers, coulomb_cutoff=None, remove_ref_energy=True)
     record = artifact.metadata["protocol_metadata"]["mlmm"]
@@ -650,6 +682,96 @@ def test_gate_r4_coupling_is_the_full_ewald_energy(alanine, hybrid, geometry):
         assert values["solute_force_error_ev_angstrom"] <= R4_FORCE_LIMIT_EV_ANGSTROM
         assert values["water_force_error_ev_angstrom"] <= R4_FORCE_LIMIT_EV_ANGSTROM
         assert values["alpha_range_kj_mol"] <= R4_ALPHA_LIMIT_KJ_MOL
+
+
+# --- Gate R5: Metal ----------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def cpu_results(alanine, artifact, hybrid):
+    """Return a function that evaluates each geometry and arm once on the CPU."""
+
+    build, static, _ = hybrid
+    results = {}
+
+    def evaluate(geometry, arm):
+        if (geometry, arm) not in results:
+            positions = _alanine_positions(
+                alanine, "displaced" if geometry == "corner" else geometry
+            )
+            if geometry == "corner":
+                box = np.asarray(alanine.cell_lengths, dtype=np.float64)
+                positions = placed_positions(positions, box, PLACEMENTS["corner"])
+            term = build(arm, static if arm == "static" else None)
+            results[geometry, arm] = (
+                positions,
+                _evaluate_hybrid(_classical(artifact), term, positions),
+            )
+        return results[geometry, arm]
+
+    return evaluate
+
+
+@pytest.mark.data
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["mlx_cell_pairs", "mlx_cell_tiles", "mlx_interaction32"])
+@pytest.mark.parametrize("geometry", ["original", "displaced", "corner"])
+@pytest.mark.parametrize("arm", ["control", "static", "dynamic"])
+def test_gate_r5_metal_matches_the_cpu(
+    artifact, hybrid, cpu_results, arm, geometry, backend, monkeypatch
+):
+    """The protocol and limits of gate 7 for every arm on every neighbor list."""
+
+    require_strict_fp32()
+    build, static, _ = hybrid
+    positions, expected = cpu_results(geometry, arm)
+    with metal_device(monkeypatch):
+        term = build(arm, static if arm == "static" else None)
+        measured = _compare_with_rebuilds(
+            _classical(artifact), term, positions, backend, expected
+        )
+    _report(gate="R5", arm=arm, geometry=geometry, backend=backend, **measured)
+    _assert_within_limits(measured)
+
+
+@pytest.mark.data
+@pytest.mark.gpu
+def test_gate_r5_reciprocal_lattice_on_metal(alanine, hybrid, monkeypatch):
+    """Complex exponentials and matrix products at the size of the real system."""
+
+    require_strict_fp32()
+    build, static, _ = hybrid
+    box = np.asarray(alanine.cell_lengths, dtype=np.float64)
+    classical = np.asarray(alanine.charges, dtype=np.float64)
+    positions = _alanine_positions(alanine, "displaced")
+    difference = (static - classical[SOLUTE]).astype(np.float32)
+
+    def evaluate():
+        cell = Cell.orthorhombic(box)
+        term = build("static", static)
+        potential, forces = term._reciprocal_part(
+            mx.array(positions.astype(np.float32)), term._cell_lengths(cell)
+        )
+        parts = (potential, *forces(mx.array(difference)))
+        return [np.asarray(part, dtype=np.float64) for part in parts]
+
+    on_cpu = evaluate()
+    with metal_device(monkeypatch):
+        on_metal = evaluate()
+    # The same lattice cutoff leaves rounding as the only difference.
+    expected = reciprocal_potential(positions, box, SOLUTE, classical, ALPHA, cutoff=2.0)
+    errors = {
+        "potential_metal": np.abs(on_metal[0] - expected).max(),
+        "potential_cpu": np.abs(on_cpu[0] - expected).max(),
+        "solute_force_ev_angstrom": np.abs(on_metal[1] - on_cpu[1]).max() / EV,
+        "water_force_ev_angstrom": np.abs(on_metal[2] - on_cpu[2]).max() / EV,
+    }
+    _report(gate="R5", check="reciprocal lattice", **errors)
+    assert np.abs(expected).max() > 1.0
+    assert np.abs(on_cpu[2]).max() / EV > 10.0 * FORCE_LIMIT_EV_ANGSTROM
+    assert errors["potential_metal"] <= METAL_POTENTIAL_LIMIT_KJ_MOL_E
+    assert errors["solute_force_ev_angstrom"] <= FORCE_LIMIT_EV_ANGSTROM
+    assert errors["water_force_ev_angstrom"] <= FORCE_LIMIT_EV_ANGSTROM
 
 
 def _report(**values):

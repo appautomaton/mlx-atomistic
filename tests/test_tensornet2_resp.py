@@ -27,6 +27,7 @@ from mlx_atomistic.tensornet2 import (
     tensornet2_energy_forces,
 )
 from mlx_atomistic.units import MDUnitSystem
+from tests.helpers.metal import metal_device, require_strict_fp32
 from tests.helpers.tensornet2_numpy_oracle import (
     make_synthetic_resp_fixture,
     make_synthetic_tensornet2_fixture,
@@ -178,6 +179,19 @@ def test_oracle_still_gives_the_frozen_values(name):
 @pytest.mark.data
 @pytest.mark.parametrize("name", MOLECULES)
 def test_released_weights_match_the_frozen_oracle(name):
+    _check_frozen_oracle(name)
+
+
+@pytest.mark.data
+@pytest.mark.gpu
+@pytest.mark.parametrize("name", MOLECULES)
+def test_gate_r5_metal_matches_the_frozen_oracle(name, monkeypatch):
+    require_strict_fp32()
+    with metal_device(monkeypatch):
+        _check_frozen_oracle(name)
+
+
+def _check_frozen_oracle(name):
     bundle = _bundle(*_package("aceff_2_resp_1"))
     molecule = MOLECULES[name]
     z, x = molecule["atomic_numbers"], molecule["positions_angstrom"]

@@ -1,9 +1,17 @@
 """Run part of a test on Metal and restore the CPU default afterwards."""
 
+import os
 from contextlib import contextmanager
 
 import mlx.core as mx
 import pytest
+
+
+def require_strict_fp32() -> None:
+    """Skip a test unless MLX was started without the faster TF32 matrix products."""
+
+    if os.environ.get("MLX_ENABLE_TF32") != "0":
+        pytest.skip("start pytest with MLX_ENABLE_TF32=0 to run this Metal gate")
 
 
 @contextmanager
