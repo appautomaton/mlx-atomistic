@@ -20,7 +20,7 @@ from mlx_atomistic.constraints import (
     CompositeConstraints,
     DistanceConstraints,
     SettleWaterConstraints,
-    _project_constraint_positions_unchecked,
+    _constraint_step_displacement,
     _ShakeClusterConstraints,
 )
 from mlx_atomistic.core import Cell
@@ -739,12 +739,12 @@ def test_unchecked_constraint_projection_skips_error_graph_and_matches_checked_p
     assert calls["shake"] > 0
 
     calls.update(settle=0, shake=0)
-    unchecked = _project_constraint_positions_unchecked(
+    unchecked = predicted + _constraint_step_displacement(
         constraints,
+        reference,
         predicted,
         masses,
         cell,
-        reference_positions=reference,
     )
     assert calls == {"settle": 0, "shake": 0}
     mx.eval(checked, unchecked, error)

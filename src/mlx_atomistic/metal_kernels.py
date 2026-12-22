@@ -5219,6 +5219,10 @@ _SMALL_CONSTRAINT_CLUSTER_VELOCITY_SOURCE = r"""
     }
 """
 
+# Newton steps for the rigid-water impulses. The error squares in each step, so three
+# reach the FP32 limit for any time step that keeps the dynamics stable.
+_SETTLE_NEWTON_ITERATIONS = 3
+
 _SETTLE_WATER_POSITION_SOURCE = r"""
     uint water = thread_position_in_grid.x;
     if (water >= (uint)params[0]) {
@@ -5228,6 +5232,7 @@ _SETTLE_WATER_POSITION_SOURCE = r"""
     int hydrogen_a = waters[3 * water + 1];
     int hydrogen_b = waters[3 * water + 2];
     int periodic = params[1];
+    int iterations = params[2];
 
     float3 reference_o = constraint_load3(reference_positions, oxygen);
     float3 reference_a = constraint_load3(reference_positions, hydrogen_a);
@@ -5235,96 +5240,61 @@ _SETTLE_WATER_POSITION_SOURCE = r"""
     float3 predicted_o = constraint_load3(predicted_positions, oxygen);
     float3 predicted_a = constraint_load3(predicted_positions, hydrogen_a);
     float3 predicted_b = constraint_load3(predicted_positions, hydrogen_b);
-    float3 old_b = constraint_minimum_image(reference_a - reference_o, box, periodic);
-    float3 old_c = constraint_minimum_image(reference_b - reference_o, box, periodic);
-    float3 step_o = constraint_minimum_image(predicted_o - reference_o, box, periodic);
-    float3 step_a = constraint_minimum_image(predicted_a - reference_a, box, periodic);
-    float3 step_b = constraint_minimum_image(predicted_b - reference_b, box, periodic);
+    float3 old_a = constraint_minimum_image(reference_o - reference_a, box, periodic);
+    float3 old_b = constraint_minimum_image(reference_o - reference_b, box, periodic);
+    float3 old_h = constraint_minimum_image(reference_a - reference_b, box, periodic);
+    float3 new_a = constraint_minimum_image(predicted_o - predicted_a, box, periodic);
+    float3 new_b = constraint_minimum_image(predicted_o - predicted_b, box, periodic);
+    float3 new_h = constraint_minimum_image(predicted_a - predicted_b, box, periodic);
 
-    float mass_o = masses[oxygen];
-    float mass_a = masses[hydrogen_a];
-    float mass_b = masses[hydrogen_b];
-    float total_mass = mass_o + mass_a + mass_b;
-    float3 center = (
-        mass_o * step_o
-        + mass_a * (old_b + step_a)
-        + mass_b * (old_c + step_b)
-    ) / total_mass;
-    float3 centered_o = step_o - center;
-    float3 centered_a = old_b + step_a - center;
-    float3 centered_b = old_c + step_b - center;
+    float inverse_o = 1.0f / masses[oxygen];
+    float inverse_a = 1.0f / masses[hydrogen_a];
+    float inverse_b = 1.0f / masses[hydrogen_b];
+    float target_oh = geometry[0] * geometry[0];
+    float target_hh = geometry[1] * geometry[1];
 
-    float3 axis_z = constraint_safe_normalize(cross(old_b, old_c));
-    float3 axis_x = constraint_safe_normalize(cross(centered_o, axis_z));
-    float3 axis_y = constraint_safe_normalize(cross(axis_z, axis_x));
-    float old_b_x = dot(old_b, axis_x);
-    float old_b_y = dot(old_b, axis_y);
-    float old_c_x = dot(old_c, axis_x);
-    float old_c_y = dot(old_c, axis_y);
-    float centered_o_z = dot(centered_o, axis_z);
-    float centered_a_x = dot(centered_a, axis_x);
-    float centered_a_y = dot(centered_a, axis_y);
-    float centered_a_z = dot(centered_a, axis_z);
-    float centered_b_x = dot(centered_b, axis_x);
-    float centered_b_y = dot(centered_b, axis_y);
-    float centered_b_z = dot(centered_b, axis_z);
-
-    float half_hh = 0.5f * geometry[1];
-    float oxygen_to_h_axis = sqrt(max(geometry[0] * geometry[0] - half_hh * half_hh, 0.0f));
-    float oxygen_radius = oxygen_to_h_axis * (mass_a + mass_b) / total_mass;
-    float hydrogen_radius = oxygen_to_h_axis - oxygen_radius;
-    float sin_phi = clamp(centered_o_z / oxygen_radius, -1.0f, 1.0f);
-    float cos_phi = sqrt(max(1.0f - sin_phi * sin_phi, 0.0f));
-    float sin_psi = clamp(
-        (centered_a_z - centered_b_z) / max(2.0f * half_hh * cos_phi, 1.0e-20f),
-        -1.0f,
-        1.0f
-    );
-    float cos_psi = sqrt(max(1.0f - sin_psi * sin_psi, 0.0f));
-
-    float oxygen_y = oxygen_radius * cos_phi;
-    float hydrogen_x = -half_hh * cos_psi;
-    float hydrogen_a_y = -hydrogen_radius * cos_phi - half_hh * sin_psi * sin_phi;
-    float hydrogen_b_y = -hydrogen_radius * cos_phi + half_hh * sin_psi * sin_phi;
-    float hydrogen_x_squared = hydrogen_x * hydrogen_x;
-    float current_hh_squared = 4.0f * hydrogen_x_squared
-        + (hydrogen_a_y - hydrogen_b_y) * (hydrogen_a_y - hydrogen_b_y)
-        + (centered_a_z - centered_b_z) * (centered_a_z - centered_b_z);
-    float delta_x = 2.0f * hydrogen_x + sqrt(max(
-        4.0f * hydrogen_x_squared - current_hh_squared + geometry[1] * geometry[1],
-        0.0f
-    ));
-    hydrogen_x -= 0.5f * delta_x;
-
-    float alpha = hydrogen_x * (old_b_x - old_c_x)
-        + old_b_y * hydrogen_a_y + old_c_y * hydrogen_b_y;
-    float beta = hydrogen_x * (old_c_y - old_b_y)
-        + old_b_x * hydrogen_a_y + old_c_x * hydrogen_b_y;
-    float gamma = old_b_x * centered_a_y - centered_a_x * old_b_y
-        + old_c_x * centered_b_y - centered_b_x * old_c_y;
-    float alpha_beta_squared = alpha * alpha + beta * beta;
-    float sin_theta = (
-        alpha * gamma - beta * sqrt(max(alpha_beta_squared - gamma * gamma, 0.0f))
-    ) / max(alpha_beta_squared, 1.0e-20f);
-    sin_theta = clamp(sin_theta, -1.0f, 1.0f);
-    float cos_theta = sqrt(max(1.0f - sin_theta * sin_theta, 0.0f));
-
-    float oxygen_x = -oxygen_y * sin_theta;
-    oxygen_y *= cos_theta;
-    float hydrogen_a_x = hydrogen_x * cos_theta - hydrogen_a_y * sin_theta;
-    hydrogen_a_y = hydrogen_x * sin_theta + hydrogen_a_y * cos_theta;
-    float hydrogen_b_x = -hydrogen_x * cos_theta - hydrogen_b_y * sin_theta;
-    hydrogen_b_y = -hydrogen_x * sin_theta + hydrogen_b_y * cos_theta;
-
-    float3 projected_o = reference_o + center
-        + oxygen_x * axis_x + oxygen_y * axis_y + centered_o_z * axis_z;
-    float3 projected_a = reference_o + center
-        + hydrogen_a_x * axis_x + hydrogen_a_y * axis_y + centered_a_z * axis_z;
-    float3 projected_b = reference_o + center
-        + hydrogen_b_x * axis_x + hydrogen_b_y * axis_y + centered_b_z * axis_z;
-    float3 delta_o = projected_o - predicted_o;
-    float3 delta_a = projected_a - predicted_a;
-    float3 delta_b = projected_b - predicted_b;
+    // Impulses act along the old bonds. Every displacement is a sum of small
+    // products, so its rounding does not depend on the size of the coordinates.
+    float3 multipliers = float3(0.0f);
+    float3 delta_o = float3(0.0f);
+    float3 delta_a = float3(0.0f);
+    float3 delta_b = float3(0.0f);
+    for (int iteration = 0; iteration < iterations; iteration++) {
+        float3 bond_a = new_a + (delta_o - delta_a);
+        float3 bond_b = new_b + (delta_o - delta_b);
+        float3 bond_h = new_h + (delta_a - delta_b);
+        float3 row_0 = 2.0f * float3(
+            (inverse_o + inverse_a) * dot(bond_a, old_a),
+            inverse_o * dot(bond_a, old_b),
+            -inverse_a * dot(bond_a, old_h)
+        );
+        float3 row_1 = 2.0f * float3(
+            inverse_o * dot(bond_b, old_a),
+            (inverse_o + inverse_b) * dot(bond_b, old_b),
+            inverse_b * dot(bond_b, old_h)
+        );
+        float3 row_2 = 2.0f * float3(
+            -inverse_a * dot(bond_h, old_a),
+            inverse_b * dot(bond_h, old_b),
+            (inverse_a + inverse_b) * dot(bond_h, old_h)
+        );
+        float3 error = float3(
+            target_oh - dot(bond_a, bond_a),
+            target_oh - dot(bond_b, bond_b),
+            target_hh - dot(bond_h, bond_h)
+        );
+        float3 cross_12 = cross(row_1, row_2);
+        float determinant = dot(row_0, cross_12);
+        float safe_determinant = fabs(determinant) > 1.0e-20f ? determinant : 1.0f;
+        multipliers += (
+            error.x * cross_12
+            + error.y * cross(row_2, row_0)
+            + error.z * cross(row_0, row_1)
+        ) / safe_determinant;
+        delta_o = inverse_o * (multipliers.x * old_a + multipliers.y * old_b);
+        delta_a = inverse_a * (multipliers.z * old_h - multipliers.x * old_a);
+        delta_b = -inverse_b * (multipliers.y * old_b + multipliers.z * old_h);
+    }
     uint output = 9 * water;
     deltas[output + 0] = delta_o.x;
     deltas[output + 1] = delta_o.y;
@@ -7201,7 +7171,7 @@ def _small_constraint_cluster_velocity_kernel():
 
 
 def _settle_water_position_kernel():
-    """Return the cached analytical SETTLE position kernel."""
+    """Return the cached rigid-water position kernel."""
 
     global _settle_water_position_kernel_singleton
     if _settle_water_position_kernel_singleton is None:
@@ -8383,7 +8353,7 @@ def _settle_water_position_deltas(
     hh_distance: float,
     periodic: bool,
 ) -> mx.array:
-    """Return analytical SETTLE position deltas from one Metal dispatch."""
+    """Return rigid-water position deltas from one Metal dispatch."""
 
     reference_positions = as_mx_array(reference_positions, dtype=mx.float32)
     predicted_positions = as_mx_array(predicted_positions, dtype=mx.float32)
@@ -8417,7 +8387,10 @@ def _settle_water_position_deltas(
             waters,
             mx.array([oh_distance, hh_distance], dtype=mx.float32),
             box_lengths,
-            mx.array([water_count, int(periodic)], dtype=mx.int32),
+            mx.array(
+                [water_count, int(periodic), _SETTLE_NEWTON_ITERATIONS],
+                dtype=mx.int32,
+            ),
         ],
         output_shapes=[(water_count, 3, 3)],
         output_dtypes=[mx.float32],

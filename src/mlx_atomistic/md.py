@@ -52,7 +52,7 @@ from mlx_atomistic.constraints import (
     CompositeConstraints,
     DistanceConstraints,
     SettleWaterConstraints,
-    _project_constraint_positions_unchecked,
+    _constraint_step_displacement,
 )
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import (
@@ -1299,43 +1299,59 @@ def _constraint_profile_name(constraint: object, operation: str) -> str:
     return f"{family}_{operation}"
 
 
-def _profile_constraint_positions(
+def _constrained_position_step(
     constraints: object,
+    reference_positions: mx.array,
     predicted_positions: mx.array,
     masses: mx.array,
     cell: Cell | None,
-    profiler: _ExclusiveRouteProfiler,
     *,
-    reference_positions: mx.array | None = None,
-    validate: bool = True,
+    validate: bool,
+    profiler: _ExclusiveRouteProfiler | None = None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Constrain one thermostatted drift.
+
+    Returns the constrained positions, the displacement that produced them and the
+    largest constraint error. The error is zero unless ``validate`` is set. RATTLE
+    adds the displacement over the time step to the drift velocity.
+    """
+
+    started = None if profiler is None else profiler.start()
+    displacement = _constraint_step_displacement(
+        constraints,
+        reference_positions,
+        predicted_positions,
+        masses,
+        cell,
+    )
+    constrained = predicted_positions + displacement
+    error = (
+        constraints.max_error(constrained, cell)
+        if validate
+        else _zero_constraint_error(constrained)
+    )
+    if profiler is not None:
+        profiler.finish(
+            _constraint_profile_name(constraints, "position"),
+            started,
+            constrained,
+            displacement,
+            error,
+        )
+    return constrained, displacement, error
+
+
+def _profile_constraint_positions(
+    constraints: object,
+    positions: mx.array,
+    masses: mx.array,
+    cell: Cell | None,
+    profiler: _ExclusiveRouteProfiler,
 ) -> tuple[mx.array, mx.array]:
-    """Apply the production position-constraint route behind one profile barrier."""
+    """Constrain the starting positions behind one profile barrier."""
 
     started = profiler.start()
-    if validate:
-        step_projector = getattr(constraints, "apply_position_step", None)
-        if reference_positions is None or step_projector is None:
-            constrained, error = constraints.apply_positions(
-                predicted_positions,
-                masses,
-                cell,
-            )
-        else:
-            constrained, error = step_projector(
-                reference_positions,
-                predicted_positions,
-                masses,
-                cell,
-            )
-    else:
-        constrained = _project_constraint_positions_unchecked(
-            constraints,
-            predicted_positions,
-            masses,
-            cell,
-            reference_positions=reference_positions,
-        )
-        error = _zero_constraint_error(constrained)
+    constrained, error = constraints.apply_positions(positions, masses, cell)
     profiler.finish(
         _constraint_profile_name(constraints, "position"),
         started,
@@ -2796,24 +2812,27 @@ def simulate_nve(
             final=local_step == config.steps,
         )
         velocities_half = state.velocities + half_dt_acc_scale * state.forces
-        next_positions = state.positions + config.dt * velocities_half
+        drift = config.dt * velocities_half
+        if constraints is not None:
+            constraint_displacement = _constraint_step_displacement(
+                constraints,
+                state.positions,
+                state.positions + drift,
+                masses,
+                cell,
+            )
+            # Adding both parts first rounds the stored positions once. A second
+            # rounding would heat rigid water at small time steps.
+            drift = drift + constraint_displacement
+            velocities_half = velocities_half + constraint_displacement / config.dt
+        next_positions = state.positions + drift
         if cell is not None and config.wrap_positions:
             next_positions = cell.wrap(next_positions)
-        constraint_error = zero_constraint_error
-        if constraints is not None:
-            if diagnostic_step:
-                next_positions, constraint_error = constraints.apply_positions(
-                    next_positions,
-                    masses,
-                    cell,
-                )
-            else:
-                next_positions = _project_constraint_positions_unchecked(
-                    constraints,
-                    next_positions,
-                    masses,
-                    cell,
-                )
+        constraint_error = (
+            constraints.max_error(next_positions, cell)
+            if constraints is not None and diagnostic_step
+            else zero_constraint_error
+        )
 
         eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
         speculative_submission = None
@@ -4019,44 +4038,19 @@ def _simulate_nvt(
                 key,
             )
         if constraints is not None:
-            unconstrained_positions = next_positions
-            step_projector = getattr(constraints, "apply_position_step", None)
-            if route_profiler is not None:
-                next_positions, constraint_error = _profile_constraint_positions(
+            next_positions, constraint_displacement, constraint_error = (
+                _constrained_position_step(
                     constraints,
-                    next_positions,
-                    masses,
-                    cell,
-                    route_profiler,
-                    reference_positions=state.positions,
-                    validate=validate_constraint_step,
-                )
-            elif not validate_constraint_step:
-                next_positions = _project_constraint_positions_unchecked(
-                    constraints,
-                    next_positions,
-                    masses,
-                    cell,
-                    reference_positions=state.positions,
-                )
-            elif step_projector is None:
-                next_positions, constraint_error = constraints.apply_positions(
-                    next_positions,
-                    masses,
-                    cell,
-                )
-            else:
-                next_positions, constraint_error = step_projector(
                     state.positions,
                     next_positions,
                     masses,
                     cell,
+                    validate=validate_constraint_step,
+                    profiler=route_profiler,
                 )
-            position_correction = next_positions - unconstrained_positions
-            if cell is not None:
-                position_correction = cell.minimum_image(position_correction)
+            )
             velocity_before_final_kick = (
-                velocity_before_final_kick + position_correction / config.dt
+                velocity_before_final_kick + constraint_displacement / config.dt
             )
             if route_profiler is None:
                 velocity_before_final_kick = pre_force_velocity_projector(

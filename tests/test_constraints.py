@@ -7,7 +7,7 @@ from mlx_atomistic.constraints import (
     CompositeConstraints,
     DistanceConstraints,
     SettleWaterConstraints,
-    _project_constraint_positions_unchecked,
+    _constraint_step_displacement,
     _ShakeClusterConstraints,
 )
 from mlx_atomistic.core import Cell
@@ -434,11 +434,11 @@ def test_unchecked_settle_projection_matches_checked_cpu_positions():
         predicted,
         masses,
     )
-    unchecked = _project_constraint_positions_unchecked(
+    unchecked = predicted + _constraint_step_displacement(
         constraints,
+        reference,
         predicted,
         masses,
-        reference_positions=reference,
     )
     mx.eval(checked, unchecked, error)
 

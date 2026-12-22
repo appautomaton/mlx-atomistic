@@ -53,8 +53,8 @@ boolean or null cutoff blocks the artifact.
 Prepared trajectories and checkpoints keep the requested
 `constraint_max_iterations` and record the solver configuration in
 `constraint_solver_report`. The report lists the constraint count and
-effective iteration limit for each position solver. SETTLE is analytic
-and has no iteration limit. The SHAKE cluster solver and the remaining
+effective iteration limit for each position solver. SETTLE always takes
+three Newton steps, so it has no configurable limit. The SHAKE cluster solver and the remaining
 distance solver in a partitioned system cap the requested limit at eight.
 A standalone distance solver keeps the requested limit. These are
 configured limits. They do not measure iterations taken to converge.

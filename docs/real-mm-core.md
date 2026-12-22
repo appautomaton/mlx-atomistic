@@ -62,8 +62,9 @@ automatically promotes eligible systems to the 32-atom Metal interaction engine
 
 `DistanceConstraints`, `SettleWaterConstraints`, and `CompositeConstraints`
 enforce rigid bonds and rigid water geometry with iterative position and
-velocity projection and analytical SETTLE for O-H-H water triangles. Dense
-`constraint_max_error` diagnostics track residuals on every step.
+velocity projection and a three-step Newton SETTLE solve for O-H-H water
+triangles. Dense `constraint_max_error` diagnostics track residuals on every
+step.
 
 Available integrators and ensembles:
 
