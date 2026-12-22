@@ -116,7 +116,7 @@ established MLX implementation.
 
 Constraint topology is partitioned once:
 
-- rigid water uses analytical SETTLE;
+- rigid water uses a dedicated SETTLE kernel for each molecule;
 - artifacts without molecule identifiers recover rigid water only when the
   water mask and constraint graph prove a complete set of disjoint O-H-H
   triangles; ambiguous graphs fail closed to the existing generic route;

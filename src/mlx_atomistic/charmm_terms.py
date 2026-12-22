@@ -88,6 +88,26 @@ def _all_pairs(count: int) -> mx.array:
     return mx.array(pairs, dtype=mx.int32)
 
 
+def _signed_dihedral_angle(
+    delta_ab: mx.array,
+    delta_bc: mx.array,
+    cross_ab_bc: mx.array,
+    cross_bc_cd: mx.array,
+) -> mx.array:
+    """Return the signed torsion angle in radians, exact at planar geometries.
+
+    An arccos of the cosine loses its slope at 0 and 180 degrees, where FP32
+    cannot resolve the angle. The two-argument arctangent keeps full precision
+    there. ``delta_bc`` points from the third atom to the second one.
+    """
+
+    sine = _norm(delta_bc) * mx.sum(delta_ab * cross_bc_cd, axis=-1)
+    cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1)
+    # Collinear atoms have no torsion angle. Return zero with a finite gradient.
+    undefined = (sine == 0.0) & (cosine == 0.0)
+    return mx.arctan2(sine, mx.where(undefined, 1.0, cosine))
+
+
 def _dihedral_angles(
     positions: mx.array,
     atoms: mx.array,
@@ -107,13 +127,7 @@ def _dihedral_angles(
 
     cross_ab_bc = _cross(delta_ab, delta_bc)
     cross_bc_cd = _cross(delta_bc, delta_cd)
-    cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1) / (
-        _norm(cross_ab_bc) * _norm(cross_bc_cd)
-    )
-    cosine = mx.clip(cosine, -0.999999, 0.999999)
-    angle = mx.arccos(cosine)
-    sign = mx.where(mx.sum(delta_ab * cross_bc_cd, axis=-1) < 0.0, -1.0, 1.0)
-    return angle * sign
+    return _signed_dihedral_angle(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
 
 
 def _periodic_spline_derivatives(values: np.ndarray, *, axis: int) -> np.ndarray:

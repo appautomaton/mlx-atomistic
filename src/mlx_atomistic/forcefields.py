@@ -28,6 +28,9 @@ from mlx_atomistic.charmm_terms import (
 from mlx_atomistic.charmm_terms import (
     CHARMMUreyBradleyPotential as CHARMMUreyBradleyPotential,
 )
+from mlx_atomistic.charmm_terms import (
+    _signed_dihedral_angle,
+)
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.custom_force import (
     CustomForcePotential as CustomForcePotential,
@@ -614,13 +617,8 @@ class PeriodicDihedralPotential:
 
         cross_ab_bc = _cross(delta_ab, delta_bc)
         cross_bc_cd = _cross(delta_bc, delta_cd)
-        cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1) / (
-            _norm(cross_ab_bc) * _norm(cross_bc_cd)
-        )
-        cosine = mx.clip(cosine, -0.999999, 0.999999)
-        angle = mx.arccos(cosine)
-        sign = mx.where(mx.sum(delta_ab * cross_bc_cd, axis=-1) < 0.0, -1.0, 1.0)
-        return angle * sign, delta_ab, delta_bc, delta_cd
+        phi = _signed_dihedral_angle(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
+        return phi, delta_ab, delta_bc, delta_cd
 
     def energy_forces(
         self,

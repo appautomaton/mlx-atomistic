@@ -2190,6 +2190,7 @@ def _build_mlx_spatial_cell_tile_list(
         cell_block_counts_mx,
         cell_pairs,
         task_offsets,
+        task_tile_counts,
         candidate_count=candidate_tile_count,
     )
     candidate_subtile_mask, member_counts, subtile_counts = _neighbor_tile_membership(

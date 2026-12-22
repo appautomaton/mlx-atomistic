@@ -12,10 +12,36 @@ can rely on today.
 
 ## 1. Couple a learned energy to a real solvated system
 
-Start with an additive energy correction on a named atom selection. The
-reference MM energy still covers the whole system. The learned contribution
-must be trained as a correction to that baseline. Adding an independently
-trained absolute energy would count interactions twice.
+Start with one whole neutral molecule in explicit water. AceFF-2.0 supplies
+the molecule's internal energy. Classical MM keeps the water and every
+solute-water interaction. The solute's own MM terms must come out first, since
+adding an independently trained absolute energy on top of them would count
+interactions twice. A model trained as a correction to the MM baseline is the
+only kind that can leave those terms in place.
+
+The work runs in this order.
+
+1. **AceFF-2.0 in explicit water.** Mechanical embedding with fixed classical
+   solute charges in a fixed periodic box. The
+   [explicit-water ML/MM plan](./mlmm-explicit-water.md) sets the energy
+   accounting, adapter contract and acceptance gates. The stripping transform
+   and the adapter exist and gates 1 to 7 pass. Gate 8, four 20 ps NVE runs,
+   [did not pass](./mlmm-explicit-water.md#results-for-gate-8). Both drift
+   limits hold, at 0.004 kJ/mol/ps for the isolated solute and 0.014 for the
+   hybrid. The check of integration order gave 1.05 against a range of 3.0 to
+   4.5. Steps at the 12 Å cutoff and the FP32 energy readout hide the
+   time-step error, so the check cannot decide at this precision.
+2. **AceFF-2-RESP-1.** Geometry-dependent solute charges, compared with static
+   charges from the same weights. The rule was to open this step after every
+   gate in step 1 passes. The project owner reviewed the gate 8 result on
+   2026-12-22 and opened it by
+   [an explicit waiver](./mlmm-explicit-water.md#next-step-aceff-2-resp-1) of
+   the integration-order check. The gate 8 verdict stays `passed = false`.
+3. **UPET / PET with `Graph v2`.** Periodic materials and a second model
+   family.
+
+BioEmu-2 beyond Chignolin proceeds in parallel because it shares none of this
+code.
 
 | Milestone | Evidence needed before moving on |
 | --- | --- |
@@ -31,7 +57,9 @@ PyTorch and JAX out of the core installation, verification suite and benchmark
 runners.
 
 Choose additional ports by measured force accuracy, supported chemistry,
-weight licensing and complete-step latency.
+FP32 stability and complete-step latency. Users download weights themselves
+and none ship with this package, so an upstream weight license is recorded as
+a fact and does not rank or defer a port.
 
 - **Topology element inference (resolved):** AMBER, CHARMM, and GROMACS
   importers prioritize explicit atomic numbers with mass-aware fallback.
@@ -41,21 +69,30 @@ weight licensing and complete-step latency.
   isolated molecules in MLX. The two-layer TensorNet2 model uses a 5 Å local
   cutoff, width 128, 16 charge channels per prediction and weighted Coulomb
   interactions. Its absolute molecular energy cannot serve as an additive
-  correction to an existing MM energy. The next hybrid test needs to specify
-  which MM terms it replaces.
-- **Next model candidate, `OrbMol-v2`.** Scope Orbital
-  Materials' May 2026 `OrbMol-v2` (Apache 2.0, OMol25 and OPoly26, 256-dim
-  latent, 1024-dim MLP, 5 message-passing layers, `ChargeSpinConditioner`,
-  `LatentChargeHead` and `CoulombModule`, not yet registered in `OpenMM-ML 1.9`)
-  to 20-150 active atoms before profiling above 500 atoms.
-- **Secondary and deferred models:** Keep `AIMNet2-2025` (MIT, safetensors, in
-  `OpenMM-ML 1.9`) as an optional apples-to-apples latency benchmark. Defer
-  `PET-MAD v1.0.2` (BSD-3-Clause, conservative forces) for periodic materials
-  and avoid the `v1.1.0` dev non-conservative default. Defer `AceFF-2-OMOL`
-  (`CC BY-ND 4.0`, where Section 2(a)(4) separates technical conversion from
-  derivative redistribution), `UMA-1.2.1` (`FAIR Chemistry License v1`, higher
-  runtime complexity), `MACE-POLAR-1` (`ASL`) and `FeNNix-Bio1` (`ASL`) on
-  license or runtime complexity grounds.
+  correction to an existing MM energy. The
+  [explicit-water plan](./mlmm-explicit-water.md#remove-the-solutes-classical-energy)
+  lists the MM terms it replaces.
+- **Next model, `AceFF-2-RESP-1`.** It reuses the TensorNet2 runtime and adds
+  `mp_dim` bottlenecks plus one supervised charge channel fitted to restrained
+  electrostatic potential (RESP) charges (about 80-150 lines). The
+  [charge comparison](./mlmm-explicit-water.md#next-step-aceff-2-resp-1)
+  uses static and dynamic arms with the same weights, so a weight change cannot
+  pass for a charge effect.
+- **Deferred, `AceFF-2-OMOL`.** Not needed for the neutral solute in pure
+  water. Add it when a system needs `Na` or `K`, or needs the
+  Ziegler-Biersack-Littmark (ZBL) short-range repulsion (about 20-40 lines).
+  The current loader rejects ZBL checkpoints.
+- **Next architecture, `UPET` / `PET`.** A Cartesian Transformer without
+  spherical harmonics. It needs `Graph v2`. Start parity checks on the small
+  `pet-mad-xs-v1.6.0` checkpoint. The upstream
+  [`UPETCalculator`](https://github.com/lab-cosmo/upet/blob/main/src/upet/ase/calculator.py)
+  defaults to `non_conservative=False`, so its forces and stress come from
+  energy derivatives unless a caller opts out.
+- **Baselines and unscheduled models:** Keep `AIMNet2-2025` (in
+  `OpenMM-ML 1.9`) as an optional like-for-like latency benchmark and
+  `OrbMol-v2` (OMol25 and OPoly26, charge and spin conditioning) as a compact
+  fallback for 20-150 active atoms. `UMA-1.2.1`, `MACE-POLAR-1` and
+  `FeNNix-Bio1` stay unscheduled because their runtimes are larger ports.
 - **Conformational sampling demo (landed):**
   [`scripts/demo_bioemu2_chignolin.py`](../scripts/demo_bioemu2_chignolin.py)
   runs BioEmu-2 directly in strict FP32 MLX (`MLX_ENABLE_TF32=0`) via
@@ -65,12 +102,18 @@ weight licensing and complete-step latency.
   Scope covers fixed Chignolin (`GYDPETGTWG`), a single sample, and a
   single-row query-only MSA from a local pinned `microsoft/bioemu2`
   checkpoint under `results/models/bioemu2-preview`.
+- **BioEmu-2 equilibrium mode (unverified):** The feature builder accepts
+  `mode="equilibrium"` and tests check only that it sets `method_feature` to 4.
+  No end-to-end equilibrium sample is recorded. The demo exposes structure mode
+  only. Before exposing equilibrium mode, confirm `step_scale`, `gamma_0` and
+  `noise_scale` against the pinned upstream source, then compare sampler
+  outputs numerically with upstream on shared injected noise.
 
 Always benchmark small-molecule MLX runs against CPU rather than assuming
 native Metal alone is a differentiator. Recent upstream releases (December 2026)
 shape both benchmarking and porting:
 
-- `SMTG-Bham/TurboMACE` `v0.1.1` (December 12, 2026, `arXiv:2612.18790`)
+- `SMTG-Bham/TurboMACE` `v0.1.1` (December 12, 2026, `arXiv:2612.15932`)
   already ships an Apple Metal FP32 backend.
 - `materialyzeai/matgl` `v4.2.0` (November 30, 2026) reports directional M5 Pro
   timings on 64-atom TensorNet where JAX CPU (6.6 ms) beats Metal (12.6 ms). Do

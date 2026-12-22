@@ -9,6 +9,7 @@ import numpy as np
 
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.metal_kernels import (
+    _SETTLE_NEWTON_ITERATIONS,
     _dense_constraint_apply,
     _settle_water_position_kernel,
     _settle_water_velocity_kernel,
@@ -487,6 +488,24 @@ class DistanceConstraints:
             constrained = constrained.at[j].add(-inverse_masses[j, None] * correction)
         return constrained
 
+    def _position_step_displacement(
+        self,
+        reference_positions,
+        predicted_positions,
+        masses,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        """Return the SHAKE displacement of one dynamics step."""
+
+        predicted = as_mx_array(predicted_positions)
+        constrained = self._apply_position_step_unchecked(
+            reference_positions,
+            predicted,
+            masses,
+            cell,
+        )
+        return constrained - predicted
+
     def apply_position_step(
         self,
         reference_positions,
@@ -804,16 +823,6 @@ class _ShakeClusterConstraints:
 
         return self._pair_constraints.max_error(positions, cell)
 
-    def _apply_positions_unchecked(
-        self,
-        positions,
-        masses,
-        cell: Cell | None = None,
-    ) -> mx.array:
-        """Project an arbitrary geometry without constructing an error graph."""
-
-        return self._pair_constraints._apply_positions_unchecked(positions, masses, cell)
-
     def apply_positions(
         self,
         positions,
@@ -880,22 +889,23 @@ class _ShakeClusterConstraints:
         )
         return constrained, error
 
-    def _apply_position_step_unchecked(
+    def _position_step_displacement(
         self,
         reference_positions,
         predicted_positions,
         masses,
         cell: Cell | None = None,
     ) -> mx.array:
-        """Project one step without constructing a Metal error diagnostic."""
+        """Return the SHAKE displacement of one dynamics step."""
 
+        predicted = as_mx_array(predicted_positions)
         constrained, _ = self._project_position_step(
             reference_positions,
-            predicted_positions,
+            predicted,
             masses,
             cell,
         )
-        return constrained
+        return constrained - predicted
 
     def apply_velocities(
         self,
@@ -933,7 +943,7 @@ class _ShakeClusterConstraints:
 
 @dataclass(frozen=True)
 class SettleWaterConstraints:
-    """Analytical rigid-water constraints for `(oxygen, hydrogen, hydrogen)` triplets."""
+    """Rigid-water constraints for `(oxygen, hydrogen, hydrogen)` triplets."""
 
     waters: object
     oh_distance: float = 1.0
@@ -1034,7 +1044,7 @@ class SettleWaterConstraints:
         params = self._params_cache.get(key)
         if params is None:
             params = mx.array(
-                [int(self.waters.shape[0]), int(periodic)],
+                [int(self.waters.shape[0]), int(periodic), _SETTLE_NEWTON_ITERATIONS],
                 dtype=mx.int32,
             )
             self._params_cache[key] = params
@@ -1193,20 +1203,26 @@ class SettleWaterConstraints:
         constrained = self._apply_positions_unchecked(positions, masses, cell)
         return constrained, self.max_error(constrained, cell)
 
-    def _project_position_step(
+    def _position_step_displacement(
         self,
         reference_positions,
         predicted_positions,
         masses,
         cell: Cell | None = None,
-    ) -> tuple[mx.array, mx.array | None]:
-        """Project one SETTLE step without constructing its error diagnostic."""
+    ) -> mx.array:
+        """Return the displacement that makes each water rigid after one drift.
+
+        The constraint impulses act along the reference bonds, as RATTLE requires.
+        Newton iterations solve for their three multipliers in each water. The
+        displacement is a sum of small products, so its FP32 rounding is relative
+        to its own size and not to the size of the coordinates.
+        """
 
         reference = as_mx_array(reference_positions)
         predicted = as_mx_array(predicted_positions)
         masses = as_mx_array(masses)
         if self.pairs.shape[0] == 0:
-            return predicted, None
+            return mx.zeros_like(predicted)
         if reference.shape != predicted.shape:
             msg = "reference_positions and predicted_positions must have matching shapes"
             raise ValueError(msg)
@@ -1216,166 +1232,85 @@ class SettleWaterConstraints:
         if masses.shape != (predicted.shape[0],):
             msg = "masses must have shape (n_particles,)"
             raise ValueError(msg)
-
-        if self._metal_compatible(cell):
-            deltas = self._metal_position_deltas(reference, predicted, masses, cell)
-            constrained = self._scatter_deltas(predicted, deltas)
-            return constrained, None
-
-        oxygen = self.waters[:, 0]
-        hydrogen_a = self.waters[:, 1]
-        hydrogen_b = self.waters[:, 2]
-
-        def displacement(first: mx.array, second: mx.array) -> mx.array:
-            value = first - second
-            return cell.minimum_image(value) if cell is not None else value
-
-        old_b = displacement(reference[hydrogen_a], reference[oxygen])
-        old_c = displacement(reference[hydrogen_b], reference[oxygen])
-        step_o = displacement(predicted[oxygen], reference[oxygen])
-        step_a = displacement(predicted[hydrogen_a], reference[hydrogen_a])
-        step_b = displacement(predicted[hydrogen_b], reference[hydrogen_b])
-
-        # Vectorized transcription of OpenMM's ReferenceSETTLEAlgorithm::apply:
-        # preserve the predicted center of mass, solve the rigid geometry in a
-        # frame defined by the prior constrained water, then rotate it back.
-        mass_o = masses[oxygen]
-        mass_a = masses[hydrogen_a]
-        mass_b = masses[hydrogen_b]
-        total_mass = mass_o + mass_a + mass_b
-        center = (
-            mass_o[:, None] * step_o
-            + mass_a[:, None] * (old_b + step_a)
-            + mass_b[:, None] * (old_c + step_b)
-        ) / total_mass[:, None]
-        centered_o = step_o - center
-        centered_a = old_b + step_a - center
-        centered_b = old_c + step_b - center
-
-        axis_z = _cross_vectors_mx(old_b, old_c)
-        axis_z = axis_z / mx.sqrt(
-            mx.maximum(mx.sum(axis_z * axis_z, axis=-1), 1.0e-20)
-        )[:, None]
-        axis_x = _cross_vectors_mx(centered_o, axis_z)
-        axis_x = axis_x / mx.sqrt(
-            mx.maximum(mx.sum(axis_x * axis_x, axis=-1), 1.0e-20)
-        )[:, None]
-        axis_y = _cross_vectors_mx(axis_z, axis_x)
-        axis_y = axis_y / mx.sqrt(
-            mx.maximum(mx.sum(axis_y * axis_y, axis=-1), 1.0e-20)
-        )[:, None]
-
-        def component(values: mx.array, axis: mx.array) -> mx.array:
-            return mx.sum(values * axis, axis=-1)
-
-        old_b_x = component(old_b, axis_x)
-        old_b_y = component(old_b, axis_y)
-        old_c_x = component(old_c, axis_x)
-        old_c_y = component(old_c, axis_y)
-        centered_o_z = component(centered_o, axis_z)
-        centered_a_x = component(centered_a, axis_x)
-        centered_a_y = component(centered_a, axis_y)
-        centered_a_z = component(centered_a, axis_z)
-        centered_b_x = component(centered_b, axis_x)
-        centered_b_y = component(centered_b, axis_y)
-        centered_b_z = component(centered_b, axis_z)
-
-        half_hh = 0.5 * float(self.hh_distance)
-        oxygen_to_h_axis = float(
-            np.sqrt(float(self.oh_distance) ** 2 - half_hh * half_hh)
+        solve = (
+            self._metal_position_deltas
+            if self._metal_compatible(cell)
+            else self._reference_position_deltas
         )
-        oxygen_radius = oxygen_to_h_axis * (mass_a + mass_b) / total_mass
-        hydrogen_radius = oxygen_to_h_axis - oxygen_radius
-        sin_phi = mx.clip(centered_o_z / oxygen_radius, -1.0, 1.0)
-        cos_phi = mx.sqrt(mx.maximum(1.0 - sin_phi * sin_phi, 0.0))
-        sin_psi = mx.clip(
-            (centered_a_z - centered_b_z)
-            / mx.maximum(2.0 * half_hh * cos_phi, 1.0e-20),
-            -1.0,
-            1.0,
-        )
-        cos_psi = mx.sqrt(mx.maximum(1.0 - sin_psi * sin_psi, 0.0))
+        deltas = solve(reference, predicted, masses, cell)
+        return self._scatter_deltas(mx.zeros_like(predicted), deltas)
 
-        oxygen_y = oxygen_radius * cos_phi
-        hydrogen_x = -half_hh * cos_psi
-        hydrogen_a_y = -hydrogen_radius * cos_phi - half_hh * sin_psi * sin_phi
-        hydrogen_b_y = -hydrogen_radius * cos_phi + half_hh * sin_psi * sin_phi
-        hydrogen_x_squared = hydrogen_x * hydrogen_x
-        current_hh_squared = (
-            4.0 * hydrogen_x_squared
-            + (hydrogen_a_y - hydrogen_b_y) ** 2
-            + (centered_a_z - centered_b_z) ** 2
+    def _reference_position_deltas(
+        self,
+        reference: mx.array,
+        predicted: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        """Solve the constraint impulses with the same steps as the Metal kernel."""
+
+        def bonds(positions: mx.array) -> tuple[mx.array, ...]:
+            oxygen, first, second = (positions[self.waters[:, slot]] for slot in range(3))
+            vectors = (oxygen - first, oxygen - second, first - second)
+            if cell is None:
+                return vectors
+            return tuple(cell.minimum_image(vector) for vector in vectors)
+
+        def dot(left: mx.array, right: mx.array) -> mx.array:
+            return mx.sum(left * right, axis=-1, keepdims=True)
+
+        old_a, old_b, old_h = bonds(reference)
+        new_a, new_b, new_h = bonds(predicted)
+        inverse_o, inverse_a, inverse_b = (
+            1.0 / masses[self.waters[:, slot]][:, None] for slot in range(3)
         )
-        delta_x = 2.0 * hydrogen_x + mx.sqrt(
-            mx.maximum(
-                4.0 * hydrogen_x_squared
-                - current_hh_squared
-                + float(self.hh_distance) ** 2,
-                0.0,
+        target_oh = self.oh_distance * self.oh_distance
+        target_hh = self.hh_distance * self.hh_distance
+        multiplier_a = multiplier_b = multiplier_h = mx.zeros_like(inverse_o)
+        delta_o = delta_a = delta_b = mx.zeros_like(old_a)
+        for _ in range(_SETTLE_NEWTON_ITERATIONS):
+            bond_a = new_a + (delta_o - delta_a)
+            bond_b = new_b + (delta_o - delta_b)
+            bond_h = new_h + (delta_a - delta_b)
+            row_0 = 2.0 * mx.concatenate(
+                [
+                    (inverse_o + inverse_a) * dot(bond_a, old_a),
+                    inverse_o * dot(bond_a, old_b),
+                    -inverse_a * dot(bond_a, old_h),
+                ],
+                axis=-1,
             )
-        )
-        hydrogen_x = hydrogen_x - 0.5 * delta_x
-
-        alpha = (
-            hydrogen_x * (old_b_x - old_c_x)
-            + old_b_y * hydrogen_a_y
-            + old_c_y * hydrogen_b_y
-        )
-        beta = (
-            hydrogen_x * (old_c_y - old_b_y)
-            + old_b_x * hydrogen_a_y
-            + old_c_x * hydrogen_b_y
-        )
-        gamma = (
-            old_b_x * centered_a_y
-            - centered_a_x * old_b_y
-            + old_c_x * centered_b_y
-            - centered_b_x * old_c_y
-        )
-        alpha_beta_squared = alpha * alpha + beta * beta
-        sin_theta = (
-            alpha * gamma
-            - beta
-            * mx.sqrt(mx.maximum(alpha_beta_squared - gamma * gamma, 0.0))
-        ) / mx.maximum(alpha_beta_squared, 1.0e-20)
-        sin_theta = mx.clip(sin_theta, -1.0, 1.0)
-        cos_theta = mx.sqrt(mx.maximum(1.0 - sin_theta * sin_theta, 0.0))
-
-        oxygen_x = -oxygen_y * sin_theta
-        oxygen_y = oxygen_y * cos_theta
-        hydrogen_a_x = hydrogen_x * cos_theta - hydrogen_a_y * sin_theta
-        hydrogen_a_y = hydrogen_x * sin_theta + hydrogen_a_y * cos_theta
-        hydrogen_b_x = -hydrogen_x * cos_theta - hydrogen_b_y * sin_theta
-        hydrogen_b_y = -hydrogen_x * sin_theta + hydrogen_b_y * cos_theta
-
-        def from_frame(x, y, z) -> mx.array:
-            return x[:, None] * axis_x + y[:, None] * axis_y + z[:, None] * axis_z
-
-        projected_o = reference[oxygen] + center + from_frame(
-            oxygen_x,
-            oxygen_y,
-            centered_o_z,
-        )
-        projected_a = reference[oxygen] + center + from_frame(
-            hydrogen_a_x,
-            hydrogen_a_y,
-            centered_a_z,
-        )
-        projected_b = reference[oxygen] + center + from_frame(
-            hydrogen_b_x,
-            hydrogen_b_y,
-            centered_b_z,
-        )
-        deltas = mx.stack(
-            [
-                projected_o - predicted[oxygen],
-                projected_a - predicted[hydrogen_a],
-                projected_b - predicted[hydrogen_b],
-            ],
-            axis=1,
-        )
-        constrained = self._scatter_deltas(predicted, deltas)
-        return constrained, None
+            row_1 = 2.0 * mx.concatenate(
+                [
+                    inverse_o * dot(bond_b, old_a),
+                    (inverse_o + inverse_b) * dot(bond_b, old_b),
+                    inverse_b * dot(bond_b, old_h),
+                ],
+                axis=-1,
+            )
+            row_2 = 2.0 * mx.concatenate(
+                [
+                    -inverse_a * dot(bond_h, old_a),
+                    inverse_b * dot(bond_h, old_b),
+                    (inverse_a + inverse_b) * dot(bond_h, old_h),
+                ],
+                axis=-1,
+            )
+            cross_12 = _cross_vectors_mx(row_1, row_2)
+            determinant = dot(row_0, cross_12)
+            safe_determinant = mx.where(mx.abs(determinant) > 1.0e-20, determinant, 1.0)
+            step = (
+                (target_oh - dot(bond_a, bond_a)) * cross_12
+                + (target_oh - dot(bond_b, bond_b)) * _cross_vectors_mx(row_2, row_0)
+                + (target_hh - dot(bond_h, bond_h)) * _cross_vectors_mx(row_0, row_1)
+            ) / safe_determinant
+            multiplier_a = multiplier_a + step[:, 0:1]
+            multiplier_b = multiplier_b + step[:, 1:2]
+            multiplier_h = multiplier_h + step[:, 2:3]
+            delta_o = inverse_o * (multiplier_a * old_a + multiplier_b * old_b)
+            delta_a = inverse_a * (multiplier_h * old_h - multiplier_a * old_a)
+            delta_b = -inverse_b * (multiplier_b * old_b + multiplier_h * old_h)
+        return mx.stack([delta_o, delta_a, delta_b], axis=1)
 
     def apply_position_step(
         self,
@@ -1386,30 +1321,14 @@ class SettleWaterConstraints:
     ) -> tuple[mx.array, mx.array]:
         """Apply the SETTLE dynamics projection from a constrained reference state."""
 
-        constrained, _ = self._project_position_step(
+        predicted = as_mx_array(predicted_positions)
+        constrained = predicted + self._position_step_displacement(
             reference_positions,
-            predicted_positions,
+            predicted,
             masses,
             cell,
         )
         return constrained, self.max_error(constrained, cell)
-
-    def _apply_position_step_unchecked(
-        self,
-        reference_positions,
-        predicted_positions,
-        masses,
-        cell: Cell | None = None,
-    ) -> mx.array:
-        """Project one SETTLE step without constructing its error diagnostic."""
-
-        constrained, _ = self._project_position_step(
-            reference_positions,
-            predicted_positions,
-            masses,
-            cell,
-        )
-        return constrained
 
     def apply_velocities(
         self,
@@ -1692,7 +1611,7 @@ class CompositeConstraints:
             self._dense_placeholder_cache[device] = settle_placeholder
         return owners, params, settle_placeholder
 
-    def _dense_position_step(
+    def _dense_position_displacement(
         self,
         reference_positions: mx.array,
         predicted_positions: mx.array,
@@ -1737,7 +1656,7 @@ class CompositeConstraints:
             apply_shake=True,
         )
         return _dense_constraint_apply(
-            predicted_positions,
+            mx.zeros_like(predicted_positions),
             *owners,
             settle_deltas,
             shake_deltas,
@@ -1824,6 +1743,34 @@ class CompositeConstraints:
                 )
         return constrained, self.max_error(constrained, cell)
 
+    def _position_step_displacement(
+        self,
+        reference_positions,
+        predicted_positions,
+        masses,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        """Return the summed displacement of all children for one dynamics step."""
+
+        reference = as_mx_array(reference_positions)
+        predicted = as_mx_array(predicted_positions)
+        masses = as_mx_array(masses)
+        dense = self._dense_position_displacement(reference, predicted, masses, cell)
+        if dense is not None:
+            return dense
+        displacement = mx.zeros_like(predicted)
+        cycles = 8 if self._requires_iteration else 1
+        for _ in range(cycles):
+            for constraint in self.constraints:
+                displacement = displacement + _constraint_step_displacement(
+                    constraint,
+                    reference,
+                    predicted + displacement,
+                    masses,
+                    cell,
+                )
+        return displacement
+
     def apply_position_step(
         self,
         reference_positions,
@@ -1833,34 +1780,13 @@ class CompositeConstraints:
     ) -> tuple[mx.array, mx.array]:
         """Apply dynamics-aware child position constraints in sequence."""
 
-        reference = as_mx_array(reference_positions)
-        constrained = as_mx_array(predicted_positions)
-        masses = as_mx_array(masses)
-        dense = self._dense_position_step(
-            reference,
-            constrained,
+        predicted = as_mx_array(predicted_positions)
+        constrained = predicted + self._position_step_displacement(
+            reference_positions,
+            predicted,
             masses,
             cell,
         )
-        if dense is not None:
-            return dense, self.max_error(dense, cell)
-        cycles = 8 if self._requires_iteration else 1
-        for _ in range(cycles):
-            for constraint in self.constraints:
-                step_projector = getattr(constraint, "apply_position_step", None)
-                if step_projector is None:
-                    constrained, _ = constraint.apply_positions(
-                        constrained,
-                        masses,
-                        cell,
-                    )
-                else:
-                    constrained, _ = step_projector(
-                        reference,
-                        constrained,
-                        masses,
-                        cell,
-                    )
         return constrained, self.max_error(constrained, cell)
 
     def apply_velocities(
@@ -1930,72 +1856,32 @@ class CompositeConstraints:
         return constrained
 
 
-def _project_constraint_positions_unchecked(
+def _constraint_step_displacement(
     constraints: object,
-    predicted_positions,
-    masses,
+    reference_positions: mx.array,
+    predicted_positions: mx.array,
+    masses: mx.array,
     cell: Cell | None = None,
-    *,
-    reference_positions=None,
 ) -> mx.array:
-    """Project positions without constructing a retained error diagnostic."""
+    """Return the displacement that restores the constraints after one drift.
 
-    constrained = as_mx_array(predicted_positions)
-    if isinstance(constraints, CompositeConstraints):
-        if reference_positions is not None:
-            dense = constraints._dense_position_step(
-                as_mx_array(reference_positions),
-                constrained,
-                as_mx_array(masses),
-                cell,
-            )
-            if dense is not None:
-                return dense
-        cycles = 8 if constraints._requires_iteration else 1
-        for _ in range(cycles):
-            for child in constraints.constraints:
-                constrained = _project_constraint_positions_unchecked(
-                    child,
-                    constrained,
-                    masses,
-                    cell,
-                    reference_positions=reference_positions,
-                )
-        return constrained
-    unchecked_step_projector = getattr(
-        constraints,
-        "_apply_position_step_unchecked",
-        None,
-    )
-    unchecked_position_projector = getattr(
-        constraints,
-        "_apply_positions_unchecked",
-        None,
-    )
-    step_projector = getattr(constraints, "apply_position_step", None)
-    if reference_positions is not None and unchecked_step_projector is not None:
-        constrained = unchecked_step_projector(
-            reference_positions,
-            constrained,
-            masses,
-            cell,
-        )
-    elif reference_positions is None and unchecked_position_projector is not None:
-        constrained = unchecked_position_projector(
-            constrained,
-            masses,
-            cell,
-        )
-    elif reference_positions is None or step_projector is None:
-        constrained, _ = constraints.apply_positions(constrained, masses, cell)
+    Integrators add this displacement to the positions and its value over the time
+    step to the velocities. Subtracting two stored positions instead would turn the
+    rounding of large coordinates into a velocity error that grows as the time step
+    shrinks.
+    """
+
+    displacement_step = getattr(constraints, "_position_step_displacement", None)
+    if displacement_step is not None:
+        return displacement_step(reference_positions, predicted_positions, masses, cell)
+    # Constraint objects from outside this module only return positions.
+    position_step = getattr(constraints, "apply_position_step", None)
+    if position_step is None:
+        constrained, _ = constraints.apply_positions(predicted_positions, masses, cell)
     else:
-        constrained, _ = step_projector(
-            reference_positions,
-            constrained,
-            masses,
-            cell,
-        )
-    return constrained
+        constrained, _ = position_step(reference_positions, predicted_positions, masses, cell)
+    displacement = constrained - predicted_positions
+    return displacement if cell is None else cell.minimum_image(displacement)
 
 
 def _unit_vectors_mx(values: mx.array, fallback: mx.array) -> mx.array:
