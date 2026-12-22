@@ -147,6 +147,71 @@ files cover:
   and `MLX_ENABLE_TF32=0`) and `scripts/demo_bioemu2_chignolin.py`
   (single-sample `GYDPETGTWG` PDB generation and `--smoke-only`). Upstream
   notices live in `src/mlx_atomistic/BIOEMU2_NOTICES.txt`.
+- **Explicit-water ML/MM (`AceFFSoluteForceTerm`):** `tests/test_mlmm_strip.py`,
+  `tests/test_mlmm_adapter.py` and `tests/test_mlmm_gate8_nve.py` run on CPU
+  without weights. `tests/test_mlmm_openmm_reference.py` and
+  `tests/test_mlmm_hybrid_gates.py` compare with OpenMM and the real weights, and
+  `scripts/run_mlmm_gate8_nve.py` runs the energy conservation test on Metal.
+
+## Explicit-Water ML/MM Gates
+
+AceFF-2.0 supplies the internal energy of one alanine dipeptide. Classical MM
+supplies 749 waters and every solute-water interaction. Eight gates with limits
+locked in advance check this hybrid. **Gates 1 to 7 pass and gate 8 does not.**
+
+All rows are `project-derived` on an Apple M5 Max with MLX 0.31.2 and OpenMM
+8.5.1, from code that was not yet committed on top of `3c6b672`. The
+[explicit-water plan](./mlmm-explicit-water.md) holds the complete tables, limits
+and commands.
+
+| Gate | Backend | Main result | Limit | Verdict |
+| --- | --- | --- | --- | --- |
+| 1. Accounting | CPU | Every row count, exclusion and rejected input is exact | Exact | Pass |
+| 2 and 3. Full and stripped classical systems against OpenMM | CPU | Force error at most 0.016 kJ/mol/nm, nonbonded energy within 6.8 × 10⁻⁶ relative | 12 and 5 × 10⁻⁵ | Pass |
+| 4. Removed energy against an OpenMM vacuum molecule | CPU | Within 5.4 × 10⁻⁴ kJ/mol | 0.05 | Pass |
+| 5. Hybrid forces against finite differences of an FP64 energy | CPU | At most 0.064 kJ/mol/nm | 12 | Pass |
+| 6. Molecule across periodic faces | CPU | AceFF energy within 6.5 × 10⁻⁶ eV | 10⁻⁵ | Pass |
+| 7. Metal against CPU, three neighbor lists | Metal | Force error at most 0.017 kJ/mol/nm | 12 | Pass |
+| 8. Four 20 ps NVE runs | Metal | Three of four checks pass | All four | **Fail** |
+
+Gate 8 ran on AC power with Low Power Mode off, `MLX_ENABLE_TF32=0` and
+`mlx_interaction32`. Its report is `results/mlmm-gate8/report.json`.
+
+| Gate 8 check | Measured | Limit | Result |
+| --- | ---: | ---: | --- |
+| All values finite, largest solute distance in Å | 9.32 | below 12 | Pass |
+| Drift slope of the isolated solute, kJ/mol/ps | +0.0041 ± 0.0005 | 0.02 | Pass |
+| Drift slope of the hybrid, kJ/mol/ps | +0.0141 ± 0.0093 | 0.05 | Pass |
+| Energy fluctuation at 0.5 fs divided by 0.25 fs | 1.049 | 3.0 to 4.5 | **Fail** |
+
+The last check cannot decide at this precision. Energy steps at the 12 Å cutoff,
+which has no switch, contribute about 0.28 kJ/mol. FP32 rounding of the total
+energy contributes 0.25 kJ/mol. Neither depends on the time step, and together
+they hide the smaller time-step error. The run neither confirms nor refutes
+second-order integration for the hybrid.
+
+These gates cover mechanical embedding with fixed solute charges, one neutral
+molecule and a fixed cell. They support no claim about sampling, conformer
+populations, free energies, constant pressure or performance.
+
+## Runtime Corrections Found by the ML/MM Gates
+
+The gates exposed five errors in the existing runtime. Each one is fixed and has a
+regression test that needs no model weights. The evidence is `project-derived` with
+the same uncommitted code. The [explicit-water plan](./mlmm-explicit-water.md)
+gives the causes and measurements.
+
+| Error | Effect before the fix | Test |
+| --- | --- | --- |
+| **PME real-space energy on CPU.** One long FP32 sum lost small terms. | The energy of the 2,269-atom test system was off by 3.9 kJ/mol. Forces were correct. | `tests/test_pme_real_space_sum.py` |
+| **Planar torsions.** The angle came from a clamped cosine. It now comes from a two-argument arctangent. | Torsion forces near 0° and 180° were wrong by up to 8.5 kJ/mol/nm. CMAP forces vanished there. | `tests/test_planar_dihedrals.py` |
+| **`mlx_cell_tiles` on Metal.** A grid cell with one atom could overwrite the first tile of the next cell. | Pairs inside the cutoff were lost and forces were wrong by up to 4,500 kJ/mol/nm. Records made with this list after `4625326` need a new run. | `tests/test_neighbor_tile_single_atom_cells.py` |
+| **Constraints in `simulate_nve`.** The RATTLE velocity correction was missing. | Constrained molecules lost kinetic energy. The test system lost 1,204 kJ/mol in 0.1 ps. NVT and NPT already had the correction. | `tests/test_rigid_water_dynamics.py` |
+| **SETTLE position step.** It subtracted large FP32 coordinates. It now solves for the impulses with three Newton steps. | 749 waters without forces gained 8.7 kJ/mol/ps at 0.5 fs without a thermostat. | `tests/test_rigid_water_dynamics.py` |
+
+The SHAKE solver for X-H groups still has the rounding error that SETTLE had. Its
+correction and the new `mlx_cell_tiles` benchmark runs are
+[separate follow-up work](./mlmm-explicit-water.md#follow-up-work).
 
 ## Benchmark Reports
 
