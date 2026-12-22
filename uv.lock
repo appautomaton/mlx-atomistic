@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.13.*"
 resolution-markers = [
     "sys_platform == 'win32'",
@@ -1067,17 +1067,26 @@ wheels = [
 
 [[package]]
 name = "mlx"
-version = "0.31.2"
+version = "0.33.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mlx-metal", marker = "sys_platform == 'darwin'" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a3/3f/888f8664d4f8e23a1363a5f50024be5216e199ab7ad0ba20988c7ed6d729/mlx-0.31.2-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:1b3fb0dda955b0d552ce57bdd6f42b3309ab21b067e40587d6848443d307e91f", size = 584796, upload-time = "2026-04-22T03:14:47.215Z" },
-    { url = "https://files.pythonhosted.org/packages/dd/14/e9cd18b51f9e1dbcb060eec0fafc2d2428c8e1eacd9b0a02d7c5ce75b661/mlx-0.31.2-cp313-cp313-macosx_15_0_arm64.whl", hash = "sha256:34b0171cd9eb5c43fdd82091f6135d6ccc5a065363a4a3e68fac64fb4e53d37c", size = 584790, upload-time = "2026-04-22T03:14:48.519Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/20/c6c5fb998c7834d094b2bfb9f003b5246cb270f0266da055c55546c34999/mlx-0.31.2-cp313-cp313-macosx_26_0_arm64.whl", hash = "sha256:c05981684279a8935d58b0dde3ea5b02d210c3bad3319aa0e9934ec2df165752", size = 584795, upload-time = "2026-04-22T03:14:49.904Z" },
-    { url = "https://files.pythonhosted.org/packages/0b/19/aca251d4c5f3532ce9c2c1e95ad76740d9c6c298f406f62d992f465b9be0/mlx-0.31.2-cp313-cp313-manylinux_2_35_aarch64.whl", hash = "sha256:cd1f4189e5f1bc68735f44eb63ce98ae09d66ac75d7ab5b15a41afae7e9f0513", size = 627843, upload-time = "2026-04-22T03:14:51.351Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/2b/b89364883b98f21c2fe29e52d4ac8bc2fa2fe0d79293b36ec421efc1854a/mlx-0.31.2-cp313-cp313-manylinux_2_35_x86_64.whl", hash = "sha256:53c8d57ffa9ce77f8355663be05014c0dd37280e57f19126fb0a24389a30684b", size = 685064, upload-time = "2026-04-22T03:14:52.75Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/b5/56551309f232b4bae141f2fffa01d4dca0d0056d10f7b59c33cc4f0f1fb9/mlx-0.33.0-cp313-cp313-macosx_15_0_arm64.whl", hash = "sha256:f4880c399eeec894697e3a5a38e66759bdf7296c3a33ac070fbb27eab85b7d63", size = 682467, upload-time = "2026-12-18T07:27:34.059Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/4c/0372d5252988a86aa5d24031e3bca49a3e1d6e06044905528dc822162790/mlx-0.33.0-cp313-cp313-macosx_26_0_arm64.whl", hash = "sha256:d27ded162714cfd4af4a38b07814fc6924846cde823f60efe8dd9e92a17a1b57", size = 682457, upload-time = "2026-12-18T07:27:35.399Z" },
+    { url = "https://files.pythonhosted.org/packages/b5/92/e85be93a379f9912cd60b315c4da96afecf3bcd9b9e775174a4ffc9583f6/mlx-0.33.0-cp313-cp313-macosx_27_0_arm64.whl", hash = "sha256:f86f18d6266c8f4b3d6ec5efb7503ed1c411ef2de4c4fb8f7da5d4dc93050ad1", size = 682457, upload-time = "2026-12-18T07:27:36.632Z" },
+    { url = "https://files.pythonhosted.org/packages/57/da/e81d45c51e1b1a1dd1f997017e24af7949c968abde99819829877aedbb32/mlx-0.33.0-cp313-cp313-manylinux_2_39_aarch64.whl", hash = "sha256:6f4abc032f225567fbff17be44997287e9d981592c6f9bbcbc6ea904cc7acc4c", size = 710034, upload-time = "2026-12-18T07:27:37.912Z" },
+    { url = "https://files.pythonhosted.org/packages/d5/53/b2428aaeb8878c2e0a81e9e2ef28fe8978ef2fb1d2b770255c645ff8e5b6/mlx-0.33.0-cp313-cp313-manylinux_2_39_x86_64.whl", hash = "sha256:ee25ad29174a7ac174c5d06b0cd9cd538fef2f37e0ce9b0da24a0b0b61a88e7e", size = 809143, upload-time = "2026-12-18T07:27:39.665Z" },
+    { url = "https://files.pythonhosted.org/packages/83/fa/d2a8706c8e51f4327b09eaa97250a99ec7cfbcdd67e6423f8d8951df510c/mlx-0.33.0-cp313-cp313-win_amd64.whl", hash = "sha256:7f0f4d1ccab1fcb44defedce7b3fa3ee198412960b10d919e7df285170deb147", size = 666980, upload-time = "2026-12-18T07:27:41.022Z" },
+    { url = "https://files.pythonhosted.org/packages/d2/2d/9414ba3e414f5457f0d7e3b1e225b6eed08059e6140d73ec7acd40d0f317/mlx-0.33.0-cp313-cp313-win_arm64.whl", hash = "sha256:c591723d52be22d2c3096e59c55ffacc71b1ff796d7baefe014d3d2b97a11182", size = 660123, upload-time = "2026-12-18T07:27:42.331Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/10/e4730be088a4665d30eccd334201975a3a88b0e8a19d6b04756b7adff161/mlx-0.33.0-cp313-cp313t-macosx_15_0_arm64.whl", hash = "sha256:94fa2dd0a98ebc11207cf684d0a9c7effd9ca1e1da221169e137580a6024525d", size = 707111, upload-time = "2026-12-18T07:27:43.61Z" },
+    { url = "https://files.pythonhosted.org/packages/24/61/a6b565e8eb0880537d004167a292c2f81a784825407af587f945baecee92/mlx-0.33.0-cp313-cp313t-macosx_26_0_arm64.whl", hash = "sha256:985b7618bce8886c65803a651765120beebf2c1e8ca525f2bf05069ae7a01c09", size = 707078, upload-time = "2026-12-18T07:27:45.32Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/0f/66a33e7eaa3f4b3494239143019bc6a593811ad9b98b7f7645474f17d036/mlx-0.33.0-cp313-cp313t-macosx_27_0_arm64.whl", hash = "sha256:99341ca225f927dee951d237f046c71c4df7b82eb9933805fb1f883bc8377b01", size = 707080, upload-time = "2026-12-18T07:27:47.145Z" },
+    { url = "https://files.pythonhosted.org/packages/84/5c/c9255943156c9361a6f88602f7ecb10a64e8f7ac25d00fcb09e9c3a5ce37/mlx-0.33.0-cp313-cp313t-manylinux_2_39_aarch64.whl", hash = "sha256:45dad3597f40f224db644658b95a09efd2ddbc3087e0f0d8f4de739099602a2c", size = 718199, upload-time = "2026-12-18T07:27:48.53Z" },
+    { url = "https://files.pythonhosted.org/packages/65/dc/3ba11996d45aa8865a63013a5a0d4a94eecb7863ca17aa5873f0f7ed4ce9/mlx-0.33.0-cp313-cp313t-manylinux_2_39_x86_64.whl", hash = "sha256:d554c71b1c3d6f875cac6453366962d9f8f03b5193c83b4dd11225e93c8818e2", size = 815662, upload-time = "2026-12-18T07:27:49.752Z" },
+    { url = "https://files.pythonhosted.org/packages/4f/86/efe6167b631a7d4d61b934559a7e921617c88e2813aa735e11f527cf5fc0/mlx-0.33.0-cp313-cp313t-win_amd64.whl", hash = "sha256:f05764838e57c4cc3be5fda713005bd89b1148f2058c8b74bac4499e3a3d76fc", size = 693223, upload-time = "2026-12-18T07:27:51.078Z" },
+    { url = "https://files.pythonhosted.org/packages/65/bb/6e68f1cfe29a09fdebe899bfa625b1b4b540eb59f4de66983e334959253a/mlx-0.33.0-cp313-cp313t-win_arm64.whl", hash = "sha256:35ea8e688dea6042508860be385fabf36f365c734ce8e2c6fdade5c4ba20d4a2", size = 673748, upload-time = "2026-12-18T07:27:52.267Z" },
 ]
 
 [package.optional-dependencies]
@@ -1089,6 +1098,7 @@ cpu = [
 name = "mlx-atomistic"
 version = "0.0.1"
 source = { editable = "." }
+default-groups = ["test"]
 dependencies = [
     { name = "mlx", extra = ["cpu"] },
     { name = "numpy" },
@@ -1158,7 +1168,7 @@ requires-dist = [
     { name = "matplotlib", marker = "extra == 'viz'", specifier = ">=3.9" },
     { name = "mdanalysis", marker = "extra == 'viz'", specifier = ">=2.10.0" },
     { name = "mdtraj", marker = "extra == 'viz'", specifier = ">=1.11.1.post1" },
-    { name = "mlx", extras = ["cpu"], specifier = ">=0.31.1" },
+    { name = "mlx", extras = ["cpu"], specifier = ">=0.33.0" },
     { name = "nglview", marker = "extra == 'viz'", specifier = ">=4.0.1" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'viz'", specifier = ">=2.2" },
@@ -1197,21 +1207,21 @@ test = [
 
 [[package]]
 name = "mlx-cpu"
-version = "0.31.2"
+version = "0.33.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bb/a3/5e62e9d4ebec89f1805b10dad74863815335f3048d5afd4b2640d474d809/mlx_cpu-0.31.2-py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:0bfd8292d1d88ff1e5ea0a3202510a2cb61e0f212a69a364cee50aea4a175000", size = 8678191, upload-time = "2026-04-22T01:12:15.982Z" },
-    { url = "https://files.pythonhosted.org/packages/5c/5b/4a0cfe9f7e25bf4a9d7fee9d03be8f56d4aa5949deedda0d8e1437d8b6f2/mlx_cpu-0.31.2-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:32bd40b8e7351b64b15921db5c24305726f97673e2fc512b1d5dc6727bb2f414", size = 10252297, upload-time = "2026-04-22T01:12:18.478Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/42/6473ab4636355e6bbaf90cb9d2293bc2972771799a052d06dc41f6b9a37d/mlx_cpu-0.33.0-py3-none-manylinux_2_39_aarch64.whl", hash = "sha256:051e149c80fa9e74d6bee04e4de098e714e031779c02201f2fbde78569ccf9d3", size = 9734526, upload-time = "2026-12-18T07:27:05.847Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/31/4311fcbe4b38122a7b5f629d0bb9b1d95ca71bfbadfbc0803189425439b4/mlx_cpu-0.33.0-py3-none-manylinux_2_39_x86_64.whl", hash = "sha256:58875848bc088c200cf72d50263553f936a1d46fe2a775c3355804de20a7f3db", size = 11122851, upload-time = "2026-12-18T07:27:11.307Z" },
 ]
 
 [[package]]
 name = "mlx-metal"
-version = "0.31.2"
+version = "0.33.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3f/69/fe3b783ebe999f3118234e1e940feb622518bfb1dea6ac5d13b1d36a8449/mlx_metal-0.31.2-py3-none-macosx_14_0_arm64.whl", hash = "sha256:b25385bcee18fc194092255b8b53b9a3d8489eb650e59160f1b57aadd07aa2dc", size = 40055588, upload-time = "2026-04-22T03:14:14.43Z" },
-    { url = "https://files.pythonhosted.org/packages/4f/5d/4c690d5b93c30ba002656c37363159d978705bf8eb801b8481840fb942c2/mlx_metal-0.31.2-py3-none-macosx_15_0_arm64.whl", hash = "sha256:e9d4e5fce6ca10a87a0e388597f99519ad594d09e674708b5312bd8bd4f5997d", size = 40053220, upload-time = "2026-04-22T03:14:18.048Z" },
-    { url = "https://files.pythonhosted.org/packages/99/82/11fd62a8d7a3e96e5c43220b17de0151e3f10101f8bb3b865f5bd9cdd074/mlx_metal-0.31.2-py3-none-macosx_26_0_arm64.whl", hash = "sha256:84ffb60ee503f03eb684f5fb168d5cff31e2a16b7f27c1731eaf7662bd6e9b46", size = 55792151, upload-time = "2026-04-22T03:14:22.059Z" },
+    { url = "https://files.pythonhosted.org/packages/40/38/cf323af2368b4475c7d61fec941e39c7d70f5c0f1d2908abbb3ee32209a7/mlx_metal-0.33.0-py3-none-macosx_15_0_arm64.whl", hash = "sha256:fa23fed91f314ab5582aafc3aef731d16b4f0ac311322363fa604817cdbaa193", size = 46719870, upload-time = "2026-12-18T07:26:58.334Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/61/cf1053951a27d0026b634f4ad46b860ff082404c44836e24a6af7ea80d0e/mlx_metal-0.33.0-py3-none-macosx_26_0_arm64.whl", hash = "sha256:a9d7fdb8586e99280ab25e3d9b978a00951f8147e8f23e2cec54c85bbd299fb7", size = 82398488, upload-time = "2026-12-18T07:27:01.706Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/a0/07d860dc4c2a7502c8620a454975095e5423c3fa5686d9cbf69cb9698a11/mlx_metal-0.33.0-py3-none-macosx_27_0_arm64.whl", hash = "sha256:badd3decd5bbd9ddd905a6f35e5ac6111a72a43294acd0679b5414ab9dafc6e0", size = 83275527, upload-time = "2026-12-18T07:27:05.074Z" },
 ]
 
 [[package]]
@@ -1515,7 +1525,7 @@ name = "pexpect"
 version = "4.9.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "ptyprocess", marker = "sys_platform != 'emscripten' and sys_platform != 'win32'" },
+    { name = "ptyprocess" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/42/92/cc564bf6381ff43ce1f4d06852fc19a2f11d180f23dc32d9588bee2f149d/pexpect-4.9.0.tar.gz", hash = "sha256:ee7d41123f3c9911050ea2c2dac107568dc43b2d3b0c7557a33212c398ead30f", size = 166450, upload-time = "2023-11-25T09:07:26.339Z" }
 wheels = [

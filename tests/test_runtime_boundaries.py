@@ -553,7 +553,7 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     testing_doc = (ROOT / "docs/testing.md").read_text()
     agents_doc = (ROOT / "AGENTS.md").read_text()
 
-    assert "ubuntu-22.04" in testing_doc
+    assert "ubuntu-24.04" in testing_doc
     assert 'pytest -m "not slow"' in testing_doc
     assert "--run-reference" in testing_doc
     assert "--run-data" in testing_doc

@@ -9,10 +9,10 @@ jobs:
   build:
     name: Build release distributions
     # Hosted macOS VMs have no GPU and abort during MLX Metal initialization
-    # (ml-explore/mlx#3148). Ubuntu 22.04 ships g++-11 for mlx-cpu
-    # (ml-explore/mlx#2281), builds the pure-Python py3-none-any wheel cleanly,
-    # and runs the isolated wheel import smoke on mlx-cpu.
-    runs-on: ubuntu-22.04
+    # (ml-explore/mlx#3148). Ubuntu 24.04 satisfies mlx-cpu >= 0.33.0's
+    # manylinux_2_39 (glibc >= 2.39) floor, builds the pure-Python py3-none-any
+    # wheel cleanly, and runs the isolated wheel import smoke on mlx-cpu.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     steps:

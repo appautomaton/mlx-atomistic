@@ -617,6 +617,8 @@ def test_freeze_preflight_rejects_source_drift_and_existing_formal_output(
         "implementation_inventory",
         lambda *_: contract["implementation_freeze"]["inventory"],
     )
+    lock_sha256 = contract["dependency_lock"]["sha256"]
+    monkeypatch.setattr(dhfr_npt_v2, "_file_sha256", lambda *_: lock_sha256)
     formal = tmp_path / "formal"
 
     result = dhfr_npt_v2.freeze_check(
@@ -626,6 +628,14 @@ def test_freeze_preflight_rejects_source_drift_and_existing_formal_output(
     )
 
     assert result["status"] == "passed"
+    monkeypatch.setattr(dhfr_npt_v2, "_file_sha256", lambda *_: "0" * 64)
+    with pytest.raises(DHFRNPTValidationError, match="dependency lock drifted"):
+        dhfr_npt_v2.freeze_check(
+            contract_path=dhfr_npt_v2.DEFAULT_CONTRACT_PATH,
+            prepared_dir=tmp_path / "unused",
+            formal_root=formal,
+        )
+    monkeypatch.setattr(dhfr_npt_v2, "_file_sha256", lambda *_: lock_sha256)
     monkeypatch.setattr(dhfr_npt_v2, "implementation_inventory", lambda *_: [])
     with pytest.raises(DHFRNPTValidationError, match="source drifted"):
         dhfr_npt_v2.freeze_check(
