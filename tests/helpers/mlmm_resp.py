@@ -124,7 +124,7 @@ class OpenMMEwaldCoupling:
     def __init__(self, box, solute, charges, *, tolerance: float = 1.0e-7) -> None:
         """Create one context for a fixed box and fixed charges of the other atoms."""
 
-        import openmm as mm
+        mm = pytest.importorskip("openmm")
 
         self.solute = np.asarray(solute)
         self.others = np.array(charges, dtype=np.float64)
