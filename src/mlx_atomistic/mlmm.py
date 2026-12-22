@@ -1,9 +1,10 @@
 """Couple a learned solute energy to a classical periodic system.
 
 ``mlx_atomistic.prep.mlmm`` removes the solute's classical internal energy.
-`AceFFSoluteForceTerm` supplies the replacement at run time. The embedding is
-mechanical, so the solute keeps fixed classical charges for every interaction
-with its surroundings.
+`AceFFSoluteForceTerm` supplies the replacement at run time with mechanical
+embedding. The solute keeps fixed classical charges for every interaction with
+its surroundings. `AceFFRespSoluteForceTerm` uses AceFF-2-RESP-1 and can replace
+those charges in the short-range solute-environment Coulomb energy.
 """
 
 from __future__ import annotations
@@ -22,10 +23,13 @@ from mlx_atomistic.tensornet2 import (
     AceFFForceTerm,
     TensorNet2Config,
     TensorNet2Weights,
+    tensornet2_energy_forces,
 )
 from mlx_atomistic.units import MDUnitSystem
 
 STRIP_SCHEMA = "mlx-atomistic.mlmm-solute-strip.v1"
+EMBEDDING_ARMS = ("control", "static", "dynamic")
+_NEUTRAL_LIMIT_E = 1.0e-3
 
 
 class SoluteGeometryError(ValueError):
@@ -270,6 +274,322 @@ class AceFFSoluteForceTerm:
             )
 
 
+class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
+    """Add the AceFF-2-RESP-1 energy of one molecule and a charge correction.
+
+    The classical system keeps its fixed solute charges in PME. This term adds the
+    vacuum energy of the solute and, for every solute atom ``i`` and every other atom
+    ``j`` at its nearest image, the short-range Coulomb energy of the charge difference::
+
+        dE = k_e * sum_ij (q_i - q_i_classical) * q_j * erfc(alpha * r_ij) / r_ij
+
+    ``arm`` selects ``q_i``:
+
+    - ``"control"`` keeps the classical charges, so ``dE`` is zero.
+    - ``"static"`` uses the given ``static_charges``.
+    - ``"dynamic"`` uses the model charges at the current geometry. The forces then
+      include the response of the charges to the solute coordinates.
+
+    The environment also receives forces from ``dE``. The pair sum has no cutoff.
+    ``erfc`` removes part of the interaction at every distance, and PME adds that part
+    back only for the classical charges. The value of ``dE`` therefore depends on
+    ``alpha``. The checks and limits of `AceFFSoluteForceTerm` apply here too.
+    """
+
+    def __init__(
+        self,
+        model: AceFFForceTerm,
+        active_indices: Sequence[int] | np.ndarray,
+        solute_bonds: Sequence[Sequence[int]] | np.ndarray,
+        *,
+        atom_count: int,
+        real_cutoff: float,
+        units: MDUnitSystem,
+        charges: Sequence[float] | np.ndarray,
+        alpha: float,
+        arm: str,
+        static_charges: Sequence[float] | np.ndarray | None = None,
+        name: str = "aceff_resp_solute",
+    ) -> None:
+        """Bind an AceFF-2-RESP-1 model to the solute atoms of a larger system.
+
+        Args:
+            model: AceFF-2-RESP-1 term for the solute, with the settings that
+                `AceFFSoluteForceTerm` requires.
+            active_indices: Global index of each solute atom in model order.
+            solute_bonds: Global index pairs that connect the whole solute.
+            atom_count: Number of atoms in the complete system.
+            real_cutoff: PME real-space cutoff in the system's length unit.
+            units: Units of the system's coordinates and energies.
+            charges: Classical charge of every atom in the complete system.
+            alpha: PME splitting parameter in the inverse of the system's length unit.
+            arm: ``"control"``, ``"static"`` or ``"dynamic"``.
+            static_charges: Solute charges in model order for the static arm, for
+                example from `conformer_averaged_charges`. Other arms reject them.
+            name: Energy component label for MD diagnostics.
+        """
+
+        super().__init__(
+            model,
+            active_indices,
+            solute_bonds,
+            atom_count=atom_count,
+            real_cutoff=real_cutoff,
+            units=units,
+            name=name,
+        )
+        if not model.config.is_resp:
+            raise ValueError("charge embedding needs the AceFF-2-RESP-1 model")
+        if arm not in EMBEDDING_ARMS:
+            raise ValueError(f"arm must be one of {EMBEDDING_ARMS}, got {arm!r}")
+        if (arm == "static") != (static_charges is not None):
+            raise ValueError("static_charges are required by the static arm and only there")
+        if not (np.isfinite(alpha) and alpha > 0.0):
+            raise ValueError(f"alpha must be positive, got {alpha:g}")
+        classical = np.asarray(charges, dtype=np.float64)
+        if classical.shape != (self._atom_count,) or not np.all(np.isfinite(classical)):
+            raise ValueError(f"charges must hold {self._atom_count} finite values")
+        _require_neutral("classical solute charges", classical[self._solute])
+
+        self.arm = arm
+        self.alpha = float(alpha)
+        self.static_charges = None
+        if static_charges is not None:
+            frozen = np.asarray(static_charges, dtype=np.float64)
+            if frozen.shape != self._solute.shape:
+                raise ValueError(f"static_charges must hold {self._solute.size} values")
+            _require_neutral("static_charges", frozen)
+            self.static_charges = as_mx_array(frozen.astype(np.float32))
+        environment = np.setdiff1d(np.arange(self._atom_count), self._solute)
+        self._environment = as_mx_array(environment.astype(np.int32), dtype=mx.int32)
+        self._classical_charges = as_mx_array(classical[self._solute].astype(np.float32))
+        # Coulomb constant times charge, in energy times length per unit charge.
+        self._sources = as_mx_array(
+            (units.coulomb_constant * classical[environment]).astype(np.float32)
+        )
+        self._atomic_numbers = np.asarray(model._z_mx)[0]
+
+    @classmethod
+    def from_artifact(
+        cls,
+        artifact: PreparedMLXArtifact,
+        weights: TensorNet2Weights,
+        config: TensorNet2Config,
+        *,
+        arm: str,
+        static_charges: Sequence[float] | np.ndarray | None = None,
+        name: str = "aceff_resp_solute",
+    ) -> AceFFRespSoluteForceTerm:
+        """Build the term from an artifact whose solute was stripped.
+
+        The classical charges and the PME splitting parameter come from the artifact.
+
+        Args:
+            artifact: Artifact made with ``strip_solute_internal_terms``.
+            weights: Validated AceFF-2-RESP-1 weights.
+            config: Validated AceFF-2-RESP-1 configuration.
+            arm: ``"control"``, ``"static"`` or ``"dynamic"``.
+            static_charges: Solute charges in model order for the static arm.
+            name: Energy component label for MD diagnostics.
+
+        Returns:
+            A term for the recorded solute in the artifact's units.
+
+        Raises:
+            ValueError: If the artifact has no stripping record, physical units
+                or PME settings, or if the arm and charges do not fit together.
+        """
+
+        base = AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
+        alpha = np.asarray(artifact.arrays.get("pme_alpha", ()))
+        if alpha.size != 1:
+            raise ValueError("artifact must have PME configured")
+        return cls(
+            base.model,
+            base._solute,
+            base._bonds,
+            atom_count=artifact.atom_count,
+            real_cutoff=base.real_cutoff,
+            units=artifact.unit_system,
+            charges=artifact.arrays["charges"],
+            alpha=float(alpha.item()),
+            arm=arm,
+            static_charges=static_charges,
+            name=name,
+        )
+
+    def energy_forces(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Return the model energy plus ``dE`` and the forces on every atom.
+
+        Args:
+            positions: Full-system coordinates, shape ``(N, 3)``, wrapped or not.
+            cell: Orthorhombic periodic cell of the classical system.
+            pairs: Accepted for interface uniformity and ignored.
+
+        Returns:
+            Scalar energy and ``(N, 3)`` forces.
+        """
+
+        energy, forces, _ = self.energy_forces_with_components(positions, cell, pairs)
+        return energy, forces
+
+    def energy_forces_with_components(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
+        """Return energy, forces and the separate model and embedding energies.
+
+        Args:
+            positions: Full-system coordinates, shape ``(N, 3)``, wrapped or not.
+            cell: Orthorhombic periodic cell of the classical system.
+            pairs: Accepted for interface uniformity and ignored.
+
+        Returns:
+            Scalar energy, ``(N, 3)`` forces and the energies ``model`` and
+            ``embedding``. The embedding energy is ``dE``.
+        """
+
+        positions = as_mx_array(positions)
+        if self.arm == "dynamic":
+            return self._dynamic(positions, cell)
+        model_energy, forces = super().energy_forces(positions, cell, pairs)
+        if self.arm == "control":
+            components = {"model": model_energy, "embedding": mx.zeros_like(model_energy)}
+            return model_energy, forces, components
+        potential, unit_forces = self._environment_field(positions, self._cell_lengths(cell))
+        embedding, pair_forces = self._pair_energy_forces(
+            self.static_charges, potential, unit_forces, positions
+        )
+        components = {"model": model_energy, "embedding": embedding}
+        return model_energy + embedding, forces + pair_forces, components
+
+    def _dynamic(
+        self, positions: mx.array, cell: Cell | None
+    ) -> tuple[mx.array, mx.array, dict[str, mx.array]]:
+        """Evaluate the dynamic arm with one forward and one backward model pass."""
+
+        if positions.shape != (self._atom_count, 3):
+            msg = f"positions must have shape ({self._atom_count}, 3), got {positions.shape}"
+            raise ValueError(msg)
+        lengths = self._cell_lengths(cell)
+        molecule = self._unwrapped_solute(positions, lengths)
+        self._require_within_cutoff(molecule, positions, lengths)
+        potential, unit_forces = self._environment_field(positions, lengths)
+        # The potential is dE/dq and depends only on positions. As the cotangent of the
+        # charges it gives the charge-response force in the model's own backward pass.
+        output, model_forces = tensornet2_energy_forces(
+            self.model.weights,
+            self.model.config,
+            self._atomic_numbers,
+            self.length_scale * molecule,
+            coulomb_cutoff=None,
+            remove_ref_energy=True,
+            charge_cotangent=potential / self.energy_scale,
+        )
+        embedding, forces = self._pair_energy_forces(
+            output.final_charges[:, 0], potential, unit_forces, positions
+        )
+        solute_forces = (self.length_scale * self.energy_scale) * model_forces
+        model_energy = self.energy_scale * output.energy_interaction
+        components = {"model": model_energy, "embedding": embedding}
+        forces = forces.at[self._active].add(solute_forces)
+        return model_energy + embedding, forces, components
+
+    def _environment_field(
+        self, positions: mx.array, lengths: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Return the screened potential on each solute atom and its pair forces.
+
+        The potential has shape ``(n,)``. Entry ``(i, j)`` of the second array is the
+        force on solute atom ``i`` from environment atom ``j`` for unit charge on ``i``.
+        """
+
+        delta = positions[self._active][:, None] - positions[self._environment][None]
+        delta = delta - lengths * mx.round(delta / lengths)
+        r2 = mx.sum(delta * delta, axis=-1)
+        distance = mx.sqrt(r2)
+        pair_potential = self._sources * (1.0 - mx.erf(self.alpha * distance)) / distance
+        gaussian = (2.0 * self.alpha / float(np.sqrt(np.pi))) * mx.exp(-(self.alpha**2) * r2)
+        radial = (pair_potential + self._sources * gaussian) / r2
+        return mx.sum(pair_potential, axis=1), radial[..., None] * delta
+
+    def _pair_energy_forces(
+        self,
+        solute_charges: mx.array,
+        potential: mx.array,
+        unit_forces: mx.array,
+        positions: mx.array,
+    ) -> tuple[mx.array, mx.array]:
+        """Return ``dE`` and its forces at fixed solute charges."""
+
+        difference = solute_charges - self._classical_charges
+        pair_forces = difference[:, None, None] * unit_forces
+        forces = mx.zeros_like(positions).at[self._active].add(mx.sum(pair_forces, axis=1))
+        forces = forces.at[self._environment].add(-mx.sum(pair_forces, axis=0))
+        return mx.sum(difference * potential), forces
+
+
+def conformer_averaged_charges(
+    model: AceFFForceTerm,
+    conformers: Sequence[np.ndarray] | np.ndarray,
+    active_indices: Sequence[int] | np.ndarray,
+    solute_bonds: Sequence[Sequence[int]] | np.ndarray,
+) -> np.ndarray:
+    """Return fixed solute charges for the static arm.
+
+    The model charges are averaged over the conformers and then over atoms that the
+    bond graph cannot tell apart, such as the three hydrogens of a methyl group.
+
+    Args:
+        model: AceFF-2-RESP-1 term for the solute.
+        conformers: Solute coordinates in Angstrom, shape ``(C, n, 3)``.
+        active_indices: Global index of each solute atom in model order.
+        solute_bonds: Global index pairs that connect the whole solute.
+
+    Returns:
+        One FP64 charge for each atom in model order.
+
+    Raises:
+        SoluteGeometryError: If the bonds do not connect exactly the solute atoms.
+    """
+
+    if not model.config.is_resp:
+        raise ValueError("charge averaging needs the AceFF-2-RESP-1 model")
+    if len(conformers) == 0:
+        raise ValueError("conformers must hold at least one geometry")
+    numbers = np.asarray(model._z_mx)[0]
+    active = np.asarray(active_indices, dtype=np.int64)
+    if active.shape != numbers.shape:
+        raise ValueError(f"active_indices must hold {numbers.size} atoms, got {active.size}")
+    _bond_tree(active, solute_bonds)
+    charges = np.mean(
+        [np.asarray(model.charges(frame), dtype=np.float64)[:, -1] for frame in conformers],
+        axis=0,
+    )
+    # Refine the element labels by the labels of the bonded atoms until they are stable.
+    neighbors = _bond_neighbors(active, solute_bonds)
+    labels = [int(number) for number in numbers]
+    for _ in range(numbers.size):
+        keys = [(labels[a], *sorted(labels[b] for b in neighbors[a])) for a in range(numbers.size)]
+        ranks = {key: rank for rank, key in enumerate(sorted(set(keys)))}
+        labels = [ranks[key] for key in keys]
+    totals = np.bincount(labels, weights=charges)
+    return (totals / np.bincount(labels))[labels]
+
+
+def _require_neutral(label: str, charges: np.ndarray) -> None:
+    total = float(charges.sum())
+    if not abs(total) <= _NEUTRAL_LIMIT_E:
+        raise ValueError(f"{label} must sum to zero, got {total:g} e")
+
+
 def require_solute_within_cutoff(
     positions: np.ndarray,
     solute_indices: np.ndarray,
@@ -343,14 +663,26 @@ def _unwrapped_solute(
     return molecule
 
 
-def _bond_tree(solute: np.ndarray, solute_bonds: np.ndarray) -> list[tuple[int, int]]:
-    """Return local parent-child pairs in breadth-first order from the first atom."""
+def _bond_neighbors(
+    solute: np.ndarray, solute_bonds: Sequence[Sequence[int]] | np.ndarray
+) -> list[list[int]]:
+    """Return the local indices of the atoms bonded to each solute atom."""
 
     local = {int(atom): index for index, atom in enumerate(solute)}
     neighbors: list[list[int]] = [[] for _ in range(solute.size)]
-    for left, right in np.asarray(solute_bonds, dtype=np.int64).reshape((-1, 2)):
-        neighbors[local[int(left)]].append(local[int(right)])
-        neighbors[local[int(right)]].append(local[int(left)])
+    for left, right in np.asarray(solute_bonds, dtype=np.int64).reshape((-1, 2)).tolist():
+        if left not in local or right not in local:
+            msg = f"solute bond ({left}, {right}) has an atom outside the solute"
+            raise SoluteGeometryError(msg)
+        neighbors[local[left]].append(local[right])
+        neighbors[local[right]].append(local[left])
+    return neighbors
+
+
+def _bond_tree(solute: np.ndarray, solute_bonds: np.ndarray) -> list[tuple[int, int]]:
+    """Return local parent-child pairs in breadth-first order from the first atom."""
+
+    neighbors = _bond_neighbors(solute, solute_bonds)
     tree: list[tuple[int, int]] = []
     seen = {0}
     queue = deque([0])
@@ -369,8 +701,11 @@ def _bond_tree(solute: np.ndarray, solute_bonds: np.ndarray) -> list[tuple[int, 
 
 
 __all__ = [
+    "EMBEDDING_ARMS",
     "STRIP_SCHEMA",
+    "AceFFRespSoluteForceTerm",
     "AceFFSoluteForceTerm",
     "SoluteGeometryError",
+    "conformer_averaged_charges",
     "require_solute_within_cutoff",
 ]
