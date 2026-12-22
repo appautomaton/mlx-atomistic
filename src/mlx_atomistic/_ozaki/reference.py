@@ -12,10 +12,8 @@ from .policy import (
     MODULI,
     PREFIXES,
     SLAB_K,
-    Hardware,
     blas_provider,
     choose_prefix,
-    metal_rejection,
     validate_shape,
 )
 
@@ -189,13 +187,17 @@ def gemm(
     allow_14: bool = False,
     workspace: int = MAX_WORKSPACE,
     return_info: bool = False,
+    check_garner: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, GemmInfo]:
     """Multiply host matrices with binary64 or complex128 output.
 
     Ordinary auto and CPU requests use NumPy BLAS. The reference backend
     exercises modular arithmetic. Certified finite dots use exact integers
     even beyond CRT capacity. Nonfinite inputs follow NumPy semantics.
-    The workspace limit applies to prospective Metal scratch only.
+    Explicit GPU requests require an active supported GPU stream. They reject
+    complex, nonfinite and over-capacity inputs. Set check_garner to compare
+    the GPU reconstruction with CPU arithmetic on the same residue planes.
+    The workspace limit applies to Metal scratch only.
     """
     if precision not in ("ordinary", "certified"):
         raise ValueError("Precision must be ordinary or certified")
@@ -203,6 +205,8 @@ def gemm(
         raise ValueError("Unknown backend")
     if isinstance(workspace, bool) or not isinstance(workspace, int) or workspace < 0:
         raise ValueError("Workspace budget must be a nonnegative integer")
+    if check_garner and backend != "gpu":
+        raise ValueError("Garner parity checks require the GPU backend")
     left, right = _operand(a, op_a), _operand(b, op_b)
     m, k = left.shape
     if right.shape[0] != k:
@@ -212,22 +216,22 @@ def gemm(
     validate_shape(m, n, k, dtype.itemsize)
     if not min(m, n, k):
         result, info = np.zeros((m, n), dtype=dtype), GemmInfo("empty", "zero dimension")
-    elif backend == "gpu":
-        raise RuntimeError("GPU execution is unavailable for the CPU reference")
     else:
         left = left.astype(dtype, copy=False)
         right = right.astype(dtype, copy=False)
         certified = precision == "certified"
-        if not (np.isfinite(left).all() and np.isfinite(right).all()):
+        if backend == "gpu":
+            from .metal import real_product
+
+            result, info = real_product(
+                left, right, allow_14=allow_14, workspace=workspace, check_garner=check_garner
+            )
+        elif not (np.isfinite(left).all() and np.isfinite(right).all()):
             result = left @ right
             info = GemmInfo("blas", "nonfinite input", blas=blas_provider())
         elif certified or backend == "reference":
             result, info = _reference(left, right, certified, allow_14)
         else:
-            reason = (
-                "explicit CPU"
-                if backend == "cpu"
-                else metal_rejection(Hardware(), m, n, k, workspace=workspace)
-            )
+            reason = "explicit CPU" if backend == "cpu" else "Metal execution not validated"
             result, info = left @ right, GemmInfo("blas", reason, blas=blas_provider())
     return (result, info) if return_info else result

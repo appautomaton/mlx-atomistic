@@ -1,0 +1,318 @@
+"""CPU geometry checks and opt-in execution gates for the real Metal backend."""
+
+import math
+from dataclasses import replace
+from fractions import Fraction
+from time import monotonic
+
+import numpy as np
+import pytest
+
+from mlx_atomistic._ozaki import gemm, metal, unpack_words
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware
+from mlx_atomistic._ozaki.tiles import GROUP, Geometry
+
+_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+
+
+@pytest.mark.parametrize(
+    ("shape", "padded", "grid", "depths"),
+    [
+        ((1, 1, 1), (64, 32), (128, 1, 16), [64]),
+        ((64, 32, 64), (64, 32), (128, 1, 16), [64]),
+        ((65, 33, 67), (128, 64), (256, 2, 16), [128]),
+        ((129, 99, 65535), (192, 128), (512, 3, 16), [SLAB_K]),
+        ((2, 3, 65536), (64, 32), (128, 1, 16), [SLAB_K]),
+        ((2, 3, 65537), (64, 32), (128, 1, 16), [SLAB_K, 64]),
+        ((2, 3, 133145), (64, 32), (128, 1, 16), [SLAB_K, SLAB_K, 2112]),
+    ],
+)
+def test_physical_geometry(shape, padded, grid, depths):
+    g = Geometry(*shape, 16)
+    assert g.padded == padded
+    assert g.grid == grid
+    assert GROUP == (128, 1, 1)
+    assert g.slab_count == len(depths)
+    assert [d for _, d in g.slabs()] == depths
+    end = 0
+    for block, depth in g.slabs():
+        assert block.start == end
+        assert 0 <= depth - (block.stop - block.start) < 64
+        assert g.dimensions(depth).tolist() == [*padded, depth, 16]
+        end = block.stop
+    assert end == shape[2]
+
+
+def test_plane_layout_zero_padding_and_crop():
+    g = Geometry(2, 3, 67, 22)
+    a = np.arange(134, dtype=np.int64).reshape(2, 67) - 128
+    b = np.arange(201, dtype=np.int64).reshape(3, 67) + 127
+    left, right = g.pack_slab(a, b, slice(0, 67))
+    assert left.shape == (22, 64, 128)
+    assert right.shape == (22, 128, 32)
+    assert left.dtype == right.dtype == np.int8
+    assert not left[:, 2:, :].any() and not left[:, :, 67:].any()
+    assert not right[:, 67:, :].any() and not right[:, :, 3:].any()
+    for i, modulus in enumerate(MODULI):
+        np.testing.assert_array_equal(left[i, :2, :67].astype(int) % modulus, a % modulus)
+        np.testing.assert_array_equal(right[i, :67, :3].astype(int) % modulus, b.T % modulus)
+
+
+def test_invalid_shapes_slabs_and_budget():
+    for args in [(0, 3, 1, 16), (1, 1, 2, 23), (1, 1, -1, 16)]:
+        with pytest.raises(ValueError):
+            Geometry(*args)
+    with pytest.raises(OverflowError):
+        Geometry(4096, 4096, 65536, 16)
+    g = Geometry(1, 2, 3, 16)
+    for depth in (0, 1, 65, 128, SLAB_K + 64):
+        with pytest.raises(ValueError):
+            g.dimensions(depth)
+    g.admit(_HOST, g.scratch_bytes)
+    with pytest.raises(MemoryError):
+        g.admit(_HOST, g.scratch_bytes - 1)
+    with pytest.raises(MemoryError):
+        g.admit(replace(_HOST, recommended_bytes=100), MAX_WORKSPACE)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"system": "linux"},
+        {"gpu_stream": False},
+        {"metal": False},
+        {"macos_major": 15},
+        {"apple_family": 7},
+        {"apple_family": 8},
+        {"apple_family": 9},
+        {"apple_family": None},
+        {"recommended_bytes": None},
+    ],
+)
+def test_unsupported_host_cannot_reach_a_kernel(monkeypatch, changes):
+    monkeypatch.setattr(metal, "hardware", lambda: replace(_HOST, **changes))
+    monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected GPU factory"))
+    with pytest.raises(RuntimeError, match="GPU"):
+        gemm(np.eye(2), np.eye(2), backend="gpu")
+
+
+def test_auto_never_enters_metal(monkeypatch):
+    monkeypatch.setattr(metal, "hardware", lambda: pytest.fail("unexpected GPU inspection"))
+    monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected GPU factory"))
+    a = np.arange(64.0).reshape(8, 8)
+    out, info = gemm(a, a.T, return_info=True)
+    assert (info.route, info.reason) == ("blas", "Metal execution not validated")
+    np.testing.assert_array_equal(out, a @ a.T)
+    assert gemm(a, a.T, precision="certified", return_info=True)[1].route == "crt"
+    with pytest.raises(ValueError, match="parity"):
+        gemm(a, a, check_garner=True)
+
+
+def test_gpu_rejects_unrepresentable_inputs_before_launch(monkeypatch):
+    monkeypatch.setattr(metal, "hardware", lambda: _HOST)
+    monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected GPU factory"))
+    with pytest.raises(TypeError, match="real"):
+        gemm(np.eye(1, dtype=complex), np.eye(1), backend="gpu")
+    with pytest.raises(ValueError, match="infinity"):
+        gemm(np.array([[math.inf]]), np.eye(1), backend="gpu")
+    with pytest.raises(OverflowError, match="capacity"):
+        gemm(np.array([[1.0, 2.0**-200]]), np.ones((2, 1)), backend="gpu")
+    with pytest.raises(MemoryError):
+        gemm(np.eye(1), np.eye(1), workspace=0, backend="gpu")
+
+
+def test_cached_kernel_sources_without_metal(monkeypatch):
+    import mlx.core as mx
+
+    seen = []
+
+    def factory(**kwargs):
+        seen.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(mx.fast, "metal_kernel", factory, raising=False)
+    metal.kernel.cache_clear()
+    try:
+        for spec in (metal.TILE, metal.REDUCE, metal.GARNER):
+            assert metal.kernel(spec) is metal.kernel(spec)
+        assert len(seen) == 3
+        assert [entry["output_names"] for entry in seen] == [["raw"], ["merged"], ["words"]]
+        tile, reduce, garner = (entry["source"] for entry in seen)
+        assert "threadgroup_position_in_grid" in tile and "return" not in tile
+        assert "execution_simdgroups<4>" in tile and "mode::multiply" in tile
+        assert "64, 32, 64" in tile and "k += 64" in tile
+        assert "raw[i] % m" in reduce and "previous[i]" in reduce
+        assert "oz_round" in garner and "oz_add_product" in garner
+        assert "uint w[6]" in seen[2]["header"]
+        assert "double" not in seen[2]["header"]
+        for i, inverse in enumerate(metal._INVERSES):
+            assert math.prod(MODULI[:i]) * inverse % MODULI[i] == 1
+    finally:
+        metal.kernel.cache_clear()
+
+
+def test_debug_parity_checks_exact_word_bits():
+    planes = np.zeros((16, 1, 1), dtype=np.uint8)
+    metal._check_words(np.zeros((1, 1)), planes, (0,), (0,))
+    with pytest.raises(ArithmeticError, match="disagrees"):
+        metal._check_words(np.array([[-0.0]]), planes, (0,), (0,))
+
+
+def test_launch_contract_with_cpu_buffers_only(monkeypatch):
+    import mlx.core as mx
+
+    calls = []
+
+    def capture(spec):
+        def make_output(**kwargs):
+            calls.append((spec.name, kwargs["grid"], kwargs["threadgroup"]))
+            assert kwargs["stream"] == mx.gpu
+            assert len(kwargs["inputs"]) == len(spec.inputs)
+            shape, dtype = kwargs["output_shapes"][0], kwargs["output_dtypes"][0]
+            return (mx.zeros(shape, dtype=dtype, stream=mx.cpu),)
+
+        return make_output
+
+    monkeypatch.setattr(metal, "kernel", capture)
+    geometry = Geometry(65, 33, 67, 16)
+    with mx.stream(mx.cpu):
+        lhs = mx.zeros((16, 128, 128), dtype=mx.int8)
+        rhs = mx.zeros((16, 128, 64), dtype=mx.int8)
+        prior = mx.zeros((16, 128, 64), dtype=mx.uint8)
+        raw, reduced = metal._multiply_slab(geometry, lhs, rhs, prior)
+        assert raw.shape == reduced.shape == prior.shape
+        assert raw.dtype == mx.int32 and reduced.dtype == mx.uint8
+        words = metal._reconstruct(geometry, reduced, (0,) * 65, (0,) * 33)
+        assert words.shape == (128, 64, 2) and words.dtype == mx.uint32
+        with pytest.raises(ValueError, match="slab buffers"):
+            metal._multiply_slab(geometry, lhs, rhs, raw)
+        with pytest.raises(ValueError, match="residue planes"):
+            metal._reconstruct(geometry, raw, (0,) * 65, (0,) * 33)
+    assert calls == [
+        ("ozaki_tile", (256, 2, 16), (128, 1, 1)),
+        ("ozaki_reduce", (64, 128, 16), (32, 4, 1)),
+        ("ozaki_garner", (64, 128, 1), (32, 4, 1)),
+    ]
+
+
+@pytest.fixture
+def gpu():
+    import mlx.core as mx
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal unavailable")
+    with mx.stream(mx.gpu):
+        Geometry(1, 1, 1, 16).admit(metal.hardware(), MAX_WORKSPACE)
+        yield mx
+
+
+@pytest.mark.gpu
+def test_g2_signed_tile_and_reduced_planes(gpu):
+    start = monotonic()
+    rng = np.random.default_rng(771)
+    for m, n, k in ((64, 32, 64), (65, 33, 67)):
+        g = Geometry(m, n, k, 22)
+        for _ in range(2):
+            x = rng.integers(-9999, 10000, size=(m, k))
+            y = rng.integers(-9999, 10000, size=(n, k))
+            x[0] = y[0] = 0
+            a, b = g.pack_slab(x, y, slice(0, k))
+            prior = gpu.array(np.zeros((g.planes, *g.padded), dtype=np.uint8))
+            raw, reduced = metal._multiply_slab(g, gpu.array(a), gpu.array(b), prior)
+            gpu.eval(raw, reduced)
+            expected = a.astype(np.int64) @ b.astype(np.int64)
+            np.testing.assert_array_equal(np.asarray(raw), expected)
+            np.testing.assert_array_equal(
+                np.asarray(reduced), expected % np.array(MODULI)[:, None, None]
+            )
+    assert monotonic() - start < 120
+
+
+@pytest.mark.gpu
+def test_g3_extremes_across_slab_and_int32_boundaries(gpu):
+    start = monotonic()
+    for center in (65536, 131071, 133144):
+        for k in (center - 1, center, center + 1):
+            g = Geometry(2, 2, k, 16)
+            g.admit(metal.hardware(), MAX_WORKSPACE)
+            x = np.broadcast_to(np.array([-128, -127])[:, None], (2, k))
+            y = np.broadcast_to(np.array([-128, 127])[:, None], (2, k))
+            merged = gpu.array(np.zeros((16, *g.padded), dtype=np.uint8))
+            count = 0
+            for block, depth in g.slabs():
+                count += 1
+                a, b = g.pack_slab(x, y, block)
+                assert depth <= SLAB_K
+                raw, merged = metal._multiply_slab(g, gpu.array(a), gpu.array(b), merged)
+                gpu.eval(raw, merged)
+                expected = a[:, :2, 0, None].astype(np.int64) * b[:, 0, None, :]
+                expected *= block.stop - block.start
+                np.testing.assert_array_equal(np.asarray(raw)[:, :2], expected)
+                del raw, a, b
+            assert count == g.slab_count == (k + 65535) // 65536
+            exact = x[:, :1] @ y[:, :1].T * k
+            expected = exact % np.array(MODULI[:16])[:, None, None]
+            np.testing.assert_array_equal(np.asarray(merged)[:, :2, :2], expected)
+            words = metal._reconstruct(g, merged, (0, 0), (0, 0))
+            gpu.eval(words)
+            np.testing.assert_array_equal(unpack_words(np.asarray(words))[:2, :2], exact)
+    assert monotonic() - start < 150
+
+
+def _gpu_product(a, b, **kwargs):
+    out, info = gemm(
+        a, b, backend="gpu", precision="certified", return_info=True, check_garner=True, **kwargs
+    )
+    assert info.route == "gpu"
+    return out, info
+
+
+@pytest.mark.gpu
+def test_g4_real_dgemm(gpu):
+    start = monotonic()
+    rng = np.random.default_rng(771)
+    for m, k, n, op_a, op_b in [
+        (32, 32, 32, "N", "N"),
+        (128, 128, 128, "T", "H"),
+        (65, 257, 33, "H", "N"),
+    ]:
+        a = np.linalg.qr(rng.normal(size=(k, m)))[0].T * np.linspace(1, 2, m)[:, None]
+        b = np.linalg.qr(rng.normal(size=(k, n)))[0] * np.linspace(1, 2, n)
+        out, _ = _gpu_product(
+            a if op_a == "N" else a.T, b if op_b == "N" else b.T, op_a=op_a, op_b=op_b
+        )
+        expected = a @ b
+        assert np.linalg.norm(out - expected) <= 5e-15 * np.linalg.norm(expected)
+        for index in rng.choice(m * n, size=64, replace=False):
+            i, j = divmod(int(index), n)
+            exact = sum(Fraction(x) * Fraction(y) for x, y in zip(a[i], b[:, j], strict=True))
+            assert out[i, j].hex() == float(exact).hex()
+    assert monotonic() - start < 180
+
+
+@pytest.mark.gpu
+def test_g5_real_cancellation_and_rounding(gpu):
+    start = monotonic()
+    rng = np.random.default_rng(771)
+    for d, prefix in ((0, 16), (20, 18), (30, 20), (45, 22), (21, 22), (60, None)):
+        t = math.ldexp(float.fromhex("0x1.5555555555555p+0"), -d)
+        u = t if d == 21 else float.fromhex("0x1.aaaaaaaaaaaabp+0")
+        a, b = np.zeros((2, 256))
+        sign, other = rng.choice([-1, 1], size=2)
+        a[:3], b[:3] = (1, sign * t, -1), (1, other * u, 1)
+        if prefix is None:
+            with pytest.raises(OverflowError, match="capacity"):
+                _gpu_product(a[None], b[:, None])
+            continue
+        result, info = _gpu_product(a[None], b[:, None])
+        assert info.prefixes == (prefix,)
+        exact = Fraction(a[1]) * Fraction(b[1])
+        assert result.item().hex() == float(exact).hex()
+        assert abs(Fraction(result.item()) - exact) <= abs(exact) * Fraction(1, 10**15)
+    tiny = math.ldexp(1.0, -1074)
+    a = np.array([[-tiny], [3 * tiny], [0.0], [np.finfo(np.float64).max]])
+    result, info = _gpu_product(a, np.array([[0.5, 2.0]]), allow_14=True)
+    assert info.prefixes == (14,)
+    assert result[:3, 0].tobytes() == np.array([-0.0, 2 * tiny, 0.0]).tobytes()
+    assert result[3, 1] == math.inf
+    assert monotonic() - start < 180
