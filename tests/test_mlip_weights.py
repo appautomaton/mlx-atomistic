@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import pickle
+import runpy
 import stat
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from mlx_atomistic._artifact_identity import ArtifactIntegrityError
 from mlx_atomistic.mlip_weights import (
     COULOMB_DAMPING_CUTOFF,
     MLIP_ARTIFACT_KIND,
+    MLIP_CHECKPOINTS,
     MLIP_PACKAGE_SCHEMA_VERSION,
     SUPPORTED_ELEMENTS,
     SUPPORTED_TOTAL_CHARGES,
@@ -32,7 +34,9 @@ from mlx_atomistic.mlip_weights import (
     load_aceff2_zip_checkpoint,
     load_mlip_safetensors_package,
     normalize_aceff2_checkpoint,
+    normalize_aceff2_resp_checkpoint,
 )
+from mlx_atomistic.tensornet2 import TensorNet2Config
 
 
 class _FakePersistentRef:
@@ -804,3 +808,333 @@ def test_converter_cli_roundtrip(tmp_path: Path) -> None:
     assert manifest["complete"] is True
     loaded = load_mlip_safetensors_package(out_dir)
     assert loaded.config["model"] == "tensornet2"
+
+
+def _resp_hyper_parameters(**changes: Any) -> dict[str, Any]:
+    """Return the released RESP settings with a hidden width of 6."""
+    hp: dict[str, Any] = {
+        "model": "tensornet2",
+        "output_model": "ScalarPlusCoulombZBL",
+        "precision": 32,
+        "embedding_dimension": 6,
+        "num_layers": 2,
+        "mp_dim": [4, 2],
+        "num_rbf": 5,
+        "rbf_type": "expnorm",
+        "trainable_rbf": False,
+        "activation": "silu",
+        "cutoff_lower": 0.0,
+        "cutoff_upper": 5.0,
+        "max_z": 16,
+        "equivariance_invariance_group": "O(3)",
+        "q_dim": 1,
+        "charge_predict_update_mode": "residual",
+        "charge_predict_feature_mode": "X",
+        "extra_tensor_embedding": False,
+        "atom_filter": -1,
+        "box_vecs": None,
+        "output_mlp_num_layers": 1,
+        "reduce_op": "add",
+        "standardize": False,
+        "remove_ref_energy": True,
+        "check_errors": True,
+        "prior_model": [{"Atomref": {"enable": False}}, {"Atomref": {"enable": False}}],
+        "prior_args": [{"max_z": 10, "trainable": False, "enable": False}],
+    }
+    return hp | changes
+
+
+def _resp_arrays() -> dict[str, np.ndarray]:
+    """Return random tensors with the RESP layout, written out by hand."""
+    shapes: dict[str, tuple[int, ...]] = {
+        "mean": (),
+        "std": (),
+        "prior_model.0.initial_atomref": (10, 1),
+        "prior_model.0.atomref.weight": (10, 1),
+        "representation_model.distance.box": (3, 3),
+        "representation_model.distance_expansion.means": (5,),
+        "representation_model.distance_expansion.betas": (5,),
+        "representation_model.tensor_embedding.emb.weight": (16, 6),
+        "representation_model.tensor_embedding.init_norm.weight": (6,),
+        "representation_model.tensor_embedding.init_norm.bias": (6,),
+        "representation_model.out_norm.weight": (18,),
+        "representation_model.out_norm.bias": (18,),
+    }
+    linears: dict[str, tuple[int, int]] = {
+        "representation_model.tensor_embedding.emb2": (6, 12),
+        "representation_model.tensor_embedding.distance_proj1": (6, 5),
+        "representation_model.tensor_embedding.distance_proj2": (6, 5),
+        "representation_model.tensor_embedding.distance_proj3": (6, 5),
+        "representation_model.tensor_embedding.linears_scalar.0": (12, 6),
+        "representation_model.tensor_embedding.linears_scalar.1": (18, 12),
+        "representation_model.layers.0.linears_scalar.0": (4, 7),
+        "representation_model.layers.0.linears_scalar.1": (8, 4),
+        "representation_model.layers.0.linears_scalar.2": (12, 8),
+        "representation_model.layers.1.linears_scalar.0": (2, 7),
+        "representation_model.layers.1.linears_scalar.1": (4, 2),
+        "representation_model.layers.1.linears_scalar.2": (6, 4),
+        "representation_model.linear": (6, 18),
+        "output_model.output_network.layers.0": (3, 6),
+        "output_model.output_network.layers.2": (3, 3),
+        "output_model.output_network.layers.4": (1, 3),
+    }
+    for head in ("charge_predict_0", "charge_predicts.0", "charge_predicts.1"):
+        shapes[f"representation_model.{head}.q_norm.weight"] = (6,)
+        shapes[f"representation_model.{head}.q_norm.bias"] = (6,)
+        linears[f"representation_model.{head}.q_mlp.layers.0"] = (6, 6)
+        linears[f"representation_model.{head}.q_mlp.layers.2"] = (6, 6)
+        linears[f"representation_model.{head}.q_mlp.layers.4"] = (2, 6)
+    for name, shape in linears.items():
+        shapes[f"{name}.weight"] = shape
+        shapes[f"{name}.bias"] = shape[:1]
+    for index in range(3):
+        shapes[f"representation_model.tensor_embedding.linears_tensor.{index}.weight"] = (6, 6)
+        for layer, width in enumerate((4, 2)):
+            prefix = f"representation_model.layers.{layer}.linears_tensor"
+            shapes[f"{prefix}.{index}.weight"] = (width, 6)
+            shapes[f"{prefix}.{index + 3}.weight"] = (6, width)
+    rng = np.random.default_rng(7)
+    return {
+        f"model.{name}": np.asarray(rng.standard_normal(shape), dtype=np.float32)
+        for name, shape in shapes.items()
+    }
+
+
+def test_resp_conversion_keeps_every_tensor_unchanged(tmp_path: Path) -> None:
+    arrays = _resp_arrays()
+    assert len(arrays) == 83
+    ckpt = tmp_path / "resp.ckpt"
+    size, sha = _write_synthetic_ckpt(ckpt, arrays, _resp_hyper_parameters())
+    manifest = export_mlip_safetensors_package(
+        ckpt,
+        tmp_path / "out",
+        checkpoint="aceff-2-resp-1",
+        expected_sha256=sha,
+        expected_byte_size=size,
+    )
+    loaded = load_mlip_safetensors_package(tmp_path / "out")
+
+    assert {f"model.{name}" for name in loaded.weights} == set(arrays)
+    for name, array in loaded.weights.items():
+        # This includes linears_scalar.1, which AceFF-2.0 reorders when check_errors is set.
+        assert np.array(array).tobytes() == arrays[f"model.{name}"].tobytes(), name
+
+    config = loaded.config
+    assert config["model"] == manifest["identity"]["model"] == "tensornet2_resp"
+    assert config["raw_model"] == "tensornet2"
+    assert config["mp_dim"] == [4, 2]
+    assert config["mean"] == float(arrays["model.mean"])
+    assert config["std"] == float(arrays["model.std"])
+    assert config["coulomb_damping_cutoff"] == 4.6
+    settings = _resp_hyper_parameters()
+    changed = {"model": "tensornet2_resp"}
+    for key in settings.keys() - {"check_errors"}:
+        assert config[key] == changed.get(key, settings[key]), key
+    conversion = config["conversion"]
+    assert conversion["converter_schema_version"] == "aceff2-resp-safetensors-v1"
+    assert manifest["identity"]["converter_schema_version"] == "aceff2-resp-safetensors-v1"
+    assert conversion["check_errors_in_source"] is True
+    assert conversion["legacy_layout_remapped"] is False
+    assert conversion["renamed_keys"] == {name: name.removeprefix("model.") for name in arrays}
+    assert config["source"] == {
+        "repo": "Acellera/AceFF-2-RESP-1",
+        "filename": "aceff-2-resp-1.ckpt",
+        "revision": "a817481a271f45ac7c9aa1848a8eae067aceb95a",
+        "byte_size": size,
+        "sha256": sha,
+    }
+    assert not {"q_weights", "coulomb_cutoff", "repulsion"} & set(config)
+    # The AceFF-2.0 runtime must refuse the package instead of running the wrong model.
+    with pytest.raises(ValueError, match="output_model"):
+        TensorNet2Config.from_mapping(config)
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"output_model": "ScalarPlusWeightedCoulomb"}, "requires output_model"),
+        ({"q_dim": 2}, "requires q_dim"),
+        ({"q_dim": True}, "requires q_dim"),
+        ({"precision": 64}, "requires precision"),
+        ({"rbf_type": "gauss"}, "requires rbf_type"),
+        ({"trainable_rbf": True}, "requires trainable_rbf"),
+        ({"activation": "tanh"}, "requires activation"),
+        ({"cutoff_lower": 0.5}, "requires cutoff_lower"),
+        ({"cutoff_upper": 6.0}, "requires cutoff_upper"),
+        ({"equivariance_invariance_group": "SO(3)"}, "requires equivariance_invariance_group"),
+        ({"atom_filter": 0}, "requires atom_filter"),
+        ({"box_vecs": [[9.0, 0.0, 0.0]]}, "requires box_vecs"),
+        ({"reduce_op": "mean"}, "requires reduce_op"),
+        ({"standardize": True}, "requires standardize"),
+        ({"prior_model": [{"Atomref": {"enable": True}}]}, "requires prior_model"),
+        ({"prior_args": [{"max_z": 10, "enable": True}]}, "one disabled entry in prior_args"),
+        ({"prior_args": [{"max_z": 10, "enable": False}] * 2}, "one disabled entry in prior_args"),
+        ({"charge_predict_update_mode": "replace"}, "requires charge_predict_update_mode"),
+        ({"charge_predict_feature_mode": "IAS"}, "requires charge_predict_feature_mode"),
+        ({"extra_tensor_embedding": True}, "requires extra_tensor_embedding"),
+        ({"mp_dim": 4}, "mp_dim must list"),
+        ({"mp_dim": [4]}, "mp_dim must list"),
+        ({"mp_dim": [4, 7]}, "mp_dim must list"),
+        ({"mp_dim": [2, 4]}, "has shape"),
+    ],
+)
+def test_resp_rejects_other_settings(changes: dict[str, Any], match: str) -> None:
+    raw = {"state_dict": _resp_arrays(), "hyper_parameters": _resp_hyper_parameters(**changes)}
+    with pytest.raises(ValueError, match=match):
+        normalize_aceff2_resp_checkpoint(raw)
+
+
+def test_resp_requires_every_fixed_setting() -> None:
+    settings = _resp_hyper_parameters()
+    del settings["box_vecs"]
+    with pytest.raises(ValueError, match="requires the setting box_vecs"):
+        normalize_aceff2_resp_checkpoint(
+            {"state_dict": _resp_arrays(), "hyper_parameters": settings}
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "match"),
+    [
+        ("model.representation_model.distance.box", None, "missing required keys"),
+        ("model.repulsion.alpha", np.ones(1, np.float32), "unexpected keys"),
+        ("representation_model.linear.bias", np.ones(6, np.float32), "unexpected keys"),
+        ("model.representation_model.linear.bias", np.ones(5, np.float32), "has shape"),
+        ("model.representation_model.linear.bias", np.ones(6, np.float64), "must be float32"),
+        ("model.representation_model.linear.bias", np.full(6, np.nan, np.float32), "Non-finite"),
+    ],
+)
+def test_resp_rejects_other_tensors(name: str, value: np.ndarray | None, match: str) -> None:
+    arrays = _resp_arrays()
+    if value is None:
+        del arrays[name]
+    else:
+        arrays[name] = value
+    with pytest.raises(ValueError, match=match):
+        normalize_aceff2_resp_checkpoint(
+            {"state_dict": arrays, "hyper_parameters": _resp_hyper_parameters()}
+        )
+
+
+def test_checkpoint_selection_is_explicit(tmp_path: Path) -> None:
+    resp = tmp_path / "resp.ckpt"
+    legacy = tmp_path / "aceff2.ckpt"
+    _write_synthetic_ckpt(resp, _resp_arrays(), _resp_hyper_parameters())
+    _write_synthetic_ckpt(legacy, _minimal_arrays(), _base_hyper_parameters())
+    unpinned: dict[str, Any] = {"expected_sha256": None, "expected_byte_size": None}
+    output = tmp_path / "out"
+
+    with pytest.raises(ValueError, match="requires model='tensornet2'"):
+        export_mlip_safetensors_package(legacy, output, checkpoint="aceff-2-resp-1", **unpinned)
+    with pytest.raises(ValueError, match="q_weights"):
+        export_mlip_safetensors_package(resp, output, **unpinned)
+    with pytest.raises(ValueError, match="Unknown checkpoint"):
+        export_mlip_safetensors_package(resp, output, checkpoint="tensornet2", **unpinned)
+    with pytest.raises(ValueError, match="omit compatibility_load"):
+        export_mlip_safetensors_package(
+            resp, output, checkpoint="aceff-2-resp-1", compatibility_load={}, **unpinned
+        )
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    ("checkpoint", "repo", "filename", "revision", "byte_size", "sha256"),
+    [
+        (
+            "aceff-2.0",
+            "Acellera/AceFF-2.0",
+            "aceff_v2.0.ckpt",
+            "67ad6a3b06ee9b44cfbac3bc32117dd6276e9122",
+            12_047_031,
+            "877af6bf84cc69d6d5cbd377a61cfc19c45fb87a00583f7c867e2f9d244cc8fd",
+        ),
+        (
+            "aceff-2-resp-1",
+            "Acellera/AceFF-2-RESP-1",
+            "aceff-2-resp-1.ckpt",
+            "a817481a271f45ac7c9aa1848a8eae067aceb95a",
+            6_316_859,
+            "8d2e8e81a30f9f4d16d0b7a75056a8560f2f22251ffb9ad3ebb0e0544769c155",
+        ),
+    ],
+)
+def test_pins_apply_unless_they_are_replaced(
+    tmp_path: Path,
+    checkpoint: str,
+    repo: str,
+    filename: str,
+    revision: str,
+    byte_size: int,
+    sha256: str,
+) -> None:
+    pinned = MLIP_CHECKPOINTS[checkpoint]
+    assert (pinned.repo, pinned.filename, pinned.revision) == (repo, filename, revision)
+    assert (pinned.byte_size, pinned.sha256) == (byte_size, sha256)
+
+    main = runpy.run_path("scripts/convert_aceff2_weights.py")["main"]
+    wrong_size, wrong_content = tmp_path / "size.ckpt", tmp_path / "content.ckpt"
+    wrong_size.write_bytes(b"x")
+    with wrong_content.open("wb") as stream:
+        stream.truncate(byte_size)
+    output = tmp_path / "out"
+    for source, match in ((wrong_size, f"expected {byte_size}, got 1"), (wrong_content, sha256)):
+        with pytest.raises(ValueError, match=match):
+            export_mlip_safetensors_package(source, output, checkpoint=checkpoint)
+        with pytest.raises(ValueError, match=match):
+            main(["--model", checkpoint, "--ckpt", str(source), "--output", str(output)])
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("checkpoint", [None, "aceff-2-resp-1"])
+def test_cli_records_the_selected_source(tmp_path: Path, checkpoint: str | None) -> None:
+    main = runpy.run_path("scripts/convert_aceff2_weights.py")["main"]
+    ckpt, output = tmp_path / "in.ckpt", tmp_path / "out"
+    if checkpoint is None:
+        size, sha = _write_synthetic_ckpt(ckpt, _minimal_arrays(), _base_hyper_parameters())
+    else:
+        size, sha = _write_synthetic_ckpt(ckpt, _resp_arrays(), _resp_hyper_parameters())
+    selected = [] if checkpoint is None else ["--model", checkpoint]
+    checks = ["--expected-sha256", sha, "--expected-byte-size", str(size)]
+    assert main([*selected, "--ckpt", str(ckpt), "--output", str(output), *checks]) == 0
+    pinned = MLIP_CHECKPOINTS[checkpoint or "aceff-2.0"]
+    source = load_mlip_safetensors_package(output).config["source"]
+    assert (source["repo"], source["filename"]) == (pinned.repo, pinned.filename)
+    assert source["revision"] == pinned.revision
+    assert (source["byte_size"], source["sha256"]) == (size, sha)
+
+    replaced = tmp_path / "replaced"
+    arguments = [*selected, "--ckpt", str(ckpt), "--output", str(replaced), *checks]
+    assert main([*arguments, "--source-revision", "local"]) == 0
+    source = load_mlip_safetensors_package(replaced).config["source"]
+    assert (source["repo"], source["revision"]) == (pinned.repo, "local")
+
+
+@pytest.mark.data
+@pytest.mark.parametrize(
+    ("checkpoint", "folder"), [("aceff-2.0", "aceff_2_0"), ("aceff-2-resp-1", "aceff_2_resp_1")]
+)
+def test_installed_package_matches_a_fresh_conversion(
+    tmp_path: Path, checkpoint: str, folder: str
+) -> None:
+    root = Path(__file__).resolve().parents[1] / "results" / "models" / folder
+    pinned = MLIP_CHECKPOINTS[checkpoint]
+    ckpt = root / "original" / pinned.filename
+    if not ckpt.is_file() or not (root / "mlx-fp32").is_dir():
+        pytest.skip(f"{checkpoint} is not installed under results/models/{folder}")
+    export_mlip_safetensors_package(ckpt, tmp_path / "out", checkpoint=checkpoint)
+    fresh = load_mlip_safetensors_package(tmp_path / "out")
+    installed = load_mlip_safetensors_package(root / "mlx-fp32")
+    assert fresh.config == installed.config
+    assert fresh.weights.keys() == installed.weights.keys()
+    for name, array in fresh.weights.items():
+        assert np.array_equal(np.array(array), np.array(installed.weights[name])), name
+
+    if checkpoint == "aceff-2-resp-1":
+        source = load_aceff2_zip_checkpoint(
+            ckpt, expected_sha256=pinned.sha256, expected_byte_size=pinned.byte_size
+        )["state_dict"]
+        assert len(source) == len(fresh.weights) == 83
+        assert sum(array.size for array in source.values()) == 517_306
+        for name, array in fresh.weights.items():
+            assert np.array(array).tobytes() == np.asarray(source[f"model.{name}"]).tobytes(), name
+        assert fresh.config["mp_dim"] == [64, 32]
