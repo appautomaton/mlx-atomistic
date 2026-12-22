@@ -31,9 +31,9 @@ suite.
 
 - `mlx_atomistic.mlip_weights` loads checksummed `model.safetensors` and
   `config.json` packages at runtime without importing `torch`, `pickle`, or
-  `zipfile`. Its offline converter reads pinned `Acellera/AceFF-2.0`
-  checkpoints through size checks, SHA-256 verification, hardened ZIP checks,
-  and an opcode-restricted unpickler.
+  `zipfile`. Its offline converter reads the pinned `Acellera/AceFF-2.0` and
+  `Acellera/AceFF-2-RESP-1` checkpoints through size checks, SHA-256
+  verification, hardened ZIP checks, and an opcode-restricted unpickler.
 - `mlx_atomistic._bioemu2_weights` reads pinned `microsoft/bioemu2`
   `config.yaml` and `checkpoint.ckpt` archives directly into MLX arrays using
   the same Torch-free, restricted-unpickling model and writes no converted

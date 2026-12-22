@@ -4,11 +4,11 @@ Runtime loading reads only checksummed ``model.safetensors`` and ``config.json``
 generations via native MLX APIs. It never imports or invokes ``zipfile``,
 ``pickle``, or ``torch``.
 
-Offline conversion supports ``Acellera/AceFF-2.0`` checkpoints through a narrow,
-non-executing tensor reader that enforces byte-size and SHA-256 pinning before
-opening the ZIP archive, hardens ZIP member checks, pre-flights pickle opcodes
-with ``pickletools.genops``, and restricts unpickling to explicit container,
-storage, and tensor reconstruction tokens.
+Offline conversion supports the pinned checkpoints in ``MLIP_CHECKPOINTS``, which are
+AceFF-2.0 and AceFF-2-RESP-1. It uses a narrow, non-executing tensor reader that
+enforces byte-size and SHA-256 pinning before opening the ZIP archive, hardens ZIP
+member checks, pre-flights pickle opcodes with ``pickletools.genops``, and restricts
+unpickling to explicit container, storage, and tensor reconstruction tokens.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ CONVERTER_SCHEMA_VERSION = "aceff2-safetensors-v1"
 SUPPORTED_ELEMENTS: tuple[int, ...] = (1, 5, 6, 7, 8, 9, 14, 15, 16, 17, 35, 53)
 SUPPORTED_TOTAL_CHARGES: tuple[int, ...] = (-2, -1, 0, 1, 2)
 COULOMB_DAMPING_CUTOFF = 4.6
+RESP_CONVERTER_SCHEMA_VERSION = "aceff2-resp-safetensors-v1"
 
 _MAX_ZIP_ENTRIES = 1024
 _MAX_SINGLE_ENTRY_BYTES = 256 * 1024 * 1024
@@ -64,6 +65,33 @@ _STORAGE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _LEGACY_OUTPUT_RE = re.compile(r"^output_model\.output_network\.([02])\.(weight|bias)$")
 _PRIOR_KEY_RE = re.compile(r"^prior_model\.\d+\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
 _REPULSION_KEY_RE = re.compile(r"^repulsion\.[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*$")
+
+# Stands for the size and digest pinned for the selected checkpoint.
+_PINNED = object()
+
+# The settings of AceFF-2-RESP-1 that select its equations. A checkpoint with another
+# value needs a different forward pass. The released code never reads the two charge
+# modes, so only their stored values are known to work.
+_RESP_FIXED_SETTINGS: dict[str, Any] = {
+    "model": "tensornet2",
+    "output_model": "ScalarPlusCoulombZBL",
+    "precision": 32,
+    "rbf_type": "expnorm",
+    "trainable_rbf": False,
+    "activation": "silu",
+    "cutoff_lower": 0.0,
+    "cutoff_upper": 5.0,
+    "equivariance_invariance_group": "O(3)",
+    "q_dim": 1,
+    "charge_predict_update_mode": "residual",
+    "charge_predict_feature_mode": "X",
+    "extra_tensor_embedding": False,
+    "atom_filter": -1,
+    "box_vecs": None,
+    "reduce_op": "add",
+    "standardize": False,
+    "prior_model": [{"Atomref": {"enable": False}}, {"Atomref": {"enable": False}}],
+}
 
 _MODEL_ALIASES: dict[str, str] = {
     "tensornet2": "tensornet2",
@@ -119,6 +147,49 @@ _OPTIONAL_HPARAM_KEYS: tuple[str, ...] = (
     "repulsion",
     "check_errors",
 )
+
+
+@dataclass(frozen=True)
+class MLIPCheckpoint:
+    """One pinned upstream checkpoint and the architecture it contains.
+
+    Attributes:
+        architecture: Model name written to ``config.json``. The RESP checkpoint
+            stores ``"tensornet2"`` as its own model name, so the file cannot select
+            its architecture.
+        repo: Hugging Face repository.
+        filename: File name in the repository.
+        revision: Full commit hash of the repository.
+        byte_size: Exact file size in bytes.
+        sha256: SHA-256 hex digest of the file.
+    """
+
+    architecture: str
+    repo: str
+    filename: str
+    revision: str
+    byte_size: int
+    sha256: str
+
+
+MLIP_CHECKPOINTS: dict[str, MLIPCheckpoint] = {
+    "aceff-2.0": MLIPCheckpoint(
+        architecture="tensornet2",
+        repo=ACEFF2_CHECKPOINT_REPO,
+        filename=ACEFF2_CHECKPOINT_FILENAME,
+        revision=ACEFF2_CHECKPOINT_REVISION,
+        byte_size=ACEFF2_CHECKPOINT_BYTE_SIZE,
+        sha256=ACEFF2_CHECKPOINT_SHA256,
+    ),
+    "aceff-2-resp-1": MLIPCheckpoint(
+        architecture="tensornet2_resp",
+        repo="Acellera/AceFF-2-RESP-1",
+        filename="aceff-2-resp-1.ckpt",
+        revision="a817481a271f45ac7c9aa1848a8eae067aceb95a",
+        byte_size=6_316_859,
+        sha256="8d2e8e81a30f9f4d16d0b7a75056a8560f2f22251ffb9ad3ebb0e0544769c155",
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -567,7 +638,7 @@ def load_aceff2_zip_checkpoint(
     expected_sha256: str | None = ACEFF2_CHECKPOINT_SHA256,
     expected_byte_size: int | None = ACEFF2_CHECKPOINT_BYTE_SIZE,
 ) -> dict[str, Any]:
-    """Read an AceFF-2.0 PyTorch ZIP checkpoint without Torch or arbitrary pickle.
+    """Read an AceFF PyTorch ZIP checkpoint without Torch or arbitrary pickle.
 
     Verifies exact byte size and SHA-256 on the opened file handle before
     opening it as a ZIP archive. Enforces hardened ZIP checks, runs a
@@ -577,11 +648,13 @@ def load_aceff2_zip_checkpoint(
     and recording their keys under ``_bfloat16_keys``).
 
     Args:
-        path: Path to the ``aceff_v2.0.ckpt`` file.
+        path: Path to the checkpoint file.
         expected_sha256: Expected SHA-256 hex digest. Defaults to the pinned
-            AceFF-2.0 checkpoint digest. Pass ``None`` only for synthetic tests.
+            AceFF-2.0 checkpoint digest. For AceFF-2-RESP-1 pass the value in
+            ``MLIP_CHECKPOINTS``. Pass ``None`` only for synthetic tests.
         expected_byte_size: Expected exact file size in bytes. Defaults to the
-            pinned AceFF-2.0 checkpoint size. Pass ``None`` only for synthetic tests.
+            pinned AceFF-2.0 checkpoint size, with the same rule for AceFF-2-RESP-1.
+            Pass ``None`` only for synthetic tests.
 
     Returns:
         Dictionary containing ``state_dict`` (NumPy arrays), ``hyper_parameters``,
@@ -1069,6 +1142,203 @@ def normalize_aceff2_checkpoint(
     return normalized, config
 
 
+def _expected_resp_shapes(
+    *,
+    hidden: int,
+    mp_dims: list[int],
+    num_rbf: int,
+    max_z: int,
+    output_mlp_num_layers: int,
+    atomref_max_z: int,
+) -> dict[str, tuple[int, ...]]:
+    """Return the name and shape of every tensor in a RESP checkpoint."""
+
+    shapes: dict[str, tuple[int, ...]] = {
+        "mean": (),
+        "std": (),
+        "prior_model.0.initial_atomref": (atomref_max_z, 1),
+        "prior_model.0.atomref.weight": (atomref_max_z, 1),
+    }
+
+    def linear(prefix: str, inputs: int, outputs: int, *, bias: bool = True) -> None:
+        shapes[f"{prefix}.weight"] = (outputs, inputs)
+        if bias:
+            shapes[f"{prefix}.bias"] = (outputs,)
+
+    def norm(prefix: str, features: int) -> None:
+        shapes[f"{prefix}.weight"] = shapes[f"{prefix}.bias"] = (features,)
+
+    def charge_head(prefix: str) -> None:
+        # The input is one norm of the whole tensor. The outputs are a charge and a weight.
+        norm(f"{prefix}.q_norm", hidden)
+        linear(f"{prefix}.q_mlp.layers.0", hidden, hidden)
+        linear(f"{prefix}.q_mlp.layers.2", hidden, hidden)
+        linear(f"{prefix}.q_mlp.layers.4", hidden, 2)
+
+    rep = "representation_model"
+    shapes[f"{rep}.distance.box"] = (3, 3)
+    shapes[f"{rep}.distance_expansion.means"] = (num_rbf,)
+    shapes[f"{rep}.distance_expansion.betas"] = (num_rbf,)
+    embedding = f"{rep}.tensor_embedding"
+    shapes[f"{embedding}.emb.weight"] = (max_z, hidden)
+    linear(f"{embedding}.emb2", 2 * hidden, hidden)
+    for index in (1, 2, 3):
+        linear(f"{embedding}.distance_proj{index}", num_rbf, hidden)
+    for index in range(3):
+        linear(f"{embedding}.linears_tensor.{index}", hidden, hidden, bias=False)
+    linear(f"{embedding}.linears_scalar.0", hidden, 2 * hidden)
+    linear(f"{embedding}.linears_scalar.1", 2 * hidden, 3 * hidden)
+    norm(f"{embedding}.init_norm", hidden)
+    charge_head(f"{rep}.charge_predict_0")
+    for layer, width in enumerate(mp_dims):
+        prefix = f"{rep}.layers.{layer}"
+        # Two edge inputs carry the charges of the two atoms.
+        linear(f"{prefix}.linears_scalar.0", num_rbf + 2, width)
+        linear(f"{prefix}.linears_scalar.1", width, 2 * width)
+        linear(f"{prefix}.linears_scalar.2", 2 * width, 3 * width)
+        for index in range(3):
+            linear(f"{prefix}.linears_tensor.{index}", hidden, width, bias=False)
+            linear(f"{prefix}.linears_tensor.{index + 3}", width, hidden, bias=False)
+        charge_head(f"{rep}.charge_predicts.{layer}")
+    norm(f"{rep}.out_norm", 3 * hidden)
+    linear(f"{rep}.linear", 3 * hidden, hidden)
+    widths = [hidden, *[hidden // 2] * (output_mlp_num_layers + 1), 1]
+    for index, (inputs, outputs) in enumerate(zip(widths, widths[1:], strict=False)):
+        linear(f"output_model.output_network.layers.{2 * index}", inputs, outputs)
+    return shapes
+
+
+def normalize_aceff2_resp_checkpoint(
+    raw: Mapping[str, Any],
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Normalize a decoded AceFF-2-RESP-1 checkpoint into the MLX package layout.
+
+    Only the leading ``model.`` of each name is removed. Every tensor keeps its
+    values, and the set of names and shapes must match the architecture exactly.
+
+    The checkpoint contains ``check_errors``. For AceFF-2.0 that key means that one
+    embedding layer needs reordering. The released RESP code does not reorder it, and
+    doing so inverts the sign of the predicted charges.
+
+    Args:
+        raw: Decoded checkpoint mapping containing ``state_dict`` and
+            ``hyper_parameters``.
+
+    Returns:
+        Tuple of ``(normalized_arrays, canonical_config)``.
+
+    Raises:
+        ValueError: If a setting is outside the released configuration, or a tensor is
+            missing, unexpected, not finite, not FP32 or has another shape.
+    """
+
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected checkpoint mapping, got {type(raw)}")
+    raw_sd = raw.get("state_dict")
+    raw_hp = raw.get("hyper_parameters")
+    if not isinstance(raw_sd, Mapping) or not isinstance(raw_hp, Mapping):
+        raise ValueError("Checkpoint must contain state_dict and hyper_parameters mappings")
+    for key, expected in _RESP_FIXED_SETTINGS.items():
+        if key not in raw_hp:
+            raise ValueError(f"AceFF-2-RESP-1 requires the setting {key}")
+        actual = raw_hp[key]
+        if type(actual) is not type(expected) or actual != expected:
+            raise ValueError(f"AceFF-2-RESP-1 requires {key}={expected!r}, got {actual!r}")
+
+    hidden = _require_int(raw_hp, "embedding_dimension")
+    num_layers = _require_int(raw_hp, "num_layers")
+    num_rbf = _require_int(raw_hp, "num_rbf")
+    max_z = _require_int(raw_hp, "max_z")
+    output_mlp_num_layers = _require_int(raw_hp, "output_mlp_num_layers")
+    mp_dims = raw_hp.get("mp_dim")
+    if (
+        not isinstance(mp_dims, list)
+        or len(mp_dims) != num_layers
+        or any(type(width) is not int or not 0 < width <= hidden for width in mp_dims)
+    ):
+        raise ValueError(
+            f"mp_dim must list one width from 1 to {hidden} for each of "
+            f"{num_layers} layers, got {mp_dims!r}"
+        )
+    prior_args = _require_json_compatible(raw_hp.get("prior_args"), "prior_args")
+    if (
+        not isinstance(prior_args, list)
+        or len(prior_args) != 1
+        or not isinstance(prior_args[0], dict)
+        or prior_args[0].get("enable") is not False
+    ):
+        raise ValueError(f"Expected one disabled entry in prior_args, got {prior_args!r}")
+
+    expected_shapes = _expected_resp_shapes(
+        hidden=hidden,
+        mp_dims=mp_dims,
+        num_rbf=num_rbf,
+        max_z=max_z,
+        output_mlp_num_layers=output_mlp_num_layers,
+        atomref_max_z=_require_int(prior_args[0], "max_z"),
+    )
+    names = {f"model.{key}": key for key in expected_shapes}
+    missing = sorted(set(names) - set(raw_sd))
+    if missing:
+        raise ValueError(f"Checkpoint missing required keys: {missing}")
+    extra = sorted(str(key) for key in set(raw_sd) - set(names))
+    if extra:
+        raise ValueError(f"Checkpoint contains unexpected keys: {extra}")
+    normalized: dict[str, np.ndarray] = {}
+    for source_name, key in names.items():
+        array = _as_contiguous_array(raw_sd[source_name])
+        if array.shape != expected_shapes[key]:
+            raise ValueError(
+                f"Tensor {key!r} has shape {array.shape}, expected {expected_shapes[key]}"
+            )
+        if array.dtype != np.float32:
+            raise ValueError(f"Tensor {key!r} must be float32, got {array.dtype}")
+        if not np.all(np.isfinite(array)):
+            raise ValueError(f"Non-finite floating-point values in tensor {key!r}")
+        normalized[key] = array
+
+    pinned = MLIP_CHECKPOINTS["aceff-2-resp-1"]
+    raw_source = raw.get("_source")
+    observed = raw_source if isinstance(raw_source, Mapping) else {}
+    config: dict[str, Any] = {
+        **{key: _require_json_compatible(raw_hp[key], key) for key in _RESP_FIXED_SETTINGS},
+        "model": pinned.architecture,
+        "raw_model": raw_hp["model"],
+        "embedding_dimension": hidden,
+        "num_layers": num_layers,
+        "mp_dim": list(mp_dims),
+        "num_rbf": num_rbf,
+        "max_z": max_z,
+        "output_mlp_num_layers": output_mlp_num_layers,
+        "coulomb_damping_cutoff": COULOMB_DAMPING_CUTOFF,
+        "mean": _extract_scalar_float(normalized["mean"], "mean"),
+        "std": _extract_scalar_float(normalized["std"], "std"),
+        "remove_ref_energy": bool(raw_hp.get("remove_ref_energy", False)),
+        "prior_args": prior_args,
+        "supported_elements": list(SUPPORTED_ELEMENTS),
+        "supported_total_charges": list(SUPPORTED_TOTAL_CHARGES),
+        "energy_unit": "eV",
+        "length_unit": "angstrom",
+        "source": {
+            "repo": pinned.repo,
+            "filename": pinned.filename,
+            "revision": pinned.revision,
+            "byte_size": observed.get("byte_size"),
+            "sha256": observed.get("sha256"),
+        },
+        "conversion": {
+            "converter_schema_version": RESP_CONVERTER_SCHEMA_VERSION,
+            "check_errors_in_source": "check_errors" in raw_hp,
+            "legacy_layout_remapped": False,
+            "renamed_keys": names,
+            "backfilled_buffers": [],
+            "bfloat16_keys": [],
+            "downcast_float64_keys": [],
+        },
+    }
+    return normalized, config
+
+
 def _numpy_to_mx_for_safetensors(
     key: str,
     array: np.ndarray,
@@ -1104,39 +1374,57 @@ def export_mlip_safetensors_package(
     ckpt_path: str | Path,
     destination: str | Path,
     *,
-    expected_sha256: str | None = ACEFF2_CHECKPOINT_SHA256,
-    expected_byte_size: int | None = ACEFF2_CHECKPOINT_BYTE_SIZE,
+    checkpoint: str = "aceff-2.0",
+    expected_sha256: str | None | object = _PINNED,
+    expected_byte_size: int | None | object = _PINNED,
     source_metadata: Mapping[str, Any] | None = None,
     compatibility_load: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Convert an AceFF-2.0 checkpoint and atomically publish an MLX package.
+    """Convert a pinned AceFF checkpoint and atomically publish an MLX package.
 
     Writes ``model.safetensors`` (via native ``mx.save_safetensors``),
     ``config.json``, and ``artifact-manifest.json`` into ``destination`` using
     ``AtomicGeneration``.
 
     Args:
-        ckpt_path: Path to the source ``aceff_v2.0.ckpt`` file.
+        ckpt_path: Path to the source checkpoint file.
         destination: Absent target directory for the published generation.
-        expected_sha256: Expected SHA-256 hex digest of ``ckpt_path``.
-        expected_byte_size: Expected exact byte size of ``ckpt_path``.
+        checkpoint: Entry of ``MLIP_CHECKPOINTS`` that ``ckpt_path`` contains.
+        expected_sha256: Expected SHA-256 hex digest of ``ckpt_path``. Defaults to
+            the pinned digest. Pass ``None`` only for synthetic tests.
+        expected_byte_size: Expected exact byte size of ``ckpt_path``. Defaults to
+            the pinned size. Pass ``None`` only for synthetic tests.
         source_metadata: Optional metadata merged into ``config["source"]``.
         compatibility_load: Optional legacy compatibility metadata recorded in
-            ``config["conversion"]``.
+            ``config["conversion"]``. Only AceFF-2.0 accepts it.
 
     Returns:
         Completed ``artifact-manifest.json`` dictionary.
 
     Raises:
         FileExistsError: If ``destination`` already exists.
-        ValueError: If validation or safetensors serialization fails.
+        ValueError: If ``checkpoint`` is unknown, or validation or safetensors
+            serialization fails.
     """
+    if checkpoint not in MLIP_CHECKPOINTS:
+        raise ValueError(
+            f"Unknown checkpoint {checkpoint!r}, expected one of {sorted(MLIP_CHECKPOINTS)}"
+        )
+    pinned = MLIP_CHECKPOINTS[checkpoint]
+    resp = pinned.architecture == "tensornet2_resp"
+    if resp and compatibility_load is not None:
+        raise ValueError("AceFF-2-RESP-1 has no legacy layout, so omit compatibility_load")
     raw = load_aceff2_zip_checkpoint(
         ckpt_path,
-        expected_sha256=expected_sha256,
-        expected_byte_size=expected_byte_size,
+        expected_sha256=pinned.sha256 if expected_sha256 is _PINNED else expected_sha256,
+        expected_byte_size=(
+            pinned.byte_size if expected_byte_size is _PINNED else expected_byte_size
+        ),
     )
-    arrays, config = normalize_aceff2_checkpoint(raw, compatibility_load=compatibility_load)
+    if resp:
+        arrays, config = normalize_aceff2_resp_checkpoint(raw)
+    else:
+        arrays, config = normalize_aceff2_checkpoint(raw, compatibility_load=compatibility_load)
     if source_metadata is not None:
         merged_source = dict(config["source"])
         validated_source = _require_json_compatible(dict(source_metadata), "source_metadata")
@@ -1152,14 +1440,15 @@ def export_mlip_safetensors_package(
         key: _numpy_to_mx_for_safetensors(key, array, is_bfloat16=key in bf16_keys)
         for key, array in sorted(arrays.items())
     }
+    converter_schema_version = config["conversion"]["converter_schema_version"]
     safetensors_meta = {
         "schema_version": MLIP_PACKAGE_SCHEMA_VERSION,
         "model": str(config["model"]),
-        "converter_schema_version": CONVERTER_SCHEMA_VERSION,
+        "converter_schema_version": converter_schema_version,
     }
     identity = {
         "model": config["model"],
-        "converter_schema_version": CONVERTER_SCHEMA_VERSION,
+        "converter_schema_version": converter_schema_version,
         "source_sha256": config["source"]["sha256"],
         "source_byte_size": config["source"]["byte_size"],
     }

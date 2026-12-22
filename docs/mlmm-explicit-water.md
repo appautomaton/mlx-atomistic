@@ -11,9 +11,10 @@ fourth compares the energy fluctuation at two time steps. It gave 1.05 against a
 range of 3.0 to 4.5, because noise that does not depend on the time step hides the
 effect it looks for. No gate 8 setting or limit was changed after a result.
 
-The verdict stands. The project owner reviewed it on 2026-12-22 and opened
-[AceFF-2-RESP-1](#next-step-aceff-2-resp-1) by an explicit waiver of the
-fluctuation check.
+The verdict stands. The project owner reviewed it on 2026-12-22 and opened the next
+step, [AceFF-2-RESP-1](#aceff-2-resp-1), by an explicit waiver of the fluctuation
+check. That step gives the solute charges that follow its geometry. It is done, and its
+own gates R0 to R7 pass.
 
 | Gates | Question | Backend | Verdict |
 | --- | --- | --- | --- |
@@ -22,10 +23,13 @@ fluctuation check.
 | [7](#results-for-gates-5-to-7) | Does Metal match the CPU? | Metal, three neighbor lists | Pass |
 | [8](#results-for-gate-8) | Is the energy conserved over 20 ps? | Metal, `mlx_interaction32` | **Not passed.** 3 of 4 checks pass |
 
-All results are `project-derived`. The code was not committed when they were
-measured. The base commit is `3c6b672` and the MLX version is 0.31.2. Gates 1 to 7
-print their values and save no report. Power mode and memory were recorded for
-gate 8 only.
+The recorded values of gates 1 to 8 are `project-derived`. The code was not committed
+when they were measured. The base commit is `3c6b672` and the MLX version is 0.31.2.
+Gates 1 to 7 print their values and save no report. Power mode and memory were
+recorded for gate 8 only.
+
+`current-verified` at `07b4c64` with MLX 0.33.0. Gates 1 to 7 still pass. Gate 8 was not
+repeated.
 
 Gates 1 to 7 show that the energy is counted once and that the forces are its
 derivative. No gate tests whether AceFF-2.0 improves conformer populations or
@@ -638,54 +642,208 @@ Neither item changes a gate result. Each needs its own review.
    results from `mlx_interaction32` runs in that period used the same builder and
    need the same check.
 
-## Next step: AceFF-2-RESP-1
+## AceFF-2-RESP-1
 
-**Open by waiver.** The rule for this step was that all eight gates pass. Gate 8
-has the verdict `passed = false`, and that verdict stays on record. The project
-owner reviewed the evidence on 2026-12-22 and waived the one failed check.
+In this step the solute's charges follow its geometry. AceFF-2-RESP-1 supplies the
+internal energy and one charge for each atom, fitted to the restrained electrostatic
+potential (RESP). `mlx_atomistic.mlmm.AceFFRespSoluteForceTerm` then corrects the
+Coulomb energy between solute and water for these charges. The water does not change
+the charges, so the solute is not polarized.
 
-- Gates 1 to 7 pass.
-- In gate 8 every value is finite, the solute stays inside the cutoff and both
-  drift limits hold.
-- Only the fluctuation ratio failed. The FP32 energy readout and the 12 Å cutoff
-  steps hide the effect it measures.
+**Status:** gates R0 to R7 pass.
 
-The waiver covers the start of this step and nothing else. It does not show
+**Opened by waiver.** The rule for this step was that all eight gates pass. Gate 8 has
+the verdict `passed = false`, and that verdict stays on record. The project owner
+reviewed the evidence on 2026-12-22 and waived the one failed check, the fluctuation
+ratio. The waiver covers the start of this step and nothing else. It does not show
 second-order integration for the hybrid system.
 
-AceFF-2-RESP-1 predicts charges fitted to the restrained electrostatic potential
-(RESP) that change with solute geometry. Its weights also differ from AceFF-2.0,
-so comparing the two models directly would mix two effects. Use one set of RESP-1
-weights in every arm.
+### Get the RESP-1 weights
 
-| Arm | Solute internal energy | Charges in the short-range coupling |
-| --- | --- | --- |
-| Mechanical control | RESP-1 | Fixed classical charges |
-| Static | RESP-1 | RESP-1 charges averaged over a conformer set, then frozen |
-| Dynamic | RESP-1 | RESP-1 charges at the current geometry |
+`source` [Acellera/AceFF-2-RESP-1](https://huggingface.co/Acellera/AceFF-2-RESP-1/tree/a817481a271f45ac7c9aa1848a8eae067aceb95a)
+provides the checkpoint under Apache 2.0. The converter checks its size of 6,316,859
+bytes and its SHA-256 before it reads any tensor. Use a new output directory.
 
-The static and dynamic arms share weights, starting frames, seeds and coupling.
-Their difference is the effect of charge fluctuation. Choose the conformer set
-and average the charges of equivalent hydrogens before the run. The dynamic arm
-needs the extra force `-(dq/dR)^T (dE/dq)` and its own finite-difference gate.
-
-`source` The [upstream study](https://arxiv.org/abs/2608.13355) does not replace
-the charges in the full PME sum. It keeps the fixed classical charges for the
-complete PME calculation, including the reciprocal part, and adds a
-direct-space correction.
-
-```text
-dE = k_e * sum over solute i, environment j of
-     (q_i(R) - q_i_MM) * q_j * erfc(beta * r_ij) / r_ij
+```bash
+model=results/models/aceff_2_resp_1
+hf download Acellera/AceFF-2-RESP-1 aceff-2-resp-1.ckpt \
+  --revision a817481a271f45ac7c9aa1848a8eae067aceb95a \
+  --local-dir "$model/original"
+uv run --locked python scripts/convert_aceff2_weights.py --model aceff-2-resp-1 \
+  --ckpt "$model/original/aceff-2-resp-1.ckpt" --output "$model/mlx-fp32"
 ```
 
-- The authors assume that the long-range difference between the two charge sets
-  is negligible. Measure that difference here instead of assuming it.
-- The study also adds a polarization term with an energy penalty. Thole damping
-  applies to the water and protein field inside that term. The authors report
-  that damping matters for alchemical intermediate states and is negligible at
-  physical end states.
-- Leave polarization out of all three arms. Test it later as a separate arm.
+The checkpoint calls itself `tensornet2`, but its equations differ from AceFF-2.0. The
+converted package therefore uses the name `tensornet2_resp`, and the runtime rejects
+either set of weights with the other equations.
+
+| Part | AceFF-2.0 | AceFF-2-RESP-1 |
+| --- | --- | --- |
+| Message width | 128 in both layers | 64, then 32 |
+| Charge channels | 16 latent channels | 1, fitted to RESP charges |
+| Charge head | Reads three norms and replaces the charges in each layer | Reads one norm and adds a change in each layer |
+| Coulomb energy | Weighted mean over all steps | Final charges only |
+| Ziegler-Biersack-Littmark (ZBL) repulsion | None | Always added, ends at 2.646 Å |
+
+The released code adds the ZBL energy in Hartree to an energy in eV without a
+conversion. The model was trained that way, so the port keeps it.
+
+### Charge coupling
+
+```text
+E  = E_MM_stripped + E_RESP1(R) + dE
+dE = direct + reciprocal,   d_i = q_i - q_i_MM
+
+direct     = k_e * sum over solute i, water j of d_i * q_j * erfc(alpha * r_ij) / r_ij
+reciprocal = (4 pi k_e / V) * sum over k != 0 of exp(-k^2 / (4 alpha^2)) / k^2
+             * Re[conj(sum_i d_i exp(i k r_i)) * sum_j q_j exp(i k r_j)]
+```
+
+PME keeps the fixed classical charges `q_i_MM`. `dE` is the complete periodic Coulomb
+energy between the charge differences `d_i` and the water. Lennard-Jones terms do not
+change. The interaction of the solute with its own periodic images keeps the classical
+charges.
+
+The `arm` argument selects the charges. All arms use the same weights, so a difference
+between them is an effect of the charges alone.
+
+| Arm | Charges `q_i` | Forces from `dE` |
+| --- | --- | --- |
+| `"control"` | Classical, so `dE` is zero | None |
+| `"static"` | RESP-1 charges averaged over conformers and equivalent atoms, then frozen | Pair forces on solute and water |
+| `"dynamic"` | RESP-1 charges at the current geometry | Pair forces, and the charge response `-(dq/dR)^T (dE/dq)` on the solute |
+
+**Why the reciprocal part is included.** `source` The
+[upstream study](https://arxiv.org/abs/2608.13355) adds only the direct part and
+assumes that the rest is negligible. Gate R4 measured the rest. It changes by up to
+1.4 kJ/mol between frames, above the limit of 1 kJ/mol set before the run. The
+direct part alone also depends on `alpha`, which should be a purely numerical setting.
+The sum of both parts does not. `include_reciprocal=False` keeps the published formula
+for comparison.
+
+Build the term from an artifact made with `strip_solute_internal_terms`, and use it with
+the force terms of that artifact. The static arm also needs `static_charges`, which
+`conformer_averaged_charges` computes.
+
+```python
+from mlx_atomistic.mlip_weights import load_mlip_safetensors_package
+from mlx_atomistic.mlmm import AceFFRespSoluteForceTerm
+from mlx_atomistic.tensornet2 import TensorNet2Config, TensorNet2Weights
+
+package = load_mlip_safetensors_package("results/models/aceff_2_resp_1/mlx-fp32")
+config = TensorNet2Config.from_mapping(package.config)
+weights = TensorNet2Weights.from_state_dict(package.weights, config)
+term = AceFFRespSoluteForceTerm.from_artifact(stripped, weights, config, arm="dynamic")
+energy, forces, parts = term.energy_forces_with_components(positions, cell)
+```
+
+`parts["embedding"]` is `dE`. The default reciprocal cutoff of 2.0 Å⁻¹ is enough for
+`alpha` up to 0.28 Å⁻¹. The term rejects a larger `alpha` and names the cutoff that it
+needs. The [adapter contract](#adapter-contract) and its limits apply here too. The solute
+must be neutral, the cell orthorhombic and the volume fixed.
+
+### Results for gates R0 to R7
+
+`current-verified` at `07b4c64` with MLX 0.33.0 on an Apple M5 Max. The reports of gates
+R5 to R7 were written just before that commit. The SHA-256 of every source file that they
+record matches it. Every limit was set before the run that it judges.
+
+| Gate | Check | Backend | Largest error or result | Limit |
+| --- | --- | --- | --- | --- |
+| R0. Checkpoint | Pinned source, all settings, each of the 83 tensors used once | CPU | Exact | Exact |
+| R1. Model | Five molecules against a separate FP64 implementation | CPU | 1.5 × 10⁻⁶ eV, 1.0 × 10⁻⁵ eV/Å, 9 × 10⁻⁷ e | 10⁻⁴, 5 × 10⁻⁴, 10⁻⁵ |
+| | Wiggle150 errors against the published 2.67 (mean) and 3.41 (root mean square) kcal/mol | CPU | 2.672 and 3.414 | ± 0.01 |
+| R2. Charges | Sum equals the total charge | CPU | 3 × 10⁻⁷ e | 10⁻⁵ |
+| R3. Derivative | Forces against finite differences of an FP64 energy, on the solute and 42 water atoms | CPU | 8.4 × 10⁻⁵ eV/Å | 5 × 10⁻⁴ |
+| R4. Coupling | `dE` against FP64 Ewald energies from OpenMM | CPU | 8.6 × 10⁻⁵ kJ/mol | 10⁻⁴ |
+| R5. Metal | Total forces against the CPU, three arms and three neighbor lists | Metal | 0.017 kJ/mol/nm | 12 |
+| | The R4 comparison on Metal | Metal | 3.1 × 10⁻⁵ kJ/mol | 10⁻⁴ |
+| R6. Dynamics | Ratio of work errors at two strides | Metal | 3.92 | 3.0 to 4.5 |
+| | Drift of two 5 ps NVE runs without cutoff steps | Metal | 0.030 kJ/mol/ps | 0.1 |
+| R7. Three arms | `dE` against FP64 on 20 of 200 frames | Metal | 1.0 × 10⁻⁴ kJ/mol | 5 × 10⁻³ |
+
+Several gates also contain a mistake that must fail. Gate R3 rejects forces without the
+charge response, which miss by 0.16 eV/Å. Gate R1 rejects a reordered embedding layer,
+swapped edge charges and a missing or converted ZBL term.
+
+`project-derived` The R4 values in the table come from ten frames, and so does the R4
+comparison on Metal. The scripts for these frames stay with the reports in
+`results/aceff2-resp1-plan/`, which Git does not track. The tracked test runs the same
+comparison on two geometries.
+
+```bash
+# R0 to R3. The Wiggle150 check is skipped unless its data file is present.
+uv run --locked python -m pytest --run-data \
+  tests/test_mlip_weights.py tests/test_tensornet2_resp.py tests/test_mlmm_resp.py
+# R4
+uv run --locked --with openmm==8.5.1 python -m pytest --run-data --run-reference \
+  tests/test_mlmm_resp.py -k gate_r4
+# R5
+MLX_ENABLE_TF32=0 uv run --locked python -m pytest --run-data --run-gpu \
+  tests/test_tensornet2_resp.py tests/test_mlmm_resp.py -k gate_r5
+# R6 and R7. R6 starts from the frame that gate 8 saved, and R7 reads the frames of R6.
+uv run --locked python scripts/run_resp1_gates.py r6 --output-dir results/resp1-gates \
+  --start-frame results/mlmm-gate8/report-start-frame.npz
+uv run --locked python scripts/run_resp1_gates.py r7 --output-dir results/resp1-gates
+```
+
+### Short dynamics in gate R6
+
+Gate 8 could not decide whether the time-step error has the right order. Gate R6 asks a
+narrower question that rounding and cutoff steps cannot hide. Along 1 ps of the dynamic
+arm it compares the change of the learned energy with the work of the learned force. For
+a correct force, doubling the stride multiplies the error by 4.
+
+| Force | Error at a stride of 0.5 fs, kJ/mol | Error at a stride of 1 fs, kJ/mol | Ratio |
+| --- | ---: | ---: | ---: |
+| As used in dynamics | 0.111 | 0.434 | **3.92** |
+| Without the charge response, first 0.25 ps | 2.51 | 2.56 | 1.02, rejected |
+
+The test has a resolution limit. A charge response that is 1% too small fails, and one
+that is 0.5% too small passes.
+
+| Arm | Drift without cutoff steps, kJ/mol/ps | Raw drift, not judged | Time per step |
+| --- | ---: | ---: | ---: |
+| Control | +0.021 ± 0.006 | −0.208 ± 0.040 | 7.4 ms |
+| Dynamic | +0.030 ± 0.008 | +0.071 ± 0.063 | 8.4 ms |
+
+An earlier run of the same protocol gave a ratio of 3.99 and drifts of +0.032 for the
+control and +0.007 for the dynamic arm. The order changed, so the drifts do not rank the
+arms.
+
+The times are for the 2,269-atom system on AC power in Low Power Mode with
+`mlx_interaction32`. They come from validation runs and are not a benchmark. The
+reciprocal part adds 0.3 to 0.7 ms to a force call of 6 to 7 ms.
+
+### Differences between the arms in gate R7
+
+All arms were evaluated on the same 200 frames, 100 from each NVE run. `dE` is a mean with
+its block standard error in kJ/mol. Forces are root mean squares over the solute in
+kJ/mol/Å.
+
+| Quantity | Frames of the control run | Frames of the dynamic run |
+| --- | ---: | ---: |
+| `dE`, static arm | 1.38 ± 0.29 | 0.86 ± 0.32 |
+| `dE`, dynamic arm | 5.66 ± 0.26 | 2.04 ± 0.44 |
+| Reciprocal part of `dE`, dynamic arm | 1.00 ± 0.08 | 0.49 ± 0.15 |
+| Largest range of one atomic charge, e | 0.28 | 0.31 |
+| Force change, static minus control | 1.6 | 1.9 |
+| Charge-response force, dynamic arm | 14.4 | 15.9 |
+
+The charge response is the main effect. It is eight to nine times the force change of the
+static arm and reaches 107 kJ/mol/Å (1.1 eV/Å) on one coordinate.
+
+### What these gates do not show
+
+- **Accuracy.** The gates show that the model and the coupling are implemented correctly.
+  They do not compare solvation or conformer energies with experiment or quantum
+  chemistry. On the strained conformers of Wiggle150, RESP-1 has a larger mean error than
+  AceFF-2.0, 2.67 against 1.76 kcal/mol.
+- **Populations.** The two runs last 5 ps and start from one frame that was equilibrated
+  with the dynamic arm. The values of gate R7 describe these frames only.
+- **Polarization.** `source` The upstream study also adds a polarization term with an energy
+  penalty and applies Thole damping to it. No arm includes it. It would be a separate arm
+  with its own gates.
 
 ## Order of work
 
@@ -702,11 +860,11 @@ Each step waits for review of the one before it.
 5. Update the roadmap and validation ledger with the measured results.
 
 Steps 1 to 3 and step 5 are done. Step 4 ran gate 8 in full and saved its report,
-but the gate did not pass. The owner's waiver above opens the next step.
+but the gate did not pass. The owner's waiver opened AceFF-2-RESP-1, which has its own
+gates.
 
 ## Out of scope
 
 Constant pressure, virials, link atoms, charged solutes, `Na` and `K`,
-electrostatic embedding, free energies, sampling claims and performance
-claims are outside this plan. `AceFF-2-OMOL` is not needed for a neutral
-solute in pure water.
+polarization, free energies, sampling claims and performance claims are outside
+this plan. `AceFF-2-OMOL` is not needed for a neutral solute in pure water.

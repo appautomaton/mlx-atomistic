@@ -18,7 +18,7 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.force_runtime import _PreparedForcePipeline
 from mlx_atomistic.mlmm import AceFFSoluteForceTerm
 from mlx_atomistic.prep.mlmm import strip_solute_internal_terms
-from tests.helpers.metal import metal_device
+from tests.helpers.metal import metal_device, require_strict_fp32
 from tests.helpers.mlmm_alanine import (
     PLACEMENTS,
     REAL_CUTOFF,
@@ -70,17 +70,22 @@ def _positions(full, geometry) -> np.ndarray:
     return positions.astype(np.float32).astype(np.float64)
 
 
-def _hybrid(artifact):
-    """Build fresh runtime terms on the current device."""
+def _classical(artifact):
+    """Build fresh classical runtime terms on the current device."""
 
-    config, weights, _, _ = load_aceff2()
     system, terms, constraints = build_mlx_system_from_artifact(artifact)
     # Production runs bind the PME plan, which also enables the tile routes.
     terms = tuple(
         term.bind_pme_plan(system.cell) if term.name == "nonbonded" else term for term in terms
     )
-    built = system, terms, constraints
-    return built, AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
+    return system, terms, constraints
+
+
+def _hybrid(artifact):
+    """Build the classical terms and the AceFF-2.0 term on the current device."""
+
+    config, weights, _, _ = load_aceff2()
+    return _classical(artifact), AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
 
 
 def _evaluate(built, term, positions, backend=None):
@@ -330,26 +335,31 @@ def test_gate_6_random_images_do_not_change_aceff(full, artifact, geometry):
 @pytest.mark.parametrize("backend", ["mlx_cell_pairs", "mlx_cell_tiles", "mlx_interaction32"])
 @pytest.mark.parametrize("geometry", [*GEOMETRIES, "corner"])
 def test_gate_7_metal_matches_the_cpu(full, artifact, geometry, backend, monkeypatch):
-    if os.environ.get("MLX_ENABLE_TF32") != "0":
-        pytest.skip("start pytest with MLX_ENABLE_TF32=0 to run gate 7")
+    require_strict_fp32()
     box = np.asarray(full.cell_lengths, dtype=np.float64)
     positions = _positions(full, "displaced" if geometry == "corner" else geometry)
     if geometry == "corner":
         positions = placed_positions(positions, box, PLACEMENTS["corner"])
     expected = _evaluate(*_hybrid(artifact), positions)
     with metal_device(monkeypatch):
-        built, term = _hybrid(artifact)
-        measured = _compare(_evaluate(built, term, positions, backend), expected)
-        # MD rebuilds its list many times, so every rebuild must give the same forces.
-        errors = [
-            _pipeline_forces(built, term, positions, backend) - expected["forces"]
-            for _ in range(LIST_REBUILDS)
-        ]
+        measured = _compare_with_rebuilds(*_hybrid(artifact), positions, backend, expected)
+    _report(gate=7, geometry=geometry, backend=backend, backends={backend: measured})
+    _assert_within_limits(measured)
+
+
+def _compare_with_rebuilds(built, term, positions, backend, expected) -> dict:
+    """Compare one evaluation and the forces of many list rebuilds with the reference."""
+
+    measured = _compare(_evaluate(built, term, positions, backend), expected)
+    # MD rebuilds its list many times, so every rebuild must give the same forces.
+    errors = [
+        _pipeline_forces(built, term, positions, backend) - expected["forces"]
+        for _ in range(LIST_REBUILDS)
+    ]
     measured["force_max"] = max(measured["force_max"], *map(_max, errors))
     measured["force_rms"] = max(measured["force_rms"], *map(_rms, errors))
     measured["bad_rebuilds"] = sum(_max(error) > 1.0 for error in errors)
-    _report(gate=7, geometry=geometry, backend=backend, backends={backend: measured})
-    _assert_within_limits(measured)
+    return measured
 
 
 def _max(values) -> float:

@@ -31,12 +31,15 @@ The work runs in this order.
    hybrid. The check of integration order gave 1.05 against a range of 3.0 to
    4.5. Steps at the 12 Å cutoff and the FP32 energy readout hide the
    time-step error, so the check cannot decide at this precision.
-2. **AceFF-2-RESP-1.** Geometry-dependent solute charges, compared with static
-   charges from the same weights. The rule was to open this step after every
-   gate in step 1 passes. The project owner reviewed the gate 8 result on
-   2026-12-22 and opened it by
-   [an explicit waiver](./mlmm-explicit-water.md#next-step-aceff-2-resp-1) of
-   the integration-order check. The gate 8 verdict stays `passed = false`.
+2. **AceFF-2-RESP-1 (landed).** Solute charges that follow the geometry, compared
+   with fixed charges from the same weights. The coupling to the water is a
+   complete Ewald sum with a direct and a reciprocal part. `current-verified` at
+   `07b4c64`, all of its
+   [gates R0 to R7](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) pass.
+   The rule was to open this step after every gate in step 1 passes. The project
+   owner reviewed the gate 8 result on 2026-12-22 and opened it by
+   [an explicit waiver](./mlmm-explicit-water.md#aceff-2-resp-1) of the
+   integration-order check. The gate 8 verdict stays `passed = false`.
 3. **UPET / PET with `Graph v2`.** Periodic materials and a second model
    family.
 
@@ -72,16 +75,22 @@ a fact and does not rank or defer a port.
   correction to an existing MM energy. The
   [explicit-water plan](./mlmm-explicit-water.md#remove-the-solutes-classical-energy)
   lists the MM terms it replaces.
-- **Next model, `AceFF-2-RESP-1`.** It reuses the TensorNet2 runtime and adds
-  `mp_dim` bottlenecks plus one supervised charge channel fitted to restrained
-  electrostatic potential (RESP) charges (about 80-150 lines). The
-  [charge comparison](./mlmm-explicit-water.md#next-step-aceff-2-resp-1)
-  uses static and dynamic arms with the same weights, so a weight change cannot
-  pass for a charge effect.
+- **Second native model, [`AceFF-2-RESP-1`](./mlmm-explicit-water.md#aceff-2-resp-1) (landed).**
+  It predicts one charge for each atom, fitted to the restrained electrostatic
+  potential (RESP). It shares the TensorNet2 tensor operations with AceFF-2.0,
+  but five parts of its equations differ. One of them is a built-in
+  Ziegler-Biersack-Littmark (ZBL) short-range repulsion. The port added about
+  960 lines under `src/`, made of 175 for the model, 302 for the pinned loader and
+  481 for the coupling to the water. The earlier estimate of 80 to 150 lines
+  counted only narrower messages and one charge channel.
 - **Deferred, `AceFF-2-OMOL`.** Not needed for the neutral solute in pure
-  water. Add it when a system needs `Na` or `K`, or needs the
-  Ziegler-Biersack-Littmark (ZBL) short-range repulsion (about 20-40 lines).
-  The current loader rejects ZBL checkpoints.
+  water. Add it when a system needs `Na` or `K`. ZBL repulsion alone is no
+  reason to wait for it, because AceFF-2-RESP-1 already has that term. `source`
+  The upstream model uses a separate `RepulsionZBL` module with weighted
+  Coulomb interactions. The loader still rejects that module. Check its units
+  against the pinned source before reusing the RESP-1 term, which keeps an
+  unconverted energy unit on purpose. The earlier estimate of 20 to 40 lines
+  left out the loader checks, so make a new one from the checkpoint.
 - **Next architecture, `UPET` / `PET`.** A Cartesian Transformer without
   spherical harmonics. It needs `Graph v2`. Start parity checks on the small
   `pet-mad-xs-v1.6.0` checkpoint. The upstream
@@ -232,15 +241,18 @@ some batches, even without concurrent benchmark work.
 | Alanine dipeptide | 22 | 11.52 / 11.75 | 5.87 / 5.69 | 240.01 / 235.79 | 23.50 / 51.60 | 1,619 |
 | `ejm_31` | 32 | 17.16 / 17.24 | 6.33 / 6.33 | 440.90 / 440.25 | 80.26 / 99.37 | 2,214 |
 
-These measurements cover isolated molecules. Hybrid MD step latency and
-normal-power performance remain unmeasured.
+These measurements cover isolated molecules. Gate R6 recorded
+[7.4 to 8.4 ms per hybrid MD step](./mlmm-explicit-water.md#short-dynamics-in-gate-r6)
+with the AceFF-2-RESP-1 weights in Low Power Mode. That is a validation run and not
+a benchmark. There is still no benchmark at normal power.
 
 ### Deferred `Graph v2` and embedding notes
 
-The first port covers isolated molecules. Full `Graph v2`, link atoms and
-embedding remain open. `EMLE` also carries a periodic re-imaging gap
-on whole-protein DHFR and `3A x 3A` cubic scaling. When `Graph v2` opens, its
-contract covers:
+AceFF-2.0 and AceFF-2-RESP-1 build their own graph for one isolated molecule.
+The Coulomb coupling of RESP-1 charges to a periodic environment has landed.
+Full `Graph v2`, link atoms and polarization by the environment remain open.
+`EMLE` also carries a periodic re-imaging gap on whole-protein DHFR and
+`3A x 3A` cubic scaling. When `Graph v2` opens, its contract covers:
 
 - separate MM, ML and embedding neighbor managers
 - multi-image crystal graphs alongside a non-periodic mode
@@ -248,7 +260,7 @@ contract covers:
 - `E_total = E_ref + E_interaction(R)` decomposition to avoid FP32
   `0.094-0.754 kJ/mol` ULP loss at `1e4-1e5 eV`
 - explicit charge semantics, including `-(dq/dR)^T (dE/dq)` when charges
-  depend on positions
+  depend on positions, as `AceFFRespSoluteForceTerm` already does for one solute
 - bucketed NaN-safe padding that distinguishes capacity growth from
   degree-limit rejection
 - fixed-fractional-coordinate cell and strain differentiation

@@ -1,4 +1,4 @@
-"""Pure-MLX TensorNet2 model and AceFF-2.0 nonperiodic force term."""
+"""Pure-MLX TensorNet2 models for AceFF-2.0 and AceFF-2-RESP-1, and a nonperiodic force term."""
 
 from __future__ import annotations
 
@@ -19,6 +19,18 @@ DEFAULT_SUPPORTED_ELEMENTS: tuple[int, ...] = (1, 5, 6, 7, 8, 9, 14, 15, 16, 17,
 _COULOMB_HALF_HARTREE_BOHR_EV_A = 0.5 * 27.211386024367243 * 0.5291772105638411
 _INV_E = 0.36787944117144233
 _UNSET = object()
+
+# ZBL constants of the released RESP code. See _zbl_per_atom for the units.
+_ANGSTROM_TO_BOHR = 1.8897261258369282
+_ZBL_COEFFICIENTS = (0.18175, 0.50986, 0.28022, 0.02817)
+_ZBL_EXPONENTS = (3.19980, 0.94229, 0.40290, 0.20162)
+_ZBL_CUTOFF = 5.0
+
+# Each architecture has exactly one output head.
+_OUTPUT_MODELS = {
+    "tensornet2": "ScalarPlusWeightedCoulomb",
+    "tensornet2_resp": "ScalarPlusCoulombZBL",
+}
 
 _SYMBOL_TO_Z: dict[str, int] = {
     "H": 1,
@@ -73,6 +85,13 @@ def _parse_supported_charges(raw: Sequence[int] | None) -> tuple[int, ...] | Non
 class TensorNet2Config:
     """Architecture and physical configuration for a TensorNet2 model.
 
+    ``model`` selects the equations. ``"tensornet2"`` is AceFF-2.0. ``"tensornet2_resp"``
+    is AceFF-2-RESP-1, which differs in five ways. Messages use the narrower widths in
+    ``mp_dim``. The charge head reads one norm of the whole tensor. Each layer adds a
+    charge change that it computes from the change of the features. Only the final
+    charges enter the Coulomb energy. The energy also has a Ziegler-Biersack-Littmark
+    (ZBL) repulsion.
+
     Attributes:
         embedding_dimension: Hidden feature width ``H``.
         num_layers: Number of equivariant interaction layers.
@@ -86,21 +105,28 @@ class TensorNet2Config:
         max_z: Size of the atomic-number embedding table.
         equivariance_invariance_group: Tensor symmetry group, ``"O(3)"`` or ``"SO(3)"``.
         q_dim: Number of charge channels predicted per step.
-        output_model: Output head name. Only ``"ScalarPlusWeightedCoulomb"`` is supported.
+        output_model: Output head name. ``"ScalarPlusWeightedCoulomb"`` for AceFF-2.0 and
+            ``"ScalarPlusCoulombZBL"`` for AceFF-2-RESP-1.
         output_mlp_num_layers: Number of extra hidden layers in the output MLP.
-        reduce_op: Per-molecule reduction, ``"sum"`` or ``"mean"``.
-        q_weights: Per-step Coulomb weights of length ``num_layers + 1``.
+        reduce_op: Per-molecule reduction, ``"sum"`` or ``"mean"``. ``"add"`` means
+            the same as ``"sum"``.
+        q_weights: Per-step Coulomb weights of length ``num_layers + 1``. For
+            AceFF-2-RESP-1 only the last weight is nonzero.
         coulomb_cutoff: Reaction-field cutoff in Angstrom, or ``None`` for gas-phase
-            all-pairs Coulomb.
+            all-pairs Coulomb. AceFF-2-RESP-1 supports only ``None``.
         coulomb_epsilon_solvent: Solvent dielectric constant for reaction-field Coulomb.
         coulomb_damping_cutoff: Short-range damping radius in Angstrom.
         standardize: Whether ``mean`` and ``std`` are active.
         mean: Per-molecule energy shift applied once after reduction.
         std: Per-atom energy scale applied before priors and reduction.
         remove_ref_energy: If ``True``, omit atomic reference energies from the total.
-        repulsion: Whether ZBL short-range repulsion is enabled (unsupported).
+        repulsion: Whether the optional ZBL module of AceFF-2.0 is enabled (unsupported).
+            The ZBL term of AceFF-2-RESP-1 is part of its output head.
         supported_elements: Optional allowlist of atomic numbers.
         supported_total_charges: Optional allowlist of integer molecule charges.
+        model: Architecture name, ``"tensornet2"`` or ``"tensornet2_resp"``.
+        mp_dim: Message width of each layer for AceFF-2-RESP-1. Empty for AceFF-2.0,
+            which uses ``embedding_dimension`` in every layer.
     """
 
     embedding_dimension: int = 128
@@ -128,6 +154,8 @@ class TensorNet2Config:
     repulsion: bool = False
     supported_elements: tuple[int, ...] | None = None
     supported_total_charges: tuple[int, ...] | None = None
+    model: str = "tensornet2"
+    mp_dim: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate configuration invariants immediately after construction."""
@@ -154,10 +182,14 @@ class TensorNet2Config:
             )
         if self.q_dim <= 0:
             raise ValueError("q_dim must be positive")
-        if self.output_model != "ScalarPlusWeightedCoulomb":
+        if self.model not in _OUTPUT_MODELS:
             raise ValueError(
-                f"Unsupported output_model {self.output_model!r}; "
-                "expected 'ScalarPlusWeightedCoulomb'"
+                f"Unsupported model {self.model!r}; expected one of {sorted(_OUTPUT_MODELS)}"
+            )
+        if self.output_model != _OUTPUT_MODELS[self.model]:
+            raise ValueError(
+                f"Unsupported output_model {self.output_model!r} for model {self.model!r}; "
+                f"expected {_OUTPUT_MODELS[self.model]!r}"
             )
         if self.output_mlp_num_layers < 0:
             raise ValueError("output_mlp_num_layers must be non-negative")
@@ -184,6 +216,29 @@ class TensorNet2Config:
             raise ValueError("mean and std must be finite")
         if self.repulsion:
             raise NotImplementedError("ZBL repulsion=True checkpoints are not implemented")
+        if not self.is_resp:
+            if self.mp_dim:
+                raise ValueError("mp_dim is supported only for model 'tensornet2_resp'")
+            return
+        if len(self.mp_dim) != self.num_layers or any(
+            not 0 < width <= self.embedding_dimension for width in self.mp_dim
+        ):
+            raise ValueError(
+                f"mp_dim must give one width from 1 to {self.embedding_dimension} for each of "
+                f"{self.num_layers} layers, got {self.mp_dim}"
+            )
+        if self.q_dim != 1 or any(self.q_weights[:-1]):
+            raise ValueError("AceFF-2-RESP-1 uses one charge channel and only the final charges")
+        if self.coulomb_cutoff is not None:
+            raise ValueError("AceFF-2-RESP-1 supports only coulomb_cutoff=None")
+        if self.equivariance_invariance_group != "O(3)" or self.coulomb_damping_cutoff != 4.6:
+            raise ValueError("AceFF-2-RESP-1 uses the group O(3) and coulomb_damping_cutoff=4.6")
+
+    @property
+    def is_resp(self) -> bool:
+        """Return whether the AceFF-2-RESP-1 equations apply."""
+
+        return self.model == "tensornet2_resp"
 
     @property
     def effective_mean(self) -> float:
@@ -209,8 +264,11 @@ class TensorNet2Config:
         """
 
         num_layers = int(config.get("num_layers", 2))
+        model = str(config.get("model", "tensornet2"))
         raw_q_weights = config.get("q_weights")
-        if raw_q_weights is None:
+        if raw_q_weights is None and model == "tensornet2_resp":
+            q_weights = (0.0,) * num_layers + (1.0,)
+        elif raw_q_weights is None:
             q_weights = tuple(1.0 for _ in range(num_layers + 1))
         else:
             q_weights = tuple(float(w) for w in raw_q_weights)  # type: ignore[attr-defined]
@@ -261,6 +319,8 @@ class TensorNet2Config:
             supported_total_charges=_parse_supported_charges(
                 config.get("supported_total_charges")  # type: ignore[arg-type]
             ),
+            model=model,
+            mp_dim=tuple(int(width) for width in config.get("mp_dim", ())),  # type: ignore[attr-defined]
         )
 
 
@@ -377,12 +437,15 @@ def _expect_charge_predict(
     state: Mapping[str, mx.array],
     consumed: set[str],
     prefix: str,
-    hidden: int,
-    q_dim: int,
+    config: TensorNet2Config,
 ) -> _ChargePredictWeights:
+    hidden = config.embedding_dimension
+    features = hidden if config.is_resp else 3 * hidden
     return _ChargePredictWeights(
-        q_norm=_expect_layernorm(state, consumed, f"{prefix}.q_norm", 3 * hidden),
-        q_mlp=_expect_mlp(state, consumed, f"{prefix}.q_mlp", 3 * hidden, hidden, 2 * q_dim, 1),
+        q_norm=_expect_layernorm(state, consumed, f"{prefix}.q_norm", features),
+        q_mlp=_expect_mlp(
+            state, consumed, f"{prefix}.q_mlp", features, hidden, 2 * config.q_dim, 1
+        ),
     )
 
 
@@ -524,33 +587,35 @@ class TensorNet2Weights:
         )
 
         charge_predict_0 = _expect_charge_predict(
-            weights, consumed, "representation_model.charge_predict_0", hidden, q_dim
+            weights, consumed, "representation_model.charge_predict_0", config
         )
 
         layers: list[_InteractionWeights] = []
         charge_predicts: list[_ChargePredictWeights] = []
         for idx in range(num_layers):
             lp = f"representation_model.layers.{idx}"
+            width = config.mp_dim[idx] if config.is_resp else hidden
             layers.append(
                 _InteractionWeights(
                     linears_scalar=(
                         _expect_linear(
-                            weights, consumed, f"{lp}.linears_scalar.0", num_rbf + 2 * q_dim, hidden
+                            weights, consumed, f"{lp}.linears_scalar.0", num_rbf + 2 * q_dim, width
                         ),
                         _expect_linear(
-                            weights, consumed, f"{lp}.linears_scalar.1", hidden, 2 * hidden
+                            weights, consumed, f"{lp}.linears_scalar.1", width, 2 * width
                         ),
                         _expect_linear(
-                            weights, consumed, f"{lp}.linears_scalar.2", 2 * hidden, 3 * hidden
+                            weights, consumed, f"{lp}.linears_scalar.2", 2 * width, 3 * width
                         ),
                     ),
+                    # Layers 0 to 2 lead to the message width, layers 3 to 5 lead back.
                     linears_tensor=tuple(
                         _expect_linear(
                             weights,
                             consumed,
                             f"{lp}.linears_tensor.{i}",
-                            hidden,
-                            hidden,
+                            hidden if i < 3 else width,
+                            width if i < 3 else hidden,
                             bias=False,
                         )
                         for i in range(6)
@@ -559,7 +624,7 @@ class TensorNet2Weights:
             )
             charge_predicts.append(
                 _expect_charge_predict(
-                    weights, consumed, f"representation_model.charge_predicts.{idx}", hidden, q_dim
+                    weights, consumed, f"representation_model.charge_predicts.{idx}", config
                 )
             )
 
@@ -1080,15 +1145,22 @@ def _charge_predict(
     x: mx.array,
     total_charge: mx.array,
     atom_mask: mx.array,
+    previous: mx.array | None = None,
 ) -> mx.array:
-    # ChargePredict uses raw isotropic I (not 3 * I^2 as in the final energy readout).
-    iso, skew, sym = decompose_tensor(x)
-    feat = mx.concatenate((iso, tensor_norm(skew), tensor_norm(sym)), axis=-1)
+    """Predict equilibrated charges, or a change that is added to ``previous`` first."""
+
+    if config.is_resp:
+        feat = tensor_norm(x)
+    else:
+        # ChargePredict uses raw isotropic I (not 3 * I^2 as in the final energy readout).
+        iso, skew, sym = decompose_tensor(x)
+        feat = mx.concatenate((iso, tensor_norm(skew), tensor_norm(sym)), axis=-1)
     normed = _layer_norm(feat, cp_w.q_norm.weight, cp_w.q_norm.bias)
     raw = _mlp(normed, cp_w.q_mlp, config.activation)
     q_dim = config.q_dim
+    predicted = raw[..., :q_dim]
     return charge_equilibrate(
-        raw[..., :q_dim],
+        predicted if previous is None else previous + predicted,
         raw[..., q_dim:],
         total_charge,
         atom_mask=atom_mask,
@@ -1104,11 +1176,13 @@ def _interaction_layer(
     edge_attr: mx.array,
     edge_mask: mx.array,
     atom_mask: mx.array,
-) -> mx.array:
+) -> tuple[mx.array, mx.array]:
+    """Return the updated features and the charge head input for the next charges."""
+
     act = _ACTIVATIONS[config.activation]
     dtype = x.dtype
     batch_size, n_atoms = x.shape[:2]
-    hidden = config.embedding_dimension
+    width = layer_w.linears_tensor[0].weight.shape[0]
     q_dim = config.q_dim
 
     c_env = cosine_cutoff(edge_weight, config.cutoff_lower, config.cutoff_upper)
@@ -1120,7 +1194,7 @@ def _interaction_layer(
     # Upstream Interaction applies activation after every linear, including the final one.
     for lin in layer_w.linears_scalar:
         x_edge = act(_linear(x_edge, lin.weight, lin.bias))
-    x_edge = mx.reshape(x_edge * c_env[..., None], (batch_size, n_atoms, n_atoms, 3, hidden))
+    x_edge = mx.reshape(x_edge * c_env[..., None], (batch_size, n_atoms, n_atoms, 3, width))
 
     x_norm = x / (tensor_norm(x) + 1.0)[..., None, None, :]
     iso, skew, sym = decompose_tensor(x_norm)
@@ -1150,9 +1224,13 @@ def _interaction_layer(
     skew = _linear(skew / norm_p1[..., None, None, :], layer_w.linears_tensor[4].weight)
     sym = _linear(sym / norm_p1[..., None, None, :], layer_w.linears_tensor[5].weight)
     dx = compose_tensor(iso, skew, sym)
+    mask_f = atom_mask[..., None, None, None].astype(dtype)
     # Upstream overwrites X = X / (tensor_norm(X) + 1) before the residual update.
-    x_out = x_norm + dx + tensor_matmul_so3(dx, dx)
-    return x_out * atom_mask[..., None, None, None].astype(dtype)
+    if config.is_resp:
+        change = (dx + tensor_matmul_so3(dx, dx)) * mask_f
+        return x_norm * mask_f + change, change
+    x_out = (x_norm + dx + tensor_matmul_so3(dx, dx)) * mask_f
+    return x_out, x_out
 
 
 def _coulomb_per_atom(
@@ -1190,6 +1268,34 @@ def _coulomb_per_atom(
     return mx.sum(e_pair, axis=2)
 
 
+def _zbl_per_atom(
+    atomic_numbers: mx.array,
+    edge_weight: mx.array,
+    inv_dist: mx.array,
+    positive_mask: mx.array,
+) -> mx.array:
+    """Compute the per-atom ZBL repulsion exactly as the released RESP code does.
+
+    The formula works in atomic units, so the result is in Hartree and the cutoff of 5.0
+    applies to a distance in Bohr. The term ends at 2.646 Angstrom. The released code adds
+    the result to an energy in eV without a conversion, and the model was trained that way.
+    A conversion here would break the model.
+    """
+
+    z = atomic_numbers.astype(edge_weight.dtype)
+    z_power = mx.power(z, 0.23)
+    bohr = edge_weight * _ANGSTROM_TO_BOHR
+    reduced = bohr * ((z_power[:, :, None] + z_power[:, None, :]) / 0.8853)
+    screening = sum(
+        coefficient * mx.exp(-exponent * reduced)
+        for coefficient, exponent in zip(_ZBL_COEFFICIENTS, _ZBL_EXPONENTS, strict=True)
+    )
+    cutoff = 0.5 * (mx.cos(bohr * (math.pi / _ZBL_CUTOFF)) + 1.0)
+    active = (positive_mask & (bohr < _ZBL_CUTOFF)).astype(edge_weight.dtype)
+    pair = z[:, :, None] * z[:, None, :] * (inv_dist / _ANGSTROM_TO_BOHR) * cutoff * screening
+    return 0.5 * mx.sum(pair * active, axis=2)
+
+
 def _forward_interaction_and_charges(
     weights: TensorNet2Weights,
     config: TensorNet2Config,
@@ -1223,10 +1329,17 @@ def _forward_interaction_and_charges(
     old_charges = charges_0
 
     for layer_w, cp_w in zip(weights.layers, weights.charge_predicts, strict=True):
-        x = _interaction_layer(
+        x, charge_input = _interaction_layer(
             layer_w, config, x, old_charges, edge_weight, edge_attr, edge_mask, atom_mask
         )
-        new_charges = _charge_predict(cp_w, config, x, total_charge, atom_mask)
+        new_charges = _charge_predict(
+            cp_w,
+            config,
+            charge_input,
+            total_charge,
+            atom_mask,
+            previous=old_charges if config.is_resp else None,
+        )
         charge_list.append(new_charges)
         old_charges = new_charges
 
@@ -1239,13 +1352,17 @@ def _forward_interaction_and_charges(
         _linear(feat, weights.linear.weight, weights.linear.bias)
     )
     e_short = _mlp(feat, weights.output_network, config.activation)[..., 0]
-    e_coul = _coulomb_per_atom(
+    e_pair = _coulomb_per_atom(
         weights.qweights, config, charges, edge_weight, inv_dist, positive_mask, coulomb_cutoff
     )
 
+    if config.is_resp:
+        z_safe = mx.where(atom_mask, atomic_numbers, 0)
+        e_pair = e_pair + _zbl_per_atom(z_safe, edge_weight, inv_dist, positive_mask)
+
     mask_f = atom_mask.astype(e_short.dtype)
     # Upstream order: scale per atom by std, apply atomwise priors, reduce, then add mean once.
-    e_atom = (e_short + e_coul) * config.effective_std * mask_f
+    e_atom = (e_short + e_pair) * config.effective_std * mask_f
     if config.reduce_op in ("sum", "add"):
         e_mol = mx.sum(e_atom, axis=1)
     else:
@@ -1301,6 +1418,8 @@ def _resolve_coulomb_cutoff(
     value = float(coulomb_cutoff)  # type: ignore[arg-type]
     if not np.isfinite(value) or value <= 0.0:
         raise ValueError("coulomb_cutoff must be None or a finite positive float")
+    if config.is_resp:
+        raise ValueError("AceFF-2-RESP-1 supports only coulomb_cutoff=None")
     return value
 
 
@@ -1515,12 +1634,16 @@ def tensornet2_energy_forces(
     remove_ref_energy: bool | object = _UNSET,
     energy_scale: float = 1.0,
     cell: object | None = None,
+    charge_cotangent: mx.array | np.ndarray | None = None,
 ) -> tuple[TensorNet2Output, mx.array]:
     """Evaluate TensorNet2 energy, charges, and conservative forces.
 
     Differentiates ``sum(energy_interaction)`` with respect to coordinates via
     ``mx.value_and_grad`` so the full charge-equilibration chain rule
     ``-(dq/dR)^T (dE/dq)`` is included automatically.
+
+    An external energy that depends on the final charges adds a force through ``dq/dR``.
+    Pass its derivative as ``charge_cotangent`` to get both forces from one backward pass.
 
     Args:
         weights: Validated ``TensorNet2Weights`` bundle.
@@ -1536,6 +1659,11 @@ def tensornet2_energy_forces(
             omitted from ``energy_ref_f64``. Defaults to ``config.remove_ref_energy``.
         energy_scale: Positive multiplicative unit scale. Defaults to ``1.0`` (eV).
         cell: Periodic cell placeholder. Nonperiodic evaluation rejects non-``None``.
+        charge_cotangent: Optional derivative ``phi`` of an external energy with respect
+            to the final charges, shape ``(N,)`` or ``(B, N)``. It uses the energy unit
+            after ``energy_scale`` and is held constant. The forces then include
+            ``-(dq/dR)^T phi``, while the returned energy does not include the external
+            energy. This needs a model with one charge channel.
 
     Returns:
         Tuple ``(output, forces)`` where ``forces`` matches ``positions.shape``.
@@ -1550,11 +1678,25 @@ def tensornet2_energy_forces(
         config, atomic_numbers, positions, total_charge, atom_mask
     )
 
+    phi = None
+    if charge_cotangent is not None:
+        if config.q_dim != 1:
+            raise ValueError("charge_cotangent needs a model with one charge channel")
+        phi = as_mx_array(charge_cotangent, dtype=mx.float32)
+        if phi.shape != (pos_b.shape[:2] if batched else (pos_b.shape[1],)):
+            raise ValueError(
+                f"charge_cotangent must have one value for each atom, got {tuple(phi.shape)}"
+            )
+        phi = mx.stop_gradient(mx.where(mask_mx, phi if batched else phi[None], 0.0))
+
     def _energy_sum_and_aux(pos: mx.array) -> tuple[mx.array, tuple[mx.array, mx.array]]:
         e_mol, charges = _forward_interaction_and_charges(
             weights, config, z_mx, pos, q_mx, mask_mx, eff_cutoff, eff_scale
         )
-        return mx.sum(e_mol), (e_mol, charges)
+        total = mx.sum(e_mol)
+        if phi is not None:
+            total = total + mx.sum(phi * charges[..., -1])
+        return total, (e_mol, charges)
 
     (_, (e_int_b, charges_b)), grad_pos = mx.value_and_grad(_energy_sum_and_aux, argnums=0)(pos_b)
     forces_b = -grad_pos * mask_mx[..., None].astype(grad_pos.dtype)
@@ -1587,7 +1729,7 @@ def tensornet2_energy_forces(
 
 
 class AceFFForceTerm:
-    """Nonperiodic AceFF-2.0 / TensorNet2 implementation of the ``ForceTerm`` protocol.
+    """Nonperiodic ``ForceTerm`` for AceFF-2.0 and AceFF-2-RESP-1.
 
     Virials, periodic cells, and NPT integration are intentionally unsupported
     for this milestone.

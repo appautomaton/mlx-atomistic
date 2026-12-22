@@ -1,9 +1,12 @@
-"""Standalone pure-NumPy float64 reference oracle for AceFF-2.0 / TensorNet2.
+"""Standalone pure-NumPy float64 reference oracles for AceFF-2.0 and AceFF-2-RESP-1.
 
 Mirrors ``Acellera/tensornet@v2.0.0`` equations exactly without importing MLX
 or PyTorch. Used to verify loader normalization, TensorNet2 forward parity,
 central finite-difference forces (including dq/dR), charge equilibration,
 symmetries, and prior/mean/std ordering.
+
+The AceFF-2-RESP-1 oracle at the end of this file follows ``torchmd/torchmd-net@9b61971``
+(branch ``resp_model``). It was written from the source text, before the MLX model.
 """
 
 from __future__ import annotations
@@ -844,3 +847,358 @@ def tensornet2_numpy_forces_fd(
             )
             forces[i, d] = -float(np.sum(e_plus) - np.sum(e_minus)) / (2.0 * eps)
     return energies, forces
+
+
+# --- AceFF-2-RESP-1 -------------------------------------------------------------------
+#
+# The released code sets OPT = True and runs NVIDIA Warp kernels. Those kernels keep a
+# 3 x 3 tensor as 1 + 3 + 5 numbers, and this oracle does the same. The MLX model works
+# with full 3 x 3 tensors, so the two implementations share no tensor algebra.
+
+_RESP_ANGSTROM_TO_BOHR = 1.8897261258369282
+_RESP_ZBL_COEFFICIENTS = (0.18175, 0.50986, 0.28022, 0.02817)
+_RESP_ZBL_EXPONENTS = (3.19980, 0.94229, 0.40290, 0.20162)
+_RESP_ZBL_CUTOFF = 5.0
+
+
+def _resp_compose(iso: np.ndarray, skew: np.ndarray, sym: np.ndarray) -> np.ndarray:
+    """Build ``(N, 3, 3, F)`` from 1 + 3 + 5 components, as in compose_tensor.py."""
+
+    s00, s01, s02, s11, s12 = np.moveaxis(sym, 1, 0)
+    a01, a02, a12 = np.moveaxis(skew, 1, 0)
+    trace = iso[:, 0]
+    rows = (
+        (trace + s00, s01 + a01, s02 + a02),
+        (s01 - a01, trace + s11, s12 + a12),
+        (s02 - a02, s12 - a12, trace - s00 - s11),
+    )
+    return np.stack([np.stack(row, axis=1) for row in rows], axis=1)
+
+
+def _resp_decompose(tensor: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split ``(N, 3, 3, F)`` into 1 + 3 + 5 components, as in decompose_tensor.py."""
+
+    third = (tensor[:, 0, 0] + tensor[:, 1, 1] + tensor[:, 2, 2]) / 3.0
+    skew = [(tensor[:, i, j] - tensor[:, j, i]) / 2.0 for i, j in ((0, 1), (0, 2), (1, 2))]
+    s01, s02, s12 = ((tensor[:, i, j] + tensor[:, j, i]) / 2.0 for i, j in ((0, 1), (0, 2), (1, 2)))
+    sym = [tensor[:, 0, 0] - third, s01, s02, tensor[:, 1, 1] - third, s12]
+    return third[:, None], np.stack(skew, axis=1), np.stack(sym, axis=1)
+
+
+def _resp_norm3(tensor: np.ndarray) -> np.ndarray:
+    """Return the squared norms of the three parts, as in tensor_norm3.py."""
+
+    trace = tensor[:, 0, 0] + tensor[:, 1, 1] + tensor[:, 2, 2]
+    skew = np.zeros_like(trace)
+    sym = np.zeros_like(trace)
+    for i, j in ((0, 1), (0, 2), (1, 2)):
+        skew += 0.5 * (tensor[:, i, j] - tensor[:, j, i]) ** 2
+        sym += 0.5 * (tensor[:, i, j] + tensor[:, j, i]) ** 2
+    for i in range(3):
+        sym += (tensor[:, i, i] - trace / 3.0) ** 2
+    return np.concatenate([trace * trace / 3.0, skew, sym], axis=-1)
+
+
+def _resp_layer(
+    x: np.ndarray, state_dict: dict[str, np.ndarray], name: str, *, bias: bool = True
+) -> np.ndarray:
+    """Apply the linear layer ``name`` along the last axis."""
+
+    b = _as_f64(state_dict[f"{name}.bias"]) if bias else None
+    return _linear(x, _as_f64(state_dict[f"{name}.weight"]), b)
+
+
+def _resp_norm_layer(x: np.ndarray, state_dict: dict[str, np.ndarray], name: str) -> np.ndarray:
+    return _layer_norm(
+        x, _as_f64(state_dict[f"{name}.weight"]), _as_f64(state_dict[f"{name}.bias"])
+    )
+
+
+def resp_zbl_pair_energy(z_i: np.ndarray, z_j: np.ndarray, distance: np.ndarray) -> np.ndarray:
+    """Return the ZBL term of each atom pair, as in ``RepulsionZBL.pair_energies``.
+
+    The distance is converted to Bohr and the cutoff of 5.0 is compared with it. The
+    result is in Hartree. The released model adds it to an energy in eV without a
+    conversion, so the caller must do the same.
+    """
+
+    d = _as_f64(distance) * _RESP_ANGSTROM_TO_BOHR
+    z_i, z_j = _as_f64(z_i), _as_f64(z_j)
+    reduced = d * (z_i**0.23 + z_j**0.23) / 0.8853
+    screening = np.zeros_like(d)
+    for coefficient, exponent in zip(_RESP_ZBL_COEFFICIENTS, _RESP_ZBL_EXPONENTS, strict=True):
+        screening += coefficient * np.exp(-exponent * reduced)
+    cutoff = 0.5 * (np.cos(d * math.pi / _RESP_ZBL_CUTOFF) + 1.0) * (d < _RESP_ZBL_CUTOFF)
+    return z_i * z_j / d * cutoff * screening
+
+
+def tensornet2_resp_numpy_forward(
+    config: dict[str, Any],
+    state_dict: dict[str, np.ndarray],
+    z: np.ndarray,
+    pos: np.ndarray,
+    *,
+    batch: np.ndarray | None = None,
+    q: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run the AceFF-2-RESP-1 forward pass in float64.
+
+    Args:
+        config: Settings with the keys of the converted ``config.json``.
+        state_dict: Weights with the names of the converted package.
+        z: Atomic numbers, shape ``(N,)``.
+        pos: Coordinates in Angstrom, shape ``(N, 3)``.
+        batch: Molecule index of each atom. Defaults to one molecule.
+        q: Total charge of each molecule. Defaults to zero.
+
+    Returns:
+        Energy of each molecule in eV without atomic reference energies, and the
+        charges after each step with shape ``(N, num_layers + 1)``. The last column
+        is the charge that the model reports.
+    """
+
+    z = np.asarray(z, dtype=np.int64)
+    pos = _as_f64(pos)
+    n_atoms = len(z)
+    batch = np.zeros(n_atoms, dtype=np.int64) if batch is None else np.asarray(batch)
+    n_molecules = int(batch.max()) + 1
+    total = np.zeros(n_molecules) if q is None else _as_f64(q).reshape(n_molecules)
+    hidden = int(config["embedding_dimension"])
+    act = str(config["activation"])
+    lower, upper = float(config["cutoff_lower"]), float(config["cutoff_upper"])
+    rep = "representation_model"
+
+    # Edge (i, j) points from j to i. Self edges are included with a zero vector.
+    i, j, length, unit = _build_short_range_edges(pos, batch, lower, upper)
+    radial = _exp_normal_smearing(
+        length,
+        lower,
+        upper,
+        _as_f64(state_dict[f"{rep}.distance_expansion.means"]),
+        _as_f64(state_dict[f"{rep}.distance_expansion.betas"]),
+    )
+    envelope = _cosine_cutoff(length, lower, upper)[:, None]
+
+    # TensorEmbedding, with the sums of tensornet_radial_mp.py.
+    emb = f"{rep}.tensor_embedding"
+    species = _as_f64(state_dict[f"{emb}.emb.weight"])[z]
+    pair_species = _resp_layer(
+        np.concatenate([species[i], species[j]], -1), state_dict, f"{emb}.emb2"
+    )
+    weight = [
+        envelope * pair_species * _resp_layer(radial, state_dict, f"{emb}.distance_proj{k}")
+        for k in (1, 2, 3)
+    ]
+    rx, ry, rz = unit.T
+    mean_r2 = (rx * rx + ry * ry + rz * rz) / 3.0
+    skew_edge = np.stack([rz, -ry, rx], axis=1)
+    sym_edge = np.stack([rx * rx - mean_r2, rx * ry, rx * rz, ry * ry - mean_r2, ry * rz], axis=1)
+    iso = np.zeros((n_atoms, 1, hidden))
+    skew = np.zeros((n_atoms, 3, hidden))
+    sym = np.zeros((n_atoms, 5, hidden))
+    np.add.at(iso, i, weight[0][:, None])
+    np.add.at(skew, i, skew_edge[:, :, None] * weight[1][:, None])
+    np.add.at(sym, i, sym_edge[:, :, None] * weight[2][:, None])
+    scale = _resp_norm_layer(
+        _tensor_norm(_resp_compose(iso, skew, sym)), state_dict, f"{emb}.init_norm"
+    )
+    for k in (0, 1):
+        scale = _activate(_resp_layer(scale, state_dict, f"{emb}.linears_scalar.{k}"), act)
+    scale = scale.reshape(n_atoms, 3, hidden)
+    x = _resp_compose(
+        *(
+            _resp_layer(part, state_dict, f"{emb}.linears_tensor.{k}", bias=False)
+            * scale[:, k, None]
+            for k, part in enumerate((iso, skew, sym))
+        )
+    )
+
+    def charge_head(tensor: np.ndarray, name: str) -> tuple[np.ndarray, np.ndarray]:
+        # ChargePredict: one squared norm of the whole tensor for each channel.
+        features = _resp_norm_layer(_tensor_norm(tensor), state_dict, f"{name}.q_norm")
+        out = _mlp(features, state_dict, f"{name}.q_mlp", 1, act)
+        return out[:, :1], out[:, 1:]
+
+    def equilibrate(old: np.ndarray, f: np.ndarray) -> np.ndarray:
+        # Qeq: share the missing charge in proportion to f squared.
+        share = f**2 / (_mol_sum(f**2, batch, n_molecules) + 1.0e-6)[batch]
+        return old + share * (total[:, None] - _mol_sum(old, batch, n_molecules))[batch]
+
+    charges = equilibrate(*charge_head(x, f"{rep}.charge_predict_0"))
+    history = [charges]
+    for layer, width in enumerate(config["mp_dim"]):
+        name = f"{rep}.layers.{layer}"
+        x = x / (_tensor_norm(x) + 1.0)[:, None, None]
+
+        edge = np.concatenate([radial, charges[i], charges[j]], axis=-1)
+        for k in range(3):
+            edge = _activate(_resp_layer(edge, state_dict, f"{name}.linears_scalar.{k}"), act)
+        edge = (edge * envelope).reshape(len(i), 3, width)
+        parts = [
+            _resp_layer(part, state_dict, f"{name}.linears_tensor.{k}", bias=False)
+            for k, part in enumerate(_resp_decompose(x))
+        ]
+        messages = []
+        for k, part in enumerate(parts):
+            message = np.zeros_like(part)
+            np.add.at(message, i, part[j] * edge[:, k, None])
+            messages.append(message)
+        y, msg = _resp_compose(*parts), _resp_compose(*messages)
+        product = np.einsum("nabf,nbcf->nacf", y, msg) + np.einsum("nabf,nbcf->nacf", msg, y)
+
+        damping = (_tensor_norm(product) + 1.0)[:, None]
+        dx = _resp_compose(
+            *(
+                _resp_layer(
+                    part / damping, state_dict, f"{name}.linears_tensor.{k + 3}", bias=False
+                )
+                for k, part in enumerate(_resp_decompose(product))
+            )
+        )
+        dx = dx + np.einsum("nabf,nbcf->nacf", dx, dx)
+        x = x + dx
+
+        # The charge head reads the change dx, and its output is added to the old charges.
+        change, f = charge_head(dx, f"{rep}.charge_predicts.{layer}")
+        charges = equilibrate(charges + change, f)
+        history.append(charges)
+
+    features = _resp_norm_layer(_resp_norm3(x), state_dict, f"{rep}.out_norm")
+    features = _activate(_resp_layer(features, state_dict, f"{rep}.linear"), act)
+    atom_energy = _mlp(
+        features, state_dict, "output_model.output_network", config["output_mlp_num_layers"], act
+    )[:, 0]
+
+    # ScalarPlusCoulombZBL: every pair of the same molecule, without a distance limit.
+    a, b = np.triu_indices(n_atoms, k=1)
+    same = batch[a] == batch[b]
+    a, b = a[same], b[same]
+    distance = np.linalg.norm(pos[a] - pos[b], axis=-1)
+    q_final = charges[:, 0]
+    coulomb = COULOMB_HALF_FACTOR_EV_ANGSTROM * (
+        (1.0 - _exp_cutoff(distance, 4.6)) * q_final[a] * q_final[b] / distance
+    )
+    zbl = 0.5 * resp_zbl_pair_energy(z[a], z[b], distance)
+    for end in (a, b):
+        np.add.at(atom_energy, end, coulomb + zbl)
+
+    # model.py scales by std, sums over the molecule and adds the mean. Both atomic
+    # reference priors are disabled in the released checkpoint.
+    atom_energy = atom_energy * float(state_dict["std"])
+    energy = _mol_sum(atom_energy, batch, n_molecules) + float(state_dict["mean"])
+    return energy, np.concatenate(history, axis=-1)
+
+
+def tensornet2_resp_numpy_forces(
+    config: dict[str, Any],
+    state_dict: dict[str, np.ndarray],
+    z: np.ndarray,
+    pos: np.ndarray,
+    *,
+    batch: np.ndarray | None = None,
+    q: np.ndarray | None = None,
+    charge_cotangent: np.ndarray | None = None,
+    eps: float = 1.0e-4,
+) -> np.ndarray:
+    """Return ``-d(sum E + sum_i phi_i q_i)/dR`` from central differences.
+
+    ``charge_cotangent`` holds ``phi_i`` in V for the reported charges. It is held fixed.
+    """
+
+    pos = _as_f64(pos)
+    forces = np.zeros_like(pos)
+    for index in np.ndindex(pos.shape):
+        values = []
+        for step in (eps, -eps):
+            moved = pos.copy()
+            moved[index] += step
+            energy, charges = tensornet2_resp_numpy_forward(
+                config, state_dict, z, moved, batch=batch, q=q
+            )
+            value = float(np.sum(energy))
+            if charge_cotangent is not None:
+                value += float(np.dot(charge_cotangent, charges[:, -1]))
+            values.append(value)
+        forces[index] = -(values[0] - values[1]) / (2.0 * eps)
+    return forces
+
+
+def make_synthetic_resp_fixture(
+    *, seed: int = 0, hidden: int = 8, mp_dim: tuple[int, ...] = (6, 3), num_rbf: int = 5
+) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Return RESP settings and random weights for a small model."""
+
+    rng = np.random.default_rng(seed)
+    state: dict[str, np.ndarray] = {
+        "mean": np.array(0.0),
+        "std": np.array(1.0),
+        "representation_model.distance_expansion.means": np.linspace(math.exp(-5.0), 1.0, num_rbf),
+        "representation_model.distance_expansion.betas": np.full(
+            num_rbf, (2.0 / num_rbf * (1.0 - math.exp(-5.0))) ** -2
+        ),
+        "representation_model.tensor_embedding.emb.weight": rng.normal(0.0, 0.5, (60, hidden)),
+    }
+
+    def linear(name: str, inputs: int, outputs: int, *, bias: bool = True) -> None:
+        state[f"{name}.weight"] = rng.normal(0.0, 1.0 / math.sqrt(inputs), (outputs, inputs))
+        if bias:
+            state[f"{name}.bias"] = rng.normal(0.0, 0.1, outputs)
+
+    def norm(name: str, features: int) -> None:
+        state[f"{name}.weight"] = rng.normal(1.0, 0.1, features)
+        state[f"{name}.bias"] = rng.normal(0.0, 0.1, features)
+
+    def charge_head(name: str) -> None:
+        norm(f"{name}.q_norm", hidden)
+        for k, outputs in ((0, hidden), (2, hidden), (4, 2)):
+            linear(f"{name}.q_mlp.layers.{k}", hidden, outputs)
+
+    rep = "representation_model"
+    emb = f"{rep}.tensor_embedding"
+    linear(f"{emb}.emb2", 2 * hidden, hidden)
+    norm(f"{emb}.init_norm", hidden)
+    linear(f"{emb}.linears_scalar.0", hidden, 2 * hidden)
+    linear(f"{emb}.linears_scalar.1", 2 * hidden, 3 * hidden)
+    for k in range(3):
+        linear(f"{emb}.distance_proj{k + 1}", num_rbf, hidden)
+        linear(f"{emb}.linears_tensor.{k}", hidden, hidden, bias=False)
+    charge_head(f"{rep}.charge_predict_0")
+    for layer, width in enumerate(mp_dim):
+        name = f"{rep}.layers.{layer}"
+        for k, sizes in enumerate(
+            ((num_rbf + 2, width), (width, 2 * width), (2 * width, 3 * width))
+        ):
+            linear(f"{name}.linears_scalar.{k}", *sizes)
+        for k in range(3):
+            linear(f"{name}.linears_tensor.{k}", hidden, width, bias=False)
+            linear(f"{name}.linears_tensor.{k + 3}", width, hidden, bias=False)
+        charge_head(f"{rep}.charge_predicts.{layer}")
+    norm(f"{rep}.out_norm", 3 * hidden)
+    linear(f"{rep}.linear", 3 * hidden, hidden)
+    for k, sizes in (
+        (0, (hidden, hidden // 2)),
+        (2, (hidden // 2, hidden // 2)),
+        (4, (hidden // 2, 1)),
+    ):
+        linear(f"output_model.output_network.layers.{k}", *sizes)
+
+    config: dict[str, Any] = {
+        "model": "tensornet2_resp",
+        "output_model": "ScalarPlusCoulombZBL",
+        "embedding_dimension": hidden,
+        "num_layers": len(mp_dim),
+        "mp_dim": list(mp_dim),
+        "num_rbf": num_rbf,
+        "rbf_type": "expnorm",
+        "activation": "silu",
+        "cutoff_lower": 0.0,
+        "cutoff_upper": 5.0,
+        "max_z": 60,
+        "equivariance_invariance_group": "O(3)",
+        "q_dim": 1,
+        "output_mlp_num_layers": 1,
+        "reduce_op": "add",
+        "standardize": False,
+        "remove_ref_energy": True,
+    }
+    return config, state
