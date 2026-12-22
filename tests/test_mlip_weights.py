@@ -944,9 +944,10 @@ def test_resp_conversion_keeps_every_tensor_unchanged(tmp_path: Path) -> None:
         "sha256": sha,
     }
     assert not {"q_weights", "coulomb_cutoff", "repulsion"} & set(config)
-    # The AceFF-2.0 runtime must refuse the package instead of running the wrong model.
+    # The name in config.json selects the equations. The AceFF-2.0 name must not fit.
+    assert TensorNet2Config.from_mapping(config).is_resp
     with pytest.raises(ValueError, match="output_model"):
-        TensorNet2Config.from_mapping(config)
+        TensorNet2Config.from_mapping({**config, "model": "tensornet2"})
 
 
 @pytest.mark.parametrize(
