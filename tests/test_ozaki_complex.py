@@ -36,7 +36,7 @@ def test_outer_plan_exact_cover_and_budget(prefixes):
         assert tile.peak_bytes <= minimum
         copies += tile.copy_bytes
     assert (visits == 1).all()
-    assert plan.usage.copy_bytes == copies
+    assert plan.usage.copy_bytes == copies - (6 * 48 if len(prefixes) == 1 else 0)
     assert plan.usage.peak_bytes == minimum
     with pytest.raises(MemoryError):
         plan_workspace(129, 71, 67, prefixes, _HOST, minimum - 1)
@@ -126,15 +126,16 @@ def cpu_buffers(monkeypatch):
         def run(**kwargs):
             inputs = [np.asarray(x) for x in kwargs["inputs"]]
             dims = inputs[-1]
-            if spec is metal.SCAN or spec is metal.PACK:
-                count, k, parts, column = dims if spec is metal.SCAN else dims[[2, 3, 8, 7]]
+            if spec in (metal.SCAN, metal.SCAN_COLUMNS, metal.PACK):
+                count, k, parts, column = dims if spec is not metal.PACK else dims[[2, 3, 8, 7]]
+                strided = column if spec is not metal.PACK else dims[10]
                 data = inputs[0].view(np.float64)[: count * k * parts]
-                shape = (k, count, parts) if column else (count, k, parts)
+                shape = (k, count, parts) if strided else (count, k, parts)
                 values = data.reshape(shape)
-                if column:
+                if strided:
                     values = values.transpose(1, 0, 2)
                 result = np.zeros(kwargs["output_shapes"][0], dtype=np.int32)
-                if spec is metal.SCAN:
+                if spec is not metal.PACK:
                     for part in range(parts):
                         panel = Panel.inspect(values[:, :, part])
                         offset = 3 * part * count
@@ -145,7 +146,7 @@ def cpu_buffers(monkeypatch):
                     part = int(dims[9])
                     result = result.astype(np.int8)
                     dest = result.transpose(0, 2, 1) if column else result
-                    panel = Panel.inspect(values[:, :, part])
+                    panel = Panel.inspect(values[:, :, part] * (-1 if dims[11] else 1))
                     panel.encode(slice(outer, stop), slice(start, start + dest.shape[2]), dest)
             elif spec in metal.FUSED.values():
                 mods = np.array(MODULI[: dims[3]])[:, None, None]
@@ -199,9 +200,7 @@ def test_outer_tiles_with_host_stand_ins(cpu_buffers, complex_data):
     )
     assert info.tiles == 4 and info.peak_bytes == budget
     plan = plan_workspace(65, 35, 7, info.prefixes, _HOST, budget - inputs.peak_bytes)
-    # Conjugating the transposed view copies the operand once.
-    staging = a.nbytes if complex_data else 0
-    assert info.copy_bytes == plan.usage.copy_bytes + inputs.copy_bytes + staging
+    assert info.copy_bytes == plan.usage.copy_bytes + inputs.copy_bytes
     _assert_samples(a, b, out)
     assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
 
@@ -270,6 +269,7 @@ def test_g10_cli_dry_run_cpu_and_invalid_requests():
         "posthf",
         "reuse",
         "wide",
+        "spread",
         "split-k",
         "complex",
     }
@@ -391,7 +391,7 @@ def test_resident_input_limit_fails_before_upload(monkeypatch, n, dtype):
     monkeypatch.setattr(metal, "_scan", lambda *_: pytest.fail("unexpected upload"))
     operand = np.broadcast_to(np.array(1, dtype=dtype), (n, n))
     with pytest.raises(MemoryError, match="Resident"):
-        gemm(operand, operand, backend="gpu")
+        gemm(operand, np.broadcast_to(np.array(2, dtype=dtype), (n, n)), backend="gpu")
 
 
 def test_g10_general_binary64_inputs_and_independent_oracle():
@@ -400,9 +400,9 @@ def test_g10_general_binary64_inputs_and_independent_oracle():
     b = bench._matrix(rng, (1024, 8), "binary64")
     assert Panel.inspect(a).width == Panel.inspect(b.T).width == 63
     result, info = gemm(a, b, precision="certified", return_info=True)
-    assert info.prefixes == (18,) and bench._wide_matches(a, b, result)
+    assert info.prefixes == (18,) and bench._wide_matches(bench._sample(a, b, result), exact=True)
     result[0, 0] = np.nextafter(result[0, 0], math.inf)
-    assert not bench._wide_matches(a, b, result)
+    assert not bench._wide_matches(bench._sample(a, b, result), exact=True)
 
 
 @pytest.mark.parametrize("stdout", ["extra text\n{}", "[]", '{"route":"blas"}'])
@@ -485,3 +485,78 @@ def test_mixed_strided_promoted_inputs(ozaki_gpu, left, right):
     result, info = gemm(a, b, backend="gpu", check_garner=True, return_info=True)
     assert result.dtype == np.complex128 and info.route == "gpu"
     _assert_samples(a.astype(np.complex128), b.astype(np.complex128), result)
+
+
+def test_host_panel_rejects_out_of_range_width():
+    panel = Panel.inspect(np.array([[1.0, 2.0**168]]))
+    with pytest.raises(OverflowError, match="power table"):
+        panel.encode(slice(1), slice(2), np.zeros((22, 1, 2), np.int8))
+
+
+def test_wide_validation_uses_unbounded_operands_and_checks_blas():
+    a = np.array([[2.0**-90, 1.0, -1.0], [2.0**-71, 1.0, 1.0]])
+    b = np.ones((3, 1))
+    ref = np.array([[2.0**-90], [2.0]])
+    assert bench._wide_matches(bench._sample(a, b, ref), exact=True)
+    assert bench._wide_matches(bench._sample(a, b, a @ b), exact=False)
+    for bad in (np.inf, 0.1):
+        ref[1] = bad
+        assert not bench._wide_matches(bench._sample(a, b, ref), exact=False)
+
+
+@pytest.mark.parametrize("route", ["cpu", "gpu"])
+def test_g10_rejects_failed_cpu_oracle(monkeypatch, route):
+    def worker(command, **kwargs):
+        cpu = command[-2] == "cpu"
+        data = {"route": "blas" if cpu else "gpu", "validation": not cpu, "median_s": 1}
+        return subprocess.CompletedProcess(command, 0, json.dumps(data), "")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    record = bench.run_case(bench.BY_NAME["wide-1024"], route, MAX_WORKSPACE)
+    assert record["status"] == "accuracy_failure" and not record["qualifies"]
+
+
+def test_outward_squared_norm_bound_covers_exact_rows():
+    from mlx_atomistic._ozaki.packing import squared_norm_bound
+
+    rng = np.random.default_rng(711)
+    values = rng.normal(size=(17, 257))
+    values[0] = 0
+    values[1] = np.ldexp(values[1], -1019)
+    values[2] = np.ldexp(values[2], 1019)
+    values[3, :2] = [1.0, 2.0**-160]
+    exact = scale_rows(values)
+    norms = [sum(x * x for x in row) for row in exact.integers]
+    widths = np.array([max(x.bit_length() for x in row) for row in exact.integers])
+    for subset in (slice(None), slice(1, 3), slice(4, None), slice(1)):
+        upper = squared_norm_bound(
+            values[subset], np.array(exact.exponents)[subset], widths[subset]
+        )
+        assert max(norms[subset]) <= upper <= max(norms[subset]) * 1.00001
+
+
+@pytest.mark.parametrize("dtype", [">f8", ">c16"])
+def test_byte_swap_accounted_once_per_unique_operand(cpu_buffers, dtype):
+    x = np.arange(15).reshape(3, 5).astype(dtype)
+    native = x.astype(x.dtype.newbyteorder("="))
+    for value, copies in [(x, 1), (native, 0)]:
+        out, info = gemm(value, value.T, backend="gpu", return_info=True)
+        np.testing.assert_array_equal(out, native @ native.T)
+        inputs = input_usage(3, 3, 5, x.dtype.kind == "c", shared=True)
+        tile = tile_usage(3, 3, 5, info.prefixes)
+        assert info.copy_bytes == inputs.copy_bytes + tile.copy_bytes + copies * x.nbytes
+        direct, details = metal.metal_product(
+            value, value.T, allow_14=False, workspace=MAX_WORKSPACE, check_garner=False
+        )
+        assert direct.tobytes() == out.tobytes() and details.copy_bytes == info.copy_bytes
+
+
+def test_planner_validates_selected_plane_strides(monkeypatch):
+    from mlx_atomistic._ozaki import workspace
+
+    # Model a future higher memory cap without allocating any buffers.
+    cap = 8 << 30
+    monkeypatch.setattr(workspace, "MAX_WORKSPACE", cap)
+    host = replace(_HOST, recommended_bytes=cap * 10)
+    with pytest.raises(OverflowError, match="Padded Metal index"):
+        plan_workspace(16384, 16384, 64, (16,), host, cap)

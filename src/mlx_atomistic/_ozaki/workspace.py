@@ -15,14 +15,16 @@ class Usage:
     copy_bytes: int
 
 
-def input_usage(m: int, n: int, k: int, is_complex: bool) -> Usage:
+def input_usage(m: int, n: int, k: int, is_complex: bool, *, shared: bool = False) -> Usage:
     """Account for the single word upload per operand and resident scan results."""
     parts = 2 if is_complex else 1
-    words = sum(max(32, 8 * parts * length * k) for length in (m, n))
-    metadata = sum(4 * max(8, 3 * parts * length) for length in (m, n))
+    lengths = (m,) if shared else (m, n)
+    words = sum(max(32, 8 * parts * length * k) for length in lengths)
+    metadata = sum(4 * max(8, 3 * parts * length) for length in lengths)
     # Count only the three fields read for each row or column, excluding padding.
-    readback = 12 * parts * (m + n)
-    return Usage(words + metadata + 32, words + 32 + readback)
+    readback = 12 * parts * sum(lengths)
+    descriptors = 16 * len(lengths)
+    return Usage(words + metadata + descriptors, words + descriptors + readback)
 
 
 def tile_usage(m: int, n: int, k: int, prefixes: tuple[int, ...]) -> Usage:
@@ -64,7 +66,7 @@ def tile_usage(m: int, n: int, k: int, prefixes: tuple[int, ...]) -> Usage:
 
 @dataclass(frozen=True)
 class WorkspacePlan:
-    """A row-major stream of disjoint output rectangles for one GEMM."""
+    """A column-major stream of disjoint output rectangles for one GEMM."""
 
     m: int
     n: int
@@ -76,8 +78,8 @@ class WorkspacePlan:
 
     def tiles(self) -> Iterator[tuple[slice, slice]]:
         """Yield cropped outer slices without allocating a tile list."""
-        for i in range(0, self.m, self.m_tile):
-            for j in range(0, self.n, self.n_tile):
+        for j in range(0, self.n, self.n_tile):
+            for i in range(0, self.m, self.m_tile):
                 yield slice(i, min(self.m, i + self.m_tile)), slice(j, min(self.n, j + self.n_tile))
 
     @property
@@ -97,6 +99,9 @@ class WorkspacePlan:
                     usage = tile_usage(m, n, self.k, self.prefixes)
                     peak = max(peak, usage.peak_bytes)
                     copies += nr * nc * usage.copy_bytes
+        if len(self.prefixes) == 1 and self.k <= SLAB_K:
+            # Each column strip uploads its B descriptor only once.
+            copies -= 48 * (self.tile_count - (self.n - 1) // self.n_tile - 1)
         return Usage(peak, copies)
 
 
@@ -147,6 +152,8 @@ def plan_workspace(
         count = (length + span - 1) // span
         return min(length, _padded((length + count - 1) // count, step))
 
-    return WorkspacePlan(
-        m, n, k, prefixes, balanced(m, rows, TILE_M), balanced(n, cols, TILE_N), budget
-    )
+    m_tile = balanced(m, rows, TILE_M)
+    n_tile = balanced(n, cols, TILE_N)
+    # Validate the actual plane strides even if a future workspace limit grows.
+    Geometry(m_tile, n_tile, k, max(prefixes))
+    return WorkspacePlan(m, n, k, prefixes, m_tile, n_tile, budget)

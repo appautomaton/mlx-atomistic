@@ -11,6 +11,7 @@ import statistics
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
@@ -35,6 +36,7 @@ class Case:
     n: int
     reuse_b: bool = False
     distribution: str = "dyadic16"
+    low: int = -62
 
 
 CASES = (
@@ -46,35 +48,65 @@ CASES = (
     Case("reuse-1024", "reuse", 1024, 1024, 1024, True),
     Case("wide-1024", "wide", 1024, 1024, 1024, distribution="binary64"),
     Case("wide-2048", "wide", 2048, 2048, 2048, distribution="binary64"),
+    *(
+        Case(f"spread-{n}", "spread", n, n, n, distribution="binary64", low=-74)
+        for n in (1024, 2048)
+    ),
     Case("split-k", "split-k", 16, SLAB_K + 1, 16),
-    Case("complex-512", "complex", 512, 512, 512, distribution="complex16"),
+    *(Case(f"split-k-{n}", "split-k", n, SLAB_K + 1, n) for n in (128, 256)),
+    *(
+        Case(f"complex-{n}", "complex", n, n, n, distribution="complex16")
+        for n in (512, 1024, 2048)
+    ),
 )
 BY_NAME = {case.name: case for case in CASES}
 
 
-def _matrix(rng: np.random.Generator, shape: tuple[int, int], distribution: str) -> np.ndarray:
+def _matrix(
+    rng: np.random.Generator, shape: tuple[int, int], distribution: str, low: int = -62
+) -> np.ndarray:
     if distribution == "binary64":
-        # Odd 53-bit mantissas across eleven exponents force the general packing path.
+        # Odd 53-bit mantissas across several exponents force the general packing path.
         significands = rng.integers(1 << 52, 1 << 53, shape) | 1
         significands *= rng.choice([-1, 1], size=shape)
-        return np.ldexp(significands.astype(np.float64), rng.integers(-62, -51, shape))
+        return np.ldexp(significands.astype(np.float64), rng.integers(low, -51, shape))
     values = rng.integers(-32768, 32768, shape, dtype=np.int16).astype(np.float64)
     if distribution == "complex16":
         values = values + 1j * rng.integers(-32768, 32768, shape, dtype=np.int16)
     return values * 2.0**-15
 
 
-def _wide_matches(a: np.ndarray, b: np.ndarray, result: np.ndarray) -> bool:
-    """Check 64 exact dots outside timing without assuming BLAS rounds once."""
-    if not np.isfinite(result).all():
+def _sample(a: np.ndarray, b: np.ndarray, result: np.ndarray):
+    """Retain only the sampled dots from each call for validation after timing."""
+    indices = random.Random(SEED).sample(range(result.size), min(64, result.size))
+    i, j = np.unravel_index(indices, result.shape)
+    return a[i], b.T[j], result[i, j], bool(np.isfinite(result).all())
+
+
+def _integers(row):
+    ratios = [x.as_integer_ratio() for x in row.tolist()]
+    denominator = max(d for _, d in ratios)
+    return [n * (denominator // d) for n, d in ratios], denominator
+
+
+def _wide_matches(sample, *, exact: bool) -> bool:
+    """Require once-rounded GPU dots and a forward error bound for CPU BLAS."""
+    rows, cols, values, finite = sample
+    if not finite:
         return False
-    for index in random.Random(SEED).sample(range(result.size), min(64, result.size)):
-        i, j = divmod(index, result.shape[1])
-        # These operands are exact multiples of 2^-62. Sum Python integers without overflow.
-        x = np.ldexp(a[i], 62).astype(np.int64).tolist()
-        y = np.ldexp(b[:, j], 62).astype(np.int64).tolist()
-        if result[i, j] != math.ldexp(float(math.sumprod(x, y)), -124):
-            return False
+    for row, col, value in zip(rows, cols, values, strict=True):
+        x, dx = _integers(row)
+        y, dy = _integers(col)
+        dot = math.sumprod(x, y)
+        if exact:
+            if value.tobytes() != np.float64(Fraction(dot, dx * dy)).tobytes():
+                return False
+        else:
+            # Use gamma_k times the sum of absolute products, including near cancellation.
+            k = len(x)
+            error = abs(Fraction(value) * (dx * dy) - dot)
+            if error * (2**53 - k) > k * math.sumprod(map(abs, x), map(abs, y)):
+                return False
     return True
 
 
@@ -104,15 +136,15 @@ def _measure(case: Case, backend: str, workspace: int) -> dict:
     rng = np.random.default_rng(SEED)
     samples, copies, peaks = [], [], []
     fingerprints = []
-    wide_ok = True
+    dots = []
     relative_error = None
     b = None
     for run in range(REPEATS + 2):
-        a = _matrix(rng, (case.m, case.k), case.distribution)
+        a = _matrix(rng, (case.m, case.k), case.distribution, case.low)
         if case.family == "gram":
             b = a.T
         elif b is None or not case.reuse_b:
-            b = _matrix(rng, (case.k, case.n), case.distribution)
+            b = _matrix(rng, (case.k, case.n), case.distribution, case.low)
         start = perf_counter()
         result, info = gemm(a, b, backend=backend, workspace=workspace, return_info=True)
         # gemm returns a materialized NumPy array after the last output tile.
@@ -125,22 +157,20 @@ def _measure(case: Case, backend: str, workspace: int) -> dict:
             samples.append(elapsed)
             copies.append(info.copy_bytes)
             peaks.append(info.peak_bytes)
-        if run == REPEATS + 1:
-            # Exclude the final validation product from the timed route's peak RSS.
-            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         if case.distribution == "binary64":
-            if backend == "gpu":
-                wide_ok &= _wide_matches(a, b, result) and info.prefixes == (18,)
-                if run == REPEATS + 1:
-                    # Compare the complete final product only after all timed calls.
-                    reference = a @ b
-                    error = float(np.linalg.norm(result - reference) / np.linalg.norm(reference))
-                    relative_error = error if math.isfinite(error) else None
-                    wide_ok &= bool(relative_error is not None and relative_error <= 5e-15)
+            dots.append(_sample(a, b, result))
         else:
-            # All scaled integer sums fit within 53 bits, including the split-K and 4M cases.
+            # Both routes hash every exact dyadic product before discarding it.
             fingerprints.append(hashlib.sha256(np.ascontiguousarray(result)).hexdigest())
-        del result
+        if run != REPEATS + 1:
+            del result
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if dots:
+        wide_ok = all(_wide_matches(sample, exact=backend == "gpu") for sample in dots)
+        reference = a @ b
+        error = float(np.linalg.norm(result - reference) / np.linalg.norm(reference))
+        relative_error = error if math.isfinite(error) else None
+        wide_ok &= relative_error is not None and relative_error <= 5e-15
     return {
         "cold_s": cold,
         "median_s": statistics.median(samples),
@@ -210,9 +240,11 @@ def run_case(case: Case, backend: str, workspace: int, *, order_seed: int = SEED
                 raise ValueError("Invalid benchmark timing")
             checks[route] = result.pop("validation")
             record[route] = result
+        if case.distribution == "binary64" and checks["cpu"] is not True:
+            record.update(status="accuracy_failure", accurate=False)
         if backend == "gpu":
             if case.distribution == "binary64":
-                accurate = checks["gpu"] is True
+                accurate = checks["cpu"] is True and checks["gpu"] is True
             else:
                 accurate = len(checks["cpu"]) == REPEATS + 2 and checks["cpu"] == checks["gpu"]
             ratio = record["cpu"]["median_s"] / record["gpu"]["median_s"]
@@ -285,7 +317,10 @@ def main() -> int:
         "evidence": "current-verified" if passed else "project-derived",
         "order_seed": args.order_seed,
         "validation": {
-            "binary64": "64 exact dots per GPU call and final relative Frobenius error <= 5e-15",
+            "binary64": (
+                "64 dots per call, exact on GPU and gamma_k on CPU, "
+                "final relative Frobenius error <= 5e-15"
+            ),
             "dyadic16": "all CPU and GPU output hashes",
             "complex16": "all CPU and GPU output hashes",
         },
