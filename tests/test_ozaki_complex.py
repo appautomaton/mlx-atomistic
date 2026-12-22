@@ -1,0 +1,348 @@
+"""CPU streaming, complex arithmetic and G10 checks, plus opt-in Metal gates."""
+
+import json
+import math
+import subprocess
+import sys
+from dataclasses import replace
+from fractions import Fraction
+from time import monotonic
+
+import numpy as np
+import pytest
+
+from mlx_atomistic._ozaki import gemm, metal, pack_words
+from mlx_atomistic._ozaki.complex import Product, combine
+from mlx_atomistic._ozaki.packing import Panel, centered_residues, scale_rows
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware
+from mlx_atomistic._ozaki.reference import garner
+from mlx_atomistic._ozaki.tiles import Geometry
+from mlx_atomistic._ozaki.workspace import plan_workspace, tile_usage
+from scripts import benchmark_ozaki as bench
+
+_HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
+
+
+@pytest.mark.parametrize("prefixes", [(16,), (22,), (14, 16, 20, 18)])
+def test_outer_plan_exact_cover_and_budget(prefixes):
+    minimum = tile_usage(1, 1, 67, prefixes).peak_bytes
+    plan = plan_workspace(129, 71, 67, prefixes, _HOST, minimum)
+    assert (plan.m_tile, plan.n_tile, plan.tile_count) == (64, 32, 9)
+    visits = np.zeros((129, 71), dtype=int)
+    copies = 0
+    for row, col in plan.tiles():
+        visits[row, col] += 1
+        tile = tile_usage(*visits[row, col].shape, 67, prefixes)
+        assert tile.peak_bytes <= minimum
+        copies += tile.copy_bytes
+    assert (visits == 1).all()
+    assert plan.usage.copy_bytes == copies
+    assert plan.usage.peak_bytes == minimum
+    with pytest.raises(MemoryError):
+        plan_workspace(129, 71, 67, prefixes, _HOST, minimum - 1)
+    constrained = replace(_HOST, recommended_bytes=10 * minimum)
+    assert plan_workspace(129, 71, 67, prefixes, constrained, MAX_WORKSPACE).budget == minimum
+
+
+def test_streamed_memory_accounting_and_index_limits():
+    plan = plan_workspace(4096, 4096, 65536, (22,) * 4, _HOST, MAX_WORKSPACE * 10)
+    assert plan.tile_count > 1
+    assert plan.usage.peak_bytes <= plan.budget == MAX_WORKSPACE
+    area = 64 * 32
+    usage = tile_usage(3, 7, SLAB_K + 1, (16,))
+    assert usage.peak_bytes == 16 * (96 * SLAB_K + 6 * area) + 16
+    assert usage.copy_bytes == 16 * (96 * (SLAB_K + 64) + area) + 32 + 400 + 3 * 7 * 8
+    pair = tile_usage(3, 7, SLAB_K + 1, (16,) * 4)
+    assert pair.peak_bytes == usage.peak_bytes + 16 * area
+    assert pair.copy_bytes == 4 * (usage.copy_bytes - 400 - 3 * 7 * 8) + 2 * (788 + 3 * 7 * 8)
+    assert usage.peak_bytes == Geometry(3, 7, SLAB_K + 1, 16).scratch_bytes
+    with pytest.raises(ValueError):
+        plan_workspace(1, 1, 1, (15,), _HOST, MAX_WORKSPACE)
+    with pytest.raises(ValueError):
+        plan_workspace(1, 1, 1, (16,), _HOST, True)
+
+
+def test_streaming_encoder_full_k_units_and_zero_padding():
+    rng = np.random.default_rng(771)
+    x = rng.standard_normal((4, SLAB_K + 3))
+    x[0] = 0
+    x[1, -1] = 2.0**-90
+    x[2] = 0
+    x[2, -2:] = [math.ldexp(1.0, -1074), -math.ldexp(3.0, -1074)]
+    x[3, 2] = -0.0
+    panel = Panel.inspect(x)
+    exact = scale_rows(x)
+    assert panel.exponents == exact.exponents and panel.width == exact.width
+    for block in (slice(0, 4100), slice(SLAB_K, SLAB_K + 3)):
+        planes = np.zeros((22, 5, 4160), dtype=np.int8)
+        panel.encode(slice(1, 4), block, planes)
+        width = block.stop - block.start
+        assert not planes[:, 3:].any() and not planes[:, :, width:].any()
+        for i, m in enumerate(MODULI):
+            np.testing.assert_array_equal(
+                planes[i, :3, :width], centered_residues(exact.integers[1:, block], m)
+            )
+
+
+def _dot(left, right):
+    real = imag = Fraction()
+    for x, y in zip(left, right, strict=True):
+        a, b, c, d = map(Fraction, (x.real, x.imag, y.real, y.imag))
+        real += a * c - b * d
+        imag += a * d + b * c
+    return complex(float(real), float(imag))
+
+
+def _assert_samples(a, b, result, count=64):
+    rng = np.random.default_rng(771)
+    for index in rng.choice(result.size, size=min(count, result.size), replace=False):
+        i, j = divmod(int(index), b.shape[1])
+        value = _dot(a[i], b[:, j])
+        assert result[i, j].real.hex() == value.real.hex()
+        assert result[i, j].imag.hex() == value.imag.hex()
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_alignment_with_distant_bits_and_exact_cancellation(sign):
+    for x, ea, y, eb in [
+        (2**53 + 1, -53, 1, -2148),
+        (1, -1075, 1, -2148),
+        (2**166 + 1, -166, 1, 0),
+        (2**125 - 1, -125, 2**125 - 1, -125),
+        (2**160 + 1, -1062, -(2**159), -1061),
+    ]:
+        first = Product(np.array([[x]], dtype=object), (ea,), (0,))
+        second = Product(np.array([[y]], dtype=object), (0,), (eb,))
+        expected = x * Fraction(2) ** ea + sign * y * Fraction(2) ** eb
+        assert combine(first, second, sign).item().hex() == float(expected).hex()
+
+
+@pytest.fixture
+def cpu_buffers(monkeypatch):
+    """Exercise the real launch wrappers with CPU stand-ins for all four kernels."""
+    import mlx.core as mx
+
+    def factory(spec):
+        def run(**kwargs):
+            inputs = [np.asarray(x) for x in kwargs["inputs"]]
+            dims = inputs[-1]
+            if spec is metal.TILE:
+                result = inputs[0].astype(np.int32) @ inputs[1].astype(np.int32)
+            elif spec is metal.REDUCE:
+                mods = np.array(MODULI[: dims[3]])[:, None, None]
+                result = ((inputs[0] + inputs[1]) % mods).astype(np.uint8)
+            else:
+                assert spec in (metal.GARNER, metal.PAIR)
+                count = 1 if spec is metal.GARNER else 2
+                terms = []
+                for i in range(count):
+                    rows, cols = inputs[count + 2 * i : count + 2 * i + 2]
+                    terms.append(
+                        Product(garner(inputs[i]), tuple(map(int, rows)), tuple(map(int, cols)))
+                    )
+                result = pack_words(combine(*terms, sign=1 if count == 1 else int(dims[4])))
+            assert result.shape == kwargs["output_shapes"][0]
+            return (mx.array(result),)
+
+        return run
+
+    monkeypatch.setattr(metal, "kernel", factory)
+    monkeypatch.setattr(metal, "hardware", lambda: _HOST)
+    with mx.stream(mx.cpu):
+        yield
+
+
+@pytest.mark.parametrize("complex_data", [False, True])
+def test_outer_tiles_with_host_stand_ins(cpu_buffers, complex_data):
+    rng = np.random.default_rng(771)
+    a = rng.integers(-40, 40, (65, 7)).astype(np.float64)
+    b = rng.integers(-40, 40, (7, 35)).astype(np.float64)
+    if complex_data:
+        a = a + 1j * rng.integers(-7, 7, a.shape) * 2**-30
+        b = b + 1j * rng.integers(-7, 7, b.shape)
+    budget = tile_usage(1, 1, 7, (16,) * (4 if complex_data else 1)).peak_bytes
+    out, info = gemm(
+        a.conj().T,
+        b.T,
+        op_a="H",
+        op_b="T",
+        backend="gpu",
+        workspace=budget,
+        return_info=True,
+        check_garner=True,
+    )
+    assert info.tiles == 4 and info.peak_bytes == budget
+    plan = plan_workspace(65, 35, 7, info.prefixes, _HOST, budget)
+    assert info.copy_bytes == plan.usage.copy_bytes + (a.nbytes if complex_data else 0)
+    _assert_samples(a, b, out)
+    assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
+
+
+def _cancellation_cases():
+    delta = 2.0**-52
+    yield np.array([[complex(1 + delta, 1)]]), np.array([[complex(1 - delta, 1)]])
+    # A product too small for binary64 decides which way a halfway result rounds.
+    tiny = 2.0**-700
+    for sign in (-1, 1):
+        yield np.array([[complex(1 + delta, tiny)]]), np.array([[complex(1.5, sign * tiny)]])
+    for d in (21, 30, 45):
+        t = math.ldexp(float.fromhex("0x1.5555555555555p+0"), -d)
+        u = t if d == 21 else float.fromhex("0x1.aaaaaaaaaaaabp+0")
+        a = np.zeros((1, 256), dtype=np.complex128)
+        b = np.zeros((256, 1), dtype=np.complex128)
+        anchor = complex(1, 2**-30)
+        a[0, :3] = (anchor, complex(t, -t * 2**-30), -anchor)
+        b[:3, 0] = (anchor.conjugate(), complex(u, u * 2**-30), anchor.conjugate())
+        yield a, b
+
+
+def _over_capacity():
+    # The imaginary anchors stay at unit scale while the middle terms drop by 51 bits.
+    t = math.ldexp(float.fromhex("0x1.5555555555555p+0"), -21)
+    a, b = np.zeros((2, 256), dtype=np.complex128)
+    a[:3] = (1 + 1j, complex(t, -t * 2**-30), -1 - 1j)
+    b[:3] = (1 - 1j, complex(t, t * 2**-30), 1 - 1j)
+    return a[None], b[:, None]
+
+
+def test_over_capacity_never_starts_a_partial_product(monkeypatch):
+    monkeypatch.setattr(metal, "hardware", lambda: _HOST)
+    monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected kernel"))
+    a, b = _over_capacity()
+    with pytest.raises(OverflowError, match="capacity"):
+        gemm(a, b, backend="gpu")
+    result, info = gemm(a, b, precision="certified", return_info=True)
+    assert info.route == "exact"
+    _assert_samples(a, b, result)
+
+
+def test_complex_cancellation_with_host_stand_ins(cpu_buffers):
+    for a, b in _cancellation_cases():
+        result = gemm(a, b, backend="gpu", check_garner=True)
+        _assert_samples(a, b, result)
+
+
+def _cli(*args):
+    return subprocess.run(
+        [sys.executable, "scripts/benchmark_ozaki.py", *args],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def test_g10_cli_dry_run_cpu_and_invalid_requests():
+    dry = _cli("--backend", "gpu", "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    plan = json.loads(dry.stdout)
+    assert plan["dry_run"] and plan["measurements"] == []
+    assert plan["timeout_s_per_shape"] == 240 and plan["timed_calls"] == 5
+    assert {c["family"] for c in plan["cases"]} == {"square", "gram", "posthf", "reuse"}
+    cpu = _cli("--case", "square-512", "--case", "gram")
+    assert cpu.returncode == 0, cpu.stderr
+    data = json.loads(cpu.stdout)
+    assert not data["auto_enabled"] and not data["adjacent_qualifiers"]
+    for measured in data["measurements"]:
+        record = measured["cpu"]
+        assert measured["status"] == "ok" and "gpu" not in measured
+        assert len(record["samples_s"]) == 5 and record["cold_s"] > 0
+        assert record["range_s"][0] <= record["median_s"] <= record["range_s"][1]
+        assert record["peak_bytes"] == record["copy_bytes"] == 0
+        assert record["process_peak_rss_bytes"] > 0
+    assert _cli("--case", "made-up").returncode == 2
+    assert _cli("--workspace", "0").returncode == 2
+
+
+def test_g10_timeout_and_adjacent_admission(monkeypatch):
+    def expire(*args, **kwargs):
+        assert kwargs["timeout"] == 240
+        raise subprocess.TimeoutExpired("worker", 240)
+
+    monkeypatch.setattr(subprocess, "run", expire)
+    timeout = bench.run_case(bench.CASES[0], "cpu", MAX_WORKSPACE)
+    assert timeout["status"] == "timeout" and timeout["qualifies"] is False
+    a, b, c = [
+        dict(case=case.name, status="ok", speedup=1.20, accurate=True) for case in bench.CASES[:3]
+    ]
+    assert bench.admission([a, c]) == []
+    assert bench.admission([a, b]) == [["square-512", "square-1024"]]
+    assert bench.admission([a, dict(b, speedup=1.199)]) == []
+    assert bench.admission([a, b, dict(c, accurate=False)]) == []
+    assert bench.admission([a, b, timeout]) == []
+
+
+@pytest.fixture
+def gpu():
+    import mlx.core as mx
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal unavailable")
+    with mx.stream(mx.gpu):
+        yield
+
+
+def _g4_complex_cases():
+    rng = np.random.default_rng(771)
+    for m, k, n, op_a, op_b in [
+        (32, 32, 32, "N", "H"),
+        (128, 128, 128, "T", "N"),
+        (65, 257, 33, "H", "T"),
+    ]:
+        a = np.linalg.qr(rng.normal(size=(k, m)))[0].T
+        b = np.linalg.qr(rng.normal(size=(k, n)))[0]
+        a = a + 1j * rng.normal(size=a.shape) * 2**-30
+        b = b + 1j * rng.normal(size=b.shape) * 2**-30
+        left = {"N": a, "T": a.T, "H": a.conj().T}[op_a]
+        right = {"N": b, "T": b.T, "H": b.conj().T}[op_b]
+        yield a, b, left, right, op_a, op_b
+
+
+def test_g4_inputs_and_operators_on_cpu(cpu_buffers):
+    for a, b, left, right, op_a, op_b in _g4_complex_cases():
+        result = gemm(left, right, backend="gpu", op_a=op_a, op_b=op_b)
+        _assert_samples(a, b, result)
+
+
+@pytest.mark.gpu
+def test_g4_complex_zgemm_components(gpu):
+    start = monotonic()
+    for a, b, left, right, op_a, op_b in _g4_complex_cases():
+        result, info = gemm(
+            left, right, backend="gpu", op_a=op_a, op_b=op_b, check_garner=True, return_info=True
+        )
+        assert info.route == "gpu" and len(info.prefixes) == 4
+        expected = a @ b
+        for part in ("real", "imag"):
+            actual, target = getattr(result, part), getattr(expected, part)
+            assert np.linalg.norm(actual - target) <= 5e-15 * np.linalg.norm(target)
+        _assert_samples(a, b, result)
+    assert monotonic() - start < 180
+
+
+@pytest.mark.gpu
+def test_g5_complex_cancellation(gpu):
+    start = monotonic()
+    for a, b in _cancellation_cases():
+        result, info = gemm(a, b, backend="gpu", check_garner=True, return_info=True)
+        assert info.route == "gpu" and None not in info.prefixes
+        _assert_samples(a, b, result)
+    with pytest.raises(OverflowError, match="capacity"):
+        gemm(*_over_capacity(), backend="gpu")
+    assert monotonic() - start < 180
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("complex_data", [False, True])
+def test_outer_tiled_gpu_product(gpu, complex_data):
+    start = monotonic()
+    rng = np.random.default_rng(771)
+    a = rng.integers(-100, 100, (129, 67)).astype(float)
+    b = rng.integers(-100, 100, (67, 71)).astype(float)
+    if complex_data:
+        a = a + 1j * a[::-1] * 2**-30
+        b = b + 1j * b[:, ::-1]
+    budget = tile_usage(1, 1, 67, (16,) * (4 if complex_data else 1)).peak_bytes
+    out, info = gemm(a, b, workspace=budget, backend="gpu", check_garner=True, return_info=True)
+    assert info.tiles == 9 and info.peak_bytes <= budget
+    assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
+    assert monotonic() - start < 180

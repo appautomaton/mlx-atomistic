@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .policy import HEADROOM, MODULI, SLAB_K
+
 
 def validate_layout(a: np.ndarray) -> None:
     """Check alignment and the full reachable byte interval, including reversed views."""
@@ -99,3 +101,71 @@ def centered_residues(integers: np.ndarray, modulus: int) -> np.ndarray:
     half = modulus // 2
     wide = np.asarray(integers, dtype=object)
     return np.asarray((wide + half) % modulus - half, dtype=np.int8)
+
+
+def _parts(row: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Decode a bounded vector without scaling any floating-point value."""
+    bits = row.view(np.uint64)
+    field = ((bits >> 52) & 2047).astype(np.int32)
+    if np.any(field == 2047):
+        raise ValueError("Cannot encode NaN or infinity as an integer")
+    mantissa = (bits & ((1 << 52) - 1)) | ((field != 0).astype(np.uint64) << 52)
+    # The low set bit is a power of two and converts to binary64 exactly.
+    trailing = np.frexp((mantissa & -mantissa).astype(np.float64))[1] - 1
+    trailing = np.maximum(trailing, 0)
+    return (
+        mantissa >> trailing.astype(np.uint64),
+        np.maximum(field, 1) - 1075 + trailing,
+        bits >> 63,
+    )
+
+
+@dataclass(frozen=True)
+class Panel:
+    """A view of full-K rows with small per-row metadata for streaming residue packing."""
+
+    values: np.ndarray
+    exponents: tuple[int, ...]
+    width: int
+
+    @classmethod
+    def inspect(cls, values: np.ndarray) -> "Panel":
+        """Find full-dot scaling before any outer tile or K slab is submitted."""
+        if values.ndim != 2 or values.dtype != np.float64:
+            raise TypeError("Expected a binary64 matrix")
+        units = []
+        width = 0
+        for row in values:
+            low, high = 1024, -1075
+            for start in range(0, row.size, SLAB_K):
+                odd, exponent, _ = _parts(row[start : start + SLAB_K])
+                lengths = np.frexp(odd.astype(np.float64))[1]
+                low = min(low, int(exponent.min(where=odd != 0, initial=1024)))
+                high = max(high, int((exponent + lengths).max(where=odd != 0, initial=-1075)))
+            units.append(0 if low == 1024 else low)
+            width = max(width, high - low)
+        return cls(values, tuple(units), width)
+
+    def encode(self, outer: slice, block: slice, target: np.ndarray) -> None:
+        """Write centered residues into pre-zeroed padded planes, one row at a time."""
+        moduli = _MODULUS_COLUMN[: len(target)]
+        powers = _POWERS[: len(target)]
+        signed_moduli = moduli.astype(np.int32)
+        half = signed_moduli // 2
+        for i, (row, unit) in enumerate(
+            zip(self.values[outer, block], self.exponents[outer], strict=True)
+        ):
+            for start in range(0, row.size, 4096):
+                odd, exponent, sign = _parts(row[start : start + 4096])
+                shift = np.where(odd != 0, exponent - unit, 0)
+                residue = (odd % moduli * powers[:, shift]).astype(np.int32)
+                residue *= 1 - 2 * sign.astype(np.int32)
+                centered = (residue + half) % signed_moduli - half
+                target[:, i, start : start + odd.size] = centered
+
+
+# A certified input's bit span cannot exceed the largest product budget.
+_MODULUS_COLUMN = np.array(MODULI, dtype=np.uint64)[:, None]
+_POWERS = np.array(
+    [[pow(2, shift, m) for shift in range(HEADROOM[22])] for m in MODULI], dtype=np.uint64
+)

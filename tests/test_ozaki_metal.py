@@ -111,8 +111,6 @@ def test_auto_never_enters_metal(monkeypatch):
 def test_gpu_rejects_unrepresentable_inputs_before_launch(monkeypatch):
     monkeypatch.setattr(metal, "hardware", lambda: _HOST)
     monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected GPU factory"))
-    with pytest.raises(TypeError, match="real"):
-        gemm(np.eye(1, dtype=complex), np.eye(1), backend="gpu")
     with pytest.raises(ValueError, match="infinity"):
         gemm(np.array([[math.inf]]), np.eye(1), backend="gpu")
     with pytest.raises(OverflowError, match="capacity"):
@@ -133,16 +131,22 @@ def test_cached_kernel_sources_without_metal(monkeypatch):
     monkeypatch.setattr(mx.fast, "metal_kernel", factory, raising=False)
     metal.kernel.cache_clear()
     try:
-        for spec in (metal.TILE, metal.REDUCE, metal.GARNER):
+        for spec in (metal.TILE, metal.REDUCE, metal.GARNER, metal.PAIR):
             assert metal.kernel(spec) is metal.kernel(spec)
-        assert len(seen) == 3
-        assert [entry["output_names"] for entry in seen] == [["raw"], ["merged"], ["words"]]
-        tile, reduce, garner = (entry["source"] for entry in seen)
+        assert len(seen) == 4
+        assert [entry["output_names"] for entry in seen] == [
+            ["raw"],
+            ["merged"],
+            ["words"],
+            ["words"],
+        ]
+        tile, reduce, garner, pair = (entry["source"] for entry in seen)
         assert "threadgroup_position_in_grid" in tile and "return" not in tile
         assert "execution_simdgroups<4>" in tile and "mode::multiply" in tile
         assert "64, 32, 64" in tile and "k += 64" in tile
         assert "raw[i] % m" in reduce and "previous[i]" in reduce
-        assert "oz_round" in garner and "oz_add_product" in garner
+        assert "oz_round" in garner and "oz_add_product" in seen[2]["header"]
+        assert "oz_combine" in pair and "oz_align" in seen[3]["header"]
         assert "uint w[6]" in seen[2]["header"]
         assert "double" not in seen[2]["header"]
         for i, inverse in enumerate(metal._INVERSES):

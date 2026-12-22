@@ -1,4 +1,4 @@
-"""Explicit Metal 4 real products. Importing this module never creates a GPU stream."""
+"""Explicit real and complex Metal 4 products. Importing this module never creates a GPU stream."""
 
 import os
 import platform
@@ -9,9 +9,11 @@ from math import prod
 
 import numpy as np
 
-from .packing import scale_rows, unpack_words
-from .policy import MODULI, Hardware, choose_prefix
+from .complex import Product, combine, contractions
+from .packing import Panel
+from .policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware, choose_prefix
 from .tiles import GROUP, Geometry
+from .workspace import plan_workspace
 
 _TILE_HEADER = """
 #include <metal_tensor>
@@ -150,25 +152,82 @@ inline uint2 oz_round(thread const OzWide& x, int exponent, bool negative) {
 }
 """
 
-_GARNER = """
-    const uint2 pos = thread_position_in_grid.xy;
-    const uint area = uint(dims[0] * dims[1]);
-    const uint index = pos.y * dims[1] + pos.x;
+_DECODE = """
+struct OzSigned {
+    OzWide mag;
+    int sign;
+};
+
+inline OzSigned oz_decode(const device uchar* planes, uint index, uint area, int count) {
     OzWide x = {}, q = {}, zero = {};
     q.w[0] = 1;
-    for (int i = 0; i < dims[3]; ++i) {
+    for (int i = 0; i < count; ++i) {
         const uint m = oz_mod[i];
-        const uint r = uint(residues[i * area + index]);
+        const uint r = uint(planes[i * area + index]);
         const uint d = ((r + m - oz_modulo(x, m)) * oz_inv[i]) % m;
         x = oz_add_product(x, q, d);
         q = oz_add_product(zero, q, m);
     }
     const OzWide other = oz_complement(q, x);
     const int cmp = oz_compare(x, other);
+    // A zero sign signals the excluded midpoint. Exact zero has positive sign.
+    return OzSigned{cmp > 0 ? other : x, -cmp};
+}
+"""
+
+_GARNER = """
+    const uint2 pos = thread_position_in_grid.xy;
+    const uint area = uint(dims[0] * dims[1]);
+    const uint index = pos.y * dims[1] + pos.x;
+    const OzSigned value = oz_decode(residues, index, area, dims[3]);
     const int power = row_exp[pos.y] + col_exp[pos.x];
-    // A midpoint violates the host range proof. Signal it with a quiet NaN.
-    const uint2 result = cmp == 0 ? uint2(0, 0x7ff80000u)
-        : oz_round(cmp > 0 ? other : x, power, cmp > 0);
+    const uint2 result = value.sign == 0 ? uint2(0, 0x7ff80000u)
+        : oz_round(value.mag, power, value.sign < 0);
+    words[2 * index] = result.x;
+    words[2 * index + 1] = result.y;
+"""
+
+_ALIGN = """
+inline int oz_top(thread const OzWide& x) {
+    for (int i = 5; i >= 0; --i) {
+        if (x.w[i]) return 32 * i + 31 - int(clz(x.w[i]));
+    }
+    return -1;
+}
+
+inline OzWide oz_align(thread const OzWide& x, int shift) {
+    OzWide out;
+    for (int i = 0; i < 6; ++i) out.w[i] = oz_window(x, 32 * i + shift);
+    if (shift > 0 && oz_sticky(x, shift)) out.w[0] |= 1u;
+    return out;
+}
+
+inline uint2 oz_combine(OzSigned a, int ea, OzSigned b, int eb) {
+    if (a.sign == 0 || b.sign == 0) return uint2(0, 0x7ff80000u);
+    const int ta = oz_top(a.mag), tb = oz_top(b.mag);
+    if (ta < 0) return oz_round(b.mag, eb, b.sign < 0);
+    if (tb < 0) return oz_round(a.mag, ea, a.sign < 0);
+    // Place the leading bit at 190, leaving a carry bit at 191.
+    // Each magnitude has at most 169 bits. Only a much smaller operand
+    // can lose low bits, so cancellation cannot expose its sticky bit.
+    const int unit = max(ea + ta, eb + tb) - 190;
+    const OzWide x = oz_align(a.mag, unit - ea);
+    const OzWide y = oz_align(b.mag, unit - eb);
+    if (a.sign == b.sign) return oz_round(oz_add_product(x, y, 1), unit, a.sign < 0);
+    if (oz_compare(x, y) >= 0) return oz_round(oz_complement(x, y), unit, a.sign < 0);
+    return oz_round(oz_complement(y, x), unit, b.sign < 0);
+}
+"""
+
+_PAIR = """
+    const uint2 pos = thread_position_in_grid.xy;
+    const uint area = uint(dims[0] * dims[1]);
+    const uint index = pos.y * dims[1] + pos.x;
+    const OzSigned a = oz_decode(first, index, area, dims[2]);
+    OzSigned b = oz_decode(second, index, area, dims[3]);
+    b.sign *= dims[4];
+    const uint2 result = oz_combine(a, rows_a[pos.y] + cols_a[pos.x],
+                                    b, rows_b[pos.y] + cols_b[pos.x]);
     words[2 * index] = result.x;
     words[2 * index + 1] = result.y;
 """
@@ -191,8 +250,15 @@ GARNER = Kernel(
     "ozaki_garner",
     ("residues", "row_exp", "col_exp", "dims"),
     "words",
-    _MODULI + _INVERSE_TABLE + _WIDE,
+    _MODULI + _INVERSE_TABLE + _WIDE + _DECODE,
     _GARNER,
+)
+PAIR = Kernel(
+    "ozaki_pair",
+    ("first", "second", "rows_a", "cols_a", "rows_b", "cols_b", "dims"),
+    "words",
+    GARNER.header + _ALIGN,
+    _PAIR,
 )
 
 
@@ -307,41 +373,118 @@ def _check_words(result: np.ndarray, planes: np.ndarray, rows: tuple, cols: tupl
             raise ArithmeticError(f"Metal Garner disagrees with CPU at ({i}, {j})")
 
 
-def real_product(
+def _pair_words(g: Geometry, planes: list, units: list, sign: int):
+    """Decode both signed products, align, combine and round one component."""
+    import mlx.core as mx
+
+    height, width = g.padded
+    shifts = []
+    for rows, cols in units:
+        for length, values in ((height, rows), (width, cols)):
+            padded = np.zeros(length, dtype=np.int32)
+            padded[: len(values)] = values
+            shifts.append(mx.array(padded))
+    dims = mx.array([height, width, *(p.shape[0] for p in planes), sign], dtype=mx.int32)
+    (words,) = kernel(PAIR)(
+        inputs=[*planes, *shifts, dims],
+        output_shapes=[(height, width, 2)],
+        output_dtypes=[mx.uint32],
+        grid=(width, height, 1),
+        threadgroup=(32, 4, 1),
+        stream=mx.gpu,
+    )
+    return words
+
+
+def _planes(g: Geometry, a: Panel, b: Panel, rows: slice, cols: slice):
+    """Keep at most one input slab and the two merge buffers live."""
+    import mlx.core as mx
+
+    height, width = g.padded
+    merged = mx.array(np.zeros((g.planes, height, width), dtype=np.uint8))
+    for block, depth in g.slabs():
+        lhs = np.zeros((g.planes, height, depth), dtype=np.int8)
+        rhs = np.zeros((g.planes, depth, width), dtype=np.int8)
+        a.encode(rows, block, lhs)
+        b.encode(cols, block, rhs.transpose(0, 2, 1))
+        raw, merged = _multiply_slab(g, mx.array(lhs), mx.array(rhs), merged)
+        del raw, lhs, rhs
+        mx.eval(merged)
+    return merged
+
+
+def _component(
+    out: np.ndarray,
+    rows: slice,
+    cols: slice,
+    pairs: tuple,
+    prefixes: tuple[int, ...],
+    sign: int,
+    check_garner: bool,
+) -> None:
+    """Complete one independent real component before reusing the workspace."""
+    import mlx.core as mx
+
+    from .reference import garner
+
+    m, n = out.shape
+    planes, units = [], []
+    for (a, b), prefix in zip(pairs, prefixes, strict=True):
+        g = Geometry(m, n, a.values.shape[1], prefix)
+        planes.append(_planes(g, a, b, rows, cols))
+        units.append((a.exponents[rows], b.exponents[cols]))
+    if len(pairs) == 1:
+        words = _reconstruct(g, planes[0], *units[0])
+    else:
+        words = _pair_words(g, planes, units, sign)
+    mx.eval(words)
+    # View the padded words directly. Only the cropped destination is copied.
+    out[:] = np.asarray(words).view("<f8")[:m, :n, 0]
+    if np.isnan(out).any():
+        raise ArithmeticError("Ambiguous GPU CRT midpoint")
+    if check_garner:
+        if len(pairs) == 1:
+            _check_words(out, np.asarray(planes[0])[:, :m, :n], *units[0])
+        else:
+            products = [
+                Product(garner(np.asarray(p)[:, :m, :n]), *u)
+                for p, u in zip(planes, units, strict=True)
+            ]
+            if combine(*products, sign=sign).tobytes() != out.tobytes():
+                raise ArithmeticError("Complex Metal Garner disagrees with CPU")
+
+
+def metal_product(
     a: np.ndarray, b: np.ndarray, *, allow_14: bool, workspace: int, check_garner: bool
 ):
-    """Run an explicitly requested, range-certified real product on the active GPU."""
+    """Stream DGEMM or four real contractions for ZGEMM on an explicit GPU stream."""
     from .reference import GemmInfo
 
     host = hardware()
     m, k = a.shape
     n = b.shape[1]
-    # Reject unsupported devices and impossible layouts before allocating packed operands.
-    Geometry(m, n, k, 14 if allow_14 else 16).admit(host, workspace)
-    if a.dtype != np.float64 or b.dtype != np.float64:
-        raise TypeError("Metal Ozaki currently supports real binary64 products only")
-    left, right = scale_rows(a), scale_rows(b.T)
-    prefix = choose_prefix(left.width, right.width, k, allow_14=allow_14)
-    if prefix is None:
+    Geometry(1, 1, k, 14 if allow_14 else 16).admit(host, MAX_WORKSPACE)
+    ar, br = Panel.inspect(a.real), Panel.inspect(b.real.T)
+    pairs = ((ar, br),)
+    if a.dtype.kind == "c":
+        pairs = contractions(ar, br, Panel.inspect(a.imag), Panel.inspect(b.imag.T))
+    prefixes = tuple(choose_prefix(x.width, y.width, k, allow_14=allow_14) for x, y in pairs)
+    if None in prefixes:
         raise OverflowError("GPU CRT capacity exceeded. Use the certified CPU path")
-    geometry = Geometry(m, n, k, prefix)
-    geometry.admit(host, workspace)
-
-    import mlx.core as mx
-
-    merged = mx.array(np.zeros((prefix, *geometry.padded), dtype=np.uint8))
-    for block, _ in geometry.slabs():
-        lhs, rhs = geometry.pack_slab(left.integers, right.integers, block)
-        raw, merged = _multiply_slab(geometry, mx.array(lhs), mx.array(rhs), merged)
-        del raw, lhs, rhs
-        # Materialize before packing the next slab so lazy inputs cannot accumulate.
-        if block.stop < k:
-            mx.eval(merged)
-    words = _reconstruct(geometry, merged, left.exponents, right.exponents)
-    mx.eval(words)
-    result = unpack_words(np.asarray(words)[:m, :n])
-    if np.isnan(result).any():
-        raise ArithmeticError("Ambiguous GPU CRT midpoint")
-    if check_garner:
-        _check_words(result, np.asarray(merged)[:, :m, :n], left.exponents, right.exponents)
-    return result, GemmInfo("gpu", "explicit Metal 4", (prefix,), geometry.slab_count)
+    plan = plan_workspace(m, n, k, prefixes, host, workspace)
+    result = np.empty((m, n), dtype=a.dtype)
+    for rows, cols in plan.tiles():
+        out = result[rows, cols]
+        _component(out.real, rows, cols, pairs[:2], prefixes[:2], -1, check_garner)
+        if len(pairs) == 4:
+            _component(out.imag, rows, cols, pairs[2:], prefixes[2:], 1, check_garner)
+    usage = plan.usage
+    return result, GemmInfo(
+        "gpu",
+        "explicit Metal 4",
+        prefixes,
+        (k + SLAB_K - 1) // SLAB_K,
+        tiles=plan.tile_count,
+        peak_bytes=usage.peak_bytes,
+        copy_bytes=usage.copy_bytes,
+    )

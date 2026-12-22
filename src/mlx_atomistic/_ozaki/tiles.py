@@ -70,9 +70,10 @@ class Geometry:
         rows, cols = self.padded
         depth = _padded(min(self.k, SLAB_K), TILE_K)
         inputs = self.planes * depth * (rows + cols)
-        # Raw INT32, prior and next byte planes, binary64 words and two shift vectors.
-        outputs = (6 * self.planes + 8) * rows * cols
-        return inputs + outputs + 4 * (rows + cols + 4)
+        # Slab evaluation completes before exponent vectors and output words are allocated.
+        slab = inputs + 6 * self.planes * rows * cols + 16
+        reconstruction = (self.planes + 8) * rows * cols + 4 * (rows + cols + 4)
+        return max(slab, reconstruction)
 
     def admit(self, host: Hardware, workspace: int) -> None:
         """Enforce the explicit GPU contract even for small correctness fixtures."""

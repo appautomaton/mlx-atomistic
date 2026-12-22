@@ -1,0 +1,128 @@
+"""Bounded outer tiles and logical payload accounting for serial Metal products."""
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+from .policy import MAX_WORKSPACE, PREFIXES, SLAB_K, Hardware, validate_shape
+from .tiles import TILE_K, TILE_M, TILE_N, Geometry, _padded
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Peak live Metal payload and cumulative host copy bytes for one output tile."""
+
+    peak_bytes: int
+    copy_bytes: int
+
+
+def tile_usage(m: int, n: int, k: int, prefixes: tuple[int, ...]) -> Usage:
+    """Count padded device buffers and explicit uploads and result writes.
+
+    One slab completes before the next one is packed. A complex component
+    retains its first set of reduced bytes during the second contraction.
+    Host input views, the caller's output, allocator caches and optional
+    parity checks are outside the Metal scratch budget.
+    """
+    if len(prefixes) not in (1, 4) or any(s not in PREFIXES for s in prefixes):
+        raise ValueError("Expected one or four binary64 prefixes")
+    if min(m, n, k) <= 0:
+        raise ValueError("Expected positive tile dimensions")
+    rows, cols = _padded(m, TILE_M), _padded(n, TILE_N)
+    area, span = rows * cols, rows + cols
+    depth = _padded(min(k, SLAB_K), TILE_K)
+    slabs = (k + SLAB_K - 1) // SLAB_K
+    peak = copies = 0
+    for start in range(0, len(prefixes), 2):
+        pair = prefixes[start : start + 2]
+        held = 0
+        for s in pair:
+            # Packed operands, raw INT32, prior and next UINT8 planes and four dimensions.
+            peak = max(peak, held + s * (span * depth + 6 * area) + 16)
+            copies += s * (span * _padded(k, TILE_K) + area) + 16 * slabs
+            held += s * area
+        # One exponent pair per contraction and four or five int32 parameters.
+        metadata = 4 * (len(pair) * span + (4 if len(pair) == 1 else 5))
+        peak = max(peak, held + 8 * area + metadata)
+        copies += metadata + 8 * m * n
+    return Usage(peak, copies)
+
+
+@dataclass(frozen=True)
+class WorkspacePlan:
+    """A row-major stream of disjoint output rectangles for one GEMM."""
+
+    m: int
+    n: int
+    k: int
+    prefixes: tuple[int, ...]
+    m_tile: int
+    n_tile: int
+    budget: int
+
+    def tiles(self) -> Iterator[tuple[slice, slice]]:
+        """Yield cropped outer slices without allocating a tile list."""
+        for i in range(0, self.m, self.m_tile):
+            for j in range(0, self.n, self.n_tile):
+                yield slice(i, min(self.m, i + self.m_tile)), slice(j, min(self.n, j + self.n_tile))
+
+    @property
+    def tile_count(self) -> int:
+        """Return the number of independently completed rectangles."""
+        return ((self.m - 1) // self.m_tile + 1) * ((self.n - 1) // self.n_tile + 1)
+
+    @property
+    def usage(self) -> Usage:
+        """Include repeated packing and the smaller payloads of boundary tiles."""
+        peak = copies = 0
+        full_m, rem_m = divmod(self.m, self.m_tile)
+        full_n, rem_n = divmod(self.n, self.n_tile)
+        for m, nr in ((self.m_tile, full_m), (rem_m, int(bool(rem_m)))):
+            for n, nc in ((self.n_tile, full_n), (rem_n, int(bool(rem_n)))):
+                if nr and nc:
+                    usage = tile_usage(m, n, self.k, self.prefixes)
+                    peak = max(peak, usage.peak_bytes)
+                    copies += nr * nc * usage.copy_bytes
+        return Usage(peak, copies)
+
+
+def plan_workspace(
+    m: int, n: int, k: int, prefixes: tuple[int, ...], host: Hardware, workspace: int
+) -> WorkspacePlan:
+    """Choose aligned output tiles without ever constructing the full padded problem."""
+    validate_shape(m, n, k, 16 if len(prefixes) == 4 else 8)
+    if isinstance(workspace, bool) or not isinstance(workspace, int) or workspace < 0:
+        raise ValueError("Workspace budget must be a nonnegative integer")
+    if min(m, n, k) < 1:
+        raise ValueError("Empty products must be handled before tiling")
+    minimum = tile_usage(1, 1, k, prefixes)
+    # Check the same hardware and index limits as a single classical tile.
+    Geometry(1, 1, k, max(prefixes)).admit(host, MAX_WORKSPACE)
+    budget = min(MAX_WORKSPACE, workspace, host.recommended_bytes // 10)
+    if minimum.peak_bytes > budget:
+        raise MemoryError("Workspace cannot fit one padded output tile")
+    rows, cols = _padded(m, TILE_M), _padded(n, TILE_N)
+
+    def fits(r: int, c: int) -> bool:
+        return tile_usage(r, c, k, prefixes).peak_bytes <= budget
+
+    # Halve the longer axis, then reclaim remaining space along each axis.
+    while not fits(rows, cols):
+        if rows >= cols and rows > TILE_M:
+            rows = _padded(rows // 2, TILE_M)
+        else:
+            cols = _padded(cols // 2, TILE_N)
+    for axis, limit, step in ((0, m, TILE_M), (1, n, TILE_N)):
+        lo = (rows if axis == 0 else cols) // step
+        hi = _padded(limit, step) // step
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = (mid * step, cols) if axis == 0 else (rows, mid * step)
+            if fits(*candidate):
+                lo = mid
+            else:
+                hi = mid - 1
+        if axis == 0:
+            rows = lo * step
+        else:
+            cols = lo * step
+    return WorkspacePlan(m, n, k, prefixes, min(rows, m), min(cols, n), budget)

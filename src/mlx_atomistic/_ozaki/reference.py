@@ -1,11 +1,12 @@
 """CPU reference for exact dyadic dots and once-rounded DGEMM and ZGEMM."""
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 
 import numpy as np
 
+from .complex import Product, combine, contractions
 from .packing import ScaledRows, centered_residues, scale_rows, validate_layout
 from .policy import (
     MAX_WORKSPACE,
@@ -27,6 +28,9 @@ class GemmInfo:
     prefixes: tuple[int | None, ...] = ()
     slabs: int = 0
     blas: str | None = None
+    tiles: int = 0
+    peak_bytes: int = 0
+    copy_bytes: int = 0
 
 
 @cache
@@ -100,35 +104,12 @@ def _modular_dot(left: np.ndarray, right: np.ndarray, prefix: int) -> np.ndarray
     return garner(planes)
 
 
-@dataclass(frozen=True)
-class _Product:
-    values: np.ndarray
-    rows: tuple[int, ...]
-    columns: tuple[int, ...]
-
-    def entry(self, i: int, j: int) -> tuple[int, int]:
-        return int(self.values[i, j]), self.rows[i] + self.columns[j]
-
-
-def _combine(first: _Product, second: _Product | None = None, sign: int = 1) -> np.ndarray:
-    result = np.empty(first.values.shape, dtype=np.float64)
-    for i, j in np.ndindex(result.shape):
-        x, power = first.entry(i, j)
-        if second is not None:
-            y, other = second.entry(i, j)
-            common = min(power, other)
-            x = (x << (power - common)) + sign * (y << (other - common))
-            power = common
-        result[i, j] = round_binary64(x, power)
-    return result
-
-
 def _products(a: np.ndarray, b: np.ndarray) -> list[tuple[ScaledRows, ScaledRows]]:
     ar, br = scale_rows(a.real), scale_rows(b.real.T)
     if a.dtype.kind != "c":
         return [(ar, br)]
     ai, bi = scale_rows(a.imag), scale_rows(b.imag.T)
-    return [(ar, br), (ai, bi), (ar, bi), (ai, br)]
+    return list(contractions(ar, br, ai, bi))
 
 
 def _reference(
@@ -147,13 +128,13 @@ def _reference(
             values = x.integers @ y.integers.T
         else:
             values = _modular_dot(x.integers, y.integers, prefix)
-        terms.append(_Product(values, x.exponents, y.exponents))
+        terms.append(Product(values, x.exponents, y.exponents))
     if len(terms) == 1:
-        result = _combine(terms[0])
+        result = combine(terms[0])
     else:
         result = np.empty(terms[0].values.shape, dtype=np.complex128)
-        result.real = _combine(terms[0], terms[1], -1)
-        result.imag = _combine(terms[2], terms[3])
+        result.real = combine(terms[0], terms[1], -1)
+        result.imag = combine(terms[2], terms[3])
     slabs = (k + SLAB_K - 1) // SLAB_K if any(prefixes) else 0
     if None in prefixes:
         return result, GemmInfo("exact", "CRT capacity exceeded", prefixes, slabs)
@@ -195,7 +176,7 @@ def gemm(
     exercises modular arithmetic. Certified finite dots use exact integers
     even beyond CRT capacity. Nonfinite inputs follow NumPy semantics.
     Explicit GPU requests require an active supported GPU stream. They reject
-    complex, nonfinite and over-capacity inputs. Set check_garner to compare
+    nonfinite and over-capacity inputs. Set check_garner to compare
     the GPU reconstruction with CPU arithmetic on the same residue planes.
     The workspace limit applies to Metal scratch only.
     """
@@ -208,6 +189,9 @@ def gemm(
     if check_garner and backend != "gpu":
         raise ValueError("Garner parity checks require the GPU backend")
     left, right = _operand(a, op_a), _operand(b, op_b)
+    copies = sum(
+        x.nbytes for x, op in ((left, op_a), (right, op_b)) if op == "H" and x.dtype.kind == "c"
+    )
     m, k = left.shape
     if right.shape[0] != k:
         raise ValueError("Incompatible matrix dimensions")
@@ -217,13 +201,14 @@ def gemm(
     if not min(m, n, k):
         result, info = np.zeros((m, n), dtype=dtype), GemmInfo("empty", "zero dimension")
     else:
+        copies += sum(x.size * dtype.itemsize for x in (left, right) if x.dtype != dtype)
         left = left.astype(dtype, copy=False)
         right = right.astype(dtype, copy=False)
         certified = precision == "certified"
         if backend == "gpu":
-            from .metal import real_product
+            from .metal import metal_product
 
-            result, info = real_product(
+            result, info = metal_product(
                 left, right, allow_14=allow_14, workspace=workspace, check_garner=check_garner
             )
         elif not (np.isfinite(left).all() and np.isfinite(right).all()):
@@ -234,4 +219,6 @@ def gemm(
         else:
             reason = "explicit CPU" if backend == "cpu" else "Metal execution not validated"
             result, info = left @ right, GemmInfo("blas", reason, blas=blas_provider())
+    if return_info and copies:
+        info = replace(info, copy_bytes=info.copy_bytes + copies)
     return (result, info) if return_info else result
