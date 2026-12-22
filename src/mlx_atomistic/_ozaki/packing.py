@@ -105,7 +105,7 @@ def centered_residues(integers: np.ndarray, modulus: int) -> np.ndarray:
 
 def _parts(row: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Decode a bounded vector without scaling any floating-point value."""
-    bits = row.view(np.uint64)
+    bits = row.view(np.dtype("u8").newbyteorder(row.dtype.byteorder))
     field = ((bits >> 52) & 2047).astype(np.int32)
     if np.any(field == 2047):
         raise ValueError("Cannot encode NaN or infinity as an integer")
@@ -131,8 +131,9 @@ class Panel:
     @classmethod
     def inspect(cls, values: np.ndarray) -> "Panel":
         """Find full-dot scaling before any outer tile or K slab is submitted."""
-        if values.ndim != 2 or values.dtype != np.float64:
+        if values.ndim != 2 or values.dtype.type is not np.float64:
             raise TypeError("Expected a binary64 matrix")
+        validate_layout(values)
         units = []
         width = 0
         for row in values:

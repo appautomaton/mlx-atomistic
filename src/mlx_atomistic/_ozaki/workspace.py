@@ -20,7 +20,9 @@ def input_usage(m: int, n: int, k: int, is_complex: bool) -> Usage:
     parts = 2 if is_complex else 1
     words = sum(max(32, 8 * parts * length * k) for length in (m, n))
     metadata = sum(4 * max(8, 3 * parts * length) for length in (m, n))
-    return Usage(words + metadata + 32, words + 32)
+    # Count only the three fields read for each row or column, excluding padding.
+    readback = 12 * parts * (m + n)
+    return Usage(words + metadata + 32, words + 32 + readback)
 
 
 def tile_usage(m: int, n: int, k: int, prefixes: tuple[int, ...]) -> Usage:
@@ -101,7 +103,7 @@ class WorkspacePlan:
 def plan_workspace(
     m: int, n: int, k: int, prefixes: tuple[int, ...], host: Hardware, workspace: int
 ) -> WorkspacePlan:
-    """Choose aligned output tiles without ever constructing the full padded problem."""
+    """Choose output tiles from the budget left after reserving both input buffers."""
     validate_shape(m, n, k, 16 if len(prefixes) == 4 else 8)
     if isinstance(workspace, bool) or not isinstance(workspace, int) or workspace < 0:
         raise ValueError("Workspace budget must be a nonnegative integer")
@@ -138,4 +140,13 @@ def plan_workspace(
             rows = lo * step
         else:
             cols = lo * step
-    return WorkspacePlan(m, n, k, prefixes, min(rows, m), min(cols, n), budget)
+
+    # Shrink each axis to the smallest aligned span with the same number of tiles.
+    # This avoids a large peak allocation for a short final strip.
+    def balanced(length: int, span: int, step: int) -> int:
+        count = (length + span - 1) // span
+        return min(length, _padded((length + count - 1) // count, step))
+
+    return WorkspacePlan(
+        m, n, k, prefixes, balanced(m, rows, TILE_M), balanced(n, cols, TILE_N), budget
+    )

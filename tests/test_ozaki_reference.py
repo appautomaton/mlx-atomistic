@@ -242,3 +242,24 @@ def test_mixed_exact_and_modular_terms_across_binary64_range():
     assert info.route == "exact"
     assert None in info.prefixes and 16 in info.prefixes
     assert result.item() == complex(sub, 0)
+
+
+def test_invalid_or_empty_adjoint_never_materializes_conjugate(monkeypatch):
+    monkeypatch.setattr(np, "conjugate", lambda *_: pytest.fail("unexpected conjugate"))
+    a = np.ones((3, 2), np.complex128)
+    with pytest.raises(ValueError, match="dimensions"):
+        gemm(a, np.ones((2, 3)), op_a="H")
+    out, info = gemm(a, np.empty((3, 0)), op_a="H", backend="gpu", return_info=True)
+    assert out.shape == (2, 0) and info.route == "empty" and info.copy_bytes == 0
+
+
+def test_panel_matches_big_endian_scaling():
+    from mlx_atomistic._ozaki.packing import Panel
+
+    values = np.array([[2**-70, -1.25, 3], [-0.0, 2**-1074, -(2**-1022)]], dtype=">f8")
+    panel, reference = Panel.inspect(values), scale_rows(values)
+    assert (panel.width, panel.exponents) == (reference.width, reference.exponents)
+    encoded = np.empty((22, *values.shape), dtype=np.int8)
+    panel.encode(slice(None), slice(None), encoded)
+    for plane, modulus in zip(encoded, MODULI, strict=True):
+        np.testing.assert_array_equal(plane, centered_residues(reference.integers, modulus))

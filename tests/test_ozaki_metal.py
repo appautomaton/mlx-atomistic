@@ -85,6 +85,7 @@ def test_invalid_shapes_slabs_and_budget():
         {"apple_family": 7},
         {"apple_family": 8},
         {"apple_family": 9},
+        {"apple_family": 11},
         {"apple_family": None},
         {"recommended_bytes": None},
     ],
@@ -201,19 +202,8 @@ def test_launch_contract_with_cpu_buffers_only(monkeypatch):
     ]
 
 
-@pytest.fixture
-def gpu():
-    import mlx.core as mx
-
-    if not mx.metal.is_available():
-        pytest.skip("Metal unavailable")
-    with mx.stream(mx.gpu):
-        Geometry(1, 1, 1, 16).admit(metal.hardware(), MAX_WORKSPACE)
-        yield mx
-
-
 @pytest.mark.gpu
-def test_g2_signed_tile_and_reduced_planes(gpu):
+def test_g2_signed_tile_and_reduced_planes(ozaki_gpu):
     start = monotonic()
     rng = np.random.default_rng(771)
     for m, n, k in ((64, 32, 64), (65, 33, 67)):
@@ -223,9 +213,9 @@ def test_g2_signed_tile_and_reduced_planes(gpu):
             y = rng.integers(-9999, 10000, size=(n, k))
             x[0] = y[0] = 0
             a, b = g.pack_slab(x, y, slice(0, k))
-            prior = gpu.array(np.zeros((g.planes, *g.padded), dtype=np.uint8))
-            raw, reduced = metal._multiply_slab(g, gpu.array(a), gpu.array(b), prior)
-            gpu.eval(raw, reduced)
+            prior = ozaki_gpu.array(np.zeros((g.planes, *g.padded), dtype=np.uint8))
+            raw, reduced = metal._multiply_slab(g, ozaki_gpu.array(a), ozaki_gpu.array(b), prior)
+            ozaki_gpu.eval(raw, reduced)
             expected = a.astype(np.int64) @ b.astype(np.int64)
             np.testing.assert_array_equal(np.asarray(raw), expected)
             np.testing.assert_array_equal(
@@ -235,7 +225,7 @@ def test_g2_signed_tile_and_reduced_planes(gpu):
 
 
 @pytest.mark.gpu
-def test_g3_extremes_across_slab_and_int32_boundaries(gpu):
+def test_g3_extremes_across_slab_and_int32_boundaries(ozaki_gpu):
     start = monotonic()
     for center in (65536, 131071, 133144):
         for k in (center - 1, center, center + 1):
@@ -243,14 +233,16 @@ def test_g3_extremes_across_slab_and_int32_boundaries(gpu):
             g.admit(metal.hardware(), MAX_WORKSPACE)
             x = np.broadcast_to(np.array([-128, -127])[:, None], (2, k))
             y = np.broadcast_to(np.array([-128, 127])[:, None], (2, k))
-            merged = gpu.array(np.zeros((16, *g.padded), dtype=np.uint8))
+            merged = ozaki_gpu.array(np.zeros((16, *g.padded), dtype=np.uint8))
             count = 0
             for block, depth in g.slabs():
                 count += 1
                 a, b = g.pack_slab(x, y, block)
                 assert depth <= SLAB_K
-                raw, merged = metal._multiply_slab(g, gpu.array(a), gpu.array(b), merged)
-                gpu.eval(raw, merged)
+                raw, merged = metal._multiply_slab(
+                    g, ozaki_gpu.array(a), ozaki_gpu.array(b), merged
+                )
+                ozaki_gpu.eval(raw, merged)
                 expected = a[:, :2, 0, None].astype(np.int64) * b[:, 0, None, :]
                 expected *= block.stop - block.start
                 np.testing.assert_array_equal(np.asarray(raw)[:, :2], expected)
@@ -260,7 +252,7 @@ def test_g3_extremes_across_slab_and_int32_boundaries(gpu):
             expected = exact % np.array(MODULI[:16])[:, None, None]
             np.testing.assert_array_equal(np.asarray(merged)[:, :2, :2], expected)
             words = metal._reconstruct(g, merged, (0, 0), (0, 0))
-            gpu.eval(words)
+            ozaki_gpu.eval(words)
             np.testing.assert_array_equal(unpack_words(np.asarray(words))[:2, :2], exact)
     assert monotonic() - start < 150
 
@@ -274,7 +266,7 @@ def _gpu_product(a, b, **kwargs):
 
 
 @pytest.mark.gpu
-def test_g4_real_dgemm(gpu):
+def test_g4_real_dgemm(ozaki_gpu):
     start = monotonic()
     rng = np.random.default_rng(771)
     for m, k, n, op_a, op_b in [
@@ -297,7 +289,7 @@ def test_g4_real_dgemm(gpu):
 
 
 @pytest.mark.gpu
-def test_g5_real_cancellation_and_rounding(gpu):
+def test_g5_real_cancellation_and_rounding(ozaki_gpu):
     start = monotonic()
     rng = np.random.default_rng(771)
     for d, prefix in ((0, 16), (20, 18), (30, 20), (45, 22), (21, 22), (60, None)):
@@ -325,7 +317,7 @@ def test_g5_real_cancellation_and_rounding(gpu):
 
 
 @pytest.mark.gpu
-def test_gpu_scan_and_all_packed_planes(gpu):
+def test_gpu_scan_and_all_packed_planes(ozaki_gpu):
     from mlx_atomistic._ozaki.packing import centered_residues, scale_rows
 
     rng = np.random.default_rng(771)
@@ -339,27 +331,27 @@ def test_gpu_scan_and_all_packed_planes(gpu):
     a[4] = np.linspace(-65, 65, 131)
     a[5, :4] = [0, -128, 128, 255]
     a = a + 1j * a[::-1]
-    g = Geometry(5, 5, 131, 22)
+    g = Geometry(7, 7, 131, 22)
     for left, right in metal._panels(a, a.T):
         for panel in (left, right):
             values = (a.real, a.imag)[panel.part]
             expected = scale_rows(values)
             np.testing.assert_array_equal(panel.exponents, expected.exponents)
             assert panel.width == expected.width
-            packed = panel.encode(slice(1, 6), slice(0, 131), 192, g)
-            gpu.eval(packed)
+            packed = panel.encode(slice(0, 7), slice(0, 131), 192, g)
+            ozaki_gpu.eval(packed)
             actual = np.asarray(packed)
             if panel.column:
                 actual = actual.transpose(0, 2, 1)
-            assert not actual[:, 5:, :].any() and not actual[:, :, 131:].any()
+            assert not actual[:, 7:, :].any() and not actual[:, :, 131:].any()
             for i, m in enumerate(MODULI):
                 np.testing.assert_array_equal(
-                    actual[i, :5, :131], centered_residues(expected.integers[1:6], m)
+                    actual[i, :7, :131], centered_residues(expected.integers, m)
                 )
 
 
 @pytest.mark.gpu
-def test_gpu_rejects_nonfinite_before_packing(gpu, monkeypatch):
+def test_gpu_rejects_nonfinite_before_packing(ozaki_gpu, monkeypatch):
     monkeypatch.setattr(metal, "_planes", lambda *_: pytest.fail("unexpected product"))
     for value in (math.nan, math.inf, -math.inf, complex(1, math.nan)):
         a = np.zeros((3, 259), dtype=np.result_type(value))
@@ -370,7 +362,7 @@ def test_gpu_rejects_nonfinite_before_packing(gpu, monkeypatch):
 
 
 @pytest.mark.gpu
-def test_gpu_word_upload_once_per_operand_and_split_k(gpu, monkeypatch):
+def test_gpu_word_upload_once_per_operand_and_split_k(ozaki_gpu, monkeypatch):
     from mlx_atomistic._ozaki.packing import Panel
 
     calls = []
@@ -394,14 +386,79 @@ def test_gpu_word_upload_once_per_operand_and_split_k(gpu, monkeypatch):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("cols", [32, 64])
-def test_fused_residues_match_raw_accumulation(gpu, cols):
+@pytest.mark.parametrize("k", [64, 257, SLAB_K])
+def test_fused_residues_match_raw_accumulation(ozaki_gpu, cols, k):
     rng = np.random.default_rng(771)
-    g = Geometry(128, cols, 257, 22)
-    left = rng.integers(-128, 128, (128, 257)).astype(np.float64)
-    right = rng.integers(-128, 128, (257, cols)).astype(np.float64)
+    # The boundary cases need one physical tile. Keep the larger interior fixture.
+    rows = 128 if k == 257 else 3
+    g = Geometry(rows, cols, k, 22)
+    left = rng.integers(-128, 128, (rows, k)).astype(np.float64)
+    right = rng.integers(-128, 128, (k, cols)).astype(np.float64)
     left[:, 0] = right[0] = 1
     (pair,) = metal._panels(left, right)
-    result = metal._planes(g, *pair, slice(0, 128), slice(0, cols))
-    gpu.eval(result)
+    result = metal._planes(g, *pair, slice(0, rows), slice(0, cols))
+    ozaki_gpu.eval(result)
     expected = left.astype(np.int64) @ right.astype(np.int64)
-    np.testing.assert_array_equal(np.asarray(result), expected % np.array(MODULI)[:, None, None])
+    actual = np.asarray(result)
+    np.testing.assert_array_equal(actual[:, :rows], expected % np.array(MODULI)[:, None, None])
+    assert not actual[:, rows:].any()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("width", [32, 33, 168])
+def test_exact_packing_widths_and_negative_zero(ozaki_gpu, width):
+    from mlx_atomistic._ozaki.packing import centered_residues, scale_rows
+
+    # A normal mantissa occupies 53 bits. At width 168 its raw exponent shift is 115.
+    values = np.array([[-0.0, -0.0, -0.0], [1.0, -(2.0 ** (width - 1)), 3.0]])
+    expected = scale_rows(values)
+    assert expected.width == width
+    (pair,) = metal._panels(values, values.T)
+    g = Geometry(2, 2, 3, 22)
+    for panel in pair:
+        assert panel.width == width
+        planes = panel.encode(slice(0, 2), slice(0, 3), 64, g)
+        ozaki_gpu.eval(planes)
+        packed = np.asarray(planes)
+        if panel.column:
+            packed = packed.transpose(0, 2, 1)
+        assert not packed[:, 0].any()
+        for i, modulus in enumerate(MODULI):
+            np.testing.assert_array_equal(
+                packed[i, :2, :3], centered_residues(expected.integers, modulus)
+            )
+    if width < 168:
+        result, _ = _gpu_product(values, values.T)
+        assert result[0].tobytes() == np.zeros(2).tobytes()
+    else:
+        # Packing is defined at width 168, but the complete dot cannot fit.
+        with pytest.raises(OverflowError, match="capacity"):
+            _gpu_product(values, values.T)
+
+
+@pytest.mark.gpu
+def test_midpoint_sentinel_reaches_host(ozaki_gpu, monkeypatch):
+    def midpoint(g, *_):
+        half = math.prod(MODULI[: g.planes]) // 2
+        values = np.array([half % m for m in MODULI[: g.planes]], dtype=np.uint8)
+        planes = np.broadcast_to(values[:, None, None], (g.planes, *g.padded))
+        return ozaki_gpu.array(planes.copy())
+
+    monkeypatch.setattr(metal, "_planes", midpoint)
+    with pytest.raises(ArithmeticError, match="Ambiguous GPU CRT midpoint"):
+        _gpu_product(np.eye(2), np.eye(2))
+
+
+def test_panel_rejects_partial_nonterminal_slab_before_launch(monkeypatch):
+    monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected kernel"))
+    panel = metal._DevicePanel(None, None, 1, 131, 1, 0, False, 32, np.zeros(1, np.int32))
+    with pytest.raises(ValueError, match="complete physical"):
+        panel.encode(slice(0, 1), slice(0, 65), 128, Geometry(1, 1, 131, 16))
+    with pytest.raises(OverflowError, match="power table"):
+        replace(panel, width=169).encode(slice(0, 1), slice(0, 131), 192, Geometry(1, 1, 131, 16))
+
+
+def test_panels_require_matching_promoted_dtypes(monkeypatch):
+    monkeypatch.setattr(metal, "_scan", lambda *_: pytest.fail("unexpected scan"))
+    with pytest.raises(TypeError, match="matching"):
+        metal._panels(np.eye(1), np.eye(1, dtype=complex))

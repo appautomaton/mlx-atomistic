@@ -150,10 +150,8 @@ def _operand(values: np.ndarray, op: str) -> np.ndarray:
     validate_layout(a)
     if op == "N":
         return a
-    if op == "T":
+    if op in ("T", "H"):
         return a.T
-    if op == "H":
-        return a.conj().T
     raise ValueError("Operation must be N, T or H")
 
 
@@ -178,7 +176,14 @@ def gemm(
     Explicit GPU requests require an active supported GPU stream. They reject
     nonfinite and over-capacity inputs. Set check_garner to compare
     the GPU reconstruction with CPU arithmetic on the same residue planes.
-    The workspace limit applies to Metal scratch only.
+    Empty outputs and zero-length dots return zeros before device admission.
+
+    Metal keeps both complete operands resident and streams output tiles.
+    The byte budget includes input words, scan metadata and tile scratch.
+    It cannot exceed 512 MiB or 10% of the recommended working set.
+    For example, square complex128 products of order 4096 and float64
+    products of order 8192 exceed this limit before the first tile.
+    Explicit GPU requests raise MemoryError when inputs or one tile cannot fit.
     """
     if precision not in ("ordinary", "certified"):
         raise ValueError("Precision must be ordinary or certified")
@@ -189,9 +194,7 @@ def gemm(
     if check_garner and backend != "gpu":
         raise ValueError("Garner parity checks require the GPU backend")
     left, right = _operand(a, op_a), _operand(b, op_b)
-    copies = sum(
-        x.nbytes for x, op in ((left, op_a), (right, op_b)) if op == "H" and x.dtype.kind == "c"
-    )
+    copies = 0
     m, k = left.shape
     if right.shape[0] != k:
         raise ValueError("Incompatible matrix dimensions")
@@ -201,6 +204,13 @@ def gemm(
     if not min(m, n, k):
         result, info = np.zeros((m, n), dtype=dtype), GemmInfo("empty", "zero dimension")
     else:
+        # Validate both shapes before materializing a conjugate or promoted operand.
+        if op_a == "H" and left.dtype.kind == "c":
+            left = np.conjugate(left)
+            copies += left.nbytes
+        if op_b == "H" and right.dtype.kind == "c":
+            right = np.conjugate(right)
+            copies += right.nbytes
         copies += sum(x.size * dtype.itemsize for x in (left, right) if x.dtype != dtype)
         left = left.astype(dtype, copy=False)
         right = right.astype(dtype, copy=False)

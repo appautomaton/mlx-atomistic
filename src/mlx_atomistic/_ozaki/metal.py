@@ -12,7 +12,7 @@ import numpy as np
 from .complex import Product, combine, contractions
 from .packing import pack_words
 from .policy import HEADROOM, MAX_WORKSPACE, MODULI, SLAB_K, Hardware, choose_prefix
-from .tiles import GROUP, Geometry
+from .tiles import GROUP, TILE_K, Geometry, _padded
 from .workspace import input_usage, plan_workspace
 
 _TILE_HEADER = """
@@ -418,6 +418,19 @@ class _DevicePanel:
         """Pack one slab from resident binary64 words, including the physical padding."""
         import mlx.core as mx
 
+        # The kernel uses the full row stride and pads only the final K slab.
+        if (
+            g.k != self.k
+            or block.step not in (None, 1)
+            or block.start is None
+            or not 0 <= block.start < self.k
+            or block.start % SLAB_K
+            or block.stop != min(self.k, block.start + SLAB_K)
+            or depth != _padded(block.stop - block.start, TILE_K)
+        ):
+            raise ValueError("Expected a complete physical K slab")
+        if self.width > HEADROOM[22]:
+            raise OverflowError("Panel width exceeds the residue power table")
         rows, cols = g.padded
         h, w = (depth, cols) if self.column else (rows, depth)
         dims = mx.array(
@@ -475,6 +488,8 @@ def _scan(values: np.ndarray, column: bool):
 def _panels(a: np.ndarray, b: np.ndarray):
     import mlx.core as mx
 
+    if a.dtype != b.dtype or a.dtype not in (np.float64, np.complex128):
+        raise TypeError("Metal panels require matching promoted binary64 operands")
     inputs = (_scan(a, False), _scan(b, True))
     mx.eval(inputs[0][1], inputs[1][1])
     panels = []
@@ -536,10 +551,11 @@ def hardware() -> Hardware:
         and arch.startswith("applegpu_g17")
         and not os.environ.get("MLX_METAL_GPU_ARCH")
     )
+    major = platform.mac_ver()[0].partition(".")[0]
     return Hardware(
         gpu_stream=True,
         metal=True,
-        macos_major=int(platform.mac_ver()[0].split(".")[0]),
+        macos_major=int(major) if major.isdecimal() else 0,
         apple_family=10 if recognized else None,
         recommended_bytes=info.get("max_recommended_working_set_size"),
     )

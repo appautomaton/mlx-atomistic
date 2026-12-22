@@ -1,10 +1,11 @@
-"""Gate G10 for complete Ozaki products, with one isolated process per shape."""
+"""Gate G10 for complete Ozaki products, with isolated route timings per shape."""
 
 import argparse
 import hashlib
 import json
 import math
 import platform
+import random
 import resource
 import statistics
 import subprocess
@@ -17,7 +18,7 @@ from time import perf_counter
 import numpy as np
 
 from mlx_atomistic._ozaki import gemm
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K, blas_provider
 
 DEADLINE = 240
 REPEATS = 5
@@ -33,6 +34,7 @@ class Case:
     k: int
     n: int
     reuse_b: bool = False
+    distribution: str = "dyadic16"
 
 
 CASES = (
@@ -42,11 +44,58 @@ CASES = (
     Case("posthf-1024", "posthf", 1024, 4096, 512),
     Case("reuse-512", "reuse", 512, 512, 512, True),
     Case("reuse-1024", "reuse", 1024, 1024, 1024, True),
+    Case("wide-1024", "wide", 1024, 1024, 1024, distribution="binary64"),
+    Case("wide-2048", "wide", 2048, 2048, 2048, distribution="binary64"),
+    Case("split-k", "split-k", 16, SLAB_K + 1, 16),
+    Case("complex-512", "complex", 512, 512, 512, distribution="complex16"),
 )
 BY_NAME = {case.name: case for case in CASES}
 
 
-def _measure(case: Case, backend: str, workspace: int) -> tuple[dict, list[bytes]]:
+def _matrix(rng: np.random.Generator, shape: tuple[int, int], distribution: str) -> np.ndarray:
+    if distribution == "binary64":
+        # Odd 53-bit mantissas across eleven exponents force the general packing path.
+        significands = rng.integers(1 << 52, 1 << 53, shape) | 1
+        significands *= rng.choice([-1, 1], size=shape)
+        return np.ldexp(significands.astype(np.float64), rng.integers(-62, -51, shape))
+    values = rng.integers(-32768, 32768, shape, dtype=np.int16).astype(np.float64)
+    if distribution == "complex16":
+        values = values + 1j * rng.integers(-32768, 32768, shape, dtype=np.int16)
+    return values * 2.0**-15
+
+
+def _wide_matches(a: np.ndarray, b: np.ndarray, result: np.ndarray) -> bool:
+    """Check 64 exact dots outside timing without assuming BLAS rounds once."""
+    if not np.isfinite(result).all():
+        return False
+    for index in random.Random(SEED).sample(range(result.size), min(64, result.size)):
+        i, j = divmod(index, result.shape[1])
+        # These operands are exact multiples of 2^-62. Sum Python integers without overflow.
+        x = np.ldexp(a[i], 62).astype(np.int64).tolist()
+        y = np.ldexp(b[:, j], 62).astype(np.int64).tolist()
+        if result[i, j] != math.ldexp(float(math.sumprod(x, y)), -124):
+            return False
+    return True
+
+
+def _power_mode() -> str | None:
+    """Read the current macOS mode for provenance only."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        text = subprocess.check_output(
+            ["pmset", "-g", "live"], text=True, timeout=2, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] in ("powermode", "lowpowermode"):
+            return " ".join(fields)
+    return None
+
+
+def _measure(case: Case, backend: str, workspace: int) -> dict:
     """Time synchronous end-to-end products with identical seeded inputs per route."""
     if backend == "gpu":
         import mlx.core as mx
@@ -55,16 +104,15 @@ def _measure(case: Case, backend: str, workspace: int) -> tuple[dict, list[bytes
     rng = np.random.default_rng(SEED)
     samples, copies, peaks = [], [], []
     fingerprints = []
+    wide_ok = True
+    relative_error = None
     b = None
     for run in range(REPEATS + 2):
-        # Balanced dyadics make the workload reproducible and keep CRT admission fixed.
-        a = rng.integers(-32768, 32768, (case.m, case.k), dtype=np.int16).astype(np.float64)
-        a *= 2.0**-15
+        a = _matrix(rng, (case.m, case.k), case.distribution)
         if case.family == "gram":
             b = a.T
         elif b is None or not case.reuse_b:
-            b = rng.integers(-32768, 32768, (case.k, case.n), dtype=np.int16).astype(np.float64)
-            b *= 2.0**-15
+            b = _matrix(rng, (case.k, case.n), case.distribution)
         start = perf_counter()
         result, info = gemm(a, b, backend=backend, workspace=workspace, return_info=True)
         # gemm returns a materialized NumPy array after the last output tile.
@@ -77,10 +125,22 @@ def _measure(case: Case, backend: str, workspace: int) -> tuple[dict, list[bytes
             samples.append(elapsed)
             copies.append(info.copy_bytes)
             peaks.append(info.peak_bytes)
-        # Check every output outside the timed interval without retaining seven matrices.
-        fingerprints.append(hashlib.sha256(np.ascontiguousarray(result)).digest())
+        if run == REPEATS + 1:
+            # Exclude the final validation product from the timed route's peak RSS.
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if case.distribution == "binary64":
+            if backend == "gpu":
+                wide_ok &= _wide_matches(a, b, result) and info.prefixes == (18,)
+                if run == REPEATS + 1:
+                    # Compare the complete final product only after all timed calls.
+                    reference = a @ b
+                    error = float(np.linalg.norm(result - reference) / np.linalg.norm(reference))
+                    relative_error = error if math.isfinite(error) else None
+                    wide_ok &= bool(relative_error is not None and relative_error <= 5e-15)
+        else:
+            # All scaled integer sums fit within 53 bits, including the split-K and 4M cases.
+            fingerprints.append(hashlib.sha256(np.ascontiguousarray(result)).hexdigest())
         del result
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return {
         "cold_s": cold,
         "median_s": statistics.median(samples),
@@ -93,61 +153,86 @@ def _measure(case: Case, backend: str, workspace: int) -> tuple[dict, list[bytes
         "tiles": info.tiles,
         "prefixes": info.prefixes,
         "route": info.route,
-    }, fingerprints
+        "slabs": info.slabs,
+        "relative_frobenius_error": relative_error,
+        "validation": wide_ok if case.distribution == "binary64" else fingerprints,
+    }
 
 
 def _worker(name: str, backend: str, workspace: int) -> dict:
-    """Use one process for the baseline and candidate so the deadline covers both."""
+    """Use a fresh process per route so peak RSS belongs to that route."""
     case = BY_NAME[name]
-    cpu, baseline = _measure(case, "cpu", workspace)
-    record = {"case": name, "cpu": cpu, "status": "ok", "qualifies": False}
+    mode = _power_mode()
     if backend == "gpu":
         import mlx.core as mx
 
         with mx.stream(mx.gpu):
-            gpu, candidate = _measure(case, "gpu", workspace)
-            device = mx.device_info(mx.gpu)["device_name"]
-        # K <= 8192 and signed 16-bit inputs bound each exact integer sum below 2^44.
-        accurate = baseline == candidate
-        ratio = cpu["median_s"] / gpu["median_s"]
-        record.update(
-            gpu=gpu,
-            device=device,
-            speedup=ratio,
-            accurate=accurate,
-            qualifies=accurate and ratio >= SPEEDUP,
-        )
-        if not accurate:
-            record["status"] = "accuracy_failure"
-    return record
+            result = _measure(case, backend, workspace)
+            result["device"] = mx.device_info(mx.gpu)["device_name"]
+    else:
+        result = _measure(case, backend, workspace)
+    result["power_mode"] = mode
+    return result
 
 
-def run_case(case: Case, backend: str, workspace: int) -> dict:
-    """Kill a single over-budget process, including setup, JIT and both routes."""
+def run_case(case: Case, backend: str, workspace: int, *, order_seed: int = SEED) -> dict:
+    """Share one wall deadline across both processes, including setup and JIT."""
     code = (
         "from scripts.benchmark_ozaki import _worker\n"
         "import json,sys\n"
         "print(json.dumps(_worker(sys.argv[1],sys.argv[2],int(sys.argv[3])),allow_nan=False))"
     )
+    order = ["cpu"] if backend == "cpu" else ["cpu", "gpu"]
+    random.Random(f"{order_seed}-{case.name}").shuffle(order)
+    record = {"case": case.name, "order": order, "status": "ok", "qualifies": False}
+    deadline = perf_counter() + DEADLINE
+    checks = {}
     try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code, case.name, backend, str(workspace)],
-            cwd=Path(__file__).resolve().parents[1],
-            capture_output=True,
-            text=True,
-            timeout=DEADLINE,
-            check=True,
-        )
-        return json.loads(proc.stdout)
+        for route in order:
+            remaining = deadline - perf_counter()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(route, DEADLINE)
+            proc = subprocess.run(
+                [sys.executable, "-c", code, case.name, route, str(workspace)],
+                cwd=Path(__file__).resolve().parents[1],
+                capture_output=True,
+                text=True,
+                timeout=remaining,
+                check=True,
+            )
+            result = json.loads(proc.stdout)
+            if not isinstance(result, dict) or result.get("route") != (
+                "blas" if route == "cpu" else "gpu"
+            ):
+                raise ValueError("Unexpected benchmark worker output")
+            elapsed = result["median_s"]
+            if not math.isfinite(elapsed) or elapsed <= 0:
+                raise ValueError("Invalid benchmark timing")
+            checks[route] = result.pop("validation")
+            record[route] = result
+        if backend == "gpu":
+            if case.distribution == "binary64":
+                accurate = checks["gpu"] is True
+            else:
+                accurate = len(checks["cpu"]) == REPEATS + 2 and checks["cpu"] == checks["gpu"]
+            ratio = record["cpu"]["median_s"] / record["gpu"]["median_s"]
+            if not math.isfinite(ratio):
+                raise ValueError("Invalid benchmark speedup")
+            record.update(
+                device=record["gpu"].get("device"),
+                speedup=ratio,
+                accurate=accurate,
+                qualifies=accurate and ratio >= SPEEDUP,
+            )
+            if not accurate:
+                record["status"] = "accuracy_failure"
     except subprocess.TimeoutExpired:
-        return {"case": case.name, "status": "timeout", "qualifies": False}
+        record["status"] = "timeout"
     except subprocess.CalledProcessError as exc:
-        return {
-            "case": case.name,
-            "status": "error",
-            "qualifies": False,
-            "error": exc.stderr[-1200:],
-        }
+        record.update(status="error", error=(exc.stderr or str(exc))[-1200:])
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        record.update(status="error", error=str(exc)[-1200:])
+    return record
 
 
 def admission(records: list[dict]) -> list[list[str]]:
@@ -175,6 +260,7 @@ def main() -> int:
         default="cpu",
         help="GPU also measures the CPU baseline",
     )
+    parser.add_argument("--order-seed", type=int, default=SEED, help="Shuffle route order by case")
     parser.add_argument("--workspace", type=int, default=MAX_WORKSPACE, help="Metal byte cap")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without measuring")
     args = parser.parse_args()
@@ -184,12 +270,25 @@ def main() -> int:
     if len(set(names)) != len(names):
         parser.error("each case may be selected only once")
     selected = [BY_NAME[name] for name in names]
-    records = [] if args.dry_run else [run_case(c, args.backend, args.workspace) for c in selected]
+    records = (
+        []
+        if args.dry_run
+        else [
+            run_case(c, args.backend, args.workspace, order_seed=args.order_seed) for c in selected
+        ]
+    )
+    passed = bool(records) and all(r["status"] == "ok" for r in records)
     report = {
         "gate": "G10",
         "dry_run": args.dry_run,
         "backend": args.backend,
-        "evidence": "project-derived" if args.dry_run else "current-verified",
+        "evidence": "current-verified" if passed else "project-derived",
+        "order_seed": args.order_seed,
+        "validation": {
+            "binary64": "64 exact dots per GPU call and final relative Frobenius error <= 5e-15",
+            "dyadic16": "all CPU and GPU output hashes",
+            "complex16": "all CPU and GPU output hashes",
+        },
         "python": platform.python_version(),
         "platform": platform.platform(),
         "mlx": version("mlx"),
@@ -206,8 +305,8 @@ def main() -> int:
         "adjacent_qualifiers": admission(records),
         "auto_enabled": False,
         "accounting": (
-            "peak_bytes bounds live Metal payload. copy_bytes counts explicit host uploads "
-            "and result writes per call. RSS is the process high-water mark. "
+            "peak_bytes bounds live Metal payload. copy_bytes counts uploads, scan metadata reads "
+            "and result writes per call. RSS is the isolated route process high-water mark. "
             "Reused B keeps the host operand fixed and includes all repacking."
         ),
     }
