@@ -263,3 +263,13 @@ def test_panel_matches_big_endian_scaling():
     panel.encode(slice(None), slice(None), encoded)
     for plane, modulus in zip(encoded, MODULI, strict=True):
         np.testing.assert_array_equal(plane, centered_residues(reference.integers, modulus))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.complex128])
+def test_word_view_with_nonunit_singleton_stride(dtype):
+    big = np.arange(1024, dtype=dtype).reshape(2, 512)
+    column = big[0:1, :256].T
+    assert column.flags.c_contiguous and column.strides[-1] != column.itemsize
+    words = pack_words(column)
+    assert np.shares_memory(words, column)
+    assert unpack_words(words, complex_output=dtype is np.complex128).tobytes() == column.tobytes()

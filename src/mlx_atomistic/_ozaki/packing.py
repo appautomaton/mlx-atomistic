@@ -35,7 +35,8 @@ def pack_words(values: np.ndarray) -> np.ndarray:
     validate_layout(a)
     shape = a.shape + ((2, 2) if a.dtype.kind == "c" else (2,))
     storage = np.ascontiguousarray(a, dtype=a.dtype.newbyteorder("<"))
-    return storage.view("<u4").reshape(shape)
+    # A contiguous singleton axis can retain a non-unit stride after a transpose.
+    return storage.ravel().view("<u4").reshape(shape)
 
 
 def unpack_words(words: np.ndarray, *, complex_output: bool = False) -> np.ndarray:
@@ -149,6 +150,8 @@ class Panel:
 
     def encode(self, outer: slice, block: slice, target: np.ndarray) -> None:
         """Write centered residues into pre-zeroed padded planes, one row at a time."""
+        if self.width > HEADROOM[22]:
+            raise OverflowError("Panel width exceeds the residue power table")
         moduli = _MODULUS_COLUMN[: len(target)]
         powers = _POWERS[: len(target)]
         signed_moduli = moduli.astype(np.int32)
@@ -170,3 +173,33 @@ _MODULUS_COLUMN = np.array(MODULI, dtype=np.uint64)[:, None]
 _POWERS = np.array(
     [[pow(2, shift, m) for shift in range(HEADROOM[22])] for m in MODULI], dtype=np.uint64
 )
+
+
+def shared_transpose(a: np.ndarray, b: np.ndarray) -> bool:
+    """Return true only when every logical row of A is the same view as a column of B."""
+    return (
+        a.dtype == b.dtype
+        and a.shape == b.T.shape
+        and a.strides == b.T.strides
+        and a.ctypes.data == b.ctypes.data
+    )
+
+
+def squared_norm_bound(rows: np.ndarray, units: np.ndarray, widths: np.ndarray) -> int:
+    """Bound the largest squared norm of the lossless integer rows, rounding outward."""
+    k = rows.shape[1]
+    # Leave a sign bit and a spare bit. Even k rounded powers of two fit in int64.
+    bits = (62 - (k - 1).bit_length()) // 2
+    bound = 0
+    for i in np.argsort(widths)[::-1]:
+        width = int(widths[i])
+        if width == 0 or (k << (2 * width)) <= bound:
+            break
+        if width > HEADROOM[22]:
+            raise OverflowError("GPU CRT capacity exceeded. Use the certified CPU path")
+        # The scaled nonzeros lie between 2^-168 and 2^31. Binary scaling is exact.
+        drop = max(0, width - bits)
+        scaled = np.ldexp(np.abs(rows[i]), -int(units[i]) - drop)
+        upper = np.ceil(scaled).astype(np.int64)
+        bound = max(bound, int(upper @ upper) << (2 * drop))
+    return bound

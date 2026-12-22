@@ -147,9 +147,10 @@ def test_cached_kernel_sources_without_metal(monkeypatch):
         assert "oz_combine" in pair and "oz_align" in seen[3]["header"]
         assert "uint w[6]" in seen[2]["header"]
         assert "double" not in seen[2]["header"]
-        for spec in (metal.SCAN, metal.PACK, *metal.FUSED.values()):
+        for spec in (metal.SCAN, metal.SCAN_COLUMNS, metal.PACK, *metal.FUSED.values()):
             assert metal.kernel(spec) is metal.kernel(spec)
-        assert len(seen) == 8
+        assert len(seen) == 10
+        assert "metal::dynamic_extent" in metal.FUSED[128, 64].body
         assert "simd_min" in metal.SCAN.body and "simd_max" in metal.SCAN.body
         assert "oz_powers" in metal.PACK.body
         for i, inverse in enumerate(metal._INVERSES):
@@ -292,7 +293,7 @@ def test_g4_real_dgemm(ozaki_gpu):
 def test_g5_real_cancellation_and_rounding(ozaki_gpu):
     start = monotonic()
     rng = np.random.default_rng(771)
-    for d, prefix in ((0, 16), (20, 18), (30, 20), (45, 22), (21, 22), (60, None)):
+    for d, prefix in ((0, 16), (20, 18), (30, 20), (45, 22), (21, 22), (60, 22), (65, None)):
         t = math.ldexp(float.fromhex("0x1.5555555555555p+0"), -d)
         u = t if d == 21 else float.fromhex("0x1.aaaaaaaaaaaabp+0")
         a, b = np.zeros((2, 256))
@@ -405,7 +406,7 @@ def test_fused_residues_match_raw_accumulation(ozaki_gpu, cols, k):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("width", [32, 33, 168])
+@pytest.mark.parametrize("width", [32, 33, 64, 65, 168])
 def test_exact_packing_widths_and_negative_zero(ozaki_gpu, width):
     from mlx_atomistic._ozaki.packing import centered_residues, scale_rows
 
@@ -437,21 +438,29 @@ def test_exact_packing_widths_and_negative_zero(ozaki_gpu, width):
 
 
 @pytest.mark.gpu
-def test_midpoint_sentinel_reaches_host(ozaki_gpu, monkeypatch):
+@pytest.mark.parametrize("term", [None, 0, 1])
+def test_midpoint_sentinel_reaches_host(ozaki_gpu, monkeypatch, term):
+    calls = 0
+
     def midpoint(g, *_):
-        half = math.prod(MODULI[: g.planes]) // 2
+        nonlocal calls
+        half = math.prod(MODULI[: g.planes]) // 2 if term in (None, calls) else 0
+        calls += 1
         values = np.array([half % m for m in MODULI[: g.planes]], dtype=np.uint8)
         planes = np.broadcast_to(values[:, None, None], (g.planes, *g.padded))
         return ozaki_gpu.array(planes.copy())
 
     monkeypatch.setattr(metal, "_planes", midpoint)
     with pytest.raises(ArithmeticError, match="Ambiguous GPU CRT midpoint"):
-        _gpu_product(np.eye(2), np.eye(2))
+        eye = np.eye(2, dtype=float if term is None else complex)
+        _gpu_product(eye, eye)
 
 
 def test_panel_rejects_partial_nonterminal_slab_before_launch(monkeypatch):
     monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected kernel"))
-    panel = metal._DevicePanel(None, None, 1, 131, 1, 0, False, 32, np.zeros(1, np.int32))
+    panel = metal._DevicePanel(
+        None, None, 1, 131, 1, 0, False, 32, np.zeros(1, np.int32), False, False, np.array([32])
+    )
     with pytest.raises(ValueError, match="complete physical"):
         panel.encode(slice(0, 1), slice(0, 65), 128, Geometry(1, 1, 131, 16))
     with pytest.raises(OverflowError, match="power table"):
@@ -462,3 +471,124 @@ def test_panels_require_matching_promoted_dtypes(monkeypatch):
     monkeypatch.setattr(metal, "_scan", lambda *_: pytest.fail("unexpected scan"))
     with pytest.raises(TypeError, match="matching"):
         metal._panels(np.eye(1), np.eye(1, dtype=complex))
+
+
+@pytest.mark.gpu
+def test_upper_word_subnormal_and_signed_zero_in_minimum_unit_row(ozaki_gpu):
+    x = np.array([[2.0**-1040, -0.0, 2.0**-1074], [-(2.0**-1040), 0.0, -0.0]])
+    for a, b in ((x, np.eye(3)), (np.eye(3), x.T.copy())):
+        out, _ = _gpu_product(a, b)
+        assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
+
+
+@pytest.mark.gpu
+def test_column_scan_partial_group_and_strided_conjugates(ozaki_gpu):
+    rng = np.random.default_rng(2)
+    a = rng.normal(size=(73, 2081)) + 1j * rng.normal(size=(73, 2081))
+    a[:, -2] = 0
+    a[72, -1] = complex(2.0**-1040, -(2.0**-1074))
+    for left, right in metal._panels(a.T, a.copy()):
+        for panel in (left, right):
+            from mlx_atomistic._ozaki.packing import scale_rows
+
+            rows = (a.real, a.imag)[panel.part].T
+            expected = scale_rows(rows)
+            np.testing.assert_array_equal(panel.exponents, expected.exponents)
+            np.testing.assert_array_equal(
+                panel.widths, [max(int(v).bit_length() for v in row) for row in expected.integers]
+            )
+    a[-1, -1] = complex(1, math.nan)
+    with pytest.raises(ValueError, match="NaN"):
+        gemm(a.T, a, backend="gpu")
+
+
+@pytest.mark.gpu
+def test_strip_reuse_and_local_prefixes(ozaki_gpu, monkeypatch):
+    from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+
+    a = np.ones((129, 64))
+    b = np.ones((64, 33))
+    a[0, 1] = 2.0**-75
+    b[1, 0] = 2.0**-61
+    budget = input_usage(129, 33, 64, False).peak_bytes + tile_usage(1, 1, 64, (20,)).peak_bytes
+    calls = []
+    encode = metal._DevicePanel.encode
+
+    def capture(panel, outer, block, depth, g):
+        calls.append((panel.column, outer.start, g.planes))
+        return encode(panel, outer, block, depth, g)
+
+    monkeypatch.setattr(metal._DevicePanel, "encode", capture)
+    out, info = _gpu_product(a, b, workspace=budget)
+    assert info.tiles == 6 and info.prefixes == (20,) and info.peak_bytes <= budget
+    assert [(start, p) for col, start, p in calls if col] == [(0, 20), (32, 16)]
+    assert [p for col, _, p in calls if not col] == [20, 16, 16, 16, 16, 16]
+    assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("op", ["H", "T"])
+@pytest.mark.parametrize("dtype", [np.complex128, np.complex64])
+def test_shared_gram_and_distinct_offset_views(ozaki_gpu, monkeypatch, op, dtype):
+    calls = []
+    scan = metal._scan
+
+    def capture(values, column):
+        calls.append(column)
+        return scan(values, column)
+
+    monkeypatch.setattr(metal, "_scan", capture)
+    rng = np.random.default_rng(771)
+    x = (rng.normal(size=(18, 21)) + 1j * rng.normal(size=(18, 21))).astype(dtype)
+    for a, b, count in [(x, x, 1), (x[:-1], x[1:], 2), (x[:, ::-1], x[:, ::-1], 1)]:
+        calls.clear()
+        out, _ = _gpu_product(a, b, op_b=op)
+        assert len(calls) == count
+        assert out.tobytes() == gemm(a, b, op_b=op, precision="certified").tobytes()
+
+
+@pytest.mark.gpu
+def test_seed_one_standard_normal_lossless_capacity(ozaki_gpu):
+    from scripts import benchmark_ozaki as bench
+
+    rng = np.random.default_rng(1)
+    a, b = (rng.standard_normal((4096, 4096)) for _ in range(2))
+    result, info = gemm(a, b, backend="gpu", return_info=True, precision="certified")
+    assert info.route == "gpu" and info.prefixes == (22,)
+    assert info.peak_bytes <= MAX_WORKSPACE
+    assert bench._wide_matches(bench._sample(a, b, result), exact=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("k", [1024, 1025, 4096])
+def test_dynamic_k_uses_full_padded_depth(ozaki_gpu, k):
+    rng = np.random.default_rng(29)
+    a = rng.integers(-128, 128, (127, k), dtype=np.int8).astype(float)
+    b = rng.integers(-128, 128, (k, 63), dtype=np.int8).astype(float)
+    a[:, 0] = b[0] = 1
+    a[0, 1:] = b[1:, 0] = -128
+    g = Geometry(127, 63, k, 22)
+    (pair,) = metal._panels(a, b)
+    planes = metal._planes(g, *pair, slice(0, 127), slice(0, 63))
+    ozaki_gpu.eval(planes)
+    expected = a.astype(np.int64) @ b.astype(np.int64)
+    np.testing.assert_array_equal(
+        np.asarray(planes)[:, :127, :63], expected % np.array(MODULI)[:, None, None]
+    )
+    assert not np.asarray(planes)[:, 127:].any()
+    assert not np.asarray(planes)[:, :, 63:].any()
+
+
+@pytest.mark.gpu
+def test_full_width_pack_at_first_m39_failure(ozaki_gpu):
+    from mlx_atomistic._ozaki.packing import centered_residues
+
+    values = np.array([[1.0, 2300233688.0, -4294967295.0]])
+    (pair,) = metal._panels(values, values.T)
+    a = pair[0]
+    assert a.width == 32
+    planes = a.encode(slice(0, 1), slice(0, 3), 64, Geometry(1, 1, 3, 22))
+    ozaki_gpu.eval(planes)
+    for i, m in enumerate(MODULI):
+        expected = centered_residues(values.astype(np.int64), m)
+        np.testing.assert_array_equal(np.asarray(planes)[i, :1, :3], expected)

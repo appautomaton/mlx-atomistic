@@ -7,7 +7,7 @@ from functools import cache
 import numpy as np
 
 from .complex import Product, combine, contractions
-from .packing import ScaledRows, centered_residues, scale_rows, validate_layout
+from .packing import ScaledRows, centered_residues, scale_rows, shared_transpose, validate_layout
 from .policy import (
     MAX_WORKSPACE,
     MODULI,
@@ -21,7 +21,10 @@ from .policy import (
 
 @dataclass(frozen=True)
 class GemmInfo:
-    """CPU execution route and the precision choices for each real contraction."""
+    """Execution route and maximum certified prefix for each real contraction.
+
+    A real single-slab tile can use fewer planes than the reported maximum.
+    """
 
     route: str
     reason: str
@@ -181,7 +184,7 @@ def gemm(
     Metal keeps both complete operands resident and streams output tiles.
     The byte budget includes input words, scan metadata and tile scratch.
     It cannot exceed 512 MiB or 10% of the recommended working set.
-    For example, square complex128 products of order 4096 and float64
+    For example, independent square complex128 products of order 4096 and float64
     products of order 8192 exceed this limit before the first tile.
     Explicit GPU requests raise MemoryError when inputs or one tile cannot fit.
     """
@@ -205,21 +208,28 @@ def gemm(
         result, info = np.zeros((m, n), dtype=dtype), GemmInfo("empty", "zero dimension")
     else:
         # Validate both shapes before materializing a conjugate or promoted operand.
-        if op_a == "H" and left.dtype.kind == "c":
+        if backend != "gpu" and op_a == "H" and left.dtype.kind == "c":
             left = np.conjugate(left)
             copies += left.nbytes
-        if op_b == "H" and right.dtype.kind == "c":
+        if backend != "gpu" and op_b == "H" and right.dtype.kind == "c":
             right = np.conjugate(right)
             copies += right.nbytes
-        copies += sum(x.size * dtype.itemsize for x in (left, right) if x.dtype != dtype)
+        shared = backend == "gpu" and shared_transpose(left, right)
+        operands = (left,) if shared else (left, right)
+        copies += sum(x.size * dtype.itemsize for x in operands if x.dtype != dtype)
         left = left.astype(dtype, copy=False)
-        right = right.astype(dtype, copy=False)
+        right = left.T if shared else right.astype(dtype, copy=False)
         certified = precision == "certified"
         if backend == "gpu":
             from .metal import metal_product
 
             result, info = metal_product(
-                left, right, allow_14=allow_14, workspace=workspace, check_garner=check_garner
+                left,
+                right,
+                allow_14=allow_14,
+                workspace=workspace,
+                check_garner=check_garner,
+                conjugate=(op_a == "H", op_b == "H"),
             )
         elif not (np.isfinite(left).all() and np.isfinite(right).all()):
             result = left @ right
