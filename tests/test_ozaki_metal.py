@@ -108,13 +108,9 @@ def test_auto_never_enters_metal(monkeypatch):
         gemm(a, a, check_garner=True)
 
 
-def test_gpu_rejects_unrepresentable_inputs_before_launch(monkeypatch):
+def test_gpu_rejects_insufficient_workspace_before_upload(monkeypatch):
     monkeypatch.setattr(metal, "hardware", lambda: _HOST)
     monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected GPU factory"))
-    with pytest.raises(ValueError, match="infinity"):
-        gemm(np.array([[math.inf]]), np.eye(1), backend="gpu")
-    with pytest.raises(OverflowError, match="capacity"):
-        gemm(np.array([[1.0, 2.0**-200]]), np.ones((2, 1)), backend="gpu")
     with pytest.raises(MemoryError):
         gemm(np.eye(1), np.eye(1), workspace=0, backend="gpu")
 
@@ -144,11 +140,17 @@ def test_cached_kernel_sources_without_metal(monkeypatch):
         assert "threadgroup_position_in_grid" in tile and "return" not in tile
         assert "execution_simdgroups<4>" in tile and "mode::multiply" in tile
         assert "64, 32, 64" in tile and "k += 64" in tile
+        assert "mode::multiply_accumulate" in tile and "accumulate.run" in tile
         assert "raw[i] % m" in reduce and "previous[i]" in reduce
         assert "oz_round" in garner and "oz_add_product" in seen[2]["header"]
         assert "oz_combine" in pair and "oz_align" in seen[3]["header"]
         assert "uint w[6]" in seen[2]["header"]
         assert "double" not in seen[2]["header"]
+        for spec in (metal.SCAN, metal.PACK, *metal.FUSED.values()):
+            assert metal.kernel(spec) is metal.kernel(spec)
+        assert len(seen) == 8
+        assert "simd_min" in metal.SCAN.body and "simd_max" in metal.SCAN.body
+        assert "oz_powers" in metal.PACK.body
         for i, inverse in enumerate(metal._INVERSES):
             assert math.prod(MODULI[:i]) * inverse % MODULI[i] == 1
     finally:
@@ -320,3 +322,86 @@ def test_g5_real_cancellation_and_rounding(gpu):
     assert result[:3, 0].tobytes() == np.array([-0.0, 2 * tiny, 0.0]).tobytes()
     assert result[3, 1] == math.inf
     assert monotonic() - start < 180
+
+
+@pytest.mark.gpu
+def test_gpu_scan_and_all_packed_planes(gpu):
+    from mlx_atomistic._ozaki.packing import centered_residues, scale_rows
+
+    rng = np.random.default_rng(771)
+    a = rng.standard_normal((7, 131))
+    tiny = math.ldexp(1.0, -1074)
+    a[0] = -0.0
+    a[1] = rng.integers(-100, 100, size=131) * tiny
+    a[2, :3] = [1.0, 2.0**-120, -3.0 * 2.0**-95]
+    a[2, 3:] = 0
+    a[3] = np.finfo(float).max
+    a[4] = np.linspace(-65, 65, 131)
+    a[5, :4] = [0, -128, 128, 255]
+    a = a + 1j * a[::-1]
+    g = Geometry(5, 5, 131, 22)
+    for left, right in metal._panels(a, a.T):
+        for panel in (left, right):
+            values = (a.real, a.imag)[panel.part]
+            expected = scale_rows(values)
+            np.testing.assert_array_equal(panel.exponents, expected.exponents)
+            assert panel.width == expected.width
+            packed = panel.encode(slice(1, 6), slice(0, 131), 192, g)
+            gpu.eval(packed)
+            actual = np.asarray(packed)
+            if panel.column:
+                actual = actual.transpose(0, 2, 1)
+            assert not actual[:, 5:, :].any() and not actual[:, :, 131:].any()
+            for i, m in enumerate(MODULI):
+                np.testing.assert_array_equal(
+                    actual[i, :5, :131], centered_residues(expected.integers[1:6], m)
+                )
+
+
+@pytest.mark.gpu
+def test_gpu_rejects_nonfinite_before_packing(gpu, monkeypatch):
+    monkeypatch.setattr(metal, "_planes", lambda *_: pytest.fail("unexpected product"))
+    for value in (math.nan, math.inf, -math.inf, complex(1, math.nan)):
+        a = np.zeros((3, 259), dtype=np.result_type(value))
+        a[-1, -1] = value
+        for x, y in ((a, np.ones((259, 2))), (np.ones((2, 259)), a.T)):
+            with pytest.raises(ValueError, match="NaN or infinity"):
+                gemm(x, y, backend="gpu")
+
+
+@pytest.mark.gpu
+def test_gpu_word_upload_once_per_operand_and_split_k(gpu, monkeypatch):
+    from mlx_atomistic._ozaki.packing import Panel
+
+    calls = []
+    pack = metal.pack_words
+
+    def upload(values):
+        calls.append(values.shape)
+        return pack(values)
+
+    monkeypatch.setattr(metal, "pack_words", upload)
+    monkeypatch.setattr(Panel, "encode", lambda *_: pytest.fail("host encoding"))
+    monkeypatch.setattr(Panel, "inspect", lambda *_: pytest.fail("host scaling"))
+    a = np.full((2, SLAB_K + 3), -128.0)
+    a[0, 0] = 1
+    a[1, -1] = 0.5
+    b = a.T.copy()
+    result, info = gemm(a, b, backend="gpu", check_garner=True, return_info=True)
+    assert info.slabs == 2 and calls == [a.shape, b.shape]
+    np.testing.assert_array_equal(result, a @ b)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("cols", [32, 64])
+def test_fused_residues_match_raw_accumulation(gpu, cols):
+    rng = np.random.default_rng(771)
+    g = Geometry(128, cols, 257, 22)
+    left = rng.integers(-128, 128, (128, 257)).astype(np.float64)
+    right = rng.integers(-128, 128, (257, cols)).astype(np.float64)
+    left[:, 0] = right[0] = 1
+    (pair,) = metal._panels(left, right)
+    result = metal._planes(g, *pair, slice(0, 128), slice(0, cols))
+    gpu.eval(result)
+    expected = left.astype(np.int64) @ right.astype(np.int64)
+    np.testing.assert_array_equal(np.asarray(result), expected % np.array(MODULI)[:, None, None])

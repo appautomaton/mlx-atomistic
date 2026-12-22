@@ -15,6 +15,14 @@ class Usage:
     copy_bytes: int
 
 
+def input_usage(m: int, n: int, k: int, is_complex: bool) -> Usage:
+    """Account for the single word upload per operand and resident scan results."""
+    parts = 2 if is_complex else 1
+    words = sum(max(32, 8 * parts * length * k) for length in (m, n))
+    metadata = sum(4 * max(8, 3 * parts * length) for length in (m, n))
+    return Usage(words + metadata + 32, words + 32)
+
+
 def tile_usage(m: int, n: int, k: int, prefixes: tuple[int, ...]) -> Usage:
     """Count padded device buffers and explicit uploads and result writes.
 
@@ -35,14 +43,19 @@ def tile_usage(m: int, n: int, k: int, prefixes: tuple[int, ...]) -> Usage:
     for start in range(0, len(prefixes), 2):
         pair = prefixes[start : start + 2]
         held = 0
-        for s in pair:
-            # Packed operands, raw INT32, prior and next UINT8 planes and four dimensions.
-            peak = max(peak, held + s * (span * depth + 6 * area) + 16)
-            copies += s * (span * _padded(k, TILE_K) + area) + 16 * slabs
-            held += s * area
-        # One exponent pair per contraction and four or five int32 parameters.
+        # The last slab and its consumer share a lazy graph. Include the output
+        # words and scale buffers while the multiplication inputs are still live.
         metadata = 4 * (len(pair) * span + (4 if len(pair) == 1 else 5))
-        peak = max(peak, held + 8 * area + metadata)
+        for index, s in enumerate(pair):
+            # Two pack descriptors and one multiplication descriptor per slab.
+            # A fused single slab writes only the reduced bytes.
+            buffers = 1 if slabs == 1 else 6
+            live = held + s * (span * depth + buffers * area) + 112
+            if index == len(pair) - 1:
+                live += 8 * area + metadata
+            peak = max(peak, live)
+            copies += 112 * slabs
+            held += s * area
         copies += metadata + 8 * m * n
     return Usage(peak, copies)
 

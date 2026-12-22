@@ -70,10 +70,10 @@ class Geometry:
         rows, cols = self.padded
         depth = _padded(min(self.k, SLAB_K), TILE_K)
         inputs = self.planes * depth * (rows + cols)
-        # Slab evaluation completes before exponent vectors and output words are allocated.
-        slab = inputs + 6 * self.planes * rows * cols + 16
-        reconstruction = (self.planes + 8) * rows * cols + 4 * (rows + cols + 4)
-        return max(slab, reconstruction)
+        # Single slabs reduce in registers. Split dots also retain INT32 and merge buffers.
+        buffers = 1 if self.slab_count == 1 else 6
+        slab = inputs + buffers * self.planes * rows * cols + 112
+        return slab + 8 * rows * cols + 4 * (rows + cols + 4)
 
     def admit(self, host: Hardware, workspace: int) -> None:
         """Enforce the explicit GPU contract even for small correctness fixtures."""

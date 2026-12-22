@@ -10,10 +10,10 @@ from math import prod
 import numpy as np
 
 from .complex import Product, combine, contractions
-from .packing import Panel
-from .policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware, choose_prefix
+from .packing import pack_words
+from .policy import HEADROOM, MAX_WORKSPACE, MODULI, SLAB_K, Hardware, choose_prefix
 from .tiles import GROUP, Geometry
-from .workspace import plan_workspace
+from .workspace import input_usage, plan_workspace
 
 _TILE_HEADER = """
 #include <metal_tensor>
@@ -21,36 +21,57 @@ _TILE_HEADER = """
 using namespace mpp::tensor_ops;
 """
 
-_TILE = """
+_MULTIPLY = """
     const uint3 tile = threadgroup_position_in_grid;
     const int rows = dims[0], cols = dims[1], depth = dims[2];
-    const int row = int(tile.y) * 64, col = int(tile.x) * 32;
+    const int row = int(tile.y) * 64, col = int(tile.x) * OZ_COLS;
     using Ext = dextents<int, 2>;
     using Input = tensor<device int8_t, Ext, tensor_inline>;
     // MPP requires mutable element types. These input views are only read.
     Input a(const_cast<device int8_t*>(lhs) + tile.z * rows * depth, Ext(depth, rows));
     Input b(const_cast<device int8_t*>(rhs) + tile.z * depth * cols, Ext(cols, depth));
-    tensor<device int32_t, Ext, tensor_inline> c(
-        raw + tile.z * rows * cols, Ext(cols, rows));
     constexpr auto desc = matmul2d_descriptor(
-        64, 32, 64, false, false, false, matmul2d_descriptor::mode::multiply);
+        64, OZ_COLS, 64, false, false, false, matmul2d_descriptor::mode::multiply);
     matmul2d<desc, execution_simdgroups<4>> op;
     auto first = a.slice<64, 64>(0, row);
-    auto second = b.slice<32, 64>(col, 0);
+    auto second = b.slice<OZ_COLS, 64>(col, 0);
     auto sum = op.get_destination_cooperative_tensor<decltype(first), decltype(second), int>();
     op.run(first, second, sum);
+    constexpr auto mac = matmul2d_descriptor(
+        64, OZ_COLS, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<mac, execution_simdgroups<4>> accumulate;
     for (int k = 64; k < depth; k += 64) {
-        auto part = op.get_destination_cooperative_tensor<decltype(first), decltype(second), int>();
         auto next_a = a.slice<64, 64>(k, row);
-        auto next_b = b.slice<32, 64>(col, k);
-        op.run(next_a, next_b, part);
-        #pragma unroll
-        for (ushort j = 0; j < sum.get_capacity(); ++j) {
-            if (sum.is_valid_element(j)) sum[j] += part[j];
+        auto next_b = b.slice<OZ_COLS, 64>(col, k);
+        accumulate.run(next_a, next_b, sum);
+    }
+"""
+
+_TILE = (
+    _MULTIPLY
+    + """
+    tensor<device int32_t, Ext, tensor_inline> c(
+        raw + tile.z * rows * cols, Ext(cols, rows));
+    sum.store(c.slice<OZ_COLS, 64>(col, row));
+"""
+)
+
+# A single-slab product can reduce each lane's accumulators before writing them.
+_FUSED = (
+    _MULTIPLY
+    + """
+    const int m = int(oz_mod[tile.z]);
+    #pragma unroll
+    for (ushort t = 0; t < sum.get_capacity(); ++t) {
+        if (sum.is_valid_element(t)) {
+            auto coord = sum.get_multidimensional_index(t);
+            const uint idx = (tile.z * rows + row + coord[1]) * cols + col + coord[0];
+            const int r = sum[t] % m;
+            merged[idx] = uchar(r < 0 ? r + m : r);
         }
     }
-    sum.store(c.slice<32, 64>(col, row));
 """
+)
 
 # Each plane has a fixed modulus and the inverse of the preceding product.
 _MODULI = "constant uint oz_mod[] = {" + ", ".join(map(str, MODULI)) + "};\n"
@@ -67,18 +88,26 @@ _REDUCE = """
 
 # Six little-endian limbs cover the 170-bit product of all 22 moduli.
 # The half-word products below never exceed 25 bits.
+_WEIGHTS = (
+    "constant ushort oz_weights[] = {"
+    + ", ".join(str(pow(2, 16 * i, m)) for m in MODULI for i in range(12))
+    + "};\n"
+)
 _WIDE = """
 struct OzWide {
     uint w[6];
 };
 
-inline uint oz_modulo(thread const OzWide& x, uint modulus) {
-    uint r = 0;
-    for (int i = 5; i >= 0; --i) {
-        r = ((r << 16) | (x.w[i] >> 16)) % modulus;
-        r = ((r << 16) | (x.w[i] & 65535u)) % modulus;
+// Twelve 16-bit digits times weights below 256 sum to less than 2^28.
+// Reduce once after the dot to avoid a chain of dependent remainders.
+inline uint oz_modulo(thread const OzWide& x, uint index) {
+    uint sum = 0;
+    #pragma unroll
+    for (int i = 0; i < 6; ++i) {
+        sum += (x.w[i] & 65535u) * oz_weights[index * 12 + i * 2];
+        sum += (x.w[i] >> 16) * oz_weights[index * 12 + i * 2 + 1];
     }
-    return r;
+    return sum % oz_mod[index];
 }
 
 // Return x + q * digit. Both the multiplier and the carry fit nine bits.
@@ -164,7 +193,7 @@ inline OzSigned oz_decode(const device uchar* planes, uint index, uint area, int
     for (int i = 0; i < count; ++i) {
         const uint m = oz_mod[i];
         const uint r = uint(planes[i * area + index]);
-        const uint d = ((r + m - oz_modulo(x, m)) * oz_inv[i]) % m;
+        const uint d = ((r + m - oz_modulo(x, i)) * oz_inv[i]) % m;
         x = oz_add_product(x, q, d);
         q = oz_add_product(zero, q, m);
     }
@@ -244,13 +273,25 @@ class Kernel:
     body: str
 
 
-TILE = Kernel("ozaki_tile", ("lhs", "rhs", "dims"), "raw", _TILE_HEADER, _TILE)
+TILE = Kernel(
+    "ozaki_tile", ("lhs", "rhs", "dims"), "raw", _TILE_HEADER, _TILE.replace("OZ_COLS", "32")
+)
+FUSED = {
+    width: Kernel(
+        f"ozaki_fused_{width}",
+        TILE.inputs,
+        "merged",
+        _TILE_HEADER + _MODULI,
+        _FUSED.replace("OZ_COLS", str(width)),
+    )
+    for width in (32, 64)
+}
 REDUCE = Kernel("ozaki_reduce", ("raw", "previous", "dims"), "merged", _MODULI, _REDUCE)
 GARNER = Kernel(
     "ozaki_garner",
     ("residues", "row_exp", "col_exp", "dims"),
     "words",
-    _MODULI + _INVERSE_TABLE + _WIDE + _DECODE,
+    _MODULI + _INVERSE_TABLE + _WEIGHTS + _WIDE + _DECODE,
     _GARNER,
 )
 PAIR = Kernel(
@@ -260,6 +301,208 @@ PAIR = Kernel(
     GARNER.header + _ALIGN,
     _PAIR,
 )
+
+
+_SCAN = """
+    // Each threadgroup scans one row of A or one column of B.
+    const uint row = threadgroup_position_in_grid.x;
+    const uint part = threadgroup_position_in_grid.y;
+    const uint lane = thread_index_in_threadgroup;
+    const uint count = dims[0], k = dims[1], components = dims[2];
+    int low = 1024, high = -1075;
+    uint bad = 0;
+    for (uint j = lane; j < k; j += 128) {
+        const uint element = dims[3] ? j * count + row : row * k + j;
+        const uint off = 2 * (element * components + part);
+        const uint lo = bits[off], hi = bits[off + 1];
+        const uint field = (hi >> 20) & 2047u;
+        const uint top = (hi & 0xfffffu) | (uint(field != 0) << 20);
+        bad |= uint(field == 2047);
+        if ((lo | top) != 0) {
+            const int unit = max(int(field), 1) - 1075;
+            low = min(low, unit + int(lo ? ctz(lo) : 32u + ctz(top)));
+            high = max(high, unit + int(top ? 64u - clz(top) : 32u - clz(lo)));
+        }
+    }
+    threadgroup int3 partial[4];
+    int3 bounds = int3(simd_min(low), simd_max(high), simd_max(bad));
+    if ((lane & 31u) == 0) partial[lane >> 5] = bounds;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        for (int i = 1; i < 4; ++i) {
+            bounds.x = min(bounds.x, partial[i].x);
+            bounds.yz = max(bounds.yz, partial[i].yz);
+        }
+        const uint base = 3 * part * count + row;
+        metadata[base] = bounds.x == 1024 ? 0 : bounds.x;
+        metadata[base + count] = max(0, bounds.y - bounds.x);
+        metadata[base + 2 * count] = bounds.z;
+    }
+"""
+
+_PACK = """
+    // One thread reads a scalar once and emits all centered residues.
+    const uint2 pos = thread_position_in_grid.xy;
+    const uint width = dims[0], height = dims[1], count = dims[2], k = dims[3];
+    const uint outer = dims[4], start = dims[5], stop = dims[6], column = dims[7];
+    const uint components = dims[8], part = dims[9], planes = dims[10];
+    const uint i = outer + (column ? pos.x : pos.y);
+    const uint j = start + (column ? pos.y : pos.x);
+    const uint dest = pos.y * width + pos.x, stride = width * height;
+    uint lo = 0, hi = 0, power = 0, negative = 0;
+    if (i < stop && j < k) {
+        const uint element = column ? j * count + i : i * k + j;
+        const uint off = 2 * (element * components + part);
+        lo = bits[off];
+        hi = bits[off + 1];
+        negative = hi >> 31;
+        const uint field = (hi >> 20) & 2047u;
+        hi = (hi & 0xfffffu) | (uint(field != 0) << 20);
+        const int shift = max(int(field), 1) - 1075 - metadata[3 * part * count + i];
+        if (shift < 0) {
+            // The scan proves every shifted-out bit is zero.
+            uint cut = uint(-shift);
+            lo = cut >= 64 ? 0 : cut >= 32 ? hi >> (cut - 32)
+                : (lo >> cut) | (hi << (32 - cut));
+            hi = cut >= 32 ? 0 : hi >> cut;
+        } else if (dims[11] <= 32) {
+            lo = lo << (uint(shift) & 31u);
+        } else {
+            power = uint(shift);
+        }
+    }
+    #pragma unroll
+    for (uint plane = 0; plane < 22; ++plane) {
+        if (plane < planes) {
+            const uint m = oz_mod[plane];
+            uint r = lo % m;
+            if (dims[11] > 32) {
+                r = (r + (hi % m) * oz_radix[plane]) % m;
+                r = (r * oz_powers[plane * OZ_WIDTH + power]) % m;
+            }
+            if (negative && r) r = m - r;
+            packed[plane * stride + dest] = char(int(r) - (r * 2 >= m ? int(m) : 0));
+        }
+    }
+"""
+
+_RADIX = "constant uint oz_radix[] = {" + ", ".join(str(2**32 % m) for m in MODULI) + "};\n"
+_POWERS = (
+    "constant uchar oz_powers[] = {"
+    + ", ".join(str(pow(2, i, m)) for m in MODULI for i in range(HEADROOM[22]))
+    + "};\n"
+)
+SCAN = Kernel("ozaki_scan", ("bits", "dims"), "metadata", "", _SCAN)
+PACK = Kernel(
+    "ozaki_pack",
+    ("bits", "metadata", "dims"),
+    "packed",
+    _MODULI + _RADIX + _POWERS,
+    _PACK.replace("OZ_WIDTH", str(HEADROOM[22])),
+)
+
+
+@dataclass(frozen=True)
+class _DevicePanel:
+    bits: object
+    metadata: object
+    count: int
+    k: int
+    components: int
+    part: int
+    column: bool
+    width: int
+    exponents: np.ndarray
+
+    def encode(self, outer: slice, block: slice, depth: int, g: Geometry):
+        """Pack one slab from resident binary64 words, including the physical padding."""
+        import mlx.core as mx
+
+        rows, cols = g.padded
+        h, w = (depth, cols) if self.column else (rows, depth)
+        dims = mx.array(
+            [
+                w,
+                h,
+                self.count,
+                self.k,
+                outer.start,
+                block.start,
+                outer.stop,
+                int(self.column),
+                self.components,
+                self.part,
+                g.planes,
+                self.width,
+            ],
+            dtype=mx.int32,
+        )
+        (result,) = kernel(PACK)(
+            inputs=[self.bits, self.metadata, dims],
+            output_shapes=[(g.planes, h, w)],
+            output_dtypes=[mx.int8],
+            grid=(w, h, 1),
+            threadgroup=(32, 4, 1),
+            stream=mx.gpu,
+        )
+        return result
+
+
+def _scan(values: np.ndarray, column: bool):
+    import mlx.core as mx
+
+    count, k = values.shape[::-1] if column else values.shape
+    components = 2 if values.dtype.kind == "c" else 1
+    if values.size * 2 * components >= 2**32 or 128 * count >= 2**31:
+        raise OverflowError("Binary64 input exceeds Metal word addressing")
+    # Keep even a scalar input in the device address space used by the kernel.
+    words = pack_words(values).reshape(-1)
+    if words.size < 8:
+        words = np.pad(words, (0, 8 - words.size))
+    bits = mx.array(words)
+    dims = mx.array([count, k, components, int(column)], dtype=mx.int32)
+    (metadata,) = kernel(SCAN)(
+        inputs=[bits, dims],
+        output_shapes=[(max(8, 3 * components * count),)],
+        output_dtypes=[mx.int32],
+        grid=(128 * count, components, 1),
+        threadgroup=GROUP,
+        stream=mx.gpu,
+    )
+    return bits, metadata
+
+
+def _panels(a: np.ndarray, b: np.ndarray):
+    import mlx.core as mx
+
+    inputs = (_scan(a, False), _scan(b, True))
+    mx.eval(inputs[0][1], inputs[1][1])
+    panels = []
+    # Read only O(M + N) scan metadata. The word buffers stay resident across all tiles.
+    for column, (bits, metadata) in enumerate(inputs):
+        count = b.shape[1] if column else a.shape[0]
+        components = 2 if a.dtype.kind == "c" else 1
+        bounds = np.asarray(metadata)[: 3 * components * count].reshape(components, 3, count)
+        if bounds[:, 2].any():
+            raise ValueError("Cannot encode NaN or infinity as an integer")
+        for part, (units, widths, _) in enumerate(bounds):
+            panels.append(
+                _DevicePanel(
+                    bits,
+                    metadata,
+                    count,
+                    a.shape[1],
+                    components,
+                    part,
+                    bool(column),
+                    int(widths.max()),
+                    units,
+                )
+            )
+    if len(panels) == 2:
+        return (tuple(panels),)
+    ar, ai, br, bi = panels
+    return contractions(ar, br, ai, bi)
 
 
 @cache
@@ -368,7 +611,7 @@ def _check_words(result: np.ndarray, planes: np.ndarray, rows: tuple, cols: tupl
 
     exact = garner(planes)
     for i, j in np.ndindex(result.shape):
-        expected = round_binary64(int(exact[i, j]), rows[i] + cols[j])
+        expected = round_binary64(int(exact[i, j]), int(rows[i]) + int(cols[j]))
         if result[i, j].tobytes() != np.float64(expected).tobytes():
             raise ArithmeticError(f"Metal Garner disagrees with CPU at ({i}, {j})")
 
@@ -396,20 +639,32 @@ def _pair_words(g: Geometry, planes: list, units: list, sign: int):
     return words
 
 
-def _planes(g: Geometry, a: Panel, b: Panel, rows: slice, cols: slice):
+def _planes(g: Geometry, a: _DevicePanel, b: _DevicePanel, rows: slice, cols: slice):
     """Keep at most one input slab and the two merge buffers live."""
     import mlx.core as mx
 
     height, width = g.padded
-    merged = mx.array(np.zeros((g.planes, height, width), dtype=np.uint8))
+    merged = None
     for block, depth in g.slabs():
-        lhs = np.zeros((g.planes, height, depth), dtype=np.int8)
-        rhs = np.zeros((g.planes, depth, width), dtype=np.int8)
-        a.encode(rows, block, lhs)
-        b.encode(cols, block, rhs.transpose(0, 2, 1))
-        raw, merged = _multiply_slab(g, mx.array(lhs), mx.array(rhs), merged)
+        lhs = a.encode(rows, block, depth, g)
+        rhs = b.encode(cols, block, depth, g)
+        if g.slab_count == 1:
+            tile = 64 if width % 64 == 0 else 32
+            (merged,) = kernel(FUSED[tile])(
+                inputs=[lhs, rhs, mx.array(g.dimensions(depth))],
+                output_shapes=[(g.planes, height, width)],
+                output_dtypes=[mx.uint8],
+                grid=(128 * (width // tile), height // 64, g.planes),
+                threadgroup=GROUP,
+                stream=mx.gpu,
+            )
+            return merged
+        if merged is None:
+            merged = mx.zeros((g.planes, height, width), dtype=mx.uint8)
+        raw, merged = _multiply_slab(g, lhs, rhs, merged)
         del raw, lhs, rhs
-        mx.eval(merged)
+        if block.stop < g.k:
+            mx.eval(merged)
     return merged
 
 
@@ -430,8 +685,10 @@ def _component(
     m, n = out.shape
     planes, units = [], []
     for (a, b), prefix in zip(pairs, prefixes, strict=True):
-        g = Geometry(m, n, a.values.shape[1], prefix)
+        g = Geometry(m, n, a.k, prefix)
         planes.append(_planes(g, a, b, rows, cols))
+        if len(pairs) == 2 and len(planes) == 1:
+            mx.eval(planes[0])
         units.append((a.exponents[rows], b.exponents[cols]))
     if len(pairs) == 1:
         words = _reconstruct(g, planes[0], *units[0])
@@ -447,7 +704,9 @@ def _component(
             _check_words(out, np.asarray(planes[0])[:, :m, :n], *units[0])
         else:
             products = [
-                Product(garner(np.asarray(p)[:, :m, :n]), *u)
+                Product(
+                    garner(np.asarray(p)[:, :m, :n]), tuple(map(int, u[0])), tuple(map(int, u[1]))
+                )
                 for p, u in zip(planes, units, strict=True)
             ]
             if combine(*products, sign=sign).tobytes() != out.tobytes():
@@ -464,14 +723,15 @@ def metal_product(
     m, k = a.shape
     n = b.shape[1]
     Geometry(1, 1, k, 14 if allow_14 else 16).admit(host, MAX_WORKSPACE)
-    ar, br = Panel.inspect(a.real), Panel.inspect(b.real.T)
-    pairs = ((ar, br),)
-    if a.dtype.kind == "c":
-        pairs = contractions(ar, br, Panel.inspect(a.imag), Panel.inspect(b.imag.T))
+    inputs = input_usage(m, n, k, a.dtype.kind == "c")
+    budget = min(workspace, MAX_WORKSPACE, host.recommended_bytes // 10)
+    if inputs.peak_bytes >= budget:
+        raise MemoryError("Resident binary64 inputs exceed the workspace budget")
+    pairs = _panels(a, b)
     prefixes = tuple(choose_prefix(x.width, y.width, k, allow_14=allow_14) for x, y in pairs)
     if None in prefixes:
         raise OverflowError("GPU CRT capacity exceeded. Use the certified CPU path")
-    plan = plan_workspace(m, n, k, prefixes, host, workspace)
+    plan = plan_workspace(m, n, k, prefixes, host, budget - inputs.peak_bytes)
     result = np.empty((m, n), dtype=a.dtype)
     for rows, cols in plan.tiles():
         out = result[rows, cols]
@@ -485,6 +745,8 @@ def metal_product(
         prefixes,
         (k + SLAB_K - 1) // SLAB_K,
         tiles=plan.tile_count,
-        peak_bytes=usage.peak_bytes,
-        copy_bytes=usage.copy_bytes,
+        peak_bytes=usage.peak_bytes + inputs.peak_bytes,
+        copy_bytes=usage.copy_bytes
+        + inputs.copy_bytes
+        + sum(v.nbytes for v in (a, b) if not v.flags.c_contiguous),
     )

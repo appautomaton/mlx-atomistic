@@ -17,7 +17,7 @@ from mlx_atomistic._ozaki.packing import Panel, centered_residues, scale_rows
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware
 from mlx_atomistic._ozaki.reference import garner
 from mlx_atomistic._ozaki.tiles import Geometry
-from mlx_atomistic._ozaki.workspace import plan_workspace, tile_usage
+from mlx_atomistic._ozaki.workspace import input_usage, plan_workspace, tile_usage
 from scripts import benchmark_ozaki as bench
 
 _HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
@@ -50,10 +50,10 @@ def test_streamed_memory_accounting_and_index_limits():
     assert plan.usage.peak_bytes <= plan.budget == MAX_WORKSPACE
     area = 64 * 32
     usage = tile_usage(3, 7, SLAB_K + 1, (16,))
-    assert usage.peak_bytes == 16 * (96 * SLAB_K + 6 * area) + 16
-    assert usage.copy_bytes == 16 * (96 * (SLAB_K + 64) + area) + 32 + 400 + 3 * 7 * 8
+    assert usage.peak_bytes == 16 * (96 * SLAB_K + 6 * area) + 112 + 8 * area + 400
+    assert usage.copy_bytes == 2 * 112 + 400 + 3 * 7 * 8
     pair = tile_usage(3, 7, SLAB_K + 1, (16,) * 4)
-    assert pair.peak_bytes == usage.peak_bytes + 16 * area
+    assert pair.peak_bytes == usage.peak_bytes + 16 * area + 788 - 400
     assert pair.copy_bytes == 4 * (usage.copy_bytes - 400 - 3 * 7 * 8) + 2 * (788 + 3 * 7 * 8)
     assert usage.peak_bytes == Geometry(3, 7, SLAB_K + 1, 16).scratch_bytes
     with pytest.raises(ValueError):
@@ -119,14 +119,39 @@ def test_alignment_with_distant_bits_and_exact_cancellation(sign):
 
 @pytest.fixture
 def cpu_buffers(monkeypatch):
-    """Exercise the real launch wrappers with CPU stand-ins for all four kernels."""
+    """Exercise the real launch wrappers with CPU stand-ins for the GPU kernels."""
     import mlx.core as mx
 
     def factory(spec):
         def run(**kwargs):
             inputs = [np.asarray(x) for x in kwargs["inputs"]]
             dims = inputs[-1]
-            if spec is metal.TILE:
+            if spec is metal.SCAN or spec is metal.PACK:
+                count, k, parts, column = dims if spec is metal.SCAN else dims[[2, 3, 8, 7]]
+                data = inputs[0].view(np.float64)[: count * k * parts]
+                shape = (k, count, parts) if column else (count, k, parts)
+                values = data.reshape(shape)
+                if column:
+                    values = values.transpose(1, 0, 2)
+                result = np.zeros(kwargs["output_shapes"][0], dtype=np.int32)
+                if spec is metal.SCAN:
+                    for part in range(parts):
+                        panel = Panel.inspect(values[:, :, part])
+                        offset = 3 * part * count
+                        result[offset : offset + count] = panel.exponents
+                        result[offset + count : offset + 2 * count] = panel.width
+                else:
+                    outer, start, stop = map(int, dims[4:7])
+                    part = int(dims[9])
+                    result = result.astype(np.int8)
+                    dest = result.transpose(0, 2, 1) if column else result
+                    panel = Panel.inspect(values[:, :, part])
+                    panel.encode(slice(outer, stop), slice(start, start + dest.shape[2]), dest)
+            elif spec in metal.FUSED.values():
+                mods = np.array(MODULI[: dims[3]])[:, None, None]
+                raw = inputs[0].astype(np.int32) @ inputs[1].astype(np.int32)
+                result = (raw % mods).astype(np.uint8)
+            elif spec is metal.TILE:
                 result = inputs[0].astype(np.int32) @ inputs[1].astype(np.int32)
             elif spec is metal.REDUCE:
                 mods = np.array(MODULI[: dims[3]])[:, None, None]
@@ -160,7 +185,8 @@ def test_outer_tiles_with_host_stand_ins(cpu_buffers, complex_data):
     if complex_data:
         a = a + 1j * rng.integers(-7, 7, a.shape) * 2**-30
         b = b + 1j * rng.integers(-7, 7, b.shape)
-    budget = tile_usage(1, 1, 7, (16,) * (4 if complex_data else 1)).peak_bytes
+    inputs = input_usage(65, 35, 7, complex_data)
+    budget = inputs.peak_bytes + tile_usage(1, 1, 7, (16,) * (4 if complex_data else 1)).peak_bytes
     out, info = gemm(
         a.conj().T,
         b.T,
@@ -172,8 +198,10 @@ def test_outer_tiles_with_host_stand_ins(cpu_buffers, complex_data):
         check_garner=True,
     )
     assert info.tiles == 4 and info.peak_bytes == budget
-    plan = plan_workspace(65, 35, 7, info.prefixes, _HOST, budget)
-    assert info.copy_bytes == plan.usage.copy_bytes + (a.nbytes if complex_data else 0)
+    plan = plan_workspace(65, 35, 7, info.prefixes, _HOST, budget - inputs.peak_bytes)
+    # Conjugating the transposed view copies the operand once.
+    staging = a.nbytes if complex_data else 0
+    assert info.copy_bytes == plan.usage.copy_bytes + inputs.copy_bytes + staging
     _assert_samples(a, b, out)
     assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
 
@@ -205,9 +233,8 @@ def _over_capacity():
     return a[None], b[:, None]
 
 
-def test_over_capacity_never_starts_a_partial_product(monkeypatch):
-    monkeypatch.setattr(metal, "hardware", lambda: _HOST)
-    monkeypatch.setattr(metal, "kernel", lambda *_: pytest.fail("unexpected kernel"))
+def test_over_capacity_never_starts_a_partial_product(monkeypatch, cpu_buffers):
+    monkeypatch.setattr(metal, "_planes", lambda *_: pytest.fail("unexpected product"))
     a, b = _over_capacity()
     with pytest.raises(OverflowError, match="capacity"):
         gemm(a, b, backend="gpu")
@@ -341,7 +368,10 @@ def test_outer_tiled_gpu_product(gpu, complex_data):
     if complex_data:
         a = a + 1j * a[::-1] * 2**-30
         b = b + 1j * b[:, ::-1]
-    budget = tile_usage(1, 1, 67, (16,) * (4 if complex_data else 1)).peak_bytes
+    budget = (
+        input_usage(129, 71, 67, complex_data).peak_bytes
+        + tile_usage(1, 1, 67, (16,) * (4 if complex_data else 1)).peak_bytes
+    )
     out, info = gemm(a, b, workspace=budget, backend="gpu", check_garner=True, return_info=True)
     assert info.tiles == 9 and info.peak_bytes <= budget
     assert out.tobytes() == gemm(a, b, precision="certified").tobytes()
