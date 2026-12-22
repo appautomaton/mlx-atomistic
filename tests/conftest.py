@@ -61,3 +61,20 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(skip_gpu)
         if not run_perf and item.get_closest_marker("perf"):
             item.add_marker(skip_perf)
+
+
+@pytest.fixture
+def ozaki_gpu():
+    """Run explicit Ozaki tests only on a recognized Apple10 Metal 4 device."""
+    from mlx_atomistic._ozaki import metal
+    from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+    from mlx_atomistic._ozaki.tiles import Geometry
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal unavailable")
+    with mx.stream(mx.gpu):
+        host = metal.hardware()
+        if host.apple_family != 10 or host.macos_major < 26:
+            pytest.skip("Ozaki requires a recognized Apple10 Metal 4 device")
+        Geometry(1, 1, 1, 16).admit(host, MAX_WORKSPACE)
+        yield mx
