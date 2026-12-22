@@ -34,11 +34,12 @@ Local equivalent of the required pull-request lane:
 uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
 ```
 
-GitHub Actions runs this command on `ubuntu-22.04` with the `mlx-cpu` extra.
-The workflow pins `ubuntu-22.04` because its `g++-11` compiles `mlx-cpu`
-runtime CPU kernels cleanly, whereas `ubuntu-24.04` ships `g++-13` and rejects
-them (`ml-explore/mlx#2281`). Hosted macOS virtual machines cannot run the MLX
-suite because Metal initialization aborts without a GPU (`ml-explore/mlx#3148`).
+GitHub Actions runs this command on `ubuntu-24.04` with the `mlx-cpu` extra.
+The workflow targets `ubuntu-24.04` because `mlx-cpu >= 0.33.0` ships
+`manylinux_2_39` wheels (`glibc >= 2.39`) and resolves the earlier `g++-13`
+CPU preamble issue (`ml-explore/mlx#2281`, `#3463`, `#4999`). Hosted macOS
+virtual machines cannot run the MLX suite because Metal initialization aborts
+without a GPU (`ml-explore/mlx#3148`).
 The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 

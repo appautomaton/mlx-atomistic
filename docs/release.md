@@ -8,10 +8,10 @@ metadata.
 ## Verification Gates
 
 Routine CI and release wheel verification target Python 3.13.12 on Linux
-`ubuntu-22.04` with the `mlx-cpu` extra (`g++-11` compiles `mlx-cpu` runtime
-kernels cleanly, whereas `ubuntu-24.04` ships `g++-13` and hosted macOS VMs
-lack a Metal GPU). Run the full build, lint, docs-sync, test, and wheel checks
-from the repository root:
+`ubuntu-24.04` with the `mlx-cpu` extra (`mlx-cpu >= 0.33.0` requires
+`manylinux_2_39` / `glibc >= 2.39`, and hosted macOS VMs lack a Metal GPU). Run
+the full build, lint, docs-sync, test, and wheel checks from the repository
+root:
 
 ```bash
 RELEASE_DIST=/tmp/mlx-atomistic-release-dist

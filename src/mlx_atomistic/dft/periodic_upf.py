@@ -168,10 +168,12 @@ class _UPFRadialSplineTable:
         safe_g2 = mx.where(nonzero, g2, mx.ones_like(g2))
         safe_q = mx.sqrt(safe_g2)
         q = mx.where(nonzero, safe_q, mx.zeros_like(safe_q))
-        idx = mx.clip(
-            mx.floor(q * self.inv_dq).astype(mx.int32),
-            0,
-            self.n_intervals - 1,
+        idx = mx.stop_gradient(
+            mx.clip(
+                mx.floor(q * self.inv_dq).astype(mx.int32),
+                0,
+                self.n_intervals - 1,
+            )
         )
         t = q - idx.astype(mx.float32) * self.dq
         sr = mx.take(self.local_c0_mx, idx) + t * (
@@ -233,10 +235,12 @@ class _UPFRadialSplineTable:
             or self.proj_c3_mx is None
         ):
             raise RuntimeError("UPF nonlocal spline table is not initialized")
-        idx = mx.clip(
-            mx.floor(q * self.inv_dq).astype(mx.int32),
-            0,
-            self.n_intervals - 1,
+        idx = mx.stop_gradient(
+            mx.clip(
+                mx.floor(q * self.inv_dq).astype(mx.int32),
+                0,
+                self.n_intervals - 1,
+            )
         )
         t = q - idx.astype(mx.float32) * self.dq
         c0 = mx.take(self.proj_c0_mx, idx, axis=1)
