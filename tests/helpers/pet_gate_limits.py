@@ -111,3 +111,54 @@ P9_SEED = 20261222
 P9_XS_SAMPLE = 6_000
 P9_RESAMPLES = 2_000
 P9_XS_PUBLISHED = (15.01, 71.64)  # meV/atom, meV/Angstrom, arXiv 2603.02089 v3, Table IV
+
+# Gates of S and M. This part was frozen before any trained S or M parameter was read. Timing
+# pilots with random weights chose the number of directions, the P8 plan and the P9 samples.
+# Gates P0, P3, P5 and P6 keep the limits above. PET now avoids TF32 itself, so the Metal gates
+# of all sizes run with and without MLX_ENABLE_TF32=0.
+S, M = "pet-mad-s-v1.6.0", "pet-mad-m-v1.6.0"
+
+# Gate P0. The numbers come from the metadata of the two files.
+P0_GROUPS = {
+    S: {
+        "energy": (110, 99_994_432),
+        "direct": (24, 3_702_880),
+        "uncertainty": (12, 9_699_340),
+        "scale": (14, 17_284),
+    },
+    M: {
+        "energy": (167, 426_213_184),
+        "direct": (24, 8_306_784),
+        "uncertainty": (12, 19_267_596),
+        "scale": (14, 17_284),
+    },
+}
+P0_FP32_VALUES = {S: 24_998_402, M: 106_553_090}
+
+# Gates P3 and P6. No upstream values exist for S and M, so the oracle is the reference. It
+# gives every single atom energy, and derivatives along random directions with entries of plus
+# or minus one instead of every component. A direction moves all atoms or strains the cell. Its
+# error is the error of the sum of all components with these signs, at the P3 limits.
+DIRECTIONS = 4
+DIRECTION_SEED = 20261222
+
+# Gates P4 and P7. The reference is the MLX model in FP64 on the CPU, which P3 checks. Order of
+# the limits: eV/atom, eV/Angstrom, eV/Angstrom^3. Repeated calls on Metal must agree within one
+# tenth of them, and the energy limit then holds for each single atom.
+FP32_LIMITS = {S: (2e-5, 2e-3, 2e-4), M: (5e-5, 3e-3, 3e-4)}
+
+# Gate P8. The method, the start, the drift bound and the ratio are the same as for XS. The
+# time steps are longer, because one step costs more. The pilot covers the same time as for XS.
+P8_SIZES_TIME_STEPS = (0.004, 0.002)  # ps
+P8_SIZES_PILOT_STEPS = 250
+P8_SIZES_RUN_SECONDS = 220.0
+P8_SIZES_PICOSECONDS = (2, 10)
+P8_SIZES_BLOCKS = 10
+
+# Gate P9 is required for S and M. The published force error must lie inside the 95% interval of
+# the sample, and half the width of this interval must be at most P9_HALF_WIDTH times the
+# published value. A wider interval gives no verdict. The energy error is only reported. The
+# samples start at the same place of the same permutation as for XS.
+P9_SAMPLE = {S: 4_000, M: 1_500}
+P9_PUBLISHED = {S: (9.62, 41.65), M: (8.10, 29.73)}  # meV/atom, meV/Angstrom, same table
+P9_HALF_WIDTH = 0.10

@@ -25,8 +25,10 @@ from mlx_atomistic.mlip_weights import (
 )
 from mlx_atomistic.pet import PETConfig
 from mlx_atomistic.pet_weights import (
+    _DIRECT_OUTPUTS,
     PET_CHECKPOINTS,
     _energy_shapes,
+    _head_shapes,
     export_pet_package,
     load_pet_checkpoint,
     load_pet_package,
@@ -142,6 +144,21 @@ def test_settings_predict_the_parameter_count_of_every_size(changes, values, tot
     assert 4 * count + 8 * 103 == total
 
 
+@pytest.mark.parametrize("name", sorted(PET_CHECKPOINTS))
+def test_every_entry_has_the_totals_that_its_settings_imply(name):
+    entry = PET_CHECKPOINTS[name]
+    config = PETConfig.from_settings(entry.settings, entry.atomic_types)
+    energy = [4 * math.prod(shape) for shape in _energy_shapes(config).values()]
+    # The energy group also holds the table from atomic number to row, 103 values of 8 bytes.
+    assert entry.groups["energy"] == (len(energy) + 1, sum(energy) + 8 * 103)
+    heads = [
+        4 * math.prod(shape)
+        for output, components in _DIRECT_OUTPUTS.items()
+        for shape in _head_shapes(config, output, components).values()
+    ]
+    assert entry.groups["direct"] == (len(heads), sum(heads))
+
+
 def test_synthetic_shapes_match_written_numbers():
     # Edge width 24, node width 40, readout width 18, feed-forward width 28, 4 elements.
     shapes = _energy_shapes(synthetic.synthetic_weights().config)
@@ -243,10 +260,11 @@ def test_pins_cannot_be_replaced_by_a_caller(register):
         "destination",
         "checkpoint",
     ]
-    with pytest.raises(ValueError, match="byte size mismatch"):
-        load_pet_checkpoint(path)
+    for name in PET_CHECKPOINTS.keys() - {synthetic.NAME}:
+        with pytest.raises(ValueError, match="byte size mismatch"):
+            load_pet_checkpoint(path, name)
     with pytest.raises(ValueError, match="unknown checkpoint"):
-        load_pet_checkpoint(path, "pet-mad-s-v1.6.0")
+        load_pet_checkpoint(path, "pet-mad-s-v1.5.0")
     payload = bytearray(path.read_bytes())
     payload[-1] ^= 1
     path.write_bytes(payload)

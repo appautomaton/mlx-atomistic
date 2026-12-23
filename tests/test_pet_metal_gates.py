@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 
 import mlx.core as mx
 import numpy as np
@@ -25,7 +26,7 @@ from scipy.stats import linregress
 from mlx_atomistic._metal_precision import _uses_block_matmul, matmul_fp32
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import SimulationConfig, simulate_nve
-from mlx_atomistic.pet import PETForceTerm
+from mlx_atomistic.pet import PETForceTerm, PETModel
 from mlx_atomistic.pet_weights import load_pet_checkpoint
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
@@ -47,6 +48,7 @@ from tests.test_pet_gates import (
 )
 
 MAD_FILE = ROOT / "results/models/mad_1_6_r2scan/mad-1.6-r2scan-test.xyz"
+CACHE_BYTES = 8_000_000_000
 
 
 @pytest.fixture(scope="module")
@@ -61,14 +63,26 @@ def clock():
     return start_clock()
 
 
-@pytest.fixture
-def metal(monkeypatch):
-    """Run the whole test on Metal."""
+@contextmanager
+def capped_metal(monkeypatch):
+    """Make Metal the default device and limit the memory that MLX keeps for reuse."""
     with metal_device(monkeypatch):
         assert mx.default_device() == mx.gpu
         # MLX reads the variable once, so this shows the mode of the whole process.
         assert not (_uses_block_matmul() and os.environ.get("MLX_ENABLE_TF32") == "0")
         print(f"\nMLX rounds plain matrix products to TF32: {_uses_block_matmul()}")
+        # MLX keeps the buffers of every array shape. Without a cap this can fill the memory.
+        previous = mx.set_cache_limit(CACHE_BYTES)
+        try:
+            yield
+        finally:
+            mx.set_cache_limit(previous)
+            mx.clear_cache()
+
+
+@pytest.fixture
+def metal(monkeypatch):
+    with capped_metal(monkeypatch):
         yield
 
 
@@ -161,10 +175,12 @@ def test_reader_keeps_the_requested_order(tmp_path):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("tokens", [1, 17, 32, 33, 129])
-def test_attention_products_stay_in_fp32(metal, tokens):
+@pytest.mark.parametrize(
+    ("tokens", "width"), [(1, 16), (17, 48), (32, 32), (33, 16), (65, 32), (129, 48)]
+)
+def test_attention_products_stay_in_fp32(metal, tokens, width):
     """Check the products of attention and their gradients against FP64."""
-    arrays = np.random.default_rng(tokens).standard_normal((4, 6, 8, tokens, 32))
+    arrays = np.random.default_rng(tokens).standard_normal((4, 6, 8, tokens, width))
     query, key, value, factor = arrays.astype(np.float32)
 
     def total(query, key, value):
@@ -220,7 +236,19 @@ def test_gate_p7_metal_single_atom_energies(weights, clock, metal):
 @pytest.mark.data
 @pytest.mark.gpu
 def test_gate_p7_array_widths_and_repeated_calls(weights, clock, metal):
-    """Check that array widths and repetition do not change the result on Metal."""
+    check_array_widths(
+        weights,
+        clock,
+        (limits.P4_ENERGY_PER_ATOM, limits.P4_FORCE, limits.P4_STRESS),
+        (limits.P7_REPEAT_ENERGY_PER_ATOM, limits.P7_REPEAT_FORCE, limits.P7_REPEAT_STRESS),
+    )
+
+
+def check_array_widths(weights, clock, width_limits, repeat_limits):
+    """Check that array widths and repetition do not change the result on Metal.
+
+    The limits are for single atom energies, forces, and stress.
+    """
     rows, grown, identical = [], 0, 0
     items = [item for item, *_ in read_references()]
     for item in items:
@@ -258,12 +286,9 @@ def test_gate_p7_array_widths_and_repeated_calls(weights, clock, metal):
     worst = report("P7 Metal, array widths and repeated calls", rows, clock)
     print(f"  capacity grew in {grown} cases, {identical} of {len(items)} cases repeat bit by bit")
     assert grown
-    assert worst["array width, single atom energy"] <= limits.P4_ENERGY_PER_ATOM
-    assert worst["array width, force"] <= limits.P4_FORCE
-    assert worst["array width, stress"] <= limits.P4_STRESS
-    assert worst["repeated call, single atom energy"] <= limits.P7_REPEAT_ENERGY_PER_ATOM
-    assert worst["repeated call, force"] <= limits.P7_REPEAT_FORCE
-    assert worst["repeated call, stress"] <= limits.P7_REPEAT_STRESS
+    for index, name in enumerate(("single atom energy", "force", "stress")):
+        assert worst[f"array width, {name}"] <= width_limits[index], name
+        assert worst[f"repeated call, {name}"] <= repeat_limits[index], name
 
 
 # --- P8 -------------------------------------------------------------------------------------
@@ -349,33 +374,46 @@ def run_silicon(term, cell, positions, velocities, time_step, steps, check_time)
 @pytest.mark.data
 @pytest.mark.gpu
 def test_gate_p8_energy_conservation(weights, clock, metal, tmp_path):
+    check_energy_conservation(
+        weights,
+        clock,
+        tmp_path,
+        time_steps=limits.P8_TIME_STEPS,
+        pilot_steps=limits.P8_PILOT_STEPS,
+        run_seconds=limits.P8_RUN_SECONDS,
+        picoseconds=limits.P8_PICOSECONDS,
+        blocks=limits.P8_BLOCKS,
+    )
+
+
+def check_energy_conservation(
+    weights, clock, folder, *, time_steps, pilot_steps, run_seconds, picoseconds, blocks
+):
     """Check the drift of the total energy and the order of the integration error."""
     lattice, matrix = silicon_cube(2)
     count, cell = len(lattice), Cell(matrix)
     term = PETForceTerm(weights, np.full(count, SILICON))
     start = thermal_velocities(count, SILICON_MASS, limits.P8_VELOCITY_TEMPERATURE, limits.P8_SEED)
-    long_step = limits.P8_TIME_STEPS[0]
+    long_step = time_steps[0]
 
     def pilot_time():
         if clock() > limits.P8_PILOT_SECONDS:
             pytest.fail("no verdict: the pilot reached its time limit")
 
-    state, rows, _ = run_silicon(
-        term, cell, lattice, start, long_step, limits.P8_PILOT_STEPS, pilot_time
-    )
+    state, rows, _ = run_silicon(term, cell, lattice, start, long_step, pilot_steps, pilot_time)
     half = len(rows) // 2
     steps = (rows[-1, 0] - rows[half, 0]) / long_step
     seconds = (rows[-1, 3] - rows[half, 3]) / steps
-    each_ps = sum(1.0 / step for step in limits.P8_TIME_STEPS) * seconds
-    shortest, longest = limits.P8_PICOSECONDS
-    length = min(longest, int(limits.P8_RUN_SECONDS / each_ps))
+    each_ps = sum(1.0 / step for step in time_steps) * seconds
+    shortest, longest = picoseconds
+    length = min(longest, int(run_seconds / each_ps))
     print(f"\nP8 pilot: {1e3 * seconds:.1f} ms per step, run length {length} ps, {clock():.0f} s")
     if length < shortest:
         pytest.fail("no verdict: the shortest run does not fit in the time limit")
 
     positions, velocities = np.array(state.positions), np.array(state.velocities)
     bounds, spreads = [], []
-    for time_step in limits.P8_TIME_STEPS:
+    for time_step in time_steps:
         rebuilds = term._graphs.rebuild_count
         _, rows, widths = run_silicon(
             term, cell, positions, velocities, time_step, round(length / time_step), clock
@@ -383,8 +421,8 @@ def test_gate_p8_energy_conservation(weights, clock, metal, tmp_path):
         rebuilds = term._graphs.rebuild_count - rebuilds
         moments, potential, kinetic, _ = rows.T
         assert np.isfinite(rows).all()
-        np.save(tmp_path / f"p8-{1e3 * time_step:.0f}fs.npy", rows)
-        slope, bound, spread = fit_drift(moments, potential + kinetic, limits.P8_BLOCKS)
+        np.save(folder / f"p8-{1e3 * time_step:.0f}fs.npy", rows)
+        slope, bound, spread = fit_drift(moments, potential + kinetic, blocks)
         bounds.append(bound / count)
         spreads.append(spread)
         temperature = kinetic.mean() / (1.5 * (count - 1) * BOLTZMANN_CONSTANT_KJ_MOL_K)
@@ -408,16 +446,27 @@ def test_gate_p8_energy_conservation(weights, clock, metal, tmp_path):
 
 @pytest.mark.data
 @pytest.mark.gpu
-def test_gate_p9_accuracy(weights, clock, metal):
-    """Report the errors against DFT for a fixed sample of the MAD-1.6 test set."""
+def test_gate_p9_accuracy(weights, clock, metal, monkeypatch):
+    check_accuracy(weights, clock, monkeypatch, limits.P9_XS_SAMPLE, limits.P9_XS_PUBLISHED)
+
+
+def check_accuracy(weights, clock, monkeypatch, size, published):
+    """Report the errors against DFT for a fixed sample of the MAD-1.6 test set.
+
+    Returns:
+        The mean error of the force components with its 95% interval, in meV/Angstrom.
+    """
     if not MAD_FILE.is_file():
         pytest.skip("mad-1.6-r2scan-test.xyz is not installed")
     assert MAD_FILE.stat().st_size == limits.P9_FILE_BYTES
     assert hashlib.sha256(MAD_FILE.read_bytes()).hexdigest() == limits.P9_FILE_SHA256
     order = np.random.default_rng(limits.P9_SEED).permutation(limits.P9_STRUCTURES)
-    places = order[: limits.P9_XS_SAMPLE]
+    places = order[:size]
     sample = read_labeled(MAD_FILE, places, limits.P9_STRUCTURES)
     types = np.array(weights.config.atomic_types)
+    # All terms share one model, because each new model copies all parameters.
+    model = PETModel(weights, solver="upstream")
+    monkeypatch.setattr("mlx_atomistic.pet.PETModel", lambda *_, **__: model)
     errors = []
     for item in sample:
         clock()
@@ -432,7 +481,7 @@ def test_gate_p9_accuracy(weights, clock, metal):
         )
     errors = 1e3 * np.array(errors)
     components = errors[:, 2] / 1e3
-    assert len(errors) == limits.P9_XS_SAMPLE
+    assert len(errors) == size
     assert np.isfinite(errors).all()
 
     def intervals(chosen):
@@ -448,14 +497,11 @@ def test_gate_p9_accuracy(weights, clock, metal):
     print(
         f"\nP9 on {len(errors)} structures with {int(components.sum() / 3)} atoms, {clock():.0f} s"
     )
-    for name, unit, (mean, low, high), published in zip(
-        ("energy", "force"),
-        ("meV/atom", "meV/Angstrom"),
-        intervals(everything),
-        limits.P9_XS_PUBLISHED,
-        strict=True,
+    results = list(intervals(everything))
+    for name, unit, (mean, low, high), paper in zip(
+        ("energy", "force"), ("meV/atom", "meV/Angstrom"), results, published, strict=True
     ):
-        print(f"  {name}: {mean:.2f} [{low:.2f}, {high:.2f}] {unit}, published {published}")
+        print(f"  {name}: {mean:.2f} [{low:.2f}, {high:.2f}] {unit}, published {paper}")
     groups = defaultdict(list)
     for index, item in enumerate(sample):
         groups[item.subset].append(index)
@@ -463,3 +509,4 @@ def test_gate_p9_accuracy(weights, clock, metal):
         chosen = np.isin(np.arange(len(errors)), members)
         (energy, *_), (force, *_) = intervals(chosen)
         print(f"    {subset:18s} {len(members):5d} structures  {energy:7.2f}  {force:7.2f}")
+    return results[1]

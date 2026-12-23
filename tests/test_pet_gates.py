@@ -9,6 +9,7 @@ import hashlib
 import json
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import mlx.core as mx
@@ -25,7 +26,7 @@ from mlx_atomistic.pet_weights import (
 )
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 from tests.helpers import pet_gate_limits as limits
-from tests.helpers.pet_numpy_oracle import PETOracle, read_structures
+from tests.helpers.pet_numpy_oracle import WORKERS, PETOracle, read_structures
 
 ROOT = Path(__file__).resolve().parents[1]
 XS = "pet-mad-xs-v1.6.0"
@@ -53,12 +54,16 @@ def checkpoint():
 
 
 def test_gate_p0_checkpoint(checkpoint, tmp_path):
+    check_checkpoint(checkpoint, XS, limits.P0_XS_GROUPS, limits.P0_XS_FP32_VALUES, tmp_path)
+
+
+def check_checkpoint(checkpoint, model, groups, values, tmp_path):
     start = time.perf_counter()
-    assert dict(PET_CHECKPOINTS[XS].groups) == limits.P0_XS_GROUPS
+    assert dict(PET_CHECKPOINTS[model].groups) == groups
     # Loading compares size, digest, versions, settings, names, shapes, types, and totals.
-    weights = load_pet_checkpoint(checkpoint, XS)
-    assert len(weights.arrays) == limits.P0_XS_GROUPS["energy"][0] - 1
-    assert sum(array.size for array in weights.arrays.values()) == limits.P0_XS_FP32_VALUES
+    weights = load_pet_checkpoint(checkpoint, model)
+    assert len(weights.arrays) == groups["energy"][0] - 1
+    assert sum(array.size for array in weights.arrays.values()) == values
 
     # Every parameter must equal one stored buffer of the file, byte for byte.
     with zipfile.ZipFile(checkpoint) as archive:
@@ -68,8 +73,8 @@ def test_gate_p0_checkpoint(checkpoint, tmp_path):
     assert len(digests) == len(weights.arrays)
     assert digests <= stored
 
-    export_pet_package(checkpoint, tmp_path / "first", XS)
-    export_pet_package(checkpoint, tmp_path / "second", XS)
+    export_pet_package(checkpoint, tmp_path / "first", model)
+    export_pet_package(checkpoint, tmp_path / "second", model)
     for name in ("artifact-manifest.json", "config.json", "model.safetensors"):
         assert (tmp_path / "first" / name).read_bytes() == (tmp_path / "second" / name).read_bytes()
     package = load_pet_package(tmp_path / "first")
@@ -298,18 +303,29 @@ SALT_MOVE = np.array([[0.0, 0.0, 0.0], [0.31, -0.17, 0.23]])
 # Positions of the far atom and of the second salt atom that put one edge at its radius.
 FAR_AT_RADIUS = 7.391285057157
 SALT_AT_RADIUS = 0.529934468780366
-DERIVATIVE_CASES = {
-    "dimer": ([6, 8], np.array([[0.0, 0.0, 0.0], [0.7, 0.6, 0.75]]), None),
-    "molecule": ([8, 1, 1], WATER, None),
-    "nearly isolated atom": ([8, 1, 1, 18], np.vstack([WATER, 6.7 * FAR]), None),
-    "far edge at its radius": ([8, 1, 1, 18], np.vstack([WATER, FAR_AT_RADIUS * FAR]), None),
-    "crystal": ([11, 17], SALT @ TRICLINIC, TRICLINIC),
-    "crystal edge at its radius": (
-        [11, 17],
-        (SALT + SALT_AT_RADIUS * SALT_MOVE) @ TRICLINIC,
-        TRICLINIC,
-    ),
-}
+
+
+def derivative_cases(far, salt, isolated=6.7):
+    """Return the systems of P5 and P6.
+
+    The distances in Angstrom belong to one model size. At ``isolated``, the last atom keeps
+    only edges with small weights. ``far`` and ``salt`` put one edge at its radius.
+    """
+    return {
+        "dimer": ([6, 8], np.array([[0.0, 0.0, 0.0], [0.7, 0.6, 0.75]]), None),
+        "molecule": ([8, 1, 1], WATER, None),
+        "nearly isolated atom": ([8, 1, 1, 18], np.vstack([WATER, isolated * FAR]), None),
+        "far edge at its radius": ([8, 1, 1, 18], np.vstack([WATER, far * FAR]), None),
+        "crystal": ([11, 17], SALT @ TRICLINIC, TRICLINIC),
+        "crystal edge at its radius": (
+            [11, 17],
+            (SALT + salt * SALT_MOVE) @ TRICLINIC,
+            TRICLINIC,
+        ),
+    }
+
+
+DERIVATIVE_CASES = derivative_cases(FAR_AT_RADIUS, SALT_AT_RADIUS)
 
 
 def smallest_gap(oracle, positions, cell):
@@ -337,6 +353,10 @@ def central_differences(energy, shape, steps):
 
 @pytest.mark.parametrize("solver", ["polished", "upstream"])
 def test_gate_p5_derivatives(weights, clock, solver):
+    check_derivatives(weights, clock, solver, DERIVATIVE_CASES)
+
+
+def check_derivatives(weights, clock, solver, cases):
     """Compare forces and all strain derivatives with differences of the energy.
 
     The limit holds for the polished mode. The upstream mode has a known error in its forces,
@@ -344,7 +364,7 @@ def test_gate_p5_derivatives(weights, clock, solver):
     """
     oracle = PETOracle(weights, "polished")
     rows = []
-    for name, (numbers, positions, cell) in DERIVATIVE_CASES.items():
+    for name, (numbers, positions, cell) in cases.items():
         if name.endswith("at its radius"):
             assert smallest_gap(oracle, positions, cell) < 0.1 * min(limits.P5_FORCE_STEPS)
         term = PETForceTerm(weights, numbers, solver=solver, dtype=mx.float64)
@@ -378,7 +398,38 @@ def test_gate_p5_derivatives(weights, clock, solver):
 
 
 def test_gate_p6_symmetry(weights, clock):
-    """Check that a change of the description does not change the result."""
+    check_symmetry(weights, clock, DERIVATIVE_CASES)
+
+
+def directional_errors(oracle, numbers, edges, found, count, rng, check=lambda: None):
+    """Compare derivatives with the oracle along random directions of plus and minus one.
+
+    Returns:
+        The largest error for moves of the atoms and for strains of the cell.
+    """
+    _, forces, strain = found
+    moves = rng.choice([-1.0, 1.0], (count, len(numbers), 3))
+    strains = rng.choice([-1.0, 1.0], (count, 3, 3))
+    directions = [move[edges.target] - move[edges.source] for move in moves]
+    directions += [edges.vector @ matrix for matrix in strains]
+
+    def derivative(direction):
+        check()
+        return oracle.derivative(numbers, edges, direction)
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        exact = np.array(list(pool.map(derivative, directions)))
+    along_moves = -np.sum(forces * moves, axis=(1, 2))
+    along_strains = np.sum(strain * strains, axis=(1, 2))
+    return largest(along_moves, exact[:count]), largest(along_strains, exact[count:])
+
+
+def check_symmetry(weights, clock, cases, directions=None):
+    """Check that a change of the description does not change the result.
+
+    With ``directions``, the oracle checks forces along this many random directions and not
+    each component.
+    """
     rng = np.random.default_rng(20261222)
     oracle = PETOracle(weights, "polished")
     items = [item for item, *_ in read_references()]
@@ -387,7 +438,7 @@ def test_gate_p6_symmetry(weights, clock):
         (item.numbers, item.positions, item.cell, item.pbc)
         for item in (items[index] for index in (1, 2, 4, 5, 7))
     ]
-    for numbers, positions, cell in DERIVATIVE_CASES.values():
+    for numbers, positions, cell in cases.values():
         matrix = np.eye(3) if cell is None else cell
         systems.append((np.array(numbers), positions, matrix, (cell is not None,) * 3))
     assert {sum(pbc) for *_, pbc in systems} == {0, 2, 3}
@@ -444,7 +495,13 @@ def test_gate_p6_symmetry(weights, clock):
             found = run(numbers, turned, cell @ matrix)
             edges = oracle.edges(turned, cell @ matrix, pbc)
             expected = oracle.atom_energies(numbers, edges, edges.vector).real
-            compare(f"{label} against oracle", found, expected, oracle.forces(numbers, edges))
+            if directions is None:
+                compare(f"{label} against oracle", found, expected, oracle.forces(numbers, edges))
+            else:
+                row[f"{label} against oracle, energy"] = largest(found[0], expected)
+                row[f"{label} against oracle, force"] = directional_errors(
+                    oracle, numbers, edges, found, directions, rng, clock
+                )[0]
             row[f"{label} changes the energy, no limit"] = abs(found[0].sum() - atoms.sum()) / count
         rows.append(row)
     worst = report("P6 FP64, polished mode", rows, clock)
