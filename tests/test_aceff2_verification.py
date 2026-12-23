@@ -160,7 +160,8 @@ def test_full_strength_layers_match_the_fp64_oracle(group, coulomb_cutoff):
 
     molecule = _load_json("charged_molecules.json")["molecules"]["acetate"]
     z = np.asarray(molecule["atomic_numbers"], dtype=np.int64)
-    pos = np.asarray(molecule["positions_angstrom"], dtype=np.float64)
+    # The oracle and the runtime read the same rounded inputs. Only the arithmetic differs.
+    pos = np.asarray(molecule["positions_angstrom"], dtype=np.float32).astype(np.float64)
     config, state = make_synthetic_tensornet2_fixture(
         seed=2,
         equivariance_invariance_group=group,
@@ -170,6 +171,7 @@ def test_full_strength_layers_match_the_fp64_oracle(group, coulomb_cutoff):
         standardize=False,
         scale=None,
     )
+    state = {name: value.astype(np.float32).astype(np.float64) for name, value in state.items()}
     charge = np.array([-1.0])
 
     def energy(settings, weights):

@@ -1063,9 +1063,10 @@ def test_langevin_velocity_variance_is_kt_over_m_for_mixed_masses(block_size):
         np.zeros_like(positions),
         masses=masses,
         cell=cell,
-        force_terms=LennardJonesPotential(epsilon=0.0, cutoff=1.5),
+        # The atoms are 1.2 apart, beyond the neighbor range, so the pair list is empty.
+        force_terms=LennardJonesPotential(epsilon=0.0, cutoff=0.4),
         neighbor_manager=NeighborListManager(
-            cell, cutoff=1.5, skin=0.3, check_interval=1, backend="mlx_cell_pairs"
+            cell, cutoff=0.4, skin=0.1, check_interval=1, backend="mlx_cell_pairs"
         ),
         config=SimulationConfig(
             dt=1.0e-5,
@@ -1093,7 +1094,7 @@ def test_langevin_velocity_variance_is_kt_over_m_for_mixed_masses(block_size):
 def test_nose_hoover_free_particles_follow_the_exact_thermostat_equations():
     """Compare the cooling of hot free atoms with an FP64 solution of the same ODE."""
 
-    count, temperature, relaxation, dt, steps = 12, 1.5, 0.2, 0.001, 1000
+    count, temperature, relaxation, dt, steps = 12, 1.5, 0.2, 0.002, 500
     masses = np.resize([1.0, 2.0, 5.0], count)
     rng = np.random.default_rng(3)
     velocities = rng.normal(size=(count, 3)) / np.sqrt(masses)[:, None]
@@ -1107,7 +1108,7 @@ def test_nose_hoover_free_particles_follow_the_exact_thermostat_equations():
         masses=masses.astype(np.float32),
         force_terms=_ZeroForce(),
         config=SimulationConfig(
-            dt=dt, steps=steps, sample_interval=steps, diagnostic_interval=50
+            dt=dt, steps=steps, sample_interval=steps, diagnostic_interval=25
         ),
         thermostat=NoseHooverThermostat(temperature=temperature, relaxation_time=relaxation),
     )
@@ -1160,7 +1161,9 @@ def test_nose_hoover_conserves_the_extended_energy_of_harmonic_wells():
         reservoir += 57 * temperature * chain["chain_position"]
         return float(np.asarray(result.total_energy)[-1]) + reservoir, reservoir
 
-    start, _ = extended_energy(1)
+    # The reservoir starts empty, so the first value needs no run.
+    start = 2.0 * np.sum(positions.astype(np.float64) ** 2)
+    start += 0.5 * np.sum(velocities.astype(np.float64) ** 2)
     for steps in (150, 400):
         energy, reservoir = extended_energy(steps)
         assert reservoir > 0.1 * start

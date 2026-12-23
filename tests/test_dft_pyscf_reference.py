@@ -80,7 +80,8 @@ def _solve(system, reference, start=None):
         config=PeriodicSCFConfig(
             max_iterations=60,
             density_tolerance=1.0e-6,
-            energy_tolerance=1.0e-7,
+            # FP32 energies near 8 hartree cannot settle much below 1e-7.
+            energy_tolerance=5.0e-7,
             orbital_tolerance=5.0e-6,
             davidson=PeriodicDavidsonConfig(
                 max_iterations=60, tolerance=2.0e-6, max_subspace_size=32
@@ -98,6 +99,11 @@ def solution(silicon, reference):
     return _solve(silicon, reference)
 
 
+@pytest.fixture(scope="module")
+def forces(silicon, solution):
+    return np.asarray(periodic_scf_forces(silicon, solution).forces, dtype=np.float64)
+
+
 def test_reference_belongs_to_the_current_generator(reference):
     """Run the generator again after any change to it."""
 
@@ -107,7 +113,7 @@ def test_reference_belongs_to_the_current_generator(reference):
 
 def test_scf_energy_terms_and_eigenvalues_match_the_independent_solution(solution, reference):
     # One owner stands for both k-points of the pair.
-    (owner,) = solution._owned_kpoints
+    (owner,) = solution.owned_kpoints
     assert (owner.weight, owner.integration_weight) == (0.5, 1.0)
     expected = reference["energy_hartree"]
     assert solution.total_energy == pytest.approx(expected["total"], abs=ENERGY_LIMIT_HARTREE)
@@ -123,19 +129,15 @@ def test_scf_energy_terms_and_eigenvalues_match_the_independent_solution(solutio
         )
 
 
-def test_forces_match_energy_differences_of_the_independent_solution(
-    silicon, solution, reference
-):
-    forces = np.asarray(periodic_scf_forces(silicon, solution).forces, dtype=np.float64)
+def test_forces_match_energy_differences_of_the_independent_solution(forces, reference):
     expected = np.array(reference["forces_hartree_per_bohr"])
     assert np.abs(expected).max() > 1000.0 * FORCE_LIMIT_HARTREE_BOHR
     np.testing.assert_allclose(forces, expected, rtol=0.0, atol=FORCE_LIMIT_HARTREE_BOHR)
 
 
-def test_force_is_the_derivative_of_the_runtime_energy(silicon, solution, reference):
+def test_force_is_the_derivative_of_the_runtime_energy(silicon, solution, forces, reference):
     """Move one atom along its force and difference the energy of this runtime."""
 
-    forces = np.asarray(periodic_scf_forces(silicon, solution).forces, dtype=np.float64)
     direction = np.zeros_like(forces)
     direction[0] = forces[0] / np.linalg.norm(forces[0])
     positions = np.array(reference["positions_bohr"])
