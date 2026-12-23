@@ -30,7 +30,8 @@ _QC_CACHE_WORKING_SET_FRACTION = 0.125
 def _effective_qc_allocator_limits() -> tuple[int, int]:
     """Compute physical-RAM-aware Metal memory and cache limits for QC."""
 
-    working_set = _metal_working_set_bytes()
+    with mx.stream(mx.gpu):
+        working_set = _metal_working_set_bytes()
     memory_limit = _bounded_metal_limit_bytes(
         cap_bytes=_QC_MEMORY_LIMIT_BYTES,
         fraction=_QC_MEMORY_WORKING_SET_FRACTION,
@@ -83,6 +84,16 @@ def _require_nonneg_int(value: object, name: str) -> int:
     return out
 
 
+def ensure_metal_fp32_available() -> int | None:
+    """Validate that a Metal GPU device is available for FP32 RI-MP2."""
+
+    if not mx.metal.is_available():
+        msg = "RI-MP2 backend='mlx_fp32' requires Apple Silicon Metal GPU"
+        raise RuntimeError(msg)
+    with mx.stream(mx.gpu):
+        return _metal_working_set_bytes()
+
+
 def ensure_ozaki_available(*, workspace: int = MAX_WORKSPACE) -> Hardware:
     """Validate that an Apple10 Metal 4 device can run Ozaki-II GPU GEMMs."""
 
@@ -114,23 +125,23 @@ def round_rows_for_ozaki(matrix: np.ndarray, *, max_width: int) -> np.ndarray:
     """Round each row to a fixed binary grid so CRT bit width stays bounded.
 
     Each nonzero row with leading exponent ``e_max`` is rounded to multiples of
-    ``2**(e_max - w)`` with ``w = max_width - 2``. The margin of two bits keeps
-    even the carry-up case ``nextafter(2.0, 0.0) -> 2.0`` within ``max_width``.
+    ``2**(e_max - w)``. When ``max_width >= 53``, ``w = max_width - 1`` keeps
+    every value in the dominant binade exact on the grid so carry-up cannot
+    occur. When ``max_width < 53``, ``w = max_width - 2`` reserves one extra
+    bit for carry-up rounding near binade boundaries.
     """
 
-    if isinstance(max_width, bool) or not isinstance(max_width, int):
-        msg = f"max_width must be an integer, got {max_width!r}"
-        raise ValueError(msg)
-    if max_width < 2 or max_width > HEADROOM[22]:
-        msg = f"max_width must lie in [2, {HEADROOM[22]}], got {max_width}"
+    max_width_val = _require_nonneg_int(max_width, "max_width")
+    if max_width_val < 2 or max_width_val > HEADROOM[22]:
+        msg = f"max_width must lie in [2, {HEADROOM[22]}], got {max_width_val}"
         raise ValueError(msg)
 
     arr = np.asarray(matrix)
     if np.iscomplexobj(arr):
         msg = "round_rows_for_ozaki expects a real-valued matrix"
         raise TypeError(msg)
-    if arr.dtype == np.bool_:
-        msg = "round_rows_for_ozaki expects a numeric matrix, not boolean"
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.number):
+        msg = "round_rows_for_ozaki expects a real numeric matrix"
         raise TypeError(msg)
     if arr.ndim != 2:
         msg = f"round_rows_for_ozaki expects a 2D matrix, got shape {arr.shape}"
@@ -142,7 +153,7 @@ def round_rows_for_ozaki(matrix: np.ndarray, *, max_width: int) -> np.ndarray:
         msg = "round_rows_for_ozaki expects finite values"
         raise ValueError(msg)
 
-    w = max_width - 2
+    w = max_width_val - 1 if max_width_val >= 53 else max_width_val - 2
     row_max = np.max(np.abs(arr_f64), axis=1)
     nonzero = row_max > 0.0
     out = np.zeros(arr_f64.shape, dtype=np.float64)
@@ -151,14 +162,18 @@ def round_rows_for_ozaki(matrix: np.ndarray, *, max_width: int) -> np.ndarray:
         e_max = exp1 - 1
         shift = np.maximum(e_max - w, -1074)[:, None]
         src = arr_f64[nonzero]
-        tmp = np.ldexp(src, -shift)
-        np.rint(tmp, out=tmp)
-        np.ldexp(tmp, shift, out=tmp)
-        if w < 52 and not np.all(np.isfinite(tmp)):
-            bad = ~np.isfinite(tmp)
-            shift_full = np.broadcast_to(shift, src.shape)
-            trunc_bad = np.ldexp(np.trunc(np.ldexp(src[bad], -shift_full[bad])), shift_full[bad])
-            tmp[bad] = trunc_bad
+        with np.errstate(over="ignore"):
+            tmp = np.ldexp(src, -shift)
+            np.rint(tmp, out=tmp)
+            np.ldexp(tmp, shift, out=tmp)
+            if w < 52 and not np.all(np.isfinite(tmp)):
+                bad = ~np.isfinite(tmp)
+                shift_full = np.broadcast_to(shift, src.shape)
+                trunc_bad = np.ldexp(
+                    np.trunc(np.ldexp(src[bad], -shift_full[bad])),
+                    shift_full[bad],
+                )
+                tmp[bad] = trunc_bad
         out[nonzero] = tmp
     return out
 
@@ -197,8 +212,13 @@ def qc_gemm(
         raise TypeError(msg)
     a_raw = np.asarray(a)
     b_raw = np.asarray(b)
-    if a_raw.dtype == np.bool_ or b_raw.dtype == np.bool_:
-        msg = "qc_gemm expects numeric operands, not boolean"
+    if (
+        a_raw.dtype == np.bool_
+        or b_raw.dtype == np.bool_
+        or not np.issubdtype(a_raw.dtype, np.number)
+        or not np.issubdtype(b_raw.dtype, np.number)
+    ):
+        msg = "qc_gemm expects real numeric operands"
         raise TypeError(msg)
     a_arr = np.asarray(a_raw, dtype=np.float64)
     b_arr = np.asarray(b_raw, dtype=np.float64)

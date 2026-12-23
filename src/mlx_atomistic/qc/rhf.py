@@ -25,13 +25,14 @@ _RHF_HOST_BUFFER_CAP_BYTES = 128 << 20
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
         msg = f"{name} must be a nonnegative integer, got {value!r}"
         raise ValueError(msg)
-    if value < 0:
-        msg = f"{name} must be nonnegative, got {value}"
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
         raise ValueError(msg)
-    return value
+    return out
 
 
 def _require_pos_float(value: object, name: str) -> float:
@@ -231,16 +232,15 @@ def _build_exchange_half(
         )
         k_half += k_blk
         infos.append(info)
-    return 0.5 * (k_half + k_half.T), infos
+    return 0.5 * k_half + 0.5 * k_half.T, infos
 
 
 def _build_exchange_half_from_density(
     b_tensor: np.ndarray,
     density: np.ndarray,
-    *,
-    p_blk: int,
 ) -> np.ndarray:
     n_aux, n_ao, _ = b_tensor.shape
+    p_blk = max(1, min(n_aux, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
     k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
@@ -249,7 +249,7 @@ def _build_exchange_half_from_density(
         # Compute t[p] = D @ B[p] and contract sum_p B[p]^T @ t[p] via one DGEMM.
         t_blk = np.matmul(density, b_blk)
         k_acc += b_blk.reshape(bp * n_ao, n_ao).T @ t_blk.reshape(bp * n_ao, n_ao)
-    return 0.25 * (k_acc + k_acc.T)
+    return 0.25 * k_acc + 0.25 * k_acc.T
 
 
 def _diagonalize_fock(
@@ -258,12 +258,12 @@ def _diagonalize_fock(
     n_occ: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     f_orth = ortho.T @ fock @ ortho
-    f_orth = 0.5 * (f_orth + f_orth.T)
+    f_orth = 0.5 * f_orth + 0.5 * f_orth.T
     eps, c_orth = scipy.linalg.eigh(f_orth, check_finite=False)
     mo_coeff = ortho @ c_orth
     c_occ = mo_coeff[:, :n_occ]
     density = 2.0 * (c_occ @ c_occ.T)
-    density = 0.5 * (density + density.T)
+    density = 0.5 * density + 0.5 * density.T
     return eps, mo_coeff, c_occ, density
 
 
@@ -272,8 +272,8 @@ def _validate_initial_density(initial_density: np.ndarray, n_ao: int) -> np.ndar
         msg = "initial_density must be real-valued"
         raise ValueError(msg)
     raw_density = np.asarray(initial_density)
-    if raw_density.dtype == np.bool_:
-        msg = "initial_density must be numeric, not boolean"
+    if raw_density.dtype == np.bool_ or not np.issubdtype(raw_density.dtype, np.number):
+        msg = f"initial_density must contain real numeric values, got dtype {raw_density.dtype}"
         raise ValueError(msg)
     density = np.array(raw_density, dtype=np.float64, copy=True, order="C")
     if density.shape != (n_ao, n_ao):
@@ -282,11 +282,12 @@ def _validate_initial_density(initial_density: np.ndarray, n_ao: int) -> np.ndar
     if not np.all(np.isfinite(density)):
         msg = "initial_density must contain only finite values"
         raise ValueError(msg)
-    asym = float(np.max(np.abs(density - density.T)))
-    if asym > 1e-10:
+    with np.errstate(over="ignore", invalid="ignore"):
+        asym = float(np.max(np.abs(density - density.T)))
+    if not np.isfinite(asym) or asym > 1e-10:
         msg = f"initial_density must be symmetric within 1.0e-10, got {asym:.3e}"
         raise ValueError(msg)
-    return 0.5 * (density + density.T)
+    return 0.5 * density + 0.5 * density.T
 
 
 def run_rhf(
@@ -304,12 +305,13 @@ def run_rhf(
             matrix. Uses the core Hamiltonian guess when omitted.
 
     Returns:
-        `RHFResult` containing converged energies, canonical orbitals, density
-        matrix, unextrapolated Fock matrix, and GEMM routing metadata.
+        Converged energies, canonical orbitals, density matrix,
+            unextrapolated Fock matrix, and GEMM routing metadata.
 
     Raises:
-        ValueError: If the electron count is odd, the orthogonal basis has fewer
-            orbitals than ``n_occ``, or ``initial_density`` is invalid.
+        ValueError: If the electron count is odd, the overlap matrix is not
+            positive semidefinite, the orthogonal basis has fewer orbitals than
+            ``n_occ``, or ``initial_density`` is invalid.
         RuntimeError: If ``backend="ozaki"`` is requested on an unsupported host.
     """
 
@@ -327,8 +329,18 @@ def run_rhf(
         else None
     )
 
-    overlap = integrals.overlap
+    overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
+    if (
+        not np.all(np.isfinite(s_evals))
+        or float(s_evals[0]) < -1e-10
+        or float(s_evals[-1]) <= 0.0
+    ):
+        msg = (
+            "overlap must be positive semidefinite with positive maximum eigenvalue, "
+            f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
+        )
+        raise ValueError(msg)
     keep = s_evals > cfg.lindep_ao
     n_mo = int(np.sum(keep))
     if n_mo < n_occ:
@@ -336,7 +348,7 @@ def run_rhf(
         raise ValueError(msg)
     ortho = s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :]
     h_raw = integrals.kinetic + integrals.nuclear
-    h_core = 0.5 * (h_raw + h_raw.T)
+    h_core = 0.5 * h_raw + 0.5 * h_raw.T
     b_tensor = integrals.b_tensor
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
 
@@ -374,7 +386,7 @@ def run_rhf(
             iterations = it
             v_aux = b_flat @ density.ravel()
             coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
-            coulomb = 0.5 * (coulomb + coulomb.T)
+            coulomb = 0.5 * coulomb + 0.5 * coulomb.T
 
             if c_occ is not None:
                 k_half, step_infos = _build_exchange_half(
@@ -385,10 +397,10 @@ def run_rhf(
                 )
                 gemm_infos.extend(step_infos)
             else:
-                k_half = _build_exchange_half_from_density(b_tensor, density, p_blk=p_blk)
+                k_half = _build_exchange_half_from_density(b_tensor, density)
 
             fock = h_core + coulomb - k_half
-            fock = 0.5 * (fock + fock.T)
+            fock = 0.5 * fock + 0.5 * fock.T
 
             e_elec = 0.5 * float(np.sum(density * (h_core + fock)))
             e_tot = e_elec + integrals.nuclear_repulsion_energy
@@ -407,6 +419,9 @@ def run_rhf(
                 ):
                     converged = True
                     break
+
+            if it == cfg.max_iterations and not (initial_density is not None and it == 1):
+                break
 
             f_step = (
                 diis.update(fock, err_orth)

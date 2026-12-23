@@ -1,7 +1,8 @@
-"""Closed-shell RI-MP2 correlation energy solver in float64."""
+"""Closed-shell RI-MP2 correlation energy solver in float64 and Metal FP32."""
 
 from __future__ import annotations
 
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Literal
@@ -9,15 +10,20 @@ from typing import Literal
 import numpy as np
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K
 from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 from mlx_atomistic.qc._backend import (
-    QCGemmBackend,
     bounded_qc_allocator,
+    ensure_metal_fp32_available,
     ensure_ozaki_available,
     max_width_for_ozaki,
     qc_gemm,
     round_rows_for_ozaki,
+)
+from mlx_atomistic.qc._mp2_metal import (
+    _cpu_accumulate_block,
+    run_rimp2_mlx_fp32,
+    run_rimp2_ozaki_metal,
 )
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
@@ -27,18 +33,23 @@ from mlx_atomistic.qc.integrals import (
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
 from mlx_atomistic.qc.rhf import RHFResult
 
-_MP2_HOST_TILE_CAP_BYTES = 128 << 20
+RIMP2Backend = Literal["cpu", "ozaki", "mlx_fp32"]
+
+_MP2_CPU_TILE_CAP_BYTES = 64 << 20
+_MP2_OZAKI_TILE_CAP_BYTES = 128 << 20
+_MP2_FP32_TILE_CAP_BYTES = 64 << 20
 _MP2_HALF_TRANSFORM_CAP_BYTES = 64 << 20
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
         msg = f"{name} must be a nonnegative integer, got {value!r}"
         raise ValueError(msg)
-    if value < 0:
-        msg = f"{name} must be nonnegative, got {value}"
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
         raise ValueError(msg)
-    return value
+    return out
 
 
 @dataclass(frozen=True)
@@ -51,9 +62,15 @@ class RIMP2Config:
             numbers matching PySCF ``chemcore``. Cannot be combined with
             ``n_frozen > 0``.
         block_size: Optional occupied-orbital tile size. Automatically selected
-            when ``None`` to keep tile buffers within workspace budgets.
-        backend: GEMM backend for ``(ia|jb)`` tile contractions, ``"cpu"`` or
-            ``"ozaki"``.
+            when ``None`` to keep tile buffers within cache and workspace
+            budgets.
+        backend: Execution backend for ``(ia|jb)`` tile contractions and energy
+            accumulation. ``"cpu"`` uses float64 BLAS on CPU, ``"ozaki"`` uses
+            exact Metal 4 Ozaki-II FP64 with fused double-float GPU reduction,
+            and ``"mlx_fp32"`` uses mixed-precision chemical-accuracy Metal FP32
+            GEMM with double-float GPU accumulation (typically around ``1e-6``
+            Hartree vs float64 CPU, three orders of magnitude tighter than
+            chemical accuracy ``1.6e-3`` Hartree).
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
         ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
@@ -63,7 +80,7 @@ class RIMP2Config:
     n_frozen: int = 0
     frozen_core: bool = False
     block_size: int | None = None
-    backend: QCGemmBackend = "cpu"
+    backend: RIMP2Backend = "cpu"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
@@ -79,15 +96,18 @@ class RIMP2Config:
             raise ValueError(msg)
         block_size: int | None = None
         if self.block_size is not None:
-            if isinstance(self.block_size, bool) or not isinstance(self.block_size, int):
+            if isinstance(self.block_size, bool) or not isinstance(
+                self.block_size, (int, np.integer)
+            ):
                 msg = f"block_size must be a positive integer or None, got {self.block_size!r}"
                 raise ValueError(msg)
-            if self.block_size < 1:
-                msg = f"block_size must be at least 1, got {self.block_size}"
+            blk = int(self.block_size)
+            if blk < 1:
+                msg = f"block_size must be at least 1, got {blk}"
                 raise ValueError(msg)
-            block_size = self.block_size
-        if self.backend not in ("cpu", "ozaki"):
-            msg = f"backend must be 'cpu' or 'ozaki', got {self.backend!r}"
+            block_size = blk
+        if self.backend not in ("cpu", "ozaki", "mlx_fp32"):
+            msg = f"backend must be 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
             raise ValueError(msg)
         if self.ozaki_target_prefix not in (16, 18):
             msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
@@ -115,7 +135,7 @@ class RIMP2Result:
         n_frozen: Number of frozen core occupied orbitals.
         n_occ_active: Number of correlated occupied orbitals.
         n_virt: Number of virtual orbitals.
-        backend_used: Requested GEMM backend (``"cpu"`` or ``"ozaki"``).
+        backend_used: Requested backend (``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from tile contractions.
     """
 
@@ -126,7 +146,7 @@ class RIMP2Result:
     n_frozen: int
     n_occ_active: int
     n_virt: int
-    backend_used: QCGemmBackend
+    backend_used: RIMP2Backend
     gemm_info: tuple[GemmInfo, ...]
 
 
@@ -135,16 +155,20 @@ def _select_mp2_block_size(
     n_virt: int,
     n_aux: int,
     *,
-    backend: QCGemmBackend,
+    backend: RIMP2Backend,
     workspace: int,
     target_prefix: Literal[16, 18],
     recommended_bytes: int | None,
 ) -> int:
-    max_m_host = int(np.sqrt(_MP2_HOST_TILE_CAP_BYTES // 8))
-    upper = max(1, min(n_occ_active, max_m_host // max(1, n_virt)))
-    if backend != "ozaki":
-        return upper
+    if backend == "cpu":
+        max_m_cpu = int(np.sqrt(_MP2_CPU_TILE_CAP_BYTES // 8))
+        return max(1, min(n_occ_active, max_m_cpu // max(1, n_virt)))
+    if backend == "mlx_fp32":
+        max_m_fp32 = int(np.sqrt(_MP2_FP32_TILE_CAP_BYTES // 4))
+        return max(1, min(n_occ_active, max_m_fp32 // max(1, n_virt)))
 
+    max_m_host = int(np.sqrt(_MP2_OZAKI_TILE_CAP_BYTES // 8))
+    upper = max(1, min(n_occ_active, max_m_host // max(1, n_virt)))
     eff_budget = min(workspace, MAX_WORKSPACE)
     if recommended_bytes is not None:
         eff_budget = min(eff_budget, recommended_bytes // 10)
@@ -168,6 +192,8 @@ def _build_b_iap(
     b_tensor: np.ndarray,
     c_occ: np.ndarray,
     c_vir: np.ndarray,
+    *,
+    symmetrize_chunks: bool = False,
 ) -> np.ndarray:
     n_aux, n_ao, _ = b_tensor.shape
     n_occ_active = c_occ.shape[1]
@@ -178,7 +204,10 @@ def _build_b_iap(
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
-        tmp_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(
+        b_blk = b_tensor[p0:p1]
+        if symmetrize_chunks:
+            b_blk = 0.5 * b_blk + 0.5 * b_blk.transpose(0, 2, 1)
+        tmp_pui = (b_blk.reshape(bp * n_ao, n_ao) @ c_occ).reshape(
             bp, n_ao, n_occ_active
         )
         tmp_piu = np.ascontiguousarray(tmp_pui.transpose(0, 2, 1)).reshape(
@@ -226,7 +255,18 @@ def _resolve_b_tensor(
     integrals: RIIntegrals | None,
     b_tensor: np.ndarray | None,
     n_ao: int,
-) -> np.ndarray:
+    n_occ: int,
+) -> tuple[np.ndarray, bool]:
+    if integrals is not None:
+        if integrals.n_ao != n_ao:
+            msg = f"integrals.n_ao ({integrals.n_ao}) does not match rhf AO count ({n_ao})"
+            raise ValueError(msg)
+        if integrals.n_electrons != 2 * n_occ:
+            msg = (
+                f"integrals.n_electrons ({integrals.n_electrons}) does not match "
+                f"2 * rhf.n_occ ({2 * n_occ})"
+            )
+            raise ValueError(msg)
     if b_tensor is not None:
         resolved = _as_real_f64_contiguous(b_tensor, "b_tensor")
         if resolved.ndim != 3 or resolved.shape[0] < 1 or resolved.shape[1:] != (n_ao, n_ao):
@@ -235,57 +275,31 @@ def _resolve_b_tensor(
                 f"got {resolved.shape}"
             )
             raise ValueError(msg)
-        _check_chunked_finite_and_symmetric(resolved, "b_tensor")
-        return resolved
+        max_asym = _check_chunked_finite_and_symmetric(resolved, "b_tensor")
+        return resolved, max_asym > 0.0
     if integrals is None:
         msg = "either integrals or b_tensor must be provided"
         raise ValueError(msg)
-    if integrals.n_ao != n_ao:
-        msg = f"integrals.n_ao ({integrals.n_ao}) does not match rhf AO count ({n_ao})"
-        raise ValueError(msg)
-    return integrals.b_tensor_mp2 if integrals.b_tensor_mp2 is not None else integrals.b_tensor
+    selected = integrals.b_tensor_mp2 if integrals.b_tensor_mp2 is not None else integrals.b_tensor
+    return selected, False
 
 
-def run_rimp2(
+def _run_rimp2_impl(
     rhf: RHFResult,
     integrals: RIIntegrals | None = None,
     *,
     b_tensor: np.ndarray | None = None,
     system: MolecularSystem | None = None,
     config: RIMP2Config | None = None,
+    profile: dict[str, object] | None = None,
 ) -> RIMP2Result:
-    """Compute the closed-shell RI-MP2 correlation energy in float64.
-
-    Transforms the three-center factor into C-contiguous ``(n_occ_act, n_virt,
-    n_aux)`` order and contracts upper-triangular occupied blocks without
-    materializing the full four-index ``(ia|jb)`` tensor.
-
-    Args:
-        rhf: Converged canonical `RHFResult`.
-        integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
-            or ``b_tensor``.
-        b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
-            that overrides ``integrals``.
-        system: Optional `MolecularSystem` required when
-            ``config.frozen_core=True``.
-        config: Optional `RIMP2Config`. Uses default CPU settings when omitted.
-
-    Returns:
-        `RIMP2Result` containing opposite-spin, same-spin, total correlation,
-        and total MP2 energies together with GEMM routing metadata.
-
-    Raises:
-        ValueError: If frozen-core settings, integral shapes, orbital counts, or
-            HOMO-LUMO energy denominators are invalid.
-        RuntimeError: If ``backend="ozaki"`` is requested on an unsupported host.
-    """
-
     cfg = RIMP2Config() if config is None else config
-    host = (
-        ensure_ozaki_available(workspace=cfg.ozaki_workspace_bytes)
-        if cfg.backend == "ozaki"
-        else None
-    )
+    host = None
+    fp32_working_set: int | None = None
+    if cfg.backend == "ozaki":
+        host = ensure_ozaki_available(workspace=cfg.ozaki_workspace_bytes)
+    elif cfg.backend == "mlx_fp32":
+        fp32_working_set = ensure_metal_fp32_available()
 
     n_ao = int(rhf.mo_coefficients.shape[0])
     n_mo = int(rhf.n_mo)
@@ -298,10 +312,18 @@ def run_rimp2(
         raise ValueError(msg)
     mo_raw = np.asarray(rhf.mo_coefficients)
     eps_raw = np.asarray(rhf.orbital_energies)
-    if np.iscomplexobj(mo_raw) or mo_raw.dtype == np.bool_:
+    if (
+        np.iscomplexobj(mo_raw)
+        or mo_raw.dtype == np.bool_
+        or not np.issubdtype(mo_raw.dtype, np.number)
+    ):
         msg = "rhf.mo_coefficients must be a real numeric array"
         raise ValueError(msg)
-    if np.iscomplexobj(eps_raw) or eps_raw.dtype == np.bool_:
+    if (
+        np.iscomplexobj(eps_raw)
+        or eps_raw.dtype == np.bool_
+        or not np.issubdtype(eps_raw.dtype, np.number)
+    ):
         msg = "rhf.orbital_energies must be a real numeric array"
         raise ValueError(msg)
     if not (np.all(np.isfinite(mo_raw)) and np.all(np.isfinite(eps_raw))):
@@ -326,7 +348,7 @@ def run_rimp2(
         msg = f"n_frozen ({n_frozen}) must lie in [0, rhf.n_occ ({n_occ})]"
         raise ValueError(msg)
 
-    resolved_b = _resolve_b_tensor(integrals, b_tensor, n_ao)
+    resolved_b, symmetrize_chunks = _resolve_b_tensor(integrals, b_tensor, n_ao, n_occ)
     n_aux = int(resolved_b.shape[0])
     n_occ_active = n_occ - n_frozen
     n_virt = n_mo - n_occ
@@ -353,9 +375,13 @@ def run_rimp2(
         msg = "RI-MP2 requires strictly positive virtual-occupied energy denominators"
         raise ValueError(msg)
 
+    t_b = time.perf_counter()
     c_occ = np.ascontiguousarray(rhf.mo_coefficients[:, n_frozen:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(rhf.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
-    b_iap = _build_b_iap(resolved_b, c_occ, c_vir)
+    b_iap = _build_b_iap(resolved_b, c_occ, c_vir, symmetrize_chunks=symmetrize_chunks)
+    b_iap_transform_s = time.perf_counter() - t_b
+    if profile is not None:
+        profile["b_iap_transform_s"] = b_iap_transform_s
 
     if cfg.block_size is None:
         block_size = _select_mp2_block_size(
@@ -369,62 +395,116 @@ def run_rimp2(
         )
     else:
         block_size = min(cfg.block_size, n_occ_active)
+    if profile is not None:
+        profile["block_size"] = block_size
 
-    pre_rounded = False
-    if cfg.backend == "ozaki" and _has_ozaki_eligible_block(
-        n_occ_active,
-        n_virt,
-        n_aux,
-        block_size,
-        min_dim=cfg.ozaki_min_dim,
-        min_ops=cfg.ozaki_min_ops,
-    ):
-        max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
-        _preround_b_iap_inplace(b_iap, max_width=max_width)
-        pre_rounded = True
+    if cfg.backend == "mlx_fp32":
+        with bounded_qc_allocator():
+            e_os, e_ss, gemm_infos = run_rimp2_mlx_fp32(
+                b_iap,
+                eps_occ,
+                eps_vir,
+                block_size=block_size,
+                working_set_bytes=fp32_working_set,
+                profile=profile,
+            )
+    elif cfg.backend == "ozaki" and n_aux <= SLAB_K:
+        assert host is not None
+        prepack_round_s = 0.0
+        if _has_ozaki_eligible_block(
+            n_occ_active,
+            n_virt,
+            n_aux,
+            block_size,
+            min_dim=cfg.ozaki_min_dim,
+            min_ops=cfg.ozaki_min_ops,
+        ):
+            t_r = time.perf_counter()
+            max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
+            _preround_b_iap_inplace(b_iap, max_width=max_width)
+            prepack_round_s = time.perf_counter() - t_r
+        if profile is not None:
+            profile["prepack_s"] = prepack_round_s
+        with bounded_qc_allocator():
+            e_os, e_ss, gemm_infos = run_rimp2_ozaki_metal(
+                b_iap,
+                eps_occ,
+                eps_vir,
+                block_size=block_size,
+                target_prefix=cfg.ozaki_target_prefix,
+                workspace=cfg.ozaki_workspace_bytes,
+                min_dim=cfg.ozaki_min_dim,
+                min_ops=cfg.ozaki_min_ops,
+                host=host,
+                profile=profile,
+            )
+    else:
+        pre_rounded = False
+        prepack_round_s = 0.0
+        if cfg.backend == "ozaki" and _has_ozaki_eligible_block(
+            n_occ_active,
+            n_virt,
+            n_aux,
+            block_size,
+            min_dim=cfg.ozaki_min_dim,
+            min_ops=cfg.ozaki_min_ops,
+        ):
+            t_r = time.perf_counter()
+            max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
+            _preround_b_iap_inplace(b_iap, max_width=max_width)
+            prepack_round_s = time.perf_counter() - t_r
+            pre_rounded = True
 
-    e_os = 0.0
-    e_ss = 0.0
-    gemm_infos: list[GemmInfo] = []
-    eps_vv = eps_vir[:, None] + eps_vir[None, :]
+        e_os = 0.0
+        e_ss = 0.0
+        gemm_infos = []
+        eps_vv = eps_vir[:, None] + eps_vir[None, :]
+        iajb_buf = np.empty((n_virt, n_virt), dtype=np.float64)
+        denom_buf = np.empty((n_virt, n_virt), dtype=np.float64)
+        t_buf = np.empty((n_virt, n_virt), dtype=np.float64)
 
-    allocator_ctx = bounded_qc_allocator() if cfg.backend == "ozaki" else nullcontext()
-    with allocator_ctx:
-        for i0 in range(0, n_occ_active, block_size):
-            i1 = min(n_occ_active, i0 + block_size)
-            bi = i1 - i0
-            b_i = b_iap[i0:i1].reshape(bi * n_virt, n_aux)
-            for j0 in range(i0, n_occ_active, block_size):
-                j1 = min(n_occ_active, j0 + block_size)
-                bj = j1 - j0
-                b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_virt, n_aux)
-                i_flat, info = qc_gemm(
-                    b_i,
-                    b_j,
-                    op_a="N",
-                    op_b="T",
-                    backend=cfg.backend,
-                    workspace=cfg.ozaki_workspace_bytes,
-                    target_prefix=cfg.ozaki_target_prefix,
-                    min_dim=cfg.ozaki_min_dim,
-                    min_ops=cfg.ozaki_min_ops,
-                    pre_rounded=pre_rounded,
-                )
-                gemm_infos.append(info)
-                i_block = i_flat.reshape(bi, n_virt, bj, n_virt)
-                for li in range(bi):
-                    gi = i0 + li
-                    lj_start = li if i0 == j0 else 0
-                    ei = float(eps_occ[gi])
-                    for lj in range(lj_start, bj):
-                        gj = j0 + lj
-                        iajb = i_block[li, :, lj, :]
-                        denom = (ei + float(eps_occ[gj])) - eps_vv
-                        t_os = iajb / denom
-                        weight = 1.0 if gi == gj else 2.0
-                        e_os += weight * float(np.sum(iajb * t_os))
-                        if gi < gj:
-                            e_ss += weight * float(np.sum((iajb - iajb.T) * t_os))
+        allocator_ctx = bounded_qc_allocator() if cfg.backend == "ozaki" else nullcontext()
+        t_c = time.perf_counter()
+        with allocator_ctx:
+            for i0 in range(0, n_occ_active, block_size):
+                i1 = min(n_occ_active, i0 + block_size)
+                bi = i1 - i0
+                b_i = b_iap[i0:i1].reshape(bi * n_virt, n_aux)
+                for j0 in range(i0, n_occ_active, block_size):
+                    j1 = min(n_occ_active, j0 + block_size)
+                    bj = j1 - j0
+                    b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_virt, n_aux)
+                    i_flat, info = qc_gemm(
+                        b_i,
+                        b_j,
+                        op_a="N",
+                        op_b="T",
+                        backend="ozaki" if cfg.backend == "ozaki" else "cpu",
+                        workspace=cfg.ozaki_workspace_bytes,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        min_dim=cfg.ozaki_min_dim,
+                        min_ops=cfg.ozaki_min_ops,
+                        pre_rounded=pre_rounded,
+                    )
+                    gemm_infos.append(info)
+                    d_os, d_ss = _cpu_accumulate_block(
+                        i_flat,
+                        eps_occ,
+                        eps_vv,
+                        i0=i0,
+                        j0=j0,
+                        bi=bi,
+                        bj=bj,
+                        n_virt=n_virt,
+                        iajb_buf=iajb_buf,
+                        denom_buf=denom_buf,
+                        t_buf=t_buf,
+                    )
+                    e_os += d_os
+                    e_ss += d_ss
+        if profile is not None:
+            profile["prepack_s"] = prepack_round_s
+            profile["contract_reduce_s"] = time.perf_counter() - t_c
 
     e_corr = e_os + e_ss
     return RIMP2Result(
@@ -437,4 +517,49 @@ def run_rimp2(
         n_virt=n_virt,
         backend_used=cfg.backend,
         gemm_info=tuple(gemm_infos),
+    )
+
+
+def run_rimp2(
+    rhf: RHFResult,
+    integrals: RIIntegrals | None = None,
+    *,
+    b_tensor: np.ndarray | None = None,
+    system: MolecularSystem | None = None,
+    config: RIMP2Config | None = None,
+) -> RIMP2Result:
+    """Compute the closed-shell RI-MP2 correlation energy.
+
+    Transforms the three-center factor into C-contiguous ``(n_occ_act, n_virt,
+    n_aux)`` order and contracts upper-triangular occupied blocks without
+    materializing the full four-index ``(ia|jb)`` tensor.
+
+    Args:
+        rhf: Converged canonical `RHFResult`.
+        integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
+            or ``b_tensor``.
+        b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
+            that overrides ``integrals``.
+        system: Optional `MolecularSystem` required when
+            ``config.frozen_core=True``.
+        config: Optional `RIMP2Config`. Uses default CPU settings when omitted.
+
+    Returns:
+        Opposite-spin, same-spin, total correlation, and total MP2 energies
+            together with GEMM routing metadata.
+
+    Raises:
+        ValueError: If frozen-core settings, integral shapes, electron counts,
+            orbital counts, or HOMO-LUMO energy denominators are invalid.
+        RuntimeError: If ``backend="ozaki"`` or ``backend="mlx_fp32"`` is
+            requested on an unsupported host.
+    """
+
+    return _run_rimp2_impl(
+        rhf,
+        integrals,
+        b_tensor=b_tensor,
+        system=system,
+        config=config,
+        profile=None,
     )

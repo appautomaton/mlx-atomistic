@@ -509,7 +509,7 @@ def test_engine_dependencies_are_not_core_runtime_dependencies():
     assert "no-binary-package" not in uv_cfg
     assert "config-settings-package" not in uv_cfg
 
-    forbidden_prefixes = ("openmm", "lammps", "pyscf", "mpich")
+    forbidden_prefixes = ("openmm", "lammps", "libcint", "pyscf", "mpich")
     all_group_deps: set[str] = set()
     for group_name in groups:
         all_group_deps.update(_resolve_dependency_group(groups, group_name))

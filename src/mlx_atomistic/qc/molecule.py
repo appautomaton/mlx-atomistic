@@ -150,8 +150,8 @@ _CHEMCORE_ORBITALS: tuple[int, ...] = (
     *([14] * 10),  # Y..Cd (Z = 39..48)
     *([18] * 22),  # In..Yb (Z = 49..70)
     *([23] * 10),  # Lu..Hg (Z = 71..80)
-    *([34] * 22),  # Tl..No (Z = 81..102)
-    *([50] * 10),  # Lr..Cn (Z = 103..112)
+    *([34] * 23),  # Tl..Lr (Z = 81..103)
+    *([50] * 9),  # Rf..Cn (Z = 104..112)
     *([55] * 6),  # Nh..Og (Z = 113..118)
 )
 
@@ -185,6 +185,17 @@ def _resolve_element(item: str | int | np.integer) -> tuple[str, int]:
     return _ELEMENT_SYMBOLS[z], z
 
 
+def _validate_real_numeric_positions(positions: object, name: str) -> np.ndarray:
+    if np.iscomplexobj(positions):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    raw = np.asarray(positions)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+        msg = f"{name} must contain real numeric values, got dtype {raw.dtype}"
+        raise ValueError(msg)
+    return raw
+
+
 def _pairwise_nuclear_repulsion(
     atomic_numbers: tuple[int, ...],
     positions_bohr: np.ndarray,
@@ -193,13 +204,17 @@ def _pairwise_nuclear_repulsion(
     if n_atoms < 2:
         return 0.0
     iu, ju = np.triu_indices(n_atoms, k=1)
-    deltas = positions_bohr[iu] - positions_bohr[ju]
-    dists = np.linalg.norm(deltas, axis=1)
-    if np.any(dists == 0.0):
-        msg = "Coincident nuclei are not allowed"
-        raise ValueError(msg)
-    z = np.asarray(atomic_numbers, dtype=np.float64)
-    energy = float(np.sum((z[iu] * z[ju]) / dists))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        deltas = positions_bohr[iu] - positions_bohr[ju]
+        dists = np.linalg.norm(deltas, axis=1)
+        if np.any(dists == 0.0):
+            msg = "Coincident nuclei are not allowed"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(dists)):
+            msg = "pairwise nuclear distances must be finite"
+            raise ValueError(msg)
+        z = np.asarray(atomic_numbers, dtype=np.float64)
+        energy = float(np.sum((z[iu] * z[ju]) / dists))
     if not np.isfinite(energy):
         msg = "nuclear repulsion energy must be finite"
         raise ValueError(msg)
@@ -232,6 +247,12 @@ class MolecularSystem:
             msg = f"spin must be nonnegative, got {spin}"
             raise ValueError(msg)
 
+        if isinstance(self.symbols, (str, bytes)):
+            msg = "symbols must be a sequence of element symbols, not a bare string or bytes"
+            raise ValueError(msg)
+        if isinstance(self.atomic_numbers, (str, bytes)):
+            msg = "atomic_numbers must be a sequence of integers, not a bare string or bytes"
+            raise ValueError(msg)
         raw_symbols = tuple(self.symbols)
         raw_numbers = tuple(self.atomic_numbers)
         if not raw_symbols:
@@ -255,13 +276,7 @@ class MolecularSystem:
             symbols.append(symbol)
             numbers.append(z)
 
-        if np.iscomplexobj(self.positions_bohr):
-            msg = "positions_bohr must be real-valued"
-            raise ValueError(msg)
-        raw_coords = np.asarray(self.positions_bohr)
-        if raw_coords.dtype == np.bool_:
-            msg = "positions_bohr must be numeric, not boolean"
-            raise ValueError(msg)
+        raw_coords = _validate_real_numeric_positions(self.positions_bohr, "positions_bohr")
         coords = np.array(raw_coords, dtype=np.float64, copy=True, order="C")
         if coords.shape != (len(symbols), 3):
             msg = f"positions_bohr must have shape {(len(symbols), 3)}, got {coords.shape}"
@@ -291,6 +306,19 @@ class MolecularSystem:
         object.__setattr__(self, "positions_bohr", coords)
         object.__setattr__(self, "charge", charge)
         object.__setattr__(self, "spin", spin)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `MolecularSystem` instances by exact value equality."""
+
+        if not isinstance(other, MolecularSystem):
+            return NotImplemented
+        return (
+            self.symbols == other.symbols
+            and self.atomic_numbers == other.atomic_numbers
+            and self.charge == other.charge
+            and self.spin == other.spin
+            and np.array_equal(self.positions_bohr, other.positions_bohr)
+        )
 
     @property
     def n_atoms(self) -> int:
@@ -338,9 +366,18 @@ class MolecularSystem:
                 invalid.
         """
 
+        if not isinstance(unit, str):
+            msg = f"unit must be 'bohr' or 'angstrom', got {unit!r}"
+            raise ValueError(msg)
         unit_key = unit.strip().lower()
         if unit_key not in {"bohr", "angstrom"}:
             msg = f"unit must be 'bohr' or 'angstrom', got {unit!r}"
+            raise ValueError(msg)
+        if isinstance(symbols_or_numbers, (str, bytes)):
+            msg = (
+                "symbols_or_numbers must be a sequence of element identifiers, "
+                "not a bare string or bytes"
+            )
             raise ValueError(msg)
         resolved = [_resolve_element(item) for item in symbols_or_numbers]
         if not resolved:
@@ -349,16 +386,11 @@ class MolecularSystem:
         symbols = tuple(sym for sym, _ in resolved)
         numbers = tuple(z for _, z in resolved)
 
-        if np.iscomplexobj(positions):
-            msg = "positions must be real-valued"
-            raise ValueError(msg)
-        raw_coords = np.asarray(positions)
-        if raw_coords.dtype == np.bool_:
-            msg = "positions must be numeric, not boolean"
-            raise ValueError(msg)
+        raw_coords = _validate_real_numeric_positions(positions, "positions")
         coords = np.asarray(raw_coords, dtype=np.float64)
         if unit_key == "angstrom":
-            coords = coords / BOHR_TO_ANGSTROM
+            with np.errstate(over="ignore"):
+                coords = coords / BOHR_TO_ANGSTROM
         return cls(
             symbols=symbols,
             atomic_numbers=numbers,
@@ -387,9 +419,13 @@ class MolecularSystem:
 
         Returns:
             A validated `MolecularSystem` in Bohr.
+
+        Raises:
+            ValueError: If ``unit``, symbols, positions, charge, or spin are
+                invalid.
         """
 
-        coords = np.asarray(atoms.positions, dtype=np.float64)
+        coords = np.asarray(atoms.positions)
         return cls.from_positions(
             atoms.symbols,
             coords,

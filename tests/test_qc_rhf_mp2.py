@@ -4,20 +4,24 @@ from __future__ import annotations
 
 import importlib
 import math
+import warnings
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
+import mlx.core as mx
 import numpy as np
 import pytest
 import scipy.linalg
 
 from mlx_atomistic._ozaki import metal as ozaki_metal
 from mlx_atomistic._ozaki.packing import Panel, squared_norm_bound
-from mlx_atomistic._ozaki.policy import MODULI, Hardware, choose_prefix
+from mlx_atomistic._ozaki.policy import MODULI, SLAB_K, Hardware, choose_prefix
 from mlx_atomistic.core import Atoms
 from mlx_atomistic.qc import (
     MolecularSystem,
     RHFConfig,
+    RHFResult,
     RIIntegrals,
     RIMP2Config,
     build_ri_b_tensor,
@@ -26,10 +30,13 @@ from mlx_atomistic.qc import (
 )
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
+    ensure_ozaki_available,
     max_width_for_ozaki,
     qc_gemm,
     round_rows_for_ozaki,
 )
+from mlx_atomistic.qc._diis import PulayDIIS
+from mlx_atomistic.qc._mp2_metal import run_rimp2_mlx_fp32, run_rimp2_ozaki_metal
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, BOHR_TO_ANGSTROM
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "qc" / "h2o_sto3g_ri.npz"
@@ -226,6 +233,48 @@ def test_molecular_system_units_and_validation():
         MolecularSystem.from_positions(["H"], [[np.nan, 0.0, 0.0]])
     with pytest.raises(ValueError, match="unit"):
         MolecularSystem.from_positions(["H"], [[0.0, 0.0, 0.0]], unit="nm")
+    with pytest.raises(ValueError, match="unit"):
+        MolecularSystem.from_positions(["H"], [[0.0, 0.0, 0.0]], unit=123)  # type: ignore[arg-type]
+
+    # Reject bare strings/bytes, string/object arrays, and bool/complex from_atoms.
+    with pytest.raises(ValueError, match="bare string"):
+        MolecularSystem.from_positions("OH", coords_bohr)
+    with pytest.raises(ValueError, match="bare string"):
+        MolecularSystem.from_positions(b"OH", coords_bohr)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bare string"):
+        MolecularSystem(symbols="OH", atomic_numbers=(8, 1), positions_bohr=coords_bohr)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="numeric"):
+        MolecularSystem.from_positions(["H"], [["0.0", "0.0", "0.0"]])  # type: ignore[list-item]
+    bool_stub = SimpleNamespace(symbols=["H"], positions=np.array([[True, False, False]]))
+    with pytest.raises(ValueError, match="numeric"):
+        MolecularSystem.from_atoms(bool_stub)  # type: ignore[arg-type]
+    cplx_stub = SimpleNamespace(symbols=["H"], positions=np.array([[1.0 + 2.0j, 0.0, 0.0]]))
+    with pytest.raises(ValueError, match="real-valued"):
+        MolecularSystem.from_atoms(cplx_stub)  # type: ignore[arg-type]
+
+    # Equality and overflow-safe nuclear repulsion.
+    sys_bohr_2 = MolecularSystem.from_positions(["H", "H"], coords_bohr, unit="bohr")
+    sys_bohr_3 = MolecularSystem.from_positions(
+        ["H", "H"],
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]],
+        unit="bohr",
+    )
+    assert sys_bohr == sys_bohr_2
+    assert sys_bohr != sys_bohr_3
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="finite"):
+            MolecularSystem.from_positions(
+                ["H", "H"],
+                [[-1e308, 0.0, 0.0], [1e308, 0.0, 0.0]],
+                unit="bohr",
+            )
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
+
+    # Check chemcore Z=103 (Lr) and Z=104 (Rf) boundary in CPU CI.
+    assert len(_CHEMCORE_ORBITALS) == 119
+    assert _CHEMCORE_ORBITALS[103] == 34
+    assert _CHEMCORE_ORBITALS[104] == 50
 
 
 def test_build_ri_b_tensor_cholesky_fallback_and_validation():
@@ -283,6 +332,205 @@ def test_build_ri_b_tensor_cholesky_fallback_and_validation():
             n_electrons=2,
             metric_2c_mp2=metric,
         )
+
+    # Inverted-Cholesky counterexample: diag(L) > 1e-6 while lambda_min(J) ~ 2.22e-16 << 1e-12.
+    l_ill = np.array([[1.0, 0.0], [100.0, 2e-6]], dtype=np.float64)
+    j_ill = l_ill @ l_ill.T
+    eri_ill = np.zeros((2, 2, 2), dtype=np.float64)
+    eri_ill[0] = np.eye(2)
+    eri_ill[1] = 100.0 * np.eye(2)
+    b_ill = build_ri_b_tensor(j_ill, eri_ill, lindep=1e-12)
+    assert b_ill.shape == (1, 2, 2)
+    assert np.all(np.isfinite(b_ill))
+
+    # Extreme tiny metric with lindep=0.0 must reject non-finite B cleanly.
+    with pytest.raises(ValueError, match="non-finite"):
+        build_ri_b_tensor(1e-310 * np.eye(2), 1e200 * np.ones((2, 2, 2)), lindep=0.0)
+
+    # Overflow-safe symmetrization on 1e308 symmetric metric and mismatch check in from_metric.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        b_huge = build_ri_b_tensor(
+            np.array([[1e308, 0.0], [0.0, 1e308]], dtype=np.float64),
+            np.ones((2, 2, 2), dtype=np.float64),
+        )
+    assert np.all(np.isfinite(b_huge))
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
+
+    with pytest.raises(ValueError, match="matching overlap"):
+        RIIntegrals.from_metric(
+            np.eye(n_ao + 1),
+            np.eye(n_ao + 1),
+            -np.eye(n_ao + 1),
+            metric,
+            eri3c,
+            nuclear_repulsion_energy=0.0,
+            n_electrons=2,
+        )
+
+
+def test_overlap_psd_freeze_symmetrization_and_diis_hardening():
+    b_small = np.ones((2, 2, 2), dtype=np.float64)
+    for bad_s in (-np.eye(2), np.zeros((2, 2)), np.array([[1.0, 2.0], [2.0, 1.0]])):
+        with pytest.raises(ValueError, match="positive semidefinite"):
+            RIIntegrals(bad_s, np.eye(2), -np.eye(2), b_small, 0.0, 2)
+
+    # Even if a stub bypasses RIIntegrals, run_rhf must still reject indefinite overlap.
+    bad_stub = SimpleNamespace(
+        overlap=np.array([[1.0, 2.0], [2.0, 1.0]]),
+        kinetic=np.eye(2),
+        nuclear=-np.eye(2),
+        b_tensor=b_small,
+        nuclear_repulsion_energy=0.0,
+        n_electrons=2,
+        n_ao=2,
+        n_aux=2,
+    )
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        run_rhf(bad_stub)  # type: ignore[arg-type]
+
+    # Defensive copy, symmetrization, and read-only enforcement on RIIntegrals.
+    _, base, _ = _load_h2o_fixture()
+    s_asym = base.overlap.copy()
+    k_asym = base.kinetic.copy()
+    v_asym = base.nuclear.copy()
+    b_asym = base.b_tensor.copy()
+    s_asym[0, 1] += 8e-11
+    k_asym[0, 1] += 8e-11
+    v_asym[0, 1] -= 8e-11
+    b_asym[0, 0, 1] += 8e-11
+    int_asym = RIIntegrals(
+        overlap=s_asym,
+        kinetic=k_asym,
+        nuclear=v_asym,
+        b_tensor=b_asym,
+        nuclear_repulsion_energy=base.nuclear_repulsion_energy,
+        n_electrons=base.n_electrons,
+        b_tensor_mp2=b_asym,
+    )
+    for arr in (
+        int_asym.overlap,
+        int_asym.kinetic,
+        int_asym.nuclear,
+        int_asym.b_tensor,
+        int_asym.b_tensor_mp2,
+    ):
+        assert arr is not None
+        assert not arr.flags.writeable
+    assert np.array_equal(int_asym.overlap, int_asym.overlap.T)
+    assert np.array_equal(int_asym.b_tensor, int_asym.b_tensor.transpose(0, 2, 1))
+    assert int_asym.b_tensor_mp2 is not None
+    assert np.array_equal(int_asym.b_tensor_mp2, int_asym.b_tensor_mp2.transpose(0, 2, 1))
+
+    # Mutating caller arrays after construction cannot alter RIIntegrals.
+    s_asym[:] = 999.0
+    b_asym[:] = 999.0
+    rhf_asym = run_rhf(int_asym, config=RHFConfig(energy_tol=1e-12, grad_tol=1e-10))
+    assert rhf_asym.converged
+    rhf_base = run_rhf(base, config=RHFConfig(energy_tol=1e-12, grad_tol=1e-10))
+    assert abs(rhf_asym.total_energy - rhf_base.total_energy) <= 1e-9
+
+    # Direct slightly asymmetric b_tensor passed to run_rimp2 is symmetrized without mutating input.
+    b_direct = base.b_tensor.copy()
+    b_direct[0, 0, 1] += 8e-11
+    b_direct_before = b_direct.copy()
+    mp2_direct = run_rimp2(rhf_base, b_tensor=b_direct)
+    mp2_direct_t = run_rimp2(rhf_base, b_tensor=b_direct.transpose(0, 2, 1))
+    assert np.array_equal(b_direct, b_direct_before)
+    assert math.isclose(
+        mp2_direct.correlation_energy,
+        mp2_direct_t.correlation_energy,
+        rel_tol=0.0,
+        abs_tol=1e-14,
+    )
+
+    # run_rimp2 rejects integrals.n_electrons mismatch.
+    wrong_elec = replace(base, n_electrons=8)
+    with pytest.raises(ValueError, match="n_electrons"):
+        run_rimp2(rhf_base, wrong_elec)
+
+    # Distinct b_tensor_mp2 selection in CPU CI.
+    b_mp2_scaled = 0.5 * base.b_tensor
+    int_split = replace(base, b_tensor_mp2=b_mp2_scaled)
+    mp2_base = run_rimp2(rhf_base, base)
+    mp2_split = run_rimp2(rhf_base, int_split)
+    assert math.isclose(
+        mp2_split.correlation_energy,
+        mp2_base.correlation_energy / 16.0,
+        rel_tol=0.0,
+        abs_tol=1e-14,
+    )
+
+    # Minimal He (n_virt == 0) returns zero correlation energy.
+    int_he = RIIntegrals(
+        overlap=np.array([[1.0]]),
+        kinetic=np.array([[1.4]]),
+        nuclear=np.array([[-3.4]]),
+        b_tensor=np.array([[[1.0]]]),
+        nuclear_repulsion_energy=0.0,
+        n_electrons=2,
+    )
+    rhf_he = run_rhf(int_he)
+    assert rhf_he.converged
+    mp2_he = run_rimp2(rhf_he, int_he)
+    assert mp2_he.n_virt == 0
+    assert mp2_he.correlation_energy == 0.0
+
+    # Linearly dependent AO mode is dropped cleanly by lindep_ao.
+    s_dep = np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0 + 1e-12]])
+    k_dep = np.array([[1.0, 0.0, 1.0], [0.0, 1.5, 0.0], [1.0, 0.0, 1.0]])
+    v_dep = np.array([[-2.5, 0.0, -2.5], [0.0, -1.2, 0.0], [-2.5, 0.0, -2.5]])
+    b_dep = np.zeros((2, 3, 3), dtype=np.float64)
+    b_dep[0, :, :] = np.array([[0.5, 0.1, 0.5], [0.1, 0.4, 0.1], [0.5, 0.1, 0.5]])
+    b_dep[1, :, :] = np.array([[0.2, -0.1, 0.2], [-0.1, 0.3, -0.1], [0.2, -0.1, 0.2]])
+    int_dep = RIIntegrals(s_dep, k_dep, v_dep, b_dep, 0.0, 2)
+    rhf_dep = run_rhf(int_dep, config=RHFConfig(lindep_ao=1e-10))
+    assert rhf_dep.converged
+    assert rhf_dep.n_mo == 2
+
+    # Non-converged max_iterations=1 skips redundant final DIIS cleanly.
+    rhf_one = run_rhf(base, config=RHFConfig(max_iterations=1))
+    assert rhf_one.iterations == 1
+    assert not rhf_one.converged
+
+    # PulayDIIS hardening: non-finite guard, symmetrization, duplicates, collinear blowup.
+    diis = PulayDIIS(max_space=np.int64(6))
+    f0 = np.array([[1.0, 0.2], [0.0, 2.0]])
+    e0 = np.array([[1.0, 0.0], [0.0, 0.0]])
+    out0 = diis.update(f0, e0)
+    assert out0.dtype == np.float64
+    assert np.array_equal(out0, out0.T)
+
+    # Non-finite input raises without poisoning history.
+    with pytest.raises(ValueError, match="finite"):
+        diis.update(np.array([[np.nan, 0.0], [0.0, 1.0]]), e0)
+    with pytest.raises(ValueError, match="finite"):
+        diis.update(f0, np.array([[np.inf, 0.0], [0.0, 0.0]]))
+
+    # Interior duplicate error vector extrapolates cleanly across distinct vectors.
+    f1 = np.array([[2.0, 0.0], [0.0, 3.0]])
+    e1 = np.array([[0.0, 1.0], [0.0, 0.0]])
+    f2 = np.array([[4.0, 0.0], [0.0, 5.0]])
+    e2 = np.array([[0.0, 0.0], [0.0, 1.0]])
+    diis.update(f1, e1)
+    diis.update(f1, e1)
+    out_dup = diis.update(f2, e2)
+    assert np.all(np.isfinite(out_dup))
+    assert np.array_equal(out_dup, out_dup.T)
+    assert np.max(np.abs(out_dup)) < 10.0
+
+    # Nearly collinear vectors that cause huge cancelling coefficients fall back safely.
+    diis_col = PulayDIIS(max_space=4)
+    diis_col.update(np.eye(2), np.array([1.0, 0.0]))
+    out_col = diis_col.update(2.0 * np.eye(2), np.array([1.0 - 1e-8, 0.0]))
+    assert np.all(np.isfinite(out_col))
+    assert np.max(np.abs(out_col)) <= 5.0
+
+    # max_space=1 always returns symmetrized float64 copy.
+    diis_1 = PulayDIIS(max_space=1)
+    out_1 = diis_1.update(np.array([[1.0, 0.4], [0.0, 2.0]], dtype=np.float32), e0)
+    assert out_1.dtype == np.float64
+    assert np.array_equal(out_1, out_1.T)
 
 
 def test_analytical_minimal_basis_h2():
@@ -364,9 +612,10 @@ def test_h2o_fixture_parity_invariants_and_validation():
     assert rhf.converged
     assert abs(rhf.total_energy - refs["e_rhf"]) <= 1e-10
 
-    # Physical invariants: electron count, idempotency, Fock stationarity.
+    # Physical invariants: electron count, idempotency, independent Fock stationarity.
     overlap = integrals.overlap
     proj = 0.5 * rhf.density_matrix
+    assert rhf.max_diis_error <= cfg.grad_tol
     assert math.isclose(
         float(np.trace(rhf.density_matrix @ overlap)),
         float(integrals.n_electrons),
@@ -374,9 +623,15 @@ def test_h2o_fixture_parity_invariants_and_validation():
         abs_tol=1e-12,
     )
     np.testing.assert_allclose(proj @ overlap @ proj, proj, rtol=0.0, atol=1e-12)
+    h_core = integrals.kinetic + integrals.nuclear
+    b_t = integrals.b_tensor
+    j_indep = np.einsum("pij,ij,pkl->kl", b_t, rhf.density_matrix, b_t)
+    k_indep = 0.5 * np.einsum("pik,kl,plj->ij", b_t, rhf.density_matrix, b_t)
+    f_indep = h_core + j_indep - k_indep
+    np.testing.assert_allclose(f_indep, rhf.fock_matrix, rtol=0.0, atol=1e-9)
     comm = (
-        rhf.fock_matrix @ rhf.density_matrix @ overlap
-        - overlap @ rhf.density_matrix @ rhf.fock_matrix
+        f_indep @ rhf.density_matrix @ overlap
+        - overlap @ rhf.density_matrix @ f_indep
     )
     np.testing.assert_allclose(comm, 0.0, rtol=0.0, atol=1e-9)
 
@@ -460,16 +715,31 @@ def test_h2o_fixture_parity_invariants_and_validation():
 
 def test_ozaki_row_rounding_and_hardware_guard(monkeypatch):
     rng = np.random.default_rng(99)
-    for max_width in (10, 56, 63):
+    for max_width in (10, 52, 53, 56, 63):
         mat = rng.standard_normal((8, 64)) * (10.0 ** rng.uniform(-14, 0, size=(8, 64)))
         mat[0, :] = 0.0
         mat[1, :] = np.array([1.0, 1e-10, -1e-16] + [0.0] * 61)
         mat[2, :] = np.array([np.nextafter(2.0, 0.0), 1e-10] + [0.0] * 62)
         mat[3, :] = np.array([1e-310, 1e-320] + [0.0] * 62)
-        rounded = round_rows_for_ozaki(mat, max_width=max_width)
+        rounded = round_rows_for_ozaki(mat, max_width=np.int64(max_width))
         assert Panel.inspect(rounded).width <= max_width
         assert np.all(np.isfinite(rounded))
         assert not np.any(rounded[0])
+
+    # max_width=53 uses w=52 so dominant-binade values remain exact to all 53 bits.
+    dom = np.array([[np.nextafter(2.0, 0.0), 1.0 + 2.0**-52, 1.5]], dtype=np.float64)
+    dom_rounded = round_rows_for_ozaki(dom, max_width=53)
+    np.testing.assert_array_equal(dom_rounded, dom)
+    assert Panel.inspect(dom_rounded).width <= 53
+
+    # DBL_MAX carry-up with w < 52 stays finite and emits zero RuntimeWarnings.
+    dbl_max = np.finfo(np.float64).max
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        r_huge = round_rows_for_ozaki(np.array([[dbl_max, dbl_max * 0.5]]), max_width=20)
+    assert np.all(np.isfinite(r_huge))
+    assert Panel.inspect(r_huge).width <= 20
+    assert not any(issubclass(w.category, RuntimeWarning) for w in caught)
 
     # Prove unrounded [1.0, 1e-10] exceeds Ozaki CRT capacity.
     unrounded = np.array([[1.0, 1e-10] + [0.0] * 254], dtype=np.float64)
@@ -481,6 +751,13 @@ def test_ozaki_row_rounding_and_hardware_guard(monkeypatch):
         np.array([panel.width], dtype=np.int32),
     )
     assert 4 * bound * bound >= math.prod(MODULI) ** 2
+
+    # qc_gemm CPU path with op_a="T", op_b="N", and pre_rounded=True.
+    a_t = rng.standard_normal((12, 8))
+    b_n = rng.standard_normal((12, 5))
+    prod_tn, info_tn = qc_gemm(a_t, b_n, op_a="T", op_b="N", backend="cpu", pre_rounded=True)
+    assert info_tn.route == "blas"
+    np.testing.assert_allclose(prod_tn, a_t.T @ b_n, rtol=0.0, atol=1e-13)
 
     # Hardware-unavailable guard raises RuntimeError before small-product fallback.
     fake_host = Hardware("darwin", True, True, 27, 9, 32 << 30)
@@ -496,8 +773,24 @@ def test_ozaki_row_rounding_and_hardware_guard(monkeypatch):
     with pytest.raises(RuntimeError, match="Apple10"):
         run_rimp2(rhf, integrals, config=RIMP2Config(backend="ozaki"))
 
+    # mlx_fp32 backend raises RuntimeError immediately when Metal is unavailable.
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Metal GPU"):
+        run_rimp2(rhf, integrals, config=RIMP2Config(backend="mlx_fp32"))
+
+    # numpy.integer accepted cleanly in configs.
+    cfg_np = RHFConfig(
+        max_iterations=np.int64(20),
+        diis_space=np.int64(4),
+        ozaki_min_dim=np.int64(128),
+    )
+    assert cfg_np.max_iterations == 20 and cfg_np.diis_space == 4
+    mp2_cfg_np = RIMP2Config(n_frozen=np.int64(1), block_size=np.int64(2))
+    assert mp2_cfg_np.n_frozen == 1 and mp2_cfg_np.block_size == 2
+
     assert max_width_for_ozaki(2432, target_prefix=18) == 63
     assert max_width_for_ozaki(2432, target_prefix=16) == 56
+    assert max_width_for_ozaki(131_072, target_prefix=16) == 53
 
 
 @pytest.mark.reference
@@ -531,7 +824,7 @@ def test_pyscf_reference_parity_molecules(name):
 @pytest.mark.reference
 def test_chemcore_table_matches_pyscf():
     _, _, _, _, elements_mod = _load_pyscf_modules()
-    assert list(_CHEMCORE_ORBITALS[1:37]) == list(elements_mod.chemcore_atm[1:37])
+    assert list(_CHEMCORE_ORBITALS[1:119]) == list(elements_mod.chemcore_atm[1:119])
 
 
 @pytest.mark.slow
@@ -563,8 +856,6 @@ def test_ozaki_gpu_parity_h2o_with_screened_tails(ozaki_gpu, target_prefix):
     tails = 0.5 * (tails + tails.transpose(0, 2, 1))
     integrals_tail = replace(integrals, b_tensor=integrals.b_tensor + tails)
 
-    prev_cache = ozaki_gpu.set_cache_limit(123_456_789)
-    ozaki_gpu.set_cache_limit(prev_cache)
     caller_cache = ozaki_gpu.set_cache_limit(333_000_000)
     try:
         rhf_cpu = run_rhf(integrals_tail, config=RHFConfig(energy_tol=1e-12, grad_tol=1e-10))
@@ -584,26 +875,163 @@ def test_ozaki_gpu_parity_h2o_with_screened_tails(ozaki_gpu, target_prefix):
         assert abs(rhf_oz.total_energy - rhf_cpu.total_energy) <= 1e-10
 
         mp2_cpu = run_rimp2(rhf_cpu, integrals_tail)
-        mp2_oz = run_rimp2(
-            rhf_cpu,
-            integrals_tail,
-            config=RIMP2Config(
-                backend="ozaki",
-                ozaki_target_prefix=target_prefix,
-                ozaki_min_dim=0,
-                ozaki_min_ops=0,
-            ),
-        )
-        assert all(info.route == "gpu" for info in mp2_oz.gemm_info)
-        assert abs(mp2_oz.opposite_spin_energy - mp2_cpu.opposite_spin_energy) <= 1e-10
-        assert abs(mp2_oz.same_spin_energy - mp2_cpu.same_spin_energy) <= 1e-10
-        assert abs(mp2_oz.correlation_energy - mp2_cpu.correlation_energy) <= 1e-10
+        for block_size in (1, 2, 3, None):
+            mp2_oz = run_rimp2(
+                rhf_cpu,
+                integrals_tail,
+                config=RIMP2Config(
+                    block_size=block_size,
+                    backend="ozaki",
+                    ozaki_target_prefix=target_prefix,
+                    ozaki_min_dim=0,
+                    ozaki_min_ops=0,
+                ),
+            )
+            assert all(info.route == "gpu" for info in mp2_oz.gemm_info)
+            assert abs(mp2_oz.opposite_spin_energy - mp2_cpu.opposite_spin_energy) <= 1e-12
+            assert abs(mp2_oz.same_spin_energy - mp2_cpu.same_spin_energy) <= 1e-12
+            assert abs(mp2_oz.correlation_energy - mp2_cpu.correlation_energy) <= 1e-12
 
         # Confirm allocator restored caller cache limit on normal exit.
         restored = ozaki_gpu.set_cache_limit(333_000_000)
         assert restored == 333_000_000
     finally:
         ozaki_gpu.set_cache_limit(caller_cache)
+
+
+@pytest.mark.gpu
+def test_ozaki_and_mlx_fp32_gpu_edge_shapes_multistripe_and_multislab(ozaki_gpu):
+    rng = np.random.default_rng(77)
+
+    # Edge cases: n_virt=1, n_occ_active=1, odd/tail blocks, and multi-tile n_virt > 16.
+    for n_occ, n_virt, n_aux, bs in (
+        (1, 1, 32, 1),
+        (3, 1, 32, 2),
+        (1, 19, 64, 1),
+        (9, 45, 256, 4),
+    ):
+        n_ao = n_occ + n_virt
+        c_mo = np.eye(n_ao, dtype=np.float64)
+        eps = np.concatenate([np.linspace(-2.2, -0.5, n_occ), np.linspace(0.35, 3.2, n_virt)])
+        b_raw = 0.04 * rng.standard_normal((n_aux, n_ao, n_ao))
+        b_raw = 0.5 * b_raw + 0.5 * b_raw.transpose(0, 2, 1)
+        rhf_syn = RHFResult(
+            converged=True,
+            iterations=1,
+            total_energy=-50.0,
+            electronic_energy=-50.0,
+            nuclear_repulsion_energy=0.0,
+            orbital_energies=eps,
+            mo_coefficients=c_mo,
+            density_matrix=np.zeros((n_ao, n_ao), dtype=np.float64),
+            overlap_matrix=np.eye(n_ao, dtype=np.float64),
+            fock_matrix=np.zeros((n_ao, n_ao), dtype=np.float64),
+            n_occ=n_occ,
+            n_mo=n_ao,
+            backend_used="cpu",
+            gemm_info=(),
+            max_diis_error=0.0,
+        )
+        r_cpu = run_rimp2(rhf_syn, b_tensor=b_raw, config=RIMP2Config(block_size=bs))
+        for prefix in (18, 16):
+            r_oz = run_rimp2(
+                rhf_syn,
+                b_tensor=b_raw,
+                config=RIMP2Config(
+                    backend="ozaki",
+                    block_size=bs,
+                    ozaki_target_prefix=prefix,
+                    ozaki_min_dim=0,
+                    ozaki_min_ops=0,
+                ),
+            )
+            assert all(info.route == "gpu" for info in r_oz.gemm_info)
+            assert abs(r_oz.opposite_spin_energy - r_cpu.opposite_spin_energy) <= 1e-10
+            assert abs(r_oz.same_spin_energy - r_cpu.same_spin_energy) <= 1e-10
+            assert abs(r_oz.correlation_energy - r_cpu.correlation_energy) <= 1e-10
+
+        r_fp32 = run_rimp2(
+            rhf_syn,
+            b_tensor=b_raw,
+            config=RIMP2Config(backend="mlx_fp32", block_size=bs),
+        )
+        assert all(info.route == "gpu_fp32" for info in r_fp32.gemm_info)
+        assert abs(r_fp32.opposite_spin_energy - r_cpu.opposite_spin_energy) <= 1e-5
+        assert abs(r_fp32.same_spin_energy - r_cpu.same_spin_energy) <= 1e-5
+        assert abs(r_fp32.correlation_energy - r_cpu.correlation_energy) <= 1e-5
+
+    # Genuine multi-stripe execution for both Route A and Route B.
+    b_iap = np.ascontiguousarray(b_raw[:, :n_occ, n_occ:].transpose(1, 2, 0))
+    b_iap_r = b_iap.copy()
+    mw = max_width_for_ozaki(n_aux, target_prefix=16)
+    b_iap_r.reshape(-1, n_aux)[:] = round_rows_for_ozaki(
+        b_iap_r.reshape(-1, n_aux),
+        max_width=mw,
+    )
+    host = ensure_ozaki_available()
+    with bounded_qc_allocator():
+        eo_ms, es_ms, infos_ms = run_rimp2_ozaki_metal(
+            b_iap_r,
+            eps[:n_occ],
+            eps[n_occ:],
+            block_size=2,
+            target_prefix=16,
+            workspace=512 << 20,
+            min_dim=0,
+            min_ops=0,
+            host=host,
+            _pack_cap_bytes=1,
+        )
+        eo_fp_ms, es_fp_ms, infos_fp_ms = run_rimp2_mlx_fp32(
+            b_iap,
+            eps[:n_occ],
+            eps[n_occ:],
+            block_size=2,
+            working_set_bytes=1 << 30,
+            _cap_bytes=1,
+        )
+    assert len(infos_ms) == len(infos_fp_ms) == 15
+    assert abs(eo_ms - r_cpu.opposite_spin_energy) <= 1e-12
+    assert abs(es_ms - r_cpu.same_spin_energy) <= 1e-12
+    assert abs(eo_fp_ms - r_cpu.opposite_spin_energy) <= 1e-5
+    assert abs(es_fp_ms - r_cpu.same_spin_energy) <= 1e-5
+
+    # Multi-slab k > SLAB_K fallback through qc_gemm on GPU.
+    k_multi = SLAB_K + 16
+    a_ms = rng.standard_normal((4, k_multi))
+    b_ms = rng.standard_normal((4, k_multi))
+    prod_ms, info_ms = qc_gemm(
+        a_ms,
+        b_ms,
+        op_b="T",
+        backend="ozaki",
+        target_prefix=16,
+        min_dim=0,
+        min_ops=0,
+    )
+    assert info_ms.route == "gpu"
+    assert info_ms.slabs == 2
+    np.testing.assert_allclose(prod_ms, a_ms @ b_ms.T, rtol=0.0, atol=1e-10)
+
+    # Verify mlx_fp32 works cleanly from CPU default stream and restores cache limit.
+    _, integrals_h2o, _ = _load_h2o_fixture()
+    rhf_h2o = run_rhf(integrals_h2o, config=RHFConfig(energy_tol=1e-12, grad_tol=1e-10))
+    mp2_h2o_cpu = run_rimp2(rhf_h2o, integrals_h2o)
+    saved = ozaki_gpu.set_cache_limit(345_000_000)
+    try:
+        with ozaki_gpu.stream(ozaki_gpu.cpu):
+            assert ozaki_gpu.default_device() == ozaki_gpu.cpu
+            mp2_h2o_fp32 = run_rimp2(
+                rhf_h2o,
+                integrals_h2o,
+                config=RIMP2Config(backend="mlx_fp32", block_size=2),
+            )
+            assert all(info.route == "gpu_fp32" for info in mp2_h2o_fp32.gemm_info)
+            assert abs(mp2_h2o_fp32.correlation_energy - mp2_h2o_cpu.correlation_energy) <= 1e-5
+            assert ozaki_gpu.default_device() == ozaki_gpu.cpu
+        assert ozaki_gpu.set_cache_limit(345_000_000) == 345_000_000
+    finally:
+        ozaki_gpu.set_cache_limit(saved)
 
 
 @pytest.mark.gpu
@@ -657,6 +1085,10 @@ def test_ozaki_gpu_medium_parity_shared_transpose_and_allocator_restore(ozaki_gp
         ),
     )
     assert abs(mp2_oz.correlation_energy - mp2_cpu.correlation_energy) <= 1e-10
+
+    mp2_fp32 = run_rimp2(rhf_cpu, integrals, config=RIMP2Config(backend="mlx_fp32"))
+    assert all(info.route == "gpu_fp32" for info in mp2_fp32.gemm_info)
+    assert abs(mp2_fp32.correlation_energy - mp2_cpu.correlation_energy) <= 1e-5
 
     # Verify shared_transpose cuts upload copy bytes vs distinct operand copy.
     mat = rng.standard_normal((256, 256))
