@@ -97,7 +97,10 @@ class SteeredCOMBiasPotential:
     ``direction``. When ``reference_indices`` is provided, projects the
     minimum-image vector from the reference-group COM to the ligand COM onto
     ``direction`` and applies equal and opposite forces so total momentum is
-    conserved.
+    conserved. When ``cell`` is provided, each atom group is unwrapped relative
+    to its first atom via ``cell.minimum_image``, which requires every atom in
+    each group to lie within half the shortest periodic box length
+    (``< L / 2``) of its anchor atom.
 
     Args:
         ligand_indices: Non-empty 1D integer atom indices of the steered group.
@@ -160,6 +163,7 @@ class SteeredCOMBiasPotential:
                 prev_weights,
                 prev_ref_indices,
                 prev_ref_weights,
+                prev_max_atom_index,
             ) = self._precomputed
             if (
                 self.ligand_indices is prev_indices
@@ -169,6 +173,7 @@ class SteeredCOMBiasPotential:
             ):
                 object.__setattr__(self, "weights", prev_weights)
                 object.__setattr__(self, "reference_weights", prev_ref_weights)
+                object.__setattr__(self, "_max_atom_index", prev_max_atom_index)
                 return
 
         ligand_indices = _validate_index_group(self.ligand_indices, name="ligand_indices")
@@ -181,6 +186,9 @@ class SteeredCOMBiasPotential:
             if set(ligand_indices.tolist()) & set(ref_indices_np.tolist()):
                 msg = "ligand_indices and reference_indices must be disjoint"
                 raise ValueError(msg)
+        max_idx = int(np.max(ligand_indices))
+        if ref_indices_np is not None:
+            max_idx = max(max_idx, int(np.max(ref_indices_np)))
 
         if _contains_bool(self.direction):
             msg = "direction must contain finite non-boolean floats"
@@ -233,9 +241,9 @@ class SteeredCOMBiasPotential:
             if masses_fp64.ndim != 1 or not np.all(np.isfinite(masses_fp64)):
                 msg = "masses must be finite with shape (n_atoms,)"
                 raise ValueError(msg)
-            max_idx = int(np.max(ligand_indices))
-            if ref_indices_np is not None:
-                max_idx = max(max_idx, int(np.max(ref_indices_np)))
+            if np.any(masses_fp64 < 0.0):
+                msg = "masses must be non-negative"
+                raise ValueError(msg)
             if masses_fp64.shape[0] <= max_idx:
                 msg = (
                     f"masses contain {masses_fp64.shape[0]} entries, "
@@ -268,6 +276,7 @@ class SteeredCOMBiasPotential:
         object.__setattr__(self, "weights", weights_mx)
         object.__setattr__(self, "reference_indices", ref_indices_mx)
         object.__setattr__(self, "reference_weights", ref_weights_mx)
+        object.__setattr__(self, "_max_atom_index", max_idx)
         object.__setattr__(
             self,
             "_precomputed",
@@ -278,8 +287,22 @@ class SteeredCOMBiasPotential:
                 weights_mx,
                 ref_indices_mx,
                 ref_weights_mx,
+                max_idx,
             ),
         )
+
+    def _validate_positions(self, positions: mx.array) -> mx.array:
+        coords = as_mx_array(positions)
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        if int(coords.shape[0]) <= self._max_atom_index:
+            msg = (
+                f"positions contain {int(coords.shape[0])} atoms, "
+                f"but atom index {self._max_atom_index} was requested"
+            )
+            raise ValueError(msg)
+        return coords
 
     def collective_variable(
         self,
@@ -297,9 +320,13 @@ class SteeredCOMBiasPotential:
         Returns:
             The projected center of mass (or relative COM displacement) as a
             scalar array.
+
+        Raises:
+            ValueError: If ``positions`` does not have shape ``(n_atoms, 3)``
+                or contains too few atoms for the indexed groups.
         """
 
-        positions = as_mx_array(positions)
+        positions = self._validate_positions(positions)
         ligand_com = _group_com(positions, self.ligand_indices, self.weights, cell)
         if self.reference_indices is None:
             return mx.sum(ligand_com * self.direction)
@@ -319,6 +346,10 @@ class SteeredCOMBiasPotential:
 
         Returns:
             The bias energy as a scalar array.
+
+        Raises:
+            ValueError: If ``positions`` does not have shape ``(n_atoms, 3)``
+                or contains too few atoms for the indexed groups.
         """
 
         displacement = self.collective_variable(positions, cell=cell) - self.target
@@ -342,10 +373,14 @@ class SteeredCOMBiasPotential:
         Returns:
             An ``(energy, forces)`` tuple containing scalar energy and per-atom
                 forces of shape ``(n_atoms, 3)``.
+
+        Raises:
+            ValueError: If ``positions`` does not have shape ``(n_atoms, 3)``
+                or contains too few atoms for the indexed groups.
         """
 
         del pairs
-        positions = as_mx_array(positions)
+        positions = self._validate_positions(positions)
         cv = self.collective_variable(positions, cell=cell)
         displacement = cv - self.target
         energy = 0.5 * self.k * displacement * displacement

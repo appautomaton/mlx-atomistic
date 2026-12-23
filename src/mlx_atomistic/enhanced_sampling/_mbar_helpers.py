@@ -267,8 +267,11 @@ def _bin_axis_explicit(
         wrapped = np.where(in_primary, values - lo, (values - lo) % width)
         idx = np.clip(np.floor(wrapped * (n_bins / width)).astype(np.int64), 0, n_bins - 1)
     else:
-        idx = np.floor((values - lo) / (width / n_bins)).astype(np.int64)
-        idx = np.where((values >= lo) & (values <= hi), np.minimum(idx, n_bins - 1), -1)
+        idx = np.full(values.shape, -1, dtype=np.int64)
+        in_range = (values >= lo) & (values <= hi)
+        if np.any(in_range):
+            scaled = np.floor((values[in_range] - lo) * (n_bins / width)).astype(np.int64)
+            idx[in_range] = np.clip(scaled, 0, n_bins - 1)
     return edges, idx
 
 
@@ -350,6 +353,131 @@ def _scale_pmf_variance_g_k(
     return max(var_woodbury * float(np.max(sampled_g)), 0.0)
 
 
+def _whiten_scale_covariance_g_k(
+    c_0: np.ndarray,
+    s_1: np.ndarray,
+    s_g: np.ndarray,
+    *,
+    max_g: float,
+) -> np.ndarray:
+    """Apply whitened PSD g_k sandwich scaling to a free-block covariance."""
+
+    c_sym = 0.5 * (c_0 + c_0.T)
+    s_1_sym = 0.5 * (s_1 + s_1.T)
+    s_g_sym = 0.5 * (s_g + s_g.T)
+    eigvals_c, eigvecs_c = np.linalg.eigh(c_sym)
+    max_c = float(np.max(eigvals_c)) if eigvals_c.size > 0 else 0.0
+    if max_c <= 0.0:
+        return np.zeros_like(c_sym)
+    pos_c = eigvals_c > max(_EIG_TOL * max_c, 1e-30)
+    u_c = eigvecs_c[:, pos_c]
+    lam_c = eigvals_c[pos_c]
+    sqrt_lam_c = np.sqrt(lam_c)
+    white = u_c * (1.0 / sqrt_lam_c)[None, :]
+    t_1 = white.T @ s_1_sym @ white
+    t_1 = 0.5 * (t_1 + t_1.T)
+    t_g = white.T @ s_g_sym @ white
+    t_g = 0.5 * (t_g + t_g.T)
+
+    mu, q_1 = np.linalg.eigh(t_1)
+    max_mu = float(np.max(mu)) if mu.size > 0 else 0.0
+    mu_tol = max(_EIG_TOL * max(1.0, max_mu), 1e-12)
+    pos_mu = mu > mu_tol
+    inv_sqrt_mu = np.where(pos_mu, 1.0 / np.sqrt(np.where(pos_mu, mu, 1.0)), 0.0)
+    r_pos = (q_1 * inv_sqrt_mu[None, :]) @ q_1.T
+    p_null = (q_1 * np.where(~pos_mu, 1.0, 0.0)[None, :]) @ q_1.T
+    t_eff = r_pos @ t_g @ r_pos.T + float(max_g) * p_null
+    t_eff = 0.5 * (t_eff + t_eff.T)
+
+    unwhite = u_c * sqrt_lam_c[None, :]
+    cov_free = unwhite @ t_eff @ unwhite.T
+    return 0.5 * (cov_free + cov_free.T)
+
+
+def _scale_pmf_covariance_g_k(
+    cov_iid: np.ndarray,
+    z_diff: np.ndarray,
+    *,
+    ref_pos: int,
+    q_mat: np.ndarray,
+    eigvecs: np.ndarray,
+    alpha: np.ndarray,
+    counts_k: np.ndarray,
+    g_k: np.ndarray | None,
+    bin_samples: list[np.ndarray],
+    bin_weights: list[np.ndarray],
+) -> np.ndarray:
+    """Scale gauge-shifted occupied-bin Woodbury covariance by g_k."""
+
+    m_occ = cov_iid.shape[0]
+    if g_k is None or m_occ <= 1:
+        out = 0.5 * (cov_iid + cov_iid.T)
+        out[ref_pos, :] = 0.0
+        out[:, ref_pos] = 0.0
+        np.fill_diagonal(out, np.maximum(np.diag(out), 0.0))
+        return out
+
+    sampled_g = g_k[counts_k > 0]
+    if np.allclose(sampled_g, sampled_g[0]):
+        scaled = float(sampled_g[0]) * cov_iid
+        scaled = 0.5 * (scaled + scaled.T)
+        scaled[ref_pos, :] = 0.0
+        scaled[:, ref_pos] = 0.0
+        np.fill_diagonal(scaled, np.maximum(np.diag(scaled), 0.0))
+        return scaled
+
+    free_idx = np.array([i for i in range(m_occ) if i != ref_pos], dtype=np.int64)
+    m_free = int(free_idx.size)
+    n_total = int(q_mat.shape[0])
+
+    a_mat = eigvecs @ (alpha[:, None] * z_diff[free_idx].T)
+
+    sample_col = np.full(n_total, -1, dtype=np.int64)
+    sample_w = np.zeros(n_total, dtype=np.float64)
+    for col, occ_pos in enumerate(free_idx.tolist()):
+        s_idx = bin_samples[occ_pos]
+        sample_col[s_idx] = col
+        sample_w[s_idx] = bin_weights[occ_pos]
+
+    ref_w_full = np.zeros(n_total, dtype=np.float64)
+    ref_w_full[bin_samples[ref_pos]] = bin_weights[ref_pos]
+
+    s_1 = np.zeros((m_free, m_free), dtype=np.float64)
+    s_g = np.zeros((m_free, m_free), dtype=np.float64)
+    win_offset = 0
+    for k_idx, n_val in enumerate(counts_k.tolist()):
+        if n_val > 0:
+            sl = slice(win_offset, win_offset + n_val)
+            psi_k = q_mat[sl] @ a_mat
+            cols_k = sample_col[sl]
+            valid = cols_k >= 0
+            if np.any(valid):
+                psi_k[np.flatnonzero(valid), cols_k[valid]] += sample_w[sl][valid]
+            rw_k = ref_w_full[sl]
+            if np.any(rw_k != 0.0):
+                psi_k -= rw_k[:, None]
+            centered = psi_k - np.mean(psi_k, axis=0, keepdims=True)
+            gram = centered.T @ centered
+            s_1 += gram
+            s_g += float(g_k[k_idx]) * gram
+            win_offset += n_val
+
+    c_0 = cov_iid[np.ix_(free_idx, free_idx)]
+    cov_free = _whiten_scale_covariance_g_k(
+        c_0,
+        s_1,
+        s_g,
+        max_g=float(np.max(sampled_g)),
+    )
+    cov_out = np.zeros_like(cov_iid)
+    cov_out[np.ix_(free_idx, free_idx)] = cov_free
+    cov_out = 0.5 * (cov_out + cov_out.T)
+    cov_out[ref_pos, :] = 0.0
+    cov_out[:, ref_pos] = 0.0
+    np.fill_diagonal(cov_out, np.maximum(np.diag(cov_out), 0.0))
+    return cov_out
+
+
 def _scale_mbar_covariance_g_k(
     cov_iid: np.ndarray,
     w_all: np.ndarray,
@@ -392,38 +520,13 @@ def _scale_mbar_covariance_g_k(
             s_1 += gram
             s_g += float(g_k[k_idx]) * gram
             win_offset += n_val
-    s_1 = 0.5 * (s_1 + s_1.T)
-    s_g = 0.5 * (s_g + s_g.T)
 
-    c_0 = 0.5 * (cov_iid[1:, 1:] + cov_iid[1:, 1:].T)
-    eigvals_c, eigvecs_c = np.linalg.eigh(c_0)
-    max_c = float(np.max(eigvals_c)) if eigvals_c.size > 0 else 0.0
-    if max_c <= 0.0:
-        return cov_iid.copy()
-    pos_c = eigvals_c > max(_EIG_TOL * max_c, 1e-30)
-    u_c = eigvecs_c[:, pos_c]
-    lam_c = eigvals_c[pos_c]
-    sqrt_lam_c = np.sqrt(lam_c)
-    white = u_c * (1.0 / sqrt_lam_c)[None, :]
-    t_1 = white.T @ s_1 @ white
-    t_1 = 0.5 * (t_1 + t_1.T)
-    t_g = white.T @ s_g @ white
-    t_g = 0.5 * (t_g + t_g.T)
-
-    mu, q_1 = np.linalg.eigh(t_1)
-    max_mu = float(np.max(mu)) if mu.size > 0 else 0.0
-    mu_tol = max(_EIG_TOL * max(1.0, max_mu), 1e-12)
-    pos_mu = mu > mu_tol
-    inv_sqrt_mu = np.where(pos_mu, 1.0 / np.sqrt(np.where(pos_mu, mu, 1.0)), 0.0)
-    r_pos = (q_1 * inv_sqrt_mu[None, :]) @ q_1.T
-    p_null = (q_1 * np.where(~pos_mu, 1.0, 0.0)[None, :]) @ q_1.T
-    t_eff = r_pos @ t_g @ r_pos.T + float(np.max(sampled_g)) * p_null
-    t_eff = 0.5 * (t_eff + t_eff.T)
-
-    unwhite = u_c * sqrt_lam_c[None, :]
-    cov_free = unwhite @ t_eff @ unwhite.T
-    cov_free = 0.5 * (cov_free + cov_free.T)
-
+    cov_free = _whiten_scale_covariance_g_k(
+        cov_iid[1:, 1:],
+        s_1,
+        s_g,
+        max_g=float(np.max(sampled_g)),
+    )
     cov_out = np.zeros_like(cov_iid)
     cov_out[1:, 1:] = cov_free
     np.fill_diagonal(cov_out, np.maximum(np.diag(cov_out), 0.0))
@@ -437,16 +540,25 @@ def _geyer_ips_1d(series: np.ndarray) -> float:
     n = x.shape[0]
     if n < 4:
         return 1.0
-    if float(np.ptp(x)) == 0.0:
+    x_min = float(np.min(x))
+    x_max = float(np.max(x))
+    if x_min == x_max:
         return 1.0
-    centered = x - float(np.mean(x))
-    variance = float(np.dot(centered, centered)) / float(n)
-    scale = max(1.0, float(np.mean(x * x)))
-    if variance <= 1e-24 * scale or not np.isfinite(variance):
+    abs_max = max(abs(x_min), abs(x_max))
+    if abs_max == 0.0 or not np.isfinite(abs_max):
+        return 1.0
+    x_norm = x / abs_max
+    centered = x_norm - float(np.mean(x_norm))
+    max_centered = float(np.max(np.abs(centered)))
+    if max_centered <= 1e-12 or not np.isfinite(max_centered):
+        return 1.0
+    scaled = centered / max_centered
+    variance = float(np.dot(scaled, scaled)) / float(n)
+    if variance <= 1e-24 or not np.isfinite(variance):
         return 1.0
 
     fft_size = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(centered, n=fft_size)
+    spec = np.fft.rfft(scaled, n=fft_size)
     acf = np.fft.irfft(spec * np.conj(spec), n=fft_size)[:n]
     if acf[0] <= 0.0 or not np.isfinite(acf[0]):
         return 1.0
@@ -573,19 +685,24 @@ def _solve_mbar_sampled(
     return f_s, max_grad, bool(max_grad < tol), total_iters
 
 
-def _pmf_profile_from_bins(
+def _bin_statistics_from_flat_idx(
     flat_idx: np.ndarray,
     *,
     n_bins: int,
     counts_flat: np.ndarray,
     log_w: np.ndarray,
-    free_energies: np.ndarray,
-    u: np.ndarray,
-    counts_k: np.ndarray,
     kbt: float,
-    g_k: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """Compute binned free energies, Woodbury uncertainties, and Kish neff."""
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    int,
+]:
+    """Compute per-bin log partition functions, shifted free energies, and neff."""
 
     occupied = np.flatnonzero(counts_flat > 0)
     if occupied.size == 0:
@@ -616,6 +733,48 @@ def _pmf_profile_from_bins(
 
     ref_flat = int(occupied[int(np.argmin(free_energy_flat[occupied]))])
     free_energy_flat[occupied] = (free_energy_flat[occupied] - free_energy_flat[ref_flat]) * kbt
+    return (
+        occupied,
+        sorted_samples,
+        split_points,
+        split_ends,
+        free_energy_flat,
+        neff_flat,
+        bin_log_z,
+        ref_flat,
+    )
+
+
+def _pmf_profile_from_bins(
+    flat_idx: np.ndarray,
+    *,
+    n_bins: int,
+    counts_flat: np.ndarray,
+    log_w: np.ndarray,
+    free_energies: np.ndarray,
+    u: np.ndarray,
+    counts_k: np.ndarray,
+    kbt: float,
+    g_k: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Compute binned free energies, Woodbury uncertainties, and Kish neff."""
+
+    (
+        occupied,
+        sorted_samples,
+        split_points,
+        split_ends,
+        free_energy_flat,
+        neff_flat,
+        bin_log_z,
+        ref_flat,
+    ) = _bin_statistics_from_flat_idx(
+        flat_idx,
+        n_bins=n_bins,
+        counts_flat=counts_flat,
+        log_w=log_w,
+        kbt=kbt,
+    )
 
     sampled_mask = counts_k > 0
     n_s = counts_k[sampled_mask]
@@ -663,3 +822,89 @@ def _pmf_profile_from_bins(
     )
     uncertainty_flat[ref_flat] = 0.0
     return free_energy_flat, uncertainty_flat, neff_flat, ref_flat
+
+
+def _pmf_profile_with_covariance_from_bins(
+    flat_idx: np.ndarray,
+    *,
+    n_bins: int,
+    counts_flat: np.ndarray,
+    log_w: np.ndarray,
+    free_energies: np.ndarray,
+    u: np.ndarray,
+    counts_k: np.ndarray,
+    kbt: float,
+    g_k: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
+    """Compute binned free energies, full correlated Woodbury covariance, and neff."""
+
+    (
+        occupied,
+        sorted_samples,
+        split_points,
+        split_ends,
+        free_energy_flat,
+        neff_flat,
+        bin_log_z,
+        ref_flat,
+    ) = _bin_statistics_from_flat_idx(
+        flat_idx,
+        n_bins=n_bins,
+        counts_flat=counts_flat,
+        log_w=log_w,
+        kbt=kbt,
+    )
+
+    sampled_mask = counts_k > 0
+    n_s = counts_k[sampled_mask]
+    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
+    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
+
+    m_occ = int(occupied.size)
+    ref_pos = int(np.searchsorted(occupied, ref_flat))
+    sum_w2 = np.empty(m_occ, dtype=np.float64)
+    z_bin = np.empty((m_occ, q_mat.shape[1]), dtype=np.float64)
+    bin_samples: list[np.ndarray] = []
+    bin_weights: list[np.ndarray] = []
+    for occ_pos, (b_idx, start, end) in enumerate(
+        zip(occupied.tolist(), split_points.tolist(), split_ends.tolist(), strict=True)
+    ):
+        s_idx = sorted_samples[start:end]
+        w_bin = np.exp(log_w[s_idx] - bin_log_z[b_idx])
+        bin_samples.append(s_idx)
+        bin_weights.append(w_bin)
+        sum_w2[occ_pos] = float(np.sum(w_bin * w_bin))
+        z_bin[occ_pos] = (w_bin @ q_mat[s_idx]) @ eigvecs
+
+    z_diff = z_bin - z_bin[ref_pos : ref_pos + 1]
+    cov_iid = np.diag(sum_w2) + sum_w2[ref_pos] + (z_diff * alpha[None, :]) @ z_diff.T
+    cov_iid = 0.5 * (cov_iid + cov_iid.T)
+    cov_iid[ref_pos, :] = 0.0
+    cov_iid[:, ref_pos] = 0.0
+    np.fill_diagonal(cov_iid, np.maximum(np.diag(cov_iid), 0.0))
+
+    cov_occ_reduced = _scale_pmf_covariance_g_k(
+        cov_iid,
+        z_diff,
+        ref_pos=ref_pos,
+        q_mat=q_mat,
+        eigvecs=eigvecs,
+        alpha=alpha,
+        counts_k=counts_k,
+        g_k=g_k,
+        bin_samples=bin_samples,
+        bin_weights=bin_weights,
+    )
+    cov_occ_phys = (kbt * kbt) * cov_occ_reduced
+    cov_occ_phys = 0.5 * (cov_occ_phys + cov_occ_phys.T)
+    cov_occ_phys[ref_pos, :] = 0.0
+    cov_occ_phys[:, ref_pos] = 0.0
+    np.fill_diagonal(cov_occ_phys, np.maximum(np.diag(cov_occ_phys), 0.0))
+
+    cov_full = np.full((n_bins, n_bins), np.nan, dtype=np.float64)
+    cov_full[np.ix_(occupied, occupied)] = cov_occ_phys
+
+    uncertainty_flat = np.full(n_bins, np.nan, dtype=np.float64)
+    uncertainty_flat[occupied] = np.sqrt(np.maximum(np.diag(cov_occ_phys), 0.0))
+    uncertainty_flat[ref_flat] = 0.0
+    return free_energy_flat, uncertainty_flat, neff_flat, ref_flat, cov_full

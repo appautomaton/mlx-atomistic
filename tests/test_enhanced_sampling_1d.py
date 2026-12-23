@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import warnings
+from dataclasses import replace
+
 import mlx.core as mx
 import numpy as np
 import pytest
+from scipy.integrate import quad
 from scipy.special import logsumexp
 
 from mlx_atomistic.core import Cell
@@ -18,6 +22,7 @@ from mlx_atomistic.enhanced_sampling import (
     PeriodicTorsionBiasPotential,
     PMF1DResult,
     UmbrellaBias,
+    basin_free_energy_difference,
     binding_free_energy_from_1d_pmf,
     evaluate_umbrella_bias_matrix,
     pmf_1d_from_mbar,
@@ -32,6 +37,7 @@ from mlx_atomistic.forcefields import HarmonicBondPotential, NonbondedPotential
 from mlx_atomistic.interaction_engine import _DeviceFusedHalfSchedule32
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig
 from mlx_atomistic.neighbors import NeighborListManager, NeighborTiles
+from mlx_atomistic.nonbonded import diagonal_strain_virial
 from mlx_atomistic.pme import PMEConfig
 from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
 from mlx_atomistic.units import (
@@ -876,6 +882,8 @@ def test_1d_asymmetric_double_well_umbrella_pmf_matches_exact_quadrature():
     assert pmf.uncertainty[pmf.ref_bin] == 0.0
     assert pmf.window_histograms is not None
     assert pmf.window_histograms.shape == (11, 44)
+    assert pmf.free_energy_covariance is not None
+    assert pmf.free_energy_covariance.shape == (44, 44)
 
     # Read-only array guarantee.
     for arr in (
@@ -886,6 +894,7 @@ def test_1d_asymmetric_double_well_umbrella_pmf_matches_exact_quadrature():
         pmf.counts,
         pmf.neff,
         pmf.window_histograms,
+        pmf.free_energy_covariance,
     ):
         assert not arr.flags.writeable
         with pytest.raises(ValueError):
@@ -946,16 +955,31 @@ def test_pmf_1d_woodbury_matches_dense_pinv_and_explicit_periodicity():
     b_idx = np.where((xs >= -3.0) & (xs <= 3.0), np.minimum(b_idx, 5), -1)
     w_ref = np.where(b_idx == pmf.ref_bin, np.exp(mbar.log_weights), 0.0)
     w_ref /= w_ref.sum()
+    assert pmf.free_energy_covariance is not None
+    cov = pmf.free_energy_covariance
+    diffs: dict[int, np.ndarray] = {}
     for m in range(6):
         if pmf.counts[m] == 0:
             assert np.isnan(pmf.free_energy[m])
             assert np.isnan(pmf.uncertainty[m])
+            assert np.all(np.isnan(cov[m, :]))
+            assert np.all(np.isnan(cov[:, m]))
             continue
         w_m = np.where(b_idx == m, np.exp(mbar.log_weights), 0.0)
         w_m /= w_m.sum()
         diff = w_m - w_ref
+        diffs[m] = diff
         expected_se = 2.0 * np.sqrt(max(float(diff @ a_pinv @ diff), 0.0))
         assert pmf.uncertainty[m] == pytest.approx(expected_se, abs=1e-11)
+        assert cov[m, m] == pytest.approx(pmf.uncertainty[m] ** 2, abs=1e-13)
+        if m == pmf.ref_bin:
+            assert cov[pmf.ref_bin, m] == 0.0
+    for m1, d1 in diffs.items():
+        for m2, d2 in diffs.items():
+            expected_cov = 4.0 * float(d1 @ a_pinv @ d2)
+            assert cov[m1, m2] == pytest.approx(expected_cov, abs=1e-11)
+            if m1 == pmf.ref_bin or m2 == pmf.ref_bin:
+                assert cov[m1, m2] == 0.0
 
     # Explicit periodic=False on a 2*pi-wide range does NOT wrap out-of-range samples.
     out_of_range_xs = np.concatenate([xs, np.array([10.0])])
@@ -1495,3 +1519,686 @@ def test_com_distance_and_steered_relative_match_openmm_custom_centroid_bond_for
         es_mlx, fs_mlx = steer.energy_forces(mx.array(positions.astype(np.float32)))
         assert float(es_mlx) == pytest.approx(es_omm, abs=1e-4)
         np.testing.assert_allclose(np.asarray(fs_mlx), fs_omm, atol=1e-3)
+
+
+def _sample_radial_umbrella_dataset(
+    rng: np.random.Generator,
+    *,
+    depth: float,
+    kbt: float,
+    centers: np.ndarray,
+    k_bias: float,
+    n_per: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    r_grid = np.linspace(1e-4, 11.0, 12000)
+    u_true = -depth * np.exp(-0.5 * (r_grid / 1.6) ** 2)
+    samples = []
+    for center in centers:
+        u_eff = (u_true + 0.5 * k_bias * (r_grid - center) ** 2) / kbt - 2.0 * np.log(r_grid)
+        log_p = -u_eff - logsumexp(-u_eff)
+        cdf = np.cumsum(np.exp(log_p))
+        u_rand = rng.uniform(size=n_per)
+        idx = np.clip(np.searchsorted(cdf, u_rand), 0, r_grid.size - 1)
+        samples.append(r_grid[idx])
+    all_r = np.concatenate(samples)
+    u_kn = 0.5 * k_bias * (all_r[None, :] - centers[:, None]) ** 2 / kbt
+    n_k = np.full(centers.size, n_per, dtype=np.int64)
+    return all_r, u_kn, n_k
+
+
+def test_pmf_1d_covariance_and_binding_free_energy_correlated_se_invariance():
+    rng = np.random.default_rng(2027)
+    kbt = 2.494339
+    v0 = 1660.539067
+    centers = np.linspace(0.6, 9.4, 10)
+    k_bias = 7.0 * kbt
+    g_het = np.linspace(1.0, 6.0, centers.size)
+
+    all_r, u_kn, n_k = _sample_radial_umbrella_dataset(
+        rng,
+        depth=8.0,
+        kbt=kbt,
+        centers=centers,
+        k_bias=k_bias,
+        n_per=350,
+    )
+    mbar = solve_mbar(u_kn, n_k, tol=1e-13)
+    assert mbar.converged
+
+    mask_b = (all_r >= 0.0) & (all_r <= 5.0)
+    mask_u = (all_r >= 6.0) & (all_r <= 10.0)
+    df_basin, se_basin_iid = basin_free_energy_difference(
+        mbar,
+        u_kn,
+        n_k,
+        mask_a=mask_u,
+        mask_b=mask_b,
+        kbt=kbt,
+    )
+    _, se_basin_gk = basin_free_energy_difference(
+        mbar,
+        u_kn,
+        n_k,
+        mask_a=mask_u,
+        mask_b=mask_b,
+        kbt=kbt,
+        statistical_inefficiencies=g_het,
+    )
+    v_unbound_exact = (4.0 / 3.0) * np.pi * (10.0**3 - 6.0**3)
+    dg_basin = df_basin - kbt * np.log(v_unbound_exact / v0)
+
+    # Bin-refinement invariance (bins=40 vs bins=160) and exact parity with basin SE.
+    pmf_40 = pmf_1d_from_mbar(
+        all_r, mbar, u_kn, n_k, bins=40, range_bounds=(0.0, 10.0), kbt=kbt
+    )
+    pmf_160 = pmf_1d_from_mbar(
+        all_r, mbar, u_kn, n_k, bins=160, range_bounds=(0.0, 10.0), kbt=kbt
+    )
+    assert pmf_40.free_energy_covariance is not None
+    assert pmf_160.free_energy_covariance is not None
+
+    dg_40, se_40 = binding_free_energy_from_1d_pmf(
+        pmf_40,
+        bound_range=(0.0, 5.0),
+        unbound_range=(6.0, 10.0),
+        geometry="radial",
+        standard_volume_angstrom3=v0,
+    )
+    dg_160, se_160 = binding_free_energy_from_1d_pmf(
+        pmf_160,
+        bound_range=(0.0, 5.0),
+        unbound_range=(6.0, 10.0),
+        geometry="radial",
+        standard_volume_angstrom3=v0,
+    )
+    assert dg_40 == pytest.approx(dg_basin, abs=1e-12)
+    assert dg_160 == pytest.approx(dg_basin, abs=1e-12)
+    assert se_40 == pytest.approx(se_basin_iid, abs=1e-12)
+    assert se_160 == pytest.approx(se_basin_iid, abs=1e-12)
+
+    # Diagonal-only fallback shrinks substantially on bin refinement and underestimates SE.
+    pmf_40_diag = PMF1DResult(
+        edges=pmf_40.edges,
+        centers=pmf_40.centers,
+        free_energy=pmf_40.free_energy,
+        uncertainty=pmf_40.uncertainty,
+        counts=pmf_40.counts,
+        neff=pmf_40.neff,
+        ref_bin=pmf_40.ref_bin,
+        kbt=pmf_40.kbt,
+    )
+    pmf_160_diag = PMF1DResult(
+        edges=pmf_160.edges,
+        centers=pmf_160.centers,
+        free_energy=pmf_160.free_energy,
+        uncertainty=pmf_160.uncertainty,
+        counts=pmf_160.counts,
+        neff=pmf_160.neff,
+        ref_bin=pmf_160.ref_bin,
+        kbt=pmf_160.kbt,
+    )
+    _, se_40_diag = binding_free_energy_from_1d_pmf(
+        pmf_40_diag, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+    )
+    _, se_160_diag = binding_free_energy_from_1d_pmf(
+        pmf_160_diag, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+    )
+    assert se_160_diag < 0.75 * se_40_diag
+    assert se_160_diag < 0.5 * se_160
+
+    # Explicit covariance override reproduces the full correlated SE from a diag-only PMF.
+    dg_ovr, se_ovr = binding_free_energy_from_1d_pmf(
+        pmf_40_diag,
+        bound_range=(0.0, 5.0),
+        unbound_range=(6.0, 10.0),
+        covariance=pmf_40.free_energy_covariance,
+    )
+    assert dg_ovr == pytest.approx(dg_40, abs=1e-13)
+    assert se_ovr == pytest.approx(se_40, abs=1e-13)
+
+    # Heterogeneous g_k preserves PSD, Loewner bounds, bin-refinement invariance, and basin parity.
+    pmf_40_gk = pmf_1d_from_mbar(
+        all_r,
+        mbar,
+        u_kn,
+        n_k,
+        bins=40,
+        range_bounds=(0.0, 10.0),
+        kbt=kbt,
+        statistical_inefficiencies=g_het,
+    )
+    pmf_160_gk = pmf_1d_from_mbar(
+        all_r,
+        mbar,
+        u_kn,
+        n_k,
+        bins=160,
+        range_bounds=(0.0, 10.0),
+        kbt=kbt,
+        statistical_inefficiencies=g_het,
+    )
+    assert pmf_40_gk.free_energy_covariance is not None
+    occ_40 = np.flatnonzero(pmf_40_gk.counts > 0)
+    c0_occ = pmf_40.free_energy_covariance[np.ix_(occ_40, occ_40)]
+    cgk_occ = pmf_40_gk.free_energy_covariance[np.ix_(occ_40, occ_40)]
+    np.testing.assert_allclose(cgk_occ, cgk_occ.T, atol=1e-13)
+    np.testing.assert_allclose(
+        np.diag(cgk_occ), pmf_40_gk.uncertainty[occ_40] ** 2, atol=1e-13
+    )
+    assert np.all(np.linalg.eigvalsh(cgk_occ) >= -1e-13)
+    assert np.all(np.linalg.eigvalsh(cgk_occ - float(np.min(g_het)) * c0_occ) >= -1e-12)
+    assert np.all(np.linalg.eigvalsh(float(np.max(g_het)) * c0_occ - cgk_occ) >= -1e-12)
+
+    _, se_40_gk = binding_free_energy_from_1d_pmf(
+        pmf_40_gk, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+    )
+    _, se_160_gk = binding_free_energy_from_1d_pmf(
+        pmf_160_gk, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+    )
+    assert se_40_gk == pytest.approx(se_basin_gk, rel=0.02)
+    assert se_160_gk == pytest.approx(se_basin_gk, rel=0.02)
+    assert se_160_gk == pytest.approx(se_40_gk, rel=0.01)
+
+    # Exact gauge invariance when ref_bin lies inside unbound_range (both i.i.d. and g_k).
+    unbound_ref = int(np.flatnonzero((pmf_40.centers >= 7.0) & (pmf_40.counts > 0))[0])
+    assert unbound_ref != pmf_40.ref_bin
+    for pmf_src, dg_ref_val, se_ref_val in (
+        (pmf_40, dg_40, se_40),
+        (pmf_40_gk, dg_40, se_40_gk),
+    ):
+        assert pmf_src.free_energy_covariance is not None
+        n_b = pmf_src.centers.size
+        occ = np.flatnonzero(pmf_src.counts > 0)
+        j_mat = np.eye(occ.size, dtype=np.float64)
+        new_ref_pos = int(np.searchsorted(occ, unbound_ref))
+        j_mat[:, new_ref_pos] -= 1.0
+        cov_occ_old = pmf_src.free_energy_covariance[np.ix_(occ, occ)]
+        cov_occ_new = j_mat @ cov_occ_old @ j_mat.T
+        cov_occ_new = 0.5 * (cov_occ_new + cov_occ_new.T)
+        cov_occ_new[new_ref_pos, :] = 0.0
+        cov_occ_new[:, new_ref_pos] = 0.0
+        cov_shifted = np.full((n_b, n_b), np.nan, dtype=np.float64)
+        cov_shifted[np.ix_(occ, occ)] = cov_occ_new
+        fe_shifted = pmf_src.free_energy.copy()
+        fe_shifted[occ] -= fe_shifted[unbound_ref]
+        unc_shifted = np.full(n_b, np.nan, dtype=np.float64)
+        unc_shifted[occ] = np.sqrt(np.maximum(np.diag(cov_occ_new), 0.0))
+        unc_shifted[unbound_ref] = 0.0
+        pmf_rebased = PMF1DResult(
+            edges=pmf_src.edges,
+            centers=pmf_src.centers,
+            free_energy=fe_shifted,
+            uncertainty=unc_shifted,
+            counts=pmf_src.counts,
+            neff=pmf_src.neff,
+            ref_bin=unbound_ref,
+            kbt=kbt,
+            free_energy_covariance=cov_shifted,
+        )
+        dg_reb, se_reb = binding_free_energy_from_1d_pmf(
+            pmf_rebased, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+        )
+        assert dg_reb == pytest.approx(dg_ref_val, abs=1e-12)
+        assert se_reb == pytest.approx(se_ref_val, abs=1e-12)
+
+    # Shallow well where ref_bin naturally lands inside unbound_range in pmf_1d_from_mbar.
+    shallow_r, shallow_u, shallow_n = _sample_radial_umbrella_dataset(
+        rng,
+        depth=1.0,
+        kbt=kbt,
+        centers=centers,
+        k_bias=k_bias,
+        n_per=250,
+    )
+    mbar_sh = solve_mbar(shallow_u, shallow_n, tol=1e-13)
+    pmf_sh = pmf_1d_from_mbar(
+        shallow_r, mbar_sh, shallow_u, shallow_n, bins=40, range_bounds=(0.0, 10.0), kbt=kbt
+    )
+    assert 6.0 <= pmf_sh.centers[pmf_sh.ref_bin] <= 10.0
+    _, se_sh = binding_free_energy_from_1d_pmf(
+        pmf_sh, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+    )
+    _, se_sh_basin = basin_free_energy_difference(
+        mbar_sh,
+        shallow_u,
+        shallow_n,
+        mask_a=(shallow_r >= 6.0) & (shallow_r <= 10.0),
+        mask_b=(shallow_r >= 0.0) & (shallow_r <= 5.0),
+        kbt=kbt,
+    )
+    assert se_sh == pytest.approx(se_sh_basin, abs=1e-12)
+
+    # Monte Carlo empirical SD calibration: correlated SE matches empirical SD across repeats.
+    mc_dgs = []
+    mc_ses = []
+    mc_diag_ses = []
+    mc_centers = np.linspace(0.8, 9.2, 8)
+    for _ in range(90):
+        r_mc, u_mc, n_mc = _sample_radial_umbrella_dataset(
+            rng,
+            depth=6.0,
+            kbt=kbt,
+            centers=mc_centers,
+            k_bias=5.0 * kbt,
+            n_per=180,
+        )
+        m_mc = solve_mbar(u_mc, n_mc, tol=1e-12)
+        p_mc = pmf_1d_from_mbar(
+            r_mc, m_mc, u_mc, n_mc, bins=80, range_bounds=(0.0, 10.0), kbt=kbt
+        )
+        dg_mc, se_mc = binding_free_energy_from_1d_pmf(
+            p_mc, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+        )
+        p_mc_diag = PMF1DResult(
+            edges=p_mc.edges,
+            centers=p_mc.centers,
+            free_energy=p_mc.free_energy,
+            uncertainty=p_mc.uncertainty,
+            counts=p_mc.counts,
+            neff=p_mc.neff,
+            ref_bin=p_mc.ref_bin,
+            kbt=kbt,
+        )
+        _, se_mc_diag = binding_free_energy_from_1d_pmf(
+            p_mc_diag, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+        )
+        mc_dgs.append(dg_mc)
+        mc_ses.append(se_mc)
+        mc_diag_ses.append(se_mc_diag)
+    emp_sd = float(np.std(mc_dgs, ddof=1))
+    mean_se = float(np.mean(mc_ses))
+    mean_diag_se = float(np.mean(mc_diag_ses))
+    assert 0.80 <= mean_se / emp_sd <= 1.25
+    assert mean_diag_se / emp_sd < 0.55
+
+    # Exact spherical shell integration on coarse bins recovers 3D histogram binding free energy.
+    coarse_edges = np.linspace(0.0, 10.0, 21, dtype=np.float64)
+    coarse_centers = 0.5 * (coarse_edges[:-1] + coarse_edges[1:])
+    k_trap = 15.0
+    depth_trap = 25.0
+    p_exact = np.array(
+        [
+            quad(
+                lambda r: (
+                    4.0
+                    * np.pi
+                    * r**2
+                    * np.exp(-(0.5 * k_trap * r**2 - depth_trap if r < 5.0 else 0.0) / kbt)
+                ),
+                coarse_edges[idx],
+                coarse_edges[idx + 1],
+            )[0]
+            for idx in range(20)
+        ],
+        dtype=np.float64,
+    )
+    f_exact = -kbt * np.log(p_exact)
+    ref_c = int(np.argmin(f_exact))
+    f_exact -= f_exact[ref_c]
+    pmf_coarse = PMF1DResult(
+        edges=coarse_edges,
+        centers=coarse_centers,
+        free_energy=f_exact,
+        uncertainty=np.zeros(20, dtype=np.float64),
+        counts=np.ones(20, dtype=np.int64),
+        neff=np.ones(20, dtype=np.float64),
+        ref_bin=ref_c,
+        kbt=kbt,
+    )
+    dg_coarse, _ = binding_free_energy_from_1d_pmf(
+        pmf_coarse,
+        bound_range=(0.0, 5.0),
+        unbound_range=(6.0, 10.0),
+        geometry="radial",
+        standard_volume_angstrom3=v0,
+    )
+    k_exact_trap = np.exp(depth_trap / kbt) * (2.0 * np.pi * kbt / k_trap) ** 1.5
+    dg_exact_trap = -kbt * np.log(k_exact_trap / v0)
+    assert dg_coarse == pytest.approx(dg_exact_trap, abs=1e-12)
+
+    # Validation checks: overlapping ranges, shared bin, mismatched centers, bad covariance.
+    for b_rng, u_rng in (
+        ((0.0, 6.0), (5.0, 10.0)),
+        ((5.0, 10.0), (0.0, 6.0)),
+        ((1.0, 9.0), (3.0, 7.0)),
+    ):
+        with pytest.raises(ValueError, match="overlap"):
+            binding_free_energy_from_1d_pmf(pmf_40, bound_range=b_rng, unbound_range=u_rng)
+
+    # Touching ranges that share an exact bin center are rejected.
+    odd_edges = np.linspace(0.0, 10.0, 20, dtype=np.float64)
+    odd_centers = 0.5 * (odd_edges[:-1] + odd_edges[1:])
+    assert np.any(np.isclose(odd_centers, 5.0))
+    pmf_odd = PMF1DResult(
+        edges=odd_edges,
+        centers=odd_centers,
+        free_energy=np.zeros(19),
+        uncertainty=np.zeros(19),
+        counts=np.ones(19, dtype=np.int64),
+        neff=np.ones(19),
+        ref_bin=0,
+        kbt=kbt,
+    )
+    with pytest.raises(ValueError, match="share any bins"):
+        binding_free_energy_from_1d_pmf(
+            pmf_odd, bound_range=(0.0, 5.0), unbound_range=(5.0, 10.0)
+        )
+
+    # Mismatched pmf.centers is rejected.
+    pmf_bad_centers = PMF1DResult(
+        edges=coarse_edges,
+        centers=coarse_centers + 0.05,
+        free_energy=f_exact,
+        uncertainty=np.zeros(20),
+        counts=np.ones(20, dtype=np.int64),
+        neff=np.ones(20),
+        ref_bin=ref_c,
+        kbt=kbt,
+    )
+    with pytest.raises(ValueError, match="midpoints"):
+        binding_free_energy_from_1d_pmf(
+            pmf_bad_centers, bound_range=(0.0, 5.0), unbound_range=(6.0, 10.0)
+        )
+
+    # Negative lower edge with positive bin center is rejected in radial geometry.
+    neg_lo_edges = np.array([-0.2, 0.8, 5.0, 10.0], dtype=np.float64)
+    pmf_neg_lo = PMF1DResult(
+        edges=neg_lo_edges,
+        centers=0.5 * (neg_lo_edges[:-1] + neg_lo_edges[1:]),
+        free_energy=np.zeros(3),
+        uncertainty=np.zeros(3),
+        counts=np.ones(3, dtype=np.int64),
+        neff=np.ones(3),
+        ref_bin=0,
+        kbt=kbt,
+    )
+    with pytest.raises(ValueError, match="non-negative bin edges"):
+        binding_free_energy_from_1d_pmf(
+            pmf_neg_lo, bound_range=(0.0, 4.0), unbound_range=(5.0, 10.0), geometry="radial"
+        )
+
+    # Invalid covariance arguments are rejected.
+    n40 = pmf_40.centers.size
+    asym_cov = np.eye(n40)
+    asym_cov[1, 2] = 0.5
+    neg_diag_cov = np.eye(n40)
+    neg_diag_cov[1, 1] = -0.1
+    indef_cov = np.eye(n40)
+    indef_cov[0:20, 0:20] = -10.0
+    np.fill_diagonal(indef_cov, 0.0)
+    nan_cov = np.eye(n40)
+    nan_cov[1, 1] = np.nan
+    for bad_cov in (
+        np.eye(n40 - 1),
+        asym_cov,
+        neg_diag_cov,
+        indef_cov,
+        nan_cov,
+        np.ones((n40, n40), dtype=bool),
+    ):
+        with pytest.raises(ValueError):
+            binding_free_energy_from_1d_pmf(
+                pmf_40_diag,
+                bound_range=(0.0, 5.0),
+                unbound_range=(6.0, 10.0),
+                covariance=bad_cov,
+            )
+
+
+def _fd_unwrapped_molecular_virial_fp64(
+    energy_fn,
+    positions: np.ndarray,
+    cell_matrix: np.ndarray,
+    molecule_ids: np.ndarray,
+    *,
+    eps: float = 1e-5,
+) -> np.ndarray:
+    """Central FD virial under PBC-unwrapped rigid-molecule geometric-center strain."""
+
+    # Unwrap each molecule relative to its first atom so internal vectors stay intact.
+    unwrapped = positions.copy()
+    centers = np.zeros_like(positions)
+    for mol_id in np.unique(molecule_ids).tolist():
+        idx = np.flatnonzero(molecule_ids == mol_id)
+        anchor = positions[idx[0]]
+        rel = _minimum_image_fp64(positions[idx] - anchor[None, :], cell_matrix)
+        mol_unwrapped = anchor[None, :] + rel
+        unwrapped[idx] = mol_unwrapped
+        centers[idx] = np.mean(mol_unwrapped, axis=0, keepdims=True)
+    internal = unwrapped - centers
+
+    virial = np.zeros((3, 3), dtype=np.float64)
+    eye = np.eye(3, dtype=np.float64)
+    for a in range(3):
+        for b in range(3):
+            delta = np.zeros((3, 3), dtype=np.float64)
+            delta[a, b] = eps
+            pos_p = centers @ (eye + delta) + internal
+            pos_m = centers @ (eye - delta) + internal
+            cell_p = cell_matrix @ (eye + delta)
+            cell_m = cell_matrix @ (eye - delta)
+            virial[a, b] = -(energy_fn(pos_p, cell_p) - energy_fn(pos_m, cell_m)) / (2.0 * eps)
+    return virial
+
+
+def test_harmonic_cv_bias_pbc_unwrapped_molecular_virial():
+    # Molecule 0 has atoms [0, 1, 2, 6] (atom 6 is a spectator) straddling x=0/L.
+    # Molecule 1 has atoms [3, 4, 5] straddling y=0/L.
+    unwrapped = np.array(
+        [
+            [0.2, 2.0, 2.0],
+            [-0.5, 2.4, 2.2],
+            [0.6, 1.5, 2.5],
+            [3.2, 0.1, 3.4],
+            [3.8, -0.6, 3.1],
+            [2.9, 0.5, 3.9],
+            [-0.3, 1.7, 1.6],
+        ],
+        dtype=np.float64,
+    )
+    masses = np.array([12.0, 1.0, 16.0, 14.0, 12.0, 1.0, 12.0], dtype=np.float64)
+    mol_ids_inter = np.array([0, 0, 0, 1, 1, 1, 0], dtype=np.int32)
+    mol_ids_intra = np.zeros(7, dtype=np.int32)
+
+    ortho_mat = np.diag([12.0, 12.0, 12.0])
+    tric_mat = _triclinic_cell_matrix()
+
+    for cell_kind, cell_mat in (("ortho", ortho_mat), ("triclinic", tric_mat)):
+        cell = Cell(cell_mat)
+        inv = np.linalg.inv(cell_mat)
+        frac = unwrapped @ inv
+        wrapped = (frac - np.floor(frac)) @ cell_mat
+        interior = unwrapped + np.array([4.0, 4.0, 4.0])
+        pos_w = mx.array(wrapped.astype(np.float32))
+        pos_int = mx.array(interior.astype(np.float32))
+
+        cases = (
+            ("dist_intra", DistanceCV([(0, 1)]), 1.5),
+            ("dist_inter", DistanceCV([(0, 3)]), 2.5),
+            ("dist_mixed", DistanceCV([(0, 1), (1, 3)]), [1.5, 2.5]),
+            ("comb_inter", DistanceCombinationCV([(0, 1), (1, 3)], [1.0, -1.0]), 0.5),
+            ("com_inter", COMDistanceCV([0, 1, 2], [3, 4, 5], masses), 2.5),
+            ("dihedral_inter", DihedralCV([0, 1, 3, 4]), 0.5),
+        )
+        for label, cv, center in cases:
+            bias = HarmonicCVBiasPotential(cv, center=center, spring_constant=25.0)
+
+            # Purely intramolecular restraint on a boundary-straddling molecule is exact zero.
+            v_intra = bias.analytic_virial_tensor(
+                pos_w,
+                cell=cell,
+                masses=mx.array(masses.astype(np.float32)),
+                molecule_ids=mol_ids_intra,
+            )
+            np.testing.assert_array_equal(
+                np.asarray(v_intra), np.zeros((3, 3), dtype=np.float32)
+            )
+
+            # Intermolecular (and mixed) molecular virial matches unwrapped rigid-molecule FD.
+            v_inter = np.asarray(
+                bias.analytic_virial_tensor(
+                    pos_w,
+                    cell=cell,
+                    masses=mx.array(masses.astype(np.float32)),
+                    molecule_ids=mol_ids_inter,
+                ),
+                dtype=np.float64,
+            )
+            if label == "dist_intra":
+                np.testing.assert_array_equal(v_inter, np.zeros((3, 3), dtype=np.float64))
+                continue
+
+            def _energy_fp64(p: np.ndarray, cmat: np.ndarray, term=bias) -> float:
+                c = Cell(cmat)
+                if isinstance(term.cv, DistanceCV):
+                    pairs = np.asarray(term.cv.pairs, dtype=np.int64)
+                    total = 0.0
+                    for idx_p, (i, j) in enumerate(pairs.tolist()):
+                        dr = _minimum_image_fp64(p[j] - p[i], cmat)
+                        d = np.sqrt(np.dot(dr, dr) + 1e-24)
+                        total += 0.5 * term._spring_constant_np[idx_p] * (
+                            d - term._center_np[idx_p]
+                        ) ** 2
+                    return float(total)
+                if isinstance(term.cv, DistanceCombinationCV):
+                    pairs = np.asarray(term.cv.pairs, dtype=np.int64)
+                    wts = np.asarray(term.cv.weights, dtype=np.float64)
+                    q = 0.0
+                    for idx_p, (i, j) in enumerate(pairs.tolist()):
+                        dr = _minimum_image_fp64(p[j] - p[i], cmat)
+                        q += wts[idx_p] * np.sqrt(np.dot(dr, dr) + 1e-24)
+                    return float(0.5 * term._spring_constant_np[0] * (q - term._center_np[0]) ** 2)
+                if isinstance(term.cv, COMDistanceCV):
+                    com_a = _group_com_fp64(p, [0, 1, 2], masses, cmat)
+                    com_b = _group_com_fp64(p, [3, 4, 5], masses, cmat)
+                    dr = _minimum_image_fp64(com_b - com_a, cmat)
+                    d = np.sqrt(np.dot(dr, dr) + 1e-24)
+                    return float(0.5 * term._spring_constant_np[0] * (d - term._center_np[0]) ** 2)
+                if isinstance(term.cv, DihedralCV):
+                    q = np.asarray(term.cv.atoms, dtype=np.int64)[0]
+                    b1 = _minimum_image_fp64(p[q[1]] - p[q[0]], cmat)
+                    b2 = _minimum_image_fp64(p[q[2]] - p[q[1]], cmat)
+                    b3 = _minimum_image_fp64(p[q[3]] - p[q[2]], cmat)
+                    n1 = np.cross(b1, b2)
+                    n2 = np.cross(b2, b3)
+                    b2_hat = b2 / np.linalg.norm(b2)
+                    theta = float(np.arctan2(np.dot(np.cross(n1, n2), b2_hat), np.dot(n1, n2)))
+                    delta = float(wrap_periodic_angle(theta - term._center_np[0]))
+                    return float(0.5 * term._spring_constant_np[0] * delta * delta)
+                return float(term.potential_energy(mx.array(p.astype(np.float32)), cell=c))
+
+            fd_mol = _fd_unwrapped_molecular_virial_fp64(
+                _energy_fp64, wrapped, cell_mat, mol_ids_inter
+            )
+            expected = np.diag(np.diag(fd_mol)) if cell_kind == "ortho" else fd_mol
+            np.testing.assert_allclose(v_inter, expected, atol=2e-3, rtol=1e-4)
+
+            if cell_kind == "ortho":
+                oracle_int = np.asarray(
+                    diagonal_strain_virial(
+                        pos_int,
+                        cell,
+                        bias.potential_energy,
+                        masses=mx.array(masses.astype(np.float32)),
+                        molecule_ids=mol_ids_inter,
+                    ),
+                    dtype=np.float64,
+                )
+                np.testing.assert_allclose(v_inter, oracle_int, atol=1e-3, rtol=1e-4)
+                assert np.sign(v_inter[0, 0]) == np.sign(oracle_int[0, 0])
+
+    # Validation checks on analytic_virial_tensor.
+    bias_val = HarmonicCVBiasPotential(DistanceCV([(0, 3)]), center=2.5, spring_constant=20.0)
+    cell_o = Cell.cubic(12.0)
+    with pytest.raises(ValueError, match="shape"):
+        bias_val.analytic_virial_tensor(mx.zeros((7, 2), dtype=mx.float32), cell=cell_o)
+    with pytest.raises(ValueError, match="requested"):
+        bias_val.analytic_virial_tensor(mx.zeros((3, 3), dtype=mx.float32), cell=cell_o)
+    with pytest.raises(ValueError, match="masses"):
+        bias_val.analytic_virial_tensor(
+            mx.zeros((7, 3), dtype=mx.float32),
+            cell=cell_o,
+            masses=mx.ones((5,), dtype=mx.float32),
+        )
+
+
+def test_steered_com_positions_validation_and_negative_masses():
+    # Reject negative mass on an unselected atom, while allowing zero mass on an unselected atom.
+    with pytest.raises(ValueError, match="non-negative"):
+        SteeredCOMBiasPotential(
+            ligand_indices=[0, 1],
+            direction=[1.0, 0.0, 0.0],
+            target=1.0,
+            k=10.0,
+            masses=[12.0, 12.0, -1.0],
+        )
+    bias_vs = SteeredCOMBiasPotential(
+        ligand_indices=[0, 1],
+        reference_indices=[3, 4],
+        direction=[1.0, 0.0, 0.0],
+        target=1.0,
+        k=10.0,
+        masses=[12.0, 12.0, 0.0, 14.0, 16.0],
+    )
+    bias_replaced = replace(bias_vs, target=2.5)
+    for term in (bias_vs, bias_replaced):
+        for bad_pos in (
+            mx.zeros((5,), dtype=mx.float32),
+            mx.zeros((5, 2), dtype=mx.float32),
+            mx.zeros((4, 3), dtype=mx.float32),
+        ):
+            with pytest.raises(ValueError):
+                term.collective_variable(bad_pos)
+            with pytest.raises(ValueError):
+                term.potential_energy(bad_pos)
+            with pytest.raises(ValueError):
+                term.energy_forces(bad_pos)
+
+
+def test_mbar_helpers_extreme_scale_ips_and_out_of_range_binning():
+    rng = np.random.default_rng(77)
+    n_ar = 2000
+    phi = 0.65
+    ar = np.empty(n_ar, dtype=np.float64)
+    ar[0] = rng.normal()
+    innov = rng.normal(scale=np.sqrt(1.0 - phi * phi), size=n_ar)
+    for t in range(1, n_ar):
+        ar[t] = phi * ar[t - 1] + innov[t]
+
+    g_base = statistical_inefficiency(ar)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        g_huge = statistical_inefficiency(ar * 1e160)
+        g_tiny = statistical_inefficiency(ar * 1e-160)
+    runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warns
+    assert g_huge == pytest.approx(g_base, abs=1e-12)
+    assert g_tiny == pytest.approx(g_base, abs=1e-12)
+
+    # Non-periodic binning ignores extreme out-of-range values without float-to-int64 overflow.
+    n_k = np.array([40, 40], dtype=np.int64)
+    xs = np.concatenate([rng.normal(-0.5, 0.6, size=40), rng.normal(0.5, 0.6, size=40)])
+    xs[0] = 1e30
+    xs[-1] = -1e30
+    u_kn = np.vstack(
+        [
+            0.5 * (np.clip(xs, -5.0, 5.0) + 0.5) ** 2,
+            0.5 * (np.clip(xs, -5.0, 5.0) - 0.5) ** 2,
+        ]
+    )
+    mbar = solve_mbar(u_kn, n_k, tol=1e-12)
+    with warnings.catch_warnings(record=True) as caught_bin:
+        warnings.simplefilter("always")
+        pmf = pmf_1d_from_mbar(
+            xs,
+            mbar,
+            u_kn,
+            n_k,
+            bins=10,
+            range_bounds=(-3.0, 3.0),
+            periodic=False,
+            kbt=1.0,
+        )
+    bin_warns = [w for w in caught_bin if issubclass(w.category, RuntimeWarning)]
+    assert not bin_warns
+    assert int(np.sum(pmf.counts)) <= xs.size - 2

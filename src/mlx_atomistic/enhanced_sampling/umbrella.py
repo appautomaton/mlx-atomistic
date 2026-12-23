@@ -19,7 +19,9 @@ from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.enhanced_sampling._umbrella_helpers import (
     _analytic_distance_bias_eval,
+    _apply_unwrapped_molecular_virial,
     _evaluate_cv_trajectory,
+    _intramolecular_zero_virial_for_cv,
     _signed_excess_mx,
     _validate_vector,
     _wrap_periodic_np,
@@ -44,7 +46,7 @@ from mlx_atomistic.md import (
     simulate_nvt,
 )
 from mlx_atomistic.neighbors import NeighborListManager
-from mlx_atomistic.nonbonded import diagonal_strain_virial
+from mlx_atomistic.nonbonded import diagonal_strain_virial, normalize_molecule_ids
 
 BiasForm = Literal["cosine", "harmonic"]
 
@@ -519,32 +521,73 @@ class HarmonicCVBiasPotential:
     ) -> mx.array:
         """Return the analytic configurational virial tensor for pressure code.
 
+        When ``molecule_ids`` is supplied, purely intramolecular restraints
+        return an explicit zero tensor. Intermolecular restraints subtract the
+        intramolecular virial contribution using anchor-relative minimum-image
+        unwrapping for each active molecule, matching rigid-molecule geometric
+        center scaling even when molecules straddle periodic boundaries
+        (assuming active molecules have diameter smaller than ``L / 2``).
+        Returns a diagonal ``(3, 3)`` tensor for orthorhombic cells and the
+        full ``(3, 3)`` tensor for triclinic cells.
+
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
             cell: Periodic cell.
             pairs: Ignored. Accepted for interface uniformity. Defaults to
                 ``None``.
-            masses: Optional particle masses for molecular center scaling.
+            masses: Optional particle masses, validated for shape consistency.
                 Defaults to ``None``.
             molecule_ids: Optional per-atom molecule identifiers. Defaults to
                 ``None``.
 
         Returns:
             ``(3, 3)`` virial tensor.
+
+        Raises:
+            ValueError: If ``positions``, ``masses``, or ``molecule_ids`` have
+                invalid shapes or out-of-range atom indices.
         """
 
         del pairs
         coords = as_mx_array(positions)
-        if not cell.is_orthorhombic and molecule_ids is None:
-            _, _, virial = self.energy_forces_virial(coords, cell=cell)
-            return virial
-        return diagonal_strain_virial(
-            coords,
-            cell,
-            self.potential_energy,
-            masses=masses,
-            molecule_ids=molecule_ids,
-        )
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        n_atoms = int(coords.shape[0])
+        if masses is not None and as_mx_array(masses).shape != (n_atoms,):
+            msg = "masses must have shape (n_particles,)"
+            raise ValueError(msg)
+        active = np.asarray(self.cv.active_atoms, dtype=np.int32)
+        if active.size == 0:
+            return mx.zeros((3, 3), dtype=coords.dtype)
+        max_atom_index = int(np.max(active))
+        if n_atoms <= max_atom_index:
+            msg = (
+                f"positions contain {n_atoms} atoms, "
+                f"but atom index {max_atom_index} was requested"
+            )
+            raise ValueError(msg)
+
+        mol_ids_np: np.ndarray | None = None
+        if molecule_ids is not None:
+            mol_ids_np = normalize_molecule_ids(molecule_ids, particle_count=n_atoms)
+            zero = _intramolecular_zero_virial_for_cv(self.cv, coords, mol_ids_np, active)
+            if zero is not None:
+                return zero
+
+        _, forces, virial = self.energy_forces_virial(coords, cell=cell)
+        if mol_ids_np is not None:
+            virial = _apply_unwrapped_molecular_virial(
+                virial,
+                coords,
+                forces,
+                cell,
+                mol_ids_np,
+                active,
+            )
+        if cell.is_orthorhombic:
+            return mx.diag(mx.diag(virial))
+        return virial
 
     def bias_energy_from_cv(self, cv_values: np.ndarray) -> np.ndarray:
         """Evaluate restraint energies in FP64 directly from CV values.

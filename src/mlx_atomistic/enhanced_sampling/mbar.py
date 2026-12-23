@@ -20,6 +20,7 @@ from mlx_atomistic.enhanced_sampling._mbar_helpers import (
     _normalize_bins_2d,
     _normalize_statistical_inefficiencies,
     _pmf_profile_from_bins,
+    _pmf_profile_with_covariance_from_bins,
     _scale_mbar_covariance_g_k,
     _solve_mbar_sampled,
     _validate_mbar_inputs,
@@ -62,6 +63,11 @@ class PMF1DResult:
         kbt: Thermal energy ``k_B * T`` in active energy units.
         window_histograms: Optional per-window raw bin counts, shape ``(K, M)``.
             Defaults to ``None``.
+        free_energy_covariance: Optional symmetric Woodbury bin-bin covariance
+            matrix shifted to ``ref_bin`` in squared physical energy units,
+            shape ``(M, M)``. Empty bin rows and columns are ``NaN``,
+            ``ref_bin`` row and column entries on occupied bins are ``0.0``,
+            and the diagonal matches ``uncertainty ** 2``. Defaults to ``None``.
     """
 
     edges: np.ndarray
@@ -73,6 +79,7 @@ class PMF1DResult:
     ref_bin: int
     kbt: float
     window_histograms: np.ndarray | None = None
+    free_energy_covariance: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "edges", _freeze_array(self.edges, dtype=np.float64))
@@ -96,6 +103,12 @@ class PMF1DResult:
                 self,
                 "window_histograms",
                 _freeze_array(self.window_histograms, dtype=np.int64),
+            )
+        if self.free_energy_covariance is not None:
+            object.__setattr__(
+                self,
+                "free_energy_covariance",
+                _freeze_array(self.free_energy_covariance, dtype=np.float64),
             )
 
 
@@ -258,8 +271,8 @@ def pmf_1d_from_mbar(
 
     Returns:
         ``PMF1DResult`` containing read-only bin geometry, free energy profile,
-        Woodbury 1-sigma uncertainties, sample counts, Kish effective sample
-        sizes, and per-window histograms.
+        Woodbury 1-sigma uncertainties, correlated bin-bin covariance matrix,
+        sample counts, Kish effective sample sizes, and per-window histograms.
 
     Raises:
         TypeError: If ``mbar`` is not an ``MBARResult``.
@@ -321,16 +334,18 @@ def pmf_1d_from_mbar(
         )
         raise ValueError(msg)
 
-    free_energy, uncertainty, neff, ref_bin = _pmf_profile_from_bins(
-        bin_idx,
-        n_bins=n_bins,
-        counts_flat=counts,
-        log_w=log_w,
-        free_energies=free_energies,
-        u=u,
-        counts_k=counts_k,
-        kbt=kbt_val,
-        g_k=g_k,
+    free_energy, uncertainty, neff, ref_bin, free_energy_covariance = (
+        _pmf_profile_with_covariance_from_bins(
+            bin_idx,
+            n_bins=n_bins,
+            counts_flat=counts,
+            log_w=log_w,
+            free_energies=free_energies,
+            u=u,
+            counts_k=counts_k,
+            kbt=kbt_val,
+            g_k=g_k,
+        )
     )
 
     return PMF1DResult(
@@ -343,6 +358,7 @@ def pmf_1d_from_mbar(
         ref_bin=ref_bin,
         kbt=kbt_val,
         window_histograms=window_histograms,
+        free_energy_covariance=free_energy_covariance,
     )
 
 
@@ -480,30 +496,43 @@ def binding_free_energy_from_1d_pmf(
     geometry: Literal["radial", "cylindrical"] = "radial",
     cylinder_area_angstrom2: float | None = None,
     standard_volume_angstrom3: float = 1660.539067,
+    covariance: np.ndarray | None = None,
 ) -> tuple[float, float]:
     """Compute standard binding free energy and uncertainty from a 1D PMF.
 
     Expects ``pmf.free_energy`` to be the raw 1D histogram PMF
     ``F(r) = -kBT * ln P(r) + C`` as returned by ``pmf_1d_from_mbar``.
 
-    - For ``geometry="radial"``, the Jacobian-corrected PMF
-      ``w(r) = F(r) + 2 * kBT * ln(r)`` is flat in the unbound bulk region,
-      and the binding constant is
-      ``K_bind = integral_{bound} 4 * pi * r^2 * exp(-(w(r) - w_unbound) / kBT) dr``.
-    - For ``geometry="cylindrical"``, ``w(z) = F(z)`` and the binding constant
-      is ``K_bind = A * integral_{bound} exp(-(w(z) - w_unbound) / kBT) dz``
-      with cross-sectional area ``A = cylinder_area_angstrom2``.
+    - For ``geometry="radial"``, integrates each bin with its exact spherical
+      shell volume ``V_m = (4 / 3) * pi * (r_{m+1}^3 - r_m^3)`` and
+      shell-consistent Jacobian-corrected PMF
+      ``w_m = F_m + kBT * ln(V_m / (4 * pi * dr_m))``, which approaches
+      ``F(r) + 2 * kBT * ln(r)`` as ``dr_m -> 0`` and is flat in unbound bulk.
+      The unbound baseline is the gauge-invariant partition-function average
+      over ``unbound_range`` with total shell volume ``V_unbound``, yielding
+      ``K_bind = sum_{m in bound} V_m * exp(-(w_m - w_unbound) / kBT)``.
+    - For ``geometry="cylindrical"``, ``w_m = F_m`` and
+      ``K_bind = A * sum_{m in bound} dr_m * exp(-(w_m - w_unbound) / kBT)``
+      with cross-sectional area ``A = cylinder_area_angstrom2`` and
+      width-weighted partition-function average ``w_unbound`` over
+      ``unbound_range``.
 
-    Standard binding free energy is ``Delta G_bind = -kBT * ln(K_bind / V0)``
-    with 1-sigma uncertainty propagated via the delta method from
-    ``pmf.uncertainty``.
+    Standard binding free energy is ``Delta G_bind = -kBT * ln(K_bind / V0)``.
+    Full correlated MBAR bin-bin covariance is propagated via the delta method
+    whenever ``covariance`` or ``pmf.free_energy_covariance`` is available,
+    making the standard error invariant to bin refinement and reference-bin
+    gauge choice. Diagonal variance from ``pmf.uncertainty`` is used only as a
+    fallback for manually constructed ``PMF1DResult`` instances without a
+    covariance matrix.
 
     Args:
         pmf: One-dimensional MBAR PMF result.
         bound_range: Ordered finite bounds ``(low, high)`` defining the bound
-            state integration domain in Angstrom.
+            state integration domain in Angstrom. Must not overlap
+            ``unbound_range``.
         unbound_range: Ordered finite bounds ``(low, high)`` defining the
-            unbound bulk baseline plateau in Angstrom.
+            unbound bulk baseline plateau in Angstrom. Must not overlap
+            ``bound_range``.
         geometry: Separation geometry, either ``"radial"`` or
             ``"cylindrical"``. Defaults to ``"radial"``.
         cylinder_area_angstrom2: Cross-sectional area in square Angstrom,
@@ -512,6 +541,9 @@ def binding_free_energy_from_1d_pmf(
         standard_volume_angstrom3: Standard-state volume ``V0`` in cubic
             Angstrom (1 M corresponds to ``1660.539067``). Defaults to
             ``1660.539067``.
+        covariance: Optional symmetric bin-bin covariance matrix of shape
+            ``(M, M)`` in squared physical energy units overriding
+            ``pmf.free_energy_covariance``. Defaults to ``None``.
 
     Returns:
         Tuple ``(delta_g_bind, se_delta_g_bind)`` in the energy units of
@@ -519,8 +551,9 @@ def binding_free_energy_from_1d_pmf(
 
     Raises:
         TypeError: If ``pmf`` is not a ``PMF1DResult``.
-        ValueError: If geometry, ranges, areas, bin widths, or uncertainties
-            are invalid or if either range contains no finite PMF bins.
+        ValueError: If geometry, ranges, areas, bin edges or centers,
+            covariance, or uncertainties are invalid or if either range
+            contains no finite PMF bins.
     """
 
     if not isinstance(pmf, PMF1DResult):
@@ -534,6 +567,9 @@ def binding_free_energy_from_1d_pmf(
     v0 = _validate_positive_scalar(standard_volume_angstrom3, name="standard_volume_angstrom3")
     b_lo, b_hi = _validate_range_pair(bound_range, name="bound_range")
     u_lo, u_hi = _validate_range_pair(unbound_range, name="unbound_range")
+    if min(b_hi, u_hi) > max(b_lo, u_lo):
+        msg = "bound_range and unbound_range must not overlap"
+        raise ValueError(msg)
 
     area_val: float | None = None
     if geometry == "cylindrical":
@@ -570,9 +606,16 @@ def binding_free_energy_from_1d_pmf(
     if not np.all(np.isfinite(centers)):
         msg = "pmf.centers must be finite"
         raise ValueError(msg)
+    expected_centers = 0.5 * (edges[:-1] + edges[1:])
+    if not np.allclose(centers, expected_centers, rtol=1e-6, atol=1e-6):
+        msg = "pmf.centers must match bin midpoints 0.5 * (edges[:-1] + edges[1:])"
+        raise ValueError(msg)
 
     bound_mask = (centers >= b_lo) & (centers <= b_hi) & np.isfinite(free_energy)
     unbound_mask = (centers >= u_lo) & (centers <= u_hi) & np.isfinite(free_energy)
+    if np.any(bound_mask & unbound_mask):
+        msg = "bound_range and unbound_range must not share any bins"
+        raise ValueError(msg)
     b_idx = np.flatnonzero(bound_mask)
     u_idx = np.flatnonzero(unbound_mask)
     if b_idx.size == 0:
@@ -583,8 +626,13 @@ def binding_free_energy_from_1d_pmf(
         raise ValueError(msg)
 
     selected_mask = bound_mask | unbound_mask
-    if geometry == "radial" and np.any(centers[selected_mask] <= 0.0):
-        msg = "radial geometry requires strictly positive bin centers in bound and unbound ranges"
+    if geometry == "radial" and (
+        np.any(edges[:-1][selected_mask] < 0.0) or np.any(centers[selected_mask] <= 0.0)
+    ):
+        msg = (
+            "radial geometry requires non-negative bin edges and strictly "
+            "positive bin centers in bound and unbound ranges"
+        )
         raise ValueError(msg)
 
     selected_unc = uncertainty[selected_mask]
@@ -592,44 +640,62 @@ def binding_free_energy_from_1d_pmf(
         msg = "pmf.uncertainty must be finite and non-negative on selected bins"
         raise ValueError(msg)
 
-    if geometry == "radial":
-        w_b = free_energy[b_idx] + 2.0 * kbt * np.log(centers[b_idx])
-        w_u = free_energy[u_idx] + 2.0 * kbt * np.log(centers[u_idx])
-    else:
-        w_b = free_energy[b_idx]
-        w_u = free_energy[u_idx]
-
-    sigma_u = uncertainty[u_idx]
-    if np.all(sigma_u == 0.0):
-        alpha_u = np.full(u_idx.shape[0], 1.0 / float(u_idx.shape[0]), dtype=np.float64)
-    else:
-        pos_sigma = sigma_u[sigma_u > 0.0]
-        floor_sigma = float(np.median(pos_sigma))
-        sigma_eff = np.where(sigma_u > 0.0, sigma_u, floor_sigma)
-        inv_var = 1.0 / (sigma_eff * sigma_eff)
-        alpha_u = inv_var / float(np.sum(inv_var))
-
-    w_unbound = float(np.dot(alpha_u, w_u))
     beta = 1.0 / kbt
     if geometry == "radial":
-        log_terms = (
-            np.log(4.0 * np.pi)
-            + 2.0 * np.log(centers[b_idx])
-            + np.log(dr[b_idx])
-            - beta * (w_b - w_unbound)
-        )
+        v_shell = (4.0 / 3.0) * np.pi * (edges[1:] ** 3 - edges[:-1] ** 3)
+        w_b = free_energy[b_idx] + kbt * np.log(v_shell[b_idx] / (4.0 * np.pi * dr[b_idx]))
+        w_u = free_energy[u_idx] + kbt * np.log(v_shell[u_idx] / (4.0 * np.pi * dr[u_idx]))
+        log_b_terms = np.log(v_shell[b_idx]) - beta * w_b
+        log_u_terms = np.log(v_shell[u_idx]) - beta * w_u
+        log_v_u = float(np.log(float(np.sum(v_shell[u_idx]))))
+        log_area = 0.0
     else:
         assert area_val is not None
-        log_terms = np.log(area_val) + np.log(dr[b_idx]) - beta * (w_b - w_unbound)
+        w_b = free_energy[b_idx]
+        w_u = free_energy[u_idx]
+        log_b_terms = np.log(dr[b_idx]) - beta * w_b
+        log_u_terms = np.log(dr[u_idx]) - beta * w_u
+        log_v_u = float(np.log(float(np.sum(dr[u_idx]))))
+        log_area = float(np.log(area_val))
 
-    log_k_bind = float(logsumexp(log_terms))
+    log_z_b = float(logsumexp(log_b_terms))
+    log_z_u = float(logsumexp(log_u_terms))
+    log_k_bind = log_area + log_z_b - log_z_u + log_v_u
     delta_g_bind = -kbt * (log_k_bind - float(np.log(v0)))
 
-    p_b = np.exp(log_terms - log_k_bind)
+    p_b = np.exp(log_b_terms - log_z_b)
+    p_u = np.exp(log_u_terms - log_z_u)
     grad = np.zeros(n_bins, dtype=np.float64)
     grad[b_idx] += p_b
-    grad[u_idx] -= alpha_u
-    var_delta_g = float(np.sum((grad[selected_mask] * selected_unc) ** 2))
+    grad[u_idx] -= p_u
+
+    cov_source = covariance if covariance is not None else pmf.free_energy_covariance
+    if cov_source is not None:
+        cov_arr = _as_real_float64_array(cov_source, name="covariance")
+        if cov_arr.ndim != 2 or cov_arr.shape != (n_bins, n_bins):
+            msg = f"covariance must have shape ({n_bins}, {n_bins}), got {cov_arr.shape}"
+            raise ValueError(msg)
+        selected_idx = np.flatnonzero(selected_mask)
+        cov_sel = cov_arr[np.ix_(selected_idx, selected_idx)]
+        if not np.all(np.isfinite(cov_sel)):
+            msg = "covariance must be finite on selected bins"
+            raise ValueError(msg)
+        if not np.allclose(cov_sel, cov_sel.T, rtol=1e-6, atol=1e-10):
+            msg = "covariance must be symmetric on selected bins"
+            raise ValueError(msg)
+        if np.any(np.diag(cov_sel) < -1e-12):
+            msg = "covariance diagonal must be non-negative on selected bins"
+            raise ValueError(msg)
+        cov_sym = 0.5 * (cov_sel + cov_sel.T)
+        grad_sel = grad[selected_idx]
+        var_delta_g = float(grad_sel @ cov_sym @ grad_sel)
+        max_cov = max(1.0, float(np.max(np.abs(cov_sym))))
+        if var_delta_g < -1e-10 * max_cov:
+            msg = "covariance must be positive semidefinite on selected bins"
+            raise ValueError(msg)
+    else:
+        var_delta_g = float(np.sum((grad[selected_mask] * selected_unc) ** 2))
+
     se_delta_g = float(np.sqrt(max(var_delta_g, 0.0)))
     return float(delta_g_bind), se_delta_g
 

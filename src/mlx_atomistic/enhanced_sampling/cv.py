@@ -604,7 +604,10 @@ class COMDistanceCV:
 
     When ``cell`` is provided, each atom group is unwrapped relative to its
     first atom via ``cell.minimum_image`` prior to mass-weighted averaging so
-    multi-atom molecules straddling a periodic boundary remain intact.
+    multi-atom molecules straddling a periodic boundary remain intact. This
+    anchor-based unwrapping requires every atom in each group to lie within
+    half the shortest periodic box length (``< L / 2``) of the group's first
+    atom.
 
     Args:
         group_a: Non-empty 1D sequence of unique non-negative atom indices.

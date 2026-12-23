@@ -10,6 +10,7 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling.cv import (
     CollectiveVariable,
     COMDistanceCV,
+    DihedralCV,
     DistanceCombinationCV,
     DistanceCV,
     _contains_bool,
@@ -17,6 +18,7 @@ from mlx_atomistic.enhanced_sampling.cv import (
     _safe_norm,
     wrap_periodic_angle,
 )
+from mlx_atomistic.forcefields import _explicit_intramolecular_zero_virial
 
 
 def _validate_vector(value: object, *, count: int, name: str, non_negative: bool) -> np.ndarray:
@@ -168,6 +170,48 @@ def _analytic_distance_bias_eval(
     )
     virial = dr[:, None] * f_com_b[None, :]
     return energy, forces, virial
+
+
+def _intramolecular_zero_virial_for_cv(
+    cv: CollectiveVariable,
+    coords: mx.array,
+    molecule_ids: np.ndarray,
+    active_atoms: np.ndarray,
+) -> mx.array | None:
+    """Return an explicit zero virial when every CV term stays in one molecule."""
+
+    if isinstance(cv, (DistanceCV, DistanceCombinationCV)):
+        term_indices = cv.pairs
+    elif isinstance(cv, DihedralCV):
+        term_indices = cv.atoms
+    else:
+        term_indices = mx.array(active_atoms[None, :], dtype=mx.int32)
+    return _explicit_intramolecular_zero_virial(term_indices, coords, molecule_ids)
+
+
+def _apply_unwrapped_molecular_virial(
+    virial: mx.array,
+    coords: mx.array,
+    forces: mx.array,
+    cell: Cell,
+    molecule_ids: np.ndarray,
+    active_atoms: np.ndarray,
+) -> mx.array:
+    """Convert an atomic virial into a PBC-unwrapped rigid-molecule virial."""
+
+    active_mols = np.unique(molecule_ids[active_atoms])
+    correction = mx.zeros((3, 3), dtype=virial.dtype)
+    for mol_id in active_mols.tolist():
+        mol_atoms = np.flatnonzero(molecule_ids == mol_id)
+        if mol_atoms.size <= 1:
+            continue
+        idx_mx = mx.array(mol_atoms, dtype=mx.int32)
+        mol_pos = coords[idx_mx]
+        rel = cell.minimum_image(mol_pos - mol_pos[0:1])
+        d_mol = rel - mx.mean(rel, axis=0, keepdims=True)
+        f_mol = forces[idx_mx]
+        correction = correction + mx.sum(d_mol[:, :, None] * f_mol[:, None, :], axis=0)
+    return virial - correction
 
 
 def _evaluate_cv_trajectory(
