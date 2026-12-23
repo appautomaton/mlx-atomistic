@@ -14,6 +14,7 @@ from mlx_atomistic.mlmm import (
     STRIP_SCHEMA,
     SoluteGeometryError,
     _bond_tree,
+    _validate_total_charge,
     require_solute_within_cutoff,
 )
 from mlx_atomistic.prep.schema import PreparedSystem
@@ -83,6 +84,7 @@ def strip_solute_internal_terms(
     solute_indices: Sequence[int] | np.ndarray,
     *,
     allowed_elements: Collection[str] = ACEFF2_ELEMENT_SYMBOLS,
+    expected_charge: int = 0,
 ) -> PreparedSystem:
     """Return a copy of a PME system without the solute's classical internal energy.
 
@@ -94,25 +96,31 @@ def strip_solute_internal_terms(
     added.
 
     ``metadata.protocol_metadata["mlmm"]`` records the selection in the given
-    order, the original solute bonds, the row counts and a digest of the
-    source arrays.
+    order, the original solute bonds, the net solute charge, the row counts
+    and a digest of the source arrays.
 
     Args:
         prepared: Orthorhombic system with PME configured.
-        solute_indices: Global atom indices of one complete neutral molecule.
+        solute_indices: Global atom indices of one complete molecule.
         allowed_elements: Element symbols the learned model supports.
+        expected_charge: Expected net integer solute charge in
+            ``SUPPORTED_TOTAL_CHARGES``. Defaults to ``0``.
 
     Returns:
         A new prepared system. The input is not modified.
 
     Raises:
-        SoluteStripError: If the selection is not one complete neutral molecule,
-            a term mixes solute and environment atoms, or the system uses a
-            force term outside the supported set.
+        ValueError: If ``expected_charge`` is not an integer in
+            ``SUPPORTED_TOTAL_CHARGES``.
+        SoluteStripError: If the selection is not one complete molecule with
+            the expected charge, the full system violates its PME charge
+            policy, a term mixes solute and environment atoms, or the system
+            uses a force term outside the supported set.
         SoluteGeometryError: If the solute bonds do not connect every atom or a
             solute pair reaches the PME real-space cutoff.
     """
 
+    charge = _validate_total_charge(expected_charge, label="expected_charge")
     prepared.validate()
     solute = _validated_selection(prepared, solute_indices)
     _require_supported_terms(prepared)
@@ -122,7 +130,8 @@ def strip_solute_internal_terms(
     }
     solute_bonds = np.asarray(prepared.bonds, dtype=np.int64)[solute_rows["bonds"]]
     _require_one_molecule(prepared, solute, solute_bonds)
-    _require_model_ready_solute(prepared, solute, allowed_elements)
+    _require_model_ready_solute(prepared, solute, allowed_elements, expected_charge=charge)
+    _require_system_charge_policy(prepared)
     real_cutoff = float(np.asarray(prepared.pme_real_cutoff)[0])
     extent = require_solute_within_cutoff(
         prepared.positions,
@@ -149,6 +158,7 @@ def strip_solute_internal_terms(
         "schema": STRIP_SCHEMA,
         "solute_indices": solute.tolist(),
         "solute_bonds": solute_bonds.tolist(),
+        "solute_charge": charge,
         "removed_rows": {name: int(solute_rows[name].sum()) for name in _REMOVED_TERMS},
         "source_solute_exception_rows": int(exceptions.sum()),
         "excluded_solute_pairs": solute.size * (solute.size - 1) // 2,
@@ -205,22 +215,56 @@ def _require_supported_terms(prepared: PreparedSystem) -> None:
 
 
 def _require_model_ready_solute(
-    prepared: PreparedSystem, solute: np.ndarray, allowed_elements: Collection[str]
+    prepared: PreparedSystem,
+    solute: np.ndarray,
+    allowed_elements: Collection[str],
+    *,
+    expected_charge: int = 0,
 ) -> None:
     symbols = {str(symbol) for symbol in np.asarray(prepared.symbols)[solute]}
     unsupported = sorted(symbols - set(allowed_elements))
     if unsupported:
         msg = f"the learned model does not support solute elements {unsupported}"
         raise SoluteStripError(msg)
-    charge = float(np.asarray(prepared.charges, dtype=np.float64)[solute].sum())
-    if not abs(charge) <= SOLUTE_CHARGE_TOLERANCE:
-        msg = f"solute charge must be zero, got {charge:.6g} e"
+    solute_charges = np.asarray(prepared.charges, dtype=np.float64)[solute]
+    charge = float(np.sum(solute_charges, dtype=np.float64))
+    if (
+        not np.all(np.isfinite(solute_charges))
+        or not abs(charge - float(expected_charge)) <= SOLUTE_CHARGE_TOLERANCE
+    ):
+        if expected_charge == 0:
+            msg = f"solute charge must be zero, got {charge:.6g} e"
+        else:
+            msg = f"solute charge must be {expected_charge:d} e, got {charge:.6g} e"
         raise SoluteStripError(msg)
     original_masses = np.asarray(prepared.hmr_original_masses)
     if original_masses.size and not np.allclose(
         original_masses[solute], np.asarray(prepared.masses)[solute], rtol=0.0, atol=1.0e-6
     ):
         msg = "solute hydrogen masses were repartitioned"
+        raise SoluteStripError(msg)
+
+
+def _require_system_charge_policy(prepared: PreparedSystem) -> None:
+    charges = np.asarray(prepared.charges, dtype=np.float64)
+    if not np.all(np.isfinite(charges)):
+        raise SoluteStripError("system charges must be finite")
+    net_charge = float(np.sum(charges, dtype=np.float64))
+    tolerance = (
+        float(np.asarray(prepared.pme_charge_tolerance, dtype=np.float64)[0])
+        if np.asarray(prepared.pme_charge_tolerance).size == 1
+        else SOLUTE_CHARGE_TOLERANCE
+    )
+    policy = (
+        str(np.asarray(prepared.pme_background_policy)[0])
+        if np.asarray(prepared.pme_background_policy).size == 1
+        else "reject_non_neutral"
+    )
+    if abs(net_charge) > tolerance and policy != "uniform_neutralizing_plasma":
+        msg = (
+            f"total system charge is {net_charge:.6g} e, which exceeds PME tolerance "
+            f"{tolerance:g} e under background_policy={policy!r}"
+        )
         raise SoluteStripError(msg)
 
 
