@@ -32,25 +32,71 @@ def _cross(a: mx.array, b: mx.array) -> mx.array:
     )
 
 
+def _valid_dihedral_mask(
+    delta_bc: mx.array,
+    cross_ab_bc: mx.array,
+    cross_bc_cd: mx.array,
+    sine: mx.array,
+    cosine: mx.array,
+    eps: float = _DEFAULT_COLLINEAR_EPS,
+) -> mx.array:
+    """Return a boolean mask marking non-degenerate torsion geometries."""
+
+    norm_cross_1_sq = mx.sum(cross_ab_bc * cross_ab_bc, axis=-1)
+    norm_cross_2_sq = mx.sum(cross_bc_cd * cross_bc_cd, axis=-1)
+    norm_bc_sq = mx.sum(delta_bc * delta_bc, axis=-1)
+    return (
+        (norm_cross_1_sq > eps)
+        & (norm_cross_2_sq > eps)
+        & (norm_bc_sq > eps)
+        & (mx.maximum(mx.abs(sine), mx.abs(cosine)) > eps)
+    )
+
+
 def _signed_dihedral_angle(
     delta_ab: mx.array,
     delta_bc: mx.array,
     cross_ab_bc: mx.array,
     cross_bc_cd: mx.array,
+    *,
+    eps: float = _DEFAULT_COLLINEAR_EPS,
 ) -> mx.array:
     """Return the internal signed torsion angle in radians, exact at planarity.
 
     An arccos of the cosine loses its slope at 0 and 180 degrees, where FP32
     cannot resolve the angle. The two-argument arctangent keeps full precision
     there. ``delta_bc`` points from the third atom to the second one, so the
-    returned angle is ``-theta_iupac``.
+    returned angle is ``-theta_iupac``. Degenerate and near-collinear terms
+    return zero with a finite zero gradient.
     """
 
     sine = _norm(delta_bc) * mx.sum(delta_ab * cross_bc_cd, axis=-1)
     cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1)
-    # Collinear atoms have no torsion angle. Return zero with a finite gradient.
-    undefined = (sine == 0.0) & (cosine == 0.0)
-    return mx.arctan2(sine, mx.where(undefined, 1.0, cosine))
+    valid = _valid_dihedral_mask(delta_bc, cross_ab_bc, cross_bc_cd, sine, cosine, eps)
+    return mx.arctan2(mx.where(valid, sine, 0.0), mx.where(valid, cosine, 1.0))
+
+
+def _signed_dihedral_angle_iupac(
+    delta_ab: mx.array,
+    delta_bc: mx.array,
+    cross_ab_bc: mx.array,
+    cross_bc_cd: mx.array,
+    *,
+    eps: float = _DEFAULT_COLLINEAR_EPS,
+) -> mx.array:
+    """Return the physical IUPAC/OpenMM signed angle in ``[-pi, pi)`` directly.
+
+    Computes ``atan2(-sine, cosine)`` without a ``sin``/``cos`` roundtrip so
+    planar ``+-pi`` geometries avoid FP32 sign-flip artifacts.
+    """
+
+    sine = _norm(delta_bc) * mx.sum(delta_ab * cross_bc_cd, axis=-1)
+    cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1)
+    valid = _valid_dihedral_mask(delta_bc, cross_ab_bc, cross_bc_cd, sine, cosine, eps)
+    angle = mx.arctan2(mx.where(valid, -sine, 0.0), mx.where(valid, cosine, 1.0))
+    pi_val = mx.array(np.pi, dtype=angle.dtype)
+    two_pi = mx.array(2.0 * np.pi, dtype=angle.dtype)
+    return mx.where(angle >= pi_val, angle - two_pi, angle)
 
 
 def wrap_iupac_angle_mx(angle: mx.array) -> mx.array:
@@ -113,8 +159,12 @@ def dihedral_angles_iupac(
 ) -> mx.array:
     """Return physical IUPAC/OpenMM signed dihedral angles in ``[-pi, pi)``."""
 
-    phi_internal, _, _, _, _, _ = dihedral_geometry(positions, atoms, cell)
-    return wrap_iupac_angle_mx(-phi_internal)
+    _, delta_ab, delta_bc, _, cross_ab_bc, cross_bc_cd = dihedral_geometry(
+        positions,
+        atoms,
+        cell,
+    )
+    return _signed_dihedral_angle_iupac(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
 
 
 def dihedral_angles_iupac_trajectory(
@@ -147,8 +197,7 @@ def dihedral_angles_iupac_trajectory(
         delta_cd = cell.minimum_image(delta_cd)
     cross_ab_bc = _cross(delta_ab, delta_bc)
     cross_bc_cd = _cross(delta_bc, delta_cd)
-    phi_internal = _signed_dihedral_angle(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
-    return wrap_iupac_angle_mx(-phi_internal)
+    return _signed_dihedral_angle_iupac(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
 
 
 def dihedral_forces_from_d_energy_d_phi_internal(
@@ -165,8 +214,8 @@ def dihedral_forces_from_d_energy_d_phi_internal(
 ) -> mx.array:
     """Distribute torsion forces given ``dE / dphi_internal`` with collinear safety.
 
-    Near-collinear terms with squared cross-product or bond-axis norm at or below
-    ``eps`` receive zero force instead of dividing by a clamped denominator.
+    Near-collinear terms failing the shared collinearity predicate receive zero
+    force instead of dividing by a clamped denominator.
     """
 
     if cross_ab_bc is None:
@@ -177,15 +226,13 @@ def dihedral_forces_from_d_energy_d_phi_internal(
     norm_cross_1_sq = mx.sum(cross_ab_bc * cross_ab_bc, axis=-1)
     norm_cross_2_sq = mx.sum(cross_bc_cd * cross_bc_cd, axis=-1)
     norm_bc_sq = mx.sum(delta_bc * delta_bc, axis=-1)
+    sine = _norm(delta_bc) * mx.sum(delta_ab * cross_bc_cd, axis=-1)
+    cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1)
+    valid = _valid_dihedral_mask(delta_bc, cross_ab_bc, cross_bc_cd, sine, cosine, eps)
 
-    valid_1 = norm_cross_1_sq > eps
-    valid_2 = norm_cross_2_sq > eps
-    valid_bc = norm_bc_sq > eps
-    valid = valid_1 & valid_2 & valid_bc
-
-    safe_norm_cross_1 = mx.where(valid_1, norm_cross_1_sq, 1.0)
-    safe_norm_cross_2 = mx.where(valid_2, norm_cross_2_sq, 1.0)
-    safe_norm_bc2 = mx.where(valid_bc, norm_bc_sq, 1.0)
+    safe_norm_cross_1 = mx.where(valid, norm_cross_1_sq, 1.0)
+    safe_norm_cross_2 = mx.where(valid, norm_cross_2_sq, 1.0)
+    safe_norm_bc2 = mx.where(valid, norm_bc_sq, 1.0)
     norm_bc = mx.sqrt(safe_norm_bc2)
 
     # In the internal convention tau = -dE / dphi_internal.

@@ -117,8 +117,9 @@ def _woodbury_spectral_factor(
     s_mat = q_mat.T @ q_mat
     s_mat = 0.5 * (s_mat + s_mat.T)
     eigvals, eigvecs = np.linalg.eigh(s_mat)
+    null_tol = max(float(eig_tol), float(n_s.shape[0]) * 1e-10)
     alpha = np.zeros_like(eigvals)
-    near_one = (1.0 - eigvals) <= eig_tol
+    near_one = (1.0 - eigvals) <= null_tol
     positive = (eigvals > eig_tol) & (~near_one)
     alpha[near_one] = -1.0 / np.maximum(eigvals[near_one], eig_tol)
     alpha[positive] = 1.0 / (1.0 - eigvals[positive])
@@ -327,9 +328,9 @@ def solve_mbar(
     log_denom, w_all = _weights_from_free_energies(f_all, u, counts)
     log_weights = -log_denom - logsumexp(-log_denom)
 
-    # Overlap matrix O_ij = sum_n N_i W_{n,i} W_{n,j} and its symmetric spectrum.
+    # Row-stochastic overlap matrix O_ij = sum_n W_{n,i} W_{n,j} N_j (rows sum to 1).
     w_t_w = w_all.T @ w_all
-    overlap_matrix = counts.astype(np.float64)[:, None] * w_t_w
+    overlap_matrix = w_t_w * counts.astype(np.float64)[None, :]
     sqrt_counts = np.sqrt(counts.astype(np.float64))
     sym_overlap = (sqrt_counts[:, None] * w_t_w) * sqrt_counts[None, :]
     sym_overlap = 0.5 * (sym_overlap + sym_overlap.T)
@@ -343,6 +344,7 @@ def solve_mbar(
     covariance = 0.5 * (covariance + covariance.T)
     covariance[0, :] = 0.0
     covariance[:, 0] = 0.0
+    np.fill_diagonal(covariance, np.maximum(np.diag(covariance), 0.0))
 
     return MBARResult(
         free_energies=f_all,
@@ -383,8 +385,11 @@ def _bin_axis(
     edges = np.linspace(lo, hi, n_bins + 1, dtype=np.float64)
     is_periodic_2pi = abs(width - 2.0 * np.pi) <= 1e-6
     if is_periodic_2pi:
-        wrapped = (values - lo) % width
-        idx = np.floor(wrapped / (width / n_bins)).astype(np.int64) % n_bins
+        # Preserve values already in [lo, hi) so nextafter(hi, lo) clamps to bin n_bins - 1
+        # even when (values - lo) rounds to width in IEEE 754 arithmetic.
+        in_primary = (values >= lo) & (values < hi)
+        wrapped = np.where(in_primary, values - lo, (values - lo) % width)
+        idx = np.clip(np.floor(wrapped * (n_bins / width)).astype(np.int64), 0, n_bins - 1)
     else:
         idx = np.floor((values - lo) / (width / n_bins)).astype(np.int64)
         idx = np.where((values >= lo) & (values <= hi), np.minimum(idx, n_bins - 1), -1)
@@ -433,10 +438,15 @@ def pmf_2d_from_mbar(
     The reference bin is chosen at ``argmin(free_energy)`` so ``F[ref] = 0``
     and ``uncertainty[ref] = 0``.
 
+    Samples along the leading axis of ``cv_samples`` and the trailing axis of
+    ``u_kn`` must be grouped contiguously by state ``0..K-1`` matching ``n_k``.
+
     Args:
-        cv_samples: Two-dimensional torsion samples in radians, shape ``(N, 2)``.
+        cv_samples: Two-dimensional torsion samples in radians, shape ``(N, 2)``,
+            ordered contiguously by state matching ``n_k``.
         mbar: Converged ``MBARResult`` matching ``u_kn`` and ``n_k``.
-        u_kn: Reduced potential energies, shape ``(K, N)``.
+        u_kn: Reduced potential energies, shape ``(K, N)``, with columns ordered
+            contiguously by state matching ``n_k``.
         n_k: Non-negative integer sample counts per state, shape ``(K,)``.
         bins: Histogram bin count (int or ``(M_phi, M_psi)``). Defaults to ``36``.
         ranges: Axis bounds ``((phi_lo, phi_hi), (psi_lo, psi_hi))``.
@@ -501,6 +511,13 @@ def pmf_2d_from_mbar(
     if log_w.shape != (n_total,):
         msg = f"mbar.log_weights must have shape ({n_total},), got {log_w.shape}"
         raise ValueError(msg)
+    free_energies = np.asarray(mbar.free_energies, dtype=np.float64)
+    if free_energies.shape != (k_states,):
+        msg = f"mbar.free_energies must have shape ({k_states},), got {free_energies.shape}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(free_energies)):
+        msg = "mbar.free_energies must be finite"
+        raise ValueError(msg)
 
     free_energy_flat = np.full(n_bins, np.nan, dtype=np.float64)
     neff_flat = np.zeros(n_bins, dtype=np.float64)
@@ -536,9 +553,7 @@ def pmf_2d_from_mbar(
     # Woodbury asymptotic variance for F_m - F_ref (no N x N or M x M matrices).
     sampled_mask = counts_k > 0
     n_s = counts_k[sampled_mask]
-    _, w_all = _weights_from_free_energies(
-        np.asarray(mbar.free_energies, dtype=np.float64), u, counts_k
-    )
+    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
     q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
 
     ref_pos = int(np.searchsorted(occupied, ref_flat))
@@ -582,7 +597,10 @@ def pmf_2d_from_mbar(
                         var_1 += ss
                         var_g += float(g_k[k_idx]) * ss
                         win_offset += n_val
-                var_eff = var_woodbury * (var_g / var_1) if var_1 > 0.0 else var_g
+                if var_1 > 0.0:
+                    var_eff = var_woodbury * (var_g / var_1)
+                else:
+                    var_eff = var_woodbury * float(np.max(g_k[counts_k > 0]))
         else:
             var_eff = var_woodbury
         var_flat[b_idx] = max(var_eff, 0.0)
@@ -628,9 +646,8 @@ def _geyer_ips_1d(series: np.ndarray) -> float:
     if acf[0] <= 0.0 or not np.isfinite(acf[0]):
         return 1.0
 
-    # Bias-corrected normalized autocorrelation rho(t) = (acf[t]/acf[0]) * N/(N-t).
-    lags = np.arange(n, dtype=np.float64)
-    rho = (acf / acf[0]) * (float(n) / np.maximum(float(n) - lags, 1.0))
+    # Biased positive-semidefinite autocorrelation (Geyer 1992 Theorem 3.1).
+    rho = acf / acf[0]
 
     max_pairs = n // 2
     sum_gamma = 0.0

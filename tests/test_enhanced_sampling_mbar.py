@@ -393,3 +393,73 @@ def test_mbar_agrees_with_wham_in_fine_bin_limit():
     mbar_pmf = pmf2d.free_energy[:, 0]
     occ = np.isfinite(mbar_pmf) & np.isfinite(wham_pmf)
     np.testing.assert_allclose(mbar_pmf[occ], wham_pmf[occ], atol=0.05)
+
+
+def test_periodic_bin_axis_handles_nextafter_pi_boundary():
+    from mlx_atomistic.enhanced_sampling.mbar import _bin_axis
+
+    n_bins = 12
+    values = np.array([-np.pi, np.nextafter(np.pi, 0.0), np.pi], dtype=np.float64)
+    _, idx = _bin_axis(values, -np.pi, np.pi, n_bins)
+    assert int(idx[0]) == 0
+    assert int(idx[1]) == n_bins - 1
+    assert int(idx[2]) == 0
+
+
+def test_singleton_windows_heterogeneous_g_k_and_extreme_u_kn_and_overlap_rows():
+    # Singleton windows n_k = [1, 1, 1] with heterogeneous g_k fall back to max(g_k).
+    u_single = np.array(
+        [
+            [0.0, 0.5, 1.0],
+            [0.4, 0.0, 0.6],
+            [1.1, 0.5, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    n_single = np.array([1, 1, 1], dtype=np.int64)
+    res_single = solve_mbar(u_single, n_single, tol=1e-12)
+    np.testing.assert_allclose(np.sum(res_single.overlap_matrix, axis=1), np.ones(3), atol=1e-12)
+
+    cv_single = np.array([[-2.0, 0.0], [0.0, 0.0], [2.0, 0.0]], dtype=np.float64)
+    pmf_base = pmf_2d_from_mbar(cv_single, res_single, u_single, n_single, bins=(3, 1), kbt=1.0)
+    pmf_het = pmf_2d_from_mbar(
+        cv_single,
+        res_single,
+        u_single,
+        n_single,
+        bins=(3, 1),
+        kbt=1.0,
+        statistical_inefficiencies=np.array([1.0, 4.0, 9.0]),
+    )
+    non_ref = (pmf_base.counts > 0) & (pmf_base.uncertainty > 0.0)
+    assert np.any(non_ref)
+    np.testing.assert_allclose(
+        pmf_het.uncertainty[non_ref], 3.0 * pmf_base.uncertainty[non_ref], atol=1e-12
+    )
+
+    # Mismatched free_energies shape must fail cleanly.
+    bad_mbar = type(res_single)(
+        free_energies=np.zeros(2, dtype=np.float64),
+        covariance=res_single.covariance,
+        log_weights=res_single.log_weights,
+        overlap_matrix=res_single.overlap_matrix,
+        overlap_eigenvalues=res_single.overlap_eigenvalues,
+        max_gradient=res_single.max_gradient,
+        converged=res_single.converged,
+        n_iterations=res_single.n_iterations,
+    )
+    with pytest.raises(ValueError, match="free_energies"):
+        pmf_2d_from_mbar(cv_single, bad_mbar, u_single, n_single, bins=(3, 1), kbt=1.0)
+
+    # Extreme disconnected u_kn ~ 1e3 must keep Woodbury covariance finite and non-negative.
+    rng = np.random.default_rng(55)
+    centers = np.array([-30.0, 0.0, 30.0])
+    n_k = np.array([20, 20, 20], dtype=np.int64)
+    xs = np.concatenate([rng.normal(c, 0.1, size=20) for c in centers])
+    u_extreme = 0.5 * (xs[None, :] - centers[:, None]) ** 2
+    res_ext = solve_mbar(u_extreme, n_k, tol=1e-12)
+    diag = np.diag(res_ext.covariance)
+    assert np.all(np.isfinite(res_ext.covariance))
+    assert np.all(diag >= 0.0)
+    assert np.max(diag) < 10.0
+    np.testing.assert_allclose(np.sum(res_ext.overlap_matrix, axis=1), np.ones(3), atol=1e-12)

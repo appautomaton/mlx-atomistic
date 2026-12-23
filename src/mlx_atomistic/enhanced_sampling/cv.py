@@ -207,7 +207,8 @@ class DihedralCV:
         if int(coords.shape[0]) == 0:
             return np.empty((0, self.dim), dtype=np.float64)
         angles = dihedral_angles_iupac_trajectory(coords, self.atoms, cell)
-        return np.asarray(angles, dtype=np.float64)
+        wrapped = wrap_periodic_angle(np.asarray(angles, dtype=np.float64))
+        return np.asarray(wrapped, dtype=np.float64)
 
 
 __all__ = [

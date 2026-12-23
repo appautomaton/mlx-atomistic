@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._dihedral_geometry import (
+    _signed_dihedral_angle_iupac,
     dihedral_forces_from_d_energy_d_theta,
     dihedral_geometry,
     wrap_iupac_angle_mx,
@@ -83,6 +84,7 @@ class PeriodicTorsionBiasPotential:
             raise ValueError(msg)
         dim = self.cv.dim
         centers_np = _validate_vector(self.centers, count=dim, name="centers", non_negative=False)
+        centers_np = np.asarray(wrap_periodic_angle(centers_np), dtype=np.float64)
         k_np = _validate_vector(
             self.force_constants,
             count=dim,
@@ -134,12 +136,21 @@ class PeriodicTorsionBiasPotential:
 
         del pairs
         coords = as_mx_array(positions)
-        phi_internal, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            msg = "positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        if int(coords.shape[0]) <= self.cv._max_atom_index:
+            msg = (
+                f"positions contain {int(coords.shape[0])} atoms, "
+                f"but atom index {self.cv._max_atom_index} was requested"
+            )
+            raise ValueError(msg)
+        _, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
             coords,
             self.cv.atoms,
             cell,
         )
-        theta = wrap_iupac_angle_mx(-phi_internal)
+        theta = _signed_dihedral_angle_iupac(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
         if self.form == "cosine":
             delta = theta - self.centers
             energy = mx.sum(self.force_constants * (1.0 - mx.cos(delta)))

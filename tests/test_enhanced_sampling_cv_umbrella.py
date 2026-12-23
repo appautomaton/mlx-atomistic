@@ -176,6 +176,65 @@ def test_near_collinear_and_collinear_torsions_produce_exact_zero_force(form):
 
 
 @pytest.mark.parametrize("form", ["cosine", "harmonic"])
+@pytest.mark.parametrize("offset", [0.0, 1e-7, 1e-10, 1e-15, 1e-20])
+def test_collinear_and_near_collinear_autograd_has_no_nan_or_spike(form, offset):
+    cv = DihedralCV([0, 1, 2, 3])
+    bias = PeriodicTorsionBiasPotential(cv=cv, centers=[0.5], force_constants=[50.0], form=form)
+    coords = mx.array(
+        np.array(
+            [[0.0, offset, 0.0], [1.5, 0.0, 0.0], [3.0, 0.0, 0.0], [4.5, 0.0, offset]],
+            dtype=np.float32,
+        )
+    )
+    energy, forces = bias.energy_forces(coords)
+    grad_forces = -mx.grad(lambda x: bias.potential_energy(x))(coords)
+    assert np.isfinite(float(energy))
+    assert np.all(np.isfinite(np.asarray(forces)))
+    assert np.all(np.isfinite(np.asarray(grad_forces)))
+    np.testing.assert_array_equal(np.asarray(forces), 0.0)
+    np.testing.assert_array_equal(np.asarray(grad_forces), 0.0)
+
+
+def test_bias_wraps_large_centers_and_validates_energy_forces_inputs():
+    cv = DihedralCV([0, 1, 2, 3])
+    large_center = 1e6
+    wrapped_center = float(wrap_periodic_angle(large_center))
+    bias_large = PeriodicTorsionBiasPotential(
+        cv=cv, centers=[large_center], force_constants=[25.0], form="cosine"
+    )
+    bias_wrapped = PeriodicTorsionBiasPotential(
+        cv=cv, centers=[wrapped_center], force_constants=[25.0], form="cosine"
+    )
+    positions = mx.array(_chain(45.0, rotated=True))
+    e_large, f_large = bias_large.energy_forces(positions)
+    e_wrap, f_wrap = bias_wrapped.energy_forces(positions)
+    assert float(e_large) == pytest.approx(float(e_wrap), abs=1e-5)
+    np.testing.assert_allclose(np.asarray(f_large), np.asarray(f_wrap), atol=1e-5)
+    theta = np.asarray(cv.evaluate(positions), dtype=np.float64)
+    assert float(bias_large.bias_energy_from_cv(theta)) == pytest.approx(
+        float(bias_wrapped.bias_energy_from_cv(theta)), abs=1e-12
+    )
+
+    with pytest.raises(ValueError, match="shape"):
+        bias_large.energy_forces(mx.zeros((4, 2), dtype=mx.float32))
+    with pytest.raises(ValueError, match="atom index"):
+        bias_large.energy_forces(mx.zeros((3, 3), dtype=mx.float32))
+
+
+def test_evaluate_trajectory_strict_half_open_bounds_at_180_degrees():
+    cv = DihedralCV([0, 1, 2, 3])
+    planar_trans = np.array(
+        [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, -1.0, 0.0]],
+        dtype=np.float32,
+    )
+    angles = cv.evaluate_trajectory(planar_trans[None, :, :])
+    assert angles.shape == (1, 1)
+    assert angles.dtype == np.float64
+    assert np.all((angles >= -np.pi) & (angles < np.pi))
+    assert float(angles[0, 0]) == pytest.approx(-np.pi, abs=1e-6)
+
+
+@pytest.mark.parametrize("form", ["cosine", "harmonic"])
 @pytest.mark.parametrize("degrees", [0.0, 179.5, -90.0, 60.0, 135.0])
 def test_bias_energy_forces_match_fd_and_autograd_and_numpy(form, degrees):
     cv = DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]], name="pair")
@@ -315,6 +374,12 @@ def test_periodic_torsion_bias_metal_matches_cpu(monkeypatch, form):
     with metal_device(monkeypatch):
         e_gpu, f_gpu = bias.energy_forces(positions, cell=cell)
         mx.eval(e_gpu, f_gpu)
+        planar_trans = np.array(
+            [[0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, -1.0, 0.0]],
+            dtype=np.float32,
+        )
+        traj_angles = DihedralCV([0, 1, 2, 3]).evaluate_trajectory(planar_trans[None, :, :])
+    assert np.all((traj_angles >= -np.pi) & (traj_angles < np.pi))
     assert float(e_gpu) == pytest.approx(float(e_cpu), abs=1e-4)
     np.testing.assert_allclose(np.asarray(f_gpu), np.asarray(f_cpu), atol=1e-3)
 
