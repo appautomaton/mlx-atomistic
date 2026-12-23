@@ -1321,17 +1321,21 @@ def test_decouple_zero_minus_environment_equals_vacuum_ligand(use_dispersion: bo
     e_vac = float(np.asarray(e_vac_mx))
     f_vac = np.asarray(f_vac_mx, dtype=np.float64)
 
-    expected_diff = e_vac
-    if use_dispersion:
-        alch_term = decoupled_terms[1]
-        assert isinstance(alch_term, AlchemicalLigandPotential)
-        # Modified nonbonded uses N_total particles for E-E dispersion while env_nb
-        # uses N_env, so compare against modified_nonbonded's E-E energy directly.
-        e_mod, _ = _eval_terms([decoupled_terms[0]], positions, cell)
-        disp_ll = alch_term.dispersion_coefficient / float(np.asarray(cell.volume))
-        assert abs((e_decouple - e_mod) - (e_vac + disp_ll)) <= 1.0e-4
-    else:
-        assert abs((e_decouple - e_env) - expected_diff) <= 1.0e-4
+    alch_term = decoupled_terms[1]
+    assert isinstance(alch_term, AlchemicalLigandPotential)
+    # Compare against modified_nonbonded directly so identical N_total PME
+    # reduction order cancels before checking cross-size N_total vs N_env.
+    e_mod, _ = _eval_terms([decoupled_terms[0]], positions, cell)
+    disp_ll = (
+        alch_term.dispersion_coefficient / float(np.asarray(cell.volume))
+        if use_dispersion
+        else 0.0
+    )
+    assert abs((e_decouple - e_mod) - (e_vac + disp_ll)) <= 1.0e-4
+    if not use_dispersion:
+        # Cross-size N_total vs N_env FP32 PME reduction order can differ by
+        # ~1-2 ULP (~2e-3 kJ/mol) across platforms such as x86_64 AVX/PocketFFT.
+        assert abs((e_decouple - e_env) - e_vac) <= 5.0e-3
 
     # Ligand forces equal vacuum ligand forces and environment receives zero coupling force.
     np.testing.assert_allclose(f_decouple[:n_lig], f_vac, atol=1.0e-4, rtol=0.0)
