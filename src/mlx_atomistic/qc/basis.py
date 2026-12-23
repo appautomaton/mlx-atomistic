@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib.resources import files
@@ -11,7 +12,12 @@ from typing import Literal
 
 import numpy as np
 
-from mlx_atomistic.qc._spherical import n_cart, n_sph, normalize_contracted_coefficients
+from mlx_atomistic.qc._spherical import (
+    _MAX_ANGULAR_MOMENTUM,
+    n_cart,
+    n_sph,
+    normalize_contracted_coefficients,
+)
 from mlx_atomistic.qc.molecule import MolecularSystem
 
 BasisRole = Literal["orbital", "jkfit", "rifit"]
@@ -28,37 +34,19 @@ _CANONICAL_BASES: tuple[str, ...] = (
 )
 
 _BASIS_ALIASES: dict[str, str] = {
-    "sto-3g": "sto-3g",
     "sto3g": "sto-3g",
-    "sto_3g": "sto-3g",
-    "6-31g*": "6-31g*",
-    "6-31g(d)": "6-31g*",
-    "6-31g_star": "6-31g*",
-    "6-31g-star": "6-31g*",
     "631g*": "6-31g*",
     "631g(d)": "6-31g*",
-    "def2-svp": "def2-svp",
+    "631gstar": "6-31g*",
     "def2svp": "def2-svp",
-    "def2_svp": "def2-svp",
-    "def2-tzvp": "def2-tzvp",
     "def2tzvp": "def2-tzvp",
-    "def2_tzvp": "def2-tzvp",
-    "def2-svp-jkfit": "def2-svp-jkfit",
     "def2svpjkfit": "def2-svp-jkfit",
-    "def2_svp_jkfit": "def2-svp-jkfit",
-    "def2-universal-jkfit": "def2-svp-jkfit",
     "def2universaljkfit": "def2-svp-jkfit",
-    "def2-tzvp-jkfit": "def2-tzvp-jkfit",
     "def2tzvpjkfit": "def2-tzvp-jkfit",
-    "def2_tzvp_jkfit": "def2-tzvp-jkfit",
-    "def2-svp-ri": "def2-svp-ri",
     "def2svpri": "def2-svp-ri",
-    "def2_svp_ri": "def2-svp-ri",
-    "def2-svp-rifit": "def2-svp-ri",
-    "def2-tzvp-ri": "def2-tzvp-ri",
+    "def2svprifit": "def2-svp-ri",
     "def2tzvpri": "def2-tzvp-ri",
-    "def2_tzvp_ri": "def2-tzvp-ri",
-    "def2-tzvp-rifit": "def2-tzvp-ri",
+    "def2tzvprifit": "def2-tzvp-ri",
 }
 
 _DEFAULT_AUX_MAP: dict[str, dict[str, str]] = {
@@ -91,11 +79,19 @@ def _as_real_f64_copy(value: object, name: str) -> np.ndarray:
     return np.array(raw, dtype=np.float64, copy=True, order="C")
 
 
+def _require_angular_momentum(value: object, name: str = "angular_momentum") -> int:
+    ang = _require_nonneg_int(value, name)
+    if ang > _MAX_ANGULAR_MOMENTUM:
+        msg = f"{name} must lie in [0, {_MAX_ANGULAR_MOMENTUM}], got {ang}"
+        raise ValueError(msg)
+    return ang
+
+
 def _canonicalize_basis_name(name: object) -> str:
     if not isinstance(name, str):
         msg = f"basis name must be a string, got {name!r}"
         raise ValueError(msg)
-    key = "".join(name.strip().lower().split())
+    key = re.sub(r"[\s_-]+", "", name.strip().lower())
     canonical = _BASIS_ALIASES.get(key)
     if canonical is None:
         supported = ", ".join(_CANONICAL_BASES)
@@ -145,7 +141,7 @@ class BasisShell:
 
     def __post_init__(self) -> None:
         atom_idx = _require_nonneg_int(self.atom_index, "atom_index")
-        ang = _require_nonneg_int(self.angular_momentum, "angular_momentum")
+        ang = _require_angular_momentum(self.angular_momentum, "angular_momentum")
         if not isinstance(self.spherical, bool):
             msg = f"spherical must be a bool, got {self.spherical!r}"
             raise ValueError(msg)
@@ -232,7 +228,7 @@ class BasisShell:
             ValueError: If exponents, coefficients, or shell metadata are invalid.
         """
 
-        ang = _require_nonneg_int(angular_momentum, "angular_momentum")
+        ang = _require_angular_momentum(angular_momentum, "angular_momentum")
         exps = _as_real_f64_copy(exponents, "exponents")
         raw = _as_real_f64_copy(raw_coefficients, "raw_coefficients")
         if exps.ndim != 1 or exps.shape[0] < 1:
@@ -320,7 +316,17 @@ class BasisSet:
         if not isinstance(self.spherical, bool):
             msg = f"spherical must be a bool, got {self.spherical!r}"
             raise ValueError(msg)
-        shells = tuple(self.shells)
+        if isinstance(self.shells, (str, bytes)):
+            msg = "shells must be a sequence of BasisShell instances, not str or bytes"
+            raise ValueError(msg)
+        try:
+            shells = tuple(self.shells)
+        except TypeError as exc:
+            msg = (
+                "shells must be an iterable of BasisShell instances, "
+                f"got {type(self.shells).__name__}"
+            )
+            raise ValueError(msg) from exc
         if not shells:
             msg = "BasisSet requires at least one BasisShell"
             raise ValueError(msg)

@@ -9,6 +9,7 @@ import numpy as np
 
 _COMMON_FAC_S = 1.0 / math.sqrt(4.0 * math.pi)
 _COMMON_FAC_P = math.sqrt(3.0 / (4.0 * math.pi))
+_MAX_ANGULAR_MOMENTUM = 15
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
@@ -16,8 +17,8 @@ def _require_nonneg_int(value: object, name: str) -> int:
         msg = f"{name} must be a nonnegative integer, got {value!r}"
         raise ValueError(msg)
     out = int(value)
-    if out < 0:
-        msg = f"{name} must be nonnegative, got {out}"
+    if out < 0 or out > _MAX_ANGULAR_MOMENTUM:
+        msg = f"{name} must lie in [0, {_MAX_ANGULAR_MOMENTUM}], got {out}"
         raise ValueError(msg)
     return out
 
@@ -38,11 +39,19 @@ def gto_radial_norm(ang: int, exponents: np.ndarray) -> np.ndarray:
 
     l_val = _require_nonneg_int(ang, "ang")
     alpha = np.asarray(exponents, dtype=np.float64)
+    if alpha.ndim != 1 or alpha.shape[0] < 1:
+        msg = f"exponents must be a nonempty 1D array, got shape {alpha.shape}"
+        raise ValueError(msg)
     if np.any(alpha <= 0.0) or not np.all(np.isfinite(alpha)):
         msg = "exponents must be finite and strictly positive"
         raise ValueError(msg)
     power = l_val + 1.5
-    return np.sqrt(2.0 * np.power(2.0 * alpha, power) / math.gamma(power))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        norm = np.sqrt(2.0 * np.power(2.0 * alpha, power) / math.gamma(power))
+    if not np.all(np.isfinite(norm)) or bool(np.any(norm <= 0.0)):
+        msg = "radial normalization overflowed or underflowed for given exponents"
+        raise ValueError(msg)
+    return norm
 
 
 def normalize_contracted_coefficients(
@@ -60,25 +69,38 @@ def normalize_contracted_coefficients(
 
     l_val = _require_nonneg_int(ang, "ang")
     alpha = np.asarray(exponents, dtype=np.float64)
+    if alpha.ndim != 1 or alpha.shape[0] < 1:
+        msg = f"exponents must be a nonempty 1D array, got shape {alpha.shape}"
+        raise ValueError(msg)
     raw = np.asarray(raw_coefficients, dtype=np.float64)
     if raw.ndim == 1:
         raw = raw[:, None]
-    if raw.ndim != 2 or raw.shape[0] != alpha.shape[0]:
+    if raw.ndim != 2 or raw.shape[0] != alpha.shape[0] or raw.shape[1] < 1:
         msg = f"coefficients must have shape ({alpha.shape[0]}, n_contr), got {raw.shape}"
         raise ValueError(msg)
+    if not np.all(np.isfinite(raw)):
+        msg = "coefficients must contain only finite values"
+        raise ValueError(msg)
     radial = gto_radial_norm(l_val, alpha)
-    scaled = raw * radial[:, None]
     power = l_val + 1.5
-    a_sum = alpha[:, None] + alpha[None, :]
-    s_rr = math.gamma(power) / (2.0 * np.power(a_sum, power))
-    out = np.empty_like(scaled, dtype=np.float64)
-    for col in range(scaled.shape[1]):
-        vec = scaled[:, col]
-        self_ovlp = float(vec @ s_rr @ vec)
-        if not np.isfinite(self_ovlp) or self_ovlp <= 0.0:
-            msg = f"contraction column {col} has nonpositive radial self-overlap"
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        scaled = raw * radial[:, None]
+        a_sum = alpha[:, None] + alpha[None, :]
+        s_rr = math.gamma(power) / (2.0 * np.power(a_sum, power))
+        if not np.all(np.isfinite(scaled)) or not np.all(np.isfinite(s_rr)):
+            msg = "contracted shell normalization produced non-finite intermediate values"
             raise ValueError(msg)
-        out[:, col] = vec / math.sqrt(self_ovlp)
+        out = np.empty_like(scaled, dtype=np.float64)
+        for col in range(scaled.shape[1]):
+            vec = scaled[:, col]
+            self_ovlp = float(vec @ s_rr @ vec)
+            if not np.isfinite(self_ovlp) or self_ovlp <= 0.0:
+                msg = f"contraction column {col} has nonpositive radial self-overlap"
+                raise ValueError(msg)
+            out[:, col] = vec / math.sqrt(self_ovlp)
+    if not np.all(np.isfinite(out)):
+        msg = "contracted shell normalization produced non-finite coefficients"
+        raise ValueError(msg)
     return out
 
 

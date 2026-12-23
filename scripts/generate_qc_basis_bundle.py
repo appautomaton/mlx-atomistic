@@ -76,13 +76,16 @@ def main() -> None:
     }
     raw_json = json.dumps(bundle, separators=(",", ":"), allow_nan=False).encode("utf-8")
     lower_text = raw_json.decode("utf-8").lower()
-    for forbidden in ("pyscf", "libcint", "vendors", "results"):
+    for forbidden in ("pyscf", "libcint", "torch", "jax", "vendors", "results"):
         if forbidden in lower_text:
             msg = f"forbidden token {forbidden!r} found in generated basis bundle"
             raise RuntimeError(msg)
 
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.GzipFile(filename="", mode="wb", fileobj=OUT_PATH.open("wb"), mtime=0) as gz:
+    with (
+        OUT_PATH.open("wb") as raw_fh,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, mtime=0) as gz,
+    ):
         gz.write(raw_json)
 
     print(

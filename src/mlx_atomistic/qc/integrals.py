@@ -107,6 +107,20 @@ def _validate_overlap_psd(overlap: np.ndarray) -> None:
         raise ValueError(msg)
 
 
+def _validate_nonneg_real(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a real nonnegative number, got {value!r}"
+        raise ValueError(msg)
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    out = float(value)
+    if not np.isfinite(out) or out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
 def build_ri_b_tensor(
     metric_2c: np.ndarray,
     eri_3c: np.ndarray,
@@ -135,16 +149,7 @@ def build_ri_b_tensor(
             ``lindep``.
     """
 
-    if isinstance(lindep, bool) or not isinstance(lindep, (int, float, np.number)):
-        msg = f"lindep must be a real nonnegative number, got {lindep!r}"
-        raise ValueError(msg)
-    if isinstance(lindep, (complex, np.complexfloating)):
-        msg = "lindep must be real-valued"
-        raise ValueError(msg)
-    lindep_val = float(lindep)
-    if not np.isfinite(lindep_val) or lindep_val < 0.0:
-        msg = f"lindep must be finite and nonnegative, got {lindep!r}"
-        raise ValueError(msg)
+    lindep_val = _validate_nonneg_real(lindep, "lindep")
 
     j2c = _as_real_f64_contiguous(metric_2c, "metric_2c")
     eri = _as_real_f64_contiguous(eri_3c, "eri_3c")
@@ -486,6 +491,7 @@ def _validate_basis_matches_system(
         msg = f"{name} must be a BasisSet, got {type(basis).__name__}"
         raise ValueError(msg)
     n_atoms = system.n_atoms
+    covered_atoms: set[int] = set()
     for idx, sh in enumerate(basis.shells):
         if sh.atom_index >= n_atoms:
             msg = (
@@ -501,6 +507,11 @@ def _validate_basis_matches_system(
                 f"system.positions_bohr[{sh.atom_index}] by {diff:.3e} Bohr"
             )
             raise ValueError(msg)
+        covered_atoms.add(sh.atom_index)
+    if len(covered_atoms) != n_atoms:
+        missing = sorted(set(range(n_atoms)) - covered_atoms)
+        msg = f"{name} does not cover all atoms in system (missing atom indices: {missing})"
+        raise ValueError(msg)
 
 
 def compute_overlap(basis: BasisSet) -> np.ndarray:
@@ -606,7 +617,8 @@ def compute_eri_3c(
     if not isinstance(aux_basis, BasisSet):
         msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
         raise ValueError(msg)
-    return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=pair_screen_tol)
+    screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+    return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=screen_tol)
 
 
 def build_ri_integrals(
@@ -656,6 +668,8 @@ def build_ri_integrals(
     if spherical is not None and not isinstance(spherical, bool):
         msg = f"spherical must be a bool or None, got {spherical!r}"
         raise ValueError(msg)
+    lindep_val = _validate_nonneg_real(lindep, "lindep")
+    screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
 
     if isinstance(basis, str):
         orb_basis = load_basis(system, basis, spherical=spherical)
@@ -673,7 +687,14 @@ def build_ri_integrals(
         raise ValueError(msg)
 
     if aux_basis is None:
-        aux_name = default_aux_basis(orb_basis.name, role="jkfit")
+        try:
+            aux_name = default_aux_basis(orb_basis.name, role="jkfit")
+        except ValueError as exc:
+            msg = (
+                f"cannot determine default auxiliary basis for {orb_basis.name!r}, "
+                "pass aux_basis explicitly"
+            )
+            raise ValueError(msg) from exc
         scf_aux = load_basis(system, aux_name)
     elif isinstance(aux_basis, str):
         scf_aux = load_basis(system, aux_basis)
@@ -714,16 +735,16 @@ def build_ri_integrals(
     )
 
     j2c_scf = compute_eri_2c_matrix(scf_aux)
-    eri3c_scf = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=pair_screen_tol)
-    b_tensor = build_ri_b_tensor(j2c_scf, eri3c_scf, lindep=lindep)
+    eri3c_scf = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+    b_tensor = build_ri_b_tensor(j2c_scf, eri3c_scf, lindep=lindep_val)
     b_tensor.setflags(write=False)
     del j2c_scf, eri3c_scf
 
     b_tensor_mp2: np.ndarray | None = None
     if mp2_aux is not None and mp2_aux.shells != scf_aux.shells:
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
-        eri3c_mp2 = compute_eri_3c_tensor(orb_basis, mp2_aux, pair_screen_tol=pair_screen_tol)
-        b_tensor_mp2 = build_ri_b_tensor(j2c_mp2, eri3c_mp2, lindep=lindep)
+        eri3c_mp2 = compute_eri_3c_tensor(orb_basis, mp2_aux, pair_screen_tol=screen_tol)
+        b_tensor_mp2 = build_ri_b_tensor(j2c_mp2, eri3c_mp2, lindep=lindep_val)
         b_tensor_mp2.setflags(write=False)
         del j2c_mp2, eri3c_mp2
 

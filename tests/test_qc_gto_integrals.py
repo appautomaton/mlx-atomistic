@@ -30,7 +30,14 @@ from mlx_atomistic.qc import (
     run_rimp2,
 )
 from mlx_atomistic.qc._boys import boys_f
-from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, n_cart
+from mlx_atomistic.qc._spherical import (
+    cart_exponents,
+    cart_to_sph_matrix,
+    common_fac_sp,
+    gto_radial_norm,
+    n_cart,
+    n_sph,
+)
 
 FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "qc" / "h2o_sto3g_ri.npz"
 
@@ -445,6 +452,404 @@ def test_autonomous_end_to_end_cpu_fixture_invariants_and_transition_metal():
     assert rhf_zn.converged
 
 
+def test_cartesian_aux_high_l_and_partial_atom_coverage_rejection():
+    h2 = MolecularSystem.from_positions(["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr")
+    orb = load_basis(h2, "sto-3g")
+
+    # Compact Cartesian aux basis exercising high-l (l=6) plus bundled Cartesian aux.
+    cart_shells = (
+        BasisShell.from_raw(
+            atom_index=0,
+            center_bohr=h2.positions_bohr[0],
+            angular_momentum=0,
+            exponents=np.array([1.2]),
+            raw_coefficients=np.array([1.0]),
+            spherical=False,
+        ),
+        BasisShell.from_raw(
+            atom_index=0,
+            center_bohr=h2.positions_bohr[0],
+            angular_momentum=6,
+            exponents=np.array([1.8]),
+            raw_coefficients=np.array([1.0]),
+            spherical=False,
+        ),
+        BasisShell.from_raw(
+            atom_index=1,
+            center_bohr=h2.positions_bohr[1],
+            angular_momentum=0,
+            exponents=np.array([0.9]),
+            raw_coefficients=np.array([1.0]),
+            spherical=False,
+        ),
+        BasisShell.from_raw(
+            atom_index=1,
+            center_bohr=h2.positions_bohr[1],
+            angular_momentum=2,
+            exponents=np.array([1.5]),
+            raw_coefficients=np.array([1.0]),
+            spherical=False,
+        ),
+    )
+    cart_aux = BasisSet(
+        name="custom-cart-l6",
+        role="jkfit",
+        spherical=False,
+        shells=cart_shells,
+        n_ao=sum(sh.n_functions for sh in cart_shells),
+        max_l=6,
+    )
+    cart_ri = load_basis(h2, "def2-svp-ri", spherical=False)
+
+    j2c = compute_eri_2c(cart_aux)
+    assert j2c.shape == (cart_aux.n_ao, cart_aux.n_ao)
+    np.testing.assert_array_equal(j2c, j2c.T)
+    assert float(np.min(scipy.linalg.eigvalsh(j2c))) > 0.0
+
+    e3_scr = compute_eri_3c(orb, cart_aux, pair_screen_tol=1e-15)
+    e3_full = compute_eri_3c(orb, cart_aux, pair_screen_tol=0.0)
+    assert e3_scr.shape == (cart_aux.n_ao, orb.n_ao, orb.n_ao)
+    np.testing.assert_array_equal(e3_scr, e3_scr.transpose(0, 2, 1))
+    np.testing.assert_allclose(e3_scr, e3_full, rtol=0.0, atol=1e-13)
+
+    ri_cart = build_ri_integrals(h2, orb, aux_basis=cart_aux, aux_basis_mp2=cart_ri)
+    assert ri_cart.b_tensor_mp2 is not None
+    rhf_cart = run_rhf(ri_cart, config=RHFConfig(energy_tol=1e-12, grad_tol=1e-10))
+    mp2_cart = run_rimp2(rhf_cart, ri_cart)
+    assert rhf_cart.converged
+    assert np.isfinite(mp2_cart.correlation_energy) and mp2_cart.correlation_energy < 0.0
+
+    # Partial atom coverage (missing atom 1) must be rejected everywhere.
+    atom0_orb_shells = tuple(sh for sh in orb.shells if sh.atom_index == 0)
+    partial_orb = BasisSet(
+        name="partial-orb",
+        role="orbital",
+        spherical=orb.spherical,
+        shells=atom0_orb_shells,
+        n_ao=sum(sh.n_functions for sh in atom0_orb_shells),
+        max_l=max(sh.angular_momentum for sh in atom0_orb_shells),
+    )
+    atom0_aux_shells = tuple(sh for sh in cart_ri.shells if sh.atom_index == 0)
+    partial_aux = BasisSet(
+        name="partial-aux",
+        role="rifit",
+        spherical=cart_ri.spherical,
+        shells=atom0_aux_shells,
+        n_ao=sum(sh.n_functions for sh in atom0_aux_shells),
+        max_l=max(sh.angular_momentum for sh in atom0_aux_shells),
+    )
+    with pytest.raises(ValueError, match=r"does not cover all atoms.*\[1\]"):
+        compute_nuclear_attraction(h2, partial_orb)
+    with pytest.raises(ValueError, match=r"does not cover all atoms.*\[1\]"):
+        build_ri_integrals(h2, partial_orb)
+    with pytest.raises(ValueError, match=r"does not cover all atoms.*\[1\]"):
+        build_ri_integrals(h2, "sto-3g", aux_basis=partial_aux)
+    with pytest.raises(ValueError, match=r"does not cover all atoms.*\[1\]"):
+        build_ri_integrals(h2, "sto-3g", aux_basis="def2-svp-jkfit", aux_basis_mp2=partial_aux)
+
+
+def test_boys_high_order_screening_and_asymmetric_kinetic_hardening():
+    # High-order Boys stability at m_max=150 and m_max=175 across T=1.0, 120.0, 720.0.
+    ts = np.array([1.0, 120.0, 720.0], dtype=np.float64)
+    for m_max in (150, 175):
+        vals = boys_f(m_max, ts)
+        assert vals.shape == (m_max + 1, ts.size)
+        assert np.all(np.isfinite(vals))
+        assert np.all(vals[:, :2] > 0.0)
+        ts_rec = ts[:2]
+        lhs = 2.0 * ts_rec[None, :] * vals[1:, :2] + np.exp(-ts_rec)[None, :]
+        rhs = (2 * np.arange(m_max)[:, None] + 1) * vals[:-1, :2]
+        rel_err = float(np.max(np.abs(lhs - rhs) / np.maximum(1e-300, np.abs(rhs))))
+        assert rel_err < 1e-13
+        # T = 720.0 is in [700, 745) and must match asymptotic F_0 without premature zeroing.
+        assert math.isclose(vals[0, 2], 0.5 * math.sqrt(math.pi / 720.0), rel_tol=1e-14)
+
+    # Diffuse normalized s-aux (q = 1e-6) must not be over-screened at pair_screen_tol=1e-15.
+    # At r = 8.5 Bohr, bare k_ab * max(1, 2*pi/p) ~ 6.4e-16 < 1e-15, while the true
+    # diffuse-aux three-center integral is ~ 2.9e-14 >> 1e-15.
+    r_sep = 8.5
+    s_a = BasisShell.from_raw(
+        atom_index=0,
+        center_bohr=np.array([0.0, 0.0, 0.0]),
+        angular_momentum=0,
+        exponents=np.array([1.0]),
+        raw_coefficients=np.array([1.0]),
+        spherical=True,
+    )
+    s_b = BasisShell.from_raw(
+        atom_index=1,
+        center_bohr=np.array([0.0, 0.0, r_sep]),
+        angular_momentum=0,
+        exponents=np.array([1.0]),
+        raw_coefficients=np.array([1.0]),
+        spherical=True,
+    )
+    orb_sep = BasisSet("sep-s", "orbital", True, (s_a, s_b), 2, 0)
+    aux_diff = BasisSet(
+        "diff-s-aux",
+        "rifit",
+        True,
+        (
+            BasisShell.from_raw(
+                atom_index=0,
+                center_bohr=np.array([0.0, 0.0, 0.0]),
+                angular_momentum=0,
+                exponents=np.array([1e-6]),
+                raw_coefficients=np.array([1.0]),
+                spherical=True,
+            ),
+        ),
+        1,
+        0,
+    )
+    e3_scr = compute_eri_3c(orb_sep, aux_diff, pair_screen_tol=1e-15)
+    e3_full = compute_eri_3c(orb_sep, aux_diff, pair_screen_tol=0.0)
+    assert abs(e3_full[0, 0, 1]) > 1e-14
+    np.testing.assert_allclose(e3_scr, e3_full, rtol=1e-14, atol=1e-15)
+
+    # Huge separation r = 1e31 Bohr with high-l shells must not raise OverflowError.
+    sh_far_0 = BasisShell.from_raw(
+        atom_index=0,
+        center_bohr=np.array([0.0, 0.0, 0.0]),
+        angular_momentum=6,
+        exponents=np.array([1.0]),
+        raw_coefficients=np.array([1.0]),
+        spherical=True,
+    )
+    sh_far_1 = BasisShell.from_raw(
+        atom_index=1,
+        center_bohr=np.array([0.0, 0.0, 1e31]),
+        angular_momentum=6,
+        exponents=np.array([1.0]),
+        raw_coefficients=np.array([1.0]),
+        spherical=True,
+    )
+    orb_far = BasisSet("far-l6", "orbital", True, (sh_far_0, sh_far_1), 26, 6)
+    aux_far = BasisSet(
+        "far-s-aux",
+        "rifit",
+        True,
+        (
+            BasisShell.from_raw(
+                atom_index=0,
+                center_bohr=np.array([0.0, 0.0, 0.0]),
+                angular_momentum=0,
+                exponents=np.array([1.0]),
+                raw_coefficients=np.array([1.0]),
+                spherical=True,
+            ),
+        ),
+        1,
+        0,
+    )
+    e3_far = compute_eri_3c(orb_far, aux_far, pair_screen_tol=1e-15)
+    assert np.all(np.isfinite(e3_far))
+    np.testing.assert_array_equal(e3_far[:, :13, 13:], 0.0)
+
+    # Asymmetric kinetic exponents (alpha=1e-4, beta=1e12) must match exact 3 * mu * S.
+    alpha_val, beta_val = 1e-4, 1e12
+    mu_exact = (alpha_val / (alpha_val + beta_val)) * beta_val
+    for e0, e1 in ((alpha_val, beta_val), (beta_val, alpha_val)):
+        sh0 = BasisShell.from_raw(
+            atom_index=0,
+            center_bohr=np.zeros(3),
+            angular_momentum=0,
+            exponents=np.array([e0]),
+            raw_coefficients=np.array([1.0]),
+            spherical=True,
+        )
+        sh1 = BasisShell.from_raw(
+            atom_index=0,
+            center_bohr=np.zeros(3),
+            angular_momentum=0,
+            exponents=np.array([e1]),
+            raw_coefficients=np.array([1.0]),
+            spherical=True,
+        )
+        bs_asym = BasisSet("asym-s", "orbital", True, (sh0, sh1), 2, 0)
+        ovlp = compute_overlap(bs_asym)
+        kin = compute_kinetic(bs_asym)
+        expected_t01 = 3.0 * mu_exact * ovlp[0, 1]
+        assert math.isclose(kin[0, 1], expected_t01, rel_tol=1e-14, abs_tol=0.0)
+        assert kin[0, 1] == kin[1, 0]
+
+
+def test_angular_bounds_extreme_exponents_mutation_and_input_validation():
+    # Angular momentum bound l <= 15 enforced across spherical helpers and BasisShell.
+    for bad_l in (16, 200):
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            cart_exponents(bad_l)
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            cart_to_sph_matrix(bad_l)
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            n_cart(bad_l)
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            n_sph(bad_l)
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            common_fac_sp(bad_l)
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            gto_radial_norm(bad_l, np.array([1.0]))
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            BasisShell(
+                atom_index=0,
+                center_bohr=np.zeros(3),
+                angular_momentum=bad_l,
+                exponents=np.array([1.0]),
+                coefficients=np.array([1.0]),
+            )
+        with pytest.raises(ValueError, match=r"\[0, 15\]"):
+            BasisShell.from_raw(
+                atom_index=0,
+                center_bohr=np.zeros(3),
+                angular_momentum=bad_l,
+                exponents=np.array([1.0]),
+                raw_coefficients=np.array([1.0]),
+            )
+
+    # 0-D exponent array and extreme exponents 1e300 / 1e-300 fail cleanly with ValueError.
+    with pytest.raises(ValueError, match="1D"):
+        gto_radial_norm(0, np.array(1.0))
+    for extreme_exp in (1e300, 1e-300):
+        with pytest.raises(ValueError, match="overflowed or underflowed"):
+            BasisShell.from_raw(
+                atom_index=0,
+                center_bohr=np.zeros(3),
+                angular_momentum=0,
+                exponents=np.array([extreme_exp]),
+                raw_coefficients=np.array([1.0]),
+            )
+
+    h_atom = MolecularSystem.from_positions(["H"], [[0.0, 0.0, 0.0]], spin=1)
+    sh_huge = BasisShell(
+        atom_index=0,
+        center_bohr=np.zeros(3),
+        angular_momentum=0,
+        exponents=np.array([1e300]),
+        coefficients=np.array([1.0]),
+    )
+    bs_huge = BasisSet("huge", "orbital", True, (sh_huge,), 1, 0)
+    # r2 == 0.0 with huge exponent must not produce NaN in overlap, and kinetic must fail cleanly.
+    ovlp_huge = compute_overlap(bs_huge)
+    assert np.all(np.isfinite(ovlp_huge))
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_kinetic(bs_huge)
+
+    sh_tiny = BasisShell(
+        atom_index=0,
+        center_bohr=np.zeros(3),
+        angular_momentum=0,
+        exponents=np.array([1e-300]),
+        coefficients=np.array([1.0]),
+    )
+    bs_tiny = BasisSet("tiny", "orbital", True, (sh_tiny,), 1, 0)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_overlap(bs_tiny)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_kinetic(bs_tiny)
+    assert np.all(np.isfinite(compute_nuclear_attraction(h_atom, bs_tiny)))
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_eri_2c(bs_tiny)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_eri_3c(bs_tiny, bs_tiny)
+
+    sh_subtiny = BasisShell(
+        atom_index=0,
+        center_bohr=np.zeros(3),
+        angular_momentum=0,
+        exponents=np.array([1e-308]),
+        coefficients=np.array([1.0]),
+    )
+    bs_subtiny = BasisSet("subtiny", "orbital", True, (sh_subtiny,), 1, 0)
+    with pytest.raises(ValueError, match="non-finite"):
+        compute_nuclear_attraction(h_atom, bs_subtiny)
+
+    # Defensive copy and immutability on BasisShell and BasisShell.from_raw.
+    center = np.array([1.0, 2.0, 3.0])
+    exps = np.array([2.5, 0.5])
+    coeffs = np.array([0.7, 0.3])
+    sh_direct = BasisShell(
+        atom_index=0,
+        center_bohr=center,
+        angular_momentum=0,
+        exponents=exps,
+        coefficients=coeffs,
+    )
+    sh_raw = BasisShell.from_raw(
+        atom_index=0,
+        center_bohr=center,
+        angular_momentum=0,
+        exponents=exps,
+        raw_coefficients=coeffs,
+    )
+    center[:] = -99.0
+    exps[:] = 999.0
+    coeffs[:] = -42.0
+    np.testing.assert_array_equal(sh_direct.center_bohr, np.array([1.0, 2.0, 3.0]))
+    np.testing.assert_array_equal(sh_direct.exponents, np.array([2.5, 0.5]))
+    np.testing.assert_array_equal(sh_direct.coefficients[:, 0], np.array([0.7, 0.3]))
+    np.testing.assert_array_equal(sh_raw.center_bohr, np.array([1.0, 2.0, 3.0]))
+    np.testing.assert_array_equal(sh_raw.exponents, np.array([2.5, 0.5]))
+    with pytest.raises(ValueError, match="read-only"):
+        sh_direct.exponents[0] = 5.0
+
+    # Negative validation on BasisShell, BasisShell.from_raw, and BasisSet.
+    with pytest.raises(ValueError, match="nonnegative"):
+        BasisShell(-1, np.zeros(3), 0, np.array([1.0]), np.array([1.0]))
+    with pytest.raises(ValueError, match="nonnegative"):
+        BasisShell(True, np.zeros(3), 0, np.array([1.0]), np.array([1.0]))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="bool"):
+        BasisShell(0, np.zeros(3), 0, np.array([1.0]), np.array([1.0]), spherical=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="positive"):
+        BasisShell(0, np.zeros(3), 0, np.array([0.0]), np.array([1.0]))
+    with pytest.raises(ValueError, match="nonzero"):
+        BasisShell(0, np.zeros(3), 0, np.array([1.0]), np.array([0.0]))
+    with pytest.raises(ValueError, match="nonpositive"):
+        BasisShell.from_raw(
+            atom_index=0,
+            center_bohr=np.zeros(3),
+            angular_momentum=0,
+            exponents=np.array([1.0]),
+            raw_coefficients=np.array([0.0]),
+        )
+    with pytest.raises(ValueError, match="str or bytes"):
+        BasisSet("bad", "orbital", True, "abc", 1, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="str or bytes"):
+        BasisSet("bad", "orbital", True, b"abc", 1, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="iterable"):
+        BasisSet("bad", "orbital", True, 123, 1, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="at least one"):
+        BasisSet("bad", "orbital", True, (), 0, 0)
+
+    # Custom BasisSet name without aux_basis instructs caller to pass aux_basis explicitly.
+    h2 = MolecularSystem.from_positions(["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr")
+    h2_sto = load_basis(h2, "sto-3g")
+    custom_orb = BasisSet(
+        name="my-custom-orb",
+        role="orbital",
+        spherical=True,
+        shells=h2_sto.shells,
+        n_ao=h2_sto.n_ao,
+        max_l=h2_sto.max_l,
+    )
+    with pytest.raises(ValueError, match="pass aux_basis explicitly"):
+        build_ri_integrals(h2, custom_orb)
+
+    # Separator-free basis alias normalization.
+    assert load_basis(h2, "  def2_SVP ").name == "def2-svp"
+    assert load_basis(h2, "def2 tzvp - ri").name == "def2-tzvp-ri"
+    assert load_basis(h2, "6 31 G (d)").name == "6-31g*"
+    assert load_basis(h2, "sto 3g").name == "sto-3g"
+
+    # Early validation of lindep and pair_screen_tol.
+    for bad_val in (-1e-12, np.nan, np.inf, True, 1.0 + 0.0j):
+        with pytest.raises(ValueError, match="pair_screen_tol"):
+            compute_eri_3c(h2_sto, h2_sto, pair_screen_tol=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="pair_screen_tol"):
+            build_ri_integrals(h2, "sto-3g", pair_screen_tol=bad_val)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="lindep"):
+            build_ri_integrals(h2, "sto-3g", lindep=bad_val)  # type: ignore[arg-type]
+
+
 @pytest.mark.reference
 @pytest.mark.parametrize(
     ("atoms", "basis_name", "aux_name", "spherical", "aux_spherical"),
@@ -459,6 +864,7 @@ def test_autonomous_end_to_end_cpu_fixture_invariants_and_transition_metal():
         (_NH3_ANGSTROM, "def2-svp", "def2-svp-ri", True, True),
         (_H2S_ANGSTROM, "def2-svp", "def2-svp-jkfit", True, True),
         (_ZNH2_ANGSTROM, "def2-svp", "def2-svp-jkfit", True, True),
+        (_ZNH2_ANGSTROM, "def2-svp", "def2-svp-jkfit", False, False),
         (_ZNH2_ANGSTROM, "def2-svp", "def2-svp-ri", True, True),
         (_SCH_ANGSTROM, "def2-svp", "def2-svp-jkfit", True, True),
     ],

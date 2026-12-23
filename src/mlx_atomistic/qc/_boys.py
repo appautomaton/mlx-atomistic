@@ -24,6 +24,24 @@ def _require_nonneg_int(value: object, name: str) -> int:
     return out
 
 
+def _boys_confluent_series(m_top: int, ts: np.ndarray) -> np.ndarray:
+    """Evaluate ``F_{m_top}(t)`` via strictly positive confluent series without overflow."""
+
+    denom = 2.0 * m_top + 1.0
+    two_t = 2.0 * ts
+    term = np.ones_like(ts)
+    series = np.ones_like(ts)
+    k = 1
+    while True:
+        term = term * (two_t / (denom + 2.0 * k))
+        series = series + term
+        if not bool(np.any(term > 1e-16 * series)):
+            break
+        k += 1
+    with np.errstate(under="ignore"):
+        return (np.exp(-ts) / denom) * series
+
+
 def boys_f(m_max: int, t: np.ndarray | float) -> np.ndarray:
     """Evaluate Boys functions ``F_0(t) .. F_{m_max}(t)`` in float64.
 
@@ -67,7 +85,7 @@ def boys_f(m_max: int, t: np.ndarray | float) -> np.ndarray:
     out = np.empty((m_top + 1, t_flat.size), dtype=np.float64)
 
     # Keep upward recurrence strictly inside its stable regime for arbitrary m_max.
-    # For m_max <= 14, t_up = max(12.0, 1.5 * m_max) ensures (2m-1)/(2T) stays well controlled.
+    # Setting t_up = max(12.0, m_top + 2.0) keeps (2m-1)/(2T) bounded without amplification.
     t_up = max(12.0, float(m_top) + 2.0)
 
     mask_zero = t_flat == 0.0
@@ -95,13 +113,20 @@ def boys_f(m_max: int, t: np.ndarray | float) -> np.ndarray:
     if np.any(mask_mid):
         ts = t_flat[mask_mid]
         a = m_top + 0.5
-        if m_top <= 150:
-            pref = 0.5 * math.gamma(a) / np.power(ts, a)
-        else:
-            pref = 0.5 * np.exp(scipy.special.gammaln(a) - a * np.log(ts))
-        out[m_top, mask_mid] = pref * scipy.special.gammainc(a, ts)
+        log_pref = scipy.special.gammaln(a) - a * np.log(ts)
+        safe_gamma = (ts >= a - 30.0) & (log_pref > -600.0) & (log_pref < 600.0)
+        top_vals = np.empty_like(ts)
+        if np.any(safe_gamma):
+            ts_g = ts[safe_gamma]
+            top_vals[safe_gamma] = (
+                0.5 * np.exp(log_pref[safe_gamma]) * scipy.special.gammainc(a, ts_g)
+            )
+        if np.any(~safe_gamma):
+            top_vals[~safe_gamma] = _boys_confluent_series(m_top, ts[~safe_gamma])
+        out[m_top, mask_mid] = top_vals
         if m_top > 0:
-            exp_neg = np.exp(-ts)
+            with np.errstate(under="ignore"):
+                exp_neg = np.exp(-ts)
             two_t = 2.0 * ts
             for m in range(m_top, 0, -1):
                 out[m - 1, mask_mid] = (two_t * out[m, mask_mid] + exp_neg) / (2 * m - 1)
@@ -120,9 +145,8 @@ def boys_f(m_max: int, t: np.ndarray | float) -> np.ndarray:
         ts = t_flat[mask_asym]
         out[0, mask_asym] = _SQRT_PI_HALF / np.sqrt(ts)
         if m_top > 0:
-            # Keep exp(-T) when T < 700 so high-m values near T=36 remain accurate to <1e-14.
             with np.errstate(under="ignore"):
-                exp_neg = np.where(ts < 700.0, np.exp(-ts), 0.0)
+                exp_neg = np.exp(-ts)
             inv_two_t = 0.5 / ts
             for m in range(m_top):
                 out[m + 1, mask_asym] = ((2 * m + 1) * out[m, mask_asym] - exp_neg) * inv_two_t

@@ -174,6 +174,7 @@ def test_qc_basis_bundle_and_notices_are_bundled_and_clean():
     notices_text = notices.read_text(encoding="utf-8")
     assert "Basis Set Exchange" in notices_text
     assert "BSD-3-Clause" in notices_text
+    assert "Redistribution and use in source and binary forms" in notices_text
     bundle_text = gzip.decompress(bundle.read_bytes()).decode("utf-8")
     payload = json.loads(bundle_text)
     assert payload.get("schema") == "mlx_atomistic.qc.basis_bundle.v1"
@@ -183,7 +184,7 @@ def test_qc_basis_bundle_and_notices_are_bundled_and_clean():
         ("basis_bundle.json.gz", bundle_text),
     ):
         lowered = content.lower()
-        for forbidden in ("pyscf", "libcint", "vendors/", "results/"):
+        for forbidden in ("pyscf", "libcint", "torch", "jax", "vendors", "results"):
             assert forbidden not in lowered, f"{forbidden!r} leaked into {label}"
 
 

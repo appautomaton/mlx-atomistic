@@ -21,6 +21,12 @@ _TWO_PI_5_2 = 2.0 * (math.pi**2.5)
 _ERI3C_SCRATCH_CAP_BYTES = 64 << 20
 _ERI2C_SCRATCH_CAP_BYTES = 32 << 20
 _NUC_SCRATCH_CAP_BYTES = 32 << 20
+_IGNORE_FP: dict[str, str] = {
+    "over": "ignore",
+    "under": "ignore",
+    "divide": "ignore",
+    "invalid": "ignore",
+}
 
 
 @dataclass(frozen=True)
@@ -243,36 +249,100 @@ def _build_pair_e3d(
     """Build 3D Hermite expansion ``(n_pairs, n_func_a * n_func_b, n_tuv(l_a + l_b))``."""
 
     n_pairs = p.shape[0]
-    ex = _hermite_e_1d(l_a, l_b, p, pa[:, 0], pb[:, 0])
-    ey = _hermite_e_1d(l_a, l_b, p, pa[:, 1], pb[:, 1])
-    ez = _hermite_e_1d(l_a, l_b, p, pa[:, 2], pb[:, 2])
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        ex = _hermite_e_1d(l_a, l_b, p, pa[:, 0], pb[:, 0])
+        ey = _hermite_e_1d(l_a, l_b, p, pa[:, 1], pb[:, 1])
+        ez = _hermite_e_1d(l_a, l_b, p, pa[:, 2], pb[:, 2])
 
-    exps_a = cart_exponents(l_a)
-    exps_b = cart_exponents(l_b)
-    na_c = len(exps_a)
-    nb_c = len(exps_b)
-    tuvs = _tuv_list(l_a + l_b)
-    n_tuv = len(tuvs)
+        exps_a = cart_exponents(l_a)
+        exps_b = cart_exponents(l_b)
+        na_c = len(exps_a)
+        nb_c = len(exps_b)
+        tuvs = _tuv_list(l_a + l_b)
+        n_tuv = len(tuvs)
 
-    e_cart = np.zeros((na_c, nb_c, n_tuv, n_pairs), dtype=np.float64)
-    for ia, (ax, ay, az) in enumerate(exps_a):
-        for ib, (bx, by, bz) in enumerate(exps_b):
-            mx, my, mz = ax + bx, ay + by, az + bz
-            for it, (tx, ty, tz) in enumerate(tuvs):
-                if tx <= mx and ty <= my and tz <= mz:
-                    e_cart[ia, ib, it] = ex[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
+        e_cart = np.zeros((na_c, nb_c, n_tuv, n_pairs), dtype=np.float64)
+        for ia, (ax, ay, az) in enumerate(exps_a):
+            for ib, (bx, by, bz) in enumerate(exps_b):
+                mx, my, mz = ax + bx, ay + by, az + bz
+                for it, (tx, ty, tz) in enumerate(tuvs):
+                    if tx <= mx and ty <= my and tz <= mz:
+                        e_cart[ia, ib, it] = ex[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
 
-    # Transform Cartesian pair axes to spherical harmonics when requested.
-    e_cur = e_cart
-    if spherical_a and l_a >= 2:
-        ca = cart_to_sph_matrix(l_a)
-        e_cur = np.tensordot(ca, e_cur, axes=([1], [0]))
-    if spherical_b and l_b >= 2:
-        cb = cart_to_sph_matrix(l_b)
-        e_cur = np.tensordot(cb, e_cur, axes=([1], [1])).transpose(1, 0, 2, 3)
+        # Transform Cartesian pair axes to spherical harmonics when requested.
+        e_cur = e_cart
+        if spherical_a and l_a >= 2:
+            ca = cart_to_sph_matrix(l_a)
+            e_cur = np.tensordot(ca, e_cur, axes=([1], [0]))
+        if spherical_b and l_b >= 2:
+            cb = cart_to_sph_matrix(l_b)
+            e_cur = np.tensordot(cb, e_cur, axes=([1], [1])).transpose(1, 0, 2, 3)
 
-    n_fa, n_fb = e_cur.shape[0], e_cur.shape[1]
-    return np.ascontiguousarray(e_cur.reshape(n_fa * n_fb, n_tuv, n_pairs).transpose(2, 0, 1))
+        n_fa, n_fb = e_cur.shape[0], e_cur.shape[1]
+        out = np.ascontiguousarray(e_cur.reshape(n_fa * n_fb, n_tuv, n_pairs).transpose(2, 0, 1))
+    _check_finite_array(out, "hermite_e3d")
+    return out
+
+
+def _check_finite_array(arr: np.ndarray, name: str, *, chunk: int = 64) -> None:
+    """Raise ``ValueError`` if ``arr`` contains any NaN or Inf values."""
+
+    if arr.ndim == 3:
+        for p0 in range(0, arr.shape[0], chunk):
+            if not np.all(np.isfinite(arr[p0 : p0 + chunk])):
+                msg = f"{name} evaluation produced non-finite values"
+                raise ValueError(msg)
+        return
+    if not np.all(np.isfinite(arr)):
+        msg = f"{name} evaluation produced non-finite values"
+        raise ValueError(msg)
+
+
+def _gaussian_pair_decay(
+    alpha_f: np.ndarray,
+    beta_f: np.ndarray,
+    p: np.ndarray,
+    r_norm: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(mu * r^2, exp(-mu * r^2))`` without overflow or ``inf * 0 = nan``."""
+
+    if r_norm == 0.0:
+        return np.zeros_like(p), np.ones_like(p)
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        mu = (alpha_f / p) * beta_f
+        r2 = r_norm * r_norm
+        if math.isfinite(r2):
+            mu_r2 = mu * r2
+        else:
+            log_mu_r2 = (
+                np.log(alpha_f) + np.log(beta_f) - np.log(p) + 2.0 * math.log(r_norm)
+            )
+            mu_r2 = np.where(log_mu_r2 > 709.0, np.inf, np.exp(np.minimum(log_mu_r2, 709.0)))
+        k_ab = np.exp(-mu_r2)
+    return mu_r2, k_ab
+
+
+def _aux_screening_log_scale(aux_subs: list[_ContractedSubShell]) -> float:
+    """Return an upper-bound log scale accounting for auxiliary exponents and coefficients."""
+
+    max_log = 0.0
+    log_two_pi_5_2 = math.log(_TWO_PI_5_2)
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        for sh in aux_subs:
+            abs_c = np.abs(sh.eff_coeffs)
+            nz = abs_c > 0.0
+            if not np.any(nz):
+                continue
+            q = sh.exponents[nz]
+            log_q_term = log_two_pi_5_2 + np.log(abs_c[nz]) - 1.5 * np.log(q)
+            if sh.ang > 0:
+                log_q_term = log_q_term + sh.ang * np.maximum(0.0, -np.log(2.0 * q))
+            local_max = float(np.max(log_q_term))
+            if not math.isfinite(local_max):
+                return math.inf
+            if local_max > max_log:
+                max_log = local_max
+    return max_log
 
 
 def _coulomb_r_tensor(l_max: int, rho: np.ndarray, disp: np.ndarray) -> np.ndarray:
@@ -285,40 +355,52 @@ def _coulomb_r_tensor(l_max: int, rho: np.ndarray, disp: np.ndarray) -> np.ndarr
 
     Returns:
         Array of shape ``(n_tuv(l_max), n)`` in float64.
+
+    Raises:
+        ValueError: If intermediate powers or recurrences overflow to non-finite
+            values for extreme exponents or angular momentum.
     """
 
     n = rho.shape[0]
-    r2 = np.sum(disp * disp, axis=1)
-    t_arg = np.maximum(0.0, rho * r2)
-    f_vals = boys_f(l_max, t_arg)
-    neg_two_rho = -2.0 * rho
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        r2 = np.sum(disp * disp, axis=1)
+        t_arg = np.where(r2 == 0.0, 0.0, np.maximum(0.0, rho * r2))
+        if not np.all(np.isfinite(rho)) or not np.all(np.isfinite(t_arg)):
+            msg = "Coulomb auxiliary argument rho * R^2 overflowed to non-finite values"
+            raise ValueError(msg)
+        f_vals = boys_f(l_max, t_arg)
+        if l_max == 0:
+            return f_vals.reshape(1, n)
 
-    if l_max == 0:
-        return f_vals.reshape(1, n)
+        neg_two_rho = -2.0 * rho
+        powers = np.empty((l_max + 1, n), dtype=np.float64)
+        powers[0] = 1.0
+        for k in range(1, l_max + 1):
+            powers[k] = powers[k - 1] * neg_two_rho
+        if not np.all(np.isfinite(powers)):
+            msg = "Coulomb auxiliary powers (-2*rho)^k overflowed to non-finite values"
+            raise ValueError(msg)
 
-    # Precompute (-2*rho)^k for k = 0..l_max.
-    powers = np.empty((l_max + 1, n), dtype=np.float64)
-    powers[0] = 1.0
-    for k in range(1, l_max + 1):
-        powers[k] = powers[k - 1] * neg_two_rho
+        r_cur = (powers[l_max] * f_vals[l_max]).reshape(1, n)
+        dx = disp[:, 0]
+        dy = disp[:, 1]
+        dz = disp[:, 2]
+        axes = (dx, dy, dz)
 
-    r_cur = (powers[l_max] * f_vals[l_max]).reshape(1, n)
-    dx = disp[:, 0]
-    dy = disp[:, 1]
-    dz = disp[:, 2]
-    axes = (dx, dy, dz)
-
-    for order in range(l_max - 1, -1, -1):
-        deg_max = l_max - order
-        n_tuv = _tuv_count(deg_max)
-        r_new = np.empty((n_tuv, n), dtype=np.float64)
-        r_new[0] = powers[order] * f_vals[order]
-        for dst_idx, axis, idx_m1, mult, idx_m2 in _r_recurrence_plan(deg_max):
-            val = axes[axis] * r_cur[idx_m1]
-            if mult > 0:
-                val = val + mult * r_cur[idx_m2]
-            r_new[dst_idx] = val
-        r_cur = r_new
+        for order in range(l_max - 1, -1, -1):
+            deg_max = l_max - order
+            n_tuv = _tuv_count(deg_max)
+            r_new = np.empty((n_tuv, n), dtype=np.float64)
+            r_new[0] = powers[order] * f_vals[order]
+            for dst_idx, axis, idx_m1, mult, idx_m2 in _r_recurrence_plan(deg_max):
+                val = axes[axis] * r_cur[idx_m1]
+                if mult > 0:
+                    val = val + mult * r_cur[idx_m2]
+                r_new[dst_idx] = val
+            r_cur = r_new
+    if not np.all(np.isfinite(r_cur)):
+        msg = "Coulomb auxiliary recurrence R^0_{tuv} produced non-finite values"
+        raise ValueError(msg)
     return r_cur
 
 
@@ -349,6 +431,7 @@ def _collect_ao_pair_batch(
     l_b: int,
     *,
     screen_tol: float,
+    log_aux_scale: float = 0.0,
 ) -> tuple[
     list[tuple[int, int]],
     np.ndarray,
@@ -372,42 +455,54 @@ def _collect_ao_pair_batch(
 
     cursor = 0
     l_sum = l_a + l_b
+    do_screen = screen_tol > 0.0 and math.isfinite(log_aux_scale)
+    log_tol = math.log(screen_tol) if do_screen else -math.inf
     for idx_a, idx_b in pairs:
         sa = subs[idx_a]
         sb = subs[idx_b]
         alpha = sa.exponents[:, None]
         beta = sb.exponents[None, :]
-        p = (alpha + beta).ravel()
-        mu = (alpha * beta).ravel() / p
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            p = (alpha + beta).ravel()
+        if not np.all(np.isfinite(p)) or bool(np.any(p <= 0.0)):
+            msg = "combined primitive exponents overflowed to non-finite values"
+            raise ValueError(msg)
+        alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()
+        beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
         ab = sa.center - sb.center
-        r2 = float(np.dot(ab, ab))
-        k_ab = np.exp(-mu * r2)
-        c_ab = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel()
+        r_norm = math.hypot(float(ab[0]), float(ab[1]), float(ab[2]))
+        mu_r2, k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            c_ab = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel()
 
-        if screen_tol > 0.0:
-            r_scale = max(1.0, math.sqrt(r2)) ** l_sum if l_sum > 0 else 1.0
-            env = (
-                k_ab
-                * np.maximum(1.0, np.abs(c_ab))
-                * np.maximum(1.0, 2.0 * math.pi / p)
-                * r_scale
-            )
-            mask = env >= screen_tol
+        if do_screen:
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                log_env = (
+                    -mu_r2
+                    + np.log(np.maximum(1.0, np.abs(c_ab)))
+                    + np.log(np.maximum(1.0, 2.0 * math.pi / p))
+                    + log_aux_scale
+                )
+                if l_sum > 0:
+                    log_env = (
+                        log_env
+                        + l_sum * math.log(max(1.0, r_norm))
+                        + l_sum * np.maximum(0.0, -np.log(2.0 * p))
+                    )
+            mask = (log_env >= log_tol) | np.isnan(log_env)
             if not np.any(mask):
                 continue
             p = p[mask]
             k_ab = k_ab[mask]
             c_ab = c_ab[mask]
-            alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()[mask]
-            beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()[mask]
-        else:
-            alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()
-            beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
+            alpha_f = alpha_f[mask]
+            beta_f = beta_f[mask]
 
-        inv_p = 1.0 / p
-        p_pos = (
-            alpha_f[:, None] * sa.center[None, :] + beta_f[:, None] * sb.center[None, :]
-        ) * inv_p[:, None]
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            p_pos = (
+                (alpha_f / p)[:, None] * sa.center[None, :]
+                + (beta_f / p)[:, None] * sb.center[None, :]
+            )
         pa = p_pos - sa.center[None, :]
         pb = p_pos - sb.center[None, :]
 
@@ -474,27 +569,28 @@ def compute_overlap_matrix(basis: BasisSet) -> np.ndarray:
         )
         if not kept:
             continue
-        ex = _hermite_e_1d(l_a, l_b, p, pa[:, 0], pb[:, 0])[:, :, 0, :]
-        ey = _hermite_e_1d(l_a, l_b, p, pa[:, 1], pb[:, 1])[:, :, 0, :]
-        ez = _hermite_e_1d(l_a, l_b, p, pa[:, 2], pb[:, 2])[:, :, 0, :]
-        pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            ex = _hermite_e_1d(l_a, l_b, p, pa[:, 0], pb[:, 0])[:, :, 0, :]
+            ey = _hermite_e_1d(l_a, l_b, p, pa[:, 1], pb[:, 1])[:, :, 0, :]
+            ez = _hermite_e_1d(l_a, l_b, p, pa[:, 2], pb[:, 2])[:, :, 0, :]
+            pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
 
-        exps_a = cart_exponents(l_a)
-        exps_b = cart_exponents(l_b)
-        na_c, nb_c = len(exps_a), len(exps_b)
-        s_prim = np.empty((p.shape[0], na_c, nb_c), dtype=np.float64)
-        for ia, (ax, ay, az) in enumerate(exps_a):
-            for ib, (bx, by, bz) in enumerate(exps_b):
-                s_prim[:, ia, ib] = pref * ex[ax, bx] * ey[ay, by] * ez[az, bz]
+            exps_a = cart_exponents(l_a)
+            exps_b = cart_exponents(l_b)
+            na_c, nb_c = len(exps_a), len(exps_b)
+            s_prim = np.empty((p.shape[0], na_c, nb_c), dtype=np.float64)
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    s_prim[:, ia, ib] = pref * ex[ax, bx] * ey[ay, by] * ez[az, bz]
 
-        s_shell = np.add.reduceat(s_prim, starts, axis=0)
-        s_shell = _transform_2d_block(
-            s_shell,
-            l_a,
-            l_b,
-            spherical_a=basis.spherical,
-            spherical_b=basis.spherical,
-        )
+            s_shell = np.add.reduceat(s_prim, starts, axis=0)
+            s_shell = _transform_2d_block(
+                s_shell,
+                l_a,
+                l_b,
+                spherical_a=basis.spherical,
+                spherical_b=basis.spherical,
+            )
         for k_sp, (ia_sh, ib_sh) in enumerate(kept):
             sa, sb = subs[ia_sh], subs[ib_sh]
             blk = s_shell[k_sp]
@@ -502,7 +598,9 @@ def compute_overlap_matrix(basis: BasisSet) -> np.ndarray:
             if ia_sh != ib_sh:
                 out[sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = blk.T
 
-    return np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    res = np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    _check_finite_array(res, "overlap")
+    return res
 
 
 def compute_kinetic_matrix(basis: BasisSet) -> np.ndarray:
@@ -517,6 +615,7 @@ def compute_kinetic_matrix(basis: BasisSet) -> np.ndarray:
         kept_pairs: list[tuple[int, int]] = []
         starts: list[int] = []
         p_chunks: list[np.ndarray] = []
+        alpha_chunks: list[np.ndarray] = []
         beta_chunks: list[np.ndarray] = []
         pa_chunks: list[np.ndarray] = []
         pb_chunks: list[np.ndarray] = []
@@ -527,22 +626,27 @@ def compute_kinetic_matrix(basis: BasisSet) -> np.ndarray:
             sa, sb = subs[idx_a], subs[idx_b]
             alpha = sa.exponents[:, None]
             beta = sb.exponents[None, :]
-            p = (alpha + beta).ravel()
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                p = (alpha + beta).ravel()
+            if not np.all(np.isfinite(p)) or bool(np.any(p <= 0.0)):
+                msg = "combined primitive exponents overflowed to non-finite values"
+                raise ValueError(msg)
             alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()
             beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
-            mu = (alpha_f * beta_f) / p
             ab = sa.center - sb.center
-            r2 = float(np.dot(ab, ab))
-            k_ab = np.exp(-mu * r2)
-            c_ab = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel()
-            inv_p = 1.0 / p
-            p_pos = (
-                alpha_f[:, None] * sa.center[None, :] + beta_f[:, None] * sb.center[None, :]
-            ) * inv_p[:, None]
+            r_norm = math.hypot(float(ab[0]), float(ab[1]), float(ab[2]))
+            _, k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                c_ab = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel()
+                p_pos = (
+                    (alpha_f / p)[:, None] * sa.center[None, :]
+                    + (beta_f / p)[:, None] * sb.center[None, :]
+                )
             kept_pairs.append((idx_a, idx_b))
             starts.append(cursor)
             cursor += p.shape[0]
             p_chunks.append(p)
+            alpha_chunks.append(alpha_f)
             beta_chunks.append(beta_f)
             pa_chunks.append(p_pos - sa.center[None, :])
             pb_chunks.append(p_pos - sb.center[None, :])
@@ -550,6 +654,7 @@ def compute_kinetic_matrix(basis: BasisSet) -> np.ndarray:
             c_chunks.append(c_ab)
 
         p = np.concatenate(p_chunks)
+        alpha_all = np.concatenate(alpha_chunks)
         beta_all = np.concatenate(beta_chunks)
         pa = np.concatenate(pa_chunks, axis=0)
         pb = np.concatenate(pb_chunks, axis=0)
@@ -557,38 +662,77 @@ def compute_kinetic_matrix(basis: BasisSet) -> np.ndarray:
         c_ab = np.concatenate(c_chunks)
         starts_arr = np.asarray(starts, dtype=np.intp)
 
-        ex = _hermite_e_1d(l_a, l_b + 2, p, pa[:, 0], pb[:, 0])[:, :, 0, :]
-        ey = _hermite_e_1d(l_a, l_b + 2, p, pa[:, 1], pb[:, 1])[:, :, 0, :]
-        ez = _hermite_e_1d(l_a, l_b + 2, p, pa[:, 2], pb[:, 2])[:, :, 0, :]
-        pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
-        two_beta_sq = 2.0 * beta_all * beta_all
-
         exps_a = cart_exponents(l_a)
         exps_b = cart_exponents(l_b)
         na_c, nb_c = len(exps_a), len(exps_b)
         t_prim = np.empty((p.shape[0], na_c, nb_c), dtype=np.float64)
-        for ia, (ax, ay, az) in enumerate(exps_a):
-            for ib, (bx, by, bz) in enumerate(exps_b):
-                ix, iy, iz = ex[ax, bx], ey[ay, by], ez[az, bz]
-                dx = beta_all * (2 * bx + 1) * ix - two_beta_sq * ex[ax, bx + 2]
-                if bx >= 2:
-                    dx = dx - (0.5 * bx * (bx - 1)) * ex[ax, bx - 2]
-                dy = beta_all * (2 * by + 1) * iy - two_beta_sq * ey[ay, by + 2]
-                if by >= 2:
-                    dy = dy - (0.5 * by * (by - 1)) * ey[ay, by - 2]
-                dz = beta_all * (2 * bz + 1) * iz - two_beta_sq * ez[az, bz + 2]
-                if bz >= 2:
-                    dz = dz - (0.5 * bz * (bz - 1)) * ez[az, bz - 2]
-                t_prim[:, ia, ib] = pref * (dx * iy * iz + ix * dy * iz + ix * iy * dz)
 
-        t_shell = np.add.reduceat(t_prim, starts_arr, axis=0)
-        t_shell = _transform_2d_block(
-            t_shell,
-            l_a,
-            l_b,
-            spherical_a=basis.spherical,
-            spherical_b=basis.spherical,
-        )
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
+            # Differentiate whichever side carries the smaller exponent so alpha << beta
+            # and alpha >> beta never suffer catastrophic cancellation.
+            mask_ket = alpha_all >= beta_all
+            if np.any(mask_ket):
+                p_k = p[mask_ket]
+                beta_k = beta_all[mask_ket]
+                pa_k = pa[mask_ket]
+                pb_k = pb[mask_ket]
+                pref_k = pref[mask_ket]
+                ex_k = _hermite_e_1d(l_a, l_b + 2, p_k, pa_k[:, 0], pb_k[:, 0])[:, :, 0, :]
+                ey_k = _hermite_e_1d(l_a, l_b + 2, p_k, pa_k[:, 1], pb_k[:, 1])[:, :, 0, :]
+                ez_k = _hermite_e_1d(l_a, l_b + 2, p_k, pa_k[:, 2], pb_k[:, 2])[:, :, 0, :]
+                two_beta_sq = 2.0 * beta_k * beta_k
+                for ia, (ax, ay, az) in enumerate(exps_a):
+                    for ib, (bx, by, bz) in enumerate(exps_b):
+                        ix, iy, iz = ex_k[ax, bx], ey_k[ay, by], ez_k[az, bz]
+                        dx = beta_k * (2 * bx + 1) * ix - two_beta_sq * ex_k[ax, bx + 2]
+                        if bx >= 2:
+                            dx = dx - (0.5 * bx * (bx - 1)) * ex_k[ax, bx - 2]
+                        dy = beta_k * (2 * by + 1) * iy - two_beta_sq * ey_k[ay, by + 2]
+                        if by >= 2:
+                            dy = dy - (0.5 * by * (by - 1)) * ey_k[ay, by - 2]
+                        dz = beta_k * (2 * bz + 1) * iz - two_beta_sq * ez_k[az, bz + 2]
+                        if bz >= 2:
+                            dz = dz - (0.5 * bz * (bz - 1)) * ez_k[az, bz - 2]
+                        t_prim[mask_ket, ia, ib] = pref_k * (
+                            dx * iy * iz + ix * dy * iz + ix * iy * dz
+                        )
+
+            mask_bra = ~mask_ket
+            if np.any(mask_bra):
+                p_b = p[mask_bra]
+                alpha_b = alpha_all[mask_bra]
+                pa_b = pa[mask_bra]
+                pb_b = pb[mask_bra]
+                pref_b = pref[mask_bra]
+                ex_b = _hermite_e_1d(l_a + 2, l_b, p_b, pa_b[:, 0], pb_b[:, 0])[:, :, 0, :]
+                ey_b = _hermite_e_1d(l_a + 2, l_b, p_b, pa_b[:, 1], pb_b[:, 1])[:, :, 0, :]
+                ez_b = _hermite_e_1d(l_a + 2, l_b, p_b, pa_b[:, 2], pb_b[:, 2])[:, :, 0, :]
+                two_alpha_sq = 2.0 * alpha_b * alpha_b
+                for ia, (ax, ay, az) in enumerate(exps_a):
+                    for ib, (bx, by, bz) in enumerate(exps_b):
+                        ix, iy, iz = ex_b[ax, bx], ey_b[ay, by], ez_b[az, bz]
+                        dx = alpha_b * (2 * ax + 1) * ix - two_alpha_sq * ex_b[ax + 2, bx]
+                        if ax >= 2:
+                            dx = dx - (0.5 * ax * (ax - 1)) * ex_b[ax - 2, bx]
+                        dy = alpha_b * (2 * ay + 1) * iy - two_alpha_sq * ey_b[ay + 2, by]
+                        if ay >= 2:
+                            dy = dy - (0.5 * ay * (ay - 1)) * ey_b[ay - 2, by]
+                        dz = alpha_b * (2 * az + 1) * iz - two_alpha_sq * ez_b[az + 2, bz]
+                        if az >= 2:
+                            dz = dz - (0.5 * az * (az - 1)) * ez_b[az - 2, bz]
+                        t_prim[mask_bra, ia, ib] = pref_b * (
+                            dx * iy * iz + ix * dy * iz + ix * iy * dz
+                        )
+
+            t_shell = np.add.reduceat(t_prim, starts_arr, axis=0)
+            t_shell = _transform_2d_block(
+                t_shell,
+                l_a,
+                l_b,
+                spherical_a=basis.spherical,
+                spherical_b=basis.spherical,
+            )
         for k_sp, (ia_sh, ib_sh) in enumerate(kept_pairs):
             sa, sb = subs[ia_sh], subs[ib_sh]
             blk = t_shell[k_sp]
@@ -596,7 +740,9 @@ def compute_kinetic_matrix(basis: BasisSet) -> np.ndarray:
             if ia_sh != ib_sh:
                 out[sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = blk.T
 
-    return np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    res = np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    _check_finite_array(res, "kinetic")
+    return res
 
 
 def compute_nuclear_matrix(
@@ -619,11 +765,14 @@ def compute_nuclear_matrix(
         n_fa = (2 * l_a + 1) if basis.spherical else n_cart(l_a)
         n_fb = (2 * l_b + 1) if basis.spherical else n_cart(l_b)
 
-        # Bound per-chunk memory across primitive pairs x nuclei.
-        max_pp = max(
+        # Bound per-chunk memory across primitive pairs x nuclei and Cartesian E_3d scratch.
+        n_ca = n_cart(l_a)
+        n_cb = n_cart(l_b)
+        bytes_per_pp = max(
             1,
-            _NUC_SCRATCH_CAP_BYTES // max(1, 24 * n_tuv * max(1, n_atoms)),
+            24 * n_tuv * max(1, n_atoms) + 16 * n_ca * n_cb * n_tuv,
         )
+        max_pp = max(1, _NUC_SCRATCH_CAP_BYTES // bytes_per_pp)
         sp_idx = 0
         while sp_idx < len(pairs):
             chunk_pairs: list[tuple[int, int]] = []
@@ -668,11 +817,12 @@ def compute_nuclear_matrix(
                 r_blk = _coulomb_r_tensor(l_ab, rho, disp).reshape(n_tuv, n_p, ba)
                 r_nuc -= np.tensordot(r_blk, z_arr[a0:a1], axes=([2], [0]))
 
-            pref = (2.0 * math.pi / p) * k_ab * c_ab
-            r_nuc *= pref[None, :]
-            # Contract e_3d (n_p, n_fa*n_fb, n_tuv) with r_nuc.T (n_p, n_tuv).
-            v_prim = np.einsum("pmt,pt->pm", e_3d, r_nuc.T).reshape(n_p, n_fa, n_fb)
-            v_shell = np.add.reduceat(v_prim, starts, axis=0)
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                pref = (2.0 * math.pi / p) * k_ab * c_ab
+                r_nuc *= pref[None, :]
+                # Contract e_3d (n_p, n_fa*n_fb, n_tuv) with r_nuc.T (n_p, n_tuv).
+                v_prim = np.einsum("pmt,pt->pm", e_3d, r_nuc.T).reshape(n_p, n_fa, n_fb)
+                v_shell = np.add.reduceat(v_prim, starts, axis=0)
             for k_sp, (ia_sh, ib_sh) in enumerate(kept):
                 sa, sb = subs[ia_sh], subs[ib_sh]
                 blk = v_shell[k_sp]
@@ -680,7 +830,9 @@ def compute_nuclear_matrix(
                 if ia_sh != ib_sh:
                     out[sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = blk.T
 
-    return np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    res = np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    _check_finite_array(res, "nuclear")
+    return res
 
 
 @dataclass(frozen=True)
@@ -730,7 +882,11 @@ def _group_aux_by_l(subs: list[_ContractedSubShell], *, spherical: bool) -> list
         centers = np.ascontiguousarray(np.concatenate(cen_list, axis=0), dtype=np.float64)
         eff_c = np.concatenate(coef_list)
         if spherical:
-            scale_bra = eff_c * np.power(2.0 * exps, -ang)
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                scale_bra = eff_c * np.power(2.0 * exps, -ang)
+            if not np.all(np.isfinite(scale_bra)):
+                msg = "auxiliary spherical shell scaling overflowed to non-finite values"
+                raise ValueError(msg)
             sign_ket = -1.0 if (ang & 1) else 1.0
             scale_ket = scale_bra * sign_ket
             cart_h_bra = None
@@ -738,8 +894,12 @@ def _group_aux_by_l(subs: list[_ContractedSubShell], *, spherical: bool) -> list
         else:
             scale_bra = None
             scale_ket = None
-            cart_h_bra = _build_single_center_cart_h(ang, exps, eff_c, apply_ket_sign=False)
-            cart_h_ket = _build_single_center_cart_h(ang, exps, eff_c, apply_ket_sign=True)
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                cart_h_bra = _build_single_center_cart_h(ang, exps, eff_c, apply_ket_sign=False)
+                cart_h_ket = _build_single_center_cart_h(ang, exps, eff_c, apply_ket_sign=True)
+            if not np.all(np.isfinite(cart_h_bra)) or not np.all(np.isfinite(cart_h_ket)):
+                msg = "auxiliary Cartesian Hermite table overflowed to non-finite values"
+                raise ValueError(msg)
 
         groups.append(
             _AuxLGroup(
@@ -807,8 +967,13 @@ def compute_eri_2c_matrix(aux_basis: BasisSet) -> np.ndarray:
             l_tot = lp + lq
             n_tuv_tot = _tuv_count(l_tot)
 
-            # Choose chunk sizes keeping R scratch <= _ERI2C_SCRATCH_CAP_BYTES.
-            max_pairs = max(1, _ERI2C_SCRATCH_CAP_BYTES // max(1, 24 * n_tuv_tot))
+            # Choose chunk sizes keeping R and gathered r_g scratch <= _ERI2C_SCRATCH_CAP_BYTES.
+            if aux_basis.spherical:
+                r_g_elems = n_cart(lp) * n_cart(lq)
+            else:
+                r_g_elems = _tuv_count(lp) * _tuv_count(lq) + n_fp * _tuv_count(lq)
+            bytes_per_pair = max(1, 24 * n_tuv_tot + 16 * r_g_elems)
+            max_pairs = max(1, _ERI2C_SCRATCH_CAP_BYTES // bytes_per_pair)
             side = max(1, int(math.sqrt(max_pairs)))
             p_chunks = _shell_slice_chunks(gp.prim_starts, gp.exponents.size, side)
             q_chunks = _shell_slice_chunks(gq.prim_starts, gq.exponents.size, side)
@@ -837,12 +1002,9 @@ def compute_eri_2c_matrix(aux_basis: BasisSet) -> np.ndarray:
                 exp_p = gp.exponents[pp0:pp1]
                 cen_p = gp.centers[pp0:pp1]
 
-                q_start_chunk = 0
-                for q_chunk_i, (q_sh0, q_sh1, qp0, qp1) in enumerate(q_chunks):
+                for q_sh0, q_sh1, qp0, qp1 in q_chunks:
                     if gi_idx == gj_idx and q_sh1 <= p_sh0:
                         continue
-                    q_start_chunk = q_chunk_i
-                    _ = q_start_chunk
                     n_qp = qp1 - qp0
                     n_qsh = q_sh1 - q_sh0
                     q_rel_starts = gq.prim_starts[q_sh0:q_sh1] - qp0
@@ -852,40 +1014,49 @@ def compute_eri_2c_matrix(aux_basis: BasisSet) -> np.ndarray:
 
                     alpha = exp_p[:, None]
                     beta = exp_q[None, :]
-                    p_sum = alpha + beta
-                    rho = (alpha * beta) / p_sum
-                    pref = _TWO_PI_5_2 / (alpha * beta * np.sqrt(p_sum))
+                    with np.errstate(**_IGNORE_FP):
+                        p_sum = alpha + beta
+                        rho = (alpha / p_sum) * beta
+                        pref = _TWO_PI_5_2 / (alpha * beta * np.sqrt(p_sum))
+                    if (
+                        not np.all(np.isfinite(p_sum))
+                        or not np.all(np.isfinite(rho))
+                        or not np.all(np.isfinite(pref))
+                    ):
+                        msg = "two-center ERI exponent prefactor overflowed to non-finite values"
+                        raise ValueError(msg)
                     disp = (cen_p[:, None, :] - cen_q[None, :, :]).reshape(n_pp * n_qp, 3)
                     r_tot = _coulomb_r_tensor(l_tot, rho.ravel(), disp).reshape(
                         n_tuv_tot, n_pp, n_qp
                     )
 
-                    if aux_basis.spherical:
-                        assert gp.sph_scale_bra is not None and gq.sph_scale_ket is not None
-                        scale = (
-                            pref
-                            * gp.sph_scale_bra[pp0:pp1, None]
-                            * gq.sph_scale_ket[None, qp0:qp1]
-                        )
-                        r_tot *= scale[None, :, :]
-                        r_g = r_tot[add_idx]  # (n_cp, n_cq, n_pp, n_qp)
-                        if lp >= 2:
-                            r_g = np.tensordot(c_p, r_g, axes=([1], [0]))
-                        if lq >= 2:
-                            r_g = np.tensordot(c_q, r_g, axes=([1], [1])).transpose(1, 0, 2, 3)
-                        # r_g has shape (n_fp, n_fq, n_pp, n_qp)
-                        j_blk = np.add.reduceat(r_g, p_rel_starts, axis=2)
-                        j_blk = np.add.reduceat(j_blk, q_rel_starts, axis=3)
-                    else:
-                        assert gp.cart_h_bra is not None and gq.cart_h_ket is not None
-                        r_tot *= pref[None, :, :]
-                        r_g = r_tot[add_idx]  # (n_tuv_p, n_tuv_q, n_pp, n_qp)
-                        hp = gp.cart_h_bra[pp0:pp1]  # (n_pp, n_fp, n_tuv_p)
-                        hq = gq.cart_h_ket[qp0:qp1]  # (n_qp, n_fq, n_tuv_q)
-                        tmp = np.einsum("pmk,klpq->mlpq", hp, r_g)
-                        j_prim = np.einsum("qnl,mlpq->mnpq", hq, tmp)
-                        j_blk = np.add.reduceat(j_prim, p_rel_starts, axis=2)
-                        j_blk = np.add.reduceat(j_blk, q_rel_starts, axis=3)
+                    with np.errstate(**_IGNORE_FP):
+                        if aux_basis.spherical:
+                            assert gp.sph_scale_bra is not None and gq.sph_scale_ket is not None
+                            scale = (
+                                pref
+                                * gp.sph_scale_bra[pp0:pp1, None]
+                                * gq.sph_scale_ket[None, qp0:qp1]
+                            )
+                            r_tot *= scale[None, :, :]
+                            r_g = r_tot[add_idx]  # (n_cp, n_cq, n_pp, n_qp)
+                            if lp >= 2:
+                                r_g = np.tensordot(c_p, r_g, axes=([1], [0]))
+                            if lq >= 2:
+                                r_g = np.tensordot(c_q, r_g, axes=([1], [1])).transpose(1, 0, 2, 3)
+                            # r_g has shape (n_fp, n_fq, n_pp, n_qp)
+                            j_blk = np.add.reduceat(r_g, p_rel_starts, axis=2)
+                            j_blk = np.add.reduceat(j_blk, q_rel_starts, axis=3)
+                        else:
+                            assert gp.cart_h_bra is not None and gq.cart_h_ket is not None
+                            r_tot *= pref[None, :, :]
+                            r_g = r_tot[add_idx]  # (n_tuv_p, n_tuv_q, n_pp, n_qp)
+                            hp = gp.cart_h_bra[pp0:pp1]  # (n_pp, n_fp, n_tuv_p)
+                            hq = gq.cart_h_ket[qp0:qp1]  # (n_qp, n_fq, n_tuv_q)
+                            tmp = np.einsum("pmk,klpq->mlpq", hp, r_g)
+                            j_prim = np.einsum("qnl,mlpq->mnpq", hq, tmp)
+                            j_blk = np.add.reduceat(j_prim, p_rel_starts, axis=2)
+                            j_blk = np.add.reduceat(j_blk, q_rel_starts, axis=3)
 
                     # j_blk: (n_fp, n_fq, n_psh, n_qsh) -> (n_psh * n_fp, n_qsh * n_fq)
                     mat = j_blk.transpose(2, 0, 3, 1).reshape(n_psh * n_fp, n_qsh * n_fq)
@@ -893,7 +1064,9 @@ def compute_eri_2c_matrix(aux_basis: BasisSet) -> np.ndarray:
                     if gi_idx != gj_idx or p_sh0 != q_sh0:
                         out[np.ix_(q_ao_idx, p_ao_idx)] = mat.T
 
-    return np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    res = np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    _check_finite_array(res, "eri_2c")
+    return res
 
 
 def compute_eri_3c_tensor(
@@ -925,6 +1098,7 @@ def compute_eri_3c_tensor(
 
     ao_buckets = _group_shell_pairs_by_l(ao_subs)
     aux_groups = _group_aux_by_l(aux_subs, spherical=aux_basis.spherical)
+    log_aux_scale = _aux_screening_log_scale(aux_subs) if screen_tol > 0.0 else 0.0
 
     for (l_a, l_b), pairs in ao_buckets.items():
         l_ab = l_a + l_b
@@ -940,14 +1114,20 @@ def compute_eri_3c_tensor(
                 l_a,
                 l_b,
                 screen_tol=screen_tol,
+                log_aux_scale=log_aux_scale,
             )
         )
         if not kept_all:
             continue
 
         n_pp_total = p_all.shape[0]
-        # Bound per-chunk AO primitive pairs so E_3d stays compact.
-        max_pp_e = max(1, _ERI3C_SCRATCH_CAP_BYTES // max(1, 16 * n_ab * n_tuv_ab))
+        # Bound per-chunk AO primitive pairs so e_cart and E_3d stay compact.
+        n_ca = n_cart(l_a)
+        n_cb = n_cart(l_b)
+        max_pp_e = max(
+            1,
+            _ERI3C_SCRATCH_CAP_BYTES // max(1, 16 * (n_ca * n_cb + n_ab) * n_tuv_ab),
+        )
         ao_chunks = _shell_slice_chunks(starts_all, n_pp_total, min(max_pp_e, 512))
 
         for sp0, sp1, pp0, pp1 in ao_chunks:
@@ -958,7 +1138,8 @@ def compute_eri_3c_tensor(
             p_pos_c = p_pos_all[pp0:pp1]
             pa_c = pa_all[pp0:pp1]
             pb_c = pb_all[pp0:pp1]
-            kc_ab = k_all[pp0:pp1] * c_all[pp0:pp1]
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                kc_ab = k_all[pp0:pp1] * c_all[pp0:pp1]
 
             # Build E_3d once for this AO shell-pair chunk and reuse across all aux l_P groups.
             e_3d = _build_pair_e3d(
@@ -977,10 +1158,15 @@ def compute_eri_3c_tensor(
                 l_tot = l_ab + lq
                 n_tuv_tot = _tuv_count(l_tot)
 
-                # Bound aux primitive chunk so R scratch stays within _ERI3C_SCRATCH_CAP_BYTES.
+                # Bound aux primitive chunk so R, gathered r_g, and contraction scratch fit cap.
+                r_g_per_q = (
+                    16 * n_tuv_ab * n_cart(lq)
+                    if aux_basis.spherical
+                    else 8 * n_tuv_ab * _tuv_count(lq)
+                )
                 bytes_per_q = max(
                     1,
-                    24 * n_tuv_tot * n_pp + 8 * n_ab * n_fq * n_pp,
+                    (24 * n_tuv_tot + r_g_per_q + 8 * (n_tuv_ab + n_ab) * n_fq) * n_pp,
                 )
                 max_q = max(1, _ERI3C_SCRATCH_CAP_BYTES // bytes_per_q)
                 q_chunks = _shell_slice_chunks(gq.prim_starts, gq.exponents.size, max_q)
@@ -1002,68 +1188,81 @@ def compute_eri_3c_tensor(
                     exp_q = gq.exponents[qp0:qp1]
                     cen_q = gq.centers[qp0:qp1]
 
-                    pq_sum = p_c[:, None] + exp_q[None, :]
-                    rho = (p_c[:, None] * exp_q[None, :]) / pq_sum
-                    pref = (
-                        (_TWO_PI_5_2 * kc_ab[:, None])
-                        / (p_c[:, None] * exp_q[None, :] * np.sqrt(pq_sum))
-                    )
+                    with np.errstate(**_IGNORE_FP):
+                        pq_sum = p_c[:, None] + exp_q[None, :]
+                        rho = (p_c[:, None] / pq_sum) * exp_q[None, :]
+                        pref = (
+                            (_TWO_PI_5_2 * kc_ab[:, None])
+                            / (p_c[:, None] * exp_q[None, :] * np.sqrt(pq_sum))
+                        )
+                    if (
+                        not np.all(np.isfinite(pq_sum))
+                        or not np.all(np.isfinite(rho))
+                        or not np.all(np.isfinite(pref))
+                    ):
+                        msg = "three-center ERI exponent prefactor overflowed to non-finite values"
+                        raise ValueError(msg)
                     disp = (p_pos_c[:, None, :] - cen_q[None, :, :]).reshape(n_pp * n_qp, 3)
                     r_tot = _coulomb_r_tensor(l_tot, rho.ravel(), disp).reshape(
                         n_tuv_tot, n_pp, n_qp
                     )
 
-                    if aux_basis.spherical:
-                        assert gq.sph_scale_ket is not None
-                        r_tot *= (pref * gq.sph_scale_ket[None, qp0:qp1])[None, :, :]
-                        # Gather (n_tuv_ab, n_cq, n_pp, n_qp) and contract ket solid harmonics.
-                        r_g = r_tot[add_idx]
-                        if lq >= 2:
-                            # One BLAS DGEMM: c_q (n_fq, n_cq) @ (n_cq, n_tuv_ab * n_pp * n_qp)
-                            r_g_2d = np.ascontiguousarray(r_g.transpose(1, 0, 2, 3)).reshape(
-                                n_cq, n_tuv_ab * n_pp * n_qp
-                            )
-                            r_sph = (c_q @ r_g_2d).reshape(n_fq, n_tuv_ab, n_pp, n_qp)
-                            r_for_ab = np.ascontiguousarray(r_sph.transpose(2, 1, 0, 3)).reshape(
-                                n_pp, n_tuv_ab, n_fq * n_qp
-                            )
+                    with np.errstate(**_IGNORE_FP):
+                        if aux_basis.spherical:
+                            assert gq.sph_scale_ket is not None
+                            r_tot *= (pref * gq.sph_scale_ket[None, qp0:qp1])[None, :, :]
+                            # Gather (n_tuv_ab, n_cq, n_pp, n_qp) and contract ket solid harmonics.
+                            r_g = r_tot[add_idx]
+                            if lq >= 2:
+                                # One BLAS DGEMM: c_q (n_fq, n_cq) @ (n_cq, n_tuv_ab * n_pp * n_qp)
+                                r_g_2d = np.ascontiguousarray(r_g.transpose(1, 0, 2, 3)).reshape(
+                                    n_cq, n_tuv_ab * n_pp * n_qp
+                                )
+                                r_sph = (c_q @ r_g_2d).reshape(n_fq, n_tuv_ab, n_pp, n_qp)
+                                r_for_ab = np.ascontiguousarray(
+                                    r_sph.transpose(2, 1, 0, 3)
+                                ).reshape(n_pp, n_tuv_ab, n_fq * n_qp)
+                            else:
+                                r_for_ab = np.ascontiguousarray(
+                                    r_g.transpose(2, 0, 1, 3)
+                                ).reshape(n_pp, n_tuv_ab, n_fq * n_qp)
                         else:
-                            r_for_ab = np.ascontiguousarray(r_g.transpose(2, 0, 1, 3)).reshape(
+                            assert gq.cart_h_ket is not None
+                            r_tot *= pref[None, :, :]
+                            r_g = r_tot[add_idx]  # (n_tuv_ab, n_tuv_q, n_pp, n_qp)
+                            hq = gq.cart_h_ket[qp0:qp1]  # (n_qp, n_fq, n_tuv_q)
+                            r_sph = np.einsum("qmk,tkpq->ptmq", hq, r_g)
+                            r_for_ab = np.ascontiguousarray(r_sph).reshape(
                                 n_pp, n_tuv_ab, n_fq * n_qp
                             )
-                    else:
-                        assert gq.cart_h_ket is not None
-                        r_tot *= pref[None, :, :]
-                        r_g = r_tot[add_idx]  # (n_tuv_ab, n_tuv_q, n_pp, n_qp)
-                        hq = gq.cart_h_ket[qp0:qp1]  # (n_qp, n_fq, n_tuv_q)
-                        r_sph = np.einsum("qmk,tkpq->ptmq", hq, r_g)
-                        r_for_ab = np.ascontiguousarray(r_sph).reshape(
-                            n_pp, n_tuv_ab, n_fq * n_qp
-                        )
 
-                    # Batched BLAS contraction: e_3d (n_pp, n_ab, n_tuv_ab) @ r_for_ab
-                    eri_pp = np.matmul(e_3d, r_for_ab).reshape(n_pp, n_fa, n_fb, n_fq, n_qp)
-                    # Reduce over AO primitive pairs, then over aux primitives.
-                    eri_sp = np.add.reduceat(eri_pp, sp_starts, axis=0)
-                    if n_qsh < n_qp:
-                        eri_sp = np.add.reduceat(eri_sp, q_rel_starts, axis=4)
-                    # Rearrange to (n_sp, n_qsh * n_fq, n_fa, n_fb).
-                    eri_chunk = np.ascontiguousarray(
-                        eri_sp.transpose(0, 4, 3, 1, 2).reshape(
-                            len(chunk_kept), n_qsh * n_fq, n_fa, n_fb
+                        # Batched BLAS contraction: e_3d (n_pp, n_ab, n_tuv_ab) @ r_for_ab
+                        eri_pp = np.matmul(e_3d, r_for_ab).reshape(n_pp, n_fa, n_fb, n_fq, n_qp)
+                        # Reduce over AO primitive pairs, then over aux primitives.
+                        eri_sp = np.add.reduceat(eri_pp, sp_starts, axis=0)
+                        if n_qsh < n_qp:
+                            eri_sp = np.add.reduceat(eri_sp, q_rel_starts, axis=4)
+                        # Rearrange to (n_sp, n_qsh * n_fq, n_fa, n_fb).
+                        eri_chunk = np.ascontiguousarray(
+                            eri_sp.transpose(0, 4, 3, 1, 2).reshape(
+                                len(chunk_kept), n_qsh * n_fq, n_fa, n_fb
+                            )
                         )
-                    )
 
                     for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
                         sa = ao_subs[ia_sh]
                         sb = ao_subs[ib_sh]
                         blk = eri_chunk[s_i]
-                        out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
-                        if ia_sh != ib_sh:
+                        if ia_sh == ib_sh:
+                            blk = 0.5 * (blk + blk.transpose(0, 2, 1))
+                            out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
+                        else:
+                            out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
                             out[
                                 q_ao_idx,
                                 sb.ao_start : sb.ao_stop,
                                 sa.ao_start : sa.ao_stop,
                             ] = blk.transpose(0, 2, 1)
 
+    _check_finite_array(out, "eri_3c")
     return out
