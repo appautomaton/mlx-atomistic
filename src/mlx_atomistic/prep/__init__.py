@@ -77,7 +77,6 @@ if TYPE_CHECKING:
         build_charmm_psf_mass_prelude,
         import_amber_prmtop,
         import_charmm_psf,
-        import_charmm_with_parmed,
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
@@ -164,10 +163,6 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "gpcrmd_selection_reports": ("mlx_atomistic.prep.gpcrmd", "gpcrmd_selection_reports"),
     "import_amber_prmtop": ("mlx_atomistic.prep.topology_import", "import_amber_prmtop"),
     "import_charmm_psf": ("mlx_atomistic.prep.topology_import", "import_charmm_psf"),
-    "import_charmm_with_parmed": (
-        "mlx_atomistic.prep.topology_import",
-        "import_charmm_with_parmed",
-    ),
     "import_gromacs_top_gro": ("mlx_atomistic.prep.gromacs", "import_gromacs_top_gro"),
     "initialize_velocities": ("mlx_atomistic.prep.runner", "initialize_velocities"),
     "inspect_gpcrmd_cache": ("mlx_atomistic.prep.gpcrmd", "inspect_gpcrmd_cache"),
@@ -264,7 +259,6 @@ __all__ = [
     "gpcrmd_selection_reports",
     "import_amber_prmtop",
     "import_charmm_psf",
-    "import_charmm_with_parmed",
     "import_gromacs_top_gro",
     "initialize_velocities",
     "inspect_gpcrmd_cache",

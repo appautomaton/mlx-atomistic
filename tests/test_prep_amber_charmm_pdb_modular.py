@@ -458,49 +458,6 @@ def test_amber_wide_free_format_tokens_and_malformed_float_restart_headers(tmp_p
             parse_amber_restart_header_atom_count(bad_header)
 
 
-def test_parmed_charmm_14_exceptions_match_native_charmm_importer(tmp_path: Path):
-    pytest.importorskip("parmed")
-    from mlx_atomistic.prep.topology_import import import_charmm_with_parmed
-
-    fixture_dir = Path(__file__).resolve().parent / "fixtures" / "charmm"
-    psf = fixture_dir / "pme-mini.psf"
-    rtf = fixture_dir / "pme-mini.rtf"
-    pdb = fixture_dir / "pme-mini.pdb"
-    prm_lines = [
-        "NH1 O -0.1000 3.0000" if line.split()[:2] == ["NH1", "O"] else line
-        for line in (fixture_dir / "pme-mini.prm").read_text().splitlines()
-    ]
-    prm = tmp_path / "pme-no-distinct-nbfix.prm"
-    prm.write_text("\n".join(prm_lines) + "\n")
-
-    native = import_charmm_psf(psf_path=psf, params=prm, coords_path=pdb)
-    via_parmed = import_charmm_with_parmed(psf_path=psf, params=[rtf, prm], coords_path=pdb)
-
-    np.testing.assert_allclose(via_parmed.cell_lengths, native.cell_lengths, rtol=1e-5, atol=1e-6)
-
-    assert (
-        via_parmed.nonbonded_exception_pairs.tolist() == native.nonbonded_exception_pairs.tolist()
-    )
-    np.testing.assert_allclose(
-        via_parmed.nonbonded_exception_charge_product,
-        native.nonbonded_exception_charge_product,
-        rtol=1e-5,
-        atol=1e-6,
-    )
-    np.testing.assert_allclose(
-        via_parmed.nonbonded_exception_sigma,
-        native.nonbonded_exception_sigma,
-        rtol=1e-5,
-        atol=1e-6,
-    )
-    np.testing.assert_allclose(
-        via_parmed.nonbonded_exception_epsilon,
-        native.nonbonded_exception_epsilon,
-        rtol=1e-5,
-        atol=1e-6,
-    )
-
-
 def test_pdb_hybrid36_boundaries_and_conect_hybrid36(tmp_path: Path):
     from mlx_atomistic.prep._parsing import format_pdb_field_hybrid36, parse_pdb_int_hybrid36
 
