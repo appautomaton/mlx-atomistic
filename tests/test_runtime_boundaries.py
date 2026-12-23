@@ -12,7 +12,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FORBIDDEN_ENGINE_ROOTS = {"cp2k", "lammps", "openmm", "qe", "quantum_espresso"}
+FORBIDDEN_ENGINE_ROOTS = {"cp2k", "lammps", "libcint", "openmm", "pyscf", "qe", "quantum_espresso"}
 FORBIDDEN_ML_FRAMEWORK_ROOTS = {"jax", "torch"}
 NETWORK_IMPORT_PREFIXES = (
     "aiohttp",
@@ -700,6 +700,7 @@ eager_forbidden = [
     "mlx_atomistic.md",
     "mlx_atomistic.metal_kernels",
     "mlx_atomistic.dft",
+    "mlx_atomistic.qc",
     "mlx_atomistic.forcefields",
 ]
 loaded_before = [name for name in eager_forbidden if name in sys.modules]
@@ -719,6 +720,13 @@ assert "mlx_atomistic.dft" in sys.modules
 assert mlx_atomistic.__dict__["PeriodicSCFConfig"] is periodic_scf_config
 assert mlx_atomistic.PeriodicSCFConfig is periodic_scf_config
 
+assert "run_rhf" not in mlx_atomistic.__dict__
+assert "mlx_atomistic.qc" not in sys.modules
+run_rhf = mlx_atomistic.run_rhf
+assert "mlx_atomistic.qc" in sys.modules
+assert mlx_atomistic.__dict__["run_rhf"] is run_rhf
+assert mlx_atomistic.run_rhf is run_rhf
+
 # Guard against submodule import shadowing an identically named DFT export.
 from mlx_atomistic.dft import PERIODIC_DENSITY_VOLUME_SCHEMA, periodic_density_volume
 
@@ -726,7 +734,7 @@ assert isinstance(PERIODIC_DENSITY_VOLUME_SCHEMA, str)
 assert callable(periodic_density_volume)
 assert callable(mlx_atomistic.dft.periodic_density_volume)
 
-for module in (mlx_atomistic, mlx_atomistic.dft):
+for module in (mlx_atomistic, mlx_atomistic.dft, mlx_atomistic.qc):
     try:
         getattr(module, "_nonexistent_lazy_symbol_check")
     except AttributeError:
@@ -748,6 +756,7 @@ for module in (mlx_atomistic, mlx_atomistic.dft):
 def test_all_public_exports_resolve_and_match_dir():
     import mlx_atomistic
     import mlx_atomistic.dft
+    import mlx_atomistic.qc
 
     expected_new_dft = {
         "GammaCenteredGrid",
@@ -780,22 +789,42 @@ def test_all_public_exports_resolve_and_match_dir():
         "simulate_nvt",
     }
 
+    expected_new_qc = {
+        "MolecularSystem",
+        "RHFConfig",
+        "RHFResult",
+        "RIIntegrals",
+        "RIMP2Config",
+        "RIMP2Result",
+        "build_ri_b_tensor",
+        "run_rhf",
+        "run_rimp2",
+    }
+
     root_all = set(mlx_atomistic.__all__)
     dft_all = set(mlx_atomistic.dft.__all__)
+    qc_all = set(mlx_atomistic.qc.__all__)
     assert expected_new_dft.issubset(dft_all)
     assert expected_new_dft.issubset(root_all)
+    assert expected_new_qc.issubset(qc_all)
+    assert expected_new_qc.issubset(root_all)
     assert expected_new_md.issubset(root_all)
     assert root_all == set(mlx_atomistic._EXPORTS) | {"__version__"}
     assert dft_all == set(mlx_atomistic.dft._EXPORTS)
+    assert qc_all == set(mlx_atomistic.qc._EXPORTS)
 
     root_dir = set(dir(mlx_atomistic))
     dft_dir = set(dir(mlx_atomistic.dft))
+    qc_dir = set(dir(mlx_atomistic.qc))
     assert root_all.issubset(root_dir)
     assert dft_all.issubset(dft_dir)
+    assert qc_all.issubset(qc_dir)
 
     for name in mlx_atomistic.__all__:
         assert getattr(mlx_atomistic, name) is not None
     for name in mlx_atomistic.dft.__all__:
         assert getattr(mlx_atomistic.dft, name) is not None
+    for name in mlx_atomistic.qc.__all__:
+        assert getattr(mlx_atomistic.qc, name) is not None
     assert callable(mlx_atomistic.dft.periodic_density_volume)
 

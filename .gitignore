@@ -66,6 +66,8 @@ tmp/
 # Pinned upstream PET reference values, 25 KB.
 !tests/fixtures/pet_jax/*.npz
 !tests/fixtures/pet_jax/*.xyz
+# Pinned PySCF 2.15.1 H2O sto-3g RI reference fixture, 13 KB.
+!tests/fixtures/qc/*.npz
 notebooks/ligand-receptor-motion/data/cache/
 notebooks/ligand-receptor-motion/data/gpcrmd-cache/
 notebooks/ligand-receptor-motion/data/gpcrmd-mlx/
