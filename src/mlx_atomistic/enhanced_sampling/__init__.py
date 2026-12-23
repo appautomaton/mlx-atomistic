@@ -1,4 +1,4 @@
-"""Enhanced sampling collective variables, umbrella restraints, and MBAR."""
+"""Enhanced sampling collective variables, umbrella restraints, MBAR, and metadynamics."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mlx_atomistic.enhanced_sampling.bundles import (
+        ENHANCED_SAMPLING_BUNDLE_SCHEMA,
+        verify_enhanced_sampling_bundle,
+        write_enhanced_sampling_bundle,
+    )
     from mlx_atomistic.enhanced_sampling.cv import (
         CollectiveVariable,
         DihedralCV,
@@ -18,6 +23,11 @@ if TYPE_CHECKING:
         pmf_2d_from_mbar,
         solve_mbar,
     )
+    from mlx_atomistic.enhanced_sampling.metadynamics import (
+        MetadynamicsResult,
+        WellTemperedMetadynamicsBias,
+        simulate_metadynamics_nvt,
+    )
     from mlx_atomistic.enhanced_sampling.umbrella import (
         PeriodicTorsionBiasPotential,
         UmbrellaWindowResult,
@@ -28,7 +38,15 @@ if TYPE_CHECKING:
 _EXPORTS: dict[str, tuple[str, str]] = {
     "CollectiveVariable": ("mlx_atomistic.enhanced_sampling.cv", "CollectiveVariable"),
     "DihedralCV": ("mlx_atomistic.enhanced_sampling.cv", "DihedralCV"),
+    "ENHANCED_SAMPLING_BUNDLE_SCHEMA": (
+        "mlx_atomistic.enhanced_sampling.bundles",
+        "ENHANCED_SAMPLING_BUNDLE_SCHEMA",
+    ),
     "MBARResult": ("mlx_atomistic.enhanced_sampling.mbar", "MBARResult"),
+    "MetadynamicsResult": (
+        "mlx_atomistic.enhanced_sampling.metadynamics",
+        "MetadynamicsResult",
+    ),
     "PMF2DResult": ("mlx_atomistic.enhanced_sampling.mbar", "PMF2DResult"),
     "PeriodicTorsionBiasPotential": (
         "mlx_atomistic.enhanced_sampling.umbrella",
@@ -37,6 +55,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "UmbrellaWindowResult": (
         "mlx_atomistic.enhanced_sampling.umbrella",
         "UmbrellaWindowResult",
+    ),
+    "WellTemperedMetadynamicsBias": (
+        "mlx_atomistic.enhanced_sampling.metadynamics",
+        "WellTemperedMetadynamicsBias",
     ),
     "circular_statistical_inefficiency": (
         "mlx_atomistic.enhanced_sampling.mbar",
@@ -51,8 +73,20 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.umbrella",
         "run_umbrella_window",
     ),
+    "simulate_metadynamics_nvt": (
+        "mlx_atomistic.enhanced_sampling.metadynamics",
+        "simulate_metadynamics_nvt",
+    ),
     "solve_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "solve_mbar"),
+    "verify_enhanced_sampling_bundle": (
+        "mlx_atomistic.enhanced_sampling.bundles",
+        "verify_enhanced_sampling_bundle",
+    ),
     "wrap_periodic_angle": ("mlx_atomistic.enhanced_sampling.cv", "wrap_periodic_angle"),
+    "write_enhanced_sampling_bundle": (
+        "mlx_atomistic.enhanced_sampling.bundles",
+        "write_enhanced_sampling_bundle",
+    ),
 }
 
 _SUBMODULES: frozenset[str] = frozenset(
@@ -65,16 +99,22 @@ _SUBMODULES: frozenset[str] = frozenset(
 __all__ = [
     "CollectiveVariable",
     "DihedralCV",
+    "ENHANCED_SAMPLING_BUNDLE_SCHEMA",
     "MBARResult",
+    "MetadynamicsResult",
     "PMF2DResult",
     "PeriodicTorsionBiasPotential",
     "UmbrellaWindowResult",
+    "WellTemperedMetadynamicsBias",
     "circular_statistical_inefficiency",
     "evaluate_umbrella_bias_matrix",
     "pmf_2d_from_mbar",
     "run_umbrella_window",
+    "simulate_metadynamics_nvt",
     "solve_mbar",
+    "verify_enhanced_sampling_bundle",
     "wrap_periodic_angle",
+    "write_enhanced_sampling_bundle",
 ]
 
 

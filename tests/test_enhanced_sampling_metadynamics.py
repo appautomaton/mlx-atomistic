@@ -1,0 +1,591 @@
+"""Tests for Well-Tempered Metadynamics and Film 06 artifact bundles."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
+from mlx_atomistic.core import Cell
+from mlx_atomistic.enhanced_sampling import (
+    ENHANCED_SAMPLING_BUNDLE_SCHEMA,
+    DihedralCV,
+    WellTemperedMetadynamicsBias,
+    pmf_2d_from_mbar,
+    simulate_metadynamics_nvt,
+    solve_mbar,
+    verify_enhanced_sampling_bundle,
+    wrap_periodic_angle,
+    write_enhanced_sampling_bundle,
+)
+from mlx_atomistic.forcefields import HarmonicAnglePotential, HarmonicBondPotential
+from mlx_atomistic.md import LangevinThermostat, SimulationConfig
+from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.prep.io import save_prepared_system
+from mlx_atomistic.prep.runner import configure_prepared_pme
+from mlx_atomistic.prep.topology_import import import_amber_prmtop
+from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL
+from tests.helpers.metal import metal_device
+
+AMBER_FIXTURES = Path(__file__).resolve().parent / "fixtures" / "amber"
+EXPLICIT_PRMTOP = AMBER_FIXTURES / "alanine-dipeptide-explicit.prmtop"
+EXPLICIT_INPCRD = AMBER_FIXTURES / "alanine-dipeptide-explicit.inpcrd"
+
+
+def _chain(degrees: float, *, rotated: bool = True, seed: int = 11) -> np.ndarray:
+    """Build five atoms whose first IUPAC torsion equals ``degrees``."""
+
+    def place(a, b, c, length, bend, torsion):
+        axis = (c - b) / np.linalg.norm(c - b)
+        normal = np.cross(b - a, axis)
+        normal /= np.linalg.norm(normal)
+        side = np.cross(normal, axis)
+        around = np.cos(torsion) * side + np.sin(torsion) * normal
+        return c + length * (-np.cos(bend) * axis + np.sin(bend) * around)
+
+    points = [np.array([0.0, 1.4, 0.0]), np.zeros(3), np.array([1.5, 0.0, 0.0])]
+    points.append(place(*points, 1.35, np.radians(115.0), np.radians(degrees)))
+    points.append(place(*points[1:], 1.45, np.radians(110.0), np.pi / 3.0))
+    chain = np.asarray(points, dtype=np.float64)
+    if rotated:
+        matrix, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(3, 3)))
+        if np.linalg.det(matrix) < 0.0:
+            matrix[:, 0] *= -1.0
+        chain = chain @ matrix.T
+    return (chain + 5.0).astype(np.float32)
+
+
+def _fd_forces(energy_fn, positions: np.ndarray, eps: float = 1e-3) -> np.ndarray:
+    forces = np.zeros_like(positions, dtype=np.float64)
+    for idx in np.ndindex(positions.shape):
+        shift = np.zeros_like(positions, dtype=np.float64)
+        shift[idx] = eps
+        forces[idx] = -(energy_fn(positions + shift) - energy_fn(positions - shift)) / (2.0 * eps)
+    return forces
+
+
+def test_metadynamics_validation_and_classvars():
+    cv1 = DihedralCV([0, 1, 2, 3])
+    bias = WellTemperedMetadynamicsBias(
+        cv1,
+        height=1.5,
+        sigmas=0.35,
+        bias_factor=6.0,
+        temperature=300.0,
+    )
+    assert bias.uses_neighbor_list is False
+    assert bias._neighbor_tile_diagnostic_policy == "ignore"
+    assert bias.supports_compile is False
+    assert not hasattr(bias, "_prepare_force_binding")
+
+    with pytest.raises(TypeError):
+        WellTemperedMetadynamicsBias(
+            [0, 1, 2, 3], height=1.0, sigmas=0.3, bias_factor=5.0, temperature=300.0
+        )
+    with pytest.raises(ValueError, match="1D or 2D"):
+        WellTemperedMetadynamicsBias(
+            DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4], [2, 3, 4, 5]]),
+            height=1.0,
+            sigmas=0.3,
+            bias_factor=5.0,
+            temperature=300.0,
+        )
+    with pytest.raises(ValueError, match="bias_factor"):
+        WellTemperedMetadynamicsBias(
+            cv1, height=1.0, sigmas=0.3, bias_factor=1.0, temperature=300.0
+        )
+    with pytest.raises(ValueError, match="grid_widths"):
+        WellTemperedMetadynamicsBias(
+            cv1, height=1.0, sigmas=0.3, bias_factor=5.0, temperature=300.0, grid_widths=4
+        )
+
+
+@pytest.mark.parametrize("dim", [1, 2])
+@pytest.mark.parametrize("degrees", [0.0, 60.0, -90.0, 180.0])
+def test_spline_energy_and_analytic_forces_match_fd_and_autograd(dim, degrees):
+    atoms = [0, 1, 2, 3] if dim == 1 else [[0, 1, 2, 3], [1, 2, 3, 4]]
+    cv = DihedralCV(atoms)
+    widths = 32 if dim == 1 else (28, 36)
+    bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=2.0,
+        sigmas=0.4,
+        bias_factor=8.0,
+        temperature=300.0,
+        grid_widths=widths,
+    )
+    bias.deposit([0.2] if dim == 1 else [0.2, -0.5], step=10, time=0.02)
+    bias.deposit([-2.9] if dim == 1 else [np.pi - 0.15, 0.8], step=20, time=0.04)
+
+    coords = mx.array(_chain(degrees, rotated=True, seed=17))
+    energy, forces = bias.energy_forces(coords)
+    pot = bias.potential_energy(coords)
+    grad_forces = -mx.grad(lambda x: bias.potential_energy(x))(coords)
+
+    assert float(energy) == pytest.approx(float(pot), abs=1e-5)
+    np.testing.assert_allclose(np.asarray(forces), np.asarray(grad_forces), atol=2e-3)
+
+    theta = np.asarray(cv.evaluate(coords), dtype=np.float64)
+    np_energy = float(bias.evaluate_bias_from_cv(theta))
+    assert float(energy) == pytest.approx(np_energy, abs=1e-4)
+
+    def ref_e(p: np.ndarray) -> float:
+        t = np.asarray(cv.evaluate(mx.array(p, dtype=mx.float32)), dtype=np.float64)
+        return float(bias.evaluate_bias_from_cv(t))
+
+    # Compare FP64 spline FD against analytic MLX forces with modest step for FP32 coords.
+    fd = _fd_forces(ref_e, np.asarray(coords, dtype=np.float64), eps=2e-3)
+    np.testing.assert_allclose(np.asarray(forces), fd, atol=2e-2)
+
+
+@pytest.mark.parametrize("dim", [1, 2])
+@pytest.mark.parametrize("offset", [0.0, 1e-7, 1e-10, 1e-15])
+def test_collinear_and_near_collinear_metadynamics_zero_force(dim, offset):
+    atoms = [0, 1, 2, 3] if dim == 1 else [[0, 1, 2, 3], [1, 2, 3, 4]]
+    cv = DihedralCV(atoms)
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=1.5, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=24
+    )
+    bias.deposit([0.3] * dim, step=1, time=0.002)
+    coords = mx.array(
+        np.array(
+            [
+                [0.0, offset, 0.0],
+                [1.5, 0.0, 0.0],
+                [3.0, 0.0, 0.0],
+                [4.5, 0.0, offset],
+                [6.0, offset, 0.0],
+            ],
+            dtype=np.float32,
+        )
+    )
+    energy, forces = bias.energy_forces(coords)
+    grad_forces = -mx.grad(lambda x: bias.potential_energy(x))(coords)
+    assert np.isfinite(float(energy))
+    np.testing.assert_array_equal(np.asarray(forces), 0.0)
+    np.testing.assert_array_equal(np.asarray(grad_forces), 0.0)
+
+
+def test_periodic_continuity_and_zero_force_at_hill_center():
+    cv = DihedralCV([0, 1, 2, 3])
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=2.5, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=64
+    )
+    # Deposit exactly on a grid node so symmetry enforces exact zero slope.
+    node_idx = 20
+    s0 = float(bias.grid_centers[0][node_idx])
+    bias.deposit([s0], step=1, time=0.002)
+
+    eps = 1e-4
+    v_left = float(bias.evaluate_bias_from_cv(np.array([-np.pi + eps])))
+    v_right = float(bias.evaluate_bias_from_cv(np.array([np.pi - eps])))
+    assert v_left == pytest.approx(v_right, abs=1e-6)
+
+    coords_s0 = mx.array(_chain(math.degrees(s0), rotated=True, seed=5))
+    _, forces_s0 = bias.energy_forces(coords_s0)
+    assert float(np.max(np.abs(np.asarray(forces_s0)))) <= 1e-4
+
+    # Deposit directly on -pi to confirm periodic wrap continuity.
+    bias_seam = WellTemperedMetadynamicsBias(
+        cv, height=2.0, sigmas=0.4, bias_factor=6.0, temperature=300.0, grid_widths=64
+    )
+    bias_seam.deposit([-np.pi], step=1, time=0.002)
+    e_lo = float(bias_seam.evaluate_bias_from_cv(np.array([-np.pi + 1e-3])))
+    e_hi = float(bias_seam.evaluate_bias_from_cv(np.array([np.pi - 1e-3])))
+    assert e_lo == pytest.approx(e_hi, abs=1e-6)
+
+
+def test_well_tempered_height_decay_and_untempered_mode():
+    cv = DihedralCV([0, 1, 2, 3])
+    height = 2.0
+    gamma = 5.0
+    temp = 300.0
+    bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=height,
+        sigmas=0.35,
+        bias_factor=gamma,
+        temperature=temp,
+        grid_widths=64,
+    )
+    node = float(bias.grid_centers[0][32])
+    w0 = bias.deposit([node], step=1, time=0.002)
+    w1 = bias.deposit([node], step=2, time=0.004)
+    assert w0 == pytest.approx(height, abs=1e-12)
+    expected_w1 = height * math.exp(-height / (BOLTZMANN_CONSTANT_KJ_MOL_K * temp * (gamma - 1.0)))
+    assert w1 == pytest.approx(expected_w1, rel=1e-12, abs=1e-12)
+
+    untempered = WellTemperedMetadynamicsBias(
+        cv,
+        height=height,
+        sigmas=0.35,
+        bias_factor=math.inf,
+        temperature=temp,
+        grid_widths=64,
+    )
+    uw0 = untempered.deposit([node], step=1, time=0.002)
+    uw1 = untempered.deposit([node], step=2, time=0.004)
+    assert uw0 == pytest.approx(height, abs=1e-12)
+    assert uw1 == pytest.approx(height, abs=1e-12)
+    fe_inf = untempered.estimated_free_energy_grid()
+    assert float(np.min(fe_inf)) == 0.0
+    assert float(fe_inf[32]) == 0.0
+
+
+def test_simulate_metadynamics_nvt_cadences_compile_safety_and_reporters():
+    positions = mx.array(_chain(40.0, rotated=True))
+    velocities = mx.zeros_like(positions)
+    masses = mx.full((5,), 12.0, dtype=mx.float32)
+    bonds = HarmonicBondPotential([[0, 1], [1, 2], [2, 3], [3, 4]], k=400.0, length=1.45)
+    angles = HarmonicAnglePotential([[0, 1, 2], [1, 2, 3], [2, 3, 4]], k=80.0, angle=1.95)
+    cv = DihedralCV([0, 1, 2, 3])
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=1.5, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=48
+    )
+
+    sample_events: list[int] = []
+    diag_events: list[int] = []
+
+    def user_reporter(event):
+        if event.event_type == "sample":
+            sample_events.append(int(event.step))
+        elif event.event_type == "diagnostic":
+            diag_events.append(int(event.step))
+
+    config = SimulationConfig(
+        dt=0.001,
+        steps=18,
+        sample_interval=6,
+        diagnostic_interval=9,
+        compile_force_evaluator=True,
+        block_size=4,
+        retain_sampled_frames=False,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=1.0 / DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+    out = simulate_metadynamics_nvt(
+        positions,
+        velocities,
+        base_force_terms=(bonds, angles),
+        bias=bias,
+        pace=4,
+        masses=masses,
+        config=config,
+        thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=13),
+        reporters=(user_reporter,),
+        grid_snapshot_interval=9,
+    )
+
+    assert out.result.sampled_positions.shape == (0, 5, 3)
+    assert out.cv_steps.tolist() == [0, 6, 12, 18]
+    assert sample_events == [0, 6, 12, 18]
+    assert diag_events == [0, 9, 18]
+    assert out.hill_steps.tolist() == [4, 8, 12, 16]
+    assert out.bias_snapshot_steps.tolist() == [0, 9, 18]
+    assert np.all((out.cv_trajectory >= -np.pi) & (out.cv_trajectory < np.pi))
+
+    # Verify forces actually reflect deposited hills (no stale compiled cache).
+    _, forces_after = bias.energy_forces(mx.array(_chain(60.0, rotated=True)))
+    assert float(np.max(np.abs(np.asarray(forces_after)))) > 1e-3
+
+
+def test_1d_double_well_wt_metadynamics_recovers_profile():
+    # Fast 1D periodic Langevin dynamics directly on the torsion CV (no full MD overhead).
+    rng = np.random.default_rng(7)
+    cv = DihedralCV([0, 1, 2, 3])
+    temp = 300.0
+    kbt = BOLTZMANN_CONSTANT_KJ_MOL_K * temp
+    barrier = 8.0
+
+    def true_u(theta: float) -> float:
+        return barrier * (0.5 * (1.0 + math.cos(2.0 * theta)) + 0.12 * math.sin(theta))
+
+    def true_du(theta: float) -> float:
+        return barrier * (-math.sin(2.0 * theta) + 0.12 * math.cos(theta))
+
+    bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=0.8,
+        sigmas=0.35,
+        bias_factor=8.0,
+        temperature=temp,
+        grid_widths=64,
+    )
+    grid = bias.grid_centers[0]
+    true_grid = np.asarray([true_u(float(x)) for x in grid], dtype=np.float64)
+    true_grid -= float(np.min(true_grid))
+
+    theta = -math.pi / 2.0
+    step_size = 0.05
+    noise_scale = math.sqrt(2.0 * step_size * kbt)
+    h = 1e-4
+    for step in range(1, 2001):
+        v_p = float(bias.evaluate_bias_from_cv(np.array([theta + h])))
+        v_m = float(bias.evaluate_bias_from_cv(np.array([theta - h])))
+        grad_bias = (v_p - v_m) / (2.0 * h)
+        grad_tot = true_du(theta) + grad_bias
+        next_theta = theta - step_size * grad_tot + noise_scale * rng.normal()
+        theta = float(wrap_periodic_angle(next_theta))
+        if step % 10 == 0:
+            bias.deposit([theta], step=step, time=float(step))
+
+    est = bias.estimated_free_energy_grid()
+    corr = float(np.corrcoef(est, true_grid)[0, 1])
+    assert corr > 0.90
+
+
+def test_enhanced_sampling_bundle_roundtrip_and_tamper_detection(tmp_path):
+    rng = np.random.default_rng(19)
+    n_k = np.array([15, 15], dtype=np.int64)
+    xs = np.concatenate([rng.normal(-0.5, 0.5, size=15), rng.normal(0.5, 0.5, size=15)])
+    ys = rng.uniform(-np.pi, np.pi, size=30)
+    u_kn = np.vstack([2.0 * (1.0 - np.cos(xs + 0.5)), 2.0 * (1.0 - np.cos(xs - 0.5))])
+    mbar_res = solve_mbar(u_kn, n_k, tol=1e-12)
+    pmf = pmf_2d_from_mbar(np.column_stack([xs, ys]), mbar_res, u_kn, n_k, bins=4, kbt=2.5)
+
+    cv = DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]])
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=1.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=16
+    )
+    bias.deposit([0.1, -0.2], step=5, time=0.01)
+    config = SimulationConfig(dt=0.001, steps=4, sample_interval=2, diagnostic_interval=2)
+    bonds = HarmonicBondPotential([[0, 1], [1, 2], [2, 3], [3, 4]], k=300.0, length=1.45)
+    metad = simulate_metadynamics_nvt(
+        mx.array(_chain(45.0, rotated=True)),
+        mx.zeros((5, 3), dtype=mx.float32),
+        base_force_terms=(bonds,),
+        bias=bias,
+        pace=2,
+        masses=mx.full((5,), 12.0, dtype=mx.float32),
+        config=config,
+        thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=2),
+    )
+
+    bundle_dir = tmp_path / "bundle"
+    write_enhanced_sampling_bundle(
+        bundle_dir,
+        metadata={"system": "toy", "seed": 19},
+        umbrella_pmf=pmf,
+        umbrella_mbar=mbar_res,
+        umbrella_window_centers=np.array([[-0.5, 0.0], [0.5, 0.0]]),
+        umbrella_window_k=np.full((2, 2), 2.0),
+        umbrella_window_g=np.ones(2),
+        umbrella_window_counts=n_k,
+        unbiased_trajectory={"steps": np.array([0, 1], dtype=np.int64), "phi_rad": xs[:2]},
+        metadynamics=metad,
+    )
+    manifest = verify_enhanced_sampling_bundle(bundle_dir)
+    assert manifest["schema"] == ENHANCED_SAMPLING_BUNDLE_SCHEMA
+    assert set(manifest["artifacts"]) == {
+        "umbrella_pmf.npz",
+        "unbiased_trajectory.npz",
+        "metadynamics.npz",
+    }
+
+    # Corrupted byte must fail SHA-256 verification.
+    target = bundle_dir / "metadynamics.npz"
+    raw = bytearray(target.read_bytes())
+    raw[-1] ^= 0xFF
+    target.write_bytes(bytes(raw))
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        verify_enhanced_sampling_bundle(bundle_dir)
+
+    # Path traversal in manifest must be rejected.
+    tampered_manifest = dict(manifest)
+    tampered_manifest["artifacts"] = {
+        "escape": {"path": "../escape.npz", "byte_size": 1, "sha256": "0" * 64}
+    }
+    (bundle_dir / "manifest.json").write_text(json.dumps(tampered_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes bundle"):
+        verify_enhanced_sampling_bundle(bundle_dir)
+
+    # Object dtype must be rejected to keep allow_pickle=False.
+    with pytest.raises(ValueError, match="object dtype"):
+        write_enhanced_sampling_bundle(
+            tmp_path / "bad_bundle",
+            metadata={},
+            unbiased_trajectory={"bad": np.array([{"a": 1}], dtype=object)},
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dim", [1, 2])
+def test_metadynamics_metal_matches_cpu(monkeypatch, dim):
+    atoms = [0, 1, 2, 3] if dim == 1 else [[0, 1, 2, 3], [1, 2, 3, 4]]
+    cv = DihedralCV(atoms)
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=2.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=32
+    )
+    bias.deposit([0.3] * dim, step=1, time=0.002)
+    bias.deposit([-1.2] * dim, step=2, time=0.004)
+    coords = mx.array(_chain(70.0, rotated=True, seed=29))
+    cell = Cell.cubic(25.0)
+    with mx.stream(mx.cpu):
+        e_cpu, f_cpu = bias.energy_forces(coords, cell=cell)
+        mx.eval(e_cpu, f_cpu)
+    with metal_device(monkeypatch):
+        e_gpu, f_gpu = bias.energy_forces(coords, cell=cell)
+        mx.eval(e_gpu, f_gpu)
+    assert float(e_gpu) == pytest.approx(float(e_cpu), abs=1e-4)
+    np.testing.assert_allclose(np.asarray(f_gpu), np.asarray(f_cpu), atol=1e-3)
+
+
+@pytest.mark.gpu
+def test_explicit_water_alanine_dipeptide_metal_metadynamics_smoke(monkeypatch, tmp_path):
+    prepared = configure_prepared_pme(
+        import_amber_prmtop(prmtop_path=EXPLICIT_PRMTOP, coords_path=EXPLICIT_INPCRD),
+        cutoff=9.0,
+        alpha=0.34,
+        grid_shape=(32, 32, 32),
+        interpolation_order=4,
+    )
+    save_prepared_system(prepared, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    system, terms, constraints = build_mlx_system_from_artifact(artifact)
+    (nb_term,) = [term for term in terms if term.name == "nonbonded"]
+
+    cv = DihedralCV([[4, 6, 8, 14], [6, 8, 14, 16]], name="phi_psi")
+    bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=1.5,
+        sigmas=(0.35, 0.35),
+        bias_factor=6.0,
+        temperature=300.0,
+        grid_widths=(48, 48),
+    )
+    config = SimulationConfig(
+        dt=0.002,
+        steps=30,
+        sample_interval=10,
+        diagnostic_interval=10,
+        compile_force_evaluator=True,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=1.0 / DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+    with metal_device(monkeypatch):
+        manager = NeighborListManager(
+            system.cell,
+            cutoff=9.0,
+            skin=1.0,
+            backend="mlx_interaction32",
+            interaction32_exclusion_pairs=nb_term._aligned_lj_exclusion_pairs,
+            interaction32_one_four_pairs=nb_term._aligned_lj_one_four_pairs,
+        )
+        out = simulate_metadynamics_nvt(
+            mx.array(prepared.positions, dtype=mx.float32),
+            mx.zeros_like(mx.array(prepared.positions, dtype=mx.float32)),
+            base_force_terms=terms,
+            bias=bias,
+            pace=10,
+            masses=mx.array(prepared.masses, dtype=mx.float32),
+            cell=system.cell,
+            neighbor_manager=manager,
+            config=config,
+            thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=11),
+            constraints=constraints,
+            grid_snapshot_interval=15,
+        )
+
+    assert out.hill_steps.tolist() == [10, 20, 30]
+    assert np.all(np.isfinite(out.cv_trajectory))
+    assert np.all((out.cv_trajectory >= -np.pi) & (out.cv_trajectory < np.pi))
+    assert np.all(np.isfinite(np.asarray(out.result.potential_energy)))
+    assert float(np.max(np.asarray(out.result.constraint_max_error))) < 1e-3
+
+
+@pytest.mark.reference
+def test_metadynamics_2d_bias_matches_openmm_metadynamics():
+    mm = pytest.importorskip("openmm")
+    app = pytest.importorskip("openmm.app")
+    unit = pytest.importorskip("openmm.unit")
+
+    sigma = 0.35
+    grid_w = 64
+    hills = [
+        (-1.2, 2.1, 1.5),
+        (0.9, -0.8, 1.1),
+        (-np.pi + 0.12, np.pi - 0.18, 0.9),
+    ]
+
+    cv = DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]], name="phi_psi")
+    mlx_bias = WellTemperedMetadynamicsBias(
+        cv,
+        height=1.0,
+        sigmas=(sigma, sigma),
+        bias_factor=math.inf,
+        temperature=300.0,
+        grid_widths=(grid_w, grid_w),
+    )
+    for idx, (phi_c, psi_c, w) in enumerate(hills):
+        mlx_bias.height = float(w)
+        mlx_bias.deposit([phi_c, psi_c], step=idx + 1, time=float(idx + 1))
+
+    system = mm.System()
+    for _ in range(5):
+        system.addParticle(12.0)
+    phi_force = mm.CustomTorsionForce("theta")
+    phi_force.addTorsion(0, 1, 2, 3)
+    psi_force = mm.CustomTorsionForce("theta")
+    psi_force.addTorsion(1, 2, 3, 4)
+    phi_var = app.BiasVariable(phi_force, -np.pi, np.pi, sigma, periodic=True, gridWidth=grid_w)
+    psi_var = app.BiasVariable(psi_force, -np.pi, np.pi, sigma, periodic=True, gridWidth=grid_w)
+    omm_meta = app.Metadynamics(
+        system,
+        [phi_var, psi_var],
+        300.0 * unit.kelvin,
+        10.0,
+        1.0 * unit.kilojoule_per_mole,
+        100,
+    )
+    context = mm.Context(
+        system,
+        mm.VerletIntegrator(0.001),
+        mm.Platform.getPlatformByName("Reference"),
+    )
+    for phi_c, psi_c, w in hills:
+        omm_meta._addGaussian([phi_c, psi_c], w * unit.kilojoule_per_mole, context)
+
+    # Compare across hill peaks, flanks, and the +-pi seam (OpenMM uses 1/(G-1) spacing).
+    def _chain_phi_psi(phi_rad: float, psi_rad: float) -> np.ndarray:
+        def place(a, b, c, length, bend, torsion):
+            axis = (c - b) / np.linalg.norm(c - b)
+            normal = np.cross(b - a, axis)
+            normal /= np.linalg.norm(normal)
+            side = np.cross(normal, axis)
+            around = np.cos(torsion) * side + np.sin(torsion) * normal
+            return c + length * (-np.cos(bend) * axis + np.sin(bend) * around)
+
+        pts = [np.array([0.0, 1.4, 0.0]), np.zeros(3), np.array([1.5, 0.0, 0.0])]
+        pts.append(place(*pts, 1.35, np.radians(115.0), phi_rad))
+        pts.append(place(*pts[1:], 1.45, np.radians(110.0), psi_rad))
+        arr = np.asarray(pts, dtype=np.float64)
+        mat, _ = np.linalg.qr(np.random.default_rng(41).normal(size=(3, 3)))
+        if np.linalg.det(mat) < 0.0:
+            mat[:, 0] *= -1.0
+        return (arr @ mat.T + 5.0).astype(np.float32)
+
+    for phi_t, psi_t in (
+        (-1.2, 2.1),
+        (-1.0, 1.9),
+        (0.9, -0.8),
+        (0.7, -0.6),
+        (-np.pi + 0.12, np.pi - 0.18),
+        (-np.pi + 0.02, np.pi - 0.02),
+    ):
+        coords = _chain_phi_psi(phi_t, psi_t)
+        context.setPositions(coords.astype(np.float64) * unit.angstrom)
+        state = context.getState(getEnergy=True, getForces=True)
+        e_omm = state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole)
+        f_omm = state.getForces(asNumpy=True).value_in_unit(
+            unit.kilojoule_per_mole / unit.angstrom
+        )
+        e_mlx, f_mlx = mlx_bias.energy_forces(mx.array(coords))
+        assert abs(float(e_mlx) - e_omm) <= 0.05
+        assert float(np.max(np.abs(np.asarray(f_mlx) - f_omm))) <= 0.2
