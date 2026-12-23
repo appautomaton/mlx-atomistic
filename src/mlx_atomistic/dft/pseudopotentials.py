@@ -123,6 +123,25 @@ class NonlocalProjectorData:
 
 
 @dataclass(frozen=True)
+class PseudoWavefunctionData:
+    """Parsed radial pseudo-wavefunction from a UPF ``<PP_PSWFC>`` section.
+
+    Values follow the QE UPF ``r * R_nl(r)`` convention on the radial mesh.
+    Any ``pseudo_energy`` read from UPF is converted from Rydberg to Hartree.
+    """
+
+    angular_momentum: int
+    values: tuple[float, ...] = ()
+    radial_grid: RadialGrid | None = None
+    label: str = ""
+    occupation: float | None = None
+    pseudo_energy: float | None = None
+    cutoff_radius: float | None = None
+    index: int | None = None
+    metadata: dict[str, str | int | float] | None = None
+
+
+@dataclass(frozen=True)
 class GTHProjectorChannel:
     """Complete GTH nonlocal channel with its symmetric coupling matrix."""
 
@@ -178,6 +197,7 @@ class PseudopotentialData:
     nonlocal_projectors: tuple[NonlocalProjectorData, ...] = ()
     nonlocal_coupling_matrix: tuple[tuple[float, ...], ...] = ()
     metadata: dict[str, str | int | float | bool] | None = None
+    pseudo_wavefunctions: tuple[PseudoWavefunctionData, ...] = ()
 
     @property
     def nonlocal_available(self) -> bool:
@@ -498,6 +518,11 @@ def read_upf(path: str | Path) -> PseudopotentialData:
             )
             for index, projector in enumerate(projectors)
         ]
+    pseudo_wavefunctions = _parse_upf_pseudo_wavefunctions(
+        root,
+        radial_grid,
+        integration_weights,
+    )
     metadata: dict[str, str | int | float | bool] = {
         "source_path": str(path),
         "version": root.attrib.get("version", ""),
@@ -521,7 +546,101 @@ def read_upf(path: str | Path) -> PseudopotentialData:
         nonlocal_projectors=tuple(projectors),
         nonlocal_coupling_matrix=coupling_matrix,
         metadata=metadata,
+        pseudo_wavefunctions=pseudo_wavefunctions,
     )
+
+
+def _parse_upf_pseudo_wavefunctions(
+    root: ET.Element,
+    radial_grid: RadialGrid,
+    integration_weights: np.ndarray,
+) -> tuple[PseudoWavefunctionData, ...]:
+    """Parse optional UPF v2 ``<PP_PSWFC>`` / ``<PP_CHI.*>`` blocks."""
+
+    pswfc_node = root.find("PP_PSWFC")
+    candidates = list(pswfc_node) if pswfc_node is not None else list(root.iter())
+    indexed: list[tuple[int, PseudoWavefunctionData]] = []
+    for node in candidates:
+        if not node.tag.startswith("PP_CHI"):
+            continue
+        angular_raw = node.attrib.get("l")
+        if angular_raw is None:
+            angular_raw = node.attrib.get("angular_momentum")
+        angular = int(_required_str(angular_raw, "PP_CHI angular_momentum"))
+        if angular < 0:
+            raise ValueError("UPF PP_CHI angular momentum must be non-negative")
+        values_array = _numbers(node.text)
+        if not 2 <= values_array.size <= radial_grid.size:
+            raise ValueError("UPF PP_CHI size must lie within the radial grid")
+        if not np.isfinite(values_array).all():
+            raise ValueError("UPF PP_CHI values must be finite")
+        index = int(node.attrib.get("index", len(indexed) + 1))
+        label = str(node.attrib.get("label", "")).strip()
+        occupation = _optional_upf_float(node.attrib.get("occupation"), "PP_CHI occupation")
+        pseudo_energy_ry = _optional_upf_float(
+            node.attrib.get("pseudo_energy"),
+            "PP_CHI pseudo_energy",
+        )
+        # QE UPF pseudo_energy attributes are stored in Rydberg, convert to Hartree.
+        pseudo_energy = None if pseudo_energy_ry is None else 0.5 * pseudo_energy_ry
+        cutoff_radius = _optional_upf_float(
+            node.attrib.get("cutoff_radius"),
+            "PP_CHI cutoff_radius",
+        )
+        wfc_grid = RadialGrid(
+            radial_grid.radii[: values_array.size],
+            values_array,
+            integration_weights=integration_weights[: values_array.size],
+        )
+        wfc_metadata: dict[str, str | int | float] = {
+            "index": index,
+            "source": "upf",
+            "radial_representation": "r_chi",
+        }
+        if "n" in node.attrib and node.attrib["n"].strip():
+            try:
+                principal_n = int(node.attrib["n"].strip())
+            except ValueError as err:
+                msg = "UPF PP_CHI n must be an integer >= 1"
+                raise ValueError(msg) from err
+            if principal_n < 1:
+                msg = "UPF PP_CHI n must be an integer >= 1"
+                raise ValueError(msg)
+            wfc_metadata["n"] = principal_n
+        jchi = _optional_upf_float(node.attrib.get("jchi"), "PP_CHI jchi")
+        if jchi is not None:
+            wfc_metadata["jchi"] = jchi
+        indexed.append(
+            (
+                index,
+                PseudoWavefunctionData(
+                    angular_momentum=angular,
+                    values=tuple(float(item) for item in values_array),
+                    radial_grid=wfc_grid,
+                    label=label,
+                    occupation=occupation,
+                    pseudo_energy=pseudo_energy,
+                    cutoff_radius=cutoff_radius,
+                    index=index,
+                    metadata=wfc_metadata,
+                ),
+            )
+        )
+    if not indexed:
+        return ()
+    indexed.sort(key=lambda item: item[0])
+    if [index for index, _wfc in indexed] != list(range(1, len(indexed) + 1)):
+        raise ValueError("UPF PP_CHI indices must be unique and contiguous")
+    return tuple(wfc for _index, wfc in indexed)
+
+
+def _optional_upf_float(value: str | None, name: str) -> float | None:
+    if value is None or not value.strip():
+        return None
+    parsed = float(value)
+    if not np.isfinite(parsed):
+        raise ValueError(f"{name} must be finite")
+    return parsed
 
 
 def read_gth(
