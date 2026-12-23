@@ -1,15 +1,35 @@
-"""Pure NumPy/SciPy FP64 MBAR solver, 2D periodic PMF, and autocorrelation."""
+"""Pure NumPy/SciPy FP64 MBAR solver, 1D and 2D PMFs, and autocorrelation."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
-from scipy.linalg import cho_factor, cho_solve
-from scipy.optimize import minimize
 from scipy.special import logsumexp
 
-_EIG_TOL = 1e-12
+from mlx_atomistic.enhanced_sampling._mbar_helpers import (
+    _EIG_TOL,
+    _as_real_float64_array,
+    _bin_axis,
+    _bin_axis_explicit,
+    _freeze_array,
+    _geyer_ips_1d,
+    _mbar_objective_grad_hessian,
+    _normalize_bins_1d,
+    _normalize_bins_2d,
+    _normalize_statistical_inefficiencies,
+    _pmf_profile_from_bins,
+    _pmf_profile_with_covariance_from_bins,
+    _scale_mbar_covariance_g_k,
+    _solve_mbar_sampled,
+    _validate_mbar_inputs,
+    _validate_positive_scalar,
+    _validate_range_pair,
+    _weights_from_free_energies,
+    _woodbury_mbar_covariance,
+    _woodbury_spectral_factor,
+)
 
 
 @dataclass(frozen=True)
@@ -24,6 +44,72 @@ class MBARResult:
     max_gradient: float
     converged: bool
     n_iterations: int
+
+
+@dataclass(frozen=True)
+class PMF1DResult:
+    """One-dimensional potential of mean force from MBAR with read-only arrays.
+
+    Args:
+        edges: Bin edges along the CV axis, shape ``(M + 1,)``.
+        centers: Bin centers along the CV axis, shape ``(M,)``.
+        free_energy: PMF values shifted to ``ref_bin``, shape ``(M,)``. Empty
+            bins are ``NaN``.
+        uncertainty: Asymptotic Woodbury 1-sigma uncertainties, shape ``(M,)``.
+            Empty bins are ``NaN`` and ``uncertainty[ref_bin] == 0.0``.
+        counts: Raw sample counts per bin, shape ``(M,)``.
+        neff: Kish effective sample size per bin, shape ``(M,)``.
+        ref_bin: Index of the minimum-free-energy reference bin.
+        kbt: Thermal energy ``k_B * T`` in active energy units.
+        window_histograms: Optional per-window raw bin counts, shape ``(K, M)``.
+            Defaults to ``None``.
+        free_energy_covariance: Optional symmetric Woodbury bin-bin covariance
+            matrix shifted to ``ref_bin`` in squared physical energy units,
+            shape ``(M, M)``. Empty bin rows and columns are ``NaN``,
+            ``ref_bin`` row and column entries on occupied bins are ``0.0``,
+            and the diagonal matches ``uncertainty ** 2``. Defaults to ``None``.
+    """
+
+    edges: np.ndarray
+    centers: np.ndarray
+    free_energy: np.ndarray
+    uncertainty: np.ndarray
+    counts: np.ndarray
+    neff: np.ndarray
+    ref_bin: int
+    kbt: float
+    window_histograms: np.ndarray | None = None
+    free_energy_covariance: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "edges", _freeze_array(self.edges, dtype=np.float64))
+        object.__setattr__(self, "centers", _freeze_array(self.centers, dtype=np.float64))
+        object.__setattr__(
+            self,
+            "free_energy",
+            _freeze_array(self.free_energy, dtype=np.float64),
+        )
+        object.__setattr__(
+            self,
+            "uncertainty",
+            _freeze_array(self.uncertainty, dtype=np.float64),
+        )
+        object.__setattr__(self, "counts", _freeze_array(self.counts, dtype=np.int64))
+        object.__setattr__(self, "neff", _freeze_array(self.neff, dtype=np.float64))
+        object.__setattr__(self, "ref_bin", int(self.ref_bin))
+        object.__setattr__(self, "kbt", float(self.kbt))
+        if self.window_histograms is not None:
+            object.__setattr__(
+                self,
+                "window_histograms",
+                _freeze_array(self.window_histograms, dtype=np.int64),
+            )
+        if self.free_energy_covariance is not None:
+            object.__setattr__(
+                self,
+                "free_energy_covariance",
+                _freeze_array(self.free_energy_covariance, dtype=np.float64),
+            )
 
 
 @dataclass(frozen=True)
@@ -43,140 +129,6 @@ class PMF2DResult:
     window_histograms: np.ndarray | None
 
 
-def _validate_mbar_inputs(u_kn: object, n_k: object) -> tuple[np.ndarray, np.ndarray]:
-    u = np.asarray(u_kn, dtype=np.float64)
-    if u.ndim != 2:
-        msg = f"u_kn must be 2D with shape (K, N), got {u.shape}"
-        raise ValueError(msg)
-    k_states, n_total = u.shape
-    if k_states < 1 or n_total < 1:
-        msg = f"u_kn must have K >= 1 and N >= 1, got shape {u.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(u)):
-        msg = "u_kn values must be finite"
-        raise ValueError(msg)
-
-    raw_n = np.asarray(n_k)
-    if raw_n.ndim != 1 or raw_n.shape != (k_states,):
-        msg = f"n_k must have shape ({k_states},), got {raw_n.shape}"
-        raise ValueError(msg)
-    if raw_n.dtype == np.bool_ or not np.issubdtype(raw_n.dtype, np.integer):
-        msg = "n_k must contain non-negative integer counts"
-        raise ValueError(msg)
-    counts = np.asarray(raw_n, dtype=np.int64)
-    if np.any(counts < 0):
-        msg = "n_k counts must be non-negative"
-        raise ValueError(msg)
-    if int(np.sum(counts)) != n_total:
-        msg = f"sum(n_k) = {int(np.sum(counts))} must equal u_kn.shape[1] = {n_total}"
-        raise ValueError(msg)
-    return u, counts
-
-
-def _mbar_objective_grad_hessian(
-    f_free: np.ndarray,
-    u_kn: np.ndarray,
-    n_k: np.ndarray,
-) -> tuple[float, np.ndarray, np.ndarray]:
-    """Return the MBAR dual objective, gradient, and Hessian on free states.
-
-    Assumes all states in ``n_k`` have positive sample counts and fixes the
-    gauge ``f[0] = 0.0``.
-    """
-
-    k_states, n_total = u_kn.shape
-    f_full = np.empty(k_states, dtype=np.float64)
-    f_full[0] = 0.0
-    f_full[1:] = f_free
-
-    counts_f = n_k.astype(np.float64)
-    log_n = np.log(counts_f)
-    inv_n = 1.0 / float(n_total)
-
-    log_terms = log_n[:, None] + f_full[:, None] - u_kn
-    log_denom = logsumexp(log_terms, axis=0)
-    objective = float(np.sum(log_denom) * inv_n - np.dot(counts_f, f_full) * inv_n)
-
-    # q_{k, n} = N_k * W_{n, k}, row sums over k equal 1.
-    q_kn = np.exp(log_terms - log_denom[None, :])
-    grad_full = np.sum(q_kn, axis=1) * inv_n - counts_f * inv_n
-    hess_full = (np.diag(np.sum(q_kn, axis=1)) - q_kn @ q_kn.T) * inv_n
-    return objective, grad_full[1:], hess_full[1:, 1:]
-
-
-def _woodbury_spectral_factor(
-    w_s: np.ndarray,
-    n_s: np.ndarray,
-    *,
-    eig_tol: float = _EIG_TOL,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(Q, V, alpha)`` for the symmetric Woodbury covariance form."""
-
-    sqrt_n = np.sqrt(n_s.astype(np.float64))
-    q_mat = w_s * sqrt_n[None, :]
-    s_mat = q_mat.T @ q_mat
-    s_mat = 0.5 * (s_mat + s_mat.T)
-    eigvals, eigvecs = np.linalg.eigh(s_mat)
-    null_tol = max(float(eig_tol), float(n_s.shape[0]) * 1e-10)
-    alpha = np.zeros_like(eigvals)
-    near_one = (1.0 - eigvals) <= null_tol
-    positive = (eigvals > eig_tol) & (~near_one)
-    alpha[near_one] = -1.0 / np.maximum(eigvals[near_one], eig_tol)
-    alpha[positive] = 1.0 / (1.0 - eigvals[positive])
-    return q_mat, eigvecs, alpha
-
-
-def _woodbury_mbar_covariance(
-    w_all: np.ndarray,
-    w_s: np.ndarray,
-    n_s: np.ndarray,
-    *,
-    eig_tol: float = _EIG_TOL,
-) -> np.ndarray:
-    """Compute the Shirts & Chodera (2008) Eq. (8) covariance via Woodbury.
-
-    Avoids constructing any ``N x N`` matrix. Complexity is ``O(N K^2 + K^3)``.
-    """
-
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_s, n_s, eig_tol=eig_tol)
-    z_mat = (w_all.T @ q_mat) @ eigvecs
-    theta = w_all.T @ w_all + (z_mat * alpha[None, :]) @ z_mat.T
-    return 0.5 * (theta + theta.T)
-
-
-def _weights_from_free_energies(
-    f_all: np.ndarray,
-    u_kn: np.ndarray,
-    n_k: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return ``(log_denom, W_nk)`` for all states (sampled and unsampled)."""
-
-    sampled = n_k > 0
-    log_n_s = np.log(n_k[sampled].astype(np.float64))
-    log_denom = logsumexp(
-        log_n_s[:, None] + f_all[sampled, None] - u_kn[sampled],
-        axis=0,
-    )
-    w_nk = np.exp(f_all[None, :] - u_kn.T - log_denom[:, None])
-    return log_denom, w_nk
-
-
-def _newton_solve(hess: np.ndarray, rhs: np.ndarray) -> np.ndarray:
-    """Solve an SPD linear system via Cholesky with escalating jitter fallback."""
-
-    size = hess.shape[0]
-    sym = 0.5 * (hess + hess.T)
-    for jitter in (0.0, 1e-12, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2):
-        matrix = sym if jitter == 0.0 else sym + jitter * np.eye(size, dtype=np.float64)
-        try:
-            factor = cho_factor(matrix, lower=True, check_finite=True)
-            return cho_solve(factor, rhs, check_finite=True)
-        except np.linalg.LinAlgError:
-            continue
-    step, *_ = np.linalg.lstsq(sym, rhs, rcond=1e-12)
-    return step
-
-
 def solve_mbar(
     u_kn: np.ndarray,
     n_k: np.ndarray,
@@ -185,10 +137,14 @@ def solve_mbar(
     max_sc_iter: int = 100,
     max_lbfgs_iter: int = 500,
     max_newton_iter: int = 50,
+    statistical_inefficiencies: float | np.ndarray | None = None,
 ) -> MBARResult:
     """Solve the MBAR equations by damped self-consistency, L-BFGS-B, and Newton.
 
     Minimizes the convex MBAR dual objective in FP64 with gauge ``f_0 = 0``.
+    When ``statistical_inefficiencies`` is supplied, columns of ``u_kn`` must
+    be grouped contiguously by state ``0..K-1`` matching ``n_k`` so per-window
+    correlation factors scale the asymptotic covariance accurately.
 
     Args:
         u_kn: Reduced potential energies ``u_k(x_n)``, shape ``(K, N)``.
@@ -201,6 +157,9 @@ def solve_mbar(
         max_lbfgs_iter: Maximum L-BFGS-B iterations. Defaults to ``500``.
         max_newton_iter: Maximum Newton-Raphson polish iterations. Defaults to
             ``50``.
+        statistical_inefficiencies: Optional scalar or per-window array ``g_k``
+            (values ``>= 1.0``) scaling ``MBARResult.covariance`` for
+            correlated samples. Defaults to ``None`` (i.i.d. samples).
 
     Returns:
         ``MBARResult`` containing free energies, gauge-projected asymptotic
@@ -213,109 +172,20 @@ def solve_mbar(
 
     u, counts = _validate_mbar_inputs(u_kn, n_k)
     k_states, _ = u.shape
+    g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
     sampled_mask = counts > 0
-    sampled_idx = np.flatnonzero(sampled_mask)
-    k_s = sampled_idx.shape[0]
     u_s = u[sampled_mask]
     n_s = counts[sampled_mask]
     log_n_s = np.log(n_s.astype(np.float64))
 
-    total_iters = 0
-    max_grad = 0.0
-    converged = True
-
-    if k_s == 1:
-        f_s = np.zeros(1, dtype=np.float64)
-    else:
-        f_free = np.zeros(k_s - 1, dtype=np.float64)
-        obj, grad, _ = _mbar_objective_grad_hessian(f_free, u_s, n_s)
-        max_grad = float(np.max(np.abs(grad)))
-
-        # Stage 1: damped self-consistent warm start.
-        for _ in range(max(0, int(max_sc_iter))):
-            if max_grad < tol:
-                break
-            total_iters += 1
-            f_full = np.empty(k_s, dtype=np.float64)
-            f_full[0] = 0.0
-            f_full[1:] = f_free
-            log_denom = logsumexp(log_n_s[:, None] + f_full[:, None] - u_s, axis=0)
-            f_sc = -logsumexp(-u_s - log_denom[None, :], axis=1)
-            f_sc -= f_sc[0]
-            sc_free = f_sc[1:]
-            cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(sc_free, u_s, n_s)
-            if np.isfinite(cand_obj) and cand_obj <= obj:
-                f_free, obj, grad = sc_free, cand_obj, cand_grad
-            else:
-                half_free = 0.5 * (f_free + sc_free)
-                half_obj, half_grad, _ = _mbar_objective_grad_hessian(half_free, u_s, n_s)
-                if np.isfinite(half_obj) and half_obj <= obj:
-                    f_free, obj, grad = half_free, half_obj, half_grad
-                else:
-                    break
-            max_grad = float(np.max(np.abs(grad)))
-
-        # Stage 2: L-BFGS-B on the convex dual objective.
-        if max_grad >= tol and max_lbfgs_iter > 0:
-            def _obj_and_grad(x: np.ndarray) -> tuple[float, np.ndarray]:
-                value, g, _ = _mbar_objective_grad_hessian(x, u_s, n_s)
-                return value, g
-
-            opt = minimize(
-                _obj_and_grad,
-                f_free,
-                method="L-BFGS-B",
-                jac=True,
-                options={
-                    "maxiter": int(max_lbfgs_iter),
-                    "ftol": 0.0,
-                    "gtol": min(float(tol), 1e-10),
-                },
-            )
-            total_iters += int(opt.nit)
-            cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(opt.x, u_s, n_s)
-            if np.isfinite(cand_obj) and (
-                cand_obj <= obj or float(np.max(np.abs(cand_grad))) < max_grad
-            ):
-                f_free, obj, grad = np.asarray(opt.x, dtype=np.float64), cand_obj, cand_grad
-                max_grad = float(np.max(np.abs(grad)))
-
-        # Stage 3: Newton-Raphson polish on the (K-1) x (K-1) SPD Hessian block.
-        for _ in range(max(0, int(max_newton_iter))):
-            if max_grad < tol:
-                break
-            total_iters += 1
-            obj, grad, hess = _mbar_objective_grad_hessian(f_free, u_s, n_s)
-            direction = -_newton_solve(hess, grad)
-            directional_deriv = float(np.dot(grad, direction))
-            if not np.isfinite(directional_deriv) or directional_deriv >= 0.0:
-                direction = -grad
-                directional_deriv = float(np.dot(grad, direction))
-
-            step = 1.0
-            accepted = False
-            while step >= 1e-10:
-                cand_free = f_free + step * direction
-                cand_obj, cand_grad, _ = _mbar_objective_grad_hessian(cand_free, u_s, n_s)
-                cand_max_grad = float(np.max(np.abs(cand_grad)))
-                if np.isfinite(cand_obj) and (
-                    cand_obj <= obj + 1e-4 * step * directional_deriv
-                    or cand_max_grad < 0.9 * max_grad
-                ):
-                    f_free = cand_free
-                    obj = cand_obj
-                    grad = cand_grad
-                    max_grad = cand_max_grad
-                    accepted = True
-                    break
-                step *= 0.5
-            if not accepted:
-                break
-
-        f_s = np.empty(k_s, dtype=np.float64)
-        f_s[0] = 0.0
-        f_s[1:] = f_free
-        converged = bool(max_grad < tol)
+    f_s, max_grad, converged, total_iters = _solve_mbar_sampled(
+        u_s,
+        n_s,
+        tol=tol,
+        max_sc_iter=max_sc_iter,
+        max_lbfgs_iter=max_lbfgs_iter,
+        max_newton_iter=max_newton_iter,
+    )
 
     # Compute unsampled state free energies directly from the converged denominator.
     log_denom = logsumexp(log_n_s[:, None] + f_s[:, None] - u_s, axis=0)
@@ -346,6 +216,9 @@ def solve_mbar(
     covariance[:, 0] = 0.0
     np.fill_diagonal(covariance, np.maximum(np.diag(covariance), 0.0))
 
+    if g_k is not None:
+        covariance = _scale_mbar_covariance_g_k(covariance, w_all, counts, g_k)
+
     return MBARResult(
         free_energies=f_all,
         covariance=covariance,
@@ -358,64 +231,135 @@ def solve_mbar(
     )
 
 
-def _normalize_bins_2d(bins: int | tuple[int, int]) -> tuple[int, int]:
-    if isinstance(bins, int | np.integer):
-        b = int(bins)
-        if b < 1:
-            msg = "bins must be at least 1"
-            raise ValueError(msg)
-        return b, b
-    if len(bins) != 2:
-        msg = "bins must be an int or a 2-tuple of ints"
-        raise ValueError(msg)
-    b0, b1 = int(bins[0]), int(bins[1])
-    if b0 < 1 or b1 < 1:
-        msg = "bins entries must be at least 1"
-        raise ValueError(msg)
-    return b0, b1
+def pmf_1d_from_mbar(
+    cv_samples: np.ndarray,
+    mbar: MBARResult,
+    u_kn: np.ndarray,
+    n_k: np.ndarray,
+    *,
+    bins: int = 50,
+    range_bounds: tuple[float, float],
+    periodic: bool = False,
+    kbt: float,
+    statistical_inefficiencies: float | np.ndarray | None = None,
+) -> PMF1DResult:
+    """Estimate a 1D PMF and Woodbury uncertainties from MBAR weights.
 
+    Empty bins are strictly ``NaN`` in ``free_energy`` and ``uncertainty``.
+    The reference bin is chosen at ``argmin(free_energy)`` so
+    ``free_energy[ref_bin] == 0.0`` and ``uncertainty[ref_bin] == 0.0``.
 
-def _bin_axis(
-    values: np.ndarray, lo: float, hi: float, n_bins: int
-) -> tuple[np.ndarray, np.ndarray]:
-    width = hi - lo
-    if width <= 0.0 or not np.isfinite(width):
-        msg = f"range ({lo}, {hi}) must be finite with lo < hi"
-        raise ValueError(msg)
-    edges = np.linspace(lo, hi, n_bins + 1, dtype=np.float64)
-    is_periodic_2pi = abs(width - 2.0 * np.pi) <= 1e-6
-    if is_periodic_2pi:
-        # Preserve values already in [lo, hi) so nextafter(hi, lo) clamps to bin n_bins - 1
-        # even when (values - lo) rounds to width in IEEE 754 arithmetic.
-        in_primary = (values >= lo) & (values < hi)
-        wrapped = np.where(in_primary, values - lo, (values - lo) % width)
-        idx = np.clip(np.floor(wrapped * (n_bins / width)).astype(np.int64), 0, n_bins - 1)
+    Samples along ``cv_samples`` and the trailing axis of ``u_kn`` must be
+    grouped contiguously by state ``0..K-1`` matching ``n_k``.
+
+    Args:
+        cv_samples: One-dimensional CV samples of shape ``(N,)`` or ``(N, 1)``,
+            ordered contiguously by state matching ``n_k``.
+        mbar: Converged ``MBARResult`` matching ``u_kn`` and ``n_k``.
+        u_kn: Reduced potential energies, shape ``(K, N)``, with columns ordered
+            contiguously by state matching ``n_k``.
+        n_k: Non-negative integer sample counts per state, shape ``(K,)``.
+        bins: Positive histogram bin count. Defaults to ``50``.
+        range_bounds: Ordered finite histogram bounds ``(low, high)``.
+        periodic: Whether to wrap samples modulo ``high - low`` into
+            ``[low, high)``. Defaults to ``False``.
+        kbt: Thermal energy ``k_B * T`` used to convert reduced free energies
+            into physical energy units. Must be positive and finite.
+        statistical_inefficiencies: Optional scalar or per-window array ``g_k``
+            (values ``>= 1.0``) scaling asymptotic variance for correlated
+            samples. Defaults to ``None`` (i.i.d. samples, ``g_k = 1``).
+
+    Returns:
+        ``PMF1DResult`` containing read-only bin geometry, free energy profile,
+        Woodbury 1-sigma uncertainties, correlated bin-bin covariance matrix,
+        sample counts, Kish effective sample sizes, and per-window histograms.
+
+    Raises:
+        TypeError: If ``mbar`` is not an ``MBARResult``.
+        ValueError: If inputs have invalid shapes, ranges, or non-finite values.
+    """
+
+    if not isinstance(mbar, MBARResult):
+        msg = "mbar must be an MBARResult instance"
+        raise TypeError(msg)
+    u, counts_k = _validate_mbar_inputs(u_kn, n_k)
+    k_states, n_total = u.shape
+
+    raw_samples = _as_real_float64_array(cv_samples, name="cv_samples")
+    if raw_samples.ndim == 2 and raw_samples.shape == (n_total, 1):
+        samples = raw_samples[:, 0]
+    elif raw_samples.ndim == 1 and raw_samples.shape == (n_total,):
+        samples = raw_samples
     else:
-        idx = np.floor((values - lo) / (width / n_bins)).astype(np.int64)
-        idx = np.where((values >= lo) & (values <= hi), np.minimum(idx, n_bins - 1), -1)
-    return edges, idx
-
-
-def _normalize_statistical_inefficiencies(
-    statistical_inefficiencies: float | np.ndarray | None,
-    k_states: int,
-) -> np.ndarray | None:
-    if statistical_inefficiencies is None:
-        return None
-    arr = np.asarray(statistical_inefficiencies, dtype=np.float64)
-    if arr.ndim == 0:
-        val = float(arr)
-        if not np.isfinite(val) or val < 1.0:
-            msg = "statistical_inefficiencies must be finite and >= 1.0"
-            raise ValueError(msg)
-        return np.full((k_states,), val, dtype=np.float64)
-    if arr.shape != (k_states,):
-        msg = f"statistical_inefficiencies must be scalar or shape ({k_states},)"
+        msg = f"cv_samples must have shape ({n_total},) or ({n_total}, 1), got {raw_samples.shape}"
         raise ValueError(msg)
-    if not np.all(np.isfinite(arr)) or np.any(arr < 1.0):
-        msg = "statistical_inefficiencies must be finite and >= 1.0"
+    if not np.all(np.isfinite(samples)):
+        msg = "cv_samples must be finite"
         raise ValueError(msg)
-    return arr
+
+    if not isinstance(periodic, (bool, np.bool_)):
+        msg = "periodic must be a boolean"
+        raise ValueError(msg)
+    periodic_bool = bool(periodic)
+    kbt_val = _validate_positive_scalar(kbt, name="kbt")
+    n_bins = _normalize_bins_1d(bins)
+    lo, hi = _validate_range_pair(range_bounds, name="range_bounds")
+    g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
+
+    edges, bin_idx = _bin_axis_explicit(samples, lo, hi, n_bins, periodic=periodic_bool)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    in_bounds = bin_idx >= 0
+
+    counts = np.zeros(n_bins, dtype=np.int64)
+    np.add.at(counts, bin_idx[in_bounds], 1)
+
+    window_histograms = np.zeros((k_states, n_bins), dtype=np.int64)
+    offset = 0
+    for k_idx, n_val in enumerate(counts_k.tolist()):
+        if n_val > 0:
+            sl = slice(offset, offset + n_val)
+            valid_sl = in_bounds[sl]
+            np.add.at(window_histograms[k_idx], bin_idx[sl][valid_sl], 1)
+            offset += n_val
+
+    log_w = _as_real_float64_array(mbar.log_weights, name="mbar.log_weights")
+    if log_w.shape != (n_total,) or not np.all(np.isfinite(log_w)):
+        msg = f"mbar.log_weights must be finite with shape ({n_total},), got {log_w.shape}"
+        raise ValueError(msg)
+    free_energies = _as_real_float64_array(mbar.free_energies, name="mbar.free_energies")
+    if free_energies.shape != (k_states,) or not np.all(np.isfinite(free_energies)):
+        msg = (
+            f"mbar.free_energies must be finite with shape ({k_states},), "
+            f"got {free_energies.shape}"
+        )
+        raise ValueError(msg)
+
+    free_energy, uncertainty, neff, ref_bin, free_energy_covariance = (
+        _pmf_profile_with_covariance_from_bins(
+            bin_idx,
+            n_bins=n_bins,
+            counts_flat=counts,
+            log_w=log_w,
+            free_energies=free_energies,
+            u=u,
+            counts_k=counts_k,
+            kbt=kbt_val,
+            g_k=g_k,
+        )
+    )
+
+    return PMF1DResult(
+        edges=edges,
+        centers=centers,
+        free_energy=free_energy,
+        uncertainty=uncertainty,
+        counts=counts,
+        neff=neff,
+        ref_bin=ref_bin,
+        kbt=kbt_val,
+        window_histograms=window_histograms,
+        free_energy_covariance=free_energy_covariance,
+    )
 
 
 def pmf_2d_from_mbar(
@@ -468,17 +412,14 @@ def pmf_2d_from_mbar(
 
     u, counts_k = _validate_mbar_inputs(u_kn, n_k)
     k_states, n_total = u.shape
-    samples = np.asarray(cv_samples, dtype=np.float64)
+    samples = _as_real_float64_array(cv_samples, name="cv_samples")
     if samples.shape != (n_total, 2):
         msg = f"cv_samples must have shape ({n_total}, 2), got {samples.shape}"
         raise ValueError(msg)
     if not np.all(np.isfinite(samples)):
         msg = "cv_samples must be finite"
         raise ValueError(msg)
-    kbt_val = float(kbt)
-    if not np.isfinite(kbt_val) or kbt_val <= 0.0:
-        msg = "kbt must be finite and positive"
-        raise ValueError(msg)
+    kbt_val = _validate_positive_scalar(kbt, name="kbt")
     n_phi, n_psi = _normalize_bins_2d(bins)
     g_k = _normalize_statistical_inefficiencies(statistical_inefficiencies, k_states)
 
@@ -519,96 +460,18 @@ def pmf_2d_from_mbar(
         msg = "mbar.free_energies must be finite"
         raise ValueError(msg)
 
-    free_energy_flat = np.full(n_bins, np.nan, dtype=np.float64)
-    neff_flat = np.zeros(n_bins, dtype=np.float64)
-    occupied = np.flatnonzero(counts.ravel() > 0)
-    if occupied.size == 0:
-        msg = "no samples fell inside the specified histogram ranges"
-        raise ValueError(msg)
-
-    # Sort sample indices by bin for fast O(N) grouped reductions.
-    valid_samples = np.flatnonzero(in_bounds)
-    order = np.argsort(flat_idx[valid_samples], kind="mergesort")
-    sorted_samples = valid_samples[order]
-    sorted_bins = flat_idx[sorted_samples]
-    split_points = np.searchsorted(sorted_bins, occupied)
-    split_ends = np.searchsorted(sorted_bins, occupied, side="right")
-
-    bin_log_z = np.full(n_bins, -np.inf, dtype=np.float64)
-    for b_idx, start, end in zip(
-        occupied.tolist(), split_points.tolist(), split_ends.tolist(), strict=True
-    ):
-        s_idx = sorted_samples[start:end]
-        lw_bin = log_w[s_idx]
-        lz = float(logsumexp(lw_bin))
-        bin_log_z[b_idx] = lz
-        free_energy_flat[b_idx] = -lz
-        w_norm = np.exp(lw_bin - lz)
-        neff_flat[b_idx] = 1.0 / float(np.sum(w_norm * w_norm))
-
-    ref_flat = int(occupied[int(np.argmin(free_energy_flat[occupied]))])
-    ref_bin = (ref_flat // n_psi, ref_flat % n_psi)
-    free_energy_flat[occupied] = (free_energy_flat[occupied] - free_energy_flat[ref_flat]) * kbt_val
-
-    # Woodbury asymptotic variance for F_m - F_ref (no N x N or M x M matrices).
-    sampled_mask = counts_k > 0
-    n_s = counts_k[sampled_mask]
-    _, w_all = _weights_from_free_energies(free_energies, u, counts_k)
-    q_mat, eigvecs, alpha = _woodbury_spectral_factor(w_all[:, sampled_mask], n_s)
-
-    ref_pos = int(np.searchsorted(occupied, ref_flat))
-    ref_samples = sorted_samples[split_points[ref_pos] : split_ends[ref_pos]]
-    w_ref = np.exp(log_w[ref_samples] - bin_log_z[ref_flat])
-    sum_w2_ref = float(np.sum(w_ref * w_ref))
-    z_ref = (w_ref @ q_mat[ref_samples]) @ eigvecs
-
-    var_flat = np.full(n_bins, np.nan, dtype=np.float64)
-    for b_idx, start, end in zip(
-        occupied.tolist(), split_points.tolist(), split_ends.tolist(), strict=True
-    ):
-        if b_idx == ref_flat:
-            var_flat[b_idx] = 0.0
-            continue
-        s_idx = sorted_samples[start:end]
-        w_bin = np.exp(log_w[s_idx] - bin_log_z[b_idx])
-        sum_w2_bin = float(np.sum(w_bin * w_bin))
-        z_bin = (w_bin @ q_mat[s_idx]) @ eigvecs
-        z_diff = z_bin - z_ref
-        var_woodbury = sum_w2_bin + sum_w2_ref + float(np.sum(alpha * z_diff * z_diff))
-        var_woodbury = max(var_woodbury, 0.0)
-
-        if g_k is not None:
-            if np.allclose(g_k, g_k[0]):
-                var_eff = float(g_k[0]) * var_woodbury
-            else:
-                # Stratified sandwich scaling for heterogeneous per-window g_k.
-                coeff = eigvecs @ (alpha * z_diff)
-                psi = q_mat @ coeff
-                psi[s_idx] += w_bin
-                psi[ref_samples] -= w_ref
-                var_g = 0.0
-                var_1 = 0.0
-                win_offset = 0
-                for k_idx, n_val in enumerate(counts_k.tolist()):
-                    if n_val > 0:
-                        psi_k = psi[win_offset : win_offset + n_val]
-                        centered = psi_k - float(np.mean(psi_k))
-                        ss = float(np.dot(centered, centered))
-                        var_1 += ss
-                        var_g += float(g_k[k_idx]) * ss
-                        win_offset += n_val
-                if var_1 > 0.0:
-                    var_eff = var_woodbury * (var_g / var_1)
-                else:
-                    var_eff = var_woodbury * float(np.max(g_k[counts_k > 0]))
-        else:
-            var_eff = var_woodbury
-        var_flat[b_idx] = max(var_eff, 0.0)
-
-    uncertainty_flat = np.where(
-        np.isfinite(var_flat), kbt_val * np.sqrt(np.maximum(var_flat, 0.0)), np.nan
+    free_energy_flat, uncertainty_flat, neff_flat, ref_flat = _pmf_profile_from_bins(
+        flat_idx,
+        n_bins=n_bins,
+        counts_flat=counts.ravel(),
+        log_w=log_w,
+        free_energies=free_energies,
+        u=u,
+        counts_k=counts_k,
+        kbt=kbt_val,
+        g_k=g_k,
     )
-    uncertainty_flat[ref_flat] = 0.0
+    ref_bin = (ref_flat // n_psi, ref_flat % n_psi)
 
     return PMF2DResult(
         phi_edges=phi_edges,
@@ -625,38 +488,244 @@ def pmf_2d_from_mbar(
     )
 
 
-def _geyer_ips_1d(series: np.ndarray) -> float:
-    """Compute Geyer's initial positive sequence statistical inefficiency."""
+def binding_free_energy_from_1d_pmf(
+    pmf: PMF1DResult,
+    *,
+    bound_range: tuple[float, float],
+    unbound_range: tuple[float, float],
+    geometry: Literal["radial", "cylindrical"] = "radial",
+    cylinder_area_angstrom2: float | None = None,
+    standard_volume_angstrom3: float = 1660.539067,
+    covariance: np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Compute standard binding free energy and uncertainty from a 1D PMF.
 
-    x = np.asarray(series, dtype=np.float64)
-    n = x.shape[0]
-    if n < 4:
-        return 1.0
-    if float(np.ptp(x)) == 0.0:
-        return 1.0
-    centered = x - float(np.mean(x))
-    variance = float(np.dot(centered, centered)) / float(n)
-    scale = max(1.0, float(np.mean(x * x)))
-    if variance <= 1e-24 * scale or not np.isfinite(variance):
-        return 1.0
+    Expects ``pmf.free_energy`` to be the raw 1D histogram PMF
+    ``F(r) = -kBT * ln P(r) + C`` as returned by ``pmf_1d_from_mbar``.
 
-    fft_size = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(centered, n=fft_size)
-    acf = np.fft.irfft(spec * np.conj(spec), n=fft_size)[:n]
-    if acf[0] <= 0.0 or not np.isfinite(acf[0]):
-        return 1.0
+    - For ``geometry="radial"``, integrates each bin with its exact spherical
+      shell volume ``V_m = (4 / 3) * pi * (r_{m+1}^3 - r_m^3)`` and
+      shell-consistent Jacobian-corrected PMF
+      ``w_m = F_m + kBT * ln(V_m / (4 * pi * dr_m))``, which approaches
+      ``F(r) + 2 * kBT * ln(r)`` as ``dr_m -> 0`` and is flat in unbound bulk.
+      The unbound baseline is the gauge-invariant partition-function average
+      over ``unbound_range`` with total shell volume ``V_unbound``, yielding
+      ``K_bind = sum_{m in bound} V_m * exp(-(w_m - w_unbound) / kBT)``.
+    - For ``geometry="cylindrical"``, ``w_m = F_m`` and
+      ``K_bind = A * sum_{m in bound} dr_m * exp(-(w_m - w_unbound) / kBT)``
+      with cross-sectional area ``A = cylinder_area_angstrom2`` and
+      width-weighted partition-function average ``w_unbound`` over
+      ``unbound_range``.
 
-    # Biased positive-semidefinite autocorrelation (Geyer 1992 Theorem 3.1).
-    rho = acf / acf[0]
+    Standard binding free energy is ``Delta G_bind = -kBT * ln(K_bind / V0)``.
+    Full correlated MBAR bin-bin covariance is propagated via the delta method
+    whenever ``covariance`` or ``pmf.free_energy_covariance`` is available,
+    making the standard error invariant to bin refinement and reference-bin
+    gauge choice. Diagonal variance from ``pmf.uncertainty`` is used only as a
+    fallback for manually constructed ``PMF1DResult`` instances without a
+    covariance matrix.
 
-    max_pairs = n // 2
-    sum_gamma = 0.0
-    for m in range(max_pairs):
-        gamma_m = float(rho[2 * m] + rho[2 * m + 1])
-        if gamma_m <= 0.0 or not np.isfinite(gamma_m):
-            break
-        sum_gamma += gamma_m
-    return max(1.0, 2.0 * sum_gamma - 1.0)
+    Args:
+        pmf: One-dimensional MBAR PMF result.
+        bound_range: Ordered finite bounds ``(low, high)`` defining the bound
+            state integration domain in Angstrom. Must not overlap
+            ``unbound_range``.
+        unbound_range: Ordered finite bounds ``(low, high)`` defining the
+            unbound bulk baseline plateau in Angstrom. Must not overlap
+            ``bound_range``.
+        geometry: Separation geometry, either ``"radial"`` or
+            ``"cylindrical"``. Defaults to ``"radial"``.
+        cylinder_area_angstrom2: Cross-sectional area in square Angstrom,
+            required and positive when ``geometry="cylindrical"``, and must be
+            ``None`` when ``geometry="radial"``. Defaults to ``None``.
+        standard_volume_angstrom3: Standard-state volume ``V0`` in cubic
+            Angstrom (1 M corresponds to ``1660.539067``). Defaults to
+            ``1660.539067``.
+        covariance: Optional symmetric bin-bin covariance matrix of shape
+            ``(M, M)`` in squared physical energy units overriding
+            ``pmf.free_energy_covariance``. Defaults to ``None``.
+
+    Returns:
+        Tuple ``(delta_g_bind, se_delta_g_bind)`` in the energy units of
+        ``pmf.kbt``.
+
+    Raises:
+        TypeError: If ``pmf`` is not a ``PMF1DResult``.
+        ValueError: If geometry, ranges, areas, bin edges or centers,
+            covariance, or uncertainties are invalid or if either range
+            contains no finite PMF bins.
+    """
+
+    if not isinstance(pmf, PMF1DResult):
+        msg = "pmf must be a PMF1DResult instance"
+        raise TypeError(msg)
+    if geometry not in {"radial", "cylindrical"}:
+        msg = f"unsupported geometry {geometry!r}, expected 'radial' or 'cylindrical'"
+        raise ValueError(msg)
+
+    kbt = _validate_positive_scalar(pmf.kbt, name="pmf.kbt")
+    v0 = _validate_positive_scalar(standard_volume_angstrom3, name="standard_volume_angstrom3")
+    b_lo, b_hi = _validate_range_pair(bound_range, name="bound_range")
+    u_lo, u_hi = _validate_range_pair(unbound_range, name="unbound_range")
+    if min(b_hi, u_hi) > max(b_lo, u_lo):
+        msg = "bound_range and unbound_range must not overlap"
+        raise ValueError(msg)
+
+    area_val: float | None = None
+    if geometry == "cylindrical":
+        if cylinder_area_angstrom2 is None:
+            msg = "cylinder_area_angstrom2 is required when geometry='cylindrical'"
+            raise ValueError(msg)
+        area_val = _validate_positive_scalar(
+            cylinder_area_angstrom2,
+            name="cylinder_area_angstrom2",
+        )
+    elif cylinder_area_angstrom2 is not None:
+        msg = "cylinder_area_angstrom2 must be None when geometry='radial'"
+        raise ValueError(msg)
+
+    edges = np.asarray(pmf.edges, dtype=np.float64)
+    centers = np.asarray(pmf.centers, dtype=np.float64)
+    free_energy = np.asarray(pmf.free_energy, dtype=np.float64)
+    uncertainty = np.asarray(pmf.uncertainty, dtype=np.float64)
+    if edges.ndim != 1 or edges.size < 2 or not np.all(np.isfinite(edges)):
+        msg = "pmf.edges must be a finite 1D array with at least 2 entries"
+        raise ValueError(msg)
+    dr = np.diff(edges)
+    if np.any(dr <= 0.0):
+        msg = "pmf.edges must be strictly increasing"
+        raise ValueError(msg)
+    n_bins = dr.shape[0]
+    if (
+        centers.shape != (n_bins,)
+        or free_energy.shape != (n_bins,)
+        or uncertainty.shape != (n_bins,)
+    ):
+        msg = "pmf centers, free_energy, and uncertainty must match bin count"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(centers)):
+        msg = "pmf.centers must be finite"
+        raise ValueError(msg)
+    expected_centers = 0.5 * (edges[:-1] + edges[1:])
+    if not np.allclose(centers, expected_centers, rtol=1e-6, atol=1e-6):
+        msg = "pmf.centers must match bin midpoints 0.5 * (edges[:-1] + edges[1:])"
+        raise ValueError(msg)
+
+    bound_mask = (centers >= b_lo) & (centers <= b_hi) & np.isfinite(free_energy)
+    unbound_mask = (centers >= u_lo) & (centers <= u_hi) & np.isfinite(free_energy)
+    if np.any(bound_mask & unbound_mask):
+        msg = "bound_range and unbound_range must not share any bins"
+        raise ValueError(msg)
+    b_idx = np.flatnonzero(bound_mask)
+    u_idx = np.flatnonzero(unbound_mask)
+    if b_idx.size == 0:
+        msg = "bound_range contains no finite PMF bins"
+        raise ValueError(msg)
+    if u_idx.size == 0:
+        msg = "unbound_range contains no finite PMF bins"
+        raise ValueError(msg)
+
+    selected_mask = bound_mask | unbound_mask
+    if geometry == "radial" and (
+        np.any(edges[:-1][selected_mask] < 0.0) or np.any(centers[selected_mask] <= 0.0)
+    ):
+        msg = (
+            "radial geometry requires non-negative bin edges and strictly "
+            "positive bin centers in bound and unbound ranges"
+        )
+        raise ValueError(msg)
+
+    selected_unc = uncertainty[selected_mask]
+    if not np.all(np.isfinite(selected_unc)) or np.any(selected_unc < 0.0):
+        msg = "pmf.uncertainty must be finite and non-negative on selected bins"
+        raise ValueError(msg)
+
+    beta = 1.0 / kbt
+    if geometry == "radial":
+        v_shell = (4.0 / 3.0) * np.pi * (edges[1:] ** 3 - edges[:-1] ** 3)
+        w_b = free_energy[b_idx] + kbt * np.log(v_shell[b_idx] / (4.0 * np.pi * dr[b_idx]))
+        w_u = free_energy[u_idx] + kbt * np.log(v_shell[u_idx] / (4.0 * np.pi * dr[u_idx]))
+        log_b_terms = np.log(v_shell[b_idx]) - beta * w_b
+        log_u_terms = np.log(v_shell[u_idx]) - beta * w_u
+        log_v_u = float(np.log(float(np.sum(v_shell[u_idx]))))
+        log_area = 0.0
+    else:
+        assert area_val is not None
+        w_b = free_energy[b_idx]
+        w_u = free_energy[u_idx]
+        log_b_terms = np.log(dr[b_idx]) - beta * w_b
+        log_u_terms = np.log(dr[u_idx]) - beta * w_u
+        log_v_u = float(np.log(float(np.sum(dr[u_idx]))))
+        log_area = float(np.log(area_val))
+
+    log_z_b = float(logsumexp(log_b_terms))
+    log_z_u = float(logsumexp(log_u_terms))
+    log_k_bind = log_area + log_z_b - log_z_u + log_v_u
+    delta_g_bind = -kbt * (log_k_bind - float(np.log(v0)))
+
+    p_b = np.exp(log_b_terms - log_z_b)
+    p_u = np.exp(log_u_terms - log_z_u)
+    grad = np.zeros(n_bins, dtype=np.float64)
+    grad[b_idx] += p_b
+    grad[u_idx] -= p_u
+
+    cov_source = covariance if covariance is not None else pmf.free_energy_covariance
+    if cov_source is not None:
+        cov_arr = _as_real_float64_array(cov_source, name="covariance")
+        if cov_arr.ndim != 2 or cov_arr.shape != (n_bins, n_bins):
+            msg = f"covariance must have shape ({n_bins}, {n_bins}), got {cov_arr.shape}"
+            raise ValueError(msg)
+        selected_idx = np.flatnonzero(selected_mask)
+        cov_sel = cov_arr[np.ix_(selected_idx, selected_idx)]
+        if not np.all(np.isfinite(cov_sel)):
+            msg = "covariance must be finite on selected bins"
+            raise ValueError(msg)
+        if not np.allclose(cov_sel, cov_sel.T, rtol=1e-6, atol=1e-10):
+            msg = "covariance must be symmetric on selected bins"
+            raise ValueError(msg)
+        if np.any(np.diag(cov_sel) < -1e-12):
+            msg = "covariance diagonal must be non-negative on selected bins"
+            raise ValueError(msg)
+        cov_sym = 0.5 * (cov_sel + cov_sel.T)
+        grad_sel = grad[selected_idx]
+        var_delta_g = float(grad_sel @ cov_sym @ grad_sel)
+        max_cov = max(1.0, float(np.max(np.abs(cov_sym))))
+        if var_delta_g < -1e-10 * max_cov:
+            msg = "covariance must be positive semidefinite on selected bins"
+            raise ValueError(msg)
+    else:
+        var_delta_g = float(np.sum((grad[selected_mask] * selected_unc) ** 2))
+
+    se_delta_g = float(np.sqrt(max(var_delta_g, 0.0)))
+    return float(delta_g_bind), se_delta_g
+
+
+def statistical_inefficiency(series: np.ndarray) -> float:
+    """Estimate statistical inefficiency of a 1D time series via Geyer IPS.
+
+    Computes Geyer's initial positive sequence estimator ``g = 1 + 2 * tau_int``
+    using biased FFT autocorrelation and clamps the result to at least ``1.0``.
+
+    Args:
+        series: One-dimensional finite real-valued time series with at least
+            one sample.
+
+    Returns:
+        Estimated statistical inefficiency ``g >= 1.0``.
+
+    Raises:
+        ValueError: If ``series`` is empty, not 1D, boolean, complex, or
+            contains non-finite values.
+    """
+
+    arr = _as_real_float64_array(series, name="series")
+    if arr.ndim != 1 or arr.shape[0] < 1:
+        msg = f"series must be a non-empty 1D array, got shape {arr.shape}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(arr)):
+        msg = "series must be finite"
+        raise ValueError(msg)
+    return float(_geyer_ips_1d(arr))
 
 
 def circular_statistical_inefficiency(
@@ -683,7 +752,7 @@ def circular_statistical_inefficiency(
         ValueError: If inputs have invalid shapes or non-finite values.
     """
 
-    arr = np.asarray(angles, dtype=np.float64)
+    arr = _as_real_float64_array(angles, name="angles")
     if arr.ndim == 1:
         arr = arr[:, None]
     elif arr.ndim != 2:
@@ -704,7 +773,7 @@ def circular_statistical_inefficiency(
         g_max = max(g_max, _geyer_ips_1d(np.sin(theta)))
 
     if bias_energies is not None:
-        bias = np.asarray(bias_energies, dtype=np.float64)
+        bias = _as_real_float64_array(bias_energies, name="bias_energies")
         if bias.ndim != 1 or bias.shape != (n_samples,):
             msg = f"bias_energies must have shape ({n_samples},), got {bias.shape}"
             raise ValueError(msg)
@@ -718,8 +787,24 @@ def circular_statistical_inefficiency(
 
 __all__ = [
     "MBARResult",
+    "PMF1DResult",
     "PMF2DResult",
+    "binding_free_energy_from_1d_pmf",
     "circular_statistical_inefficiency",
+    "pmf_1d_from_mbar",
     "pmf_2d_from_mbar",
     "solve_mbar",
+    "statistical_inefficiency",
 ]
+
+# Re-export internal helpers imported by analysis.py and tests.
+_INTERNAL_REEXPORTS = (
+    _EIG_TOL,
+    _bin_axis,
+    _mbar_objective_grad_hessian,
+    _normalize_statistical_inefficiencies,
+    _validate_mbar_inputs,
+    _weights_from_free_energies,
+    _woodbury_mbar_covariance,
+    _woodbury_spectral_factor,
+)

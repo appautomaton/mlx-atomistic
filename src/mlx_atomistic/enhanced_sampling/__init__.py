@@ -25,15 +25,22 @@ if TYPE_CHECKING:
     )
     from mlx_atomistic.enhanced_sampling.cv import (
         CollectiveVariable,
+        COMDistanceCV,
         DihedralCV,
+        DistanceCombinationCV,
+        DistanceCV,
         wrap_periodic_angle,
     )
     from mlx_atomistic.enhanced_sampling.mbar import (
         MBARResult,
+        PMF1DResult,
         PMF2DResult,
+        binding_free_energy_from_1d_pmf,
         circular_statistical_inefficiency,
+        pmf_1d_from_mbar,
         pmf_2d_from_mbar,
         solve_mbar,
+        statistical_inefficiency,
     )
     from mlx_atomistic.enhanced_sampling.metadynamics import (
         MetadynamicsResult,
@@ -41,7 +48,9 @@ if TYPE_CHECKING:
         simulate_metadynamics_nvt,
     )
     from mlx_atomistic.enhanced_sampling.umbrella import (
+        HarmonicCVBiasPotential,
         PeriodicTorsionBiasPotential,
+        UmbrellaBias,
         UmbrellaWindowResult,
         evaluate_umbrella_bias_matrix,
         run_umbrella_window,
@@ -52,11 +61,21 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.analysis",
         "BinExpectation2DResult",
     ),
+    "COMDistanceCV": ("mlx_atomistic.enhanced_sampling.cv", "COMDistanceCV"),
     "CollectiveVariable": ("mlx_atomistic.enhanced_sampling.cv", "CollectiveVariable"),
     "DihedralCV": ("mlx_atomistic.enhanced_sampling.cv", "DihedralCV"),
+    "DistanceCV": ("mlx_atomistic.enhanced_sampling.cv", "DistanceCV"),
+    "DistanceCombinationCV": (
+        "mlx_atomistic.enhanced_sampling.cv",
+        "DistanceCombinationCV",
+    ),
     "ENHANCED_SAMPLING_BUNDLE_SCHEMA": (
         "mlx_atomistic.enhanced_sampling.bundles",
         "ENHANCED_SAMPLING_BUNDLE_SCHEMA",
+    ),
+    "HarmonicCVBiasPotential": (
+        "mlx_atomistic.enhanced_sampling.umbrella",
+        "HarmonicCVBiasPotential",
     ),
     "MBARResult": ("mlx_atomistic.enhanced_sampling.mbar", "MBARResult"),
     "MetadynamicsResult": (
@@ -67,6 +86,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.analysis",
         "MicrostateSampleResult",
     ),
+    "PMF1DResult": ("mlx_atomistic.enhanced_sampling.mbar", "PMF1DResult"),
     "PMF2DResult": ("mlx_atomistic.enhanced_sampling.mbar", "PMF2DResult"),
     "PeriodicTorsionBiasPotential": (
         "mlx_atomistic.enhanced_sampling.umbrella",
@@ -80,6 +100,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.analysis",
         "TransitionCountResult",
     ),
+    "UmbrellaBias": ("mlx_atomistic.enhanced_sampling.umbrella", "UmbrellaBias"),
     "UmbrellaWindowResult": (
         "mlx_atomistic.enhanced_sampling.umbrella",
         "UmbrellaWindowResult",
@@ -95,6 +116,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "bin_expectation_2d_from_mbar": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "bin_expectation_2d_from_mbar",
+    ),
+    "binding_free_energy_from_1d_pmf": (
+        "mlx_atomistic.enhanced_sampling.mbar",
+        "binding_free_energy_from_1d_pmf",
     ),
     "circular_statistical_inefficiency": (
         "mlx_atomistic.enhanced_sampling.mbar",
@@ -112,6 +137,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.analysis",
         "metadynamics_time_sliced_convergence",
     ),
+    "pmf_1d_from_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "pmf_1d_from_mbar"),
     "pmf_2d_from_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "pmf_2d_from_mbar"),
     "run_umbrella_window": (
         "mlx_atomistic.enhanced_sampling.umbrella",
@@ -126,6 +152,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "simulate_metadynamics_nvt",
     ),
     "solve_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "solve_mbar"),
+    "statistical_inefficiency": (
+        "mlx_atomistic.enhanced_sampling.mbar",
+        "statistical_inefficiency",
+    ),
     "tiwary_parrinello_reweight": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "tiwary_parrinello_reweight",
@@ -150,29 +180,38 @@ _SUBMODULES: frozenset[str] = frozenset(
 
 __all__ = [
     "BinExpectation2DResult",
+    "COMDistanceCV",
     "CollectiveVariable",
     "DihedralCV",
+    "DistanceCV",
+    "DistanceCombinationCV",
     "ENHANCED_SAMPLING_BUNDLE_SCHEMA",
+    "HarmonicCVBiasPotential",
     "MBARResult",
     "MetadynamicsResult",
     "MicrostateSampleResult",
+    "PMF1DResult",
     "PMF2DResult",
     "PeriodicTorsionBiasPotential",
     "TimeSlicedConvergenceResult",
     "TransitionCountResult",
+    "UmbrellaBias",
     "UmbrellaWindowResult",
     "WellTemperedMetadynamicsBias",
     "basin_free_energy_difference",
     "bin_expectation_2d_from_mbar",
+    "binding_free_energy_from_1d_pmf",
     "circular_statistical_inefficiency",
     "count_basin_transitions",
     "evaluate_umbrella_bias_matrix",
     "metadynamics_time_sliced_convergence",
+    "pmf_1d_from_mbar",
     "pmf_2d_from_mbar",
     "run_umbrella_window",
     "sample_bin_microstates",
     "simulate_metadynamics_nvt",
     "solve_mbar",
+    "statistical_inefficiency",
     "tiwary_parrinello_reweight",
     "verify_enhanced_sampling_bundle",
     "wrap_periodic_angle",
