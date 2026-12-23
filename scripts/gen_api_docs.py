@@ -8,7 +8,7 @@ needs neither MLX nor a Metal GPU. That keeps it runnable on Linux Pages CI.
     uv run --group docs python scripts/gen_api_docs.py
 
     # Anywhere (Linux CI), isolated, without installing the project / MLX:
-    uv run --no-project --with griffe python scripts/gen_api_docs.py
+    uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py
 
 Docstrings are parsed as Google style: ``Args:`` descriptions are merged with the
 real signature (types/defaults come from the code), and ``Returns:``/``Raises:``/

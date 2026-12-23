@@ -1,4 +1,4 @@
-"""Validate PyPI distribution archives contain only release-safe surfaces."""
+"""Validate that PyPI archives hold the whole package and only release-safe surfaces."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
+SOURCE_ROOT = Path(__file__).resolve().parents[1] / "src"
 FORBIDDEN_PARTS = {
     "__pycache__",
     ".github",
@@ -107,12 +108,31 @@ def _has_dist_info_file(members: set[str], name: str) -> bool:
     return False
 
 
+def _package_source_files() -> list[str]:
+    """List every file of the package in this checkout, relative to ``src``.
+
+    The list includes files that Git ignores, such as ``*.npz``. The build leaves those
+    out without a warning, so the package would fail only after installation.
+    """
+    files = []
+    for path in sorted((SOURCE_ROOT / "mlx_atomistic").rglob("*")):
+        relative = path.relative_to(SOURCE_ROOT)
+        hidden = any(part.startswith(".") for part in relative.parts)
+        cached = "__pycache__" in relative.parts or path.suffix in FORBIDDEN_SUFFIXES
+        if path.is_file() and not hidden and not cached:
+            files.append(relative.as_posix())
+    if not files:
+        msg = f"no package sources under {SOURCE_ROOT}, run this script from a checkout"
+        raise FileNotFoundError(msg)
+    return files
+
+
 def _required_member_violations(path: Path, members: list[str]) -> list[str]:
     kind = _archive_kind(path)
     member_set = set(members)
     violations = []
     if kind == "wheel":
-        for member in sorted(REQUIRED_WHEEL_MEMBERS):
+        for member in sorted(REQUIRED_WHEEL_MEMBERS.union(_package_source_files())):
             if member not in member_set:
                 violations.append(f"{path.name}: missing required wheel member {member}")
         for name in sorted(REQUIRED_DIST_INFO_FILES):
@@ -120,7 +140,8 @@ def _required_member_violations(path: Path, members: list[str]) -> list[str]:
                 violations.append(f"{path.name}: missing required dist-info file {name}")
     elif kind == "sdist":
         normalized_members = {_strip_sdist_root(member) for member in members}
-        for member in sorted(REQUIRED_SDIST_MEMBERS):
+        sources = {f"src/{member}" for member in _package_source_files()}
+        for member in sorted(REQUIRED_SDIST_MEMBERS | sources):
             if member not in normalized_members:
                 violations.append(f"{path.name}: missing required sdist member {member}")
     return violations

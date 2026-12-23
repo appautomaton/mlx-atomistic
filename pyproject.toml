@@ -95,7 +95,7 @@ test = [
 ]
 # Docs tooling. Griffe statically parses the package source (no import, no MLX),
 # so the API-reference generator runs anywhere, including Linux Pages CI via
-# `uv run --no-project --with griffe`.
+# `uv run --locked --isolated --only-group docs`.
 docs = [
   "griffe>=1.5",
 ]

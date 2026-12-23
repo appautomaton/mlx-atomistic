@@ -24,6 +24,10 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
+        with:
+          # A release uses no cache from another run. The uv cache holds built packages
+          # and the MLX kernel cache holds machine code, and nothing verifies either.
+          enable-cache: false
 
       - name: Set up Python
         run: uv python install 3.13.12
@@ -37,10 +41,8 @@ jobs:
       - name: Lint
         run: uv run --locked --no-default-groups --extra prep --group test ruff check src tests scripts
 
-      - name: Check synced site documentation
-        run: |
-          uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
-          uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py --check
+      - name: Generate the site docs
+        run: uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
 
       # A release can point at any commit, so the build does not trust an earlier CI run.
       - name: CPU test suite (not slow)
@@ -50,7 +52,7 @@ jobs:
         run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
 
       - name: Generate API documentation
-        run: uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py
+        run: uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py
 
       - name: Build package distributions
         run: uv build
