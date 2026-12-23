@@ -24,7 +24,6 @@ from mlx_atomistic.artifacts import (
     PreparedMLXArtifact,
     _checkpoint_force_identity,
     _metadata_nonbonded_cutoff,
-    _virtual_site_layout,
     artifact_readiness_report,
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
@@ -2724,6 +2723,9 @@ def run_steered_mlx(
         restraint_k=restraint_k,
         constraint_max_iterations=constraint_max_iterations,
     )
+    if system.virtual_sites is not None:
+        msg = "steered MLX does not support virtual sites"
+        raise ValueError(msg)
     masses = np.asarray(system.masses, dtype=np.float32)
     unit_system = artifact.unit_system or MDUnitSystem.from_metadata(prepared_system.metadata.units)
     kinetic_energy_scale = unit_system.kinetic_energy_scale
@@ -2748,9 +2750,6 @@ def run_steered_mlx(
         boltzmann_constant=boltzmann_constant,
     )
     ligand_mask = np.asarray(prepared_system.ligand_mask, dtype=bool)
-    if system.virtual_sites is not None:
-        layout = _virtual_site_layout(artifact.arrays)
-        ligand_mask = ligand_mask[layout["permutation"][: system.atom_count]]
     ligand_indices = np.flatnonzero(ligand_mask).astype(np.int32)
     if ligand_indices.size == 0:
         msg = "steered MLX requires a non-empty ligand_mask"
@@ -2797,29 +2796,16 @@ def run_steered_mlx(
             npt_barostat=protocol_report.metadata["npt_barostat"],
             membrane_barostat=protocol_report.metadata["membrane_barostat"],
         )
-        if system.virtual_sites is None:
-            protocol_result = run_minimize_then_nvt(
-                np.asarray(system.positions, dtype=np.float32),
-                velocities,
-                masses=masses,
-                force_terms=force_terms,
-                protocol=protocol,
-                cell=system.cell,
-                constraints=constraints,
-                unit_system=unit_system,
-            )
-        else:
-            protocol_result = _run_virtual_site_minimize_then_nvt(
-                np.asarray(system.positions, dtype=np.float32),
-                velocities,
-                masses=masses,
-                force_terms=force_terms,
-                protocol=protocol,
-                virtual_sites=system.virtual_sites,
-                cell=system.cell,
-                constraints=constraints,
-                unit_system=unit_system,
-            )
+        protocol_result = run_minimize_then_nvt(
+            np.asarray(system.positions, dtype=np.float32),
+            velocities,
+            masses=masses,
+            force_terms=force_terms,
+            protocol=protocol,
+            cell=system.cell,
+            constraints=constraints,
+            unit_system=unit_system,
+        )
         start_state = protocol_result.production.final_state
         start_positions = start_state.positions
         start_velocities = start_state.velocities
@@ -2849,7 +2835,7 @@ def run_steered_mlx(
         k=bias_k,
         cell=system.cell,
         force_terms=force_terms,
-        config=_simulation_config_with_virtual_sites(
+        config=SimulationConfig(
             dt=dt,
             steps=steps,
             sample_interval=sample_interval,
@@ -2858,7 +2844,6 @@ def run_steered_mlx(
             boltzmann_constant=boltzmann_constant,
             diagnostic_interval=diagnostic_interval,
             compile_force_evaluator=False,
-            virtual_sites=system.virtual_sites,
         ),
         thermostat=LangevinThermostat(
             temperature=temperature,

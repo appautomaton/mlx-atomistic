@@ -29,6 +29,7 @@ from mlx_atomistic.md import (
     SimulationConfig,
     SimulationState,
     _advance_prng_key,
+    _constrained_position_step,
     _is_diagnostic_step,
     _zero_constraint_error,
 )
@@ -231,6 +232,9 @@ def simulate_steered_nvt(
     if force_terms is None:
         msg = "force_terms are required for steered NVT"
         raise ValueError(msg)
+    if config.virtual_sites is not None and config.virtual_sites.n_virtual_sites > 0:
+        msg = "steered NVT does not support virtual sites"
+        raise ValueError(msg)
     base_terms = _as_force_terms(force_terms)
     named_base_terms = _named_force_terms(base_terms)
 
@@ -337,10 +341,16 @@ def simulate_steered_nvt(
             next_positions = cell.wrap(next_positions)
         constraint_error = _zero_constraint_error(next_positions)
         if constraints is not None:
-            next_positions, constraint_error = constraints.apply_positions(
+            next_positions, constraint_displacement, constraint_error = _constrained_position_step(
+                constraints,
+                state.positions,
                 next_positions,
                 masses,
                 cell,
+                validate=True,
+            )
+            thermostatted_velocities = (
+                thermostatted_velocities + constraint_displacement / config.dt
             )
 
         neighbor_list = (

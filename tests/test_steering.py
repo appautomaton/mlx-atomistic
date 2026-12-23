@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig
 from mlx_atomistic.steering import SteeredCOMBiasPotential, simulate_steered_nvt
+from mlx_atomistic.virtual_sites import VirtualSiteManager, tip4p_ew_virtual_site
 
 
 class _ZeroForce:
@@ -206,3 +208,73 @@ def test_simulate_steered_nvt_honors_initial_step_time_and_reuses_weights():
         np.asarray(shifted.final_state.velocities),
         atol=1e-5,
     )
+
+
+def test_steered_work_matches_the_dragged_oscillator():
+    """Without friction the spring does the work m v^2 (1 - cos wt) on a free particle."""
+
+    mass, k, speed, dt, steps = 4.0, 25.0, 1.5, 1.0e-3, 800
+    frequency = np.sqrt(k / mass)
+    result = simulate_steered_nvt(
+        np.zeros((1, 3), dtype=np.float32),
+        np.zeros((1, 3), dtype=np.float32),
+        masses=np.array([mass], dtype=np.float32),
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=0.0,
+        target_velocity=speed,
+        k=k,
+        force_terms=_ZeroForce(),
+        config=SimulationConfig(dt=dt, steps=steps, sample_interval=100, diagnostic_interval=100),
+        thermostat=LangevinThermostat(temperature=1.0, friction=0.0, seed=1),
+    )
+    time = np.arange(0, steps + 1, 100) * dt
+    exact = mass * speed**2 * (1.0 - np.cos(frequency * time))
+    # The work sum evaluates the spring force at the end of each step, which leaves an
+    # error of k v^2 t dt / 2. That is at most 0.023 here, and the final work is 12.8.
+    np.testing.assert_allclose(result.sampled_work, exact, atol=0.03)
+    # All of the work becomes kinetic and spring energy.
+    np.testing.assert_allclose(result.total_energy, exact, atol=0.03)
+
+
+def test_steered_langevin_variance_is_kt_over_m_for_mixed_masses():
+    count, temperature = 4000, 1.7
+    masses = np.resize([1.0, 4.0, 16.0], count).astype(np.float32)
+    steps, friction, dt = 4, 1.0e5, 1.0e-5
+    result = simulate_steered_nvt(
+        np.zeros((count, 3), dtype=np.float32),
+        np.zeros((count, 3), dtype=np.float32),
+        masses=masses,
+        ligand_indices=[0],
+        direction=[1.0, 0.0, 0.0],
+        target_start=0.0,
+        target_velocity=0.0,
+        k=1.0e-6,
+        force_terms=_ZeroForce(),
+        config=SimulationConfig(
+            dt=dt, steps=steps, sample_interval=steps, diagnostic_interval=steps
+        ),
+        thermostat=LangevinThermostat(temperature=temperature, friction=friction, seed=2027),
+    )
+    velocities = np.asarray(result.final_state.velocities, dtype=np.float64)
+    reached = 1.0 - np.exp(-2.0 * friction * dt * steps)
+    for mass in (1.0, 4.0, 16.0):
+        # 4,000 components give a standard error of 2.2 percent.
+        variance = np.mean(velocities[masses == mass] ** 2)
+        assert variance == pytest.approx(reached * temperature / mass, rel=0.12)
+
+
+def test_steered_nvt_rejects_virtual_sites():
+    sites = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), n_real_atoms=3)
+    with pytest.raises(ValueError, match="virtual sites"):
+        simulate_steered_nvt(
+            np.eye(3, dtype=np.float32),
+            np.zeros((3, 3), dtype=np.float32),
+            ligand_indices=[0],
+            direction=[1.0, 0.0, 0.0],
+            target_start=0.0,
+            target_velocity=0.0,
+            k=1.0,
+            force_terms=_ZeroForce(),
+            config=SimulationConfig(steps=1, virtual_sites=sites),
+        )
