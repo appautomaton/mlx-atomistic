@@ -414,6 +414,148 @@ def test_enhanced_sampling_bundle_roundtrip_and_tamper_detection(tmp_path):
         )
 
 
+def test_enhanced_sampling_bundle_strict_json_symlink_and_validation(tmp_path):
+    # 1. NaN / Infinity metadata rejected before creating any .npz files.
+    orphan_dir = tmp_path / "nan_bundle"
+    with pytest.raises(ValueError, match="RFC 8259"):
+        write_enhanced_sampling_bundle(
+            orphan_dir,
+            metadata={"bad": float("nan")},
+            unbiased_trajectory={"steps": np.array([0], dtype=np.int64)},
+        )
+    assert not orphan_dir.exists()
+
+    inf_dir = tmp_path / "inf_bundle"
+    with pytest.raises(ValueError, match="RFC 8259"):
+        write_enhanced_sampling_bundle(
+            inf_dir,
+            metadata={"bad": float("inf")},
+            unbiased_trajectory={"steps": np.array([0], dtype=np.int64)},
+        )
+    assert not inf_dir.exists()
+
+    # 2. Umbrella companion arguments without umbrella_pmf rejected.
+    with pytest.raises(ValueError, match="require umbrella_pmf"):
+        write_enhanced_sampling_bundle(
+            tmp_path / "orphan_umbrella",
+            metadata={},
+            umbrella_window_counts=np.array([10], dtype=np.int64),
+            unbiased_trajectory={"steps": np.array([0], dtype=np.int64)},
+        )
+
+    # 3. Verify rejects NaN/Infinity, bool byte_size, extra keys, and non-dict metadata.
+    valid_dir = tmp_path / "valid_bundle"
+    write_enhanced_sampling_bundle(
+        valid_dir,
+        metadata={"ok": 1},
+        unbiased_trajectory={"steps": np.array([0, 1], dtype=np.int64)},
+    )
+    base_manifest = verify_enhanced_sampling_bundle(valid_dir)
+
+    (valid_dir / "manifest.json").write_text(
+        json.dumps(base_manifest).replace('"ok": 1', '"ok": NaN'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-standard JSON constant"):
+        verify_enhanced_sampling_bundle(valid_dir)
+
+    bad_bool = json.loads(json.dumps(base_manifest))
+    bad_bool["artifacts"]["unbiased_trajectory.npz"]["byte_size"] = True
+    (valid_dir / "manifest.json").write_text(json.dumps(bad_bool), encoding="utf-8")
+    with pytest.raises(ValueError, match="byte_size mismatch"):
+        verify_enhanced_sampling_bundle(valid_dir)
+
+    bad_keys = dict(base_manifest, extra="nope")
+    (valid_dir / "manifest.json").write_text(json.dumps(bad_keys), encoding="utf-8")
+    with pytest.raises(ValueError, match="keys must be exactly"):
+        verify_enhanced_sampling_bundle(valid_dir)
+
+    bad_units = dict(base_manifest, units=["radian"])
+    (valid_dir / "manifest.json").write_text(json.dumps(bad_units), encoding="utf-8")
+    with pytest.raises(ValueError, match="units must be a JSON object"):
+        verify_enhanced_sampling_bundle(valid_dir)
+
+    # 4. Symlinked manifest.json rejected.
+    sym_dir = tmp_path / "symlink_bundle"
+    sym_dir.mkdir()
+    outside = tmp_path / "outside_manifest.json"
+    outside.write_text(json.dumps(base_manifest), encoding="utf-8")
+    (sym_dir / "manifest.json").symlink_to(outside)
+    with pytest.raises(ValueError, match="symlink"):
+        verify_enhanced_sampling_bundle(sym_dir)
+
+    # 5. Uppercase .NPZ with pickled object array rejected by allow_pickle=False.
+    import hashlib
+
+    upper_dir = tmp_path / "upper_npz_bundle"
+    upper_dir.mkdir()
+    upper_file = upper_dir / "PAYLOAD.NPZ"
+    with upper_file.open("wb") as fh:
+        np.savez(fh, bad=np.array([{"x": 1}], dtype=object))
+    raw_bytes = upper_file.read_bytes()
+    upper_manifest = {
+        "schema": ENHANCED_SAMPLING_BUNDLE_SCHEMA,
+        "units": {},
+        "metadata": {},
+        "artifacts": {
+            "PAYLOAD.NPZ": {
+                "path": "PAYLOAD.NPZ",
+                "byte_size": len(raw_bytes),
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            }
+        },
+    }
+    (upper_dir / "manifest.json").write_text(json.dumps(upper_manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="allow_pickle=False"):
+        verify_enhanced_sampling_bundle(upper_dir)
+
+
+def test_film06_consistency_diagnostics_handles_empty_pmf():
+    import importlib.util
+
+    from mlx_atomistic.enhanced_sampling.mbar import PMF2DResult
+
+    runner_path = (
+        Path(__file__).resolve().parent.parent / "scripts" / "run_film06_alanine_dipeptide.py"
+    )
+    spec = importlib.util.spec_from_file_location("run_film06_alanine_dipeptide", runner_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    cv = DihedralCV([[0, 1, 2, 3], [1, 2, 3, 4]])
+    bias = WellTemperedMetadynamicsBias(
+        cv, height=1.0, sigmas=0.35, bias_factor=6.0, temperature=300.0, grid_widths=(16, 16)
+    )
+    empty_pmf = PMF2DResult(
+        phi_edges=np.linspace(-np.pi, np.pi, 5),
+        psi_edges=np.linspace(-np.pi, np.pi, 5),
+        phi_centers=np.linspace(-np.pi, np.pi, 4, endpoint=False),
+        psi_centers=np.linspace(-np.pi, np.pi, 4, endpoint=False),
+        free_energy=np.full((4, 4), np.nan),
+        uncertainty=np.full((4, 4), np.nan),
+        counts=np.zeros((4, 4), dtype=np.int64),
+        neff=np.zeros((4, 4), dtype=np.float64),
+        ref_bin=(0, 0),
+        kbt=2.5,
+        window_histograms=None,
+    )
+    diag = module._consistency_diagnostics(empty_pmf, bias, bias.estimated_free_energy_grid())
+    assert diag["occupied_bin_count"] == 0
+    assert diag["low_energy_bin_count"] == 0
+    assert diag["correlation"] is None
+    assert diag["mean_aligned_rmse_kj_mol"] is None
+    assert diag["global_basin_distance_rad"] is None
+    assert diag["mbar_global_basin_rad"] is None
+    assert diag["metad_global_basin_rad"] is None
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("dim", [1, 2])
 def test_metadynamics_metal_matches_cpu(monkeypatch, dim):
@@ -534,8 +676,13 @@ def test_metadynamics_2d_bias_matches_openmm_metadynamics():
     phi_force.addTorsion(0, 1, 2, 3)
     psi_force = mm.CustomTorsionForce("theta")
     psi_force.addTorsion(1, 2, 3, 4)
-    phi_var = app.BiasVariable(phi_force, -np.pi, np.pi, sigma, periodic=True, gridWidth=grid_w)
-    psi_var = app.BiasVariable(psi_force, -np.pi, np.pi, sigma, periodic=True, gridWidth=grid_w)
+    # OpenMM uses endpoint=True (gridWidth = G + 1) to match MLX 2*pi/G node spacing.
+    phi_var = app.BiasVariable(
+        phi_force, -np.pi, np.pi, sigma, periodic=True, gridWidth=grid_w + 1
+    )
+    psi_var = app.BiasVariable(
+        psi_force, -np.pi, np.pi, sigma, periodic=True, gridWidth=grid_w + 1
+    )
     omm_meta = app.Metadynamics(
         system,
         [phi_var, psi_var],
@@ -587,5 +734,5 @@ def test_metadynamics_2d_bias_matches_openmm_metadynamics():
             unit.kilojoule_per_mole / unit.angstrom
         )
         e_mlx, f_mlx = mlx_bias.energy_forces(mx.array(coords))
-        assert abs(float(e_mlx) - e_omm) <= 0.05
-        assert float(np.max(np.abs(np.asarray(f_mlx) - f_omm))) <= 0.2
+        assert abs(float(e_mlx) - e_omm) <= 1e-5
+        assert float(np.max(np.abs(np.asarray(f_mlx) - f_omm))) <= 1e-4

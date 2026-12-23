@@ -221,6 +221,16 @@ def _consistency_diagnostics(
     low_energy = occupied & (mbar_fe < 25.0)
     occ_count = int(np.sum(occupied))
     low_count = int(np.sum(low_energy))
+    if occ_count == 0:
+        return {
+            "occupied_bin_count": 0,
+            "low_energy_bin_count": 0,
+            "correlation": None,
+            "mean_aligned_rmse_kj_mol": None,
+            "global_basin_distance_rad": None,
+            "mbar_global_basin_rad": None,
+            "metad_global_basin_rad": None,
+        }
 
     corr: float | None = None
     rmse: float | None = None
@@ -233,7 +243,8 @@ def _consistency_diagnostics(
         y_centered = y - float(np.mean(y))
         rmse = float(np.sqrt(np.mean((x_centered - y_centered) ** 2)))
 
-    mbar_min_idx = np.unravel_index(int(np.nanargmin(mbar_fe)), mbar_fe.shape)
+    safe_mbar = np.where(occupied, mbar_fe, np.inf)
+    mbar_min_idx = np.unravel_index(int(np.argmin(safe_mbar)), mbar_fe.shape)
     mbar_min_coord = np.asarray(
         [umbrella_pmf.phi_centers[mbar_min_idx[0]], umbrella_pmf.psi_centers[mbar_min_idx[1]]],
         dtype=np.float64,

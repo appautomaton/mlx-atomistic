@@ -16,6 +16,7 @@ from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
 from mlx_atomistic.io import _atomic_savez_compressed
 
 ENHANCED_SAMPLING_BUNDLE_SCHEMA = "mlx-atomistic.film06-enhanced-sampling.v1"
+_MANIFEST_KEYS = frozenset({"schema", "units", "metadata", "artifacts"})
 
 DEFAULT_BUNDLE_UNITS: dict[str, str] = {
     "angle": "radian",
@@ -26,10 +27,15 @@ DEFAULT_BUNDLE_UNITS: dict[str, str] = {
 }
 
 
+def _reject_json_constant(token: str) -> Any:
+    msg = f"non-standard JSON constant {token!r} is not allowed"
+    raise ValueError(msg)
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
-    text = json.dumps(dict(payload), indent=2, sort_keys=True) + "\n"
+    text = json.dumps(dict(payload), indent=2, sort_keys=True, allow_nan=False) + "\n"
     try:
         with temporary.open("w", encoding="utf-8") as handle:
             handle.write(text)
@@ -154,12 +160,13 @@ def write_enhanced_sampling_bundle(
 
     Each provided section is written atomically as a compressed ``.npz`` file
     compatible with ``np.load(..., allow_pickle=False)`` and indexed by
-    ``manifest.json``.
+    strict RFC 8259 ``manifest.json``.
 
     Args:
         output_dir: Destination directory for the bundle files.
         metadata: JSON-serializable run metadata (seeds, protocol, temperature,
-            restraint form, solver diagnostics).
+            restraint form, solver diagnostics). Must contain no ``NaN`` or
+            ``Infinity`` values.
         umbrella_pmf: Optional ``PMF2DResult`` written to ``umbrella_pmf.npz``.
         umbrella_mbar: Optional ``MBARResult`` bundled alongside ``umbrella_pmf``.
         umbrella_window_centers: Optional array of umbrella centers per window.
@@ -175,18 +182,67 @@ def write_enhanced_sampling_bundle(
         Resolved ``Path`` to the bundle directory.
 
     Raises:
-        ValueError: If no sections are provided or any array uses object dtype.
+        ValueError: If no sections are provided, umbrella companion arguments
+            are supplied without ``umbrella_pmf``, metadata is not strict
+            RFC 8259 JSON, or any array uses object dtype.
     """
+
+    if not isinstance(metadata, Mapping):
+        msg = "bundle metadata must be a mapping"
+        raise ValueError(msg)
+    metadata_dict = dict(metadata)
+    try:
+        json.dumps(metadata_dict, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        msg = f"bundle metadata must be strict RFC 8259 JSON: {exc}"
+        raise ValueError(msg) from exc
+
+    if umbrella_pmf is None and any(
+        value is not None
+        for value in (
+            umbrella_mbar,
+            umbrella_window_centers,
+            umbrella_window_k,
+            umbrella_window_g,
+            umbrella_window_counts,
+        )
+    ):
+        msg = "umbrella_mbar and umbrella_window_* arguments require umbrella_pmf"
+        raise ValueError(msg)
 
     if umbrella_pmf is None and unbiased_trajectory is None and metadynamics is None:
         msg = "bundle must include at least one of umbrella_pmf, unbiased_trajectory, metadynamics"
         raise ValueError(msg)
 
+    sections: list[tuple[str, dict[str, np.ndarray]]] = []
+    if umbrella_pmf is not None:
+        sections.append(
+            (
+                "umbrella_pmf.npz",
+                _build_umbrella_payload(
+                    umbrella_pmf,
+                    umbrella_mbar=umbrella_mbar,
+                    umbrella_window_centers=umbrella_window_centers,
+                    umbrella_window_k=umbrella_window_k,
+                    umbrella_window_g=umbrella_window_g,
+                    umbrella_window_counts=umbrella_window_counts,
+                ),
+            )
+        )
+    if unbiased_trajectory is not None:
+        sections.append(
+            (
+                "unbiased_trajectory.npz",
+                _validate_no_object_arrays(unbiased_trajectory, label="unbiased_trajectory"),
+            )
+        )
+    if metadynamics is not None:
+        sections.append(("metadynamics.npz", _build_metadynamics_payload(metadynamics)))
+
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)
     artifacts: dict[str, dict[str, Any]] = {}
-
-    def _emit_section(filename: str, arrays: dict[str, np.ndarray]) -> None:
+    for filename, arrays in sections:
         target = root / filename
         _atomic_savez_compressed(target, arrays)
         sha256, byte_size = _sha256_and_size(target)
@@ -196,32 +252,10 @@ def write_enhanced_sampling_bundle(
             "sha256": sha256,
         }
 
-    if umbrella_pmf is not None:
-        _emit_section(
-            "umbrella_pmf.npz",
-            _build_umbrella_payload(
-                umbrella_pmf,
-                umbrella_mbar=umbrella_mbar,
-                umbrella_window_centers=umbrella_window_centers,
-                umbrella_window_k=umbrella_window_k,
-                umbrella_window_g=umbrella_window_g,
-                umbrella_window_counts=umbrella_window_counts,
-            ),
-        )
-
-    if unbiased_trajectory is not None:
-        _emit_section(
-            "unbiased_trajectory.npz",
-            _validate_no_object_arrays(unbiased_trajectory, label="unbiased_trajectory"),
-        )
-
-    if metadynamics is not None:
-        _emit_section("metadynamics.npz", _build_metadynamics_payload(metadynamics))
-
     manifest: dict[str, Any] = {
         "schema": ENHANCED_SAMPLING_BUNDLE_SCHEMA,
         "units": dict(DEFAULT_BUNDLE_UNITS),
-        "metadata": dict(metadata),
+        "metadata": metadata_dict,
         "artifacts": artifacts,
     }
     _atomic_write_json(root / "manifest.json", manifest)
@@ -238,30 +272,54 @@ def verify_enhanced_sampling_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         Parsed manifest dictionary.
 
     Raises:
-        ValueError: If the manifest is missing, malformed, has an unexpected
-            schema, contains unsafe paths, or fails byte-size, SHA-256, or
-            pickle-free NPZ verification.
+        ValueError: If the manifest is missing, symlinked, malformed, contains
+            non-standard JSON constants, unexpected keys, invalid field types,
+            unsafe paths, or fails byte-size, SHA-256, or pickle-free NPZ
+            verification.
     """
 
     root = Path(bundle_dir).resolve()
     manifest_path = root / "manifest.json"
+    if manifest_path.is_symlink():
+        msg = f"bundle manifest must not be a symlink: {manifest_path}"
+        raise ValueError(msg)
+    if not manifest_path.resolve().is_relative_to(root):
+        msg = f"bundle manifest escapes bundle directory: {manifest_path}"
+        raise ValueError(msg)
     if not manifest_path.is_file():
         msg = f"bundle manifest not found at {manifest_path}"
         raise ValueError(msg)
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         msg = f"failed to parse bundle manifest {manifest_path}: {exc}"
         raise ValueError(msg) from exc
 
     if not isinstance(manifest, dict):
         msg = "bundle manifest must be a JSON object"
         raise ValueError(msg)
+    extra_keys = set(manifest) - _MANIFEST_KEYS
+    missing_keys = _MANIFEST_KEYS - set(manifest)
+    if extra_keys or missing_keys:
+        msg = (
+            f"bundle manifest keys must be exactly {sorted(_MANIFEST_KEYS)}, "
+            f"got extra={sorted(extra_keys)}, missing={sorted(missing_keys)}"
+        )
+        raise ValueError(msg)
     if manifest.get("schema") != ENHANCED_SAMPLING_BUNDLE_SCHEMA:
         msg = (
             f"unexpected bundle schema {manifest.get('schema')!r}, "
             f"expected {ENHANCED_SAMPLING_BUNDLE_SCHEMA!r}"
         )
+        raise ValueError(msg)
+    if not isinstance(manifest.get("units"), dict):
+        msg = "bundle manifest units must be a JSON object"
+        raise ValueError(msg)
+    if not isinstance(manifest.get("metadata"), dict):
+        msg = "bundle manifest metadata must be a JSON object"
         raise ValueError(msg)
     artifacts = manifest.get("artifacts")
     if not isinstance(artifacts, dict) or not artifacts:
@@ -290,10 +348,14 @@ def verify_enhanced_sampling_bundle(bundle_dir: str | Path) -> dict[str, Any]:
             msg = f"declared bundle artifact missing: {rel_path_raw!r}"
             raise ValueError(msg)
         actual_sha, actual_size = _sha256_and_size(candidate)
-        if not isinstance(expected_size, int) or actual_size != expected_size:
+        if (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or actual_size != expected_size
+        ):
             msg = (
                 f"byte_size mismatch for {rel_path_raw!r}: "
-                f"expected {expected_size}, got {actual_size}"
+                f"expected {expected_size!r}, got {actual_size}"
             )
             raise ValueError(msg)
         if not isinstance(expected_sha, str) or actual_sha != expected_sha:
@@ -302,7 +364,7 @@ def verify_enhanced_sampling_bundle(bundle_dir: str | Path) -> dict[str, Any]:
                 f"expected {expected_sha!r}, got {actual_sha!r}"
             )
             raise ValueError(msg)
-        if candidate.suffix == ".npz":
+        if candidate.suffix.lower() == ".npz":
             try:
                 with np.load(candidate, allow_pickle=False) as loaded:
                     for name in loaded.files:
