@@ -1,0 +1,692 @@
+"""Unit tests for native NEB and Climbing-Image NEB path optimization."""
+
+from __future__ import annotations
+
+import ase
+import mlx.core as mx
+import numpy as np
+import pytest
+from ase.mep import NEB as ASENEB
+from ase.optimize import FIRE as ASEFIRE
+
+from mlx_atomistic.ase import EV_TO_KJ_PER_MOL, KJ_PER_MOL_TO_EV, MLXCalculator
+from mlx_atomistic.core import Cell
+from mlx_atomistic.md import LennardJonesPotential
+from mlx_atomistic.neb import (
+    NEBConfig,
+    NEBResult,
+    _kabsch_align,
+    _upwind_tangent,
+    interpolate_neb_path,
+    run_neb,
+)
+from mlx_atomistic.neighbors import NeighborListManager
+
+
+class MullerBrown2D:
+    """Single-particle 2D Muller-Brown surface with harmonic z confinement."""
+
+    _A = (-200.0, -100.0, -170.0, 15.0)
+    _a = (-1.0, -1.0, -6.5, 0.7)
+    _b = (0.0, 0.0, 11.0, 0.6)
+    _c = (-10.0, -10.0, -6.5, 0.7)
+    _x0 = (1.0, 0.0, -0.5, -1.0)
+    _y0 = (0.0, 0.5, 1.5, 1.0)
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        x = positions[0, 0]
+        y = positions[0, 1]
+        z = positions[0, 2]
+        energy = 0.5 * z * z
+        grad_x = mx.array(0.0, dtype=positions.dtype)
+        grad_y = mx.array(0.0, dtype=positions.dtype)
+        for amp, coeff_a, coeff_b, coeff_c, x_ref, y_ref in zip(
+            self._A, self._a, self._b, self._c, self._x0, self._y0, strict=True
+        ):
+            dx = x - x_ref
+            dy = y - y_ref
+            term = amp * mx.exp(coeff_a * dx * dx + coeff_b * dx * dy + coeff_c * dy * dy)
+            energy = energy + term
+            grad_x = grad_x + term * (2.0 * coeff_a * dx + coeff_b * dy)
+            grad_y = grad_y + term * (coeff_b * dx + 2.0 * coeff_c * dy)
+        forces = mx.stack([-grad_x, -grad_y, -z]).reshape((1, 3))
+        return energy, forces
+
+
+class LEPSHTransfer3D:
+    """Smooth 3D bent H-transfer LEPS surface in kJ/mol for ASE parity."""
+
+    def __init__(self, *, include_tether: bool = True, include_leps: bool = True) -> None:
+        self.d_ab = 4.746
+        self.d_bc = 4.300
+        self.d_ac = 2.200
+        self.alpha = 1.942
+        self.r0 = 0.742
+        self.a = 0.05
+        self.b = 0.05
+        self.c = 0.20
+        self.k_ac = 10.0
+        self.r_ac0 = 2.40
+        self.k_bend = 1.5
+        self.include_tether = include_tether
+        self.include_leps = include_leps
+
+    def _energy(self, pos: mx.array) -> mx.array:
+        v_ba = pos[0] - pos[1]
+        v_bc = pos[2] - pos[1]
+        v_ac = pos[2] - pos[0]
+        r_ab = mx.sqrt(mx.sum(v_ba * v_ba) + 1e-12)
+        r_bc = mx.sqrt(mx.sum(v_bc * v_bc) + 1e-12)
+        r_ac = mx.sqrt(mx.sum(v_ac * v_ac) + 1e-12)
+
+        total_ev = mx.array(0.0, dtype=pos.dtype)
+        if self.include_leps:
+
+            def qj(dist: mx.array, dissoc: float) -> tuple[mx.array, mx.array]:
+                exp1 = mx.exp(-self.alpha * (dist - self.r0))
+                exp2 = exp1 * exp1
+                coul = 0.5 * dissoc * (1.5 * exp2 - exp1)
+                exch = 0.25 * dissoc * (exp2 - 6.0 * exp1)
+                return coul, exch
+
+            q_ab, j_ab = qj(r_ab, self.d_ab)
+            q_bc, j_bc = qj(r_bc, self.d_bc)
+            q_ac, j_ac = qj(r_ac, self.d_ac)
+            ja = j_ab / (1.0 + self.a)
+            jb = j_bc / (1.0 + self.b)
+            jc = j_ac / (1.0 + self.c)
+            radical = mx.sqrt(ja * ja + jb * jb + jc * jc - ja * jb - jb * jc - jc * ja + 1e-12)
+            total_ev = (
+                total_ev
+                + q_ab / (1.0 + self.a)
+                + q_bc / (1.0 + self.b)
+                + q_ac / (1.0 + self.c)
+                - radical
+            )
+
+        if self.include_tether:
+            cos_theta = mx.sum(v_ba * v_bc) / (r_ab * r_bc)
+            total_ev = (
+                total_ev
+                + 0.5 * self.k_ac * (r_ac - self.r_ac0) ** 2
+                + 0.5 * self.k_bend * (cos_theta + 0.85) ** 2
+            )
+
+        return total_ev * EV_TO_KJ_PER_MOL
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        energy, grad = mx.value_and_grad(self._energy)(positions)
+        return energy, -grad
+
+
+class DoubleWell1D:
+    """1D quartic double well V(x, y, z) = (x^2 - 1)^2 + 0.5 * (y^2 + z^2)."""
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        x = positions[0, 0]
+        y = positions[0, 1]
+        z = positions[0, 2]
+        energy = (x * x - 1.0) ** 2 + 0.5 * (y * y + z * z)
+        fx = -4.0 * x * (x * x - 1.0)
+        forces = mx.stack([fx, -y, -z]).reshape((1, 3))
+        return energy, forces
+
+
+class PeriodicCosineBarrier:
+    """Periodic barrier centered at x_barrier with transverse harmonic well."""
+
+    def __init__(self, *, box_length: float, x_barrier: float, amplitude: float = 2.0) -> None:
+        self.box_length = box_length
+        self.x_barrier = x_barrier
+        self.amplitude = amplitude
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        two_pi_over_l = 2.0 * np.pi / self.box_length
+        phase = two_pi_over_l * (positions[:, 0] - self.x_barrier)
+        # Peaks at x_barrier (cos = 1) and minima at x_barrier +/- L/2 (cos = -1).
+        # Use a tighter 4-period wave so minima sit at +/- 1.25 around x_barrier.
+        k_wave = 4.0 * two_pi_over_l
+        phase = k_wave * (positions[:, 0] - self.x_barrier)
+        e_x = self.amplitude * mx.cos(phase)
+        f_x = self.amplitude * k_wave * mx.sin(phase)
+
+        dy = positions[:, 1] - 0.5 * self.box_length
+        dz = positions[:, 2] - 0.5 * self.box_length
+        energy = mx.sum(e_x) + 0.5 * mx.sum(dy * dy + dz * dz)
+        forces = mx.stack([f_x, -dy, -dz], axis=1)
+        return energy, forces
+
+
+class _NaNOnCallForceTerm:
+    """ForceTerm that returns NaN energy once call count reaches fail_after."""
+
+    def __init__(self, fail_after: int = 0) -> None:
+        self.fail_after = fail_after
+        self.calls = 0
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        self.calls += 1
+        if self.calls > self.fail_after:
+            return mx.array(float("nan"), dtype=positions.dtype), mx.zeros_like(positions)
+        return 0.5 * mx.sum(positions * positions), -positions
+
+
+class _RaisingForceTerm:
+    def energy_forces(self, positions, cell=None, pairs=None):
+        raise RuntimeError("boom")
+
+
+def test_muller_brown_ci_neb_locates_exact_primary_saddle():
+    min_a = np.array([[-0.55822363, 1.44172584, 0.0]], dtype=np.float32)
+    min_c = np.array([[0.62349940, 0.02803776, 0.0]], dtype=np.float32)
+    term = MullerBrown2D()
+    initial_images = interpolate_neb_path(min_a, min_c, 5)
+
+    result = run_neb(
+        initial_images,
+        term,
+        config=NEBConfig(
+            climb=True,
+            force_tolerance=1e-4,
+            max_steps=400,
+            record_history=True,
+        ),
+    )
+
+    assert isinstance(result, NEBResult)
+    assert result.converged
+    assert result.convergence_reason == "force_tolerance"
+    assert result.max_neb_force <= 1e-4
+    assert 1 <= result.saddle_index <= 3
+    assert abs(result.saddle_energy - (-40.664844)) <= 1e-3
+    assert np.isclose(result.forward_barrier, result.saddle_energy - result.energies[0])
+    assert np.isclose(result.reverse_barrier, result.saddle_energy - result.energies[-1])
+
+    saddle_pos = np.asarray(result.images[result.saddle_index], dtype=np.float64)[0]
+    np.testing.assert_allclose(saddle_pos[:2], [-0.822002, 0.624313], atol=1e-3)
+    assert abs(saddle_pos[2]) <= 1e-3
+
+    _, f_saddle = term.energy_forces(result.images[result.saddle_index])
+    true_grad_norm = float(np.linalg.norm(np.asarray(f_saddle, dtype=np.float64)))
+    assert true_grad_norm <= 1e-3
+
+    # Endpoints remain fixed.
+    np.testing.assert_allclose(np.asarray(result.images[0]), min_a, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(result.images[-1]), min_c, atol=1e-6)
+
+    # Read-only NumPy outputs and exact history shapes.
+    n_records = result.steps + 1
+    assert not result.energies.flags.writeable
+    assert result.energies.dtype == np.float64
+    assert result.images_history is not None
+    assert result.energies_history is not None
+    assert result.true_forces_perp_history is not None
+    assert result.spring_forces_par_history is not None
+    assert result.tangents_history is not None
+    for arr in (
+        result.images_history,
+        result.energies_history,
+        result.true_forces_perp_history,
+        result.spring_forces_par_history,
+        result.tangents_history,
+    ):
+        assert not arr.flags.writeable
+        assert arr.dtype == np.float64
+
+    assert result.images_history.shape == (n_records, 5, 1, 3)
+    assert result.energies_history.shape == (n_records, 5)
+    assert result.true_forces_perp_history.shape == (n_records, 3, 1, 3)
+    assert result.spring_forces_par_history.shape == (n_records, 3, 1, 3)
+    assert result.tangents_history.shape == (n_records, 3, 1, 3)
+    np.testing.assert_allclose(result.images_history[-1], np.asarray(result.images), atol=1e-6)
+    np.testing.assert_allclose(result.energies_history[-1], result.energies, atol=1e-12)
+
+    # Strict orthogonality F_perp . tau_hat == 0 across every step and interior image.
+    dots = np.sum(result.true_forces_perp_history * result.tangents_history, axis=(-2, -1))
+    assert float(np.max(np.abs(dots))) <= 1e-6
+
+    # Active climbing image has zero spring force at final record.
+    np.testing.assert_allclose(
+        result.spring_forces_par_history[-1, result.saddle_index - 1],
+        0.0,
+        atol=1e-12,
+    )
+
+    # Default record_history=False omits all history arrays.
+    no_hist = run_neb(
+        initial_images,
+        term,
+        config=NEBConfig(climb=True, force_tolerance=1e-4, max_steps=400, record_history=False),
+    )
+    assert no_hist.images_history is None
+    assert no_hist.energies_history is None
+    assert no_hist.true_forces_perp_history is None
+    assert no_hist.spring_forces_par_history is None
+    assert no_hist.tangents_history is None
+
+
+def test_upwind_tangent_monotonic_and_extremum_cases():
+    tau_minus = np.array([[1.0, 0.0, 0.0]])
+    tau_plus = np.array([[0.0, 1.0, 0.0]])
+
+    # Monotonic uphill: tau_plus.
+    t_up = _upwind_tangent(tau_minus, tau_plus, 0.0, 1.0, 2.0)
+    np.testing.assert_allclose(t_up, tau_plus, atol=1e-12)
+
+    # Monotonic downhill: tau_minus.
+    t_down = _upwind_tangent(tau_minus, tau_plus, 2.0, 1.0, 0.0)
+    np.testing.assert_allclose(t_down, tau_minus, atol=1e-12)
+
+    # Local maximum with E_{i+1} > E_{i-1}: dv_max * tau_plus + dv_min * tau_minus.
+    t_max_right = _upwind_tangent(tau_minus, tau_plus, 1.0, 5.0, 2.0)
+    expected_right = 4.0 * tau_plus + 3.0 * tau_minus
+    expected_right /= np.linalg.norm(expected_right)
+    np.testing.assert_allclose(t_max_right, expected_right, atol=1e-12)
+
+    # Local maximum with E_{i-1} > E_{i+1}: dv_min * tau_plus + dv_max * tau_minus.
+    t_max_left = _upwind_tangent(tau_minus, tau_plus, 2.0, 5.0, 1.0)
+    expected_left = 3.0 * tau_plus + 4.0 * tau_minus
+    expected_left /= np.linalg.norm(expected_left)
+    np.testing.assert_allclose(t_max_left, expected_left, atol=1e-12)
+
+    # Flat plateau falls back cleanly to normalized (tau_plus + tau_minus).
+    t_flat = _upwind_tangent(tau_minus, tau_plus, 1.0, 1.0, 1.0)
+    np.testing.assert_allclose(t_flat, np.array([[1.0, 1.0, 0.0]]) / np.sqrt(2.0), atol=1e-12)
+
+
+def test_leps_3d_ci_neb_matches_ase_improved_tangent():
+    term = LEPSHTransfer3D()
+    r_atoms = ase.Atoms("HHH", positions=[[0.0, 0.0, 0.0], [0.78, 0.25, 0.0], [2.40, 0.0, 0.0]])
+    p_atoms = ase.Atoms("HHH", positions=[[0.0, 0.0, 0.0], [1.62, 0.25, 0.0], [2.40, 0.0, 0.0]])
+    for atoms in (r_atoms, p_atoms):
+        atoms.calc = MLXCalculator.from_force_terms(term)
+        assert ASEFIRE(atoms, logfile=None).run(fmax=1e-4, steps=200)
+
+    init_band = interpolate_neb_path(
+        r_atoms.get_positions().astype(np.float32),
+        p_atoms.get_positions().astype(np.float32),
+        7,
+        align=True,
+    )
+    config = NEBConfig(
+        spring_constant=5.0 * EV_TO_KJ_PER_MOL,
+        climb=True,
+        climb_after_steps=5,
+        force_tolerance=5e-4 * EV_TO_KJ_PER_MOL,
+        max_steps=300,
+        dt_init=0.02,
+        dt_max=0.1,
+    )
+    native = run_neb(init_band, term, config=config)
+    assert native.converged
+
+    # Multi-term ForceTerm sequence gives identical saddle energy.
+    split_terms = [
+        LEPSHTransfer3D(include_leps=True, include_tether=False),
+        LEPSHTransfer3D(include_leps=False, include_tether=True),
+    ]
+    native_split = run_neb(init_band, split_terms, config=config)
+    assert native_split.converged
+    assert abs(native_split.saddle_energy - native.saddle_energy) <= 1e-4
+
+    # ASE parity via MLXCalculator.from_force_terms.
+    ase_images = [
+        ase.Atoms("HHH", positions=np.asarray(init_band[i], dtype=np.float64)) for i in range(7)
+    ]
+    for img in ase_images:
+        img.calc = MLXCalculator.from_force_terms(term)
+    ase_neb = ASENEB(ase_images, k=5.0, climb=True, method="improvedtangent")
+    opt = ASEFIRE(ase_neb, dt=0.05, dtmax=0.2, maxstep=0.2, logfile=None)
+    ase_converged = opt.run(fmax=5e-4, steps=300)
+    assert ase_converged
+
+    ase_saddle_idx = 1 + int(np.argmax(ase_neb.energies[1:-1]))
+    ase_saddle_energy_ev = float(ase_neb.energies[ase_saddle_idx])
+    native_saddle_energy_ev = native.saddle_energy * KJ_PER_MOL_TO_EV
+    assert abs(native_saddle_energy_ev - ase_saddle_energy_ev) <= 5e-4
+
+    native_sad = np.asarray(native.images[native.saddle_index], dtype=np.float64)
+    ase_sad = ase_images[ase_saddle_idx].get_positions()
+    aligned = _kabsch_align(native_sad, ase_sad)
+    rmsd = float(np.sqrt(np.mean(np.sum((aligned - ase_sad) ** 2, axis=1))))
+    assert rmsd <= 0.01
+
+
+def test_kabsch_interpolation_proper_rotation_and_no_reflection():
+    chiral = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.2, 0.0, 0.0],
+            [0.2, 1.3, 0.1],
+            [0.3, 0.4, 1.5],
+        ],
+        dtype=np.float32,
+    )
+    # Apply a proper 90-degree rotation around z and a rigid translation.
+    rot_z = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rotated_shifted = chiral @ rot_z + np.array([5.0, -3.0, 2.0], dtype=np.float32)
+
+    aligned_band = np.asarray(
+        interpolate_neb_path(chiral, rotated_shifted, 5, align=True), dtype=np.float64
+    )
+    for img in aligned_band:
+        np.testing.assert_allclose(img, chiral, atol=1e-5)
+
+    # Reflecting z flips chirality (det = -1). Kabsch must keep det = +1.
+    reflected = chiral.copy()
+    reflected[:, 2] *= -1.0
+
+    def signed_volume(coords: np.ndarray) -> float:
+        return float(np.linalg.det(coords[1:] - coords[0]))
+
+    aligned_reflected = _kabsch_align(reflected.astype(np.float64), chiral.astype(np.float64))
+    assert signed_volume(reflected) * signed_volume(aligned_reflected) > 0.0
+    assert np.isclose(signed_volume(aligned_reflected), signed_volume(reflected), rtol=1e-6)
+
+
+def test_periodic_boundary_crossing_interpolation_and_neb():
+    box = 10.0
+    cell = Cell.cubic(box)
+
+    # Diatomic crossing the x = 10.0 periodic face with constant bond length 0.6.
+    reactant = np.array([[9.2, 5.0, 5.0], [9.8, 5.0, 5.0]], dtype=np.float32)
+    product = np.array([[0.2, 5.0, 5.0], [0.8, 5.0, 5.0]], dtype=np.float32)
+    band = interpolate_neb_path(reactant, product, 7, cell=cell)
+    band_np = np.asarray(band, dtype=np.float64)
+
+    for img in band_np:
+        direct_len = float(np.linalg.norm(img[1] - img[0]))
+        mic_len = float(
+            np.linalg.norm(np.asarray(cell.minimum_image(mx.array(img[1] - img[0])), np.float64))
+        )
+        assert abs(direct_len - 0.6) <= 1e-5
+        assert abs(mic_len - 0.6) <= 1e-5
+
+    # Step norms across adjacent images are uniform (1.0 / 6 * sqrt(2)).
+    step_norms = [float(np.linalg.norm(band_np[k + 1] - band_np[k])) for k in range(6)]
+    np.testing.assert_allclose(step_norms, step_norms[0], atol=1e-5)
+
+    # Full periodic NEB with LJ + periodic cosine barrier across box face vs interior.
+    lj = LennardJonesPotential(cutoff=3.0)
+    r_eq = 2.0 ** (1.0 / 6.0)
+    # Minima of 4-period cosine centered at x_barrier sit at x_barrier +/- 1.25.
+    # Place dimer along y (separated by r_eq) and translate center across x_barrier.
+    dy = 0.5 * r_eq
+
+    def make_pair(x_pos: float) -> np.ndarray:
+        return np.array(
+            [[x_pos % box, 5.0 - dy, 5.0], [x_pos % box, 5.0 + dy, 5.0]], dtype=np.float32
+        )
+
+    face_band = interpolate_neb_path(make_pair(-1.25), make_pair(1.25), 7, cell=cell)
+    mid_band = interpolate_neb_path(make_pair(3.75), make_pair(6.25), 7, cell=cell)
+
+    manager = NeighborListManager(cell=cell, cutoff=3.0, skin=0.5, check_interval=7)
+    cfg = NEBConfig(
+        spring_constant=10.0,
+        climb=True,
+        climb_after_steps=3,
+        force_tolerance=1e-3,
+        max_steps=200,
+    )
+    face_res = run_neb(
+        face_band,
+        [lj, PeriodicCosineBarrier(box_length=box, x_barrier=0.0)],
+        cell=cell,
+        neighbor_manager=manager,
+        config=cfg,
+    )
+    assert manager.check_interval == 7
+    assert manager.updates_since_check == 0
+
+    mid_res = run_neb(
+        mid_band,
+        [lj, PeriodicCosineBarrier(box_length=box, x_barrier=5.0)],
+        cell=cell,
+        config=cfg,
+    )
+
+    assert face_res.converged
+    assert mid_res.converged
+    assert abs(face_res.saddle_energy - mid_res.saddle_energy) <= 1e-3
+    assert abs(face_res.forward_barrier - mid_res.forward_barrier) <= 1e-3
+
+    # Returned coordinates are wrapped into [0, box).
+    wrapped_np = np.asarray(face_res.images, dtype=np.float64)
+    assert float(np.min(wrapped_np)) >= -1e-6
+    assert float(np.max(wrapped_np)) <= box + 1e-6
+
+    # Neighbor manager check_interval is restored even if a ForceTerm raises.
+    with pytest.raises(RuntimeError, match="boom"):
+        run_neb(face_band, _RaisingForceTerm(), cell=cell, neighbor_manager=manager)
+    assert manager.check_interval == 7
+    assert manager.updates_since_check == 0
+
+    # Triclinic cell minimum-image interpolation stays smooth across sheared faces.
+    triclinic = Cell.triclinic([[10.0, 0.0, 0.0], [3.0, 9.0, 0.0], [0.0, 0.0, 10.0]])
+    r_tri = np.array([[9.6, 4.5, 5.0], [10.2, 4.5, 5.0]], dtype=np.float32)
+    p_tri = np.array([[0.4, 4.5, 5.0], [1.0, 4.5, 5.0]], dtype=np.float32)
+    tri_band = np.asarray(interpolate_neb_path(r_tri, p_tri, 5, cell=triclinic), dtype=np.float64)
+    for img in tri_band:
+        assert abs(float(np.linalg.norm(img[1] - img[0])) - 0.6) <= 1e-5
+
+
+def test_idpp_avoids_steric_clash_relative_to_linear():
+    # Atom 3 swings around atom 0, passing 0.05 A from atom 0 under linear interpolation.
+    reactant = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [1.5, 1.5, 0.0],
+            [0.0, 1.2, 0.05],
+        ],
+        dtype=np.float32,
+    )
+    product = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [1.5, 1.5, 0.0],
+            [0.0, -1.2, 0.05],
+        ],
+        dtype=np.float32,
+    )
+
+    lin = np.asarray(
+        interpolate_neb_path(reactant, product, 9, method="linear", align=False),
+        dtype=np.float64,
+    )
+    idpp = np.asarray(
+        interpolate_neb_path(reactant, product, 9, method="idpp", align=False, idpp_max_steps=100),
+        dtype=np.float64,
+    )
+
+    def min_pair_distance(band: np.ndarray) -> float:
+        best = float("inf")
+        for img in band[1:-1]:
+            dist = np.linalg.norm(img[:, None, :] - img[None, :, :], axis=-1)
+            np.fill_diagonal(dist, np.inf)
+            best = min(best, float(np.min(dist)))
+        return best
+
+    lin_min = min_pair_distance(lin)
+    idpp_min = min_pair_distance(idpp)
+    assert lin_min < 0.1
+    assert idpp_min > 1.0
+    assert idpp_min > lin_min
+    np.testing.assert_allclose(idpp[0], reactant, atol=1e-6)
+    np.testing.assert_allclose(idpp[-1], product, atol=1e-6)
+
+    # Exact 0.0 A collinear midpoint overlap also separates cleanly under IDPP.
+    exact_r = reactant.copy()
+    exact_p = product.copy()
+    exact_r[3, 2] = 0.0
+    exact_p[3, 2] = 0.0
+    idpp_exact = np.asarray(
+        interpolate_neb_path(exact_r, exact_p, 5, method="idpp", align=False, idpp_max_steps=100),
+        dtype=np.float64,
+    )
+    assert np.isfinite(idpp_exact).all()
+    assert min_pair_distance(idpp_exact) > 0.8
+
+    # Periodic IDPP resolves the same clash when the scaffold sits across a box face.
+    cell = Cell.cubic(10.0)
+    shift = np.array([9.5, 5.0, 5.0], dtype=np.float32)
+    r_pbc = np.asarray(cell.wrap(mx.array(reactant + shift)), dtype=np.float32)
+    p_pbc = np.asarray(cell.wrap(mx.array(product + shift)), dtype=np.float32)
+    idpp_pbc = np.asarray(
+        interpolate_neb_path(r_pbc, p_pbc, 7, cell=cell, method="idpp", idpp_max_steps=100),
+        dtype=np.float64,
+    )
+    min_pbc = float("inf")
+    for img in idpp_pbc[1:-1]:
+        diff = img[:, None, :] - img[None, :, :]
+        mic = np.asarray(cell.minimum_image(mx.array(diff)), dtype=np.float64)
+        dist = np.linalg.norm(mic, axis=-1)
+        np.fill_diagonal(dist, np.inf)
+        min_pbc = min(min_pbc, float(np.min(dist)))
+    assert min_pbc > 1.0
+
+
+def test_climb_does_not_prematurely_converge_before_climb_after_steps():
+    # On V(x) = (x^2 - 1)^2, endpoints at x = -1.0 and x = 1.4 with interior
+    # image at x = 0.2 have d_plus == d_minus == 1.2 and F_perp == 0, so the
+    # regular non-climbing NEB force is identically 0 at step 0 even though
+    # x = 0.2 is NOT the saddle (x = 0.0).
+    band = np.array(
+        [[[-1.0, 0.0, 0.0]], [[0.2, 0.0, 0.0]], [[1.4, 0.0, 0.0]]],
+        dtype=np.float32,
+    )
+    term = DoubleWell1D()
+
+    too_short = run_neb(
+        band,
+        term,
+        config=NEBConfig(climb=True, climb_after_steps=5, force_tolerance=1e-3, max_steps=3),
+    )
+    assert not too_short.converged
+    assert too_short.convergence_reason == "max_steps"
+    assert too_short.steps == 3
+
+    full = run_neb(
+        band,
+        term,
+        config=NEBConfig(climb=True, climb_after_steps=5, force_tolerance=1e-4, max_steps=150),
+    )
+    assert full.converged
+    assert full.convergence_reason == "force_tolerance"
+    assert full.steps >= 5
+    saddle_x = float(np.asarray(full.images[full.saddle_index])[0, 0])
+    assert abs(saddle_x) <= 1e-3
+    assert abs(full.saddle_energy - 1.0) <= 1e-4
+
+    # When climb=False, regular NEB is allowed to converge immediately at step 0.
+    non_climb = run_neb(
+        band,
+        term,
+        config=NEBConfig(climb=False, climb_after_steps=5, force_tolerance=1e-3, max_steps=3),
+    )
+    assert non_climb.converged
+    assert non_climb.convergence_reason == "force_tolerance"
+    assert non_climb.steps == 0
+
+
+def test_non_finite_force_term_never_reports_converged():
+    band = np.array(
+        [[[-1.0, 0.0, 0.0]], [[0.0, 0.0, 0.0]], [[1.0, 0.0, 0.0]]],
+        dtype=np.float32,
+    )
+
+    res_init = run_neb(band, _NaNOnCallForceTerm(fail_after=0), config=NEBConfig(max_steps=10))
+    assert not res_init.converged
+    assert res_init.convergence_reason == "non_finite"
+    assert res_init.steps == 0
+
+    # Fail after initial 2 endpoints + 1 interior image (on step 1).
+    res_step = run_neb(band, _NaNOnCallForceTerm(fail_after=3), config=NEBConfig(max_steps=10))
+    assert not res_step.converged
+    assert res_step.convergence_reason == "non_finite"
+
+
+def test_neb_config_and_input_validation():
+    # Bool rejection on numeric config arguments.
+    for kwarg in (
+        {"spring_constant": True},
+        {"climb_after_steps": True},
+        {"force_tolerance": True},
+        {"max_steps": False},
+        {"dt_init": True},
+        {"dt_max": True},
+        {"max_move": True},
+    ):
+        with pytest.raises(ValueError):
+            NEBConfig(**kwarg)
+
+    # Non-bool rejection on boolean config arguments.
+    with pytest.raises(TypeError):
+        NEBConfig(climb=1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        NEBConfig(record_history=0)  # type: ignore[arg-type]
+
+    # Non-finite, non-positive, negative, and ordering checks.
+    for kwarg in (
+        {"spring_constant": 0.0},
+        {"spring_constant": -1.0},
+        {"spring_constant": float("nan")},
+        {"spring_constant": float("inf")},
+        {"force_tolerance": 0.0},
+        {"force_tolerance": float("nan")},
+        {"max_steps": -1},
+        {"max_steps": 2.5},
+        {"climb_after_steps": -1},
+        {"dt_init": 0.0},
+        {"dt_max": float("inf")},
+        {"dt_init": 0.6, "dt_max": 0.5},
+        {"max_move": -0.1},
+    ):
+        with pytest.raises(ValueError):
+            NEBConfig(**kwarg)
+
+    valid_a = np.zeros((2, 3), dtype=np.float32)
+    valid_b = np.ones((2, 3), dtype=np.float32)
+
+    # interpolate_neb_path validation.
+    with pytest.raises(ValueError, match="n_images"):
+        interpolate_neb_path(valid_a, valid_b, 2)
+    with pytest.raises(ValueError, match="n_images"):
+        interpolate_neb_path(valid_a, valid_b, True)
+    with pytest.raises(ValueError, match="unknown interpolation method"):
+        interpolate_neb_path(valid_a, valid_b, 5, method="cubic")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="align"):
+        interpolate_neb_path(valid_a, valid_b, 5, align=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="idpp_max_steps"):
+        interpolate_neb_path(valid_a, valid_b, 5, idpp_max_steps=-1)
+    with pytest.raises(ValueError, match="same shape"):
+        interpolate_neb_path(valid_a, np.ones((3, 3), dtype=np.float32), 5)
+    with pytest.raises(ValueError, match="finite"):
+        bad = valid_a.copy()
+        bad[0, 0] = np.nan
+        interpolate_neb_path(bad, valid_b, 5)
+    with pytest.raises(ValueError, match="finite"):
+        bad_inf = valid_b.copy()
+        bad_inf[0, 1] = np.inf
+        interpolate_neb_path(valid_a, bad_inf, 5)
+    with pytest.raises(ValueError, match="boolean"):
+        interpolate_neb_path(np.ones((2, 3), dtype=bool), valid_b, 5)
+
+    # run_neb validation.
+    term = DoubleWell1D()
+    with pytest.raises(ValueError, match="at least 3 images"):
+        run_neb(np.zeros((2, 1, 3), dtype=np.float32), term)
+    with pytest.raises(ValueError, match="shape"):
+        run_neb(np.zeros((3, 3), dtype=np.float32), term)
+    with pytest.raises(ValueError, match="at least one atom"):
+        run_neb(np.zeros((3, 0, 3), dtype=np.float32), term)
+    with pytest.raises(ValueError, match="finite"):
+        nan_band = np.zeros((3, 1, 3), dtype=np.float32)
+        nan_band[1, 0, 0] = np.nan
+        run_neb(nan_band, term)
+    with pytest.raises(ValueError, match="force_terms"):
+        run_neb(np.zeros((3, 1, 3), dtype=np.float32), [])
+    with pytest.raises(TypeError, match="NEBConfig"):
+        run_neb(np.zeros((3, 1, 3), dtype=np.float32), term, config={})  # type: ignore[arg-type]
