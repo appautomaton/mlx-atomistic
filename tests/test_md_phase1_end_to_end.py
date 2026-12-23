@@ -14,7 +14,7 @@ from mlx_atomistic.md import (
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.protocols import validate_md_protocol_request
 
-pytestmark = [pytest.mark.slow, pytest.mark.integration]
+pytestmark = pytest.mark.integration
 
 
 class _AnchoredWaterFixture:

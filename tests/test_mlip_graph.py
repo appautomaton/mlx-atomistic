@@ -142,11 +142,15 @@ def structures():
     }
 
 
-@pytest.mark.parametrize("radii", [(7.5, 0.5), (8.0, 0.5), (8.5, 0.0)], ids=["xs", "s", "m"])
-@pytest.mark.parametrize("name", structures())
-def test_edges_match_brute_force(name, radii):
+# Every structure uses the PET-MAD-XS radii. The S and M radii need one structure each,
+# because the search range depends on the sum of cutoff and skin alone.
+@pytest.mark.parametrize(
+    ("name", "cutoff", "skin"),
+    [(name, 7.5, 0.5) for name in structures()]
+    + [("strongly skewed", 8.0, 0.5), ("triclinic", 8.5, 0.0)],
+)
+def test_edges_match_brute_force(name, cutoff, skin):
     x, h, pbc = structures()[name]
-    cutoff, skin = radii
     graph = build_candidate_graph(x, h, cutoff=cutoff, skin=skin, pbc=pbc)
     assert graph_edges(graph, x, h) == brute_force_edges(x, h, pbc, cutoff + skin)
     assert_consistent(graph, x, h)

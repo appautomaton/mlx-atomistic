@@ -738,6 +738,7 @@ def test_dense_trajectory_npz_and_mixed_format_skip_coordinates(tmp_path: Path) 
         paired.main(["--single-seed-dir", str(s7), "--start-step", "30000"])
 
 
+@pytest.mark.data
 @pytest.mark.skipif(
     not SEED7_PILOT_DIR.is_dir(),
     reason=f"Optional local seed-7 pilot fixture unavailable at {SEED7_PILOT_DIR}",

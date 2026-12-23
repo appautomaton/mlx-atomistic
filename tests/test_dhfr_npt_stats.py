@@ -503,6 +503,7 @@ def test_read_only_npz_never_indexes_coordinates(tmp_path: Path) -> None:
     assert ds["constraint_provenance"] == "unavailable_in_openmm_trajectory_npz"
 
 
+@pytest.mark.data
 def test_historical_dhfr_runs_reproduce_comparison_and_coordinator_figures(
     tmp_path: Path,
 ) -> None:
@@ -722,6 +723,7 @@ def test_scalars_v1_loader_rejects_bad_sentinels_and_schema(tmp_path: Path) -> N
         stats.load_dhfr_scalars_npz(bad_schema)
 
 
+@pytest.mark.data
 def test_real_smoke_scalars_v1_read_only() -> None:
     if not SMOKE_SCALARS_ROOT.is_dir():
         pytest.skip(f"Smoke scalars inputs unavailable at {SMOKE_SCALARS_ROOT}")

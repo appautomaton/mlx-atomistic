@@ -6,6 +6,7 @@ Metal and needs ``--run-gpu`` and ``MLX_ENABLE_TF32=0``. All limits were written
 first run. Run with ``-s`` to print the measured values.
 """
 
+import functools
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -89,6 +90,9 @@ CASES = [
     ("dynamic", True),
 ]
 CASE_IDS = [f"{arm}-{'full' if reciprocal else 'direct'}" for arm, reciprocal in CASES]
+# The length unit only scales the coupling, so one nanometer case is enough. The control
+# arm has no coupling, and ``test_control_arm_is_the_mechanical_term`` compares it exactly.
+FP64_CASES = [(arm, reciprocal, 1.0) for arm, reciprocal in CASES[1:]] + [("dynamic", True, 0.1)]
 
 
 @pytest.fixture(scope="module")
@@ -139,6 +143,24 @@ def frozen():
     return charges - charges.mean()
 
 
+@pytest.fixture(scope="module")
+def oracle(synthetic, solute):
+    """Return the FP64 model, evaluated once for each solute geometry.
+
+    A finite difference moves one atom at a time. Moving water leaves the model input
+    unchanged, and every arm and both Ewald settings use the same solute geometries.
+    """
+
+    _, _, raw, state = synthetic
+
+    @functools.cache
+    def evaluate(coordinates: bytes):
+        molecule = np.frombuffer(coordinates).reshape(-1, 3)
+        return tensornet2_resp_numpy_forward(raw, state, solute[1], molecule)
+
+    return lambda molecule: evaluate(np.asarray(molecule, dtype=np.float64).tobytes())
+
+
 def _model(synthetic, solute, **overrides):
     settings = {"coulomb_cutoff": None, "remove_ref_energy": True, **overrides}
     return AceFFForceTerm(synthetic[1], synthetic[0], solute[1], **settings)
@@ -186,25 +208,25 @@ def _potential(positions, box, solute, charges, reciprocal):
 # --- Contract ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("length", [1.0, 0.1], ids=["angstrom", "nanometer"])
-@pytest.mark.parametrize(("arm", "reciprocal"), CASES, ids=CASE_IDS)
-def test_energy_and_forces_match_fp64(synthetic, solute, system, frozen, arm, reciprocal, length):
-    _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length)
+@pytest.mark.parametrize(("arm", "reciprocal", "length"), FP64_CASES)
+def test_energy_and_forces_match_fp64(
+    synthetic, oracle, solute, system, frozen, arm, reciprocal, length
+):
+    _check_fp64(synthetic, oracle, solute, system, frozen, arm, reciprocal, length)
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("length", [1.0, 0.1], ids=["angstrom", "nanometer"])
 @pytest.mark.parametrize(("arm", "reciprocal"), CASES, ids=CASE_IDS)
 def test_gate_r5_metal_energy_and_forces_match_fp64(
-    synthetic, solute, system, frozen, arm, reciprocal, length, monkeypatch
+    synthetic, oracle, solute, system, frozen, arm, reciprocal, length, monkeypatch
 ):
     require_strict_fp32()
     with metal_device(monkeypatch):
-        _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length)
+        _check_fp64(synthetic, oracle, solute, system, frozen, arm, reciprocal, length)
 
 
-def _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length):
-    _, _, raw, state = synthetic
+def _check_fp64(synthetic, oracle, solute, system, frozen, arm, reciprocal, length):
     stored = (length * system[0]).astype(np.float32)
     options = {"static_charges": frozen} if arm == "static" else {}
     options["include_reciprocal"] = reciprocal
@@ -215,7 +237,7 @@ def _check_fp64(synthetic, solute, system, frozen, arm, reciprocal, length):
     start[ACTIVE] = _molecule(solute, start)
 
     def reference(positions):
-        model, charges = tensornet2_resp_numpy_forward(raw, state, solute[1], positions[ACTIVE])
+        model, charges = oracle(positions[ACTIVE])
         used = {"control": system[1][ACTIVE], "static": frozen, "dynamic": charges[:, -1]}[arm]
         potential = _potential(positions, BOX, ACTIVE, system[1], reciprocal)
         return EV * model.item(), float((used - system[1][ACTIVE]) @ potential)

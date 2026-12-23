@@ -22,7 +22,7 @@ uv run --locked --no-default-groups --group test ruff check src tests scripts
 uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
 uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py --check
 uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py
-uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
+uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
 uv build --out-dir "$RELEASE_DIST"
 uv run --no-project --with twine twine check "$RELEASE_DIST"/*
@@ -78,6 +78,6 @@ PyPI Trusted Publishing is configured for:
 
 Publishing runs when a GitHub release whose tag matches `v<version>` in
 `pyproject.toml` is published. The workflow builds the distributions, runs
-`ruff`, package boundary tests, `gen_api_docs.py`, `twine check`,
+`ruff`, the CPU test suite without `slow` tests, `gen_api_docs.py`, `twine check`,
 `check_dist_contents.py`, and an isolated wheel import smoke before publishing
 to PyPI.

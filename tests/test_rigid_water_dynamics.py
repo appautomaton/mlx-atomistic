@@ -124,10 +124,10 @@ def _displacement(reference, predicted, masses, constraints):
     )
 
 
-@pytest.mark.parametrize("dt", [0.0005, 0.00025])
-def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin(dt):
+def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin():
     """Without the RATTLE impulse this water lost 31% of its energy per ps at 0.5 fs."""
 
+    dt = 0.0005
     steps = round(0.25 / dt)
     offset = WATER - (MASSES[:, None] * WATER).sum(axis=0) / MASSES.sum()
     # Spin about the symmetry axis and tilt it so that all components take part.
@@ -163,8 +163,10 @@ def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin(dt):
 STEP_LIMIT = 1.0e-4
 
 
-@pytest.mark.parametrize("dt", [0.0005, 0.00025])
-def test_free_waters_do_not_heat(dt):
+def test_free_waters_do_not_heat():
+    # Position rounding becomes a velocity error divided by the time step, so the
+    # smallest step is the most sensitive one.
+    dt = 0.00025
     positions, velocities, masses, constraints = _waters(749)
     result = _run(
         "nve",

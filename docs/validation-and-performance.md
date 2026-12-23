@@ -105,7 +105,7 @@ For routine local development:
 
 ```bash
 uv run --locked --no-default-groups --group test ruff check src tests scripts
-uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
+uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
 uv run python -m mlx_atomistic.benchmarks.validation_gauntlet --json
 uv run python -m mlx_atomistic.benchmarks.stability --sizes 16 --steps 2 --bonded-steps 2 --dt-values 0.001 --json
 ```

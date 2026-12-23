@@ -645,7 +645,6 @@ def test_timeout_cleanup_leaves_no_completed_checkpoint(tmp_path):
     assert not list(tmp_path.glob(".timeout.tmp-*"))
 
 
-@pytest.mark.slow
 def test_timeout_cleanup_kills_child_and_publishes_no_checkpoint(tmp_path):
     from mlx_atomistic.benchmarks.dft_runtime_core import supervise_full_scf_worker
 
@@ -1223,7 +1222,6 @@ def test_legacy_restart_is_not_reinterpreted_as_periodic_resume(tmp_path):
         )
 
 
-@pytest.mark.slow
 def test_dft_artifacts_cli_serialization_is_read_only_and_json_stable(tmp_path):
     _, _, _, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
     context_path = tmp_path / "execution-context.json"

@@ -13,11 +13,14 @@ jobs:
     # manylinux_2_39 (glibc >= 2.39) floor, builds the pure-Python py3-none-any
     # wheel cleanly, and runs the isolated wheel import smoke on mlx-cpu.
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
@@ -39,8 +42,12 @@ jobs:
           uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
           uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py --check
 
-      - name: Hosted package boundary tests
-        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest tests/test_runtime_boundaries.py
+      # A release can point at any commit, so the build does not trust an earlier CI run.
+      - name: CPU test suite (not slow)
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
 
       - name: Generate API documentation
         run: uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py

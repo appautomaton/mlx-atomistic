@@ -384,6 +384,7 @@ def test_cross_series_and_hash_failures(tmp_path: Path):
         )
 
 
+@pytest.mark.data
 def test_repo_relative_archive_read_only_if_present():
     repo_root = Path(__file__).resolve().parents[1]
     archive_dir = repo_root / "results" / "archive-a6f1022" / "mgo-iso-cutoff-probe-a6f1022"

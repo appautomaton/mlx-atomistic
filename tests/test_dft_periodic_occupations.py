@@ -184,7 +184,6 @@ def test_periodic_scf_smearing_supports_odd_electron_count_and_forces():
     assert np.all(np.isfinite(np.asarray(force.forces)))
 
 
-@pytest.mark.slow
 def test_fcc_aluminum_smoke_exercises_weighted_metallic_occupations():
     lattice_bohr = 7.65
     fractional_positions = np.asarray(

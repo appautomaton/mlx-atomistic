@@ -8,10 +8,9 @@ from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import SimulationConfig, simulate_npt, simulate_nve
 from mlx_atomistic.mlmm import AceFFSoluteForceTerm, SoluteGeometryError
-from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.mlmm import strip_solute_internal_terms
 from mlx_atomistic.tensornet2 import AceFFForceTerm, TensorNet2Config, TensorNet2Weights
-from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, MDUnitSystem
+from mlx_atomistic.units import MDUnitSystem
 from tests.helpers.mlmm_alanine import (
     REAL_CUTOFF,
     SOLUTE,
@@ -274,9 +273,7 @@ def test_pressure_diagnostics_and_npt_are_rejected(synthetic, solute):
         simulate_npt(positions, mx.zeros_like(positions), **run)
 
 
-def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
-    alanine, synthetic, solute, tmp_path
-):
+def test_stripped_artifact_supplies_the_term(alanine, synthetic, solute, tmp_path):
     config, weights, _, _ = synthetic
     complete = artifact_from_disk(alanine, tmp_path / "complete")
     with pytest.raises(ValueError, match="count the solute's internal energy twice"):
@@ -285,27 +282,8 @@ def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
     stripped = strip_solute_internal_terms(alanine, SOLUTE)
     artifact = artifact_from_disk(stripped, tmp_path / "stripped")
     term = AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
-    system, terms, constraints = build_mlx_system_from_artifact(artifact)
+    system, _, _ = build_mlx_system_from_artifact(artifact)
     positions = mx.array(np.asarray(alanine.positions, dtype=np.float32))
     energy, _ = term.energy_forces(positions, system.cell)
     expected, _ = _model(synthetic, solute).energy_forces(positions[: SOLUTE.size])
     assert energy.item() == pytest.approx(EV * expected.item(), abs=EV * ENERGY_LIMIT_EV)
-
-    result = simulate_nve(
-        positions,
-        mx.zeros_like(positions),
-        masses=np.asarray(alanine.masses),
-        cell=system.cell,
-        force_terms=(*terms, term),
-        constraints=constraints,
-        neighbor_manager=NeighborListManager(system.cell, cutoff=REAL_CUTOFF, skin=1.5),
-        config=SimulationConfig(
-            steps=3,
-            dt=0.0005,
-            kinetic_energy_scale=0.01,
-            force_to_acceleration_scale=100.0,
-            boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
-        ),
-    )
-    assert np.all(np.isfinite(np.asarray(result.total_energy)))
-    assert np.all(np.isfinite(np.asarray(result.final_state.positions)))

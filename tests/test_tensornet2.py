@@ -757,7 +757,7 @@ def test_aceff_force_term_and_minimization():
     assert float(np.asarray(res_sd.energy)) <= float(np.asarray(e_init)) + 1e-6
 
 
-def test_zero_item_calls_and_mx_compile_compatibility():
+def test_energy_and_forces_trace_without_host_reads():
     src_path = Path(__file__).resolve().parent.parent / "src" / "mlx_atomistic" / "tensornet2.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     item_calls = [
@@ -769,28 +769,32 @@ def test_zero_item_calls_and_mx_compile_compatibility():
     ]
     assert item_calls == [], f"Found .item() calls at lines {item_calls}"
 
+    term, positions = _compile_case()
+    # Tracing fails on any host read. MLX compiles kernels only when a result is
+    # evaluated, so this check needs none of the 109 C++ kernels.
+    energy, forces = mx.compile(term.energy_forces)(positions)
+    assert energy.shape == ()
+    assert forces.shape == positions.shape
+
+
+def _compile_case() -> tuple[AceFFForceTerm, mx.array]:
     config = _make_config(
         embedding_dimension=8, num_layers=1, num_rbf=6, q_dim=2, q_weights=(0.5, 0.5)
     )
     weights = TensorNet2Weights.from_state_dict(_make_state_dict(config, seed=71), config)
-    z, pos = _sample_molecule()
-    z_mx = mx.array(z[None, :])
-    pos_mx = mx.array(pos[None, ...])
-    q_mx = mx.array([0.0], dtype=mx.float32)
-    mask_mx = mx.ones((1, len(z)), dtype=mx.bool_)
+    atomic_numbers, positions = _sample_molecule()
+    return AceFFForceTerm(weights, config, atomic_numbers), mx.array(positions)
 
-    @mx.compile
-    def compiled_forward(coords: mx.array) -> tuple[mx.array, mx.array]:
-        return _forward_interaction_and_charges(
-            weights, config, z_mx, coords, q_mx, mask_mx, None, 1.0
-        )
 
-    e_eager, q_eager = _forward_interaction_and_charges(
-        weights, config, z_mx, pos_mx, q_mx, mask_mx, None, 1.0
-    )
-    e_comp, q_comp = compiled_forward(pos_mx)
-    np.testing.assert_allclose(np.asarray(e_comp), np.asarray(e_eager), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(q_comp), np.asarray(q_eager), atol=1e-5)
+@pytest.mark.slow  # compiles 109 C++ kernels when the MLX kernel cache is empty
+def test_compiled_energy_and_forces_match_eager_evaluation():
+    term, positions = _compile_case()
+    expected_energy, expected_forces = term.energy_forces(positions)
+    energy, forces = mx.compile(term.energy_forces)(positions)
+    np.testing.assert_allclose(np.asarray(energy), np.asarray(expected_energy), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(forces), np.asarray(expected_forces), atol=1e-5)
+    charges = mx.compile(term.charges)(positions)
+    np.testing.assert_allclose(np.asarray(charges), np.asarray(term.charges(positions)), atol=1e-5)
 
 
 def test_aceff_v2_checkpoint_schema_compatibility():

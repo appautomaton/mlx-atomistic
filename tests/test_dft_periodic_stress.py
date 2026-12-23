@@ -314,7 +314,6 @@ def test_periodic_stress_config_fails_closed():
         PeriodicStressConfig(reuse_scf_state=1)  # type: ignore[arg-type]
 
 
-@pytest.mark.slow
 def test_frozen_variational_stress_uses_one_real_base_scf():
     from mlx_atomistic.dft._periodic_analytic_stress import (
         _PeriodicAnalyticStressGraph,

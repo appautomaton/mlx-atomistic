@@ -1123,6 +1123,7 @@ docs = [
     { name = "griffe" },
 ]
 test = [
+    { name = "ase" },
     { name = "pytest" },
     { name = "pytest-cov" },
     { name = "pytest-xdist" },
@@ -1158,6 +1159,7 @@ provides-extras = ["notebook", "prep", "viz"]
 [package.metadata.requires-dev]
 docs = [{ name = "griffe", specifier = ">=1.5" }]
 test = [
+    { name = "ase", specifier = ">=3.24" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-cov", specifier = ">=5" },
     { name = "pytest-xdist", specifier = ">=3" },

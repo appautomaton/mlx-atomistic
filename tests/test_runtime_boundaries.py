@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import functools
 import importlib.metadata as metadata
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -73,29 +75,37 @@ def _python_files(root: Path, excluded_parts: set[str] | None = None) -> list[Pa
     )
 
 
-def _import_modules(path: Path) -> set[str]:
+@functools.cache
+def _syntax_nodes(path: Path) -> tuple[ast.AST, ...]:
+    """Keep the imports and constants of a file, the only nodes these tests read."""
     tree = ast.parse(path.read_text(), filename=str(path))
+    kinds = (ast.Import, ast.ImportFrom, ast.Constant)
+    return tuple(node for node in ast.walk(tree) if isinstance(node, kinds))
+
+
+@functools.cache
+def _import_modules(path: Path) -> frozenset[str]:
     modules: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _syntax_nodes(path):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module)
             modules.update(f"{node.module}.{alias.name}" for alias in node.names)
-    return modules
+    return frozenset(modules)
 
 
 def _import_roots(path: Path) -> set[str]:
     return {module.split(".", maxsplit=1)[0] for module in _import_modules(path)}
 
 
-def _string_literals(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(), filename=str(path))
-    return [
+@functools.cache
+def _string_literals(path: Path) -> tuple[str, ...]:
+    return tuple(
         node.value
-        for node in ast.walk(tree)
+        for node in _syntax_nodes(path)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    ]
+    )
 
 
 def _resolve_dependency_group(groups: dict, name: str, seen: set[str] | None = None) -> set[str]:
@@ -675,12 +685,44 @@ def test_runtime_boundary_docs_label_reference_surfaces():
     assert "generated MLX and OpenMM reference outputs are ignored" in gitignore
 
 
+def _workflow_jobs(workflow: str) -> tuple[str, str]:
+    """Split the CI workflow into its pull-request job and its full job."""
+    fast, full = workflow.split("\n  full:\n")
+    return fast.split("\n  fast:\n")[1], full
+
+
+def _pytest_command(job: str) -> str:
+    """Return the single pytest command of a CI job."""
+    (command,) = re.findall(r"run: (uv run .* python -m pytest.*)", job)
+    return command
+
+
 def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     testing_doc = (ROOT / "docs/testing.md").read_text()
     agents_doc = (ROOT / "AGENTS.md").read_text()
 
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    fast, full = _workflow_jobs(workflow)
+
+    # The documented commands must be the ones that CI runs.
+    fast_command = _pytest_command(fast)
+    assert '-m "not slow"' in fast_command
+    assert "-n 4 --dist loadfile -rs --durations=25" in fast_command
+    assert fast_command in testing_doc
+    full_command = _pytest_command(full)
+    assert "not slow" not in full_command
+    assert "--cov=mlx_atomistic" in full_command
+    assert full_command in testing_doc
+    assert not re.search(r"--run-(?:reference|data|gpu|perf)", workflow)
+    for job in (fast, full):
+        assert "runs-on: ubuntu-24.04" in job
+        assert "MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache" in job
+        assert "path: ${{ runner.temp }}/mlx-cpu-cache" in job
+    for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        assert f'{variable}: "1"' in fast
+        assert f"{variable}=1" in testing_doc
+    assert "MLX_CPU_CACHE_DIR" in testing_doc
     assert "ubuntu-24.04" in testing_doc
-    assert 'pytest -m "not slow"' in testing_doc
     assert "--run-reference" in testing_doc
     assert "--run-data" in testing_doc
     assert "--run-perf" in testing_doc

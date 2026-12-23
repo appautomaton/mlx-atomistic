@@ -54,19 +54,51 @@ jobs:
       - name: API docs drift check
         run: uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py
 
+      # The release workflow runs the same archive checks. Running them here finds a
+      # packaging error before a release is published.
+      - name: Build and check the package distributions
+        run: |
+          uv build
+          uv run --no-project --with twine twine check dist/*
+          uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py dist/*
+
       - name: Exercise the core wheel without optional extras
         run: |
-          uv build --wheel
           uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
+
+      # On CPU, MLX compiles one C++ kernel for each new mx.compile graph and stores it
+      # on disk. An empty cache costs more than a minute. File names come from the graph,
+      # so an entry from older sources is unused but never wrong.
+      - name: Read the MLX version
+        id: mlx
+        run: |
+          version=$(uv run --locked --no-default-groups --extra prep --group test python -c 'from importlib.metadata import version; print(version("mlx"))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache MLX CPU kernels
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/mlx-cpu-cache
+          key: mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-fast-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
+          restore-keys: |
+            mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-fast-
+            mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-
+            mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-
 
       # CPU-first correctness gate. Linux runners install mlx-cpu (via the cpu
       # extra), the headless CPU backend, so the suite runs with no GPU and no
       # Metal. The macOS Metal build aborts in a GPU-less VM (ml-explore/mlx#3148),
       # which is why CI runs on Linux. The slow marker is excluded to keep the
       # lane fast. The gpu, reference, and data tests skip unless their opt-in
-      # flags are passed, so this lane never needs the engines either.
+      # flags are passed, so this lane never needs the engines either. The runner has
+      # four vCPUs, so each of the four workers gets one BLAS and one OpenMP thread. Each file
+      # stays on one worker, which keeps its module fixtures and caches in one process.
       - name: CPU test suite (not slow)
-        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
+        env:
+          MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs --durations=25
 
   full:
     # Comprehensive scheduled and manual run: the entire CPU suite including slow
@@ -92,5 +124,28 @@ jobs:
       - name: Install package test environment
         run: uv sync --locked --no-default-groups --extra prep --group test
 
+      # On CPU, MLX compiles one C++ kernel for each new mx.compile graph and stores it
+      # on disk. An empty cache costs more than a minute. File names come from the graph,
+      # so an entry from older sources is unused but never wrong.
+      - name: Read the MLX version
+        id: mlx
+        run: |
+          version=$(uv run --locked --no-default-groups --extra prep --group test python -c 'from importlib.metadata import version; print(version("mlx"))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Cache MLX CPU kernels
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/mlx-cpu-cache
+          key: mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-full-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
+          restore-keys: |
+            mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-full-
+            mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-
+            mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-
+
+      # One process runs every test in file order. This also finds tests that pass only
+      # because the pull-request lane spreads them over four workers.
       - name: Full CPU suite with coverage
-        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
+        env:
+          MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache
+        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -rs --durations=25 --cov=mlx_atomistic --cov-report=term-missing
