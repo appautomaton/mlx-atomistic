@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -109,6 +110,8 @@ class PDBAtom:
     element: str
     position: np.ndarray
     record: str
+    occupancy: float | None = None
+    b_factor: float | None = None
 
     @property
     def residue_key(self) -> tuple[str, int, str, str]:
@@ -182,6 +185,19 @@ def _parse_conect_serials(line: str) -> list[int]:
         return [parse_pdb_int_hybrid36(tok) for tok in tokens]
 
 
+def _parse_optional_pdb_float(column_slice: str) -> float | None:
+    """Parse a finite float from a fixed-width PDB column slice."""
+
+    text = column_slice.strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def parse_pdb(path: str | Path) -> tuple[list[PDBAtom], set[tuple[int, int]]]:
     """Parse the atom records and CONECT bonds needed by the pocket workflow."""
 
@@ -220,6 +236,8 @@ def parse_pdb(path: str | Path) -> tuple[list[PDBAtom], set[tuple[int, int]]]:
                     dtype=np.float32,
                 ),
                 record=record,
+                occupancy=_parse_optional_pdb_float(line[54:60]),
+                b_factor=_parse_optional_pdb_float(line[60:66]),
             )
             atoms.append(atom)
         elif record == "CONECT":

@@ -2517,6 +2517,102 @@ class VelocityVerlet:
         )
 
 
+@dataclass(frozen=True)
+class ForwardEuler:
+    """Explicit first-order forward Euler integrator for stability diagnostics.
+
+    Forward Euler is non-symplectic and intended strictly for
+    integrator-stability diagnostics rather than production molecular dynamics
+    trajectories. On a harmonic oscillator with angular frequency ``omega``,
+    discrete total energy grows by ``1 + (omega * dt) ** 2`` per step.
+
+    Args:
+        dt: Integration time step. Must be finite and positive.
+    """
+
+    dt: float
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.dt) or self.dt <= 0.0:
+            msg = "dt must be finite and positive"
+            raise ValueError(msg)
+
+    def step(
+        self,
+        positions: mx.array,
+        velocities: mx.array,
+        masses: mx.array,
+        potential: ForceTerm,
+        *,
+        cell: Cell | None = None,
+        forces: mx.array | None = None,
+        pairs: object | None = None,
+        force_to_acceleration_scale: float = 1.0,
+    ) -> StepState:
+        """Advance one explicit forward Euler diagnostic step.
+
+        Args:
+            positions: Current coordinates, shape ``(n_particles, 3)``.
+            velocities: Current velocities, shape ``(n_particles, 3)``.
+            masses: Per-particle masses, shape ``(n_particles,)``.
+            potential: Force model providing ``energy_forces``.
+            cell: Optional periodic cell. Positions are wrapped into it when
+                given. Defaults to ``None``.
+            forces: Optional forces at the current positions to skip a
+                recompute. ``None`` evaluates them from ``potential``.
+                Defaults to ``None``.
+            pairs: Optional neighbor or pair structure passed to ``potential``.
+                Defaults to ``None``.
+            force_to_acceleration_scale: Multiplicative factor converting
+                ``forces / masses`` into coordinate-unit acceleration.
+                Defaults to ``1.0`` (reduced units).
+
+        Returns:
+            The `StepState` after one forward Euler step with updated
+            positions, velocities, forces, potential energy, and kinetic
+            energy.
+
+        Raises:
+            ValueError: If ``force_to_acceleration_scale`` is not finite and
+                positive.
+        """
+
+        if not np.isfinite(force_to_acceleration_scale) or force_to_acceleration_scale <= 0.0:
+            msg = "force_to_acceleration_scale must be finite and positive"
+            raise ValueError(msg)
+
+        positions = as_mx_array(positions)
+        velocities = as_mx_array(velocities)
+        masses = as_mx_array(masses)
+        if forces is None:
+            _, forces = potential.energy_forces(positions, cell, pairs=pairs)
+        else:
+            forces = as_mx_array(forces)
+
+        acceleration = force_to_acceleration_scale * forces / masses[:, None]
+        next_positions = positions + self.dt * velocities
+        if cell is not None:
+            next_positions = cell.wrap(next_positions)
+        next_velocities = velocities + self.dt * acceleration
+
+        potential_energy, next_forces = potential.energy_forces(
+            next_positions,
+            cell,
+            pairs=pairs,
+        )
+        return StepState(
+            positions=next_positions,
+            velocities=next_velocities,
+            forces=next_forces,
+            potential_energy=potential_energy,
+            kinetic_energy=kinetic_energy(
+                next_velocities,
+                masses,
+                kinetic_energy_scale=1.0 / force_to_acceleration_scale,
+            ),
+        )
+
+
 def simulate(
     positions,
     velocities,
