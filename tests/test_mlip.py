@@ -354,6 +354,25 @@ def test_non_periodic_validation_and_single_active_atom():
     np.testing.assert_allclose(energy, 8.0)
     np.testing.assert_array_equal(forces, np.zeros((2, 3)))
 
+    class _SpeciesCutoffModel:
+        class _Cfg:
+            species = (1, 8)
+            cutoff = 4.0
+
+        config = _Cfg()
+
+        def __call__(self, g: MLIPGraph) -> mx.array:
+            return _quadratic(g)
+
+    model = _SpeciesCutoffModel()
+    with pytest.raises(ValueError, match="does not support atomic numbers"):
+        MLIPForceTerm(model, [6, 1, 8], 4.0, periodic=False)
+    # Inactive unsupported atom is allowed when active_indices excludes it.
+    active_only = MLIPForceTerm(model, [6, 1, 8], 4.0, active_indices=[1, 2], periodic=False)
+    assert active_only.uses_neighbor_list is False
+    with pytest.raises(ValueError, match="must be >= model.config.cutoff"):
+        MLIPForceTerm(model, [1, 8], 3.5, periodic=False)
+
 
 @pytest.mark.parametrize("compile_force_evaluator", [False, True])
 def test_non_periodic_mlip_runs_nve_and_nvt_without_neighbor_manager(compile_force_evaluator):

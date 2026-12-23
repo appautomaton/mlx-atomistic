@@ -143,8 +143,32 @@ class MLIPForceTerm:
             lookup[active] = np.arange(active.size, dtype=np.int32)
             self._lookup = as_mx_array(lookup, dtype=mx.int32)
         self._n_active = int(active.size)
+        active_numbers = numbers[active]
+        supported_species = getattr(
+            model,
+            "species",
+            getattr(getattr(model, "config", None), "species", None),
+        )
+        if supported_species is not None:
+            supported_set = {int(z) for z in supported_species}
+            unsupported = sorted({int(z) for z in np.unique(active_numbers)} - supported_set)
+            if unsupported:
+                raise ValueError(
+                    f"model does not support atomic numbers {unsupported} "
+                    f"(supported: {sorted(supported_set)})"
+                )
+        model_cutoff = getattr(getattr(model, "config", None), "cutoff", None)
+        if (
+            model_cutoff is not None
+            and not isinstance(model_cutoff, (bool, np.bool_))
+            and isinstance(model_cutoff, (int, float, np.number))
+            and float(cutoff) < float(model_cutoff) - 1e-6
+        ):
+            raise ValueError(
+                f"cutoff ({float(cutoff)}) must be >= model.config.cutoff ({float(model_cutoff)})"
+            )
         self._active = as_mx_array(active, dtype=mx.int32)
-        self._numbers = as_mx_array(numbers[active], dtype=mx.int32)
+        self._numbers = as_mx_array(active_numbers, dtype=mx.int32)
         self._cached_edges: tuple[mx.array, mx.array] | None = None
         self._cached_dense_edges: mx.array | None = None
 
