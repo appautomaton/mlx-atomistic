@@ -360,7 +360,9 @@ def bin_expectation_2d_from_mbar(
     anchored at ``pmf.ref_bin`` so that ``minus_ts[ref_bin] == 0.0`` and the
     result is invariant to additive shifts in ``observable``. Its correlated
     1-sigma uncertainty ``minus_ts_uncertainty`` accounts for the exact MBAR
-    covariance between ``F_m - F_ref`` and ``<A>_m - <A>_ref``.
+    covariance between ``F_m - F_ref`` and ``<A>_m - <A>_ref``. Asymptotic
+    Woodbury standard errors assume a connected state overlap graph
+    (verifiable via ``mbar.overlap_eigenvalues[1] < 1.0``).
 
     Args:
         observable: Per-frame scalar observable ``A_n`` of shape ``(N,)``,
@@ -575,6 +577,8 @@ def basin_free_energy_difference(
 
     Evaluates ``Delta F_{A->B} = -kbt * ln(P_B / P_A)`` using MBAR unbiased
     weights and computes its exact correlated Woodbury 1-sigma standard error.
+    Asymptotic Woodbury standard errors assume a connected state overlap graph
+    (verifiable via ``mbar.overlap_eigenvalues[1] < 1.0``).
 
     Args:
         mbar: Converged ``MBARResult`` matching ``u_kn`` and ``n_k``.
@@ -649,15 +653,25 @@ def basin_free_energy_difference(
     return float(delta_f), float(se)
 
 
-def _kabsch_rotation(mobile_centered: np.ndarray, target_centered: np.ndarray) -> np.ndarray:
-    """Return proper SO(3) rotation ``R`` minimizing ``||mobile @ R.T - target||_F``."""
+def _kabsch_rotations_batch(
+    mobile_centered: np.ndarray,
+    target_centered: np.ndarray,
+) -> np.ndarray:
+    """Return proper SO(3) rotations ``(N, 3, 3)`` aligning each frame to target."""
 
-    cov = mobile_centered.T @ target_centered
-    if float(np.max(np.abs(cov))) <= 1e-15:
-        return np.eye(3, dtype=np.float64)
+    cov = np.einsum("nji,jk->nik", mobile_centered, target_centered)
     u_mat, _, vt_mat = np.linalg.svd(cov)
-    sign = -1.0 if float(np.linalg.det(vt_mat.T @ u_mat.T)) < 0.0 else 1.0
-    return vt_mat.T @ np.diag([1.0, 1.0, sign]) @ u_mat.T
+    v_mat = np.swapaxes(vt_mat, -1, -2)
+    ut_mat = np.swapaxes(u_mat, -1, -2)
+    dets = np.linalg.det(v_mat @ ut_mat)
+    signs = np.where(dets < 0.0, -1.0, 1.0)
+    v_signed = v_mat.copy()
+    v_signed[:, :, 2] *= signs[:, None]
+    rotations = v_signed @ ut_mat
+    degenerate = np.max(np.abs(cov), axis=(1, 2)) <= 1e-15
+    if np.any(degenerate):
+        rotations[degenerate] = np.eye(3, dtype=np.float64)
+    return rotations
 
 
 @dataclass(frozen=True)
@@ -666,13 +680,15 @@ class MicrostateSampleResult:
 
     Args:
         aligned_positions: Aligned 3D coordinates of shape
-            ``(n_selected, n_atoms, 3)`` centered on ``align_indices``.
+            ``(n_selected, n_atoms, 3)`` centered on ``align_indices`` and
+            superposed onto the full-bin Boltzmann Procrustes mean.
         frame_indices: Indices into the original trajectory, shape
             ``(n_selected,)``.
-        weights: Normalized relative Boltzmann weights of the selected frames,
-            shape ``(n_selected,)``.
-        rms_spread_angstrom: Weighted RMS atomic spread around the weighted
-            mean structure on the aligned atom subset, in Angstroms.
+        weights: Renormalized Boltzmann probabilities of the selected
+            representative frames, shape ``(n_selected,)``.
+        rms_spread_angstrom: Exact Boltzmann-weighted RMS atomic spread over
+            all positive-weight frames inside the bin around their full-bin
+            Boltzmann mean structure on ``align_indices``, in Angstroms.
     """
 
     aligned_positions: np.ndarray
@@ -711,30 +727,40 @@ def sample_bin_microstates(
 ) -> MicrostateSampleResult:
     """Select weighted representative 3D frames inside a CV region and align them.
 
-    Frames falling inside ``bin_bounds`` are selected without replacement using
-    their normalized conditional weights (retaining all frames when the bin
-    contains at most ``max_frames`` frames). Selected frames are aligned via
-    iterative proper Kabsch superposition (enforcing ``det(R) = +1`` so chiral
-    structures are never reflected) on ``align_indices`` or all atoms.
+    Applies non-periodic closed interval bounds ``[low, high]`` along each CV
+    axis (regions that cross a periodic seam such as ``+-pi`` should be shifted
+    into a contiguous interval before calling). Iterative proper Kabsch
+    superposition (enforcing ``det(R) = +1`` so chiral structures are never
+    reflected) is computed over all positive-weight frames inside the bin to
+    obtain an unbiased full-bin Boltzmann mean and exact ``rms_spread_angstrom``
+    with zero subsampling or double-weighting bias.
+
+    When the bin contains at most ``max_frames`` positive-weight frames, all
+    positive-weight frames are returned with their exact normalized Boltzmann
+    weights. Otherwise, ``max_frames`` distinct representative frames are drawn
+    without replacement using the exact in-bin Boltzmann probabilities, aligned
+    to the full-bin Boltzmann mean, and returned alongside their renormalized
+    Boltzmann probabilities in ``weights``.
 
     Args:
         cv_samples: CV coordinates of shape ``(N, D)`` (or ``(N,)`` when
             ``D == 1``).
         log_weights: Finite log-weights of shape ``(N,)``.
         positions: Trajectory coordinates of shape ``(N, n_atoms, 3)``.
-        bin_bounds: Sequence of ``D`` inclusive ``(low, high)`` bounds defining
-            the target CV region.
+        bin_bounds: Sequence of ``D`` non-periodic inclusive ``(low, high)``
+            bounds defining the target CV region.
         max_frames: Maximum number of distinct frames to return.
             Defaults to ``16``.
         align_indices: Optional 1D sequence of unique atom indices used for
             Kabsch alignment and RMS spread calculation. ``None`` uses all
             atoms. Defaults to ``None``.
         seed: Integer RNG seed for reproducible weighted sampling when the bin
-            holds more than ``max_frames`` frames. Defaults to ``0``.
+            holds more than ``max_frames`` positive-weight frames.
+            Defaults to ``0``.
 
     Returns:
-        ``MicrostateSampleResult`` with read-only FP64 arrays and weighted RMS
-        spread.
+        ``MicrostateSampleResult`` with read-only FP64 arrays and exact
+        full-bin Boltzmann-weighted RMS spread.
 
     Raises:
         ValueError: If inputs have invalid shapes, booleans, non-finite values,
@@ -800,56 +826,60 @@ def sample_bin_microstates(
         raise ValueError(msg)
     p_bin /= p_sum
 
-    if in_bin_indices.size <= max_k:
-        chosen_local = np.arange(in_bin_indices.size, dtype=np.int64)
+    positive_local = np.flatnonzero(p_bin > 0.0)
+    pos_indices = in_bin_indices[positive_local]
+    lw_pos = lw_bin[positive_local]
+    p_pos = p_bin[positive_local]
+    p_pos = p_pos / float(np.sum(p_pos))
+    n_pos = pos_indices.size
+
+    # Compute exact full-bin iterative Procrustes mean and RMS spread on align_idx.
+    align_coords = pos_arr[pos_indices][:, align_idx, :]
+    align_centered = align_coords - np.mean(align_coords, axis=1, keepdims=True)
+    if n_pos == 1:
+        mean_align = align_centered[0].copy()
+        rms_spread = 0.0
     else:
-        positive_local = np.flatnonzero(p_bin > 0.0)
-        if positive_local.size <= max_k:
-            chosen_local = positive_local
-        else:
-            p_pos = p_bin[positive_local]
-            p_pos = p_pos / float(np.sum(p_pos))
-            rng = np.random.default_rng(seed_val)
-            pick = rng.choice(positive_local.size, size=max_k, replace=False, p=p_pos)
-            chosen_local = positive_local[pick]
-
-    # Sort deterministically by descending weight, breaking ties by frame index.
-    sort_order = np.lexsort((in_bin_indices[chosen_local], -lw_bin[chosen_local]))
-    chosen_local = chosen_local[sort_order]
-    frame_indices = in_bin_indices[chosen_local]
-    sel_lw = lw_bin[chosen_local]
-    sel_weights = np.exp(sel_lw - float(logsumexp(sel_lw)))
-    sel_weights /= float(np.sum(sel_weights))
-
-    selected_pos = pos_arr[frame_indices].copy()
-    n_selected = selected_pos.shape[0]
-    aligned = np.empty_like(selected_pos, dtype=np.float64)
-
-    # Center every frame on its align_indices centroid.
-    for i in range(n_selected):
-        centroid = np.mean(selected_pos[i, align_idx, :], axis=0)
-        aligned[i] = selected_pos[i] - centroid[None, :]
-
-    if n_selected > 1:
-        # Iterative Procrustes alignment to the weighted mean structure.
-        target = aligned[0, align_idx, :].copy()
+        best_local = int(np.lexsort((pos_indices, -lw_pos))[0])
+        target = align_centered[best_local].copy()
+        aligned_sub = align_centered
         for _ in range(12):
-            next_aligned = np.empty_like(aligned)
-            for i in range(n_selected):
-                rot = _kabsch_rotation(aligned[i, align_idx, :], target)
-                next_aligned[i] = aligned[i] @ rot.T
-            mean_struct = np.tensordot(sel_weights, next_aligned[:, align_idx, :], axes=(0, 0))
+            rot_batch = _kabsch_rotations_batch(align_centered, target)
+            aligned_sub = np.einsum("nji,nki->njk", align_centered, rot_batch)
+            mean_struct = np.tensordot(p_pos, aligned_sub, axes=(0, 0))
             mean_struct = mean_struct - np.mean(mean_struct, axis=0, keepdims=True)
             shift = float(np.max(np.abs(mean_struct - target)))
-            aligned = next_aligned
             target = mean_struct
             if shift <= 1e-12:
                 break
+        mean_align = np.tensordot(p_pos, aligned_sub, axes=(0, 0))
+        disp_sq = np.sum((aligned_sub - mean_align[None, :, :]) ** 2, axis=-1)
+        per_frame_msd = np.mean(disp_sq, axis=-1)
+        rms_spread = math.sqrt(max(float(np.dot(p_pos, per_frame_msd)), 0.0))
 
-    mean_align = np.tensordot(sel_weights, aligned[:, align_idx, :], axes=(0, 0))
-    disp_sq = np.sum((aligned[:, align_idx, :] - mean_align[None, :, :]) ** 2, axis=-1)
-    per_frame_msd = np.mean(disp_sq, axis=-1)
-    rms_spread = math.sqrt(max(float(np.dot(sel_weights, per_frame_msd)), 0.0))
+    if n_pos <= max_k:
+        chosen_pos_idx = np.arange(n_pos, dtype=np.int64)
+    else:
+        rng = np.random.default_rng(seed_val)
+        chosen_pos_idx = rng.choice(n_pos, size=max_k, replace=False, p=p_pos)
+
+    # Sort deterministically by descending weight, breaking ties by frame index.
+    sort_order = np.lexsort((pos_indices[chosen_pos_idx], -lw_pos[chosen_pos_idx]))
+    chosen_pos_idx = chosen_pos_idx[sort_order]
+    frame_indices = pos_indices[chosen_pos_idx]
+    sel_lw = lw_pos[chosen_pos_idx]
+    sel_weights = np.exp(sel_lw - float(logsumexp(sel_lw)))
+    sel_weights /= float(np.sum(sel_weights))
+
+    # Align selected full-atom frames onto the exact full-bin Boltzmann mean.
+    selected_pos = pos_arr[frame_indices]
+    centroids = np.mean(selected_pos[:, align_idx, :], axis=1, keepdims=True)
+    centered_full = selected_pos - centroids
+    if n_pos == 1:
+        aligned = centered_full
+    else:
+        rot_sel = _kabsch_rotations_batch(centered_full[:, align_idx, :], mean_align)
+        aligned = np.einsum("nji,nki->njk", centered_full, rot_sel)
 
     return MicrostateSampleResult(
         aligned_positions=aligned,
@@ -1046,11 +1076,15 @@ def tiwary_parrinello_reweight(
 
     Under any per-snapshot additive shift ``V(s, t_k) -> V(s, t_k) + C_k``,
     ``c(t_k)`` shifts by ``+C_k`` and ``V(s(t), t) - c(t)`` is strictly
-    invariant. For each frame ``t`` in ``metad.cv_trajectory``, evaluates
+    invariant. Assuming the quasi-stationary well-tempered regime between
+    stored snapshots, each frame ``t`` in ``metad.cv_trajectory`` evaluates
     ``V(s(t), t)`` via periodic cubic or bicubic spline interpolation linearly
-    interpolated between bracketing snapshots, interpolates ``c(t)`` linearly,
-    and returns normalized reweighting log-weights proportional to
-    ``(V(s(t), t) - c(t)) / kbt`` with ``logsumexp(log_weights) == 0.0``.
+    interpolated in time between bracketing snapshots, interpolates ``c(t)``
+    linearly, clamps any frame step outside
+    ``[bias_snapshot_steps[0], bias_snapshot_steps[-1]]`` to the nearest
+    boundary snapshot, and returns normalized reweighting log-weights
+    proportional to ``(V(s(t), t) - c(t)) / kbt`` with
+    ``logsumexp(log_weights) == 0.0``.
 
     Args:
         metad: ``MetadynamicsResult`` with 1D or 2D periodic ``bias_snapshots``.

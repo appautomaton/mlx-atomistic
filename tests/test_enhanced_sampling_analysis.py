@@ -603,6 +603,79 @@ def test_sample_bin_microstates_kabsch_invariance_and_reflection_guard():
         )
 
 
+def test_sample_bin_microstates_skewed_weights_no_double_weighting_bias():
+    """Verify subsampling to max_frames preserves exact full-bin Boltzmann RMS spread."""
+
+    rng = np.random.default_rng(314)
+    n_in_bin = 1000
+    base = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.5, 0.0, 0.0],
+            [0.3, 1.4, 0.0],
+            [0.2, 0.3, 1.3],
+            [-1.0, 0.7, -0.4],
+        ],
+        dtype=np.float64,
+    )
+
+    # Skewed mixture: 20 high-weight tight frames (~50% total mass) plus 980 lower-weight
+    # broader frames (~50% total mass). Double-weighting p_i^2 would suppress the broad
+    # tail by ~49x and collapse rms_spread_angstrom by > 3x.
+    n_tight = 20
+    n_broad = n_in_bin - n_tight
+    pos_tight = base[None, :, :] + rng.normal(scale=0.05, size=(n_tight, base.shape[0], 3))
+    pos_broad = base[None, :, :] + rng.normal(scale=0.75, size=(n_broad, base.shape[0], 3))
+    positions = np.concatenate([pos_tight, pos_broad], axis=0)
+
+    # Random rigid rotations and translations on every frame.
+    for idx in range(n_in_bin):
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        if np.linalg.det(q) < 0.0:
+            q[:, 0] *= -1.0
+        positions[idx] = positions[idx] @ q.T + rng.normal(scale=4.0, size=(1, 3))
+
+    log_weights = np.concatenate(
+        [
+            np.full(n_tight, -np.log(2.0 * n_tight), dtype=np.float64),
+            np.full(n_broad, -np.log(2.0 * n_broad), dtype=np.float64),
+        ]
+    )
+    cv_samples = np.zeros((n_in_bin, 2), dtype=np.float64)
+    bounds = ((-1.0, 1.0), (-1.0, 1.0))
+
+    res_full = sample_bin_microstates(
+        cv_samples,
+        log_weights,
+        positions,
+        bin_bounds=bounds,
+        max_frames=n_in_bin,
+        seed=0,
+    )
+    res_sub = sample_bin_microstates(
+        cv_samples,
+        log_weights,
+        positions,
+        bin_bounds=bounds,
+        max_frames=32,
+        seed=17,
+    )
+
+    assert res_sub.aligned_positions.shape == (32, base.shape[0], 3)
+    assert float(np.sum(res_sub.weights)) == pytest.approx(1.0, abs=1e-13)
+    assert res_full.rms_spread_angstrom > 0.4
+    assert res_sub.rms_spread_angstrom == pytest.approx(res_full.rms_spread_angstrom, abs=1e-10)
+
+    # Every selected frame aligns to the exact same full-bin Boltzmann Procrustes mean.
+    full_lookup = {int(f_idx): pos_idx for pos_idx, f_idx in enumerate(res_full.frame_indices)}
+    for sub_pos_idx, f_idx in enumerate(res_sub.frame_indices.tolist()):
+        np.testing.assert_allclose(
+            res_sub.aligned_positions[sub_pos_idx],
+            res_full.aligned_positions[full_lookup[f_idx]],
+            atol=1e-11,
+        )
+
+
 def test_count_basin_transitions_hysteresis_and_exact_counts():
     """Verify hysteresis ignores boundary chatter and counts committed crossings."""
 
@@ -959,6 +1032,15 @@ def test_neutral_bundle_schema_analysis_section_and_runner_helpers(tmp_path):
     manifest = verify_enhanced_sampling_bundle(bundle_dir)
     assert manifest["schema"] == "mlx-atomistic.enhanced-sampling.v1"
     assert set(manifest["artifacts"]) == {"analysis.npz"}
+
+    bad_analysis_dir = tmp_path / "bad_analysis_bundle"
+    with pytest.raises(ValueError, match="analysis must be a mapping"):
+        write_enhanced_sampling_bundle(
+            bad_analysis_dir,
+            metadata={"system": "toy"},
+            analysis=[1, 2, 3],  # type: ignore[arg-type]
+        )
+    assert not bad_analysis_dir.exists()
 
     # Verify renamed runner module loads cleanly and exposes neutral presets and solute helpers.
     runner_path = (

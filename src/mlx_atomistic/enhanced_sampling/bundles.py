@@ -201,6 +201,10 @@ def write_enhanced_sampling_bundle(
         msg = f"bundle metadata must be strict RFC 8259 JSON: {exc}"
         raise ValueError(msg) from exc
 
+    if analysis is not None and not isinstance(analysis, Mapping):
+        msg = "analysis must be a mapping"
+        raise ValueError(msg)
+
     if umbrella_pmf is None and any(
         value is not None
         for value in (

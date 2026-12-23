@@ -6,6 +6,11 @@ Generates a SHA-256 verified enhanced-sampling artifact bundle containing:
 2. 2D ``(phi, psi)`` umbrella sampling + MBAR PMF (``umbrella_pmf.npz``).
 3. 2D ``(phi, psi)`` Well-Tempered Metadynamics run (``metadynamics.npz``).
 4. Optional solute observables and analysis diagnostics (``analysis.npz``).
+   With ``--solvent obc2``, solute energy is the implicit-solvent effective
+   potential (``solute_energy_basis="obc2_effective"``). With
+   ``--solvent explicit``, solute energy is the intramolecular vacuum solute
+   potential (``solute_energy_basis="vacuum_intramolecular"``), so
+   ``minus_ts_kj_mol`` bundles solvation enthalpy with ``-T Delta S``.
 5. Bundle manifest with self-consistency diagnostics (``manifest.json``).
 """
 
@@ -236,14 +241,15 @@ def _evaluate_solute_potential_energies(
     solute_positions: np.ndarray,
     solute_terms: Sequence[ForceTerm],
 ) -> np.ndarray:
-    """Evaluate solute potential energy in kJ/mol for each unwrapped solute frame."""
+    """Evaluate 22-atom solute potential energies in kJ/mol on CPU."""
 
     n_frames = int(solute_positions.shape[0])
     energies = np.empty(n_frames, dtype=np.float64)
-    for frame_idx in range(n_frames):
-        frame_mx = mx.array(solute_positions[frame_idx], dtype=mx.float32)
-        energy, _ = _energy_forces_from_terms(frame_mx, solute_terms, cell=None, pairs=None)
-        energies[frame_idx] = float(energy)
+    with mx.stream(mx.cpu):
+        for frame_idx in range(n_frames):
+            frame_mx = mx.array(solute_positions[frame_idx], dtype=mx.float32)
+            energy, _ = _energy_forces_from_terms(frame_mx, solute_terms, cell=None, pairs=None)
+            energies[frame_idx] = float(energy)
     return energies
 
 
@@ -369,7 +375,9 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "Record unwrapped solute coordinates, solute potential energy, "
-            "and MBAR energy/entropy decomposition."
+            "and MBAR observable decomposition (explicit solvent uses "
+            "intramolecular vacuum solute energy, so minus_ts_kj_mol bundles "
+            "solvation enthalpy with -T Delta S)."
         ),
     )
     return parser.parse_args()
@@ -696,12 +704,16 @@ def main() -> None:
 
     elapsed_s = time.perf_counter() - started
 
+    solute_energy_basis = (
+        "obc2_effective" if args.solvent == "obc2" else "vacuum_intramolecular"
+    )
     metadata = {
         "system": f"alanine-dipeptide-{args.solvent}",
         "solvent": args.solvent,
         "preset": preset.name,
         "seed": int(args.seed),
         "record_solute": bool(args.record_solute),
+        "solute_energy_basis": solute_energy_basis,
         "cv": "phi_psi ((4,6,8,14), (6,8,14,16))",
         "temperature_k": preset.temperature_k,
         "dt_ps": preset.dt_ps,
