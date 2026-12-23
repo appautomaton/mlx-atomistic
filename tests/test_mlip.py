@@ -262,3 +262,145 @@ def test_npt_rejects_fixed_cell_model_even_without_pressure_diagnostics():
             neighbor_manager=NeighborListManager(cell=cell, cutoff=2.0),
             config=SimulationConfig(steps=1, pressure_diagnostics=False),
         )
+
+
+def test_non_periodic_graph_caches_dense_edges_and_matches_finite_differences(monkeypatch):
+    positions = np.array(
+        [[0.0, 0.0, 0.0], [0.9, 0.2, -0.1], [1.6, 0.8, 0.3], [0.3, 1.3, -0.4]],
+        dtype=np.float32,
+    )
+    numbers = np.array([8, 1, 8, 1])
+    active = np.array([3, 0, 2])
+    cutoff = 3.0
+
+    def smooth_model(graph: MLIPGraph) -> mx.array:
+        r2 = mx.sum(graph.edge_vectors**2, axis=1)
+        safe_r = mx.sqrt(mx.where(graph.edge_mask, r2, 1.0))
+        fc = mx.where(graph.edge_mask, 0.5 * (mx.cos(np.pi * safe_r / cutoff) + 1.0), 0.0)
+        return 0.5 * mx.sum(fc * (safe_r - 1.1) ** 2)
+
+    term = MLIPForceTerm(
+        smooth_model, numbers, cutoff=cutoff, active_indices=active, periodic=False
+    )
+    assert MLIPForceTerm.uses_neighbor_list is True
+    assert term.uses_neighbor_list is False
+    assert term.periodic is False
+    assert term.required_neighbor_cutoff is None
+
+    first = term.graph(positions, cell=None, pairs=None)
+    assert first.cell is None
+    assert first.edge_index.shape == (2, 6)
+    np.testing.assert_array_equal(first.edge_shifts, np.zeros((6, 3), dtype=np.int32))
+    src, dst = np.asarray(first.edge_index)
+    local = np.asarray(first.positions)
+    np.testing.assert_allclose(first.edge_vectors, local[dst] - local[src], atol=1e-6)
+    np.testing.assert_allclose(first.edge_vectors[3:], -first.edge_vectors[:3], atol=1e-6)
+
+    def fail_read(*args, **kwargs):
+        pytest.fail("non-periodic dense pair evaluation read an array on the host")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.array, "item", fail_read)
+        patch.setattr(np, "asarray", fail_read)
+        second = term.graph(mx.array(positions), cell=None, pairs=None)
+        energy, forces = term.energy_forces(mx.array(positions), cell=None, pairs=None)
+        mx.eval(energy, forces)
+
+    assert second.edge_index is first.edge_index
+    np.testing.assert_array_equal(forces[1], np.zeros(3))
+    np.testing.assert_allclose(mx.sum(forces, axis=0), np.zeros(3), atol=1e-5)
+
+    h = 1e-3
+    numerical = np.zeros_like(positions, dtype=np.float64)
+    for atom_idx in range(positions.shape[0]):
+        for axis in range(3):
+            plus = positions.copy()
+            minus = positions.copy()
+            plus[atom_idx, axis] += h
+            minus[atom_idx, axis] -= h
+            e_plus, _ = term.energy_forces(plus, cell=None, pairs=None)
+            e_minus, _ = term.energy_forces(minus, cell=None, pairs=None)
+            numerical[atom_idx, axis] = -(float(e_plus.item()) - float(e_minus.item())) / (2.0 * h)
+    np.testing.assert_allclose(np.asarray(forces), numerical, atol=1e-3)
+
+    explicit_pairs = mx.array([[0, 2], [0, 3], [2, 3]], dtype=mx.int32)
+    e_explicit, f_explicit = term.energy_forces(positions, cell=None, pairs=explicit_pairs)
+    np.testing.assert_allclose(e_explicit, energy, atol=1e-6)
+    np.testing.assert_allclose(f_explicit, forces, atol=1e-6)
+
+
+def test_non_periodic_validation_and_single_active_atom():
+    with pytest.raises(TypeError, match="periodic must be a bool"):
+        MLIPForceTerm(_quadratic, [1, 8], 1.0, periodic=1)  # type: ignore[arg-type]
+
+    term = MLIPForceTerm(_quadratic, [1, 8], 2.0, periodic=False)
+    pos = mx.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+    with pytest.raises(ValueError, match="non-periodic MLIPForceTerm requires cell=None"):
+        term.graph(pos, cell=Cell.cubic(5.0))
+    with pytest.raises(ValueError, match="non-periodic MLIPForceTerm requires cell=None"):
+        term.energy_forces(pos, cell=Cell.cubic(5.0))
+
+    single = MLIPForceTerm(
+        lambda g: mx.sum(g.atomic_numbers.astype(mx.float32)) + _quadratic(g),
+        [1, 8],
+        2.0,
+        active_indices=[1],
+        periodic=False,
+    )
+    graph = single.graph(pos, cell=None, pairs=None)
+    assert graph.cell is None
+    assert graph.edge_index.shape == (2, 0)
+    energy, forces = single.energy_forces(pos, cell=None, pairs=None)
+    np.testing.assert_allclose(energy, 8.0)
+    np.testing.assert_array_equal(forces, np.zeros((2, 3)))
+
+
+@pytest.mark.parametrize("compile_force_evaluator", [False, True])
+def test_non_periodic_mlip_runs_nve_and_nvt_without_neighbor_manager(compile_force_evaluator):
+    cutoff = 4.0
+
+    def smooth_morse(graph: MLIPGraph) -> mx.array:
+        r2 = mx.sum(graph.edge_vectors**2, axis=1)
+        safe_r = mx.sqrt(mx.where(graph.edge_mask, r2, 1.0))
+        fc = mx.where(graph.edge_mask, 0.5 * (mx.cos(np.pi * safe_r / cutoff) + 1.0), 0.0)
+        return 0.5 * mx.sum(fc * 2.0 * (1.0 - mx.exp(-1.2 * (safe_r - 1.1))) ** 2)
+
+    positions = mx.array([[0.0, 0.0, 0.0], [1.18, 0.05, 0.0], [0.45, 1.05, 0.1]], dtype=mx.float32)
+    velocities = mx.array([[0.02, -0.01, 0.0], [-0.01, 0.03, 0.0], [-0.01, -0.02, 0.0]])
+    term = MLIPForceTerm(smooth_morse, [8, 1, 1], cutoff=cutoff, name="gas_mlip", periodic=False)
+
+    nve = simulate_nve(
+        positions,
+        velocities,
+        masses=mx.array([16.0, 1.0, 1.0]),
+        cell=None,
+        force_terms=term,
+        neighbor_manager=None,
+        config=SimulationConfig(
+            dt=0.002,
+            steps=40,
+            diagnostic_interval=1,
+            compile_force_evaluator=compile_force_evaluator,
+        ),
+    )
+    assert set(nve.potential_energy_by_term) == {"gas_mlip"}
+    total_e = np.asarray(nve.total_energy)
+    assert np.all(np.isfinite(total_e))
+    assert float(np.max(np.abs(total_e - total_e[0]))) < 1e-4
+
+    nvt = simulate_nvt(
+        positions,
+        velocities,
+        masses=mx.array([16.0, 1.0, 1.0]),
+        cell=None,
+        force_terms=term,
+        neighbor_manager=None,
+        config=SimulationConfig(
+            dt=0.002,
+            steps=15,
+            diagnostic_interval=5,
+            compile_force_evaluator=compile_force_evaluator,
+        ),
+    )
+    assert np.all(np.isfinite(np.asarray(nvt.final_state.positions)))
+    assert np.all(np.isfinite(np.asarray(nvt.final_state.velocities)))
