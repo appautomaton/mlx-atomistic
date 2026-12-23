@@ -15,6 +15,8 @@ from mlx_atomistic.md import LennardJonesPotential
 from mlx_atomistic.neb import (
     NEBConfig,
     NEBResult,
+    _GlobalFireState,
+    _idpp_energy_forces,
     _kabsch_align,
     _upwind_tangent,
     interpolate_neb_path,
@@ -141,11 +143,8 @@ class PeriodicCosineBarrier:
         self.amplitude = amplitude
 
     def energy_forces(self, positions, cell=None, pairs=None):
-        two_pi_over_l = 2.0 * np.pi / self.box_length
-        phase = two_pi_over_l * (positions[:, 0] - self.x_barrier)
-        # Peaks at x_barrier (cos = 1) and minima at x_barrier +/- L/2 (cos = -1).
-        # Use a tighter 4-period wave so minima sit at +/- 1.25 around x_barrier.
-        k_wave = 4.0 * two_pi_over_l
+        # Use a 4-period wave so minima sit at +/- 1.25 around x_barrier.
+        k_wave = 8.0 * np.pi / self.box_length
         phase = k_wave * (positions[:, 0] - self.x_barrier)
         e_x = self.amplitude * mx.cos(phase)
         f_x = self.amplitude * k_wave * mx.sin(phase)
@@ -169,6 +168,24 @@ class _NaNOnCallForceTerm:
         if self.calls > self.fail_after:
             return mx.array(float("nan"), dtype=positions.dtype), mx.zeros_like(positions)
         return 0.5 * mx.sum(positions * positions), -positions
+
+
+class _OverflowProjectionOnStep1:
+    """Return finite float64 forces whose NEB projection overflows on step 1."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        self.calls += 1
+        if self.calls <= 3:
+            # Step 0: 2 endpoints + 1 interior image with clean finite forces.
+            return mx.array(float(np.sum(np.asarray(positions) ** 2)), dtype=positions.dtype), (
+                -2.0 * positions
+            )
+        # Step 1: finite float64 components whose dot product overflows float64.
+        huge = mx.array([[1.5e308, 1.5e308, 0.0]], dtype=mx.float64)
+        return mx.array(0.0, dtype=mx.float64), huge
 
 
 class _RaisingForceTerm:
@@ -437,7 +454,10 @@ def test_periodic_boundary_crossing_interpolation_and_neb():
         config=cfg,
     )
     assert manager.check_interval == 7
-    assert manager.updates_since_check == 0
+    assert manager.updates_since_check == 6
+    assert not manager.can_reuse_current_neighbors()
+    # Resuming from image[0] (far from image[-2]) must trigger a rebuild check.
+    assert manager.needs_rebuild(face_res.images[0])
 
     mid_res = run_neb(
         mid_band,
@@ -456,19 +476,30 @@ def test_periodic_boundary_crossing_interpolation_and_neb():
     assert float(np.min(wrapped_np)) >= -1e-6
     assert float(np.max(wrapped_np)) <= box + 1e-6
 
-    # Neighbor manager check_interval is restored even if a ForceTerm raises.
+    # Neighbor manager check_interval is restored and next check forced even on exception.
     with pytest.raises(RuntimeError, match="boom"):
         run_neb(face_band, _RaisingForceTerm(), cell=cell, neighbor_manager=manager)
     assert manager.check_interval == 7
-    assert manager.updates_since_check == 0
+    assert manager.updates_since_check == 6
 
-    # Triclinic cell minimum-image interpolation stays smooth across sheared faces.
+    # Triclinic cell minimum-image interpolation stays smooth across sheared a and b faces.
     triclinic = Cell.triclinic([[10.0, 0.0, 0.0], [3.0, 9.0, 0.0], [0.0, 0.0, 10.0]])
     r_tri = np.array([[9.6, 4.5, 5.0], [10.2, 4.5, 5.0]], dtype=np.float32)
     p_tri = np.array([[0.4, 4.5, 5.0], [1.0, 4.5, 5.0]], dtype=np.float32)
     tri_band = np.asarray(interpolate_neb_path(r_tri, p_tri, 5, cell=triclinic), dtype=np.float64)
     for img in tri_band:
         assert abs(float(np.linalg.norm(img[1] - img[0])) - 0.6) <= 1e-5
+
+    # Crossing the sheared b-face shifts Cartesian coordinates by b = (3.0, 9.0, 0.0).
+    cell_mat = np.asarray(triclinic.matrix, dtype=np.float64)
+    r_b = (np.array([[0.2, 0.95, 0.5], [0.26, 0.95, 0.5]]) @ cell_mat).astype(np.float32)
+    p_b = (np.array([[0.2, 0.05, 0.5], [0.26, 0.05, 0.5]]) @ cell_mat).astype(np.float32)
+    b_band = np.asarray(interpolate_neb_path(r_b, p_b, 5, cell=triclinic), dtype=np.float64)
+    for img in b_band:
+        assert abs(float(np.linalg.norm(img[1] - img[0])) - 0.6) <= 1e-5
+    b_steps = [float(np.linalg.norm(b_band[k + 1] - b_band[k])) for k in range(4)]
+    expected_step = 0.1 * float(np.linalg.norm(cell_mat[1])) * np.sqrt(2.0) / 4.0
+    np.testing.assert_allclose(b_steps, expected_step, atol=1e-4)
 
 
 def test_idpp_avoids_steric_clash_relative_to_linear():
@@ -528,6 +559,60 @@ def test_idpp_avoids_steric_clash_relative_to_linear():
     )
     assert np.isfinite(idpp_exact).all()
     assert min_pair_distance(idpp_exact) > 0.8
+
+    # Collinear overlap along x where the moving atom has i < j (stationary atom at j > i).
+    r_rev = np.array(
+        [
+            [-1.2, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [1.5, 1.5, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    p_rev = np.array(
+        [
+            [1.2, 0.0, 0.0],
+            [0.0, 1.5, 0.0],
+            [1.5, 1.5, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    idpp_rev = np.asarray(
+        interpolate_neb_path(r_rev, p_rev, 5, method="idpp", align=False, idpp_max_steps=100),
+        dtype=np.float64,
+    )
+    assert np.isfinite(idpp_rev).all()
+    assert min_pair_distance(idpp_rev) > 0.8
+
+    # Analytic IDPP forces match central finite differences across r < d, d < r < 2d, and r > 2d.
+    fd_pos = np.array(
+        [[0.0, 0.0, 0.0], [0.8, 0.1, -0.2], [2.1, -0.3, 0.4], [5.5, 0.6, -0.1]],
+        dtype=np.float64,
+    )
+    fd_target = np.array(
+        [
+            [0.0, 1.2, 1.5, 2.0],
+            [1.2, 0.0, 1.1, 1.8],
+            [1.5, 1.1, 0.0, 1.3],
+            [2.0, 1.8, 1.3, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    _, f_analytic = _idpp_energy_forces(fd_pos, fd_target, None)
+    f_numeric = np.zeros_like(f_analytic)
+    eps = 1e-6
+    for atom_idx in range(fd_pos.shape[0]):
+        for coord_idx in range(3):
+            p_plus = fd_pos.copy()
+            p_minus = fd_pos.copy()
+            p_plus[atom_idx, coord_idx] += eps
+            p_minus[atom_idx, coord_idx] -= eps
+            e_plus, _ = _idpp_energy_forces(p_plus, fd_target, None)
+            e_minus, _ = _idpp_energy_forces(p_minus, fd_target, None)
+            f_numeric[atom_idx, coord_idx] = -(e_plus - e_minus) / (2.0 * eps)
+    np.testing.assert_allclose(f_analytic, f_numeric, atol=1e-8)
 
     # Periodic IDPP resolves the same clash when the scaffold sits across a box face.
     cell = Cell.cubic(10.0)
@@ -607,6 +692,35 @@ def test_non_finite_force_term_never_reports_converged():
     assert not res_step.converged
     assert res_step.convergence_reason == "non_finite"
 
+    # Overflow inside NEB force projection on step 1 leaves step-0 state atomically intact.
+    band_f64 = mx.array(
+        [[[-1.0, 0.0, 0.0]], [[0.3, 0.3, 0.0]], [[1.0, 1.0, 0.0]]],
+        dtype=mx.float64,
+    )
+    res_atomic = run_neb(
+        band_f64,
+        _OverflowProjectionOnStep1(),
+        config=NEBConfig(climb=False, force_tolerance=1e-6, max_steps=5, record_history=True),
+    )
+    assert not res_atomic.converged
+    assert res_atomic.convergence_reason == "non_finite"
+    assert res_atomic.steps == 0
+    assert res_atomic.images_history is not None
+    assert res_atomic.energies_history is not None
+    assert res_atomic.images_history.shape[0] == 1
+    np.testing.assert_allclose(np.asarray(res_atomic.images), res_atomic.images_history[-1])
+    np.testing.assert_allclose(res_atomic.energies, res_atomic.energies_history[-1])
+    assert np.isfinite(res_atomic.max_neb_force)
+
+    # Overflow-safe FIRE handles huge finite forces without freezing or NaN.
+    fire = _GlobalFireState((1, 1, 3), dt_init=0.1, dt_max=0.5)
+    huge_force = np.array([[[1e200, 0.0, 0.0]]], dtype=np.float64)
+    disp1 = fire.step(huge_force, max_move=0.2)
+    disp2 = fire.step(huge_force, max_move=0.2)
+    assert np.isfinite(disp1).all() and np.isfinite(disp2).all()
+    np.testing.assert_allclose(disp1, [[[0.2, 0.0, 0.0]]], atol=1e-12)
+    np.testing.assert_allclose(disp2, [[[0.2, 0.0, 0.0]]], atol=1e-12)
+
 
 def test_neb_config_and_input_validation():
     # Bool rejection on numeric config arguments.
@@ -671,8 +785,15 @@ def test_neb_config_and_input_validation():
         bad_inf = valid_b.copy()
         bad_inf[0, 1] = np.inf
         interpolate_neb_path(valid_a, bad_inf, 5)
-    with pytest.raises(ValueError, match="boolean"):
+    with pytest.raises(ValueError, match="real numeric dtype"):
         interpolate_neb_path(np.ones((2, 3), dtype=bool), valid_b, 5)
+    with pytest.raises(ValueError, match="real numeric dtype"):
+        interpolate_neb_path(np.ones((2, 3), dtype=np.complex64), valid_b, 5)
+    with pytest.raises(ValueError, match="real numeric dtype"):
+        interpolate_neb_path(valid_a, mx.ones((2, 3), dtype=mx.complex64), 5)
+    with pytest.raises(ValueError, match="real numeric dtype"):
+        obj_arr = np.array([[1.0, None, 0.0], [0.0, 0.0, 0.0]], dtype=object)
+        interpolate_neb_path(obj_arr, valid_b, 5)
 
     # run_neb validation.
     term = DoubleWell1D()
@@ -686,7 +807,12 @@ def test_neb_config_and_input_validation():
         nan_band = np.zeros((3, 1, 3), dtype=np.float32)
         nan_band[1, 0, 0] = np.nan
         run_neb(nan_band, term)
+    with pytest.raises(ValueError, match="real numeric dtype"):
+        run_neb(np.zeros((3, 1, 3), dtype=np.complex128), term)
     with pytest.raises(ValueError, match="force_terms"):
         run_neb(np.zeros((3, 1, 3), dtype=np.float32), [])
     with pytest.raises(TypeError, match="NEBConfig"):
         run_neb(np.zeros((3, 1, 3), dtype=np.float32), term, config={})  # type: ignore[arg-type]
+    manager = NeighborListManager(cell=Cell.cubic(10.0), cutoff=3.0, skin=0.5)
+    with pytest.raises(ValueError, match="cell must be provided"):
+        run_neb(np.zeros((3, 1, 3), dtype=np.float32), term, cell=None, neighbor_manager=manager)

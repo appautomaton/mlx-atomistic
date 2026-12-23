@@ -21,10 +21,24 @@ _FIRE_ALPHA_START = 0.1
 _FIRE_F_ALPHA = 0.99
 _TANGENT_NORM_EPS = 1e-15
 _IDPP_DIST_FLOOR = 1e-4
-_IDPP_OVERLAP_EPS = 1e-5
+_IDPP_OVERLAP_EPS = _IDPP_DIST_FLOOR
 _IDPP_NUDGE_SCALE = 1e-3
 _IDPP_SPRING_CONSTANT = 0.5
 _IDPP_FORCE_TOL = 1e-2
+_REAL_MX_DTYPES = (
+    mx.float16,
+    mx.bfloat16,
+    mx.float32,
+    mx.float64,
+    mx.int8,
+    mx.int16,
+    mx.int32,
+    mx.int64,
+    mx.uint8,
+    mx.uint16,
+    mx.uint32,
+    mx.uint64,
+)
 
 
 def _validate_positive_float(value: object, name: str) -> float:
@@ -61,12 +75,13 @@ def _as_readonly_f64(values: np.ndarray | Sequence[np.ndarray]) -> np.ndarray:
 
 def _as_float_mx_array(values: mx.array | np.ndarray, name: str) -> mx.array:
     if isinstance(values, mx.array):
-        if values.dtype == mx.bool_:
-            raise ValueError(f"{name} must not have boolean dtype")
+        if values.dtype not in _REAL_MX_DTYPES:
+            raise ValueError(f"{name} must have a real numeric dtype")
         dtype = values.dtype if values.dtype in (mx.float32, mx.float64) else mx.float32
         return as_mx_array(values, dtype=dtype)
-    if np.asarray(values).dtype == np.bool_:
-        raise ValueError(f"{name} must not have boolean dtype")
+    np_arr = np.asarray(values)
+    if not (np.issubdtype(np_arr.dtype, np.floating) or np.issubdtype(np_arr.dtype, np.integer)):
+        raise ValueError(f"{name} must have a real numeric dtype")
     return as_mx_array(values)
 
 
@@ -215,7 +230,7 @@ def _strict_neighbor_checks(neighbor_manager: NeighborListManager | None) -> Ite
         yield
     finally:
         neighbor_manager.check_interval = prev_interval
-        neighbor_manager.updates_since_check = 0
+        neighbor_manager.updates_since_check = max(prev_interval - 1, 0)
 
 
 def _validated_endpoint(coords: mx.array | np.ndarray, name: str) -> mx.array:
@@ -359,6 +374,11 @@ def _compute_neb_forces(
 
         f_true = true_forces[idx]
         f_par_scalar = float(np.vdot(f_true, tangent))
+        if not np.isfinite(f_par_scalar):
+            nan_arr = np.full_like(f_true, np.nan)
+            true_forces_perp[idx] = nan_arr
+            neb_forces[idx] = nan_arr
+            continue
         f_perp = f_true - f_par_scalar * tangent
         true_forces_perp[idx] = f_perp
 
@@ -375,7 +395,12 @@ def _compute_neb_forces(
 
 
 def _max_atomic_force_norm(forces: np.ndarray) -> float:
-    return float(np.max(np.linalg.norm(forces, axis=-1)))
+    if not np.isfinite(forces).all():
+        return float("nan")
+    scale = float(np.max(np.abs(forces)))
+    if scale == 0.0:
+        return 0.0
+    return float(np.max(np.linalg.norm(forces / scale, axis=-1))) * scale
 
 
 class _GlobalFireState:
@@ -397,14 +422,21 @@ class _GlobalFireState:
         self.has_velocity = False
 
     def step(self, forces: np.ndarray, *, max_move: float) -> np.ndarray:
+        f_max = float(np.max(np.abs(forces)))
         if self.has_velocity:
-            if float(np.vdot(forces, self.velocity)) > 0.0:
-                f_norm = float(np.linalg.norm(forces))
-                if f_norm > 0.0:
-                    v_norm = float(np.linalg.norm(self.velocity))
+            v_max = float(np.max(np.abs(self.velocity)))
+            power_pos = False
+            if f_max > 0.0 and v_max > 0.0:
+                f_unit_scaled = forces / f_max
+                v_unit_scaled = self.velocity / v_max
+                power_pos = float(np.vdot(f_unit_scaled, v_unit_scaled)) > 0.0
+            if power_pos:
+                f_norm_s = float(np.linalg.norm(f_unit_scaled))
+                v_norm_s = float(np.linalg.norm(v_unit_scaled))
+                if f_norm_s > 0.0:
                     self.velocity = (
                         (1.0 - self.alpha) * self.velocity
-                        + self.alpha * (v_norm / f_norm) * forces
+                        + self.alpha * (v_norm_s / f_norm_s) * v_max * f_unit_scaled
                     )
                 if self.n_pos > _FIRE_N_MIN:
                     self.dt = min(self.dt * _FIRE_F_INC, self.dt_max)
@@ -418,14 +450,18 @@ class _GlobalFireState:
         else:
             self.has_velocity = True
 
-        self.velocity = self.velocity + self.dt * forces
-        displacement = self.dt * self.velocity
-        max_atom_step = float(np.max(np.linalg.norm(displacement, axis=-1)))
-        if max_atom_step > max_move:
-            scale = max_move / max_atom_step
-            displacement = displacement * scale
-            self.velocity = self.velocity * scale
-        return displacement
+        big = max(float(np.max(np.abs(self.velocity))), f_max)
+        if big == 0.0:
+            return np.zeros_like(forces)
+        v_next_s = (self.velocity / big) + self.dt * (forces / big)
+        disp_s = self.dt * v_next_s
+        max_atom_s = float(np.max(np.linalg.norm(disp_s, axis=-1)))
+        if max_atom_s > 0.0 and max_atom_s > max_move / big:
+            displacement = disp_s * (max_move / max_atom_s)
+            self.velocity = displacement / self.dt
+            return displacement
+        self.velocity = v_next_s * big
+        return disp_s * big
 
 
 def _pair_displacements_and_distances(
@@ -450,7 +486,7 @@ def _idpp_energy_forces(
 
 
 def _break_exact_idpp_overlaps(images: np.ndarray, cell: Cell | None) -> None:
-    """Apply a tiny deterministic perpendicular nudge if atoms coincide exactly."""
+    """Apply a tiny deterministic perpendicular nudge if atoms coincide closely."""
 
     n_images, n_atoms, _ = images.shape
     for img in range(1, n_images - 1):
@@ -459,7 +495,13 @@ def _break_exact_idpp_overlaps(images: np.ndarray, cell: Cell | None) -> None:
             for j in range(i + 1, n_atoms):
                 if dist[i, j] >= _IDPP_OVERLAP_EPS:
                     continue
-                tangent = images[img + 1, j] - images[img - 1, j]
+                step_j = _minimum_image_np(
+                    images[img + 1, j] - images[img, j], cell
+                ) + _minimum_image_np(images[img, j] - images[img - 1, j], cell)
+                step_i = _minimum_image_np(
+                    images[img + 1, i] - images[img, i], cell
+                ) + _minimum_image_np(images[img, i] - images[img - 1, i], cell)
+                tangent = step_j - step_i
                 t_norm = float(np.linalg.norm(tangent))
                 if t_norm > _TANGENT_NORM_EPS:
                     t_hat = tangent / t_norm
@@ -472,7 +514,9 @@ def _break_exact_idpp_overlaps(images: np.ndarray, cell: Cell | None) -> None:
                     nudge = nudge / float(np.linalg.norm(nudge))
                 else:
                     nudge = np.array([1.0, 0.0, 0.0])
-                images[img, j] = images[img, j] + _IDPP_NUDGE_SCALE * nudge
+                half_nudge = 0.5 * _IDPP_NUDGE_SCALE * nudge
+                images[img, j] = images[img, j] + half_nudge
+                images[img, i] = images[img, i] - half_nudge
 
 
 def _optimize_idpp_band(images: np.ndarray, *, cell: Cell | None, max_steps: int) -> np.ndarray:
@@ -623,7 +667,8 @@ def run_neb(
 
     Raises:
         TypeError: If ``config`` is neither ``None`` nor an ``NEBConfig``.
-        ValueError: If ``initial_images`` or ``force_terms`` are invalid.
+        ValueError: If ``initial_images`` or ``force_terms`` are invalid, or
+            if ``neighbor_manager`` is provided with ``cell=None``.
     """
 
     if config is None:
@@ -632,6 +677,8 @@ def run_neb(
         cfg = config
     else:
         raise TypeError("config must be an NEBConfig instance or None")
+    if neighbor_manager is not None and cell is None:
+        raise ValueError("cell must be provided when neighbor_manager is set")
 
     images_mx = _validated_initial_images(initial_images)
     terms = _as_force_terms(force_terms)
@@ -747,7 +794,13 @@ def run_neb(
         )
         max_neb_force = _max_atomic_force_norm(neb_forces)
         record(eval_images, energies, f_perp, f_spring, tangents)
-        if not np.isfinite(max_neb_force):
+        if not (
+            np.isfinite(max_neb_force)
+            and np.isfinite(neb_forces).all()
+            and np.isfinite(f_perp).all()
+            and np.isfinite(f_spring).all()
+            and np.isfinite(tangents).all()
+        ):
             return build_result(
                 eval_images, energies, max_neb_force, saddle_index, 0, False, "non_finite"
             )
@@ -776,27 +829,49 @@ def run_neb(
                 convergence_reason, converged = "non_finite", False
                 break
 
-            unwrapped = trial_unwrapped
-            eval_images = [eval_start, *trial_eval, eval_end]
-            energies[1:-1] = trial_e
-            true_forces = trial_f
-
-            prev_climbing = climbing_active
-            climbing_active = cfg.climb and (step >= cfg.climb_after_steps)
-            if climbing_active and not prev_climbing:
-                fire.reset_velocity()
-
-            neb_forces, f_perp, f_spring, tangents, saddle_index = _compute_neb_forces(
-                unwrapped,
-                energies,
-                true_forces,
+            trial_energies = energies.copy()
+            trial_energies[1:-1] = trial_e
+            trial_climbing = cfg.climb and (step >= cfg.climb_after_steps)
+            (
+                trial_neb_forces,
+                trial_f_perp,
+                trial_f_spring,
+                trial_tangents,
+                trial_saddle_index,
+            ) = _compute_neb_forces(
+                trial_unwrapped,
+                trial_energies,
+                trial_f,
                 spring_constant=cfg.spring_constant,
-                climbing_active=climbing_active,
+                climbing_active=trial_climbing,
             )
-            max_neb_force = _max_atomic_force_norm(neb_forces)
-            if not np.isfinite(max_neb_force):
+            trial_max_neb_force = _max_atomic_force_norm(trial_neb_forces)
+            if not (
+                np.isfinite(trial_max_neb_force)
+                and np.isfinite(trial_neb_forces).all()
+                and np.isfinite(trial_f_perp).all()
+                and np.isfinite(trial_f_spring).all()
+                and np.isfinite(trial_tangents).all()
+            ):
                 convergence_reason, converged = "non_finite", False
                 break
+
+            prev_climbing = climbing_active
+            prev_saddle_index = saddle_index
+            unwrapped = trial_unwrapped
+            eval_images = [eval_start, *trial_eval, eval_end]
+            energies = trial_energies
+            true_forces = trial_f
+            climbing_active = trial_climbing
+            neb_forces = trial_neb_forces
+            f_perp = trial_f_perp
+            f_spring = trial_f_spring
+            tangents = trial_tangents
+            saddle_index = trial_saddle_index
+            max_neb_force = trial_max_neb_force
+
+            if climbing_active and (not prev_climbing or saddle_index != prev_saddle_index):
+                fire.reset_velocity()
 
             steps_taken = step
             record(eval_images, energies, f_perp, f_spring, tangents)
