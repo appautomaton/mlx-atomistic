@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Standalone pure-MLX alanine dipeptide Film 06 enhanced-sampling runner.
+"""Standalone pure-MLX alanine dipeptide enhanced-sampling runner.
 
-Generates a SHA-256 verified Film 06 artifact bundle containing:
+Generates a SHA-256 verified enhanced-sampling artifact bundle containing:
 1. Unbiased contrast NVT trajectory (``unbiased_trajectory.npz``).
 2. 2D ``(phi, psi)`` umbrella sampling + MBAR PMF (``umbrella_pmf.npz``).
 3. 2D ``(phi, psi)`` Well-Tempered Metadynamics run (``metadynamics.npz``).
-4. Bundle manifest with self-consistency diagnostics (``manifest.json``).
+4. Optional solute observables and analysis diagnostics (``analysis.npz``).
+5. Bundle manifest with self-consistency diagnostics (``manifest.json``).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import math
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,20 +24,26 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
+from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling import (
     DihedralCV,
     PeriodicTorsionBiasPotential,
     WellTemperedMetadynamicsBias,
+    bin_expectation_2d_from_mbar,
     circular_statistical_inefficiency,
     evaluate_umbrella_bias_matrix,
+    metadynamics_time_sliced_convergence,
     pmf_2d_from_mbar,
     run_umbrella_window,
     simulate_metadynamics_nvt,
     solve_mbar,
+    tiwary_parrinello_reweight,
     verify_enhanced_sampling_bundle,
     wrap_periodic_angle,
     write_enhanced_sampling_bundle,
 )
+from mlx_atomistic.force_evaluation import ForceTerm, _energy_forces_from_terms
+from mlx_atomistic.initialize import thermal_velocities
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_nvt
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.io import save_prepared_system
@@ -46,11 +54,12 @@ from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, DALTON_ANGSTROM2_PE
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AMBER_FIXTURES = REPO_ROOT / "tests" / "fixtures" / "amber"
 PHI_PSI_ATOMS = [[4, 6, 8, 14], [6, 8, 14, 16]]
+SOLUTE_ATOM_COUNT = 22
 
 
 @dataclass(frozen=True)
 class PresetConfig:
-    """Protocol parameters for one Film 06 runner preset."""
+    """Protocol parameters for one alanine dipeptide runner preset."""
 
     name: str
     temperature_k: float
@@ -60,6 +69,7 @@ class PresetConfig:
     unbiased_sample_interval: int
     umbrella_grid: int
     umbrella_k_kj_mol: float
+    umbrella_warmin_steps: int
     umbrella_eq_steps: int
     umbrella_prod_steps: int
     umbrella_sample_interval: int
@@ -84,6 +94,7 @@ PRESETS: dict[str, PresetConfig] = {
         unbiased_sample_interval=5,
         umbrella_grid=6,
         umbrella_k_kj_mol=30.0,
+        umbrella_warmin_steps=50,
         umbrella_eq_steps=100,
         umbrella_prod_steps=200,
         umbrella_sample_interval=5,
@@ -97,8 +108,8 @@ PRESETS: dict[str, PresetConfig] = {
         metad_sample_interval=10,
         metad_snapshot_interval=250,
     ),
-    "film": PresetConfig(
-        name="film",
+    "production": PresetConfig(
+        name="production",
         temperature_k=300.0,
         dt_ps=0.002,
         friction_per_ps=1.0,
@@ -106,6 +117,7 @@ PRESETS: dict[str, PresetConfig] = {
         unbiased_sample_interval=100,
         umbrella_grid=12,
         umbrella_k_kj_mol=40.0,
+        umbrella_warmin_steps=2_500,
         umbrella_eq_steps=25_000,
         umbrella_prod_steps=100_000,
         umbrella_sample_interval=50,
@@ -178,6 +190,63 @@ def _load_system(solvent: str):
     return prepared, system, terms, constraints, compile_ok, cutoff
 
 
+def _load_solute_energy_terms(
+    solvent: str,
+    full_terms: Sequence[ForceTerm],
+) -> tuple[ForceTerm, ...]:
+    """Return force terms that evaluate the 22-atom solute potential energy."""
+
+    if solvent == "obc2":
+        return tuple(full_terms)
+    prmtop = AMBER_FIXTURES / "alanine-dipeptide-implicit.prmtop"
+    inpcrd = AMBER_FIXTURES / "alanine-dipeptide-implicit.inpcrd"
+    prepared = import_amber_prmtop(
+        prmtop_path=prmtop,
+        coords_path=inpcrd,
+        implicit_solvent=None,
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        save_prepared_system(prepared, Path(tmpdir))
+        artifact = load_prepared_mlx_artifact(Path(tmpdir), require_production=True)
+        _, solute_terms, _ = build_mlx_system_from_artifact(artifact)
+    return tuple(solute_terms)
+
+
+def _unwrap_solute_positions(
+    positions_batch: mx.array | np.ndarray,
+    cell: Cell | None,
+    *,
+    solute_atom_count: int = SOLUTE_ATOM_COUNT,
+) -> np.ndarray:
+    """Slice and unwrap solute coordinates so molecules stay intact across PBC."""
+
+    solute = mx.array(positions_batch[:, :solute_atom_count, :], dtype=mx.float32)
+    if int(solute.shape[0]) == 0:
+        return np.empty((0, solute_atom_count, 3), dtype=np.float32)
+    if cell is None:
+        return np.asarray(solute, dtype=np.float32)
+
+    anchor = solute[:, 0:1, :]
+    delta = cell.minimum_image(solute - anchor)
+    unwrapped = anchor + delta
+    return np.asarray(unwrapped, dtype=np.float32)
+
+
+def _evaluate_solute_potential_energies(
+    solute_positions: np.ndarray,
+    solute_terms: Sequence[ForceTerm],
+) -> np.ndarray:
+    """Evaluate solute potential energy in kJ/mol for each unwrapped solute frame."""
+
+    n_frames = int(solute_positions.shape[0])
+    energies = np.empty(n_frames, dtype=np.float64)
+    for frame_idx in range(n_frames):
+        frame_mx = mx.array(solute_positions[frame_idx], dtype=mx.float32)
+        energy, _ = _energy_forces_from_terms(frame_mx, solute_terms, cell=None, pairs=None)
+        energies[frame_idx] = float(energy)
+    return energies
+
+
 def _make_neighbor_manager(system, terms, cutoff: float | None) -> NeighborListManager | None:
     if cutoff is None:
         return None
@@ -201,7 +270,7 @@ def _consistency_diagnostics(
     umbrella_pmf,
     metad_bias: WellTemperedMetadynamicsBias,
     metad_fe_grid: np.ndarray,
-) -> dict[str, float | int | None]:
+) -> dict[str, float | int | list[float] | None]:
     phi_grid, psi_grid = np.meshgrid(
         umbrella_pmf.phi_centers,
         umbrella_pmf.psi_centers,
@@ -269,7 +338,7 @@ def _consistency_diagnostics(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run alanine dipeptide Film 06 enhanced-sampling bundle pipeline.",
+        description="Run the alanine dipeptide enhanced-sampling bundle pipeline.",
     )
     parser.add_argument(
         "--solvent",
@@ -279,7 +348,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--preset",
-        choices=("smoke", "film"),
+        choices=("smoke", "production"),
         default="smoke",
         help="Execution preset (default: smoke).",
     )
@@ -287,7 +356,7 @@ def _parse_args() -> argparse.Namespace:
         "--output-dir",
         type=Path,
         required=True,
-        help="Destination directory for the Film 06 artifact bundle.",
+        help="Destination directory for the enhanced-sampling artifact bundle.",
     )
     parser.add_argument(
         "--seed",
@@ -295,7 +364,38 @@ def _parse_args() -> argparse.Namespace:
         default=2026,
         help="Base RNG seed (default: 2026).",
     )
+    parser.add_argument(
+        "--record-solute",
+        action="store_true",
+        help=(
+            "Record unwrapped solute coordinates, solute potential energy, "
+            "and MBAR energy/entropy decomposition."
+        ),
+    )
     return parser.parse_args()
+
+
+def _initial_thermal_velocities(
+    positions: mx.array,
+    masses: mx.array,
+    *,
+    temperature_k: float,
+    cell: Cell | None,
+    constraints,
+    seed: int,
+) -> mx.array:
+    return thermal_velocities(
+        int(positions.shape[0]),
+        temperature=temperature_k,
+        masses=masses,
+        seed=seed,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        positions=positions,
+        cell=cell,
+        constraints=constraints,
+        remove_com=True,
+    )
 
 
 def main() -> None:
@@ -309,10 +409,18 @@ def main() -> None:
         mx.set_default_device(mx.cpu)
 
     prepared, system, terms, constraints, compile_ok, cutoff = _load_system(args.solvent)
+    solute_terms = _load_solute_energy_terms(args.solvent, terms) if args.record_solute else ()
     cv = DihedralCV(PHI_PSI_ATOMS, name="phi_psi")
     positions0 = mx.array(prepared.positions, dtype=mx.float32)
-    velocities0 = mx.zeros_like(positions0)
     masses_mx = mx.array(prepared.masses, dtype=mx.float32)
+    velocities0 = _initial_thermal_velocities(
+        positions0,
+        masses_mx,
+        temperature_k=preset.temperature_k,
+        cell=system.cell,
+        constraints=constraints,
+        seed=args.seed,
+    )
     symbols_arr = np.asarray([str(s) for s in prepared.symbols], dtype="U4")
     kbt = BOLTZMANN_CONSTANT_KJ_MOL_K * preset.temperature_k
 
@@ -341,7 +449,7 @@ def main() -> None:
         constraints=constraints,
     )
     unbiased_cv = cv.evaluate_trajectory(unbiased_res.sampled_positions, cell=system.cell)
-    unbiased_payload = {
+    unbiased_payload: dict[str, np.ndarray] = {
         "steps": np.asarray(unbiased_res.sampled_steps, dtype=np.int64),
         "time_ps": np.asarray(unbiased_res.sampled_time, dtype=np.float64),
         "phi_rad": unbiased_cv[:, 0],
@@ -352,6 +460,16 @@ def main() -> None:
         "kinetic_energy_kj_mol": np.asarray(unbiased_res.kinetic_energy, dtype=np.float64),
         "temperature_K": np.asarray(unbiased_res.temperature, dtype=np.float64),
     }
+    if args.record_solute:
+        unbiased_solute_pos = _unwrap_solute_positions(
+            unbiased_res.sampled_positions,
+            system.cell,
+        )
+        unbiased_payload["solute_positions_angstrom"] = unbiased_solute_pos
+        unbiased_payload["solute_potential_energy_kj_mol"] = _evaluate_solute_potential_energies(
+            unbiased_solute_pos,
+            solute_terms,
+        )
 
     # 2. 2D (phi, psi) umbrella sampling + MBAR PMF.
     axes = np.linspace(-np.pi, np.pi, preset.umbrella_grid, endpoint=False)
@@ -368,6 +486,17 @@ def main() -> None:
     umbrella_samples: list[np.ndarray] = []
     umbrella_counts: list[int] = []
     umbrella_g: list[float] = []
+    umbrella_solute_positions: list[np.ndarray] = []
+    umbrella_solute_energies: list[np.ndarray] = []
+
+    warmin_cfg = _sim_config(
+        preset,
+        steps=preset.umbrella_warmin_steps,
+        sample_interval=preset.umbrella_warmin_steps,
+        diagnostic_interval=preset.umbrella_warmin_steps,
+        compile_force_evaluator=compile_ok,
+        retain_sampled_frames=False,
+    )
     eq_cfg = _sim_config(
         preset,
         steps=preset.umbrella_eq_steps,
@@ -384,10 +513,41 @@ def main() -> None:
         compile_force_evaluator=compile_ok,
         retain_sampled_frames=True,
     )
-    for idx, restraint in enumerate(restraints):
-        eq_out = run_umbrella_window(
+    for idx, (center, restraint) in enumerate(zip(centers_list, restraints, strict=True)):
+        win_vel0 = _initial_thermal_velocities(
             positions0,
-            velocities0,
+            masses_mx,
+            temperature_k=preset.temperature_k,
+            cell=system.cell,
+            constraints=constraints,
+            seed=args.seed + 500 + idx,
+        )
+        # Short harmonic warm-in pulls antipodal windows cleanly toward their target bin.
+        warmin_restraint = PeriodicTorsionBiasPotential(
+            cv=cv,
+            centers=center,
+            force_constants=[preset.umbrella_k_kj_mol, preset.umbrella_k_kj_mol],
+            form="harmonic",
+        )
+        warmin_out = run_umbrella_window(
+            positions0,
+            win_vel0,
+            base_force_terms=terms,
+            restraint=warmin_restraint,
+            masses=masses_mx,
+            cell=system.cell,
+            neighbor_manager=_make_neighbor_manager(system, terms, cutoff),
+            config=warmin_cfg,
+            thermostat=LangevinThermostat(
+                temperature=preset.temperature_k,
+                friction=preset.friction_per_ps,
+                seed=args.seed + 800 + idx,
+            ),
+            constraints=constraints,
+        )
+        eq_out = run_umbrella_window(
+            warmin_out.result.final_state.positions,
+            warmin_out.result.final_state.velocities,
             base_force_terms=terms,
             restraint=restraint,
             masses=masses_mx,
@@ -422,6 +582,15 @@ def main() -> None:
         umbrella_samples.append(win_cv)
         umbrella_counts.append(int(win_cv.shape[0]))
         umbrella_g.append(circular_statistical_inefficiency(win_cv, win_bias))
+        if args.record_solute:
+            win_solute_pos = _unwrap_solute_positions(
+                prod_out.result.sampled_positions[1:],
+                system.cell,
+            )
+            umbrella_solute_positions.append(win_solute_pos)
+            umbrella_solute_energies.append(
+                _evaluate_solute_potential_energies(win_solute_pos, solute_terms)
+            )
 
     all_cv = np.concatenate(umbrella_samples, axis=0)
     n_k = np.asarray(umbrella_counts, dtype=np.int64)
@@ -455,9 +624,17 @@ def main() -> None:
         compile_force_evaluator=compile_ok,
         retain_sampled_frames=False,
     )
+    metad_vel0 = _initial_thermal_velocities(
+        positions0,
+        masses_mx,
+        temperature_k=preset.temperature_k,
+        cell=system.cell,
+        constraints=constraints,
+        seed=args.seed + 4500,
+    )
     metad_res = simulate_metadynamics_nvt(
         positions0,
-        velocities0,
+        metad_vel0,
         base_force_terms=terms,
         bias=metad_bias,
         pace=preset.metad_pace,
@@ -479,6 +656,44 @@ def main() -> None:
         metad_bias,
         metad_res.estimated_free_energy,
     )
+
+    analysis_payload: dict[str, np.ndarray] | None = None
+    if args.record_solute:
+        all_solute_pos = np.concatenate(umbrella_solute_positions, axis=0)
+        all_solute_energy = np.concatenate(umbrella_solute_energies, axis=0)
+        energy_decomp = bin_expectation_2d_from_mbar(
+            all_solute_energy,
+            all_cv,
+            mbar_res,
+            u_kn,
+            n_k,
+            bins=preset.pmf_bins,
+            statistical_inefficiencies=g_k,
+            pmf=umbrella_pmf,
+        )
+        tp_c_t, tp_log_weights = tiwary_parrinello_reweight(
+            metad_res,
+            kbt=kbt,
+            bias_factor=preset.metad_bias_factor,
+        )
+        convergence = metadynamics_time_sliced_convergence(metad_res, umbrella_pmf)
+        analysis_payload = {
+            "umbrella_cv_samples": all_cv,
+            "umbrella_mbar_log_weights": mbar_res.log_weights,
+            "umbrella_solute_positions_angstrom": all_solute_pos,
+            "umbrella_solute_potential_energy_kj_mol": all_solute_energy,
+            "solute_symbols": symbols_arr[:SOLUTE_ATOM_COUNT],
+            "solute_energy_mean_kj_mol": energy_decomp.mean,
+            "solute_energy_uncertainty_kj_mol": energy_decomp.uncertainty,
+            "minus_ts_kj_mol": energy_decomp.minus_ts,
+            "minus_ts_uncertainty_kj_mol": energy_decomp.minus_ts_uncertainty,
+            "tiwary_parrinello_c_t_kj_mol": tp_c_t,
+            "tiwary_parrinello_log_weights": tp_log_weights,
+            "convergence_snapshot_steps": convergence.snapshot_steps,
+            "convergence_rmse_kj_mol": convergence.rmse,
+            "convergence_pearson_r": convergence.pearson_r,
+        }
+
     elapsed_s = time.perf_counter() - started
 
     metadata = {
@@ -486,11 +701,14 @@ def main() -> None:
         "solvent": args.solvent,
         "preset": preset.name,
         "seed": int(args.seed),
+        "record_solute": bool(args.record_solute),
         "cv": "phi_psi ((4,6,8,14), (6,8,14,16))",
         "temperature_k": preset.temperature_k,
         "dt_ps": preset.dt_ps,
         "friction_per_ps": preset.friction_per_ps,
         "restraint_form": "cosine",
+        "umbrella_warmin_form": "harmonic",
+        "umbrella_warmin_steps": preset.umbrella_warmin_steps,
         "umbrella_windows": len(restraints),
         "umbrella_k_kj_mol": preset.umbrella_k_kj_mol,
         "umbrella_mbar_converged": bool(mbar_res.converged),
@@ -518,6 +736,7 @@ def main() -> None:
         umbrella_window_counts=n_k,
         unbiased_trajectory=unbiased_payload,
         metadynamics=metad_res,
+        analysis=analysis_payload,
     )
     manifest = verify_enhanced_sampling_bundle(bundle_path)
     print(json.dumps({"bundle_dir": str(bundle_path), "manifest": manifest}, indent=2))

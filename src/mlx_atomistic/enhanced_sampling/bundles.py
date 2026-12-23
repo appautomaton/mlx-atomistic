@@ -1,4 +1,4 @@
-"""Reproducible SHA-256 verified artifact bundles for Film 06 enhanced sampling."""
+"""Reproducible SHA-256 verified artifact bundles for enhanced sampling."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from mlx_atomistic.enhanced_sampling.mbar import MBARResult, PMF2DResult
 from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
 from mlx_atomistic.io import _atomic_savez_compressed
 
-ENHANCED_SAMPLING_BUNDLE_SCHEMA = "mlx-atomistic.film06-enhanced-sampling.v1"
+ENHANCED_SAMPLING_BUNDLE_SCHEMA = "mlx-atomistic.enhanced-sampling.v1"
 _MANIFEST_KEYS = frozenset({"schema", "units", "metadata", "artifacts"})
 
 DEFAULT_BUNDLE_UNITS: dict[str, str] = {
@@ -155,8 +155,9 @@ def write_enhanced_sampling_bundle(
     umbrella_window_counts: object | None = None,
     unbiased_trajectory: Mapping[str, Any] | None = None,
     metadynamics: MetadynamicsResult | None = None,
+    analysis: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Write a reproducible, SHA-256 verified Film 06 enhanced-sampling bundle.
+    """Write a reproducible, SHA-256 verified enhanced-sampling bundle.
 
     Each provided section is written atomically as a compressed ``.npz`` file
     compatible with ``np.load(..., allow_pickle=False)`` and indexed by
@@ -177,6 +178,9 @@ def write_enhanced_sampling_bundle(
             ``unbiased_trajectory.npz``.
         metadynamics: Optional ``MetadynamicsResult`` written to
             ``metadynamics.npz``.
+        analysis: Optional mapping of post-processing NumPy arrays (such as
+            conditional expectations, entropy decompositions, or convergence
+            diagnostics) written to ``analysis.npz``.
 
     Returns:
         Resolved ``Path`` to the bundle directory.
@@ -210,8 +214,16 @@ def write_enhanced_sampling_bundle(
         msg = "umbrella_mbar and umbrella_window_* arguments require umbrella_pmf"
         raise ValueError(msg)
 
-    if umbrella_pmf is None and unbiased_trajectory is None and metadynamics is None:
-        msg = "bundle must include at least one of umbrella_pmf, unbiased_trajectory, metadynamics"
+    if (
+        umbrella_pmf is None
+        and unbiased_trajectory is None
+        and metadynamics is None
+        and analysis is None
+    ):
+        msg = (
+            "bundle must include at least one of "
+            "umbrella_pmf, unbiased_trajectory, metadynamics, or analysis"
+        )
         raise ValueError(msg)
 
     sections: list[tuple[str, dict[str, np.ndarray]]] = []
@@ -238,6 +250,13 @@ def write_enhanced_sampling_bundle(
         )
     if metadynamics is not None:
         sections.append(("metadynamics.npz", _build_metadynamics_payload(metadynamics)))
+    if analysis is not None:
+        sections.append(
+            (
+                "analysis.npz",
+                _validate_no_object_arrays(analysis, label="analysis"),
+            )
+        )
 
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""Tests for Well-Tempered Metadynamics and Film 06 artifact bundles."""
+"""Tests for Well-Tempered Metadynamics and enhanced-sampling artifact bundles."""
 
 from __future__ import annotations
 
@@ -535,15 +535,20 @@ def test_enhanced_sampling_bundle_strict_json_symlink_and_validation(tmp_path):
         verify_enhanced_sampling_bundle(upper_dir)
 
 
-def test_film06_consistency_diagnostics_handles_empty_pmf():
+def test_runner_consistency_diagnostics_handles_empty_pmf():
     import importlib.util
 
     from mlx_atomistic.enhanced_sampling.mbar import PMF2DResult
 
     runner_path = (
-        Path(__file__).resolve().parent.parent / "scripts" / "run_film06_alanine_dipeptide.py"
+        Path(__file__).resolve().parent.parent
+        / "scripts"
+        / "run_alanine_dipeptide_enhanced_sampling.py"
     )
-    spec = importlib.util.spec_from_file_location("run_film06_alanine_dipeptide", runner_path)
+    spec = importlib.util.spec_from_file_location(
+        "run_alanine_dipeptide_enhanced_sampling",
+        runner_path,
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     import sys
