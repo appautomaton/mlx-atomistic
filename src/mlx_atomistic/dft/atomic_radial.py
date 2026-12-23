@@ -21,7 +21,56 @@ from mlx_atomistic.dft._atomic_radial_numerics import (
     radial_hartree_potential,
     solve_radial_channel,
 )
-from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
+from mlx_atomistic.dft.pseudopotentials import (
+    PseudopotentialData,
+    PseudopotentialFormat,
+)
+
+_SCALAR_RELATIVISTIC_MODES = frozenset(
+    {"", "no", "none", "scalar", "scalar-relativistic"}
+)
+
+
+def _validate_radial_pseudopotential(pseudo: PseudopotentialData) -> None:
+    """Validate that ``pseudo`` is supported by the scalar norm-conserving solver."""
+
+    if pseudo.format == PseudopotentialFormat.GTH:
+        return
+    if pseudo.format != PseudopotentialFormat.UPF:
+        msg = f"unsupported pseudopotential format {pseudo.format!r}"
+        raise ValueError(msg)
+    if pseudo.local_grid is None:
+        msg = "UPF pseudopotential is missing a local radial grid"
+        raise ValueError(msg)
+    metadata = pseudo.metadata
+    if metadata is None:
+        return
+
+    reasons: list[str] = []
+    pseudo_type = str(metadata.get("pseudo_type", "")).strip().upper()
+    if (pseudo_type and pseudo_type != "NC") or (
+        "source_path" in metadata and pseudo_type != "NC"
+    ):
+        reasons.append(f"pseudo_type={pseudo_type!r} (expected 'NC')")
+
+    relativistic = str(metadata.get("relativistic", "")).strip().lower()
+    if relativistic not in _SCALAR_RELATIVISTIC_MODES:
+        reasons.append(f"relativistic={relativistic!r}")
+
+    for flag in ("is_ultrasoft", "is_paw", "has_so", "core_correction"):
+        value = metadata.get(flag)
+        if value is True:
+            reasons.append(f"{flag}=True")
+        elif flag in metadata and value is not False:
+            reasons.append(f"{flag}={value!r}")
+
+    if reasons:
+        details = ", ".join(reasons)
+        msg = (
+            "radial solver requires a scalar norm-conserving UPF without "
+            f"ultrasoft, PAW, core_correction, or spin-orbit terms: {details}"
+        )
+        raise ValueError(msg)
 
 
 def _readonly_float64(values: np.ndarray) -> np.ndarray:
@@ -320,6 +369,14 @@ def solve_all_electron_atom(
         msg = "mixing_beta must lie in (0, 1]"
         raise ValueError(msg)
 
+    max_required = max(n_q - l_q for n_q, l_q in parsed_occ)
+    if max_required > count:
+        msg = (
+            f"requested radial state count ({max_required}) exceeds "
+            f"n_grid ({count})"
+        )
+        raise ValueError(msg)
+
     r, rp, step = make_shifted_log_grid(grid_scale=scale, r_max=rmax, n_grid=count)
     v_ext = -float(z_val) / r
     return _run_radial_scf(
@@ -389,6 +446,7 @@ def solve_pseudopotential_atom(
     if not isinstance(pseudo, PseudopotentialData):
         msg = "pseudo must be a PseudopotentialData instance"
         raise TypeError(msg)
+    _validate_radial_pseudopotential(pseudo)
     parsed_occ = _validate_occupations(valence_occupations)
     rmax = _validate_positive_float(r_max, "r_max")
     count = _validate_positive_int(n_grid, "n_grid", minimum=50)
@@ -398,6 +456,17 @@ def solve_pseudopotential_atom(
     beta = _validate_positive_float(mixing_beta, "mixing_beta")
     if beta > 1.0:
         msg = "mixing_beta must lie in (0, 1]"
+        raise ValueError(msg)
+
+    counts_by_l: dict[int, int] = {}
+    for _n_q, l_q in parsed_occ:
+        counts_by_l[l_q] = counts_by_l.get(l_q, 0) + 1
+    max_required = max(counts_by_l.values())
+    if max_required > count:
+        msg = (
+            f"requested radial state count ({max_required}) exceeds "
+            f"n_grid ({count})"
+        )
         raise ValueError(msg)
 
     r, rp, step = make_shifted_log_grid(grid_scale=scale, r_max=rmax, n_grid=count)
@@ -496,11 +565,13 @@ def radial_logarithmic_derivative(
             raise ValueError(msg)
         v_eff = np.asarray(potential_or_pseudo.effective_potential, dtype=np.float64)
         if potential_or_pseudo.pseudo is not None:
+            _validate_radial_pseudopotential(potential_or_pseudo.pseudo)
             nonlocal_channel = build_pseudopotential_projectors(
                 potential_or_pseudo.pseudo,
                 r,
             ).get(l_val)
     elif isinstance(potential_or_pseudo, PseudopotentialData):
+        _validate_radial_pseudopotential(potential_or_pseudo)
         v_eff = evaluate_pseudopotential_local(potential_or_pseudo, r)
         if screening_potential is not None:
             screen = np.asarray(screening_potential, dtype=np.float64)

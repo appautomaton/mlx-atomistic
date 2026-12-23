@@ -598,9 +598,18 @@ def _parse_upf_pseudo_wavefunctions(
             "radial_representation": "r_chi",
         }
         if "n" in node.attrib and node.attrib["n"].strip():
-            wfc_metadata["n"] = int(node.attrib["n"])
-        if "jchi" in node.attrib and node.attrib["jchi"].strip():
-            wfc_metadata["jchi"] = float(node.attrib["jchi"])
+            try:
+                principal_n = int(node.attrib["n"].strip())
+            except ValueError as err:
+                msg = "UPF PP_CHI n must be an integer >= 1"
+                raise ValueError(msg) from err
+            if principal_n < 1:
+                msg = "UPF PP_CHI n must be an integer >= 1"
+                raise ValueError(msg)
+            wfc_metadata["n"] = principal_n
+        jchi = _optional_upf_float(node.attrib.get("jchi"), "PP_CHI jchi")
+        if jchi is not None:
+            wfc_metadata["jchi"] = jchi
         indexed.append(
             (
                 index,

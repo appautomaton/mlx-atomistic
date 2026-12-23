@@ -9,11 +9,19 @@ from scipy.interpolate import CubicSpline
 
 from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.dft._atomic_radial_numerics import (
+    _integrate_on_grid,
+    _numerov_outward_uniform_coord,
     build_gth_radial_projectors,
     evaluate_radial_xc,
     integrate_shifted_log,
     make_shifted_log_grid,
     radial_hartree_potential,
+    solve_radial_channel,
+)
+from mlx_atomistic.dft._periodic_models import (
+    PeriodicCollinearSpinConfig,
+    PeriodicDavidsonConfig,
+    PeriodicFermiDiracSmearing,
 )
 from mlx_atomistic.dft.atomic_radial import (
     RadialAtomResult,
@@ -26,6 +34,7 @@ from mlx_atomistic.dft.periodic_convergence import (
     CutoffLadderResult,
     PeriodicConvergenceCriterion,
     PeriodicConvergenceReport,
+    _ladder_calculation_fingerprint,
     run_cutoff_convergence_ladder,
 )
 from mlx_atomistic.dft.periodic_scf import (
@@ -106,7 +115,7 @@ def test_read_upf_parses_optional_pp_pswfc_wavefunctions(tmp_path):
   <PP_DIJ>2.0</PP_DIJ>
 </PP_NONLOCAL>
 <PP_PSWFC>
-  <PP_CHI.1 index="1" label="3S" l="0" occupation="2.0" pseudo_energy="-0.79470" n="3">
+  <PP_CHI.1 index="1" label="3S" l="0" occupation="2.0" pseudo_energy="-0.79470" n="3" jchi="0.5">
     0.01 0.20 0.70 0.40
   </PP_CHI.1>
   <PP_CHI.2 index="2" label="3P" l="1" occupation="2.0" pseudo_energy="-0.29920" n="3">
@@ -132,6 +141,7 @@ def test_read_upf_parses_optional_pp_pswfc_wavefunctions(tmp_path):
     assert first.radial_grid is not None
     np.testing.assert_allclose(first.radial_grid.values, (0.01, 0.20, 0.70, 0.40))
     assert first.metadata is not None and first.metadata["n"] == 3
+    assert first.metadata["jchi"] == pytest.approx(0.5)
     assert second.label == "3P"
     assert second.angular_momentum == 1
     assert second.pseudo_energy == pytest.approx(-0.14960)
@@ -143,6 +153,20 @@ def test_read_upf_parses_optional_pp_pswfc_wavefunctions(tmp_path):
     )
     with pytest.raises(ValueError, match="unique and contiguous"):
         read_upf(bad_path)
+
+    for bad_attr, match in (
+        ('jchi="nan"', "finite"),
+        ('jchi="inf"', "finite"),
+        ('n="0"', "integer >= 1"),
+        ('n="-2"', "integer >= 1"),
+        ('n="1.5"', "integer >= 1"),
+    ):
+        attr_name = bad_attr.split("=", 1)[0]
+        target = 'jchi="0.5"' if attr_name == "jchi" else 'n="3"'
+        invalid_path = tmp_path / f"Si_bad_{attr_name}.UPF"
+        invalid_path.write_text(upf_text.replace(target, bad_attr, 1), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            read_upf(invalid_path)
 
 
 def test_hydrogenic_bare_coulomb_and_analytic_hartree_energy():
@@ -377,13 +401,229 @@ def test_pbe_radial_functional_derivative_and_atomic_scf(tmp_path):
     assert ps_c.eigenvalues[(2, 1)] == pytest.approx(ae_c.eigenvalues[(2, 1)], abs=2.0e-3)
 
 
+@pytest.mark.parametrize(
+    ("atomic_number", "occupations", "expected_energy", "tail_vxc_limit"),
+    [
+        (
+            10,
+            {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 6.0},
+            -128.86642,
+            1.0e-6,
+        ),
+        (
+            9,
+            {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 5.0},
+            -99.65071,
+            1.0e-6,
+        ),
+        (
+            5,
+            {(1, 0): 2.0, (2, 0): 2.0, (2, 1): 1.0},
+            -24.59559,
+            1.0e-4,
+        ),
+    ],
+)
+def test_pbe_scf_converges_cleanly_on_ne_f_and_b_without_tail_spikes(
+    atomic_number,
+    occupations,
+    expected_energy,
+    tail_vxc_limit,
+):
+    res = solve_all_electron_atom(
+        atomic_number,
+        occupations,
+        xc="pbe",
+    )
+
+    assert res.converged is True
+    assert res.total_energy == pytest.approx(expected_energy, abs=1.0e-3)
+
+    r, rp, step = make_shifted_log_grid(
+        grid_scale=0.01 / float(atomic_number),
+        r_max=40.0,
+        n_grid=3000,
+    )
+    q_rad = sum(
+        occ * (res.radial_wavefunctions[key] ** 2)
+        for key, occ in occupations.items()
+    )
+    n_elec = q_rad / (4.0 * pi * r * r)
+    eps_xc, v_xc = evaluate_radial_xc("pbe", n_elec, r, rp, step)
+
+    assert np.isfinite(eps_xc).all()
+    assert np.isfinite(v_xc).all()
+    tail_mask = (r >= 25.0) & (r <= 38.0)
+    assert float(np.max(np.abs(v_xc[tail_mask]))) < tail_vxc_limit
+    assert float(np.max(np.abs(np.diff(v_xc[tail_mask])))) < tail_vxc_limit
+
+
+def test_pbe_radial_functional_derivative_holds_across_gradient_taper():
+    r, rp, step = make_shifted_log_grid(grid_scale=2.0e-3, r_max=30.0, n_grid=800)
+    n0 = 5.0e-13 * np.exp(-0.3 * r)
+    dn = 1.0e-17 * np.exp(-0.5 * r) * (r * r)
+    _, v0 = evaluate_radial_xc("pbe", n0, r, rp, step)
+    ep, _ = evaluate_radial_xc("pbe", n0 + dn, r, rp, step)
+    em, _ = evaluate_radial_xc("pbe", n0 - dn, r, rp, step)
+    de_fd = 0.5 * (
+        integrate_shifted_log(4.0 * pi * r * r * (n0 + dn) * ep, rp, step)
+        - integrate_shifted_log(4.0 * pi * r * r * (n0 - dn) * em, rp, step)
+    )
+    de_analytic = integrate_shifted_log(4.0 * pi * r * r * v0 * dn, rp, step)
+    assert abs(de_fd - de_analytic) / abs(de_fd) < 1.0e-8
+
+
+@pytest.mark.parametrize(
+    ("metadata_override", "expected_fragment"),
+    [
+        ({"is_ultrasoft": True}, "is_ultrasoft"),
+        ({"is_paw": True}, "is_paw"),
+        ({"core_correction": True}, "core_correction"),
+        ({"has_so": True}, "has_so"),
+        ({"relativistic": "full"}, "relativistic"),
+        ({"pseudo_type": "US"}, "pseudo_type"),
+    ],
+)
+def test_radial_solver_and_log_derivative_reject_incompatible_upf(
+    metadata_override,
+    expected_fragment,
+):
+    radii = np.linspace(0.01, 6.0, 200, dtype=np.float64)
+    local_grid = RadialGrid(
+        radii,
+        -4.0 / np.maximum(radii, 0.5),
+        integration_weights=np.full(radii.shape, float(radii[1] - radii[0])),
+    )
+    base_metadata: dict[str, str | int | float | bool] = {
+        "pseudo_type": "NC",
+        "relativistic": "scalar",
+        "is_ultrasoft": False,
+        "is_paw": False,
+        "has_so": False,
+        "core_correction": False,
+    }
+    incompatible = PseudopotentialData(
+        element="Si",
+        format=PseudopotentialFormat.UPF,
+        valence_charge=4.0,
+        local_grid=local_grid,
+        metadata={**base_metadata, **metadata_override},
+    )
+
+    with pytest.raises(ValueError, match=expected_fragment):
+        solve_pseudopotential_atom(incompatible, {(3, 0): 2.0, (3, 1): 2.0}, xc="lda")
+
+    r_grid, _rp, _step = make_shifted_log_grid(grid_scale=0.005, r_max=12.0, n_grid=120)
+    with pytest.raises(ValueError, match=expected_fragment):
+        radial_logarithmic_derivative(
+            r_grid,
+            incompatible,
+            l=0,
+            r_match=2.5,
+            energies_hartree=(-0.2,),
+        )
+
+
+def test_radial_solver_validates_state_count_and_singular_nonlocal_scattering(tmp_path):
+    r, rp, step = make_shifted_log_grid(grid_scale=0.01, r_max=10.0, n_grid=50)
+    v_zero = np.zeros_like(r)
+    with pytest.raises(ValueError, match="n_states"):
+        solve_radial_channel(r, rp, step, v_zero, angular_momentum=0, n_states=51)
+    with pytest.raises(ValueError, match="n_states"):
+        solve_radial_channel(r, rp, step, v_zero, angular_momentum=0, n_states=0)
+
+    with pytest.raises(ValueError, match="exceeds n_grid"):
+        solve_all_electron_atom(1, {(55, 0): 1.0}, xc="none", n_grid=50)
+
+    db_path = _write_gth_db(tmp_path)
+    gth_c = read_gth(db_path, element="C", name="GTH-LDA-q4")
+    too_many_s = {(n_q, 0): 0.0 for n_q in range(1, 52)}
+    with pytest.raises(ValueError, match="exceeds n_grid"):
+        solve_pseudopotential_atom(gth_c, too_many_s, xc="none", n_grid=50)
+
+    # Construct a 1-projector UPF whose coupling hits det(I - D M) = 0 at E = -0.25 Ha.
+    r_grid, rp_grid, grid_step = make_shifted_log_grid(
+        grid_scale=0.01,
+        r_max=12.0,
+        n_grid=300,
+    )
+    local_vals = -2.0 * np.exp(-0.5 * r_grid)
+    beta_vals = r_grid * np.exp(-(r_grid * r_grid))
+    beta_vals = np.where(r_grid <= 5.0, beta_vals, 0.0)
+    r_match = 3.0
+    support = np.flatnonzero(np.abs(beta_vals) > 1.0e-14)
+    idx_stop = min(
+        max(int(np.searchsorted(r_grid, r_match)) + 8, int(support[-1]) + 4),
+        int(r_grid.size),
+    )
+    particular = _numerov_outward_uniform_coord(
+        r_grid[:idx_stop],
+        rp_grid[:idx_stop],
+        grid_step,
+        local_vals[:idx_stop],
+        angular_momentum=0,
+        energy=-0.25,
+        coord_kind="shifted_log",
+        z_eff=0.0,
+        source_u=-beta_vals[:idx_stop],
+    )
+    m00 = _integrate_on_grid(
+        beta_vals[:idx_stop] * particular,
+        r_grid[:idx_stop],
+        rp_grid[:idx_stop],
+        grid_step,
+        "shifted_log",
+    )
+    assert abs(m00) > 1.0e-12
+    local_grid = RadialGrid(r_grid, local_vals)
+    singular_pseudo = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.UPF,
+        valence_charge=1.0,
+        local_grid=local_grid,
+        nonlocal_projectors=(
+            NonlocalProjectorData(
+                angular_momentum=0,
+                values=tuple(float(v) for v in beta_vals),
+                radial_grid=local_grid,
+                metadata={"radial_representation": "r_beta"},
+            ),
+        ),
+        nonlocal_coupling_matrix=((1.0 / m00,),),
+    )
+    with pytest.raises(ValueError, match="singular nonlocal scattering system"):
+        radial_logarithmic_derivative(
+            r_grid,
+            singular_pseudo,
+            l=0,
+            r_match=r_match,
+            energies_hartree=(-0.25,),
+        )
+
+
 @pytest.mark.data
 def test_reference_upf_files_pswfc_and_radial_solver():
     si_r = read_upf(resolve_reference_input("qe/7.5/Si_r.upf"))
+    assert si_r.periodic_upf_compatible is False
     assert len(si_r.pseudo_wavefunctions) == 3
     assert si_r.pseudo_wavefunctions[0].label == "3S"
     assert si_r.pseudo_wavefunctions[0].angular_momentum == 0
     assert si_r.pseudo_wavefunctions[0].pseudo_energy == pytest.approx(-0.397349, abs=1.0e-5)
+    with pytest.raises(ValueError, match="relativistic.*has_so.*core_correction"):
+        solve_pseudopotential_atom(
+            si_r,
+            {(3, 0): 2.0, (3, 1): 2.0},
+            xc="pbe",
+        )
+    r_grid, _rp, _step = make_shifted_log_grid(grid_scale=0.005, r_max=12.0, n_grid=120)
+    with pytest.raises(ValueError, match="relativistic.*has_so.*core_correction"):
+        radial_logarithmic_derivative(
+            r_grid,
+            si_r,
+            l=0,
+            r_match=2.5,
+            energies_hartree=(-0.2,),
+        )
 
     si_oncv = read_upf(resolve_reference_input("qe/7.5/Si_ONCV_PBE-1.1.upf"))
     assert si_oncv.pseudo_wavefunctions == ()
@@ -469,3 +709,45 @@ def test_cutoff_convergence_ladder_runs_scf_forces_and_compares_against_max(tmp_
         run_cutoff_convergence_ladder(system, cutoffs_hartree=(True, 6.0), kpoint_mesh=mesh)
     with pytest.raises(TypeError, match="PeriodicDFTSystem"):
         run_cutoff_convergence_ladder("bad", cutoffs_hartree=(4.0, 6.0), kpoint_mesh=mesh)  # type: ignore[arg-type]
+
+
+def test_cutoff_ladder_calculation_fingerprint_covers_full_scf_config():
+    mesh = KPointMesh([KPoint((0.0, 0.0, 0.0), coordinate_system="reduced")])
+    base_kwargs = {
+        "source_fingerprint": "a" * 64,
+        "runtime_fingerprint": "b" * 64,
+        "cutoff_hartree": 8.0,
+        "kpoint_mesh": mesh,
+        "n_bands": 4,
+        "xc_functional": None,
+        "ewald_tolerance": 1.0e-10,
+    }
+    base_fp = _ladder_calculation_fingerprint(config=PeriodicSCFConfig(), **base_kwargs)
+    assert _ladder_calculation_fingerprint(config=None, **base_kwargs) == base_fp
+
+    variants = (
+        PeriodicSCFConfig(smearing=PeriodicFermiDiracSmearing(0.01)),
+        PeriodicSCFConfig(
+            spin=PeriodicCollinearSpinConfig(
+                mode="fixed_magnetization",
+                magnetization=1.0,
+            )
+        ),
+        PeriodicSCFConfig(min_iterations=4),
+        PeriodicSCFConfig(davidson=PeriodicDavidsonConfig(max_iterations=20)),
+        PeriodicSCFConfig(davidson=PeriodicDavidsonConfig(tolerance=1.0e-4)),
+        PeriodicSCFConfig(davidson=PeriodicDavidsonConfig(max_subspace_size=32)),
+        PeriodicSCFConfig(davidson=PeriodicDavidsonConfig(preconditioner_floor=0.5)),
+        PeriodicSCFConfig(adaptive_eigensolver_tolerance=True),
+        PeriodicSCFConfig(initial_eigensolver_tolerance=5.0e-2),
+        PeriodicSCFConfig(eigensolver_tolerance_scale=0.2),
+        PeriodicSCFConfig(kpoint_batch_size=4),
+        PeriodicSCFConfig(max_batch_padding_fraction=0.1),
+        PeriodicSCFConfig(max_batch_transient_bytes=32 * 1024 * 1024),
+        PeriodicSCFConfig(hpsi_shape_policy="stable"),
+    )
+    seen = {base_fp}
+    for cfg in variants:
+        fp = _ladder_calculation_fingerprint(config=cfg, **base_kwargs)
+        assert fp not in seen
+        seen.add(fp)

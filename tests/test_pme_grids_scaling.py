@@ -313,3 +313,383 @@ def test_constant_density_cli_smoke(scaling, capsys):
     )
     assert first["pme_energy_abs_error"] < 2.0e-2
     assert second["pme_energy_abs_error"] < 2.0e-2
+
+
+@pytest.mark.parametrize("deconvolve_assignment", [True, False])
+def test_pme_reciprocal_grids_deconvolve_option_and_parseval_identities(
+    deconvolve_assignment,
+):
+    cell = Cell(np.diag([10.0, 11.5, 13.0]).astype(np.float32))
+    positions, charges = _neutral_fixture(16, 10.0, seed=61)
+    mesh_shape = (12, 14, 16)
+    config = PMEConfig(
+        mesh_shape=mesh_shape,
+        alpha=0.35,
+        real_cutoff=4.5,
+        assignment_order=4,
+        deconvolve_assignment=deconvolve_assignment,
+    )
+
+    grids = pme_coulomb_reciprocal_grids(
+        positions,
+        charges,
+        cell,
+        config,
+        coulomb_constant=1.25,
+    )
+    reciprocal_energy, _ = pme_coulomb_reciprocal_space_energy_forces(
+        positions,
+        charges,
+        cell,
+        coulomb_constant=1.25,
+        config=config,
+        include_self_correction=False,
+    )
+    mx.eval(
+        grids.charge_grid,
+        grids.structure_factor_k,
+        grids.influence_k,
+        grids.potential_grid,
+        reciprocal_energy,
+    )
+
+    charge_grid = np.asarray(grids.charge_grid, dtype=np.float64)
+    sf_k = np.asarray(grids.structure_factor_k, dtype=np.complex128)
+    influence_k = np.asarray(grids.influence_k, dtype=np.float64)
+    potential_grid = np.asarray(grids.potential_grid, dtype=np.float64)
+    grid_size = float(np.prod(mesh_shape))
+
+    sf_power = np.abs(sf_k) ** 2
+    parseval_real = float(np.sum(charge_grid * charge_grid))
+    parseval_k = float(np.sum(sf_power) / grid_size)
+    np.testing.assert_allclose(parseval_real, parseval_k, rtol=1.0e-5, atol=1.0e-6)
+
+    energy_real = float(0.5 * np.sum(charge_grid * potential_grid))
+    energy_k = float(0.5 * np.sum(influence_k * sf_power))
+    expected_energy = float(np.asarray(reciprocal_energy, dtype=np.float64))
+    np.testing.assert_allclose(energy_real, energy_k, rtol=1.0e-5, atol=1.0e-6)
+    np.testing.assert_allclose(energy_real, expected_energy, rtol=1.0e-5, atol=1.0e-6)
+
+    if not deconvolve_assignment:
+        deconv_grids = pme_coulomb_reciprocal_grids(
+            positions,
+            charges,
+            cell,
+            PMEConfig(
+                mesh_shape=mesh_shape,
+                alpha=0.35,
+                real_cutoff=4.5,
+                assignment_order=4,
+                deconvolve_assignment=True,
+            ),
+            coulomb_constant=1.25,
+        )
+        mx.eval(deconv_grids.influence_k)
+        deconv_inf = np.asarray(deconv_grids.influence_k, dtype=np.float64)
+        assert not np.allclose(influence_k, deconv_inf)
+        assert np.all(influence_k <= deconv_inf + 1.0e-7)
+
+
+def test_pme_reciprocal_grids_uniform_neutralizing_plasma_non_neutral():
+    cell = Cell.cubic(12.0)
+    positions, charges = _neutral_fixture(12, 12.0, seed=71)
+    charged = charges + mx.array(0.05, dtype=mx.float32)
+    config = PMEConfig(
+        mesh_shape=(16, 16, 16),
+        alpha=0.35,
+        real_cutoff=5.0,
+        assignment_order=4,
+        background_policy="uniform_neutralizing_plasma",
+    )
+
+    grids = pme_coulomb_reciprocal_grids(
+        positions,
+        charged,
+        cell,
+        config,
+        coulomb_constant=1.5,
+    )
+    raw_reciprocal_energy, _ = pme_coulomb_reciprocal_space_energy_forces(
+        positions,
+        charged,
+        cell,
+        coulomb_constant=1.5,
+        config=config,
+        include_self_correction=False,
+    )
+    mx.eval(
+        grids.charge_grid,
+        grids.structure_factor_k,
+        grids.influence_k,
+        grids.potential_grid,
+        raw_reciprocal_energy,
+    )
+
+    charge_grid = np.asarray(grids.charge_grid, dtype=np.float64)
+    sf_k = np.asarray(grids.structure_factor_k, dtype=np.complex128)
+    influence_k = np.asarray(grids.influence_k, dtype=np.float64)
+    potential_grid = np.asarray(grids.potential_grid, dtype=np.float64)
+
+    expected_net = float(np.sum(np.asarray(charged, dtype=np.float64)))
+    assert abs(expected_net) > 0.5
+    np.testing.assert_allclose(float(np.sum(charge_grid)), expected_net, rtol=1.0e-5, atol=1.0e-5)
+    assert float(influence_k[0, 0, 0]) == 0.0
+
+    energy_real = float(0.5 * np.sum(charge_grid * potential_grid))
+    energy_k = float(0.5 * np.sum(influence_k * (np.abs(sf_k) ** 2)))
+    expected_energy = float(np.asarray(raw_reciprocal_energy, dtype=np.float64))
+    np.testing.assert_allclose(energy_real, energy_k, rtol=1.0e-5, atol=1.0e-6)
+    np.testing.assert_allclose(energy_real, expected_energy, rtol=1.0e-5, atol=1.0e-6)
+
+
+@pytest.mark.parametrize("case", ["zero_charges", "zero_atoms"])
+def test_pme_grids_and_scalable_ewald_handle_zero_charges_and_empty_systems(case):
+    cell = Cell.cubic(12.0)
+    if case == "zero_atoms":
+        positions = mx.zeros((0, 3), dtype=mx.float32)
+        charges = mx.zeros((0,), dtype=mx.float32)
+    else:
+        positions, _ = _neutral_fixture(8, 12.0, seed=83)
+        charges = mx.zeros((8,), dtype=mx.float32)
+
+    pme_cfg = PMEConfig(mesh_shape=(12, 12, 12), alpha=0.35, real_cutoff=5.0)
+    grids = pme_coulomb_reciprocal_grids(positions, charges, cell, pme_cfg)
+    rec_e, rec_f = ewald_reference.ewald_reciprocal_chunked_energy_forces(
+        positions,
+        charges,
+        cell,
+        alpha=0.35,
+        reciprocal_cutoff=3,
+    )
+    scal_e, scal_f, scal_comp = ewald_reference.scalable_ewald_coulomb_energy_forces(
+        positions,
+        charges,
+        cell,
+        config=EwaldReferenceConfig(alpha=0.35, real_cutoff=5.0, reciprocal_cutoff=3),
+    )
+    mx.eval(
+        grids.charge_grid,
+        grids.structure_factor_k,
+        grids.influence_k,
+        grids.potential_grid,
+        rec_e,
+        rec_f,
+        scal_e,
+        scal_f,
+        *scal_comp.values(),
+    )
+
+    assert np.all(np.asarray(grids.charge_grid) == 0.0)
+    assert np.all(np.asarray(grids.structure_factor_k) == 0.0)
+    assert np.all(np.asarray(grids.potential_grid) == 0.0)
+    assert np.isfinite(np.asarray(grids.influence_k)).all()
+    assert float(np.asarray(rec_e)) == 0.0
+    assert rec_f.shape == positions.shape
+    assert np.all(np.asarray(rec_f) == 0.0)
+    assert float(np.asarray(scal_e)) == 0.0
+    assert scal_f.shape == positions.shape
+    assert np.all(np.asarray(scal_f) == 0.0)
+    for value in scal_comp.values():
+        assert float(np.asarray(value)) == 0.0
+
+
+def test_scalable_ewald_matches_reference_when_real_cutoff_exceeds_half_box():
+    cell = Cell.cubic(8.0)
+    positions, charges = _neutral_fixture(16, 8.0, seed=97)
+    # real_cutoff = 5.5 > L / 2 = 4.0 exercises the multi-image direct-space fallback.
+    config = EwaldReferenceConfig(
+        alpha=0.35,
+        real_cutoff=5.5,
+        reciprocal_cutoff=3,
+    )
+
+    ref_energy, ref_forces, ref_components = ewald_reference_coulomb_energy_forces(
+        positions,
+        charges,
+        cell,
+        config=config,
+    )
+    scal_energy, scal_forces, scal_components = (
+        ewald_reference.scalable_ewald_coulomb_energy_forces(
+            positions,
+            charges,
+            cell,
+            config=config,
+            k_chunk_size=29,
+        )
+    )
+    mx.eval(
+        ref_energy,
+        ref_forces,
+        scal_energy,
+        scal_forces,
+        *ref_components.values(),
+        *scal_components.values(),
+    )
+
+    np.testing.assert_allclose(
+        float(np.asarray(scal_energy)),
+        float(np.asarray(ref_energy)),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(scal_forces, dtype=np.float64),
+        np.asarray(ref_forces, dtype=np.float64),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+    for key in ("coulomb_real", "coulomb_reciprocal", "coulomb_self"):
+        np.testing.assert_allclose(
+            float(np.asarray(scal_components[key])),
+            float(np.asarray(ref_components[key])),
+            rtol=1.0e-5,
+            atol=1.0e-5,
+        )
+
+
+def test_ewald_reference_validates_numeric_and_mesh_inputs():
+    cell = Cell.cubic(12.0)
+    positions, charges = _neutral_fixture(8, 12.0, seed=101)
+
+    for bad_mesh in ((8, 8), (True, 8, 8), (3, 8, 8), (8.0, 8, 8)):
+        with pytest.raises(ValueError, match="base_pme_mesh_shape"):
+            ewald_reference.resolve_constant_density_parameters(
+                atom_count=64,
+                atoms_per_angstrom3=0.05,
+                base_alpha=0.35,
+                base_real_cutoff=5.0,
+                base_pme_mesh_shape=bad_mesh,  # type: ignore[arg-type]
+            )
+
+    for bad_alpha in (0.0, -0.2, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="alpha"):
+            ewald_reference.ewald_reciprocal_chunked_energy_forces(
+                positions,
+                charges,
+                cell,
+                alpha=bad_alpha,  # type: ignore[arg-type]
+                reciprocal_cutoff=3,
+            )
+
+    for bad_coulomb in (float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="coulomb_constant"):
+            ewald_reference.ewald_reciprocal_chunked_energy_forces(
+                positions,
+                charges,
+                cell,
+                alpha=0.35,
+                reciprocal_cutoff=3,
+                coulomb_constant=bad_coulomb,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="coulomb_constant"):
+            ewald_reference.scalable_ewald_coulomb_energy_forces(
+                positions,
+                charges,
+                cell,
+                coulomb_constant=bad_coulomb,  # type: ignore[arg-type]
+            )
+
+    bad_positions = np.asarray(positions, dtype=np.float32).copy()
+    bad_positions[0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        ewald_reference.ewald_reciprocal_chunked_energy_forces(
+            mx.array(bad_positions),
+            charges,
+            cell,
+            alpha=0.35,
+            reciprocal_cutoff=3,
+        )
+    with pytest.raises(ValueError, match="finite"):
+        ewald_reference.scalable_ewald_coulomb_energy_forces(
+            mx.array(bad_positions),
+            charges,
+            cell,
+        )
+
+    bad_charges = np.asarray(charges, dtype=np.float32).copy()
+    bad_charges[0] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        ewald_reference.ewald_reciprocal_chunked_energy_forces(
+            positions,
+            mx.array(bad_charges),
+            cell,
+            alpha=0.35,
+            reciprocal_cutoff=3,
+        )
+    with pytest.raises(ValueError, match="finite"):
+        ewald_reference.scalable_ewald_coulomb_energy_forces(
+            positions,
+            mx.array(bad_charges),
+            cell,
+        )
+
+    with pytest.raises(ValueError, match="alpha"):
+        ewald_reference.scalable_ewald_coulomb_energy_forces(
+            positions,
+            charges,
+            cell,
+            config=EwaldReferenceConfig(alpha=True),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("atom_count", [64, 128])
+def test_scalable_ewald_matches_reference_on_metal_gpu(atom_count):
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU is unavailable")
+
+    density = 0.04
+    cell_length = float((atom_count / density) ** (1.0 / 3.0))
+    cell = Cell.cubic(cell_length)
+    positions, charges = _neutral_fixture(atom_count, cell_length, seed=19)
+    config = EwaldReferenceConfig(
+        alpha=0.35,
+        real_cutoff=5.0,
+        reciprocal_cutoff=4,
+    )
+
+    with mx.stream(mx.gpu):
+        ref_energy, ref_forces, ref_components = ewald_reference_coulomb_energy_forces(
+            positions,
+            charges,
+            cell,
+            config=config,
+        )
+        scal_energy, scal_forces, scal_components = (
+            ewald_reference.scalable_ewald_coulomb_energy_forces(
+                positions,
+                charges,
+                cell,
+                config=config,
+                k_chunk_size=37,
+            )
+        )
+        mx.eval(
+            ref_energy,
+            ref_forces,
+            scal_energy,
+            scal_forces,
+            *ref_components.values(),
+            *scal_components.values(),
+        )
+
+    np.testing.assert_allclose(
+        float(np.asarray(scal_energy)),
+        float(np.asarray(ref_energy)),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+    np.testing.assert_allclose(
+        np.asarray(scal_forces, dtype=np.float64),
+        np.asarray(ref_forces, dtype=np.float64),
+        rtol=1.0e-5,
+        atol=1.0e-5,
+    )
+    for key in ("coulomb_real", "coulomb_reciprocal", "coulomb_self"):
+        np.testing.assert_allclose(
+            float(np.asarray(scal_components[key])),
+            float(np.asarray(ref_components[key])),
+            rtol=1.0e-5,
+            atol=1.0e-5,
+        )

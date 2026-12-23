@@ -24,6 +24,7 @@ _PBE_BETA = 0.06672455060314922
 _PBE_GAMMA = (1.0 - log(2.0)) / (pi * pi)
 
 _DENSITY_FLOOR = 1.0e-30
+_PBE_GRADIENT_TAPER_DENSITY = 1.0e-13
 
 
 def normalize_xc_name(xc: str) -> XCName:
@@ -216,8 +217,21 @@ def _pbe_radial(
 
     n_safe = np.maximum(density, _DENSITY_FLOOR)
     x = np.arange(1, int(r.size) + 1, dtype=np.float64) * step
-    dn_dr = CubicSpline(x, n_safe)(x, 1) / rp
-    sigma = dn_dr * dn_dr
+    # Differentiate the raw unclamped density so exponential tails never develop
+    # a C0 spline kink at the density floor.
+    dn_dr = CubicSpline(x, density)(x, 1) / rp
+    sigma_raw = dn_dr * dn_dr
+
+    # Smoothly damp gradient terms in the deep exponential tail using
+    # g(n) = n^4 / (n^4 + n0^4), preserving exact variational consistency.
+    n0 = _PBE_GRADIENT_TAPER_DENSITY
+    high = n_safe >= n0
+    ratio = np.where(high, n0 / np.where(high, n_safe, n0), n_safe / n0)
+    r4 = ratio * ratio * ratio * ratio
+    g_taper = np.where(high, 1.0 / (1.0 + r4), r4 / (1.0 + r4))
+    one_minus_g = np.where(high, r4 / (1.0 + r4), 1.0 / (1.0 + r4))
+    dg_dn = (4.0 / n_safe) * g_taper * one_minus_g
+    sigma = g_taper * sigma_raw
 
     eps_x_unif, v_x_unif = _dirac_exchange(n_safe)
     kf = np.cbrt(3.0 * pi * pi * n_safe)
@@ -228,7 +242,7 @@ def _pbe_radial(
     dfx_ds2 = _PBE_MU / (u_x * u_x)
     eps_x = eps_x_unif * f_x
     dex_dn = v_x_unif * f_x + eps_x_unif * dfx_ds2 * (-(8.0 / 3.0) * s2)
-    dex_dsigma = n_safe * eps_x_unif * dfx_ds2 / (denom_s * denom_s)
+    dex_dsigma_eff = n_safe * eps_x_unif * dfx_ds2 / (denom_s * denom_s)
 
     eps_c_unif, v_c_unif, dec_dn = _pw92_correlation(n_safe)
     ks = np.sqrt(4.0 * kf / pi)
@@ -262,11 +276,12 @@ def _pbe_radial(
     )
     dh_dn = dh_dec_u * dec_dn + dh_dt2 * (-(7.0 / 3.0) * t2 / n_safe)
     dec_tot_dn = v_c_unif + h_pbe + n_safe * dh_dn
-    dec_tot_dsigma = n_safe * dh_dt2 / (denom_t * denom_t)
+    dec_tot_dsigma_eff = n_safe * dh_dt2 / (denom_t * denom_t)
 
     eps_xc = eps_x + eps_c
-    de_dn = dex_dn + dec_tot_dn
-    de_dsigma = dex_dsigma + dec_tot_dsigma
+    de_dsigma_eff = dex_dsigma_eff + dec_tot_dsigma_eff
+    de_dn = dex_dn + dec_tot_dn + de_dsigma_eff * dg_dn * sigma_raw
+    de_dsigma = de_dsigma_eff * g_taper
 
     flux = 2.0 * (r * r) * de_dsigma * dn_dr
     dflux_dr = CubicSpline(x, flux)(x, 1) / rp
@@ -341,6 +356,9 @@ def build_upf_radial_projectors(
         [proj.angular_momentum for proj in pseudo.nonlocal_projectors],
         dtype=np.int64,
     )
+    if np.any(angular < 0):
+        msg = "UPF nonlocal projector angular momentum must be non-negative"
+        raise ValueError(msg)
     cross_angular = angular[:, None] != angular[None, :]
     if np.any(np.abs(coupling[cross_angular]) > 1.0e-12):
         msg = "scalar UPF PP_DIJ cannot couple different angular momentum channels"
@@ -441,6 +459,15 @@ def solve_radial_channel(
     eigenproblems.
     """
 
+    n_grid = int(r.size)
+    if isinstance(n_states, bool) or not isinstance(n_states, (int, np.integer)):
+        msg = f"requested n_states must be an integer in [1, {n_grid}]"
+        raise ValueError(msg)
+    requested_states = int(n_states)
+    if requested_states < 1 or requested_states > n_grid:
+        msg = f"requested n_states ({requested_states}) must lie in [1, n_grid={n_grid}]"
+        raise ValueError(msg)
+
     inv_h2 = 1.0 / (step * step)
     diag = (
         (inv_h2 + 0.125) / (rp * rp)
@@ -454,18 +481,18 @@ def solve_radial_channel(
             diag,
             off,
             select="i",
-            select_range=(0, n_states - 1),
+            select_range=(0, requested_states - 1),
         )
     else:
         betas, coupling = nonlocal_channel
         proj = betas * np.sqrt(step * rp)[None, :]
         ham = np.diag(diag) + np.diag(off, 1) + np.diag(off, -1) + proj.T @ coupling @ proj
         ham = 0.5 * (ham + ham.T)
-        evals, evecs = eigh(ham, subset_by_index=[0, n_states - 1])
+        evals, evecs = eigh(ham, subset_by_index=[0, requested_states - 1])
 
     inv_weight = 1.0 / np.sqrt(step * rp)
     wavefunctions: list[np.ndarray] = []
-    for state_idx in range(n_states):
+    for state_idx in range(requested_states):
         u = evecs[:, state_idx] * inv_weight
         norm = sqrt(max(integrate_shifted_log(u * u, rp, step), 1.0e-300))
         u = canonicalize_radial_sign(u / norm)
@@ -714,10 +741,37 @@ def compute_radial_logarithmic_derivatives(
                 ],
                 dtype=np.float64,
             )
-            coeffs = np.linalg.solve(
-                np.eye(proj_count, dtype=np.float64) - coupling @ m_mat,
-                coupling @ b_vec,
-            )
+            system_mat = np.eye(proj_count, dtype=np.float64) - coupling @ m_mat
+            rhs_vec = coupling @ b_vec
+            if not np.isfinite(system_mat).all() or not np.isfinite(rhs_vec).all():
+                msg = (
+                    "non-finite nonlocal scattering system for "
+                    f"l={angular_momentum} at energy={e_val:.12g} Ha"
+                )
+                raise ValueError(msg)
+            singular_values = np.linalg.svd(system_mat, compute_uv=False)
+            max_sv = float(singular_values[0]) if singular_values.size else 0.0
+            min_sv = float(singular_values[-1]) if singular_values.size else 0.0
+            if max_sv == 0.0 or min_sv <= 1.0e-12 * max(1.0, max_sv):
+                msg = (
+                    "singular nonlocal scattering system for "
+                    f"l={angular_momentum} at energy={e_val:.12g} Ha"
+                )
+                raise ValueError(msg)
+            try:
+                coeffs = np.linalg.solve(system_mat, rhs_vec)
+            except np.linalg.LinAlgError as err:
+                msg = (
+                    "singular nonlocal scattering system for "
+                    f"l={angular_momentum} at energy={e_val:.12g} Ha"
+                )
+                raise ValueError(msg) from err
+            if not np.isfinite(coeffs).all():
+                msg = (
+                    "singular nonlocal scattering system for "
+                    f"l={angular_momentum} at energy={e_val:.12g} Ha"
+                )
+                raise ValueError(msg)
             u_total = u0 + sum(
                 coeffs[p_idx] * particular[p_idx] for p_idx in range(proj_count)
             )

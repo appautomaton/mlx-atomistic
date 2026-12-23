@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import asdict, dataclass
 from math import ceil, pi, sqrt
 from pathlib import Path
@@ -88,6 +88,70 @@ class EwaldReferenceBenchmarkResult:
         """Return a JSON- and CSV-safe row."""
 
         return asdict(self)
+
+
+def _validate_positive_finite_float(value: object, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value,
+        (int, float, np.integer, np.floating),
+    ):
+        msg = f"{name} must be finite and positive"
+        raise ValueError(msg)
+    parsed = float(value)
+    if not np.isfinite(parsed) or parsed <= 0.0:
+        msg = f"{name} must be finite and positive"
+        raise ValueError(msg)
+    return parsed
+
+
+def _validate_finite_float(value: object, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value,
+        (int, float, np.integer, np.floating),
+    ):
+        msg = f"{name} must be finite"
+        raise ValueError(msg)
+    parsed = float(value)
+    if not np.isfinite(parsed):
+        msg = f"{name} must be finite"
+        raise ValueError(msg)
+    return parsed
+
+
+def _validate_nonnegative_finite_float(value: object, name: str) -> float:
+    parsed = _validate_finite_float(value, name)
+    if parsed < 0.0:
+        msg = f"{name} must be finite and non-negative"
+        raise ValueError(msg)
+    return parsed
+
+
+def _validate_int_bound(value: object, name: str, *, minimum: int) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be an integer >= {minimum}"
+        raise ValueError(msg)
+    parsed = int(value)
+    if parsed < minimum:
+        msg = f"{name} must be an integer >= {minimum}"
+        raise ValueError(msg)
+    return parsed
+
+
+def _validate_mesh_shape(value: object, name: str) -> tuple[int, int, int]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) != 3:
+        msg = f"{name} must contain three integers >= 4"
+        raise ValueError(msg)
+    parsed: list[int] = []
+    for entry in value:
+        if isinstance(entry, (bool, np.bool_)) or not isinstance(entry, (int, np.integer)):
+            msg = f"{name} must contain three integers >= 4"
+            raise ValueError(msg)
+        size = int(entry)
+        if size < 4:
+            msg = f"{name} must contain three integers >= 4"
+            raise ValueError(msg)
+        parsed.append(size)
+    return (parsed[0], parsed[1], parsed[2])
 
 
 def _validate_ewald_scaling(value: str) -> EwaldScalingMode:
@@ -190,34 +254,20 @@ def resolve_constant_density_parameters(
     while scaling the mesh linearly with ``L`` at fixed grid spacing.
     """
 
-    if isinstance(atom_count, bool) or not isinstance(atom_count, (int, np.integer)):
+    if isinstance(atom_count, (bool, np.bool_)) or not isinstance(atom_count, (int, np.integer)):
         msg = "atom_count must be an integer greater than 1"
         raise ValueError(msg)
     if int(atom_count) <= 1:
         msg = "atom_count must be greater than 1"
         raise ValueError(msg)
-    if isinstance(atoms_per_angstrom3, bool):
-        msg = "atoms_per_angstrom3 must be finite and positive"
-        raise ValueError(msg)
-    rho = float(atoms_per_angstrom3)
-    if not np.isfinite(rho) or rho <= 0.0:
-        msg = "atoms_per_angstrom3 must be finite and positive"
-        raise ValueError(msg)
-    if isinstance(base_alpha, bool) or isinstance(base_real_cutoff, bool):
-        msg = "base_alpha and base_real_cutoff must be finite and positive"
-        raise ValueError(msg)
-    alpha0 = float(base_alpha)
-    rcut0 = float(base_real_cutoff)
-    if not np.isfinite(alpha0) or alpha0 <= 0.0:
-        msg = "base_alpha must be finite and positive"
-        raise ValueError(msg)
-    if not np.isfinite(rcut0) or rcut0 <= 0.0:
-        msg = "base_real_cutoff must be finite and positive"
-        raise ValueError(msg)
+    rho = _validate_positive_finite_float(atoms_per_angstrom3, "atoms_per_angstrom3")
+    alpha0 = _validate_positive_finite_float(base_alpha, "base_alpha")
+    rcut0 = _validate_positive_finite_float(base_real_cutoff, "base_real_cutoff")
+    validated_mesh = _validate_mesh_shape(base_pme_mesh_shape, "base_pme_mesh_shape")
     scaling = _validate_ewald_scaling(ewald_scaling)
 
     if reference_atoms is not None and (
-        isinstance(reference_atoms, bool)
+        isinstance(reference_atoms, (bool, np.bool_))
         or not isinstance(reference_atoms, (int, np.integer))
     ):
         msg = "reference_atoms must be an integer greater than 1"
@@ -245,7 +295,7 @@ def resolve_constant_density_parameters(
     mesh_scale = cell_length / ref_cell_length
     pme_mesh_shape = tuple(
         max(4, int(ceil(float(size) * mesh_scale - 1e-12)))
-        for size in base_pme_mesh_shape
+        for size in validated_mesh
     )
     return EwaldScalingParameters(
         cell_length=cell_length,
@@ -310,17 +360,19 @@ def ewald_reciprocal_chunked_energy_forces(
     """Evaluate exact reciprocal Ewald energy and forces in bounded k chunks.
 
     Uses inversion symmetry over the positive half-space of
-    ``[-reciprocal_cutoff, reciprocal_cutoff]**3 \\ {(0, 0, 0)}`` and matrix
-    multiplication so peak memory stays ``O(N + chunk_size)`` instead of
-    allocating dense ``(N, N_k, 3)`` tensors.
+    ``[-reciprocal_cutoff, reciprocal_cutoff]**3 \\ {(0, 0, 0)}`` and exact
+    FP32 elementwise contractions so peak memory stays bounded and Metal GPU
+    execution avoids TF32 operand rounding.
     """
 
-    if reciprocal_cutoff < 0:
-        msg = "reciprocal_cutoff must be non-negative"
-        raise ValueError(msg)
-    if k_chunk_size <= 0:
-        msg = "k_chunk_size must be positive"
-        raise ValueError(msg)
+    resolved_alpha = _validate_positive_finite_float(alpha, "alpha")
+    resolved_coulomb = _validate_finite_float(coulomb_constant, "coulomb_constant")
+    resolved_k_cut = _validate_int_bound(
+        reciprocal_cutoff,
+        "reciprocal_cutoff",
+        minimum=0,
+    )
+    resolved_chunk = _validate_int_bound(k_chunk_size, "k_chunk_size", minimum=1)
     if not isinstance(cell, Cell) or not cell.is_orthorhombic:
         msg = "chunked Ewald reciprocal sum requires an orthorhombic Cell"
         raise ValueError(msg)
@@ -332,30 +384,43 @@ def ewald_reciprocal_chunked_energy_forces(
     if charges_mx.shape != (positions_mx.shape[0],):
         msg = "charges must have shape (n_atoms,)"
         raise ValueError(msg)
+    if positions_mx.size > 0 and not bool(mx.all(mx.isfinite(positions_mx)).item()):
+        msg = "positions must contain only finite values"
+        raise ValueError(msg)
+    if charges_mx.size > 0 and not bool(mx.all(mx.isfinite(charges_mx)).item()):
+        msg = "charges must contain only finite values"
+        raise ValueError(msg)
 
     cell_lengths = np.asarray(cell.lengths, dtype=np.float64)
-    if cell_lengths.shape != (3,) or np.any(cell_lengths <= 0.0):
+    if (
+        cell_lengths.shape != (3,)
+        or not np.all(np.isfinite(cell_lengths))
+        or np.any(cell_lengths <= 0.0)
+    ):
         msg = "chunked Ewald requires positive orthorhombic cell lengths"
         raise ValueError(msg)
     n_atoms = int(positions_mx.shape[0])
-    if reciprocal_cutoff == 0 or n_atoms == 0:
+    if resolved_k_cut == 0 or n_atoms == 0:
         return mx.array(0.0, dtype=mx.float32), mx.zeros_like(positions_mx)
 
     volume = float(np.prod(cell_lengths, dtype=np.float64))
-    prefactor = float(coulomb_constant) * 4.0 * pi / volume
-    inv_four_alpha2 = 1.0 / (4.0 * float(alpha) * float(alpha))
-    effective_chunk = max(1, min(int(k_chunk_size), _MAX_CHUNK_ELEMENTS // max(1, n_atoms)))
+    prefactor = resolved_coulomb * 4.0 * pi / volume
+    inv_four_alpha2 = 1.0 / (4.0 * resolved_alpha * resolved_alpha)
+    effective_chunk = max(
+        1,
+        min(resolved_chunk, _MAX_CHUNK_ELEMENTS // max(1, 3 * n_atoms)),
+    )
 
     total_energy = mx.array(0.0, dtype=mx.float32)
     total_forces = mx.zeros_like(positions_mx)
     charges_col = charges_mx[:, None]
     for chunk_np in _iter_positive_halfspace_k_chunks(
         cell_lengths,
-        reciprocal_cutoff,
+        resolved_k_cut,
         effective_chunk,
     ):
         k_chunk = mx.array(chunk_np, dtype=mx.float32)
-        k_dot_r = mx.matmul(positions_mx, mx.transpose(k_chunk))
+        k_dot_r = mx.sum(positions_mx[:, None, :] * k_chunk[None, :, :], axis=-1)
         cos_phase = mx.cos(k_dot_r)
         sin_phase = mx.sin(k_dot_r)
         structure_cos = mx.sum(charges_col * cos_phase, axis=0)
@@ -370,7 +435,10 @@ def ewald_reciprocal_chunked_energy_forces(
             * charges_col
             * (structure_cos[None, :] * sin_phase - structure_sin[None, :] * cos_phase)
         )
-        total_forces = total_forces + mx.matmul(force_scale, k_chunk)
+        total_forces = total_forces + mx.sum(
+            force_scale[:, :, None] * k_chunk[None, :, :],
+            axis=1,
+        )
         mx.eval(total_energy, total_forces)
     return total_energy.astype(mx.float32), total_forces.astype(mx.float32)
 
@@ -395,7 +463,22 @@ def scalable_ewald_coulomb_energy_forces(
     `ewald_reciprocal_chunked_energy_forces`.
     """
 
+    if config is not None and not isinstance(config, EwaldReferenceConfig):
+        msg = "config must be an EwaldReferenceConfig or None"
+        raise TypeError(msg)
     resolved = EwaldReferenceConfig() if config is None else config
+    resolved_alpha = _validate_positive_finite_float(resolved.alpha, "alpha")
+    resolved_coulomb = _validate_finite_float(coulomb_constant, "coulomb_constant")
+    resolved_k_cut = _validate_int_bound(
+        resolved.reciprocal_cutoff,
+        "reciprocal_cutoff",
+        minimum=0,
+    )
+    resolved_charge_tol = _validate_nonnegative_finite_float(
+        resolved.charge_tolerance,
+        "charge_tolerance",
+    )
+    resolved_chunk = _validate_int_bound(k_chunk_size, "k_chunk_size", minimum=1)
     positions_mx = mx.array(positions, dtype=mx.float32)
     charges_mx = mx.array(charges, dtype=mx.float32)
     if positions_mx.ndim != 2 or positions_mx.shape[1] != 3:
@@ -404,22 +487,32 @@ def scalable_ewald_coulomb_energy_forces(
     if charges_mx.shape != (positions_mx.shape[0],):
         msg = "charges must have shape (n_atoms,)"
         raise ValueError(msg)
+    if positions_mx.size > 0 and not bool(mx.all(mx.isfinite(positions_mx)).item()):
+        msg = "positions must contain only finite values"
+        raise ValueError(msg)
+    if charges_mx.size > 0 and not bool(mx.all(mx.isfinite(charges_mx)).item()):
+        msg = "charges must contain only finite values"
+        raise ValueError(msg)
     if not isinstance(cell, Cell) or not cell.is_orthorhombic:
         msg = "scalable Ewald requires an orthorhombic Cell"
         raise ValueError(msg)
     cell_lengths = np.asarray(cell.lengths, dtype=np.float64)
-    if cell_lengths.shape != (3,) or np.any(cell_lengths <= 0.0):
+    if (
+        cell_lengths.shape != (3,)
+        or not np.all(np.isfinite(cell_lengths))
+        or np.any(cell_lengths <= 0.0)
+    ):
         msg = "scalable Ewald requires positive orthorhombic cell lengths"
         raise ValueError(msg)
     net_charge = float(np.asarray(mx.sum(charges_mx)))
-    if abs(net_charge) > resolved.charge_tolerance:
+    if abs(net_charge) > resolved_charge_tol:
         msg = f"scalable Ewald requires a neutral system: net_charge={net_charge:g}"
         raise ValueError(msg)
 
     real_cutoff = (
         0.5 * float(np.min(cell_lengths))
         if resolved.real_cutoff is None
-        else float(resolved.real_cutoff)
+        else _validate_positive_finite_float(resolved.real_cutoff, "real_cutoff")
     )
     minimum_image_safe = real_cutoff <= 0.5 * float(np.min(cell_lengths)) + 1e-7
     resolved_pairs = pairs
@@ -433,15 +526,15 @@ def scalable_ewald_coulomb_energy_forces(
 
     direct_config = PMEConfig(
         mesh_shape=(4, 4, 4),
-        alpha=resolved.alpha,
+        alpha=resolved_alpha,
         real_cutoff=real_cutoff,
-        charge_tolerance=resolved.charge_tolerance,
+        charge_tolerance=resolved_charge_tol,
     )
     real_energy, real_forces = pme_coulomb_direct_space_energy_forces(
         positions_mx,
         charges_mx,
         cell,
-        coulomb_constant=coulomb_constant,
+        coulomb_constant=resolved_coulomb,
         config=direct_config,
         pairs=resolved_pairs if minimum_image_safe else None,
         plan=direct_plan,
@@ -450,14 +543,14 @@ def scalable_ewald_coulomb_energy_forces(
         positions_mx,
         charges_mx,
         cell,
-        alpha=resolved.alpha,
-        reciprocal_cutoff=resolved.reciprocal_cutoff,
-        coulomb_constant=coulomb_constant,
-        k_chunk_size=k_chunk_size,
+        alpha=resolved_alpha,
+        reciprocal_cutoff=resolved_k_cut,
+        coulomb_constant=resolved_coulomb,
+        k_chunk_size=resolved_chunk,
     )
     self_energy = (
-        -float(coulomb_constant)
-        * resolved.alpha
+        -resolved_coulomb
+        * resolved_alpha
         / sqrt(pi)
         * mx.sum(charges_mx * charges_mx)
     ).astype(mx.float32)

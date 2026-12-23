@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes, sha256_bytes
+from mlx_atomistic.dft._periodic_artifact_contracts import _config_payload
 from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
     PeriodicSCFConfig,
@@ -371,12 +372,7 @@ def _ladder_calculation_fingerprint(
             if xc_functional is None
             else str(getattr(xc_functional, "name", type(xc_functional).__name__))
         ),
-        "max_iterations": scf_config.max_iterations,
-        "density_tolerance": scf_config.density_tolerance,
-        "energy_tolerance": scf_config.energy_tolerance,
-        "orbital_tolerance": scf_config.orbital_tolerance,
-        "mixer": scf_config.mixer,
-        "mixing_beta": scf_config.mixing_beta,
+        "scf_config": _config_payload(scf_config),
         "ewald_tolerance": float(ewald_tolerance),
     }
     return sha256_bytes(canonical_json_bytes(payload))
