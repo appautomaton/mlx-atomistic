@@ -94,14 +94,16 @@ def use_cpu_device() -> None:
 
 
 def _without_negative_strides(value):
-    """Copy a reversed NumPy view, which MLX cannot import, and pass on all other values.
+    """Copy a reversed array view, which MLX cannot import, and pass on all other values.
 
     ``np.ascontiguousarray`` is not enough. It returns a reversed axis of length one
     unchanged, because NumPy already counts that view as contiguous.
     """
 
-    if isinstance(value, np.ndarray) and any(stride < 0 for stride in value.strides):
-        return value.copy()
+    if isinstance(value, np.ndarray | memoryview) and any(
+        stride < 0 for stride in value.strides or ()
+    ):
+        return np.array(value, order="C")
     return value
 
 

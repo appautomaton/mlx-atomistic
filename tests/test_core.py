@@ -52,6 +52,11 @@ def test_as_mx_array_accepts_negative_strides(view, dtype):
     np.testing.assert_array_equal(view, before)
 
 
+def test_as_mx_array_accepts_a_reversed_memoryview():
+    row = _GRID[0].copy()
+    np.testing.assert_array_equal(core_module.as_mx_array(memoryview(row)[::-1]), row[::-1])
+
+
 @pytest.mark.parametrize(
     "value",
     [_GRID, _GRID.T, _GRID[::2], _GRID[:, ::3], np.broadcast_to(_GRID[0], (3, 6)), np.array(3.0)],
