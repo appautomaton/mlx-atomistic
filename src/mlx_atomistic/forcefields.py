@@ -9,6 +9,10 @@ from types import NotImplementedType
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._dihedral_geometry import (
+    dihedral_forces_from_d_energy_d_phi_internal,
+    dihedral_geometry,
+)
 from mlx_atomistic._nonbonded_state import (
     _left_pair_csr as _build_left_pair_csr,
 )
@@ -27,9 +31,6 @@ from mlx_atomistic.charmm_terms import (
 )
 from mlx_atomistic.charmm_terms import (
     CHARMMUreyBradleyPotential as CHARMMUreyBradleyPotential,
-)
-from mlx_atomistic.charmm_terms import (
-    _signed_dihedral_angle,
 )
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.custom_force import (
@@ -602,22 +603,11 @@ class PeriodicDihedralPotential:
         positions: mx.array,
         cell: Cell | None,
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-        i = self.dihedrals[:, 0]
-        j = self.dihedrals[:, 1]
-        k = self.dihedrals[:, 2]
-        m = self.dihedrals[:, 3]
-
-        delta_ab = positions[j] - positions[i]
-        delta_bc = positions[j] - positions[k]
-        delta_cd = positions[m] - positions[k]
-        if cell is not None:
-            delta_ab = cell.minimum_image(delta_ab)
-            delta_bc = cell.minimum_image(delta_bc)
-            delta_cd = cell.minimum_image(delta_cd)
-
-        cross_ab_bc = _cross(delta_ab, delta_bc)
-        cross_bc_cd = _cross(delta_bc, delta_cd)
-        phi = _signed_dihedral_angle(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
+        phi, delta_ab, delta_bc, delta_cd, _, _ = dihedral_geometry(
+            positions,
+            self.dihedrals,
+            cell,
+        )
         return phi, delta_ab, delta_bc, delta_cd
 
     def energy_forces(
@@ -644,36 +634,25 @@ class PeriodicDihedralPotential:
         positions = as_mx_array(positions)
         if self.dihedrals.shape[0] == 0:
             return _zero_energy(positions), mx.zeros_like(positions)
-        i = self.dihedrals[:, 0]
-        j = self.dihedrals[:, 1]
-        k = self.dihedrals[:, 2]
-        m = self.dihedrals[:, 3]
 
-        phi, delta_ab, delta_bc, delta_cd = self._openmm_dihedral_components(positions, cell)
+        phi, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
+            positions,
+            self.dihedrals,
+            cell,
+        )
         delta_angle = self.periodicity * phi + self.phase
         energy = mx.sum(self.k * (1.0 + mx.cos(delta_angle)))
-        d_energy_d_phi = self.k * self.periodicity * mx.sin(delta_angle)
+        d_energy_d_phi_internal = -(self.k * self.periodicity * mx.sin(delta_angle))
 
-        cross_ab_bc = _cross(delta_ab, delta_bc)
-        cross_bc_cd = _cross(delta_bc, delta_cd)
-        norm_cross_1 = _norm2(cross_ab_bc)
-        norm_cross_2 = _norm2(cross_bc_cd)
-        norm_bc = _norm(delta_bc)
-        norm_bc2 = _norm2(delta_bc)
-
-        factor_i = (-d_energy_d_phi * norm_bc / norm_cross_1)[:, None]
-        factor_m = (d_energy_d_phi * norm_bc / norm_cross_2)[:, None]
-        force_i = factor_i * cross_ab_bc
-        force_m = factor_m * cross_bc_cd
-
-        factor_j = (mx.sum(delta_ab * delta_bc, axis=-1) / norm_bc2)[:, None]
-        factor_k = (mx.sum(delta_cd * delta_bc, axis=-1) / norm_bc2)[:, None]
-        shared = factor_j * force_i - factor_k * force_m
-        force_j = -(force_i - shared)
-        force_k = -(force_m + shared)
-
-        forces = _sum_atom_vectors(
-            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
+        forces = dihedral_forces_from_d_energy_d_phi_internal(
+            positions,
+            self.dihedrals,
+            delta_ab,
+            delta_bc,
+            delta_cd,
+            d_energy_d_phi_internal,
+            cross_ab_bc=cross_ab_bc,
+            cross_bc_cd=cross_bc_cd,
         )
         return energy, forces
 
@@ -803,42 +782,27 @@ class RBDihedralPotential:
         positions = as_mx_array(positions)
         if self.dihedrals.shape[0] == 0:
             return _zero_energy(positions), mx.zeros_like(positions)
-        i = self.dihedrals[:, 0]
-        j = self.dihedrals[:, 1]
-        k = self.dihedrals[:, 2]
-        m = self.dihedrals[:, 3]
 
-        phi, delta_ab, delta_bc, delta_cd = PeriodicDihedralPotential._openmm_dihedral_components(
-            self,
+        phi, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
             positions,
+            self.dihedrals,
             cell,
         )
         rb_angle = phi - np.pi
         cosine = mx.cos(rb_angle)
         energy = self._energy_from_cosine(cosine)
         d_energy_d_cosine = self._energy_derivative_from_cosine(cosine)
-        d_energy_d_phi = mx.sin(rb_angle) * d_energy_d_cosine
+        d_energy_d_phi_internal = -(mx.sin(rb_angle) * d_energy_d_cosine)
 
-        cross_ab_bc = _cross(delta_ab, delta_bc)
-        cross_bc_cd = _cross(delta_bc, delta_cd)
-        norm_cross_1 = _norm2(cross_ab_bc)
-        norm_cross_2 = _norm2(cross_bc_cd)
-        norm_bc = _norm(delta_bc)
-        norm_bc2 = _norm2(delta_bc)
-
-        factor_i = (-d_energy_d_phi * norm_bc / norm_cross_1)[:, None]
-        factor_m = (d_energy_d_phi * norm_bc / norm_cross_2)[:, None]
-        force_i = factor_i * cross_ab_bc
-        force_m = factor_m * cross_bc_cd
-
-        factor_j = (mx.sum(delta_ab * delta_bc, axis=-1) / norm_bc2)[:, None]
-        factor_k = (mx.sum(delta_cd * delta_bc, axis=-1) / norm_bc2)[:, None]
-        shared = factor_j * force_i - factor_k * force_m
-        force_j = -(force_i - shared)
-        force_k = -(force_m + shared)
-
-        forces = _sum_atom_vectors(
-            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
+        forces = dihedral_forces_from_d_energy_d_phi_internal(
+            positions,
+            self.dihedrals,
+            delta_ab,
+            delta_bc,
+            delta_cd,
+            d_energy_d_phi_internal,
+            cross_ab_bc=cross_ab_bc,
+            cross_bc_cd=cross_bc_cd,
         )
         return mx.sum(energy), forces
 
@@ -881,12 +845,12 @@ class ImproperDihedralPotential(PeriodicDihedralPotential):
         positions = as_mx_array(positions)
         if self.dihedrals.shape[0] == 0:
             return _zero_energy(positions), mx.zeros_like(positions)
-        i = self.dihedrals[:, 0]
-        j = self.dihedrals[:, 1]
-        k = self.dihedrals[:, 2]
-        m = self.dihedrals[:, 3]
 
-        phi, delta_ab, delta_bc, delta_cd = self._openmm_dihedral_components(positions, cell)
+        phi, delta_ab, delta_bc, delta_cd, cross_ab_bc, cross_bc_cd = dihedral_geometry(
+            positions,
+            self.dihedrals,
+            cell,
+        )
         periodic_angle = self.periodicity * phi + self.phase
         periodic_energy = self.k * (1.0 + mx.cos(periodic_angle))
         periodic_force_derivative = self.k * self.periodicity * mx.sin(periodic_angle)
@@ -901,26 +865,15 @@ class ImproperDihedralPotential(PeriodicDihedralPotential):
             periodic_force_derivative,
         )
 
-        cross_ab_bc = _cross(delta_ab, delta_bc)
-        cross_bc_cd = _cross(delta_bc, delta_cd)
-        norm_cross_1 = _norm2(cross_ab_bc)
-        norm_cross_2 = _norm2(cross_bc_cd)
-        norm_bc = _norm(delta_bc)
-        norm_bc2 = _norm2(delta_bc)
-
-        factor_i = (-force_derivative * norm_bc / norm_cross_1)[:, None]
-        factor_m = (force_derivative * norm_bc / norm_cross_2)[:, None]
-        force_i = factor_i * cross_ab_bc
-        force_m = factor_m * cross_bc_cd
-
-        factor_j = (mx.sum(delta_ab * delta_bc, axis=-1) / norm_bc2)[:, None]
-        factor_k = (mx.sum(delta_cd * delta_bc, axis=-1) / norm_bc2)[:, None]
-        shared = factor_j * force_i - factor_k * force_m
-        force_j = -(force_i - shared)
-        force_k = -(force_m + shared)
-
-        forces = _sum_atom_vectors(
-            positions, (i, force_i), (j, force_j), (k, force_k), (m, force_m)
+        forces = dihedral_forces_from_d_energy_d_phi_internal(
+            positions,
+            self.dihedrals,
+            delta_ab,
+            delta_bc,
+            delta_cd,
+            -force_derivative,
+            cross_ab_bc=cross_ab_bc,
+            cross_bc_cd=cross_bc_cd,
         )
         return energy, forces
 
