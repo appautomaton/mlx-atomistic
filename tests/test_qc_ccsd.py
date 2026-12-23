@@ -64,6 +64,13 @@ _H2S_ATOMS = [
     ("H", (0.0, 1.81, 1.75)),
     ("H", (0.0, -1.81, 1.75)),
 ]
+_CH4_ATOMS = [
+    ("C", (0.0, 0.0, 0.0)),
+    ("H", (1.1888, 1.1888, 1.1888)),
+    ("H", (-1.1888, -1.1888, 1.1888)),
+    ("H", (-1.1888, 1.1888, -1.1888)),
+    ("H", (1.1888, -1.1888, -1.1888)),
+]
 
 
 def _make_system(atoms: list[tuple[str, tuple[float, float, float]]]) -> MolecularSystem:
@@ -580,7 +587,8 @@ def test_edge_cases_validation_and_immutability() -> None:
     with pytest.raises(ValueError, match="strictly positive"):
         run_riccsd(replace(rhf_fix, fock_matrix=-rhf_fix.fock_matrix), ri_fix)
 
-    # compute_riccsd_triples rejects mismatched partitions and asymmetric t2.
+    # compute_riccsd_triples rejects mismatched partitions, unconverged CCSD,
+    # asymmetric t2, open-shell spin, mismatched E_nuc, inverted gap, and huge ints.
     res_fix = run_riccsd(rhf_fix, ri_fix, config=RICCSDConfig(energy_tol=1e-10, amplitude_tol=1e-8))
     bad_t2 = res_fix.t2.copy()
     bad_t2[0, 1, 0, 1] += 1e-2
@@ -588,6 +596,255 @@ def test_edge_cases_validation_and_immutability() -> None:
         compute_riccsd_triples(replace(res_fix, t2=bad_t2), rhf_fix, ri_fix, system=sys_fix)
     with pytest.raises(ValueError, match="orbital partition"):
         compute_riccsd_triples(res_a, rhf_fix, ri_fix)
+    with pytest.raises(ValueError, match="converged RICCSDResult"):
+        compute_riccsd_triples(res_unconv, rhf_fix, ri_fix, system=sys_fix)
+    e_t_unconv = compute_riccsd_triples(
+        res_unconv,
+        rhf_fix,
+        ri_fix,
+        system=sys_fix,
+        allow_unconverged=True,
+    )
+    assert np.isfinite(e_t_unconv)
+
+    # Unconverged CCSD with include_triples=True skips (T) cleanly (triples_energy is None).
+    res_unconv_t = run_riccsd(
+        rhf_fix,
+        ri_fix,
+        config=RICCSDConfig(max_iterations=1, include_triples=True),
+    )
+    assert not res_unconv_t.converged
+    assert res_unconv_t.triples_energy is None
+
+    # Open-shell MolecularSystem (spin != 0) rejected by both entry points.
+    sys_triplet = MolecularSystem.from_positions(
+        sys_fix.symbols,
+        sys_fix.positions_bohr,
+        spin=2,
+        unit="bohr",
+    )
+    with pytest.raises(ValueError, match="spin == 0"):
+        run_riccsd(rhf_fix, ri_fix, system=sys_triplet, config=RICCSDConfig(frozen_core=True))
+    with pytest.raises(ValueError, match="spin == 0"):
+        compute_riccsd_triples(res_fix, rhf_fix, ri_fix, system=sys_triplet)
+
+    # Mismatched nuclear_repulsion_energy rejected.
+    bad_nuc_ri = RIIntegrals(
+        overlap=ri_fix.overlap,
+        kinetic=ri_fix.kinetic,
+        nuclear=ri_fix.nuclear,
+        b_tensor=ri_fix.b_tensor,
+        nuclear_repulsion_energy=ri_fix.nuclear_repulsion_energy + 1e-3,
+        n_electrons=ri_fix.n_electrons,
+    )
+    with pytest.raises(ValueError, match="nuclear_repulsion_energy"):
+        run_riccsd(rhf_fix, bad_nuc_ri)
+
+    # Huge Python int raises ValueError rather than OverflowError.
+    with pytest.raises(ValueError, match="finite"):
+        RICCSDConfig(energy_tol=10**400)
+
+    # Inverted gap rejected by compute_riccsd_triples even for Pauli-forbidden n_o == 1.
+    res_h2_conv = run_riccsd(rhf_h2, ri_h2, config=_TIGHT_CCSD_CFG)
+    with pytest.raises(ValueError, match="strictly positive"):
+        compute_riccsd_triples(res_h2_conv, replace(rhf_h2, fock_matrix=-rhf_h2.fock_matrix), ri_h2)
+
+
+def test_audit_hardening_convergence_pauli_lindep_noncanon_and_diis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression suite for P0/P1/P2 audit findings."""
+
+    # 1. P0-1: Stretched N2 must never return converged=True with max_residual > amplitude_tol.
+    n2 = MolecularSystem.from_positions(["N", "N"], [[0.0, 0.0, 0.0], [0.0, 0.0, 3.7]], unit="bohr")
+    ri_n2 = build_ri_integrals(n2, "sto-3g", aux_basis="def2-svp-jkfit")
+    rhf_n2 = run_rhf(ri_n2, config=_TIGHT_RHF_CFG)
+    cfg_n2 = RICCSDConfig(max_iterations=200, energy_tol=1e-4, amplitude_tol=1e-4)
+    res_n2 = run_riccsd(rhf_n2, ri_n2, config=cfg_n2)
+    assert res_n2.converged
+    assert res_n2.max_residual <= cfg_n2.amplitude_tol
+
+    # P0-1: H2O/sto-3g must converge cleanly when the final DIIS iterate satisfies tolerances.
+    sys_fix, ri_fix = _load_h2o_fixture()
+    rhf_fix = run_rhf(ri_fix, config=_TIGHT_RHF_CFG)
+    cfg_11 = RICCSDConfig(max_iterations=11, energy_tol=1e-10, amplitude_tol=1e-8)
+    res_11 = run_riccsd(rhf_fix, ri_fix, config=cfg_11)
+    assert res_11.converged
+    assert res_11.max_residual <= cfg_11.amplitude_tol
+
+    # 2. P1-1: Pauli-forbidden n_occ_active >= 2, n_virt == 1 returns exact 0.0 (zero noise).
+    n_ao = ri_fix.n_ao
+    n_occ = rhf_fix.n_occ
+    rhf_nv1 = replace(
+        rhf_fix,
+        n_mo=n_occ + 1,
+        mo_coefficients=rhf_fix.mo_coefficients[:, : n_occ + 1],
+        orbital_energies=rhf_fix.orbital_energies[: n_occ + 1],
+    )
+    res_nv1 = run_riccsd(rhf_nv1, ri_fix, config=_TIGHT_CCSD_CFG)
+    assert res_nv1.converged and res_nv1.n_occ_active == n_occ and res_nv1.n_virt == 1
+    assert res_nv1.triples_energy == 0.0
+    assert compute_riccsd_triples(res_nv1, rhf_nv1, ri_fix, system=sys_fix) == 0.0
+
+    # 3. AO linear dependence (n_mo < n_ao): duplicate an AO row/col with tiny overlap shift.
+    # Pad H2O/sto-3g with a near-duplicate AO so run_rhf drops 1 linearly dependent MO.
+    s_ld = np.zeros((n_ao + 1, n_ao + 1), dtype=np.float64)
+    t_ld = np.zeros((n_ao + 1, n_ao + 1), dtype=np.float64)
+    v_ld = np.zeros((n_ao + 1, n_ao + 1), dtype=np.float64)
+    b_ld = np.zeros((ri_fix.n_aux, n_ao + 1, n_ao + 1), dtype=np.float64)
+    s_ld[:n_ao, :n_ao] = ri_fix.overlap
+    s_ld[n_ao, :n_ao] = ri_fix.overlap[0, :]
+    s_ld[:n_ao, n_ao] = ri_fix.overlap[:, 0]
+    s_ld[n_ao, n_ao] = ri_fix.overlap[0, 0]
+    t_ld[:n_ao, :n_ao] = ri_fix.kinetic
+    t_ld[n_ao, :n_ao] = ri_fix.kinetic[0, :]
+    t_ld[:n_ao, n_ao] = ri_fix.kinetic[:, 0]
+    t_ld[n_ao, n_ao] = ri_fix.kinetic[0, 0]
+    v_ld[:n_ao, :n_ao] = ri_fix.nuclear
+    v_ld[n_ao, :n_ao] = ri_fix.nuclear[0, :]
+    v_ld[:n_ao, n_ao] = ri_fix.nuclear[:, 0]
+    v_ld[n_ao, n_ao] = ri_fix.nuclear[0, 0]
+    b_ld[:, :n_ao, :n_ao] = ri_fix.b_tensor
+    b_ld[:, n_ao, :n_ao] = ri_fix.b_tensor[:, 0, :]
+    b_ld[:, :n_ao, n_ao] = ri_fix.b_tensor[:, :, 0]
+    b_ld[:, n_ao, n_ao] = ri_fix.b_tensor[:, 0, 0]
+    ri_ld = RIIntegrals(
+        overlap=s_ld,
+        kinetic=t_ld,
+        nuclear=v_ld,
+        b_tensor=b_ld,
+        nuclear_repulsion_energy=ri_fix.nuclear_repulsion_energy,
+        n_electrons=ri_fix.n_electrons,
+    )
+    rhf_ld = run_rhf(ri_ld, config=replace(_TIGHT_RHF_CFG, lindep_ao=1e-8))
+    assert rhf_ld.n_mo == n_ao and ri_ld.n_ao == n_ao + 1
+    res_ref_fix = run_riccsd(rhf_fix, ri_fix, config=_TIGHT_CCSD_CFG)
+    res_ld = run_riccsd(rhf_ld, ri_ld, config=_TIGHT_CCSD_CFG)
+    assert res_ld.converged and res_ld.triples_energy is not None
+    assert abs(res_ld.correlation_energy - res_ref_fix.correlation_energy) <= 1e-11
+    assert res_ref_fix.triples_energy is not None
+    assert abs(res_ld.triples_energy - res_ref_fix.triples_energy) <= 1e-11
+    assert abs(compute_riccsd_triples(res_ld, rhf_ld, ri_ld) - res_ld.triples_energy) <= 1e-15
+
+    # 4. One-block-only non-diagonal Fock (occ-only, vir-only), simultaneous non-canon +
+    # non-Brillouin, off-diag straddling 1e-12, and chunked transform/rotation paths.
+    rng = np.random.default_rng(314)
+    uo_full, _ = scipy.linalg.qr(rng.standard_normal((n_occ, n_occ)))
+    uv_full, _ = scipy.linalg.qr(rng.standard_normal((n_ao - n_occ, n_ao - n_occ)))
+    for rot_o, rot_v in ((True, False), (False, True), (True, True)):
+        c_mod = rhf_fix.mo_coefficients.copy()
+        if rot_o:
+            c_mod[:, :n_occ] = c_mod[:, :n_occ] @ uo_full
+        if rot_v:
+            c_mod[:, n_occ:] = c_mod[:, n_occ:] @ uv_full
+        r_mod = run_riccsd(replace(rhf_fix, mo_coefficients=c_mod), ri_fix, config=_TIGHT_CCSD_CFG)
+        assert abs(r_mod.correlation_energy - res_ref_fix.correlation_energy) <= 1e-12
+        assert r_mod.triples_energy is not None
+        assert abs(r_mod.triples_energy - res_ref_fix.triples_energy) <= 1e-12
+
+    # Tiny rotation straddling _CANON_OFFDIAG_TOL = 1e-12 (1e-13 vs 1e-11).
+    for angle in (1e-13, 1e-11):
+        c_tiny = rhf_fix.mo_coefficients.copy()
+        rot2 = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+        c_tiny[:, :2] = c_tiny[:, :2] @ rot2
+        r_tiny = run_riccsd(
+            replace(rhf_fix, mo_coefficients=c_tiny),
+            ri_fix,
+            config=_TIGHT_CCSD_CFG,
+        )
+        assert abs(r_tiny.correlation_energy - res_ref_fix.correlation_energy) <= 1e-12
+        assert r_tiny.triples_energy is not None
+        assert abs(r_tiny.triples_energy - res_ref_fix.triples_energy) <= 1e-12
+
+    # Chunked _transform_b_to_mo_blocks + chunked _rotate_b_three_center with rotated MOs.
+    with monkeypatch.context() as mp:
+        mp.setattr(_ccsd_mod, "_CCSD_HALF_TRANSFORM_CAP_BYTES", 1)
+        mp.setattr(_ccsd_triples, "_TRIPLES_OVVV_CAP_BYTES", 1)
+        c_both = rhf_fix.mo_coefficients.copy()
+        c_both[:, :n_occ] = c_both[:, :n_occ] @ uo_full
+        c_both[:, n_occ:] = c_both[:, n_occ:] @ uv_full
+        r_chk = run_riccsd(replace(rhf_fix, mo_coefficients=c_both), ri_fix, config=_TIGHT_CCSD_CFG)
+        assert abs(r_chk.correlation_energy - res_ref_fix.correlation_energy) <= 1e-12
+        assert r_chk.triples_energy is not None
+        assert abs(r_chk.triples_energy - res_ref_fix.triples_energy) <= 1e-12
+
+    # n_o == 1, n_v > 1 with non-diagonal f_vv (H2/def2-svp).
+    h2 = _make_system(_H2_ATOMS)
+    ri_h2_svp = build_ri_integrals(h2, "def2-svp", aux_basis="def2-svp-jkfit")
+    rhf_h2_svp = run_rhf(ri_h2_svp, config=_TIGHT_RHF_CFG)
+    uv_h2, _ = scipy.linalg.qr(rng.standard_normal((rhf_h2_svp.n_mo - 1, rhf_h2_svp.n_mo - 1)))
+    c_h2_rot = rhf_h2_svp.mo_coefficients.copy()
+    c_h2_rot[:, 1:] = c_h2_rot[:, 1:] @ uv_h2
+    r_h2_can = run_riccsd(rhf_h2_svp, ri_h2_svp, config=_TIGHT_CCSD_CFG)
+    r_h2_rot = run_riccsd(
+        replace(rhf_h2_svp, mo_coefficients=c_h2_rot),
+        ri_h2_svp,
+        config=_TIGHT_CCSD_CFG,
+    )
+    assert abs(r_h2_rot.correlation_energy - r_h2_can.correlation_energy) <= 1e-12
+    assert r_h2_rot.triples_energy == 0.0
+
+    # 5. Slightly asymmetric b_tensor (symmetrize_chunks=True), b_tensor=0 (1-iter convergence),
+    # diis_space=1, diis_start > max_iterations, and _VectorDIIS huge-norm non-overflow.
+    asym_noise = 1e-12 * rng.standard_normal(ri_fix.b_tensor.shape)
+    b_asym = ri_fix.b_tensor + (asym_noise - asym_noise.transpose(0, 2, 1))
+    res_asym = run_riccsd(rhf_fix, b_tensor=b_asym, config=_TIGHT_CCSD_CFG)
+    assert abs(res_asym.correlation_energy - res_ref_fix.correlation_energy) <= 1e-11
+
+    res_zero = run_riccsd(
+        rhf_fix,
+        b_tensor=np.zeros_like(ri_fix.b_tensor),
+        config=RICCSDConfig(include_triples=True, energy_tol=1e-12, amplitude_tol=1e-10),
+    )
+    assert res_zero.converged and res_zero.iterations == 1
+    assert abs(res_zero.correlation_energy) <= 1e-15 and res_zero.triples_energy == 0.0
+
+    res_d1 = run_riccsd(
+        rhf_fix,
+        ri_fix,
+        config=RICCSDConfig(max_iterations=80, diis_space=1, energy_tol=1e-10, amplitude_tol=1e-8),
+    )
+    res_dlate = run_riccsd(
+        rhf_fix,
+        ri_fix,
+        config=RICCSDConfig(
+            max_iterations=80,
+            diis_space=6,
+            diis_start=999,
+            energy_tol=1e-10,
+            amplitude_tol=1e-8,
+        ),
+    )
+    assert res_d1.converged and res_dlate.converged
+    assert abs(res_d1.correlation_energy - res_ref_fix.correlation_energy) <= 1e-10
+    assert abs(res_dlate.correlation_energy - res_ref_fix.correlation_energy) <= 1e-10
+
+    # _VectorDIIS handles huge-norm (~1e200) error vectors without overflow/NaN.
+    diis_big = _ccsd_mod._VectorDIIS(max_space=4)
+    v1 = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    v2 = np.array([1.5, 2.5, 3.5], dtype=np.float64)
+    v3 = np.array([1.2, 2.1, 3.2], dtype=np.float64)
+    e1 = np.array([1e200, 0.0, 0.0], dtype=np.float64)
+    e2 = np.array([1e200, 1e199, 0.0], dtype=np.float64)
+    e3 = np.array([1e200, 1e199, 0.0], dtype=np.float64)
+    diis_big.update(v1, e1)
+    out2 = diis_big.update(v2, e2)
+    out3 = diis_big.update(v3, e3)
+    assert np.all(np.isfinite(out2)) and np.all(np.isfinite(out3))
+
+    # 6. Degenerate Td CH4 / sto-3g CPU invariance under active MO rotations.
+    ch4 = _make_system(_CH4_ATOMS)
+    ri_ch4 = build_ri_integrals(ch4, "sto-3g", aux_basis="def2-svp-jkfit")
+    rhf_ch4 = run_rhf(ri_ch4, config=_TIGHT_RHF_CFG)
+    res_ch4 = run_riccsd(
+        rhf_ch4,
+        ri_ch4,
+        system=ch4,
+        config=replace(_TIGHT_CCSD_CFG, frozen_core=True),
+    )
+    assert res_ch4.converged and res_ch4.triples_energy is not None
+    e_t_ch4 = compute_riccsd_triples(res_ch4, rhf_ch4, ri_ch4, system=ch4)
+    assert abs(e_t_ch4 - res_ch4.triples_energy) <= 1e-15
 
 
 @pytest.mark.reference
@@ -644,6 +901,16 @@ def test_edge_cases_validation_and_immutability() -> None:
         (
             "H2S-def2svp-FC-split",
             _H2S_ATOMS,
+            "def2-svp",
+            "def2-svp-jkfit",
+            "def2-svp-ri",
+            0,
+            True,
+            True,
+        ),
+        (
+            "CH4-def2svp-FC-split",
+            _CH4_ATOMS,
             "def2-svp",
             "def2-svp-jkfit",
             "def2-svp-ri",
@@ -716,6 +983,7 @@ def test_pyscf_reference_riccsd_and_triples_parity(
     assert abs(res.correlation_energy - float(e_ccsd_ref)) <= 1e-10
     assert abs(res.triples_energy - e_t_ref) <= 1e-10
     assert abs(e_t_sep - res.triples_energy) <= 1e-15
+    assert abs(res.t1_diagnostic - float(mycc.get_t1_diagnostic())) <= 1e-9
 
 
 @pytest.mark.reference
@@ -789,3 +1057,13 @@ def test_pyscf_reference_noncanonical_and_nonbrillouin_parity() -> None:
     assert res_nb.converged and res_nb.triples_energy is not None
     assert abs(res_nb.correlation_energy - float(e_ccsd_nb)) <= 1e-10
     assert abs(res_nb.triples_energy - e_t_nb) <= 1e-10
+
+    # 3. Simultaneously non-canonical (f_oo, f_vv non-diagonal) AND non-Brillouin (f_ov != 0)
+    # must match the semicanonical non-Brillouin PySCF DF-CCSD(T) reference.
+    c_nb_rot = rhf_nb.mo_coefficients.copy()
+    c_nb_rot[:, 1 : rhf_nb.n_occ] = c_nb_rot[:, 1 : rhf_nb.n_occ] @ u_o
+    c_nb_rot[:, rhf_nb.n_occ :] = c_nb_rot[:, rhf_nb.n_occ :] @ u_v
+    res_nb_rot = run_riccsd(replace(rhf_nb, mo_coefficients=c_nb_rot), ri, system=sys, config=cfg)
+    assert res_nb_rot.converged and res_nb_rot.triples_energy is not None
+    assert abs(res_nb_rot.correlation_energy - float(e_ccsd_nb)) <= 1e-10
+    assert abs(res_nb_rot.triples_energy - e_t_nb) <= 1e-10

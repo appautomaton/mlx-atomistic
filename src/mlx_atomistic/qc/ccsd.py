@@ -60,7 +60,11 @@ def _require_finite_real_scalar(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
         msg = f"{name} must be a finite real number, got {value!r}"
         raise ValueError(msg)
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg) from exc
     if not np.isfinite(out):
         msg = f"{name} must be finite, got {value!r}"
         raise ValueError(msg)
@@ -101,7 +105,7 @@ class RICCSDConfig:
         diis_space: Maximum number of amplitude and residual vectors retained
             by Pulay DIIS. Set to ``0`` to disable DIIS.
         diis_start: First 1-indexed iteration at which DIIS extrapolation is
-            applied.
+            applied. Values ``0`` and ``1`` both start on the first iteration.
         damping: Optional linear mixing factor in ``[0.0, 1.0)`` blending the
             new amplitudes with the previous iterate.
     """
@@ -156,7 +160,7 @@ class RICCSDResult:
         rhf_energy: Reference total RHF energy in Hartree.
         correlation_energy: Converged CCSD correlation energy in Hartree.
         triples_energy: Perturbative triples correction ``E_(T)`` in Hartree
-            when ``include_triples=True``, otherwise ``None``.
+            when ``include_triples=True`` and CCSD converged, otherwise ``None``.
         total_energy: Total energy ``rhf_energy + correlation_energy +
             (triples_energy or 0.0)`` in Hartree.
         mp2_energy: Iteration-0 RI-MP2 correlation energy from initial doubles.
@@ -282,22 +286,29 @@ class _VectorDIIS:
         vectors = [self._vectors[idx] for idx in indices]
         errors = [self._errors[idx] for idx in indices]
 
-        b_err = np.empty((m, m), dtype=np.float64)
-        for i in range(m):
-            ei = errors[i]
-            b_err[i, i] = float(np.dot(ei, ei))
-            for j in range(i + 1, m):
-                val = float(np.dot(ei, errors[j]))
-                b_err[i, j] = val
-                b_err[j, i] = val
+        norms = np.empty(m, dtype=np.float64)
+        units: list[np.ndarray] = []
+        for i, ei in enumerate(errors):
+            norm_i = float(np.linalg.norm(ei))
+            if not np.isfinite(norm_i) or norm_i <= 0.0:
+                return None
+            norms[i] = norm_i
+            units.append(ei / norm_i)
 
-        diag = np.diag(b_err)
-        if not np.all(np.isfinite(b_err)) or np.any(diag <= 0.0):
+        c_mat = np.eye(m, dtype=np.float64)
+        for i in range(m):
+            ui = units[i]
+            for j in range(i + 1, m):
+                val = float(np.dot(ui, units[j]))
+                c_mat[i, j] = val
+                c_mat[j, i] = val
+        if not np.all(np.isfinite(c_mat)):
             return None
 
-        d_inv = 1.0 / np.sqrt(diag)
-        c_mat = (d_inv[:, None] * b_err) * d_inv[None, :]
-        c_mat = 0.5 * c_mat + 0.5 * c_mat.T
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            d_inv = 1.0 / norms
+        if not np.all(np.isfinite(d_inv)):
+            return None
         alpha = float(np.linalg.norm(d_inv))
         if not np.isfinite(alpha) or alpha <= 0.0:
             return None
@@ -344,31 +355,37 @@ class _VectorDIIS:
     def _deduplicate_indices(self, indices: list[int]) -> list[int]:
         kept_rev: list[int] = []
         kept_norms: list[float] = []
+        kept_units: list[np.ndarray] = []
         for idx in reversed(indices):
             ei = self._errors[idx]
             norm_i = float(np.linalg.norm(ei))
-            if norm_i <= 0.0:
+            if not np.isfinite(norm_i) or norm_i <= 0.0:
                 continue
+            ui = ei / norm_i
             redundant = False
-            for kj, norm_j in zip(kept_rev, kept_norms, strict=True):
+            for kj, norm_j, uj in zip(kept_rev, kept_norms, kept_units, strict=True):
                 ej = self._errors[kj]
                 diff_norm = float(np.linalg.norm(ei - ej))
-                if diff_norm <= _DIIS_COLLINEAR_TOL * max(norm_i, norm_j):
+                if not np.isfinite(diff_norm) or diff_norm <= _DIIS_COLLINEAR_TOL * max(
+                    norm_i, norm_j
+                ):
                     redundant = True
                     break
-                cos_val = abs(float(np.dot(ei, ej))) / (norm_i * norm_j)
-                if 1.0 - cos_val <= _DIIS_COLLINEAR_TOL:
+                cos_val = abs(float(np.dot(ui, uj)))
+                if not np.isfinite(cos_val) or 1.0 - cos_val <= _DIIS_COLLINEAR_TOL:
                     redundant = True
                     break
             if not redundant:
                 kept_rev.append(idx)
                 kept_norms.append(norm_i)
+                kept_units.append(ui)
         kept_rev.reverse()
         return kept_rev
 
-    def update(self, vec: np.ndarray, err: np.ndarray) -> np.ndarray:
-        v_copy = np.ascontiguousarray(vec, dtype=np.float64).copy()
-        e_copy = np.ascontiguousarray(err, dtype=np.float64).copy()
+    def update(self, vec: np.ndarray, err: np.ndarray, *, copy: bool = True) -> np.ndarray:
+        copy_mode = True if copy else None
+        v_copy = np.array(vec, dtype=np.float64, copy=copy_mode, order="C")
+        e_copy = np.array(err, dtype=np.float64, copy=copy_mode, order="C")
         if not (np.all(np.isfinite(v_copy)) and np.all(np.isfinite(e_copy))):
             msg = "DIIS received non-finite CCSD amplitudes or residuals"
             raise ValueError(msg)
@@ -414,6 +431,10 @@ def _validate_rhf_and_resolve_b(
         raise ValueError(msg)
 
     rhf_energy = _require_finite_real_scalar(rhf.total_energy, "rhf.total_energy")
+    rhf_e_nuc = _require_finite_real_scalar(
+        rhf.nuclear_repulsion_energy,
+        "rhf.nuclear_repulsion_energy",
+    )
     n_mo = _require_nonneg_int(rhf.n_mo, "rhf.n_mo")
     n_occ = _require_nonneg_int(rhf.n_occ, "rhf.n_occ")
 
@@ -471,6 +492,13 @@ def _validate_rhf_and_resolve_b(
             msg = (
                 "integrals.overlap does not match rhf.overlap_matrix "
                 f"(max diff {ov_diff:.3e} > {_OVERLAP_MATCH_TOL:.1e})"
+            )
+            raise ValueError(msg)
+        nuc_diff = abs(float(integrals.nuclear_repulsion_energy) - rhf_e_nuc)
+        if nuc_diff > _OVERLAP_MATCH_TOL:
+            msg = (
+                "integrals.nuclear_repulsion_energy does not match rhf.nuclear_repulsion_energy "
+                f"(diff {nuc_diff:.3e} > {_OVERLAP_MATCH_TOL:.1e})"
             )
             raise ValueError(msg)
 
@@ -643,9 +671,10 @@ def _contract_vvvv_ladder(bb_vv: np.ndarray, t2: np.ndarray) -> np.ndarray:
         t_minus = np.empty((0, 0), dtype=np.float64)
 
     # Transpose bb_vv to (n_v, n_v, n_aux) = (a, c, P) so slicing a and b0:b1
-    # produces contiguous views for BLAS DGEMM.
+    # produces contiguous views for BLAS DGEMM. Budget 24*n_v^2 + 16*n_o^2 bytes
+    # per b column to cover v_blk, packed symmetrization temporaries, and r_ab.
     bb_v_c_p = np.ascontiguousarray(bb_vv.transpose(1, 2, 0), dtype=np.float64)
-    bytes_per_b = max(1, 8 * n_v * n_v)
+    bytes_per_b = max(1, 24 * n_v * n_v + 16 * n_o * n_o)
     b_blk = max(1, _CCSD_VVVV_SCRATCH_CAP_BYTES // bytes_per_b)
 
     for a in range(n_v):
@@ -890,12 +919,12 @@ def run_riccsd(
         symmetrize_chunks,
     ) = _validate_rhf_and_resolve_b(rhf, integrals, b_tensor)
 
-    if cfg.frozen_core:
-        if system is None:
-            msg = "system must be provided when frozen_core=True"
-            raise ValueError(msg)
+    if system is not None:
         if not isinstance(system, MolecularSystem):
             msg = f"system must be a MolecularSystem instance, got {type(system).__name__}"
+            raise ValueError(msg)
+        if system.spin != 0:
+            msg = f"closed-shell RI-CCSD requires system.spin == 0, got {system.spin}"
             raise ValueError(msg)
         if system.n_electrons != 2 * n_occ:
             msg = (
@@ -903,18 +932,13 @@ def run_riccsd(
                 f"2 * rhf.n_occ ({2 * n_occ})"
             )
             raise ValueError(msg)
+
+    if cfg.frozen_core:
+        if system is None:
+            msg = "system must be provided when frozen_core=True"
+            raise ValueError(msg)
         n_frozen = sum(_CHEMCORE_ORBITALS[z] for z in system.atomic_numbers)
     else:
-        if system is not None:
-            if not isinstance(system, MolecularSystem):
-                msg = f"system must be a MolecularSystem instance, got {type(system).__name__}"
-                raise ValueError(msg)
-            if system.n_electrons != 2 * n_occ:
-                msg = (
-                    f"system.n_electrons ({system.n_electrons}) does not match "
-                    f"2 * rhf.n_occ ({2 * n_occ})"
-                )
-                raise ValueError(msg)
         n_frozen = cfg.n_frozen
 
     if n_frozen < 0 or n_frozen > n_occ:
@@ -977,64 +1001,39 @@ def run_riccsd(
     r2_init = np.ascontiguousarray(ovov.transpose(0, 2, 1, 3), dtype=np.float64)
     _, t2 = _apply_fock_preconditioner(t1, r2_init, denom_1, denom_2, u_o, u_v)
     mp2_energy = _ccsd_energy(f_ov, ovov_spin, t1, t2)
-    e_prev = mp2_energy
+    e_curr = mp2_energy
+
+    # Evaluate initial residuals once so every iteration checks convergence on
+    # the actual updated (damped/DIIS) iterate without unchecked post-steps.
+    r1, r2 = _compute_t1_dressed_residuals(
+        t1,
+        t2,
+        b_oo,
+        b_ov,
+        b_vv,
+        f_oo,
+        f_vv,
+        f_ov,
+        ovov,
+    )
+    if not (np.all(np.isfinite(r1)) and np.all(np.isfinite(r2))):
+        msg = "RI-CCSD initial residuals contain non-finite values"
+        raise ValueError(msg)
 
     diis = _VectorDIIS(cfg.diis_space) if cfg.diis_space > 0 else None
     n1 = t1.size
     converged = False
     iterations = 0
-    max_residual = float("inf")
-    e_corr = mp2_energy
+    max_residual = max(float(np.max(np.abs(r1))), float(np.max(np.abs(r2))))
 
     for it in range(1, cfg.max_iterations + 1):
         iterations = it
-        r1, r2 = _compute_t1_dressed_residuals(
-            t1,
-            t2,
-            b_oo,
-            b_ov,
-            b_vv,
-            f_oo,
-            f_vv,
-            f_ov,
-            ovov,
-        )
-        if not (np.all(np.isfinite(r1)) and np.all(np.isfinite(r2))):
-            msg = f"RI-CCSD residuals diverged to non-finite values at iteration {it}"
-            raise ValueError(msg)
-
         dt1, dt2 = _apply_fock_preconditioner(r1, r2, denom_1, denom_2, u_o, u_v)
         t1_new = t1 + dt1
         t2_new = 0.5 * (t2 + dt2) + 0.5 * (t2 + dt2).transpose(1, 0, 3, 2)
         if not (np.all(np.isfinite(t1_new)) and np.all(np.isfinite(t2_new))):
             msg = f"RI-CCSD amplitudes diverged to non-finite values at iteration {it}"
             raise ValueError(msg)
-
-        e_corr = _ccsd_energy(f_ov, ovov_spin, t1_new, t2_new)
-        de = abs(e_corr - e_prev)
-        res_r = max(float(np.max(np.abs(r1))), float(np.max(np.abs(r2))))
-        res_dt = max(float(np.max(np.abs(dt1))), float(np.max(np.abs(dt2))))
-        max_residual = max(res_r, res_dt)
-
-        if de <= cfg.energy_tol and max_residual <= cfg.amplitude_tol:
-            t1 = t1_new
-            t2 = t2_new
-            # Re-evaluate true residual at final accepted amplitudes so
-            # max_residual accurately reflects the returned (t1, t2).
-            r1_f, r2_f = _compute_t1_dressed_residuals(
-                t1,
-                t2,
-                b_oo,
-                b_ov,
-                b_vv,
-                f_oo,
-                f_vv,
-                f_ov,
-                ovov,
-            )
-            max_residual = max(float(np.max(np.abs(r1_f))), float(np.max(np.abs(r2_f))))
-            converged = True
-            break
 
         if cfg.damping > 0.0:
             t1_cand = (1.0 - cfg.damping) * t1_new + cfg.damping * t1
@@ -1046,21 +1045,22 @@ def run_riccsd(
         if diis is not None and it >= cfg.diis_start:
             vec_in = np.concatenate([t1_cand.ravel(), t2_cand.ravel()])
             err_in = np.concatenate([(t1_cand - t1).ravel(), (t2_cand - t2).ravel()])
-            vec_out = diis.update(vec_in, err_in)
-            t1 = vec_out[:n1].reshape(n_occ_active, n_virt)
+            vec_out = diis.update(vec_in, err_in, copy=False)
+            t1_next = vec_out[:n1].reshape(n_occ_active, n_virt)
             t2_raw = vec_out[n1:].reshape(n_occ_active, n_occ_active, n_virt, n_virt)
-            t2 = 0.5 * t2_raw + 0.5 * t2_raw.transpose(1, 0, 3, 2)
+            t2_next = 0.5 * t2_raw + 0.5 * t2_raw.transpose(1, 0, 3, 2)
         else:
-            t1 = t1_cand
-            t2 = 0.5 * t2_cand + 0.5 * t2_cand.transpose(1, 0, 3, 2)
+            t1_next = t1_cand
+            t2_next = 0.5 * t2_cand + 0.5 * t2_cand.transpose(1, 0, 3, 2)
 
-        e_prev = e_corr
+        e_next = _ccsd_energy(f_ov, ovov_spin, t1_next, t2_next)
+        if not np.isfinite(e_next):
+            msg = f"RI-CCSD correlation energy diverged to non-finite value at iteration {it}"
+            raise ValueError(msg)
 
-    if not converged:
-        e_corr = _ccsd_energy(f_ov, ovov_spin, t1, t2)
-        r1_f, r2_f = _compute_t1_dressed_residuals(
-            t1,
-            t2,
+        r1_next, r2_next = _compute_t1_dressed_residuals(
+            t1_next,
+            t2_next,
             b_oo,
             b_ov,
             b_vv,
@@ -1069,11 +1069,27 @@ def run_riccsd(
             f_ov,
             ovov,
         )
-        max_residual = max(float(np.max(np.abs(r1_f))), float(np.max(np.abs(r2_f))))
+        if not (np.all(np.isfinite(r1_next)) and np.all(np.isfinite(r2_next))):
+            msg = f"RI-CCSD residuals diverged to non-finite values at iteration {it}"
+            raise ValueError(msg)
 
+        de = abs(e_next - e_curr)
+        res_next = max(float(np.max(np.abs(r1_next))), float(np.max(np.abs(r2_next))))
+        t1 = t1_next
+        t2 = t2_next
+        e_curr = e_next
+        r1 = r1_next
+        r2 = r2_next
+        max_residual = res_next
+
+        if de <= cfg.energy_tol and max_residual <= cfg.amplitude_tol:
+            converged = True
+            break
+
+    e_corr = e_curr
     t1_diag = float(np.linalg.norm(t1) / np.sqrt(2.0 * n_occ_active))
     triples_energy: float | None = None
-    if cfg.include_triples:
+    if cfg.include_triples and converged:
         triples_energy = compute_triples_from_mo(
             t1,
             t2,
@@ -1112,30 +1128,38 @@ def compute_riccsd_triples(
     *,
     b_tensor: np.ndarray | None = None,
     system: MolecularSystem | None = None,
+    allow_unconverged: bool = False,
 ) -> float:
     """Compute the closed-shell RI-CCSD(T) perturbative triples energy ``E_(T)``.
 
     Args:
-        ccsd_result: Completed `RICCSDResult` supplying ``t1``, ``t2``, and
+        ccsd_result: Converged `RICCSDResult` supplying ``t1``, ``t2``, and
             orbital partition counts.
         rhf_result: Converged closed-shell `RHFResult` matching ``ccsd_result``.
         integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
             or ``b_tensor``.
         b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
             overriding ``integrals``.
-        system: Optional `MolecularSystem` validated against electron count
-            when provided.
+        system: Optional `MolecularSystem` validated for closed-shell spin and
+            electron count when provided.
+        allow_unconverged: If ``True``, permit evaluating ``E_(T)`` on an
+            unconverged `RICCSDResult` for diagnostics. Defaults to ``False``.
 
     Returns:
         Perturbative triples correction ``E_(T)`` in Hartree.
 
     Raises:
         ValueError: If inputs have mismatched orbital dimensions, unconverged
-            RHF, asymmetric ``t2`` amplitudes, or non-positive orbital gaps.
+            RHF or CCSD (unless ``allow_unconverged=True``), open-shell
+            ``system.spin != 0``, asymmetric ``t2``, or non-positive orbital gaps.
     """
 
     if not isinstance(ccsd_result, RICCSDResult):
         msg = f"ccsd_result must be an RICCSDResult instance, got {type(ccsd_result).__name__}"
+        raise ValueError(msg)
+    allow_unconv = _require_bool(allow_unconverged, "allow_unconverged")
+    if not ccsd_result.converged and not allow_unconv:
+        msg = "RI-CCSD(T) requires a converged RICCSDResult"
         raise ValueError(msg)
 
     (
@@ -1153,6 +1177,9 @@ def compute_riccsd_triples(
     if system is not None:
         if not isinstance(system, MolecularSystem):
             msg = f"system must be a MolecularSystem instance, got {type(system).__name__}"
+            raise ValueError(msg)
+        if system.spin != 0:
+            msg = f"closed-shell RI-CCSD(T) requires system.spin == 0, got {system.spin}"
             raise ValueError(msg)
         if system.n_electrons != 2 * n_occ:
             msg = (
@@ -1189,7 +1216,7 @@ def compute_riccsd_triples(
             raise ValueError(msg)
         t2 = 0.5 * t2 + 0.5 * t2.transpose(1, 0, 3, 2)
 
-    if n_occ_active <= 1 or n_virt == 0:
+    if n_occ_active == 0 or n_virt == 0:
         return 0.0
 
     c_occ = np.ascontiguousarray(mo_coeff[:, n_frozen:n_occ], dtype=np.float64)
@@ -1200,6 +1227,12 @@ def compute_riccsd_triples(
     f_vv = np.ascontiguousarray(c_vir.T @ fock_ao @ c_vir, dtype=np.float64)
     f_vv = 0.5 * f_vv + 0.5 * f_vv.T
     f_ov = np.ascontiguousarray(c_occ.T @ fock_ao @ c_vir, dtype=np.float64)
+
+    # Validate active orbital energy gaps even for Pauli-forbidden (n_o == 1 or n_v == 1)
+    # cases so compute_riccsd_triples stays consistent with run_riccsd.
+    _build_fock_preconditioner(f_oo, f_vv)
+    if n_occ_active <= 1 or n_virt <= 1:
+        return 0.0
 
     b_oo, b_ov, b_vv = _transform_b_to_mo_blocks(
         resolved_b,

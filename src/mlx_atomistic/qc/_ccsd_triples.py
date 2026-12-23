@@ -141,7 +141,7 @@ def compute_triples_from_mo(
     """
 
     n_o, n_v = t1.shape
-    if n_o <= 1 or n_v == 0:
+    if n_o == 0 or n_v == 0:
         return 0.0
 
     (
@@ -163,6 +163,11 @@ def compute_triples_from_mo(
         msg = "RI-CCSD(T) requires strictly positive active virtual-occupied energy gaps"
         raise ValueError(msg)
 
+    # Closed-shell triple excitations vanish identically by Pauli exclusion
+    # unless at least two active occupied and two virtual spatial orbitals exist.
+    if n_o <= 1 or n_v <= 1:
+        return 0.0
+
     n_aux = b_ov_s.shape[0]
     # Build (o, o, o, v) and (o, v, o, v) MO integrals via BLAS DGEMM.
     b_oo_2d = np.ascontiguousarray(b_oo_s.reshape(n_aux, n_o * n_o))
@@ -170,19 +175,20 @@ def compute_triples_from_mo(
     # ooov[j, l, i, a] = (jl|ia) -> store as ooov_ji[j, i, a, l] for fast GEMM.
     ooov_raw = (b_oo_2d.T @ b_ov_2d).reshape(n_o, n_o, n_o, n_v)
     ooov_ji = np.ascontiguousarray(ooov_raw.transpose(0, 2, 3, 1))
+    del ooov_raw
 
     ovov_arr = (
         (b_ov_2d.T @ b_ov_2d).reshape(n_o, n_v, n_o, n_v) if ovov_s is None else ovov_s
     )
 
-    # Pre-transpose t2 for fast BLAS contractions inside the triple loop:
-    # t2_kj_T[k, j] = t2[k, j].T of shape (n_v, n_v) -> (d, c)
-    # t2_k_lbc[k] = t2[k].transpose(0, 2, 1).reshape(n_o, n_v * n_v) -> (l, b, c)
+    # Pre-transpose t2 once and reuse a zero-copy view for both contractions:
+    # t2_dc[k, j] = t2[k, j].T of shape (n_v, n_v) -> (d, c)
+    # t2_lbc[k] = t2_dc[k].reshape(n_o, n_v * n_v) -> (l, b, c)
     t2_dc = np.ascontiguousarray(t2_s.transpose(0, 1, 3, 2))
-    t2_lbc = np.ascontiguousarray(t2_s.transpose(0, 1, 3, 2)).reshape(n_o, n_o, n_v * n_v)
+    t2_lbc = t2_dc.reshape(n_o, n_o, n_v * n_v)
 
     # Precompute G_i[a, b, d] = (ia|bd) if total fits within 64 MiB, else use a
-    # bounded LRU cache of slices computed on demand from B_ov and B_vv.
+    # bounded LRU cache (minimum 3 slices so (i, j, k) never thrash inside a triple).
     slice_bytes = max(1, 8 * n_v * n_v * n_v)
     b_vv_2d = np.ascontiguousarray(b_vv_s.reshape(n_aux, n_v * n_v))
     ovvv_full: np.ndarray | None = None
