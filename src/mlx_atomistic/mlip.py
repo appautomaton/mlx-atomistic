@@ -1,4 +1,4 @@
-"""Periodic, active-region MLX energy models for the MD force pipeline."""
+"""Periodic and isolated active-region MLX energy models for the MD force pipeline."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from mlx_atomistic.core import Cell, as_mx_array
 
 @dataclass(frozen=True)
 class MLIPGraph:
-    """Directed minimum-image graph in the simulation's length units.
+    """Directed interaction graph in the simulation's length units.
 
     Each unique candidate contributes a forward edge and a reverse edge.
     The model must mask messages with ``edge_mask`` before aggregating them.
@@ -23,11 +23,13 @@ class MLIPGraph:
         active_indices: Global atom index of each local node, shape ``(A,)``.
         atomic_numbers: Atomic numbers in local order, shape ``(A,)``.
         positions: Cartesian positions in local order, shape ``(A, 3)``.
-        cell: Row-vector periodic cell matrix, shape ``(3, 3)``.
+        cell: Row-vector periodic cell matrix of shape ``(3, 3)``, or ``None``
+            for isolated non-periodic graphs.
         edge_index: Local source and destination indices, shape ``(2, E)``.
         edge_shifts: Integer image shifts of destinations, shape ``(E, 3)``.
         edge_vectors: Cartesian vectors ``positions[dst] - positions[src] +
-            edge_shifts @ cell``, shape ``(E, 3)``.
+            edge_shifts @ cell`` (or ``positions[dst] - positions[src]`` when
+            ``cell`` is ``None``), shape ``(E, 3)``.
         edge_mask: Boolean ``(E,)`` mask for distances strictly below the
             physical cutoff. Skin candidates stay in the graph until rebuild.
     """
@@ -35,7 +37,7 @@ class MLIPGraph:
     active_indices: mx.array
     atomic_numbers: mx.array
     positions: mx.array
-    cell: mx.array
+    cell: mx.array | None
     edge_index: mx.array
     edge_shifts: mx.array
     edge_vectors: mx.array
@@ -62,14 +64,17 @@ def _induced_pairs(pairs: mx.array, lookup: mx.array) -> mx.array:
 class MLIPForceTerm:
     """Differentiate a scalar MLX energy on a fixed set of active atoms.
 
-    Supply a periodic neighbor manager whose cutoff covers the model cutoff.
-    Only pairs with both endpoints active reach the model. This is an additive
-    energy term with no environment embedding or subtraction of classical terms.
-    Use a delta model when retaining the corresponding classical interactions.
+    For periodic runs (``periodic=True``), supply a periodic neighbor manager
+    whose cutoff covers the model cutoff. For isolated gas-phase runs
+    (``periodic=False``), pass ``cell=None`` and omit ``neighbor_manager`` to
+    evaluate cached dense active pairs without periodic wrapping. Only pairs
+    with both endpoints active reach the model. This is an additive energy term
+    with no environment embedding or subtraction of classical terms. Use a delta
+    model when retaining the corresponding classical interactions.
 
-    The graph includes one nearest image per pair and no periodic self-images.
-    Use fixed-cell NVE or NVT without pressure diagnostics. Virials and NPT are
-    unsupported.
+    Periodic graphs include one nearest image per pair and no periodic
+    self-images. Use fixed-cell NVE or NVT without pressure diagnostics.
+    Virials and NPT are unsupported.
     """
 
     uses_neighbor_list = True
@@ -83,6 +88,7 @@ class MLIPForceTerm:
         cutoff: float,
         active_indices: Sequence[int] | np.ndarray | mx.array | None = None,
         name: str = "mlip",
+        periodic: bool = True,
     ) -> None:
         """Configure the model and the fixed mapping from system to local indices.
 
@@ -95,10 +101,15 @@ class MLIPForceTerm:
             active_indices: Unique global indices in the desired local node order.
                 Defaults to all atoms in system order.
             name: Energy component label for MD diagnostics.
+            periodic: Whether the term expects periodic minimum-image cells and
+                compact neighbor pairs. Set ``False`` for isolated gas-phase
+                systems with ``cell=None``.
         """
 
         if not callable(model):
             raise TypeError("model must be callable")
+        if not isinstance(periodic, bool):
+            raise TypeError("periodic must be a bool")
         if isinstance(cutoff, (bool, np.bool_)) or not np.isfinite(cutoff) or cutoff <= 0:
             raise ValueError("cutoff must be finite and positive")
         numbers = np.asarray(atomic_numbers)
@@ -112,6 +123,8 @@ class MLIPForceTerm:
         self.model = model
         self.name = name
         self.cutoff = float(cutoff)
+        self.periodic = periodic
+        self.uses_neighbor_list = periodic
         self._n_atoms = numbers.size
         self._lookup = None
         if active_indices is None:
@@ -129,15 +142,59 @@ class MLIPForceTerm:
             lookup = np.full(numbers.size, -1, dtype=np.int32)
             lookup[active] = np.arange(active.size, dtype=np.int32)
             self._lookup = as_mx_array(lookup, dtype=mx.int32)
+        self._n_active = int(active.size)
+        active_numbers = numbers[active]
+        supported_species = getattr(
+            model,
+            "species",
+            getattr(getattr(model, "config", None), "species", None),
+        )
+        if supported_species is not None:
+            supported_set = {int(z) for z in supported_species}
+            unsupported = sorted({int(z) for z in np.unique(active_numbers)} - supported_set)
+            if unsupported:
+                raise ValueError(
+                    f"model does not support atomic numbers {unsupported} "
+                    f"(supported: {sorted(supported_set)})"
+                )
+        model_cutoff = getattr(getattr(model, "config", None), "cutoff", None)
+        if (
+            model_cutoff is not None
+            and not isinstance(model_cutoff, (bool, np.bool_))
+            and isinstance(model_cutoff, (int, float, np.number))
+            and float(cutoff) < float(model_cutoff) - 1e-6
+        ):
+            raise ValueError(
+                f"cutoff ({float(cutoff)}) must be >= model.config.cutoff ({float(model_cutoff)})"
+            )
         self._active = as_mx_array(active, dtype=mx.int32)
-        self._numbers = as_mx_array(numbers[active], dtype=mx.int32)
+        self._numbers = as_mx_array(active_numbers, dtype=mx.int32)
         self._cached_edges: tuple[mx.array, mx.array] | None = None
+        self._cached_dense_edges: mx.array | None = None
 
     @property
-    def required_neighbor_cutoff(self) -> float:
-        """Return the physical radius that the MD neighbor list must cover."""
+    def required_neighbor_cutoff(self) -> float | None:
+        """Return the physical radius that the MD neighbor list must cover.
 
-        return self.cutoff
+        Returns ``None`` when ``periodic=False`` because isolated molecules do
+        not use a periodic neighbor manager.
+        """
+
+        return self.cutoff if self.periodic else None
+
+    def _dense_active_edge_index(self) -> mx.array:
+        if self._cached_dense_edges is None:
+            src, dst = np.triu_indices(self._n_active, k=1)
+            src_i32 = src.astype(np.int32)
+            dst_i32 = dst.astype(np.int32)
+            edges = np.vstack(
+                (
+                    np.concatenate((src_i32, dst_i32)),
+                    np.concatenate((dst_i32, src_i32)),
+                )
+            )
+            self._cached_dense_edges = as_mx_array(edges, dtype=mx.int32)
+        return self._cached_dense_edges
 
     def _edge_index(self, pairs: object | None) -> mx.array:
         if not isinstance(pairs, mx.array) or pairs.ndim != 2 or pairs.shape[1] != 2:
@@ -160,26 +217,42 @@ class MLIPForceTerm:
         self._cached_edges = (pairs, edge_index)
         return edge_index
 
-    def graph(self, positions: mx.array, cell: Cell | None, pairs: object | None) -> MLIPGraph:
-        """Build the current directed graph from a compact Verlet list.
+    def graph(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> MLIPGraph:
+        """Build the current directed graph for periodic or isolated coordinates.
 
         Args:
             positions: Full-system coordinates of shape ``(N, 3)``.
-            cell: Periodic cell used to build the list.
+            cell: Periodic cell when ``periodic=True``, or ``None`` when
+                ``periodic=False``.
             pairs: Immutable ``NeighborList.pairs`` with unique global ``i < j``
-                candidates. The caller maintains coverage of the physical cutoff
-                and supplies a new array on each rebuild.
+                candidates. Required when ``periodic=True``. Optional when
+                ``periodic=False``, defaulting to cached dense active pairs.
 
         Returns:
             Active nodes and candidate edges with current image shifts and mask.
         """
 
-        if cell is None:
-            raise ValueError("MLIP requires a periodic cell")
-        positions = as_mx_array(positions)
-        if positions.shape != (self._n_atoms, 3):
-            raise ValueError("positions must have shape (len(atomic_numbers), 3)")
-        edge_index = self._edge_index(pairs)
+        if self.periodic:
+            if cell is None:
+                raise ValueError("MLIP requires a periodic cell")
+            positions = as_mx_array(positions)
+            if positions.shape != (self._n_atoms, 3):
+                raise ValueError("positions must have shape (len(atomic_numbers), 3)")
+            edge_index = self._edge_index(pairs)
+        else:
+            if cell is not None:
+                raise ValueError("non-periodic MLIPForceTerm requires cell=None")
+            positions = as_mx_array(positions)
+            if positions.shape != (self._n_atoms, 3):
+                raise ValueError("positions must have shape (len(atomic_numbers), 3)")
+            edge_index = (
+                self._dense_active_edge_index() if pairs is None else self._edge_index(pairs)
+            )
         if self._lookup is not None:
             positions = positions[self._active]
 
@@ -188,19 +261,27 @@ class MLIPForceTerm:
         half = edge_index.shape[1] // 2
         src, dst = edge_index[0, :half], edge_index[1, :half]
         delta = positions[dst] - positions[src]
-        vectors = cell.minimum_image(delta)
-        translation = mx.stop_gradient(vectors - delta)
-        shifts = mx.round(cell.fractional_coordinates(translation)).astype(mx.int32)
+        if self.periodic:
+            assert cell is not None
+            vectors = cell.minimum_image(delta)
+            translation = mx.stop_gradient(vectors - delta)
+            shifts = mx.round(cell.fractional_coordinates(translation)).astype(mx.int32)
+            edge_shifts = mx.concatenate((shifts, -shifts), axis=0)
+            cell_matrix: mx.array | None = cell.matrix
+        else:
+            vectors = delta
+            edge_shifts = mx.zeros((edge_index.shape[1], 3), dtype=mx.int32)
+            cell_matrix = None
         mask = mx.sum(vectors * vectors, axis=1) < self.cutoff**2
         return MLIPGraph(
             active_indices=self._active,
             atomic_numbers=self._numbers,
             positions=positions,
-            cell=cell.matrix,
+            cell=cell_matrix,
             edge_index=edge_index,
-            edge_shifts=mx.concatenate((shifts, -shifts)),
-            edge_vectors=mx.concatenate((vectors, -vectors)),
-            edge_mask=mx.concatenate((mask, mask)),
+            edge_shifts=edge_shifts,
+            edge_vectors=mx.concatenate((vectors, -vectors), axis=0),
+            edge_mask=mx.concatenate((mask, mask), axis=0),
         )
 
     def energy_forces(
@@ -213,8 +294,11 @@ class MLIPForceTerm:
 
         Args:
             positions: Full-system coordinates of shape ``(N, 3)``.
-            cell: Required periodic cell.
-            pairs: Required compact ``NeighborList.pairs`` as described in `graph`.
+            cell: Periodic cell when ``periodic=True``, or ``None`` when
+                ``periodic=False``.
+            pairs: Compact ``NeighborList.pairs`` as described in ``graph``.
+                Required when ``periodic=True`` and optional when
+                ``periodic=False``.
 
         Returns:
             Scalar energy and ``(N, 3)`` forces, zero on all inactive atoms.
@@ -232,3 +316,6 @@ class MLIPForceTerm:
 
         value, gradient = mx.value_and_grad(energy)(as_mx_array(positions))
         return value, -gradient
+
+
+__all__ = ["MLIPForceTerm", "MLIPGraph"]
