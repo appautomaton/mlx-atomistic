@@ -20,7 +20,8 @@ import os
 import re
 import stat
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -351,10 +352,14 @@ def _rebuild_parameter(
     return data
 
 
-def _resolve_allowed_global(module: str, name: str) -> Any:
+def _resolve_allowed_global(
+    module: str, name: str, inert_types: Mapping[tuple[str, str], type] | None = None
+) -> Any:
     import pickle
 
     pair = (module, name)
+    if inert_types is not None and pair in inert_types:
+        return inert_types[pair]
     if pair == ("collections", "OrderedDict"):
         return OrderedDict
     if pair == ("builtins", "dict"):
@@ -394,7 +399,9 @@ def _resolve_allowed_global(module: str, name: str) -> Any:
     raise pickle.UnpicklingError(f"Disallowed pickle global: {module}.{name}")
 
 
-def _preflight_pickle(payload: bytes) -> None:
+def _preflight_pickle(
+    payload: bytes, inert_types: Mapping[tuple[str, str], type] | None = None
+) -> None:
     import pickletools
 
     if len(payload) > _MAX_PICKLE_BYTES:
@@ -417,7 +424,7 @@ def _preflight_pickle(payload: bytes) -> None:
                 if not isinstance(arg, str) or " " not in arg:
                     raise ValueError(f"Malformed GLOBAL opcode operand: {arg!r}")
                 module, attr = arg.split(" ", 1)
-                _resolve_allowed_global(module, attr)
+                _resolve_allowed_global(module, attr, inert_types)
             if name == "STOP":
                 stop_count += 1
                 last_stop_pos = -1 if pos is None else pos
@@ -432,12 +439,14 @@ def _preflight_pickle(payload: bytes) -> None:
         )
 
 
-def _make_unpickler(payload: bytes) -> Any:
+def _make_unpickler(
+    payload: bytes, inert_types: Mapping[tuple[str, str], type] | None = None
+) -> Any:
     import pickle
 
-    class _AceFF2Unpickler(pickle.Unpickler):
+    class _AllowlistUnpickler(pickle.Unpickler):
         def find_class(self, module: str, name: str) -> Any:
-            return _resolve_allowed_global(module, name)
+            return _resolve_allowed_global(module, name, inert_types)
 
         def persistent_load(self, pid: Any) -> _StorageRef:
             if not isinstance(pid, tuple) or len(pid) != 5:
@@ -461,7 +470,7 @@ def _make_unpickler(payload: bytes) -> Any:
                 )
             return _StorageRef(token=storage_type, key=key, location=location, numel=numel)
 
-    return _AceFF2Unpickler(io.BytesIO(payload))
+    return _AllowlistUnpickler(io.BytesIO(payload))
 
 
 def _validate_and_hash_open_file(
@@ -632,37 +641,35 @@ def _assert_no_opaque_stubs(value: Any, path: str, _seen: set[int] | None = None
             _assert_no_opaque_stubs(item, f"{path}[{idx}]", _seen)
 
 
-def load_aceff2_zip_checkpoint(
+@dataclass(frozen=True)
+class _TorchArchive:
+    """Decoded metadata of an open PyTorch ZIP checkpoint, with access to its tensors."""
+
+    root: dict[str, Any]
+    byteorder: str
+    byte_size: int
+    sha256: str
+    zip_file: Any
+    entries: Mapping[str, Any]
+    prefix: str
+
+    def read_tensor(self, spec: _TensorSpec) -> tuple[np.ndarray, bool]:
+        """Return the array and whether its elements are ``bfloat16`` bit patterns."""
+        return _materialize_tensor(spec, self.zip_file, self.entries, self.prefix, self.byteorder)
+
+
+@contextmanager
+def _open_torch_archive(
     path: str | Path,
     *,
-    expected_sha256: str | None = ACEFF2_CHECKPOINT_SHA256,
-    expected_byte_size: int | None = ACEFF2_CHECKPOINT_BYTE_SIZE,
-) -> dict[str, Any]:
-    """Read an AceFF PyTorch ZIP checkpoint without Torch or arbitrary pickle.
+    expected_sha256: str | None,
+    expected_byte_size: int | None,
+    inert_types: Mapping[tuple[str, str], type] | None = None,
+) -> Iterator[_TorchArchive]:
+    """Verify a PyTorch ZIP checkpoint and decode its metadata without running its code.
 
-    Verifies exact byte size and SHA-256 on the opened file handle before
-    opening it as a ZIP archive. Enforces hardened ZIP checks, runs a
-    ``pickletools.genops`` pre-flight pass, and unpickles with an allowlist-only
-    unpickler. Materializes ``state_dict`` tensors as contiguous native-endian
-    NumPy arrays (storing ``BFloat16Storage`` elements as ``uint16`` bit patterns
-    and recording their keys under ``_bfloat16_keys``).
-
-    Args:
-        path: Path to the checkpoint file.
-        expected_sha256: Expected SHA-256 hex digest. Defaults to the pinned
-            AceFF-2.0 checkpoint digest. For AceFF-2-RESP-1 pass the value in
-            ``MLIP_CHECKPOINTS``. Pass ``None`` only for synthetic tests.
-        expected_byte_size: Expected exact file size in bytes. Defaults to the
-            pinned AceFF-2.0 checkpoint size, with the same rule for AceFF-2-RESP-1.
-            Pass ``None`` only for synthetic tests.
-
-    Returns:
-        Dictionary containing ``state_dict`` (NumPy arrays), ``hyper_parameters``,
-        ``byteorder``, ``_bfloat16_keys``, and ``_source``.
-
-    Raises:
-        ValueError: If integrity, ZIP safety, pickle safety, or tensor bounds
-            validation fails.
+    The size and digest are checked before the ZIP archive is opened. ``inert_types`` maps
+    extra pickle globals to classes that only record their arguments.
     """
     import zipfile
 
@@ -749,48 +756,95 @@ def load_aceff2_zip_checkpoint(
                 raise ValueError(f"Unsupported checkpoint byteorder: {byteorder!r}")
 
             pkl_bytes = _read_bounded_zip_entry(zf, entry_map[pkl_name], _MAX_PICKLE_BYTES)
-            _preflight_pickle(pkl_bytes)
-            raw = _make_unpickler(pkl_bytes).load()
+            _preflight_pickle(pkl_bytes, inert_types)
+            raw = _make_unpickler(pkl_bytes, inert_types).load()
             if not isinstance(raw, dict):
                 raise ValueError(f"Checkpoint root object must be a dict, got {type(raw)}")
-            if "state_dict" not in raw or not isinstance(raw["state_dict"], (dict, OrderedDict)):
-                raise ValueError("Checkpoint missing valid state_dict mapping")
-            if "hyper_parameters" not in raw or not isinstance(
-                raw["hyper_parameters"], (dict, OrderedDict)
-            ):
-                raise ValueError("Checkpoint missing valid hyper_parameters mapping")
+            yield _TorchArchive(
+                root=raw,
+                byteorder=byteorder,
+                byte_size=byte_size,
+                sha256=sha256,
+                zip_file=zf,
+                entries=entry_map,
+                prefix=prefix,
+            )
 
-            _assert_no_opaque_stubs(raw["state_dict"], "state_dict")
-            hp = raw["hyper_parameters"]
-            for key in _REQUIRED_HPARAM_KEYS:
-                if key in hp:
-                    _assert_no_opaque_stubs(hp[key], f"hyper_parameters.{key}")
-            for key in _OPTIONAL_HPARAM_KEYS:
-                if key in hp:
-                    _assert_no_opaque_stubs(hp[key], f"hyper_parameters.{key}")
 
-            materialized: dict[str, np.ndarray] = {}
-            bfloat16_keys: list[str] = []
-            for key, value in raw["state_dict"].items():
-                if not isinstance(key, str):
-                    raise ValueError(f"state_dict key must be str, got {type(key)}")
-                if not isinstance(value, _TensorSpec):
-                    raise ValueError(
-                        f"state_dict entry {key!r} is not a tensor spec (got {type(value)})"
-                    )
-                arr, is_bf16 = _materialize_tensor(value, zf, entry_map, prefix, byteorder)
-                materialized[key] = arr
-                if is_bf16:
-                    bfloat16_keys.append(key)
+def load_aceff2_zip_checkpoint(
+    path: str | Path,
+    *,
+    expected_sha256: str | None = ACEFF2_CHECKPOINT_SHA256,
+    expected_byte_size: int | None = ACEFF2_CHECKPOINT_BYTE_SIZE,
+) -> dict[str, Any]:
+    """Read an AceFF PyTorch ZIP checkpoint without Torch or arbitrary pickle.
+
+    Verifies exact byte size and SHA-256 on the opened file handle before
+    opening it as a ZIP archive. Enforces hardened ZIP checks, runs a
+    ``pickletools.genops`` pre-flight pass, and unpickles with an allowlist-only
+    unpickler. Materializes ``state_dict`` tensors as contiguous native-endian
+    NumPy arrays (storing ``BFloat16Storage`` elements as ``uint16`` bit patterns
+    and recording their keys under ``_bfloat16_keys``).
+
+    Args:
+        path: Path to the checkpoint file.
+        expected_sha256: Expected SHA-256 hex digest. Defaults to the pinned
+            AceFF-2.0 checkpoint digest. For AceFF-2-RESP-1 pass the value in
+            ``MLIP_CHECKPOINTS``. Pass ``None`` only for synthetic tests.
+        expected_byte_size: Expected exact file size in bytes. Defaults to the
+            pinned AceFF-2.0 checkpoint size, with the same rule for AceFF-2-RESP-1.
+            Pass ``None`` only for synthetic tests.
+
+    Returns:
+        Dictionary containing ``state_dict`` (NumPy arrays), ``hyper_parameters``,
+        ``byteorder``, ``_bfloat16_keys``, and ``_source``.
+
+    Raises:
+        ValueError: If integrity, ZIP safety, pickle safety, or tensor bounds
+            validation fails.
+    """
+    with _open_torch_archive(
+        path, expected_sha256=expected_sha256, expected_byte_size=expected_byte_size
+    ) as archive:
+        raw = archive.root
+        if "state_dict" not in raw or not isinstance(raw["state_dict"], (dict, OrderedDict)):
+            raise ValueError("Checkpoint missing valid state_dict mapping")
+        if "hyper_parameters" not in raw or not isinstance(
+            raw["hyper_parameters"], (dict, OrderedDict)
+        ):
+            raise ValueError("Checkpoint missing valid hyper_parameters mapping")
+
+        _assert_no_opaque_stubs(raw["state_dict"], "state_dict")
+        hp = raw["hyper_parameters"]
+        for key in _REQUIRED_HPARAM_KEYS:
+            if key in hp:
+                _assert_no_opaque_stubs(hp[key], f"hyper_parameters.{key}")
+        for key in _OPTIONAL_HPARAM_KEYS:
+            if key in hp:
+                _assert_no_opaque_stubs(hp[key], f"hyper_parameters.{key}")
+
+        materialized: dict[str, np.ndarray] = {}
+        bfloat16_keys: list[str] = []
+        for key, value in raw["state_dict"].items():
+            if not isinstance(key, str):
+                raise ValueError(f"state_dict key must be str, got {type(key)}")
+            if not isinstance(value, _TensorSpec):
+                raise ValueError(
+                    f"state_dict entry {key!r} is not a tensor spec (got {type(value)})"
+                )
+            arr, is_bf16 = archive.read_tensor(value)
+            materialized[key] = arr
+            if is_bf16:
+                bfloat16_keys.append(key)
 
     return {
         "state_dict": materialized,
         "hyper_parameters": dict(raw["hyper_parameters"]),
-        "byteorder": byteorder,
+        "byteorder": archive.byteorder,
         "_bfloat16_keys": sorted(bfloat16_keys),
         "_source": {
-            "byte_size": byte_size,
-            "sha256": sha256,
+            "byte_size": archive.byte_size,
+            "sha256": archive.sha256,
         },
     }
 

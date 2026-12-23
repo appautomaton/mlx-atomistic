@@ -63,9 +63,9 @@ def graph_edges(graph, x, h):
     if len(axes):
         exact = lattice @ np.linalg.pinv(h[axes])
         shift[:, axes] = np.rint(exact)
-        np.testing.assert_allclose(exact, shift[:, axes], atol=1e-9)
+        np.testing.assert_allclose(exact, shift[:, axes], rtol=0, atol=1e-9)
         lattice = lattice - shift[:, axes] @ h[axes]
-    np.testing.assert_allclose(lattice, 0.0, atol=1e-9)
+    np.testing.assert_allclose(lattice, 0.0, rtol=0, atol=1e-9)
     rows = np.column_stack([source, target, shift.astype(int)]).tolist()
     edges = {tuple(row) for row in rows}
     assert len(edges) == len(rows), "duplicate edge"
@@ -313,7 +313,7 @@ def test_cell_rows_of_open_axes_have_no_effect(open_axes):
     np.testing.assert_array_equal(graph.reference_cell, plain.reference_cell)
     np.testing.assert_array_equal(graph.shifts, plain.shifts)
     np.testing.assert_allclose(
-        np.linalg.inv(graph.reference_cell)[:, pbc], np.linalg.pinv(tilted[pbc]), atol=1e-14
+        np.linalg.inv(graph.reference_cell)[:, pbc], np.linalg.pinv(tilted[pbc]), rtol=0, atol=1e-14
     )
     # Motion inside half the skin keeps the list, also along the open directions.
     normal = graph.reference_cell[open_axes[0]]
@@ -360,7 +360,7 @@ def test_wrapping_by_lattice_vectors_changes_nothing():
     moved = x + rng.integers(-4, 5, (6, 3)) @ h
     assert manager.update(moved, h) is first
     np.testing.assert_allclose(
-        np.asarray(first.edge_vectors(moved, h, dtype=mx.float64)), vectors, atol=1e-12
+        np.asarray(first.edge_vectors(moved, h, dtype=mx.float64)), vectors, rtol=0, atol=1e-12
     )
     assert graph_edges(first, moved, h) == brute_force_edges(moved, h, FULL, 5.5)
 
@@ -383,10 +383,10 @@ def test_atom_order_and_equivalent_cells_give_the_same_graph():
 
     expected = lengths(x, h)
     skewed = np.array([[1, 1, 0], [0, 1, 2], [0, 0, 1]]) @ h
-    np.testing.assert_allclose(lengths(x, skewed), expected, atol=1e-12)
+    np.testing.assert_allclose(lengths(x, skewed), expected, rtol=0, atol=1e-12)
     copies = np.array(list(itertools.product(range(2), repeat=3))) @ h
     supercell = lengths((copies[:, None] + x[None]).reshape(-1, 3), 2 * h)
-    np.testing.assert_allclose(supercell, np.tile(expected, (8, 1)), atol=1e-12)
+    np.testing.assert_allclose(supercell, np.tile(expected, (8, 1)), rtol=0, atol=1e-12)
 
 
 def test_active_atoms_form_their_own_graph():
@@ -409,7 +409,9 @@ def test_cell_object_and_fp32_input_are_accepted():
     graph = build_candidate_graph(x, Cell.cubic(6.0), cutoff=2.0)
     vectors = graph.edge_vectors(x, Cell.cubic(6.0))
     assert vectors.dtype == mx.float32
-    np.testing.assert_allclose(np.asarray(vectors)[:, 0], [[-0.3, 0, 0], [0.3, 0, 0]], atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(vectors)[:, 0], [[-0.3, 0, 0], [0.3, 0, 0]], rtol=0, atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("cell", [None, np.eye(3) * 6.0], ids=["molecule", "crystal"])
@@ -420,7 +422,7 @@ def test_fp32_vectors_keep_their_precision_far_from_the_origin(cell, offset):
     graph = build_candidate_graph(far, cell, cutoff=4.0)
     exact = np.asarray(graph.edge_vectors(far, cell, dtype=mx.float64))
     near = np.asarray(graph.edge_vectors(far, cell))
-    np.testing.assert_allclose(near, exact, atol=1e-6)
+    np.testing.assert_allclose(near, exact, rtol=0, atol=1e-6)
 
 
 def pair_model(graph, charges, capacity):
@@ -476,8 +478,8 @@ def test_forces_and_strain_match_finite_differences(active):
         high = evaluate(graph, x + shift, h, charges, 48)[0]
         low = evaluate(graph, x - shift, h, charges, 48)[0]
         expected[index] = -(high - low) / (2 * step)
-    np.testing.assert_allclose(forces, expected, atol=1e-7 * np.abs(forces).max())
-    np.testing.assert_allclose(forces.sum(axis=0), 0.0, atol=1e-12)
+    np.testing.assert_allclose(forces, expected, rtol=0, atol=1e-7 * np.abs(forces).max())
+    np.testing.assert_allclose(forces.sum(axis=0), 0.0, rtol=0, atol=1e-12)
 
     expected = np.zeros((3, 3))
     for index in np.ndindex(3, 3):
@@ -486,7 +488,7 @@ def test_forces_and_strain_match_finite_differences(active):
         high = evaluate(graph, x @ (np.eye(3) + change), h @ (np.eye(3) + change), charges, 48)[0]
         low = evaluate(graph, x @ (np.eye(3) - change), h @ (np.eye(3) - change), charges, 48)[0]
         expected[index] = (high - low) / (2 * step)
-    np.testing.assert_allclose(strain, expected, atol=1e-7 * np.abs(strain).max())
+    np.testing.assert_allclose(strain, expected, rtol=0, atol=1e-7 * np.abs(strain).max())
     if active is not None:
         np.testing.assert_array_equal(forces[2], 0.0)
 
@@ -499,7 +501,7 @@ def test_unused_slots_never_reach_forces_or_strain():
     forces, strain = edge_derivatives(graph, vectors, mx.ones_like(vectors) + clean)
     np.testing.assert_array_equal(np.asarray(forces), [[2.0, 1.0, 0.0], [-2.0, -1.0, 0.0], [0] * 3])
     pair = x[1] - x[0]
-    np.testing.assert_allclose(np.asarray(strain), 2.0 * np.outer(pair, pair), atol=1e-15)
+    np.testing.assert_allclose(np.asarray(strain), 2.0 * np.outer(pair, pair), rtol=0, atol=1e-15)
 
 
 def test_packing_keeps_exactly_the_selected_edges():
@@ -545,8 +547,8 @@ def test_result_does_not_depend_on_array_width_and_overflow_is_visible():
     for graph, capacity in ((narrow, int(counts.max())), (wide, 64), (wide, 512)):
         other = evaluate(graph, x, h, charges, capacity)
         np.testing.assert_allclose(other[0], value, rtol=1e-13)
-        np.testing.assert_allclose(other[1], forces, atol=1e-12)
-        np.testing.assert_allclose(other[2], strain, atol=1e-12)
+        np.testing.assert_allclose(other[1], forces, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(other[2], strain, rtol=0, atol=1e-12)
     short = evaluate(narrow, x, h, charges, int(counts.max()) - 1)
     np.testing.assert_array_equal(short[3], counts)
     retry = evaluate(narrow, x, h, charges, edge_capacity(short[3], limit=MAX_KEPT_EDGES))

@@ -63,6 +63,9 @@ tmp/
 *.traj
 *.dcd
 *.xtc
+# Pinned upstream PET reference values, 25 KB.
+!tests/fixtures/pet_jax/*.npz
+!tests/fixtures/pet_jax/*.xyz
 notebooks/ligand-receptor-motion/data/cache/
 notebooks/ligand-receptor-motion/data/gpcrmd-cache/
 notebooks/ligand-receptor-motion/data/gpcrmd-mlx/
