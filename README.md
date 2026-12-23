@@ -55,6 +55,9 @@ stay strictly on reference and validation lanes. None of them sits on the MLX ru
   Offline conversion in `mlip_weights` verifies the separate 12 MB checkpoint
   without PyTorch. Evaluation loads the resulting 4 MB safetensors file and
   differentiates the energy in MLX.
+- **Molecules, surfaces and crystals** use [PET-MAD XS, S and M](docs/pet-mad.md), a
+  pretrained potential for the elements 1 to 102. It gives energies, forces and stress in
+  MLX without PyTorch, for ASE and for fixed-cell MD. The weights are a separate download.
 - **Differentiable active regions** use [`MLIPForceTerm`](docs/roadmap.md#try-a-differentiable-active-region)
   to add a caller-supplied MLX energy to fixed-cell MD. The periodic graph carries
   integer image shifts, directed edges and a physical cutoff mask. The term

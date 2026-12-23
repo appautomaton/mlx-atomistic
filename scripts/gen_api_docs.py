@@ -53,9 +53,12 @@ ORDER_HINT = [
     "bomd",
     # ML & Potentials
     "mlip",
+    "mlip_graph",
     "mlmm",
     "tensornet2",
     "mlip_weights",
+    "pet",
+    "pet_weights",
     # Periodic & Molecular DFT
     "dft.system",
     "dft.periodic_scf",
@@ -80,7 +83,9 @@ SECTION_ORDER = (
     "Preparation & Integrations",
 )
 
-_ML_MODULES = frozenset({"mlip", "mlip_weights", "mlmm", "tensornet2"})
+_ML_MODULES = frozenset(
+    {"mlip", "mlip_graph", "mlip_weights", "mlmm", "pet", "pet_weights", "tensornet2"}
+)
 _PREP_INTEGRATION_MODULES = frozenset(
     {
         "artifacts",

@@ -1,0 +1,590 @@
+"""Multi-image neighbor graphs for MLX interatomic potentials.
+
+`MLIPGraph` keeps one nearest image for each pair. A model with a long cutoff needs
+every image, because an atom in a small cell meets the same neighbor many times. This
+module builds that graph in two stages:
+
+1. The host lists all directed edges within the cutoff plus a skin. The list stays
+   valid until the atoms or the cell have moved too far.
+2. At each evaluation the device packs the edges that the model keeps into a smaller
+   dense array.
+
+Edge ``(i, j, S)`` has the vector ``x_j - x_i + S h``. Here ``h`` is the row-vector cell,
+``S`` holds integer image shifts, and ``x`` are positions wrapped into the cell. The
+reverse edge ``(j, i, -S)`` is always present. Lengths use the unit of the caller.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import mlx.core as mx
+import numpy as np
+from scipy.spatial import cKDTree
+
+from mlx_atomistic.core import Cell, as_mx_array
+
+CAPACITY_BUCKETS = (16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
+MAX_CANDIDATE_EDGES = 1024
+MAX_KEPT_EDGES = 256
+_MAX_IMAGE_ROWS = 10_000_000
+
+
+def edge_capacity(
+    counts: np.ndarray | mx.array,
+    *,
+    limit: int,
+    minimum: int = 0,
+    atom_indices: np.ndarray | None = None,
+) -> int:
+    """Choose the array width that holds the largest edge count.
+
+    Widths come from a fixed list, so small changes in the count do not change array
+    shapes. An excessive count is an error. Edges are never dropped to fit.
+
+    Args:
+        counts: Edge count of each local atom.
+        limit: Largest accepted count.
+        minimum: Width that the result must reach. Pass the current width to keep it
+            from shrinking.
+        atom_indices: Global index of each local atom for the error message.
+
+    Returns:
+        The smallest listed width that is not below any count or ``minimum``.
+
+    Raises:
+        ValueError: If an atom has more than ``limit`` edges, or if ``limit`` or
+            ``minimum`` is above the largest listed width.
+    """
+
+    if max(limit, minimum) > CAPACITY_BUCKETS[-1]:
+        raise ValueError(f"limit and minimum must not exceed {CAPACITY_BUCKETS[-1]}")
+    counts = np.asarray(counts)
+    worst = int(np.argmax(counts))
+    largest = int(counts[worst])
+    if largest > limit:
+        atom = worst if atom_indices is None else int(atom_indices[worst])
+        raise ValueError(f"atom {atom} has {largest} edges, above the limit of {limit}")
+    return next(width for width in CAPACITY_BUCKETS if width >= max(largest, minimum))
+
+
+@dataclass(frozen=True)
+class CandidateGraph:
+    """All directed edges within the cutoff plus the skin, for one reference geometry.
+
+    ``A`` is the number of active atoms and ``K`` the array width. Unused slots point to
+    their own atom and to their own slot, so every index is safe to gather.
+
+    Attributes:
+        neighbors: Local index of the neighbor in each slot, shape ``(A, K)``.
+        shifts: Integer image shifts for the wrapped reference positions, shape
+            ``(A, K, 3)``.
+        mask: True for real edges, shape ``(A, K)``.
+        reverse: Flat slot ``row * K + column`` of the reverse edge, shape ``(A, K)``.
+        active_indices: Global index of each local atom, shape ``(A,)``.
+        atom_count: Number of atoms in the complete system.
+        cutoff: Interaction radius that the graph must cover.
+        skin: Extra radius of the list.
+        periodic: Periodicity of each cell axis.
+        reference_positions: Wrapped positions used for the build, shape ``(A, 3)``.
+        reference_cell: Cell used for the build, shape ``(3, 3)``. Rows of open axes are
+            unit vectors orthogonal to the periodic rows.
+    """
+
+    neighbors: mx.array
+    shifts: mx.array
+    mask: mx.array
+    reverse: mx.array
+    active_indices: np.ndarray
+    atom_count: int
+    cutoff: float
+    skin: float
+    periodic: tuple[bool, bool, bool]
+    reference_positions: np.ndarray
+    reference_cell: np.ndarray
+
+    def covers(
+        self,
+        positions: np.ndarray | mx.array,
+        cell: Cell | np.ndarray | None = None,
+    ) -> bool:
+        """Report whether the list still holds every edge within the cutoff.
+
+        Let ``F`` map the reference cell to the current cell, and let ``u`` be the motion
+        of an atom beyond that map. An unlisted edge is longer than
+        ``s (cutoff + skin) - 2 max|u|``, where ``s`` is the smallest singular value of
+        ``F``. The list is valid while this bound is not below the cutoff. The periodic
+        axes are those of the build.
+
+        Args:
+            positions: Positions of the complete system, shape ``(N, 3)``. Atoms may have
+                been wrapped by any lattice vector since the build.
+            cell: Current cell. Required when an axis is periodic.
+
+        Returns:
+            True if the graph can be reused for this geometry.
+        """
+
+        _, _, motion, deformation = self._follow(positions, cell)
+        shrink = np.linalg.svd(deformation, compute_uv=False)[-1]
+        farthest = np.sqrt(np.max(_squared_length(motion)))
+        return bool(shrink * (self.cutoff + self.skin) - 2.0 * farthest >= self.cutoff)
+
+    def edge_vectors(
+        self,
+        positions: np.ndarray | mx.array,
+        cell: Cell | np.ndarray | None = None,
+        *,
+        dtype: mx.Dtype = mx.float32,
+    ) -> mx.array:
+        """Compute the vector of every slot for the current geometry.
+
+        Atoms are first moved next to their reference positions in FP64, which removes
+        wrapping by an integrator. Coordinates are then measured from the mean position,
+        so a system far from the origin loses no precision in FP32.
+
+        Args:
+            positions: Positions of the complete system, shape ``(N, 3)``.
+            cell: Current cell. Required when an axis is periodic.
+            dtype: Floating-point type of the result. FP64 needs the CPU device.
+
+        Returns:
+            Vectors from each atom to its neighbors, shape ``(A, K, 3)``. Unused slots
+            hold a fixed nonzero vector, so a later square root has a finite gradient.
+        """
+
+        matrix, local, _, _ = self._follow(positions, cell)
+        points = mx.array(local - local.mean(axis=0), dtype=dtype)
+        images = _lattice_sum(self.shifts.astype(dtype), mx.array(matrix, dtype=dtype))
+        vectors = points[self.neighbors] - points[:, None] + images
+        unused = mx.array([self.cutoff + self.skin, 0.0, 0.0], dtype=dtype)
+        return mx.where(self.mask[..., None], vectors, unused)
+
+    def _follow(
+        self, positions: np.ndarray | mx.array, cell: Cell | np.ndarray | None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Return the cell, unwrapped local positions, non-affine motion, and cell map."""
+
+        points = _host_positions(positions)
+        if len(points) != self.atom_count:
+            raise ValueError(f"expected {self.atom_count} atoms, got {len(points)}")
+        matrix, _ = _host_cell(cell, self.periodic)
+        # This map takes the periodic reference vectors to the current ones and leaves
+        # every direction outside their span unchanged.
+        axes = np.flatnonzero(self.periodic)
+        start = self.reference_cell[axes]
+        deformation = np.eye(3) + np.linalg.pinv(start) @ (matrix[axes] - start)
+        local = points[self.active_indices]
+        motion = local - self.reference_positions @ deformation
+        wraps = np.where(self.periodic, np.rint(motion @ np.linalg.inv(matrix)), 0.0)
+        offset = _lattice_sum(wraps, matrix)
+        return matrix, local - offset, motion - offset, deformation
+
+
+def build_candidate_graph(
+    positions: np.ndarray | mx.array,
+    cell: Cell | np.ndarray | None = None,
+    *,
+    cutoff: float,
+    skin: float = 0.5,
+    pbc: Sequence[bool] | None = None,
+    active_indices: Sequence[int] | np.ndarray | None = None,
+    minimum_capacity: int = 0,
+) -> CandidateGraph:
+    """List every directed edge within ``cutoff + skin``, including all images.
+
+    An atom is its own neighbor through a nonzero shift, but never at zero shift. The
+    search runs on the host in FP64. Edges are sorted by atom, neighbor, and shift.
+
+    Args:
+        positions: Positions of the complete system, shape ``(N, 3)``. They may lie
+            outside the cell.
+        cell: Row-vector cell, or ``None`` for a molecule. Pass a NumPy matrix to keep
+            FP64 precision, because `Cell` stores FP32.
+        cutoff: Interaction radius of the model.
+        skin: Extra radius that lets the list be reused.
+        pbc: Periodicity of each axis. The default is periodic along all axes when a cell
+            is given. The cell row of an open axis is ignored and may be zero.
+        active_indices: Unique atom indices that become nodes, in local order. The
+            default is all atoms. Other atoms do not enter the graph.
+        minimum_capacity: Smallest array width to use.
+
+    Returns:
+        The graph with its reference geometry.
+
+    Raises:
+        ValueError: If an input is invalid or the density is above the edge limit.
+    """
+
+    _check_radii(cutoff, skin)
+    points = _host_positions(positions)
+    active = _active_atoms(active_indices, len(points))
+    matrix, periodic = _host_cell(cell, pbc)
+    local = points[active]
+    wraps = np.where(periodic, np.floor(local @ np.linalg.inv(matrix)), 0.0)
+    wrapped = local - _lattice_sum(wraps, matrix)
+    source, target, shift, reverse = _directed_edges(wrapped, matrix, periodic, cutoff + skin)
+
+    counts = np.bincount(source, minlength=len(active))
+    width = edge_capacity(
+        counts, limit=MAX_CANDIDATE_EDGES, minimum=minimum_capacity, atom_indices=active
+    )
+    first = np.cumsum(counts) - counts
+    slot = source * width + np.arange(len(source)) - first[source]
+    shape = (len(active), width)
+    neighbors = np.repeat(np.arange(len(active)), width)
+    reverse_slot = np.arange(neighbors.size)
+    shifts = np.zeros((neighbors.size, 3), dtype=np.int32)
+    mask = np.zeros(neighbors.size, dtype=bool)
+    neighbors[slot], reverse_slot[slot], shifts[slot], mask[slot] = (
+        target,
+        slot[reverse],
+        shift,
+        True,
+    )
+    return CandidateGraph(
+        neighbors=as_mx_array(neighbors.reshape(shape), dtype=mx.int32),
+        shifts=as_mx_array(shifts.reshape(*shape, 3), dtype=mx.int32),
+        mask=as_mx_array(mask.reshape(shape), dtype=mx.bool_),
+        reverse=as_mx_array(reverse_slot.reshape(shape), dtype=mx.int32),
+        active_indices=active,
+        atom_count=len(points),
+        cutoff=float(cutoff),
+        skin=float(skin),
+        periodic=tuple(bool(axis) for axis in periodic),
+        reference_positions=wrapped,
+        reference_cell=matrix,
+    )
+
+
+class CandidateGraphManager:
+    """Reuse one candidate graph along a trajectory and rebuild it when needed.
+
+    Attributes:
+        graph: Current graph, or ``None`` before the first update.
+        rebuild_count: Number of builds so far.
+    """
+
+    def __init__(
+        self,
+        cutoff: float,
+        *,
+        skin: float = 0.5,
+        pbc: Sequence[bool] | None = None,
+        active_indices: Sequence[int] | np.ndarray | None = None,
+    ) -> None:
+        """Set the options that every build uses.
+
+        Args:
+            cutoff: Interaction radius of the model.
+            skin: Extra radius that lets the list be reused.
+            pbc: Periodicity of each axis. See `build_candidate_graph`.
+            active_indices: Atoms that become nodes. See `build_candidate_graph`.
+
+        Raises:
+            ValueError: If a radius or ``pbc`` is invalid. ``active_indices`` is checked at the
+                first build, when the number of atoms is known.
+        """
+
+        _check_radii(cutoff, skin)
+        self.graph: CandidateGraph | None = None
+        self.rebuild_count = 0
+        self._options = {
+            "cutoff": cutoff,
+            "skin": skin,
+            # Copies, so later changes to the arrays of the caller have no effect.
+            "pbc": None if pbc is None else _periodic_axes(pbc),
+            "active_indices": None if active_indices is None else np.array(active_indices),
+        }
+
+    def update(
+        self,
+        positions: np.ndarray | mx.array,
+        cell: Cell | np.ndarray | None = None,
+    ) -> CandidateGraph:
+        """Return a graph that covers this geometry.
+
+        The array width never shrinks between rebuilds, so shapes settle quickly. The
+        atom count must stay the same.
+
+        Args:
+            positions: Positions of the complete system, shape ``(N, 3)``.
+            cell: Current cell, or ``None`` for a molecule.
+
+        Returns:
+            The previous graph if it is still valid, otherwise a new one.
+        """
+
+        # Without an explicit ``pbc``, adding or removing the cell changes the periodic axes.
+        periodic = tuple(_host_cell(cell, self._options["pbc"])[1])
+        if (
+            self.graph is None
+            or self.graph.periodic != periodic
+            or not self.graph.covers(positions, cell)
+        ):
+            width = 0 if self.graph is None else self.graph.neighbors.shape[1]
+            self.graph = build_candidate_graph(
+                positions, cell, minimum_capacity=width, **self._options
+            )
+            self.rebuild_count += 1
+        return self.graph
+
+
+@dataclass(frozen=True)
+class PackedEdges:
+    """Edges kept by a model, packed to the front of a dense array of width ``M``.
+
+    The arrays are valid only if no entry of ``counts`` exceeds ``M``. Otherwise discard
+    the result, choose a larger width with `edge_capacity`, and pack again.
+
+    Attributes:
+        columns: Candidate column of each packed slot, shape ``(A, M)``.
+        mask: True for kept edges, shape ``(A, M)``.
+        reverse: Flat packed slot ``row * M + column`` of the reverse edge, shape
+            ``(A, M)``. Unused slots point to themselves.
+        counts: Number of kept edges of each atom, shape ``(A,)``.
+    """
+
+    columns: mx.array
+    mask: mx.array
+    reverse: mx.array
+    counts: mx.array
+
+    def gather(self, values: mx.array) -> mx.array:
+        """Select packed values from a candidate array.
+
+        Args:
+            values: Array of shape ``(A, K)`` or ``(A, K, D)``.
+
+        Returns:
+            The values of the packed slots, shape ``(A, M)`` or ``(A, M, D)``. Unused
+            slots hold values of rejected edges and must be masked.
+        """
+
+        columns = self.columns if values.ndim == 2 else self.columns[..., None]
+        return mx.take_along_axis(values, columns, axis=1)
+
+
+def pack_edges(graph: CandidateGraph, keep: mx.array, capacity: int) -> PackedEdges:
+    """Pack the kept edges of each atom and map their reverse edges.
+
+    The keep rule enters through ``mx.stop_gradient``, so this function can run inside a
+    differentiated energy.
+
+    Args:
+        graph: Candidate graph.
+        keep: Boolean array of shape ``(A, K)``. The rule must be symmetric, which means
+            that an edge and its reverse edge are both kept or both rejected.
+        capacity: Requested width ``M``. The result is never wider than ``K``.
+
+    Returns:
+        The packed edges with their counts.
+
+    Raises:
+        ValueError: If ``capacity`` is not positive.
+    """
+
+    if capacity <= 0:
+        raise ValueError("capacity must be positive")
+    rows, candidates = graph.neighbors.shape
+    width = min(capacity, candidates)
+    keep = mx.stop_gradient(keep & graph.mask)
+    column = mx.arange(candidates)
+    order = mx.argsort(mx.where(keep, column, column + candidates), axis=1)[:, :width]
+    # A count above the width is reported to the caller. The clip only keeps the
+    # discarded reverse map inside the array.
+    packed_column = mx.minimum(mx.cumsum(keep.astype(mx.int32), axis=1) - 1, width - 1)
+    mask = mx.take_along_axis(keep, order, axis=1)
+    neighbor = mx.take_along_axis(graph.neighbors, order, axis=1)
+    reverse_candidate = mx.take_along_axis(graph.reverse, order, axis=1)
+    reverse = neighbor * width + packed_column.reshape(-1)[reverse_candidate]
+    own = mx.arange(rows * width).reshape(rows, width)
+    return PackedEdges(
+        columns=order,
+        mask=mask,
+        reverse=mx.where(mask, reverse, own),
+        counts=mx.sum(keep, axis=1),
+    )
+
+
+def edge_derivatives(
+    graph: CandidateGraph, vectors: mx.array, gradient: mx.array
+) -> tuple[mx.array, mx.array]:
+    """Convert the energy gradient on edge vectors to forces and a strain derivative.
+
+    Energy depends on geometry only through the edge vectors ``d``. With
+    ``g = dE/dd``, the force on atom ``i`` is the sum of ``g`` over its edges minus the
+    sum over the edges that point to it. The strain derivative at fixed fractional
+    coordinates is the sum of ``d_a g_b`` over all edges.
+
+    Args:
+        graph: Candidate graph.
+        vectors: Edge vectors of all candidates, shape ``(A, K, 3)``.
+        gradient: Energy gradient for ``vectors``, same shape.
+
+    Returns:
+        Forces of the complete system with shape ``(N, 3)``, zero for inactive atoms, and
+        the strain derivative with shape ``(3, 3)``. Divide its symmetric part by the
+        volume for the stress. The MD virial is its negative.
+    """
+
+    gradient = mx.where(graph.mask[..., None], gradient, 0.0)
+    incoming = gradient.reshape(-1, 3)[graph.reverse]
+    forces = mx.zeros((graph.atom_count, 3), dtype=gradient.dtype)
+    forces[mx.array(graph.active_indices, dtype=mx.int32)] = mx.sum(gradient - incoming, axis=1)
+    strain = mx.sum(vectors[..., None] * gradient[..., None, :], axis=(0, 1))
+    return forces, strain
+
+
+def _check_radii(cutoff: float, skin: float) -> None:
+    if not (np.isfinite(cutoff) and cutoff > 0 and np.isfinite(skin) and skin >= 0):
+        raise ValueError("cutoff must be positive and skin must not be negative")
+
+
+def _periodic_axes(pbc: Sequence[bool]) -> np.ndarray:
+    periodic = np.array(pbc, dtype=bool)
+    if periodic.shape != (3,):
+        raise ValueError("pbc must have one value for each of the three axes")
+    return periodic
+
+
+def _host_positions(positions: np.ndarray | mx.array) -> np.ndarray:
+    points = np.asarray(positions, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3 or not len(points):
+        raise ValueError("positions must have shape (N, 3) with at least one atom")
+    if not np.isfinite(points).all():
+        raise ValueError("positions must be finite")
+    return points
+
+
+def _active_atoms(active_indices: Sequence[int] | np.ndarray | None, count: int) -> np.ndarray:
+    if active_indices is None:
+        return np.arange(count)
+    active = np.asarray(active_indices)
+    if (
+        active.ndim != 1
+        or not active.size
+        or not np.issubdtype(active.dtype, np.integer)
+        or np.any((active < 0) | (active >= count))
+        or np.unique(active).size != active.size
+    ):
+        raise ValueError("active_indices must be nonempty, unique, in-range atom indices")
+    return active.astype(np.int64)
+
+
+def _host_cell(
+    cell: Cell | np.ndarray | None, pbc: Sequence[bool] | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the FP64 cell with replaced open rows, and the periodic axes."""
+
+    periodic = np.full(3, cell is not None) if pbc is None else _periodic_axes(pbc)
+    if not periodic.any():
+        return np.eye(3), periodic
+    if cell is None:
+        raise ValueError("a periodic axis needs a cell")
+    matrix = np.array(cell.matrix if isinstance(cell, Cell) else cell, dtype=np.float64)
+    if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
+        raise ValueError("cell must be a finite (3, 3) matrix")
+    # No image is taken along an open axis, so its row is free. Orthogonal unit vectors
+    # keep motion along open axes out of the periodic coordinates.
+    if not periodic.all():
+        given = matrix[periodic]
+        matrix[~periodic] = np.linalg.svd(given)[2][len(given) :]
+    lengths = np.linalg.norm(matrix, axis=1)
+    if abs(np.linalg.det(matrix)) <= 1e-9 * np.prod(lengths):
+        raise ValueError("cell vectors must be linearly independent")
+    return matrix, periodic
+
+
+def _lattice_sum(coefficients, matrix):
+    """Return ``coefficients @ matrix`` from separate products, for NumPy or MLX arrays.
+
+    Negated coefficients give exactly negated results. A matrix product does not promise
+    this, and on Metal it can also round its inputs to TF32.
+    """
+
+    return (
+        coefficients[..., 0:1] * matrix[0]
+        + coefficients[..., 1:2] * matrix[1]
+        + coefficients[..., 2:3] * matrix[2]
+    )
+
+
+def _squared_length(vectors: np.ndarray) -> np.ndarray:
+    return vectors[:, 0] ** 2 + vectors[:, 1] ** 2 + vectors[:, 2] ** 2
+
+
+def _periodic_images(
+    wrapped: np.ndarray, matrix: np.ndarray, periodic: np.ndarray, radius: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """List the atom and shift of every image within ``radius`` of the cell."""
+
+    inverse = np.linalg.inv(matrix)
+    fractional = wrapped @ inverse
+    atom = np.arange(len(wrapped))
+    shift = np.zeros((len(wrapped), 3), dtype=np.int64)
+    for axis in np.flatnonzero(periodic):
+        # A column norm of the inverse is one over the spacing of the cell planes, so
+        # this range is correct for skewed cells as well.
+        reach = radius * np.linalg.norm(inverse[:, axis]) + 1e-9
+        # Rounding can leave a wrapped atom slightly outside the cell, so the range uses
+        # the actual coordinates instead of 0 and 1.
+        start = fractional[atom, axis]
+        low, high = start.min(), start.max()
+        steps_per_side = int(reach + high - low)
+        if len(atom) * (2 * steps_per_side + 1) > _MAX_IMAGE_ROWS:
+            raise ValueError("too many periodic images, check the units of positions and cell")
+        steps = np.arange(-steps_per_side, steps_per_side + 1)
+        coordinate = start + steps[:, None]
+        near = (coordinate >= low - reach) & (coordinate <= high + reach)
+        step, row = np.nonzero(near)
+        atom, shift = atom[row], shift[row]
+        shift[:, axis] = steps[step]
+    return atom, shift
+
+
+def _directed_edges(
+    wrapped: np.ndarray, matrix: np.ndarray, periodic: np.ndarray, radius: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return sorted sources, targets, shifts, and the position of each reverse edge."""
+
+    count = len(wrapped)
+    image_atom, image_shift = _periodic_images(wrapped, matrix, periodic, radius)
+    images = cKDTree(wrapped[image_atom] + _lattice_sum(image_shift, matrix))
+    centers = cKDTree(wrapped)
+    # Search slightly too far. The exact test below decides.
+    search = radius * (1.0 + 1e-9)
+    if centers.count_neighbors(images, search) > (MAX_CANDIDATE_EDGES + 1) * count:
+        raise ValueError(
+            f"atoms have more than {MAX_CANDIDATE_EDGES} edges on average, "
+            "check the units of positions and cell"
+        )
+    found = centers.sparse_distance_matrix(images, search, output_type="ndarray")
+    source = found["i"].astype(np.int64)
+    target, shift = image_atom[found["j"]], image_shift[found["j"]]
+    # An edge and its reverse give exactly opposite vectors here, so rounding at the
+    # radius can never keep one of them without the other.
+    vectors = (wrapped[target] - wrapped[source]) + _lattice_sum(shift, matrix)
+    keep = (_squared_length(vectors) <= radius**2) & ((source != target) | shift.any(axis=1))
+    source, target, shift = source[keep], target[keep], shift[keep]
+
+    reach = int(np.abs(shift).max(initial=0))
+    span = 2 * reach + 1
+
+    def key(first: np.ndarray, second: np.ndarray, steps: np.ndarray) -> np.ndarray:
+        digits = steps + reach
+        return (
+            ((first * count + second) * span + digits[:, 0]) * span + digits[:, 1]
+        ) * span + digits[:, 2]
+
+    forward = key(source, target, shift)
+    order = np.argsort(forward)
+    forward, backward = forward[order], key(target, source, -shift)[order]
+    # Both key lists hold the same values, so equal ranks identify an edge and its reverse.
+    matching = np.argsort(backward)
+    if not np.array_equal(forward, backward[matching]):
+        raise RuntimeError("an edge has no reverse edge")
+    reverse = np.empty_like(order)
+    reverse[matching] = np.arange(len(order))
+    return source[order], target[order], shift[order], reverse

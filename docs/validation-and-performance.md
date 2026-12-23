@@ -161,6 +161,36 @@ files cover:
   [gate commands](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) list the
   flags for each gate.
 
+- **PET-MAD XS, S and M (`PETForceTerm`):** `tests/test_mlip_graph.py`,
+  `tests/test_pet.py`, `tests/test_pet_weights.py` and `tests/test_pet_interfaces.py`
+  run on the CPU with random weights. `tests/test_pet_gates.py` holds the CPU gates of
+  XS, `tests/test_pet_metal_gates.py` its Metal gates, and
+  `tests/test_pet_size_gates.py` all gates of S and M. See the
+  [commands](./pet-mad.md#run-the-gates).
+
+## PET-MAD Gates
+
+PET-MAD v1.6.0 is a machine-learned potential for the elements 1 to 102. Ten gates
+with limits frozen in advance check the port. **XS passes gates P0 to P8, and P9 only
+reports for it. S and M pass every gate that applies.** Gate P2 does not apply to them,
+because upstream publishes no reference values for these sizes.
+`current-verified` at `cdd021c` with MLX 0.33.0 on an Apple M5 Max. The
+[PET-MAD page](./pet-mad.md#results) holds the tables, limits and commands.
+
+- **Reference.** An independent FP64 NumPy implementation reproduces the published
+  upstream values of XS within 1.4 × 10⁻¹³ eV/Å. MLX in FP64 agrees with it.
+- **Metal.** The largest force error in FP32 is 1.2 × 10⁻⁴ eV/Å for XS, 1.0 × 10⁻⁴ for S
+  and 1.5 × 10⁻⁴ for M. The limits are 2 × 10⁻³ for XS and S and 3 × 10⁻³ for M.
+- **Energy conservation.** The drift bound of 64 silicon atoms is at most
+  2.5 × 10⁻⁴ kJ/mol/ps for each atom. The limit is 0.005. The ratio between two time
+  steps is 3.98 to 4.02, as expected for a second-order integrator.
+- **DFT.** The force errors on samples of the MAD-1.6 test set are 71.38, 41.57 and
+  30.85 meV/Å. The published values for the whole set are 71.64, 41.65 and 29.73, and
+  each lies inside the 95% interval of its sample.
+
+The gates support no claim about liquid water, dispersion, constant pressure, collisions
+or agreement with experiment.
+
 ## Explicit-Water ML/MM Gates
 
 AceFF-2.0 supplies the internal energy of one alanine dipeptide. Classical MM

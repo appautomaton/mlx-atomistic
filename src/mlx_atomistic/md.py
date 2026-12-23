@@ -1108,6 +1108,16 @@ def _diagnostic_from_terms(
     return result.energy, result.forces, result.components, result.virial
 
 
+def _terms_support_compile(force_terms: tuple[ForceTerm, ...]) -> bool:
+    """Return whether every term can run inside ``mx.compile``.
+
+    A term opts out with ``supports_compile = False``, for example because it reads positions
+    on the host. All other terms count as supported.
+    """
+
+    return all(getattr(term, "supports_compile", True) for term in force_terms)
+
+
 def _make_energy_forces_by_term_evaluator(
     force_terms: tuple[tuple[str, ForceTerm], ...],
     *,
@@ -1152,6 +1162,7 @@ def _make_energy_forces_by_term_evaluator(
         and pairs is None
         and virtual_sites is None
         and virial_mode != VIRIAL_SUPPORT_ANALYTIC
+        and _terms_support_compile(unnamed_terms)
     ):
         return mx.compile(evaluate)
     return evaluate
@@ -1192,7 +1203,12 @@ def _make_forces_evaluator(
             raise RuntimeError(msg)
         return result.forces
 
-    if compile_evaluator and pairs is None and virtual_sites is None:
+    if (
+        compile_evaluator
+        and pairs is None
+        and virtual_sites is None
+        and _terms_support_compile(force_terms)
+    ):
         return mx.compile(evaluate)
     return evaluate
 
@@ -1219,7 +1235,12 @@ def _make_energy_forces_evaluator(
             raise RuntimeError(msg)
         return result.energy, result.forces
 
-    if compile_evaluator and pairs is None and virtual_sites is None:
+    if (
+        compile_evaluator
+        and pairs is None
+        and virtual_sites is None
+        and _terms_support_compile(force_terms)
+    ):
         return mx.compile(evaluate)
     return evaluate
 
@@ -3653,12 +3674,16 @@ def _simulate_nvt(
             runtime_sync=runtime_sync,
         )
 
-    _batched = route_profiler is None and _langevin_block_execution_enabled(
-        config,
-        thermostat=thermostat,
-        neighbor_manager=neighbor_manager,
-        constraints=constraints,
-        virtual_sites=virtual_sites,
+    _batched = (
+        route_profiler is None
+        and _terms_support_compile(unnamed_terms)
+        and _langevin_block_execution_enabled(
+            config,
+            thermostat=thermostat,
+            neighbor_manager=neighbor_manager,
+            constraints=constraints,
+            virtual_sites=virtual_sites,
+        )
     )
     async_force_submission = _async_force_submission_enabled(
         config,

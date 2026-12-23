@@ -28,10 +28,13 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   the CPU backend. The opt-in markers `reference`, `data`, `gpu`, `perf` stay
   skipped unless their matching flag is passed. Pass `--run-gpu` after touching
   Metal code paths (`metal_kernels.py`, `interaction_engine.py`,
-  `dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, or
+  `dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, `pet.py`, or
   `_bioemu2_model.py`) and verify Metal paths match CPU within declared
   tolerances. Run formal Metal and reference benchmarks one at a time across all
   worktrees so concurrent jobs never contend for the same GPU.
+- When a Metal loop runs many array shapes, limit the MLX buffer cache with
+  `mx.set_cache_limit(...)` and restore the old limit in `finally`. Check active plus
+  cache memory, because `mx.get_peak_memory()` alone hides the cache.
 - Edit canonical prose under `docs/` and public docstrings under
   `src/mlx_atomistic/`, then regenerate `site/src/content/docs/` with
   `scripts/sync_site_docs.py` and `scripts/gen_api_docs.py`. We never maintain those copies by hand.
