@@ -11,12 +11,14 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Sequence
+from typing import ClassVar
 
 import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.artifacts import PreparedMLXArtifact
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.mlip_weights import SUPPORTED_TOTAL_CHARGES
 from mlx_atomistic.tensornet2 import (
     _SYMBOL_TO_Z,
     EV_TO_KJ_MOL_CODATA,
@@ -52,17 +54,18 @@ class AceFFSoluteForceTerm:
     Each evaluation unwraps the solute along its bonds, so the input can be
     wrapped in any way. It also checks that every solute pair is closer than the
     PME real-space cutoff and raises `SoluteGeometryError` otherwise. The check
-    reads one value back to the host, so the term cannot run inside
-    ``mx.compile``. The MD loop compiles only runs without a neighbor manager.
+    reads one value back to the host, so ``supports_compile`` is ``False`` and
+    the MD loop keeps evaluation outside ``mx.compile``.
 
     Virials, pressure diagnostics and NPT are unsupported.
     """
 
-    uses_neighbor_list = False
-    supports_virial = False
-    supports_npt = False
+    uses_neighbor_list: ClassVar[bool] = False
+    supports_compile: ClassVar[bool] = False
+    supports_virial: ClassVar[bool] = False
+    supports_npt: ClassVar[bool] = False
     # Lets the nonbonded term keep its tile route when this term is present.
-    _neighbor_tile_diagnostic_policy = "ignore"
+    _neighbor_tile_diagnostic_policy: ClassVar[str] = "ignore"
 
     def __init__(
         self,
@@ -73,6 +76,7 @@ class AceFFSoluteForceTerm:
         atom_count: int,
         real_cutoff: float,
         units: MDUnitSystem,
+        total_charge: int = 0,
         name: str = "aceff_solute",
     ) -> None:
         """Bind a gas-phase AceFF model to the solute atoms of a larger system.
@@ -83,15 +87,17 @@ class AceFFSoluteForceTerm:
         Args:
             model: AceFF term for the solute in eV and Angstrom. It must use
                 ``coulomb_cutoff=None``, ``remove_ref_energy=True``,
-                ``energy_scale=1.0`` and zero total charge.
+                ``energy_scale=1.0`` and a total charge matching ``total_charge``.
             active_indices: Global index of each solute atom in model order.
             solute_bonds: Global index pairs that connect the whole solute.
             atom_count: Number of atoms in the complete system.
             real_cutoff: PME real-space cutoff in the system's length unit.
             units: Units of the system's coordinates and energies.
+            total_charge: Net integer solute charge in ``SUPPORTED_TOTAL_CHARGES``.
             name: Energy component label for MD diagnostics.
         """
 
+        charge = _validate_total_charge(total_charge, label="total_charge")
         if model.coulomb_cutoff is not None:
             msg = (
                 "AceFF must use gas-phase Coulomb with coulomb_cutoff=None because the "
@@ -103,8 +109,14 @@ class AceFFSoluteForceTerm:
         if model.energy_scale != 1.0:
             msg = f"AceFF must return eV with energy_scale=1.0, got {model.energy_scale:g}"
             raise ValueError(msg)
-        if model.total_charge != 0.0:
-            msg = f"AceFF solute charge must be zero, got {model.total_charge:g}"
+        if not np.isfinite(model.total_charge) or model.total_charge != float(charge):
+            if charge == 0:
+                msg = f"AceFF solute charge must be zero, got {model.total_charge:g}"
+            else:
+                msg = (
+                    f"AceFF solute charge must match total_charge {charge}, "
+                    f"got {model.total_charge:g}"
+                )
             raise ValueError(msg)
         active = np.asarray(active_indices)
         if (
@@ -122,6 +134,7 @@ class AceFFSoluteForceTerm:
 
         self.model = model
         self.name = name
+        self.total_charge = charge
         self.real_cutoff = float(real_cutoff)
         self.length_scale = units.coordinate_scale_to_angstrom
         self.energy_scale = EV_TO_KJ_MOL_CODATA
@@ -148,6 +161,7 @@ class AceFFSoluteForceTerm:
         weights: TensorNet2Weights,
         config: TensorNet2Config,
         *,
+        total_charge: int | None = None,
         name: str = "aceff_solute",
     ) -> AceFFSoluteForceTerm:
         """Build the term from an artifact whose solute was stripped.
@@ -156,6 +170,9 @@ class AceFFSoluteForceTerm:
             artifact: Artifact made with ``strip_solute_internal_terms``.
             weights: Validated AceFF-2.0 weights.
             config: Validated AceFF-2.0 configuration.
+            total_charge: Optional net integer solute charge. Defaults to the
+                ``solute_charge`` recorded in the artifact metadata, or ``0``
+                for older artifacts without that field.
             name: Energy component label for MD diagnostics.
 
         Returns:
@@ -163,7 +180,8 @@ class AceFFSoluteForceTerm:
 
         Raises:
             ValueError: If the artifact has no stripping record, physical units
-                or PME cutoff.
+                or PME cutoff, or if ``total_charge`` is invalid or conflicts
+                with the artifact metadata.
         """
 
         record = artifact.metadata.get("protocol_metadata", {}).get("mlmm", {})
@@ -178,12 +196,29 @@ class AceFFSoluteForceTerm:
         real_cutoff = np.asarray(artifact.arrays.get("pme_real_cutoff", ()))
         if real_cutoff.size != 1:
             raise ValueError("artifact must have PME configured")
+        recorded_charge = _validate_total_charge(
+            record.get("solute_charge", 0), label="artifact solute_charge"
+        )
+        if total_charge is not None:
+            requested_charge = _validate_total_charge(total_charge, label="total_charge")
+            if requested_charge != recorded_charge:
+                msg = (
+                    f"total_charge {requested_charge} conflicts with artifact "
+                    f"solute_charge {recorded_charge}"
+                )
+                raise ValueError(msg)
         solute = np.asarray(record["solute_indices"], dtype=np.int64)
+        if "charges" in artifact.arrays:
+            classical = np.asarray(artifact.arrays["charges"], dtype=np.float64)
+            if classical.shape != (artifact.atom_count,):
+                raise ValueError(f"artifact charges must hold {artifact.atom_count} values")
+            _require_total_charge("classical solute charges", classical[solute], recorded_charge)
         symbols = np.asarray(artifact.arrays["symbols"])[solute]
         model = AceFFForceTerm(
             weights,
             config,
             np.asarray([_SYMBOL_TO_Z[str(symbol)] for symbol in symbols]),
+            total_charge=recorded_charge,
             coulomb_cutoff=None,
             remove_ref_energy=True,
         )
@@ -194,6 +229,7 @@ class AceFFSoluteForceTerm:
             atom_count=artifact.atom_count,
             real_cutoff=float(real_cutoff.item()),
             units=artifact.unit_system,
+            total_charge=recorded_charge,
             name=name,
         )
 
@@ -326,6 +362,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         static_charges: Sequence[float] | np.ndarray | None = None,
         include_reciprocal: bool = True,
         reciprocal_cutoff: float | None = None,
+        total_charge: int = 0,
         name: str = "aceff_resp_solute",
     ) -> None:
         """Bind an AceFF-2-RESP-1 model to the solute atoms of a larger system.
@@ -348,12 +385,14 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
                 length unit. Defaults to 2.0 per Angstrom, which is enough for
                 ``alpha`` up to 0.28 per Angstrom. A larger ``alpha`` needs a cutoff that
                 grows in proportion.
+            total_charge: Net integer solute charge in ``SUPPORTED_TOTAL_CHARGES``.
             name: Energy component label for MD diagnostics.
 
         Raises:
             ValueError: If the model is not AceFF-2-RESP-1, the arm and
-                ``static_charges`` do not fit together, a charge set is not neutral on
-                the solute, or ``reciprocal_cutoff`` is too small for ``alpha``.
+                ``static_charges`` do not fit together, ``total_charge`` is
+                invalid, a charge set does not sum to ``total_charge`` on the
+                solute, or ``reciprocal_cutoff`` is too small for ``alpha``.
         """
 
         super().__init__(
@@ -363,6 +402,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             atom_count=atom_count,
             real_cutoff=real_cutoff,
             units=units,
+            total_charge=total_charge,
             name=name,
         )
         if not model.config.is_resp:
@@ -387,7 +427,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         classical = np.asarray(charges, dtype=np.float64)
         if classical.shape != (self._atom_count,) or not np.all(np.isfinite(classical)):
             raise ValueError(f"charges must hold {self._atom_count} finite values")
-        _require_neutral("classical solute charges", classical[self._solute])
+        _require_total_charge(
+            "classical solute charges", classical[self._solute], self.total_charge
+        )
 
         self.arm = arm
         self.alpha = float(alpha)
@@ -399,7 +441,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             frozen = np.asarray(static_charges, dtype=np.float64)
             if frozen.shape != self._solute.shape:
                 raise ValueError(f"static_charges must hold {self._solute.size} values")
-            _require_neutral("static_charges", frozen)
+            _require_total_charge("static_charges", frozen, self.total_charge)
+            _require_total_charge("static charge difference", frozen - classical[self._solute], 0)
             self.static_charges = as_mx_array(frozen.astype(np.float32))
         environment = np.setdiff1d(np.arange(self._atom_count), self._solute)
         self._environment = as_mx_array(environment.astype(np.int32), dtype=mx.int32)
@@ -421,6 +464,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         static_charges: Sequence[float] | np.ndarray | None = None,
         include_reciprocal: bool = True,
         reciprocal_cutoff: float | None = None,
+        total_charge: int | None = None,
         name: str = "aceff_resp_solute",
     ) -> AceFFRespSoluteForceTerm:
         """Build the term from an artifact whose solute was stripped.
@@ -436,6 +480,9 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             include_reciprocal: Add the reciprocal part of ``dE``.
             reciprocal_cutoff: Largest lattice vector in the inverse of the artifact's
                 length unit. Defaults to 2.0 per Angstrom.
+            total_charge: Optional net integer solute charge. Defaults to the
+                ``solute_charge`` recorded in the artifact metadata, or ``0``
+                for older artifacts without that field.
             name: Energy component label for MD diagnostics.
 
         Returns:
@@ -443,10 +490,14 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
 
         Raises:
             ValueError: If the artifact has no stripping record, physical units
-                or PME settings, or if the arm and charges do not fit together.
+                or PME settings, if ``total_charge`` is invalid or conflicts
+                with the artifact metadata, or if the arm and charges do not
+                fit together.
         """
 
-        base = AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
+        base = AceFFSoluteForceTerm.from_artifact(
+            artifact, weights, config, total_charge=total_charge
+        )
         alpha = np.asarray(artifact.arrays.get("pme_alpha", ()))
         if alpha.size != 1:
             raise ValueError("artifact must have PME configured")
@@ -463,6 +514,7 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             static_charges=static_charges,
             include_reciprocal=include_reciprocal,
             reciprocal_cutoff=reciprocal_cutoff,
+            total_charge=base.total_charge,
             name=name,
         )
 
@@ -536,11 +588,31 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             self.model.config,
             self._atomic_numbers,
             self.length_scale * molecule,
+            total_charge=self.total_charge,
             coulomb_cutoff=None,
             remove_ref_energy=True,
             charge_cotangent=potential / self.energy_scale,
         )
-        difference = output.final_charges[:, 0] - self._classical_charges
+        resp_charges = output.final_charges[:, 0]
+        difference = resp_charges - self._classical_charges
+        resp_total, net_difference = np.asarray(
+            mx.stack([mx.sum(resp_charges), mx.sum(difference)]), dtype=np.float64
+        ).tolist()
+        if (
+            not np.isfinite(resp_total)
+            or abs(resp_total - float(self.total_charge)) > _NEUTRAL_LIMIT_E
+        ):
+            msg = (
+                f"dynamic RESP charges must sum to {self.total_charge:d} e within "
+                f"{_NEUTRAL_LIMIT_E:g} e, got {resp_total:g} e"
+            )
+            raise ValueError(msg)
+        if not np.isfinite(net_difference) or abs(net_difference) > _NEUTRAL_LIMIT_E:
+            msg = (
+                f"dynamic charge difference must sum to zero within {_NEUTRAL_LIMIT_E:g} e, "
+                f"got {net_difference:g} e"
+            )
+            raise ValueError(msg)
         embedding, forces = mx.sum(difference * potential), forces_at(difference)
         solute_forces = (self.length_scale * self.energy_scale) * model_forces
         model_energy = self.energy_scale * output.energy_interaction
@@ -728,10 +800,25 @@ def conformer_averaged_charges(
     return (totals / np.bincount(labels))[labels]
 
 
-def _require_neutral(label: str, charges: np.ndarray) -> None:
-    total = float(charges.sum())
-    if not abs(total) <= _NEUTRAL_LIMIT_E:
-        raise ValueError(f"{label} must sum to zero, got {total:g} e")
+def _validate_total_charge(value: object, *, label: str = "total_charge") -> int:
+    """Validate that a net charge is a non-bool integer in ``SUPPORTED_TOTAL_CHARGES``."""
+
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        msg = f"{label} must be an integer in {SUPPORTED_TOTAL_CHARGES}, got {value!r}"
+        raise ValueError(msg)
+    charge = int(value)
+    if charge not in SUPPORTED_TOTAL_CHARGES:
+        msg = f"{label} must be in {SUPPORTED_TOTAL_CHARGES}, got {charge}"
+        raise ValueError(msg)
+    return charge
+
+
+def _require_total_charge(label: str, charges: np.ndarray, expected: int = 0) -> None:
+    total = float(np.sum(charges, dtype=np.float64))
+    if not np.all(np.isfinite(charges)) or not abs(total - float(expected)) <= _NEUTRAL_LIMIT_E:
+        if expected == 0:
+            raise ValueError(f"{label} must sum to zero, got {total:g} e")
+        raise ValueError(f"{label} must sum to {expected:d} e, got {total:g} e")
 
 
 def require_solute_within_cutoff(
