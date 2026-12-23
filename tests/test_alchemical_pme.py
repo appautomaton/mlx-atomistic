@@ -25,7 +25,10 @@ from mlx_atomistic.forcefields import (
     NonbondedPotential,
     SoftCoreNonbondedPotential,
 )
-from mlx_atomistic.md import analytic_configurational_virial_tensor
+from mlx_atomistic.md import (
+    analytic_configurational_virial_tensor,
+    finite_difference_configurational_virial_oracle,
+)
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.nonbonded import molecularly_strained_positions
 from mlx_atomistic.pme import PMEConfig
@@ -971,6 +974,590 @@ def test_mx_compile_alchemical_energy_forces_and_virial():
     mx.eval(e_np_eager, f_np_eager, e_np_comp, f_np_comp)
     np.testing.assert_allclose(np.asarray(e_np_comp), np.asarray(e_np_eager), atol=1.0e-5)
     np.testing.assert_allclose(np.asarray(f_np_comp), np.asarray(f_np_eager), atol=1.0e-5)
+
+
+@pytest.mark.parametrize("annihilate", [False, True])
+@pytest.mark.parametrize("pair_distance", [7.999, 8.001])
+def test_lj_cutoff_finite_strain_virial_correction_two_atom(
+    annihilate: bool,
+    pair_distance: float,
+):
+    """Verify unshifted LJ cutoff-crossing impulse in 2-atom atomic box."""
+
+    cell = Cell.cubic(20.0)
+    cutoff = 8.0
+    pme_cfg = PMEConfig(
+        mesh_shape=(32, 32, 32),
+        alpha=0.35,
+        real_cutoff=cutoff,
+        assignment_order=5,
+    )
+    positions = mx.array(
+        [[5.0, 5.0, 5.0], [5.0 + pair_distance, 5.0, 5.0]],
+        dtype=mx.float32,
+    )
+    base_nb = NonbondedPotential(
+        sigma=[3.4, 3.4],
+        epsilon=[0.5, 0.5],
+        charges=[0.0, 0.0],
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=cutoff,
+        lj_shift=False,
+        switch_distance=None,
+        electrostatics="pme",
+        pme_config=pme_cfg,
+        use_dispersion_correction=False,
+    )
+    pairs = (
+        NeighborListManager(cell, cutoff=cutoff, skin=0.0, backend="mlx_cell_pairs")
+        .update(positions)
+        .diagnostic_pairs
+    )
+    _, ref_forces = base_nb.energy_forces(positions, cell, pairs)
+    w_base = analytic_configurational_virial_tensor(
+        positions,
+        ref_forces,
+        (base_nb,),
+        cell=cell,
+        pairs=pairs,
+    )
+    mx.eval(w_base)
+    assert abs(float(np.asarray(w_base)[0, 0])) > 1.0
+
+    for state in (AlchemicalState(1.0, 1.0), AlchemicalState(0.0, 0.5)):
+        alch_terms = build_alchemical_force_terms(
+            [base_nb],
+            alchemical_atoms=[0],
+            state=state,
+            annihilate_electrostatics=annihilate,
+            annihilate_sterics=annihilate,
+        )
+        w_alch = analytic_configurational_virial_tensor(
+            positions,
+            ref_forces,
+            tuple(alch_terms),
+            cell=cell,
+            pairs=pairs,
+        )
+        w_oracle = finite_difference_configurational_virial_oracle(
+            positions,
+            ref_forces,
+            tuple(alch_terms),
+            cell=cell,
+            pairs=pairs,
+        )
+        mx.eval(w_alch, w_oracle)
+        if state == AlchemicalState(1.0, 1.0):
+            np.testing.assert_allclose(
+                np.asarray(w_alch, dtype=np.float64),
+                np.asarray(w_base, dtype=np.float64),
+                atol=1.0e-4,
+                rtol=0.0,
+            )
+        np.testing.assert_allclose(
+            np.asarray(w_alch, dtype=np.float64),
+            np.asarray(w_oracle, dtype=np.float64),
+            atol=1.0e-4,
+            rtol=0.0,
+        )
+
+
+@pytest.mark.parametrize("annihilate", [False, True])
+def test_lj_cutoff_finite_strain_virial_molecular_and_ll_crossing(annihilate: bool):
+    """Verify LJ cutoff finite-strain correction for rigid molecules and L-L pairs."""
+
+    cell = Cell.cubic(20.0)
+    cutoff = 8.0
+    pme_cfg = PMEConfig(
+        mesh_shape=(32, 32, 32),
+        alpha=0.35,
+        real_cutoff=cutoff,
+        assignment_order=5,
+    )
+
+    # 1. Two rigid 2-atom molecules with an inter-molecular L-E pair at r = 7.999 A.
+    mol_pos = mx.array(
+        [
+            [4.0, 5.0, 5.0],
+            [5.4, 5.0, 5.0],
+            [13.399, 5.0, 5.0],
+            [14.8, 5.0, 5.0],
+        ],
+        dtype=mx.float32,
+    )
+    mol_topology = Topology.from_sequences(
+        n_atoms=4,
+        bonds=[(0, 1), (2, 3)],
+        exclusions=[(0, 1), (2, 3)],
+    )
+    mol_nb = NonbondedPotential(
+        sigma=[3.4, 3.4, 3.4, 3.4],
+        epsilon=[0.5, 0.5, 0.5, 0.5],
+        charges=[0.0, 0.0, 0.0, 0.0],
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=cutoff,
+        lj_shift=False,
+        switch_distance=None,
+        electrostatics="pme",
+        pme_config=pme_cfg,
+        topology=mol_topology,
+        use_dispersion_correction=False,
+    )
+    mol_pairs = (
+        NeighborListManager(cell, cutoff=cutoff, skin=0.0, backend="mlx_cell_pairs")
+        .update(mol_pos)
+        .diagnostic_pairs
+    )
+    mol_ids = np.asarray([0, 0, 1, 1], dtype=np.int32)
+    mol_masses = mx.array([12.0, 16.0, 14.0, 15.0], dtype=mx.float32)
+    _, mol_forces = mol_nb.energy_forces(mol_pos, cell, mol_pairs)
+    w_mol_base = analytic_configurational_virial_tensor(
+        mol_pos,
+        mol_forces,
+        (mol_nb,),
+        cell=cell,
+        pairs=mol_pairs,
+        masses=mol_masses,
+        molecule_ids=mol_ids,
+    )
+    mx.eval(w_mol_base)
+    assert abs(float(np.asarray(w_mol_base)[0, 0])) > 1.0
+
+    for state in (AlchemicalState(1.0, 1.0), AlchemicalState(0.0, 0.5)):
+        mol_alch = build_alchemical_force_terms(
+            [mol_nb],
+            alchemical_atoms=[0, 1],
+            state=state,
+            annihilate_electrostatics=annihilate,
+            annihilate_sterics=annihilate,
+        )
+        w_alch = analytic_configurational_virial_tensor(
+            mol_pos,
+            mol_forces,
+            tuple(mol_alch),
+            cell=cell,
+            pairs=mol_pairs,
+            masses=mol_masses,
+            molecule_ids=mol_ids,
+        )
+        w_oracle = finite_difference_configurational_virial_oracle(
+            mol_pos,
+            mol_forces,
+            tuple(mol_alch),
+            cell=cell,
+            pairs=mol_pairs,
+            masses=mol_masses,
+            molecule_ids=mol_ids,
+        )
+        mx.eval(w_alch, w_oracle)
+        if state == AlchemicalState(1.0, 1.0):
+            np.testing.assert_allclose(
+                np.asarray(w_alch, dtype=np.float64),
+                np.asarray(w_mol_base, dtype=np.float64),
+                atol=1.0e-4,
+                rtol=0.0,
+            )
+        np.testing.assert_allclose(
+            np.asarray(w_alch, dtype=np.float64),
+            np.asarray(w_oracle, dtype=np.float64),
+            atol=1.0e-4,
+            rtol=0.0,
+        )
+
+    # 2. 3-atom system with L-L crossing along x (r = 7.999) and L-E crossing along y (r = 7.999).
+    tri_pos = mx.array(
+        [
+            [2.0, 2.0, 5.0],
+            [9.999, 2.0, 5.0],
+            [2.0, 9.999, 5.0],
+        ],
+        dtype=mx.float32,
+    )
+    tri_nb = NonbondedPotential(
+        sigma=[3.4, 3.4, 3.4],
+        epsilon=[0.5, 0.5, 0.5],
+        charges=[0.0, 0.0, 0.0],
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=cutoff,
+        lj_shift=False,
+        switch_distance=None,
+        electrostatics="pme",
+        pme_config=pme_cfg,
+        use_dispersion_correction=False,
+    )
+    tri_pairs = (
+        NeighborListManager(cell, cutoff=cutoff, skin=0.0, backend="mlx_cell_pairs")
+        .update(tri_pos)
+        .diagnostic_pairs
+    )
+    _, tri_forces = tri_nb.energy_forces(tri_pos, cell, tri_pairs)
+    tri_alch = build_alchemical_force_terms(
+        [tri_nb],
+        alchemical_atoms=[0, 1],
+        state=AlchemicalState(0.0, 0.5),
+        annihilate_electrostatics=annihilate,
+        annihilate_sterics=annihilate,
+    )
+    w_tri_alch = analytic_configurational_virial_tensor(
+        tri_pos,
+        tri_forces,
+        tuple(tri_alch),
+        cell=cell,
+        pairs=tri_pairs,
+    )
+    w_tri_oracle = finite_difference_configurational_virial_oracle(
+        tri_pos,
+        tri_forces,
+        tuple(tri_alch),
+        cell=cell,
+        pairs=tri_pairs,
+    )
+    mx.eval(w_tri_alch, w_tri_oracle)
+    np.testing.assert_allclose(
+        np.asarray(w_tri_alch, dtype=np.float64),
+        np.asarray(w_tri_oracle, dtype=np.float64),
+        atol=1.0e-4,
+        rtol=0.0,
+    )
+    # In decouple mode, L-L stays at lambda=1 so |W[0,0]| is roughly 2x |W[1,1]|.
+    # In annihilate mode, both L-L and L-E are at lambda=0.5 so W[0,0] == W[1,1].
+    w_diag = np.diag(np.asarray(w_tri_alch, dtype=np.float64))
+    if annihilate:
+        assert abs(w_diag[0] - w_diag[1]) <= 1.0e-4
+    else:
+        assert abs(w_diag[0]) > 1.5 * abs(w_diag[1])
+
+
+@pytest.mark.parametrize("use_dispersion", [False, True])
+def test_decouple_zero_minus_environment_equals_vacuum_ligand(use_dispersion: bool):
+    """Verify decoupled (0, 0) state splits cleanly into environment plus vacuum ligand."""
+
+    fx = _make_solvated_ligand_fixture(
+        use_dispersion_correction=use_dispersion,
+        n_waters=10,
+    )
+    base_nb = fx["nonbonded"]
+    positions = fx["positions"]
+    positions_np = fx["positions_np"]
+    cell = fx["cell"]
+    n_lig = len(fx["alchemical_atoms"])
+    n_atoms = int(positions_np.shape[0])
+    n_env = n_atoms - n_lig
+
+    decoupled_terms = build_alchemical_force_terms(
+        [base_nb],
+        alchemical_atoms=fx["alchemical_atoms"],
+        state=AlchemicalState(0.0, 0.0),
+        annihilate_electrostatics=False,
+        annihilate_sterics=False,
+    )
+    e_decouple, f_decouple = _eval_terms(decoupled_terms, positions, cell)
+
+    # Independent pure-environment PME NonbondedPotential.
+    env_exclusions = [
+        (i - n_lig, j - n_lig)
+        for i, j in fx["exclusions"]
+        if i >= n_lig and j >= n_lig
+    ]
+    env_topology = Topology.from_sequences(
+        n_atoms=n_env,
+        exclusions=env_exclusions,
+    )
+    env_nb = NonbondedPotential(
+        sigma=fx["sigma_np"][n_lig:],
+        epsilon=fx["eps_np"][n_lig:],
+        charges=fx["charges_np"][n_lig:],
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=fx["cutoff"],
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=fx["pme_config"],
+        topology=env_topology,
+        use_dispersion_correction=use_dispersion,
+    )
+    env_positions = mx.array(positions_np[n_lig:], dtype=mx.float32)
+    e_env, f_env = _eval_terms([env_nb], env_positions, cell)
+
+    # Independent isolated gas-phase (vacuum) ligand NonbondedPotential.
+    lig_exclusions = [
+        (i, j) for i, j in fx["exclusions"] if i < n_lig and j < n_lig
+    ]
+    lig_14 = list(fx["lig_14"])
+    lig_exc_q = [
+        float(fx["coul_14_scale"]) * float(fx["charges_np"][i]) * float(fx["charges_np"][j])
+        for i, j in lig_14
+    ]
+    lig_exc_sig = [
+        0.5 * (float(fx["sigma_np"][i]) + float(fx["sigma_np"][j]))
+        for i, j in lig_14
+    ]
+    lig_exc_eps = [
+        float(fx["lj_14_scale"])
+        * float(np.sqrt(float(fx["eps_np"][i]) * float(fx["eps_np"][j])))
+        for i, j in lig_14
+    ]
+    lig_topology = Topology.from_sequences(
+        n_atoms=n_lig,
+        exclusions=lig_exclusions,
+        nonbonded_exception_pairs=lig_14,
+    )
+    vac_lig_nb = NonbondedPotential(
+        sigma=fx["sigma_np"][:n_lig],
+        epsilon=fx["eps_np"][:n_lig],
+        charges=fx["charges_np"][:n_lig],
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=None,
+        electrostatics="cutoff",
+        topology=lig_topology,
+        exception_pairs=lig_14,
+        exception_charge_products=lig_exc_q,
+        exception_sigma=lig_exc_sig,
+        exception_epsilon=lig_exc_eps,
+        use_dispersion_correction=False,
+    )
+    lig_positions = mx.array(positions_np[:n_lig], dtype=mx.float32)
+    e_vac_mx, f_vac_mx = vac_lig_nb.energy_forces(lig_positions, cell=None)
+    mx.eval(e_vac_mx, f_vac_mx)
+    e_vac = float(np.asarray(e_vac_mx))
+    f_vac = np.asarray(f_vac_mx, dtype=np.float64)
+
+    expected_diff = e_vac
+    if use_dispersion:
+        alch_term = decoupled_terms[1]
+        assert isinstance(alch_term, AlchemicalLigandPotential)
+        # Modified nonbonded uses N_total particles for E-E dispersion while env_nb
+        # uses N_env, so compare against modified_nonbonded's E-E energy directly.
+        e_mod, _ = _eval_terms([decoupled_terms[0]], positions, cell)
+        disp_ll = alch_term.dispersion_coefficient / float(np.asarray(cell.volume))
+        assert abs((e_decouple - e_mod) - (e_vac + disp_ll)) <= 1.0e-4
+    else:
+        assert abs((e_decouple - e_env) - expected_diff) <= 1.0e-4
+
+    # Ligand forces equal vacuum ligand forces and environment receives zero coupling force.
+    np.testing.assert_allclose(f_decouple[:n_lig], f_vac, atol=1.0e-4, rtol=0.0)
+    np.testing.assert_allclose(f_decouple[n_lig:], f_env, atol=1.0e-3, rtol=0.0)
+
+
+def test_build_alchemical_force_terms_does_not_mutate_base_and_guards_f32_charge_sum():
+    """Verify base NonbondedPotential is never mutated and float32 sum drift upgrades plasma."""
+
+    fx = _make_solvated_ligand_fixture(
+        charged_ligand=True,
+        use_dispersion_correction=True,
+        n_waters=6,
+    )
+    base_nb = fx["nonbonded"].bind_pme_plan(fx["cell"])
+    assert base_nb.pme_config is not None
+    assert base_nb.pme_plan is not None
+    assert base_nb.pme_config.background_policy == "reject_non_neutral"
+
+    snap_sigma = np.asarray(base_nb.sigma).tobytes()
+    snap_eps = np.asarray(base_nb.epsilon).tobytes()
+    snap_charges = np.asarray(base_nb.charges).tobytes()
+    snap_exc_pairs = np.asarray(base_nb.exception_pairs).tobytes()
+    snap_exc_q = np.asarray(base_nb.exception_charge_products).tobytes()
+    snap_exc_sig = np.asarray(base_nb.exception_sigma).tobytes()
+    snap_exc_eps = np.asarray(base_nb.exception_epsilon).tobytes()
+    orig_pme_config = base_nb.pme_config
+    orig_pme_plan = base_nb.pme_plan
+
+    rewritten = build_alchemical_force_terms(
+        [base_nb],
+        alchemical_atoms=fx["alchemical_atoms"],
+        state=AlchemicalState(lambda_electrostatics=0.5, lambda_lj=0.5),
+    )
+    mod_nb = rewritten[0]
+    assert isinstance(mod_nb, NonbondedPotential)
+    assert mod_nb.pme_config is not None
+    assert mod_nb.pme_config.background_policy == "uniform_neutralizing_plasma"
+    assert mod_nb.pme_plan is not None
+    assert mod_nb.pme_plan is not orig_pme_plan
+
+    assert np.asarray(base_nb.sigma).tobytes() == snap_sigma
+    assert np.asarray(base_nb.epsilon).tobytes() == snap_eps
+    assert np.asarray(base_nb.charges).tobytes() == snap_charges
+    assert np.asarray(base_nb.exception_pairs).tobytes() == snap_exc_pairs
+    assert np.asarray(base_nb.exception_charge_products).tobytes() == snap_exc_q
+    assert np.asarray(base_nb.exception_sigma).tobytes() == snap_exc_sig
+    assert np.asarray(base_nb.exception_epsilon).tobytes() == snap_exc_eps
+    assert base_nb.pme_config == orig_pme_config
+    assert base_nb.pme_config.background_policy == "reject_non_neutral"
+    assert base_nb.pme_plan is orig_pme_plan
+
+    # Guard float32 summation drift near charge_tolerance.
+    # Exact dyadic charges sum to 0.0 in float64, while float32 accumulation
+    # swallows 2^-20 into 16.0 and leaves a -4 * 2^-20 residual exceeding 1e-6.
+    tiny_q = np.float32(2.0**-20)
+    drift_charges = np.asarray(
+        [16.0, tiny_q, tiny_q, tiny_q, tiny_q, -16.0, -4.0 * tiny_q],
+        dtype=np.float32,
+    )
+    sum_f64 = abs(float(np.sum(drift_charges.astype(np.float64), dtype=np.float64)))
+    sum_f32_np = abs(float(np.sum(drift_charges, dtype=np.float32)))
+    sum_f32_mx = abs(float(np.asarray(mx.sum(mx.array(drift_charges, dtype=mx.float32)))))
+    assert sum_f64 == 0.0
+    assert max(sum_f32_np, sum_f32_mx) > 1.0e-6
+    n_drift = int(drift_charges.shape[0])
+    drift_cell = Cell.cubic(20.0)
+    drift_pos = mx.array(
+        [[2.0 + 2.5 * idx, 5.0, 5.0] for idx in range(n_drift)],
+        dtype=mx.float32,
+    )
+    drift_nb = NonbondedPotential(
+        sigma=np.full(n_drift, 3.0, dtype=np.float32),
+        epsilon=np.zeros(n_drift, dtype=np.float32),
+        charges=drift_charges,
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=8.0,
+        electrostatics="pme",
+        pme_config=PMEConfig(
+            mesh_shape=(24, 24, 24),
+            alpha=0.35,
+            real_cutoff=8.0,
+            assignment_order=4,
+            charge_tolerance=1.0e-6,
+            background_policy="reject_non_neutral",
+        ),
+        use_dispersion_correction=False,
+    )
+    drift_terms = build_alchemical_force_terms(
+        [drift_nb],
+        alchemical_atoms=[0, 5],
+        state=AlchemicalState(lambda_electrostatics=1.0, lambda_lj=1.0),
+    )
+    assert drift_terms[0].pme_config.background_policy == "uniform_neutralizing_plasma"
+    e_drift, f_drift = _eval_terms(drift_terms, drift_pos, drift_cell)
+    assert np.isfinite(e_drift) and np.all(np.isfinite(f_drift))
+
+
+def test_triclinic_energy_forces_virial_matches_full_strain_fd():
+    """Verify AlchemicalLigandPotential.energy_forces_virial on a triclinic cell."""
+
+    fx = _make_solvated_ligand_fixture(
+        use_dispersion_correction=True,
+        lj_shift=False,
+        switch_distance=None,
+        n_waters=8,
+    )
+    triclinic_cell = Cell.triclinic(
+        [
+            [20.0, 0.0, 0.0],
+            [3.5, 19.2, 0.0],
+            [1.8, -2.4, 18.8],
+        ]
+    )
+    assert not triclinic_cell.is_orthorhombic
+
+    alch_term = build_alchemical_force_terms(
+        [fx["nonbonded"]],
+        alchemical_atoms=fx["alchemical_atoms"],
+        state=AlchemicalState(lambda_electrostatics=0.5, lambda_lj=0.5),
+    )[1]
+    assert isinstance(alch_term, AlchemicalLigandPotential)
+
+    positions = fx["positions"]
+    positions_np = fx["positions_np"]
+    _, _, w_tri = alch_term.energy_forces_virial(positions, triclinic_cell)
+    mx.eval(w_tri)
+    w_tri_np = np.asarray(w_tri, dtype=np.float64)
+
+    # Full 3x3 affine cell-strain finite differences.
+    strain_eps = 1.0e-3
+    base_matrix = np.asarray(triclinic_cell.matrix, dtype=np.float64)
+    fd_w = np.zeros((3, 3), dtype=np.float64)
+    for a in range(3):
+        for b in range(3):
+            delta = np.zeros((3, 3), dtype=np.float64)
+            delta[a, b] = strain_eps
+            m_plus = (np.eye(3) + delta).T
+            m_minus = (np.eye(3) - delta).T
+            pos_plus = mx.array((positions_np.astype(np.float64) @ m_plus).astype(np.float32))
+            pos_minus = mx.array((positions_np.astype(np.float64) @ m_minus).astype(np.float32))
+            cell_plus = Cell.triclinic((base_matrix @ m_plus).astype(np.float32))
+            cell_minus = Cell.triclinic((base_matrix @ m_minus).astype(np.float32))
+            e_plus = float(np.asarray(alch_term.potential_energy(pos_plus, cell_plus)))
+            e_minus = float(np.asarray(alch_term.potential_energy(pos_minus, cell_minus)))
+            fd_w[a, b] = -(e_plus - e_minus) / (2.0 * strain_eps)
+
+    np.testing.assert_allclose(w_tri_np, fd_w, rtol=5.0e-3, atol=3.0e-2)
+    off_diag = w_tri_np - np.diag(np.diag(w_tri_np))
+    assert float(np.max(np.abs(off_diag))) > 1.0
+
+    with pytest.raises(ValueError, match="orthorhombic"):
+        alch_term.analytic_virial_tensor(positions, cell=triclinic_cell)
+
+
+@pytest.mark.parametrize("annihilate", [False, True])
+def test_charged_ligand_analytic_virial_matches_fd_oracle_with_plasma(annihilate: bool):
+    """Verify combined analytic virial captures uniform neutralizing plasma 1/V term."""
+
+    fx = _make_solvated_ligand_fixture(
+        charged_ligand=True,
+        use_dispersion_correction=True,
+        lj_shift=False,
+        switch_distance=None,
+        n_waters=8,
+    )
+    cell = fx["cell"]
+    positions = fx["positions"]
+    state = AlchemicalState(lambda_electrostatics=0.5, lambda_lj=0.5)
+    alch_terms = build_alchemical_force_terms(
+        [fx["nonbonded"]],
+        alchemical_atoms=fx["alchemical_atoms"],
+        state=state,
+        annihilate_electrostatics=annihilate,
+        annihilate_sterics=annihilate,
+    )
+    mod_nb = alch_terms[0]
+    assert isinstance(mod_nb, NonbondedPotential)
+    assert mod_nb.pme_config is not None
+    assert mod_nb.pme_config.background_policy == "uniform_neutralizing_plasma"
+
+    net_q = float(np.sum(np.asarray(mod_nb.charges, dtype=np.float64)))
+    assert abs(net_q - (-0.5)) <= 1.0e-5
+    # Verify plasma 1/V virial contribution is non-negligible.
+    plasma_virial = (
+        -np.pi
+        * COULOMB_CONSTANT_KJ_MOL_ANGSTROM
+        * (net_q * net_q)
+        / (2.0 * (fx["pme_config"].alpha ** 2) * float(np.asarray(cell.volume)))
+    )
+    assert abs(plasma_virial) > 0.5
+
+    pairs = (
+        NeighborListManager(cell, cutoff=fx["cutoff"], skin=0.0, backend="mlx_cell_pairs")
+        .update(positions)
+        .diagnostic_pairs
+    )
+    _, total_forces = _eval_terms(alch_terms, positions, cell)
+    forces_mx = mx.array(total_forces, dtype=mx.float32)
+
+    for mol_ids in (None, fx["molecule_ids"]):
+        w_analytic = analytic_configurational_virial_tensor(
+            positions,
+            forces_mx,
+            tuple(alch_terms),
+            cell=cell,
+            pairs=pairs,
+            masses=fx["masses"],
+            molecule_ids=mol_ids,
+        )
+        w_oracle = finite_difference_configurational_virial_oracle(
+            positions,
+            forces_mx,
+            tuple(alch_terms),
+            cell=cell,
+            pairs=pairs,
+            masses=fx["masses"],
+            molecule_ids=mol_ids,
+        )
+        mx.eval(w_analytic, w_oracle)
+        np.testing.assert_allclose(
+            np.diag(np.asarray(w_analytic, dtype=np.float64)),
+            np.diag(np.asarray(w_oracle, dtype=np.float64)),
+            rtol=5.0e-3,
+            atol=2.5e-1,
+        )
 
 
 def _evaluate_openmm_alchemical_reference(

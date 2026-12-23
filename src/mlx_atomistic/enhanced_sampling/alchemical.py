@@ -23,6 +23,7 @@ from mlx_atomistic.enhanced_sampling._alchemical_kernels import (
     _beutler_lj_energy_and_scalar,
     _build_alchemical_tables,
     _eval_pair_lj_table,
+    _lj_cutoff_finite_strain_correction_diagonal,
     _pair_virial_3x3,
 )
 from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms
@@ -495,6 +496,25 @@ class AlchemicalLigandPotential:
             reduction = _MoleculeReduction.from_ids(ids, dtype=coords.dtype)
             centers = reduction.centers_by_atom(coords)
             diagonal = diagonal + mx.sum(forces * (centers - coords), axis=0)
+        if (
+            self.lj_cutoff is not None
+            and not self.lj_shift
+            and self.switch_distance is None
+            and (
+                self._tables.le_regular is not None
+                or self._tables.ll_regular_lj is not None
+            )
+        ):
+            diagonal = diagonal + _lj_cutoff_finite_strain_correction_diagonal(
+                coords,
+                cell=cell,
+                tables=self._tables,
+                cutoff=self.lj_cutoff,
+                lambda_lj=self.state.lambda_lj,
+                softcore_alpha=self.softcore_alpha,
+                masses=masses,
+                molecule_ids=ids,
+            )
         return mx.diag(diagonal)
 
 
@@ -534,9 +554,11 @@ def _build_modified_nonbonded(
     if pme_config is None:
         msg = "alchemical PME decomposition requires pme_config"
         raise ValueError(msg)
-    new_net_charge = float(np.sum(charges_mod.astype(np.float64), dtype=np.float64))
+    sum_f64 = float(np.sum(charges_mod.astype(np.float64), dtype=np.float64))
+    sum_f32_np = float(np.sum(charges_mod, dtype=np.float32))
+    sum_f32_mx = float(np.asarray(mx.sum(mx.array(charges_mod, dtype=mx.float32))))
     if (
-        abs(new_net_charge) > pme_config.charge_tolerance
+        max(abs(sum_f64), abs(sum_f32_np), abs(sum_f32_mx)) > pme_config.charge_tolerance
         and pme_config.background_policy != "uniform_neutralizing_plasma"
     ):
         pme_config = replace(

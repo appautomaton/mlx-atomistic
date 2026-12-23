@@ -10,6 +10,7 @@ import numpy as np
 
 from mlx_atomistic.core import Cell
 from mlx_atomistic.forcefields import NonbondedPotential
+from mlx_atomistic.nonbonded import molecularly_strained_positions
 
 
 @dataclass(frozen=True)
@@ -420,3 +421,189 @@ def _eval_pair_lj_table(
     pair_forces = pair_scalar[:, None] * displacement
     virial = _pair_virial_3x3(pair_forces, displacement) if compute_virial else None
     return mx.sum(pair_energy), pair_forces, virial
+
+
+def _beutler_lj_pair_energy_only(
+    r2: mx.array,
+    pair_mask: mx.array,
+    *,
+    inv_sigma2: mx.array,
+    epsilon_ij: mx.array,
+    lambda_lj: float,
+    softcore_alpha: float,
+) -> mx.array:
+    """Evaluate unshifted, unswitched Beutler soft-core or standard LJ energies."""
+
+    offset = softcore_alpha * (1.0 - lambda_lj) * (1.0 - lambda_lj)
+    safe_r2 = mx.where(pair_mask, r2, 0.0 if offset > 0.0 else 1.0)
+    u2 = safe_r2 * inv_sigma2
+    u6 = u2 * u2 * u2
+    inv_x = 1.0 / (u6 + offset)
+    prefactor = 4.0 * lambda_lj * epsilon_ij
+    return mx.where(pair_mask, prefactor * (inv_x * inv_x - inv_x), 0.0)
+
+
+def _lj_cutoff_finite_strain_correction_diagonal(
+    coords: mx.array,
+    *,
+    cell: Cell,
+    tables: _AlchemicalLigandTables,
+    cutoff: float,
+    lambda_lj: float,
+    softcore_alpha: float,
+    masses: mx.array | None,
+    molecule_ids: object | None,
+    strain_epsilon: float = 1.0e-3,
+) -> mx.array:
+    """Return the diagonal finite-strain LJ cutoff correction for regular pairs.
+
+    Matches ``NonbondedPotential._cutoff_finite_strain_correction_virial`` for
+    unshifted, unswitched cutoff-truncated Lennard-Jones interactions across
+    regular ligand-environment and intra-ligand pair tables.
+    """
+
+    le = tables.le_regular
+    ll = tables.ll_regular_lj
+    if le is None and ll is None:
+        return mx.zeros((3,), dtype=coords.dtype)
+
+    cutoff2 = cutoff * cutoff
+    two_eps = 2.0 * strain_epsilon
+
+    if le is not None:
+        le_offset = softcore_alpha * (1.0 - lambda_lj) * (1.0 - lambda_lj)
+        le_base_disp = cell.minimum_image(
+            coords[le.lig_indices][:, None, :] - coords[le.env_indices][None, :, :]
+        )
+        le_base_r2 = mx.sum(le_base_disp * le_base_disp, axis=-1)
+        le_base_mask = (
+            le.active_mask
+            & (le_base_r2 >= 0.0 if le_offset > 0.0 else le_base_r2 > 0.0)
+            & (le_base_r2 < cutoff2)
+        )
+        _, le_base_scalar = _beutler_lj_energy_and_scalar(
+            le_base_r2,
+            le_base_mask,
+            inv_sigma2=le.inv_sigma2,
+            epsilon_ij=le.epsilon,
+            lambda_lj=lambda_lj,
+            softcore_alpha=softcore_alpha,
+            cutoff=cutoff,
+            lj_shift=False,
+            switch_distance=None,
+        )
+
+    if ll is not None:
+        ll_offset = (
+            tables.ll_lj_alpha
+            * (1.0 - tables.ll_lj_lambda)
+            * (1.0 - tables.ll_lj_lambda)
+        )
+        ll_base_disp = cell.minimum_image(coords[ll.atom_i] - coords[ll.atom_j])
+        ll_base_r2 = mx.sum(ll_base_disp * ll_base_disp, axis=-1)
+        ll_base_mask = (
+            (ll_base_r2 >= 0.0 if ll_offset > 0.0 else ll_base_r2 > 0.0)
+            & (ll_base_r2 < cutoff2)
+        )
+        _, ll_base_scalar = _beutler_lj_energy_and_scalar(
+            ll_base_r2,
+            ll_base_mask,
+            inv_sigma2=ll.inv_sigma2,
+            epsilon_ij=ll.epsilon,
+            lambda_lj=tables.ll_lj_lambda,
+            softcore_alpha=tables.ll_lj_alpha,
+            cutoff=cutoff,
+            lj_shift=False,
+            switch_distance=None,
+        )
+
+    diagonal = []
+    for axis in range(3):
+        strained_states = []
+        for signed_epsilon in (strain_epsilon, -strain_epsilon):
+            factors = mx.ones((3,), dtype=coords.dtype).at[axis].add(signed_epsilon)
+            strained_cell = Cell(cell.lengths * factors)
+            strained_coords = molecularly_strained_positions(
+                coords,
+                source_cell=cell,
+                target_cell=strained_cell,
+                masses=masses,
+                molecule_ids=molecule_ids,
+            )
+            strained_states.append((strained_cell, strained_coords))
+
+        axis_correction = mx.array(0.0, dtype=coords.dtype)
+
+        if le is not None:
+            le_energies = []
+            le_disps = []
+            for strained_cell, strained_coords in strained_states:
+                disp = strained_cell.minimum_image(
+                    strained_coords[le.lig_indices][:, None, :]
+                    - strained_coords[le.env_indices][None, :, :]
+                )
+                le_disps.append(disp)
+                r2 = mx.sum(disp * disp, axis=-1)
+                mask = (
+                    le.active_mask
+                    & (r2 >= 0.0 if le_offset > 0.0 else r2 > 0.0)
+                    & (r2 < cutoff2)
+                )
+                le_energies.append(
+                    _beutler_lj_pair_energy_only(
+                        r2,
+                        mask,
+                        inv_sigma2=le.inv_sigma2,
+                        epsilon_ij=le.epsilon,
+                        lambda_lj=lambda_lj,
+                        softcore_alpha=softcore_alpha,
+                    )
+                )
+            finite_strain_virial = mx.sum(-(le_energies[0] - le_energies[1]) / two_eps)
+            disp_deriv = (le_disps[0] - le_disps[1]) / two_eps
+            local_virial = mx.sum(
+                mx.where(
+                    le_base_mask,
+                    le_base_scalar * mx.sum(le_base_disp * disp_deriv, axis=-1),
+                    0.0,
+                )
+            )
+            axis_correction = axis_correction + (finite_strain_virial - local_virial)
+
+        if ll is not None:
+            ll_energies = []
+            ll_disps = []
+            for strained_cell, strained_coords in strained_states:
+                disp = strained_cell.minimum_image(
+                    strained_coords[ll.atom_i] - strained_coords[ll.atom_j]
+                )
+                ll_disps.append(disp)
+                r2 = mx.sum(disp * disp, axis=-1)
+                mask = (
+                    (r2 >= 0.0 if ll_offset > 0.0 else r2 > 0.0)
+                    & (r2 < cutoff2)
+                )
+                ll_energies.append(
+                    _beutler_lj_pair_energy_only(
+                        r2,
+                        mask,
+                        inv_sigma2=ll.inv_sigma2,
+                        epsilon_ij=ll.epsilon,
+                        lambda_lj=tables.ll_lj_lambda,
+                        softcore_alpha=tables.ll_lj_alpha,
+                    )
+                )
+            finite_strain_virial = mx.sum(-(ll_energies[0] - ll_energies[1]) / two_eps)
+            disp_deriv = (ll_disps[0] - ll_disps[1]) / two_eps
+            local_virial = mx.sum(
+                mx.where(
+                    ll_base_mask,
+                    ll_base_scalar * mx.sum(ll_base_disp * disp_deriv, axis=-1),
+                    0.0,
+                )
+            )
+            axis_correction = axis_correction + (finite_strain_virial - local_virial)
+
+        diagonal.append(axis_correction)
+
+    return mx.stack(diagonal)
