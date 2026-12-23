@@ -536,3 +536,241 @@ def test_lbfgs_math_shared_helper_and_decoupling():
     )
     np.testing.assert_allclose(fallback, forces)
 
+
+class _PeriodicHarmonicTether:
+    name = "periodic_harmonic_tether"
+    supports_virial = False
+
+    def __init__(self, target, stiffness: float = 1.0):
+        self.target = np.asarray(target, dtype=np.float32)
+        self.stiffness = float(stiffness)
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        target = mx.array(self.target, dtype=positions.dtype)
+        displacement = positions - target
+        if cell is not None:
+            displacement = cell.minimum_image(displacement)
+        energy = 0.5 * self.stiffness * mx.sum(displacement * displacement)
+        return energy, -self.stiffness * displacement
+
+
+class _AnisotropicHarmonic:
+    name = "anisotropic_harmonic"
+    supports_virial = False
+
+    def __init__(self, target, weights):
+        self.target = np.asarray(target, dtype=np.float32)
+        self.weights = np.asarray(weights, dtype=np.float32)
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        target = mx.array(self.target, dtype=positions.dtype)
+        weights = mx.array(self.weights, dtype=positions.dtype)
+        displacement = positions - target
+        energy = 0.5 * mx.sum(weights * displacement * displacement)
+        return energy, -weights * displacement
+
+
+class _NaNEnergyZeroForces:
+    name = "nan_energy_zero_forces"
+    supports_virial = False
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        return mx.array(float("nan"), dtype=positions.dtype), mx.zeros_like(positions)
+
+
+@pytest.mark.parametrize("method", ["l-bfgs", "conjugate_gradient"])
+def test_neighbor_manager_check_interval_enforced_during_minimization_and_restored(method):
+    # Two atoms start 3.8 A apart (outside cutoff + skin = 3.5 A, so pair_count == 0)
+    # with a tether pulling them toward 0.2 A separation. Without check_interval=1
+    # during minimization, check_interval=10 would miss the LJ core and let them overlap.
+    cell = Cell.cubic(10.0)
+    start = np.array([[3.1, 5.0, 5.0], [6.9, 5.0, 5.0]], dtype=np.float32)
+    tether_target = np.array([[4.9, 5.0, 5.0], [5.1, 5.0, 5.0]], dtype=np.float32)
+    lj = LennardJonesPotential(cutoff=3.0)
+    tether = _PeriodicHarmonicTether(tether_target, stiffness=2.0)
+    terms = (lj, tether)
+
+    neighbor_manager = NeighborListManager(
+        cell,
+        cutoff=3.0,
+        skin=0.5,
+        check_interval=10,
+    )
+    neighbor_manager.update(mx.array(start))
+    assert neighbor_manager.neighbor_list is not None
+    assert int(neighbor_manager.neighbor_list.pair_count) == 0
+
+    result = minimize_energy(
+        start,
+        terms,
+        cell=cell,
+        method=method,
+        max_steps=100,
+        force_tolerance=5e-3,
+        neighbor_manager=neighbor_manager,
+    )
+    reference = minimize_energy(
+        start,
+        terms,
+        cell=cell,
+        method=method,
+        max_steps=100,
+        force_tolerance=5e-3,
+    )
+
+    assert neighbor_manager.check_interval == 10
+    assert neighbor_manager.updates_since_check == 0
+    assert result.converged
+    assert abs(float(np.asarray(result.energy)) - float(np.asarray(reference.energy))) <= 1e-4
+
+    sep = float(
+        np.linalg.norm(
+            np.asarray(
+                cell.minimum_image(result.positions[1] - result.positions[0]),
+                dtype=np.float64,
+            )
+        )
+    )
+    assert sep > 0.95
+    assert neighbor_manager.neighbor_list is not None
+    assert int(neighbor_manager.neighbor_list.pair_count) >= 1
+
+
+@pytest.mark.parametrize("method", ["l-bfgs-two-loop", "conjugate_gradient"])
+def test_gentle_harmonic_at_large_coordinate_expands_past_float32_ulp(method):
+    # At x = 200.0, 1 float32 ULP is 1.526e-5. With stiffness 1e-4 and dx = 0.05,
+    # the initial force is 5e-6 (< 0.5 ULP), so alpha = 1.0 quantizes to x0 unless
+    # the line search doubles alpha before declaring quantization failure.
+    start = np.array([[200.0, 0.0, 0.0]], dtype=np.float32)
+    target = np.array([[200.05, 0.0, 0.0]], dtype=np.float32)
+    term = _AnisotropicHarmonic(target, weights=[[1e-4, 1e-4, 1e-4]])
+
+    result = minimize_energy(
+        start,
+        term,
+        method=method,
+        max_steps=50,
+        force_tolerance=1e-7,
+        record_trajectory=True,
+    )
+
+    assert result.steps >= 1
+    assert result.converged
+    np.testing.assert_allclose(np.asarray(result.positions), target, atol=1e-3)
+    assert np.all(np.diff(np.asarray(result.energy_history, dtype=np.float64)) <= 0.0)
+
+
+def test_conjugate_gradient_converges_on_strongly_anisotropic_quadratic():
+    start = np.array([[1.5, -1.2, 0.8]], dtype=np.float32)
+    target = np.zeros_like(start)
+    term = _AnisotropicHarmonic(target, weights=[[1e3, 1e-1, 10.0]])
+
+    result = minimize_energy(
+        start,
+        term,
+        method="conjugate_gradient",
+        max_steps=100,
+        force_tolerance=1e-4,
+        record_trajectory=True,
+    )
+
+    assert result.converged
+    assert float(np.asarray(result.energy)) < 1e-6
+    np.testing.assert_allclose(np.asarray(result.positions), target, atol=1e-3)
+    assert np.all(np.diff(np.asarray(result.energy_history, dtype=np.float64)) <= 0.0)
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["steepest_descent", "conjugate_gradient", "l-bfgs", "l-bfgs-two-loop"],
+)
+@pytest.mark.parametrize("record_trajectory", [False, True])
+def test_non_finite_energy_or_positions_never_report_converged(method, record_trajectory):
+    pos = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+    nan_energy_res = minimize_energy(
+        pos,
+        _NaNEnergyZeroForces(),
+        method=method,
+        max_steps=10,
+        force_tolerance=1e-3,
+        record_trajectory=record_trajectory,
+    )
+    assert not nan_energy_res.converged
+    assert nan_energy_res.convergence_reason == "non_finite"
+    assert nan_energy_res.steps == 0
+
+    nan_pos = np.array([[np.nan, 0.0, 0.0]], dtype=np.float32)
+    nan_pos_res = minimize_energy(
+        nan_pos,
+        HarmonicWell(pos),
+        method=method,
+        max_steps=10,
+        force_tolerance=1e-3,
+        record_trajectory=record_trajectory,
+    )
+    assert not nan_pos_res.converged
+    assert nan_pos_res.convergence_reason == "non_finite"
+    assert nan_pos_res.steps == 0
+
+
+def test_minimizer_rejects_non_finite_bool_and_empty_inputs():
+    pos = np.array([[1.0, 0.0, 0.0]], dtype=np.float32)
+    term = HarmonicWell(np.zeros_like(pos))
+
+    with pytest.raises(ValueError, match="max_steps"):
+        minimize_energy(pos, term, max_steps=True)
+    with pytest.raises(ValueError, match="max_steps"):
+        minimize_energy(pos, term, max_steps=2.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="step_size"):
+        minimize_energy(pos, term, step_size=float("nan"))
+    with pytest.raises(ValueError, match="step_size"):
+        minimize_energy(pos, term, step_size=float("inf"))
+    with pytest.raises(ValueError, match="step_size"):
+        minimize_energy(pos, term, step_size=True)
+    with pytest.raises(ValueError, match="min_step_size"):
+        minimize_energy(pos, term, min_step_size=float("nan"))
+    with pytest.raises(ValueError, match="force_tolerance"):
+        minimize_energy(pos, term, force_tolerance=float("nan"))
+    with pytest.raises(ValueError, match="force_tolerance"):
+        minimize_energy(pos, term, force_tolerance=True)
+    with pytest.raises(ValueError, match="backtracking"):
+        minimize_energy(pos, term, backtracking=float("nan"))
+    with pytest.raises(ValueError, match="backtracking"):
+        minimize_energy(pos, term, backtracking=True)
+    with pytest.raises(ValueError, match="at least one particle"):
+        minimize_energy(np.zeros((0, 3), dtype=np.float32), term)
+
+
+def test_periodic_conjugate_gradient_uses_native_unwrapped_engine():
+    cell = Cell.cubic(8.0)
+    term = LennardJonesPotential(cutoff=3.0)
+    straddling = np.array([[7.98, 4.0, 4.0], [1.48, 4.0, 4.0]], dtype=np.float32)
+    translated = np.array([[3.98, 4.0, 4.0], [5.48, 4.0, 4.0]], dtype=np.float32)
+
+    res_straddling = minimize_energy(
+        straddling,
+        term,
+        cell=cell,
+        method="conjugate_gradient",
+        max_steps=100,
+        force_tolerance=1e-4,
+    )
+    res_translated = minimize_energy(
+        translated,
+        term,
+        cell=cell,
+        method="conjugate_gradient",
+        max_steps=100,
+        force_tolerance=1e-4,
+    )
+
+    assert res_straddling.converged
+    assert res_translated.converged
+    assert res_straddling.positions_history is None
+    assert (
+        abs(float(np.asarray(res_straddling.energy)) - float(np.asarray(res_translated.energy)))
+        <= 1e-5
+    )
+    assert np.all(np.diff(np.asarray(res_straddling.energy_history, dtype=np.float64)) <= 0.0)
+
+

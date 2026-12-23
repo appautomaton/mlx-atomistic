@@ -41,6 +41,7 @@ PROTOCOL_SOURCE_PATHS = (
 RUNTIME_SOURCE_PATHS = (
     "src/mlx_atomistic/__init__.py",
     "src/mlx_atomistic/_artifact_identity.py",
+    "src/mlx_atomistic/_lbfgs_math.py",
     "src/mlx_atomistic/core.py",
     "src/mlx_atomistic/runtime.py",
 )
