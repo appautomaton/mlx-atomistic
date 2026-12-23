@@ -81,6 +81,7 @@ ORDER_HINT = [
     "qc.integrals",
     "qc.rhf",
     "qc.mp2",
+    "qc.grad",
     # Preparation & Integrations
     "runtime",
     "ase",
