@@ -82,6 +82,7 @@ ORDER_HINT = [
     "qc.rhf",
     "qc.mp2",
     "qc.grad",
+    "qc.ccsd",
     # Preparation & Integrations
     "runtime",
     "ase",

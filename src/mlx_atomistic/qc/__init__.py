@@ -1,4 +1,4 @@
-"""All-electron Gaussian-orbital RI-RHF and RI-MP2 quantum chemistry."""
+"""All-electron Gaussian-orbital RI-RHF, RI-MP2, and RI-CCSD(T) quantum chemistry."""
 
 from __future__ import annotations
 
@@ -12,6 +12,12 @@ if TYPE_CHECKING:
         available_basis_sets,
         default_aux_basis,
         load_basis,
+    )
+    from mlx_atomistic.qc.ccsd import (
+        RICCSDConfig,
+        RICCSDResult,
+        compute_riccsd_triples,
+        run_riccsd,
     )
     from mlx_atomistic.qc.grad import (
         QCForceTerm,
@@ -43,6 +49,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RHFConfig": ("mlx_atomistic.qc.rhf", "RHFConfig"),
     "RHFGradientResult": ("mlx_atomistic.qc.grad", "RHFGradientResult"),
     "RHFResult": ("mlx_atomistic.qc.rhf", "RHFResult"),
+    "RICCSDConfig": ("mlx_atomistic.qc.ccsd", "RICCSDConfig"),
+    "RICCSDResult": ("mlx_atomistic.qc.ccsd", "RICCSDResult"),
     "RIIntegrals": ("mlx_atomistic.qc.integrals", "RIIntegrals"),
     "RIMP2Config": ("mlx_atomistic.qc.mp2", "RIMP2Config"),
     "RIMP2GradientConfig": ("mlx_atomistic.qc.grad", "RIMP2GradientConfig"),
@@ -56,10 +64,12 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "compute_kinetic": ("mlx_atomistic.qc.integrals", "compute_kinetic"),
     "compute_nuclear_attraction": ("mlx_atomistic.qc.integrals", "compute_nuclear_attraction"),
     "compute_overlap": ("mlx_atomistic.qc.integrals", "compute_overlap"),
+    "compute_riccsd_triples": ("mlx_atomistic.qc.ccsd", "compute_riccsd_triples"),
     "default_aux_basis": ("mlx_atomistic.qc.basis", "default_aux_basis"),
     "load_basis": ("mlx_atomistic.qc.basis", "load_basis"),
     "run_rhf": ("mlx_atomistic.qc.rhf", "run_rhf"),
     "run_rhf_gradient": ("mlx_atomistic.qc.grad", "run_rhf_gradient"),
+    "run_riccsd": ("mlx_atomistic.qc.ccsd", "run_riccsd"),
     "run_rimp2": ("mlx_atomistic.qc.mp2", "run_rimp2"),
     "run_rimp2_gradient": ("mlx_atomistic.qc.grad", "run_rimp2_gradient"),
 }
@@ -79,6 +89,8 @@ __all__ = [
     "RHFConfig",
     "RHFGradientResult",
     "RHFResult",
+    "RICCSDConfig",
+    "RICCSDResult",
     "RIIntegrals",
     "RIMP2Config",
     "RIMP2GradientConfig",
@@ -92,10 +104,12 @@ __all__ = [
     "compute_kinetic",
     "compute_nuclear_attraction",
     "compute_overlap",
+    "compute_riccsd_triples",
     "default_aux_basis",
     "load_basis",
     "run_rhf",
     "run_rhf_gradient",
+    "run_riccsd",
     "run_rimp2",
     "run_rimp2_gradient",
 ]
