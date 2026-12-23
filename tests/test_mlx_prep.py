@@ -2864,13 +2864,7 @@ def test_amber_restart_converts_akma_velocities_for_ascii_and_netcdf(tmp_path: P
     )
 
 
-def test_import_amber_hoists_lj_arrays_and_avoids_duplicate_tip4p_scan(tmp_path: Path, monkeypatch):
-    from mlx_atomistic.prep import topology_import as ti
-
-    prmtop = tmp_path / "hoist-check.prmtop"
-    coords = tmp_path / "hoist-check.inpcrd"
-    prmtop.write_text(
-        """%VERSION  VERSION_STAMP = V0001.000
+_FOUR_SITE_WATER_PRMTOP = """%VERSION  VERSION_STAMP = V0001.000
 %FLAG POINTERS
 %FORMAT(10I8)
        4       2       0       0       0       0       0       0       0       0
@@ -2929,13 +2923,21 @@ WAT
 %FORMAT(5E16.8)
   0.00000000E+00
 """
-    )
-    coords.write_text(
-        "tip4p hoist check\n"
-        "    4\n"
-        "  0.0000000  0.0000000  0.0000000  0.9572000  0.0000000  0.0000000\n"
-        " -0.2400000  0.9270000  0.0000000  0.0800000  0.1000000  0.0000000\n"
-    )
+_FOUR_SITE_WATER_INPCRD = (
+    "tip4p hoist check\n"
+    "    4\n"
+    "  0.0000000  0.0000000  0.0000000  0.9572000  0.0000000  0.0000000\n"
+    " -0.2400000  0.9270000  0.0000000  0.0800000  0.1000000  0.0000000\n"
+)
+
+
+def test_import_amber_hoists_lj_arrays_and_avoids_duplicate_tip4p_scan(tmp_path: Path, monkeypatch):
+    from mlx_atomistic.prep import topology_import as ti
+
+    prmtop = tmp_path / "hoist-check.prmtop"
+    coords = tmp_path / "hoist-check.inpcrd"
+    prmtop.write_text(_FOUR_SITE_WATER_PRMTOP)
+    coords.write_text(_FOUR_SITE_WATER_INPCRD)
 
     tip4p_calls = 0
     lj_array_calls = 0
@@ -2961,6 +2963,37 @@ WAT
     assert tip4p_calls == 1
     # Once in _amber_lj_self_parameters, once in _amber_exceptions, once in negative pair policy.
     assert lj_array_calls <= 3
+
+
+@pytest.mark.parametrize(
+    ("distance", "supported"),
+    [(0.1250, True), (0.1546, False), (0.1594, False)],
+    ids=["TIP4P-Ew", "TIP4P/2005", "OPC"],
+)
+def test_import_amber_accepts_only_the_tip4p_ew_site_distance(tmp_path, distance, supported):
+    """All four-site waters share residue and atom names, but not the M-site distance."""
+
+    from mlx_atomistic.prep.topology_import import TopologyImportError, import_amber_prmtop
+
+    prmtop = tmp_path / "water.prmtop"
+    coords = tmp_path / "water.inpcrd"
+    text = _FOUR_SITE_WATER_PRMTOP
+    for old, new in (
+        ("       0       3       1       0       6       1\n",
+         "       0       3       1       0       6       1       0       9       2\n"),
+        ("  1.00000000E+02\n", "  1.00000000E+02  6.00000000E+02\n"),
+        ("  9.57200000E-01\n", f"  9.57200000E-01{distance:16.8E}\n"),
+    ):
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    prmtop.write_text(text)
+    coords.write_text(_FOUR_SITE_WATER_INPCRD)
+    if supported:
+        prepared = import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
+        assert prepared.virtual_site_parent_atoms.tolist() == [[0, 1, 2, 3]]
+    else:
+        with pytest.raises(TopologyImportError, match="amber_unsupported_water_model"):
+            import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
 
 
 def test_import_charmm_psf_populates_connected_component_molecule_ids(tmp_path: Path):

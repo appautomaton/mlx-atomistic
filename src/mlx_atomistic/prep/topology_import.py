@@ -60,7 +60,10 @@ from mlx_atomistic.prep.schema import (
     PreparedSystemMetadata,
     empty_indices,
 )
-from mlx_atomistic.virtual_sites import tip4p_ew_m_site_weights
+from mlx_atomistic.virtual_sites import (
+    TIP4P_EW_OM_DISTANCE_ANGSTROM,
+    tip4p_ew_m_site_weights,
+)
 
 AMBER_CHARGE_SCALE = 18.2223
 KCAL_TO_KJ = 4.184
@@ -238,6 +241,7 @@ def import_amber_prmtop(
             )
         )
     bonds, bond_k, bond_length = _amber_bonds(topology, atom_count=atom_count)
+    _validate_tip4p_ew_site_distance(virtual_site_parent_atoms, bonds, bond_length)
     angles, angle_k, angle_theta = _amber_angles(topology, atom_count=atom_count)
     dihedrals, dihedral_k, dihedral_periodicity, dihedral_phase, raw_14_scaling = _amber_dihedrals(
         topology,
@@ -1338,6 +1342,31 @@ def _amber_tip4p_ew_virtual_site_arrays(
         weights,
         np.asarray(["tip4p_ew"] * len(rows), dtype=str),
     )
+
+
+def _validate_tip4p_ew_site_distance(
+    virtual_sites: np.ndarray,
+    bonds: np.ndarray,
+    bond_length: np.ndarray,
+) -> None:
+    """Reject other four-site waters, such as OPC, that share the TIP4P-Ew atom names."""
+
+    site_bonds = {frozenset((int(row[0]), int(row[3]))) for row in virtual_sites}
+    for pair, length in zip(bonds.tolist(), bond_length.tolist(), strict=True):
+        if (
+            frozenset(pair) in site_bonds
+            and abs(length - TIP4P_EW_OM_DISTANCE_ANGSTROM) > 1.0e-3
+        ):
+            raise TopologyImportError(
+                code="amber_unsupported_water_model",
+                category="unsupported_terms",
+                label="Unsupported four-site water model",
+                detail=(
+                    f"the oxygen to M-site distance is {length:g} A, "
+                    f"but TIP4P-Ew needs {TIP4P_EW_OM_DISTANCE_ANGSTROM:g} A"
+                ),
+                legacy_blocker="unsupported_terms:amber_unsupported_water_model",
+            )
 
 
 def _amber_has_periodic_box(topology: AmberPrmtop) -> bool:
