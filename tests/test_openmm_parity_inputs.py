@@ -17,11 +17,14 @@ _SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 
 def _load_script(name: str):
     # The command-line script imports the helper by its plain name, so load the helper
-    # first and register each module under its own name.
+    # first and register each module under its own name. test_openmm_mlx_parity.py loads
+    # some of the same scripts, so reuse a loaded one.
+    if name in sys.modules:
+        return sys.modules[name]
     spec = importlib.util.spec_from_file_location(name, _SCRIPTS / f"{name}.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 

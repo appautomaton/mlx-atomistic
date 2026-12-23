@@ -9,36 +9,24 @@ import pytest
 pytestmark = pytest.mark.reference
 
 pytest.importorskip("openmm")
-_HELPER_PATH = Path(__file__).resolve().parents[1] / "scripts" / "openmm_mlx_parity.py"
-_SPEC = importlib.util.spec_from_file_location("openmm_mlx_parity", _HELPER_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-_HELPER = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = _HELPER
-_SPEC.loader.exec_module(_HELPER)
-_CLI_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_openmm_mlx_parity.py"
-_CLI_SPEC = importlib.util.spec_from_file_location("run_openmm_mlx_parity", _CLI_PATH)
-assert _CLI_SPEC is not None and _CLI_SPEC.loader is not None
-_CLI = importlib.util.module_from_spec(_CLI_SPEC)
-_CLI_SPEC.loader.exec_module(_CLI)
-_CHARGED_PATH = Path(__file__).resolve().parents[1] / "scripts" / "run_charged_pme_parity.py"
-_CHARGED_SPEC = importlib.util.spec_from_file_location(
-    "run_charged_pme_parity",
-    _CHARGED_PATH,
-)
-assert _CHARGED_SPEC is not None and _CHARGED_SPEC.loader is not None
-_CHARGED = importlib.util.module_from_spec(_CHARGED_SPEC)
-sys.modules[_CHARGED_SPEC.name] = _CHARGED
-_CHARGED_SPEC.loader.exec_module(_CHARGED)
-_EXPLICIT_PREP_PATH = (
-    Path(__file__).resolve().parents[1] / "scripts" / "prepare_openmm_dhfr_explicit.py"
-)
-_EXPLICIT_PREP_SPEC = importlib.util.spec_from_file_location(
-    "prepare_openmm_dhfr_explicit_reference_under_test",
-    _EXPLICIT_PREP_PATH,
-)
-assert _EXPLICIT_PREP_SPEC is not None and _EXPLICIT_PREP_SPEC.loader is not None
-_EXPLICIT_PREP = importlib.util.module_from_spec(_EXPLICIT_PREP_SPEC)
-_EXPLICIT_PREP_SPEC.loader.exec_module(_EXPLICIT_PREP)
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _load_script(name: str):
+    # test_openmm_parity_inputs.py loads some of the same scripts, so reuse a loaded one.
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, _SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_HELPER = _load_script("openmm_mlx_parity")
+_CHARGED = _load_script("run_charged_pme_parity")
+_EXPLICIT_PREP = _load_script("prepare_openmm_dhfr_explicit")
 
 DEFAULT_AMBER_FIXTURE = _HELPER.DEFAULT_AMBER_FIXTURE
 DEFAULT_CHARMM_FIXTURE = _HELPER.DEFAULT_CHARMM_FIXTURE
@@ -53,7 +41,6 @@ evaluate_tip4p_ew_openmm_mlx_parity = _HELPER.evaluate_tip4p_ew_openmm_mlx_parit
 evaluate_periodic_nonbonded_virial_parity = (
     _HELPER.evaluate_periodic_nonbonded_virial_parity
 )
-require_analytic_virial_components = _HELPER.require_analytic_virial_components
 run_amber_openmm_mlx_parity = _HELPER.run_amber_openmm_mlx_parity
 run_charmm_openmm_mlx_parity = _HELPER.run_charmm_openmm_mlx_parity
 run_gromacs_openmm_mlx_parity = _HELPER.run_gromacs_openmm_mlx_parity

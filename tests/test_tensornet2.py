@@ -783,18 +783,28 @@ def _compile_case() -> tuple[AceFFForceTerm, mx.array]:
     )
     weights = TensorNet2Weights.from_state_dict(_make_state_dict(config, seed=71), config)
     atomic_numbers, positions = _sample_molecule()
-    return AceFFForceTerm(weights, config, atomic_numbers), mx.array(positions)
+    term = AceFFForceTerm(weights, config, atomic_numbers, total_charge=1.0)
+    return term, mx.array(positions)
 
 
-@pytest.mark.slow  # compiles 109 C++ kernels when the MLX kernel cache is empty
 def test_compiled_energy_and_forces_match_eager_evaluation():
     term, positions = _compile_case()
-    expected_energy, expected_forces = term.energy_forces(positions)
-    energy, forces = mx.compile(term.energy_forces)(positions)
-    np.testing.assert_allclose(np.asarray(energy), np.asarray(expected_energy), atol=1e-5)
+    # The expected values come from the functional interface with an explicit charge, so
+    # the test also fails when the term does not pass its net charge to the model.
+    expected, expected_forces = tensornet2_energy_forces(
+        term.weights, term.config, term._z_mx[0], positions, total_charge=1.0
+    )
+
+    @mx.compile
+    def evaluate(coordinates: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+        return *term.energy_forces(coordinates), term.charges(coordinates)
+
+    energy, forces, charges = evaluate(positions)
+    np.testing.assert_allclose(
+        np.asarray(energy), np.asarray(expected.energy_interaction), atol=1e-5
+    )
     np.testing.assert_allclose(np.asarray(forces), np.asarray(expected_forces), atol=1e-5)
-    charges = mx.compile(term.charges)(positions)
-    np.testing.assert_allclose(np.asarray(charges), np.asarray(term.charges(positions)), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(charges), np.asarray(expected.charges), atol=1e-5)
 
 
 def test_aceff_v2_checkpoint_schema_compatibility():

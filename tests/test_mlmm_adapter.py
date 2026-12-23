@@ -8,6 +8,7 @@ from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import SimulationConfig, simulate_npt, simulate_nve
 from mlx_atomistic.mlmm import AceFFSoluteForceTerm, SoluteGeometryError
+from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.mlmm import strip_solute_internal_terms
 from mlx_atomistic.tensornet2 import AceFFForceTerm, TensorNet2Config, TensorNet2Weights
 from mlx_atomistic.units import MDUnitSystem
@@ -271,6 +272,42 @@ def test_pressure_diagnostics_and_npt_are_rejected(synthetic, solute):
         )
     with pytest.raises(ValueError, match="aceff_solute does not support NPT"):
         simulate_npt(positions, mx.zeros_like(positions), **run)
+
+
+def test_one_nve_step_moves_only_the_solute_with_the_model_forces(synthetic, solute):
+    model = _model(synthetic, solute)
+    start = _system(solute).astype(np.float32)
+    masses = np.random.default_rng(5).uniform(1.0, 20.0, size=ATOM_COUNT)
+    cell = Cell.orthorhombic(BOX)
+    dt = 5.0e-4
+    result = simulate_nve(
+        mx.array(start),
+        mx.zeros(start.shape),
+        masses=masses,
+        cell=cell,
+        force_terms=(_term(synthetic, solute, model=model),),
+        # The term reads a value back to the host, so it needs the loop that is not compiled.
+        neighbor_manager=NeighborListManager(cell, cutoff=REAL_CUTOFF, skin=1.5),
+        config=SimulationConfig(
+            steps=1, dt=dt, kinetic_energy_scale=0.01, force_to_acceleration_scale=100.0
+        ),
+    )
+    end = np.asarray(result.final_state.positions)
+    velocities = np.asarray(result.final_state.velocities)
+
+    # Velocity Verlet from rest gives v = dt * (F_start + F_end) / (2 m). The forces come
+    # from the model alone, in eV per Angstrom.
+    solute_forces = [
+        np.asarray(model.energy_forces(mx.array(positions[ACTIVE]))[1], dtype=np.float64)
+        for positions in (start, end)
+    ]
+    factor = 0.5 * dt * 100.0 * EV / masses[ACTIVE][:, None]
+    expected = factor * (solute_forces[0] + solute_forces[1])
+    tolerance = 2.0 * factor * FORCE_LIMIT_EV_ANGSTROM
+    assert np.all(np.abs(velocities[ACTIVE] - expected) <= tolerance)
+    assert np.abs(expected / tolerance).max() > 50.0
+    np.testing.assert_array_equal(end[OTHERS], start[OTHERS])
+    assert np.all(velocities[OTHERS] == 0.0)
 
 
 def test_stripped_artifact_supplies_the_term(alanine, synthetic, solute, tmp_path):
