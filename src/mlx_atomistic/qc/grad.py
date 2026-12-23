@@ -38,6 +38,7 @@ from mlx_atomistic.qc.molecule import (
     _CHEMCORE_ORBITALS,
     BOHR_TO_ANGSTROM,
     MolecularSystem,
+    _validate_real_numeric_positions,
 )
 from mlx_atomistic.qc.mp2 import RIMP2Config, _build_b_iap
 from mlx_atomistic.qc.rhf import (
@@ -65,8 +66,22 @@ _FROZEN_ACTIVE_GAP_TOL = 1e-12
 _EIGH_GAP_TOL = 1e-14
 
 
+def _require_finite_real_scalar(value: object, name: str) -> float:
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite real number, got {value!r}"
+        raise ValueError(msg)
+    out = float(value)
+    if not np.isfinite(out):
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
 def _freeze_grad_array(arr: np.ndarray, n_atoms: int, name: str) -> np.ndarray:
-    out = np.array(arr, dtype=np.float64, copy=True, order="C")
+    out = _as_real_f64_contiguous(arr, name, copy=True)
     if out.shape != (n_atoms, 3) or not np.all(np.isfinite(out)):
         msg = f"{name} must be a finite float64 array of shape {(n_atoms, 3)}, got {out.shape}"
         raise ValueError(msg)
@@ -102,7 +117,7 @@ class RHFGradientResult:
     total_energy: float
 
     def __post_init__(self) -> None:
-        grad_raw = np.asarray(self.gradient, dtype=np.float64)
+        grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
         if grad_raw.ndim != 2 or grad_raw.shape[1] != 3 or grad_raw.shape[0] < 1:
             msg = f"gradient must have shape (n_atoms, 3), got {grad_raw.shape}"
             raise ValueError(msg)
@@ -120,10 +135,7 @@ class RHFGradientResult:
             n_atoms,
             "two_electron_gradient",
         )
-        e_tot = float(self.total_energy)
-        if not np.isfinite(e_tot):
-            msg = f"total_energy must be finite, got {e_tot!r}"
-            raise ValueError(msg)
+        e_tot = _require_finite_real_scalar(self.total_energy, "total_energy")
 
         object.__setattr__(self, "gradient", gradient)
         object.__setattr__(self, "forces", forces)
@@ -209,7 +221,7 @@ class RIMP2GradientResult:
     cphf_residual: float
 
     def __post_init__(self) -> None:
-        grad_raw = np.asarray(self.gradient, dtype=np.float64)
+        grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
         if grad_raw.ndim != 2 or grad_raw.shape[1] != 3 or grad_raw.shape[0] < 1:
             msg = f"gradient must have shape (n_atoms, 3), got {grad_raw.shape}"
             raise ValueError(msg)
@@ -222,15 +234,10 @@ class RIMP2GradientResult:
             n_atoms,
             "mp2_correlation_gradient",
         )
-        for label, val in (
-            ("total_energy", self.total_energy),
-            ("rhf_energy", self.rhf_energy),
-            ("correlation_energy", self.correlation_energy),
-            ("cphf_residual", self.cphf_residual),
-        ):
-            if not np.isfinite(float(val)):
-                msg = f"{label} must be finite, got {val!r}"
-                raise ValueError(msg)
+        e_tot = _require_finite_real_scalar(self.total_energy, "total_energy")
+        e_rhf = _require_finite_real_scalar(self.rhf_energy, "rhf_energy")
+        e_corr = _require_finite_real_scalar(self.correlation_energy, "correlation_energy")
+        cphf_res = _require_finite_real_scalar(self.cphf_residual, "cphf_residual")
         n_frozen = _require_nonneg_int(self.n_frozen, "n_frozen")
         cphf_iter = _require_nonneg_int(self.cphf_iterations, "cphf_iterations")
         if not isinstance(self.cphf_converged, bool):
@@ -241,12 +248,12 @@ class RIMP2GradientResult:
         object.__setattr__(self, "forces", forces)
         object.__setattr__(self, "rhf_gradient", rhf_grad)
         object.__setattr__(self, "mp2_correlation_gradient", mp2_grad)
-        object.__setattr__(self, "total_energy", float(self.total_energy))
-        object.__setattr__(self, "rhf_energy", float(self.rhf_energy))
-        object.__setattr__(self, "correlation_energy", float(self.correlation_energy))
+        object.__setattr__(self, "total_energy", e_tot)
+        object.__setattr__(self, "rhf_energy", e_rhf)
+        object.__setattr__(self, "correlation_energy", e_corr)
         object.__setattr__(self, "n_frozen", n_frozen)
         object.__setattr__(self, "cphf_iterations", cphf_iter)
-        object.__setattr__(self, "cphf_residual", float(self.cphf_residual))
+        object.__setattr__(self, "cphf_residual", cphf_res)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `RIMP2GradientResult` instances by exact value equality."""
@@ -354,6 +361,31 @@ class _MetricFactor:
         return -coeff * (cross + cross.T)
 
 
+def _factorize_metric_2c_eigh(j2c_sym: np.ndarray, *, lindep: float) -> _MetricFactor:
+    """Factorize symmetric ``J_2c`` unconditionally via symmetric eigendecomposition."""
+
+    n_aux = j2c_sym.shape[0]
+    with np.errstate(over="ignore", invalid="ignore"):
+        evals, evecs = scipy.linalg.eigh(j2c_sym, check_finite=False)
+    if not np.all(np.isfinite(evals)):
+        msg = "metric_2c eigendecomposition produced non-finite eigenvalues"
+        raise ValueError(msg)
+    keep = evals > lindep
+    if not np.any(keep):
+        msg = f"all metric_2c eigenvalues fall at or below lindep={lindep:.3e}"
+        raise ValueError(msg)
+    return _MetricFactor(
+        mode="eigh",
+        n_aux=n_aux,
+        n_eff=int(np.sum(keep)),
+        chol=None,
+        evals_keep=evals[keep],
+        evecs_keep=evecs[:, keep],
+        evals_drop=evals[~keep],
+        evecs_drop=evecs[:, ~keep],
+    )
+
+
 def _factorize_metric_2c(metric_2c: np.ndarray, *, lindep: float) -> _MetricFactor:
     """Factorize symmetric ``J_2c`` matching the Cholesky / eigh policy of `build_ri_b_tensor`."""
 
@@ -402,31 +434,26 @@ def _factorize_metric_2c(metric_2c: np.ndarray, *, lindep: float) -> _MetricFact
                     evecs_drop=None,
                 )
 
-    with np.errstate(over="ignore", invalid="ignore"):
-        evals, evecs = scipy.linalg.eigh(j2c_sym, check_finite=False)
-    if not np.all(np.isfinite(evals)):
-        msg = "metric_2c eigendecomposition produced non-finite eigenvalues"
-        raise ValueError(msg)
-    keep = evals > lindep
-    if not np.any(keep):
-        msg = f"all metric_2c eigenvalues fall at or below lindep={lindep:.3e}"
-        raise ValueError(msg)
-    return _MetricFactor(
-        mode="eigh",
-        n_aux=n_aux,
-        n_eff=int(np.sum(keep)),
-        chol=None,
-        evals_keep=evals[keep],
-        evecs_keep=evecs[:, keep],
-        evals_drop=evals[~keep],
-        evecs_drop=evecs[:, ~keep],
-    )
+    return _factorize_metric_2c_eigh(j2c_sym, lindep=lindep)
 
 
-def _build_b_from_factor(factor: _MetricFactor, eri_3c: np.ndarray) -> np.ndarray:
+def _build_b_from_factor(
+    j2c_sym: np.ndarray,
+    factor: _MetricFactor,
+    eri_3c: np.ndarray,
+    *,
+    lindep: float,
+) -> tuple[_MetricFactor, np.ndarray]:
+    """Build ``B`` from ``factor`` and fall back to ``eigh`` if Cholesky solve overflows."""
+
     n_aux, n_ao, _ = eri_3c.shape
+    eri_2d = eri_3c.reshape(n_aux, n_ao * n_ao)
+    active_factor = factor
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        b_2d = factor.apply_inv_sqrt(eri_3c.reshape(n_aux, n_ao * n_ao))
+        b_2d = active_factor.apply_inv_sqrt(eri_2d)
+        if active_factor.mode == "cholesky" and not np.all(np.isfinite(b_2d)):
+            active_factor = _factorize_metric_2c_eigh(j2c_sym, lindep=lindep)
+            b_2d = active_factor.apply_inv_sqrt(eri_2d)
     b_tensor = np.ascontiguousarray(b_2d.reshape(-1, n_ao, n_ao), dtype=np.float64)
     if not np.all(np.isfinite(b_tensor)):
         msg = "RI metric factorization produced non-finite B tensor"
@@ -434,7 +461,137 @@ def _build_b_from_factor(factor: _MetricFactor, eri_3c: np.ndarray) -> np.ndarra
     for p0 in range(0, b_tensor.shape[0], 64):
         blk = b_tensor[p0 : p0 + 64]
         b_tensor[p0 : p0 + 64] = 0.5 * blk + 0.5 * blk.transpose(0, 2, 1)
-    return b_tensor
+    return active_factor, b_tensor
+
+
+def _verify_or_align_b_gauge(
+    b_tensor: np.ndarray,
+    orb_basis: BasisSet,
+    aux_basis: BasisSet,
+    j2c_sym: np.ndarray,
+    factor: _MetricFactor,
+    *,
+    lindep: float,
+    screen_tol: float,
+    name: str,
+) -> _MetricFactor:
+    """Verify caller-supplied ``B`` matches ``(orb_basis, aux_basis, factor)`` gauge."""
+
+    if b_tensor.shape[0] != factor.n_eff:
+        msg = (
+            f"integrals.{name} auxiliary dimension ({b_tensor.shape[0]}) does not match "
+            f"aux_basis effective dimension ({factor.n_eff})"
+        )
+        raise ValueError(msg)
+
+    # Probe the first and last orbital shells (<= 2 shells) to verify exact auxiliary gauge.
+    sh0 = orb_basis.shells[0]
+    probe_shells = [sh0]
+    idx_list = list(range(sh0.n_functions))
+    if len(orb_basis.shells) > 1:
+        sh_last = orb_basis.shells[-1]
+        probe_shells.append(sh_last)
+        idx_list.extend(range(orb_basis.n_ao - sh_last.n_functions, orb_basis.n_ao))
+    probe_orb = BasisSet(
+        name="gauge-probe",
+        role="orbital",
+        spherical=orb_basis.spherical,
+        shells=tuple(probe_shells),
+        n_ao=len(idx_list),
+        max_l=max(sh.angular_momentum for sh in probe_shells),
+    )
+    e3_probe = compute_eri_3c_tensor(probe_orb, aux_basis, pair_screen_tol=screen_tol)
+    e3_probe_2d = e3_probe.reshape(aux_basis.n_ao, -1)
+    idx_arr = np.asarray(idx_list, dtype=np.intp)
+    b_in_probe = b_tensor[:, idx_arr][:, :, idx_arr].reshape(b_tensor.shape[0], -1)
+
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        b_exp = factor.apply_inv_sqrt(e3_probe_2d)
+    scale = max(1.0, float(np.max(np.abs(b_in_probe))))
+    tol = 1e-7 * scale
+    if np.all(np.isfinite(b_exp)) and float(np.max(np.abs(b_exp - b_in_probe))) <= tol:
+        return factor
+
+    if factor.mode == "cholesky":
+        factor_eigh = _factorize_metric_2c_eigh(j2c_sym, lindep=lindep)
+        if factor_eigh.n_eff == b_tensor.shape[0]:
+            with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                b_eigh = factor_eigh.apply_inv_sqrt(e3_probe_2d)
+            if np.all(np.isfinite(b_eigh)) and float(np.max(np.abs(b_eigh - b_in_probe))) <= tol:
+                return factor_eigh
+
+    msg = (
+        f"integrals.{name} does not match the auxiliary basis, geometry, lindep, or "
+        "Cholesky/eigh metric gauge expected by the analytical gradient solver"
+    )
+    raise ValueError(msg)
+
+
+@dataclass(frozen=True)
+class _DroppedAOSubspace:
+    """Overlap eigenspace split for canonical-orthogonalization Pulay terms when ``n_mo < n_ao``."""
+
+    u_drop: np.ndarray
+    u_keep: np.ndarray
+    safe_inv_gap: np.ndarray
+
+    def rhf_delta_w(self, fock: np.ndarray, d_hf: np.ndarray) -> np.ndarray:
+        proj = (self.u_drop.T @ (fock @ d_hf) @ self.u_keep) * self.safe_inv_gap
+        cross = self.u_drop @ proj @ self.u_keep.T
+        return -(cross + cross.T)
+
+    def mp2_delta_w(
+        self,
+        fock: np.ndarray,
+        p_rel_ao: np.ndarray,
+        g_p_rel_ao: np.ndarray,
+        d_hf: np.ndarray,
+        x_ao_act: np.ndarray,
+        c_act: np.ndarray,
+        y_ao_vir: np.ndarray,
+        c_vir: np.ndarray,
+    ) -> np.ndarray:
+        m_mp2 = (
+            2.0 * (fock @ p_rel_ao)
+            + 2.0 * (g_p_rel_ao @ d_hf)
+            + (x_ao_act @ c_act.T)
+            + (y_ao_vir @ c_vir.T)
+        )
+        proj = (self.u_drop.T @ m_mp2 @ self.u_keep) * (0.5 * self.safe_inv_gap)
+        cross = self.u_drop @ proj @ self.u_keep.T
+        return -(cross + cross.T)
+
+
+def _build_dropped_ao_subspace(
+    overlap: np.ndarray,
+    c_mo: np.ndarray,
+) -> _DroppedAOSubspace | None:
+    """Return dropped-AO overlap subspace when ``n_mo < n_ao``, or ``None`` if full rank."""
+
+    n_ao, n_mo = c_mo.shape
+    if n_mo >= n_ao:
+        return None
+    s_sym = _symmetrize_matrix(overlap)
+    s_evals, s_evecs = scipy.linalg.eigh(s_sym, check_finite=False)
+    n_drop = n_ao - n_mo
+    s_drop = s_evals[:n_drop]
+    u_drop = s_evecs[:, :n_drop]
+    s_keep = s_evals[n_drop:]
+    u_keep = s_evecs[:, n_drop:]
+    proj_err = float(np.max(np.abs(u_drop.T @ c_mo)))
+    if not np.isfinite(proj_err) or proj_err > 1e-7:
+        msg = (
+            "rhf_result.mo_coefficients does not lie in the canonical orthogonalized "
+            f"subspace of overlap (max |U_drop^T C| = {proj_err:.3e})"
+        )
+        raise ValueError(msg)
+    gap = s_keep[None, :] - s_drop[:, None]
+    safe_inv_gap = np.where(
+        gap > _EIGH_GAP_TOL,
+        1.0 / np.where(gap > _EIGH_GAP_TOL, gap, 1.0),
+        0.0,
+    )
+    return _DroppedAOSubspace(u_drop=u_drop, u_keep=u_keep, safe_inv_gap=safe_inv_gap)
 
 
 def _resolve_bases_for_gradient(
@@ -517,39 +674,80 @@ def _validate_rhf_result_for_gradient(
     rhf_result: RHFResult,
     system: MolecularSystem,
     orb_basis: BasisSet,
-) -> None:
+    overlap_ref: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not isinstance(rhf_result, RHFResult):
         msg = f"rhf_result must be an RHFResult, got {type(rhf_result).__name__}"
         raise ValueError(msg)
-    if not rhf_result.converged:
+    if not isinstance(rhf_result.converged, bool) or not rhf_result.converged:
         msg = "analytical gradient requires a converged RHFResult"
         raise ValueError(msg)
     n_ao = orb_basis.n_ao
-    if rhf_result.mo_coefficients.shape != (n_ao, rhf_result.n_mo):
+    n_occ = _require_nonneg_int(rhf_result.n_occ, "rhf_result.n_occ")
+    n_mo = _require_nonneg_int(rhf_result.n_mo, "rhf_result.n_mo")
+    if n_occ < 1 or n_occ > n_mo or n_mo > n_ao:
         msg = (
-            f"rhf_result.mo_coefficients shape {rhf_result.mo_coefficients.shape} "
-            f"does not match (n_ao={n_ao}, n_mo={rhf_result.n_mo})"
+            f"invalid orbital counts in rhf_result: n_occ={n_occ}, n_mo={n_mo}, n_ao={n_ao}"
         )
         raise ValueError(msg)
-    if rhf_result.orbital_energies.shape != (rhf_result.n_mo,):
+    if 2 * n_occ != system.n_electrons:
         msg = (
-            f"rhf_result.orbital_energies shape {rhf_result.orbital_energies.shape} "
-            f"does not match (n_mo={rhf_result.n_mo},)"
-        )
-        raise ValueError(msg)
-    if 2 * rhf_result.n_occ != system.n_electrons:
-        msg = (
-            f"2 * rhf_result.n_occ ({2 * rhf_result.n_occ}) does not match "
+            f"2 * rhf_result.n_occ ({2 * n_occ}) does not match "
             f"system.n_electrons ({system.n_electrons})"
         )
         raise ValueError(msg)
-    if not (
-        np.all(np.isfinite(rhf_result.mo_coefficients))
-        and np.all(np.isfinite(rhf_result.orbital_energies))
-        and np.isfinite(rhf_result.total_energy)
-    ):
-        msg = "rhf_result contains non-finite orbital or energy values"
+
+    _require_finite_real_scalar(rhf_result.total_energy, "rhf_result.total_energy")
+    e_nuc_rhf = _require_finite_real_scalar(
+        rhf_result.nuclear_repulsion_energy,
+        "rhf_result.nuclear_repulsion_energy",
+    )
+    if abs(e_nuc_rhf - system.nuclear_repulsion_energy) > 1e-10:
+        msg = (
+            f"rhf_result.nuclear_repulsion_energy ({e_nuc_rhf:.12f}) does not match "
+            f"system.nuclear_repulsion_energy ({system.nuclear_repulsion_energy:.12f})"
+        )
         raise ValueError(msg)
+
+    mo_coeff = _as_real_f64_contiguous(rhf_result.mo_coefficients, "rhf_result.mo_coefficients")
+    eps_mo = _as_real_f64_contiguous(rhf_result.orbital_energies, "rhf_result.orbital_energies")
+    ovlp_rhf = _as_real_f64_contiguous(rhf_result.overlap_matrix, "rhf_result.overlap_matrix")
+    fock_rhf = _as_real_f64_contiguous(rhf_result.fock_matrix, "rhf_result.fock_matrix")
+
+    if mo_coeff.shape != (n_ao, n_mo):
+        msg = (
+            f"rhf_result.mo_coefficients shape {mo_coeff.shape} "
+            f"does not match (n_ao={n_ao}, n_mo={n_mo})"
+        )
+        raise ValueError(msg)
+    if eps_mo.shape != (n_mo,):
+        msg = (
+            f"rhf_result.orbital_energies shape {eps_mo.shape} "
+            f"does not match (n_mo={n_mo},)"
+        )
+        raise ValueError(msg)
+    if ovlp_rhf.shape != (n_ao, n_ao) or fock_rhf.shape != (n_ao, n_ao):
+        msg = (
+            f"rhf_result overlap_matrix and fock_matrix must have shape {(n_ao, n_ao)}"
+        )
+        raise ValueError(msg)
+    if not (np.all(np.isfinite(mo_coeff)) and np.all(np.isfinite(eps_mo))):
+        msg = "rhf_result contains non-finite orbital values"
+        raise ValueError(msg)
+    _check_matrix_finite_and_symmetric(ovlp_rhf, "rhf_result.overlap_matrix")
+    _check_matrix_finite_and_symmetric(fock_rhf, "rhf_result.fock_matrix")
+
+    s_diff = float(np.max(np.abs(ovlp_rhf - overlap_ref)))
+    if not np.isfinite(s_diff) or s_diff > 1e-10:
+        msg = (
+            f"rhf_result.overlap_matrix disagrees with system/basis overlap by {s_diff:.3e}"
+        )
+        raise ValueError(msg)
+    ortho_err = float(np.max(np.abs(mo_coeff.T @ overlap_ref @ mo_coeff - np.eye(n_mo))))
+    if not np.isfinite(ortho_err) or ortho_err > 1e-6:
+        msg = f"rhf_result.mo_coefficients are not S-orthonormal (max error {ortho_err:.3e})"
+        raise ValueError(msg)
+    return mo_coeff, eps_mo, _symmetrize_matrix(fock_rhf)
 
 
 def _ri_jk_response(b_tensor: np.ndarray, matrix_ao: np.ndarray) -> np.ndarray:
@@ -605,8 +803,11 @@ def _solve_cphf_zvector(
     z_pre = inv_diag * r
     p = z_pre.copy()
     rz_old = float(np.sum(r * z_pre))
+    if not np.isfinite(rz_old) or rz_old <= 0.0:
+        return x, res_max <= tol, 1, res_max
     converged = False
     iters = 0
+    res_true = res_max
 
     for it in range(1, max_iter + 1):
         iters = it
@@ -620,19 +821,30 @@ def _solve_cphf_zvector(
         r = r - alpha * ap
         res_max = float(np.max(np.abs(r)))
         if res_max <= tol:
-            converged = True
-            break
+            r_true = rhs - matvec(x)
+            res_true = float(np.max(np.abs(r_true)))
+            if res_true <= tol:
+                converged = True
+                break
+            # Residual drifted below tolerance while true residual did not: reset and continue.
+            r = r_true
+            z_pre = inv_diag * r
+            p = z_pre.copy()
+            rz_old = float(np.sum(r * z_pre))
+            if not np.isfinite(rz_old) or rz_old <= 0.0:
+                break
+            continue
         z_pre = inv_diag * r
         rz_new = float(np.sum(r * z_pre))
-        if not np.isfinite(rz_new) or rz_old == 0.0:
+        if not np.isfinite(rz_new) or rz_new <= 0.0:
             break
         p = z_pre + (rz_new / rz_old) * p
         rz_old = rz_new
 
-    # Recompute true residual to eliminate floating-point drift in reported norm.
-    r_true = rhs - matvec(x)
-    res_true = float(np.max(np.abs(r_true)))
-    converged = res_true <= tol
+    if not converged:
+        r_true = rhs - matvec(x)
+        res_true = float(np.max(np.abs(r_true)))
+        converged = res_true <= tol
     return x, converged, iters, res_true
 
 
@@ -824,8 +1036,7 @@ def run_rhf_gradient(
         aux_basis_mp2=None,
         spherical=spherical,
     )
-    if rhf_result is not None:
-        _validate_rhf_result_for_gradient(rhf_result, system, orb_basis)
+    overlap_exact = compute_overlap_matrix(orb_basis)
     if integrals is not None:
         if not isinstance(integrals, RIIntegrals):
             msg = f"integrals must be an RIIntegrals or None, got {type(integrals).__name__}"
@@ -833,22 +1044,34 @@ def run_rhf_gradient(
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
             raise ValueError(msg)
+        if abs(integrals.nuclear_repulsion_energy - system.nuclear_repulsion_energy) > 1e-10:
+            msg = "integrals.nuclear_repulsion_energy does not match system"
+            raise ValueError(msg)
+        ovlp_diff = float(np.max(np.abs(integrals.overlap - overlap_exact)))
+        if not np.isfinite(ovlp_diff) or ovlp_diff > 1e-10:
+            msg = f"integrals.overlap disagrees with system/basis overlap by {ovlp_diff:.3e}"
+            raise ValueError(msg)
 
     j2c_scf = compute_eri_2c_matrix(scf_aux)
-    factor_scf = _factorize_metric_2c(j2c_scf, lindep=lindep_val)
+    j2c_scf_sym = _symmetrize_matrix(j2c_scf)
+    factor_scf = _factorize_metric_2c(j2c_scf_sym, lindep=lindep_val)
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
         eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
-        b_scf = _build_b_from_factor(factor_scf, eri_3c_scf_raw)
+        factor_scf, b_scf = _build_b_from_factor(
+            j2c_scf_sym,
+            factor_scf,
+            eri_3c_scf_raw,
+            lindep=lindep_val,
+        )
         if rhf_result is None:
-            overlap = compute_overlap_matrix(orb_basis)
             kinetic = compute_kinetic_matrix(orb_basis)
             nuclear = compute_nuclear_matrix(
                 system.atomic_numbers, system.positions_bohr, orb_basis
             )
             ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
-                overlap,
+                overlap_exact,
                 kinetic,
                 nuclear,
                 system.nuclear_repulsion_energy,
@@ -875,12 +1098,16 @@ def run_rhf_gradient(
         else:
             rhf = rhf_result
     else:
-        if integrals.b_tensor.shape[0] != factor_scf.n_eff:
-            msg = (
-                f"integrals.b_tensor auxiliary dimension ({integrals.b_tensor.shape[0]}) "
-                f"does not match aux_basis effective dimension ({factor_scf.n_eff})"
-            )
-            raise ValueError(msg)
+        factor_scf = _verify_or_align_b_gauge(
+            integrals.b_tensor,
+            orb_basis,
+            scf_aux,
+            j2c_scf_sym,
+            factor_scf,
+            lindep=lindep_val,
+            screen_tol=screen_tol,
+            name="b_tensor",
+        )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
             eri_3c_scf_raw = compute_eri_3c_tensor(
@@ -898,13 +1125,21 @@ def run_rhf_gradient(
         else:
             rhf = rhf_result
 
+    c_mo, eps_mo, fock_ao = _validate_rhf_result_for_gradient(
+        rhf, system, orb_basis, overlap_exact
+    )
+    dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
+
     n_occ = rhf.n_occ
-    c_occ = np.ascontiguousarray(rhf.mo_coefficients[:, :n_occ], dtype=np.float64)
-    eps_occ = np.asarray(rhf.orbital_energies[:n_occ], dtype=np.float64)
+    c_occ = np.ascontiguousarray(c_mo[:, :n_occ], dtype=np.float64)
+    eps_occ = eps_mo[:n_occ]
     d_hf = 2.0 * (c_occ @ c_occ.T)
     d_hf = 0.5 * d_hf + 0.5 * d_hf.T
     w_hf = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_hf = 0.5 * w_hf + 0.5 * w_hf.T
+    if dropped_ao is not None:
+        w_hf = w_hf + dropped_ao.rhf_delta_w(fock_ao, d_hf)
+        w_hf = 0.5 * w_hf + 0.5 * w_hf.T
 
     gamma_3c, gamma_2c = _build_rhf_2e_densities(
         b_scf,
@@ -1014,11 +1249,16 @@ def run_rimp2_gradient(
         aux_basis_mp2=aux_basis_mp2,
         spherical=spherical,
     )
+    if integrals is not None and integrals.b_tensor_mp2 is not None and aux_basis_mp2 is None:
+        msg = (
+            "integrals contains a separate b_tensor_mp2 for split-aux MP2, "
+            "pass matching aux_basis_mp2 explicitly"
+        )
+        raise ValueError(msg)
     split_aux = mp2_aux_opt is not None and mp2_aux_opt.shells != scf_aux.shells
     mp2_aux = mp2_aux_opt if split_aux and mp2_aux_opt is not None else scf_aux
 
-    if rhf_result is not None:
-        _validate_rhf_result_for_gradient(rhf_result, system, orb_basis)
+    overlap_exact = compute_overlap_matrix(orb_basis)
     if integrals is not None:
         if not isinstance(integrals, RIIntegrals):
             msg = f"integrals must be an RIIntegrals or None, got {type(integrals).__name__}"
@@ -1026,23 +1266,35 @@ def run_rimp2_gradient(
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
             raise ValueError(msg)
+        if abs(integrals.nuclear_repulsion_energy - system.nuclear_repulsion_energy) > 1e-10:
+            msg = "integrals.nuclear_repulsion_energy does not match system"
+            raise ValueError(msg)
+        ovlp_diff = float(np.max(np.abs(integrals.overlap - overlap_exact)))
+        if not np.isfinite(ovlp_diff) or ovlp_diff > 1e-10:
+            msg = f"integrals.overlap disagrees with system/basis overlap by {ovlp_diff:.3e}"
+            raise ValueError(msg)
 
     # Factorize SCF aux metric and build B_scf.
     j2c_scf = compute_eri_2c_matrix(scf_aux)
-    factor_scf = _factorize_metric_2c(j2c_scf, lindep=lindep_val)
+    j2c_scf_sym = _symmetrize_matrix(j2c_scf)
+    factor_scf = _factorize_metric_2c(j2c_scf_sym, lindep=lindep_val)
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
         eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
-        b_scf = _build_b_from_factor(factor_scf, eri_3c_scf_raw)
+        factor_scf, b_scf = _build_b_from_factor(
+            j2c_scf_sym,
+            factor_scf,
+            eri_3c_scf_raw,
+            lindep=lindep_val,
+        )
         if rhf_result is None:
-            overlap = compute_overlap_matrix(orb_basis)
             kinetic = compute_kinetic_matrix(orb_basis)
             nuclear = compute_nuclear_matrix(
                 system.atomic_numbers, system.positions_bohr, orb_basis
             )
             ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
-                overlap,
+                overlap_exact,
                 kinetic,
                 nuclear,
                 system.nuclear_repulsion_energy,
@@ -1069,12 +1321,16 @@ def run_rimp2_gradient(
         else:
             rhf = rhf_result
     else:
-        if integrals.b_tensor.shape[0] != factor_scf.n_eff:
-            msg = (
-                f"integrals.b_tensor auxiliary dimension ({integrals.b_tensor.shape[0]}) "
-                f"does not match aux_basis effective dimension ({factor_scf.n_eff})"
-            )
-            raise ValueError(msg)
+        factor_scf = _verify_or_align_b_gauge(
+            integrals.b_tensor,
+            orb_basis,
+            scf_aux,
+            j2c_scf_sym,
+            factor_scf,
+            lindep=lindep_val,
+            screen_tol=screen_tol,
+            name="b_tensor",
+        )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
             eri_3c_scf_raw = compute_eri_3c_tensor(
@@ -1092,6 +1348,11 @@ def run_rimp2_gradient(
         else:
             rhf = rhf_result
 
+    c_mo, eps_mo, fock_ao = _validate_rhf_result_for_gradient(
+        rhf, system, orb_basis, overlap_exact
+    )
+    dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
+
     # Resolve frozen core orbital count.
     n_occ = rhf.n_occ
     n_mo = rhf.n_mo
@@ -1107,14 +1368,15 @@ def run_rimp2_gradient(
     n_virt = n_mo - n_occ
 
     # Build RHF gradient component first.
-    c_mo = np.ascontiguousarray(rhf.mo_coefficients, dtype=np.float64)
-    eps_mo = np.asarray(rhf.orbital_energies, dtype=np.float64)
     c_occ = c_mo[:, :n_occ]
     eps_occ = eps_mo[:n_occ]
     d_hf = 2.0 * (c_occ @ c_occ.T)
     d_hf = 0.5 * d_hf + 0.5 * d_hf.T
     w_hf = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_hf = 0.5 * w_hf + 0.5 * w_hf.T
+    if dropped_ao is not None:
+        w_hf = w_hf + dropped_ao.rhf_delta_w(fock_ao, d_hf)
+        w_hf = 0.5 * w_hf + 0.5 * w_hf.T
 
     gamma_3c_rhf, gamma_2c_rhf = _build_rhf_2e_densities(
         b_scf,
@@ -1132,6 +1394,7 @@ def run_rimp2_gradient(
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_rhf, n_atoms=system.n_atoms)
+    del gamma_3c_rhf, gamma_2c_rhf
     rhf_grad = g_nuc + g_1e_rhf + g_2e_rhf
 
     if n_occ_act == 0 or n_virt == 0:
@@ -1168,16 +1431,20 @@ def run_rimp2_gradient(
     # Factorize MP2 auxiliary metric and obtain B_mp2.
     if split_aux:
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
-        factor_mp2 = _factorize_metric_2c(j2c_mp2, lindep=lindep_val)
+        j2c_mp2_sym = _symmetrize_matrix(j2c_mp2)
+        factor_mp2 = _factorize_metric_2c(j2c_mp2_sym, lindep=lindep_val)
         eri_3c_mp2_raw: np.ndarray | None = None
         if integrals is not None and integrals.b_tensor_mp2 is not None:
-            if integrals.b_tensor_mp2.shape[0] != factor_mp2.n_eff:
-                msg = (
-                    f"integrals.b_tensor_mp2 auxiliary dimension "
-                    f"({integrals.b_tensor_mp2.shape[0]}) does not match "
-                    f"aux_basis_mp2 effective dimension ({factor_mp2.n_eff})"
-                )
-                raise ValueError(msg)
+            factor_mp2 = _verify_or_align_b_gauge(
+                integrals.b_tensor_mp2,
+                orb_basis,
+                mp2_aux,
+                j2c_mp2_sym,
+                factor_mp2,
+                lindep=lindep_val,
+                screen_tol=screen_tol,
+                name="b_tensor_mp2",
+            )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
                 eri_3c_mp2_raw = compute_eri_3c_tensor(
@@ -1187,7 +1454,12 @@ def run_rimp2_gradient(
             eri_3c_mp2_raw = compute_eri_3c_tensor(
                 orb_basis, mp2_aux, pair_screen_tol=screen_tol
             )
-            b_mp2 = _build_b_from_factor(factor_mp2, eri_3c_mp2_raw)
+            factor_mp2, b_mp2 = _build_b_from_factor(
+                j2c_mp2_sym,
+                factor_mp2,
+                eri_3c_mp2_raw,
+                lindep=lindep_val,
+            )
     else:
         factor_mp2 = factor_scf
         b_mp2 = b_scf
@@ -1252,23 +1524,23 @@ def run_rimp2_gradient(
     p2_vir = 0.5 * p2_vir + 0.5 * p2_vir.T
     e_corr = e_os + e_ss
 
-    # Build MP2 orbital Lagrangian intermediates X_{r, i} and Y_{r, a} in bounded P-chunks.
+    # Build MP2 AO-MO Lagrangian intermediates X_{u, i} and Y_{u, a} in bounded P-chunks.
     gamma_pia = np.ascontiguousarray(gamma_iap.transpose(2, 0, 1))  # (n_eff_mp2, n_occ_act, n_virt)
-    x_mo_act = np.zeros((n_mo, n_occ_act), dtype=np.float64)
-    y_mo_vir = np.zeros((n_mo, n_virt), dtype=np.float64)
+    x_ao_act = np.zeros((n_ao, n_occ_act), dtype=np.float64)
+    y_ao_vir = np.zeros((n_ao, n_virt), dtype=np.float64)
     p_blk = max(1, min(n_eff_mp2, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_mo)))
     for p0 in range(0, n_eff_mp2, p_blk):
         p1 = min(n_eff_mp2, p0 + p_blk)
         bp = p1 - p0
-        b_blk = b_mp2[p0:p1]
+        b_blk_2d = b_mp2[p0:p1].reshape(bp * n_ao, n_ao)
         g_blk = gamma_pia[p0:p1]
-        # Half-transform with C_mo once: tmp_pmu[p, r, v] = (C_mo^T @ B_p)[r, v].
-        tmp_pvu = (b_blk.reshape(bp * n_ao, n_ao) @ c_mo).reshape(bp, n_ao, n_mo)
-        tmp_pru = np.ascontiguousarray(tmp_pvu.transpose(0, 2, 1)).reshape(bp * n_mo, n_ao)
-        b_pra = (tmp_pru @ c_vir).reshape(bp, n_mo, n_virt)
-        b_pri = (tmp_pru @ c_act).reshape(bp, n_mo, n_occ_act)
-        x_mo_act += 2.0 * np.einsum("pra,pia->ri", b_pra, g_blk)
-        y_mo_vir += 2.0 * np.einsum("pri,pia->ra", b_pri, g_blk)
+        b_pua = (b_blk_2d @ c_vir).reshape(bp, n_ao, n_virt)
+        b_pui = (b_blk_2d @ c_act).reshape(bp, n_ao, n_occ_act)
+        x_ao_act += 2.0 * np.einsum("pua,pia->ui", b_pua, g_blk)
+        y_ao_vir += 2.0 * np.einsum("pui,pia->ua", b_pui, g_blk)
+
+    x_mo_act = c_mo.T @ x_ao_act
+    y_mo_vir = c_mo.T @ y_ao_vir
 
     # Assemble unrelaxed MO 1-RDM P^(2)_unrel (act-act, vir-vir, and frz-act when n_frozen > 0).
     p2_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
@@ -1329,6 +1601,17 @@ def run_rimp2_gradient(
     w2_mo[:n_occ, :n_occ] += 0.5 * w_oo_resp + 0.5 * w_oo_resp.T
 
     w2_ao = c_mo @ w2_mo @ c_mo.T
+    if dropped_ao is not None:
+        w2_ao = w2_ao + dropped_ao.mp2_delta_w(
+            fock_ao,
+            p_rel_ao,
+            g_p_rel_ao,
+            d_hf,
+            x_ao_act,
+            c_act,
+            y_ao_vir,
+            c_vir,
+        )
     w2_ao = 0.5 * w2_ao + 0.5 * w2_ao.T
 
     # Non-separable MP2 3-center and 2-center auxiliary densities on mp2_aux.
@@ -1407,15 +1690,18 @@ def run_rimp2_gradient(
             - contract_eri_2c_gradient(mp2_aux, gamma_2c_mp2, n_atoms=system.n_atoms)
         )
     else:
+        gamma_3c_scf_mp2 += gamma_3c_mp2
+        gamma_2c_scf_mp2 += gamma_2c_mp2
+        del gamma_3c_mp2, gamma_2c_mp2
         g_2e_mp2 = contract_eri_3c_gradient(
             orb_basis,
             scf_aux,
-            gamma_3c_scf_mp2 + gamma_3c_mp2,
+            gamma_3c_scf_mp2,
             pair_screen_tol=screen_tol,
             n_atoms=system.n_atoms,
         ) - contract_eri_2c_gradient(
             scf_aux,
-            gamma_2c_scf_mp2 + gamma_2c_mp2,
+            gamma_2c_scf_mp2,
             n_atoms=system.n_atoms,
         )
 
@@ -1561,6 +1847,9 @@ class QCForceTerm:
         energy_unit_norm, energy_scale = _energy_scale_from_hartree(energy_unit)
         unit_norm = unit.strip().lower()
         method_norm = method.strip().lower()
+        if method_norm == "rhf" and aux_basis_mp2 is not None:
+            msg = "aux_basis_mp2 cannot be specified when method='rhf'"
+            raise ValueError(msg)
 
         # Validate elements, charge, spin, and basis coverage upfront on a dummy line geometry.
         if isinstance(symbols_or_numbers, (str, bytes)):
@@ -1644,7 +1933,8 @@ class QCForceTerm:
         if cell is not None:
             msg = "QCForceTerm only supports isolated non-periodic molecules (cell must be None)"
             raise ValueError(msg)
-        pos_np = np.asarray(positions, dtype=np.float64)
+        raw_pos = _validate_real_numeric_positions(positions, "positions")
+        pos_np = np.asarray(raw_pos, dtype=np.float64)
         if pos_np.shape != (self.n_atoms, 3) or not np.all(np.isfinite(pos_np)):
             msg = f"positions must be finite with shape {(self.n_atoms, 3)}, got {pos_np.shape}"
             raise ValueError(msg)

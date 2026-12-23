@@ -26,6 +26,7 @@ from mlx_atomistic.qc._gto_kernels import (
 )
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp, n_cart
 from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.integrals import _as_real_f64_contiguous, _validate_basis_matches_system
 from mlx_atomistic.qc.molecule import MolecularSystem
 
 _ERI3C_GRAD_SCRATCH_CAP_BYTES = 64 << 20
@@ -384,101 +385,162 @@ def _collect_ao_pair_batch_grad(
     )
 
 
-def _build_pair_e3d_and_grad_bra(
+def _build_pair_e3d_and_grad_small(
     l_a: int,
     l_b: int,
     alpha_f: np.ndarray,
+    beta_f: np.ndarray,
     p: np.ndarray,
     pa: np.ndarray,
     pb: np.ndarray,
     *,
     spherical_a: bool,
     spherical_b: bool,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build both ``E_3d`` and bra-center derivative ``dE_3d/dA`` for a shell-pair chunk.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build ``E_3d`` and smaller-exponent center derivative ``dE_3d/d(A or B)``.
+
+    Differentiates the bra center ``A`` on primitives with ``alpha <= beta``
+    and the ket center ``B`` on primitives with ``alpha > beta`` to eliminate
+    catastrophic cancellation in ``2*alpha*E[i+1,j] - i*E[i-1,j]`` when
+    ``alpha >> beta``.
 
     Returns:
-        Tuple ``(e_3d, e_3d_dA)`` with shapes
-        ``(n_pairs, n_ab, n_tuv(l_a + l_b))`` and
-        ``(3, n_pairs, n_ab, n_tuv(l_a + l_b + 1))``.
+        Tuple ``(e_3d, e_3d_dsmall, mask_bra)`` where ``e_3d`` has shape
+        ``(n_pairs, n_ab, n_tuv(l_a + l_b))``, ``e_3d_dsmall`` has shape
+        ``(3, n_pairs, n_ab, n_tuv(l_a + l_b + 1))``, and ``mask_bra`` is a
+        boolean ``(n_pairs,)`` mask indicating where ``e_3d_dsmall`` holds
+        ``d/dA`` (``True``) versus ``d/dB`` (``False``).
     """
 
     n_pairs = p.shape[0]
     l_ab = l_a + l_b
+    exps_a = cart_exponents(l_a)
+    exps_b = cart_exponents(l_b)
+    na_c = len(exps_a)
+    nb_c = len(exps_b)
+    tuvs = _tuv_list(l_ab)
+    tuvs1 = _tuv_list(l_ab + 1)
+    n_tuv = len(tuvs)
+    n_tuv1 = len(tuvs1)
+
+    mask_bra = alpha_f <= beta_f
+    mask_ket = ~mask_bra
+    e_cart = np.zeros((na_c, nb_c, n_tuv, n_pairs), dtype=np.float64)
+    e_cart_ds = np.zeros((3, na_c, nb_c, n_tuv1, n_pairs), dtype=np.float64)
+
     with np.errstate(**_IGNORE_FP):
-        ex = _hermite_e_1d(l_a + 1, l_b, p, pa[:, 0], pb[:, 0])
-        ey = _hermite_e_1d(l_a + 1, l_b, p, pa[:, 1], pb[:, 1])
-        ez = _hermite_e_1d(l_a + 1, l_b, p, pa[:, 2], pb[:, 2])
+        if np.any(mask_bra):
+            p_a = p[mask_bra]
+            pa_a = pa[mask_bra]
+            pb_a = pb[mask_bra]
+            n_bra = p_a.shape[0]
+            ex = _hermite_e_1d(l_a + 1, l_b, p_a, pa_a[:, 0], pb_a[:, 0])
+            ey = _hermite_e_1d(l_a + 1, l_b, p_a, pa_a[:, 1], pb_a[:, 1])
+            ez = _hermite_e_1d(l_a + 1, l_b, p_a, pa_a[:, 2], pb_a[:, 2])
 
-        two_alpha = 2.0 * alpha_f
-        dx = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_pairs), dtype=np.float64)
-        dy = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_pairs), dtype=np.float64)
-        dz = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_pairs), dtype=np.float64)
-        for i in range(l_a + 1):
-            dx[i] = two_alpha * ex[i + 1]
-            dy[i] = two_alpha * ey[i + 1]
-            dz[i] = two_alpha * ez[i + 1]
-            if i >= 1:
-                fi = float(i)
-                dx[i] -= fi * ex[i - 1]
-                dy[i] -= fi * ey[i - 1]
-                dz[i] -= fi * ez[i - 1]
+            two_alpha = 2.0 * alpha_f[mask_bra]
+            dx = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_bra), dtype=np.float64)
+            dy = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_bra), dtype=np.float64)
+            dz = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_bra), dtype=np.float64)
+            for i in range(l_a + 1):
+                dx[i] = two_alpha * ex[i + 1]
+                dy[i] = two_alpha * ey[i + 1]
+                dz[i] = two_alpha * ez[i + 1]
+                if i >= 1:
+                    fi = float(i)
+                    dx[i] -= fi * ex[i - 1]
+                    dy[i] -= fi * ey[i - 1]
+                    dz[i] -= fi * ez[i - 1]
 
-        exps_a = cart_exponents(l_a)
-        exps_b = cart_exponents(l_b)
-        na_c = len(exps_a)
-        nb_c = len(exps_b)
-        tuvs = _tuv_list(l_ab)
-        tuvs1 = _tuv_list(l_ab + 1)
-        n_tuv = len(tuvs)
-        n_tuv1 = len(tuvs1)
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    mx, my, mz = ax + bx, ay + by, az + bz
+                    for it, (tx, ty, tz) in enumerate(tuvs):
+                        if tx <= mx and ty <= my and tz <= mz:
+                            e_cart[ia, ib, it, mask_bra] = (
+                                ex[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
+                            )
+                    for it, (tx, ty, tz) in enumerate(tuvs1):
+                        if tx <= mx + 1 and ty <= my and tz <= mz:
+                            e_cart_ds[0, ia, ib, it, mask_bra] = (
+                                dx[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
+                            )
+                        if tx <= mx and ty <= my + 1 and tz <= mz:
+                            e_cart_ds[1, ia, ib, it, mask_bra] = (
+                                ex[ax, bx, tx] * dy[ay, by, ty] * ez[az, bz, tz]
+                            )
+                        if tx <= mx and ty <= my and tz <= mz + 1:
+                            e_cart_ds[2, ia, ib, it, mask_bra] = (
+                                ex[ax, bx, tx] * ey[ay, by, ty] * dz[az, bz, tz]
+                            )
 
-        e_cart = np.zeros((na_c, nb_c, n_tuv, n_pairs), dtype=np.float64)
-        e_cart_da = np.zeros((3, na_c, nb_c, n_tuv1, n_pairs), dtype=np.float64)
-        for ia, (ax, ay, az) in enumerate(exps_a):
-            for ib, (bx, by, bz) in enumerate(exps_b):
-                mx, my, mz = ax + bx, ay + by, az + bz
-                for it, (tx, ty, tz) in enumerate(tuvs):
-                    if tx <= mx and ty <= my and tz <= mz:
-                        e_cart[ia, ib, it] = (
-                            ex[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
-                        )
-                for it, (tx, ty, tz) in enumerate(tuvs1):
-                    if tx <= mx + 1 and ty <= my and tz <= mz:
-                        e_cart_da[0, ia, ib, it] = (
-                            dx[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
-                        )
-                    if tx <= mx and ty <= my + 1 and tz <= mz:
-                        e_cart_da[1, ia, ib, it] = (
-                            ex[ax, bx, tx] * dy[ay, by, ty] * ez[az, bz, tz]
-                        )
-                    if tx <= mx and ty <= my and tz <= mz + 1:
-                        e_cart_da[2, ia, ib, it] = (
-                            ex[ax, bx, tx] * ey[ay, by, ty] * dz[az, bz, tz]
-                        )
+        if np.any(mask_ket):
+            p_k = p[mask_ket]
+            pa_k = pa[mask_ket]
+            pb_k = pb[mask_ket]
+            n_ket = p_k.shape[0]
+            ex = _hermite_e_1d(l_a, l_b + 1, p_k, pa_k[:, 0], pb_k[:, 0])
+            ey = _hermite_e_1d(l_a, l_b + 1, p_k, pa_k[:, 1], pb_k[:, 1])
+            ez = _hermite_e_1d(l_a, l_b + 1, p_k, pa_k[:, 2], pb_k[:, 2])
+
+            two_beta = 2.0 * beta_f[mask_ket]
+            dx = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_ket), dtype=np.float64)
+            dy = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_ket), dtype=np.float64)
+            dz = np.empty((l_a + 1, l_b + 1, l_ab + 2, n_ket), dtype=np.float64)
+            for j in range(l_b + 1):
+                dx[:, j] = two_beta * ex[:, j + 1]
+                dy[:, j] = two_beta * ey[:, j + 1]
+                dz[:, j] = two_beta * ez[:, j + 1]
+                if j >= 1:
+                    fj = float(j)
+                    dx[:, j] -= fj * ex[:, j - 1]
+                    dy[:, j] -= fj * ey[:, j - 1]
+                    dz[:, j] -= fj * ez[:, j - 1]
+
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    mx, my, mz = ax + bx, ay + by, az + bz
+                    for it, (tx, ty, tz) in enumerate(tuvs):
+                        if tx <= mx and ty <= my and tz <= mz:
+                            e_cart[ia, ib, it, mask_ket] = (
+                                ex[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
+                            )
+                    for it, (tx, ty, tz) in enumerate(tuvs1):
+                        if tx <= mx + 1 and ty <= my and tz <= mz:
+                            e_cart_ds[0, ia, ib, it, mask_ket] = (
+                                dx[ax, bx, tx] * ey[ay, by, ty] * ez[az, bz, tz]
+                            )
+                        if tx <= mx and ty <= my + 1 and tz <= mz:
+                            e_cart_ds[1, ia, ib, it, mask_ket] = (
+                                ex[ax, bx, tx] * dy[ay, by, ty] * ez[az, bz, tz]
+                            )
+                        if tx <= mx and ty <= my and tz <= mz + 1:
+                            e_cart_ds[2, ia, ib, it, mask_ket] = (
+                                ex[ax, bx, tx] * ey[ay, by, ty] * dz[az, bz, tz]
+                            )
 
         e_cur = e_cart
-        da_cur = e_cart_da
+        ds_cur = e_cart_ds
         if spherical_a and l_a >= 2:
             ca = cart_to_sph_matrix(l_a)
             e_cur = np.tensordot(ca, e_cur, axes=([1], [0]))
-            da_cur = np.tensordot(ca, da_cur, axes=([1], [1])).transpose(1, 0, 2, 3, 4)
+            ds_cur = np.tensordot(ca, ds_cur, axes=([1], [1])).transpose(1, 0, 2, 3, 4)
         if spherical_b and l_b >= 2:
             cb = cart_to_sph_matrix(l_b)
             e_cur = np.tensordot(cb, e_cur, axes=([1], [1])).transpose(1, 0, 2, 3)
-            da_cur = np.tensordot(cb, da_cur, axes=([1], [2])).transpose(1, 2, 0, 3, 4)
+            ds_cur = np.tensordot(cb, ds_cur, axes=([1], [2])).transpose(1, 2, 0, 3, 4)
 
         n_fa, n_fb = e_cur.shape[0], e_cur.shape[1]
         e_3d = np.ascontiguousarray(
             e_cur.reshape(n_fa * n_fb, n_tuv, n_pairs).transpose(2, 0, 1)
         )
-        e_3d_da = np.ascontiguousarray(
-            da_cur.reshape(3, n_fa * n_fb, n_tuv1, n_pairs).transpose(0, 3, 1, 2)
+        e_3d_ds = np.ascontiguousarray(
+            ds_cur.reshape(3, n_fa * n_fb, n_tuv1, n_pairs).transpose(0, 3, 1, 2)
         )
 
     _check_finite_array(e_3d, "hermite_e3d")
-    _check_finite_array(e_3d_da, "hermite_e3d_grad")
-    return e_3d, e_3d_da
+    _check_finite_array(e_3d_ds, "hermite_e3d_grad")
+    return e_3d, e_3d_ds, mask_bra
 
 
 def nuclear_repulsion_gradient(system: MolecularSystem) -> np.ndarray:
@@ -507,10 +569,10 @@ def nuclear_repulsion_gradient(system: MolecularSystem) -> np.ndarray:
     iu, ju = np.triu_indices(n_atoms, k=1)
     with np.errstate(**_IGNORE_FP):
         deltas = coords[iu] - coords[ju]
-        r2 = np.sum(deltas * deltas, axis=1)
-        dists = np.sqrt(r2)
-        inv_r3 = 1.0 / (r2 * dists)
-        pair_grad = -(z[iu] * z[ju] * inv_r3)[:, None] * deltas
+        dists = np.linalg.norm(deltas, axis=1)
+        unit = deltas / dists[:, None]
+        mag = (z[iu] * z[ju] / dists) / dists
+        pair_grad = -mag[:, None] * unit
     _check_finite_array(pair_grad, "nuclear_repulsion_gradient")
     np.add.at(grad, iu, pair_grad)
     np.add.at(grad, ju, -pair_grad)
@@ -526,9 +588,9 @@ def _eval_overlap_grad_bucket(
     *,
     spherical: bool,
 ) -> tuple[list[tuple[int, int]], np.ndarray]:
-    """Evaluate bra-center overlap derivatives ``(n_sp, 3, n_fa, n_fb)`` for one ``(l_a, l_b)``."""
+    """Evaluate bra-center overlap derivatives ``(n_sp, 3, n_fa, n_fb)`` without cancellation."""
 
-    kept, starts, alpha_all, _, p, _, pa, pb, k_ab, c_ab = _collect_ao_pair_batch_grad(
+    kept, starts, alpha_all, beta_all, p, _, pa, pb, k_ab, c_ab = _collect_ao_pair_batch_grad(
         subs,
         pairs,
         l_a,
@@ -538,34 +600,70 @@ def _eval_overlap_grad_bucket(
     if not kept:
         return [], np.empty((0, 3, 0, 0), dtype=np.float64)
 
-    with np.errstate(**_IGNORE_FP):
-        ex = _hermite_e_1d(l_a + 1, l_b, p, pa[:, 0], pb[:, 0])[:, :, 0, :]
-        ey = _hermite_e_1d(l_a + 1, l_b, p, pa[:, 1], pb[:, 1])[:, :, 0, :]
-        ez = _hermite_e_1d(l_a + 1, l_b, p, pa[:, 2], pb[:, 2])[:, :, 0, :]
-        pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
-        two_alpha = 2.0 * alpha_all
+    exps_a = cart_exponents(l_a)
+    exps_b = cart_exponents(l_b)
+    na_c, nb_c = len(exps_a), len(exps_b)
+    ds_prim = np.empty((p.shape[0], 3, na_c, nb_c), dtype=np.float64)
 
-        exps_a = cart_exponents(l_a)
-        exps_b = cart_exponents(l_b)
-        na_c, nb_c = len(exps_a), len(exps_b)
-        ds_prim = np.empty((p.shape[0], 3, na_c, nb_c), dtype=np.float64)
-        for ia, (ax, ay, az) in enumerate(exps_a):
-            for ib, (bx, by, bz) in enumerate(exps_b):
-                sx = ex[ax, bx]
-                sy = ey[ay, by]
-                sz = ez[az, bz]
-                dsx = two_alpha * ex[ax + 1, bx]
-                if ax >= 1:
-                    dsx = dsx - float(ax) * ex[ax - 1, bx]
-                dsy = two_alpha * ey[ay + 1, by]
-                if ay >= 1:
-                    dsy = dsy - float(ay) * ey[ay - 1, by]
-                dsz = two_alpha * ez[az + 1, bz]
-                if az >= 1:
-                    dsz = dsz - float(az) * ez[az - 1, bz]
-                ds_prim[:, 0, ia, ib] = pref * dsx * sy * sz
-                ds_prim[:, 1, ia, ib] = pref * sx * dsy * sz
-                ds_prim[:, 2, ia, ib] = pref * sx * sy * dsz
+    with np.errstate(**_IGNORE_FP):
+        pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
+        mask_ket = alpha_all >= beta_all
+
+        if np.any(mask_ket):
+            p_k = p[mask_ket]
+            pa_k = pa[mask_ket]
+            pb_k = pb[mask_ket]
+            pref_k = pref[mask_ket]
+            two_beta = 2.0 * beta_all[mask_ket]
+            ex_k = _hermite_e_1d(l_a, l_b + 1, p_k, pa_k[:, 0], pb_k[:, 0])[:, :, 0, :]
+            ey_k = _hermite_e_1d(l_a, l_b + 1, p_k, pa_k[:, 1], pb_k[:, 1])[:, :, 0, :]
+            ez_k = _hermite_e_1d(l_a, l_b + 1, p_k, pa_k[:, 2], pb_k[:, 2])[:, :, 0, :]
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    sx = ex_k[ax, bx]
+                    sy = ey_k[ay, by]
+                    sz = ez_k[az, bz]
+                    dsx = two_beta * ex_k[ax, bx + 1]
+                    if bx >= 1:
+                        dsx = dsx - float(bx) * ex_k[ax, bx - 1]
+                    dsy = two_beta * ey_k[ay, by + 1]
+                    if by >= 1:
+                        dsy = dsy - float(by) * ey_k[ay, by - 1]
+                    dsz = two_beta * ez_k[az, bz + 1]
+                    if bz >= 1:
+                        dsz = dsz - float(bz) * ez_k[az, bz - 1]
+                    # Negate ket derivative to obtain bra derivative (dS/dA = -dS/dB).
+                    ds_prim[mask_ket, 0, ia, ib] = -pref_k * dsx * sy * sz
+                    ds_prim[mask_ket, 1, ia, ib] = -pref_k * sx * dsy * sz
+                    ds_prim[mask_ket, 2, ia, ib] = -pref_k * sx * sy * dsz
+
+        mask_bra = ~mask_ket
+        if np.any(mask_bra):
+            p_b = p[mask_bra]
+            pa_b = pa[mask_bra]
+            pb_b = pb[mask_bra]
+            pref_b = pref[mask_bra]
+            two_alpha = 2.0 * alpha_all[mask_bra]
+            ex_b = _hermite_e_1d(l_a + 1, l_b, p_b, pa_b[:, 0], pb_b[:, 0])[:, :, 0, :]
+            ey_b = _hermite_e_1d(l_a + 1, l_b, p_b, pa_b[:, 1], pb_b[:, 1])[:, :, 0, :]
+            ez_b = _hermite_e_1d(l_a + 1, l_b, p_b, pa_b[:, 2], pb_b[:, 2])[:, :, 0, :]
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    sx = ex_b[ax, bx]
+                    sy = ey_b[ay, by]
+                    sz = ez_b[az, bz]
+                    dsx = two_alpha * ex_b[ax + 1, bx]
+                    if ax >= 1:
+                        dsx = dsx - float(ax) * ex_b[ax - 1, bx]
+                    dsy = two_alpha * ey_b[ay + 1, by]
+                    if ay >= 1:
+                        dsy = dsy - float(ay) * ey_b[ay - 1, by]
+                    dsz = two_alpha * ez_b[az + 1, bz]
+                    if az >= 1:
+                        dsz = dsz - float(az) * ez_b[az - 1, bz]
+                    ds_prim[mask_bra, 0, ia, ib] = pref_b * dsx * sy * sz
+                    ds_prim[mask_bra, 1, ia, ib] = pref_b * sx * dsy * sz
+                    ds_prim[mask_bra, 2, ia, ib] = pref_b * sx * sy * dsz
 
         ds_shell = np.add.reduceat(ds_prim, starts, axis=0)
         ds_shell = _transform_2d_block(
@@ -610,16 +708,15 @@ def _eval_kinetic_grad_bucket(
 
         if np.any(mask_ket):
             p_k = p[mask_ket]
-            alpha_k = alpha_all[mask_ket]
             beta_k = beta_all[mask_ket]
             pa_k = pa[mask_ket]
             pb_k = pb[mask_ket]
             pref_k = pref[mask_ket]
-            two_alpha_k = 2.0 * alpha_k
+            two_beta_k = 2.0 * beta_k
             two_beta_sq = 2.0 * beta_k * beta_k
-            ex_k = _hermite_e_1d(l_a + 1, l_b + 2, p_k, pa_k[:, 0], pb_k[:, 0])[:, :, 0, :]
-            ey_k = _hermite_e_1d(l_a + 1, l_b + 2, p_k, pa_k[:, 1], pb_k[:, 1])[:, :, 0, :]
-            ez_k = _hermite_e_1d(l_a + 1, l_b + 2, p_k, pa_k[:, 2], pb_k[:, 2])[:, :, 0, :]
+            ex_k = _hermite_e_1d(l_a, l_b + 3, p_k, pa_k[:, 0], pb_k[:, 0])[:, :, 0, :]
+            ey_k = _hermite_e_1d(l_a, l_b + 3, p_k, pa_k[:, 1], pb_k[:, 1])[:, :, 0, :]
+            ez_k = _hermite_e_1d(l_a, l_b + 3, p_k, pa_k[:, 2], pb_k[:, 2])[:, :, 0, :]
 
             def _t1_ket(e1d: np.ndarray, a_idx: int, b_idx: int) -> np.ndarray:
                 val = beta_k * (2 * b_idx + 1) * e1d[a_idx, b_idx] - two_beta_sq * e1d[
@@ -635,28 +732,29 @@ def _eval_kinetic_grad_bucket(
                     tx = _t1_ket(ex_k, ax, bx)
                     ty = _t1_ket(ey_k, ay, by)
                     tz = _t1_ket(ez_k, az, bz)
-                    dsx = two_alpha_k * ex_k[ax + 1, bx]
-                    dtx = two_alpha_k * _t1_ket(ex_k, ax + 1, bx)
-                    if ax >= 1:
-                        dsx = dsx - float(ax) * ex_k[ax - 1, bx]
-                        dtx = dtx - float(ax) * _t1_ket(ex_k, ax - 1, bx)
-                    dsy = two_alpha_k * ey_k[ay + 1, by]
-                    dty = two_alpha_k * _t1_ket(ey_k, ay + 1, by)
-                    if ay >= 1:
-                        dsy = dsy - float(ay) * ey_k[ay - 1, by]
-                        dty = dty - float(ay) * _t1_ket(ey_k, ay - 1, by)
-                    dsz = two_alpha_k * ez_k[az + 1, bz]
-                    dtz = two_alpha_k * _t1_ket(ez_k, az + 1, bz)
-                    if az >= 1:
-                        dsz = dsz - float(az) * ez_k[az - 1, bz]
-                        dtz = dtz - float(az) * _t1_ket(ez_k, az - 1, bz)
-                    dt_prim[mask_ket, 0, ia, ib] = pref_k * (
+                    dsx = two_beta_k * ex_k[ax, bx + 1]
+                    dtx = two_beta_k * _t1_ket(ex_k, ax, bx + 1)
+                    if bx >= 1:
+                        dsx = dsx - float(bx) * ex_k[ax, bx - 1]
+                        dtx = dtx - float(bx) * _t1_ket(ex_k, ax, bx - 1)
+                    dsy = two_beta_k * ey_k[ay, by + 1]
+                    dty = two_beta_k * _t1_ket(ey_k, ay, by + 1)
+                    if by >= 1:
+                        dsy = dsy - float(by) * ey_k[ay, by - 1]
+                        dty = dty - float(by) * _t1_ket(ey_k, ay, by - 1)
+                    dsz = two_beta_k * ez_k[az, bz + 1]
+                    dtz = two_beta_k * _t1_ket(ez_k, az, bz + 1)
+                    if bz >= 1:
+                        dsz = dsz - float(bz) * ez_k[az, bz - 1]
+                        dtz = dtz - float(bz) * _t1_ket(ez_k, az, bz - 1)
+                    # Negate ket derivative to obtain bra derivative (dT/dA = -dT/dB).
+                    dt_prim[mask_ket, 0, ia, ib] = -pref_k * (
                         dtx * sy * sz + dsx * ty * sz + dsx * sy * tz
                     )
-                    dt_prim[mask_ket, 1, ia, ib] = pref_k * (
+                    dt_prim[mask_ket, 1, ia, ib] = -pref_k * (
                         tx * dsy * sz + sx * dty * sz + sx * dsy * tz
                     )
-                    dt_prim[mask_ket, 2, ia, ib] = pref_k * (
+                    dt_prim[mask_ket, 2, ia, ib] = -pref_k * (
                         tx * sy * dsz + sx * ty * dsz + sx * sy * dtz
                     )
 
@@ -743,6 +841,7 @@ def compute_1e_gradient_matrices(
         float64 atomic units.
     """
 
+    _validate_basis_matches_system(system, basis, "basis")
     subs = _expand_basis_grad(basis)
     n_atoms = system.n_atoms
     n_ao = basis.n_ao
@@ -819,16 +918,17 @@ def compute_1e_gradient_matrices(
                 pp_est += n_pp
                 sp_idx += 1
 
-            kept, starts, alpha_all, _, p, p_pos, pa, pb, k_ab, c_ab = (
+            kept, starts, alpha_all, beta_all, p, p_pos, pa, pb, k_ab, c_ab = (
                 _collect_ao_pair_batch_grad(subs, chunk_pairs, l_a, l_b, screen_tol=0.0)
             )
             if not kept:
                 continue
             n_p = p.shape[0]
-            e_3d, e_3d_da = _build_pair_e3d_and_grad_bra(
+            e_3d, e_3d_ds, mask_bra = _build_pair_e3d_and_grad_small(
                 l_a,
                 l_b,
                 alpha_all,
+                beta_all,
                 p,
                 pa,
                 pb,
@@ -841,6 +941,7 @@ def compute_1e_gradient_matrices(
             # Accumulate sum_C (-Z_C) R^0(p, P - C) and per-nucleus +Z_C R^0_{t+e_g}.
             r_nuc_sum = np.zeros((n_tuv1, n_p), dtype=np.float64)
             dv_c_shell = np.zeros((len(kept), n_atoms, 3, n_fa, n_fb), dtype=np.float64)
+            dv_c_sum_prim = np.zeros((3, n_p, n_fa, n_fb), dtype=np.float64)
             atom_chunk = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // max(1, 24 * n_tuv1 * n_p))
             for a0 in range(0, n_atoms, atom_chunk):
                 a1 = min(n_atoms, a0 + atom_chunk)
@@ -861,13 +962,19 @@ def compute_1e_gradient_matrices(
                             e_3d,
                             r_weighted,
                         ).reshape(n_p, n_fa, n_fb, ba)
+                        dv_c_sum_prim[axis] += np.sum(v_hf_prim, axis=3)
                         v_hf_sh = np.add.reduceat(v_hf_prim, starts, axis=0)
                         dv_c_shell[:, a0:a1, axis, :, :] = v_hf_sh.transpose(0, 3, 1, 2)
 
             with np.errstate(**_IGNORE_FP):
                 r_nuc_sum *= pref[None, :]
-                dv_a_prim = np.einsum("gpmt,tp->gpm", e_3d_da, r_nuc_sum).reshape(
+                dv_small_prim = np.einsum("gpmt,tp->gpm", e_3d_ds, r_nuc_sum).reshape(
                     3, n_p, n_fa, n_fb
+                )
+                dv_a_prim = np.where(
+                    mask_bra[None, :, None, None],
+                    dv_small_prim,
+                    -(dv_small_prim + dv_c_sum_prim),
                 )
                 dv_a_shell = np.add.reduceat(dv_a_prim, starts, axis=1).transpose(1, 0, 2, 3)
 
@@ -920,19 +1027,19 @@ def contract_1e_gradients(
         Hartree/bohr.
     """
 
+    _validate_basis_matches_system(system, basis, "basis")
     subs = _expand_basis_grad(basis)
     n_atoms = system.n_atoms
     n_ao = basis.n_ao
-    d_mat = np.ascontiguousarray(0.5 * density + 0.5 * density.T, dtype=np.float64)
-    w_mat = np.ascontiguousarray(
-        0.5 * energy_weighted_density + 0.5 * energy_weighted_density.T,
-        dtype=np.float64,
-    )
-    if d_mat.shape != (n_ao, n_ao) or w_mat.shape != (n_ao, n_ao):
+    d_raw = _as_real_f64_contiguous(density, "density")
+    w_raw = _as_real_f64_contiguous(energy_weighted_density, "energy_weighted_density")
+    if d_raw.shape != (n_ao, n_ao) or w_raw.shape != (n_ao, n_ao):
         msg = f"density and energy_weighted_density must have shape {(n_ao, n_ao)}"
         raise ValueError(msg)
-    _check_finite_array(d_mat, "density")
-    _check_finite_array(w_mat, "energy_weighted_density")
+    _check_finite_array(d_raw, "density")
+    _check_finite_array(w_raw, "energy_weighted_density")
+    d_mat = np.ascontiguousarray(0.5 * d_raw + 0.5 * d_raw.T, dtype=np.float64)
+    w_mat = np.ascontiguousarray(0.5 * w_raw + 0.5 * w_raw.T, dtype=np.float64)
 
     grad = np.zeros((n_atoms, 3), dtype=np.float64)
     z_arr = np.asarray(system.atomic_numbers, dtype=np.float64)
@@ -995,17 +1102,18 @@ def contract_1e_gradients(
                 pp_est += n_pp
                 sp_idx += 1
 
-            kept, starts, alpha_all, _, p, p_pos, pa, pb, k_ab, c_ab = (
+            kept, starts, alpha_all, beta_all, p, p_pos, pa, pb, k_ab, c_ab = (
                 _collect_ao_pair_batch_grad(subs, chunk_pairs, l_a, l_b, screen_tol=0.0)
             )
             if not kept:
                 continue
             n_p = p.shape[0]
             n_sp = len(kept)
-            e_3d, e_3d_da = _build_pair_e3d_and_grad_bra(
+            e_3d, e_3d_ds, mask_bra = _build_pair_e3d_and_grad_small(
                 l_a,
                 l_b,
                 alpha_all,
+                beta_all,
                 p,
                 pa,
                 pb,
@@ -1028,10 +1136,10 @@ def contract_1e_gradients(
 
             with np.errstate(**_IGNORE_FP):
                 pref = (2.0 * math.pi / p) * k_ab * c_ab
-                # Contract density into E_3d and dE_3d/dA along the AO-pair axis once.
+                # Contract density into E_3d and dE_3d/d(small) along the AO-pair axis once.
                 ed_prim = np.einsum("pm,pmt->pt", d_prim, e_3d) * pref[:, None]  # (n_p, n_tuv)
-                eda_prim = (
-                    np.einsum("pm,gpmt->gpt", d_prim, e_3d_da) * pref[None, :, None]
+                eds_prim = (
+                    np.einsum("pm,gpmt->gpt", d_prim, e_3d_ds) * pref[None, :, None]
                 )  # (3, n_p, n_tuv1)
 
             r_nuc_sum = np.zeros((n_tuv1, n_p), dtype=np.float64)
@@ -1053,7 +1161,12 @@ def contract_1e_gradients(
                         g_c_sum_per_prim[:, axis] += np.sum(contrib_pa, axis=1)
 
             with np.errstate(**_IGNORE_FP):
-                g_a_prim = np.einsum("gpt,tp->pg", eda_prim, r_nuc_sum)  # (n_p, 3)
+                g_small_prim = np.einsum("gpt,tp->pg", eds_prim, r_nuc_sum)  # (n_p, 3)
+                g_a_prim = np.where(
+                    mask_bra[:, None],
+                    g_small_prim,
+                    -(g_small_prim + g_c_sum_per_prim),
+                )
             g_a_sh = np.add.reduceat(g_a_prim, starts, axis=0)  # (n_sp, 3)
             g_c_sh = np.add.reduceat(g_c_sum_per_prim, starts, axis=0)  # (n_sp, 3)
             g_b_sh = -(g_a_sh + g_c_sh)
@@ -1090,11 +1203,12 @@ def contract_eri_2c_gradient(
         msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
         raise ValueError(msg)
     n_aux = aux_basis.n_ao
-    g2 = np.ascontiguousarray(0.5 * gamma_2c + 0.5 * gamma_2c.T, dtype=np.float64)
-    if g2.shape != (n_aux, n_aux):
-        msg = f"gamma_2c must have shape {(n_aux, n_aux)}, got {g2.shape}"
+    g2_raw = _as_real_f64_contiguous(gamma_2c, "gamma_2c")
+    if g2_raw.shape != (n_aux, n_aux):
+        msg = f"gamma_2c must have shape {(n_aux, n_aux)}, got {g2_raw.shape}"
         raise ValueError(msg)
-    _check_finite_array(g2, "gamma_2c")
+    _check_finite_array(g2_raw, "gamma_2c")
+    g2 = np.ascontiguousarray(0.5 * g2_raw + 0.5 * g2_raw.T, dtype=np.float64)
 
     n_at = _resolve_n_atoms((aux_basis,), n_atoms)
     grad = np.zeros((n_at, 3), dtype=np.float64)
@@ -1273,7 +1387,7 @@ def contract_eri_3c_gradient(
 
     n_ao = basis.n_ao
     n_aux = aux_basis.n_ao
-    g3 = np.asarray(gamma_3c, dtype=np.float64)
+    g3 = _as_real_f64_contiguous(gamma_3c, "gamma_3c")
     if g3.shape != (n_aux, n_ao, n_ao):
         msg = f"gamma_3c must have shape {(n_aux, n_ao, n_ao)}, got {g3.shape}"
         raise ValueError(msg)
@@ -1309,7 +1423,7 @@ def contract_eri_3c_gradient(
             kept_all,
             starts_all,
             alpha_all,
-            _,
+            beta_all,
             p_all,
             p_pos_all,
             pa_all,
@@ -1342,6 +1456,7 @@ def contract_eri_3c_gradient(
             sp_starts = starts_all[sp0:sp1] - pp0
             chunk_kept = kept_all[sp0:sp1]
             alpha_c = alpha_all[pp0:pp1]
+            beta_c = beta_all[pp0:pp1]
             p_c = p_all[pp0:pp1]
             p_pos_c = p_pos_all[pp0:pp1]
             pa_c = pa_all[pp0:pp1]
@@ -1349,10 +1464,11 @@ def contract_eri_3c_gradient(
             with np.errstate(**_IGNORE_FP):
                 kc_ab = k_all[pp0:pp1] * c_all[pp0:pp1]
 
-            e_3d, e_3d_da = _build_pair_e3d_and_grad_bra(
+            e_3d, e_3d_ds, mask_bra = _build_pair_e3d_and_grad_small(
                 l_a,
                 l_b,
                 alpha_c,
+                beta_c,
                 p_c,
                 pa_c,
                 pb_c,
@@ -1407,19 +1523,16 @@ def contract_eri_3c_gradient(
                     exp_q = gq.exponents[qp0:qp1]
                     cen_q = gq.centers[qp0:qp1]
 
-                    # Gather weighted symmetric gamma_3c chunk: (n_sp, n_ab, n_fq, n_qsh).
+                    # Gather weighted symmetric gamma_3c chunk directly without full-AO copy.
                     g_chunk = np.empty((n_sp, n_ab, n_fq, n_qsh), dtype=np.float64)
-                    g_q_sub = g3[q_ao_idx]  # (n_qsh * n_fq, n_ao, n_ao)
                     for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
                         sa = ao_subs[ia_sh]
                         sb = ao_subs[ib_sh]
-                        blk_g = g_q_sub[
-                            :, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop
-                        ]
+                        blk_g = g3[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop]
                         blk_g_sym = 0.5 * (
                             blk_g
-                            + g_q_sub[
-                                :, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop
+                            + g3[
+                                q_ao_idx, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop
                             ].transpose(0, 2, 1)
                         )
                         weight = 1.0 if ia_sh == ib_sh else 2.0
@@ -1480,14 +1593,10 @@ def contract_eri_3c_gradient(
                             )
 
                         for axis in range(3):
-                            # Bra AO center derivative d/dA_axis:
-                            deri_bra_pp = np.matmul(e_3d_da[axis], r_for_bra).reshape(
+                            # Smaller-exponent AO center derivative (d/dA on mask_bra, d/dB else):
+                            deri_small_pp = np.matmul(e_3d_ds[axis], r_for_bra).reshape(
                                 n_pp, n_ab, n_fq, n_qp
                             )
-                            deri_bra_sp = np.add.reduceat(deri_bra_pp, sp_starts, axis=0)
-                            if n_qsh < n_qp:
-                                deri_bra_sp = np.add.reduceat(deri_bra_sp, q_rel_starts, axis=3)
-                            d_bra = np.einsum("smfq,smfq->sq", g_chunk, deri_bra_sp)
 
                             # Aux center derivative d/dC_Q_axis = -R_{tuv + e_axis}:
                             if aux_basis.spherical:
@@ -1514,9 +1623,18 @@ def contract_eri_3c_gradient(
                             deri_aux_pp = np.matmul(e_3d, r_for_aux).reshape(
                                 n_pp, n_ab, n_fq, n_qp
                             )
+                            deri_bra_pp = np.where(
+                                mask_bra[:, None, None, None],
+                                deri_small_pp,
+                                -(deri_small_pp + deri_aux_pp),
+                            )
+
+                            deri_bra_sp = np.add.reduceat(deri_bra_pp, sp_starts, axis=0)
                             deri_aux_sp = np.add.reduceat(deri_aux_pp, sp_starts, axis=0)
                             if n_qsh < n_qp:
+                                deri_bra_sp = np.add.reduceat(deri_bra_sp, q_rel_starts, axis=3)
                                 deri_aux_sp = np.add.reduceat(deri_aux_sp, q_rel_starts, axis=3)
+                            d_bra = np.einsum("smfq,smfq->sq", g_chunk, deri_bra_sp)
                             d_aux = np.einsum("smfq,smfq->sq", g_chunk, deri_aux_sp)
 
                             # Ket AO center derivative by exact translational invariance.
