@@ -15,6 +15,7 @@ from mlx_atomistic.md import (
     SimulationState,
     _attempt_barostat_move,
     _barostat_log_acceptance_probability,
+    _barostat_proposal,
     pressure_tensor,
     simulate_npt,
     simulate_nvt,
@@ -23,6 +24,7 @@ from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig
 from mlx_atomistic.protocols import validate_md_protocol_request
 from mlx_atomistic.topology import Topology
+from tests.helpers.metal import metal_device
 
 
 class _ZeroForceTerm:
@@ -1005,23 +1007,10 @@ def test_dynamic_cell_pme_plan_gpu_matches_cpu(monkeypatch):
             ),
         )
 
-    previous = mx.default_device()
-    cpu = mx.Device(mx.cpu, 0)
-    cpu_result = run(cpu)
-    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
-    try:
-        gpu = mx.Device(mx.gpu, 0)
-        gpu_result = run(gpu)
-        mx.eval(
-            gpu_result.final_state.positions,
-            gpu_result.final_state.forces,
-            gpu_result.potential_energy,
-        )
-    except Exception:  # noqa: BLE001 - any Metal load failure means skip.
-        mx.set_default_device(previous)
-        mx.set_default_stream(mx.new_stream(previous))
-        pytest.skip("Metal GPU unavailable")
-    try:
+    cpu_result = run(mx.Device(mx.cpu, 0))
+    # Only a missing Metal device skips this test. Any later error is a failure.
+    with metal_device(monkeypatch):
+        gpu_result = run(mx.Device(mx.gpu, 0))
         np.testing.assert_allclose(
             np.asarray(gpu_result.final_cell.matrix),
             np.asarray(cpu_result.final_cell.matrix),
@@ -1037,9 +1026,6 @@ def test_dynamic_cell_pme_plan_gpu_matches_cpu(monkeypatch):
             np.asarray(cpu_result.final_state.forces),
             atol=2.0e-5,
         )
-    finally:
-        mx.set_default_device(previous)
-        mx.set_default_stream(mx.new_stream(previous))
 
 
 def test_rejected_pme_moves_preserve_complete_plan_and_neighbor_state():
@@ -1384,6 +1370,90 @@ def test_barostat_acceptance_uses_molecule_count_and_proposal_ratio():
     assert four_molecules - two_molecules == pytest.approx(
         2.0 * np.log(1.1)
     )
+    # -3 (0.5 + 0.2 (11 - 10)) + 2 ln(1.1) + 0.25
+    assert two_molecules == pytest.approx(-1.6593796403913500, abs=1.0e-12)
+
+
+@pytest.mark.parametrize("mode", ["isotropic", "anisotropic", "membrane"])
+def test_barostat_moves_sample_the_ideal_gas_volume_distribution(mode):
+    """The proposals and the acceptance rule must sample p(V) = V^N exp(-P V / kT).
+
+    This is a gamma distribution with mean (N + 1) kT / P and variance
+    (N + 1) (kT / P)^2. The chain uses the barostat functions without a trajectory,
+    so it can be long.
+    """
+
+    molecules, temperature, pressure = 40, 2.0, 0.5
+    unit = temperature / pressure
+    barostat = MonteCarloBarostat(
+        pressure=pressure, temperature=temperature, mode=mode, max_log_volume_scale=0.3
+    )
+    rng = np.random.default_rng(91)
+    # A volume below the step of 14 units is an error, and its probability is 3e-9.
+    volume = (molecules + 1) * unit
+    volumes = np.empty(60_000)
+    for index in range(volumes.size):
+        proposal = _barostat_proposal(barostat, rng, volume=volume, volume_step=14.0 * unit)
+        candidate = volume * float(np.prod(proposal.scale_factors))
+        log_acceptance = _barostat_log_acceptance_probability(
+            delta_energy=0.0,
+            pressure=pressure,
+            old_volume=volume,
+            new_volume=candidate,
+            molecule_count=molecules,
+            beta=1.0 / temperature,
+            log_reverse_over_forward=proposal.log_reverse_over_forward,
+        )
+        if np.log(rng.random()) < log_acceptance:
+            volume = candidate
+        volumes[index] = volume
+    # One missing factor of V in the membrane move shifts the mean by 2.4 percent.
+    assert volumes.mean() == pytest.approx((molecules + 1) * unit, rel=0.011)
+    assert volumes.var() == pytest.approx((molecules + 1) * unit**2, rel=0.10)
+
+
+def test_npt_acceptance_includes_the_pressure_work_of_an_ideal_gas():
+    class ZeroForce:
+        supports_npt = True
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            return mx.sum(positions[:, 0] * 0.0), mx.zeros_like(positions)
+
+    pressure, temperature, boltzmann = 0.03, 1.5, 0.7
+    positions = np.random.default_rng(2).uniform(0.0, 8.0, size=(6, 3)).astype(np.float32)
+    result = simulate_npt(
+        positions,
+        np.zeros_like(positions),
+        cell=Cell.cubic(8.0),
+        force_terms=ZeroForce(),
+        # Three diatomic molecules move as rigid units.
+        molecule_ids=[0, 0, 1, 1, 2, 2],
+        config=SimulationConfig(
+            dt=0.001,
+            steps=12,
+            sample_interval=12,
+            diagnostic_interval=12,
+            boltzmann_constant=boltzmann,
+            pressure_diagnostics=False,
+        ),
+        thermostat=LangevinThermostat(temperature=temperature, friction=0.0, seed=1),
+        barostat=MonteCarloBarostat(
+            pressure=pressure, temperature=temperature, interval=1, seed=5
+        ),
+    )
+    history = result.barostat_metadata["proposal_history"]
+    assert len(history) == 12
+    largest_work = 0.0
+    for record in history:
+        old = record["old_volume"]
+        new = old * float(np.prod(record["scale_factors"]))
+        expected = -pressure * (new - old) / (boltzmann * temperature) + 3.0 * np.log(new / old)
+        # The cell is stored in FP32, which limits the volume to about 1e-6 of its value.
+        assert record["log_acceptance"] == pytest.approx(expected, abs=2.0e-4)
+        largest_work = max(largest_work, abs(pressure * (new - old)))
+    # The pressure work is far above the tolerance, so the comparison can see its sign.
+    assert largest_work > 0.02
 
 
 def test_protocol_gate_accepts_first_monte_carlo_npt_path():

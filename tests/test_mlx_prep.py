@@ -333,7 +333,6 @@ def test_build_mlx_system_matches_artifact_counts():
     assert len(terms) >= 1
 
 
-@pytest.mark.slow
 def test_tiny_prepared_system_runs_mlx_nvt(tmp_path: Path):
     from mlx_atomistic.io import load_npz_trajectory
     from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
@@ -514,7 +513,7 @@ def test_ligand_receptor_performance_profile_emits_aggregate_rows(tmp_path: Path
     assert rows[0]["constraint_max_iterations"] == 40
 
 
-@pytest.mark.slow
+@pytest.mark.slow  # takes 0.1 s warm, but 23 s when MLX has to compile its kernels
 def test_ligand_receptor_replicas_rerun_when_constraint_iterations_change(tmp_path: Path):
     from mlx_atomistic.io import load_npz_trajectory
     from mlx_atomistic.prep.replicas import run_ligand_receptor_replicas
@@ -740,7 +739,6 @@ def test_t4l_benzene_fixture_exports_complete_internal_smd_artifact(tmp_path: Pa
         load_prepared_mlx_artifact(tmp_path, require_production=True)
 
 
-@pytest.mark.slow
 def test_t4l_benzene_steered_run_writes_cv_trace(tmp_path: Path):
     from mlx_atomistic.prep.io import save_prepared_system
     from mlx_atomistic.prep.runner import run_steered_mlx
@@ -1032,6 +1030,42 @@ def test_import_amber_parity_fixture_preserves_phase2_terms():
     assert scaling["source"] == "standard_amber_fallback"
     assert scaling["electrostatic_scale_values"] == [round(1.0 / 1.2, 10)]
     assert scaling["lj_scale_values"] == [0.5]
+
+    # AMBER stores K in K (x - x0)^2 and kcal/mol. The runtime uses k / 2 (x - x0)^2 and
+    # kJ/mol, so k = 2 * 4.184 K. The ff96 values of K are 570, 340 and 434 for bonds and
+    # 50 and 30 for angles.
+    names = prepared.atom_names.tolist()
+    bonds = {
+        tuple(sorted((names[i], names[j]))): (float(k), float(length))
+        for (i, j), k, length in zip(
+            prepared.bonds, prepared.bond_k, prepared.bond_length, strict=True
+        )
+    }
+    assert bonds["C", "O"] == pytest.approx((4769.76, 1.229), rel=1.0e-6)
+    assert bonds["CA", "HA"] == pytest.approx((2845.12, 1.09), rel=1.0e-6)
+    assert bonds["H", "N"] == pytest.approx((3631.712, 1.01), rel=1.0e-6)
+    angles = {
+        (names[i], names[j], names[k]): (float(strength), float(theta))
+        for (i, j, k), strength, theta in zip(
+            prepared.angles, prepared.angle_k, prepared.angle_theta, strict=True
+        )
+    }
+    assert angles["HA", "CA", "CB"] == pytest.approx((418.4, 1.911136), rel=1.0e-6)
+    assert angles["C", "N", "H"] == pytest.approx((251.04, 2.094396), rel=1.0e-6)
+    # Torsions have no factor of one half. The barriers are 2.0 and 2.5 kcal/mol.
+    torsions = {
+        (tuple(names[atom] for atom in atoms), float(periodicity)): (float(k), float(phase))
+        for atoms, k, periodicity, phase in zip(
+            prepared.dihedrals,
+            prepared.dihedral_k,
+            prepared.dihedral_periodicity,
+            prepared.dihedral_phase,
+            strict=True,
+        )
+    }
+    amide = ("O", "C", "N", "H")
+    assert torsions[amide, 1.0] == pytest.approx((8.368, 0.0), rel=1.0e-6, abs=1.0e-6)
+    assert torsions[amide, 2.0] == pytest.approx((10.46, 3.141594), rel=1.0e-6)
 
 
 def test_import_amber_uses_topology_scee_scnb_for_14_exceptions(tmp_path: Path):
@@ -2509,6 +2543,33 @@ def test_import_charmm_psf_native_fixture_maps_supported_terms(tmp_path: Path):
     assert prepared.angles.shape == (3, 3)
     assert prepared.dihedrals.tolist() == [[1, 0, 2, 4]]
     assert prepared.urey_bradley_terms.tolist() == [[0, 2, 4]]
+    # CHARMM stores K in K (x - x0)^2 and kcal/mol, and angles in degrees. The runtime
+    # uses k = 2 * 4.184 K and radians. The parameter file has NH1-CT1 337.0 1.450 and
+    # CT1-HB1 309.0 1.111.
+    bonds = {
+        tuple(pair): (float(k), float(length))
+        for pair, k, length in zip(
+            prepared.bonds.tolist(), prepared.bond_k, prepared.bond_length, strict=True
+        )
+    }
+    assert bonds[0, 2] == pytest.approx((2820.016, 1.45), rel=1.0e-6)
+    assert bonds[2, 3] == pytest.approx((2585.712, 1.111), rel=1.0e-6)
+    angles = {
+        tuple(atoms): (float(k), float(theta))
+        for atoms, k, theta in zip(
+            prepared.angles.tolist(), prepared.angle_k, prepared.angle_theta, strict=True
+        )
+    }
+    # 50.0 110.0, 45.0 109.5 and 35.0 109.5.
+    assert angles[0, 2, 4] == pytest.approx((418.4, 1.9198622), rel=1.0e-6)
+    assert angles[0, 2, 6] == pytest.approx((376.56, 1.9111355), rel=1.0e-6)
+    assert angles[2, 6, 7] == pytest.approx((292.88, 1.9111355), rel=1.0e-6)
+    # 5.0 2.300 for the Urey-Bradley term and 0.200 3 180.0 for the torsion.
+    assert prepared.urey_bradley_k.tolist() == pytest.approx([41.84], rel=1.0e-6)
+    assert prepared.urey_bradley_distance.tolist() == pytest.approx([2.3], rel=1.0e-6)
+    assert prepared.dihedral_k.tolist() == pytest.approx([0.8368], rel=1.0e-6)
+    assert prepared.dihedral_periodicity.tolist() == [3.0]
+    assert prepared.dihedral_phase.tolist() == pytest.approx([3.1415927], rel=1.0e-6)
     assert prepared.charmm_cmap_terms.tolist() == [[0, 1, 2, 4, 1, 2, 4, 5]]
     assert prepared.charmm_cmap_grid_indices.tolist() == [0]
     assert prepared.charmm_cmap_grids.shape == (1, 4, 4)

@@ -2171,3 +2171,15 @@ def test_real_weight_gate_a_padding_invariance_metal(tmp_path: Path) -> None:
         assert mx.get_cache_memory() == 0
         mx.set_default_device(previous_device)
         mx.set_default_stream(mx.new_stream(previous_device))
+
+
+def test_edm_schedule_follows_the_karras_formula():
+    """sigma^(1/rho) must fall linearly from sigma_max to sigma_min (Karras 2022, eq. 5)."""
+
+    # With rho = 2, sigma_max = 81, sigma_min = 1 and five steps, the roots are 9, 7, 5, 3
+    # and 1. The data scale of 0.5 halves every value.
+    short = np.asarray(edm_sample_schedule(5, 1.0, 81.0, 0.5, rho=2))
+    np.testing.assert_allclose(short, [40.5, 24.5, 12.5, 4.5, 0.5, 0.0], rtol=1.0e-6)
+    # With rho = 7 the roots are 3, 2 and 1.
+    default = np.asarray(edm_sample_schedule(3, 1.0, 2187.0, 1.0))
+    np.testing.assert_allclose(default, [2187.0, 128.0, 1.0, 0.0], rtol=1.0e-6)

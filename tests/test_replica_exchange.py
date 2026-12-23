@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 import numpy as np
@@ -284,3 +284,33 @@ def test_temperature_remd_reuses_chunk_energies_and_skips_redundant_swap_evals()
             np.asarray(expected_forces),
             atol=1e-6,
         )
+
+
+def test_accepted_swaps_rescale_velocities_to_the_new_temperature():
+    """A state that moves from T = 1 to T = 4 must double its velocities."""
+
+    @dataclass(frozen=True)
+    class ZeroForce:
+        name: str = "zero"
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            return mx.sum(positions * 0.0), mx.zeros_like(positions)
+
+    cold = replace(_state(0.0), velocities=mx.array([[1.0, -2.0, 0.5]]))
+    hot = replace(_state(0.0), velocities=mx.array([[6.0, 2.0, -4.0]]))
+    result = simulate_replica_exchange(
+        [cold, hot],
+        ZeroForce(),
+        temperatures=[1.0, 4.0],
+        config=SimulationConfig(dt=0.001, steps=1, sample_interval=1, diagnostic_interval=1),
+        swap_interval=1,
+        thermostat_friction=0.0,
+        seed=7,
+    )
+    # Equal energies give an acceptance probability of one.
+    assert result.accepted_swaps == 1
+    np.testing.assert_array_equal(np.asarray(result.state_index_history[-1]), [1, 0])
+    at_cold, at_hot = (np.asarray(state.velocities) for state in result.replica_states)
+    np.testing.assert_allclose(at_cold, [[3.0, 1.0, -2.0]], rtol=1.0e-6)
+    np.testing.assert_allclose(at_hot, [[2.0, -4.0, 1.0]], rtol=1.0e-6)

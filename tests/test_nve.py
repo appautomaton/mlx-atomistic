@@ -1,5 +1,8 @@
+import mlx.core as mx
 import numpy as np
+import pytest
 
+from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
 from mlx_atomistic.md import LennardJonesPotential, SimulationConfig, simulate, simulate_nve
@@ -134,3 +137,28 @@ def test_dynamic_neighbor_nve_matches_static_neighbor_for_short_run():
     )
     assert np.array(dynamic.max_energy_drift) < 1e-4
     assert int(np.array(dynamic.rebuild_count)[-1]) == 1
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+def test_temperature_counts_the_free_degrees_of_freedom(constrained):
+    """T = 2 K / (g k), where g leaves out the center of mass and each constraint."""
+
+    class ZeroForce:
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            return mx.sum(positions[:, 0] * 0.0), mx.zeros_like(positions)
+
+    # The atoms move along z and the constrained bond lies along x, so the constraint
+    # does no work. K = (1 * 9 + 2 * 1 + 1 * 1) / 2 = 6.
+    result = simulate_nve(
+        np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 3.0, 0.0]], dtype=np.float32),
+        np.array([[0.0, 0.0, 3.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=np.float32),
+        masses=np.array([1.0, 2.0, 1.0], dtype=np.float32),
+        force_terms=ZeroForce(),
+        constraints=DistanceConstraints([(0, 1)], [1.0]) if constrained else None,
+        config=SimulationConfig(dt=1.0e-6, steps=1, boltzmann_constant=0.5),
+    )
+    assert float(np.asarray(result.kinetic_energy)[0]) == pytest.approx(6.0, rel=1.0e-5)
+    freedom = 5 if constrained else 6
+    temperature = float(np.asarray(result.temperature)[0])
+    assert temperature == pytest.approx(2.0 * 6.0 / (freedom * 0.5), rel=1.0e-5)

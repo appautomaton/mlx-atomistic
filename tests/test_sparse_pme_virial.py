@@ -1,6 +1,7 @@
 import mlx.core as mx
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
 from mlx_atomistic.core import Cell
 from mlx_atomistic.forcefields import NonbondedPotential
@@ -130,3 +131,42 @@ def test_rigid_intramolecular_sparse_pairs_do_no_strain_work():
         background_energy=_background(term, cell),
     )
     np.testing.assert_array_equal(diagonal, np.zeros(3))
+
+
+def test_dispersion_correction_matches_the_integral_of_the_missing_tail():
+    """Integrate the Lennard-Jones tail beyond the cutoff for a two-type mixture."""
+
+    sigma = np.array([1.0, 1.0, 1.4])
+    epsilon = np.array([0.3, 0.3, 0.8])
+    cutoff = 2.5
+    cell = Cell.orthorhombic([6.0, 7.0, 8.0])
+    settings = {
+        "sigma": sigma,
+        "epsilon": epsilon,
+        "charges": np.zeros(3),
+        "cutoff": cutoff,
+        "lj_shift": False,
+        "electrostatics": "pme",
+        "pme_config": PMEConfig(real_cutoff=cutoff, alpha=0.4),
+    }
+    positions = mx.array([[0.5, 0.5, 0.5], [1.7, 0.6, 0.4], [3.0, 3.5, 4.0]])
+    corrected, _ = NonbondedPotential(**settings, use_dispersion_correction=True).energy_forces(
+        positions, cell=cell
+    )
+    plain, _ = NonbondedPotential(**settings).energy_forces(positions, cell=cell)
+
+    def tail(i, j):
+        mixed_sigma = 0.5 * (sigma[i] + sigma[j])
+        strength = 4.0 * np.sqrt(epsilon[i] * epsilon[j])
+
+        def integrand(r):
+            ratio = (mixed_sigma / r) ** 6
+            return 4.0 * np.pi * r**2 * strength * (ratio**2 - ratio)
+
+        return quad(integrand, cutoff, np.inf, epsabs=1.0e-13)[0]
+
+    # OpenMM averages over all pairs including each atom with itself.
+    average = np.mean([tail(i, j) for i in range(3) for j in range(i + 1)])
+    expected = 0.5 * 3**2 * average / (6.0 * 7.0 * 8.0)
+    assert expected < -1.0e-2
+    assert float(corrected) - float(plain) == pytest.approx(expected, rel=1.0e-4)

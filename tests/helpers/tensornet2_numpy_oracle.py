@@ -369,9 +369,14 @@ def make_synthetic_tensornet2_fixture(
     std: float | None = 1.75,
     remove_ref_energy: bool = False,
     with_atomref: bool = True,
-    scale: float = 0.2,
+    scale: float | None = 0.2,
 ) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-    """Build deterministic small TensorNet2 config + normalized v2 state_dict."""
+    """Build deterministic small TensorNet2 config + normalized v2 state_dict.
+
+    ``scale=None`` divides each weight matrix by the square root of its input width. The
+    signal then keeps its size from layer to layer, so an error in a layer update reaches
+    the energy. With the default scale the updates are close to the parity limits.
+    """
 
     rng = np.random.default_rng(seed)
     H = hidden_channels
@@ -380,7 +385,9 @@ def make_synthetic_tensornet2_fixture(
     if q_weights is None:
         q_weights = [0.25 + 0.5 * i for i in range(L + 1)]
 
-    def randn(*shape: int, s: float = scale) -> np.ndarray:
+    def randn(*shape: int, s: float | None = scale) -> np.ndarray:
+        if s is None:
+            s = 1.0 / math.sqrt(shape[-1])
         return rng.normal(0.0, s, size=shape).astype(np.float64)
 
     def add_mlp(
