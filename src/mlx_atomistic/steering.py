@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from math import exp, sqrt
+from typing import ClassVar
 
 import mlx.core as mx
 import numpy as np
@@ -36,9 +38,84 @@ from mlx_atomistic.md import (
 from mlx_atomistic.neighbors import NeighborListManager
 
 
+def _contains_bool(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, mx.array):
+        return bool(value.dtype == mx.bool_)
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            return True
+        if value.dtype == object:
+            return any(_contains_bool(item) for item in value.flat)
+        return False
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        return any(_contains_bool(item) for item in value)
+    return False
+
+
+def _validate_index_group(value: object, *, name: str) -> np.ndarray:
+    if _contains_bool(value):
+        msg = f"{name} must contain non-boolean integer indices"
+        raise ValueError(msg)
+    raw = np.asarray(value)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        msg = f"{name} must contain integer indices"
+        raise ValueError(msg)
+    indices = np.asarray(raw, dtype=np.int32)
+    if indices.ndim != 1 or indices.size == 0:
+        msg = f"{name} must be a non-empty 1D index array"
+        raise ValueError(msg)
+    if np.any(indices < 0):
+        msg = f"{name} must be non-negative"
+        raise ValueError(msg)
+    if len(set(indices.tolist())) != int(indices.size):
+        msg = f"{name} must not contain duplicate atom indices"
+        raise ValueError(msg)
+    return indices
+
+
+def _group_com(
+    positions: mx.array,
+    indices: mx.array,
+    weights: mx.array,
+    cell: Cell | None,
+) -> mx.array:
+    group_positions = positions[indices]
+    if cell is not None:
+        anchor = group_positions[0]
+        relative = cell.minimum_image(group_positions - anchor[None, :])
+        return anchor + mx.sum(relative * weights[:, None], axis=0)
+    return mx.sum(group_positions * weights[:, None], axis=0)
+
+
 @dataclass(frozen=True)
 class SteeredCOMBiasPotential:
-    """Moving harmonic restraint on a ligand center-of-mass projection."""
+    """Moving harmonic restraint on a ligand center-of-mass projection.
+
+    When ``reference_indices`` is ``None``, projects the ligand COM onto
+    ``direction``. When ``reference_indices`` is provided, projects the
+    minimum-image vector from the reference-group COM to the ligand COM onto
+    ``direction`` and applies equal and opposite forces so total momentum is
+    conserved.
+
+    Args:
+        ligand_indices: Non-empty 1D integer atom indices of the steered group.
+        direction: Non-zero 3D steering axis vector (normalized internally).
+        target: Target projection value along ``direction``.
+        k: Non-negative harmonic spring constant.
+        masses: Optional 1D atomic masses array covering all indexed atoms.
+            Defaults to ``None`` (equal weights).
+        name: Force-term label used in diagnostics. Defaults to
+            ``"steered_com_bias"``.
+        reference_indices: Optional non-empty 1D integer atom indices of a
+            disjoint reference group for relative COM steering. Defaults to
+            ``None``.
+    """
+
+    uses_neighbor_list: ClassVar[bool] = False
+    _neighbor_tile_diagnostic_policy: ClassVar[str] = "ignore"
+    supports_compile: ClassVar[bool] = True
 
     ligand_indices: object
     direction: object
@@ -46,62 +123,162 @@ class SteeredCOMBiasPotential:
     k: float
     masses: object | None = None
     name: str = "steered_com_bias"
-    _precomputed: tuple[object, object, object, mx.array] | None = field(
+    reference_indices: Sequence[int] | None = None
+    _precomputed: tuple[object, ...] | None = field(
         default=None,
         repr=False,
         compare=False,
     )
 
     def __post_init__(self) -> None:
-        if self.k < 0.0:
+        if isinstance(self.k, (bool, np.bool_)) or not isinstance(
+            self.k, (int, float, np.integer, np.floating)
+        ):
+            msg = "bias force constant k must be a finite non-negative number"
+            raise ValueError(msg)
+        k_val = float(self.k)
+        if not np.isfinite(k_val) or k_val < 0.0:
             msg = "bias force constant k must be non-negative"
             raise ValueError(msg)
+        if isinstance(self.target, (bool, np.bool_)) or not isinstance(
+            self.target, (int, float, np.integer, np.floating)
+        ):
+            msg = "target must be a finite real number"
+            raise ValueError(msg)
+        target_val = float(self.target)
+        if not np.isfinite(target_val):
+            msg = "target must be finite"
+            raise ValueError(msg)
+        object.__setattr__(self, "k", k_val)
+        object.__setattr__(self, "target", target_val)
+
         if self._precomputed is not None:
-            prev_indices, prev_direction, prev_masses, prev_weights = self._precomputed
+            (
+                prev_indices,
+                prev_direction,
+                prev_masses,
+                prev_weights,
+                prev_ref_indices,
+                prev_ref_weights,
+            ) = self._precomputed
             if (
                 self.ligand_indices is prev_indices
                 and self.direction is prev_direction
                 and self.masses is prev_masses
+                and self.reference_indices is prev_ref_indices
             ):
                 object.__setattr__(self, "weights", prev_weights)
+                object.__setattr__(self, "reference_weights", prev_ref_weights)
                 return
-        ligand_indices = np.asarray(self.ligand_indices, dtype=np.int32)
-        if ligand_indices.ndim != 1 or ligand_indices.size == 0:
-            msg = "ligand_indices must be a non-empty 1D index array"
+
+        ligand_indices = _validate_index_group(self.ligand_indices, name="ligand_indices")
+        ref_indices_np: np.ndarray | None = None
+        if self.reference_indices is not None:
+            ref_indices_np = _validate_index_group(
+                self.reference_indices,
+                name="reference_indices",
+            )
+            if set(ligand_indices.tolist()) & set(ref_indices_np.tolist()):
+                msg = "ligand_indices and reference_indices must be disjoint"
+                raise ValueError(msg)
+
+        if _contains_bool(self.direction):
+            msg = "direction must contain finite non-boolean floats"
             raise ValueError(msg)
-        if np.any(ligand_indices < 0):
-            msg = "ligand_indices must be non-negative"
+        raw_dir = np.asarray(self.direction)
+        if (
+            raw_dir.dtype == np.bool_
+            or not np.issubdtype(raw_dir.dtype, np.number)
+            or np.issubdtype(raw_dir.dtype, np.complexfloating)
+        ):
+            msg = "direction must contain finite real numbers"
             raise ValueError(msg)
-        direction = np.asarray(self.direction, dtype=np.float32)
-        if direction.shape != (3,):
-            msg = "direction must have shape (3,)"
+        direction_fp64 = np.asarray(raw_dir, dtype=np.float64)
+        if direction_fp64.shape != (3,) or not np.all(np.isfinite(direction_fp64)):
+            msg = "direction must be finite with shape (3,)"
             raise ValueError(msg)
-        norm = float(np.linalg.norm(direction))
+        norm = float(np.linalg.norm(direction_fp64))
         if norm <= 0.0:
             msg = "direction must be non-zero"
             raise ValueError(msg)
+
         if self.masses is None:
-            weights = np.full((ligand_indices.size,), 1.0 / ligand_indices.size, dtype=np.float32)
+            weights = np.full(
+                (ligand_indices.size,),
+                1.0 / ligand_indices.size,
+                dtype=np.float32,
+            )
+            ref_weights = (
+                None
+                if ref_indices_np is None
+                else np.full(
+                    (ref_indices_np.size,),
+                    1.0 / ref_indices_np.size,
+                    dtype=np.float32,
+                )
+            )
         else:
-            masses = np.asarray(self.masses, dtype=np.float32)
-            if masses.ndim != 1:
-                msg = "masses must have shape (n_atoms,)"
+            if _contains_bool(self.masses):
+                msg = "masses must contain finite non-boolean floats"
                 raise ValueError(msg)
-            selected = masses[ligand_indices]
+            raw_masses = np.asarray(self.masses)
+            if (
+                raw_masses.dtype == np.bool_
+                or not np.issubdtype(raw_masses.dtype, np.number)
+                or np.issubdtype(raw_masses.dtype, np.complexfloating)
+            ):
+                msg = "masses must contain finite real numbers"
+                raise ValueError(msg)
+            masses_fp64 = np.asarray(raw_masses, dtype=np.float64)
+            if masses_fp64.ndim != 1 or not np.all(np.isfinite(masses_fp64)):
+                msg = "masses must be finite with shape (n_atoms,)"
+                raise ValueError(msg)
+            max_idx = int(np.max(ligand_indices))
+            if ref_indices_np is not None:
+                max_idx = max(max_idx, int(np.max(ref_indices_np)))
+            if masses_fp64.shape[0] <= max_idx:
+                msg = (
+                    f"masses contain {masses_fp64.shape[0]} entries, "
+                    f"but atom index {max_idx} was requested"
+                )
+                raise ValueError(msg)
+            selected = masses_fp64[ligand_indices]
             if np.any(selected <= 0.0):
                 msg = "selected ligand masses must be positive"
                 raise ValueError(msg)
-            weights = selected / np.sum(selected)
+            weights = (selected / float(np.sum(selected))).astype(np.float32)
+            if ref_indices_np is None:
+                ref_weights = None
+            else:
+                selected_ref = masses_fp64[ref_indices_np]
+                if np.any(selected_ref <= 0.0):
+                    msg = "selected reference masses must be positive"
+                    raise ValueError(msg)
+                ref_weights = (selected_ref / float(np.sum(selected_ref))).astype(np.float32)
+
         ligand_indices_mx = mx.array(ligand_indices, dtype=mx.int32)
-        direction_mx = as_mx_array(direction / norm)
+        direction_mx = as_mx_array((direction_fp64 / norm).astype(np.float32))
         weights_mx = as_mx_array(weights)
+        ref_indices_mx = (
+            None if ref_indices_np is None else mx.array(ref_indices_np, dtype=mx.int32)
+        )
+        ref_weights_mx = None if ref_weights is None else as_mx_array(ref_weights)
         object.__setattr__(self, "ligand_indices", ligand_indices_mx)
         object.__setattr__(self, "direction", direction_mx)
         object.__setattr__(self, "weights", weights_mx)
+        object.__setattr__(self, "reference_indices", ref_indices_mx)
+        object.__setattr__(self, "reference_weights", ref_weights_mx)
         object.__setattr__(
             self,
             "_precomputed",
-            (ligand_indices_mx, direction_mx, self.masses, weights_mx),
+            (
+                ligand_indices_mx,
+                direction_mx,
+                self.masses,
+                weights_mx,
+                ref_indices_mx,
+                ref_weights_mx,
+            ),
         )
 
     def collective_variable(
@@ -109,34 +286,36 @@ class SteeredCOMBiasPotential:
         positions: mx.array,
         cell: Cell | None = None,
     ) -> mx.array:
-        """Return ligand COM projection onto the steering direction.
+        """Return COM (or relative COM) projection onto the steering direction.
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell used to unwrap ligand coordinates
-                relative to ``ligand_indices[0]``. Defaults to ``None``.
+            cell: Optional periodic cell used to unwrap each group relative to
+                its anchor atom and compute minimum-image COM separation.
+                Defaults to ``None``.
 
         Returns:
-            The projected ligand center of mass as a scalar array.
+            The projected center of mass (or relative COM displacement) as a
+            scalar array.
         """
 
         positions = as_mx_array(positions)
-        ligand_positions = positions[self.ligand_indices]
+        ligand_com = _group_com(positions, self.ligand_indices, self.weights, cell)
+        if self.reference_indices is None:
+            return mx.sum(ligand_com * self.direction)
+        ref_com = _group_com(positions, self.reference_indices, self.reference_weights, cell)
+        delta_com = ligand_com - ref_com
         if cell is not None:
-            anchor = ligand_positions[0]
-            relative = cell.minimum_image(ligand_positions - anchor[None, :])
-            center = anchor + mx.sum(relative * self.weights[:, None], axis=0)
-        else:
-            center = mx.sum(ligand_positions * self.weights[:, None], axis=0)
-        return mx.sum(center * self.direction)
+            delta_com = cell.minimum_image(delta_com)
+        return mx.sum(delta_com * self.direction)
 
     def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
         """Return the steering COM-bias energy ``0.5 * k * (cv - target)**2``.
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell used to unwrap ligand coordinates
-                relative to ``ligand_indices[0]``. Defaults to ``None``.
+            cell: Optional periodic cell used to unwrap group coordinates and
+                compute minimum-image COM separation. Defaults to ``None``.
 
         Returns:
             The bias energy as a scalar array.
@@ -155,8 +334,8 @@ class SteeredCOMBiasPotential:
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
-            cell: Optional periodic cell used to unwrap ligand coordinates
-                relative to ``ligand_indices[0]``. Defaults to ``None``.
+            cell: Optional periodic cell used to unwrap group coordinates and
+                compute minimum-image COM separation. Defaults to ``None``.
             pairs: Accepted for interface uniformity and ignored because the term
                 uses its stored index list. Defaults to ``None``.
 
@@ -173,6 +352,9 @@ class SteeredCOMBiasPotential:
         ligand_force = -self.k * displacement * self.direction
         per_atom_forces = self.weights[:, None] * ligand_force[None, :]
         forces = mx.zeros_like(positions).at[self.ligand_indices].add(per_atom_forces)
+        if self.reference_indices is not None:
+            per_ref_forces = self.reference_weights[:, None] * (-ligand_force)[None, :]
+            forces = forces.at[self.reference_indices].add(per_ref_forces)
         return energy, forces
 
 
@@ -216,6 +398,7 @@ def simulate_steered_nvt(
     target_start: float,
     target_velocity: float,
     k: float,
+    reference_indices: Sequence[int] | None = None,
     cell: Cell | None = None,
     force_terms: ForceTerm | list[ForceTerm] | tuple[ForceTerm, ...] | None = None,
     neighbor_manager: NeighborListManager | None = None,
@@ -241,7 +424,14 @@ def simulate_steered_nvt(
     positions = as_mx_array(positions)
     velocities = as_mx_array(velocities)
     masses = as_mx_array([1.0] * positions.shape[0]) if masses is None else as_mx_array(masses)
-    bias = _bias(ligand_indices, direction, target_start, k, masses)
+    bias = _bias(
+        ligand_indices,
+        direction,
+        target_start,
+        k,
+        masses,
+        reference_indices=reference_indices,
+    )
     constraint_error = _zero_constraint_error(positions)
     if constraints is not None:
         positions, constraint_error = constraints.apply_positions(positions, masses, cell)
@@ -528,6 +718,8 @@ def _bias(
     target: float,
     k: float,
     masses,
+    *,
+    reference_indices: Sequence[int] | None = None,
 ) -> SteeredCOMBiasPotential:
     return SteeredCOMBiasPotential(
         ligand_indices=ligand_indices,
@@ -535,6 +727,7 @@ def _bias(
         target=float(target),
         k=float(k),
         masses=np.asarray(masses, dtype=np.float32),
+        reference_indices=reference_indices,
     )
 
 
