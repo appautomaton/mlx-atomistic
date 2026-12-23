@@ -58,6 +58,7 @@ ORDER_HINT = [
     "enhanced_sampling.bundles",
     # ML & Potentials
     "mlip",
+    "mlip_train",
     "mlip_graph",
     "mlmm",
     "tensornet2",
@@ -96,7 +97,16 @@ SECTION_ORDER = (
 )
 
 _ML_MODULES = frozenset(
-    {"mlip", "mlip_graph", "mlip_weights", "mlmm", "pet", "pet_weights", "tensornet2"}
+    {
+        "mlip",
+        "mlip_graph",
+        "mlip_train",
+        "mlip_weights",
+        "mlmm",
+        "pet",
+        "pet_weights",
+        "tensornet2",
+    }
 )
 _PREP_INTEGRATION_MODULES = frozenset(
     {
