@@ -15,6 +15,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.mlip_graph import build_candidate_graph
 from mlx_atomistic.pet import PETForceTerm
 from mlx_atomistic.pet_weights import (
     PET_CHECKPOINTS,
@@ -118,7 +119,7 @@ def test_gate_p2_oracle(checkpoint):
     assert first == limits.P2_FORCE_VECTORS
     assert len(errors["energy"]) == limits.P2_STRUCTURES
     assert len(errors["stress"]) == limits.P2_STRESS_TENSORS
-    worst = {name: float(max(values)) for name, values in errors.items()}
+    worst = {name: float(np.max(values)) for name, values in errors.items()}
     print(f"largest errors {worst}, {time.perf_counter() - start:.0f} s")
     assert worst["energy"] <= limits.P2_ENERGY_PER_ATOM
     assert worst["force"] <= limits.P2_FORCE
@@ -130,9 +131,8 @@ def weights(checkpoint):
     return load_pet_checkpoint(checkpoint, XS)
 
 
-@pytest.fixture
-def clock():
-    """Stop a gate without a verdict when its time is over."""
+def start_clock():
+    """Return a function that stops a gate without a verdict when its time is over."""
     start = time.perf_counter()
 
     def check():
@@ -141,6 +141,11 @@ def clock():
         return time.perf_counter() - start
 
     return check
+
+
+@pytest.fixture
+def clock():
+    return start_clock()
 
 
 def read_references():
@@ -159,6 +164,15 @@ def evaluate(term, positions, cell):
     return tuple(value.astype(np.float64) / EV_TO_KJ_MOL_CODATA for value in values)
 
 
+def widen(term, positions, cell, pbc, capacity, skin):
+    """Give a term a graph and packed edges that are wider than this geometry needs."""
+    cutoff = term.model.config.cutoff
+    term._graphs.graph = build_candidate_graph(
+        positions, cell, cutoff=cutoff, skin=skin, pbc=pbc, minimum_capacity=capacity
+    )
+    term._capacity = capacity
+
+
 def largest(found, expected):
     return float(np.abs(np.asarray(found) - np.asarray(expected)).max())
 
@@ -166,7 +180,8 @@ def largest(found, expected):
 def report(title, rows, clock):
     """Print and return the largest value of each named error."""
     names = list(dict.fromkeys(name for row in rows for name in row))
-    worst = {name: max(row[name] for row in rows if name in row) for name in names}
+    # The built-in max can drop NaN. This one returns it, and NaN then fails every limit.
+    worst = {name: float(np.max([row[name] for row in rows if name in row])) for name in names}
     print(f"\n{title}, {len(rows)} cases, {clock():.0f} s")
     for name, value in worst.items():
         print(f"  {name:42s} {value:.1e}")
@@ -213,9 +228,8 @@ def test_gate_p3_fp64(weights, clock, solver):
         assert value <= limit, name
 
 
-@pytest.mark.parametrize("solver", ["upstream", "polished"])
-def test_gate_p4_fp32(weights, clock, solver):
-    """Compare the MLX model in FP32 with the pet-jax values."""
+def check_fp32(weights, clock, solver, gate):
+    """Compare the MLX model in FP32 with the pet-jax values at the P4 limits."""
     oracle = PETOracle(weights, solver)
     rows = []
     for item, energy, forces, stress in read_references():
@@ -234,14 +248,14 @@ def test_gate_p4_fp32(weights, clock, solver):
         rows.append(row)
         clock()
     assert len(rows) == limits.P2_STRUCTURES
-    worst = report(f"P4 FP32 against pet-jax, {solver} mode", rows, clock)
+    worst = report(f"{gate} FP32 against pet-jax, {solver} mode", rows, clock)
     assert worst["energy per atom"] <= limits.P4_ENERGY_PER_ATOM
     assert worst["force"] <= limits.P4_FORCE
     assert worst["stress"] <= limits.P4_STRESS
 
 
-def test_gate_p4_single_atom_energies(weights, clock):
-    """Compare the MLX model in FP32 with the pet-kokkos values."""
+def check_fp32_single_atoms(weights, clock, gate):
+    """Compare the MLX model in FP32 with the pet-kokkos values at the P4 limits."""
     rows = []
     for case, digest in KOKKOS_FILES.items():
         path = KOKKOS / f"pet-mad-xs-v1.6_{case}.json"
@@ -261,10 +275,19 @@ def test_gate_p4_single_atom_energies(weights, clock):
             # These stresses are not symmetrized, so they also fix the order of the indices.
             row["stress, nine components"] = largest(found[2] / data["volume"], data["stress"])
         rows.append(row)
-    worst = report("P4 FP32 against pet-kokkos", rows, clock)
+    worst = report(f"{gate} FP32 against pet-kokkos", rows, clock)
     assert worst["single atom energy"] <= limits.P4_ENERGY_PER_ATOM
     assert worst["force"] <= limits.P4_FORCE
     assert worst["stress, nine components"] <= limits.P4_STRESS
+
+
+@pytest.mark.parametrize("solver", ["upstream", "polished"])
+def test_gate_p4_fp32(weights, clock, solver):
+    check_fp32(weights, clock, solver, "P4")
+
+
+def test_gate_p4_single_atom_energies(weights, clock):
+    check_fp32_single_atoms(weights, clock, "P4")
 
 
 WATER = np.array([[0.0, 0.0, 0.119], [0.0, 0.763, -0.477], [0.05, -0.763, -0.477]])
@@ -372,11 +395,11 @@ def test_gate_p6_symmetry(weights, clock):
     for numbers, positions, cell, pbc in systems:
         count = len(numbers)
 
-        def run(z, x, h, capacity=None, pbc=pbc, **options):
+        def run(z, x, h, wide=False, pbc=pbc, **options):
             clock()
             term = PETForceTerm(weights, z, pbc=pbc, dtype=mx.float64, **options)
-            if capacity is not None:
-                term._capacity = capacity
+            if wide:
+                widen(term, x, h, pbc, capacity=96, skin=1.5)
             return evaluate(term, x, h)
 
         atoms, forces, _ = run(numbers, positions, cell)
@@ -390,7 +413,7 @@ def test_gate_p6_symmetry(weights, clock):
         order = rng.permutation(count)
         found = run(numbers[order], positions[order], cell)
         compare("permutation", found, atoms[order], forces[order])
-        found = run(numbers, positions, cell, capacity=96, skin=1.5)
+        found = run(numbers, positions, cell, wide=True)
         compare("padding", found, atoms, forces)
 
         # Extra atoms close to the system are present, but they do not enter the model.

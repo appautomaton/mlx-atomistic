@@ -2,7 +2,12 @@
 
 Every size and cutoff of a PET model comes from the settings stored in its checkpoint, so one
 implementation serves all model sizes. `PETModel` is the network, and `PETForceTerm` connects
-it to the MD code. Results are verified on the CPU only so far.
+it to the MD code.
+
+On Metal, start Python with ``MLX_ENABLE_TF32=0``. By default, MLX rounds the inputs of matrix
+products on some GPUs, and the attention of this model then loses accuracy. In a test
+on 12 structures, the errors reached 2.1e-3 eV/atom and 0.012 eV/Angstrom. The CPU is not
+affected.
 
 The energy depends on geometry through the edge vectors alone. Each atom first gets its own
 cutoff, which holds a set number of neighbors. An edge is kept if it is shorter than the mean

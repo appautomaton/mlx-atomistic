@@ -60,3 +60,54 @@ P6_FORCE = 1e-9  # eV/Angstrom, also for the net force
 INTERFACE_GRID = 2.0**-8  # Angstrom
 INTERFACE_FORCE_STEPS = (2.0**-10, 2.0**-11)  # Angstrom
 INTERFACE_STRAIN_STEPS = (2.0**-12, 2.0**-13)
+
+# Gates P7 to P9 were frozen before the first PET run on Metal. They need MLX_ENABLE_TF32=0.
+# A CPU pilot chose the time steps of P8 and the sample size of P9. The limits of P8 come from
+# the plan, which is older than the pilot.
+
+# Gate P7, MLX model in FP32 on Metal. The P4 comparisons repeat at the P4 limits. A larger
+# array width and a larger skin must give the same result at the P4 limits. Repeated calls
+# with the same input must agree within one tenth of the P4 limits.
+P7_WIDE_CAPACITY = 96
+P7_WIDE_SKIN = 1.5  # Angstrom
+P7_REPEATS = 5
+P7_REPEAT_ENERGY_PER_ATOM = 2e-6  # eV/atom, for each single atom
+P7_REPEAT_FORCE = 2e-4  # eV/Angstrom
+P7_REPEAT_STRESS = 2e-5  # eV/Angstrom^3
+
+# Gate P8, NVE of 64 silicon atoms on Metal in polished mode. Velocities for 600 K on the
+# perfect lattice give about 300 K. The pilot runs P8_PILOT_STEPS at the longer time step from
+# there and must finish in P8_PILOT_SECONDS. Both runs start from its last frame. Its second
+# half sets their length and nothing else: the largest whole number of ps that fits in
+# P8_RUN_SECONDS for both runs together, at most P8_PICOSECONDS[1]. If it is below
+# P8_PICOSECONDS[0], the gate gives no verdict.
+P8_LATTICE_CONSTANT = 5.431  # Angstrom
+P8_VELOCITY_TEMPERATURE = 600.0  # K
+P8_SEED = 20261222
+P8_TIME_STEPS = (0.002, 0.001)  # ps
+P8_SAMPLE_PERIOD = 0.008  # ps
+P8_PILOT_STEPS = 500
+P8_PILOT_SECONDS = 60.0
+P8_RUN_SECONDS = 180.0
+P8_PICOSECONDS = (4, 10)
+# A line is fitted to the total energy, summed in FP64. The standard error of its slope comes
+# from the scatter of the block averages. The bound is the size of the slope plus the two-sided
+# 95% Student factor times this error. It must hold for both time steps. The ratio is the root
+# mean square around the line at the longer time step divided by that at the shorter one.
+P8_BLOCKS = 20
+P8_DRIFT_BOUND_PER_ATOM = 0.005  # kJ/mol/ps
+P8_FLUCTUATION_RATIO = (3.0, 4.5)
+
+# Gate P9, comparison with DFT on Metal in upstream mode. The sample is the first
+# P9_XS_SAMPLE entries of numpy.random.default_rng(P9_SEED).permutation(P9_STRUCTURES), where an
+# entry is the position of a structure in the file. The energy error is the absolute error of
+# atomization_energy divided by the number of atoms, averaged over structures. The force error
+# is the absolute error averaged over all components of all atoms. The 95% intervals are
+# percentiles of a bootstrap over structures. For XS this gate only reports.
+P9_FILE_BYTES = 80_618_275
+P9_FILE_SHA256 = "586ca0d2cf7fa4a3d74b25c0835b5c3a4c10584d499ba9cf453e21e99c1122d1"
+P9_STRUCTURES = 23_671
+P9_SEED = 20261222
+P9_XS_SAMPLE = 6_000
+P9_RESAMPLES = 2_000
+P9_XS_PUBLISHED = (15.01, 71.64)  # meV/atom, meV/Angstrom, arXiv 2603.02089 v3, Table IV
