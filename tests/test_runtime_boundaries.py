@@ -1004,10 +1004,14 @@ def test_all_public_exports_resolve_and_match_dir():
         "BasisSet",
         "BasisShell",
         "MolecularSystem",
+        "QCForceTerm",
         "RHFConfig",
+        "RHFGradientResult",
         "RHFResult",
         "RIIntegrals",
         "RIMP2Config",
+        "RIMP2GradientConfig",
+        "RIMP2GradientResult",
         "RIMP2Result",
         "available_basis_sets",
         "build_ri_b_tensor",
@@ -1020,7 +1024,9 @@ def test_all_public_exports_resolve_and_match_dir():
         "default_aux_basis",
         "load_basis",
         "run_rhf",
+        "run_rhf_gradient",
         "run_rimp2",
+        "run_rimp2_gradient",
     }
 
     root_all = set(mlx_atomistic.__all__)
