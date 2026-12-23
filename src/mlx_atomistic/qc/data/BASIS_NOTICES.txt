@@ -1,0 +1,42 @@
+Bundled Gaussian Basis Sets and Attribution Notices
+===================================================
+
+The compressed data file ``basis_bundle.json.gz`` in this directory bundles
+curated all-electron Gaussian orbital and density-fitting auxiliary basis sets
+for elements H through Kr (Z = 1..36). These numerical parameters originate
+from the peer-reviewed quantum chemistry literature and are distributed in
+standard Basis Set Exchange (BSD-3-Clause) compatible form for offline runtime
+use.
+
+Included Basis Sets
+-------------------
+
+Orbital basis sets:
+- ``sto-3g``: Minimal Slater-type orbital expansion in 3 Gaussians
+  (W. J. Hehre, R. F. Stewart, and J. A. Pople, J. Chem. Phys. 51, 2657, 1969,
+  and W. J. Pietro, B. A. Levi, W. J. Hehre, and R. F. Stewart, Inorg. Chem.
+  19, 2225, 1980).
+- ``6-31g*``: Split-valence polarized Pople basis set (6-31G(d))
+  (P. C. Hariharan and J. A. Pople, Theor. Chim. Acta 28, 213, 1973,
+  M. M. Francl et al., J. Chem. Phys. 77, 3654, 1982, and
+  V. A. Rassolov et al., J. Chem. Phys. 109, 1223, 1998).
+- ``def2-svp`` and ``def2-tzvp``: Karlsruhe balanced split-valence and
+  triple-zeta valence polarized basis sets
+  (F. Weigend and R. Ahlrichs, Phys. Chem. Chem. Phys. 7, 3297, 2005).
+
+Auxiliary basis sets:
+- ``def2-svp-jkfit`` and ``def2-tzvp-jkfit``: Universal Coulomb and exchange
+  fitting basis sets for Karlsruhe def2 orbital bases
+  (F. Weigend, J. Comput. Chem. 29, 167, 2008).
+- ``def2-svp-ri`` and ``def2-tzvp-ri``: Resolution-of-the-identity MP2
+  correlation fitting basis sets for Karlsruhe def2 orbital bases
+  (F. Weigend, A. Kohn, and C. Hattig, J. Chem. Phys. 116, 3175, 2002, and
+  C. Hattig, Phys. Chem. Chem. Phys. 7, 59, 2005).
+
+Basis Set Exchange Provenance
+-----------------------------
+
+Basis set definitions follow the Molecular Sciences Software Institute (MolSSI)
+Basis Set Exchange compilation (B. P. Pritchard, D. Altarawy, B. Didier,
+T. D. Gibson, and T. L. Windus, J. Chem. Inf. Model. 59, 4814, 2019),
+available under the BSD-3-Clause license.

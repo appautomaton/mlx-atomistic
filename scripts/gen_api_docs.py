@@ -76,6 +76,7 @@ ORDER_HINT = [
     "dft.scf",
     # Quantum Chemistry
     "qc.molecule",
+    "qc.basis",
     "qc.integrals",
     "qc.rhf",
     "qc.mp2",
