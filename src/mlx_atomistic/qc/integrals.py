@@ -7,8 +7,19 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc._gto_kernels import (
+    compute_eri_2c_matrix,
+    compute_eri_3c_tensor,
+    compute_kinetic_matrix,
+    compute_nuclear_matrix,
+    compute_overlap_matrix,
+)
+from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
+from mlx_atomistic.qc.molecule import MolecularSystem
+
 _SYMMETRY_TOL = 1e-10
 _CHECK_CHUNK = 64
+_CENTER_MATCH_TOL = 1e-12
 
 
 def _as_real_f64_contiguous(
@@ -96,6 +107,20 @@ def _validate_overlap_psd(overlap: np.ndarray) -> None:
         raise ValueError(msg)
 
 
+def _validate_nonneg_real(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a real nonnegative number, got {value!r}"
+        raise ValueError(msg)
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    out = float(value)
+    if not np.isfinite(out) or out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
 def build_ri_b_tensor(
     metric_2c: np.ndarray,
     eri_3c: np.ndarray,
@@ -124,16 +149,7 @@ def build_ri_b_tensor(
             ``lindep``.
     """
 
-    if isinstance(lindep, bool) or not isinstance(lindep, (int, float, np.number)):
-        msg = f"lindep must be a real nonnegative number, got {lindep!r}"
-        raise ValueError(msg)
-    if isinstance(lindep, (complex, np.complexfloating)):
-        msg = "lindep must be real-valued"
-        raise ValueError(msg)
-    lindep_val = float(lindep)
-    if not np.isfinite(lindep_val) or lindep_val < 0.0:
-        msg = f"lindep must be finite and nonnegative, got {lindep!r}"
-        raise ValueError(msg)
+    lindep_val = _validate_nonneg_real(lindep, "lindep")
 
     j2c = _as_real_f64_contiguous(metric_2c, "metric_2c")
     eri = _as_real_f64_contiguous(eri_3c, "eri_3c")
@@ -461,3 +477,283 @@ class RIIntegrals:
         object.__setattr__(instance, "n_electrons", n_elec)
         object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
         return instance
+
+
+def _validate_basis_matches_system(
+    system: MolecularSystem,
+    basis: BasisSet,
+    name: str,
+) -> None:
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if not isinstance(basis, BasisSet):
+        msg = f"{name} must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    n_atoms = system.n_atoms
+    covered_atoms: set[int] = set()
+    for idx, sh in enumerate(basis.shells):
+        if sh.atom_index >= n_atoms:
+            msg = (
+                f"{name}.shells[{idx}].atom_index ({sh.atom_index}) exceeds "
+                f"system.n_atoms ({n_atoms})"
+            )
+            raise ValueError(msg)
+        expected = system.positions_bohr[sh.atom_index]
+        diff = float(np.max(np.abs(sh.center_bohr - expected)))
+        if diff > _CENTER_MATCH_TOL:
+            msg = (
+                f"{name}.shells[{idx}].center_bohr disagrees with "
+                f"system.positions_bohr[{sh.atom_index}] by {diff:.3e} Bohr"
+            )
+            raise ValueError(msg)
+        covered_atoms.add(sh.atom_index)
+    if len(covered_atoms) != n_atoms:
+        missing = sorted(set(range(n_atoms)) - covered_atoms)
+        msg = f"{name} does not cover all atoms in system (missing atom indices: {missing})"
+        raise ValueError(msg)
+
+
+def compute_overlap(basis: BasisSet) -> np.ndarray:
+    """Compute the symmetric float64 AO overlap matrix ``S``.
+
+    Args:
+        basis: Validated `BasisSet` instance.
+
+    Returns:
+        Contiguous symmetric float64 matrix of shape ``(n_ao, n_ao)``.
+
+    Raises:
+        ValueError: If ``basis`` is not a `BasisSet`.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    return compute_overlap_matrix(basis)
+
+
+def compute_kinetic(basis: BasisSet) -> np.ndarray:
+    """Compute the symmetric float64 AO kinetic energy matrix ``T``.
+
+    Args:
+        basis: Validated `BasisSet` instance.
+
+    Returns:
+        Contiguous symmetric float64 matrix of shape ``(n_ao, n_ao)`` in Hartree.
+
+    Raises:
+        ValueError: If ``basis`` is not a `BasisSet`.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    return compute_kinetic_matrix(basis)
+
+
+def compute_nuclear_attraction(system: MolecularSystem, basis: BasisSet) -> np.ndarray:
+    """Compute the symmetric float64 AO nuclear attraction matrix ``V``.
+
+    Args:
+        system: `MolecularSystem` supplying nuclear charges and coordinates.
+        basis: `BasisSet` bound to ``system``.
+
+    Returns:
+        Contiguous symmetric float64 matrix of shape ``(n_ao, n_ao)`` in Hartree.
+
+    Raises:
+        ValueError: If ``system`` or ``basis`` is invalid or mismatched.
+    """
+
+    _validate_basis_matches_system(system, basis, "basis")
+    return compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, basis)
+
+
+def compute_eri_2c(aux_basis: BasisSet) -> np.ndarray:
+    """Compute the symmetric float64 two-center Coulomb metric ``(P|Q)``.
+
+    Args:
+        aux_basis: Auxiliary `BasisSet` instance.
+
+    Returns:
+        Contiguous symmetric float64 matrix of shape ``(n_aux, n_aux)``.
+
+    Raises:
+        ValueError: If ``aux_basis`` is not a `BasisSet`.
+    """
+
+    if not isinstance(aux_basis, BasisSet):
+        msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
+        raise ValueError(msg)
+    return compute_eri_2c_matrix(aux_basis)
+
+
+def compute_eri_3c(
+    basis: BasisSet,
+    aux_basis: BasisSet,
+    *,
+    pair_screen_tol: float = 1e-15,
+) -> np.ndarray:
+    """Compute the three-center ERI tensor ``(P|mu nu)`` in float64.
+
+    Args:
+        basis: Orbital `BasisSet` instance.
+        aux_basis: Auxiliary `BasisSet` instance.
+        pair_screen_tol: Tight primitive-pair overlap screening threshold.
+            Defaults to ``1e-15``. Set to ``0.0`` to disable screening.
+
+    Returns:
+        Contiguous float64 tensor of shape ``(n_aux, n_ao, n_ao)``.
+
+    Raises:
+        ValueError: If ``basis``, ``aux_basis``, or ``pair_screen_tol`` is
+            invalid.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(aux_basis, BasisSet):
+        msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
+        raise ValueError(msg)
+    screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+    return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=screen_tol)
+
+
+def build_ri_integrals(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    aux_basis: str | BasisSet | None = None,
+    aux_basis_mp2: str | BasisSet | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+) -> RIIntegrals:
+    """Build complete float64 RI integrals directly from geometry and basis names.
+
+    Evaluates one-electron ``S``, ``T``, ``V`` matrices and density-fitting
+    three-center ``B = J^{-1/2} (P|mu nu)`` factors autonomously with no
+    external quantum chemistry engine. The ``spherical`` option applies to the
+    orbital basis when ``basis`` is given as a name. String auxiliary basis
+    names always use their canonical spherical convention, and custom auxiliary
+    angular conventions can be supplied via a pre-built `BasisSet`.
+
+    Args:
+        system: Target `MolecularSystem` in Bohr.
+        basis: Orbital basis name or pre-built `BasisSet` bound to ``system``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            ``default_aux_basis(basis_name, role="jkfit")`` when omitted.
+        aux_basis_mp2: Optional MP2 auxiliary basis name or `BasisSet`. Reuses
+            ``b_tensor`` without duplicate work when omitted or identical to
+            ``aux_basis``.
+        spherical: Optional spherical/Cartesian override for the orbital basis.
+        lindep: Eigenvalue threshold passed to `build_ri_b_tensor`.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance passed to
+            `compute_eri_3c`. Defaults to ``1e-15``.
+
+    Returns:
+        Validated, immutable `RIIntegrals` ready for `run_rhf` and `run_rimp2`.
+
+    Raises:
+        ValueError: If ``system``, basis names, pre-built basis coordinates,
+            ``spherical``, ``lindep``, or ``pair_screen_tol`` are invalid.
+    """
+
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if spherical is not None and not isinstance(spherical, bool):
+        msg = f"spherical must be a bool or None, got {spherical!r}"
+        raise ValueError(msg)
+    lindep_val = _validate_nonneg_real(lindep, "lindep")
+    screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+
+    if isinstance(basis, str):
+        orb_basis = load_basis(system, basis, spherical=spherical)
+    elif isinstance(basis, BasisSet):
+        if spherical is not None and basis.spherical != spherical:
+            msg = (
+                f"spherical={spherical} conflicts with pre-built basis.spherical="
+                f"{basis.spherical}"
+            )
+            raise ValueError(msg)
+        _validate_basis_matches_system(system, basis, "basis")
+        orb_basis = basis
+    else:
+        msg = f"basis must be a basis name string or BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+
+    if aux_basis is None:
+        try:
+            aux_name = default_aux_basis(orb_basis.name, role="jkfit")
+        except ValueError as exc:
+            msg = (
+                f"cannot determine default auxiliary basis for {orb_basis.name!r}, "
+                "pass aux_basis explicitly"
+            )
+            raise ValueError(msg) from exc
+        scf_aux = load_basis(system, aux_name)
+    elif isinstance(aux_basis, str):
+        scf_aux = load_basis(system, aux_basis)
+    elif isinstance(aux_basis, BasisSet):
+        _validate_basis_matches_system(system, aux_basis, "aux_basis")
+        scf_aux = aux_basis
+    else:
+        msg = (
+            "aux_basis must be a basis name string, BasisSet, or None, "
+            f"got {type(aux_basis).__name__}"
+        )
+        raise ValueError(msg)
+
+    mp2_aux: BasisSet | None
+    if aux_basis_mp2 is None:
+        mp2_aux = None
+    elif isinstance(aux_basis_mp2, str):
+        mp2_aux = load_basis(system, aux_basis_mp2)
+    elif isinstance(aux_basis_mp2, BasisSet):
+        _validate_basis_matches_system(system, aux_basis_mp2, "aux_basis_mp2")
+        mp2_aux = aux_basis_mp2
+    else:
+        msg = (
+            "aux_basis_mp2 must be a basis name string, BasisSet, or None, "
+            f"got {type(aux_basis_mp2).__name__}"
+        )
+        raise ValueError(msg)
+
+    overlap = compute_overlap_matrix(orb_basis)
+    kinetic = compute_kinetic_matrix(orb_basis)
+    nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
+    ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
+        overlap,
+        kinetic,
+        nuclear,
+        system.nuclear_repulsion_energy,
+        system.n_electrons,
+    )
+
+    j2c_scf = compute_eri_2c_matrix(scf_aux)
+    eri3c_scf = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+    b_tensor = build_ri_b_tensor(j2c_scf, eri3c_scf, lindep=lindep_val)
+    b_tensor.setflags(write=False)
+    del j2c_scf, eri3c_scf
+
+    b_tensor_mp2: np.ndarray | None = None
+    if mp2_aux is not None and mp2_aux.shells != scf_aux.shells:
+        j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
+        eri3c_mp2 = compute_eri_3c_tensor(orb_basis, mp2_aux, pair_screen_tol=screen_tol)
+        b_tensor_mp2 = build_ri_b_tensor(j2c_mp2, eri3c_mp2, lindep=lindep_val)
+        b_tensor_mp2.setflags(write=False)
+        del j2c_mp2, eri3c_mp2
+
+    instance = object.__new__(RIIntegrals)
+    object.__setattr__(instance, "overlap", ovlp)
+    object.__setattr__(instance, "kinetic", kin)
+    object.__setattr__(instance, "nuclear", nuc)
+    object.__setattr__(instance, "b_tensor", b_tensor)
+    object.__setattr__(instance, "nuclear_repulsion_energy", e_nuc)
+    object.__setattr__(instance, "n_electrons", n_elec)
+    object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
+    return instance

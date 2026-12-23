@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import gzip
 import importlib.metadata as metadata
 import io
 import json
@@ -161,6 +162,30 @@ def test_bioemu2_notices_file_is_bundled():
     assert "microsoft/bioemu2" in text
     assert "Boltz" in text
     assert "PyTorch3D" in text
+
+
+def test_qc_basis_bundle_and_notices_are_bundled_and_clean():
+    data_dir = ROOT / "src/mlx_atomistic/qc/data"
+    notices = data_dir / "BASIS_NOTICES.txt"
+    bundle = data_dir / "basis_bundle.json.gz"
+    assert notices.is_file() and notices.stat().st_size > 0
+    assert bundle.is_file() and 0 < bundle.stat().st_size <= 100_000
+
+    notices_text = notices.read_text(encoding="utf-8")
+    assert "Basis Set Exchange" in notices_text
+    assert "BSD-3-Clause" in notices_text
+    assert "Redistribution and use in source and binary forms" in notices_text
+    bundle_text = gzip.decompress(bundle.read_bytes()).decode("utf-8")
+    payload = json.loads(bundle_text)
+    assert payload.get("schema") == "mlx_atomistic.qc.basis_bundle.v1"
+
+    for label, content in (
+        ("BASIS_NOTICES.txt", notices_text),
+        ("basis_bundle.json.gz", bundle_text),
+    ):
+        lowered = content.lower()
+        for forbidden in ("pyscf", "libcint", "torch", "jax", "vendors", "results"):
+            assert forbidden not in lowered, f"{forbidden!r} leaked into {label}"
 
 
 def test_dft_runtime_evidence_and_oracle_never_import_external_or_product_kernels():
@@ -455,6 +480,7 @@ def test_external_engine_imports_stay_in_documented_reference_scripts():
         Path("scripts/calibrate_openmm_dhfr_npt.py"),
         Path("scripts/generate_openmm_golden_reference.py"),
         Path("scripts/generate_pyscf_silicon_reference.py"),
+        Path("scripts/generate_qc_basis_bundle.py"),
         Path("scripts/openmm_mlx_parity.py"),
         Path("scripts/prepare_openmm_dhfr_implicit.py"),
         Path("scripts/run_charged_pme_parity.py"),
@@ -975,13 +1001,24 @@ def test_all_public_exports_resolve_and_match_dir():
     }
 
     expected_new_qc = {
+        "BasisSet",
+        "BasisShell",
         "MolecularSystem",
         "RHFConfig",
         "RHFResult",
         "RIIntegrals",
         "RIMP2Config",
         "RIMP2Result",
+        "available_basis_sets",
         "build_ri_b_tensor",
+        "build_ri_integrals",
+        "compute_eri_2c",
+        "compute_eri_3c",
+        "compute_kinetic",
+        "compute_nuclear_attraction",
+        "compute_overlap",
+        "default_aux_basis",
+        "load_basis",
         "run_rhf",
         "run_rimp2",
     }

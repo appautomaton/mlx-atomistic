@@ -1,0 +1,80 @@
+Bundled Gaussian Basis Sets and Attribution Notices
+===================================================
+
+The compressed data file ``basis_bundle.json.gz`` in this directory bundles
+curated all-electron Gaussian orbital and density-fitting auxiliary basis sets
+for elements H through Kr (Z = 1..36). These numerical parameters originate
+from the peer-reviewed quantum chemistry literature and are distributed in
+standard Basis Set Exchange (BSD-3-Clause) compatible form for offline runtime
+use.
+
+Included Basis Sets
+-------------------
+
+Orbital basis sets:
+- ``sto-3g``: Minimal Slater-type orbital expansion in 3 Gaussians
+  (H-Ne: W. J. Hehre, R. F. Stewart, and J. A. Pople, J. Chem. Phys. 51, 2657,
+  1969, Na-Ar: W. J. Hehre, R. Ditchfield, R. F. Stewart, and J. A. Pople,
+  J. Chem. Phys. 52, 2769, 1970, K-Ca and Ga-Kr: W. J. Pietro, B. A. Levi,
+  W. J. Hehre, and R. F. Stewart, Inorg. Chem. 19, 2225, 1980, and Sc-Zn:
+  W. J. Pietro and W. J. Hehre, J. Comput. Chem. 4, 241, 1983).
+- ``6-31g*``: Split-valence polarized Pople basis set (6-31G(d))
+  (H-Ne: P. C. Hariharan and J. A. Pople, Theor. Chim. Acta 28, 213, 1973,
+  Na-Ar: M. M. Francl, W. J. Pietro, W. J. Hehre, J. S. Binkley, M. S. Gordon,
+  D. J. DeFrees, and J. A. Pople, J. Chem. Phys. 77, 3654, 1982, K-Zn:
+  V. A. Rassolov, J. A. Pople, M. A. Ratner, and T. L. Windus, J. Chem. Phys.
+  109, 1223, 1998, and Ga-Kr: V. A. Rassolov, M. A. Ratner, J. A. Pople,
+  P. C. Redfern, and L. A. Curtiss, J. Comput. Chem. 22, 976, 2001).
+- ``def2-svp`` and ``def2-tzvp``: Karlsruhe balanced split-valence and
+  triple-zeta valence polarized basis sets
+  (F. Weigend and R. Ahlrichs, Phys. Chem. Chem. Phys. 7, 3297, 2005).
+
+Auxiliary basis sets:
+- ``def2-svp-jkfit`` and ``def2-tzvp-jkfit``: Universal Coulomb and exchange
+  fitting basis sets for Karlsruhe def2 orbital bases
+  (F. Weigend, J. Comput. Chem. 29, 167, 2008).
+- ``def2-svp-ri`` and ``def2-tzvp-ri``: Resolution-of-the-identity MP2
+  correlation fitting basis sets for Karlsruhe def2 orbital bases
+  (F. Weigend, M. Haser, H. Patzelt, and R. Ahlrichs, Chem. Phys. Lett. 294,
+  143, 1998, F. Weigend, A. Kohn, and C. Hattig, J. Chem. Phys. 116, 3175,
+  2002, C. Hattig, Phys. Chem. Chem. Phys. 7, 59, 2005, and A. Hellweg,
+  C. Hattig, S. Hofener, and W. Klopper, Theor. Chem. Acc. 117, 587, 2007).
+
+Basis Set Exchange Provenance and License
+-----------------------------------------
+
+Basis set definitions follow the Molecular Sciences Software Institute (MolSSI)
+Basis Set Exchange compilation (B. P. Pritchard, D. Altarawy, B. Didier,
+T. D. Gibson, and T. L. Windus, J. Chem. Inf. Model. 59, 4814, 2019),
+available under the BSD-3-Clause license.
+
+--- MolSSI Basis Set Exchange (BSD-3-Clause License) ---
+BSD 3-Clause License
+
+Copyright (c) 2017-2025 The Molecular Sciences Software Institute (MolSSI)
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES, LOSS OF USE, DATA, OR PROFITS, OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.

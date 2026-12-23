@@ -6,19 +6,46 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_b_tensor
+    from mlx_atomistic.qc.basis import (
+        BasisSet,
+        BasisShell,
+        available_basis_sets,
+        default_aux_basis,
+        load_basis,
+    )
+    from mlx_atomistic.qc.integrals import (
+        RIIntegrals,
+        build_ri_b_tensor,
+        build_ri_integrals,
+        compute_eri_2c,
+        compute_eri_3c,
+        compute_kinetic,
+        compute_nuclear_attraction,
+        compute_overlap,
+    )
     from mlx_atomistic.qc.molecule import MolecularSystem
     from mlx_atomistic.qc.mp2 import RIMP2Config, RIMP2Result, run_rimp2
     from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "BasisSet": ("mlx_atomistic.qc.basis", "BasisSet"),
+    "BasisShell": ("mlx_atomistic.qc.basis", "BasisShell"),
     "MolecularSystem": ("mlx_atomistic.qc.molecule", "MolecularSystem"),
     "RHFConfig": ("mlx_atomistic.qc.rhf", "RHFConfig"),
     "RHFResult": ("mlx_atomistic.qc.rhf", "RHFResult"),
     "RIIntegrals": ("mlx_atomistic.qc.integrals", "RIIntegrals"),
     "RIMP2Config": ("mlx_atomistic.qc.mp2", "RIMP2Config"),
     "RIMP2Result": ("mlx_atomistic.qc.mp2", "RIMP2Result"),
+    "available_basis_sets": ("mlx_atomistic.qc.basis", "available_basis_sets"),
     "build_ri_b_tensor": ("mlx_atomistic.qc.integrals", "build_ri_b_tensor"),
+    "build_ri_integrals": ("mlx_atomistic.qc.integrals", "build_ri_integrals"),
+    "compute_eri_2c": ("mlx_atomistic.qc.integrals", "compute_eri_2c"),
+    "compute_eri_3c": ("mlx_atomistic.qc.integrals", "compute_eri_3c"),
+    "compute_kinetic": ("mlx_atomistic.qc.integrals", "compute_kinetic"),
+    "compute_nuclear_attraction": ("mlx_atomistic.qc.integrals", "compute_nuclear_attraction"),
+    "compute_overlap": ("mlx_atomistic.qc.integrals", "compute_overlap"),
+    "default_aux_basis": ("mlx_atomistic.qc.basis", "default_aux_basis"),
+    "load_basis": ("mlx_atomistic.qc.basis", "load_basis"),
     "run_rhf": ("mlx_atomistic.qc.rhf", "run_rhf"),
     "run_rimp2": ("mlx_atomistic.qc.mp2", "run_rimp2"),
 }
@@ -31,13 +58,24 @@ _SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "BasisSet",
+    "BasisShell",
     "MolecularSystem",
     "RHFConfig",
     "RHFResult",
     "RIIntegrals",
     "RIMP2Config",
     "RIMP2Result",
+    "available_basis_sets",
     "build_ri_b_tensor",
+    "build_ri_integrals",
+    "compute_eri_2c",
+    "compute_eri_3c",
+    "compute_kinetic",
+    "compute_nuclear_attraction",
+    "compute_overlap",
+    "default_aux_basis",
+    "load_basis",
     "run_rhf",
     "run_rimp2",
 ]
