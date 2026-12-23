@@ -249,11 +249,20 @@ run_dhfr_window() {
   discard="$3"
   mkdir -p "$out/seed-$seed"
   for engine in mlx openmm; do
-    MLX_ATOMISTIC_DEVICE=gpu uv run --locked --extra prep --with openmm==8.5.1 \
-      python scripts/run_bounded_process.py --max-bytes 40000000000 --timeout-seconds 2400 \
-      --trace-out "$out/seed-$seed/$engine-memory.json" -- \
-      python -m scripts.run_dhfr_npt_physical --stage "$engine" --prepared "$prepared" \
-      --out "$out" --seed "$seed" --steps "$steps" --discard-steps "$discard" || return 1
+    if [ "$engine" = "mlx" ]; then
+      MLX_ATOMISTIC_DEVICE=gpu uv run --locked --extra prep \
+        python scripts/run_bounded_process.py --max-bytes 40000000000 --timeout-seconds 2400 \
+        --trace-out "$out/seed-$seed/$engine-memory.json" -- \
+        python -m scripts.run_dhfr_npt_physical --stage "$engine" --prepared "$prepared" \
+        --out "$out" --seed "$seed" --steps "$steps" --discard-steps "$discard" || return 1
+    else
+      ref_py="$(python3 scripts/run_ref.py --print-python)" || return 1
+      MLX_ATOMISTIC_DEVICE=gpu python3 scripts/run_ref.py \
+        scripts/run_bounded_process.py --max-bytes 40000000000 --timeout-seconds 2400 \
+        --trace-out "$out/seed-$seed/$engine-memory.json" -- \
+        "$ref_py" -m scripts.run_dhfr_npt_physical --stage "$engine" --prepared "$prepared" \
+        --out "$out" --seed "$seed" --steps "$steps" --discard-steps "$discard" || return 1
+    fi
   done
   uv run --locked --extra prep python -m scripts.run_dhfr_npt_physical --stage compare \
     --prepared "$prepared" --out "$out" --seed "$seed" --steps "$steps" --discard-steps "$discard"
@@ -301,10 +310,11 @@ MLX_ATOMISTIC_DEVICE=gpu uv run --offline --no-sync python scripts/run_bounded_p
   .venv/bin/python -m scripts.run_dhfr_npt_physical --stage mlx --prepared "$prep" \
   --out "$out" --seed 19 --steps 100000 --discard-steps 25000 \
   --mode streaming --chunk-steps 2500 --frame-interval 2500
-MLX_ATOMISTIC_DEVICE=gpu uv run --offline --locked --extra prep --with openmm==8.5.1 \
-  python scripts/run_bounded_process.py \
+ref_py="$(python3 scripts/run_ref.py --print-python)"
+MLX_ATOMISTIC_DEVICE=gpu python3 scripts/run_ref.py \
+  scripts/run_bounded_process.py \
   --max-bytes 40000000000 --timeout-seconds 4800 --trace-out "$out/seed-19-openmm-memory.json" -- \
-  python -m scripts.run_dhfr_npt_physical --stage openmm --prepared "$prep" \
+  "$ref_py" -m scripts.run_dhfr_npt_physical --stage openmm --prepared "$prep" \
   --out "$out" --seed 19 --steps 100000 --discard-steps 25000 \
   --mode streaming --chunk-steps 2500 --frame-interval 2500
 MLX_ATOMISTIC_DEVICE=cpu uv run --offline --no-sync python -m scripts.run_dhfr_npt_physical \

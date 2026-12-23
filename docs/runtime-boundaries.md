@@ -49,20 +49,23 @@ suite.
 
 ## Reference Engines
 
-- OpenMM is a reference and preview engine. In the current `uv` environment it
-  resolves from the PyPI `openmm==8.5.1` macOS arm64 wheel and exposes
-  `Reference`, `CPU`, and `OpenCL` platforms. We do not build OpenMM locally for
-  this project.
+- OpenMM is a reference and preview engine. Provision it once in a persistent
+  external reference environment outside the repository (for example prebuilt
+  native `osx-arm64` builds exposing `Reference`, `CPU`, `Metal`, and `OpenCL`
+  platforms) and invoke it through `scripts/run_ref.py` via
+  `MLX_ATOMISTIC_REF_PYTHON` or gitignored `.env`. We do not build OpenMM
+  locally or install it into the project `.venv`.
+- PySCF is an optional CPU quantum-chemistry reference engine provisioned in the
+  same persistent external environment when needed, using prebuilt native
+  binaries without local compilation.
 - LAMMPS is a reference engine for GPU/OpenCL semantics and neighbor-list
-  behavior. It is configured as a `uv` local build from the upstream PyPI source
-  package with `PKG_GPU=ON`, `GPU_API=opencl`, and `GPU_PREC=single`.
+  behavior. It is not installed or compiled by `uv sync` or `pyproject.toml`.
 - GROMACS is a reference for biomolecular MD staging, PME/nonbonded performance
   shape, preprocessing boundaries, and trajectory-analysis conventions.
 - CP2K and Quantum ESPRESSO are references for DFT/QM suite boundaries and force
   environment discipline, not product runtime engines for this package.
-- OpenMM and LAMMPS remain outside `project.dependencies`. Reference engines
-  belong to dev/reference workflows unless a future spec explicitly changes
-  that boundary.
+- External reference engines stay completely outside `project.dependencies` and
+  `dependency-groups` in `pyproject.toml`.
 
 ## Vendor Checkouts
 

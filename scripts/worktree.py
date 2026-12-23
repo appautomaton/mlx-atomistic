@@ -177,6 +177,7 @@ def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str],
     vendors_target = meta.get("vendors_target") if meta else None
     models_target = meta.get("models_target") if meta else None
     reference_inputs_target = meta.get("reference_inputs_target") if meta else None
+    env_target = meta.get("env_target") if meta else None
 
     i = 0
     while i < len(tokens):
@@ -196,6 +197,8 @@ def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str],
         if rel == ".venv" and full.is_dir() and not full.is_symlink():
             continue
         if rel == "vendors" and _symlink_matches(full, vendors_target):
+            continue
+        if rel == ".env" and _symlink_matches(full, env_target):
             continue
         if rel == "results":
             if full.is_dir() and not full.is_symlink():
@@ -302,6 +305,11 @@ def create_worktree(
         vendors_target = str(primary / "vendors")
         os.symlink(vendors_target, target / "vendors")
 
+    env_target: str | None = None
+    if (primary / ".env").is_file() and not os.path.lexists(target / ".env"):
+        env_target = str(primary / ".env")
+        os.symlink(env_target, target / ".env")
+
     meta: dict[str, Any] = {
         "name": name,
         "path": str(target.resolve()),
@@ -310,6 +318,7 @@ def create_worktree(
         "vendors_target": vendors_target,
         "models_target": models_target,
         "reference_inputs_target": reference_inputs_target,
+        "env_target": env_target,
     }
     _write_meta(meta_file, meta)
 

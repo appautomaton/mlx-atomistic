@@ -134,12 +134,14 @@ uv run python -m ipykernel install --user --name mlx-atomistic --display-name "m
 uv run jupyter lab
 ```
 
-For OpenMM-only reference comparisons, pass `--with openmm==8.5.1` to `uv run` (see
-[`docs/production-md.md`](docs/production-md.md)) instead of syncing `reference` or `dev`,
-which build LAMMPS locally for selected MD benchmarks.
+For OpenMM, PySCF, or other external reference comparisons, point a gitignored
+`.env` file (or `MLX_ATOMISTIC_REF_PYTHON`, see `.env.example` and
+[`docs/testing.md`](docs/testing.md)) at a persistent external reference
+environment and invoke it through `python3 scripts/run_ref.py` instead of
+disposable `uv run --with` environments or local simulator builds.
 
 For isolated feature branches or parallel agent work, create a linked worktree under
-`.agent/worktrees/<name>` instead of cloning sibling checkouts or syncing `dev`:
+`.agent/worktrees/<name>` instead of cloning sibling checkouts:
 
 ```bash
 uv run --no-project scripts/worktree.py create my-feature
@@ -151,11 +153,11 @@ uv run --no-project scripts/worktree.py remove my-feature
 `feat/<name>` (or `--branch`) from the current committed `HEAD` (or `--base`), and runs
 `uv sync --locked` with inherited `UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` stripped so the
 worktree gets its own test `.venv` from the global `uv` cache via copy-on-write. Pass
-`--no-sync` to skip syncing or `--offline` to use only cached wheels. Shared `vendors/`,
-`results/models`, and `results/reference-inputs` are linked by symlink when present (read-only by
-convention, not enforced by the OS), per-tree outputs stay isolated inside the worktree's own
-`results/` directory, failed setup leaves the checkout intact for recovery, and `remove` blocks on
-dirty or unarchived outputs while keeping the Git branch intact.
+`--no-sync` to skip syncing or `--offline` to use only cached wheels. Shared `.env` (when
+present), `vendors/`, `results/models`, and `results/reference-inputs` are linked by symlink
+when present (read-only by convention, not enforced by the OS), per-tree outputs stay isolated
+inside the worktree's own `results/` directory, failed setup leaves the checkout intact for
+recovery, and `remove` blocks on dirty or unarchived outputs while keeping the Git branch intact.
 
 For short one-off runs where local bytecode or pytest caches are unwanted, pass
 `PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider` rather than disabling the global
