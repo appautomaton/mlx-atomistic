@@ -6,6 +6,18 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mlx_atomistic.enhanced_sampling.analysis import (
+        BinExpectation2DResult,
+        MicrostateSampleResult,
+        TimeSlicedConvergenceResult,
+        TransitionCountResult,
+        basin_free_energy_difference,
+        bin_expectation_2d_from_mbar,
+        count_basin_transitions,
+        metadynamics_time_sliced_convergence,
+        sample_bin_microstates,
+        tiwary_parrinello_reweight,
+    )
     from mlx_atomistic.enhanced_sampling.bundles import (
         ENHANCED_SAMPLING_BUNDLE_SCHEMA,
         verify_enhanced_sampling_bundle,
@@ -36,6 +48,10 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "BinExpectation2DResult": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "BinExpectation2DResult",
+    ),
     "CollectiveVariable": ("mlx_atomistic.enhanced_sampling.cv", "CollectiveVariable"),
     "DihedralCV": ("mlx_atomistic.enhanced_sampling.cv", "DihedralCV"),
     "ENHANCED_SAMPLING_BUNDLE_SCHEMA": (
@@ -47,10 +63,22 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.metadynamics",
         "MetadynamicsResult",
     ),
+    "MicrostateSampleResult": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "MicrostateSampleResult",
+    ),
     "PMF2DResult": ("mlx_atomistic.enhanced_sampling.mbar", "PMF2DResult"),
     "PeriodicTorsionBiasPotential": (
         "mlx_atomistic.enhanced_sampling.umbrella",
         "PeriodicTorsionBiasPotential",
+    ),
+    "TimeSlicedConvergenceResult": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "TimeSlicedConvergenceResult",
+    ),
+    "TransitionCountResult": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "TransitionCountResult",
     ),
     "UmbrellaWindowResult": (
         "mlx_atomistic.enhanced_sampling.umbrella",
@@ -60,24 +88,48 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.metadynamics",
         "WellTemperedMetadynamicsBias",
     ),
+    "basin_free_energy_difference": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "basin_free_energy_difference",
+    ),
+    "bin_expectation_2d_from_mbar": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "bin_expectation_2d_from_mbar",
+    ),
     "circular_statistical_inefficiency": (
         "mlx_atomistic.enhanced_sampling.mbar",
         "circular_statistical_inefficiency",
     ),
+    "count_basin_transitions": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "count_basin_transitions",
+    ),
     "evaluate_umbrella_bias_matrix": (
         "mlx_atomistic.enhanced_sampling.umbrella",
         "evaluate_umbrella_bias_matrix",
+    ),
+    "metadynamics_time_sliced_convergence": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "metadynamics_time_sliced_convergence",
     ),
     "pmf_2d_from_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "pmf_2d_from_mbar"),
     "run_umbrella_window": (
         "mlx_atomistic.enhanced_sampling.umbrella",
         "run_umbrella_window",
     ),
+    "sample_bin_microstates": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "sample_bin_microstates",
+    ),
     "simulate_metadynamics_nvt": (
         "mlx_atomistic.enhanced_sampling.metadynamics",
         "simulate_metadynamics_nvt",
     ),
     "solve_mbar": ("mlx_atomistic.enhanced_sampling.mbar", "solve_mbar"),
+    "tiwary_parrinello_reweight": (
+        "mlx_atomistic.enhanced_sampling.analysis",
+        "tiwary_parrinello_reweight",
+    ),
     "verify_enhanced_sampling_bundle": (
         "mlx_atomistic.enhanced_sampling.bundles",
         "verify_enhanced_sampling_bundle",
@@ -97,21 +149,31 @@ _SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "BinExpectation2DResult",
     "CollectiveVariable",
     "DihedralCV",
     "ENHANCED_SAMPLING_BUNDLE_SCHEMA",
     "MBARResult",
     "MetadynamicsResult",
+    "MicrostateSampleResult",
     "PMF2DResult",
     "PeriodicTorsionBiasPotential",
+    "TimeSlicedConvergenceResult",
+    "TransitionCountResult",
     "UmbrellaWindowResult",
     "WellTemperedMetadynamicsBias",
+    "basin_free_energy_difference",
+    "bin_expectation_2d_from_mbar",
     "circular_statistical_inefficiency",
+    "count_basin_transitions",
     "evaluate_umbrella_bias_matrix",
+    "metadynamics_time_sliced_convergence",
     "pmf_2d_from_mbar",
     "run_umbrella_window",
+    "sample_bin_microstates",
     "simulate_metadynamics_nvt",
     "solve_mbar",
+    "tiwary_parrinello_reweight",
     "verify_enhanced_sampling_bundle",
     "wrap_periodic_angle",
     "write_enhanced_sampling_bundle",
