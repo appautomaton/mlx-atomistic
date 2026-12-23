@@ -146,10 +146,20 @@ def test_wrap_periodic_angle_supports_mlx_numpy_and_scalar():
     wrapped_mx = wrap_periodic_angle(mx.array(angles_np.astype(np.float32)))
     assert isinstance(wrapped_mx, mx.array)
     wrapped_mx_np = np.asarray(wrapped_mx, dtype=np.float64)
-    assert np.all((wrapped_mx_np >= -np.float32(np.pi)) & (wrapped_mx_np < np.float32(np.pi)))
+    assert np.all((wrapped_mx_np >= -np.pi) & (wrapped_mx_np < np.pi))
     # In FP32, -pi and +pi differ by ~1e-7 in sin(-pi), so compare on S^1.
     np.testing.assert_allclose(np.cos(wrapped_mx_np), np.cos(wrapped_np), atol=1e-5)
     np.testing.assert_allclose(np.sin(wrapped_mx_np), np.sin(wrapped_np), atol=1e-5)
+
+    # Exact +-float32(pi) must clamp inside FP64 [-pi, pi) with unit derivative.
+    from mlx_atomistic._dihedral_geometry import _clamp_half_open_pi_mx
+
+    exact_pi = mx.array(np.array([np.pi, -np.pi], dtype=np.float32))
+    clamped = np.asarray(_clamp_half_open_pi_mx(exact_pi), dtype=np.float64)
+    assert np.all((clamped >= -np.pi) & (clamped < np.pi))
+    np.testing.assert_allclose(clamped, [-np.pi, -np.pi], atol=1e-6)
+    grad_pi = np.asarray(mx.grad(lambda x: mx.sum(_clamp_half_open_pi_mx(x)))(exact_pi))
+    np.testing.assert_allclose(grad_pi, [1.0, 1.0], atol=1e-6)
 
 
 @pytest.mark.parametrize("form", ["cosine", "harmonic"])

@@ -76,6 +76,28 @@ def _signed_dihedral_angle(
     return mx.arctan2(mx.where(valid, sine, 0.0), mx.where(valid, cosine, 1.0))
 
 
+def _clamp_half_open_pi_mx(angle: mx.array) -> mx.array:
+    """Keep angles inside FP64 ``[-pi, pi)`` even when ``float32(pi) > pi``."""
+
+    if angle.dtype == mx.float32:
+        # IEEE-754 float32(pi) rounds above exact pi, so -float32(pi) < -np.pi
+        # in FP64. Map exact +-float32(pi) onto -nextafter(float32(pi), 0)
+        # while keeping unit slope with respect to angle.
+        pi_hi_f32 = np.float32(np.pi)
+        pi_lo_f32 = np.nextafter(pi_hi_f32, np.float32(0.0))
+        pi_hi = mx.array(pi_hi_f32, dtype=mx.float32)
+        shift_pos = mx.array(np.float32(float(pi_hi_f32) + float(pi_lo_f32)), dtype=mx.float32)
+        shift_neg = mx.array(np.float32(float(pi_hi_f32) - float(pi_lo_f32)), dtype=mx.float32)
+        return mx.where(
+            angle >= pi_hi,
+            angle - shift_pos,
+            mx.where(angle <= -pi_hi, angle + shift_neg, angle),
+        )
+    pi_val = mx.array(np.pi, dtype=angle.dtype)
+    two_pi = mx.array(2.0 * np.pi, dtype=angle.dtype)
+    return mx.where(angle >= pi_val, angle - two_pi, angle)
+
+
 def _signed_dihedral_angle_iupac(
     delta_ab: mx.array,
     delta_bc: mx.array,
@@ -94,18 +116,14 @@ def _signed_dihedral_angle_iupac(
     cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1)
     valid = _valid_dihedral_mask(delta_bc, cross_ab_bc, cross_bc_cd, sine, cosine, eps)
     angle = mx.arctan2(mx.where(valid, -sine, 0.0), mx.where(valid, cosine, 1.0))
-    pi_val = mx.array(np.pi, dtype=angle.dtype)
-    two_pi = mx.array(2.0 * np.pi, dtype=angle.dtype)
-    return mx.where(angle >= pi_val, angle - two_pi, angle)
+    return _clamp_half_open_pi_mx(angle)
 
 
 def wrap_iupac_angle_mx(angle: mx.array) -> mx.array:
     """Wrap an angle in radians onto the half-open interval ``[-pi, pi)``."""
 
     wrapped = mx.arctan2(mx.sin(angle), mx.cos(angle))
-    pi_val = mx.array(np.pi, dtype=wrapped.dtype)
-    two_pi = mx.array(2.0 * np.pi, dtype=wrapped.dtype)
-    return mx.where(wrapped >= pi_val, wrapped - two_pi, wrapped)
+    return _clamp_half_open_pi_mx(wrapped)
 
 
 def dihedral_geometry(
