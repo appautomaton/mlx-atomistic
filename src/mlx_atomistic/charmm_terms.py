@@ -8,6 +8,12 @@ from math import pi
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._dihedral_geometry import (
+    _signed_dihedral_angle as _signed_dihedral_angle,
+)
+from mlx_atomistic._dihedral_geometry import (
+    dihedral_angles_internal,
+)
 from mlx_atomistic.core import Cell, as_mx_array
 
 
@@ -88,46 +94,12 @@ def _all_pairs(count: int) -> mx.array:
     return mx.array(pairs, dtype=mx.int32)
 
 
-def _signed_dihedral_angle(
-    delta_ab: mx.array,
-    delta_bc: mx.array,
-    cross_ab_bc: mx.array,
-    cross_bc_cd: mx.array,
-) -> mx.array:
-    """Return the signed torsion angle in radians, exact at planar geometries.
-
-    An arccos of the cosine loses its slope at 0 and 180 degrees, where FP32
-    cannot resolve the angle. The two-argument arctangent keeps full precision
-    there. ``delta_bc`` points from the third atom to the second one.
-    """
-
-    sine = _norm(delta_bc) * mx.sum(delta_ab * cross_bc_cd, axis=-1)
-    cosine = mx.sum(cross_ab_bc * cross_bc_cd, axis=-1)
-    # Collinear atoms have no torsion angle. Return zero with a finite gradient.
-    undefined = (sine == 0.0) & (cosine == 0.0)
-    return mx.arctan2(sine, mx.where(undefined, 1.0, cosine))
-
-
 def _dihedral_angles(
     positions: mx.array,
     atoms: mx.array,
     cell: Cell | None,
 ) -> mx.array:
-    i = atoms[:, 0]
-    j = atoms[:, 1]
-    k = atoms[:, 2]
-    m = atoms[:, 3]
-    delta_ab = positions[j] - positions[i]
-    delta_bc = positions[j] - positions[k]
-    delta_cd = positions[m] - positions[k]
-    if cell is not None:
-        delta_ab = cell.minimum_image(delta_ab)
-        delta_bc = cell.minimum_image(delta_bc)
-        delta_cd = cell.minimum_image(delta_cd)
-
-    cross_ab_bc = _cross(delta_ab, delta_bc)
-    cross_bc_cd = _cross(delta_bc, delta_cd)
-    return _signed_dihedral_angle(delta_ab, delta_bc, cross_ab_bc, cross_bc_cd)
+    return dihedral_angles_internal(positions, atoms, cell)
 
 
 def _periodic_spline_derivatives(values: np.ndarray, *, axis: int) -> np.ndarray:

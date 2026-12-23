@@ -15,6 +15,13 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.gbsa import (
+    DEFAULT_PROBE_RADIUS_A,
+    DEFAULT_RADIUS_OFFSET_A,
+    DEFAULT_SOLUTE_DIELECTRIC,
+    DEFAULT_SOLVENT_DIELECTRIC,
+    DEFAULT_SURFACE_AREA_ENERGY_KJ_MOL_A2,
+)
 from mlx_atomistic.prep._amber_io import (
     AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS as AMBER_AKMA_VELOCITY_TO_ANGSTROM_PER_PS,
 )
@@ -85,12 +92,82 @@ UNSUPPORTED_AMBER_FLAG_PREFIXES = {
 }
 
 
+def _amber_gbsa_obc2_parameters(
+    topology: AmberPrmtop,
+    *,
+    atom_count: int,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Parse AMBER ``%FLAG RADII`` and ``%FLAG SCREEN`` for OBC2 GBSA."""
+
+    if "RADII" not in topology.flags:
+        msg = "AMBER prmtop is missing %FLAG RADII required for implicit_solvent='obc2'"
+        raise ValueError(msg)
+    if "SCREEN" not in topology.flags:
+        msg = "AMBER prmtop is missing %FLAG SCREEN required for implicit_solvent='obc2'"
+        raise ValueError(msg)
+    radii = np.asarray(topology.flags["RADII"], dtype=np.float32)
+    scales = np.asarray(topology.flags["SCREEN"], dtype=np.float32)
+    if radii.shape != (atom_count,):
+        msg = f"%FLAG RADII must have length {atom_count}, got {radii.shape[0]}"
+        raise ValueError(msg)
+    if scales.shape != (atom_count,):
+        msg = f"%FLAG SCREEN must have length {atom_count}, got {scales.shape[0]}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(radii)) or np.any(radii <= DEFAULT_RADIUS_OFFSET_A):
+        msg = (
+            "%FLAG RADII values must be finite and greater than "
+            f"radius_offset={DEFAULT_RADIUS_OFFSET_A}"
+        )
+        raise ValueError(msg)
+    if not np.all(np.isfinite(scales)) or np.any(scales < 0.0):
+        msg = "%FLAG SCREEN values must be finite and non-negative"
+        raise ValueError(msg)
+    gbsa_metadata: dict[str, Any] = {
+        "model": "obc2",
+        "solvent_dielectric": float(DEFAULT_SOLVENT_DIELECTRIC),
+        "solute_dielectric": float(DEFAULT_SOLUTE_DIELECTRIC),
+        "surface_area_energy": float(DEFAULT_SURFACE_AREA_ENERGY_KJ_MOL_A2),
+        "probe_radius": float(DEFAULT_PROBE_RADIUS_A),
+        "radius_offset": float(DEFAULT_RADIUS_OFFSET_A),
+    }
+    radius_set_raw = topology.optional_values("RADIUS_SET")
+    if radius_set_raw:
+        gbsa_metadata["radius_set"] = " ".join(str(item).strip() for item in radius_set_raw).strip()
+    return radii, scales, gbsa_metadata
+
+
 def import_amber_prmtop(
     *,
     prmtop_path: str | Path,
     coords_path: str | Path,
+    implicit_solvent: str | None = None,
 ) -> PreparedSystem:
-    """Import an AMBER `prmtop` plus `inpcrd`/`rst7` coordinate file."""
+    """Import an AMBER ``prmtop`` plus ``inpcrd``/``rst7`` coordinate file.
+
+    Args:
+        prmtop_path: Path to the AMBER prmtop topology file.
+        coords_path: Path to the AMBER inpcrd or rst7 coordinate file.
+        implicit_solvent: Optional implicit-solvent model. ``None`` preserves
+            vacuum or explicit-solvent behavior. Pass ``"obc2"`` to parse
+            ``%FLAG RADII`` and ``%FLAG SCREEN`` and enable ``GBSAForcePotential``.
+
+    Returns:
+        Validated ``PreparedSystem`` ready for artifact serialization.
+
+    Raises:
+        ValueError: If ``implicit_solvent`` is unsupported or required GBSA
+            flags are missing or invalid.
+    """
+
+    normalized_implicit: str | None = None
+    if implicit_solvent is not None:
+        if not isinstance(implicit_solvent, str):
+            msg = f"unsupported implicit_solvent {implicit_solvent!r}, expected None or 'obc2'"
+            raise ValueError(msg)
+        normalized_implicit = implicit_solvent.strip().lower()
+        if normalized_implicit != "obc2":
+            msg = f"unsupported implicit_solvent {implicit_solvent!r}, expected None or 'obc2'"
+            raise ValueError(msg)
 
     prmtop_path = Path(prmtop_path)
     coords_path = Path(coords_path)
@@ -230,6 +307,15 @@ def import_amber_prmtop(
         supported_terms.append("distance_constraint")
     if virtual_site_types.shape[0]:
         supported_terms.append("virtual_site")
+    gbsa_radius = np.asarray([], dtype=np.float32)
+    gbsa_scale = np.asarray([], dtype=np.float32)
+    gbsa_metadata: dict[str, Any] = {}
+    if normalized_implicit == "obc2":
+        gbsa_radius, gbsa_scale, gbsa_metadata = _amber_gbsa_obc2_parameters(
+            topology,
+            atom_count=atom_count,
+        )
+        supported_terms.append("gbsa")
     term_counts = _term_counts(
         bonds=bonds,
         angles=angles,
@@ -243,6 +329,7 @@ def import_amber_prmtop(
             "amber_14_exceptions": int(len(raw_14_scaling)),
             "amber_excluded_pairs": int(max(0, exception_pairs.shape[0] - len(raw_14_scaling))),
             "virtual_site": int(virtual_site_types.shape[0]),
+            **({"gbsa": int(atom_count)} if normalized_implicit == "obc2" else {}),
         }
     )
     negative_lj_pair_policy = _amber_allowed_negative_lj_pair_policy(topology)
@@ -250,7 +337,17 @@ def import_amber_prmtop(
         "nonbonded_exception": {
             "source": "AMBER excluded-atom list and dihedral 1-4 records",
             "amber_14_scaling": _amber_14_scaling_metadata(topology, raw_14_scaling),
-        }
+        },
+        **(
+            {
+                "gbsa": {
+                    "source": "AMBER prmtop %FLAG RADII and %FLAG SCREEN",
+                    **gbsa_metadata,
+                }
+            }
+            if normalized_implicit == "obc2"
+            else {}
+        ),
     }
 
     metadata = PreparedSystemMetadata(
@@ -259,6 +356,7 @@ def import_amber_prmtop(
             "kind": "amber",
             "prmtop_path": str(prmtop_path),
             "coords_path": str(coords_path),
+            **({"implicit_solvent": normalized_implicit} if normalized_implicit else {}),
         },
         selections={
             "atom_count": atom_count,
@@ -309,6 +407,7 @@ def import_amber_prmtop(
             "Imported from fixed-topology AMBER files. MLX generates trajectories; "
             "this importer does not run an external MD engine.",
         ],
+        protocol_metadata={"gbsa": gbsa_metadata} if normalized_implicit == "obc2" else {},
     )
     prepared = PreparedSystem(
         metadata=metadata,
@@ -358,6 +457,8 @@ def import_amber_prmtop(
         virtual_site_weights=virtual_site_weights,
         virtual_site_types=virtual_site_types,
         molecule_ids=molecule_ids,
+        gbsa_radius=gbsa_radius,
+        gbsa_scale=gbsa_scale,
     )
     try:
         prepared.validate()
