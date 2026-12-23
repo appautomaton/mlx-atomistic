@@ -195,13 +195,36 @@ def _pressure_diagnostics_from_virial(
     return virial, tensor, mx.trace(tensor) / 3.0
 
 
+_INITIALIZE_EXPORTS = frozenset(
+    {
+        "SpeedDistributionResult",
+        "maxwell_boltzmann_speed_distribution",
+    }
+)
+
+
+def __getattr__(name: str):
+    if name in _INITIALIZE_EXPORTS:
+        from mlx_atomistic import initialize
+
+        return getattr(initialize, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _INITIALIZE_EXPORTS)
+
+
 def _temperature_degrees_of_freedom(
     positions: mx.array,
     constraints: DistanceConstraints | None,
+    *,
+    remove_com: bool = True,
 ) -> int:
     dof = int(positions.size)
     if constraints is not None:
         dof -= int(constraints.pairs.shape[0])
-    if positions.shape[0] > 1:
+    if remove_com and positions.shape[0] > 1:
         dof -= 3
     return max(1, dof)

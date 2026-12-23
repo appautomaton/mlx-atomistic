@@ -423,3 +423,108 @@ def test_hmr_large_system_stays_compact_in_json_and_checkpoint(tmp_path):
     loaded = load_simulation_checkpoint(ckpt_path)
     assert loaded.hmr_state["selected_hydrogen_count"] == pair_count
     assert loaded.hmr_state["transformed_masses_sha256"] == hmr_mass_array_sha256(hmr.masses)
+
+
+def test_hmr_4fs_constrained_dynamics_on_alanine_dipeptide(tmp_path):
+    from pathlib import Path
+
+    from mlx_atomistic.initialize import thermal_velocities
+    from mlx_atomistic.md import (
+        LangevinThermostat,
+        SimulationConfig,
+        simulate_nve,
+        simulate_nvt,
+    )
+    from mlx_atomistic.prep.topology_import import import_amber_prmtop
+    from mlx_atomistic.units import (
+        BOLTZMANN_CONSTANT_KJ_MOL_K,
+        DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+    )
+
+    fixtures = Path(__file__).resolve().parent / "fixtures" / "amber"
+    prepared = import_amber_prmtop(
+        prmtop_path=fixtures / "alanine-dipeptide-implicit.prmtop",
+        coords_path=fixtures / "alanine-dipeptide-implicit.inpcrd",
+        implicit_solvent="obc2",
+    )
+    hmr = apply_hydrogen_mass_repartitioning(prepared, target_hydrogen_mass=3.024)
+    save_prepared_system(hmr, tmp_path)
+
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    system, terms, constraints = build_mlx_system_from_artifact(artifact)
+    assert constraints is not None
+
+    hydrogen_mask = np.char.upper(np.asarray(prepared.symbols, dtype=str)) == "H"
+    np.testing.assert_allclose(np.asarray(system.masses)[hydrogen_mask], 3.024, rtol=1e-6)
+    np.testing.assert_allclose(
+        float(np.sum(np.asarray(system.masses, dtype=np.float64))),
+        float(np.sum(np.asarray(prepared.masses, dtype=np.float64))),
+        atol=1e-5,
+    )
+
+    start_positions, init_err = constraints.apply_positions(
+        system.positions,
+        system.masses,
+        system.cell,
+    )
+    assert float(init_err) <= 1e-4
+
+    start_velocities = thermal_velocities(
+        int(start_positions.shape[0]),
+        temperature=300.0,
+        masses=system.masses,
+        seed=17,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        positions=start_positions,
+        cell=system.cell,
+        constraints=constraints,
+        remove_com=True,
+    )
+
+    config = SimulationConfig(
+        dt=0.004,
+        steps=150,
+        sample_interval=25,
+        diagnostic_interval=10,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        force_to_acceleration_scale=100.0,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+    )
+
+    nve = simulate_nve(
+        start_positions,
+        start_velocities,
+        masses=system.masses,
+        cell=system.cell,
+        force_terms=terms,
+        constraints=constraints,
+        config=config,
+    )
+    nve_positions = np.asarray(nve.sampled_positions)
+    nve_total_energy = np.asarray(nve.total_energy)
+    nve_constraint_err = np.asarray(nve.constraint_max_error)
+    assert np.all(np.isfinite(nve_positions))
+    assert np.all(np.isfinite(nve_total_energy))
+    assert float(np.max(nve_constraint_err)) <= 1e-4
+    assert float(np.asarray(nve.max_energy_drift)) < 25.0
+
+    nvt = simulate_nvt(
+        start_positions,
+        start_velocities,
+        masses=system.masses,
+        cell=system.cell,
+        force_terms=terms,
+        constraints=constraints,
+        config=config,
+        thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=29),
+    )
+    nvt_positions = np.asarray(nvt.sampled_positions)
+    nvt_total_energy = np.asarray(nvt.total_energy)
+    nvt_constraint_err = np.asarray(nvt.constraint_max_error)
+    nvt_temperature = np.asarray(nvt.temperature)
+    assert np.all(np.isfinite(nvt_positions))
+    assert np.all(np.isfinite(nvt_total_energy))
+    assert float(np.max(nvt_constraint_err)) <= 1e-4
+    assert 200.0 < float(np.mean(nvt_temperature)) < 400.0
+    assert float(np.max(nvt_temperature)) < 600.0
