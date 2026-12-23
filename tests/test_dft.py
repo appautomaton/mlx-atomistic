@@ -3,6 +3,7 @@ import json
 import numpy as np
 import pytest
 
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.core import Cell
 from mlx_atomistic.dft import (
     DenseHamiltonianReference,
@@ -453,12 +454,12 @@ def test_local_pseudopotential_force_zero_for_symmetric_uniform_density():
     np.testing.assert_allclose(force, [0.0, 0.0, 0.0], atol=1e-5)
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_upf_and_gth_parsers_capture_local_and_nonlocal_metadata():
-    upf = read_upf("vendors/quantum-espresso/pseudo/Si_r.upf")
-    single_gth = read_gth("vendors/quantum-espresso/pseudo/C-q4.gth", element="C")
+    upf = read_upf(resolve_reference_input("qe/7.5/Si_r.upf"))
+    single_gth = read_gth(resolve_reference_input("qe/7.5/C-q4.gth"), element="C")
     database_gth = read_gth(
-        "vendors/cp2k/data/GTH_POTENTIALS",
+        resolve_reference_input("cp2k/v2026.1/GTH_POTENTIALS"),
         element="H",
         name="GTH-BLYP-q1",
     )
@@ -478,13 +479,17 @@ def test_upf_and_gth_parsers_capture_local_and_nonlocal_metadata():
     assert database_gth.valence_charge == pytest.approx(1.0)
 
     with pytest.raises(ValueError, match="requested GTH entry"):
-        read_gth("vendors/cp2k/data/GTH_POTENTIALS", element="Xe", name="missing")
+        read_gth(
+            resolve_reference_input("cp2k/v2026.1/GTH_POTENTIALS"),
+            element="Xe",
+            name="missing",
+        )
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_ion_collection_local_fields_are_finite_and_periodic():
     grid = RealSpaceGrid((4, 4, 4), [6.0, 6.0, 6.0])
-    gth = read_gth("vendors/quantum-espresso/pseudo/H-q1.gth", element="H")
+    gth = read_gth(resolve_reference_input("qe/7.5/H-q1.gth"), element="H")
     first = LocalPseudopotentialField(IonCollection([Ion("H", [3.0, 3.0, 3.0], gth)]))
     translated = LocalPseudopotentialField(IonCollection([Ion("H", [9.0, 3.0, 3.0], gth)]))
 
@@ -495,10 +500,10 @@ def test_ion_collection_local_fields_are_finite_and_periodic():
     np.testing.assert_allclose(first_field, translated_field, atol=1e-6)
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_dft_system_ions_default_electron_count_and_run_scf_for_gth_and_upf():
-    gth = read_gth("vendors/quantum-espresso/pseudo/H-q1.gth", element="H")
-    upf = read_upf("vendors/quantum-espresso/pseudo/Si_r.upf")
+    gth = read_gth(resolve_reference_input("qe/7.5/H-q1.gth"), element="H")
+    upf = read_upf(resolve_reference_input("qe/7.5/Si_r.upf"))
     gth_system = DFTSystem(
         cell=[6.0, 6.0, 6.0],
         grid_shape=(4, 4, 4),
@@ -528,7 +533,7 @@ def test_dft_system_ions_default_electron_count_and_run_scf_for_gth_and_upf():
     assert "nonlocal_pseudopotential" in upf_result.energy_by_term
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_ion_local_force_matches_fixed_density_finite_difference():
     grid = RealSpaceGrid((6, 6, 6), [6.0, 6.0, 6.0])
     coordinates = np.array(grid.coordinates())
@@ -536,7 +541,7 @@ def test_ion_local_force_matches_fixed_density_finite_difference():
         -np.sum((coordinates - np.array([3.4, 3.0, 3.0])) ** 2, axis=-1) / 0.8
     ).astype(np.float32)
     density *= 1.0 / (np.sum(density) * grid.dv)
-    gth = read_gth("vendors/quantum-espresso/pseudo/H-q1.gth", element="H")
+    gth = read_gth(resolve_reference_input("qe/7.5/H-q1.gth"), element="H")
     field = LocalPseudopotentialField(IonCollection([Ion("H", [3.0, 3.0, 3.0], gth)]))
     force = np.array(field.forces(density, grid))[0]
 
@@ -555,7 +560,7 @@ def test_ion_local_force_matches_fixed_density_finite_difference():
     np.testing.assert_allclose(force[1:], [0.0, 0.0], atol=2e-4)
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_upf_local_force_matches_fixed_density_finite_difference():
     grid = RealSpaceGrid((6, 6, 6), [8.0, 8.0, 8.0])
     coordinates = np.array(grid.coordinates())
@@ -563,7 +568,7 @@ def test_upf_local_force_matches_fixed_density_finite_difference():
         -np.sum((coordinates - np.array([4.4, 4.0, 4.0])) ** 2, axis=-1) / 1.0
     ).astype(np.float32)
     density *= 4.0 / (np.sum(density) * grid.dv)
-    upf = read_upf("vendors/quantum-espresso/pseudo/Si_r.upf")
+    upf = read_upf(resolve_reference_input("qe/7.5/Si_r.upf"))
     field = LocalPseudopotentialField(IonCollection([Ion("Si", [4.0, 4.0, 4.0], upf)]))
     force = np.array(field.forces(density, grid))[0]
 
@@ -582,9 +587,9 @@ def test_upf_local_force_matches_fixed_density_finite_difference():
     np.testing.assert_allclose(force[1:], [0.0, 0.0], atol=2e-4)
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_scf_total_energy_force_check_works_for_gth_ion_system():
-    gth = read_gth("vendors/quantum-espresso/pseudo/H-q1.gth", element="H")
+    gth = read_gth(resolve_reference_input("qe/7.5/H-q1.gth"), element="H")
     system = DFTSystem(
         cell=[6.0, 6.0, 6.0],
         grid_shape=(4, 4, 4),

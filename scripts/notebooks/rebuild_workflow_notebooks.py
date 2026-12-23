@@ -920,8 +920,10 @@ from mlx_atomistic.dft import (
     run_scf,
 )
 
-upf = read_upf(ROOT / "vendors/quantum-espresso/pseudo/Si_r.upf")
-gth = read_gth(ROOT / "vendors/quantum-espresso/pseudo/H-q1.gth", element="H")
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
+
+upf = read_upf(resolve_reference_input("qe/7.5/Si_r.upf"))
+gth = read_gth(resolve_reference_input("qe/7.5/H-q1.gth"), element="H")
 
 metadata = [
     {

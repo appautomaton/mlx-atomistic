@@ -11,18 +11,26 @@ import json
 import math
 import platform as platform_module
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from mlx_atomistic.benchmarks import get_hardware_info, normalize_benchmark_payload
+from mlx_atomistic.benchmarks._paths import REFERENCE_INPUTS_ROOT
+from mlx_atomistic.benchmarks._reference_inputs import default_reference_input_path
 
 ENGINE = "openmm-reference"
 TIMING_METRIC = "ns_per_day"
 COMMAND = "uv run python scripts/benchmark_openmm_dhfr.py"
 
-OPENMM_DHFR_MINIMIZED = Path("vendors/openmm/examples/benchmarks/5dfr_minimized.pdb")
-OPENMM_DHFR_SOLVATED = Path("vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb")
+OPENMM_DHFR_MINIMIZED_ASSET_ID = "openmm/8.5.1/5dfr_minimized.pdb"
+OPENMM_DHFR_SOLVATED_ASSET_ID = "openmm/8.5.1/5dfr_solv-cube_equil.pdb"
+OPENMM_DHFR_MINIMIZED = default_reference_input_path(
+    OPENMM_DHFR_MINIMIZED_ASSET_ID, root=REFERENCE_INPUTS_ROOT
+)
+OPENMM_DHFR_SOLVATED = default_reference_input_path(
+    OPENMM_DHFR_SOLVATED_ASSET_ID, root=REFERENCE_INPUTS_ROOT
+)
 AMBER20_JAC_PRMTOP = Path("results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop")
 AMBER20_JAC_INPCRD = Path("results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd")
 
@@ -232,7 +240,8 @@ def _build_system(
     app = api.app
     unit = api.unit
     if spec.case == "dhfr-implicit":
-        pdb = app.PDBFile(str(repo_root / OPENMM_DHFR_MINIMIZED))
+        pdb_path = _resolve_input_path(spec.input_paths[0], repo_root)
+        pdb = app.PDBFile(str(pdb_path))
         force_field = app.ForceField("amber99sb.xml", "amber99_obc.xml")
         system = force_field.createSystem(
             pdb.topology,
@@ -249,7 +258,8 @@ def _build_system(
         }
 
     if spec.case == "dhfr-5dfr-pme":
-        pdb = app.PDBFile(str(repo_root / OPENMM_DHFR_SOLVATED))
+        pdb_path = _resolve_input_path(spec.input_paths[0], repo_root)
+        pdb = app.PDBFile(str(pdb_path))
         force_field = app.ForceField("amber99sb.xml", "tip3p.xml")
         system = force_field.createSystem(
             pdb.topology,
@@ -401,15 +411,30 @@ def _validate_args(args: argparse.Namespace) -> None:
         raise ValueError(msg)
 
 
+def _resolve_input_path(path: Path, repo_root: Path) -> Path:
+    return path if path.is_absolute() else (repo_root / path)
+
+
 def _case_spec(args: argparse.Namespace) -> CaseSpec:
-    return CASE_SPECS[args.case]
+    spec = CASE_SPECS[args.case]
+    if spec.case == "dhfr-implicit":
+        return replace(
+            spec,
+            input_paths=(default_reference_input_path(OPENMM_DHFR_MINIMIZED_ASSET_ID),),
+        )
+    if spec.case == "dhfr-5dfr-pme":
+        return replace(
+            spec,
+            input_paths=(default_reference_input_path(OPENMM_DHFR_SOLVATED_ASSET_ID),),
+        )
+    return spec
 
 
 def _input_status(spec: CaseSpec, repo_root: Path) -> dict[str, Any]:
     existing: list[str] = []
     missing: list[str] = []
     for path in spec.input_paths:
-        if (repo_root / path).exists():
+        if _resolve_input_path(path, repo_root).exists():
             existing.append(str(path))
         else:
             missing.append(str(path))
@@ -424,7 +449,7 @@ def _input_status(spec: CaseSpec, repo_root: Path) -> dict[str, Any]:
 def _raw_input_metadata(spec: CaseSpec, repo_root: Path) -> list[dict[str, Any]]:
     metadata = []
     for path in spec.input_paths:
-        target = repo_root / path
+        target = _resolve_input_path(path, repo_root)
         metadata.append(
             {
                 "path": str(path),
@@ -440,7 +465,7 @@ def _input_atom_count(spec: CaseSpec, repo_root: Path) -> int | None:
         count = _amber_prmtop_atom_count(repo_root / AMBER20_JAC_PRMTOP)
         if count is not None:
             return count
-    return _pdb_atom_count(repo_root / spec.input_paths[0])
+    return _pdb_atom_count(_resolve_input_path(spec.input_paths[0], repo_root))
 
 
 def _pdb_atom_count(path: Path) -> int | None:

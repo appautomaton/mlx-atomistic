@@ -60,9 +60,9 @@ Keep the primary checkout on `main` and never switch branches inside a worktree
 that another session is using. Inside your assigned worktree, write only in that
 tree and its `results/` directory, and use its own `.venv` rather than creating
 extra environments or downloading models unless the assignment asks for them.
-The linked `vendors/` and `results/models` paths are symlinks (read-only by
-convention, not enforced by the OS), so treat them strictly as read-only inputs
-and keep the `vendors/` reference boundary intact.
+The linked `vendors/`, `results/models`, and `results/reference-inputs` paths
+are symlinks (read-only by convention, not enforced by the OS), so treat them
+strictly as read-only inputs and keep the `vendors/` reference boundary intact.
 
 When setup fails or you encounter dirty files, unexpected ignored outputs, or
 anything ambiguous, stop and raise it for review instead of forcing cleanup.

@@ -147,15 +147,25 @@ def validate_source_manifest(
         _mapping(contract.get("workload"), name="contract workload").get("pme"),
         name="contract PME",
     )
+    expected_pdb_filename = target.get("pdb_filename") or Path(
+        str(target.get("pdb_path", ""))
+    ).name
+    expected_benchmark_filename = target.get("benchmark_filename") or Path(
+        str(target.get("vendor_benchmark_path", ""))
+    ).name
     checks = {
         "manifest_schema": (
             manifest.get("schema") == "mlx-atomistic.openmm-5dfr-preparation.v1"
         ),
         "case_id": manifest.get("case_id") == target.get("case_id"),
-        "pdb_path": pdb.get("path") == target.get("pdb_path"),
+        "pdb_filename": (
+            bool(expected_pdb_filename)
+            and Path(str(pdb.get("path", ""))).name == expected_pdb_filename
+        ),
         "pdb_sha256": pdb.get("sha256") == target.get("pdb_sha256"),
-        "vendor_benchmark_path": (
-            benchmark.get("path") == target.get("vendor_benchmark_path")
+        "benchmark_filename": (
+            bool(expected_benchmark_filename)
+            and Path(str(benchmark.get("path", ""))).name == expected_benchmark_filename
         ),
         "vendor_benchmark_sha256": (
             benchmark.get("sha256") == target.get("vendor_benchmark_sha256")

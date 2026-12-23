@@ -20,6 +20,13 @@ from mlx_atomistic.artifacts import (
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
 )
+from mlx_atomistic.benchmarks._paths import REFERENCE_INPUTS_ROOT
+from mlx_atomistic.benchmarks._reference_inputs import (
+    default_reference_input_path,
+    reference_inputs_root,
+    resolve_reference_input,
+    verify_file_against_asset,
+)
 from mlx_atomistic.mm import molecule_identity_sha256, normalize_molecule_ids
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.schema import (
@@ -37,10 +44,15 @@ except ImportError:  # pragma: no cover - direct script execution.
 CASE_ID = "dhfr-5dfr-pme"
 MANIFEST_SCHEMA = "mlx-atomistic.openmm-5dfr-preparation.v1"
 MANIFEST_NAME = "source_manifest.json"
-OPENMM_DHFR_SOLVATED = Path(
-    "vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb"
+OPENMM_DHFR_SOLVATED_ASSET_ID = "openmm/8.5.1/5dfr_solv-cube_equil.pdb"
+OPENMM_APOA1_ASSET_ID = "openmm/8.5.1/apoa1.pdb"
+OPENMM_BENCHMARK_ASSET_ID = "openmm/8.5.1/benchmark.py"
+OPENMM_DHFR_SOLVATED = default_reference_input_path(
+    OPENMM_DHFR_SOLVATED_ASSET_ID, root=REFERENCE_INPUTS_ROOT
 )
-OPENMM_BENCHMARK_SOURCE = Path("vendors/openmm/examples/benchmarks/benchmark.py")
+OPENMM_BENCHMARK_SOURCE = default_reference_input_path(
+    OPENMM_BENCHMARK_ASSET_ID, root=REFERENCE_INPUTS_ROOT
+)
 DEFAULT_OUT = Path("results/dhfr-npt-closure/prepared")
 FORCE_FIELD_FILES = ("amber99sb.xml", "tip3p.xml")
 EXPECTED_FORCE_CLASSES = {
@@ -62,6 +74,7 @@ class ExplicitBenchmarkSpec:
         case_id: str,
         manifest_schema: str,
         source_pdb: Path,
+        source_pdb_asset_id: str,
         default_out: Path,
         force_field_files: tuple[str, ...],
         parameter_source: str,
@@ -73,6 +86,7 @@ class ExplicitBenchmarkSpec:
         self.case_id = case_id
         self.manifest_schema = manifest_schema
         self.source_pdb = source_pdb
+        self.source_pdb_asset_id = source_pdb_asset_id
         self.default_out = default_out
         self.force_field_files = force_field_files
         self.parameter_source = parameter_source
@@ -86,6 +100,7 @@ DHFR_SPEC = ExplicitBenchmarkSpec(
     case_id=CASE_ID,
     manifest_schema=MANIFEST_SCHEMA,
     source_pdb=OPENMM_DHFR_SOLVATED,
+    source_pdb_asset_id=OPENMM_DHFR_SOLVATED_ASSET_ID,
     default_out=DEFAULT_OUT,
     force_field_files=FORCE_FIELD_FILES,
     parameter_source="openmm_amber99sb_tip3p",
@@ -96,7 +111,8 @@ APOA1_SPEC = ExplicitBenchmarkSpec(
     name="apoa1",
     case_id="apoa1-pme",
     manifest_schema="mlx-atomistic.openmm-apoa1-preparation.v1",
-    source_pdb=Path("vendors/openmm/examples/benchmarks/apoa1.pdb"),
+    source_pdb=default_reference_input_path(OPENMM_APOA1_ASSET_ID, root=REFERENCE_INPUTS_ROOT),
+    source_pdb_asset_id=OPENMM_APOA1_ASSET_ID,
     default_out=Path("results/md-benchmarks/apoa1/prepared"),
     force_field_files=(
         "amber14/protein.ff14SB.xml",
@@ -141,7 +157,7 @@ def main() -> None:
     result = prepare_openmm_explicit(
         spec=spec,
         repo_root=args.repo_root,
-        pdb_path=spec.source_pdb if args.pdb is None else args.pdb,
+        pdb_path=args.pdb,
         out_dir=spec.default_out if args.out is None else args.out,
     )
     if args.json:
@@ -190,17 +206,23 @@ def prepare_openmm_explicit(
     *,
     spec: ExplicitBenchmarkSpec,
     repo_root: Path,
-    pdb_path: Path,
+    pdb_path: Path | None = None,
     out_dir: Path,
 ) -> dict[str, Any]:
     """Build one exact official OpenMM explicit-solvent PME benchmark artifact."""
 
     root = Path(repo_root).resolve()
-    source_pdb = _require_exact_source(root, pdb_path, spec=spec)
-    benchmark_source = (root / OPENMM_BENCHMARK_SOURCE).resolve()
-    if not benchmark_source.is_file():
-        msg = f"missing OpenMM benchmark construction source: {OPENMM_BENCHMARK_SOURCE}"
-        raise FileNotFoundError(msg)
+    ref_root = reference_inputs_root()
+    effective_ref_root = ref_root if ref_root.is_absolute() else (root / ref_root)
+    requested_pdb = (
+        default_reference_input_path(spec.source_pdb_asset_id, root=effective_ref_root)
+        if pdb_path is None or pdb_path == spec.source_pdb
+        else pdb_path
+    )
+    source_pdb = _require_exact_source(root, requested_pdb, spec=spec)
+    benchmark_source = resolve_reference_input(
+        OPENMM_BENCHMARK_ASSET_ID, root=effective_ref_root
+    ).resolve()
     artifact_dir = _results_output_path(root, out_dir)
 
     api = _common._load_openmm()
@@ -794,18 +816,14 @@ def _require_exact_source(
     *,
     spec: ExplicitBenchmarkSpec = DHFR_SPEC,
 ) -> Path:
-    requested = (repo_root / pdb_path).resolve()
-    expected = (repo_root / spec.source_pdb).resolve()
-    if requested != expected:
+    if pdb_path.name != spec.source_pdb.name:
         msg = (
-            f"{spec.case_id} requires exactly {spec.source_pdb}; "
+            f"{spec.case_id} requires {spec.source_pdb.name}: "
             "alternate coordinates cannot be substituted"
         )
         raise ValueError(msg)
-    if not expected.is_file():
-        msg = f"missing exact OpenMM {spec.name} source: {spec.source_pdb}"
-        raise FileNotFoundError(msg)
-    return expected
+    requested = pdb_path if pdb_path.is_absolute() else (repo_root / pdb_path)
+    return verify_file_against_asset(requested, spec.source_pdb_asset_id)
 
 
 def _results_output_path(repo_root: Path, out_dir: Path) -> Path:

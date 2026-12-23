@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import importlib.metadata as metadata
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -29,6 +30,26 @@ FORBIDDEN_REFERENCE_PATH_FRAGMENTS = (
     "results/",
     "results/inputs/",
 )
+FORBIDDEN_VENDOR_PATH_FRAGMENTS = (
+    "vendors/",
+    "quantum-espresso/",
+    "cp2k/data",
+    "lammps/bench",
+    "openmm/examples/benchmarks",
+)
+ALLOWED_VENDOR_POLICY_LITERALS = {
+    Path("src/mlx_atomistic/dft/references.py"): {"vendors/ reference-only policy"},
+}
+ALLOWED_VENDOR_TEST_FILES = {
+    Path("tests/test_reference_inputs.py"),
+    Path("tests/test_runtime_boundaries.py"),
+    Path("tests/test_worktree.py"),
+}
+ALLOWED_VENDOR_SCRIPTS = {
+    Path("scripts/check_dist_contents.py"),
+    Path("scripts/materialize_reference_inputs.py"),
+    Path("scripts/worktree.py"),
+}
 FORBIDDEN_UNIGNORED_OUTPUT_ROOTS = (
     "benchmark-output/",
     "pme-profile-output",
@@ -187,6 +208,97 @@ def test_installed_package_does_not_hardcode_reference_tree_paths():
     assert offenders == {}
 
 
+def _json_strings(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        items: list[str] = []
+        for key, item in value.items():
+            items.extend(_json_strings(key))
+            items.extend(_json_strings(item))
+        return items
+    if isinstance(value, list):
+        items = []
+        for item in value:
+            items.extend(_json_strings(item))
+        return items
+    return []
+
+
+def test_packaged_python_and_json_contain_no_vendors_paths():
+    offenders: dict[Path, list[str]] = {}
+    pkg_root = ROOT / "src/mlx_atomistic"
+    for path in _python_files(pkg_root):
+        relative = path.relative_to(ROOT)
+        allowed = ALLOWED_VENDOR_POLICY_LITERALS.get(relative, set())
+        matches = sorted(
+            {
+                fragment
+                for literal in _string_literals(path)
+                if literal not in allowed
+                for fragment in FORBIDDEN_VENDOR_PATH_FRAGMENTS
+                if fragment in literal
+            }
+        )
+        if matches:
+            offenders[relative] = matches
+    for path in sorted(pkg_root.rglob("*.json")):
+        relative = path.relative_to(ROOT)
+        strings = _json_strings(json.loads(path.read_text(encoding="utf-8")))
+        matches = sorted(
+            {
+                fragment
+                for literal in strings
+                for fragment in FORBIDDEN_VENDOR_PATH_FRAGMENTS
+                if fragment in literal
+            }
+        )
+        if matches:
+            offenders[relative] = matches
+
+    assert offenders == {}
+
+
+def test_tests_do_not_hardcode_vendors_data_paths():
+    offenders: dict[Path, list[str]] = {}
+    for path in _python_files(ROOT / "tests"):
+        relative = path.relative_to(ROOT)
+        if relative in ALLOWED_VENDOR_TEST_FILES:
+            continue
+        matches = sorted(
+            {
+                fragment
+                for literal in _string_literals(path)
+                for fragment in FORBIDDEN_VENDOR_PATH_FRAGMENTS
+                if fragment in literal
+            }
+        )
+        if matches:
+            offenders[relative] = matches
+
+    assert offenders == {}
+
+
+def test_scripts_do_not_hardcode_vendors_data_paths():
+    offenders: dict[Path, list[str]] = {}
+    for path in _python_files(ROOT / "scripts"):
+        relative = path.relative_to(ROOT)
+        if relative in ALLOWED_VENDOR_SCRIPTS:
+            continue
+        matches = sorted(
+            {
+                fragment
+                for literal in _string_literals(path)
+                for fragment in FORBIDDEN_VENDOR_PATH_FRAGMENTS
+                if fragment in literal
+            }
+        )
+        if matches:
+            offenders[relative] = matches
+
+    assert offenders == {}
+
+
 def test_installed_package_does_not_hardcode_unignored_output_roots():
     offenders: dict[Path, list[str]] = {}
     for path in _python_files(ROOT / "src/mlx_atomistic"):
@@ -209,15 +321,19 @@ def test_installed_package_does_not_hardcode_unignored_output_roots():
 def test_benchmark_output_policy_stays_under_results():
     from mlx_atomistic.benchmarks._paths import (
         DHFR_ARTIFACT_ROOT,
+        DHFR_NPT_CLOSURE_ARTIFACT_DIR,
         LJ_SCALING_OUTPUT_ROOT,
         PME_PROFILE_OUTPUT_ROOT,
+        REFERENCE_INPUTS_ROOT,
         SAME_WORKLOAD_OUTPUT_ROOT,
     )
 
     roots = (
         DHFR_ARTIFACT_ROOT,
+        DHFR_NPT_CLOSURE_ARTIFACT_DIR,
         LJ_SCALING_OUTPUT_ROOT,
         PME_PROFILE_OUTPUT_ROOT,
+        REFERENCE_INPUTS_ROOT,
         SAME_WORKLOAD_OUTPUT_ROOT,
     )
     assert all(path != Path("results") for path in roots)
@@ -357,7 +473,10 @@ def test_pwscf_execution_stays_in_the_reference_runner():
 
 
 def test_external_acquisition_network_code_stays_in_documented_script():
-    allowed = {Path("scripts/acquire_gpcrmd_fixture.py")}
+    allowed = {
+        Path("scripts/acquire_gpcrmd_fixture.py"),
+        Path("scripts/materialize_reference_inputs.py"),
+    }
     offenders: dict[Path, list[str]] = {}
     observed: set[Path] = set()
 

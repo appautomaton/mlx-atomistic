@@ -127,7 +127,7 @@ def get_dft_qm_scope_report() -> DFTQMScopeReport:
         reference_policy={
             "cp2k": "reference family for Quickstep, force environments, and QM/MM scope",
             "quantum_espresso": "reference family for PWscf, UPF, bands, and suite modules",
-            "vendors": "static reference source/data only; not runtime dependencies",
+            "vendors": "local reference source trees only, not runtime dependencies",
         },
         entries=(
             DFTQMScopeEntry(

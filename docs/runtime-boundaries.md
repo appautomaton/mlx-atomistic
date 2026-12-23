@@ -65,7 +65,30 @@ suite.
 `vendors/` contains local reference source trees only. These trees are not
 Python package inputs, are not imported by `mlx_atomistic`, and are not built by
 `uv sync`. Use them for architecture study, algorithm references, and validation
-planning.
+planning. Validation contracts and `--run-data` tests do not read from
+`vendors/` and stay unaffected when those source trees are upgraded or removed.
+
+## Pinned Reference Inputs
+
+Benchmark fixtures, pseudopotentials, and validation inputs live outside
+`vendors/` under gitignored `results/reference-inputs/<project>/<tag>/<file>`.
+Packaged metadata in
+`src/mlx_atomistic/benchmarks/data/reference_inputs_manifest.json` pins each
+asset's byte size, SHA-256 digest, and upstream commit.
+`mlx_atomistic.benchmarks._reference_inputs` resolves those files read-only
+without network calls and supports overriding the store root through
+`MLX_ATOMISTIC_REFERENCE_INPUTS_DIR`. It never falls back to `vendors/`.
+Historical v1 and v2 DHFR NPT stage reports created before contract decoupling
+keep their original contract fingerprints and remain verifiable with
+`--contract <historical-contract.json>`.
+
+Materialize or verify the pinned files with the stdlib CLI:
+
+```bash
+uv run --no-project python scripts/materialize_reference_inputs.py --from-vendors
+uv run --no-project python scripts/materialize_reference_inputs.py --fetch
+uv run --no-project python scripts/materialize_reference_inputs.py --verify-only
+```
 
 ## Notebook And Artifact Labels
 

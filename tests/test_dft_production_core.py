@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.dft import (
     BandPath,
     DavidsonDiagonalizer,
@@ -41,9 +42,9 @@ from mlx_atomistic.dft import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_nonlocal_projector_operator_is_hermitian_and_matches_dense_reference():
-    upf = read_upf("vendors/quantum-espresso/pseudo/Si_r.upf")
+    upf = read_upf(resolve_reference_input("qe/7.5/Si_r.upf"))
     system = DFTSystem(
         cell=(8.0, 8.0, 8.0),
         grid_shape=(4, 4, 4),
