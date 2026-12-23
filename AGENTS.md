@@ -15,9 +15,11 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   `uv sync --locked`) installs the lightweight `test` group for everyday work.
   Do not add heavyweight dependencies without a concrete need, and keep
   gitignored `vendors/` and `results/` out of the runtime and packaging paths.
-- For OpenMM-only reference runs, pass `--with openmm==8.5.1` to `uv run` (see
-  `docs/production-md.md`) rather than syncing `reference` or `dev`, which build
-  LAMMPS locally for selected MD benchmarks.
+- For OpenMM, PySCF, or other external reference runs, use a persistent
+  external reference environment through `python3 scripts/run_ref.py`
+  (configured via `MLX_ATOMISTIC_REF_PYTHON` or gitignored `.env`, see
+  `.env.example` and `docs/testing.md`). Never spawn disposable
+  `uv run --with openmm` environments or build LAMMPS locally.
 - Trust scientific and performance evidence in order: raw source inputs and
   parsed manifests first, then source-bound contracts and reports, then
   committed scientific summaries, and finally catalog, readiness, or narrative
@@ -63,9 +65,10 @@ Keep the primary checkout on `main` and never switch branches inside a worktree
 that another session is using. Inside your assigned worktree, write only in that
 tree and its `results/` directory, and use its own `.venv` rather than creating
 extra environments or downloading models unless the assignment asks for them.
-The linked `vendors/`, `results/models`, and `results/reference-inputs` paths
-are symlinks (read-only by convention, not enforced by the OS), so treat them
-strictly as read-only inputs and keep the `vendors/` reference boundary intact.
+The linked `.env` (when present), `vendors/`, `results/models`, and
+`results/reference-inputs` paths are symlinks (read-only by convention, not
+enforced by the OS), so treat them strictly as read-only inputs and keep the
+`vendors/` reference boundary intact.
 
 When setup fails or you encounter dirty files, unexpected ignored outputs, or
 anything ambiguous, stop and raise it for review instead of forcing cleanup.

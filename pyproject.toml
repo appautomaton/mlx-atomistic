@@ -82,26 +82,14 @@ viz = [
 ]
 
 [dependency-groups]
-# Test tooling only (lightweight, no reference engines). Used by the fast CI lane so it
-# never has to build LAMMPS. pytest-xdist stays available for local sharding.
+# Test tooling only (lightweight, no external reference engines). Used by the fast
+# CI lane and everyday checkouts. External simulators (OpenMM, PySCF, and similar)
+# live in a persistent external reference environment invoked via scripts/run_ref.py.
 test = [
   "pytest>=8.3",
   "pytest-cov>=5",
   "pytest-xdist>=3",
   "ruff>=0.8",
-]
-# Reference engines stay out of project.dependencies. OpenMM is a PyPI reference
-# wheel. LAMMPS is locally built from the upstream source package with GPU/OpenCL
-# enabled by the tool.uv settings below. Heavy, only needed for reference/full runs.
-reference = [
-  "lammps>=2025.7.22.4.0",
-  "mpich>=5.0.1",
-  "openmm>=8.5.1",
-]
-# Full dev environment = test tooling + reference engines.
-dev = [
-  { include-group = "test" },
-  { include-group = "reference" },
 ]
 # Docs tooling. Griffe statically parses the package source (no import, no MLX),
 # so the API-reference generator runs anywhere, including Linux Pages CI via
@@ -113,8 +101,6 @@ docs = [
 [tool.uv]
 package = true
 default-groups = ["test"]
-no-binary-package = ["lammps"]
-config-settings-package = { lammps = { "cmake.define.PKG_GPU" = "ON", "cmake.define.GPU_API" = "opencl", "cmake.define.GPU_PREC" = "single" } }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mlx_atomistic"]

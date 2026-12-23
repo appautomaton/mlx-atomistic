@@ -502,19 +502,26 @@ def test_engine_dependencies_are_not_core_runtime_dependencies():
     data = tomllib.loads((ROOT / "pyproject.toml").read_text())
     groups = data["dependency-groups"]
     core_dependencies = set(data["project"]["dependencies"])
-    dev_dependencies = _resolve_dependency_group(groups, "dev")
     scripts = data["project"]["scripts"]
+    uv_cfg = data["tool"]["uv"]
 
-    assert data["tool"]["uv"]["default-groups"] == ["test"]
-    assert "openmm>=8.5.1" not in core_dependencies
-    assert "lammps>=2025.7.22.4.0" not in core_dependencies
-    assert "openmm>=8.5.1" in dev_dependencies
-    assert "lammps>=2025.7.22.4.0" in dev_dependencies
-    # Engines reach `dev` via the `reference` group and must never leak into the
-    # light `test` group that powers the fast CI lane (no LAMMPS build there).
-    assert "openmm>=8.5.1" in _resolve_dependency_group(groups, "reference")
-    assert "lammps>=2025.7.22.4.0" not in _resolve_dependency_group(groups, "test")
-    assert "openmm>=8.5.1" not in _resolve_dependency_group(groups, "test")
+    assert uv_cfg["default-groups"] == ["test"]
+    assert "no-binary-package" not in uv_cfg
+    assert "config-settings-package" not in uv_cfg
+
+    forbidden_prefixes = ("openmm", "lammps", "pyscf", "mpich")
+    all_group_deps: set[str] = set()
+    for group_name in groups:
+        all_group_deps.update(_resolve_dependency_group(groups, group_name))
+
+    for dep in core_dependencies | all_group_deps:
+        normalized = dep.lower().strip()
+        assert not normalized.startswith(forbidden_prefixes), (
+            f"External reference engine {dep!r} must live outside pyproject.toml"
+        )
+
+    assert "reference" not in groups
+    assert "dev" not in groups
     legacy_command = "atomistic" + "-prep"
     assert legacy_command not in scripts
     assert legacy_command not in {

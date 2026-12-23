@@ -180,6 +180,33 @@ def test_remove_blocks_if_reference_inputs_symlink_is_replaced(tmp_path: Path) -
     assert (ref_link / "keep.txt").exists()
 
 
+def test_dotenv_symlink_is_linked_and_replacement_blocks_remove(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    primary_env = repo / ".env"
+    primary_env.write_text("MLX_ATOMISTIC_REF_PYTHON=/tmp/ref-python\n", encoding="utf-8")
+
+    created = wt.create_worktree("envlink", repo=repo, sync=False)
+    wt_path = Path(created["path"])
+    wt_env = wt_path / ".env"
+    assert wt_env.is_symlink()
+    assert wt_env.resolve() == primary_env.resolve()
+    assert created["env_target"] == str(primary_env)
+
+    # Replacing the managed .env symlink with a local file must block removal.
+    wt_env.unlink()
+    wt_env.write_text("LOCAL_SECRET=1\n", encoding="utf-8")
+    with pytest.raises(wt.WorktreeError, match=r"\.env"):
+        wt.remove_worktree("envlink", repo=repo)
+    assert wt_env.read_text(encoding="utf-8") == "LOCAL_SECRET=1\n"
+
+    # Restoring the managed symlink allows clean removal without touching primary .env.
+    wt_env.unlink()
+    os.symlink(str(primary_env), wt_env)
+    wt.remove_worktree("envlink", repo=repo)
+    assert not wt_path.exists()
+    assert primary_env.read_text(encoding="utf-8") == "MLX_ATOMISTIC_REF_PYTHON=/tmp/ref-python\n"
+
+
 def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     for bad in ("", "../x", "a/b", ".dot", "-dash", "Upper", "a..b", "a.", "a.lock"):

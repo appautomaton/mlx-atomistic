@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 from importlib import metadata
 from pathlib import Path
@@ -872,11 +873,7 @@ def _execute_openmm_case(record: dict[str, Any]) -> dict[str, Any]:
     upstream = repo_root / record["upstream_raw_output_path"]
     upstream.parent.mkdir(parents=True, exist_ok=True)
     args = [
-        "uv",
-        "run",
-        "--project",
-        str(repo_root),
-        "python",
+        sys.executable,
         str(record["script"]),
         "--platform",
         "OpenCL",

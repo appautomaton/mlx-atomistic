@@ -13,8 +13,8 @@ on demand.
 - **`integration`:** multi-component end-to-end flows. This marker is a label
   rather than a speed gate: fast integration tests still run in the fast lane,
   and slow ones also carry `slow`.
-- **`reference`:** tests requiring an external reference engine (OpenMM or
-  LAMMPS). Skipped unless `--run-reference` is passed.
+- **`reference`:** tests requiring an external reference engine (for example
+  OpenMM or PySCF). Skipped unless `--run-reference` is passed.
 - **`data`:** tests requiring heavy gitignored datasets (such as external
   topology fixtures or OpenMM run reports). Skipped unless `--run-data` is
   passed.
@@ -61,21 +61,23 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest -
 ```
 
 Run opt-in local tiers only after provisioning the required dependencies or
-hardware. Keep everyday checks on the lightweight `test` group. For targeted
-OpenMM-only comparisons, pass `--with openmm==8.5.1` to `uv run` instead of
-syncing `dev` or `reference`, which compile LAMMPS locally:
+hardware. Keep everyday checks on the lightweight `test` group. For external
+reference comparisons (OpenMM, PySCF, and similar), maintain a single
+persistent external reference environment outside the repository and point
+gitignored `.env` (see `.env.example`) or `MLX_ATOMISTIC_REF_PYTHON` at its
+Python executable. Invoke it through `scripts/run_ref.py`, which prepends the
+current checkout's `src/` to `PYTHONPATH` with zero disposable installs:
 
 ```bash
-# Targeted OpenMM-only reference tests (no local LAMMPS build)
-uv run --locked --no-default-groups --extra prep --group test --with openmm==8.5.1 \
-  python -m pytest --run-reference -m reference tests/test_openmm_mlx_parity.py
+# Targeted OpenMM reference tests via the persistent external reference environment
+python3 scripts/run_ref.py -m pytest --run-reference -m reference tests/test_openmm_mlx_parity.py
 
 # Materialize pinned reference inputs once (offline copy or commit-pinned fetch)
 uv run --no-project python scripts/materialize_reference_inputs.py --from-vendors
 uv run --no-project python scripts/materialize_reference_inputs.py --fetch
 uv run --no-project python scripts/materialize_reference_inputs.py --verify-only
 
-# Local data tests (for example AceFF, BioEmu-2, or prepared-system fixtures, no dev group needed)
+# Local data tests (for example AceFF, BioEmu-2, or prepared-system fixtures)
 # Set MLX_ATOMISTIC_REFERENCE_INPUTS_DIR to override results/reference-inputs
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-data -m data
 
@@ -94,8 +96,8 @@ uv run --locked --no-default-groups --extra prep --group test \
 uv run --locked --no-default-groups --extra prep --group test \
   python -m pytest -rs --run-data --run-gpu tests/test_pet_size_gates.py -k size_s
 
-# Full local reference suite including LAMMPS benchmarks (builds LAMMPS locally)
-uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
+# Full local reference suite via the persistent external reference environment
+python3 scripts/run_ref.py -m pytest --run-reference -m reference
 
 # Local Metal GPU and DFT performance tiers
 uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m gpu
@@ -119,13 +121,14 @@ shows an example and the measurements.
 ## Dependency groups
 
 - **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, and `ruff`. Installed as
-  the default `uv` group with no external simulators so fast CI never builds
-  LAMMPS.
-- **`reference`:** OpenMM (PyPI wheel) and LAMMPS (built from source with
-  GPU/OpenCL enabled).
-- **`dev`:** combines `test` and `reference` for full local validation.
+  the default `uv` group with no external simulators.
 - **`docs`:** Griffe for static API documentation generation without importing
   MLX.
+
+External reference engines (OpenMM, PySCF, and similar) stay outside
+`pyproject.toml` and `uv.lock`. Provision them once in a separate persistent
+environment outside the repository and point `.env` or
+`MLX_ATOMISTIC_REF_PYTHON` at its Python executable for `scripts/run_ref.py`.
 
 ## Conventions
 
