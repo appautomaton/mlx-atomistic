@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -180,6 +183,37 @@ def test_uniform_spin_pbe_matches_quantum_espresso_pw92_oracle(polarization):
     assert float(result.total_energy) == pytest.approx(expected_energy, abs=3.0e-5)
     np.testing.assert_allclose(np.asarray(result.up_potential), expected_up, atol=3.0e-5)
     np.testing.assert_allclose(np.asarray(result.down_potential), expected_down, atol=3.0e-5)
+
+
+def test_spin_pbe_matches_libxc_for_different_channel_gradients():
+    """Compare with FP64 libxc values where the polarization varies between the grid points.
+
+    ``tests/test_dft_pyscf_reference.py`` checks that the fixture belongs to its generator.
+    """
+
+    fixture = Path(__file__).parent / "fixtures/dft/silicon-paired-kpoint-pyscf.json"
+    reference = json.loads(fixture.read_text(encoding="utf-8"))["spin_pbe"]
+    grid = RealSpaceGrid(tuple(reference["grid"]), tuple(reference["lengths_bohr"]))
+    fractional = np.stack(
+        np.meshgrid(*[np.arange(size) / size for size in grid.shape], indexing="ij"), axis=-1
+    )
+    densities = []
+    for channel in reference["channels"]:
+        density = np.full(grid.shape, channel["mean"])
+        for amplitude, wave, phase in channel["waves"]:
+            density += amplitude * np.cos(2.0 * np.pi * fractional @ np.array(wave) + phase)
+        densities.append(density)
+    up, down = densities
+    polarization = (up - down) / (up + down)
+    assert polarization.min() < 0.2
+    assert polarization.max() > 0.7
+
+    result = ProductionSpinPBEExchangeCorrelation().evaluate(
+        mx.array(up.astype(np.float32)), mx.array(down.astype(np.float32)), grid
+    )
+    assert float(result.total_energy) == pytest.approx(reference["energy_hartree"], abs=1.0e-5)
+    sampled = np.asarray(result.potentials).reshape(2, -1)[:, :: reference["stride"]]
+    np.testing.assert_allclose(sampled, reference["potentials_hartree"], rtol=0.0, atol=2.0e-6)
 
 
 @pytest.mark.parametrize("spike", [10.0, 1.0e6])

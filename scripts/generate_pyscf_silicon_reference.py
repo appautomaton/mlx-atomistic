@@ -1,9 +1,12 @@
-"""Generate the frozen silicon SCF reference for ``tests/test_dft_pyscf_reference.py``.
+"""Generate the frozen plane-wave references of the periodic DFT tests.
 
 The script solves a small plane-wave Kohn-Sham problem with dense FP64 matrices. PySCF
 supplies the GTH pseudopotential, the PBE functional and the Ewald energy, and no
 ``mlx_atomistic`` code runs. Forces are central differences of the converged total
 energy, so they do not use the Hellmann-Feynman theorem.
+
+The ``spin_pbe`` section evaluates spin-polarized PBE once, for two densities with
+different gradients. ``tests/test_dft_spin_gga.py`` builds the same two densities.
 
 Run it in the external reference environment and pass the output path::
 
@@ -36,6 +39,14 @@ GRID = (15, 15, 15)
 CUTOFF_HARTREE = 4.5
 BANDS = 4
 OCCUPATION = 2.0
+SPIN_LENGTHS_BOHR = np.array([5.0, 6.0, 7.0])
+SPIN_GRID = (5, 7, 9)
+# Each channel is mean + sum of amplitude * cos(2 pi (h x / a + k y / b + l z / c) + phase).
+SPIN_CHANNELS = [
+    {"mean": 0.08, "waves": [[0.03, [1, 0, 0], 0.4], [0.02, [0, 1, 1], 1.1]]},
+    {"mean": 0.03, "waves": [[0.012, [0, 1, 0], 2.0], [0.008, [1, 0, -1], 0.3]]},
+]
+SPIN_STRIDE = 16
 
 
 def _cell(positions: np.ndarray) -> gto.Cell:
@@ -158,6 +169,44 @@ def _forces(positions: np.ndarray, density: np.ndarray, step: float = 2.0e-3) ->
     return forces
 
 
+def _spin_pbe() -> dict:
+    """Return the spin-PBE energy and both potentials on a small grid."""
+
+    fractional = np.stack(
+        np.meshgrid(*[np.arange(size) / size for size in SPIN_GRID], indexing="ij"), axis=-1
+    )
+    axes = [np.rint(np.fft.fftfreq(size) * size) for size in SPIN_GRID]
+    miller = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1)
+    vectors = np.moveaxis(2.0 * np.pi * miller / SPIN_LENGTHS_BOHR, -1, 0)
+    volume_element = np.prod(SPIN_LENGTHS_BOHR) / np.prod(SPIN_GRID)
+
+    inputs = []
+    for channel in SPIN_CHANNELS:
+        density = np.full(SPIN_GRID, channel["mean"])
+        for amplitude, wave, phase in channel["waves"]:
+            density += amplitude * np.cos(2.0 * np.pi * fractional @ np.array(wave) + phase)
+        gradient = np.fft.ifftn(1j * vectors * np.fft.fftn(density), axes=(1, 2, 3)).real
+        inputs.append(np.concatenate([density[None], gradient]).reshape(4, -1))
+    exchange, (v_density, v_gradient, *_), *_ = libxc.eval_xc("pbe,pbe", inputs, spin=1, deriv=1)
+    potentials = []
+    # v_gradient holds the derivatives for up-up, up-down and down-down products.
+    for own, (same, other) in enumerate(((0, 1), (1, 0))):
+        flux = 2.0 * v_gradient[:, 2 * own] * inputs[same][1:]
+        flux += v_gradient[:, 1] * inputs[other][1:]
+        transformed = np.fft.fftn(flux.reshape(3, *SPIN_GRID), axes=(1, 2, 3))
+        divergence = np.fft.ifftn(np.sum(1j * vectors * transformed, axis=0)).real
+        potentials.append(v_density[:, own] - divergence.reshape(-1))
+    density = inputs[0][0] + inputs[1][0]
+    return {
+        "lengths_bohr": SPIN_LENGTHS_BOHR.tolist(),
+        "grid": list(SPIN_GRID),
+        "channels": SPIN_CHANNELS,
+        "energy_hartree": float(np.sum(exchange * density) * volume_element),
+        "stride": SPIN_STRIDE,
+        "potentials_hartree": [values[::SPIN_STRIDE].tolist() for values in potentials],
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("output", type=Path)
@@ -184,6 +233,7 @@ def main() -> None:
         "energy_hartree": result["terms"],
         "eigenvalues_hartree": result["eigenvalues"],
         "forces_hartree_per_bohr": _forces(positions, density).tolist(),
+        "spin_pbe": _spin_pbe(),
     }
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["energy_hartree"], indent=2), report["forces_hartree_per_bohr"])

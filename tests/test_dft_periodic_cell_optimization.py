@@ -8,9 +8,11 @@ import pytest
 
 from mlx_atomistic._artifact_identity import ArtifactIntegrityError
 from mlx_atomistic.dft import (
+    GTHProjectorChannel,
     KPoint,
     KPointMesh,
     PeriodicCellOptimizationConfig,
+    PeriodicDavidsonConfig,
     PeriodicDFTSystem,
     PeriodicForceResult,
     PeriodicSCFConfig,
@@ -308,3 +310,48 @@ def test_cell_optimization_config_fails_closed():
         PeriodicCellOptimizationConfig(max_strain=0.2)
     with pytest.raises(ValueError, match="external_pressure"):
         PeriodicCellOptimizationConfig(external_pressure=np.inf)
+
+
+def test_real_scf_cell_relaxation_expands_a_compressed_crystal_to_zero_pressure():
+    helium = PseudopotentialData(
+        element="He",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=2.0,
+        gth_rloc=0.3,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    mesh = KPointMesh(
+        tuple(
+            KPoint((value,) * 3, weight=0.5, coordinate_system="reduced") for value in (0.25, -0.25)
+        )
+    )
+    result = optimize_periodic_cell(
+        PeriodicDFTSystem((2.5, 2.5, 2.5), (8, 8, 8), ((1.25, 1.25, 1.25),), helium),
+        cutoff_hartree=6.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=PeriodicCellOptimizationConfig(
+            max_steps=4,
+            stress_tolerance=1.0e-4,
+            strain_tolerance=5.0e-3,
+            cell_compliance=20.0,
+        ),
+        scf_config=PeriodicSCFConfig(
+            max_iterations=40,
+            density_tolerance=1.0e-5,
+            energy_tolerance=1.0e-6,
+            orbital_tolerance=1.0e-5,
+            davidson=PeriodicDavidsonConfig(
+                max_iterations=40, tolerance=5.0e-6, max_subspace_size=24
+            ),
+        ),
+    )
+
+    assert result.status == "converged"
+    first, last = result.steps
+    assert 2.5**3 < first.volume < last.volume
+    assert first.pressure > 5.0 * abs(last.pressure)
+    # The energy change of a step is the work of the mean pressure.
+    work = 0.5 * (first.pressure + last.pressure) * (last.volume - first.volume)
+    assert first.energy - last.energy == pytest.approx(work, rel=0.06)

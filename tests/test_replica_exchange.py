@@ -314,3 +314,31 @@ def test_accepted_swaps_rescale_velocities_to_the_new_temperature():
     at_cold, at_hot = (np.asarray(state.velocities) for state in result.replica_states)
     np.testing.assert_allclose(at_cold, [[3.0, 1.0, -2.0]], rtol=1.0e-6)
     np.testing.assert_allclose(at_hot, [[2.0, -4.0, 1.0]], rtol=1.0e-6)
+
+
+def test_hamiltonian_exchange_uses_each_well_at_the_position_of_the_other_replica():
+    """Two wells at two temperatures give four different energies in the acceptance rule."""
+
+    boltzmann, stiffness, temperatures, places = 0.5, (1.0, 3.0), (1.0, 4.0), (0.4, 1.0)
+    result = simulate_replica_exchange(
+        [_state(places[0]), _state(places[1])],
+        [(HarmonicWell(k=stiffness[0]),), (HarmonicWell(k=stiffness[1]),)],
+        temperatures=list(temperatures),
+        # The step is too short to move an atom that starts at rest.
+        config=SimulationConfig(dt=1.0e-6, steps=1, boltzmann_constant=boltzmann),
+        swap_interval=1,
+        thermostat_friction=0.0,
+        seed=5,
+    )
+
+    def energy(well, place):
+        return 0.5 * stiffness[well] * places[place] ** 2
+
+    # log A = beta_0 [U_0(x_0) - U_0(x_1)] + beta_1 [U_1(x_1) - U_1(x_0)]
+    expected = (energy(0, 0) - energy(0, 1)) / (boltzmann * temperatures[0])
+    expected += (energy(1, 1) - energy(1, 0)) / (boltzmann * temperatures[1])
+    assert expected == pytest.approx(-0.21)
+    (attempt,) = result.swap_attempts
+    assert attempt.log_acceptance == pytest.approx(expected, abs=1.0e-6)
+    assert attempt.probability == pytest.approx(np.exp(expected), abs=1.0e-6)
+    assert attempt.accepted == (attempt.random_value < np.exp(expected))

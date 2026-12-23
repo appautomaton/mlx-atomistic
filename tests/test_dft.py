@@ -2,6 +2,7 @@ import json
 
 import numpy as np
 import pytest
+from scipy.special import erf
 
 from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.core import Cell
@@ -558,6 +559,36 @@ def test_ion_local_force_matches_fixed_density_finite_difference():
 
     assert force[0] == pytest.approx(finite_difference_force, abs=5e-3)
     np.testing.assert_allclose(force[1:], [0.0, 0.0], atol=2e-4)
+
+
+def test_ion_force_points_to_the_electrons_and_matches_the_energy_slope(tmp_path):
+    path = tmp_path / "GTH_SYNTHETIC"
+    path.write_text(
+        "He GTH-SYNTHETIC-q2\n"
+        "    2\n"
+        "     0.50000000    2    -4.00000000     0.70000000\n"
+        "    0\n"
+    )
+    pseudopotential = read_gth(path, element="He")
+    grid = RealSpaceGrid((8, 8, 8), [6.0, 6.0, 6.0])
+    offsets = np.array(grid.coordinates(), dtype=np.float64) - np.array([3.4, 2.8, 3.1])
+    density = np.exp(-np.sum(offsets**2, axis=-1) / 0.8)
+    center = np.array([3.0, 3.1, 2.9])
+    field = LocalPseudopotentialField(IonCollection([Ion("He", center, pseudopotential)]))
+    force = np.array(field.forces(density, grid))[0]
+
+    def energy(position):
+        # Written from the GTH formula, so it shares no code with the runtime.
+        radius = np.linalg.norm(np.array(grid.coordinates(), dtype=np.float64) - position, axis=-1)
+        x = radius / 0.5
+        potential = -2.0 * erf(x / np.sqrt(2.0)) / radius
+        potential += np.exp(-0.5 * x**2) * (-4.0 + 0.7 * x**2)
+        return np.sum(density * potential) * grid.dv
+
+    steps = 1.0e-4 * np.eye(3)
+    expected = [-(energy(center + step) - energy(center - step)) / 2.0e-4 for step in steps]
+    assert np.all(np.sign(force) == [1.0, -1.0, 1.0])
+    np.testing.assert_allclose(force, expected, rtol=1.0e-5)
 
 
 @pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane

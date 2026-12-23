@@ -175,9 +175,15 @@ def test_periodic_scf_smearing_supports_odd_electron_count_and_forces():
     assert result.electronic_entropy > 0.0
     assert result.internal_energy is not None
     assert result.total_energy < result.internal_energy
-    assert result.energy_by_term["entropy_correction"] < 0.0
     occupations = result.kpoints[0].occupations
     assert occupations is not None
+    # The free energy is E - width * S, and S counts both spins of each band.
+    filled = np.asarray(occupations) / 2.0
+    entropy = -2.0 * np.sum(filled * np.log(filled) + (1.0 - filled) * np.log1p(-filled))
+    assert result.total_energy - result.internal_energy == pytest.approx(
+        -0.2 * entropy, abs=1.0e-9
+    )
+    assert result.energy_by_term["entropy_correction"] == pytest.approx(-0.2 * entropy, abs=1.0e-9)
     assert sum(occupations) == pytest.approx(1.0, abs=1e-10)
     assert 0.0 < occupations[1] < occupations[0] < 2.0
     force = periodic_scf_forces(system, result)

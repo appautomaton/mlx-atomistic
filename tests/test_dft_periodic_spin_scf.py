@@ -182,6 +182,14 @@ def test_unconstrained_spin_scf_uses_one_shared_fermi_level():
         result.chemical_potential,
         abs=1.0e-12,
     )
+    filled = np.concatenate(
+        [point.occupations for channel in result.spin_channels for point in channel.kpoints]
+    )
+    assert filled.shape == (4,)
+    entropy = -np.sum(filled * np.log(filled) + (1.0 - filled) * np.log1p(-filled))
+    assert result.total_energy - result.internal_energy == pytest.approx(
+        -0.2 * entropy, abs=1.0e-9
+    )
 
 
 def test_spin_scf_builds_one_nonlocal_operator_per_owned_kpoint_and_shares_across_channels(

@@ -2209,6 +2209,67 @@ def test_nbfix_respects_explicit_exception_pairs_in_artifacts(tmp_path):
     np.testing.assert_allclose(np.asarray(components["lj"]), 0.0, atol=1e-7)
 
 
+def test_restraint_acts_on_the_atoms_that_the_mask_selects(tmp_path):
+    prepared = replace(_production_fixture(), restraint_mask=np.asarray([True, False]))
+    save_prepared_system(prepared, tmp_path)
+    artifact = load_prepared_mlx_artifact(tmp_path, require_production=True)
+    _, terms, _ = build_mlx_system_from_artifact(artifact, restraint_k=10.0)
+    (restraint,) = (term for term in terms if term.name == "positional_restraint")
+
+    shift = np.asarray([[0.1, 0.0, -0.2], [0.5, 0.4, 0.0]], dtype=np.float32)
+    energy, forces = restraint.energy_forces(prepared.positions + shift)
+
+    # 0.5 k |d|^2 with k = 10 and |d|^2 = 0.05 for the restrained atom only.
+    assert float(np.asarray(energy)) == pytest.approx(0.25, abs=1.0e-5)
+    np.testing.assert_allclose(
+        np.asarray(forces), [[-1.0, 0.0, 2.0], [0.0, 0.0, 0.0]], atol=1.0e-5
+    )
+
+
+def test_configure_prepared_pme_follows_the_ewald_error_formulas():
+    from mlx_atomistic.prep.runner import configure_prepared_pme
+
+    prepared = replace(
+        _production_fixture(), cell_lengths=np.asarray([30.0, 41.0, 60.0], dtype=np.float32)
+    )
+    cutoff, tolerance = 9.0, 5.0e-4
+    configured = configure_prepared_pme(
+        prepared, cutoff=cutoff, ewald_error_tolerance=tolerance
+    )
+
+    # OpenMM sets alpha so that exp(-(alpha r_c)^2) is twice the tolerance.
+    alpha = float(configured.pme_alpha[0])
+    assert np.exp(-((alpha * cutoff) ** 2)) == pytest.approx(2.0 * tolerance, rel=1.0e-5)
+    # The mesh needs 2 alpha L / (3 tolerance^0.2) = 26.71, 36.50 and 53.41 points per axis.
+    # The next sizes with prime factors up to 13 are 27, 39 and 54.
+    assert np.asarray(configured.pme_mesh_shape).tolist() == [27, 39, 54]
+
+
+@pytest.mark.parametrize("constrained", [False, True])
+def test_starting_velocities_get_the_kinetic_energy_of_the_free_degrees_of_freedom(constrained):
+    from mlx_atomistic.prep.runner import _project_and_rescale_velocities
+
+    positions = np.asarray(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.5, 0.0], [0.0, 0.0, 2.0]], dtype=np.float32
+    )
+    masses = np.asarray([1.0, 2.0, 12.0, 16.0], dtype=np.float32)
+    temperature, boltzmann, kinetic_scale = 300.0, 0.0083, 0.01
+    velocities = _project_and_rescale_velocities(
+        np.random.default_rng(6).normal(size=(4, 3)).astype(np.float32),
+        positions=positions,
+        masses=masses,
+        constraints=DistanceConstraints([[0, 1]], [1.0]) if constrained else None,
+        cell=None,
+        temperature=temperature,
+        kinetic_energy_scale=kinetic_scale,
+        boltzmann_constant=boltzmann,
+    )
+    kinetic = 0.5 * kinetic_scale * np.sum(masses[:, None] * velocities.astype(np.float64) ** 2)
+    # Four atoms have 12 coordinates. The center of mass takes 3 and the constraint takes 1.
+    freedom = 8 if constrained else 9
+    assert kinetic == pytest.approx(0.5 * freedom * boltzmann * temperature, rel=1.0e-5)
+
+
 def test_minimization_lowers_energy_for_harmonic_fixture(tmp_path):
     prepared = _production_fixture()
     displaced = replace(
