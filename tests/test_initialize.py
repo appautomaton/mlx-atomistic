@@ -1,5 +1,7 @@
 from pathlib import Path
+from types import SimpleNamespace
 
+import mlx.core as mx
 import numpy as np
 import pytest
 from scipy import stats
@@ -11,6 +13,7 @@ from mlx_atomistic._md_thermodynamics import (
     maxwell_boltzmann_speed_distribution as thermo_maxwell_boltzmann_speed_distribution,
 )
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact, load_prepared_mlx_artifact
+from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.initialize import (
     SpeedDistributionResult,
     fcc_lattice,
@@ -301,3 +304,135 @@ def test_maxwell_boltzmann_speed_distribution_normalization_and_mixed_masses():
         )
     with pytest.raises(ValueError, match="temperature"):
         maxwell_boltzmann_speed_distribution(vel_np[:4], masses[:4], temperature=0.0)
+
+
+def test_speed_distribution_subrange_bins_are_unbiased_and_defined_in_initialize():
+    assert SpeedDistributionResult.__module__ == "mlx_atomistic.initialize"
+    assert maxwell_boltzmann_speed_distribution.__module__ == "mlx_atomistic.initialize"
+
+    n_atoms = 20_000
+    masses = np.full(n_atoms, 1.008, dtype=np.float64)
+    temperature = 300.0
+    velocities = random_velocities(
+        n_atoms,
+        temperature=temperature,
+        masses=masses,
+        seed=303,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+    )
+
+    sub_edges = np.linspace(15.0, 30.0, 16)
+    sub = maxwell_boltzmann_speed_distribution(
+        velocities,
+        masses,
+        temperature=temperature,
+        boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
+        kinetic_energy_scale=DALTON_ANGSTROM2_PER_PS2_TO_KJ_PER_MOL,
+        bins=sub_edges,
+    )
+    widths = np.diff(sub.bin_edges)
+    empirical_mass = float(np.sum(sub.empirical_density * widths))
+    analytic_mass = float(np.sum(sub.analytic_pdf * widths))
+    assert 0.3 < analytic_mass < 0.7
+    np.testing.assert_allclose(empirical_mass, analytic_mass, atol=0.02)
+    np.testing.assert_allclose(sub.empirical_density, sub.analytic_pdf, atol=0.008)
+
+    empty_tail = maxwell_boltzmann_speed_distribution(
+        velocities,
+        masses,
+        temperature=temperature,
+        bins=np.array([500.0, 510.0, 520.0]),
+    )
+    np.testing.assert_array_equal(empty_tail.empirical_density, np.zeros(2, dtype=np.float64))
+
+    with pytest.raises(ValueError, match="computed speed bin range must be positive"):
+        maxwell_boltzmann_speed_distribution(
+            np.zeros((4, 3), dtype=np.float64),
+            np.full(4, 1e308, dtype=np.float64),
+            temperature=1e-308,
+            boltzmann_constant=1e-308,
+            kinetic_energy_scale=1.0,
+        )
+
+
+def test_rescale_and_thermal_finiteness_zero_temp_bools_and_overconstrained():
+    zeros = mx.zeros((4, 3), dtype=mx.float32)
+    rescaled_zero = rescale_temperature(zeros, temperature=0.0)
+    np.testing.assert_array_equal(np.asarray(rescaled_zero), np.zeros((4, 3), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="zero instantaneous temperature"):
+        rescale_temperature(zeros, temperature=1.0)
+
+    bad_vel = np.array([[1.0, np.nan, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="velocities must be finite"):
+        rescale_temperature(bad_vel, temperature=0.0)
+    with pytest.raises(ValueError, match="velocities must be finite"):
+        rescale_temperature(np.array([[np.inf, 0.0, 0.0]], dtype=np.float32), temperature=1.0)
+
+    bad_pos = np.array([[0.0, 0.0, np.nan], [1.0, 0.0, 0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="positions must be finite"):
+        thermal_velocities(2, temperature=0.0, positions=bad_pos)
+
+    for bad_kwargs in (
+        {"n_particles": True},
+        {"n_particles": 4, "temperature": True},
+        {"n_particles": 4, "boltzmann_constant": True},
+        {"n_particles": 4, "kinetic_energy_scale": np.array([1.0])},
+        {"n_particles": 4, "masses": np.ones(4, dtype=bool)},
+    ):
+        with pytest.raises(ValueError):
+            random_velocities(**bad_kwargs)
+
+    valid_vel = np.ones((4, 3), dtype=np.float32)
+    for bad_call in (
+        lambda: rescale_temperature(valid_vel, temperature=False),
+        lambda: rescale_temperature(valid_vel, boltzmann_constant=True),
+        lambda: rescale_temperature(valid_vel, kinetic_energy_scale=np.array([1.0])),
+        lambda: rescale_temperature(valid_vel, dof=True),
+        lambda: rescale_temperature(np.ones((4, 3), dtype=bool), temperature=1.0),
+        lambda: rescale_temperature(valid_vel, masses=np.ones(4, dtype=bool)),
+        lambda: thermal_velocities(True),
+        lambda: thermal_velocities(4, temperature=True),
+        lambda: thermal_velocities(4, positions=np.ones((4, 3), dtype=bool)),
+        lambda: maxwell_boltzmann_speed_distribution(valid_vel, np.ones(4), temperature=True),
+        lambda: maxwell_boltzmann_speed_distribution(
+            valid_vel, np.ones(4), temperature=300.0, dof_per_atom=True
+        ),
+        lambda: maxwell_boltzmann_speed_distribution(
+            valid_vel, np.ones(4), temperature=300.0, bins=True
+        ),
+        lambda: maxwell_boltzmann_speed_distribution(
+            valid_vel, np.ones(4), temperature=300.0, bins=np.array([False, True])
+        ),
+        lambda: maxwell_boltzmann_speed_distribution(
+            np.ones((4, 3), dtype=bool), np.ones(4), temperature=300.0
+        ),
+        lambda: maxwell_boltzmann_speed_distribution(
+            valid_vel, np.ones(4, dtype=bool), temperature=300.0
+        ),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
+
+    two_pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    with pytest.raises(ValueError, match="constraints must expose"):
+        thermal_velocities(2, temperature=0.0, positions=two_pos, constraints=SimpleNamespace())
+
+    out_of_range = DistanceConstraints(pairs=[[0, 5]], distances=[1.0])
+    with pytest.raises(ValueError, match="constraint pair indices"):
+        thermal_velocities(2, temperature=0.0, positions=two_pos, constraints=out_of_range)
+
+    overconstrained = DistanceConstraints(
+        pairs=[[0, 1], [0, 1], [0, 1]],
+        distances=[1.0, 1.0, 1.0],
+    )
+    for temp in (0.0, 1.0):
+        with pytest.raises(ValueError, match="constrained degrees of freedom must be positive"):
+            thermal_velocities(
+                2,
+                temperature=temp,
+                positions=two_pos,
+                constraints=overconstrained,
+                remove_com=True,
+            )

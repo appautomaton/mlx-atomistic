@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.nonbonded import _MoleculeReduction, normalize_molecule_ids
-from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
 
 
 def kinetic_energy(
@@ -198,184 +195,25 @@ def _pressure_diagnostics_from_virial(
     return virial, tensor, mx.trace(tensor) / 3.0
 
 
-@dataclass(frozen=True)
-class SpeedDistributionResult:
-    """Empirical and analytic Maxwell-Boltzmann speed distributions."""
-
-    bin_edges: np.ndarray
-    bin_centers: np.ndarray
-    empirical_density: np.ndarray
-    analytic_pdf: np.ndarray
-    group_temperature: float
+_INITIALIZE_EXPORTS = frozenset(
+    {
+        "SpeedDistributionResult",
+        "maxwell_boltzmann_speed_distribution",
+    }
+)
 
 
-def maxwell_boltzmann_speed_distribution(
-    velocities: np.ndarray | mx.array,
-    masses: np.ndarray | mx.array,
-    *,
-    temperature: float,
-    boltzmann_constant: float = BOLTZMANN_CONSTANT_KJ_MOL_K,
-    kinetic_energy_scale: float = 0.01,
-    atom_mask: np.ndarray | None = None,
-    bins: int | np.ndarray = 50,
-    dof_per_atom: float = 3.0,
-) -> SpeedDistributionResult:
-    """Compare empirical atomic speeds against the Maxwell-Boltzmann speed PDF.
+def __getattr__(name: str):
+    if name in _INITIALIZE_EXPORTS:
+        from mlx_atomistic import initialize
 
-    For a selection containing multiple atomic masses, ``analytic_pdf`` is the
-    equal-weight mixture over the selected atoms of the 3D Maxwell-Boltzmann
-    speed density
-    ``4 * pi * (a / pi)**1.5 * v**2 * exp(-a * v**2)``, where
-    ``a = m * kinetic_energy_scale / (2 * boltzmann_constant * temperature)``.
+        return getattr(initialize, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
 
-    Args:
-        velocities: Atomic velocities with shape ``(n_atoms, 3)`` or
-            ``(n_frames, n_atoms, 3)``.
-        masses: Per-atom masses with shape ``(n_atoms,)``.
-        temperature: Target temperature used for the analytic PDF.
-        boltzmann_constant: Boltzmann constant in the configured unit system.
-            Defaults to ``BOLTZMANN_CONSTANT_KJ_MOL_K``.
-        kinetic_energy_scale: Multiplicative factor converting
-            ``0.5 * mass * speed**2`` into the configured energy unit.
-            Defaults to ``0.01`` (Dalton, Angstrom, picosecond to kJ/mol).
-        atom_mask: Optional boolean mask with shape ``(n_atoms,)`` selecting a
-            subset of atoms. ``None`` selects every atom. Defaults to ``None``.
-        bins: Positive integer count of uniform speed bins spanning
-            ``[0, max(max_speed, 6 * sigma_max)]``, or a 1D array of strictly
-            increasing non-negative bin edges. Defaults to ``50``.
-        dof_per_atom: Effective degrees of freedom per selected atom used to
-            compute ``group_temperature``. Defaults to ``3.0``.
 
-    Returns:
-        A `SpeedDistributionResult` containing ``bin_edges``, ``bin_centers``,
-        ``empirical_density``, ``analytic_pdf``, and ``group_temperature``.
-
-    Raises:
-        ValueError: If array shapes, mask values, bin definitions, or scalar
-            thermodynamic parameters are invalid.
-    """
-
-    if not np.isfinite(temperature) or temperature <= 0.0:
-        msg = "temperature must be finite and positive"
-        raise ValueError(msg)
-    if not np.isfinite(boltzmann_constant) or boltzmann_constant <= 0.0:
-        msg = "boltzmann_constant must be finite and positive"
-        raise ValueError(msg)
-    if not np.isfinite(kinetic_energy_scale) or kinetic_energy_scale <= 0.0:
-        msg = "kinetic_energy_scale must be finite and positive"
-        raise ValueError(msg)
-    if not np.isfinite(dof_per_atom) or dof_per_atom <= 0.0:
-        msg = "dof_per_atom must be finite and positive"
-        raise ValueError(msg)
-
-    velocities_np = np.asarray(velocities, dtype=np.float64)
-    if velocities_np.ndim == 2:
-        velocities_np = velocities_np[None, :, :]
-    elif velocities_np.ndim != 3:
-        msg = "velocities must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
-        raise ValueError(msg)
-    if (
-        velocities_np.shape[0] == 0
-        or velocities_np.shape[1] == 0
-        or velocities_np.shape[2] != 3
-    ):
-        msg = "velocities must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(velocities_np)):
-        msg = "velocities must be finite"
-        raise ValueError(msg)
-
-    n_atoms = velocities_np.shape[1]
-    masses_np = np.asarray(masses, dtype=np.float64)
-    if masses_np.shape != (n_atoms,):
-        msg = "masses must have shape (n_atoms,)"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(masses_np)) or np.any(masses_np <= 0.0):
-        msg = "masses must be finite and positive"
-        raise ValueError(msg)
-
-    if atom_mask is not None:
-        mask = np.asarray(atom_mask)
-        if mask.dtype != np.bool_ or mask.shape != (n_atoms,):
-            msg = "atom_mask must be a boolean array with shape (n_atoms,)"
-            raise ValueError(msg)
-        if not np.any(mask):
-            msg = "atom_mask must select at least one atom"
-            raise ValueError(msg)
-        selected_velocities = velocities_np[:, mask, :]
-        selected_masses = masses_np[mask]
-    else:
-        selected_velocities = velocities_np
-        selected_masses = masses_np
-
-    speed_sq = np.sum(selected_velocities * selected_velocities, axis=-1)
-    speeds = np.sqrt(speed_sq).reshape(-1)
-    mean_kinetic_energy = (
-        0.5
-        * kinetic_energy_scale
-        * float(np.mean(np.sum(selected_masses[None, :] * speed_sq, axis=1)))
-    )
-    group_temperature = float(
-        2.0
-        * mean_kinetic_energy
-        / (selected_masses.size * dof_per_atom * boltzmann_constant)
-    )
-
-    if isinstance(bins, (int, np.integer)) and not isinstance(bins, bool):
-        n_bins = int(bins)
-        if n_bins <= 0:
-            msg = "bins must be a positive integer or strictly increasing finite 1D edges"
-            raise ValueError(msg)
-        sigma_max = float(
-            np.sqrt(
-                (boltzmann_constant * temperature)
-                / (kinetic_energy_scale * float(np.min(selected_masses)))
-            )
-        )
-        max_speed = max(float(np.max(speeds)), 6.0 * sigma_max)
-        bin_edges = np.linspace(0.0, max_speed, n_bins + 1, dtype=np.float64)
-    else:
-        bin_edges = np.asarray(bins, dtype=np.float64)
-        if (
-            bin_edges.ndim != 1
-            or bin_edges.size < 2
-            or not np.all(np.isfinite(bin_edges))
-            or np.any(np.diff(bin_edges) <= 0.0)
-        ):
-            msg = "bins must be a positive integer or strictly increasing finite 1D edges"
-            raise ValueError(msg)
-        if bin_edges[0] < 0.0:
-            msg = "speed bin edges must be non-negative"
-            raise ValueError(msg)
-
-    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
-    bin_widths = np.diff(bin_edges)
-    counts, _ = np.histogram(speeds, bins=bin_edges)
-    total_count = int(np.sum(counts))
-    if total_count > 0:
-        empirical_density = counts.astype(np.float64) / (total_count * bin_widths)
-    else:
-        empirical_density = np.zeros_like(bin_centers, dtype=np.float64)
-
-    unique_masses, mass_counts = np.unique(selected_masses, return_counts=True)
-    weights = mass_counts.astype(np.float64) / float(selected_masses.size)
-    exponent_scale = (unique_masses * kinetic_energy_scale) / (
-        2.0 * boltzmann_constant * temperature
-    )
-    prefactor = 4.0 * np.pi * np.power(exponent_scale / np.pi, 1.5)
-    v_sq = bin_centers * bin_centers
-    component_pdfs = (
-        prefactor[:, None] * v_sq[None, :] * np.exp(-exponent_scale[:, None] * v_sq[None, :])
-    )
-    analytic_pdf = np.sum(weights[:, None] * component_pdfs, axis=0)
-
-    return SpeedDistributionResult(
-        bin_edges=bin_edges,
-        bin_centers=bin_centers,
-        empirical_density=empirical_density,
-        analytic_pdf=analytic_pdf,
-        group_temperature=group_temperature,
-    )
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | _INITIALIZE_EXPORTS)
 
 
 def _temperature_degrees_of_freedom(

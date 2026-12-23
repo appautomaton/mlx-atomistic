@@ -2517,6 +2517,35 @@ class VelocityVerlet:
         )
 
 
+def _validate_positive_real_scalar(name: str, value: object) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        msg = f"{name} must be a finite positive real scalar"
+        raise ValueError(msg)
+    scalar = float(value)
+    if not np.isfinite(scalar) or scalar <= 0.0:
+        msg = f"{name} must be a finite positive real scalar"
+        raise ValueError(msg)
+    return scalar
+
+
+def _as_numeric_mx_array(name: str, value) -> mx.array:
+    if isinstance(value, mx.array):
+        if value.dtype == mx.bool_:
+            msg = f"{name} must be a numeric array, not boolean"
+            raise ValueError(msg)
+        return as_mx_array(value)
+    raw = np.asarray(value)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+        msg = f"{name} must be a numeric array, not boolean or non-numeric"
+        raise ValueError(msg)
+    if np.issubdtype(raw.dtype, np.complexfloating):
+        msg = f"{name} must be a real numeric array"
+        raise ValueError(msg)
+    return as_mx_array(value)
+
+
 @dataclass(frozen=True)
 class ForwardEuler:
     """Explicit first-order forward Euler integrator for stability diagnostics.
@@ -2533,9 +2562,7 @@ class ForwardEuler:
     dt: float
 
     def __post_init__(self) -> None:
-        if not np.isfinite(self.dt) or self.dt <= 0.0:
-            msg = "dt must be finite and positive"
-            raise ValueError(msg)
+        _validate_positive_real_scalar("dt", self.dt)
 
     def step(
         self,
@@ -2573,21 +2600,35 @@ class ForwardEuler:
             energy.
 
         Raises:
-            ValueError: If ``force_to_acceleration_scale`` is not finite and
-                positive.
+            ValueError: If ``force_to_acceleration_scale`` is not a finite
+                positive real scalar, or if array inputs are boolean or have
+                incompatible shapes.
         """
 
-        if not np.isfinite(force_to_acceleration_scale) or force_to_acceleration_scale <= 0.0:
-            msg = "force_to_acceleration_scale must be finite and positive"
-            raise ValueError(msg)
+        force_to_acceleration_scale = _validate_positive_real_scalar(
+            "force_to_acceleration_scale",
+            force_to_acceleration_scale,
+        )
 
-        positions = as_mx_array(positions)
-        velocities = as_mx_array(velocities)
-        masses = as_mx_array(masses)
+        positions = _as_numeric_mx_array("positions", positions)
+        velocities = _as_numeric_mx_array("velocities", velocities)
+        masses = _as_numeric_mx_array("masses", masses)
+        if positions.ndim != 2 or positions.shape[0] == 0 or positions.shape[1] != 3:
+            msg = "positions must have shape (n_particles, 3)"
+            raise ValueError(msg)
+        if velocities.shape != positions.shape:
+            msg = "velocities must have shape (n_particles, 3) matching positions"
+            raise ValueError(msg)
+        if masses.shape != (positions.shape[0],):
+            msg = "masses must have shape (n_particles,)"
+            raise ValueError(msg)
         if forces is None:
             _, forces = potential.energy_forces(positions, cell, pairs=pairs)
         else:
-            forces = as_mx_array(forces)
+            forces = _as_numeric_mx_array("forces", forces)
+            if forces.shape != positions.shape:
+                msg = "forces must have shape (n_particles, 3) matching positions"
+                raise ValueError(msg)
 
         acceleration = force_to_acceleration_scale * forces / masses[:, None]
         next_positions = positions + self.dt * velocities

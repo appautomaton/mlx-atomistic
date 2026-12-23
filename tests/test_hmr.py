@@ -507,6 +507,7 @@ def test_hmr_4fs_constrained_dynamics_on_alanine_dipeptide(tmp_path):
     assert np.all(np.isfinite(nve_positions))
     assert np.all(np.isfinite(nve_total_energy))
     assert float(np.max(nve_constraint_err)) <= 1e-4
+    assert float(np.asarray(nve.max_energy_drift)) < 25.0
 
     nvt = simulate_nvt(
         start_positions,
@@ -521,6 +522,9 @@ def test_hmr_4fs_constrained_dynamics_on_alanine_dipeptide(tmp_path):
     nvt_positions = np.asarray(nvt.sampled_positions)
     nvt_total_energy = np.asarray(nvt.total_energy)
     nvt_constraint_err = np.asarray(nvt.constraint_max_error)
+    nvt_temperature = np.asarray(nvt.temperature)
     assert np.all(np.isfinite(nvt_positions))
     assert np.all(np.isfinite(nvt_total_energy))
     assert float(np.max(nvt_constraint_err)) <= 1e-4
+    assert 200.0 < float(np.mean(nvt_temperature)) < 400.0
+    assert float(np.max(nvt_temperature)) < 600.0

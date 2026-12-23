@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from mlx_atomistic.prep import prepare as prep_prepare
 from mlx_atomistic.prep.prepare import PDBAtom, parse_pdb
 
 CHARMM_MINI_PDB = Path(__file__).resolve().parent / "fixtures" / "charmm" / "native-mini.pdb"
@@ -126,6 +127,10 @@ def test_parse_pdb_returns_none_for_blank_short_or_non_numeric_columns(tmp_path)
 
 
 def test_pdb_atom_defaults_occupancy_and_b_factor_to_none():
+    assert "PDBAtom" in prep_prepare.__all__
+    assert PDBAtom.__doc__ is not None
+    assert "occupancy" in PDBAtom.__doc__
+    assert "b_factor" in PDBAtom.__doc__
     atom = PDBAtom(
         serial=1,
         name="CA",

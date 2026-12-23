@@ -101,6 +101,25 @@ class MissingPrepDependencyError(ImportError):
 
 @dataclass(frozen=True)
 class PDBAtom:
+    """Single ATOM or HETATM record parsed from a PDB file.
+
+    Args:
+        serial: Atom serial number from columns 7 to 11.
+        name: Atom name from columns 13 to 16.
+        resname: Residue name from columns 18 to 20.
+        chain_id: Chain identifier from column 22.
+        resid: Residue sequence number from columns 23 to 26.
+        insertion_code: Residue insertion code from column 27.
+        element: Atomic element symbol.
+        position: Cartesian coordinates in Angstrom, shape ``(3,)``.
+        record: Record type, either ``"ATOM"`` or ``"HETATM"``.
+        occupancy: Crystallographic occupancy from columns 55 to 60, or
+            ``None`` when absent, blank, non-numeric, or non-finite.
+        b_factor: Crystallographic temperature factor (B-factor) from columns
+            61 to 66, or ``None`` when absent, blank, non-numeric, or
+            non-finite.
+    """
+
     serial: int
     name: str
     resname: str
@@ -569,6 +588,7 @@ def build_nonbonded_pairs(
 __all__ = [
     "LIGAND_RESNAMES",
     "MissingPrepDependencyError",
+    "PDBAtom",
     "ProductionPrepNotImplementedError",
     "optional_prep_dependency_status",
     "parse_pdb",

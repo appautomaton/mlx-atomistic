@@ -169,6 +169,10 @@ def test_forward_euler_wraps_cell_reuses_forces_and_validates_inputs():
         ForwardEuler(dt=-0.01)
     with pytest.raises(ValueError, match="dt"):
         ForwardEuler(dt=float("nan"))
+    with pytest.raises(ValueError, match="dt"):
+        ForwardEuler(dt=True)
+    with pytest.raises(ValueError, match="dt"):
+        ForwardEuler(dt=np.array([0.1]))
     with pytest.raises(ValueError, match="force_to_acceleration_scale"):
         integrator.step(
             positions,
@@ -177,3 +181,42 @@ def test_forward_euler_wraps_cell_reuses_forces_and_validates_inputs():
             potential,
             force_to_acceleration_scale=0.0,
         )
+    with pytest.raises(ValueError, match="force_to_acceleration_scale"):
+        integrator.step(
+            positions,
+            velocities,
+            masses,
+            potential,
+            force_to_acceleration_scale=True,
+        )
+    with pytest.raises(ValueError, match="force_to_acceleration_scale"):
+        integrator.step(
+            positions,
+            velocities,
+            masses,
+            potential,
+            force_to_acceleration_scale=np.array([1.0]),
+        )
+
+
+def test_forward_euler_rejects_bad_shapes_and_boolean_arrays():
+    potential = _HarmonicOscillator1D(1.0)
+    integrator = ForwardEuler(dt=0.1)
+    pos = as_mx_array([[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    vel = as_mx_array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+    masses = as_mx_array([1.0, 1.0])
+
+    bool_matrix = mx.array([[True, False, True], [False, True, False]])
+    for bad_call in (
+        lambda: integrator.step(mx.zeros((0, 3)), mx.zeros((0, 3)), mx.zeros((0,)), potential),
+        lambda: integrator.step(as_mx_array([[1.0, 0.0]]), vel, masses, potential),
+        lambda: integrator.step(pos, as_mx_array([[0.0, 0.0, 0.0]]), masses, potential),
+        lambda: integrator.step(pos, vel, as_mx_array([1.0]), potential),
+        lambda: integrator.step(pos, vel, masses, potential, forces=as_mx_array([[0.0, 0.0, 0.0]])),
+        lambda: integrator.step(bool_matrix, vel, masses, potential),
+        lambda: integrator.step(pos, np.ones((2, 3), dtype=bool), masses, potential),
+        lambda: integrator.step(pos, vel, np.ones(2, dtype=bool), potential),
+        lambda: integrator.step(pos, vel, masses, potential, forces=bool_matrix),
+    ):
+        with pytest.raises(ValueError):
+            bad_call()
