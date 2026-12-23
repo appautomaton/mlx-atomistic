@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 import numpy as np
@@ -284,3 +284,61 @@ def test_temperature_remd_reuses_chunk_energies_and_skips_redundant_swap_evals()
             np.asarray(expected_forces),
             atol=1e-6,
         )
+
+
+def test_accepted_swaps_rescale_velocities_to_the_new_temperature():
+    """A state that moves from T = 1 to T = 4 must double its velocities."""
+
+    @dataclass(frozen=True)
+    class ZeroForce:
+        name: str = "zero"
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            return mx.sum(positions * 0.0), mx.zeros_like(positions)
+
+    cold = replace(_state(0.0), velocities=mx.array([[1.0, -2.0, 0.5]]))
+    hot = replace(_state(0.0), velocities=mx.array([[6.0, 2.0, -4.0]]))
+    result = simulate_replica_exchange(
+        [cold, hot],
+        ZeroForce(),
+        temperatures=[1.0, 4.0],
+        config=SimulationConfig(dt=0.001, steps=1, sample_interval=1, diagnostic_interval=1),
+        swap_interval=1,
+        thermostat_friction=0.0,
+        seed=7,
+    )
+    # Equal energies give an acceptance probability of one.
+    assert result.accepted_swaps == 1
+    np.testing.assert_array_equal(np.asarray(result.state_index_history[-1]), [1, 0])
+    at_cold, at_hot = (np.asarray(state.velocities) for state in result.replica_states)
+    np.testing.assert_allclose(at_cold, [[3.0, 1.0, -2.0]], rtol=1.0e-6)
+    np.testing.assert_allclose(at_hot, [[2.0, -4.0, 1.0]], rtol=1.0e-6)
+
+
+def test_hamiltonian_exchange_uses_each_well_at_the_position_of_the_other_replica():
+    """Two wells at two temperatures give four different energies in the acceptance rule."""
+
+    boltzmann, stiffness, temperatures, places = 0.5, (1.0, 3.0), (1.0, 4.0), (0.4, 1.0)
+    result = simulate_replica_exchange(
+        [_state(places[0]), _state(places[1])],
+        [(HarmonicWell(k=stiffness[0]),), (HarmonicWell(k=stiffness[1]),)],
+        temperatures=list(temperatures),
+        # The step is too short to move an atom that starts at rest.
+        config=SimulationConfig(dt=1.0e-6, steps=1, boltzmann_constant=boltzmann),
+        swap_interval=1,
+        thermostat_friction=0.0,
+        seed=5,
+    )
+
+    def energy(well, place):
+        return 0.5 * stiffness[well] * places[place] ** 2
+
+    # log A = beta_0 [U_0(x_0) - U_0(x_1)] + beta_1 [U_1(x_1) - U_1(x_0)]
+    expected = (energy(0, 0) - energy(0, 1)) / (boltzmann * temperatures[0])
+    expected += (energy(1, 1) - energy(1, 0)) / (boltzmann * temperatures[1])
+    assert expected == pytest.approx(-0.21)
+    (attempt,) = result.swap_attempts
+    assert attempt.log_acceptance == pytest.approx(expected, abs=1.0e-6)
+    assert attempt.probability == pytest.approx(np.exp(expected), abs=1.0e-6)
+    assert attempt.accepted == (attempt.random_value < np.exp(expected))

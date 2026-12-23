@@ -18,6 +18,7 @@ from mlx_atomistic.io import save_npz_trajectory
 from mlx_atomistic.md import (
     ForceTerm,
     SimulationState,
+    _constrained_position_step,
     _dense_pair_count,
     _energy_forces_by_term,
     _energy_forces_from_terms,
@@ -426,7 +427,7 @@ def profile_batched_components(
         cell=system.cell,
         compile_evaluator=True,
     )
-    project_positions, project_velocities = _make_constraint_projectors(
+    project_positions, _, project_velocities = _make_constraint_projectors(
         constraints,
         masses=masses,
         cell=system.cell,
@@ -507,7 +508,7 @@ def _simulate_batched_nvt(
         cell=cell,
         compile_evaluator=True,
     )
-    project_positions, project_velocities = _make_constraint_projectors(
+    project_positions, constrain_step, project_velocities = _make_constraint_projectors(
         constraints,
         masses=masses_mx,
         cell=cell,
@@ -578,7 +579,7 @@ def _simulate_batched_nvt(
     thermal_scale = noise_scale / mx.sqrt(masses_mx)[None, :, None]
     stepper = _make_batched_baoab_stepper(
         force_evaluator=force_evaluator,
-        project_positions=project_positions,
+        constrain_step=constrain_step,
         project_velocities=project_velocities,
         cell=cell,
         masses=masses_mx,
@@ -604,7 +605,7 @@ def _simulate_batched_nvt(
     except Exception:
         stepper = _make_batched_baoab_stepper(
             force_evaluator=force_evaluator,
-            project_positions=project_positions,
+            constrain_step=constrain_step,
             project_velocities=project_velocities,
             cell=cell,
             masses=masses_mx,
@@ -713,7 +714,7 @@ def _make_batched_force_evaluator(
 def _make_batched_baoab_stepper(
     *,
     force_evaluator,
-    project_positions,
+    constrain_step,
     project_velocities,
     cell: Cell | None,
     masses: mx.array,
@@ -746,7 +747,11 @@ def _make_batched_baoab_stepper(
             next_positions = cell.wrap(next_positions)
         constraint_error = _zero_constraint_error_batch(next_positions)
         if constraints is not None:
-            next_positions, constraint_error = project_positions(next_positions)
+            next_positions, constraint_displacement, constraint_error = constrain_step(
+                positions,
+                next_positions,
+            )
+            thermostatted_velocities = thermostatted_velocities + constraint_displacement / dt
 
         potential_energy, next_forces = force_evaluator(next_positions)
         next_acceleration = force_to_acceleration_scale * next_forces / masses[None, :, None]
@@ -772,88 +777,61 @@ def _make_constraint_projectors(
     cell: Cell | None,
     replicas: int,
 ):
+    """Return batched functions for the start positions, one drift and the velocities."""
+
     if constraints is None:
         def positions_identity(batch_positions):
             return batch_positions, _zero_constraint_error_batch(batch_positions)
 
+        def step_identity(_batch_references, batch_positions):
+            zero = mx.zeros_like(batch_positions)
+            return batch_positions, zero, _zero_constraint_error_batch(batch_positions)
+
         def velocities_identity(_batch_positions, batch_velocities):
             return batch_velocities
 
-        return positions_identity, velocities_identity
+        return positions_identity, step_identity, velocities_identity
 
-    def project_positions_vmap(batch_positions):
-        return mx.vmap(lambda pos: constraints.apply_positions(pos, masses, cell))(batch_positions)
+    def project_positions(positions):
+        return constraints.apply_positions(positions, masses, cell)
 
-    def project_velocities_vmap(batch_positions, batch_velocities):
-        return mx.vmap(
-            lambda pos, vel: constraints.apply_velocities(pos, vel, masses, cell)
-        )(batch_positions, batch_velocities)
+    def constrain_step(reference, predicted):
+        return _constrained_position_step(
+            constraints, reference, predicted, masses, cell, validate=True
+        )
 
-    compiled_positions = mx.compile(project_positions_vmap)
-    compiled_velocities = mx.compile(project_velocities_vmap)
-    test_positions = mx.zeros((replicas, int(masses.shape[0]), 3))
+    def project_velocities(positions, velocities):
+        return constraints.apply_velocities(positions, velocities, masses, cell)
+
+    probe = mx.zeros((replicas, int(masses.shape[0]), 3))
+    return (
+        _batched_over_replicas(project_positions, probe),
+        _batched_over_replicas(constrain_step, probe, probe),
+        _batched_over_replicas(project_velocities, probe, probe),
+    )
+
+
+def _batched_over_replicas(function, *probe):
+    """Vectorize a single-replica function, or loop when it cannot be vectorized."""
+
+    compiled = mx.compile(mx.vmap(function))
     try:
-        projected, error = compiled_positions(test_positions)
-        projected_velocities = compiled_velocities(test_positions, test_positions)
-        mx.eval(projected, error, projected_velocities)
+        mx.eval(compiled(*probe))
     except Exception:
-        return (
-            lambda batch_positions: _project_positions_loop(
-                batch_positions,
-                constraints=constraints,
-                masses=masses,
-                cell=cell,
-                replicas=replicas,
-            ),
-            lambda batch_positions, batch_velocities: _project_velocities_loop(
-                batch_positions,
-                batch_velocities,
-                constraints=constraints,
-                masses=masses,
-                cell=cell,
-                replicas=replicas,
-            ),
-        )
-    return compiled_positions, compiled_velocities
+        return _replica_loop(function)
+    return compiled
 
 
-def _project_positions_loop(
-    batch_positions,
-    *,
-    constraints: DistanceConstraints,
-    masses: mx.array,
-    cell: Cell | None,
-    replicas: int,
-) -> tuple[mx.array, mx.array]:
-    positions = []
-    errors = []
-    for replica in range(replicas):
-        projected, error = constraints.apply_positions(batch_positions[replica], masses, cell)
-        positions.append(projected)
-        errors.append(error)
-    return mx.stack(positions), mx.stack(errors)
+def _replica_loop(function):
+    """Apply a single-replica function to each replica and stack the results."""
 
+    def batched(*batches):
+        results = [function(*arrays) for arrays in zip(*batches, strict=True)]
+        if isinstance(results[0], tuple):
+            return tuple(mx.stack(values) for values in zip(*results, strict=True))
+        return mx.stack(results)
 
-def _project_velocities_loop(
-    batch_positions,
-    batch_velocities,
-    *,
-    constraints: DistanceConstraints,
-    masses: mx.array,
-    cell: Cell | None,
-    replicas: int,
-) -> mx.array:
-    velocities = []
-    for replica in range(replicas):
-        velocities.append(
-            constraints.apply_velocities(
-                batch_positions[replica],
-                batch_velocities[replica],
-                masses,
-                cell,
-            )
-        )
-    return mx.stack(velocities)
+    return batched
 
 
 def _initial_replica_velocities(

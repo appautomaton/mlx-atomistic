@@ -4,6 +4,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.integrate import quad
 
 from mlx_atomistic.artifacts import (
     PREPARED_JSON_NAME,
@@ -314,3 +315,77 @@ def test_gbsa_caches_all_pairs_and_uses_single_value_and_grad_pass():
         atol=1e-6,
     )
     assert np.all(np.isfinite(np.asarray(forces)))
+
+
+def test_gbsa_polar_energy_matches_the_born_and_coulomb_limits():
+    """Distant ions give the Born self-energy plus a screened Coulomb interaction.
+
+    At this distance the descreening integrals vanish, so each Born radius is the
+    intrinsic radius minus the offset.
+    """
+
+    coulomb, solute, solvent = 1389.35458, 1.0, 78.5
+    charges, radii = np.array([1.0, -2.0]), np.array([1.7, 1.5])
+    distance = 1.0e4
+    term = GBSAForcePotential(
+        charges=charges,
+        radius=radii,
+        scale=[0.72, 0.85],
+        coulomb_constant=coulomb,
+        solute_dielectric=solute,
+        solvent_dielectric=solvent,
+        surface_area_energy=0.0,
+    )
+    energy, _ = term.energy_forces(
+        np.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]], dtype=np.float32)
+    )
+    prefactor = coulomb * (1.0 / solute - 1.0 / solvent)
+    born = -0.5 * prefactor * np.sum(charges**2 / (radii - DEFAULT_RADIUS_OFFSET_A))
+    interaction = -prefactor * charges[0] * charges[1] / distance
+    assert abs(interaction) > 1.0e-4 * abs(born)
+    assert float(np.asarray(energy)) == pytest.approx(born + interaction, rel=2.0e-6)
+
+
+def test_gbsa_pair_energy_matches_an_fp64_generalized_born_sum():
+    """Two overlapping spheres, with the OBC2 radii from a numerical HCT integral."""
+
+    coulomb = 1389.35458
+    charges, radii, scales = (0.5, -0.8), (1.7, 1.5), (0.72, 0.85)
+    distance = 2.6
+    offset = [radius - DEFAULT_RADIUS_OFFSET_A for radius in radii]
+
+    def descreening(own, other_scaled):
+        # Fraction of the shell of radius s around atom i that lies inside sphere j,
+        # weighted with 1 / s^2.
+        def shell(s):
+            cosine = (s**2 + distance**2 - other_scaled**2) / (2.0 * s * distance)
+            return 0.5 * (1.0 - np.clip(cosine, -1.0, 1.0)) / s**2
+
+        lower = max(own, distance - other_scaled)
+        return quad(shell, lower, distance + other_scaled, epsabs=1.0e-12)[0]
+
+    born = []
+    for i, j in ((0, 1), (1, 0)):
+        psi = offset[i] * descreening(offset[i], scales[j] * offset[j])
+        bracket = np.tanh(psi - 0.8 * psi**2 + 4.85 * psi**3)
+        born.append(1.0 / (1.0 / offset[i] - bracket / radii[i]))
+    product = born[0] * born[1]
+    effective = np.sqrt(distance**2 + product * np.exp(-(distance**2) / (4.0 * product)))
+    expected = -coulomb * (1.0 - 1.0 / 78.5) * (
+        0.5 * charges[0] ** 2 / born[0]
+        + 0.5 * charges[1] ** 2 / born[1]
+        + charges[0] * charges[1] / effective
+    )
+    term = GBSAForcePotential(
+        charges=charges,
+        radius=radii,
+        scale=scales,
+        coulomb_constant=coulomb,
+        solute_dielectric=1.0,
+        solvent_dielectric=78.5,
+        surface_area_energy=0.0,
+    )
+    energy, _ = term.energy_forces(
+        np.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]], dtype=np.float32)
+    )
+    assert float(np.asarray(energy)) == pytest.approx(expected, rel=1.0e-5)

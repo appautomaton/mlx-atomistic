@@ -62,7 +62,6 @@ notebook = [
 ]
 prep = [
   "gemmi>=0.7",
-  "parmed>=4,<5",
   "rdkit>=2026.3.1",
 ]
 viz = [
@@ -86,6 +85,8 @@ viz = [
 # CI lane and everyday checkouts. External simulators (OpenMM, PySCF, and similar)
 # live in a persistent external reference environment invoked via scripts/run_ref.py.
 test = [
+  # Only the calculator bridge tests need ASE. It is not a reference engine.
+  "ase>=3.24",
   "pytest>=8.3",
   "pytest-cov>=5",
   "pytest-xdist>=3",
@@ -93,7 +94,7 @@ test = [
 ]
 # Docs tooling. Griffe statically parses the package source (no import, no MLX),
 # so the API-reference generator runs anywhere, including Linux Pages CI via
-# `uv run --no-project --with griffe`.
+# `uv run --locked --isolated --only-group docs`.
 docs = [
   "griffe>=1.5",
 ]

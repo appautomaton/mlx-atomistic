@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import ast
+import functools
 import importlib.metadata as metadata
 import io
 import json
+import re
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -11,8 +14,18 @@ import tomllib
 import zipfile
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
-FORBIDDEN_ENGINE_ROOTS = {"cp2k", "lammps", "libcint", "openmm", "pyscf", "qe", "quantum_espresso"}
+FORBIDDEN_ENGINE_ROOTS = {
+    "cp2k",
+    "lammps",
+    "libcint",
+    "openmm",
+    "pyscf",
+    "qe",
+    "quantum_espresso",
+}
 FORBIDDEN_ML_FRAMEWORK_ROOTS = {"jax", "torch"}
 NETWORK_IMPORT_PREFIXES = (
     "aiohttp",
@@ -73,29 +86,37 @@ def _python_files(root: Path, excluded_parts: set[str] | None = None) -> list[Pa
     )
 
 
-def _import_modules(path: Path) -> set[str]:
+@functools.cache
+def _syntax_nodes(path: Path) -> tuple[ast.AST, ...]:
+    """Keep the imports and constants of a file, the only nodes these tests read."""
     tree = ast.parse(path.read_text(), filename=str(path))
+    kinds = (ast.Import, ast.ImportFrom, ast.Constant)
+    return tuple(node for node in ast.walk(tree) if isinstance(node, kinds))
+
+
+@functools.cache
+def _import_modules(path: Path) -> frozenset[str]:
     modules: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _syntax_nodes(path):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             modules.add(node.module)
             modules.update(f"{node.module}.{alias.name}" for alias in node.names)
-    return modules
+    return frozenset(modules)
 
 
 def _import_roots(path: Path) -> set[str]:
     return {module.split(".", maxsplit=1)[0] for module in _import_modules(path)}
 
 
-def _string_literals(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(), filename=str(path))
-    return [
+@functools.cache
+def _string_literals(path: Path) -> tuple[str, ...]:
+    return tuple(
         node.value
-        for node in ast.walk(tree)
+        for node in _syntax_nodes(path)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    ]
+    )
 
 
 def _resolve_dependency_group(groups: dict, name: str, seen: set[str] | None = None) -> set[str]:
@@ -432,6 +453,8 @@ def test_external_engine_imports_stay_in_documented_reference_scripts():
         Path("scripts/benchmark_openmm_dhfr.py"),
         Path("scripts/benchmark_openmm_opencl.py"),
         Path("scripts/calibrate_openmm_dhfr_npt.py"),
+        Path("scripts/generate_openmm_golden_reference.py"),
+        Path("scripts/generate_pyscf_silicon_reference.py"),
         Path("scripts/openmm_mlx_parity.py"),
         Path("scripts/prepare_openmm_dhfr_implicit.py"),
         Path("scripts/run_charged_pme_parity.py"),
@@ -529,16 +552,55 @@ def test_engine_dependencies_are_not_core_runtime_dependencies():
     }
 
 
+def _write_complete_wheel(path: Path, *, omit: str | None = None) -> None:
+    """Write a wheel with an empty member for each package file, except ``omit``."""
+    source = ROOT / "src"
+    members = {
+        file.relative_to(source).as_posix()
+        for file in (source / "mlx_atomistic").rglob("*")
+        if file.is_file() and file.suffix != ".pyc"
+    }
+    members.update(
+        f"mlx_atomistic-0.0.1.dist-info/{name}"
+        for name in ("METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE")
+    )
+    if omit is not None:
+        members.remove(omit)
+    with zipfile.ZipFile(path, "w") as archive:
+        for member in sorted(members):
+            archive.writestr(member, "")
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "mlx_atomistic/prep/runner.py",
+        "mlx_atomistic/benchmarks/data/md_suite_cases.json",
+        "mlx_atomistic/BIOEMU2_NOTICES.txt",
+    ],
+)
+def test_dist_content_checker_requires_every_package_file(tmp_path, missing):
+    archive_path = tmp_path / "incomplete.whl"
+    _write_complete_wheel(archive_path, omit=missing)
+
+    result = subprocess.run(
+        [sys.executable, "scripts/check_dist_contents.py", str(archive_path)],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.splitlines()[1:] == [
+        f"- incomplete.whl: missing required wheel member {missing}"
+    ]
+
+
 def test_dist_content_checker_rejects_monorepo_surfaces(tmp_path):
     safe_archive = tmp_path / "safe.whl"
     unsafe_archive = tmp_path / "unsafe.whl"
-    with zipfile.ZipFile(safe_archive, "w") as archive:
-        archive.writestr("mlx_atomistic/__init__.py", "")
-        archive.writestr("mlx_atomistic/py.typed", "")
-        archive.writestr("mlx_atomistic-0.0.1.dist-info/METADATA", "")
-        archive.writestr("mlx_atomistic-0.0.1.dist-info/WHEEL", "")
-        archive.writestr("mlx_atomistic-0.0.1.dist-info/entry_points.txt", "")
-        archive.writestr("mlx_atomistic-0.0.1.dist-info/licenses/LICENSE", "")
+    _write_complete_wheel(safe_archive)
     with zipfile.ZipFile(unsafe_archive, "w") as archive:
         archive.writestr("mlx_atomistic/__pycache__/stale.pyc", "")
         archive.writestr("vendors/reference.py", "")
@@ -675,12 +737,98 @@ def test_runtime_boundary_docs_label_reference_surfaces():
     assert "generated MLX and OpenMM reference outputs are ignored" in gitignore
 
 
+def _workflow_jobs(name: str) -> dict[str, dict[str, str]]:
+    """Return the steps of each job in a workflow as ``{job: {step name: step text}}``.
+
+    The test group has no YAML parser, so this reads the block layout of the two workflow
+    files: jobs at two spaces and named steps at six. Any other layout fails here. The text
+    before the first step has the key ``""``. Comment lines are left out.
+    """
+    text = (ROOT / ".github/workflows" / name).read_text()
+    lines = [line for line in text.splitlines() if line.strip() and line.strip()[0] != "#"]
+    jobs: dict[str, dict[str, str]] = {}
+    for line in lines[lines.index("jobs:") + 1 :]:
+        indent = len(line) - len(line.lstrip())
+        if indent <= 2:
+            job = re.fullmatch(r"  ([\w-]+):", line)
+            assert job and job[1] not in jobs, f"{name}: unexpected job line {line!r}"
+            steps = jobs[job[1]] = {"": ""}
+            step = ""
+        elif indent == 6 and line.startswith("      - "):
+            start = re.fullmatch(r"      - name: (.+)", line)
+            assert start and start[1] not in steps, f"{name}: unexpected step line {line!r}"
+            step = start[1]
+            steps[step] = ""
+        else:
+            steps[step] += line + "\n"
+    return jobs
+
+
+def _run_commands(job: dict[str, str]) -> list[str]:
+    """Return every shell line that a job runs, in order."""
+    commands: list[str] = []
+    for step in job.values():
+        lines = step.splitlines()
+        for index, line in enumerate(lines):
+            if not (run := re.fullmatch(r"        run: (.+)", line)):
+                continue
+            if run[1] != "|":
+                assert run[1][0] not in "|>", f"unsupported block style: {line!r}"
+                commands.append(run[1])
+                continue
+            for block_line in lines[index + 1 :]:
+                if not block_line.startswith(" " * 10):
+                    break
+                commands.append(block_line.strip())
+    return commands
+
+
+def _pytest_command(job: dict[str, str]) -> tuple[str, list[str]]:
+    """Return the only pytest command of a job and its pytest options."""
+    (command,) = [line for line in _run_commands(job) if "pytest" in line]
+    launcher, options = command.split(" python -m pytest ")
+    assert launcher == "uv run --locked --no-default-groups --extra prep --group test"
+    return command, shlex.split(options)
+
+
+PARALLEL_FAST_OPTIONS = ["-m", "not slow", "-n", "4", "--dist", "loadfile", "-rs"]
+
+
 def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     testing_doc = (ROOT / "docs/testing.md").read_text()
+    release_doc = (ROOT / "docs/release.md").read_text()
     agents_doc = (ROOT / "AGENTS.md").read_text()
+    ci = _workflow_jobs("ci.yml")
+    release = _workflow_jobs("workflow.yml")
+    assert set(ci) == {"fast", "full"}
+    assert set(release) == {"build", "pypi-publish"}
+    fast, full, build = ci["fast"], ci["full"], release["build"]
 
+    # Each lane runs exactly these options, and the documented commands are the same ones.
+    fast_command, options = _pytest_command(fast)
+    assert options == [*PARALLEL_FAST_OPTIONS, "--durations=25"]
+    assert fast_command in testing_doc
+    full_command, options = _pytest_command(full)
+    assert options == ["-rs", "--durations=25"]
+    assert full_command in testing_doc
+    release_command, options = _pytest_command(build)
+    assert options == PARALLEL_FAST_OPTIONS
+    assert release_command in release_doc.splitlines()
+    for name in ("ci.yml", "workflow.yml"):
+        workflow = (ROOT / ".github/workflows" / name).read_text()
+        assert not re.search(r"--run-(?:reference|data|gpu|perf)|PYTEST_ADDOPTS", workflow)
+
+    for job in (fast, full, build):
+        assert re.search(r"^    runs-on: ubuntu-24\.04(?: |$)", job[""], re.MULTILINE)
+    for job in (fast, full):
+        assert "MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache\n" in "".join(job.values())
+        assert "path: ${{ runner.temp }}/mlx-cpu-cache\n" in job["Cache MLX CPU kernels"]
+    for variable in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        assert f'{variable}: "1"' in fast["CPU test suite (not slow)"]
+        assert f'{variable}: "1"' in build["CPU test suite (not slow)"]
+        assert f"{variable}=1" in testing_doc
+    assert "MLX_CPU_CACHE_DIR" in testing_doc
     assert "ubuntu-24.04" in testing_doc
-    assert 'pytest -m "not slow"' in testing_doc
     assert "--run-reference" in testing_doc
     assert "--run-data" in testing_doc
     assert "--run-perf" in testing_doc
@@ -689,6 +837,43 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     assert "`reference`, `data`, `gpu`, `perf`" in agents_doc
     assert "scripts/sync_site_docs.py" in agents_doc
     assert "never maintain those copies by hand" in agents_doc
+
+
+def test_pull_request_and_release_jobs_run_the_same_package_checks():
+    testing_doc = (ROOT / "docs/testing.md").read_text()
+    package_steps = (
+        "uv build",
+        "twine check",
+        "check_dist_contents.py",
+        "check_installed_wheel.py",
+    )
+    fast, build = (
+        [line for line in _run_commands(job) if any(part in line for part in package_steps)]
+        for job in (_workflow_jobs("ci.yml")["fast"], _workflow_jobs("workflow.yml")["build"])
+    )
+
+    assert fast == build
+    assert len(fast) == len(package_steps)
+    for command, part in zip(fast, package_steps, strict=True):
+        assert part in command
+        assert command in testing_doc
+    # uv adds the checkout's .venv to the import path unless --isolated is given.
+    assert " --isolated " in fast[-1]
+
+
+def test_weekly_job_upgrades_the_lock_before_it_installs():
+    commands = _run_commands(_workflow_jobs("ci.yml")["full"])
+
+    upgrade = commands.index("uv lock --upgrade")
+    assert upgrade < next(i for i, line in enumerate(commands) if line.startswith("uv sync"))
+    assert all("--locked" in line for line in commands[upgrade + 1 :] if line.startswith("uv "))
+
+
+def test_release_job_restores_no_cache():
+    build = _workflow_jobs("workflow.yml")["build"]
+
+    assert "actions/cache" not in "".join(build.values())
+    assert "enable-cache: false" in build["Install uv"]
 
 
 def test_importing_package_stays_lazy_and_caches_resolved_exports():

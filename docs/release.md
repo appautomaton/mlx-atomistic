@@ -20,13 +20,13 @@ uv lock --check
 uv sync --locked --no-default-groups --extra prep --group test
 uv run --locked --no-default-groups --group test ruff check src tests scripts
 uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py
-uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py --check
-uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py
-uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
+uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py
+uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
 uv build --out-dir "$RELEASE_DIST"
 uv run --no-project --with twine twine check "$RELEASE_DIST"/*
 uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py "$RELEASE_DIST"/*
+uv run --no-project --isolated --python 3.13.12 --with "$RELEASE_DIST"/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
 ```
 
 Apple Silicon Metal remains a local development and optimization surface rather
@@ -35,8 +35,8 @@ or performance-sensitive DFT paths, run the opt-in local checks on an Apple
 Silicon machine after provisioning the needed groups:
 
 ```bash
-uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
-uv run --locked --no-default-groups --group dev python -m pytest --run-data -m data
+python3 scripts/run_ref.py -m pytest --run-reference -m reference
+uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-data -m data
 uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m gpu
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
 ```
@@ -59,13 +59,11 @@ provenance:
 tar -tzf /tmp/mlx-atomistic-release-dist/mlx_atomistic-*.tar.gz
 ```
 
-Install the built wheel in an isolated environment outside the checkout and
-verify the import:
-
-```bash
-uv run --no-project --isolated --with /tmp/mlx-atomistic-release-dist/mlx_atomistic-*-py3-none-any.whl \
-  python -c "import mlx_atomistic as ma; print(ma.__version__)"
-```
+`check_dist_contents.py` compares both archives with the files under
+`src/mlx_atomistic`, and `check_installed_wheel.py` imports every module of the installed
+wheel. Run them from the checkout of the release commit. The last command of the
+[verification gates](#verification-gates) needs `--isolated`, because without it the
+packages of the local `.venv` can hide a missing dependency.
 
 ## Publishing
 
@@ -78,6 +76,6 @@ PyPI Trusted Publishing is configured for:
 
 Publishing runs when a GitHub release whose tag matches `v<version>` in
 `pyproject.toml` is published. The workflow builds the distributions, runs
-`ruff`, package boundary tests, `gen_api_docs.py`, `twine check`,
-`check_dist_contents.py`, and an isolated wheel import smoke before publishing
-to PyPI.
+`ruff`, the CPU test suite without `slow` tests, `gen_api_docs.py`, `twine check`,
+`check_dist_contents.py`, and `check_installed_wheel.py` before publishing to PyPI. It
+restores no cache from another workflow run.

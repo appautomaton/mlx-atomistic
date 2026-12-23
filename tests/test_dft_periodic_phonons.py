@@ -11,13 +11,16 @@ from mlx_atomistic.dft import (
     ATOMIC_MASS_UNIT_TO_ELECTRON_MASS,
     HARTREE_TO_WAVENUMBER_CM1,
     PERIODIC_PHONON_SAMPLES_SCHEMA,
+    GTHProjectorChannel,
     KPoint,
     KPointMesh,
+    PeriodicDavidsonConfig,
     PeriodicDFTSystem,
     PeriodicPhononConfig,
     PeriodicPhononSample,
     PeriodicPhononSampleSet,
     PeriodicPhononSymmetry,
+    PeriodicSCFConfig,
     PseudopotentialData,
     PseudopotentialFormat,
     assemble_periodic_phonons,
@@ -27,6 +30,7 @@ from mlx_atomistic.dft import (
     periodic_phonon_displaced_system,
     plan_periodic_phonon_displacements,
     read_periodic_phonon_samples,
+    run_periodic_scf,
     write_periodic_phonon_samples,
 )
 
@@ -377,3 +381,60 @@ def test_periodic_phonon_samples_reject_malformed_no_pickle_archive(tmp_path):
 
     with pytest.raises(ValueError, match="representative array"):
         read_periodic_phonon_samples(path, plan)
+
+
+def test_real_scf_phonon_of_a_hydrogen_crystal_matches_the_energy_curvature():
+    hydrogen = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    system = PeriodicDFTSystem(
+        (4.0, 4.0, 4.0), (9, 9, 9), ((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)), hydrogen
+    )
+    # The body center turns every cubic operation into a second one, so one displacement
+    # gives the whole matrix.
+    operations = _cubic_symmetries() + tuple(
+        PeriodicPhononSymmetry(operation, (0.5, 0.5, 0.5))
+        for operation in cubic_reciprocal_symmetry_operations()
+    )
+    controls = PeriodicPhononConfig(displacement_bohr=0.05, acoustic_frequency_tolerance_cm1=30.0)
+    plan = plan_periodic_phonon_displacements(
+        system, config=controls, symmetry_operations=operations
+    )
+    assert plan.representative_dofs == (0,)
+    electronic = {
+        "cutoff_hartree": 6.0,
+        "kpoint_mesh": KPointMesh((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),)),
+        "n_bands": 1,
+    }
+    scf_config = PeriodicSCFConfig(
+        max_iterations=40,
+        density_tolerance=1.0e-5,
+        energy_tolerance=1.0e-6,
+        orbital_tolerance=1.0e-5,
+        davidson=PeriodicDavidsonConfig(max_iterations=40, tolerance=5.0e-6, max_subspace_size=24),
+    )
+    sample = evaluate_periodic_phonon_sample(system, plan, 0, scf_config=scf_config, **electronic)
+    result = assemble_periodic_phonons(
+        plan, PeriodicPhononSampleSet.empty(plan).with_sample(sample), (1.0, 1.0), config=controls
+    )
+
+    def energy(shift):
+        positions = np.array(system.positions)
+        positions[0, 0] += shift
+        moved = system.with_positions(positions)
+        return run_periodic_scf(moved, config=scf_config, **electronic).total_energy
+
+    assert result.valid
+    assert result.right_sum_rule_residual_hartree_per_bohr2 < 2.0e-5
+    curvature = (energy(0.1) - 2.0 * energy(0.0) + energy(-0.1)) / 0.1**2
+    assert result.force_constants_hartree_per_bohr2[0, 0] == pytest.approx(curvature, rel=0.02)
+    # The optical mode has three equal directions and a reduced mass of one half.
+    optical = np.sqrt(2.0 * curvature / ATOMIC_MASS_UNIT_TO_ELECTRON_MASS)
+    np.testing.assert_allclose(
+        result.frequencies_cm1[3:], optical * HARTREE_TO_WAVENUMBER_CM1, rtol=0.01
+    )

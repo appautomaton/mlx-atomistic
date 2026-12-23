@@ -43,8 +43,8 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   Keep docs, docstrings, and code comments in plain, direct English without
   mid-sentence em dashes or semicolons. Run `uv run ruff check src tests scripts`,
   `uv run --no-project --python 3.13.12 python scripts/sync_site_docs.py`, and
-  `uv run --no-project --with griffe --python 3.13.12 python scripts/gen_api_docs.py`
-  (or `--group docs`) before pushing doc or API changes.
+  `uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py`
+  before pushing doc or API changes.
 
 ## Worktrees and parallel work
 

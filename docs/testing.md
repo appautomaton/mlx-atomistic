@@ -9,7 +9,11 @@ on demand.
 - **(unmarked):** fast unit tests covering pure functions and tiny synthesized
   systems (2 to 10 atoms, 1 to 5 steps). This default lane finishes in seconds.
 - **`slow`:** long-running physics, SCF, or benchmark tests taking longer than
-  about one second.
+  about one second. Remove the marker when a test becomes fast, because the
+  pull-request lane skips every test that carries it. Measure with an empty and with
+  a full MLX kernel cache, since compilation can dominate a short run. A test that is
+  slow only with an empty cache can stay unmarked, because the pull-request lane keeps
+  the cache.
 - **`integration`:** multi-component end-to-end flows. This marker is a label
   rather than a speed gate: fast integration tests still run in the fast lane,
   and slow ones also carry `slow`.
@@ -31,10 +35,24 @@ immediately.
 Local equivalent of the required pull-request lane:
 
 ```bash
-uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow"
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs --durations=25
 ```
 
-GitHub Actions runs this command on `ubuntu-24.04` with the `mlx-cpu` extra.
+GitHub Actions runs this command on `ubuntu-24.04` with the `mlx-cpu` extra. The
+runner has four vCPUs, so each worker uses one BLAS thread and one OpenMP thread.
+`--dist loadfile` keeps each file on one worker, together with its module fixtures.
+Every worker is a separate process, so keep the memory of a single test below about
+3 GB. `-rs` prints the reason for each skipped test, and `--durations=25` shows
+the slowest ones.
+
+On CPU, MLX compiles a C++ kernel for each new `mx.compile` graph and stores it in
+`MLX_CPU_CACHE_DIR`, or in the system temporary directory when that variable is
+unset. The workflow keeps this directory with `actions/cache`. A change to the MLX
+version starts an empty cache. A change to `uv.lock` or the Python sources restores
+the latest earlier cache. The release workflow uses no cache, so nothing that another
+run wrote can reach a published package.
+
 The workflow targets `ubuntu-24.04` because `mlx-cpu >= 0.33.0` ships
 `manylinux_2_39` wheels (`glibc >= 2.39`) and resolves the earlier `g++-13`
 CPU preamble issue (`ml-explore/mlx#2281`, `#3463`, `#4999`). Hosted macOS
@@ -43,22 +61,46 @@ without a GPU (`ml-explore/mlx#3148`).
 The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 
-The pull-request and release workflows also install the wheel in an
-isolated environment with only its core dependencies. The check verifies
-the installed module path, runs a two-atom MD trajectory and evaluates
-Gamma-point DFT stress on CPU. To run the same check locally, use a clean
-wheel output directory.
+The pull-request and release workflows also build the wheel and the source
+distribution, run `twine check`, and compare the archive contents with the release
+rules. Every file under `src/mlx_atomistic` must be in both archives. They then install
+the wheel in an isolated environment with only its core dependencies. The check verifies
+the installed module path, imports every module of the package, runs a two-atom MD
+trajectory and evaluates Gamma-point DFT stress on CPU. A module that imports a
+package from an extra at the top level fails this check, so import such a package inside
+the function that needs it. Keep `--isolated`, because `uv run --no-project` alone still
+adds the packages of the local `.venv`. To run the same check locally, use a clean wheel
+output directory.
 
 ```bash
-uv build --wheel
+uv build
+uv run --no-project --with twine twine check dist/*
+uv run --no-project --python 3.13.12 python scripts/check_dist_contents.py dist/*
 uv run --no-project --isolated --python 3.13.12 --with dist/mlx_atomistic-*-py3-none-any.whl python -I scripts/check_installed_wheel.py
 ```
 
-The scheduled and manual Linux CPU lane includes `slow` tests and coverage:
+The weekly Linux CPU lane includes the `slow` tests. It runs in one process, which
+also finds tests that pass only because the pull-request lane spreads the files over
+four workers:
 
 ```bash
-uv run --locked --no-default-groups --extra prep --group test python -m pytest --cov=mlx_atomistic --cov-report=term-missing
+uv run --locked --no-default-groups --extra prep --group test python -m pytest -rs --durations=25
 ```
+
+This lane first runs `uv lock --upgrade`, because users install the newest `mlx`, `numpy`
+and `scipy` and not the versions in `uv.lock`. The log prints the versions that it tested.
+When the lane fails, start the workflow by hand with `upgrade` turned off. If that run
+passes, a new dependency version caused the failure. To repeat an upgraded run locally,
+use a separate worktree, because the command changes `uv.lock` and the environment.
+
+For a coverage report, add `--cov=mlx_atomistic --cov-report=term-missing` to a local run.
+
+Two frozen references bring external engines into the pull-request lane without
+installing them. `tests/fixtures/openmm/golden-reference.json` holds OpenMM energies and
+forces for CHARMM, GROMACS and AMBER inputs, and `tests/fixtures/dft/` holds values built
+with PySCF. Each file stores the hash of its generator script under `scripts/`, so run the
+generator again through `scripts/run_ref.py` after changing it or its inputs. Never replace
+these values with output of this package.
 
 Run opt-in local tiers only after provisioning the required dependencies or
 hardware. Keep everyday checks on the lightweight `test` group. For external
@@ -71,6 +113,9 @@ current checkout's `src/` to `PYTHONPATH` with zero disposable installs:
 ```bash
 # Targeted OpenMM reference tests via the persistent external reference environment
 python3 scripts/run_ref.py -m pytest --run-reference -m reference tests/test_openmm_mlx_parity.py
+
+# OpenMM tests that also need materialized reference inputs require both flags
+python3 scripts/run_ref.py -m pytest --run-data --run-reference -m "data and reference"
 
 # Materialize pinned reference inputs once (offline copy or commit-pinned fetch)
 uv run --no-project python scripts/materialize_reference_inputs.py --from-vendors
@@ -120,8 +165,9 @@ shows an example and the measurements.
 
 ## Dependency groups
 
-- **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, and `ruff`. Installed as
-  the default `uv` group with no external simulators.
+- **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, `ruff`, and `ase`. Installed
+  as the default `uv` group with no external simulators. ASE is here only for the
+  calculator bridge tests. It is not a runtime dependency.
 - **`docs`:** Griffe for static API documentation generation without importing
   MLX.
 
@@ -136,4 +182,9 @@ environment outside the repository and point `.env` or
 - Mock or guard only external boundaries such as optional packages, reference
   engines, file I/O, and network downloads.
 - Keep heavy or gitignored datasets out of the fast lane by tagging them `data`.
-- Write temporary outputs under `tmp_path`, never a fixed shared directory.
+- Write temporary outputs under `tmp_path`, never a fixed shared directory. Four
+  workers run at the same time.
+- Compare physics with an independent value: a closed form, an FP64 reference, or a
+  published number. A finite result or agreement between two paths of the same code
+  does not show that the value is right.
+- Before you add a test for a bug, put the bug back and check that the test fails.

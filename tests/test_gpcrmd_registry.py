@@ -1228,9 +1228,29 @@ def test_gpcrmd_prepare_module_cli_writes_report_and_workload(
     assert (out / GPCRMD_WORKLOAD_MANIFEST_NAME).exists()
 
 
-def test_gpcrmd_run_mlx_exports_tiny_amber_fixture_trajectory(tmp_path: Path):
+def _track_loads(monkeypatch: pytest.MonkeyPatch, module, name: str) -> list[Path]:
+    """Record the paths that a module reads back through one of its loaders."""
+
+    loaded: list[Path] = []
+    original = getattr(module, name)
+
+    def tracked(path):
+        loaded.append(Path(path))
+        return original(path)
+
+    monkeypatch.setattr(module, name, tracked)
+    return loaded
+
+
+def test_gpcrmd_run_mlx_exports_tiny_amber_fixture_trajectory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     from mlx_atomistic.io import load_npz_trajectory
+    from mlx_atomistic.prep import runner
     from mlx_atomistic.prep.runner import GPCRMD_RUN_REPORT_NAME, TRAJECTORY_NAME, run_gpcrmd_mlx
+
+    # The runner must not read back the trajectory that it has just written.
+    reloads = _track_loads(monkeypatch, runner, "load_npz_trajectory")
 
     target, registry, manifest = _write_tiny_gpcrmd_amber_cache(tmp_path)
     out = tmp_path / "run-out"
@@ -1251,6 +1271,7 @@ def test_gpcrmd_run_mlx_exports_tiny_amber_fixture_trajectory(tmp_path: Path):
         diagnostic_interval=1,
         electrostatics="short-range-prototype",
     )
+    assert reloads == []
     record = load_npz_trajectory(out / TRAJECTORY_NAME)
 
     assert payload["status"] == "ran"
@@ -1532,8 +1553,11 @@ def test_gpcrmd_runtime_benchmark_blocks_without_timing_placeholders(tmp_path: P
     assert row["atom_count"] is None
 
 
-def test_gpcrmd_source_protocol_benchmark_writes_restart_evidence(tmp_path: Path):
+def test_gpcrmd_source_protocol_benchmark_writes_restart_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     from mlx_atomistic.io import load_npz_trajectory, load_simulation_checkpoint
+    from mlx_atomistic.prep import gpcrmd_benchmark
     from mlx_atomistic.prep.gpcrmd_benchmark import (
         GPCRMD_BENCHMARK_CSV_NAME,
         GPCRMD_BENCHMARK_JSON_NAME,
@@ -1554,6 +1578,11 @@ def test_gpcrmd_source_protocol_benchmark_writes_restart_evidence(tmp_path: Path
     )
     protocol_manifest = prepared / GPCRMD_WORKLOAD_MANIFEST_NAME
     out = tmp_path / "source-protocol-runtime"
+    assert not (prepared / "view.pdb").exists()
+    trajectory_reloads = _track_loads(monkeypatch, gpcrmd_benchmark, "load_npz_trajectory")
+    checkpoint_reloads = _track_loads(
+        monkeypatch, gpcrmd_benchmark, "load_simulation_checkpoint"
+    )
 
     payload = benchmark_gpcrmd_source_protocol(
         out=out,
@@ -1570,6 +1599,9 @@ def test_gpcrmd_source_protocol_benchmark_writes_restart_evidence(tmp_path: Path
     )
 
     assert payload["status"] == "passed"
+    # Only the restart phase verifies the files on disk.
+    assert [path.parent.name for path in trajectory_reloads] == ["restart"]
+    assert [path.parent.name for path in checkpoint_reloads] == ["restart"]
     assert payload["protocol_validation"]["status"] == "ready"
     assert payload["protocol_validation"]["manifest_matches_prepared"] is True
     assert payload["config"]["dt_ps"] == pytest.approx(0.004)
@@ -1691,85 +1723,3 @@ def test_gpcrmd_source_protocol_benchmark_blocks_manifest_drift(tmp_path: Path):
     assert payload["cases"][0]["phase"] == "validation"
     assert payload["cases"][0]["integration_steps_per_s"] is None
     assert not (tmp_path / "blocked-source-protocol" / "warmup" / "trajectory.npz").exists()
-
-
-def test_gpcrmd_runners_avoid_immediate_post_write_disk_reloads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-):
-    from mlx_atomistic.prep import gpcrmd_benchmark, runner
-
-    target, registry, cache, source_manifest, _, _ = (
-        _write_source_backed_tiny_gpcrmd_amber_cache(tmp_path)
-    )
-    prepared = tmp_path / "prepared-no-reload"
-    prepare_gpcrmd_artifact(
-        cache_path=cache,
-        out_dir=prepared,
-        report_path=tmp_path / "preparation-report.json",
-        target_id=target.target_id,
-        registry_path=registry,
-        source_manifest_path=source_manifest,
-    )
-    assert not (prepared / "view.pdb").exists()
-
-    # run_gpcrmd_mlx must not reload trajectory.npz immediately after run_mlx writes it.
-    runner_reloads: list[Path] = []
-    real_runner_load = runner.load_npz_trajectory
-
-    def tracked_runner_load(path):
-        runner_reloads.append(Path(path))
-        return real_runner_load(path)
-
-    monkeypatch.setattr(runner, "load_npz_trajectory", tracked_runner_load)
-    run_out = tmp_path / "gpcrmd-run"
-    run_out.mkdir()
-    gpcrmd_benchmark._copy_prepared_artifact(prepared, run_out)
-    run_payload = runner.run_gpcrmd_mlx(
-        out=run_out,
-        target_id=target.target_id,
-        steps=2,
-        sample_interval=1,
-        dt=0.002,
-        minimize_steps=0,
-        equilibration_steps=0,
-        electrostatics="short-range-prototype",
-        force=True,
-    )
-    assert run_payload["status"] == "ran"
-    assert runner_reloads == []
-
-    # benchmark_gpcrmd_source_protocol skips post-write disk reloads in warmup/measured,
-    # keeping disk round-trip verification only in the explicit restart phase.
-    traj_reloads: list[str] = []
-    ckpt_reloads: list[str] = []
-    real_bench_traj = gpcrmd_benchmark.load_npz_trajectory
-    real_bench_ckpt = gpcrmd_benchmark.load_simulation_checkpoint
-
-    def tracked_bench_traj(path):
-        traj_reloads.append(Path(path).parent.name)
-        return real_bench_traj(path)
-
-    def tracked_bench_ckpt(path):
-        ckpt_reloads.append(Path(path).parent.name)
-        return real_bench_ckpt(path)
-
-    monkeypatch.setattr(gpcrmd_benchmark, "load_npz_trajectory", tracked_bench_traj)
-    monkeypatch.setattr(gpcrmd_benchmark, "load_simulation_checkpoint", tracked_bench_ckpt)
-
-    bench_payload = gpcrmd_benchmark.benchmark_gpcrmd_source_protocol(
-        out=tmp_path / "source-protocol-no-reload",
-        target_id=target.target_id,
-        registry_path=registry,
-        prepared=prepared,
-        protocol_manifest=prepared / GPCRMD_WORKLOAD_MANIFEST_NAME,
-        warmups=1,
-        measured_steps=2,
-        checkpoint_restart=True,
-        seed=31,
-        constraint_max_iterations=8,
-        force=True,
-    )
-    assert bench_payload["status"] == "passed"
-    assert traj_reloads == ["restart"]
-    assert ckpt_reloads == ["restart"]

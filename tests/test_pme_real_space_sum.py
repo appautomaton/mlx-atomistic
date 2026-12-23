@@ -1,4 +1,9 @@
-"""PME real-space energies must not drift when many FP32 pair energies are added."""
+"""PME real-space energies must not drift when many FP32 pair energies are added.
+
+The neighbor routes use the whole box with about 800,000 pairs. The dense route builds
+every pair of atoms, which needs 17 GB for the whole box. It therefore uses the solute
+and the first 208 waters, where a plain FP32 sum already misses the energy by 0.4 kJ/mol.
+"""
 
 import mlx.core as mx
 import numpy as np
@@ -17,16 +22,14 @@ from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_ANGSTROM
 from tests.helpers.mlmm_alanine import ALPHA, INPCRD, MESH, ORDER, PRMTOP, REAL_CUTOFF
 
 CONFIG = PMEConfig(mesh_shape=MESH, alpha=ALPHA, real_cutoff=REAL_CUTOFF, assignment_order=ORDER)
+DENSE_ATOMS = 22 + 3 * 208
 
 
-@pytest.fixture(scope="module")
-def water_box():
-    """Return a 2,269-atom water box with its FP64 real-space energy and forces."""
+def _reference(positions, charges, lengths):
+    """Return the inputs with their FP64 real-space energy and forces."""
 
-    prepared = import_amber_prmtop(prmtop_path=PRMTOP, coords_path=INPCRD)
-    positions = np.asarray(prepared.positions, dtype=np.float32)
-    charges = np.asarray(prepared.charges, dtype=np.float32)
-    lengths = np.asarray(prepared.cell_lengths, dtype=np.float32)
+    # A subset of the box carries a net charge, which PME rejects.
+    charges = charges - charges.mean(dtype=np.float64).astype(np.float32)
     exact, q, box = (array.astype(np.float64) for array in (positions, charges, lengths))
     left, right = np.triu_indices(q.size, k=1)
     delta = exact[left] - exact[right]
@@ -54,9 +57,30 @@ def _candidates(route, positions, cell):
     return neighbors.blocks if route == "blocks" else neighbors.pairs
 
 
+@pytest.fixture(scope="module")
+def water_arrays():
+    """Return the positions, charges and box of the 2,269-atom water box."""
+
+    prepared = import_amber_prmtop(prmtop_path=PRMTOP, coords_path=INPCRD)
+    values = (prepared.positions, prepared.charges, prepared.cell_lengths)
+    return tuple(np.asarray(value, dtype=np.float32) for value in values)
+
+
+@pytest.fixture(scope="module")
+def water_box(water_arrays):
+    return _reference(*water_arrays)
+
+
+@pytest.fixture(scope="module")
+def dense_box(water_arrays):
+    positions, charges, lengths = water_arrays
+    return _reference(positions[:DENSE_ATOMS], charges[:DENSE_ATOMS], lengths)
+
+
 @pytest.mark.parametrize("route", ["dense", "pairs", "blocks"])
-def test_energy_and_forces_match_fp64_for_800k_pairs(water_box, route):
-    positions, charges, cell, expected_energy, expected_forces = water_box
+def test_energy_and_forces_match_fp64_for_many_pairs(request, route):
+    fixture = "dense_box" if route == "dense" else "water_box"
+    positions, charges, cell, expected_energy, expected_forces = request.getfixturevalue(fixture)
     energy, forces = pme_coulomb_direct_space_energy_forces(
         positions,
         charges,
@@ -65,8 +89,10 @@ def test_energy_and_forces_match_fp64_for_800k_pairs(water_box, route):
         config=CONFIG,
         pairs=_candidates(route, positions, cell),
     )
-    # FP32 values near this energy are 0.03 kJ/mol apart.
-    assert float(energy) == pytest.approx(expected_energy, abs=0.25)
+    # FP32 values are 0.03 kJ/mol apart near the energy of the whole box and 0.016 near the
+    # energy of the dense case.
+    limit = 0.12 if route == "dense" else 0.25
+    assert float(energy) == pytest.approx(expected_energy, abs=limit)
     np.testing.assert_allclose(np.asarray(forces), expected_forces, atol=1.0e-2)
 
 

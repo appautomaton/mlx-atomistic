@@ -295,6 +295,26 @@ def test_simulate_metadynamics_nvt_cadences_compile_safety_and_reporters():
     assert float(np.max(np.abs(np.asarray(forces_after)))) > 1e-3
 
 
+@pytest.mark.parametrize(("bias_factor", "scale"), [(2.0, 2.0), (5.0, 1.25), (math.inf, 1.0)])
+def test_free_energy_estimate_rescales_the_bias(bias_factor, scale):
+    """The well-tempered bias converges to -(1 - 1/gamma) F, so F = -V gamma/(gamma - 1)."""
+
+    bias = WellTemperedMetadynamicsBias(
+        DihedralCV([0, 1, 2, 3]),
+        height=0.8,
+        sigmas=0.2,
+        bias_factor=bias_factor,
+        temperature=300.0,
+        grid_widths=64,
+    )
+    center = float(bias.grid_centers[0][20])
+    bias.deposit([center], step=1, time=1.0)
+    estimate = bias.estimated_free_energy_grid()
+    # A single hill of height 0.8 is a well of depth 0.8 gamma/(gamma - 1).
+    assert int(np.argmin(estimate)) == 20
+    assert estimate.max() - estimate.min() == pytest.approx(0.8 * scale, rel=1.0e-6)
+
+
 def test_1d_double_well_wt_metadynamics_recovers_profile():
     # Fast 1D periodic Langevin dynamics directly on the torsion CV (no full MD overhead).
     rng = np.random.default_rng(7)
@@ -313,7 +333,8 @@ def test_1d_double_well_wt_metadynamics_recovers_profile():
         cv,
         height=0.8,
         sigmas=0.35,
-        bias_factor=8.0,
+        # A small bias factor separates F from -V by a factor of two.
+        bias_factor=2.0,
         temperature=temp,
         grid_widths=64,
     )
@@ -325,7 +346,7 @@ def test_1d_double_well_wt_metadynamics_recovers_profile():
     step_size = 0.05
     noise_scale = math.sqrt(2.0 * step_size * kbt)
     h = 1e-4
-    for step in range(1, 2001):
+    for step in range(1, 4001):
         v_p = float(bias.evaluate_bias_from_cv(np.array([theta + h])))
         v_m = float(bias.evaluate_bias_from_cv(np.array([theta - h])))
         grad_bias = (v_p - v_m) / (2.0 * h)
@@ -338,6 +359,10 @@ def test_1d_double_well_wt_metadynamics_recovers_profile():
     est = bias.estimated_free_energy_grid()
     corr = float(np.corrcoef(est, true_grid)[0, 1])
     assert corr > 0.90
+    # Correlation ignores the scale. A regression slope does not. Sixteen seeds gave slopes
+    # from 0.73 to 0.90, and reporting -V instead of F would halve them.
+    slope = float(np.polyfit(true_grid, est, 1)[0])
+    assert 0.58 < slope < 1.3
 
 
 def test_enhanced_sampling_bundle_roundtrip_and_tamper_detection(tmp_path):

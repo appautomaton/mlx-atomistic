@@ -1,6 +1,7 @@
 import mlx.core as mx
 import numpy as np
 import pytest
+from scipy.integrate import solve_ivp
 
 import mlx_atomistic.md as md_module
 from mlx_atomistic.constraints import DistanceConstraints
@@ -1036,3 +1037,135 @@ def test_nvt_runtime_profile_is_opt_in_reconciled_and_state_preserving():
         rtol=1e-6,
         atol=1e-6,
     )
+
+
+class _ZeroForce:
+    """Leave every atom free, so only the thermostat acts."""
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        del cell, pairs
+        return mx.sum(positions[:, 0] * 0.0), mx.zeros_like(positions)
+
+
+@pytest.mark.parametrize("block_size", [1, 4])
+def test_langevin_velocity_variance_is_kt_over_m_for_mixed_masses(block_size):
+    """Free atoms must reach the Maxwell-Boltzmann variance of their own mass."""
+
+    temperature, boltzmann, kinetic_scale = 300.0, 0.00831446, 0.01
+    positions, cell = fcc_lattice(4000, density=0.8)
+    positions = np.asarray(positions, dtype=np.float32)
+    masses = np.resize([1.0, 4.0, 16.0], len(positions)).astype(np.float32)
+    # One step keeps a velocity fraction of 1/e. The time step is tiny, so no atom moves
+    # far enough to need a new neighbor list.
+    steps = 4
+    result = simulate_nvt(
+        positions,
+        np.zeros_like(positions),
+        masses=masses,
+        cell=cell,
+        # The atoms are 1.2 apart, beyond the neighbor range, so the pair list is empty.
+        force_terms=LennardJonesPotential(epsilon=0.0, cutoff=0.4),
+        neighbor_manager=NeighborListManager(
+            cell, cutoff=0.4, skin=0.1, check_interval=1, backend="mlx_cell_pairs"
+        ),
+        config=SimulationConfig(
+            dt=1.0e-5,
+            steps=steps,
+            sample_interval=steps,
+            diagnostic_interval=steps,
+            block_size=block_size,
+            boltzmann_constant=boltzmann,
+            kinetic_energy_scale=kinetic_scale,
+            force_to_acceleration_scale=1.0 / kinetic_scale,
+        ),
+        thermostat=LangevinThermostat(temperature=temperature, friction=1.0e5, seed=2027),
+    )
+    velocities = np.asarray(result.final_state.velocities, dtype=np.float64)
+    for mass in (1.0, 4.0, 16.0):
+        sample = velocities[masses == mass]
+        expected = (1.0 - np.exp(-2.0 * steps)) * boltzmann * temperature / (mass * kinetic_scale)
+        # The variance of 4,000 components has a standard error of 2.2 percent. The seed
+        # is fixed, and 12 percent is more than five standard errors.
+        assert np.mean(sample**2) == pytest.approx(expected, rel=0.12)
+        assert abs(np.mean(sample)) < 6.0 * np.sqrt(expected / sample.size)
+    assert float(np.asarray(result.temperature)[-1]) == pytest.approx(temperature, rel=0.08)
+
+
+def test_nose_hoover_free_particles_follow_the_exact_thermostat_equations():
+    """Compare the cooling of hot free atoms with an FP64 solution of the same ODE."""
+
+    count, temperature, relaxation, dt, steps = 12, 1.5, 0.2, 0.002, 500
+    masses = np.resize([1.0, 2.0, 5.0], count)
+    rng = np.random.default_rng(3)
+    velocities = rng.normal(size=(count, 3)) / np.sqrt(masses)[:, None]
+    velocities -= (masses[:, None] * velocities).sum(axis=0) / masses.sum()
+    freedom = 3 * count - 3
+    kinetic = 0.5 * np.sum(masses[:, None] * velocities**2)
+    velocities *= np.sqrt(4.0 * 0.5 * freedom * temperature / kinetic)
+    result = simulate_nvt(
+        np.zeros((count, 3), dtype=np.float32),
+        velocities.astype(np.float32),
+        masses=masses.astype(np.float32),
+        force_terms=_ZeroForce(),
+        config=SimulationConfig(
+            dt=dt, steps=steps, sample_interval=steps, diagnostic_interval=25
+        ),
+        thermostat=NoseHooverThermostat(temperature=temperature, relaxation_time=relaxation),
+    )
+
+    # For free atoms dK/dt = -2 x K and Q dx/dt = 2 K - g T, with Q = g T tau^2.
+    target = freedom * temperature
+    solution = solve_ivp(
+        lambda _, y: [-2.0 * y[1] * y[0], (2.0 * y[0] - target) / (target * relaxation**2)],
+        (0.0, dt * steps),
+        [0.5 * 4.0 * target, 0.0],
+        t_eval=np.asarray(result.diagnostic_time, dtype=np.float64),
+        rtol=1.0e-11,
+        atol=1.0e-11,
+    )
+    expected = 2.0 * solution.y[0] / freedom
+    measured = np.asarray(result.temperature, dtype=np.float64)
+    assert measured[0] == pytest.approx(4.0 * temperature, rel=1.0e-5)
+    # The hot start must overshoot the target and come back.
+    assert expected.min() < temperature < expected.max()
+    np.testing.assert_allclose(measured, expected, rtol=0.0, atol=2.0e-3 * temperature)
+    chain_velocity = result.thermostat_metadata["chain_velocity"]
+    assert chain_velocity == pytest.approx(solution.y[1, -1], abs=2.0e-3 / relaxation)
+
+
+def test_nose_hoover_conserves_the_extended_energy_of_harmonic_wells():
+    class Wells:
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            return 2.0 * mx.sum(positions**2), -4.0 * positions
+
+    rng = np.random.default_rng(8)
+    positions = rng.normal(size=(20, 3)).astype(np.float32)
+    # The start is about nine times too hot, so the reservoir must take up energy.
+    velocities = 3.0 * rng.normal(size=(20, 3))
+    velocities = (velocities - velocities.mean(axis=0)).astype(np.float32)
+    temperature = 1.0
+
+    def extended_energy(steps):
+        result = simulate_nvt(
+            positions,
+            velocities,
+            force_terms=Wells(),
+            config=SimulationConfig(
+                dt=0.002, steps=steps, sample_interval=steps, diagnostic_interval=steps
+            ),
+            thermostat=NoseHooverThermostat(temperature=temperature, relaxation_time=0.3),
+        )
+        chain = result.thermostat_metadata
+        reservoir = 0.5 * chain["thermal_mass"] * chain["chain_velocity"] ** 2
+        reservoir += 57 * temperature * chain["chain_position"]
+        return float(np.asarray(result.total_energy)[-1]) + reservoir, reservoir
+
+    # The reservoir starts empty, so the first value needs no run.
+    start = 2.0 * np.sum(positions.astype(np.float64) ** 2)
+    start += 0.5 * np.sum(velocities.astype(np.float64) ** 2)
+    for steps in (150, 400):
+        energy, reservoir = extended_energy(steps)
+        assert reservoir > 0.1 * start
+        # The integrator itself drifts by about 1e-3 at this time step.
+        assert energy == pytest.approx(start, rel=5.0e-3)

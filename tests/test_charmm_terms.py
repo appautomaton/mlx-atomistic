@@ -3,6 +3,7 @@ from math import pi
 import mlx.core as mx
 import numpy as np
 import pytest
+from scipy.interpolate import CubicSpline
 
 from mlx_atomistic.charmm_terms import (
     CHARMMCMAPPotential,
@@ -175,6 +176,24 @@ def test_charmm_cmap_reference_energy_at_grid_node():
     assert float(np.array(energy)) == pytest.approx(float(grid[phi_index, psi_index]), abs=2e-5)
 
 
+def test_charmm_cmap_matches_a_periodic_bicubic_spline_between_nodes():
+    size = 8
+    grid = np.random.default_rng(4).normal(scale=3.0, size=(size, size)).astype(np.float32)
+    term = CHARMMCMAPPotential(
+        charmm_cmap_terms=[(0, 1, 2, 3, 4, 5, 6, 7)],
+        cmap_grids=grid,
+    )
+    nodes = np.linspace(0.0, 2.0 * pi, size + 1)
+    closed = np.pad(grid.astype(np.float64), ((0, 1), (0, 1)), mode="wrap")
+    along_phi = CubicSpline(nodes, closed, axis=0, bc_type="periodic")
+
+    # The last point lies in the cell that wraps around in both directions.
+    for phi, psi in ((0.37, 2.9), (1.9, 5.1), (4.4, 0.8), (5.9, 6.1)):
+        expected = CubicSpline(nodes, along_phi(phi), bc_type="periodic")(psi)
+        energy = term.potential_energy(positions_for_cmap_angles(-phi, -psi))
+        assert float(np.array(energy)) == pytest.approx(float(expected), abs=1.0e-4)
+
+
 def test_charmm_cmap_reference_energy_is_periodic_across_seam():
     axis = np.linspace(-pi, pi, 8, endpoint=False, dtype=np.float32)
     phi_grid, psi_grid = np.meshgrid(axis, axis, indexing="ij")
@@ -329,6 +348,33 @@ def test_charmm_nbfix_pair_override_changes_selected_lj_pair_and_matches_finite_
     assert float(np.array(base_energy)) != pytest.approx(float(np.array(override_energy)))
     assert_finite_energy_forces(overridden, positions)
     assert_force_matches_finite_difference(overridden, positions, atol=1e-2)
+
+
+@pytest.mark.parametrize("distance", [1.9, 2.1])
+def test_charmm_nbfix_pair_override_switches_the_override_with_the_quintic_polynomial(distance):
+    sigma, epsilon, switch_distance, cutoff = 1.2, 0.7, 1.8, 2.2
+    term = CHARMMNBFIXPairOverridePotential(
+        sigma=[1.0, 1.0],
+        epsilon=[0.2, 0.2],
+        charges=[0.0, 0.0],
+        nbfix_pairs=[(0, 1)],
+        nbfix_sigma=[sigma],
+        nbfix_epsilon=[epsilon],
+        cutoff=cutoff,
+        switch_distance=switch_distance,
+    )
+
+    def reference(r):
+        ratio = (sigma / r) ** 6
+        x = (r - switch_distance) / (cutoff - switch_distance)
+        return 4.0 * epsilon * (ratio**2 - ratio) * (1.0 - 10.0 * x**3 + 15.0 * x**4 - 6.0 * x**5)
+
+    energy, forces = term.energy_forces(
+        np.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]], dtype=np.float32)
+    )
+    slope = (reference(distance + 1.0e-5) - reference(distance - 1.0e-5)) / 2.0e-5
+    assert float(np.array(energy)) == pytest.approx(reference(distance), abs=1.0e-6)
+    np.testing.assert_allclose(np.array(forces)[:, 0], [slope, -slope], atol=1.0e-5)
 
 
 @pytest.mark.parametrize("pairs", [[(0, 0)], [(0, 1), (1, 0)]])

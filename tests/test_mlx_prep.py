@@ -151,7 +151,8 @@ def test_mlx_prep_import_and_dependency_report():
     from mlx_atomistic.prep.prepare import MissingPrepDependencyError
 
     status = mlx_atomistic.prep.optional_prep_dependency_status()
-    assert {"gemmi", "parmed", "rdkit"} <= set(status)
+    assert {"gemmi", "rdkit"} <= set(status)
+    assert "parmed" not in status
     assert "openmm" not in status
     assert "pdbfixer" not in status
     if not all(status.values()):
@@ -333,7 +334,6 @@ def test_build_mlx_system_matches_artifact_counts():
     assert len(terms) >= 1
 
 
-@pytest.mark.slow
 def test_tiny_prepared_system_runs_mlx_nvt(tmp_path: Path):
     from mlx_atomistic.io import load_npz_trajectory
     from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
@@ -514,7 +514,7 @@ def test_ligand_receptor_performance_profile_emits_aggregate_rows(tmp_path: Path
     assert rows[0]["constraint_max_iterations"] == 40
 
 
-@pytest.mark.slow
+@pytest.mark.slow  # takes 0.1 s warm, but 23 s when MLX has to compile its kernels
 def test_ligand_receptor_replicas_rerun_when_constraint_iterations_change(tmp_path: Path):
     from mlx_atomistic.io import load_npz_trajectory
     from mlx_atomistic.prep.replicas import run_ligand_receptor_replicas
@@ -740,7 +740,6 @@ def test_t4l_benzene_fixture_exports_complete_internal_smd_artifact(tmp_path: Pa
         load_prepared_mlx_artifact(tmp_path, require_production=True)
 
 
-@pytest.mark.slow
 def test_t4l_benzene_steered_run_writes_cv_trace(tmp_path: Path):
     from mlx_atomistic.prep.io import save_prepared_system
     from mlx_atomistic.prep.runner import run_steered_mlx
@@ -1032,6 +1031,42 @@ def test_import_amber_parity_fixture_preserves_phase2_terms():
     assert scaling["source"] == "standard_amber_fallback"
     assert scaling["electrostatic_scale_values"] == [round(1.0 / 1.2, 10)]
     assert scaling["lj_scale_values"] == [0.5]
+
+    # AMBER stores K in K (x - x0)^2 and kcal/mol. The runtime uses k / 2 (x - x0)^2 and
+    # kJ/mol, so k = 2 * 4.184 K. The ff96 values of K are 570, 340 and 434 for bonds and
+    # 50 and 30 for angles.
+    names = prepared.atom_names.tolist()
+    bonds = {
+        tuple(sorted((names[i], names[j]))): (float(k), float(length))
+        for (i, j), k, length in zip(
+            prepared.bonds, prepared.bond_k, prepared.bond_length, strict=True
+        )
+    }
+    assert bonds["C", "O"] == pytest.approx((4769.76, 1.229), rel=1.0e-6)
+    assert bonds["CA", "HA"] == pytest.approx((2845.12, 1.09), rel=1.0e-6)
+    assert bonds["H", "N"] == pytest.approx((3631.712, 1.01), rel=1.0e-6)
+    angles = {
+        (names[i], names[j], names[k]): (float(strength), float(theta))
+        for (i, j, k), strength, theta in zip(
+            prepared.angles, prepared.angle_k, prepared.angle_theta, strict=True
+        )
+    }
+    assert angles["HA", "CA", "CB"] == pytest.approx((418.4, 1.911136), rel=1.0e-6)
+    assert angles["C", "N", "H"] == pytest.approx((251.04, 2.094396), rel=1.0e-6)
+    # Torsions have no factor of one half. The barriers are 2.0 and 2.5 kcal/mol.
+    torsions = {
+        (tuple(names[atom] for atom in atoms), float(periodicity)): (float(k), float(phase))
+        for atoms, k, periodicity, phase in zip(
+            prepared.dihedrals,
+            prepared.dihedral_k,
+            prepared.dihedral_periodicity,
+            prepared.dihedral_phase,
+            strict=True,
+        )
+    }
+    amide = ("O", "C", "N", "H")
+    assert torsions[amide, 1.0] == pytest.approx((8.368, 0.0), rel=1.0e-6, abs=1.0e-6)
+    assert torsions[amide, 2.0] == pytest.approx((10.46, 3.141594), rel=1.0e-6)
 
 
 def test_import_amber_uses_topology_scee_scnb_for_14_exceptions(tmp_path: Path):
@@ -2260,236 +2295,6 @@ def test_charmm_psf_mass_prelude_is_derived_from_psf_atom_masses(tmp_path: Path)
     assert "12.01100" in prelude.text
 
 
-def test_charmm_parmed_import_exports_cmap_urey_and_nbfix_type_overrides(tmp_path: Path):
-    from mlx_atomistic.prep.io import load_prepared_system, save_prepared_system
-    from mlx_atomistic.prep.topology_import import (
-        _prepared_from_parmed_structure,
-    )
-
-    class FakeResidue:
-        name = "LIG"
-        number = 1
-
-    class FakeAtomType:
-        nbfix = {"CLGR1": (3.0, 0.1, 3.0, 0.1)}
-
-    class FakeAtom:
-        def __init__(self, idx: int):
-            self.idx = idx
-            self.name = f"H{idx + 1}"
-            self.type = "H"
-            self.atom_type = FakeAtomType() if idx == 0 else object()
-            self.residue = FakeResidue()
-            self.mass = 1.008
-            self.charge = 0.0
-            self.sigma = 1.0
-            self.epsilon = 0.1
-
-    atoms = [FakeAtom(index) for index in range(8)]
-
-    class FakeAngle:
-        atom1 = atoms[0]
-        atom2 = atoms[1]
-        atom3 = atoms[2]
-        type = type("AngleType", (), {"k": 2.0, "theteq": 109.5})()
-
-    class FakeUreyBradley:
-        atom1 = atoms[0]
-        atom2 = atoms[2]
-        type = type("UreyType", (), {"k": 5.0, "req": 1.8})()
-
-    class FakeCmapType:
-        resolution = 4
-        grid = np.arange(16, dtype=np.float32).tolist()
-
-    class FakeCmap:
-        atom1, atom2, atom3, atom4, atom5 = atoms[:5]
-        type = FakeCmapType()
-
-    prepared = _prepared_from_parmed_structure(
-        type(
-            "FakeStructure",
-            (),
-            {
-                "atoms": atoms,
-                "coordinates": np.zeros((8, 3), dtype=np.float32),
-                "bonds": [],
-                "angles": [FakeAngle()],
-                "dihedrals": [],
-                "cmaps": [FakeCmap()],
-                "urey_bradleys": [FakeUreyBradley()],
-            },
-        )(),
-        source={"kind": "charmm"},
-        parameter_source="charmm_psf_parameters",
-    )
-
-    report = prepared.metadata.compatibility_report
-    assert prepared.urey_bradley_terms.tolist() == [[0, 1, 2]]
-    assert prepared.charmm_cmap_terms.tolist() == [[0, 1, 2, 3, 1, 2, 3, 4]]
-    assert prepared.charmm_cmap_grid_indices.tolist() == [0]
-    assert prepared.charmm_cmap_grids.shape == (1, 4, 4)
-    assert prepared.nbfix_type_pairs.tolist() == [["CLGR1", "H"]]
-    np.testing.assert_allclose(prepared.nbfix_type_sigma, [3.0 * 2 ** (-1.0 / 6.0)])
-    np.testing.assert_allclose(prepared.nbfix_type_epsilon, [0.1 * 4.184])
-    assert "urey_bradley" in report["supported_terms"]
-    assert "charmm_cmap_terms" in report["supported_terms"]
-    assert "nbfix_pair_overrides" in report["supported_terms"]
-    assert "nbfix_pair_overrides" in report["required_terms"]
-    assert report["rejected_terms"] == []
-    nbfix_details = report["term_details"]["nbfix_pair_overrides"]
-    assert nbfix_details["override_count"] == 1
-    assert nbfix_details["atom_type_pairs"][0]["type1"] == "CLGR1"
-    assert nbfix_details["atom_type_pairs"][0]["type2"] == "H"
-
-    save_prepared_system(prepared, tmp_path)
-    reloaded = load_prepared_system(tmp_path)
-    assert reloaded.nbfix_type_pairs.tolist() == [["CLGR1", "H"]]
-    np.testing.assert_allclose(reloaded.nbfix_type_sigma, prepared.nbfix_type_sigma)
-    np.testing.assert_allclose(reloaded.nbfix_type_epsilon, prepared.nbfix_type_epsilon)
-
-
-def test_charmm_parmed_nbfix_distinct_14_values_fail_closed():
-    from mlx_atomistic.prep.topology_import import (
-        TopologyImportError,
-        _prepared_from_parmed_structure,
-    )
-
-    class FakeResidue:
-        name = "LIG"
-        number = 1
-
-    class FakeAtomType:
-        nbfix = {"B": (3.0, 0.1, 3.1, 0.1)}
-
-    class FakeAtom:
-        idx = 0
-        name = "H1"
-        type = "A"
-        atom_type = FakeAtomType()
-        residue = FakeResidue()
-        mass = 1.008
-        charge = 0.0
-        sigma = 1.0
-        epsilon = 0.1
-
-    with pytest.raises(
-        TopologyImportError,
-        match="unsupported_terms:nbfix_pair_overrides:distinct_1_4_values",
-    ):
-        _prepared_from_parmed_structure(
-            type(
-                "FakeStructure",
-                (),
-                {
-                    "atoms": [FakeAtom()],
-                    "coordinates": np.zeros((1, 3), dtype=np.float32),
-                    "bonds": [],
-                    "angles": [],
-                    "dihedrals": [],
-                },
-            )(),
-            source={"kind": "charmm"},
-            parameter_source="charmm_psf_parameters",
-        )
-
-
-def test_charmm_parmed_cmap_float32_overflow_fails_closed():
-    from mlx_atomistic.prep.topology_import import (
-        TopologyImportError,
-        _prepared_from_parmed_structure,
-    )
-
-    class FakeResidue:
-        name = "LIG"
-        number = 1
-
-    class FakeAtom:
-        def __init__(self, idx: int):
-            self.idx = idx
-            self.name = f"H{idx + 1}"
-            self.type = "H"
-            self.atom_type = object()
-            self.residue = FakeResidue()
-            self.mass = 1.008
-            self.charge = 0.0
-            self.sigma = 1.0
-            self.epsilon = 0.1
-
-    atoms = [FakeAtom(index) for index in range(5)]
-
-    class FakeCmapType:
-        resolution = 4
-        grid = [1.0e39] * 16
-
-    class FakeCmap:
-        atom1, atom2, atom3, atom4, atom5 = atoms
-        type = FakeCmapType()
-
-    with pytest.raises(TopologyImportError, match="unsupported_terms:charmm_cmap_terms"):
-        _prepared_from_parmed_structure(
-            type(
-                "FakeStructure",
-                (),
-                {
-                    "atoms": atoms,
-                    "coordinates": np.zeros((5, 3), dtype=np.float32),
-                    "bonds": [],
-                    "angles": [],
-                    "dihedrals": [],
-                    "cmaps": [FakeCmap()],
-                },
-            )(),
-            source={"kind": "charmm"},
-            parameter_source="charmm_psf_parameters",
-        )
-
-
-def test_charmm_parmed_nbfix_float32_overflow_fails_closed():
-    from mlx_atomistic.prep.topology_import import (
-        TopologyImportError,
-        _prepared_from_parmed_structure,
-    )
-
-    class FakeResidue:
-        name = "LIG"
-        number = 1
-
-    class FakeAtomType:
-        nbfix = {"B": (3.0, 1.0e38, 3.0, 1.0e38)}
-
-    class FakeAtom:
-        idx = 0
-        name = "H1"
-        type = "A"
-        atom_type = FakeAtomType()
-        residue = FakeResidue()
-        mass = 1.008
-        charge = 0.0
-        sigma = 1.0
-        epsilon = 0.1
-
-    with pytest.raises(
-        TopologyImportError,
-        match="unsupported_terms:nbfix_pair_overrides:malformed_entries",
-    ):
-        _prepared_from_parmed_structure(
-            type(
-                "FakeStructure",
-                (),
-                {
-                    "atoms": [FakeAtom()],
-                    "coordinates": np.zeros((1, 3), dtype=np.float32),
-                    "bonds": [],
-                    "angles": [],
-                    "dihedrals": [],
-                },
-            )(),
-            source={"kind": "charmm"},
-            parameter_source="charmm_psf_parameters",
-        )
-
-
 def test_import_charmm_psf_native_fixture_maps_supported_terms(tmp_path: Path):
     from mlx_atomistic.prep import import_charmm_psf
     from mlx_atomistic.prep.io import load_prepared_system, save_prepared_system
@@ -2509,6 +2314,33 @@ def test_import_charmm_psf_native_fixture_maps_supported_terms(tmp_path: Path):
     assert prepared.angles.shape == (3, 3)
     assert prepared.dihedrals.tolist() == [[1, 0, 2, 4]]
     assert prepared.urey_bradley_terms.tolist() == [[0, 2, 4]]
+    # CHARMM stores K in K (x - x0)^2 and kcal/mol, and angles in degrees. The runtime
+    # uses k = 2 * 4.184 K and radians. The parameter file has NH1-CT1 337.0 1.450 and
+    # CT1-HB1 309.0 1.111.
+    bonds = {
+        tuple(pair): (float(k), float(length))
+        for pair, k, length in zip(
+            prepared.bonds.tolist(), prepared.bond_k, prepared.bond_length, strict=True
+        )
+    }
+    assert bonds[0, 2] == pytest.approx((2820.016, 1.45), rel=1.0e-6)
+    assert bonds[2, 3] == pytest.approx((2585.712, 1.111), rel=1.0e-6)
+    angles = {
+        tuple(atoms): (float(k), float(theta))
+        for atoms, k, theta in zip(
+            prepared.angles.tolist(), prepared.angle_k, prepared.angle_theta, strict=True
+        )
+    }
+    # 50.0 110.0, 45.0 109.5 and 35.0 109.5.
+    assert angles[0, 2, 4] == pytest.approx((418.4, 1.9198622), rel=1.0e-6)
+    assert angles[0, 2, 6] == pytest.approx((376.56, 1.9111355), rel=1.0e-6)
+    assert angles[2, 6, 7] == pytest.approx((292.88, 1.9111355), rel=1.0e-6)
+    # 5.0 2.300 for the Urey-Bradley term and 0.200 3 180.0 for the torsion.
+    assert prepared.urey_bradley_k.tolist() == pytest.approx([41.84], rel=1.0e-6)
+    assert prepared.urey_bradley_distance.tolist() == pytest.approx([2.3], rel=1.0e-6)
+    assert prepared.dihedral_k.tolist() == pytest.approx([0.8368], rel=1.0e-6)
+    assert prepared.dihedral_periodicity.tolist() == [3.0]
+    assert prepared.dihedral_phase.tolist() == pytest.approx([3.1415927], rel=1.0e-6)
     assert prepared.charmm_cmap_terms.tolist() == [[0, 1, 2, 4, 1, 2, 4, 5]]
     assert prepared.charmm_cmap_grid_indices.tolist() == [0]
     assert prepared.charmm_cmap_grids.shape == (1, 4, 4)
@@ -3033,13 +2865,7 @@ def test_amber_restart_converts_akma_velocities_for_ascii_and_netcdf(tmp_path: P
     )
 
 
-def test_import_amber_hoists_lj_arrays_and_avoids_duplicate_tip4p_scan(tmp_path: Path, monkeypatch):
-    from mlx_atomistic.prep import topology_import as ti
-
-    prmtop = tmp_path / "hoist-check.prmtop"
-    coords = tmp_path / "hoist-check.inpcrd"
-    prmtop.write_text(
-        """%VERSION  VERSION_STAMP = V0001.000
+_FOUR_SITE_WATER_PRMTOP = """%VERSION  VERSION_STAMP = V0001.000
 %FLAG POINTERS
 %FORMAT(10I8)
        4       2       0       0       0       0       0       0       0       0
@@ -3098,13 +2924,21 @@ WAT
 %FORMAT(5E16.8)
   0.00000000E+00
 """
-    )
-    coords.write_text(
-        "tip4p hoist check\n"
-        "    4\n"
-        "  0.0000000  0.0000000  0.0000000  0.9572000  0.0000000  0.0000000\n"
-        " -0.2400000  0.9270000  0.0000000  0.0800000  0.1000000  0.0000000\n"
-    )
+_FOUR_SITE_WATER_INPCRD = (
+    "tip4p hoist check\n"
+    "    4\n"
+    "  0.0000000  0.0000000  0.0000000  0.9572000  0.0000000  0.0000000\n"
+    " -0.2400000  0.9270000  0.0000000  0.0800000  0.1000000  0.0000000\n"
+)
+
+
+def test_import_amber_hoists_lj_arrays_and_avoids_duplicate_tip4p_scan(tmp_path: Path, monkeypatch):
+    from mlx_atomistic.prep import topology_import as ti
+
+    prmtop = tmp_path / "hoist-check.prmtop"
+    coords = tmp_path / "hoist-check.inpcrd"
+    prmtop.write_text(_FOUR_SITE_WATER_PRMTOP)
+    coords.write_text(_FOUR_SITE_WATER_INPCRD)
 
     tip4p_calls = 0
     lj_array_calls = 0
@@ -3130,6 +2964,37 @@ WAT
     assert tip4p_calls == 1
     # Once in _amber_lj_self_parameters, once in _amber_exceptions, once in negative pair policy.
     assert lj_array_calls <= 3
+
+
+@pytest.mark.parametrize(
+    ("distance", "supported"),
+    [(0.1250, True), (0.1546, False), (0.1594, False)],
+    ids=["TIP4P-Ew", "TIP4P/2005", "OPC"],
+)
+def test_import_amber_accepts_only_the_tip4p_ew_site_distance(tmp_path, distance, supported):
+    """All four-site waters share residue and atom names, but not the M-site distance."""
+
+    from mlx_atomistic.prep.topology_import import TopologyImportError, import_amber_prmtop
+
+    prmtop = tmp_path / "water.prmtop"
+    coords = tmp_path / "water.inpcrd"
+    text = _FOUR_SITE_WATER_PRMTOP
+    for old, new in (
+        ("       0       3       1       0       6       1\n",
+         "       0       3       1       0       6       1       0       9       2\n"),
+        ("  1.00000000E+02\n", "  1.00000000E+02  6.00000000E+02\n"),
+        ("  9.57200000E-01\n", f"  9.57200000E-01{distance:16.8E}\n"),
+    ):
+        assert text.count(old) == 1
+        text = text.replace(old, new)
+    prmtop.write_text(text)
+    coords.write_text(_FOUR_SITE_WATER_INPCRD)
+    if supported:
+        prepared = import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
+        assert prepared.virtual_site_parent_atoms.tolist() == [[0, 1, 2, 3]]
+    else:
+        with pytest.raises(TopologyImportError, match="amber_unsupported_water_model"):
+            import_amber_prmtop(prmtop_path=prmtop, coords_path=coords)
 
 
 def test_import_charmm_psf_populates_connected_component_molecule_ids(tmp_path: Path):

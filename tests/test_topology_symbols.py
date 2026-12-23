@@ -4,9 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from mlx_atomistic.prep._amber_io import AmberPrmtop
@@ -17,7 +15,6 @@ from mlx_atomistic.prep.topology_import import (
     _ELEMENT_SYMBOLS,
     _amber_all_atom_type_contexts,
     _infer_symbol,
-    _prepared_from_parmed_structure,
     import_amber_prmtop,
     import_charmm_psf,
 )
@@ -416,60 +413,6 @@ def test_native_charmm_psf_uses_mass_and_resolved_type(tmp_path: Path):
     assert prepared.symbols.tolist() == ["C", "Cl", "Ca", "Na", "Na", "N", "C", "H"]
     assert prepared.atom_types[6] == "CT1"
     assert prepared.metadata.selections["hydrogen_count"] == 1
-
-
-def test_parmed_charmm_import_prefers_atomic_number_and_falls_back(tmp_path: Path):
-    class FakeResidue:
-        name = "LIG"
-        number = 1
-
-    def make_atom(idx: int, name: str, atom_type: str, mass: float, atomic_number: int | None):
-        return SimpleNamespace(
-            idx=idx,
-            name=name,
-            type=atom_type,
-            mass=mass,
-            atomic_number=atomic_number,
-            charge=0.0,
-            sigma=1.0,
-            epsilon=0.1,
-            residue=FakeResidue(),
-        )
-
-    atoms = [
-        make_atom(0, "CA", "CA", 40.078, 6),
-        make_atom(1, "X1", "X2", 3.024, 1),
-        make_atom(2, "NA", "NA", 14.007, 0),
-        make_atom(3, "CL", "CL", 35.45, -1),
-        make_atom(4, "CA", "CT", 12.011, None),
-    ]
-    prepared = _prepared_from_parmed_structure(
-        SimpleNamespace(
-            atoms=atoms,
-            coordinates=np.zeros((len(atoms), 3), dtype=np.float32),
-            bonds=[],
-            angles=[],
-            dihedrals=[],
-        ),
-        source={"kind": "charmm"},
-        parameter_source="charmm_psf_parameters",
-    )
-    assert prepared.symbols.tolist() == ["C", "H", "N", "Cl", "C"]
-    assert prepared.metadata.selections["hydrogen_count"] == 1
-
-    bad_atoms = [make_atom(0, "HE", "HE", 1.008, 1), make_atom(1, "CA", "CT", 12.011, 999)]
-    with pytest.raises(TopologyImportError, match="invalid atomic_number"):
-        _prepared_from_parmed_structure(
-            SimpleNamespace(
-                atoms=bad_atoms,
-                coordinates=np.zeros((2, 3), dtype=np.float32),
-                bonds=[],
-                angles=[],
-                dihedrals=[],
-            ),
-            source={"kind": "charmm"},
-            parameter_source="charmm_psf_parameters",
-        )
 
 
 def test_gromacs_import_uses_mass_for_symbol_disambiguation(tmp_path: Path):

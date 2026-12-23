@@ -153,6 +153,53 @@ def test_mlx_synthetic_parity_with_numpy_oracle_and_fd():
     np.testing.assert_allclose(float(np.asarray(grad_w)[0, 0]), fd_grad, rtol=1e-3, atol=1e-3)
 
 
+@pytest.mark.parametrize("coulomb_cutoff", [None, 5.0], ids=["direct", "reaction-field"])
+@pytest.mark.parametrize("group", ["O(3)", "SO(3)"])
+def test_full_strength_layers_match_the_fp64_oracle(group, coulomb_cutoff):
+    """Compare energy and forces where every layer and Coulomb term is far above the limit."""
+
+    molecule = _load_json("charged_molecules.json")["molecules"]["acetate"]
+    z = np.asarray(molecule["atomic_numbers"], dtype=np.int64)
+    # The oracle and the runtime read the same rounded inputs. Only the arithmetic differs.
+    pos = np.asarray(molecule["positions_angstrom"], dtype=np.float32).astype(np.float64)
+    config, state = make_synthetic_tensornet2_fixture(
+        seed=2,
+        equivariance_invariance_group=group,
+        coulomb_cutoff=coulomb_cutoff,
+        # Total energies would hide a small error behind hundreds of eV.
+        with_atomref=False,
+        standardize=False,
+        scale=None,
+    )
+    state = {name: value.astype(np.float32).astype(np.float64) for name, value in state.items()}
+    charge = np.array([-1.0])
+
+    def energy(settings, weights):
+        return float(tensornet2_numpy_forward(settings, weights, z, pos, q=charge)[0])
+
+    expected = energy(config, state)
+    energy_limit, force_limit = 2.0e-5, 5.0e-5
+    # Show that the oracle itself depends on each part this test protects.
+    silent = {
+        name: np.zeros_like(value) if ".linears_tensor." in name and ".layers." in name else value
+        for name, value in state.items()
+    }
+    assert abs(energy(config, silent) - expected) > 100.0 * energy_limit
+    other = {**config, "equivariance_invariance_group": "SO(3)" if group == "O(3)" else "O(3)"}
+    assert abs(energy(other, state) - expected) > 10.0 * energy_limit
+    if coulomb_cutoff is not None:
+        vacuum = {**config, "coulomb_epsilon_solvent": 1.0}
+        assert abs(energy(vacuum, state) - expected) > 100.0 * energy_limit
+
+    cfg, weights = _build_mlx_bundle(config, state)
+    actual, forces, _ = _mlx_eval_single(
+        weights, cfg, z, pos, total_charge=-1.0, coulomb_cutoff=coulomb_cutoff
+    )
+    _, expected_forces = tensornet2_numpy_forces_fd(config, state, z, pos, q=charge, eps=1.0e-5)
+    assert actual == pytest.approx(expected, abs=energy_limit)
+    np.testing.assert_allclose(forces, expected_forces, rtol=0.0, atol=force_limit)
+
+
 def test_mlx_synthetic_reaction_field_vs_gas_and_charged_batch():
     """Check gas vs 12 A RF and padded batch equivalence across Q=-1 and Q=+1."""
 

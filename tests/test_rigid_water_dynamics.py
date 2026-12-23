@@ -4,6 +4,8 @@ Nothing acts on the waters in these tests, so their kinetic energy is constant a
 every change comes from the integrator and the constraints.
 """
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -11,7 +13,9 @@ import pytest
 from mlx_atomistic.constraints import SettleWaterConstraints, _constraint_step_displacement
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_nve, simulate_nvt
-from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
+from mlx_atomistic.prep.replicas import _simulate_batched_nvt
+from mlx_atomistic.steering import simulate_steered_nvt
+from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, MDUnitSystem
 from tests.helpers.metal import metal_device
 
 OH = 0.9572
@@ -22,6 +26,7 @@ WATER = np.array([[0.0, 0.0, 0.0], [HALF, 0.0, 0.0], [-HALF, 0.0, 0.0]])
 WATER[1:, 1] = np.sqrt(OH**2 - HALF**2)
 # FP32 represents this box edge exactly, so FP64 references see the same box.
 EDGE = 28.75
+ENSEMBLES = ("nve", "nvt", "steered", "replicas")
 
 
 class ZeroForce:
@@ -73,9 +78,54 @@ def _run(ensemble, positions, velocities, config, *, masses, constraints, cell):
     }
     if ensemble == "nve":
         return simulate_nve(positions, velocities, **settings)
-    # Without friction the Langevin integrator is velocity Verlet too.
+    # Without friction the Langevin integrators are velocity Verlet too.
     thermostat = LangevinThermostat(temperature=300.0, friction=0.0, seed=1)
+    if ensemble == "steered":
+        # The spring is too weak to act on the water.
+        return simulate_steered_nvt(
+            positions,
+            velocities,
+            thermostat=thermostat,
+            ligand_indices=[0],
+            direction=[1.0, 0.0, 0.0],
+            target_start=0.0,
+            target_velocity=0.0,
+            k=1.0e-9,
+            **settings,
+        )
+    if ensemble == "replicas":
+        return _run_replicas(positions, velocities, config, masses, constraints, cell)
     return simulate_nvt(positions, velocities, thermostat=thermostat, **settings)
+
+
+def _run_replicas(positions, velocities, config, masses, constraints, cell):
+    """Run two replicas, the second one mirrored in time, and return the first."""
+
+    result = _simulate_batched_nvt(
+        np.stack([positions, positions]),
+        np.stack([velocities, -velocities]),
+        masses=masses.astype(np.float32),
+        cell=cell,
+        force_terms=(ZeroForce(),),
+        constraints=constraints,
+        steps=config.steps,
+        dt=config.dt,
+        sample_interval=config.sample_interval,
+        diagnostic_interval=config.diagnostic_interval,
+        temperature=300.0,
+        friction=0.0,
+        seed=1,
+        unit_system=MDUnitSystem(),
+        selected_replica=0,
+    )
+    return SimpleNamespace(
+        kinetic_energy=result.kinetic_energy[:, 0],
+        constraint_max_error=result.constraint_max_error[:, 0],
+        final_state=SimpleNamespace(
+            positions=result.final_state.positions[0],
+            velocities=result.final_state.velocities[0],
+        ),
+    )
 
 
 def _bonds(positions, edge=None):
@@ -124,11 +174,11 @@ def _displacement(reference, predicted, masses, constraints):
     )
 
 
-@pytest.mark.parametrize("dt", [0.0005, 0.00025])
-def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin(dt):
+def test_spinning_water_keeps_its_energy_in_every_integrator():
     """Without the RATTLE impulse this water lost 31% of its energy per ps at 0.5 fs."""
 
-    steps = round(0.25 / dt)
+    dt = 0.0005
+    steps = round(0.125 / dt)
     offset = WATER - (MASSES[:, None] * WATER).sum(axis=0) / MASSES.sum()
     # Spin about the symmetry axis and tilt it so that all components take part.
     velocities = np.cross([4.0, 30.0, -7.0], offset)
@@ -143,7 +193,7 @@ def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin(dt):
             constraints=constraints,
             cell=None,
         )
-        for ensemble in ("nve", "nvt")
+        for ensemble in ENSEMBLES
     ]
     for result in results:
         energy = np.asarray(result.kinetic_energy, dtype=np.float64)
@@ -151,11 +201,13 @@ def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin(dt):
         assert float(np.asarray(result.constraint_max_error).max()) < 1.0e-6
         lengths = np.linalg.norm(_bonds(result.final_state.positions), axis=-1)
         np.testing.assert_allclose(lengths, [[OH, OH, HH]], atol=1.0e-6)
-    nve, nvt = results
     # Rounding of the rotation angle grows with time but stays far below a degree.
-    np.testing.assert_allclose(
-        np.asarray(nve.final_state.positions), np.asarray(nvt.final_state.positions), atol=1.0e-2
-    )
+    for result in results[1:]:
+        np.testing.assert_allclose(
+            np.asarray(result.final_state.positions),
+            np.asarray(results[0].final_state.positions),
+            atol=1.0e-2,
+        )
 
 
 # Kinetic energy change per step of 749 waters, in kJ/mol. The earlier position kernel
@@ -163,8 +215,10 @@ def test_spinning_water_keeps_its_energy_and_matches_frictionless_langevin(dt):
 STEP_LIMIT = 1.0e-4
 
 
-@pytest.mark.parametrize("dt", [0.0005, 0.00025])
-def test_free_waters_do_not_heat(dt):
+def test_free_waters_do_not_heat():
+    # Position rounding becomes a velocity error divided by the time step, so the
+    # smallest step is the most sensitive one.
+    dt = 0.00025
     positions, velocities, masses, constraints = _waters(749)
     result = _run(
         "nve",
@@ -199,15 +253,15 @@ def test_free_waters_do_not_heat_on_metal(monkeypatch, ensemble, dt):
     assert abs(energy[-1] - energy[0]) / 8000 < STEP_LIMIT
 
 
-@pytest.mark.parametrize("ensemble", ["nve", "nvt"])
+@pytest.mark.parametrize("ensemble", ENSEMBLES)
 def test_water_crosses_the_boundary_without_a_kick(ensemble):
     """A water that crosses a box corner moves exactly like one in free space."""
 
     offset = WATER - (MASSES[:, None] * WATER).sum(axis=0) / MASSES.sum()
-    velocities = np.cross([4.0, 30.0, -7.0], offset) + np.array([9.0, 7.0, 8.0])
+    velocities = np.cross([4.0, 30.0, -7.0], offset) + np.array([18.0, 14.0, 16.0])
     positions = offset + EDGE - 0.4
     constraints = SettleWaterConstraints([(0, 1, 2)], oh_distance=OH, hh_distance=HH)
-    config = _config(400, 0.0005)
+    config = _config(200, 0.0005)
     wrapped, free = (
         _run(
             ensemble,

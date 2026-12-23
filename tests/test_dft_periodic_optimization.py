@@ -8,8 +8,10 @@ import pytest
 
 from mlx_atomistic._artifact_identity import ArtifactIntegrityError
 from mlx_atomistic.dft import (
+    GTHProjectorChannel,
     KPoint,
     KPointMesh,
+    PeriodicDavidsonConfig,
     PeriodicDFTSystem,
     PeriodicForceResult,
     PeriodicGeometryOptimizationConfig,
@@ -331,3 +333,48 @@ def test_warm_start_adaptive_scf_caps_initial_eigensolver_tolerance():
     assert warm.converged
     assert float(warm.history[0]["eigensolver_tolerance"]) == pytest.approx(1.0e-4)
     assert warm.iterations <= initial.iterations
+
+
+def test_real_scf_relaxation_lowers_the_energy_by_the_work_of_the_forces():
+    hydrogen = PseudopotentialData(
+        element="H",
+        format=PseudopotentialFormat.GTH,
+        valence_charge=1.0,
+        gth_rloc=0.25,
+        gth_coefficients=(-1.0,),
+        gth_channels=(GTHProjectorChannel(0, 0.3, ((0.5,),)),),
+    )
+    system = PeriodicDFTSystem(
+        (6.0, 6.0, 6.0), (8, 8, 8), ((2.0, 3.0, 3.0), (4.0, 3.0, 3.0)), hydrogen
+    )
+    result = optimize_periodic_geometry(
+        system,
+        cutoff_hartree=2.5,
+        kpoint_mesh=KPointMesh((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),)),
+        n_bands=1,
+        config=PeriodicGeometryOptimizationConfig(max_steps=3),
+        scf_config=PeriodicSCFConfig(
+            max_iterations=40,
+            density_tolerance=1.0e-5,
+            energy_tolerance=1.0e-6,
+            orbital_tolerance=1.0e-5,
+            davidson=PeriodicDavidsonConfig(
+                max_iterations=40, tolerance=5.0e-6, max_subspace_size=24
+            ),
+        ),
+    )
+
+    assert result.status == "max_steps"
+    first, second, last = result.steps
+    assert last.energy < second.energy < first.energy
+    assert last.max_force < 0.6 * second.max_force < 0.36 * first.max_force
+    # The energy change of a step is the work of the mean force along it. The curvature of
+    # the force makes the mean 3 to 6 percent too large.
+    for before, after in ((first, second), (second, last)):
+        work = np.sum(0.5 * (before.forces + after.forces) * (after.positions - before.positions))
+        assert before.energy - after.energy == pytest.approx(work, rel=0.12)
+    moved = result.final_positions - system.positions
+    # The atoms move apart toward equal gaps in the periodic row.
+    assert moved[0, 0] < -0.2
+    np.testing.assert_allclose(moved[1], -moved[0], atol=1.0e-5)
+    np.testing.assert_allclose(moved[:, 1:], 0.0, atol=1.0e-5)

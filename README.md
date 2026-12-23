@@ -122,7 +122,7 @@ the core package plus the lightweight `test` group into the checkout's single `.
 
 ```bash
 uv sync --locked
-uv run python -m pytest -m "not slow"
+uv run python -m pytest -m "not slow" -n 4 --dist loadfile
 ```
 
 Only when running Jupyter notebooks, add the optional notebook and visualization extras into

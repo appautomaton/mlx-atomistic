@@ -11,7 +11,7 @@ from mlx_atomistic.mlmm import AceFFSoluteForceTerm, SoluteGeometryError
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.prep.mlmm import strip_solute_internal_terms
 from mlx_atomistic.tensornet2 import AceFFForceTerm, TensorNet2Config, TensorNet2Weights
-from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, MDUnitSystem
+from mlx_atomistic.units import MDUnitSystem
 from tests.helpers.mlmm_alanine import (
     REAL_CUTOFF,
     SOLUTE,
@@ -274,9 +274,43 @@ def test_pressure_diagnostics_and_npt_are_rejected(synthetic, solute):
         simulate_npt(positions, mx.zeros_like(positions), **run)
 
 
-def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
-    alanine, synthetic, solute, tmp_path
-):
+def test_one_nve_step_moves_only_the_solute_with_the_model_forces(synthetic, solute):
+    model = _model(synthetic, solute)
+    start = _system(solute).astype(np.float32)
+    masses = np.random.default_rng(5).uniform(1.0, 20.0, size=ATOM_COUNT)
+    cell = Cell.orthorhombic(BOX)
+    dt = 5.0e-4
+    result = simulate_nve(
+        mx.array(start),
+        mx.zeros(start.shape),
+        masses=masses,
+        cell=cell,
+        force_terms=(_term(synthetic, solute, model=model),),
+        # The term reads a value back to the host, so it needs the loop that is not compiled.
+        neighbor_manager=NeighborListManager(cell, cutoff=REAL_CUTOFF, skin=1.5),
+        config=SimulationConfig(
+            steps=1, dt=dt, kinetic_energy_scale=0.01, force_to_acceleration_scale=100.0
+        ),
+    )
+    end = np.asarray(result.final_state.positions)
+    velocities = np.asarray(result.final_state.velocities)
+
+    # Velocity Verlet from rest gives v = dt * (F_start + F_end) / (2 m). The forces come
+    # from the model alone, in eV per Angstrom.
+    solute_forces = [
+        np.asarray(model.energy_forces(mx.array(positions[ACTIVE]))[1], dtype=np.float64)
+        for positions in (start, end)
+    ]
+    factor = 0.5 * dt * 100.0 * EV / masses[ACTIVE][:, None]
+    expected = factor * (solute_forces[0] + solute_forces[1])
+    tolerance = 2.0 * factor * FORCE_LIMIT_EV_ANGSTROM
+    assert np.all(np.abs(velocities[ACTIVE] - expected) <= tolerance)
+    assert np.abs(expected / tolerance).max() > 50.0
+    np.testing.assert_array_equal(end[OTHERS], start[OTHERS])
+    assert np.all(velocities[OTHERS] == 0.0)
+
+
+def test_stripped_artifact_supplies_the_term(alanine, synthetic, solute, tmp_path):
     config, weights, _, _ = synthetic
     complete = artifact_from_disk(alanine, tmp_path / "complete")
     with pytest.raises(ValueError, match="count the solute's internal energy twice"):
@@ -285,27 +319,8 @@ def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
     stripped = strip_solute_internal_terms(alanine, SOLUTE)
     artifact = artifact_from_disk(stripped, tmp_path / "stripped")
     term = AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
-    system, terms, constraints = build_mlx_system_from_artifact(artifact)
+    system, _, _ = build_mlx_system_from_artifact(artifact)
     positions = mx.array(np.asarray(alanine.positions, dtype=np.float32))
     energy, _ = term.energy_forces(positions, system.cell)
     expected, _ = _model(synthetic, solute).energy_forces(positions[: SOLUTE.size])
     assert energy.item() == pytest.approx(EV * expected.item(), abs=EV * ENERGY_LIMIT_EV)
-
-    result = simulate_nve(
-        positions,
-        mx.zeros_like(positions),
-        masses=np.asarray(alanine.masses),
-        cell=system.cell,
-        force_terms=(*terms, term),
-        constraints=constraints,
-        neighbor_manager=NeighborListManager(system.cell, cutoff=REAL_CUTOFF, skin=1.5),
-        config=SimulationConfig(
-            steps=3,
-            dt=0.0005,
-            kinetic_energy_scale=0.01,
-            force_to_acceleration_scale=100.0,
-            boltzmann_constant=BOLTZMANN_CONSTANT_KJ_MOL_K,
-        ),
-    )
-    assert np.all(np.isfinite(np.asarray(result.total_energy)))
-    assert np.all(np.isfinite(np.asarray(result.final_state.positions)))

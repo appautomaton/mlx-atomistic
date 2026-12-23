@@ -757,7 +757,7 @@ def test_aceff_force_term_and_minimization():
     assert float(np.asarray(res_sd.energy)) <= float(np.asarray(e_init)) + 1e-6
 
 
-def test_zero_item_calls_and_mx_compile_compatibility():
+def test_energy_and_forces_trace_without_host_reads():
     src_path = Path(__file__).resolve().parent.parent / "src" / "mlx_atomistic" / "tensornet2.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"))
     item_calls = [
@@ -769,28 +769,42 @@ def test_zero_item_calls_and_mx_compile_compatibility():
     ]
     assert item_calls == [], f"Found .item() calls at lines {item_calls}"
 
+    term, positions = _compile_case()
+    # Tracing fails on any host read. MLX compiles kernels only when a result is
+    # evaluated, so this check needs none of the 109 C++ kernels.
+    energy, forces = mx.compile(term.energy_forces)(positions)
+    assert energy.shape == ()
+    assert forces.shape == positions.shape
+
+
+def _compile_case() -> tuple[AceFFForceTerm, mx.array]:
     config = _make_config(
         embedding_dimension=8, num_layers=1, num_rbf=6, q_dim=2, q_weights=(0.5, 0.5)
     )
     weights = TensorNet2Weights.from_state_dict(_make_state_dict(config, seed=71), config)
-    z, pos = _sample_molecule()
-    z_mx = mx.array(z[None, :])
-    pos_mx = mx.array(pos[None, ...])
-    q_mx = mx.array([0.0], dtype=mx.float32)
-    mask_mx = mx.ones((1, len(z)), dtype=mx.bool_)
+    atomic_numbers, positions = _sample_molecule()
+    term = AceFFForceTerm(weights, config, atomic_numbers, total_charge=1.0)
+    return term, mx.array(positions)
+
+
+def test_compiled_energy_and_forces_match_eager_evaluation():
+    term, positions = _compile_case()
+    # The expected values come from the functional interface with an explicit charge, so
+    # the test also fails when the term does not pass its net charge to the model.
+    expected, expected_forces = tensornet2_energy_forces(
+        term.weights, term.config, term._z_mx[0], positions, total_charge=1.0
+    )
 
     @mx.compile
-    def compiled_forward(coords: mx.array) -> tuple[mx.array, mx.array]:
-        return _forward_interaction_and_charges(
-            weights, config, z_mx, coords, q_mx, mask_mx, None, 1.0
-        )
+    def evaluate(coordinates: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+        return *term.energy_forces(coordinates), term.charges(coordinates)
 
-    e_eager, q_eager = _forward_interaction_and_charges(
-        weights, config, z_mx, pos_mx, q_mx, mask_mx, None, 1.0
+    energy, forces, charges = evaluate(positions)
+    np.testing.assert_allclose(
+        np.asarray(energy), np.asarray(expected.energy_interaction), atol=1e-5
     )
-    e_comp, q_comp = compiled_forward(pos_mx)
-    np.testing.assert_allclose(np.asarray(e_comp), np.asarray(e_eager), atol=1e-5)
-    np.testing.assert_allclose(np.asarray(q_comp), np.asarray(q_eager), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(forces), np.asarray(expected_forces), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(charges), np.asarray(expected.charges), atol=1e-5)
 
 
 def test_aceff_v2_checkpoint_schema_compatibility():

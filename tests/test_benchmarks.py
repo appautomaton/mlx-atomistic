@@ -226,7 +226,6 @@ def test_jac_readiness_missing_inputs_fail_closed(tmp_path):
     assert "caller-provided DHFR · AMBER20 JAC input path" in payload["blocker"]
 
 
-@pytest.mark.slow
 def test_dhfr_implicit_prepare_blocks_without_explicit_inputs():
     payload = dhfr.prepare_payload(case_spec=dhfr.CASE_SPECS["dhfr-implicit"])
 
@@ -238,7 +237,6 @@ def test_dhfr_implicit_prepare_blocks_without_explicit_inputs():
     assert "caller-provided DHFR input path" in payload["blocker"]
 
 
-@pytest.mark.slow
 def test_jac_explicit_prepare_reports_amber_or_pme_gate():
     payload = dhfr.prepare_payload(case_spec=dhfr.CASE_SPECS[dhfr.AMBER20_JAC_CASE])
 
@@ -259,7 +257,6 @@ def test_jac_explicit_prepare_reports_amber_or_pme_gate():
     assert "caller-provided DHFR · AMBER20 JAC input path" in payload["blocker"]
 
 
-@pytest.mark.slow
 def test_dhfr_implicit_runtime_blocks_without_explicit_inputs():
     payload = dhfr.runtime_payload(
         case_spec=dhfr.CASE_SPECS["dhfr-implicit"],
@@ -275,7 +272,6 @@ def test_dhfr_implicit_runtime_blocks_without_explicit_inputs():
     assert "caller-provided DHFR input path" in payload["blocker"]
 
 
-@pytest.mark.slow
 def test_jac_explicit_runtime_blocks_without_explicit_inputs():
     payload = dhfr.runtime_payload(
         case_spec=dhfr.CASE_SPECS[dhfr.AMBER20_JAC_CASE],
@@ -1193,7 +1189,8 @@ def test_openmm_jac_missing_inputs_report_normalized_blocker(tmp_path):
     assert payload["ns_per_day"] is None
 
 
-@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs
+@pytest.mark.reference  # the platform error comes from OpenMM
 def test_openmm_dhfr_unavailable_platform_reports_blocked_json():
     script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_dhfr.py"
 
@@ -3025,7 +3022,6 @@ def test_dft_spin_kpoints_benchmark_json_and_csv_smoke(tmp_path, capsys):
     assert csv_path.read_text().startswith("kpoint_count,occupation_count")
 
 
-@pytest.mark.slow
 def test_dft_relaxation_benchmark_json_and_csv_smoke(tmp_path, capsys):
     csv_path = tmp_path / "dft_relaxation.csv"
 

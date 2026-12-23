@@ -25,7 +25,13 @@ def test_import_gromacs_top_gro_fixture_maps_supported_terms(tmp_path: Path):
     np.testing.assert_allclose(prepared.cell_lengths, [25.0, 26.0, 27.0])
     np.testing.assert_allclose(prepared.sigma[:4], [3.4, 2.5, 3.0, 2.5])
     np.testing.assert_allclose(prepared.bond_length[:3], [1.09, 1.43, 0.96])
-    np.testing.assert_allclose(prepared.bond_k[0], 2845.12, rtol=1e-6)
+    # GROMACS uses k / 2 (x - x0)^2 too, so only nm and degrees need a conversion.
+    np.testing.assert_allclose(prepared.bond_k[:3], [2845.12, 3200.0, 3000.0], rtol=1e-6)
+    np.testing.assert_allclose(prepared.angle_k[:2], [460.0, 450.0], rtol=1e-6)
+    np.testing.assert_allclose(prepared.angle_theta[:2], [1.9111355, 1.8238691], rtol=1e-6)
+    np.testing.assert_allclose(prepared.dihedral_k, [1.5, 1.5], rtol=1e-6)
+    np.testing.assert_allclose(prepared.dihedral_periodicity, [3.0, 3.0])
+    np.testing.assert_allclose(prepared.dihedral_phase, [0.0, 0.0], atol=1e-7)
     assert prepared.bonds.shape == (6, 2)
     assert prepared.angles.shape == (4, 3)
     assert prepared.dihedrals.tolist() == [[0, 1, 2, 3], [4, 5, 6, 7]]

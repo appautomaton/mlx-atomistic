@@ -1,5 +1,6 @@
 from dataclasses import replace
 from math import pi
+from unittest.mock import MagicMock
 
 import mlx.core as mx
 import numpy as np
@@ -741,6 +742,78 @@ def test_nonbonded_pme_accepts_explicit_uniform_background_policy():
     assert float(np.asarray(components["coulomb_background"])) < 0.0
 
 
+@pytest.mark.parametrize("route", ["checked", "pairs", "tiles", "interaction32", "virial"])
+def test_every_pme_route_adds_the_neutralizing_background_energy(monkeypatch, route):
+    """Check the background term of each PME route without a GPU.
+
+    Only the checked route runs on CPU. The other four get their direct sum from a Metal
+    kernel, so a stand-in returns zero for that sum and all other terms are real.
+    """
+
+    charges, coulomb_constant, alpha, length = [1.0, -0.5, 0.2], 2.5, 0.35, 12.0
+    cell = Cell.cubic(length)
+    positions = mx.array([[1.0, 1.0, 1.0], [4.0, 1.2, 1.1], [2.0, 3.0, 5.0]])
+    term = NonbondedPotential(
+        sigma=[1.0] * 3,
+        epsilon=[0.0] * 3,
+        charges=charges,
+        cutoff=5.0,
+        coulomb_constant=coulomb_constant,
+        electrostatics="pme",
+        pme_config=PMEConfig(
+            mesh_shape=(16, 16, 16),
+            alpha=alpha,
+            real_cutoff=5.0,
+            background_policy="uniform_neutralizing_plasma",
+        ),
+    ).bind_pme_plan(cell)
+    energy, _, components = term.energy_forces_with_components(positions, cell)
+    if route != "checked":
+        expected_energy = float(energy - components["coulomb_real"])
+        zero, no_forces, no_virial = mx.array(0.0), mx.zeros((3, 3)), mx.zeros((3,))
+        pairs = mx.array([[0, 1], [0, 2], [1, 2]], dtype=mx.int32)
+
+        def direct(result):
+            return lambda *_args, **_kwargs: result
+
+        def patch(name, result):
+            monkeypatch.setattr(forcefields_module, name, direct(result))
+
+        def patch_term(name, result):
+            monkeypatch.setattr(NonbondedPotential, name, direct(result))
+
+        if route in {"pairs", "virial"}:
+            patch_term("_supports_fused_pme_direct", True)
+            kernel = "fused_parameterized_pme_direct_components"
+            patch(kernel, (zero, no_forces, zero, zero))
+            patch(f"{kernel}_virial", (zero, no_forces, zero, zero, no_virial))
+            patch("fused_pme_cutoff_correction_virial", mx.zeros((3, 3)))
+        binding = MagicMock(tile_decline_reason=None)
+        if route == "pairs":
+            result = term._runtime_energy_forces_with_components(positions, cell, pairs)
+        elif route == "virial":
+            result = term._runtime_energy_forces_with_components_virial(
+                positions, cell, pairs, masses=None, molecule_ids=None
+            )
+        elif route == "tiles":
+            patch_term("_prepare_tile_force_binding", binding)
+            patch("_tile_parameterized_pme_direct_force_only", (zero, zero, no_forces))
+            result = term._runtime_tile_energy_forces_with_components(
+                positions, cell, MagicMock()
+            )
+        else:
+            patch_term("_prepare_interaction32_force_binding", binding)
+            patch_term("_direct_energy_forces_from_binding", (zero, zero, no_forces))
+            result = term._runtime_interaction32_energy_forces_with_components(
+                positions, cell, MagicMock()
+            )
+        energy, components = result[0], result[2]
+        assert float(energy) == pytest.approx(expected_energy, abs=2.0e-6)
+    # -k pi Q^2 / (2 V alpha^2)
+    expected = -coulomb_constant * pi * sum(charges) ** 2 / (2.0 * length**3 * alpha**2)
+    assert float(components["coulomb_background"]) == pytest.approx(expected, rel=1.0e-5)
+
+
 def test_nonbonded_pme_refuses_non_finite_coulomb_constant_and_config_fields():
     valid_kwargs = {
         "sigma": [1.0, 1.0],
@@ -1475,3 +1548,30 @@ def test_nonbonded_switch_force_matches_finite_difference():
     )
 
     assert_force_matches_finite_difference(term, positions, atol=7e-3)
+
+
+@pytest.mark.parametrize("distance", [1.6, 1.85])
+def test_nonbonded_switch_matches_the_quintic_polynomial(distance):
+    """The switch is 1 - 10 x^3 + 15 x^4 - 6 x^5, which leaves no jump in the force slope."""
+
+    sigma, epsilon, switch_distance, cutoff = 1.1, 0.8, 1.5, 2.0
+    term = NonbondedPotential(
+        sigma=[sigma, sigma],
+        epsilon=[epsilon, epsilon],
+        charges=[0.0, 0.0],
+        cutoff=cutoff,
+        switch_distance=switch_distance,
+        lj_shift=False,
+    )
+
+    def reference(r):
+        ratio = (sigma / r) ** 6
+        x = (r - switch_distance) / (cutoff - switch_distance)
+        return 4.0 * epsilon * (ratio**2 - ratio) * (1.0 - 10.0 * x**3 + 15.0 * x**4 - 6.0 * x**5)
+
+    energy, forces = term.energy_forces(
+        np.array([[0.0, 0.0, 0.0], [distance, 0.0, 0.0]], dtype=np.float32)
+    )
+    slope = (reference(distance + 1.0e-5) - reference(distance - 1.0e-5)) / 2.0e-5
+    assert float(np.array(energy)) == pytest.approx(reference(distance), abs=1.0e-6)
+    np.testing.assert_allclose(np.array(forces)[:, 0], [slope, -slope], atol=1.0e-5)

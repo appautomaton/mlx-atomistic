@@ -213,3 +213,38 @@ def test_energy_forces_dlambda_fails_closed_for_non_cutoff_electrostatics():
         term.energy_forces_dlambda(
             np.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
         )
+
+
+@pytest.mark.parametrize(("lambda_lj", "lambda_coulomb"), [(0.5, 1.0), (1.0, 0.5), (0.5, 0.3)])
+@pytest.mark.parametrize("distance", [0.6, 1.1, 1.7])
+def test_soft_core_energy_and_force_match_the_published_formula(
+    distance, lambda_lj, lambda_coulomb
+):
+    """Compare with the soft-core formulas in FP64, differentiated numerically."""
+
+    epsilon, sigma, charge_product = 0.3, 1.1, 0.6 * -0.4
+
+    def reference(r):
+        shape = 0.5 * (1.0 - lambda_lj) ** 2 + (r / sigma) ** 6
+        lennard_jones = 4.0 * epsilon * lambda_lj * (1.0 / shape**2 - 1.0 / shape)
+        softened = np.sqrt(r**2 + 0.5 * (1.0 - lambda_coulomb) ** 2)
+        return lennard_jones + lambda_coulomb * charge_product / softened
+
+    term = NonbondedPotential(
+        sigma=[sigma, sigma],
+        epsilon=[epsilon, epsilon],
+        charges=[0.6, -0.4],
+        cutoff=None,
+        lj_shift=False,
+        lambda_lj=lambda_lj,
+        lambda_electrostatics=lambda_coulomb,
+    )
+    assert term.has_soft_core
+    direction = np.array([2.0, -1.0, 2.0]) / 3.0
+    positions = np.stack([np.zeros(3), distance * direction]).astype(np.float32)
+    energy, forces = term.energy_forces(positions)
+    step = 1.0e-5
+    slope = (reference(distance + step) - reference(distance - step)) / (2.0 * step)
+    assert float(np.asarray(energy)) == pytest.approx(reference(distance), rel=2.0e-5)
+    expected = np.stack([slope * direction, -slope * direction])
+    np.testing.assert_allclose(np.asarray(forces), expected, rtol=0.0, atol=3.0e-5 * abs(slope))

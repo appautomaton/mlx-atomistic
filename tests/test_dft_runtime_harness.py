@@ -2981,7 +2981,6 @@ def test_supervised_timeout_before_ready_still_kills_process_group(tmp_path):
     assert heartbeat.read_text() == stopped_value
 
 
-@pytest.mark.slow
 def test_supervised_result_requires_clean_worker_exit(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
@@ -2989,7 +2988,8 @@ def test_supervised_result_requires_clean_worker_exit(tmp_path):
         manifest_path="unused",
         gth_source="unused",
         state_root=state,
-        timeout_seconds=2.0,
+        # Neither test expects a timeout, so a loaded runner gets ample time.
+        timeout_seconds=60.0,
         worker=_result_then_crash_worker,
     )
     assert result["result"] == {"numerical_passed": True}
@@ -2997,7 +2997,6 @@ def test_supervised_result_requires_clean_worker_exit(tmp_path):
     assert result["status"] == "failed"
 
 
-@pytest.mark.slow
 def test_supervised_progress_callback_failure_still_kills_process_group(tmp_path):
     state = tmp_path / "state"
     state.mkdir()
@@ -3010,12 +3009,12 @@ def test_supervised_progress_callback_failure_still_kills_process_group(tmp_path
             manifest_path="unused",
             gth_source="unused",
             state_root=state,
-            timeout_seconds=5.0,
+            timeout_seconds=60.0,
             progress=reject_progress,
             worker=_sleeping_process_group_worker,
         )
     child_pid = int((state / "child.pid").read_text())
-    deadline = time.monotonic() + 1.0
+    deadline = time.monotonic() + 30.0
     child_alive = True
     while child_alive and time.monotonic() < deadline:
         try:
