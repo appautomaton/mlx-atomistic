@@ -40,8 +40,10 @@ The work runs in this order.
    owner reviewed the gate 8 result on 2026-12-22 and opened it by
    [an explicit waiver](./mlmm-explicit-water.md#aceff-2-resp-1) of the
    integration-order check. The gate 8 verdict stays `passed = false`.
-3. **UPET / PET with `Graph v2`.** Periodic materials and a second model
-   family.
+3. **PET-MAD with `Graph v2` (landed).** Periodic materials and a second model
+   family. `current-verified` at `cdd021c`, the sizes XS, S and M pass all
+   [gates that apply to them](./pet-mad.md#results). The term runs on its own or on
+   a fixed set of active atoms. It has no coupling to classical MM yet.
 
 BioEmu-2 beyond Chignolin proceeds in parallel because it shares none of this
 code.
@@ -91,12 +93,13 @@ a fact and does not rank or defer a port.
   against the pinned source before reusing the RESP-1 term, which keeps an
   unconverted energy unit on purpose. The earlier estimate of 20 to 40 lines
   left out the loader checks, so make a new one from the checkpoint.
-- **Next architecture, `UPET` / `PET`.** A Cartesian Transformer without
-  spherical harmonics. It needs `Graph v2`. Start parity checks on the small
-  `pet-mad-xs-v1.6.0` checkpoint. The upstream
-  [`UPETCalculator`](https://github.com/lab-cosmo/upet/blob/main/src/upet/ase/calculator.py)
-  defaults to `non_conservative=False`, so its forces and stress come from
-  energy derivatives unless a caller opts out.
+- **Third native model, [`PET-MAD` v1.6.0](./pet-mad.md) (landed).** A Cartesian
+  Transformer without spherical harmonics, in the sizes XS, S and M. It covers the
+  elements 1 to 102 and handles molecules, slabs and crystals through `Graph v2`.
+  Forces and stress are energy derivatives. The direct force and stress heads of the
+  checkpoint are dropped. The page lists the limits. Three of them matter for
+  planning. The models have no dispersion correction, the term rejects NPT, and very
+  short distances are unreliable.
 - **Baselines and unscheduled models:** Keep `AIMNet2-2025` (in
   `OpenMM-ML 1.9`) as an optional like-for-like latency benchmark and
   `OrbMol-v2` (OMol25 and OPoly26, charge and spin conditioning) as a compact
@@ -246,24 +249,31 @@ These measurements cover isolated molecules. Gate R6 recorded
 with the AceFF-2-RESP-1 weights in Low Power Mode. That is a validation run and not
 a benchmark. There is still no benchmark at normal power.
 
-### Deferred `Graph v2` and embedding notes
+### `Graph v2` and embedding notes
 
 AceFF-2.0 and AceFF-2-RESP-1 build their own graph for one isolated molecule.
 The Coulomb coupling of RESP-1 charges to a periodic environment has landed.
-Full `Graph v2`, link atoms and polarization by the environment remain open.
-`EMLE` also carries a periodic re-imaging gap on whole-protein DHFR and
-`3A x 3A` cubic scaling. When `Graph v2` opens, its contract covers:
+`Graph v2` landed with PET in `mlx_atomistic.mlip_graph`. It provides:
 
-- separate MM, ML and embedding neighbor managers
 - multi-image crystal graphs alongside a non-periodic mode
-- batch tensor semantics
-- `E_total = E_ref + E_interaction(R)` decomposition to avoid FP32
-  `0.094-0.754 kJ/mol` ULP loss at `1e4-1e5 eV`
-- explicit charge semantics, including `-(dq/dR)^T (dE/dq)` when charges
-  depend on positions, as `AceFFRespSoluteForceTerm` already does for one solute
-- bucketed NaN-safe padding that distinguishes capacity growth from
-  degree-limit rejection
-- fixed-fractional-coordinate cell and strain differentiation
+- the split `E_total = E_ref + E_interaction(R)`, which avoids an FP32
+  loss of `0.094-0.754 kJ/mol` at `1e4-1e5 eV`
+- padding in fixed steps that separates capacity growth from the rejection of
+  structures above the degree limit
+- cell and strain derivatives at fixed fractional coordinates
+
+These parts remain open:
+
+- a coupling of PET to classical MM, with separate MM, ML and embedding neighbor
+  managers
+- link atoms and polarization by the environment
+- several structures in one batch
+- a graph build on the GPU, because the present build runs on the host
+- charges that depend on positions in a periodic model, including
+  `-(dq/dR)^T (dE/dq)`, as `AceFFRespSoluteForceTerm` already does for one solute
+
+`EMLE` also carries a periodic re-imaging gap on whole-protein DHFR and
+`3A x 3A` cubic scaling.
 
 ### Try a differentiable active region
 

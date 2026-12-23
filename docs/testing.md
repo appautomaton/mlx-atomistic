@@ -88,6 +88,11 @@ uv run --locked --no-default-groups --extra prep --group test \
   python -m pytest --run-data --run-gpu tests/test_mlip.py tests/test_mlip_dhfr.py
 MLX_ENABLE_TF32=0 uv run --locked --no-default-groups --group test \
   python -m pytest --run-data --run-gpu tests/test_bioemu2_smoke.py
+# PET-MAD needs no MLX_ENABLE_TF32=0. Run one size at a time (-k size_s or -k size_m).
+uv run --locked --no-default-groups --extra prep --group test \
+  python -m pytest -rs --run-data --run-gpu tests/test_pet_metal_gates.py
+uv run --locked --no-default-groups --extra prep --group test \
+  python -m pytest -rs --run-data --run-gpu tests/test_pet_size_gates.py -k size_s
 
 # Full local reference suite including LAMMPS benchmarks (builds LAMMPS locally)
 uv run --locked --no-default-groups --group dev python -m pytest --run-reference -m reference
@@ -100,9 +105,16 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest -
 Linux CPU numerics are the routine correctness baseline. Metal is a local
 development and optimization instrument on Apple Silicon: run `--run-gpu` after
 touching Metal code paths (`metal_kernels.py`, `interaction_engine.py`,
-`dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, or
+`dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, `pet.py`, or
 `_bioemu2_model.py`), and verify that Metal fast paths match CPU results within
 declared floating-point tolerances.
+
+A Metal test that evaluates many array shapes must limit the MLX buffer cache with
+`mx.set_cache_limit` and restore the old limit in `finally`. MLX 0.33.0 rarely reuses a
+buffer for another shape, so the cache can fill the memory of the Mac. Check
+`mx.get_active_memory() + mx.get_cache_memory()`, because `mx.get_peak_memory()` leaves
+out the cache. The [PET-MAD page](./pet-mad.md#memory-with-many-different-structures)
+shows an example and the measurements.
 
 ## Dependency groups
 
