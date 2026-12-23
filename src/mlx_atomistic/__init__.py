@@ -248,6 +248,8 @@ if TYPE_CHECKING:
         normalize_nonbonded_electrostatics,
         validate_nonbonded_electrostatics,
     )
+    from mlx_atomistic.pet import PETForceTerm
+    from mlx_atomistic.pet_weights import load_pet_package
     from mlx_atomistic.pme import (
         PMEConfig,
         PMEExecutionPlan,
@@ -400,6 +402,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "PERIODIC_SCF_CHECKPOINT_KIND": ("mlx_atomistic.dft", "PERIODIC_SCF_CHECKPOINT_KIND"),
     "PERIODIC_SCF_CHECKPOINT_SCHEMA": ("mlx_atomistic.dft", "PERIODIC_SCF_CHECKPOINT_SCHEMA"),
     "PERIODIC_SCF_COMMAND_KIND": ("mlx_atomistic.dft", "PERIODIC_SCF_COMMAND_KIND"),
+    "PETForceTerm": ("mlx_atomistic.pet", "PETForceTerm"),
     "PMEConfig": ("mlx_atomistic.pme", "PMEConfig"),
     "PMEExecutionPlan": ("mlx_atomistic.pme", "PMEExecutionPlan"),
     "PMEPlanMismatchError": ("mlx_atomistic.pme", "PMEPlanMismatchError"),
@@ -533,6 +536,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "load_mdanalysis_universe": ("mlx_atomistic.trajectory_adapters", "load_mdanalysis_universe"),
     "load_npz_trajectory": ("mlx_atomistic.io", "load_npz_trajectory"),
     "load_periodic_scf_checkpoint": ("mlx_atomistic.dft", "load_periodic_scf_checkpoint"),
+    "load_pet_package": ("mlx_atomistic.pet_weights", "load_pet_package"),
     "load_prepared_mlx_artifact": ("mlx_atomistic.artifacts", "load_prepared_mlx_artifact"),
     "local_pseudopotential_forces": ("mlx_atomistic.dft", "local_pseudopotential_forces"),
     "magnetization_density": ("mlx_atomistic.dft", "magnetization_density"),
@@ -725,6 +729,7 @@ __all__ = [
     "PERIODIC_SCF_CHECKPOINT_KIND",
     "PERIODIC_SCF_CHECKPOINT_SCHEMA",
     "PERIODIC_SCF_COMMAND_KIND",
+    "PETForceTerm",
     "PMEConfig",
     "PMEExecutionPlan",
     "PMEPlanMismatchError",
@@ -838,6 +843,7 @@ __all__ = [
     "load_mdanalysis_universe",
     "load_npz_trajectory",
     "load_periodic_scf_checkpoint",
+    "load_pet_package",
     "load_prepared_mlx_artifact",
     "local_pseudopotential_forces",
     "magnetization_density",

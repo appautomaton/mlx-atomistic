@@ -52,3 +52,11 @@ P5_RELATIVE = 1e-6
 # Rotated and inverted systems are compared with the oracle at the P3 limits.
 P6_ENERGY_PER_ATOM = 1e-10  # eV/atom
 P6_FORCE = 1e-9  # eV/Angstrom, also for the net force
+
+# Gates P5 and P6 repeated through the ASE and MD interfaces, with the limits above. Both
+# interfaces store positions and cells in FP32. The structures lie on this grid and the steps
+# are powers of two, so FP32 holds every position and cell exactly. The virial and the stress
+# are also compared with the oracle at the P3 limits.
+INTERFACE_GRID = 2.0**-8  # Angstrom
+INTERFACE_FORCE_STEPS = (2.0**-10, 2.0**-11)  # Angstrom
+INTERFACE_STRAIN_STEPS = (2.0**-12, 2.0**-13)

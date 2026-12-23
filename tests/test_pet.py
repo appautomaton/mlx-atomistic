@@ -224,9 +224,10 @@ def test_only_active_atoms_enter_the_model(weights):
 
 
 def test_later_changes_of_caller_arrays_have_no_effect(weights):
-    active, pbc = np.array([0, 1, 2]), np.array([True, True, True])
-    term = PETForceTerm(weights, NUMBERS, active_indices=active, pbc=pbc, dtype=mx.float64)
-    active[:], pbc[:] = [0, 1, 3], False
+    active, pbc, numbers = np.array([0, 1, 2]), np.array([True, True, True]), NUMBERS.copy()
+    term = PETForceTerm(weights, numbers, active_indices=active, pbc=pbc, dtype=mx.float64)
+    active[:], pbc[:], numbers[:] = [0, 1, 3], False, 1
+    np.testing.assert_array_equal(term.atomic_numbers, NUMBERS)
     fresh = PETForceTerm(weights, NUMBERS, active_indices=[0, 1, 2], dtype=mx.float64)
     for value, expected in zip(results(term), results(fresh), strict=True):
         assert largest(value, expected) == 0

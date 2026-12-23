@@ -461,18 +461,28 @@ class PETForceTerm:
     other atoms get exactly zero force.
 
     A constant composition energy belongs to each element. `energy_forces` leaves it out,
-    because it would cost precision in FP32. `per_atom_energies` includes it.
+    because it would cost precision in FP32. `per_atom_energies` includes it. MD and ASE
+    report the energy without it, so their energies differ from the upstream calculator by a
+    constant for each composition. Forces, stress, and energy differences between structures
+    of one composition do not depend on it.
 
-    Each evaluation reads positions and edge counts on the host. Running it inside
-    ``mx.compile`` is an error, and so is differentiating its energy, forces, or virial with
-    MLX. `per_atom_energies` returns NumPy values, which MLX treats as constants. Use
-    `energy_forces_virial` for derivatives.
+    Each evaluation reads positions and edge counts on the host. The MD code therefore never
+    compiles this term. Running it inside ``mx.compile`` is an error, and so is
+    differentiating its energy, forces, or virial with MLX. `per_atom_energies` returns NumPy
+    values, which MLX treats as constants. Use `energy_forces_virial` for derivatives.
+
+    Attributes:
+        model: The network.
+        atomic_numbers: Atomic numbers of the complete system in atom order.
+        name: Energy component label for MD diagnostics.
     """
 
     uses_neighbor_list = False
     supports_virial = True
     analytic_virial_supported = True
     supports_npt = False
+    supports_compile = False
+    length_unit = "angstrom"
 
     def __init__(
         self,
@@ -493,7 +503,8 @@ class PETForceTerm:
             atomic_numbers: Atomic numbers of the complete system in atom order.
             active_indices: Atoms that enter the model. The default is all atoms.
             pbc: Periodicity of each axis. The default is periodic along all axes when a cell
-                is given.
+                is given. An explicit value always applies, also when ASE atoms state another
+                periodicity.
             skin: Extra radius of the neighbor graph. A larger value gives fewer rebuilds and
                 more candidate edges.
             solver: Mode of the cutoff search. See `PETModel`.
@@ -504,10 +515,11 @@ class PETForceTerm:
             ValueError: If an element is not supported or an option is invalid.
         """
 
-        numbers = np.asarray(atomic_numbers)
+        numbers = np.array(atomic_numbers)
         if numbers.ndim != 1 or not numbers.size or not np.issubdtype(numbers.dtype, np.integer):
             raise ValueError("atomic_numbers must be a nonempty vector of integers")
         self.model = PETModel(weights, solver=solver, dtype=dtype)
+        self.atomic_numbers = numbers
         self.name = name
         self._graphs = CandidateGraphManager(
             self.model.config.cutoff, skin=skin, pbc=pbc, active_indices=active_indices
@@ -623,6 +635,33 @@ class PETForceTerm:
 
         del masses
         _, forces, virial = self.energy_forces_virial(positions, cell, pairs)
+        return self._with_rigid_molecules(virial, positions, forces, molecule_ids)
+
+    def _runtime_energy_forces_with_components_virial(
+        self,
+        positions: mx.array,
+        cell: Cell | None,
+        pairs: object | None,
+        *,
+        masses: mx.array | None,
+        molecule_ids: object | None,
+    ) -> tuple[mx.array, mx.array, dict[str, mx.array], mx.array]:
+        """Return all values of one pressure diagnostic from a single model evaluation."""
+
+        del masses
+        energy, forces, virial = self.energy_forces_virial(positions, cell, pairs)
+        virial = self._with_rigid_molecules(virial, positions, forces, molecule_ids)
+        return energy, forces, {}, virial
+
+    def _with_rigid_molecules(
+        self,
+        virial: mx.array,
+        positions: np.ndarray | mx.array,
+        forces: mx.array,
+        molecule_ids: object | None,
+    ) -> mx.array:
+        """Remove the part of the virial that comes from strain inside the molecules."""
+
         if molecule_ids is None:
             return virial
         molecule = normalize_molecule_ids(molecule_ids, particle_count=self._atom_count)

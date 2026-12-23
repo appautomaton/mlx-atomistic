@@ -563,29 +563,37 @@ class MLXCalculator(_ASECalculatorBase):
                 ASE cell matches the manager's cell.
             unit_system: Physical `MDUnitSystem` describing the force terms.
                 Defaults to `PRODUCTION_MD_UNITS` (Angstrom and kJ/mol).
-            stress_method: Method used to evaluate periodic Voigt stress:
-                ``"autograd"`` differentiates with MLX through strained
-                positions and `Cell`, ``"finite_difference"`` evaluates central
-                cell strains, and ``"auto"`` uses ``"autograd"`` with a
-                central-difference fallback for non-differentiable custom
-                kernels.
+            stress_method: Method used to evaluate periodic Voigt stress.
+                ``"auto"`` takes the virial of each term that has
+                ``energy_forces_virial``, such as `PETForceTerm`. All other terms
+                use ``"autograd"`` with a central-difference fallback for
+                non-differentiable custom kernels. ``"autograd"`` differentiates
+                with MLX through strained positions and `Cell`, and
+                ``"finite_difference"`` evaluates central cell strains.
             finite_difference_strain: Dimensionless central-difference strain
                 step used when ``stress_method`` falls back to finite
                 differences.
 
         Returns:
-            A configured `MLXCalculator`.
+            A configured `MLXCalculator`. Its energy is the sum of the term
+            energies. Some ML terms leave out constant reference energies
+            there, see for example `PETForceTerm`.
 
         Raises:
             ImportError: If optional dependency ``ase`` is not installed.
             ValueError: If ``stress_method`` or ``finite_difference_strain`` is
-                invalid.
+                invalid, or if a term needs another length unit than
+                ``unit_system`` has.
         """
 
         _require_ase()
         terms = _as_force_terms(force_terms)
         resolved_units = PRODUCTION_MD_UNITS if unit_system is None else unit_system
         resolved_units.validate()
+        needs_angstrom = any(getattr(term, "length_unit", None) == "angstrom" for term in terms)
+        if needs_angstrom and resolved_units.coordinate_scale_to_angstrom != 1.0:
+            msg = f"a force term needs angstrom, not {resolved_units.coordinates} as in unit_system"
+            raise ValueError(msg)
         if stress_method not in {"auto", "autograd", "finite_difference"}:
             msg = "stress_method must be 'auto', 'autograd', or 'finite_difference'"
             raise ValueError(msg)
@@ -849,13 +857,27 @@ class MLXCalculator(_ASECalculatorBase):
             else Cell(np.asarray(cell_ang.matrix, dtype=np.float64) * ang_to_md)
         )
         pairs = self._neighbor_pairs(positions_md, cell_md)
+        for term in terms:
+            numbers = getattr(term, "atomic_numbers", None)
+            if numbers is not None and not np.array_equal(numbers, ase_atoms.numbers):
+                msg = "the atomic numbers of a force term do not match the ASE atoms"
+                raise ValueError(msg)
 
-        energy_md, forces_md = _energy_forces_from_terms(
-            positions_md,
-            terms,
-            cell=cell_md,
-            pairs=pairs,
-        )
+        method = self._config["stress_method"]
+        # `analytic_virial_tensor` is not enough here, because most terms return only the
+        # diagonal of that tensor and would lose the shear stress without an error.
+        whole, other = [], []
+        for term in terms:
+            complete = callable(getattr(term, "energy_forces_virial", None))
+            use_virial = complete and method == "auto" and "stress" in properties
+            (whole if use_virial and cell_md is not None else other).append(term)
+        results = [term.energy_forces_virial(positions_md, cell_md, pairs) for term in whole]
+        if other:
+            results.append(
+                _energy_forces_from_terms(positions_md, tuple(other), cell=cell_md, pairs=pairs)
+            )
+        energy_md = sum((result[0] for result in results[1:]), start=results[0][0])
+        forces_md = sum((result[1] for result in results[1:]), start=results[0][1])
         mx.eval(energy_md, forces_md)
         energy_ev = float(np.asarray(energy_md)) * energy_to_ev
         self.results["energy"] = energy_ev
@@ -866,28 +888,33 @@ class MLXCalculator(_ASECalculatorBase):
             if cell_md is None:
                 msg = "stress requires 3D periodic boundary conditions"
                 raise _ASEPropertyNotImplementedError(msg)
-            method = self._config["stress_method"]
-            eps = self._config["finite_difference_strain"]
-            if method == "finite_difference":
-                stress_md = self._force_terms_stress_fd(positions_md, cell_md, terms, eps)
-            elif method == "autograd":
-                stress_md = self._force_terms_stress_autograd(
-                    positions_md,
-                    cell_md,
-                    terms,
-                    pairs,
-                )
-            else:
-                try:
-                    stress_md = self._force_terms_stress_autograd(
-                        positions_md,
-                        cell_md,
-                        terms,
-                        pairs,
-                    )
-                except (RuntimeError, ValueError, TypeError):
-                    stress_md = self._force_terms_stress_fd(positions_md, cell_md, terms, eps)
+            stress_md = np.zeros(6, dtype=np.float64)
+            volume_md = abs(np.linalg.det(np.asarray(cell_md.matrix, dtype=np.float64)))
+            for _, _, virial in results[: len(whole)]:
+                # The virial is the negative strain derivative of the energy.
+                strain_derivative = -np.asarray(virial, dtype=np.float64)
+                stress_md += _symmetric_tensor_to_voigt(strain_derivative / volume_md)
+            if other:
+                stress_md += self._other_terms_stress(positions_md, cell_md, tuple(other), pairs)
             self.results["stress"] = stress_md * stress_to_ev_ang3
+
+    def _other_terms_stress(
+        self,
+        positions_md: mx.array,
+        cell_md: Cell,
+        terms: tuple[ForceTerm, ...],
+        pairs: object | None,
+    ) -> np.ndarray:
+        """Return the stress of the terms that do not supply a complete virial."""
+
+        eps = self._config["finite_difference_strain"]
+        if self._config["stress_method"] != "finite_difference":
+            try:
+                return self._force_terms_stress_autograd(positions_md, cell_md, terms, pairs)
+            except (RuntimeError, ValueError, TypeError):
+                if self._config["stress_method"] == "autograd":
+                    raise
+        return self._force_terms_stress_fd(positions_md, cell_md, terms, eps)
 
     def _calculate_periodic_dft(self, ase_atoms: Any, properties: list[str]) -> None:
         if not all(bool(flag) for flag in ase_atoms.pbc):
