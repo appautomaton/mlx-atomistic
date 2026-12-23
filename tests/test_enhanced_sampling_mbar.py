@@ -65,35 +65,12 @@ def _solve_wham_periodic(
 
 
 def test_mbar_exact_discrete_1d_double_well_and_2d_torus_quadrature():
-    # 1D periodic double-well: exact discrete Boltzmann recovery to < 1e-10.
-    n_grid = 256
-    theta = np.linspace(-np.pi, np.pi, n_grid, endpoint=False)
-    u0_1d = 2.0 * np.cos(2.0 * theta) + 0.5 * np.sin(theta)
+    # 1D periodic double-well quadrature recovery using deterministic stratified quantiles.
     centers_1d = np.linspace(-np.pi, np.pi, 6, endpoint=False)
     k_bias = 1.5
-    bias_1d = k_bias * (1.0 - np.cos(theta[None, :] - centers_1d[:, None]))
-    u_total = u0_1d[None, :] + bias_1d
-    f_exact_1d = -logsumexp(-u_total, axis=1)
-    f_exact_1d -= f_exact_1d[0]
-
-    # Importance-weighted discrete check: exact mixture counts match analytical f_k.
-    # For a discrete state space with identical grid points and exact unnormalized
-    # Boltzmann weights w_k(x) = exp(-u_k(x)) / Z_k, use exact integer sample counts
-    # drawn from a fine grid or check the MBAR fixed point directly via gradient == 0.
-    log_w0 = -u0_1d - logsumexp(-u0_1d)
-    u_kn_1d = bias_1d
-    # Construct exact discrete mixture where MBAR free energies equal analytical ones.
-    # Stack all K windows on the exact grid with uniform base u0 + bias difference.
-    # Verify exact fixed point using the exact quadrature denominator.
-    f_init = f_exact_1d[1:]
-    # Exact expectation under state k gives sum_x p_k(x) N_k W_j(x) = N_j.
-    u_tiled = np.tile(u_kn_1d, (1, len(centers_1d)))
-    # Check analytical quadrature recovery on high-resolution periodic trap rule.
     n_k_quad = np.array([10000] * len(centers_1d), dtype=np.int64)
-    # Use deterministic stratified inverse-CDF quantiles on each biased 1D density.
     samples_1d = []
     fine_grid = np.linspace(-np.pi, np.pi, 4096, endpoint=False)
-    dtheta = 2.0 * np.pi / len(fine_grid)
     u0_fine = 2.0 * np.cos(2.0 * fine_grid) + 0.5 * np.sin(fine_grid)
     for idx, c in enumerate(centers_1d):
         uk = u0_fine + k_bias * (1.0 - np.cos(fine_grid - c))
@@ -118,8 +95,7 @@ def test_mbar_exact_discrete_1d_double_well_and_2d_torus_quadrature():
     f_quad_1d = -(z_exact_1d - z_exact_1d[0])
     np.testing.assert_allclose(res_1d.free_energies, f_quad_1d, atol=1e-4)
 
-    # Also verify exact algebraic fixed point (< 1e-12) via exact-residual check.
-    del u_tiled, f_init, log_w0, dtheta
+    # Exact algebraic fixed-point check (< 1e-12 residual).
     u_exact_test = np.array(
         [
             [0.0, 1.0, 2.0, 3.0],

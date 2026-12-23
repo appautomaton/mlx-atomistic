@@ -28,7 +28,8 @@ from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K, DALTON_ANGSTROM2_PE
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "amber"
 PRMTOP = FIXTURES / "alanine-dipeptide-implicit.prmtop"
 INPCRD = FIXTURES / "alanine-dipeptide-implicit.inpcrd"
-RESULTS_DIR = Path(__file__).resolve().parent.parent / "results" / "enhanced-sampling-umbrella"
+EXPLICIT_PRMTOP = FIXTURES / "alanine-dipeptide-explicit.prmtop"
+EXPLICIT_INPCRD = FIXTURES / "alanine-dipeptide-explicit.inpcrd"
 
 
 def test_import_amber_prmtop_obc2_builds_runnable_gbsa_system(tmp_path):
@@ -92,6 +93,15 @@ def test_import_amber_prmtop_default_stays_vacuum_and_rejects_invalid_model(tmp_
         import_amber_prmtop(
             prmtop_path=no_screen,
             coords_path=INPCRD,
+            implicit_solvent="obc2",
+        )
+
+
+def test_import_amber_prmtop_obc2_rejects_periodic_topology():
+    with pytest.raises(ValueError, match="not supported for periodic AMBER topologies"):
+        import_amber_prmtop(
+            prmtop_path=EXPLICIT_PRMTOP,
+            coords_path=EXPLICIT_INPCRD,
             implicit_solvent="obc2",
         )
 
@@ -306,7 +316,6 @@ def test_alanine_gbsa_phi_umbrella_mbar_smoke_vs_openmm(tmp_path):
         else float("nan")
     )
 
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     summary = {
         "system": "alanine-dipeptide-implicit-obc2",
         "cv": "phi (4, 6, 8, 14)",
@@ -331,7 +340,7 @@ def test_alanine_gbsa_phi_umbrella_mbar_smoke_vs_openmm(tmp_path):
         "mlx_pmf_kj_mol": [None if np.isnan(v) else float(v) for v in mlx_curve],
         "omm_pmf_kj_mol": [None if np.isnan(v) else float(v) for v in omm_curve],
     }
-    (RESULTS_DIR / "alanine_gbsa_phi_umbrella_smoke.json").write_text(
+    (tmp_path / "alanine_gbsa_phi_umbrella_smoke.json").write_text(
         json.dumps(summary, indent=2) + "\n",
         encoding="utf-8",
     )

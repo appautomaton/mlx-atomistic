@@ -174,6 +174,9 @@ def import_amber_prmtop(
     topology = _read_amber_prmtop(prmtop_path)
     cached_virtual_sites = _check_unsupported_amber_records(topology)
     expect_periodic_box = _amber_has_periodic_box(topology)
+    if normalized_implicit == "obc2" and expect_periodic_box:
+        msg = "implicit_solvent='obc2' is not supported for periodic AMBER topologies"
+        raise ValueError(msg)
     positions, velocities, cell_lengths, cell_matrix = _read_amber_restart(
         coords_path,
         expect_periodic_box=expect_periodic_box,
