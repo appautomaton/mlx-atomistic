@@ -29,6 +29,41 @@ def test_as_mx_array_only_casts_existing_arrays_when_needed():
     assert converted.tolist() == [3]
 
 
+_GRID = np.arange(24.0, dtype=np.float32).reshape(4, 6)
+_REVERSED_VIEWS = {
+    "reversed vector": _GRID[0][::-1],
+    "reversed columns": _GRID[:, ::-1],
+    "every axis": np.flip(_GRID),
+    "negative step": _GRID[::-2],
+    "one reversed row": _GRID[:1][::-1],
+    "reversed transpose": _GRID.T[::-1],
+}
+
+
+@pytest.mark.parametrize("view", _REVERSED_VIEWS.values(), ids=_REVERSED_VIEWS)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.int32])
+def test_as_mx_array_accepts_negative_strides(view, dtype):
+    before = view.copy()
+    assert min(view.strides) < 0
+    result = core_module.as_mx_array(view, dtype=dtype)
+    assert result.dtype == dtype
+    assert result.shape == view.shape
+    np.testing.assert_array_equal(np.asarray(result), view)
+    np.testing.assert_array_equal(view, before)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [_GRID, _GRID.T, _GRID[::2], _GRID[:, ::3], np.broadcast_to(_GRID[0], (3, 6)), np.array(3.0)],
+    ids=["contiguous", "transpose", "row step", "column step", "broadcast", "scalar"],
+)
+def test_as_mx_array_does_not_copy_other_layouts_first(value):
+    assert core_module._without_negative_strides(value) is value
+    result = core_module.as_mx_array(value)
+    assert result.shape == value.shape
+    np.testing.assert_array_equal(np.asarray(result), value)
+
+
 @pytest.mark.parametrize("force_cpu", [True, False])
 def test_as_mx_array_selects_cpu_explicitly_or_on_missing_metal(monkeypatch, force_cpu):
     if force_cpu:

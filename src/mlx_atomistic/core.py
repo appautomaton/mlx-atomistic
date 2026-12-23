@@ -93,6 +93,18 @@ def use_cpu_device() -> None:
         mx.set_default_device(mx.Device(mx.cpu, 0))
 
 
+def _without_negative_strides(value):
+    """Copy a reversed NumPy view, which MLX cannot import, and pass on all other values.
+
+    ``np.ascontiguousarray`` is not enough. It returns a reversed axis of length one
+    unchanged, because NumPy already counts that view as contiguous.
+    """
+
+    if isinstance(value, np.ndarray) and any(stride < 0 for stride in value.strides):
+        return value.copy()
+    return value
+
+
 def as_mx_array(
     value: Sequence | np.ndarray | mx.array, *, dtype: mx.Dtype = DEFAULT_DTYPE
 ) -> mx.array:
@@ -113,6 +125,7 @@ def as_mx_array(
 
     if isinstance(value, mx.array):
         return value if value.dtype == dtype else value.astype(dtype)
+    value = _without_negative_strides(value)
     if os.environ.get("MLX_ATOMISTIC_DEVICE") == "cpu":
         use_cpu_device()
         return mx.array(value, dtype=dtype)
