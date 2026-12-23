@@ -217,8 +217,7 @@ def build_candidate_graph(
         ValueError: If an input is invalid or the density is above the edge limit.
     """
 
-    if not (np.isfinite(cutoff) and cutoff > 0 and np.isfinite(skin) and skin >= 0):
-        raise ValueError("cutoff must be positive and skin must not be negative")
+    _check_radii(cutoff, skin)
     points = _host_positions(positions)
     active = _active_atoms(active_indices, len(points))
     matrix, periodic = _host_cell(cell, pbc)
@@ -282,15 +281,21 @@ class CandidateGraphManager:
             skin: Extra radius that lets the list be reused.
             pbc: Periodicity of each axis. See `build_candidate_graph`.
             active_indices: Atoms that become nodes. See `build_candidate_graph`.
+
+        Raises:
+            ValueError: If a radius or ``pbc`` is invalid. ``active_indices`` is checked at the
+                first build, when the number of atoms is known.
         """
 
+        _check_radii(cutoff, skin)
         self.graph: CandidateGraph | None = None
         self.rebuild_count = 0
         self._options = {
             "cutoff": cutoff,
             "skin": skin,
-            "pbc": pbc,
-            "active_indices": active_indices,
+            # Copies, so later changes to the arrays of the caller have no effect.
+            "pbc": None if pbc is None else _periodic_axes(pbc),
+            "active_indices": None if active_indices is None else np.array(active_indices),
         }
 
     def update(
@@ -432,6 +437,18 @@ def edge_derivatives(
     return forces, strain
 
 
+def _check_radii(cutoff: float, skin: float) -> None:
+    if not (np.isfinite(cutoff) and cutoff > 0 and np.isfinite(skin) and skin >= 0):
+        raise ValueError("cutoff must be positive and skin must not be negative")
+
+
+def _periodic_axes(pbc: Sequence[bool]) -> np.ndarray:
+    periodic = np.array(pbc, dtype=bool)
+    if periodic.shape != (3,):
+        raise ValueError("pbc must have one value for each of the three axes")
+    return periodic
+
+
 def _host_positions(positions: np.ndarray | mx.array) -> np.ndarray:
     points = np.asarray(positions, dtype=np.float64)
     if points.ndim != 2 or points.shape[1] != 3 or not len(points):
@@ -461,9 +478,7 @@ def _host_cell(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the FP64 cell with replaced open rows, and the periodic axes."""
 
-    periodic = np.full(3, cell is not None) if pbc is None else np.asarray(pbc, dtype=bool)
-    if periodic.shape != (3,):
-        raise ValueError("pbc must have one value for each of the three axes")
+    periodic = np.full(3, cell is not None) if pbc is None else _periodic_axes(pbc)
     if not periodic.any():
         return np.eye(3), periodic
     if cell is None:

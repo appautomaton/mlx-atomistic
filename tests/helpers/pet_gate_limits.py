@@ -26,3 +26,29 @@ P2_STRESS_TENSORS = 8
 P2_ENERGY_PER_ATOM = 1e-9  # eV/atom
 P2_FORCE = 1e-8  # eV/Angstrom
 P2_STRESS = 1e-9  # eV/Angstrom^3
+
+# Gates P3 to P6 were frozen before any MLX model code existed.
+
+# Gate P3, MLX model in FP64 on the CPU against the oracle in both modes and against the
+# pet-jax values. Same rule as P2. The energy limit also holds for each single atom.
+P3_ENERGY_PER_ATOM = 1e-9  # eV/atom
+P3_FORCE = 1e-8  # eV/Angstrom
+P3_STRESS = 1e-9  # eV/Angstrom^3
+
+# Gate P4, MLX model in FP32 on the CPU against the pet-jax values, and against the
+# pet-kokkos values, which also hold single-atom energies and all nine stress components.
+P4_ENERGY_PER_ATOM = 2e-5  # eV/atom, also for each single atom of the pet-kokkos values
+P4_FORCE = 2e-3  # eV/Angstrom
+P4_STRESS = 2e-4  # eV/Angstrom^3
+
+# Gate P5, FP64 polished mode against central differences with two steps. The combination
+# (4 D(half) - D(full)) / 3 removes the leading error of both. The relative error is the
+# largest error of any component divided by the largest component of the same tensor.
+P5_FORCE_STEPS = (1e-3, 5e-4)  # Angstrom
+P5_STRAIN_STEPS = (2.5e-4, 1.25e-4)
+P5_RELATIVE = 1e-6
+
+# Gate P6, FP64 polished mode. Changes of the description must not change the result.
+# Rotated and inverted systems are compared with the oracle at the P3 limits.
+P6_ENERGY_PER_ATOM = 1e-10  # eV/atom
+P6_FORCE = 1e-9  # eV/Angstrom, also for the net force
