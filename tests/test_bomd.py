@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from mlx_atomistic.bomd import (
+    ANGSTROM_TO_BOHR,
     BOHR_TO_ANGSTROM,
     HARTREE_PER_BOHR_TO_KJ_PER_MOL_ANGSTROM,
     HARTREE_TO_KJ_PER_MOL,
@@ -57,7 +58,11 @@ def test_periodic_dft_force_term_unit_conversion_and_fd_consistency():
 
     mesh = KPointMesh((KPoint((0.0, 0.0, 0.0), coordinate_system="reduced"),))
     cfg = _fast_scf_config()
-    ref_system = PeriodicDFTSystem(cell_bohr, (8, 8, 8), pos_bohr, pseudo)
+    # Match the exact FP32-rounded cell and coordinates received by PeriodicDFTForceTerm
+    # so both solves share identical inputs and never straddle an SCF iteration boundary.
+    ref_cell_bohr = np.asarray(cell_ang.matrix, dtype=np.float64) * ANGSTROM_TO_BOHR
+    ref_pos_bohr = np.asarray(pos_ang, dtype=np.float64) * ANGSTROM_TO_BOHR
+    ref_system = PeriodicDFTSystem(ref_cell_bohr, (8, 8, 8), ref_pos_bohr, pseudo)
     ref_scf = run_periodic_scf(ref_system, cutoff_hartree=4.0, kpoint_mesh=mesh, config=cfg)
     ref_forces = periodic_scf_forces(ref_system, ref_scf)
 

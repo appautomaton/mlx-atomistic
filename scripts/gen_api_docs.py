@@ -54,6 +54,8 @@ ORDER_HINT = [
     "enhanced_sampling.cv",
     "enhanced_sampling.umbrella",
     "enhanced_sampling.mbar",
+    "enhanced_sampling.metadynamics",
+    "enhanced_sampling.bundles",
     # ML & Potentials
     "mlip",
     "mlip_graph",
