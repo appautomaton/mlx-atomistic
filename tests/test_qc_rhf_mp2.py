@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+import mlx_atomistic.qc._mp2_metal as _mp2_metal
 from mlx_atomistic._ozaki import metal as ozaki_metal
 from mlx_atomistic._ozaki.packing import Panel, squared_norm_bound
 from mlx_atomistic._ozaki.policy import MODULI, SLAB_K, Hardware, choose_prefix
@@ -900,14 +901,14 @@ def test_ozaki_gpu_parity_h2o_with_screened_tails(ozaki_gpu, target_prefix):
 
 
 @pytest.mark.gpu
-def test_ozaki_and_mlx_fp32_gpu_edge_shapes_multistripe_and_multislab(ozaki_gpu):
+def test_ozaki_and_mlx_fp32_gpu_edge_shapes_multistripe_and_multislab(ozaki_gpu, monkeypatch):
     rng = np.random.default_rng(77)
 
-    # Edge cases: n_virt=1, n_occ_active=1, odd/tail blocks, and multi-tile n_virt > 16.
+    # Edge cases: n_virt=1, n_occ_active=1, odd n_aux (7, 65), tail blocks, n_virt > 16.
     for n_occ, n_virt, n_aux, bs in (
-        (1, 1, 32, 1),
+        (1, 1, 7, 1),
         (3, 1, 32, 2),
-        (1, 19, 64, 1),
+        (1, 19, 65, 1),
         (9, 45, 256, 4),
     ):
         n_ao = n_occ + n_virt
@@ -959,6 +960,19 @@ def test_ozaki_and_mlx_fp32_gpu_edge_shapes_multistripe_and_multislab(ozaki_gpu)
         assert abs(r_fp32.opposite_spin_energy - r_cpu.opposite_spin_energy) <= 1e-5
         assert abs(r_fp32.same_spin_energy - r_cpu.same_spin_energy) <= 1e-5
         assert abs(r_fp32.correlation_energy - r_cpu.correlation_energy) <= 1e-5
+
+    # Verify the not-use_mpp fallback routes through exact matmul_fp32 without TF32 drift.
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(_mp2_metal, "_supports_mpp_fp32", lambda: False)
+        r_fp32_fb = run_rimp2(
+            rhf_syn,
+            b_tensor=b_raw,
+            config=RIMP2Config(backend="mlx_fp32", block_size=bs),
+        )
+    assert all(info.route == "gpu_fp32" for info in r_fp32_fb.gemm_info)
+    assert abs(r_fp32_fb.opposite_spin_energy - r_cpu.opposite_spin_energy) <= 1e-5
+    assert abs(r_fp32_fb.same_spin_energy - r_cpu.same_spin_energy) <= 1e-5
+    assert abs(r_fp32_fb.correlation_energy - r_cpu.correlation_energy) <= 1e-5
 
     # Genuine multi-stripe execution for both Route A and Route B.
     b_iap = np.ascontiguousarray(b_raw[:, :n_occ, n_occ:].transpose(1, 2, 0))
