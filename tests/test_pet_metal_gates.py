@@ -1,15 +1,19 @@
 """PET gates P7 to P9 on Metal.
 
-They need the pinned checkpoint, ``--run-data``, ``--run-gpu`` and ``MLX_ENABLE_TF32=0``. Gate
-P9 also needs the MAD-1.6 test set. The limits are in ``tests/helpers/pet_gate_limits.py`` and
-were frozen before the first run. Run with ``-s`` to print the measured values and with ``-rs``
-to list skipped gates, because a skipped gate is not a pass. P8 saves its energies in the
-temporary folder of pytest. The tests of the statistics run by default.
+They need the pinned checkpoint, ``--run-data`` and ``--run-gpu``. Gate P9 also needs the MAD-1.6
+test set. PET avoids TF32 itself, so the gates hold with and without ``MLX_ENABLE_TF32=0``. The
+limits are in ``tests/helpers/pet_gate_limits.py`` and were frozen before the first run. Run with
+``-s`` to print the measured values and with ``-rs`` to list skipped gates, because a skipped
+gate is not a pass. P8 saves its energies in the temporary folder of pytest. The tests of the
+statistics run by default.
 """
 
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
+import sys
 import time
 from collections import defaultdict
 
@@ -18,7 +22,7 @@ import numpy as np
 import pytest
 from scipy.stats import linregress
 
-from mlx_atomistic._metal_precision import _metal_requires_block_matmul
+from mlx_atomistic._metal_precision import _uses_block_matmul, matmul_fp32
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import SimulationConfig, simulate_nve
 from mlx_atomistic.pet import PETForceTerm
@@ -26,7 +30,7 @@ from mlx_atomistic.pet_weights import load_pet_checkpoint
 from mlx_atomistic.tensornet2 import EV_TO_KJ_MOL_CODATA
 from mlx_atomistic.units import BOLTZMANN_CONSTANT_KJ_MOL_K
 from tests.helpers import pet_gate_limits as limits
-from tests.helpers.metal import metal_device, require_strict_fp32
+from tests.helpers.metal import metal_device
 from tests.helpers.pet_statistics import fit_drift, mean_with_interval, read_labeled
 from tests.test_pet_gates import (
     ROOT,
@@ -59,11 +63,12 @@ def clock():
 
 @pytest.fixture
 def metal(monkeypatch):
-    """Run the whole test on Metal with full FP32 matrix products."""
-    require_strict_fp32()
+    """Run the whole test on Metal."""
     with metal_device(monkeypatch):
         assert mx.default_device() == mx.gpu
-        assert not _metal_requires_block_matmul()
+        # MLX reads the variable once, so this shows the mode of the whole process.
+        assert not (_uses_block_matmul() and os.environ.get("MLX_ENABLE_TF32") == "0")
+        print(f"\nMLX rounds plain matrix products to TF32: {_uses_block_matmul()}")
         yield
 
 
@@ -153,6 +158,50 @@ def test_reader_keeps_the_requested_order(tmp_path):
 
 
 # --- P7 -------------------------------------------------------------------------------------
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [1, 17, 32, 33, 129])
+def test_attention_products_stay_in_fp32(metal, tokens):
+    """Check the products of attention and their gradients against FP64."""
+    arrays = np.random.default_rng(tokens).standard_normal((4, 6, 8, tokens, 32))
+    query, key, value, factor = arrays.astype(np.float32)
+
+    def total(query, key, value):
+        scores = matmul_fp32(query, key.swapaxes(-1, -2))
+        return mx.sum(mx.array(factor) * matmul_fp32(scores, value))
+
+    inputs = [mx.array(array) for array in (query, key, value)]
+    _, gradients = mx.value_and_grad(total, argnums=(0, 1, 2))(*inputs)
+    query, key, value, factor = (array.astype(np.float64) for array in (query, key, value, factor))
+    scores = query @ key.swapaxes(-1, -2)
+    outer = factor @ value.swapaxes(-1, -2)
+    expected = (outer @ key, outer.swapaxes(-1, -2) @ query, scores.swapaxes(-1, -2) @ factor)
+    # TF32 keeps 10 bits, so its errors are near 1e-3.
+    for found, exact in zip(gradients, expected, strict=True):
+        assert largest(found, exact) < 5e-6 * np.abs(exact).max()
+
+
+@pytest.mark.data
+@pytest.mark.gpu
+def test_gate_p7_with_default_matrix_products():
+    """Repeat the P7 gates in a process without ``MLX_ENABLE_TF32``, as users start MLX."""
+    if not XS_FILE.is_file():
+        pytest.skip("pet-mad-xs-v1.6.0.ckpt is not installed")
+    environment = {key: value for key, value in os.environ.items() if key != "MLX_ENABLE_TF32"}
+    options = ["-s", "-rs", "-p", "no:cacheprovider", "--run-data", "--run-gpu"]
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", *options, "-k", "gate_p7 and not default", __file__],
+        cwd=ROOT,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=limits.GATE_SECONDS,
+        check=False,
+    )
+    print(result.stdout)
+    assert result.returncode == 0, result.stderr
+    assert "4 passed" in result.stdout or "3 passed, 1 skipped" in result.stdout
 
 
 @pytest.mark.data

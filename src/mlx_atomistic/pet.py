@@ -4,10 +4,9 @@ Every size and cutoff of a PET model comes from the settings stored in its check
 implementation serves all model sizes. `PETModel` is the network, and `PETForceTerm` connects
 it to the MD code.
 
-On Metal, start Python with ``MLX_ENABLE_TF32=0``. By default, MLX rounds the inputs of matrix
-products on some GPUs, and the attention of this model then loses accuracy. In a test
-on 12 structures, the errors reached 2.1e-3 eV/atom and 0.012 eV/Angstrom. The CPU is not
-affected.
+By default, MLX rounds the inputs of matrix products on some Apple GPUs (TF32). This model avoids
+that rounding, so ``MLX_ENABLE_TF32=0`` is not needed. With the rounding, the energies of 12 test
+structures had errors of up to 2.1e-3 eV/atom.
 
 The energy depends on geometry through the edge vectors alone. Each atom first gets its own
 cutoff, which holds a set number of neighbors. An edge is kept if it is shorter than the mean
@@ -24,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic._metal_precision import linear_fp32
+from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 from mlx_atomistic.core import Cell
 from mlx_atomistic.mlip_graph import (
     CAPACITY_BUCKETS,
@@ -409,8 +408,8 @@ class PETModel:
         mixed = self._linear(f"{name}.input_linear", tokens)
         mixed = mixed.reshape(atoms, length, 3, config.num_heads, config.head_width)
         query, key, value = mixed.transpose(2, 0, 3, 1, 4)
-        scores = config.attention_scale * (query @ key.swapaxes(-1, -2)) + bias
-        joined = (mx.softmax(scores, axis=-1) @ value).swapaxes(1, 2)
+        scores = config.attention_scale * matmul_fp32(query, key.swapaxes(-1, -2)) + bias
+        joined = matmul_fp32(mx.softmax(scores, axis=-1), value).swapaxes(1, 2)
         return self._linear(f"{name}.output_linear", joined.reshape(tokens.shape))
 
     def _readout(self, side: str, features: mx.array) -> mx.array:
