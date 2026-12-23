@@ -74,6 +74,11 @@ ORDER_HINT = [
     "dft.periodic_optimization",
     "dft.periodic_phonons",
     "dft.scf",
+    # Quantum Chemistry
+    "qc.molecule",
+    "qc.integrals",
+    "qc.rhf",
+    "qc.mp2",
     # Preparation & Integrations
     "runtime",
     "ase",
@@ -85,6 +90,7 @@ SECTION_ORDER = (
     "Core & MD",
     "ML & Potentials",
     "Periodic & Molecular DFT",
+    "Quantum Chemistry",
     "Preparation & Integrations",
 )
 
@@ -420,6 +426,8 @@ def section_for(short: str) -> str:
         return "ML & Potentials"
     if short == "dft" or short.startswith("dft."):
         return "Periodic & Molecular DFT"
+    if short == "qc" or short.startswith("qc."):
+        return "Quantum Chemistry"
     if short in _PREP_INTEGRATION_MODULES:
         return "Preparation & Integrations"
     return "Core & MD"
