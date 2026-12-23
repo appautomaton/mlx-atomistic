@@ -6,7 +6,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+import mlx.core as mx
 import numpy as np
+
+from mlx_atomistic._artifact_identity import canonical_json_bytes, sha256_bytes
+from mlx_atomistic.dft._periodic_models import (
+    PeriodicDFTSystem,
+    PeriodicSCFConfig,
+    PeriodicSCFResult,
+    _eigensolve_provenance,
+)
+from mlx_atomistic.dft.kpoints import KPointMesh
+from mlx_atomistic.dft.periodic_forces import PeriodicForceResult, periodic_scf_forces
+from mlx_atomistic.dft.periodic_scf import run_periodic_scf
+from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
 
 def _fingerprint(value: str, name: str) -> str:
@@ -265,4 +278,338 @@ def compare_periodic_convergence(
         check=check,
         metrics=result,
         passed=all(metric.passed for metric in result),
+    )
+
+
+DEFAULT_CUTOFF_CONVERGENCE_CRITERIA: tuple[PeriodicConvergenceCriterion, ...] = (
+    PeriodicConvergenceCriterion("energy_hartree_per_atom", 1.0e-3),
+    PeriodicConvergenceCriterion("force_max_abs_difference_hartree_per_bohr", 1.0e-3),
+)
+
+
+def _validated_cutoffs(cutoffs_hartree: Sequence[float]) -> tuple[float, ...]:
+    if not isinstance(cutoffs_hartree, Sequence) or isinstance(
+        cutoffs_hartree,
+        (str, bytes),
+    ):
+        msg = "cutoffs_hartree must be a non-empty sequence of positive cutoffs"
+        raise TypeError(msg)
+    if not cutoffs_hartree:
+        msg = "cutoffs_hartree must be non-empty"
+        raise ValueError(msg)
+    parsed: list[float] = []
+    for raw in cutoffs_hartree:
+        if isinstance(raw, bool) or not isinstance(
+            raw,
+            (int, float, np.integer, np.floating),
+        ):
+            msg = "cutoffs_hartree entries must be finite positive numbers"
+            raise ValueError(msg)
+        value = float(raw)
+        if not np.isfinite(value) or value <= 0.0:
+            msg = "cutoffs_hartree entries must be finite positive numbers"
+            raise ValueError(msg)
+        parsed.append(value)
+    if len(set(parsed)) != len(parsed):
+        msg = "cutoffs_hartree must contain unique cutoff values"
+        raise ValueError(msg)
+    return tuple(sorted(parsed))
+
+
+def _validated_ladder_criteria(
+    criteria: Sequence[PeriodicConvergenceCriterion] | None,
+) -> tuple[PeriodicConvergenceCriterion, ...]:
+    if criteria is None:
+        return DEFAULT_CUTOFF_CONVERGENCE_CRITERIA
+    if not isinstance(criteria, Sequence) or isinstance(criteria, (str, bytes)):
+        msg = "criteria must be a sequence of PeriodicConvergenceCriterion values"
+        raise TypeError(msg)
+    parsed = tuple(criteria)
+    if not parsed or any(
+        not isinstance(item, PeriodicConvergenceCriterion) for item in parsed
+    ):
+        msg = "criteria must contain at least one PeriodicConvergenceCriterion"
+        raise ValueError(msg)
+    names = tuple(item.observable for item in parsed)
+    if len(set(names)) != len(names):
+        msg = "criteria must name unique observables"
+        raise ValueError(msg)
+    return parsed
+
+
+def _ladder_runtime_fingerprint() -> str:
+    payload = {
+        "schema": "mlx-atomistic.periodic-convergence-runtime.v1",
+        "mlx_version": getattr(mx, "__version__", "unknown"),
+        "default_device": str(mx.default_device()),
+        "eigensolve": _eigensolve_provenance(),
+    }
+    return sha256_bytes(canonical_json_bytes(payload))
+
+
+def _ladder_calculation_fingerprint(
+    *,
+    source_fingerprint: str,
+    runtime_fingerprint: str,
+    cutoff_hartree: float,
+    kpoint_mesh: KPointMesh,
+    n_bands: int | None,
+    config: PeriodicSCFConfig | None,
+    xc_functional: ExchangeCorrelationFunctional | None,
+    ewald_tolerance: float,
+) -> str:
+    scf_config = PeriodicSCFConfig() if config is None else config
+    payload = {
+        "schema": "mlx-atomistic.periodic-cutoff-ladder-point.v1",
+        "source_fingerprint": source_fingerprint,
+        "runtime_fingerprint": runtime_fingerprint,
+        "cutoff_hartree": float(cutoff_hartree),
+        "kpoint_mesh": kpoint_mesh.to_dict(),
+        "n_bands": None if n_bands is None else int(n_bands),
+        "xc_name": (
+            "default"
+            if xc_functional is None
+            else str(getattr(xc_functional, "name", type(xc_functional).__name__))
+        ),
+        "max_iterations": scf_config.max_iterations,
+        "density_tolerance": scf_config.density_tolerance,
+        "energy_tolerance": scf_config.energy_tolerance,
+        "orbital_tolerance": scf_config.orbital_tolerance,
+        "mixer": scf_config.mixer,
+        "mixing_beta": scf_config.mixing_beta,
+        "ewald_tolerance": float(ewald_tolerance),
+    }
+    return sha256_bytes(canonical_json_bytes(payload))
+
+
+@dataclass(frozen=True)
+class CutoffLadderResult:
+    """Plane-wave kinetic cutoff convergence ladder against the highest cutoff.
+
+    Attributes:
+        cutoffs_hartree: Evaluated plane-wave cutoffs in ascending Hartree order.
+        reference_cutoff_hartree: Highest cutoff used as the convergence check.
+        energies_hartree: Converged total energies aligned with
+            ``cutoffs_hartree``.
+        forces_hartree_per_bohr: Read-only ``(n_ions, 3)`` float64 force arrays
+            aligned with ``cutoffs_hartree``.
+        points: Source-bound `PeriodicConvergencePoint` records aligned with
+            ``cutoffs_hartree``.
+        comparisons: `PeriodicConvergenceReport` comparisons of each lower
+            cutoff against ``reference_cutoff_hartree``.
+        criteria: Convergence criteria evaluated across the ladder.
+        passed_by_cutoff: Immutable mapping from each cutoff in
+            ``cutoffs_hartree`` to whether its comparison passed (the reference
+            cutoff maps to ``True``).
+        scf_results: Converged `PeriodicSCFResult` instances per cutoff.
+        force_results: Evaluated `PeriodicForceResult` instances per cutoff.
+    """
+
+    cutoffs_hartree: tuple[float, ...]
+    reference_cutoff_hartree: float
+    energies_hartree: tuple[float, ...]
+    forces_hartree_per_bohr: tuple[np.ndarray, ...]
+    points: tuple[PeriodicConvergencePoint, ...]
+    comparisons: tuple[PeriodicConvergenceReport, ...]
+    criteria: tuple[PeriodicConvergenceCriterion, ...]
+    passed_by_cutoff: Mapping[float, bool]
+    scf_results: tuple[PeriodicSCFResult, ...]
+    force_results: tuple[PeriodicForceResult, ...]
+
+    def __post_init__(self) -> None:
+        readonly_forces = []
+        for force in self.forces_hartree_per_bohr:
+            arr = np.array(force, dtype=np.float64, copy=True)
+            arr.setflags(write=False)
+            readonly_forces.append(arr)
+        object.__setattr__(self, "forces_hartree_per_bohr", tuple(readonly_forces))
+        object.__setattr__(
+            self,
+            "passed_by_cutoff",
+            MappingProxyType(
+                {float(key): bool(value) for key, value in self.passed_by_cutoff.items()}
+            ),
+        )
+
+    @property
+    def first_converged_cutoff_hartree(self) -> float | None:
+        """Return the lowest non-reference cutoff passing all criteria, or ``None``."""
+
+        for report in self.comparisons:
+            if report.passed:
+                return float(report.baseline.parameter_value)
+        return None
+
+    def to_dict(self) -> dict[str, object]:
+        """Return a JSON-safe summary of the cutoff convergence ladder."""
+
+        return {
+            "cutoffs_hartree": list(self.cutoffs_hartree),
+            "reference_cutoff_hartree": self.reference_cutoff_hartree,
+            "energies_hartree": list(self.energies_hartree),
+            "forces_hartree_per_bohr": [arr.tolist() for arr in self.forces_hartree_per_bohr],
+            "points": [point.to_dict() for point in self.points],
+            "comparisons": [report.to_dict() for report in self.comparisons],
+            "criteria": [criterion.to_dict() for criterion in self.criteria],
+            "passed_by_cutoff": {
+                str(cutoff): passed for cutoff, passed in self.passed_by_cutoff.items()
+            },
+            "first_converged_cutoff_hartree": self.first_converged_cutoff_hartree,
+        }
+
+
+def run_cutoff_convergence_ladder(
+    system: PeriodicDFTSystem,
+    *,
+    cutoffs_hartree: Sequence[float],
+    kpoint_mesh: KPointMesh,
+    criteria: Sequence[PeriodicConvergenceCriterion] | None = None,
+    n_bands: int | None = None,
+    config: PeriodicSCFConfig | None = None,
+    xc_functional: ExchangeCorrelationFunctional | None = None,
+    ewald_tolerance: float = 1.0e-10,
+) -> CutoffLadderResult:
+    """Run periodic SCF and analytic forces across a plane-wave cutoff ladder.
+
+    Evaluates `run_periodic_scf` and `periodic_scf_forces` at each unique
+    cutoff in ascending order, then compares every cutoff below
+    ``max(cutoffs_hartree)`` against the highest-cutoff reference through
+    `compare_periodic_convergence`.
+
+    Args:
+        system: Periodic DFT system with GTH or UPF pseudopotentials.
+        cutoffs_hartree: Non-empty sequence of unique positive kinetic cutoffs
+            in Hartree.
+        kpoint_mesh: Weighted reduced-coordinate k-point mesh.
+        criteria: Optional sequence of `PeriodicConvergenceCriterion` tolerances.
+            Defaults to 1e-3 Ha/atom energy and 1e-3 Ha/bohr max-abs force
+            difference criteria.
+        n_bands: Optional computed band count forwarded to `run_periodic_scf`.
+            Defaults to ``None``.
+        config: Optional `PeriodicSCFConfig` forwarded to `run_periodic_scf`.
+            Defaults to ``None``.
+        xc_functional: Optional exchange-correlation functional forwarded to
+            `run_periodic_scf`. Defaults to ``None``.
+        ewald_tolerance: Real/reciprocal Ewald truncation target forwarded to
+            `periodic_scf_forces`. Defaults to ``1e-10``.
+
+    Returns:
+        A `CutoffLadderResult` containing per-cutoff energies, forces,
+        source-bound points, convergence reports, and pass/fail status.
+
+    Raises:
+        TypeError: If ``system``, ``kpoint_mesh``, ``cutoffs_hartree``, or
+            ``criteria`` has an unsupported type.
+        ValueError: If cutoffs or criteria are invalid, or if any SCF step
+            fails to converge before force evaluation.
+    """
+
+    if not isinstance(system, PeriodicDFTSystem):
+        msg = "system must be a PeriodicDFTSystem"
+        raise TypeError(msg)
+    if not isinstance(kpoint_mesh, KPointMesh):
+        msg = "kpoint_mesh must be a KPointMesh"
+        raise TypeError(msg)
+    if (
+        isinstance(ewald_tolerance, bool)
+        or not isinstance(ewald_tolerance, (int, float, np.integer, np.floating))
+        or not np.isfinite(float(ewald_tolerance))
+        or float(ewald_tolerance) <= 0.0
+    ):
+        msg = "ewald_tolerance must be finite and positive"
+        raise ValueError(msg)
+    cutoffs = _validated_cutoffs(cutoffs_hartree)
+    resolved_criteria = _validated_ladder_criteria(criteria)
+
+    source_fp = system.fingerprint
+    runtime_fp = _ladder_runtime_fingerprint()
+
+    scf_results: list[PeriodicSCFResult] = []
+    force_results: list[PeriodicForceResult] = []
+    energies: list[float] = []
+    forces_list: list[np.ndarray] = []
+
+    for cutoff in cutoffs:
+        scf = run_periodic_scf(
+            system,
+            cutoff_hartree=cutoff,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=n_bands,
+            config=config,
+            xc_functional=xc_functional,
+        )
+        force = periodic_scf_forces(
+            system,
+            scf,
+            ewald_tolerance=ewald_tolerance,
+        )
+        scf_results.append(scf)
+        force_results.append(force)
+        energies.append(float(scf.total_energy))
+        forces_list.append(np.asarray(force.forces, dtype=np.float64))
+
+    ref_forces = forces_list[-1]
+    ion_count = float(system.ion_count)
+    points: list[PeriodicConvergencePoint] = []
+    for cutoff, energy, force_arr, force_res in zip(
+        cutoffs,
+        energies,
+        forces_list,
+        force_results,
+        strict=True,
+    ):
+        diff = force_arr - ref_forces
+        max_abs_diff = float(np.max(np.abs(diff)))
+        rms_diff = float(np.sqrt(np.mean(diff * diff)))
+        calc_fp = _ladder_calculation_fingerprint(
+            source_fingerprint=source_fp,
+            runtime_fingerprint=runtime_fp,
+            cutoff_hartree=cutoff,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=n_bands,
+            config=config,
+            xc_functional=xc_functional,
+            ewald_tolerance=ewald_tolerance,
+        )
+        points.append(
+            PeriodicConvergencePoint(
+                parameter_value=cutoff,
+                calculation_fingerprint=calc_fp,
+                source_fingerprint=source_fp,
+                runtime_fingerprint=runtime_fp,
+                observables={
+                    "total_energy_hartree": energy,
+                    "energy_hartree_per_atom": energy / ion_count,
+                    "max_force_hartree_per_bohr": float(force_res.max_force),
+                    "force_max_abs_difference_hartree_per_bohr": max_abs_diff,
+                    "force_rms_difference_hartree_per_bohr": rms_diff,
+                },
+            )
+        )
+
+    reference_point = points[-1]
+    comparisons: list[PeriodicConvergenceReport] = []
+    passed_by_cutoff: dict[float, bool] = {}
+    for cutoff, point in zip(cutoffs[:-1], points[:-1], strict=True):
+        report = compare_periodic_convergence(
+            "cutoff_hartree",
+            point,
+            reference_point,
+            resolved_criteria,
+        )
+        comparisons.append(report)
+        passed_by_cutoff[cutoff] = report.passed
+    passed_by_cutoff[cutoffs[-1]] = True
+
+    return CutoffLadderResult(
+        cutoffs_hartree=cutoffs,
+        reference_cutoff_hartree=cutoffs[-1],
+        energies_hartree=tuple(energies),
+        forces_hartree_per_bohr=tuple(forces_list),
+        points=tuple(points),
+        comparisons=tuple(comparisons),
+        criteria=resolved_criteria,
+        passed_by_cutoff=passed_by_cutoff,
+        scf_results=tuple(scf_results),
+        force_results=tuple(force_results),
     )

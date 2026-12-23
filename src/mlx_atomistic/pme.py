@@ -517,6 +517,29 @@ class PMEDiagnostics:
 
 
 @dataclass(frozen=True)
+class PMEReciprocalGrids:
+    """Reciprocal-space PME mesh arrays for inspection and diagnostics.
+
+    Attributes:
+        charge_grid: Real-space B-spline assigned charge grid with shape
+            ``(nx, ny, nz)``.
+        structure_factor_k: Complex 3D FFT of ``charge_grid`` with shape
+            ``(nx, ny, nz)``.
+        influence_k: Reciprocal influence function on the FFT grid with shape
+            ``(nx, ny, nz)``.
+        potential_grid: Real-space electrostatic potential on the mesh with
+            shape ``(nx, ny, nz)``, normalized so
+            ``0.5 * mx.sum(charge_grid * potential_grid)`` equals the
+            reciprocal-space Coulomb energy before self-energy subtraction.
+    """
+
+    charge_grid: mx.array
+    structure_factor_k: mx.array
+    influence_k: mx.array
+    potential_grid: mx.array
+
+
+@dataclass(frozen=True)
 class PMEDirectSpacePolicyReport:
     """Execution policy selected for PME real/direct-space evaluation."""
 
@@ -1528,6 +1551,91 @@ def pme_coulomb_reciprocal_space_energy_forces(
     return (
         energy if energy.dtype == mx.float32 else energy.astype(mx.float32),
         forces if forces.dtype == mx.float32 else forces.astype(mx.float32),
+    )
+
+
+def pme_coulomb_reciprocal_grids(
+    positions: mx.array,
+    charges: mx.array,
+    cell: Cell,
+    config: PMEConfig | None = None,
+    *,
+    coulomb_constant: float = 1.0,
+    plan: PMEExecutionPlan | None = None,
+) -> PMEReciprocalGrids:
+    """Compute the 3D reciprocal-space PME mesh arrays for inspection.
+
+    The returned ``potential_grid`` uses the same FFT normalization as
+    `pme_coulomb_reciprocal_space_energy_forces`, so
+    ``0.5 * mx.sum(grids.charge_grid * grids.potential_grid)`` reproduces the
+    reciprocal-space Coulomb energy prior to self-energy and plasma corrections.
+
+    Args:
+        positions: Atomic coordinates with shape ``(n_atoms, 3)``.
+        charges: Per-atom partial charges with shape ``(n_atoms,)``.
+        cell: Periodic orthorhombic `Cell`.
+        config: PME mesh and splitting parameters. Defaults to ``None``, which
+            uses ``plan.config`` when ``plan`` is provided or default
+            `PMEConfig` settings otherwise.
+        coulomb_constant: Coulomb prefactor in the configured unit system.
+            Defaults to ``1.0``.
+        plan: Optional reusable fixed-cell execution plan. When provided, its
+            precomputed influence grid is validated and reused. Defaults to
+            ``None``.
+
+    Returns:
+        A `PMEReciprocalGrids` bundle containing ``charge_grid``,
+        ``structure_factor_k``, ``influence_k``, and ``potential_grid``.
+
+    Raises:
+        TypeError: If ``config`` or ``plan`` has an unsupported type.
+        ValueError: If inputs, cell geometry, Coulomb constant, or charge
+            policy are invalid.
+    """
+
+    resolved_config = _resolve_evaluation_config(config, plan)
+    resolved_coulomb = _validate_coulomb_constant(coulomb_constant)
+    wrapped_positions, charges_mx, _cell_lengths_mx, cell_lengths_np = _validate_inputs_mx(
+        positions,
+        charges,
+        cell,
+        charge_tolerance=resolved_config.charge_tolerance,
+        background_policy=resolved_config.background_policy,
+    )
+    charge_grid = assign_charges_bspline(
+        wrapped_positions,
+        charges_mx,
+        cell,
+        resolved_config.mesh_shape,
+        assignment_order=resolved_config.assignment_order,
+    )
+    if plan is not None:
+        execution_plan = _acquire_execution_plan(
+            cell,
+            config=resolved_config,
+            coulomb_constant=resolved_coulomb,
+            plan=plan,
+        )
+        influence_k = execution_plan.influence
+    else:
+        influence_k, _, _ = _influence_function_mx(
+            cell_lengths_np,
+            resolved_config.mesh_shape,
+            alpha=resolved_config.alpha,
+            coulomb_constant=resolved_coulomb,
+            deconvolve_assignment=resolved_config.deconvolve_assignment,
+            assignment_order=resolved_config.assignment_order,
+        )
+    structure_factor_k = mx.fft.fftn(charge_grid)
+    grid_size = float(np.prod(resolved_config.mesh_shape, dtype=np.int64))
+    potential_grid = (
+        mx.real(mx.fft.ifftn(influence_k * structure_factor_k)) * grid_size
+    ).astype(mx.float32)
+    return PMEReciprocalGrids(
+        charge_grid=charge_grid.astype(mx.float32),
+        structure_factor_k=structure_factor_k,
+        influence_k=influence_k.astype(mx.float32),
+        potential_grid=potential_grid,
     )
 
 
