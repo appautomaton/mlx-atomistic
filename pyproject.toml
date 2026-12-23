@@ -62,7 +62,6 @@ notebook = [
 ]
 prep = [
   "gemmi>=0.7",
-  "parmed>=4,<5",
   "rdkit>=2026.3.1",
 ]
 viz = [

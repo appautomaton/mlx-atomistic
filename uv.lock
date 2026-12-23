@@ -1099,7 +1099,6 @@ notebook = [
 ]
 prep = [
     { name = "gemmi" },
-    { name = "parmed" },
     { name = "rdkit" },
 ]
 viz = [
@@ -1146,7 +1145,6 @@ requires-dist = [
     { name = "nglview", marker = "extra == 'viz'", specifier = ">=4.0.1" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", marker = "extra == 'viz'", specifier = ">=2.2" },
-    { name = "parmed", marker = "extra == 'prep'", specifier = ">=4,<5" },
     { name = "plotly", marker = "extra == 'viz'", specifier = ">=5.24" },
     { name = "prolif", marker = "extra == 'viz'", specifier = ">=2.1.0" },
     { name = "py3dmol", marker = "extra == 'viz'", specifier = ">=2.4" },
@@ -1439,12 +1437,6 @@ sdist = { url = "https://files.pythonhosted.org/packages/70/6f/3dd4940bbe001c06a
 wheels = [
     { url = "https://files.pythonhosted.org/packages/ef/af/4fbc8cab944db5d21b7e2a5b8e9211a03a79852b1157e2c102fcc61ac440/pandocfilters-1.5.1-py2.py3-none-any.whl", hash = "sha256:93be382804a9cdb0a7267585f157e5d1731bbe5545a85b268d6f5fe6232de2bc", size = 8663, upload-time = "2024-01-18T20:08:11.28Z" },
 ]
-
-[[package]]
-name = "parmed"
-version = "4.3.1"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a0/f5/65d3c930767aece106b97443eda3a37de8b9e6a183b7d999a670b50c161f/parmed-4.3.1.tar.gz", hash = "sha256:1f26bfcad2d9e1344fda343fe0199fd36ae9a02f64669010bf47e30f9ce0918c", size = 20197667, upload-time = "2026-02-04T21:08:21.086Z" }
 
 [[package]]
 name = "parso"

@@ -151,7 +151,8 @@ def test_mlx_prep_import_and_dependency_report():
     from mlx_atomistic.prep.prepare import MissingPrepDependencyError
 
     status = mlx_atomistic.prep.optional_prep_dependency_status()
-    assert {"gemmi", "parmed", "rdkit"} <= set(status)
+    assert {"gemmi", "rdkit"} <= set(status)
+    assert "parmed" not in status
     assert "openmm" not in status
     assert "pdbfixer" not in status
     if not all(status.values()):

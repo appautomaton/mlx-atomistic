@@ -90,7 +90,6 @@ COVALENT_RADII = {
 
 PRODUCTION_PREP_IMPORTS = {
     "gemmi": "Gemmi",
-    "parmed": "ParmEd",
     "rdkit": "RDKit",
 }
 
