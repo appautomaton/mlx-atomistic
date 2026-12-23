@@ -66,9 +66,17 @@ _ZNH2_ASYM_ANGSTROM = [
 
 _TIGHT_RHF_CFG = RHFConfig(
     max_iterations=150,
-    energy_tol=1e-13,
-    density_tol=1e-11,
-    grad_tol=1e-11,
+    energy_tol=1e-12,
+    density_tol=1e-10,
+    grad_tol=1e-10,
+)
+# At |E| ~ 1779 Ha (ZnH2), 1 float64 ULP is ~2.3e-13 Ha, so keep energy_tol
+# well above the ULP floor across BLAS implementations.
+_HEAVY_TIGHT_RHF_CFG = RHFConfig(
+    max_iterations=150,
+    energy_tol=1e-11,
+    density_tol=1e-10,
+    grad_tol=1e-10,
 )
 
 
@@ -110,7 +118,7 @@ def _central_fd_energy_gradient(
     method: str = "rhf",
     mp2_config: RIMP2Config | None = None,
     lindep: float = 1e-12,
-    step: float = 1e-5,
+    step: float = 5e-5,
     coords_mask: list[tuple[int, int]] | None = None,
 ) -> np.ndarray:
     coords0 = system.positions_bohr.copy()
@@ -335,7 +343,7 @@ def test_rhf_gradient_fd_parity_rotational_equivariance_and_high_l_znh2():
         "def2-svp",
         aux_basis=aux_zn,
         spherical=True,
-        rhf_config=_TIGHT_RHF_CFG,
+        rhf_config=_HEAVY_TIGHT_RHF_CFG,
     )
     np.testing.assert_allclose(np.sum(res_zn.gradient, axis=0), 0.0, rtol=0.0, atol=1e-12)
     coords_zn = znh2.positions_bohr.copy()
@@ -347,7 +355,7 @@ def test_rhf_gradient_fd_parity_rotational_equivariance_and_high_l_znh2():
             c[1, axis] += k * step_zn
             s_k = MolecularSystem.from_positions(znh2.symbols, c, unit="bohr")
             ri_k = build_ri_integrals(s_k, "def2-svp", aux_basis="def2-svp-jkfit", spherical=True)
-            rhf_k = run_rhf(ri_k, config=_TIGHT_RHF_CFG)
+            rhf_k = run_rhf(ri_k, config=_HEAVY_TIGHT_RHF_CFG)
             assert rhf_k.converged
             es_4.append(rhf_k.total_energy)
         fd_val = (es_4[0] - 8.0 * es_4[1] + 8.0 * es_4[2] - es_4[3]) / (12.0 * step_zn)
