@@ -15,6 +15,12 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.benchmarks._paths import REFERENCE_INPUTS_ROOT
+from mlx_atomistic.benchmarks._reference_inputs import (
+    default_reference_input_path,
+    reference_inputs_root,
+    verify_file_against_asset,
+)
 from mlx_atomistic.prep.io import save_prepared_system
 from mlx_atomistic.prep.schema import (
     ARTIFACT_VERSION,
@@ -23,7 +29,10 @@ from mlx_atomistic.prep.schema import (
     empty_indices,
 )
 
-OPENMM_DHFR_MINIMIZED = Path("vendors/openmm/examples/benchmarks/5dfr_minimized.pdb")
+OPENMM_DHFR_MINIMIZED_ASSET_ID = "openmm/8.5.1/5dfr_minimized.pdb"
+OPENMM_DHFR_MINIMIZED = default_reference_input_path(
+    OPENMM_DHFR_MINIMIZED_ASSET_ID, root=REFERENCE_INPUTS_ROOT
+)
 ARTIFACT_DIR = Path("results/dhfr-artifacts/dhfr-implicit")
 
 
@@ -53,7 +62,7 @@ def main() -> None:
 def prepare_dhfr_implicit(
     *,
     repo_root: Path,
-    pdb_path: Path,
+    pdb_path: Path | None,
     out_dir: Path,
 ) -> dict[str, Any]:
     """Build the OpenMM implicit DHFR system and save an MLX artifact."""
@@ -61,8 +70,19 @@ def prepare_dhfr_implicit(
     api = _load_openmm()
     app = api.app
     unit = api.unit
-    source_pdb = repo_root / pdb_path
-    artifact_dir = repo_root / out_dir
+    root = Path(repo_root).resolve()
+    ref_root = reference_inputs_root()
+    effective_ref_root = ref_root if ref_root.is_absolute() else (root / ref_root)
+    if pdb_path is None or pdb_path == OPENMM_DHFR_MINIMIZED:
+        source_pdb = verify_file_against_asset(
+            default_reference_input_path(OPENMM_DHFR_MINIMIZED_ASSET_ID, root=effective_ref_root),
+            OPENMM_DHFR_MINIMIZED_ASSET_ID,
+        )
+        display_pdb = OPENMM_DHFR_MINIMIZED
+    else:
+        source_pdb = pdb_path if pdb_path.is_absolute() else (root / pdb_path)
+        display_pdb = pdb_path
+    artifact_dir = root / out_dir
     pdb = app.PDBFile(str(source_pdb))
     force_field = app.ForceField("amber99sb.xml", "amber99_obc.xml")
     system = force_field.createSystem(
@@ -77,7 +97,7 @@ def prepare_dhfr_implicit(
         system=system,
         topology=pdb.topology,
         positions=pdb.positions,
-        source_pdb=pdb_path,
+        source_pdb=display_pdb,
     )
     save_prepared_system(prepared, artifact_dir, write_pdb=True)
     return {
@@ -549,7 +569,7 @@ def _gbsa_method_name(api: OpenMMApi, method: int) -> str:
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
-    parser.add_argument("--pdb", type=Path, default=OPENMM_DHFR_MINIMIZED)
+    parser.add_argument("--pdb", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=ARTIFACT_DIR)
     parser.add_argument("--json", action="store_true")
     return parser.parse_args()

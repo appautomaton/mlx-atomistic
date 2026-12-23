@@ -1,0 +1,320 @@
+{
+  "schema": "mlx-atomistic.reference-inputs-manifest.v1",
+  "assets": [
+    {
+      "asset_id": "openmm/8.5.1/5dfr_solv-cube_equil.pdb",
+      "local_relpath": "openmm/8.5.1/5dfr_solv-cube_equil.pdb",
+      "groups": ["openmm", "md", "dhfr"],
+      "byte_size": 1814203,
+      "sha256": "fc9759761d9b33c58b09a3d0bf1dbdb76f23dbe0e89a8bd92f43ebcf0f2f2fdf",
+      "upstream": {
+        "project": "openmm",
+        "tag": "8.5.1",
+        "commit": "f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5",
+        "repo": "https://github.com/openmm/openmm.git",
+        "repo_relpath": "examples/benchmarks/5dfr_solv-cube_equil.pdb",
+        "raw_url": "https://raw.githubusercontent.com/openmm/openmm/f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5/examples/benchmarks/5dfr_solv-cube_equil.pdb"
+      }
+    },
+    {
+      "asset_id": "openmm/8.5.1/5dfr_minimized.pdb",
+      "local_relpath": "openmm/8.5.1/5dfr_minimized.pdb",
+      "groups": ["openmm", "md", "dhfr"],
+      "byte_size": 192005,
+      "sha256": "6416f9d769431dec6f343a4896b63a7fb4d99d048cef5253f3ec66bc1411fa6d",
+      "upstream": {
+        "project": "openmm",
+        "tag": "8.5.1",
+        "commit": "f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5",
+        "repo": "https://github.com/openmm/openmm.git",
+        "repo_relpath": "examples/benchmarks/5dfr_minimized.pdb",
+        "raw_url": "https://raw.githubusercontent.com/openmm/openmm/f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5/examples/benchmarks/5dfr_minimized.pdb"
+      }
+    },
+    {
+      "asset_id": "openmm/8.5.1/apoa1.pdb",
+      "local_relpath": "openmm/8.5.1/apoa1.pdb",
+      "groups": ["openmm", "md", "apoa1"],
+      "byte_size": 9142346,
+      "sha256": "900cdb7a2d9a90f4cbd1de43e9562566cb281a92e8696ce5a87f95a4bb2cb88e",
+      "upstream": {
+        "project": "openmm",
+        "tag": "8.5.1",
+        "commit": "f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5",
+        "repo": "https://github.com/openmm/openmm.git",
+        "repo_relpath": "examples/benchmarks/apoa1.pdb",
+        "raw_url": "https://raw.githubusercontent.com/openmm/openmm/f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5/examples/benchmarks/apoa1.pdb"
+      }
+    },
+    {
+      "asset_id": "openmm/8.5.1/benchmark.py",
+      "local_relpath": "openmm/8.5.1/benchmark.py",
+      "groups": ["openmm", "md", "dhfr", "apoa1"],
+      "byte_size": 25711,
+      "sha256": "cb2dec8f1c61ab0716367ec49561c9e0ad854db4ace5e9d512e7d162959cf25e",
+      "upstream": {
+        "project": "openmm",
+        "tag": "8.5.1",
+        "commit": "f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5",
+        "repo": "https://github.com/openmm/openmm.git",
+        "repo_relpath": "examples/benchmarks/benchmark.py",
+        "raw_url": "https://raw.githubusercontent.com/openmm/openmm/f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5/examples/benchmarks/benchmark.py"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/Si_r.upf",
+      "local_relpath": "qe/7.5/Si_r.upf",
+      "groups": ["dft", "qe"],
+      "byte_size": 291232,
+      "sha256": "0a8b74359c9bbf5abd4c100f1f8b3fad95044c05d53a0b4bc0bdf941867d39b8",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "pseudo/Si_r.upf",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/pseudo/Si_r.upf"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/C-q4.gth",
+      "local_relpath": "qe/7.5/C-q4.gth",
+      "groups": ["dft", "qe"],
+      "byte_size": 599,
+      "sha256": "0bc738387f9848829b8c78b1c31f4975ff7b9c0eeafdf117759d496675ad06e6",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "pseudo/C-q4.gth",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/pseudo/C-q4.gth"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/H-q1.gth",
+      "local_relpath": "qe/7.5/H-q1.gth",
+      "groups": ["dft", "qe"],
+      "byte_size": 314,
+      "sha256": "c57d38f1c8f558a570806bf7bdce63f06112bb803bf5487117174eed03c07c1b",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "pseudo/H-q1.gth",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/pseudo/H-q1.gth"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/Si_ONCV_PBE-1.1.upf",
+      "local_relpath": "qe/7.5/Si_ONCV_PBE-1.1.upf",
+      "groups": ["dft", "qe"],
+      "byte_size": 90085,
+      "sha256": "d66fa1bb73367f9a2fc34286ecd0876fa1c8c79b25f3b12b30b5b8dc2164148c",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "QEHeat/examples/pseudo/Si_ONCV_PBE-1.1.upf",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/QEHeat/examples/pseudo/Si_ONCV_PBE-1.1.upf"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/pbe_reference_bands/pbe.scf.in",
+      "local_relpath": "qe/7.5/pbe_reference_bands/pbe.scf.in",
+      "groups": ["dft", "qe"],
+      "byte_size": 331,
+      "sha256": "1e2553051896497fe202c244a425c6df060040bcedbc764c367b8070476c44b4",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "PP/examples/exx_interpolated_bands_example/pbe_reference_bands/pbe.scf.in",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/PP/examples/exx_interpolated_bands_example/pbe_reference_bands/pbe.scf.in"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/pbe_reference_bands/pbe.bands.in",
+      "local_relpath": "qe/7.5/pbe_reference_bands/pbe.bands.in",
+      "groups": ["dft", "qe"],
+      "byte_size": 448,
+      "sha256": "efc886562ec04dd55369aeeb2d715cc2922c326426540145fc68ddd021ea7b97",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "PP/examples/exx_interpolated_bands_example/pbe_reference_bands/pbe.bands.in",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/PP/examples/exx_interpolated_bands_example/pbe_reference_bands/pbe.bands.in"
+      }
+    },
+    {
+      "asset_id": "qe/7.5/pbe_reference_bands/pbe.bands.dat",
+      "local_relpath": "qe/7.5/pbe_reference_bands/pbe.bands.dat",
+      "groups": ["dft", "qe"],
+      "byte_size": 4705,
+      "sha256": "d1d0a1d1d4d5085a9f527e303d6e1579767bcaada9593548cfd3ffb669a5a034",
+      "upstream": {
+        "project": "qe",
+        "tag": "qe-7.5",
+        "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+        "repo": "https://github.com/QEF/q-e.git",
+        "repo_relpath": "PP/examples/exx_interpolated_bands_example/pbe_reference_bands/pbe.bands.dat",
+        "raw_url": "https://raw.githubusercontent.com/QEF/q-e/770a0b2d12928a67048e2f3da8d10d057e52179e/PP/examples/exx_interpolated_bands_example/pbe_reference_bands/pbe.bands.dat"
+      }
+    },
+    {
+      "asset_id": "cp2k/v2026.1/GTH_POTENTIALS",
+      "local_relpath": "cp2k/v2026.1/GTH_POTENTIALS",
+      "groups": ["dft", "cp2k"],
+      "byte_size": 168128,
+      "sha256": "5a9bfbc3b37a55917ade4fb704b80546d210d843759b94e3915e74acfc3fafb2",
+      "upstream": {
+        "project": "cp2k",
+        "tag": "v2026.1",
+        "commit": "757bb76a80be37bef49d7383b4f7fce122940895",
+        "repo": "https://github.com/cp2k/cp2k.git",
+        "repo_relpath": "data/GTH_POTENTIALS",
+        "raw_url": "https://raw.githubusercontent.com/cp2k/cp2k/757bb76a80be37bef49d7383b4f7fce122940895/data/GTH_POTENTIALS"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/in.lj",
+      "local_relpath": "lammps/stable_22Jul2025/in.lj",
+      "groups": ["lammps", "md"],
+      "byte_size": 608,
+      "sha256": "c8bebe1fbc3e108ca6aaf77bf6e4410a2ec8d0eb989b307557c9d4f5128b9b9d",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/in.lj",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/in.lj"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/in.chain",
+      "local_relpath": "lammps/stable_22Jul2025/in.chain",
+      "groups": ["lammps", "md"],
+      "byte_size": 462,
+      "sha256": "5648148fcac7d977b19fc3bddca6249eedfeae3e6c427dec13c596478199e517",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/in.chain",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/in.chain"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/data.chain",
+      "local_relpath": "lammps/stable_22Jul2025/data.chain",
+      "groups": ["lammps", "md"],
+      "byte_size": 3034276,
+      "sha256": "2b5b3985b01c7a76e4690767de9f24d7fc96c9933eff9f6da0110319fd9f8062",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/data.chain",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/data.chain"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/in.eam",
+      "local_relpath": "lammps/stable_22Jul2025/in.eam",
+      "groups": ["lammps", "md"],
+      "byte_size": 618,
+      "sha256": "eb3976957a06a621ca304a04f0fbdcdeda42d2868577121b3da1200e871d4cc3",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/in.eam",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/in.eam"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/Cu_u3.eam",
+      "local_relpath": "lammps/stable_22Jul2025/Cu_u3.eam",
+      "groups": ["lammps", "md"],
+      "byte_size": 36575,
+      "sha256": "6d37c8e85214154c9d899fd71a95163baf8cc518c9c256007dbe37f3eab9e3fa",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/Cu_u3.eam",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/Cu_u3.eam"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/in.chute",
+      "local_relpath": "lammps/stable_22Jul2025/in.chute",
+      "groups": ["lammps", "md"],
+      "byte_size": 780,
+      "sha256": "3c4cdacd7ef0e773f34f22ce47b1b6b806a4a6d9125506dc33ac2e3ccc891331",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/in.chute",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/in.chute"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/data.chute",
+      "local_relpath": "lammps/stable_22Jul2025/data.chute",
+      "groups": ["lammps", "md"],
+      "byte_size": 3266817,
+      "sha256": "89ed92abf474b8bde7fe5e39caa6bf46c55685c6bb7e86f8f9a7f20b3d9f329b",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/data.chute",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/data.chute"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/in.rhodo",
+      "local_relpath": "lammps/stable_22Jul2025/in.rhodo",
+      "groups": ["lammps", "md"],
+      "byte_size": 588,
+      "sha256": "5599f0388a36c9412a34c1ce892dcc3e6880c7acee3fcd3a96b6fbde7531ad2d",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/in.rhodo",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/in.rhodo"
+      }
+    },
+    {
+      "asset_id": "lammps/stable_22Jul2025/data.rhodo",
+      "local_relpath": "lammps/stable_22Jul2025/data.rhodo",
+      "groups": ["lammps", "md"],
+      "byte_size": 6289909,
+      "sha256": "9b14e259b99b8a28ebbfd86715524c415f82cd5912c164c3827991ac32f23863",
+      "upstream": {
+        "project": "lammps",
+        "tag": "stable_22Jul2025",
+        "commit": "c7ae612a9497437412cb787b78769570f48653dd",
+        "repo": "https://github.com/lammps/lammps.git",
+        "repo_relpath": "bench/data.rhodo",
+        "raw_url": "https://raw.githubusercontent.com/lammps/lammps/c7ae612a9497437412cb787b78769570f48653dd/bench/data.rhodo"
+      }
+    }
+  ]
+}

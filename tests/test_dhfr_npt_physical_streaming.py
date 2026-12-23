@@ -275,7 +275,11 @@ def stream_inputs(monkeypatch, tmp_path):
         lambda *_: {"manifest_fingerprint": contract["provenance"]["source_manifest_fingerprint"]},
     )
     monkeypatch.setattr(physical, "load_prepared_system", lambda _: prepared)
-    digests = {target[k + "_path"]: target[k + "_sha256"] for k in ("pdb", "vendor_benchmark")}
+    digests = {
+        target["pdb_asset_id"]: target["pdb_sha256"],
+        target["benchmark_asset_id"]: target["vendor_benchmark_sha256"],
+    }
+    monkeypatch.setattr(physical, "resolve_reference_input", lambda asset_id, **_: asset_id)
     monkeypatch.setattr(physical, "_sha", lambda path: digests.get(path, "a" * 64))
     return contract, prepared, tmp_path
 

@@ -28,11 +28,11 @@ def _source_manifest(contract):
         "case_id": target["case_id"],
         "source": {
             "pdb": {
-                "path": target["pdb_path"],
+                "path": f"results/reference-inputs/{target['pdb_asset_id']}",
                 "sha256": target["pdb_sha256"],
             },
             "vendor_benchmark": {
-                "path": target["vendor_benchmark_path"],
+                "path": f"results/reference-inputs/{target['benchmark_asset_id']}",
                 "sha256": target["vendor_benchmark_sha256"],
             },
             "forcefield_resources": [
@@ -130,8 +130,13 @@ def test_exact_source_manifest_accepts_5dfr_and_rejects_jac_substitution():
     assert all(validate_source_manifest(manifest, contract).values())
 
     manifest["source"]["pdb"]["path"] = "results/inputs/JAC.inpcrd"
-    with pytest.raises(DHFRNPTValidationError, match="pdb_path"):
+    with pytest.raises(DHFRNPTValidationError, match="pdb_filename"):
         validate_source_manifest(manifest, contract)
+
+    bad_digest = _source_manifest(contract)
+    bad_digest["source"]["pdb"]["sha256"] = "0" * 64
+    with pytest.raises(DHFRNPTValidationError, match="pdb_sha256"):
+        validate_source_manifest(bad_digest, contract)
 
 
 def test_completed_stage_is_reused_only_with_matching_artifacts(tmp_path):

@@ -33,7 +33,13 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _init_repo(tmp_path: Path, *, vendors: bool = True, models: bool = True) -> Path:
+def _init_repo(
+    tmp_path: Path,
+    *,
+    vendors: bool = True,
+    models: bool = True,
+    reference_inputs: bool = True,
+) -> Path:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -65,6 +71,11 @@ def _init_repo(tmp_path: Path, *, vendors: bool = True, models: bool = True) -> 
     if models:
         (repo / "results" / "models" / "aceff").mkdir(parents=True)
         (repo / "results" / "models" / "aceff" / "w.bin").write_text("w\n", encoding="utf-8")
+    if reference_inputs:
+        (repo / "results" / "reference-inputs" / "openmm" / "8.5.1").mkdir(parents=True)
+        (repo / "results" / "reference-inputs" / "openmm" / "8.5.1" / "ref.pdb").write_text(
+            "ATOM\n", encoding="utf-8"
+        )
     return repo.resolve()
 
 
@@ -121,6 +132,9 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     assert _git(wt_a, "diff", "--cached", "--name-only") == ""
     assert (wt_a / "vendors").resolve() == (repo / "vendors").resolve()
     assert (wt_a / "results" / "models").resolve() == (repo / "results" / "models").resolve()
+    assert (wt_a / "results" / "reference-inputs").resolve() == (
+        repo / "results" / "reference-inputs"
+    ).resolve()
 
     # Creating from a subdirectory inside linked worktree alpha still targets PRIMARY.
     b = wt.create_worktree("beta", repo=wt_a / "pkg", sync=False)
@@ -147,8 +161,23 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     assert archived.read_text(encoding="utf-8") == '{"a": 1}\n'
     assert (repo / "vendors" / "openmm" / "ref.txt").exists()
     assert (repo / "results" / "models" / "aceff" / "w.bin").exists()
+    assert (repo / "results" / "reference-inputs" / "openmm" / "8.5.1" / "ref.pdb").exists()
     assert _git(repo, "branch", "--list", "feat/alpha") != ""
     assert _git(repo, "branch", "--show-current") == "main"
+
+
+def test_remove_blocks_if_reference_inputs_symlink_is_replaced(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    created = wt.create_worktree("refguard", repo=repo, sync=False)
+    wt_path = Path(created["path"])
+    ref_link = wt_path / "results" / "reference-inputs"
+    ref_link.unlink()
+    ref_link.mkdir(parents=True)
+    (ref_link / "keep.txt").write_text("local\n", encoding="utf-8")
+
+    with pytest.raises(wt.WorktreeError, match="results/reference-inputs"):
+        wt.remove_worktree("refguard", repo=repo)
+    assert (ref_link / "keep.txt").exists()
 
 
 def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
@@ -262,7 +291,7 @@ def test_remove_guards_and_unconditional_branch_preservation(tmp_path: Path) -> 
 
 
 def test_cli_subprocess_smoke(tmp_path: Path) -> None:
-    repo = _init_repo(tmp_path, vendors=False, models=False)
+    repo = _init_repo(tmp_path, vendors=False, models=False, reference_inputs=False)
     for args in (
         ["--help"],
         ["create", "cli-ok", "--no-sync"],

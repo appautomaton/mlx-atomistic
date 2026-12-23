@@ -9,9 +9,10 @@ Usage (from primary checkout or any linked worktree):
 
 Resolves PRIMARY via Git so trees never nest, branches from the current committed
 HEAD (or --base), syncs a per-tree test .venv via `uv sync --locked`, symlinks
-shared `vendors/` and `results/models` (read-only by convention), keeps per-tree
-`results/` isolated inside the worktree, blocks removal of dirty or unarchived
-outputs, preserves branches unconditionally, and keeps failed checkouts intact.
+shared `vendors/`, `results/models`, and `results/reference-inputs` (read-only
+by convention), keeps per-tree `results/` isolated inside the worktree, blocks
+removal of dirty or unarchived outputs, preserves branches unconditionally, and
+keeps failed checkouts intact.
 """
 
 from __future__ import annotations
@@ -175,6 +176,7 @@ def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str],
     unexpected: list[str] = []
     vendors_target = meta.get("vendors_target") if meta else None
     models_target = meta.get("models_target") if meta else None
+    reference_inputs_target = meta.get("reference_inputs_target") if meta else None
 
     i = 0
     while i < len(tokens):
@@ -201,6 +203,10 @@ def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str],
                     if child.name == ".DS_Store" and child.is_file() and not child.is_symlink():
                         continue
                     if child.name == "models" and _symlink_matches(child, models_target):
+                        continue
+                    if child.name == "reference-inputs" and _symlink_matches(
+                        child, reference_inputs_target
+                    ):
                         continue
                     unexpected.append(f"results/{child.name}")
             else:
@@ -281,6 +287,16 @@ def create_worktree(
         models_target = str(primary / "results" / "models")
         os.symlink(models_target, wt_results / "models")
 
+    reference_inputs_target: str | None = None
+    if (
+        (primary / "results" / "reference-inputs").exists()
+        and wt_results.is_dir()
+        and not wt_results.is_symlink()
+        and not os.path.lexists(wt_results / "reference-inputs")
+    ):
+        reference_inputs_target = str(primary / "results" / "reference-inputs")
+        os.symlink(reference_inputs_target, wt_results / "reference-inputs")
+
     vendors_target: str | None = None
     if (primary / "vendors").exists() and not os.path.lexists(target / "vendors"):
         vendors_target = str(primary / "vendors")
@@ -293,6 +309,7 @@ def create_worktree(
         "base_commit": base_sha,
         "vendors_target": vendors_target,
         "models_target": models_target,
+        "reference_inputs_target": reference_inputs_target,
     }
     _write_meta(meta_file, meta)
 

@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -19,6 +21,11 @@ from pathlib import Path
 from typing import Any
 
 from mlx_atomistic.benchmarks import get_hardware_info, normalize_benchmark_payload
+from mlx_atomistic.benchmarks._reference_inputs import (
+    ReferenceInputIntegrityError,
+    default_reference_input_path,
+    verify_file_against_asset,
+)
 
 BENCHMARK_NAME = "m5max_reference_environment"
 COMMAND = "uv run python scripts/benchmark_m5max_reference.py"
@@ -110,35 +117,33 @@ LAMMPS_CASES: dict[str, dict[str, Any]] = {
     },
 }
 
+OPENMM_BENCHMARK_SCRIPT_ASSET_ID = "openmm/8.5.1/benchmark.py"
 OPENMM_CASES: dict[str, dict[str, Any]] = {
     "dhfr": {
         "description": "DHFR GBSA/RF/PME official benchmark group",
         "tests": "gbsa,rf,pme",
-        "working_directory": "vendors/openmm/examples/benchmarks",
-        "script": "benchmark.py",
+        "working_dir_mode": "openmm_inputs",
         "output": "results/m5max-reference/openmm/dhfr.json",
-        "inputs": (
-            "vendors/openmm/examples/benchmarks/5dfr_minimized.pdb",
-            "vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb",
+        "input_asset_ids": (
+            "openmm/8.5.1/5dfr_minimized.pdb",
+            "openmm/8.5.1/5dfr_solv-cube_equil.pdb",
         ),
         "external_inputs": (),
     },
     "apoa1": {
         "description": "ApoA1 RF/PME/LJPME official benchmark group",
         "tests": "apoa1rf,apoa1pme,apoa1ljpme",
-        "working_directory": "vendors/openmm/examples/benchmarks",
-        "script": "benchmark.py",
+        "working_dir_mode": "openmm_inputs",
         "output": "results/m5max-reference/openmm/apoa1.json",
-        "inputs": ("vendors/openmm/examples/benchmarks/apoa1.pdb",),
+        "input_asset_ids": ("openmm/8.5.1/apoa1.pdb",),
         "external_inputs": (),
     },
     "amber20": {
         "description": "Amber20 Cellulose and STMV official benchmark group",
         "tests": "amber20-cellulose,amber20-stmv",
-        "working_directory": "results/inputs",
-        "script": "../../vendors/openmm/examples/benchmarks/benchmark.py",
+        "working_dir_mode": "results_inputs",
         "output": "results/m5max-reference/openmm/amber20.json",
-        "inputs": (),
+        "input_asset_ids": (),
         "external_inputs": ("https://ambermd.org/Amber20_Benchmark_Suite.tar.gz",),
     },
 }
@@ -375,14 +380,43 @@ def _build_openmm_case_record(
     spec = OPENMM_CASES[case]
     raw_output_path = output_root / "openmm" / f"{case}.json"
     upstream_raw_output_path = output_root / "openmm" / f"{case}-upstream.json"
-    missing = [
-        path
-        for path in spec["inputs"]
-        if not (repo_root / path).exists()
+    benchmark_script = _resolve_repo_or_abs(
+        default_reference_input_path(OPENMM_BENCHMARK_SCRIPT_ASSET_ID),
+        repo_root,
+    )
+    input_pairs = [
+        (
+            asset_id,
+            _resolve_repo_or_abs(default_reference_input_path(asset_id), repo_root),
+        )
+        for asset_id in spec["input_asset_ids"]
     ]
+    input_paths = [path for _, path in input_pairs]
+    working_directory = (
+        benchmark_script.parent
+        if spec["working_dir_mode"] == "openmm_inputs"
+        else (repo_root / "results" / "inputs").resolve()
+    )
+    missing = [
+        _display_path(path, repo_root)
+        for path in (benchmark_script, *input_paths)
+        if not path.exists()
+    ]
+    integrity_errors: list[str] = []
+    if not missing:
+        for asset_id, path in ((OPENMM_BENCHMARK_SCRIPT_ASSET_ID, benchmark_script), *input_pairs):
+            try:
+                verify_file_against_asset(path, asset_id)
+            except ReferenceInputIntegrityError as exc:
+                integrity_errors.append(str(exc))
     if missing:
         status = "blocked"
         blocker = "missing OpenMM benchmark input(s): " + ", ".join(missing)
+    elif integrity_errors:
+        status = "blocked"
+        blocker = "integrity check failed for OpenMM benchmark input(s): " + ", ".join(
+            integrity_errors
+        )
     elif dry_run:
         status = "diagnostic"
         blocker = "dry run; benchmark not executed"
@@ -401,15 +435,17 @@ def _build_openmm_case_record(
         "precision": "single",
         "seconds": seconds,
         "timeout_s": OPENMM_CASE_TIMEOUT_S,
-        "working_directory": spec["working_directory"],
-        "script": spec["script"],
-        "inputs": list(spec["inputs"]),
+        "working_directory": _display_path(working_directory, repo_root),
+        "script": str(Path(os.path.normpath(str(benchmark_script)))),
+        "inputs": [_display_path(path, repo_root) for path in input_paths],
         "external_inputs": list(spec["external_inputs"]),
         "input_policy": "external inputs stay under results/inputs",
         "raw_output_path": str(raw_output_path),
         "upstream_raw_output_path": str(upstream_raw_output_path),
         "command": _openmm_case_command(
             case=case,
+            working_directory=working_directory,
+            script=Path(os.path.normpath(str(benchmark_script))),
             output_path=upstream_raw_output_path,
             seconds=seconds,
         ),
@@ -421,7 +457,7 @@ def _build_openmm_case_record(
         "timing_unit": "ns/day",
         "finite": False,
     }
-    if not dry_run and not missing:
+    if not dry_run and not missing and not integrity_errors:
         record = _execute_openmm_case(record)
     return record
 
@@ -495,15 +531,35 @@ def _build_lammps_case_record(
     output_root: Path,
 ) -> dict[str, Any]:
     repo_root = _repo_root()
-    bench_root = repo_root / "vendors" / "lammps" / "bench"
     spec = LAMMPS_CASES[case]
-    input_script = bench_root / spec["input_script"]
-    dependency_paths = [bench_root / path for path in spec["dependencies"]]
+    input_asset_id = f"lammps/stable_22Jul2025/{spec['input_script']}"
+    input_script = _resolve_repo_or_abs(
+        default_reference_input_path(input_asset_id),
+        repo_root,
+    )
+    dependency_pairs = [
+        (
+            f"lammps/stable_22Jul2025/{path}",
+            _resolve_repo_or_abs(
+                default_reference_input_path(f"lammps/stable_22Jul2025/{path}"),
+                repo_root,
+            ),
+        )
+        for path in spec["dependencies"]
+    ]
+    dependency_paths = [path for _, path in dependency_pairs]
     missing = [
-        str(path.relative_to(repo_root))
+        _display_path(path, repo_root)
         for path in (input_script, *dependency_paths)
         if not path.exists()
     ]
+    integrity_errors: list[str] = []
+    if not missing:
+        for asset_id, path in ((input_asset_id, input_script), *dependency_pairs):
+            try:
+                verify_file_against_asset(path, asset_id)
+            except ReferenceInputIntegrityError as exc:
+                integrity_errors.append(str(exc))
     styles = [_style_mapping(style) for style in spec["styles"]]
     acceleration_class = _acceleration_class(styles)
     work_dir = output_root / "lammps" / case / "work"
@@ -513,6 +569,11 @@ def _build_lammps_case_record(
     if missing:
         status = "blocked"
         blocker = "missing LAMMPS benchmark input(s): " + ", ".join(missing)
+    elif integrity_errors:
+        status = "blocked"
+        blocker = "integrity check failed for LAMMPS benchmark input(s): " + ", ".join(
+            integrity_errors
+        )
     elif classify_only:
         status = "diagnostic"
         blocker = "classification only; benchmark not executed"
@@ -533,8 +594,8 @@ def _build_lammps_case_record(
         "fixture": f"lammps_{case}",
         "system": case,
         "description": spec["description"],
-        "input_script": str(input_script.relative_to(repo_root)),
-        "dependencies": [str(path.relative_to(repo_root)) for path in dependency_paths],
+        "input_script": _display_path(input_script, repo_root),
+        "dependencies": [_display_path(path, repo_root) for path in dependency_paths],
         "work_dir": str(work_dir),
         "raw_output_path": str(raw_output_path),
         "styles": styles,
@@ -550,7 +611,7 @@ def _build_lammps_case_record(
         "timing_unit": "s",
         "finite": False,
     }
-    if not classify_only and not missing:
+    if not classify_only and not missing and not integrity_errors:
         record = _execute_lammps_case(record)
     return record
 
@@ -762,15 +823,41 @@ def _openmm_harness_command(*, cases: list[str], dry_run: bool) -> str:
     return " ".join(parts)
 
 
-def _openmm_case_command(*, case: str, output_path: Path, seconds: float) -> str:
+def _resolve_repo_or_abs(path: Path, repo_root: Path) -> Path:
+    return path if path.is_absolute() else (repo_root / path)
+
+
+def _display_path(path: Path, repo_root: Path) -> str:
+    logical = Path(os.path.normpath(str(path)))
+    for root in (repo_root, repo_root.resolve()):
+        try:
+            return str(logical.relative_to(root))
+        except ValueError:
+            continue
+    resolved = path.resolve()
+    root_resolved = repo_root.resolve()
+    try:
+        return str(resolved.relative_to(root_resolved))
+    except ValueError:
+        return str(resolved)
+
+
+def _openmm_case_command(
+    *,
+    case: str,
+    working_directory: Path,
+    script: Path,
+    output_path: Path,
+    seconds: float,
+) -> str:
     spec = OPENMM_CASES[case]
-    working_directory = Path(spec["working_directory"])
-    script = spec["script"]
+    repo_root = _repo_root().resolve()
     outfile = _absolute_output_path(output_path)
     return (
-        f"cd {working_directory} && uv run --project {_uv_project_for_workdir(working_directory)} "
-        f"python {script} --platform OpenCL --test {spec['tests']} --seconds {seconds:g} "
-        f"--precision single --outfile {outfile}"
+        f"cd {shlex.quote(str(working_directory))} && "
+        f"uv run --project {shlex.quote(str(repo_root))} "
+        f"python {shlex.quote(str(script))} --platform OpenCL --test {spec['tests']} "
+        f"--seconds {seconds:g} --precision single --outfile {shlex.quote(outfile)}"
     )
 
 
@@ -778,14 +865,9 @@ def _absolute_output_path(output_path: Path) -> str:
     return str((_repo_root() / output_path).resolve())
 
 
-def _uv_project_for_workdir(working_directory: Path) -> str:
-    depth = len(working_directory.parts)
-    return "/".join([".."] * depth) or "."
-
-
 def _execute_openmm_case(record: dict[str, Any]) -> dict[str, Any]:
-    repo_root = _repo_root()
-    working_directory = repo_root / record["working_directory"]
+    repo_root = _repo_root().resolve()
+    working_directory = _resolve_repo_or_abs(Path(record["working_directory"]), repo_root)
     working_directory.mkdir(parents=True, exist_ok=True)
     upstream = repo_root / record["upstream_raw_output_path"]
     upstream.parent.mkdir(parents=True, exist_ok=True)
@@ -793,9 +875,9 @@ def _execute_openmm_case(record: dict[str, Any]) -> dict[str, Any]:
         "uv",
         "run",
         "--project",
-        _uv_project_for_workdir(Path(record["working_directory"])),
+        str(repo_root),
         "python",
-        record["script"],
+        str(record["script"]),
         "--platform",
         "OpenCL",
         "--test",
@@ -928,7 +1010,7 @@ def _execute_lammps_case(record: dict[str, Any]) -> dict[str, Any]:
     work_dir = repo_root / record["work_dir"]
     work_dir.mkdir(parents=True, exist_ok=True)
     for relative in (record["input_script"], *record["dependencies"]):
-        source = repo_root / relative
+        source = _resolve_repo_or_abs(Path(relative), repo_root)
         shutil.copy2(source, work_dir / source.name)
     screen_path = work_dir / "screen.txt"
     log_path = work_dir / "log.lammps"

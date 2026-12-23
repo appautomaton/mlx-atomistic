@@ -148,11 +148,11 @@ uv run --no-project scripts/worktree.py remove my-feature
 `feat/<name>` (or `--branch`) from the current committed `HEAD` (or `--base`), and runs
 `uv sync --locked` with inherited `UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` stripped so the
 worktree gets its own test `.venv` from the global `uv` cache via copy-on-write. Pass
-`--no-sync` to skip syncing or `--offline` to use only cached wheels. Shared `vendors/` and
-`results/models` are linked by symlink when present (read-only by convention, not enforced by
-the OS), per-tree outputs stay isolated inside the worktree's own `results/` directory, failed
-setup leaves the checkout intact for recovery, and `remove` blocks on dirty or unarchived
-outputs while keeping the Git branch intact.
+`--no-sync` to skip syncing or `--offline` to use only cached wheels. Shared `vendors/`,
+`results/models`, and `results/reference-inputs` are linked by symlink when present (read-only by
+convention, not enforced by the OS), per-tree outputs stay isolated inside the worktree's own
+`results/` directory, failed setup leaves the checkout intact for recovery, and `remove` blocks on
+dirty or unarchived outputs while keeping the Git branch intact.
 
 For short one-off runs where local bytecode or pytest caches are unwanted, pass
 `PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider` rather than disabling the global

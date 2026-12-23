@@ -24,7 +24,7 @@ from mlx_atomistic.dft import (
 )
 
 REFERENCE_SCHEMA = "mlx-atomistic.silicon-band-references.v1"
-REFERENCE_SHA256 = "3cd9dd8a11b695ef6f05866f451a6c8320025b1b5f4b5638b58c1a0615033ffe"
+REFERENCE_SHA256 = "b0b20a261138b06de26b37265d7d7c411a530233cf5d02ab6930d7e60433f353"
 REPORT_SCHEMA = "mlx-atomistic.silicon-band-report.v1"
 HARTREE_TO_EV = 27.211386245988
 

@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 
 from mlx_atomistic.artifacts import load_prepared_mlx_artifact
+from mlx_atomistic.benchmarks._paths import REFERENCE_INPUTS_ROOT
+from mlx_atomistic.benchmarks._reference_inputs import default_reference_input_path
 from mlx_atomistic.benchmarks.md_suite import (
     STAGE_PROFILE_SCHEMA,
     SUITE_SCHEMA,
@@ -293,7 +295,9 @@ def test_apoa1_preparation_contract_uses_official_openmm_fixture():
     spec = prepare_openmm_dhfr_explicit.APOA1_SPEC
 
     assert spec.case_id == "apoa1-pme"
-    assert spec.source_pdb == Path("vendors/openmm/examples/benchmarks/apoa1.pdb")
+    assert spec.source_pdb == default_reference_input_path(
+        "openmm/8.5.1/apoa1.pdb", root=REFERENCE_INPUTS_ROOT
+    )
     assert spec.default_out == Path("results/md-benchmarks/apoa1/prepared")
     assert spec.force_field_files == (
         "amber14/protein.ff14SB.xml",

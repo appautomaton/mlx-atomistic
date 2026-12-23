@@ -592,11 +592,20 @@
     },
     "molecule_count": 7024,
     "molecule_identity_sha256": "4d69c0dd46da74ae6199833dfc7079345e0dbfb733f0ace1a42ffa7facdac820",
+    "benchmark_asset_id": "openmm/8.5.1/benchmark.py",
+    "benchmark_filename": "benchmark.py",
     "parameters_sha256": "df02591a48343e6fb9e09be7a6fbf98d8a13f859198b0cef2f0144b6498ac16a",
-    "pdb_path": "vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb",
+    "pdb_asset_id": "openmm/8.5.1/5dfr_solv-cube_equil.pdb",
+    "pdb_filename": "5dfr_solv-cube_equil.pdb",
     "pdb_sha256": "fc9759761d9b33c58b09a3d0bf1dbdb76f23dbe0e89a8bd92f43ebcf0f2f2fdf",
     "source_kind": "openmm_5dfr_solvated_pdb",
-    "vendor_benchmark_path": "vendors/openmm/examples/benchmarks/benchmark.py",
+    "upstream_source": {
+      "benchmark_relpath": "examples/benchmarks/benchmark.py",
+      "commit": "f7fa0c27c1f8d943c339d67b3bf22f026d0bd8b5",
+      "pdb_relpath": "examples/benchmarks/5dfr_solv-cube_equil.pdb",
+      "repo": "https://github.com/openmm/openmm.git",
+      "tag": "8.5.1"
+    },
     "vendor_benchmark_sha256": "cb2dec8f1c61ab0716367ec49561c9e0ad854db4ace5e9d512e7d162959cf25e"
   },
   "timeout_derivation": {

@@ -42,7 +42,17 @@
     }
   },
   "secondary_local_qe_reference": {
-    "path": "vendors/quantum-espresso/PP/examples/exx_interpolated_bands_example/pbe_reference_bands",
+    "reference_asset_ids": [
+      "qe/7.5/pbe_reference_bands/pbe.scf.in",
+      "qe/7.5/pbe_reference_bands/pbe.bands.in",
+      "qe/7.5/pbe_reference_bands/pbe.bands.dat"
+    ],
+    "upstream_source": {
+      "repo": "https://github.com/QEF/q-e.git",
+      "tag": "qe-7.5",
+      "commit": "770a0b2d12928a67048e2f3da8d10d057e52179e",
+      "relpath": "PP/examples/exx_interpolated_bands_example/pbe_reference_bands"
+    },
     "engine": "Quantum ESPRESSO 7.0 pw.x",
     "hardware": "4 MPI CPU ranks; processor model unspecified",
     "primitive_atom_count": 2,

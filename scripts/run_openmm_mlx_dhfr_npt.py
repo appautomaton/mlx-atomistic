@@ -19,6 +19,7 @@ from mlx_atomistic.artifacts import (
     build_mlx_system_from_artifact,
     load_prepared_mlx_artifact,
 )
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.benchmarks.dhfr_npt import (
     DEFAULT_CONTRACT_PATH,
     FINAL_TARGET_SCOPE,
@@ -1251,7 +1252,13 @@ def _build_openmm_system(contract: dict[str, Any]):
     api = _preparation._common._load_openmm()
     app = api.app
     unit = api.unit
-    pdb = app.PDBFile(str(contract["target"]["pdb_path"]))
+    target = contract["target"]
+    pdb_path = (
+        resolve_reference_input(target["pdb_asset_id"])
+        if "pdb_asset_id" in target
+        else Path(str(target["pdb_path"]))
+    )
+    pdb = app.PDBFile(str(pdb_path))
     force_field = app.ForceField("amber99sb.xml", "tip3p.xml")
     system = force_field.createSystem(
         pdb.topology,

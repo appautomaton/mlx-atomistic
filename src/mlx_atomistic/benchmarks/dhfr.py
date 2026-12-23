@@ -27,8 +27,11 @@ from mlx_atomistic.benchmarks import (
 )
 from mlx_atomistic.benchmarks._paths import (
     DHFR_ARTIFACT_ROOT,
+    DHFR_NPT_CLOSURE_ARTIFACT_DIR,
+    REFERENCE_INPUTS_ROOT,
     SAME_WORKLOAD_OUTPUT_ROOT,
 )
+from mlx_atomistic.benchmarks._reference_inputs import default_reference_input_path
 from mlx_atomistic.md import LangevinThermostat, SimulationConfig, simulate_nvt
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import PMEConfig, pme_readiness_report
@@ -46,9 +49,12 @@ COMMAND = default_benchmark_command("dhfr")
 
 DEFAULT_ARTIFACT_ROOT = DHFR_ARTIFACT_ROOT
 AMBER20_JAC_CASE = "dhfr-amber20-jac-pme"
-OPENMM_DHFR_SOLVATED = Path("vendors/openmm/examples/benchmarks/5dfr_solv-cube_equil.pdb")
+OPENMM_DHFR_SOLVATED_ASSET_ID = "openmm/8.5.1/5dfr_solv-cube_equil.pdb"
+OPENMM_DHFR_SOLVATED = default_reference_input_path(
+    OPENMM_DHFR_SOLVATED_ASSET_ID, root=REFERENCE_INPUTS_ROOT
+)
 OPENMM_5DFR_CASE = "dhfr-5dfr-pme"
-OPENMM_5DFR_ARTIFACT_DIR = Path("results/dhfr-npt-closure/prepared")
+OPENMM_5DFR_ARTIFACT_DIR = DHFR_NPT_CLOSURE_ARTIFACT_DIR
 OPENMM_5DFR_PREP_SCRIPT = Path("scripts/prepare_openmm_dhfr_explicit.py")
 GBSA_REQUIRED_ARRAYS = ("gbsa_radius", "gbsa_scale")
 PME_REQUIRED_ARRAYS = (
@@ -842,7 +848,7 @@ def _run_openmm_5dfr_prep(*, repo_root: Path, artifact_dir: Path) -> None:
             "--repo-root",
             str(repo_root),
             "--pdb",
-            str(OPENMM_DHFR_SOLVATED),
+            str(default_reference_input_path(OPENMM_DHFR_SOLVATED_ASSET_ID)),
             "--out",
             str(artifact_dir.relative_to(repo_root)),
             "--json",

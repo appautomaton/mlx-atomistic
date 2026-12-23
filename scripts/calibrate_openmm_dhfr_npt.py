@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.benchmarks.dhfr_npt import (
     DEFAULT_CONTRACT_PATH,
     DHFRNPTValidationError,
@@ -410,7 +411,12 @@ def _execute_openmm_axis_run(
         raise DHFRNPTValidationError("OpenMM calibration version drifted")
     workload = _mapping(contract.get("workload"), name="v1 workload")
     target = _mapping(contract.get("target"), name="v1 target")
-    pdb = app.PDBFile(str(target["pdb_path"]))
+    pdb_path = (
+        resolve_reference_input(target["pdb_asset_id"])
+        if "pdb_asset_id" in target
+        else Path(str(target["pdb_path"]))
+    )
+    pdb = app.PDBFile(str(pdb_path))
     force_field = app.ForceField("amber99sb.xml", "tip3p.xml")
     system = force_field.createSystem(
         pdb.topology,

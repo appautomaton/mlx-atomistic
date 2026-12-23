@@ -70,7 +70,13 @@ syncing `dev` or `reference`, which compile LAMMPS locally:
 uv run --locked --no-default-groups --extra prep --group test --with openmm==8.5.1 \
   python -m pytest --run-reference -m reference tests/test_openmm_mlx_parity.py
 
+# Materialize pinned reference inputs once (offline copy or commit-pinned fetch)
+uv run --no-project python scripts/materialize_reference_inputs.py --from-vendors
+uv run --no-project python scripts/materialize_reference_inputs.py --fetch
+uv run --no-project python scripts/materialize_reference_inputs.py --verify-only
+
 # Local data tests (for example AceFF, BioEmu-2, or prepared-system fixtures, no dev group needed)
+# Set MLX_ATOMISTIC_REFERENCE_INPUTS_DIR to override results/reference-inputs
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-data -m data
 
 # Targeted ML and BioEmu-2 data and Metal GPU verification lanes

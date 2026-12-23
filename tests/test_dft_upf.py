@@ -3,13 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 from hashlib import sha256
 from math import pi, sqrt
-from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
 import mlx_atomistic.dft.periodic_upf as periodic_upf
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.dft import (
     BandPath,
     KPoint,
@@ -652,9 +652,7 @@ def test_periodic_upf_executes_through_scf_and_records_projector_work():
 
 @pytest.mark.data
 def test_qe_oncv_silicon_executes_periodic_upf_scf():
-    source = Path(
-        "vendors/quantum-espresso/QEHeat/examples/pseudo/Si_ONCV_PBE-1.1.upf"
-    )
+    source = resolve_reference_input("qe/7.5/Si_ONCV_PBE-1.1.upf")
     assert sha256(source.read_bytes()).hexdigest() == (
         "d66fa1bb73367f9a2fc34286ecd0876fa1c8c79b25f3b12b30b5b8dc2164148c"
     )

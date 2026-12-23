@@ -30,6 +30,7 @@ import numpy as np
 
 from mlx_atomistic.benchmarks import dhfr_npt_runtime as runtime
 from mlx_atomistic.benchmarks import dhfr_npt_v2 as v2
+from mlx_atomistic.benchmarks._reference_inputs import resolve_reference_input
 from mlx_atomistic.benchmarks.dhfr_npt import payload_fingerprint, validate_prepared_boundary
 from mlx_atomistic.prep.io import load_prepared_system
 from mlx_atomistic.prep.runner import _pressure_atm_to_internal
@@ -155,8 +156,12 @@ def _inputs(args):
     source = validate_prepared_boundary(args.prepared, contract)
     if source["manifest_fingerprint"] != contract["provenance"]["source_manifest_fingerprint"]:
         raise ValueError("prepared source differs from the exact 5DFR manifest")
-    for name in ("pdb", "vendor_benchmark"):
-        if _sha(contract["target"][name + "_path"]) != contract["target"][name + "_sha256"]:
+    for name, asset_key, sha_key in (
+        ("pdb", "pdb_asset_id", "pdb_sha256"),
+        ("vendor_benchmark", "benchmark_asset_id", "vendor_benchmark_sha256"),
+    ):
+        resolved = resolve_reference_input(contract["target"][asset_key], verify_sha256=False)
+        if _sha(resolved) != contract["target"][sha_key]:
             raise ValueError(f"raw source hash mismatch for {name}")
     prepared = load_prepared_system(args.prepared)
     units = MDUnitSystem.from_metadata(prepared.metadata.units)

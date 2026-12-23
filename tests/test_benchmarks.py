@@ -383,18 +383,26 @@ def test_openmm_5dfr_cli_rejects_jac_and_source_substitution():
         dhfr._case_spec_from_args(jac)
 
 
-def test_openmm_5dfr_prep_enforces_source_output_and_molecule_identity(tmp_path):
-    expected = tmp_path / _EXPLICIT_PREP.OPENMM_DHFR_SOLVATED
+def test_openmm_5dfr_prep_enforces_source_output_and_molecule_identity(tmp_path, monkeypatch):
+    from mlx_atomistic.benchmarks._reference_inputs import ReferenceInputIntegrityError
+
+    # Build expected path from a guaranteed repo-relative path so an absolute
+    # MLX_ATOMISTIC_REFERENCE_INPUTS_DIR can never escape tmp_path.
+    rel = Path("results/reference-inputs") / _EXPLICIT_PREP.OPENMM_DHFR_SOLVATED_ASSET_ID
+    expected = tmp_path / rel
     expected.parent.mkdir(parents=True)
     expected.write_text("CRYST1\n")
 
-    assert (
-        _EXPLICIT_PREP._require_exact_source(
-            tmp_path,
-            _EXPLICIT_PREP.OPENMM_DHFR_SOLVATED,
-        )
-        == expected
-    )
+    with pytest.raises(ReferenceInputIntegrityError, match="size mismatch"):
+        _EXPLICIT_PREP._require_exact_source(tmp_path, rel)
+
+    wrong_symlink = tmp_path / "wrong.pdb"
+    wrong_symlink.symlink_to(expected)
+    with pytest.raises(ValueError, match="cannot be substituted"):
+        _EXPLICIT_PREP._require_exact_source(tmp_path, wrong_symlink)
+
+    monkeypatch.setattr(_EXPLICIT_PREP, "verify_file_against_asset", lambda path, _asset_id: path)
+    assert _EXPLICIT_PREP._require_exact_source(tmp_path, rel) == expected
     with pytest.raises(ValueError, match="cannot be substituted"):
         _EXPLICIT_PREP._require_exact_source(tmp_path, Path("JAC.prmtop"))
     assert (
@@ -1185,7 +1193,7 @@ def test_openmm_jac_missing_inputs_report_normalized_blocker(tmp_path):
     assert payload["ns_per_day"] is None
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_openmm_dhfr_unavailable_platform_reports_blocked_json():
     script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_dhfr.py"
 
@@ -2632,7 +2640,7 @@ def test_m5max_reference_environment_probe_reports_reference_engines():
     assert "packaged executable" in payload["command_surface"]["lammps_console_script_policy"]
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_m5max_reference_lammps_classify_only_covers_official_cases():
     script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_m5max_reference.py"
 
@@ -2667,13 +2675,17 @@ def test_m5max_reference_lammps_classify_only_covers_official_cases():
     assert cases["rhodo"]["acceleration_classification"] == "partial_gpu_opencl"
     assert cases["chute"]["acceleration_classification"] == "cpu_only_diagnostic"
     for case in cases.values():
-        assert case["input_script"].startswith("vendors/lammps/bench/")
+        assert "vendors" not in Path(case["input_script"]).parts
+        for dep in case["dependencies"]:
+            assert "vendors" not in Path(dep).parts
+        assert "lammps/stable_22Jul2025" in case["input_script"]
+        assert Path(case["input_script"]).name == f"in.{case['case']}"
         assert case["work_dir"].startswith("results/m5max-reference/lammps/")
         assert case["command"].startswith("uv run python scripts/benchmark_m5max_reference.py")
         assert case["blocker"] == "classification only; benchmark not executed"
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_m5max_reference_openmm_dry_run_covers_named_systems():
     script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_m5max_reference.py"
 
@@ -2711,6 +2723,11 @@ def test_m5max_reference_openmm_dry_run_covers_named_systems():
     ]
     for case in cases.values():
         assert "benchmark.py" in case["command"]
+        assert "vendors" not in Path(case["working_directory"]).parts
+        assert "vendors" not in Path(case["script"]).parts
+        assert "vendors" not in case["command"]
+        for inp in case["inputs"]:
+            assert "vendors" not in Path(inp).parts
         assert "--platform OpenCL" in case["command"]
         assert "--precision single" in case["command"]
         assert case["timeout_s"] == 1200
@@ -2718,7 +2735,7 @@ def test_m5max_reference_openmm_dry_run_covers_named_systems():
         assert case["blocker"] == "dry run; benchmark not executed"
 
 
-@pytest.mark.data  # needs gitignored vendors/ data; skipped on CI fast lane
+@pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
 def test_m5max_reference_openmm_run_path_invokes_executor(monkeypatch, tmp_path):
     script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_m5max_reference.py"
     spec = importlib.util.spec_from_file_location("benchmark_m5max_reference_under_test", script)
