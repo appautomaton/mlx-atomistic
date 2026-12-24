@@ -9,7 +9,7 @@ import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
 from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
@@ -18,7 +18,11 @@ from mlx_atomistic.qc._backend import (
     max_width_for_ozaki,
     round_rows_for_ozaki,
 )
-from mlx_atomistic.qc._dispatch import plan_auto_correlation, resident_factor_bytes
+from mlx_atomistic.qc._dispatch import (
+    ozaki_correlation_channel_safe,
+    plan_auto_correlation,
+    resident_factor_bytes,
+)
 from mlx_atomistic.qc._mp2_metal import _build_b_iap_ozaki
 from mlx_atomistic.qc._ump2_metal import (
     _build_spin_b_iap_metal,
@@ -997,7 +1001,75 @@ def run_riump2(
             else (1, 1)
         )
 
-        elig_aa = do_aa and _has_ozaki_eligible_same_spin_block(
+        safe_a = True if b_iap_a is None else ozaki_correlation_channel_safe(
+            b_iap_a,
+            eps_oa,
+            eps_va,
+            target_prefix=cfg.ozaki_target_prefix,
+            allow_zero=True,
+        )
+        safe_b = True if b_iap_b is None else ozaki_correlation_channel_safe(
+            b_iap_b,
+            eps_ob,
+            eps_vb,
+            target_prefix=cfg.ozaki_target_prefix,
+            allow_zero=True,
+        )
+        use_oz_aa = do_aa and safe_a
+        use_oz_bb = do_bb and safe_b
+        use_oz_os = do_os and safe_a and safe_b
+
+        # Run any CPU fallback channels before in-place pre-rounding mutates b_iap.
+        if do_aa and not use_oz_aa:
+            assert b_iap_a is not None
+            blk_a_cpu, _ = _select_tile_sizes(
+                n_alpha_active,
+                n_virt_alpha,
+                n_alpha_active,
+                n_virt_alpha,
+                cfg.block_size,
+            )
+            e_aa = _accumulate_same_spin_mp2(b_iap_a, eps_oa, eps_va, block_size=blk_a_cpu)
+            gemm_infos.append(
+                GemmInfo("blas", "dynamic range exceeds ozaki headroom", blas=blas_provider())
+            )
+        if do_bb and not use_oz_bb:
+            assert b_iap_b is not None
+            blk_b_cpu, _ = _select_tile_sizes(
+                n_beta_active,
+                n_virt_beta,
+                n_beta_active,
+                n_virt_beta,
+                cfg.block_size,
+            )
+            e_bb = _accumulate_same_spin_mp2(b_iap_b, eps_ob, eps_vb, block_size=blk_b_cpu)
+            gemm_infos.append(
+                GemmInfo("blas", "dynamic range exceeds ozaki headroom", blas=blas_provider())
+            )
+        if do_os and not use_oz_os:
+            assert b_iap_a is not None and b_iap_b is not None
+            blk_a_cpu, blk_b_cpu = _select_tile_sizes(
+                n_alpha_active,
+                n_virt_alpha,
+                n_beta_active,
+                n_virt_beta,
+                cfg.block_size,
+            )
+            e_os = _accumulate_opposite_spin_mp2(
+                b_iap_a,
+                b_iap_b,
+                eps_oa,
+                eps_va,
+                eps_ob,
+                eps_vb,
+                block_a=blk_a_cpu,
+                block_b=blk_b_cpu,
+            )
+            gemm_infos.append(
+                GemmInfo("blas", "dynamic range exceeds ozaki headroom", blas=blas_provider())
+            )
+
+        elig_aa = use_oz_aa and _has_ozaki_eligible_same_spin_block(
             n_alpha_active,
             n_virt_alpha,
             n_aux,
@@ -1005,7 +1077,7 @@ def run_riump2(
             min_dim=cfg.ozaki_min_dim,
             min_ops=cfg.ozaki_min_ops,
         )
-        elig_bb = do_bb and _has_ozaki_eligible_same_spin_block(
+        elig_bb = use_oz_bb and _has_ozaki_eligible_same_spin_block(
             n_beta_active,
             n_virt_beta,
             n_aux,
@@ -1013,7 +1085,7 @@ def run_riump2(
             min_dim=cfg.ozaki_min_dim,
             min_ops=cfg.ozaki_min_ops,
         )
-        elig_os = do_os and _has_ozaki_eligible_os_block(
+        elig_os = use_oz_os and _has_ozaki_eligible_os_block(
             n_alpha_active,
             n_virt_alpha,
             n_beta_active,
@@ -1031,55 +1103,56 @@ def run_riump2(
             if b_iap_b is not None and (elig_bb or elig_os):
                 _preround_b_iap_inplace(b_iap_b, max_width=max_width)
 
-        with bounded_qc_allocator():
-            if do_aa:
-                assert b_iap_a is not None
-                _, e_ss_a, infos_aa = run_rimp2_ozaki_metal(
-                    b_iap_a,
-                    eps_oa,
-                    eps_va,
-                    block_size=blk_aa,
-                    target_prefix=cfg.ozaki_target_prefix,
-                    workspace=cfg.ozaki_workspace_bytes,
-                    min_dim=cfg.ozaki_min_dim,
-                    min_ops=cfg.ozaki_min_ops,
-                    host=host,
-                )
-                e_aa = 0.5 * e_ss_a
-                gemm_infos.extend(infos_aa)
-            if do_bb:
-                assert b_iap_b is not None
-                _, e_ss_b, infos_bb = run_rimp2_ozaki_metal(
-                    b_iap_b,
-                    eps_ob,
-                    eps_vb,
-                    block_size=blk_bb,
-                    target_prefix=cfg.ozaki_target_prefix,
-                    workspace=cfg.ozaki_workspace_bytes,
-                    min_dim=cfg.ozaki_min_dim,
-                    min_ops=cfg.ozaki_min_ops,
-                    host=host,
-                )
-                e_bb = 0.5 * e_ss_b
-                gemm_infos.extend(infos_bb)
-            if do_os:
-                assert b_iap_a is not None and b_iap_b is not None
-                e_os, infos_os = run_riump2_os_ozaki_metal(
-                    b_iap_a,
-                    b_iap_b,
-                    eps_oa,
-                    eps_va,
-                    eps_ob,
-                    eps_vb,
-                    block_a=blk_os_a,
-                    block_b=blk_os_b,
-                    target_prefix=cfg.ozaki_target_prefix,
-                    workspace=cfg.ozaki_workspace_bytes,
-                    min_dim=cfg.ozaki_min_dim,
-                    min_ops=cfg.ozaki_min_ops,
-                    host=host,
-                )
-                gemm_infos.extend(infos_os)
+        if use_oz_aa or use_oz_bb or use_oz_os:
+            with bounded_qc_allocator():
+                if use_oz_aa:
+                    assert b_iap_a is not None
+                    _, e_ss_a, infos_aa = run_rimp2_ozaki_metal(
+                        b_iap_a,
+                        eps_oa,
+                        eps_va,
+                        block_size=blk_aa,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        workspace=cfg.ozaki_workspace_bytes,
+                        min_dim=cfg.ozaki_min_dim,
+                        min_ops=cfg.ozaki_min_ops,
+                        host=host,
+                    )
+                    e_aa = 0.5 * e_ss_a
+                    gemm_infos.extend(infos_aa)
+                if use_oz_bb:
+                    assert b_iap_b is not None
+                    _, e_ss_b, infos_bb = run_rimp2_ozaki_metal(
+                        b_iap_b,
+                        eps_ob,
+                        eps_vb,
+                        block_size=blk_bb,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        workspace=cfg.ozaki_workspace_bytes,
+                        min_dim=cfg.ozaki_min_dim,
+                        min_ops=cfg.ozaki_min_ops,
+                        host=host,
+                    )
+                    e_bb = 0.5 * e_ss_b
+                    gemm_infos.extend(infos_bb)
+                if use_oz_os:
+                    assert b_iap_a is not None and b_iap_b is not None
+                    e_os, infos_os = run_riump2_os_ozaki_metal(
+                        b_iap_a,
+                        b_iap_b,
+                        eps_oa,
+                        eps_va,
+                        eps_ob,
+                        eps_vb,
+                        block_a=blk_os_a,
+                        block_b=blk_os_b,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        workspace=cfg.ozaki_workspace_bytes,
+                        min_dim=cfg.ozaki_min_dim,
+                        min_ops=cfg.ozaki_min_ops,
+                        host=host,
+                    )
+                    gemm_infos.extend(infos_os)
     else:
         n_spin_tensors = int(need_alpha_b) + int(need_beta_b)
         resident_total_cap = (

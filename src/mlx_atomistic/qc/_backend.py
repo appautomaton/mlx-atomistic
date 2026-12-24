@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Literal
@@ -14,7 +15,8 @@ from mlx_atomistic._ozaki import gemm as ozaki_gemm
 from mlx_atomistic._ozaki import metal as _ozaki_metal
 from mlx_atomistic._ozaki.packing import gram_source
 from mlx_atomistic._ozaki.policy import HEADROOM, MAX_WORKSPACE, Hardware, blas_provider
-from mlx_atomistic._ozaki.tiles import Geometry
+from mlx_atomistic._ozaki.tiles import TILE_M, TILE_N, Geometry
+from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 from mlx_atomistic.core import _bounded_metal_limit_bytes, _metal_working_set_bytes
 
 QCGemmBackend = Literal["cpu", "ozaki"]
@@ -174,6 +176,239 @@ def round_rows_for_ozaki(matrix: np.ndarray, *, max_width: int) -> np.ndarray:
     return out
 
 
+def ozaki_effective_budget(
+    workspace: int,
+    recommended_bytes: int | None = None,
+) -> int:
+    """Return the effective Metal workspace cap for one Ozaki-II GEMM."""
+
+    cap = min(int(workspace), MAX_WORKSPACE)
+    if recommended_bytes is not None and recommended_bytes > 0:
+        cap = min(cap, int(recommended_bytes) // 10)
+    return max(0, cap)
+
+
+def ozaki_gemm_fits(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    budget: int,
+    prefix: int,
+    shared: bool = False,
+) -> bool:
+    """Return True when ``(m, k) @ (k, n)`` fits inside the Ozaki-II workspace."""
+
+    if min(m, n, k) < 1 or budget <= 0:
+        return False
+    try:
+        geom = Geometry(1, 1, k, prefix)
+        if geom.scratch_bytes > MAX_WORKSPACE:
+            return False
+        inputs = input_usage(m, n, k, False, shared=shared)
+        if inputs.peak_bytes >= budget:
+            return False
+        minimum = tile_usage(1, 1, k, (prefix,))
+    except (ValueError, OverflowError):
+        return False
+    return inputs.peak_bytes + minimum.peak_bytes <= budget
+
+
+def ozaki_tile_dims(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    budget: int,
+    prefix: int,
+    max_m: int | None = None,
+    max_n: int | None = None,
+) -> tuple[int, int] | None:
+    """Choose balanced ``(m_blk, n_blk)`` tile dimensions fitting Ozaki-II workspace.
+
+    Returns ``None`` when even a ``(1, 1, k)`` tile exceeds ``budget``.
+    """
+
+    if min(m, n, k) < 1 or budget <= 0:
+        return None
+    m_lim = m if max_m is None else min(m, max(1, int(max_m)))
+    n_lim = n if max_n is None else min(n, max(1, int(max_n)))
+    if not ozaki_gemm_fits(1, 1, k, budget=budget, prefix=prefix, shared=False):
+        return None
+    if ozaki_gemm_fits(m_lim, n_lim, k, budget=budget, prefix=prefix, shared=False):
+        return m_lim, n_lim
+
+    r, c = m_lim, n_lim
+    while not ozaki_gemm_fits(r, c, k, budget=budget, prefix=prefix, shared=False):
+        if r >= c and r > 1:
+            r = max(1, r // 2)
+        elif c > 1:
+            c = max(1, c // 2)
+        else:
+            return None
+
+    # Expand rows then columns up to the limits within budget.
+    lo, hi = r, m_lim
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ozaki_gemm_fits(mid, c, k, budget=budget, prefix=prefix, shared=False):
+            lo = mid
+        else:
+            hi = mid - 1
+    r = lo
+
+    lo, hi = c, n_lim
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if ozaki_gemm_fits(r, mid, k, budget=budget, prefix=prefix, shared=False):
+            lo = mid
+        else:
+            hi = mid - 1
+    c = lo
+
+    def _balance(length: int, span: int, quantum: int) -> int:
+        count = (length + span - 1) // span
+        even = (length + count - 1) // count
+        aligned = ((even + quantum - 1) // quantum) * quantum
+        return min(length, aligned if aligned <= span else even)
+
+    m_blk = _balance(m, r, TILE_M)
+    n_blk = _balance(n, c, TILE_N)
+    if ozaki_gemm_fits(m_blk, n_blk, k, budget=budget, prefix=prefix, shared=False):
+        return m_blk, n_blk
+    return r, c
+
+
+def _chunked_col_max_abs(matrix: np.ndarray) -> np.ndarray:
+    m, k = matrix.shape
+    out = np.zeros(k, dtype=np.float64)
+    if m == 0 or k == 0:
+        return out
+    row_chunk = max(1, (8 << 20) // max(1, 8 * k))
+    for r0 in range(0, m, row_chunk):
+        blk = matrix[r0 : min(m, r0 + row_chunk)]
+        cmax = np.maximum(np.max(blk, axis=0), -np.min(blk, axis=0))
+        np.maximum(out, cmax, out=out)
+    return out
+
+
+def _chunked_row_max_abs(matrix: np.ndarray) -> np.ndarray:
+    k, n = matrix.shape
+    out = np.zeros(k, dtype=np.float64)
+    if k == 0 or n == 0:
+        return out
+    col_chunk = max(1, (8 << 20) // max(1, 8 * k))
+    for c0 in range(0, n, col_chunk):
+        blk = matrix[:, c0 : min(n, c0 + col_chunk)]
+        rmax = np.maximum(np.max(blk, axis=1), -np.min(blk, axis=1))
+        np.maximum(out, rmax, out=out)
+    return out
+
+
+def _ozaki_rows_safe_against(
+    rows: np.ndarray,
+    col_weights: np.ndarray,
+    *,
+    max_width: int,
+    rel_tol: float = 1e-12,
+    transpose_rows: bool = False,
+) -> bool:
+    """Verify row pre-rounding error stays bounded relative to contraction scale.
+
+    For each row ``r`` of ``A`` (or column of ``B`` when ``transpose_rows`` is
+    ``True``), compares the upper bound ``min(|A[r, :]|, 0.5 * grid[r]) @ w``
+    against ``|A[r, :]| @ w`` where ``w[l] = max_j |B[l, j]|``. This stays
+    scale-invariant and catches adversarial extreme intra-row dynamic range
+    where large entries lie in the null space of the partner operand.
+    """
+
+    if transpose_rows:
+        k, m = rows.shape
+    else:
+        m, k = rows.shape
+    if m == 0 or k == 0:
+        return True
+    if not np.all(np.isfinite(col_weights)):
+        return False
+    w_sum = float(np.sum(col_weights))
+    if not np.isfinite(w_sum):
+        return False
+    if w_sum == 0.0:
+        return True
+
+    w = max_width - 1 if max_width >= 53 else max_width - 2
+    tol = max(rel_tol, float(k) * math.ldexp(1.0, -(w - 2)))
+    row_chunk = max(1, (8 << 20) // max(1, 8 * k))
+    with np.errstate(over="ignore", invalid="ignore"):
+        for r0 in range(0, m, row_chunk):
+            r1 = min(m, r0 + row_chunk)
+            blk = np.abs(rows[:, r0:r1].T if transpose_rows else rows[r0:r1])
+            rmax = np.max(blk, axis=1)
+            if not np.all(np.isfinite(rmax)):
+                return False
+            _, exp1 = np.frexp(rmax)
+            half_grid = np.where(
+                rmax > 0.0,
+                np.ldexp(0.5, np.maximum(exp1 - 1 - w, -1074)),
+                0.0,
+            )
+            eff = blk @ col_weights
+            if not np.all(np.isfinite(eff)):
+                return False
+            nz = eff > 0.0
+            if not np.any(nz):
+                continue
+            # Fast upper bound avoids allocating the clipped block on well-scaled rows.
+            suspect = (half_grid[nz] * w_sum) > (tol * eff[nz])
+            if not np.any(suspect):
+                continue
+            nz_idx = np.flatnonzero(nz)[suspect]
+            pert = np.minimum(blk[nz_idx], half_grid[nz_idx, None]) @ col_weights
+            if not np.all(np.isfinite(pert)) or bool(np.any(pert > tol * eff[nz_idx])):
+                return False
+    return True
+
+
+def ozaki_operands_safe(
+    left: np.ndarray,
+    right: np.ndarray,
+    *,
+    max_width: int,
+    shared: bool = False,
+    rel_tol: float = 1e-12,
+) -> bool:
+    """Return True when Ozaki-II row pre-rounding stays accurate for ``left @ right``."""
+
+    if left.size == 0 or right.size == 0:
+        return True
+    if shared:
+        col_weights = _chunked_col_max_abs(left)
+        return _ozaki_rows_safe_against(
+            left,
+            col_weights,
+            max_width=max_width,
+            rel_tol=rel_tol,
+            transpose_rows=False,
+        )
+    b_row_max = _chunked_row_max_abs(right)
+    if not _ozaki_rows_safe_against(
+        left,
+        b_row_max,
+        max_width=max_width,
+        rel_tol=rel_tol,
+        transpose_rows=False,
+    ):
+        return False
+    a_col_max = _chunked_col_max_abs(left)
+    return _ozaki_rows_safe_against(
+        right,
+        a_col_max,
+        max_width=max_width,
+        rel_tol=rel_tol,
+        transpose_rows=True,
+    )
+
+
 def qc_gemm(
     a: np.ndarray,
     b: np.ndarray,
@@ -228,8 +463,9 @@ def qc_gemm(
         msg = f"incompatible shapes for qc_gemm: {left.shape} and {right.shape}"
         raise ValueError(msg)
 
+    host: Hardware | None = None
     if backend == "ozaki":
-        ensure_ozaki_available(workspace=workspace_val)
+        host = ensure_ozaki_available(workspace=workspace_val)
 
     m, k = left.shape
     n = right.shape[1]
@@ -245,7 +481,27 @@ def qc_gemm(
         return result, GemmInfo("blas", "below ozaki crossover", blas=blas_provider())
 
     gram = gram_source(left, right)
-    max_width = max_width_for_ozaki(k, target_prefix=target_prefix)
+    try:
+        max_width = max_width_for_ozaki(k, target_prefix=target_prefix)
+    except ValueError:
+        result = np.asarray(left @ right, dtype=np.float64)
+        return result, GemmInfo("blas", "dot length exceeds ozaki headroom", blas=blas_provider())
+
+    if not pre_rounded and not ozaki_operands_safe(
+        left,
+        right,
+        max_width=max_width,
+        shared=gram is not None,
+    ):
+        result = np.asarray(left @ right, dtype=np.float64)
+        return result, GemmInfo(
+            "blas",
+            "dynamic range exceeds ozaki headroom",
+            blas=blas_provider(),
+        )
+
+    assert host is not None
+    eff_budget = ozaki_effective_budget(workspace_val, host.recommended_bytes)
 
     def prepare_rows(rows: np.ndarray) -> np.ndarray:
         if pre_rounded:
@@ -255,15 +511,84 @@ def qc_gemm(
         rounded.flags.writeable = False
         return rounded
 
-    lhs_arg = prepare_rows(gram if gram is not None else left)
-    rhs_t_arg = lhs_arg if gram is not None else prepare_rows(right.T)
-    with mx.stream(mx.gpu):
-        result, info = ozaki_gemm(
-            lhs_arg,
-            rhs_t_arg,
-            op_b="T",
-            backend="gpu",
-            workspace=workspace_val,
-            return_info=True,
+    if ozaki_gemm_fits(
+        m,
+        n,
+        k,
+        budget=eff_budget,
+        prefix=target_prefix,
+        shared=gram is not None,
+    ):
+        lhs_arg = prepare_rows(gram if gram is not None else left)
+        rhs_t_arg = lhs_arg if gram is not None else prepare_rows(right.T)
+        with mx.stream(mx.gpu):
+            result, info = ozaki_gemm(
+                lhs_arg,
+                rhs_t_arg,
+                op_b="T",
+                backend="gpu",
+                workspace=workspace_val,
+                return_info=True,
+            )
+        return np.asarray(result, dtype=np.float64), info
+
+    tiled = ozaki_tile_dims(m, n, k, budget=eff_budget, prefix=target_prefix)
+    if tiled is None:
+        result = np.asarray(left @ right, dtype=np.float64)
+        return result, GemmInfo("blas", "exceeds ozaki workspace", blas=blas_provider())
+
+    m_blk, n_blk = tiled
+    if allow_cpu_fallback_for_small and (
+        min(m_blk, n_blk, k) < min_dim_val or 2 * m_blk * n_blk * k < min_ops_val
+    ):
+        result = np.asarray(left @ right, dtype=np.float64)
+        return result, GemmInfo(
+            "blas",
+            "tiled block below ozaki crossover",
+            blas=blas_provider(),
         )
-    return np.asarray(result, dtype=np.float64), info
+
+    out = np.empty((m, n), dtype=np.float64, order="C")
+    total_tiles = 0
+    max_peak = 0
+    total_copy = 0
+    slabs_seen = 0
+    prefixes_seen: tuple[int, ...] = ()
+    with mx.stream(mx.gpu):
+        for r0 in range(0, m, m_blk):
+            r1 = min(m, r0 + m_blk)
+            lhs_tile = prepare_rows(left[r0:r1])
+            for c0 in range(0, n, n_blk):
+                c1 = min(n, c0 + n_blk)
+                if gram is not None and r0 == c0 and r1 == c1:
+                    rhs_tile_t = lhs_tile
+                else:
+                    rhs_tile_t = prepare_rows(right[:, c0:c1].T)
+                tile_res, tile_info = ozaki_gemm(
+                    lhs_tile,
+                    rhs_tile_t,
+                    op_b="T",
+                    backend="gpu",
+                    workspace=workspace_val,
+                    return_info=True,
+                )
+                out[r0:r1, c0:c1] = tile_res
+                total_tiles += max(1, int(tile_info.tiles))
+                max_peak = max(max_peak, int(tile_info.peak_bytes))
+                total_copy += int(tile_info.copy_bytes)
+                slabs_seen = max(slabs_seen, int(tile_info.slabs))
+                if tile_info.prefixes:
+                    prefixes_seen = tile_info.prefixes
+                del tile_res, rhs_tile_t
+            del lhs_tile
+
+    combined = GemmInfo(
+        "gpu",
+        "tiled Ozaki-II Metal 4",
+        prefixes=prefixes_seen,
+        slabs=slabs_seen,
+        tiles=total_tiles,
+        peak_bytes=max_peak,
+        copy_bytes=total_copy,
+    )
+    return out, combined

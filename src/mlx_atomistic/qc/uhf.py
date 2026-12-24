@@ -12,12 +12,18 @@ import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
+    ensure_ozaki_available,
+    ozaki_effective_budget,
     qc_gemm,
 )
-from mlx_atomistic.qc._dispatch import plan_exchange
+from mlx_atomistic.qc._dispatch import (
+    _density_exchange_block,
+    _half_transform_block,
+    plan_exchange,
+)
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
@@ -774,7 +780,22 @@ def _build_spin_exchange_from_mo_ozaki(
     k_mat = np.zeros((n_ao, n_ao), dtype=np.float64)
     infos: list[GemmInfo] = []
     c_occ_c = np.ascontiguousarray(c_occ, dtype=np.float64)
-    ht_cap = max(1, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao))
+    host = ensure_ozaki_available(workspace=config.ozaki_workspace_bytes)
+    eff_budget = ozaki_effective_budget(
+        config.ozaki_workspace_bytes,
+        host.recommended_bytes,
+    )
+    ht_cap = max(
+        1,
+        _half_transform_block(
+            n_ao,
+            n_occ,
+            n_aux,
+            budget=eff_budget,
+            prefix=config.ozaki_target_prefix,
+            host_cap_bytes=_UHF_HOST_BUFFER_CAP_BYTES,
+        ),
+    )
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
@@ -843,7 +864,23 @@ def _build_spin_exchange_from_density_ozaki(
     n_aux, n_ao, _ = b_tensor.shape
     if not np.any(density):
         return np.zeros((n_ao, n_ao), dtype=np.float64), []
-    p_blk = max(1, min(n_aux, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 16 * n_ao * n_ao)))
+    host = ensure_ozaki_available(workspace=config.ozaki_workspace_bytes)
+    eff_budget = ozaki_effective_budget(
+        config.ozaki_workspace_bytes,
+        host.recommended_bytes,
+    )
+    p_blk = _density_exchange_block(
+        n_ao,
+        n_aux,
+        budget=eff_budget,
+        prefix=config.ozaki_target_prefix,
+        host_cap_bytes=_UHF_HOST_BUFFER_CAP_BYTES,
+    )
+    if p_blk < 1:
+        return (
+            _build_spin_exchange_from_density(b_tensor, density),
+            [GemmInfo("blas", "exceeds ozaki workspace", blas=blas_provider())],
+        )
     k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
     d_c = np.ascontiguousarray(density, dtype=np.float64)
     infos: list[GemmInfo] = []
@@ -1722,7 +1759,12 @@ def run_uhf(
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
         raise ValueError(msg)
     backend, (p_blk_a, p_blk_b) = plan_exchange(
-        cfg, n_ao, n_aux, (n_alpha, n_beta), extra_factors=integrals.b_tensor_mp2
+        cfg,
+        n_ao,
+        n_aux,
+        (n_alpha, n_beta),
+        extra_factors=integrals.b_tensor_mp2,
+        has_initial_density=initial_density is not None,
     )
     automatic = cfg.backend == "auto"
     if automatic:

@@ -25,6 +25,12 @@ from mlx_atomistic._ozaki.tiles import GROUP, TILE_K, _padded
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
     ensure_metal_fp32_available,
+    ensure_ozaki_available,
+    max_width_for_ozaki,
+    ozaki_effective_budget,
+    ozaki_gemm_fits,
+    ozaki_operands_safe,
+    ozaki_tile_dims,
     qc_gemm,
 )
 
@@ -133,6 +139,77 @@ inline float2 df_decode_f64(uint lo, uint hi) {
         }
     }
     return df_two_sum(df_hi, df_lo);
+}
+
+inline float2 df_from_u64_scaled(ulong mag, int exp_lsb, uint sign) {
+    if (mag == ulong(0)) {
+        return float2(0.0f, 0.0f);
+    }
+    const uint lz = uint(metal::clz(mag));
+    const ulong norm = mag << lz;
+    const int exp_unbiased = exp_lsb + 63 - int(lz);
+    const int f32_exp = exp_unbiased + 127;
+    if (f32_exp <= 0) {
+        return float2(0.0f, 0.0f);
+    }
+    if (f32_exp >= 255) {
+        return float2(as_type<float>((sign << 31u) | 0x7f800000u), 0.0f);
+    }
+    const uint top23 = uint((norm >> 40u) & ulong(0x7fffff));
+    const float df_hi = as_type<float>((sign << 31u) | (uint(f32_exp) << 23u) | top23);
+    const ulong rem40 = norm & ulong(0xffffffffff);
+    float df_lo = 0.0f;
+    if (rem40 != ulong(0)) {
+        const uint lz_r = uint(metal::clz(rem40));
+        const ulong norm_r = rem40 << lz_r;
+        ulong top24_r = norm_r >> 40u;
+        const ulong round_bit = (norm_r >> 39u) & ulong(1);
+        const ulong sticky = (norm_r & ulong(0x7fffffffff)) != ulong(0) ? ulong(1) : ulong(0);
+        if (round_bit != ulong(0) && (sticky != ulong(0) || (top24_r & ulong(1)) != ulong(0))) {
+            top24_r += ulong(1);
+        }
+        int exp_r = exp_unbiased - int(lz_r);
+        if (top24_r == (ulong(1) << 24u)) {
+            top24_r >>= 1u;
+            exp_r += 1;
+        }
+        const int lo_f32_exp = exp_r + 127;
+        if (lo_f32_exp >= 1 && lo_f32_exp < 255) {
+            df_lo = as_type<float>(
+                (sign << 31u) | (uint(lo_f32_exp) << 23u) | uint(top24_r & ulong(0x7fffff))
+            );
+        }
+    }
+    return df_two_sum(df_hi, df_lo);
+}
+
+inline float2 df_sub_f64_words(uint2 w1, uint2 w2) {
+    const uint s1 = w1.y >> 31u;
+    const uint e1 = (w1.y >> 20u) & 0x7ffu;
+    const uint f1 = w1.y & 0xfffffu;
+    const uint s2 = w2.y >> 31u;
+    const uint e2 = (w2.y >> 20u) & 0x7ffu;
+    const uint f2 = w2.y & 0xfffffu;
+    const int de = int(e1) - int(e2);
+    if (e1 == 2047u || e2 == 2047u || e1 == 0u || e2 == 0u || s1 != s2 || de < -1 || de > 1) {
+        return df_sub(df_decode_f64(w1.x, w1.y), df_decode_f64(w2.x, w2.y));
+    }
+    ulong m1 = (ulong(1) << 52u) | (ulong(f1) << 32u) | ulong(w1.x);
+    ulong m2 = (ulong(1) << 52u) | (ulong(f2) << 32u) | ulong(w2.x);
+    int base_exp;
+    if (e1 == e2) {
+        base_exp = int(e1) - 1075;
+    } else if (e1 == e2 + 1u) {
+        m1 <<= 1u;
+        base_exp = int(e2) - 1075;
+    } else {
+        m2 <<= 1u;
+        base_exp = int(e1) - 1075;
+    }
+    if (m1 >= m2) {
+        return df_from_u64_scaled(m1 - m2, base_exp, s1);
+    }
+    return df_from_u64_scaled(m2 - m1, base_exp, s1 ^ 1u);
 }
 
 inline uint2 decode_tri(uint t) {
@@ -266,13 +343,128 @@ _MP2_REDUCE_BODY_TEMPLATE = """
     }
 """
 
-_MP2_REDUCE_U64_SOURCE = _MP2_REDUCE_BODY_TEMPLATE.replace(
-    "__LOAD_EXPR__(idx2)",
-    "df_decode_f64(data[2u * idx2], data[2u * idx2 + 1u])",
-).replace(
-    "__LOAD_EXPR__(idx1)",
-    "df_decode_f64(data[2u * idx1], data[2u * idx1 + 1u])",
-)
+_MP2_REDUCE_U64_SOURCE = """
+    threadgroup uint2 tile_t[16][17];
+    threadgroup float2 s_ea[16];
+    threadgroup float2 s_eb[16];
+    threadgroup float2 s_os[256];
+    threadgroup float2 s_ss[256];
+
+    const uint padded_n = uint(dims[0]);
+    const uint bj = uint(dims[2]);
+    const uint n_virt = uint(dims[3]);
+    const uint is_diag_block = uint(dims[4]);
+    const uint n_ab_tiles = uint(dims[6]);
+    const uint n_ij_pairs = uint(dims[7]);
+    const uint i0 = uint(dims[8]);
+    const uint j0 = uint(dims[9]);
+    const uint num_groups = uint(dims[10]);
+
+    const uint tx = thread_position_in_threadgroup.x;
+    const uint ty = thread_position_in_threadgroup.y;
+    const uint tid = ty * 16u + tx;
+    const uint gid = threadgroup_position_in_grid.x;
+    const uint total_work = n_ij_pairs * n_ab_tiles;
+
+    float2 os_acc = float2(0.0f, 0.0f);
+    float2 ss_acc = float2(0.0f, 0.0f);
+
+    for (uint work_id = gid; work_id < total_work; work_id += num_groups) {
+        const uint ij_idx = work_id / n_ab_tiles;
+        const uint ab_idx = work_id - ij_idx * n_ab_tiles;
+        uint li;
+        uint lj;
+        if (is_diag_block != 0u) {
+            uint2 ij = decode_tri(ij_idx);
+            li = ij.x;
+            lj = ij.y;
+        } else {
+            li = ij_idx / bj;
+            lj = ij_idx - li * bj;
+        }
+        const uint2 ab = decode_tri(ab_idx);
+        const uint a0 = ab.x * 16u;
+        const uint b0 = ab.y * 16u;
+        const bool same_occ = (is_diag_block != 0u) && (li == lj);
+
+        if (ty == 0u) {
+            const uint aa = a0 + tx;
+            s_ea[tx] = aa < n_virt
+                ? float2(eps_vir[2u * aa], eps_vir[2u * aa + 1u])
+                : float2(0.0f, 0.0f);
+        }
+        if (ty == 1u) {
+            const uint bb = b0 + tx;
+            s_eb[tx] = bb < n_virt
+                ? float2(eps_vir[2u * bb], eps_vir[2u * bb + 1u])
+                : float2(0.0f, 0.0f);
+        }
+
+        if (!same_occ) {
+            const uint bt_row = b0 + ty;
+            const uint at_col = a0 + tx;
+            if (bt_row < n_virt && at_col < n_virt) {
+                const size_t idx2 = size_t(li * n_virt + bt_row) * size_t(padded_n)
+                    + size_t(lj * n_virt + at_col);
+                tile_t[ty][tx] = uint2(data[2u * idx2], data[2u * idx2 + 1u]);
+            } else {
+                tile_t[ty][tx] = uint2(0u, 0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint a = a0 + ty;
+        const uint b = b0 + tx;
+        if (a < n_virt && b < n_virt && a <= b) {
+            const size_t idx1 = size_t(li * n_virt + a) * size_t(padded_n)
+                + size_t(lj * n_virt + b);
+            const uint2 w1 = uint2(data[2u * idx1], data[2u * idx1 + 1u]);
+            const float2 v1 = df_decode_f64(w1.x, w1.y);
+            const uint gi = i0 + li;
+            const uint gj = j0 + lj;
+            const float2 eps_i = float2(eps_occ[2u * gi], eps_occ[2u * gi + 1u]);
+            const float2 eps_j = float2(eps_occ[2u * gj], eps_occ[2u * gj + 1u]);
+            const float2 denom = df_sub(df_add(eps_i, eps_j), df_add(s_ea[ty], s_eb[tx]));
+            const float2 inv_d = df_div(float2(1.0f, 0.0f), denom);
+            if (same_occ) {
+                const float2 sq1 = df_mul(v1, v1);
+                const float2 term = (a == b) ? sq1 : float2(2.0f * sq1.x, 2.0f * sq1.y);
+                os_acc = df_add(os_acc, df_mul(term, inv_d));
+            } else if (a == b) {
+                const float2 sq1 = df_mul(v1, v1);
+                os_acc = df_add(os_acc, df_mul(float2(2.0f * sq1.x, 2.0f * sq1.y), inv_d));
+            } else {
+                const uint2 w2 = tile_t[tx][ty];
+                const float2 v2 = df_decode_f64(w2.x, w2.y);
+                const float2 sq1 = df_mul(v1, v1);
+                const float2 sq2 = df_mul(v2, v2);
+                const float2 os_sum = df_add(sq1, sq2);
+                os_acc = df_add(os_acc, df_mul(float2(2.0f * os_sum.x, 2.0f * os_sum.y), inv_d));
+                const float2 diff = df_sub_f64_words(w1, w2);
+                const float2 ss_sq = df_mul(diff, diff);
+                ss_acc = df_add(ss_acc, df_mul(float2(2.0f * ss_sq.x, 2.0f * ss_sq.y), inv_d));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    s_os[tid] = os_acc;
+    s_ss[tid] = ss_acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_os[tid] = df_add(s_os[tid], s_os[tid + stride]);
+            s_ss[tid] = df_add(s_ss[tid], s_ss[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        partials[4u * gid + 0u] = s_os[0].x;
+        partials[4u * gid + 1u] = s_os[0].y;
+        partials[4u * gid + 2u] = s_ss[0].x;
+        partials[4u * gid + 3u] = s_ss[0].y;
+    }
+"""
 
 _MP2_REDUCE_F32_SOURCE = _MP2_REDUCE_BODY_TEMPLATE.replace(
     "__LOAD_EXPR__(idx2)",
@@ -669,7 +861,33 @@ def _build_b_iap_ozaki(
     c_occ_c = np.ascontiguousarray(c_occ, dtype=np.float64)
     c_vir_c = np.ascontiguousarray(c_vir, dtype=np.float64)
     bytes_per_p = max(1, 8 * (n_ao * n_ao + 2 * n_ao * n_occ + n_occ * n_vir))
-    p_blk = max(1, min(n_aux, _OZAKI_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+    host_cap_p = max(1, min(n_aux, _OZAKI_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+    host = ensure_ozaki_available(workspace=workspace)
+    eff_budget = ozaki_effective_budget(workspace, host.recommended_bytes)
+    lo, hi = 1, host_cap_p
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        fits_1 = ozaki_gemm_fits(
+            mid * n_ao,
+            n_occ,
+            n_ao,
+            budget=eff_budget,
+            prefix=target_prefix,
+            shared=False,
+        )
+        fits_2 = ozaki_gemm_fits(
+            mid * n_occ,
+            n_vir,
+            n_ao,
+            budget=eff_budget,
+            prefix=target_prefix,
+            shared=False,
+        )
+        if fits_1 and fits_2:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    p_blk = max(1, hi)
 
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
@@ -762,27 +980,50 @@ def contract_ri_b_metal(
     out = np.empty((n_eff, n_cols), dtype=np.float64, order="C")
 
     if precision == "fp64":
-        col_blk = max(
-            1,
-            min(n_cols, _RI_B_CONTRACT_CAP_BYTES // max(1, 16 * (n_aux + n_eff))),
+        try:
+            max_width = max_width_for_ozaki(n_aux, target_prefix=target_prefix)
+        except ValueError:
+            return np.ascontiguousarray(proj @ eri, dtype=np.float64)
+        if not ozaki_operands_safe(proj, eri, max_width=max_width, shared=False):
+            return np.ascontiguousarray(proj @ eri, dtype=np.float64)
+
+        host = ensure_ozaki_available(workspace=workspace)
+        eff_budget = ozaki_effective_budget(workspace, host.recommended_bytes)
+        max_rows = max(1, _RI_B_CONTRACT_CAP_BYTES // max(1, 8 * n_aux))
+        max_cols = max(1, _RI_B_CONTRACT_CAP_BYTES // max(1, 8 * n_aux))
+        tiled = ozaki_tile_dims(
+            n_eff,
+            n_cols,
+            n_aux,
+            budget=eff_budget,
+            prefix=target_prefix,
+            max_m=max_rows,
+            max_n=max_cols,
         )
+        if tiled is None:
+            return np.ascontiguousarray(proj @ eri, dtype=np.float64)
+        row_blk, col_blk = tiled
         with bounded_qc_allocator():
-            for c0 in range(0, n_cols, col_blk):
-                c1 = min(n_cols, c0 + col_blk)
-                eri_chunk = np.ascontiguousarray(eri[:, c0:c1], dtype=np.float64)
-                prod, _ = qc_gemm(
-                    proj,
-                    eri_chunk,
-                    op_a="N",
-                    op_b="N",
-                    backend="ozaki",
-                    workspace=workspace,
-                    target_prefix=target_prefix,
-                    min_dim=min_dim,
-                    min_ops=min_ops,
-                )
-                out[:, c0:c1] = prod
-                del eri_chunk, prod
+            for r0 in range(0, n_eff, row_blk):
+                r1 = min(n_eff, r0 + row_blk)
+                proj_chunk = np.ascontiguousarray(proj[r0:r1], dtype=np.float64)
+                for c0 in range(0, n_cols, col_blk):
+                    c1 = min(n_cols, c0 + col_blk)
+                    eri_chunk = np.ascontiguousarray(eri[:, c0:c1], dtype=np.float64)
+                    prod, _ = qc_gemm(
+                        proj_chunk,
+                        eri_chunk,
+                        op_a="N",
+                        op_b="N",
+                        backend="ozaki",
+                        workspace=workspace,
+                        target_prefix=target_prefix,
+                        min_dim=min_dim,
+                        min_ops=min_ops,
+                    )
+                    out[r0:r1, c0:c1] = prod
+                    del eri_chunk, prod
+                del proj_chunk
         return out
 
     ensure_metal_fp32_available()
@@ -1255,6 +1496,9 @@ def run_rimp2_ozaki_metal(
                     planes=target_prefix,
                     column=False,
                 )
+            lhs_unbilled: dict[int, int] = {
+                ib: packed_lhs[ib].upload_bytes for ib in stripe
+            }
             prepack_s += time.perf_counter() - t_pack
             _record_memory_peak(profile)
 
@@ -1276,7 +1520,7 @@ def run_rimp2_ozaki_metal(
                     exp_j_gpu = blk_j.exp_gpu
                     pn = blk_j.padded_m
                     width_j = blk_j.width
-                    j_copy_bytes = 0
+                    j_copy_bytes = lhs_unbilled.pop(jb, 0)
                 else:
                     t_pack_j = time.perf_counter()
                     b_j = np.ascontiguousarray(b_iap[j0:j1].reshape(bj * n_virt, n_aux))
@@ -1348,6 +1592,7 @@ def run_rimp2_ozaki_metal(
                     scratch_bytes = (
                         pair_prefix * (pm * depth + depth * pn + pm * pn) + 8 * pm * pn
                     )
+                    i_copy_bytes = lhs_unbilled.pop(ib, 0)
                     gemm_infos.append(
                         GemmInfo(
                             "gpu",
@@ -1356,7 +1601,7 @@ def run_rimp2_ozaki_metal(
                             slabs=1,
                             tiles=1,
                             peak_bytes=scratch_bytes,
-                            copy_bytes=j_copy_bytes + int(partials.nbytes),
+                            copy_bytes=i_copy_bytes + j_copy_bytes + int(partials.nbytes),
                         )
                     )
                     j_copy_bytes = 0
@@ -1473,11 +1718,13 @@ def run_rimp2_mlx_fp32(
             stripe_set = set(stripe)
             stripe_min = stripe[0]
             b_gpu_stripe: dict[int, tuple[mx.array, int]] = {}
+            lhs_unbilled: dict[int, int] = {}
             t_up = time.perf_counter()
             for ib in stripe:
                 i0, i1 = ranges[ib]
-                buf, pm, _ = _upload_fp32_block(i0, i1)
+                buf, pm, i_bytes = _upload_fp32_block(i0, i1)
                 b_gpu_stripe[ib] = (buf, pm)
+                lhs_unbilled[ib] = i_bytes
             mx.eval(*(buf for buf, _ in b_gpu_stripe.values()))
             prepack_s += time.perf_counter() - t_up
             _record_memory_peak(profile)
@@ -1487,7 +1734,7 @@ def run_rimp2_mlx_fp32(
                 bj = j1 - j0
                 if jb in stripe_set:
                     b_j_gpu, pn = b_gpu_stripe[jb]
-                    j_copy_bytes = 0
+                    j_copy_bytes = lhs_unbilled.pop(jb, 0)
                 else:
                     t_up_j = time.perf_counter()
                     b_j_gpu, pn, j_copy_bytes = _upload_fp32_block(j0, j1)
@@ -1538,7 +1785,10 @@ def run_rimp2_mlx_fp32(
                         j0=j0,
                         use_u64=False,
                     )
-                    pending.append((partials, bi, bj, int(i_flat.nbytes), j_copy_bytes))
+                    i_copy_bytes = lhs_unbilled.pop(ib, 0)
+                    pending.append(
+                        (partials, bi, bj, int(i_flat.nbytes), i_copy_bytes + j_copy_bytes)
+                    )
                     j_copy_bytes = 0
                     if len(pending) >= _FP32_BATCH_BLOCKS:
                         mx.eval(*(item[0] for item in pending))

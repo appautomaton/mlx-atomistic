@@ -1,0 +1,966 @@
+"""Regression tests for QC identity validation, Ozaki dispatch, dynamic range, and telemetry."""
+
+from __future__ import annotations
+
+import math
+import struct
+from contextlib import nullcontext
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from mlx_atomistic._ozaki import GemmInfo
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, Hardware
+from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+from mlx_atomistic.qc import (
+    BasisSet,
+    BasisShell,
+    MolecularSystem,
+    PointChargeField,
+    RHFConfig,
+    RHFResult,
+    RIUMP2Config,
+    UHFConfig,
+    UHFResult,
+    _backend,
+    _dispatch,
+    _mp2_metal,
+    _ump2_metal,
+    _validation,
+    build_ri_b_tensor,
+    build_ri_integrals,
+    load_basis,
+    run_rhf,
+    run_rimp2,
+    run_riump2,
+    run_uhf,
+)
+from mlx_atomistic.qc import integrals as _integrals_mod
+from mlx_atomistic.qc import rhf as _rhf_mod
+from mlx_atomistic.qc import uhf as _uhf_mod
+from mlx_atomistic.qc import ump2 as _ump2_mod
+
+_FAKE_APPLE10 = Hardware("darwin", True, True, 27, 10, 32 << 30)
+
+
+def _fake_ozaki_available(workspace: int = MAX_WORKSPACE) -> Hardware:
+    _ = workspace
+    return _FAKE_APPLE10
+
+
+def _h2_system(z_bond: float = 1.4, *, axis: str = "z", swap: bool = False) -> MolecularSystem:
+    if axis == "z":
+        coords = [[0.0, 0.0, 0.0], [0.0, 0.0, z_bond]]
+    else:
+        coords = [[0.0, 0.0, 0.0], [z_bond, 0.0, 0.0]]
+    if swap:
+        coords = [coords[1], coords[0]]
+    return MolecularSystem.from_positions(["H", "H"], coords, unit="bohr")
+
+
+def _astra_symmetric_pc(*, include_nuc_mm: bool) -> PointChargeField:
+    # Symmetric +/-0.25 e field on H2(0,0,0)-(0,0,1.4) has exact E_nuc_mm == 0.0
+    # even when include_nuc_mm=True, while strongly polarizing V_mm.
+    return PointChargeField(
+        coords_bohr=np.array([[1.3, 0.0, 2.7], [1.3, 0.0, -1.3]], dtype=np.float64),
+        charges=np.array([0.25, -0.25], dtype=np.float64),
+        include_nuc_mm=include_nuc_mm,
+    )
+
+
+def _make_budget_checked_ozaki_spy(
+    budget: int,
+    calls: list[tuple[int, int, int, bool]],
+):
+    """Spy on ozaki_gemm enforcing the exact _ozaki/metal.py:889-893 workspace bounds."""
+
+    def _spy(
+        a: np.ndarray,
+        b: np.ndarray,
+        *,
+        op_b: str = "N",
+        backend: str = "gpu",
+        workspace: int = MAX_WORKSPACE,
+        return_info: bool = False,
+        **kwargs,
+    ):
+        _ = backend, kwargs
+        right = b.T if op_b == "T" else b
+        m, k = a.shape
+        n = right.shape[1]
+        shared = (a is b and op_b == "T") or (
+            op_b == "T" and a.shape == b.shape and np.shares_memory(a, b)
+        )
+        eff = min(workspace, MAX_WORKSPACE, budget)
+        inputs = input_usage(m, n, k, False, shared=shared)
+        if inputs.peak_bytes >= eff:
+            raise MemoryError("Resident binary64 inputs exceed the workspace budget")
+        minimum = tile_usage(1, 1, k, (18,))
+        if inputs.peak_bytes + minimum.peak_bytes > eff:
+            raise MemoryError("Workspace cannot fit one padded output tile")
+        calls.append((m, n, k, shared))
+        out = np.asarray(a @ right, dtype=np.float64)
+        info = GemmInfo(
+            "gpu",
+            "budget-checked spy",
+            prefixes=(18,),
+            slabs=1,
+            tiles=1,
+            peak_bytes=inputs.peak_bytes + minimum.peak_bytes,
+            copy_bytes=inputs.copy_bytes,
+        )
+        return (out, info) if return_info else out
+
+    return _spy
+
+
+def test_p1b_validation_fingerprints_and_mp2_ump2_identity_rejection() -> None:
+    """Verify P1-B identity fingerprints and MP2/UMP2 stale/swapped/embedding rejection."""
+
+    h2_z = _h2_system(1.4, axis="z")
+    h2_x = _h2_system(1.4, axis="x")
+    h2_swap = _h2_system(1.4, axis="z", swap=True)
+
+    pc_true = _astra_symmetric_pc(include_nuc_mm=True)
+    pc_false = _astra_symmetric_pc(include_nuc_mm=False)
+    pc_empty = PointChargeField(
+        np.empty((0, 3), dtype=np.float64),
+        np.empty((0,), dtype=np.float64),
+    )
+    pc_zero = PointChargeField(
+        np.array([[1.3, 0.0, 2.7]], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+    )
+
+    # Electronic embedding fingerprint is invariant to include_nuc_mm and distinguishes vacuum.
+    fp_true = _validation.compute_electronic_embedding_fingerprint(pc_true)
+    fp_false = _validation.compute_electronic_embedding_fingerprint(pc_false)
+    assert fp_true == fp_false
+    assert fp_true != _validation.VACUUM_EMBEDDING_FINGERPRINT
+    assert _validation.compute_electronic_embedding_fingerprint(None) == (
+        _validation.VACUUM_EMBEDDING_FINGERPRINT
+    )
+    assert _validation.compute_electronic_embedding_fingerprint(pc_empty) == (
+        _validation.VACUUM_EMBEDDING_FINGERPRINT
+    )
+    assert _validation.compute_electronic_embedding_fingerprint(pc_zero) == (
+        _validation.VACUUM_EMBEDDING_FINGERPRINT
+    )
+    assert _validation.is_embedded_fingerprint(fp_true)
+    assert not _validation.is_embedded_fingerprint(_validation.VACUUM_EMBEDDING_FINGERPRINT)
+    assert not _validation.is_embedded_fingerprint(None)
+
+    # Swapped-frame H2 STO-3G has identical overlap and nuclear_repulsion_energy
+    # yet distinct geometry/basis fingerprints.
+    ri_z = build_ri_integrals(h2_z, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_x = build_ri_integrals(h2_x, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_swap = build_ri_integrals(h2_swap, "sto-3g", aux_basis="def2-svp-jkfit")
+    np.testing.assert_allclose(ri_z.overlap, ri_x.overlap, atol=1e-15)
+    assert ri_z.nuclear_repulsion_energy == pytest.approx(ri_x.nuclear_repulsion_energy)
+    assert ri_z.geometry_basis_fingerprint != ri_x.geometry_basis_fingerprint
+    assert ri_z.geometry_basis_fingerprint != ri_swap.geometry_basis_fingerprint
+
+    rhf_z = run_rhf(ri_z, config=RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10))
+    uhf_z = run_uhf(
+        ri_z, spin=0, config=UHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    )
+
+    # Swapped-frame rejection in both run_rimp2 and run_riump2.
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_rimp2(rhf_z, ri_x)
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_rimp2(rhf_z, ri_swap)
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_rimp2(rhf_z, ri_z, system=h2_x)
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_rimp2(rhf_z, b_tensor=ri_z.b_tensor, system=h2_x)
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_riump2(uhf_z, ri_x)
+    with pytest.raises(ValueError, match="fingerprint"):
+        run_riump2(uhf_z, ri_z, system=h2_x)
+
+    # Vacuum vs embedded rejection for both include_nuc_mm=True and include_nuc_mm=False.
+    for pc in (pc_true, pc_false):
+        ri_emb = build_ri_integrals(h2_z, "sto-3g", aux_basis="def2-svp-jkfit", point_charges=pc)
+        assert ri_emb.nuclear_repulsion_energy == pytest.approx(ri_z.nuclear_repulsion_energy)
+        rhf_emb = run_rhf(
+            ri_emb, config=RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+        )
+        uhf_emb = run_uhf(
+            ri_emb, spin=0, config=UHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+        )
+        with pytest.raises(ValueError, match="embedding"):
+            run_rimp2(rhf_z, ri_emb)
+        with pytest.raises(ValueError, match="embedding"):
+            run_rimp2(rhf_emb, ri_z)
+        with pytest.raises(ValueError, match="embedding"):
+            run_riump2(uhf_z, ri_emb)
+        with pytest.raises(ValueError, match="embedding"):
+            run_riump2(uhf_emb, ri_z)
+        with pytest.raises(ValueError, match="embedding"):
+            run_riump2(uhf_z, b_tensor=ri_emb.b_tensor, system=h2_z, point_charges=pc)
+
+        # Missing embedding metadata on manually built SCF results is rejected for embedded runs.
+        manual_rhf = RHFResult(
+            converged=True,
+            iterations=1,
+            total_energy=rhf_emb.total_energy,
+            electronic_energy=rhf_emb.electronic_energy,
+            nuclear_repulsion_energy=rhf_emb.nuclear_repulsion_energy,
+            orbital_energies=rhf_emb.orbital_energies,
+            mo_coefficients=rhf_emb.mo_coefficients,
+            density_matrix=rhf_emb.density_matrix,
+            overlap_matrix=rhf_emb.overlap_matrix,
+            fock_matrix=rhf_emb.fock_matrix,
+            n_occ=rhf_emb.n_occ,
+            n_mo=rhf_emb.n_mo,
+            backend_used="cpu",
+            gemm_info=(),
+            max_diis_error=0.0,
+        )
+        manual_uhf = UHFResult(
+            converged=True,
+            iterations=1,
+            total_energy=uhf_emb.total_energy,
+            electronic_energy=uhf_emb.electronic_energy,
+            nuclear_repulsion_energy=uhf_emb.nuclear_repulsion_energy,
+            mo_energies_alpha=uhf_emb.mo_energies_alpha,
+            mo_energies_beta=uhf_emb.mo_energies_beta,
+            mo_coefficients_alpha=uhf_emb.mo_coefficients_alpha,
+            mo_coefficients_beta=uhf_emb.mo_coefficients_beta,
+            density_matrix_alpha=uhf_emb.density_matrix_alpha,
+            density_matrix_beta=uhf_emb.density_matrix_beta,
+            overlap_matrix=uhf_emb.overlap_matrix,
+            fock_matrix_alpha=uhf_emb.fock_matrix_alpha,
+            fock_matrix_beta=uhf_emb.fock_matrix_beta,
+            n_alpha=uhf_emb.n_alpha,
+            n_beta=uhf_emb.n_beta,
+            n_mo=uhf_emb.n_mo,
+            spin=0,
+            s_squared=0.0,
+            spin_contamination=0.0,
+            multiplicity=1.0,
+            max_diis_error=0.0,
+        )
+        with pytest.raises(ValueError, match="missing electronic embedding metadata"):
+            run_rimp2(manual_rhf, ri_emb)
+        with pytest.raises(ValueError, match="missing electronic embedding metadata"):
+            run_riump2(manual_uhf, ri_emb)
+
+    # RIIntegrals.replace recomputes embedding and core Hamiltonian fingerprints cleanly.
+    ri_replaced = replace(ri_z, point_charges=pc_false)
+    assert ri_replaced.electronic_embedding_fingerprint == fp_false
+    with pytest.raises(ValueError, match="embedding"):
+        run_rimp2(rhf_z, ri_replaced)
+
+    # Validation helper checks aux_basis mismatch when requested.
+    aux_ri = load_basis(h2_z, "def2-svp-ri")
+    with pytest.raises(ValueError, match="auxiliary basis"):
+        _validation.validate_integrals_identity(
+            ri_z,
+            system=h2_z,
+            basis=load_basis(h2_z, "sto-3g"),
+            aux_basis=aux_ri,
+            point_charges=None,
+        )
+
+
+def test_p1f_density_exchange_preflight_and_tiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P1-F Shape 1: (1024, 8, 128) at 96 MiB workspace never overflows Ozaki budget."""
+
+    n_ao, n_aux, n_occ = 1024, 8, 128
+    workspace = 96 << 20
+
+    # Confirm the un-tiled second density-exchange GEMM alone exceeds 96 MiB.
+    untiled_second = input_usage(n_ao, n_ao, n_aux * n_ao, False, shared=False)
+    assert untiled_second.peak_bytes > workspace
+
+    # Density-exchange slab planner shrinks bp so both GEMMs stay strictly inside 96 MiB.
+    d_blk = _dispatch._density_exchange_block(n_ao, n_aux, budget=workspace, prefix=18)
+    assert 1 <= d_blk < n_aux
+    assert _backend.ozaki_gemm_fits(
+        d_blk * n_ao, n_ao, n_ao, budget=workspace, prefix=18, shared=False
+    )
+    assert _backend.ozaki_gemm_fits(
+        n_ao, n_ao, d_blk * n_ao, budget=workspace, prefix=18, shared=False
+    )
+
+    # When workspace cannot fit even 1 aux density slab, plan_exchange falls back to CPU.
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_APPLE10, 24 << 30))
+    tiny_ws_cfg = RHFConfig(
+        backend="auto",
+        ozaki_workspace_bytes=16 << 20,
+        ozaki_min_dim=0,
+        ozaki_min_ops=0,
+    )
+    assert (
+        _dispatch.plan_exchange(
+            tiny_ws_cfg, n_ao, n_aux, (n_occ,), has_initial_density=True
+        )[0]
+        == "cpu"
+    )
+
+    # Execute both RHF and UHF density-exchange builders with strict budget enforcement.
+    rng = np.random.default_rng(11)
+    b_tensor = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+    idx = np.arange(n_ao)
+    for p in range(n_aux):
+        b_tensor[p, idx, idx] = 0.25 + 0.05 * p
+        b_tensor[p, 0, p + 1] = b_tensor[p, p + 1, 0] = 0.1 * (p + 1)
+    d_half = rng.standard_normal((n_ao, 4)) * 0.05
+    density = d_half @ d_half.T
+    density = 0.5 * density + 0.5 * density.T
+
+    calls: list[tuple[int, int, int, bool]] = []
+    spy = _make_budget_checked_ozaki_spy(workspace, calls)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_rhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_uhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ozaki_gemm", spy)
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    rhf_cfg = RHFConfig(
+        backend="ozaki",
+        ozaki_workspace_bytes=workspace,
+        ozaki_min_dim=0,
+        ozaki_min_ops=0,
+    )
+    k_rhf_oz, infos_rhf = _rhf_mod._build_exchange_half_from_density_ozaki(
+        b_tensor, density, config=rhf_cfg
+    )
+    k_rhf_cpu = _rhf_mod._build_exchange_half_from_density(b_tensor, density)
+    assert calls
+    assert all(info.route == "gpu" for info in infos_rhf)
+    np.testing.assert_allclose(k_rhf_oz, k_rhf_cpu, rtol=0.0, atol=1e-12)
+
+    calls.clear()
+    uhf_cfg = UHFConfig(
+        backend="ozaki",
+        ozaki_workspace_bytes=workspace,
+        ozaki_min_dim=0,
+        ozaki_min_ops=0,
+    )
+    k_uhf_oz, infos_uhf = _uhf_mod._build_spin_exchange_from_density_ozaki(
+        b_tensor, density, config=uhf_cfg
+    )
+    k_uhf_cpu = _uhf_mod._build_spin_exchange_from_density(b_tensor, density)
+    assert calls
+    assert all(info.route == "gpu" for info in infos_uhf)
+    np.testing.assert_allclose(k_uhf_oz, k_uhf_cpu, rtol=0.0, atol=1e-12)
+
+    # Direct qc_gemm on the exact 128.02 MiB GEMM-2 shape tiles cleanly within 96 MiB.
+    calls.clear()
+    w_small = np.zeros((n_aux * n_ao, n_ao), dtype=np.float64)
+    w_small[:16, :16] = rng.standard_normal((16, 16))
+    b_small = np.zeros((n_aux * n_ao, n_ao), dtype=np.float64)
+    b_small[:16, :16] = rng.standard_normal((16, 16))
+    prod_tiled, info_tiled = _backend.qc_gemm(
+        w_small,
+        b_small,
+        op_a="T",
+        op_b="N",
+        backend="ozaki",
+        workspace=workspace,
+        min_dim=0,
+        min_ops=0,
+    )
+    assert info_tiled.route == "gpu"
+    assert len(calls) > 1
+    np.testing.assert_allclose(prod_tiled, w_small.T @ b_small, rtol=0.0, atol=1e-12)
+
+
+def test_p1f_eigh_b_contraction_row_and_column_tiling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P1-F Shape 2: (n_aux, n_eff, n_ao) = (8192, 8191, 32) tiles within 512 MiB."""
+
+    n_aux, n_eff, n_ao = 8192, 8191, 32
+    n_cols = n_ao * n_ao
+    workspace = MAX_WORKSPACE
+
+    # Confirm the old un-tiled 1024-column chunk exceeded 512 MiB (576.04 MiB).
+    untiled = input_usage(n_eff, n_cols, n_aux, False, shared=False)
+    assert untiled.peak_bytes > workspace
+
+    tiled = _backend.ozaki_tile_dims(n_eff, n_cols, n_aux, budget=workspace, prefix=18)
+    assert tiled is not None
+    row_blk, col_blk = tiled
+    assert row_blk < n_eff
+    assert _backend.ozaki_gemm_fits(
+        row_blk, col_blk, n_aux, budget=workspace, prefix=18, shared=False
+    )
+
+    # Exercise real contract_ri_b_metal on the exact (8191, 8192) @ (8192, 1024) shape
+    # with strict budget enforcement on every Ozaki GEMM call.
+    proj = np.zeros((n_eff, n_aux), dtype=np.float64)
+    proj[np.arange(n_eff), np.arange(n_eff)] = 1.0
+    eri_2d = np.zeros((n_aux, n_cols), dtype=np.float64)
+    eri_2d[0, :] = 1.5
+    eri_2d[n_eff - 1, :] = -0.75
+
+    calls: list[tuple[int, int, int, bool]] = []
+    spy = _make_budget_checked_ozaki_spy(workspace, calls)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_mp2_metal, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_mp2_metal, "bounded_qc_allocator", nullcontext)
+    monkeypatch.setattr(_backend, "ozaki_gemm", spy)
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    got = _mp2_metal.contract_ri_b_metal(
+        proj,
+        eri_2d,
+        precision="fp64",
+        workspace=workspace,
+        min_dim=0,
+        min_ops=0,
+    )
+    assert len(calls) >= 2
+    assert all(m < n_eff for m, _, _, _ in calls)
+    np.testing.assert_allclose(got[0], 1.5, rtol=0.0, atol=1e-14)
+    np.testing.assert_allclose(got[n_eff - 1], -0.75, rtol=0.0, atol=1e-14)
+    assert float(np.max(np.abs(got[1 : n_eff - 1]))) == 0.0
+
+    # Tiny workspace below a single (1, 1, 8192) tile routes cleanly to CPU without crashing.
+    calls.clear()
+    got_tiny = _mp2_metal.contract_ri_b_metal(
+        proj[:32, :64],
+        eri_2d[:64, :16],
+        precision="fp64",
+        workspace=1024,
+        min_dim=0,
+        min_ops=0,
+    )
+    assert not calls
+    np.testing.assert_allclose(got_tiny, proj[:32, :64] @ eri_2d[:64, :16], rtol=0.0, atol=1e-14)
+
+
+def test_p1g_astra_replay_1_rhf_intra_row_dynamic_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P1-G Replay 1: RHF (1024, 4, 256) with 2**90 null-space outlier keeps K[-1,-1]==1."""
+
+    n_ao, n_aux, n_occ = 1024, 4, 256
+    b_tensor = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+    b_tensor[0, -1, 0] = 1.0
+    b_tensor[0, 0, -1] = 1.0
+    b_tensor[0, -1, -1] = float(2**90)
+    c_occ = np.eye(n_ao, n_occ, dtype=np.float64)
+
+    calls: list[tuple[int, int, int, bool]] = []
+    spy = _make_budget_checked_ozaki_spy(MAX_WORKSPACE, calls)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_rhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_uhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ozaki_gemm", spy)
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    cfg = RHFConfig(backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0)
+    k_half, _ = _rhf_mod._build_exchange_half(b_tensor, c_occ, p_blk=n_aux, config=cfg)
+    assert k_half[-1, -1] == pytest.approx(1.0, abs=1e-14)
+
+    # Confirm UHF spin exchange also preserves K[-1, -1] == 1.0.
+    uhf_cfg = UHFConfig(backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0)
+    k_uhf, _ = _uhf_mod._build_spin_exchange_from_mo_ozaki(
+        b_tensor, c_occ, p_blk=n_aux, config=uhf_cfg
+    )
+    assert k_uhf[-1, -1] == pytest.approx(1.0, abs=1e-14)
+
+    # Direct qc_gemm rejects pre-rounding on B[0] @ C and routes to CPU binary64.
+    l_res, info = _backend.qc_gemm(
+        b_tensor[0],
+        c_occ,
+        backend="ozaki",
+        min_dim=0,
+        min_ops=0,
+    )
+    assert info.route == "blas"
+    assert l_res[-1, 0] == pytest.approx(1.0, abs=1e-14)
+
+
+def test_p1g_astra_replay_2_j2c_eigh_dynamic_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P1-G Replay 2: J2c=diag(1*1023, 1e-14), 33 AO, E[0]=1, E[-1]=2**90 keeps B norm 1."""
+
+    n_aux, n_ao = 1024, 33
+    j2c = np.diag(np.concatenate([np.ones(n_aux - 1, dtype=np.float64), [1e-14]]))
+    eri = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+    eri[0, 0, 0] = 1.0
+    eri[-1, 0, 0] = float(2**90)
+
+    def _fail_if_ozaki_called(*args, **kwargs):
+        pytest.fail("Adversarial dynamic-range J2c projection must fall back to CPU before Ozaki")
+
+    monkeypatch.setattr(_integrals_mod.mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(_integrals_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_integrals_mod, "contract_ri_b_metal", _fail_if_ozaki_called)
+
+    b_tensor = build_ri_b_tensor(j2c, eri, lindep=1e-12, backend="metal", precision="fp64")
+    assert b_tensor.shape == (n_aux - 1, n_ao, n_ao)
+    assert float(np.linalg.norm(b_tensor)) == pytest.approx(1.0, rel=0.0, abs=1e-14)
+    assert float(np.linalg.norm(b_tensor[:, 0, 0])) == pytest.approx(1.0, rel=0.0, abs=1e-14)
+
+    # Also verify contract_ri_b_metal directly falls back to CPU before pre-rounding.
+    proj = np.zeros((n_aux - 1, n_aux), dtype=np.float64)
+    proj[np.arange(n_aux - 1), np.arange(n_aux - 1)] = 1.0
+    monkeypatch.setattr(_backend, "ozaki_gemm", _fail_if_ozaki_called)
+    b_2d = _mp2_metal.contract_ri_b_metal(
+        proj,
+        eri.reshape(n_aux, n_ao * n_ao),
+        precision="fp64",
+        min_dim=0,
+        min_ops=0,
+    )
+    assert float(np.linalg.norm(b_2d)) == pytest.approx(1.0, rel=0.0, abs=1e-14)
+
+
+def _df_sub_f64_words_mirror(x: float, y: float) -> tuple[float, float]:
+    """Bit-exact Python mirror of Metal df_sub_f64_words in _mp2_metal._DF_HEADER."""
+
+    u1 = struct.unpack("<Q", struct.pack("<d", x))[0]
+    u2 = struct.unpack("<Q", struct.pack("<d", y))[0]
+    lo1, hi1 = u1 & 0xFFFFFFFF, u1 >> 32
+    lo2, hi2 = u2 & 0xFFFFFFFF, u2 >> 32
+    s1, e1, f1 = hi1 >> 31, (hi1 >> 20) & 0x7FF, hi1 & 0xFFFFF
+    s2, e2, f2 = hi2 >> 31, (hi2 >> 20) & 0x7FF, hi2 & 0xFFFFF
+    assert s1 == s2 and abs(e1 - e2) <= 1 and 0 < e1 < 2047 and 0 < e2 < 2047
+    m1 = (1 << 52) | (f1 << 32) | lo1
+    m2 = (1 << 52) | (f2 << 32) | lo2
+    if e1 == e2:
+        base_exp = e1 - 1075
+    elif e1 == e2 + 1:
+        m1 <<= 1
+        base_exp = e2 - 1075
+    else:
+        m2 <<= 1
+        base_exp = e1 - 1075
+    if m1 >= m2:
+        mag, sign = m1 - m2, s1
+    else:
+        mag, sign = m2 - m1, s1 ^ 1
+    if mag == 0:
+        return 0.0, 0.0
+    lz = 64 - mag.bit_length()
+    norm = (mag << lz) & 0xFFFFFFFFFFFFFFFF
+    exp_unbiased = base_exp + 63 - lz
+    f32_exp = exp_unbiased + 127
+    top23 = (norm >> 40) & 0x7FFFFF
+    df_hi = struct.unpack("<f", struct.pack("<I", (sign << 31) | (f32_exp << 23) | top23))[0]
+    rem40 = norm & 0xFFFFFFFFFF
+    df_lo = 0.0
+    if rem40 != 0:
+        lz_r = 64 - rem40.bit_length()
+        norm_r = (rem40 << lz_r) & 0xFFFFFFFFFFFFFFFF
+        top24_r = norm_r >> 40
+        round_bit = (norm_r >> 39) & 1
+        sticky = 1 if (norm_r & 0x7FFFFFFFFF) != 0 else 0
+        if round_bit and (sticky or (top24_r & 1)):
+            top24_r += 1
+        exp_r = exp_unbiased - lz_r
+        if top24_r == (1 << 24):
+            top24_r >>= 1
+            exp_r += 1
+        lo_f32_exp = exp_r + 127
+        if 1 <= lo_f32_exp < 255:
+            df_lo = struct.unpack(
+                "<f",
+                struct.pack("<I", (sign << 31) | (lo_f32_exp << 23) | (top24_r & 0x7FFFFF)),
+            )[0]
+    a_f, b_f = np.float32(df_hi), np.float32(df_lo)
+    s_f = np.float32(a_f + b_f)
+    v_f = np.float32(s_f - a_f)
+    e_f = np.float32(np.float32(a_f - np.float32(s_f - v_f)) + np.float32(b_f - v_f))
+    return float(s_f), float(e_f)
+
+
+def test_p1g_astra_replay_3_same_spin_double_float_decode_and_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P1-G Replay 3: alpha-only (192, 48, 8192) X and X + 2**-21 never lose SS energy."""
+
+    # 1. Exact Astra shape (O, V, P) = (192, 48, 8192), block 32, amplitude ~ 8192 * 255**2.
+    # Use a broadcast view so the CPU test stays fast and uses minimal memory.
+    o_dim, v_dim, p_dim = 192, 48, 8192
+    row_base = np.full((1, 1, p_dim), 255.0, dtype=np.float64)
+    b_alpha_large = np.broadcast_to(row_base, (o_dim, v_dim, p_dim))
+    eps_o = np.zeros(o_dim, dtype=np.float64)
+    eps_v = np.full(v_dim, 0.5, dtype=np.float64)
+
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_APPLE10, 24 << 30))
+    cfg_auto = RIUMP2Config(block_size=32)
+    assert _dispatch.plan_auto_correlation(cfg_auto, p_dim, ((b_alpha_large, eps_o, eps_v),)) == (
+        None,
+        32,
+    )
+
+    # 2. Metal reduction kernel stores exact uint2 binary64 words in tile_t and calls
+    # df_sub_f64_words before double-float conversion so X and X + 2**-21 never collapse.
+    assert "threadgroup uint2 tile_t[16][17]" in _mp2_metal._MP2_REDUCE_U64_SOURCE
+    assert "df_sub_f64_words(w1, w2)" in _mp2_metal._MP2_REDUCE_U64_SOURCE
+    x_val = 8192.0 * (255.0**2) + 23.90625
+    y_val = x_val + (2.0**-21)
+    diff_hi, diff_lo = _df_sub_f64_words_mirror(x_val, y_val)
+    assert (diff_hi + diff_lo) == pytest.approx(-(2.0**-21), rel=0.0, abs=0.0)
+
+    # 3. End-to-end explicit backend="ozaki" run_riump2 on an alpha-only system realizing
+    # exact X = 8192 * 255**2 + 23.90625 and Y = X + 2**-21 must fall back to CPU binary64
+    # before pre-rounding and preserve the exact same-spin correlation energy.
+    n_occ, n_vir = 2, 2
+    n_ao = n_occ + n_vir
+    b_iap_exact = np.zeros((n_occ, n_vir, p_dim), dtype=np.float64)
+    b_iap_exact[:, :, : p_dim - 2] = 255.0
+    base_rest = float(p_dim - 2) * (255.0**2)
+    target_rem = x_val - base_rest
+    s_base = math.sqrt(target_rem)
+    delta_step = (2.0**-21) / s_base
+    b_iap_exact[0, 0, p_dim - 2] = s_base
+    b_iap_exact[1, 1, p_dim - 2] = s_base
+    b_iap_exact[0, 1, p_dim - 2] = s_base
+    b_iap_exact[1, 0, p_dim - 2] = s_base + delta_step
+
+    b_ao = np.zeros((p_dim, n_ao, n_ao), dtype=np.float64)
+    for i in range(n_occ):
+        for a in range(n_vir):
+            b_ao[:, i, n_occ + a] = b_iap_exact[i, a]
+            b_ao[:, n_occ + a, i] = b_iap_exact[i, a]
+
+    eps_a = np.array([-0.5, -0.5, 0.5, 0.5], dtype=np.float64)
+    uhf_alpha_only = UHFResult(
+        converged=True,
+        iterations=1,
+        total_energy=-1.0,
+        electronic_energy=-1.0,
+        nuclear_repulsion_energy=0.0,
+        mo_energies_alpha=eps_a,
+        mo_energies_beta=eps_a,
+        mo_coefficients_alpha=np.eye(n_ao, dtype=np.float64),
+        mo_coefficients_beta=np.eye(n_ao, dtype=np.float64),
+        density_matrix_alpha=np.diag([1.0, 1.0, 0.0, 0.0]),
+        density_matrix_beta=np.zeros((n_ao, n_ao), dtype=np.float64),
+        overlap_matrix=np.eye(n_ao, dtype=np.float64),
+        fock_matrix_alpha=np.diag(eps_a),
+        fock_matrix_beta=np.diag(eps_a),
+        n_alpha=n_occ,
+        n_beta=0,
+        n_mo=n_ao,
+        spin=n_occ,
+        s_squared=2.0,
+        spin_contamination=0.0,
+        multiplicity=3.0,
+        max_diis_error=0.0,
+    )
+
+    ref_cpu = run_riump2(uhf_alpha_only, b_tensor=b_ao, config=RIUMP2Config(backend="cpu"))
+    assert ref_cpu.alpha_alpha_energy < 0.0
+    # Four ordered antisymmetric spin-orbital pairs (i!=j, a!=b) each contribute 0.25.
+    expected_e_aa = -((2.0**-21) ** 2) / 2.0
+    assert ref_cpu.alpha_alpha_energy == pytest.approx(expected_e_aa, rel=1e-12, abs=1e-24)
+
+    def _fail_if_metal_called(*args, **kwargs):
+        pytest.fail("Large-amplitude same-spin UMP2 must fall back to CPU before Metal decode")
+
+    ht_calls: list[tuple[int, int, int, bool]] = []
+    monkeypatch.setattr(_ump2_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_mp2_metal, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_ump2_mod, "_preround_b_iap_inplace", _fail_if_metal_called)
+    monkeypatch.setattr(_ump2_mod, "run_rimp2_ozaki_metal", _fail_if_metal_called)
+    monkeypatch.setattr(
+        _backend,
+        "ozaki_gemm",
+        _make_budget_checked_ozaki_spy(MAX_WORKSPACE, ht_calls),
+    )
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    got_oz = run_riump2(
+        uhf_alpha_only,
+        b_tensor=b_ao,
+        config=RIUMP2Config(backend="ozaki", block_size=2, ozaki_min_dim=0, ozaki_min_ops=0),
+    )
+    assert got_oz.alpha_alpha_energy == pytest.approx(
+        ref_cpu.alpha_alpha_energy, rel=0.0, abs=1e-20
+    )
+    assert all(info.route == "blas" for info in got_oz.gemm_info)
+
+
+def test_p2_1_eri_precision_records_actual_per_bucket_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P2 #1: RIIntegrals.eri_precision records actual per-bucket execution precision."""
+
+    h2 = _h2_system(1.4, axis="z")
+    aux_norm = load_basis(h2, "def2-svp-jkfit")
+    orb_norm = load_basis(h2, "sto-3g")
+
+    # Build an s-only orbital basis whose exponents exceed _FP32_SAFE_EXP_MAX (1e15).
+    # can_use_metal_eri_3c predicts True (l=0), yet every bucket falls back to CPU FP64.
+    extreme_shells = tuple(
+        BasisShell.from_raw(
+            atom_index=idx,
+            center_bohr=h2.positions_bohr[idx],
+            angular_momentum=0,
+            exponents=np.array([2.0e15], dtype=np.float64),
+            raw_coefficients=np.array([1.0], dtype=np.float64),
+            spherical=True,
+        )
+        for idx in range(h2.n_atoms)
+    )
+    orb_extreme = BasisSet(
+        name="extreme-s",
+        role="orbital",
+        spherical=True,
+        shells=extreme_shells,
+        n_ao=2,
+        max_l=0,
+    )
+
+    # Simulate Metal GPU default device safely on CPU without touching GPU kernels.
+    monkeypatch.setattr(_integrals_mod, "can_use_metal_eri_3c", lambda b, a: True)
+    monkeypatch.setattr(
+        _integrals_mod,
+        "compute_eri_3c_metal",
+        lambda b, a, **kw: _integrals_mod.compute_eri_3c_tensor(
+            b, a, pair_screen_tol=kw.get("pair_screen_tol", 1e-15)
+        ),
+    )
+    monkeypatch.setattr(_integrals_mod.mx.metal, "is_available", lambda: False)
+
+    # 1. Extreme exponents: every bucket has ao_fp32_ok == False -> actual precision is "fp64".
+    assert not _integrals_mod._eri_3c_executes_fp32_bucket(
+        orb_extreme,
+        aux_norm,
+        pair_screen_tol=1e-15,
+        schwarz_tol=1e-12,
+    )
+    ri_extreme = build_ri_integrals(
+        h2,
+        orb_extreme,
+        aux_basis=aux_norm,
+        eri_precision="fp32",
+        eri_backend="metal",
+    )
+    assert ri_extreme.eri_precision == "fp64"
+
+    # 2. All buckets screened out by Schwarz -> zero Metal FP32 buckets -> "fp64".
+    assert not _integrals_mod._eri_3c_executes_fp32_bucket(
+        orb_norm,
+        aux_norm,
+        pair_screen_tol=1e-15,
+        schwarz_tol=1e30,
+    )
+    ri_screened = build_ri_integrals(
+        h2,
+        orb_norm,
+        aux_basis=aux_norm,
+        eri_precision="fp32",
+        eri_backend="metal",
+        schwarz_tol=1e30,
+    )
+    assert ri_screened.eri_precision == "fp64"
+
+    # 3. Normal basis with eligible FP32 buckets -> actual precision is "fp32".
+    assert _integrals_mod._eri_3c_executes_fp32_bucket(
+        orb_norm,
+        aux_norm,
+        pair_screen_tol=1e-15,
+        schwarz_tol=1e-12,
+    )
+    ri_normal = build_ri_integrals(
+        h2,
+        orb_norm,
+        aux_basis=aux_norm,
+        eri_precision="fp32",
+        eri_backend="metal",
+    )
+    assert ri_normal.eri_precision == "fp32"
+
+
+def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify LHS host-to-GPU upload bytes are counted exactly once per block in MP2/UMP2."""
+
+    class _DummyArray:
+        def __init__(self, nbytes: int, shape: tuple[int, ...] = (1, 1)) -> None:
+            self.nbytes = int(nbytes)
+            self.shape = shape
+
+    def _fake_pack(
+        b_2d: np.ndarray,
+        *,
+        padded_m: int,
+        depth: int,
+        planes: int,
+        column: bool = False,
+    ):
+        upload_bytes = int(b_2d.nbytes + 12 * b_2d.shape[0])
+        shape = (planes, depth, padded_m) if column else (planes, padded_m, depth)
+        return _mp2_metal._PackedOzakiBlock(
+            lhs=_DummyArray(planes * padded_m * depth, shape=shape),
+            exp_gpu=_DummyArray(4 * padded_m, shape=(padded_m,)),
+            m=int(b_2d.shape[0]),
+            padded_m=padded_m,
+            width=12,
+            planes=planes,
+            upload_bytes=upload_bytes,
+        )
+
+    partials_bytes = 64
+
+    def _fake_kernel(*args, **kwargs):
+        def _launch(*l_args, **l_kwargs):
+            return (_DummyArray(128),)
+
+        return _launch
+
+    monkeypatch.setattr(_mp2_metal.mx, "stream", lambda dev: nullcontext())
+    monkeypatch.setattr(_mp2_metal.mx, "eval", lambda *args: None)
+    monkeypatch.setattr(_mp2_metal, "_split_f64_to_df_gpu", lambda arr: _DummyArray(8 * arr.size))
+    monkeypatch.setattr(_mp2_metal, "_pack_ozaki_block", _fake_pack)
+    monkeypatch.setattr(_mp2_metal, "_transpose_ozaki_planes", lambda lhs: lhs)
+    monkeypatch.setattr(_mp2_metal._ozaki_metal, "kernel", _fake_kernel)
+    monkeypatch.setattr(
+        _mp2_metal,
+        "_dispatch_mp2_reduce",
+        lambda *args, **kwargs: _DummyArray(partials_bytes),
+    )
+    monkeypatch.setattr(_mp2_metal, "_sum_partials_host", lambda p: (0.0, 0.0))
+
+    monkeypatch.setattr(_ump2_metal.mx, "stream", lambda dev: nullcontext())
+    monkeypatch.setattr(_ump2_metal.mx, "eval", lambda *args: None)
+    monkeypatch.setattr(_ump2_metal, "_split_f64_to_df_gpu", lambda arr: _DummyArray(8 * arr.size))
+    monkeypatch.setattr(_ump2_metal, "_pack_ozaki_block", _fake_pack)
+    monkeypatch.setattr(_ump2_metal._ozaki_metal, "kernel", _fake_kernel)
+    monkeypatch.setattr(
+        _ump2_metal,
+        "_dispatch_ump2_os_reduce",
+        lambda *args, **kwargs: _DummyArray(partials_bytes),
+    )
+    monkeypatch.setattr(_ump2_metal, "_sum_partials_host", lambda p: (0.0, 0.0))
+
+    # 1. Closed-shell Ozaki MP2: single stripe (3 blocks -> 6 pairs, jb always in stripe_set).
+    n_occ, n_virt, n_aux = 6, 4, 64
+    b_iap = np.ones((n_occ, n_virt, n_aux), dtype=np.float64)
+    eps_o = np.full(n_occ, -0.5, dtype=np.float64)
+    eps_v = np.full(n_virt, 0.5, dtype=np.float64)
+    _, _, infos_single = _mp2_metal.run_rimp2_ozaki_metal(
+        b_iap,
+        eps_o,
+        eps_v,
+        block_size=2,
+        target_prefix=18,
+        workspace=MAX_WORKSPACE,
+        min_dim=0,
+        min_ops=0,
+        host=_FAKE_APPLE10,
+    )
+    blk_upload = 2 * n_virt * n_aux * 8 + 12 * (2 * n_virt)
+    assert len(infos_single) == 6
+    expected_single = 3 * blk_upload + 6 * partials_bytes
+    assert sum(info.copy_bytes for info in infos_single) == expected_single
+
+    # 2. Closed-shell Ozaki MP2: multi-stripe (_pack_cap_bytes=1 forces 1 block per stripe).
+    # Stripe 0 uploads LHS 0 + RHS 1 + RHS 2, stripe 1 uploads LHS 1 + RHS 2,
+    # and stripe 2 uploads LHS 2.
+    _, _, infos_multi = _mp2_metal.run_rimp2_ozaki_metal(
+        b_iap,
+        eps_o,
+        eps_v,
+        block_size=2,
+        target_prefix=18,
+        workspace=MAX_WORKSPACE,
+        min_dim=0,
+        min_ops=0,
+        host=_FAKE_APPLE10,
+        _pack_cap_bytes=1,
+    )
+    assert len(infos_multi) == 6
+    expected_multi = 6 * blk_upload + 6 * partials_bytes
+    assert sum(info.copy_bytes for info in infos_multi) == expected_multi
+
+    # 3. Closed-shell Ozaki MP2 with small tail block used ONLY as RHS in stripe:
+    # pairs (0, 0) and (0, 1) run on GPU while (1, 1) (ops=2048 < 4096) is cpu_small.
+    # Block 1 LHS upload must still be billed once when transposed for (0, 1).
+    b_tail = np.ones((3, 4, n_aux), dtype=np.float64)
+    _, _, infos_tail = _mp2_metal.run_rimp2_ozaki_metal(
+        b_tail,
+        eps_o[:3],
+        eps_v,
+        block_size=2,
+        target_prefix=18,
+        workspace=MAX_WORKSPACE,
+        min_dim=4,
+        min_ops=4096,
+        host=_FAKE_APPLE10,
+    )
+    gpu_tail_infos = [info for info in infos_tail if info.route == "gpu"]
+    assert len(gpu_tail_infos) == 2
+    blk0_up = 2 * n_virt * n_aux * 8 + 12 * (2 * n_virt)
+    blk1_up = 1 * n_virt * n_aux * 8 + 12 * (1 * n_virt)
+    assert sum(info.copy_bytes for info in gpu_tail_infos) == (
+        blk0_up + blk1_up + 2 * partials_bytes
+    )
+
+    # 4. Opposite-spin UMP2 Ozaki: single stripe (2 alpha blocks x 2 beta blocks = 4 pairs).
+    b_a = np.ones((4, 4, n_aux), dtype=np.float64)
+    b_b = np.ones((4, 4, n_aux), dtype=np.float64)
+    _, infos_os = _ump2_metal.run_riump2_os_ozaki_metal(
+        b_a,
+        b_b,
+        eps_o[:4],
+        eps_v,
+        eps_o[:4],
+        eps_v,
+        block_a=2,
+        block_b=2,
+        target_prefix=18,
+        workspace=MAX_WORKSPACE,
+        min_dim=0,
+        min_ops=0,
+        host=_FAKE_APPLE10,
+    )
+    assert len(infos_os) == 4
+    expected_os = (2 + 2) * blk_upload + 4 * partials_bytes
+    assert sum(info.copy_bytes for info in infos_os) == expected_os
+
+    # 5. FP32 MP2 and UMP2 OS host-array paths also bill LHS upload bytes once per block.
+    def _fake_swapaxes(arr, x: int, y: int) -> _DummyArray:
+        _ = x, y
+        return _DummyArray(arr.nbytes, (arr.shape[1], arr.shape[0]))
+
+    monkeypatch.setattr(_mp2_metal, "_supports_mpp_fp32", lambda: False)
+    monkeypatch.setattr(_ump2_metal, "_supports_mpp_fp32", lambda: False)
+    monkeypatch.setattr(
+        _mp2_metal,
+        "_mp2_gpu_matmul_fp32",
+        lambda a, b: _DummyArray(4 * a.shape[0] * b.shape[1]),
+    )
+    monkeypatch.setattr(
+        _ump2_metal,
+        "_gpu_matmul_fp32",
+        lambda a, b: _DummyArray(4 * a.shape[0] * b.shape[1]),
+    )
+    monkeypatch.setattr(_mp2_metal.mx, "swapaxes", _fake_swapaxes)
+    monkeypatch.setattr(_ump2_metal.mx, "swapaxes", _fake_swapaxes)
+
+    _, _, infos_fp32_ss = _mp2_metal.run_rimp2_mlx_fp32(
+        b_iap,
+        eps_o,
+        eps_v,
+        block_size=2,
+        working_set_bytes=1 << 30,
+    )
+    fp32_blk = 2 * n_virt * n_aux * 4
+    assert len(infos_fp32_ss) == 6
+    assert sum(info.copy_bytes for info in infos_fp32_ss) == 3 * fp32_blk + 6 * partials_bytes
+
+    _, infos_fp32_os = _ump2_metal.run_riump2_os_mlx_fp32(
+        b_a,
+        b_b,
+        eps_o[:4],
+        eps_v,
+        eps_o[:4],
+        eps_v,
+        block_a=2,
+        block_b=2,
+        working_set_bytes=1 << 30,
+    )
+    assert len(infos_fp32_os) == 4
+    assert sum(info.copy_bytes for info in infos_fp32_os) == (2 + 2) * fp32_blk + 4 * partials_bytes

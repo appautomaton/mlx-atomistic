@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Literal
@@ -12,9 +13,35 @@ import scipy.linalg
 
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
 from mlx_atomistic.qc import _dispatch
-from mlx_atomistic.qc._backend import ensure_ozaki_available
-from mlx_atomistic.qc._eri_metal import can_use_metal_eri_3c, compute_eri_3c_metal
+from mlx_atomistic.qc._backend import (
+    ensure_ozaki_available,
+    max_width_for_ozaki,
+    ozaki_operands_safe,
+)
+from mlx_atomistic.qc._eri_metal import (
+    _DEFAULT_CHUNK_BYTES,
+    _FP32_SAFE_COEFF_MAX,
+    _FP32_SAFE_COORD_MAX,
+    MAX_METAL_L_TOT,
+    _compute_aux_subshell_schwarz_bounds,
+    _compute_subshell_schwarz_bounds,
+    _fp32_safe_array,
+    _fp32_safe_exponents,
+    _tuv_degrees,
+    can_use_metal_eri_3c,
+    compute_eri_3c_metal,
+)
 from mlx_atomistic.qc._gto_kernels import (
+    _IGNORE_FP,
+    _TWO_PI_5_2,
+    _aux_screening_log_scale,
+    _build_pair_e3d,
+    _collect_ao_pair_batch,
+    _expand_basis,
+    _group_aux_by_l,
+    _group_shell_pairs_by_l,
+    _shell_slice_chunks,
+    _tuv_count,
     compute_eri_2c_matrix,
     compute_eri_3c_tensor,
     compute_kinetic_matrix,
@@ -22,6 +49,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._mp2_metal import contract_ri_b_metal
+from mlx_atomistic.qc._spherical import n_cart
 from mlx_atomistic.qc._validation import (
     _validate_optional_fingerprint,
     compute_basis_fingerprint,
@@ -140,6 +168,254 @@ def _validate_nonneg_real(value: object, name: str) -> float:
         msg = f"{name} must be finite and nonnegative, got {value!r}"
         raise ValueError(msg)
     return out
+
+
+def _ozaki_b_contraction_safe(proj: np.ndarray, eri_2d: np.ndarray) -> bool:
+    """Return True when Ozaki-II pre-rounding is numerically safe for ``proj @ eri_2d``."""
+
+    n_aux = int(proj.shape[1])
+    try:
+        max_width = max_width_for_ozaki(n_aux, target_prefix=18)
+    except ValueError:
+        return False
+    return ozaki_operands_safe(proj, eri_2d, max_width=max_width, shared=False)
+
+
+def _eri_3c_executes_fp32_bucket(
+    orb_basis: BasisSet,
+    aux: BasisSet,
+    *,
+    pair_screen_tol: float,
+    schwarz_tol: float,
+) -> bool:
+    """Return True when at least one active 3c-ERI bucket actually executes in Metal FP32.
+
+    Mirrors the exact per-bucket angular-momentum, Schwarz screening, primitive
+    pair screening, and FP32 range checks inside `compute_eri_3c_metal`,
+    short-circuiting on the first bucket eligible for Metal FP32 execution.
+    """
+
+    if not can_use_metal_eri_3c(orb_basis, aux):
+        return False
+
+    ao_subs = _expand_basis(orb_basis)
+    aux_subs = _expand_basis(aux)
+    all_centers = np.array(
+        [sh.center for sh in ao_subs] + [sh.center for sh in aux_subs],
+        dtype=np.float64,
+    )
+    origin = np.mean(all_centers, axis=0)
+
+    q_pair_sub: np.ndarray | None = None
+    q_aux_sub: np.ndarray | None = None
+    max_q_aux = math.inf
+    if schwarz_tol > 0.0:
+        q_pair_sub = _compute_subshell_schwarz_bounds(ao_subs, spherical=orb_basis.spherical)
+        q_aux_sub = _compute_aux_subshell_schwarz_bounds(aux_subs, spherical=aux.spherical)
+        max_q_aux = float(np.max(q_aux_sub))
+        if max_q_aux == 0.0:
+            return False
+
+    ao_buckets = _group_shell_pairs_by_l(ao_subs)
+    aux_groups = _group_aux_by_l(aux_subs, spherical=aux.spherical)
+    aux_sub_idx_map = {id(sh): idx for idx, sh in enumerate(aux_subs)}
+    log_aux_scale = _aux_screening_log_scale(aux_subs) if pair_screen_tol > 0.0 else 0.0
+
+    aux_prepared: list[
+        tuple[
+            object,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+            np.ndarray | None,
+        ]
+    ] = []
+    for gq in aux_groups:
+        lq = gq.ang
+        cen_shifted = np.ascontiguousarray(gq.centers - origin[None, :], dtype=np.float64)
+        sub_indices = np.array(
+            [aux_sub_idx_map[id(sh)] for sh in gq.subshells],
+            dtype=np.intp,
+        )
+        if aux.spherical:
+            sign_ket = -1.0 if (lq & 1) else 1.0
+            with np.errstate(**_IGNORE_FP):
+                q_scale_eff = np.ascontiguousarray(
+                    _TWO_PI_5_2
+                    * sign_ket
+                    * gq.eff_coeffs
+                    * np.power(2.0 * gq.exponents, -0.5 * lq)
+                    / (gq.exponents * np.sqrt(gq.exponents)),
+                    dtype=np.float64,
+                )
+            cart_h_eff = None
+        else:
+            assert gq.cart_h_ket is not None
+            degs_q = _tuv_degrees(lq)
+            with np.errstate(**_IGNORE_FP):
+                q_fac = (
+                    _TWO_PI_5_2
+                    * np.power(2.0 * gq.exponents[:, None], 0.5 * degs_q[None, :])
+                    / (gq.exponents * np.sqrt(gq.exponents))[:, None]
+                )
+                cart_h_eff = np.ascontiguousarray(
+                    gq.cart_h_ket * q_fac[:, None, :],
+                    dtype=np.float64,
+                )
+            q_scale_eff = None
+        aux_prepared.append((gq, cen_shifted, sub_indices, q_scale_eff, cart_h_eff))
+
+    chunk_cap = _DEFAULT_CHUNK_BYTES
+    for (l_a, l_b), pairs in ao_buckets.items():
+        if q_pair_sub is not None:
+            active_pairs = [
+                (ia, ib) for ia, ib in pairs if q_pair_sub[ia, ib] * max_q_aux >= schwarz_tol
+            ]
+            if not active_pairs:
+                continue
+            active_pairs.sort(
+                key=lambda pair: float(q_pair_sub[pair[0], pair[1]]),
+                reverse=True,
+            )
+        else:
+            active_pairs = pairs
+
+        l_ab = l_a + l_b
+        n_tuv_ab = _tuv_count(l_ab)
+        degs_ab = _tuv_degrees(l_ab)
+        n_fa = (2 * l_a + 1) if orb_basis.spherical else n_cart(l_a)
+        n_fb = (2 * l_b + 1) if orb_basis.spherical else n_cart(l_b)
+        n_ab = n_fa * n_fb
+
+        kept_all, starts_all, p_all, p_pos_all, pa_all, pb_all, k_all, c_all = (
+            _collect_ao_pair_batch(
+                ao_subs,
+                active_pairs,
+                l_a,
+                l_b,
+                screen_tol=pair_screen_tol,
+                log_aux_scale=log_aux_scale,
+            )
+        )
+        if not kept_all:
+            continue
+
+        n_pp_total = p_all.shape[0]
+        n_ca = n_cart(l_a)
+        n_cb = n_cart(l_b)
+        max_pp_e = max(
+            1,
+            chunk_cap // max(1, 16 * (n_ca * n_cb + n_ab) * n_tuv_ab),
+        )
+        ao_chunks = _shell_slice_chunks(starts_all, n_pp_total, min(max_pp_e, 512))
+
+        for sp0, sp1, pp0, pp1 in ao_chunks:
+            chunk_kept = kept_all[sp0:sp1]
+            p_c = p_all[pp0:pp1]
+            p_pos_c = np.ascontiguousarray(
+                p_pos_all[pp0:pp1] - origin[None, :],
+                dtype=np.float64,
+            )
+            pa_c = pa_all[pp0:pp1]
+            pb_c = pb_all[pp0:pp1]
+            with np.errstate(**_IGNORE_FP):
+                kc_ab = k_all[pp0:pp1] * c_all[pp0:pp1]
+            e_3d = _build_pair_e3d(
+                l_a,
+                l_b,
+                p_c,
+                pa_c,
+                pb_c,
+                spherical_a=orb_basis.spherical,
+                spherical_b=orb_basis.spherical,
+            )
+            with np.errstate(**_IGNORE_FP):
+                scale_ab = (
+                    (kc_ab / (p_c * np.sqrt(p_c)))[:, None]
+                    * np.power(2.0 * p_c[:, None], 0.5 * degs_ab[None, :])
+                )
+                e_3d_eff = np.ascontiguousarray(e_3d * scale_ab[:, None, :], dtype=np.float64)
+
+            ao_fp32_ok = (
+                _fp32_safe_array(e_3d_eff, max_limit=_FP32_SAFE_COEFF_MAX)
+                and _fp32_safe_exponents(p_c)
+                and _fp32_safe_array(p_pos_c, max_limit=_FP32_SAFE_COORD_MAX)
+            )
+            if not ao_fp32_ok:
+                continue
+
+            max_q_chunk = (
+                max(float(q_pair_sub[ia, ib]) for ia, ib in chunk_kept)
+                if q_pair_sub is not None
+                else math.inf
+            )
+
+            for gq_obj, cen_shifted, sub_indices, q_scale_full, cart_h_full in aux_prepared:
+                gq = gq_obj
+                if l_ab + gq.ang > MAX_METAL_L_TOT:
+                    continue
+                if q_aux_sub is not None:
+                    keep_mask = (max_q_chunk * q_aux_sub[sub_indices]) >= schwarz_tol
+                    if not np.any(keep_mask):
+                        continue
+                    all_kept = bool(np.all(keep_mask))
+                else:
+                    keep_mask = None
+                    all_kept = True
+
+                if all_kept:
+                    exp_q_act = gq.exponents
+                    cen_q_act = cen_shifted
+                    q_scale_act = q_scale_full
+                    cart_h_act = cart_h_full
+                else:
+                    assert keep_mask is not None
+                    kept_q_idx = np.flatnonzero(keep_mask)
+                    prim_slices: list[slice] = []
+                    n_sh_gq = len(gq.subshells)
+                    for s_i in kept_q_idx:
+                        idx_i = int(s_i)
+                        qp_a = int(gq.prim_starts[idx_i])
+                        qp_b = (
+                            int(gq.prim_starts[idx_i + 1])
+                            if idx_i + 1 < n_sh_gq
+                            else gq.exponents.size
+                        )
+                        prim_slices.append(slice(qp_a, qp_b))
+                    exp_q_act = np.concatenate([gq.exponents[sl] for sl in prim_slices])
+                    cen_q_act = np.ascontiguousarray(
+                        np.concatenate([cen_shifted[sl] for sl in prim_slices], axis=0),
+                        dtype=np.float64,
+                    )
+                    q_scale_act = (
+                        np.concatenate([q_scale_full[sl] for sl in prim_slices])
+                        if q_scale_full is not None
+                        else None
+                    )
+                    cart_h_act = (
+                        np.ascontiguousarray(
+                            np.concatenate([cart_h_full[sl] for sl in prim_slices], axis=0),
+                            dtype=np.float64,
+                        )
+                        if cart_h_full is not None
+                        else None
+                    )
+
+                aux_fp32_ok = (
+                    _fp32_safe_exponents(exp_q_act)
+                    and _fp32_safe_array(cen_q_act, max_limit=_FP32_SAFE_COORD_MAX)
+                    and (
+                        q_scale_act is None
+                        or _fp32_safe_array(q_scale_act, max_limit=_FP32_SAFE_COEFF_MAX)
+                    )
+                    and (
+                        cart_h_act is None
+                        or _fp32_safe_array(cart_h_act, max_limit=_FP32_SAFE_COEFF_MAX)
+                    )
+                )
+                if aux_fp32_ok:
+                    return True
+    return False
 
 
 def _fp32_contraction_operands_safe(proj: np.ndarray, eri: np.ndarray) -> bool:
@@ -311,6 +587,7 @@ def build_ri_b_tensor(
                                 and ozaki_ok
                                 and ozaki_chol_worth
                                 and rcond >= 1e-4
+                                and _ozaki_b_contraction_safe(chol_inv, eri_2d)
                             )
                             if fp32_ready or fp64_ready:
                                 contract_prec: Literal["fp64", "fp32"] = (
@@ -362,7 +639,7 @@ def build_ri_b_tensor(
                     b_2d = contract_ri_b_metal(projector, eri_2d, precision="fp32")
                     if not np.all(np.isfinite(b_2d)):
                         b_2d = projector @ eri_2d
-                elif ozaki_ok:
+                elif ozaki_ok and _ozaki_b_contraction_safe(projector, eri_2d):
                     b_2d = contract_ri_b_metal(
                         projector,
                         eri_2d,
@@ -1103,7 +1380,12 @@ def build_ri_integrals(
     used_fp32_scf = (
         eri_precision == "fp32"
         and eri_backend != "cpu"
-        and can_use_metal_eri_3c(orb_basis, scf_aux)
+        and _eri_3c_executes_fp32_bucket(
+            orb_basis,
+            scf_aux,
+            pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
+        )
     )
     b_backend_scf, b_prec_scf = _resolve_b_opts(used_fp32_scf)
     j2c_scf = compute_eri_2c_matrix(scf_aux)
@@ -1131,7 +1413,12 @@ def build_ri_integrals(
         used_fp32_mp2 = (
             eri_precision == "fp32"
             and eri_backend != "cpu"
-            and can_use_metal_eri_3c(orb_basis, mp2_aux)
+            and _eri_3c_executes_fp32_bucket(
+                orb_basis,
+                mp2_aux,
+                pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
+            )
         )
         b_backend_mp2, b_prec_mp2 = _resolve_b_opts(used_fp32_mp2)
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
