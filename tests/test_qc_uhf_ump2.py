@@ -749,6 +749,46 @@ def test_audit_hardening_level_shift_trace_tiling_and_extreme_regimes() -> None:
     with pytest.raises(ValueError, match="strictly positive"):
         run_riump2(replace(uhf_h, fock_matrix_alpha=-uhf_h.fock_matrix_alpha), ri_h)
 
+    # 7. Near-linearly-dependent retained AO overlap (s_min = 1e-8 and 2e-10, above
+    # default lindep_ao = 1e-10) must not amplify cond(S) roundoff into negative <S^2>.
+    sys_fix, ri_fix = _load_h2o_fixture()
+    uhf_fix_ref = run_uhf(ri_fix, spin=0, config=_TIGHT_UHF_CFG)
+    n_ao_f = ri_fix.n_ao
+    rng_ld = np.random.default_rng(7)
+    q_ld, _ = scipy.linalg.qr(rng_ld.standard_normal((n_ao_f + 1, n_ao_f + 1)))
+    for s_min, dtol in ((1e-8, 1e-8), (2e-10, 1e-7)):
+        s_pad = np.zeros((n_ao_f + 1, n_ao_f + 1), dtype=np.float64)
+        t_pad = np.zeros((n_ao_f + 1, n_ao_f + 1), dtype=np.float64)
+        v_pad = np.zeros((n_ao_f + 1, n_ao_f + 1), dtype=np.float64)
+        b_pad = np.zeros((ri_fix.n_aux, n_ao_f + 1, n_ao_f + 1), dtype=np.float64)
+        s_pad[:n_ao_f, :n_ao_f] = ri_fix.overlap
+        s_pad[n_ao_f, n_ao_f] = s_min
+        t_pad[:n_ao_f, :n_ao_f] = ri_fix.kinetic
+        t_pad[n_ao_f, n_ao_f] = 5.0 * s_min
+        v_pad[:n_ao_f, :n_ao_f] = ri_fix.nuclear
+        b_pad[:, :n_ao_f, :n_ao_f] = ri_fix.b_tensor
+        ri_near = RIIntegrals(
+            overlap=q_ld @ s_pad @ q_ld.T,
+            kinetic=q_ld @ t_pad @ q_ld.T,
+            nuclear=q_ld @ v_pad @ q_ld.T,
+            b_tensor=np.einsum("ai,pij,bj->pab", q_ld, b_pad, q_ld, optimize=True),
+            nuclear_repulsion_energy=ri_fix.nuclear_repulsion_energy,
+            n_electrons=ri_fix.n_electrons,
+        )
+        min_ev = float(scipy.linalg.eigvalsh(ri_near.overlap)[0])
+        assert min_ev > 1e-10
+        uhf_near = run_uhf(
+            ri_near,
+            spin=0,
+            config=UHFConfig(max_iterations=150, density_tol=dtol),
+        )
+        assert uhf_near.converged
+        assert uhf_near.n_mo == n_ao_f + 1
+        assert abs(uhf_near.total_energy - uhf_fix_ref.total_energy) <= 1e-11
+        assert abs(uhf_near.s_squared) <= 1e-12
+        assert abs(uhf_near.multiplicity - 1.0) <= 1e-12
+    _ = sys_fix
+
 
 @pytest.mark.reference
 @pytest.mark.parametrize(

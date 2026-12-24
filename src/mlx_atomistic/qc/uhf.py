@@ -446,10 +446,11 @@ class _JointUHFDIIS:
 
         fa_extrap = np.zeros_like(focks_a[-1], dtype=np.float64)
         fb_extrap = np.zeros_like(focks_b[-1], dtype=np.float64)
-        for coeff, fa, fb in zip(coeffs, focks_a, focks_b, strict=True):
-            c_val = float(coeff)
-            fa_extrap += c_val * fa
-            fb_extrap += c_val * fb
+        with np.errstate(over="ignore", invalid="ignore"):
+            for coeff, fa, fb in zip(coeffs, focks_a, focks_b, strict=True):
+                c_val = float(coeff)
+                fa_extrap += c_val * fa
+                fb_extrap += c_val * fb
         if not (np.all(np.isfinite(fa_extrap)) and np.all(np.isfinite(fb_extrap))):
             return None
         fa_sym = np.ascontiguousarray(0.5 * fa_extrap + 0.5 * fa_extrap.T, dtype=np.float64)
@@ -592,7 +593,7 @@ def _diagonalize_spin_fock(
     *,
     level_shift: float = 0.0,
     prev_p_orth: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     f_orth = ortho.T @ fock @ ortho
     f_orth = 0.5 * f_orth + 0.5 * f_orth.T
     if level_shift > 0.0 and prev_p_orth is not None and n_occ > 0:
@@ -606,7 +607,7 @@ def _diagonalize_spin_fock(
     eps, c_orth = scipy.linalg.eigh(f_orth_diag, check_finite=False)
     mo_coeff = np.ascontiguousarray(ortho @ c_orth, dtype=np.float64)
     c_occ = np.ascontiguousarray(mo_coeff[:, :n_occ], dtype=np.float64)
-    c_orth_occ = c_orth[:, :n_occ]
+    c_orth_occ = np.ascontiguousarray(c_orth[:, :n_occ], dtype=np.float64)
     if n_occ > 0:
         density = c_occ @ c_occ.T
         density = np.ascontiguousarray(0.5 * density + 0.5 * density.T, dtype=np.float64)
@@ -617,7 +618,7 @@ def _diagonalize_spin_fock(
         n_mo = ortho.shape[1]
         density = np.zeros((n_ao, n_ao), dtype=np.float64)
         p_orth = np.zeros((n_mo, n_mo), dtype=np.float64)
-    return eps, mo_coeff, c_occ, density, p_orth
+    return eps, mo_coeff, c_occ, density, p_orth, c_orth_occ
 
 
 def _build_fock_and_energy(
@@ -661,18 +662,21 @@ def _build_fock_and_energy(
 
 
 def _compute_spin_diagnostics(
-    c_occ_a: np.ndarray,
-    c_occ_b: np.ndarray,
-    overlap: np.ndarray,
+    c_orth_occ_a: np.ndarray,
+    c_orth_occ_b: np.ndarray,
     n_alpha: int,
     n_beta: int,
 ) -> tuple[float, float, float]:
+    """Compute exact UHF spin diagnostics in the orthonormal MO basis."""
+
     sz = 0.5 * (n_alpha - n_beta)
     s_exact = sz * (sz + 1.0)
     if n_beta == 0:
         overlap_trace = 0.0
     else:
-        s_ab = c_occ_a.T @ overlap @ c_occ_b
+        # Compute S_ab directly from orthonormal eigenvectors to avoid cond(S)
+        # roundoff amplification in C_a^T S C_b on near-linearly-dependent bases.
+        s_ab = c_orth_occ_a.T @ c_orth_occ_b
         overlap_trace = float(np.sum(s_ab * s_ab))
     raw_s2 = s_exact + float(n_beta) - overlap_trace
     # Clamp only tiny negative floating-point noise on exact singlet determinants.
@@ -963,10 +967,20 @@ def run_uhf(
             msg = f"RI-UHF Fock matrix or energy diverged to non-finite values at iteration {it}"
             raise ValueError(msg)
 
-        comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
-        comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
-        err_a = ortho.T @ comm_a @ ortho
-        err_b = ortho.T @ comm_b @ ortho
+        if c_occ_a is not None:
+            f_orth_a = ortho.T @ f_a @ ortho
+            f_orth_a = 0.5 * f_orth_a + 0.5 * f_orth_a.T
+            err_a = f_orth_a @ p_orth_a - p_orth_a @ f_orth_a
+        else:
+            comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
+            err_a = ortho.T @ comm_a @ ortho
+        if c_occ_b is not None:
+            f_orth_b = ortho.T @ f_b @ ortho
+            f_orth_b = 0.5 * f_orth_b + 0.5 * f_orth_b.T
+            err_b = f_orth_b @ p_orth_b - p_orth_b @ f_orth_b
+        else:
+            comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
+            err_b = ortho.T @ comm_b @ ortho
         max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
         if not np.isfinite(max_err):
             msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
@@ -982,8 +996,12 @@ def run_uhf(
                 if cfg.level_shift > 0.0:
                     # Verify that removing the virtual level shift does not jump
                     # to a lower aufbau occupation before certifying convergence.
-                    _, _, c_a_u, p_a_u, p_orth_a_u = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-                    _, _, c_b_u, p_b_u, p_orth_b_u = _diagonalize_spin_fock(f_b, ortho, n_beta)
+                    _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                        f_a, ortho, n_alpha
+                    )
+                    _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                        f_b, ortho, n_beta
+                    )
                     rms_unsh = max(
                         float(np.linalg.norm(p_a_u - p_a)) / n_ao,
                         float(np.linalg.norm(p_b_u - p_b)) / n_ao,
@@ -1024,14 +1042,14 @@ def run_uhf(
             f_step_a = 0.5 * f_step_a + 0.5 * f_step_a.T
             f_step_b = 0.5 * f_step_b + 0.5 * f_step_b.T
 
-        _, _, c_occ_a_next, p_a_next, p_orth_a_next = _diagonalize_spin_fock(
+        _, _, c_occ_a_next, p_a_next, p_orth_a_next, _ = _diagonalize_spin_fock(
             f_step_a,
             ortho,
             n_alpha,
             level_shift=cfg.level_shift,
             prev_p_orth=p_orth_a,
         )
-        _, _, c_occ_b_next, p_b_next, p_orth_b_next = _diagonalize_spin_fock(
+        _, _, c_occ_b_next, p_b_next, p_orth_b_next, _ = _diagonalize_spin_fock(
             f_step_b,
             ortho,
             n_beta,
@@ -1043,8 +1061,8 @@ def run_uhf(
         # using unshifted aufbau orbitals plus energy and electron-count checks.
         if it == 1 and max_err <= cfg.grad_tol:
             if cfg.level_shift > 0.0:
-                _, _, c_a_u, p_a_u, p_orth_a_u = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-                _, _, c_b_u, p_b_u, p_orth_b_u = _diagonalize_spin_fock(f_b, ortho, n_beta)
+                _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+                _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(f_b, ortho, n_beta)
             else:
                 c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
                 c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
@@ -1086,12 +1104,11 @@ def run_uhf(
         p_orth_b = p_orth_b_next
 
     # Diagonalize the final unextrapolated, unshifted Fock matrices for canonical MOs.
-    eps_a, c_a, c_occ_a_f, p_a_f, _ = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-    eps_b, c_b, c_occ_b_f, p_b_f, _ = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
     s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
-        c_occ_a_f,
-        c_occ_b_f,
-        overlap,
+        c_orth_occ_a_f,
+        c_orth_occ_b_f,
         n_alpha,
         n_beta,
     )

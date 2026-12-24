@@ -78,7 +78,8 @@ class RIUMP2Config:
         block_size: Optional occupied-orbital tile size for pair-batched
             contractions. Automatically bounded to keep tiles within 64 MiB
             when ``None``.
-        allow_unconverged: If ``True``, allow evaluating RI-UMP2 on an
+        allow_unconverged: If ``True``, allow evaluating doubles-only
+            semicanonical RI-UMP2 (without a non-Brillouin singles term) on an
             unconverged `UHFResult` for diagnostics. Defaults to ``False``.
     """
 
@@ -364,10 +365,10 @@ def _validate_uhf_and_resolve_b(
     n_mo = int(uhf.n_mo)
     n_elec = uhf.n_alpha + uhf.n_beta
 
-    overlap = 0.5 * uhf.overlap_matrix + 0.5 * uhf.overlap_matrix.T
     _check_matrix_finite_and_symmetric(uhf.overlap_matrix, "uhf.overlap_matrix")
     _check_matrix_finite_and_symmetric(uhf.fock_matrix_alpha, "uhf.fock_matrix_alpha")
     _check_matrix_finite_and_symmetric(uhf.fock_matrix_beta, "uhf.fock_matrix_beta")
+    overlap = 0.5 * uhf.overlap_matrix + 0.5 * uhf.overlap_matrix.T
     f_a = np.ascontiguousarray(
         0.5 * uhf.fock_matrix_alpha + 0.5 * uhf.fock_matrix_alpha.T,
         dtype=np.float64,

@@ -359,7 +359,8 @@ def test_rhf_gradient_fd_parity_rotational_equivariance_and_high_l_znh2():
             assert rhf_k.converged
             es_4.append(rhf_k.total_energy)
         fd_val = (es_4[0] - 8.0 * es_4[1] + 8.0 * es_4[2] - es_4[3]) / (12.0 * step_zn)
-        assert abs(res_zn.gradient[1, axis] - fd_val) <= 1e-8
+        # ZnH2 |E| ~ 1779 Ha has an FP64 ULP FD floor near ~1.3e-8 under OpenBLAS.
+        assert abs(res_zn.gradient[1, axis] - fd_val) <= 5e-8
 
     # High-l Cartesian aux (l=6, well-conditioned) against central FD of run_rhf.
     def _make_h2_cart_l6_aux(sys_obj: MolecularSystem) -> BasisSet:
