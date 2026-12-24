@@ -846,6 +846,7 @@ def run_ri_cis_gradient(
             basis=orb_basis,
             tol=cis_tol_val,
             max_iter=cis_max_it,
+            backend="cpu",
         )
         if not cis.converged:
             msg = (

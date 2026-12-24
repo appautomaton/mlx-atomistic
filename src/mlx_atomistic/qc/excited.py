@@ -10,6 +10,16 @@ from typing import Any, Literal
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc._excited_metal import (
+    ClosedShellADC2MetalOps,
+    ClosedShellCISMetalOperator,
+    ExcitedBackend,
+    OpenShellUADC2MetalOps,
+    OpenShellUCISMetalOperator,
+    resolve_excited_backend,
+    transform_b_mo_block_metal,
+    validate_excited_backend,
+)
 from mlx_atomistic.qc._gto_kernels import (
     _check_finite_array,
     _collect_ao_pair_batch,
@@ -59,6 +69,8 @@ _POLE_SAFETY_GAP = 1e-5
 _GAP_TOL = 1e-12
 _ORTHO_TOL = 1e-7
 _MATCH_TOL = 1e-10
+_METAL_FP32_DAVIDSON_TOL_FLOOR = 1e-6
+_METAL_FP32_ANTISYMMETRY_TOL = 1e-4
 
 
 def _safe_inv_denom(denom: np.ndarray) -> np.ndarray:
@@ -317,16 +329,21 @@ def _select_initial_subspace(
     n_roots: int,
     max_subspace: int,
     initial_guess: np.ndarray | None,
+    *,
+    min_init_subspace: int | None = None,
 ) -> np.ndarray:
     n_dim = diag.shape[0]
     order = np.argsort(diag, kind="mergesort")
-    target_init = min(n_dim, max_subspace, max(n_roots + 8, 2 * n_roots + 4, 16))
-    # Include diagonal ties at the boundary so degenerate pairs are not split.
-    while target_init < min(n_dim, max_subspace):
-        if diag[order[target_init]] - diag[order[target_init - 1]] <= 1e-4:
-            target_init += 1
-        else:
-            break
+    if min_init_subspace is None:
+        target_init = min(n_dim, max_subspace, max(n_roots + 8, 2 * n_roots + 4, 16))
+        # Include diagonal ties at the boundary so degenerate pairs are not split.
+        while target_init < min(n_dim, max_subspace):
+            if diag[order[target_init]] - diag[order[target_init - 1]] <= 1e-4:
+                target_init += 1
+            else:
+                break
+    else:
+        target_init = min(n_dim, max_subspace, max(n_roots, min_init_subspace))
 
     basis = np.empty((n_dim, 0), dtype=np.float64)
     if initial_guess is not None:
@@ -382,6 +399,8 @@ def davidson_eigensolver(
     max_subspace: int | None = None,
     level_shift: float = 1e-4,
     initial_guess: np.ndarray | None = None,
+    antisymmetry_tol: float | None = None,
+    min_init_subspace: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, int]:
     """Compute the lowest eigenpairs of a symmetric operator via block Davidson.
 
@@ -404,6 +423,13 @@ def davidson_eigensolver(
             to avoid division near zero. Defaults to ``1e-4``.
         initial_guess: Optional 2D array of shape ``(n_dim, k)`` supplying warm
             start trial vectors.
+        antisymmetry_tol: Optional upper bound on in-subspace operator
+            antisymmetry ``||(H_raw - H_sym) y_k||_2`` for reduced-precision
+            (FP32) matvecs. When ``None`` (default), checks the exact full
+            Euclidean eigenpair residual ``||A x_k - theta_k x_k||_2 <= tol``.
+        min_init_subspace: Optional minimum initial Krylov subspace size used
+            when warm-starting from high-quality ``initial_guess`` vectors.
+            Uses the default padded size when ``None``.
 
     Returns:
         Tuple ``(eigenvalues, eigenvectors, converged, iterations)`` where
@@ -412,8 +438,9 @@ def davidson_eigensolver(
 
     Raises:
         ValueError: If ``diag``, ``n_roots``, ``tol``, ``max_iter``,
-            ``max_subspace``, ``level_shift``, ``initial_guess``, or ``matvec``
-            outputs are invalid.
+            ``max_subspace``, ``level_shift``, ``initial_guess``,
+            ``antisymmetry_tol``, ``min_init_subspace``, or ``matvec`` outputs
+            are invalid.
     """
 
     diag_arr = _as_real_f64_contiguous(diag, "diag")
@@ -429,6 +456,16 @@ def davidson_eigensolver(
     max_it = _require_pos_int(max_iter, "max_iter")
     shift_val = _validate_nonneg_real(level_shift, "level_shift")
     shift_floor = max(shift_val, 1e-12)
+    anti_tol_val = (
+        _require_pos_float(antisymmetry_tol, "antisymmetry_tol")
+        if antisymmetry_tol is not None
+        else None
+    )
+    min_init_val = (
+        _require_pos_int(min_init_subspace, "min_init_subspace")
+        if min_init_subspace is not None
+        else None
+    )
 
     if max_subspace is None:
         max_sub = min(n_dim, max(8 * n_req, n_req + 32, 48))
@@ -459,7 +496,13 @@ def davidson_eigensolver(
             1,
         )
 
-    v_sub = _select_initial_subspace(diag_arr, n_req, max_sub, initial_guess)
+    v_sub = _select_initial_subspace(
+        diag_arr,
+        n_req,
+        max_sub,
+        initial_guess,
+        min_init_subspace=min_init_val,
+    )
     av_cols: list[np.ndarray] = []
     for col_idx in range(v_sub.shape[1]):
         av_vec = _as_real_f64_contiguous(matvec(v_sub[:, col_idx]), "matvec(v)")
@@ -478,17 +521,30 @@ def davidson_eigensolver(
 
     for it in range(1, max_it + 1):
         iters = it
-        h_proj = v_sub.T @ av_sub
-        h_proj = 0.5 * h_proj + 0.5 * h_proj.T
+        h_raw = v_sub.T @ av_sub
+        h_proj = 0.5 * h_raw + 0.5 * h_raw.T
         evals, ritz = scipy.linalg.eigh(h_proj, check_finite=False)
         best_evals = evals[:n_req]
         ritz_req = ritz[:, :n_req]
         best_evecs = v_sub @ ritz_req
-        residuals = (av_sub @ ritz_req) - best_evecs * best_evals[None, :]
-        res_norms = np.linalg.norm(residuals, axis=0)
-        if float(np.max(res_norms)) <= tol_val:
-            converged = True
-            break
+        if anti_tol_val is None:
+            residuals = (av_sub @ ritz_req) - best_evecs * best_evals[None, :]
+            res_norms = np.linalg.norm(residuals, axis=0)
+            if float(np.max(res_norms)) <= tol_val:
+                converged = True
+                break
+        else:
+            # Project out bounded in-subspace antisymmetry from FP32 matvecs
+            # while still failing closed if operator asymmetry exceeds ceiling.
+            residuals = (av_sub @ ritz_req) - v_sub @ (h_raw @ ritz_req)
+            res_norms = np.linalg.norm(residuals, axis=0)
+            anti_norms = np.linalg.norm((h_raw - h_proj) @ ritz_req, axis=0)
+            if (
+                float(np.max(res_norms)) <= tol_val
+                and float(np.max(anti_norms)) <= anti_tol_val
+            ):
+                converged = True
+                break
 
         if it == max_it:
             break
@@ -507,7 +563,6 @@ def davidson_eigensolver(
             corr_list.append(corr)
 
         if not corr_list:
-            converged = True
             break
 
         new_vecs = _mgs_orthonormalize_columns(v_sub, np.column_stack(corr_list))
@@ -1297,8 +1352,13 @@ def _transform_b_mo_block(
     b_tensor: np.ndarray,
     c_left: np.ndarray,
     c_right: np.ndarray,
+    *,
+    backend: Literal["cpu", "metal"] = "cpu",
 ) -> np.ndarray:
     """Transform AO RI factor ``(n_aux, n_ao, n_ao)`` to ``(n_aux, n_l, n_r)`` in chunks."""
+
+    if backend == "metal":
+        return transform_b_mo_block_metal(b_tensor, c_left, c_right)
 
     n_aux, n_ao, _ = b_tensor.shape
     n_l = c_left.shape[1]
@@ -1555,11 +1615,12 @@ def _resolve_open_shell_inputs(
     return uhf, integrals, basis
 
 
-def _closed_shell_cis_blocks(
+def _validate_closed_shell_active_space(
     rhf: RHFResult,
-    b_tensor: np.ndarray,
     n_frozen: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    *,
+    require_positive_gap: bool = False,
+) -> tuple[int, int]:
     n_occ = rhf.n_occ
     n_mo = rhf.n_mo
     if n_frozen < 0 or n_frozen >= n_occ:
@@ -1573,14 +1634,33 @@ def _closed_shell_cis_blocks(
             f"virtual orbital, got n_occ_active={n_occ_act}, n_virt={n_virt}"
         )
         raise ValueError(msg)
+    if require_positive_gap:
+        eps_act = rhf.orbital_energies[n_frozen:n_occ]
+        eps_vir = rhf.orbital_energies[n_occ:n_mo]
+        if float(np.min(eps_vir)) - float(np.max(eps_act)) <= _GAP_TOL:
+            msg = "RI-CIS(D) and RI-ADC(2) require strictly positive virtual-occupied energy gaps"
+            raise ValueError(msg)
+    return n_occ_act, n_virt
+
+
+def _closed_shell_cis_blocks(
+    rhf: RHFResult,
+    b_tensor: np.ndarray,
+    n_frozen: int,
+    *,
+    backend: Literal["cpu", "metal"] = "cpu",
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n_occ = rhf.n_occ
+    n_mo = rhf.n_mo
+    _validate_closed_shell_active_space(rhf, n_frozen)
 
     c_act = np.ascontiguousarray(rhf.mo_coefficients[:, n_frozen:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(rhf.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
     eps_act = np.ascontiguousarray(rhf.orbital_energies[n_frozen:n_occ], dtype=np.float64)
     eps_vir = np.ascontiguousarray(rhf.orbital_energies[n_occ:n_mo], dtype=np.float64)
-    b_oo = _transform_b_mo_block(b_tensor, c_act, c_act)
-    b_ov = _transform_b_mo_block(b_tensor, c_act, c_vir)
-    b_vv = _transform_b_mo_block(b_tensor, c_vir, c_vir)
+    b_oo = _transform_b_mo_block(b_tensor, c_act, c_act, backend=backend)
+    b_ov = _transform_b_mo_block(b_tensor, c_act, c_vir, backend=backend)
+    b_vv = _transform_b_mo_block(b_tensor, c_vir, c_vir, backend=backend)
     return c_act, c_vir, eps_act, eps_vir, b_oo, b_ov, b_vv
 
 
@@ -1661,6 +1741,7 @@ def run_ri_cis(
     pair_screen_tol: float = 1e-15,
     tol: float = 1e-8,
     max_iter: int = 200,
+    backend: ExcitedBackend = "auto",
 ) -> CISResult:
     """Compute closed-shell RI-CIS singlet or triplet excited states.
 
@@ -1692,8 +1773,12 @@ def run_ri_cis(
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Three-center pair screening tolerance for autonomous
             builds.
-        tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``.
+        tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``. On the
+            Metal FP32 path, effective Davidson tolerance is floored at ``1e-6``.
         max_iter: Maximum Davidson iterations. Defaults to ``200``.
+        backend: Execution backend for RI contractions, one of ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
+            float64 CPU when ``tol < 1e-8`` or problem size is small.
 
     Returns:
         Frozen `CISResult` containing excitation energies, wavelengths,
@@ -1701,8 +1786,10 @@ def run_ri_cis(
         strengths.
 
     Raises:
-        ValueError: If inputs, orbital counts, ``spin_state``, ``n_roots``, or
-            ``n_frozen`` are invalid.
+        ValueError: If inputs, orbital counts, ``spin_state``, ``n_roots``,
+            ``n_frozen``, or ``backend`` are invalid.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     spin_norm = _require_spin_state(spin_state)
@@ -1710,6 +1797,7 @@ def run_ri_cis(
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
+    backend_req = validate_excited_backend(backend)
 
     rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
         rhf,
@@ -1723,30 +1811,59 @@ def run_ri_cis(
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
     )
-    c_act, c_vir, eps_act, eps_vir, b_oo, b_ov, b_vv = _closed_shell_cis_blocks(
-        rhf_res, ri_ints.b_tensor, n_frz
-    )
-    n_occ_act = c_act.shape[1]
-    n_virt = c_vir.shape[1]
+    n_occ_act, n_virt = _validate_closed_shell_active_space(rhf_res, n_frz)
     n_dim = n_occ_act * n_virt
     if n_req > n_dim:
         msg = f"n_roots ({n_req}) exceeds CIS dimension n_occ_active * n_virt ({n_dim})"
         raise ValueError(msg)
 
-    is_singlet = spin_norm == "singlet"
-    eps_diff = eps_vir[None, :] - eps_act[:, None]
-    diag = _cis_diag_closed_shell(eps_act, eps_vir, b_oo, b_ov, b_vv, is_singlet=is_singlet)
-
-    def matvec(vec: np.ndarray) -> np.ndarray:
-        return _cis_matvec_closed_shell(vec, eps_diff, b_oo, b_ov, b_vv, is_singlet=is_singlet)
-
-    evals, evecs, converged, iters = davidson_eigensolver(
-        matvec,
-        diag,
-        n_req,
+    resolved_backend = resolve_excited_backend(
+        backend_req,
+        n_dim=n_dim,
+        n_aux=int(ri_ints.b_tensor.shape[0]),
         tol=tol_val,
-        max_iter=max_it,
     )
+    c_act, c_vir, eps_act, eps_vir, b_oo, b_ov, b_vv = _closed_shell_cis_blocks(
+        rhf_res,
+        ri_ints.b_tensor,
+        n_frz,
+        backend=resolved_backend,
+    )
+
+    is_singlet = spin_norm == "singlet"
+    if resolved_backend == "metal":
+        metal_tol = max(tol_val, _METAL_FP32_DAVIDSON_TOL_FLOOR)
+        with ClosedShellCISMetalOperator(
+            eps_act,
+            eps_vir,
+            b_oo,
+            b_ov,
+            b_vv,
+            is_singlet=is_singlet,
+        ) as cis_op:
+            diag = cis_op.diag()
+            evals, evecs, converged, iters = davidson_eigensolver(
+                cis_op.matvec,
+                diag,
+                n_req,
+                tol=metal_tol,
+                max_iter=max_it,
+                antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
+            )
+    else:
+        eps_diff = eps_vir[None, :] - eps_act[:, None]
+        diag = _cis_diag_closed_shell(eps_act, eps_vir, b_oo, b_ov, b_vv, is_singlet=is_singlet)
+
+        def matvec(vec: np.ndarray) -> np.ndarray:
+            return _cis_matvec_closed_shell(vec, eps_diff, b_oo, b_ov, b_vv, is_singlet=is_singlet)
+
+        evals, evecs, converged, iters = davidson_eigensolver(
+            matvec,
+            diag,
+            n_req,
+            tol=tol_val,
+            max_iter=max_it,
+        )
     amplitudes = np.ascontiguousarray(evecs.T.reshape(n_req, n_occ_act, n_virt), dtype=np.float64)
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
@@ -1783,18 +1900,22 @@ class _ClosedShellADC2Context:
         *,
         n_frozen: int,
         spin_state: Literal["singlet", "triplet"],
+        backend: Literal["cpu", "metal"] = "cpu",
+        need_cis_op: bool = True,
     ) -> None:
         self.spin_state = spin_state
         self.is_singlet = spin_state == "singlet"
         self.spin_sign = 1.0 if self.is_singlet else -1.0
         self.n_frozen = n_frozen
+        self.backend = backend
 
+        _validate_closed_shell_active_space(rhf, n_frozen, require_positive_gap=True)
         c_act, c_vir, eps_act, eps_vir, b_oo_scf, b_ov_scf, b_vv_scf = _closed_shell_cis_blocks(
-            rhf, integrals.b_tensor, n_frozen
+            rhf,
+            integrals.b_tensor,
+            n_frozen,
+            backend=backend,
         )
-        if float(np.min(eps_vir)) - float(np.max(eps_act)) <= _GAP_TOL:
-            msg = "RI-CIS(D) and RI-ADC(2) require strictly positive virtual-occupied energy gaps"
-            raise ValueError(msg)
 
         self.c_act = c_act
         self.c_vir = c_vir
@@ -1809,20 +1930,21 @@ class _ClosedShellADC2Context:
         self.b_vv_scf = b_vv_scf
 
         if integrals.b_tensor_mp2 is not None:
-            self.b_oo = _transform_b_mo_block(integrals.b_tensor_mp2, c_act, c_act)
-            self.b_ov = _transform_b_mo_block(integrals.b_tensor_mp2, c_act, c_vir)
-            self.b_vv = _transform_b_mo_block(integrals.b_tensor_mp2, c_vir, c_vir)
+            self.b_oo = _transform_b_mo_block(
+                integrals.b_tensor_mp2, c_act, c_act, backend=backend
+            )
+            self.b_ov = _transform_b_mo_block(
+                integrals.b_tensor_mp2, c_act, c_vir, backend=backend
+            )
+            self.b_vv = _transform_b_mo_block(
+                integrals.b_tensor_mp2, c_vir, c_vir, backend=backend
+            )
         else:
             self.b_oo = b_oo_scf
             self.b_ov = b_ov_scf
             self.b_vv = b_vv_scf
 
         self.n_aux = self.b_ov.shape[0]
-        self.b_ov_2d = np.ascontiguousarray(
-            self.b_ov.transpose(1, 2, 0).reshape(self.n_dim, self.n_aux),
-            dtype=np.float64,
-        )
-        self.b_ov_iap = self.b_ov_2d.reshape(self.n_occ_act, self.n_virt, self.n_aux)
 
         # Minimum doubles pole energy D2_min. For closed-shell triplets, the
         # diagonal (i == j and a == b) doubles coupling u_ab vanishes
@@ -1839,10 +1961,6 @@ class _ClosedShellADC2Context:
                 d2_candidates.append(float(ev_s[0] + ev_s[1] - 2.0 * eo_s[-1]))
             self.d2_min = min(d2_candidates) if d2_candidates else 1e6
 
-        # Decide whether to cache dense 4-index (ia|jb) and t2 (<= 64 MiB) or stream by i.
-        n4_bytes = 8 * self.n_occ_act * self.n_occ_act * self.n_virt * self.n_virt
-        self._dense_4index = n4_bytes <= _DENSE_4INDEX_CAP_BYTES
-
         self.sigma_oo = np.zeros((self.n_occ_act, self.n_occ_act), dtype=np.float64)
         self.sigma_vv = np.zeros((self.n_virt, self.n_virt), dtype=np.float64)
         self.e_mp2_corr = 0.0
@@ -1850,8 +1968,65 @@ class _ClosedShellADC2Context:
         self.t2_4d: np.ndarray | None = None
         self.g_tilde_4d: np.ndarray | None = None
         self.t2_tilde_4d: np.ndarray | None = None
+        self._cis_metal: ClosedShellCISMetalOperator | None = None
+        self._adc2_metal: ClosedShellADC2MetalOps | None = None
+
+        if backend == "metal":
+            self._dense_4index = False
+            self.b_ov_2d = np.empty((0, 0), dtype=np.float64)
+            self.b_ov_iap = np.empty((0, 0, 0), dtype=np.float64)
+            if need_cis_op:
+                self._cis_metal = ClosedShellCISMetalOperator(
+                    eps_act,
+                    eps_vir,
+                    b_oo_scf,
+                    b_ov_scf,
+                    b_vv_scf,
+                    is_singlet=self.is_singlet,
+                )
+            share_oovv = self._cis_metal is not None and integrals.b_tensor_mp2 is None
+            self._adc2_metal = ClosedShellADC2MetalOps(
+                c_act,
+                c_vir,
+                eps_act,
+                eps_vir,
+                self.b_oo,
+                self.b_ov,
+                self.b_vv,
+                is_singlet=self.is_singlet,
+                b_oo_gpu=self._cis_metal._b_oo_gpu if share_oovv and self._cis_metal else None,
+                b_vv_gpu=self._cis_metal._b_vv_gpu if share_oovv and self._cis_metal else None,
+            )
+            (
+                self.e_mp2_corr,
+                self.sigma_oo,
+                self.sigma_vv,
+            ) = self._adc2_metal.precompute_mp2_and_self_energies()
+            return
+
+        self.b_ov_2d = np.ascontiguousarray(
+            self.b_ov.transpose(1, 2, 0).reshape(self.n_dim, self.n_aux),
+            dtype=np.float64,
+        )
+        self.b_ov_iap = self.b_ov_2d.reshape(self.n_occ_act, self.n_virt, self.n_aux)
+
+        # Decide whether to cache dense 4-index (ia|jb) and t2 (<= 64 MiB) or stream by i.
+        n4_bytes = 8 * self.n_occ_act * self.n_occ_act * self.n_virt * self.n_virt
+        self._dense_4index = n4_bytes <= _DENSE_4INDEX_CAP_BYTES
 
         self._precompute_mp2_and_self_energies()
+
+    def close(self) -> None:
+        if self._adc2_metal is not None:
+            self._adc2_metal.close()
+        if self._cis_metal is not None:
+            self._cis_metal.close()
+
+    def __enter__(self) -> _ClosedShellADC2Context:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     def _precompute_mp2_and_self_energies(self) -> None:
         no = self.n_occ_act
@@ -1905,6 +2080,9 @@ class _ClosedShellADC2Context:
 
     def apply_m11_2(self, x_mat: np.ndarray) -> np.ndarray:
         """Apply the second-order ADC(2) singles block ``M_11^{(2)}`` to ``x_mat``."""
+
+        if self._adc2_metal is not None:
+            return self._adc2_metal.apply_m11_2(x_mat)
 
         no = self.n_occ_act
         nv = self.n_virt
@@ -1970,6 +2148,13 @@ class _ClosedShellADC2Context:
         return_sigma: bool = True,
     ) -> tuple[np.ndarray | None, float, float]:
         """Compute folded doubles action, energy contribution, and ``||X_2||^2``."""
+
+        if self._adc2_metal is not None:
+            return self._adc2_metal.apply_folded_doubles(
+                x_mat,
+                omega,
+                return_sigma=return_sigma,
+            )
 
         no = self.n_occ_act
         nv = self.n_virt
@@ -2044,14 +2229,26 @@ class _ClosedShellADC2Context:
         """Apply ``M_eff(omega)`` to ``vec`` and return ``(sigma, ||X_2||^2)``."""
 
         x_mat = vec.reshape(self.n_occ_act, self.n_virt)
-        sig_cis = _cis_matvec_closed_shell(
-            vec,
-            self.eps_diff,
-            self.b_oo_scf,
-            self.b_ov_scf,
-            self.b_vv_scf,
-            is_singlet=self.is_singlet,
-        ).reshape(self.n_occ_act, self.n_virt)
+        if self._adc2_metal is not None:
+            if self._cis_metal is None:
+                self._cis_metal = ClosedShellCISMetalOperator(
+                    self.eps_act,
+                    self.eps_vir,
+                    self.b_oo_scf,
+                    self.b_ov_scf,
+                    self.b_vv_scf,
+                    is_singlet=self.is_singlet,
+                )
+            sig_cis = self._cis_metal.matvec(vec).reshape(self.n_occ_act, self.n_virt)
+        else:
+            sig_cis = _cis_matvec_closed_shell(
+                vec,
+                self.eps_diff,
+                self.b_oo_scf,
+                self.b_ov_scf,
+                self.b_vv_scf,
+                is_singlet=self.is_singlet,
+            ).reshape(self.n_occ_act, self.n_virt)
         sig_2 = self.apply_m11_2(x_mat)
         sig_fold, _, x2_n2 = self.apply_folded_doubles(x_mat, omega, return_sigma=True)
         assert sig_fold is not None
@@ -2076,6 +2273,9 @@ class _ClosedShellADC2Context:
         dipole_ao: np.ndarray,
     ) -> np.ndarray:
         """Compute first-order ISR transition dipole for a normalized ADC(2) singlet root."""
+
+        if self._adc2_metal is not None:
+            return self._adc2_metal.isr1_transition_dipole(x1_norm, omega, dipole_ao)
 
         if not self.is_singlet:
             return np.zeros(3, dtype=np.float64)
@@ -2162,6 +2362,7 @@ def run_ri_cis_d(
     pair_screen_tol: float = 1e-15,
     tol: float = 1e-8,
     max_iter: int = 200,
+    backend: ExcitedBackend = "auto",
 ) -> CISDResult:
     """Compute closed-shell RI-CIS(D) perturbative doubles excitation energies.
 
@@ -2191,8 +2392,12 @@ def run_ri_cis_d(
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
         tol: Davidson convergence tolerance when computing CIS roots. Defaults
-            to ``1e-8``.
+            to ``1e-8``. On the Metal FP32 path, effective Davidson tolerance
+            is floored at ``1e-6``.
         max_iter: Maximum Davidson iterations when computing CIS roots.
+        backend: Execution backend for RI contractions, one of ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
+            float64 CPU when ``tol < 1e-8`` or problem size is small.
 
     Returns:
         Frozen `CISDResult` with CIS(D) excitation energies, direct and indirect
@@ -2200,13 +2405,17 @@ def run_ri_cis_d(
         properties.
 
     Raises:
-        ValueError: If inputs or precomputed ``cis_result`` are invalid or
-            inconsistent.
+        ValueError: If inputs, ``backend``, or precomputed ``cis_result`` are
+            invalid or inconsistent.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     spin_norm = _require_spin_state(spin_state)
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     n_req = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    backend_req = validate_excited_backend(backend)
 
     rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
         rhf,
@@ -2220,7 +2429,21 @@ def run_ri_cis_d(
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
     )
-    ctx = _ClosedShellADC2Context(rhf_res, ri_ints, n_frozen=n_frz, spin_state=spin_norm)
+    n_occ_act, n_virt = _validate_closed_shell_active_space(
+        rhf_res, n_frz, require_positive_gap=True
+    )
+    n_dim = n_occ_act * n_virt
+    n_aux = int(
+        max(ri_ints.b_tensor.shape[0], ri_ints.b_tensor_mp2.shape[0])
+        if ri_ints.b_tensor_mp2 is not None
+        else ri_ints.b_tensor.shape[0]
+    )
+    resolved_backend = resolve_excited_backend(
+        backend_req,
+        n_dim=n_dim,
+        n_aux=n_aux,
+        tol=tol_val,
+    )
 
     if cis_result is None:
         cis_res = run_ri_cis(
@@ -2233,6 +2456,7 @@ def run_ri_cis_d(
             dipole_ao=dipole_ao,
             tol=tol,
             max_iter=max_iter,
+            backend=resolved_backend,
         )
     else:
         if not isinstance(cis_result, CISResult):
@@ -2253,7 +2477,7 @@ def run_ri_cis_d(
         if cis_result.n_frozen != n_frz:
             msg = f"cis_result.n_frozen ({cis_result.n_frozen}) != n_frozen ({n_frz})"
             raise ValueError(msg)
-        if cis_result.n_occ_active != ctx.n_occ_act or cis_result.n_virt != ctx.n_virt:
+        if cis_result.n_occ_active != n_occ_act or cis_result.n_virt != n_virt:
             msg = "cis_result orbital dimensions do not match rhf"
             raise ValueError(msg)
         if cis_result.excitation_energies.shape[0] < n_req:
@@ -2269,13 +2493,25 @@ def run_ri_cis_d(
     e_direct = np.empty(n_req, dtype=np.float64)
     e_indirect = np.empty(n_req, dtype=np.float64)
 
-    for k in range(n_req):
-        xk = amps[k]
-        omega_k = float(e_cis[k])
-        sig_2 = ctx.apply_m11_2(xk)
-        e_indirect[k] = float(np.sum(xk * sig_2))
-        _, e_dir_k, _ = ctx.apply_folded_doubles(xk, omega_k, return_sigma=False)
-        e_direct[k] = e_dir_k
+    with _ClosedShellADC2Context(
+        rhf_res,
+        ri_ints,
+        n_frozen=n_frz,
+        spin_state=spin_norm,
+        backend=resolved_backend,
+        need_cis_op=False,
+    ) as ctx:
+        for k in range(n_req):
+            xk = amps[k]
+            omega_k = float(e_cis[k])
+            sig_2 = ctx.apply_m11_2(xk)
+            e_indirect[k] = float(np.sum(xk * sig_2))
+            _, e_dir_k, _ = ctx.apply_folded_doubles(xk, omega_k, return_sigma=False)
+            e_direct[k] = e_dir_k
+        e_mp2_corr = ctx.e_mp2_corr
+        c_act = ctx.c_act
+        c_vir = ctx.c_vir
+        is_singlet = ctx.is_singlet
 
     e_cisd = e_cis + e_direct + e_indirect
     e_ev, wl_nm = _energies_to_ev_and_nm(e_cisd)
@@ -2283,7 +2519,7 @@ def run_ri_cis_d(
     dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
     if dip_ao is not None:
         tdips, osc = _cis_transition_dipoles_closed_shell(
-            amps, e_cisd, ctx.c_act, ctx.c_vir, dip_ao, is_singlet=ctx.is_singlet
+            amps, e_cisd, c_act, c_vir, dip_ao, is_singlet=is_singlet
         )
     elif cis_res.transition_dipoles is not None:
         tdips = np.ascontiguousarray(cis_res.transition_dipoles[:n_req], dtype=np.float64)
@@ -2293,7 +2529,7 @@ def run_ri_cis_d(
         osc = None
 
     e_rhf = float(rhf_res.total_energy)
-    e_mp2_tot = e_rhf + ctx.e_mp2_corr
+    e_mp2_tot = e_rhf + e_mp2_corr
     return CISDResult(
         excitation_energies=e_cisd,
         excitation_energies_ev=e_ev,
@@ -2308,12 +2544,12 @@ def run_ri_cis_d(
         converged=cis_res.converged,
         iterations=cis_res.iterations,
         rhf_energy=e_rhf,
-        mp2_correlation_energy=ctx.e_mp2_corr,
+        mp2_correlation_energy=e_mp2_corr,
         ground_energy=e_mp2_tot,
         excited_total_energies=e_mp2_tot + e_cisd,
         n_frozen=n_frz,
-        n_occ_active=ctx.n_occ_act,
-        n_virt=ctx.n_virt,
+        n_occ_active=n_occ_act,
+        n_virt=n_virt,
     )
 
 
@@ -2327,6 +2563,7 @@ def _solve_folded_adc2_roots(
     *,
     tol: float,
     max_iter: int,
+    fp32_operator: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
     """Solve strict folded ADC(2) eigenpairs via monotone Newton-Davidson iteration."""
 
@@ -2337,10 +2574,18 @@ def _solve_folded_adc2_roots(
     all_conv = True
     total_iters = 0
 
-    dav_tol = min(tol * 0.1, 1e-8)
+    eff_tol = max(tol, _METAL_FP32_DAVIDSON_TOL_FLOOR) if fp32_operator else tol
+    dav_tol = (
+        max(min(eff_tol * 0.1, 1e-8), _METAL_FP32_DAVIDSON_TOL_FLOOR)
+        if fp32_operator
+        else min(tol * 0.1, 1e-8)
+    )
+    anti_tol = _METAL_FP32_ANTISYMMETRY_TOL if fp32_operator else None
     safe_upper = d2_min - 1e-4
     warm_vecs = vec_guesses.copy()
 
+    has_adc2_warm = False
+    last_omega: float | None = None
     k = 0
     while k < n_roots:
         omega = float(omega_guesses[k])
@@ -2349,51 +2594,98 @@ def _solve_folded_adc2_roots(
             omega = safe_upper
             probed_upper = True
         n_eval = min(n_dim, max(k + 2, n_roots))
+        use_direct_eigh = n_dim <= _DIRECT_EIGH_MAX_DIM or (n_dim <= 256 and n_eval * 2 >= n_dim)
         lo_bound: float | None = None
         hi_bound: float | None = None
         root_conv = False
         cur_evals = np.empty(n_eval, dtype=np.float64)
         cur_evecs = np.empty((n_dim, n_eval), dtype=np.float64)
         cur_x2_n2 = 0.0
+        prev_g_abs = math.inf
 
-        for _ in range(max_iter):
+        for macro_step in range(max_iter):
             total_iters += 1
             omega_cur = omega
 
             def mv(vec: np.ndarray, om: float = omega_cur) -> np.ndarray:
                 return m_eff_matvec(vec, om)[0]
 
+            # Use inexact Newton tolerances only on iterative Davidson steps while
+            # omega is still moving, then tighten to full dav_tol before certifying.
+            if (
+                use_direct_eigh
+                or macro_step == max_iter - 1
+                or omega_cur >= safe_upper
+            ):
+                inner_tol = dav_tol
+            elif macro_step > 0:
+                inner_tol = max(dav_tol, min(1e-3, 0.1 * prev_g_abs))
+            else:
+                inner_tol = max(dav_tol, 1e-3)
+
+            # Reuse a tight warm-start subspace only during local Newton
+            # refinement of the same root so irrep crossings cannot lock out.
+            local_refine = (
+                has_adc2_warm
+                and macro_step > 0
+                and last_omega is not None
+                and abs(omega_cur - last_omega) <= 1e-2
+            )
+            init_sub = n_eval if local_refine else None
+            guess_cols = (
+                warm_vecs
+                if (local_refine or not has_adc2_warm)
+                else np.hstack([warm_vecs, vec_guesses])
+            )
             cur_evals, cur_evecs, dav_conv, _ = davidson_eigensolver(
                 mv,
                 diag,
                 n_eval,
-                tol=dav_tol,
+                tol=inner_tol,
                 max_iter=max(100, max_iter),
-                initial_guess=warm_vecs,
+                initial_guess=guess_cols,
+                antisymmetry_tol=anti_tol,
+                min_init_subspace=init_sub,
             )
             warm_vecs = cur_evecs
+            has_adc2_warm = True
+            last_omega = omega_cur
             lam = float(cur_evals[k])
             xk = cur_evecs[:, k]
             _, cur_x2_n2 = m_eff_matvec(xk, omega_cur)
             g_val = lam - omega_cur
 
-            if g_val > 0.0:
-                lo_bound = omega_cur if lo_bound is None else max(lo_bound, omega_cur)
-            else:
-                hi_bound = omega_cur if hi_bound is None else min(hi_bound, omega_cur)
-
-            if abs(g_val) <= tol and dav_conv:
-                omega = lam
-                root_conv = True
-                break
+            bound_margin = 2.0 * inner_tol + (anti_tol or 0.0)
+            if dav_conv and (inner_tol <= dav_tol or abs(g_val) > bound_margin):
+                if g_val > 0.0:
+                    lo_bound = omega_cur if lo_bound is None else max(lo_bound, omega_cur)
+                    if hi_bound is not None and lo_bound >= hi_bound:
+                        hi_bound = None
+                else:
+                    hi_bound = omega_cur if hi_bound is None else min(hi_bound, omega_cur)
+                    if lo_bound is not None and lo_bound >= hi_bound:
+                        lo_bound = None
 
             # Because g(omega) = lambda_k(omega) - omega is strictly decreasing
             # on (-inf, d2_min), g(safe_upper) > 0 certifies that no root exists
-            # strictly below safe_upper. Stop immediately instead of burning
-            # remaining macro-iterations approaching the boundary.
-            if probed_upper and omega_cur >= safe_upper and g_val > 0.0:
-                break
+            # strictly below safe_upper. Tighten to dav_tol before stopping.
+            if omega_cur >= safe_upper and g_val > 0.0:
+                if inner_tol <= dav_tol:
+                    break
+                prev_g_abs = 0.0
+                continue
 
+            if abs(g_val) <= eff_tol and dav_conv and lam <= safe_upper:
+                if inner_tol <= dav_tol:
+                    omega = lam
+                    root_conv = True
+                    break
+                # Re-solve once at full dav_tol without crossing safe_upper.
+                prev_g_abs = 0.0
+                omega = min(omega_cur + g_val / (1.0 + cur_x2_n2), safe_upper)
+                continue
+
+            prev_g_abs = abs(g_val)
             step = g_val / (1.0 + cur_x2_n2)
             omega_next = omega_cur + step
             if omega_next >= safe_upper:
@@ -2405,6 +2697,7 @@ def _solve_folded_adc2_roots(
             if (
                 lo_bound is not None
                 and hi_bound is not None
+                and lo_bound < hi_bound
                 and not (lo_bound < omega_next < hi_bound)
             ):
                 omega_next = 0.5 * (lo_bound + hi_bound)
@@ -2419,7 +2712,7 @@ def _solve_folded_adc2_roots(
         # Accept exact-degenerate partner roots at the same omega directly so
         # their eigenvectors remain strictly orthogonal.
         k_next = k + 1
-        while k_next < n_roots and root_conv and abs(float(cur_evals[k_next]) - omega) <= tol:
+        while k_next < n_roots and root_conv and abs(float(cur_evals[k_next]) - omega) <= eff_tol:
             _, x2_partner = m_eff_matvec(cur_evecs[:, k_next], omega)
             s2_p = 1.0 / (1.0 + x2_partner)
             roots[k_next] = float(cur_evals[k_next])
@@ -2450,6 +2743,7 @@ def run_ri_adc2(
     pair_screen_tol: float = 1e-15,
     tol: float = 1e-6,
     max_iter: int = 100,
+    backend: ExcitedBackend = "auto",
 ) -> ADC2Result:
     """Compute strict second-order closed-shell RI-ADC(2) excited states.
 
@@ -2481,9 +2775,13 @@ def run_ri_adc2(
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
         tol: Convergence tolerance on ``|lambda(omega) - omega|`` in Hartree.
-            Defaults to ``1e-6``.
+            Defaults to ``1e-6``. On the Metal FP32 path, effective Davidson
+            and secular tolerances are floored at ``1e-6``.
         max_iter: Maximum Newton-Davidson macro-iterations per root. Defaults to
             ``100``.
+        backend: Execution backend for RI contractions, one of ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
+            float64 CPU when ``tol < 1e-8`` or problem size is small.
 
     Returns:
         Frozen `ADC2Result` with excitation energies, normalized singles
@@ -2491,8 +2789,10 @@ def run_ri_adc2(
         ISR(1) transition dipoles and oscillator strengths.
 
     Raises:
-        ValueError: If inputs, orbital gaps, ``spin_state``, or ``n_roots`` are
-            invalid.
+        ValueError: If inputs, orbital gaps, ``spin_state``, ``n_roots``, or
+            ``backend`` are invalid.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     spin_norm = _require_spin_state(spin_state)
@@ -2500,6 +2800,7 @@ def run_ri_adc2(
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
+    backend_req = validate_excited_backend(backend)
 
     rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
         rhf,
@@ -2513,13 +2814,28 @@ def run_ri_adc2(
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
     )
-    ctx = _ClosedShellADC2Context(rhf_res, ri_ints, n_frozen=n_frz, spin_state=spin_norm)
-    if n_req > ctx.n_dim:
-        msg = f"n_roots ({n_req}) exceeds ADC(2) singles dimension ({ctx.n_dim})"
+    n_occ_act, n_virt = _validate_closed_shell_active_space(
+        rhf_res, n_frz, require_positive_gap=True
+    )
+    n_dim = n_occ_act * n_virt
+    if n_req > n_dim:
+        msg = f"n_roots ({n_req}) exceeds ADC(2) singles dimension ({n_dim})"
         raise ValueError(msg)
 
+    n_aux = int(
+        max(ri_ints.b_tensor.shape[0], ri_ints.b_tensor_mp2.shape[0])
+        if ri_ints.b_tensor_mp2 is not None
+        else ri_ints.b_tensor.shape[0]
+    )
+    resolved_backend = resolve_excited_backend(
+        backend_req,
+        n_dim=n_dim,
+        n_aux=n_aux,
+        tol=tol_val,
+    )
+
     # Warm-start from CIS eigenvectors and CIS(D) energies.
-    n_guess = min(ctx.n_dim, max(n_req + 2, n_req))
+    n_guess = min(n_dim, max(n_req + 2, n_req))
     cis_init = run_ri_cis(
         rhf_res,
         ri_ints,
@@ -2527,45 +2843,56 @@ def run_ri_adc2(
         spin_state=spin_norm,
         n_frozen=n_frz,
         tol=min(tol_val, 1e-8),
+        backend=resolved_backend,
     )
-    vec_guesses = cis_init.amplitudes.reshape(n_guess, ctx.n_dim).T
-    omega_guesses = np.empty(n_req, dtype=np.float64)
-    for k in range(n_req):
-        xk = cis_init.amplitudes[k]
-        ok = float(cis_init.excitation_energies[k])
-        e_ind = float(np.sum(xk * ctx.apply_m11_2(xk)))
-        _, e_dir, _ = ctx.apply_folded_doubles(xk, ok, return_sigma=False)
-        omega_guesses[k] = ok + e_ind + e_dir
-
-    omega_guesses = np.sort(omega_guesses)
-    roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
-        ctx.m_eff_matvec,
-        ctx.diag_estimate(),
-        n_req,
-        omega_guesses,
-        vec_guesses,
-        ctx.d2_min,
-        tol=tol_val,
-        max_iter=max_it,
-    )
-    amplitudes = np.ascontiguousarray(
-        x1_vecs.T.reshape(n_req, ctx.n_occ_act, ctx.n_virt),
-        dtype=np.float64,
-    )
-    e_ev, wl_nm = _energies_to_ev_and_nm(roots)
 
     dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
-    if dip_ao is not None:
-        tdips = np.empty((n_req, 3), dtype=np.float64)
+    with _ClosedShellADC2Context(
+        rhf_res,
+        ri_ints,
+        n_frozen=n_frz,
+        spin_state=spin_norm,
+        backend=resolved_backend,
+        need_cis_op=True,
+    ) as ctx:
+        vec_guesses = cis_init.amplitudes.reshape(n_guess, ctx.n_dim).T
+        omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
-            tdips[k] = ctx.isr1_transition_dipole(amplitudes[k], float(roots[k]), dip_ao)
-        osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
-    else:
-        tdips = None
-        osc = None
+            xk = cis_init.amplitudes[k]
+            ok = float(cis_init.excitation_energies[k])
+            e_ind = float(np.sum(xk * ctx.apply_m11_2(xk)))
+            _, e_dir, _ = ctx.apply_folded_doubles(xk, ok, return_sigma=False)
+            omega_guesses[k] = ok + e_ind + e_dir
 
+        omega_guesses = np.sort(omega_guesses)
+        roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
+            ctx.m_eff_matvec,
+            ctx.diag_estimate(),
+            n_req,
+            omega_guesses,
+            vec_guesses,
+            ctx.d2_min,
+            tol=tol_val,
+            max_iter=max_it,
+            fp32_operator=resolved_backend == "metal",
+        )
+        amplitudes = np.ascontiguousarray(
+            x1_vecs.T.reshape(n_req, ctx.n_occ_act, ctx.n_virt),
+            dtype=np.float64,
+        )
+        if dip_ao is not None:
+            tdips = np.empty((n_req, 3), dtype=np.float64)
+            for k in range(n_req):
+                tdips[k] = ctx.isr1_transition_dipole(amplitudes[k], float(roots[k]), dip_ao)
+            osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
+        else:
+            tdips = None
+            osc = None
+        e_mp2_corr = ctx.e_mp2_corr
+
+    e_ev, wl_nm = _energies_to_ev_and_nm(roots)
     e_rhf = float(rhf_res.total_energy)
-    e_mp2_tot = e_rhf + ctx.e_mp2_corr
+    e_mp2_tot = e_rhf + e_mp2_corr
     return ADC2Result(
         excitation_energies=roots,
         excitation_energies_ev=e_ev,
@@ -2578,12 +2905,12 @@ def run_ri_adc2(
         converged=converged,
         iterations=iters,
         rhf_energy=e_rhf,
-        mp2_correlation_energy=ctx.e_mp2_corr,
+        mp2_correlation_energy=e_mp2_corr,
         ground_energy=e_mp2_tot,
         excited_total_energies=e_mp2_tot + roots,
         n_frozen=n_frz,
-        n_occ_active=ctx.n_occ_act,
-        n_virt=ctx.n_virt,
+        n_occ_active=n_occ_act,
+        n_virt=n_virt,
     )
 
 
@@ -2632,10 +2959,52 @@ def _compute_ucis_spin_squared(
     return delta_s2, s2_exc
 
 
+def _validate_open_shell_active_space(
+    uhf: UHFResult,
+    n_frozen: int,
+    *,
+    require_positive_gap: bool = False,
+) -> tuple[int, int, int, int]:
+    if n_frozen < 0 or n_frozen > uhf.n_beta:
+        msg = f"n_frozen ({n_frozen}) must lie in [0, uhf.n_beta ({uhf.n_beta})]"
+        raise ValueError(msg)
+    n_mo = uhf.n_mo
+    noa = uhf.n_alpha - n_frozen
+    nva = n_mo - uhf.n_alpha
+    nob = uhf.n_beta - n_frozen
+    nvb = n_mo - uhf.n_beta
+    n_dim = noa * nva + nob * nvb
+    if n_dim < 1:
+        msg = "open-shell excited states require at least one active occupied-virtual transition"
+        raise ValueError(msg)
+    if require_positive_gap:
+        e_oa = uhf.mo_energies_alpha[n_frozen : uhf.n_alpha]
+        e_va = uhf.mo_energies_alpha[uhf.n_alpha : n_mo]
+        e_ob = uhf.mo_energies_beta[n_frozen : uhf.n_beta]
+        e_vb = uhf.mo_energies_beta[uhf.n_beta : n_mo]
+        if (
+            e_oa.size > 0
+            and e_va.size > 0
+            and float(np.min(e_va)) - float(np.max(e_oa)) <= _GAP_TOL
+        ):
+            msg = "RI-UADC(2) requires strictly positive alpha virtual-occupied energy gaps"
+            raise ValueError(msg)
+        if (
+            e_ob.size > 0
+            and e_vb.size > 0
+            and float(np.min(e_vb)) - float(np.max(e_ob)) <= _GAP_TOL
+        ):
+            msg = "RI-UADC(2) requires strictly positive beta virtual-occupied energy gaps"
+            raise ValueError(msg)
+    return noa, nva, nob, nvb
+
+
 def _open_shell_cis_blocks(
     uhf: UHFResult,
     b_tensor: np.ndarray,
     n_frozen: int,
+    *,
+    backend: Literal["cpu", "metal"] = "cpu",
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -2652,9 +3021,7 @@ def _open_shell_cis_blocks(
     np.ndarray,
     np.ndarray,
 ]:
-    if n_frozen < 0 or n_frozen > uhf.n_beta:
-        msg = f"n_frozen ({n_frozen}) must lie in [0, uhf.n_beta ({uhf.n_beta})]"
-        raise ValueError(msg)
+    _validate_open_shell_active_space(uhf, n_frozen)
     n_mo = uhf.n_mo
     c_oa = np.ascontiguousarray(
         uhf.mo_coefficients_alpha[:, n_frozen : uhf.n_alpha], dtype=np.float64
@@ -2669,17 +3036,12 @@ def _open_shell_cis_blocks(
     e_ob = np.ascontiguousarray(uhf.mo_energies_beta[n_frozen : uhf.n_beta], dtype=np.float64)
     e_vb = np.ascontiguousarray(uhf.mo_energies_beta[uhf.n_beta : n_mo], dtype=np.float64)
 
-    n_dim = c_oa.shape[1] * c_va.shape[1] + c_ob.shape[1] * c_vb.shape[1]
-    if n_dim < 1:
-        msg = "open-shell excited states require at least one active occupied-virtual transition"
-        raise ValueError(msg)
-
-    boo_a = _transform_b_mo_block(b_tensor, c_oa, c_oa)
-    bov_a = _transform_b_mo_block(b_tensor, c_oa, c_va)
-    bvv_a = _transform_b_mo_block(b_tensor, c_va, c_va)
-    boo_b = _transform_b_mo_block(b_tensor, c_ob, c_ob)
-    bov_b = _transform_b_mo_block(b_tensor, c_ob, c_vb)
-    bvv_b = _transform_b_mo_block(b_tensor, c_vb, c_vb)
+    boo_a = _transform_b_mo_block(b_tensor, c_oa, c_oa, backend=backend)
+    bov_a = _transform_b_mo_block(b_tensor, c_oa, c_va, backend=backend)
+    bvv_a = _transform_b_mo_block(b_tensor, c_va, c_va, backend=backend)
+    boo_b = _transform_b_mo_block(b_tensor, c_ob, c_ob, backend=backend)
+    bov_b = _transform_b_mo_block(b_tensor, c_ob, c_vb, backend=backend)
+    bvv_b = _transform_b_mo_block(b_tensor, c_vb, c_vb, backend=backend)
     return (
         c_oa,
         c_va,
@@ -2780,6 +3142,7 @@ def run_ri_ucis(
     pair_screen_tol: float = 1e-15,
     tol: float = 1e-8,
     max_iter: int = 200,
+    backend: ExcitedBackend = "auto",
 ) -> UCISResult:
     """Compute spin-unrestricted open-shell RI-UCIS excited states.
 
@@ -2806,8 +3169,12 @@ def run_ri_ucis(
         spherical: Optional spherical/Cartesian override for autonomous builds.
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
-        tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``.
+        tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``. On the
+            Metal FP32 path, effective Davidson tolerance is floored at ``1e-6``.
         max_iter: Maximum Davidson iterations. Defaults to ``200``.
+        backend: Execution backend for RI contractions, one of ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
+            float64 CPU when ``tol < 1e-8`` or problem size is small.
 
     Returns:
         Frozen `UCISResult` with excitation energies, spin-resolved amplitudes,
@@ -2815,14 +3182,17 @@ def run_ri_ucis(
         strengths.
 
     Raises:
-        ValueError: If inputs, orbital counts, ``n_roots``, or ``n_frozen`` are
-            invalid.
+        ValueError: If inputs, orbital counts, ``n_roots``, ``n_frozen``, or
+            ``backend`` are invalid.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
+    backend_req = validate_excited_backend(backend)
 
     uhf_res, ri_ints, orb_basis = _resolve_open_shell_inputs(
         uhf,
@@ -2835,6 +3205,19 @@ def run_ri_ucis(
         spherical=spherical,
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
+    )
+    noa, nva, nob, nvb = _validate_open_shell_active_space(uhf_res, n_frz)
+    na1, nb1 = noa * nva, nob * nvb
+    n_dim = na1 + nb1
+    if n_req > n_dim:
+        msg = f"n_roots ({n_req}) exceeds UCIS dimension ({n_dim})"
+        raise ValueError(msg)
+
+    resolved_backend = resolve_excited_backend(
+        backend_req,
+        n_dim=n_dim,
+        n_aux=int(ri_ints.b_tensor.shape[0]),
+        tol=tol_val,
     )
     (
         c_oa,
@@ -2851,40 +3234,61 @@ def run_ri_ucis(
         boo_b,
         bov_b,
         bvv_b,
-    ) = _open_shell_cis_blocks(uhf_res, ri_ints.b_tensor, n_frz)
+    ) = _open_shell_cis_blocks(
+        uhf_res,
+        ri_ints.b_tensor,
+        n_frz,
+        backend=resolved_backend,
+    )
 
-    noa, nva = c_oa.shape[1], c_va.shape[1]
-    nob, nvb = c_ob.shape[1], c_vb.shape[1]
-    na1, nb1 = noa * nva, nob * nvb
-    n_dim = na1 + nb1
-    if n_req > n_dim:
-        msg = f"n_roots ({n_req}) exceeds UCIS dimension ({n_dim})"
-        raise ValueError(msg)
-
-    eps_diff_a = e_va[None, :] - e_oa[:, None]
-    eps_diff_b = e_vb[None, :] - e_ob[:, None]
-    diag = _ucis_diag(e_oa, e_va, e_ob, e_vb, boo_a, bov_a, bvv_a, boo_b, bov_b, bvv_b)
-
-    def matvec(vec: np.ndarray) -> np.ndarray:
-        return _ucis_matvec(
-            vec,
-            eps_diff_a,
-            eps_diff_b,
+    if resolved_backend == "metal":
+        metal_tol = max(tol_val, _METAL_FP32_DAVIDSON_TOL_FLOOR)
+        with OpenShellUCISMetalOperator(
+            e_oa,
+            e_va,
+            e_ob,
+            e_vb,
             boo_a,
             bov_a,
             bvv_a,
             boo_b,
             bov_b,
             bvv_b,
-        )
+        ) as ucis_op:
+            diag = ucis_op.diag()
+            evals, evecs, converged, iters = davidson_eigensolver(
+                ucis_op.matvec,
+                diag,
+                n_req,
+                tol=metal_tol,
+                max_iter=max_it,
+                antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
+            )
+    else:
+        eps_diff_a = e_va[None, :] - e_oa[:, None]
+        eps_diff_b = e_vb[None, :] - e_ob[:, None]
+        diag = _ucis_diag(e_oa, e_va, e_ob, e_vb, boo_a, bov_a, bvv_a, boo_b, bov_b, bvv_b)
 
-    evals, evecs, converged, iters = davidson_eigensolver(
-        matvec,
-        diag,
-        n_req,
-        tol=tol_val,
-        max_iter=max_it,
-    )
+        def matvec(vec: np.ndarray) -> np.ndarray:
+            return _ucis_matvec(
+                vec,
+                eps_diff_a,
+                eps_diff_b,
+                boo_a,
+                bov_a,
+                bvv_a,
+                boo_b,
+                bov_b,
+                bvv_b,
+            )
+
+        evals, evecs, converged, iters = davidson_eigensolver(
+            matvec,
+            diag,
+            n_req,
+            tol=tol_val,
+            max_iter=max_it,
+        )
     amps_a = np.ascontiguousarray(evecs[:na1, :].T.reshape(n_req, noa, nva), dtype=np.float64)
     amps_b = np.ascontiguousarray(evecs[na1:, :].T.reshape(n_req, nob, nvb), dtype=np.float64)
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
@@ -2937,8 +3341,11 @@ class _OpenShellUADC2Context:
         integrals: RIIntegrals,
         *,
         n_frozen: int,
+        backend: Literal["cpu", "metal"] = "cpu",
     ) -> None:
         self.n_frozen = n_frozen
+        self.backend = backend
+        _validate_open_shell_active_space(uhf, n_frozen, require_positive_gap=True)
         (
             c_oa,
             c_va,
@@ -2954,22 +3361,7 @@ class _OpenShellUADC2Context:
             boo_b_scf,
             bov_b_scf,
             bvv_b_scf,
-        ) = _open_shell_cis_blocks(uhf, integrals.b_tensor, n_frozen)
-
-        if (
-            e_oa.size > 0
-            and e_va.size > 0
-            and float(np.min(e_va)) - float(np.max(e_oa)) <= _GAP_TOL
-        ):
-            msg = "RI-UADC(2) requires strictly positive alpha virtual-occupied energy gaps"
-            raise ValueError(msg)
-        if (
-            e_ob.size > 0
-            and e_vb.size > 0
-            and float(np.min(e_vb)) - float(np.max(e_ob)) <= _GAP_TOL
-        ):
-            msg = "RI-UADC(2) requires strictly positive beta virtual-occupied energy gaps"
-            raise ValueError(msg)
+        ) = _open_shell_cis_blocks(uhf, integrals.b_tensor, n_frozen, backend=backend)
 
         self.c_oa, self.c_va = c_oa, c_va
         self.c_ob, self.c_vb = c_ob, c_vb
@@ -2988,23 +3380,17 @@ class _OpenShellUADC2Context:
 
         if integrals.b_tensor_mp2 is not None:
             b_corr = integrals.b_tensor_mp2
-            self.boo_a = _transform_b_mo_block(b_corr, c_oa, c_oa)
-            self.bov_a = _transform_b_mo_block(b_corr, c_oa, c_va)
-            self.bvv_a = _transform_b_mo_block(b_corr, c_va, c_va)
-            self.boo_b = _transform_b_mo_block(b_corr, c_ob, c_ob)
-            self.bov_b = _transform_b_mo_block(b_corr, c_ob, c_vb)
-            self.bvv_b = _transform_b_mo_block(b_corr, c_vb, c_vb)
+            self.boo_a = _transform_b_mo_block(b_corr, c_oa, c_oa, backend=backend)
+            self.bov_a = _transform_b_mo_block(b_corr, c_oa, c_va, backend=backend)
+            self.bvv_a = _transform_b_mo_block(b_corr, c_va, c_va, backend=backend)
+            self.boo_b = _transform_b_mo_block(b_corr, c_ob, c_ob, backend=backend)
+            self.bov_b = _transform_b_mo_block(b_corr, c_ob, c_vb, backend=backend)
+            self.bvv_b = _transform_b_mo_block(b_corr, c_vb, c_vb, backend=backend)
         else:
             self.boo_a, self.bov_a, self.bvv_a = boo_a_scf, bov_a_scf, bvv_a_scf
             self.boo_b, self.bov_b, self.bvv_b = boo_b_scf, bov_b_scf, bvv_b_scf
 
         self.n_aux = self.bov_a.shape[0]
-        self.bov_a_2d = np.ascontiguousarray(
-            self.bov_a.transpose(1, 2, 0).reshape(self.na1, self.n_aux), dtype=np.float64
-        )
-        self.bov_b_2d = np.ascontiguousarray(
-            self.bov_b.transpose(1, 2, 0).reshape(self.nb1, self.n_aux), dtype=np.float64
-        )
 
         # Compute exact minimum doubles pole energy.
         d2_candidates: list[float] = []
@@ -3022,6 +3408,61 @@ class _OpenShellUADC2Context:
             ev_s = np.sort(e_vb)
             d2_candidates.append(float(ev_s[0] + ev_s[1] - eo_s[-1] - eo_s[-2]))
         self.d2_min = min(d2_candidates) if d2_candidates else 1e6
+
+        self._ucis_metal: OpenShellUCISMetalOperator | None = None
+        self._uadc2_metal: OpenShellUADC2MetalOps | None = None
+
+        if backend == "metal":
+            self.bov_a_2d = np.empty((0, 0), dtype=np.float64)
+            self.bov_b_2d = np.empty((0, 0), dtype=np.float64)
+            self._ucis_metal = OpenShellUCISMetalOperator(
+                e_oa,
+                e_va,
+                e_ob,
+                e_vb,
+                boo_a_scf,
+                bov_a_scf,
+                bvv_a_scf,
+                boo_b_scf,
+                bov_b_scf,
+                bvv_b_scf,
+            )
+            share_oovv = integrals.b_tensor_mp2 is None
+            self._uadc2_metal = OpenShellUADC2MetalOps(
+                c_oa,
+                c_va,
+                c_ob,
+                c_vb,
+                e_oa,
+                e_va,
+                e_ob,
+                e_vb,
+                self.boo_a,
+                self.bov_a,
+                self.bvv_a,
+                self.boo_b,
+                self.bov_b,
+                self.bvv_b,
+                boo_a_gpu=self._ucis_metal._boo_a_gpu if share_oovv else None,
+                bvv_a_gpu=self._ucis_metal._bvv_a_gpu if share_oovv else None,
+                boo_b_gpu=self._ucis_metal._boo_b_gpu if share_oovv else None,
+                bvv_b_gpu=self._ucis_metal._bvv_b_gpu if share_oovv else None,
+            )
+            (
+                self.e_ump2_corr,
+                self.soo_a,
+                self.svv_a,
+                self.soo_b,
+                self.svv_b,
+            ) = self._uadc2_metal.precompute_ump2_and_self_energies()
+            return
+
+        self.bov_a_2d = np.ascontiguousarray(
+            self.bov_a.transpose(1, 2, 0).reshape(self.na1, self.n_aux), dtype=np.float64
+        )
+        self.bov_b_2d = np.ascontiguousarray(
+            self.bov_b.transpose(1, 2, 0).reshape(self.nb1, self.n_aux), dtype=np.float64
+        )
 
         # Build MP2 tensors and 2nd-order self-energies.
         self.d_aa = (
@@ -3106,7 +3547,21 @@ class _OpenShellUADC2Context:
         self.soo_b = soo_b + soo_b.T
         self.svv_b = svv_b + svv_b.T
 
+    def close(self) -> None:
+        if self._uadc2_metal is not None:
+            self._uadc2_metal.close()
+        if self._ucis_metal is not None:
+            self._ucis_metal.close()
+
+    def __enter__(self) -> _OpenShellUADC2Context:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
+
     def apply_m11_2(self, xa: np.ndarray, xb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._uadc2_metal is not None:
+            return self._uadc2_metal.apply_m11_2(xa, xb)
         sa = (self.soo_a @ xa + xa @ self.svv_a) if self.na1 > 0 else np.empty_like(xa)
         sb = (self.soo_b @ xb + xb @ self.svv_b) if self.nb1 > 0 else np.empty_like(xb)
 
@@ -3224,6 +3679,19 @@ class _OpenShellUADC2Context:
     def m_eff_matvec(self, vec: np.ndarray, omega: float) -> tuple[np.ndarray, float]:
         xa = vec[: self.na1].reshape(self.noa, self.nva)
         xb = vec[self.na1 :].reshape(self.nob, self.nvb)
+        if self._uadc2_metal is not None:
+            assert self._ucis_metal is not None
+            sig_cis = self._ucis_metal.matvec(vec)
+            sa = sig_cis[: self.na1].reshape(self.noa, self.nva).copy()
+            sb = sig_cis[self.na1 :].reshape(self.nob, self.nvb).copy()
+            sa2, sb2 = self._uadc2_metal.apply_m11_2(xa, xb)
+            sa_fold, sb_fold, x2_n2 = self._uadc2_metal.apply_folded_doubles(xa, xb, omega)
+            sa += sa2 + sa_fold
+            sb += sb2 + sb_fold
+            return np.ascontiguousarray(
+                np.concatenate([sa.ravel(), sb.ravel()]), dtype=np.float64
+            ), x2_n2
+
         sig_cis = _ucis_matvec(
             vec,
             self.eps_diff_a,
@@ -3288,6 +3756,9 @@ class _OpenShellUADC2Context:
         omega: float,
         dipole_ao: np.ndarray,
     ) -> np.ndarray:
+        if self._uadc2_metal is not None:
+            return self._uadc2_metal.isr1_transition_dipole(xa_norm, xb_norm, omega, dipole_ao)
+
         tdip = np.zeros(3, dtype=np.float64)
         y_aa, y_bb, y_ab, _ = self._compute_doubles(xa_norm, xb_norm, omega)
 
@@ -3343,6 +3814,7 @@ def run_ri_uadc2(
     pair_screen_tol: float = 1e-15,
     tol: float = 1e-6,
     max_iter: int = 100,
+    backend: ExcitedBackend = "auto",
 ) -> UADC2Result:
     """Compute strict second-order open-shell spin-unrestricted RI-UADC(2) states.
 
@@ -3372,9 +3844,13 @@ def run_ri_uadc2(
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
         tol: Convergence tolerance on ``|lambda(omega) - omega|`` in Hartree.
-            Defaults to ``1e-6``.
+            Defaults to ``1e-6``. On the Metal FP32 path, effective Davidson
+            and secular tolerances are floored at ``1e-6``.
         max_iter: Maximum Newton-Davidson macro-iterations per root. Defaults to
             ``100``.
+        backend: Execution backend for RI contractions, one of ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``, which stays on
+            float64 CPU when ``tol < 1e-8`` or problem size is small.
 
     Returns:
         Frozen `UADC2Result` with excitation energies, spin-resolved normalized
@@ -3383,14 +3859,17 @@ def run_ri_uadc2(
         oscillator strengths.
 
     Raises:
-        ValueError: If inputs, orbital gaps, ``n_roots``, or ``n_frozen`` are
-            invalid.
+        ValueError: If inputs, orbital gaps, ``n_roots``, ``n_frozen``, or
+            ``backend`` are invalid.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
+    backend_req = validate_excited_backend(backend)
 
     uhf_res, ri_ints, orb_basis = _resolve_open_shell_inputs(
         uhf,
@@ -3404,64 +3883,91 @@ def run_ri_uadc2(
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
     )
-    ctx = _OpenShellUADC2Context(uhf_res, ri_ints, n_frozen=n_frz)
-    if n_req > ctx.n_dim:
-        msg = f"n_roots ({n_req}) exceeds UADC(2) singles dimension ({ctx.n_dim})"
+    noa, nva, nob, nvb = _validate_open_shell_active_space(
+        uhf_res, n_frz, require_positive_gap=True
+    )
+    na1, nb1 = noa * nva, nob * nvb
+    n_dim = na1 + nb1
+    if n_req > n_dim:
+        msg = f"n_roots ({n_req}) exceeds UADC(2) singles dimension ({n_dim})"
         raise ValueError(msg)
 
-    n_guess = min(ctx.n_dim, max(n_req + 2, n_req))
+    n_aux = int(
+        max(ri_ints.b_tensor.shape[0], ri_ints.b_tensor_mp2.shape[0])
+        if ri_ints.b_tensor_mp2 is not None
+        else ri_ints.b_tensor.shape[0]
+    )
+    resolved_backend = resolve_excited_backend(
+        backend_req,
+        n_dim=n_dim,
+        n_aux=n_aux,
+        tol=tol_val,
+    )
+
+    n_guess = min(n_dim, max(n_req + 2, n_req))
     ucis_init = run_ri_ucis(
         uhf_res,
         ri_ints,
         n_roots=n_guess,
         n_frozen=n_frz,
         tol=min(tol_val, 1e-8),
+        backend=resolved_backend,
     )
-    vec_guesses = np.vstack(
-        [
-            ucis_init.amplitudes_alpha.reshape(n_guess, ctx.na1).T,
-            ucis_init.amplitudes_beta.reshape(n_guess, ctx.nb1).T,
-        ]
-    )
-    omega_guesses = np.empty(n_req, dtype=np.float64)
-    for k in range(n_req):
-        vk = vec_guesses[:, k]
-        ok = float(ucis_init.excitation_energies[k])
-        sig_k, _ = ctx.m_eff_matvec(vk, ok)
-        omega_guesses[k] = float(np.dot(vk, sig_k))
-
-    omega_guesses = np.sort(omega_guesses)
-    roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
-        ctx.m_eff_matvec,
-        ctx.diag_estimate(),
-        n_req,
-        omega_guesses,
-        vec_guesses,
-        ctx.d2_min,
-        tol=tol_val,
-        max_iter=max_it,
-    )
-    amps_a = np.ascontiguousarray(
-        x1_vecs[: ctx.na1, :].T.reshape(n_req, ctx.noa, ctx.nva), dtype=np.float64
-    )
-    amps_b = np.ascontiguousarray(
-        x1_vecs[ctx.na1 :, :].T.reshape(n_req, ctx.nob, ctx.nvb), dtype=np.float64
-    )
-    e_ev, wl_nm = _energies_to_ev_and_nm(roots)
-    delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
 
     dip_ao = _resolve_dipole_ao(uhf_res.mo_coefficients_alpha.shape[0], orb_basis, dipole_ao)
-    if dip_ao is not None:
-        tdips = np.empty((n_req, 3), dtype=np.float64)
+    with _OpenShellUADC2Context(
+        uhf_res,
+        ri_ints,
+        n_frozen=n_frz,
+        backend=resolved_backend,
+    ) as ctx:
+        vec_guesses = np.vstack(
+            [
+                ucis_init.amplitudes_alpha.reshape(n_guess, ctx.na1).T,
+                ucis_init.amplitudes_beta.reshape(n_guess, ctx.nb1).T,
+            ]
+        )
+        omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
-            tdips[k] = ctx.isr1_transition_dipole(amps_a[k], amps_b[k], float(roots[k]), dip_ao)
-        osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
-    else:
-        tdips = None
-        osc = None
+            vk = vec_guesses[:, k]
+            ok = float(ucis_init.excitation_energies[k])
+            sig_k, _ = ctx.m_eff_matvec(vk, ok)
+            omega_guesses[k] = float(np.dot(vk, sig_k))
 
+        omega_guesses = np.sort(omega_guesses)
+        roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
+            ctx.m_eff_matvec,
+            ctx.diag_estimate(),
+            n_req,
+            omega_guesses,
+            vec_guesses,
+            ctx.d2_min,
+            tol=tol_val,
+            max_iter=max_it,
+            fp32_operator=resolved_backend == "metal",
+        )
+        amps_a = np.ascontiguousarray(
+            x1_vecs[: ctx.na1, :].T.reshape(n_req, ctx.noa, ctx.nva), dtype=np.float64
+        )
+        amps_b = np.ascontiguousarray(
+            x1_vecs[ctx.na1 :, :].T.reshape(n_req, ctx.nob, ctx.nvb), dtype=np.float64
+        )
+        if dip_ao is not None:
+            tdips = np.empty((n_req, 3), dtype=np.float64)
+            for k in range(n_req):
+                tdips[k] = ctx.isr1_transition_dipole(
+                    amps_a[k], amps_b[k], float(roots[k]), dip_ao
+                )
+            osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
+        else:
+            tdips = None
+            osc = None
+        e_ump2_corr = ctx.e_ump2_corr
+
+    e_ev, wl_nm = _energies_to_ev_and_nm(roots)
+    delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
     e_uhf = float(uhf_res.total_energy)
-    e_ump2_tot = e_uhf + ctx.e_ump2_corr
+    e_ump2_tot = e_uhf + e_ump2_corr
     return UADC2Result(
         excitation_energies=roots,
         excitation_energies_ev=e_ev,
@@ -3477,12 +3983,12 @@ def run_ri_uadc2(
         converged=converged,
         iterations=iters,
         uhf_energy=e_uhf,
-        ump2_correlation_energy=ctx.e_ump2_corr,
+        ump2_correlation_energy=e_ump2_corr,
         ground_energy=e_ump2_tot,
         excited_total_energies=e_ump2_tot + roots,
         n_frozen=n_frz,
-        n_alpha_active=ctx.noa,
-        n_beta_active=ctx.nob,
-        n_virt_alpha=ctx.nva,
-        n_virt_beta=ctx.nvb,
+        n_alpha_active=noa,
+        n_beta_active=nob,
+        n_virt_alpha=nva,
+        n_virt_beta=nvb,
     )

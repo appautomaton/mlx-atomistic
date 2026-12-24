@@ -850,7 +850,7 @@ def run_rimp2_ozaki_metal(
 
 
 def run_rimp2_mlx_fp32(
-    b_iap: np.ndarray,
+    b_iap: np.ndarray | mx.array,
     eps_occ: np.ndarray,
     eps_vir: np.ndarray,
     *,
@@ -900,6 +900,16 @@ def run_rimp2_mlx_fp32(
         def _upload_fp32_block(i0: int, i1: int) -> tuple[mx.array, int, int]:
             bi = i1 - i0
             m = bi * n_virt
+            if isinstance(b_iap, mx.array):
+                raw_gpu = mx.reshape(b_iap[i0:i1], (m, n_aux))
+                if raw_gpu.dtype != mx.float32:
+                    raw_gpu = raw_gpu.astype(mx.float32)
+                if use_mpp:
+                    pm = _fp32_padded_extent(m)
+                    if pm == m:
+                        return mx.contiguous(raw_gpu), pm, 0
+                    return mx.pad(raw_gpu, [(0, pm - m), (0, 0)]), pm, 0
+                return mx.contiguous(raw_gpu), m, 0
             raw = b_iap[i0:i1].reshape(m, n_aux)
             if use_mpp:
                 pm = _fp32_padded_extent(m)
