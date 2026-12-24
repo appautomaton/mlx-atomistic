@@ -1883,8 +1883,10 @@ def _solve_cphf_zvector(
         raise ValueError(msg)
     rhs = -np.ascontiguousarray(lagrangian_vo, dtype=np.float64)
     rhs_norm = float(np.max(np.abs(rhs)))
-    eff_tol = max(tol, 1e-5 * rhs_norm) if resolved == "metal" else tol
-    if rhs_norm <= eff_tol:
+    cert_tol = tol * max(1.0, rhs_norm) if resolved == "metal" else tol
+    # Use the relaxed FP32 floor only for inner Metal candidate generation, never certification.
+    inner_tol = max(cert_tol, 1e-5 * rhs_norm) if resolved == "metal" else cert_tol
+    if rhs_norm <= cert_tol:
         return np.zeros_like(rhs), True, 0, rhs_norm
 
     inv_diag = 1.0 / eps_diff
@@ -1902,7 +1904,7 @@ def _solve_cphf_zvector(
         if np.all(np.isfinite(x_cand)):
             r_cpu = rhs - matvec_cpu(x_cand)
             res_cpu = float(np.max(np.abs(r_cpu)))
-            if np.isfinite(res_cpu) and res_cpu <= eff_tol:
+            if np.isfinite(res_cpu) and res_cpu <= cert_tol:
                 return x_cand, True, iters_used, res_cpu
         return _solve_cphf_zvector(
             b_scf,
@@ -1911,7 +1913,7 @@ def _solve_cphf_zvector(
             eps_occ,
             eps_vir,
             lagrangian_vo,
-            tol=tol,
+            tol=cert_tol,
             max_iter=max_iter,
             backend="cpu",
             metal_op=None,
@@ -1952,7 +1954,7 @@ def _solve_cphf_zvector(
                 dtype=np.float64,
             )
             rhs_l2 = float(np.linalg.norm(rhs_vec))
-            rtol_gmres = max(5e-6, eff_tol / max(1.0, rhs_l2))
+            rtol_gmres = max(5e-6, inner_tol / max(1.0, rhs_l2))
             x0 = x_init.ravel() if np.all(np.isfinite(x_init)) else None
             sol, _ = scipy.sparse.linalg.gmres(
                 lin_op,
@@ -1960,7 +1962,7 @@ def _solve_cphf_zvector(
                 x0=x0,
                 M=precond,
                 rtol=rtol_gmres,
-                atol=eff_tol * 0.5,
+                atol=inner_tol * 0.5,
                 maxiter=max_iter,
             )
             if not np.all(np.isfinite(sol)):
@@ -1972,12 +1974,12 @@ def _solve_cphf_zvector(
             if resolved == "metal":
                 return _certify_metal_solution(x_sol, gmres_iters[0])
             res_g = float(np.max(np.abs(rhs - matvec(x_sol))))
-            return x_sol, res_g <= eff_tol, gmres_iters[0], res_g
+            return x_sol, res_g <= cert_tol, gmres_iters[0], res_g
 
         x = inv_diag * rhs
         r = rhs - matvec(x)
         res_max = float(np.max(np.abs(r)))
-        if res_max <= eff_tol:
+        if res_max <= inner_tol:
             if resolved == "metal":
                 return _certify_metal_solution(x, 1)
             return x, True, 1, res_max
@@ -1988,7 +1990,7 @@ def _solve_cphf_zvector(
         if not np.isfinite(rz_old) or rz_old <= 0.0:
             if resolved == "metal":
                 return _certify_metal_solution(x, 1)
-            return x, res_max <= eff_tol, 1, res_max
+            return x, res_max <= cert_tol, 1, res_max
         converged = False
         iters = 0
         res_true = res_max
@@ -2009,10 +2011,10 @@ def _solve_cphf_zvector(
             x = x + alpha * p
             r = r - alpha * ap
             res_max = float(np.max(np.abs(r)))
-            if res_max <= eff_tol:
+            if res_max <= inner_tol:
                 r_true = rhs - matvec(x)
                 res_true = float(np.max(np.abs(r_true)))
-                if res_true <= eff_tol:
+                if res_true <= inner_tol:
                     converged = True
                     break
                 if resolved == "metal":
@@ -2039,7 +2041,7 @@ def _solve_cphf_zvector(
         if not converged:
             r_true = rhs - matvec(x)
             res_true = float(np.max(np.abs(r_true)))
-            converged = res_true <= eff_tol
+            converged = res_true <= cert_tol
         return x, converged, iters, res_true
 
 
@@ -2110,8 +2112,10 @@ def _solve_uhf_cphf_zvector(
         return max(m_a, m_b)
 
     rhs_norm = max_abs_pair(rhs_a, rhs_b)
-    eff_tol = max(tol, 1e-5 * rhs_norm) if resolved == "metal" else tol
-    if rhs_norm <= eff_tol:
+    cert_tol = tol * max(1.0, rhs_norm) if resolved == "metal" else tol
+    # Use the relaxed FP32 floor only for inner Metal candidate generation, never certification.
+    inner_tol = max(cert_tol, 1e-5 * rhs_norm) if resolved == "metal" else cert_tol
+    if rhs_norm <= cert_tol:
         return np.zeros_like(rhs_a), np.zeros_like(rhs_b), True, 0, rhs_norm
 
     inv_diag_a = (1.0 / eps_diff_a) if size_a > 0 else np.empty((n_va, n_oa), dtype=np.float64)
@@ -2150,7 +2154,7 @@ def _solve_uhf_cphf_zvector(
         if np.all(np.isfinite(xa_cand)) and np.all(np.isfinite(xb_cand)):
             oa_cpu, ob_cpu = matvec_pair_cpu(xa_cand, xb_cand)
             res_cpu = max_abs_pair(rhs_a - oa_cpu, rhs_b - ob_cpu)
-            if np.isfinite(res_cpu) and res_cpu <= eff_tol:
+            if np.isfinite(res_cpu) and res_cpu <= cert_tol:
                 return xa_cand, xb_cand, True, iters_used, res_cpu
         return _solve_uhf_cphf_zvector(
             b_scf,
@@ -2164,7 +2168,7 @@ def _solve_uhf_cphf_zvector(
             eps_vir_b,
             lag_vo_a,
             lag_vo_b,
-            tol=tol,
+            tol=cert_tol,
             max_iter=max_iter,
             backend="cpu",
             metal_op=None,
@@ -2226,11 +2230,11 @@ def _solve_uhf_cphf_zvector(
             )
             rhs_l2 = float(np.linalg.norm(rhs_vec))
             if resolved == "metal":
-                rtol_gmres = max(5e-6, eff_tol / max(1.0, rhs_l2))
-                atol_gmres = eff_tol * 0.5
+                rtol_gmres = max(5e-6, inner_tol / max(1.0, rhs_l2))
+                atol_gmres = inner_tol * 0.5
             else:
-                rtol_gmres = min(1e-13, eff_tol / max(1.0, rhs_l2))
-                atol_gmres = eff_tol * 0.1
+                rtol_gmres = min(1e-13, cert_tol / max(1.0, rhs_l2))
+                atol_gmres = cert_tol * 0.1
             sol, _ = scipy.sparse.linalg.gmres(
                 lin_op,
                 rhs_vec,
@@ -2254,7 +2258,7 @@ def _solve_uhf_cphf_zvector(
                 return _certify_metal_pair(xa_sol, xb_sol, gmres_iters[0])
             oa_sol, ob_sol = matvec_pair(xa_sol, xb_sol)
             res_g = max_abs_pair(rhs_a - oa_sol, rhs_b - ob_sol)
-            return xa_sol, xb_sol, res_g <= eff_tol, gmres_iters[0], res_g
+            return xa_sol, xb_sol, res_g <= cert_tol, gmres_iters[0], res_g
 
         xa = inv_diag_a * rhs_a
         xb = inv_diag_b * rhs_b
@@ -2262,7 +2266,7 @@ def _solve_uhf_cphf_zvector(
         ra = rhs_a - axa
         rb = rhs_b - axb
         res_max = max_abs_pair(ra, rb)
-        if res_max <= eff_tol:
+        if res_max <= inner_tol:
             if resolved == "metal":
                 return _certify_metal_pair(xa, xb, 1)
             return xa, xb, True, 1, res_max
@@ -2275,7 +2279,7 @@ def _solve_uhf_cphf_zvector(
         if not np.isfinite(rz_old) or rz_old <= 0.0:
             if resolved == "metal":
                 return _certify_metal_pair(xa, xb, 1)
-            return xa, xb, res_max <= eff_tol, 1, res_max
+            return xa, xb, res_max <= cert_tol, 1, res_max
 
         converged = False
         iters = 0
@@ -2296,12 +2300,12 @@ def _solve_uhf_cphf_zvector(
             ra = ra - alpha * apa
             rb = rb - alpha * apb
             res_max = max_abs_pair(ra, rb)
-            if res_max <= eff_tol:
+            if res_max <= inner_tol:
                 axa_t, axb_t = matvec_pair(xa, xb)
                 ra_t = rhs_a - axa_t
                 rb_t = rhs_b - axb_t
                 res_true = max_abs_pair(ra_t, rb_t)
-                if res_true <= eff_tol:
+                if res_true <= inner_tol:
                     converged = True
                     break
                 if resolved == "metal":
@@ -2332,7 +2336,7 @@ def _solve_uhf_cphf_zvector(
         if not converged:
             axa_t, axb_t = matvec_pair(xa, xb)
             res_true = max_abs_pair(rhs_a - axa_t, rhs_b - axb_t)
-            converged = res_true <= eff_tol
+            converged = res_true <= cert_tol
         return xa, xb, converged, iters, res_true
 
 

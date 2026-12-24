@@ -248,6 +248,90 @@ def test_p1a_cphf_metal_stopping_rule_rejects_large_z_residual_and_falls_back() 
     np.testing.assert_allclose(zb_fb, np.array([[1e6]]), rtol=1e-12, atol=0.0)
 
 
+def test_p1a_cphf_metal_certifies_strictly_against_requested_rhs_tolerance() -> None:
+    """Verify Metal certification never relaxes requested tol = 1e-11 to 1e-5 * rhs_norm."""
+
+    # Exact Oracle counterexample: B = 3e-6 * I[None], C = I, gap = 1e-5, RHS = 1, tol = 1e-11.
+    # Jacobi initial guess Z_0 = 1e5 has residual 9e-7 (< 1e-5 * rhs_norm, but 90,000x over tol).
+    # Exact solution is Z = 1 / (1e-5 - 9e-12) ~= 100000.090000081 with residual 0.
+    b_small = 3e-6 * np.eye(2, dtype=np.float64)[None, :, :]
+    c_occ = np.array([[1.0], [0.0]], dtype=np.float64)
+    c_vir = np.array([[0.0], [1.0]], dtype=np.float64)
+    eps_occ = np.array([0.0], dtype=np.float64)
+    eps_vir = np.array([1e-5], dtype=np.float64)
+    lag_vo = np.array([[-1.0]], dtype=np.float64)
+    tol = 1e-11
+    rhs_norm = float(np.max(np.abs(lag_vo)))
+    cert_tol = tol * max(1.0, rhs_norm)
+    expected_z = np.array([[1.0 / (1e-5 - 9e-12)]], dtype=np.float64)
+
+    z_rhf, conv_rhf, _, res_rhf = _grad_mod._solve_cphf_zvector(
+        b_small,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        tol=tol,
+        max_iter=20,
+        backend="metal",
+        metal_op=_ExactClosedShellMetalOpStub(b_small),  # type: ignore[arg-type]
+    )
+    assert conv_rhf
+    assert res_rhf <= cert_tol
+    np.testing.assert_allclose(z_rhf, expected_z, rtol=1e-12, atol=0.0)
+
+    za_uhf, zb_uhf, conv_uhf, _, res_uhf = _grad_mod._solve_uhf_cphf_zvector(
+        b_small,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        lag_vo,
+        tol=tol,
+        max_iter=20,
+        backend="metal",
+        metal_op=_ExactOpenShellMetalOpStub(b_small),  # type: ignore[arg-type]
+    )
+    assert conv_uhf
+    assert res_uhf <= cert_tol
+    np.testing.assert_allclose(za_uhf, expected_z, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(zb_uhf, expected_z, rtol=1e-12, atol=0.0)
+
+    # Budget-exhausted fail-closed check: a 2D coupled system that cannot finish in 1 iteration
+    # must return converged=False under the Metal path when residual > cert_tol.
+    b_2d = np.array(
+        [
+            [[0.4, 0.2, 0.1], [0.2, 0.5, 0.15], [0.1, 0.15, 0.6]],
+            [[0.1, 0.3, 0.05], [0.3, 0.2, 0.25], [0.05, 0.25, 0.35]],
+        ],
+        dtype=np.float64,
+    )
+    c_occ_2 = np.array([[1.0], [0.0], [0.0]], dtype=np.float64)
+    c_vir_2 = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
+    eps_vir_2 = np.array([0.8, 1.3], dtype=np.float64)
+    lag_2 = np.array([[-1.0], [0.7]], dtype=np.float64)
+    _, conv_fail, _, res_fail = _grad_mod._solve_cphf_zvector(
+        b_2d,
+        c_occ_2,
+        c_vir_2,
+        eps_occ,
+        eps_vir_2,
+        lag_2,
+        tol=1e-12,
+        max_iter=1,
+        backend="metal",
+        metal_op=_ExactClosedShellMetalOpStub(b_2d),  # type: ignore[arg-type]
+    )
+    assert not conv_fail
+    assert res_fail > 1e-12
+
+
 def test_p1a_force_terms_fail_closed_when_cphf_cannot_converge() -> None:
     """Verify QCForceTerm and CISForceTerm never consume unconverged CPHF Z-vectors."""
 
