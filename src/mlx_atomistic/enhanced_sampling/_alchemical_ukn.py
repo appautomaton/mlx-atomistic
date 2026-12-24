@@ -10,7 +10,6 @@ import mlx.core as mx
 import numpy as np
 from scipy.special import erf, erfc
 
-from mlx_atomistic.core import Cell
 from mlx_atomistic.enhanced_sampling._alchemical_kernels import (
     _openmm_dispersion_coefficient_from_arrays,
 )
@@ -814,8 +813,10 @@ def _evaluate_alchemical_u_kn_impl(
 
     # Precompute FP64 unscaled restraint energies across all frames once.
     if restraint is not None:
-        cells_for_rest: Cell | np.ndarray = (
-            cell_mats[0] if is_broadcast else cell_mats
+        cells_for_rest: np.ndarray = (
+            np.broadcast_to(cell_mats, (n_frames, 3, 3))
+            if (is_broadcast and n_frames == 3)
+            else (cell_mats[0] if is_broadcast else cell_mats)
         )
         u_rest_frames = restraint.unscaled_energy_fp64(coords_batch, cells=cells_for_rest)
     else:

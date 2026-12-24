@@ -537,12 +537,19 @@ def evaluate_alchemical_u_kn(
     full-box PME totals. Supports both orthorhombic and triclinic periodic
     cells.
 
+    PME mesh accuracy: the exact FP64 Ewald reciprocal sum assumes a
+    well-converged PME mesh (for example ``assignment_order >= 4``) when
+    reweighting PME MD trajectories.
+
     Args:
         frames_positions: Coordinate trajectory of shape
             ``(n_frames, n_atoms, 3)``.
         frames_cells: Periodic box specification: a single `Cell`, a sequence
             of ``n_frames`` `Cell` instances, or a numeric array of shape
             ``(3,)``, ``(3, 3)``, ``(n_frames, 3)``, or ``(n_frames, 3, 3)``.
+            When ``n_frames == 3``, a raw ``(3, 3)`` array is rejected as
+            ambiguous and callers must pass a `Cell`, a ``Sequence[Cell]``, or
+            an explicit ``(3, 3, 3)`` array.
         base_force_terms: Unscaled force term or sequence of terms containing
             exactly one unscaled PME `NonbondedPotential`. Lambda-independent
             bonded terms are ignored.
@@ -718,6 +725,12 @@ def assemble_abfe_cycle(
 
         Delta G_bind = Delta G_solvent - Delta G_complex
                        - Delta G_rest_off + symmetry_correction_kj_mol
+
+    Symmetry accounting: do not double-count rotational symmetry by setting
+    both ``symmetry_number > 1`` in
+    `BoreschRestraintPotential.standard_state_correction` and a nonzero
+    ``symmetry_correction_kj_mol`` here. Apply the symmetry factor in only one
+    place.
 
     Args:
         complex_u_kn: Complex-leg reduced potential matrix of shape

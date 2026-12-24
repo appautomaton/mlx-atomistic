@@ -307,7 +307,10 @@ class COMRestraintPotential:
             cells: Optional periodic box specification: ``None``, a single
                 `Cell`, a sequence of ``n_frames`` `Cell` instances, or a
                 numeric array of shape ``(3,)``, ``(3, 3)``, ``(n_frames, 3)``,
-                or ``(n_frames, 3, 3)``. Defaults to ``None``.
+                or ``(n_frames, 3, 3)``. When ``n_frames == 3``, a raw
+                ``(3, 3)`` array is rejected as ambiguous and callers must pass
+                a `Cell`, a ``Sequence[Cell]``, or an explicit ``(3, 3, 3)``
+                array. Defaults to ``None``.
 
         Returns:
             FP64 NumPy array of unscaled restraint energies with shape
@@ -676,7 +679,10 @@ class BoreschRestraintPotential:
             cells: Optional periodic box specification: ``None``, a single
                 `Cell`, a sequence of ``n_frames`` `Cell` instances, or a
                 numeric array of shape ``(3,)``, ``(3, 3)``, ``(n_frames, 3)``,
-                or ``(n_frames, 3, 3)``. Defaults to ``None``.
+                or ``(n_frames, 3, 3)``. When ``n_frames == 3``, a raw
+                ``(3, 3)`` array is rejected as ambiguous and callers must pass
+                a `Cell`, a ``Sequence[Cell]``, or an explicit ``(3, 3, 3)``
+                array. Defaults to ``None``.
 
         Returns:
             FP64 NumPy array of unscaled restraint energies with shape
@@ -729,6 +735,11 @@ class BoreschRestraintPotential:
         volume ``V0`` and full ``8 * pi^2`` orientational space, which is
         negative for a tight restraint. Pass this value directly to
         `assemble_abfe_cycle` as ``restraint_correction_kj_mol``.
+
+        Symmetry accounting: do not double-count rotational symmetry by setting
+        both ``symmetry_number > 1`` here and a nonzero
+        ``symmetry_correction_kj_mol`` in `assemble_abfe_cycle`. Apply the
+        symmetry factor in only one place.
 
         Args:
             kbt: Thermal energy ``k_B * T`` in the same energy units as the

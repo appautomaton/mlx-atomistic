@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+import warnings
 
 import mlx.core as mx
 import numpy as np
 import pytest
-from scipy.integrate import quad
+from scipy.integrate import IntegrationWarning, quad
+from scipy.special import erf as sp_erf
+from scipy.special import erfc as sp_erfc
 
 import mlx_atomistic.enhanced_sampling as enhanced_sampling
 from mlx_atomistic.core import Cell
@@ -141,6 +144,7 @@ def _make_solvated_abfe_fixture(
     n_waters: int = 8,
     n_frames: int = 10,
     triclinic: bool = False,
+    include_counterion: bool = True,
 ) -> dict[str, object]:
     """Build a deterministic solvated 8-atom ligand + receptor/water fixture."""
 
@@ -164,6 +168,11 @@ def _make_solvated_abfe_fixture(
         alpha=0.35,
         real_cutoff=cutoff,
         assignment_order=5,
+        background_policy=(
+            "uniform_neutralizing_plasma"
+            if (charged_ligand and not include_counterion)
+            else "reject_non_neutral"
+        ),
     )
 
     center = np.asarray([10.0, 10.0, 10.0], dtype=np.float64)
@@ -255,7 +264,7 @@ def _make_solvated_abfe_fixture(
         exclusions.extend([(o_idx, o_idx + 1), (o_idx, o_idx + 2), (o_idx + 1, o_idx + 2)])
         masses.extend([15.999, 1.008, 1.008])
 
-    if charged_ligand:
+    if charged_ligand and include_counterion:
         coords.append(np.asarray([2.0, 10.0, 18.0], dtype=np.float64))
         sigmas.append(4.40)
         epsilons.append(0.4184)
@@ -728,12 +737,28 @@ def test_com_restraint_forces_atomic_virial_and_fp64_parity(
             atol=1e-12,
         )
         if cell_kind == "cubic":
-            # Verify 3-frame (3, 3) orthorhombic box-length array disambiguation.
+            # Raw (3, 3) is rejected as ambiguous when n_frames == 3.
             batch3 = np.stack([positions, positions, positions], axis=0)
             lengths3 = np.array([[12.0, 12.0, 12.0]] * 3, dtype=np.float64)
+            with pytest.raises(
+                ValueError,
+                match=r"ambiguous cells array of shape \(3, 3\) for n_frames=3",
+            ):
+                restraint.unscaled_energy_fp64(batch3, cells=lengths3)
+            cells3 = np.stack([cell_mat, cell_mat, cell_mat], axis=0)
             np.testing.assert_allclose(
-                restraint.unscaled_energy_fp64(batch3, cells=lengths3),
+                restraint.unscaled_energy_fp64(batch3, cells=cells3),
                 np.full(3, ref_e / lam),
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                restraint.unscaled_energy_fp64(batch3, cells=cell),
+                np.full(3, ref_energy(positions, cell_mat_f32) / lam),
+                atol=1e-12,
+            )
+            np.testing.assert_allclose(
+                restraint.unscaled_energy_fp64(batch3, cells=[cell, cell, cell]),
+                np.full(3, ref_energy(positions, cell_mat_f32) / lam),
                 atol=1e-12,
             )
 
@@ -1305,9 +1330,6 @@ def test_evaluate_alchemical_u_kn_triclinic_invariance_and_overlap_safety():
     )
 
     # Naive full-system Cartesian Ewald energy U_ewald(lam_e) in FP64.
-    from scipy.special import erf as sp_erf
-    from scipy.special import erfc as sp_erfc
-
     vol = float(np.linalg.det(tri_mat))
     b_mat = (2.0 * math.pi) * np.linalg.inv(tri_mat).T
     k_cut = 2.0 * tri_alpha * math.sqrt(-math.log(1e-10))
@@ -1419,7 +1441,7 @@ def _evaluate_openmm_alchemical_frame_reference(
     env_set = set(range(n_atoms)) - lig_set
     cutoff_nm = float(fx["cutoff"]) * 0.1
     pme_cfg: PMEConfig = fx["pme_config"]
-    box_nm = np.asarray(fx["cell"].lengths, dtype=np.float64) * 0.1
+    cell_mat_nm = np.asarray(fx["cell"].matrix, dtype=np.float64) * 0.1
 
     exclusions = {(min(i, j), max(i, j)) for i, j in fx["exclusions"]}
     lig_14 = {(min(i, j), max(i, j)) for i, j in fx["lig_14"]}
@@ -1430,9 +1452,9 @@ def _evaluate_openmm_alchemical_frame_reference(
     for mass in fx["masses_np"]:
         system.addParticle(float(mass) * unit.dalton)
     box_vecs = (
-        mm.Vec3(float(box_nm[0]), 0.0, 0.0),
-        mm.Vec3(0.0, float(box_nm[1]), 0.0),
-        mm.Vec3(0.0, 0.0, float(box_nm[2])),
+        mm.Vec3(float(cell_mat_nm[0, 0]), float(cell_mat_nm[0, 1]), float(cell_mat_nm[0, 2])),
+        mm.Vec3(float(cell_mat_nm[1, 0]), float(cell_mat_nm[1, 1]), float(cell_mat_nm[1, 2])),
+        mm.Vec3(float(cell_mat_nm[2, 0]), float(cell_mat_nm[2, 1]), float(cell_mat_nm[2, 2])),
     )
     system.setDefaultPeriodicBoxVectors(*box_vecs)
 
@@ -1959,3 +1981,732 @@ def test_assemble_abfe_cycle_analytic_harmonic_pocket_independent_of_k_r():
         assert res_g4.delta_g_bind == pytest.approx(res.delta_g_bind + sym_shift, abs=1e-12)
         assert res_g4.uncertainty == pytest.approx(2.0 * res.uncertainty, rel=1e-10)
         assert res_g4.se_complex == pytest.approx(2.0 * res.se_complex, rel=1e-10)
+
+
+def test_three_frame_cells_3x3_rejected_as_ambiguous():
+    """Raw (3, 3) cells arrays raise ValueError when n_frames == 3."""
+
+    fx = _make_solvated_abfe_fixture(n_waters=2, n_frames=3)
+    frames3 = fx["frames"]
+    states = [AlchemicalState(1.0, 1.0, 0.0), AlchemicalState(0.0, 0.0, 1.0)]
+
+    com_rest = COMRestraintPotential(
+        receptor_atoms=fx["receptor_atoms"],
+        ligand_atoms=fx["alchemical_atoms"],
+        masses=fx["masses_np"],
+        r0=4.2,
+        spring_constant=15.0,
+    )
+    r0_idx, r1_idx, r2_idx = fx["receptor_atoms"]
+    boresch_rest = BoreschRestraintPotential(
+        anchor_atoms=(r0_idx, r1_idx, r2_idx, 0, 1, 2),
+        r0=4.0,
+        theta_a0=1.4,
+        theta_b0=1.5,
+        phi_a0=0.5,
+        phi_b0=-0.8,
+        phi_c0=1.1,
+        k_r=25.0,
+        k_theta_a=15.0,
+        k_theta_b=15.0,
+        k_phi_a=10.0,
+        k_phi_b=10.0,
+        k_phi_c=10.0,
+    )
+
+    aniso_npt = np.array(
+        [[20.0, 20.0, 21.0], [21.0, 20.0, 20.0], [20.0, 21.0, 20.0]],
+        dtype=np.float64,
+    )
+    singular_ones = np.ones((3, 3), dtype=np.float64)
+    cubic_mat = np.diag([20.0, 20.0, 20.0])
+
+    pattern = r"ambiguous cells array of shape \(3, 3\) for n_frames=3"
+    for bad_cells in (aniso_npt, singular_ones, cubic_mat):
+        with pytest.raises(ValueError, match=pattern):
+            com_rest.unscaled_energy_fp64(frames3, cells=bad_cells)
+        with pytest.raises(ValueError, match=pattern):
+            boresch_rest.unscaled_energy_fp64(frames3, cells=bad_cells)
+        with pytest.raises(ValueError, match=pattern):
+            evaluate_alchemical_u_kn(
+                frames3,
+                bad_cells,
+                base_force_terms=[fx["nonbonded"]],
+                alchemical_atoms=fx["alchemical_atoms"],
+                states=states,
+                kbt=_KBT_300K,
+            )
+
+    # Disambiguated forms (Cell, Sequence[Cell], explicit (3, 3, 3)) succeed cleanly.
+    npt_mats = np.stack([np.diag(row) for row in aniso_npt], axis=0)
+    npt_cells = [Cell.orthorhombic(row) for row in aniso_npt]
+    single_cell = fx["cell"]
+    broadcast_mats = np.broadcast_to(np.asarray(single_cell.matrix, dtype=np.float64), (3, 3, 3))
+
+    for rest in (com_rest, boresch_rest):
+        np.testing.assert_allclose(
+            rest.unscaled_energy_fp64(frames3, cells=npt_cells),
+            rest.unscaled_energy_fp64(frames3, cells=npt_mats),
+            atol=1e-12,
+        )
+        np.testing.assert_allclose(
+            rest.unscaled_energy_fp64(frames3, cells=single_cell),
+            rest.unscaled_energy_fp64(frames3, cells=broadcast_mats),
+            atol=1e-12,
+        )
+
+        u_cell = evaluate_alchemical_u_kn(
+            frames3,
+            single_cell,
+            base_force_terms=[fx["nonbonded"]],
+            alchemical_atoms=fx["alchemical_atoms"],
+            states=states,
+            restraint=rest,
+            kbt=_KBT_300K,
+        )
+        u_arr = evaluate_alchemical_u_kn(
+            frames3,
+            broadcast_mats,
+            base_force_terms=[fx["nonbonded"]],
+            alchemical_atoms=fx["alchemical_atoms"],
+            states=states,
+            restraint=rest,
+            kbt=_KBT_300K,
+        )
+        np.testing.assert_allclose(u_cell, u_arr, atol=1e-12)
+
+    u_npt_seq = evaluate_alchemical_u_kn(
+        frames3,
+        npt_cells,
+        base_force_terms=[fx["nonbonded"]],
+        alchemical_atoms=fx["alchemical_atoms"],
+        states=states,
+        restraint=com_rest,
+        kbt=_KBT_300K,
+    )
+    u_npt_arr = evaluate_alchemical_u_kn(
+        frames3,
+        npt_mats,
+        base_force_terms=[fx["nonbonded"]],
+        alchemical_atoms=fx["alchemical_atoms"],
+        states=states,
+        restraint=com_rest,
+        kbt=_KBT_300K,
+    )
+    np.testing.assert_allclose(u_npt_seq, u_npt_arr, atol=1e-12)
+
+    # When n_frames != 3, a valid (3, 3) matrix broadcasts and singular matrices fail cleanly.
+    frames2 = frames3[:2]
+    np.testing.assert_allclose(
+        com_rest.unscaled_energy_fp64(frames2, cells=cubic_mat),
+        com_rest.unscaled_energy_fp64(frames2, cells=single_cell),
+        atol=1e-12,
+    )
+    with pytest.raises(ValueError, match="strictly positive determinant"):
+        com_rest.unscaled_energy_fp64(frames2, cells=singular_ones)
+
+
+def test_quadrature_extreme_stiffness_zero_integration_warning():
+    """Offset-coordinate quadrature emits zero IntegrationWarning at k = 1e8."""
+
+    k_extreme = 1.0e8
+    sigma = math.sqrt(_KBT_300K / k_extreme)
+    masses = np.array([12.0, 12.0], dtype=np.float64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", IntegrationWarning)
+
+        # COM r0 = 0, flat_bottom = 0.
+        com_origin = COMRestraintPotential(
+            receptor_atoms=[0],
+            ligand_atoms=[1],
+            masses=masses,
+            r0=0.0,
+            spring_constant=k_extreme,
+            flat_bottom_radius=0.0,
+        )
+        z_origin = (2.0 * math.pi * _KBT_300K / k_extreme) ** 1.5
+        dg_origin_exact = -_KBT_300K * math.log(_V0_ANGSTROM3 / z_origin)
+        assert com_origin.standard_state_correction(_KBT_300K, _V0_ANGSTROM3) == pytest.approx(
+            dg_origin_exact, abs=1e-10
+        )
+
+        # COM r0 = 5.0, flat_bottom = 0.0.
+        r0 = 5.0
+        com_shell = COMRestraintPotential(
+            receptor_atoms=[0],
+            ligand_atoms=[1],
+            masses=masses,
+            r0=r0,
+            spring_constant=k_extreme,
+            flat_bottom_radius=0.0,
+        )
+        z_shell = 4.0 * math.pi * (r0 * r0 + sigma * sigma) * math.sqrt(2.0 * math.pi) * sigma
+        dg_shell_exact = -_KBT_300K * math.log(_V0_ANGSTROM3 / z_shell)
+        assert com_shell.standard_state_correction(_KBT_300K, _V0_ANGSTROM3) == pytest.approx(
+            dg_shell_exact, abs=1e-10
+        )
+
+        # COM r0 = 5.0, flat_bottom = 1.0.
+        r_lo, r_hi = 4.0, 6.0
+        com_fb = COMRestraintPotential(
+            receptor_atoms=[0],
+            ligand_atoms=[1],
+            masses=masses,
+            r0=r0,
+            spring_constant=k_extreme,
+            flat_bottom_radius=1.0,
+        )
+        half_sqrt_2pi = 0.5 * math.sqrt(2.0 * math.pi)
+        z_low = 4.0 * math.pi * (
+            half_sqrt_2pi * sigma * (r_lo * r_lo + sigma * sigma) - 2.0 * r_lo * sigma * sigma
+        )
+        z_flat = (4.0 / 3.0) * math.pi * (r_hi**3 - r_lo**3)
+        z_high = 4.0 * math.pi * (
+            half_sqrt_2pi * sigma * (r_hi * r_hi + sigma * sigma) + 2.0 * r_hi * sigma * sigma
+        )
+        dg_fb_exact = -_KBT_300K * math.log(_V0_ANGSTROM3 / (z_low + z_flat + z_high))
+        assert com_fb.standard_state_correction(_KBT_300K, _V0_ANGSTROM3) == pytest.approx(
+            dg_fb_exact, abs=1e-10
+        )
+
+        # Boresch at k = 1e8 matches Eq. (32) to < 1e-6 kJ/mol with zero warnings.
+        boresch = BoreschRestraintPotential(
+            anchor_atoms=(0, 1, 2, 3, 4, 5),
+            r0=5.0,
+            theta_a0=1.45,
+            theta_b0=1.70,
+            phi_a0=0.8,
+            phi_b0=-1.1,
+            phi_c0=2.0,
+            k_r=k_extreme,
+            k_theta_a=k_extreme,
+            k_theta_b=k_extreme,
+            k_phi_a=k_extreme,
+            k_phi_b=k_extreme,
+            k_phi_c=k_extreme,
+        )
+        dg_quad = boresch.standard_state_correction(_KBT_300K, _V0_ANGSTROM3, analytical=False)
+        dg_asym = boresch.standard_state_correction(_KBT_300K, _V0_ANGSTROM3, analytical=True)
+        assert abs(dg_quad - dg_asym) < 1.0e-6
+
+
+def test_evaluate_alchemical_u_kn_env_chunk_boundary_crossing():
+    """Chunked L-E direct sweep matches unchunked FP64 reference for n_env > 1024."""
+
+    n_lig = 2
+    n_env = 1050
+    n_atoms = n_lig + n_env
+    box_l = 20.0
+    cell_mat = np.diag([box_l, box_l, box_l])
+    cell = Cell.cubic(box_l)
+    cutoff = 8.0
+    alpha = 0.35
+    tol = 1.0e-8
+    softcore_alpha = 0.5
+    lj_14_scale = 0.5
+    coul_14_scale = 1.0 / 1.2
+
+    rng = np.random.default_rng(1050)
+    pos = np.empty((n_atoms, 3), dtype=np.float64)
+    pos[0] = np.array([10.0, 10.0, 10.0])
+    pos[1] = np.array([11.4, 10.2, 9.8])
+
+    # Place environment atoms outside a 3.0 Angstrom shell around the ligand.
+    filled = 0
+    env_coords = np.empty((n_env, 3), dtype=np.float64)
+    while filled < n_env:
+        cand = rng.uniform(0.0, box_l, size=(n_env * 2, 3))
+        d0 = _minimum_image_fp64(cand - pos[0][None, :], cell_mat)
+        d1 = _minimum_image_fp64(cand - pos[1][None, :], cell_mat)
+        ok = (np.sum(d0 * d0, axis=-1) >= 9.0) & (np.sum(d1 * d1, axis=-1) >= 9.0)
+        accepted = cand[ok]
+        take = min(n_env - filled, accepted.shape[0])
+        env_coords[filled : filled + take] = accepted[:take]
+        filled += take
+    pos[n_lig:] = env_coords
+
+    # Place specific chunk-0 and chunk-1 (index > 1024) atoms well inside cutoff.
+    pos[10] = pos[1] + np.array([0.0, 3.4, 0.2])
+    pos[11] = pos[0] + np.array([-3.7, 0.4, 0.3])
+    pos[1030] = pos[0] + np.array([0.2, -3.3, 0.4])
+    pos[1035] = pos[1] + np.array([3.6, 0.3, -0.5])
+    pos[1040] = pos[0] + np.array([0.5, 0.6, 4.1])
+
+    sigma_np = np.full(n_atoms, 3.1, dtype=np.float32)
+    sigma_np[:n_lig] = np.array([3.4, 3.2], dtype=np.float32)
+    eps_np = np.full(n_atoms, 0.15, dtype=np.float32)
+    eps_np[:n_lig] = np.array([0.42, 0.36], dtype=np.float32)
+    eps_np[[10, 11, 1030, 1035, 1040]] = np.array([0.5, 0.45, 0.6, 0.55, 0.4], dtype=np.float32)
+
+    charges_np = rng.uniform(-0.2, 0.2, size=n_atoms).astype(np.float32)
+    charges_np[:n_lig] = np.array([0.45, -0.20], dtype=np.float32)
+    charges_np[[10, 11, 1030, 1035, 1040]] = np.array(
+        [0.55, -0.50, -0.70, 0.65, -0.45], dtype=np.float32
+    )
+
+    exclusions = [(0, 1), (1, 10), (0, 1030)]
+    one_four_pairs = [(0, 11), (1, 1035)]
+    topology = Topology.from_sequences(
+        n_atoms=n_atoms,
+        bonds=[(0, 1)],
+        exclusions=exclusions,
+        one_four_pairs=one_four_pairs,
+    )
+    pme_config = PMEConfig(
+        mesh_shape=(32, 32, 32),
+        alpha=alpha,
+        real_cutoff=cutoff,
+        background_policy="uniform_neutralizing_plasma",
+    )
+    nb = NonbondedPotential(
+        sigma=sigma_np,
+        epsilon=eps_np,
+        charges=charges_np,
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=cutoff,
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=pme_config,
+        topology=topology,
+        lj_one_four_scale=lj_14_scale,
+        coulomb_one_four_scale=coul_14_scale,
+        use_dispersion_correction=False,
+    )
+
+    states = [
+        AlchemicalState(1.0, 1.0),
+        AlchemicalState(0.5, 0.7),
+        AlchemicalState(0.0, 0.4),
+        AlchemicalState(0.0, 0.0),
+    ]
+    u_kn = evaluate_alchemical_u_kn(
+        pos[None, :, :],
+        cell,
+        base_force_terms=[nb],
+        alchemical_atoms=[0, 1],
+        states=states,
+        kbt=_KBT_300K,
+        softcore_alpha=softcore_alpha,
+        annihilate_electrostatics=False,
+        annihilate_sterics=False,
+        ewald_reciprocal_tolerance=tol,
+    )
+
+    # Independent unchunked direct FP64 reference over all (n_lig, n_env) pairs.
+    q = np.asarray(nb.charges, dtype=np.float64)
+    sig = np.asarray(nb.sigma, dtype=np.float64)
+    eps = np.asarray(nb.epsilon, dtype=np.float64)
+    k_e = COULOMB_CONSTANT_KJ_MOL_ANGSTROM
+    vol = box_l**3
+
+    disp_le = _minimum_image_fp64(pos[:n_lig, None, :] - pos[None, n_lig:, :], cell_mat)
+    r2_le = np.sum(disp_le * disp_le, axis=-1)
+    r_le = np.sqrt(r2_le)
+    le_excl_mask = np.zeros((n_lig, n_env), dtype=bool)
+    le_14_mask = np.zeros((n_lig, n_env), dtype=bool)
+    for l_idx, e_idx in ((1, 10), (0, 1030)):
+        le_excl_mask[l_idx, e_idx - n_lig] = True
+    for l_idx, e_idx in ((0, 11), (1, 1035)):
+        le_14_mask[l_idx, e_idx - n_lig] = True
+
+    q_le = q[:n_lig, None] * q[None, n_lig:]
+    coul_dir_mask = (~le_excl_mask) & (r_le < cutoff) & (r_le > 0.0)
+    r_dir = r_le[coul_dir_mask]
+    r_excl = r_le[le_excl_mask]
+    u_dir_le = float(k_e * np.sum(q_le[coul_dir_mask] * sp_erfc(alpha * r_dir) / r_dir))
+    u_excl_le = float(-k_e * np.sum(q_le[le_excl_mask] * sp_erf(alpha * r_excl) / r_excl))
+    u_14_le = float(k_e * (coul_14_scale - 1.0) * np.sum(q_le[le_14_mask] / r_le[le_14_mask]))
+
+    r01 = float(np.linalg.norm(_minimum_image_fp64(pos[0] - pos[1], cell_mat)))
+    u_excl_ll = float(-k_e * q[0] * q[1] * float(sp_erf(alpha * r01)) / r01)
+
+    # Exact cubic reciprocal sum on half-space k-vectors.
+    k_cut = 2.0 * alpha * math.sqrt(-math.log(tol))
+    n_max = int(math.floor(k_cut * box_l / (2.0 * math.pi)))
+    grid_1d = np.arange(-n_max, n_max + 1, dtype=np.int64)
+    h_grid = np.arange(0, n_max + 1, dtype=np.int64)
+    hh, kk, ll = np.meshgrid(h_grid, grid_1d, grid_1d, indexing="ij")
+    half = (hh > 0) | ((hh == 0) & ((kk > 0) | ((kk == 0) & (ll > 0))))
+    k_vecs = (2.0 * math.pi / box_l) * np.stack([hh[half], kk[half], ll[half]], axis=-1)
+    k2 = np.sum(k_vecs * k_vecs, axis=-1)
+    keep = (k2 > 0.0) & (k2 <= k_cut * k_cut)
+    k_vecs = k_vecs[keep]
+    k2 = k2[keep]
+    w_k = k_e * (4.0 * math.pi / vol) * np.exp(-k2 / (4.0 * alpha * alpha)) / k2
+    s_l = np.exp(1j * (k_vecs @ pos[:n_lig].T)) @ q[:n_lig]
+    s_e = np.exp(1j * (k_vecs @ pos[n_lig:].T)) @ q[n_lig:]
+    u_recip_ll = float(np.sum(w_k * (s_l.real**2 + s_l.imag**2)))
+    u_recip_le = float(np.sum(w_k * (2.0 * (s_l.real * s_e.real + s_l.imag * s_e.imag))))
+
+    u_self_l = float(-k_e * (alpha / math.sqrt(math.pi)) * np.sum(q[:n_lig] ** 2))
+    q_net_l = float(np.sum(q[:n_lig]))
+    q_net_e = float(np.sum(q[n_lig:]))
+    plasma_pref = -k_e * math.pi / (2.0 * alpha * alpha * vol)
+    a_elec = u_dir_le + u_excl_le + u_14_le + u_recip_le + plasma_pref * 2.0 * q_net_e * q_net_l
+    b_elec = u_excl_ll + u_recip_ll + u_self_l + plasma_pref * (q_net_l**2)
+
+    sig_le = 0.5 * (sig[:n_lig, None] + sig[None, n_lig:])
+    eps_le = np.sqrt(eps[:n_lig, None] * eps[None, n_lig:]) * np.where(le_14_mask, lj_14_scale, 1.0)
+    lj_active = (~le_excl_mask) & (r_le < cutoff) & (eps_le > 0.0)
+    u2_le = r2_le[lj_active] / (sig_le[lj_active] ** 2)
+    u6_le = u2_le**3
+    eps_act = eps_le[lj_active]
+
+    u_ref = np.empty_like(u_kn)
+    for k_idx, st in enumerate(states):
+        lam_e = st.lambda_electrostatics
+        lam_lj = st.lambda_lj
+        u_el = lam_e * a_elec + (lam_e**2) * b_elec if lam_e > 0.0 else 0.0
+        if lam_lj > 0.0:
+            offset = softcore_alpha * (1.0 - lam_lj) ** 2
+            inv_x = 1.0 / (u6_le + offset)
+            u_lj = float(np.sum(4.0 * lam_lj * eps_act * (inv_x * inv_x - inv_x)))
+        else:
+            u_lj = 0.0
+        u_ref[k_idx, 0] = (u_el + u_lj) / _KBT_300K
+
+    np.testing.assert_allclose(u_kn, u_ref, atol=1.0e-10)
+
+    # Confirm chunk-1 exclusion and 1-4 pairs materially contribute (non-trivial check).
+    top_no_chunk1 = Topology.from_sequences(
+        n_atoms=n_atoms,
+        bonds=[(0, 1)],
+        exclusions=[(0, 1), (1, 10)],
+        one_four_pairs=[(0, 11)],
+    )
+    nb_no_chunk1 = NonbondedPotential(
+        sigma=sigma_np,
+        epsilon=eps_np,
+        charges=charges_np,
+        coulomb_constant=COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+        cutoff=cutoff,
+        lj_shift=False,
+        electrostatics="pme",
+        pme_config=pme_config,
+        topology=top_no_chunk1,
+        lj_one_four_scale=lj_14_scale,
+        coulomb_one_four_scale=coul_14_scale,
+        use_dispersion_correction=False,
+    )
+    u_no_chunk1 = evaluate_alchemical_u_kn(
+        pos[None, :, :],
+        cell,
+        base_force_terms=[nb_no_chunk1],
+        alchemical_atoms=[0, 1],
+        states=[AlchemicalState(1.0, 1.0)],
+        kbt=_KBT_300K,
+        ewald_reciprocal_tolerance=tol,
+    )
+    assert abs(float(u_kn[0, 0] - u_no_chunk1[0, 0])) > 1.0
+
+
+@pytest.mark.reference
+@pytest.mark.parametrize("include_counterion", [False, True])
+def test_openmm_reference_parity_triclinic_non_neutral_u_kn(include_counterion: bool):
+    """Skewed triclinic +1e solvated ligand matches OpenMM Reference within 1e-3."""
+
+    fx = _make_solvated_abfe_fixture(
+        charged_ligand=True,
+        include_counterion=include_counterion,
+        use_dispersion_correction=True,
+        n_waters=6,
+        n_frames=4,
+        triclinic=True,
+    )
+    states = [
+        AlchemicalState(1.0, 1.0),
+        AlchemicalState(0.5, 1.0),
+        AlchemicalState(0.0, 0.6),
+        AlchemicalState(0.0, 0.0),
+    ]
+    u_kn = evaluate_alchemical_u_kn(
+        fx["frames"],
+        fx["cell"],
+        base_force_terms=[fx["bond_term"], fx["nonbonded"]],
+        alchemical_atoms=fx["alchemical_atoms"],
+        states=states,
+        kbt=_KBT_300K,
+        softcore_alpha=0.5,
+        annihilate_electrostatics=False,
+        annihilate_sterics=False,
+    )
+
+    omm_u_kn = np.empty_like(u_kn)
+    for k_idx, st in enumerate(states):
+        for f_idx in range(4):
+            e_nb = _evaluate_openmm_alchemical_frame_reference(
+                fx,
+                fx["frames"][f_idx],
+                lam_elec=st.lambda_electrostatics,
+                lam_lj=st.lambda_lj,
+                softcore_alpha=0.5,
+                annihilate=False,
+            )
+            omm_u_kn[k_idx, f_idx] = e_nb / _KBT_300K
+
+    mlx_diff = u_kn - u_kn[0:1, :]
+    omm_diff = omm_u_kn - omm_u_kn[0:1, :]
+    assert float(np.max(np.abs(mlx_diff - omm_diff))) <= 1.0e-3
+
+
+def _place_atom_nerf(
+    p_a: np.ndarray,
+    p_b: np.ndarray,
+    p_c: np.ndarray,
+    dist: np.ndarray,
+    angle: np.ndarray,
+    dihedral: np.ndarray,
+) -> np.ndarray:
+    """Place atom D for a batch of frames with exact IUPAC dihedral(A, B, C, D)."""
+
+    u_cb = p_b - p_c
+    u_cb = u_cb / np.linalg.norm(u_cb, axis=-1, keepdims=True)
+    ab_to_a = p_a - p_b
+    perp = ab_to_a - np.sum(ab_to_a * u_cb, axis=-1, keepdims=True) * u_cb
+    e1 = perp / np.linalg.norm(perp, axis=-1, keepdims=True)
+    e2 = np.cross(e1, u_cb)
+    return p_c + dist[:, None] * (
+        np.cos(angle)[:, None] * u_cb
+        + (np.sin(angle) * np.cos(dihedral))[:, None] * e1
+        + (np.sin(angle) * np.sin(dihedral))[:, None] * e2
+    )
+
+
+def _sample_r_sq_gaussian(
+    rng: np.random.Generator,
+    mu: float,
+    sigma: float,
+    n_samples: int,
+) -> np.ndarray:
+    """Exact rejection sampler for p(r) proportional to r^2 * exp(-(r - mu)^2 / (2*sigma^2))."""
+
+    sigma_prop = math.sqrt(2.0) * sigma
+    r_star = 0.5 * (mu + math.sqrt(mu * mu + 16.0 * sigma * sigma))
+    log_m = 2.0 * math.log(r_star) - (r_star - mu) ** 2 / (4.0 * sigma * sigma)
+    out = np.empty(n_samples, dtype=np.float64)
+    filled = 0
+    while filled < n_samples:
+        prop = rng.normal(mu, sigma_prop, size=n_samples * 3)
+        pos = prop[prop > 0.0]
+        log_ratio = 2.0 * np.log(pos) - (pos - mu) ** 2 / (4.0 * sigma * sigma) - log_m
+        acc = pos[np.log(rng.uniform(0.0, 1.0, size=pos.shape[0])) < log_ratio]
+        take = min(n_samples - filled, acc.shape[0])
+        out[filled : filled + take] = acc[:take]
+        filled += take
+    return out
+
+
+def _sample_sin_gaussian(
+    rng: np.random.Generator,
+    mu: float,
+    sigma: float,
+    n_samples: int,
+) -> np.ndarray:
+    """Exact rejection sampler for p(theta) proportional to sin(theta) * N(mu, sigma^2)."""
+
+    out = np.empty(n_samples, dtype=np.float64)
+    filled = 0
+    while filled < n_samples:
+        prop = rng.normal(mu, sigma, size=n_samples * 2)
+        valid = prop[(prop > 0.0) & (prop < math.pi)]
+        acc = valid[rng.uniform(0.0, 1.0, size=valid.shape[0]) < np.sin(valid)]
+        take = min(n_samples - filled, acc.shape[0])
+        out[filled : filled + take] = acc[:take]
+        filled += take
+    return out
+
+
+def _sample_wrapped_gaussian(
+    rng: np.random.Generator,
+    sigma: float,
+    n_samples: int,
+) -> np.ndarray:
+    """Exact truncated Gaussian sampler on [-pi, pi)."""
+
+    out = np.empty(n_samples, dtype=np.float64)
+    filled = 0
+    while filled < n_samples:
+        prop = rng.normal(0.0, sigma, size=n_samples * 2)
+        acc = prop[(prop >= -math.pi) & (prop < math.pi)]
+        take = min(n_samples - filled, acc.shape[0])
+        out[filled : filled + take] = acc[:take]
+        filled += take
+    return out
+
+
+def test_assemble_abfe_cycle_boresch_6dof_pocket_closure_and_symmetry():
+    """6-DOF Boresch rigid-body pocket closes exact Delta G_bind at sigma=1 and sigma=2."""
+
+    u0 = -32.0
+    r0_p, th_a0_p, th_b0_p = 4.6, 1.35, 1.65
+    phi_a0, phi_b0, phi_c0 = 0.4, -0.7, 1.1
+    k_r_p, k_tha_p, k_thb_p = 40.0, 35.0, 30.0
+    k_pha_p, k_phb_p, k_phc_p = 25.0, 22.0, 20.0
+
+    r0_r, th_a0_r, th_b0_r = 4.5, 1.40, 1.60
+    k_r_r, k_tha_r, k_thb_r = 25.0, 20.0, 18.0
+    k_pha_r, k_phb_r, k_phc_r = 15.0, 14.0, 12.0
+
+    boresch_rest = BoreschRestraintPotential(
+        anchor_atoms=(0, 1, 2, 3, 4, 5),
+        r0=r0_r,
+        theta_a0=th_a0_r,
+        theta_b0=th_b0_r,
+        phi_a0=phi_a0,
+        phi_b0=phi_b0,
+        phi_c0=phi_c0,
+        k_r=k_r_r,
+        k_theta_a=k_tha_r,
+        k_theta_b=k_thb_r,
+        k_phi_a=k_pha_r,
+        k_phi_b=k_phb_r,
+        k_phi_c=k_phc_r,
+    )
+
+    # Independent exact 6-DOF pocket integral I_6_pocket via scipy.integrate.quad.
+    beta = 1.0 / _KBT_300K
+    i_r_p, _ = quad(
+        lambda u: (r0_p + u) ** 2 * math.exp(-0.5 * beta * k_r_p * u * u),
+        -r0_p,
+        6.0,
+        epsabs=0.0,
+        epsrel=1e-13,
+    )
+    i_tha_p, _ = quad(
+        lambda th: math.sin(th) * math.exp(-0.5 * beta * k_tha_p * (th - th_a0_p) ** 2),
+        0.0,
+        math.pi,
+        epsabs=0.0,
+        epsrel=1e-13,
+    )
+    i_thb_p, _ = quad(
+        lambda th: math.sin(th) * math.exp(-0.5 * beta * k_thb_p * (th - th_b0_p) ** 2),
+        0.0,
+        math.pi,
+        epsabs=0.0,
+        epsrel=1e-13,
+    )
+    i_phi_p = 1.0
+    for k_ph in (k_pha_p, k_phb_p, k_phc_p):
+        val, _ = quad(
+            lambda u, k=k_ph: math.exp(-0.5 * beta * k * u * u),
+            -math.pi,
+            math.pi,
+            epsabs=0.0,
+            epsrel=1e-13,
+        )
+        i_phi_p *= val
+    i6_pocket = i_r_p * i_tha_p * i_thb_p * i_phi_p
+
+    dg_exact_s1 = u0 - _KBT_300K * math.log(i6_pocket / (8.0 * math.pi * math.pi * _V0_ANGSTROM3))
+    dg_exact_s2 = dg_exact_s1 - _KBT_300K * math.log(2.0)
+
+    schedule = [
+        (1.0, 0.0),
+        (1.0, 0.5),
+        (1.0, 1.0),
+        (0.5, 1.0),
+        (0.0, 1.0),
+    ]
+    n_per_win = 1500
+    rng = np.random.default_rng(202612)
+
+    all_r, all_tha, all_thb = [], [], []
+    all_dpha, all_dphb, all_dphc = [], [], []
+    for lam_p, lam_r in schedule:
+        k_r_eff = lam_p * k_r_p + lam_r * k_r_r
+        mu_r = (lam_p * k_r_p * r0_p + lam_r * k_r_r * r0_r) / k_r_eff
+        all_r.append(_sample_r_sq_gaussian(rng, mu_r, math.sqrt(_KBT_300K / k_r_eff), n_per_win))
+
+        k_tha_eff = lam_p * k_tha_p + lam_r * k_tha_r
+        mu_tha = (lam_p * k_tha_p * th_a0_p + lam_r * k_tha_r * th_a0_r) / k_tha_eff
+        sig_tha = math.sqrt(_KBT_300K / k_tha_eff)
+        all_tha.append(_sample_sin_gaussian(rng, mu_tha, sig_tha, n_per_win))
+
+        k_thb_eff = lam_p * k_thb_p + lam_r * k_thb_r
+        mu_thb = (lam_p * k_thb_p * th_b0_p + lam_r * k_thb_r * th_b0_r) / k_thb_eff
+        sig_thb = math.sqrt(_KBT_300K / k_thb_eff)
+        all_thb.append(_sample_sin_gaussian(rng, mu_thb, sig_thb, n_per_win))
+
+        sig_pha = math.sqrt(_KBT_300K / (lam_p * k_pha_p + lam_r * k_pha_r))
+        sig_phb = math.sqrt(_KBT_300K / (lam_p * k_phb_p + lam_r * k_phb_r))
+        sig_phc = math.sqrt(_KBT_300K / (lam_p * k_phc_p + lam_r * k_phc_r))
+        all_dpha.append(_sample_wrapped_gaussian(rng, sig_pha, n_per_win))
+        all_dphb.append(_sample_wrapped_gaussian(rng, sig_phb, n_per_win))
+        all_dphc.append(_sample_wrapped_gaussian(rng, sig_phc, n_per_win))
+
+    r_arr = np.concatenate(all_r)
+    tha_arr = np.concatenate(all_tha)
+    thb_arr = np.concatenate(all_thb)
+    dpha_arr = np.concatenate(all_dpha)
+    dphb_arr = np.concatenate(all_dphb)
+    dphc_arr = np.concatenate(all_dphc)
+    n_total = r_arr.shape[0]
+
+    # Reconstruct 6-anchor Cartesian frames and score via BoreschRestraintPotential.
+    p1 = np.broadcast_to(np.array([0.0, 1.5, 0.0]), (n_total, 3))
+    p2 = np.broadcast_to(np.array([0.0, 0.0, 0.0]), (n_total, 3))
+    p3 = np.broadcast_to(np.array([1.5, 0.0, 0.0]), (n_total, 3))
+    l1 = _place_atom_nerf(p1, p2, p3, r_arr, tha_arr, phi_a0 + dpha_arr)
+    l2 = _place_atom_nerf(p2, p3, l1, np.full(n_total, 1.5), thb_arr, phi_b0 + dphb_arr)
+    l3 = _place_atom_nerf(
+        p3, l1, l2, np.full(n_total, 1.5), np.full(n_total, 1.8), phi_c0 + dphc_arr
+    )
+    frames = np.stack([p1, p2, p3, l1, l2, l3], axis=1)
+
+    u_rest = boresch_rest.unscaled_energy_fp64(frames)
+    u_rest_analytic = (
+        0.5 * k_r_r * (r_arr - r0_r) ** 2
+        + 0.5 * k_tha_r * (tha_arr - th_a0_r) ** 2
+        + 0.5 * k_thb_r * (thb_arr - th_b0_r) ** 2
+        + 0.5 * k_pha_r * dpha_arr**2
+        + 0.5 * k_phb_r * dphb_arr**2
+        + 0.5 * k_phc_r * dphc_arr**2
+    )
+    np.testing.assert_allclose(u_rest, u_rest_analytic, atol=1e-10)
+
+    u_pocket = (
+        u0
+        + 0.5 * k_r_p * (r_arr - r0_p) ** 2
+        + 0.5 * k_tha_p * (tha_arr - th_a0_p) ** 2
+        + 0.5 * k_thb_p * (thb_arr - th_b0_p) ** 2
+        + 0.5 * k_pha_p * dpha_arr**2
+        + 0.5 * k_phb_p * dphb_arr**2
+        + 0.5 * k_phc_p * dphc_arr**2
+    )
+
+    u_kn_c = np.empty((len(schedule), n_total), dtype=np.float64)
+    for idx, (lam_p, lam_r) in enumerate(schedule):
+        u_kn_c[idx] = (lam_p * u_pocket + lam_r * u_rest) / _KBT_300K
+    n_k_c = np.full(len(schedule), n_per_win, dtype=np.int64)
+    solvent_u_kn = np.zeros((2, 200), dtype=np.float64)
+    solvent_n_k = np.array([100, 100], dtype=np.int64)
+
+    dg_rest_off_s1 = boresch_rest.standard_state_correction(
+        _KBT_300K, _V0_ANGSTROM3, symmetry_number=1
+    )
+    dg_rest_off_s2 = boresch_rest.standard_state_correction(
+        _KBT_300K, _V0_ANGSTROM3, symmetry_number=2
+    )
+    res_s1 = assemble_abfe_cycle(
+        u_kn_c,
+        n_k_c,
+        solvent_u_kn,
+        solvent_n_k,
+        restraint_correction_kj_mol=dg_rest_off_s1,
+        kbt=_KBT_300K,
+    )
+    res_s2 = assemble_abfe_cycle(
+        u_kn_c,
+        n_k_c,
+        solvent_u_kn,
+        solvent_n_k,
+        restraint_correction_kj_mol=dg_rest_off_s2,
+        kbt=_KBT_300K,
+    )
+    assert abs(res_s1.delta_g_bind - dg_exact_s1) <= 2.0 * res_s1.uncertainty
+    assert abs(res_s2.delta_g_bind - dg_exact_s2) <= 2.0 * res_s2.uncertainty
+    assert res_s2.delta_g_bind - res_s1.delta_g_bind == pytest.approx(
+        -_KBT_300K * math.log(2.0), abs=1e-12
+    )

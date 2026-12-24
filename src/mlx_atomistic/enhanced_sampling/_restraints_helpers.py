@@ -329,22 +329,14 @@ def _normalize_cells_batch_fp64(
         return arr, False
     if arr.ndim == 2:
         if arr.shape == (3, 3):
-            row_norms = np.linalg.norm(arr, axis=1)
-            norm_prod = float(np.prod(row_norms))
-            det = float(np.linalg.det(arr))
-            is_well_conditioned_cell = norm_prod > 0.0 and det > 1.0e-3 * norm_prod
-            if n_frames != 3 or is_well_conditioned_cell:
-                mat = _validate_cell_matrix_fp64(arr, name="cells")
-                return mat[None, :, :], True
-            # For n_frames == 3 with a nearly singular positive (3, 3) matrix,
-            # interpret rows as per-frame orthorhombic lengths (B, 3).
-            if np.all(arr > 0.0):
-                stacked = np.stack(
-                    [np.diag(arr[idx]) for idx in range(n_frames)],
-                    axis=0,
+            if n_frames == 3:
+                msg = (
+                    "ambiguous cells array of shape (3, 3) for n_frames=3: "
+                    "pass a Cell, a Sequence[Cell], or an explicit (3, 3, 3) array"
                 )
-                return stacked, False
-            _validate_cell_matrix_fp64(arr, name="cells")
+                raise ValueError(msg)
+            mat = _validate_cell_matrix_fp64(arr, name="cells")
+            return mat[None, :, :], True
         if arr.shape == (n_frames, 3):
             stacked = np.stack(
                 [
@@ -656,17 +648,23 @@ def _com_radial_partition_function(
     r_hi = r0 + flat_bottom_radius
     z_total = 0.0
 
-    # Lower harmonic region [0, r_lo].
+    # Lower harmonic region [0, r_lo] in offset coordinate u = r_lo - r.
     if r_lo > 0.0:
         low_pts = [
-            max(0.0, r_lo - 40.0 * sigma),
-            max(0.0, r_lo - 12.0 * sigma),
-            r_lo,
+            0.0,
+            min(r_lo, 12.0 * sigma),
+            min(r_lo, 40.0 * sigma),
         ]
 
-        def _lower_integrand(r: float) -> float:
-            diff = r_lo - r
-            return 4.0 * math.pi * r * r * math.exp(-0.5 * beta * spring_constant * diff * diff)
+        def _lower_integrand(u: float) -> float:
+            r_val = r_lo - u
+            return (
+                4.0
+                * math.pi
+                * r_val
+                * r_val
+                * math.exp(-0.5 * beta * spring_constant * u * u)
+            )
 
         z_total += _quad_intervals(_lower_integrand, low_pts)
 
@@ -674,16 +672,23 @@ def _com_radial_partition_function(
     if r_hi > r_lo:
         z_total += (4.0 / 3.0) * math.pi * (r_hi**3 - r_lo**3)
 
-    # Upper harmonic tail [r_hi, inf). Beyond 40*sigma, exp(-800) underflows to 0.0.
+    # Upper harmonic tail [r_hi, inf) in offset coordinate u = r - r_hi.
+    # Beyond 40*sigma, exp(-800) underflows to 0.0 in FP64.
     high_pts = [
-        r_hi,
-        r_hi + 12.0 * sigma,
-        r_hi + 40.0 * sigma,
+        0.0,
+        12.0 * sigma,
+        40.0 * sigma,
     ]
 
-    def _upper_integrand(r: float) -> float:
-        diff = r - r_hi
-        return 4.0 * math.pi * r * r * math.exp(-0.5 * beta * spring_constant * diff * diff)
+    def _upper_integrand(u: float) -> float:
+        r_val = r_hi + u
+        return (
+            4.0
+            * math.pi
+            * r_val
+            * r_val
+            * math.exp(-0.5 * beta * spring_constant * u * u)
+        )
 
     z_total += _quad_intervals(_upper_integrand, high_pts)
     return z_total
@@ -707,14 +712,14 @@ def _boresch_quadrature_log_integral(
     beta = 1.0 / kbt
     sigma_r = math.sqrt(kbt / k_r)
     r_pts = [
-        max(0.0, r0 - 40.0 * sigma_r),
-        max(0.0, r0 - 12.0 * sigma_r),
-        r0,
-        r0 + 12.0 * sigma_r,
-        r0 + 40.0 * sigma_r,
+        -min(r0, 40.0 * sigma_r),
+        -min(r0, 12.0 * sigma_r),
+        0.0,
+        12.0 * sigma_r,
+        40.0 * sigma_r,
     ]
     i_r = _quad_intervals(
-        lambda r: r * r * math.exp(-0.5 * beta * k_r * (r - r0) ** 2),
+        lambda u: (r0 + u) ** 2 * math.exp(-0.5 * beta * k_r * u * u),
         r_pts,
     )
 
@@ -723,12 +728,14 @@ def _boresch_quadrature_log_integral(
             return 2.0
         sigma_th = math.sqrt(kbt / k_th)
         pts = [
-            min(math.pi, max(0.0, theta0 + shift * sigma_th))
-            for shift in (-40.0, -12.0, 0.0, 12.0, 40.0)
+            -min(theta0, 40.0 * sigma_th),
+            -min(theta0, 12.0 * sigma_th),
+            0.0,
+            min(math.pi - theta0, 12.0 * sigma_th),
+            min(math.pi - theta0, 40.0 * sigma_th),
         ]
-        pts.extend([0.0, math.pi])
         return _quad_intervals(
-            lambda th: math.sin(th) * math.exp(-0.5 * beta * k_th * (th - theta0) ** 2),
+            lambda u: math.sin(theta0 + u) * math.exp(-0.5 * beta * k_th * u * u),
             pts,
         )
 
