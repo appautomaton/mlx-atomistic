@@ -1013,6 +1013,18 @@ def compute_trunk_embeddings(
     profile = _as_mlx(features.profile, mx.float32)
 
     num_tokens = token_pad_mask.shape[1]
+    if num_tokens < 1:
+        raise ValueError("features must contain at least one polymer token.")
+    if int(template_coords.shape[0]) != int(token_pad_mask.shape[0]):
+        raise ValueError(
+            f"template_coords batch size ({int(template_coords.shape[0])}) must match "
+            f"token_pad_mask batch size ({int(token_pad_mask.shape[0])})."
+        )
+    if int(msa.shape[2]) != num_tokens or int(msa.shape[3]) != config.num_msa_tokens:
+        raise ValueError(
+            f"msa shape {tuple(msa.shape)} is incompatible with num_tokens={num_tokens} "
+            f"and num_msa_tokens={config.num_msa_tokens}."
+        )
     is_padded_atom = ~atom_pad_mask
     pair_mask = token_pad_mask[:, :, None] & token_pad_mask[:, None, :]
 
@@ -1204,6 +1216,17 @@ def compute_static_context(
     ref_space_uid = _as_mlx(features.ref_space_uid, mx.int32)
     atom_pad_mask = _as_mlx(features.atom_pad_mask, mx.bool_)
     token_idx_at_atom = _as_mlx(features.token_idx_at_atom, mx.int32)
+    token_pad_mask = _as_mlx(features.token_pad_mask, mx.bool_)
+    if int(trunk.s_trunk.shape[0]) != int(template_coords.shape[0]):
+        raise ValueError(
+            f"trunk batch size ({int(trunk.s_trunk.shape[0])}) must match "
+            f"features batch size ({int(template_coords.shape[0])})."
+        )
+    if int(trunk.s_trunk.shape[1]) != int(token_pad_mask.shape[1]):
+        raise ValueError(
+            f"trunk token length ({int(trunk.s_trunk.shape[1])}) must match "
+            f"features token length ({int(token_pad_mask.shape[1])})."
+        )
 
     z_cond = _pairwise_conditioner(
         trunk.z_trunk, trunk.relative_position_encoding, weights, config
@@ -1265,6 +1288,48 @@ def denoise_step(
     coords_cond = _as_mlx(features.coords_cond, mx.float32)
     is_dyn = _as_mlx(features.is_dynamics_conditioned, mx.bool_)
     dt = _as_mlx(features.dt, mx.float32)
+
+    batch_base, num_atoms = int(atom_pad_mask.shape[0]), int(atom_pad_mask.shape[1])
+    num_tokens = int(token_pad_mask.shape[1])
+    if int(trunk.s_trunk.shape[0]) != batch_base:
+        raise ValueError(
+            f"trunk batch dimension ({int(trunk.s_trunk.shape[0])}) must match "
+            f"features batch dimension ({batch_base})."
+        )
+    if int(trunk.s_trunk.shape[1]) != num_tokens:
+        raise ValueError(
+            f"trunk token length ({int(trunk.s_trunk.shape[1])}) must match "
+            f"features token length ({num_tokens})."
+        )
+    if int(static_context.c_atom.shape[0]) != batch_base:
+        raise ValueError(
+            f"static_context batch dimension ({int(static_context.c_atom.shape[0])}) must match "
+            f"features batch dimension ({batch_base})."
+        )
+    if int(static_context.c_atom.shape[1]) != num_atoms:
+        raise ValueError(
+            f"static_context atom count ({int(static_context.c_atom.shape[1])}) must match "
+            f"features padded atom count ({num_atoms})."
+        )
+    if (
+        int(static_context.z_cond.shape[0]) != batch_base
+        or int(static_context.z_cond.shape[1]) != num_tokens
+        or int(static_context.z_cond.shape[2]) != num_tokens
+    ):
+        raise ValueError(
+            f"static_context.z_cond leading shape ({tuple(static_context.z_cond.shape[:3])}) "
+            f"must match features ({batch_base}, {num_tokens}, {num_tokens})."
+        )
+    expected_coords_shape = (batch_base * multiplicity, num_atoms, 3)
+    if tuple(coords.shape) != expected_coords_shape:
+        raise ValueError(
+            f"coords must have shape {expected_coords_shape}, got {tuple(coords.shape)}."
+        )
+    expected_sigmas_shape = (batch_base * multiplicity,)
+    if tuple(sigmas.shape) != expected_sigmas_shape:
+        raise ValueError(
+            f"sigmas must have shape {expected_sigmas_shape}, got {tuple(sigmas.shape)}."
+        )
 
     is_padded_atom = ~atom_pad_mask
     atom_mask_exp = mx.repeat(atom_mask, multiplicity, axis=0) if multiplicity > 1 else atom_mask
@@ -2082,12 +2147,39 @@ def sample_bioemu2_ensemble(
 
     atom_mask_np = np.asarray(features.atom_mask, dtype=bool)
     batch_base, num_atoms = atom_mask_np.shape
+    num_tokens = int(np.asarray(features.token_pad_mask).shape[1])
     if trunk is not None:
         if int(trunk.s_trunk.shape[0]) != batch_base:
             raise ValueError(
                 f"trunk batch dimension ({int(trunk.s_trunk.shape[0])}) must match "
                 f"features batch dimension ({batch_base})."
             )
+        if int(trunk.s_trunk.shape[1]) != num_tokens:
+            raise ValueError(
+                f"trunk token length ({int(trunk.s_trunk.shape[1])}) must match "
+                f"features token length ({num_tokens})."
+            )
+        if static_context is not None:
+            if int(static_context.c_atom.shape[0]) != batch_base:
+                raise ValueError(
+                    f"static_context batch dimension ({int(static_context.c_atom.shape[0])}) "
+                    f"must match features batch dimension ({batch_base})."
+                )
+            if int(static_context.c_atom.shape[1]) != num_atoms:
+                raise ValueError(
+                    f"static_context atom count ({int(static_context.c_atom.shape[1])}) must match "
+                    f"features padded atom count ({num_atoms})."
+                )
+            if (
+                int(static_context.z_cond.shape[0]) != batch_base
+                or int(static_context.z_cond.shape[1]) != num_tokens
+                or int(static_context.z_cond.shape[2]) != num_tokens
+            ):
+                raise ValueError(
+                    "static_context.z_cond leading shape "
+                    f"({tuple(static_context.z_cond.shape[:3])}) "
+                    f"must match features ({batch_base}, {num_tokens}, {num_tokens})."
+                )
         feat_methods = np.asarray(features.method_feature, dtype=np.int32)
         if not np.all(feat_methods == resolved_method_id):
             found = sorted(set(int(v) for v in feat_methods.flat))

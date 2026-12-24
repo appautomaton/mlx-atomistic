@@ -1,0 +1,2295 @@
+"""Core trajectory analysis, periodic imaging, and local electric-field Stark probes."""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Sequence
+from dataclasses import dataclass
+from math import ceil, sqrt
+from pathlib import Path
+from typing import Any, Literal
+
+import mlx.core as mx
+import numpy as np
+from scipy.special import erfc
+
+from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.io import read_dcd_frames
+from mlx_atomistic.pme import (
+    _assign_charges_bspline_mx,
+    _influence_function_mx,
+    _interpolate_bspline_mx,
+)
+from mlx_atomistic.units import COULOMB_CONSTANT_KJ_MOL_ANGSTROM
+
+# Exact SI 2019 / CODATA 2018 conversion:
+# 1 eV = N_A * e / 1000 = 96.48533212331002 kJ/mol, and 1 eV / (A * e) = 100 MV/cm.
+_FARADAY_KJ_PER_MOL_EV: float = 96.48533212331002
+KJ_MOL_ANGSTROM_E_TO_MV_CM: float = 100.0 / _FARADAY_KJ_PER_MOL_EV
+
+_TRICLINIC_OFFSETS: np.ndarray = np.asarray(
+    [
+        (0, 0, 0),
+        *[
+            (i, j, k)
+            for i in (-1, 0, 1)
+            for j in (-1, 0, 1)
+            for k in (-1, 0, 1)
+            if (i, j, k) != (0, 0, 0)
+        ],
+    ],
+    dtype=np.float64,
+)
+_SUPPORTED_FIELD_MODES = ("minimum_image", "ewald", "pme")
+_SUPPORTED_HBOND_MODES = ("donor_acceptor", "hydrogen_acceptor")
+
+
+@dataclass(frozen=True)
+class DCDTrajectoryData:
+    """Loaded native binary DCD trajectory with orthorhombic and triclinic cells.
+
+    Attributes:
+        positions: Atomic coordinates in Angstrom with shape
+            ``(n_frames, n_atoms, 3)`` and dtype ``float32``.
+        unit_cell_lengths: Optional per-frame box vector lengths ``(a, b, c)``
+            in Angstrom with shape ``(n_frames, 3)`` and dtype ``float64``.
+        unit_cell_angles: Optional per-frame box angles
+            ``(alpha, beta, gamma)`` in degrees with shape ``(n_frames, 3)``
+            and dtype ``float64``.
+        cell_matrices: Optional per-frame lower-triangular row-vector cell
+            matrices in Angstrom with shape ``(n_frames, 3, 3)`` and dtype
+            ``float64``.
+        is_orthorhombic: ``True`` when every frame has orthogonal cell vectors
+            within ``1e-6`` degrees of 90 degrees, ``False`` when any frame is
+            triclinic, or ``None`` when no unit-cell block is present.
+        n_frames: Number of coordinate frames in the trajectory.
+        n_atoms: Number of atoms per frame.
+        istart: Starting simulation step stored in the DCD header.
+        nsavc: Coordinate save stride stored in the DCD header.
+        nstep: Final step count stored in the DCD header.
+        dt: Timestep stored in the DCD header.
+        titles: Title strings extracted from the DCD title block.
+    """
+
+    positions: np.ndarray
+    unit_cell_lengths: np.ndarray | None
+    unit_cell_angles: np.ndarray | None
+    cell_matrices: np.ndarray | None
+    is_orthorhombic: bool | None
+    n_frames: int
+    n_atoms: int
+    istart: int
+    nsavc: int
+    nstep: int
+    dt: float
+    titles: tuple[str, ...] = ()
+
+    def cell_for_frame(self, frame: int) -> Cell | None:
+        """Build a `Cell` object for a single trajectory frame.
+
+        Args:
+            frame: Zero-based frame index (negative indices are supported).
+
+        Returns:
+            An orthorhombic or triclinic `Cell` for ``frame``, or ``None`` if
+            the DCD file contains no unit-cell records.
+        """
+
+        if self.cell_matrices is None or self.unit_cell_lengths is None:
+            return None
+        if self.is_orthorhombic:
+            return Cell.orthorhombic(self.unit_cell_lengths[frame])
+        return Cell.triclinic(self.cell_matrices[frame])
+
+
+@dataclass(frozen=True)
+class HBondAnalysisResult:
+    """Hydrogen-bond geometry detection result across trajectory frames.
+
+    Attributes:
+        contacts: Boolean contact matrix with shape ``(n_frames, n_candidates)``
+            where ``True`` marks an active hydrogen bond in that frame.
+        triplets: Candidate atom index triplets ``(donor, hydrogen, acceptor)``
+            with shape ``(n_candidates, 3)`` and dtype ``int64``.
+        occupancy: Fraction of frames in which each candidate triplet is active,
+            with shape ``(n_candidates,)`` and dtype ``float64``.
+        counts_per_frame: Total number of active hydrogen bonds in each frame,
+            with shape ``(n_frames,)`` and dtype ``int64``.
+        distance_cutoff: Distance threshold in Angstrom used for detection.
+        angle_cutoff_deg: Minimum ``D-H...A`` angle in degrees used for
+            detection.
+        distance_mode: Distance convention used, either ``"donor_acceptor"`` or
+            ``"hydrogen_acceptor"``.
+    """
+
+    contacts: np.ndarray
+    triplets: np.ndarray
+    occupancy: np.ndarray
+    counts_per_frame: np.ndarray
+    distance_cutoff: float
+    angle_cutoff_deg: float
+    distance_mode: str
+
+
+@dataclass(frozen=True)
+class ElectricFieldResult:
+    """Local electrostatic field evaluated at one or more probe coordinates.
+
+    Attributes:
+        field_kj_mol_a_e: Electric field vectors in ``kJ / (mol * A * e)`` with
+            shape ``(n_probes, 3)`` for single-frame inputs or
+            ``(n_frames, n_probes, 3)`` for multi-frame inputs.
+        field_mv_cm: Electric field vectors in ``MV / cm`` with the same shape
+            as ``field_kj_mol_a_e``.
+        magnitude_mv_cm: Euclidean magnitude of ``field_mv_cm`` with shape
+            ``(n_probes,)`` or ``(n_frames, n_probes)``.
+        projected_mv_cm: Optional signed axial projection ``E . u_hat`` in
+            ``MV / cm`` when ``projection_axes`` is supplied, with shape
+            ``(n_probes,)`` or ``(n_frames, n_probes)``. ``None`` otherwise.
+        mode: Electrostatics evaluation mode used (``"minimum_image"``,
+            ``"ewald"``, or ``"pme"``).
+        probe_points: Probe coordinates in Angstrom used for the evaluation,
+            with shape ``(n_probes, 3)`` or ``(n_frames, n_probes, 3)``.
+    """
+
+    field_kj_mol_a_e: np.ndarray
+    field_mv_cm: np.ndarray
+    magnitude_mv_cm: np.ndarray
+    projected_mv_cm: np.ndarray | None
+    mode: str
+    probe_points: np.ndarray
+
+
+def _cell_matrices_from_lengths_angles(
+    lengths: np.ndarray,
+    angles_deg: np.ndarray,
+) -> np.ndarray:
+    """Convert ``(T, 3)`` cell lengths and degree angles to lower-triangular matrices."""
+
+    n_frames = int(lengths.shape[0])
+    matrices = np.zeros((n_frames, 3, 3), dtype=np.float64)
+    for frame_idx in range(n_frames):
+        len_a, len_b, len_c = (
+            float(lengths[frame_idx, 0]),
+            float(lengths[frame_idx, 1]),
+            float(lengths[frame_idx, 2]),
+        )
+        if not (
+            np.isfinite(len_a)
+            and np.isfinite(len_b)
+            and np.isfinite(len_c)
+            and len_a > 0.0
+            and len_b > 0.0
+            and len_c > 0.0
+        ):
+            msg = "DCD unit-cell lengths must be finite and positive"
+            raise ValueError(msg)
+        alpha_deg, beta_deg, gamma_deg = (
+            float(angles_deg[frame_idx, 0]),
+            float(angles_deg[frame_idx, 1]),
+            float(angles_deg[frame_idx, 2]),
+        )
+        if not (
+            np.isfinite(alpha_deg)
+            and np.isfinite(beta_deg)
+            and np.isfinite(gamma_deg)
+            and 0.0 < alpha_deg < 180.0
+            and 0.0 < beta_deg < 180.0
+            and 0.0 < gamma_deg < 180.0
+        ):
+            msg = "DCD unit-cell angles must be finite and lie strictly in (0, 180) degrees"
+            raise ValueError(msg)
+        cos_alpha = 0.0 if abs(alpha_deg - 90.0) < 1e-12 else float(np.cos(np.radians(alpha_deg)))
+        cos_beta = 0.0 if abs(beta_deg - 90.0) < 1e-12 else float(np.cos(np.radians(beta_deg)))
+        if abs(gamma_deg - 90.0) < 1e-12:
+            cos_gamma = 0.0
+            sin_gamma = 1.0
+        else:
+            gamma_rad = float(np.radians(gamma_deg))
+            cos_gamma = float(np.cos(gamma_rad))
+            sin_gamma = float(np.sin(gamma_rad))
+        if sin_gamma <= 0.0:
+            msg = "DCD unit-cell gamma angle must lie strictly in (0, 180) degrees"
+            raise ValueError(msg)
+        cx = len_c * cos_beta
+        cy = len_c * (cos_alpha - cos_beta * cos_gamma) / sin_gamma
+        cz_sq = len_c * len_c - cx * cx - cy * cy
+        if not np.isfinite(cz_sq) or cz_sq <= 0.0:
+            msg = "DCD unit-cell angles do not define a positive-volume box"
+            raise ValueError(msg)
+        matrices[frame_idx, 0, 0] = len_a
+        matrices[frame_idx, 1, 0] = len_b * cos_gamma
+        matrices[frame_idx, 1, 1] = len_b * sin_gamma
+        matrices[frame_idx, 2, 0] = cx
+        matrices[frame_idx, 2, 1] = cy
+        matrices[frame_idx, 2, 2] = sqrt(cz_sq)
+    return matrices
+
+
+def read_dcd_trajectory(path: str | Path) -> DCDTrajectoryData:
+    """Read a native binary CHARMM/NAMD/OpenMM DCD trajectory file.
+
+    Supports trajectories with no unit cell, orthorhombic unit cells, and
+    triclinic unit cells stored in either CHARMM cosine form
+    ``[A, cos(gamma), B, cos(beta), cos(alpha), C]`` or degree-angle form
+    ``[A, gamma_deg, B, beta_deg, alpha_deg, C]``.
+
+    Args:
+        path: Filesystem path to the ``.dcd`` trajectory file.
+
+    Returns:
+        A `DCDTrajectoryData` record containing ``(n_frames, n_atoms, 3)``
+        coordinates, parsed header metadata, and optional ``(n_frames, 3)``
+        cell lengths, ``(n_frames, 3)`` angles, and ``(n_frames, 3, 3)``
+        lower-triangular row-vector cell matrices.
+
+    Raises:
+        ValueError: If the binary DCD header, records, or unit-cell parameters
+            are malformed or define a non-positive volume.
+    """
+
+    raw = read_dcd_frames(path)
+    if raw.unit_cell_lengths is None or raw.unit_cell_angles is None:
+        cell_matrices = None
+        is_orthorhombic: bool | None = None
+    else:
+        cell_matrices = _cell_matrices_from_lengths_angles(
+            raw.unit_cell_lengths,
+            raw.unit_cell_angles,
+        )
+        is_orthorhombic = bool(
+            raw.unit_cell_angles.size == 0
+            or np.allclose(raw.unit_cell_angles, 90.0, atol=1e-6)
+        )
+    return DCDTrajectoryData(
+        positions=raw.positions,
+        unit_cell_lengths=raw.unit_cell_lengths,
+        unit_cell_angles=raw.unit_cell_angles,
+        cell_matrices=cell_matrices,
+        is_orthorhombic=is_orthorhombic,
+        n_frames=raw.n_frames,
+        n_atoms=raw.n_atoms,
+        istart=raw.istart,
+        nsavc=raw.nsavc,
+        nstep=raw.nstep,
+        dt=raw.dt,
+        titles=raw.titles,
+    )
+
+
+def _normalize_positions(positions: Any) -> tuple[np.ndarray, bool]:
+    """Return ``(positions_3d, is_single_frame)`` with dtype float64."""
+
+    arr = np.asarray(positions, dtype=np.float64)
+    if arr.ndim == 2:
+        if arr.shape[1] != 3:
+            msg = "single-frame positions must have shape (n_atoms, 3)"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(arr)):
+            msg = "positions must be finite"
+            raise ValueError(msg)
+        return arr[None, :, :], True
+    if arr.ndim == 3:
+        if arr.shape[2] != 3:
+            msg = "multi-frame positions must have shape (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(arr)):
+            msg = "positions must be finite"
+            raise ValueError(msg)
+        return arr, False
+    msg = "positions must have shape (n_atoms, 3) or (n_frames, n_atoms, 3)"
+    raise ValueError(msg)
+
+
+def _validate_cell_matrix(matrix: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Validate one ``(3, 3)`` row-vector cell matrix and precompute its inverse."""
+
+    if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+        msg = "cell matrix must be finite with shape (3, 3)"
+        raise ValueError(msg)
+    det = float(np.linalg.det(matrix))
+    if not np.isfinite(det) or det <= 0.0:
+        msg = "cell matrix must have a positive non-singular determinant"
+        raise ValueError(msg)
+    off_diag = matrix - np.diag(np.diag(matrix))
+    is_ortho = bool(np.allclose(off_diag, 0.0, atol=1e-7) and np.all(np.diag(matrix) > 0.0))
+    inv_matrix = np.diag(1.0 / np.diag(matrix)) if is_ortho else np.linalg.inv(matrix)
+    return matrix, inv_matrix, is_ortho
+
+
+def _normalize_cells(
+    cell: Any,
+    n_frames: int,
+    *,
+    is_single_frame: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Normalize static or per-frame cell input to ``(T, 3, 3)`` arrays."""
+
+    if cell is None:
+        return None
+
+    if isinstance(cell, Cell):
+        mat, inv_mat, is_ortho = _validate_cell_matrix(np.asarray(cell.matrix, dtype=np.float64))
+        matrices = np.broadcast_to(mat, (n_frames, 3, 3)).copy()
+        inv_matrices = np.broadcast_to(inv_mat, (n_frames, 3, 3)).copy()
+        ortho_flags = np.full((n_frames,), is_ortho, dtype=bool)
+        return matrices, inv_matrices, ortho_flags
+
+    if isinstance(cell, Sequence) and len(cell) > 0 and isinstance(cell[0], Cell):
+        if len(cell) != n_frames:
+            msg = f"sequence of Cell objects has length {len(cell)}, expected {n_frames}"
+            raise ValueError(msg)
+        matrices = np.empty((n_frames, 3, 3), dtype=np.float64)
+        inv_matrices = np.empty((n_frames, 3, 3), dtype=np.float64)
+        ortho_flags = np.empty((n_frames,), dtype=bool)
+        for frame_idx, item in enumerate(cell):
+            if not isinstance(item, Cell):
+                msg = "all items in a Cell sequence must be Cell instances"
+                raise TypeError(msg)
+            mat, inv_mat, is_ortho = _validate_cell_matrix(
+                np.asarray(item.matrix, dtype=np.float64)
+            )
+            matrices[frame_idx] = mat
+            inv_matrices[frame_idx] = inv_mat
+            ortho_flags[frame_idx] = is_ortho
+        return matrices, inv_matrices, ortho_flags
+
+    arr = np.asarray(cell, dtype=np.float64)
+    if arr.ndim == 1:
+        if arr.shape != (3,) or not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+            msg = "orthorhombic cell lengths must be finite positive values with shape (3,)"
+            raise ValueError(msg)
+        mat = np.diag(arr)
+        inv_mat = np.diag(1.0 / arr)
+        return (
+            np.broadcast_to(mat, (n_frames, 3, 3)).copy(),
+            np.broadcast_to(inv_mat, (n_frames, 3, 3)).copy(),
+            np.ones((n_frames,), dtype=bool),
+        )
+
+    if arr.ndim == 2:
+        if arr.shape[1] != 3:
+            msg = "2D cell input must have shape (3, 3) or (n_frames, 3)"
+            raise ValueError(msg)
+        treat_as_per_frame_lengths = False
+        if arr.shape[0] == 3:
+            if not is_single_frame and n_frames == 3 and np.all(arr > 0.0):
+                det = float(np.linalg.det(arr))
+                row_norms = np.linalg.norm(arr, axis=1)
+                norm_prod = float(np.prod(row_norms))
+                if det <= 0.0 or abs(det) < 0.05 * norm_prod:
+                    treat_as_per_frame_lengths = True
+                else:
+                    msg = (
+                        "ambiguous all-positive (3, 3) cell array for a 3-frame trajectory. "
+                        "Pass Cell.triclinic(matrix) or shape (3, 3, 3) for a triclinic cell, "
+                        "or a sequence of Cell objects for per-frame orthorhombic lengths."
+                    )
+                    raise ValueError(msg)
+        else:
+            if is_single_frame:
+                msg = (
+                    "single-frame 2D cell input must have shape (3, 3), "
+                    f"got {arr.shape}. Pass a 1D (3,) length vector for orthorhombic lengths."
+                )
+                raise ValueError(msg)
+            if arr.shape[0] != n_frames:
+                msg = f"per-frame cell lengths must have shape ({n_frames}, 3), got {arr.shape}"
+                raise ValueError(msg)
+            treat_as_per_frame_lengths = True
+
+        if treat_as_per_frame_lengths:
+            if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+                msg = "per-frame orthorhombic cell lengths must be finite and positive"
+                raise ValueError(msg)
+            matrices = np.zeros((n_frames, 3, 3), dtype=np.float64)
+            inv_matrices = np.zeros((n_frames, 3, 3), dtype=np.float64)
+            for axis in range(3):
+                matrices[:, axis, axis] = arr[:, axis]
+                inv_matrices[:, axis, axis] = 1.0 / arr[:, axis]
+            return matrices, inv_matrices, np.ones((n_frames,), dtype=bool)
+
+        mat, inv_mat, is_ortho = _validate_cell_matrix(arr)
+        return (
+            np.broadcast_to(mat, (n_frames, 3, 3)).copy(),
+            np.broadcast_to(inv_mat, (n_frames, 3, 3)).copy(),
+            np.full((n_frames,), is_ortho, dtype=bool),
+        )
+
+    if arr.ndim == 3:
+        if arr.shape != (n_frames, 3, 3):
+            msg = f"per-frame cell matrices must have shape ({n_frames}, 3, 3), got {arr.shape}"
+            raise ValueError(msg)
+        matrices = np.empty((n_frames, 3, 3), dtype=np.float64)
+        inv_matrices = np.empty((n_frames, 3, 3), dtype=np.float64)
+        ortho_flags = np.empty((n_frames,), dtype=bool)
+        for frame_idx in range(n_frames):
+            mat, inv_mat, is_ortho = _validate_cell_matrix(arr[frame_idx])
+            matrices[frame_idx] = mat
+            inv_matrices[frame_idx] = inv_mat
+            ortho_flags[frame_idx] = is_ortho
+        return matrices, inv_matrices, ortho_flags
+
+    msg = "cell must be a Cell, (3,), (3, 3), (n_frames, 3), or (n_frames, 3, 3)"
+    raise ValueError(msg)
+
+
+def _minimum_image_single(
+    displacement: np.ndarray,
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    is_orthorhombic: bool,
+) -> np.ndarray:
+    """Apply exact minimum-image convention to ``(..., 3)`` vectors for one cell."""
+
+    if displacement.size == 0:
+        return displacement
+    if is_orthorhombic:
+        lengths = np.diag(matrix)
+        return displacement - np.round(displacement / lengths) * lengths
+    fractional = displacement @ inv_matrix
+    base_offset = np.round(fractional)
+    base_disp = displacement - base_offset @ matrix
+    shifts = _TRICLINIC_OFFSETS @ matrix
+    candidates = base_disp[..., None, :] + shifts
+    dist_sq = np.sum(candidates * candidates, axis=-1)
+    best_idx = np.argmin(dist_sq, axis=-1)
+    chosen_offsets = _TRICLINIC_OFFSETS[best_idx]
+    return displacement + (chosen_offsets - base_offset) @ matrix
+
+
+def _minimum_image_frames(
+    displacements: np.ndarray,
+    cells: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+) -> np.ndarray:
+    """Apply minimum-image convention to ``(T, ..., 3)`` displacements."""
+
+    if cells is None or displacements.size == 0:
+        return displacements
+    matrices, inv_matrices, ortho_flags = cells
+    out = np.empty_like(displacements, dtype=np.float64)
+    for frame_idx in range(displacements.shape[0]):
+        out[frame_idx] = _minimum_image_single(
+            displacements[frame_idx],
+            matrices[frame_idx],
+            inv_matrices[frame_idx],
+            bool(ortho_flags[frame_idx]),
+        )
+    return out
+
+
+def _normalize_bonds(bonds: Any, n_atoms: int) -> np.ndarray:
+    """Validate covalent bond pairs and return ``(M, 2)`` int64 array."""
+
+    if bonds is None:
+        return np.empty((0, 2), dtype=np.int64)
+    arr = np.asarray(bonds, dtype=np.int64)
+    if arr.size == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        msg = "bonds must have shape (n_bonds, 2)"
+        raise ValueError(msg)
+    if np.any(arr < 0) or np.any(arr >= n_atoms):
+        msg = f"bond atom indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+    return arr
+
+
+def _normalize_molecule_ids(molecule_ids: Any, n_atoms: int) -> np.ndarray | None:
+    """Validate optional per-atom molecule IDs with shape ``(n_atoms,)``."""
+
+    if molecule_ids is None:
+        return None
+    arr = np.asarray(molecule_ids, dtype=np.int64)
+    if arr.shape != (n_atoms,):
+        msg = f"molecule_ids must have shape ({n_atoms},), got {arr.shape}"
+        raise ValueError(msg)
+    return arr
+
+
+def _build_molecule_spanning_levels(
+    n_atoms: int,
+    bonds_arr: np.ndarray,
+    mol_ids: np.ndarray | None,
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[np.ndarray]]:
+    """Build BFS spanning-forest edge levels and molecule index lists."""
+
+    adjacency: list[list[int]] = [[] for _ in range(n_atoms)]
+    for atom_a, atom_b in bonds_arr:
+        u = int(atom_a)
+        v = int(atom_b)
+        if u == v:
+            continue
+        if mol_ids is not None and mol_ids[u] != mol_ids[v]:
+            msg = f"bond ({u}, {v}) connects atoms with different molecule_ids"
+            raise ValueError(msg)
+        adjacency[u].append(v)
+        adjacency[v].append(u)
+
+    visited = np.zeros(n_atoms, dtype=bool)
+    level_parents: list[list[int]] = []
+    level_children: list[list[int]] = []
+    components: list[np.ndarray] = []
+
+    def _run_bfs_from(root: int, *, start_depth: int = 0) -> list[int]:
+        visited[root] = True
+        queue: deque[tuple[int, int]] = deque([(root, start_depth)])
+        member_atoms = [root]
+        while queue:
+            u, depth = queue.popleft()
+            for v in adjacency[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    member_atoms.append(v)
+                    while len(level_parents) <= depth:
+                        level_parents.append([])
+                        level_children.append([])
+                    level_parents[depth].append(u)
+                    level_children[depth].append(v)
+                    queue.append((v, depth + 1))
+        return member_atoms
+
+    if mol_ids is None:
+        for atom_idx in range(n_atoms):
+            if not visited[atom_idx]:
+                members = _run_bfs_from(atom_idx)
+                components.append(np.asarray(members, dtype=np.int64))
+    else:
+        ordered_mol_ids: list[int] = []
+        mol_groups: dict[int, list[int]] = {}
+        for atom_idx in range(n_atoms):
+            mid = int(mol_ids[atom_idx])
+            if mid not in mol_groups:
+                ordered_mol_ids.append(mid)
+                mol_groups[mid] = []
+            mol_groups[mid].append(atom_idx)
+        for mid in ordered_mol_ids:
+            atoms_in_mol = mol_groups[mid]
+            anchor = atoms_in_mol[0]
+            _run_bfs_from(anchor)
+            for atom_idx in atoms_in_mol:
+                if not visited[atom_idx]:
+                    if not level_parents:
+                        level_parents.append([])
+                        level_children.append([])
+                    level_parents[0].append(anchor)
+                    level_children[0].append(atom_idx)
+                    _run_bfs_from(atom_idx, start_depth=1)
+            components.append(np.asarray(atoms_in_mol, dtype=np.int64))
+
+    levels = [
+        (np.asarray(parents, dtype=np.int64), np.asarray(children, dtype=np.int64))
+        for parents, children in zip(level_parents, level_children, strict=True)
+    ]
+    return levels, components
+
+
+def unwrap_molecules(
+    positions: Any,
+    bonds: Any,
+    cell: Any = None,
+    *,
+    molecule_ids: Any = None,
+) -> np.ndarray:
+    """Unwrap covalently bonded molecules across periodic boundaries.
+
+    Builds a breadth-first spanning forest over the covalent bond graph and
+    reconstructs each connected component using exact minimum-image bond
+    displacements. Supports orthorhombic and triclinic cells in static or
+    per-frame form.
+
+    Args:
+        positions: Atomic coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        bonds: Covalent bond index pairs with shape ``(n_bonds, 2)``. May be
+            empty when ``molecule_ids`` groups atoms directly.
+        cell: Optional periodic cell as a `Cell`, sequence of `Cell`, ``(3,)``
+            lengths, ``(3, 3)`` matrix, ``(n_frames, 3)`` lengths, or
+            ``(n_frames, 3, 3)`` matrices. Defaults to ``None`` (no periodic
+            wrapping is undone).
+        molecule_ids: Optional 1D integer array of length ``n_atoms`` assigning
+            each atom to a molecule. Defaults to ``None``.
+
+    Returns:
+        Unwrapped coordinates as a ``float64`` array with the same shape as
+        ``positions``.
+
+    Raises:
+        ValueError: If coordinate, bond, cell, or ``molecule_ids`` inputs are
+            malformed or if a bond crosses distinct ``molecule_ids``.
+    """
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+    bonds_arr = _normalize_bonds(bonds, n_atoms)
+    mol_ids = _normalize_molecule_ids(molecule_ids, n_atoms)
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+
+    levels, _ = _build_molecule_spanning_levels(n_atoms, bonds_arr, mol_ids)
+    unwrapped = pos_3d.copy()
+    if cells is None:
+        return unwrapped[0] if is_single else unwrapped
+
+    for parents, children in levels:
+        raw_disp = pos_3d[:, children, :] - pos_3d[:, parents, :]
+        mic_disp = _minimum_image_frames(raw_disp, cells)
+        unwrapped[:, children, :] = unwrapped[:, parents, :] + mic_disp
+    return unwrapped[0] if is_single else unwrapped
+
+
+def wrap_molecules_to_box(
+    positions: Any,
+    bonds: Any = None,
+    cell: Any = None,
+    *,
+    molecule_ids: Any = None,
+    center: Any = None,
+) -> np.ndarray:
+    """Wrap whole molecules into the primary periodic box without breaking bonds.
+
+    Each molecule is first made whole via `unwrap_molecules`, then translated by
+    an integer lattice vector so its geometric center lies inside the target
+    periodic box. All intramolecular bond lengths remain invariant.
+
+    Args:
+        positions: Atomic coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        bonds: Optional covalent bond index pairs with shape ``(n_bonds, 2)``.
+            Defaults to ``None``.
+        cell: Periodic cell as a `Cell`, sequence of `Cell`, ``(3,)`` lengths,
+            ``(3, 3)`` matrix, ``(n_frames, 3)`` lengths, or
+            ``(n_frames, 3, 3)`` matrices. Required.
+        molecule_ids: Optional 1D integer array of length ``n_atoms`` assigning
+            each atom to a molecule. Defaults to ``None``.
+        center: Optional target Cartesian box center with shape ``(3,)`` or
+            ``(n_frames, 3)``. When ``None``, molecules are wrapped so their
+            geometric centers lie in fractional ``[0, 1)^3``. When provided,
+            molecule centers are wrapped into fractional ``[-0.5, 0.5)^3``
+            around ``center``. Defaults to ``None``.
+
+    Returns:
+        Imaged coordinates as a ``float64`` array with the same shape as
+        ``positions``.
+
+    Raises:
+        ValueError: If ``cell`` is ``None`` or any input shape is invalid.
+    """
+
+    if cell is None:
+        msg = "cell is required to wrap molecules into the periodic box"
+        raise ValueError(msg)
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+    bonds_arr = _normalize_bonds(bonds, n_atoms)
+    mol_ids = _normalize_molecule_ids(molecule_ids, n_atoms)
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    assert cells is not None
+    matrices, inv_matrices, _ = cells
+
+    center_frames: np.ndarray | None = None
+    if center is not None:
+        center_arr = np.asarray(center, dtype=np.float64)
+        if not np.all(np.isfinite(center_arr)):
+            msg = "center must contain finite coordinates"
+            raise ValueError(msg)
+        if center_arr.shape == (3,):
+            center_frames = np.broadcast_to(center_arr, (n_frames, 3))
+        elif not is_single and center_arr.shape == (n_frames, 3):
+            center_frames = center_arr
+        else:
+            msg = f"center must have shape (3,) or ({n_frames}, 3), got {center_arr.shape}"
+            raise ValueError(msg)
+
+    levels, components = _build_molecule_spanning_levels(n_atoms, bonds_arr, mol_ids)
+    wrapped = pos_3d.copy()
+    for parents, children in levels:
+        raw_disp = pos_3d[:, children, :] - pos_3d[:, parents, :]
+        mic_disp = _minimum_image_frames(raw_disp, cells)
+        wrapped[:, children, :] = wrapped[:, parents, :] + mic_disp
+
+    if n_atoms == 0:
+        return wrapped[0] if is_single else wrapped
+
+    # Fast path when every atom is an independent 1-atom molecule.
+    if len(components) == n_atoms:
+        for frame_idx in range(n_frames):
+            mat = matrices[frame_idx]
+            inv_mat = inv_matrices[frame_idx]
+            coords = wrapped[frame_idx]
+            if center_frames is None:
+                shift_int = np.floor(coords @ inv_mat)
+            else:
+                shift_int = np.floor((coords - center_frames[frame_idx]) @ inv_mat + 0.5)
+            wrapped[frame_idx] = coords - shift_int @ mat
+        return wrapped[0] if is_single else wrapped
+
+    n_mols = len(components)
+    atom_to_mol = np.empty(n_atoms, dtype=np.int64)
+    mol_sizes = np.empty(n_mols, dtype=np.float64)
+    for mol_idx, atom_indices in enumerate(components):
+        atom_to_mol[atom_indices] = mol_idx
+        mol_sizes[mol_idx] = float(len(atom_indices))
+
+    for frame_idx in range(n_frames):
+        mat = matrices[frame_idx]
+        inv_mat = inv_matrices[frame_idx]
+        coords = wrapped[frame_idx]
+        mol_centers = np.zeros((n_mols, 3), dtype=np.float64)
+        np.add.at(mol_centers, atom_to_mol, coords)
+        mol_centers /= mol_sizes[:, None]
+        if center_frames is None:
+            shift_int = np.floor(mol_centers @ inv_mat)
+        else:
+            shift_int = np.floor((mol_centers - center_frames[frame_idx]) @ inv_mat + 0.5)
+        mol_shifts = shift_int @ mat
+        wrapped[frame_idx] = coords - mol_shifts[atom_to_mol]
+
+    return wrapped[0] if is_single else wrapped
+
+
+def _resolve_atom_indices(atom_indices: Any, n_atoms: int) -> np.ndarray:
+    """Normalize optional atom selection indices to a validated 1D int64 array."""
+
+    if atom_indices is None:
+        return np.arange(n_atoms, dtype=np.int64)
+    idx = np.asarray(atom_indices, dtype=np.int64)
+    if idx.ndim != 1 or idx.size == 0:
+        msg = "atom_indices must be a non-empty 1D sequence of atom indices"
+        raise ValueError(msg)
+    if np.any(idx < 0) or np.any(idx >= n_atoms):
+        msg = f"atom_indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+    return idx
+
+
+def _resolve_weights(
+    weights: Any,
+    *,
+    n_atoms: int,
+    selected_indices: np.ndarray,
+) -> np.ndarray:
+    """Validate and normalize non-negative per-atom weights to sum to 1."""
+
+    n_selected = int(selected_indices.size)
+    if weights is None:
+        return np.full((n_selected,), 1.0 / float(n_selected), dtype=np.float64)
+    arr = np.asarray(weights, dtype=np.float64)
+    if arr.ndim != 1:
+        msg = "weights must be a 1D array"
+        raise ValueError(msg)
+    if arr.shape[0] == n_atoms:
+        selected = arr[selected_indices]
+    elif arr.shape[0] == n_selected:
+        selected = arr
+    else:
+        msg = f"weights must have length {n_selected} or {n_atoms}, got {arr.shape[0]}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(selected)) or np.any(selected < 0.0):
+        msg = "weights must be finite and non-negative"
+        raise ValueError(msg)
+    total = float(np.sum(selected))
+    if total <= 0.0:
+        msg = "weights must have a strictly positive sum"
+        raise ValueError(msg)
+    return selected / total
+
+
+def kabsch_align(
+    mobile: Any,
+    reference: Any,
+    *,
+    weights: Any = None,
+    atom_indices: Any = None,
+) -> tuple[np.ndarray, float | np.ndarray, np.ndarray, np.ndarray]:
+    """Superpose mobile coordinates onto a reference structure via Kabsch SVD.
+
+    Computes the optimal proper rotation ``rotation`` with ``det(rotation) = +1``
+    and translation ``translation`` such that
+    ``aligned = mobile @ rotation.T + translation`` minimizes the weighted RMSD
+    over ``atom_indices``. Equivalent to ``rotation @ p + translation`` for
+    column vectors ``p``.
+
+    Args:
+        mobile: Mobile coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        reference: Reference coordinates with shape ``(n_atoms, 3)``, or
+            ``(len(atom_indices), 3)`` when ``atom_indices`` is provided.
+        weights: Optional non-negative alignment weights with length
+            ``len(atom_indices)`` or ``n_atoms``. Defaults to uniform weights.
+        atom_indices: Optional 1D sequence of atom indices used to fit the
+            rigid-body transform and evaluate the RMSD. The fitted transform is
+            still applied to all ``n_atoms`` atoms in ``mobile``. Defaults to
+            ``None`` (all atoms).
+
+    Returns:
+        Tuple ``(aligned, rmsd, rotation, translation)`` where:
+        ``aligned`` has the same shape as ``mobile``,
+        ``rmsd`` is a scalar ``float`` for single-frame input or a ``(n_frames,)``
+        array for multi-frame input,
+        ``rotation`` has shape ``(3, 3)`` or ``(n_frames, 3, 3)`` with
+        ``det == +1``, and
+        ``translation`` has shape ``(3,)`` or ``(n_frames, 3)``.
+
+    Raises:
+        ValueError: If coordinate shapes, indices, or weights are invalid.
+    """
+
+    mob_3d, is_single = _normalize_positions(mobile)
+    n_frames, n_atoms, _ = mob_3d.shape
+    if n_atoms == 0:
+        msg = "kabsch_align requires at least one atom"
+        raise ValueError(msg)
+    idx = _resolve_atom_indices(atom_indices, n_atoms)
+
+    ref_arr = np.asarray(reference, dtype=np.float64)
+    if ref_arr.ndim != 2 or ref_arr.shape[1] != 3 or not np.all(np.isfinite(ref_arr)):
+        msg = "reference must be a finite 2D array with shape (n_ref, 3)"
+        raise ValueError(msg)
+    if ref_arr.shape[0] == n_atoms:
+        ref_sel = ref_arr[idx]
+    elif atom_indices is not None and ref_arr.shape[0] == idx.size:
+        ref_sel = ref_arr
+    else:
+        msg = f"reference atom count {ref_arr.shape[0]} does not match mobile ({n_atoms})"
+        raise ValueError(msg)
+
+    norm_w = _resolve_weights(weights, n_atoms=n_atoms, selected_indices=idx)
+    mob_sel = mob_3d[:, idx, :]
+
+    ref_centroid = np.sum(ref_sel * norm_w[:, None], axis=0)
+    mob_centroids = np.sum(mob_sel * norm_w[None, :, None], axis=1)
+
+    ref_centered = ref_sel - ref_centroid[None, :]
+    mob_centered = mob_sel - mob_centroids[:, None, :]
+
+    cov = np.einsum("tki,k,kj->tij", mob_centered, norm_w, ref_centered)
+    u_mat, _, vt_mat = np.linalg.svd(cov)
+    v_mat = np.swapaxes(vt_mat, -1, -2)
+    ut_mat = np.swapaxes(u_mat, -1, -2)
+    dets = np.linalg.det(v_mat @ ut_mat)
+    signs = np.where(dets < 0.0, -1.0, 1.0)
+    v_signed = v_mat.copy()
+    v_signed[:, :, 2] *= signs[:, None]
+    rotations = v_signed @ ut_mat
+
+    degenerate = np.max(np.abs(cov), axis=(1, 2)) <= 1e-15
+    if np.any(degenerate):
+        rotations[degenerate] = np.eye(3, dtype=np.float64)
+
+    rot_centroids = np.einsum("ti,tji->tj", mob_centroids, rotations)
+    translations = ref_centroid[None, :] - rot_centroids
+    aligned = np.einsum("tni,tji->tnj", mob_3d, rotations) + translations[:, None, :]
+
+    diff_sel = aligned[:, idx, :] - ref_sel[None, :, :]
+    msd = np.sum(norm_w[None, :] * np.sum(diff_sel * diff_sel, axis=-1), axis=-1)
+    rmsds = np.sqrt(np.maximum(msd, 0.0))
+
+    if is_single:
+        return aligned[0], float(rmsds[0]), rotations[0], translations[0]
+    return aligned, rmsds, rotations, translations
+
+
+def compute_rmsd(
+    positions: Any,
+    reference: Any,
+    *,
+    atom_indices: Any = None,
+    align: bool = True,
+    weights: Any = None,
+) -> float | np.ndarray:
+    """Compute root-mean-square deviation against a reference structure.
+
+    Args:
+        positions: Coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        reference: Reference coordinates with shape ``(n_atoms, 3)``, or
+            ``(len(atom_indices), 3)`` when ``atom_indices`` is provided.
+        atom_indices: Optional 1D atom selection indices. Defaults to ``None``.
+        align: When ``True``, perform optimal Kabsch rigid-body alignment before
+            computing RMSD. When ``False``, compute RMSD directly without
+            superposition. Defaults to ``True``.
+        weights: Optional non-negative weights with length
+            ``len(atom_indices)`` or ``n_atoms``. Defaults to uniform weights.
+
+    Returns:
+        Scalar ``float`` RMSD for single-frame input, or a ``(n_frames,)``
+        ``float64`` array for multi-frame input.
+
+    Raises:
+        ValueError: If coordinate shapes, indices, or weights are invalid.
+    """
+
+    if align:
+        _, rmsd, _, _ = kabsch_align(
+            positions,
+            reference,
+            weights=weights,
+            atom_indices=atom_indices,
+        )
+        return rmsd
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_atoms = pos_3d.shape[1]
+    if n_atoms == 0:
+        msg = "compute_rmsd requires at least one atom"
+        raise ValueError(msg)
+    idx = _resolve_atom_indices(atom_indices, n_atoms)
+
+    ref_arr = np.asarray(reference, dtype=np.float64)
+    if ref_arr.ndim != 2 or ref_arr.shape[1] != 3 or not np.all(np.isfinite(ref_arr)):
+        msg = "reference must be a finite 2D array with shape (n_ref, 3)"
+        raise ValueError(msg)
+    if ref_arr.shape[0] == n_atoms:
+        ref_sel = ref_arr[idx]
+    elif atom_indices is not None and ref_arr.shape[0] == idx.size:
+        ref_sel = ref_arr
+    else:
+        msg = f"reference atom count {ref_arr.shape[0]} does not match positions ({n_atoms})"
+        raise ValueError(msg)
+
+    norm_w = _resolve_weights(weights, n_atoms=n_atoms, selected_indices=idx)
+    diff = pos_3d[:, idx, :] - ref_sel[None, :, :]
+    msd = np.sum(norm_w[None, :] * np.sum(diff * diff, axis=-1), axis=-1)
+    rmsds = np.sqrt(np.maximum(msd, 0.0))
+    return float(rmsds[0]) if is_single else rmsds
+
+
+def compute_rmsf(
+    positions: Any,
+    *,
+    reference: Any = None,
+    atom_indices: Any = None,
+    align: bool = True,
+) -> np.ndarray:
+    """Compute per-atom root-mean-square fluctuation across a trajectory.
+
+    When ``reference`` is ``None``, fluctuations are measured relative to the
+    time-averaged coordinates across all frames (after aligning frames to frame
+    0 and refining onto the mean structure when ``align=True``). When
+    ``reference`` is provided, fluctuations are measured relative to
+    ``reference`` (after Kabsch alignment to ``reference`` when ``align=True``).
+
+    Args:
+        positions: Multi-frame coordinates with shape ``(n_frames, n_atoms, 3)``.
+        reference: Optional reference coordinates with shape ``(n_atoms, 3)`` or
+            ``(len(atom_indices), 3)``. Defaults to ``None``.
+        atom_indices: Optional 1D atom selection indices. Defaults to ``None``.
+        align: When ``True``, Kabsch-align frames before computing fluctuations.
+            Defaults to ``True``.
+
+    Returns:
+        Per-atom RMSF array with shape ``(n_selected,)`` and dtype ``float64``.
+
+    Raises:
+        ValueError: If ``positions`` is not 3D or has zero frames or atoms.
+    """
+
+    arr = np.asarray(positions, dtype=np.float64)
+    if arr.ndim != 3 or arr.shape[2] != 3 or not np.all(np.isfinite(arr)):
+        msg = "compute_rmsf requires finite multi-frame positions with shape (n_frames, n_atoms, 3)"
+        raise ValueError(msg)
+    n_frames, n_atoms, _ = arr.shape
+    if n_frames == 0 or n_atoms == 0:
+        msg = "compute_rmsf requires at least one frame and one atom"
+        raise ValueError(msg)
+    idx = _resolve_atom_indices(atom_indices, n_atoms)
+    selected = arr[:, idx, :]
+
+    if reference is not None:
+        ref_arr = np.asarray(reference, dtype=np.float64)
+        if ref_arr.ndim != 2 or ref_arr.shape[1] != 3 or not np.all(np.isfinite(ref_arr)):
+            msg = "reference must be a finite 2D array with shape (n_ref, 3)"
+            raise ValueError(msg)
+        if ref_arr.shape[0] == n_atoms:
+            ref_sel = ref_arr[idx]
+        elif atom_indices is not None and ref_arr.shape[0] == idx.size:
+            ref_sel = ref_arr
+        else:
+            msg = f"reference atom count {ref_arr.shape[0]} does not match positions ({n_atoms})"
+            raise ValueError(msg)
+        if align:
+            aligned, _, _, _ = kabsch_align(selected, ref_sel)
+        else:
+            aligned = selected
+        diff = aligned - ref_sel[None, :, :]
+        return np.sqrt(np.mean(np.sum(diff * diff, axis=-1), axis=0))
+
+    if align and n_frames > 1:
+        aligned, _, _, _ = kabsch_align(selected, selected[0])
+        mean_struct = np.mean(aligned, axis=0)
+        aligned, _, _, _ = kabsch_align(selected, mean_struct)
+    else:
+        aligned = selected
+    mean_coords = np.mean(aligned, axis=0, keepdims=True)
+    diff = aligned - mean_coords
+    return np.sqrt(np.mean(np.sum(diff * diff, axis=-1), axis=0))
+
+
+def compute_rg(
+    positions: Any,
+    *,
+    masses: Any = None,
+    atom_indices: Any = None,
+) -> float | np.ndarray:
+    """Compute the mass-weighted or unweighted radius of gyration.
+
+    Args:
+        positions: Coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        masses: Optional non-negative atomic masses with length
+            ``len(atom_indices)`` or ``n_atoms``. Defaults to equal weights.
+        atom_indices: Optional 1D atom selection indices. Defaults to ``None``.
+
+    Returns:
+        Scalar ``float`` radius of gyration for single-frame input, or a
+        ``(n_frames,)`` ``float64`` array for multi-frame input.
+
+    Raises:
+        ValueError: If coordinate shapes, indices, or masses are invalid.
+    """
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_atoms = pos_3d.shape[1]
+    if n_atoms == 0:
+        msg = "compute_rg requires at least one atom"
+        raise ValueError(msg)
+    idx = _resolve_atom_indices(atom_indices, n_atoms)
+    norm_w = _resolve_weights(masses, n_atoms=n_atoms, selected_indices=idx)
+
+    selected = pos_3d[:, idx, :]
+    center = np.sum(selected * norm_w[None, :, None], axis=1, keepdims=True)
+    disp = selected - center
+    rg_sq = np.sum(norm_w[None, :] * np.sum(disp * disp, axis=-1), axis=-1)
+    rg = np.sqrt(np.maximum(rg_sq, 0.0))
+    return float(rg[0]) if is_single else rg
+
+
+def compute_distances(
+    positions: Any,
+    pairs: Any,
+    *,
+    cell: Any = None,
+) -> np.ndarray:
+    """Compute pairwise atomic distances with optional periodic minimum image.
+
+    Args:
+        positions: Coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        pairs: Atom index pairs with shape ``(n_pairs, 2)``.
+        cell: Optional periodic cell (orthorhombic or triclinic, static or
+            per-frame). Defaults to ``None``.
+
+    Returns:
+        Distances as a ``float64`` array with shape ``(n_pairs,)`` for
+        single-frame input or ``(n_frames, n_pairs)`` for multi-frame input.
+
+    Raises:
+        ValueError: If coordinate, pair, or cell shapes are invalid.
+    """
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+    pairs_arr = np.asarray(pairs, dtype=np.int64)
+    if pairs_arr.size == 0:
+        empty = np.empty((n_frames, 0), dtype=np.float64)
+        return empty[0] if is_single else empty
+    if pairs_arr.ndim != 2 or pairs_arr.shape[1] != 2:
+        msg = "pairs must have shape (n_pairs, 2)"
+        raise ValueError(msg)
+    if np.any(pairs_arr < 0) or np.any(pairs_arr >= n_atoms):
+        msg = f"pair atom indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    disp = pos_3d[:, pairs_arr[:, 1], :] - pos_3d[:, pairs_arr[:, 0], :]
+    disp = _minimum_image_frames(disp, cells)
+    distances = np.linalg.norm(disp, axis=-1)
+    return distances[0] if is_single else distances
+
+
+def compute_angles(
+    positions: Any,
+    triplets: Any,
+    *,
+    cell: Any = None,
+    degrees: bool = False,
+) -> np.ndarray:
+    """Compute bond angles ``(i, j, k)`` with vertex at ``j``.
+
+    Args:
+        positions: Coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        triplets: Atom index triplets ``(i, j, k)`` with shape
+            ``(n_angles, 3)``.
+        cell: Optional periodic cell (orthorhombic or triclinic, static or
+            per-frame). Defaults to ``None``.
+        degrees: Return angles in degrees when ``True``, or radians when
+            ``False``. Defaults to ``False``.
+
+    Returns:
+        Angles in ``[0, pi]`` (or ``[0, 180]`` in degrees) as a ``float64``
+        array with shape ``(n_angles,)`` for single-frame input or
+        ``(n_frames, n_angles)`` for multi-frame input.
+
+    Raises:
+        ValueError: If coordinate, triplet, or cell shapes are invalid.
+    """
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+    triplets_arr = np.asarray(triplets, dtype=np.int64)
+    if triplets_arr.size == 0:
+        empty = np.empty((n_frames, 0), dtype=np.float64)
+        return empty[0] if is_single else empty
+    if triplets_arr.ndim != 2 or triplets_arr.shape[1] != 3:
+        msg = "triplets must have shape (n_angles, 3)"
+        raise ValueError(msg)
+    if np.any(triplets_arr < 0) or np.any(triplets_arr >= n_atoms):
+        msg = f"triplet atom indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    vec_ji = _minimum_image_frames(
+        pos_3d[:, triplets_arr[:, 0], :] - pos_3d[:, triplets_arr[:, 1], :],
+        cells,
+    )
+    vec_jk = _minimum_image_frames(
+        pos_3d[:, triplets_arr[:, 2], :] - pos_3d[:, triplets_arr[:, 1], :],
+        cells,
+    )
+    cross_norm = np.linalg.norm(np.cross(vec_ji, vec_jk), axis=-1)
+    dot_val = np.sum(vec_ji * vec_jk, axis=-1)
+    angles = np.arctan2(cross_norm, dot_val)
+    if degrees:
+        angles = np.degrees(angles)
+    return angles[0] if is_single else angles
+
+
+def compute_dihedrals(
+    positions: Any,
+    quadruplets: Any,
+    *,
+    cell: Any = None,
+    degrees: bool = False,
+) -> np.ndarray:
+    """Compute signed dihedral angles following the IUPAC and OpenMM convention.
+
+    For four atoms ``(i, j, k, l)``, looking down the ``j -> k`` bond, a
+    clockwise rotation of the rear ``k -> l`` bond relative to the front
+    ``j -> i`` bond gives a positive angle. Results lie strictly in
+    ``(-pi, pi]`` (or ``(-180, 180]`` in degrees).
+
+    Args:
+        positions: Coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        quadruplets: Atom index quadruplets ``(i, j, k, l)`` with shape
+            ``(n_dihedrals, 4)``.
+        cell: Optional periodic cell (orthorhombic or triclinic, static or
+            per-frame). Defaults to ``None``.
+        degrees: Return angles in degrees when ``True``, or radians when
+            ``False``. Defaults to ``False``.
+
+    Returns:
+        Signed dihedral angles as a ``float64`` array with shape
+        ``(n_dihedrals,)`` for single-frame input or
+        ``(n_frames, n_dihedrals)`` for multi-frame input.
+
+    Raises:
+        ValueError: If coordinate, quadruplet, or cell shapes are invalid.
+    """
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+    quads_arr = np.asarray(quadruplets, dtype=np.int64)
+    if quads_arr.size == 0:
+        empty = np.empty((n_frames, 0), dtype=np.float64)
+        return empty[0] if is_single else empty
+    if quads_arr.ndim != 2 or quads_arr.shape[1] != 4:
+        msg = "quadruplets must have shape (n_dihedrals, 4)"
+        raise ValueError(msg)
+    if np.any(quads_arr < 0) or np.any(quads_arr >= n_atoms):
+        msg = f"quadruplet atom indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    b1 = _minimum_image_frames(
+        pos_3d[:, quads_arr[:, 1], :] - pos_3d[:, quads_arr[:, 0], :],
+        cells,
+    )
+    b2 = _minimum_image_frames(
+        pos_3d[:, quads_arr[:, 2], :] - pos_3d[:, quads_arr[:, 1], :],
+        cells,
+    )
+    b3 = _minimum_image_frames(
+        pos_3d[:, quads_arr[:, 3], :] - pos_3d[:, quads_arr[:, 2], :],
+        cells,
+    )
+    c1 = np.cross(b1, b2)
+    c2 = np.cross(b2, b3)
+    sin_term = np.linalg.norm(b2, axis=-1) * np.sum(b1 * c2, axis=-1)
+    cos_term = np.sum(c1 * c2, axis=-1)
+    # Normalize -0.0 to +0.0 so planar trans geometries consistently map to +pi.
+    sin_term = np.where(sin_term == 0.0, 0.0, sin_term)
+    angles = np.arctan2(sin_term, cos_term)
+    angles = np.where(angles <= -np.pi, np.pi, angles)
+    if degrees:
+        angles = np.degrees(angles)
+        angles = np.where(angles <= -180.0, 180.0, angles)
+    return angles[0] if is_single else angles
+
+
+def compute_hbonds(
+    positions: Any,
+    donor_hydrogen_pairs: Any,
+    acceptors: Any,
+    *,
+    cell: Any = None,
+    distance_cutoff: float = 3.5,
+    angle_cutoff_deg: float = 120.0,
+    distance_mode: Literal["donor_acceptor", "hydrogen_acceptor"] = "donor_acceptor",
+) -> HBondAnalysisResult:
+    """Detect geometric hydrogen bonds across one or more trajectory frames.
+
+    Evaluates all non-self candidate triplets ``(D, H, A)`` formed from
+    ``donor_hydrogen_pairs`` and ``acceptors``. A candidate is active in a frame
+    when the selected distance is at most ``distance_cutoff`` and the
+    ``D-H...A`` angle (vertex at ``H``) is at least ``angle_cutoff_deg``.
+
+    Args:
+        positions: Coordinates with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        donor_hydrogen_pairs: Covalent ``(donor, hydrogen)`` atom index pairs
+            with shape ``(n_dh, 2)``.
+        acceptors: 1D sequence of acceptor atom indices.
+        cell: Optional periodic cell (orthorhombic or triclinic, static or
+            per-frame). Defaults to ``None``.
+        distance_cutoff: Maximum heavy-atom or hydrogen-acceptor distance in
+            Angstrom. Defaults to ``3.5``.
+        angle_cutoff_deg: Minimum ``D-H...A`` angle in degrees (180 degrees is
+            collinear). Defaults to ``120.0``.
+        distance_mode: Distance criterion, either ``"donor_acceptor"`` or
+            ``"hydrogen_acceptor"``. Defaults to ``"donor_acceptor"``.
+
+    Returns:
+        An `HBondAnalysisResult` containing the ``(n_frames, n_candidates)``
+        boolean contact matrix, candidate triplets, per-triplet occupancy
+        fractions, and per-frame counts.
+
+    Raises:
+        ValueError: If ``distance_mode``, cutoffs, or atom indices are invalid.
+    """
+
+    if distance_mode not in _SUPPORTED_HBOND_MODES:
+        choices = ", ".join(_SUPPORTED_HBOND_MODES)
+        msg = f"distance_mode must be one of: {choices}"
+        raise ValueError(msg)
+    if not np.isfinite(distance_cutoff) or distance_cutoff <= 0.0:
+        msg = "distance_cutoff must be finite and positive"
+        raise ValueError(msg)
+    if not np.isfinite(angle_cutoff_deg) or not (0.0 <= angle_cutoff_deg <= 180.0):
+        msg = "angle_cutoff_deg must lie in [0, 180]"
+        raise ValueError(msg)
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+
+    dh_arr = np.asarray(donor_hydrogen_pairs, dtype=np.int64)
+    if dh_arr.size == 0:
+        dh_arr = np.empty((0, 2), dtype=np.int64)
+    elif dh_arr.ndim != 2 or dh_arr.shape[1] != 2:
+        msg = "donor_hydrogen_pairs must have shape (n_dh, 2)"
+        raise ValueError(msg)
+    elif np.any(dh_arr < 0) or np.any(dh_arr >= n_atoms):
+        msg = f"donor_hydrogen_pairs indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+    elif np.any(dh_arr[:, 0] == dh_arr[:, 1]):
+        msg = "donor_hydrogen_pairs cannot contain self-pairs where donor equals hydrogen"
+        raise ValueError(msg)
+
+    acc_arr = np.asarray(acceptors, dtype=np.int64)
+    if acc_arr.size == 0:
+        acc_arr = np.empty((0,), dtype=np.int64)
+    elif acc_arr.ndim != 1:
+        msg = "acceptors must be a 1D sequence of atom indices"
+        raise ValueError(msg)
+    elif np.any(acc_arr < 0) or np.any(acc_arr >= n_atoms):
+        msg = f"acceptor indices must lie in [0, {n_atoms})"
+        raise ValueError(msg)
+
+    # Validate cell early even when no candidates exist.
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+
+    candidate_list: list[tuple[int, int, int]] = []
+    for donor_idx, hydrogen_idx in dh_arr:
+        d = int(donor_idx)
+        h = int(hydrogen_idx)
+        for acceptor_idx in acc_arr:
+            a = int(acceptor_idx)
+            if a != d and a != h:
+                candidate_list.append((d, h, a))
+
+    if not candidate_list:
+        triplets = np.empty((0, 3), dtype=np.int64)
+        contacts = np.zeros((n_frames, 0), dtype=bool)
+        occupancy = np.zeros((0,), dtype=np.float64)
+        counts = np.zeros((n_frames,), dtype=np.int64)
+        return HBondAnalysisResult(
+            contacts=contacts,
+            triplets=triplets,
+            occupancy=occupancy,
+            counts_per_frame=counts,
+            distance_cutoff=float(distance_cutoff),
+            angle_cutoff_deg=float(angle_cutoff_deg),
+            distance_mode=distance_mode,
+        )
+
+    triplets = np.asarray(candidate_list, dtype=np.int64)
+    if distance_mode == "donor_acceptor":
+        dist_disp = pos_3d[:, triplets[:, 2], :] - pos_3d[:, triplets[:, 0], :]
+    else:
+        dist_disp = pos_3d[:, triplets[:, 2], :] - pos_3d[:, triplets[:, 1], :]
+    distances = np.linalg.norm(_minimum_image_frames(dist_disp, cells), axis=-1)
+
+    vec_hd = _minimum_image_frames(
+        pos_3d[:, triplets[:, 0], :] - pos_3d[:, triplets[:, 1], :],
+        cells,
+    )
+    vec_ha = _minimum_image_frames(
+        pos_3d[:, triplets[:, 2], :] - pos_3d[:, triplets[:, 1], :],
+        cells,
+    )
+    angles_deg = np.degrees(
+        np.arctan2(
+            np.linalg.norm(np.cross(vec_hd, vec_ha), axis=-1),
+            np.sum(vec_hd * vec_ha, axis=-1),
+        )
+    )
+
+    contacts = (distances <= float(distance_cutoff)) & (angles_deg >= float(angle_cutoff_deg))
+    occupancy = (
+        np.mean(contacts, axis=0, dtype=np.float64)
+        if n_frames > 0
+        else np.zeros((triplets.shape[0],), dtype=np.float64)
+    )
+    counts = np.sum(contacts, axis=1, dtype=np.int64)
+    return HBondAnalysisResult(
+        contacts=contacts,
+        triplets=triplets,
+        occupancy=occupancy,
+        counts_per_frame=counts,
+        distance_cutoff=float(distance_cutoff),
+        angle_cutoff_deg=float(angle_cutoff_deg),
+        distance_mode=distance_mode,
+    )
+
+
+def _normalize_probe_points(
+    probe_points: Any,
+    *,
+    n_frames: int,
+    is_single_frame: bool,
+) -> np.ndarray:
+    """Normalize probe coordinates to ``(n_frames, n_probes, 3)`` float64."""
+
+    arr = np.asarray(probe_points, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        msg = "probe_points must contain finite coordinates"
+        raise ValueError(msg)
+    if arr.ndim == 1:
+        if arr.shape != (3,):
+            msg = "1D probe_points must have shape (3,)"
+            raise ValueError(msg)
+        return np.broadcast_to(arr[None, None, :], (n_frames, 1, 3)).copy()
+    if arr.ndim == 2:
+        if arr.shape[1] != 3:
+            msg = "2D probe_points must have shape (n_probes, 3)"
+            raise ValueError(msg)
+        return np.broadcast_to(arr[None, :, :], (n_frames, arr.shape[0], 3)).copy()
+    if arr.ndim == 3:
+        if is_single_frame:
+            msg = "3D probe_points requires multi-frame positions with shape (n_frames, n_atoms, 3)"
+            raise ValueError(msg)
+        if arr.shape[0] != n_frames or arr.shape[2] != 3:
+            msg = f"3D probe_points must have shape ({n_frames}, n_probes, 3), got {arr.shape}"
+            raise ValueError(msg)
+        return arr.copy()
+    msg = "probe_points must have shape (3,), (n_probes, 3), or (n_frames, n_probes, 3)"
+    raise ValueError(msg)
+
+
+def _normalize_projection_axes(
+    projection_axes: Any,
+    *,
+    n_frames: int,
+    n_probes: int,
+    is_single_frame: bool,
+) -> np.ndarray | None:
+    """Normalize optional projection axes to unit vectors ``(n_frames, n_probes, 3)``."""
+
+    if projection_axes is None:
+        return None
+    arr = np.asarray(projection_axes, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        msg = "projection_axes must contain finite values"
+        raise ValueError(msg)
+    if arr.ndim == 1:
+        if arr.shape != (3,):
+            msg = "1D projection_axes must have shape (3,)"
+            raise ValueError(msg)
+        expanded = np.broadcast_to(arr[None, None, :], (n_frames, n_probes, 3)).copy()
+    elif arr.ndim == 2:
+        if arr.shape != (n_probes, 3):
+            msg = f"2D projection_axes must have shape ({n_probes}, 3), got {arr.shape}"
+            raise ValueError(msg)
+        expanded = np.broadcast_to(arr[None, :, :], (n_frames, n_probes, 3)).copy()
+    elif arr.ndim == 3:
+        if is_single_frame or arr.shape != (n_frames, n_probes, 3):
+            msg = (
+                f"3D projection_axes must have shape ({n_frames}, {n_probes}, 3), "
+                f"got {arr.shape}"
+            )
+            raise ValueError(msg)
+        expanded = arr.copy()
+    else:
+        msg = "projection_axes must have shape (3,), (n_probes, 3), or (n_frames, n_probes, 3)"
+        raise ValueError(msg)
+
+    norms = np.linalg.norm(expanded, axis=-1, keepdims=True)
+    if np.any(norms <= 1e-12):
+        msg = "projection_axes vectors must have non-zero length"
+        raise ValueError(msg)
+    return expanded / norms
+
+
+def _normalize_exclude_indices(
+    exclude_indices: Any,
+    *,
+    n_atoms: int,
+    n_probes: int,
+) -> list[frozenset[int]]:
+    """Parse shared or per-probe exclusion indices into one frozenset per probe."""
+
+    if exclude_indices is None:
+        return [frozenset() for _ in range(n_probes)]
+
+    def _validate_one_set(items: Any) -> frozenset[int]:
+        if isinstance(items, (set, frozenset)):
+            items = list(items)
+        raw = np.asarray(items)
+        if raw.size == 0:
+            return frozenset()
+        if raw.ndim != 1:
+            msg = "each exclusion entry must be a 1D sequence of atom indices"
+            raise ValueError(msg)
+        if raw.dtype == bool or not np.issubdtype(raw.dtype, np.integer):
+            msg = "exclude_indices must contain integer atom indices, not booleans or floats"
+            raise ValueError(msg)
+        if isinstance(items, (list, tuple)) and any(
+            isinstance(v, (bool, np.bool_)) for v in items
+        ):
+            msg = "exclude_indices must contain integer atom indices, not booleans"
+            raise ValueError(msg)
+        arr = raw.astype(np.int64, copy=False)
+        if np.any(arr < 0) or np.any(arr >= n_atoms):
+            msg = f"exclude_indices values must lie in [0, {n_atoms})"
+            raise ValueError(msg)
+        return frozenset(int(val) for val in arr)
+
+    if isinstance(exclude_indices, np.ndarray):
+        if exclude_indices.ndim == 1:
+            shared = _validate_one_set(exclude_indices)
+            return [shared for _ in range(n_probes)]
+        if exclude_indices.ndim == 2:
+            if exclude_indices.shape[0] != n_probes:
+                msg = (
+                    f"2D exclude_indices must have length n_probes={n_probes}, "
+                    f"got {exclude_indices.shape[0]}"
+                )
+                raise ValueError(msg)
+            return [_validate_one_set(row) for row in exclude_indices]
+        msg = "exclude_indices must be a 1D sequence or per-probe sequence of sequences"
+        raise ValueError(msg)
+
+    seq = list(exclude_indices)
+    if len(seq) == 0:
+        return [frozenset() for _ in range(n_probes)]
+
+    first = seq[0]
+    if not isinstance(first, (list, tuple, set, frozenset, np.ndarray, range)):
+        shared = _validate_one_set(seq)
+        return [shared for _ in range(n_probes)]
+
+    if len(seq) != n_probes:
+        msg = f"per-probe exclude_indices must have length n_probes={n_probes}, got {len(seq)}"
+        raise ValueError(msg)
+    return [_validate_one_set(entry) for entry in seq]
+
+
+def _cell_perpendicular_heights(inv_matrix: np.ndarray) -> np.ndarray:
+    """Return the three perpendicular box face heights ``1 / ||col_i(H^-1)||``."""
+
+    col_norms = np.linalg.norm(inv_matrix, axis=0)
+    return 1.0 / col_norms
+
+
+def _real_space_image_shifts(
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    cutoff: float,
+) -> np.ndarray:
+    """Enumerate all integer lattice shifts ``n @ H`` reachable within ``cutoff``."""
+
+    heights = _cell_perpendicular_heights(inv_matrix)
+    n_max = [int(ceil(cutoff / float(h) + 0.5)) for h in heights]
+    ranges = [range(-m, m + 1) for m in n_max]
+    int_shifts = np.asarray(
+        [(i, j, k) for i in ranges[0] for j in ranges[1] for k in ranges[2]],
+        dtype=np.float64,
+    )
+    return int_shifts @ matrix
+
+
+def _resolve_ewald_parameters(
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    *,
+    mode: str,
+    alpha: float | None,
+    cutoff: float | None,
+    kmax: int,
+    pme_mesh_shape: tuple[int, int, int] = (32, 32, 32),
+) -> tuple[float, float]:
+    """Choose balanced Ewald splitting ``alpha`` and real-space ``cutoff``."""
+
+    heights = _cell_perpendicular_heights(inv_matrix)
+    h_min = float(np.min(heights))
+    row_norms = np.linalg.norm(matrix, axis=1)
+    # Shortest perpendicular distance from origin to the reciprocal parallelepiped faces.
+    b_perp_min = 2.0 * np.pi / float(np.max(row_norms))
+
+    if mode == "ewald":
+        if alpha is None:
+            if cutoff is None:
+                resolved_alpha = max(1e-3, (float(kmax) * b_perp_min) / 9.0)
+                resolved_cutoff = 5.0 / resolved_alpha
+            else:
+                resolved_cutoff = float(cutoff)
+                resolved_alpha = 3.5 / resolved_cutoff
+        else:
+            resolved_alpha = float(alpha)
+            resolved_cutoff = 5.0 / resolved_alpha if cutoff is None else float(cutoff)
+        return resolved_alpha, resolved_cutoff
+
+    # Mode "pme": bound alpha by both real-space cutoff and the reciprocal Nyquist face height.
+    mesh_nyq = np.asarray([n // 2 for n in pme_mesh_shape], dtype=np.float64)
+    k_nyq_min = float(np.min(2.0 * np.pi * mesh_nyq / row_norms))
+    if alpha is None:
+        base_cutoff = 0.5 * h_min if cutoff is None else float(cutoff)
+        resolved_alpha = max(1e-3, min(3.2 / base_cutoff, k_nyq_min / 6.0))
+        resolved_cutoff = (
+            max(0.5 * h_min, 5.0 / resolved_alpha) if cutoff is None else float(cutoff)
+        )
+    else:
+        resolved_alpha = float(alpha)
+        resolved_cutoff = (
+            max(0.5 * h_min, 5.0 / resolved_alpha) if cutoff is None else float(cutoff)
+        )
+    return resolved_alpha, resolved_cutoff
+
+
+def _ewald_direct_field_frame(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    probes: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    alpha: float,
+    cutoff: float,
+    coulomb_constant: float,
+) -> np.ndarray:
+    """Compute Ewald real-space electric field at ``probes`` for one frame."""
+
+    n_probes = probes.shape[0]
+    active_idx = np.flatnonzero(active_mask)
+    if active_idx.size == 0 or n_probes == 0:
+        return np.zeros((n_probes, 3), dtype=np.float64)
+
+    active_pos = positions[active_idx]
+    active_q = charges[active_idx]
+    shifts = _real_space_image_shifts(matrix, inv_matrix, cutoff)
+
+    # Reduce base displacements into fractional [-0.5, 0.5]^3 before adding shifts.
+    raw_disp = probes[:, None, :] - active_pos[None, :, :]
+    frac = raw_disp @ inv_matrix
+    base_disp = raw_disp - np.round(frac) @ matrix
+
+    cutoff_sq = cutoff * cutoff
+    two_alpha_over_sqrt_pi = 2.0 * alpha / sqrt(np.pi)
+    alpha_sq = alpha * alpha
+    field = np.zeros((n_probes, 3), dtype=np.float64)
+
+    for shift in shifts:
+        disp = base_disp + shift[None, None, :]
+        r2 = np.sum(disp * disp, axis=-1)
+        if np.any(r2 < 1e-24):
+            msg = "probe point coincides with a non-excluded charge"
+            raise ValueError(msg)
+        within = r2 < cutoff_sq
+        if not np.any(within):
+            continue
+        safe_r2 = np.where(within, r2, 1.0)
+        dist = np.sqrt(safe_r2)
+        prefactor = (
+            erfc(alpha * dist) / (safe_r2 * dist)
+            + two_alpha_over_sqrt_pi * np.exp(-alpha_sq * safe_r2) / safe_r2
+        )
+        prefactor = np.where(within, prefactor, 0.0) * active_q[None, :]
+        field += np.sum(prefactor[:, :, None] * disp, axis=1)
+
+    return coulomb_constant * field
+
+
+def _ewald_reciprocal_field_frame(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    probes: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    alpha: float,
+    kmax: int,
+    coulomb_constant: float,
+) -> np.ndarray:
+    """Compute exact periodic Ewald reciprocal-space field for one frame."""
+
+    n_probes = probes.shape[0]
+    active_idx = np.flatnonzero(active_mask)
+    if active_idx.size == 0 or n_probes == 0:
+        return np.zeros((n_probes, 3), dtype=np.float64)
+
+    active_pos = positions[active_idx]
+    active_q = charges[active_idx]
+    volume = float(np.linalg.det(matrix))
+    recip_basis = 2.0 * np.pi * inv_matrix.T
+
+    # Use half-space lattice vectors (k > 0 lexicographically) and double the sum.
+    half_indices: list[tuple[int, int, int]] = []
+    for m0 in range(-kmax, kmax + 1):
+        for m1 in range(-kmax, kmax + 1):
+            for m2 in range(-kmax, kmax + 1):
+                if (m0, m1, m2) > (0, 0, 0):
+                    half_indices.append((m0, m1, m2))
+    if not half_indices:
+        return np.zeros((n_probes, 3), dtype=np.float64)
+
+    m_grid = np.asarray(half_indices, dtype=np.float64)
+    k_vecs = m_grid @ recip_basis
+    k2 = np.sum(k_vecs * k_vecs, axis=-1)
+    weights = (
+        2.0
+        * coulomb_constant
+        * (4.0 * np.pi / volume)
+        * np.exp(-k2 / (4.0 * alpha * alpha))
+        / k2
+    )
+
+    k_dot_r = k_vecs @ active_pos.T
+    cos_sum = np.cos(k_dot_r) @ active_q
+    sin_sum = np.sin(k_dot_r) @ active_q
+
+    k_dot_p = probes @ k_vecs.T
+    # sum_j q_j sin(k . (r_p - r_j)) = sin(k . r_p) * cos_sum - cos(k . r_p) * sin_sum
+    phase = np.sin(k_dot_p) * cos_sum[None, :] - np.cos(k_dot_p) * sin_sum[None, :]
+    return (phase * weights[None, :]) @ k_vecs
+
+
+def _cardinal_bspline_np(values: np.ndarray, order: int) -> np.ndarray:
+    """Evaluate cardinal B-spline of ``order`` at ``values`` in FP64."""
+
+    if order == 1:
+        return np.where((values >= 0.0) & (values < 1.0), 1.0, 0.0)
+    prev = _cardinal_bspline_np(values, order - 1)
+    shifted = _cardinal_bspline_np(values - 1.0, order - 1)
+    degree = float(order - 1)
+    return (values / degree) * prev + ((float(order) - values) / degree) * shifted
+
+
+def _sinc_np(values: np.ndarray) -> np.ndarray:
+    """Compute normalized ``sin(pi * x) / (pi * x)`` stably."""
+
+    arg = np.pi * values
+    near_zero = np.abs(arg) < 1e-12
+    safe_arg = np.where(near_zero, 1.0, arg)
+    return np.where(near_zero, 1.0, np.sin(safe_arg) / safe_arg)
+
+
+def _pme_reciprocal_field_orthorhombic(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    probes: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    cell_lengths: np.ndarray,
+    alpha: float,
+    mesh_shape: tuple[int, int, int],
+    pme_order: int,
+    coulomb_constant: float,
+) -> np.ndarray:
+    """Compute PME reciprocal electric field via `mlx_atomistic.pme` on an orthorhombic cell."""
+
+    n_probes = probes.shape[0]
+    active_idx = np.flatnonzero(active_mask)
+    if active_idx.size == 0 or n_probes == 0:
+        return np.zeros((n_probes, 3), dtype=np.float64)
+
+    active_pos = positions[active_idx]
+    active_q = charges[active_idx]
+    # Wrap in FP64 before casting to FP32 so drifted trajectories keep sub-Angstrom accuracy.
+    wrapped_active_pos = (
+        active_pos - np.floor(active_pos / cell_lengths[None, :]) * cell_lengths[None, :]
+    )
+    wrapped_probes = probes - np.floor(probes / cell_lengths[None, :]) * cell_lengths[None, :]
+    lengths_mx = as_mx_array(cell_lengths, dtype=mx.float32)
+    charge_grid = _assign_charges_bspline_mx(
+        as_mx_array(wrapped_active_pos, dtype=mx.float32),
+        as_mx_array(active_q, dtype=mx.float32),
+        lengths_mx,
+        mesh_shape,
+        assignment_order=pme_order,
+    )
+    influence_k, wavevectors, _ = _influence_function_mx(
+        cell_lengths,
+        mesh_shape,
+        alpha=alpha,
+        coulomb_constant=coulomb_constant,
+        deconvolve_assignment=True,
+        assignment_order=pme_order,
+    )
+    phi_hat = influence_k * mx.fft.fftn(charge_grid)
+    kx, ky, kz = wavevectors
+    field_hat = mx.stack(
+        (
+            (-1j * kx) * phi_hat,
+            (-1j * ky) * phi_hat,
+            (-1j * kz) * phi_hat,
+        ),
+        axis=0,
+    )
+    grid_size = float(np.prod(mesh_shape, dtype=np.int64))
+    field_grid = (
+        mx.moveaxis(
+            mx.real(mx.fft.ifftn(field_hat, axes=(-3, -2, -1))),
+            0,
+            -1,
+        )
+        * grid_size
+    )
+    probes_mx = as_mx_array(wrapped_probes, dtype=mx.float32)
+    field_at_probes = _interpolate_bspline_mx(
+        probes_mx,
+        field_grid,
+        lengths_mx,
+        assignment_order=pme_order,
+    )
+    mx.eval(field_at_probes)
+    return np.asarray(field_at_probes, dtype=np.float64)
+
+
+def _pme_reciprocal_field_triclinic(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    probes: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    alpha: float,
+    mesh_shape: tuple[int, int, int],
+    pme_order: int,
+    coulomb_constant: float,
+) -> np.ndarray:
+    """Compute PME reciprocal electric field in fractional coordinates for a triclinic cell."""
+
+    n_probes = probes.shape[0]
+    active_idx = np.flatnonzero(active_mask)
+    if active_idx.size == 0 or n_probes == 0:
+        return np.zeros((n_probes, 3), dtype=np.float64)
+
+    nx, ny, nz = mesh_shape
+    mesh_np = np.asarray(mesh_shape, dtype=np.float64)
+    active_pos = positions[active_idx]
+    active_q = charges[active_idx]
+
+    frac_atoms = active_pos @ inv_matrix
+    frac_atoms = frac_atoms - np.floor(frac_atoms)
+    scaled_atoms = frac_atoms * mesh_np[None, :]
+    base_atoms = np.floor(scaled_atoms).astype(np.int64) - ((pme_order - 1) // 2)
+    f_atoms = scaled_atoms - np.floor(scaled_atoms)
+
+    weights_atoms = [
+        [
+            _cardinal_bspline_np(float(offset + 1) - f_atoms[:, axis], pme_order)
+            for offset in range(pme_order)
+        ]
+        for axis in range(3)
+    ]
+    charge_grid = np.zeros((nx * ny * nz,), dtype=np.float64)
+    for dx in range(pme_order):
+        wx = weights_atoms[0][dx]
+        ix = (base_atoms[:, 0] + dx) % nx
+        for dy in range(pme_order):
+            wy = weights_atoms[1][dy]
+            iy = (base_atoms[:, 1] + dy) % ny
+            for dz in range(pme_order):
+                wz = weights_atoms[2][dz]
+                iz = (base_atoms[:, 2] + dz) % nz
+                flat_idx = (ix * ny + iy) * nz + iz
+                np.add.at(charge_grid, flat_idx, active_q * wx * wy * wz)
+    charge_grid_3d = charge_grid.reshape(mesh_shape)
+
+    m0 = np.fft.fftfreq(nx) * float(nx)
+    m1 = np.fft.fftfreq(ny) * float(ny)
+    m2 = np.fft.fftfreq(nz) * float(nz)
+    g0, g1, g2 = np.meshgrid(m0, m1, m2, indexing="ij")
+    recip_basis = 2.0 * np.pi * inv_matrix.T
+    kx = g0 * recip_basis[0, 0] + g1 * recip_basis[1, 0] + g2 * recip_basis[2, 0]
+    ky = g0 * recip_basis[0, 1] + g1 * recip_basis[1, 1] + g2 * recip_basis[2, 1]
+    kz = g0 * recip_basis[0, 2] + g1 * recip_basis[1, 2] + g2 * recip_basis[2, 2]
+    k2 = kx * kx + ky * ky + kz * kz
+
+    w0 = _sinc_np(m0 / float(nx)) ** pme_order
+    w1 = _sinc_np(m1 / float(ny)) ** pme_order
+    w2 = _sinc_np(m2 / float(nz)) ** pme_order
+    window = w0[:, None, None] * w1[None, :, None] * w2[None, None, :]
+    mask = k2 > 0.0
+    denom = k2 * np.maximum(window * window, 1e-12)
+    safe_denom = np.where(mask, denom, 1.0)
+    volume = float(np.linalg.det(matrix))
+    influence = (
+        coulomb_constant
+        * (4.0 * np.pi / volume)
+        * np.exp(-k2 / (4.0 * alpha * alpha))
+        / safe_denom
+    )
+    influence = np.where(mask, influence, 0.0)
+
+    rho_hat = np.fft.fftn(charge_grid_3d)
+    phi_hat = influence * rho_hat
+    grid_size = float(nx * ny * nz)
+    field_grid = np.empty((nx, ny, nz, 3), dtype=np.float64)
+    field_grid[..., 0] = np.real(np.fft.ifftn((-1j * kx) * phi_hat)) * grid_size
+    field_grid[..., 1] = np.real(np.fft.ifftn((-1j * ky) * phi_hat)) * grid_size
+    field_grid[..., 2] = np.real(np.fft.ifftn((-1j * kz) * phi_hat)) * grid_size
+
+    frac_probes = probes @ inv_matrix
+    frac_probes = frac_probes - np.floor(frac_probes)
+    scaled_probes = frac_probes * mesh_np[None, :]
+    base_probes = np.floor(scaled_probes).astype(np.int64) - ((pme_order - 1) // 2)
+    f_probes = scaled_probes - np.floor(scaled_probes)
+    weights_probes = [
+        [
+            _cardinal_bspline_np(float(offset + 1) - f_probes[:, axis], pme_order)
+            for offset in range(pme_order)
+        ]
+        for axis in range(3)
+    ]
+    result = np.zeros((n_probes, 3), dtype=np.float64)
+    for dx in range(pme_order):
+        wx = weights_probes[0][dx]
+        ix = (base_probes[:, 0] + dx) % nx
+        for dy in range(pme_order):
+            wy = weights_probes[1][dy]
+            iy = (base_probes[:, 1] + dy) % ny
+            for dz in range(pme_order):
+                wz = weights_probes[2][dz]
+                iz = (base_probes[:, 2] + dz) % nz
+                result += (wx * wy * wz)[:, None] * field_grid[ix, iy, iz]
+    return result
+
+
+def compute_local_electric_field(
+    positions: Any,
+    charges: Any,
+    probe_points: Any,
+    *,
+    exclude_indices: Any = None,
+    cell: Any = None,
+    mode: Literal["minimum_image", "ewald", "pme"] = "minimum_image",
+    cutoff: float | None = None,
+    alpha: float | None = None,
+    kmax: int = 6,
+    pme_mesh_shape: tuple[int, int, int] = (32, 32, 32),
+    pme_order: int = 5,
+    coulomb_constant: float = COULOMB_CONSTANT_KJ_MOL_ANGSTROM,
+    projection_axes: Any = None,
+) -> ElectricFieldResult:
+    """Compute the local electrostatic field at probe coordinates.
+
+    Evaluates ``E(r_p) = -grad_p phi(r_p)`` in both ``kJ / (mol * A * e)`` and
+    ``MV / cm`` using bare minimum-image Coulomb summation, exact periodic Ewald
+    summation, or particle-mesh Ewald (PME) reciprocal interpolation. Periodic
+    ``"ewald"`` and ``"pme"`` modes use tinfoil (conducting) boundary conditions
+    with the ``k = 0`` mode omitted, corresponding physically to a uniform
+    neutralizing background whenever the included charge sum is nonzero. Atoms
+    in ``exclude_indices`` are omitted from generating field at their associated
+    probe points.
+
+    Args:
+        positions: Atomic coordinates in Angstrom with shape ``(n_atoms, 3)`` or
+            ``(n_frames, n_atoms, 3)``.
+        charges: Partial atomic charges in elementary charge ``e`` with shape
+            ``(n_atoms,)``.
+        probe_points: Probe coordinates in Angstrom with shape ``(3,)``,
+            ``(n_probes, 3)``, or ``(n_frames, n_probes, 3)``. A 1D ``(3,)``
+            probe is promoted to ``n_probes = 1``. A 2D ``(n_probes, 3)`` array
+            is broadcast across all frames for multi-frame ``positions``.
+        exclude_indices: Optional atom indices excluded from generating field at
+            the probe points (for example, chromophore atoms). Accepts a 1D
+            sequence shared across all probes or a per-probe sequence of
+            sequences of length ``n_probes``. Defaults to ``None``.
+        cell: Optional periodic cell (orthorhombic or triclinic, static or
+            per-frame). Required when ``mode`` is ``"ewald"`` or ``"pme"``.
+            Defaults to ``None``.
+        mode: Electrostatics mode, one of ``"minimum_image"``, ``"ewald"``, or
+            ``"pme"``. Defaults to ``"minimum_image"``.
+        cutoff: Optional real-space cutoff in Angstrom. Defaults to ``None``.
+        alpha: Optional Ewald splitting parameter in ``A^-1``. Defaults to
+            ``None`` (selected automatically from the cell and ``kmax`` or
+            ``cutoff``).
+        kmax: Maximum integer reciprocal wavevector index per axis for
+            ``mode="ewald"``. Defaults to ``6``.
+        pme_mesh_shape: Three-dimensional FFT mesh dimensions for
+            ``mode="pme"``. Defaults to ``(32, 32, 32)``.
+        pme_order: Cardinal B-spline assignment order for ``mode="pme"``
+            (2, 4, or 5). Defaults to ``5``.
+        coulomb_constant: Coulomb prefactor in ``kJ * A / (mol * e^2)``.
+            Defaults to `COULOMB_CONSTANT_KJ_MOL_ANGSTROM`.
+        projection_axes: Optional axis vectors with shape ``(3,)``,
+            ``(n_probes, 3)``, or ``(n_frames, n_probes, 3)`` normalized
+            internally to project ``E . u_hat`` in ``MV / cm``. Defaults to
+            ``None``.
+
+    Returns:
+        An `ElectricFieldResult` containing field vectors in
+        ``kJ / (mol * A * e)`` and ``MV / cm``, magnitudes in ``MV / cm``, and
+        optional signed projections in ``MV / cm``.
+
+    Raises:
+        ValueError: If inputs, mode, cell requirements, cutoffs, or probe
+            singularities are invalid.
+    """
+
+    if mode not in _SUPPORTED_FIELD_MODES:
+        choices = ", ".join(_SUPPORTED_FIELD_MODES)
+        msg = f"mode must be one of: {choices}"
+        raise ValueError(msg)
+    if cutoff is not None and (not np.isfinite(cutoff) or float(cutoff) <= 0.0):
+        msg = "cutoff must be finite and positive when provided"
+        raise ValueError(msg)
+    if alpha is not None and (not np.isfinite(alpha) or float(alpha) <= 0.0):
+        msg = "alpha must be finite and positive when provided"
+        raise ValueError(msg)
+    if isinstance(kmax, (bool, np.bool_)) or int(kmax) != kmax or kmax < 1:
+        msg = "kmax must be a positive integer"
+        raise ValueError(msg)
+    if not np.isfinite(coulomb_constant):
+        msg = "coulomb_constant must be finite"
+        raise ValueError(msg)
+    if mode == "pme":
+        if len(pme_mesh_shape) != 3 or any(int(n) != n or n < 4 for n in pme_mesh_shape):
+            msg = "pme_mesh_shape must contain three integers >= 4"
+            raise ValueError(msg)
+        if pme_order not in (2, 4, 5):
+            msg = "pme_order must be one of 2, 4, or 5"
+            raise ValueError(msg)
+
+    pos_3d, is_single = _normalize_positions(positions)
+    n_frames, n_atoms, _ = pos_3d.shape
+    charges_arr = np.asarray(charges, dtype=np.float64)
+    if charges_arr.shape != (n_atoms,) or not np.all(np.isfinite(charges_arr)):
+        msg = f"charges must be finite with shape ({n_atoms},), got {charges_arr.shape}"
+        raise ValueError(msg)
+
+    probes_3d = _normalize_probe_points(
+        probe_points,
+        n_frames=n_frames,
+        is_single_frame=is_single,
+    )
+    n_probes = probes_3d.shape[1]
+    axes_3d = _normalize_projection_axes(
+        projection_axes,
+        n_frames=n_frames,
+        n_probes=n_probes,
+        is_single_frame=is_single,
+    )
+    excl_sets = _normalize_exclude_indices(
+        exclude_indices,
+        n_atoms=n_atoms,
+        n_probes=n_probes,
+    )
+    cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
+    if mode in {"ewald", "pme"} and cells is None:
+        msg = f"periodic cell is required for mode={mode!r}"
+        raise ValueError(msg)
+
+    # Group probes sharing the same exclusion set to avoid redundant reciprocal work.
+    excl_groups: dict[frozenset[int], list[int]] = {}
+    for probe_idx, excl_set in enumerate(excl_sets):
+        excl_groups.setdefault(excl_set, []).append(probe_idx)
+
+    field_kj = np.zeros((n_frames, n_probes, 3), dtype=np.float64)
+    coulomb_val = float(coulomb_constant)
+
+    for frame_idx in range(n_frames):
+        frame_pos = pos_3d[frame_idx]
+        frame_probes = probes_3d[frame_idx]
+
+        if mode == "minimum_image":
+            for excl_set, probe_indices in excl_groups.items():
+                active_mask = np.ones(n_atoms, dtype=bool)
+                if excl_set:
+                    active_mask[list(excl_set)] = False
+                active_idx = np.flatnonzero(active_mask)
+                if active_idx.size == 0:
+                    continue
+                p_idx = np.asarray(probe_indices, dtype=np.int64)
+                disp = frame_probes[p_idx, None, :] - frame_pos[None, active_idx, :]
+                if cells is not None:
+                    matrices, inv_matrices, ortho_flags = cells
+                    disp = _minimum_image_single(
+                        disp,
+                        matrices[frame_idx],
+                        inv_matrices[frame_idx],
+                        bool(ortho_flags[frame_idx]),
+                    )
+                r2 = np.sum(disp * disp, axis=-1)
+                if np.any(r2 < 1e-24):
+                    msg = "probe point coincides with a non-excluded charge"
+                    raise ValueError(msg)
+                if cutoff is not None:
+                    within = r2 < (float(cutoff) * float(cutoff))
+                    safe_r2 = np.where(within, r2, 1.0)
+                    inv_r3 = np.where(within, 1.0 / (safe_r2 * np.sqrt(safe_r2)), 0.0)
+                else:
+                    inv_r3 = 1.0 / (r2 * np.sqrt(r2))
+                q_active = charges_arr[active_idx]
+                field_kj[frame_idx, p_idx, :] = coulomb_val * np.sum(
+                    (q_active[None, :] * inv_r3)[:, :, None] * disp,
+                    axis=1,
+                )
+            continue
+
+        assert cells is not None
+        matrices, inv_matrices, ortho_flags = cells
+        mat = matrices[frame_idx]
+        inv_mat = inv_matrices[frame_idx]
+        is_ortho = bool(ortho_flags[frame_idx])
+        resolved_alpha, resolved_cutoff = _resolve_ewald_parameters(
+            mat,
+            inv_mat,
+            mode=mode,
+            alpha=alpha,
+            cutoff=cutoff,
+            kmax=int(kmax),
+            pme_mesh_shape=tuple(int(n) for n in pme_mesh_shape),
+        )
+
+        if mode == "ewald":
+            for excl_set, probe_indices in excl_groups.items():
+                active_mask = np.ones(n_atoms, dtype=bool)
+                if excl_set:
+                    active_mask[list(excl_set)] = False
+                p_idx = np.asarray(probe_indices, dtype=np.int64)
+                p_coords = frame_probes[p_idx]
+                direct = _ewald_direct_field_frame(
+                    frame_pos,
+                    charges_arr,
+                    p_coords,
+                    active_mask,
+                    matrix=mat,
+                    inv_matrix=inv_mat,
+                    alpha=resolved_alpha,
+                    cutoff=resolved_cutoff,
+                    coulomb_constant=coulomb_val,
+                )
+                recip = _ewald_reciprocal_field_frame(
+                    frame_pos,
+                    charges_arr,
+                    p_coords,
+                    active_mask,
+                    matrix=mat,
+                    inv_matrix=inv_mat,
+                    alpha=resolved_alpha,
+                    kmax=int(kmax),
+                    coulomb_constant=coulomb_val,
+                )
+                field_kj[frame_idx, p_idx, :] = direct + recip
+            continue
+
+        # Mode "pme": reuse one reciprocal mesh per unique exclusion set.
+        mesh_tuple = (
+            int(pme_mesh_shape[0]),
+            int(pme_mesh_shape[1]),
+            int(pme_mesh_shape[2]),
+        )
+        for excl_set, probe_indices in excl_groups.items():
+            active_mask = np.ones(n_atoms, dtype=bool)
+            if excl_set:
+                active_mask[list(excl_set)] = False
+            p_idx = np.asarray(probe_indices, dtype=np.int64)
+            p_coords = frame_probes[p_idx]
+            direct = _ewald_direct_field_frame(
+                frame_pos,
+                charges_arr,
+                p_coords,
+                active_mask,
+                matrix=mat,
+                inv_matrix=inv_mat,
+                alpha=resolved_alpha,
+                cutoff=resolved_cutoff,
+                coulomb_constant=coulomb_val,
+            )
+            if is_ortho:
+                recip = _pme_reciprocal_field_orthorhombic(
+                    frame_pos,
+                    charges_arr,
+                    p_coords,
+                    active_mask,
+                    cell_lengths=np.diag(mat),
+                    alpha=resolved_alpha,
+                    mesh_shape=mesh_tuple,
+                    pme_order=int(pme_order),
+                    coulomb_constant=coulomb_val,
+                )
+            else:
+                recip = _pme_reciprocal_field_triclinic(
+                    frame_pos,
+                    charges_arr,
+                    p_coords,
+                    active_mask,
+                    matrix=mat,
+                    inv_matrix=inv_mat,
+                    alpha=resolved_alpha,
+                    mesh_shape=mesh_tuple,
+                    pme_order=int(pme_order),
+                    coulomb_constant=coulomb_val,
+                )
+            field_kj[frame_idx, p_idx, :] = direct + recip
+
+    field_mv = field_kj * KJ_MOL_ANGSTROM_E_TO_MV_CM
+    magnitude_mv = np.linalg.norm(field_mv, axis=-1)
+    projected_mv = (
+        None if axes_3d is None else np.sum(field_mv * axes_3d, axis=-1)
+    )
+
+    if is_single:
+        return ElectricFieldResult(
+            field_kj_mol_a_e=field_kj[0],
+            field_mv_cm=field_mv[0],
+            magnitude_mv_cm=magnitude_mv[0],
+            projected_mv_cm=None if projected_mv is None else projected_mv[0],
+            mode=mode,
+            probe_points=probes_3d[0],
+        )
+    return ElectricFieldResult(
+        field_kj_mol_a_e=field_kj,
+        field_mv_cm=field_mv,
+        magnitude_mv_cm=magnitude_mv,
+        projected_mv_cm=projected_mv,
+        mode=mode,
+        probe_points=probes_3d,
+    )
+
+
+def stark_shift_from_field(
+    delta_field_mv_cm: float | np.ndarray,
+    stark_tuning_rate_cm_inv_per_mv_cm: float,
+    *,
+    reference_wavelength_nm: float | None = None,
+) -> float | np.ndarray | tuple[float | np.ndarray, float | np.ndarray]:
+    """Convert a projected electric-field change to a linear Stark spectral shift.
+
+    Applies the linear vibrational or electronic Stark relation
+    ``h * c * Delta_nu = -Delta_mu . Delta_F``, written in wavenumber units as
+    ``delta_nu_cm_inv = -delta_field_mv_cm * stark_tuning_rate_cm_inv_per_mv_cm``.
+    Here ``stark_tuning_rate_cm_inv_per_mv_cm = |Delta_mu| / (h * c)`` is the
+    signed or positive Stark tuning rate in ``cm^-1 / (MV / cm)``, and
+    ``delta_field_mv_cm`` is the field change projected along the difference
+    dipole axis ``Delta_mu / |Delta_mu|``. A positive field change aligned with
+    a positive difference dipole stabilizes the excited state and produces a
+    red shift (negative ``delta_nu_cm_inv`` and longer wavelength).
+
+    When ``reference_wavelength_nm`` is supplied, the shifted transition
+    wavelength in nanometers is also computed as
+    ``1e7 / (1e7 / reference_wavelength_nm + delta_nu_cm_inv)``.
+
+    Args:
+        delta_field_mv_cm: Projected electric-field change in ``MV / cm``,
+            either a scalar float or a NumPy array.
+        stark_tuning_rate_cm_inv_per_mv_cm: Stark tuning rate
+            ``|Delta_mu| / (h * c)`` in ``cm^-1 / (MV / cm)``.
+        reference_wavelength_nm: Optional reference transition wavelength in
+            nanometers (must be strictly positive). Defaults to ``None``.
+
+    Returns:
+        When ``reference_wavelength_nm`` is ``None``, returns
+        ``delta_nu_cm_inv`` (a ``float`` for scalar input or ``float64`` array
+        for array input). When ``reference_wavelength_nm`` is provided, returns
+        the tuple ``(delta_nu_cm_inv, shifted_wavelength_nm)``.
+
+    Raises:
+        ValueError: If inputs are non-finite, ``reference_wavelength_nm`` is
+            non-positive, or the shifted transition wavenumber is non-positive.
+    """
+
+    rate = float(stark_tuning_rate_cm_inv_per_mv_cm)
+    if not np.isfinite(rate):
+        msg = "stark_tuning_rate_cm_inv_per_mv_cm must be finite"
+        raise ValueError(msg)
+
+    is_scalar = np.ndim(delta_field_mv_cm) == 0
+    delta_f = np.asarray(delta_field_mv_cm, dtype=np.float64)
+    if not np.all(np.isfinite(delta_f)):
+        msg = "delta_field_mv_cm must contain finite values"
+        raise ValueError(msg)
+
+    delta_nu = -delta_f * rate
+    if reference_wavelength_nm is None:
+        return float(delta_nu) if is_scalar else delta_nu
+
+    lam0 = float(reference_wavelength_nm)
+    if not np.isfinite(lam0) or lam0 <= 0.0:
+        msg = "reference_wavelength_nm must be finite and positive"
+        raise ValueError(msg)
+    shifted_nu = (1.0e7 / lam0) + delta_nu
+    if np.any(shifted_nu <= 0.0):
+        msg = "shifted transition wavenumber must remain strictly positive"
+        raise ValueError(msg)
+    shifted_wavelength = 1.0e7 / shifted_nu
+    if is_scalar:
+        return float(delta_nu), float(shifted_wavelength)
+    return delta_nu, shifted_wavelength
+
+
+__all__ = [
+    "DCDTrajectoryData",
+    "ElectricFieldResult",
+    "HBondAnalysisResult",
+    "KJ_MOL_ANGSTROM_E_TO_MV_CM",
+    "compute_angles",
+    "compute_dihedrals",
+    "compute_distances",
+    "compute_hbonds",
+    "compute_local_electric_field",
+    "compute_rg",
+    "compute_rmsd",
+    "compute_rmsf",
+    "kabsch_align",
+    "read_dcd_trajectory",
+    "stark_shift_from_field",
+    "unwrap_molecules",
+    "wrap_molecules_to_box",
+]

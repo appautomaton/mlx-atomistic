@@ -42,6 +42,10 @@ from mlx_atomistic.units import MDUnitSystem
 STRIP_SCHEMA = "mlx-atomistic.mlmm-solute-strip.v1"
 COVALENT_STRIP_SCHEMA = "mlx-atomistic.covalent-mlmm-strip.v1"
 EMBEDDING_ARMS = ("control", "static", "dynamic")
+# Canonical element symbols supported by PET-MAD checkpoints (atomic numbers 1 through 102).
+PET_ELEMENT_SYMBOLS: frozenset[str] = frozenset(
+    symbol for symbol, atomic_number in _ALL_SYMBOL_TO_Z.items() if 1 <= atomic_number <= 102
+)
 # Standard hydrogen link-atom placement ratios g = r(Q1-H) / r(Q1-M1) indexed
 # by (Q1_element, M1_element).
 DEFAULT_LINK_SCALE_FACTORS: dict[tuple[str, str], float] = {
@@ -256,7 +260,9 @@ class AceFFSoluteForceTerm:
         model = AceFFForceTerm(
             weights,
             config,
-            np.asarray([_SYMBOL_TO_Z[str(symbol)] for symbol in symbols]),
+            np.asarray(
+                [_SYMBOL_TO_Z[_normalize_element_symbol(str(symbol))] for symbol in symbols]
+            ),
             total_charge=recorded_charge,
             coulomb_cutoff=None,
             remove_ref_energy=True,
@@ -1945,6 +1951,7 @@ __all__ = [
     "COVALENT_STRIP_SCHEMA",
     "DEFAULT_LINK_SCALE_FACTORS",
     "EMBEDDING_ARMS",
+    "PET_ELEMENT_SYMBOLS",
     "STRIP_SCHEMA",
     "AceFFRespSoluteForceTerm",
     "AceFFSoluteForceTerm",

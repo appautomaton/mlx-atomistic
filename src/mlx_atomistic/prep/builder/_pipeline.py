@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, Literal
 
 import numpy as np
 
+from mlx_atomistic._bioemu2_features import LETTER_TO_RESNAME, validate_protein_sequence
 from mlx_atomistic.forcefields import HarmonicBondPotential
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.neighbors import NeighborListManager
+from mlx_atomistic.prep.builder._chemistry import CANONICAL_HEAVY_ATOMS
 from mlx_atomistic.prep.builder._protonation import add_hydrogens
 from mlx_atomistic.prep.builder._solvate import BoxShape, solvate_and_ionize
 from mlx_atomistic.prep.builder._structure import (
+    AtomRecord,
+    Chain,
+    Residue,
+    Structure,
     WaterRetentionMode,
     clean_structure,
     load_structure,
@@ -26,6 +35,51 @@ DEFAULT_FORCEFIELD_FILES: tuple[str, ...] = (
     "amber14/protein.ff14SB.xml",
     "amber14/tip3p.xml",
 )
+
+# Standard AlphaFold / wwPDB 37 heavy-atom slot order for per-residue coordinates.
+ATOM37_NAMES: tuple[str, ...] = (
+    "N",
+    "CA",
+    "C",
+    "CB",
+    "O",
+    "CG",
+    "CG1",
+    "CG2",
+    "OG",
+    "OG1",
+    "SG",
+    "CD",
+    "CD1",
+    "CD2",
+    "ND1",
+    "ND2",
+    "OD1",
+    "OD2",
+    "SD",
+    "CE",
+    "CE1",
+    "CE2",
+    "CE3",
+    "NE",
+    "NE1",
+    "NE2",
+    "OE1",
+    "OE2",
+    "CH2",
+    "NH1",
+    "NH2",
+    "OH",
+    "CZ",
+    "CZ2",
+    "CZ3",
+    "NZ",
+    "OXT",
+)
+_ATOM37_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(ATOM37_NAMES)}
+BACKBONE_ATOM_NAMES: tuple[str, ...] = ("N", "CA", "C", "O")
+BioEmu2AtomLayout = Literal["auto", "heavy", "atom37", "backbone"]
+_VALID_BIOEMU2_LAYOUTS = frozenset({"auto", "heavy", "atom37", "backbone"})
 
 
 def prepare_pdb(
@@ -229,3 +283,336 @@ def prepare_pdb(
         prepared.validate()
 
     return prepared
+
+
+def _coerce_bool_mask(raw_mask: object, expected_shape: tuple[int, ...]) -> np.ndarray:
+    """Validate an atom validity mask and convert it to a boolean array."""
+
+    arr = np.asarray(raw_mask)
+    if arr.ndim == len(expected_shape) + 1 and arr.shape[0] == 1:
+        arr = arr[0]
+    if arr.shape != expected_shape:
+        msg = f"atom_mask must have shape {expected_shape}, got {arr.shape}"
+        raise ValueError(msg)
+    if arr.dtype == np.bool_:
+        return arr
+    if np.issubdtype(arr.dtype, np.number):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError("atom_mask values must be finite")
+        return arr > 0.5
+    msg = f"atom_mask must have boolean or numeric dtype, got {arr.dtype}"
+    raise ValueError(msg)
+
+
+def _resolve_bioemu2_layout(
+    coords: np.ndarray,
+    seq_len: int,
+    atom_layout: str,
+) -> tuple[str, np.ndarray]:
+    """Resolve explicit or automatic BioEmu-2 coordinate layout and squeeze batch 1."""
+
+    if atom_layout not in _VALID_BIOEMU2_LAYOUTS:
+        supported = ", ".join(sorted(_VALID_BIOEMU2_LAYOUTS))
+        msg = f"Unsupported atom_layout {atom_layout!r}. Expected one of: {supported}."
+        raise ValueError(msg)
+
+    if atom_layout == "atom37":
+        squeezed = coords[0] if coords.ndim == 4 and coords.shape[0] == 1 else coords
+        if squeezed.shape != (seq_len, 37, 3):
+            msg = (
+                f"atom_layout='atom37' requires shape ({seq_len}, 37, 3) or "
+                f"(1, {seq_len}, 37, 3), got {coords.shape}"
+            )
+            raise ValueError(msg)
+        return "atom37", squeezed
+
+    if atom_layout == "backbone":
+        squeezed = coords[0] if coords.ndim == 4 and coords.shape[0] == 1 else coords
+        if squeezed.shape != (seq_len, 4, 3):
+            msg = (
+                f"atom_layout='backbone' requires shape ({seq_len}, 4, 3) or "
+                f"(1, {seq_len}, 4, 3), got {coords.shape}"
+            )
+            raise ValueError(msg)
+        return "backbone", squeezed
+
+    if atom_layout == "heavy":
+        squeezed = coords[0] if coords.ndim == 3 and coords.shape[0] == 1 else coords
+        if squeezed.ndim != 2 or squeezed.shape[1] != 3:
+            msg = (
+                "atom_layout='heavy' requires shape (N, 3) or (1, N, 3), "
+                f"got {coords.shape}"
+            )
+            raise ValueError(msg)
+        return "heavy", squeezed
+
+    # Automatic dispatch based on rank and shape.
+    if coords.ndim == 4 and coords.shape[0] == 1:
+        if coords.shape[1:] == (seq_len, 37, 3):
+            return "atom37", coords[0]
+        if coords.shape[1:] == (seq_len, 4, 3):
+            return "backbone", coords[0]
+    elif coords.ndim == 3:
+        if coords.shape == (seq_len, 37, 3):
+            return "atom37", coords
+        if coords.shape == (seq_len, 4, 3):
+            return "backbone", coords
+        if coords.shape[0] == 1 and coords.shape[2] == 3:
+            return "heavy", coords[0]
+    elif coords.ndim == 2 and coords.shape[1] == 3:
+        return "heavy", coords
+
+    msg = (
+        f"Cannot infer atom_layout for sequence length {seq_len} from "
+        f"atom_positions shape {coords.shape}. Pass atom_layout explicitly."
+    )
+    raise ValueError(msg)
+
+
+def bioemu2_sample_to_structure(
+    sequence: str,
+    atom_positions: np.ndarray | Sequence[Any],
+    *,
+    atom_mask: np.ndarray | Sequence[Any] | None = None,
+    chain_id: str = "A",
+    atom_layout: BioEmu2AtomLayout = "auto",
+    start_resid: int = 1,
+    infer_bonds: bool = True,
+) -> Structure:
+    """Convert BioEmu-2 sampled coordinates into a native builder ``Structure``.
+
+    Supports BioEmu-2 flat heavy-atom arrays ``(N, 3)`` or ``(N_pad, 3)``,
+    AlphaFold-style ``atom37`` arrays ``(L, 37, 3)``, and backbone-only
+    ``(L, 4, 3)`` arrays with ``(N, CA, C, O)`` per residue.
+
+    Args:
+        sequence: Canonical single-chain one-letter amino acid sequence.
+        atom_positions: Sampled Cartesian coordinates in Angstrom matching
+            ``atom_layout``.
+        atom_mask: Optional boolean or 0/1 validity mask aligned with
+            ``atom_positions`` (without the trailing Cartesian axis).
+        chain_id: Single printable ASCII chain identifier. Defaults to ``"A"``.
+        atom_layout: Coordinate layout, one of ``"auto"``, ``"heavy"``,
+            ``"atom37"``, or ``"backbone"``.
+        start_resid: Starting 1-based residue number. Defaults to ``1``.
+        infer_bonds: If ``True``, populate covalent bonds via
+            ``Structure.infer_bonds()``.
+
+    Returns:
+        Populated ``Structure`` with canonical three-letter residue names,
+        heavy atoms, sequential serials, and optional inferred covalent bonds.
+
+    Raises:
+        ValueError: If ``sequence``, ``chain_id``, ``start_resid``,
+            ``atom_layout``, ``atom_positions``, or ``atom_mask`` is invalid or
+            contains non-finite coordinates.
+    """
+
+    clean_seq = validate_protein_sequence(sequence)
+    if not isinstance(chain_id, str) or len(chain_id) != 1 or not (32 <= ord(chain_id) <= 126):
+        msg = f"chain_id must be a single printable ASCII character, got {chain_id!r}"
+        raise ValueError(msg)
+    if (
+        isinstance(start_resid, (bool, np.bool_))
+        or not isinstance(start_resid, (int, np.integer))
+        or int(start_resid) < 1
+    ):
+        msg = f"start_resid must be an integer >= 1, got {start_resid!r}"
+        raise ValueError(msg)
+    resid_offset = int(start_resid)
+
+    raw_coords = np.asarray(atom_positions, dtype=np.float64)
+    resolved_layout, coords = _resolve_bioemu2_layout(raw_coords, len(clean_seq), atom_layout)
+    res_names = [LETTER_TO_RESNAME[letter] for letter in clean_seq]
+    residues: list[Residue] = []
+
+    if resolved_layout == "atom37":
+        mask = None if atom_mask is None else _coerce_bool_mask(atom_mask, (len(clean_seq), 37))
+        for res_idx, res_name in enumerate(res_names):
+            candidates = list(CANONICAL_HEAVY_ATOMS[res_name])
+            if (
+                res_idx == len(res_names) - 1
+                and mask is not None
+                and bool(mask[res_idx, _ATOM37_INDEX["OXT"]])
+            ):
+                candidates.append("OXT")
+            atoms: list[AtomRecord] = []
+            for atom_name in candidates:
+                slot = _ATOM37_INDEX[atom_name]
+                if mask is not None and not bool(mask[res_idx, slot]):
+                    continue
+                xyz = coords[res_idx, slot]
+                if not np.all(np.isfinite(xyz)):
+                    msg = f"Non-finite coordinate at residue {res_idx + 1} atom {atom_name!r}"
+                    raise ValueError(msg)
+                atoms.append(AtomRecord(name=atom_name, element=atom_name[0], position=xyz))
+            if not atoms:
+                msg = f"Residue {res_idx + 1} ({res_name}) has no valid atoms in atom_mask"
+                raise ValueError(msg)
+            residues.append(
+                Residue(
+                    name=res_name,
+                    resid=resid_offset + res_idx,
+                    chain_id=chain_id,
+                    atoms=atoms,
+                )
+            )
+    elif resolved_layout == "backbone":
+        mask = None if atom_mask is None else _coerce_bool_mask(atom_mask, (len(clean_seq), 4))
+        for res_idx, res_name in enumerate(res_names):
+            atoms = []
+            for slot, atom_name in enumerate(BACKBONE_ATOM_NAMES):
+                if mask is not None and not bool(mask[res_idx, slot]):
+                    continue
+                xyz = coords[res_idx, slot]
+                if not np.all(np.isfinite(xyz)):
+                    msg = f"Non-finite coordinate at residue {res_idx + 1} atom {atom_name!r}"
+                    raise ValueError(msg)
+                atoms.append(AtomRecord(name=atom_name, element=atom_name[0], position=xyz))
+            if not atoms:
+                msg = f"Residue {res_idx + 1} ({res_name}) has no valid atoms in atom_mask"
+                raise ValueError(msg)
+            residues.append(
+                Residue(
+                    name=res_name,
+                    resid=resid_offset + res_idx,
+                    chain_id=chain_id,
+                    atoms=atoms,
+                )
+            )
+    else:
+        expected_atoms = sum(len(CANONICAL_HEAVY_ATOMS[res_name]) for res_name in res_names)
+        if atom_mask is not None:
+            mask = _coerce_bool_mask(atom_mask, (coords.shape[0],))
+            real_count = int(np.count_nonzero(mask))
+            if real_count != expected_atoms:
+                msg = (
+                    f"atom_mask selects {real_count} atoms, expected {expected_atoms} "
+                    f"heavy atoms for sequence of length {len(clean_seq)}"
+                )
+                raise ValueError(msg)
+            real_coords = coords[mask]
+        else:
+            if coords.shape[0] < expected_atoms:
+                msg = (
+                    f"Expected at least {expected_atoms} heavy atoms for sequence of length "
+                    f"{len(clean_seq)}, got {coords.shape[0]}"
+                )
+                raise ValueError(msg)
+            real_coords = coords[:expected_atoms]
+
+        if not np.all(np.isfinite(real_coords)):
+            raise ValueError("BioEmu-2 heavy-atom coordinates must be finite")
+
+        offset = 0
+        for res_idx, res_name in enumerate(res_names):
+            atom_names = CANONICAL_HEAVY_ATOMS[res_name]
+            atoms = [
+                AtomRecord(
+                    name=atom_name,
+                    element=atom_name[0],
+                    position=real_coords[offset + local_idx],
+                )
+                for local_idx, atom_name in enumerate(atom_names)
+            ]
+            offset += len(atom_names)
+            residues.append(
+                Residue(
+                    name=res_name,
+                    resid=resid_offset + res_idx,
+                    chain_id=chain_id,
+                    atoms=atoms,
+                )
+            )
+
+    structure = Structure(
+        chains=[Chain(chain_id=chain_id, residues=residues)],
+        metadata={
+            "source": "bioemu2",
+            "sequence": clean_seq,
+            "atom_layout": resolved_layout,
+        },
+    )
+    structure.renumber_serials()
+    if infer_bonds:
+        structure.infer_bonds()
+    return structure
+
+
+def write_bioemu2_pdb(
+    sequence: str,
+    atom_positions: np.ndarray | Sequence[Any],
+    output_path: str | Path,
+    *,
+    atom_mask: np.ndarray | Sequence[Any] | None = None,
+    chain_id: str = "A",
+    atom_layout: BioEmu2AtomLayout = "auto",
+    start_resid: int = 1,
+    title: str = "BIOEMU2 MLX SAMPLE",
+) -> Path:
+    """Write a BioEmu-2 sampled conformation atomically to a clean PDB file.
+
+    The output PDB can be inspected directly or passed into ``prepare_pdb(...)``
+    for missing-atom reconstruction, protonation, solvation, and MD preparation.
+
+    Args:
+        sequence: Canonical single-chain one-letter amino acid sequence.
+        atom_positions: Sampled Cartesian coordinates in Angstrom matching
+            ``atom_layout``.
+        output_path: Destination ``.pdb`` file path.
+        atom_mask: Optional boolean or 0/1 validity mask aligned with
+            ``atom_positions``.
+        chain_id: Single printable ASCII chain identifier. Defaults to ``"A"``.
+        atom_layout: Coordinate layout, one of ``"auto"``, ``"heavy"``,
+            ``"atom37"``, or ``"backbone"``.
+        start_resid: Starting 1-based residue number. Defaults to ``1``.
+        title: Optional title text written to the PDB ``TITLE`` record.
+
+    Returns:
+        Destination ``Path`` after atomic replacement.
+
+    Raises:
+        ValueError: If coordinates are invalid, non-finite, or outside PDB
+            ``%8.3f`` fixed-column bounds ``[-999.999, 9999.999]``.
+    """
+
+    structure = bioemu2_sample_to_structure(
+        sequence,
+        atom_positions,
+        atom_mask=atom_mask,
+        chain_id=chain_id,
+        atom_layout=atom_layout,
+        start_resid=start_resid,
+        infer_bonds=False,
+    )
+    positions = structure.positions()
+    if np.any(positions < -999.999) or np.any(positions > 9999.999):
+        raise ValueError(
+            "Coordinates exceed fixed-column PDB %8.3f bounds [-999.999, 9999.999]."
+        )
+
+    clean_title = " ".join(title.splitlines()).strip()
+    body = structure.to_pdb_string()
+    pdb_text = f"TITLE     {clean_title[:70]:<70}\n{body}" if clean_title else body
+
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(pdb_text)
+            handle.flush()
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
