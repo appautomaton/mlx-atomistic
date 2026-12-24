@@ -66,6 +66,12 @@ class _ExactFP32Linear(nn.Module):
         self.bias = mx.zeros((out_features,), dtype=mx.float32)
 
     def __call__(self, x: mx.array) -> mx.array:
+        x_2d = mx.reshape(x, (-1, x.shape[-1]))
+        if x_2d.shape[0] == 1:
+            # Exact FP32 broadcast contraction avoids MLX 0.33.0's missing
+            # Metal gemv_t_outmask backward kernel when batch size is 1.
+            out_2d = mx.sum(x_2d[:, None, :] * self.weight[None, :, :], axis=-1) + self.bias
+            return mx.reshape(out_2d, (*x.shape[:-1], self.weight.shape[0]))
         return linear_fp32(x, self.weight) + self.bias
 
 
@@ -539,18 +545,32 @@ def _clip_and_validate_grads(
     if not bool(all_finite.item()) or not math.isfinite(max_abs_val):
         return grads, False
     if max_norm is not None and max_abs_val > 0.0:
-        inv_scale = mx.array(1.0 / max_abs_val, dtype=mx.float32)
+        total_elements = sum(int(leaf.size) for leaf in leaves)
+        if max_abs_val * math.sqrt(float(max(total_elements, 1))) <= max_norm:
+            return grads, True
+        scale_mx = mx.array(max_abs_val, dtype=mx.float32)
         sq_scaled = mx.array(0.0, dtype=mx.float32)
         for leaf in leaves:
-            scaled_leaf = leaf.astype(mx.float32) * inv_scale
+            scaled_leaf = leaf.astype(mx.float32) / scale_mx
             sq_scaled = sq_scaled + mx.sum(scaled_leaf * scaled_leaf)
         mx.eval(sq_scaled)
-        total_norm = max_abs_val * math.sqrt(max(float(sq_scaled.item()), 0.0))
-        if not math.isfinite(total_norm):
+        norm_scaled = math.sqrt(max(float(sq_scaled.item()), 0.0))
+        total_norm = max_abs_val * norm_scaled
+        if not math.isfinite(total_norm) or norm_scaled <= 0.0:
             return grads, False
         if total_norm > max_norm:
-            scale = mx.array(max_norm / total_norm, dtype=mx.float32)
-            grads = tree_map(lambda leaf: leaf * scale, grads)
+            factor = max_norm / total_norm
+            if factor < 1.0e-35:
+                # Divide by max_abs first so extreme finite gradients (e.g. 3e38)
+                # never underflow the scalar multiplier into float32 subnormals.
+                post_scale = mx.array(max_norm / norm_scaled, dtype=mx.float32)
+                grads = tree_map(
+                    lambda leaf: (leaf.astype(mx.float32) / scale_mx) * post_scale,
+                    grads,
+                )
+            else:
+                scale = mx.array(factor, dtype=mx.float32)
+                grads = tree_map(lambda leaf: leaf * scale, grads)
     return grads, True
 
 

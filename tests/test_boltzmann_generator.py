@@ -576,13 +576,28 @@ def test_boltzmann_p2_hardening_scale_clip_wrap_boundary_grads_and_high_energy()
     )
     assert int(np.sum(rew_boundary.counts)) == wrapped_f64.size
 
-    # 3. Large finite gradients (>1e19) clip cleanly without overflowing sq_norm to inf.
+    # 3. Large finite gradients (>1e19, up to 3e38) and float32 subnormals (1e-40)
+    #    both validate and clip cleanly with zero NaN or overflow.
     huge_grads = {"w": mx.array([3.0e25, 4.0e25], dtype=mx.float32)}
     clipped, ok = _clip_and_validate_grads(huge_grads, max_norm=10.0)
     assert ok is True
     mx.eval(clipped["w"])
     clipped_norm = float(np.linalg.norm(np.asarray(clipped["w"], dtype=np.float64)))
     assert clipped_norm == pytest.approx(10.0, rel=1e-5)
+
+    extreme_grads = {"w": mx.array([3.0e38, 0.0], dtype=mx.float32)}
+    clipped_ext, ok_ext = _clip_and_validate_grads(extreme_grads, max_norm=10.0)
+    assert ok_ext is True
+    mx.eval(clipped_ext["w"])
+    assert float(np.linalg.norm(np.asarray(clipped_ext["w"], dtype=np.float64))) == pytest.approx(
+        10.0, rel=1e-5
+    )
+
+    subnormal_grads = {"w": mx.array([1.0e-40, 0.0], dtype=mx.float32)}
+    clipped_sub, ok_sub = _clip_and_validate_grads(subnormal_grads, max_norm=10.0)
+    assert ok_sub is True
+    mx.eval(clipped_sub["w"])
+    assert np.all(np.isfinite(np.asarray(clipped_sub["w"], dtype=np.float64)))
 
     # 4. Reject boolean energies from energy_fn in reverse-KL training.
     flow_kl = RealNVPFlow(dim=2, n_layers=2, hidden_dim=8)
@@ -628,3 +643,60 @@ def test_boltzmann_p2_hardening_scale_clip_wrap_boundary_grads_and_high_energy()
     assert res.reweighted_free_energy[1, 1] == 0.0
     assert np.isnan(res.reweighted_free_energy[0, 0])
     assert res.counts[0, 0] == 2
+
+
+@pytest.mark.gpu
+def test_realnvp_metal_gpu_batch_size_one_and_single_point_grad() -> None:
+    """Guard against Metal gemv_t_outmask backward crash when batch size is 1."""
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    with mx.stream(mx.gpu):
+        flow = RealNVPFlow(
+            dim=2,
+            n_layers=8,
+            hidden_dim=16,
+            periodic_mask=(True, False),
+            seed=19,
+        )
+        rng = np.random.default_rng(19)
+        data = np.column_stack(
+            [
+                rng.uniform(-math.pi, math.pi, size=129),
+                rng.normal(0.0, 1.0, size=129),
+            ]
+        ).astype(np.float32)
+
+        # Forward-KL with N=129 and batch_size=128 exercises remainder batch size 1.
+        res_mle = train_boltzmann_generator(
+            flow,
+            data_samples=data,
+            mle_weight=1.0,
+            kl_weight=0.0,
+            lr=1e-3,
+            epochs=2,
+            batch_size=128,
+            seed=3,
+        )
+        assert np.all(np.isfinite(res_mle.loss_history))
+
+        # Reverse-KL with batch_size=1 exercises inverse backward at M=1.
+        res_kl = train_boltzmann_generator(
+            flow,
+            energy_fn=lambda xy: 0.5 * (1.0 - mx.cos(xy[:, 0])) + 0.5 * (xy[:, 1] ** 2),
+            mle_weight=0.0,
+            kl_weight=1.0,
+            lr=1e-3,
+            epochs=2,
+            batch_size=1,
+            n_kl_samples=1,
+            seed=5,
+        )
+        assert np.all(np.isfinite(res_kl.loss_history))
+
+        # Direct mx.grad(log_prob) on a single 1D point.
+        point = mx.array([0.4, -0.3], dtype=mx.float32)
+        grad_x = mx.grad(lambda u: flow.log_prob(u))(point)
+        mx.eval(grad_x)
+        assert grad_x.shape == (2,)
+        assert np.all(np.isfinite(np.asarray(grad_x, dtype=np.float64)))
