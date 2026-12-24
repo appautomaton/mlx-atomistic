@@ -290,7 +290,7 @@ class DistanceConstraints:
             ]
         )
 
-    def _small_cluster_position_step(
+    def _small_cluster_position_displacement(
         self,
         reference_positions: mx.array,
         predicted_positions: mx.array,
@@ -304,7 +304,7 @@ class DistanceConstraints:
             return None
         cluster_count = int(self._small_cluster_atoms.shape[0])
         if cluster_count == 0:
-            return predicted_positions
+            return mx.zeros_like(predicted_positions)
         if masses.shape != (predicted_positions.shape[0],):
             raise ValueError("masses must have shape (n_atoms,)")
         (deltas,) = _small_constraint_cluster_position_kernel()(
@@ -326,7 +326,27 @@ class DistanceConstraints:
             threadgroup=(min(256, cluster_count), 1, 1),
             init_value=0.0,
         )
-        return self._scatter_small_cluster_deltas(predicted_positions, deltas)
+        return self._scatter_small_cluster_deltas(
+            mx.zeros_like(predicted_positions),
+            deltas,
+        )
+
+    def _small_cluster_position_step(
+        self,
+        reference_positions: mx.array,
+        predicted_positions: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array | None:
+        displacement = self._small_cluster_position_displacement(
+            reference_positions,
+            predicted_positions,
+            masses,
+            cell,
+        )
+        if displacement is None:
+            return None
+        return predicted_positions + displacement
 
     def _small_cluster_velocities(
         self,
@@ -425,49 +445,37 @@ class DistanceConstraints:
     ) -> mx.array:
         """Apply a dynamics position step without constructing an error graph."""
 
-        reference = as_mx_array(reference_positions)
         predicted = as_mx_array(predicted_positions)
-        masses = as_mx_array(masses)
-        if self.pairs.shape[0] == 0:
-            return predicted
-        if reference.shape != predicted.shape:
-            raise ValueError("reference_positions and predicted_positions must match")
-        if self._max_pair_index >= predicted.shape[0]:
-            raise ValueError("constraint pair index outside positions")
-        clustered = self._small_cluster_position_step(
-            reference,
+        displacement = self._position_step_displacement(
+            reference_positions,
             predicted,
             masses,
             cell,
         )
-        if clustered is not None:
-            return clustered
-        return self._generic_position_step(
-            reference,
-            predicted,
-            masses,
-            cell,
-        )
+        return predicted + displacement
 
-    def _generic_position_step(
+    def _generic_position_step_displacement(
         self,
         reference: mx.array,
-        constrained: mx.array,
+        predicted: mx.array,
         masses: mx.array,
         cell: Cell | None,
     ) -> mx.array:
-        """Apply the graph-based SHAKE fallback without building an error graph."""
+        """Return graph-based SHAKE displacements relative to predicted bonds."""
 
         i = self.pairs[:, 0]
         j = self.pairs[:, 1]
         inverse_masses = 1.0 / masses
         reference_displacement = reference[i] - reference[j]
+        predicted_displacement = predicted[i] - predicted[j]
         if cell is not None:
             reference_displacement = cell.minimum_image(reference_displacement)
+            predicted_displacement = cell.minimum_image(predicted_displacement)
         inverse_mass_sum = inverse_masses[i] + inverse_masses[j]
         target_squared = self.distances * self.distances
+        delta = mx.zeros_like(predicted)
         for _ in range(self.max_iterations):
-            displacement = self._displacements(constrained, cell)
+            displacement = predicted_displacement + (delta[i] - delta[j])
             error_squared = target_squared - mx.sum(displacement * displacement, axis=-1)
             denominator = (
                 2.0
@@ -484,9 +492,25 @@ class DistanceConstraints:
             )
             multiplier = error_squared / safe_denominator
             correction = multiplier[:, None] * reference_displacement
-            constrained = constrained.at[i].add(inverse_masses[i, None] * correction)
-            constrained = constrained.at[j].add(-inverse_masses[j, None] * correction)
-        return constrained
+            delta = delta.at[i].add(inverse_masses[i, None] * correction)
+            delta = delta.at[j].add(-inverse_masses[j, None] * correction)
+        return delta
+
+    def _generic_position_step(
+        self,
+        reference: mx.array,
+        constrained: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        """Apply the graph-based SHAKE fallback without building an error graph."""
+
+        return constrained + self._generic_position_step_displacement(
+            reference,
+            constrained,
+            masses,
+            cell,
+        )
 
     def _position_step_displacement(
         self,
@@ -497,14 +521,31 @@ class DistanceConstraints:
     ) -> mx.array:
         """Return the SHAKE displacement of one dynamics step."""
 
+        reference = as_mx_array(reference_positions)
         predicted = as_mx_array(predicted_positions)
-        constrained = self._apply_position_step_unchecked(
-            reference_positions,
+        masses = as_mx_array(masses)
+        if self.pairs.shape[0] == 0:
+            return mx.zeros_like(predicted)
+        if reference.shape != predicted.shape:
+            msg = "reference_positions and predicted_positions must have matching shapes"
+            raise ValueError(msg)
+        if self._max_pair_index >= predicted.shape[0]:
+            msg = "constraint pair index outside positions"
+            raise ValueError(msg)
+        clustered = self._small_cluster_position_displacement(
+            reference,
             predicted,
             masses,
             cell,
         )
-        return constrained - predicted
+        if clustered is not None:
+            return clustered
+        return self._generic_position_step_displacement(
+            reference,
+            predicted,
+            masses,
+            cell,
+        )
 
     def apply_position_step(
         self,
@@ -515,30 +556,9 @@ class DistanceConstraints:
     ) -> tuple[mx.array, mx.array]:
         """Apply a SHAKE position step from a constrained reference geometry."""
 
-        reference = as_mx_array(reference_positions)
-        constrained = as_mx_array(predicted_positions)
-        masses = as_mx_array(masses)
-        if self.pairs.shape[0] == 0:
-            return constrained, self.max_error(constrained, cell)
-        if reference.shape != constrained.shape:
-            msg = "reference_positions and predicted_positions must have matching shapes"
-            raise ValueError(msg)
-        if self._max_pair_index >= constrained.shape[0]:
-            msg = "constraint pair index outside positions"
-            raise ValueError(msg)
-
-        clustered = self._small_cluster_position_step(
-            reference,
-            constrained,
-            masses,
-            cell,
-        )
-        if clustered is not None:
-            return clustered, self.max_error(clustered, cell)
-
-        constrained = self._generic_position_step(
-            reference,
-            constrained,
+        constrained = self._apply_position_step_unchecked(
+            reference_positions,
+            predicted_positions,
             masses,
             cell,
         )
@@ -590,13 +610,16 @@ class DistanceConstraints:
         unit = displacement / distances[:, None]
         weight_i = inverse_masses[i] / (inverse_masses[i] + inverse_masses[j])
         weight_j = inverse_masses[j] / (inverse_masses[i] + inverse_masses[j])
+        delta = mx.zeros_like(constrained)
         for _ in range(self.max_iterations):
-            relative_velocity = constrained[i] - constrained[j]
+            relative_velocity = (
+                (constrained[i] + delta[i]) - (constrained[j] + delta[j])
+            )
             relative_along_bond = mx.sum(relative_velocity * unit, axis=-1)
             correction = relative_along_bond[:, None] * unit
-            constrained = constrained.at[i].add(-weight_i[:, None] * correction)
-            constrained = constrained.at[j].add(weight_j[:, None] * correction)
-        return constrained
+            delta = delta.at[i].add(-weight_i[:, None] * correction)
+            delta = delta.at[j].add(weight_j[:, None] * correction)
+        return constrained + delta
 
 
 @dataclass(frozen=True)
@@ -675,7 +698,31 @@ class _ShakeClusterConstraints:
             scatter_atoms.append(center)
 
         pairs = np.asarray(pair_rows, dtype=np.int32).reshape((-1, 2))
+        center_atoms = cluster_atoms[:, 0]
+        safe_outer_atoms = np.where(
+            cluster_atoms[:, 1:] >= 0,
+            cluster_atoms[:, 1:],
+            cluster_atoms[:, :1],
+        )
+        active_outer_mask = (
+            peripheral_counts[:, None] > np.arange(3, dtype=np.int32)[None, :]
+        )
         object.__setattr__(self, "cluster_atoms", mx.array(cluster_atoms, dtype=mx.int32))
+        object.__setattr__(
+            self,
+            "_center_atoms",
+            mx.array(center_atoms, dtype=mx.int32),
+        )
+        object.__setattr__(
+            self,
+            "_safe_outer_atoms",
+            mx.array(safe_outer_atoms, dtype=mx.int32),
+        )
+        object.__setattr__(
+            self,
+            "_active_outer_mask",
+            mx.array(active_outer_mask, dtype=mx.bool_),
+        )
         object.__setattr__(
             self,
             "peripheral_counts",
@@ -833,6 +880,265 @@ class _ShakeClusterConstraints:
 
         return self._pair_constraints.apply_positions(positions, masses, cell)
 
+    def _reference_position_deltas(
+        self,
+        reference: mx.array,
+        predicted: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        """Solve coupled cluster SHAKE impulses with the same steps as Metal."""
+
+        if self.cluster_count == 0:
+            return mx.zeros((0, 4, 3), dtype=predicted.dtype)
+
+        def dot(left: mx.array, right: mx.array) -> mx.array:
+            return mx.sum(left * right, axis=-1, keepdims=True)
+
+        active_0 = self._active_outer_mask[:, 0:1]
+        active_1 = self._active_outer_mask[:, 1:2]
+        active_2 = self._active_outer_mask[:, 2:3]
+        active_masks = (active_0, active_1, active_2)
+
+        def cluster_bonds(positions: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+            center_pos = positions[self._center_atoms]
+            vectors = []
+            for slot, active_mask in enumerate(active_masks):
+                vector = center_pos - positions[self._safe_outer_atoms[:, slot]]
+                if cell is not None:
+                    vector = cell.minimum_image(vector)
+                vectors.append(mx.where(active_mask, vector, 0.0))
+            return vectors[0], vectors[1], vectors[2]
+
+        old_0, old_1, old_2 = cluster_bonds(reference)
+        new_0, new_1, new_2 = cluster_bonds(predicted)
+        inv_center = (1.0 / masses[self._center_atoms])[:, None]
+        inv_outer_0 = mx.where(
+            active_0,
+            (1.0 / masses[self._safe_outer_atoms[:, 0]])[:, None],
+            0.0,
+        )
+        inv_outer_1 = mx.where(
+            active_1,
+            (1.0 / masses[self._safe_outer_atoms[:, 1]])[:, None],
+            0.0,
+        )
+        inv_outer_2 = mx.where(
+            active_2,
+            (1.0 / masses[self._safe_outer_atoms[:, 2]])[:, None],
+            0.0,
+        )
+        target_squared = (self.distances * self.distances)[:, None]
+        exit_tolerance = 2.5e-7 * target_squared
+
+        multiplier_0 = mx.zeros_like(inv_center)
+        multiplier_1 = mx.zeros_like(inv_center)
+        multiplier_2 = mx.zeros_like(inv_center)
+        delta_center = mx.zeros_like(old_0)
+        delta_0 = mx.zeros_like(old_0)
+        delta_1 = mx.zeros_like(old_0)
+        delta_2 = mx.zeros_like(old_0)
+        still_active = mx.ones((self.cluster_count, 1), dtype=mx.bool_)
+
+        for _ in range(self.max_iterations):
+            bond_0 = mx.where(active_0, new_0 + (delta_center - delta_0), 0.0)
+            bond_1 = mx.where(active_1, new_1 + (delta_center - delta_1), 0.0)
+            bond_2 = mx.where(active_2, new_2 + (delta_center - delta_2), 0.0)
+            error_0 = mx.where(active_0, target_squared - dot(bond_0, bond_0), 0.0)
+            error_1 = mx.where(active_1, target_squared - dot(bond_1, bond_1), 0.0)
+            error_2 = mx.where(active_2, target_squared - dot(bond_2, bond_2), 0.0)
+            max_abs_error = mx.maximum(
+                mx.abs(error_0),
+                mx.maximum(mx.abs(error_1), mx.abs(error_2)),
+            )
+            still_active = still_active & (max_abs_error > exit_tolerance)
+
+            row_0 = mx.concatenate(
+                [
+                    mx.where(
+                        active_0,
+                        2.0 * (inv_center + inv_outer_0) * dot(bond_0, old_0),
+                        1.0,
+                    ),
+                    mx.where(active_1, 2.0 * inv_center * dot(bond_0, old_1), 0.0),
+                    mx.where(active_2, 2.0 * inv_center * dot(bond_0, old_2), 0.0),
+                ],
+                axis=-1,
+            )
+            row_1 = mx.concatenate(
+                [
+                    mx.where(active_1, 2.0 * inv_center * dot(bond_1, old_0), 0.0),
+                    mx.where(
+                        active_1,
+                        2.0 * (inv_center + inv_outer_1) * dot(bond_1, old_1),
+                        1.0,
+                    ),
+                    mx.where(active_2, 2.0 * inv_center * dot(bond_1, old_2), 0.0),
+                ],
+                axis=-1,
+            )
+            row_2 = mx.concatenate(
+                [
+                    mx.where(active_2, 2.0 * inv_center * dot(bond_2, old_0), 0.0),
+                    mx.where(active_2, 2.0 * inv_center * dot(bond_2, old_1), 0.0),
+                    mx.where(
+                        active_2,
+                        2.0 * (inv_center + inv_outer_2) * dot(bond_2, old_2),
+                        1.0,
+                    ),
+                ],
+                axis=-1,
+            )
+            cross_12 = _cross_vectors_mx(row_1, row_2)
+            determinant = dot(row_0, cross_12)
+            valid = mx.abs(determinant) > 1.0e-20
+            still_active = still_active & valid
+            safe_determinant = mx.where(valid, determinant, 1.0)
+            step = mx.where(
+                still_active,
+                (
+                    error_0 * cross_12
+                    + error_1 * _cross_vectors_mx(row_2, row_0)
+                    + error_2 * _cross_vectors_mx(row_0, row_1)
+                )
+                / safe_determinant,
+                0.0,
+            )
+            multiplier_0 = multiplier_0 + step[:, 0:1]
+            multiplier_1 = multiplier_1 + step[:, 1:2]
+            multiplier_2 = multiplier_2 + step[:, 2:3]
+            delta_center = inv_center * (
+                multiplier_0 * old_0 + multiplier_1 * old_1 + multiplier_2 * old_2
+            )
+            delta_0 = -inv_outer_0 * multiplier_0 * old_0
+            delta_1 = -inv_outer_1 * multiplier_1 * old_1
+            delta_2 = -inv_outer_2 * multiplier_2 * old_2
+
+        return mx.stack([delta_center, delta_0, delta_1, delta_2], axis=1)
+
+    def _reference_velocity_deltas(
+        self,
+        positions: mx.array,
+        velocities: mx.array,
+        masses: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        """Solve the coupled cluster velocity projection on CPU."""
+
+        if self.cluster_count == 0:
+            return mx.zeros((0, 4, 3), dtype=velocities.dtype)
+
+        def dot(left: mx.array, right: mx.array) -> mx.array:
+            return mx.sum(left * right, axis=-1, keepdims=True)
+
+        active_0 = self._active_outer_mask[:, 0:1]
+        active_1 = self._active_outer_mask[:, 1:2]
+        active_2 = self._active_outer_mask[:, 2:3]
+        center_pos = positions[self._center_atoms]
+        units = []
+        for slot, active_mask in enumerate((active_0, active_1, active_2)):
+            vector = center_pos - positions[self._safe_outer_atoms[:, slot]]
+            if cell is not None:
+                vector = cell.minimum_image(vector)
+            norm = mx.sqrt(mx.maximum(dot(vector, vector), 1.0e-20))
+            units.append(mx.where(active_mask, vector / norm, 0.0))
+        unit_0, unit_1, unit_2 = units
+
+        inv_center = (1.0 / masses[self._center_atoms])[:, None]
+        inv_outer_0 = mx.where(
+            active_0,
+            (1.0 / masses[self._safe_outer_atoms[:, 0]])[:, None],
+            0.0,
+        )
+        inv_outer_1 = mx.where(
+            active_1,
+            (1.0 / masses[self._safe_outer_atoms[:, 1]])[:, None],
+            0.0,
+        )
+        inv_outer_2 = mx.where(
+            active_2,
+            (1.0 / masses[self._safe_outer_atoms[:, 2]])[:, None],
+            0.0,
+        )
+        coupling_01 = inv_center * dot(unit_0, unit_1)
+        coupling_02 = inv_center * dot(unit_0, unit_2)
+        coupling_12 = inv_center * dot(unit_1, unit_2)
+        row_0 = mx.concatenate(
+            [
+                mx.where(active_0, inv_center + inv_outer_0, 1.0),
+                mx.where(active_1, coupling_01, 0.0),
+                mx.where(active_2, coupling_02, 0.0),
+            ],
+            axis=-1,
+        )
+        row_1 = mx.concatenate(
+            [
+                mx.where(active_1, coupling_01, 0.0),
+                mx.where(active_1, inv_center + inv_outer_1, 1.0),
+                mx.where(active_2, coupling_12, 0.0),
+            ],
+            axis=-1,
+        )
+        row_2 = mx.concatenate(
+            [
+                mx.where(active_2, coupling_02, 0.0),
+                mx.where(active_2, coupling_12, 0.0),
+                mx.where(active_2, inv_center + inv_outer_2, 1.0),
+            ],
+            axis=-1,
+        )
+        cross_12 = _cross_vectors_mx(row_1, row_2)
+        cross_20 = _cross_vectors_mx(row_2, row_0)
+        cross_01 = _cross_vectors_mx(row_0, row_1)
+        determinant = dot(row_0, cross_12)
+        valid = mx.abs(determinant) > 1.0e-20
+        safe_determinant = mx.where(valid, determinant, 1.0)
+
+        center_vel = velocities[self._center_atoms]
+        outer_vel_0 = velocities[self._safe_outer_atoms[:, 0]]
+        outer_vel_1 = velocities[self._safe_outer_atoms[:, 1]]
+        outer_vel_2 = velocities[self._safe_outer_atoms[:, 2]]
+
+        multipliers = mx.zeros((self.cluster_count, 3), dtype=velocities.dtype)
+        delta_center = mx.zeros_like(center_vel)
+        delta_0 = mx.zeros_like(center_vel)
+        delta_1 = mx.zeros_like(center_vel)
+        delta_2 = mx.zeros_like(center_vel)
+        # Two passes refine the 3x3 Cramer solve to FP32 machine precision.
+        for _ in range(2):
+            rel_0 = mx.where(
+                active_0,
+                dot((center_vel + delta_center) - (outer_vel_0 + delta_0), unit_0),
+                0.0,
+            )
+            rel_1 = mx.where(
+                active_1,
+                dot((center_vel + delta_center) - (outer_vel_1 + delta_1), unit_1),
+                0.0,
+            )
+            rel_2 = mx.where(
+                active_2,
+                dot((center_vel + delta_center) - (outer_vel_2 + delta_2), unit_2),
+                0.0,
+            )
+            step = mx.where(
+                valid,
+                (-rel_0 * cross_12 - rel_1 * cross_20 - rel_2 * cross_01)
+                / safe_determinant,
+                0.0,
+            )
+            multipliers = multipliers + step
+            delta_center = inv_center * (
+                multipliers[:, 0:1] * unit_0
+                + multipliers[:, 1:2] * unit_1
+                + multipliers[:, 2:3] * unit_2
+            )
+            delta_0 = -inv_outer_0 * multipliers[:, 0:1] * unit_0
+            delta_1 = -inv_outer_1 * multipliers[:, 1:2] * unit_1
+            delta_2 = -inv_outer_2 * multipliers[:, 2:3] * unit_2
+
+        return mx.stack([delta_center, delta_0, delta_1, delta_2], axis=1)
+
     def _project_position_step(
         self,
         reference_positions,
@@ -840,32 +1146,16 @@ class _ShakeClusterConstraints:
         masses,
         cell: Cell | None = None,
     ) -> tuple[mx.array, mx.array | None]:
-        """Project one dynamics step and preserve any fallback error result."""
+        """Project one dynamics step without building an error graph."""
 
-        reference = as_mx_array(reference_positions)
         predicted = as_mx_array(predicted_positions)
-        masses = as_mx_array(masses)
-        if self.cluster_count == 0:
-            return predicted, None
-        if reference.shape != predicted.shape:
-            msg = "reference_positions and predicted_positions must have matching shapes"
-            raise ValueError(msg)
-        if self._max_pair_index >= predicted.shape[0]:
-            msg = "SHAKE cluster atom index outside positions"
-            raise ValueError(msg)
-        if masses.shape != (predicted.shape[0],):
-            msg = "masses must have shape (n_particles,)"
-            raise ValueError(msg)
-        if not self._metal_compatible(cell):
-            return self._pair_constraints.apply_position_step(
-                reference,
-                predicted,
-                masses,
-                cell,
-            )
-        deltas = self._metal_position_deltas(reference, predicted, masses, cell)
-        constrained = self._scatter_deltas(predicted, deltas)
-        return constrained, None
+        displacement = self._position_step_displacement(
+            reference_positions,
+            predicted,
+            masses,
+            cell,
+        )
+        return predicted + displacement, None
 
     def apply_position_step(
         self,
@@ -874,7 +1164,7 @@ class _ShakeClusterConstraints:
         masses,
         cell: Cell | None = None,
     ) -> tuple[mx.array, mx.array]:
-        """Project one dynamics step with cluster-local Metal ownership."""
+        """Project one dynamics step with cluster-local impulse ownership."""
 
         constrained, fallback_error = self._project_position_step(
             reference_positions,
@@ -896,16 +1186,29 @@ class _ShakeClusterConstraints:
         masses,
         cell: Cell | None = None,
     ) -> mx.array:
-        """Return the SHAKE displacement of one dynamics step."""
+        """Return the SHAKE impulse displacement of one dynamics step."""
 
+        reference = as_mx_array(reference_positions)
         predicted = as_mx_array(predicted_positions)
-        constrained, _ = self._project_position_step(
-            reference_positions,
-            predicted,
-            masses,
-            cell,
+        masses = as_mx_array(masses)
+        if self.cluster_count == 0:
+            return mx.zeros_like(predicted)
+        if reference.shape != predicted.shape:
+            msg = "reference_positions and predicted_positions must have matching shapes"
+            raise ValueError(msg)
+        if self._max_pair_index >= predicted.shape[0]:
+            msg = "SHAKE cluster atom index outside positions"
+            raise ValueError(msg)
+        if masses.shape != (predicted.shape[0],):
+            msg = "masses must have shape (n_particles,)"
+            raise ValueError(msg)
+        solve = (
+            self._metal_position_deltas
+            if self._metal_compatible(cell)
+            else self._reference_position_deltas
         )
-        return constrained - predicted
+        deltas = solve(reference, predicted, masses, cell)
+        return self._scatter_deltas(mx.zeros_like(predicted), deltas)
 
     def apply_velocities(
         self,
@@ -930,14 +1233,12 @@ class _ShakeClusterConstraints:
         if masses.shape != (positions.shape[0],):
             msg = "masses must have shape (n_particles,)"
             raise ValueError(msg)
-        if not self._metal_compatible(cell):
-            return self._pair_constraints.apply_velocities(
-                positions,
-                velocities,
-                masses,
-                cell,
-            )
-        deltas = self._metal_velocity_deltas(positions, velocities, masses, cell)
+        solve = (
+            self._metal_velocity_deltas
+            if self._metal_compatible(cell)
+            else self._reference_velocity_deltas
+        )
+        deltas = solve(positions, velocities, masses, cell)
         return self._scatter_deltas(velocities, deltas)
 
 
@@ -1759,8 +2060,17 @@ class CompositeConstraints:
         if dense is not None:
             return dense
         displacement = mx.zeros_like(predicted)
-        cycles = 8 if self._requires_iteration else 1
-        for _ in range(cycles):
+        if not self._requires_iteration:
+            for constraint in self.constraints:
+                displacement = displacement + _constraint_step_displacement(
+                    constraint,
+                    reference,
+                    predicted,
+                    masses,
+                    cell,
+                )
+            return displacement
+        for _ in range(8):
             for constraint in self.constraints:
                 displacement = displacement + _constraint_step_displacement(
                     constraint,

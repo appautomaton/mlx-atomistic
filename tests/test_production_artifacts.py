@@ -1204,7 +1204,7 @@ def test_production_neighbor_manager_selects_and_pins_accelerated_pme_envelope(
         pinned_interaction32 is not None
         and pinned_interaction32.backend == "mlx_interaction32"
     )
-    assert npt is not None and npt.backend == "mlx_cell_pairs"
+    assert npt is not None and npt.backend == "mlx_interaction32"
     type_nbfix_term = SimpleNamespace(**{**vars(pme_term), "has_nbfix": True})
     selected_type_nbfix = runner._production_neighbor_manager(
         system,
@@ -1241,15 +1241,43 @@ def test_production_neighbor_manager_selects_and_pins_accelerated_pme_envelope(
             "pme_config": replace(pme_term.pme_config, assignment_order=4),
         }
     )
-    unpromoted_mid_system = SimpleNamespace(
+    mid_system = SimpleNamespace(
         cell=system.cell,
         positions=SimpleNamespace(ndim=2, shape=(47_116, 3)),
     )
+    mid_term = SimpleNamespace(
+        **{
+            **vars(pme_term),
+            "topology": Topology.from_sequences(n_atoms=47_116, eager_nonbonded_pair_limit=0),
+        }
+    )
     for candidate_system, candidate_term, skin in (
-        (system, nbfix_term, runner.GPCRMD_NEIGHBOR_SKIN),
         (system, order_four_term, runner.GPCRMD_NEIGHBOR_SKIN),
         (system, pme_term, 4.0),
-        (unpromoted_mid_system, pme_term, runner.GPCRMD_NEIGHBOR_SKIN),
+        (mid_system, mid_term, runner.GPCRMD_NEIGHBOR_SKIN),
+    ):
+        promoted = runner._production_neighbor_manager(
+            candidate_system,
+            (candidate_term,),
+            require_production=True,
+            fixed_cell=True,
+            neighbor_skin=skin,
+        )
+        assert promoted is not None and promoted.backend == "mlx_interaction32"
+    small_system = SimpleNamespace(
+        cell=system.cell,
+        positions=SimpleNamespace(ndim=2, shape=(1_500, 3)),
+    )
+    small_term = SimpleNamespace(
+        **{
+            **vars(pme_term),
+            "topology": Topology.from_sequences(n_atoms=1_500, eager_nonbonded_pair_limit=0),
+        }
+    )
+    for candidate_system, candidate_term, skin in (
+        (system, nbfix_term, runner.GPCRMD_NEIGHBOR_SKIN),
+        (small_system, small_term, runner.GPCRMD_NEIGHBOR_SKIN),
+        (system, pme_term, 0.0),
     ):
         fallback = runner._production_neighbor_manager(
             candidate_system,
@@ -1262,17 +1290,17 @@ def test_production_neighbor_manager_selects_and_pins_accelerated_pme_envelope(
     with pytest.raises(ValueError, match="outside the current production envelope"):
         runner._production_neighbor_manager(
             system,
-            (pme_term,),
+            (nbfix_term,),
             require_production=True,
-            fixed_cell=False,
+            fixed_cell=True,
             recorded_backend="mlx_cell_tiles",
         )
     with pytest.raises(ValueError, match="outside the current production envelope"):
         runner._production_neighbor_manager(
             system,
-            (pme_term,),
+            (nbfix_term,),
             require_production=True,
-            fixed_cell=False,
+            fixed_cell=True,
             recorded_backend="mlx_interaction32",
         )
 

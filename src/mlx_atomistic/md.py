@@ -85,6 +85,7 @@ from mlx_atomistic.nonbonded import (
     molecularly_strained_positions,
     normalize_molecule_ids,
 )
+from mlx_atomistic.pme import PMEPlanMismatchError
 from mlx_atomistic.runtime import (
     VIRIAL_SUPPORT_ANALYTIC,
     VIRIAL_SUPPORT_FINITE_DIFFERENCE_ORACLE,
@@ -2783,7 +2784,9 @@ def simulate_nve(
     runtime_sync = _RuntimeSyncRecorder()
     if force_terms is None:
         force_terms = LennardJonesPotential()
-    terms = _named_force_terms(force_terms)
+    raw_terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
+    bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
+    terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
     if config.pressure_diagnostics:
         _validate_pressure_virial_support(
@@ -3397,7 +3400,9 @@ def _simulate_nvt(
         thermostat = LangevinThermostat()
     if force_terms is None:
         force_terms = LennardJonesPotential()
-    terms = _named_force_terms(force_terms)
+    raw_terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
+    bound_terms = _auto_bind_pme_force_terms(raw_terms, cell)
+    terms = _named_force_terms(bound_terms)
     unnamed_terms = tuple(term for _, term in terms)
     if config.pressure_diagnostics:
         _validate_pressure_virial_support(
@@ -5689,21 +5694,33 @@ def _barostat_constraint_projection_required(
     return bool(np.any(labels[pairs[:, 0]] != labels[pairs[:, 1]]))
 
 
-def _cell_bound_force_terms(
+def _auto_bind_pme_force_terms(
     force_terms: tuple[ForceTerm, ...],
-    cell: Cell,
+    cell: Cell | None,
     *,
-    rebuild_plans: bool,
+    require_binder: bool = False,
+    rebuild_plans: bool = False,
 ) -> tuple[ForceTerm, ...]:
-    bound_terms = []
+    """Bind or refresh orthorhombic PME execution plans for periodic MD loops."""
+
+    if cell is None or not cell.is_orthorhombic:
+        return force_terms
+    bound_terms: list[ForceTerm] = []
+    rebindable_fields = {"cell_matrix", "real_cutoff", "device"}
     for term in force_terms:
         if getattr(term, "electrostatics", None) != "pme":
             bound_terms.append(term)
             continue
         binder = getattr(term, "bind_pme_plan", None)
         if not callable(binder):
-            msg = "PME force term does not expose bind_pme_plan"
-            raise TypeError(msg)
+            if require_binder:
+                msg = "PME force term does not expose bind_pme_plan"
+                raise TypeError(msg)
+            bound_terms.append(term)
+            continue
+        if getattr(term, "pme_config", None) is None:
+            bound_terms.append(term)
+            continue
         plan = getattr(term, "pme_plan", None)
         if plan is None:
             bound_terms.append(binder(cell))
@@ -5711,17 +5728,48 @@ def _cell_bound_force_terms(
         if rebuild_plans:
             rebuild = getattr(plan, "rebuild", None)
             if not callable(rebuild):
-                msg = "PME execution plan does not expose rebuild"
-                raise TypeError(msg)
-            bound_terms.append(binder(rebuild(cell=cell)))
+                if require_binder:
+                    msg = "PME execution plan does not expose rebuild"
+                    raise TypeError(msg)
+                bound_terms.append(binder(cell))
+            else:
+                bound_terms.append(binder(rebuild(cell=cell)))
             continue
-        plan.validate(
-            cell,
-            config=getattr(term, "pme_config", None),
-            coulomb_constant=float(getattr(term, "coulomb_constant", 1.0)),
-        )
+        validator = getattr(plan, "validate", None)
+        if not callable(validator):
+            bound_terms.append(term)
+            continue
+        try:
+            validator(
+                cell,
+                config=getattr(term, "pme_config", None),
+                coulomb_constant=float(getattr(term, "coulomb_constant", 1.0)),
+            )
+        except PMEPlanMismatchError as err:
+            if set(err.mismatches).issubset(rebindable_fields):
+                rebuild = getattr(plan, "rebuild", None)
+                if callable(rebuild):
+                    bound_terms.append(binder(rebuild(cell=cell)))
+                else:
+                    bound_terms.append(binder(cell))
+                continue
+            raise
         bound_terms.append(term)
     return tuple(bound_terms)
+
+
+def _cell_bound_force_terms(
+    force_terms: tuple[ForceTerm, ...],
+    cell: Cell,
+    *,
+    rebuild_plans: bool,
+) -> tuple[ForceTerm, ...]:
+    return _auto_bind_pme_force_terms(
+        force_terms,
+        cell,
+        require_binder=True,
+        rebuild_plans=rebuild_plans,
+    )
 
 
 def _pme_plan_fingerprints(

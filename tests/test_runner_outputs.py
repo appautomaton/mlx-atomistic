@@ -48,6 +48,7 @@ def test_run_mlx_optional_writer_dependency_error(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ):
+    from mlx_atomistic.io import read_dcd_frames
     from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
     from mlx_atomistic.prep.runner import run_mlx
     from mlx_atomistic.trajectory_adapters import OptionalTrajectoryDependencyError
@@ -62,11 +63,29 @@ def test_run_mlx_optional_writer_dependency_error(
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", blocked_import)
+
+    # Native streaming DCD succeeds without mdtraj.
+    dcd_path = tmp_path / "native.dcd"
+    run_mlx(
+        tmp_path,
+        out=tmp_path / "trajectory.npz",
+        dcd_out=dcd_path,
+        steps=2,
+        sample_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    dcd = read_dcd_frames(dcd_path)
+    assert dcd.n_atoms == prepared.atom_count
+    assert dcd.n_frames == 3
+
+    # XTC still relies on the optional mdtraj adapter.
     with pytest.raises(OptionalTrajectoryDependencyError, match="uv sync --extra viz"):
         run_mlx(
             tmp_path,
-            out=tmp_path / "trajectory.npz",
-            dcd_out=tmp_path / "trajectory.dcd",
+            out=tmp_path / "trajectory_xtc.npz",
+            xtc_out=tmp_path / "trajectory.xtc",
             steps=1,
             sample_interval=1,
             temperature=0.0,

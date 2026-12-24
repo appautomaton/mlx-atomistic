@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TextIO
 
 import numpy as np
 
@@ -1352,9 +1353,212 @@ def read_dcd_frames(path: str | Path) -> DCDTrajectory:
     )
 
 
+class ScalarLogReporter:
+    """Stream scalar thermodynamic diagnostics incrementally to CSV or JSONL.
+
+    Records one row per diagnostic event emitted by `simulate_nve`,
+    `simulate_nvt`, or `simulate_npt`, flushing to disk at ``flush_interval``
+    so long runs retain readable logs without buffering the whole trajectory.
+    """
+
+    CSV_FIELDS: tuple[str, ...] = (
+        "step",
+        "time",
+        "ensemble",
+        "potential_energy",
+        "kinetic_energy",
+        "total_energy",
+        "temperature",
+        "pressure",
+        "volume",
+        "pair_count",
+        "rebuild_count",
+        "constraint_max_error",
+    )
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        file_format: str | None = None,
+        flush_interval: int = 1,
+        append: bool = False,
+    ) -> None:
+        """Initialize an incremental scalar diagnostic reporter.
+
+        Args:
+            path: Destination ``.csv`` or ``.jsonl`` log file path.
+            file_format: Explicit output format, either ``"csv"`` or
+                ``"jsonl"``. Defaults to ``None``, which infers the format from
+                the path suffix.
+            flush_interval: Flush buffered rows every ``flush_interval``
+                written records. Defaults to ``1``.
+            append: When ``True``, append to an existing log file instead of
+                truncating it. Defaults to ``False``.
+
+        Raises:
+            ValueError: If ``file_format`` is unsupported or ``flush_interval``
+                is less than 1.
+        """
+
+        if flush_interval < 1:
+            msg = "flush_interval must be a positive integer"
+            raise ValueError(msg)
+        self._path = Path(path)
+        resolved_format = (
+            file_format.strip().lower()
+            if file_format is not None
+            else self._path.suffix.lower().lstrip(".")
+        )
+        if resolved_format == "ndjson":
+            resolved_format = "jsonl"
+        if resolved_format not in {"csv", "jsonl"}:
+            msg = f"unsupported scalar log format {resolved_format!r}, expected 'csv' or 'jsonl'"
+            raise ValueError(msg)
+        self._format = resolved_format
+        self._flush_interval = int(flush_interval)
+        self._append = bool(append)
+        self._record_count = 0
+        self._handle: TextIO | None = None
+        self._csv_writer: csv.DictWriter[str] | None = None
+        self._closed = False
+
+    @property
+    def path(self) -> Path:
+        """Destination path for the scalar log file."""
+
+        return self._path
+
+    @property
+    def file_format(self) -> str:
+        """Normalized output format, either ``'csv'`` or ``'jsonl'``."""
+
+        return self._format
+
+    @property
+    def record_count(self) -> int:
+        """Number of diagnostic records written so far."""
+
+        return self._record_count
+
+    @property
+    def closed(self) -> bool:
+        """Whether the reporter has been closed."""
+
+        return self._closed
+
+    def __enter__(self) -> ScalarLogReporter:
+        """Enter a context manager scope for automatic file finalization.
+
+        Returns:
+            This reporter instance.
+        """
+
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Flush and close the scalar log stream on context exit.
+
+        Args:
+            exc_type: Exception type if raised in the managed block.
+            exc: Exception instance if raised in the managed block.
+            tb: Traceback object if raised in the managed block.
+        """
+
+        del exc_type, exc, tb
+        self.close()
+
+    def _ensure_open(self) -> None:
+        if self._handle is not None:
+            return
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        write_header = True
+        if self._append and self._path.exists() and self._path.stat().st_size > 0:
+            write_header = False
+        mode = "a" if self._append else "w"
+        newline = "" if self._format == "csv" else None
+        self._handle = self._path.open(mode, encoding="utf-8", newline=newline)
+        if self._format == "csv":
+            self._csv_writer = csv.DictWriter(
+                self._handle,
+                fieldnames=list(self.CSV_FIELDS),
+            )
+            if write_header:
+                self._csv_writer.writeheader()
+                self._handle.flush()
+
+    def __call__(self, event: ReporterEvent) -> None:
+        """Consume a runtime reporter event and log ``"diagnostic"`` records.
+
+        Args:
+            event: Runtime event emitted by `simulate_nve`, `simulate_nvt`, or
+                `simulate_npt`.
+
+        Raises:
+            ValueError: If called after the reporter has been closed.
+        """
+
+        if event.event_type != "diagnostic":
+            return
+        if self._closed:
+            msg = "cannot write to a closed ScalarLogReporter"
+            raise ValueError(msg)
+        self._ensure_open()
+        volume = None if event.cell is None else _scalar_or_none(event.cell.volume)
+        record: dict[str, Any] = {
+            "step": int(event.step),
+            "time": float(event.time),
+            "ensemble": str(event.ensemble),
+            "potential_energy": _scalar_or_none(event.potential_energy),
+            "kinetic_energy": _scalar_or_none(event.kinetic_energy),
+            "total_energy": _scalar_or_none(event.total_energy),
+            "temperature": _scalar_or_none(event.temperature),
+            "pressure": _scalar_or_none(event.pressure),
+            "volume": volume,
+            "pair_count": _scalar_or_none(event.pair_count),
+            "rebuild_count": _scalar_or_none(event.rebuild_count),
+            "constraint_max_error": _scalar_or_none(event.constraint_max_error),
+        }
+        assert self._handle is not None
+        if self._format == "csv":
+            assert self._csv_writer is not None
+            self._csv_writer.writerow(record)
+        else:
+            if event.energy_by_term:
+                record["energy_by_term"] = {
+                    str(name): _scalar_or_none(val)
+                    for name, val in event.energy_by_term.items()
+                }
+            self._handle.write(json.dumps(record, sort_keys=True) + "\n")
+        self._record_count += 1
+        if self._record_count % self._flush_interval == 0:
+            self._handle.flush()
+
+    def flush(self) -> None:
+        """Flush buffered scalar log records to disk."""
+
+        if not self._closed and self._handle is not None:
+            self._handle.flush()
+
+    def close(self) -> None:
+        """Flush and close the underlying log file."""
+
+        if self._closed:
+            return
+        try:
+            if self._handle is not None:
+                self._handle.flush()
+                self._handle.close()
+                self._handle = None
+                self._csv_writer = None
+        finally:
+            self._closed = True
+
+
 __all__ = [
     "DCDTrajectory",
     "RuntimeTraceReporter",
+    "ScalarLogReporter",
     "SimulationCheckpoint",
     "StreamingDCDReporter",
     "TrajectoryRecord",
