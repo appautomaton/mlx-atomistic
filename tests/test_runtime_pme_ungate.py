@@ -19,7 +19,10 @@ from mlx_atomistic.md import (
     LangevinThermostat,
     MonteCarloBarostat,
     SimulationConfig,
+    SimulationState,
+    _attempt_barostat_move,
     _auto_bind_pme_force_terms,
+    _validate_dynamic_cell_cutoffs,
     simulate_npt,
     simulate_nve,
     simulate_nvt,
@@ -499,6 +502,117 @@ def test_ungated_interaction32_default_skin_and_fail_closed_rejections(
         system, (term_10,), fixed_cell=True, neighbor_skin=3.5
     )
 
+    # Term with cutoff=None returns False cleanly instead of raising TypeError.
+    monkeypatch.setattr(runner.mx, "default_device", lambda: "Device(gpu, 0)")
+    none_cutoff_term = SimpleNamespace(**{**vars(term_10), "cutoff": None})
+    assert not _production_accelerated_pme_eligible(
+        system, (none_cutoff_term,), fixed_cell=True, neighbor_skin=3.5
+    )
+
+
+def test_interaction32_small_box_fallback_and_npt_compression_safety(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mlx_atomistic.prep.runner as runner
+
+    monkeypatch.setattr(runner.mx, "default_device", lambda: "Device(gpu, 0)")
+
+    # 2,000-atom box with L=27 A and cutoff=9 + skin=5.5 (2*14.5 = 29 >= 27) falls back.
+    small_2k = SimpleNamespace(
+        cell=Cell.cubic(27.0),
+        positions=SimpleNamespace(ndim=2, shape=(2_000, 3)),
+    )
+    term_2k = _mock_gpu_pme_term(atom_count=2_000, cutoff=9.0)
+    mgr_2k = _production_neighbor_manager(small_2k, (term_2k,), require_production=True)
+    assert mgr_2k is not None
+    assert mgr_2k.backend == "mlx_cell_pairs"
+
+    # 5,000-atom box with L=36.8 A and cutoff=15 + skin=3.5 (2*18.5 = 37 >= 36.8) falls back.
+    small_5k = SimpleNamespace(
+        cell=Cell.cubic(36.8),
+        positions=SimpleNamespace(ndim=2, shape=(5_000, 3)),
+    )
+    term_5k = _mock_gpu_pme_term(atom_count=5_000, cutoff=15.0)
+    mgr_5k = _production_neighbor_manager(small_5k, (term_5k,), require_production=True)
+    assert mgr_5k is not None
+    assert mgr_5k.backend == "mlx_cell_pairs"
+
+    # Box L=30 A fits fixed-cell NVT (2*14.5=29 < 30) but falls back on NPT (29*1.10=31.9 >= 30).
+    margin_sys = SimpleNamespace(
+        cell=Cell.cubic(30.0),
+        positions=SimpleNamespace(ndim=2, shape=(3_000, 3)),
+    )
+    term_3k = _mock_gpu_pme_term(atom_count=3_000, cutoff=9.0)
+    mgr_nvt = _production_neighbor_manager(
+        margin_sys, (term_3k,), require_production=True, fixed_cell=True
+    )
+    mgr_npt = _production_neighbor_manager(
+        margin_sys, (term_3k,), require_production=True, fixed_cell=False
+    )
+    assert mgr_nvt is not None and mgr_nvt.backend == "mlx_interaction32"
+    assert mgr_npt is not None and mgr_npt.backend == "mlx_cell_pairs"
+
+    # Resuming an NPT checkpoint compressed inside the 1.10x startup margin remains valid.
+    mgr_npt_resume = _production_neighbor_manager(
+        margin_sys,
+        (term_3k,),
+        require_production=True,
+        fixed_cell=False,
+        recorded_backend="mlx_interaction32",
+    )
+    assert mgr_npt_resume is not None and mgr_npt_resume.backend == "mlx_interaction32"
+
+    # Dynamic-cell startup rejects Interaction32 when search_radius exceeds half-box.
+    bad_mgr = SimpleNamespace(backend="mlx_interaction32", cutoff=9.0, skin=5.5)
+    with pytest.raises(ValueError, match="search_radius"):
+        _validate_dynamic_cell_cutoffs((), Cell.cubic(28.0), neighbor_manager=bad_mgr)
+
+    # Mid-run NPT compression below 2*(cutoff + skin) gracefully rejects the proposal.
+    cell, positions, velocities, masses, unbound_term = _tiny_pme_setup(30.0)
+    bound_term = unbound_term.bind_pme_plan(cell)
+    state = SimulationState(
+        positions=positions,
+        velocities=velocities,
+        masses=masses,
+        forces=mx.zeros_like(positions),
+        step=0,
+        time=0.0,
+    )
+    near_wall_mgr = SimpleNamespace(
+        backend="mlx_interaction32",
+        cutoff=6.0,
+        skin=8.8,
+        cell=cell,
+        neighbor_list=object(),
+    )
+
+    class _ShrinkRng:
+        def uniform(self, low: float, high: float) -> float:
+            del high
+            return low
+
+        def random(self) -> float:
+            return 0.0
+
+    new_state, new_cell, _, accepted, proposal = _attempt_barostat_move(
+        state,
+        (bound_term,),
+        cell,
+        current_energy=mx.array(0.0, dtype=mx.float32),
+        barostat=MonteCarloBarostat(pressure=1.0e-4, temperature=300.0, interval=1, seed=1),
+        rng=_ShrinkRng(),
+        volume_step=0.20 * float(np.asarray(cell.volume)),
+        constraints=None,
+        boltzmann_constant=0.008314462618,
+        neighbor_manager=near_wall_mgr,
+        molecule_ids=np.asarray([0, 1, 2, 3], dtype=np.int32),
+    )
+    assert accepted is False
+    assert new_state is state
+    assert new_cell is cell
+    assert proposal.delta_energy is None
+    assert proposal.log_acceptance is None
+
 
 def test_run_mlx_streams_dcd_and_scalar_logs_without_ram_accumulation(tmp_path: Path):
     prepared = _tiny_periodic_prepared_system(npt=False)
@@ -627,8 +741,318 @@ def test_run_mlx_npt_streams_dcd_and_preserves_checkpoint_resume(tmp_path: Path)
     assert all(row["ensemble"] == "npt" for row in rows)
 
 
-def test_scalar_log_reporter_validation(tmp_path: Path):
+def test_scalar_log_reporter_validation_and_append(tmp_path: Path):
     with pytest.raises(ValueError, match="unsupported scalar log format"):
         ScalarLogReporter(tmp_path / "bad.txt")
     with pytest.raises(ValueError, match="positive integer"):
         ScalarLogReporter(tmp_path / "good.csv", flush_interval=0)
+
+    # Verify append=True for both CSV (single header) and JSONL across two segments.
+    cell, positions, velocities, masses, term = _tiny_pme_setup(14.0)
+    csv_path = tmp_path / "appended.csv"
+    jsonl_path = tmp_path / "appended.jsonl"
+    cfg1 = SimulationConfig(
+        dt=0.001,
+        steps=2,
+        sample_interval=2,
+        diagnostic_interval=2,
+        pressure_diagnostics=False,
+    )
+    with (
+        ScalarLogReporter(csv_path, append=False) as csv_rep1,
+        ScalarLogReporter(jsonl_path, append=False) as jsonl_rep1,
+    ):
+        res1 = simulate_nvt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=(term,),
+            neighbor_manager=NeighborListManager(
+                cell, cutoff=6.0, skin=1.0, backend="mlx_cell_pairs"
+            ),
+            config=cfg1,
+            thermostat=LangevinThermostat(temperature=300.0, friction=1.0, seed=5),
+            reporters=(csv_rep1, jsonl_rep1),
+        )
+    cfg2 = replace(cfg1, initial_step=2, initial_time=0.002)
+    with (
+        ScalarLogReporter(csv_path, append=True) as csv_rep2,
+        ScalarLogReporter(jsonl_path, append=True) as jsonl_rep2,
+    ):
+        simulate_nvt(
+            res1.final_state.positions,
+            res1.final_state.velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=(term,),
+            neighbor_manager=NeighborListManager(
+                cell, cutoff=6.0, skin=1.0, backend="mlx_cell_pairs"
+            ),
+            config=cfg2,
+            thermostat=LangevinThermostat(
+                temperature=300.0,
+                friction=1.0,
+                seed=5,
+                rng_step_offset=2,
+            ),
+            reporters=(csv_rep2, jsonl_rep2),
+        )
+    csv_lines = csv_path.read_text(encoding="utf-8").splitlines()
+    assert csv_lines[0].startswith("step,")
+    assert sum(1 for line in csv_lines if line.startswith("step,")) == 1
+    with csv_path.open("r", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [int(row["step"]) for row in rows] == [0, 2, 2, 4]
+    jsonl_rows = [json.loads(line) for line in jsonl_path.read_text(encoding="utf-8").splitlines()]
+    assert [row["step"] for row in jsonl_rows] == [0, 2, 2, 4]
+
+
+def test_run_mlx_resume_fails_closed_on_existing_stream_outputs(tmp_path: Path):
+    prepared = _tiny_periodic_prepared_system(npt=False)
+    prepared_dir = tmp_path / "prepared"
+    save_prepared_system(prepared, prepared_dir)
+
+    ckpt_path = tmp_path / "stage1.ckpt.npz"
+    dcd_path = tmp_path / "stage1.dcd"
+    log_path = tmp_path / "stage1.csv"
+    run_mlx(
+        prepared_dir,
+        out=tmp_path / "stage1.npz",
+        dcd_out=dcd_path,
+        thermo_log_out=log_path,
+        checkpoint_out=ckpt_path,
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        dt=0.001,
+        temperature=300.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=True,
+    )
+    original_dcd_bytes = dcd_path.read_bytes()
+    original_log_text = log_path.read_text(encoding="utf-8")
+
+    with pytest.raises(ValueError, match="cannot overwrite existing dcd_out"):
+        run_mlx(
+            prepared_dir,
+            out=tmp_path / "stage2a.npz",
+            dcd_out=dcd_path,
+            resume_checkpoint=ckpt_path,
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            dt=0.001,
+            temperature=300.0,
+            require_production=True,
+        )
+    with pytest.raises(ValueError, match="cannot overwrite existing thermo_log_out"):
+        run_mlx(
+            prepared_dir,
+            out=tmp_path / "stage2b.npz",
+            thermo_log_out=log_path,
+            resume_checkpoint=ckpt_path,
+            steps=2,
+            sample_interval=1,
+            diagnostic_interval=1,
+            dt=0.001,
+            temperature=300.0,
+            require_production=True,
+        )
+    assert dcd_path.read_bytes() == original_dcd_bytes
+    assert log_path.read_text(encoding="utf-8") == original_log_text
+
+
+def test_run_mlx_streaming_dcd_handles_virtual_sites_real_atom_count(tmp_path: Path):
+    positions = np.asarray(
+        [
+            [0.0, 0.0, 0.0],
+            [0.75695, 0.58588, 0.0],
+            [-0.75695, 0.58588, 0.0],
+            [0.0, 0.125, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    metadata = PreparedSystemMetadata(
+        artifact_version=ARTIFACT_VERSION,
+        created_at="test",
+        source={"kind": "unit_test_tip4p"},
+        selections={"atom_count": 4},
+        units={
+            "coordinates": "angstrom",
+            "length": "angstrom",
+            "mass": "dalton",
+            "charge": "elementary_charge",
+            "energy": "kilojoule_per_mole",
+            "time": "picosecond",
+            "temperature": "kelvin",
+        },
+        parameter_source="tip4p_ew_test",
+        compatibility_report={
+            "engine": "mlx_atomistic",
+            "production_force_field": False,
+            "supported_terms": ["virtual_site", "nonbonded_lj_coulomb"],
+            "required_terms": ["virtual_site", "nonbonded_lj_coulomb"],
+            "unsupported_terms": [],
+            "rejected_terms": [],
+            "virtual_sites_present": True,
+            "water_model": "tip4p_ew",
+            "term_counts": {"virtual_site": 1},
+        },
+    )
+    prepared = PreparedSystem(
+        metadata=metadata,
+        symbols=np.asarray(["O", "H", "H", "M"], dtype=str),
+        atom_names=np.asarray(["O", "H1", "H2", "M"], dtype=str),
+        atom_types=np.asarray(["OW", "HW", "HW", "MW"], dtype=str),
+        residue_names=np.asarray(["WAT", "WAT", "WAT", "WAT"], dtype=str),
+        residue_ids=np.asarray([1, 1, 1, 1], dtype=np.int32),
+        chain_ids=np.asarray(["A", "A", "A", "A"], dtype=str),
+        positions=positions,
+        velocities=np.zeros_like(positions, dtype=np.float32),
+        masses=np.asarray([15.999, 1.008, 1.008, 0.0], dtype=np.float32),
+        charges=np.asarray([0.0, 0.52422, 0.52422, -1.04844], dtype=np.float32),
+        sigma=np.asarray([3.16435, 1.0, 1.0, 1.0], dtype=np.float32),
+        epsilon=np.asarray([0.680946, 0.0, 0.0, 0.0], dtype=np.float32),
+        bonds=empty_indices(2),
+        bond_k=np.asarray([], dtype=np.float32),
+        bond_length=np.asarray([], dtype=np.float32),
+        angles=empty_indices(3),
+        angle_k=np.asarray([], dtype=np.float32),
+        angle_theta=np.asarray([], dtype=np.float32),
+        dihedrals=empty_indices(4),
+        dihedral_k=np.asarray([], dtype=np.float32),
+        dihedral_periodicity=np.asarray([], dtype=np.float32),
+        dihedral_phase=np.asarray([], dtype=np.float32),
+        nonbonded_pairs=empty_indices(2),
+        ligand_mask=np.zeros((4,), dtype=bool),
+        receptor_mask=np.zeros((4,), dtype=bool),
+        restraint_mask=np.zeros((4,), dtype=bool),
+        reference_positions=positions.copy(),
+        virtual_site_parent_atoms=np.asarray([[0, 1, 2, 3]], dtype=np.int32),
+        virtual_site_weights=np.asarray(
+            [[0.78664654, 0.10667673, 0.10667673, 0.0]],
+            dtype=np.float32,
+        ),
+        virtual_site_types=np.asarray(["tip4p_ew"], dtype=str),
+    )
+    prepared_dir = tmp_path / "tip4p"
+    save_prepared_system(prepared, prepared_dir)
+    dcd_path = tmp_path / "tip4p.dcd"
+    run_mlx(
+        prepared_dir,
+        out=tmp_path / "tip4p.npz",
+        dcd_out=dcd_path,
+        steps=2,
+        sample_interval=1,
+        dt=0.001,
+        temperature=300.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=False,
+    )
+    dcd = read_dcd_frames(dcd_path)
+    assert dcd.n_frames == 3
+    assert dcd.n_atoms == 3
+
+
+def test_run_mlx_npt_without_bound_pme_plan_guards_non_analytic_virial_terms(tmp_path: Path):
+    base = _tiny_periodic_prepared_system(npt=True)
+    # Remove PME config arrays so bound_pme_plan is False, and enable positional restraints.
+    cutoff_npt = replace(
+        base,
+        restraint_mask=np.asarray([True, False, False, False, False, False], dtype=bool),
+        pme_mesh_shape=np.asarray([], dtype=np.int32),
+        pme_alpha=np.asarray([], dtype=np.float32),
+        pme_real_cutoff=np.asarray([], dtype=np.float32),
+        pme_assignment_order=np.asarray([], dtype=np.int32),
+        pme_charge_tolerance=np.asarray([], dtype=np.float32),
+        pme_deconvolve_assignment=np.asarray([], dtype=bool),
+        pme_background_policy=np.asarray([], dtype=str),
+        metadata=replace(
+            base.metadata,
+            pme_config={},
+            compatibility_report={
+                **base.metadata.compatibility_report,
+                "production_force_field": False,
+                "supported_terms": [
+                    "harmonic_bond",
+                    "harmonic_angle",
+                    "nonbonded_lj_coulomb",
+                    "nonbonded_exception",
+                    "distance_constraint",
+                    "positional_restraint",
+                    "water",
+                ],
+                "required_terms": [
+                    "harmonic_bond",
+                    "harmonic_angle",
+                    "nonbonded_lj_coulomb",
+                    "nonbonded_exception",
+                    "distance_constraint",
+                    "positional_restraint",
+                    "water",
+                ],
+            },
+        ),
+    )
+    out_npz = tmp_path / "cutoff_npt.npz"
+    run_mlx(
+        cutoff_npt,
+        out=out_npz,
+        steps=2,
+        sample_interval=2,
+        diagnostic_interval=2,
+        barostat_interval=2,
+        restraint_k=5.0,
+        dt=0.001,
+        temperature=300.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=False,
+    )
+    rec = load_npz_trajectory(out_npz)
+    assert rec.metadata["pressure_diagnostics"] is False
+    assert rec.metadata["pressure_diagnostics_reason"] == (
+        "disabled_unsupported_analytic_virial_terms"
+    )
+
+
+def test_run_mlx_non_production_eager_pme_npt_disables_analytic_pressure(tmp_path: Path):
+    base = _tiny_periodic_prepared_system(npt=True)
+    out_npz = tmp_path / "eager_pme_npt.npz"
+    run_mlx(
+        base,
+        out=out_npz,
+        steps=2,
+        sample_interval=2,
+        diagnostic_interval=2,
+        barostat_interval=2,
+        restraint_k=0.0,
+        dt=0.001,
+        temperature=300.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=False,
+    )
+    rec = load_npz_trajectory(out_npz)
+    assert rec.metadata["pressure_diagnostics"] is False
+    assert rec.metadata["pressure_diagnostics_reason"] == "disabled_pme_without_compact_pairs"
+
+
+def test_settle_metal_compatible_requires_float32_arrays(monkeypatch: pytest.MonkeyPatch):
+    import mlx_atomistic.constraints as constraints_mod
+
+    settle = constraints_mod.SettleWaterConstraints(
+        waters=np.asarray([[0, 1, 2]], dtype=np.int32),
+        oh_distance=0.9572,
+        hh_distance=1.5139,
+    )
+    monkeypatch.setattr(constraints_mod.mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(constraints_mod.mx, "default_device", lambda: "Device(gpu, 0)")
+    assert settle._metal_compatible(None) is False
+    f32 = mx.zeros((3, 3), dtype=mx.float32)
+    f16 = mx.zeros((3, 3), dtype=mx.float16)
+    assert settle._metal_compatible(None, f32) is True
+    assert settle._metal_compatible(None, f32, f16) is False

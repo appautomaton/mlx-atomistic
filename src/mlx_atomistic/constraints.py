@@ -771,11 +771,13 @@ class _ShakeClusterConstraints:
 
         return int(self.cluster_atoms.shape[0])
 
-    def _metal_compatible(self, cell: Cell | None) -> bool:
+    def _metal_compatible(self, cell: Cell | None, *arrays: mx.array) -> bool:
         return bool(
-            mx.metal.is_available()
+            bool(arrays)
+            and mx.metal.is_available()
             and "gpu" in str(mx.default_device()).lower()
             and (cell is None or cell.is_orthorhombic)
+            and all(values.dtype == mx.float32 for values in arrays)
         )
 
     def _box(self, cell: Cell | None) -> mx.array:
@@ -1204,7 +1206,7 @@ class _ShakeClusterConstraints:
             raise ValueError(msg)
         solve = (
             self._metal_position_deltas
-            if self._metal_compatible(cell)
+            if self._metal_compatible(cell, reference, predicted, masses)
             else self._reference_position_deltas
         )
         deltas = solve(reference, predicted, masses, cell)
@@ -1235,7 +1237,7 @@ class _ShakeClusterConstraints:
             raise ValueError(msg)
         solve = (
             self._metal_velocity_deltas
-            if self._metal_compatible(cell)
+            if self._metal_compatible(cell, positions, velocities, masses)
             else self._reference_velocity_deltas
         )
         deltas = solve(positions, velocities, masses, cell)
@@ -1321,12 +1323,14 @@ class SettleWaterConstraints:
         object.__setattr__(self, "_params_cache", {})
         object.__setattr__(self, "_unit_box_cache", {})
 
-    def _metal_compatible(self, cell: Cell | None) -> bool:
+    def _metal_compatible(self, cell: Cell | None, *arrays: mx.array) -> bool:
         return bool(
-            self._disjoint_waters
+            bool(arrays)
+            and self._disjoint_waters
             and mx.metal.is_available()
             and "gpu" in str(mx.default_device()).lower()
             and (cell is None or cell.is_orthorhombic)
+            and all(values.dtype == mx.float32 for values in arrays)
         )
 
     def _box(self, cell: Cell | None) -> mx.array:
@@ -1535,7 +1539,7 @@ class SettleWaterConstraints:
             raise ValueError(msg)
         solve = (
             self._metal_position_deltas
-            if self._metal_compatible(cell)
+            if self._metal_compatible(cell, reference, predicted, masses)
             else self._reference_position_deltas
         )
         deltas = solve(reference, predicted, masses, cell)
@@ -1652,7 +1656,7 @@ class SettleWaterConstraints:
             msg = "masses must have shape (n_particles,)"
             raise ValueError(msg)
 
-        if self._metal_compatible(cell):
+        if self._metal_compatible(cell, positions, constrained, masses):
             deltas = self._metal_velocity_deltas(positions, constrained, masses, cell)
             return self._scatter_deltas(constrained, deltas)
 

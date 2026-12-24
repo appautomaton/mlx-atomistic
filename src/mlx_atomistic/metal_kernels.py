@@ -5588,7 +5588,6 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
         float3(0.0f)
     };
     float inverse_outer[3] = {0.0f, 0.0f, 0.0f};
-    float relative[3] = {0.0f, 0.0f, 0.0f};
     for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
         int outer_atom = cluster_atoms[4 * cluster + peripheral + 1];
         float3 displacement = constraint_minimum_image(
@@ -5600,10 +5599,6 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
         unit[peripheral] = constraint_safe_normalize(displacement);
         outer_velocity[peripheral] = constraint_load3(velocities, outer_atom);
         inverse_outer[peripheral] = 1.0f / masses[outer_atom];
-        relative[peripheral] = dot(
-            center_velocity - outer_velocity[peripheral],
-            unit[peripheral]
-        );
     }
 
     float coupling_01 = inverse_center * dot(unit[0], unit[1]);
@@ -5624,32 +5619,53 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
         peripheral_count > 2 ? coupling_12 : 0.0f,
         peripheral_count > 2 ? inverse_center + inverse_outer[2] : 1.0f
     );
-    float3 rhs = -float3(relative[0], relative[1], relative[2]);
     float3 cross_12 = cross(row_1, row_2);
+    float3 cross_20 = cross(row_2, row_0);
+    float3 cross_01 = cross(row_0, row_1);
     float determinant = dot(row_0, cross_12);
-    float safe_determinant = fabs(determinant) > 1.0e-20f ? determinant : 1.0f;
-    float3 multipliers = (
-        rhs.x * cross_12
-        + rhs.y * cross(row_2, row_0)
-        + rhs.z * cross(row_0, row_1)
-    ) / safe_determinant;
+    bool valid = fabs(determinant) > 1.0e-20f;
+    float safe_determinant = valid ? determinant : 1.0f;
 
+    // Two residual refinement passes match the CPU coupled 3x3 velocity solve.
+    float3 multipliers = float3(0.0f);
     float3 center_delta = float3(0.0f);
-    for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
-        center_delta += inverse_center * multipliers[peripheral] * unit[peripheral];
+    float3 outer_delta[3] = {
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f)
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        float rel[3] = {0.0f, 0.0f, 0.0f};
+        for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
+            rel[peripheral] = dot(
+                (center_velocity + center_delta)
+                    - (outer_velocity[peripheral] + outer_delta[peripheral]),
+                unit[peripheral]
+            );
+        }
+        float3 step = valid
+            ? (-rel[0] * cross_12 - rel[1] * cross_20 - rel[2] * cross_01)
+                / safe_determinant
+            : float3(0.0f);
+        multipliers += step;
+        center_delta = float3(0.0f);
+        for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
+            center_delta += inverse_center * multipliers[peripheral] * unit[peripheral];
+            outer_delta[peripheral] =
+                -inverse_outer[peripheral] * multipliers[peripheral] * unit[peripheral];
+        }
     }
+
     uint center_output = 12 * cluster;
     deltas[center_output + 0] = center_delta.x;
     deltas[center_output + 1] = center_delta.y;
     deltas[center_output + 2] = center_delta.z;
     for (int peripheral = 0; peripheral < 3; peripheral++) {
         uint output = center_output + 3 * (peripheral + 1);
-        float3 outer_delta = peripheral < peripheral_count
-            ? -inverse_outer[peripheral] * multipliers[peripheral] * unit[peripheral]
-            : float3(0.0f);
-        deltas[output + 0] = outer_delta.x;
-        deltas[output + 1] = outer_delta.y;
-        deltas[output + 2] = outer_delta.z;
+        float3 od = peripheral < peripheral_count ? outer_delta[peripheral] : float3(0.0f);
+        deltas[output + 0] = od.x;
+        deltas[output + 1] = od.y;
+        deltas[output + 2] = od.z;
     }
 """
 

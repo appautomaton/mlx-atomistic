@@ -658,18 +658,45 @@ def test_shake_clusters_degenerate_reference_stays_finite():
 
 
 @pytest.mark.gpu
-def test_shake_and_small_cluster_metal_kernels_match_cpu_impulse_accuracy():
-    """Verify Metal impulse-form SHAKE and small-cluster kernels match CPU."""
+@pytest.mark.parametrize("n_clusters", [1, 3, 10])
+def test_shake_and_small_cluster_metal_kernels_match_cpu_impulse_accuracy(n_clusters: int):
+    """Verify Metal impulse-form SHAKE and small-cluster kernels match CPU across buffer sizes."""
 
     if not mx.metal.is_available():
         pytest.skip("Metal backend unavailable")
 
-    reference, cluster_atoms, peripheral_counts, distances, masses = _mixed_xh_clusters()
-    rng = np.random.default_rng(101)
+    base_ref, base_ca, base_pc, base_dist, base_m = _mixed_xh_clusters()
+    ref_blocks: list[np.ndarray] = []
+    ca_blocks: list[np.ndarray] = []
+    pc_blocks: list[int] = []
+    dist_blocks: list[float] = []
+    mass_blocks: list[np.ndarray] = []
+    atom_offset = 0
+    for idx in range(n_clusters):
+        src = idx % 3
+        n_outer = int(base_pc[src])
+        src_atoms = base_ca[src, : n_outer + 1]
+        coords = base_ref[src_atoms] + np.asarray([3.5 * idx, 0.0, 0.0], dtype=np.float32)
+        ref_blocks.append(coords)
+        row = np.full((4,), -1, dtype=np.int32)
+        row[: n_outer + 1] = np.arange(atom_offset, atom_offset + n_outer + 1, dtype=np.int32)
+        ca_blocks.append(row)
+        pc_blocks.append(n_outer)
+        dist_blocks.append(float(base_dist[src]))
+        mass_blocks.append(base_m[src_atoms])
+        atom_offset += n_outer + 1
+
+    reference = np.concatenate(ref_blocks, axis=0)
+    cluster_atoms = np.stack(ca_blocks, axis=0)
+    peripheral_counts = np.asarray(pc_blocks, dtype=np.int32)
+    distances = np.asarray(dist_blocks, dtype=np.float32)
+    masses = np.concatenate(mass_blocks, axis=0)
+
+    rng = np.random.default_rng(101 + n_clusters)
     shift = np.asarray([1000.0, -2500.0, 4000.0], dtype=np.float32)
     predicted = reference + rng.normal(scale=0.015, size=reference.shape).astype(np.float32)
     velocities = rng.normal(scale=5.0, size=reference.shape).astype(np.float32)
-    cell = Cell.orthorhombic([16.0, 17.0, 18.0])
+    cell = Cell.orthorhombic([max(16.0, 4.0 * n_clusters + 8.0), 17.0, 18.0])
 
     shake = _ShakeClusterConstraints(
         cluster_atoms,
@@ -706,7 +733,7 @@ def test_shake_and_small_cluster_metal_kernels_match_cpu_impulse_accuracy():
         mx.set_default_device(prev_device)
 
     np.testing.assert_allclose(gpu_disp, cpu_disp, atol=2.0e-6, rtol=1.0e-5)
-    np.testing.assert_allclose(gpu_vel, cpu_vel, atol=5.0e-5, rtol=1.0e-5)
+    np.testing.assert_allclose(gpu_vel, cpu_vel, atol=1.0e-5, rtol=1.0e-5)
     np.testing.assert_allclose(gpu_small, cpu_small, atol=2.0e-6, rtol=1.0e-5)
 
     pairs = np.asarray(shake.pairs)

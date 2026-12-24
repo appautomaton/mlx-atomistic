@@ -122,6 +122,7 @@ GPCRMD_NEIGHBOR_WORKERS = max(1, min(8, os.cpu_count() or 1))
 _PRODUCTION_ACCELERATED_PME_MIN_ATOMS = 2_000
 _PRODUCTION_ACCELERATED_PME_MIN_CUTOFF = 6.0
 _PRODUCTION_ACCELERATED_PME_MAX_CUTOFF = 15.0
+_NPT_ACCELERATED_PME_BOX_MARGIN_FACTOR = 1.10
 _CHECKPOINT_NEIGHBOR_BACKENDS = frozenset(
     {
         "auto",
@@ -744,10 +745,10 @@ def _production_accelerated_pme_eligible(
     *,
     fixed_cell: bool = True,
     neighbor_skin: float,
+    require_npt_margin: bool = True,
 ) -> bool:
     """Return whether a periodic GPU PME workload qualifies for accelerated kernels."""
 
-    del fixed_cell
     if "gpu" not in str(mx.default_device()).lower():
         return False
     cell = getattr(system, "cell", None)
@@ -765,12 +766,20 @@ def _production_accelerated_pme_eligible(
         atom_count = int(positions.shape[0])
     if atom_count < _PRODUCTION_ACCELERATED_PME_MIN_ATOMS:
         return False
+    min_box_length = float(np.min(np.asarray(cell.lengths, dtype=np.float32)))
+    if not math.isfinite(min_box_length) or min_box_length <= 0.0:
+        return False
+    box_margin = (
+        1.0 if (fixed_cell or not require_npt_margin) else _NPT_ACCELERATED_PME_BOX_MARGIN_FACTOR
+    )
     for term in pme_terms:
         config = getattr(term, "pme_config", None)
         nbfix_pairs = getattr(term, "nbfix_pairs", None)
         has_atom_pair_nbfix = bool(nbfix_pairs is not None and int(nbfix_pairs.shape[0]) > 0)
-        cutoff = float(getattr(term, "cutoff", np.nan))
+        raw_cutoff = getattr(term, "cutoff", None)
+        cutoff = float("nan") if raw_cutoff is None else float(raw_cutoff)
         real_cutoff = None if config is None else getattr(config, "real_cutoff", None)
+        search_radius = cutoff + float(neighbor_skin)
         if (
             has_atom_pair_nbfix
             or config is None
@@ -779,6 +788,7 @@ def _production_accelerated_pme_eligible(
             or not math.isfinite(cutoff)
             or cutoff < _PRODUCTION_ACCELERATED_PME_MIN_CUTOFF
             or cutoff > _PRODUCTION_ACCELERATED_PME_MAX_CUTOFF
+            or 2.0 * search_radius * box_margin >= min_box_length - 1.0e-4
             or not np.isclose(
                 cutoff,
                 float(real_cutoff),
@@ -868,6 +878,7 @@ def _production_neighbor_manager(
         lazy_terms,
         fixed_cell=fixed_cell,
         neighbor_skin=resolved_skin,
+        require_npt_margin=(recorded_backend is None),
     )
     pme_terms = tuple(term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme")
     interaction32_term = pme_terms[0] if len(pme_terms) == 1 else None
@@ -1493,12 +1504,31 @@ def run_mlx(
     if neighbor_check_interval <= 0:
         msg = "neighbor_check_interval must be positive"
         raise ValueError(msg)
+    if dcd_flush_interval <= 0:
+        msg = "dcd_flush_interval must be positive"
+        raise ValueError(msg)
+    if thermo_log_flush_interval <= 0:
+        msg = "thermo_log_flush_interval must be positive"
+        raise ValueError(msg)
     effective_retain_sampled_frames = (
         True if retain_sampled_frames is None else bool(retain_sampled_frames)
     )
     if not effective_retain_sampled_frames and xtc_out is not None:
         msg = "xtc_out requires retain_sampled_frames=True"
         raise ValueError(msg)
+    if resume_checkpoint is not None:
+        if dcd_out is not None and Path(dcd_out).exists():
+            msg = (
+                f"resume_checkpoint cannot overwrite existing dcd_out {dcd_out}, "
+                "specify a distinct per-segment DCD output path"
+            )
+            raise ValueError(msg)
+        if thermo_log_out is not None and Path(thermo_log_out).exists():
+            msg = (
+                f"resume_checkpoint cannot overwrite existing thermo_log_out {thermo_log_out}, "
+                "specify a distinct per-segment scalar log path"
+            )
+            raise ValueError(msg)
     if runtime_electrostatics_model is not None:
         artifact = _artifact_with_runtime_electrostatics(
             artifact,
@@ -1528,15 +1558,36 @@ def run_mlx(
         require_production=require_production,
     )
     resolved_neighbor_skin = _resolve_run_neighbor_skin(neighbor_skin, force_terms)
+    uses_pme = any(getattr(term, "electrostatics", None) == "pme" for term in force_terms)
     bound_pme_plan = any(getattr(term, "pme_plan", None) is not None for term in force_terms)
     lazy_nonbonded = any(
         getattr(getattr(term, "topology", None), "nonbonded_pair_policy", None) == "lazy"
         for term in force_terms
     )
     analytic_virial_supported = not missing_analytic_virial_support(force_terms)
-    pressure_diagnostics = artifact.atom_count <= PRESSURE_DIAGNOSTIC_ATOM_LIMIT and (
-        not bound_pme_plan or (use_npt and lazy_nonbonded and analytic_virial_supported)
-    )
+    if artifact.atom_count > PRESSURE_DIAGNOSTIC_ATOM_LIMIT:
+        pressure_diagnostics = False
+        pressure_diagnostics_reason: str | None = (
+            "disabled_large_system_analytic_virial"
+            if use_npt
+            else "disabled_large_system_finite_difference_virial"
+        )
+    elif use_npt:
+        pressure_diagnostics = analytic_virial_supported and (not uses_pme or lazy_nonbonded)
+        pressure_diagnostics_reason = (
+            None
+            if pressure_diagnostics
+            else (
+                "disabled_unsupported_analytic_virial_terms"
+                if not analytic_virial_supported
+                else "disabled_pme_without_compact_pairs"
+            )
+        )
+    else:
+        pressure_diagnostics = not bound_pme_plan
+        pressure_diagnostics_reason = (
+            None if pressure_diagnostics else "disabled_bound_pme_without_analytic_virial"
+        )
     hmr_state = artifact.hmr_state
     cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     compile_force_evaluator = _compile_force_evaluator_safe(force_terms)
@@ -1678,7 +1729,7 @@ def run_mlx(
                         dt=dt,
                         cell=run_cell,
                         flush_interval=dcd_flush_interval,
-                        n_atoms=artifact.atom_count,
+                        n_atoms=int(run_positions.shape[0]),
                         istart=initial_step,
                         nsavc=sample_interval,
                     )
@@ -2021,19 +2072,7 @@ def run_mlx(
                     else "prepared_constraint_projected"
                 )
             ),
-            "pressure_diagnostics_reason": (
-                None
-                if pressure_diagnostics
-                else (
-                    "disabled_unsupported_analytic_virial_terms"
-                    if use_npt and not analytic_virial_supported
-                    else (
-                        "disabled_bound_pme_without_analytic_virial"
-                        if bound_pme_plan
-                        else "disabled_large_system_finite_difference_virial"
-                    )
-                )
-            ),
+            "pressure_diagnostics_reason": pressure_diagnostics_reason,
             "elapsed_wall_seconds": elapsed_wall_seconds,
             "integration_steps_per_second": (
                 (steps + minimize_steps + equilibration_steps) / elapsed_wall_seconds

@@ -5504,6 +5504,26 @@ def _attempt_barostat_move(
         axis_volume_steps=axis_volume_steps,
     )
     proposed_cell = _scaled_cell(cell, np.asarray(proposal.scale_factors))
+    current_force_terms = _cell_bound_force_terms(
+        force_terms,
+        cell,
+        rebuild_plans=False,
+    )
+    if (
+        neighbor_manager is not None
+        and neighbor_manager.backend == "mlx_interaction32"
+        and 2.0 * (float(neighbor_manager.cutoff) + float(neighbor_manager.skin))
+        >= float(np.min(np.asarray(proposed_cell.lengths, dtype=np.float32))) - 1.0e-4
+    ):
+        proposal = replace(
+            proposal,
+            source_pme_plan_fingerprints=_pme_plan_fingerprints(current_force_terms),
+            candidate_pme_plan_fingerprints=_pme_plan_fingerprints(current_force_terms),
+            delta_energy=None,
+            log_acceptance=None,
+            log_uniform_draw=None,
+        )
+        return state, cell, current_force_terms, False, proposal
     if barostat_topology is not None:
         proposed_positions = _strained_positions_from_topology(
             state.positions,
@@ -5548,11 +5568,6 @@ def _attempt_barostat_move(
         proposed_positions,
         virtual_sites,
         cell=proposed_cell,
-    )
-    current_force_terms = _cell_bound_force_terms(
-        force_terms,
-        cell,
-        rebuild_plans=False,
     )
     _validate_dynamic_cell_cutoffs(
         current_force_terms,
@@ -5802,7 +5817,19 @@ def _validate_dynamic_cell_cutoffs(
 ) -> None:
     if neighbor_manager is None:
         return
-    half_minimum_length = 0.5 * float(np.min(np.asarray(cell.lengths, dtype=np.float64)))
+    min_box_length = float(np.min(np.asarray(cell.lengths, dtype=np.float64)))
+    min_box_length_f32 = float(np.min(np.asarray(cell.lengths, dtype=np.float32)))
+    half_minimum_length = 0.5 * min_box_length
+    if (
+        neighbor_manager.backend == "mlx_interaction32"
+        and 2.0 * (float(neighbor_manager.cutoff) + float(neighbor_manager.skin))
+        >= min_box_length_f32 - 1.0e-4
+    ):
+        msg = (
+            "dynamic-cell Interaction32 search_radius (cutoff + skin) must be smaller "
+            "than half the minimum box length"
+        )
+        raise ValueError(msg)
     for term in force_terms:
         if getattr(term, "electrostatics", None) != "pme":
             continue

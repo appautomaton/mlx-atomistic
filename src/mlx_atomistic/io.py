@@ -1213,12 +1213,15 @@ class StreamingDCDReporter:
 
         if self._closed:
             return
+        handle = self._handle
         try:
-            if self._handle is not None:
-                self._update_header_counts()
-                self._handle.close()
-                self._handle = None
+            if handle is not None:
+                try:
+                    self._update_header_counts()
+                finally:
+                    handle.close()
         finally:
+            self._handle = None
             self._closed = True
 
 
@@ -1545,13 +1548,16 @@ class ScalarLogReporter:
 
         if self._closed:
             return
+        handle = self._handle
         try:
-            if self._handle is not None:
-                self._handle.flush()
-                self._handle.close()
-                self._handle = None
-                self._csv_writer = None
+            if handle is not None:
+                try:
+                    handle.flush()
+                finally:
+                    handle.close()
         finally:
+            self._handle = None
+            self._csv_writer = None
             self._closed = True
 
 
