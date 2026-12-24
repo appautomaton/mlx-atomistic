@@ -1,0 +1,73 @@
+Bundled Force-Field Data Notices and Attribution
+
+The directory src/mlx_atomistic/prep/ff_data/ bundles open-license force-field
+parameter files for native zero-OpenMM biomolecular preparation in
+mlx_atomistic, together with an original equilibrated TIP3P water cube.
+
+Bundled files and SHA-256 digests:
+
+1. amber14/protein.ff14SB.xml
+   SHA-256: d9f9779c09d67cd5f8bc657692f174ffab14c469dfd06d560ac1899fa7e976b8
+   Source: OpenMM 8.7.0 openmm/app/data/amber14/protein.ff14SB.xml
+   Upstream conversion: OpenMM XML packaging (MIT License) of public-domain
+   AmberTools 17.6 leaprc.protein.ff14SB parameter tables.
+   Scientific reference:
+   Maier, J.A., Martinez, C., Kasavajhala, K., Wickstrom, L., Hauser, K.E.,
+   and Simmerling, C. (2015). ff14SB: Improving the Accuracy of Protein Side
+   Chain and Backbone Parameters from ff99SB. J. Chem. Theory Comput. 11,
+   3696-3713.
+
+2. amber14/tip3p.xml
+   SHA-256: 3f4b188dbcb6c02863230eaca231e927fb6bf3307ce947d8a50d0f46f6dd83d9
+   Source: OpenMM 8.7.0 openmm/app/data/amber14/tip3p.xml
+   Upstream conversion: OpenMM XML packaging (MIT License) of public-domain
+   AmberTools 17 ion and TIP3P water parameter tables (parm/frcmod.ionsjc_tip3p,
+   parm/frcmod.ions234lm_126_tip3p, lib/atomic_ions.lib, and OpenMM tip3p.xml).
+   Scientific references:
+   Jorgensen, W.L., Chandrasekhar, J., Madura, J.D., Impey, R.W., and Klein,
+   M.L. (1983). Comparison of simple potential functions for simulating liquid
+   water. J. Chem. Phys. 79, 926-935.
+   Joung, I.S., and Cheatham, T.E. (2008). Determination of Alkali and Halide
+   Monovalent Ion Parameters for Use in Explicitly Solvated Biomolecular
+   Simulations. J. Phys. Chem. B 112, 9020-9041.
+   Joung, I.S., and Cheatham, T.E. (2009). Molecular Dynamics Simulations of
+   the Dynamic and Energetic Properties of Alkali and Halide Ions Using
+   Water-Model-Specific Ion Parameters. J. Phys. Chem. B 113, 13279-13290.
+   Li, P., Roberts, B.P., Chakravorty, D.K., and Merz, K.M. (2013). Rational
+   Design of Particle Mesh Ewald Compatible Lennard-Jones Parameters for +2
+   Metal Cations in Explicit Solvent. J. Chem. Theory Comput. 9, 2733-2748.
+
+3. tip3p_box_216.json
+   SHA-256: 8af0fcd7d83196225da34caf620a29029fe28f0fb49ae1f67f8b023adc8f4a93
+   Origin: Original 216-molecule TIP3P cubic box (edge 18.643 A, density
+   approximately 0.997 g/cm^3, exact TIP3P O-H = 0.9572 A and H-O-H = 104.52
+   deg) generated natively by mlx_atomistic on CPU with SETTLE constraints.
+   Licensed under the mlx_atomistic MIT License.
+
+--- OpenMM XML Force-Field Packaging (MIT License) ---
+MIT License
+
+Portions copyright (c) Stanford University and the OpenMM Authors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- AmberTools Force-Field Parameter Files (Public Domain) ---
+The underlying AmberTools force-field parameter tables packaged into the
+amber14 XML files above are released to the public domain by their authors
+as part of AmberTools.

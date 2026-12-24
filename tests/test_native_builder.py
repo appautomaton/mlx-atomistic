@@ -1,0 +1,1248 @@
+"""Pure-CPU tests for the native zero-OpenMM biomolecular builder and importer."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import pytest
+
+from mlx_atomistic.artifacts import load_prepared_mlx_artifact, validate_mlx_compatibility
+from mlx_atomistic.constraints import CompositeConstraints, SettleWaterConstraints
+from mlx_atomistic.core import Atoms, use_cpu_device
+from mlx_atomistic.prep.builder import (
+    BUNDLED_FF_DATA_DIR,
+    AtomRecord,
+    Chain,
+    MoleculeInput,
+    Residue,
+    Structure,
+    XMLForceField,
+    add_hydrogens,
+    charmm_residue_to_xml,
+    clean_structure,
+    load_structure,
+    prepare_molecule_from_file,
+    prepare_molecule_from_smiles,
+    prepare_pdb,
+    solvate_and_ionize,
+)
+from mlx_atomistic.prep.builder._chemistry import nerf_place
+from mlx_atomistic.prep.io import save_prepared_system
+from mlx_atomistic.prep.prepare import MissingPrepDependencyError
+from mlx_atomistic.prep.runner import (
+    build_mlx_simulation_bundle,
+    configure_prepared_pme,
+    run_mlx,
+)
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+
+use_cpu_device()
+
+
+def _build_ideal_peptide_structure(
+    sequence: list[str],
+    *,
+    chain_id: str = "A",
+    start_resid: int = 1,
+) -> Structure:
+    """Build an extended all-heavy-atom peptide with ideal geometry using NeRF."""
+
+    residues: list[Residue] = []
+    # Ideal extended beta-strand backbone angles (phi=-135, psi=135, omega=180).
+    prev_n = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+    prev_ca = np.array([1.458, 0.0, 0.0], dtype=np.float64)
+    prev_c = nerf_place(
+        np.array([-1.0, 1.0, 0.0]), prev_n, prev_ca, 1.525, 111.2, 180.0
+    )
+
+    for idx, resname in enumerate(sequence):
+        if idx == 0:
+            n_pos = prev_n
+            ca_pos = prev_ca
+            c_pos = prev_c
+        else:
+            n_pos = nerf_place(prev_n, prev_ca, prev_c, 1.335, 116.6, 135.0)
+            ca_pos = nerf_place(prev_ca, prev_c, n_pos, 1.458, 121.7, 180.0)
+            c_pos = nerf_place(prev_c, n_pos, ca_pos, 1.525, 111.2, -135.0)
+        o_pos = nerf_place(n_pos, ca_pos, c_pos, 1.231, 120.8, 180.0)
+
+        atoms = [
+            AtomRecord(name="N", element="N", position=n_pos),
+            AtomRecord(name="CA", element="C", position=ca_pos),
+            AtomRecord(name="C", element="C", position=c_pos),
+            AtomRecord(name="O", element="O", position=o_pos),
+        ]
+        residues.append(
+            Residue(
+                name=resname,
+                resid=start_resid + idx,
+                chain_id=chain_id,
+                atoms=atoms,
+            )
+        )
+        prev_n, prev_ca, prev_c = n_pos, ca_pos, c_pos
+
+    st = Structure(chains=[Chain(chain_id=chain_id, residues=residues)])
+    # Rebuild all canonical sidechain heavy atoms and C-terminal OXT cleanly.
+    cleaned = clean_structure(st, rebuild_missing_atoms=True, detect_disulfides=False)
+    return cleaned.structure
+
+
+def test_bundled_ff_data_notices_and_hashes() -> None:
+    notices_path = BUNDLED_FF_DATA_DIR / "FF_DATA_NOTICES.txt"
+    assert notices_path.exists()
+    notices = notices_path.read_text(encoding="utf-8")
+    assert "\u2014" not in notices
+    assert ";" not in notices
+
+    for rel_path in (
+        "amber14/protein.ff14SB.xml",
+        "amber14/tip3p.xml",
+        "tip3p_box_216.json",
+    ):
+        fp = BUNDLED_FF_DATA_DIR / rel_path
+        assert fp.exists(), f"missing bundled file: {rel_path}"
+        digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+        assert digest in notices, f"digest mismatch in FF_DATA_NOTICES.txt for {rel_path}"
+
+
+def test_pdb_and_mmcif_pure_python_parsing(tmp_path: Path) -> None:
+    link_line = (
+        f"{'LINK':6s}{'':6s}{' C  ':4s} {'ALA':3s} {'A':1s}{1:4d} "
+        f"{'':15s}{' N  ':4s} {'GLY':3s} {'A':1s}{2:4d}   "
+        f"{'1555':>6s} {'1555':>6s} {1.33:5.2f}"
+    )
+    pdb_text = "\n".join([
+        "CRYST1   30.000   32.000   35.000  90.00  90.00  90.00 P 1           1",
+        "SSBOND   1 CYS A    1    CYS A    3                          1555   1555  2.04",
+        link_line,
+        "MODEL        1",
+        "ATOM      1  N   ALA A   1       0.000   0.000   0.000  1.00 10.00           N",
+        "ATOM      2  CA AALA A   1       1.458   0.000   0.000  0.70 10.00           C",
+        "ATOM      3  CA BALA A   1       1.500   0.200   0.000  0.30 10.00           C",
+        "ENDMDL",
+        "MODEL        2",
+        "ATOM      1  N   GLY A   1       5.000   0.000   0.000  1.00 10.00           N",
+        "ENDMDL",
+        "END",
+    ]) + "\n"
+    pdb_path = tmp_path / "models.pdb"
+    pdb_path.write_text(pdb_text, encoding="utf-8")
+
+    st0 = load_structure(pdb_path, model_index=0, use_gemmi=False)
+    assert st0.atom_count == 3
+    assert st0.box_lengths is not None
+    assert np.allclose(st0.box_lengths, [30.0, 32.0, 35.0])
+    assert len(st0.cross_links) == 2
+
+    st1 = load_structure(pdb_path, model_index=1, use_gemmi=False)
+    assert st1.atom_count == 1
+    assert st1.chains[0].residues[0].name == "GLY"
+    assert np.allclose(st1.atoms()[0].position, [5.0, 0.0, 0.0])
+
+    with pytest.raises(IndexError):
+        load_structure(pdb_path, model_index=5, use_gemmi=False)
+
+    cif_text = "\n".join([
+        "data_test",
+        "_cell.length_a 25.0",
+        "_cell.length_b 26.0",
+        "_cell.length_c 27.0",
+        "_cell.angle_alpha 90.0",
+        "_cell.angle_beta 90.0",
+        "_cell.angle_gamma 90.0",
+        "loop_",
+        "_struct_conn.conn_type_id",
+        "_struct_conn.ptnr1_auth_asym_id",
+        "_struct_conn.ptnr1_auth_seq_id",
+        "_struct_conn.ptnr1_auth_atom_id",
+        "_struct_conn.ptnr2_auth_asym_id",
+        "_struct_conn.ptnr2_auth_seq_id",
+        "_struct_conn.ptnr2_auth_atom_id",
+        "disulf A 1 SG A 3 SG",
+        "loop_",
+        "_atom_site.group_PDB",
+        "_atom_site.id",
+        "_atom_site.type_symbol",
+        "_atom_site.auth_atom_id",
+        "_atom_site.label_alt_id",
+        "_atom_site.auth_comp_id",
+        "_atom_site.auth_asym_id",
+        "_atom_site.auth_seq_id",
+        "_atom_site.pdbx_PDB_ins_code",
+        "_atom_site.Cartn_x",
+        "_atom_site.Cartn_y",
+        "_atom_site.Cartn_z",
+        "_atom_site.occupancy",
+        "_atom_site.B_iso_or_equiv",
+        "_atom_site.pdbx_PDB_model_num",
+        "ATOM 1 N N . ALA A 1 ? 0.0 0.0 0.0 1.0 12.0 1",
+        "ATOM 2 C CA . ALA A 1 ? 1.45 0.0 0.0 1.0 12.0 1",
+        "ATOM 3 C CA . ALA A 1 ? 9.0 0.0 0.0 1.0 12.0 2",
+    ]) + "\n"
+    cif_path = tmp_path / "mini.cif"
+    cif_path.write_text(cif_text, encoding="utf-8")
+
+    cif_st = load_structure(cif_path, model_index=0, use_gemmi=False)
+    assert cif_st.atom_count == 2
+    assert cif_st.box_lengths is not None
+    assert np.allclose(cif_st.box_lengths, [25.0, 26.0, 27.0])
+    assert len(cif_st.cross_links) == 1
+    assert cif_st.cross_links[0].kind == "disulfide"
+
+    cif_m2 = load_structure(cif_path, model_index=1, use_gemmi=False)
+    assert cif_m2.atom_count == 1
+    assert np.allclose(cif_m2.atoms()[0].position, [9.0, 0.0, 0.0])
+
+
+def test_clean_structure_altlocs_waters_disulfide_missing_atoms_and_caps() -> None:
+    # Start from a 4-residue peptide ALA-GLU-CYS-GLY, remove GLU sidechain and OXT,
+    # add altlocs, buried and bulk crystal waters, a crystal buffer GOL, and a second chain B.
+    base = _build_ideal_peptide_structure(["ALA", "GLU", "CYS", "GLY"])
+    chain_a = base.chains[0]
+
+    # Add altloc B (lower occupancy) on ALA CA.
+    ala_ca = chain_a.residues[0].get_atom("CA")
+    assert ala_ca is not None
+    ala_ca.altloc = "A"
+    ala_ca.occupancy = 0.75
+    chain_a.residues[0].atoms.append(
+        AtomRecord(
+            name="CA",
+            element="C",
+            position=ala_ca.position + np.array([0.2, 0.2, 0.0]),
+            altloc="B",
+            occupancy=0.25,
+        )
+    )
+
+    # Strip sidechain atoms from GLU (keep only N, CA, C, O) and strip OXT from GLY.
+    glu_res = chain_a.residues[1]
+    glu_res.atoms = [a for a in glu_res.atoms if a.name in {"N", "CA", "C", "O"}]
+    gly_res = chain_a.residues[3]
+    gly_res.atoms = [a for a in gly_res.atoms if a.name != "OXT"]
+
+    # Add buried water (3.0 A from ALA CA) and distant bulk water (15.0 A away).
+    buried_w = Residue(
+        name="HOH",
+        resid=101,
+        chain_id="A",
+        is_hetatm=True,
+        atoms=[
+            AtomRecord(
+                name="O",
+                element="O",
+                position=ala_ca.position + np.array([0.0, 3.0, 0.0]),
+                is_hetatm=True,
+            )
+        ],
+    )
+    bulk_w = Residue(
+        name="HOH",
+        resid=102,
+        chain_id="A",
+        is_hetatm=True,
+        atoms=[
+            AtomRecord(
+                name="O",
+                element="O",
+                position=ala_ca.position + np.array([0.0, 15.0, 0.0]),
+                is_hetatm=True,
+            )
+        ],
+    )
+    gol = Residue(
+        name="GOL",
+        resid=201,
+        chain_id="A",
+        is_hetatm=True,
+        atoms=[
+            AtomRecord(
+                name="C1",
+                element="C",
+                position=ala_ca.position + np.array([10.0, 0.0, 0.0]),
+                is_hetatm=True,
+            )
+        ],
+    )
+    chain_a.residues.extend([buried_w, bulk_w, gol])
+
+    # Add a disulfide partner CYS on chain B with SG 2.04 A from chain A CYS SG.
+    cys_a_sg = chain_a.residues[2].get_atom("SG")
+    assert cys_a_sg is not None
+    chain_b_st = _build_ideal_peptide_structure(["CYS", "ALA"], chain_id="B", start_resid=10)
+    cys_b = chain_b_st.chains[0].residues[0]
+    cys_b_sg = cys_b.get_atom("SG")
+    assert cys_b_sg is not None
+    shift = (cys_a_sg.position + np.array([0.0, 0.0, 2.04])) - cys_b_sg.position
+    for res in chain_b_st.chains[0].residues:
+        for atom in res.atoms:
+            atom.position = atom.position + shift
+    base.chains.append(chain_b_st.chains[0])
+
+    result = clean_structure(
+        base,
+        keep_water="buried",
+        buried_water_cutoff=4.0,
+        strip_heterogens={"GOL"},
+        rebuild_missing_atoms=True,
+        detect_disulfides=True,
+        cap_termini=False,
+    )
+    assert result.removed_altlocs == 1
+    assert result.kept_waters == 1
+    assert result.removed_waters == 1
+    assert "GOL" in result.removed_heterogens
+    assert len(result.disulfides) == 1
+    # Both CYS residues renamed to CYX.
+    res_map = {r.key: r for r in result.structure.residues()}
+    assert res_map[("A", 3, "")].name == "CYX"
+    assert res_map[("B", 10, "")].name == "CYX"
+    # GLU sidechain heavy atoms and GLY OXT audited and rebuilt.
+    assert set(result.missing_atoms.missing_by_residue[("A", 2, "")]) == {
+        "CB", "CG", "CD", "OE1", "OE2"
+    }
+    assert set(result.missing_atoms.rebuilt_by_residue[("A", 2, "")]) == {
+        "CB", "CG", "CD", "OE1", "OE2"
+    }
+    assert ("A", 4, "") in result.missing_atoms.missing_oxt
+    assert ("A", 4, "") in result.missing_atoms.rebuilt_oxt
+    assert res_map[("A", 4, "")].get_atom("OXT") is not None
+
+    # Test missing-loop detection and ACE/NME capping across a chain break.
+    broken = _build_ideal_peptide_structure(["ALA", "GLY", "VAL", "LEU"])
+    # Shift residues 3 and 4 by 8 A to create an internal chain break.
+    for res in broken.chains[0].residues[2:]:
+        res.resid += 5
+        for atom in res.atoms:
+            atom.position = atom.position + np.array([8.0, 0.0, 0.0])
+
+    capped = clean_structure(broken, cap_termini=True, rebuild_missing_atoms=True)
+    assert len(capped.missing_loops) == 1
+    loop = capped.missing_loops[0]
+    assert loop.before_resid == 2
+    assert loop.after_resid == 8
+    assert loop.c_n_distance > 5.0
+    assert loop.missing_residue_count_estimate == 5
+
+    res_names = [r.name for r in capped.structure.residues()]
+    # Both segments get ACE at N-terminus and NME at C-terminus.
+    assert res_names == ["ACE", "ALA", "GLY", "NME", "ACE", "VAL", "LEU", "NME"]
+    # Verify capped structure can be protonated and parameterized by ff14SB!
+    prot_capped = add_hydrogens(capped.structure, ph=7.4)
+    ff = XMLForceField("amber14/protein.ff14SB.xml", "amber14/tip3p.xml")
+    prepared_capped = ff.create_prepared_system(prot_capped, constraints="hbonds")
+    prepared_capped.validate()
+    array_fields = (
+        "positions",
+        "velocities",
+        "masses",
+        "charges",
+        "sigma",
+        "epsilon",
+        "symbols",
+        "atom_names",
+        "atom_types",
+        "bonds",
+        "bond_k",
+        "bond_length",
+        "angles",
+        "angle_k",
+        "angle_theta",
+        "dihedrals",
+        "dihedral_k",
+        "dihedral_periodicity",
+        "dihedral_phase",
+        "impropers",
+        "improper_k",
+        "improper_periodicity",
+        "improper_phase",
+        "constraints",
+        "constraint_distance",
+        "nonbonded_exception_pairs",
+        "nonbonded_exception_charge_product",
+        "nonbonded_exception_sigma",
+        "nonbonded_exception_epsilon",
+    )
+    validate_mlx_compatibility(
+        prepared_capped.metadata.to_json_dict(),
+        require_production=True,
+        arrays={k: np.asarray(getattr(prepared_capped, k)) for k in array_fields},
+    )
+
+
+def test_protonation_variants_and_his_tautomer_selection() -> None:
+    st = _build_ideal_peptide_structure(["ALA", "GLU", "HIS", "LYS", "ASP", "GLY"])
+
+    # Explicit override GLU 2 -> GLH and ASP 5 -> ASH.
+    prot_override = add_hydrogens(
+        st,
+        ph=7.4,
+        residue_variants={("A", 2): "GLH", ("A", 5, ""): "ASH"},
+    )
+    rmap = {r.resid: r for r in prot_override.residues()}
+    assert rmap[2].name == "GLH"
+    assert rmap[2].get_atom("HE2") is not None
+    assert rmap[5].name == "ASH"
+    assert rmap[5].get_atom("HD2") is not None
+    assert rmap[4].name == "LYS"
+    assert {"HZ1", "HZ2", "HZ3"}.issubset(rmap[4].atom_map())
+    assert {"H1", "H2", "H3"}.issubset(rmap[1].atom_map())
+
+    # Low pH automatically protonates GLU -> GLH, ASP -> ASH, HIS -> HIP.
+    prot_acid = add_hydrogens(st, ph=2.5)
+    acid_map = {r.resid: r for r in prot_acid.residues()}
+    assert acid_map[2].name == "GLH"
+    assert acid_map[3].name == "HIP"
+    assert acid_map[3].get_atom("HD1") is not None
+    assert acid_map[3].get_atom("HE2") is not None
+    assert acid_map[5].name == "ASH"
+
+    # High pH deprotonates LYS -> LYN.
+    prot_base = add_hydrogens(st, ph=11.5)
+    base_map = {r.resid: r for r in prot_base.residues()}
+    assert base_map[4].name == "LYN"
+    assert base_map[4].get_atom("HZ1") is None
+    assert {"HZ2", "HZ3"}.issubset(base_map[4].atom_map())
+
+    # Local H-bond network HIS tautomer picker: place an acceptor oxygen facing ND1 vs NE2.
+    his_only = _build_ideal_peptide_structure(["ALA", "HIS", "GLY"])
+    his_res = his_only.chains[0].residues[1]
+    amap = his_res.atom_map()
+    nd1 = amap["ND1"].position
+    ne2 = amap["NE2"].position
+    cg = amap["CG"].position
+    ce1 = amap["CE1"].position
+    cd2 = amap["CD2"].position
+
+    dir_nd1 = -((cg - nd1) / np.linalg.norm(cg - nd1) + (ce1 - nd1) / np.linalg.norm(ce1 - nd1))
+    dir_nd1 /= np.linalg.norm(dir_nd1)
+    dir_ne2 = -((ce1 - ne2) / np.linalg.norm(ce1 - ne2) + (cd2 - ne2) / np.linalg.norm(cd2 - ne2))
+    dir_ne2 /= np.linalg.norm(dir_ne2)
+
+    st_hid = his_only.copy()
+    st_hid.chains.append(
+        Chain(
+            chain_id="W",
+            residues=[
+                Residue(
+                    name="HOH",
+                    resid=1,
+                    chain_id="W",
+                    is_hetatm=True,
+                    atoms=[
+                        AtomRecord(
+                            name="O",
+                            element="O",
+                            position=nd1 + 2.85 * dir_nd1,
+                            is_hetatm=True,
+                        )
+                    ],
+                )
+            ],
+        )
+    )
+    out_hid = add_hydrogens(st_hid, ph=7.4)
+    assert out_hid.chains[0].residues[1].name == "HID"
+
+    st_hie = his_only.copy()
+    st_hie.chains.append(
+        Chain(
+            chain_id="W",
+            residues=[
+                Residue(
+                    name="HOH",
+                    resid=1,
+                    chain_id="W",
+                    is_hetatm=True,
+                    atoms=[
+                        AtomRecord(
+                            name="O",
+                            element="O",
+                            position=ne2 + 2.85 * dir_ne2,
+                            is_hetatm=True,
+                        )
+                    ],
+                )
+            ],
+        )
+    )
+    out_hie = add_hydrogens(st_hie, ph=7.4)
+    assert out_hie.chains[0].residues[1].name == "HIE"
+
+
+def test_native_ff14sb_solvated_pme_and_cpu_md(tmp_path: Path) -> None:
+    # Charged peptide ALA-GLU-LYS-ASP-GLY (net charge -1 at pH 7.4 -> 1 NA counterion + NaCl).
+    peptide = _build_ideal_peptide_structure(["ALA", "GLU", "LYS", "ASP", "GLY"])
+    pdb_path = tmp_path / "peptide.pdb"
+    peptide.write_pdb(pdb_path)
+
+    prepared = prepare_pdb(
+        pdb_path,
+        ph=7.4,
+        solvate=True,
+        padding=9.0,
+        ionic_strength_m=0.15,
+        neutralize=True,
+        nonbonded_cutoff=8.0,
+        pme_order=5,
+        constraints="hbonds",
+        hmr=False,
+        relax_steps=5,
+        seed=7,
+    )
+
+    assert prepared.atom_count > 500
+    assert np.any(prepared.water_mask)
+    assert np.any(prepared.ion_mask)
+    assert abs(float(np.sum(prepared.charges))) < 1e-4
+    assert prepared.cell_lengths.shape == (3,)
+    assert prepared.pme_mesh_shape.shape == (3,)
+    assert int(prepared.pme_assignment_order[0]) == 5
+
+    # Save and reload through strict production compatibility validator.
+    art_dir = tmp_path / "prepared_artifact"
+    save_prepared_system(prepared, art_dir, write_pdb=True)
+    artifact = load_prepared_mlx_artifact(art_dir, require_production=True)
+    assert artifact.metadata["compatibility_report"]["production_force_field"] is True
+
+    # Confirm configure_prepared_pme stays compatible on native-built artifacts.
+    re_pme = configure_prepared_pme(prepared, cutoff=8.0, interpolation_order=4)
+    assert int(re_pme.pme_assignment_order[0]) == 4
+
+    # Confirm SETTLE water constraints activate cleanly.
+    bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+    assert isinstance(bundle.constraints, (CompositeConstraints, SettleWaterConstraints))
+
+    # Run short CPU MD via run_mlx and confirm finite energies and coordinates.
+    md_res = run_mlx(
+        prepared,
+        steps=4,
+        sample_interval=2,
+        dt=0.002,
+        temperature=300.0,
+        restraint_k=0.0,
+        require_production=True,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    final_pos = np.asarray(md_res.final_state.positions)
+    assert final_pos.shape == (prepared.atom_count, 3)
+    assert np.all(np.isfinite(final_pos))
+
+
+def test_native_hmr_and_non_neutral_pme_policy(tmp_path: Path) -> None:
+    peptide = _build_ideal_peptide_structure(["ALA", "LYS", "GLY"])
+    pdb_path = tmp_path / "basic.pdb"
+    peptide.write_pdb(pdb_path)
+
+    # HMR enabled on solvated neutralized system passes strict production validation.
+    hmr_sys = prepare_pdb(
+        pdb_path,
+        ph=7.4,
+        solvate=True,
+        padding=9.0,
+        ionic_strength_m=0.0,
+        neutralize=True,
+        nonbonded_cutoff=8.0,
+        constraints="hbonds",
+        hmr=True,
+        hmr_hydrogen_mass=3.024,
+        seed=11,
+    )
+    assert np.isclose(
+        float(np.sum(hmr_sys.masses, dtype=np.float64)),
+        float(np.sum(hmr_sys.hmr_original_masses, dtype=np.float64)),
+        atol=1e-5,
+    )
+    solute_h = (np.char.upper(hmr_sys.symbols) == "H") & (~hmr_sys.water_mask)
+    assert np.allclose(hmr_sys.masses[solute_h], 3.024, atol=1e-4)
+    art_dir = tmp_path / "hmr_art"
+    save_prepared_system(hmr_sys, art_dir)
+    load_prepared_mlx_artifact(art_dir, require_production=True)
+
+    # Non-neutral periodic PME fails closed under reject_non_neutral.
+    with pytest.raises(ValueError, match="non-neutral"):
+        prepare_pdb(
+            pdb_path,
+            ph=7.4,
+            solvate=True,
+            padding=9.0,
+            ionic_strength_m=0.0,
+            neutralize=False,
+            nonbonded_cutoff=8.0,
+            background_policy="reject_non_neutral",
+        )
+
+    # Uniform neutralizing plasma explicitly accepts non-neutral periodic PME.
+    plasma_sys = prepare_pdb(
+        pdb_path,
+        ph=7.4,
+        solvate=True,
+        padding=9.0,
+        ionic_strength_m=0.0,
+        neutralize=False,
+        nonbonded_cutoff=8.0,
+        background_policy="uniform_neutralizing_plasma",
+    )
+    assert str(plasma_sys.pme_background_policy[0]) == "uniform_neutralizing_plasma"
+    plasma_dir = tmp_path / "plasma_art"
+    save_prepared_system(plasma_sys, plasma_dir)
+    load_prepared_mlx_artifact(plasma_dir, require_production=True)
+
+
+def test_disulfide_peptide_parameterization_with_ff14sb() -> None:
+    st_a = _build_ideal_peptide_structure(["ALA", "CYS", "GLY"], chain_id="A", start_resid=1)
+    st_b = _build_ideal_peptide_structure(["ALA", "CYS", "GLY"], chain_id="B", start_resid=1)
+    sg_a = st_a.chains[0].residues[1].get_atom("SG")
+    sg_b = st_b.chains[0].residues[1].get_atom("SG")
+    assert sg_a is not None and sg_b is not None
+    shift = (sg_a.position + np.array([0.0, 0.0, 2.04])) - sg_b.position
+    for res in st_b.chains[0].residues:
+        for atom in res.atoms:
+            atom.position = atom.position + shift
+    st_a.chains.append(st_b.chains[0])
+
+    cleaned = clean_structure(st_a, detect_disulfides=True)
+    assert len(cleaned.disulfides) == 1
+    prot = add_hydrogens(cleaned.structure, ph=7.4)
+    ff = XMLForceField("amber14/protein.ff14SB.xml", "amber14/tip3p.xml")
+    prepared = ff.create_prepared_system(prot, constraints="hbonds")
+    # Disulfide links both chains into a single covalent molecule!
+    assert int(np.max(prepared.molecule_ids)) == 0
+    bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+    total_e = sum(
+        float(term.energy_forces(bundle.system.positions, cell=None)[0])
+        for term in bundle.force_terms
+    )
+    assert np.isfinite(total_e)
+
+
+def test_xml_ff_charmm_terms_ub_harmonic_improper_cmap_nbfix_and_patch(tmp_path: Path) -> None:
+    # Build a synthetic XML force field exercising Patches, AmoebaUreyBradleyForce,
+    # CustomTorsionForce (harmonic improper), CMAPTorsionForce, and LennardJonesForce (NBFIX).
+    grid_vals = " ".join("0.5" for _ in range(16))
+    xml_text = f"""<?xml version='1.0' encoding='utf-8'?>
+<ForceField>
+  <AtomTypes>
+    <Type name="T_C" class="CC" element="C" mass="12.011"/>
+    <Type name="T_N" class="NN" element="N" mass="14.007"/>
+    <Type name="T_O" class="OO" element="O" mass="15.999"/>
+    <Type name="T_H" class="HH" element="H" mass="1.008"/>
+  </AtomTypes>
+  <Residues>
+    <Residue name="SYN">
+      <Atom name="C1" type="T_C" charge="0.1"/>
+      <Atom name="N1" type="T_N" charge="-0.3"/>
+      <Atom name="C2" type="T_C" charge="0.2"/>
+      <Atom name="O1" type="T_O" charge="-0.2"/>
+      <Atom name="C3" type="T_C" charge="0.0"/>
+      <Atom name="H1" type="T_H" charge="0.2"/>
+      <Bond atomName1="C1" atomName2="N1"/>
+      <Bond atomName1="N1" atomName2="C2"/>
+      <Bond atomName1="C2" atomName2="O1"/>
+      <Bond atomName1="C2" atomName2="C3"/>
+      <Bond atomName1="N1" atomName2="H1"/>
+      <AllowPatch name="ADD_H2"/>
+    </Residue>
+  </Residues>
+  <Patches>
+    <Patch name="ADD_H2" residues="1">
+      <AddAtom name="H2" type="T_H" charge="0.0"/>
+      <AddBond atomName1="C3" atomName2="H2"/>
+    </Patch>
+  </Patches>
+  <HarmonicBondForce>
+    <Bond class1="CC" class2="NN" length="0.145" k="250000.0"/>
+    <Bond class1="CC" class2="OO" length="0.123" k="450000.0"/>
+    <Bond class1="CC" class2="CC" length="0.152" k="220000.0"/>
+    <Bond class1="NN" class2="HH" length="0.101" k="360000.0"/>
+    <Bond class1="CC" class2="HH" length="0.109" k="280000.0"/>
+  </HarmonicBondForce>
+  <HarmonicAngleForce>
+    <Angle class1="CC" class2="NN" class3="CC" angle="2.0944" k="400.0"/>
+    <Angle class1="CC" class2="NN" class3="HH" angle="2.0944" k="300.0"/>
+    <Angle class1="NN" class2="CC" class3="OO" angle="2.0944" k="500.0"/>
+    <Angle class1="NN" class2="CC" class3="CC" angle="2.0944" k="450.0"/>
+    <Angle class1="OO" class2="CC" class3="CC" angle="2.0944" k="500.0"/>
+    <Angle class1="CC" class2="CC" class3="HH" angle="1.9111" k="300.0"/>
+  </HarmonicAngleForce>
+  <AmoebaUreyBradleyForce>
+    <UreyBradley class1="CC" class2="NN" class3="CC" d="0.245" k="20000.0"/>
+  </AmoebaUreyBradleyForce>
+  <PeriodicTorsionForce>
+    <Proper class1="" class2="CC" class3="NN" class4=""
+            periodicity1="2" phase1="3.14159265" k1="8.0"/>
+    <Proper class1="" class2="CC" class3="CC" class4=""
+            periodicity1="3" phase1="0.0" k1="1.5"/>
+  </PeriodicTorsionForce>
+  <CustomTorsionForce energy="k*(theta-theta0)^2" ordering="charmm">
+    <PerTorsionParameter name="k"/>
+    <PerTorsionParameter name="theta0"/>
+    <Improper class1="CC" class2="NN" class3="CC" class4="OO" k="200.0" theta0="0.0"/>
+  </CustomTorsionForce>
+  <CMAPTorsionForce>
+    <Map>{grid_vals}</Map>
+    <Torsion class1="CC" class2="NN" class3="CC" class4="CC" class5="HH" map="0"/>
+  </CMAPTorsionForce>
+  <NonbondedForce coulomb14scale="1.0" lj14scale="1.0">
+    <UseAttributeFromResidue name="charge"/>
+    <Atom class="CC" sigma="1.0" epsilon="0.0"/>
+    <Atom class="NN" sigma="1.0" epsilon="0.0"/>
+    <Atom class="OO" sigma="1.0" epsilon="0.0"/>
+    <Atom class="HH" sigma="1.0" epsilon="0.0"/>
+  </NonbondedForce>
+  <LennardJonesForce lj14scale="1.0">
+    <Atom class="CC" sigma="0.34" epsilon="0.35" sigma14="0.32" epsilon14="0.15"/>
+    <Atom class="NN" sigma="0.32" epsilon="0.70"/>
+    <Atom class="OO" sigma="0.30" epsilon="0.85"/>
+    <Atom class="HH" sigma="0.10" epsilon="0.05"/>
+    <NBFixPair class1="CC" class2="OO" sigma="0.31" epsilon="0.60"/>
+  </LennardJonesForce>
+</ForceField>
+"""
+    ff = XMLForceField.from_xml_strings(xml_text)
+
+    # Create a patched SYN residue containing H2 (matches via AllowPatch ADD_H2).
+    res = Residue(
+        name="SYN",
+        resid=1,
+        chain_id="A",
+        atoms=[
+            AtomRecord("C1", "C", np.array([0.0, 0.0, 0.0])),
+            AtomRecord("N1", "N", np.array([1.45, 0.0, 0.0])),
+            AtomRecord("C2", "C", np.array([2.20, 1.25, 0.0])),
+            AtomRecord("O1", "O", np.array([1.60, 2.32, 0.0])),
+            AtomRecord("C3", "C", np.array([3.70, 1.25, 0.0])),
+            AtomRecord("H1", "H", np.array([1.95, -0.88, 0.0])),
+            AtomRecord("H2", "H", np.array([4.10, 2.25, 0.2])),
+        ],
+    )
+    st = Structure(
+        chains=[Chain("A", [res])],
+        bonds=[(0, 1), (1, 2), (2, 3), (2, 4), (1, 5), (4, 6)],
+    )
+    prepared = ff.create_prepared_system(st, constraints="hbonds")
+
+    # Verify exact unit conversions and all advanced term arrays.
+    # OpenMM AmoebaUreyBradleyForce stores k for V = k*(r - d)^2, while
+    # CHARMMUreyBradleyPotential uses 0.5*k*(r - d)^2, so k_ang = 2 * k_nm / 100.
+    assert prepared.urey_bradley_terms.shape == (1, 3)
+    assert np.isclose(float(prepared.urey_bradley_distance[0]), 2.45, atol=1e-5)
+    assert np.isclose(float(prepared.urey_bradley_k[0]), 400.0, atol=1e-4)
+
+    assert prepared.impropers.shape == (1, 4)
+    assert float(prepared.improper_periodicity[0]) == 0.0
+    assert np.isclose(float(prepared.improper_k[0]), 200.0, atol=1e-4)
+
+    assert prepared.charmm_cmap_terms.shape == (1, 8)
+    assert prepared.charmm_cmap_grids.shape == (1, 4, 4)
+
+    assert prepared.nbfix_type_pairs.shape == (1, 2)
+    assert np.isclose(float(prepared.nbfix_type_sigma[0]), 3.1, atol=1e-5)
+    assert np.isclose(float(prepared.nbfix_type_epsilon[0]), 0.60, atol=1e-5)
+
+    art_dir = tmp_path / "charmm_features_art"
+    save_prepared_system(prepared, art_dir)
+    load_prepared_mlx_artifact(art_dir, require_production=True)
+
+    bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+    for term in bundle.force_terms:
+        e, f = term.energy_forces(bundle.system.positions, cell=None)
+        assert np.isfinite(float(e))
+        assert np.all(np.isfinite(np.asarray(f)))
+
+
+def test_charmm_residue_to_xml_roundtrip(tmp_path: Path) -> None:
+    str_content = """* Synthetic CHARMM stream file for round-trip XML conversion
+*
+read rtf card append
+36 1
+MASS 1 CA1 12.011 C
+MASS 2 OA1 15.999 O
+MASS 3 HA1 1.008 H
+
+RESI FORM 0.00
+ATOM C1 CA1 0.40
+ATOM O1 OA1 -0.40
+ATOM H1 HA1 0.00
+ATOM H2 HA1 0.00
+BOND C1 H1 C1 H2
+DOUBLE C1 O1
+IMPR C1 H1 H2 O1
+END
+
+read para card flex append
+BONDS
+CA1 OA1 600.0 1.22
+CA1 HA1 340.0 1.10
+
+ANGLES
+OA1 CA1 HA1 50.0 120.0 30.0 2.02
+HA1 CA1 HA1 35.0 120.0
+
+DIHEDRALS
+HA1 CA1 OA1 HA1 0.5 2 180.0
+
+IMPROPER
+CA1 HA1 HA1 OA1 40.0 0 0.0
+
+NONBONDED
+CA1 0.0 -0.11 2.00
+OA1 0.0 -0.12 1.70
+HA1 0.0 -0.02 1.32
+
+NBFIX
+CA1 OA1 -0.15 3.40
+END
+"""
+    str_path = tmp_path / "form.str"
+    str_path.write_text(str_content, encoding="utf-8")
+    out_xml = tmp_path / "form.xml"
+
+    xml_text = charmm_residue_to_xml(str_path, "FORM", output_path=out_xml)
+    assert out_xml.exists()
+    assert "<Residue name=\"FORM\">" in xml_text
+    assert "<AmoebaUreyBradleyForce>" in xml_text
+    assert "<CustomTorsionForce" in xml_text
+    assert "<NBFixPair" in xml_text
+
+    ff = XMLForceField(out_xml)
+    res = Residue(
+        name="FORM",
+        resid=1,
+        chain_id="A",
+        is_hetatm=True,
+        atoms=[
+            AtomRecord("C1", "C", np.array([0.0, 0.0, 0.0]), is_hetatm=True),
+            AtomRecord("O1", "O", np.array([1.22, 0.0, 0.0]), is_hetatm=True),
+            AtomRecord("H1", "H", np.array([-0.55, 0.95, 0.0]), is_hetatm=True),
+            AtomRecord("H2", "H", np.array([-0.55, -0.95, 0.0]), is_hetatm=True),
+        ],
+    )
+    st = Structure(chains=[Chain("A", [res])], bonds=[(0, 1), (0, 2), (0, 3)])
+    prepared = ff.create_prepared_system(st, constraints="hbonds")
+    prepared.validate()
+    assert prepared.urey_bradley_terms.shape[0] == 2
+    assert prepared.impropers.shape[0] == 1
+    assert float(prepared.improper_periodicity[0]) == 0.0
+    assert prepared.nbfix_type_pairs.shape == (1, 2)
+
+    bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+    total_e = sum(
+        float(term.energy_forces(bundle.system.positions, cell=None)[0])
+        for term in bundle.force_terms
+    )
+    assert np.isfinite(total_e)
+
+
+def test_solvate_and_ionize_box_shapes_and_clearances() -> None:
+    peptide = _build_ideal_peptide_structure(["ALA", "ASP", "ASP", "GLY"])
+    prot = add_hydrogens(peptide, ph=7.4)
+    ff = XMLForceField("amber14/protein.ff14SB.xml", "amber14/tip3p.xml")
+
+    solv = solvate_and_ionize(
+        prot,
+        padding=9.0,
+        box_shape="cubic",
+        ionic_strength_m=0.15,
+        neutralize=True,
+        forcefield=ff,
+        min_water_solute_distance=2.4,
+        seed=42,
+    )
+    assert solv.box_lengths is not None
+    assert np.allclose(solv.box_lengths[0], solv.box_lengths[1])
+    assert np.allclose(solv.box_lengths[1], solv.box_lengths[2])
+
+    # Check zero water-oxygen clashes with solute atoms.
+    solute_xyz = []
+    water_o_xyz = []
+    ion_names: list[str] = []
+    for res in solv.residues():
+        if res.name == "HOH":
+            o_atom = res.get_atom("O")
+            assert o_atom is not None
+            water_o_xyz.append(o_atom.position)
+        elif res.name in {"NA", "CL"}:
+            ion_names.append(res.name)
+        else:
+            solute_xyz.extend(a.position for a in res.atoms)
+
+    solute_arr = np.asarray(solute_xyz, dtype=np.float64)
+    water_arr = np.asarray(water_o_xyz, dtype=np.float64)
+    box = solv.box_lengths
+    diff = water_arr[:, None, :] - solute_arr[None, :, :]
+    diff -= np.round(diff / box[None, None, :]) * box[None, None, :]
+    min_ws = float(np.min(np.linalg.norm(diff, axis=-1)))
+    assert min_ws >= 2.39
+
+    # Two ASP residues give net charge -2 -> exactly 2 more NA than CL.
+    assert ion_names.count("NA") - ion_names.count("CL") == 2
+
+
+def test_prepare_molecule_from_file_formats_and_conversions(tmp_path: Path) -> None:
+    # 1. XYZ (water)
+    xyz_path = tmp_path / "water.xyz"
+    xyz_path.write_text(
+        "3\nwater molecule\nO 0.000 0.000 0.000\nH 0.757 0.586 0.000\nH -0.757 0.586 0.000\n",
+        encoding="utf-8",
+    )
+    mol_xyz = prepare_molecule_from_file(xyz_path)
+    assert isinstance(mol_xyz, MoleculeInput)
+    assert mol_xyz.symbols == ("O", "H", "H")
+    assert mol_xyz.atomic_numbers.tolist() == [8, 1, 1]
+    assert mol_xyz.total_charge == 0
+
+    atoms = mol_xyz.to_atoms()
+    assert isinstance(atoms, Atoms)
+    assert atoms.count == 3
+
+    qc_sys = mol_xyz.to_molecular_system()
+    assert isinstance(qc_sys, MolecularSystem)
+    assert np.allclose(qc_sys.positions_bohr * BOHR_TO_ANGSTROM, mol_xyz.positions)
+
+    mlip_in = mol_xyz.to_mlip_inputs()
+    assert mlip_in["atomic_numbers"].tolist() == [8, 1, 1]
+    assert mlip_in["positions"].shape == (3, 3)
+
+    # 2. SDF V2000 (acetate anion with M  CHG)
+    sdf_path = tmp_path / "hydroxide.sdf"
+    sdf_path.write_text(
+        "\n".join([
+            "hydroxide",
+            "  native",
+            "",
+            "  2  1  0  0  0  0  0  0  0  0999 V2000",
+            "    0.0000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+            "    0.9600    0.0000    0.0000 H   0  0  0  0  0  0  0  0  0  0  0  0",
+            "  1  2  1  0  0  0  0",
+            "M  CHG  1   1  -1",
+            "M  END",
+            "$$$$",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    mol_sdf = prepare_molecule_from_file(sdf_path)
+    assert mol_sdf.symbols == ("O", "H")
+    assert mol_sdf.total_charge == -1
+    assert mol_sdf.bonds.tolist() == [[0, 1]]
+
+    # 3. MOL2
+    mol2_path = tmp_path / "h2o.mol2"
+    mol2_path.write_text(
+        "\n".join([
+            "@<TRIPOS>MOLECULE",
+            "water",
+            "3 2 0 0 0",
+            "SMALL",
+            "USER_CHARGES",
+            "@<TRIPOS>ATOM",
+            "  1 O1  0.000 0.000 0.000 O.3 1 WAT -0.834",
+            "  2 H1  0.757 0.586 0.000 H   1 WAT  0.417",
+            "  3 H2 -0.757 0.586 0.000 H   1 WAT  0.417",
+            "@<TRIPOS>BOND",
+            "  1 1 2 1",
+            "  2 1 3 1",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    mol_mol2 = prepare_molecule_from_file(mol2_path)
+    assert mol_mol2.symbols == ("O", "H", "H")
+    assert mol_mol2.bonds.shape == (2, 2)
+    assert mol_mol2.total_charge == 0
+
+    # 4. PDB
+    pdb_path = tmp_path / "water.pdb"
+    pdb_path.write_text(
+        "\n".join([
+            "HETATM    1  O   HOH A   1       0.000   0.000   0.000  1.00  0.00           O",
+            "HETATM    2  H1  HOH A   1       0.757   0.586   0.000  1.00  0.00           H",
+            "HETATM    3  H2  HOH A   1      -0.757   0.586   0.000  1.00  0.00           H",
+            "END",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    mol_pdb = prepare_molecule_from_file(pdb_path)
+    assert mol_pdb.symbols == ("O", "H", "H")
+    assert mol_pdb.bonds.shape == (2, 2)
+
+
+def test_prepare_molecule_from_smiles_missing_rdkit_error() -> None:
+    with (
+        patch.object(importlib.util, "find_spec", return_value=None),
+        pytest.raises(MissingPrepDependencyError, match="rdkit"),
+    ):
+        prepare_molecule_from_smiles("CCO")
+
+
+def test_prepare_molecule_from_smiles_optional_rdkit() -> None:
+    pytest.importorskip("rdkit")
+    mol = prepare_molecule_from_smiles("CCO", seed=7, optimize=True)
+    assert mol.atom_count == 9
+    assert mol.total_charge == 0
+    assert mol.bonds.shape[0] == 8
+
+
+def test_prepare_pdb_vacuum_mode_clears_crystal_box(tmp_path: Path) -> None:
+    peptide = _build_ideal_peptide_structure(["ALA", "GLY"])
+    peptide.box_lengths = np.array([50.0, 50.0, 50.0], dtype=np.float64)
+    pdb_path = tmp_path / "dipeptide.pdb"
+    peptide.write_pdb(pdb_path)
+
+    prepared = prepare_pdb(pdb_path, solvate=False, constraints="hbonds", relax_steps=5)
+    assert prepared.cell_lengths.size == 0
+    assert prepared.pme_mesh_shape.size == 0
+    bundle = build_mlx_simulation_bundle(prepared, require_production=True)
+    total_e = sum(
+        float(term.energy_forces(bundle.system.positions, cell=None)[0])
+        for term in bundle.force_terms
+    )
+    assert np.isfinite(total_e)
+
+
+def test_xml_ff_rejects_incompatible_14_scales_and_lj_mixing() -> None:
+    amber_nb = """<ForceField>
+      <AtomTypes><Type name="A" class="A" element="C" mass="12.011"/></AtomTypes>
+      <NonbondedForce coulomb14scale="0.833333" lj14scale="0.5">
+        <Atom type="A" charge="0.0" sigma="0.34" epsilon="0.4"/>
+      </NonbondedForce>
+    </ForceField>"""
+    charmm_nb = """<ForceField>
+      <AtomTypes><Type name="B" class="B" element="C" mass="12.011"/></AtomTypes>
+      <NonbondedForce coulomb14scale="1.0" lj14scale="1.0">
+        <Atom type="B" charge="0.0" sigma="0.34" epsilon="0.0"/>
+      </NonbondedForce>
+    </ForceField>"""
+    with pytest.raises(ValueError, match="incompatible <NonbondedForce> 1-4 scaling"):
+        XMLForceField.from_xml_strings(amber_nb, charmm_nb)
+
+    same_scale_lj = """<ForceField>
+      <AtomTypes><Type name="B" class="B" element="C" mass="12.011"/></AtomTypes>
+      <LennardJonesForce lj14scale="1.0">
+        <Atom type="B" sigma="0.34" epsilon="0.4"/>
+      </LennardJonesForce>
+    </ForceField>"""
+    with pytest.raises(ValueError, match="cannot mix <LennardJonesForce>"):
+        XMLForceField.from_xml_strings(amber_nb, same_scale_lj)
+
+
+def test_charmm_xml_preserves_periodic_and_harmonic_impropers(tmp_path: Path) -> None:
+    str_file = tmp_path / "mixed_imp.str"
+    str_file.write_text(
+        "\n".join(
+            [
+                "* mixed periodic and harmonic impropers",
+                "read rtf card append",
+                "MASS 1 C1 12.011 C",
+                "MASS 2 N1 14.007 N",
+                "MASS 3 O1 15.999 O",
+                "MASS 4 H1 1.008 H",
+                "RESI MIX 0.0",
+                "ATOM CA C1 0.0",
+                "ATOM NA N1 0.0",
+                "ATOM OA O1 0.0",
+                "ATOM HA H1 0.0",
+                "BOND CA NA CA OA CA HA",
+                "END",
+                "read para card flex append",
+                "BONDS",
+                "C1 N1 300.0 1.45",
+                "C1 O1 500.0 1.23",
+                "C1 H1 340.0 1.09",
+                "ANGLES",
+                "N1 C1 O1 50.0 120.0",
+                "N1 C1 H1 40.0 120.0",
+                "O1 C1 H1 40.0 120.0",
+                "IMPROPER",
+                "C1 N1 O1 H1 20.0 0 0.0",
+                "C1 O1 H1 N1 5.0 2 180.0",
+                "NONBONDED",
+                "C1 0.0 -0.10 1.90",
+                "N1 0.0 -0.15 1.80",
+                "O1 0.0 -0.15 1.70",
+                "H1 0.0 -0.02 1.20",
+                "END",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    xml_text = charmm_residue_to_xml(str_file, "MIX")
+    ff = XMLForceField.from_xml_strings(xml_text)
+    assert len(ff.harmonic_impropers) == 1
+    assert len(ff.impropers) == 1
+    assert ff.impropers[0].terms[0][0] == 2
+
+
+def test_pdb_parser_handles_4char_resname_ter_wrapped_resids_and_trailing_conect(
+    tmp_path: Path,
+) -> None:
+    pdb = tmp_path / "edge.pdb"
+    pdb.write_text(
+        "\n".join(
+            [
+                "MODEL        1",
+                "ATOM      1  O   TIP3    1       0.000   0.000   0.000  1.00  0.00           O",
+                "ATOM      2  H1  TIP3    1       0.957   0.000   0.000  1.00  0.00           H",
+                "ATOM      3  H2  TIP3    1      -0.240   0.927   0.000  1.00  0.00           H",
+                "TER",
+                "ATOM      4  O   TIP3    1       5.000   0.000   0.000  1.00  0.00           O",
+                "ATOM      5  H1  TIP3    1       5.957   0.000   0.000  1.00  0.00           H",
+                "ATOM      6  H2  TIP3    1       4.760   0.927   0.000  1.00  0.00           H",
+                "ENDMDL",
+                "MODEL        2",
+                "ATOM      1  O   TIP3    1       9.000   9.000   9.000  1.00  0.00           O",
+                "ENDMDL",
+                "CONECT    1    2    3",
+                "END",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    st = load_structure(pdb, use_gemmi=False)
+    assert len(st.chains) == 2
+    assert st.chains[0].residues[0].name == "TIP3"
+    assert st.chains[1].residues[0].name == "TIP3"
+    assert st.atom_count == 6
+    assert (0, 1) in st.bonds and (0, 2) in st.bonds
+
+
+def test_solvate_multivalent_salt_stoichiometry_and_wrap_periodic_edge() -> None:
+    from mlx_atomistic.prep.builder._solvate import _wrap_periodic
+
+    box = np.array([30.0, 30.0, 30.0], dtype=np.float64)
+    wrapped = _wrap_periodic(np.array([[-1.0e-17, -0.0, 30.0]], dtype=np.float64), box)
+    assert np.all(wrapped >= 0.0)
+    assert np.all(wrapped < box[None, :])
+
+    water = Residue(
+        name="HOH",
+        resid=1,
+        chain_id="A",
+        atoms=[
+            AtomRecord("O", "O", np.array([0.0, 0.0, 0.0])),
+            AtomRecord("H1", "H", np.array([0.9572, 0.0, 0.0])),
+            AtomRecord("H2", "H", np.array([-0.2399, 0.9266, 0.0])),
+        ],
+    )
+    st = Structure(chains=[Chain("A", [water])], bonds=[(0, 1), (0, 2)])
+    solv = solvate_and_ionize(
+        st,
+        box_lengths=(24.0, 24.0, 24.0),
+        ionic_strength_m=0.4,
+        neutralize=True,
+        positive_ion="MG",
+        negative_ion="CL",
+        solute_charge=0.0,
+        seed=5,
+    )
+    mg_count = sum(1 for c in solv.chains for r in c.residues if r.name == "MG")
+    cl_count = sum(1 for c in solv.chains for r in c.residues if r.name == "CL")
+    assert mg_count > 0
+    assert cl_count == 2 * mg_count
+
+
+def test_xml_ff_multiresidue_disu_patch_and_charmm2024_script_impropers() -> None:
+    xml_text = """<ForceField>
+      <AtomTypes>
+        <Type name="C" class="C" element="C" mass="12.011"/>
+        <Type name="S" class="S" element="S" mass="32.06"/>
+        <Type name="S_D" class="SD" element="S" mass="32.06"/>
+        <Type name="H" class="H" element="H" mass="1.008"/>
+        <Type name="O" class="O" element="O" mass="15.999"/>
+      </AtomTypes>
+      <Residues>
+        <Residue name="CYS">
+          <Atom name="CB" type="C" charge="0.0"/>
+          <Atom name="SG" type="S" charge="0.0"/>
+          <Atom name="HG1" type="H" charge="0.0"/>
+          <Atom name="HB1" type="H" charge="0.0"/>
+          <Atom name="O1" type="O" charge="0.0"/>
+          <Bond atomName1="CB" atomName2="SG"/>
+          <Bond atomName1="SG" atomName2="HG1"/>
+          <Bond atomName1="CB" atomName2="HB1"/>
+          <Bond atomName1="CB" atomName2="O1"/>
+        </Residue>
+      </Residues>
+      <Patches>
+        <Patch name="DISU" residues="2">
+          <RemoveAtom name="1:HG1"/>
+          <RemoveAtom name="2:HG1"/>
+          <ChangeAtom name="1:SG" type="S_D" charge="0.0"/>
+          <ChangeAtom name="2:SG" type="S_D" charge="0.0"/>
+          <AddBond atomName1="1:SG" atomName2="2:SG"/>
+          <ApplyToResidue name="1:CYS"/>
+          <ApplyToResidue name="2:CYS"/>
+        </Patch>
+      </Patches>
+      <HarmonicBondForce>
+        <Bond class1="C" class2="SD" length="0.181" k="200000.0"/>
+        <Bond class1="SD" class2="SD" length="0.203" k="200000.0"/>
+        <Bond class1="C" class2="H" length="0.109" k="280000.0"/>
+        <Bond class1="C" class2="O" length="0.123" k="400000.0"/>
+      </HarmonicBondForce>
+      <HarmonicAngleForce>
+        <Angle class1="C" class2="SD" class3="SD" angle="1.80" k="300.0"/>
+        <Angle class1="H" class2="C" class3="SD" angle="1.91" k="300.0"/>
+        <Angle class1="O" class2="C" class3="SD" angle="1.91" k="300.0"/>
+        <Angle class1="H" class2="C" class3="O" angle="1.91" k="300.0"/>
+      </HarmonicAngleForce>
+      <NonbondedForce coulomb14scale="1.0" lj14scale="1.0">
+        <UseAttributeFromResidue name="charge"/>
+        <Atom class="C" sigma="0.34" epsilon="0.1"/>
+        <Atom class="SD" sigma="0.35" epsilon="0.2"/>
+        <Atom class="H" sigma="0.10" epsilon="0.01"/>
+        <Atom class="O" sigma="0.30" epsilon="0.2"/>
+      </NonbondedForce>
+      <Script>
+residue_impropers = {
+    'CYS': (((0, 'CB'), (0, 'SG'), (0, 'HB1'), (0, 'O1')),),
+}
+patch_impropers = {}
+delete_impropers = {}
+residue_order = {'CYS': 0}
+patch_order = {}
+periodic_improper_types = {}
+harmonic_improper_types = {
+    ('C', 'SD', 'H', 'O'): ((125.0, 0.0),),
+}
+      </Script>
+    </ForceField>"""
+    ff = XMLForceField.from_xml_strings(xml_text)
+    r1 = Residue(
+        name="CYS",
+        resid=1,
+        chain_id="A",
+        atoms=[
+            AtomRecord("CB", "C", np.array([0.0, 0.0, 0.0])),
+            AtomRecord("SG", "S", np.array([1.81, 0.0, 0.0])),
+            AtomRecord("HB1", "H", np.array([-0.5, 0.9, 0.0])),
+            AtomRecord("O1", "O", np.array([-0.5, -0.9, 0.2])),
+        ],
+    )
+    r2 = Residue(
+        name="CYS",
+        resid=2,
+        chain_id="A",
+        atoms=[
+            AtomRecord("CB", "C", np.array([5.65, 0.0, 0.0])),
+            AtomRecord("SG", "S", np.array([3.84, 0.0, 0.0])),
+            AtomRecord("HB1", "H", np.array([6.15, 0.9, 0.0])),
+            AtomRecord("O1", "O", np.array([6.15, -0.9, 0.2])),
+        ],
+    )
+    st = Structure(
+        chains=[Chain("A", [r1, r2])],
+        bonds=[(0, 1), (0, 2), (0, 3), (4, 5), (4, 6), (4, 7), (1, 5)],
+    )
+    prep = ff.create_prepared_system(st, constraints="hbonds", nonbonded_cutoff=None)
+    assert prep.atom_count == 8
+    assert prep.impropers.shape == (2, 4)
+    assert np.allclose(prep.improper_k, 125.0)
+    assert np.all(prep.improper_periodicity == 0.0)

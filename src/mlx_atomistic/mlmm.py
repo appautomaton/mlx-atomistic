@@ -1,24 +1,34 @@
-"""Couple a learned solute energy to a classical periodic system.
+"""Couple a learned or quantum active region to a classical system.
 
-``mlx_atomistic.prep.mlmm`` removes the solute's classical internal energy.
-`AceFFSoluteForceTerm` supplies the replacement at run time with mechanical
-embedding. The solute keeps fixed classical charges for every interaction with
-its surroundings. `AceFFRespSoluteForceTerm` uses AceFF-2-RESP-1 and can replace
-those charges in the Coulomb energy between the solute and its environment.
+``mlx_atomistic.prep.mlmm`` removes the classical internal energy of a whole
+solute or a covalently embedded active region. `AceFFSoluteForceTerm` supplies
+the replacement for a whole solute with mechanical embedding.
+`AceFFRespSoluteForceTerm` uses AceFF-2-RESP-1 and can replace those charges in
+the Coulomb energy between the solute and its environment.
+`CovalentMLMMForceTerm` evaluates any isolated active-region model or quantum
+chemistry term on an active region capped by link atoms and maps the link-atom
+forces back onto the boundary atoms by the exact chain rule.
 """
 
 from __future__ import annotations
 
+import sys
 from collections import deque
-from collections.abc import Callable, Sequence
-from typing import ClassVar
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar
 
 import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.artifacts import PreparedMLXArtifact
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.mlip import MLIPForceTerm
 from mlx_atomistic.mlip_weights import SUPPORTED_TOTAL_CHARGES
+from mlx_atomistic.qc.molecule import (
+    _SYMBOL_TO_Z as _ALL_SYMBOL_TO_Z,
+)
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM
 from mlx_atomistic.tensornet2 import (
     _SYMBOL_TO_Z,
     EV_TO_KJ_MOL_CODATA,
@@ -30,7 +40,36 @@ from mlx_atomistic.tensornet2 import (
 from mlx_atomistic.units import MDUnitSystem
 
 STRIP_SCHEMA = "mlx-atomistic.mlmm-solute-strip.v1"
+COVALENT_STRIP_SCHEMA = "mlx-atomistic.covalent-mlmm-strip.v1"
 EMBEDDING_ARMS = ("control", "static", "dynamic")
+# Standard hydrogen link-atom placement ratios g = r(Q1-H) / r(Q1-M1) indexed
+# by (Q1_element, M1_element).
+DEFAULT_LINK_SCALE_FACTORS: dict[tuple[str, str], float] = {
+    ("C", "C"): 0.723,
+    ("C", "N"): 0.747,
+    ("N", "C"): 0.692,
+    ("C", "O"): 0.762,
+    ("O", "C"): 0.671,
+    ("C", "S"): 0.599,
+    ("S", "C"): 0.736,
+    ("C", "P"): 0.592,
+    ("P", "C"): 0.772,
+    ("N", "N"): 0.697,
+    ("O", "P"): 0.596,
+    ("P", "O"): 0.882,
+    ("S", "S"): 0.654,
+}
+_HARTREE_TO_EV = 27.211386245988
+_HARTREE_TO_KJ_MOL = _HARTREE_TO_EV * EV_TO_KJ_MOL_CODATA
+_TRICLINIC_OFFSETS_F64 = np.asarray(
+    [
+        (i, j, k)
+        for i in (-1, 0, 1)
+        for j in (-1, 0, 1)
+        for k in (-1, 0, 1)
+    ],
+    dtype=np.float64,
+)
 _NEUTRAL_LIMIT_E = 1.0e-3
 _RECIPROCAL_CUTOFF_PER_ANGSTROM = 2.0
 # Largest Gaussian weight exp(-k^2 / 4 alpha^2) that the reciprocal cutoff may drop. The
@@ -931,12 +970,962 @@ def _bond_tree(solute: np.ndarray, solute_bonds: np.ndarray) -> list[tuple[int, 
     return tree
 
 
+def _normalize_element_symbol(symbol: object) -> str:
+    """Normalize an element symbol and verify it exists in the periodic table."""
+
+    if not isinstance(symbol, str):
+        msg = f"element symbol must be a string, got {symbol!r}"
+        raise ValueError(msg)
+    normalized = symbol.strip().capitalize()
+    if normalized not in _ALL_SYMBOL_TO_Z:
+        msg = f"unsupported element symbol: {symbol!r}"
+        raise ValueError(msg)
+    return normalized
+
+
+def _element_symbol_to_z(symbol: str) -> int:
+    """Map an element symbol to its atomic number."""
+
+    return _ALL_SYMBOL_TO_Z[_normalize_element_symbol(symbol)]
+
+
+def _require_nonbool_int(value: object, *, label: str) -> int:
+    """Validate that a value is an integer and not a bool."""
+
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        msg = f"{label} must be an integer, got {value!r}"
+        raise ValueError(msg)
+    return int(value)
+
+
+def _require_positive_float(value: object, *, label: str) -> float:
+    """Validate that a value is a finite positive real scalar."""
+
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        msg = f"{label} must be a positive finite real number, got {value!r}"
+        raise ValueError(msg)
+    scalar = float(value)
+    if not np.isfinite(scalar) or scalar <= 0.0:
+        msg = f"{label} must be positive and finite, got {value!r}"
+        raise ValueError(msg)
+    return scalar
+
+
+def _as_float_mx(value: mx.array | np.ndarray | Sequence[Sequence[float]]) -> mx.array:
+    """Convert numeric coordinates to an MLX array while preserving floating dtype."""
+
+    if isinstance(value, mx.array):
+        if mx.issubdtype(value.dtype, mx.floating):
+            return value
+        return value.astype(mx.float32)
+    return as_mx_array(value)
+
+
+@dataclass(frozen=True)
+class LinkAtomSpec:
+    """Specification of one covalent-boundary link atom.
+
+    Each link atom caps a cut covalent bond ``(q1_global, m1_global)`` between an
+    active-region atom ``Q1`` and a classical environment host atom ``M1``. The
+    link atom sits at ``R_L = R_Q1 + scale * minimum_image(R_M1 - R_Q1)``.
+
+    Attributes:
+        q1_local: Index of the active boundary atom inside ``active_indices``.
+        q1_global: Global atom index of the active boundary atom.
+        m1_global: Global atom index of the classical boundary host atom.
+        scale: Fractional placement weight along ``Q1 -> M1`` in ``(0, 1)``.
+        element: Element symbol of the capping link atom. Defaults to ``"H"``.
+        atomic_number: Atomic number matching ``element``. Defaults to ``1``.
+    """
+
+    q1_local: int
+    q1_global: int
+    m1_global: int
+    scale: float
+    element: str = "H"
+    atomic_number: int = 1
+
+    def __post_init__(self) -> None:
+        """Validate indices, placement scale, and element metadata."""
+
+        q1_local = _require_nonbool_int(self.q1_local, label="q1_local")
+        q1_global = _require_nonbool_int(self.q1_global, label="q1_global")
+        m1_global = _require_nonbool_int(self.m1_global, label="m1_global")
+        if q1_local < 0 or q1_global < 0 or m1_global < 0:
+            raise ValueError("link atom indices must be non-negative")
+        if q1_global == m1_global:
+            raise ValueError("q1_global and m1_global must be distinct atom indices")
+        scale = _require_positive_float(self.scale, label="scale")
+        if scale >= 1.0:
+            msg = f"link atom scale must lie strictly in (0, 1), got {scale:g}"
+            raise ValueError(msg)
+        element = _normalize_element_symbol(self.element)
+        expected_z = _ALL_SYMBOL_TO_Z[element]
+        atomic_number = _require_nonbool_int(self.atomic_number, label="atomic_number")
+        if atomic_number != expected_z:
+            msg = (
+                f"atomic_number {atomic_number} does not match element {element!r} "
+                f"(expected {expected_z})"
+            )
+            raise ValueError(msg)
+        object.__setattr__(self, "q1_local", q1_local)
+        object.__setattr__(self, "q1_global", q1_global)
+        object.__setattr__(self, "m1_global", m1_global)
+        object.__setattr__(self, "scale", scale)
+        object.__setattr__(self, "element", element)
+        object.__setattr__(self, "atomic_number", atomic_number)
+
+
+def _validate_active_and_links(
+    active_indices: Sequence[int] | np.ndarray | mx.array,
+    link_specs: Sequence[LinkAtomSpec],
+    n_atoms: int,
+) -> tuple[np.ndarray, tuple[LinkAtomSpec, ...]]:
+    """Validate active indices and link specifications against system size."""
+
+    atom_count = _require_nonbool_int(n_atoms, label="n_atoms")
+    if atom_count <= 0:
+        raise ValueError("n_atoms must be positive")
+    active = np.asarray(active_indices)
+    if (
+        active.ndim != 1
+        or active.size == 0
+        or not np.issubdtype(active.dtype, np.integer)
+        or np.any((active < 0) | (active >= atom_count))
+        or np.unique(active).size != active.size
+    ):
+        raise ValueError("active_indices must be nonempty, unique, in-range integer atom indices")
+    active_i64 = active.astype(np.int64)
+    active_set = set(active_i64.tolist())
+    specs = tuple(link_specs)
+    for spec in specs:
+        if not isinstance(spec, LinkAtomSpec):
+            msg = f"link_specs entries must be LinkAtomSpec instances, got {type(spec).__name__}"
+            raise TypeError(msg)
+        if spec.q1_local >= active_i64.size:
+            msg = (
+                f"link spec q1_local={spec.q1_local} is out of range for "
+                f"{active_i64.size} active atoms"
+            )
+            raise ValueError(msg)
+        if int(active_i64[spec.q1_local]) != spec.q1_global:
+            msg = (
+                f"link spec q1_global={spec.q1_global} does not match "
+                f"active_indices[{spec.q1_local}]={int(active_i64[spec.q1_local])}"
+            )
+            raise ValueError(msg)
+        if spec.m1_global >= atom_count:
+            msg = f"link spec m1_global={spec.m1_global} is outside [0, {atom_count})"
+            raise ValueError(msg)
+        if spec.m1_global in active_set:
+            msg = f"link spec m1_global={spec.m1_global} must lie outside active_indices"
+            raise ValueError(msg)
+    return active_i64, specs
+
+
+def _spanning_forest_arrays(
+    active: np.ndarray,
+    active_bonds: Sequence[Sequence[int]] | np.ndarray | None,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Build spanning-forest unwrapping arrays for one or more active fragments.
+
+    Atoms within each covalently connected fragment unwrap along internal bonds.
+    Additional fragments align their root to ``active[0]`` by minimum image.
+    """
+
+    n_active = int(active.size)
+    if n_active <= 1:
+        empty_idx = as_mx_array(np.empty((0,), dtype=np.int32), dtype=mx.int32)
+        empty_paths = as_mx_array(np.zeros((n_active, 0), dtype=np.float32), dtype=mx.float32)
+        return empty_idx, empty_idx, empty_paths
+
+    if active_bonds is None or np.asarray(active_bonds).size == 0:
+        tree = [(0, idx) for idx in range(1, n_active)]
+    else:
+        neighbors = _bond_neighbors(active, active_bonds)
+        tree = []
+        seen: set[int] = set()
+        for start in range(n_active):
+            if start in seen:
+                continue
+            seen.add(start)
+            if start != 0:
+                tree.append((0, start))
+            queue = deque([start])
+            while queue:
+                parent = queue.popleft()
+                for child in neighbors[parent]:
+                    if child not in seen:
+                        seen.add(child)
+                        tree.append((parent, child))
+                        queue.append(child)
+
+    paths = np.zeros((n_active, len(tree)), dtype=np.float32)
+    for edge, (parent, child) in enumerate(tree):
+        paths[child] = paths[parent]
+        paths[child, edge] = 1.0
+    pairs = np.asarray(tree, dtype=np.int32).reshape((-1, 2))
+    return (
+        as_mx_array(pairs[:, 0], dtype=mx.int32),
+        as_mx_array(pairs[:, 1], dtype=mx.int32),
+        as_mx_array(paths, dtype=mx.float32),
+    )
+
+
+def _minimum_image_preserve_dtype(displacement: mx.array, cell: Cell) -> mx.array:
+    """Compute minimum-image displacements while preserving floating-point dtype."""
+
+    if displacement.size == 0:
+        return displacement
+    if displacement.dtype != mx.float64:
+        return cell.minimum_image(displacement)
+    if cell.is_orthorhombic:
+        lengths = mx.diag(cell.matrix).astype(mx.float64)
+        image = mx.stop_gradient(mx.round(displacement / lengths))
+        return displacement - lengths * image
+    matrix_np = np.asarray(cell.matrix, dtype=np.float64)
+    inv_matrix = mx.array(np.linalg.inv(matrix_np), dtype=mx.float64)
+    matrix = mx.array(matrix_np, dtype=mx.float64)
+    fractional = mx.matmul(displacement, inv_matrix)
+    base_offset = mx.stop_gradient(mx.round(fractional))
+    detached_base = mx.stop_gradient(displacement) - mx.matmul(base_offset, matrix)
+    offsets = mx.array(_TRICLINIC_OFFSETS_F64, dtype=mx.float64)
+    shifts = mx.matmul(offsets, matrix)
+    candidates = detached_base[..., None, :] + shifts
+    best_index = mx.argmin(mx.sum(candidates * candidates, axis=-1), axis=-1)
+    chosen_offset = mx.stop_gradient(offsets[best_index])
+    return displacement + mx.matmul(chosen_offset - base_offset, matrix)
+
+
+def _unwrap_active_with_tree(
+    local: mx.array,
+    cell: Cell | None,
+    parents: mx.array,
+    children: mx.array,
+    paths: mx.array,
+) -> mx.array:
+    """Unwrap active coordinates with constant integer lattice shifts."""
+
+    if cell is None:
+        return local
+    dtype = local.dtype
+    if cell.is_orthorhombic:
+        lengths = mx.diag(cell.matrix).astype(dtype)
+        base_shift = mx.floor(local[0] / lengths)
+        if local.shape[0] > 1:
+            steps = local[children] - local[parents]
+            edge_shifts = mx.round(steps / lengths)
+            shifts = base_shift + mx.round(mx.matmul(paths.astype(dtype), edge_shifts))
+        else:
+            shifts = base_shift[None, :]
+        if dtype == mx.float32:
+            coarse = mx.round(lengths * 64.0) / 64.0
+            unwrapped = local - mx.stop_gradient(shifts * coarse)
+            return unwrapped - mx.stop_gradient(shifts * (lengths - coarse))
+        return local - mx.stop_gradient(shifts * lengths)
+
+    matrix_np = np.asarray(cell.matrix, dtype=np.float64)
+    matrix = mx.array(matrix_np, dtype=dtype)
+    inv_matrix = mx.array(np.linalg.inv(matrix_np), dtype=dtype)
+    base_n = mx.floor(mx.matmul(local[0:1], inv_matrix))
+    if local.shape[0] > 1:
+        steps = local[children] - local[parents]
+        min_steps = _minimum_image_preserve_dtype(steps, cell)
+        edge_n = mx.round(mx.matmul(steps - min_steps, inv_matrix))
+        atom_n = base_n + mx.round(mx.matmul(paths.astype(dtype), edge_n))
+    else:
+        atom_n = base_n
+    return local - mx.stop_gradient(mx.matmul(atom_n, matrix))
+
+
+def project_link_atoms(
+    positions: mx.array,
+    active_indices: Sequence[int] | np.ndarray | mx.array,
+    link_specs: Sequence[LinkAtomSpec],
+    cell: Cell | None = None,
+    *,
+    active_bonds: Sequence[Sequence[int]] | np.ndarray | None = None,
+) -> mx.array:
+    """Build differentiable active-plus-link coordinates from full-system positions.
+
+    Under periodic boundary conditions, active atoms are first unwrapped relative
+    to ``active_indices[0]`` along ``active_bonds`` (or by minimum image when
+    ``active_bonds`` is omitted), so periodic wall crossings never tear the
+    active region apart. Each link atom is then placed at
+    ``R_q1_unwrapped + g * minimum_image(R_m1 - R_q1, cell)``.
+
+    Args:
+        positions: Full-system Cartesian coordinates of shape ``(N, 3)``.
+        active_indices: Global atom indices of the active region in local order.
+        link_specs: Sequence of link-atom specifications for cut boundary bonds.
+        cell: Optional periodic simulation cell. Defaults to ``None``.
+        active_bonds: Optional global index pairs for covalent bonds internal to
+            the active region used for spanning-forest unwrapping.
+
+    Returns:
+        Coordinate array of shape ``(n_active + n_links, 3)`` preserving the
+        floating-point dtype of ``positions``.
+
+    Raises:
+        ValueError: If ``positions``, ``active_indices``, or ``link_specs`` are
+            inconsistent.
+        TypeError: If any entry of ``link_specs`` is not a `LinkAtomSpec`.
+    """
+
+    pos = _as_float_mx(positions)
+    if pos.ndim != 2 or pos.shape[1] != 3 or pos.shape[0] == 0:
+        msg = f"positions must have shape (n_atoms, 3), got {tuple(pos.shape)}"
+        raise ValueError(msg)
+    active, specs = _validate_active_and_links(active_indices, link_specs, int(pos.shape[0]))
+    active_mx = as_mx_array(active.astype(np.int32), dtype=mx.int32)
+    local = pos[active_mx]
+    if cell is not None:
+        parents, children, paths = _spanning_forest_arrays(active, active_bonds)
+        unwrapped = _unwrap_active_with_tree(local, cell, parents, children, paths)
+    else:
+        unwrapped = local
+    if not specs:
+        return unwrapped
+    q1_local = as_mx_array([spec.q1_local for spec in specs], dtype=mx.int32)
+    q1_global = as_mx_array([spec.q1_global for spec in specs], dtype=mx.int32)
+    m1_global = as_mx_array([spec.m1_global for spec in specs], dtype=mx.int32)
+    scales = mx.array([spec.scale for spec in specs], dtype=pos.dtype)[:, None]
+    raw_delta = pos[m1_global] - pos[q1_global]
+    bond_vectors = raw_delta if cell is None else _minimum_image_preserve_dtype(raw_delta, cell)
+    link_positions = unwrapped[q1_local] + scales * bond_vectors
+    return mx.concatenate([unwrapped, link_positions], axis=0)
+
+
+def project_link_forces(
+    qm_forces: mx.array,
+    active_indices: Sequence[int] | np.ndarray | mx.array,
+    link_specs: Sequence[LinkAtomSpec],
+    n_atoms: int,
+) -> mx.array:
+    """Project active-plus-link forces onto the full system by the chain rule.
+
+    Each active atom receives its direct force ``F_qm[a]``, while each link-atom
+    force ``F_qm[n_active + l]`` splits as ``(1 - g) * F_L`` onto ``q1_global``
+    and ``g * F_L`` onto ``m1_global``. The total force sum is conserved
+    identically.
+
+    Args:
+        qm_forces: Forces on the active-plus-link cluster of shape
+            ``(n_active + n_links, 3)``.
+        active_indices: Global atom indices of the active region in local order.
+        link_specs: Sequence of link-atom specifications matching the trailing
+            rows of ``qm_forces``.
+        n_atoms: Total atom count of the full system.
+
+    Returns:
+        Full-system forces of shape ``(n_atoms, 3)`` preserving the dtype of
+        ``qm_forces``.
+
+    Raises:
+        ValueError: If ``qm_forces``, ``active_indices``, ``link_specs``, or
+            ``n_atoms`` are invalid or inconsistent.
+        TypeError: If any entry of ``link_specs`` is not a `LinkAtomSpec`.
+    """
+
+    forces_qm = _as_float_mx(qm_forces)
+    active, specs = _validate_active_and_links(active_indices, link_specs, n_atoms)
+    n_active = int(active.size)
+    expected_rows = n_active + len(specs)
+    if forces_qm.shape != (expected_rows, 3):
+        msg = f"qm_forces must have shape ({expected_rows}, 3), got {tuple(forces_qm.shape)}"
+        raise ValueError(msg)
+    active_mx = as_mx_array(active.astype(np.int32), dtype=mx.int32)
+    dtype = forces_qm.dtype
+    global_forces = mx.zeros((int(n_atoms), 3), dtype=dtype)
+    global_forces = global_forces.at[active_mx].add(forces_qm[:n_active])
+    if specs:
+        link_forces = forces_qm[n_active:]
+        q1_global = as_mx_array([spec.q1_global for spec in specs], dtype=mx.int32)
+        m1_global = as_mx_array([spec.m1_global for spec in specs], dtype=mx.int32)
+        scales = mx.array([spec.scale for spec in specs], dtype=dtype)[:, None]
+        one = mx.array(1.0, dtype=dtype)
+        global_forces = global_forces.at[q1_global].add((one - scales) * link_forces)
+        global_forces = global_forces.at[m1_global].add(scales * link_forces)
+    return global_forces
+
+
+def _units_from_metadata_mapping(raw_units: Mapping[str, Any] | None) -> MDUnitSystem | None:
+    """Resolve physical MD units from a prepared metadata mapping if present."""
+
+    if not raw_units:
+        return None
+    for key, value in raw_units.items():
+        if "reduced" in str(value).lower():
+            msg = f"covalent ML/MM requires physical units, got {key}={value!r}"
+            raise ValueError(msg)
+    has_full_schema = (
+        ("coordinates" in raw_units or "length" in raw_units)
+        and all(k in raw_units for k in ("mass", "charge", "energy", "time", "temperature"))
+    )
+    if has_full_schema:
+        return MDUnitSystem.from_metadata(raw_units)
+    coordinates = str(raw_units.get("coordinates") or raw_units.get("length") or "angstrom")
+    energy = str(raw_units.get("energy") or "kilojoule_per_mole")
+    raw_coulomb = raw_units.get("coulomb_constant")
+    units = MDUnitSystem(
+        coordinates=coordinates,
+        energy=energy,
+        coulomb_constant=None if raw_coulomb is None else float(raw_coulomb),
+    )
+    units.validate()
+    return units
+
+
+def _parse_covalent_record(
+    protocol_metadata: Mapping[str, Any],
+    symbols: np.ndarray,
+    atom_count: int,
+) -> tuple[np.ndarray, np.ndarray, tuple[LinkAtomSpec, ...], np.ndarray]:
+    """Parse and validate a ``covalent_mlmm`` stripping record."""
+
+    record = protocol_metadata.get("covalent_mlmm", {})
+    if not isinstance(record, Mapping) or record.get("schema") != COVALENT_STRIP_SCHEMA:
+        msg = (
+            "system has no covalent ML/MM stripping record. Adding an active-region "
+            "term to a complete classical system would double-count internal energy"
+        )
+        raise ValueError(msg)
+    active = np.asarray(record["active_indices"], dtype=np.int64)
+    if (
+        active.ndim != 1
+        or active.size == 0
+        or np.any((active < 0) | (active >= atom_count))
+        or np.unique(active).size != active.size
+    ):
+        raise ValueError("recorded covalent_mlmm active_indices are invalid")
+    active_bonds = np.asarray(record.get("active_bonds", ()), dtype=np.int64).reshape((-1, 2))
+    local_index = {int(atom): idx for idx, atom in enumerate(active.tolist())}
+    specs: list[LinkAtomSpec] = []
+    for entry in record.get("link_bonds", ()):
+        q1_global = _require_nonbool_int(entry["q1"], label="link_bonds.q1")
+        if q1_global not in local_index:
+            msg = f"link bond q1={q1_global} is not present in recorded active_indices"
+            raise ValueError(msg)
+        m1_global = _require_nonbool_int(entry["m1"], label="link_bonds.m1")
+        scale = _require_positive_float(entry["scale"], label="link_bonds.scale")
+        link_element = _normalize_element_symbol(entry.get("link_element", "H"))
+        specs.append(
+            LinkAtomSpec(
+                q1_local=local_index[q1_global],
+                q1_global=q1_global,
+                m1_global=m1_global,
+                scale=scale,
+                element=link_element,
+                atomic_number=_element_symbol_to_z(link_element),
+            )
+        )
+    active_z = [_element_symbol_to_z(str(sym)) for sym in np.asarray(symbols)[active]]
+    link_z = [spec.atomic_number for spec in specs]
+    qm_z = np.asarray(active_z + link_z, dtype=np.int32)
+    return active, active_bonds, tuple(specs), qm_z
+
+
+def _resolve_active_term_adapter(
+    active_term: object,
+    *,
+    n_qm: int,
+    qm_atomic_numbers: np.ndarray | None,
+    sys_to_angstrom: float,
+) -> tuple[str, float, float]:
+    """Inspect ``active_term`` and return ``(mode, auto_energy_scale, auto_length_scale)``."""
+
+    if isinstance(active_term, AceFFForceTerm):
+        if active_term._n_atoms != n_qm:
+            msg = (
+                f"AceFFForceTerm expects {active_term._n_atoms} atoms, "
+                f"but active plus link cluster has {n_qm}"
+            )
+            raise ValueError(msg)
+        if qm_atomic_numbers is not None:
+            term_z = np.asarray(active_term._z_mx)[0]
+            if not np.array_equal(term_z, qm_atomic_numbers):
+                raise ValueError("AceFFForceTerm atomic numbers do not match active+link cluster")
+        auto_energy = EV_TO_KJ_MOL_CODATA if active_term.energy_scale == 1.0 else 1.0
+        return "force_term", auto_energy, sys_to_angstrom
+
+    if isinstance(active_term, MLIPForceTerm):
+        if active_term.periodic:
+            raise ValueError(
+                "MLIPForceTerm used inside CovalentMLMMForceTerm must set periodic=False"
+            )
+        if active_term._n_atoms != n_qm:
+            msg = (
+                f"MLIPForceTerm expects {active_term._n_atoms} atoms, "
+                f"but active plus link cluster has {n_qm}"
+            )
+            raise ValueError(msg)
+        if qm_atomic_numbers is not None:
+            term_z = np.asarray(active_term._numbers)
+            if not np.array_equal(term_z, qm_atomic_numbers):
+                raise ValueError("MLIPForceTerm atomic numbers do not match active+link cluster")
+        return "force_term", 1.0, 1.0
+
+    qc_mod = sys.modules.get("mlx_atomistic.qc.grad")
+    if qc_mod is not None and isinstance(active_term, qc_mod.QCForceTerm):
+        if active_term.n_atoms != n_qm:
+            msg = (
+                f"QCForceTerm expects {active_term.n_atoms} atoms, "
+                f"but active plus link cluster has {n_qm}"
+            )
+            raise ValueError(msg)
+        if qm_atomic_numbers is not None and tuple(active_term.atomic_numbers) != tuple(
+            qm_atomic_numbers.tolist()
+        ):
+            raise ValueError("QCForceTerm atomic numbers do not match active+link cluster")
+        auto_length = (
+            sys_to_angstrom
+            if active_term.unit == "angstrom"
+            else sys_to_angstrom / BOHR_TO_ANGSTROM
+        )
+        if active_term.energy_unit == "kJ/mol":
+            auto_energy = 1.0
+        elif active_term.energy_unit == "hartree":
+            auto_energy = _HARTREE_TO_KJ_MOL
+        elif active_term.energy_unit == "eV":
+            auto_energy = EV_TO_KJ_MOL_CODATA
+        else:
+            msg = f"unsupported QCForceTerm energy_unit {active_term.energy_unit!r}"
+            raise ValueError(msg)
+        return "force_term", auto_energy, auto_length
+
+    pet_mod = sys.modules.get("mlx_atomistic.pet")
+    if pet_mod is not None and isinstance(active_term, pet_mod.PETForceTerm):
+        if active_term._atom_count != n_qm:
+            msg = (
+                f"PETForceTerm expects {active_term._atom_count} atoms, "
+                f"but active plus link cluster has {n_qm}"
+            )
+            raise ValueError(msg)
+        term_z = getattr(active_term, "atomic_numbers", None)
+        if qm_atomic_numbers is not None and term_z is not None:
+            expected_z = np.asarray(term_z, dtype=np.int32).reshape(-1)
+            if not np.array_equal(expected_z, qm_atomic_numbers):
+                msg = (
+                    "PETForceTerm atomic_numbers do not match active plus link "
+                    "cluster atomic numbers"
+                )
+                raise ValueError(msg)
+        return "force_term", 1.0, sys_to_angstrom
+
+    if callable(getattr(active_term, "energy_forces", None)):
+        return "force_term", 1.0, 1.0
+
+    if callable(active_term):
+        if qm_atomic_numbers is None:
+            raise ValueError("atomic_numbers are required when active_term is a raw callable")
+        return "callable", 1.0, 1.0
+
+    msg = (
+        "active_term must expose energy_forces(positions, cell=None) or be a callable "
+        "(qm_positions, atomic_numbers) -> (energy, forces)"
+    )
+    raise TypeError(msg)
+
+
+class CovalentMLMMForceTerm:
+    """Evaluate a capped active-region model inside a classical atomistic system.
+
+    This term projects the active atoms and covalent-boundary link atoms into an
+    isolated cluster, evaluates ``active_term`` on that cluster, and distributes
+    link-atom forces back onto each ``(Q1, M1)`` boundary pair using the exact
+    chain rule. It composes with `MLIPForceTerm`, `QCForceTerm`,
+    `AceFFForceTerm`, `PETForceTerm`, any custom `ForceTerm` accepting
+    ``energy_forces(qm_positions, cell=None)``, or a raw callable
+    ``(qm_positions, atomic_numbers) -> (energy, forces)``.
+
+    Pair this term with the classical force terms of a system stripped by
+    ``strip_covalent_active_region``. Virials, pressure diagnostics, and NPT
+    are unsupported.
+    """
+
+    uses_neighbor_list: ClassVar[bool] = False
+    supports_compile: ClassVar[bool] = False
+    supports_virial: ClassVar[bool] = False
+    supports_npt: ClassVar[bool] = False
+    _neighbor_tile_diagnostic_policy: ClassVar[str] = "ignore"
+
+    def __init__(
+        self,
+        active_term: object,
+        active_indices: Sequence[int] | np.ndarray,
+        link_specs: Sequence[LinkAtomSpec],
+        *,
+        atom_count: int,
+        atomic_numbers: Sequence[int] | np.ndarray | None = None,
+        active_bonds: Sequence[Sequence[int]] | np.ndarray | None = None,
+        units: MDUnitSystem | None = None,
+        energy_scale: float | None = None,
+        length_scale: float | None = None,
+        name: str = "covalent_mlmm",
+    ) -> None:
+        """Bind an isolated active-plus-link evaluator to a full classical system.
+
+        `from_prepared` and `from_artifact` construct this term directly from
+        the ``covalent_mlmm`` metadata written by ``strip_covalent_active_region``.
+
+        Args:
+            active_term: Force term exposing ``energy_forces(qm_positions, cell=None)``
+                or callable ``(qm_positions, atomic_numbers) -> (energy, forces)``.
+            active_indices: Global atom indices of the active region in model order.
+            link_specs: Covalent-boundary link-atom specifications.
+            atom_count: Total atom count of the full system.
+            atomic_numbers: Optional 1D integer atomic numbers for the active plus
+                link cluster of length ``len(active_indices) + len(link_specs)``.
+                Required when ``active_term`` is a raw callable.
+            active_bonds: Optional global index pairs of bonds internal to the
+                active region used for periodic spanning-forest unwrapping.
+            units: Optional physical unit system of the classical simulation.
+                Defaults to Angstrom and kJ/mol when omitted.
+            energy_scale: Optional explicit multiplier converting the energy
+                returned by ``active_term`` into simulation energy units. When
+                omitted, automatically converts known terms (`QCForceTerm` and
+                `AceFFForceTerm`) to kJ/mol and defaults to ``1.0`` otherwise.
+            length_scale: Optional explicit multiplier converting simulation
+                coordinates into the length unit expected by ``active_term``.
+                When omitted, automatically aligns `QCForceTerm`,
+                `AceFFForceTerm`, and `PETForceTerm` with ``units`` and defaults
+                to ``1.0`` otherwise.
+            name: Energy component label for MD diagnostics.
+
+        Raises:
+            TypeError: If ``active_term`` or ``link_specs`` have unsupported types.
+            ValueError: If indices, atom counts, atomic numbers, units, or
+                scaling factors are invalid or inconsistent.
+        """
+
+        active, specs = _validate_active_and_links(active_indices, link_specs, atom_count)
+        n_active = int(active.size)
+        n_links = len(specs)
+        n_qm = n_active + n_links
+
+        qm_z: np.ndarray | None = None
+        if atomic_numbers is not None:
+            raw_z = np.asarray(atomic_numbers)
+            if (
+                raw_z.ndim != 1
+                or raw_z.size != n_qm
+                or not np.issubdtype(raw_z.dtype, np.integer)
+                or np.any((raw_z < 1) | (raw_z > 118))
+            ):
+                msg = (
+                    f"atomic_numbers must be a 1D integer sequence of length {n_qm} "
+                    "with values in [1, 118]"
+                )
+                raise ValueError(msg)
+            qm_z = raw_z.astype(np.int32)
+            expected_link_z = np.asarray([spec.atomic_number for spec in specs], dtype=np.int32)
+            if n_links and not np.array_equal(qm_z[n_active:], expected_link_z):
+                raise ValueError("trailing atomic_numbers must match link_specs atomic_number")
+
+        if units is not None:
+            units.validate()
+            sys_to_angstrom = units.coordinate_scale_to_angstrom
+        else:
+            sys_to_angstrom = 1.0
+
+        eval_mode, auto_energy, auto_length = _resolve_active_term_adapter(
+            active_term,
+            n_qm=n_qm,
+            qm_atomic_numbers=qm_z,
+            sys_to_angstrom=sys_to_angstrom,
+        )
+        eff_energy_scale = (
+            auto_energy
+            if energy_scale is None
+            else _require_positive_float(energy_scale, label="energy_scale")
+        )
+        eff_length_scale = (
+            auto_length
+            if length_scale is None
+            else _require_positive_float(length_scale, label="length_scale")
+        )
+        if not isinstance(name, str) or not name.strip():
+            msg = f"name must be a nonempty string, got {name!r}"
+            raise ValueError(msg)
+
+        parents, children, paths = _spanning_forest_arrays(active, active_bonds)
+
+        self.active_term = active_term
+        self.active_indices = tuple(int(idx) for idx in active.tolist())
+        self.link_specs = specs
+        self.name = name.strip()
+        self.energy_scale = eff_energy_scale
+        self.length_scale = eff_length_scale
+        self._atom_count = int(atom_count)
+        self._n_active = n_active
+        self._n_links = n_links
+        self._n_qm = n_qm
+        self._eval_mode = eval_mode
+        self._active_mx = as_mx_array(active.astype(np.int32), dtype=mx.int32)
+        self._parents = parents
+        self._children = children
+        self._paths = paths
+        self._q1_local_mx = (
+            as_mx_array([spec.q1_local for spec in specs], dtype=mx.int32)
+            if specs
+            else as_mx_array(np.empty((0,), dtype=np.int32), dtype=mx.int32)
+        )
+        self._q1_global_mx = (
+            as_mx_array([spec.q1_global for spec in specs], dtype=mx.int32)
+            if specs
+            else as_mx_array(np.empty((0,), dtype=np.int32), dtype=mx.int32)
+        )
+        self._m1_global_mx = (
+            as_mx_array([spec.m1_global for spec in specs], dtype=mx.int32)
+            if specs
+            else as_mx_array(np.empty((0,), dtype=np.int32), dtype=mx.int32)
+        )
+        self._scales_np = np.asarray([spec.scale for spec in specs], dtype=np.float64)
+        self._qm_atomic_numbers = qm_z
+        self._qm_atomic_numbers_mx = (
+            None if qm_z is None else as_mx_array(qm_z, dtype=mx.int32)
+        )
+
+    @classmethod
+    def from_prepared(
+        cls,
+        prepared: Any,
+        active_term: object,
+        *,
+        energy_scale: float | None = None,
+        length_scale: float | None = None,
+        name: str = "covalent_mlmm",
+    ) -> CovalentMLMMForceTerm:
+        """Build the term from a `PreparedSystem` stripped for covalent ML/MM.
+
+        Args:
+            prepared: Prepared system produced by ``strip_covalent_active_region``.
+            active_term: Active-plus-link force term or callable evaluator.
+            energy_scale: Optional explicit energy scale override.
+            length_scale: Optional explicit length scale override.
+            name: Energy component label for MD diagnostics.
+
+        Returns:
+            Configured `CovalentMLMMForceTerm` matching the recorded active
+            indices, internal bonds, link atoms, and units.
+
+        Raises:
+            ValueError: If ``prepared`` lacks a valid ``covalent_mlmm`` record
+                or disagrees with ``active_term``.
+        """
+
+        prepared.validate()
+        active, active_bonds, specs, qm_z = _parse_covalent_record(
+            prepared.metadata.protocol_metadata,
+            np.asarray(prepared.symbols),
+            prepared.atom_count,
+        )
+        units = _units_from_metadata_mapping(prepared.metadata.units)
+        return cls(
+            active_term,
+            active,
+            specs,
+            atom_count=prepared.atom_count,
+            atomic_numbers=qm_z,
+            active_bonds=active_bonds,
+            units=units,
+            energy_scale=energy_scale,
+            length_scale=length_scale,
+            name=name,
+        )
+
+    @classmethod
+    def from_artifact(
+        cls,
+        artifact: PreparedMLXArtifact,
+        active_term: object,
+        *,
+        energy_scale: float | None = None,
+        length_scale: float | None = None,
+        name: str = "covalent_mlmm",
+    ) -> CovalentMLMMForceTerm:
+        """Build the term from a saved artifact stripped for covalent ML/MM.
+
+        Args:
+            artifact: Loaded prepared artifact created from a system stripped by
+                ``strip_covalent_active_region``.
+            active_term: Active-plus-link force term or callable evaluator.
+            energy_scale: Optional explicit energy scale override.
+            length_scale: Optional explicit length scale override.
+            name: Energy component label for MD diagnostics.
+
+        Returns:
+            Configured `CovalentMLMMForceTerm` matching the artifact metadata.
+
+        Raises:
+            ValueError: If ``artifact`` lacks a valid ``covalent_mlmm`` record
+                or disagrees with ``active_term``.
+        """
+
+        active, active_bonds, specs, qm_z = _parse_covalent_record(
+            artifact.metadata.get("protocol_metadata", {}),
+            np.asarray(artifact.arrays["symbols"]),
+            artifact.atom_count,
+        )
+        units = (
+            artifact.unit_system
+            if artifact.unit_system is not None
+            else _units_from_metadata_mapping(artifact.metadata.get("units", {}))
+        )
+        return cls(
+            active_term,
+            active,
+            specs,
+            atom_count=artifact.atom_count,
+            atomic_numbers=qm_z,
+            active_bonds=active_bonds,
+            units=units,
+            energy_scale=energy_scale,
+            length_scale=length_scale,
+            name=name,
+        )
+
+    def project_positions(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        """Project full-system coordinates to the active-plus-link cluster.
+
+        Args:
+            positions: Full-system coordinates of shape ``(N, 3)``.
+            cell: Optional periodic simulation cell. Defaults to ``None``.
+
+        Returns:
+            Unwrapped active-plus-link coordinates of shape
+            ``(n_active + n_links, 3)``.
+        """
+
+        pos = _as_float_mx(positions)
+        if pos.shape != (self._atom_count, 3):
+            msg = f"positions must have shape ({self._atom_count}, 3), got {tuple(pos.shape)}"
+            raise ValueError(msg)
+        local = pos[self._active_mx]
+        unwrapped = _unwrap_active_with_tree(
+            local, cell, self._parents, self._children, self._paths
+        )
+        if self._n_links == 0:
+            return unwrapped
+        scales = mx.array(self._scales_np, dtype=pos.dtype)[:, None]
+        raw_delta = pos[self._m1_global_mx] - pos[self._q1_global_mx]
+        bond_vectors = (
+            raw_delta if cell is None else _minimum_image_preserve_dtype(raw_delta, cell)
+        )
+        link_positions = unwrapped[self._q1_local_mx] + scales * bond_vectors
+        return mx.concatenate([unwrapped, link_positions], axis=0)
+
+    def _scaled_cluster_positions(
+        self,
+        positions: mx.array,
+        cell: Cell | None,
+    ) -> mx.array:
+        qm_positions = self.project_positions(positions, cell=cell)
+        if self.length_scale == 1.0:
+            return qm_positions
+        return qm_positions * mx.array(self.length_scale, dtype=qm_positions.dtype)
+
+    def potential_energy(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+    ) -> mx.array:
+        """Return the scalar active-region energy in simulation energy units.
+
+        Args:
+            positions: Full-system coordinates of shape ``(N, 3)``.
+            cell: Optional periodic simulation cell. Defaults to ``None``.
+
+        Returns:
+            Scalar MLX energy array.
+        """
+
+        if self._eval_mode == "force_term":
+            energy_fn = getattr(self.active_term, "potential_energy", None)
+            if callable(energy_fn):
+                eval_positions = self._scaled_cluster_positions(positions, cell)
+                raw_energy = _as_float_mx(energy_fn(eval_positions, cell=None))
+                if raw_energy.ndim != 0:
+                    msg = f"active_term energy must be scalar, got shape {tuple(raw_energy.shape)}"
+                    raise ValueError(msg)
+                if self.energy_scale == 1.0:
+                    return raw_energy
+                return raw_energy * mx.array(self.energy_scale, dtype=raw_energy.dtype)
+        energy, _ = self.energy_forces(positions, cell=cell)
+        return energy
+
+    def energy_forces(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Return the active-region energy and chain-rule projected forces.
+
+        Args:
+            positions: Full-system coordinates of shape ``(N, 3)``.
+            cell: Optional periodic simulation cell. Defaults to ``None``.
+            pairs: Accepted for interface uniformity and ignored.
+
+        Returns:
+            Tuple ``(energy, forces)`` with scalar energy and ``(N, 3)`` forces.
+            Atoms outside the active region and boundary ``M1`` hosts receive
+            identically zero force.
+        """
+
+        del pairs
+        eval_positions = self._scaled_cluster_positions(positions, cell)
+        if self._eval_mode == "force_term":
+            raw_energy, raw_forces = self.active_term.energy_forces(eval_positions, cell=None)
+        else:
+            raw_energy, raw_forces = self.active_term(eval_positions, self._qm_atomic_numbers_mx)
+
+        energy_mx = _as_float_mx(raw_energy)
+        forces_mx = _as_float_mx(raw_forces)
+        if energy_mx.ndim != 0:
+            msg = f"active_term energy must be scalar, got shape {tuple(energy_mx.shape)}"
+            raise ValueError(msg)
+        if forces_mx.shape != (self._n_qm, 3):
+            msg = (
+                f"active_term forces must have shape ({self._n_qm}, 3), "
+                f"got {tuple(forces_mx.shape)}"
+            )
+            raise ValueError(msg)
+
+        if self.energy_scale != 1.0:
+            energy_mx = energy_mx * mx.array(self.energy_scale, dtype=energy_mx.dtype)
+        force_factor = self.energy_scale * self.length_scale
+        if force_factor != 1.0:
+            forces_mx = forces_mx * mx.array(force_factor, dtype=forces_mx.dtype)
+
+        dtype = forces_mx.dtype
+        global_forces = mx.zeros((self._atom_count, 3), dtype=dtype)
+        global_forces = global_forces.at[self._active_mx].add(forces_mx[: self._n_active])
+        if self._n_links > 0:
+            link_forces = forces_mx[self._n_active :]
+            scales = mx.array(self._scales_np, dtype=dtype)[:, None]
+            one = mx.array(1.0, dtype=dtype)
+            global_forces = global_forces.at[self._q1_global_mx].add((one - scales) * link_forces)
+            global_forces = global_forces.at[self._m1_global_mx].add(scales * link_forces)
+        return energy_mx, global_forces
+
+
 __all__ = [
+    "COVALENT_STRIP_SCHEMA",
+    "DEFAULT_LINK_SCALE_FACTORS",
     "EMBEDDING_ARMS",
     "STRIP_SCHEMA",
     "AceFFRespSoluteForceTerm",
     "AceFFSoluteForceTerm",
+    "CovalentMLMMForceTerm",
+    "LinkAtomSpec",
     "SoluteGeometryError",
     "conformer_averaged_charges",
+    "project_link_atoms",
+    "project_link_forces",
     "require_solute_within_cutoff",
 ]

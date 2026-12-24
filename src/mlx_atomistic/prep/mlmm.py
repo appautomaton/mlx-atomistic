@@ -1,9 +1,10 @@
-"""Remove a solute's classical internal energy so that a learned model can supply it."""
+"""Remove classical internal energy of a solute or covalent active region."""
 
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Collection, Sequence
+import warnings
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import fields, replace
 from typing import Any
 
@@ -11,9 +12,12 @@ import numpy as np
 
 from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.mlmm import (
+    COVALENT_STRIP_SCHEMA,
+    DEFAULT_LINK_SCALE_FACTORS,
     STRIP_SCHEMA,
     SoluteGeometryError,
     _bond_tree,
+    _normalize_element_symbol,
     _validate_total_charge,
     require_solute_within_cutoff,
 )
@@ -23,6 +27,7 @@ ACEFF2_ELEMENT_SYMBOLS = frozenset(
     {"H", "B", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "I"}
 )
 SOLUTE_CHARGE_TOLERANCE = 1.0e-4
+CHARGE_SCHEMES = ("shift", "none")
 
 # Every array whose rows index atoms and whose solute rows AceFF replaces.
 _REMOVED_TERMS: dict[str, tuple[str, ...]] = {
@@ -64,6 +69,7 @@ _ALLOWED_TERMS = _COUNTED_TERMS | {
     "receptor",
     "ligand",
 }
+_COVALENT_ALLOWED_TERMS = _ALLOWED_TERMS | {"nbfix_pair_overrides"}
 # Optional arrays that carry solute energy this transform does not account for.
 _REJECTED_ARRAYS = (
     "nonbonded_pairs",
@@ -71,6 +77,15 @@ _REJECTED_ARRAYS = (
     "gbsa_scale",
     "nbfix_pairs",
     "nbfix_type_pairs",
+    "virtual_site_parent_atoms",
+)
+# Covalent active-region stripping permits type-based NBFIX on the classical
+# environment because active-active exclusions override NBFIX in NonbondedPotential.
+_COVALENT_REJECTED_ARRAYS = (
+    "nonbonded_pairs",
+    "gbsa_radius",
+    "gbsa_scale",
+    "nbfix_pairs",
     "virtual_site_parent_atoms",
 )
 
@@ -175,8 +190,252 @@ def strip_solute_internal_terms(
     return stripped
 
 
+def strip_covalent_active_region(
+    prepared: PreparedSystem,
+    active_indices: Sequence[int] | np.ndarray,
+    *,
+    allowed_elements: Collection[str] | None = None,
+    expected_charge: int | None = None,
+    link_scale: float | str | Mapping[tuple[int, int], float] | None = 0.723,
+    link_element: str = "H",
+    charge_scheme: str = "shift",
+    charge_tolerance: float = SOLUTE_CHARGE_TOLERANCE,
+) -> PreparedSystem:
+    """Return a copy of a system with purely-internal active terms stripped.
+
+    Unlike `strip_solute_internal_terms`, this function supports active regions
+    that share covalent bonds with the classical environment (for example a
+    covalently embedded chromophore or a chromophore plus an adjacent sidechain)
+    and preserves type-based NBFIX overrides on the classical environment.
+
+    All rows whose atoms lie completely inside ``active_indices`` are removed
+    from bonded terms, constraints, and nonbonded exceptions. All boundary
+    cross-terms spanning active and environment atoms stay intact. Every
+    active-active pair is replaced by a zero-parameter nonbonded exception so
+    internal classical LJ, Coulomb, and NBFIX terms vanish identically.
+
+    Under ``charge_scheme="shift"``, each boundary MM host atom ``M1`` has its
+    charge zeroed and distributed equally onto its non-boundary environment
+    neighbors ``M2``, conserving total system charge to FP64 machine precision.
+
+    ``metadata.protocol_metadata["covalent_mlmm"]`` records the active indices,
+    internal active bonds, cut link-bond specifications, charge scheme, row
+    counts, and source array digest under schema
+    ``"mlx-atomistic.covalent-mlmm-strip.v1"``.
+
+    Args:
+        prepared: Validated prepared system (periodic with PME, periodic cutoff,
+            or non-periodic).
+        active_indices: Nonempty, unique, in-range global atom indices forming
+            the active region in model order.
+        allowed_elements: Optional collection of element symbols accepted by the
+            active-region model. When supplied, every active atom and the
+            ``link_element`` (when cut bonds exist) must belong to this set.
+        expected_charge: Optional expected integer net charge of the active
+            region before charge shifting.
+        link_scale: Placement factor ``g`` in ``(0, 1)`` along each cut bond
+            ``(q1, m1)``. Accepts a uniform float (default ``0.723``), ``None``
+            or ``"auto"`` to look up ``(Q1_element, M1_element)`` in
+            `DEFAULT_LINK_SCALE_FACTORS`, or a per-bond mapping keyed by
+            ``(q1, m1)``.
+        link_element: Element symbol for capping link atoms. Defaults to ``"H"``.
+        charge_scheme: Boundary charge treatment, ``"shift"`` (default) or
+            ``"none"``.
+        charge_tolerance: Maximum allowed absolute deviation between the sum of
+            active-region charges and ``expected_charge``.
+
+    Returns:
+        A new validated `PreparedSystem`. The input is not modified.
+
+    Raises:
+        SoluteStripError: If any boundary invariant, charge policy, force-term
+            check, element check, or link-scale argument fails validation.
+    """
+
+    prepared.validate()
+    active = _validated_selection(prepared, active_indices, label="active_indices")
+    _require_covalent_supported_terms(prepared)
+
+    if not isinstance(charge_scheme, str) or charge_scheme not in CHARGE_SCHEMES:
+        msg = f"charge_scheme must be one of {CHARGE_SCHEMES}, got {charge_scheme!r}"
+        raise SoluteStripError(msg)
+    if (
+        isinstance(charge_tolerance, (bool, np.bool_))
+        or not isinstance(charge_tolerance, (int, float, np.number))
+        or not np.isfinite(float(charge_tolerance))
+        or float(charge_tolerance) < 0.0
+    ):
+        msg = f"charge_tolerance must be finite and non-negative, got {charge_tolerance!r}"
+        raise SoluteStripError(msg)
+    tol = float(charge_tolerance)
+
+    try:
+        normalized_link_element = _normalize_element_symbol(link_element)
+    except ValueError as err:
+        raise SoluteStripError(str(err)) from err
+
+    symbols = np.asarray(prepared.symbols)
+    active_set = set(active.tolist())
+    active_order = {int(atom): idx for idx, atom in enumerate(active.tolist())}
+    bonds_arr = np.asarray(prepared.bonds, dtype=np.int64).reshape((-1, 2))
+    adj = _bond_adjacency(prepared.atom_count, bonds_arr)
+    cut_bonds = _detect_cut_bonds(bonds_arr, active_set, active_order)
+
+    _require_covalent_elements(
+        symbols,
+        active,
+        allowed_elements,
+        link_element=normalized_link_element,
+        has_links=bool(cut_bonds),
+    )
+    _require_unrepartitioned_active_masses(prepared, active)
+
+    m2_by_cut = _validate_covalent_boundaries(
+        cut_bonds,
+        adj=adj,
+        symbols=symbols,
+        active_set=active_set,
+        charge_scheme=charge_scheme,
+    )
+    scales_by_cut = _resolve_link_scales(
+        cut_bonds,
+        symbols=symbols,
+        link_scale=link_scale,
+        link_element=normalized_link_element,
+    )
+
+    charges_orig = np.asarray(prepared.charges, dtype=np.float64)
+    if not np.all(np.isfinite(charges_orig)):
+        raise SoluteStripError("system charges must be finite")
+    active_charge = float(np.sum(charges_orig[active], dtype=np.float64))
+    checked_expected_charge: int | None = None
+    if expected_charge is not None:
+        if isinstance(expected_charge, (bool, np.bool_)) or not isinstance(
+            expected_charge, (int, np.integer)
+        ):
+            msg = f"expected_charge must be an integer, got {expected_charge!r}"
+            raise SoluteStripError(msg)
+        checked_expected_charge = int(expected_charge)
+        if abs(active_charge - float(checked_expected_charge)) > tol:
+            msg = (
+                f"active region charge must be {checked_expected_charge:d} e within "
+                f"{tol:g} e, got {active_charge:.6g} e"
+            )
+            raise SoluteStripError(msg)
+
+    m1_set = {m1 for _, m1 in cut_bonds}
+    m2_set = {m2 for neighbors in m2_by_cut.values() for m2 in neighbors}
+    charges_new = charges_orig.copy()
+    link_records: list[dict[str, Any]] = []
+    for q1, m1 in cut_bonds:
+        m2_list = m2_by_cut[(q1, m1)]
+        orig_q_m1 = float(charges_orig[m1])
+        if charge_scheme == "shift":
+            charges_new[m1] = 0.0
+            share = orig_q_m1 / float(len(m2_list))
+            for m2 in m2_list:
+                charges_new[m2] += share
+        link_records.append(
+            {
+                "q1": int(q1),
+                "m1": int(m1),
+                "m2_indices": [int(m2) for m2 in m2_list],
+                "scale": float(scales_by_cut[(q1, m1)]),
+                "link_element": normalized_link_element,
+                "original_m1_charge": orig_q_m1,
+            }
+        )
+
+    has_pme = np.asarray(prepared.pme_real_cutoff).size == 1
+    real_cutoff: float | None = None
+    active_max_pair_distance: float | None = None
+    if has_pme:
+        box_lengths = _orthorhombic_lengths(prepared)
+        real_cutoff = float(np.asarray(prepared.pme_real_cutoff)[0])
+        _require_system_charge_policy_for_charges(prepared, charges_new)
+        if active.size >= 2:
+            active_pos = np.asarray(prepared.positions, dtype=np.float64)[active]
+            delta = active_pos[:, None, :] - active_pos[None, :, :]
+            delta -= np.round(delta / box_lengths[None, None, :]) * box_lengths[None, None, :]
+            dists = np.linalg.norm(delta, axis=-1)
+            active_max_pair_distance = float(np.max(dists))
+            if active_max_pair_distance >= real_cutoff:
+                warnings.warn(
+                    f"active region diameter ({active_max_pair_distance:.2f} A) reaches or "
+                    f"exceeds pme_real_cutoff ({real_cutoff:.2f} A), which can introduce a "
+                    "direct-space exclusion cutoff discontinuity for distant active pairs",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+    inside_rows: dict[str, np.ndarray] = {}
+    boundary_rows: dict[str, np.ndarray] = {}
+    for name in (*_REMOVED_TERMS, "nonbonded_exception_pairs"):
+        inside, boundary = _partition_rows(getattr(prepared, name), active)
+        inside_rows[name] = inside
+        boundary_rows[name] = boundary
+
+    active_bonds = bonds_arr[inside_rows["bonds"]]
+
+    updates: dict[str, Any] = {}
+    if charge_scheme == "shift" and cut_bonds:
+        updates["charges"] = charges_new
+    for name, parameters in _REMOVED_TERMS.items():
+        keep = ~inside_rows[name]
+        for array_name in (name, *parameters):
+            updates[array_name] = np.asarray(getattr(prepared, array_name))[keep].copy()
+    if updates["charmm_cmap_terms"].shape[0] == 0:
+        updates["charmm_cmap_grids"] = np.empty((0, 0, 0), dtype=np.float32)
+
+    updates.update(
+        _covalent_excluded_exceptions(
+            prepared,
+            active,
+            inside_rows["nonbonded_exception_pairs"],
+            bonds=bonds_arr,
+            charges_orig=charges_orig,
+            charges_new=charges_new,
+            charge_scheme=charge_scheme,
+            m1_set=m1_set,
+            modified_atoms=m1_set | m2_set,
+        )
+    )
+    restraint_mask = np.asarray(prepared.restraint_mask, dtype=bool).copy()
+    restraint_mask[active] = False
+    updates["restraint_mask"] = restraint_mask
+
+    record = {
+        "schema": COVALENT_STRIP_SCHEMA,
+        "active_indices": active.tolist(),
+        "active_bonds": active_bonds.tolist(),
+        "link_bonds": link_records,
+        "charge_scheme": charge_scheme,
+        "active_charge": active_charge,
+        "expected_charge": checked_expected_charge,
+        "removed_rows": {name: int(inside_rows[name].sum()) for name in _REMOVED_TERMS},
+        "preserved_boundary_rows": {
+            name: int(boundary_rows[name].sum())
+            for name in (*_REMOVED_TERMS, "nonbonded_exception_pairs")
+        },
+        "source_active_exception_rows": int(inside_rows["nonbonded_exception_pairs"].sum()),
+        "excluded_active_pairs": int(active.size * (active.size - 1) // 2),
+        "real_cutoff": real_cutoff,
+        "source_arrays_sha256": _arrays_sha256(prepared),
+    }
+    stripped = replace(
+        prepared,
+        metadata=_covalent_stripped_metadata(prepared, updates, record),
+        **updates,
+    )
+    stripped.validate()
+    return stripped
+
+
 def _validated_selection(
-    prepared: PreparedSystem, solute_indices: Sequence[int] | np.ndarray
+    prepared: PreparedSystem,
+    solute_indices: Sequence[int] | np.ndarray,
+    *,
+    label: str = "solute_indices",
 ) -> np.ndarray:
     solute = np.asarray(solute_indices)
     if (
@@ -186,9 +445,454 @@ def _validated_selection(
         or np.any((solute < 0) | (solute >= prepared.atom_count))
         or np.unique(solute).size != solute.size
     ):
-        msg = "solute_indices must be nonempty, unique, in-range integer atom indices"
+        msg = f"{label} must be nonempty, unique, in-range integer atom indices"
         raise SoluteStripError(msg)
     return solute.astype(np.int64)
+
+
+def _require_covalent_supported_terms(prepared: PreparedSystem) -> None:
+    report = prepared.metadata.compatibility_report
+    problems = [
+        f"{key}={report[key]}"
+        for key in ("unsupported_terms", "rejected_terms", "blockers")
+        if report.get(key)
+    ]
+    declared = {
+        *report.get("supported_terms_normalized", ()),
+        *report.get("required_terms_normalized", ()),
+    }
+    problems.extend(f"force term {term}" for term in sorted(declared - _COVALENT_ALLOWED_TERMS))
+    problems.extend(
+        f"array {name}"
+        for name in _COVALENT_REJECTED_ARRAYS
+        if np.asarray(getattr(prepared, name)).size
+    )
+    if problems:
+        msg = "cannot strip covalent active region in a system with " + ", ".join(problems)
+        raise SoluteStripError(msg)
+
+
+def _require_covalent_elements(
+    symbols: np.ndarray,
+    active: np.ndarray,
+    allowed_elements: Collection[str] | None,
+    *,
+    link_element: str,
+    has_links: bool,
+) -> None:
+    normalized_active: set[str] = set()
+    for raw in symbols[active]:
+        try:
+            normalized_active.add(_normalize_element_symbol(str(raw)))
+        except ValueError as err:
+            raise SoluteStripError(str(err)) from err
+    if allowed_elements is None:
+        return
+    allowed: set[str] = set()
+    for item in allowed_elements:
+        try:
+            allowed.add(_normalize_element_symbol(item))
+        except ValueError as err:
+            raise SoluteStripError(str(err)) from err
+    unsupported = sorted(normalized_active - allowed)
+    if unsupported:
+        msg = f"the active-region model does not support elements {unsupported}"
+        raise SoluteStripError(msg)
+    if has_links and link_element not in allowed:
+        msg = f"the active-region model does not support link_element {link_element!r}"
+        raise SoluteStripError(msg)
+
+
+def _require_unrepartitioned_active_masses(
+    prepared: PreparedSystem,
+    active: np.ndarray,
+) -> None:
+    original_masses = np.asarray(prepared.hmr_original_masses)
+    if original_masses.size and not np.allclose(
+        original_masses[active],
+        np.asarray(prepared.masses)[active],
+        rtol=0.0,
+        atol=1.0e-6,
+    ):
+        raise SoluteStripError("active region hydrogen masses were repartitioned")
+
+
+def _bond_adjacency(atom_count: int, bonds: np.ndarray) -> dict[int, set[int]]:
+    adj: dict[int, set[int]] = {idx: set() for idx in range(atom_count)}
+    for left, right in bonds.tolist():
+        if left == right:
+            continue
+        adj[left].add(right)
+        adj[right].add(left)
+    return adj
+
+
+def _detect_cut_bonds(
+    bonds: np.ndarray,
+    active_set: set[int],
+    active_order: dict[int, int],
+) -> list[tuple[int, int]]:
+    seen: set[tuple[int, int]] = set()
+    cuts: list[tuple[int, int]] = []
+    for left, right in bonds.tolist():
+        left_in = left in active_set
+        right_in = right in active_set
+        if left_in == right_in:
+            continue
+        pair = (left, right) if left_in else (right, left)
+        if pair not in seen:
+            seen.add(pair)
+            cuts.append(pair)
+    cuts.sort(key=lambda item: (active_order[item[0]], item[1]))
+    return cuts
+
+
+def _breaks_small_ring(adj: dict[int, set[int]], q1: int, m1: int) -> int | None:
+    """Return 3 or 4 if cutting edge ``(q1, m1)`` breaks a 3- or 4-membered ring."""
+
+    q1_neighbors = adj[q1] - {m1}
+    m1_neighbors = adj[m1] - {q1}
+    if q1_neighbors & m1_neighbors:
+        return 3
+    for u in q1_neighbors:
+        if (adj[u] - {q1, m1}) & m1_neighbors:
+            return 4
+    return None
+
+
+def _validate_covalent_boundaries(
+    cut_bonds: list[tuple[int, int]],
+    *,
+    adj: dict[int, set[int]],
+    symbols: np.ndarray,
+    active_set: set[int],
+    charge_scheme: str,
+) -> dict[tuple[int, int], list[int]]:
+    m1_to_q1s: dict[int, list[int]] = {}
+    for q1, m1 in cut_bonds:
+        m1_to_q1s.setdefault(m1, []).append(q1)
+    for m1, q1s in m1_to_q1s.items():
+        if len(q1s) > 1:
+            msg = f"boundary MM atom {m1} is bonded to multiple active atoms {sorted(q1s)}"
+            raise SoluteStripError(msg)
+
+    m1_set = set(m1_to_q1s)
+    m2_by_cut: dict[tuple[int, int], list[int]] = {}
+    for q1, m1 in cut_bonds:
+        try:
+            q1_sym = _normalize_element_symbol(str(symbols[q1]))
+            m1_sym = _normalize_element_symbol(str(symbols[m1]))
+        except ValueError as err:
+            raise SoluteStripError(str(err)) from err
+        if m1_sym == "H":
+            msg = f"cannot cut covalent bond ({q1}, {m1}) to hydrogen atom {m1}"
+            raise SoluteStripError(msg)
+        if q1_sym == "H":
+            msg = f"cannot cut covalent bond ({q1}, {m1}) from active hydrogen atom {q1}"
+            raise SoluteStripError(msg)
+        ring_size = _breaks_small_ring(adj, q1, m1)
+        if ring_size is not None:
+            msg = f"cutting bond ({q1}, {m1}) breaks a {ring_size}-membered ring"
+            raise SoluteStripError(msg)
+        if not (adj[q1] & active_set):
+            msg = (
+                f"cutting bond ({q1}, {m1}) leaves active atom {q1} as a disconnected "
+                "dangling single atom"
+            )
+            raise SoluteStripError(msg)
+        env_neighbors = sorted(nb for nb in adj[m1] if nb not in active_set)
+        if not env_neighbors:
+            msg = (
+                f"boundary MM atom {m1} in cut bond ({q1}, {m1}) has no environment "
+                "neighbor m2"
+            )
+            raise SoluteStripError(msg)
+        m2_neighbors = [nb for nb in env_neighbors if nb not in m1_set]
+        if charge_scheme == "shift" and not m2_neighbors:
+            msg = (
+                f"boundary MM atom {m1} in cut bond ({q1}, {m1}) has no non-boundary "
+                "environment neighbor m2 to receive shifted charge"
+            )
+            raise SoluteStripError(msg)
+        m2_by_cut[(q1, m1)] = m2_neighbors
+    return m2_by_cut
+
+
+def _validate_link_scale_value(value: object, *, label: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.number)):
+        msg = f"{label} must be a real number in (0, 1), got {value!r}"
+        raise SoluteStripError(msg)
+    scale = float(value)
+    if not np.isfinite(scale) or not (0.0 < scale < 1.0):
+        msg = f"{label} must lie strictly in (0, 1), got {scale:g}"
+        raise SoluteStripError(msg)
+    return scale
+
+
+def _resolve_link_scales(
+    cut_bonds: list[tuple[int, int]],
+    *,
+    symbols: np.ndarray,
+    link_scale: float | str | Mapping[tuple[int, int], float] | None,
+    link_element: str,
+) -> dict[tuple[int, int], float]:
+    if link_scale is None or (isinstance(link_scale, str) and link_scale.strip().lower() == "auto"):
+        if cut_bonds and link_element != "H":
+            msg = (
+                f"automatic link_scale lookup only supports link_element='H', "
+                f"got {link_element!r}"
+            )
+            raise SoluteStripError(msg)
+        resolved: dict[tuple[int, int], float] = {}
+        for q1, m1 in cut_bonds:
+            pair_key = (
+                _normalize_element_symbol(str(symbols[q1])),
+                _normalize_element_symbol(str(symbols[m1])),
+            )
+            if pair_key not in DEFAULT_LINK_SCALE_FACTORS:
+                msg = (
+                    f"no default link scale factor for element pair {pair_key} on cut bond "
+                    f"({q1}, {m1}), pass an explicit link_scale"
+                )
+                raise SoluteStripError(msg)
+            resolved[(q1, m1)] = DEFAULT_LINK_SCALE_FACTORS[pair_key]
+        return resolved
+
+    if isinstance(link_scale, Mapping):
+        normalized_map: dict[tuple[int, int], float] = {}
+        for key, raw_value in link_scale.items():
+            if not isinstance(key, tuple) or len(key) != 2:
+                msg = f"link_scale mapping keys must be (q1, m1) integer pairs, got {key!r}"
+                raise SoluteStripError(msg)
+            left, right = key
+            if (
+                isinstance(left, (bool, np.bool_))
+                or isinstance(right, (bool, np.bool_))
+                or not isinstance(left, (int, np.integer))
+                or not isinstance(right, (int, np.integer))
+            ):
+                msg = f"link_scale mapping keys must be integer pairs, got {key!r}"
+                raise SoluteStripError(msg)
+            normalized_map[(int(left), int(right))] = _validate_link_scale_value(
+                raw_value, label=f"link_scale[{key!r}]"
+            )
+        resolved = {}
+        used_keys: set[tuple[int, int]] = set()
+        for q1, m1 in cut_bonds:
+            if (q1, m1) in normalized_map:
+                resolved[(q1, m1)] = normalized_map[(q1, m1)]
+                used_keys.add((q1, m1))
+            elif (m1, q1) in normalized_map:
+                resolved[(q1, m1)] = normalized_map[(m1, q1)]
+                used_keys.add((m1, q1))
+            else:
+                msg = f"link_scale mapping is missing cut bond ({q1}, {m1})"
+                raise SoluteStripError(msg)
+        unused = sorted(set(normalized_map) - used_keys)
+        if unused:
+            msg = f"link_scale mapping contains keys that are not cut bonds: {unused}"
+            raise SoluteStripError(msg)
+        return resolved
+
+    uniform = _validate_link_scale_value(link_scale, label="link_scale")
+    return {cut: uniform for cut in cut_bonds}
+
+
+def _partition_rows(indices: np.ndarray, active: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return boolean masks for purely-active rows and boundary cross-term rows."""
+
+    arr = np.asarray(indices)
+    member = np.isin(arr, active)
+    inside = np.all(member, axis=1)
+    boundary = np.any(member, axis=1) & ~inside
+    return inside, boundary
+
+
+def _require_system_charge_policy_for_charges(
+    prepared: PreparedSystem,
+    charges: np.ndarray,
+) -> None:
+    if not np.all(np.isfinite(charges)):
+        raise SoluteStripError("system charges must be finite")
+    net_charge = float(np.sum(charges, dtype=np.float64))
+    tolerance = (
+        float(np.asarray(prepared.pme_charge_tolerance, dtype=np.float64)[0])
+        if np.asarray(prepared.pme_charge_tolerance).size == 1
+        else SOLUTE_CHARGE_TOLERANCE
+    )
+    policy = (
+        str(np.asarray(prepared.pme_background_policy)[0])
+        if np.asarray(prepared.pme_background_policy).size == 1
+        else "reject_non_neutral"
+    )
+    if abs(net_charge) > tolerance and policy != "uniform_neutralizing_plasma":
+        msg = (
+            f"total system charge is {net_charge:.6g} e, which exceeds PME tolerance "
+            f"{tolerance:g} e under background_policy={policy!r}"
+        )
+        raise SoluteStripError(msg)
+
+
+def _bond_graph_14_pairs(bonds: np.ndarray, atom_count: int) -> set[tuple[int, int]]:
+    """Return canonical pairs separated by exactly three covalent bonds."""
+
+    adj: list[set[int]] = [set() for _ in range(atom_count)]
+    pairs_12: set[tuple[int, int]] = set()
+    for a_raw, b_raw in np.asarray(bonds, dtype=np.int64).reshape((-1, 2)).tolist():
+        a, b = int(a_raw), int(b_raw)
+        if a == b:
+            continue
+        adj[a].add(b)
+        adj[b].add(a)
+        pairs_12.add((min(a, b), max(a, b)))
+
+    pairs_13: set[tuple[int, int]] = set()
+    for center in range(atom_count):
+        nbrs = sorted(adj[center])
+        for i in range(len(nbrs)):
+            for j in range(i + 1, len(nbrs)):
+                pair = (nbrs[i], nbrs[j])
+                if pair not in pairs_12:
+                    pairs_13.add(pair)
+
+    pairs_14: set[tuple[int, int]] = set()
+    for u, v in pairs_12:
+        for nu in adj[u]:
+            if nu == v:
+                continue
+            for nv in adj[v]:
+                if nv in (u, nu):
+                    continue
+                pair = (min(nu, nv), max(nu, nv))
+                if pair not in pairs_12 and pair not in pairs_13:
+                    pairs_14.add(pair)
+    return pairs_14
+
+
+def _covalent_excluded_exceptions(
+    prepared: PreparedSystem,
+    active: np.ndarray,
+    inside_exceptions: np.ndarray,
+    *,
+    bonds: np.ndarray,
+    charges_orig: np.ndarray,
+    charges_new: np.ndarray,
+    charge_scheme: str,
+    m1_set: set[int],
+    modified_atoms: set[int],
+) -> dict[str, np.ndarray]:
+    """Replace active-active exceptions with zero rows and preserve boundary rows."""
+
+    keep = ~inside_exceptions
+    all_pairs = np.sort(
+        np.asarray(prepared.nonbonded_exception_pairs, dtype=np.int32).reshape((-1, 2)),
+        axis=1,
+    )
+    all_cp = np.asarray(prepared.nonbonded_exception_charge_product, dtype=np.float64)
+    kept_pairs = all_pairs[keep]
+    kept_cp = np.asarray(
+        prepared.nonbonded_exception_charge_product, dtype=np.float32
+    )[keep].copy()
+    if charge_scheme == "shift" and modified_atoms and kept_pairs.shape[0] > 0:
+        pairs_14 = _bond_graph_14_pairs(bonds, prepared.atom_count)
+        inferred_coulomb14scale: float | None = None
+        for row_idx, (a, b) in enumerate(all_pairs.tolist()):
+            if (a, b) not in pairs_14:
+                continue
+            old_cp = float(all_cp[row_idx])
+            old_prod = float(charges_orig[a] * charges_orig[b])
+            if old_cp != 0.0 and abs(old_prod) > 1.0e-12:
+                inferred_coulomb14scale = old_cp / old_prod
+                break
+
+        kept_cp_f64 = kept_cp.astype(np.float64)
+        for row_idx, (a, b) in enumerate(kept_pairs.tolist()):
+            if a not in modified_atoms and b not in modified_atoms:
+                continue
+            if a in m1_set or b in m1_set:
+                kept_cp_f64[row_idx] = 0.0
+                continue
+            old_cp = float(kept_cp_f64[row_idx])
+            old_prod = float(charges_orig[a] * charges_orig[b])
+            new_prod = float(charges_new[a] * charges_new[b])
+            if old_cp != 0.0 and old_prod != 0.0:
+                kept_cp_f64[row_idx] = old_cp * (new_prod / old_prod)
+            elif (a, b) in pairs_14 and inferred_coulomb14scale is not None:
+                kept_cp_f64[row_idx] = inferred_coulomb14scale * new_prod
+        kept_cp = kept_cp_f64.astype(np.float32)
+
+    ordered = np.sort(active)
+    left, right = np.triu_indices(ordered.size, k=1)
+    if left.size > 0:
+        active_pairs = np.stack((ordered[left], ordered[right]), axis=1).astype(np.int32)
+    else:
+        active_pairs = np.empty((0, 2), dtype=np.int32)
+
+    pairs = np.concatenate((kept_pairs, active_pairs), axis=0).astype(np.int32)
+    zeros = np.zeros((active_pairs.shape[0],), dtype=np.float32)
+    sigma = np.concatenate(
+        (np.asarray(prepared.nonbonded_exception_sigma, dtype=np.float32)[keep], zeros)
+    )
+    epsilon = np.concatenate(
+        (np.asarray(prepared.nonbonded_exception_epsilon, dtype=np.float32)[keep], zeros)
+    )
+    charge_product = np.concatenate((kept_cp, zeros))
+
+    if pairs.shape[0] > 0:
+        order = np.lexsort((pairs[:, 1], pairs[:, 0]))
+        pairs = pairs[order]
+        charge_product = charge_product[order]
+        sigma = sigma[order]
+        epsilon = epsilon[order]
+
+    return {
+        "nonbonded_exception_pairs": pairs,
+        "nonbonded_exception_charge_product": charge_product,
+        "nonbonded_exception_sigma": sigma,
+        "nonbonded_exception_epsilon": epsilon,
+    }
+
+
+def _covalent_stripped_metadata(
+    prepared: PreparedSystem,
+    updates: dict[str, Any],
+    record: dict[str, Any],
+) -> Any:
+    """Update compatibility metadata and record covalent ML/MM stripping provenance."""
+
+    arrays = {
+        field.name: updates.get(field.name, getattr(prepared, field.name))
+        for field in fields(prepared)
+        if field.name != "metadata"
+    }
+    counts = normalize_compatibility_report({}, arrays=arrays)["array_term_counts"]
+    report = dict(prepared.metadata.compatibility_report)
+    record["source_term_counts"] = dict(report.get("term_counts", {}))
+    for stale in ("term_counts", "term_counts_normalized", "array_term_counts", "term_details"):
+        report.pop(stale, None)
+    report["term_counts"] = counts
+    extra_terms = (
+        {"nonbonded_exception"}
+        if np.asarray(updates["nonbonded_exception_pairs"]).shape[0] > 0
+        else set()
+    )
+    for key in ("supported_terms", "required_terms"):
+        remaining = {
+            term
+            for term in report[f"{key}_normalized"]
+            if term not in _COUNTED_TERMS or term in counts
+        }
+        report[key] = sorted(remaining | extra_terms)
+    return replace(
+        prepared.metadata,
+        compatibility_report=report,
+        protocol_metadata={**prepared.metadata.protocol_metadata, "covalent_mlmm": record},
+        warnings=[
+            *prepared.metadata.warnings,
+            "Active-region internal terms were removed. Add a CovalentMLMMForceTerm "
+            "before running MD.",
+        ],
+    )
 
 
 def _require_supported_terms(prepared: PreparedSystem) -> None:
@@ -382,10 +1086,14 @@ def _arrays_sha256(prepared: PreparedSystem) -> str:
 
 __all__ = [
     "ACEFF2_ELEMENT_SYMBOLS",
+    "CHARGE_SCHEMES",
+    "COVALENT_STRIP_SCHEMA",
+    "DEFAULT_LINK_SCALE_FACTORS",
     "SOLUTE_CHARGE_TOLERANCE",
     "STRIP_SCHEMA",
     "SoluteGeometryError",
     "SoluteStripError",
     "require_solute_within_cutoff",
+    "strip_covalent_active_region",
     "strip_solute_internal_terms",
 ]
