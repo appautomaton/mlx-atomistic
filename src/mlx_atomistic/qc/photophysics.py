@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import scipy.linalg
@@ -55,24 +56,12 @@ _SIGMA_CM2_TO_EPSILON_M_INV_CM_INV: float = 1e-3 * AVOGADRO_MOL_INV / math.log(1
 STATE_LABELS_4STATE: tuple[str, str, str, str] = ("S0", "S1", "T1", "Tn")
 
 __all__ = [
-    "AVOGADRO_MOL_INV",
-    "BOLTZMANN_J_K",
-    "ELECTRON_MASS_KG",
-    "ELEMENTARY_CHARGE_C",
-    "EV_NM_PRODUCT",
-    "EV_TO_CM_INV",
-    "HBAR_EV_S",
-    "HBAR_J_S",
-    "KB_EV_PER_K",
     "KineticsResult",
     "OpticalModulationResult",
-    "PLANCK_J_S",
     "PhotophysicalRates",
     "SIGMA_EV_CM2_PREFACTOR",
-    "SPEED_OF_LIGHT_M_S",
     "STATE_LABELS_4STATE",
     "SpectrumResult",
-    "VACUUM_PERMITTIVITY_F_M",
     "broadened_spectrum",
     "build_rate_matrix",
     "compute_optical_modulation_curve",
@@ -84,8 +73,8 @@ __all__ = [
 _COLSUM_TOL: float = 1e-9
 _OFFDIAG_TOL: float = 1e-12
 _POPSUM_TOL: float = 1e-9
-_EIG_COND_LIMIT: float = 1e8
-_EIG_RESIDUAL_LIMIT: float = 1e-11
+_EIG_COND_LIMIT: float = 1e7
+_EIG_RESIDUAL_LIMIT: float = 1e-10
 _DECAY_CUTOFF: float = 50.0
 
 
@@ -748,109 +737,829 @@ def _validate_rate_matrix(rate_matrix: np.ndarray) -> np.ndarray:
     return k_mat
 
 
-def _eliminate_conservation_coordinate(
-    k_mat: np.ndarray,
-    col_norms: np.ndarray,
-) -> tuple[int, np.ndarray, np.ndarray]:
-    """Deflate the zero-sum conservation mode by eliminating the smallest-norm column.
+def _offdiag_transition_weights(k_mat: np.ndarray) -> np.ndarray:
+    """Return nonnegative off-diagonal transition weights ``w[i, j] = max(K[i, j], 0)``."""
 
-    Eliminating coordinate ``m = argmin_j ||K_{:, j}||_inf`` via
-    ``y_m = -sum_{j != m} y_j`` yields the reduced generator
-    ``K_elim = K[idx, idx] - K[idx, m][:, None]``, avoiding dense mixing of
-    fast ``O(1e13)`` columns into slow ``O(1e-2)`` relaxation modes.
-    """
+    w = np.maximum(np.array(k_mat, dtype=np.float64, copy=True), 0.0)
+    np.fill_diagonal(w, 0.0)
+    return w
+
+
+def _weakly_connected_components(k_mat: np.ndarray) -> list[list[int]]:
+    """Decompose ``{0, ..., n - 1}`` into weakly connected components of ``K[i, j] > 0``."""
 
     n = k_mat.shape[0]
-    elim_idx = int(np.argmin(col_norms))
-    keep_idx = np.array([i for i in range(n) if i != elim_idx], dtype=np.int64)
-    k_elim = np.ascontiguousarray(
-        k_mat[np.ix_(keep_idx, keep_idx)] - k_mat[keep_idx, elim_idx][:, None],
+    w = _offdiag_transition_weights(k_mat)
+    adj_mask = (w > 0.0) | (w.T > 0.0)
+    visited = [False] * n
+    components: list[list[int]] = []
+    for start in range(n):
+        if visited[start]:
+            continue
+        comp: list[int] = []
+        queue = deque([start])
+        visited[start] = True
+        while queue:
+            u = queue.popleft()
+            comp.append(u)
+            for v in range(n):
+                if not visited[v] and adj_mask[u, v]:
+                    visited[v] = True
+                    queue.append(v)
+        comp.sort()
+        components.append(comp)
+    return components
+
+
+def _tarjan_sccs(w_mat: np.ndarray) -> tuple[list[list[int]], list[bool]]:
+    """Compute Tarjan strongly connected components and terminal-sink flags.
+
+    Directed edges are ``j -> i`` whenever ``w_mat[i, j] > 0``. A component is
+    terminal when it has no outgoing directed edge to any vertex outside itself.
+    """
+
+    n = w_mat.shape[0]
+    out_adj: list[list[int]] = [
+        [i for i in range(n) if i != j and w_mat[i, j] > 0.0] for j in range(n)
+    ]
+
+    index_counter = 0
+    indices = [-1] * n
+    lowlink = [0] * n
+    on_stack = [False] * n
+    stack: list[int] = []
+    sccs: list[list[int]] = []
+
+    for start in range(n):
+        if indices[start] != -1:
+            continue
+        call_stack: list[tuple[int, int]] = [(start, 0)]
+        indices[start] = index_counter
+        lowlink[start] = index_counter
+        index_counter += 1
+        stack.append(start)
+        on_stack[start] = True
+
+        while call_stack:
+            v, next_pos = call_stack[-1]
+            nbrs = out_adj[v]
+            if next_pos < len(nbrs):
+                call_stack[-1] = (v, next_pos + 1)
+                w_node = nbrs[next_pos]
+                if indices[w_node] == -1:
+                    indices[w_node] = index_counter
+                    lowlink[w_node] = index_counter
+                    index_counter += 1
+                    stack.append(w_node)
+                    on_stack[w_node] = True
+                    call_stack.append((w_node, 0))
+                elif on_stack[w_node]:
+                    if indices[w_node] < lowlink[v]:
+                        lowlink[v] = indices[w_node]
+            else:
+                call_stack.pop()
+                if lowlink[v] == indices[v]:
+                    comp: list[int] = []
+                    while True:
+                        node = stack.pop()
+                        on_stack[node] = False
+                        comp.append(node)
+                        if node == v:
+                            break
+                    comp.sort()
+                    sccs.append(comp)
+                if call_stack:
+                    parent = call_stack[-1][0]
+                    if lowlink[v] < lowlink[parent]:
+                        lowlink[parent] = lowlink[v]
+
+    comp_id = [0] * n
+    for cid, comp in enumerate(sccs):
+        for node in comp:
+            comp_id[node] = cid
+    terminal_flags: list[bool] = []
+    for cid, comp in enumerate(sccs):
+        is_terminal = all(comp_id[dst] == cid for src in comp for dst in out_adj[src])
+        terminal_flags.append(is_terminal)
+    return sccs, terminal_flags
+
+
+def _gth_steady_state(k_scc: np.ndarray) -> np.ndarray:
+    """Compute the exact stationary distribution of an irreducible SCC via GTH.
+
+    Uses subtraction-free Grassmann-Taksar-Heyman elimination with overflow-safe
+    outer products and forward-substitution rescaling so every component is
+    accurate to machine precision even across extreme rate ratios.
+    """
+
+    q = k_scc.shape[0]
+    if q == 1:
+        return np.array([1.0], dtype=np.float64)
+
+    w_orig = _offdiag_transition_weights(k_scc)
+    visited = [False] * q
+    order = [0]
+    visited[0] = True
+    queue = deque([0])
+    while queue:
+        u = queue.popleft()
+        for v in range(q):
+            if not visited[v] and w_orig[u, v] > 0.0:
+                visited[v] = True
+                order.append(v)
+                queue.append(v)
+    if len(order) != q:
+        msg = "GTH steady state requires a strongly connected terminal block"
+        raise ValueError(msg)
+
+    perm = np.array(order, dtype=np.int64)
+    w = np.ascontiguousarray(w_orig[np.ix_(perm, perm)], dtype=np.float64)
+    c_mat = np.eye(q, dtype=np.float64)
+
+    for k in range(q - 1, 0, -1):
+        dk = float(np.sum(w[:k, k]))
+        if not np.isfinite(dk) or dk <= 0.0:
+            msg = "GTH steady-state elimination encountered a non-positive pivot"
+            raise ValueError(msg)
+        r_col = w[:k, k] / dk
+        c_mat[k, :k] = -w[k, :k] / dk
+        if k > 1:
+            w[:k, :k] += np.outer(r_col, w[k, :k])
+            np.fill_diagonal(w[:k, :k], 0.0)
+
+    p = np.zeros(q, dtype=np.float64)
+    p[0] = 1.0
+    for k in range(1, q):
+        val = max(0.0, -float(np.dot(c_mat[k, :k], p[:k])))
+        p[k] = val
+        if val > 1e100:
+            p[: k + 1] /= val
+    total = float(np.sum(p))
+    if not np.isfinite(total) or total <= 0.0:
+        msg = "failed to normalize GTH steady-state population vector"
+        raise ValueError(msg)
+    p_perm = p / total
+    p_out = np.empty(q, dtype=np.float64)
+    p_out[perm] = p_perm
+    return np.ascontiguousarray(p_out, dtype=np.float64)
+
+
+def _gth_unichain_factor(
+    k_sub: np.ndarray,
+    root: int,
+    terminal_nodes: set[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute subtraction-free GTH steady state and deflated inverse for a unichain.
+
+    Orders vertices by reverse BFS from ``root`` (chosen as the maximum
+    stationary-probability vertex in the unique terminal SCC so ``p_ss[root]``
+    is ``O(1)`` and avoiding cancellation in the group-inverse projection).
+    Bottom-up Grassmann-Taksar-Heyman elimination then guarantees strictly
+    positive pivots using pure additions of nonnegative rates, yielding both
+    ``p_ss_p`` and the exact group-inverse operator ``(-K_elim)^{-1}`` on
+    permuted coordinates ``1..m-1``.
+    """
+
+    m = k_sub.shape[0]
+    w_orig = _offdiag_transition_weights(k_sub)
+    visited = [False] * m
+    order = [root]
+    visited[root] = True
+    queue = deque([root])
+    while queue:
+        u = queue.popleft()
+        for v in range(m):
+            if not visited[v] and w_orig[u, v] > 0.0:
+                visited[v] = True
+                order.append(v)
+                queue.append(v)
+    if len(order) != m:
+        msg = "unichain GTH factorization requires all states to reach the terminal SCC"
+        raise ValueError(msg)
+
+    perm = np.array(order, dtype=np.int64)
+    kp = np.ascontiguousarray(k_sub[np.ix_(perm, perm)], dtype=np.float64)
+    w = np.ascontiguousarray(w_orig[np.ix_(perm, perm)], dtype=np.float64)
+    d = np.zeros(m, dtype=np.float64)
+    r_mat = np.eye(m, dtype=np.float64)
+    c_mat = np.eye(m, dtype=np.float64)
+
+    for k in range(m - 1, 0, -1):
+        dk = float(np.sum(w[:k, k]))
+        if not np.isfinite(dk) or dk <= 0.0:
+            msg = "GTH unichain elimination encountered a non-positive pivot"
+            raise ValueError(msg)
+        d[k] = dk
+        r_mat[:k, k] = -w[:k, k] / dk
+        c_mat[k, :k] = -w[k, :k] / dk
+        if k > 1:
+            w[:k, :k] += np.outer(-r_mat[:k, k], w[k, :k])
+            np.fill_diagonal(w[:k, :k], 0.0)
+
+    p = np.zeros(m, dtype=np.float64)
+    p[0] = 1.0
+    for k in range(1, m):
+        if int(perm[k]) in terminal_nodes:
+            val = max(0.0, -float(np.dot(c_mat[k, :k], p[:k])))
+            p[k] = val
+            if val > 1e100:
+                p[: k + 1] /= val
+        else:
+            p[k] = 0.0
+    total = float(np.sum(p))
+    if not np.isfinite(total) or total <= 0.0:
+        msg = "failed to normalize GTH steady-state population vector"
+        raise ValueError(msg)
+    p_ss_p = np.ascontiguousarray(p / total, dtype=np.float64)
+
+    # Exact (-K_elim)^{-1} on permuted coordinates 1..m-1.
+    z_sub = scipy.linalg.solve_triangular(
+        r_mat[1:, 1:],
+        np.eye(m - 1, dtype=np.float64),
+        lower=False,
+        unit_diagonal=True,
+        check_finite=False,
+    )
+    v_sub = z_sub / d[1:, None]
+    y_tilde_sub = scipy.linalg.solve_triangular(
+        c_mat[1:, 1:],
+        v_sub,
+        lower=True,
+        unit_diagonal=True,
+        check_finite=False,
+    )
+    inv_neg_k_elim = np.ascontiguousarray(
+        y_tilde_sub - np.outer(p_ss_p[1:], np.sum(y_tilde_sub, axis=0)),
         dtype=np.float64,
     )
-    return elim_idx, keep_idx, k_elim
+    return perm, kp, p_ss_p, inv_neg_k_elim
 
 
-def _analyze_unique_steady_state(
-    k_mat: np.ndarray,
-) -> tuple[
-    bool,
-    np.ndarray | None,
-    np.ndarray,
-    int | None,
-    np.ndarray | None,
-    np.ndarray | None,
-    float,
-]:
-    """Check whether ``K`` has nullity 1 and compute equilibrated steady state and spectrum.
+def _gth_m_matrix_inverse(w_block: np.ndarray, leak: np.ndarray) -> np.ndarray:
+    """Compute entrywise-accurate ``(-B)^{-1}`` for a transient M-matrix block.
 
-    Returns:
-        Tuple ``(unique, p_ss, evals_sorted, elim_idx, keep_idx, k_elim, tau_dark)``.
-        When ``unique`` is ``True``, ``p_ss`` is the equilibrated unique steady
-        state, ``(elim_idx, keep_idx, k_elim)`` defines the exact coordinate
-        reduction onto the zero-sum hyperplane, and ``evals_sorted`` holds
-        ``[0, *evals(k_elim)]`` sorted by decreasing real part.
+    Given nonnegative off-diagonal weights ``w_block`` (zero diagonal) and exact
+    nonnegative outgoing leak rates ``leak`` where every state has a directed
+    path to a positive-leak state, performs subtraction-free bottom-up LDU
+    factorization on ``-B = diag(leak + col_sum(w_block)) - w_block``.
     """
 
-    n = k_mat.shape[0]
-    col_norms = np.max(np.abs(k_mat), axis=0)
-    max_norm = float(np.max(col_norms))
-    if max_norm == 0.0:
-        zeros = np.zeros(n, dtype=np.complex128)
-        return False, None, zeros, None, None, None, math.inf
+    q = w_block.shape[0]
+    if q == 1:
+        return np.array([[1.0 / float(leak[0])]], dtype=np.float64)
 
-    # Column-equilibrate K before SVD so stiff rate matrices (spanning >1e15) stay well conditioned.
-    scales = np.where(col_norms > 0.0, col_norms, 1.0)
-    k_scaled = k_mat / scales[None, :]
-    _, svals, vh = scipy.linalg.svd(k_scaled, check_finite=False)
-    # Nullity is 1 when the second-smallest singular value is well separated from zero.
-    null_tol = 1e-12 * max(1.0, float(svals[0]))
-    if float(svals[-2]) <= null_tol:
-        evals_full = scipy.linalg.eigvals(k_mat, check_finite=False)
-        order = np.argsort(-evals_full.real)
-        evals_sorted = np.ascontiguousarray(evals_full[order], dtype=np.complex128)
-        tau_dark = _dark_lifetime_from_evals(evals_sorted, max_norm)
-        return False, None, evals_sorted, None, None, None, tau_dark
-
-    q_null = vh[-1]
-    p_raw = q_null / scales
-    if float(np.sum(p_raw)) < 0.0:
-        p_raw = -p_raw
-    p_raw = np.where(np.abs(p_raw) < 1e-15 * float(np.max(np.abs(p_raw))), 0.0, p_raw)
-    p_raw = np.maximum(p_raw, 0.0)
-    total = float(np.sum(p_raw))
-    if not np.isfinite(total) or total <= 0.0:
-        msg = "failed to normalize steady-state population vector"
+    visited = [False] * q
+    order: list[int] = []
+    queue: deque[int] = deque()
+    for idx in range(q):
+        if float(leak[idx]) > 0.0:
+            visited[idx] = True
+            order.append(idx)
+            queue.append(idx)
+    while queue:
+        u = queue.popleft()
+        for v in range(q):
+            if not visited[v] and w_block[u, v] > 0.0:
+                visited[v] = True
+                order.append(v)
+                queue.append(v)
+    if len(order) != q:
+        msg = "transient block contains states with no path to an outgoing leak"
         raise ValueError(msg)
-    p_ss = np.ascontiguousarray(p_raw / total, dtype=np.float64)
 
-    elim_idx, keep_idx, k_elim = _eliminate_conservation_coordinate(k_mat, col_norms)
-    if k_elim.shape[0] == 1:
-        evals_red = np.array([complex(k_elim[0, 0])], dtype=np.complex128)
+    perm = np.array(order, dtype=np.int64)
+    w = np.ascontiguousarray(w_block[np.ix_(perm, perm)], dtype=np.float64)
+    np.fill_diagonal(w, 0.0)
+    s = np.array(leak[perm], dtype=np.float64, copy=True)
+    d = np.zeros(q, dtype=np.float64)
+    r_mat = np.eye(q, dtype=np.float64)
+    c_mat = np.eye(q, dtype=np.float64)
+
+    for k in range(q - 1, -1, -1):
+        dk = float(s[k] + np.sum(w[:k, k]))
+        if not np.isfinite(dk) or dk <= 0.0:
+            msg = "M-matrix GTH elimination encountered a non-positive pivot"
+            raise ValueError(msg)
+        d[k] = dk
+        if k > 0:
+            r_mat[:k, k] = -w[:k, k] / dk
+            c_mat[k, :k] = -w[k, :k] / dk
+            w[:k, :k] += np.outer(-r_mat[:k, k], w[k, :k])
+            np.fill_diagonal(w[:k, :k], 0.0)
+            s[:k] += (s[k] / dk) * w[k, :k]
+
+    r_inv = scipy.linalg.solve_triangular(
+        r_mat,
+        np.eye(q, dtype=np.float64),
+        lower=False,
+        unit_diagonal=True,
+        check_finite=False,
+    )
+    d_inv_r_inv = r_inv / d[:, None]
+    n_perm = scipy.linalg.solve_triangular(
+        c_mat,
+        d_inv_r_inv,
+        lower=True,
+        unit_diagonal=True,
+        check_finite=False,
+    )
+    n_mat = np.empty((q, q), dtype=np.float64)
+    n_mat[np.ix_(perm, perm)] = n_perm
+    return np.ascontiguousarray(n_mat, dtype=np.float64)
+
+
+def _col_normalize(v_mat: np.ndarray) -> np.ndarray:
+    norms = np.linalg.norm(v_mat, axis=0)
+    safe = np.where(norms > 0.0, norms, 1.0)
+    return v_mat / safe[None, :]
+
+
+def _max_mode_residual(
+    mat: np.ndarray,
+    evals: np.ndarray,
+    evecs: np.ndarray,
+) -> float:
+    """Return scale-invariant maximum per-mode eigenpair residual."""
+
+    if evals.size == 0:
+        return 0.0
+    max_res = 0.0
+    for j in range(evals.size):
+        vj = evecs[:, j]
+        v_norm = float(np.linalg.norm(vj))
+        if v_norm == 0.0:
+            return math.inf
+        mv = mat @ vj
+        denom = max(1e-300, float(np.linalg.norm(mv)), float(abs(evals[j])) * v_norm)
+        res = float(np.linalg.norm(mv - evals[j] * vj)) / denom
+        if not np.isfinite(res):
+            return math.inf
+        if res > max_res:
+            max_res = res
+    return max_res
+
+
+def _solve_modal_coefficients(
+    v_mat: np.ndarray,
+    y0: np.ndarray,
+) -> np.ndarray | None:
+    """Solve ``V @ coeffs = y0`` on a certified column-normalized eigenvector basis."""
+
+    try:
+        coeffs = scipy.linalg.solve(v_mat, y0, check_finite=False)
+    except scipy.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(coeffs)):
+        return None
+    return np.asarray(coeffs, dtype=np.complex128)
+
+
+def _stitched_eigenpairs(
+    k_direct: np.ndarray,
+    inv_neg_k: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Compute certified eigenpairs across arbitrary stiffness from ``K`` and ``(-K)^{-1}``.
+
+    Fast modes (``|lambda| >= midpoint``) are extracted from balanced
+    ``k_direct``, and slow modes (``1/|mu| < midpoint``) are extracted from
+    balanced ``inv_neg_k``. Complex conjugate pairs are kept intact across the
+    split, and spectral propagation is enabled only when column-normalized
+    conditioning and scale-invariant per-mode residuals both pass.
+    """
+
+    q = k_direct.shape[0]
+    if q == 1:
+        val = complex(k_direct[0, 0])
+        return (
+            np.array([val], dtype=np.complex128),
+            np.ones((1, 1), dtype=np.complex128),
+            True,
+        )
+
+    k_bal, t_k = scipy.linalg.matrix_balance(k_direct, separate=False)
+    lam_dir, v_k_bal = scipy.linalg.eig(k_bal, check_finite=False)
+    v_dir = _col_normalize(t_k @ v_k_bal)
+
+    inv_bal, t_inv = scipy.linalg.matrix_balance(inv_neg_k, separate=False)
+    mu_inv, v_inv_bal = scipy.linalg.eig(inv_bal, check_finite=False)
+    v_inv = _col_normalize(t_inv @ v_inv_bal)
+
+    lam_dir_abs = np.abs(lam_dir)
+    mu_abs = np.abs(mu_inv)
+    max_dir = float(np.max(lam_dir_abs)) if lam_dir_abs.size else 0.0
+    mu_max = float(np.max(mu_abs)) if mu_abs.size else 0.0
+    min_inv = (1.0 / mu_max) if mu_max > 0.0 else 0.0
+
+    # Non-stiff regime: direct eigendecomposition resolves all modes accurately.
+    if max_dir <= 0.0 or min_inv <= 0.0 or (max_dir / min_inv) <= 1e6:
+        cond = float(np.linalg.cond(v_dir))
+        res_dir = _max_mode_residual(k_direct, lam_dir, v_dir)
+        usable = (
+            np.isfinite(cond)
+            and cond < _EIG_COND_LIMIT
+            and np.isfinite(res_dir)
+            and res_dir < _EIG_RESIDUAL_LIMIT
+            and bool(np.all(np.isfinite(lam_dir)))
+        )
+        return (
+            np.asarray(lam_dir, dtype=np.complex128),
+            v_dir if usable else None,
+            usable,
+        )
+
+    # Stiff regime: split at geometric midpoint, keeping complex conjugate pairs intact.
+    midpoint = math.sqrt(max_dir * min_inv)
+    ord_d = np.argsort(-lam_dir_abs, kind="mergesort")
+    ord_i = np.argsort(-mu_abs, kind="mergesort")
+    valid_inv = int(np.sum(mu_abs > 1e-13 * mu_max))
+
+    n_fast = int(np.sum(lam_dir_abs >= midpoint))
+    if 0 < n_fast < q:
+        left_val = lam_dir[ord_d[n_fast - 1]]
+        right_val = lam_dir[ord_d[n_fast]]
+        if abs(left_val - np.conj(right_val)) <= 1e-8 * max(1e-300, abs(left_val)):
+            n_fast += 1
+    n_slow = q - n_fast
+    if 0 < n_slow < valid_inv:
+        left_mu = mu_inv[ord_i[n_slow - 1]]
+        right_mu = mu_inv[ord_i[n_slow]]
+        if abs(left_mu - np.conj(right_mu)) <= 1e-8 * max(1e-300, abs(left_mu)):
+            n_slow += 1
+            n_fast = q - n_slow
+    if n_slow > valid_inv:
+        n_slow = valid_inv
+        n_fast = q - n_slow
+
+    fast_idx = ord_d[:n_fast]
+    slow_idx = ord_i[:n_slow]
+    lam_fast = np.asarray(lam_dir[fast_idx], dtype=np.complex128)
+    v_fast = v_dir[:, fast_idx]
+    mu_slow = np.asarray(mu_inv[slow_idx], dtype=np.complex128)
+    lam_slow = (
+        np.asarray(-1.0 / mu_slow, dtype=np.complex128)
+        if n_slow > 0
+        else np.empty(0, dtype=np.complex128)
+    )
+    v_slow = v_inv[:, slow_idx]
+
+    lam_all = np.concatenate((lam_fast, lam_slow))
+    if n_fast == 0:
+        v_all = v_slow
+    elif n_slow == 0:
+        v_all = v_fast
     else:
-        k_bal, _ = scipy.linalg.matrix_balance(k_elim, separate=False)
-        evals_red = np.asarray(scipy.linalg.eigvals(k_bal, check_finite=False), dtype=np.complex128)
+        v_all = np.hstack((v_fast, v_slow))
 
-    evals_all = np.concatenate((np.array([0.0 + 0.0j], dtype=np.complex128), evals_red))
-    order = np.argsort(-evals_all.real)
-    evals_sorted = np.ascontiguousarray(evals_all[order], dtype=np.complex128)
-    # Nullity is certified to be 1, so every negative real part in evals_red is a genuine
-    # physical relaxation mode regardless of stiffness ratio against max_norm.
-    decaying = evals_red.real[evals_red.real < 0.0]
-    if decaying.size == 0:
-        tau_dark = math.inf
-    else:
-        slowest_rate = -float(np.max(decaying))
-        tau_dark = (1.0 / slowest_rate) if slowest_rate > 0.0 else math.inf
-    return True, p_ss, evals_sorted, elim_idx, keep_idx, k_elim, tau_dark
+    res_fast = _max_mode_residual(k_direct, lam_fast, v_fast)
+    res_slow = _max_mode_residual(inv_neg_k, mu_slow, v_slow)
+    cond = float(np.linalg.cond(v_all))
+    usable = (
+        np.isfinite(cond)
+        and cond < _EIG_COND_LIMIT
+        and np.isfinite(res_fast)
+        and res_fast < _EIG_RESIDUAL_LIMIT
+        and np.isfinite(res_slow)
+        and res_slow < _EIG_RESIDUAL_LIMIT
+        and bool(np.all(np.isfinite(lam_all)))
+    )
+    return (
+        lam_all,
+        v_all if usable else None,
+        usable,
+    )
 
 
-def _dark_lifetime_from_evals(evals: np.ndarray, max_rate: float) -> float:
-    zero_tol = 1e-12 * max(1.0, max_rate)
-    decaying = evals.real[evals.real < -zero_tol]
-    if decaying.size == 0:
-        return math.inf
-    slowest_rate = -float(np.max(decaying))
-    return (1.0 / slowest_rate) if slowest_rate > 0.0 else math.inf
+def _duhamel_integral(lam: complex, mu: complex, t: float) -> complex:
+    """Evaluate ``int_0^t exp(mu * (t - tau)) * exp(lam * tau) dtau`` safely."""
+
+    a = complex(min(float(lam.real), 0.0), float(lam.imag)) * t
+    b = complex(min(float(mu.real), 0.0), float(mu.imag)) * t
+    if a.real < b.real:
+        a, b = b, a
+    if a.real <= -745.0:
+        return 0.0 + 0.0j
+    e_a = complex(np.exp(a))
+    delta = b - a
+    if abs(delta) < 1e-7:
+        return t * e_a * (1.0 + 0.5 * delta + (delta * delta) / 6.0)
+    e_d = complex(np.exp(delta)) if delta.real > -745.0 else (0.0 + 0.0j)
+    return t * e_a * (e_d - 1.0) / delta
+
+
+def _scc_nonzero_eigenvalues(
+    k_wcc: np.ndarray,
+    w_wcc: np.ndarray,
+    sccs: list[list[int]],
+    terminal_flags: list[bool],
+) -> np.ndarray:
+    """Compute exact nonzero eigenvalues of a WCC block-by-block across Tarjan SCCs."""
+
+    nz_parts: list[np.ndarray] = []
+    m_wcc = k_wcc.shape[0]
+    for scc, is_terminal in zip(sccs, terminal_flags, strict=True):
+        q = len(scc)
+        idx = np.array(scc, dtype=np.int64)
+        w_sub = np.ascontiguousarray(w_wcc[np.ix_(idx, idx)], dtype=np.float64)
+        if is_terminal:
+            if q == 1:
+                continue
+            if q == 2:
+                rate = float(w_sub[1, 0] + w_sub[0, 1])
+                nz_parts.append(np.array([-rate + 0.0j], dtype=np.complex128))
+                continue
+            k_scc = np.ascontiguousarray(k_wcc[np.ix_(idx, idx)], dtype=np.float64)
+            pi_scc = _gth_steady_state(k_scc)
+            root = int(np.argmax(pi_scc))
+            _, kp, _, inv_k = _gth_unichain_factor(k_scc, root, set(range(q)))
+            k_elim = np.ascontiguousarray(kp[1:, 1:] - kp[1:, [0]], dtype=np.float64)
+            lam_scc, _, _ = _stitched_eigenpairs(k_elim, inv_k)
+            nz_parts.append(lam_scc)
+        else:
+            in_scc = np.zeros(m_wcc, dtype=bool)
+            in_scc[idx] = True
+            leak = np.sum(w_wcc[~in_scc][:, idx], axis=0)
+            if q == 1:
+                nz_parts.append(np.array([-float(leak[0]) + 0.0j], dtype=np.complex128))
+                continue
+            if q == 2:
+                l0, l1 = float(leak[0]), float(leak[1])
+                w10, w01 = float(w_sub[1, 0]), float(w_sub[0, 1])
+                trace_pos = l0 + w10 + l1 + w01
+                det_pos = l0 * l1 + l0 * w01 + l1 * w10
+                diff = (l0 + w10) - (l1 + w01)
+                disc = math.sqrt(diff * diff + 4.0 * w10 * w01)
+                fast_mag = 0.5 * (trace_pos + disc)
+                slow_mag = (det_pos / fast_mag) if fast_mag > 0.0 else 0.0
+                nz_parts.append(
+                    np.array([-slow_mag + 0.0j, -fast_mag + 0.0j], dtype=np.complex128)
+                )
+                continue
+            b_sub = np.array(w_sub, dtype=np.float64, copy=True)
+            np.fill_diagonal(b_sub, -(leak + np.sum(w_sub, axis=0)))
+            n_inv = _gth_m_matrix_inverse(w_sub, leak)
+            lam_scc, _, _ = _stitched_eigenpairs(b_sub, n_inv)
+            nz_parts.append(lam_scc)
+
+    if not nz_parts:
+        return np.empty(0, dtype=np.complex128)
+    return np.ascontiguousarray(np.concatenate(nz_parts), dtype=np.complex128)
+
+
+def _solve_wcc(
+    k_wcc: np.ndarray,
+    p0_wcc: np.ndarray,
+    times: np.ndarray,
+    *,
+    evolve: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Solve kinetics, steady state, and exact SCC spectrum on one weakly connected component."""
+
+    m = k_wcc.shape[0]
+    n_t = times.shape[0]
+    if m == 1:
+        zeros_e = np.array([0.0 + 0.0j], dtype=np.complex128)
+        empty_nz = np.empty(0, dtype=np.complex128)
+        if not evolve:
+            return (
+                np.zeros((n_t, 1), dtype=np.float64),
+                np.zeros(1, dtype=np.float64),
+                zeros_e,
+                empty_nz,
+            )
+        pops_1 = np.repeat(p0_wcc[None, :], n_t, axis=0)
+        return pops_1, p0_wcc.copy(), zeros_e, empty_nz
+
+    w_wcc = _offdiag_transition_weights(k_wcc)
+    sccs, terminal_flags = _tarjan_sccs(w_wcc)
+    term_sccs = [scc for scc, is_t in zip(sccs, terminal_flags, strict=True) if is_t]
+    nz_evals = _scc_nonzero_eigenvalues(k_wcc, w_wcc, sccs, terminal_flags)
+    evals_all = np.concatenate(
+        (np.zeros(len(term_sccs), dtype=np.complex128), nz_evals)
+    )
+    if not evolve:
+        return (
+            np.zeros((n_t, m), dtype=np.float64),
+            np.zeros(m, dtype=np.float64),
+            evals_all,
+            nz_evals,
+        )
+
+    decaying = nz_evals.real[nz_evals.real < 0.0]
+    tau_wcc = (-1.0 / float(np.max(decaying))) if decaying.size > 0 else math.inf
+    slowest_decay = (1.0 / tau_wcc) if (math.isfinite(tau_wcc) and tau_wcc > 0.0) else 0.0
+    decay_cutoff = max(_DECAY_CUTOFF, 10.0 * m)
+    pops = np.empty((n_t, m), dtype=np.float64)
+
+    if len(term_sccs) == 1:
+        term_list = term_sccs[0]
+        term_set = set(term_list)
+        if len(term_list) == 1:
+            root = term_list[0]
+        else:
+            t_arr = np.array(term_list, dtype=np.int64)
+            pi_term = _gth_steady_state(
+                np.ascontiguousarray(k_wcc[np.ix_(t_arr, t_arr)], dtype=np.float64)
+            )
+            root = term_list[int(np.argmax(pi_term))]
+
+        perm, kp, p_ss_p, inv_k = _gth_unichain_factor(k_wcc, root, term_set)
+        p_ss = np.empty(m, dtype=np.float64)
+        p_ss[perm] = p_ss_p
+        k_elim = np.ascontiguousarray(kp[1:, 1:] - kp[1:, [0]], dtype=np.float64)
+        y0_keep = np.ascontiguousarray(p0_wcc[perm[1:]] - p_ss_p[1:], dtype=np.float64)
+
+        use_spectral = False
+        evals_red = np.empty(0, dtype=np.complex128)
+        v_mat: np.ndarray | None = None
+        coeffs = np.empty(0, dtype=np.complex128)
+
+        if m == 2:
+            use_spectral = True
+            w_p = _offdiag_transition_weights(kp)
+            evals_red = np.array([-float(w_p[1, 0] + w_p[0, 1]) + 0.0j], dtype=np.complex128)
+            v_mat = np.ones((1, 1), dtype=np.complex128)
+            coeffs = y0_keep.astype(np.complex128)
+        else:
+            lam_cand, v_cand, usable = _stitched_eigenpairs(k_elim, inv_k)
+            if usable and v_cand is not None:
+                c_cand = _solve_modal_coefficients(v_cand, y0_keep)
+                if c_cand is not None:
+                    use_spectral = True
+                    evals_red = lam_cand
+                    v_mat = v_cand
+                    coeffs = c_cand
+
+        y_full = np.empty(m, dtype=np.float64)
+        for idx, t in enumerate(times):
+            if t == 0.0:
+                pops[idx] = p0_wcc
+            elif use_spectral and v_mat is not None:
+                re_clamped = np.minimum(evals_red.real, 0.0)
+                exponents = (re_clamped + 1j * evals_red.imag) * t
+                exp_mask = exponents.real > -745.0
+                safe_exp = np.where(exp_mask, exponents, 0.0 + 0.0j)
+                factors = np.where(exp_mask, np.exp(safe_exp), 0.0 + 0.0j)
+                yt = (v_mat @ (factors * coeffs)).real
+                y_full[perm[1:]] = yt
+                y_full[perm[0]] = -float(np.sum(yt))
+                pops[idx] = _clean_population_vector(p_ss + y_full)
+            else:
+                if slowest_decay > 0.0 and slowest_decay * t > decay_cutoff:
+                    pops[idx] = p_ss
+                else:
+                    yt = scipy.linalg.expm(k_elim * t) @ y0_keep
+                    y_full[perm[1:]] = yt
+                    y_full[perm[0]] = -float(np.sum(yt))
+                    pops[idx] = _clean_population_vector(p_ss + y_full)
+        return pops, p_ss, evals_all, nz_evals
+
+    # Multiple terminal SCCs inside one WCC (branching absorption): compute exact
+    # absorption probabilities via subtraction-free M-matrix fundamental matrix.
+    term_union: set[int] = set()
+    for scc in term_sccs:
+        term_union.update(scc)
+    trans_nodes = sorted(i for i in range(m) if i not in term_union)
+    t_idx = np.array(trans_nodes, dtype=np.int64)
+    in_trans = np.zeros(m, dtype=bool)
+    in_trans[t_idx] = True
+    w_u = np.ascontiguousarray(w_wcc[np.ix_(t_idx, t_idx)], dtype=np.float64)
+    leak_u = np.sum(w_wcc[~in_trans][:, t_idx], axis=0)
+    b_u = np.array(w_u, dtype=np.float64, copy=True)
+    np.fill_diagonal(b_u, -(leak_u + np.sum(w_u, axis=0)))
+    n_u = _gth_m_matrix_inverse(w_u, leak_u)
+    p0_u = p0_wcc[t_idx]
+    stay_u = n_u @ p0_u
+
+    p_ss = np.zeros(m, dtype=np.float64)
+    term_pis: list[np.ndarray] = []
+    for scc in term_sccs:
+        s_idx = np.array(scc, dtype=np.int64)
+        pi_s = (
+            np.array([1.0], dtype=np.float64)
+            if len(scc) == 1
+            else _gth_steady_state(
+                np.ascontiguousarray(k_wcc[np.ix_(s_idx, s_idx)], dtype=np.float64)
+            )
+        )
+        term_pis.append(pi_s)
+        alpha_s = float(np.sum(p0_wcc[s_idx])) + float(
+            np.sum(w_wcc[np.ix_(s_idx, t_idx)] @ stay_u)
+        )
+        p_ss[s_idx] = max(0.0, alpha_s) * pi_s
+    ss_total = float(np.sum(p_ss))
+    if ss_total > 0.0:
+        p_ss = np.ascontiguousarray(p_ss / ss_total, dtype=np.float64)
+
+    # Attempt stiffness-free modal transient propagation + exact sink decoupling.
+    lam_u, v_u, usable_u = _stitched_eigenpairs(b_u, n_u)
+    coeffs_u = (
+        _solve_modal_coefficients(v_u, p0_u)
+        if (usable_u and v_u is not None)
+        else None
+    )
+    use_modal_branch = coeffs_u is not None and v_u is not None
+
+    # Precompute modal representations for any non-singleton terminal SCCs.
+    sink_modal_data: list[dict[str, Any] | None] = []
+    if use_modal_branch:
+        assert v_u is not None and coeffs_u is not None
+        for scc, pi_s in zip(term_sccs, term_pis, strict=True):
+            if len(scc) == 1:
+                sink_modal_data.append(None)
+                continue
+            s_idx = np.array(scc, dtype=np.int64)
+            k_s = np.ascontiguousarray(k_wcc[np.ix_(s_idx, s_idx)], dtype=np.float64)
+            root_s = int(np.argmax(pi_s))
+            perm_s, kp_s, pi_p, inv_s = _gth_unichain_factor(k_s, root_s, set(range(len(scc))))
+            k_elim_s = np.ascontiguousarray(kp_s[1:, 1:] - kp_s[1:, [0]], dtype=np.float64)
+            lam_s, v_s, usable_s = _stitched_eigenpairs(k_elim_s, inv_s)
+            if not (usable_s and v_s is not None):
+                use_modal_branch = False
+                break
+            p0_s = p0_wcc[s_idx]
+            y0_s = p0_s[perm_s[1:]] - float(np.sum(p0_s)) * pi_p[1:]
+            c0_s = _solve_modal_coefficients(v_s, y0_s)
+            if c0_s is None:
+                use_modal_branch = False
+                break
+            # Source projection onto zero-sum coordinates of terminal SCC:
+            # g_u = ((I - pi_p 1^T) @ W_{s_perm, U})[1:, :] @ (V_u * coeffs_u)
+            w_su_perm = w_wcc[np.ix_(s_idx[perm_s], t_idx)]
+            proj_w = w_su_perm[1:, :] - np.outer(pi_p[1:], np.sum(w_su_perm, axis=0))
+            forcing_modes = proj_w @ (v_u * coeffs_u[None, :])
+            f_modal = np.empty((len(scc) - 1, lam_u.size), dtype=np.complex128)
+            for m_idx in range(lam_u.size):
+                col_c = _solve_modal_coefficients(v_s, forcing_modes[:, m_idx])
+                if col_c is None:
+                    use_modal_branch = False
+                    break
+                f_modal[:, m_idx] = col_c
+            if not use_modal_branch:
+                break
+            sink_modal_data.append(
+                {
+                    "perm": perm_s,
+                    "pi_p": pi_p,
+                    "lam": lam_s,
+                    "v": v_s,
+                    "c0": c0_s,
+                    "f_modal": f_modal,
+                }
+            )
+
+    for idx, t in enumerate(times):
+        if t == 0.0:
+            pops[idx] = p0_wcc
+        elif slowest_decay > 0.0 and slowest_decay * t > decay_cutoff:
+            pops[idx] = p_ss
+        elif use_modal_branch and v_u is not None and coeffs_u is not None:
+            re_u = np.minimum(lam_u.real, 0.0)
+            exp_u = (re_u + 1j * lam_u.imag) * float(t)
+            mask_u = exp_u.real > -745.0
+            safe_u = np.where(mask_u, exp_u, 0.0 + 0.0j)
+            fac_u = np.where(mask_u, np.exp(safe_u), 0.0 + 0.0j)
+            pu_t = (v_u @ (fac_u * coeffs_u)).real
+            int_u = n_u @ (p0_u - pu_t)
+
+            pt = np.zeros(m, dtype=np.float64)
+            pt[t_idx] = pu_t
+            for scc, pi_s, s_data in zip(term_sccs, term_pis, sink_modal_data, strict=True):
+                s_idx = np.array(scc, dtype=np.int64)
+                alpha_t = float(np.sum(p0_wcc[s_idx])) + float(
+                    np.sum(w_wcc[np.ix_(s_idx, t_idx)] @ int_u)
+                )
+                if s_data is None:
+                    pt[s_idx[0]] = alpha_t
+                else:
+                    perm_s = s_data["perm"]
+                    pi_p = s_data["pi_p"]
+                    lam_s = s_data["lam"]
+                    v_s = s_data["v"]
+                    c0_s = s_data["c0"]
+                    f_modal = s_data["f_modal"]
+                    re_s = np.minimum(lam_s.real, 0.0)
+                    exp_s = (re_s + 1j * lam_s.imag) * float(t)
+                    mask_s = exp_s.real > -745.0
+                    safe_s = np.where(mask_s, exp_s, 0.0 + 0.0j)
+                    fac_s = np.where(mask_s, np.exp(safe_s), 0.0 + 0.0j)
+                    z_t = fac_s * c0_s
+                    for l_i in range(lam_s.size):
+                        for m_i in range(lam_u.size):
+                            z_t[l_i] += f_modal[l_i, m_i] * _duhamel_integral(
+                                complex(lam_u[m_i]), complex(lam_s[l_i]), float(t)
+                            )
+                    ys_sub = (v_s @ z_t).real
+                    ys_full = np.empty(len(scc), dtype=np.float64)
+                    ys_full[perm_s[1:]] = ys_sub
+                    ys_full[perm_s[0]] = -float(np.sum(ys_sub))
+                    ps_t = alpha_t * pi_s + ys_full
+                    pt[s_idx] = ps_t
+            pops[idx] = _clean_population_vector(pt)
+        else:
+            pt = scipy.linalg.expm(k_wcc * float(t)) @ p0_wcc
+            pt_sum = float(np.sum(pt))
+            pops[idx] = _clean_population_vector(pt / pt_sum if pt_sum > 0.0 else p_ss)
+    return pops, p_ss, evals_all, nz_evals
 
 
 def _clean_population_vector(vec: np.ndarray) -> np.ndarray:
@@ -872,12 +1581,13 @@ def solve_master_equation(
 ) -> KineticsResult:
     """Solve ``dp/dt = K @ p`` for time-resolved populations, steady state, and lifetime.
 
-    For irreducible or single-absorbing-state generators, deflates the exact
-    zero-eigenvalue conservation mode on the zero-sum hyperplane
-    ``{x : sum(x) == 0}`` and applies balanced spectral propagation (falling
-    back to reduced-space matrix exponentials for defective matrices). This
-    preserves exact probability conservation ``sum(p(t)) == 1`` across extreme
-    timescale stiffness spanning picoseconds to seconds.
+    Decomposes the transition graph into weakly connected components and Tarjan
+    strongly connected components (SCCs) combinatorially without magnitude-based
+    singular-value thresholds. Within each component, applies subtraction-free
+    Grassmann-Taksar-Heyman (GTH) elimination for steady states and deflated
+    group inverses, preserving exact probability conservation ``sum(p(t)) == 1``
+    and accurate dark-state lifetimes across extreme timescale stiffness
+    exceeding ``1e15``.
 
     Args:
         rate_matrix: Square ``(n_states, n_states)`` column-sum-zero generator
@@ -916,106 +1626,47 @@ def solve_master_equation(
         msg = "times_s must contain nonnegative values"
         raise ValueError(msg)
 
-    unique, p_ss_unique, evals_sorted, elim_idx, keep_idx, k_elim, tau_dark = (
-        _analyze_unique_steady_state(k_mat)
-    )
+    wccs = _weakly_connected_components(k_mat)
     n_t = times.shape[0]
-    pops = np.empty((n_t, n), dtype=np.float64)
+    pops = np.zeros((n_t, n), dtype=np.float64)
+    p_ss = np.zeros(n, dtype=np.float64)
+    all_eval_parts: list[np.ndarray] = []
+    nz_eval_parts: list[np.ndarray] = []
 
-    if (
-        unique
-        and p_ss_unique is not None
-        and elim_idx is not None
-        and keep_idx is not None
-        and k_elim is not None
-    ):
-        p_ss = p_ss_unique
-        y0_keep = np.ascontiguousarray((p0 - p_ss)[keep_idx], dtype=np.float64)
-
-        # Try balanced spectral propagation on the (n-1)x(n-1) coordinate-reduced subspace.
-        use_spectral = False
-        evals_red = np.empty(0, dtype=np.complex128)
-        t_bal = np.eye(n - 1, dtype=np.float64)
-        evecs_bal = np.eye(n - 1, dtype=np.complex128)
-        coeffs = np.empty(0, dtype=np.complex128)
-
-        if k_elim.shape[0] == 1:
-            use_spectral = True
-            evals_red = np.array([complex(k_elim[0, 0])], dtype=np.complex128)
-            coeffs = y0_keep.astype(np.complex128)
+    for comp in wccs:
+        c_idx = np.array(comp, dtype=np.int64)
+        k_wcc = np.ascontiguousarray(k_mat[np.ix_(c_idx, c_idx)], dtype=np.float64)
+        p0_sub = p0[c_idx]
+        w_mass = float(np.sum(p0_sub))
+        if w_mass > 0.0:
+            p0_norm = np.ascontiguousarray(p0_sub / w_mass, dtype=np.float64)
+            pops_c, p_ss_c, evals_c, nz_c = _solve_wcc(k_wcc, p0_norm, times, evolve=True)
+            pops[:, c_idx] = w_mass * pops_c
+            p_ss[c_idx] = w_mass * p_ss_c
         else:
-            k_bal, t_bal = scipy.linalg.matrix_balance(k_elim, separate=False)
-            evals_cand, evecs_cand = scipy.linalg.eig(k_bal, check_finite=False)
-            cond = float(np.linalg.cond(evecs_cand))
-            k_norm = max(1.0, float(scipy.linalg.norm(k_bal)))
-            resid = float(
-                scipy.linalg.norm(k_bal @ evecs_cand - evecs_cand * evals_cand[None, :]) / k_norm
-            )
-            if (
-                np.isfinite(cond)
-                and cond < _EIG_COND_LIMIT
-                and np.isfinite(resid)
-                and resid < _EIG_RESIDUAL_LIMIT
-            ):
-                try:
-                    rhs = scipy.linalg.solve(t_bal, y0_keep, check_finite=False)
-                    coeffs = scipy.linalg.solve(evecs_cand, rhs, check_finite=False)
-                except scipy.linalg.LinAlgError:
-                    use_spectral = False
-                else:
-                    if np.all(np.isfinite(coeffs)):
-                        use_spectral = True
-                        evals_red = np.asarray(evals_cand, dtype=np.complex128)
-                        evecs_bal = np.asarray(evecs_cand, dtype=np.complex128)
+            _, _, evals_c, nz_c = _solve_wcc(k_wcc, np.zeros_like(p0_sub), times, evolve=False)
+        all_eval_parts.append(evals_c)
+        if nz_c.size > 0:
+            nz_eval_parts.append(nz_c)
 
-        slowest_decay = (1.0 / tau_dark) if (math.isfinite(tau_dark) and tau_dark > 0.0) else 0.0
-        decay_cutoff = max(_DECAY_CUTOFF, 10.0 * n)
-        y_full = np.empty(n, dtype=np.float64)
-        for idx, t in enumerate(times):
-            if t == 0.0:
-                pops[idx] = p0
-            elif use_spectral:
-                # Clamp any positive numerical roundoff on real parts to zero.
-                re_clamped = np.minimum(evals_red.real, 0.0)
-                exponents = (re_clamped + 1j * evals_red.imag) * t
-                exp_mask = exponents.real > -745.0
-                safe_exp = np.where(exp_mask, exponents, 0.0 + 0.0j)
-                factors = np.where(exp_mask, np.exp(safe_exp), 0.0 + 0.0j)
-                if k_elim.shape[0] == 1:
-                    yt = (factors * coeffs).real
-                else:
-                    yt = (t_bal @ (evecs_bal @ (factors * coeffs))).real
-                y_full[keep_idx] = yt
-                y_full[elim_idx] = -float(np.sum(yt))
-                pops[idx] = _clean_population_vector(p_ss + y_full)
-            else:
-                if slowest_decay > 0.0 and slowest_decay * t > decay_cutoff:
-                    pops[idx] = p_ss
-                else:
-                    yt = scipy.linalg.expm(k_elim * t) @ y0_keep
-                    y_full[keep_idx] = yt
-                    y_full[elim_idx] = -float(np.sum(yt))
-                    pops[idx] = _clean_population_vector(p_ss + y_full)
+    evals_all = np.concatenate(all_eval_parts)
+    order = np.argsort(-evals_all.real)
+    evals_sorted = np.ascontiguousarray(evals_all[order], dtype=np.complex128)
+
+    if nz_eval_parts:
+        nz_all = np.concatenate(nz_eval_parts)
+        decaying = nz_all.real[nz_all.real < 0.0]
+        if decaying.size > 0:
+            slowest_rate = -float(np.max(decaying))
+            tau_dark = (1.0 / slowest_rate) if slowest_rate > 0.0 else math.inf
+        else:
+            tau_dark = math.inf
     else:
-        # Multi-nullity or zero-rate matrix: evaluate directly with expm and project steady state.
-        max_rate = float(np.max(np.abs(k_mat)))
-        if max_rate == 0.0:
-            p_ss = p0.copy()
-            pops[:] = p0[None, :]
-        else:
-            t_inf = (_DECAY_CUTOFF * tau_dark) if math.isfinite(tau_dark) else 0.0
-            for idx, t in enumerate(times):
-                if t == 0.0:
-                    pops[idx] = p0
-                else:
-                    t_eff = min(float(t), t_inf) if t_inf > 0.0 else float(t)
-                    pt = scipy.linalg.expm(k_mat * t_eff) @ p0
-                    pops[idx] = _clean_population_vector(pt / float(np.sum(pt)))
-            if t_inf > 0.0:
-                p_end = scipy.linalg.expm(k_mat * t_inf) @ p0
-                p_ss = _clean_population_vector(p_end / float(np.sum(p_end)))
-            else:
-                p_ss = p0.copy()
+        tau_dark = math.inf
+
+    for idx in range(n_t):
+        pops[idx] = _clean_population_vector(pops[idx])
+    p_ss = _clean_population_vector(p_ss)
 
     times_ro = np.array(times, dtype=np.float64, copy=True)
     times_ro.setflags(write=False)

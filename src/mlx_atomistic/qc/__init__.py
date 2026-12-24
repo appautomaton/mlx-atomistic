@@ -82,6 +82,8 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.molecule import MolecularSystem
     from mlx_atomistic.qc.mp2 import RIMP2Config, RIMP2Result, run_ri_mp2, run_rimp2
     from mlx_atomistic.qc.photophysics import (
+        SIGMA_EV_CM2_PREFACTOR,
+        STATE_LABELS_4STATE,
         KineticsResult,
         OpticalModulationResult,
         PhotophysicalRates,
@@ -139,7 +141,9 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RIUMP2GradientConfig": ("mlx_atomistic.qc.grad", "RIUMP2GradientConfig"),
     "RIUMP2GradientResult": ("mlx_atomistic.qc.grad", "RIUMP2GradientResult"),
     "RIUMP2Result": ("mlx_atomistic.qc.ump2", "RIUMP2Result"),
+    "SIGMA_EV_CM2_PREFACTOR": ("mlx_atomistic.qc.photophysics", "SIGMA_EV_CM2_PREFACTOR"),
     "SOCResult": ("mlx_atomistic.qc.soc", "SOCResult"),
+    "STATE_LABELS_4STATE": ("mlx_atomistic.qc.photophysics", "STATE_LABELS_4STATE"),
     "SpectrumResult": ("mlx_atomistic.qc.photophysics", "SpectrumResult"),
     "UADC2Result": ("mlx_atomistic.qc.excited", "UADC2Result"),
     "UCISResult": ("mlx_atomistic.qc.excited", "UCISResult"),
@@ -263,7 +267,9 @@ __all__ = [
     "RIUMP2GradientConfig",
     "RIUMP2GradientResult",
     "RIUMP2Result",
+    "SIGMA_EV_CM2_PREFACTOR",
     "SOCResult",
+    "STATE_LABELS_4STATE",
     "SpectrumResult",
     "UADC2Result",
     "UCISResult",

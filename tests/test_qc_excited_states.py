@@ -1002,3 +1002,60 @@ def test_folded_adc2_triplet_d2_min_early_exit_and_validation_guards():
     e_term, f_term = term_pc.energy_forces(h2o.positions_bohr)
     assert float(e_term) == pytest.approx(grad_pc.total_energy, rel=0.0, abs=1e-10)
     np.testing.assert_allclose(np.asarray(f_term), grad_pc.forces, rtol=0.0, atol=1e-10)
+
+
+def test_ri_cis_gradient_fails_closed_on_degenerate_tetrahedral_ch4():
+    # Exact Td methane has triply degenerate S1 = S2 = S3 and T1 = T2 = T3 states.
+    d_ch = 1.185
+    ch4_coords = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [d_ch, d_ch, d_ch],
+            [d_ch, -d_ch, -d_ch],
+            [-d_ch, d_ch, -d_ch],
+            [-d_ch, -d_ch, d_ch],
+        ],
+        dtype=np.float64,
+    )
+    ch4 = MolecularSystem.from_positions(["C", "H", "H", "H", "H"], ch4_coords, unit="bohr")
+
+    # In Td CH4/STO-3G, S1 = S2 = S3 (1T2) and T2 = T3 = T4 (3T2) are triply degenerate,
+    # whereas T1 (3A1) is non-degenerate.
+    with pytest.raises(ValueError, match="degenerate"):
+        run_ri_cis_gradient(ch4, "sto-3g", state_index=1, spin_state="singlet")
+    with pytest.raises(ValueError, match="degenerate"):
+        run_ri_cis_gradient(ch4, "sto-3g", state_index=1, n_roots=1, spin_state="singlet")
+    with pytest.raises(ValueError, match="degenerate"):
+        run_ri_cis_gradient(ch4, "sto-3g", state_index=2, spin_state="singlet")
+    with pytest.raises(ValueError, match="degenerate"):
+        run_ri_cis_gradient(ch4, "sto-3g", state_index=2, n_roots=2, spin_state="triplet")
+    # Precomputed cis_result with only 1 root must fail closed (cannot bypass upper-neighbor check).
+    bas_ch4 = load_basis(ch4, "sto-3g")
+    ints_ch4 = build_ri_integrals(ch4, bas_ch4)
+    rhf_ch4 = run_rhf(ints_ch4, config=_TIGHT_RHF_CFG)
+    cis1_ch4 = run_ri_cis(rhf_ch4, ints_ch4, n_roots=1, spin_state="singlet", tol=1e-10)
+    with pytest.raises(ValueError, match="non-degeneracy"):
+        run_ri_cis_gradient(
+            ch4,
+            bas_ch4,
+            state_index=1,
+            rhf_result=rhf_ch4,
+            cis_result=cis1_ch4,
+            integrals=ints_ch4,
+        )
+    res_t1 = run_ri_cis_gradient(ch4, "sto-3g", state_index=1, spin_state="triplet")
+    assert res_t1.cphf_converged
+
+    # CISForceTerm inherits the exact degeneracy guard.
+    term = CISForceTerm(ch4.symbols, "sto-3g", state_index=1, unit="bohr", energy_unit="hartree")
+    with pytest.raises(ValueError, match="degenerate"):
+        term.energy_forces(ch4.positions_bohr)
+
+    # Breaking Td symmetry lifts S1 degeneracy and restores exact analytic gradients.
+    distorted = ch4_coords.copy()
+    distorted[1, 0] += 0.25
+    ch4_dist = MolecularSystem.from_positions(["C", "H", "H", "H", "H"], distorted, unit="bohr")
+    res = run_ri_cis_gradient(ch4_dist, "sto-3g", state_index=1, spin_state="singlet")
+    assert res.cphf_converged
+    g_fd = _central_fd_cis_qm_gradient(ch4_dist, "sto-3g", state_index=1, spin_state="singlet")
+    np.testing.assert_allclose(res.gradient, g_fd, rtol=0.0, atol=1e-7)

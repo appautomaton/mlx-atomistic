@@ -95,6 +95,8 @@ __all__ = [
     "run_ri_cis_gradient",
 ]
 
+_EXCITED_STATE_DEGENERACY_TOL: float = 1e-6
+
 
 def _freeze_mm_grad_array(arr: np.ndarray, name: str) -> np.ndarray:
     out = _as_real_f64_contiguous(arr, name, copy=True)
@@ -642,7 +644,8 @@ def run_ri_cis_gradient(
         rhf_result: Optional converged `RHFResult` matching ``system``,
             ``basis``, ``aux_basis``, and ``point_charges``.
         cis_result: Optional converged `CISResult` matching ``spin_state`` and
-            ``n_frozen``.
+            ``n_frozen``. Must supply at least ``min(n_cis_dim, state_index + 1)``
+            roots so non-degeneracy with adjacent excited states can be certified.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
@@ -666,7 +669,8 @@ def run_ri_cis_gradient(
     Raises:
         ValueError: If inputs are invalid, ``system`` is open-shell,
             ``state_index`` exceeds the CIS space, SCF or CIS fails to converge,
-            or precomputed results are inconsistent.
+            precomputed results are inconsistent, or the target excited state is
+            degenerate with an adjacent root (within ``1e-6`` Hartree).
     """
 
     state_idx = _require_pos_int(state_index, "state_index")
@@ -824,12 +828,14 @@ def run_ri_cis_gradient(
             )
             raise ValueError(msg)
 
-    # Solve or validate CIS state.
+    # Solve or validate CIS state, ensuring at least one upper neighbor root
+    # when available so excited-state degeneracies fail closed cleanly.
     if cis_result is None:
+        n_min_check = min(n_cis_dim, state_idx + 1)
         n_solve = (
             min(n_cis_dim, max(state_idx + 2, 4))
             if n_roots_val is None
-            else min(n_cis_dim, n_roots_val)
+            else min(n_cis_dim, max(n_roots_val, n_min_check))
         )
         cis = run_ri_cis(
             rhf,
@@ -869,16 +875,29 @@ def run_ri_cis_gradient(
         if cis_result.n_occ_active != n_occ_act or cis_result.n_virt != n_virt:
             msg = "cis_result orbital dimensions do not match rhf"
             raise ValueError(msg)
-        if cis_result.excitation_energies.shape[0] < state_idx:
+        n_min_check = min(n_cis_dim, state_idx + 1)
+        if cis_result.excitation_energies.shape[0] < n_min_check:
             msg = (
-                f"cis_result has only {cis_result.excitation_energies.shape[0]} roots, "
-                f"need at least state_index={state_idx}"
+                f"cis_result has only {cis_result.excitation_energies.shape[0]} root(s), "
+                f"need at least {n_min_check} to verify non-degeneracy for "
+                f"state_index={state_idx}"
             )
             raise ValueError(msg)
         cis = cis_result
 
     root0 = state_idx - 1
     omega = float(cis.excitation_energies[root0])
+    n_avail = int(cis.excitation_energies.shape[0])
+    for other_idx in range(n_avail):
+        if other_idx == root0:
+            continue
+        gap = abs(float(cis.excitation_energies[other_idx]) - omega)
+        if gap <= _EXCITED_STATE_DEGENERACY_TOL:
+            msg = (
+                f"RI-CIS target state {state_idx} is degenerate with state {other_idx + 1} "
+                f"(gap = {gap:.3e} Ha <= {_EXCITED_STATE_DEGENERACY_TOL:.1e} Ha)"
+            )
+            raise ValueError(msg)
     x_amp = np.ascontiguousarray(cis.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
 
@@ -1277,7 +1296,8 @@ class CISForceTerm:
 
         Raises:
             ValueError: If ``cell is not None``, ``positions`` shape or values
-                are invalid, or SCF/CIS fails to converge.
+                are invalid, SCF/CIS fails to converge, or the target excited
+                state is degenerate with an adjacent root.
             RuntimeError: If the CPHF Z-vector linear solver fails to converge.
         """
 

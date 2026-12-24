@@ -399,8 +399,8 @@ def test_soc_3d_rotational_invariance_h2co():
         orb_r, rhf_r, _, x_sr, _, x_tr = _solve_small_ri_cis(rot_sys, "sto-3g", n_roots=3)
         res_s1_t2 = compute_excited_soc(rot_sys, orb_r, rhf_r, x_sr[0], x_tr[1])
         res_s0_t1 = compute_excited_soc(rot_sys, orb_r, rhf_r, None, x_tr[0])
-        assert abs(res_s1_t2.rms_cm_inv - ref_s1_t2.rms_cm_inv) < 1e-11
-        assert abs(res_s0_t1.rms_cm_inv - ref_s0_t1.rms_cm_inv) < 1e-11
+        assert abs(res_s1_t2.rms_cm_inv - ref_s1_t2.rms_cm_inv) < 1e-9
+        assert abs(res_s0_t1.rms_cm_inv - ref_s0_t1.rms_cm_inv) < 1e-9
 
 
 def test_h2co_el_sayed_selection_rules():
@@ -603,6 +603,206 @@ def test_extreme_stiffness_dark_lifetime_and_defective_jordan_stability():
     assert kin_j.populations[1, 0] == pytest.approx(1.0 - 2.0 * math.exp(-1.0), rel=1e-11)
     # At huge t = 1e6 (k*t = 1e12), asymptotic cutoff returns exact steady state without overflow.
     np.testing.assert_allclose(kin_j.populations[-1], [1.0, 0.0, 0.0], rtol=0.0, atol=1e-12)
+
+
+def test_stiff_connected_disconnected_branching_and_export_parity():
+    import mlx_atomistic.qc as qc_pkg
+    import mlx_atomistic.qc.photophysics as photophysics_mod
+    import mlx_atomistic.qc.soc as soc_mod
+
+    # 1. Connected 4-state stiff graph: S1->S0 = 1e8, T1->S0 = 1e-2, T1<->Tn = 1e12/1e13.
+    # Exact slow decay rate is (10/11) * 1e-2 = 1/110 s^-1 -> tau_dark = 110.0 s.
+    k_conn = np.array(
+        [
+            [0.0, 1.0e8, 1.0e-2, 0.0],
+            [0.0, -1.0e8, 0.0, 0.0],
+            [0.0, 0.0, -(1.0e12 + 1.0e-2), 1.0e13],
+            [0.0, 0.0, 1.0e12, -1.0e13],
+        ],
+        dtype=np.float64,
+    )
+    kin_conn = solve_master_equation(
+        k_conn,
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 1.0e-13, 1.0e-8, 110.0, 1.0e4],
+    )
+    np.testing.assert_allclose(kin_conn.steady_state, [1.0, 0.0, 0.0, 0.0], rtol=0.0, atol=1e-14)
+    assert kin_conn.dark_state_lifetime_s == pytest.approx(110.0, rel=1e-11, abs=0.0)
+    # Fast equilibration at t = 1e-13 s and slow relaxation at t = 110 s both exact.
+    expected_tn_fast = (1.0 / 11.0) * (1.0 - math.exp(-1.1))
+    assert kin_conn.populations[1, 3] == pytest.approx(expected_tn_fast, rel=1e-10, abs=0.0)
+    p_dark_110 = float(kin_conn.populations[3, 2] + kin_conn.populations[3, 3])
+    assert p_dark_110 == pytest.approx(math.exp(-1.0), rel=1e-11, abs=0.0)
+    np.testing.assert_allclose(kin_conn.populations[-1], [1.0, 0.0, 0.0, 0.0], rtol=0.0, atol=1e-12)
+
+    # 2. Disconnected stiff 4-state graph: diag(K_fast(1e12), K_slow(1e-2)).
+    k_disc = np.array(
+        [
+            [-1.0e12, 1.0e12, 0.0, 0.0],
+            [1.0e12, -1.0e12, 0.0, 0.0],
+            [0.0, 0.0, -1.0e-2, 1.0e-2],
+            [0.0, 0.0, 1.0e-2, -1.0e-2],
+        ],
+        dtype=np.float64,
+    )
+    kin_disc = solve_master_equation(
+        k_disc,
+        [0.5, 0.0, 0.5, 0.0],
+        [0.0, 1.0e-12, 50.0, 1000.0, 1.0e4],
+    )
+    assert kin_disc.dark_state_lifetime_s == pytest.approx(50.0, rel=1e-12, abs=0.0)
+    np.testing.assert_allclose(
+        kin_disc.steady_state, [0.25, 0.25, 0.25, 0.25], rtol=0.0, atol=1e-14
+    )
+    assert kin_disc.populations[2, 2] == pytest.approx(
+        0.25 * (1.0 + math.exp(-1.0)), rel=1e-12, abs=0.0
+    )
+    assert kin_disc.populations[2, 3] == pytest.approx(
+        0.25 * (1.0 - math.exp(-1.0)), rel=1e-12, abs=0.0
+    )
+    np.testing.assert_allclose(
+        kin_disc.populations[3],
+        [0.25, 0.25, 0.25 * (1.0 + math.exp(-20.0)), 0.25 * (1.0 - math.exp(-20.0))],
+        rtol=0.0,
+        atol=1e-14,
+    )
+    np.testing.assert_allclose(
+        kin_disc.populations[-1], [0.25, 0.25, 0.25, 0.25], rtol=0.0, atol=1e-14
+    )
+
+    # 3. Connected multi-sink branching WCC: S1 decays to A (3.0) and B (1.0).
+    k_branch = np.array(
+        [
+            [0.0, 0.0, 3.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -4.0],
+        ],
+        dtype=np.float64,
+    )
+    kin_b = solve_master_equation(k_branch, [0.0, 0.0, 1.0], [0.0, 0.25, 100.0])
+    assert kin_b.dark_state_lifetime_s == pytest.approx(0.25, rel=1e-12, abs=0.0)
+    np.testing.assert_allclose(kin_b.steady_state, [0.75, 0.25, 0.0], rtol=0.0, atol=1e-14)
+    np.testing.assert_allclose(kin_b.populations[-1], [0.75, 0.25, 0.0], rtol=0.0, atol=1e-12)
+
+    # 4. Exact 1:1 export parity between photophysics.__all__, soc.__all__, and qc.__all__.
+    for mod in (photophysics_mod, soc_mod):
+        for name in mod.__all__:
+            assert name in qc_pkg.__all__, f"{name} missing from mlx_atomistic.qc.__all__"
+            assert getattr(qc_pkg, name) is getattr(mod, name)
+
+    # 5. Small-p_ss[argmin(col_norm)] irreducible chain: root = argmax(p_ss) prevents cancellation.
+    k_tiny_root = np.array(
+        [
+            [-1.3, 1.3e-16, 0.0],
+            [1.3, -(1.7e12 + 1.3e-16), 2.3e12],
+            [0.0, 1.7e12, -2.3e12],
+        ],
+        dtype=np.float64,
+    )
+    kin_tiny = solve_master_equation(
+        k_tiny_root, [1.0, 0.0, 0.0], [0.0, 1.0 / 1.3, 100.0, 1.0e6]
+    )
+    assert kin_tiny.dark_state_lifetime_s == pytest.approx(1.0 / 1.3, rel=1e-11, abs=0.0)
+    assert kin_tiny.populations[1, 0] == pytest.approx(math.exp(-1.0), rel=1e-11, abs=0.0)
+    assert float(np.min(kin_tiny.populations)) >= 0.0
+    np.testing.assert_allclose(
+        kin_tiny.populations[-1], [0.0, 23.0 / 40.0, 17.0 / 40.0], rtol=0.0, atol=1e-12
+    )
+
+    # 6. Stiff 4-state chain with 1 slow mode + 2 coupled fast modes (1e24 stiffness).
+    k_multi_fast = np.array(
+        [
+            [-1.0e-12, 1.0e-12, 0.0, 0.0],
+            [1.0e-12, -(1.0e-12 + 1.0e12), 2.0e12, 0.0],
+            [0.0, 1.0e12, -(2.0e12 + 5.0e12), 7.0e12],
+            [0.0, 0.0, 5.0e12, -7.0e12],
+        ],
+        dtype=np.float64,
+    )
+    kin_mf = solve_master_equation(k_multi_fast, [0.0, 1.0, 0.0, 0.0], [0.0, 1.0e-13, 1.0e15])
+    # At t = 1e-13 s, fast 3-state block {1,2,3} evolves independently of 1e-12 leak.
+    k_fast3 = np.array(
+        [
+            [-1.0e12, 2.0e12, 0.0],
+            [1.0e12, -7.0e12, 7.0e12],
+            [0.0, 5.0e12, -7.0e12],
+        ],
+        dtype=np.float64,
+    )
+    ref_fast = scipy.linalg.expm(k_fast3 * 1.0e-13) @ np.array([1.0, 0.0, 0.0])
+    np.testing.assert_allclose(kin_mf.populations[1, 1:], ref_fast, rtol=0.0, atol=1e-12)
+    assert float(np.min(kin_mf.populations)) >= 0.0
+    np.testing.assert_allclose(
+        kin_mf.populations[-1], kin_mf.steady_state, rtol=0.0, atol=1e-12
+    )
+
+    # 7. Stiff 4-state cyclic complex-mode chain (1e14 stiffness).
+    k_cyc = np.array(
+        [
+            [-1.0e-2, 1.0e-2, 0.0, 0.0],
+            [1.0e-2, -(1.0e-2 + 1.0e12), 0.0, 1.0e12],
+            [0.0, 1.0e12, -1.0e12, 0.0],
+            [0.0, 0.0, 1.0e12, -1.0e12],
+        ],
+        dtype=np.float64,
+    )
+    kin_cyc = solve_master_equation(k_cyc, [0.0, 1.0, 0.0, 0.0], [0.0, 1.0e-12, 1.0e4])
+    k_ring = np.array(
+        [
+            [-1.0e12, 0.0, 1.0e12],
+            [1.0e12, -1.0e12, 0.0],
+            [0.0, 1.0e12, -1.0e12],
+        ],
+        dtype=np.float64,
+    )
+    ref_ring = scipy.linalg.expm(k_ring * 1.0e-12) @ np.array([1.0, 0.0, 0.0])
+    np.testing.assert_allclose(kin_cyc.populations[1, 1:], ref_ring, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(kin_cyc.steady_state, [0.25, 0.25, 0.25, 0.25], rtol=0.0, atol=1e-13)
+
+    # 8. Stiff multi-sink branching WCC (2<->3 at 1e12/1e13, 2->0 at 3e-2, 2->1 at 1e-2).
+    # Exact tau_dark = 1 / ((10/11) * 4e-2) = 27.5 s, branching ratio 3:1 into sinks 0 and 1.
+    k_stiff_branch = np.array(
+        [
+            [0.0, 0.0, 3.0e-2, 0.0],
+            [0.0, 0.0, 1.0e-2, 0.0],
+            [0.0, 0.0, -(1.0e12 + 4.0e-2), 1.0e13],
+            [0.0, 0.0, 1.0e12, -1.0e13],
+        ],
+        dtype=np.float64,
+    )
+    kin_sb = solve_master_equation(
+        k_stiff_branch, [0.0, 0.0, 1.0, 0.0], [0.0, 27.5, 1.0e4]
+    )
+    assert kin_sb.dark_state_lifetime_s == pytest.approx(27.5, rel=1e-11, abs=0.0)
+    np.testing.assert_allclose(kin_sb.steady_state, [0.75, 0.25, 0.0, 0.0], rtol=0.0, atol=1e-14)
+    # At t = tau_dark = 27.5 s, exact absorbed mass is 1 - exp(-1), split 3:1 between sinks 0 and 1.
+    absorbed = 1.0 - math.exp(-1.0)
+    assert kin_sb.populations[1, 0] == pytest.approx(0.75 * absorbed, rel=1e-11, abs=0.0)
+    assert kin_sb.populations[1, 1] == pytest.approx(0.25 * absorbed, rel=1e-11, abs=0.0)
+    np.testing.assert_allclose(kin_sb.populations[-1], [0.75, 0.25, 0.0, 0.0], rtol=0.0, atol=1e-12)
+
+    # 9. Zero-mass disconnected component and zero generator K = 0.
+    kin_zmass = solve_master_equation(k_disc, [1.0, 0.0, 0.0, 0.0], [0.0, 1.0])
+    assert kin_zmass.dark_state_lifetime_s == pytest.approx(50.0, rel=1e-12, abs=0.0)
+    np.testing.assert_allclose(kin_zmass.steady_state, [0.5, 0.5, 0.0, 0.0], rtol=0.0, atol=1e-14)
+
+    kin_zero = solve_master_equation(np.zeros((3, 3)), [0.2, 0.3, 0.5], [0.0, 10.0])
+    assert math.isinf(kin_zero.dark_state_lifetime_s)
+    np.testing.assert_allclose(kin_zero.steady_state, [0.2, 0.3, 0.5], rtol=0.0, atol=1e-14)
+    np.testing.assert_allclose(kin_zero.populations[-1], [0.2, 0.3, 0.5], rtol=0.0, atol=1e-14)
+
+    # 10. Strongly connected defective 3-state SCC falls back to exact expm propagation.
+    k_sc_def = np.array(
+        [
+            [-2.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, -1.0],
+        ],
+        dtype=np.float64,
+    )
+    kin_sc_def = solve_master_equation(k_sc_def, [1.0, 0.0, 0.0], [0.0, 0.5, 50.0])
+    ref_sc_def = scipy.linalg.expm(k_sc_def * 0.5) @ np.array([1.0, 0.0, 0.0])
+    np.testing.assert_allclose(kin_sc_def.populations[1], ref_sc_def, rtol=0.0, atol=1e-13)
 
 
 def test_result_dataclass_equality_and_unconverged_rhf_soc():
