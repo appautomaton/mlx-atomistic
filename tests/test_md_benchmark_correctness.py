@@ -326,3 +326,70 @@ def test_md_suite_stops_on_failed_rehearsal_or_repeat_and_continues_other_cases(
         "repeat-02.json",
         "repeat-03.json",
     ]
+
+
+def test_md_performance_excludes_dense_report_and_empty_pairs_from_fused_claims(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dense report backends and zero-pair runs cannot claim fused LJ execution."""
+
+    monkeypatch.setattr(md_performance, "_can_run_fused_metal_lj", lambda: (True, None))
+
+    # 1. Ultra-dilute 4-particle box (density=1e-4 -> spacing ~21.5 >> cutoff 2.5 + skin 1.2)
+    # has 0 neighbor pairs, so fused_lj_forces short-circuits before launching the Metal kernel.
+    dilute = md_performance.run_synthetic_case(
+        particles=4,
+        steps=1,
+        dt=0.002,
+        mode="dynamic-neighbor",
+        sample_interval=1,
+        diagnostic_interval=1,
+        density=1e-4,
+        use_fused_kernel=True,
+    )
+    assert dilute.final_pair_count == 0
+    assert dilute.use_fused_kernel_requested is True
+    assert dilute.use_fused_kernel_active is False
+    assert dilute.requested_lj_route == "fused_metal_lj"
+    assert dilute.actual_lj_route == "empty_pairs_short_circuit"
+    assert dilute.backend == "dynamic-neighbor+mlx_cell_pairs"
+    assert dilute.selected_backend == "dynamic-neighbor+mlx_cell_pairs"
+    assert dilute.fallback_reason == "empty_pair_list_no_kernel_launch"
+
+    # 2. Synthetic simulate_nvt report with backend='dense_all_pairs' and
+    # representation_kind='pairs' (as emitted by md.py:1828) must also be excluded.
+    orig_sim = md_performance.simulate_nvt
+    orig_lj = md_performance.LennardJonesPotential
+    monkeypatch.setattr(
+        lj_mod,
+        "fused_lj_forces",
+        lambda pos, pairs, box, **kw: orig_lj(
+            cutoff=kw["cutoff"],
+            shift=kw["shift"],
+            backend="mlx_pairs",
+            use_fused_kernel=False,
+        )._pair_energy_forces(pos, pairs, None),
+    )
+
+    def sim_with_dense_report(*args, **kwargs):
+        res = orig_sim(*args, **kwargs)
+        res.nonbonded_report["backend"] = "dense_all_pairs"
+        res.nonbonded_report["representation_kind"] = "pairs"
+        return res
+
+    monkeypatch.setattr(md_performance, "simulate_nvt", sim_with_dense_report)
+    dense_rep = md_performance.run_synthetic_case(
+        particles=32,
+        steps=1,
+        dt=0.002,
+        mode="dynamic-neighbor",
+        sample_interval=1,
+        diagnostic_interval=1,
+        use_fused_kernel=True,
+    )
+    assert dense_rep.use_fused_kernel_requested is True
+    assert dense_rep.use_fused_kernel_active is False
+    assert dense_rep.actual_lj_route == "dense_lj"
+    assert dense_rep.backend == "dynamic-neighbor+mlx_cell_pairs"
+    assert dense_rep.selected_backend == "dynamic-neighbor+mlx_cell_pairs"
+    assert dense_rep.fallback_reason == "dense_report_backend"

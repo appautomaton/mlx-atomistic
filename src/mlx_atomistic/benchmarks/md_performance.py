@@ -455,15 +455,27 @@ def run_synthetic_case(
     simulated_ps = steps * dt
     report = result.nonbonded_report
     rep_kind = str(report.get("representation_kind") or "unknown")
-    if fused_active and (not policy.use_neighbor_list or rep_kind != "pairs"):
-        fused_active = False
-        fused_fallback = f"unexpected_representation:{rep_kind}"
+    report_backend = str(report.get("backend") or "")
+    final_pair_count = int(np.asarray(result.pair_count)[-1])
+    compact_pairs = int(report.get("compact_pair_count") or final_pair_count)
+    if fused_active:
+        if not policy.use_neighbor_list or report_backend == "dense_all_pairs":
+            fused_active = False
+            fused_fallback = "dense_report_backend"
+        elif rep_kind != "pairs":
+            fused_active = False
+            fused_fallback = f"unexpected_representation:{rep_kind}"
+        elif final_pair_count <= 0 or compact_pairs <= 0:
+            fused_active = False
+            fused_fallback = "empty_pair_list_no_kernel_launch"
     if fused_active:
         actual_lj_route = "fused_metal_lj"
-    elif not policy.use_neighbor_list or report.get("backend") == "dense_all_pairs":
+    elif not policy.use_neighbor_list or report_backend == "dense_all_pairs":
         actual_lj_route = "dense_lj"
     elif rep_kind == "blocks":
         actual_lj_route = "neighbor_block_op_chain"
+    elif final_pair_count <= 0 or compact_pairs <= 0:
+        actual_lj_route = "empty_pairs_short_circuit"
     else:
         actual_lj_route = "neighbor_pair_op_chain"
     effective_backend = (
@@ -486,7 +498,7 @@ def run_synthetic_case(
         diagnostic_points=diagnostic_points,
         backend=effective_backend,
         estimated_dense_bytes=estimate_dense_nonbonded_bytes(particles, components="lj"),
-        final_pair_count=int(np.asarray(result.pair_count)[-1]),
+        final_pair_count=final_pair_count,
         rebuild_count=int(np.asarray(result.rebuild_count)[-1]),
         max_constraint_error=float(np.max(np.asarray(result.constraint_max_error))),
         energy_drift=energy_drift,
