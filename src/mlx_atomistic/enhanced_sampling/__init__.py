@@ -6,6 +6,14 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from mlx_atomistic.enhanced_sampling.alchemical import (
+        ABFECycleResult,
+        AlchemicalLigandPotential,
+        AlchemicalState,
+        assemble_abfe_cycle,
+        build_alchemical_force_terms,
+        evaluate_alchemical_u_kn,
+    )
     from mlx_atomistic.enhanced_sampling.analysis import (
         BinExpectation2DResult,
         MicrostateSampleResult,
@@ -47,6 +55,10 @@ if TYPE_CHECKING:
         WellTemperedMetadynamicsBias,
         simulate_metadynamics_nvt,
     )
+    from mlx_atomistic.enhanced_sampling.restraints import (
+        BoreschRestraintPotential,
+        COMRestraintPotential,
+    )
     from mlx_atomistic.enhanced_sampling.umbrella import (
         HarmonicCVBiasPotential,
         PeriodicTorsionBiasPotential,
@@ -57,11 +69,31 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "ABFECycleResult": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "ABFECycleResult",
+    ),
+    "AlchemicalLigandPotential": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "AlchemicalLigandPotential",
+    ),
+    "AlchemicalState": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "AlchemicalState",
+    ),
     "BinExpectation2DResult": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "BinExpectation2DResult",
     ),
+    "BoreschRestraintPotential": (
+        "mlx_atomistic.enhanced_sampling.restraints",
+        "BoreschRestraintPotential",
+    ),
     "COMDistanceCV": ("mlx_atomistic.enhanced_sampling.cv", "COMDistanceCV"),
+    "COMRestraintPotential": (
+        "mlx_atomistic.enhanced_sampling.restraints",
+        "COMRestraintPotential",
+    ),
     "CollectiveVariable": ("mlx_atomistic.enhanced_sampling.cv", "CollectiveVariable"),
     "DihedralCV": ("mlx_atomistic.enhanced_sampling.cv", "DihedralCV"),
     "DistanceCV": ("mlx_atomistic.enhanced_sampling.cv", "DistanceCV"),
@@ -109,6 +141,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.metadynamics",
         "WellTemperedMetadynamicsBias",
     ),
+    "assemble_abfe_cycle": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "assemble_abfe_cycle",
+    ),
     "basin_free_energy_difference": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "basin_free_energy_difference",
@@ -121,6 +157,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.enhanced_sampling.mbar",
         "binding_free_energy_from_1d_pmf",
     ),
+    "build_alchemical_force_terms": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "build_alchemical_force_terms",
+    ),
     "circular_statistical_inefficiency": (
         "mlx_atomistic.enhanced_sampling.mbar",
         "circular_statistical_inefficiency",
@@ -128,6 +168,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "count_basin_transitions": (
         "mlx_atomistic.enhanced_sampling.analysis",
         "count_basin_transitions",
+    ),
+    "evaluate_alchemical_u_kn": (
+        "mlx_atomistic.enhanced_sampling.alchemical",
+        "evaluate_alchemical_u_kn",
     ),
     "evaluate_umbrella_bias_matrix": (
         "mlx_atomistic.enhanced_sampling.umbrella",
@@ -179,8 +223,13 @@ _SUBMODULES: frozenset[str] = frozenset(
 )
 
 __all__ = [
+    "ABFECycleResult",
+    "AlchemicalLigandPotential",
+    "AlchemicalState",
     "BinExpectation2DResult",
+    "BoreschRestraintPotential",
     "COMDistanceCV",
+    "COMRestraintPotential",
     "CollectiveVariable",
     "DihedralCV",
     "DistanceCV",
@@ -198,11 +247,14 @@ __all__ = [
     "UmbrellaBias",
     "UmbrellaWindowResult",
     "WellTemperedMetadynamicsBias",
+    "assemble_abfe_cycle",
     "basin_free_energy_difference",
     "bin_expectation_2d_from_mbar",
     "binding_free_energy_from_1d_pmf",
+    "build_alchemical_force_terms",
     "circular_statistical_inefficiency",
     "count_basin_transitions",
+    "evaluate_alchemical_u_kn",
     "evaluate_umbrella_bias_matrix",
     "metadynamics_time_sliced_convergence",
     "pmf_1d_from_mbar",

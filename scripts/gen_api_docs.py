@@ -55,6 +55,8 @@ ORDER_HINT = [
     "enhanced_sampling.umbrella",
     "enhanced_sampling.mbar",
     "enhanced_sampling.metadynamics",
+    "enhanced_sampling.alchemical",
+    "enhanced_sampling.restraints",
     "enhanced_sampling.bundles",
     # ML & Potentials
     "mlip",
