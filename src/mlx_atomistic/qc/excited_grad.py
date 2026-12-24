@@ -1,0 +1,1352 @@
+"""Analytical closed-shell RI-CIS nuclear gradients and CISForceTerm adapter."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import mlx.core as mx
+import numpy as np
+
+from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.qc._gto_grad_kernels import (
+    _IGNORE_FP,
+    _NUC_GRAD_SCRATCH_CAP_BYTES,
+    _build_pair_e3d_and_grad_small,
+    _collect_ao_pair_batch_grad,
+    _expand_basis_grad,
+    _group_shell_pairs_by_l_grad,
+    _tuv_add_table_shifted,
+    contract_1e_gradients,
+    contract_eri_2c_gradient,
+    contract_eri_3c_gradient,
+    nuclear_repulsion_gradient,
+)
+from mlx_atomistic.qc._gto_kernels import (
+    _check_finite_array,
+    _coulomb_r_tensor,
+    _tuv_count,
+    compute_eri_2c_matrix,
+    compute_eri_3c_tensor,
+    compute_kinetic_matrix,
+    compute_nuclear_matrix,
+    compute_overlap_matrix,
+)
+from mlx_atomistic.qc._spherical import n_cart
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.embedding import (
+    nuclear_mm_repulsion_energy,
+)
+from mlx_atomistic.qc.excited import (
+    _HARTREE_TO_EV,
+    _HC_EV_NM,
+    CISResult,
+    _coerce_point_charge_field,
+    _opt_array_equal,
+    _require_bool,
+    _require_nonneg_int,
+    _require_pos_float,
+    _require_pos_int,
+    _require_spin_state,
+    compute_dipole_integrals,
+    run_ri_cis,
+)
+from mlx_atomistic.qc.grad import (
+    _DEFAULT_GRAD_RHF_CONFIG,
+    _FROZEN_ACTIVE_GAP_TOL,
+    _GRAD_HOST_BUFFER_CAP_BYTES,
+    RIMP2GradientConfig,
+    _build_b_from_factor,
+    _build_dropped_ao_subspace,
+    _build_mp2_separable_scf_densities,
+    _build_rhf_2e_densities,
+    _energy_scale_from_hartree,
+    _factorize_metric_2c,
+    _freeze_grad_array,
+    _MetricFactor,
+    _require_finite_real_scalar,
+    _resolve_bases_for_gradient,
+    _ri_jk_response,
+    _solve_cphf_zvector,
+    _validate_point_charges_for_integrals,
+    _verify_or_align_b_gauge,
+)
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _check_matrix_finite_and_symmetric,
+    _symmetrize_matrix,
+    _validate_nonneg_real,
+    _validate_one_electron_and_scalars,
+)
+from mlx_atomistic.qc.molecule import (
+    BOHR_TO_ANGSTROM,
+    MolecularSystem,
+    _validate_real_numeric_positions,
+)
+from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf
+
+__all__ = [
+    "CISForceTerm",
+    "RICISGradientResult",
+    "ri_cis_gradient",
+    "run_ri_cis_gradient",
+]
+
+_EXCITED_STATE_DEGENERACY_TOL: float = 1e-6
+
+
+def _freeze_mm_grad_array(arr: np.ndarray, name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if out.ndim != 2 or out.shape[1] != 3 or not np.all(np.isfinite(out)):
+        msg = f"{name} must be a finite float64 array of shape (n_mm, 3), got {out.shape}"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+def _freeze_vec3(arr: np.ndarray, name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if out.shape != (3,) or not np.all(np.isfinite(out)):
+        msg = f"{name} must be a finite float64 vector of shape (3,), got {out.shape}"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+@dataclass(frozen=True)
+class RICISGradientResult:
+    """Analytical nuclear gradient result for closed-shell RI-CIS excited states.
+
+    All gradient and force arrays are read-only float64 arrays in atomic units
+    (Hartree/bohr).
+
+    Attributes:
+        gradient: Total excited-state QM nuclear gradient
+            ``d(E_RHF + omega)/dR`` of shape ``(n_atoms, 3)`` in Hartree/bohr.
+        forces: Total excited-state QM nuclear forces ``-gradient`` of shape
+            ``(n_atoms, 3)`` in Hartree/bohr.
+        rhf_gradient: Ground-state RI-RHF component of the QM nuclear gradient.
+        cis_excitation_gradient: Excited-state CIS contribution
+            ``gradient - rhf_gradient`` of shape ``(n_atoms, 3)``.
+        mm_gradient: Optional MM point-charge gradient of shape ``(n_mm, 3)``
+            in Hartree/bohr, or ``None`` when ``point_charges`` is omitted.
+        mm_forces: Optional MM point-charge forces ``-mm_gradient`` of shape
+            ``(n_mm, 3)``, or ``None`` when ``point_charges`` is omitted.
+        total_energy: Total excited-state energy ``rhf_energy + excitation_energy``
+            in Hartree.
+        rhf_energy: Ground-state RI-RHF total energy in Hartree.
+        excitation_energy: Vertical RI-CIS excitation energy in Hartree.
+        excitation_energy_ev: Vertical RI-CIS excitation energy in eV.
+        wavelength_nm: Vertical transition wavelength in nanometers.
+        transition_dipole: Electric transition dipole vector ``(3,)`` in a.u.
+        oscillator_strength: Length-gauge oscillator strength for the target
+            state.
+        state_index: One-based excited-state index (for example ``1`` for S1 or
+            T1).
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+        n_frozen: Number of frozen occupied spatial orbitals.
+        cphf_converged: Whether the CPHF Z-vector solver met ``cphf_tol``.
+        cphf_iterations: Number of preconditioned CG iterations executed.
+        cphf_residual: Final maximum absolute CPHF residual entry.
+    """
+
+    gradient: np.ndarray
+    forces: np.ndarray
+    rhf_gradient: np.ndarray
+    cis_excitation_gradient: np.ndarray
+    mm_gradient: np.ndarray | None
+    mm_forces: np.ndarray | None
+    total_energy: float
+    rhf_energy: float
+    excitation_energy: float
+    excitation_energy_ev: float
+    wavelength_nm: float
+    transition_dipole: np.ndarray
+    oscillator_strength: float
+    state_index: int
+    spin_state: Literal["singlet", "triplet"]
+    n_frozen: int
+    cphf_converged: bool
+    cphf_iterations: int
+    cphf_residual: float
+
+    def __post_init__(self) -> None:
+        grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
+        if grad_raw.ndim != 2 or grad_raw.shape[1] != 3 or grad_raw.shape[0] < 1:
+            msg = f"gradient must have shape (n_atoms, 3), got {grad_raw.shape}"
+            raise ValueError(msg)
+        n_atoms = grad_raw.shape[0]
+        object.__setattr__(self, "gradient", _freeze_grad_array(grad_raw, n_atoms, "gradient"))
+        object.__setattr__(self, "forces", _freeze_grad_array(self.forces, n_atoms, "forces"))
+        object.__setattr__(
+            self, "rhf_gradient", _freeze_grad_array(self.rhf_gradient, n_atoms, "rhf_gradient")
+        )
+        object.__setattr__(
+            self,
+            "cis_excitation_gradient",
+            _freeze_grad_array(self.cis_excitation_gradient, n_atoms, "cis_excitation_gradient"),
+        )
+        if (self.mm_gradient is None) != (self.mm_forces is None):
+            msg = "mm_gradient and mm_forces must both be provided or both be None"
+            raise ValueError(msg)
+        if self.mm_gradient is not None and self.mm_forces is not None:
+            mm_g = _freeze_mm_grad_array(self.mm_gradient, "mm_gradient")
+            mm_f = _freeze_mm_grad_array(self.mm_forces, "mm_forces")
+            if mm_g.shape != mm_f.shape:
+                msg = f"mm_gradient shape {mm_g.shape} != mm_forces shape {mm_f.shape}"
+                raise ValueError(msg)
+            object.__setattr__(self, "mm_gradient", mm_g)
+            object.__setattr__(self, "mm_forces", mm_f)
+
+        object.__setattr__(
+            self, "total_energy", _require_finite_real_scalar(self.total_energy, "total_energy")
+        )
+        object.__setattr__(
+            self, "rhf_energy", _require_finite_real_scalar(self.rhf_energy, "rhf_energy")
+        )
+        object.__setattr__(
+            self,
+            "excitation_energy",
+            _require_finite_real_scalar(self.excitation_energy, "excitation_energy"),
+        )
+        object.__setattr__(
+            self,
+            "excitation_energy_ev",
+            _require_finite_real_scalar(self.excitation_energy_ev, "excitation_energy_ev"),
+        )
+        if isinstance(self.wavelength_nm, bool) or not isinstance(
+            self.wavelength_nm, (int, float, np.number)
+        ):
+            msg = f"wavelength_nm must be a real scalar, got {self.wavelength_nm!r}"
+            raise ValueError(msg)
+        wl_val = float(self.wavelength_nm)
+        if math.isnan(wl_val) or wl_val < 0.0:
+            msg = f"wavelength_nm must be nonnegative and non-NaN, got {wl_val!r}"
+            raise ValueError(msg)
+        object.__setattr__(self, "wavelength_nm", wl_val)
+        object.__setattr__(
+            self, "transition_dipole", _freeze_vec3(self.transition_dipole, "transition_dipole")
+        )
+        object.__setattr__(
+            self,
+            "oscillator_strength",
+            _require_finite_real_scalar(self.oscillator_strength, "oscillator_strength"),
+        )
+        object.__setattr__(self, "state_index", _require_pos_int(self.state_index, "state_index"))
+        object.__setattr__(self, "spin_state", _require_spin_state(self.spin_state))
+        object.__setattr__(self, "n_frozen", _require_nonneg_int(self.n_frozen, "n_frozen"))
+        object.__setattr__(
+            self, "cphf_converged", _require_bool(self.cphf_converged, "cphf_converged")
+        )
+        object.__setattr__(
+            self, "cphf_iterations", _require_nonneg_int(self.cphf_iterations, "cphf_iterations")
+        )
+        object.__setattr__(
+            self, "cphf_residual", _require_finite_real_scalar(self.cphf_residual, "cphf_residual")
+        )
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `RICISGradientResult` instances by exact value equality."""
+
+        if not isinstance(other, RICISGradientResult):
+            return NotImplemented
+        return (
+            self.total_energy == other.total_energy
+            and self.rhf_energy == other.rhf_energy
+            and self.excitation_energy == other.excitation_energy
+            and self.excitation_energy_ev == other.excitation_energy_ev
+            and self.wavelength_nm == other.wavelength_nm
+            and self.oscillator_strength == other.oscillator_strength
+            and self.state_index == other.state_index
+            and self.spin_state == other.spin_state
+            and self.n_frozen == other.n_frozen
+            and self.cphf_converged == other.cphf_converged
+            and self.cphf_iterations == other.cphf_iterations
+            and self.cphf_residual == other.cphf_residual
+            and np.array_equal(self.gradient, other.gradient)
+            and np.array_equal(self.forces, other.forces)
+            and np.array_equal(self.rhf_gradient, other.rhf_gradient)
+            and np.array_equal(self.cis_excitation_gradient, other.cis_excitation_gradient)
+            and np.array_equal(self.transition_dipole, other.transition_dipole)
+            and _opt_array_equal(self.mm_gradient, other.mm_gradient)
+            and _opt_array_equal(self.mm_forces, other.mm_forces)
+        )
+
+
+def _contract_point_charge_gradient(
+    system: MolecularSystem,
+    basis: BasisSet,
+    density: np.ndarray,
+    coords_mm: np.ndarray,
+    charges_mm: np.ndarray,
+    *,
+    include_nuc_mm: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute QM and MM gradients of ``Tr(D V_mm)`` plus optional QM-MM nuclear repulsion."""
+
+    n_atoms = system.n_atoms
+    n_mm = coords_mm.shape[0]
+    g_qm = np.zeros((n_atoms, 3), dtype=np.float64)
+    g_mm = np.zeros((n_mm, 3), dtype=np.float64)
+    if n_mm == 0:
+        return g_qm, g_mm
+
+    if include_nuc_mm:
+        z_qm = np.asarray(system.atomic_numbers, dtype=np.float64)
+        deltas = system.positions_bohr[:, None, :] - coords_mm[None, :, :]
+        dists = np.linalg.norm(deltas, axis=2)
+        if np.any(dists == 0.0) or not np.all(np.isfinite(dists)):
+            msg = "MM point charge coincides with a QM nucleus"
+            raise ValueError(msg)
+        with np.errstate(**_IGNORE_FP):
+            inv_r3 = 1.0 / (dists * dists * dists)
+            pair_g = -(z_qm[:, None] * charges_mm[None, :] * inv_r3)[:, :, None] * deltas
+        g_qm += np.sum(pair_g, axis=1)
+        g_mm -= np.sum(pair_g, axis=0)
+
+    d_mat = np.ascontiguousarray(0.5 * density + 0.5 * density.T, dtype=np.float64)
+    subs = _expand_basis_grad(basis)
+    buckets = _group_shell_pairs_by_l_grad(subs)
+
+    for (l_a, l_b), pairs in buckets.items():
+        l_ab = l_a + l_b
+        n_tuv1 = _tuv_count(l_ab + 1)
+        n_fa = (2 * l_a + 1) if basis.spherical else n_cart(l_a)
+        n_fb = (2 * l_b + 1) if basis.spherical else n_cart(l_b)
+        n_ab = n_fa * n_fb
+        shift_idx = [
+            _tuv_add_table_shifted(l_ab, 0, axis, bra_exact_deg=False, ket_exact_deg=True)[:, 0]
+            for axis in range(3)
+        ]
+
+        n_ca = n_cart(l_a)
+        n_cb = n_cart(l_b)
+        bytes_per_pp = max(1, 24 * n_tuv1 * max(1, n_mm) + 32 * n_ca * n_cb * n_tuv1)
+        max_pp = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // bytes_per_pp)
+        sp_idx = 0
+        while sp_idx < len(pairs):
+            chunk_pairs: list[tuple[int, int]] = []
+            pp_est = 0
+            while sp_idx < len(pairs):
+                ia_sh, ib_sh = pairs[sp_idx]
+                n_pp = subs[ia_sh].exponents.size * subs[ib_sh].exponents.size
+                if chunk_pairs and pp_est + n_pp > max_pp:
+                    break
+                chunk_pairs.append((ia_sh, ib_sh))
+                pp_est += n_pp
+                sp_idx += 1
+
+            kept, starts, alpha_all, beta_all, p, p_pos, pa, pb, k_ab, c_ab = (
+                _collect_ao_pair_batch_grad(subs, chunk_pairs, l_a, l_b, screen_tol=0.0)
+            )
+            if not kept:
+                continue
+            n_p = p.shape[0]
+            n_sp = len(kept)
+            e_3d, e_3d_ds, mask_bra = _build_pair_e3d_and_grad_small(
+                l_a,
+                l_b,
+                alpha_all,
+                beta_all,
+                p,
+                pa,
+                pb,
+                spherical_a=basis.spherical,
+                spherical_b=basis.spherical,
+            )
+
+            d_sp = np.empty((n_sp, n_ab), dtype=np.float64)
+            counts = np.empty(n_sp, dtype=np.intp)
+            for k_sp, (ia_sh, ib_sh) in enumerate(kept):
+                sa, sb = subs[ia_sh], subs[ib_sh]
+                weight = 1.0 if ia_sh == ib_sh else 2.0
+                d_sp[k_sp] = (
+                    weight * d_mat[sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop].ravel()
+                )
+                p_end = int(starts[k_sp + 1]) if k_sp + 1 < n_sp else n_p
+                counts[k_sp] = p_end - int(starts[k_sp])
+            d_prim = np.repeat(d_sp, counts, axis=0)
+
+            with np.errstate(**_IGNORE_FP):
+                pref = (2.0 * math.pi / p) * k_ab * c_ab
+                ed_prim = np.einsum("pm,pmt->pt", d_prim, e_3d) * pref[:, None]
+                eds_prim = np.einsum("pm,gpmt->gpt", d_prim, e_3d_ds) * pref[None, :, None]
+
+            r_mm_sum = np.zeros((n_tuv1, n_p), dtype=np.float64)
+            g_c_sum_per_prim = np.zeros((n_p, 3), dtype=np.float64)
+            mm_chunk = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // max(1, 24 * n_tuv1 * n_p))
+            for m0 in range(0, n_mm, mm_chunk):
+                m1 = min(n_mm, m0 + mm_chunk)
+                bm = m1 - m0
+                disp = (p_pos[:, None, :] - coords_mm[None, m0:m1, :]).reshape(n_p * bm, 3)
+                rho = np.repeat(p, bm)
+                r_blk = _coulomb_r_tensor(l_ab + 1, rho, disp).reshape(n_tuv1, n_p, bm)
+                with np.errstate(**_IGNORE_FP):
+                    r_mm_sum -= np.tensordot(r_blk, charges_mm[m0:m1], axes=([2], [0]))
+                    for axis in range(3):
+                        r_shift = r_blk[shift_idx[axis]]
+                        contrib_pm = (
+                            np.einsum("pt,tpm->pm", ed_prim, r_shift) * charges_mm[None, m0:m1]
+                        )
+                        g_mm[m0:m1, axis] += np.sum(contrib_pm, axis=0)
+                        g_c_sum_per_prim[:, axis] += np.sum(contrib_pm, axis=1)
+
+            with np.errstate(**_IGNORE_FP):
+                g_small_prim = np.einsum("gpt,tp->pg", eds_prim, r_mm_sum)
+                g_a_prim = np.where(
+                    mask_bra[:, None],
+                    g_small_prim,
+                    -(g_small_prim + g_c_sum_per_prim),
+                )
+            g_a_sh = np.add.reduceat(g_a_prim, starts, axis=0)
+            g_c_sh = np.add.reduceat(g_c_sum_per_prim, starts, axis=0)
+            g_b_sh = -(g_a_sh + g_c_sh)
+            for k_sp, (ia_sh, ib_sh) in enumerate(kept):
+                g_qm[subs[ia_sh].atom_index] += g_a_sh[k_sp]
+                g_qm[subs[ib_sh].atom_index] += g_b_sh[k_sp]
+
+    _check_finite_array(g_qm, "point_charge_qm_gradient")
+    _check_finite_array(g_mm, "point_charge_mm_gradient")
+    return g_qm, g_mm
+
+
+def _validate_rhf_for_cis_grad(
+    rhf_result: RHFResult,
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    overlap_ref: np.ndarray,
+    expected_e_nuc: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not isinstance(rhf_result, RHFResult):
+        msg = f"rhf_result must be an RHFResult, got {type(rhf_result).__name__}"
+        raise ValueError(msg)
+    if not isinstance(rhf_result.converged, bool) or not rhf_result.converged:
+        msg = "RI-CIS analytical gradient requires a converged RHFResult"
+        raise ValueError(msg)
+    n_ao = orb_basis.n_ao
+    n_occ = _require_nonneg_int(rhf_result.n_occ, "rhf_result.n_occ")
+    n_mo = _require_nonneg_int(rhf_result.n_mo, "rhf_result.n_mo")
+    if n_occ < 1 or n_occ > n_mo or n_mo > n_ao:
+        msg = f"invalid orbital counts in rhf_result: n_occ={n_occ}, n_mo={n_mo}, n_ao={n_ao}"
+        raise ValueError(msg)
+    if 2 * n_occ != system.n_electrons:
+        msg = (
+            f"2 * rhf_result.n_occ ({2 * n_occ}) does not match "
+            f"system.n_electrons ({system.n_electrons})"
+        )
+        raise ValueError(msg)
+    _require_finite_real_scalar(rhf_result.total_energy, "rhf_result.total_energy")
+    e_nuc_rhf = _require_finite_real_scalar(
+        rhf_result.nuclear_repulsion_energy,
+        "rhf_result.nuclear_repulsion_energy",
+    )
+    if abs(e_nuc_rhf - expected_e_nuc) > 1e-10:
+        msg = (
+            f"rhf_result.nuclear_repulsion_energy ({e_nuc_rhf:.12f}) does not match "
+            f"expected nuclear energy ({expected_e_nuc:.12f})"
+        )
+        raise ValueError(msg)
+
+    mo_coeff = _as_real_f64_contiguous(rhf_result.mo_coefficients, "rhf_result.mo_coefficients")
+    eps_mo = _as_real_f64_contiguous(rhf_result.orbital_energies, "rhf_result.orbital_energies")
+    ovlp_rhf = _as_real_f64_contiguous(rhf_result.overlap_matrix, "rhf_result.overlap_matrix")
+    fock_rhf = _as_real_f64_contiguous(rhf_result.fock_matrix, "rhf_result.fock_matrix")
+    if mo_coeff.shape != (n_ao, n_mo) or eps_mo.shape != (n_mo,):
+        msg = "rhf_result orbital shapes do not match basis"
+        raise ValueError(msg)
+    if ovlp_rhf.shape != (n_ao, n_ao) or fock_rhf.shape != (n_ao, n_ao):
+        msg = f"rhf_result overlap_matrix and fock_matrix must have shape {(n_ao, n_ao)}"
+        raise ValueError(msg)
+    if not (np.all(np.isfinite(mo_coeff)) and np.all(np.isfinite(eps_mo))):
+        msg = "rhf_result contains non-finite orbital values"
+        raise ValueError(msg)
+    _check_matrix_finite_and_symmetric(ovlp_rhf, "rhf_result.overlap_matrix")
+    _check_matrix_finite_and_symmetric(fock_rhf, "rhf_result.fock_matrix")
+    s_diff = float(np.max(np.abs(ovlp_rhf - overlap_ref)))
+    if not np.isfinite(s_diff) or s_diff > 1e-10:
+        msg = f"rhf_result.overlap_matrix disagrees with system/basis overlap by {s_diff:.3e}"
+        raise ValueError(msg)
+    ortho_err = float(np.max(np.abs(mo_coeff.T @ overlap_ref @ mo_coeff - np.eye(n_mo))))
+    if not np.isfinite(ortho_err) or ortho_err > 1e-6:
+        msg = f"rhf_result.mo_coefficients are not S-orthonormal (max error {ortho_err:.3e})"
+        raise ValueError(msg)
+    return mo_coeff, eps_mo, _symmetrize_matrix(fock_rhf)
+
+
+def _build_cis_r_response_ao(
+    b_scf: np.ndarray,
+    r_ao: np.ndarray,
+    *,
+    delta_s: float,
+) -> np.ndarray:
+    """Compute ``H_R = 2 * delta_s * J(R) - K(R)`` for non-symmetric ``R = C_act X C_vir^T``."""
+
+    n_eff, n_ao, _ = b_scf.shape
+    r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
+    h_r = np.zeros((n_ao, n_ao), dtype=np.float64)
+    if delta_s != 0.0:
+        b_flat = b_scf.reshape(n_eff, n_ao * n_ao)
+        v_r = b_flat @ r_sym.ravel()
+        j_r = (v_r @ b_flat).reshape(n_ao, n_ao)
+        h_r += (2.0 * delta_s) * (0.5 * j_r + 0.5 * j_r.T)
+
+    # K(R) = sum_Q B_Q @ R @ B_Q in memory-bounded P-chunks.
+    p_blk = max(1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
+    k_r = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for p0 in range(0, n_eff, p_blk):
+        p1 = min(n_eff, p0 + p_blk)
+        bp = p1 - p0
+        b_blk = b_scf[p0:p1]
+        br = np.matmul(b_blk, r_ao)
+        k_r += np.ascontiguousarray(br.transpose(1, 0, 2)).reshape(n_ao, bp * n_ao) @ b_blk.reshape(
+            bp * n_ao, n_ao
+        )
+    h_r -= k_r
+    return h_r
+
+
+def _build_cis_r_2e_densities(
+    b_scf: np.ndarray,
+    factor_scf: _MetricFactor,
+    c_act: np.ndarray,
+    c_vir: np.ndarray,
+    x_amp: np.ndarray,
+    r_sym: np.ndarray,
+    *,
+    delta_s: float,
+    eri_3c_scf_raw: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build 3-center and 2-center auxiliary densities for CIS transition 2e energy."""
+
+    n_eff, n_ao, _ = b_scf.shape
+    n_aux = factor_scf.n_aux
+    n_occ_act = c_act.shape[1]
+    n_virt = c_vir.shape[1]
+
+    gamma_3c = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+    gamma_2c = np.zeros((n_aux, n_aux), dtype=np.float64)
+
+    if delta_s != 0.0:
+        b_flat = b_scf.reshape(n_eff, n_ao * n_ao)
+        c_r = factor_scf.apply_inv_sqrt_t((b_flat @ r_sym.ravel())[:, None]).ravel()
+        gamma_3c += (4.0 * delta_s) * c_r[:, None, None] * r_sym[None, :, :]
+        gamma_2c += (2.0 * delta_s) * np.outer(c_r, c_r)
+        if factor_scf.has_dropped:
+            assert eri_3c_scf_raw is not None
+            v_r_raw = eri_3c_scf_raw.reshape(n_aux, n_ao * n_ao) @ r_sym.ravel()
+            gamma_2c += factor_scf.dropped_2c_correction(v_r_raw, v_r_raw, coeff=2.0 * delta_s)
+
+    # Exchange term: -sum_{i,b} u_Q[i,b] * w_Q[i,b] with u = B_oo X, w = X B_vv.
+    u_q = np.empty((n_eff, n_occ_act, n_virt), dtype=np.float64)
+    w_q = np.empty((n_eff, n_occ_act, n_virt), dtype=np.float64)
+    p_blk = max(
+        1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * max(n_occ_act, n_virt)))
+    )
+    c_act_x = c_act @ x_amp  # (n_ao, n_virt)
+    c_vir_xt = c_vir @ x_amp.T  # (n_ao, n_occ_act)
+    for p0 in range(0, n_eff, p_blk):
+        p1 = min(n_eff, p0 + p_blk)
+        bp = p1 - p0
+        b_2d = b_scf[p0:p1].reshape(bp * n_ao, n_ao)
+        tmp_u = (b_2d @ c_act_x).reshape(bp, n_ao, n_virt)
+        u_q[p0:p1] = np.einsum("ui,pub->pib", c_act, tmp_u)
+        tmp_w = (b_2d @ c_vir).reshape(bp, n_ao, n_virt)
+        w_q[p0:p1] = np.einsum("ui,pub->pib", c_vir_xt, tmp_w)
+
+    tu_2d = factor_scf.apply_inv_sqrt_t(u_q.reshape(n_eff, n_occ_act * n_virt))
+    tw_2d = factor_scf.apply_inv_sqrt_t(w_q.reshape(n_eff, n_occ_act * n_virt))
+    tu = tu_2d.reshape(n_aux, n_occ_act, n_virt)
+    tw = tw_2d.reshape(n_aux, n_occ_act, n_virt)
+
+    # 3-center exchange contraction in bounded P-chunks.
+    p_blk_aux = max(1, min(n_aux, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
+    for p0 in range(0, n_aux, p_blk_aux):
+        p1 = min(n_aux, p0 + p_blk_aux)
+        bp = p1 - p0
+        tw_xt = (tw[p0:p1].reshape(bp * n_occ_act, n_virt) @ x_amp.T).reshape(
+            bp, n_occ_act, n_occ_act
+        )
+        oo_tmp = (tw_xt.reshape(bp * n_occ_act, n_occ_act) @ c_act.T).reshape(bp, n_occ_act, n_ao)
+        blk_oo = np.einsum("ui,piv->puv", c_act, oo_tmp)
+
+        xt_tu = np.einsum("ia,pib->pab", x_amp, tu[p0:p1])
+        vv_tmp = (xt_tu.reshape(bp * n_virt, n_virt) @ c_vir.T).reshape(bp, n_virt, n_ao)
+        blk_vv = np.einsum("ua,pav->puv", c_vir, vv_tmp)
+
+        gamma_3c[p0:p1] -= 0.5 * (blk_oo + blk_oo.transpose(0, 2, 1))
+        gamma_3c[p0:p1] -= 0.5 * (blk_vv + blk_vv.transpose(0, 2, 1))
+
+    exch_2c = tu_2d @ tw_2d.T
+    gamma_2c -= 0.5 * (exch_2c + exch_2c.T)
+
+    if factor_scf.has_dropped:
+        assert eri_3c_scf_raw is not None
+        u_raw = np.empty((n_aux, n_occ_act, n_virt), dtype=np.float64)
+        w_raw = np.empty((n_aux, n_occ_act, n_virt), dtype=np.float64)
+        for p0 in range(0, n_aux, p_blk):
+            p1 = min(n_aux, p0 + p_blk)
+            bp = p1 - p0
+            e_2d = eri_3c_scf_raw[p0:p1].reshape(bp * n_ao, n_ao)
+            tmp_u = (e_2d @ c_act_x).reshape(bp, n_ao, n_virt)
+            u_raw[p0:p1] = np.einsum("ui,pub->pib", c_act, tmp_u)
+            tmp_w = (e_2d @ c_vir).reshape(bp, n_ao, n_virt)
+            w_raw[p0:p1] = np.einsum("ui,pub->pib", c_vir_xt, tmp_w)
+        gamma_2c += factor_scf.dropped_2c_correction(u_raw, w_raw, coeff=-1.0)
+
+    gamma_2c = 0.5 * gamma_2c + 0.5 * gamma_2c.T
+    return gamma_3c, gamma_2c
+
+
+def run_ri_cis_gradient(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    state_index: int = 1,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_roots: int | None = None,
+    n_frozen: int = 0,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    rhf_result: RHFResult | None = None,
+    cis_result: CISResult | None = None,
+    integrals: RIIntegrals | None = None,
+    rhf_config: RHFConfig | None = None,
+    grad_config: RIMP2GradientConfig | None = None,
+    cis_tol: float = 1e-10,
+    cis_max_iter: int = 200,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+) -> RICISGradientResult:
+    """Compute the analytical float64 nuclear gradient for closed-shell RI-CIS.
+
+    Evaluates exact Maurice-Head-Gordon (1996) / RI-CIS nuclear gradients for
+    any singlet or triplet excited state ``state_index`` (1-indexed, for example
+    ``1`` for S1 or T1), including optional electrostatic QM/MM embedding with
+    both QM nuclear gradients and MM point-charge gradients.
+
+    Args:
+        system: Closed-shell `MolecularSystem` in Bohr.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        state_index: One-based index of the excited state to differentiate
+            (``1`` selects S1 or T1). Defaults to ``1``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+            Defaults to ``"singlet"``.
+        n_roots: Optional number of CIS roots solved during Davidson diagonalization.
+            Defaults to ``max(state_index + 2, 4)`` clamped to the CIS space.
+        n_frozen: Number of lowest occupied orbitals to freeze. Defaults to ``0``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`.
+        point_charges: Optional duck-typed MM point-charge field exposing
+            ``.coords_bohr``, ``.charges``, and optional ``.include_nuc_mm``.
+        rhf_result: Optional converged `RHFResult` matching ``system``,
+            ``basis``, ``aux_basis``, and ``point_charges``.
+        cis_result: Optional converged `CISResult` matching ``spin_state`` and
+            ``n_frozen``. Must supply at least ``min(n_cis_dim, state_index + 1)``
+            roots so non-degeneracy with adjacent excited states can be certified.
+        integrals: Optional `RIIntegrals` matching the requested bases and
+            embedding.
+        rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
+        grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
+            Z-vector tolerance and iteration limit.
+        cis_tol: Davidson convergence tolerance when solving CIS internally.
+            Defaults to ``1e-10``.
+        cis_max_iter: Maximum Davidson iterations when solving CIS internally.
+            Defaults to ``200``.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue cutoff for two-center RI metric factorization.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals and derivatives.
+
+    Returns:
+        Frozen `RICISGradientResult` with total excited-state gradient, forces,
+        RHF and CIS gradient decomposition, optional MM point-charge gradient,
+        energies, transition dipole, oscillator strength, and CPHF diagnostics.
+
+    Raises:
+        ValueError: If inputs are invalid, ``system`` is open-shell,
+            ``state_index`` exceeds the CIS space, SCF or CIS fails to converge,
+            precomputed results are inconsistent, or the target excited state is
+            degenerate with an adjacent root (within ``1e-6`` Hartree).
+    """
+
+    state_idx = _require_pos_int(state_index, "state_index")
+    spin_norm = _require_spin_state(spin_state)
+    n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+    lindep_val = _validate_nonneg_real(lindep, "lindep")
+    screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+    cis_tol_val = _require_pos_float(cis_tol, "cis_tol")
+    cis_max_it = _require_pos_int(cis_max_iter, "cis_max_iter")
+    if n_roots is not None:
+        n_roots_val = _require_pos_int(n_roots, "n_roots")
+        if n_roots_val < state_idx:
+            msg = f"n_roots ({n_roots_val}) must be at least state_index ({state_idx})"
+            raise ValueError(msg)
+    else:
+        n_roots_val = None
+    if rhf_config is not None and not isinstance(rhf_config, RHFConfig):
+        msg = f"rhf_config must be an RHFConfig or None, got {type(rhf_config).__name__}"
+        raise ValueError(msg)
+    if grad_config is not None and not isinstance(grad_config, RIMP2GradientConfig):
+        msg = (
+            f"grad_config must be an RIMP2GradientConfig or None, got {type(grad_config).__name__}"
+        )
+        raise ValueError(msg)
+    g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
+
+    orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
+        system,
+        basis,
+        aux_basis=aux_basis,
+        aux_basis_mp2=None,
+        spherical=spherical,
+    )
+    if integrals is not None and not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals or None, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    pc_field = _coerce_point_charge_field(point_charges)
+    pc_field = _validate_point_charges_for_integrals(pc_field, integrals)
+    coords_mm = pc_field.coords_bohr if pc_field is not None else None
+    charges_mm = pc_field.charges if pc_field is not None else None
+    include_nuc_mm = pc_field.include_nuc_mm if pc_field is not None else True
+    e_nuc_mm = (
+        nuclear_mm_repulsion_energy(system, pc_field)
+        if pc_field is not None and include_nuc_mm
+        else 0.0
+    )
+    expected_e_nuc = system.nuclear_repulsion_energy + e_nuc_mm
+
+    overlap_exact = compute_overlap_matrix(orb_basis)
+    j2c_scf_sym = _symmetrize_matrix(compute_eri_2c_matrix(scf_aux))
+    factor_scf = _factorize_metric_2c(j2c_scf_sym, lindep=lindep_val)
+    eri_3c_scf_raw: np.ndarray | None = None
+
+    if integrals is None:
+        eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        factor_scf, b_scf = _build_b_from_factor(
+            j2c_scf_sym,
+            factor_scf,
+            eri_3c_scf_raw,
+            lindep=lindep_val,
+        )
+        kinetic = compute_kinetic_matrix(orb_basis)
+        nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
+        if coords_mm is not None and charges_mm is not None and coords_mm.shape[0] > 0:
+            nuclear = nuclear + compute_nuclear_matrix(charges_mm, coords_mm, orb_basis)
+        ovlp, kin, nuc, e_nuc_val, n_elec = _validate_one_electron_and_scalars(
+            overlap_exact,
+            kinetic,
+            nuclear,
+            expected_e_nuc,
+            system.n_electrons,
+        )
+        b_ro = b_scf.copy()
+        b_ro.setflags(write=False)
+        ints_work = object.__new__(RIIntegrals)
+        object.__setattr__(ints_work, "overlap", ovlp)
+        object.__setattr__(ints_work, "kinetic", kin)
+        object.__setattr__(ints_work, "nuclear", nuc)
+        object.__setattr__(ints_work, "b_tensor", b_ro)
+        object.__setattr__(ints_work, "nuclear_repulsion_energy", e_nuc_val)
+        object.__setattr__(ints_work, "n_electrons", n_elec)
+        object.__setattr__(ints_work, "b_tensor_mp2", None)
+        object.__setattr__(ints_work, "point_charges", pc_field)
+    else:
+        if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
+            msg = "integrals dimensions do not match system and basis"
+            raise ValueError(msg)
+        if abs(integrals.nuclear_repulsion_energy - expected_e_nuc) > 1e-10:
+            msg = "integrals.nuclear_repulsion_energy does not match system and point_charges"
+            raise ValueError(msg)
+        ovlp_diff = float(np.max(np.abs(integrals.overlap - overlap_exact)))
+        if not np.isfinite(ovlp_diff) or ovlp_diff > 1e-10:
+            msg = f"integrals.overlap disagrees with system/basis overlap by {ovlp_diff:.3e}"
+            raise ValueError(msg)
+        factor_scf = _verify_or_align_b_gauge(
+            integrals.b_tensor,
+            orb_basis,
+            scf_aux,
+            j2c_scf_sym,
+            factor_scf,
+            lindep=lindep_val,
+            screen_tol=screen_tol,
+            name="b_tensor",
+        )
+        b_scf = integrals.b_tensor
+        if factor_scf.has_dropped:
+            eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        ints_work = integrals
+
+    if rhf_result is None:
+        cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
+        rhf = run_rhf(ints_work, config=cfg)
+        if not rhf.converged:
+            msg = (
+                f"RI-RHF failed to converge in {rhf.iterations} iterations "
+                f"(max_diis_error={rhf.max_diis_error:.3e})"
+            )
+            raise ValueError(msg)
+    else:
+        rhf = rhf_result
+
+    c_mo, eps_mo, fock_ao = _validate_rhf_for_cis_grad(
+        rhf, system, orb_basis, overlap_exact, expected_e_nuc
+    )
+    dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
+
+    n_occ = rhf.n_occ
+    n_mo = rhf.n_mo
+    if n_frz < 0 or n_frz >= n_occ:
+        msg = f"n_frozen ({n_frz}) must lie in [0, rhf.n_occ - 1 ({n_occ - 1})]"
+        raise ValueError(msg)
+    n_occ_act = n_occ - n_frz
+    n_virt = n_mo - n_occ
+    n_cis_dim = n_occ_act * n_virt
+    if n_virt < 1:
+        msg = "RI-CIS gradient requires at least one virtual orbital"
+        raise ValueError(msg)
+    if state_idx > n_cis_dim:
+        msg = f"state_index ({state_idx}) exceeds CIS dimension ({n_cis_dim})"
+        raise ValueError(msg)
+
+    eps_frz = eps_mo[:n_frz]
+    eps_occ = eps_mo[:n_occ]
+    eps_act = eps_mo[n_frz:n_occ]
+    eps_vir = eps_mo[n_occ:n_mo]
+    if float(np.min(eps_vir)) - float(np.max(eps_occ)) <= _FROZEN_ACTIVE_GAP_TOL:
+        msg = "RI-CIS gradient requires strictly positive virtual-occupied energy gaps"
+        raise ValueError(msg)
+    if n_frz > 0:
+        min_fa_gap = float(np.min(np.abs(eps_act[None, :] - eps_frz[:, None])))
+        if min_fa_gap < _FROZEN_ACTIVE_GAP_TOL:
+            msg = (
+                "frozen and active occupied orbitals are nearly degenerate "
+                f"(min |eps_act - eps_frz| = {min_fa_gap:.3e} Ha)"
+            )
+            raise ValueError(msg)
+
+    # Solve or validate CIS state, ensuring at least one upper neighbor root
+    # when available so excited-state degeneracies fail closed cleanly.
+    if cis_result is None:
+        n_min_check = min(n_cis_dim, state_idx + 1)
+        n_solve = (
+            min(n_cis_dim, max(state_idx + 2, 4))
+            if n_roots_val is None
+            else min(n_cis_dim, max(n_roots_val, n_min_check))
+        )
+        cis = run_ri_cis(
+            rhf,
+            ints_work,
+            n_roots=n_solve,
+            spin_state=spin_norm,
+            n_frozen=n_frz,
+            basis=orb_basis,
+            tol=cis_tol_val,
+            max_iter=cis_max_it,
+        )
+        if not cis.converged:
+            msg = (
+                f"RI-CIS failed to converge in {cis.iterations} iterations "
+                f"for state_index={state_idx}"
+            )
+            raise ValueError(msg)
+    else:
+        if not isinstance(cis_result, CISResult):
+            msg = f"cis_result must be a CISResult or None, got {type(cis_result).__name__}"
+            raise ValueError(msg)
+        if not cis_result.converged:
+            msg = "RI-CIS analytical gradient requires a converged CISResult"
+            raise ValueError(msg)
+        if abs(float(cis_result.ground_energy) - float(rhf.total_energy)) > 1e-10:
+            msg = (
+                "cis_result.ground_energy does not match rhf.total_energy "
+                f"({cis_result.ground_energy:.12f} vs {rhf.total_energy:.12f})"
+            )
+            raise ValueError(msg)
+        if cis_result.spin_state != spin_norm:
+            msg = f"cis_result.spin_state ({cis_result.spin_state!r}) != {spin_norm!r}"
+            raise ValueError(msg)
+        if cis_result.n_frozen != n_frz:
+            msg = f"cis_result.n_frozen ({cis_result.n_frozen}) != n_frozen ({n_frz})"
+            raise ValueError(msg)
+        if cis_result.n_occ_active != n_occ_act or cis_result.n_virt != n_virt:
+            msg = "cis_result orbital dimensions do not match rhf"
+            raise ValueError(msg)
+        n_min_check = min(n_cis_dim, state_idx + 1)
+        if cis_result.excitation_energies.shape[0] < n_min_check:
+            msg = (
+                f"cis_result has only {cis_result.excitation_energies.shape[0]} root(s), "
+                f"need at least {n_min_check} to verify non-degeneracy for "
+                f"state_index={state_idx}"
+            )
+            raise ValueError(msg)
+        cis = cis_result
+
+    root0 = state_idx - 1
+    omega = float(cis.excitation_energies[root0])
+    n_avail = int(cis.excitation_energies.shape[0])
+    for other_idx in range(n_avail):
+        if other_idx == root0:
+            continue
+        gap = abs(float(cis.excitation_energies[other_idx]) - omega)
+        if gap <= _EXCITED_STATE_DEGENERACY_TOL:
+            msg = (
+                f"RI-CIS target state {state_idx} is degenerate with state {other_idx + 1} "
+                f"(gap = {gap:.3e} Ha <= {_EXCITED_STATE_DEGENERACY_TOL:.1e} Ha)"
+            )
+            raise ValueError(msg)
+    x_amp = np.ascontiguousarray(cis.amplitudes[root0], dtype=np.float64)
+    delta_s = 1.0 if spin_norm == "singlet" else 0.0
+
+    # Transition dipole and oscillator strength for the target state.
+    if cis.transition_dipoles is not None and cis.oscillator_strengths is not None:
+        tdip = np.ascontiguousarray(cis.transition_dipoles[root0], dtype=np.float64)
+        osc = float(cis.oscillator_strengths[root0])
+    else:
+        if spin_norm == "triplet":
+            tdip = np.zeros(3, dtype=np.float64)
+            osc = 0.0
+        else:
+            dip_ao = compute_dipole_integrals(orb_basis)
+            r_ov = np.einsum("xuv,ui,va->xia", dip_ao, c_mo[:, n_frz:n_occ], c_mo[:, n_occ:n_mo])
+            tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x_amp, r_ov)
+            osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
+
+    # 1. Ground-state RI-RHF gradient component.
+    c_occ = np.ascontiguousarray(c_mo[:, :n_occ], dtype=np.float64)
+    c_act = np.ascontiguousarray(c_mo[:, n_frz:n_occ], dtype=np.float64)
+    c_vir = np.ascontiguousarray(c_mo[:, n_occ:n_mo], dtype=np.float64)
+    d_hf = 2.0 * (c_occ @ c_occ.T)
+    d_hf = 0.5 * d_hf + 0.5 * d_hf.T
+    w_hf = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
+    w_hf = 0.5 * w_hf + 0.5 * w_hf.T
+    if dropped_ao is not None:
+        w_hf = w_hf + dropped_ao.rhf_delta_w(fock_ao, d_hf)
+        w_hf = 0.5 * w_hf + 0.5 * w_hf.T
+
+    gamma_3c_rhf, gamma_2c_rhf = _build_rhf_2e_densities(
+        b_scf,
+        factor_scf,
+        c_occ,
+        d_hf,
+        eri_3c_scf_raw=eri_3c_scf_raw,
+    )
+    g_nuc = nuclear_repulsion_gradient(system)
+    g_1e_rhf = contract_1e_gradients(system, orb_basis, d_hf, w_hf)
+    g_2e_rhf = contract_eri_3c_gradient(
+        orb_basis,
+        scf_aux,
+        gamma_3c_rhf,
+        pair_screen_tol=screen_tol,
+        n_atoms=system.n_atoms,
+    ) - contract_eri_2c_gradient(scf_aux, gamma_2c_rhf, n_atoms=system.n_atoms)
+    del gamma_3c_rhf, gamma_2c_rhf
+    rhf_grad = g_nuc + g_1e_rhf + g_2e_rhf
+
+    mm_grad_rhf: np.ndarray | None = None
+    if coords_mm is not None and charges_mm is not None:
+        g_qm_mm_rhf, mm_grad_rhf = _contract_point_charge_gradient(
+            system,
+            orb_basis,
+            d_hf,
+            coords_mm,
+            charges_mm,
+            include_nuc_mm=include_nuc_mm,
+        )
+        rhf_grad = rhf_grad + g_qm_mm_rhf
+
+    # 2. Excited-state CIS densities, Z-vector Lagrangian, and energy-weighted density.
+    r_ao = c_act @ x_amp @ c_vir.T
+    r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
+    h_r = _build_cis_r_response_ao(b_scf, r_ao, delta_s=delta_s)
+
+    x_ao_act = 2.0 * (h_r @ c_vir @ x_amp.T)
+    y_ao_vir = 2.0 * (h_r.T @ c_act @ x_amp)
+
+    p_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
+    p_oo_act = -(x_amp @ x_amp.T)
+    p_vv = x_amp.T @ x_amp
+    p_mo[n_frz:n_occ, n_frz:n_occ] = 0.5 * (p_oo_act + p_oo_act.T)
+    p_mo[n_occ:n_mo, n_occ:n_mo] = 0.5 * (p_vv + p_vv.T)
+    if n_frz > 0:
+        c_frz = c_mo[:, :n_frz]
+        x_frz_act = c_frz.T @ x_ao_act
+        p_frz_act = x_frz_act / (2.0 * (eps_act[None, :] - eps_frz[:, None]))
+        p_mo[:n_frz, n_frz:n_occ] = p_frz_act
+        p_mo[n_frz:n_occ, :n_frz] = p_frz_act.T
+
+    p_unrel_ao = c_mo @ p_mo @ c_mo.T
+    p_unrel_ao = 0.5 * p_unrel_ao + 0.5 * p_unrel_ao.T
+
+    g_p_unrel = _ri_jk_response(b_scf, p_unrel_ao)
+    lag_vo = 4.0 * (c_vir.T @ g_p_unrel @ c_occ) - (c_occ.T @ y_ao_vir).T
+    lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
+
+    z_vo, cphf_converged, cphf_iters, cphf_res = _solve_cphf_zvector(
+        b_scf,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        tol=g_cfg.cphf_tol,
+        max_iter=g_cfg.cphf_max_iter,
+    )
+
+    p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
+    p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
+    p_rel_ao = c_mo @ p_mo @ c_mo.T
+    p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
+
+    # Build exact CIS energy-weighted density W_CIS = 0.5 * C A_tot C^T (+ dropped-AO term).
+    g_p_rel = _ri_jk_response(b_scf, p_rel_ao)
+    a_tot = 2.0 * (eps_mo[:, None] * p_mo)
+    a_tot[:, :n_occ] += 4.0 * (c_mo.T @ g_p_rel @ c_occ)
+    a_tot[:, n_frz:n_occ] += c_mo.T @ x_ao_act
+    a_tot[:, n_occ:n_mo] += c_mo.T @ y_ao_vir
+    w_cis_mo = 0.25 * (a_tot + a_tot.T)
+    w_cis_ao = c_mo @ w_cis_mo @ c_mo.T
+    if dropped_ao is not None:
+        w_cis_ao = w_cis_ao + dropped_ao.mp2_delta_w(
+            fock_ao,
+            p_rel_ao,
+            g_p_rel,
+            d_hf,
+            x_ao_act,
+            c_act,
+            y_ao_vir,
+            c_vir,
+        )
+    w_cis_ao = 0.5 * w_cis_ao + 0.5 * w_cis_ao.T
+
+    # 3. Separable (P_rel * D_hf) and non-separable (R * R) 2e auxiliary densities.
+    gamma_3c_cis, gamma_2c_cis = _build_mp2_separable_scf_densities(
+        b_scf,
+        factor_scf,
+        c_occ,
+        d_hf,
+        p_rel_ao,
+        eri_3c_scf_raw=eri_3c_scf_raw,
+    )
+    gamma_3c_r, gamma_2c_r = _build_cis_r_2e_densities(
+        b_scf,
+        factor_scf,
+        c_act,
+        c_vir,
+        x_amp,
+        r_sym,
+        delta_s=delta_s,
+        eri_3c_scf_raw=eri_3c_scf_raw,
+    )
+    gamma_3c_cis += gamma_3c_r
+    gamma_2c_cis += gamma_2c_r
+    del gamma_3c_r, gamma_2c_r
+
+    g_1e_cis = contract_1e_gradients(system, orb_basis, p_rel_ao, w_cis_ao)
+    g_2e_cis = contract_eri_3c_gradient(
+        orb_basis,
+        scf_aux,
+        gamma_3c_cis,
+        pair_screen_tol=screen_tol,
+        n_atoms=system.n_atoms,
+    ) - contract_eri_2c_gradient(scf_aux, gamma_2c_cis, n_atoms=system.n_atoms)
+    cis_grad = g_1e_cis + g_2e_cis
+
+    mm_grad_tot: np.ndarray | None = None
+    mm_forces_tot: np.ndarray | None = None
+    if coords_mm is not None and charges_mm is not None:
+        assert mm_grad_rhf is not None
+        g_qm_mm_cis, mm_grad_cis = _contract_point_charge_gradient(
+            system,
+            orb_basis,
+            p_rel_ao,
+            coords_mm,
+            charges_mm,
+            include_nuc_mm=False,
+        )
+        cis_grad = cis_grad + g_qm_mm_cis
+        mm_grad_tot = mm_grad_rhf + mm_grad_cis
+        mm_forces_tot = -mm_grad_tot
+
+    total_grad = rhf_grad + cis_grad
+    omega_ev = omega * _HARTREE_TO_EV
+    wl_nm = _HC_EV_NM / omega_ev if omega_ev > 0.0 else math.inf
+    e_rhf = float(rhf.total_energy)
+
+    return RICISGradientResult(
+        gradient=total_grad,
+        forces=-total_grad,
+        rhf_gradient=rhf_grad,
+        cis_excitation_gradient=cis_grad,
+        mm_gradient=mm_grad_tot,
+        mm_forces=mm_forces_tot,
+        total_energy=e_rhf + omega,
+        rhf_energy=e_rhf,
+        excitation_energy=omega,
+        excitation_energy_ev=omega_ev,
+        wavelength_nm=wl_nm,
+        transition_dipole=tdip,
+        oscillator_strength=osc,
+        state_index=state_idx,
+        spin_state=spin_norm,
+        n_frozen=n_frz,
+        cphf_converged=cphf_converged,
+        cphf_iterations=cphf_iters,
+        cphf_residual=cphf_res,
+    )
+
+
+ri_cis_gradient = run_ri_cis_gradient
+
+
+class CISForceTerm:
+    """`ForceTerm` adapter exposing closed-shell RI-CIS excited-state energies and forces.
+
+    Wraps `run_ri_cis_gradient` for MLX geometry optimizers such as
+    `minimize_energy`, enabling direct S1 or T1 excited-state geometry
+    optimization, vertical emission wavelengths, and Stokes shift calculations
+    in gas phase or in an external MM point-charge environment.
+    """
+
+    uses_neighbor_list = False
+    supports_virial = False
+    supports_npt = False
+    supports_compile = False
+
+    def __init__(
+        self,
+        symbols_or_numbers: Sequence[str | int | np.integer],
+        basis: str,
+        *,
+        state_index: int = 1,
+        spin_state: Literal["singlet", "triplet"] = "singlet",
+        n_roots: int | None = None,
+        n_frozen: int = 0,
+        aux_basis: str | None = None,
+        point_charges: Any | None = None,
+        charge: int = 0,
+        spin: int = 0,
+        spherical: bool | None = None,
+        unit: Literal["angstrom", "bohr"] = "angstrom",
+        energy_unit: Literal["kJ/mol", "hartree", "eV"] = "kJ/mol",
+        rhf_config: RHFConfig | None = None,
+        grad_config: RIMP2GradientConfig | None = None,
+        cis_tol: float = 1e-10,
+        cis_max_iter: int = 200,
+        lindep: float = 1e-12,
+        pair_screen_tol: float = 1e-15,
+        name: str = "cis",
+    ) -> None:
+        """Configure a closed-shell RI-CIS excited-state `ForceTerm`.
+
+        Args:
+            symbols_or_numbers: Sequence of element symbols or atomic numbers.
+            basis: Bundled orbital basis name (for example ``"def2-svp"``).
+            state_index: One-based target excited state (``1`` for S1 or T1).
+                Defaults to ``1``.
+            spin_state: Spin multiplicity channel, ``"singlet"`` or
+                ``"triplet"``. Defaults to ``"singlet"``.
+            n_roots: Optional number of CIS roots solved at each step.
+            n_frozen: Number of frozen core occupied orbitals. Defaults to ``0``.
+            aux_basis: Optional SCF auxiliary basis name.
+            point_charges: Optional duck-typed MM point-charge field held fixed
+                during QM geometry optimization.
+            charge: Net molecular charge. Defaults to ``0``.
+            spin: Spin excess ``N_alpha - N_beta`` (must be ``0``).
+            spherical: Optional spherical/Cartesian override for the orbital
+                basis.
+            unit: Coordinate unit of input ``positions``, ``"angstrom"`` or
+                ``"bohr"``. Defaults to ``"angstrom"``.
+            energy_unit: Output energy unit, ``"kJ/mol"``, ``"hartree"``, or
+                ``"eV"``. Defaults to ``"kJ/mol"``.
+            rhf_config: Optional `RHFConfig` overriding tight gradient defaults.
+            grad_config: Optional `RIMP2GradientConfig` for the CPHF solver.
+            cis_tol: Davidson residual tolerance. Defaults to ``1e-10``.
+            cis_max_iter: Maximum Davidson iterations. Defaults to ``200``.
+            lindep: Auxiliary metric eigenvalue threshold. Defaults to ``1e-12``.
+            pair_screen_tol: Three-center pair screening threshold. Defaults to
+                ``1e-15``.
+            name: Force-term label for diagnostics. Defaults to ``"cis"``.
+
+        Raises:
+            ValueError: If any chemical, basis, state, unit, or solver parameter
+                is invalid.
+        """
+
+        if not isinstance(basis, str):
+            msg = f"basis must be a bundled basis name string, got {type(basis).__name__}"
+            raise ValueError(msg)
+        if aux_basis is not None and not isinstance(aux_basis, str):
+            msg = f"aux_basis must be a basis name string or None, got {type(aux_basis).__name__}"
+            raise ValueError(msg)
+        if not isinstance(unit, str) or unit.strip().lower() not in ("angstrom", "bohr"):
+            msg = f"unit must be 'angstrom' or 'bohr', got {unit!r}"
+            raise ValueError(msg)
+        if spherical is not None and not isinstance(spherical, bool):
+            msg = f"spherical must be a bool or None, got {spherical!r}"
+            raise ValueError(msg)
+        if rhf_config is not None and not isinstance(rhf_config, RHFConfig):
+            msg = f"rhf_config must be an RHFConfig or None, got {type(rhf_config).__name__}"
+            raise ValueError(msg)
+        if grad_config is not None and not isinstance(grad_config, RIMP2GradientConfig):
+            msg = (
+                "grad_config must be an RIMP2GradientConfig or None, "
+                f"got {type(grad_config).__name__}"
+            )
+            raise ValueError(msg)
+        if not isinstance(name, str) or not name.strip():
+            msg = f"name must be a nonempty string, got {name!r}"
+            raise ValueError(msg)
+
+        state_idx = _require_pos_int(state_index, "state_index")
+        spin_norm = _require_spin_state(spin_state)
+        n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+        if n_roots is not None:
+            n_roots_val = _require_pos_int(n_roots, "n_roots")
+            if n_roots_val < state_idx:
+                msg = f"n_roots ({n_roots_val}) must be at least state_index ({state_idx})"
+                raise ValueError(msg)
+        else:
+            n_roots_val = None
+        cis_tol_val = _require_pos_float(cis_tol, "cis_tol")
+        cis_max_it = _require_pos_int(cis_max_iter, "cis_max_iter")
+        lindep_val = _validate_nonneg_real(lindep, "lindep")
+        screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+        energy_unit_norm, energy_scale = _energy_scale_from_hartree(energy_unit)
+        unit_norm = unit.strip().lower()
+        pc_field = _coerce_point_charge_field(point_charges)
+
+        if isinstance(symbols_or_numbers, (str, bytes)):
+            msg = "symbols_or_numbers must be a sequence of element identifiers, not str or bytes"
+            raise ValueError(msg)
+        raw_items = list(symbols_or_numbers)
+        if not raw_items:
+            msg = "CISForceTerm requires at least one atom"
+            raise ValueError(msg)
+        dummy_coords = np.zeros((len(raw_items), 3), dtype=np.float64)
+        dummy_coords[:, 0] = np.arange(len(raw_items), dtype=np.float64) * 2.0
+        probe_sys = MolecularSystem.from_positions(
+            raw_items,
+            dummy_coords,
+            charge=charge,
+            spin=spin,
+            unit="bohr",
+        )
+        if probe_sys.spin != 0 or probe_sys.n_electrons % 2 != 0:
+            msg = (
+                "CISForceTerm requires a closed-shell molecule (spin == 0, even electrons), "
+                f"got spin={probe_sys.spin}, n_electrons={probe_sys.n_electrons}"
+            )
+            raise ValueError(msg)
+        _resolve_bases_for_gradient(
+            probe_sys,
+            basis,
+            aux_basis=aux_basis,
+            aux_basis_mp2=None,
+            spherical=spherical,
+        )
+
+        self.name = name.strip()
+        self.symbols = probe_sys.symbols
+        self.atomic_numbers = probe_sys.atomic_numbers
+        self.n_atoms = probe_sys.n_atoms
+        self.basis = basis
+        self.state_index = state_idx
+        self.spin_state = spin_norm
+        self.n_roots = n_roots_val
+        self.n_frozen = n_frz
+        self.aux_basis = aux_basis
+        self.point_charges = pc_field
+        self.charge = probe_sys.charge
+        self.spin = probe_sys.spin
+        self.spherical = spherical
+        self.unit: Literal["angstrom", "bohr"] = "bohr" if unit_norm == "bohr" else "angstrom"
+        self.energy_unit = energy_unit_norm
+        self.rhf_config = rhf_config
+        self.grad_config = grad_config
+        self.cis_tol = cis_tol_val
+        self.cis_max_iter = cis_max_it
+        self.lindep = lindep_val
+        self.pair_screen_tol = screen_tol
+        self._energy_scale = energy_scale
+        self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
+        self.last_result: RICISGradientResult | None = None
+
+    def energy_forces(
+        self,
+        positions: mx.array,
+        cell: Cell | None = None,
+        pairs: object | None = None,
+    ) -> tuple[mx.array, mx.array]:
+        """Compute excited-state potential energy and analytical forces for ``positions``.
+
+        Args:
+            positions: Nuclear coordinates of shape ``(n_atoms, 3)`` in
+                ``self.unit``.
+            cell: Must be ``None``. Periodic boundary conditions are not
+                supported for molecular GTO quantum chemistry.
+            pairs: Ignored (``uses_neighbor_list = False``).
+
+        Returns:
+            Tuple ``(energy, forces)`` as MLX arrays in ``self.energy_unit``
+            and ``self.energy_unit / self.unit``.
+
+        Raises:
+            ValueError: If ``cell is not None``, ``positions`` shape or values
+                are invalid, SCF/CIS fails to converge, or the target excited
+                state is degenerate with an adjacent root.
+            RuntimeError: If the CPHF Z-vector linear solver fails to converge.
+        """
+
+        _ = pairs
+        if cell is not None:
+            msg = "CISForceTerm only supports isolated non-periodic molecules (cell must be None)"
+            raise ValueError(msg)
+        raw_pos = _validate_real_numeric_positions(positions, "positions")
+        pos_np = np.asarray(raw_pos, dtype=np.float64)
+        if pos_np.shape != (self.n_atoms, 3) or not np.all(np.isfinite(pos_np)):
+            msg = f"positions must be finite with shape {(self.n_atoms, 3)}, got {pos_np.shape}"
+            raise ValueError(msg)
+
+        system = MolecularSystem.from_positions(
+            self.symbols,
+            pos_np,
+            charge=self.charge,
+            spin=self.spin,
+            unit=self.unit,
+        )
+        res = run_ri_cis_gradient(
+            system,
+            self.basis,
+            state_index=self.state_index,
+            spin_state=self.spin_state,
+            n_roots=self.n_roots,
+            n_frozen=self.n_frozen,
+            aux_basis=self.aux_basis,
+            point_charges=self.point_charges,
+            rhf_config=self.rhf_config,
+            grad_config=self.grad_config,
+            cis_tol=self.cis_tol,
+            cis_max_iter=self.cis_max_iter,
+            spherical=self.spherical,
+            lindep=self.lindep,
+            pair_screen_tol=self.pair_screen_tol,
+        )
+        if not res.cphf_converged:
+            msg = (
+                f"RI-CIS CPHF Z-vector did not converge in {res.cphf_iterations} "
+                f"iterations (residual={res.cphf_residual:.3e})"
+            )
+            raise RuntimeError(msg)
+        self.last_result = res
+        energy_out = res.total_energy * self._energy_scale
+        forces_out = res.forces * self._force_scale
+
+        out_dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+        return (
+            as_mx_array(np.asarray(energy_out, dtype=np.float64), dtype=out_dtype),
+            as_mx_array(forces_out, dtype=out_dtype),
+        )
