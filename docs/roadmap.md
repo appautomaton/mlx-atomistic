@@ -9,24 +9,26 @@ solvent and protein environment.
 
 ## Delivery and next steps
 
-**The next dependency for mVenus is Metal electrostatic embedding and
-analytic gradients at protein scale.** The independent MD task is to
-certify equilibrium sampling in bulk water and dihydrofolate reductase
-(DHFR) at constant pressure and temperature (NPT).
+**The next mVenus milestone is to distinguish three optical measurements
+and validate the electronic states used to predict them.** Metal embedding
+and analytic gradients landed in #117. Follow the [mVenus validation plan](#mvenus-validation)
+before starting another production run. The independent MD task is to certify
+equilibrium sampling in bulk water and dihydrofolate reductase (DHFR) at
+constant pressure and temperature (NPT).
 
 As of 24 December 2026, seven of the eight numbered items in Waves A–C
 are marked landed (`project-derived`). The remaining item, B1, has working
 code and an open equilibrium study. This count tracks the current feature
 list. Scientific acceptance and optional extensions are tracked separately.
-The original proposal for `RI-TD-DFT` is now optional. The `AceFF-2-OMOL`
-port depends on a need for metal ions in the active region.
+The ensemble solver will be selected by comparison with reference cases.
+The `AceFF-2-OMOL` port depends on a need for metal ions in the active region.
 
-| Track | Merged through `ef74a26` (`source`) | What remains |
+| Track | Merged through `03045de` (`source`) | What remains |
 | --- | --- | --- |
 | A · Native preparation and MD | [#105](https://github.com/appautomaton/mlx-atomistic/pull/105) and [#106](https://github.com/appautomaton/mlx-atomistic/pull/106) delivered both items. | Keep preparation, boundary forces and restart behavior covered by regression tests. |
 | B · Production MD and analysis | [#107](https://github.com/appautomaton/mlx-atomistic/pull/107) added triclinic PME, virials and cell rescaling. [#108](https://github.com/appautomaton/mlx-atomistic/pull/108) delivered analysis, PET-MAD coupling and the BioEmu-2 bridge. | Complete the two multi-nanosecond NPT studies with uncertainty and effective sample size estimates. |
-| C · Quantum chemistry | [#109](https://github.com/appautomaton/mlx-atomistic/pull/109) and [#110](https://github.com/appautomaton/mlx-atomistic/pull/110) delivered all three solver and photophysics items. | Verify the [four mVenus observables](#mvenus-validation) with a documented environment. |
-| D · Metal QC | [#113](https://github.com/appautomaton/mlx-atomistic/pull/113) accelerated excited states, UHF and UMP2. | Finish [embedding and gradients](#wave-d-metal-quantum-chemistry), then integrate the remaining transforms and driver options. |
+| C · Quantum chemistry | [#109](https://github.com/appautomaton/mlx-atomistic/pull/109) and [#110](https://github.com/appautomaton/mlx-atomistic/pull/110) delivered all three solver and photophysics items. | Validate [optical signals, state identity and spectra](#mvenus-validation) before testing predictions on unseen variants. |
+| D · Metal QC | [#113](https://github.com/appautomaton/mlx-atomistic/pull/113) accelerated excited states, UHF and UMP2. [#117](https://github.com/appautomaton/mlx-atomistic/pull/117) added Metal embedding and gradients. | Integrate the remaining [transforms and driver options](#wave-d-metal-quantum-chemistry) while preserving automatic precision selection. |
 | E and F · Device residency and precision | [#111](https://github.com/appautomaton/mlx-atomistic/pull/111) and [#112](https://github.com/appautomaton/mlx-atomistic/pull/112) removed targeted host transfers and added compensated reductions. | Measure remaining transfers, synchronization and memory on complete workloads. |
 | QC backend selection | [#114](https://github.com/appautomaton/mlx-atomistic/pull/114) added Ozaki-II precision checks and buffer reuse. [#115](https://github.com/appautomaton/mlx-atomistic/pull/115) made four solvers select a backend automatically. | [Calibrate crossover thresholds](./testing.md#checking-automatic-qc-dispatch) on an idle device. |
 
@@ -126,11 +128,11 @@ crystal structure (`7PNN` `mVenus`) end to end.
 
 ### Wave C: Metal-Accelerated Quantum Chemistry and Excited-State Photophysics
 
-Wave C targets end-to-end photophysics on Apple Silicon, using monomeric
-`mVenus` (`7PNN`, anionic `CR2` + protonated `Glu221` in explicit buffer) as the
-flagship scientific benchmark covering absorption (`~515 nm`), fluorescence
-emission (`~528 nm`), `~25 us` triplet dark-state (`T1`) kinetics, and `> 700 nm`
-optical modulation (`T1 -> Tn -> rISC -> S1`).
+Wave C targets absorption near 515 nm, emission near 528 nm, dark-state
+kinetics and optical modulation above 700 nm in mVenus and its variants.
+The starting model uses anionic `CR2` and protonated `Glu221` in explicit
+buffer. Test that protonation choice and the role of the lowest triplet
+(T1) against independent observations.
 
 1. **Metal GPU 3-center RI integral kernel and QM/MM electrostatic embedding (landed).**
    Added parallel Metal GPU `(mu nu | P)` 3-center ERI evaluation
@@ -162,26 +164,113 @@ optical modulation (`T1 -> Tn -> rISC -> S1`).
    (`compute_soc_1e_integrals`, `compute_cis_soc`, `compute_s0_triplet_soc`),
    and photophysical rate/kinetics modeling (`einstein_radiative_rate`,
    `broadened_spectrum`, `marcus_jortner_isc_rate`, `solve_master_equation`,
-   `compute_optical_modulation_curve`). `RI-TD-DFT` remains optional future
-   work alongside the landed `RI-CIS`/`RI-CIS(D)`/`RI-ADC(2)`/`RI-UADC(2)`
-   wavefunction stack.
+   `compute_optical_modulation_curve`).
 
 #### mVenus validation
 
-The `historical-frozen` calculation at `b89067f` used one `7PNN` snapshot,
-31 quantum atoms including two link hydrogens, and 3,823 classical point
-charges from the protein and a 16 Å hydration shell. The recorded run used
-the `def2-SVP` orbital basis and 19 frozen orbitals. Before comparing it
-with a full environment, record the exact charge selection, net charge,
-boundary redistribution and solver settings. Changing the backend alone
-leaves the hydration shell unchanged.
+**Development rule.** Run only regression tests and microbenchmarks that
+finish in seconds. Use synthetic rate matrices, small molecular fixtures
+and saved inputs. Defer full mVenus production runs until the methods and
+acceptance checks below are in place.
 
-| Observable and target | Evidence and limits | Next check |
+**What the earlier calculations establish.** `historical-frozen` The
+exploratory 7PNN runs used a capped 31-atom quantum region, the `def2-SVP`
+orbital basis and 19 frozen orbitals. The local `photophysics_e2e_summary.json`
+snapshot (SHA-256 prefix `31044d2e232b`) combines earlier results with
+partial full-box checkpoints. Use these single-geometry diagnostics to
+design checks. They do not establish ensemble predictions.
+
+| Check | Recorded result | Interpretation |
 | --- | --- | --- |
-| Absorption near 515 nm | QM/MM RI-ADC(2) gave 513.8 nm for the first excited singlet (S1). | Repeat on the same geometry with the full charge environment and report the shift. |
-| Emission near 528 nm | The calculated radiative lifetime was 3.26 ns. The emission wavelength remains open. | Track S1 during geometry relaxation, compute the emission energy at the relaxed geometry and report the Stokes shift. |
-| Triplet lifetime near 25 µs | The lowest triplet (T1) reference gave `<S^2> = 3.0825`, above the pure-triplet value of 2. The exploratory model sets the decay rate to 40,000 per second, which fixes the 25 µs timescale by construction. | Assess spin contamination before using the triplet energies. Distinguish assumed rates from independent lifetime predictions. |
-| Optical modulation above 700 nm | The open-shell RI-UADC(2) calculation stopped before completion. The exploratory search admitted wavelengths from 600 nm. | Check for a bright transition strictly above 700 nm and report its oscillator strength. If one qualifies, evaluate spin-orbit coupling and the modulation curve. Otherwise report that no qualifying transition was found among the computed roots. |
+| Vertical RI-ADC(2) absorption | The first excited singlet (S1) was 513.8 nm with 3,823 charges in the protein and a 16 Å hydration shell. The full-box selection gave 529.5 nm with 39,648 nonzero MM charges and net MM charge `+1.000003 e`. | The difference is about +15.7 nm or −71 meV (`project-derived`). Both values are absorption energies. The second does not establish emission at 528 nm. Recheck the shift with identical inputs apart from the charge selection. |
+| State matching | Absolute CIS–ADC(2) singles overlaps were 0.943 for S1, 0.944 for T1 and 0.080 for T2 in the full-box checkpoint. | T2 is unresolved. Low overlap alone cannot identify a root swap. Exclude its spin–orbit coupling (SOC) from rate estimates until the assignment is secure. |
+| Open-shell reference | The earlier UHF triplet gave `<S²> = 3.0825` versus 2 for a pure triplet. The UMP2 ground-to-triplet gap was 5.705 eV. | Exclude this reference and its UMP2 gap from quantitative predictions. Suspend UADC(2) on this reference until step 2 passes. The cause of the gap remains open. |
+
+**1. Distinguish the optical measurements.** `source`
+[Peng et al. (2021), Fig. 3c and the mVenus results](https://pmc.ncbi.nlm.nih.gov/articles/PMC8767457/)
+report a roughly 0.5 ms component in parent mVenus and a
+delayed-fluorescence decay rate that varies with 830 nm secondary intensity.
+The mVenus H148S variant shows a second modulation component near 100 ms.
+Treat these as condition-specific observations. The former 25 µs value
+came from an assumed decay rate. Match the construct, temperature, pH,
+oxygenation, illumination and detector timing before comparing lifetimes.
+
+| Observable | Acceptance check |
+| --- | --- |
+| Continuous-wave (CW) enhancement | Compare steady emission under both beams with primary-only illumination. A separate nonemissive return to the ground state must be able to increase CW fluorescence with zero delayed photons. |
+| Synchronously amplified fluorescence image recovery (SAFIRe) | With the primary on, propagate the secondary waveform to periodic steady state. Check population closure and the amplitude and phase at the drive frequency against a solvable first-order response. |
+| Optically activated delayed fluorescence (OADF) | Prepare with the pump pulse, switch it off and integrate delayed photons in the detector gate. Subtract matched pump-only and secondary-only traces and add back the dark blank. Check the photon counter against an exponential with a decay shorter than the sampling interval. |
+
+Integrate the detected emission rate over each gate with an augmented
+matrix exponential. Estimate the zero-flux intercept and repump slope
+from resolved pump-off traces in the low-flux regime. A zero-secondary
+blank with no delayed photons supplies no decay time. Keep the pump-on
+relaxation rate separate. Compare a productive triplet
+path with direct ground-state recovery and an optional second dark reservoir.
+Test protonation, isomerization and charge separation against independent
+observations before assigning a molecular identity to the slow component.
+
+**2. Establish the T1 reference and track states.** Compare distinct
+high-spin occupations and orbital stability, spin density, natural
+occupations and correlation denominators on matched small fixtures.
+Use restricted open-shell Hartree–Fock (ROHF) as a control with a compatible
+response method. Recheck state character and energies against an independent
+reference. Keep the [limitations of open-shell ADC](https://doi.org/10.1063/5.0207684)
+in view. Spin scaling alone cannot repair the state vectors.
+
+Match transition densities or amplitudes in a common orbital basis across
+methods and geometries. Require one-to-one assignments or track a nearly
+degenerate subspace jointly. Preserve the mapping on restart and apply it
+to gradients and SOC. For near-infrared absorption, compute `T1 → Tn`
+moments on relaxed or sampled T1 geometries. A ground-to-T1 gap cannot
+supply this transition. Report whether a bright root lies strictly above
+700 nm and separately predict the response at fixed experimental laser
+wavelengths, including 830 nm.
+
+**3. Check S1 relaxation and the quantum region.** `project-derived` The
+nominal 515 to 528 nm Stokes shift is only 59.3 meV. Use RI-CIS relaxation
+followed by an RI-ADC(2) vertical emission energy as an intermediate check.
+Compare with better S1 geometries or correlated derivatives along bond-length
+alternation, ring torsions and key hydrogen bonds. Hold the vertical
+energy method fixed. The proposed geometry budget requires the absolute
+change in predicted Stokes shift to be **less than 15 meV** on each paired
+validation case. Report uncertainty and tighten the budget for smaller
+mutant effects. If it fails, improve the gradients before scaling up.
+
+`source` Use [7PNN](https://www.rcsb.org/structure/7PNN) chain A author
+numbering. Conventional GFP Tyr203, His148, Glu222, Ser205 and Arg96 map
+to Tyr202, His147, Glu221, Ser204 and Arg95, respectively. Compare nested
+regions on identical frames.
+
+| Region | Composition and purpose |
+| --- | --- |
+| Q0 | CR2 A66 with two link hydrogens. Retain it for regression. |
+| Q1 | Add the Tyr202 ring, His147, Arg95, Glu221 and the water site occupied by HOH434 in the crystal. Track water exchange across frames. |
+| Q2 | Add Ser204, Gln93 and other waters or groups selected by occupancy and electronic response. For proton transfer, include the complete participating chain from the outset. |
+
+Check boundary charges, protonation and force projection for each region.
+Vary environment size and polarization separately. A finite box of point
+charges does not reproduce periodic electrostatics by construction. Compare
+spectra, state ordering and mutant shifts against a larger quantum region
+or [responsive embedding](https://doi.org/10.1021/acs.jctc.5b00650).
+
+**4. Select the ensemble solver before a blind test.** Benchmark
+time-dependent DFT with resolution of the identity (`RI-TD-DFT`) as a
+candidate. Compare a range-separated hybrid in the Tamm–Dancoff
+approximation with a global hybrid and correlated reference calculations.
+Use separate ground, emitting and triplet ensembles. Select by error in
+observables and mutant differences, state identity, convergence failures,
+wall time and memory. Use independent replicas, decorrelated frames and
+block uncertainty estimates. Preserve sampling weights when clustering.
+
+**5. Freeze the prediction protocol.** Pair each SOC with the signed
+final-minus-initial energy difference for the same states and sum channel
+rates. A vertical gap is only exploratory input to a rate model requiring
+adiabatic energies. Test reverse intersystem crossing against competing
+relaxation channels. Label assumed or fitted rates, sweep their uncertainty
+and keep calibration data separate. Lock the method, parameters and error
+budgets before revealing held-out variant or illumination data. The known
+H148S response is a positive control.
 
 ### Wave D: Metal quantum chemistry
 
@@ -189,11 +278,14 @@ leaves the hydration shell unchanged.
    The Metal paths cover selected contractions in CIS, CIS(D), ADC(2),
    UCIS and UADC(2), along with UHF and UMP2. See the
    [solver tests](../tests/test_qc_excited_uhf_metal.py).
-2. **Electrostatic embedding and gradients (in progress).** Check the
-   embedding potential and forces on both quantum and classical atoms
-   against CPU float64. Include a small quantum region with tens of
-   thousands of point charges, exercise multiple charge tiles and check
-   convergence of the coupled-perturbed Hartree-Fock response.
+2. **Electrostatic embedding and gradients (landed in #117).** `source`
+   Metal kernels split normalized charges into high and low FP32 parts
+   for the embedding potential and its derivatives. The
+   [embedding and gradient tests](../tests/test_qc_embedding_and_grad_metal.py)
+   cover a 39,999-charge fixture, multiple charge tiles, three-center integral
+   derivatives, coupled-perturbed Hartree-Fock response and analytic
+   ground-state and excited-state gradients. These tests establish numerical
+   behavior on their fixtures. Molecular predictions require the checks above.
 3. **Transforms and solver options (planned integration).** Reuse the
    [automatic QC policy](./testing.md#checking-automatic-qc-dispatch) when
    adding Metal integral transforms. Expose integral backend, precision
