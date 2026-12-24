@@ -237,18 +237,30 @@ uv run --locked python -m pytest tests/test_qc_auto.py -m "not gpu"
 uv run --locked python -m pytest tests/test_qc_auto.py --run-gpu -m gpu -ra
 ```
 
-To recalibrate the policy, run the paired benchmark on an idle machine.
-It times exchange Gram products including row rounding, one full RHF or
-UHF iteration, and complete correlation solves including the orbital
+For daily development checks, use `--mode dev --structural-only` for
+zero-allocation metadata planning on any shape (explicitly recording assumed
+hardware and operand bounds while leaving executed route and parity unobserved),
+or omit `--structural-only` on a tiny dev fixture within the pre-allocation
+budget.
+
+To recalibrate the policy, run the paired benchmark on an idle machine with
+`--mode formal`. It times exchange Gram products including row rounding, one
+full RHF or UHF iteration, and complete correlation solves including the orbital
 transformation. A single iteration measures the exchange decision without
 claiming convergence. The first round warms each path. Six measured rounds
 cover all permutations of CPU, Ozaki-II and automatic solver dispatch.
 The standalone Gram timings compare the two explicit routes. Compare
 median times, actual routes and numerical differences before changing a
-threshold. Omit `--crossover` for the larger synthetic cases.
+threshold. Omit `--crossover` for the larger synthetic cases. Passing
+`--mode formal` records intent only, and rows stay `calibration_eligible=false`
+and `evidence_status=unverified` until normal power mode, AC power supply, a
+quiescent host, an approved calibration window, at least six counterbalanced
+repeats, and paired CPU/Ozaki parity, route, and memory checks are verified.
 
 ```bash
-uv run --locked python scripts/benchmark_qc_dispatch.py --repeats 6 --crossover
+uv run --locked python scripts/benchmark_qc_dispatch.py --mode dev --method mp2 --case 68_258_1080_f19 --structural-only
+uv run --locked python scripts/benchmark_qc_dispatch.py --mode dev --method mp2 --case dev_small
+uv run --locked python scripts/benchmark_qc_dispatch.py --mode formal --repeats 6 --crossover
 ```
 
 ### Checking buffer reuse
