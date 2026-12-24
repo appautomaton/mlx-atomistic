@@ -11,7 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K, blas_provider
 from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
@@ -21,7 +21,11 @@ from mlx_atomistic.qc._backend import (
     qc_gemm,
     round_rows_for_ozaki,
 )
-from mlx_atomistic.qc._dispatch import plan_auto_correlation, resident_factor_bytes
+from mlx_atomistic.qc._dispatch import (
+    ozaki_correlation_channel_safe,
+    plan_auto_correlation,
+    resident_factor_bytes,
+)
 from mlx_atomistic.qc._mp2_metal import (
     _build_b_iap_ozaki,
     _cpu_accumulate_block,
@@ -29,6 +33,10 @@ from mlx_atomistic.qc._mp2_metal import (
     run_rimp2_ozaki_metal,
 )
 from mlx_atomistic.qc._ump2_metal import _build_spin_b_iap_metal
+from mlx_atomistic.qc._validation import (
+    validate_scf_identity,
+    validate_scf_integrals_pair,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
@@ -346,15 +354,26 @@ def _run_rimp2_impl(
         msg = "rhf orbital arrays must contain only finite values"
         raise ValueError(msg)
 
-    if cfg.frozen_core:
-        if system is None:
-            msg = "system must be provided when frozen_core=True"
+    if system is not None:
+        if not isinstance(system, MolecularSystem):
+            msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+            raise ValueError(msg)
+        if system.spin != 0 or system.n_electrons % 2 != 0:
+            msg = (
+                "closed-shell RI-MP2 requires spin == 0 and an even electron count, "
+                f"got spin={system.spin}, n_electrons={system.n_electrons}"
+            )
             raise ValueError(msg)
         if system.n_electrons != 2 * n_occ:
             msg = (
                 f"system.n_electrons ({system.n_electrons}) does not match "
                 f"2 * rhf.n_occ ({2 * n_occ})"
             )
+            raise ValueError(msg)
+
+    if cfg.frozen_core:
+        if system is None:
+            msg = "system must be provided when frozen_core=True"
             raise ValueError(msg)
         n_frozen = sum(_CHEMCORE_ORBITALS[z] for z in system.atomic_numbers)
     else:
@@ -365,6 +384,22 @@ def _run_rimp2_impl(
         raise ValueError(msg)
 
     resolved_b, symmetrize_chunks = _resolve_b_tensor(integrals, b_tensor, n_ao, n_occ)
+    if integrals is not None:
+        validate_scf_integrals_pair(
+            rhf,
+            integrals,
+            system=system,
+            check_embedding=False,
+            check_aux_basis=False,
+            context="rhf",
+        )
+    elif system is not None:
+        validate_scf_identity(
+            rhf,
+            system=system,
+            check_embedding=False,
+            context="rhf",
+        )
     n_aux = int(resolved_b.shape[0])
     n_occ_active = n_occ - n_frozen
     n_virt = n_mo - n_occ
@@ -480,7 +515,17 @@ def _run_rimp2_impl(
         if profile is not None:
             profile["block_size"] = block_size
 
-        if cfg.backend == "ozaki" and n_aux <= SLAB_K:
+        ozaki_safe = True
+        if cfg.backend == "ozaki":
+            ozaki_safe = ozaki_correlation_channel_safe(
+                b_iap,
+                eps_occ,
+                eps_vir,
+                target_prefix=cfg.ozaki_target_prefix,
+                allow_zero=True,
+            )
+
+        if cfg.backend == "ozaki" and ozaki_safe and n_aux <= SLAB_K:
             assert host is not None
             prepack_round_s = 0.0
             if _has_ozaki_eligible_block(
@@ -511,9 +556,10 @@ def _run_rimp2_impl(
                     profile=profile,
                 )
         else:
+            use_ozaki_fallback = cfg.backend == "ozaki" and ozaki_safe
             pre_rounded = False
             prepack_round_s = 0.0
-            if cfg.backend == "ozaki" and _has_ozaki_eligible_block(
+            if use_ozaki_fallback and _has_ozaki_eligible_block(
                 n_occ_active,
                 n_virt,
                 n_aux,
@@ -535,7 +581,7 @@ def _run_rimp2_impl(
             denom_buf = np.empty((n_virt, n_virt), dtype=np.float64)
             t_buf = np.empty((n_virt, n_virt), dtype=np.float64)
 
-            allocator_ctx = bounded_qc_allocator() if cfg.backend == "ozaki" else nullcontext()
+            allocator_ctx = bounded_qc_allocator() if use_ozaki_fallback else nullcontext()
             t_c = time.perf_counter()
             with allocator_ctx:
                 for i0 in range(0, n_occ_active, block_size):
@@ -546,18 +592,26 @@ def _run_rimp2_impl(
                         j1 = min(n_occ_active, j0 + block_size)
                         bj = j1 - j0
                         b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_virt, n_aux)
-                        i_flat, info = qc_gemm(
-                            b_i,
-                            b_j,
-                            op_a="N",
-                            op_b="T",
-                            backend="ozaki" if cfg.backend == "ozaki" else "cpu",
-                            workspace=cfg.ozaki_workspace_bytes,
-                            target_prefix=cfg.ozaki_target_prefix,
-                            min_dim=cfg.ozaki_min_dim,
-                            min_ops=cfg.ozaki_min_ops,
-                            pre_rounded=pre_rounded,
-                        )
+                        if cfg.backend == "ozaki" and not ozaki_safe:
+                            i_flat = np.asarray(b_i @ b_j.T, dtype=np.float64)
+                            info = GemmInfo(
+                                "blas",
+                                "dynamic range exceeds ozaki headroom",
+                                blas=blas_provider(),
+                            )
+                        else:
+                            i_flat, info = qc_gemm(
+                                b_i,
+                                b_j,
+                                op_a="N",
+                                op_b="T",
+                                backend="ozaki" if use_ozaki_fallback else "cpu",
+                                workspace=cfg.ozaki_workspace_bytes,
+                                target_prefix=cfg.ozaki_target_prefix,
+                                min_dim=cfg.ozaki_min_dim,
+                                min_ops=cfg.ozaki_min_ops,
+                                pre_rounded=pre_rounded,
+                            )
                         gemm_infos.append(info)
                         d_os, d_ss = _cpu_accumulate_block(
                             i_flat,

@@ -12,18 +12,28 @@ import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, blas_provider
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
+    ensure_ozaki_available,
+    ozaki_effective_budget,
     qc_gemm,
 )
 from mlx_atomistic.qc._diis import PulayDIIS
-from mlx_atomistic.qc._dispatch import plan_exchange
+from mlx_atomistic.qc._dispatch import (
+    _density_exchange_block,
+    _half_transform_block,
+    plan_exchange,
+)
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
     _gpu_gemm_fp32_nt,
     _gpu_syrk_df,
+)
+from mlx_atomistic.qc._validation import (
+    compute_core_hamiltonian_fingerprint,
+    compute_electronic_embedding_fingerprint,
 )
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
@@ -181,6 +191,21 @@ class RHFResult:
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from the Fock builds.
         max_diis_error: Maximum absolute entry of the final orbital gradient.
+        geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
+            geometry used for SCF.
+        basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis
+            used for SCF.
+        aux_basis_fingerprint: Optional SHA-256 fingerprint of the SCF
+            auxiliary basis.
+        geometry_basis_fingerprint: Optional SHA-256 fingerprint binding
+            molecular geometry and orbital basis.
+        electronic_embedding_fingerprint: Optional SHA-256 fingerprint
+            capturing the electronic point-charge field independent of
+            ``include_nuc_mm``.
+        core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding the
+            one-electron overlap, kinetic, and nuclear attraction matrices.
+        eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
+            propagated from the SCF `RIIntegrals` container.
     """
 
     converged: bool
@@ -198,6 +223,13 @@ class RHFResult:
     backend_used: RHFResolvedBackend
     gemm_info: tuple[GemmInfo, ...]
     max_diis_error: float
+    geometry_fingerprint: str | None = None
+    basis_fingerprint: str | None = None
+    aux_basis_fingerprint: str | None = None
+    geometry_basis_fingerprint: str | None = None
+    electronic_embedding_fingerprint: str | None = None
+    core_hamiltonian_fingerprint: str | None = None
+    eri_schwarz_tol: float | None = None
 
 
 def _build_exchange_half(
@@ -226,7 +258,25 @@ def _build_exchange_half(
         if gemm_backend == "ozaki"
         else c_occ
     )
-    ht_cap = max(1, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao))
+    if gemm_backend == "ozaki":
+        host = ensure_ozaki_available(workspace=config.ozaki_workspace_bytes)
+        eff_budget = ozaki_effective_budget(
+            config.ozaki_workspace_bytes,
+            host.recommended_bytes,
+        )
+        ht_cap = max(
+            1,
+            _half_transform_block(
+                n_ao,
+                n_occ,
+                n_aux,
+                budget=eff_budget,
+                prefix=config.ozaki_target_prefix,
+                host_cap_bytes=_RHF_HOST_BUFFER_CAP_BYTES,
+            ),
+        )
+    else:
+        ht_cap = max(1, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao))
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
@@ -316,7 +366,23 @@ def _build_exchange_half_from_density_ozaki(
     n_aux, n_ao, _ = b_tensor.shape
     if not np.any(density):
         return np.zeros((n_ao, n_ao), dtype=np.float64), []
-    p_blk = max(1, min(n_aux, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 16 * n_ao * n_ao)))
+    host = ensure_ozaki_available(workspace=config.ozaki_workspace_bytes)
+    eff_budget = ozaki_effective_budget(
+        config.ozaki_workspace_bytes,
+        host.recommended_bytes,
+    )
+    p_blk = _density_exchange_block(
+        n_ao,
+        n_aux,
+        budget=eff_budget,
+        prefix=config.ozaki_target_prefix,
+        host_cap_bytes=_RHF_HOST_BUFFER_CAP_BYTES,
+    )
+    if p_blk < 1:
+        return (
+            _build_exchange_half_from_density(b_tensor, density),
+            [GemmInfo("blas", "exceeds ozaki workspace", blas=blas_provider())],
+        )
     k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
     d_c = np.ascontiguousarray(density, dtype=np.float64)
     infos: list[GemmInfo] = []
@@ -771,7 +837,12 @@ def run_rhf(
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_occ ({n_occ})"
         raise ValueError(msg)
     backend, (p_blk,) = plan_exchange(
-        cfg, n_ao, n_aux, (n_occ,), extra_factors=integrals.b_tensor_mp2
+        cfg,
+        n_ao,
+        n_aux,
+        (n_occ,),
+        extra_factors=integrals.b_tensor_mp2,
+        has_initial_density=initial_density is not None,
     )
     automatic = cfg.backend == "auto"
     if automatic:
@@ -892,6 +963,23 @@ def run_rhf(
     # Keep e_elec and e_tot from the consistent (density, fock(density)) pair so
     # the returned energy stays variationally accurate to second order.
     eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    geom_fp = getattr(integrals, "geometry_fingerprint", None)
+    basis_fp = getattr(integrals, "basis_fingerprint", None)
+    aux_fp = getattr(integrals, "aux_basis_fingerprint", None)
+    geom_basis_fp = getattr(integrals, "geometry_basis_fingerprint", None)
+    emb_fp = getattr(integrals, "electronic_embedding_fingerprint", None)
+    if emb_fp is None:
+        emb_fp = compute_electronic_embedding_fingerprint(
+            getattr(integrals, "point_charges", None)
+        )
+    hcore_fp = getattr(integrals, "core_hamiltonian_fingerprint", None)
+    if hcore_fp is None:
+        hcore_fp = compute_core_hamiltonian_fingerprint(
+            integrals.overlap,
+            integrals.kinetic,
+            integrals.nuclear,
+        )
+    eri_s_tol = getattr(integrals, "eri_schwarz_tol", None)
     return RHFResult(
         converged=converged,
         iterations=iterations,
@@ -908,6 +996,13 @@ def run_rhf(
         backend_used="cpu" if automatic and not gemm_infos else cfg.backend,
         gemm_info=tuple(gemm_infos),
         max_diis_error=max_err,
+        geometry_fingerprint=geom_fp,
+        basis_fingerprint=basis_fp,
+        aux_basis_fingerprint=aux_fp,
+        geometry_basis_fingerprint=geom_basis_fp,
+        electronic_embedding_fingerprint=emb_fp,
+        core_hamiltonian_fingerprint=hcore_fp,
+        eri_schwarz_tol=eri_s_tol,
     )
 
 

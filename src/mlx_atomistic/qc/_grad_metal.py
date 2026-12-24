@@ -25,6 +25,7 @@ from mlx_atomistic.qc._eri_metal import (
     _fp32_safe_exponents,
     _scaled_coulomb_r_hat_f64,
     _tuv_degrees,
+    apply_eri_3c_schwarz_mask,
     compute_eri_3c_metal,
 )
 from mlx_atomistic.qc._gto_grad_kernels import (
@@ -1627,6 +1628,7 @@ def contract_eri_3c_gradient_metal(
     gamma_3c: np.ndarray,
     *,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 0.0,
     n_atoms: int | None = None,
     chunk_bytes: int | None = None,
 ) -> np.ndarray:
@@ -1646,6 +1648,10 @@ def contract_eri_3c_gradient_metal(
             the last two axes.
         pair_screen_tol: Primitive-pair screening threshold. Defaults to
             ``1e-15``. Set to ``0.0`` to disable screening.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold.
+            When positive, zeros entries of ``gamma_3c`` whose subshell-triple
+            Schwarz bound ``Q_ab * Q_P`` falls strictly below ``schwarz_tol``
+            to match the screened energy tensor. Defaults to ``0.0``.
         n_atoms: Optional atom count. Inferred from ``basis`` and ``aux_basis``
             when omitted.
         chunk_bytes: Optional maximum transient Metal buffer budget per chunk in
@@ -1681,6 +1687,7 @@ def contract_eri_3c_gradient_metal(
     if not math.isfinite(screen_tol) or screen_tol < 0.0:
         msg = f"pair_screen_tol must be finite and nonnegative, got {screen_tol!r}"
         raise ValueError(msg)
+    s_tol = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
     chunk_raw = _DEFAULT_GRAD_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
     if isinstance(chunk_raw, bool) or not isinstance(chunk_raw, (int, np.integer)):
         msg = f"chunk_bytes must be a positive integer, got {chunk_raw!r}"
@@ -1697,6 +1704,14 @@ def contract_eri_3c_gradient_metal(
         msg = f"gamma_3c must have shape {(n_aux, n_ao, n_ao)}, got {g3.shape}"
         raise ValueError(msg)
     _check_finite_array(g3, "gamma_3c")
+    if s_tol > 0.0:
+        g3 = apply_eri_3c_schwarz_mask(
+            g3,
+            basis,
+            aux_basis,
+            schwarz_tol=s_tol,
+            in_place=False,
+        )
 
     n_at = _resolve_n_atoms((basis, aux_basis), n_atoms)
     grad = np.zeros((n_at, 3), dtype=np.float64)

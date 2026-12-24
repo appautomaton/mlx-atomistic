@@ -776,11 +776,13 @@ def run_riump2_os_mlx_fp32(
 
         for stripe in stripes_a:
             b_a_stripe: dict[int, tuple[mx.array, int]] = {}
+            lhs_unbilled: dict[int, int] = {}
             t_up = time.perf_counter()
             for ib in stripe:
                 i0, i1 = ranges_a[ib]
-                buf, pm, _ = _upload_fp32_block(b_iap_a, i0, i1, n_va)
+                buf, pm, i_bytes = _upload_fp32_block(b_iap_a, i0, i1, n_va)
                 b_a_stripe[ib] = (buf, pm)
+                lhs_unbilled[ib] = i_bytes
             mx.eval(*(buf for buf, _ in b_a_stripe.values()))
             prepack_s += time.perf_counter() - t_up
             _record_memory_peak(profile)
@@ -839,7 +841,8 @@ def run_riump2_os_mlx_fp32(
                         j0=j0,
                         use_u64=False,
                     )
-                    pending.append((partials, int(i_flat.nbytes), j_copy_bytes))
+                    i_copy_bytes = lhs_unbilled.pop(ib, 0)
+                    pending.append((partials, int(i_flat.nbytes), i_copy_bytes + j_copy_bytes))
                     del i_flat
                     j_copy_bytes = 0
                     if len(pending) >= _FP32_BATCH_BLOCKS:
@@ -1076,6 +1079,9 @@ def run_riump2_os_ozaki_metal(
                     planes=target_prefix,
                     column=False,
                 )
+            lhs_unbilled_oz: dict[int, int] = {
+                ib: packed_lhs[ib].upload_bytes for ib in stripe
+            }
             prepack_s += time.perf_counter() - t_pack
             _record_memory_peak(profile)
 
@@ -1164,6 +1170,7 @@ def run_riump2_os_ozaki_metal(
                     scratch_bytes = (
                         pair_prefix * (pm * depth + depth * pn + pm * pn) + 8 * pm * pn
                     )
+                    i_copy_bytes = lhs_unbilled_oz.pop(ib, 0)
                     gemm_infos.append(
                         GemmInfo(
                             "gpu",
@@ -1172,7 +1179,7 @@ def run_riump2_os_ozaki_metal(
                             slabs=1,
                             tiles=1,
                             peak_bytes=scratch_bytes,
-                            copy_bytes=j_copy_bytes + int(partials.nbytes),
+                            copy_bytes=i_copy_bytes + j_copy_bytes + int(partials.nbytes),
                         )
                     )
                     j_copy_bytes = 0
