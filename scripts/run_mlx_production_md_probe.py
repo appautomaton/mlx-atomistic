@@ -460,7 +460,7 @@ def _platform_readiness_metadata() -> dict[str, Any]:
 
 def _probe_command(candidate_path: Path, out_path: Path) -> str:
     return (
-        "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python "
+        "uv run python "
         f"scripts/run_mlx_production_md_probe.py --candidate {candidate_path} --out {out_path}"
     )
 

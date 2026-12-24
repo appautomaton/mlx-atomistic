@@ -29,7 +29,7 @@
       "role": "non_regression",
       "neighbor_backend": "mlx_interaction32",
       "features": ["protein", "tip3p", "pme", "constraints"],
-      "preparation_command": "uv run --with openmm python scripts/prepare_openmm_dhfr_explicit.py --case 5dfr --json"
+      "preparation_command": "python3 scripts/run_ref.py scripts/prepare_openmm_dhfr_explicit.py --case 5dfr --json"
     },
     {
       "id": "jac-23k-pme",
@@ -40,7 +40,7 @@
       "role": "scaling",
       "neighbor_backend": "mlx_interaction32",
       "features": ["protein", "tip3p", "pme", "charged_system", "constraints"],
-      "preparation_command": "uv run --with openmm python scripts/run_charged_pme_parity.py --mlx-prepared results/larger-system-scaling/jac-1x-modern/prepared --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --replicas 1,1,1 --platform Reference --out results/larger-system-scaling/jac-1x-modern/parity"
+      "preparation_command": "python3 scripts/run_ref.py scripts/run_charged_pme_parity.py --mlx-prepared results/larger-system-scaling/jac-1x-modern/prepared --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop --amber-coordinates results/inputs/Amber20_Benchmark_Suite/PME/Coordinates/JAC.inpcrd --replicas 1,1,1 --platform Reference --out results/larger-system-scaling/jac-1x-modern/parity"
     },
     {
       "id": "jac-47k-pme",
@@ -95,7 +95,7 @@
       "role": "reference",
       "neighbor_backend": "mlx_interaction32",
       "features": ["protein", "lipid", "tip3p", "pme", "constraints", "large_system"],
-      "preparation_command": "uv run --with openmm python scripts/prepare_openmm_dhfr_explicit.py --case apoa1 --json"
+      "preparation_command": "python3 scripts/run_ref.py scripts/prepare_openmm_dhfr_explicit.py --case apoa1 --json"
     },
     {
       "id": "gpcrmd-729-pme",
@@ -106,7 +106,7 @@
       "role": "coverage",
       "neighbor_backend": "mlx_interaction32",
       "features": ["charmm", "protein", "lipid", "ligand", "tip3p", "pme", "constraints", "restart"],
-      "preparation_command": "uv run --with openmm python scripts/run_gpcrmd_pme_parity.py --source-manifest results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 --mlx-prepared results/gpcrmd-pme-runtime-closure/prepared --platform Reference --out results/gpcrmd-pme-runtime-closure/parity"
+      "preparation_command": "python3 scripts/run_ref.py scripts/run_gpcrmd_pme_parity.py --source-manifest results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 --mlx-prepared results/gpcrmd-pme-runtime-closure/prepared --platform Reference --out results/gpcrmd-pme-runtime-closure/parity"
     }
   ]
 }

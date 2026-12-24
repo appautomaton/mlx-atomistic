@@ -1,0 +1,618 @@
+"""Micro-fixture regression tests for Phase 1 SSD write-reduction changes."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import stat
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from mlx_atomistic.benchmarks import dhfr_npt, dhfr_npt_runtime, md_performance
+from mlx_atomistic.enhanced_sampling import bundles
+from mlx_atomistic.io import ScalarLogReporter, StreamingDCDReporter, read_dcd_frames
+from mlx_atomistic.md import ReporterEvent
+from mlx_atomistic.prep.cli import main as cli_main
+from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
+from mlx_atomistic.prep.runner import _artifact_from_prepared_system, run_mlx
+
+
+def _load_sync_site_docs():
+    """Load scripts/sync_site_docs.py without requiring scripts/ on sys.path."""
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "sync_site_docs.py"
+    spec = importlib.util.spec_from_file_location("_sync_site_docs_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_gen_api_docs(monkeypatch: pytest.MonkeyPatch):
+    """Load scripts/gen_api_docs.py without requiring optional griffe in test env."""
+
+    if "griffe" not in sys.modules:
+        fake_griffe = types.SimpleNamespace(
+            DocstringSectionKind=types.SimpleNamespace(
+                text="text",
+                parameters="parameters",
+                returns="returns",
+                raises="raises",
+                examples="examples",
+                attributes="attributes",
+            ),
+            ParameterKind=types.SimpleNamespace(
+                positional_only="pos_only",
+                positional_or_keyword="pos_kw",
+                var_positional="var_pos",
+                keyword_only="kw_only",
+                var_keyword="var_kw",
+            ),
+            Parser=types.SimpleNamespace(google="google"),
+        )
+        monkeypatch.setitem(sys.modules, "griffe", fake_griffe)
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "gen_api_docs.py"
+    spec = importlib.util.spec_from_file_location("_gen_api_docs_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sample_diag_event(step: int) -> ReporterEvent:
+    from types import SimpleNamespace
+
+    state = SimpleNamespace(
+        positions=np.zeros((2, 3), dtype=np.float32),
+        velocities=np.zeros((2, 3), dtype=np.float32),
+        masses=np.ones((2,), dtype=np.float32),
+        forces=np.zeros((2, 3), dtype=np.float32),
+        step=step,
+        time=0.001 * step,
+    )
+    return ReporterEvent(
+        event_type="diagnostic",
+        step=step,
+        time=0.001 * step,
+        state=state,  # type: ignore[arg-type]
+        ensemble="NVT",
+        potential_energy=-1.0,
+        kinetic_energy=0.5,
+        total_energy=-0.5,
+        temperature=300.0,
+        pressure=None,
+        cell=None,
+        pair_count=1,
+        rebuild_count=1,
+        constraint_max_error=0.0,
+    )
+
+
+def test_sync_site_docs_idempotent_zero_mtime_and_orphan_pruning(tmp_path: Path) -> None:
+    """Second run writes zero bytes, preserves non-.md files, and rejects symlinks."""
+
+    sync_site_docs = _load_sync_site_docs()
+    unrelated = tmp_path / "custom" / "keep.md"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_text("keep me\n", encoding="utf-8")
+    unrelated_mtime = unrelated.stat().st_mtime_ns
+
+    expected = {
+        tmp_path / "overview.md": "# Overview\n",
+        tmp_path / "mm" / "page.md": "# Page\n",
+        tmp_path / "benchmarks" / "index.md": "# Benchmarks\n",
+    }
+    updated1, pruned1 = sync_site_docs._write_pages(expected, out_dir=tmp_path)
+    assert updated1 == 3
+    assert pruned1 == 0
+
+    mtimes1 = {path: path.stat().st_mtime_ns for path in expected}
+    orphan = tmp_path / "mm" / "stale" / "orphan.md"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_text("stale\n", encoding="utf-8")
+    notes = tmp_path / "mm" / "notes.txt"
+    notes.write_text("keep notes\n", encoding="utf-8")
+
+    updated2, pruned2 = sync_site_docs._write_pages(expected, out_dir=tmp_path)
+    assert updated2 == 0
+    assert pruned2 == 1
+    assert not orphan.exists()
+    assert not orphan.parent.exists()
+    assert notes.read_text(encoding="utf-8") == "keep notes\n"
+    assert unrelated.exists()
+    assert unrelated.stat().st_mtime_ns == unrelated_mtime
+    assert {path: path.stat().st_mtime_ns for path in expected} == mtimes1
+
+    outside = tmp_path / "outside_real.md"
+    outside.write_text("keep outside\n", encoding="utf-8")
+    sym = tmp_path / "mm" / "orphan.md"
+    sym.symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symlink"):
+        sync_site_docs._write_pages(expected, out_dir=tmp_path)
+    assert outside.read_text(encoding="utf-8") == "keep outside\n"
+    sym.unlink()
+
+
+def test_gen_api_docs_idempotent_zero_mtime_and_orphan_pruning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Second run writes zero bytes, preserves non-.md files, and rejects symlinks."""
+
+    gen_api_docs = _load_gen_api_docs(monkeypatch)
+    out_dir = tmp_path / "api"
+    expected = {
+        out_dir / "index.md": "# API\n",
+        out_dir / "core.md": "# Core\n",
+    }
+    updated1, pruned1 = gen_api_docs._sync_generated_tree(out_dir, expected)
+    assert updated1 == 2
+    assert pruned1 == 0
+
+    mtimes1 = {path: path.stat().st_mtime_ns for path in expected}
+    orphan = out_dir / "old" / "removed.md"
+    orphan.parent.mkdir(parents=True)
+    orphan.write_text("old\n", encoding="utf-8")
+    notes = out_dir / "notes.txt"
+    notes.write_text("keep notes\n", encoding="utf-8")
+
+    updated2, pruned2 = gen_api_docs._sync_generated_tree(out_dir, expected)
+    assert updated2 == 0
+    assert pruned2 == 1
+    assert not orphan.exists()
+    assert not orphan.parent.exists()
+    assert notes.read_text(encoding="utf-8") == "keep notes\n"
+    assert {path: path.stat().st_mtime_ns for path in expected} == mtimes1
+
+    outside = tmp_path / "outside_api.md"
+    outside.write_text("keep outside\n", encoding="utf-8")
+    sym = out_dir / "orphan.md"
+    sym.symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symlink"):
+        gen_api_docs._sync_generated_tree(out_dir, expected)
+    assert outside.read_text(encoding="utf-8") == "keep outside\n"
+    sym.unlink()
+
+
+def test_md_performance_run_atp_case_pure_ram(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """run_atp_case runs strictly in memory with zero TemporaryDirectory or NPZ writes."""
+
+    import tempfile
+
+    import mlx_atomistic.prep.runner as runner_mod
+
+    prepared = synthetic_prepared_system()
+
+    def _forbid_tmpdir(*args, **kwargs):
+        raise AssertionError("run_atp_case must not create a TemporaryDirectory")
+
+    save_calls: list[Path] = []
+    orig_save = runner_mod.save_npz_trajectory
+
+    def _spy_save(path, *args, **kwargs):
+        save_calls.append(Path(path))
+        return orig_save(path, *args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", _forbid_tmpdir)
+    monkeypatch.setattr(runner_mod, "save_npz_trajectory", _spy_save)
+
+    res = md_performance.run_atp_case(
+        prepared=prepared,
+        steps=2,
+        dt=0.001,
+        sample_interval=1,
+        diagnostic_interval=1,
+        constraint_max_iterations=4,
+        require_production=False,
+    )
+    assert save_calls == []
+    assert res.finite is True
+    assert res.frames == 3
+    assert res.timing_boundary == "pure_compute_in_memory"
+    assert res.timing_schema_version == "v2"
+    assert not hasattr(res, "persisted_io_wall_s")
+
+    from dataclasses import replace
+
+    # _artifact_from_prepared_system must validate and normalize compatibility_report.
+    art = _artifact_from_prepared_system(prepared, require_production=False)
+    assert "compatibility_report" in art.metadata
+    bad = replace(prepared, symbols=np.array(["H"], dtype=object))
+    with pytest.raises(ValueError, match="symbols"):
+        _artifact_from_prepared_system(bad, require_production=False)
+
+
+def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path: Path) -> None:
+    """Preserve legacy implicit NPZ while supporting opt-out streaming beside outputs."""
+
+    prepared = synthetic_prepared_system()
+    legacy_dir = tmp_path / "legacy_prep"
+    save_prepared_system(prepared, legacy_dir)
+    run_mlx(
+        legacy_dir,
+        steps=2,
+        sample_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    assert (legacy_dir / "trajectory.npz").exists()
+
+    ro_dir = tmp_path / "ro_prep"
+    save_prepared_system(prepared, ro_dir)
+    os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+    out_dir = tmp_path / "stream_out"
+    dcd_path = out_dir / "traj.dcd"
+    try:
+        run_mlx(
+            ro_dir,
+            save_npz=False,
+            retain_sampled_frames=False,
+            dcd_out=dcd_path,
+            steps=2,
+            sample_interval=1,
+            temperature=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+    finally:
+        os.chmod(ro_dir, stat.S_IRWXU)
+
+    assert not (ro_dir / "trajectory.npz").exists()
+    assert not (ro_dir / "view.pdb").exists()
+    assert (out_dir / "view.pdb").exists()
+    dcd = read_dcd_frames(dcd_path)
+    assert dcd.n_frames == 3
+
+    # Aliased outputs must fail closed before truncating an existing file.
+    conflict = tmp_path / "existing.bin"
+    conflict.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="conflicts with"):
+        run_mlx(
+            legacy_dir,
+            out=conflict,
+            dcd_out=conflict,
+            steps=1,
+            sample_interval=1,
+            temperature=0.0,
+            minimize_steps=0,
+            equilibration_steps=0,
+        )
+    assert conflict.read_bytes() == b"keep"
+
+    with pytest.raises(ValueError, match="save_npz=False"):
+        run_mlx(legacy_dir, out=tmp_path / "nope.npz", save_npz=False, steps=1)
+
+    # out=resume_checkpoint and topology_out=resume_checkpoint must fail before mutation.
+    ckpt_guard = tmp_path / "resume_guard.npz"
+    ckpt_guard.write_bytes(b"preserve-checkpoint")
+    for kwargs in (
+        {"out": ckpt_guard, "resume_checkpoint": ckpt_guard},
+        {"topology_out": ckpt_guard, "resume_checkpoint": ckpt_guard, "save_npz": False},
+    ):
+        with pytest.raises(ValueError, match="resume_checkpoint"):
+            run_mlx(
+                legacy_dir,
+                steps=1,
+                sample_interval=1,
+                temperature=0.0,
+                minimize_steps=0,
+                equilibration_steps=0,
+                **kwargs,
+            )
+    assert ckpt_guard.read_bytes() == b"preserve-checkpoint"
+
+    # Direct --no-npz must not overwrite input prepared_system.json.
+    prep_json = legacy_dir / "prepared_system.json"
+    orig_json_bytes = prep_json.read_bytes()
+    with pytest.raises(ValueError, match="protected input"):
+        cli_main(
+            [
+                "run",
+                str(legacy_dir),
+                "--allow-nonproduction",
+                "--no-npz",
+                "--dcd-out",
+                str(prep_json),
+                "--steps",
+                "1",
+            ]
+        )
+    assert prep_json.read_bytes() == orig_json_bytes
+
+    # Staged dcd_out must not collide with equilibrated_prepared/prepared_system.npz.
+    staged_collide = tmp_path / "staged_collide"
+    with pytest.raises(ValueError, match="equilibrated_prepared_npz"):
+        cli_main(
+            [
+                "run",
+                str(legacy_dir),
+                "--out",
+                str(staged_collide),
+                "--staged",
+                "--allow-nonproduction",
+                "--dcd-out",
+                str(staged_collide / "equilibrated_prepared" / "prepared_system.npz"),
+                "--minimize-steps",
+                "0",
+                "--heat-steps",
+                "0",
+                "--equil-steps",
+                "1",
+                "--steps",
+                "1",
+            ]
+        )
+    assert not staged_collide.exists()
+
+
+def test_cli_no_npz_and_no_equilibrated_prepared(tmp_path: Path, capsys) -> None:
+    """CLI streaming opt-outs skip NPZ and equilibrated_prepared directory creation."""
+
+    prep_dir = tmp_path / "prep"
+    save_prepared_system(synthetic_prepared_system(), prep_dir)
+
+    # Direct --no-npz requires an explicit sink.
+    with pytest.raises(ValueError, match="at least one output sink"):
+        cli_main(["run", str(prep_dir), "--no-npz", "--allow-nonproduction", "--steps", "2"])
+
+    direct_out = tmp_path / "direct_stream"
+    dcd_direct = direct_out / "stream.dcd"
+    log_direct = direct_out / "thermo.csv"
+    rc = cli_main(
+        [
+            "--json",
+            "run",
+            str(prep_dir),
+            "--allow-nonproduction",
+            "--no-npz",
+            "--dcd-out",
+            str(dcd_direct),
+            "--thermo-log-out",
+            str(log_direct),
+            "--dcd-flush-interval",
+            "4",
+            "--log-flush-interval",
+            "4",
+            "--steps",
+            "2",
+            "--sample-interval",
+            "1",
+            "--diagnostic-interval",
+            "1",
+            "--temperature",
+            "0.0",
+        ]
+    )
+    assert rc == 0
+    direct_info = json.loads(capsys.readouterr().out)
+    assert direct_info["out"] is None
+    assert not (direct_out / "trajectory.npz").exists()
+    assert read_dcd_frames(dcd_direct).n_frames == 3
+    assert log_direct.exists()
+
+    staged_out = tmp_path / "staged_stream"
+    rc = cli_main(
+        [
+            "--json",
+            "run",
+            str(prep_dir),
+            "--out",
+            str(staged_out),
+            "--staged",
+            "--allow-nonproduction",
+            "--no-npz",
+            "--no-equilibrated-prepared",
+            "--dcd-flush-interval",
+            "4",
+            "--log-flush-interval",
+            "4",
+            "--minimize-steps",
+            "0",
+            "--heat-steps",
+            "0",
+            "--equil-steps",
+            "2",
+            "--steps",
+            "4",
+            "--sample-interval",
+            "2",
+            "--diagnostic-interval",
+            "2",
+            "--temperature",
+            "0.0",
+        ]
+    )
+    assert rc == 0
+    staged_info = json.loads(capsys.readouterr().out)
+    assert staged_info["trajectory_npz"] is None
+    assert staged_info["equilibrated_prepared_dir"] is None
+    assert not (staged_out / "production.npz").exists()
+    assert not (staged_out / "equilibrated_prepared").exists()
+    assert read_dcd_frames(staged_info["dcd_out"]).n_frames == 3
+    assert Path(staged_info["thermo_log_out"]).exists()
+
+
+def test_library_fsync_routes_through_fsync_descriptor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All three library atomic writers route fsync through _fsync_descriptor."""
+
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        bundles,
+        "_fsync_descriptor",
+        lambda fd: calls.append("bundles"),
+    )
+    monkeypatch.setattr(
+        dhfr_npt,
+        "_fsync_descriptor",
+        lambda fd: calls.append("dhfr_npt"),
+    )
+    monkeypatch.setattr(
+        dhfr_npt_runtime,
+        "_fsync_descriptor",
+        lambda fd: calls.append("dhfr_npt_runtime"),
+    )
+    monkeypatch.setattr(dhfr_npt, "validate_stage_report", lambda report: None)
+
+    bundles._atomic_write_json(tmp_path / "b.json", {"ok": True})
+    dhfr_npt.write_stage_report_atomic(tmp_path / "s.json", {"ok": True})
+    dhfr_npt_runtime.atomic_write_json(tmp_path / "r.json", {"ok": True})
+    assert calls == ["bundles", "dhfr_npt", "dhfr_npt_runtime"]
+
+
+def test_streaming_reporters_batch_writes_and_sync_headers(tmp_path: Path) -> None:
+    """StreamingDCDReporter packs each frame into one write and keeps NSET exact."""
+
+    dcd_path = tmp_path / "batched.dcd"
+    write_sizes: list[int] = []
+
+    class _CountingHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def write(self, data):
+            write_sizes.append(len(data))
+            return self._inner.write(data)
+
+        def seek(self, *args, **kwargs):
+            return self._inner.seek(*args, **kwargs)
+
+        def flush(self):
+            return self._inner.flush()
+
+        def close(self):
+            return self._inner.close()
+
+    coords = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        StreamingDCDReporter(dcd_path, dt=0.001, flush_interval=8) as reporter,
+    ):
+        reporter.write_frame(coords, step=0)
+        assert reporter._handle is not None
+        reporter._handle = _CountingHandle(reporter._handle)  # type: ignore[assignment]
+        write_sizes.clear()
+        reporter.write_frame(coords + 0.1, step=1)
+        # Single packed write for all 3 axis Fortran records (no header seek-back).
+        assert len(write_sizes) == 1
+        reporter.write_frame(coords + 0.2, step=2)
+        assert len(write_sizes) == 2
+        reporter.flush()
+        assert read_dcd_frames(dcd_path).n_frames == 3
+        reporter.write_frame(coords + 0.3, step=3)
+        raise RuntimeError("boom")
+
+    assert read_dcd_frames(dcd_path).n_frames == 4
+
+    csv_path = tmp_path / "batched.csv"
+    with ScalarLogReporter(csv_path, flush_interval=4) as log_rep:
+        log_rep(_sample_diag_event(0))
+        log_rep(_sample_diag_event(1))
+        assert log_rep.record_count == 2
+        log_rep.flush()
+    lines = csv_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 3
+
+
+def test_custom_prepared_json_is_protected_from_overwrite(tmp_path: Path) -> None:
+    """Custom-named prepared JSON inputs and their NPZ arrays stay protected."""
+
+    custom_dir = tmp_path / "custom_prep"
+    save_prepared_system(synthetic_prepared_system(), custom_dir)
+    custom_json = custom_dir / "custom-metadata.json"
+    (custom_dir / "prepared_system.json").rename(custom_json)
+    prep_npz = custom_dir / "prepared_system.npz"
+    orig_json_bytes = custom_json.read_bytes()
+    orig_npz_bytes = prep_npz.read_bytes()
+
+    with pytest.raises(ValueError, match="protected input"):
+        run_mlx(
+            custom_json,
+            dcd_out=custom_json,
+            save_npz=False,
+            steps=1,
+            sample_interval=1,
+            diagnostic_interval=1,
+            minimize_steps=0,
+            equilibration_steps=0,
+            temperature=0.0,
+            require_production=False,
+        )
+    assert custom_json.read_bytes() == orig_json_bytes
+
+    with pytest.raises(ValueError, match="protected input"):
+        run_mlx(
+            custom_json,
+            dcd_out=prep_npz,
+            save_npz=False,
+            steps=1,
+            sample_interval=1,
+            diagnostic_interval=1,
+            minimize_steps=0,
+            equilibration_steps=0,
+            temperature=0.0,
+            require_production=False,
+        )
+    assert prep_npz.read_bytes() == orig_npz_bytes
+
+    staged_custom = tmp_path / "staged_custom"
+    with pytest.raises(ValueError, match="protected input"):
+        cli_main(
+            [
+                "run",
+                str(custom_json),
+                "--out",
+                str(staged_custom),
+                "--staged",
+                "--allow-nonproduction",
+                "--dcd-out",
+                str(custom_json),
+                "--minimize-steps",
+                "0",
+                "--heat-steps",
+                "0",
+                "--equil-steps",
+                "1",
+                "--steps",
+                "1",
+            ]
+        )
+    assert custom_json.read_bytes() == orig_json_bytes
+    assert not staged_custom.exists()
+
+
+def test_atomic_savez_compressed_uses_unique_temp_name(tmp_path: Path) -> None:
+    """Saving trajectory.npz must not clobber a DCD named .trajectory.npz.tmp."""
+
+    prep_dir = tmp_path / "prep_atomic"
+    save_prepared_system(synthetic_prepared_system(), prep_dir)
+    out_dir = tmp_path / "out_atomic"
+    npz_out = out_dir / "trajectory.npz"
+    dcd_out = out_dir / ".trajectory.npz.tmp"
+
+    run_mlx(
+        prep_dir,
+        out=npz_out,
+        dcd_out=dcd_out,
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        minimize_steps=0,
+        equilibration_steps=0,
+        temperature=0.0,
+        require_production=False,
+    )
+    assert npz_out.exists()
+    assert dcd_out.exists()
+    assert read_dcd_frames(dcd_out).n_frames == 3

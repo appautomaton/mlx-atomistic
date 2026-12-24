@@ -11,6 +11,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from mlx_atomistic._artifact_identity import _fsync_descriptor
+
 CONTRACT_SCHEMA = "mlx-atomistic.dhfr-npt-validation-contract.v1"
 STAGE_REPORT_SCHEMA = "mlx-atomistic.dhfr-npt-stage-report.v1"
 FINAL_REPORT_SCHEMA = "mlx-atomistic.dhfr-npt-final-report.v1"
@@ -376,7 +378,7 @@ def write_stage_report_atomic(path: str | Path, report: Mapping[str, Any]) -> No
             handle.write(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
             handle.write("\n")
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno())
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)

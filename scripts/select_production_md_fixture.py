@@ -60,13 +60,13 @@ def build_candidate_record(
             "source_path": _display_path(resolved_cache, root),
             "source_kind": "ignored_local_cache" if resolved_cache.exists() else "external",
             "source_reproduction_command": (
-                "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python "
+                "uv run python "
                 "scripts/select_production_md_fixture.py --out "
                 ".agent/work/production-md-readiness-fixture-probe/evidence/"
                 "candidate-fixture.json"
             ),
             "prep_reproduction_command": (
-                "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run "
+                "uv run "
                 "mlx_atomistic.prep Python API gpcrmd-import --cache "
                 f"{_display_path(resolved_cache, root)} --out <ignored-output-dir> --json"
             ),

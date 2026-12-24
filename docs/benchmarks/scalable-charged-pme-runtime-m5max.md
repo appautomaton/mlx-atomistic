@@ -243,7 +243,7 @@ uv run python \
   --background-policy uniform_neutralizing_plasma \
   --out results/scalable-charged-pme-runtime/jac-2x2x1/prepared
 
-uv run --with openmm python \
+python3 scripts/run_ref.py \
   scripts/run_charged_pme_parity.py \
   --mlx-prepared results/scalable-charged-pme-runtime/jac-2x2x1/prepared \
   --amber-prmtop results/inputs/Amber20_Benchmark_Suite/PME/Topologies/JAC.prmtop \

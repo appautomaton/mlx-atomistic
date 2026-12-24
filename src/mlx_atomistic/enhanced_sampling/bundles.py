@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from mlx_atomistic._artifact_identity import _fsync_descriptor
 from mlx_atomistic.enhanced_sampling.mbar import MBARResult, PMF2DResult
 from mlx_atomistic.enhanced_sampling.metadynamics import MetadynamicsResult
 from mlx_atomistic.io import _atomic_savez_compressed
@@ -40,7 +40,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         with temporary.open("w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno())
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)

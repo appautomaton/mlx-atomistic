@@ -6,7 +6,6 @@ import argparse
 import csv
 import json
 import resource
-import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -23,7 +22,7 @@ from mlx_atomistic.benchmarks import (
 )
 from mlx_atomistic.benchmarks._paths import SAME_WORKLOAD_OUTPUT_ROOT
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
-from mlx_atomistic.io import load_npz_trajectory
+from mlx_atomistic.io import trajectory_record_from_result
 from mlx_atomistic.md import (
     RUNTIME_SYNC_REASONS,
     LangevinThermostat,
@@ -108,6 +107,8 @@ class MDPerformanceResult:
     runtime_materialization_reason_wall_s: dict[str, float] = field(default_factory=dict)
     policy_evidence: str = ""
     policy_blocker: str | None = None
+    timing_boundary: str = "pure_compute_in_memory"
+    timing_schema_version: str = "v2"
 
     def to_dict(self) -> dict:
         """Return a JSON- and CSV-safe row."""
@@ -146,7 +147,7 @@ def _finite_result(result) -> bool:
         np.asarray(result.temperature),
         np.asarray(result.constraint_max_error),
     ]
-    return all(bool(np.all(np.isfinite(array))) for array in arrays)
+    return all(array.size > 0 and bool(np.all(np.isfinite(array))) for array in arrays)
 
 
 def _candidate_waste(
@@ -605,40 +606,79 @@ def run_batched_synthetic_case(
 
 def run_atp_case(
     *,
-    prepared: Path,
+    prepared: Path | object,
     steps: int,
     dt: float,
     sample_interval: int,
     diagnostic_interval: int,
     constraint_max_iterations: int,
+    require_production: bool = True,
 ) -> MDPerformanceResult:
-    """Run the prepared ATP-pocket benchmark through mlx_atomistic.prep."""
+    """Run the prepared ATP-pocket benchmark through mlx_atomistic.prep in memory."""
 
+    from mlx_atomistic.prep.io import load_prepared_system
     from mlx_atomistic.prep.runner import run_mlx
 
-    with tempfile.TemporaryDirectory(prefix="mlx-atp-perf-") as temp_dir:
-        out = Path(temp_dir) / "trajectory.npz"
-        start = perf_counter()
-        run_mlx(
-            prepared,
-            out=out,
-            steps=steps,
-            sample_interval=sample_interval,
-            dt=dt,
-            require_production=True,
-            minimize_steps=0,
-            equilibration_steps=0,
-            constraint_max_iterations=constraint_max_iterations,
-            diagnostic_interval=diagnostic_interval,
-        )
-        wall_s = perf_counter() - start
-        record = load_npz_trajectory(out)
+    if isinstance(prepared, (str, Path)):
+        prepared_system = load_prepared_system(Path(prepared))
+    else:
+        prepared_system = prepared
 
+    start = perf_counter()
+    result = run_mlx(
+        prepared_system,
+        out=None,
+        save_npz=False,
+        steps=steps,
+        sample_interval=sample_interval,
+        dt=dt,
+        require_production=require_production,
+        minimize_steps=0,
+        equilibration_steps=0,
+        constraint_max_iterations=constraint_max_iterations,
+        diagnostic_interval=diagnostic_interval,
+    )
+    mx.eval(
+        result.final_state.positions,
+        result.final_state.velocities,
+        result.final_state.forces,
+        result.sampled_positions,
+        result.total_energy,
+        result.temperature,
+        result.constraint_max_error,
+    )
+    wall_s = perf_counter() - start
+
+    symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
+    cell = getattr(result, "final_cell", None)
+    record = trajectory_record_from_result(
+        result,
+        symbols=symbols,
+        cell=cell,
+    )
+
+    sampled_positions = np.asarray(record.sampled_positions)
     total_energy = np.asarray(record.total_energy, dtype=np.float64)
+    temperature = np.asarray(record.temperature, dtype=np.float64)
+    constraint_max_error = np.asarray(record.constraint_max_error, dtype=np.float64)
+    pair_count = np.asarray(record.pair_count)
+    rebuild_count = np.asarray(record.rebuild_count)
+    if (
+        sampled_positions.ndim != 3
+        or sampled_positions.shape[0] <= 0
+        or total_energy.size <= 0
+        or temperature.size <= 0
+        or constraint_max_error.size <= 0
+        or pair_count.size <= 0
+        or rebuild_count.size <= 0
+    ):
+        msg = "ATP benchmark produced empty simulation diagnostics"
+        raise ValueError(msg)
+
     initial_energy = float(total_energy[0])
     energy_drift = float(total_energy[-1] - initial_energy)
     relative_energy_drift = energy_drift / max(abs(initial_energy), 1e-12)
-    particles = int(record.sampled_positions.shape[1])
+    particles = int(sampled_positions.shape[1])
     simulated_ps = steps * dt
     return MDPerformanceResult(
         case="atp_pocket",
@@ -651,22 +691,23 @@ def run_atp_case(
         wall_s=wall_s,
         steps_per_s=steps / wall_s if wall_s > 0.0 else 0.0,
         ps_per_s=simulated_ps / wall_s if wall_s > 0.0 else 0.0,
-        frames=int(record.sampled_positions.shape[0]),
-        diagnostic_points=int(record.diagnostic_steps.shape[0]),
+        frames=int(sampled_positions.shape[0]),
+        diagnostic_points=int(np.asarray(record.diagnostic_steps).shape[0]),
         backend="artifact_force_terms",
         estimated_dense_bytes=estimate_dense_nonbonded_bytes(particles, components="combined"),
-        final_pair_count=int(record.pair_count[-1]),
-        rebuild_count=int(record.rebuild_count[-1]),
-        max_constraint_error=float(np.max(record.constraint_max_error)),
+        final_pair_count=int(pair_count[-1]),
+        rebuild_count=int(rebuild_count[-1]),
+        max_constraint_error=float(np.max(constraint_max_error)),
         energy_drift=energy_drift,
         relative_energy_drift=relative_energy_drift,
-        mean_temperature=float(np.mean(record.temperature)),
-        final_temperature=float(record.temperature[-1]),
+        mean_temperature=float(np.mean(temperature)),
+        final_temperature=float(temperature[-1]),
         max_rss_mb=_max_rss_mb(),
         finite=bool(
-            np.all(np.isfinite(record.sampled_positions))
-            and np.all(np.isfinite(record.total_energy))
-            and np.all(np.isfinite(record.temperature))
+            np.all(np.isfinite(sampled_positions))
+            and np.all(np.isfinite(total_energy))
+            and np.all(np.isfinite(temperature))
+            and np.all(np.isfinite(constraint_max_error))
         ),
         fixture="atp_pocket",
         atom_count=particles,
@@ -674,7 +715,7 @@ def run_atp_case(
         selected_backend="artifact_force_terms",
         selected_policy="production_mlx",
         selected_representation="artifact_force_terms",
-        compact_pair_count=int(record.pair_count[-1]),
+        compact_pair_count=int(pair_count[-1]),
         sample_interval=sample_interval,
         diagnostic_interval=diagnostic_interval,
         evaluation_interval=25,
@@ -688,9 +729,11 @@ def run_atp_case(
             diagnostic_interval=diagnostic_interval,
             evaluation_interval=25,
         ),
-        materialized_frame_count=int(record.sampled_positions.shape[0]),
-        diagnostic_sync_count=int(record.diagnostic_steps.shape[0]),
+        materialized_frame_count=int(sampled_positions.shape[0]),
+        diagnostic_sync_count=int(np.asarray(record.diagnostic_steps).shape[0]),
         evaluation_sync_count=_evaluation_sync_count(steps=steps, evaluation_interval=25),
+        timing_boundary="pure_compute_in_memory",
+        timing_schema_version="v2",
     )
 
 

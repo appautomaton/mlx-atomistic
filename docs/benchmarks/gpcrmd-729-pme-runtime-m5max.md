@@ -196,7 +196,7 @@ uv run python \
   --out results/gpcrmd-pme-runtime-closure/prepared \
   --report results/gpcrmd-pme-runtime-closure/preparation-report.json
 
-uv run --with openmm python \
+python3 scripts/run_ref.py \
   scripts/run_gpcrmd_pme_parity.py \
   --source-manifest results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json \
   --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 \
