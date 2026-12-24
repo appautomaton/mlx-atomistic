@@ -180,7 +180,7 @@ uv run python -m mlx_atomistic.benchmarks.tip3p_water \
 Prepare ApoA1 through the reference-only OpenMM construction boundary:
 
 ```bash
-uv run --with openmm python scripts/prepare_openmm_dhfr_explicit.py \
+python3 scripts/run_ref.py scripts/prepare_openmm_dhfr_explicit.py \
   --case apoa1 \
   --json
 ```

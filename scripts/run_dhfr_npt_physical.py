@@ -4,11 +4,11 @@ From the repository root, run stages mlx, openmm, then compare in that order.
 Repeat with another --seed for independent trajectories. On macOS bound each
 simulation in a separate process, for example with stage=mlx or stage=openmm::
 
-    uv run --no-sync --with openmm==8.5.1 python scripts/run_bounded_process.py \
+    python3 scripts/run_ref.py scripts/run_bounded_process.py \
         --max-bytes 40000000000 --timeout-seconds 2400 \
         --trace-out "$OUT/seed-313/$stage-memory.json" -- \
-        python -m scripts.run_dhfr_npt_physical --stage "$stage" \
-        --prepared results/dhfr-npt-closure/prepared --out "$OUT"
+        "$(python3 scripts/run_ref.py --print-python)" -m scripts.run_dhfr_npt_physical \
+        --stage "$stage" --prepared results/dhfr-npt-closure/prepared --out "$OUT"
 
 Run compare with the same plan and output root. The default window is (2.5, 5.0] ps. The
 discard interval is a fixed analysis choice, with no equilibration test.

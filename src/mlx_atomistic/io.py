@@ -968,6 +968,7 @@ class StreamingDCDReporter:
         self._explicit_nsavc = nsavc is not None
         self._last_step: int | None = None
         self._frame_count = 0
+        self._header_dirty = False
         self._handle: BinaryIO | None = None
         self._closed = False
 
@@ -1083,6 +1084,7 @@ class StreamingDCDReporter:
         self._handle.write(struct.pack("<4i", self._frame_count, istart, nsavc, nstep))
         self._handle.seek(0, os.SEEK_END)
         self._handle.flush()
+        self._header_dirty = False
 
     def write_frame(
         self,
@@ -1154,12 +1156,15 @@ class StreamingDCDReporter:
             self._nsavc = int(step) - self._istart
 
         assert self._handle is not None
+        coord_bytes = n_atoms * 4
+        marker = struct.pack("<i", coord_bytes)
+        frame_buf = bytearray()
         if self._has_unit_cell:
             assert frame_cell is not None
             len_a, gamma_deg, len_b, beta_deg, alpha_deg, len_c = _dcd_unit_cell_parameters(
                 frame_cell
             )
-            self._handle.write(
+            frame_buf.extend(
                 struct.pack(
                     "<i6di",
                     _DCD_UNIT_CELL_BYTES,
@@ -1172,15 +1177,15 @@ class StreamingDCDReporter:
                     _DCD_UNIT_CELL_BYTES,
                 )
             )
-        coord_bytes = n_atoms * 4
-        marker = struct.pack("<i", coord_bytes)
         for axis in range(3):
             axis_values = np.ascontiguousarray(coords[:, axis], dtype="<f4")
-            self._handle.write(marker)
-            self._handle.write(axis_values.tobytes())
-            self._handle.write(marker)
+            frame_buf.extend(marker)
+            frame_buf.extend(axis_values.tobytes())
+            frame_buf.extend(marker)
+        self._handle.write(frame_buf)
 
         self._frame_count += 1
+        self._header_dirty = True
         if step is not None:
             self._last_step = int(step)
         if self._frame_count % self._flush_interval == 0:
@@ -1205,8 +1210,11 @@ class StreamingDCDReporter:
     def flush(self) -> None:
         """Update DCD header frame counts in place and flush buffered bytes."""
 
-        if not self._closed:
-            self._update_header_counts()
+        if not self._closed and self._handle is not None:
+            if self._header_dirty:
+                self._update_header_counts()
+            else:
+                self._handle.flush()
 
     def close(self) -> None:
         """Finalize DCD header counts and close the underlying binary file."""
@@ -1217,11 +1225,15 @@ class StreamingDCDReporter:
         try:
             if handle is not None:
                 try:
-                    self._update_header_counts()
+                    if self._header_dirty or self._frame_count == 0:
+                        self._update_header_counts()
+                    else:
+                        handle.flush()
                 finally:
                     handle.close()
         finally:
             self._handle = None
+            self._header_dirty = False
             self._closed = True
 
 

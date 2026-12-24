@@ -20,9 +20,10 @@ from source every time.
 from __future__ import annotations
 
 import logging
+import os
 import re
-import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import griffe
@@ -465,6 +466,61 @@ class _DriftHandler(logging.Handler):
             self.drift.append(message)
 
 
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    """Write ``payload`` to ``target`` via same-directory temp file replace."""
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.tmp-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _sync_generated_tree(out_dir: Path, expected: dict[Path, str]) -> tuple[int, int]:
+    """Incrementally sync generated API files without touching unchanged bytes."""
+
+    expected_paths = {path.resolve() for path in expected}
+    updated = 0
+    pruned = 0
+
+    for target, content in expected.items():
+        payload = content.encode("utf-8")
+        if target.is_file() and target.read_bytes() == payload:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(target, payload)
+        updated += 1
+
+    if out_dir.is_dir():
+        existing_files = [path for path in out_dir.rglob("*") if path.is_file()]
+        for existing in sorted(existing_files):
+            if existing.resolve() not in expected_paths:
+                existing.unlink()
+                pruned += 1
+        for directory in sorted(
+            (path for path in out_dir.rglob("*") if path.is_dir()),
+            key=lambda path: len(path.parts),
+            reverse=True,
+        ):
+            try:
+                directory.rmdir()
+            except OSError:
+                continue
+
+    return updated, pruned
+
+
 def main() -> None:
     # Fail the build if a docstring documents a parameter the signature no longer
     # has. Structural auto-sync cannot catch rename-style drift.
@@ -474,13 +530,9 @@ def main() -> None:
     griffe_logger.setLevel(logging.WARNING)
 
     package = griffe.load(PACKAGE, search_paths=[str(SRC)], docstring_parser=Parser.google)
-
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    OUT.mkdir(parents=True, exist_ok=True)
-
     modules = sorted(set(iter_target_modules(package)), key=lambda m: order_for(m.path))
 
+    expected: dict[Path, str] = {}
     written: list[str] = []
     # Reserve sidebar.order 0 for api/index.md and assign contiguous ranks 1..N.
     next_order = 1
@@ -489,7 +541,7 @@ def main() -> None:
         if page is None:
             continue
         slug = mod.path.replace(f"{PACKAGE}.", "").replace(".", "-")
-        (OUT / f"{slug}.md").write_text(page, encoding="utf-8")
+        expected[OUT / f"{slug}.md"] = page
         written.append(mod.path)
         next_order += 1
 
@@ -520,9 +572,7 @@ def main() -> None:
             slug = short.replace(".", "-")
             index.append(f"- [`{short}`](./{slug}/)")
         index.append("")
-    (OUT / "index.md").write_text("\n".join(index).rstrip() + "\n", encoding="utf-8")
-
-    print(f"Generated {len(written)} API page(s) into {OUT.relative_to(ROOT)}")
+    expected[OUT / "index.md"] = "\n".join(index).rstrip() + "\n"
 
     if drift.drift:
         print(
@@ -533,6 +583,12 @@ def main() -> None:
         for message in sorted(set(drift.drift)):
             print(f"  - {message}", file=sys.stderr)
         sys.exit(1)
+
+    updated, pruned = _sync_generated_tree(OUT, expected)
+    print(
+        f"Generated {len(written)} API page(s) into {OUT.relative_to(ROOT)} "
+        f"({updated} updated, {pruned} pruned)"
+    )
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ from mlx_atomistic.artifacts import (
     load_prepared_mlx_artifact,
     validate_mlx_compatibility,
 )
+from mlx_atomistic.compatibility import normalize_compatibility_report
 from mlx_atomistic.constraints import (
     CompositeConstraints,
     DistanceConstraints,
@@ -141,12 +142,19 @@ def _artifact_from_prepared_system(
     *,
     require_production: bool,
 ) -> PreparedMLXArtifact:
+    prepared.validate()
     metadata = prepared.metadata.to_json_dict()
     arrays: dict[str, np.ndarray] = {
         name: np.asarray(getattr(prepared, name)) for name in NPZ_ARRAY_NAMES
     }
     for name in OPTIONAL_NPZ_ARRAY_DEFAULTS:
         arrays[name] = np.asarray(getattr(prepared, name))
+    metadata["compatibility_report"] = normalize_compatibility_report(
+        metadata.get("compatibility_report", {}),
+        source=metadata.get("source", {}),
+        parameter_source=str(metadata.get("parameter_source", "")),
+        arrays=arrays,
+    )
     unit_system = validate_mlx_compatibility(
         metadata,
         require_production=require_production,
@@ -1424,10 +1432,62 @@ def _restore_checkpoint_neighbor_state(
     neighbor_manager.last_max_displacement = last_max_displacement
 
 
+def _validate_output_paths(
+    named_paths: Mapping[str, str | Path | None],
+    *,
+    resume_checkpoint: str | Path | None = None,
+) -> None:
+    """Reject aliased output destinations before creating directories or truncating files."""
+
+    seen: dict[Path, str] = {}
+    for label, raw_path in named_paths.items():
+        if raw_path is None:
+            continue
+        resolved = Path(raw_path).expanduser().resolve(strict=False)
+        existing = seen.get(resolved)
+        if existing is not None:
+            msg = f"output path {label} ({raw_path}) conflicts with {existing}"
+            raise ValueError(msg)
+        seen[resolved] = label
+    ckpt_raw = named_paths.get("checkpoint_out")
+    if ckpt_raw is not None and resume_checkpoint is not None:
+        ckpt_resolved = Path(ckpt_raw).expanduser().resolve(strict=False)
+        resume_resolved = Path(resume_checkpoint).expanduser().resolve(strict=False)
+        if ckpt_resolved == resume_resolved:
+            msg = "checkpoint_out cannot overwrite resume_checkpoint in place"
+            raise ValueError(msg)
+
+
+def _resolve_topology_output_path(
+    *,
+    prepared_dir: Path | None,
+    out: str | Path | None,
+    topology_out: str | Path | None,
+    auxiliary_outputs: list[tuple[str | Path | None, str]],
+    prefer_prepared_dir: bool = False,
+) -> Path:
+    """Resolve companion topology destination beside outputs, avoiding read-only inputs."""
+
+    if topology_out is not None:
+        return Path(topology_out)
+    if prefer_prepared_dir and prepared_dir is not None and os.access(prepared_dir, os.W_OK):
+        return prepared_dir / VIEW_PDB_NAME
+    if out is not None:
+        return Path(out).parent / VIEW_PDB_NAME
+    first_aux = next((Path(item) for item, _ in auxiliary_outputs if item is not None), None)
+    if first_aux is not None:
+        return first_aux.parent / VIEW_PDB_NAME
+    if prepared_dir is not None:
+        return prepared_dir / VIEW_PDB_NAME
+    msg = "cannot determine companion topology output path"
+    raise ValueError(msg)
+
+
 def run_mlx(
     prepared: str | Path | PreparedSystem,
     *,
     out: str | Path | None = None,
+    save_npz: bool = True,
     steps: int = 2000,
     sample_interval: int = 10,
     dt: float = 0.001,
@@ -1514,12 +1574,53 @@ def run_mlx(
     if thermo_log_flush_interval <= 0:
         msg = "thermo_log_flush_interval must be positive"
         raise ValueError(msg)
+    if not isinstance(save_npz, bool):
+        msg = f"save_npz must be a bool, got {type(save_npz).__name__}"
+        raise ValueError(msg)
+    if not save_npz and out is not None:
+        msg = "out cannot be provided when save_npz=False"
+        raise ValueError(msg)
     effective_retain_sampled_frames = (
         True if retain_sampled_frames is None else bool(retain_sampled_frames)
     )
     if not effective_retain_sampled_frames and xtc_out is not None:
         msg = "xtc_out requires retain_sampled_frames=True"
         raise ValueError(msg)
+    effective_out: Path | None
+    if not save_npz:
+        effective_out = None
+    elif out is not None:
+        effective_out = Path(out)
+    elif prepared_dir is not None and effective_retain_sampled_frames:
+        effective_out = prepared_dir / TRAJECTORY_NAME
+    else:
+        effective_out = None
+    topology_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
+    needs_topology = topology_out is not None or any(
+        path is not None for path, _ in topology_outputs
+    )
+    planned_topology_path: Path | None = (
+        _resolve_topology_output_path(
+            prepared_dir=prepared_dir,
+            out=effective_out,
+            topology_out=topology_out,
+            auxiliary_outputs=topology_outputs,
+            prefer_prepared_dir=save_npz,
+        )
+        if needs_topology
+        else None
+    )
+    _validate_output_paths(
+        {
+            "out": effective_out,
+            "dcd_out": dcd_out,
+            "xtc_out": xtc_out,
+            "topology_out": planned_topology_path,
+            "thermo_log_out": thermo_log_out,
+            "checkpoint_out": checkpoint_out,
+        },
+        resume_checkpoint=resume_checkpoint,
+    )
     if resume_checkpoint is not None:
         if dcd_out is not None and Path(dcd_out).exists():
             msg = (
@@ -1711,15 +1812,15 @@ def run_mlx(
             virtual_sites=system.virtual_sites,
         )
 
-    topology_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
     topology_path: Path | None = None
-    if topology_out is not None or any(path is not None for path, _ in topology_outputs):
+    if planned_topology_path is not None:
         topology_path = _trajectory_topology_path(
             prepared_system,
             prepared_dir=prepared_dir,
-            out=out,
+            out=effective_out,
             topology_out=topology_out,
             auxiliary_outputs=topology_outputs,
+            prefer_prepared_dir=save_npz,
         )
 
     run_started = time.perf_counter()
@@ -1902,8 +2003,6 @@ def run_mlx(
         )
         nonbonded_report.update(runtime_execution_contract)
         nonbonded_report["constraint_solver_report"] = constraint_solver_report
-    if out is None and prepared_dir is not None and effective_retain_sampled_frames:
-        out = prepared_dir / TRAJECTORY_NAME
     if checkpoint_out is not None:
         result_cell_history_cursor = cell_history_cursor
         if use_npt:
@@ -2036,7 +2135,7 @@ def run_mlx(
                 cell_history_cursor=result_cell_history_cursor,
                 metadata=dict(checkpoint_metadata),
             )
-    if out is not None:
+    if effective_out is not None:
         metadata: dict[str, Any] = {
             "kind": "mlx_atomistic.prep_nvt",
             "engine": "mlx_atomistic",
@@ -2137,7 +2236,7 @@ def run_mlx(
         trajectory_cell = result.final_cell if use_npt else system.cell
         trajectory_symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
         save_npz_trajectory(
-            out,
+            effective_out,
             result,
             symbols=trajectory_symbols,
             cell=trajectory_cell,
@@ -2218,22 +2317,22 @@ def _trajectory_topology_path(
     out: str | Path | None,
     topology_out: str | Path | None,
     auxiliary_outputs: list[tuple[str | Path | None, str]],
+    prefer_prepared_dir: bool = False,
 ) -> Path:
-    if topology_out is not None:
-        path = Path(topology_out)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_view_pdb(path, prepared_system)
+    path = _resolve_topology_output_path(
+        prepared_dir=prepared_dir,
+        out=out,
+        topology_out=topology_out,
+        auxiliary_outputs=auxiliary_outputs,
+        prefer_prepared_dir=prefer_prepared_dir,
+    )
+    if (
+        topology_out is None
+        and prepared_dir is not None
+        and path.parent.resolve(strict=False) == prepared_dir.resolve(strict=False)
+        and path.exists()
+    ):
         return path
-    if prepared_dir is not None:
-        path = prepared_dir / VIEW_PDB_NAME
-        if not path.exists():
-            write_view_pdb(path, prepared_system)
-        return path
-    if out is not None:
-        path = Path(out).parent / VIEW_PDB_NAME
-    else:
-        first_output = next(Path(item) for item, _ in auxiliary_outputs if item is not None)
-        path = first_output.parent / VIEW_PDB_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     write_view_pdb(path, prepared_system)
     return path

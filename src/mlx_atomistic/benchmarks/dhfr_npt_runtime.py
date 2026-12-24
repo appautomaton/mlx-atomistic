@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from statistics import median
 from typing import Any
 
+from mlx_atomistic._artifact_identity import _fsync_descriptor
 from mlx_atomistic.benchmarks.dhfr_npt import (
     payload_fingerprint,
     validate_prepared_boundary,
@@ -151,7 +152,7 @@ def atomic_write_json(path: str | Path, payload: Mapping[str, Any]) -> None:
             json.dump(payload, handle, indent=2, sort_keys=True, allow_nan=False)
             handle.write("\n")
             handle.flush()
-            os.fsync(handle.fileno())
+            _fsync_descriptor(handle.fileno())
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)

@@ -126,7 +126,7 @@ def _build_gpcrmd_closure_matrix(
         "scripts/acquire_gpcrmd_fixture.py",
     )
     parity_command = (
-        "uv run --with openmm python scripts/run_gpcrmd_pme_parity.py "
+        "python3 scripts/run_ref.py scripts/run_gpcrmd_pme_parity.py "
         "--source-manifest results/gpcrmd-pme-runtime-closure/source/fixture-manifest.json "
         "--cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 "
         "--mlx-prepared results/gpcrmd-pme-runtime-closure/prepared "

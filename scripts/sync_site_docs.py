@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
-import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -160,19 +161,82 @@ def _expected_pages() -> dict[Path, str]:
     }
 
 
-def _write_pages(expected: dict[Path, str]) -> None:
-    """Replace only the generated narrative directories and overview page."""
+def _atomic_write_bytes(target: Path, payload: bytes) -> None:
+    """Write ``payload`` to ``target`` via same-directory temp file replace."""
 
-    overview = OUT / "overview.md"
-    if overview.exists():
-        overview.unlink()
-    for name in GENERATED_DIRS:
-        target = OUT / name
-        if target.exists():
-            shutil.rmtree(target)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target.parent,
+            prefix=f".{target.name}.tmp-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _prune_empty_dirs(root: Path) -> None:
+    """Remove empty subdirectories beneath ``root`` without removing ``root``."""
+
+    if not root.is_dir():
+        return
+    for directory in sorted(
+        (path for path in root.rglob("*") if path.is_dir()),
+        key=lambda path: len(path.parts),
+        reverse=True,
+    ):
+        try:
+            directory.rmdir()
+        except OSError:
+            continue
+
+
+def _write_pages(
+    expected: dict[Path, str],
+    *,
+    out_dir: Path | None = None,
+) -> tuple[int, int]:
+    """Incrementally sync generated narrative pages without touching unchanged files."""
+
+    target_out = OUT if out_dir is None else out_dir
+    expected_paths = {path.resolve() for path in expected}
+    updated = 0
+    pruned = 0
+
     for target, content in expected.items():
+        payload = content.encode("utf-8")
+        if target.is_file() and target.read_bytes() == payload:
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        _atomic_write_bytes(target, payload)
+        updated += 1
+
+    owned_paths: set[Path] = set()
+    overview = target_out / "overview.md"
+    if overview.is_file():
+        owned_paths.add(overview.resolve())
+    for name in GENERATED_DIRS:
+        directory = target_out / name
+        if directory.is_dir():
+            for existing in directory.rglob("*"):
+                if existing.is_file():
+                    owned_paths.add(existing.resolve())
+
+    for orphan in sorted(owned_paths - expected_paths):
+        orphan.unlink()
+        pruned += 1
+
+    for name in GENERATED_DIRS:
+        _prune_empty_dirs(target_out / name)
+
+    return updated, pruned
 
 
 def _check_pages(expected: dict[Path, str]) -> list[str]:
@@ -214,8 +278,11 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(f"Verified {len(expected)} generated narrative page(s)")
         return 0
-    _write_pages(expected)
-    print(f"Generated {len(expected)} narrative page(s) from docs/")
+    updated, pruned = _write_pages(expected)
+    print(
+        f"Generated {len(expected)} narrative page(s) from docs/ "
+        f"({updated} updated, {pruned} pruned)"
+    )
     return 0
 
 

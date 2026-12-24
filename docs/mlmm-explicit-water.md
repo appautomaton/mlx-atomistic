@@ -229,7 +229,8 @@ bonds, cutoff and units from a stripped artifact and rejects a complete one.
 Run the gates in order. A failure stops the work. Do not change a threshold
 after seeing a result.
 
-OpenMM runs only as a reference through `uv run --with openmm==8.5.1`, on its
+OpenMM runs only as a reference through `python3 scripts/run_ref.py` using
+OpenMM 8.5.1 in the persistent external reference environment, on its
 double-precision `Reference` platform with the same alpha, mesh, order,
 cutoff and dispersion flag. Create its system with `constraints=None` and
 `rigidWater=False` so that every bonded term is present. By default OpenMM
@@ -354,7 +355,7 @@ and OpenMM 8.5.1. Each cell gives the original coordinates, then the displaced
 copy. Reproduce them with this command.
 
 ```bash
-uv run --with openmm==8.5.1 python -m pytest --run-reference -m reference \
+python3 scripts/run_ref.py -m pytest --run-reference -m reference \
   tests/test_mlmm_openmm_reference.py -s
 ```
 
@@ -406,7 +407,7 @@ gives the original coordinates, then the displaced copy. Run the two commands on
 after the other.
 
 ```bash
-uv run --with openmm==8.5.1 python -m pytest --run-data --run-reference \
+python3 scripts/run_ref.py -m pytest --run-data --run-reference \
   tests/test_mlmm_hybrid_gates.py -s
 MLX_ENABLE_TF32=0 uv run python -m pytest --run-data --run-gpu \
   tests/test_mlmm_hybrid_gates.py -k gate_7 -s
@@ -776,7 +777,7 @@ comparison on two geometries.
 uv run --locked python -m pytest --run-data \
   tests/test_mlip_weights.py tests/test_tensornet2_resp.py tests/test_mlmm_resp.py
 # R4
-uv run --locked --with openmm==8.5.1 python -m pytest --run-data --run-reference \
+python3 scripts/run_ref.py -m pytest --run-data --run-reference \
   tests/test_mlmm_resp.py -k gate_r4
 # R5
 MLX_ENABLE_TF32=0 uv run --locked python -m pytest --run-data --run-gpu \

@@ -37,6 +37,18 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
 - When a Metal loop runs many array shapes, limit the MLX buffer cache with
   `mx.set_cache_limit(...)` and restore the old limit in `finally`. Check active plus
   cache memory, because `mx.get_peak_memory()` alone hides the cache.
+- Keep in-process handoffs in bounded MLX or NumPy memory. Write files only for
+  requested outputs, restart, evidence, or a tested file interface. Stream each
+  requested trajectory once with bounded buffering. Schedule durable publication
+  independently of sampling. Preserve scientific state and provenance, and fail
+  explicitly before exceeding a declared memory budget.
+- Daily development checks on shared multi-agent hosts use seconds-only,
+  load-invariant structural assertions (call counts, byte transfers, route
+  selection, memory bounds, and numerical parity sentinels) plus brief
+  qualitative smoke checks labeled `dev-qualitative` with
+  `calibration_eligible=false`. Full-scale quantitative benchmark sweeps and
+  crossover threshold calibrations run separately only after explicit user
+  approval.
 - Edit canonical prose under `docs/` and public docstrings under
   `src/mlx_atomistic/`, then regenerate `site/src/content/docs/` with
   `scripts/sync_site_docs.py` and `scripts/gen_api_docs.py`. We never maintain those copies by hand.

@@ -51,6 +51,7 @@ from mlx_atomistic.prep.io import (
 )
 from mlx_atomistic.prep.runner import (
     _pressure_atm_to_internal,
+    _validate_output_paths,
     build_mlx_simulation_bundle,
     run_mlx,
 )
@@ -125,9 +126,14 @@ class _CSVThermoReporter:
         "constraint_max_error",
     )
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, flush_interval: int = 1) -> None:
+        if flush_interval < 1:
+            msg = "flush_interval must be a positive integer"
+            raise ValueError(msg)
         self._path = path
         self._stage = "production"
+        self._flush_interval = int(flush_interval)
+        self._record_count = 0
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._handle = self._path.open("w", encoding="utf-8", newline="")
         self._writer = csv.DictWriter(self._handle, fieldnames=list(self.FIELDS))
@@ -163,6 +169,11 @@ class _CSVThermoReporter:
                 "constraint_max_error": _val(event.constraint_max_error),
             }
         )
+        self._record_count += 1
+        if self._record_count % self._flush_interval == 0:
+            self._handle.flush()
+
+    def flush(self) -> None:
         self._handle.flush()
 
     def close(self) -> None:
@@ -275,6 +286,10 @@ def run_staged_protocol(
     dcd_out: str | Path | None = None,
     thermo_log_out: str | Path | None = None,
     checkpoint_out: str | Path | None = None,
+    save_npz: bool = True,
+    save_equilibrated_prepared: bool = True,
+    dcd_flush_interval: int = 32,
+    log_flush_interval: int = 32,
 ) -> dict[str, Any]:
     """Execute a staged minimize, heat, equilibrate, and production MD workflow.
 
@@ -288,6 +303,15 @@ def run_staged_protocol(
         thermo_log_out: Optional path for CSV scalar thermodynamic log.
             Defaults to ``<out_dir>/thermo.csv``.
         checkpoint_out: Optional path for saving the final production checkpoint.
+        save_npz: Write ``<out_dir>/production.npz`` when ``True``. Defaults to
+            ``True``.
+        save_equilibrated_prepared: Persist the intermediate
+            ``<out_dir>/equilibrated_prepared`` directory between equilibration
+            and production when ``True``. Defaults to ``True``.
+        dcd_flush_interval: Frame cadence for updating DCD headers and flushing
+            streamed coordinates. Defaults to ``32``.
+        log_flush_interval: Record cadence for flushing the CSV thermodynamic
+            log. Defaults to ``32``.
 
     Returns:
         Summary dictionary describing every completed stage and output artifact.
@@ -303,6 +327,12 @@ def run_staged_protocol(
     if config.diagnostic_interval <= 0:
         msg = "diagnostic_interval must be positive"
         raise ValueError(msg)
+    if dcd_flush_interval <= 0:
+        msg = "dcd_flush_interval must be positive"
+        raise ValueError(msg)
+    if log_flush_interval <= 0:
+        msg = "log_flush_interval must be positive"
+        raise ValueError(msg)
 
     prepared_path = Path(prepared_dir)
     prepared = load_prepared_system(prepared_path)
@@ -311,13 +341,25 @@ def run_staged_protocol(
         raise ValueError(msg)
 
     target_dir = Path(out_dir)
-    target_dir.mkdir(parents=True, exist_ok=True)
     view_pdb = target_dir / "view.pdb"
-    write_view_pdb(view_pdb, prepared)
-
     dcd_path = target_dir / "production.dcd" if dcd_out is None else Path(dcd_out)
     log_path = target_dir / "thermo.csv" if thermo_log_out is None else Path(thermo_log_out)
-    thermo_reporter = _CSVThermoReporter(log_path)
+    prod_npz_path = (target_dir / "production.npz") if save_npz else None
+    summary_path = target_dir / "staged_run_summary.json"
+    _validate_output_paths(
+        {
+            "view_pdb": view_pdb,
+            "dcd_out": dcd_path,
+            "thermo_log_out": log_path,
+            "out": prod_npz_path,
+            "checkpoint_out": checkpoint_out,
+            "staged_run_summary": summary_path,
+        }
+    )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    write_view_pdb(view_pdb, prepared)
+    thermo_reporter = _CSVThermoReporter(log_path, flush_interval=log_flush_interval)
 
     stages_summary: list[dict[str, Any]] = []
     current_prepared = prepared
@@ -532,8 +574,14 @@ def run_staged_protocol(
             )
 
         # Stage 4: unrestrained production with streaming DCD.
-        prod_dir = target_dir / "equilibrated_prepared"
-        save_prepared_system(current_prepared, prod_dir)
+        prod_dir: Path | None = None
+        prod_input: Path | PreparedSystem
+        if save_equilibrated_prepared:
+            prod_dir = target_dir / "equilibrated_prepared"
+            save_prepared_system(current_prepared, prod_dir)
+            prod_input = prod_dir
+        else:
+            prod_input = current_prepared
         protocol_overrides = (
             {
                 "ensemble": "NPT",
@@ -554,12 +602,15 @@ def run_staged_protocol(
             dcd_path,
             dt=config.dt,
             cell=prod_cell,
+            flush_interval=dcd_flush_interval,
             n_atoms=current_prepared.atom_count,
             nsavc=config.sample_interval,
         ) as dcd_reporter:
             prod_res = run_mlx(
-                prod_dir,
-                out=target_dir / "production.npz",
+                prod_input,
+                out=prod_npz_path,
+                save_npz=save_npz,
+                retain_sampled_frames=save_npz,
                 steps=config.production_steps,
                 sample_interval=config.sample_interval,
                 diagnostic_interval=config.diagnostic_interval,
@@ -598,11 +649,12 @@ def run_staged_protocol(
         "view_pdb": str(view_pdb),
         "dcd_out": str(dcd_path),
         "thermo_log_out": str(log_path),
-        "trajectory_npz": str(target_dir / "production.npz"),
+        "trajectory_npz": None if prod_npz_path is None else str(prod_npz_path),
+        "equilibrated_prepared_dir": None if prod_dir is None else str(prod_dir),
         "checkpoint_out": None if checkpoint_out is None else str(checkpoint_out),
         "stages": stages_summary,
     }
-    (target_dir / "staged_run_summary.json").write_text(
+    summary_path.write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
@@ -773,6 +825,12 @@ def _cmd_prep(args: argparse.Namespace) -> dict[str, Any]:
 
 def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     _select_device(args.device)
+    if args.dcd_flush_interval <= 0:
+        msg = "dcd_flush_interval must be positive"
+        raise ValueError(msg)
+    if args.log_flush_interval <= 0:
+        msg = "log_flush_interval must be positive"
+        raise ValueError(msg)
     prepared_dir = Path(args.prepared)
     if args.staged or args.protocol_json is not None:
         if args.resume_checkpoint is not None:
@@ -825,7 +883,15 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
             dcd_out=args.dcd_out,
             thermo_log_out=args.thermo_log_out,
             checkpoint_out=args.checkpoint_out,
+            save_npz=not args.no_npz,
+            save_equilibrated_prepared=not args.no_equilibrated_prepared,
+            dcd_flush_interval=args.dcd_flush_interval,
+            log_flush_interval=args.log_flush_interval,
         )
+
+    if args.no_equilibrated_prepared:
+        msg = "--no-equilibrated-prepared is only supported with --staged or --protocol-json"
+        raise ValueError(msg)
 
     ensemble = args.ensemble.strip().lower()
     protocol_overrides = (
@@ -838,12 +904,32 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         if ensemble == "npt"
         else None
     )
-    out_npz = Path(args.out) if args.out is not None else prepared_dir / "trajectory.npz"
+    if args.no_npz:
+        if args.out is not None:
+            msg = "--out cannot be combined with --no-npz in direct run mode"
+            raise ValueError(msg)
+        if args.dcd_out is None and args.thermo_log_out is None and args.checkpoint_out is None:
+            msg = (
+                "--no-npz requires at least one output sink "
+                "(--dcd-out, --thermo-log-out, or --checkpoint-out)"
+            )
+            raise ValueError(msg)
+        out_npz: Path | None = None
+        save_npz = False
+        retain_frames = False
+    else:
+        out_npz = Path(args.out) if args.out is not None else prepared_dir / "trajectory.npz"
+        save_npz = True
+        retain_frames = True
     res = run_mlx(
         prepared_dir,
         out=out_npz,
+        save_npz=save_npz,
+        retain_sampled_frames=retain_frames,
         dcd_out=args.dcd_out,
         thermo_log_out=args.thermo_log_out,
+        dcd_flush_interval=args.dcd_flush_interval,
+        thermo_log_flush_interval=args.log_flush_interval,
         steps=args.steps,
         sample_interval=args.sample_interval,
         diagnostic_interval=args.diagnostic_interval,
@@ -870,7 +956,7 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         "steps": int(args.steps),
         "final_step": int(final_state.step),
         "final_time_ps": float(final_state.time),
-        "out": str(out_npz),
+        "out": None if out_npz is None else str(out_npz),
         "dcd_out": None if args.dcd_out is None else str(args.dcd_out),
         "thermo_log_out": None if args.thermo_log_out is None else str(args.thermo_log_out),
         "checkpoint_out": None if args.checkpoint_out is None else str(args.checkpoint_out),
@@ -1173,6 +1259,28 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--seed", type=int, default=7)
     run_p.add_argument("--dcd-out", default=None, help="Streamed DCD trajectory output path.")
     run_p.add_argument("--thermo-log-out", default=None, help="CSV scalar log output path.")
+    run_p.add_argument(
+        "--no-npz",
+        action="store_true",
+        help="Skip writing a .npz trajectory archive.",
+    )
+    run_p.add_argument(
+        "--no-equilibrated-prepared",
+        action="store_true",
+        help="Skip writing the intermediate equilibrated_prepared directory in staged runs.",
+    )
+    run_p.add_argument(
+        "--dcd-flush-interval",
+        type=int,
+        default=32,
+        help="Flush and update DCD headers every N streamed frames (default: 32).",
+    )
+    run_p.add_argument(
+        "--log-flush-interval",
+        type=int,
+        default=32,
+        help="Flush scalar thermodynamic logs every N diagnostic rows (default: 32).",
+    )
     run_p.add_argument("--checkpoint-out", default=None)
     run_p.add_argument("--resume-checkpoint", default=None)
     run_p.add_argument("--device", choices=("cpu", "gpu"), default=None)
