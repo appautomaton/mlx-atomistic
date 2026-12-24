@@ -5,23 +5,29 @@ from __future__ import annotations
 import hashlib
 import warnings
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 import numpy as np
 
 from mlx_atomistic.compatibility import normalize_compatibility_report
+from mlx_atomistic.md import SimulationConfig
 from mlx_atomistic.mlmm import (
     COVALENT_STRIP_SCHEMA,
     DEFAULT_LINK_SCALE_FACTORS,
+    PET_ELEMENT_SYMBOLS,
     STRIP_SCHEMA,
+    CovalentMLMMForceTerm,
     SoluteGeometryError,
     _bond_tree,
     _normalize_element_symbol,
     _validate_total_charge,
     require_solute_within_cutoff,
 )
+from mlx_atomistic.mm import MMSystem
+from mlx_atomistic.prep.runner import build_mlx_simulation_bundle
 from mlx_atomistic.prep.schema import PreparedSystem
+from mlx_atomistic.units import MDUnitSystem
 
 ACEFF2_ELEMENT_SYMBOLS = frozenset(
     {"H", "B", "C", "N", "O", "F", "Si", "P", "S", "Cl", "Br", "I"}
@@ -92,6 +98,68 @@ _COVALENT_REJECTED_ARRAYS = (
 
 class SoluteStripError(ValueError):
     """Raised when a solute's classical internal energy cannot be removed exactly."""
+
+
+@dataclass(frozen=True)
+class CovalentMLMMSystem:
+    """Bundled classical MM and covalent-active-region ML/MM simulation state.
+
+    Attributes:
+        stripped_prepared: Copy of the input `PreparedSystem` with active-region
+            internal classical terms removed.
+        system: Constructed classical `MMSystem` matching ``stripped_prepared``.
+        classical_force_terms: Classical force terms for the environment and
+            active-environment boundary interactions.
+        mlmm_force_term: Active-region `CovalentMLMMForceTerm` bound to
+            ``stripped_prepared``.
+        force_terms: Combined tuple ``(*classical_force_terms, mlmm_force_term)``
+            ready for ``minimize_energy``, ``simulate_nve``, or ``simulate_nvt``.
+        constraints: Optional classical constraint solver from the stripped system.
+        unit_system: Physical `MDUnitSystem` resolved from ``stripped_prepared``.
+    """
+
+    stripped_prepared: PreparedSystem
+    system: MMSystem
+    classical_force_terms: tuple[Any, ...]
+    mlmm_force_term: CovalentMLMMForceTerm
+    force_terms: tuple[Any, ...]
+    constraints: Any | None
+    unit_system: MDUnitSystem | None
+
+    def simulation_config(
+        self,
+        *,
+        dt: float,
+        steps: int = 100,
+        **kwargs: Any,
+    ) -> SimulationConfig:
+        """Construct a `SimulationConfig` populated with physical MD unit scales.
+
+        Args:
+            dt: Integration timestep in the system time unit.
+            steps: Total number of integration steps.
+            **kwargs: Additional keyword arguments forwarded to `SimulationConfig`.
+
+        Returns:
+            Configured `SimulationConfig` aligned with ``unit_system`` and
+            ``system.virtual_sites``.
+        """
+
+        kinetic_scale = 1.0 if self.unit_system is None else self.unit_system.kinetic_energy_scale
+        accel_scale = (
+            1.0 if self.unit_system is None else self.unit_system.force_to_acceleration_scale
+        )
+        boltzmann = 1.0 if self.unit_system is None else self.unit_system.boltzmann_constant
+        config_kwargs: dict[str, Any] = {
+            "dt": dt,
+            "steps": steps,
+            "kinetic_energy_scale": kinetic_scale,
+            "force_to_acceleration_scale": accel_scale,
+            "boltzmann_constant": boltzmann,
+            "virtual_sites": self.system.virtual_sites,
+        }
+        config_kwargs.update(kwargs)
+        return SimulationConfig(**config_kwargs)
 
 
 def strip_solute_internal_terms(
@@ -360,10 +428,12 @@ def strip_covalent_active_region(
             dists = np.linalg.norm(delta, axis=-1)
             active_max_pair_distance = float(np.max(dists))
             if active_max_pair_distance >= real_cutoff:
+                coord_unit = str(prepared.metadata.units.get("coordinates", "angstrom"))
                 warnings.warn(
-                    f"active region diameter ({active_max_pair_distance:.2f} A) reaches or "
-                    f"exceeds pme_real_cutoff ({real_cutoff:.2f} A), which can introduce a "
-                    "direct-space exclusion cutoff discontinuity for distant active pairs",
+                    f"active region diameter ({active_max_pair_distance:.2f} {coord_unit}) "
+                    f"reaches or exceeds pme_real_cutoff ({real_cutoff:.2f} {coord_unit}), "
+                    "which can introduce a direct-space exclusion cutoff discontinuity for "
+                    "distant active pairs",
                     UserWarning,
                     stacklevel=2,
                 )
@@ -429,6 +499,105 @@ def strip_covalent_active_region(
     )
     stripped.validate()
     return stripped
+
+
+def build_covalent_mlmm_system(
+    prepared: PreparedSystem,
+    active_indices: Sequence[int] | np.ndarray,
+    active_term: object,
+    *,
+    allowed_elements: Collection[str] | None = None,
+    expected_charge: int | None = None,
+    link_scale: float | str | Mapping[tuple[int, int], float] | None = 0.723,
+    link_element: str = "H",
+    charge_scheme: str = "shift",
+    charge_tolerance: float = SOLUTE_CHARGE_TOLERANCE,
+    restraint_k: float = 0.0,
+    require_production: bool = False,
+    constraint_max_iterations: int = 20,
+    energy_scale: float | None = None,
+    length_scale: float | None = None,
+    name: str = "covalent_mlmm",
+) -> CovalentMLMMSystem:
+    """Strip an active region and build a ready-to-run hybrid ML/MM system.
+
+    Works for both covalently embedded active sites (with link atoms) and
+    whole-molecule active sites (without link atoms), including heavy and
+    transition-metal elements when paired with `PETForceTerm` and
+    `PET_ELEMENT_SYMBOLS`.
+
+    Args:
+        prepared: Validated prepared system.
+        active_indices: Global atom indices of the active region in model order.
+        active_term: Active-plus-link force term (for example `PETForceTerm`,
+            `AceFFForceTerm`, `MLIPForceTerm`, or `QCForceTerm`) or callable
+            ``(qm_positions, atomic_numbers) -> (energy, forces)``.
+        allowed_elements: Optional collection of element symbols accepted by
+            ``active_term``.
+        expected_charge: Optional expected integer net charge of the active
+            region before charge shifting.
+        link_scale: Placement factor along each cut bond ``(q1, m1)``.
+        link_element: Element symbol for capping link atoms. Defaults to ``"H"``.
+        charge_scheme: Boundary charge treatment, ``"shift"`` or ``"none"``.
+        charge_tolerance: Maximum allowed absolute deviation between the sum of
+            active-region charges and ``expected_charge``.
+        restraint_k: Optional harmonic position restraint stiffness forwarded to
+            `build_mlx_simulation_bundle`.
+        require_production: Whether to enforce production compatibility checks
+            when constructing the classical bundle.
+        constraint_max_iterations: Maximum constraint solver iterations
+            forwarded to `build_mlx_simulation_bundle`.
+        energy_scale: Optional explicit energy scale override for
+            `CovalentMLMMForceTerm`.
+        length_scale: Optional explicit length scale override for
+            `CovalentMLMMForceTerm`.
+        name: Energy component label for the ML/MM force term.
+
+    Returns:
+        `CovalentMLMMSystem` containing the stripped prepared system, `MMSystem`,
+        classical force terms, `CovalentMLMMForceTerm`, combined ``force_terms``,
+        constraints, and physical units.
+
+    Raises:
+        SoluteStripError: If active-region stripping fails validation.
+        TypeError: If ``active_term`` has an unsupported interface.
+        ValueError: If ``active_term`` disagrees with the active-plus-link
+            cluster or classical bundle construction fails.
+    """
+
+    stripped = strip_covalent_active_region(
+        prepared,
+        active_indices,
+        allowed_elements=allowed_elements,
+        expected_charge=expected_charge,
+        link_scale=link_scale,
+        link_element=link_element,
+        charge_scheme=charge_scheme,
+        charge_tolerance=charge_tolerance,
+    )
+    mlmm_term = CovalentMLMMForceTerm.from_prepared(
+        stripped,
+        active_term,
+        energy_scale=energy_scale,
+        length_scale=length_scale,
+        name=name,
+    )
+    bundle = build_mlx_simulation_bundle(
+        stripped,
+        restraint_k=restraint_k,
+        require_production=require_production,
+        constraint_max_iterations=constraint_max_iterations,
+    )
+    classical_terms = tuple(bundle.force_terms)
+    return CovalentMLMMSystem(
+        stripped_prepared=stripped,
+        system=bundle.system,
+        classical_force_terms=classical_terms,
+        mlmm_force_term=mlmm_term,
+        force_terms=(*classical_terms, mlmm_term),
+        constraints=bundle.constraints,
+        unit_system=bundle.unit_system,
+    )
 
 
 def _validated_selection(
@@ -933,8 +1102,19 @@ def _require_model_ready_solute(
     *,
     expected_charge: int = 0,
 ) -> None:
-    symbols = {str(symbol) for symbol in np.asarray(prepared.symbols)[solute]}
-    unsupported = sorted(symbols - set(allowed_elements))
+    normalized_solute: set[str] = set()
+    for raw in np.asarray(prepared.symbols)[solute]:
+        try:
+            normalized_solute.add(_normalize_element_symbol(str(raw)))
+        except ValueError as err:
+            raise SoluteStripError(str(err)) from err
+    allowed: set[str] = set()
+    for item in allowed_elements:
+        try:
+            allowed.add(_normalize_element_symbol(item))
+        except ValueError as err:
+            raise SoluteStripError(str(err)) from err
+    unsupported = sorted(normalized_solute - allowed)
     if unsupported:
         msg = f"the learned model does not support solute elements {unsupported}"
         raise SoluteStripError(msg)
@@ -1097,10 +1277,13 @@ __all__ = [
     "CHARGE_SCHEMES",
     "COVALENT_STRIP_SCHEMA",
     "DEFAULT_LINK_SCALE_FACTORS",
+    "PET_ELEMENT_SYMBOLS",
     "SOLUTE_CHARGE_TOLERANCE",
     "STRIP_SCHEMA",
+    "CovalentMLMMSystem",
     "SoluteGeometryError",
     "SoluteStripError",
+    "build_covalent_mlmm_system",
     "require_solute_within_cutoff",
     "strip_covalent_active_region",
     "strip_solute_internal_terms",

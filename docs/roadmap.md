@@ -86,16 +86,25 @@ crystal structure (`7PNN` `mVenus`) end to end.
    Bernetti-Bussi JCP 2020) barostat are now implemented in `mlx_atomistic`.
    Multi-nanosecond equilibrium certification on bulk water and DHFR with block
    uncertainties and effective sample sizes remains queued.
-2. **Lightweight core trajectory analysis (`mlx_atomistic.analysis`).** Ship
-   pure NumPy/MLX core diagnostics without heavy visualization extras: PBC
-   molecule unwrapping and imaging, Kabsch RMSD, RMSF, radius of gyration,
-   internal distances and dihedrals, hydrogen-bond occupancy, and a **local
-   electric-field Stark-shift probe** along user-selected chromophore axes for
-   fast fluorescent-protein mutant screening.
-3. **ML/MM breadth and BioEmu-2 integration.** Couple `PET-MAD` to classical
-   MM, port `AceFF-2-OMOL` when active sites require `Na`, `K`, `Mg`, or `Zn`,
-   and generalize `BioEmu-2` beyond fixed Chignolin so generated ensembles feed
-   directly into `prep.build`.
+2. **Lightweight core trajectory analysis (`mlx_atomistic.analysis`, landed).**
+   Pure NumPy/MLX core diagnostics without heavy visualization extras: native
+   CHARMM/NAMD/OpenMM binary DCD reader (`read_dcd_trajectory`), PBC molecule
+   unwrapping and imaging (`unwrap_molecules`, `wrap_molecules_to_box`), Kabsch
+   alignment (`kabsch_align`), RMSD, RMSF, radius of gyration, internal
+   distances, angles, dihedrals, hydrogen-bond occupancy (`compute_hbonds`),
+   and a **local electric-field Stark-shift probe**
+   (`compute_local_electric_field`, `stark_shift_from_field`) supporting
+   minimum-image, Ewald, and PME fields along user-selected chromophore axes.
+3. **ML/MM breadth and BioEmu-2 integration (landed).** Coupled `PET-MAD`
+   (`PET_ELEMENT_SYMBOLS`, elements 1 to 102) cleanly to classical MM for both
+   non-covalent and covalent active regions via `strip_solute_internal_terms()`,
+   `strip_covalent_active_region()`, `CovalentMLMMForceTerm`, and
+   `build_covalent_mlmm_system()`, and generalized `BioEmu-2` to arbitrary
+   canonical single-chain sequences (`load_a3m_msa`, `build_bioemu2_features`)
+   with a direct builder bridge (`bioemu2_sample_to_structure`,
+   `write_bioemu2_pdb`) into `prepare_pdb()`. `AceFF-2-OMOL` remains deferred
+   until an upstream checkpoint unit check is needed for `Na`, `K`, `Mg`, or
+   `Zn` active sites.
 
 ### Wave C: Metal-Accelerated Quantum Chemistry and Excited-State Photophysics
 

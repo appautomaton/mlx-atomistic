@@ -1,12 +1,14 @@
-"""Torch-free Chignolin feature builder, PDB writer, and geometry diagnostics.
+"""Torch-free BioEmu-2 feature builder, A3M parser, PDB writer, and geometry checks.
 
-This module supplies the minimal verified polymer inputs for running BioEmu-2
-on Chignolin (``GYDPETGTWG``) in MLX without Torch. The embedded residue
-templates match ``microsoft/bioemu2`` commit
+This module builds verified polymer and MSA inputs for running BioEmu-2 on any
+canonical single-chain protein sequence in MLX without Torch. The seven
+Chignolin residue templates match ``microsoft/bioemu2`` commit
 ``c87387a640c2a63d4a187f24c55e93552429903e``
 (``src/bioemu2/assets/polymer_templates.pt``, SHA-256
 ``7cbef0f5625f3c17536c6324d9ded431b8de365522d8b5f18f4e1fe7f3ceb5b8``) and RCSB
 wwPDB CCD ideal coordinates centered with ``OXT`` before stripping ``OXT``.
+The remaining thirteen canonical amino acids use centered Engh and Huber ideal
+heavy-atom templates in the same Boltz/BioEmu-2 33-token vocabulary.
 """
 
 from __future__ import annotations
@@ -32,6 +34,30 @@ POLYMER_TEMPLATES_UPSTREAM_SHA256 = (
 METHOD_MODE_IDS: Mapping[str, int] = MappingProxyType({"structure": 7, "equilibrium": 4})
 NUM_MSA_TOKENS = 33
 NUM_CONTACT_CLASSES = 5
+MSA_GAP_TOKEN_ID = 1
+MSA_UNK_TOKEN_ID = 22
+CANONICAL_AMINO_ACIDS: tuple[str, ...] = (
+    "ALA",
+    "ARG",
+    "ASN",
+    "ASP",
+    "CYS",
+    "GLN",
+    "GLU",
+    "GLY",
+    "HIS",
+    "ILE",
+    "LEU",
+    "LYS",
+    "MET",
+    "PHE",
+    "PRO",
+    "SER",
+    "THR",
+    "TRP",
+    "TYR",
+    "VAL",
+)
 
 _ELEMENT_SYMBOLS: Mapping[int, str] = MappingProxyType(
     {
@@ -56,11 +82,116 @@ _SIDECHAIN_BOND_WINDOWS: Mapping[tuple[str, str], tuple[float, float]] = Mapping
         ("C", "C"): (1.10, 1.80),
         ("C", "N"): (1.10, 1.70),
         ("C", "O"): (1.00, 1.60),
+        ("C", "S"): (1.45, 2.15),
     }
 )
 _SIDECHAIN_BONDS: Mapping[str, tuple[tuple[str, str], ...]] = MappingProxyType(
     {
         "GLY": (),
+        "ALA": (("CA", "CB"),),
+        "VAL": (
+            ("CA", "CB"),
+            ("CB", "CG1"),
+            ("CB", "CG2"),
+        ),
+        "LEU": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD1"),
+            ("CG", "CD2"),
+        ),
+        "ILE": (
+            ("CA", "CB"),
+            ("CB", "CG1"),
+            ("CB", "CG2"),
+            ("CG1", "CD1"),
+        ),
+        "SER": (
+            ("CA", "CB"),
+            ("CB", "OG"),
+        ),
+        "THR": (
+            ("CA", "CB"),
+            ("CB", "OG1"),
+            ("CB", "CG2"),
+        ),
+        "CYS": (
+            ("CA", "CB"),
+            ("CB", "SG"),
+        ),
+        "MET": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "SD"),
+            ("SD", "CE"),
+        ),
+        "PRO": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD"),
+            ("CD", "N"),
+        ),
+        "ASP": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "OD1"),
+            ("CG", "OD2"),
+        ),
+        "ASN": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "OD1"),
+            ("CG", "ND2"),
+        ),
+        "GLU": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD"),
+            ("CD", "OE1"),
+            ("CD", "OE2"),
+        ),
+        "GLN": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD"),
+            ("CD", "OE1"),
+            ("CD", "NE2"),
+        ),
+        "LYS": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD"),
+            ("CD", "CE"),
+            ("CE", "NZ"),
+        ),
+        "ARG": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD"),
+            ("CD", "NE"),
+            ("NE", "CZ"),
+            ("CZ", "NH1"),
+            ("CZ", "NH2"),
+        ),
+        "HIS": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "ND1"),
+            ("ND1", "CE1"),
+            ("CE1", "NE2"),
+            ("NE2", "CD2"),
+            ("CD2", "CG"),
+        ),
+        "PHE": (
+            ("CA", "CB"),
+            ("CB", "CG"),
+            ("CG", "CD1"),
+            ("CG", "CD2"),
+            ("CD1", "CE1"),
+            ("CD2", "CE2"),
+            ("CE1", "CZ"),
+            ("CE2", "CZ"),
+        ),
         "TYR": (
             ("CA", "CB"),
             ("CB", "CG"),
@@ -71,30 +202,6 @@ _SIDECHAIN_BONDS: Mapping[str, tuple[tuple[str, str], ...]] = MappingProxyType(
             ("CE1", "CZ"),
             ("CE2", "CZ"),
             ("CZ", "OH"),
-        ),
-        "ASP": (
-            ("CA", "CB"),
-            ("CB", "CG"),
-            ("CG", "OD1"),
-            ("CG", "OD2"),
-        ),
-        "PRO": (
-            ("CA", "CB"),
-            ("CB", "CG"),
-            ("CG", "CD"),
-            ("CD", "N"),
-        ),
-        "GLU": (
-            ("CA", "CB"),
-            ("CB", "CG"),
-            ("CG", "CD"),
-            ("CD", "OE1"),
-            ("CD", "OE2"),
-        ),
-        "THR": (
-            ("CA", "CB"),
-            ("CB", "OG1"),
-            ("CB", "CG2"),
         ),
         "TRP": (
             ("CA", "CB"),
@@ -284,19 +391,263 @@ CHIGNOLIN_RESIDUE_TEMPLATES: Mapping[str, ResidueTemplate] = MappingProxyType(
     }
 )
 
+_EXTRA_CANONICAL_RESIDUE_TEMPLATES: Mapping[str, ResidueTemplate] = MappingProxyType(
+    {
+        "ALA": ResidueTemplate(
+            res_name="ALA",
+            token_id=2,
+            atom_names=("N", "CA", "C", "O", "CB"),
+            elements=(7, 6, 6, 8, 6),
+            coords=(
+                (-1.311976, 1.2559, 0.201445),
+                (-0.786976, -0.1071, 0.201445),
+                (0.738024, -0.1071, 0.201445),
+                (1.368348, -1.16448, 0.201445),
+                (-1.312931, -0.883878, -1.007226),
+            ),
+        ),
+        "ARG": ResidueTemplate(
+            res_name="ARG",
+            token_id=3,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "CD", "NE", "CZ", "NH1", "NH2"),
+            elements=(7, 6, 6, 8, 6, 6, 6, 7, 6, 7, 7),
+            coords=(
+                (0.98727, 2.423531, 1.527839),
+                (1.51227, 1.060531, 1.527839),
+                (3.03727, 1.060531, 1.527839),
+                (3.667595, 0.003151, 1.527839),
+                (0.986315, 0.283752, 0.319168),
+                (-0.517125, 0.060318, 0.33132),
+                (-0.974994, -0.715144, -0.893186),
+                (-2.418193, -0.935999, -0.892586),
+                (-3.074727, -1.586637, -1.847507),
+                (-2.421287, -2.085678, -2.887819),
+                (-4.389151, -1.742644, -1.768587),
+            ),
+        ),
+        "ASN": ResidueTemplate(
+            res_name="ASN",
+            token_id=4,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "OD1", "ND2"),
+            elements=(7, 6, 6, 8, 6, 6, 8, 7),
+            coords=(
+                (-0.240037, 1.64374, 0.530234),
+                (0.284963, 0.28074, 0.530234),
+                (1.809963, 0.28074, 0.530234),
+                (2.440288, -0.77664, 0.530234),
+                (-0.240992, -0.496038, -0.678437),
+                (-1.742575, -0.699346, -0.631837),
+                (-2.409144, -0.261423, 0.305857),
+                (-2.279918, -1.366272, -1.646753),
+            ),
+        ),
+        "CYS": ResidueTemplate(
+            res_name="CYS",
+            token_id=6,
+            atom_names=("N", "CA", "C", "O", "CB", "SG"),
+            elements=(7, 6, 6, 8, 6, 16),
+            coords=(
+                (-0.869036, 1.420798, 0.344445),
+                (-0.344036, 0.057798, 0.344445),
+                (1.180964, 0.057798, 0.344445),
+                (1.811289, -0.999582, 0.344445),
+                (-0.869991, -0.71898, -0.864226),
+                (-2.657644, -0.989388, -0.857999),
+            ),
+        ),
+        "GLN": ResidueTemplate(
+            res_name="GLN",
+            token_id=7,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "CD", "OE1", "NE2"),
+            elements=(7, 6, 6, 8, 6, 6, 6, 8, 7),
+            coords=(
+                (0.011172, 1.991906, 1.056002),
+                (0.536172, 0.628906, 1.056002),
+                (2.061172, 0.628906, 1.056002),
+                (2.691497, -0.428473, 1.056002),
+                (0.010217, -0.147872, -0.152669),
+                (-1.493222, -0.371306, -0.140518),
+                (-1.977289, -1.143335, -1.35209),
+                (-1.186244, -1.520117, -2.216755),
+                (-3.282135, -1.38128, -1.417978),
+            ),
+        ),
+        "HIS": ResidueTemplate(
+            res_name="HIS",
+            token_id=10,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "ND1", "CD2", "CE1", "NE2"),
+            elements=(7, 6, 6, 8, 6, 6, 7, 6, 6, 7),
+            coords=(
+                (0.475408, 1.866244, 0.610098),
+                (1.000408, 0.503244, 0.610098),
+                (2.525408, 0.503244, 0.610098),
+                (3.155733, -0.554136, 0.610098),
+                (0.474453, -0.273535, -0.598573),
+                (-1.006733, -0.489741, -0.579794),
+                (-1.614062, -1.411995, 0.244513),
+                (-2.002737, 0.097238, -1.284598),
+                (-2.91838, -1.380865, 0.044048),
+                (-3.182394, -0.4767, -0.876088),
+            ),
+        ),
+        "ILE": ResidueTemplate(
+            res_name="ILE",
+            token_id=11,
+            atom_names=("N", "CA", "C", "O", "CB", "CG1", "CG2", "CD1"),
+            elements=(7, 6, 6, 8, 6, 6, 6, 6),
+            coords=(
+                (-0.512835, 1.639574, 1.082045),
+                (0.012165, 0.276574, 1.082045),
+                (1.537165, 0.276574, 1.082045),
+                (2.167489, -0.780805, 1.082045),
+                (-0.513791, -0.500204, -0.126627),
+                (-0.088266, 0.181858, -1.428403),
+                (-2.032863, -0.568810, -0.092636),
+                (-0.569062, -0.524761, -2.680513),
+            ),
+        ),
+        "LEU": ResidueTemplate(
+            res_name="LEU",
+            token_id=12,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "CD1", "CD2"),
+            elements=(7, 6, 6, 8, 6, 6, 6, 6),
+            coords=(
+                (-0.280047, 1.810349, 0.567888),
+                (0.244953, 0.447349, 0.567888),
+                (1.769953, 0.447349, 0.567888),
+                (2.400278, -0.61003, 0.567888),
+                (-0.281002, -0.329429, -0.640784),
+                (-1.789349, -0.582971, -0.6796),
+                (-2.189389, -1.253478, -1.988403),
+                (-2.212838, -1.490248, 0.469348),
+            ),
+        ),
+        "LYS": ResidueTemplate(
+            res_name="LYS",
+            token_id=13,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "CD", "CE", "NZ"),
+            elements=(7, 6, 6, 8, 6, 6, 6, 6, 7),
+            coords=(
+                (0.304467, 2.049225, 1.077471),
+                (0.829467, 0.686225, 1.077471),
+                (2.354467, 0.686225, 1.077471),
+                (2.984792, -0.371154, 1.077471),
+                (0.303512, -0.090553, -0.1312),
+                (-1.201421, -0.310225, -0.11212),
+                (-1.674297, -1.084962, -1.331371),
+                (-3.177409, -1.303043, -1.310012),
+                (-3.645531, -2.061722, -2.502651),
+            ),
+        ),
+        "MET": ResidueTemplate(
+            res_name="MET",
+            token_id=14,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "SD", "CE"),
+            elements=(7, 6, 6, 8, 6, 6, 16, 6),
+            coords=(
+                (-0.046598, 1.835084, 0.810967),
+                (0.478402, 0.472084, 0.810967),
+                (2.003402, 0.472084, 0.810967),
+                (2.633727, -0.585296, 0.810967),
+                (-0.047553, -0.304694, -0.397704),
+                (-1.551654, -0.522919, -0.376332),
+                (-2.142105, -1.440239, -1.811846),
+                (-3.898511, -1.511946, -1.468953),
+            ),
+        ),
+        "PHE": ResidueTemplate(
+            res_name="PHE",
+            token_id=15,
+            atom_names=("N", "CA", "C", "O", "CB", "CG", "CD1", "CD2", "CE1", "CE2", "CZ"),
+            elements=(7, 6, 6, 8, 6, 6, 6, 6, 6, 6, 6),
+            coords=(
+                (0.777609, 1.907528, 0.686607),
+                (1.302609, 0.544528, 0.686607),
+                (2.827609, 0.544528, 0.686607),
+                (3.457934, -0.512852, 0.686607),
+                (0.776654, -0.232251, -0.522064),
+                (-0.709479, -0.449179, -0.503223),
+                (-1.565285, 0.471009, -1.083143),
+                (-1.251927, -1.573467, 0.094425),
+                (-2.932685, 0.271411, -1.065807),
+                (-2.619327, -1.773064, 0.111761),
+                (-3.45881, -0.856476, -0.464985),
+            ),
+        ),
+        "SER": ResidueTemplate(
+            res_name="SER",
+            token_id=17,
+            atom_names=("N", "CA", "C", "O", "CB", "OG"),
+            elements=(7, 6, 6, 8, 6, 8),
+            coords=(
+                (-1.193715, 1.302178, 0.517893),
+                (-0.668715, -0.060822, 0.517893),
+                (0.856285, -0.060822, 0.517893),
+                (1.48661, -1.118202, 0.517893),
+                (-1.19467, -0.837601, -0.690779),
+                (-0.709567, -0.277667, -1.898685),
+            ),
+        ),
+        "VAL": ResidueTemplate(
+            res_name="VAL",
+            token_id=21,
+            atom_names=("N", "CA", "C", "O", "CB", "CG1", "CG2"),
+            elements=(7, 6, 6, 8, 6, 6, 6),
+            coords=(
+                (-0.8618, 1.66365, 0.449272),
+                (-0.3368, 0.30065, 0.449272),
+                (1.1882, 0.30065, 0.449272),
+                (1.818525, -0.756729, 0.449272),
+                (-0.862755, -0.476128, -0.759399),
+                (-0.314253, -1.900144, -0.759399),
+                (-2.386806, -0.546358, -0.727564),
+            ),
+        ),
+    }
+)
+
+CANONICAL_RESIDUE_TEMPLATES: Mapping[str, ResidueTemplate] = MappingProxyType(
+    {**CHIGNOLIN_RESIDUE_TEMPLATES, **_EXTRA_CANONICAL_RESIDUE_TEMPLATES}
+)
+
 LETTER_TO_RESNAME: Mapping[str, str] = MappingProxyType(
     {
-        "G": "GLY",
-        "Y": "TYR",
+        "A": "ALA",
+        "R": "ARG",
+        "N": "ASN",
         "D": "ASP",
-        "P": "PRO",
+        "C": "CYS",
+        "Q": "GLN",
         "E": "GLU",
+        "G": "GLY",
+        "H": "HIS",
+        "I": "ILE",
+        "L": "LEU",
+        "K": "LYS",
+        "M": "MET",
+        "F": "PHE",
+        "P": "PRO",
+        "S": "SER",
         "T": "THR",
         "W": "TRP",
+        "Y": "TYR",
+        "V": "VAL",
     }
 )
 LETTER_TO_TOKEN_ID: Mapping[str, int] = MappingProxyType(
-    {letter: CHIGNOLIN_RESIDUE_TEMPLATES[res].token_id for letter, res in LETTER_TO_RESNAME.items()}
+    {
+        letter: CANONICAL_RESIDUE_TEMPLATES[res].token_id
+        for letter, res in LETTER_TO_RESNAME.items()
+    }
+)
+_AMBIGUOUS_MSA_LETTERS: frozenset[str] = frozenset({"B", "Z", "U", "O", "J"})
+MSA_LETTER_TO_TOKEN_ID: Mapping[str, int] = MappingProxyType(
+    {
+        **LETTER_TO_TOKEN_ID,
+        "-": MSA_GAP_TOKEN_ID,
+        "X": MSA_UNK_TOKEN_ID,
+        **dict.fromkeys(_AMBIGUOUS_MSA_LETTERS, MSA_UNK_TOKEN_ID),
+    }
 )
 
 
@@ -383,13 +734,13 @@ class BioEmu2Features:
         token_bonds: Pairwise token bond matrix, shape ``(1, T, T, 1)``.
         contact_conditioning: Contact class conditioning, shape ``(1, T, T, 5)``.
         contact_threshold: Contact distance thresholds, shape ``(1, T, T)``.
-        msa: Single-row one-hot MSA tensor, shape ``(1, 1, T, 33)``.
-        msa_mask: MSA valid-entry mask, shape ``(1, 1, T)``.
-        msa_paired: MSA pairing indicators, shape ``(1, 1, T)``.
-        has_deletion: MSA deletion indicator tensor, shape ``(1, 1, T)``.
-        deletion_value: MSA deletion count tensor, shape ``(1, 1, T)``.
+        msa: One-hot MSA tensor, shape ``(1, M, T, 33)``.
+        msa_mask: MSA valid-entry mask, shape ``(1, M, T)``.
+        msa_paired: MSA pairing indicators, shape ``(1, M, T)``.
+        has_deletion: MSA deletion indicator tensor, shape ``(1, M, T)``.
+        deletion_value: MSA deletion count tensor, shape ``(1, M, T)``.
         deletion_mean: Mean deletion values per token, shape ``(1, T)``.
-        profile: Sequence profile matching ``msa[:, 0, :, :]``, shape ``(1, T, 33)``.
+        profile: Mean MSA sequence profile, shape ``(1, T, 33)``.
         coords_cond: Conditioning coordinates, shape ``(1, N_pad, 3)``.
         is_dynamics_conditioned: Dynamics conditioning flag, shape ``(1, 1)``.
         dt: Dynamics timestep in conditioning units, shape ``(1, 1)``.
@@ -435,51 +786,232 @@ class BioEmu2Features:
     dt: np.ndarray
 
 
-def build_chignolin_features(
+def validate_protein_sequence(sequence: str) -> str:
+    """Validate and normalize a single-chain canonical protein sequence.
+
+    Args:
+        sequence: One-letter amino acid sequence string.
+
+    Returns:
+        Normalized uppercase sequence containing only the 20 canonical
+        one-letter amino acid codes.
+
+    Raises:
+        ValueError: If ``sequence`` is not a string, is empty, or contains any
+            character outside the 20 canonical one-letter amino acids.
+    """
+    if not isinstance(sequence, str):
+        raise ValueError(f"sequence must be a string, got {type(sequence).__name__}.")
+    normalized = sequence.strip().upper()
+    if not normalized:
+        raise ValueError("sequence must be a non-empty canonical protein sequence.")
+    invalid = sorted({ch for ch in normalized if ch not in LETTER_TO_RESNAME})
+    if invalid:
+        raise ValueError(
+            f"sequence contains unsupported amino acid characters: {invalid}. "
+            "Expected only the 20 canonical one-letter codes."
+        )
+    return normalized
+
+
+def _strip_a3m_insertions(raw_sequence: str) -> tuple[str, list[int]]:
+    """Strip lowercase A3M insertion columns and return per-column deletion counts."""
+    aligned_chars: list[str] = []
+    deletions: list[int] = []
+    pending = 0
+    for ch in raw_sequence:
+        if "a" <= ch <= "z":
+            pending += 1
+            continue
+        if ch == ".":
+            continue
+        aligned_chars.append(ch)
+        deletions.append(pending)
+        pending = 0
+    return "".join(aligned_chars), deletions
+
+
+def load_a3m_msa(
+    path: str | Path,
     *,
+    max_sequences: int | None = None,
+    preserve_insertions: bool = True,
+) -> tuple[str, list[str]]:
+    """Parse an A3M or FASTA multiple sequence alignment in pure Python.
+
+    Removes ``.`` padding characters, verifies that every aligned row matches
+    the query length, preserves gaps ``-`` and unknown residues ``X``
+    (normalizing ambiguous uppercase codes ``B, Z, U, O, J`` to ``X``), and by
+    default retains lowercase A3M insertion letters so downstream
+    ``build_bioemu2_features`` computes exact deletion features.
+
+    Args:
+        path: Path to the ``.a3m`` or aligned FASTA file.
+        max_sequences: Optional maximum number of alignment rows to return,
+            including the query sequence in row 0.
+        preserve_insertions: When ``True`` (default), keep lowercase A3M
+            insertion letters in returned MSA rows so ``build_bioemu2_features``
+            populates ``has_deletion``, ``deletion_value``, and
+            ``deletion_mean``. When ``False``, strip lowercase insertions so
+            every returned row has exact length ``len(query_sequence)``.
+
+    Returns:
+        Tuple ``(query_sequence, msa_sequences)`` where ``query_sequence`` is
+        the canonical uppercase query string and ``msa_sequences`` is the list
+        of aligned MSA strings starting with ``query_sequence``.
+
+    Raises:
+        ValueError: If ``max_sequences`` is invalid, the file is empty or
+            malformed, the query contains non-canonical characters, or any
+            alignment row has a mismatched length or invalid symbol.
+    """
+    if max_sequences is not None:
+        if (
+            isinstance(max_sequences, (bool, np.bool_))
+            or not isinstance(max_sequences, (int, np.integer))
+            or int(max_sequences) < 1
+        ):
+            raise ValueError(
+                f"max_sequences must be a positive integer or None, got {max_sequences!r}."
+            )
+        limit: int | None = int(max_sequences)
+    else:
+        limit = None
+
+    text = Path(path).read_text(encoding="utf-8")
+    raw_records: list[tuple[str, str]] = []
+    current_header: str | None = None
+    current_parts: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = raw_line.replace("\x00", "").strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(">"):
+            if current_header is not None:
+                raw_records.append((current_header, "".join(current_parts)))
+                if limit is not None and len(raw_records) >= limit:
+                    current_header = None
+                    current_parts = []
+                    break
+            current_header = line[1:].strip() or f"seq_{len(raw_records)}"
+            current_parts = []
+        else:
+            if current_header is None:
+                raise ValueError("A3M file must begin with a '>' header record before sequences.")
+            current_parts.append(line)
+
+    if current_header is not None and (limit is None or len(raw_records) < limit):
+        raw_records.append((current_header, "".join(current_parts)))
+
+    if not raw_records:
+        raise ValueError("A3M file contains no sequence records.")
+
+    raw_query_header, raw_query_seq = raw_records[0]
+    aligned_query, _ = _strip_a3m_insertions(raw_query_seq)
+    if not aligned_query:
+        raise ValueError(
+            f"Query sequence {raw_query_header!r} is empty after stripping insertions."
+        )
+    query_sequence = validate_protein_sequence(aligned_query)
+    query_len = len(query_sequence)
+
+    msa_sequences: list[str] = [query_sequence]
+    for row_idx, (header, raw_seq) in enumerate(raw_records[1:], start=1):
+        normalized_chars: list[str] = []
+        aligned_count = 0
+        for ch in raw_seq:
+            if ch == ".":
+                continue
+            if "a" <= ch <= "z":
+                if preserve_insertions:
+                    normalized_chars.append(ch)
+                continue
+            if ch in LETTER_TO_RESNAME or ch in ("-", "X"):
+                normalized_chars.append(ch)
+                aligned_count += 1
+            elif ch in _AMBIGUOUS_MSA_LETTERS:
+                normalized_chars.append("X")
+                aligned_count += 1
+            else:
+                raise ValueError(
+                    f"MSA row {row_idx} ({header!r}) contains invalid aligned character {ch!r}."
+                )
+        if aligned_count != query_len:
+            raise ValueError(
+                f"MSA row {row_idx} ({header!r}) has aligned length {aligned_count}, "
+                f"expected query length {query_len}."
+            )
+        msa_sequences.append("".join(normalized_chars))
+
+    return query_sequence, msa_sequences
+
+
+def build_bioemu2_features(
+    sequence: str,
+    *,
+    msa_sequences: Sequence[str] | None = None,
     mode: str = "structure",
     window_size: int = 32,
     padded_atoms: int | None = None,
 ) -> BioEmu2Features:
-    """Build verified batch-size-1 features for Chignolin (``GYDPETGTWG``).
+    """Build batch-size-1 BioEmu-2 features for any canonical protein sequence.
 
     Args:
+        sequence: Canonical single-chain one-letter amino acid sequence.
+        msa_sequences: Optional sequence of aligned MSA rows (or raw A3M rows
+            with lowercase insertions). When omitted, builds a query-only
+            single-row MSA ``[sequence]``.
         mode: Inference mode name, either ``"structure"`` (ID 7) or
             ``"equilibrium"`` (ID 4).
         window_size: Atom-attention window size used to validate padding.
         padded_atoms: Optional explicit padded atom count. When omitted, pads
-            ``76`` atoms up to the next multiple of ``window_size``.
+            the total heavy-atom count up to the next multiple of
+            ``window_size``.
 
     Returns:
         Frozen ``BioEmu2Features`` instance containing float32, int32, and bool
         NumPy arrays with batch size 1.
 
     Raises:
-        ValueError: If ``mode`` is unsupported, ``window_size`` is not positive,
-            or ``padded_atoms`` is smaller than 76 or not divisible by
-            ``window_size``.
+        ValueError: If ``sequence``, ``msa_sequences``, ``mode``,
+            ``window_size``, or ``padded_atoms`` is invalid.
     """
+    clean_seq = validate_protein_sequence(sequence)
     if mode not in METHOD_MODE_IDS:
         supported = ", ".join(sorted(METHOD_MODE_IDS))
         raise ValueError(f"Unsupported mode {mode!r}. Expected one of: {supported}.")
-    if window_size <= 0:
+    if (
+        isinstance(window_size, (bool, np.bool_))
+        or not isinstance(window_size, (int, np.integer))
+        or int(window_size) <= 0
+    ):
         raise ValueError(f"window_size must be positive, got {window_size}.")
+    win_size = int(window_size)
+
+    templates = [CANONICAL_RESIDUE_TEMPLATES[LETTER_TO_RESNAME[letter]] for letter in clean_seq]
+    num_tokens = len(clean_seq)
+    num_atoms = sum(len(tmpl.atom_names) for tmpl in templates)
 
     if padded_atoms is None:
-        num_atoms_padded = ((CHIGNOLIN_NUM_ATOMS + window_size - 1) // window_size) * window_size
+        num_atoms_padded = ((num_atoms + win_size - 1) // win_size) * win_size
     else:
-        if padded_atoms < CHIGNOLIN_NUM_ATOMS:
+        if (
+            isinstance(padded_atoms, (bool, np.bool_))
+            or not isinstance(padded_atoms, (int, np.integer))
+        ):
+            raise ValueError(f"padded_atoms must be an integer or None, got {padded_atoms!r}.")
+        pad_val = int(padded_atoms)
+        if pad_val < num_atoms:
             raise ValueError(
-                f"padded_atoms must be at least {CHIGNOLIN_NUM_ATOMS}, got {padded_atoms}."
+                f"padded_atoms must be at least {num_atoms}, got {pad_val}."
             )
-        if padded_atoms % window_size != 0:
+        if pad_val % win_size != 0:
             raise ValueError(
-                f"padded_atoms ({padded_atoms}) must be divisible by window_size ({window_size})."
+                f"padded_atoms ({pad_val}) must be divisible by window_size ({win_size})."
             )
-        num_atoms_padded = padded_atoms
+        num_atoms_padded = pad_val
 
-    num_tokens = CHIGNOLIN_NUM_TOKENS
-    num_atoms = CHIGNOLIN_NUM_ATOMS
     method_id = METHOD_MODE_IDS[mode]
 
     residue_names: list[str] = []
@@ -499,13 +1031,11 @@ def build_chignolin_features(
     atom_mask = np.zeros((1, num_atoms_padded), dtype=bool)
 
     offset = 0
-    for token_idx, letter in enumerate(CHIGNOLIN_SEQUENCE):
-        res_name = LETTER_TO_RESNAME[letter]
-        template = CHIGNOLIN_RESIDUE_TEMPLATES[res_name]
+    for token_idx, template in enumerate(templates):
         n_res_atoms = len(template.atom_names)
         end = offset + n_res_atoms
 
-        residue_names.append(res_name)
+        residue_names.append(template.res_name)
         res_type[0, token_idx] = template.token_id
         token_center_atom_index[0, token_idx] = offset + template.atom_names.index("CA")
 
@@ -526,9 +1056,6 @@ def build_chignolin_features(
         atom_mask[0, offset:end] = True
         offset = end
 
-    if offset != num_atoms:
-        raise RuntimeError(f"Expected {num_atoms} Chignolin atoms, assembled {offset}.")
-
     token_pad_mask = np.ones((1, num_tokens), dtype=bool)
     residue_index = np.arange(num_tokens, dtype=np.int32)[None, :]
     asym_id = np.zeros((1, num_tokens), dtype=np.int32)
@@ -545,22 +1072,57 @@ def build_chignolin_features(
     contact_conditioning[..., 0] = 1.0
     contact_threshold = np.zeros((1, num_tokens, num_tokens), dtype=np.float32)
 
-    msa = np.zeros((1, 1, num_tokens, NUM_MSA_TOKENS), dtype=np.float32)
-    for token_idx in range(num_tokens):
-        msa[0, 0, token_idx, int(res_type[0, token_idx])] = 1.0
-    msa_mask = np.ones((1, 1, num_tokens), dtype=bool)
-    msa_paired = np.ones((1, 1, num_tokens), dtype=np.float32)
-    has_deletion = np.zeros((1, 1, num_tokens), dtype=np.float32)
-    deletion_value = np.zeros((1, 1, num_tokens), dtype=np.float32)
-    deletion_mean = np.zeros((1, num_tokens), dtype=np.float32)
-    profile = msa[:, 0, :, :].copy()
+    if msa_sequences is None:
+        raw_msa_rows: Sequence[str] = (clean_seq,)
+    else:
+        if isinstance(msa_sequences, (str, bytes, bytearray)):
+            raise ValueError(
+                "msa_sequences must be a sequence of aligned strings, not a bare string."
+            )
+        raw_msa_rows = tuple(msa_sequences)
+        if not raw_msa_rows:
+            raise ValueError("msa_sequences must contain at least one aligned sequence.")
+
+    num_seqs = len(raw_msa_rows)
+    msa = np.zeros((1, num_seqs, num_tokens, NUM_MSA_TOKENS), dtype=np.float32)
+    raw_deletions = np.zeros((num_seqs, num_tokens), dtype=np.float64)
+    for row_idx, raw_row in enumerate(raw_msa_rows):
+        if not isinstance(raw_row, str):
+            raise ValueError(
+                f"msa_sequences[{row_idx}] must be a string, got {type(raw_row).__name__}."
+            )
+        aligned_row, deletions = _strip_a3m_insertions(raw_row.strip())
+        if len(aligned_row) != num_tokens:
+            raise ValueError(
+                f"msa_sequences[{row_idx}] has aligned length {len(aligned_row)}, "
+                f"expected sequence length {num_tokens}."
+            )
+        raw_deletions[row_idx, :] = np.asarray(deletions, dtype=np.float64)
+        for token_idx, ch in enumerate(aligned_row):
+            token_id = MSA_LETTER_TO_TOKEN_ID.get(ch)
+            if token_id is None:
+                raise ValueError(
+                    f"msa_sequences[{row_idx}] contains unsupported aligned character {ch!r}."
+                )
+            msa[0, row_idx, token_idx, token_id] = 1.0
+
+    msa_mask = np.ones((1, num_seqs, num_tokens), dtype=bool)
+    msa_paired = np.ones((1, num_seqs, num_tokens), dtype=np.float32)
+    has_deletion = (raw_deletions > 0.0).astype(np.float32)[None, :, :]
+    deletion_value = ((2.0 / np.pi) * np.arctan(raw_deletions / 3.0)).astype(np.float32)[
+        None, :, :
+    ]
+    deletion_mean = (
+        (2.0 / np.pi) * np.arctan(np.mean(raw_deletions, axis=0) / 3.0)
+    ).astype(np.float32)[None, :]
+    profile = np.mean(msa, axis=1, dtype=np.float64).astype(np.float32)
 
     coords_cond = np.zeros((1, num_atoms_padded, 3), dtype=np.float32)
     is_dynamics_conditioned = np.zeros((1, 1), dtype=bool)
     dt = np.zeros((1, 1), dtype=np.float32)
 
     return BioEmu2Features(
-        sequence=CHIGNOLIN_SEQUENCE,
+        sequence=clean_seq,
         residue_names=tuple(residue_names),
         atom_names=tuple(atom_names),
         atom_elements=tuple(atom_elements),
@@ -598,6 +1160,38 @@ def build_chignolin_features(
         coords_cond=coords_cond,
         is_dynamics_conditioned=is_dynamics_conditioned,
         dt=dt,
+    )
+
+
+def build_chignolin_features(
+    *,
+    mode: str = "structure",
+    window_size: int = 32,
+    padded_atoms: int | None = None,
+) -> BioEmu2Features:
+    """Build verified batch-size-1 features for Chignolin (``GYDPETGTWG``).
+
+    Args:
+        mode: Inference mode name, either ``"structure"`` (ID 7) or
+            ``"equilibrium"`` (ID 4).
+        window_size: Atom-attention window size used to validate padding.
+        padded_atoms: Optional explicit padded atom count. When omitted, pads
+            ``76`` atoms up to the next multiple of ``window_size``.
+
+    Returns:
+        Frozen ``BioEmu2Features`` instance containing float32, int32, and bool
+        NumPy arrays with batch size 1.
+
+    Raises:
+        ValueError: If ``mode`` is unsupported, ``window_size`` is not positive,
+            or ``padded_atoms`` is smaller than 76 or not divisible by
+            ``window_size``.
+    """
+    return build_bioemu2_features(
+        CHIGNOLIN_SEQUENCE,
+        mode=mode,
+        window_size=window_size,
+        padded_atoms=padded_atoms,
     )
 
 
@@ -851,8 +1445,8 @@ def evaluate_protein_geometry(
     """Compute pure-NumPy heavy-atom protein geometry diagnostics.
 
     The covalent mainchain, peptide, and sidechain bond-length windows mirror
-    upstream ``src/bioemu2/physicality.py`` for the seven residue types in
-    Chignolin. The 1-2 and 1-3 excluded non-bonded clash checks (``< 1.2 A``
+    upstream ``src/bioemu2/physicality.py`` across all 20 canonical amino acid
+    residue types. The 1-2 and 1-3 excluded non-bonded clash checks (``< 1.2 A``
     and ``< 2.0 A``) are local heavy-atom diagnostics rather than an upstream
     physicality rule.
 
