@@ -241,21 +241,32 @@ def _validate_optional_eri_backend(
     return value
 
 
+def _validate_optional_nonneg_real(
+    value: object,
+    name: str,
+) -> float | None:
+    if value is None:
+        return None
+    return _validate_nonneg_real(value, name)
+
+
 def _merge_schwarz_tol(
     schwarz_tol: object,
     config_schwarz_tol: float | None,
 ) -> float:
-    req = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    if config_schwarz_tol is None:
-        return req
-    cfg = _validate_nonneg_real(config_schwarz_tol, "grad_config.schwarz_tol")
-    if req != _DEFAULT_SCHWARZ_TOL and cfg != _DEFAULT_SCHWARZ_TOL and req != cfg:
+    req = _validate_optional_nonneg_real(schwarz_tol, "schwarz_tol")
+    cfg = _validate_optional_nonneg_real(config_schwarz_tol, "grad_config.schwarz_tol")
+    if req is not None and cfg is not None and req != cfg:
         msg = (
             f"schwarz_tol={req!r} conflicts with grad_config.schwarz_tol={cfg!r}, "
             "set only one or pass matching values"
         )
         raise ValueError(msg)
-    return req if req != _DEFAULT_SCHWARZ_TOL else cfg
+    if req is not None:
+        return req
+    if cfg is not None:
+        return cfg
+    return _DEFAULT_SCHWARZ_TOL
 
 
 def _merge_eri_precision_request(
@@ -293,11 +304,31 @@ def _resolve_grad_eri_options(
     *,
     eri_backend: EriBackend | None,
     eri_precision: EriPrecision | None,
+    integrals_eri_precision: EriPrecision | None = None,
 ) -> tuple[Literal["cpu", "metal"], EriPrecision]:
     """Resolve effective ERI backend and precision from resolved gradient backend and overrides."""
 
+    if integrals_eri_precision is not None:
+        if eri_precision is not None and eri_precision != integrals_eri_precision:
+            msg = (
+                f"eri_precision={eri_precision!r} conflicts with prebuilt "
+                f"integrals.eri_precision={integrals_eri_precision!r}"
+            )
+            raise ValueError(msg)
+        eri_precision_eff: EriPrecision = integrals_eri_precision
+        if eri_backend == "metal":
+            if not mx.metal.is_available():
+                msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
+                raise RuntimeError(msg)
+            eri_backend_eff: Literal["cpu", "metal"] = "metal"
+        elif eri_backend == "cpu" or integrals_eri_precision == "fp64":
+            eri_backend_eff = "cpu"
+        else:
+            eri_backend_eff = resolved_backend
+        return eri_backend_eff, eri_precision_eff
+
     if eri_backend is None or eri_backend == "auto":
-        eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
+        eri_backend_eff = resolved_backend
     elif eri_backend == "metal":
         if not mx.metal.is_available():
             msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
@@ -307,9 +338,7 @@ def _resolve_grad_eri_options(
         eri_backend_eff = "cpu"
 
     if eri_precision is None:
-        eri_precision_eff: EriPrecision = (
-            "fp32" if eri_backend_eff == "metal" else "fp64"
-        )
+        eri_precision_eff = "fp32" if eri_backend_eff == "metal" else "fp64"
     else:
         eri_precision_eff = eri_precision
     return eri_backend_eff, eri_precision_eff
@@ -508,8 +537,9 @@ class RHFGradientConfig:
     Attributes:
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
             or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
             ``"fp64"`` on CPU.
@@ -519,14 +549,16 @@ class RHFGradientConfig:
     """
 
     backend: GradBackend = "auto"
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL
+    schwarz_tol: float | None = None
     eri_precision: EriPrecision | None = None
     eri_backend: EriBackend | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
         object.__setattr__(
-            self, "schwarz_tol", _validate_nonneg_real(self.schwarz_tol, "schwarz_tol")
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
         )
         object.__setattr__(
             self,
@@ -547,8 +579,9 @@ class UHFGradientConfig:
     Attributes:
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
             or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
             ``"fp64"`` on CPU.
@@ -558,14 +591,16 @@ class UHFGradientConfig:
     """
 
     backend: GradBackend = "auto"
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL
+    schwarz_tol: float | None = None
     eri_precision: EriPrecision | None = None
     eri_backend: EriBackend | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
         object.__setattr__(
-            self, "schwarz_tol", _validate_nonneg_real(self.schwarz_tol, "schwarz_tol")
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
         )
         object.__setattr__(
             self,
@@ -590,8 +625,9 @@ class RIMP2GradientConfig:
             iterations. Defaults to ``100``.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
             or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
             ``"fp64"`` on CPU.
@@ -603,7 +639,7 @@ class RIMP2GradientConfig:
     cphf_tol: float = 1e-11
     cphf_max_iter: int = 100
     backend: GradBackend = "auto"
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL
+    schwarz_tol: float | None = None
     eri_precision: EriPrecision | None = None
     eri_backend: EriBackend | None = None
 
@@ -617,7 +653,9 @@ class RIMP2GradientConfig:
         object.__setattr__(self, "cphf_max_iter", max_iter)
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
         object.__setattr__(
-            self, "schwarz_tol", _validate_nonneg_real(self.schwarz_tol, "schwarz_tol")
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
         )
         object.__setattr__(
             self,
@@ -642,8 +680,9 @@ class RIUMP2GradientConfig:
             ``100``.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
             or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
             ``"fp64"`` on CPU.
@@ -655,7 +694,7 @@ class RIUMP2GradientConfig:
     cphf_tol: float = 1e-11
     cphf_max_iter: int = 100
     backend: GradBackend = "auto"
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL
+    schwarz_tol: float | None = None
     eri_precision: EriPrecision | None = None
     eri_backend: EriBackend | None = None
 
@@ -669,7 +708,9 @@ class RIUMP2GradientConfig:
         object.__setattr__(self, "cphf_max_iter", max_iter)
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
         object.__setattr__(
-            self, "schwarz_tol", _validate_nonneg_real(self.schwarz_tol, "schwarz_tol")
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
         )
         object.__setattr__(
             self,
@@ -2314,7 +2355,7 @@ def run_rhf_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+    schwarz_tol: float | None = None,
     eri_precision: EriPrecision | None = None,
     eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
@@ -2350,14 +2391,17 @@ def run_rhf_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
-            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
-            ``"fp64"`` on CPU.
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
         eri_backend: Optional three-center ERI backend override, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
-            gradient backend.
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -2420,6 +2464,7 @@ def run_rhf_gradient(
         resolved_backend,
         eri_backend=eri_backend_req,
         eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
     )
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
@@ -2615,7 +2660,7 @@ def run_rimp2_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+    schwarz_tol: float | None = None,
     eri_precision: EriPrecision | None = None,
     eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
@@ -2655,14 +2700,17 @@ def run_rimp2_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
-            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
-            ``"fp64"`` on CPU.
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
         eri_backend: Optional three-center ERI backend override, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
-            gradient backend.
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -2731,6 +2779,7 @@ def run_rimp2_gradient(
         resolved_backend,
         eri_backend=eri_backend_req,
         eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
     )
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
@@ -3331,7 +3380,7 @@ def run_uhf_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+    schwarz_tol: float | None = None,
     eri_precision: EriPrecision | None = None,
     eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
@@ -3368,14 +3417,17 @@ def run_uhf_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
-            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
-            ``"fp64"`` on CPU.
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
         eri_backend: Optional three-center ERI backend override, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
-            gradient backend.
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -3439,6 +3491,7 @@ def run_uhf_gradient(
         resolved_backend,
         eri_backend=eri_backend_req,
         eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
     )
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
@@ -3651,7 +3704,7 @@ def run_riump2_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+    schwarz_tol: float | None = None,
     eri_precision: EriPrecision | None = None,
     eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
@@ -3692,14 +3745,17 @@ def run_riump2_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
-            FP32 three-center ERIs. Defaults to ``1e-12``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
         eri_precision: Optional three-center ERI precision override, ``"fp64"``
-            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
-            ``"fp64"`` on CPU.
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
         eri_backend: Optional three-center ERI backend override, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
-            gradient backend.
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -3769,6 +3825,7 @@ def run_riump2_gradient(
         resolved_backend,
         eri_backend=eri_backend_req,
         eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
     )
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
@@ -4700,7 +4757,7 @@ class QCForceTerm:
         point_charges: PointChargeField | None = None,
         lindep: float = 1e-12,
         pair_screen_tol: float = 1e-15,
-        schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+        schwarz_tol: float | None = None,
         eri_precision: EriPrecision | None = None,
         eri_backend: EriBackend | None = None,
         backend: GradBackend = "auto",
@@ -4741,8 +4798,9 @@ class QCForceTerm:
             lindep: Auxiliary metric eigenvalue threshold. Defaults to ``1e-12``.
             pair_screen_tol: Three-center pair screening threshold. Defaults to
                 ``1e-15``.
-            schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for
-                Metal FP32 three-center ERIs. Defaults to ``1e-12``.
+            schwarz_tol: Optional Cauchy-Schwarz shell-triple screening
+                threshold for Metal FP32 three-center ERIs. When ``None``,
+                defaults to ``1e-12``.
             eri_precision: Optional three-center ERI precision override,
                 ``"fp64"`` or ``"fp32"``. When ``None``, derives ``"fp32"`` on
                 Metal and ``"fp64"`` on CPU.

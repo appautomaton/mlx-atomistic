@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import re
 
@@ -374,6 +375,7 @@ def test_grad_and_force_term_eri_option_validation_and_forwarding(
         assert cfg_ok.schwarz_tol == pytest.approx(1e-9)
         assert cfg_ok.eri_precision == "fp32"
         assert cfg_ok.eri_backend == "cpu"
+        assert cfg_cls().schwarz_tol is None
         with pytest.raises(ValueError, match="schwarz_tol"):
             cfg_cls(schwarz_tol=-1.0)
         with pytest.raises(ValueError, match="schwarz_tol"):
@@ -383,7 +385,18 @@ def test_grad_and_force_term_eri_option_validation_and_forwarding(
         with pytest.raises(ValueError, match="eri_backend"):
             cfg_cls(eri_backend="bogus")  # type: ignore[arg-type]
 
-    # 3. _resolve_grad_eri_options defaults, overrides, and fail-closed Metal checks.
+    # Validate exch_scratch_cap rejects bool, non-int, and non-positive values.
+    dummy_b = mx.zeros((1, 2, 2), dtype=mx.float32)
+    dummy_m = mx.zeros((2, 2), dtype=mx.float32)
+    for bad_cap in (False, True, 0, -1, 1.5):
+        with pytest.raises(ValueError, match="exch_scratch_cap"):
+            _grad_metal_mod._exchange_slab_k_gpu(
+                dummy_b,
+                dummy_m,
+                exch_scratch_cap=bad_cap,  # type: ignore[arg-type]
+            )
+
+    # 3. _resolve_grad_eri_options defaults, overrides, prebuilt alignment, and fail-closed Metal.
     assert _grad_mod._resolve_grad_eri_options(
         "cpu", eri_backend=None, eri_precision=None
     ) == ("cpu", "fp64")
@@ -404,6 +417,24 @@ def test_grad_and_force_term_eri_option_validation_and_forwarding(
         assert _grad_mod._resolve_grad_eri_options(
             "cpu", eri_backend="metal", eri_precision=None
         ) == ("metal", "fp32")
+        # Prebuilt integrals align precision and keep fp64 omitted backend on CPU.
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend=None, eri_precision=None, integrals_eri_precision="fp64"
+        ) == ("cpu", "fp64")
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend=None, eri_precision=None, integrals_eri_precision="fp32"
+        ) == ("metal", "fp32")
+        assert _grad_mod._resolve_grad_eri_options(
+            "cpu", eri_backend=None, eri_precision=None, integrals_eri_precision="fp32"
+        ) == ("cpu", "fp32")
+        with pytest.raises(ValueError, match="conflicts with prebuilt"):
+            _grad_mod._resolve_grad_eri_options(
+                "metal", eri_backend=None, eri_precision="fp32", integrals_eri_precision="fp64"
+            )
+        with pytest.raises(ValueError, match="conflicts with prebuilt"):
+            _grad_mod._resolve_grad_eri_options(
+                "cpu", eri_backend=None, eri_precision="fp64", integrals_eri_precision="fp32"
+            )
 
     with monkeypatch.context() as patch:
         patch.setattr(mx.metal, "is_available", lambda: False)
@@ -429,6 +460,15 @@ def test_grad_and_force_term_eri_option_validation_and_forwarding(
             )
 
     # 4. Direct vs grad_config conflicts raise ValueError across all drivers and ForceTerms.
+    # Explicit 1e-12 must also conflict with config 1e-8 (None sentinel distinguishes omission).
+    with pytest.raises(ValueError, match="schwarz_tol"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RHFGradientConfig(schwarz_tol=1e-8),
+            schwarz_tol=1e-12,
+        )
     with pytest.raises(ValueError, match="schwarz_tol"):
         run_rhf_gradient(
             h2o,
@@ -485,6 +525,139 @@ def test_grad_and_force_term_eri_option_validation_and_forwarding(
             grad_config=RIMP2GradientConfig(schwarz_tol=1e-10),
             schwarz_tol=1e-8,
         )
+
+    # 4b. Prebuilt integrals reject conflicting eri_precision and accept matching eri_precision.
+    ri_h2o_f64 = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
+    ri_ch2_f64 = build_ri_integrals(ch2, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
+    ri_h2o_f32_tag = RIIntegrals(
+        overlap=ri_h2o_f64.overlap,
+        kinetic=ri_h2o_f64.kinetic,
+        nuclear=ri_h2o_f64.nuclear,
+        b_tensor=ri_h2o_f64.b_tensor,
+        nuclear_repulsion_energy=ri_h2o_f64.nuclear_repulsion_energy,
+        n_electrons=ri_h2o_f64.n_electrons,
+        eri_precision="fp32",
+    )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_rimp2_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_uhf_gradient(
+            ch2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_ch2_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_riump2_gradient(
+            ch2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_ch2_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_ri_cis_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f32_tag,
+            eri_precision="fp64",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_ri_cis_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f32_tag,
+            eri_precision="fp64",
+            backend="cpu",
+        )
+    # Matching eri_precision succeeds and default-None config allows explicit schwarz_tol.
+    g_match = run_rhf_gradient(
+        h2o,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        integrals=ri_h2o_f64,
+        grad_config=RHFGradientConfig(backend="cpu"),
+        schwarz_tol=1e-8,
+        eri_precision="fp64",
+    )
+    assert np.all(np.isfinite(g_match.gradient))
+    # Prebuilt FP64 integrals with missing b_tensor_mp2 stay FP64/CPU even on Metal grad backend.
+    mp2_rebuild_calls: list[dict[str, object]] = []
+    orig_grad_eri = _grad_mod.compute_eri_3c_for_grad
+
+    def _spy_mp2_rebuild(*args, **kwargs):
+        mp2_rebuild_calls.append(dict(kwargs))
+        return orig_grad_eri(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_grad_mod, "resolve_grad_backend", lambda *a, **k: "metal")
+        patch.setattr(_grad_mod, "compute_eri_3c_for_grad", _spy_mp2_rebuild)
+        # Keep CPHF and 3c-grad on CPU for this unit check while testing ERI option resolution.
+        orig_3c_grad = _grad_mod.contract_eri_3c_gradient
+        patch.setattr(
+            _grad_mod,
+            "contract_eri_3c_gradient",
+            lambda *a, **k: orig_3c_grad(*a, **{**k, "backend": "cpu"}),
+        )
+        orig_cphf = _grad_mod._solve_cphf_zvector
+        orig_jk = _grad_mod._ri_jk_response
+        patch.setattr(
+            _grad_mod,
+            "ClosedShellCPHFMetalOperator",
+            lambda *a, **k: contextlib.nullcontext(None),
+        )
+        patch.setattr(
+            _grad_mod,
+            "_ri_jk_response",
+            lambda b, d, **k: orig_jk(b, d, backend="cpu", metal_op=None),
+        )
+        patch.setattr(
+            _grad_mod,
+            "_solve_cphf_zvector",
+            lambda *a, **k: orig_cphf(*a, **{**k, "backend": "cpu", "metal_op": None}),
+        )
+        run_rimp2_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            aux_basis_mp2="def2-svp-rifit",
+            integrals=ri_h2o_f64,
+            backend="auto",
+        )
+    assert len(mp2_rebuild_calls) == 1
+    assert mp2_rebuild_calls[0]["precision"] == "fp64"
+    assert mp2_rebuild_calls[0]["backend"] == "cpu"
 
     # 5. Verify forwarding and actual ints_local / ints_work eri_precision recording on CPU.
     recorded_precs: list[str] = []
@@ -667,7 +840,7 @@ def test_excited_state_drivers_eri_option_validation_and_forwarding(
     ri_ch2 = build_ri_integrals(ch2, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
     uhf_ch2 = run_uhf(ri_ch2, spin=2, config=_TIGHT_UHF_CFG)
 
-    # 1. Bad values raise ValueError up front even with precomputed SCF and integrals.
+    # 1. Bad values and non-None ERI build options with prebuilt (scf, integrals) raise ValueError.
     for driver, scf_res, ri_res in (
         (run_ri_cis, rhf_h2o, ri_h2o),
         (run_ri_cis_d, rhf_h2o, ri_h2o),
@@ -683,8 +856,15 @@ def test_excited_state_drivers_eri_option_validation_and_forwarding(
             driver(scf_res, ri_res, n_roots=1, eri_precision="fp16", backend="cpu")  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="eri_backend"):
             driver(scf_res, ri_res, n_roots=1, eri_backend="bogus", backend="cpu")  # type: ignore[arg-type]
+        for kw in (
+            {"schwarz_tol": 1e-12},
+            {"eri_precision": "fp64"},
+            {"eri_backend": "auto"},
+        ):
+            with pytest.raises(ValueError, match="prebuilt RIIntegrals"):
+                driver(scf_res, ri_res, n_roots=1, backend="cpu", **kw)  # type: ignore[arg-type]
 
-    # 2. Autonomous (system, basis) calls forward all three ERI options to build_ri_integrals.
+    # 2. Autonomous (system, basis) calls resolve None defaults and forward explicit ERI options.
     orig_build = _excited_mod.build_ri_integrals
     seen: list[dict[str, object]] = []
 
@@ -700,9 +880,15 @@ def test_excited_state_drivers_eri_option_validation_and_forwarding(
         (run_ri_uadc2, ch2),
     ):
         seen.clear()
-
         with monkeypatch.context() as patch:
             patch.setattr(_excited_mod, "build_ri_integrals", _spy_build)
+            driver(
+                sys_obj,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                n_roots=1,
+                backend="cpu",
+            )
             driver(
                 sys_obj,
                 "sto-3g",
@@ -713,10 +899,13 @@ def test_excited_state_drivers_eri_option_validation_and_forwarding(
                 eri_backend="cpu",
                 backend="cpu",
             )
-        assert len(seen) == 1
-        assert seen[0]["schwarz_tol"] == pytest.approx(1e-9)
-        assert seen[0]["eri_precision"] == "fp32"
-        assert seen[0]["eri_backend"] == "cpu"
+        assert len(seen) == 2
+        assert seen[0]["schwarz_tol"] == pytest.approx(1e-12)
+        assert seen[0]["eri_precision"] == "fp64"
+        assert seen[0]["eri_backend"] == "auto"
+        assert seen[1]["schwarz_tol"] == pytest.approx(1e-9)
+        assert seen[1]["eri_precision"] == "fp32"
+        assert seen[1]["eri_backend"] == "cpu"
 
 
 @pytest.mark.gpu

@@ -605,7 +605,21 @@ def _exchange_slab_k_gpu(
     float64 array accumulated across sub-slabs when chunking is required.
     """
 
-    cap = _CPHF_EXCH_SCRATCH_CAP_BYTES if exch_scratch_cap is None else exch_scratch_cap
+    if exch_scratch_cap is None:
+        cap = _CPHF_EXCH_SCRATCH_CAP_BYTES
+    else:
+        if isinstance(exch_scratch_cap, bool) or not isinstance(
+            exch_scratch_cap, (int, np.integer)
+        ):
+            msg = (
+                "exch_scratch_cap must be a positive integer or None, "
+                f"got {exch_scratch_cap!r}"
+            )
+            raise ValueError(msg)
+        cap = int(exch_scratch_cap)
+        if cap < 1:
+            msg = f"exch_scratch_cap must be at least 1, got {cap}"
+            raise ValueError(msg)
     bp = int(b_slab_gpu.shape[0])
     n_ao = int(b_slab_gpu.shape[1])
     sub_bp = max(1, min(bp, cap // max(1, 4 * n_ao * n_ao)))

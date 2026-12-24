@@ -530,12 +530,15 @@ def build_coulomb_metal_df64(
     b_tensor: np.ndarray,
     density: np.ndarray,
 ) -> np.ndarray:
-    """Build the AO Coulomb matrix ``J`` in binary64-grade double-float on Metal.
+    """Build the AO Coulomb matrix ``J`` in ~48-bit double-float on Metal.
 
     Streams auxiliary slabs through ``qc_coulomb_vaux_df64`` and
-    ``qc_coulomb_j_df64`` within a 256 MiB scratch budget. Exact power-of-two
-    scaling keeps both density and auxiliary slabs in ``[0.5, 1.0)`` so double-
-    float arithmetic avoids float32 overflow and subnormal underflow.
+    ``qc_coulomb_j_df64`` within a 256 MiB scratch budget. Double-float
+    arithmetic provides ~48 bits of mantissa (~1e-14 relative accuracy) rather
+    than full 53-bit binary64. Exact power-of-two scaling keeps density and
+    auxiliary slabs in ``[0.5, 1.0)``, and slabs with extreme scale or wide
+    per-row dynamic range fall back to exact float64 CPU BLAS-2 to avoid
+    float32 overflow or subnormal underflow.
 
     Args:
         b_tensor: Three-center RI factor of shape ``(n_aux, n_ao, n_ao)``.
@@ -589,10 +592,18 @@ def build_coulomb_metal_df64(
                 bp = p1 - p0
                 b_slab = b_tensor[p0:p1].reshape(bp, n_ao2)
                 with np.errstate(over="ignore", invalid="ignore"):
-                    b_max = float(np.max(np.abs(b_slab)))
+                    row_max = np.max(np.abs(b_slab), axis=1)
+                    b_max = float(np.max(row_max))
                 if b_max == 0.0:
                     continue
-                if not np.isfinite(b_max) or b_max > 1e150 or b_max < 1e-150:
+                nz_rows = row_max > 0.0
+                row_min_nz = float(np.min(row_max[nz_rows])) if np.any(nz_rows) else b_max
+                if (
+                    not np.isfinite(b_max)
+                    or b_max > 1e150
+                    or b_max < 1e-150
+                    or row_min_nz < b_max * 1e-12
+                ):
                     with np.errstate(over="ignore", invalid="ignore"):
                         v_cpu = b_slab @ d_flat
                         coulomb += (v_cpu @ b_slab).reshape(n_ao, n_ao)
@@ -608,8 +619,12 @@ def build_coulomb_metal_df64(
                 if total_exp != 0:
                     with np.errstate(over="ignore"):
                         j_blk = np.ldexp(j_blk, total_exp)
+                if not np.all(np.isfinite(j_blk)):
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        v_cpu = b_slab @ d_flat
+                        j_blk = (v_cpu @ b_slab).reshape(n_ao, n_ao)
                 coulomb += j_blk
-                del b_hi, b_lo, b_hi_np, b_lo_np
+                del b_scaled, b_hi, b_lo, b_hi_np, b_lo_np
         finally:
             del d_hi, d_lo
 
@@ -771,6 +786,19 @@ def contract_ri_b_metal(
         return out
 
     ensure_metal_fp32_available()
+    with np.errstate(over="ignore", invalid="ignore"):
+        proj_max = float(np.max(np.abs(proj)))
+        eri_max = float(np.max(np.abs(eri)))
+    if proj_max == 0.0 or eri_max == 0.0:
+        return np.zeros((n_eff, n_cols), dtype=np.float64)
+    if not (
+        np.isfinite(proj_max)
+        and np.isfinite(eri_max)
+        and 1e-15 <= proj_max <= 1e15
+        and 1e-15 <= eri_max <= 1e15
+    ):
+        with np.errstate(over="ignore", invalid="ignore"):
+            return np.ascontiguousarray(proj @ eri, dtype=np.float64)
     row_blk = max(1, min(n_eff, (128 << 20) // max(1, 4 * n_aux)))
     col_blk = max(1, min(n_cols, (128 << 20) // max(1, 8 * (n_aux + row_blk))))
 

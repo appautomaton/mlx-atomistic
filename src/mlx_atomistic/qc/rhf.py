@@ -19,7 +19,6 @@ from mlx_atomistic.qc._backend import (
 )
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import plan_exchange
-from mlx_atomistic.qc._mp2_metal import build_coulomb_metal_df64
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
@@ -79,7 +78,7 @@ class RHFConfig:
         backend: Exchange and Fock backend. The default ``"auto"`` chooses
             ``"cpu"`` or ``"ozaki"`` using tolerance, block size, and available
             Metal memory. Explicit ``"cpu"`` uses float64 BLAS. Explicit
-            ``"ozaki"`` uses binary64-grade Metal Coulomb and Ozaki-II exchange,
+            ``"ozaki"`` uses exact float64 BLAS Coulomb and Ozaki-II exchange,
             rounding input rows to fit the requested modulus budget before
             computing each dot with a single binary64 rounding. Explicit
             ``"mlx_fp32"`` evaluates Coulomb and exchange on Metal GPU in exact
@@ -354,8 +353,7 @@ def _build_exchange_half_from_density_ozaki(
             min_dim=config.ozaki_min_dim,
             min_ops=config.ozaki_min_ops,
         )
-        if info2.route == "gpu":
-            infos.append(info2)
+        infos.append(info2)
         k_acc += k_blk
         del w_2d, k_blk
     return 0.25 * k_acc + 0.25 * k_acc.T, infos
@@ -824,27 +822,6 @@ def run_rhf(
                         e_nuc,
                     )
                     gemm_infos.extend(step_infos)
-                elif cfg.backend == "ozaki":
-                    coulomb = build_coulomb_metal_df64(b_tensor, density)
-                    if c_occ is not None:
-                        k_half, step_infos = _build_exchange_half(
-                            b_tensor,
-                            c_occ,
-                            p_blk=p_blk,
-                            config=cfg,
-                        )
-                        gemm_infos.extend(step_infos)
-                    else:
-                        k_half, step_infos = _build_exchange_half_from_density_ozaki(
-                            b_tensor,
-                            density,
-                            config=cfg,
-                        )
-                        gemm_infos.extend(step_infos)
-                    fock = h_core + coulomb - k_half
-                    fock = 0.5 * fock + 0.5 * fock.T
-                    e_elec = 0.5 * float(np.sum(density * (h_core + fock)))
-                    e_tot = e_elec + e_nuc
                 else:
                     v_aux = b_flat @ density.ravel()
                     coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
@@ -855,6 +832,13 @@ def run_rhf(
                             b_tensor,
                             c_occ,
                             p_blk=p_blk,
+                            config=cfg,
+                        )
+                        gemm_infos.extend(step_infos)
+                    elif cfg.backend == "ozaki":
+                        k_half, step_infos = _build_exchange_half_from_density_ozaki(
+                            b_tensor,
+                            density,
                             config=cfg,
                         )
                         gemm_infos.extend(step_infos)
@@ -962,8 +946,14 @@ def run_ri_rhf(
             to `build_ri_integrals`. Defaults to ``1e-12``.
         eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
             ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``. Follows `build_ri_integrals`: when
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix.
 

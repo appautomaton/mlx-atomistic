@@ -141,16 +141,26 @@ def _require_spin_state(spin_state: object) -> Literal["singlet", "triplet"]:
     raise ValueError(msg)
 
 
-def _validate_eri_precision(value: object) -> Literal["fp64", "fp32"]:
+def _validate_optional_schwarz_tol(value: object) -> float | None:
+    if value is None:
+        return None
+    return _validate_nonneg_real(value, "schwarz_tol")
+
+
+def _validate_optional_eri_precision(value: object) -> Literal["fp64", "fp32"] | None:
+    if value is None:
+        return None
     if not isinstance(value, str) or value not in ("fp64", "fp32"):
-        msg = f"eri_precision must be 'fp64' or 'fp32', got {value!r}"
+        msg = f"eri_precision must be 'fp64', 'fp32', or None, got {value!r}"
         raise ValueError(msg)
     return value
 
 
-def _validate_eri_backend(value: object) -> Literal["auto", "cpu", "metal"]:
+def _validate_optional_eri_backend(value: object) -> Literal["auto", "cpu", "metal"] | None:
+    if value is None:
+        return None
     if not isinstance(value, str) or value not in ("auto", "cpu", "metal"):
-        msg = f"eri_backend must be 'auto', 'cpu', or 'metal', got {value!r}"
+        msg = f"eri_backend must be 'auto', 'cpu', 'metal', or None, got {value!r}"
         raise ValueError(msg)
     return value
 
@@ -1423,9 +1433,9 @@ def _resolve_closed_shell_inputs(
     spherical: bool | None,
     lindep: float,
     pair_screen_tol: float,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
 ) -> tuple[RHFResult, RIIntegrals, BasisSet | None]:
     if isinstance(rhf, MolecularSystem):
         if system is not None:
@@ -1472,9 +1482,9 @@ def _resolve_closed_shell_inputs(
             point_charges=pc_field,
             lindep=lindep,
             pair_screen_tol=pair_screen_tol,
-            schwarz_tol=schwarz_tol,
-            eri_precision=eri_precision,
-            eri_backend=eri_backend,
+            schwarz_tol=1e-12 if schwarz_tol is None else schwarz_tol,
+            eri_precision="fp64" if eri_precision is None else eri_precision,
+            eri_backend="auto" if eri_backend is None else eri_backend,
         )
         cfg = (
             RHFConfig(max_iterations=150, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
@@ -1495,6 +1505,12 @@ def _resolve_closed_shell_inputs(
         raise ValueError(msg)
     if not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if schwarz_tol is not None or eri_precision is not None or eri_backend is not None:
+        msg = (
+            "schwarz_tol, eri_precision, and eri_backend cannot be passed with "
+            "prebuilt RIIntegrals, call with (system, basis) instead"
+        )
         raise ValueError(msg)
     if point_charges is not None:
         msg = (
@@ -1538,9 +1554,9 @@ def _resolve_open_shell_inputs(
     spherical: bool | None,
     lindep: float,
     pair_screen_tol: float,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
 ) -> tuple[UHFResult, RIIntegrals, BasisSet | None]:
     if isinstance(uhf, MolecularSystem):
         if system is not None:
@@ -1587,9 +1603,9 @@ def _resolve_open_shell_inputs(
             point_charges=pc_field,
             lindep=lindep,
             pair_screen_tol=pair_screen_tol,
-            schwarz_tol=schwarz_tol,
-            eri_precision=eri_precision,
-            eri_backend=eri_backend,
+            schwarz_tol=1e-12 if schwarz_tol is None else schwarz_tol,
+            eri_precision="fp64" if eri_precision is None else eri_precision,
+            eri_backend="auto" if eri_backend is None else eri_backend,
         )
         cfg = (
             UHFConfig(max_iterations=150, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
@@ -1610,6 +1626,12 @@ def _resolve_open_shell_inputs(
         raise ValueError(msg)
     if not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if schwarz_tol is not None or eri_precision is not None or eri_backend is not None:
+        msg = (
+            "schwarz_tol, eri_precision, and eri_backend cannot be passed with "
+            "prebuilt RIIntegrals, call with (system, basis) instead"
+        )
         raise ValueError(msg)
     if point_charges is not None:
         msg = (
@@ -1765,9 +1787,9 @@ def run_ri_cis(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     tol: float = 1e-8,
     max_iter: int = 200,
     backend: ExcitedBackend = "auto",
@@ -1802,14 +1824,21 @@ def run_ri_cis(
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Three-center pair screening tolerance for autonomous
             builds.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
-            to `build_ri_integrals` for autonomous builds. Defaults to
-            ``1e-12``.
-        eri_precision: Three-center ERI evaluation precision for autonomous
-            builds, ``"fp64"`` or ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs and point-charge
-            embedding integrals during autonomous builds, ``"auto"``, ``"cpu"``,
-            or ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            forwarded to `build_ri_integrals` for autonomous builds (defaults
+            to ``1e-12`` and is forbidden with prebuilt `RIIntegrals`).
+        eri_precision: Optional three-center ERI evaluation precision for
+            autonomous builds, ``"fp64"`` or ``"fp32"`` (defaults to ``"fp64"``
+            and is forbidden with prebuilt `RIIntegrals`).
+        eri_backend: Optional execution backend for three-center ERIs and
+            point-charge embedding integrals during autonomous builds,
+            ``"auto"``, ``"cpu"``, or ``"metal"`` (defaults to ``"auto"`` and
+            is forbidden with prebuilt `RIIntegrals`). When
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``. On the
             Metal FP32 path, effective Davidson tolerance is floored at ``1e-6``.
         max_iter: Maximum Davidson iterations. Defaults to ``200``.
@@ -1836,9 +1865,9 @@ def run_ri_cis(
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
     backend_req = validate_excited_backend(backend)
-    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    eri_prec = _validate_eri_precision(eri_precision)
-    eri_bknd = _validate_eri_backend(eri_backend)
+    schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
+    eri_prec = _validate_optional_eri_precision(eri_precision)
+    eri_bknd = _validate_optional_eri_backend(eri_backend)
 
     rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
         rhf,
@@ -2404,9 +2433,9 @@ def run_ri_cis_d(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     tol: float = 1e-8,
     max_iter: int = 200,
     backend: ExcitedBackend = "auto",
@@ -2438,14 +2467,21 @@ def run_ri_cis_d(
         spherical: Optional spherical/Cartesian override for autonomous builds.
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
-            to `build_ri_integrals` for autonomous builds. Defaults to
-            ``1e-12``.
-        eri_precision: Three-center ERI evaluation precision for autonomous
-            builds, ``"fp64"`` or ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs and point-charge
-            embedding integrals during autonomous builds, ``"auto"``, ``"cpu"``,
-            or ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            forwarded to `build_ri_integrals` for autonomous builds (defaults
+            to ``1e-12`` and is forbidden with prebuilt `RIIntegrals`).
+        eri_precision: Optional three-center ERI evaluation precision for
+            autonomous builds, ``"fp64"`` or ``"fp32"`` (defaults to ``"fp64"``
+            and is forbidden with prebuilt `RIIntegrals`).
+        eri_backend: Optional execution backend for three-center ERIs and
+            point-charge embedding integrals during autonomous builds,
+            ``"auto"``, ``"cpu"``, or ``"metal"`` (defaults to ``"auto"`` and
+            is forbidden with prebuilt `RIIntegrals`). When
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         tol: Davidson convergence tolerance when computing CIS roots. Defaults
             to ``1e-8``. On the Metal FP32 path, effective Davidson tolerance
             is floored at ``1e-6``.
@@ -2472,9 +2508,9 @@ def run_ri_cis_d(
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     backend_req = validate_excited_backend(backend)
-    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    eri_prec = _validate_eri_precision(eri_precision)
-    eri_bknd = _validate_eri_backend(eri_backend)
+    schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
+    eri_prec = _validate_optional_eri_precision(eri_precision)
+    eri_bknd = _validate_optional_eri_backend(eri_backend)
 
     rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
         rhf,
@@ -2806,9 +2842,9 @@ def run_ri_adc2(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     tol: float = 1e-6,
     max_iter: int = 100,
     backend: ExcitedBackend = "auto",
@@ -2842,14 +2878,21 @@ def run_ri_adc2(
         spherical: Optional spherical/Cartesian override for autonomous builds.
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
-            to `build_ri_integrals` for autonomous builds. Defaults to
-            ``1e-12``.
-        eri_precision: Three-center ERI evaluation precision for autonomous
-            builds, ``"fp64"`` or ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs and point-charge
-            embedding integrals during autonomous builds, ``"auto"``, ``"cpu"``,
-            or ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            forwarded to `build_ri_integrals` for autonomous builds (defaults
+            to ``1e-12`` and is forbidden with prebuilt `RIIntegrals`).
+        eri_precision: Optional three-center ERI evaluation precision for
+            autonomous builds, ``"fp64"`` or ``"fp32"`` (defaults to ``"fp64"``
+            and is forbidden with prebuilt `RIIntegrals`).
+        eri_backend: Optional execution backend for three-center ERIs and
+            point-charge embedding integrals during autonomous builds,
+            ``"auto"``, ``"cpu"``, or ``"metal"`` (defaults to ``"auto"`` and
+            is forbidden with prebuilt `RIIntegrals`). When
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         tol: Convergence tolerance on ``|lambda(omega) - omega|`` in Hartree.
             Defaults to ``1e-6``. On the Metal FP32 path, effective Davidson
             and secular tolerances are floored at ``1e-6``.
@@ -2878,9 +2921,9 @@ def run_ri_adc2(
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
     backend_req = validate_excited_backend(backend)
-    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    eri_prec = _validate_eri_precision(eri_precision)
-    eri_bknd = _validate_eri_backend(eri_backend)
+    schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
+    eri_prec = _validate_optional_eri_precision(eri_precision)
+    eri_bknd = _validate_optional_eri_backend(eri_backend)
 
     rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
         rhf,
@@ -3223,9 +3266,9 @@ def run_ri_ucis(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     tol: float = 1e-8,
     max_iter: int = 200,
     backend: ExcitedBackend = "auto",
@@ -3255,14 +3298,21 @@ def run_ri_ucis(
         spherical: Optional spherical/Cartesian override for autonomous builds.
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
-            to `build_ri_integrals` for autonomous builds. Defaults to
-            ``1e-12``.
-        eri_precision: Three-center ERI evaluation precision for autonomous
-            builds, ``"fp64"`` or ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs and point-charge
-            embedding integrals during autonomous builds, ``"auto"``, ``"cpu"``,
-            or ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            forwarded to `build_ri_integrals` for autonomous builds (defaults
+            to ``1e-12`` and is forbidden with prebuilt `RIIntegrals`).
+        eri_precision: Optional three-center ERI evaluation precision for
+            autonomous builds, ``"fp64"`` or ``"fp32"`` (defaults to ``"fp64"``
+            and is forbidden with prebuilt `RIIntegrals`).
+        eri_backend: Optional execution backend for three-center ERIs and
+            point-charge embedding integrals during autonomous builds,
+            ``"auto"``, ``"cpu"``, or ``"metal"`` (defaults to ``"auto"`` and
+            is forbidden with prebuilt `RIIntegrals`). When
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``. On the
             Metal FP32 path, effective Davidson tolerance is floored at ``1e-6``.
         max_iter: Maximum Davidson iterations. Defaults to ``200``.
@@ -3288,9 +3338,9 @@ def run_ri_ucis(
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
     backend_req = validate_excited_backend(backend)
-    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    eri_prec = _validate_eri_precision(eri_precision)
-    eri_bknd = _validate_eri_backend(eri_backend)
+    schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
+    eri_prec = _validate_optional_eri_precision(eri_precision)
+    eri_bknd = _validate_optional_eri_backend(eri_backend)
 
     uhf_res, ri_ints, orb_basis = _resolve_open_shell_inputs(
         uhf,
@@ -3913,9 +3963,9 @@ def run_ri_uadc2(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
-    schwarz_tol: float = 1e-12,
-    eri_precision: Literal["fp64", "fp32"] = "fp64",
-    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     tol: float = 1e-6,
     max_iter: int = 100,
     backend: ExcitedBackend = "auto",
@@ -3947,14 +3997,21 @@ def run_ri_uadc2(
         spherical: Optional spherical/Cartesian override for autonomous builds.
         lindep: Auxiliary metric cutoff for autonomous builds.
         pair_screen_tol: Pair screening tolerance for autonomous builds.
-        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
-            to `build_ri_integrals` for autonomous builds. Defaults to
-            ``1e-12``.
-        eri_precision: Three-center ERI evaluation precision for autonomous
-            builds, ``"fp64"`` or ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs and point-charge
-            embedding integrals during autonomous builds, ``"auto"``, ``"cpu"``,
-            or ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            forwarded to `build_ri_integrals` for autonomous builds (defaults
+            to ``1e-12`` and is forbidden with prebuilt `RIIntegrals`).
+        eri_precision: Optional three-center ERI evaluation precision for
+            autonomous builds, ``"fp64"`` or ``"fp32"`` (defaults to ``"fp64"``
+            and is forbidden with prebuilt `RIIntegrals`).
+        eri_backend: Optional execution backend for three-center ERIs and
+            point-charge embedding integrals during autonomous builds,
+            ``"auto"``, ``"cpu"``, or ``"metal"`` (defaults to ``"auto"`` and
+            is forbidden with prebuilt `RIIntegrals`). When
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         tol: Convergence tolerance on ``|lambda(omega) - omega|`` in Hartree.
             Defaults to ``1e-6``. On the Metal FP32 path, effective Davidson
             and secular tolerances are floored at ``1e-6``.
@@ -3983,9 +4040,9 @@ def run_ri_uadc2(
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
     backend_req = validate_excited_backend(backend)
-    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    eri_prec = _validate_eri_precision(eri_precision)
-    eri_bknd = _validate_eri_backend(eri_backend)
+    schwarz_val = _validate_optional_schwarz_tol(schwarz_tol)
+    eri_prec = _validate_optional_eri_precision(eri_precision)
+    eri_bknd = _validate_optional_eri_backend(eri_backend)
 
     uhf_res, ri_ints, orb_basis = _resolve_open_shell_inputs(
         uhf,

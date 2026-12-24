@@ -18,7 +18,6 @@ from mlx_atomistic.qc._backend import (
     qc_gemm,
 )
 from mlx_atomistic.qc._dispatch import plan_exchange
-from mlx_atomistic.qc._mp2_metal import build_coulomb_metal_df64
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
@@ -826,8 +825,7 @@ def _build_spin_exchange_from_density_ozaki(
             min_dim=config.ozaki_min_dim,
             min_ops=config.ozaki_min_ops,
         )
-        if info2.route == "gpu":
-            infos.append(info2)
+        infos.append(info2)
         k_acc += k_blk
         del w_2d, k_blk
     return np.ascontiguousarray(0.5 * k_acc + 0.5 * k_acc.T, dtype=np.float64), infos
@@ -1331,6 +1329,7 @@ def _build_fock_and_energy(
 def _build_fock_and_energy_ozaki(
     h_core: np.ndarray,
     b_tensor: np.ndarray,
+    b_flat: np.ndarray,
     p_a: np.ndarray,
     p_b: np.ndarray,
     c_occ_a: np.ndarray | None,
@@ -1341,10 +1340,13 @@ def _build_fock_and_energy_ozaki(
     p_blk_b: int,
     config: UHFConfig,
 ) -> tuple[np.ndarray, np.ndarray, float, float, list[GemmInfo]]:
+    n_ao = h_core.shape[0]
     infos: list[GemmInfo] = []
     with np.errstate(over="ignore", invalid="ignore"):
         p_tot = p_a + p_b
-        coulomb = build_coulomb_metal_df64(b_tensor, p_tot)
+        v_aux = b_flat @ p_tot.ravel()
+        coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+        coulomb = 0.5 * coulomb + 0.5 * coulomb.T
 
         if c_occ_a is not None:
             k_a, infos_a = _build_spin_exchange_from_mo_ozaki(
@@ -1541,10 +1543,15 @@ def run_uhf(
             ``"fp64"`` or ``"fp32"``, passed to `build_ri_integrals` (defaults
             to ``"fp64"`` for autonomous builds and is forbidden with prebuilt
             `RIIntegrals`).
-        eri_backend: Optional three-center ERI execution backend, ``"auto"``,
-            ``"cpu"``, or ``"metal"``, passed to `build_ri_integrals` (defaults
-            to ``"auto"`` for autonomous builds and is forbidden with prebuilt
-            `RIIntegrals`).
+        eri_backend: Optional three-center ERI and point-charge embedding
+            execution backend, ``"auto"``, ``"cpu"``, or ``"metal"``, passed to
+            `build_ri_integrals` (defaults to ``"auto"`` for autonomous builds
+            and is forbidden with prebuilt `RIIntegrals`). When
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         config: Optional `UHFConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
@@ -1737,6 +1744,7 @@ def run_uhf(
                     f_a, f_b, e_elec, e_tot, step_infos = _build_fock_and_energy_ozaki(
                         h_core,
                         b_tensor,
+                        b_flat,
                         p_a,
                         p_b,
                         c_occ_a,
@@ -2000,8 +2008,14 @@ def run_ri_uhf(
             to `build_ri_integrals`. Defaults to ``1e-12``.
         eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
             ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``. Follows `build_ri_integrals`: when
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
         initial_density_alpha: Optional symmetric ``(n_ao, n_ao)`` initial
             alpha density matrix. Must be paired with ``initial_density_beta``.
         initial_density_beta: Optional symmetric ``(n_ao, n_ao)`` initial beta

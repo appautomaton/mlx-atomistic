@@ -134,6 +134,20 @@ def _validate_nonneg_real(value: object, name: str) -> float:
     return out
 
 
+def _fp32_contraction_operands_safe(proj: np.ndarray, eri: np.ndarray) -> bool:
+    """Return True when both contraction operands sit safely in normal float32 range."""
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        proj_max = float(np.max(np.abs(proj))) if proj.size else 0.0
+        eri_max = float(np.max(np.abs(eri))) if eri.size else 0.0
+    return (
+        np.isfinite(proj_max)
+        and np.isfinite(eri_max)
+        and 1e-15 <= proj_max <= 1e15
+        and 1e-15 <= eri_max <= 1e15
+    )
+
+
 def build_ri_b_tensor(
     metric_2c: np.ndarray,
     eri_3c: np.ndarray,
@@ -225,6 +239,8 @@ def build_ri_b_tensor(
 
     with np.errstate(over="ignore", invalid="ignore"):
         anorm = float(np.max(np.sum(np.abs(j2c_sym), axis=0)))
+        eri_max = float(np.max(np.abs(eri_2d))) if eri_2d.size else 0.0
+    eri_fp32_ok = np.isfinite(eri_max) and 1e-15 <= eri_max <= 1e15
     use_eigh = (
         not np.isfinite(anorm)
         or anorm <= 0.0
@@ -254,15 +270,19 @@ def build_ri_b_tensor(
                 use_eigh = True
             else:
                 if use_metal:
-                    use_chol_inv_fp32 = precision == "fp32" and rcond >= 1e-3
+                    use_chol_inv_fp32 = precision == "fp32" and rcond >= 1e-3 and eri_fp32_ok
                     ozaki_chol_worth = (
                         n_aux >= ozaki_min_dim
                         and 2 * n_aux * n_aux * (n_ao * n_ao) >= ozaki_min_ops
                     )
+                    # Keep backend="auto", precision="fp64" Cholesky on backward-stable
+                    # solve_triangular. Reserve explicit L^{-1} @ E via Ozaki for
+                    # well-conditioned explicit backend="metal" requests.
                     use_chol_inv_fp64 = (
-                        ozaki_ok
+                        backend == "metal"
+                        and ozaki_ok
                         and ozaki_chol_worth
-                        and rcond >= 1e-8
+                        and rcond >= 1e-4
                         and (precision == "fp64" or not use_chol_inv_fp32)
                     )
                     if use_chol_inv_fp32 or use_chol_inv_fp64:
@@ -274,18 +294,29 @@ def build_ri_b_tensor(
                                 check_finite=False,
                             )
                         if np.all(np.isfinite(chol_inv)):
-                            contract_prec: Literal["fp64", "fp32"] = (
-                                "fp32" if use_chol_inv_fp32 else "fp64"
+                            fp32_ready = use_chol_inv_fp32 and _fp32_contraction_operands_safe(
+                                chol_inv, eri_2d
                             )
-                            b_2d = contract_ri_b_metal(
-                                chol_inv,
-                                eri_2d,
-                                precision=contract_prec,
-                                min_dim=ozaki_min_dim,
-                                min_ops=ozaki_min_ops,
+                            fp64_ready = (
+                                not fp32_ready
+                                and backend == "metal"
+                                and ozaki_ok
+                                and ozaki_chol_worth
+                                and rcond >= 1e-4
                             )
-                            if not np.all(np.isfinite(b_2d)):
-                                b_2d = None
+                            if fp32_ready or fp64_ready:
+                                contract_prec: Literal["fp64", "fp32"] = (
+                                    "fp32" if fp32_ready else "fp64"
+                                )
+                                b_2d = contract_ri_b_metal(
+                                    chol_inv,
+                                    eri_2d,
+                                    precision=contract_prec,
+                                    min_dim=ozaki_min_dim,
+                                    min_ops=ozaki_min_ops,
+                                )
+                                if not np.all(np.isfinite(b_2d)):
+                                    b_2d = None
                 if b_2d is None:
                     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
                         b_2d = scipy.linalg.solve_triangular(
@@ -314,7 +345,12 @@ def build_ri_b_tensor(
             projector = inv_sqrt[:, None] * evecs[:, keep].T
             if use_metal:
                 eval_ratio = float(np.min(evals_kept) / np.max(evals_kept))
-                if precision == "fp32" and np.isfinite(eval_ratio) and eval_ratio >= 1e-6:
+                if (
+                    precision == "fp32"
+                    and np.isfinite(eval_ratio)
+                    and eval_ratio >= 1e-3
+                    and _fp32_contraction_operands_safe(projector, eri_2d)
+                ):
                     b_2d = contract_ri_b_metal(projector, eri_2d, precision="fp32")
                     if not np.all(np.isfinite(b_2d)):
                         b_2d = projector @ eri_2d

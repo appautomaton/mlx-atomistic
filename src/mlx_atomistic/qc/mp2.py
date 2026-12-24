@@ -677,8 +677,14 @@ def run_ri_mp2(
             to `build_ri_integrals`. Defaults to ``1e-12``.
         eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
             ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Execution backend for three-center ERIs, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``. Follows `build_ri_integrals`: when
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
 
     Returns:
         Frozen `RIMP2Result` with opposite-spin, same-spin, correlation, and
