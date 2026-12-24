@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, replace
 from typing import Literal
 
@@ -656,7 +657,7 @@ def _validate_uhf_and_resolve_b(
     return uhf.mo_coefficients_alpha, uhf.mo_coefficients_beta, f_a, f_b, selected, False
 
 
-def run_riump2(
+def _run_riump2_impl(
     uhf: UHFResult,
     integrals: RIIntegrals | None = None,
     *,
@@ -664,46 +665,8 @@ def run_riump2(
     system: MolecularSystem | None = None,
     config: RIUMP2Config | None = None,
     point_charges: PointChargeField | None = None,
+    profile: dict[str, object] | None = None,
 ) -> RIUMP2Result:
-    """Compute the open-shell RI-UMP2 correlation energy on CPU or Metal GPU.
-
-    Supports exact CPU float64, Apple10 Ozaki-II FP64, and Metal FP32 backends
-    via ``RIUMP2Config.backend``. Transforms the three-center factor into
-    separate alpha and beta active ``(n_occ_act, n_virt, n_aux)`` blocks
-    (semicanonicalizing non-diagonal active Fock blocks when needed) and
-    contracts occupied tile pairs without allocating any four-index
-    ``(ia|jb)`` tensor.
-
-    Args:
-        uhf: Converged `UHFResult` (or unconverged if
-            ``config.allow_unconverged=True``).
-        integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
-            or ``b_tensor``.
-        b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
-            overriding ``integrals``.
-        system: Optional `MolecularSystem` required when
-            ``config.frozen_core=True`` and validated against electron count
-            and spin when provided.
-        config: Optional `RIUMP2Config`. Uses default all-electron settings
-            when omitted.
-        point_charges: Optional classical `PointChargeField` used to validate
-            nuclear-MM repulsion energy when ``system`` is provided without
-            embedded ``integrals``. Must match ``integrals.point_charges`` if
-            both are supplied.
-
-    Returns:
-        Frozen `RIUMP2Result` with spin-resolved ``E_aa``, ``E_bb``, ``E_ss``,
-        ``E_os``, total correlation, and total UMP2 energies.
-
-    Raises:
-        ValueError: If UHF is unconverged (unless allowed), frozen-core count
-            exceeds ``n_beta``, integral, system, or point-charge metadata
-            mismatch, or active virtual-occupied energy denominators are
-            non-positive.
-        RuntimeError: If ``config.backend="ozaki"`` or
-            ``config.backend="mlx_fp32"`` is requested on an unsupported host.
-    """
-
     cfg = RIUMP2Config() if config is None else config
     if not isinstance(cfg, RIUMP2Config):
         msg = f"config must be an RIUMP2Config instance, got {type(cfg).__name__}"
@@ -841,6 +804,7 @@ def run_riump2(
     gemm_infos: list[GemmInfo] = []
 
     if cfg.backend != "mlx_fp32":
+        t_b = time.perf_counter()
         if cfg.backend == "ozaki" and (need_alpha_b or need_beta_b):
             with bounded_qc_allocator():
                 b_iap_a = (
@@ -882,6 +846,8 @@ def run_riump2(
                 if need_beta_b
                 else None
             )
+        if profile is not None:
+            profile["b_iap_transform_s"] = time.perf_counter() - t_b
 
         if cfg.backend == "auto":
             host, block = plan_auto_correlation(
@@ -891,6 +857,7 @@ def run_riump2(
             cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
 
     if cfg.backend == "cpu":
+        t_c = time.perf_counter()
         if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
             blk_a, _ = _select_tile_sizes(
                 n_alpha_active,
@@ -936,6 +903,9 @@ def run_riump2(
                 block_a=blk_a,
                 block_b=blk_b,
             )
+        if profile is not None:
+            profile["prepack_s"] = 0.0
+            profile["contract_reduce_s"] = time.perf_counter() - t_c
     elif cfg.backend == "ozaki":
         assert host is not None
         do_aa = b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2
@@ -1096,13 +1066,19 @@ def run_riump2(
             min_dim=cfg.ozaki_min_dim,
             min_ops=cfg.ozaki_min_ops,
         )
+        prepack_s = 0.0
         if elig_aa or elig_bb or elig_os:
+            t_r = time.perf_counter()
             max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
             if b_iap_a is not None and (elig_aa or elig_os):
                 _preround_b_iap_inplace(b_iap_a, max_width=max_width)
             if b_iap_b is not None and (elig_bb or elig_os):
                 _preround_b_iap_inplace(b_iap_b, max_width=max_width)
+            prepack_s = time.perf_counter() - t_r
+        if profile is not None:
+            profile["prepack_s"] = prepack_s
 
+        t_c = time.perf_counter()
         if use_oz_aa or use_oz_bb or use_oz_os:
             with bounded_qc_allocator():
                 if use_oz_aa:
@@ -1153,6 +1129,8 @@ def run_riump2(
                         host=host,
                     )
                     gemm_infos.extend(infos_os)
+        if profile is not None:
+            profile["contract_reduce_s"] = time.perf_counter() - t_c
     else:
         n_spin_tensors = int(need_alpha_b) + int(need_beta_b)
         resident_total_cap = (
@@ -1165,6 +1143,7 @@ def run_riump2(
             b_iap_a = None
             b_iap_b = None
             try:
+                t_b = time.perf_counter()
                 b_iap_a = (
                     _build_spin_b_iap_metal(
                         resolved_b,
@@ -1189,6 +1168,10 @@ def run_riump2(
                     if need_beta_b
                     else None
                 )
+                if profile is not None:
+                    profile["b_iap_transform_s"] = time.perf_counter() - t_b
+                    profile["prepack_s"] = 0.0
+                t_c = time.perf_counter()
 
                 if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
                     blk_aa, _ = _select_backend_tile_sizes(
@@ -1271,6 +1254,8 @@ def run_riump2(
                         working_set_bytes=fp32_working_set,
                     )
                     gemm_infos.extend(infos_os)
+                if profile is not None:
+                    profile["contract_reduce_s"] = time.perf_counter() - t_c
             finally:
                 b_iap_a = None
                 b_iap_b = None
@@ -1291,6 +1276,64 @@ def run_riump2(
         n_virt_beta=n_virt_beta,
         backend_used=cfg.backend,
         gemm_info=tuple(gemm_infos),
+    )
+
+
+def run_riump2(
+    uhf: UHFResult,
+    integrals: RIIntegrals | None = None,
+    *,
+    b_tensor: np.ndarray | None = None,
+    system: MolecularSystem | None = None,
+    config: RIUMP2Config | None = None,
+    point_charges: PointChargeField | None = None,
+) -> RIUMP2Result:
+    """Compute the open-shell RI-UMP2 correlation energy on CPU or Metal GPU.
+
+    Supports exact CPU float64, Apple10 Ozaki-II FP64, and Metal FP32 backends
+    via ``RIUMP2Config.backend``. Transforms the three-center factor into
+    separate alpha and beta active ``(n_occ_act, n_virt, n_aux)`` blocks
+    (semicanonicalizing non-diagonal active Fock blocks when needed) and
+    contracts occupied tile pairs without allocating any four-index
+    ``(ia|jb)`` tensor.
+
+    Args:
+        uhf: Converged `UHFResult` (or unconverged if
+            ``config.allow_unconverged=True``).
+        integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
+            or ``b_tensor``.
+        b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
+            overriding ``integrals``.
+        system: Optional `MolecularSystem` required when
+            ``config.frozen_core=True`` and validated against electron count
+            and spin when provided.
+        config: Optional `RIUMP2Config`. Uses default all-electron settings
+            when omitted.
+        point_charges: Optional classical `PointChargeField` used to validate
+            nuclear-MM repulsion energy when ``system`` is provided without
+            embedded ``integrals``. Must match ``integrals.point_charges`` if
+            both are supplied.
+
+    Returns:
+        Frozen `RIUMP2Result` with spin-resolved ``E_aa``, ``E_bb``, ``E_ss``,
+        ``E_os``, total correlation, and total UMP2 energies.
+
+    Raises:
+        ValueError: If UHF is unconverged (unless allowed), frozen-core count
+            exceeds ``n_beta``, integral, system, or point-charge metadata
+            mismatch, or active virtual-occupied energy denominators are
+            non-positive.
+        RuntimeError: If ``config.backend="ozaki"`` or
+            ``config.backend="mlx_fp32"`` is requested on an unsupported host.
+    """
+    return _run_riump2_impl(
+        uhf,
+        integrals,
+        b_tensor=b_tensor,
+        system=system,
+        config=config,
+        point_charges=point_charges,
+        profile=None,
     )
 
 
