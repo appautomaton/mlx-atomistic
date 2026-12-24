@@ -132,15 +132,21 @@ optical modulation (`T1 -> Tn -> rISC -> S1`).
    subspace corrections, and optional QM/MM embedding, and wired
    `method="ri-uhf"` / `"ri-ump2"` into `QCForceTerm` for open-shell triplet
    `T1` geometry relaxation and MD.
-3. **Closed- and open-shell excited states, spin-orbit coupling, and kinetics.**
-   Implement `RI-TD-DFT` (`O(N^3)` to `O(N^4)`, seconds per snapshot) and
-   `RI-ADC(2)` / `U-ADC(2)` (`O(N^5)` wavefunction benchmark) for both singlet
-   absorption (`S0 -> S1`) and triplet-triplet NIR absorption (`T1 -> Tn` above
-   `700 nm`), add single-electron Breit-Pauli spin-orbit coupling
-   (`<S1|H_SO|T1>` and `<Tn|H_SO|S1>`), couple rates into a photophysical
-   master equation for microsecond-to-millisecond dark-state lifetimes and
-   secondary-laser modulation curves, and follow with `S1` analytic nuclear
-   gradients for emission wavelengths and Stokes shifts.
+3. **Closed- and open-shell excited states, spin-orbit coupling, and kinetics (landed).**
+   Implemented block-preconditioned Davidson excited-state solvers and exact
+   GTO electric dipole integrals (`compute_dipole_integrals`), closed-shell
+   `run_ri_cis` (singlet and triplet), `run_ri_cis_d`, and strict 2nd-order
+   `run_ri_adc2`, open-shell `run_ri_ucis` and `run_ri_uadc2` for triplet-triplet
+   NIR absorption (`T1 -> Tn` above `700 nm`) with excited-state `<S^2>`
+   diagnostics, exact closed-shell `RI-CIS` analytic nuclear gradients
+   (`run_ri_cis_gradient` and `CISForceTerm`) for `S1` geometry relaxation and
+   Stokes shifts, exact 1-electron Breit-Pauli spin-orbit coupling
+   (`compute_soc_1e_integrals`, `compute_cis_soc`, `compute_s0_triplet_soc`),
+   and photophysical rate/kinetics modeling (`einstein_radiative_rate`,
+   `broadened_spectrum`, `marcus_jortner_isc_rate`, `solve_master_equation`,
+   `compute_optical_modulation_curve`). `RI-TD-DFT` remains optional future
+   work alongside the landed `RI-CIS`/`RI-CIS(D)`/`RI-ADC(2)`/`RI-UADC(2)`
+   wavefunction stack.
 
 ### Explicit Non-Goals (Scope Guardrails)
 

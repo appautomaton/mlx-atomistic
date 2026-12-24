@@ -1,0 +1,3488 @@
+"""Closed-shell and open-shell RI excited-state solvers and dipole integrals."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+import numpy as np
+import scipy.linalg
+
+from mlx_atomistic.qc._gto_kernels import (
+    _check_finite_array,
+    _collect_ao_pair_batch,
+    _expand_basis,
+    _group_shell_pairs_by_l,
+    _hermite_e_1d,
+    _transform_2d_block,
+)
+from mlx_atomistic.qc._spherical import cart_exponents
+from mlx_atomistic.qc.basis import BasisSet, load_basis
+from mlx_atomistic.qc.embedding import PointChargeField
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _check_chunked_finite_and_symmetric,
+    _validate_basis_matches_system,
+    _validate_nonneg_real,
+    build_ri_integrals,
+)
+from mlx_atomistic.qc.molecule import MolecularSystem
+from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf
+from mlx_atomistic.qc.uhf import UHFConfig, UHFResult, run_uhf
+
+__all__ = [
+    "ADC2Result",
+    "CISDResult",
+    "CISResult",
+    "UADC2Result",
+    "UCISResult",
+    "compute_dipole_integrals",
+    "davidson_eigensolver",
+    "run_ri_adc2",
+    "run_ri_cis",
+    "run_ri_cis_d",
+    "run_ri_uadc2",
+    "run_ri_ucis",
+]
+
+# Exact SI 2019 / CODATA 2018 unit conversion constants.
+_HARTREE_TO_EV: float = 27.211386245988
+_HC_EV_NM: float = 1239.8419843320026
+
+_HALF_TRANSFORM_CAP_BYTES = 64 << 20
+_DENSE_4INDEX_CAP_BYTES = 64 << 20
+_DIRECT_EIGH_MAX_DIM = 64
+_POLE_SAFETY_GAP = 1e-5
+_GAP_TOL = 1e-12
+_ORTHO_TOL = 1e-7
+_MATCH_TOL = 1e-10
+
+
+def _safe_inv_denom(denom: np.ndarray) -> np.ndarray:
+    """Safely compute ``1 / denom`` where ``|denom| > _POLE_SAFETY_GAP`` without divide warnings."""
+
+    mask = np.abs(denom) > _POLE_SAFETY_GAP
+    return np.where(mask, 1.0 / np.where(mask, denom, 1.0), 0.0)
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        msg = f"{name} must be a bool, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _require_nonneg_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a nonnegative integer, got {value!r}"
+        raise ValueError(msg)
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_int(value: object, name: str) -> int:
+    out = _require_nonneg_int(value, name)
+    if out < 1:
+        msg = f"{name} must be at least 1, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_finite_real_scalar(value: object, name: str) -> float:
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite real number, got {value!r}"
+        raise ValueError(msg)
+    out = float(value)
+    if not np.isfinite(out):
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_float(value: object, name: str) -> float:
+    out = _require_finite_real_scalar(value, name)
+    if out <= 0.0:
+        msg = f"{name} must be positive and finite, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_spin_state(spin_state: object) -> Literal["singlet", "triplet"]:
+    if not isinstance(spin_state, str):
+        msg = f"spin_state must be 'singlet' or 'triplet', got {spin_state!r}"
+        raise ValueError(msg)
+    key = spin_state.strip().lower()
+    if key == "singlet":
+        return "singlet"
+    if key == "triplet":
+        return "triplet"
+    msg = f"spin_state must be 'singlet' or 'triplet', got {spin_state!r}"
+    raise ValueError(msg)
+
+
+def _opt_array_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return bool(np.array_equal(a, b))
+
+
+def _freeze_array(arr: np.ndarray, name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if not np.all(np.isfinite(out)):
+        msg = f"{name} must contain only finite values"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+def _freeze_wavelengths(arr: np.ndarray, name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if np.any(np.isnan(out)) or np.any(out < 0.0):
+        msg = f"{name} must contain nonnegative non-NaN values"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+def _energies_to_ev_and_nm(energies_ha: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    energies_ev = energies_ha * _HARTREE_TO_EV
+    with np.errstate(divide="ignore", invalid="ignore"):
+        wavelengths_nm = np.where(energies_ev > 0.0, _HC_EV_NM / energies_ev, np.inf)
+    return energies_ev, wavelengths_nm
+
+
+def _coerce_point_charge_field(point_charges: Any | None) -> PointChargeField | None:
+    """Validate and coerce an optional MM point-charge field to `PointChargeField`."""
+
+    if point_charges is None:
+        return None
+    if isinstance(point_charges, PointChargeField):
+        return point_charges
+    if not (hasattr(point_charges, "coords_bohr") and hasattr(point_charges, "charges")):
+        msg = (
+            "point_charges must be a PointChargeField or expose coords_bohr and "
+            f"charges attributes, got {type(point_charges).__name__}"
+        )
+        raise ValueError(msg)
+    raw_inc = getattr(point_charges, "include_nuc_mm", True)
+    return PointChargeField(
+        coords_bohr=point_charges.coords_bohr,
+        charges=point_charges.charges,
+        include_nuc_mm=_require_bool(raw_inc, "point_charges.include_nuc_mm"),
+    )
+
+
+def compute_dipole_integrals(
+    basis: BasisSet,
+    *,
+    origin_bohr: Sequence[float] | np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute exact symmetric AO electric dipole integrals ``<mu | r - O | nu>``.
+
+    Evaluates the three Cartesian components using the exact one-dimensional
+    McMurchie-Davidson Hermite identity ``(x - O_x) = (x - P_x) + (P_x - O_x)``
+    for arbitrary spherical or Cartesian Gaussian shells. Matches PySCF
+    ``mol.intor("int1e_r")`` with common gauge origin ``origin_bohr``.
+
+    Args:
+        basis: Validated orbital `BasisSet` instance.
+        origin_bohr: Optional three-element gauge origin in Bohr. Defaults to
+            ``(0.0, 0.0, 0.0)``.
+
+    Returns:
+        Contiguous float64 array of shape ``(3, n_ao, n_ao)`` with symmetric
+        ``(n_ao, n_ao)`` component matrices in atomic units (Bohr).
+
+    Raises:
+        ValueError: If ``basis`` is not a `BasisSet`, ``origin_bohr`` does not
+            have shape ``(3,)`` with finite real entries, or intermediate values
+            overflow.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if origin_bohr is None:
+        origin = np.zeros(3, dtype=np.float64)
+    else:
+        origin = _as_real_f64_contiguous(origin_bohr, "origin_bohr")
+        if origin.shape != (3,) or not np.all(np.isfinite(origin)):
+            msg = f"origin_bohr must be a finite real vector of shape (3,), got {origin.shape}"
+            raise ValueError(msg)
+
+    subs = _expand_basis(basis)
+    n_ao = basis.n_ao
+    out = np.zeros((3, n_ao, n_ao), dtype=np.float64)
+    buckets = _group_shell_pairs_by_l(subs)
+
+    for (l_a, l_b), pairs in buckets.items():
+        kept, starts, p, p_pos, pa, pb, k_ab, c_ab = _collect_ao_pair_batch(
+            subs,
+            pairs,
+            l_a,
+            l_b,
+            screen_tol=0.0,
+        )
+        if not kept:
+            continue
+        has_t1 = (l_a + l_b) >= 1
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            ex_full = _hermite_e_1d(l_a, l_b, p, pa[:, 0], pb[:, 0])
+            ey_full = _hermite_e_1d(l_a, l_b, p, pa[:, 1], pb[:, 1])
+            ez_full = _hermite_e_1d(l_a, l_b, p, pa[:, 2], pb[:, 2])
+            ex0, ey0, ez0 = ex_full[:, :, 0, :], ey_full[:, :, 0, :], ez_full[:, :, 0, :]
+            if has_t1:
+                ex1, ey1, ez1 = ex_full[:, :, 1, :], ey_full[:, :, 1, :], ez_full[:, :, 1, :]
+            else:
+                ex1 = np.zeros_like(ex0)
+                ey1 = np.zeros_like(ey0)
+                ez1 = np.zeros_like(ez0)
+
+            po = p_pos - origin[None, :]
+            dx_op = po[:, 0][None, None, :] * ex0 + ex1
+            dy_op = po[:, 1][None, None, :] * ey0 + ey1
+            dz_op = po[:, 2][None, None, :] * ez0 + ez1
+            pref = c_ab * k_ab * np.power(math.pi / p, 1.5)
+
+            exps_a = cart_exponents(l_a)
+            exps_b = cart_exponents(l_b)
+            na_c, nb_c = len(exps_a), len(exps_b)
+            r_prim = np.empty((p.shape[0], 3, na_c, nb_c), dtype=np.float64)
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    sx = ex0[ax, bx]
+                    sy = ey0[ay, by]
+                    sz = ez0[az, bz]
+                    r_prim[:, 0, ia, ib] = pref * dx_op[ax, bx] * sy * sz
+                    r_prim[:, 1, ia, ib] = pref * sx * dy_op[ay, by] * sz
+                    r_prim[:, 2, ia, ib] = pref * sx * sy * dz_op[az, bz]
+
+            r_shell = np.add.reduceat(r_prim, starts, axis=0)
+            r_shell = _transform_2d_block(
+                r_shell,
+                l_a,
+                l_b,
+                spherical_a=basis.spherical,
+                spherical_b=basis.spherical,
+            )
+
+        for k_sp, (ia_sh, ib_sh) in enumerate(kept):
+            sa, sb = subs[ia_sh], subs[ib_sh]
+            blk = r_shell[k_sp]
+            out[:, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
+            if ia_sh != ib_sh:
+                out[:, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = blk.transpose(0, 2, 1)
+
+    res = np.ascontiguousarray(0.5 * out + 0.5 * out.transpose(0, 2, 1), dtype=np.float64)
+    _check_finite_array(res, "dipole_integrals")
+    return res
+
+
+def _mgs_orthonormalize_columns(
+    basis: np.ndarray,
+    candidates: np.ndarray,
+    *,
+    norm_tol: float = 1e-12,
+) -> np.ndarray:
+    """Orthonormalize ``candidates`` against ``basis`` and each other via two-pass MGS."""
+
+    accepted: list[np.ndarray] = []
+    n_basis = basis.shape[1]
+    for col_idx in range(candidates.shape[1]):
+        vec = np.array(candidates[:, col_idx], dtype=np.float64, copy=True)
+        for _ in range(2):
+            if n_basis > 0:
+                vec -= basis @ (basis.T @ vec)
+            for prev in accepted:
+                vec -= float(np.dot(prev, vec)) * prev
+        nrm = float(np.linalg.norm(vec))
+        if np.isfinite(nrm) and nrm > norm_tol:
+            accepted.append(vec / nrm)
+    if not accepted:
+        return np.empty((basis.shape[0], 0), dtype=np.float64)
+    return np.column_stack(accepted)
+
+
+def _select_initial_subspace(
+    diag: np.ndarray,
+    n_roots: int,
+    max_subspace: int,
+    initial_guess: np.ndarray | None,
+) -> np.ndarray:
+    n_dim = diag.shape[0]
+    order = np.argsort(diag, kind="mergesort")
+    target_init = min(n_dim, max_subspace, max(n_roots + 8, 2 * n_roots + 4, 16))
+    # Include diagonal ties at the boundary so degenerate pairs are not split.
+    while target_init < min(n_dim, max_subspace):
+        if diag[order[target_init]] - diag[order[target_init - 1]] <= 1e-4:
+            target_init += 1
+        else:
+            break
+
+    basis = np.empty((n_dim, 0), dtype=np.float64)
+    if initial_guess is not None:
+        g_arr = _as_real_f64_contiguous(initial_guess, "initial_guess")
+        if g_arr.ndim == 1:
+            g_arr = g_arr[:, None]
+        if g_arr.ndim != 2 or g_arr.shape[0] != n_dim or g_arr.shape[1] < 1:
+            msg = f"initial_guess must have shape ({n_dim}, k) with k >= 1, got {g_arr.shape}"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(g_arr)):
+            msg = "initial_guess must contain only finite values"
+            raise ValueError(msg)
+        n_use = min(g_arr.shape[1], max_subspace)
+        basis = _mgs_orthonormalize_columns(basis, g_arr[:, :n_use])
+
+    if basis.shape[1] < target_init:
+        needed = target_init - basis.shape[1]
+        cand_cols: list[np.ndarray] = []
+        for idx in order:
+            unit = np.zeros(n_dim, dtype=np.float64)
+            unit[int(idx)] = 1.0
+            cand_cols.append(unit)
+            if len(cand_cols) >= needed + basis.shape[1] + 4:
+                break
+        if cand_cols:
+            added = _mgs_orthonormalize_columns(basis, np.column_stack(cand_cols))
+            if added.shape[1] > 0:
+                take = min(added.shape[1], target_init - basis.shape[1])
+                basis = (
+                    np.hstack([basis, added[:, :take]]) if basis.shape[1] > 0 else added[:, :take]
+                )
+
+    if basis.shape[1] < n_roots:
+        for idx in order:
+            if basis.shape[1] >= n_roots:
+                break
+            unit = np.zeros(n_dim, dtype=np.float64)
+            unit[int(idx)] = 1.0
+            added = _mgs_orthonormalize_columns(basis, unit[:, None])
+            if added.shape[1] > 0:
+                basis = np.hstack([basis, added]) if basis.shape[1] > 0 else added
+
+    return basis
+
+
+def davidson_eigensolver(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    diag: np.ndarray,
+    n_roots: int,
+    *,
+    tol: float = 1e-8,
+    max_iter: int = 200,
+    max_subspace: int | None = None,
+    level_shift: float = 1e-4,
+    initial_guess: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool, int]:
+    """Compute the lowest eigenpairs of a symmetric operator via block Davidson.
+
+    Uses thick-restart block-preconditioned Davidson with two-pass Modified
+    Gram-Schmidt re-orthogonalization. Falls back to direct ``scipy.linalg.eigh``
+    when the operator dimension is at most 64, or when the operator dimension
+    is at most 256 and ``n_roots`` is at least half the operator dimension.
+
+    Args:
+        matvec: Linear operator callable mapping a 1D float64 vector of length
+            ``n_dim`` to a 1D float64 vector of length ``n_dim``.
+        diag: Diagonal preconditioner vector of shape ``(n_dim,)``.
+        n_roots: Number of lowest eigenpairs to compute.
+        tol: Convergence threshold on the maximum Euclidean residual norm across
+            all requested roots. Defaults to ``1e-8``.
+        max_iter: Maximum number of Davidson iterations. Defaults to ``200``.
+        max_subspace: Maximum Krylov subspace dimension before thick restart.
+            Chosen automatically when ``None``.
+        level_shift: Floor on ``|diag - theta|`` in the diagonal preconditioner
+            to avoid division near zero. Defaults to ``1e-4``.
+        initial_guess: Optional 2D array of shape ``(n_dim, k)`` supplying warm
+            start trial vectors.
+
+    Returns:
+        Tuple ``(eigenvalues, eigenvectors, converged, iterations)`` where
+        ``eigenvalues`` has shape ``(n_roots,)`` in ascending order and
+        ``eigenvectors`` has shape ``(n_dim, n_roots)`` with orthonormal columns.
+
+    Raises:
+        ValueError: If ``diag``, ``n_roots``, ``tol``, ``max_iter``,
+            ``max_subspace``, ``level_shift``, ``initial_guess``, or ``matvec``
+            outputs are invalid.
+    """
+
+    diag_arr = _as_real_f64_contiguous(diag, "diag")
+    if diag_arr.ndim != 1 or diag_arr.shape[0] < 1 or not np.all(np.isfinite(diag_arr)):
+        msg = f"diag must be a finite 1D float64 array with length >= 1, got shape {diag_arr.shape}"
+        raise ValueError(msg)
+    n_dim = int(diag_arr.shape[0])
+    n_req = _require_pos_int(n_roots, "n_roots")
+    if n_req > n_dim:
+        msg = f"n_roots ({n_req}) cannot exceed operator dimension ({n_dim})"
+        raise ValueError(msg)
+    tol_val = _require_pos_float(tol, "tol")
+    max_it = _require_pos_int(max_iter, "max_iter")
+    shift_val = _validate_nonneg_real(level_shift, "level_shift")
+    shift_floor = max(shift_val, 1e-12)
+
+    if max_subspace is None:
+        max_sub = min(n_dim, max(8 * n_req, n_req + 32, 48))
+    else:
+        max_sub = _require_pos_int(max_subspace, "max_subspace")
+        if max_sub < n_req:
+            msg = f"max_subspace ({max_sub}) must be at least n_roots ({n_req})"
+            raise ValueError(msg)
+        max_sub = min(n_dim, max_sub)
+
+    if n_dim <= _DIRECT_EIGH_MAX_DIM or (n_dim <= 256 and n_req * 2 >= n_dim):
+        mat = np.empty((n_dim, n_dim), dtype=np.float64)
+        eye_vec = np.zeros(n_dim, dtype=np.float64)
+        for j in range(n_dim):
+            eye_vec[j] = 1.0
+            col = _as_real_f64_contiguous(matvec(eye_vec), "matvec(v)")
+            if col.shape != (n_dim,) or not np.all(np.isfinite(col)):
+                msg = f"matvec returned invalid shape {col.shape} or non-finite values"
+                raise ValueError(msg)
+            mat[:, j] = col
+            eye_vec[j] = 0.0
+        mat = 0.5 * mat + 0.5 * mat.T
+        evals, evecs = scipy.linalg.eigh(mat, check_finite=False)
+        return (
+            np.ascontiguousarray(evals[:n_req], dtype=np.float64),
+            np.ascontiguousarray(evecs[:, :n_req], dtype=np.float64),
+            True,
+            1,
+        )
+
+    v_sub = _select_initial_subspace(diag_arr, n_req, max_sub, initial_guess)
+    av_cols: list[np.ndarray] = []
+    for col_idx in range(v_sub.shape[1]):
+        av_vec = _as_real_f64_contiguous(matvec(v_sub[:, col_idx]), "matvec(v)")
+        if av_vec.shape != (n_dim,) or not np.all(np.isfinite(av_vec)):
+            msg = f"matvec returned invalid shape {av_vec.shape} or non-finite values"
+            raise ValueError(msg)
+        av_cols.append(av_vec)
+    av_sub = np.column_stack(av_cols)
+
+    order = np.argsort(diag_arr, kind="mergesort")
+    fallback_cursor = 0
+    best_evals = np.empty(n_req, dtype=np.float64)
+    best_evecs = np.empty((n_dim, n_req), dtype=np.float64)
+    converged = False
+    iters = 0
+
+    for it in range(1, max_it + 1):
+        iters = it
+        h_proj = v_sub.T @ av_sub
+        h_proj = 0.5 * h_proj + 0.5 * h_proj.T
+        evals, ritz = scipy.linalg.eigh(h_proj, check_finite=False)
+        best_evals = evals[:n_req]
+        ritz_req = ritz[:, :n_req]
+        best_evecs = v_sub @ ritz_req
+        residuals = (av_sub @ ritz_req) - best_evecs * best_evals[None, :]
+        res_norms = np.linalg.norm(residuals, axis=0)
+        if float(np.max(res_norms)) <= tol_val:
+            converged = True
+            break
+
+        if it == max_it:
+            break
+
+        corr_list: list[np.ndarray] = []
+        for k in np.argsort(-res_norms, kind="mergesort"):
+            if res_norms[k] <= tol_val:
+                continue
+            diff = diag_arr - best_evals[k]
+            safe_denom = np.where(
+                np.abs(diff) >= shift_floor,
+                diff,
+                np.where(diff >= 0.0, shift_floor, -shift_floor),
+            )
+            corr = residuals[:, k] / safe_denom
+            corr_list.append(corr)
+
+        if not corr_list:
+            converged = True
+            break
+
+        new_vecs = _mgs_orthonormalize_columns(v_sub, np.column_stack(corr_list))
+        if new_vecs.shape[1] == 0:
+            # Break symmetry lock by injecting the next orthogonal canonical unit vector.
+            while fallback_cursor < n_dim and new_vecs.shape[1] == 0:
+                unit = np.zeros(n_dim, dtype=np.float64)
+                unit[int(order[fallback_cursor])] = 1.0
+                fallback_cursor += 1
+                new_vecs = _mgs_orthonormalize_columns(v_sub, unit[:, None])
+            if new_vecs.shape[1] == 0:
+                break
+
+        # Apply thick restart if adding new_vecs would exceed max_sub.
+        if v_sub.shape[1] + new_vecs.shape[1] > max_sub:
+            n_keep = min(
+                v_sub.shape[1],
+                max(
+                    n_req,
+                    min(
+                        max_sub - new_vecs.shape[1],
+                        max_sub // 2,
+                        max(2 * n_req, n_req + 6),
+                    ),
+                ),
+            )
+            ritz_keep = ritz[:, :n_keep]
+            v_keep = v_sub @ ritz_keep
+            av_keep = av_sub @ ritz_keep
+            # Re-orthonormalize v_keep if floating-point drift occurred.
+            gram_err = float(np.max(np.abs(v_keep.T @ v_keep - np.eye(n_keep))))
+            if gram_err > 1e-11:
+                v_keep, r_qr = np.linalg.qr(v_keep, mode="reduced")
+                av_keep = scipy.linalg.solve_triangular(r_qr.T, av_keep.T, lower=True).T
+            v_sub = v_keep
+            av_sub = av_keep
+            new_vecs = _mgs_orthonormalize_columns(v_sub, new_vecs)
+            avail = max_sub - v_sub.shape[1]
+            if avail <= 0:
+                break
+            if new_vecs.shape[1] > avail:
+                new_vecs = new_vecs[:, :avail]
+            if new_vecs.shape[1] == 0:
+                continue
+
+        new_av_cols: list[np.ndarray] = []
+        for col_idx in range(new_vecs.shape[1]):
+            av_vec = _as_real_f64_contiguous(matvec(new_vecs[:, col_idx]), "matvec(v)")
+            if av_vec.shape != (n_dim,) or not np.all(np.isfinite(av_vec)):
+                msg = f"matvec returned invalid shape {av_vec.shape} or non-finite values"
+                raise ValueError(msg)
+            new_av_cols.append(av_vec)
+        v_sub = np.hstack([v_sub, new_vecs])
+        av_sub = np.hstack([av_sub, np.column_stack(new_av_cols)])
+
+    return (
+        np.ascontiguousarray(best_evals, dtype=np.float64),
+        np.ascontiguousarray(best_evecs, dtype=np.float64),
+        converged,
+        iters,
+    )
+
+
+@dataclass(frozen=True)
+class CISResult:
+    """Result container for closed-shell RI-CIS excited states.
+
+    Attributes:
+        excitation_energies: Vertical excitation energies in Hartree of shape
+            ``(n_roots,)``.
+        excitation_energies_ev: Vertical excitation energies in eV of shape
+            ``(n_roots,)``.
+        wavelengths_nm: Transition wavelengths in nanometers of shape
+            ``(n_roots,)``.
+        amplitudes: Spin-adapted CIS singles amplitudes of shape
+            ``(n_roots, n_occ_active, n_virt)`` normalized so each root has
+            Frobenius norm 1.
+        transition_dipoles: Electric transition dipole vectors of shape
+            ``(n_roots, 3)`` in atomic units, or ``None`` when neither
+            ``basis`` nor ``dipole_ao`` was supplied.
+        oscillator_strengths: Length-gauge oscillator strengths of shape
+            ``(n_roots,)``, or ``None`` when ``transition_dipoles`` is ``None``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+        converged: Whether the Davidson eigensolver converged for all roots.
+        iterations: Number of Davidson iterations performed.
+        ground_energy: Ground-state RI-RHF total energy in Hartree.
+        excited_total_energies: Excited-state total energies
+            ``ground_energy + excitation_energies`` in Hartree.
+        n_frozen: Number of frozen occupied spatial orbitals.
+        n_occ_active: Number of active occupied spatial orbitals.
+        n_virt: Number of virtual spatial orbitals.
+    """
+
+    excitation_energies: np.ndarray
+    excitation_energies_ev: np.ndarray
+    wavelengths_nm: np.ndarray
+    amplitudes: np.ndarray
+    transition_dipoles: np.ndarray | None
+    oscillator_strengths: np.ndarray | None
+    spin_state: Literal["singlet", "triplet"]
+    converged: bool
+    iterations: int
+    ground_energy: float
+    excited_total_energies: np.ndarray
+    n_frozen: int
+    n_occ_active: int
+    n_virt: int
+
+    def __post_init__(self) -> None:
+        e_ha = _freeze_array(self.excitation_energies, "excitation_energies")
+        e_ev = _freeze_array(self.excitation_energies_ev, "excitation_energies_ev")
+        wl = _freeze_wavelengths(self.wavelengths_nm, "wavelengths_nm")
+        amps = _freeze_array(self.amplitudes, "amplitudes")
+        e_tot = _freeze_array(self.excited_total_energies, "excited_total_energies")
+        tdip = (
+            None
+            if self.transition_dipoles is None
+            else _freeze_array(self.transition_dipoles, "transition_dipoles")
+        )
+        osc = (
+            None
+            if self.oscillator_strengths is None
+            else _freeze_array(self.oscillator_strengths, "oscillator_strengths")
+        )
+        spin = _require_spin_state(self.spin_state)
+        conv = _require_bool(self.converged, "converged")
+        iters = _require_nonneg_int(self.iterations, "iterations")
+        e0 = _require_finite_real_scalar(self.ground_energy, "ground_energy")
+        n_frz = _require_nonneg_int(self.n_frozen, "n_frozen")
+        n_oa = _require_pos_int(self.n_occ_active, "n_occ_active")
+        n_v = _require_pos_int(self.n_virt, "n_virt")
+
+        object.__setattr__(self, "excitation_energies", e_ha)
+        object.__setattr__(self, "excitation_energies_ev", e_ev)
+        object.__setattr__(self, "wavelengths_nm", wl)
+        object.__setattr__(self, "amplitudes", amps)
+        object.__setattr__(self, "transition_dipoles", tdip)
+        object.__setattr__(self, "oscillator_strengths", osc)
+        object.__setattr__(self, "spin_state", spin)
+        object.__setattr__(self, "converged", conv)
+        object.__setattr__(self, "iterations", iters)
+        object.__setattr__(self, "ground_energy", e0)
+        object.__setattr__(self, "excited_total_energies", e_tot)
+        object.__setattr__(self, "n_frozen", n_frz)
+        object.__setattr__(self, "n_occ_active", n_oa)
+        object.__setattr__(self, "n_virt", n_v)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `CISResult` instances by exact value equality."""
+
+        if not isinstance(other, CISResult):
+            return NotImplemented
+        return (
+            self.spin_state == other.spin_state
+            and self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.ground_energy == other.ground_energy
+            and self.n_frozen == other.n_frozen
+            and self.n_occ_active == other.n_occ_active
+            and self.n_virt == other.n_virt
+            and np.array_equal(self.excitation_energies, other.excitation_energies)
+            and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
+            and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
+            and np.array_equal(self.amplitudes, other.amplitudes)
+            and np.array_equal(self.excited_total_energies, other.excited_total_energies)
+            and _opt_array_equal(self.transition_dipoles, other.transition_dipoles)
+            and _opt_array_equal(self.oscillator_strengths, other.oscillator_strengths)
+        )
+
+
+@dataclass(frozen=True)
+class CISDResult:
+    """Result container for closed-shell perturbative RI-CIS(D) excited states.
+
+    Attributes:
+        excitation_energies: Perturbatively corrected CIS(D) excitation energies
+            in Hartree of shape ``(n_roots,)``.
+        excitation_energies_ev: CIS(D) excitation energies in eV.
+        wavelengths_nm: Transition wavelengths in nanometers.
+        cis_excitation_energies: Underlying CIS excitation energies in Hartree.
+        doubles_direct_corrections: Direct doubles energy corrections
+            ``E_D_direct`` in Hartree.
+        doubles_indirect_corrections: Indirect MP2-coupled corrections
+            ``E_D_indirect`` in Hartree.
+        amplitudes: Underlying CIS amplitudes of shape
+            ``(n_roots, n_occ_active, n_virt)`` normalized to Frobenius norm 1.
+        transition_dipoles: Electric transition dipole vectors of shape
+            ``(n_roots, 3)`` in atomic units, or ``None``.
+        oscillator_strengths: Oscillator strengths evaluated with CIS(D)
+            excitation energies and CIS transition dipoles, or ``None``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+        converged: Whether the underlying CIS solver converged.
+        iterations: Number of Davidson iterations used by CIS.
+        rhf_energy: Ground-state RI-RHF energy in Hartree.
+        mp2_correlation_energy: Ground-state RI-MP2 correlation energy in
+            Hartree.
+        ground_energy: Ground-state RI-MP2 total energy
+            ``rhf_energy + mp2_correlation_energy`` in Hartree.
+        excited_total_energies: Excited-state total energies
+            ``ground_energy + excitation_energies`` in Hartree.
+        n_frozen: Number of frozen occupied spatial orbitals.
+        n_occ_active: Number of active occupied spatial orbitals.
+        n_virt: Number of virtual spatial orbitals.
+    """
+
+    excitation_energies: np.ndarray
+    excitation_energies_ev: np.ndarray
+    wavelengths_nm: np.ndarray
+    cis_excitation_energies: np.ndarray
+    doubles_direct_corrections: np.ndarray
+    doubles_indirect_corrections: np.ndarray
+    amplitudes: np.ndarray
+    transition_dipoles: np.ndarray | None
+    oscillator_strengths: np.ndarray | None
+    spin_state: Literal["singlet", "triplet"]
+    converged: bool
+    iterations: int
+    rhf_energy: float
+    mp2_correlation_energy: float
+    ground_energy: float
+    excited_total_energies: np.ndarray
+    n_frozen: int
+    n_occ_active: int
+    n_virt: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "excitation_energies",
+            _freeze_array(self.excitation_energies, "excitation_energies"),
+        )
+        object.__setattr__(
+            self,
+            "excitation_energies_ev",
+            _freeze_array(self.excitation_energies_ev, "excitation_energies_ev"),
+        )
+        object.__setattr__(
+            self, "wavelengths_nm", _freeze_wavelengths(self.wavelengths_nm, "wavelengths_nm")
+        )
+        object.__setattr__(
+            self,
+            "cis_excitation_energies",
+            _freeze_array(self.cis_excitation_energies, "cis_excitation_energies"),
+        )
+        object.__setattr__(
+            self,
+            "doubles_direct_corrections",
+            _freeze_array(self.doubles_direct_corrections, "doubles_direct_corrections"),
+        )
+        object.__setattr__(
+            self,
+            "doubles_indirect_corrections",
+            _freeze_array(self.doubles_indirect_corrections, "doubles_indirect_corrections"),
+        )
+        object.__setattr__(self, "amplitudes", _freeze_array(self.amplitudes, "amplitudes"))
+        object.__setattr__(
+            self,
+            "transition_dipoles",
+            None
+            if self.transition_dipoles is None
+            else _freeze_array(self.transition_dipoles, "transition_dipoles"),
+        )
+        object.__setattr__(
+            self,
+            "oscillator_strengths",
+            None
+            if self.oscillator_strengths is None
+            else _freeze_array(self.oscillator_strengths, "oscillator_strengths"),
+        )
+        object.__setattr__(self, "spin_state", _require_spin_state(self.spin_state))
+        object.__setattr__(self, "converged", _require_bool(self.converged, "converged"))
+        object.__setattr__(self, "iterations", _require_nonneg_int(self.iterations, "iterations"))
+        object.__setattr__(
+            self, "rhf_energy", _require_finite_real_scalar(self.rhf_energy, "rhf_energy")
+        )
+        object.__setattr__(
+            self,
+            "mp2_correlation_energy",
+            _require_finite_real_scalar(self.mp2_correlation_energy, "mp2_correlation_energy"),
+        )
+        object.__setattr__(
+            self, "ground_energy", _require_finite_real_scalar(self.ground_energy, "ground_energy")
+        )
+        object.__setattr__(
+            self,
+            "excited_total_energies",
+            _freeze_array(self.excited_total_energies, "excited_total_energies"),
+        )
+        object.__setattr__(self, "n_frozen", _require_nonneg_int(self.n_frozen, "n_frozen"))
+        object.__setattr__(
+            self, "n_occ_active", _require_pos_int(self.n_occ_active, "n_occ_active")
+        )
+        object.__setattr__(self, "n_virt", _require_pos_int(self.n_virt, "n_virt"))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `CISDResult` instances by exact value equality."""
+
+        if not isinstance(other, CISDResult):
+            return NotImplemented
+        return (
+            self.spin_state == other.spin_state
+            and self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.rhf_energy == other.rhf_energy
+            and self.mp2_correlation_energy == other.mp2_correlation_energy
+            and self.ground_energy == other.ground_energy
+            and self.n_frozen == other.n_frozen
+            and self.n_occ_active == other.n_occ_active
+            and self.n_virt == other.n_virt
+            and np.array_equal(self.excitation_energies, other.excitation_energies)
+            and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
+            and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
+            and np.array_equal(self.cis_excitation_energies, other.cis_excitation_energies)
+            and np.array_equal(self.doubles_direct_corrections, other.doubles_direct_corrections)
+            and np.array_equal(
+                self.doubles_indirect_corrections, other.doubles_indirect_corrections
+            )
+            and np.array_equal(self.amplitudes, other.amplitudes)
+            and np.array_equal(self.excited_total_energies, other.excited_total_energies)
+            and _opt_array_equal(self.transition_dipoles, other.transition_dipoles)
+            and _opt_array_equal(self.oscillator_strengths, other.oscillator_strengths)
+        )
+
+
+@dataclass(frozen=True)
+class ADC2Result:
+    """Result container for strict second-order closed-shell RI-ADC(2) states.
+
+    Attributes:
+        excitation_energies: Strict ADC(2) vertical excitation energies in
+            Hartree of shape ``(n_roots,)``.
+        excitation_energies_ev: Vertical excitation energies in eV.
+        wavelengths_nm: Transition wavelengths in nanometers.
+        amplitudes: Singles component ``X_1`` of the full normalized ADC(2)
+            eigenvector (satisfying ``||X_1||^2 + ||X_2||^2 == 1``) of shape
+            ``(n_roots, n_occ_active, n_virt)``.
+        singles_norm_sq: Squared singles norm ``||X_1||^2`` per root of shape
+            ``(n_roots,)``, measuring single-excitation character.
+        transition_dipoles: First-order ISR electric transition dipole vectors
+            of shape ``(n_roots, 3)`` in atomic units, or ``None``.
+        oscillator_strengths: Length-gauge oscillator strengths of shape
+            ``(n_roots,)``, or ``None``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+        converged: Whether every root converged within the requested tolerance.
+        iterations: Total number of nonlinear Newton-Davidson macro-iterations.
+        rhf_energy: Ground-state RI-RHF energy in Hartree.
+        mp2_correlation_energy: Ground-state RI-MP2 correlation energy in
+            Hartree.
+        ground_energy: Ground-state RI-MP2 total energy
+            ``rhf_energy + mp2_correlation_energy`` in Hartree.
+        excited_total_energies: Excited-state total energies
+            ``ground_energy + excitation_energies`` in Hartree.
+        n_frozen: Number of frozen occupied spatial orbitals.
+        n_occ_active: Number of active occupied spatial orbitals.
+        n_virt: Number of virtual spatial orbitals.
+    """
+
+    excitation_energies: np.ndarray
+    excitation_energies_ev: np.ndarray
+    wavelengths_nm: np.ndarray
+    amplitudes: np.ndarray
+    singles_norm_sq: np.ndarray
+    transition_dipoles: np.ndarray | None
+    oscillator_strengths: np.ndarray | None
+    spin_state: Literal["singlet", "triplet"]
+    converged: bool
+    iterations: int
+    rhf_energy: float
+    mp2_correlation_energy: float
+    ground_energy: float
+    excited_total_energies: np.ndarray
+    n_frozen: int
+    n_occ_active: int
+    n_virt: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "excitation_energies",
+            _freeze_array(self.excitation_energies, "excitation_energies"),
+        )
+        object.__setattr__(
+            self,
+            "excitation_energies_ev",
+            _freeze_array(self.excitation_energies_ev, "excitation_energies_ev"),
+        )
+        object.__setattr__(
+            self, "wavelengths_nm", _freeze_wavelengths(self.wavelengths_nm, "wavelengths_nm")
+        )
+        object.__setattr__(self, "amplitudes", _freeze_array(self.amplitudes, "amplitudes"))
+        object.__setattr__(
+            self, "singles_norm_sq", _freeze_array(self.singles_norm_sq, "singles_norm_sq")
+        )
+        object.__setattr__(
+            self,
+            "transition_dipoles",
+            None
+            if self.transition_dipoles is None
+            else _freeze_array(self.transition_dipoles, "transition_dipoles"),
+        )
+        object.__setattr__(
+            self,
+            "oscillator_strengths",
+            None
+            if self.oscillator_strengths is None
+            else _freeze_array(self.oscillator_strengths, "oscillator_strengths"),
+        )
+        object.__setattr__(self, "spin_state", _require_spin_state(self.spin_state))
+        object.__setattr__(self, "converged", _require_bool(self.converged, "converged"))
+        object.__setattr__(self, "iterations", _require_nonneg_int(self.iterations, "iterations"))
+        object.__setattr__(
+            self, "rhf_energy", _require_finite_real_scalar(self.rhf_energy, "rhf_energy")
+        )
+        object.__setattr__(
+            self,
+            "mp2_correlation_energy",
+            _require_finite_real_scalar(self.mp2_correlation_energy, "mp2_correlation_energy"),
+        )
+        object.__setattr__(
+            self, "ground_energy", _require_finite_real_scalar(self.ground_energy, "ground_energy")
+        )
+        object.__setattr__(
+            self,
+            "excited_total_energies",
+            _freeze_array(self.excited_total_energies, "excited_total_energies"),
+        )
+        object.__setattr__(self, "n_frozen", _require_nonneg_int(self.n_frozen, "n_frozen"))
+        object.__setattr__(
+            self, "n_occ_active", _require_pos_int(self.n_occ_active, "n_occ_active")
+        )
+        object.__setattr__(self, "n_virt", _require_pos_int(self.n_virt, "n_virt"))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `ADC2Result` instances by exact value equality."""
+
+        if not isinstance(other, ADC2Result):
+            return NotImplemented
+        return (
+            self.spin_state == other.spin_state
+            and self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.rhf_energy == other.rhf_energy
+            and self.mp2_correlation_energy == other.mp2_correlation_energy
+            and self.ground_energy == other.ground_energy
+            and self.n_frozen == other.n_frozen
+            and self.n_occ_active == other.n_occ_active
+            and self.n_virt == other.n_virt
+            and np.array_equal(self.excitation_energies, other.excitation_energies)
+            and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
+            and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
+            and np.array_equal(self.amplitudes, other.amplitudes)
+            and np.array_equal(self.singles_norm_sq, other.singles_norm_sq)
+            and np.array_equal(self.excited_total_energies, other.excited_total_energies)
+            and _opt_array_equal(self.transition_dipoles, other.transition_dipoles)
+            and _opt_array_equal(self.oscillator_strengths, other.oscillator_strengths)
+        )
+
+
+@dataclass(frozen=True)
+class UCISResult:
+    """Result container for open-shell spin-unrestricted RI-UCIS excited states.
+
+    Attributes:
+        excitation_energies: Vertical excitation energies in Hartree of shape
+            ``(n_roots,)``.
+        excitation_energies_ev: Vertical excitation energies in eV.
+        wavelengths_nm: Transition wavelengths in nanometers.
+        amplitudes_alpha: Alpha-spin singles amplitudes of shape
+            ``(n_roots, n_alpha_active, n_virt_alpha)``.
+        amplitudes_beta: Beta-spin singles amplitudes of shape
+            ``(n_roots, n_beta_active, n_virt_beta)``. Together with
+            ``amplitudes_alpha``, each root satisfies
+            ``||X_alpha||_F^2 + ||X_beta||_F^2 == 1``.
+        transition_dipoles: Electric transition dipole vectors of shape
+            ``(n_roots, 3)`` in atomic units, or ``None``.
+        oscillator_strengths: Length-gauge oscillator strengths of shape
+            ``(n_roots,)``, or ``None``.
+        delta_s_squared: Exact Maurice-Head-Gordon ``<S^2>_excited - <S^2>_UHF``
+            spin-squared shifts of shape ``(n_roots,)``.
+        excited_s_squared: Excited-state ``<S^2>`` expectation values of shape
+            ``(n_roots,)``.
+        reference_s_squared: Reference UHF ``<S^2>`` expectation value.
+        converged: Whether the Davidson eigensolver converged for all roots.
+        iterations: Number of Davidson iterations performed.
+        ground_energy: Ground-state RI-UHF total energy in Hartree.
+        excited_total_energies: Excited-state total energies in Hartree.
+        n_frozen: Number of frozen core orbitals per spin channel.
+        n_alpha_active: Number of active occupied alpha orbitals.
+        n_beta_active: Number of active occupied beta orbitals.
+        n_virt_alpha: Number of virtual alpha orbitals.
+        n_virt_beta: Number of virtual beta orbitals.
+    """
+
+    excitation_energies: np.ndarray
+    excitation_energies_ev: np.ndarray
+    wavelengths_nm: np.ndarray
+    amplitudes_alpha: np.ndarray
+    amplitudes_beta: np.ndarray
+    transition_dipoles: np.ndarray | None
+    oscillator_strengths: np.ndarray | None
+    delta_s_squared: np.ndarray
+    excited_s_squared: np.ndarray
+    reference_s_squared: float
+    converged: bool
+    iterations: int
+    ground_energy: float
+    excited_total_energies: np.ndarray
+    n_frozen: int
+    n_alpha_active: int
+    n_beta_active: int
+    n_virt_alpha: int
+    n_virt_beta: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "excitation_energies",
+            _freeze_array(self.excitation_energies, "excitation_energies"),
+        )
+        object.__setattr__(
+            self,
+            "excitation_energies_ev",
+            _freeze_array(self.excitation_energies_ev, "excitation_energies_ev"),
+        )
+        object.__setattr__(
+            self, "wavelengths_nm", _freeze_wavelengths(self.wavelengths_nm, "wavelengths_nm")
+        )
+        object.__setattr__(
+            self, "amplitudes_alpha", _freeze_array(self.amplitudes_alpha, "amplitudes_alpha")
+        )
+        object.__setattr__(
+            self, "amplitudes_beta", _freeze_array(self.amplitudes_beta, "amplitudes_beta")
+        )
+        object.__setattr__(
+            self,
+            "transition_dipoles",
+            None
+            if self.transition_dipoles is None
+            else _freeze_array(self.transition_dipoles, "transition_dipoles"),
+        )
+        object.__setattr__(
+            self,
+            "oscillator_strengths",
+            None
+            if self.oscillator_strengths is None
+            else _freeze_array(self.oscillator_strengths, "oscillator_strengths"),
+        )
+        object.__setattr__(
+            self, "delta_s_squared", _freeze_array(self.delta_s_squared, "delta_s_squared")
+        )
+        object.__setattr__(
+            self, "excited_s_squared", _freeze_array(self.excited_s_squared, "excited_s_squared")
+        )
+        object.__setattr__(
+            self,
+            "reference_s_squared",
+            _require_finite_real_scalar(self.reference_s_squared, "reference_s_squared"),
+        )
+        object.__setattr__(self, "converged", _require_bool(self.converged, "converged"))
+        object.__setattr__(self, "iterations", _require_nonneg_int(self.iterations, "iterations"))
+        object.__setattr__(
+            self, "ground_energy", _require_finite_real_scalar(self.ground_energy, "ground_energy")
+        )
+        object.__setattr__(
+            self,
+            "excited_total_energies",
+            _freeze_array(self.excited_total_energies, "excited_total_energies"),
+        )
+        object.__setattr__(self, "n_frozen", _require_nonneg_int(self.n_frozen, "n_frozen"))
+        object.__setattr__(
+            self, "n_alpha_active", _require_nonneg_int(self.n_alpha_active, "n_alpha_active")
+        )
+        object.__setattr__(
+            self, "n_beta_active", _require_nonneg_int(self.n_beta_active, "n_beta_active")
+        )
+        object.__setattr__(
+            self, "n_virt_alpha", _require_nonneg_int(self.n_virt_alpha, "n_virt_alpha")
+        )
+        object.__setattr__(
+            self, "n_virt_beta", _require_nonneg_int(self.n_virt_beta, "n_virt_beta")
+        )
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `UCISResult` instances by exact value equality."""
+
+        if not isinstance(other, UCISResult):
+            return NotImplemented
+        return (
+            self.reference_s_squared == other.reference_s_squared
+            and self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.ground_energy == other.ground_energy
+            and self.n_frozen == other.n_frozen
+            and self.n_alpha_active == other.n_alpha_active
+            and self.n_beta_active == other.n_beta_active
+            and self.n_virt_alpha == other.n_virt_alpha
+            and self.n_virt_beta == other.n_virt_beta
+            and np.array_equal(self.excitation_energies, other.excitation_energies)
+            and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
+            and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
+            and np.array_equal(self.amplitudes_alpha, other.amplitudes_alpha)
+            and np.array_equal(self.amplitudes_beta, other.amplitudes_beta)
+            and np.array_equal(self.delta_s_squared, other.delta_s_squared)
+            and np.array_equal(self.excited_s_squared, other.excited_s_squared)
+            and np.array_equal(self.excited_total_energies, other.excited_total_energies)
+            and _opt_array_equal(self.transition_dipoles, other.transition_dipoles)
+            and _opt_array_equal(self.oscillator_strengths, other.oscillator_strengths)
+        )
+
+
+@dataclass(frozen=True)
+class UADC2Result:
+    """Result container for strict second-order open-shell RI-UADC(2) states.
+
+    Attributes:
+        excitation_energies: Strict UADC(2) vertical excitation energies in
+            Hartree of shape ``(n_roots,)``.
+        excitation_energies_ev: Vertical excitation energies in eV.
+        wavelengths_nm: Transition wavelengths in nanometers.
+        amplitudes_alpha: Alpha singles component of the full normalized UADC(2)
+            eigenvector of shape ``(n_roots, n_alpha_active, n_virt_alpha)``.
+        amplitudes_beta: Beta singles component of the full normalized UADC(2)
+            eigenvector of shape ``(n_roots, n_beta_active, n_virt_beta)``.
+        singles_norm_sq: Squared singles norm
+            ``||X_alpha||_F^2 + ||X_beta||_F^2`` per root (with
+            ``singles_norm_sq + ||X_2||^2 == 1``).
+        transition_dipoles: First-order ISR electric transition dipole vectors
+            of shape ``(n_roots, 3)`` in atomic units, or ``None``.
+        oscillator_strengths: Length-gauge oscillator strengths of shape
+            ``(n_roots,)``, or ``None``.
+        delta_s_squared: Maurice-Head-Gordon ``<S^2>`` shift evaluated on the
+            renormalized singles amplitudes of shape ``(n_roots,)``.
+        excited_s_squared: Singles-projected excited-state ``<S^2>`` values of
+            shape ``(n_roots,)``.
+        reference_s_squared: Reference UHF ``<S^2>`` expectation value.
+        converged: Whether all roots converged within tolerance.
+        iterations: Total number of nonlinear Newton-Davidson macro-iterations.
+        uhf_energy: Ground-state RI-UHF total energy in Hartree.
+        ump2_correlation_energy: Ground-state RI-UMP2 correlation energy in
+            Hartree.
+        ground_energy: Ground-state RI-UMP2 total energy
+            ``uhf_energy + ump2_correlation_energy`` in Hartree.
+        excited_total_energies: Excited-state total energies
+            ``ground_energy + excitation_energies`` in Hartree.
+        n_frozen: Number of frozen core orbitals per spin channel.
+        n_alpha_active: Number of active occupied alpha orbitals.
+        n_beta_active: Number of active occupied beta orbitals.
+        n_virt_alpha: Number of virtual alpha orbitals.
+        n_virt_beta: Number of virtual beta orbitals.
+    """
+
+    excitation_energies: np.ndarray
+    excitation_energies_ev: np.ndarray
+    wavelengths_nm: np.ndarray
+    amplitudes_alpha: np.ndarray
+    amplitudes_beta: np.ndarray
+    singles_norm_sq: np.ndarray
+    transition_dipoles: np.ndarray | None
+    oscillator_strengths: np.ndarray | None
+    delta_s_squared: np.ndarray
+    excited_s_squared: np.ndarray
+    reference_s_squared: float
+    converged: bool
+    iterations: int
+    uhf_energy: float
+    ump2_correlation_energy: float
+    ground_energy: float
+    excited_total_energies: np.ndarray
+    n_frozen: int
+    n_alpha_active: int
+    n_beta_active: int
+    n_virt_alpha: int
+    n_virt_beta: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "excitation_energies",
+            _freeze_array(self.excitation_energies, "excitation_energies"),
+        )
+        object.__setattr__(
+            self,
+            "excitation_energies_ev",
+            _freeze_array(self.excitation_energies_ev, "excitation_energies_ev"),
+        )
+        object.__setattr__(
+            self, "wavelengths_nm", _freeze_wavelengths(self.wavelengths_nm, "wavelengths_nm")
+        )
+        object.__setattr__(
+            self, "amplitudes_alpha", _freeze_array(self.amplitudes_alpha, "amplitudes_alpha")
+        )
+        object.__setattr__(
+            self, "amplitudes_beta", _freeze_array(self.amplitudes_beta, "amplitudes_beta")
+        )
+        object.__setattr__(
+            self, "singles_norm_sq", _freeze_array(self.singles_norm_sq, "singles_norm_sq")
+        )
+        object.__setattr__(
+            self,
+            "transition_dipoles",
+            None
+            if self.transition_dipoles is None
+            else _freeze_array(self.transition_dipoles, "transition_dipoles"),
+        )
+        object.__setattr__(
+            self,
+            "oscillator_strengths",
+            None
+            if self.oscillator_strengths is None
+            else _freeze_array(self.oscillator_strengths, "oscillator_strengths"),
+        )
+        object.__setattr__(
+            self, "delta_s_squared", _freeze_array(self.delta_s_squared, "delta_s_squared")
+        )
+        object.__setattr__(
+            self, "excited_s_squared", _freeze_array(self.excited_s_squared, "excited_s_squared")
+        )
+        object.__setattr__(
+            self,
+            "reference_s_squared",
+            _require_finite_real_scalar(self.reference_s_squared, "reference_s_squared"),
+        )
+        object.__setattr__(self, "converged", _require_bool(self.converged, "converged"))
+        object.__setattr__(self, "iterations", _require_nonneg_int(self.iterations, "iterations"))
+        object.__setattr__(
+            self, "uhf_energy", _require_finite_real_scalar(self.uhf_energy, "uhf_energy")
+        )
+        object.__setattr__(
+            self,
+            "ump2_correlation_energy",
+            _require_finite_real_scalar(self.ump2_correlation_energy, "ump2_correlation_energy"),
+        )
+        object.__setattr__(
+            self, "ground_energy", _require_finite_real_scalar(self.ground_energy, "ground_energy")
+        )
+        object.__setattr__(
+            self,
+            "excited_total_energies",
+            _freeze_array(self.excited_total_energies, "excited_total_energies"),
+        )
+        object.__setattr__(self, "n_frozen", _require_nonneg_int(self.n_frozen, "n_frozen"))
+        object.__setattr__(
+            self, "n_alpha_active", _require_nonneg_int(self.n_alpha_active, "n_alpha_active")
+        )
+        object.__setattr__(
+            self, "n_beta_active", _require_nonneg_int(self.n_beta_active, "n_beta_active")
+        )
+        object.__setattr__(
+            self, "n_virt_alpha", _require_nonneg_int(self.n_virt_alpha, "n_virt_alpha")
+        )
+        object.__setattr__(
+            self, "n_virt_beta", _require_nonneg_int(self.n_virt_beta, "n_virt_beta")
+        )
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `UADC2Result` instances by exact value equality."""
+
+        if not isinstance(other, UADC2Result):
+            return NotImplemented
+        return (
+            self.reference_s_squared == other.reference_s_squared
+            and self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.uhf_energy == other.uhf_energy
+            and self.ump2_correlation_energy == other.ump2_correlation_energy
+            and self.ground_energy == other.ground_energy
+            and self.n_frozen == other.n_frozen
+            and self.n_alpha_active == other.n_alpha_active
+            and self.n_beta_active == other.n_beta_active
+            and self.n_virt_alpha == other.n_virt_alpha
+            and self.n_virt_beta == other.n_virt_beta
+            and np.array_equal(self.excitation_energies, other.excitation_energies)
+            and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
+            and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
+            and np.array_equal(self.amplitudes_alpha, other.amplitudes_alpha)
+            and np.array_equal(self.amplitudes_beta, other.amplitudes_beta)
+            and np.array_equal(self.singles_norm_sq, other.singles_norm_sq)
+            and np.array_equal(self.delta_s_squared, other.delta_s_squared)
+            and np.array_equal(self.excited_s_squared, other.excited_s_squared)
+            and np.array_equal(self.excited_total_energies, other.excited_total_energies)
+            and _opt_array_equal(self.transition_dipoles, other.transition_dipoles)
+            and _opt_array_equal(self.oscillator_strengths, other.oscillator_strengths)
+        )
+
+
+def _transform_b_mo_block(
+    b_tensor: np.ndarray,
+    c_left: np.ndarray,
+    c_right: np.ndarray,
+) -> np.ndarray:
+    """Transform AO RI factor ``(n_aux, n_ao, n_ao)`` to ``(n_aux, n_l, n_r)`` in chunks."""
+
+    n_aux, n_ao, _ = b_tensor.shape
+    n_l = c_left.shape[1]
+    n_r = c_right.shape[1]
+    out = np.empty((n_aux, n_l, n_r), dtype=np.float64)
+    if n_l == 0 or n_r == 0:
+        return out
+    bytes_per_p = max(1, 8 * n_ao * max(n_l, n_r))
+    p_blk = max(1, min(n_aux, _HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        b_blk = b_tensor[p0:p1]
+        tmp = (b_blk.reshape(bp * n_ao, n_ao) @ c_right).reshape(bp, n_ao, n_r)
+        out[p0:p1] = np.einsum("ul,pur->plr", c_left, tmp)
+    return out
+
+
+def _resolve_dipole_ao(
+    n_ao: int,
+    orb_basis: BasisSet | None,
+    dipole_ao: np.ndarray | None,
+) -> np.ndarray | None:
+    if dipole_ao is not None:
+        arr = _as_real_f64_contiguous(dipole_ao, "dipole_ao")
+        if arr.shape != (3, n_ao, n_ao):
+            msg = f"dipole_ao must have shape (3, {n_ao}, {n_ao}), got {arr.shape}"
+            raise ValueError(msg)
+        _check_chunked_finite_and_symmetric(arr, "dipole_ao")
+        return np.ascontiguousarray(0.5 * arr + 0.5 * arr.transpose(0, 2, 1), dtype=np.float64)
+    if orb_basis is not None:
+        if orb_basis.n_ao != n_ao:
+            msg = f"basis.n_ao ({orb_basis.n_ao}) does not match orbital count ({n_ao})"
+            raise ValueError(msg)
+        return compute_dipole_integrals(orb_basis)
+    return None
+
+
+def _resolve_closed_shell_inputs(
+    rhf: RHFResult | MolecularSystem | None,
+    integrals: RIIntegrals | str | BasisSet | None,
+    *,
+    system: MolecularSystem | None,
+    basis: str | BasisSet | None,
+    aux_basis: str | BasisSet | None,
+    point_charges: Any | None,
+    rhf_config: RHFConfig | None,
+    spherical: bool | None,
+    lindep: float,
+    pair_screen_tol: float,
+) -> tuple[RHFResult, RIIntegrals, BasisSet | None]:
+    if isinstance(rhf, MolecularSystem):
+        if system is not None:
+            msg = "pass MolecularSystem either positionally or via system=, not both"
+            raise ValueError(msg)
+        system = rhf
+        rhf = None
+        if integrals is not None:
+            if basis is not None:
+                msg = "pass orbital basis either positionally or via basis=, not both"
+                raise ValueError(msg)
+            if not isinstance(integrals, (str, BasisSet)):
+                msg = (
+                    "second argument must be a basis name or BasisSet when first "
+                    f"argument is MolecularSystem, got {type(integrals).__name__}"
+                )
+                raise ValueError(msg)
+            basis = integrals
+            integrals = None
+
+    if system is not None:
+        if not isinstance(system, MolecularSystem):
+            msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+            raise ValueError(msg)
+        if rhf is not None or integrals is not None:
+            msg = "system cannot be combined with precomputed rhf or integrals"
+            raise ValueError(msg)
+        if basis is None:
+            msg = "basis must be provided when calling excited-state solver with system"
+            raise ValueError(msg)
+        orb_basis = (
+            load_basis(system, basis, spherical=spherical) if isinstance(basis, str) else basis
+        )
+        if isinstance(basis, BasisSet):
+            if spherical is not None and basis.spherical != spherical:
+                msg = f"spherical={spherical} conflicts with basis.spherical={basis.spherical}"
+                raise ValueError(msg)
+            _validate_basis_matches_system(system, basis, "basis")
+        pc_field = _coerce_point_charge_field(point_charges)
+        ints_emb = build_ri_integrals(
+            system,
+            orb_basis,
+            aux_basis=aux_basis,
+            point_charges=pc_field,
+            lindep=lindep,
+            pair_screen_tol=pair_screen_tol,
+        )
+        cfg = (
+            RHFConfig(max_iterations=150, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+            if rhf_config is None
+            else rhf_config
+        )
+        rhf_res = run_rhf(ints_emb, config=cfg)
+        if not rhf_res.converged:
+            msg = (
+                f"RI-RHF failed to converge in {rhf_res.iterations} iterations "
+                f"(max_diis_error={rhf_res.max_diis_error:.3e})"
+            )
+            raise ValueError(msg)
+        return rhf_res, ints_emb, orb_basis
+
+    if not isinstance(rhf, RHFResult):
+        msg = f"rhf must be an RHFResult or MolecularSystem, got {type(rhf).__name__}"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if point_charges is not None:
+        msg = (
+            "point_charges requires calling with (system, basis) so SCF includes the "
+            "embedding potential consistently"
+        )
+        raise ValueError(msg)
+    if basis is not None and not isinstance(basis, BasisSet):
+        msg = (
+            "basis must be a BasisSet when rhf and integrals are supplied, "
+            f"got {type(basis).__name__}"
+        )
+        raise ValueError(msg)
+    if not rhf.converged:
+        msg = "closed-shell excited-state solver requires a converged RHFResult"
+        raise ValueError(msg)
+    if integrals.n_ao != rhf.mo_coefficients.shape[0]:
+        msg = (
+            f"integrals.n_ao ({integrals.n_ao}) does not match rhf AO count "
+            f"({rhf.mo_coefficients.shape[0]})"
+        )
+        raise ValueError(msg)
+    if integrals.n_electrons != 2 * rhf.n_occ:
+        msg = (
+            f"integrals.n_electrons ({integrals.n_electrons}) does not match "
+            f"2 * rhf.n_occ ({2 * rhf.n_occ})"
+        )
+        raise ValueError(msg)
+    return rhf, integrals, basis
+
+
+def _resolve_open_shell_inputs(
+    uhf: UHFResult | MolecularSystem | None,
+    integrals: RIIntegrals | str | BasisSet | None,
+    *,
+    system: MolecularSystem | None,
+    basis: str | BasisSet | None,
+    aux_basis: str | BasisSet | None,
+    point_charges: Any | None,
+    uhf_config: UHFConfig | None,
+    spherical: bool | None,
+    lindep: float,
+    pair_screen_tol: float,
+) -> tuple[UHFResult, RIIntegrals, BasisSet | None]:
+    if isinstance(uhf, MolecularSystem):
+        if system is not None:
+            msg = "pass MolecularSystem either positionally or via system=, not both"
+            raise ValueError(msg)
+        system = uhf
+        uhf = None
+        if integrals is not None:
+            if basis is not None:
+                msg = "pass orbital basis either positionally or via basis=, not both"
+                raise ValueError(msg)
+            if not isinstance(integrals, (str, BasisSet)):
+                msg = (
+                    "second argument must be a basis name or BasisSet when first "
+                    f"argument is MolecularSystem, got {type(integrals).__name__}"
+                )
+                raise ValueError(msg)
+            basis = integrals
+            integrals = None
+
+    if system is not None:
+        if not isinstance(system, MolecularSystem):
+            msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+            raise ValueError(msg)
+        if uhf is not None or integrals is not None:
+            msg = "system cannot be combined with precomputed uhf or integrals"
+            raise ValueError(msg)
+        if basis is None:
+            msg = "basis must be provided when calling open-shell excited-state solver with system"
+            raise ValueError(msg)
+        orb_basis = (
+            load_basis(system, basis, spherical=spherical) if isinstance(basis, str) else basis
+        )
+        if isinstance(basis, BasisSet):
+            if spherical is not None and basis.spherical != spherical:
+                msg = f"spherical={spherical} conflicts with basis.spherical={basis.spherical}"
+                raise ValueError(msg)
+            _validate_basis_matches_system(system, basis, "basis")
+        pc_field = _coerce_point_charge_field(point_charges)
+        ints_emb = build_ri_integrals(
+            system,
+            orb_basis,
+            aux_basis=aux_basis,
+            point_charges=pc_field,
+            lindep=lindep,
+            pair_screen_tol=pair_screen_tol,
+        )
+        cfg = (
+            UHFConfig(max_iterations=150, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+            if uhf_config is None
+            else uhf_config
+        )
+        uhf_res = run_uhf(ints_emb, spin=system.spin, config=cfg)
+        if not uhf_res.converged:
+            msg = (
+                f"RI-UHF failed to converge in {uhf_res.iterations} iterations "
+                f"(max_diis_error={uhf_res.max_diis_error:.3e})"
+            )
+            raise ValueError(msg)
+        return uhf_res, ints_emb, orb_basis
+
+    if not isinstance(uhf, UHFResult):
+        msg = f"uhf must be a UHFResult or MolecularSystem, got {type(uhf).__name__}"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if point_charges is not None:
+        msg = (
+            "point_charges requires calling with (system, basis) so SCF includes the "
+            "embedding potential consistently"
+        )
+        raise ValueError(msg)
+    if basis is not None and not isinstance(basis, BasisSet):
+        msg = (
+            "basis must be a BasisSet when uhf and integrals are supplied, "
+            f"got {type(basis).__name__}"
+        )
+        raise ValueError(msg)
+    if not uhf.converged:
+        msg = "open-shell excited-state solver requires a converged UHFResult"
+        raise ValueError(msg)
+    if integrals.n_ao != uhf.mo_coefficients_alpha.shape[0]:
+        msg = (
+            f"integrals.n_ao ({integrals.n_ao}) does not match uhf AO count "
+            f"({uhf.mo_coefficients_alpha.shape[0]})"
+        )
+        raise ValueError(msg)
+    if integrals.n_electrons != uhf.n_alpha + uhf.n_beta:
+        msg = (
+            f"integrals.n_electrons ({integrals.n_electrons}) does not match "
+            f"uhf.n_alpha + uhf.n_beta ({uhf.n_alpha + uhf.n_beta})"
+        )
+        raise ValueError(msg)
+    return uhf, integrals, basis
+
+
+def _closed_shell_cis_blocks(
+    rhf: RHFResult,
+    b_tensor: np.ndarray,
+    n_frozen: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    n_occ = rhf.n_occ
+    n_mo = rhf.n_mo
+    if n_frozen < 0 or n_frozen >= n_occ:
+        msg = f"n_frozen ({n_frozen}) must lie in [0, rhf.n_occ - 1 ({n_occ - 1})]"
+        raise ValueError(msg)
+    n_occ_act = n_occ - n_frozen
+    n_virt = n_mo - n_occ
+    if n_occ_act < 1 or n_virt < 1:
+        msg = (
+            f"closed-shell excited states require at least one active occupied and one "
+            f"virtual orbital, got n_occ_active={n_occ_act}, n_virt={n_virt}"
+        )
+        raise ValueError(msg)
+
+    c_act = np.ascontiguousarray(rhf.mo_coefficients[:, n_frozen:n_occ], dtype=np.float64)
+    c_vir = np.ascontiguousarray(rhf.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
+    eps_act = np.ascontiguousarray(rhf.orbital_energies[n_frozen:n_occ], dtype=np.float64)
+    eps_vir = np.ascontiguousarray(rhf.orbital_energies[n_occ:n_mo], dtype=np.float64)
+    b_oo = _transform_b_mo_block(b_tensor, c_act, c_act)
+    b_ov = _transform_b_mo_block(b_tensor, c_act, c_vir)
+    b_vv = _transform_b_mo_block(b_tensor, c_vir, c_vir)
+    return c_act, c_vir, eps_act, eps_vir, b_oo, b_ov, b_vv
+
+
+def _cis_diag_closed_shell(
+    eps_act: np.ndarray,
+    eps_vir: np.ndarray,
+    b_oo: np.ndarray,
+    b_ov: np.ndarray,
+    b_vv: np.ndarray,
+    *,
+    is_singlet: bool,
+) -> np.ndarray:
+    diag = (eps_vir[None, :] - eps_act[:, None]).copy()
+    if is_singlet:
+        diag += 2.0 * np.einsum("pia,pia->ia", b_ov, b_ov)
+    b_oo_d = np.diagonal(b_oo, axis1=1, axis2=2)  # (n_aux, n_occ_act)
+    b_vv_d = np.diagonal(b_vv, axis1=1, axis2=2)  # (n_aux, n_virt)
+    diag -= b_oo_d.T @ b_vv_d
+    return np.ascontiguousarray(diag.ravel(), dtype=np.float64)
+
+
+def _cis_matvec_closed_shell(
+    vec: np.ndarray,
+    eps_diff: np.ndarray,
+    b_oo: np.ndarray,
+    b_ov: np.ndarray,
+    b_vv: np.ndarray,
+    *,
+    is_singlet: bool,
+) -> np.ndarray:
+    n_occ_act, n_virt = eps_diff.shape
+    x_mat = vec.reshape(n_occ_act, n_virt)
+    sigma = eps_diff * x_mat
+    if is_singlet:
+        v_q = np.einsum("pia,ia->p", b_ov, x_mat)
+        sigma += 2.0 * np.einsum("p,pia->ia", v_q, b_ov)
+    # Exchange: -sum_Q B_oo[Q] @ X @ B_vv[Q]
+    t_pib = np.matmul(b_oo, x_mat)  # (n_aux, n_occ_act, n_virt)
+    sigma -= np.sum(np.matmul(t_pib, b_vv), axis=0)
+    return np.ascontiguousarray(sigma.ravel(), dtype=np.float64)
+
+
+def _cis_transition_dipoles_closed_shell(
+    amplitudes: np.ndarray,
+    energies_ha: np.ndarray,
+    c_act: np.ndarray,
+    c_vir: np.ndarray,
+    dipole_ao: np.ndarray | None,
+    *,
+    is_singlet: bool,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if dipole_ao is None:
+        return None, None
+    n_roots = amplitudes.shape[0]
+    if not is_singlet:
+        return np.zeros((n_roots, 3), dtype=np.float64), np.zeros((n_roots,), dtype=np.float64)
+    r_ov = np.einsum("xuv,ui,va->xia", dipole_ao, c_act, c_vir)
+    tdips = math.sqrt(2.0) * np.einsum("nia,xia->nx", amplitudes, r_ov)
+    osc = (2.0 / 3.0) * energies_ha * np.sum(tdips * tdips, axis=1)
+    return tdips, osc
+
+
+def run_ri_cis(
+    rhf: RHFResult | MolecularSystem | None = None,
+    integrals: RIIntegrals | str | BasisSet | None = None,
+    *,
+    system: MolecularSystem | None = None,
+    n_roots: int = 5,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_frozen: int = 0,
+    basis: str | BasisSet | None = None,
+    dipole_ao: np.ndarray | None = None,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    rhf_config: RHFConfig | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    tol: float = 1e-8,
+    max_iter: int = 200,
+) -> CISResult:
+    """Compute closed-shell RI-CIS singlet or triplet excited states.
+
+    Supports both low-level ``run_ri_cis(rhf, integrals, ...)`` calls and
+    high-level ``run_ri_cis(system, basis, point_charges=...)`` calls. Uses a
+    matrix-free RI block-preconditioned Davidson solver on ``B_oo``, ``B_ov``,
+    and ``B_vv``.
+
+    Args:
+        rhf: Converged `RHFResult`, or a `MolecularSystem` for autonomous builds.
+        integrals: Matching `RIIntegrals`, or orbital basis name / `BasisSet`
+            when ``rhf`` is a `MolecularSystem`.
+        system: Optional `MolecularSystem` keyword alternative for autonomous
+            builds.
+        n_roots: Number of lowest excited states to compute. Defaults to ``5``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+            Defaults to ``"singlet"``.
+        n_frozen: Number of lowest occupied orbitals to freeze. Defaults to ``0``.
+        basis: Optional orbital `BasisSet` (or basis name with ``system``) used
+            to evaluate exact electric dipole integrals and oscillator strengths.
+        dipole_ao: Optional precomputed AO electric dipole tensor of shape
+            ``(3, n_ao, n_ao)`` overriding ``basis``.
+        aux_basis: Optional SCF auxiliary basis for autonomous builds.
+        point_charges: Optional duck-typed MM point-charge field (with
+            ``.coords_bohr``, ``.charges``, and optional ``.include_nuc_mm``) for
+            autonomous QM/MM builds.
+        rhf_config: Optional `RHFConfig` for autonomous builds.
+        spherical: Optional spherical/Cartesian override for autonomous builds.
+        lindep: Auxiliary metric cutoff for autonomous builds.
+        pair_screen_tol: Three-center pair screening tolerance for autonomous
+            builds.
+        tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``.
+        max_iter: Maximum Davidson iterations. Defaults to ``200``.
+
+    Returns:
+        Frozen `CISResult` containing excitation energies, wavelengths,
+        normalized amplitudes, and optional transition dipoles and oscillator
+        strengths.
+
+    Raises:
+        ValueError: If inputs, orbital counts, ``spin_state``, ``n_roots``, or
+            ``n_frozen`` are invalid.
+    """
+
+    spin_norm = _require_spin_state(spin_state)
+    n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+    n_req = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    max_it = _require_pos_int(max_iter, "max_iter")
+
+    rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
+        rhf,
+        integrals,
+        system=system,
+        basis=basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        rhf_config=rhf_config,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+    )
+    c_act, c_vir, eps_act, eps_vir, b_oo, b_ov, b_vv = _closed_shell_cis_blocks(
+        rhf_res, ri_ints.b_tensor, n_frz
+    )
+    n_occ_act = c_act.shape[1]
+    n_virt = c_vir.shape[1]
+    n_dim = n_occ_act * n_virt
+    if n_req > n_dim:
+        msg = f"n_roots ({n_req}) exceeds CIS dimension n_occ_active * n_virt ({n_dim})"
+        raise ValueError(msg)
+
+    is_singlet = spin_norm == "singlet"
+    eps_diff = eps_vir[None, :] - eps_act[:, None]
+    diag = _cis_diag_closed_shell(eps_act, eps_vir, b_oo, b_ov, b_vv, is_singlet=is_singlet)
+
+    def matvec(vec: np.ndarray) -> np.ndarray:
+        return _cis_matvec_closed_shell(vec, eps_diff, b_oo, b_ov, b_vv, is_singlet=is_singlet)
+
+    evals, evecs, converged, iters = davidson_eigensolver(
+        matvec,
+        diag,
+        n_req,
+        tol=tol_val,
+        max_iter=max_it,
+    )
+    amplitudes = np.ascontiguousarray(evecs.T.reshape(n_req, n_occ_act, n_virt), dtype=np.float64)
+    e_ev, wl_nm = _energies_to_ev_and_nm(evals)
+    dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
+    tdips, osc = _cis_transition_dipoles_closed_shell(
+        amplitudes, evals, c_act, c_vir, dip_ao, is_singlet=is_singlet
+    )
+    e0 = float(rhf_res.total_energy)
+
+    return CISResult(
+        excitation_energies=evals,
+        excitation_energies_ev=e_ev,
+        wavelengths_nm=wl_nm,
+        amplitudes=amplitudes,
+        transition_dipoles=tdips,
+        oscillator_strengths=osc,
+        spin_state=spin_norm,
+        converged=converged,
+        iterations=iters,
+        ground_energy=e0,
+        excited_total_energies=e0 + evals,
+        n_frozen=n_frz,
+        n_occ_active=n_occ_act,
+        n_virt=n_virt,
+    )
+
+
+class _ClosedShellADC2Context:
+    """Reusable RI intermediates for closed-shell CIS(D) and strict RI-ADC(2)."""
+
+    def __init__(
+        self,
+        rhf: RHFResult,
+        integrals: RIIntegrals,
+        *,
+        n_frozen: int,
+        spin_state: Literal["singlet", "triplet"],
+    ) -> None:
+        self.spin_state = spin_state
+        self.is_singlet = spin_state == "singlet"
+        self.spin_sign = 1.0 if self.is_singlet else -1.0
+        self.n_frozen = n_frozen
+
+        c_act, c_vir, eps_act, eps_vir, b_oo_scf, b_ov_scf, b_vv_scf = _closed_shell_cis_blocks(
+            rhf, integrals.b_tensor, n_frozen
+        )
+        if float(np.min(eps_vir)) - float(np.max(eps_act)) <= _GAP_TOL:
+            msg = "RI-CIS(D) and RI-ADC(2) require strictly positive virtual-occupied energy gaps"
+            raise ValueError(msg)
+
+        self.c_act = c_act
+        self.c_vir = c_vir
+        self.eps_act = eps_act
+        self.eps_vir = eps_vir
+        self.n_occ_act = c_act.shape[1]
+        self.n_virt = c_vir.shape[1]
+        self.n_dim = self.n_occ_act * self.n_virt
+        self.eps_diff = eps_vir[None, :] - eps_act[:, None]
+        self.b_oo_scf = b_oo_scf
+        self.b_ov_scf = b_ov_scf
+        self.b_vv_scf = b_vv_scf
+
+        if integrals.b_tensor_mp2 is not None:
+            self.b_oo = _transform_b_mo_block(integrals.b_tensor_mp2, c_act, c_act)
+            self.b_ov = _transform_b_mo_block(integrals.b_tensor_mp2, c_act, c_vir)
+            self.b_vv = _transform_b_mo_block(integrals.b_tensor_mp2, c_vir, c_vir)
+        else:
+            self.b_oo = b_oo_scf
+            self.b_ov = b_ov_scf
+            self.b_vv = b_vv_scf
+
+        self.n_aux = self.b_ov.shape[0]
+        self.b_ov_2d = np.ascontiguousarray(
+            self.b_ov.transpose(1, 2, 0).reshape(self.n_dim, self.n_aux),
+            dtype=np.float64,
+        )
+        self.b_ov_iap = self.b_ov_2d.reshape(self.n_occ_act, self.n_virt, self.n_aux)
+
+        # Minimum doubles pole energy D2_min. For closed-shell triplets, the
+        # diagonal (i == j and a == b) doubles coupling u_ab vanishes
+        # identically, so the lowest active pole requires i != j or a != b.
+        eo_s = np.sort(eps_act)
+        ev_s = np.sort(eps_vir)
+        if self.is_singlet:
+            self.d2_min = 2.0 * (float(ev_s[0]) - float(eo_s[-1]))
+        else:
+            d2_candidates: list[float] = []
+            if self.n_occ_act >= 2:
+                d2_candidates.append(float(2.0 * ev_s[0] - eo_s[-1] - eo_s[-2]))
+            if self.n_virt >= 2:
+                d2_candidates.append(float(ev_s[0] + ev_s[1] - 2.0 * eo_s[-1]))
+            self.d2_min = min(d2_candidates) if d2_candidates else 1e6
+
+        # Decide whether to cache dense 4-index (ia|jb) and t2 (<= 64 MiB) or stream by i.
+        n4_bytes = 8 * self.n_occ_act * self.n_occ_act * self.n_virt * self.n_virt
+        self._dense_4index = n4_bytes <= _DENSE_4INDEX_CAP_BYTES
+
+        self.sigma_oo = np.zeros((self.n_occ_act, self.n_occ_act), dtype=np.float64)
+        self.sigma_vv = np.zeros((self.n_virt, self.n_virt), dtype=np.float64)
+        self.e_mp2_corr = 0.0
+        self.g_4d: np.ndarray | None = None
+        self.t2_4d: np.ndarray | None = None
+        self.g_tilde_4d: np.ndarray | None = None
+        self.t2_tilde_4d: np.ndarray | None = None
+
+        self._precompute_mp2_and_self_energies()
+
+    def _precompute_mp2_and_self_energies(self) -> None:
+        no = self.n_occ_act
+        nv = self.n_virt
+        eo = self.eps_act
+        ev = self.eps_vir
+        eps_vv = ev[:, None] + ev[None, :]
+
+        if self._dense_4index:
+            g_flat = self.b_ov_2d @ self.b_ov_2d.T
+            g_4d = np.ascontiguousarray(
+                g_flat.reshape(no, nv, no, nv).transpose(0, 2, 1, 3),
+                dtype=np.float64,
+            )
+            d_mp2 = eo[:, None, None, None] + eo[None, :, None, None] - eps_vv[None, None, :, :]
+            t2_4d = g_4d / d_mp2
+            t2_tilde = 2.0 * t2_4d - t2_4d.transpose(0, 1, 3, 2)
+            self.e_mp2_corr = float(np.sum(g_4d * t2_tilde))
+            s_oo = -0.5 * np.einsum("ikcd,jkcd->ij", t2_tilde, g_4d)
+            self.sigma_oo = s_oo + s_oo.T
+            s_vv = -0.5 * np.einsum("klac,klbc->ab", t2_tilde, g_4d)
+            self.sigma_vv = s_vv + s_vv.T
+            self.g_4d = g_4d
+            self.t2_4d = t2_4d
+            if self.is_singlet:
+                self.g_tilde_4d = 2.0 * g_4d - g_4d.transpose(0, 1, 3, 2)
+                self.t2_tilde_4d = t2_tilde
+            return
+
+        # Streaming O(no * nv^2) memory path for larger orbital spaces.
+        s_oo = np.zeros((no, no), dtype=np.float64)
+        s_vv = np.zeros((nv, nv), dtype=np.float64)
+        e_mp2 = 0.0
+        for i in range(no):
+            g_i = (self.b_ov_iap[i] @ self.b_ov_2d.T).reshape(nv, no, nv).transpose(1, 0, 2)
+            d_i = eo[i] + eo[:, None, None] - eps_vv[None, :, :]
+            t_i = g_i / d_i
+            tt_i = 2.0 * t_i - t_i.transpose(0, 2, 1)
+            e_mp2 += float(np.sum(g_i * tt_i))
+            # s_oo[j, k] -= 0.5 * sum_{c,d} tt[j, i, c, d] * g[k, i, c, d]
+            tt_2d = tt_i.reshape(no, nv * nv)
+            g_2d = g_i.reshape(no, nv * nv)
+            s_oo -= 0.5 * (tt_2d @ g_2d.T)
+            # s_vv[a, b] -= 0.5 * sum_{j, c} tt[i, j, a, c] * g[i, j, b, c]
+            tt_v = tt_i.transpose(1, 0, 2).reshape(nv, no * nv)
+            g_v = g_i.transpose(1, 0, 2).reshape(nv, no * nv)
+            s_vv -= 0.5 * (tt_v @ g_v.T)
+        self.e_mp2_corr = e_mp2
+        self.sigma_oo = s_oo + s_oo.T
+        self.sigma_vv = s_vv + s_vv.T
+
+    def apply_m11_2(self, x_mat: np.ndarray) -> np.ndarray:
+        """Apply the second-order ADC(2) singles block ``M_11^{(2)}`` to ``x_mat``."""
+
+        no = self.n_occ_act
+        nv = self.n_virt
+        sig = self.sigma_oo @ x_mat + x_mat @ self.sigma_vv
+
+        if self._dense_4index:
+            assert self.g_4d is not None and self.t2_4d is not None
+            if self.is_singlet:
+                assert self.g_tilde_4d is not None and self.t2_tilde_4d is not None
+                y1 = np.einsum("jkbc,jb->kc", self.g_tilde_4d, x_mat)
+                y2 = np.einsum("jkbc,jb->kc", self.t2_tilde_4d, x_mat)
+                sig += 0.5 * (
+                    np.einsum("ikac,kc->ia", self.t2_tilde_4d, y1)
+                    + np.einsum("ikac,kc->ia", self.g_tilde_4d, y2)
+                )
+            else:
+                y1 = np.einsum("jkcb,jb->kc", self.g_4d, x_mat)
+                y2 = np.einsum("jkcb,jb->kc", self.t2_4d, x_mat)
+                sig += 0.5 * (
+                    np.einsum("ikca,kc->ia", self.t2_4d, y1)
+                    + np.einsum("ikca,kc->ia", self.g_4d, y2)
+                )
+            return sig
+
+        eo = self.eps_act
+        ev = self.eps_vir
+        eps_vv = ev[:, None] + ev[None, :]
+        y1 = np.zeros((no, nv), dtype=np.float64)
+        y2 = np.zeros((no, nv), dtype=np.float64)
+        for k in range(no):
+            # g_k[j, b, c] = (j b | k c)
+            g_k = (self.b_ov_2d @ self.b_ov_iap[k].T).reshape(no, nv, nv)
+            d_k = eo[:, None, None] + eo[k] - eps_vv[None, :, :]
+            t_k = g_k / d_k
+            if self.is_singlet:
+                g_tk = 2.0 * g_k - g_k.transpose(0, 2, 1)
+                t_tk = 2.0 * t_k - t_k.transpose(0, 2, 1)
+                y1[k] = np.einsum("jbc,jb->c", g_tk, x_mat)
+                y2[k] = np.einsum("jbc,jb->c", t_tk, x_mat)
+            else:
+                y1[k] = np.einsum("jcb,jb->c", g_k, x_mat)
+                y2[k] = np.einsum("jcb,jb->c", t_k, x_mat)
+        for i in range(no):
+            # g_i[k, a, c] = (i a | k c)
+            g_i = (self.b_ov_iap[i] @ self.b_ov_2d.T).reshape(nv, no, nv).transpose(1, 0, 2)
+            d_i = eo[i] + eo[:, None, None] - eps_vv[None, :, :]
+            t_i = g_i / d_i
+            if self.is_singlet:
+                g_ti = 2.0 * g_i - g_i.transpose(0, 2, 1)
+                t_ti = 2.0 * t_i - t_i.transpose(0, 2, 1)
+                sig[i] += 0.5 * (
+                    np.einsum("kac,kc->a", t_ti, y1) + np.einsum("kac,kc->a", g_ti, y2)
+                )
+            else:
+                sig[i] += 0.5 * (np.einsum("kca,kc->a", t_i, y1) + np.einsum("kca,kc->a", g_i, y2))
+        return sig
+
+    def apply_folded_doubles(
+        self,
+        x_mat: np.ndarray,
+        omega: float,
+        *,
+        return_sigma: bool = True,
+    ) -> tuple[np.ndarray | None, float, float]:
+        """Compute folded doubles action, energy contribution, and ``||X_2||^2``."""
+
+        no = self.n_occ_act
+        nv = self.n_virt
+        n_aux = self.n_aux
+        eo = self.eps_act
+        ev = self.eps_vir
+        eps_vv = ev[:, None] + ev[None, :]
+        s_sign = self.spin_sign
+
+        # Dressed RI factor: B_tilde[Q, i, a] = (X @ B_vv[Q] - B_oo[Q] @ X)[i, a]
+        b_tilde = np.matmul(x_mat, self.b_vv) - np.matmul(self.b_oo, x_mat)  # (n_aux, no, nv)
+        bt_iap = np.ascontiguousarray(b_tilde.transpose(1, 2, 0), dtype=np.float64)
+
+        if self._dense_4index:
+            bt_2d = bt_iap.reshape(self.n_dim, n_aux)
+            w = (bt_2d @ self.b_ov_2d.T).reshape(no, nv, no, nv).transpose(0, 2, 1, 3)
+            u_aa = w - w.transpose(0, 1, 3, 2) - w.transpose(1, 0, 2, 3) + w.transpose(1, 0, 3, 2)
+            u_ab = w + s_sign * w.transpose(1, 0, 3, 2)
+            denom = (
+                eps_vv[None, None, :, :] - eo[:, None, None, None] - eo[None, :, None, None] - omega
+            )
+            inv_d = _safe_inv_denom(denom)
+            e_fold = -float(np.sum((0.25 * (u_aa * u_aa) + 0.5 * (u_ab * u_ab)) * inv_d))
+            x2_n2 = float(np.sum((0.25 * (u_aa * u_aa) + 0.5 * (u_ab * u_ab)) * (inv_d * inv_d)))
+            if not return_sigma:
+                return None, e_fold, x2_n2
+            z_4d = -(u_aa + u_ab) * inv_d
+            v_iap = z_4d.transpose(0, 2, 1, 3).reshape(self.n_dim, self.n_dim) @ self.b_ov_2d
+            v_qia = v_iap.reshape(no, nv, n_aux).transpose(2, 0, 1)
+            sig = np.sum(np.matmul(v_qia, self.b_vv) - np.matmul(self.b_oo, v_qia), axis=0)
+            return sig, e_fold, x2_n2
+
+        # Pair-tiled streaming path (no 4D allocation).
+        e_fold = 0.0
+        x2_n2 = 0.0
+        v_iap = np.zeros((no, nv, n_aux), dtype=np.float64) if return_sigma else None
+        for i in range(no):
+            bt_i = bt_iap[i]
+            bo_i = self.b_ov_iap[i]
+            for j in range(i, no):
+                w_ij = bt_i @ self.b_ov_iap[j].T  # (nv, nv)
+                w_ji = w_ij if i == j else (bt_iap[j] @ bo_i.T)
+                u_aa_ij = w_ij - w_ij.T - w_ji + w_ji.T
+                u_ab_ij = w_ij + s_sign * w_ji.T
+                d_ij = eps_vv - (eo[i] + eo[j] + omega)
+                inv_d = _safe_inv_denom(d_ij)
+                weight = 1.0 if i == j else 2.0
+                e_fold -= weight * float(
+                    np.sum((0.25 * (u_aa_ij * u_aa_ij) + 0.5 * (u_ab_ij * u_ab_ij)) * inv_d)
+                )
+                x2_n2 += weight * float(
+                    np.sum(
+                        (0.25 * (u_aa_ij * u_aa_ij) + 0.5 * (u_ab_ij * u_ab_ij)) * (inv_d * inv_d)
+                    )
+                )
+                if v_iap is not None:
+                    z_ij = -(u_aa_ij + u_ab_ij) * inv_d
+                    v_iap[i] += z_ij @ self.b_ov_iap[j]
+                    if i != j:
+                        u_aa_ji = -u_aa_ij
+                        u_ab_ji = s_sign * u_ab_ij.T
+                        z_ji = -(u_aa_ji + u_ab_ji) * inv_d
+                        v_iap[j] += z_ji @ bo_i
+
+        if v_iap is None:
+            return None, e_fold, x2_n2
+        v_qia = v_iap.transpose(2, 0, 1)
+        sig = np.sum(np.matmul(v_qia, self.b_vv) - np.matmul(self.b_oo, v_qia), axis=0)
+        return sig, e_fold, x2_n2
+
+    def m_eff_matvec(self, vec: np.ndarray, omega: float) -> tuple[np.ndarray, float]:
+        """Apply ``M_eff(omega)`` to ``vec`` and return ``(sigma, ||X_2||^2)``."""
+
+        x_mat = vec.reshape(self.n_occ_act, self.n_virt)
+        sig_cis = _cis_matvec_closed_shell(
+            vec,
+            self.eps_diff,
+            self.b_oo_scf,
+            self.b_ov_scf,
+            self.b_vv_scf,
+            is_singlet=self.is_singlet,
+        ).reshape(self.n_occ_act, self.n_virt)
+        sig_2 = self.apply_m11_2(x_mat)
+        sig_fold, _, x2_n2 = self.apply_folded_doubles(x_mat, omega, return_sigma=True)
+        assert sig_fold is not None
+        return np.ascontiguousarray((sig_cis + sig_2 + sig_fold).ravel(), dtype=np.float64), x2_n2
+
+    def diag_estimate(self) -> np.ndarray:
+        diag = _cis_diag_closed_shell(
+            self.eps_act,
+            self.eps_vir,
+            self.b_oo_scf,
+            self.b_ov_scf,
+            self.b_vv_scf,
+            is_singlet=self.is_singlet,
+        ).reshape(self.n_occ_act, self.n_virt)
+        diag = diag + np.diag(self.sigma_oo)[:, None] + np.diag(self.sigma_vv)[None, :]
+        return np.ascontiguousarray(diag.ravel(), dtype=np.float64)
+
+    def isr1_transition_dipole(
+        self,
+        x1_norm: np.ndarray,
+        omega: float,
+        dipole_ao: np.ndarray,
+    ) -> np.ndarray:
+        """Compute first-order ISR transition dipole for a normalized ADC(2) singlet root."""
+
+        if not self.is_singlet:
+            return np.zeros(3, dtype=np.float64)
+        no = self.n_occ_act
+        nv = self.n_virt
+        n_aux = self.n_aux
+        eo = self.eps_act
+        ev = self.eps_vir
+        eps_vv = ev[:, None] + ev[None, :]
+        c_act, c_vir = self.c_act, self.c_vir
+
+        r_oo = np.einsum("xuv,ui,vj->xij", dipole_ao, c_act, c_act)
+        r_ov = np.einsum("xuv,ui,va->xia", dipole_ao, c_act, c_vir)
+        r_vv = np.einsum("xuv,ua,vb->xab", dipole_ao, c_vir, c_vir)
+
+        # 0th-order singles term.
+        tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x1_norm, r_ov)
+
+        # 1st-order ground-state t2 de-excitation and excited-state doubles terms.
+        b_tilde = np.matmul(x1_norm, self.b_vv) - np.matmul(self.b_oo, x1_norm)
+        bt_iap = np.ascontiguousarray(b_tilde.transpose(1, 2, 0), dtype=np.float64)
+        if self._dense_4index:
+            assert self.t2_tilde_4d is not None
+            tdip += math.sqrt(2.0) * np.einsum("ia,ijab,xjb->x", x1_norm, self.t2_tilde_4d, r_ov)
+            w = (
+                (bt_iap.reshape(self.n_dim, n_aux) @ self.b_ov_2d.T)
+                .reshape(no, nv, no, nv)
+                .transpose(0, 2, 1, 3)
+            )
+            u_ab = w + w.transpose(1, 0, 3, 2)
+            denom = (
+                eps_vv[None, None, :, :] - eo[:, None, None, None] - eo[None, :, None, None] - omega
+            )
+            inv_d = _safe_inv_denom(denom)
+            y_ab = -u_ab * inv_d
+            d_oo = -math.sqrt(2.0) * np.einsum("ikab,jkab->ij", y_ab, self.t2_tilde_4d)
+            d_vv = math.sqrt(2.0) * np.einsum("ijac,ijbc->ab", y_ab, self.t2_tilde_4d)
+            tdip += np.einsum("ij,xij->x", d_oo, r_oo) + np.einsum("ab,xab->x", d_vv, r_vv)
+            return tdip
+
+        d_oo = np.zeros((no, no), dtype=np.float64)
+        d_vv = np.zeros((nv, nv), dtype=np.float64)
+        vo_eff = np.zeros((no, nv), dtype=np.float64)
+        for i in range(no):
+            g_i = (self.b_ov_iap[i] @ self.b_ov_2d.T).reshape(nv, no, nv).transpose(1, 0, 2)
+            d_mp2_i = eo[i] + eo[:, None, None] - eps_vv[None, :, :]
+            t_i = g_i / d_mp2_i
+            tt_i = 2.0 * t_i - t_i.transpose(0, 2, 1)
+            vo_eff += np.einsum("a,jab->jb", x1_norm[i], tt_i)
+            w_i = (bt_iap[i] @ self.b_ov_2d.T).reshape(nv, no, nv).transpose(1, 0, 2)
+            w_ji = (bt_iap.reshape(self.n_dim, n_aux) @ self.b_ov_iap[i].T).reshape(no, nv, nv)
+            u_ab_i = w_i + w_ji.transpose(0, 2, 1)
+            d_ex_i = eps_vv[None, :, :] - (eo[i] + eo[:, None, None] + omega)
+            inv_d = _safe_inv_denom(d_ex_i)
+            y_ab_i = -u_ab_i * inv_d
+            # d_oo[k, j] -= sqrt(2) * sum_{a,b} y_ab[k, i, a, b] * tt[j, i, a, b]
+            y_2d = y_ab_i.reshape(no, nv * nv)
+            tt_2d = tt_i.reshape(no, nv * nv)
+            d_oo -= math.sqrt(2.0) * (y_2d @ tt_2d.T)
+            y_v = y_ab_i.transpose(1, 0, 2).reshape(nv, no * nv)
+            tt_v = tt_i.transpose(1, 0, 2).reshape(nv, no * nv)
+            d_vv += math.sqrt(2.0) * (y_v @ tt_v.T)
+        tdip += math.sqrt(2.0) * np.einsum("jb,xjb->x", vo_eff, r_ov)
+        tdip += np.einsum("ij,xij->x", d_oo, r_oo) + np.einsum("ab,xab->x", d_vv, r_vv)
+        return tdip
+
+
+def run_ri_cis_d(
+    rhf: RHFResult | MolecularSystem | None = None,
+    integrals: RIIntegrals | str | BasisSet | None = None,
+    *,
+    system: MolecularSystem | None = None,
+    n_roots: int = 5,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_frozen: int = 0,
+    cis_result: CISResult | None = None,
+    basis: str | BasisSet | None = None,
+    dipole_ao: np.ndarray | None = None,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    rhf_config: RHFConfig | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    tol: float = 1e-8,
+    max_iter: int = 200,
+) -> CISDResult:
+    """Compute closed-shell RI-CIS(D) perturbative doubles excitation energies.
+
+    Implements Head-Gordon et al. (1994) CIS(D) for both singlet and triplet
+    excitations using resolution-of-the-identity three-center factors:
+    ``E_CIS(D) = E_CIS + E_D_direct + E_D_indirect``.
+
+    Args:
+        rhf: Converged `RHFResult`, or `MolecularSystem` for autonomous builds.
+        integrals: Matching `RIIntegrals`, or orbital basis when ``rhf`` is a
+            `MolecularSystem`.
+        system: Optional `MolecularSystem` keyword alternative.
+        n_roots: Number of excited states to correct. Defaults to ``5``.
+        spin_state: Spin channel, ``"singlet"`` or ``"triplet"``. Defaults to
+            ``"singlet"``.
+        n_frozen: Number of frozen occupied spatial orbitals. Defaults to ``0``.
+        cis_result: Optional precomputed `CISResult` matching ``spin_state`` and
+            ``n_frozen``. Computed automatically when omitted.
+        basis: Optional orbital `BasisSet` (or basis name with ``system``) for
+            electric dipole moments and oscillator strengths.
+        dipole_ao: Optional AO electric dipole tensor ``(3, n_ao, n_ao)``.
+        aux_basis: Optional SCF auxiliary basis for autonomous builds.
+        point_charges: Optional duck-typed MM point-charge field for autonomous
+            builds.
+        rhf_config: Optional `RHFConfig` for autonomous builds.
+        spherical: Optional spherical/Cartesian override for autonomous builds.
+        lindep: Auxiliary metric cutoff for autonomous builds.
+        pair_screen_tol: Pair screening tolerance for autonomous builds.
+        tol: Davidson convergence tolerance when computing CIS roots. Defaults
+            to ``1e-8``.
+        max_iter: Maximum Davidson iterations when computing CIS roots.
+
+    Returns:
+        Frozen `CISDResult` with CIS(D) excitation energies, direct and indirect
+        doubles corrections, MP2 ground-state energy, and optional transition
+        properties.
+
+    Raises:
+        ValueError: If inputs or precomputed ``cis_result`` are invalid or
+            inconsistent.
+    """
+
+    spin_norm = _require_spin_state(spin_state)
+    n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+    n_req = _require_pos_int(n_roots, "n_roots")
+
+    rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
+        rhf,
+        integrals,
+        system=system,
+        basis=basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        rhf_config=rhf_config,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+    )
+    ctx = _ClosedShellADC2Context(rhf_res, ri_ints, n_frozen=n_frz, spin_state=spin_norm)
+
+    if cis_result is None:
+        cis_res = run_ri_cis(
+            rhf_res,
+            ri_ints,
+            n_roots=n_req,
+            spin_state=spin_norm,
+            n_frozen=n_frz,
+            basis=orb_basis,
+            dipole_ao=dipole_ao,
+            tol=tol,
+            max_iter=max_iter,
+        )
+    else:
+        if not isinstance(cis_result, CISResult):
+            msg = f"cis_result must be a CISResult or None, got {type(cis_result).__name__}"
+            raise ValueError(msg)
+        if not cis_result.converged:
+            msg = "RI-CIS(D) requires a converged CISResult"
+            raise ValueError(msg)
+        if abs(float(cis_result.ground_energy) - float(rhf_res.total_energy)) > _MATCH_TOL:
+            msg = (
+                "cis_result.ground_energy does not match rhf.total_energy "
+                f"({cis_result.ground_energy:.12f} vs {rhf_res.total_energy:.12f})"
+            )
+            raise ValueError(msg)
+        if cis_result.spin_state != spin_norm:
+            msg = f"cis_result.spin_state ({cis_result.spin_state!r}) != {spin_norm!r}"
+            raise ValueError(msg)
+        if cis_result.n_frozen != n_frz:
+            msg = f"cis_result.n_frozen ({cis_result.n_frozen}) != n_frozen ({n_frz})"
+            raise ValueError(msg)
+        if cis_result.n_occ_active != ctx.n_occ_act or cis_result.n_virt != ctx.n_virt:
+            msg = "cis_result orbital dimensions do not match rhf"
+            raise ValueError(msg)
+        if cis_result.excitation_energies.shape[0] < n_req:
+            msg = (
+                f"cis_result has only {cis_result.excitation_energies.shape[0]} roots, "
+                f"need at least n_roots={n_req}"
+            )
+            raise ValueError(msg)
+        cis_res = cis_result
+
+    e_cis = np.ascontiguousarray(cis_res.excitation_energies[:n_req], dtype=np.float64)
+    amps = np.ascontiguousarray(cis_res.amplitudes[:n_req], dtype=np.float64)
+    e_direct = np.empty(n_req, dtype=np.float64)
+    e_indirect = np.empty(n_req, dtype=np.float64)
+
+    for k in range(n_req):
+        xk = amps[k]
+        omega_k = float(e_cis[k])
+        sig_2 = ctx.apply_m11_2(xk)
+        e_indirect[k] = float(np.sum(xk * sig_2))
+        _, e_dir_k, _ = ctx.apply_folded_doubles(xk, omega_k, return_sigma=False)
+        e_direct[k] = e_dir_k
+
+    e_cisd = e_cis + e_direct + e_indirect
+    e_ev, wl_nm = _energies_to_ev_and_nm(e_cisd)
+
+    dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
+    if dip_ao is not None:
+        tdips, osc = _cis_transition_dipoles_closed_shell(
+            amps, e_cisd, ctx.c_act, ctx.c_vir, dip_ao, is_singlet=ctx.is_singlet
+        )
+    elif cis_res.transition_dipoles is not None:
+        tdips = np.ascontiguousarray(cis_res.transition_dipoles[:n_req], dtype=np.float64)
+        osc = (2.0 / 3.0) * e_cisd * np.sum(tdips * tdips, axis=1)
+    else:
+        tdips = None
+        osc = None
+
+    e_rhf = float(rhf_res.total_energy)
+    e_mp2_tot = e_rhf + ctx.e_mp2_corr
+    return CISDResult(
+        excitation_energies=e_cisd,
+        excitation_energies_ev=e_ev,
+        wavelengths_nm=wl_nm,
+        cis_excitation_energies=e_cis,
+        doubles_direct_corrections=e_direct,
+        doubles_indirect_corrections=e_indirect,
+        amplitudes=amps,
+        transition_dipoles=tdips,
+        oscillator_strengths=osc,
+        spin_state=spin_norm,
+        converged=cis_res.converged,
+        iterations=cis_res.iterations,
+        rhf_energy=e_rhf,
+        mp2_correlation_energy=ctx.e_mp2_corr,
+        ground_energy=e_mp2_tot,
+        excited_total_energies=e_mp2_tot + e_cisd,
+        n_frozen=n_frz,
+        n_occ_active=ctx.n_occ_act,
+        n_virt=ctx.n_virt,
+    )
+
+
+def _solve_folded_adc2_roots(
+    m_eff_matvec: Callable[[np.ndarray, float], tuple[np.ndarray, float]],
+    diag: np.ndarray,
+    n_roots: int,
+    omega_guesses: np.ndarray,
+    vec_guesses: np.ndarray,
+    d2_min: float,
+    *,
+    tol: float,
+    max_iter: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
+    """Solve strict folded ADC(2) eigenpairs via monotone Newton-Davidson iteration."""
+
+    n_dim = diag.shape[0]
+    roots = np.empty(n_roots, dtype=np.float64)
+    x1_vecs = np.empty((n_dim, n_roots), dtype=np.float64)
+    singles_n2 = np.empty(n_roots, dtype=np.float64)
+    all_conv = True
+    total_iters = 0
+
+    dav_tol = min(tol * 0.1, 1e-8)
+    safe_upper = d2_min - 1e-4
+    warm_vecs = vec_guesses.copy()
+
+    k = 0
+    while k < n_roots:
+        omega = float(omega_guesses[k])
+        probed_upper = False
+        if omega >= safe_upper:
+            omega = safe_upper
+            probed_upper = True
+        n_eval = min(n_dim, max(k + 2, n_roots))
+        lo_bound: float | None = None
+        hi_bound: float | None = None
+        root_conv = False
+        cur_evals = np.empty(n_eval, dtype=np.float64)
+        cur_evecs = np.empty((n_dim, n_eval), dtype=np.float64)
+        cur_x2_n2 = 0.0
+
+        for _ in range(max_iter):
+            total_iters += 1
+            omega_cur = omega
+
+            def mv(vec: np.ndarray, om: float = omega_cur) -> np.ndarray:
+                return m_eff_matvec(vec, om)[0]
+
+            cur_evals, cur_evecs, dav_conv, _ = davidson_eigensolver(
+                mv,
+                diag,
+                n_eval,
+                tol=dav_tol,
+                max_iter=max(100, max_iter),
+                initial_guess=warm_vecs,
+            )
+            warm_vecs = cur_evecs
+            lam = float(cur_evals[k])
+            xk = cur_evecs[:, k]
+            _, cur_x2_n2 = m_eff_matvec(xk, omega_cur)
+            g_val = lam - omega_cur
+
+            if g_val > 0.0:
+                lo_bound = omega_cur if lo_bound is None else max(lo_bound, omega_cur)
+            else:
+                hi_bound = omega_cur if hi_bound is None else min(hi_bound, omega_cur)
+
+            if abs(g_val) <= tol and dav_conv:
+                omega = lam
+                root_conv = True
+                break
+
+            # Because g(omega) = lambda_k(omega) - omega is strictly decreasing
+            # on (-inf, d2_min), g(safe_upper) > 0 certifies that no root exists
+            # strictly below safe_upper. Stop immediately instead of burning
+            # remaining macro-iterations approaching the boundary.
+            if probed_upper and omega_cur >= safe_upper and g_val > 0.0:
+                break
+
+            step = g_val / (1.0 + cur_x2_n2)
+            omega_next = omega_cur + step
+            if omega_next >= safe_upper:
+                if hi_bound is None and not probed_upper:
+                    omega_next = safe_upper
+                    probed_upper = True
+                else:
+                    omega_next = 0.5 * (omega_cur + safe_upper)
+            if (
+                lo_bound is not None
+                and hi_bound is not None
+                and not (lo_bound < omega_next < hi_bound)
+            ):
+                omega_next = 0.5 * (lo_bound + hi_bound)
+            omega = omega_next
+
+        all_conv = all_conv and root_conv
+        s2 = 1.0 / (1.0 + cur_x2_n2)
+        roots[k] = omega
+        singles_n2[k] = s2
+        x1_vecs[:, k] = cur_evecs[:, k] * math.sqrt(s2)
+
+        # Accept exact-degenerate partner roots at the same omega directly so
+        # their eigenvectors remain strictly orthogonal.
+        k_next = k + 1
+        while k_next < n_roots and root_conv and abs(float(cur_evals[k_next]) - omega) <= tol:
+            _, x2_partner = m_eff_matvec(cur_evecs[:, k_next], omega)
+            s2_p = 1.0 / (1.0 + x2_partner)
+            roots[k_next] = float(cur_evals[k_next])
+            singles_n2[k_next] = s2_p
+            x1_vecs[:, k_next] = cur_evecs[:, k_next] * math.sqrt(s2_p)
+            k_next += 1
+        k = k_next
+
+    order = np.argsort(roots, kind="mergesort")
+    return roots[order], x1_vecs[:, order], singles_n2[order], all_conv, total_iters
+
+
+def run_ri_adc2(
+    rhf: RHFResult | MolecularSystem | None = None,
+    integrals: RIIntegrals | str | BasisSet | None = None,
+    *,
+    system: MolecularSystem | None = None,
+    n_roots: int = 5,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_frozen: int = 0,
+    basis: str | BasisSet | None = None,
+    dipole_ao: np.ndarray | None = None,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    rhf_config: RHFConfig | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    tol: float = 1e-6,
+    max_iter: int = 100,
+) -> ADC2Result:
+    """Compute strict second-order closed-shell RI-ADC(2) excited states.
+
+    Solves the folded energy-dependent secular equation
+    ``(M_11 + M_12 (omega - D_2)^{-1} M_21) X_1 = omega X_1`` using exact RI
+    three-center contractions matching PySCF DF-``ADC(2)`` for both singlet and
+    triplet states. The folded secular solver targets roots strictly below the
+    lowest active doubles pole ``D2_min`` and marks roots above ``D2_min`` with
+    ``converged=False``.
+
+    Args:
+        rhf: Converged `RHFResult`, or `MolecularSystem` for autonomous builds.
+        integrals: Matching `RIIntegrals`, or orbital basis when ``rhf`` is a
+            `MolecularSystem`.
+        system: Optional `MolecularSystem` keyword alternative.
+        n_roots: Number of lowest excited states to compute. Defaults to ``5``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+            Defaults to ``"singlet"``.
+        n_frozen: Number of frozen occupied spatial orbitals. Defaults to ``0``.
+        basis: Optional orbital `BasisSet` (or basis name with ``system``) for
+            first-order ISR electric transition dipoles and oscillator
+            strengths.
+        dipole_ao: Optional AO electric dipole tensor ``(3, n_ao, n_ao)``.
+        aux_basis: Optional SCF auxiliary basis for autonomous builds.
+        point_charges: Optional duck-typed MM point-charge field for autonomous
+            builds.
+        rhf_config: Optional `RHFConfig` for autonomous builds.
+        spherical: Optional spherical/Cartesian override for autonomous builds.
+        lindep: Auxiliary metric cutoff for autonomous builds.
+        pair_screen_tol: Pair screening tolerance for autonomous builds.
+        tol: Convergence tolerance on ``|lambda(omega) - omega|`` in Hartree.
+            Defaults to ``1e-6``.
+        max_iter: Maximum Newton-Davidson macro-iterations per root. Defaults to
+            ``100``.
+
+    Returns:
+        Frozen `ADC2Result` with excitation energies, normalized singles
+        amplitudes, ``singles_norm_sq``, MP2 ground-state energy, and optional
+        ISR(1) transition dipoles and oscillator strengths.
+
+    Raises:
+        ValueError: If inputs, orbital gaps, ``spin_state``, or ``n_roots`` are
+            invalid.
+    """
+
+    spin_norm = _require_spin_state(spin_state)
+    n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+    n_req = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    max_it = _require_pos_int(max_iter, "max_iter")
+
+    rhf_res, ri_ints, orb_basis = _resolve_closed_shell_inputs(
+        rhf,
+        integrals,
+        system=system,
+        basis=basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        rhf_config=rhf_config,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+    )
+    ctx = _ClosedShellADC2Context(rhf_res, ri_ints, n_frozen=n_frz, spin_state=spin_norm)
+    if n_req > ctx.n_dim:
+        msg = f"n_roots ({n_req}) exceeds ADC(2) singles dimension ({ctx.n_dim})"
+        raise ValueError(msg)
+
+    # Warm-start from CIS eigenvectors and CIS(D) energies.
+    n_guess = min(ctx.n_dim, max(n_req + 2, n_req))
+    cis_init = run_ri_cis(
+        rhf_res,
+        ri_ints,
+        n_roots=n_guess,
+        spin_state=spin_norm,
+        n_frozen=n_frz,
+        tol=min(tol_val, 1e-8),
+    )
+    vec_guesses = cis_init.amplitudes.reshape(n_guess, ctx.n_dim).T
+    omega_guesses = np.empty(n_req, dtype=np.float64)
+    for k in range(n_req):
+        xk = cis_init.amplitudes[k]
+        ok = float(cis_init.excitation_energies[k])
+        e_ind = float(np.sum(xk * ctx.apply_m11_2(xk)))
+        _, e_dir, _ = ctx.apply_folded_doubles(xk, ok, return_sigma=False)
+        omega_guesses[k] = ok + e_ind + e_dir
+
+    omega_guesses = np.sort(omega_guesses)
+    roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
+        ctx.m_eff_matvec,
+        ctx.diag_estimate(),
+        n_req,
+        omega_guesses,
+        vec_guesses,
+        ctx.d2_min,
+        tol=tol_val,
+        max_iter=max_it,
+    )
+    amplitudes = np.ascontiguousarray(
+        x1_vecs.T.reshape(n_req, ctx.n_occ_act, ctx.n_virt),
+        dtype=np.float64,
+    )
+    e_ev, wl_nm = _energies_to_ev_and_nm(roots)
+
+    dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
+    if dip_ao is not None:
+        tdips = np.empty((n_req, 3), dtype=np.float64)
+        for k in range(n_req):
+            tdips[k] = ctx.isr1_transition_dipole(amplitudes[k], float(roots[k]), dip_ao)
+        osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
+    else:
+        tdips = None
+        osc = None
+
+    e_rhf = float(rhf_res.total_energy)
+    e_mp2_tot = e_rhf + ctx.e_mp2_corr
+    return ADC2Result(
+        excitation_energies=roots,
+        excitation_energies_ev=e_ev,
+        wavelengths_nm=wl_nm,
+        amplitudes=amplitudes,
+        singles_norm_sq=s2_norms,
+        transition_dipoles=tdips,
+        oscillator_strengths=osc,
+        spin_state=spin_norm,
+        converged=converged,
+        iterations=iters,
+        rhf_energy=e_rhf,
+        mp2_correlation_energy=ctx.e_mp2_corr,
+        ground_energy=e_mp2_tot,
+        excited_total_energies=e_mp2_tot + roots,
+        n_frozen=n_frz,
+        n_occ_active=ctx.n_occ_act,
+        n_virt=ctx.n_virt,
+    )
+
+
+def _compute_ucis_spin_squared(
+    uhf: UHFResult,
+    amps_a: np.ndarray,
+    amps_b: np.ndarray,
+    *,
+    n_frozen: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact Maurice-Head-Gordon ``(delta_s2, excited_s2)`` for UCIS roots."""
+
+    n_roots = amps_a.shape[0]
+    n_oa = uhf.n_alpha
+    n_ob = uhf.n_beta
+    n_va = uhf.n_mo - n_oa
+    n_vb = uhf.n_mo - n_ob
+
+    s_ab = uhf.mo_coefficients_alpha.T @ uhf.overlap_matrix @ uhf.mo_coefficients_beta
+    s_oo = s_ab[:n_oa, :n_ob]
+    s_vo = s_ab[n_oa:, :n_ob]
+    s_vv = s_ab[n_oa:, n_ob:]
+
+    delta_s2 = np.empty(n_roots, dtype=np.float64)
+    for k in range(n_roots):
+        xa_act = amps_a[k]
+        xb_act = amps_b[k]
+        nrm = math.sqrt(float(np.sum(xa_act * xa_act) + np.sum(xb_act * xb_act)))
+        if nrm <= 0.0:
+            delta_s2[k] = 0.0
+            continue
+        xa = np.zeros((n_oa, n_va), dtype=np.float64)
+        xb = np.zeros((n_ob, n_vb), dtype=np.float64)
+        if xa_act.size > 0:
+            xa[n_frozen:, :] = xa_act / nrm
+        if xb_act.size > 0:
+            xb[n_frozen:, :] = xb_act / nrm
+        m_ak = (s_vv @ xb.T) - (xa.T @ s_oo)
+        term1 = float(np.sum(m_ak * m_ak))
+        term2 = float(np.sum((xa @ s_vo) ** 2))
+        term3 = float(np.sum((s_vo @ xb) ** 2))
+        delta_s2[k] = term1 - term2 - term3
+
+    s2_exc = float(uhf.s_squared) + delta_s2
+    s2_exc = np.where((s2_exc < 0.0) & (s2_exc > -1e-11), 0.0, s2_exc)
+    return delta_s2, s2_exc
+
+
+def _open_shell_cis_blocks(
+    uhf: UHFResult,
+    b_tensor: np.ndarray,
+    n_frozen: int,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    if n_frozen < 0 or n_frozen > uhf.n_beta:
+        msg = f"n_frozen ({n_frozen}) must lie in [0, uhf.n_beta ({uhf.n_beta})]"
+        raise ValueError(msg)
+    n_mo = uhf.n_mo
+    c_oa = np.ascontiguousarray(
+        uhf.mo_coefficients_alpha[:, n_frozen : uhf.n_alpha], dtype=np.float64
+    )
+    c_va = np.ascontiguousarray(uhf.mo_coefficients_alpha[:, uhf.n_alpha : n_mo], dtype=np.float64)
+    c_ob = np.ascontiguousarray(
+        uhf.mo_coefficients_beta[:, n_frozen : uhf.n_beta], dtype=np.float64
+    )
+    c_vb = np.ascontiguousarray(uhf.mo_coefficients_beta[:, uhf.n_beta : n_mo], dtype=np.float64)
+    e_oa = np.ascontiguousarray(uhf.mo_energies_alpha[n_frozen : uhf.n_alpha], dtype=np.float64)
+    e_va = np.ascontiguousarray(uhf.mo_energies_alpha[uhf.n_alpha : n_mo], dtype=np.float64)
+    e_ob = np.ascontiguousarray(uhf.mo_energies_beta[n_frozen : uhf.n_beta], dtype=np.float64)
+    e_vb = np.ascontiguousarray(uhf.mo_energies_beta[uhf.n_beta : n_mo], dtype=np.float64)
+
+    n_dim = c_oa.shape[1] * c_va.shape[1] + c_ob.shape[1] * c_vb.shape[1]
+    if n_dim < 1:
+        msg = "open-shell excited states require at least one active occupied-virtual transition"
+        raise ValueError(msg)
+
+    boo_a = _transform_b_mo_block(b_tensor, c_oa, c_oa)
+    bov_a = _transform_b_mo_block(b_tensor, c_oa, c_va)
+    bvv_a = _transform_b_mo_block(b_tensor, c_va, c_va)
+    boo_b = _transform_b_mo_block(b_tensor, c_ob, c_ob)
+    bov_b = _transform_b_mo_block(b_tensor, c_ob, c_vb)
+    bvv_b = _transform_b_mo_block(b_tensor, c_vb, c_vb)
+    return (
+        c_oa,
+        c_va,
+        c_ob,
+        c_vb,
+        e_oa,
+        e_va,
+        e_ob,
+        e_vb,
+        boo_a,
+        bov_a,
+        bvv_a,
+        boo_b,
+        bov_b,
+        bvv_b,
+    )
+
+
+def _ucis_diag(
+    e_oa: np.ndarray,
+    e_va: np.ndarray,
+    e_ob: np.ndarray,
+    e_vb: np.ndarray,
+    boo_a: np.ndarray,
+    bov_a: np.ndarray,
+    bvv_a: np.ndarray,
+    boo_b: np.ndarray,
+    bov_b: np.ndarray,
+    bvv_b: np.ndarray,
+) -> np.ndarray:
+    parts: list[np.ndarray] = []
+    for eo, ev, boo, bov, bvv in (
+        (e_oa, e_va, boo_a, bov_a, bvv_a),
+        (e_ob, e_vb, boo_b, bov_b, bvv_b),
+    ):
+        if eo.size == 0 or ev.size == 0:
+            continue
+        d = (ev[None, :] - eo[:, None]).copy()
+        d += np.einsum("pia,pia->ia", bov, bov)
+        d -= np.diagonal(boo, axis1=1, axis2=2).T @ np.diagonal(bvv, axis1=1, axis2=2)
+        parts.append(d.ravel())
+    return np.ascontiguousarray(np.concatenate(parts), dtype=np.float64)
+
+
+def _ucis_matvec(
+    vec: np.ndarray,
+    eps_diff_a: np.ndarray,
+    eps_diff_b: np.ndarray,
+    boo_a: np.ndarray,
+    bov_a: np.ndarray,
+    bvv_a: np.ndarray,
+    boo_b: np.ndarray,
+    bov_b: np.ndarray,
+    bvv_b: np.ndarray,
+) -> np.ndarray:
+    noa, nva = eps_diff_a.shape
+    nob, nvb = eps_diff_b.shape
+    na1 = noa * nva
+    nb1 = nob * nvb
+    xa = vec[:na1].reshape(noa, nva)
+    xb = vec[na1:].reshape(nob, nvb)
+
+    v_q = np.zeros(bov_a.shape[0], dtype=np.float64)
+    if na1 > 0:
+        v_q += np.einsum("pia,ia->p", bov_a, xa)
+    if nb1 > 0:
+        v_q += np.einsum("pjb,jb->p", bov_b, xb)
+
+    if na1 > 0:
+        sa = eps_diff_a * xa + np.einsum("p,pia->ia", v_q, bov_a)
+        sa -= np.sum(np.matmul(np.matmul(boo_a, xa), bvv_a), axis=0)
+    else:
+        sa = np.empty((noa, nva), dtype=np.float64)
+
+    if nb1 > 0:
+        sb = eps_diff_b * xb + np.einsum("p,pjb->jb", v_q, bov_b)
+        sb -= np.sum(np.matmul(np.matmul(boo_b, xb), bvv_b), axis=0)
+    else:
+        sb = np.empty((nob, nvb), dtype=np.float64)
+
+    return np.ascontiguousarray(np.concatenate([sa.ravel(), sb.ravel()]), dtype=np.float64)
+
+
+def run_ri_ucis(
+    uhf: UHFResult | MolecularSystem | None = None,
+    integrals: RIIntegrals | str | BasisSet | None = None,
+    *,
+    system: MolecularSystem | None = None,
+    n_roots: int = 5,
+    n_frozen: int = 0,
+    basis: str | BasisSet | None = None,
+    dipole_ao: np.ndarray | None = None,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    uhf_config: UHFConfig | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    tol: float = 1e-8,
+    max_iter: int = 200,
+) -> UCISResult:
+    """Compute spin-unrestricted open-shell RI-UCIS excited states.
+
+    Supports both low-level ``run_ri_ucis(uhf, integrals, ...)`` calls and
+    high-level ``run_ri_ucis(system, basis, point_charges=...)`` calls. Computes
+    exact Maurice-Head-Gordon ``<S^2>`` diagnostics and optional length-gauge
+    transition dipoles and oscillator strengths.
+
+    Args:
+        uhf: Converged `UHFResult`, or `MolecularSystem` for autonomous builds.
+        integrals: Matching `RIIntegrals`, or orbital basis when ``uhf`` is a
+            `MolecularSystem`.
+        system: Optional `MolecularSystem` keyword alternative.
+        n_roots: Number of lowest excited states to compute. Defaults to ``5``.
+        n_frozen: Number of frozen core orbitals per spin channel. Defaults to
+            ``0``.
+        basis: Optional orbital `BasisSet` (or basis name with ``system``) for
+            electric dipole integrals and oscillator strengths.
+        dipole_ao: Optional AO electric dipole tensor ``(3, n_ao, n_ao)``.
+        aux_basis: Optional SCF auxiliary basis for autonomous builds.
+        point_charges: Optional duck-typed MM point-charge field for autonomous
+            builds.
+        uhf_config: Optional `UHFConfig` for autonomous builds.
+        spherical: Optional spherical/Cartesian override for autonomous builds.
+        lindep: Auxiliary metric cutoff for autonomous builds.
+        pair_screen_tol: Pair screening tolerance for autonomous builds.
+        tol: Davidson Euclidean residual tolerance. Defaults to ``1e-8``.
+        max_iter: Maximum Davidson iterations. Defaults to ``200``.
+
+    Returns:
+        Frozen `UCISResult` with excitation energies, spin-resolved amplitudes,
+        ``<S^2>`` diagnostics, and optional transition dipoles and oscillator
+        strengths.
+
+    Raises:
+        ValueError: If inputs, orbital counts, ``n_roots``, or ``n_frozen`` are
+            invalid.
+    """
+
+    n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+    n_req = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    max_it = _require_pos_int(max_iter, "max_iter")
+
+    uhf_res, ri_ints, orb_basis = _resolve_open_shell_inputs(
+        uhf,
+        integrals,
+        system=system,
+        basis=basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        uhf_config=uhf_config,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+    )
+    (
+        c_oa,
+        c_va,
+        c_ob,
+        c_vb,
+        e_oa,
+        e_va,
+        e_ob,
+        e_vb,
+        boo_a,
+        bov_a,
+        bvv_a,
+        boo_b,
+        bov_b,
+        bvv_b,
+    ) = _open_shell_cis_blocks(uhf_res, ri_ints.b_tensor, n_frz)
+
+    noa, nva = c_oa.shape[1], c_va.shape[1]
+    nob, nvb = c_ob.shape[1], c_vb.shape[1]
+    na1, nb1 = noa * nva, nob * nvb
+    n_dim = na1 + nb1
+    if n_req > n_dim:
+        msg = f"n_roots ({n_req}) exceeds UCIS dimension ({n_dim})"
+        raise ValueError(msg)
+
+    eps_diff_a = e_va[None, :] - e_oa[:, None]
+    eps_diff_b = e_vb[None, :] - e_ob[:, None]
+    diag = _ucis_diag(e_oa, e_va, e_ob, e_vb, boo_a, bov_a, bvv_a, boo_b, bov_b, bvv_b)
+
+    def matvec(vec: np.ndarray) -> np.ndarray:
+        return _ucis_matvec(
+            vec,
+            eps_diff_a,
+            eps_diff_b,
+            boo_a,
+            bov_a,
+            bvv_a,
+            boo_b,
+            bov_b,
+            bvv_b,
+        )
+
+    evals, evecs, converged, iters = davidson_eigensolver(
+        matvec,
+        diag,
+        n_req,
+        tol=tol_val,
+        max_iter=max_it,
+    )
+    amps_a = np.ascontiguousarray(evecs[:na1, :].T.reshape(n_req, noa, nva), dtype=np.float64)
+    amps_b = np.ascontiguousarray(evecs[na1:, :].T.reshape(n_req, nob, nvb), dtype=np.float64)
+    e_ev, wl_nm = _energies_to_ev_and_nm(evals)
+    delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
+
+    dip_ao = _resolve_dipole_ao(uhf_res.mo_coefficients_alpha.shape[0], orb_basis, dipole_ao)
+    if dip_ao is not None:
+        tdips = np.zeros((n_req, 3), dtype=np.float64)
+        if na1 > 0:
+            r_ov_a = np.einsum("xuv,ui,va->xia", dip_ao, c_oa, c_va)
+            tdips += np.einsum("nia,xia->nx", amps_a, r_ov_a)
+        if nb1 > 0:
+            r_ov_b = np.einsum("xuv,ui,va->xia", dip_ao, c_ob, c_vb)
+            tdips += np.einsum("njb,xjb->nx", amps_b, r_ov_b)
+        osc = (2.0 / 3.0) * evals * np.sum(tdips * tdips, axis=1)
+    else:
+        tdips = None
+        osc = None
+
+    e0 = float(uhf_res.total_energy)
+    return UCISResult(
+        excitation_energies=evals,
+        excitation_energies_ev=e_ev,
+        wavelengths_nm=wl_nm,
+        amplitudes_alpha=amps_a,
+        amplitudes_beta=amps_b,
+        transition_dipoles=tdips,
+        oscillator_strengths=osc,
+        delta_s_squared=delta_s2,
+        excited_s_squared=exc_s2,
+        reference_s_squared=float(uhf_res.s_squared),
+        converged=converged,
+        iterations=iters,
+        ground_energy=e0,
+        excited_total_energies=e0 + evals,
+        n_frozen=n_frz,
+        n_alpha_active=noa,
+        n_beta_active=nob,
+        n_virt_alpha=nva,
+        n_virt_beta=nvb,
+    )
+
+
+class _OpenShellUADC2Context:
+    """Reusable RI intermediates for spin-unrestricted strict RI-UADC(2)."""
+
+    def __init__(
+        self,
+        uhf: UHFResult,
+        integrals: RIIntegrals,
+        *,
+        n_frozen: int,
+    ) -> None:
+        self.n_frozen = n_frozen
+        (
+            c_oa,
+            c_va,
+            c_ob,
+            c_vb,
+            e_oa,
+            e_va,
+            e_ob,
+            e_vb,
+            boo_a_scf,
+            bov_a_scf,
+            bvv_a_scf,
+            boo_b_scf,
+            bov_b_scf,
+            bvv_b_scf,
+        ) = _open_shell_cis_blocks(uhf, integrals.b_tensor, n_frozen)
+
+        if (
+            e_oa.size > 0
+            and e_va.size > 0
+            and float(np.min(e_va)) - float(np.max(e_oa)) <= _GAP_TOL
+        ):
+            msg = "RI-UADC(2) requires strictly positive alpha virtual-occupied energy gaps"
+            raise ValueError(msg)
+        if (
+            e_ob.size > 0
+            and e_vb.size > 0
+            and float(np.min(e_vb)) - float(np.max(e_ob)) <= _GAP_TOL
+        ):
+            msg = "RI-UADC(2) requires strictly positive beta virtual-occupied energy gaps"
+            raise ValueError(msg)
+
+        self.c_oa, self.c_va = c_oa, c_va
+        self.c_ob, self.c_vb = c_ob, c_vb
+        self.e_oa, self.e_va = e_oa, e_va
+        self.e_ob, self.e_vb = e_ob, e_vb
+        self.noa, self.nva = c_oa.shape[1], c_va.shape[1]
+        self.nob, self.nvb = c_ob.shape[1], c_vb.shape[1]
+        self.na1 = self.noa * self.nva
+        self.nb1 = self.nob * self.nvb
+        self.n_dim = self.na1 + self.nb1
+        self.eps_diff_a = e_va[None, :] - e_oa[:, None]
+        self.eps_diff_b = e_vb[None, :] - e_ob[:, None]
+
+        self.boo_a_scf, self.bov_a_scf, self.bvv_a_scf = boo_a_scf, bov_a_scf, bvv_a_scf
+        self.boo_b_scf, self.bov_b_scf, self.bvv_b_scf = boo_b_scf, bov_b_scf, bvv_b_scf
+
+        if integrals.b_tensor_mp2 is not None:
+            b_corr = integrals.b_tensor_mp2
+            self.boo_a = _transform_b_mo_block(b_corr, c_oa, c_oa)
+            self.bov_a = _transform_b_mo_block(b_corr, c_oa, c_va)
+            self.bvv_a = _transform_b_mo_block(b_corr, c_va, c_va)
+            self.boo_b = _transform_b_mo_block(b_corr, c_ob, c_ob)
+            self.bov_b = _transform_b_mo_block(b_corr, c_ob, c_vb)
+            self.bvv_b = _transform_b_mo_block(b_corr, c_vb, c_vb)
+        else:
+            self.boo_a, self.bov_a, self.bvv_a = boo_a_scf, bov_a_scf, bvv_a_scf
+            self.boo_b, self.bov_b, self.bvv_b = boo_b_scf, bov_b_scf, bvv_b_scf
+
+        self.n_aux = self.bov_a.shape[0]
+        self.bov_a_2d = np.ascontiguousarray(
+            self.bov_a.transpose(1, 2, 0).reshape(self.na1, self.n_aux), dtype=np.float64
+        )
+        self.bov_b_2d = np.ascontiguousarray(
+            self.bov_b.transpose(1, 2, 0).reshape(self.nb1, self.n_aux), dtype=np.float64
+        )
+
+        # Compute exact minimum doubles pole energy.
+        d2_candidates: list[float] = []
+        if self.na1 > 0 and self.nb1 > 0:
+            d2_candidates.append(
+                (float(np.min(e_va)) - float(np.max(e_oa)))
+                + (float(np.min(e_vb)) - float(np.max(e_ob)))
+            )
+        if self.noa >= 2 and self.nva >= 2:
+            eo_s = np.sort(e_oa)
+            ev_s = np.sort(e_va)
+            d2_candidates.append(float(ev_s[0] + ev_s[1] - eo_s[-1] - eo_s[-2]))
+        if self.nob >= 2 and self.nvb >= 2:
+            eo_s = np.sort(e_ob)
+            ev_s = np.sort(e_vb)
+            d2_candidates.append(float(ev_s[0] + ev_s[1] - eo_s[-1] - eo_s[-2]))
+        self.d2_min = min(d2_candidates) if d2_candidates else 1e6
+
+        # Build MP2 tensors and 2nd-order self-energies.
+        self.d_aa = (
+            e_va[None, None, :, None]
+            + e_va[None, None, None, :]
+            - e_oa[:, None, None, None]
+            - e_oa[None, :, None, None]
+        )
+        self.d_bb = (
+            e_vb[None, None, :, None]
+            + e_vb[None, None, None, :]
+            - e_ob[:, None, None, None]
+            - e_ob[None, :, None, None]
+        )
+        self.d_ab = (
+            e_va[None, None, :, None]
+            + e_vb[None, None, None, :]
+            - e_oa[:, None, None, None]
+            - e_ob[None, :, None, None]
+        )
+
+        if self.na1 > 0:
+            g_aa = (
+                (self.bov_a_2d @ self.bov_a_2d.T)
+                .reshape(self.noa, self.nva, self.noa, self.nva)
+                .transpose(0, 2, 1, 3)
+            )
+            self.ga_as = g_aa - g_aa.transpose(0, 1, 3, 2)
+            self.t2_aa = -self.ga_as / self.d_aa
+        else:
+            self.ga_as = np.empty((self.noa, self.noa, self.nva, self.nva), dtype=np.float64)
+            self.t2_aa = np.empty_like(self.ga_as)
+
+        if self.nb1 > 0:
+            g_bb = (
+                (self.bov_b_2d @ self.bov_b_2d.T)
+                .reshape(self.nob, self.nvb, self.nob, self.nvb)
+                .transpose(0, 2, 1, 3)
+            )
+            self.gb_as = g_bb - g_bb.transpose(0, 1, 3, 2)
+            self.t2_bb = -self.gb_as / self.d_bb
+        else:
+            self.gb_as = np.empty((self.nob, self.nob, self.nvb, self.nvb), dtype=np.float64)
+            self.t2_bb = np.empty_like(self.gb_as)
+
+        if self.na1 > 0 and self.nb1 > 0:
+            self.g_ab = (
+                (self.bov_a_2d @ self.bov_b_2d.T)
+                .reshape(self.noa, self.nva, self.nob, self.nvb)
+                .transpose(0, 2, 1, 3)
+            )
+            self.t2_ab = -self.g_ab / self.d_ab
+        else:
+            self.g_ab = np.empty((self.noa, self.nob, self.nva, self.nvb), dtype=np.float64)
+            self.t2_ab = np.empty_like(self.g_ab)
+
+        self.e_ump2_corr = (
+            0.25 * float(np.sum(self.ga_as * self.t2_aa))
+            + 0.25 * float(np.sum(self.gb_as * self.t2_bb))
+            + float(np.sum(self.g_ab * self.t2_ab))
+        )
+
+        soo_a = np.zeros((self.noa, self.noa), dtype=np.float64)
+        svv_a = np.zeros((self.nva, self.nva), dtype=np.float64)
+        if self.na1 > 0:
+            soo_a -= 0.25 * np.einsum("ikcd,jkcd->ij", self.t2_aa, self.ga_as)
+            svv_a -= 0.25 * np.einsum("klac,klbc->ab", self.t2_aa, self.ga_as)
+        if self.na1 > 0 and self.nb1 > 0:
+            soo_a -= 0.5 * np.einsum("ikcd,jkcd->ij", self.t2_ab, self.g_ab)
+            svv_a -= 0.5 * np.einsum("klac,klbc->ab", self.t2_ab, self.g_ab)
+        self.soo_a = soo_a + soo_a.T
+        self.svv_a = svv_a + svv_a.T
+
+        soo_b = np.zeros((self.nob, self.nob), dtype=np.float64)
+        svv_b = np.zeros((self.nvb, self.nvb), dtype=np.float64)
+        if self.nb1 > 0:
+            soo_b -= 0.25 * np.einsum("ikcd,jkcd->ij", self.t2_bb, self.gb_as)
+            svv_b -= 0.25 * np.einsum("klac,klbc->ab", self.t2_bb, self.gb_as)
+        if self.na1 > 0 and self.nb1 > 0:
+            soo_b -= 0.5 * np.einsum("kicd,kjcd->ij", self.t2_ab, self.g_ab)
+            svv_b -= 0.5 * np.einsum("klca,klcb->ab", self.t2_ab, self.g_ab)
+        self.soo_b = soo_b + soo_b.T
+        self.svv_b = svv_b + svv_b.T
+
+    def apply_m11_2(self, xa: np.ndarray, xb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        sa = (self.soo_a @ xa + xa @ self.svv_a) if self.na1 > 0 else np.empty_like(xa)
+        sb = (self.soo_b @ xb + xb @ self.svv_b) if self.nb1 > 0 else np.empty_like(xb)
+
+        yga = np.zeros((self.noa, self.nva), dtype=np.float64)
+        ygb = np.zeros((self.nob, self.nvb), dtype=np.float64)
+        yta = np.zeros((self.noa, self.nva), dtype=np.float64)
+        ytb = np.zeros((self.nob, self.nvb), dtype=np.float64)
+        if self.na1 > 0:
+            yga += np.einsum("jkbc,jb->kc", self.ga_as, xa)
+            yta += np.einsum("jkbc,jb->kc", self.t2_aa, xa)
+        if self.nb1 > 0:
+            ygb += np.einsum("jkbc,jb->kc", self.gb_as, xb)
+            ytb += np.einsum("jkbc,jb->kc", self.t2_bb, xb)
+        if self.na1 > 0 and self.nb1 > 0:
+            yga += np.einsum("kjcb,jb->kc", self.g_ab, xb)
+            ygb += np.einsum("jkbc,jb->kc", self.g_ab, xa)
+            yta += np.einsum("kjcb,jb->kc", self.t2_ab, xb)
+            ytb += np.einsum("jkbc,jb->kc", self.t2_ab, xa)
+
+        if self.na1 > 0:
+            sa += 0.5 * (
+                np.einsum("ikac,kc->ia", self.t2_aa, yga)
+                + np.einsum("ikac,kc->ia", self.ga_as, yta)
+            )
+            if self.nb1 > 0:
+                sa += 0.5 * (
+                    np.einsum("ikac,kc->ia", self.t2_ab, ygb)
+                    + np.einsum("ikac,kc->ia", self.g_ab, ytb)
+                )
+        if self.nb1 > 0:
+            sb += 0.5 * (
+                np.einsum("ikac,kc->ia", self.t2_bb, ygb)
+                + np.einsum("ikac,kc->ia", self.gb_as, ytb)
+            )
+            if self.na1 > 0:
+                sb += 0.5 * (
+                    np.einsum("kica,kc->ia", self.t2_ab, yga)
+                    + np.einsum("kica,kc->ia", self.g_ab, yta)
+                )
+        return sa, sb
+
+    def _compute_doubles(
+        self,
+        xa: np.ndarray,
+        xb: np.ndarray,
+        omega: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        if self.na1 > 0:
+            bta = np.matmul(xa, self.bvv_a) - np.matmul(self.boo_a, xa)
+            bta_2d = np.ascontiguousarray(bta.transpose(1, 2, 0).reshape(self.na1, self.n_aux))
+            w_aa = (
+                (bta_2d @ self.bov_a_2d.T)
+                .reshape(self.noa, self.nva, self.noa, self.nva)
+                .transpose(0, 2, 1, 3)
+            )
+            u_aa = (
+                w_aa
+                - w_aa.transpose(0, 1, 3, 2)
+                - w_aa.transpose(1, 0, 2, 3)
+                + w_aa.transpose(1, 0, 3, 2)
+            )
+            d_aa = self.d_aa - omega
+            inv_aa = _safe_inv_denom(d_aa)
+            y_aa = -u_aa * inv_aa
+        else:
+            bta_2d = np.empty((0, self.n_aux), dtype=np.float64)
+            y_aa = np.empty((self.noa, self.noa, self.nva, self.nva), dtype=np.float64)
+
+        if self.nb1 > 0:
+            btb = np.matmul(xb, self.bvv_b) - np.matmul(self.boo_b, xb)
+            btb_2d = np.ascontiguousarray(btb.transpose(1, 2, 0).reshape(self.nb1, self.n_aux))
+            w_bb = (
+                (btb_2d @ self.bov_b_2d.T)
+                .reshape(self.nob, self.nvb, self.nob, self.nvb)
+                .transpose(0, 2, 1, 3)
+            )
+            u_bb = (
+                w_bb
+                - w_bb.transpose(0, 1, 3, 2)
+                - w_bb.transpose(1, 0, 2, 3)
+                + w_bb.transpose(1, 0, 3, 2)
+            )
+            d_bb = self.d_bb - omega
+            inv_bb = _safe_inv_denom(d_bb)
+            y_bb = -u_bb * inv_bb
+        else:
+            btb_2d = np.empty((0, self.n_aux), dtype=np.float64)
+            y_bb = np.empty((self.nob, self.nob, self.nvb, self.nvb), dtype=np.float64)
+
+        if self.na1 > 0 and self.nb1 > 0:
+            w_ab1 = (
+                (bta_2d @ self.bov_b_2d.T)
+                .reshape(self.noa, self.nva, self.nob, self.nvb)
+                .transpose(0, 2, 1, 3)
+            )
+            w_ab2 = (
+                (self.bov_a_2d @ btb_2d.T)
+                .reshape(self.noa, self.nva, self.nob, self.nvb)
+                .transpose(0, 2, 1, 3)
+            )
+            u_ab = w_ab1 + w_ab2
+            d_ab = self.d_ab - omega
+            inv_ab = _safe_inv_denom(d_ab)
+            y_ab = -u_ab * inv_ab
+        else:
+            y_ab = np.empty((self.noa, self.nob, self.nva, self.nvb), dtype=np.float64)
+
+        x2_n2 = (
+            0.25 * float(np.sum(y_aa * y_aa))
+            + 0.25 * float(np.sum(y_bb * y_bb))
+            + float(np.sum(y_ab * y_ab))
+        )
+        return y_aa, y_bb, y_ab, x2_n2
+
+    def m_eff_matvec(self, vec: np.ndarray, omega: float) -> tuple[np.ndarray, float]:
+        xa = vec[: self.na1].reshape(self.noa, self.nva)
+        xb = vec[self.na1 :].reshape(self.nob, self.nvb)
+        sig_cis = _ucis_matvec(
+            vec,
+            self.eps_diff_a,
+            self.eps_diff_b,
+            self.boo_a_scf,
+            self.bov_a_scf,
+            self.bvv_a_scf,
+            self.boo_b_scf,
+            self.bov_b_scf,
+            self.bvv_b_scf,
+        )
+        sa = sig_cis[: self.na1].reshape(self.noa, self.nva).copy()
+        sb = sig_cis[self.na1 :].reshape(self.nob, self.nvb).copy()
+
+        sa2, sb2 = self.apply_m11_2(xa, xb)
+        sa += sa2
+        sb += sb2
+
+        y_aa, y_bb, y_ab, x2_n2 = self._compute_doubles(xa, xb, omega)
+        if self.na1 > 0:
+            va_2d = y_aa.transpose(0, 2, 1, 3).reshape(self.na1, self.na1) @ self.bov_a_2d
+            if self.nb1 > 0:
+                va_2d += y_ab.transpose(0, 2, 1, 3).reshape(self.na1, self.nb1) @ self.bov_b_2d
+            va = va_2d.reshape(self.noa, self.nva, self.n_aux).transpose(2, 0, 1)
+            sa += np.sum(np.matmul(va, self.bvv_a) - np.matmul(self.boo_a, va), axis=0)
+        if self.nb1 > 0:
+            vb_2d = y_bb.transpose(0, 2, 1, 3).reshape(self.nb1, self.nb1) @ self.bov_b_2d
+            if self.na1 > 0:
+                vb_2d += y_ab.transpose(1, 3, 0, 2).reshape(self.nb1, self.na1) @ self.bov_a_2d
+            vb = vb_2d.reshape(self.nob, self.nvb, self.n_aux).transpose(2, 0, 1)
+            sb += np.sum(np.matmul(vb, self.bvv_b) - np.matmul(self.boo_b, vb), axis=0)
+
+        return np.ascontiguousarray(
+            np.concatenate([sa.ravel(), sb.ravel()]), dtype=np.float64
+        ), x2_n2
+
+    def diag_estimate(self) -> np.ndarray:
+        diag = _ucis_diag(
+            self.e_oa,
+            self.e_va,
+            self.e_ob,
+            self.e_vb,
+            self.boo_a_scf,
+            self.bov_a_scf,
+            self.bvv_a_scf,
+            self.boo_b_scf,
+            self.bov_b_scf,
+            self.bvv_b_scf,
+        )
+        if self.na1 > 0:
+            da = diag[: self.na1].reshape(self.noa, self.nva)
+            da += np.diag(self.soo_a)[:, None] + np.diag(self.svv_a)[None, :]
+        if self.nb1 > 0:
+            db = diag[self.na1 :].reshape(self.nob, self.nvb)
+            db += np.diag(self.soo_b)[:, None] + np.diag(self.svv_b)[None, :]
+        return diag
+
+    def isr1_transition_dipole(
+        self,
+        xa_norm: np.ndarray,
+        xb_norm: np.ndarray,
+        omega: float,
+        dipole_ao: np.ndarray,
+    ) -> np.ndarray:
+        tdip = np.zeros(3, dtype=np.float64)
+        y_aa, y_bb, y_ab, _ = self._compute_doubles(xa_norm, xb_norm, omega)
+
+        if self.na1 > 0:
+            r_oo_a = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_oa, self.c_oa)
+            r_ov_a = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_oa, self.c_va)
+            r_vv_a = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_va, self.c_va)
+            tdip += np.einsum("ia,xia->x", xa_norm, r_ov_a)
+
+            ty_vo_a = np.einsum("ijab,jb->ai", self.t2_aa, xa_norm)
+            d_oo_a = -0.5 * np.einsum("ikab,jkab->ij", y_aa, self.t2_aa)
+            d_vv_a = 0.5 * np.einsum("ijac,ijbc->ab", y_aa, self.t2_aa)
+            if self.nb1 > 0:
+                ty_vo_a += np.einsum("ijab,jb->ai", self.t2_ab, xb_norm)
+                d_oo_a -= np.einsum("ikab,jkab->ij", y_ab, self.t2_ab)
+                d_vv_a += np.einsum("ijac,ijbc->ab", y_ab, self.t2_ab)
+            tdip += np.einsum("ai,xia->x", ty_vo_a, r_ov_a)
+            tdip += np.einsum("ij,xij->x", d_oo_a, r_oo_a) + np.einsum("ab,xab->x", d_vv_a, r_vv_a)
+
+        if self.nb1 > 0:
+            r_oo_b = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_ob, self.c_ob)
+            r_ov_b = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_ob, self.c_vb)
+            r_vv_b = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_vb, self.c_vb)
+            tdip += np.einsum("ia,xia->x", xb_norm, r_ov_b)
+
+            ty_vo_b = np.einsum("ijab,jb->ai", self.t2_bb, xb_norm)
+            d_oo_b = -0.5 * np.einsum("ikab,jkab->ij", y_bb, self.t2_bb)
+            d_vv_b = 0.5 * np.einsum("ijac,ijbc->ab", y_bb, self.t2_bb)
+            if self.na1 > 0:
+                ty_vo_b += np.einsum("jiba,jb->ai", self.t2_ab, xa_norm)
+                d_oo_b -= np.einsum("kiab,kjab->ij", y_ab, self.t2_ab)
+                d_vv_b += np.einsum("ijca,ijcb->ab", y_ab, self.t2_ab)
+            tdip += np.einsum("ai,xia->x", ty_vo_b, r_ov_b)
+            tdip += np.einsum("ij,xij->x", d_oo_b, r_oo_b) + np.einsum("ab,xab->x", d_vv_b, r_vv_b)
+
+        return tdip
+
+
+def run_ri_uadc2(
+    uhf: UHFResult | MolecularSystem | None = None,
+    integrals: RIIntegrals | str | BasisSet | None = None,
+    *,
+    system: MolecularSystem | None = None,
+    n_roots: int = 5,
+    n_frozen: int = 0,
+    basis: str | BasisSet | None = None,
+    dipole_ao: np.ndarray | None = None,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    uhf_config: UHFConfig | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    tol: float = 1e-6,
+    max_iter: int = 100,
+) -> UADC2Result:
+    """Compute strict second-order open-shell spin-unrestricted RI-UADC(2) states.
+
+    Solves the folded energy-dependent UADC(2) secular equation via monotone
+    Newton-Davidson iteration using RI three-center contractions matching PySCF
+    DF-``UADC(2)``. The folded secular solver targets roots strictly below the
+    lowest active doubles pole ``D2_min`` and marks roots above ``D2_min`` with
+    ``converged=False``.
+
+    Args:
+        uhf: Converged `UHFResult`, or `MolecularSystem` for autonomous builds.
+        integrals: Matching `RIIntegrals`, or orbital basis when ``uhf`` is a
+            `MolecularSystem`.
+        system: Optional `MolecularSystem` keyword alternative.
+        n_roots: Number of lowest excited states to compute. Defaults to ``5``.
+        n_frozen: Number of frozen core orbitals per spin channel. Defaults to
+            ``0``.
+        basis: Optional orbital `BasisSet` (or basis name with ``system``) for
+            first-order ISR electric transition dipoles and oscillator
+            strengths.
+        dipole_ao: Optional AO electric dipole tensor ``(3, n_ao, n_ao)``.
+        aux_basis: Optional SCF auxiliary basis for autonomous builds.
+        point_charges: Optional duck-typed MM point-charge field for autonomous
+            builds.
+        uhf_config: Optional `UHFConfig` for autonomous builds.
+        spherical: Optional spherical/Cartesian override for autonomous builds.
+        lindep: Auxiliary metric cutoff for autonomous builds.
+        pair_screen_tol: Pair screening tolerance for autonomous builds.
+        tol: Convergence tolerance on ``|lambda(omega) - omega|`` in Hartree.
+            Defaults to ``1e-6``.
+        max_iter: Maximum Newton-Davidson macro-iterations per root. Defaults to
+            ``100``.
+
+    Returns:
+        Frozen `UADC2Result` with excitation energies, spin-resolved normalized
+        singles amplitudes, ``singles_norm_sq``, ``<S^2>`` diagnostics, UMP2
+        ground-state energy, and optional ISR(1) transition dipoles and
+        oscillator strengths.
+
+    Raises:
+        ValueError: If inputs, orbital gaps, ``n_roots``, or ``n_frozen`` are
+            invalid.
+    """
+
+    n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+    n_req = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    max_it = _require_pos_int(max_iter, "max_iter")
+
+    uhf_res, ri_ints, orb_basis = _resolve_open_shell_inputs(
+        uhf,
+        integrals,
+        system=system,
+        basis=basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        uhf_config=uhf_config,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+    )
+    ctx = _OpenShellUADC2Context(uhf_res, ri_ints, n_frozen=n_frz)
+    if n_req > ctx.n_dim:
+        msg = f"n_roots ({n_req}) exceeds UADC(2) singles dimension ({ctx.n_dim})"
+        raise ValueError(msg)
+
+    n_guess = min(ctx.n_dim, max(n_req + 2, n_req))
+    ucis_init = run_ri_ucis(
+        uhf_res,
+        ri_ints,
+        n_roots=n_guess,
+        n_frozen=n_frz,
+        tol=min(tol_val, 1e-8),
+    )
+    vec_guesses = np.vstack(
+        [
+            ucis_init.amplitudes_alpha.reshape(n_guess, ctx.na1).T,
+            ucis_init.amplitudes_beta.reshape(n_guess, ctx.nb1).T,
+        ]
+    )
+    omega_guesses = np.empty(n_req, dtype=np.float64)
+    for k in range(n_req):
+        vk = vec_guesses[:, k]
+        ok = float(ucis_init.excitation_energies[k])
+        sig_k, _ = ctx.m_eff_matvec(vk, ok)
+        omega_guesses[k] = float(np.dot(vk, sig_k))
+
+    omega_guesses = np.sort(omega_guesses)
+    roots, x1_vecs, s2_norms, converged, iters = _solve_folded_adc2_roots(
+        ctx.m_eff_matvec,
+        ctx.diag_estimate(),
+        n_req,
+        omega_guesses,
+        vec_guesses,
+        ctx.d2_min,
+        tol=tol_val,
+        max_iter=max_it,
+    )
+    amps_a = np.ascontiguousarray(
+        x1_vecs[: ctx.na1, :].T.reshape(n_req, ctx.noa, ctx.nva), dtype=np.float64
+    )
+    amps_b = np.ascontiguousarray(
+        x1_vecs[ctx.na1 :, :].T.reshape(n_req, ctx.nob, ctx.nvb), dtype=np.float64
+    )
+    e_ev, wl_nm = _energies_to_ev_and_nm(roots)
+    delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
+
+    dip_ao = _resolve_dipole_ao(uhf_res.mo_coefficients_alpha.shape[0], orb_basis, dipole_ao)
+    if dip_ao is not None:
+        tdips = np.empty((n_req, 3), dtype=np.float64)
+        for k in range(n_req):
+            tdips[k] = ctx.isr1_transition_dipole(amps_a[k], amps_b[k], float(roots[k]), dip_ao)
+        osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
+    else:
+        tdips = None
+        osc = None
+
+    e_uhf = float(uhf_res.total_energy)
+    e_ump2_tot = e_uhf + ctx.e_ump2_corr
+    return UADC2Result(
+        excitation_energies=roots,
+        excitation_energies_ev=e_ev,
+        wavelengths_nm=wl_nm,
+        amplitudes_alpha=amps_a,
+        amplitudes_beta=amps_b,
+        singles_norm_sq=s2_norms,
+        transition_dipoles=tdips,
+        oscillator_strengths=osc,
+        delta_s_squared=delta_s2,
+        excited_s_squared=exc_s2,
+        reference_s_squared=float(uhf_res.s_squared),
+        converged=converged,
+        iterations=iters,
+        uhf_energy=e_uhf,
+        ump2_correlation_energy=ctx.e_ump2_corr,
+        ground_energy=e_ump2_tot,
+        excited_total_energies=e_ump2_tot + roots,
+        n_frozen=n_frz,
+        n_alpha_active=ctx.noa,
+        n_beta_active=ctx.nob,
+        n_virt_alpha=ctx.nva,
+        n_virt_beta=ctx.nvb,
+    )
