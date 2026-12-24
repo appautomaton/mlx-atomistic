@@ -770,7 +770,7 @@ def compute_nuclear_matrix(
         n_cb = n_cart(l_b)
         bytes_per_pp = max(
             1,
-            24 * n_tuv * max(1, n_atoms) + 16 * n_ca * n_cb * n_tuv,
+            24 * n_tuv * min(max(1, n_atoms), 64) + 16 * n_ca * n_cb * n_tuv,
         )
         max_pp = max(1, _NUC_SCRATCH_CAP_BYTES // bytes_per_pp)
         sp_idx = 0

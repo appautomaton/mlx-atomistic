@@ -25,13 +25,16 @@ from mlx_atomistic.qc._mp2_metal import (
     run_rimp2_mlx_fp32,
     run_rimp2_ozaki_metal,
 )
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
     _check_chunked_finite_and_symmetric,
+    build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
-from mlx_atomistic.qc.rhf import RHFResult
+from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf
 
 RIMP2Backend = Literal["cpu", "ozaki", "mlx_fp32"]
 
@@ -563,3 +566,75 @@ def run_rimp2(
         config=config,
         profile=None,
     )
+
+
+def run_ri_mp2(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    aux_basis: str | BasisSet | None = None,
+    aux_basis_mp2: str | BasisSet | None = None,
+    rhf_config: RHFConfig | None = None,
+    mp2_config: RIMP2Config | None = None,
+    point_charges: PointChargeField | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+) -> RIMP2Result:
+    """Build RI integrals and run closed-shell RI-MP2 with optional MM embedding.
+
+    Args:
+        system: Closed-shell `MolecularSystem` in Bohr.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            the bundled ``jkfit`` pairing for ``basis`` when omitted.
+        aux_basis_mp2: Optional MP2 auxiliary basis name or `BasisSet`. Reuses
+            ``aux_basis`` when omitted or identical.
+        rhf_config: Optional `RHFConfig` for the underlying RI-RHF step.
+        mp2_config: Optional `RIMP2Config` for the RI-MP2 correlation step.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue threshold for two-center RI metric factorization.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals. Defaults to ``1e-15``.
+
+    Returns:
+        Frozen `RIMP2Result` with opposite-spin, same-spin, correlation, and
+        total RI-MP2 energies.
+
+    Raises:
+        ValueError: If ``system`` is open-shell, any input is invalid, or the
+            underlying RI-RHF calculation fails to converge.
+        RuntimeError: If a GPU backend is requested on an unsupported host.
+    """
+
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if system.spin != 0 or system.n_electrons % 2 != 0:
+        msg = (
+            "closed-shell RI-MP2 requires spin == 0 and an even electron count, "
+            f"got spin={system.spin}, n_electrons={system.n_electrons}"
+        )
+        raise ValueError(msg)
+    integrals = build_ri_integrals(
+        system,
+        basis,
+        aux_basis=aux_basis,
+        aux_basis_mp2=aux_basis_mp2,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        point_charges=point_charges,
+    )
+    rhf = run_rhf(integrals, config=rhf_config)
+    if not rhf.converged:
+        msg = (
+            f"RI-RHF failed to converge in {rhf.iterations} iterations "
+            f"(max_diis_error={rhf.max_diis_error:.3e})"
+        )
+        raise ValueError(msg)
+    return run_rimp2(rhf, integrals, system=system, config=mp2_config)
