@@ -1565,10 +1565,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--prepared", type=Path, default=None)
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument(
+        "--no-out",
+        action="store_true",
+        help="Do not write pme-profile.json to disk.",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
+    if args.no_out and args.out_dir is not None:
+        parser.error("--no-out cannot be combined with --out-dir")
     if args.iterations <= 0:
         msg = "--iterations must be positive"
         raise SystemExit(msg)
@@ -1576,7 +1583,6 @@ def main(argv: list[str] | None = None) -> None:
         msg = "--warmups must be non-negative"
         raise SystemExit(msg)
 
-    raw_output_path = args.out_dir / "pme-profile.json"
     payload = build_payload(
         fixture_dir=args.fixture_dir,
         parity_report=args.parity_report,
@@ -1584,8 +1590,13 @@ def main(argv: list[str] | None = None) -> None:
         iterations=args.iterations,
         warmups=args.warmups,
     )
-    payload["raw_output_path"] = str(raw_output_path)
-    _write_payload(raw_output_path, payload)
+    if args.no_out:
+        payload["raw_output_path"] = None
+    else:
+        out_dir = DEFAULT_OUTPUT_DIR if args.out_dir is None else args.out_dir
+        raw_output_path = out_dir / "pme-profile.json"
+        payload["raw_output_path"] = str(raw_output_path)
+        _write_payload(raw_output_path, payload)
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

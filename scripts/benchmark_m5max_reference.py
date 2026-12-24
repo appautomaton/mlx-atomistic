@@ -989,6 +989,23 @@ def _load_openmm_benchmarks(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _stage_file_if_changed(source: Path, dest: Path) -> bool:
+    """Copy source to dest only when dest is absent, a symlink, or differs in bytes."""
+
+    if dest.is_symlink():
+        dest.unlink()
+    elif dest.is_file() and (
+        dest.resolve() == source.resolve()
+        or (
+            dest.stat().st_size == source.stat().st_size
+            and dest.read_bytes() == source.read_bytes()
+        )
+    ):
+        return False
+    shutil.copy2(source, dest)
+    return True
+
+
 def _execute_lammps_case(record: dict[str, Any]) -> dict[str, Any]:
     repo_root = _repo_root()
     probe = _probe_lammps()
@@ -1008,7 +1025,7 @@ def _execute_lammps_case(record: dict[str, Any]) -> dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     for relative in (record["input_script"], *record["dependencies"]):
         source = _resolve_repo_or_abs(Path(relative), repo_root)
-        shutil.copy2(source, work_dir / source.name)
+        _stage_file_if_changed(source, work_dir / source.name)
     screen_path = work_dir / "screen.txt"
     log_path = work_dir / "log.lammps"
     args = [
