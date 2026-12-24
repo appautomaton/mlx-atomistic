@@ -1,6 +1,7 @@
 """CPU geometry checks and opt-in execution gates for the real Metal backend."""
 
 import math
+import mmap
 from dataclasses import replace
 from fractions import Fraction
 from time import monotonic
@@ -362,9 +363,60 @@ def test_gpu_rejects_nonfinite_before_packing(ozaki_gpu, monkeypatch):
                 gemm(x, y, backend="gpu")
 
 
+def _aligned_matrix(rows, cols):
+    # An anonymous mapping starts at a page boundary on macOS.
+    return np.ndarray((rows, cols), dtype=np.float64, buffer=mmap.mmap(-1, rows * cols * 8))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("readonly_left", [False, True])
+@pytest.mark.parametrize("qc", [False, True])
+def test_mixed_gram_views_take_one_snapshot(ozaki_gpu, monkeypatch, readonly_left, qc):
+    from mlx_atomistic.qc._backend import qc_gemm
+
+    monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    writable = _aligned_matrix(64, 32)
+    writable.fill(1.0)
+    readonly = writable.view()
+    readonly.flags.writeable = False
+    left, right = (readonly, writable) if readonly_left else (writable, readonly)
+    scan = metal._scan
+    scans = []
+
+    def capture(values, column):
+        scans.append(values.shape)
+        return scan(values, column)
+
+    prefixes = metal._prefixes
+
+    def mutate_after_scan(*args):
+        # Both operands must use the same snapshot even after the caller writes.
+        result = prefixes(*args)
+        writable.fill(0.0)
+        return result
+
+    monkeypatch.setattr(metal, "_scan", capture)
+    monkeypatch.setattr(metal, "_prefixes", mutate_after_scan)
+    if qc:
+        result, info = qc_gemm(
+            left,
+            right,
+            op_b="T",
+            backend="ozaki",
+            pre_rounded=True,
+            allow_cpu_fallback_for_small=False,
+        )
+    else:
+        result, info = gemm(left, right.T, backend="gpu", return_info=True)
+    assert info.route == "gpu" and scans == [writable.shape]
+    assert np.all(result == 32.0)
+    assert not readonly.flags.writeable and writable.flags.writeable
+
+
 @pytest.mark.gpu
 def test_gpu_readonly_gram_borrows_one_panel(ozaki_gpu, monkeypatch):
-    a = np.ones((1024, 2048))
+    a = _aligned_matrix(1024, 2048)
+    a.fill(1.0)
     scan = metal._scan
     aliases = []
 
@@ -388,7 +440,8 @@ def test_gpu_readonly_gram_borrows_one_panel(ozaki_gpu, monkeypatch):
 @pytest.mark.gpu
 def test_gpu_borrowed_panel_lifetime_and_layout(ozaki_gpu, monkeypatch):
     monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
-    a = np.arange(64 * 32, dtype=np.float64).reshape(64, 32)
+    a = _aligned_matrix(64, 32)
+    a.flat = np.arange(a.size)
     a.flags.writeable = False
     for matrix in (a, a.T):
         bits, metadata, _, shared_bytes = metal._scan(matrix, column=False)

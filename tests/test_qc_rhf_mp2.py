@@ -850,17 +850,29 @@ def test_pyscf_reference_parity_alanine_dipeptide():
 @pytest.mark.gpu
 def test_ozaki_private_panels_preserve_caller_ownership(ozaki_gpu, monkeypatch):
     monkeypatch.setattr(ozaki_metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    scan = ozaki_metal._scan
+    borrowed = []
+
+    def capture(values, column):
+        scanned = scan(values, column)
+        # A private allocation may still require a copy on this Metal device.
+        borrowed.append(np.shares_memory(values, np.asarray(scanned[0])))
+        return scanned
+
+    monkeypatch.setattr(ozaki_metal, "_scan", capture)
     a = np.arange(64 * 64, dtype=np.float64).reshape(64, 64)
     original = a.copy()
     options = dict(op_b="T", backend="ozaki", allow_cpu_fallback_for_small=False)
     rounded, private = qc_gemm(a, a, **options)
     supplied, caller = qc_gemm(a, a, pre_rounded=True, **options)
     assert private.route == caller.route == "gpu"
-    assert caller.copy_bytes - private.copy_bytes == a.nbytes
+    assert len(borrowed) == 2 and not borrowed[1]
+    assert caller.copy_bytes - private.copy_bytes == (a.nbytes if borrowed[0] else 0)
     np.testing.assert_array_equal(rounded, supplied, strict=True)
 
     block = _mp2_metal._pack_ozaki_block(a, padded_m=64, depth=64, planes=16)
-    assert block.upload_bytes == 12 * len(a)  # Only the scan metadata remains.
+    assert len(borrowed) == 3
+    assert block.upload_bytes == 12 * len(a) + (0 if borrowed[2] else a.nbytes)
     assert a.flags.writeable
     np.testing.assert_array_equal(a, original)
 

@@ -1027,6 +1027,7 @@ def run_riump2_os_ozaki_metal(
                     denom_buf=denom_buf,
                     t_buf=t_buf,
                 )
+                del i_flat  # Release any exported MLX result before the next block.
         contract_reduce_s += time.perf_counter() - t_fb
 
     if not gpu_blocks_a:

@@ -130,3 +130,7 @@ def test_qc_ozaki_tail_budget(ozaki_gpu, target, budget):
         )
         assert info.route == "gpu"
         np.testing.assert_allclose(result, exact, rtol=0, atol=budget, strict=True)
+        # This tail distinguishes the requested input grids even if the raw
+        # dot would fit without pre-rounding and pass both error budgets.
+        tail = 2.0**-60
+        assert result[exact == tail].item() == (0.0 if target == 16 else tail)

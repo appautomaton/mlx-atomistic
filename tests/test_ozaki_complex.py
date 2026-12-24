@@ -178,6 +178,18 @@ def cpu_buffers(monkeypatch):
         yield
 
 
+def test_mixed_gram_views_never_attempt_borrowing(cpu_buffers, monkeypatch):
+    import mlx.core as mx
+
+    monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    monkeypatch.setattr(mx, "asarray", lambda *a, **kw: pytest.fail("borrowed writable storage"))
+    writable = np.eye(8)
+    readonly = writable.view()
+    readonly.flags.writeable = False
+    for a, b in ((readonly, writable), (writable, readonly)):
+        np.testing.assert_array_equal(gemm(a, b.T, backend="gpu"), writable)
+
+
 def test_readonly_word_import_falls_back_to_a_snapshot(cpu_buffers, monkeypatch):
     import mlx.core as mx
 
@@ -190,7 +202,8 @@ def test_readonly_word_import_falls_back_to_a_snapshot(cpu_buffers, monkeypatch)
 
     monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
     monkeypatch.setattr(mx, "asarray", reject_buffer)
-    a = np.eye(8)
+    a = np.empty(65, dtype=np.float64)[1:].reshape(8, 8)
+    a[:] = np.eye(8)
     a.flags.writeable = False
     result, info = gemm(a, a.T, backend="gpu", return_info=True)
     assert attempted == [a.nbytes]

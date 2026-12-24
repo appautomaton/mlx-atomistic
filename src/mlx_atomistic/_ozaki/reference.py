@@ -7,7 +7,7 @@ from functools import cache
 import numpy as np
 
 from .complex import Product, combine, contractions
-from .packing import ScaledRows, centered_residues, scale_rows, shared_transpose, validate_layout
+from .packing import ScaledRows, centered_residues, gram_source, scale_rows, validate_layout
 from .policy import (
     MAX_WORKSPACE,
     MODULI,
@@ -220,11 +220,11 @@ def gemm(
         if backend != "gpu" and op_b == "H" and right.dtype.kind == "c":
             right = np.conjugate(right)
             copies += right.nbytes
-        shared = backend == "gpu" and shared_transpose(left, right)
-        operands = (left,) if shared else (left, right)
+        gram = gram_source(left, right) if backend == "gpu" else None
+        operands = (gram,) if gram is not None else (left, right)
         copies += sum(x.size * dtype.itemsize for x in operands if x.dtype != dtype)
-        left = left.astype(dtype, copy=False)
-        right = left.T if shared else right.astype(dtype, copy=False)
+        left = operands[0].astype(dtype, copy=False)
+        right = left.T if gram is not None else right.astype(dtype, copy=False)
         certified = precision == "certified"
         if backend == "gpu":
             from .metal import metal_product

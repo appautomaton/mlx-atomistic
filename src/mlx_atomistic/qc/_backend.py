@@ -12,7 +12,7 @@ import numpy as np
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki import gemm as ozaki_gemm
 from mlx_atomistic._ozaki import metal as _ozaki_metal
-from mlx_atomistic._ozaki.packing import shared_transpose
+from mlx_atomistic._ozaki.packing import gram_source
 from mlx_atomistic._ozaki.policy import HEADROOM, MAX_WORKSPACE, Hardware, blas_provider
 from mlx_atomistic._ozaki.tiles import Geometry
 from mlx_atomistic.core import _bounded_metal_limit_bytes, _metal_working_set_bytes
@@ -244,7 +244,7 @@ def qc_gemm(
         result = np.asarray(left @ right, dtype=np.float64)
         return result, GemmInfo("blas", "below ozaki crossover", blas=blas_provider())
 
-    shared = shared_transpose(left, right)
+    gram = gram_source(left, right)
     max_width = max_width_for_ozaki(k, target_prefix=target_prefix)
 
     def prepare_rows(rows: np.ndarray) -> np.ndarray:
@@ -255,8 +255,8 @@ def qc_gemm(
         rounded.flags.writeable = False
         return rounded
 
-    lhs_arg = prepare_rows(left)
-    rhs_t_arg = lhs_arg if shared else prepare_rows(right.T)
+    lhs_arg = prepare_rows(gram if gram is not None else left)
+    rhs_t_arg = lhs_arg if gram is not None else prepare_rows(right.T)
     with mx.stream(mx.gpu):
         result, info = ozaki_gemm(
             lhs_arg,

@@ -11,7 +11,7 @@ from math import prod
 import numpy as np
 
 from .complex import Product, combine, contractions
-from .packing import pack_words, shared_transpose, squared_norm_bound
+from .packing import gram_source, pack_words, shared_transpose, squared_norm_bound
 from .policy import HEADROOM, MAX_WORKSPACE, MODULI, SLAB_K, Hardware, choose_prefix
 from .tiles import GROUP, TILE_K, TILE_M, TILE_N, Geometry, _padded
 from .workspace import input_usage, plan_workspace
@@ -589,9 +589,8 @@ def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
 
     if a.dtype != b.dtype or a.dtype.type not in (np.float64, np.complex128):
         raise TypeError("Metal panels require matching promoted binary64 operands")
-    left = _scan(a, False)
-    shared = shared_transpose(a, b)
-    inputs = (left,) if shared else (left, _scan(b, True))
+    gram = gram_source(a, b)
+    inputs = (_scan(gram, False),) if gram is not None else (_scan(a, False), _scan(b, True))
     mx.eval(*(metadata for _, metadata, _, _ in inputs))
     panels = []
     # Read only O(M + N) scan metadata. The word buffers stay resident across all tiles.
@@ -619,7 +618,7 @@ def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
                     shared_bytes=shared_bytes,
                 )
             )
-    if shared:
+    if gram is not None:
         panels += [replace(panel, column=True, conjugate=conjugate[1]) for panel in panels]
     if len(panels) == 2:
         return (tuple(panels),)
