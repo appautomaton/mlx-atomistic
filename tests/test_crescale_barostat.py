@@ -623,8 +623,8 @@ def test_crescale_extreme_pressure_overflow_raises_value_error():
 
 
 @pytest.mark.parametrize("mode", ["membrane", "anisotropic"])
-def test_crescale_triclinic_membrane_anisotropic_and_intermolecular_constraints(mode: str):
-    """Verify triclinic membrane/anisotropic C-rescale and intermolecular constraint projection."""
+def test_crescale_triclinic_membrane_anisotropic_and_constraint_molecule_guards(mode: str):
+    """Verify C-rescale fails closed on uncovered constraints and runs with molecular coverage."""
 
     H_tri = np.array(
         [
@@ -636,7 +636,6 @@ def test_crescale_triclinic_membrane_anisotropic_and_intermolecular_constraints(
     )
     cell = Cell.triclinic(H_tri)
     pos, vel, masses, term = _small_nonbonded_fluid(cell=cell, use_pme=True, n_grid=3, seed=19)
-    # Constrain bond (0, 1) while leaving molecule_ids=None (intermolecular constraint path).
     pos_np = np.asarray(pos, dtype=np.float32).copy()
     d01 = pos_np[1] - pos_np[0]
     target_length = float(np.linalg.norm(d01))
@@ -667,6 +666,44 @@ def test_crescale_triclinic_membrane_anisotropic_and_intermolecular_constraints(
         )
     )
 
+    # 1. Fail closed when constraints are present with molecule_ids=None.
+    with pytest.raises(ValueError, match="molecule_ids covering all constrained bonds"):
+        simulate_npt(
+            pos_np,
+            vel,
+            masses=masses,
+            cell=cell,
+            force_terms=(term,),
+            neighbor_manager=mgr,
+            constraints=constraints,
+            molecule_ids=None,
+            config=SimulationConfig(dt=0.002, steps=2, sample_interval=2, diagnostic_interval=2),
+            thermostat=LangevinThermostat(temperature=1.0, friction=1.0, seed=13),
+            barostat=barostat,
+        )
+
+    # 2. Fail closed when a constrained bond crosses two different molecule_ids.
+    n_atoms = int(pos_np.shape[0])
+    cross_mol_ids = np.arange(n_atoms, dtype=np.int32)
+    with pytest.raises(ValueError, match="molecule_ids covering all constrained bonds"):
+        simulate_npt(
+            pos_np,
+            vel,
+            masses=masses,
+            cell=cell,
+            force_terms=(term,),
+            neighbor_manager=mgr,
+            constraints=constraints,
+            molecule_ids=cross_mol_ids,
+            config=SimulationConfig(dt=0.002, steps=2, sample_interval=2, diagnostic_interval=2),
+            thermostat=LangevinThermostat(temperature=1.0, friction=1.0, seed=13),
+            barostat=barostat,
+        )
+
+    # 3. Valid molecular-constrained C-rescale NPT when molecule_ids covers the constrained dimer.
+    covered_mol_ids = np.concatenate(
+        [np.array([0, 0], dtype=np.int32), np.arange(1, n_atoms - 1, dtype=np.int32)]
+    )
     result = simulate_npt(
         pos_np,
         vel,
@@ -675,7 +712,7 @@ def test_crescale_triclinic_membrane_anisotropic_and_intermolecular_constraints(
         force_terms=(term,),
         neighbor_manager=mgr,
         constraints=constraints,
-        molecule_ids=None,
+        molecule_ids=covered_mol_ids,
         config=SimulationConfig(dt=0.002, steps=6, sample_interval=2, diagnostic_interval=2),
         thermostat=LangevinThermostat(temperature=1.0, friction=1.0, seed=13),
         barostat=barostat,

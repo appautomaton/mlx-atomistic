@@ -4794,7 +4794,8 @@ def simulate_npt(
     Raises:
         ValueError: If ``cell`` is ``None``, a force term rejects NPT, or
             `CRescaleBarostat` is paired with a force term lacking analytic
-            virial support.
+            virial support, active virtual sites, or constraints not covered by
+            ``molecule_ids``.
     """
 
     if cell is None:
@@ -4837,6 +4838,14 @@ def simulate_npt(
         dtype=initial_positions.dtype,
         constraints=constraints,
     )
+    if isinstance(barostat, CRescaleBarostat) and barostat_topology.constraint_projection_required:
+        msg = (
+            "CRescaleBarostat requires molecule_ids covering all constrained bonds "
+            "so intramolecular constraint virials cancel identically in the molecular "
+            "pressure tensor. Pass molecule_ids covering every constrained bond or "
+            "use MonteCarloBarostat."
+        )
+        raise ValueError(msg)
     molecule_labels = barostat_topology.molecule_labels
     molecule_count = barostat_topology.molecule_count
     reporters_tuple = _normalize_reporters(reporters)
