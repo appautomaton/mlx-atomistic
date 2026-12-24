@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from functools import cache
@@ -21,12 +22,19 @@ from mlx_atomistic._ozaki.policy import (
     choose_prefix,
 )
 from mlx_atomistic._ozaki.tiles import GROUP, TILE_K, _padded
-from mlx_atomistic.qc._backend import qc_gemm
+from mlx_atomistic.qc._backend import (
+    bounded_qc_allocator,
+    ensure_metal_fp32_available,
+    qc_gemm,
+)
 
 _MAX_REDUCE_GROUPS = 512
 _PACK_CAP_BYTES = 4 << 30
 _FP32_CAP_BYTES = 4 << 30
 _FP32_BATCH_BLOCKS = 2
+_COULOMB_DF64_SLAB_CAP_BYTES = 256 << 20
+_OZAKI_HALF_TRANSFORM_CAP_BYTES = 128 << 20
+_RI_B_CONTRACT_CAP_BYTES = 256 << 20
 
 _TRANSPOSE_PLANES_SOURCE = """
     threadgroup char tile[16][17];
@@ -274,6 +282,55 @@ _MP2_REDUCE_F32_SOURCE = _MP2_REDUCE_BODY_TEMPLATE.replace(
     "float2(data[idx1], 0.0f)",
 )
 
+_COULOMB_VAUX_DF64_SOURCE = """
+    threadgroup float2 s_buf[256];
+    const uint bp = uint(dims[0]);
+    const uint n_ao2 = uint(dims[1]);
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint p = threadgroup_position_in_grid.y;
+    if (p >= bp) {
+        return;
+    }
+    const size_t row_off = size_t(p) * size_t(n_ao2);
+    float2 acc = float2(0.0f, 0.0f);
+    for (uint idx = tid; idx < n_ao2; idx += 256u) {
+        const size_t pos = row_off + size_t(idx);
+        const float2 b_val = float2(b_hi[pos], b_lo[pos]);
+        const float2 d_val = float2(d_hi[size_t(idx)], d_lo[size_t(idx)]);
+        acc = df_add(acc, df_mul(b_val, d_val));
+    }
+    s_buf[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_buf[tid] = df_add(s_buf[tid], s_buf[tid + stride]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        v_hi[size_t(p)] = s_buf[0].x;
+        v_lo[size_t(p)] = s_buf[0].y;
+    }
+"""
+
+_COULOMB_J_DF64_SOURCE = """
+    const uint bp = uint(dims[0]);
+    const uint n_ao2 = uint(dims[1]);
+    const uint idx = thread_position_in_grid.x;
+    if (idx >= n_ao2) {
+        return;
+    }
+    float2 acc = float2(0.0f, 0.0f);
+    for (uint p = 0u; p < bp; ++p) {
+        const size_t pos = size_t(p) * size_t(n_ao2) + size_t(idx);
+        const float2 b_val = float2(b_hi[pos], b_lo[pos]);
+        const float2 v_val = float2(v_hi[size_t(p)], v_lo[size_t(p)]);
+        acc = df_add(acc, df_mul(b_val, v_val));
+    }
+    j_hi[size_t(idx)] = acc.x;
+    j_lo[size_t(idx)] = acc.y;
+"""
+
 
 _MPP_FP32_HEADER = """
 #include <metal_tensor>
@@ -383,6 +440,440 @@ def _mp2_reduce_f32_kernel():
         header=_DF_HEADER,
         source=_MP2_REDUCE_F32_SOURCE,
     )
+
+
+@cache
+def _coulomb_vaux_df64_kernel():
+    return mx.fast.metal_kernel(
+        name="qc_coulomb_vaux_df64",
+        input_names=["b_hi", "b_lo", "d_hi", "d_lo", "dims"],
+        output_names=["v_hi", "v_lo"],
+        header=_DF_HEADER,
+        source=_COULOMB_VAUX_DF64_SOURCE,
+    )
+
+
+@cache
+def _coulomb_j_df64_kernel():
+    return mx.fast.metal_kernel(
+        name="qc_coulomb_j_df64",
+        input_names=["b_hi", "b_lo", "v_hi", "v_lo", "dims"],
+        output_names=["j_hi", "j_lo"],
+        header=_DF_HEADER,
+        source=_COULOMB_J_DF64_SOURCE,
+    )
+
+
+def _split_f64_hi_lo(values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.ascontiguousarray(values, dtype=np.float64)
+    hi = arr.astype(np.float32)
+    lo = (arr - hi.astype(np.float64)).astype(np.float32)
+    return hi, lo
+
+
+def _gpu_coulomb_df64(
+    b_hi: mx.array,
+    b_lo: mx.array,
+    d_hi: mx.array,
+    d_lo: mx.array,
+    n_ao: int,
+) -> np.ndarray:
+    """Evaluate a double-float Coulomb slab ``(B @ d) @ B`` on Metal GPU.
+
+    Args:
+        b_hi: High float32 part of the auxiliary slab with shape
+            ``(bp, n_ao * n_ao)`` or ``(bp, n_ao, n_ao)``.
+        b_lo: Low float32 residual of the auxiliary slab matching ``b_hi``.
+        d_hi: High float32 part of the AO density with ``n_ao * n_ao`` elements.
+        d_lo: Low float32 residual of the AO density matching ``d_hi``.
+        n_ao: Number of atomic orbitals.
+
+    Returns:
+        Host float64 Coulomb slab contribution of shape ``(n_ao, n_ao)``.
+    """
+
+    bp = int(b_hi.shape[0])
+    n_ao2 = n_ao * n_ao
+    if bp == 0 or n_ao2 == 0:
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+    b_hi_2d = b_hi if b_hi.ndim == 2 else mx.reshape(b_hi, (bp, n_ao2))
+    b_lo_2d = b_lo if b_lo.ndim == 2 else mx.reshape(b_lo, (bp, n_ao2))
+    d_hi_1d = d_hi if d_hi.ndim == 1 else mx.reshape(d_hi, (n_ao2,))
+    d_lo_1d = d_lo if d_lo.ndim == 1 else mx.reshape(d_lo, (n_ao2,))
+    dims = mx.array([bp, n_ao2, 0, 0, 0, 0, 0, 0], dtype=mx.int32)
+    v_hi, v_lo = _coulomb_vaux_df64_kernel()(
+        inputs=[b_hi_2d, b_lo_2d, d_hi_1d, d_lo_1d, dims],
+        output_shapes=[(bp,), (bp,)],
+        output_dtypes=[mx.float32, mx.float32],
+        grid=(256, bp, 1),
+        threadgroup=(256, 1, 1),
+        stream=mx.gpu,
+    )
+    j_hi, j_lo = _coulomb_j_df64_kernel()(
+        inputs=[b_hi_2d, b_lo_2d, v_hi, v_lo, dims],
+        output_shapes=[(n_ao2,), (n_ao2,)],
+        output_dtypes=[mx.float32, mx.float32],
+        grid=(_padded(n_ao2, 256), 1, 1),
+        threadgroup=(256, 1, 1),
+        stream=mx.gpu,
+    )
+    mx.eval(j_hi, j_lo)
+    j_blk = (
+        np.asarray(j_hi, dtype=np.float32).astype(np.float64)
+        + np.asarray(j_lo, dtype=np.float32).astype(np.float64)
+    ).reshape(n_ao, n_ao)
+    del v_hi, v_lo, j_hi, j_lo
+    return j_blk
+
+
+def build_coulomb_metal_df64(
+    b_tensor: np.ndarray,
+    density: np.ndarray,
+) -> np.ndarray:
+    """Build the AO Coulomb matrix ``J`` in ~48-bit double-float on Metal.
+
+    Streams auxiliary slabs through ``qc_coulomb_vaux_df64`` and
+    ``qc_coulomb_j_df64`` within a 256 MiB scratch budget. Double-float
+    arithmetic provides ~48 bits of mantissa (~1e-14 relative accuracy) rather
+    than full 53-bit binary64. Exact power-of-two scaling keeps density and
+    auxiliary slabs in ``[0.5, 1.0)``, and slabs with extreme scale or wide
+    per-row dynamic range fall back to exact float64 CPU BLAS-2 to avoid
+    float32 overflow or subnormal underflow.
+
+    Args:
+        b_tensor: Three-center RI factor of shape ``(n_aux, n_ao, n_ao)``.
+        density: Symmetric AO density matrix of shape ``(n_ao, n_ao)``.
+
+    Returns:
+        Contiguous symmetric float64 Coulomb matrix of shape ``(n_ao, n_ao)``.
+
+    Raises:
+        RuntimeError: If an Apple Silicon Metal GPU is unavailable when Metal
+            execution is required.
+    """
+
+    n_aux, n_ao, _ = b_tensor.shape
+    if n_aux == 0 or n_ao == 0:
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+
+    d_flat = np.ascontiguousarray(density, dtype=np.float64).ravel()
+    with np.errstate(over="ignore", invalid="ignore"):
+        d_max = float(np.max(np.abs(d_flat)))
+    if d_max == 0.0:
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+    if not np.isfinite(d_max) or d_max > 1e150 or d_max < 1e-150:
+        with np.errstate(over="ignore", invalid="ignore"):
+            b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
+            v_aux = b_flat @ d_flat
+            coul = (v_aux @ b_flat).reshape(n_ao, n_ao)
+        return np.ascontiguousarray(0.5 * coul + 0.5 * coul.T, dtype=np.float64)
+
+    if not mx.metal.is_available():
+        msg = "build_coulomb_metal_df64 requires Apple Silicon Metal GPU"
+        raise RuntimeError(msg)
+
+    _, d_exp_raw = math.frexp(d_max)
+    d_exp = d_exp_raw
+    d_scaled = d_flat * math.ldexp(1.0, -d_exp) if d_exp != 0 else d_flat
+    d_hi_np, d_lo_np = _split_f64_hi_lo(d_scaled)
+
+    n_ao2 = n_ao * n_ao
+    bytes_per_p = max(1, 16 * n_ao2)
+    p_blk = max(1, min(n_aux, _COULOMB_DF64_SLAB_CAP_BYTES // bytes_per_p))
+    coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+
+    with bounded_qc_allocator(), mx.stream(mx.gpu):
+        d_hi = mx.array(d_hi_np, dtype=mx.float32)
+        d_lo = mx.array(d_lo_np, dtype=mx.float32)
+        mx.eval(d_hi, d_lo)
+        try:
+            for p0 in range(0, n_aux, p_blk):
+                p1 = min(n_aux, p0 + p_blk)
+                bp = p1 - p0
+                b_slab = b_tensor[p0:p1].reshape(bp, n_ao2)
+                with np.errstate(over="ignore", invalid="ignore"):
+                    row_max = np.max(np.abs(b_slab), axis=1)
+                    b_max = float(np.max(row_max))
+                if b_max == 0.0:
+                    continue
+                nz_rows = row_max > 0.0
+                row_min_nz = float(np.min(row_max[nz_rows])) if np.any(nz_rows) else b_max
+                if (
+                    not np.isfinite(b_max)
+                    or b_max > 1e150
+                    or b_max < 1e-150
+                    or row_min_nz < b_max * 1e-12
+                ):
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        v_cpu = b_slab @ d_flat
+                        coulomb += (v_cpu @ b_slab).reshape(n_ao, n_ao)
+                    continue
+                _, b_exp_raw = math.frexp(b_max)
+                b_exp = b_exp_raw
+                b_scaled = b_slab * math.ldexp(1.0, -b_exp) if b_exp != 0 else b_slab
+                b_hi_np, b_lo_np = _split_f64_hi_lo(b_scaled)
+                b_hi = mx.array(b_hi_np, dtype=mx.float32)
+                b_lo = mx.array(b_lo_np, dtype=mx.float32)
+                j_blk = _gpu_coulomb_df64(b_hi, b_lo, d_hi, d_lo, n_ao)
+                total_exp = 2 * b_exp + d_exp
+                if total_exp != 0:
+                    with np.errstate(over="ignore"):
+                        j_blk = np.ldexp(j_blk, total_exp)
+                if not np.all(np.isfinite(j_blk)):
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        v_cpu = b_slab @ d_flat
+                        j_blk = (v_cpu @ b_slab).reshape(n_ao, n_ao)
+                coulomb += j_blk
+                del b_scaled, b_hi, b_lo, b_hi_np, b_lo_np
+        finally:
+            del d_hi, d_lo
+
+    return np.ascontiguousarray(0.5 * coulomb + 0.5 * coulomb.T, dtype=np.float64)
+
+
+def _build_b_iap_ozaki(
+    b_tensor: np.ndarray,
+    c_occ: np.ndarray,
+    c_vir: np.ndarray,
+    *,
+    symmetrize_chunks: bool = False,
+    workspace: int = MAX_WORKSPACE,
+    target_prefix: Literal[16, 18] = 18,
+    min_dim: int = 256,
+    min_ops: int = 2**31,
+) -> np.ndarray:
+    """Transform AO three-center tensor into ``(n_occ, n_vir, n_aux)`` via Ozaki-II.
+
+    Args:
+        b_tensor: Three-center AO factor of shape ``(n_aux, n_ao, n_ao)``.
+        c_occ: Active occupied MO coefficients of shape ``(n_ao, n_occ)``.
+        c_vir: Active virtual MO coefficients of shape ``(n_ao, n_vir)``.
+        symmetrize_chunks: If ``True``, symmetrize each auxiliary slab over AO
+            indices before contraction.
+        workspace: Metal workspace cap in bytes for Ozaki-II GEMMs.
+        target_prefix: CRT modulus prefix target, ``16`` or ``18``.
+        min_dim: Minimum matrix dimension for Ozaki-II GPU dispatch.
+        min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II GPU dispatch.
+
+    Returns:
+        C-contiguous float64 array of shape ``(n_occ, n_vir, n_aux)``.
+    """
+
+    n_aux, n_ao, _ = b_tensor.shape
+    n_occ = int(c_occ.shape[1])
+    n_vir = int(c_vir.shape[1])
+    if n_occ == 0 or n_vir == 0 or n_aux == 0:
+        return np.empty((n_occ, n_vir, n_aux), dtype=np.float64, order="C")
+
+    b_iap = np.empty((n_occ, n_vir, n_aux), dtype=np.float64, order="C")
+    c_occ_c = np.ascontiguousarray(c_occ, dtype=np.float64)
+    c_vir_c = np.ascontiguousarray(c_vir, dtype=np.float64)
+    bytes_per_p = max(1, 8 * (n_ao * n_ao + 2 * n_ao * n_occ + n_occ * n_vir))
+    p_blk = max(1, min(n_aux, _OZAKI_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        b_blk = b_tensor[p0:p1]
+        if symmetrize_chunks:
+            b_blk = 0.5 * b_blk + 0.5 * b_blk.transpose(0, 2, 1)
+        b_2d = np.ascontiguousarray(b_blk, dtype=np.float64).reshape(bp * n_ao, n_ao)
+        tmp_2d, _ = qc_gemm(
+            b_2d,
+            c_occ_c,
+            op_a="N",
+            op_b="N",
+            backend="ozaki",
+            workspace=workspace,
+            target_prefix=target_prefix,
+            min_dim=min_dim,
+            min_ops=min_ops,
+        )
+        tmp_piu = np.ascontiguousarray(
+            tmp_2d.reshape(bp, n_ao, n_occ).transpose(0, 2, 1),
+            dtype=np.float64,
+        ).reshape(bp * n_occ, n_ao)
+        del tmp_2d
+        b_pia_2d, _ = qc_gemm(
+            tmp_piu,
+            c_vir_c,
+            op_a="N",
+            op_b="N",
+            backend="ozaki",
+            workspace=workspace,
+            target_prefix=target_prefix,
+            min_dim=min_dim,
+            min_ops=min_ops,
+        )
+        b_iap[:, :, p0:p1] = b_pia_2d.reshape(bp, n_occ, n_vir).transpose(1, 2, 0)
+        del b_2d, tmp_piu, b_pia_2d
+
+    return b_iap
+
+
+def contract_ri_b_metal(
+    projector: np.ndarray,
+    eri_2d: np.ndarray,
+    *,
+    precision: Literal["fp64", "fp32"] = "fp64",
+    workspace: int = MAX_WORKSPACE,
+    target_prefix: Literal[16, 18] = 18,
+    min_dim: int = 256,
+    min_ops: int = 2**31,
+) -> np.ndarray:
+    """Contract ``projector @ eri_2d`` on Metal GPU within bounded scratch caps.
+
+    Args:
+        projector: Metric inverse-square-root factor of shape
+            ``(n_eff, n_aux)``.
+        eri_2d: Flattened three-center ERI matrix of shape
+            ``(n_aux, n_ao * n_ao)``.
+        precision: Contraction precision, ``"fp64"`` (Apple10 Ozaki-II) or
+            ``"fp32"`` (exact IEEE-754 Metal FP32).
+        workspace: Metal workspace cap in bytes for Ozaki-II GEMMs.
+        target_prefix: CRT modulus prefix target for Ozaki-II, ``16`` or ``18``.
+        min_dim: Minimum matrix dimension for Ozaki-II GPU dispatch.
+        min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II GPU dispatch.
+
+    Returns:
+        Contiguous float64 array of shape ``(n_eff, n_ao * n_ao)``.
+
+    Raises:
+        ValueError: If ``precision`` or operand shapes are invalid.
+        RuntimeError: If the requested Metal GPU backend is unavailable.
+    """
+
+    if not isinstance(precision, str) or precision not in ("fp64", "fp32"):
+        msg = f"precision must be 'fp64' or 'fp32', got {precision!r}"
+        raise ValueError(msg)
+    proj = np.ascontiguousarray(projector, dtype=np.float64)
+    eri = np.asarray(eri_2d, dtype=np.float64)
+    if proj.ndim != 2 or eri.ndim != 2:
+        msg = f"contract_ri_b_metal expects 2D inputs, got {proj.shape} and {eri.shape}"
+        raise ValueError(msg)
+    n_eff, n_aux = proj.shape
+    n_aux_e, n_cols = eri.shape
+    if n_aux != n_aux_e:
+        msg = f"incompatible contraction shapes: {proj.shape} and {eri.shape}"
+        raise ValueError(msg)
+    if n_eff == 0 or n_aux == 0 or n_cols == 0:
+        return np.zeros((n_eff, n_cols), dtype=np.float64)
+
+    out = np.empty((n_eff, n_cols), dtype=np.float64, order="C")
+
+    if precision == "fp64":
+        col_blk = max(
+            1,
+            min(n_cols, _RI_B_CONTRACT_CAP_BYTES // max(1, 16 * (n_aux + n_eff))),
+        )
+        with bounded_qc_allocator():
+            for c0 in range(0, n_cols, col_blk):
+                c1 = min(n_cols, c0 + col_blk)
+                eri_chunk = np.ascontiguousarray(eri[:, c0:c1], dtype=np.float64)
+                prod, _ = qc_gemm(
+                    proj,
+                    eri_chunk,
+                    op_a="N",
+                    op_b="N",
+                    backend="ozaki",
+                    workspace=workspace,
+                    target_prefix=target_prefix,
+                    min_dim=min_dim,
+                    min_ops=min_ops,
+                )
+                out[:, c0:c1] = prod
+                del eri_chunk, prod
+        return out
+
+    ensure_metal_fp32_available()
+    with np.errstate(over="ignore", invalid="ignore"):
+        proj_max = float(np.max(np.abs(proj)))
+        eri_max = float(np.max(np.abs(eri)))
+    if proj_max == 0.0 or eri_max == 0.0:
+        return np.zeros((n_eff, n_cols), dtype=np.float64)
+    if not (
+        np.isfinite(proj_max)
+        and np.isfinite(eri_max)
+        and 1e-15 <= proj_max <= 1e15
+        and 1e-15 <= eri_max <= 1e15
+    ):
+        with np.errstate(over="ignore", invalid="ignore"):
+            return np.ascontiguousarray(proj @ eri, dtype=np.float64)
+    row_blk = max(1, min(n_eff, (128 << 20) // max(1, 4 * n_aux)))
+    col_blk = max(1, min(n_cols, (128 << 20) // max(1, 8 * (n_aux + row_blk))))
+
+    with bounded_qc_allocator(), mx.stream(mx.gpu):
+        use_mpp_hw = _supports_mpp_fp32()
+        for r0 in range(0, n_eff, row_blk):
+            r1 = min(n_eff, r0 + row_blk)
+            br = r1 - r0
+            with np.errstate(over="ignore", invalid="ignore"):
+                proj_f32 = np.ascontiguousarray(proj[r0:r1], dtype=np.float32)
+            proj_gpu = mx.array(proj_f32, dtype=mx.float32)
+            pm = _fp32_padded_extent(br) if (use_mpp_hw and br >= 64) else br
+            proj_pad_gpu: mx.array | None = None
+            if use_mpp_hw and br >= 64 and max(pm, n_aux, pm * n_aux) < 2**31:
+                proj_pad_gpu = (
+                    proj_gpu
+                    if pm == br
+                    else mx.pad(proj_gpu, [(0, pm - br), (0, 0)])
+                )
+                mx.eval(proj_pad_gpu)
+            else:
+                mx.eval(proj_gpu)
+            try:
+                for c0 in range(0, n_cols, col_blk):
+                    c1 = min(n_cols, c0 + col_blk)
+                    bc = c1 - c0
+                    with np.errstate(over="ignore", invalid="ignore"):
+                        eri_t_f32 = np.ascontiguousarray(eri[:, c0:c1].T, dtype=np.float32)
+                    eri_t_gpu = mx.array(eri_t_f32, dtype=mx.float32)
+                    pn = _fp32_padded_extent(bc) if (use_mpp_hw and bc >= 64) else bc
+                    can_mpp = (
+                        proj_pad_gpu is not None
+                        and bc >= 64
+                        and max(pm, pn, n_aux, pm * pn, pm * n_aux, pn * n_aux) < 2**31
+                    )
+                    if can_mpp:
+                        assert proj_pad_gpu is not None
+                        eri_pad_gpu = (
+                            eri_t_gpu
+                            if pn == bc
+                            else mx.pad(eri_t_gpu, [(0, pn - bc), (0, 0)])
+                        )
+                        rm = 128 if pm % 128 == 0 else 64
+                        dims = mx.array([pm, pn, n_aux, 0, 0, 0, 0, 0], dtype=mx.int32)
+                        (prod_pad,) = _mpp_fp32_kernel(rm)(
+                            inputs=[proj_pad_gpu, eri_pad_gpu, dims],
+                            output_shapes=[(pm, pn)],
+                            output_dtypes=[mx.float32],
+                            grid=(128 * (pn // 64), pm // rm, 1),
+                            threadgroup=GROUP,
+                            stream=mx.gpu,
+                        )
+                        prod_gpu = prod_pad if (pm == br and pn == bc) else prod_pad[:br, :bc]
+                        mx.eval(prod_gpu)
+                        out[r0:r1, c0:c1] = np.asarray(prod_gpu, dtype=np.float32).astype(
+                            np.float64
+                        )
+                        del eri_pad_gpu, prod_pad, prod_gpu
+                    else:
+                        prod_gpu = _mp2_gpu_matmul_fp32(
+                            proj_gpu,
+                            mx.swapaxes(eri_t_gpu, 0, 1),
+                        )
+                        mx.eval(prod_gpu)
+                        out[r0:r1, c0:c1] = np.asarray(prod_gpu, dtype=np.float32).astype(
+                            np.float64
+                        )
+                        del prod_gpu
+                    del eri_t_gpu, eri_t_f32
+            finally:
+                if proj_pad_gpu is not None and proj_pad_gpu is not proj_gpu:
+                    del proj_pad_gpu
+                del proj_gpu, proj_f32
+
+    return out
 
 
 def _split_f64_to_df_gpu(values: np.ndarray) -> mx.array:
@@ -543,7 +1034,7 @@ def _pack_ozaki_block(
 
 def _transpose_ozaki_planes(lhs: mx.array) -> mx.array:
     planes, padded_m, depth = lhs.shape
-    dims = mx.array([planes, padded_m, depth], dtype=mx.int32)
+    dims = mx.array([planes, padded_m, depth, 0, 0, 0, 0, 0], dtype=mx.int32)
     (rhs,) = _transpose_planes_kernel()(
         inputs=[lhs, dims],
         output_shapes=[(planes, depth, padded_m)],
@@ -1013,7 +1504,7 @@ def run_rimp2_mlx_fp32(
                     b_i_gpu, pm = b_gpu_stripe[ib]
                     if use_mpp and _mpp_fits_int32(pm, pn):
                         rm = 128 if pm % 128 == 0 else 64
-                        dims = mx.array([pm, pn, n_aux], dtype=mx.int32)
+                        dims = mx.array([pm, pn, n_aux, 0, 0, 0, 0, 0], dtype=mx.int32)
                         (i_flat,) = _mpp_fp32_kernel(rm)(
                             inputs=[b_i_gpu, b_j_gpu, dims],
                             output_shapes=[(pm, pn)],
@@ -1137,7 +1628,7 @@ def warmup_mp2_metal_kernels(*, include_ozaki: bool = True) -> None:
             a64 = mx.zeros((64, 64), dtype=mx.float32)
             a128 = mx.zeros((128, 64), dtype=mx.float32)
             (c64,) = _mpp_fp32_kernel(64)(
-                inputs=[a64, a64, mx.array([64, 64, 64], dtype=mx.int32)],
+                inputs=[a64, a64, mx.array([64, 64, 64, 0, 0, 0, 0, 0], dtype=mx.int32)],
                 output_shapes=[(64, 64)],
                 output_dtypes=[mx.float32],
                 grid=(128, 1, 1),
@@ -1145,7 +1636,7 @@ def warmup_mp2_metal_kernels(*, include_ozaki: bool = True) -> None:
                 stream=mx.gpu,
             )
             (c128,) = _mpp_fp32_kernel(128)(
-                inputs=[a128, a64, mx.array([128, 64, 64], dtype=mx.int32)],
+                inputs=[a128, a64, mx.array([128, 64, 64, 0, 0, 0, 0, 0], dtype=mx.int32)],
                 output_shapes=[(128, 64)],
                 output_dtypes=[mx.float32],
                 grid=(128, 1, 1),

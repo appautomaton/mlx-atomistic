@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Literal
 
+import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic.qc import _dispatch
+from mlx_atomistic.qc._backend import ensure_ozaki_available
 from mlx_atomistic.qc._eri_metal import can_use_metal_eri_3c, compute_eri_3c_metal
 from mlx_atomistic.qc._gto_kernels import (
     compute_eri_2c_matrix,
@@ -16,6 +21,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._mp2_metal import contract_ri_b_metal
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import (
     PointChargeField,
@@ -128,17 +134,35 @@ def _validate_nonneg_real(value: object, name: str) -> float:
     return out
 
 
+def _fp32_contraction_operands_safe(proj: np.ndarray, eri: np.ndarray) -> bool:
+    """Return True when both contraction operands sit safely in normal float32 range."""
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        proj_max = float(np.max(np.abs(proj))) if proj.size else 0.0
+        eri_max = float(np.max(np.abs(eri))) if eri.size else 0.0
+    return (
+        np.isfinite(proj_max)
+        and np.isfinite(eri_max)
+        and 1e-15 <= proj_max <= 1e15
+        and 1e-15 <= eri_max <= 1e15
+    )
+
+
 def build_ri_b_tensor(
     metric_2c: np.ndarray,
     eri_3c: np.ndarray,
     *,
     lindep: float = 1e-12,
+    backend: Literal["auto", "cpu", "metal"] = "auto",
+    precision: Literal["fp64", "fp32"] = "fp64",
 ) -> np.ndarray:
     """Build the three-center RI factor ``B = J^{-1/2} (P|mu nu)`` in float64.
 
     Uses lower Cholesky factorization and a triangular solve as the fast path.
     Falls back to symmetric eigendecomposition when ``metric_2c`` is indefinite,
-    singular, or ill-conditioned relative to ``lindep``.
+    singular, or ill-conditioned relative to ``lindep``. When Metal GPU
+    contraction is enabled and conditioning guards pass, accelerates the
+    projector contraction on Metal GPU.
 
     Args:
         metric_2c: Symmetric two-center metric of shape ``(n_aux, n_aux)``.
@@ -146,17 +170,33 @@ def build_ri_b_tensor(
             ``(n_aux, n_ao, n_ao)`` with symmetric ``(n_ao, n_ao)`` slices.
         lindep: Eigenvalue cutoff used by the eigendecomposition fallback and
             Cholesky conditioning guard. Defaults to ``1e-12``.
+        backend: Execution backend for the RI projector contraction, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
+        precision: Contraction precision, ``"fp64"`` or ``"fp32"``. Defaults to
+            ``"fp64"``.
 
     Returns:
         Contiguous float64 array ``B`` with shape ``(n_aux_eff, n_ao, n_ao)``.
 
     Raises:
         ValueError: If inputs have invalid shapes, non-finite values, asymmetry
-            above ``1e-10``, negative ``lindep``, or no eigenvalues above
-            ``lindep``.
+            above ``1e-10``, negative ``lindep``, invalid ``backend`` or
+            ``precision``, or no eigenvalues above ``lindep``.
+        RuntimeError: If ``backend="metal"`` is requested when an Apple Silicon
+            Metal GPU (or Apple10 Ozaki-II for ``precision="fp64"``) is
+            unavailable.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
+    if not isinstance(backend, str) or backend not in ("auto", "cpu", "metal"):
+        msg = f"backend must be 'auto', 'cpu', or 'metal', got {backend!r}"
+        raise ValueError(msg)
+    if not isinstance(precision, str) or precision not in ("fp64", "fp32"):
+        msg = f"precision must be 'fp64' or 'fp32', got {precision!r}"
+        raise ValueError(msg)
+    if backend == "metal" and not mx.metal.is_available():
+        msg = "build_ri_b_tensor backend='metal' requires Apple Silicon Metal GPU"
+        raise RuntimeError(msg)
 
     j2c = _as_real_f64_contiguous(metric_2c, "metric_2c")
     eri = _as_real_f64_contiguous(eri_3c, "eri_3c")
@@ -176,8 +216,31 @@ def build_ri_b_tensor(
     j2c_sym = _symmetrize_matrix(j2c)
     eri_2d = eri.reshape(n_aux, n_ao * n_ao)
 
+    ozaki_ok = False
+    use_metal = False
+    if backend == "metal":
+        if precision == "fp64":
+            ensure_ozaki_available(workspace=MAX_WORKSPACE)
+            ozaki_ok = True
+        else:
+            ozaki_ok = _dispatch._auto_host(MAX_WORKSPACE) is not None
+        use_metal = True
+    elif backend == "auto":
+        if (
+            os.environ.get("MLX_ATOMISTIC_DEVICE", "").strip().lower() != "cpu"
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+            and n_aux * n_ao * n_ao >= 1_000_000
+        ):
+            ozaki_ok = _dispatch._auto_host(MAX_WORKSPACE) is not None
+            use_metal = ozaki_ok if precision == "fp64" else True
+    ozaki_min_dim = 0 if backend == "metal" else 256
+    ozaki_min_ops = 0 if backend == "metal" else 2**31
+
     with np.errstate(over="ignore", invalid="ignore"):
         anorm = float(np.max(np.sum(np.abs(j2c_sym), axis=0)))
+        eri_max = float(np.max(np.abs(eri_2d))) if eri_2d.size else 0.0
+    eri_fp32_ok = np.isfinite(eri_max) and 1e-15 <= eri_max <= 1e15
     use_eigh = (
         not np.isfinite(anorm)
         or anorm <= 0.0
@@ -206,13 +269,62 @@ def build_ri_b_tensor(
             ):
                 use_eigh = True
             else:
-                with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-                    b_2d = scipy.linalg.solve_triangular(
-                        chol,
-                        eri_2d,
-                        lower=True,
-                        check_finite=False,
+                if use_metal:
+                    use_chol_inv_fp32 = precision == "fp32" and rcond >= 1e-3 and eri_fp32_ok
+                    ozaki_chol_worth = (
+                        n_aux >= ozaki_min_dim
+                        and 2 * n_aux * n_aux * (n_ao * n_ao) >= ozaki_min_ops
                     )
+                    # Keep backend="auto", precision="fp64" Cholesky on backward-stable
+                    # solve_triangular. Reserve explicit L^{-1} @ E via Ozaki for
+                    # well-conditioned explicit backend="metal" requests.
+                    use_chol_inv_fp64 = (
+                        backend == "metal"
+                        and ozaki_ok
+                        and ozaki_chol_worth
+                        and rcond >= 1e-4
+                        and (precision == "fp64" or not use_chol_inv_fp32)
+                    )
+                    if use_chol_inv_fp32 or use_chol_inv_fp64:
+                        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                            chol_inv = scipy.linalg.solve_triangular(
+                                chol,
+                                np.eye(n_aux, dtype=np.float64),
+                                lower=True,
+                                check_finite=False,
+                            )
+                        if np.all(np.isfinite(chol_inv)):
+                            fp32_ready = use_chol_inv_fp32 and _fp32_contraction_operands_safe(
+                                chol_inv, eri_2d
+                            )
+                            fp64_ready = (
+                                not fp32_ready
+                                and backend == "metal"
+                                and ozaki_ok
+                                and ozaki_chol_worth
+                                and rcond >= 1e-4
+                            )
+                            if fp32_ready or fp64_ready:
+                                contract_prec: Literal["fp64", "fp32"] = (
+                                    "fp32" if fp32_ready else "fp64"
+                                )
+                                b_2d = contract_ri_b_metal(
+                                    chol_inv,
+                                    eri_2d,
+                                    precision=contract_prec,
+                                    min_dim=ozaki_min_dim,
+                                    min_ops=ozaki_min_ops,
+                                )
+                                if not np.all(np.isfinite(b_2d)):
+                                    b_2d = None
+                if b_2d is None:
+                    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+                        b_2d = scipy.linalg.solve_triangular(
+                            chol,
+                            eri_2d,
+                            lower=True,
+                            check_finite=False,
+                        )
                 if not np.all(np.isfinite(b_2d)):
                     use_eigh = True
                     b_2d = None
@@ -228,9 +340,32 @@ def build_ri_b_tensor(
             msg = f"all metric_2c eigenvalues fall at or below lindep={lindep_val:.3e}"
             raise ValueError(msg)
         with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            inv_sqrt = 1.0 / np.sqrt(evals[keep])
+            evals_kept = evals[keep]
+            inv_sqrt = 1.0 / np.sqrt(evals_kept)
             projector = inv_sqrt[:, None] * evecs[:, keep].T
-            b_2d = projector @ eri_2d
+            if use_metal:
+                eval_ratio = float(np.min(evals_kept) / np.max(evals_kept))
+                if (
+                    precision == "fp32"
+                    and np.isfinite(eval_ratio)
+                    and eval_ratio >= 1e-3
+                    and _fp32_contraction_operands_safe(projector, eri_2d)
+                ):
+                    b_2d = contract_ri_b_metal(projector, eri_2d, precision="fp32")
+                    if not np.all(np.isfinite(b_2d)):
+                        b_2d = projector @ eri_2d
+                elif ozaki_ok:
+                    b_2d = contract_ri_b_metal(
+                        projector,
+                        eri_2d,
+                        precision="fp64",
+                        min_dim=ozaki_min_dim,
+                        min_ops=ozaki_min_ops,
+                    )
+                else:
+                    b_2d = projector @ eri_2d
+            else:
+                b_2d = projector @ eri_2d
 
     b_tensor = np.ascontiguousarray(b_2d.reshape(-1, n_ao, n_ao), dtype=np.float64)
     if not np.all(np.isfinite(b_tensor)):
@@ -795,10 +930,10 @@ def build_ri_integrals(
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
-    if eri_precision not in ("fp64", "fp32"):
+    if not isinstance(eri_precision, str) or eri_precision not in ("fp64", "fp32"):
         msg = f"eri_precision must be 'fp64' or 'fp32', got {eri_precision!r}"
         raise ValueError(msg)
-    if eri_backend not in ("auto", "cpu", "metal"):
+    if not isinstance(eri_backend, str) or eri_backend not in ("auto", "cpu", "metal"):
         msg = f"eri_backend must be 'auto', 'cpu', or 'metal', got {eri_backend!r}"
         raise ValueError(msg)
 
@@ -881,11 +1016,32 @@ def build_ri_integrals(
         system.n_electrons,
     )
 
+    gpu_default = (
+        os.environ.get("MLX_ATOMISTIC_DEVICE", "").strip().lower() != "cpu"
+        and mx.metal.is_available()
+        and mx.default_device() == mx.gpu
+    )
+
+    def _resolve_b_opts(
+        used_fp32: bool,
+    ) -> tuple[Literal["auto", "cpu", "metal"], Literal["fp64", "fp32"]]:
+        if not gpu_default or eri_backend == "cpu":
+            return "cpu", "fp64"
+        if used_fp32:
+            return eri_backend, "fp32"
+        if eri_backend == "metal":
+            return (
+                "metal" if _dispatch._auto_host(MAX_WORKSPACE) is not None else "cpu",
+                "fp64",
+            )
+        return "auto", "fp64"
+
     used_fp32_scf = (
         eri_precision == "fp32"
         and eri_backend != "cpu"
         and can_use_metal_eri_3c(orb_basis, scf_aux)
     )
+    b_backend_scf, b_prec_scf = _resolve_b_opts(used_fp32_scf)
     j2c_scf = compute_eri_2c_matrix(scf_aux)
     eri3c_scf = compute_eri_3c(
         orb_basis,
@@ -895,7 +1051,13 @@ def build_ri_integrals(
         precision=eri_precision,
         backend=eri_backend,
     )
-    b_tensor = build_ri_b_tensor(j2c_scf, eri3c_scf, lindep=lindep_val)
+    b_tensor = build_ri_b_tensor(
+        j2c_scf,
+        eri3c_scf,
+        lindep=lindep_val,
+        backend=b_backend_scf,
+        precision=b_prec_scf,
+    )
     b_tensor.setflags(write=False)
     del j2c_scf, eri3c_scf
 
@@ -907,6 +1069,7 @@ def build_ri_integrals(
             and eri_backend != "cpu"
             and can_use_metal_eri_3c(orb_basis, mp2_aux)
         )
+        b_backend_mp2, b_prec_mp2 = _resolve_b_opts(used_fp32_mp2)
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
         eri3c_mp2 = compute_eri_3c(
             orb_basis,
@@ -916,7 +1079,13 @@ def build_ri_integrals(
             precision=eri_precision,
             backend=eri_backend,
         )
-        b_tensor_mp2 = build_ri_b_tensor(j2c_mp2, eri3c_mp2, lindep=lindep_val)
+        b_tensor_mp2 = build_ri_b_tensor(
+            j2c_mp2,
+            eri3c_mp2,
+            lindep=lindep_val,
+            backend=b_backend_mp2,
+            precision=b_prec_mp2,
+        )
         b_tensor_mp2.setflags(write=False)
         del j2c_mp2, eri3c_mp2
 

@@ -49,7 +49,7 @@ from mlx_atomistic.qc._gto_kernels import (
 from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent, _mpp_fp32_kernel
 from mlx_atomistic.qc._spherical import cart_to_sph_matrix, n_cart
 from mlx_atomistic.qc.basis import BasisSet
-from mlx_atomistic.qc.integrals import _as_real_f64_contiguous
+from mlx_atomistic.qc.integrals import _as_real_f64_contiguous, _validate_nonneg_real
 
 GradBackend = Literal["auto", "cpu", "metal"]
 
@@ -462,6 +462,7 @@ def compute_eri_3c_for_grad(
     aux_basis: BasisSet,
     *,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
     precision: Literal["fp64", "fp32"] = "fp64",
     backend: GradBackend = "cpu",
 ) -> np.ndarray:
@@ -478,6 +479,8 @@ def compute_eri_3c_for_grad(
         aux_basis: Auxiliary `BasisSet` instance.
         pair_screen_tol: Primitive-pair screening tolerance. Defaults to
             ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold used on
+            the Metal FP32 path. Defaults to ``1e-12``.
         precision: Integral precision, ``"fp64"`` or ``"fp32"``.
         backend: Execution backend selector, ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"cpu"``.
@@ -487,7 +490,8 @@ def compute_eri_3c_for_grad(
         ``(n_aux, n_ao, n_ao)``.
 
     Raises:
-        ValueError: If ``backend`` or ``precision`` is invalid.
+        ValueError: If ``backend``, ``precision``, or ``schwarz_tol`` is
+            invalid.
         RuntimeError: If ``backend="metal"`` is requested without an available
             Apple Silicon Metal GPU.
     """
@@ -495,6 +499,7 @@ def compute_eri_3c_for_grad(
     from mlx_atomistic.qc.integrals import compute_eri_3c
 
     backend_val = validate_grad_backend(backend)
+    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
     if precision not in ("fp64", "fp32"):
         msg = f"precision must be 'fp64' or 'fp32', got {precision!r}"
         raise ValueError(msg)
@@ -507,6 +512,7 @@ def compute_eri_3c_for_grad(
                 basis,
                 aux_basis,
                 pair_screen_tol=pair_screen_tol,
+                schwarz_tol=schwarz_val,
                 precision="fp32",
                 require_default_gpu=False,
             )
@@ -514,6 +520,7 @@ def compute_eri_3c_for_grad(
         basis,
         aux_basis,
         pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_val,
         precision=precision,
         backend=backend_val,
     )
@@ -589,7 +596,7 @@ def _exchange_slab_k_gpu(
     b_slab_gpu: mx.array,
     m_unit_gpu: mx.array,
     *,
-    exch_scratch_cap: int = _CPHF_EXCH_SCRATCH_CAP_BYTES,
+    exch_scratch_cap: int | None = None,
 ) -> mx.array | np.ndarray:
     """Compute full exchange ``sum_Q B_Q @ M @ B_Q`` over a GPU ``B`` slab.
 
@@ -598,9 +605,24 @@ def _exchange_slab_k_gpu(
     float64 array accumulated across sub-slabs when chunking is required.
     """
 
+    if exch_scratch_cap is None:
+        cap = _CPHF_EXCH_SCRATCH_CAP_BYTES
+    else:
+        if isinstance(exch_scratch_cap, bool) or not isinstance(
+            exch_scratch_cap, (int, np.integer)
+        ):
+            msg = (
+                "exch_scratch_cap must be a positive integer or None, "
+                f"got {exch_scratch_cap!r}"
+            )
+            raise ValueError(msg)
+        cap = int(exch_scratch_cap)
+        if cap < 1:
+            msg = f"exch_scratch_cap must be at least 1, got {cap}"
+            raise ValueError(msg)
     bp = int(b_slab_gpu.shape[0])
     n_ao = int(b_slab_gpu.shape[1])
-    sub_bp = max(1, min(bp, exch_scratch_cap // max(1, 4 * n_ao * n_ao)))
+    sub_bp = max(1, min(bp, cap // max(1, 4 * n_ao * n_ao)))
 
     if sub_bp >= bp:
         b_2d = mx.contiguous(b_slab_gpu.reshape(bp * n_ao, n_ao))

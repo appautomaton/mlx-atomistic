@@ -19,6 +19,7 @@ from mlx_atomistic.qc._backend import (
     round_rows_for_ozaki,
 )
 from mlx_atomistic.qc._dispatch import plan_auto_correlation, resident_factor_bytes
+from mlx_atomistic.qc._mp2_metal import _build_b_iap_ozaki
 from mlx_atomistic.qc._ump2_metal import (
     _build_spin_b_iap_metal,
     run_rimp2_mlx_fp32,
@@ -813,16 +814,47 @@ def run_riump2(
     gemm_infos: list[GemmInfo] = []
 
     if cfg.backend != "mlx_fp32":
-        b_iap_a = (
-            _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
-            if need_alpha_b
-            else None
-        )
-        b_iap_b = (
-            _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
-            if need_beta_b
-            else None
-        )
+        if cfg.backend == "ozaki" and (need_alpha_b or need_beta_b):
+            with bounded_qc_allocator():
+                b_iap_a = (
+                    _build_b_iap_ozaki(
+                        resolved_b,
+                        c_occ_a,
+                        c_vir_a,
+                        symmetrize_chunks=symmetrize_chunks,
+                        workspace=cfg.ozaki_workspace_bytes,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        min_dim=cfg.ozaki_min_dim,
+                        min_ops=cfg.ozaki_min_ops,
+                    )
+                    if need_alpha_b
+                    else None
+                )
+                b_iap_b = (
+                    _build_b_iap_ozaki(
+                        resolved_b,
+                        c_occ_b,
+                        c_vir_b,
+                        symmetrize_chunks=symmetrize_chunks,
+                        workspace=cfg.ozaki_workspace_bytes,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        min_dim=cfg.ozaki_min_dim,
+                        min_ops=cfg.ozaki_min_ops,
+                    )
+                    if need_beta_b
+                    else None
+                )
+        else:
+            b_iap_a = (
+                _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
+                if need_alpha_b
+                else None
+            )
+            b_iap_b = (
+                _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
+                if need_beta_b
+                else None
+            )
 
         if cfg.backend == "auto":
             host, block = plan_auto_correlation(
@@ -1178,6 +1210,9 @@ def run_ri_ump2(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
 ) -> RIUMP2Result:
     """Build RI integrals and run open-shell RI-UMP2 with optional MM embedding.
 
@@ -1198,6 +1233,18 @@ def run_ri_ump2(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `build_ri_integrals`. Defaults to ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``. Follows `build_ri_integrals`: when
+            ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+            Metal ERIs require ``mx.default_device() == mx.gpu`` and fall back
+            to float64 CPU otherwise, whereas point-charge embedding streams
+            directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
+            unavailable.
 
     Returns:
         Frozen `RIUMP2Result` with spin-resolved correlation and total energies.
@@ -1220,6 +1267,9 @@ def run_ri_ump2(
         spherical=spherical,
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
         point_charges=point_charges,
     )
     uhf = run_uhf(integrals, spin=system.spin, config=uhf_config)

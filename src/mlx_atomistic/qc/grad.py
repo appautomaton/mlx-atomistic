@@ -108,6 +108,10 @@ _FORCE_TERM_METHODS: dict[str, Literal["rhf", "rimp2", "uhf", "riump2"]] = {
     "riump2": "riump2",
     "ri-ump2": "riump2",
 }
+_DEFAULT_SCHWARZ_TOL: float = 1e-12
+
+EriPrecision = Literal["fp64", "fp32"]
+EriBackend = Literal["auto", "cpu", "metal"]
 
 
 def _require_finite_real_scalar(value: object, name: str) -> float:
@@ -211,6 +215,133 @@ def _merge_grad_backend_request(
         )
         raise ValueError(msg)
     return req if req != "auto" else cfg
+
+
+def _validate_optional_eri_precision(
+    value: object,
+    name: str = "eri_precision",
+) -> EriPrecision | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ("fp64", "fp32"):
+        msg = f"{name} must be 'fp64', 'fp32', or None, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _validate_optional_eri_backend(
+    value: object,
+    name: str = "eri_backend",
+) -> EriBackend | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ("auto", "cpu", "metal"):
+        msg = f"{name} must be 'auto', 'cpu', 'metal', or None, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _validate_optional_nonneg_real(
+    value: object,
+    name: str,
+) -> float | None:
+    if value is None:
+        return None
+    return _validate_nonneg_real(value, name)
+
+
+def _merge_schwarz_tol(
+    schwarz_tol: object,
+    config_schwarz_tol: float | None,
+) -> float:
+    req = _validate_optional_nonneg_real(schwarz_tol, "schwarz_tol")
+    cfg = _validate_optional_nonneg_real(config_schwarz_tol, "grad_config.schwarz_tol")
+    if req is not None and cfg is not None and req != cfg:
+        msg = (
+            f"schwarz_tol={req!r} conflicts with grad_config.schwarz_tol={cfg!r}, "
+            "set only one or pass matching values"
+        )
+        raise ValueError(msg)
+    if req is not None:
+        return req
+    if cfg is not None:
+        return cfg
+    return _DEFAULT_SCHWARZ_TOL
+
+
+def _merge_eri_precision_request(
+    eri_precision: object,
+    config_eri_precision: EriPrecision | None,
+) -> EriPrecision | None:
+    req = _validate_optional_eri_precision(eri_precision, "eri_precision")
+    cfg = _validate_optional_eri_precision(config_eri_precision, "grad_config.eri_precision")
+    if req is not None and cfg is not None and req != cfg:
+        msg = (
+            f"eri_precision={req!r} conflicts with grad_config.eri_precision={cfg!r}, "
+            "set only one or pass matching values"
+        )
+        raise ValueError(msg)
+    return req if req is not None else cfg
+
+
+def _merge_eri_backend_request(
+    eri_backend: object,
+    config_eri_backend: EriBackend | None,
+) -> EriBackend | None:
+    req = _validate_optional_eri_backend(eri_backend, "eri_backend")
+    cfg = _validate_optional_eri_backend(config_eri_backend, "grad_config.eri_backend")
+    if req is not None and cfg is not None and req != cfg:
+        msg = (
+            f"eri_backend={req!r} conflicts with grad_config.eri_backend={cfg!r}, "
+            "set only one or pass matching values"
+        )
+        raise ValueError(msg)
+    return req if req is not None else cfg
+
+
+def _resolve_grad_eri_options(
+    resolved_backend: Literal["cpu", "metal"],
+    *,
+    eri_backend: EriBackend | None,
+    eri_precision: EriPrecision | None,
+    integrals_eri_precision: EriPrecision | None = None,
+) -> tuple[Literal["cpu", "metal"], EriPrecision]:
+    """Resolve effective ERI backend and precision from resolved gradient backend and overrides."""
+
+    if integrals_eri_precision is not None:
+        if eri_precision is not None and eri_precision != integrals_eri_precision:
+            msg = (
+                f"eri_precision={eri_precision!r} conflicts with prebuilt "
+                f"integrals.eri_precision={integrals_eri_precision!r}"
+            )
+            raise ValueError(msg)
+        eri_precision_eff: EriPrecision = integrals_eri_precision
+        if eri_backend == "metal":
+            if not mx.metal.is_available():
+                msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
+                raise RuntimeError(msg)
+            eri_backend_eff: Literal["cpu", "metal"] = "metal"
+        elif eri_backend == "cpu" or integrals_eri_precision == "fp64":
+            eri_backend_eff = "cpu"
+        else:
+            eri_backend_eff = resolved_backend
+        return eri_backend_eff, eri_precision_eff
+
+    if eri_backend is None or eri_backend == "auto":
+        eri_backend_eff = resolved_backend
+    elif eri_backend == "metal":
+        if not mx.metal.is_available():
+            msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
+        eri_backend_eff = "metal"
+    else:
+        eri_backend_eff = "cpu"
+
+    if eri_precision is None:
+        eri_precision_eff = "fp32" if eri_backend_eff == "metal" else "fp64"
+    else:
+        eri_precision_eff = eri_precision
+    return eri_backend_eff, eri_precision_eff
 
 
 def _expected_nuclear_repulsion(
@@ -406,12 +537,39 @@ class RHFGradientConfig:
     Attributes:
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+            gradient backend.
     """
 
     backend: GradBackend = "auto"
+    schwarz_tol: float | None = None
+    eri_precision: EriPrecision | None = None
+    eri_backend: EriBackend | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
+        object.__setattr__(
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
+        )
+        object.__setattr__(
+            self,
+            "eri_precision",
+            _validate_optional_eri_precision(self.eri_precision, "eri_precision"),
+        )
+        object.__setattr__(
+            self,
+            "eri_backend",
+            _validate_optional_eri_backend(self.eri_backend, "eri_backend"),
+        )
 
 
 @dataclass(frozen=True)
@@ -421,12 +579,39 @@ class UHFGradientConfig:
     Attributes:
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+            gradient backend.
     """
 
     backend: GradBackend = "auto"
+    schwarz_tol: float | None = None
+    eri_precision: EriPrecision | None = None
+    eri_backend: EriBackend | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
+        object.__setattr__(
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
+        )
+        object.__setattr__(
+            self,
+            "eri_precision",
+            _validate_optional_eri_precision(self.eri_precision, "eri_precision"),
+        )
+        object.__setattr__(
+            self,
+            "eri_backend",
+            _validate_optional_eri_backend(self.eri_backend, "eri_backend"),
+        )
 
 
 @dataclass(frozen=True)
@@ -440,11 +625,23 @@ class RIMP2GradientConfig:
             iterations. Defaults to ``100``.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+            gradient backend.
     """
 
     cphf_tol: float = 1e-11
     cphf_max_iter: int = 100
     backend: GradBackend = "auto"
+    schwarz_tol: float | None = None
+    eri_precision: EriPrecision | None = None
+    eri_backend: EriBackend | None = None
 
     def __post_init__(self) -> None:
         tol = _require_pos_float(self.cphf_tol, "cphf_tol")
@@ -455,6 +652,21 @@ class RIMP2GradientConfig:
         object.__setattr__(self, "cphf_tol", tol)
         object.__setattr__(self, "cphf_max_iter", max_iter)
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
+        object.__setattr__(
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
+        )
+        object.__setattr__(
+            self,
+            "eri_precision",
+            _validate_optional_eri_precision(self.eri_precision, "eri_precision"),
+        )
+        object.__setattr__(
+            self,
+            "eri_backend",
+            _validate_optional_eri_backend(self.eri_backend, "eri_backend"),
+        )
 
 
 @dataclass(frozen=True)
@@ -468,11 +680,23 @@ class RIUMP2GradientConfig:
             ``100``.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+            gradient backend.
     """
 
     cphf_tol: float = 1e-11
     cphf_max_iter: int = 100
     backend: GradBackend = "auto"
+    schwarz_tol: float | None = None
+    eri_precision: EriPrecision | None = None
+    eri_backend: EriBackend | None = None
 
     def __post_init__(self) -> None:
         tol = _require_pos_float(self.cphf_tol, "cphf_tol")
@@ -483,6 +707,21 @@ class RIUMP2GradientConfig:
         object.__setattr__(self, "cphf_tol", tol)
         object.__setattr__(self, "cphf_max_iter", max_iter)
         object.__setattr__(self, "backend", validate_grad_backend(self.backend))
+        object.__setattr__(
+            self,
+            "schwarz_tol",
+            _validate_optional_nonneg_real(self.schwarz_tol, "schwarz_tol"),
+        )
+        object.__setattr__(
+            self,
+            "eri_precision",
+            _validate_optional_eri_precision(self.eri_precision, "eri_precision"),
+        )
+        object.__setattr__(
+            self,
+            "eri_backend",
+            _validate_optional_eri_backend(self.eri_backend, "eri_backend"),
+        )
 
 
 @dataclass(frozen=True)
@@ -2116,6 +2355,9 @@ def run_rhf_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float | None = None,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
 ) -> RHFGradientResult:
     """Compute the analytical nuclear gradient for closed-shell RI-RHF.
@@ -2139,7 +2381,7 @@ def run_rhf_gradient(
             ``density_tol=1e-10``, ``grad_tol=1e-10``) so Pulay stationarity
             holds cleanly.
         grad_config: Optional `RHFGradientConfig` selecting the execution
-            backend.
+            backend and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding. When provided, returns both QM nuclear and
             MM point-charge gradients.
@@ -2149,6 +2391,17 @@ def run_rhf_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -2159,10 +2412,11 @@ def run_rhf_gradient(
 
     Raises:
         ValueError: If inputs are invalid, ``system`` is open-shell,
-            ``point_charges`` conflicts with ``integrals``, ``rhf_result`` is
+            ``point_charges`` conflicts with ``integrals``, direct ERI or
+            backend options conflict with ``grad_config``, ``rhf_result`` is
             unconverged or mismatched, or SCF fails to converge.
-        RuntimeError: If ``backend="metal"`` is requested without an available
-            Apple Silicon Metal GPU.
+        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+            requested without an available Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -2180,6 +2434,18 @@ def run_rhf_gradient(
         backend,
         None if grad_config is None else grad_config.backend,
     )
+    schwarz_val = _merge_schwarz_tol(
+        schwarz_tol,
+        None if grad_config is None else grad_config.schwarz_tol,
+    )
+    eri_precision_req = _merge_eri_precision_request(
+        eri_precision,
+        None if grad_config is None else grad_config.eri_precision,
+    )
+    eri_backend_req = _merge_eri_backend_request(
+        eri_backend,
+        None if grad_config is None else grad_config.eri_backend,
+    )
     pc_field = _validate_point_charges_for_integrals(point_charges, integrals)
 
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
@@ -2194,9 +2460,14 @@ def run_rhf_gradient(
         n_ao=orb_basis.n_ao,
         n_aux=scf_aux.n_ao,
     )
-    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
-    eri_precision_eff: Literal["fp64", "fp32"] = (
-        "fp32" if resolved_backend == "metal" else "fp64"
+    eri_backend_eff, eri_precision_eff = _resolve_grad_eri_options(
+        resolved_backend,
+        eri_backend=eri_backend_req,
+        eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
+    )
+    actual_eri_precision: EriPrecision = (
+        "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -2222,6 +2493,7 @@ def run_rhf_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -2260,7 +2532,7 @@ def run_rhf_gradient(
             object.__setattr__(ints_local, "n_electrons", n_elec)
             object.__setattr__(ints_local, "b_tensor_mp2", None)
             object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", eri_precision_eff)
+            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
             rhf = run_rhf(ints_local, config=cfg)
             if not rhf.converged:
@@ -2289,6 +2561,7 @@ def run_rhf_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -2387,6 +2660,9 @@ def run_rimp2_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float | None = None,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
 ) -> RIMP2GradientResult:
     """Compute the analytical nuclear gradient for closed-shell RI-MP2.
@@ -2414,7 +2690,8 @@ def run_rimp2_gradient(
         mp2_config: Optional `RIMP2Config` supplying ``frozen_core`` or
             ``n_frozen``.
         grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
-            Z-vector tolerance, iteration limit, and backend.
+            Z-vector tolerance, iteration limit, execution backend, and
+            three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
@@ -2423,6 +2700,17 @@ def run_rimp2_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -2433,11 +2721,12 @@ def run_rimp2_gradient(
 
     Raises:
         ValueError: If inputs are invalid, ``system`` is open-shell,
-            ``point_charges`` conflicts with ``integrals``, frozen-core
+            ``point_charges`` conflicts with ``integrals``, direct ERI or
+            backend options conflict with ``grad_config``, frozen-core
             configuration is invalid, orbitals are degenerate across the
             frozen/active or HOMO/LUMO gap, or SCF fails to converge.
-        RuntimeError: If ``backend="metal"`` is requested without an available
-            Apple Silicon Metal GPU.
+        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+            requested without an available Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -2462,6 +2751,9 @@ def run_rimp2_gradient(
     m_cfg = RIMP2Config() if mp2_config is None else mp2_config
     g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
     backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
+    schwarz_val = _merge_schwarz_tol(schwarz_tol, g_cfg.schwarz_tol)
+    eri_precision_req = _merge_eri_precision_request(eri_precision, g_cfg.eri_precision)
+    eri_backend_req = _merge_eri_backend_request(eri_backend, g_cfg.eri_backend)
 
     orb_basis, scf_aux, mp2_aux_opt = _resolve_bases_for_gradient(
         system,
@@ -2483,9 +2775,14 @@ def run_rimp2_gradient(
         n_ao=orb_basis.n_ao,
         n_aux=max(scf_aux.n_ao, mp2_aux.n_ao),
     )
-    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
-    eri_precision_eff: Literal["fp64", "fp32"] = (
-        "fp32" if resolved_backend == "metal" else "fp64"
+    eri_backend_eff, eri_precision_eff = _resolve_grad_eri_options(
+        resolved_backend,
+        eri_backend=eri_backend_req,
+        eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
+    )
+    actual_eri_precision: EriPrecision = (
+        "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
 
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
@@ -2513,6 +2810,7 @@ def run_rimp2_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -2551,7 +2849,7 @@ def run_rimp2_gradient(
             object.__setattr__(ints_local, "n_electrons", n_elec)
             object.__setattr__(ints_local, "b_tensor_mp2", None)
             object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", eri_precision_eff)
+            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
             rhf = run_rhf(ints_local, config=cfg)
             if not rhf.converged:
@@ -2580,6 +2878,7 @@ def run_rimp2_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -2720,6 +3019,7 @@ def run_rimp2_gradient(
                     orb_basis,
                     mp2_aux,
                     pair_screen_tol=screen_tol,
+                    schwarz_tol=schwarz_val,
                     precision=eri_precision_eff,
                     backend=eri_backend_eff,
                 )
@@ -2728,6 +3028,7 @@ def run_rimp2_gradient(
                 orb_basis,
                 mp2_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -2759,6 +3060,7 @@ def run_rimp2_gradient(
                         orb_basis,
                         mp2_aux,
                         pair_screen_tol=screen_tol,
+                        schwarz_tol=schwarz_val,
                         precision=eri_precision_eff,
                         backend=eri_backend_eff,
                     )
@@ -3078,6 +3380,9 @@ def run_uhf_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float | None = None,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
 ) -> UHFGradientResult:
     """Compute the analytical nuclear gradient for open-shell RI-UHF.
@@ -3103,7 +3408,7 @@ def run_uhf_gradient(
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
         grad_config: Optional `UHFGradientConfig` selecting the execution
-            backend.
+            backend and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
@@ -3112,6 +3417,17 @@ def run_uhf_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -3122,10 +3438,11 @@ def run_uhf_gradient(
 
     Raises:
         ValueError: If inputs are invalid, ``point_charges`` conflicts with
-            ``integrals``, ``uhf_result`` is unconverged or mismatched, or SCF
-            fails to converge.
-        RuntimeError: If ``backend="metal"`` is requested without an available
-            Apple Silicon Metal GPU.
+            ``integrals``, direct ERI or backend options conflict with
+            ``grad_config``, ``uhf_result`` is unconverged or mismatched, or
+            SCF fails to converge.
+        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+            requested without an available Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -3143,6 +3460,18 @@ def run_uhf_gradient(
         backend,
         None if grad_config is None else grad_config.backend,
     )
+    schwarz_val = _merge_schwarz_tol(
+        schwarz_tol,
+        None if grad_config is None else grad_config.schwarz_tol,
+    )
+    eri_precision_req = _merge_eri_precision_request(
+        eri_precision,
+        None if grad_config is None else grad_config.eri_precision,
+    )
+    eri_backend_req = _merge_eri_backend_request(
+        eri_backend,
+        None if grad_config is None else grad_config.eri_backend,
+    )
     pc_field = _validate_point_charges_for_integrals(point_charges, integrals)
 
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
@@ -3158,9 +3487,14 @@ def run_uhf_gradient(
         n_ao=orb_basis.n_ao,
         n_aux=scf_aux.n_ao,
     )
-    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
-    eri_precision_eff: Literal["fp64", "fp32"] = (
-        "fp32" if resolved_backend == "metal" else "fp64"
+    eri_backend_eff, eri_precision_eff = _resolve_grad_eri_options(
+        resolved_backend,
+        eri_backend=eri_backend_req,
+        eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
+    )
+    actual_eri_precision: EriPrecision = (
+        "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -3186,6 +3520,7 @@ def run_uhf_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -3224,7 +3559,7 @@ def run_uhf_gradient(
             object.__setattr__(ints_local, "n_electrons", n_elec)
             object.__setattr__(ints_local, "b_tensor_mp2", None)
             object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", eri_precision_eff)
+            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
             uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
             if not uhf.converged:
@@ -3253,6 +3588,7 @@ def run_uhf_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -3368,6 +3704,9 @@ def run_riump2_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float | None = None,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
 ) -> RIUMP2GradientResult:
     """Compute the analytical nuclear gradient for open-shell RI-UMP2.
@@ -3396,8 +3735,8 @@ def run_riump2_gradient(
         ump2_config: Optional `RIUMP2Config` supplying ``frozen_core`` or
             ``n_frozen``.
         grad_config: Optional `RIUMP2GradientConfig` controlling the coupled
-            spin-separated CPHF Z-vector tolerance, iteration limit, and
-            backend.
+            spin-separated CPHF Z-vector tolerance, iteration limit, execution
+            backend, and three-center ERI options.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
@@ -3406,6 +3745,17 @@ def run_riump2_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -3416,11 +3766,12 @@ def run_riump2_gradient(
 
     Raises:
         ValueError: If inputs are invalid, ``point_charges`` conflicts with
-            ``integrals``, frozen-core configuration is invalid, orbitals are
+            ``integrals``, direct ERI or backend options conflict with
+            ``grad_config``, frozen-core configuration is invalid, orbitals are
             degenerate across frozen/active or HOMO/LUMO gaps, or SCF fails to
             converge.
-        RuntimeError: If ``backend="metal"`` is requested without an available
-            Apple Silicon Metal GPU.
+        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+            requested without an available Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -3445,6 +3796,9 @@ def run_riump2_gradient(
     m_cfg = RIUMP2Config() if ump2_config is None else ump2_config
     g_cfg = RIUMP2GradientConfig() if grad_config is None else grad_config
     backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
+    schwarz_val = _merge_schwarz_tol(schwarz_tol, g_cfg.schwarz_tol)
+    eri_precision_req = _merge_eri_precision_request(eri_precision, g_cfg.eri_precision)
+    eri_backend_req = _merge_eri_backend_request(eri_backend, g_cfg.eri_backend)
 
     orb_basis, scf_aux, mp2_aux_opt = _resolve_bases_for_gradient(
         system,
@@ -3467,9 +3821,14 @@ def run_riump2_gradient(
         n_ao=orb_basis.n_ao,
         n_aux=max(scf_aux.n_ao, mp2_aux.n_ao),
     )
-    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
-    eri_precision_eff: Literal["fp64", "fp32"] = (
-        "fp32" if resolved_backend == "metal" else "fp64"
+    eri_backend_eff, eri_precision_eff = _resolve_grad_eri_options(
+        resolved_backend,
+        eri_backend=eri_backend_req,
+        eri_precision=eri_precision_req,
+        integrals_eri_precision=None if integrals is None else integrals.eri_precision,
+    )
+    actual_eri_precision: EriPrecision = (
+        "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
 
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
@@ -3496,6 +3855,7 @@ def run_riump2_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -3534,7 +3894,7 @@ def run_riump2_gradient(
             object.__setattr__(ints_local, "n_electrons", n_elec)
             object.__setattr__(ints_local, "b_tensor_mp2", None)
             object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", eri_precision_eff)
+            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
             uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
             if not uhf.converged:
@@ -3563,6 +3923,7 @@ def run_riump2_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -3787,6 +4148,7 @@ def run_riump2_gradient(
                     orb_basis,
                     mp2_aux,
                     pair_screen_tol=screen_tol,
+                    schwarz_tol=schwarz_val,
                     precision=eri_precision_eff,
                     backend=eri_backend_eff,
                 )
@@ -3795,6 +4157,7 @@ def run_riump2_gradient(
                 orb_basis,
                 mp2_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -3826,6 +4189,7 @@ def run_riump2_gradient(
                         orb_basis,
                         mp2_aux,
                         pair_screen_tol=screen_tol,
+                        schwarz_tol=schwarz_val,
                         precision=eri_precision_eff,
                         backend=eri_backend_eff,
                     )
@@ -4393,6 +4757,9 @@ class QCForceTerm:
         point_charges: PointChargeField | None = None,
         lindep: float = 1e-12,
         pair_screen_tol: float = 1e-15,
+        schwarz_tol: float | None = None,
+        eri_precision: EriPrecision | None = None,
+        eri_backend: EriBackend | None = None,
         backend: GradBackend = "auto",
         name: str = "qc",
     ) -> None:
@@ -4431,15 +4798,25 @@ class QCForceTerm:
             lindep: Auxiliary metric eigenvalue threshold. Defaults to ``1e-12``.
             pair_screen_tol: Three-center pair screening threshold. Defaults to
                 ``1e-15``.
+            schwarz_tol: Optional Cauchy-Schwarz shell-triple screening
+                threshold for Metal FP32 three-center ERIs. When ``None``,
+                defaults to ``1e-12``.
+            eri_precision: Optional three-center ERI precision override,
+                ``"fp64"`` or ``"fp32"``. When ``None``, derives ``"fp32"`` on
+                Metal and ``"fp64"`` on CPU.
+            eri_backend: Optional three-center ERI backend override, ``"auto"``,
+                ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+                gradient backend.
             backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
                 or ``"metal"``. Defaults to ``"auto"``.
             name: Force-term label for diagnostics. Defaults to ``"qc"``.
 
         Raises:
             ValueError: If any chemical, basis, unit, embedding, or solver
-                parameter is invalid.
-            RuntimeError: If ``backend="metal"`` is requested without an
-                available Apple Silicon Metal GPU.
+                parameter is invalid, or if direct ERI or backend options
+                conflict with ``grad_config``.
+            RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+                requested without an available Apple Silicon Metal GPU.
         """
 
         if not isinstance(basis, str):
@@ -4549,8 +4926,23 @@ class QCForceTerm:
             backend,
             None if grad_config is None else grad_config.backend,
         )
+        schwarz_val = _merge_schwarz_tol(
+            schwarz_tol,
+            None if grad_config is None else grad_config.schwarz_tol,
+        )
+        eri_precision_req = _merge_eri_precision_request(
+            eri_precision,
+            None if grad_config is None else grad_config.eri_precision,
+        )
+        eri_backend_req = _merge_eri_backend_request(
+            eri_backend,
+            None if grad_config is None else grad_config.eri_backend,
+        )
         if backend_req == "metal" and not mx.metal.is_available():
             msg = "Metal GPU gradient backend requires Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
+        if eri_backend_req == "metal" and not mx.metal.is_available():
+            msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
             raise RuntimeError(msg)
 
         # Validate elements, charge, spin, and basis coverage upfront on a dummy line geometry.
@@ -4608,6 +5000,9 @@ class QCForceTerm:
         self.point_charges = point_charges
         self.lindep = lindep_val
         self.pair_screen_tol = screen_tol
+        self.schwarz_tol = schwarz_val
+        self.eri_precision: EriPrecision | None = eri_precision_req
+        self.eri_backend: EriBackend | None = eri_backend_req
         self.backend: GradBackend = backend_req
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
@@ -4638,7 +5033,8 @@ class QCForceTerm:
             ValueError: If ``cell is not None``, ``positions`` or
                 ``point_charges`` are invalid, or SCF fails to converge.
             RuntimeError: If RI-MP2 or RI-UMP2 CPHF fails to converge, or if
-                ``backend="metal"`` is requested without a Metal GPU.
+                ``backend="metal"`` or ``eri_backend="metal"`` is requested
+                without a Metal GPU.
         """
 
         if cell is not None:
@@ -4672,11 +5068,19 @@ class QCForceTerm:
                 self.basis,
                 aux_basis=self.aux_basis,
                 rhf_config=self.rhf_config,
-                grad_config=RHFGradientConfig(backend=self.backend),
+                grad_config=RHFGradientConfig(
+                    backend=self.backend,
+                    schwarz_tol=self.schwarz_tol,
+                    eri_precision=self.eri_precision,
+                    eri_backend=self.eri_backend,
+                ),
                 point_charges=active_pc,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                schwarz_tol=self.schwarz_tol,
+                eri_precision=self.eri_precision,
+                eri_backend=self.eri_backend,
                 backend=self.backend,
             )
             energy_out = res_rhf.total_energy * self._energy_scale
@@ -4684,7 +5088,12 @@ class QCForceTerm:
             mm_forces_raw = res_rhf.mm_forces
         elif self.method == "rimp2":
             if self.grad_config is None:
-                r_gcfg = RIMP2GradientConfig(backend=self.backend)
+                r_gcfg = RIMP2GradientConfig(
+                    backend=self.backend,
+                    schwarz_tol=self.schwarz_tol,
+                    eri_precision=self.eri_precision,
+                    eri_backend=self.eri_backend,
+                )
             else:
                 assert isinstance(
                     self.grad_config, (RIMP2GradientConfig, RIUMP2GradientConfig)
@@ -4693,6 +5102,9 @@ class QCForceTerm:
                     cphf_tol=self.grad_config.cphf_tol,
                     cphf_max_iter=self.grad_config.cphf_max_iter,
                     backend=self.backend,
+                    schwarz_tol=self.schwarz_tol,
+                    eri_precision=self.eri_precision,
+                    eri_backend=self.eri_backend,
                 )
             res_mp2 = run_rimp2_gradient(
                 system,
@@ -4706,6 +5118,9 @@ class QCForceTerm:
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                schwarz_tol=self.schwarz_tol,
+                eri_precision=self.eri_precision,
+                eri_backend=self.eri_backend,
                 backend=self.backend,
             )
             if not res_mp2.cphf_converged:
@@ -4723,11 +5138,19 @@ class QCForceTerm:
                 self.basis,
                 aux_basis=self.aux_basis,
                 uhf_config=self.uhf_config,
-                grad_config=UHFGradientConfig(backend=self.backend),
+                grad_config=UHFGradientConfig(
+                    backend=self.backend,
+                    schwarz_tol=self.schwarz_tol,
+                    eri_precision=self.eri_precision,
+                    eri_backend=self.eri_backend,
+                ),
                 point_charges=active_pc,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                schwarz_tol=self.schwarz_tol,
+                eri_precision=self.eri_precision,
+                eri_backend=self.eri_backend,
                 backend=self.backend,
             )
             energy_out = res_uhf.total_energy * self._energy_scale
@@ -4735,7 +5158,12 @@ class QCForceTerm:
             mm_forces_raw = res_uhf.mm_forces
         else:
             if self.grad_config is None:
-                u_gcfg = RIUMP2GradientConfig(backend=self.backend)
+                u_gcfg = RIUMP2GradientConfig(
+                    backend=self.backend,
+                    schwarz_tol=self.schwarz_tol,
+                    eri_precision=self.eri_precision,
+                    eri_backend=self.eri_backend,
+                )
             else:
                 assert isinstance(
                     self.grad_config, (RIMP2GradientConfig, RIUMP2GradientConfig)
@@ -4744,6 +5172,9 @@ class QCForceTerm:
                     cphf_tol=self.grad_config.cphf_tol,
                     cphf_max_iter=self.grad_config.cphf_max_iter,
                     backend=self.backend,
+                    schwarz_tol=self.schwarz_tol,
+                    eri_precision=self.eri_precision,
+                    eri_backend=self.eri_backend,
                 )
             res_ump2 = run_riump2_gradient(
                 system,
@@ -4757,6 +5188,9 @@ class QCForceTerm:
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                schwarz_tol=self.schwarz_tol,
+                eri_precision=self.eri_precision,
+                eri_backend=self.eri_backend,
                 backend=self.backend,
             )
             if not res_ump2.cphf_converged:
@@ -4807,7 +5241,9 @@ class QCForceTerm:
         Raises:
             ValueError: If ``cell is not None``, ``positions`` shape or values
                 are invalid, or SCF fails to converge.
-            RuntimeError: If RI-MP2 or RI-UMP2 CPHF fails to converge.
+            RuntimeError: If RI-MP2 or RI-UMP2 CPHF fails to converge, or if
+                ``backend="metal"`` or ``eri_backend="metal"`` is requested
+                without a Metal GPU.
         """
 
         _ = pairs

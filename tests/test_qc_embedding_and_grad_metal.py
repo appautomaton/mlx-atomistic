@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import re
 
@@ -11,8 +12,10 @@ import pytest
 
 import mlx_atomistic.qc._embedding_metal as _emb_metal_mod
 import mlx_atomistic.qc._grad_metal as _grad_metal_mod
+import mlx_atomistic.qc.excited as _excited_mod
 import mlx_atomistic.qc.excited_grad as _excited_grad_mod
 import mlx_atomistic.qc.grad as _grad_mod
+import mlx_atomistic.qc.integrals as _integrals_mod
 from mlx_atomistic.qc import (
     BasisSet,
     BasisShell,
@@ -35,7 +38,12 @@ from mlx_atomistic.qc import (
     load_basis,
     run_rhf,
     run_rhf_gradient,
+    run_ri_adc2,
+    run_ri_cis,
+    run_ri_cis_d,
     run_ri_cis_gradient,
+    run_ri_uadc2,
+    run_ri_ucis,
     run_rimp2_gradient,
     run_riump2_gradient,
     run_uhf,
@@ -304,6 +312,607 @@ def test_embedding_and_grad_auto_routing(monkeypatch: pytest.MonkeyPatch) -> Non
         resolve_grad_backend("metal", n_ao=10, n_aux=10)
 
 
+def test_grad_and_force_term_eri_option_validation_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CPU-only ERI option validation, conflict checks, and forwarding."""
+
+    # Verify _exchange_slab_k_gpu resolves _CPHF_EXCH_SCRATCH_CAP_BYTES at call time.
+    sig = inspect.signature(_grad_metal_mod._exchange_slab_k_gpu)
+    assert sig.parameters["exch_scratch_cap"].default is None
+
+    h2o = _sys_from_atoms(_H2O_ANGSTROM)
+    ch2 = _sys_from_atoms(_CH2_TRIPLET_ANGSTROM, spin=2)
+    orb = load_basis(h2o, "sto-3g")
+    aux = load_basis(h2o, "def2-svp-jkfit")
+
+    # 1. compute_eri_3c_for_grad validates and forwards schwarz_tol on CPU and Metal paths.
+    for bad_tol in (-1e-12, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="schwarz_tol"):
+            compute_eri_3c_for_grad(orb, aux, schwarz_tol=bad_tol, backend="cpu")  # type: ignore[arg-type]
+
+    cpu_seen: list[dict[str, object]] = []
+    orig_compute_eri_3c = _integrals_mod.compute_eri_3c
+
+    def _spy_eri_3c(*args, **kwargs):
+        cpu_seen.append(dict(kwargs))
+        return orig_compute_eri_3c(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_integrals_mod, "compute_eri_3c", _spy_eri_3c)
+        e3_cpu = compute_eri_3c_for_grad(
+            orb, aux, schwarz_tol=1e-9, precision="fp64", backend="cpu"
+        )
+    assert len(cpu_seen) == 1
+    assert cpu_seen[0]["schwarz_tol"] == pytest.approx(1e-9)
+
+    metal_seen: list[dict[str, object]] = []
+
+    def _stub_eri_3c_metal(*args, **kwargs):
+        metal_seen.append(dict(kwargs))
+        return e3_cpu
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.metal, "is_available", lambda: True)
+        patch.setattr(_grad_metal_mod, "compute_eri_3c_metal", _stub_eri_3c_metal)
+        e3_stub = compute_eri_3c_for_grad(
+            orb, aux, schwarz_tol=1e-8, precision="fp32", backend="metal"
+        )
+    assert e3_stub is e3_cpu
+    assert len(metal_seen) == 1
+    assert metal_seen[0]["schwarz_tol"] == pytest.approx(1e-8)
+    assert metal_seen[0]["precision"] == "fp32"
+    assert metal_seen[0]["require_default_gpu"] is False
+
+    # 2. Gradient configs validate schwarz_tol, eri_precision, and eri_backend.
+    for cfg_cls in (
+        RHFGradientConfig,
+        UHFGradientConfig,
+        RIMP2GradientConfig,
+        RIUMP2GradientConfig,
+    ):
+        cfg_ok = cfg_cls(schwarz_tol=1e-9, eri_precision="fp32", eri_backend="cpu")
+        assert cfg_ok.schwarz_tol == pytest.approx(1e-9)
+        assert cfg_ok.eri_precision == "fp32"
+        assert cfg_ok.eri_backend == "cpu"
+        assert cfg_cls().schwarz_tol is None
+        with pytest.raises(ValueError, match="schwarz_tol"):
+            cfg_cls(schwarz_tol=-1.0)
+        with pytest.raises(ValueError, match="schwarz_tol"):
+            cfg_cls(schwarz_tol=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="eri_precision"):
+            cfg_cls(eri_precision="fp16")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="eri_backend"):
+            cfg_cls(eri_backend="bogus")  # type: ignore[arg-type]
+
+    # Validate exch_scratch_cap rejects bool, non-int, and non-positive values.
+    dummy_b = mx.zeros((1, 2, 2), dtype=mx.float32)
+    dummy_m = mx.zeros((2, 2), dtype=mx.float32)
+    for bad_cap in (False, True, 0, -1, 1.5):
+        with pytest.raises(ValueError, match="exch_scratch_cap"):
+            _grad_metal_mod._exchange_slab_k_gpu(
+                dummy_b,
+                dummy_m,
+                exch_scratch_cap=bad_cap,  # type: ignore[arg-type]
+            )
+
+    # 3. _resolve_grad_eri_options defaults, overrides, prebuilt alignment, and fail-closed Metal.
+    assert _grad_mod._resolve_grad_eri_options(
+        "cpu", eri_backend=None, eri_precision=None
+    ) == ("cpu", "fp64")
+    assert _grad_mod._resolve_grad_eri_options(
+        "cpu", eri_backend="cpu", eri_precision="fp32"
+    ) == ("cpu", "fp32")
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.metal, "is_available", lambda: True)
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend=None, eri_precision=None
+        ) == ("metal", "fp32")
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend=None, eri_precision="fp64"
+        ) == ("metal", "fp64")
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend="cpu", eri_precision=None
+        ) == ("cpu", "fp64")
+        assert _grad_mod._resolve_grad_eri_options(
+            "cpu", eri_backend="metal", eri_precision=None
+        ) == ("metal", "fp32")
+        # Prebuilt integrals align precision and keep fp64 omitted backend on CPU.
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend=None, eri_precision=None, integrals_eri_precision="fp64"
+        ) == ("cpu", "fp64")
+        assert _grad_mod._resolve_grad_eri_options(
+            "metal", eri_backend=None, eri_precision=None, integrals_eri_precision="fp32"
+        ) == ("metal", "fp32")
+        assert _grad_mod._resolve_grad_eri_options(
+            "cpu", eri_backend=None, eri_precision=None, integrals_eri_precision="fp32"
+        ) == ("cpu", "fp32")
+        with pytest.raises(ValueError, match="conflicts with prebuilt"):
+            _grad_mod._resolve_grad_eri_options(
+                "metal", eri_backend=None, eri_precision="fp32", integrals_eri_precision="fp64"
+            )
+        with pytest.raises(ValueError, match="conflicts with prebuilt"):
+            _grad_mod._resolve_grad_eri_options(
+                "cpu", eri_backend=None, eri_precision="fp64", integrals_eri_precision="fp32"
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.metal, "is_available", lambda: False)
+        with pytest.raises(RuntimeError, match="Metal"):
+            _grad_mod._resolve_grad_eri_options("cpu", eri_backend="metal", eri_precision=None)
+        with pytest.raises(RuntimeError, match="Metal"):
+            run_rhf_gradient(h2o, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal")
+        with pytest.raises(RuntimeError, match="Metal"):
+            run_rimp2_gradient(h2o, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal")
+        with pytest.raises(RuntimeError, match="Metal"):
+            run_uhf_gradient(ch2, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal")
+        with pytest.raises(RuntimeError, match="Metal"):
+            run_riump2_gradient(ch2, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal")
+        with pytest.raises(RuntimeError, match="Metal"):
+            run_ri_cis_gradient(h2o, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal")
+        with pytest.raises(RuntimeError, match="Metal"):
+            QCForceTerm(
+                h2o.symbols, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal"
+            )
+        with pytest.raises(RuntimeError, match="Metal"):
+            CISForceTerm(
+                h2o.symbols, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="metal"
+            )
+
+    # 4. Direct vs grad_config conflicts raise ValueError across all drivers and ForceTerms.
+    # Explicit 1e-12 must also conflict with config 1e-8 (None sentinel distinguishes omission).
+    with pytest.raises(ValueError, match="schwarz_tol"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RHFGradientConfig(schwarz_tol=1e-8),
+            schwarz_tol=1e-12,
+        )
+    with pytest.raises(ValueError, match="schwarz_tol"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RHFGradientConfig(schwarz_tol=1e-9),
+            schwarz_tol=1e-8,
+        )
+    with pytest.raises(ValueError, match="eri_precision"):
+        run_rimp2_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RIMP2GradientConfig(eri_precision="fp64"),
+            eri_precision="fp32",
+        )
+    with pytest.raises(ValueError, match="eri_backend"):
+        run_uhf_gradient(
+            ch2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=UHFGradientConfig(eri_backend="cpu"),
+            eri_backend="auto",
+        )
+    with pytest.raises(ValueError, match="schwarz_tol"):
+        run_riump2_gradient(
+            ch2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RIUMP2GradientConfig(schwarz_tol=1e-10),
+            schwarz_tol=1e-9,
+        )
+    with pytest.raises(ValueError, match="eri_precision"):
+        run_ri_cis_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RIMP2GradientConfig(eri_precision="fp32"),
+            eri_precision="fp64",
+        )
+    with pytest.raises(ValueError, match="eri_backend"):
+        QCForceTerm(
+            h2o.symbols,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RHFGradientConfig(eri_backend="cpu"),
+            eri_backend="auto",
+        )
+    with pytest.raises(ValueError, match="schwarz_tol"):
+        CISForceTerm(
+            h2o.symbols,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            grad_config=RIMP2GradientConfig(schwarz_tol=1e-10),
+            schwarz_tol=1e-8,
+        )
+
+    # 4b. Prebuilt integrals reject conflicting eri_precision and accept matching eri_precision.
+    ri_h2o_f64 = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
+    ri_ch2_f64 = build_ri_integrals(ch2, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
+    ri_h2o_f32_tag = RIIntegrals(
+        overlap=ri_h2o_f64.overlap,
+        kinetic=ri_h2o_f64.kinetic,
+        nuclear=ri_h2o_f64.nuclear,
+        b_tensor=ri_h2o_f64.b_tensor,
+        nuclear_repulsion_energy=ri_h2o_f64.nuclear_repulsion_energy,
+        n_electrons=ri_h2o_f64.n_electrons,
+        eri_precision="fp32",
+    )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_rimp2_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_uhf_gradient(
+            ch2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_ch2_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_riump2_gradient(
+            ch2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_ch2_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_ri_cis_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f64,
+            eri_precision="fp32",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_rhf_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f32_tag,
+            eri_precision="fp64",
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="conflicts with prebuilt"):
+        run_ri_cis_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            integrals=ri_h2o_f32_tag,
+            eri_precision="fp64",
+            backend="cpu",
+        )
+    # Matching eri_precision succeeds and default-None config allows explicit schwarz_tol.
+    g_match = run_rhf_gradient(
+        h2o,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        integrals=ri_h2o_f64,
+        grad_config=RHFGradientConfig(backend="cpu"),
+        schwarz_tol=1e-8,
+        eri_precision="fp64",
+    )
+    assert np.all(np.isfinite(g_match.gradient))
+    # Prebuilt FP64 integrals with missing b_tensor_mp2 stay FP64/CPU even on Metal grad backend.
+    mp2_rebuild_calls: list[dict[str, object]] = []
+    orig_grad_eri = _grad_mod.compute_eri_3c_for_grad
+
+    def _spy_mp2_rebuild(*args, **kwargs):
+        mp2_rebuild_calls.append(dict(kwargs))
+        return orig_grad_eri(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.metal, "is_available", lambda: False)
+        patch.setattr(
+            _grad_mod,
+            "resolve_grad_backend",
+            lambda req, *a, **k: "cpu" if req == "cpu" else "metal",
+        )
+        patch.setattr(_grad_mod, "compute_eri_3c_for_grad", _spy_mp2_rebuild)
+        # Keep CPHF and 3c-grad on CPU for this unit check while testing ERI option resolution.
+        orig_3c_grad = _grad_mod.contract_eri_3c_gradient
+        patch.setattr(
+            _grad_mod,
+            "contract_eri_3c_gradient",
+            lambda *a, **k: orig_3c_grad(*a, **{**k, "backend": "cpu"}),
+        )
+        orig_cphf = _grad_mod._solve_cphf_zvector
+        orig_jk = _grad_mod._ri_jk_response
+        patch.setattr(
+            _grad_mod,
+            "ClosedShellCPHFMetalOperator",
+            lambda *a, **k: contextlib.nullcontext(None),
+        )
+        patch.setattr(
+            _grad_mod,
+            "_ri_jk_response",
+            lambda b, d, **k: orig_jk(b, d, backend="cpu", metal_op=None),
+        )
+        patch.setattr(
+            _grad_mod,
+            "_solve_cphf_zvector",
+            lambda *a, **k: orig_cphf(*a, **{**k, "backend": "cpu", "metal_op": None}),
+        )
+        run_rimp2_gradient(
+            h2o,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            aux_basis_mp2="def2-svp-rifit",
+            integrals=ri_h2o_f64,
+            backend="auto",
+        )
+    assert len(mp2_rebuild_calls) == 1
+    assert mp2_rebuild_calls[0]["precision"] == "fp64"
+    assert mp2_rebuild_calls[0]["backend"] == "cpu"
+
+    # 5. Verify forwarding and actual ints_local / ints_work eri_precision recording on CPU.
+    recorded_precs: list[str] = []
+    eri_calls: list[dict[str, object]] = []
+    orig_run_rhf_grad = _grad_mod.run_rhf
+    orig_run_uhf_grad = _grad_mod.run_uhf
+    orig_run_rhf_cis = _excited_grad_mod.run_rhf
+
+    def _spy_grad_eri(b_orb, b_aux, **kwargs):
+        eri_calls.append(dict(kwargs))
+        return orig_compute_eri_3c(
+            b_orb,
+            b_aux,
+            pair_screen_tol=kwargs.get("pair_screen_tol", 1e-15),
+            precision="fp64",
+            backend="cpu",
+        )
+
+    def _spy_rhf(ints, *args, **kwargs):
+        recorded_precs.append(ints.eri_precision)
+        return orig_run_rhf_grad(ints, *args, **kwargs)
+
+    def _spy_uhf(ints, *args, **kwargs):
+        recorded_precs.append(ints.eri_precision)
+        return orig_run_uhf_grad(ints, *args, **kwargs)
+
+    def _spy_rhf_cis(ints, *args, **kwargs):
+        recorded_precs.append(ints.eri_precision)
+        return orig_run_rhf_cis(ints, *args, **kwargs)
+
+    for eri_bknd, eri_prec, expected_recorded in (
+        ("cpu", "fp32", "fp64"),
+        ("metal", "fp64", "fp64"),
+        ("metal", "fp32", "fp32"),
+    ):
+        recorded_precs.clear()
+        eri_calls.clear()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mx.metal, "is_available", lambda: True)
+            patch.setattr(_grad_mod, "compute_eri_3c_for_grad", _spy_grad_eri)
+            patch.setattr(_excited_grad_mod, "compute_eri_3c_for_grad", _spy_grad_eri)
+            patch.setattr(_grad_mod, "run_rhf", _spy_rhf)
+            patch.setattr(_grad_mod, "run_uhf", _spy_uhf)
+            patch.setattr(_excited_grad_mod, "run_rhf", _spy_rhf_cis)
+
+            run_rhf_gradient(
+                h2o,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                schwarz_tol=1e-9,
+                eri_precision=eri_prec,
+                eri_backend=eri_bknd,
+                backend="cpu",
+            )
+            run_rimp2_gradient(
+                h2o,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                schwarz_tol=1e-9,
+                eri_precision=eri_prec,
+                eri_backend=eri_bknd,
+                backend="cpu",
+            )
+            run_uhf_gradient(
+                ch2,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                schwarz_tol=1e-9,
+                eri_precision=eri_prec,
+                eri_backend=eri_bknd,
+                backend="cpu",
+            )
+            run_riump2_gradient(
+                ch2,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                schwarz_tol=1e-9,
+                eri_precision=eri_prec,
+                eri_backend=eri_bknd,
+                backend="cpu",
+            )
+            run_ri_cis_gradient(
+                h2o,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                state_index=1,
+                schwarz_tol=1e-9,
+                eri_precision=eri_prec,
+                eri_backend=eri_bknd,
+                backend="cpu",
+            )
+
+        assert len(recorded_precs) == 5
+        assert all(p == expected_recorded for p in recorded_precs)
+        assert len(eri_calls) == 5
+        for call in eri_calls:
+            assert call["schwarz_tol"] == pytest.approx(1e-9)
+            assert call["precision"] == eri_prec
+            assert call["backend"] == eri_bknd
+
+    # 6. QCForceTerm and CISForceTerm store and forward schwarz_tol, eri_precision, eri_backend.
+    pos_h2o = mx.array(h2o.positions_bohr * BOHR_TO_ANGSTROM, dtype=mx.float64)
+    pos_ch2 = mx.array(ch2.positions_bohr * BOHR_TO_ANGSTROM, dtype=mx.float64)
+    ft_calls: list[dict[str, object]] = []
+    orig_fn = _grad_mod.compute_eri_3c_for_grad
+
+    def _spy_ft_eri(*args, **kwargs):
+        ft_calls.append(dict(kwargs))
+        return orig_fn(*args, **kwargs)
+
+    for method_name, sys_obj, pos_arr in (
+        ("rhf", h2o, pos_h2o),
+        ("rimp2", h2o, pos_h2o),
+        ("uhf", ch2, pos_ch2),
+        ("riump2", ch2, pos_ch2),
+    ):
+        term = QCForceTerm(
+            sys_obj.symbols,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            method=method_name,
+            spin=sys_obj.spin,
+            schwarz_tol=1e-10,
+            eri_precision="fp64",
+            eri_backend="cpu",
+            backend="cpu",
+        )
+        assert term.schwarz_tol == pytest.approx(1e-10)
+        assert term.eri_precision == "fp64"
+        assert term.eri_backend == "cpu"
+        ft_calls.clear()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_grad_mod, "compute_eri_3c_for_grad", _spy_ft_eri)
+            term.energy_forces(pos_arr)
+        assert len(ft_calls) >= 1
+        assert all(c["schwarz_tol"] == pytest.approx(1e-10) for c in ft_calls)
+        assert all(c["precision"] == "fp64" for c in ft_calls)
+        assert all(c["backend"] == "cpu" for c in ft_calls)
+
+    cis_term = CISForceTerm(
+        h2o.symbols,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        state_index=1,
+        schwarz_tol=1e-10,
+        eri_precision="fp64",
+        eri_backend="cpu",
+        backend="cpu",
+    )
+    assert cis_term.schwarz_tol == pytest.approx(1e-10)
+    assert cis_term.eri_precision == "fp64"
+    assert cis_term.eri_backend == "cpu"
+    cis_calls: list[dict[str, object]] = []
+    orig_cis_eri = _excited_grad_mod.compute_eri_3c_for_grad
+
+    def _spy_cis_eri(*args, **kwargs):
+        cis_calls.append(dict(kwargs))
+        return orig_cis_eri(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_excited_grad_mod, "compute_eri_3c_for_grad", _spy_cis_eri)
+        cis_term.energy_forces(pos_h2o)
+    assert len(cis_calls) == 1
+    assert cis_calls[0]["schwarz_tol"] == pytest.approx(1e-10)
+    assert cis_calls[0]["precision"] == "fp64"
+    assert cis_calls[0]["backend"] == "cpu"
+
+
+def test_excited_state_drivers_eri_option_validation_and_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all 5 excited drivers validate up front and forward ERI options."""
+
+    h2o = _sys_from_atoms(_H2O_ANGSTROM)
+    ch2 = _sys_from_atoms(_CH2_TRIPLET_ANGSTROM, spin=2)
+    ri_h2o = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
+    rhf_h2o = run_rhf(ri_h2o, config=_TIGHT_RHF_CFG)
+    ri_ch2 = build_ri_integrals(ch2, "sto-3g", aux_basis="def2-svp-jkfit", eri_backend="cpu")
+    uhf_ch2 = run_uhf(ri_ch2, spin=2, config=_TIGHT_UHF_CFG)
+
+    # 1. Bad values and non-None ERI build options with prebuilt (scf, integrals) raise ValueError.
+    for driver, scf_res, ri_res in (
+        (run_ri_cis, rhf_h2o, ri_h2o),
+        (run_ri_cis_d, rhf_h2o, ri_h2o),
+        (run_ri_adc2, rhf_h2o, ri_h2o),
+        (run_ri_ucis, uhf_ch2, ri_ch2),
+        (run_ri_uadc2, uhf_ch2, ri_ch2),
+    ):
+        with pytest.raises(ValueError, match="schwarz_tol"):
+            driver(scf_res, ri_res, n_roots=1, schwarz_tol=-1.0, backend="cpu")
+        with pytest.raises(ValueError, match="schwarz_tol"):
+            driver(scf_res, ri_res, n_roots=1, schwarz_tol=True, backend="cpu")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="eri_precision"):
+            driver(scf_res, ri_res, n_roots=1, eri_precision="fp16", backend="cpu")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="eri_backend"):
+            driver(scf_res, ri_res, n_roots=1, eri_backend="bogus", backend="cpu")  # type: ignore[arg-type]
+        for kw in (
+            {"schwarz_tol": 1e-12},
+            {"eri_precision": "fp64"},
+            {"eri_backend": "auto"},
+        ):
+            with pytest.raises(ValueError, match="prebuilt RIIntegrals"):
+                driver(scf_res, ri_res, n_roots=1, backend="cpu", **kw)  # type: ignore[arg-type]
+
+    # 2. Autonomous (system, basis) calls resolve None defaults and forward explicit ERI options.
+    orig_build = _excited_mod.build_ri_integrals
+    seen: list[dict[str, object]] = []
+
+    def _spy_build(*args, **kwargs):
+        seen.append(dict(kwargs))
+        return orig_build(*args, **kwargs)
+
+    for driver, sys_obj in (
+        (run_ri_cis, h2o),
+        (run_ri_cis_d, h2o),
+        (run_ri_adc2, h2o),
+        (run_ri_ucis, ch2),
+        (run_ri_uadc2, ch2),
+    ):
+        seen.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(_excited_mod, "build_ri_integrals", _spy_build)
+            driver(
+                sys_obj,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                n_roots=1,
+                backend="cpu",
+            )
+            driver(
+                sys_obj,
+                "sto-3g",
+                aux_basis="def2-svp-jkfit",
+                n_roots=1,
+                schwarz_tol=1e-9,
+                eri_precision="fp32",
+                eri_backend="cpu",
+                backend="cpu",
+            )
+        assert len(seen) == 2
+        assert seen[0]["schwarz_tol"] == pytest.approx(1e-12)
+        assert seen[0]["eri_precision"] == "fp64"
+        assert seen[0]["eri_backend"] == "auto"
+        assert seen[1]["schwarz_tol"] == pytest.approx(1e-9)
+        assert seen[1]["eri_precision"] == "fp32"
+        assert seen[1]["eri_backend"] == "cpu"
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("spherical", [True, False])
 def test_point_charge_spdf_metal_parity_and_translational_invariance(
@@ -362,13 +971,16 @@ def test_point_charge_10k_mm_charges_and_multichunk_metal_parity(
     # Also verify forced small chunk tiling actually launches multiple MM chunks and matches CPU.
     orig_r_sum_kernel = _emb_metal_mod._emb_r_sum_kernel
     r_sum_launches = 0
+    max_chunk_n_mm = 0
 
     def _spy_r_sum_kernel(l_max: int):
         base_kernel = orig_r_sum_kernel(l_max)
 
         def _wrapped(*args, **kwargs):
-            nonlocal r_sum_launches
+            nonlocal r_sum_launches, max_chunk_n_mm
             r_sum_launches += 1
+            chunk_n_mm = int(kwargs["inputs"][5][1].item())
+            max_chunk_n_mm = max(max_chunk_n_mm, chunk_n_mm)
             return base_kernel(*args, **kwargs)
 
         return _wrapped
@@ -378,7 +990,8 @@ def test_point_charge_10k_mm_charges_and_multichunk_metal_parity(
         patch.setattr(_emb_metal_mod, "_DEFAULT_CHUNK_BYTES", 128 << 10)
         patch.setattr(_emb_metal_mod, "_emb_r_sum_kernel", _spy_r_sum_kernel)
         v_chunked = compute_point_charge_attraction(field, basis, backend="metal")
-    assert r_sum_launches >= 7
+    assert 0 < max_chunk_n_mm < field.n_charges
+    assert r_sum_launches >= 70
     np.testing.assert_allclose(v_chunked, v_cpu, rtol=1e-5, atol=1e-5)
 
     ri_cpu = build_ri_integrals(
@@ -875,8 +1488,19 @@ def test_cphf_streaming_gmres_and_eri3c_grad_edge_cases(
     # 1. Force streaming over B slabs and exchange sub-slab chunking.
     g_cs_cpu = _grad_mod._ri_jk_response(ri.b_tensor, m_a, backend="cpu")
     ga_cpu, gb_cpu = _grad_mod._ri_uhf_jk_response(ri.b_tensor, m_a, m_b, backend="cpu")
+    orig_exch_slab = _grad_metal_mod._exchange_slab_k_gpu
+    exch_subslab_host_returns = 0
+
+    def _spy_exch_slab(*args, **kwargs):
+        nonlocal exch_subslab_host_returns
+        out = orig_exch_slab(*args, **kwargs)
+        if isinstance(out, np.ndarray):
+            exch_subslab_host_returns += 1
+        return out
+
     with monkeypatch.context() as patch:
         patch.setattr(_grad_metal_mod, "_CPHF_EXCH_SCRATCH_CAP_BYTES", 64 << 10)
+        patch.setattr(_grad_metal_mod, "_exchange_slab_k_gpu", _spy_exch_slab)
         with ClosedShellCPHFMetalOperator(
             ri.b_tensor,
             resident_cap_bytes=1024,
@@ -884,6 +1508,7 @@ def test_cphf_streaming_gmres_and_eri3c_grad_edge_cases(
         ) as cs_op:
             assert not cs_op.is_resident
             g_cs_gpu = cs_op.response(m_a)
+        cs_subslab_returns = exch_subslab_host_returns
         with OpenShellCPHFMetalOperator(
             ri.b_tensor,
             resident_cap_bytes=1024,
@@ -891,6 +1516,8 @@ def test_cphf_streaming_gmres_and_eri3c_grad_edge_cases(
         ) as os_op:
             assert not os_op.is_resident
             ga_gpu, gb_gpu = os_op.response(m_a, m_b)
+    assert cs_subslab_returns >= 1
+    assert exch_subslab_host_returns > cs_subslab_returns
     np.testing.assert_allclose(g_cs_gpu, g_cs_cpu, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(ga_gpu, ga_cpu, rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(gb_gpu, gb_cpu, rtol=1e-5, atol=1e-5)
