@@ -283,7 +283,7 @@ def admission(records: list[dict]) -> list[list[str]]:
     ]
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", action="append", choices=BY_NAME, dest="cases")
     parser.add_argument(
@@ -295,7 +295,7 @@ def main() -> int:
     parser.add_argument("--order-seed", type=int, default=SEED, help="Shuffle route order by case")
     parser.add_argument("--workspace", type=int, default=MAX_WORKSPACE, help="Metal byte cap")
     parser.add_argument("--dry-run", action="store_true", help="Print the plan without measuring")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.workspace <= 0:
         parser.error("workspace must be positive")
     names = args.cases or list(BY_NAME)

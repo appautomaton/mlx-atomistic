@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from mlx_atomistic.benchmarks import (
@@ -37,14 +38,27 @@ from mlx_atomistic.benchmarks import (
 from mlx_atomistic.constraints import SettleWaterConstraints
 
 ROOT = Path(__file__).resolve().parents[1]
+def _load_script_module(module_name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    root_str = str(ROOT)
+    inserted = root_str not in sys.path
+    if inserted:
+        sys.path.insert(0, root_str)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if inserted and root_str in sys.path:
+            sys.path.remove(root_str)
+    return module
+
+
 _EXPLICIT_PREP_PATH = ROOT / "scripts" / "prepare_openmm_dhfr_explicit.py"
-_EXPLICIT_PREP_SPEC = importlib.util.spec_from_file_location(
-    "prepare_openmm_dhfr_explicit_under_test",
-    _EXPLICIT_PREP_PATH,
-)
-assert _EXPLICIT_PREP_SPEC is not None and _EXPLICIT_PREP_SPEC.loader is not None
-_EXPLICIT_PREP = importlib.util.module_from_spec(_EXPLICIT_PREP_SPEC)
-_EXPLICIT_PREP_SPEC.loader.exec_module(_EXPLICIT_PREP)
+_EXPLICIT_PREP = _load_script_module("prepare_openmm_dhfr_explicit_under_test", _EXPLICIT_PREP_PATH)
+_OPENMM_BENCH_PATH = ROOT / "scripts" / "benchmark_openmm_opencl.py"
+_OPENMM_BENCH = _load_script_module("benchmark_openmm_opencl_under_test", _OPENMM_BENCH_PATH)
 
 
 def test_benchmark_documentation_has_one_index_and_decision_ledgers():
@@ -906,9 +920,334 @@ def test_openmm_opencl_unavailable_platform_json_uses_normalized_schema():
     assert payload["evaluation_count"] == 1
 
 
-def test_openmm_controlled_gbsa_case_reports_normalized_blocker_or_ok():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
+class _FakeQuantity:
+    def __init__(self, value, unit=None):
+        self.value = value
+        self.unit = unit
 
+    def value_in_unit(self, target_unit):
+        _ = target_unit
+        return self.value
+
+    def __mul__(self, other):
+        return _FakeQuantity(self.value * other, self.unit)
+
+    def __truediv__(self, other):
+        return _FakeQuantity(self.value, self.unit)
+
+
+class _FakeUnit:
+    __array_ufunc__ = None
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __pow__(self, exponent: int):
+        return _FakeUnit(f"{self.name}**{exponent}")
+
+    def __mul__(self, other):
+        return _FakeQuantity(other, self)
+
+    def __rmul__(self, other):
+        return _FakeQuantity(other, self)
+
+    def __truediv__(self, other):
+        return _FakeUnit(f"{self.name}/{other}")
+
+    def __rtruediv__(self, other):
+        return _FakeQuantity(other, self)
+
+
+def _make_fake_openmm_api():
+    class _FakePlatform:
+        def __init__(self, name: str):
+            self._name = name
+
+        def getName(self) -> str:
+            return self._name
+
+        def getPropertyNames(self) -> tuple[str, ...]:
+            return ()
+
+        def getPropertyValue(self, context, name: str) -> str:
+            _ = (context, name)
+            return ""
+
+        @classmethod
+        def getPlatformByName(cls, name: str):
+            if name != "Reference":
+                raise RuntimeError(f"There is no platform named '{name}'")
+            return cls(name)
+
+        @classmethod
+        def getNumPlatforms(cls) -> int:
+            return 1
+
+        @classmethod
+        def getPlatform(cls, index: int):
+            if index != 0:
+                raise IndexError(index)
+            return cls("Reference")
+
+    class _FakeGBSAOBCForce:
+        NoCutoff = 0
+
+        def __init__(self):
+            self.nonbonded_method = None
+            self.solvent_dielectric = None
+            self.solute_dielectric = None
+            self.surface_area_energy = None
+            self.particles = []
+
+        def setNonbondedMethod(self, method):
+            self.nonbonded_method = method
+
+        def setSolventDielectric(self, value: float):
+            self.solvent_dielectric = value
+
+        def setSoluteDielectric(self, value: float):
+            self.solute_dielectric = value
+
+        def setSurfaceAreaEnergy(self, value):
+            self.surface_area_energy = value
+
+        def addParticle(self, charge: float, radius_nm: float, scale: float):
+            self.particles.append((charge, radius_nm, scale))
+
+    class _FakeThreeParticleAverageSite:
+        def __init__(self, p0: int, p1: int, p2: int, w0: float, w1: float, w2: float):
+            self.indices = (p0, p1, p2)
+            self.weights = (w0, w1, w2)
+
+    class _FakeSystem:
+        def __init__(self):
+            self.masses = []
+            self.forces = []
+            self.virtual_sites = {}
+
+        def addParticle(self, mass):
+            self.masses.append(mass)
+
+        def addForce(self, force):
+            self.forces.append(force)
+
+        def setVirtualSite(self, index: int, site):
+            self.virtual_sites[index] = site
+
+    class _FakeVerletIntegrator:
+        def __init__(self, step_size):
+            self.step_size = step_size
+
+    class _FakeState:
+        def __init__(self, positions: np.ndarray):
+            self._positions = positions
+
+        def getForces(self, asNumpy: bool = False):
+            _ = asNumpy
+            return _FakeQuantity(np.full_like(self._positions, 0.25))
+
+        def getPotentialEnergy(self):
+            return _FakeQuantity(-12.5)
+
+        def getPositions(self, asNumpy: bool = False):
+            _ = asNumpy
+            return _FakeQuantity(self._positions.copy())
+
+    class _FakeContext:
+        def __init__(self, system, integrator, platform):
+            self._system = system
+            self._integrator = integrator
+            self._platform = platform
+            self._positions = np.zeros((len(system.masses), 3), dtype=np.float64)
+
+        def setPositions(self, positions):
+            self._positions = np.array(positions.value, dtype=np.float64, copy=True)
+
+        def computeVirtualSites(self):
+            for index, site in self._system.virtual_sites.items():
+                p0, p1, p2 = site.indices
+                w0, w1, w2 = site.weights
+                self._positions[index] = (
+                    w0 * self._positions[p0]
+                    + w1 * self._positions[p1]
+                    + w2 * self._positions[p2]
+                )
+
+        def getPlatform(self):
+            return self._platform
+
+        def getState(self, getEnergy: bool = False, getForces: bool = False, getPositions=False):
+            _ = (getEnergy, getForces, getPositions)
+            return _FakeState(self._positions)
+
+    units = SimpleNamespace(
+        dalton=_FakeUnit("dalton"),
+        kilojoule_per_mole=_FakeUnit("kilojoule_per_mole"),
+        nanometer=_FakeUnit("nanometer"),
+        picoseconds=_FakeUnit("picoseconds"),
+    )
+    fake_openmm = SimpleNamespace(
+        Context=_FakeContext,
+        ThreeParticleAverageSite=_FakeThreeParticleAverageSite,
+        version=SimpleNamespace(version="8.5.1-synthetic"),
+    )
+    return _OPENMM_BENCH.OpenMMApi(
+        openmm=fake_openmm,
+        GBSAOBCForce=_FakeGBSAOBCForce,
+        LangevinMiddleIntegrator=object,
+        NonbondedForce=object,
+        Platform=_FakePlatform,
+        System=_FakeSystem,
+        Vec3=object,
+        VerletIntegrator=_FakeVerletIntegrator,
+        unit=units,
+    )
+
+
+def _openmm_controlled_args(case: str, *, json_output: bool = True) -> SimpleNamespace:
+    return SimpleNamespace(
+        case=case,
+        particles=4,
+        steps=1,
+        warmup_steps=1,
+        dt_ps=0.002,
+        platform="Reference",
+        precision=None,
+        temperature=120.0,
+        friction=1.0,
+        cutoff_nm=1.0,
+        spacing_nm=0.5,
+        seed=11,
+        json=json_output,
+        csv=None,
+    )
+
+
+def _assert_gbsa_controlled_ok(payload):
+    _assert_reference_payload(
+        payload,
+        engine="openmm-reference",
+        benchmark_name="openmm_opencl_reference",
+        timing_metric="ms_per_eval",
+    )
+    assert payload["fixture"] == "gbsa_obc_small"
+    assert payload["case"] == "gbsa-obc-small"
+    assert payload["status"] == "ok"
+    assert payload["atom_count"] == 4
+    assert payload["step_count"] == 1
+    assert payload["evaluation_count"] == 1
+    assert payload["blocker"] is None
+    assert payload["finite"] is True
+    assert payload["ms_per_eval"] >= 0.0
+    assert payload["timing_value"] == payload["ms_per_eval"]
+    assert payload["potential_energy_kj_mol"] is not None
+    assert payload["force_norm_kj_mol_nm"] >= 0.0
+    setup = payload["obc_force_setup"]
+    assert setup["force"] == "GBSAOBCForce"
+    assert setup["nonbonded_method"] == "NoCutoff"
+    assert setup["solvent_dielectric"] == 78.5
+    assert setup["solute_dielectric"] == 1.0
+    assert setup["surface_area_energy_kj_mol_nm2"] == 2.25936
+    assert [round(value, 6) for value in setup["charge_e"]] == [0.4, -0.35, 0.4, -0.35]
+    assert [round(value, 6) for value in setup["radius_angstrom"]] == [1.45, 1.55, 1.65, 1.75]
+    assert [round(value, 6) for value in setup["scale"]] == [0.72, 0.763333, 0.806667, 0.85]
+
+
+def _assert_tip4p_controlled_ok(payload):
+    _assert_reference_payload(
+        payload,
+        engine="openmm-reference",
+        benchmark_name="openmm_opencl_reference",
+        timing_metric="ms_per_eval",
+    )
+    assert payload["fixture"] == "tip4p_ew_water"
+    assert payload["case"] == "tip4p-ew-water"
+    assert payload["status"] == "ok"
+    assert payload["atom_count"] == 4
+    assert payload["step_count"] == 1
+    assert payload["evaluation_count"] == 1
+    assert payload["blocker"] is None
+    assert payload["finite"] is True
+    assert payload["ms_per_eval"] >= 0.0
+    assert payload["timing_value"] == payload["ms_per_eval"]
+    assert payload["operation_semantics"] == "virtual_site_reconstruction"
+    assert payload["openmm_operation"] == "Context.computeVirtualSites"
+    assert payload["water_model"] == "TIP4P-Ew"
+    assert payload["virtual_site_type"] == "ThreeParticleAverageSite"
+    assert payload["virtual_site_count"] == 1
+    assert payload["virtual_site_indices"] == [3]
+    assert len(payload["virtual_site_positions_nm"]) == 1
+    assert payload["virtual_site_position_norm_nm"] > 0.0
+    geometry = payload["tip4p_ew_geometry"]
+    assert geometry["oh_distance_angstrom"] == 0.9572
+    assert geometry["hoh_angle_degrees"] == 104.52
+    assert geometry["om_distance_angstrom"] == 0.125
+    assert set(geometry["m_site_weights"]) == {"oxygen", "hydrogen1", "hydrogen2"}
+
+
+def test_openmm_controlled_gbsa_case_in_process_ok(monkeypatch):
+    monkeypatch.setattr(_OPENMM_BENCH, "_load_openmm", _make_fake_openmm_api)
+    payload = _OPENMM_BENCH.build_payload(_openmm_controlled_args("gbsa-obc-small"))
+    _assert_gbsa_controlled_ok(payload)
+
+    human_out = _OPENMM_BENCH._format_human_payload(payload)
+    assert "OpenMM Reference 4 atoms:" in human_out
+    assert "ms/eval" in human_out
+    assert "blocked" not in human_out
+
+
+def test_openmm_controlled_tip4p_case_in_process_ok(monkeypatch):
+    monkeypatch.setattr(_OPENMM_BENCH, "_load_openmm", _make_fake_openmm_api)
+    payload = _OPENMM_BENCH.build_payload(_openmm_controlled_args("tip4p-ew-water"))
+    _assert_tip4p_controlled_ok(payload)
+
+    geometry = payload["tip4p_ew_geometry"]
+    weights = geometry["m_site_weights"]
+    input_nm = np.asarray(geometry["input_positions_angstrom"], dtype=np.float64) * 0.1
+    expected_m = (
+        weights["oxygen"] * input_nm[0]
+        + weights["hydrogen1"] * input_nm[1]
+        + weights["hydrogen2"] * input_nm[2]
+    )
+    np.testing.assert_allclose(payload["virtual_site_positions_nm"][0], expected_m, atol=1e-12)
+
+
+def test_openmm_controlled_cases_missing_openmm_blocked(monkeypatch):
+    def _missing_openmm():
+        raise RuntimeError("OpenMM import unavailable: synthetic missing openmm")
+
+    monkeypatch.setattr(_OPENMM_BENCH, "_load_openmm", _missing_openmm)
+    for case, fixture in (
+        ("gbsa-obc-small", "gbsa_obc_small"),
+        ("tip4p-ew-water", "tip4p_ew_water"),
+    ):
+        payload = _OPENMM_BENCH.build_payload(_openmm_controlled_args(case))
+        _assert_reference_payload(
+            payload,
+            engine="openmm-reference",
+            benchmark_name="openmm_opencl_reference",
+            timing_metric="ms_per_eval",
+        )
+        assert payload["fixture"] == fixture
+        assert payload["case"] == case
+        assert payload["status"] == "blocked"
+        assert payload["atom_count"] == 4
+        assert payload["step_count"] == 1
+        assert payload["evaluation_count"] == 1
+        assert "OpenMM import unavailable" in payload["blocker"]
+        assert "not implemented yet" not in payload["blocker"]
+        if case == "gbsa-obc-small":
+            human_out = _OPENMM_BENCH._format_human_payload(payload)
+            assert "OpenMM Reference 4 atoms:" in human_out
+            assert "blocked" in human_out
+            assert "KeyError" not in human_out
+
+
+@pytest.mark.reference
+def test_openmm_controlled_gbsa_case_reference_ok():
+    import openmm  # noqa: F401 - fail explicitly when --run-reference lacks OpenMM
+
+    script = ROOT / "scripts" / "benchmark_openmm_opencl.py"
     result = subprocess.run(
         [
             sys.executable,
@@ -927,56 +1266,11 @@ def test_openmm_controlled_gbsa_case_reports_normalized_blocker_or_ok():
         capture_output=True,
         check=False,
     )
-
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
-    _assert_reference_payload(
-        payload,
-        engine="openmm-reference",
-        benchmark_name="openmm_opencl_reference",
-        timing_metric="ms_per_eval",
-    )
-    assert payload["fixture"] == "gbsa_obc_small"
-    assert payload["case"] == "gbsa-obc-small"
-    assert payload["status"] in {"ok", "blocked"}
-    assert payload["atom_count"] == 4
-    assert payload["step_count"] == 1
-    assert payload["evaluation_count"] == 1
-    if payload["status"] == "blocked":
-        assert payload["blocker"]
-        assert "not implemented yet" not in payload["blocker"]
-    else:
-        assert payload["blocker"] is None
-        assert payload["finite"] is True
-        assert payload["ms_per_eval"] >= 0.0
-        assert payload["timing_value"] == payload["ms_per_eval"]
-        assert payload["potential_energy_kj_mol"] is not None
-        assert payload["force_norm_kj_mol_nm"] >= 0.0
-        setup = payload["obc_force_setup"]
-        assert setup["force"] == "GBSAOBCForce"
-        assert setup["nonbonded_method"] == "NoCutoff"
-        assert setup["solvent_dielectric"] == 78.5
-        assert setup["solute_dielectric"] == 1.0
-        assert setup["surface_area_energy_kj_mol_nm2"] == 2.25936
-        assert [round(value, 6) for value in setup["charge_e"]] == [0.4, -0.35, 0.4, -0.35]
-        assert [round(value, 6) for value in setup["radius_angstrom"]] == [
-            1.45,
-            1.55,
-            1.65,
-            1.75,
-        ]
-        assert [round(value, 6) for value in setup["scale"]] == [
-            0.72,
-            0.763333,
-            0.806667,
-            0.85,
-        ]
+    _assert_gbsa_controlled_ok(payload)
 
-
-def test_openmm_controlled_gbsa_case_non_json_reports_latency_or_blocker():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-
-    result = subprocess.run(
+    human = subprocess.run(
         [
             sys.executable,
             str(script),
@@ -993,16 +1287,18 @@ def test_openmm_controlled_gbsa_case_non_json_reports_latency_or_blocker():
         capture_output=True,
         check=False,
     )
+    assert human.returncode == 0, human.stdout + human.stderr
+    assert "OpenMM Reference 4 atoms:" in human.stdout
+    assert "ms/eval" in human.stdout
+    assert "blocked" not in human.stdout
+    assert "KeyError" not in human.stderr
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "OpenMM Reference 4 atoms:" in result.stdout
-    assert "ms/eval" in result.stdout or "blocked" in result.stdout
-    assert "KeyError" not in result.stderr
 
+@pytest.mark.reference
+def test_openmm_controlled_tip4p_case_reference_ok():
+    import openmm  # noqa: F401 - fail explicitly when --run-reference lacks OpenMM
 
-def test_openmm_controlled_tip4p_case_reports_normalized_blocker_or_ok():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-
+    script = ROOT / "scripts" / "benchmark_openmm_opencl.py"
     result = subprocess.run(
         [
             sys.executable,
@@ -1021,42 +1317,9 @@ def test_openmm_controlled_tip4p_case_reports_normalized_blocker_or_ok():
         capture_output=True,
         check=False,
     )
-
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
-    _assert_reference_payload(
-        payload,
-        engine="openmm-reference",
-        benchmark_name="openmm_opencl_reference",
-        timing_metric="ms_per_eval",
-    )
-    assert payload["fixture"] == "tip4p_ew_water"
-    assert payload["case"] == "tip4p-ew-water"
-    assert payload["status"] in {"ok", "blocked"}
-    assert payload["atom_count"] == 4
-    assert payload["step_count"] == 1
-    assert payload["evaluation_count"] == 1
-    if payload["status"] == "blocked":
-        assert payload["blocker"]
-        assert "not implemented yet" not in payload["blocker"]
-    else:
-        assert payload["blocker"] is None
-        assert payload["finite"] is True
-        assert payload["ms_per_eval"] >= 0.0
-        assert payload["timing_value"] == payload["ms_per_eval"]
-        assert payload["operation_semantics"] == "virtual_site_reconstruction"
-        assert payload["openmm_operation"] == "Context.computeVirtualSites"
-        assert payload["water_model"] == "TIP4P-Ew"
-        assert payload["virtual_site_type"] == "ThreeParticleAverageSite"
-        assert payload["virtual_site_count"] == 1
-        assert payload["virtual_site_indices"] == [3]
-        assert len(payload["virtual_site_positions_nm"]) == 1
-        assert payload["virtual_site_position_norm_nm"] > 0.0
-        geometry = payload["tip4p_ew_geometry"]
-        assert geometry["oh_distance_angstrom"] == 0.9572
-        assert geometry["hoh_angle_degrees"] == 104.52
-        assert geometry["om_distance_angstrom"] == 0.125
-        assert set(geometry["m_site_weights"]) == {"oxygen", "hydrogen1", "hydrogen2"}
+    _assert_tip4p_controlled_ok(payload)
 
 
 def test_openmm_import_failure_reports_blocked_json(tmp_path):
