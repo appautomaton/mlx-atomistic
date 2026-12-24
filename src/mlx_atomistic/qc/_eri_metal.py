@@ -6,6 +6,7 @@ import math
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import cache, lru_cache
 from typing import Literal
 
@@ -1476,7 +1477,26 @@ def _eri3c_gpu_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
     return mx.matmul(a, b)
 
 
-def compute_eri_3c_metal(
+@dataclass(frozen=True)
+class Eri3cExecutionInfo:
+    """Actual execution telemetry returned by `compute_eri_3c_metal_with_info`.
+
+    Attributes:
+        used_fp32: ``True`` if at least one Metal GPU FP32 three-center ERI
+            kernel actually executed, ``False`` if every bucket fell back to
+            CPU float64 or was screened out.
+        schwarz_applied: ``True`` if Cauchy-Schwarz shell-triple screening was
+            applied during integral evaluation.
+        schwarz_tol: Effective Cauchy-Schwarz threshold applied (``0.0`` when
+            ``schwarz_applied`` is ``False``).
+    """
+
+    used_fp32: bool
+    schwarz_applied: bool
+    schwarz_tol: float
+
+
+def compute_eri_3c_metal_with_info(
     basis: BasisSet,
     aux_basis: BasisSet,
     *,
@@ -1485,14 +1505,8 @@ def compute_eri_3c_metal(
     precision: Literal["fp32", "fp64"] = "fp32",
     chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
     require_default_gpu: bool = True,
-) -> np.ndarray:
-    """Compute the three-center ERI tensor ``(P | mu nu)`` on Metal GPU or CPU fallback.
-
-    Uses an overflow-free dimensionless scaled Hermite recurrence on Apple
-    Silicon Metal GPU when ``precision == "fp32"`` and Metal GPU execution is
-    eligible. Delegates cleanly to float64 CPU evaluation when
-    ``precision == "fp64"``, when Metal GPU is unavailable or inactive, or
-    per ``(l_a, l_b, l_q)`` bucket whenever ``l_a + l_b + l_q > MAX_METAL_L_TOT``.
+) -> tuple[np.ndarray, Eri3cExecutionInfo]:
+    """Compute three-center ERIs along with actual FP32 and Schwarz execution info.
 
     Args:
         basis: Orbital `BasisSet` instance.
@@ -1511,8 +1525,10 @@ def compute_eri_3c_metal(
             explicitly requesting Metal execution on ``mx.stream(mx.gpu)``.
 
     Returns:
-        Contiguous float64 array of shape ``(aux_basis.n_ao, basis.n_ao, basis.n_ao)``
-        with symmetric ``(n_ao, n_ao)`` slices.
+        Tuple ``(eri_3c, info)`` where ``eri_3c`` is a contiguous float64 array
+        of shape ``(aux_basis.n_ao, basis.n_ao, basis.n_ao)`` and ``info`` is
+        an `Eri3cExecutionInfo` describing actual execution precision and
+        Schwarz screening state.
 
     Raises:
         ValueError: If any argument is invalid or if integral evaluation
@@ -1531,7 +1547,14 @@ def compute_eri_3c_metal(
         aux,
         require_default_gpu=require_default_gpu,
     ):
-        return compute_eri_3c_tensor(orb_basis, aux, pair_screen_tol=pair_tol)
+        return (
+            compute_eri_3c_tensor(orb_basis, aux, pair_screen_tol=pair_tol),
+            Eri3cExecutionInfo(used_fp32=False, schwarz_applied=False, schwarz_tol=0.0),
+        )
+
+    schwarz_applied = s_tol > 0.0
+    eff_schwarz_tol = s_tol if schwarz_applied else 0.0
+    used_fp32 = False
 
     ao_subs = _expand_basis(orb_basis)
     aux_subs = _expand_basis(aux)
@@ -1556,7 +1579,11 @@ def compute_eri_3c_metal(
         q_aux_sub = _compute_aux_subshell_schwarz_bounds(aux_subs, spherical=aux.spherical)
         max_q_aux = float(np.max(q_aux_sub))
         if max_q_aux == 0.0:
-            return out
+            return out, Eri3cExecutionInfo(
+                used_fp32=False,
+                schwarz_applied=schwarz_applied,
+                schwarz_tol=eff_schwarz_tol,
+            )
         q_aux_func = _build_aux_func_schwarz_bounds(aux_subs, q_aux_sub, n_aux)
 
     ao_buckets = _group_shell_pairs_by_l(ao_subs)
@@ -1657,7 +1684,7 @@ def compute_eri_3c_metal(
             )
             ao_chunks = _shell_slice_chunks(starts_all, n_pp_total, min(max_pp_e, 512))
 
-            degs_ab_gpu = mx.array(degs_ab, dtype=mx.int32)
+            degs_ab_gpu: mx.array | None = None
 
             for sp0, sp1, pp0, pp1 in ao_chunks:
                 n_pp = pp1 - pp0
@@ -1824,6 +1851,8 @@ def compute_eri_3c_metal(
                         continue
 
                     # Lazily upload AO chunk arrays to Metal GPU once across all aux groups.
+                    if degs_ab_gpu is None:
+                        degs_ab_gpu = mx.array(degs_ab, dtype=mx.int32)
                     if p_gpu is None:
                         p_gpu = mx.array(p_c.astype(np.float32), dtype=mx.float32)
                         p_pos_gpu = mx.array(
@@ -1834,6 +1863,7 @@ def compute_eri_3c_metal(
                     assert p_pos_gpu is not None
                     assert e_3d_gpu is not None
                     assert sp_bounds_gpu is not None
+                    assert degs_ab_gpu is not None
 
                     gpu_bytes_per_q = max(1, 4 * n_pp * (n_tuv_ab + 2 * n_ab) * n_fq)
                     max_q = max(1, chunk_cap // gpu_bytes_per_q)
@@ -1881,6 +1911,7 @@ def compute_eri_3c_metal(
 
                         n_threads = n_pp * n_qp
                         r_tg = min(128, n_threads)
+                        used_fp32 = True
                         if aux.spherical:
                             assert q_scale_act is not None and c_q_gpu is not None
                             q_scale_gpu = mx.array(
@@ -1994,7 +2025,67 @@ def compute_eri_3c_metal(
                 if p_gpu is not None:
                     del p_gpu, p_pos_gpu, e_3d_gpu, sp_bounds_gpu
 
-            del degs_ab_gpu
+            if degs_ab_gpu is not None:
+                del degs_ab_gpu
 
     _check_finite_array(out, "eri_3c_metal")
+    return out, Eri3cExecutionInfo(
+        used_fp32=used_fp32,
+        schwarz_applied=schwarz_applied,
+        schwarz_tol=eff_schwarz_tol,
+    )
+
+
+def compute_eri_3c_metal(
+    basis: BasisSet,
+    aux_basis: BasisSet,
+    *,
+    pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    precision: Literal["fp32", "fp64"] = "fp32",
+    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+    require_default_gpu: bool = True,
+) -> np.ndarray:
+    """Compute the three-center ERI tensor ``(P | mu nu)`` on Metal GPU or CPU fallback.
+
+    Uses an overflow-free dimensionless scaled Hermite recurrence on Apple
+    Silicon Metal GPU when ``precision == "fp32"`` and Metal GPU execution is
+    eligible. Delegates cleanly to float64 CPU evaluation when
+    ``precision == "fp64"``, when Metal GPU is unavailable or inactive, or
+    per ``(l_a, l_b, l_q)`` bucket whenever ``l_a + l_b + l_q > MAX_METAL_L_TOT``.
+
+    Args:
+        basis: Orbital `BasisSet` instance.
+        aux_basis: Auxiliary `BasisSet` instance.
+        pair_screen_tol: Primitive-pair overlap screening threshold. Defaults
+            to ``1e-15``. Set to ``0.0`` to disable primitive screening.
+        schwarz_tol: Exact Cauchy-Schwarz screening threshold applied to
+            ``Q_ab * Q_P``. Defaults to ``1e-12``. Set to ``0.0`` to disable
+            Schwarz screening.
+        precision: Target precision mode, ``"fp32"`` for Metal GPU or
+            ``"fp64"`` for exact CPU delegation. Defaults to ``"fp32"``.
+        chunk_bytes: Maximum transient Metal buffer budget per chunk in bytes.
+            Defaults to 64 MiB.
+        require_default_gpu: When ``True`` (default), delegates to CPU unless
+            the active MLX default device is a GPU. Pass ``False`` when
+            explicitly requesting Metal execution on ``mx.stream(mx.gpu)``.
+
+    Returns:
+        Contiguous float64 array of shape ``(aux_basis.n_ao, basis.n_ao, basis.n_ao)``
+        with symmetric ``(n_ao, n_ao)`` slices.
+
+    Raises:
+        ValueError: If any argument is invalid or if integral evaluation
+            produces non-finite values.
+    """
+
+    out, _ = compute_eri_3c_metal_with_info(
+        basis,
+        aux_basis,
+        pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        precision=precision,
+        chunk_bytes=chunk_bytes,
+        require_default_gpu=require_default_gpu,
+    )
     return out

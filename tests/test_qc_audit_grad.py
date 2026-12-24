@@ -9,6 +9,8 @@ import pytest
 import mlx_atomistic.qc._eri_metal as _eri_metal_mod
 import mlx_atomistic.qc.grad as _grad_mod
 from mlx_atomistic.qc import (
+    BasisSet,
+    BasisShell,
     CISForceTerm,
     MolecularSystem,
     PointChargeField,
@@ -32,12 +34,14 @@ from mlx_atomistic.qc import (
     run_uhf_gradient,
 )
 from mlx_atomistic.qc._eri_metal import (
+    Eri3cExecutionInfo,
     _build_aux_func_schwarz_bounds,
     _compute_aux_subshell_schwarz_bounds,
     _compute_subshell_schwarz_bounds,
     _expand_basis,
     _scatter_eri_chunk,
     apply_eri_3c_schwarz_mask,
+    compute_eri_3c_metal_with_info,
 )
 from mlx_atomistic.qc._gto_kernels import (
     compute_eri_2c_matrix,
@@ -594,6 +598,142 @@ def test_p1e_mixed_aux_partial_schwarz_and_scatter_chunk_invariance() -> None:
     )
     assert abs(g_rhf.gradient[1, 2] - fd_rhf) < 1e-7
     assert _eri_metal_mod.apply_eri_3c_schwarz_mask is apply_eri_3c_schwarz_mask
+
+
+def test_eri_3c_metal_with_info_reports_actual_fp32_and_schwarz_independently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify compute_eri_3c_metal_with_info reports actual FP32 and Schwarz telemetry."""
+
+    h2 = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], dtype=np.float64),
+        unit="bohr",
+    )
+    orb = load_basis(h2, "sto-3g")
+    aux = load_basis(h2, "sto-3g")
+
+    # 1. CPU/FP64 early fallback sets used_fp32=False, schwarz_applied=False, schwarz_tol=0.0.
+    eri_f64, info_f64 = compute_eri_3c_metal_with_info(
+        orb,
+        aux,
+        schwarz_tol=4.0,
+        precision="fp64",
+    )
+    assert info_f64 == Eri3cExecutionInfo(
+        used_fp32=False,
+        schwarz_applied=False,
+        schwarz_tol=0.0,
+    )
+    np.testing.assert_allclose(eri_f64, compute_eri_3c_tensor(orb, aux), rtol=0.0, atol=1e-15)
+
+    # 2. All-screened schwarz_tol=1e30 under Metal eligibility executes zero FP32 kernels
+    # while still recording schwarz_applied=True and schwarz_tol=1e30.
+    with monkeypatch.context() as patch:
+        patch.setattr(_eri_metal_mod, "can_use_metal_eri_3c", lambda *a, **k: True)
+        eri_zero, info_zero = compute_eri_3c_metal_with_info(
+            orb,
+            aux,
+            schwarz_tol=1e30,
+            precision="fp32",
+            require_default_gpu=False,
+        )
+    assert info_zero == Eri3cExecutionInfo(
+        used_fp32=False,
+        schwarz_applied=True,
+        schwarz_tol=1e30,
+    )
+    np.testing.assert_array_equal(eri_zero, np.zeros_like(eri_f64))
+
+    # 3. Bucket forced onto CPU f64 fallback by exponent > 1e15 still applies Schwarz
+    # while recording used_fp32=False, schwarz_applied=True, schwarz_tol=4.0.
+    steep_aux = BasisSet(
+        name="steep-aux",
+        role="jkfit",
+        spherical=True,
+        shells=(
+            BasisShell(
+                0,
+                h2.positions_bohr[0],
+                0,
+                np.array([2.0e15], dtype=np.float64),
+                np.array([1.0], dtype=np.float64),
+                spherical=True,
+            ),
+        ),
+        n_ao=1,
+        max_l=0,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(_eri_metal_mod, "can_use_metal_eri_3c", lambda *a, **k: True)
+        eri_cpu_fb, info_cpu_fb = compute_eri_3c_metal_with_info(
+            orb,
+            steep_aux,
+            schwarz_tol=4.0,
+            precision="fp32",
+            require_default_gpu=False,
+        )
+    assert info_cpu_fb == Eri3cExecutionInfo(
+        used_fp32=False,
+        schwarz_applied=True,
+        schwarz_tol=4.0,
+    )
+    expected_cpu_fb = apply_eri_3c_schwarz_mask(
+        compute_eri_3c_tensor(orb, steep_aux),
+        orb,
+        steep_aux,
+        schwarz_tol=4.0,
+    )
+    np.testing.assert_allclose(eri_cpu_fb, expected_cpu_fb, rtol=1e-12, atol=1e-12)
+
+    # 4. Orbital basis with exp > 1e15 on every shell forces ao_fp32_ok=False (CPU f64 fallback,
+    # zero GPU kernels) while still applying Schwarz screening at the requested threshold.
+    steep_orb = BasisSet(
+        name="steep-orb",
+        role="orbital",
+        spherical=True,
+        shells=(
+            BasisShell(
+                0,
+                h2.positions_bohr[0],
+                0,
+                np.array([2.0e15], dtype=np.float64),
+                np.array([1.0], dtype=np.float64),
+                spherical=True,
+            ),
+            BasisShell(
+                1,
+                h2.positions_bohr[1],
+                0,
+                np.array([2.0e15], dtype=np.float64),
+                np.array([1.0], dtype=np.float64),
+                spherical=True,
+            ),
+        ),
+        n_ao=2,
+        max_l=0,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(_eri_metal_mod, "can_use_metal_eri_3c", lambda *a, **k: True)
+        eri_orb_fb, info_orb_fb = compute_eri_3c_metal_with_info(
+            steep_orb,
+            aux,
+            schwarz_tol=1e-30,
+            precision="fp32",
+            require_default_gpu=False,
+        )
+    assert info_orb_fb == Eri3cExecutionInfo(
+        used_fp32=False,
+        schwarz_applied=True,
+        schwarz_tol=1e-30,
+    )
+    expected_orb_fb = apply_eri_3c_schwarz_mask(
+        compute_eri_3c_tensor(steep_orb, aux),
+        steep_orb,
+        aux,
+        schwarz_tol=1e-30,
+    )
+    np.testing.assert_allclose(eri_orb_fb, expected_orb_fb, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("include_nuc_mm", [True, False])
