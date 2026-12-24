@@ -649,6 +649,7 @@ def _run_case(
 ) -> dict[str, Any]:
     prepared_fingerprint = _prepared_fingerprint(prepared)
     samples = []
+    attempted_outputs: list[str] = []
     blockers = []
     rehearsal_output = out_dir / "rehearsal.json"
     rehearsal = runner(
@@ -658,20 +659,52 @@ def _run_case(
         out=rehearsal_output,
         neighbor_backend=neighbor_backend,
     )
-    if not rehearsal.get("passed", False):
+    rehearsal_passed = bool(rehearsal.get("passed", False))
+    if not rehearsal_passed:
         blockers.append("rehearsal_failed")
         blockers.extend(str(item) for item in rehearsal.get("blockers", ()))
-    for repeat in range(1, repeats + 1):
-        sample = runner(
-            prepared=prepared,
-            warmups=warmup_steps,
-            steps=measured_steps,
-            out=out_dir / f"repeat-{repeat:02d}.json",
-            neighbor_backend=neighbor_backend,
+    if "atom_count" in rehearsal and int(rehearsal["atom_count"]) != case.expected_atom_count:
+        blockers.append(
+            f"atom_count_mismatch:expected={case.expected_atom_count}:"
+            f"actual=[{int(rehearsal['atom_count'])}]"
         )
-        samples.append(sample)
-        if not sample.get("passed", False):
-            blockers.extend(str(item) for item in sample.get("blockers", ()))
+    if rehearsal_passed and not blockers:
+        for repeat in range(1, repeats + 1):
+            repeat_output = out_dir / f"repeat-{repeat:02d}.json"
+            sample = runner(
+                prepared=prepared,
+                warmups=warmup_steps,
+                steps=measured_steps,
+                out=repeat_output,
+                neighbor_backend=neighbor_backend,
+            )
+            samples.append(sample)
+            attempted_outputs.append(str(repeat_output))
+            unrecoverable = False
+            if not sample.get("passed", False):
+                sample_blockers = [str(item) for item in sample.get("blockers", ())]
+                blockers.extend(sample_blockers or ["repeat_failed"])
+                unrecoverable = True
+            if "atom_count" in sample and int(sample["atom_count"]) != case.expected_atom_count:
+                unrecoverable = True
+            if sample.get("passed", False):
+                step_s = sample.get("timings", {}).get("seconds_per_measured_step")
+                ns_day = sample.get("throughput", {}).get("ns_per_day")
+                if not _positive_finite(step_s):
+                    blockers.append("missing_positive_finite_timing")
+                    unrecoverable = True
+                if not _positive_finite(ns_day):
+                    blockers.append("missing_positive_finite_throughput")
+                    unrecoverable = True
+            if len(samples) > 1:
+                if sample.get("hardware") != samples[0].get("hardware"):
+                    blockers.append("hardware_changed_between_repeats")
+                    unrecoverable = True
+                if sample.get("runtime") != samples[0].get("runtime"):
+                    blockers.append("runtime_changed_between_repeats")
+                    unrecoverable = True
+            if unrecoverable:
+                break
     atom_counts = {int(sample["atom_count"]) for sample in samples if "atom_count" in sample}
     if atom_counts and atom_counts != {case.expected_atom_count}:
         blockers.append(
@@ -718,12 +751,12 @@ def _run_case(
         "expected_atom_count": case.expected_atom_count,
         "contract_fingerprint": case.fingerprint,
         "prepared_fingerprint": prepared_fingerprint,
-        "hardware": hardware_values[0] if hardware_values else None,
-        "runtime": runtime_values[0] if runtime_values else None,
+        "hardware": hardware_values[0] if hardware_values else rehearsal.get("hardware"),
+        "runtime": runtime_values[0] if runtime_values else rehearsal.get("runtime"),
         "status": "ok" if passed else "blocked_or_failed",
         "passed": passed,
         "blockers": sorted(set(blockers)),
-        "rehearsal_passed": rehearsal.get("passed", False),
+        "rehearsal_passed": rehearsal_passed,
         "rehearsal_output": str(rehearsal_output),
         "sample_count": len(samples),
         "median_seconds_per_step": median_seconds,
@@ -731,9 +764,7 @@ def _run_case(
         "relative_timing_spread": relative_spread,
         "seconds_per_step_samples": timings,
         "ns_per_day_samples": throughputs,
-        "raw_outputs": [
-            str(out_dir / f"repeat-{repeat:02d}.json") for repeat in range(1, repeats + 1)
-        ],
+        "raw_outputs": attempted_outputs,
     }
 
 

@@ -109,6 +109,10 @@ class MDPerformanceResult:
     policy_blocker: str | None = None
     timing_boundary: str = "pure_compute_in_memory"
     timing_schema_version: str = "v2"
+    use_fused_kernel_requested: bool = False
+    use_fused_kernel_active: bool = False
+    requested_lj_route: str = ""
+    actual_lj_route: str = ""
 
     def to_dict(self) -> dict:
         """Return a JSON- and CSV-safe row."""
@@ -202,6 +206,16 @@ def _runtime_sync_fields_from_report(report: dict) -> dict:
     }
 
 
+def _can_run_fused_metal_lj() -> tuple[bool, str | None]:
+    """Return whether the fused Metal LJ kernel can run on the active device."""
+
+    if not mx.metal.is_available():
+        return False, "metal_unavailable"
+    if mx.default_device() != mx.gpu:
+        return False, "cpu_default_device"
+    return True, None
+
+
 def _baseline_fields_from_report(
     report: dict,
     *,
@@ -215,6 +229,8 @@ def _baseline_fields_from_report(
     neighbor_check_interval: int,
     frames: int,
     diagnostic_points: int,
+    selected_backend_override: str | None = None,
+    fallback_reason_override: str | None = None,
 ) -> dict:
     pair_count = int(report.get("pair_count") or 0)
     compact_pair_count = int(report.get("compact_pair_count") or pair_count)
@@ -235,7 +251,7 @@ def _baseline_fields_from_report(
         "fixture": case,
         "atom_count": particles,
         "step_count": steps,
-        "selected_backend": policy.selected_backend,
+        "selected_backend": selected_backend_override or policy.selected_backend,
         "selected_policy": policy.selected_policy,
         "selected_representation": str(report.get("representation_kind") or "unknown"),
         "neighbor_backend": None
@@ -246,7 +262,7 @@ def _baseline_fields_from_report(
         "candidate_waste_count": waste,
         "candidate_waste_fraction": waste_fraction,
         "compaction_backend": report.get("compaction_backend"),
-        "fallback_reason": report.get("fallback_reason"),
+        "fallback_reason": report.get("fallback_reason") or fallback_reason_override,
         "neighbor_build_wall_s": float(report.get("neighbor_rebuild_wall_seconds") or 0.0),
         "neighbor_update_wall_s": float(report.get("neighbor_update_wall_seconds") or 0.0),
         "force_eval_wall_s": force_eval_wall_s,
@@ -356,6 +372,9 @@ def run_synthetic_case(
     if not np.isfinite(neighbor_skin) or neighbor_skin < 0.0:
         msg = "neighbor_skin must be finite and non-negative"
         raise ValueError(msg)
+    if use_fused_kernel and mode == "dense":
+        msg = "--fused-lj requires neighbor-list execution and cannot be used with --mode dense"
+        raise ValueError(msg)
     positions, cell = fcc_lattice(particles, density=density)
     velocities = thermal_velocities(particles, temperature=temperature, seed=seed)
 
@@ -366,9 +385,26 @@ def run_synthetic_case(
         cell_provided=True,
         dense_threshold=dense_threshold,
     )
+    requested_lj_route = (
+        "fused_metal_lj"
+        if use_fused_kernel
+        else ("neighbor_pair_op_chain" if policy.use_neighbor_list else "dense_lj")
+    )
+    fused_active = False
+    fused_fallback: str | None = None
+    if use_fused_kernel:
+        if not policy.use_neighbor_list:
+            fused_fallback = "dense_policy_below_threshold"
+        elif policy.neighbor_backend != "mlx_cell_pairs":
+            fused_fallback = f"unsupported_neighbor_backend:{policy.neighbor_backend}"
+        elif cell is None or not cell.is_orthorhombic:
+            fused_fallback = "non_orthorhombic_cell"
+        else:
+            fused_active, fused_fallback = _can_run_fused_metal_lj()
+
     backend: NonbondedBackend = policy.potential_backend
     potential = LennardJonesPotential(
-        cutoff=2.5, backend=backend, use_fused_kernel=use_fused_kernel
+        cutoff=2.5, backend=backend, use_fused_kernel=fused_active
     )
     neighbor_manager = (
         NeighborListManager(
@@ -418,6 +454,21 @@ def run_synthetic_case(
     relative_energy_drift = energy_drift / max(abs(initial_energy), 1e-12)
     simulated_ps = steps * dt
     report = result.nonbonded_report
+    rep_kind = str(report.get("representation_kind") or "unknown")
+    if fused_active and (not policy.use_neighbor_list or rep_kind != "pairs"):
+        fused_active = False
+        fused_fallback = f"unexpected_representation:{rep_kind}"
+    if fused_active:
+        actual_lj_route = "fused_metal_lj"
+    elif not policy.use_neighbor_list or report.get("backend") == "dense_all_pairs":
+        actual_lj_route = "dense_lj"
+    elif rep_kind == "blocks":
+        actual_lj_route = "neighbor_block_op_chain"
+    else:
+        actual_lj_route = "neighbor_pair_op_chain"
+    effective_backend = (
+        f"{policy.selected_backend}+fused_lj" if fused_active else policy.selected_backend
+    )
     frames = int(np.asarray(result.sampled_positions).shape[0])
     diagnostic_points = int(np.asarray(result.diagnostic_steps).shape[0])
     return MDPerformanceResult(
@@ -433,7 +484,7 @@ def run_synthetic_case(
         ps_per_s=simulated_ps / wall_s if wall_s > 0.0 else 0.0,
         frames=frames,
         diagnostic_points=diagnostic_points,
-        backend=policy.selected_backend,
+        backend=effective_backend,
         estimated_dense_bytes=estimate_dense_nonbonded_bytes(particles, components="lj"),
         final_pair_count=int(np.asarray(result.pair_count)[-1]),
         rebuild_count=int(np.asarray(result.rebuild_count)[-1]),
@@ -444,6 +495,10 @@ def run_synthetic_case(
         final_temperature=float(np.asarray(result.temperature)[-1]),
         max_rss_mb=_max_rss_mb(),
         finite=_finite_result(result),
+        use_fused_kernel_requested=bool(use_fused_kernel),
+        use_fused_kernel_active=fused_active,
+        requested_lj_route=requested_lj_route,
+        actual_lj_route=actual_lj_route,
         **_baseline_fields_from_report(
             report,
             case="synthetic_lj",
@@ -456,6 +511,8 @@ def run_synthetic_case(
             neighbor_check_interval=neighbor_check_interval,
             frames=frames,
             diagnostic_points=diagnostic_points,
+            selected_backend_override=effective_backend,
+            fallback_reason_override=fused_fallback,
         ),
     )
 
@@ -601,6 +658,8 @@ def run_batched_synthetic_case(
             steps=steps,
             evaluation_interval=evaluation_interval,
         ),
+        requested_lj_route="batched_dense_lj",
+        actual_lj_route="batched_dense_lj",
     )
 
 
@@ -734,6 +793,8 @@ def run_atp_case(
         evaluation_sync_count=_evaluation_sync_count(steps=steps, evaluation_interval=25),
         timing_boundary="pure_compute_in_memory",
         timing_schema_version="v2",
+        requested_lj_route="artifact_force_terms",
+        actual_lj_route="artifact_force_terms",
     )
 
 
@@ -758,6 +819,20 @@ def build_payload(
 ) -> dict:
     """Run the selected benchmark cases and return a payload."""
 
+    if use_fused_kernel:
+        if replicas != 1:
+            msg = "--fused-lj requires --replicas 1"
+            raise ValueError(msg)
+        if mode == "dense":
+            msg = "--fused-lj requires neighbor-list execution and cannot be used with --mode dense"
+            raise ValueError(msg)
+        if include_atp:
+            msg = (
+                "--fused-lj applies only to synthetic LJ cases and cannot be "
+                "combined with --include-atp"
+            )
+            raise ValueError(msg)
+
     if replicas == 1:
         cases = [
             run_synthetic_case(
@@ -772,6 +847,7 @@ def build_payload(
                 neighbor_check_interval=neighbor_check_interval,
                 neighbor_skin=neighbor_skin,
                 block_size=block_size,
+                use_fused_kernel=use_fused_kernel,
             )
             for size in sizes
         ]
@@ -857,6 +933,7 @@ def build_payload(
             "neighbor_check_interval": neighbor_check_interval,
             "neighbor_skin": neighbor_skin,
             "block_size": block_size,
+            "use_fused_kernel": bool(use_fused_kernel),
             "replicas": replicas,
             "include_atp": include_atp,
             "prepared": str(prepared) if prepared is not None else None,
