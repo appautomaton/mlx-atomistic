@@ -805,6 +805,107 @@ def test_stiff_connected_disconnected_branching_and_export_parity():
     np.testing.assert_allclose(kin_sc_def.populations[1], ref_sc_def, rtol=0.0, atol=1e-13)
 
 
+def test_three_timescale_chains_stiff_defective_scc_and_duhamel_overflow():
+    from mlx_atomistic.qc.photophysics import _duhamel_integral
+
+    # 1. 3-scale reversible chain (1e-6, 1e3, 1e12) at t = 1e-12, 1e-3, 1e6.
+    k_3a = np.array(
+        [
+            [-1.0e-6, 1.0e-6, 0.0, 0.0],
+            [1.0e-6, -(1.0e-6 + 1.0e3), 1.0e3, 0.0],
+            [0.0, 1.0e3, -(1.0e3 + 1.0e12), 1.0e12],
+            [0.0, 0.0, 1.0e12, -1.0e12],
+        ],
+        dtype=np.float64,
+    )
+    kin_3a = solve_master_equation(k_3a, [1.0, 0.0, 0.0, 0.0], [0.0, 1.0e-12, 1.0e-3, 1.0e6])
+    assert kin_3a.dark_state_lifetime_s == pytest.approx(0.75e6, rel=1e-8, abs=0.0)
+    assert float(np.min(kin_3a.populations)) >= 0.0
+    np.testing.assert_allclose(np.sum(kin_3a.populations, axis=1), 1.0, rtol=0.0, atol=1e-12)
+    assert kin_3a.populations[3, 0] == pytest.approx(
+        0.25 + 0.75 * math.exp(-4.0 / 3.0), rel=1e-8, abs=0.0
+    )
+    np.testing.assert_allclose(kin_3a.steady_state, [0.25, 0.25, 0.25, 0.25], rtol=0.0, atol=1e-13)
+
+    # 2. 3-scale reversible chain (1e-12, 1.0, 1e12) spanning 1e24 stiffness at t = 1.0 and 1e12.
+    k_3b = np.array(
+        [
+            [-1.0e-12, 1.0e-12, 0.0, 0.0],
+            [1.0e-12, -(1.0e-12 + 1.0), 1.0, 0.0],
+            [0.0, 1.0, -(1.0 + 1.0e12), 1.0e12],
+            [0.0, 0.0, 1.0e12, -1.0e12],
+        ],
+        dtype=np.float64,
+    )
+    kin_3b = solve_master_equation(k_3b, [0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 1.0e12])
+    assert kin_3b.dark_state_lifetime_s == pytest.approx(0.75e12, rel=1e-10, abs=0.0)
+    assert float(np.min(kin_3b.populations)) >= 0.0
+    np.testing.assert_allclose(np.sum(kin_3b.populations, axis=1), 1.0, rtol=0.0, atol=1e-12)
+    assert kin_3b.populations[1, 1] == pytest.approx(
+        (1.0 / 3.0) + (2.0 / 3.0) * math.exp(-1.5), rel=1e-10, abs=0.0
+    )
+    assert kin_3b.populations[2, 0] == pytest.approx(
+        0.25 * (1.0 - math.exp(-4.0 / 3.0)), rel=1e-10, abs=0.0
+    )
+
+    # 3. 5-state multi-sink 3-scale (1e-6, 1e3, 1e12) branching into sinks 0 and 4 (ratio 3:1).
+    k_5s = np.array(
+        [
+            [0.0, 3.0e-6, 0.0, 0.0, 0.0],
+            [0.0, -(4.0e-6 + 1.0e3), 1.0e3, 0.0, 0.0],
+            [0.0, 1.0e3, -(1.0e3 + 1.0e12), 1.0e12, 0.0],
+            [0.0, 0.0, 1.0e12, -1.0e12, 0.0],
+            [0.0, 1.0e-6, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    kin_5s = solve_master_equation(
+        k_5s, [0.0, 1.0, 0.0, 0.0, 0.0], [0.0, 1.0e-3, 0.75e6, 1.0e9]
+    )
+    assert kin_5s.dark_state_lifetime_s == pytest.approx(0.75e6, rel=1e-8, abs=0.0)
+    assert float(np.min(kin_5s.populations)) >= 0.0
+    np.testing.assert_allclose(np.sum(kin_5s.populations, axis=1), 1.0, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(
+        kin_5s.steady_state, [0.75, 0.0, 0.0, 0.0, 0.25], rtol=0.0, atol=1e-14
+    )
+    assert kin_5s.populations[1, 1] == pytest.approx(
+        (1.0 / 3.0) + (2.0 / 3.0) * math.exp(-1.5), rel=1e-8, abs=0.0
+    )
+    absorbed = 1.0 - math.exp(-1.0)
+    assert kin_5s.populations[2, 0] == pytest.approx(0.75 * absorbed, rel=1e-8, abs=0.0)
+    assert kin_5s.populations[2, 4] == pytest.approx(0.25 * absorbed, rel=1e-8, abs=0.0)
+
+    # 4. 4-state stiff defective SCC (1e12 defective 3-block coupled to state 0 at 1e-6).
+    k_stiff_def = np.array(
+        [
+            [-1.0e-6, 1.0e-6, 0.0, 0.0],
+            [1.0e-6, -(1.0e-6 + 2.0e12), 0.0, 1.0e12],
+            [0.0, 1.0e12, -1.0e12, 0.0],
+            [0.0, 1.0e12, 1.0e12, -1.0e12],
+        ],
+        dtype=np.float64,
+    )
+    kin_sd = solve_master_equation(
+        k_stiff_def, [1.0, 0.0, 0.0, 0.0], [0.0, 1.0e-12, 1.0e6, 1.0e9]
+    )
+    assert kin_sd.dark_state_lifetime_s == pytest.approx(0.8e6, rel=1e-9, abs=0.0)
+    assert float(np.min(kin_sd.populations)) >= 0.0
+    np.testing.assert_allclose(np.sum(kin_sd.populations, axis=1), 1.0, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(kin_sd.steady_state, [0.2, 0.2, 0.2, 0.4], rtol=0.0, atol=1e-13)
+    assert kin_sd.populations[2, 0] == pytest.approx(
+        0.2 + 0.8 * math.exp(-1.25), rel=1e-9, abs=0.0
+    )
+    np.testing.assert_allclose(kin_sd.populations[-1], [0.2, 0.2, 0.2, 0.4], rtol=0.0, atol=1e-12)
+
+    # 5. _duhamel_integral avoids nan+nanj when mu * t overflows to -inf + inf*j.
+    lam_slow = complex(-1.0e-300, 0.0)
+    mu_fast_osc = complex(-1.0e12, 1.0e12)
+    val = _duhamel_integral(lam_slow, mu_fast_osc, 1.0e300)
+    assert np.isfinite(val)
+    expected_val = complex(math.exp(-1.0), 0.0) / (lam_slow - mu_fast_osc)
+    assert abs(val - expected_val) <= 1e-15 * abs(expected_val)
+
+
 def test_result_dataclass_equality_and_unconverged_rhf_soc():
     h2o = _sys_from_angstrom(_H2O_ANGSTROM)
     bs = load_basis(h2o, "sto-3g")

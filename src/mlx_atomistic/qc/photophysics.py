@@ -1114,17 +1114,187 @@ def _solve_modal_coefficients(
     return np.asarray(coeffs, dtype=np.complex128)
 
 
+def _extract_interior_shifts(
+    w_full: np.ndarray,
+    leak: np.ndarray | None,
+    min_inv: float,
+    max_dir: float,
+) -> list[float]:
+    """Identify log-separated interior rate scales between ``min_inv`` and ``max_dir``."""
+
+    rates = w_full[w_full > 0.0]
+    if leak is not None:
+        leak_pos = leak[leak > 0.0]
+        if leak_pos.size > 0:
+            rates = np.concatenate((rates, leak_pos)) if rates.size > 0 else leak_pos
+    if rates.size == 0:
+        return []
+
+    log_rates = np.sort(np.log10(rates))
+    clusters: list[float] = []
+    cur = [float(log_rates[0])]
+    for val in log_rates[1:]:
+        if float(val) - cur[-1] <= 1.5:
+            cur.append(float(val))
+        else:
+            clusters.append(10.0 ** (sum(cur) / len(cur)))
+            cur = [float(val)]
+    clusters.append(10.0 ** (sum(cur) / len(cur)))
+
+    lo_cut = 10.0 * min_inv
+    hi_cut = 0.1 * max_dir
+    raw_shifts = [s for s in clusters if lo_cut < s < hi_cut]
+    if not raw_shifts and max_dir / min_inv > 1e8:
+        raw_shifts.append(math.sqrt(max_dir * min_inv))
+
+    # Deduplicate anchors closer than 2 decades so band cutpoints stay well separated.
+    dedup: list[float] = []
+    for s in raw_shifts:
+        if not dedup or (s / dedup[-1]) > 1e2:
+            dedup.append(s)
+    return dedup
+
+
+def _select_interval_indices(
+    vals: np.ndarray,
+    lo_inc: float,
+    hi_exc: float,
+) -> np.ndarray:
+    """Select indices with ``lo_inc <= |val| < hi_exc``, keeping conjugate pairs intact."""
+
+    mags = np.abs(vals)
+    selected = (mags >= lo_inc) & (mags < hi_exc)
+    # Keep complex conjugate partners paired when a pair sits right on a boundary.
+    n = vals.size
+    for i in range(n):
+        if selected[i] and abs(vals[i].imag) > 1e-12 * max(1e-300, float(mags[i])):
+            conj_i = np.conj(vals[i])
+            for j in range(n):
+                if (
+                    j != i
+                    and not selected[j]
+                    and abs(vals[j] - conj_i) <= 1e-8 * max(1e-300, float(mags[i]))
+                ):
+                    selected[j] = True
+                    break
+    return np.flatnonzero(selected)
+
+
+def _multiband_shifted_eigenpairs(
+    k_direct: np.ndarray,
+    inv_neg_k: np.ndarray,
+    lam_dir: np.ndarray,
+    v_dir: np.ndarray,
+    mu_inv: np.ndarray,
+    v_inv: np.ndarray,
+    min_inv: float,
+    max_dir: float,
+    w_full: np.ndarray,
+    leak: np.ndarray | None,
+    is_eliminated_unichain: bool,
+) -> tuple[np.ndarray, np.ndarray | None, bool] | None:
+    """Resolve 3+ timescale spectra via subtraction-free shifted M-matrix resolvents."""
+
+    q = k_direct.shape[0]
+    shifts = _extract_interior_shifts(w_full, leak, min_inv, max_dir)
+    if not shifts:
+        return None
+
+    anchors = [min_inv, *shifts, max_dir]
+    cuts = [math.sqrt(anchors[i] * anchors[i + 1]) for i in range(len(anchors) - 1)]
+
+    lam_parts: list[np.ndarray] = []
+    v_parts: list[np.ndarray] = []
+    max_res = 0.0
+
+    # Bottom band (sigma = 0): (-K)^{-1} resolves modes strictly below cuts[0].
+    mu_abs = np.abs(mu_inv)
+    mu_max = float(np.max(mu_abs)) if mu_abs.size else 0.0
+    valid_inv = mu_abs > 1e-13 * mu_max
+    lam_inv_all = np.where(valid_inv, -1.0 / np.where(valid_inv, mu_inv, 1.0), np.inf + 0.0j)
+    bot_idx = _select_interval_indices(lam_inv_all, 0.0, cuts[0])
+    if bot_idx.size > 0:
+        mu_bot = mu_inv[bot_idx]
+        lam_bot = np.asarray(-1.0 / mu_bot, dtype=np.complex128)
+        v_bot = v_inv[:, bot_idx]
+        max_res = max(max_res, _max_mode_residual(inv_neg_k, mu_bot, v_bot))
+        lam_parts.append(lam_bot)
+        v_parts.append(v_bot)
+
+    # Interior bands: subtraction-free shifted resolvent R(sigma) = (sigma I - K)^{-1}.
+    m_full = w_full.shape[0]
+    for b_idx, sigma in enumerate(shifts):
+        if is_eliminated_unichain:
+            r_full = _gth_m_matrix_inverse(w_full, np.full(m_full, sigma, dtype=np.float64))
+            r_op = np.ascontiguousarray(r_full[1:, 1:] - r_full[1:, [0]], dtype=np.float64)
+        else:
+            assert leak is not None
+            r_op = _gth_m_matrix_inverse(w_full, leak + sigma)
+
+        r_bal, t_r = scipy.linalg.matrix_balance(r_op, separate=False)
+        mu_s, v_r_bal = scipy.linalg.eig(r_bal, check_finite=False)
+        v_s = _col_normalize(t_r @ v_r_bal)
+
+        mu_s_abs = np.abs(mu_s)
+        good_mu = (mu_s_abs * sigma >= 1e-6) & (np.abs(1.0 - mu_s * sigma) >= 1e-6)
+        lam_s_all = np.where(
+            good_mu,
+            sigma - 1.0 / np.where(good_mu, mu_s, 1.0),
+            np.inf + 0.0j,
+        )
+        mid_idx = _select_interval_indices(lam_s_all, cuts[b_idx], cuts[b_idx + 1])
+        if mid_idx.size > 0:
+            mu_mid = mu_s[mid_idx]
+            lam_mid = np.asarray(sigma - 1.0 / mu_mid, dtype=np.complex128)
+            v_mid = v_s[:, mid_idx]
+            max_res = max(max_res, _max_mode_residual(r_op, mu_mid, v_mid))
+            lam_parts.append(lam_mid)
+            v_parts.append(v_mid)
+
+    # Top band (sigma = inf): direct balanced K resolves modes at or above cuts[-1].
+    top_idx = _select_interval_indices(lam_dir, cuts[-1], math.inf)
+    if top_idx.size > 0:
+        lam_top = np.asarray(lam_dir[top_idx], dtype=np.complex128)
+        v_top = v_dir[:, top_idx]
+        max_res = max(max_res, _max_mode_residual(k_direct, lam_top, v_top))
+        lam_parts.append(lam_top)
+        v_parts.append(v_top)
+
+    total_modes = sum(part.size for part in lam_parts)
+    if total_modes != q:
+        return None
+
+    lam_all = np.concatenate(lam_parts)
+    v_all = np.hstack(v_parts)
+    cond = float(np.linalg.cond(v_all))
+    usable = (
+        np.isfinite(cond)
+        and cond < _EIG_COND_LIMIT
+        and np.isfinite(max_res)
+        and max_res < _EIG_RESIDUAL_LIMIT
+        and bool(np.all(np.isfinite(lam_all)))
+    )
+    return lam_all, (v_all if usable else None), usable
+
+
 def _stitched_eigenpairs(
     k_direct: np.ndarray,
     inv_neg_k: np.ndarray,
+    *,
+    w_full: np.ndarray | None = None,
+    leak: np.ndarray | None = None,
+    is_eliminated_unichain: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, bool]:
     """Compute certified eigenpairs across arbitrary stiffness from ``K`` and ``(-K)^{-1}``.
 
     Fast modes (``|lambda| >= midpoint``) are extracted from balanced
     ``k_direct``, and slow modes (``1/|mu| < midpoint``) are extracted from
-    balanced ``inv_neg_k``. Complex conjugate pairs are kept intact across the
-    split, and spectral propagation is enabled only when column-normalized
-    conditioning and scale-invariant per-mode residuals both pass.
+    balanced ``inv_neg_k``. When intermediate timescales degrade the 2-band
+    residuals and ``w_full`` is supplied, refines intermediate bands using
+    subtraction-free shifted M-matrix resolvents ``(sigma I - K)^{-1}``.
+    Complex conjugate pairs are kept intact across splits, and spectral
+    propagation is enabled only when column-normalized conditioning and
+    scale-invariant per-mode residuals both pass.
     """
 
     q = k_direct.shape[0]
@@ -1222,27 +1392,109 @@ def _stitched_eigenpairs(
         and res_slow < _EIG_RESIDUAL_LIMIT
         and bool(np.all(np.isfinite(lam_all)))
     )
-    return (
-        lam_all,
-        v_all if usable else None,
-        usable,
-    )
+    if usable:
+        return lam_all, v_all, True
+
+    # If 2-band residuals degraded (3+ separated timescales), refine via shifted resolvents.
+    if w_full is not None and (is_eliminated_unichain or leak is not None):
+        mb = _multiband_shifted_eigenpairs(
+            k_direct,
+            inv_neg_k,
+            lam_dir,
+            v_dir,
+            mu_inv,
+            v_inv,
+            min_inv,
+            max_dir,
+            w_full,
+            leak,
+            is_eliminated_unichain,
+        )
+        if mb is not None:
+            return mb
+
+    return lam_all, None, False
+
+
+def _gth_extrap_propagate(
+    w_mat: np.ndarray,
+    p0: np.ndarray,
+    t: float,
+    *,
+    rtol: float = 1e-13,
+    max_doublings: int = 12,
+) -> np.ndarray:
+    """Propagate ``dp/dt = K p`` over ``[0, t]`` via L-stable GTH-extrapolated Implicit Euler.
+
+    Uses only subtraction-free shifted M-matrix solves
+    ``P(h) = (I - h K)^{-1} = _gth_m_matrix_inverse(h * w_mat, 1)``, avoiding
+    diagonal cancellation, negative explosions, and ``expm`` overflow even on
+    stiff defective blocks or 3+ timescale generators with ``||K|| * t >> 1e18``.
+    """
+
+    if t == 0.0:
+        return p0.copy()
+    m = w_mat.shape[0]
+    ones = np.ones(m, dtype=np.float64)
+    seq = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32)
+    n_sub = 4
+    best_p = p0.copy()
+    best_err = math.inf
+
+    for _ in range(max_doublings):
+        h_big = t / n_sub
+        tol_step = max(1e-15, rtol / n_sub)
+        table: list[list[np.ndarray]] = []
+        e_step: np.ndarray | None = None
+        err = math.inf
+        for k, nk in enumerate(seq):
+            h = h_big / nk
+            p_h = _gth_m_matrix_inverse(w_mat * h, ones)
+            t_k0 = np.linalg.matrix_power(p_h, nk)
+            row = [t_k0]
+            for j in range(1, k + 1):
+                denom = (nk / seq[k - j]) - 1.0
+                row.append(row[j - 1] + (row[j - 1] - table[k - 1][j - 1]) / denom)
+            table.append(row)
+            if k >= 2:
+                err = float(np.max(np.abs(row[-1] - row[-2])))
+                if np.isfinite(err) and err <= tol_step:
+                    e_step = row[-1]
+                    break
+            e_step = row[-1]
+        if e_step is not None and np.all(np.isfinite(e_step)):
+            e_total = np.linalg.matrix_power(e_step, n_sub)
+            p_cand = e_total @ p0
+            if np.all(np.isfinite(p_cand)):
+                est_total = err * n_sub
+                if est_total < best_err:
+                    best_err = est_total
+                    best_p = p_cand
+                if np.isfinite(err) and err <= tol_step:
+                    return np.ascontiguousarray(best_p, dtype=np.float64)
+        n_sub *= 2
+
+    return np.ascontiguousarray(best_p, dtype=np.float64)
 
 
 def _duhamel_integral(lam: complex, mu: complex, t: float) -> complex:
     """Evaluate ``int_0^t exp(mu * (t - tau)) * exp(lam * tau) dtau`` safely."""
 
-    a = complex(min(float(lam.real), 0.0), float(lam.imag)) * t
-    b = complex(min(float(mu.real), 0.0), float(mu.imag)) * t
-    if a.real < b.real:
-        a, b = b, a
+    lam_c = complex(min(float(lam.real), 0.0), float(lam.imag))
+    mu_c = complex(min(float(mu.real), 0.0), float(mu.imag))
+    if lam_c.real < mu_c.real:
+        lam_c, mu_c = mu_c, lam_c
+    a = lam_c * t
     if a.real <= -745.0:
         return 0.0 + 0.0j
     e_a = complex(np.exp(a))
-    delta = b - a
+    diff_rate = mu_c - lam_c
+    delta = diff_rate * t
+    if not np.isfinite(delta) or delta.real <= -745.0:
+        return e_a / (lam_c - mu_c)
     if abs(delta) < 1e-7:
         return t * e_a * (1.0 + 0.5 * delta + (delta * delta) / 6.0)
-    e_d = complex(np.exp(delta)) if delta.real > -745.0 else (0.0 + 0.0j)
+    e_d = complex(np.exp(delta))
     return t * e_a * (e_d - 1.0) / delta
 
 
@@ -1272,7 +1524,13 @@ def _scc_nonzero_eigenvalues(
             root = int(np.argmax(pi_scc))
             _, kp, _, inv_k = _gth_unichain_factor(k_scc, root, set(range(q)))
             k_elim = np.ascontiguousarray(kp[1:, 1:] - kp[1:, [0]], dtype=np.float64)
-            lam_scc, _, _ = _stitched_eigenpairs(k_elim, inv_k)
+            w_p = _offdiag_transition_weights(kp)
+            lam_scc, _, _ = _stitched_eigenpairs(
+                k_elim,
+                inv_k,
+                w_full=w_p,
+                is_eliminated_unichain=True,
+            )
             nz_parts.append(lam_scc)
         else:
             in_scc = np.zeros(m_wcc, dtype=bool)
@@ -1297,7 +1555,13 @@ def _scc_nonzero_eigenvalues(
             b_sub = np.array(w_sub, dtype=np.float64, copy=True)
             np.fill_diagonal(b_sub, -(leak + np.sum(w_sub, axis=0)))
             n_inv = _gth_m_matrix_inverse(w_sub, leak)
-            lam_scc, _, _ = _stitched_eigenpairs(b_sub, n_inv)
+            lam_scc, _, _ = _stitched_eigenpairs(
+                b_sub,
+                n_inv,
+                w_full=w_sub,
+                leak=leak,
+                is_eliminated_unichain=False,
+            )
             nz_parts.append(lam_scc)
 
     if not nz_parts:
@@ -1348,6 +1612,10 @@ def _solve_wcc(
     tau_wcc = (-1.0 / float(np.max(decaying))) if decaying.size > 0 else math.inf
     slowest_decay = (1.0 / tau_wcc) if (math.isfinite(tau_wcc) and tau_wcc > 0.0) else 0.0
     decay_cutoff = max(_DECAY_CUTOFF, 10.0 * m)
+    pos_w = w_wcc[w_wcc > 0.0]
+    max_rate_wcc = float(np.max(pos_w)) if pos_w.size > 0 else 0.0
+    min_rate_wcc = float(np.min(pos_w)) if pos_w.size > 0 else 0.0
+    stiff_wcc = min_rate_wcc > 0.0 and (max_rate_wcc / min_rate_wcc) > 1e6
     pops = np.empty((n_t, m), dtype=np.float64)
 
     if len(term_sccs) == 1:
@@ -1373,14 +1641,19 @@ def _solve_wcc(
         v_mat: np.ndarray | None = None
         coeffs = np.empty(0, dtype=np.complex128)
 
+        w_p = _offdiag_transition_weights(kp)
         if m == 2:
             use_spectral = True
-            w_p = _offdiag_transition_weights(kp)
             evals_red = np.array([-float(w_p[1, 0] + w_p[0, 1]) + 0.0j], dtype=np.complex128)
             v_mat = np.ones((1, 1), dtype=np.complex128)
             coeffs = y0_keep.astype(np.complex128)
         else:
-            lam_cand, v_cand, usable = _stitched_eigenpairs(k_elim, inv_k)
+            lam_cand, v_cand, usable = _stitched_eigenpairs(
+                k_elim,
+                inv_k,
+                w_full=w_p,
+                is_eliminated_unichain=True,
+            )
             if usable and v_cand is not None:
                 c_cand = _solve_modal_coefficients(v_cand, y0_keep)
                 if c_cand is not None:
@@ -1406,6 +1679,9 @@ def _solve_wcc(
             else:
                 if slowest_decay > 0.0 and slowest_decay * t > decay_cutoff:
                     pops[idx] = p_ss
+                elif stiff_wcc or max_rate_wcc * float(t) > 50.0:
+                    pt = _gth_extrap_propagate(w_wcc, p0_wcc, float(t))
+                    pops[idx] = _clean_population_vector(pt)
                 else:
                     yt = scipy.linalg.expm(k_elim * t) @ y0_keep
                     y_full[perm[1:]] = yt
@@ -1451,7 +1727,13 @@ def _solve_wcc(
         p_ss = np.ascontiguousarray(p_ss / ss_total, dtype=np.float64)
 
     # Attempt stiffness-free modal transient propagation + exact sink decoupling.
-    lam_u, v_u, usable_u = _stitched_eigenpairs(b_u, n_u)
+    lam_u, v_u, usable_u = _stitched_eigenpairs(
+        b_u,
+        n_u,
+        w_full=w_u,
+        leak=leak_u,
+        is_eliminated_unichain=False,
+    )
     coeffs_u = (
         _solve_modal_coefficients(v_u, p0_u)
         if (usable_u and v_u is not None)
@@ -1472,7 +1754,13 @@ def _solve_wcc(
             root_s = int(np.argmax(pi_s))
             perm_s, kp_s, pi_p, inv_s = _gth_unichain_factor(k_s, root_s, set(range(len(scc))))
             k_elim_s = np.ascontiguousarray(kp_s[1:, 1:] - kp_s[1:, [0]], dtype=np.float64)
-            lam_s, v_s, usable_s = _stitched_eigenpairs(k_elim_s, inv_s)
+            w_ps = _offdiag_transition_weights(kp_s)
+            lam_s, v_s, usable_s = _stitched_eigenpairs(
+                k_elim_s,
+                inv_s,
+                w_full=w_ps,
+                is_eliminated_unichain=True,
+            )
             if not (usable_s and v_s is not None):
                 use_modal_branch = False
                 break
@@ -1554,6 +1842,9 @@ def _solve_wcc(
                     ys_full[perm_s[0]] = -float(np.sum(ys_sub))
                     ps_t = alpha_t * pi_s + ys_full
                     pt[s_idx] = ps_t
+            pops[idx] = _clean_population_vector(pt)
+        elif stiff_wcc or max_rate_wcc * float(t) > 50.0:
+            pt = _gth_extrap_propagate(w_wcc, p0_wcc, float(t))
             pops[idx] = _clean_population_vector(pt)
         else:
             pt = scipy.linalg.expm(k_wcc * float(t)) @ p0_wcc
