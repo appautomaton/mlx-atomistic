@@ -1132,7 +1132,7 @@ def _assert_gbsa_controlled_ok(payload):
     )
     assert payload["fixture"] == "gbsa_obc_small"
     assert payload["case"] == "gbsa-obc-small"
-    assert payload["status"] == "ok"
+    assert payload["status"] == "ok", payload.get("blocker")
     assert payload["atom_count"] == 4
     assert payload["step_count"] == 1
     assert payload["evaluation_count"] == 1
@@ -1162,7 +1162,7 @@ def _assert_tip4p_controlled_ok(payload):
     )
     assert payload["fixture"] == "tip4p_ew_water"
     assert payload["case"] == "tip4p-ew-water"
-    assert payload["status"] == "ok"
+    assert payload["status"] == "ok", payload.get("blocker")
     assert payload["atom_count"] == 4
     assert payload["step_count"] == 1
     assert payload["evaluation_count"] == 1
@@ -1245,8 +1245,6 @@ def test_openmm_controlled_cases_missing_openmm_blocked(monkeypatch):
 
 @pytest.mark.reference
 def test_openmm_controlled_gbsa_case_reference_ok():
-    import openmm  # noqa: F401 - fail explicitly when --run-reference lacks OpenMM
-
     script = ROOT / "scripts" / "benchmark_openmm_opencl.py"
     result = subprocess.run(
         [
@@ -1296,8 +1294,6 @@ def test_openmm_controlled_gbsa_case_reference_ok():
 
 @pytest.mark.reference
 def test_openmm_controlled_tip4p_case_reference_ok():
-    import openmm  # noqa: F401 - fail explicitly when --run-reference lacks OpenMM
-
     script = ROOT / "scripts" / "benchmark_openmm_opencl.py"
     result = subprocess.run(
         [
