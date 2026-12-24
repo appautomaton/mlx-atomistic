@@ -1088,10 +1088,24 @@ def test_stark_electric_field_anisotropic_skewed_auto_alpha_and_input_validation
         shifted_pme.field_mv_cm, base_pme.field_mv_cm, rtol=1e-5, atol=1e-5
     )
 
-    # 4. Boolean and float exclude_indices and bool kmax must fail closed.
+    # 4. Boolean (Python and NumPy), float exclude_indices, bool kmax fail closed,
+    #    while per-probe sets and empty sets work cleanly.
+    probes_two = np.array([[6.0, 6.0, 6.0], [3.0, 3.0, 3.0]], dtype=np.float64)
+    res_sets = compute_local_electric_field(
+        pos_c, q_c, probes_two, cell=box_cubic, exclude_indices=[{0, 1}, set()]
+    )
+    res_lists = compute_local_electric_field(
+        pos_c, q_c, probes_two, cell=box_cubic, exclude_indices=[[0, 1], []]
+    )
+    np.testing.assert_allclose(res_sets.field_mv_cm, res_lists.field_mv_cm, atol=1e-12)
+
     with pytest.raises(ValueError, match="integer"):
         compute_local_electric_field(
             pos_c, q_c, probe_c, cell=box_cubic, exclude_indices=[True, False]
+        )
+    with pytest.raises(ValueError, match="integer"):
+        compute_local_electric_field(
+            pos_c, q_c, probe_c, cell=box_cubic, exclude_indices=[np.bool_(True), 1]
         )
     with pytest.raises(ValueError, match="integer"):
         compute_local_electric_field(
@@ -1100,6 +1114,15 @@ def test_stark_electric_field_anisotropic_skewed_auto_alpha_and_input_validation
     with pytest.raises(ValueError, match="positive integer"):
         compute_local_electric_field(
             pos_c, q_c, probe_c, cell=box_cubic, mode="ewald", kmax=True  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="positive integer"):
+        compute_local_electric_field(
+            pos_c,
+            q_c,
+            probe_c,
+            cell=box_cubic,
+            mode="ewald",
+            kmax=np.bool_(True),  # type: ignore[arg-type]
         )
 
 

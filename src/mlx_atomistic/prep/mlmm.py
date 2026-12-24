@@ -428,7 +428,11 @@ def strip_covalent_active_region(
             dists = np.linalg.norm(delta, axis=-1)
             active_max_pair_distance = float(np.max(dists))
             if active_max_pair_distance >= real_cutoff:
-                coord_unit = str(prepared.metadata.units.get("coordinates", "angstrom"))
+                coord_unit = str(
+                    prepared.metadata.units.get("coordinates")
+                    or prepared.metadata.units.get("length")
+                    or "angstrom"
+                )
                 warnings.warn(
                     f"active region diameter ({active_max_pair_distance:.2f} {coord_unit}) "
                     f"reaches or exceeds pme_real_cutoff ({real_cutoff:.2f} {coord_unit}), "

@@ -1473,6 +1473,8 @@ def _normalize_exclude_indices(
         return [frozenset() for _ in range(n_probes)]
 
     def _validate_one_set(items: Any) -> frozenset[int]:
+        if isinstance(items, (set, frozenset)):
+            items = list(items)
         raw = np.asarray(items)
         if raw.size == 0:
             return frozenset()
@@ -1482,7 +1484,9 @@ def _normalize_exclude_indices(
         if raw.dtype == bool or not np.issubdtype(raw.dtype, np.integer):
             msg = "exclude_indices must contain integer atom indices, not booleans or floats"
             raise ValueError(msg)
-        if isinstance(items, (list, tuple)) and any(isinstance(v, bool) for v in items):
+        if isinstance(items, (list, tuple)) and any(
+            isinstance(v, (bool, np.bool_)) for v in items
+        ):
             msg = "exclude_indices must contain integer atom indices, not booleans"
             raise ValueError(msg)
         arr = raw.astype(np.int64, copy=False)
@@ -1988,7 +1992,7 @@ def compute_local_electric_field(
     if alpha is not None and (not np.isfinite(alpha) or float(alpha) <= 0.0):
         msg = "alpha must be finite and positive when provided"
         raise ValueError(msg)
-    if isinstance(kmax, bool) or int(kmax) != kmax or kmax < 1:
+    if isinstance(kmax, (bool, np.bool_)) or int(kmax) != kmax or kmax < 1:
         msg = "kmax must be a positive integer"
         raise ValueError(msg)
     if not np.isfinite(coulomb_constant):
