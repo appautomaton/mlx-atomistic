@@ -593,6 +593,162 @@ def test_edge_cases_validation_and_immutability() -> None:
         )
         run_riump2(uhf_oh, bad_nuc)
 
+    # P1-2: lindep and pair_screen_tol rejected with prebuilt RIIntegrals.
+    with pytest.raises(ValueError, match="cannot be passed"):
+        run_uhf(ri_oh, spin=1, lindep=1e-10)
+    with pytest.raises(ValueError, match="cannot be passed"):
+        run_uhf(ri_oh, spin=1, pair_screen_tol=1e-10)
+
+    # P2-3: UHFResult rejects asymmetric AO matrices.
+    asym_f = uhf_oh.fock_matrix_alpha.copy()
+    asym_f[0, 1] += 1.0
+    with pytest.raises(ValueError, match="symmetric"):
+        replace(uhf_oh, fock_matrix_alpha=asym_f)
+
+    # P2-4: run_riump2 rejects MolecularSystem with mismatched nuclear repulsion energy.
+    oh_moved = _make_system([("O", (0.0, 0.0, 0.0)), ("H", (0.0, 0.0, 2.5))], spin=1)
+    with pytest.raises(ValueError, match="nuclear_repulsion_energy"):
+        run_riump2(uhf_oh, ri_oh, system=oh_moved, config=RIUMP2Config(frozen_core=True))
+
+    # P2-2: Non-finite Fock from extreme initial_density raises ValueError cleanly.
+    huge_d = 1e308 * np.eye(ri_oh.n_ao, dtype=np.float64)
+    with pytest.raises(ValueError, match="non-finite"):
+        run_uhf(ri_oh, spin=1, initial_density=(huge_d, huge_d), config=UHFConfig(diis_space=0))
+
+
+def test_audit_hardening_level_shift_trace_tiling_and_extreme_regimes() -> None:
+    """Regression suite for P0/P1/P2 audit findings on RI-UHF and RI-UMP2."""
+
+    # 1. P0-1: level_shift > 0 on non-aufbau sigma_u^2 initial_density must escape
+    # and never certify an inconsistent hybrid state.
+    for basis, lshift in (("sto-3g", 2.0), ("def2-svp", 3.0)):
+        h2 = _make_system(_H2_EQ_ATOMS, spin=0)
+        ri_h2 = build_ri_integrals(h2, basis, aux_basis="def2-svp-jkfit")
+        uhf_ref = run_uhf(ri_h2, spin=0, config=_TIGHT_UHF_CFG)
+        c_u = uhf_ref.mo_coefficients_alpha[:, 1:2]
+        p_u = c_u @ c_u.T
+        uhf_ls = run_uhf(
+            ri_h2,
+            spin=0,
+            initial_density=(p_u, p_u),
+            config=UHFConfig(max_iterations=200, level_shift=lshift),
+        )
+        assert uhf_ls.converged
+        assert abs(uhf_ls.total_energy - uhf_ref.total_energy) <= 1e-8
+        # Verify returned density and Fock are mutually consistent.
+        h_core = ri_h2.kinetic + ri_h2.nuclear
+        e_from_ret = 0.5 * (
+            float(np.sum(uhf_ls.density_matrix_alpha * (h_core + uhf_ls.fock_matrix_alpha)))
+            + float(np.sum(uhf_ls.density_matrix_beta * (h_core + uhf_ls.fock_matrix_beta)))
+        ) + ri_h2.nuclear_repulsion_energy
+        assert abs(e_from_ret - uhf_ls.total_energy) <= 1e-8
+
+    # 2. P1-1: Slightly mis-scaled wrong-trace initial_density must not stop at iter 1
+    # with an energy error exceeding energy_tol.
+    o2 = _make_system(_O2_ATOMS, spin=2)
+    ri_o2 = build_ri_integrals(o2, "sto-3g", aux_basis="def2-svp-jkfit")
+    uhf_o2_ref = run_uhf(ri_o2, spin=2, config=_TIGHT_UHF_CFG)
+    scale = 1.0 - 5e-9
+    uhf_o2_pert = run_uhf(
+        ri_o2,
+        spin=2,
+        initial_density=(
+            scale * uhf_o2_ref.density_matrix_alpha,
+            scale * uhf_o2_ref.density_matrix_beta,
+        ),
+        config=UHFConfig(),
+    )
+    assert uhf_o2_pert.converged
+    assert uhf_o2_pert.iterations >= 2
+    assert abs(uhf_o2_pert.total_energy - uhf_o2_ref.total_energy) <= 1e-10
+
+    # 3. P1-3: _select_tile_sizes respects 64 MiB cap for unequal virtual counts > 2896.
+    for n_oa, n_va, n_ob, n_vb in (
+        (50, 100, 10, 5000),
+        (20, 200, 10, 4000),
+        (289, 10, 10, 100000),
+    ):
+        ba, bb = _ump2_mod._select_tile_sizes(n_oa, n_va, n_ob, n_vb, None)
+        assert ba >= 1 and bb >= 1
+        assert ba * bb * n_va * n_vb * 8 <= _ump2_mod._UMP2_TILE_CAP_BYTES
+
+    # 4. P2-1: Subnormal positive overlap diagonal dropped by lindep_ao does not NaN GWH.
+    h2_min = _make_system(_H2_EQ_ATOMS, spin=0)
+    ri_h2_min = build_ri_integrals(h2_min, "sto-3g", aux_basis="def2-svp-jkfit")
+    na = ri_h2_min.n_ao
+    s_sub = np.zeros((na + 1, na + 1), dtype=np.float64)
+    t_sub = np.zeros((na + 1, na + 1), dtype=np.float64)
+    v_sub = np.zeros((na + 1, na + 1), dtype=np.float64)
+    b_sub = np.zeros((ri_h2_min.n_aux, na + 1, na + 1), dtype=np.float64)
+    s_sub[:na, :na] = ri_h2_min.overlap
+    s_sub[na, na] = 1e-320
+    t_sub[:na, :na] = ri_h2_min.kinetic
+    v_sub[:na, :na] = ri_h2_min.nuclear
+    v_sub[na, na] = -1.0
+    b_sub[:, :na, :na] = ri_h2_min.b_tensor
+    ri_sub = RIIntegrals(
+        overlap=s_sub,
+        kinetic=t_sub,
+        nuclear=v_sub,
+        b_tensor=b_sub,
+        nuclear_repulsion_energy=ri_h2_min.nuclear_repulsion_energy,
+        n_electrons=ri_h2_min.n_electrons,
+    )
+    uhf_sub = run_uhf(ri_sub, spin=0, config=_TIGHT_UHF_CFG)
+    uhf_h2_ref = run_uhf(ri_h2_min, spin=0, config=_TIGHT_UHF_CFG)
+    assert uhf_sub.converged and uhf_sub.n_mo == na
+    assert abs(uhf_sub.total_energy - uhf_h2_ref.total_energy) <= 1e-13
+
+    # 5. High-spin n_virt_alpha == 0 with n_virt_beta >= 2 (distorted H4^2- triplet, sto-3g):
+    # E_aa == 0.0, E_os == 0.0, and nonzero E_bb matches brute-force 4-index reference.
+    h4_atoms = [
+        ("H", (0.0, 0.0, 0.0)),
+        ("H", (0.0, 0.0, 1.5)),
+        ("H", (1.6, 0.2, 0.0)),
+        ("H", (1.7, 0.3, 1.8)),
+    ]
+    h4_sys = _make_system(h4_atoms, charge=-2, spin=2)
+    ri_h4 = build_ri_integrals(h4_sys, "sto-3g", aux_basis="def2-svp-jkfit")
+    uhf_h4 = run_uhf(ri_h4, spin=2, config=_TIGHT_UHF_CFG)
+    ump2_h4 = run_riump2(uhf_h4, ri_h4, system=h4_sys)
+    assert uhf_h4.converged
+    assert ump2_h4.n_virt_alpha == 0 and ump2_h4.n_virt_beta == 2
+    assert ump2_h4.alpha_alpha_energy == 0.0 and ump2_h4.opposite_spin_energy == 0.0
+    assert ump2_h4.beta_beta_energy < -1e-6
+
+    cb_o = uhf_h4.mo_coefficients_beta[:, :2]
+    cb_v = uhf_h4.mo_coefficients_beta[:, 2:]
+    b_ia_b = np.einsum("puv,ui,va->iap", ri_h4.b_tensor, cb_o, cb_v, optimize=True)
+    eri_b = np.einsum("iap,jbp->iajb", b_ia_b, b_ia_b, optimize=True)
+    eb_o = uhf_h4.mo_energies_beta[:2]
+    eb_v = uhf_h4.mo_energies_beta[2:]
+    asym_b = eri_b - eri_b.transpose(0, 3, 2, 1)
+    denom_b = eb_o[:, None, None, None] + eb_o[None, None, :, None] - (
+        eb_v[None, :, None, None] + eb_v[None, None, None, :]
+    )
+    e_bb_ref = 0.25 * float(np.sum((asym_b * asym_b) / denom_b))
+    assert abs(ump2_h4.beta_beta_energy - e_bb_ref) <= 1e-14
+
+    # 6. Additional edge cases: open-shell mix_homo_lumo, zero-density recovery,
+    # spin=0 n_frozen=n_beta, and H atom inverted-gap rejection.
+    oh = _make_system(_OH_ATOMS, spin=1)
+    ri_oh = build_ri_integrals(oh, "sto-3g", aux_basis="def2-svp-jkfit")
+    uhf_oh_mix = run_uhf(ri_oh, spin=1, config=replace(_TIGHT_UHF_CFG, mix_homo_lumo=True))
+    assert uhf_oh_mix.converged
+    z_ao = np.zeros((ri_oh.n_ao, ri_oh.n_ao), dtype=np.float64)
+    uhf_oh_zero = run_uhf(ri_oh, spin=1, initial_density=(z_ao, z_ao), config=_TIGHT_UHF_CFG)
+    assert uhf_oh_zero.converged
+
+    ump2_h2_allfrz = run_riump2(uhf_h2_ref, ri_h2_min, config=RIUMP2Config(n_frozen=1))
+    assert ump2_h2_allfrz.n_alpha_active == 0 and ump2_h2_allfrz.n_beta_active == 0
+    assert ump2_h2_allfrz.correlation_energy == 0.0
+
+    h_sys = _make_system(_H_ATOM, spin=1)
+    ri_h = build_ri_integrals(h_sys, "def2-svp", aux_basis="def2-svp-jkfit")
+    uhf_h = run_uhf(ri_h, spin=1, config=_TIGHT_UHF_CFG)
+    with pytest.raises(ValueError, match="strictly positive"):
+        run_riump2(replace(uhf_h, fock_matrix_alpha=-uhf_h.fock_matrix_alpha), ri_h)
+
 
 @pytest.mark.reference
 @pytest.mark.parametrize(

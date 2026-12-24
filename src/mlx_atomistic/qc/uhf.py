@@ -284,6 +284,31 @@ class UHFResult:
             (n_ao, n_ao),
             "fock_matrix_beta",
         )
+        _check_matrix_finite_and_symmetric(
+            density_matrix_alpha,
+            "density_matrix_alpha",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            density_matrix_beta,
+            "density_matrix_beta",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            overlap_matrix,
+            "overlap_matrix",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            fock_matrix_alpha,
+            "fock_matrix_alpha",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            fock_matrix_beta,
+            "fock_matrix_beta",
+            tol=_SYMMETRY_TOL,
+        )
 
         object.__setattr__(self, "converged", converged)
         object.__setattr__(self, "iterations", iterations)
@@ -606,31 +631,32 @@ def _build_fock_and_energy(
     e_nuc: float,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     n_ao = h_core.shape[0]
-    p_tot = p_a + p_b
-    v_aux = b_flat @ p_tot.ravel()
-    coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
-    coulomb = 0.5 * coulomb + 0.5 * coulomb.T
+    with np.errstate(over="ignore", invalid="ignore"):
+        p_tot = p_a + p_b
+        v_aux = b_flat @ p_tot.ravel()
+        coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+        coulomb = 0.5 * coulomb + 0.5 * coulomb.T
 
-    k_a = (
-        _build_spin_exchange_from_mo(b_tensor, c_occ_a)
-        if c_occ_a is not None
-        else _build_spin_exchange_from_density(b_tensor, p_a)
-    )
-    k_b = (
-        _build_spin_exchange_from_mo(b_tensor, c_occ_b)
-        if c_occ_b is not None
-        else _build_spin_exchange_from_density(b_tensor, p_b)
-    )
+        k_a = (
+            _build_spin_exchange_from_mo(b_tensor, c_occ_a)
+            if c_occ_a is not None
+            else _build_spin_exchange_from_density(b_tensor, p_a)
+        )
+        k_b = (
+            _build_spin_exchange_from_mo(b_tensor, c_occ_b)
+            if c_occ_b is not None
+            else _build_spin_exchange_from_density(b_tensor, p_b)
+        )
 
-    f_a = np.ascontiguousarray(h_core + coulomb - k_a, dtype=np.float64)
-    f_a = 0.5 * f_a + 0.5 * f_a.T
-    f_b = np.ascontiguousarray(h_core + coulomb - k_b, dtype=np.float64)
-    f_b = 0.5 * f_b + 0.5 * f_b.T
+        f_a = np.ascontiguousarray(h_core + coulomb - k_a, dtype=np.float64)
+        f_a = 0.5 * f_a + 0.5 * f_a.T
+        f_b = np.ascontiguousarray(h_core + coulomb - k_b, dtype=np.float64)
+        f_b = 0.5 * f_b + 0.5 * f_b.T
 
-    e_elec = 0.5 * (
-        float(np.sum(p_a * (h_core + f_a))) + float(np.sum(p_b * (h_core + f_b)))
-    )
-    e_tot = e_elec + e_nuc
+        e_elec = 0.5 * (
+            float(np.sum(p_a * (h_core + f_a))) + float(np.sum(p_b * (h_core + f_b)))
+        )
+        e_tot = e_elec + e_nuc
     return f_a, f_b, e_elec, e_tot
 
 
@@ -680,8 +706,9 @@ def _initial_guess(
     else:
         s_diag = np.diag(overlap)
         h_diag = np.diag(h_core)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            eps_ao = np.where(s_diag > 0.0, h_diag / s_diag, 0.0)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            raw_eps = h_diag / s_diag
+        eps_ao = np.where((s_diag > 0.0) & np.isfinite(raw_eps), raw_eps, 0.0)
         f_guess = 0.5 * 1.75 * overlap * (eps_ao[:, None] + eps_ao[None, :])
         np.fill_diagonal(f_guess, h_diag)
         f_guess = 0.5 * f_guess + 0.5 * f_guess.T
@@ -733,8 +760,8 @@ def run_uhf(
     aux_basis_mp2: str | BasisSet | None = None,
     spin: int | None = None,
     spherical: bool | None = None,
-    lindep: float = 1e-12,
-    pair_screen_tol: float = 1e-12,
+    lindep: float | None = None,
+    pair_screen_tol: float | None = None,
     config: UHFConfig | None = None,
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> UHFResult:
@@ -742,7 +769,12 @@ def run_uhf(
 
     Accepts either a prebuilt `RIIntegrals` container (mirroring `run_rhf`) or
     a `MolecularSystem` together with an orbital ``basis`` (autonomous integral
-    construction via `build_ri_integrals`).
+    construction via `build_ri_integrals`). When SCF does not converge within
+    ``config.max_iterations``, ``total_energy``, ``electronic_energy``,
+    ``fock_matrix_*``, and ``max_diis_error`` reflect the final SCF density
+    while ``mo_energies_*``, ``mo_coefficients_*``, ``density_matrix_*``, and
+    ``s_squared`` come from one canonical diagonalization of those final Fock
+    matrices (matching `run_rhf`).
 
     Args:
         system_or_integrals: Either a `MolecularSystem` or a validated
@@ -758,9 +790,12 @@ def run_uhf(
             ``system.spin`` for `MolecularSystem` or ``n_electrons % 2`` for
             `RIIntegrals`.
         spherical: Optional spherical/Cartesian override for autonomous builds.
-        lindep: Auxiliary metric cutoff passed to `build_ri_integrals`.
-        pair_screen_tol: Shell-pair screening tolerance passed to
-            `build_ri_integrals`.
+        lindep: Optional auxiliary metric cutoff passed to
+            `build_ri_integrals` (defaults to ``1e-12`` for autonomous builds
+            and is forbidden with prebuilt `RIIntegrals`).
+        pair_screen_tol: Optional shell-pair screening tolerance passed to
+            `build_ri_integrals` (defaults to ``1e-12`` for autonomous builds
+            and is forbidden with prebuilt `RIIntegrals`).
         config: Optional `UHFConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
@@ -771,7 +806,8 @@ def run_uhf(
 
     Raises:
         ValueError: If spin parity, orbital counts, overlap PSD check,
-            autonomous build arguments, or ``initial_density`` are invalid.
+            autonomous build arguments, or ``initial_density`` are invalid, or
+            if Fock matrices or energies become non-finite during SCF.
     """
 
     cfg = UHFConfig() if config is None else config
@@ -785,10 +821,13 @@ def run_uhf(
             or aux_basis is not None
             or aux_basis_mp2 is not None
             or spherical is not None
+            or lindep is not None
+            or pair_screen_tol is not None
         ):
             msg = (
-                "basis, aux_basis, aux_basis_mp2, and spherical cannot be passed "
-                "when calling run_uhf with prebuilt RIIntegrals"
+                "basis, aux_basis, aux_basis_mp2, spherical, lindep, and "
+                "pair_screen_tol cannot be passed when calling run_uhf with "
+                "prebuilt RIIntegrals"
             )
             raise ValueError(msg)
         integrals = system_or_integrals
@@ -814,8 +853,8 @@ def run_uhf(
             aux_basis=aux_basis,
             aux_basis_mp2=aux_basis_mp2,
             spherical=spherical,
-            lindep=lindep,
-            pair_screen_tol=pair_screen_tol,
+            lindep=1e-12 if lindep is None else lindep,
+            pair_screen_tol=1e-12 if pair_screen_tol is None else pair_screen_tol,
         )
     else:
         msg = (
@@ -915,12 +954,23 @@ def run_uhf(
             c_occ_b,
             e_nuc,
         )
+        if not (
+            np.all(np.isfinite(f_a))
+            and np.all(np.isfinite(f_b))
+            and np.isfinite(e_elec)
+            and np.isfinite(e_tot)
+        ):
+            msg = f"RI-UHF Fock matrix or energy diverged to non-finite values at iteration {it}"
+            raise ValueError(msg)
 
         comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
         comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
         err_a = ortho.T @ comm_a @ ortho
         err_b = ortho.T @ comm_b @ ortho
         max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
+        if not np.isfinite(max_err):
+            msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
+            raise ValueError(msg)
 
         if it >= 2 and prev_e_tot is not None and prev_p_a is not None and prev_p_b is not None:
             delta_e = abs(e_tot - prev_e_tot)
@@ -929,6 +979,34 @@ def run_uhf(
                 float(np.linalg.norm(p_b - prev_p_b)) / n_ao,
             )
             if delta_e <= cfg.energy_tol and rms_d <= cfg.density_tol and max_err <= cfg.grad_tol:
+                if cfg.level_shift > 0.0:
+                    # Verify that removing the virtual level shift does not jump
+                    # to a lower aufbau occupation before certifying convergence.
+                    _, _, c_a_u, p_a_u, p_orth_a_u = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+                    _, _, c_b_u, p_b_u, p_orth_b_u = _diagonalize_spin_fock(f_b, ortho, n_beta)
+                    rms_unsh = max(
+                        float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                        float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+                    )
+                    if rms_unsh <= cfg.density_tol:
+                        converged = True
+                        break
+                    if it == cfg.max_iterations:
+                        break
+                    if diis is not None:
+                        diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                    prev_p_a = p_a
+                    prev_p_b = p_b
+                    prev_f_a = f_a
+                    prev_f_b = f_b
+                    prev_e_tot = e_tot
+                    p_a = p_a_u
+                    p_b = p_b_u
+                    c_occ_a = c_a_u
+                    c_occ_b = c_b_u
+                    p_orth_a = p_orth_a_u
+                    p_orth_b = p_orth_b_u
+                    continue
                 converged = True
                 break
 
@@ -961,15 +1039,36 @@ def run_uhf(
             prev_p_orth=p_orth_b,
         )
 
-        # Handle already-stationary 1-step guesses (1e H/H2+ or exact initial_density).
+        # Handle already-stationary 1-step guesses (1e H/H2+ or exact initial_density)
+        # using unshifted aufbau orbitals plus energy and electron-count checks.
         if it == 1 and max_err <= cfg.grad_tol:
+            if cfg.level_shift > 0.0:
+                _, _, c_a_u, p_a_u, p_orth_a_u = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+                _, _, c_b_u, p_b_u, p_orth_b_u = _diagonalize_spin_fock(f_b, ortho, n_beta)
+            else:
+                c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
+                c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
+
             rms_d1 = max(
-                float(np.linalg.norm(p_a_next - p_a)) / n_ao,
-                float(np.linalg.norm(p_b_next - p_b)) / n_ao,
+                float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                float(np.linalg.norm(p_b_u - p_b)) / n_ao,
             )
-            if rms_d1 <= cfg.density_tol:
+            de1 = abs(
+                float(np.sum((p_a_u - p_a) * f_a)) + float(np.sum((p_b_u - p_b) * f_b))
+            )
+            tr_err = max(
+                abs(float(np.sum(p_a * overlap)) - float(n_alpha)),
+                abs(float(np.sum(p_b * overlap)) - float(n_beta)),
+            )
+            if rms_d1 <= cfg.density_tol and de1 <= cfg.energy_tol and tr_err <= cfg.density_tol:
                 converged = True
                 break
+            if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
+                # Escape non-aufbau initial_density instead of letting level_shift lock it.
+                c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
+                c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
+                if diis is not None:
+                    diis = _JointUHFDIIS(max_space=cfg.diis_space)
 
         if it == cfg.max_iterations:
             break

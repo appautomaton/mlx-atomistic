@@ -186,6 +186,9 @@ def _semicanonicalize_spin_channel(
     f_oo = 0.5 * f_oo + 0.5 * f_oo.T
     f_vv = np.ascontiguousarray(c_vir.T @ fock_ao @ c_vir, dtype=np.float64)
     f_vv = 0.5 * f_vv + 0.5 * f_vv.T
+    if not (np.all(np.isfinite(f_oo)) and np.all(np.isfinite(f_vv))):
+        msg = f"{label} active MO Fock matrices contain non-finite values"
+        raise ValueError(msg)
 
     off_oo = float(np.max(np.abs(f_oo - np.diag(np.diag(f_oo)))))
     off_vv = float(np.max(np.abs(f_vv - np.diag(np.diag(f_vv)))))
@@ -229,7 +232,7 @@ def _build_spin_b_iap(
     n_occ = c_occ.shape[1]
     n_vir = c_vir.shape[1]
     b_iap = np.empty((n_occ, n_vir, n_aux), dtype=np.float64, order="C")
-    bytes_per_p = max(1, 8 * n_ao * n_occ)
+    bytes_per_p = max(1, 16 * n_ao * n_ao if symmetrize_chunks else 8 * n_ao * n_occ)
     p_blk = max(1, min(n_aux, _UMP2_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
@@ -254,10 +257,16 @@ def _select_tile_sizes(
     if block_override is not None:
         return min(block_override, max(1, n_occ_a)), min(block_override, max(1, n_occ_b))
     max_elems = max(1, _UMP2_TILE_CAP_BYTES // 8)
-    # Keep bi * bj * n_va * n_vb <= max_elems while balancing both dimensions.
+    # Keep bi * bj * n_va * n_vb <= max_elems whenever a single (1, 1) pair fits.
     max_side = max(1, int(np.sqrt(max_elems)))
     ba = max(1, min(n_occ_a, max_side // max(1, n_virt_a)))
     bb = max(1, min(n_occ_b, max_side // max(1, n_virt_b)))
+    max_pairs = max(1, max_elems // (max(1, n_virt_a) * max(1, n_virt_b)))
+    if ba * bb > max_pairs:
+        if ba > 1:
+            ba = max(1, min(ba, max_pairs // bb))
+        if ba * bb > max_pairs and bb > 1:
+            bb = max(1, min(bb, max_pairs // ba))
     return ba, bb
 
 
@@ -283,6 +292,8 @@ def _accumulate_same_spin_mp2(
         for j0 in range(i0, n_occ, block_size):
             j1 = min(n_occ, j0 + block_size)
             bj = j1 - j0
+            if i0 == j0 and bi <= 1:
+                continue
             b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_vir, n_aux)
             g_blk = (b_i @ b_j.T).reshape(bi, n_vir, bj, n_vir)
             for ii in range(bi):
@@ -496,6 +507,13 @@ def run_riump2(
             raise ValueError(msg)
         if system.spin != uhf.spin:
             msg = f"system.spin ({system.spin}) does not match uhf.spin ({uhf.spin})"
+            raise ValueError(msg)
+        nuc_diff = abs(system.nuclear_repulsion_energy - uhf.nuclear_repulsion_energy)
+        if nuc_diff > _MATCH_TOL:
+            msg = (
+                "system.nuclear_repulsion_energy does not match uhf.nuclear_repulsion_energy "
+                f"(diff {nuc_diff:.3e} > {_MATCH_TOL:.1e})"
+            )
             raise ValueError(msg)
 
     if cfg.frozen_core:
