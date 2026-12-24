@@ -11,19 +11,208 @@ import numpy as np
 
 from mlx_atomistic.dft.grids import RealSpaceGrid
 
+_DEKKER_SPLIT_F32 = 4097.0
+_DEKKER_SAFE_MAX_F32 = 1e16
+_DEKKER_SAFE_MIN_PROD_F32 = 1e-30
+
+
+def _df_two_sum(a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def _df_two_prod(a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
+    p = a * b
+    split = mx.array(_DEKKER_SPLIT_F32, dtype=mx.float32)
+    ca = split * a
+    a1 = ca - (ca - a)
+    a2 = a - a1
+    cb = split * b
+    b1 = cb - (cb - b)
+    b2 = b - b1
+    e = ((a1 * b1 - p) + a1 * b2 + a2 * b1) + a2 * b2
+    return p, e
+
+
+def _df_add(
+    a_hi: mx.array, a_lo: mx.array, b_hi: mx.array, b_lo: mx.array
+) -> tuple[mx.array, mx.array]:
+    s_hi, s_lo = _df_two_sum(a_hi, b_hi)
+    t_hi, t_lo = _df_two_sum(a_lo, b_lo)
+    s_lo = s_lo + t_hi
+    s_hi, s_lo = _df_two_sum(s_hi, s_lo)
+    s_lo = s_lo + t_lo
+    return _df_two_sum(s_hi, s_lo)
+
+
+def _df_reduce_scalar(hi: mx.array, lo: mx.array) -> float:
+    hi_1d = hi.reshape(-1)
+    lo_1d = lo.reshape(-1)
+    n = hi_1d.shape[0]
+    if n == 0:
+        return 0.0
+    while n > 1:
+        half = n // 2
+        s_hi, s_lo = _df_add(
+            hi_1d[:half], lo_1d[:half], hi_1d[half : 2 * half], lo_1d[half : 2 * half]
+        )
+        if n % 2 == 1:
+            hi_1d = mx.concatenate([s_hi, hi_1d[-1:]], axis=0)
+            lo_1d = mx.concatenate([s_lo, lo_1d[-1:]], axis=0)
+        else:
+            hi_1d, lo_1d = s_hi, s_lo
+        n = hi_1d.shape[0]
+    mx.eval(hi_1d, lo_1d)
+    return float(hi_1d[0].item()) + float(lo_1d[0].item())
+
 
 def _float64_grid_integral(field: mx.array, dv: float) -> float:
-    """Integrate a real-space grid field in float64 on CPU."""
+    """Integrate a real-space grid field with double-float accuracy on device."""
 
+    if isinstance(field, mx.array) and field.dtype == mx.float32:
+        flat = field.reshape(-1)
+        if flat.shape[0] == 0:
+            return 0.0
+        total = _df_reduce_scalar(flat, mx.zeros_like(flat))
+        if np.isfinite(total):
+            return float(total * float(dv))
     return float(np.sum(np.asarray(field, dtype=np.float64), dtype=np.float64) * float(dv))
 
 
 def _float64_grid_dot(left: mx.array, right: mx.array, dv: float) -> float:
-    """Integrate the pointwise product of two grid fields in float64 on CPU."""
+    """Integrate the pointwise product of two grid fields with double-float accuracy."""
 
+    if (
+        isinstance(left, mx.array)
+        and isinstance(right, mx.array)
+        and left.dtype == mx.float32
+        and right.dtype == mx.float32
+    ):
+        l_flat = left.reshape(-1)
+        r_flat = right.reshape(-1)
+        if l_flat.shape != r_flat.shape:
+            msg = f"grid dot requires matching sizes, got {l_flat.shape[0]} and {r_flat.shape[0]}"
+            raise ValueError(msg)
+        if l_flat.shape[0] == 0:
+            return 0.0
+        l_max_mx = mx.max(mx.abs(l_flat))
+        r_max_mx = mx.max(mx.abs(r_flat))
+        p_hi, p_lo = _df_two_prod(l_flat, r_flat)
+        hi_1d = p_hi
+        lo_1d = p_lo
+        n = hi_1d.shape[0]
+        while n > 1:
+            half = n // 2
+            s_hi, s_lo = _df_add(
+                hi_1d[:half], lo_1d[:half], hi_1d[half : 2 * half], lo_1d[half : 2 * half]
+            )
+            if n % 2 == 1:
+                hi_1d = mx.concatenate([s_hi, hi_1d[-1:]], axis=0)
+                lo_1d = mx.concatenate([s_lo, lo_1d[-1:]], axis=0)
+            else:
+                hi_1d, lo_1d = s_hi, s_lo
+            n = hi_1d.shape[0]
+        mx.eval(l_max_mx, r_max_mx, hi_1d, lo_1d)
+        l_max = float(l_max_mx.item())
+        r_max = float(r_max_mx.item())
+        total = float(hi_1d[0].item()) + float(lo_1d[0].item())
+        if (
+            np.isfinite(l_max)
+            and np.isfinite(r_max)
+            and np.isfinite(total)
+            and (
+                l_max == 0.0
+                or r_max == 0.0
+                or (
+                    l_max <= _DEKKER_SAFE_MAX_F32
+                    and r_max <= _DEKKER_SAFE_MAX_F32
+                    and (l_max * r_max) >= _DEKKER_SAFE_MIN_PROD_F32
+                )
+            )
+        ):
+            return float(total * float(dv))
     left_np = np.asarray(left, dtype=np.float64).ravel()
     right_np = np.asarray(right, dtype=np.float64).ravel()
     return float(np.dot(left_np, right_np) * float(dv))
+
+
+def _float64_scaled_diff_norm(
+    target: mx.array,
+    scale: float,
+    current: mx.array,
+    dv: float,
+) -> float:
+    """Compute ``sqrt(sum((target * scale - current)^2) * dv)`` in double-float on device."""
+
+    scale_f64 = float(scale)
+    if (
+        isinstance(target, mx.array)
+        and isinstance(current, mx.array)
+        and target.dtype == mx.float32
+        and current.dtype == mx.float32
+        and np.isfinite(scale_f64)
+    ):
+        t_flat = target.reshape(-1)
+        c_flat = current.reshape(-1)
+        if t_flat.shape != c_flat.shape:
+            msg = (
+                "scaled diff norm requires matching sizes, "
+                f"got {t_flat.shape[0]} and {c_flat.shape[0]}"
+            )
+            raise ValueError(msg)
+        if t_flat.shape[0] == 0:
+            return 0.0
+        s_hi = float(np.float32(scale_f64))
+        s_lo = float(np.float32(scale_f64 - s_hi))
+        s_hi_mx = mx.array(s_hi, dtype=mx.float32)
+        s_lo_mx = mx.array(s_lo, dtype=mx.float32)
+        p_hi, p_lo = _df_two_prod(t_flat, s_hi_mx)
+        t_hi, t_lo = _df_two_sum(p_hi, p_lo + t_flat * s_lo_mx)
+        d_hi, d_lo = _df_add(t_hi, t_lo, -c_flat, mx.zeros_like(c_flat))
+        max_d_mx = mx.max(mx.abs(d_hi))
+        max_t_mx = mx.max(mx.abs(t_flat))
+        sq_p_hi, sq_p_lo = _df_two_prod(d_hi, d_hi)
+        sq_hi, sq_lo = _df_two_sum(sq_p_hi, sq_p_lo + 2.0 * d_hi * d_lo)
+        hi_1d = sq_hi
+        lo_1d = sq_lo
+        n = hi_1d.shape[0]
+        while n > 1:
+            half = n // 2
+            r_hi, r_lo = _df_add(
+                hi_1d[:half], lo_1d[:half], hi_1d[half : 2 * half], lo_1d[half : 2 * half]
+            )
+            if n % 2 == 1:
+                hi_1d = mx.concatenate([r_hi, hi_1d[-1:]], axis=0)
+                lo_1d = mx.concatenate([r_lo, lo_1d[-1:]], axis=0)
+            else:
+                hi_1d, lo_1d = r_hi, r_lo
+            n = hi_1d.shape[0]
+        mx.eval(max_d_mx, max_t_mx, hi_1d, lo_1d)
+        max_d = float(max_d_mx.item())
+        max_t = float(max_t_mx.item())
+        total_sq = float(hi_1d[0].item()) + float(lo_1d[0].item())
+        if (
+            np.isfinite(max_d)
+            and np.isfinite(max_t)
+            and np.isfinite(total_sq)
+            and total_sq >= 0.0
+            and max_t <= _DEKKER_SAFE_MAX_F32
+            and abs(s_hi) <= _DEKKER_SAFE_MAX_F32
+            and (
+                max_d == 0.0
+                or (
+                    max_d <= _DEKKER_SAFE_MAX_F32
+                    and (max_d * max_d) >= _DEKKER_SAFE_MIN_PROD_F32
+                )
+            )
+        ):
+            return float(np.sqrt(total_sq * float(dv)))
+    delta_np = np.asarray(target, dtype=np.float64) * scale_f64 - np.asarray(
+        current, dtype=np.float64
+    )
+    return float(np.sqrt(np.sum(delta_np * delta_np, dtype=np.float64) * float(dv)))
 
 
 @dataclass(frozen=True)

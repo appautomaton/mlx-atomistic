@@ -98,6 +98,7 @@ from mlx_atomistic.dft.xc import (
     XCResult,
     _float64_grid_dot,
     _float64_grid_integral,
+    _float64_scaled_diff_norm,
 )
 
 _ORIGINAL_NONLOCAL_BUILDER = _periodic_nonlocal_operator
@@ -1160,15 +1161,12 @@ class _PeriodicSCFController:
             )
             mx.eval(target_density, self.progress.density)
             dv = self.setup.system.grid.dv
-            target_raw_np = np.asarray(target_density, dtype=np.float64)
-            current_np = np.asarray(self.progress.density, dtype=np.float64)
-            target_count = float(np.sum(target_raw_np, dtype=np.float64) * dv)
+            target_count = _float64_grid_integral(target_density, dv)
             scale = self.setup.system.electron_count / target_count
-            target_density = target_density * scale
-            delta_np = target_raw_np * scale - current_np
-            density_residual = float(
-                np.sqrt(np.sum(delta_np * delta_np, dtype=np.float64) * dv)
+            density_residual = _float64_scaled_diff_norm(
+                target_density, scale, self.progress.density, dv
             )
+            target_density = target_density * scale
         band_energy = sum(
             result.integration_weight
             * float(
@@ -1179,12 +1177,9 @@ class _PeriodicSCFController:
             )
             for result in owned_results
         )
-        current_flat = current_np.ravel()
-        hartree_flat = np.asarray(hartree, dtype=np.float64).ravel()
-        xc_pot_flat = np.asarray(xc_result.potential, dtype=np.float64).ravel()
-        hartree_energy = 0.5 * float(np.dot(current_flat, hartree_flat) * dv)
+        hartree_energy = 0.5 * _float64_grid_dot(self.progress.density, hartree, dv)
         xc_energy = _xc_energy_float64(xc_result, dv)
-        density_xc = float(np.dot(current_flat, xc_pot_flat) * dv)
+        density_xc = _float64_grid_dot(self.progress.density, xc_result.potential, dv)
         internal_energy = (
             band_energy - hartree_energy + xc_energy - density_xc + self.setup.ewald_energy
         )
@@ -1846,14 +1841,15 @@ class _PeriodicSCFController:
                 self.progress.density,
                 target_density,
             )
-            mx.eval(mixed)
             dv = self.setup.system.grid.dv
-            mixed_np = np.asarray(mixed, dtype=np.float64)
-            mixed_finite = bool(np.all(np.isfinite(mixed_np)))
-            mixed_minimum = (
-                float(np.min(mixed_np)) if mixed_np.size else float("nan")
+            mixed_finite_mx = mx.all(mx.isfinite(mixed))
+            mixed_min_mx = (
+                mx.min(mixed) if mixed.size > 0 else mx.array(float("nan"), dtype=mx.float32)
             )
-            mixed_count = float(np.sum(mixed_np, dtype=np.float64) * dv)
+            mx.eval(mixed, mixed_finite_mx, mixed_min_mx)
+            mixed_finite = bool(mixed_finite_mx.item())
+            mixed_minimum = float(mixed_min_mx.item())
+            mixed_count = _float64_grid_integral(mixed, dv)
             if (
                 not mixed_finite
                 or not np.isfinite(mixed_minimum)
@@ -1870,13 +1866,7 @@ class _PeriodicSCFController:
                 normalized_density,
                 normalized_finite,
             )
-            normalized_count = float(
-                np.sum(
-                    (mixed_np * scale).astype(np.float32),
-                    dtype=np.float64,
-                )
-                * dv
-            )
+            normalized_count = _float64_grid_integral(normalized_density, dv)
             if (
                 not bool(normalized_finite)
                 or not np.isfinite(normalized_count)

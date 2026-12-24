@@ -42,6 +42,10 @@ _TRICLINIC_OFFSETS: np.ndarray = np.asarray(
 )
 _SUPPORTED_FIELD_MODES = ("minimum_image", "ewald", "pme")
 _SUPPORTED_HBOND_MODES = ("donor_acceptor", "hydrogen_acceptor")
+_HBOND_SCRATCH_CAP_BYTES = 16 << 20
+_EWALD_SCRATCH_CAP_BYTES = 16 << 20
+_HBOND_DIST_REFINE_MARGIN = 1e-3
+_HBOND_ANGLE_REFINE_MARGIN_DEG = 5e-2
 
 
 @dataclass(frozen=True)
@@ -1319,17 +1323,19 @@ def compute_hbonds(
     # Validate cell early even when no candidates exist.
     cells = _normalize_cells(cell, n_frames, is_single_frame=is_single)
 
-    candidate_list: list[tuple[int, int, int]] = []
-    for donor_idx, hydrogen_idx in dh_arr:
-        d = int(donor_idx)
-        h = int(hydrogen_idx)
-        for acceptor_idx in acc_arr:
-            a = int(acceptor_idx)
-            if a != d and a != h:
-                candidate_list.append((d, h, a))
-
-    if not candidate_list:
+    n_dh = dh_arr.shape[0]
+    n_acc = acc_arr.shape[0]
+    if n_dh == 0 or n_acc == 0:
         triplets = np.empty((0, 3), dtype=np.int64)
+    else:
+        d_rep = np.repeat(dh_arr[:, 0], n_acc)
+        h_rep = np.repeat(dh_arr[:, 1], n_acc)
+        a_tile = np.tile(acc_arr, n_dh)
+        valid_trip = (a_tile != d_rep) & (a_tile != h_rep)
+        triplets = np.stack((d_rep[valid_trip], h_rep[valid_trip], a_tile[valid_trip]), axis=1)
+
+    n_cand = int(triplets.shape[0])
+    if n_cand == 0:
         contacts = np.zeros((n_frames, 0), dtype=bool)
         occupancy = np.zeros((0,), dtype=np.float64)
         counts = np.zeros((n_frames,), dtype=np.int64)
@@ -1343,33 +1349,153 @@ def compute_hbonds(
             distance_mode=distance_mode,
         )
 
-    triplets = np.asarray(candidate_list, dtype=np.int64)
-    if distance_mode == "donor_acceptor":
-        dist_disp = pos_3d[:, triplets[:, 2], :] - pos_3d[:, triplets[:, 0], :]
-    else:
-        dist_disp = pos_3d[:, triplets[:, 2], :] - pos_3d[:, triplets[:, 1], :]
-    distances = np.linalg.norm(_minimum_image_frames(dist_disp, cells), axis=-1)
+    contacts = np.zeros((n_frames, n_cand), dtype=bool)
+    dist_cut = float(distance_cutoff)
+    ang_cut = float(angle_cutoff_deg)
+    triclinic_offsets_mx = as_mx_array(_TRICLINIC_OFFSETS, dtype=mx.float32)
 
-    vec_hd = _minimum_image_frames(
-        pos_3d[:, triplets[:, 0], :] - pos_3d[:, triplets[:, 1], :],
-        cells,
-    )
-    vec_ha = _minimum_image_frames(
-        pos_3d[:, triplets[:, 2], :] - pos_3d[:, triplets[:, 1], :],
-        cells,
-    )
-    angles_deg = np.degrees(
-        np.arctan2(
-            np.linalg.norm(np.cross(vec_hd, vec_ha), axis=-1),
-            np.sum(vec_hd * vec_ha, axis=-1),
+    def _min_image_frame_mx(
+        disp_mx: mx.array,
+        mat_mx: mx.array,
+        inv_mat_mx: mx.array,
+        is_ortho: bool,
+    ) -> mx.array:
+        if is_ortho:
+            lengths = mx.diag(mat_mx)
+            return disp_mx - mx.round(disp_mx / lengths) * lengths
+        frac = mx.matmul(disp_mx, inv_mat_mx)
+        base = disp_mx - mx.matmul(mx.round(frac), mat_mx)
+        shifts = mx.matmul(triclinic_offsets_mx, mat_mx)
+        candidates = base[:, None, :] + shifts[None, :, :]
+        dist2 = mx.sum(candidates * candidates, axis=-1)
+        best = mx.argmin(dist2, axis=-1)
+        return base + shifts[best]
+
+    def _eval_hbonds_fp64(
+        frame_pos_f64: np.ndarray,
+        sub_trip: np.ndarray,
+        mat_f64: np.ndarray | None,
+        inv_f64: np.ndarray | None,
+        is_ortho: bool,
+    ) -> np.ndarray:
+        b_raw_dist = (
+            frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 0]]
+            if distance_mode == "donor_acceptor"
+            else frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
         )
-    )
+        b_raw_hd = frame_pos_f64[sub_trip[:, 0]] - frame_pos_f64[sub_trip[:, 1]]
+        b_raw_ha = frame_pos_f64[sub_trip[:, 2]] - frame_pos_f64[sub_trip[:, 1]]
+        if mat_f64 is not None and inv_f64 is not None:
+            b_raw_dist = _minimum_image_single(b_raw_dist, mat_f64, inv_f64, is_ortho)
+            b_raw_hd = _minimum_image_single(b_raw_hd, mat_f64, inv_f64, is_ortho)
+            b_raw_ha = _minimum_image_single(b_raw_ha, mat_f64, inv_f64, is_ortho)
+        b_dist = np.linalg.norm(b_raw_dist, axis=-1)
+        b_ang = np.degrees(
+            np.arctan2(
+                np.linalg.norm(np.cross(b_raw_hd, b_raw_ha), axis=-1),
+                np.sum(b_raw_hd * b_raw_ha, axis=-1),
+            )
+        )
+        return (b_dist <= dist_cut) & (b_ang >= ang_cut)
 
-    contacts = (distances <= float(distance_cutoff)) & (angles_deg >= float(angle_cutoff_deg))
+    for fi in range(n_frames):
+        frame_pos_f64 = pos_3d[fi]
+        use_fp64_frame = False
+        if cells is not None:
+            matrices, inv_matrices, ortho_flags = cells
+            mat_f64 = matrices[fi]
+            inv_f64 = inv_matrices[fi]
+            is_ortho = bool(ortho_flags[fi])
+            if is_ortho:
+                lengths_f64 = np.diag(mat_f64)
+                wrapped_f64 = (
+                    frame_pos_f64
+                    - np.floor(frame_pos_f64 / lengths_f64[None, :]) * lengths_f64[None, :]
+                )
+            else:
+                frac_p = frame_pos_f64 @ inv_f64
+                wrapped_f64 = (frac_p - np.floor(frac_p)) @ mat_f64
+            frame_pos_mx = as_mx_array(wrapped_f64, dtype=mx.float32)
+            mat_mx = as_mx_array(mat_f64, dtype=mx.float32)
+            inv_mx = as_mx_array(inv_f64, dtype=mx.float32)
+        else:
+            mat_f64 = inv_f64 = None
+            is_ortho = True
+            mat_mx = inv_mx = None
+            centered_f64 = frame_pos_f64 - np.mean(frame_pos_f64, axis=0, keepdims=True)
+            # Fall back to chunked FP64 when non-periodic coordinate span risks FP32 ULP drift.
+            if float(np.max(np.abs(centered_f64))) > 1.0e3:
+                use_fp64_frame = True
+                frame_pos_mx = None
+            else:
+                frame_pos_mx = as_mx_array(centered_f64, dtype=mx.float32)
+
+        # Bound temporary scratch to <= 16 MiB, accounting for 27-shift triclinic expansion.
+        bytes_per_cand = 128 if is_ortho else 2048
+        cand_chunk = min(n_cand, max(1, min(65536, _HBOND_SCRATCH_CAP_BYTES // bytes_per_cand)))
+
+        for c0 in range(0, n_cand, cand_chunk):
+            c1 = min(n_cand, c0 + cand_chunk)
+            sub_trip = triplets[c0:c1]
+            if use_fp64_frame:
+                contacts[fi, c0:c1] = _eval_hbonds_fp64(
+                    frame_pos_f64, sub_trip, mat_f64, inv_f64, is_ortho
+                )
+                continue
+
+            assert frame_pos_mx is not None
+            d_idx = as_mx_array(sub_trip[:, 0], dtype=mx.int32)
+            h_idx = as_mx_array(sub_trip[:, 1], dtype=mx.int32)
+            a_idx = as_mx_array(sub_trip[:, 2], dtype=mx.int32)
+            pos_d = frame_pos_mx[d_idx]
+            pos_h = frame_pos_mx[h_idx]
+            pos_a = frame_pos_mx[a_idx]
+
+            raw_dist = (pos_a - pos_d) if distance_mode == "donor_acceptor" else (pos_a - pos_h)
+            raw_hd = pos_d - pos_h
+            raw_ha = pos_a - pos_h
+            if cells is not None:
+                assert mat_mx is not None and inv_mx is not None
+                disp_dist = _min_image_frame_mx(raw_dist, mat_mx, inv_mx, is_ortho)
+                vec_hd = _min_image_frame_mx(raw_hd, mat_mx, inv_mx, is_ortho)
+                vec_ha = _min_image_frame_mx(raw_ha, mat_mx, inv_mx, is_ortho)
+            else:
+                disp_dist, vec_hd, vec_ha = raw_dist, raw_hd, raw_ha
+
+            dist_mx = mx.sqrt(mx.sum(disp_dist * disp_dist, axis=-1))
+            hd_r2_mx = mx.sum(vec_hd * vec_hd, axis=-1)
+            ha_r2_mx = mx.sum(vec_ha * vec_ha, axis=-1)
+            cross_x = vec_hd[:, 1] * vec_ha[:, 2] - vec_hd[:, 2] * vec_ha[:, 1]
+            cross_y = vec_hd[:, 2] * vec_ha[:, 0] - vec_hd[:, 0] * vec_ha[:, 2]
+            cross_z = vec_hd[:, 0] * vec_ha[:, 1] - vec_hd[:, 1] * vec_ha[:, 0]
+            cross_norm = mx.sqrt(cross_x * cross_x + cross_y * cross_y + cross_z * cross_z)
+            dot_val = mx.sum(vec_hd * vec_ha, axis=-1)
+            ang_deg_mx = mx.arctan2(cross_norm, dot_val) * (180.0 / float(np.pi))
+            chunk_contacts_mx = (dist_mx <= dist_cut) & (ang_deg_mx >= ang_cut)
+            borderline_mx = (
+                (mx.abs(dist_mx - dist_cut) <= _HBOND_DIST_REFINE_MARGIN)
+                | (mx.abs(ang_deg_mx - ang_cut) <= _HBOND_ANGLE_REFINE_MARGIN_DEG)
+                | (hd_r2_mx < 1e-4)
+                | (ha_r2_mx < 1e-4)
+                | (~mx.isfinite(dist_mx))
+                | (~mx.isfinite(ang_deg_mx))
+            )
+            any_borderline_mx = mx.any(borderline_mx)
+            mx.eval(chunk_contacts_mx, any_borderline_mx)
+
+            chunk_contacts = np.asarray(chunk_contacts_mx, dtype=bool).copy()
+            if bool(any_borderline_mx.item()):
+                b_idx = np.flatnonzero(np.asarray(borderline_mx, dtype=bool))
+                chunk_contacts[b_idx] = _eval_hbonds_fp64(
+                    frame_pos_f64, sub_trip[b_idx], mat_f64, inv_f64, is_ortho
+                )
+
+            contacts[fi, c0:c1] = chunk_contacts
+
     occupancy = (
         np.mean(contacts, axis=0, dtype=np.float64)
         if n_frames > 0
-        else np.zeros((triplets.shape[0],), dtype=np.float64)
+        else np.zeros((n_cand,), dtype=np.float64)
     )
     counts = np.sum(contacts, axis=1, dtype=np.int64)
     return HBondAnalysisResult(
@@ -1377,8 +1503,8 @@ def compute_hbonds(
         triplets=triplets,
         occupancy=occupancy,
         counts_per_frame=counts,
-        distance_cutoff=float(distance_cutoff),
-        angle_cutoff_deg=float(angle_cutoff_deg),
+        distance_cutoff=dist_cut,
+        angle_cutoff_deg=ang_cut,
         distance_mode=distance_mode,
     )
 
@@ -1651,6 +1777,92 @@ def _ewald_direct_field_frame(
     return coulomb_constant * field
 
 
+def _pme_direct_field_frame_mx(
+    positions: np.ndarray,
+    charges: np.ndarray,
+    probes: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    matrix: np.ndarray,
+    inv_matrix: np.ndarray,
+    alpha: float,
+    cutoff: float,
+    coulomb_constant: float,
+) -> np.ndarray:
+    """Compute PME real-space electric field at ``probes`` in bounded MLX chunks."""
+
+    n_probes = probes.shape[0]
+    active_idx = np.flatnonzero(active_mask)
+    if active_idx.size == 0 or n_probes == 0:
+        return np.zeros((n_probes, 3), dtype=np.float64)
+
+    active_pos = positions[active_idx]
+    active_q = charges[active_idx]
+    shifts = _real_space_image_shifts(matrix, inv_matrix, cutoff)
+    shifts_mx = as_mx_array(shifts, dtype=mx.float32)
+
+    cutoff_sq = float(cutoff * cutoff)
+    two_alpha_over_sqrt_pi = float(2.0 * alpha / sqrt(np.pi))
+    alpha_f32 = float(alpha)
+    alpha_sq = float(alpha * alpha)
+
+    # Bound combined FP64 + MLX scratch to <= 16 MiB.
+    active_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_probes * 128))
+    field_total = np.zeros((n_probes, 3), dtype=np.float64)
+
+    for a0 in range(0, active_idx.size, active_chunk):
+        a1 = min(active_idx.size, a0 + active_chunk)
+        # Reduce base displacements in FP64 into [-0.5, 0.5]^3 before casting to FP32.
+        raw_disp = probes[:, None, :] - active_pos[None, a0:a1, :]
+        frac = raw_disp @ inv_matrix
+        base_disp_f64 = raw_disp - np.round(frac) @ matrix
+        base_disp_mx = as_mx_array(base_disp_f64, dtype=mx.float32)
+        q_mx = as_mx_array(active_q[a0:a1], dtype=mx.float32)
+
+        chunk_field_mx = mx.zeros((n_probes, 3), dtype=mx.float32)
+        coincident_mx = mx.array(False)
+        for s_idx in range(shifts.shape[0]):
+            disp = base_disp_mx + shifts_mx[s_idx][None, None, :]
+            r2 = mx.sum(disp * disp, axis=-1)
+            coincident_mx = coincident_mx | mx.any(r2 < 1e-12)
+            within = r2 < cutoff_sq
+            safe_r2 = mx.where(within, mx.maximum(r2, 1e-12), 1.0)
+            dist = mx.sqrt(safe_r2)
+            erfc_val = 1.0 - mx.erf(alpha_f32 * dist)
+            prefactor = (
+                erfc_val / (safe_r2 * dist)
+                + two_alpha_over_sqrt_pi * mx.exp(-alpha_sq * safe_r2) / safe_r2
+            )
+            prefactor = mx.where(within, prefactor, 0.0) * q_mx[None, :]
+            chunk_field_mx = chunk_field_mx + mx.sum(prefactor[:, :, None] * disp, axis=1)
+            if (s_idx + 1) % 8 == 0:
+                mx.eval(coincident_mx, chunk_field_mx)
+
+        mx.eval(coincident_mx, chunk_field_mx)
+        if bool(coincident_mx.item()):
+            # Evaluate close pairs (r2 < 1e-12) in exact FP64 so r2 in [1e-24, 1e-12)
+            # is never clamped and r2 < 1e-24 raises ValueError.
+            chunk_mask = np.zeros(positions.shape[0], dtype=bool)
+            chunk_mask[active_idx[a0:a1]] = True
+            field_total += (
+                _ewald_direct_field_frame(
+                    positions,
+                    charges,
+                    probes,
+                    chunk_mask,
+                    matrix=matrix,
+                    inv_matrix=inv_matrix,
+                    alpha=alpha,
+                    cutoff=cutoff,
+                    coulomb_constant=1.0,
+                )
+            )
+        else:
+            field_total += np.asarray(chunk_field_mx, dtype=np.float64)
+
+    return coulomb_constant * field_total
+
+
 def _ewald_reciprocal_field_frame(
     positions: np.ndarray,
     charges: np.ndarray,
@@ -1663,7 +1875,7 @@ def _ewald_reciprocal_field_frame(
     kmax: int,
     coulomb_constant: float,
 ) -> np.ndarray:
-    """Compute exact periodic Ewald reciprocal-space field for one frame."""
+    """Compute exact periodic Ewald reciprocal-space field with bounded tiled phases."""
 
     n_probes = probes.shape[0]
     active_idx = np.flatnonzero(active_mask)
@@ -1696,14 +1908,23 @@ def _ewald_reciprocal_field_frame(
         / k2
     )
 
-    k_dot_r = k_vecs @ active_pos.T
-    cos_sum = np.cos(k_dot_r) @ active_q
-    sin_sum = np.sin(k_dot_r) @ active_q
-
-    k_dot_p = probes @ k_vecs.T
-    # sum_j q_j sin(k . (r_p - r_j)) = sin(k . r_p) * cos_sum - cos(k . r_p) * sin_sum
-    phase = np.sin(k_dot_p) * cos_sum[None, :] - np.cos(k_dot_p) * sin_sum[None, :]
-    return (phase * weights[None, :]) @ k_vecs
+    n_k = k_vecs.shape[0]
+    n_active = active_idx.size
+    # Tile wavevectors so k_chunk x (n_active + n_probes) stays within 16 MiB.
+    k_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, 24 * (n_active + n_probes)))
+    field = np.zeros((n_probes, 3), dtype=np.float64)
+    for k0 in range(0, n_k, k_chunk):
+        k1 = min(n_k, k0 + k_chunk)
+        k_sub = k_vecs[k0:k1]
+        w_sub = weights[k0:k1]
+        k_dot_r = k_sub @ active_pos.T
+        cos_sum = np.cos(k_dot_r) @ active_q
+        sin_sum = np.sin(k_dot_r) @ active_q
+        k_dot_p = probes @ k_sub.T
+        # sum_j q_j sin(k . (r_p - r_j)) = sin(k . r_p) * cos_sum - cos(k . r_p) * sin_sum
+        phase = np.sin(k_dot_p) * cos_sum[None, :] - np.cos(k_dot_p) * sin_sum[None, :]
+        field += (phase * w_sub[None, :]) @ k_sub
+    return field
 
 
 def _pme_reciprocal_field_orthorhombic(
@@ -2086,7 +2307,7 @@ def compute_local_electric_field(
                 active_mask[list(excl_set)] = False
             p_idx = np.asarray(probe_indices, dtype=np.int64)
             p_coords = frame_probes[p_idx]
-            direct = _ewald_direct_field_frame(
+            direct = _pme_direct_field_frame_mx(
                 frame_pos,
                 charges_arr,
                 p_coords,
