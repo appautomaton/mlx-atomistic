@@ -8,8 +8,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.charmm_terms import CHARMMUreyBradleyPotential
 from mlx_atomistic.core import Cell
-from mlx_atomistic.forcefields import NonbondedPotential
+from mlx_atomistic.force_runtime import _PreparedForcePipeline
+from mlx_atomistic.forcefields import HarmonicBondPotential, NonbondedPotential
 from mlx_atomistic.interaction_engine import (
     _INTERACTION32_MODE_CACHE_LIMIT_BYTES,
     _INTERACTION32_REBUILD_PROFILE_STAGES,
@@ -43,7 +45,10 @@ from mlx_atomistic.md import (
     _nonbonded_runtime_report,
     simulate_nvt,
 )
-from mlx_atomistic.metal_kernels import _prepared_parameterized_pme_direct_force_only
+from mlx_atomistic.metal_kernels import (
+    _prepared_parameterized_pme_direct_force_only,
+    _small_constraint_cluster_position_deltas,
+)
 from mlx_atomistic.neighbors import NeighborListManager, build_neighbor_list
 from mlx_atomistic.pme import PMEConfig
 from mlx_atomistic.topology import Topology
@@ -1425,4 +1430,214 @@ def test_interaction32_energy_forces_and_compact_nbfix_match_reference(
         np.asarray(ref_forces),
         rtol=2e-5,
         atol=5e-4,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("use_nbfix", [False, True])
+def test_interaction32_small_box_constant_addrspace_matches_cell_pairs(use_nbfix):
+    """Small boxes bind buffers in Metal constant space and match mlx_cell_pairs."""
+
+    grid = np.stack(
+        np.meshgrid(np.arange(3), np.arange(3), np.arange(4), indexing="ij"),
+        axis=-1,
+    )
+    positions_np = 1.0 + 1.45 * grid.reshape((-1, 3)).astype(np.float32)
+    rng = np.random.default_rng(36)
+    positions_np += rng.uniform(-0.1, 0.1, size=positions_np.shape).astype(np.float32)
+    atom_count = positions_np.shape[0]
+    assert atom_count == 36
+    cell = Cell.cubic(12.0)
+    cutoff = 4.0
+    skin = 0.5
+    exclusions = np.asarray([[0, 1], [1, 2]], dtype=np.int32)
+    one_four = np.asarray([[0, 3], [2, 5]], dtype=np.int32)
+    charges = np.linspace(-0.4, 0.4, atom_count, dtype=np.float32)
+    charges -= np.mean(charges)
+
+    nbfix_kwargs = {}
+    if use_nbfix:
+        nbfix_kwargs = {
+            "atom_types": ["A", "B"] * (atom_count // 2),
+            "nbfix_type_pairs": [("A", "B")],
+            "nbfix_type_sigma": [0.42],
+            "nbfix_type_epsilon": [0.48],
+        }
+
+    potential = NonbondedPotential(
+        sigma=np.linspace(0.30, 0.38, atom_count, dtype=np.float32),
+        epsilon=np.linspace(0.10, 0.26, atom_count, dtype=np.float32),
+        charges=charges,
+        cutoff=cutoff,
+        electrostatics="pme",
+        pme_config=PMEConfig(
+            mesh_shape=(16, 16, 16),
+            alpha=0.35,
+            real_cutoff=cutoff,
+            assignment_order=5,
+        ),
+        topology=Topology.from_sequences(
+            n_atoms=atom_count,
+            exclusions=exclusions,
+            one_four_pairs=one_four,
+            eager_nonbonded_pair_limit=0,
+        ),
+        lj_one_four_scale=0.5,
+        coulomb_one_four_scale=0.8,
+        **nbfix_kwargs,
+    ).bind_pme_plan(cell)
+    if use_nbfix:
+        assert potential._nbfix_type_count == 2
+
+    positions = mx.array(positions_np)
+    manager = NeighborListManager(
+        cell,
+        cutoff=cutoff,
+        skin=skin,
+        backend="mlx_interaction32",
+        displacement_check_backend="mlx_scalar",
+        interaction32_exclusion_pairs=potential._aligned_lj_exclusion_pairs,
+        interaction32_one_four_pairs=potential._aligned_lj_one_four_pairs,
+    )
+    neighbor_list = manager.update(positions)
+    schedule = neighbor_list.interaction32
+    assert schedule is not None
+    assert schedule.padded_atom_count == 64
+    assert schedule.ordinary_tile_count > 0
+
+    pair_list = NeighborListManager(
+        cell,
+        cutoff=cutoff,
+        skin=skin,
+        backend="mlx_cell_pairs",
+    ).update(positions)
+    ref_energy, ref_forces, ref_components = potential._pme_energy_forces_with_components(
+        positions,
+        cell,
+        pair_list.interactions,
+    )
+    i32_energy, i32_forces, i32_components = (
+        potential._runtime_energy_forces_with_components(
+            positions,
+            cell,
+            schedule,
+        )
+    )
+    pipeline_binding = _PreparedForcePipeline.prepare((potential,), cell=cell).bind(
+        neighbor_list
+    )
+    i32_forces_only = pipeline_binding.forces(positions)
+
+    mx.eval(
+        ref_energy,
+        ref_forces,
+        i32_energy,
+        i32_forces,
+        i32_forces_only,
+        ref_components["lj"],
+        ref_components["coulomb_real"],
+        i32_components["lj"],
+        i32_components["coulomb_real"],
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_energy),
+        np.asarray(ref_energy),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_components["lj"]),
+        np.asarray(ref_components["lj"]),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_components["coulomb_real"]),
+        np.asarray(ref_components["coulomb_real"]),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_forces),
+        np.asarray(ref_forces),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(i32_forces_only),
+        np.asarray(ref_forces),
+        rtol=2e-5,
+        atol=5e-4,
+    )
+
+
+@pytest.mark.gpu
+def test_tiny_buffer_metal_helpers_compile_and_match_reference():
+    """Sub-32-byte inputs compile in Metal constant space across helper families."""
+
+    positions_two = mx.array(
+        [[1.0, 1.0, 1.0], [2.4, 1.0, 1.0]],
+        dtype=mx.float32,
+    )
+    cell = Cell.cubic(10.0)
+
+    # One-block Interaction32 binds positions (24 B), center_radius (16 B),
+    # and half_extent (12 B) in Metal constant address space.
+    tiny_manager = NeighborListManager(
+        cell,
+        cutoff=3.5,
+        skin=0.5,
+        backend="mlx_interaction32",
+        displacement_check_backend="mlx_scalar",
+    )
+    tiny_schedule = tiny_manager.update(positions_two).interaction32
+    assert tiny_schedule is not None
+    assert tiny_schedule.padded_atom_count == 32
+
+    # Fused bonded dispatch with two atoms binds positions (24 B) in constant space.
+    bond_terms = (
+        HarmonicBondPotential([(0, 1)], k=[120.0], length=[1.1]),
+        CHARMMUreyBradleyPotential([(0, 1, 1)], k=[45.0], distance=[1.2]),
+    )
+    ref_bonded = mx.zeros_like(positions_two)
+    for term in bond_terms:
+        _, term_forces = term.energy_forces(positions_two, cell)
+        ref_bonded = ref_bonded + term_forces
+    bonded_binding = _PreparedForcePipeline.prepare(bond_terms, cell=cell).bind(None)
+    assert bonded_binding.fused_bonded_binding is not None
+    obs_bonded = bonded_binding.forces(positions_two)
+
+    # Small constraint cluster kernel with two atoms binds positions (24 B) in constant space.
+    ref_pos = mx.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=mx.float32)
+    pred_pos = mx.array([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]], dtype=mx.float32)
+    deltas = _small_constraint_cluster_position_deltas(
+        ref_pos,
+        pred_pos,
+        mx.array([1.0, 1.0], dtype=mx.float32),
+        mx.array([[0, 1, 0, 0]], dtype=mx.int32),
+        mx.array([2], dtype=mx.int32),
+        mx.array([[[0, 1], [0, 0], [0, 0]]], dtype=mx.int32),
+        mx.array([1], dtype=mx.int32),
+        mx.array([[1.0, 0.0, 0.0]], dtype=mx.float32),
+        mx.array([10.0, 10.0, 10.0], dtype=mx.float32),
+        max_iterations=10,
+        periodic=True,
+    )
+    mx.eval(ref_bonded, obs_bonded, deltas)
+
+    np.testing.assert_allclose(
+        np.asarray(obs_bonded),
+        np.asarray(ref_bonded),
+        rtol=3e-5,
+        atol=3e-5,
+    )
+    expected_deltas = np.asarray(
+        [[[0.05, 0.0, 0.0], [-0.05, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]],
+        dtype=np.float32,
+    )
+    np.testing.assert_allclose(
+        np.asarray(deltas),
+        expected_deltas,
+        rtol=1e-5,
+        atol=1e-5,
     )

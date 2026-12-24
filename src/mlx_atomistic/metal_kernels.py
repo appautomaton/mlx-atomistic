@@ -233,11 +233,12 @@ struct MLXAtomisticDihedralGeometry {
     float3 cross_bc_cd;
 };
 
-float3 mlx_atomistic_bonded_displacement(
-    device const float* positions,
+template <typename PositionsPtr, typename BoxPtr>
+inline float3 mlx_atomistic_bonded_displacement(
+    PositionsPtr positions,
     int left,
     int right,
-    constant const float* box
+    BoxPtr box
 ) {
     float3 displacement = float3(
         positions[3 * left + 0] - positions[3 * right + 0],
@@ -260,13 +261,14 @@ void mlx_atomistic_add_bonded_force(
     mlx_atomistic_add_force(forces, 3 * atom + 2, force.z);
 }
 
-MLXAtomisticDihedralGeometry mlx_atomistic_dihedral_geometry(
-    device const float* positions,
+template <typename PositionsPtr, typename BoxPtr>
+inline MLXAtomisticDihedralGeometry mlx_atomistic_dihedral_geometry(
+    PositionsPtr positions,
     int atom_i,
     int atom_j,
     int atom_k,
     int atom_m,
-    constant const float* box
+    BoxPtr box
 ) {
     MLXAtomisticDihedralGeometry geometry;
     geometry.delta_ab = mlx_atomistic_bonded_displacement(
@@ -1560,13 +1562,14 @@ _INTERACTION32_BLOCK_GEOMETRY_SOURCE = r"""
 """
 
 _INTERACTION32_ORDINARY_COMMON_SOURCE = r"""
+template <typename CenterRadiusPtr, typename HalfExtentPtr, typename BoxPtr>
 inline bool mlx_atomistic_interaction32_blocks_may_interact_preloaded(
     float4 left_cr,
     float3 left_ext,
     uint right_block,
-    device const float* center_radius,
-    device const float* half_extent,
-    thread const float* box,
+    CenterRadiusPtr center_radius,
+    HalfExtentPtr half_extent,
+    BoxPtr box,
     float search_radius,
     float search_radius2
 ) {
@@ -1596,12 +1599,13 @@ inline bool mlx_atomistic_interaction32_blocks_may_interact_preloaded(
     return dot(separated, separated) < search_radius2;
 }
 
+template <typename PositionsPtr, typename BoxPtr>
 inline uint mlx_atomistic_interaction32_half_mode(
     int right_atom,
-    device const float* positions,
+    PositionsPtr positions,
     threadgroup const int* left_atoms,
     threadgroup const float* left_positions,
-    thread const float* box,
+    BoxPtr box,
     float search_radius2
 ) {
     if (right_atom < 0) {
@@ -2232,6 +2236,9 @@ inline void mlx_atomistic_interaction32_atomic_add_force(
     }
 }
 
+#ifdef MLX_ATOMISTIC_NBFIX
+template <typename NbfixSigmaPtr, typename NbfixEpsilonPtr>
+#endif
 inline float3 mlx_atomistic_interaction32_pair_force(
     float4 left_posq,
     float2 left_lj,
@@ -2257,8 +2264,8 @@ inline float3 mlx_atomistic_interaction32_pair_force(
     int left_type,
     int right_type,
     int nbfix_type_count,
-    device const float* nbfix_sigma,
-    device const float* nbfix_epsilon,
+    NbfixSigmaPtr nbfix_sigma,
+    NbfixEpsilonPtr nbfix_epsilon,
 #endif
 #ifdef MLX_ATOMISTIC_INTERACTION32_WRITE_ENERGY
     thread float& lj_energy_acc,
@@ -5006,7 +5013,8 @@ _TILE_TOPOLOGY_LJ_MASKS_SOURCE = r"""
 """
 
 _CONSTRAINT_HEADER = r"""
-inline float3 constraint_load3(device const float* values, int atom) {
+template <typename ValuesPtr>
+inline float3 constraint_load3(ValuesPtr values, int atom) {
     return float3(
         values[3 * atom + 0],
         values[3 * atom + 1],
@@ -5014,9 +5022,10 @@ inline float3 constraint_load3(device const float* values, int atom) {
     );
 }
 
+template <typename BoxPtr>
 inline float3 constraint_minimum_image(
     float3 value,
-    constant const float* box,
+    BoxPtr box,
     int periodic
 ) {
     if (periodic != 0) {
