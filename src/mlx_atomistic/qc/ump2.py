@@ -1,12 +1,30 @@
-"""Open-shell RI-UMP2 correlation energy solver in float64."""
+"""Open-shell RI-UMP2 correlation energy solver in float64 and Metal FP32."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic._ozaki import GemmInfo
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+from mlx_atomistic.qc._backend import (
+    bounded_qc_allocator,
+    ensure_metal_fp32_available,
+    ensure_ozaki_available,
+    max_width_for_ozaki,
+    round_rows_for_ozaki,
+)
+from mlx_atomistic.qc._ump2_metal import (
+    _build_spin_b_iap_metal,
+    run_rimp2_mlx_fp32,
+    run_rimp2_ozaki_metal,
+    run_riump2_os_mlx_fp32,
+    run_riump2_os_ozaki_metal,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField, nuclear_mm_repulsion_energy
 from mlx_atomistic.qc.integrals import (
@@ -19,7 +37,10 @@ from mlx_atomistic.qc.integrals import (
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
 from mlx_atomistic.qc.uhf import UHFConfig, UHFResult, run_uhf
 
+RIUMP2Backend = Literal["cpu", "ozaki", "mlx_fp32"]
+
 __all__ = [
+    "RIUMP2Backend",
     "RIUMP2Config",
     "RIUMP2Result",
     "run_ri_ump2",
@@ -28,6 +49,8 @@ __all__ = [
 
 _UMP2_HALF_TRANSFORM_CAP_BYTES = 64 << 20
 _UMP2_TILE_CAP_BYTES = 64 << 20
+_UMP2_OZAKI_TILE_CAP_BYTES = 128 << 20
+_UMP2_FP32_TILE_CAP_BYTES = 64 << 20
 _SEMICANON_OFFDIAG_TOL = 1e-12
 _ORTHO_TOL = 1e-8
 _MATCH_TOL = 1e-10
@@ -85,12 +108,26 @@ class RIUMP2Config:
         allow_unconverged: If ``True``, allow evaluating doubles-only
             semicanonical RI-UMP2 (without a non-Brillouin singles term) on an
             unconverged `UHFResult` for diagnostics. Defaults to ``False``.
+        backend: Execution backend for ``(ia|jb)`` tile contractions and energy
+            accumulation. ``"cpu"`` uses float64 BLAS on CPU, ``"ozaki"`` uses
+            exact Metal 4 Ozaki-II FP64 with fused double-float GPU reduction,
+            and ``"mlx_fp32"`` uses mixed-precision Metal FP32 GEMM with
+            double-float GPU accumulation.
+        ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
+        ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
+        ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
+        ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
     """
 
     n_frozen: int = 0
     frozen_core: bool = False
     block_size: int | None = None
     allow_unconverged: bool = False
+    backend: RIUMP2Backend = "cpu"
+    ozaki_workspace_bytes: int = MAX_WORKSPACE
+    ozaki_target_prefix: Literal[16, 18] = 18
+    ozaki_min_dim: int = 256
+    ozaki_min_ops: int = 2**31
 
     def __post_init__(self) -> None:
         n_frozen = _require_nonneg_int(self.n_frozen, "n_frozen")
@@ -106,11 +143,29 @@ class RIUMP2Config:
                 msg = f"block_size must be at least 1, got {blk}"
                 raise ValueError(msg)
             block_size = blk
+        if not isinstance(self.backend, str) or self.backend not in ("cpu", "ozaki", "mlx_fp32"):
+            msg = f"backend must be 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+            raise ValueError(msg)
+        if (
+            isinstance(self.ozaki_target_prefix, bool)
+            or not isinstance(self.ozaki_target_prefix, (int, np.integer))
+            or int(self.ozaki_target_prefix) not in (16, 18)
+        ):
+            msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
+            raise ValueError(msg)
+        target_prefix: Literal[16, 18] = 16 if int(self.ozaki_target_prefix) == 16 else 18
+        workspace = _require_nonneg_int(self.ozaki_workspace_bytes, "ozaki_workspace_bytes")
+        min_dim = _require_nonneg_int(self.ozaki_min_dim, "ozaki_min_dim")
+        min_ops = _require_nonneg_int(self.ozaki_min_ops, "ozaki_min_ops")
 
         object.__setattr__(self, "n_frozen", n_frozen)
         object.__setattr__(self, "frozen_core", frozen_core)
         object.__setattr__(self, "block_size", block_size)
         object.__setattr__(self, "allow_unconverged", allow_unconverged)
+        object.__setattr__(self, "ozaki_workspace_bytes", workspace)
+        object.__setattr__(self, "ozaki_target_prefix", target_prefix)
+        object.__setattr__(self, "ozaki_min_dim", min_dim)
+        object.__setattr__(self, "ozaki_min_ops", min_ops)
 
 
 @dataclass(frozen=True)
@@ -129,6 +184,9 @@ class RIUMP2Result:
         n_beta_active: Number of correlated beta occupied orbitals.
         n_virt_alpha: Number of alpha virtual orbitals.
         n_virt_beta: Number of beta virtual orbitals.
+        backend_used: Requested backend (``"cpu"``, ``"ozaki"``, or
+            ``"mlx_fp32"``).
+        gemm_info: Recorded GEMM routing metadata from GPU tile contractions.
     """
 
     alpha_alpha_energy: float
@@ -142,6 +200,8 @@ class RIUMP2Result:
     n_beta_active: int
     n_virt_alpha: int
     n_virt_beta: int
+    backend_used: RIUMP2Backend = "cpu"
+    gemm_info: tuple[GemmInfo, ...] = ()
 
     def __post_init__(self) -> None:
         e_aa = _require_finite_real_scalar(self.alpha_alpha_energy, "alpha_alpha_energy")
@@ -155,6 +215,21 @@ class RIUMP2Result:
         n_beta_active = _require_nonneg_int(self.n_beta_active, "n_beta_active")
         n_virt_alpha = _require_nonneg_int(self.n_virt_alpha, "n_virt_alpha")
         n_virt_beta = _require_nonneg_int(self.n_virt_beta, "n_virt_beta")
+        if not isinstance(self.backend_used, str) or self.backend_used not in (
+            "cpu",
+            "ozaki",
+            "mlx_fp32",
+        ):
+            msg = (
+                "backend_used must be 'cpu', 'ozaki', or 'mlx_fp32', "
+                f"got {self.backend_used!r}"
+            )
+            raise ValueError(msg)
+        if not isinstance(self.gemm_info, tuple) or not all(
+            isinstance(item, GemmInfo) for item in self.gemm_info
+        ):
+            msg = "gemm_info must be a tuple of GemmInfo instances"
+            raise ValueError(msg)
 
         object.__setattr__(self, "alpha_alpha_energy", e_aa)
         object.__setattr__(self, "beta_beta_energy", e_bb)
@@ -167,6 +242,8 @@ class RIUMP2Result:
         object.__setattr__(self, "n_beta_active", n_beta_active)
         object.__setattr__(self, "n_virt_alpha", n_virt_alpha)
         object.__setattr__(self, "n_virt_beta", n_virt_beta)
+        object.__setattr__(self, "backend_used", self.backend_used)
+        object.__setattr__(self, "gemm_info", self.gemm_info)
 
 
 def _semicanonicalize_spin_channel(
@@ -273,6 +350,124 @@ def _select_tile_sizes(
         if ba * bb > max_pairs and bb > 1:
             bb = max(1, min(bb, max_pairs // ba))
     return ba, bb
+
+
+def _select_backend_tile_sizes(
+    n_occ_a: int,
+    n_virt_a: int,
+    n_occ_b: int,
+    n_virt_b: int,
+    n_aux: int,
+    *,
+    block_override: int | None,
+    backend: RIUMP2Backend,
+    workspace: int,
+    target_prefix: Literal[16, 18],
+    recommended_bytes: int | None,
+    same_spin: bool = False,
+) -> tuple[int, int]:
+    if block_override is not None:
+        return min(block_override, max(1, n_occ_a)), min(block_override, max(1, n_occ_b))
+    if backend == "cpu":
+        return _select_tile_sizes(n_occ_a, n_virt_a, n_occ_b, n_virt_b, None)
+
+    cap_bytes = (
+        _UMP2_FP32_TILE_CAP_BYTES if backend == "mlx_fp32" else _UMP2_OZAKI_TILE_CAP_BYTES
+    )
+    elem_bytes = 4 if backend == "mlx_fp32" else 8
+    max_elems = max(1, cap_bytes // elem_bytes)
+    max_side = max(1, int(np.sqrt(max_elems)))
+    ba = max(1, min(n_occ_a, max_side // max(1, n_virt_a)))
+    bb = max(1, min(n_occ_b, max_side // max(1, n_virt_b)))
+    max_pairs = max(1, max_elems // (max(1, n_virt_a) * max(1, n_virt_b)))
+    if ba * bb > max_pairs:
+        if ba > 1:
+            ba = max(1, min(ba, max_pairs // bb))
+        if ba * bb > max_pairs and bb > 1:
+            bb = max(1, min(bb, max_pairs // ba))
+
+    if backend != "ozaki":
+        return ba, bb
+
+    eff_budget = min(workspace, MAX_WORKSPACE)
+    if recommended_bytes is not None:
+        eff_budget = min(eff_budget, recommended_bytes // 10)
+
+    def fits(cand_a: int, cand_b: int) -> bool:
+        m = cand_a * n_virt_a
+        n = cand_b * n_virt_b
+        inp = input_usage(m, n, n_aux, False, shared=False).peak_bytes
+        tile = tile_usage(m, n, n_aux, (target_prefix,)).peak_bytes
+        return inp + tile <= eff_budget
+
+    if same_spin:
+        blk = min(ba, bb)
+        while blk > 1 and not fits(blk, blk):
+            blk -= 1
+        return blk, blk
+
+    while (ba > 1 or bb > 1) and not fits(ba, bb):
+        if ba > 1 and (bb == 1 or ba * n_virt_a >= bb * n_virt_b):
+            ba -= 1
+        elif bb > 1:
+            bb -= 1
+    return ba, bb
+
+
+def _preround_b_iap_inplace(
+    b_iap: np.ndarray,
+    *,
+    max_width: int,
+    row_chunk: int = 2048,
+) -> None:
+    flat = b_iap.reshape(-1, b_iap.shape[2])
+    n_rows = flat.shape[0]
+    for r0 in range(0, n_rows, row_chunk):
+        r1 = min(n_rows, r0 + row_chunk)
+        flat[r0:r1] = round_rows_for_ozaki(flat[r0:r1], max_width=max_width)
+
+
+def _has_ozaki_eligible_same_spin_block(
+    n_occ: int,
+    n_virt: int,
+    n_aux: int,
+    block_size: int,
+    *,
+    min_dim: int,
+    min_ops: int,
+) -> bool:
+    for i0 in range(0, n_occ, block_size):
+        bi = min(n_occ, i0 + block_size) - i0
+        m = bi * n_virt
+        for j0 in range(i0, n_occ, block_size):
+            bj = min(n_occ, j0 + block_size) - j0
+            n = bj * n_virt
+            if min(m, n, n_aux) >= min_dim and 2 * m * n * n_aux >= min_ops:
+                return True
+    return False
+
+
+def _has_ozaki_eligible_os_block(
+    n_oa: int,
+    n_va: int,
+    n_ob: int,
+    n_vb: int,
+    n_aux: int,
+    block_a: int,
+    block_b: int,
+    *,
+    min_dim: int,
+    min_ops: int,
+) -> bool:
+    for i0 in range(0, n_oa, block_a):
+        bi = min(n_oa, i0 + block_a) - i0
+        m = bi * n_va
+        for j0 in range(0, n_ob, block_b):
+            bj = min(n_ob, j0 + block_b) - j0
+            n = bj * n_vb
+            if min(m, n, n_aux) >= min_dim and 2 * m * n * n_aux >= min_ops:
+                return True
+    return False
 
 
 def _accumulate_same_spin_mp2(
@@ -458,12 +653,14 @@ def run_riump2(
     config: RIUMP2Config | None = None,
     point_charges: PointChargeField | None = None,
 ) -> RIUMP2Result:
-    """Compute the open-shell RI-UMP2 correlation energy in float64.
+    """Compute the open-shell RI-UMP2 correlation energy on CPU or Metal GPU.
 
-    Transforms the three-center factor into separate alpha and beta active
-    ``(n_occ_act, n_virt, n_aux)`` blocks (semicanonicalizing non-diagonal
-    active Fock blocks when needed) and contracts occupied tile pairs without
-    allocating any four-index ``(ia|jb)`` tensor.
+    Supports exact CPU float64, Apple10 Ozaki-II FP64, and Metal FP32 backends
+    via ``RIUMP2Config.backend``. Transforms the three-center factor into
+    separate alpha and beta active ``(n_occ_act, n_virt, n_aux)`` blocks
+    (semicanonicalizing non-diagonal active Fock blocks when needed) and
+    contracts occupied tile pairs without allocating any four-index
+    ``(ia|jb)`` tensor.
 
     Args:
         uhf: Converged `UHFResult` (or unconverged if
@@ -491,6 +688,8 @@ def run_riump2(
             exceeds ``n_beta``, integral, system, or point-charge metadata
             mismatch, or active virtual-occupied energy denominators are
             non-positive.
+        RuntimeError: If ``config.backend="ozaki"`` or
+            ``config.backend="mlx_fp32"`` is requested on an unsupported host.
     """
 
     cfg = RIUMP2Config() if config is None else config
@@ -596,66 +795,357 @@ def run_riump2(
     need_beta_b = (n_beta_active >= 2 and n_virt_beta >= 2) or (
         n_alpha_active >= 1 and n_virt_alpha >= 1 and n_beta_active >= 1 and n_virt_beta >= 1
     )
+    n_aux = int(resolved_b.shape[0])
 
-    b_iap_a = (
-        _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
-        if need_alpha_b
-        else None
-    )
-    b_iap_b = (
-        _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
-        if need_beta_b
-        else None
-    )
+    host = None
+    fp32_working_set: int | None = None
+    if cfg.backend == "ozaki":
+        host = ensure_ozaki_available(workspace=cfg.ozaki_workspace_bytes)
+    elif cfg.backend == "mlx_fp32":
+        fp32_working_set = ensure_metal_fp32_available()
 
     e_aa = 0.0
-    if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
-        blk_a, _ = _select_tile_sizes(
-            n_alpha_active,
-            n_virt_alpha,
-            n_alpha_active,
-            n_virt_alpha,
-            cfg.block_size,
-        )
-        e_aa = _accumulate_same_spin_mp2(b_iap_a, eps_oa, eps_va, block_size=blk_a)
-
     e_bb = 0.0
-    if b_iap_b is not None and n_beta_active >= 2 and n_virt_beta >= 2:
-        blk_b, _ = _select_tile_sizes(
-            n_beta_active,
-            n_virt_beta,
-            n_beta_active,
-            n_virt_beta,
-            cfg.block_size,
-        )
-        e_bb = _accumulate_same_spin_mp2(b_iap_b, eps_ob, eps_vb, block_size=blk_b)
-
     e_os = 0.0
-    if (
-        b_iap_a is not None
-        and b_iap_b is not None
-        and n_alpha_active >= 1
-        and n_beta_active >= 1
-        and n_virt_alpha >= 1
-        and n_virt_beta >= 1
-    ):
-        blk_a, blk_b = _select_tile_sizes(
+    gemm_infos: list[GemmInfo] = []
+
+    if cfg.backend == "cpu":
+        b_iap_a = (
+            _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
+            if need_alpha_b
+            else None
+        )
+        b_iap_b = (
+            _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
+            if need_beta_b
+            else None
+        )
+
+        if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
+            blk_a, _ = _select_tile_sizes(
+                n_alpha_active,
+                n_virt_alpha,
+                n_alpha_active,
+                n_virt_alpha,
+                cfg.block_size,
+            )
+            e_aa = _accumulate_same_spin_mp2(b_iap_a, eps_oa, eps_va, block_size=blk_a)
+
+        if b_iap_b is not None and n_beta_active >= 2 and n_virt_beta >= 2:
+            blk_b, _ = _select_tile_sizes(
+                n_beta_active,
+                n_virt_beta,
+                n_beta_active,
+                n_virt_beta,
+                cfg.block_size,
+            )
+            e_bb = _accumulate_same_spin_mp2(b_iap_b, eps_ob, eps_vb, block_size=blk_b)
+
+        if (
+            b_iap_a is not None
+            and b_iap_b is not None
+            and n_alpha_active >= 1
+            and n_beta_active >= 1
+            and n_virt_alpha >= 1
+            and n_virt_beta >= 1
+        ):
+            blk_a, blk_b = _select_tile_sizes(
+                n_alpha_active,
+                n_virt_alpha,
+                n_beta_active,
+                n_virt_beta,
+                cfg.block_size,
+            )
+            e_os = _accumulate_opposite_spin_mp2(
+                b_iap_a,
+                b_iap_b,
+                eps_oa,
+                eps_va,
+                eps_ob,
+                eps_vb,
+                block_a=blk_a,
+                block_b=blk_b,
+            )
+    elif cfg.backend == "ozaki":
+        assert host is not None
+        b_iap_a = (
+            _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
+            if need_alpha_b
+            else None
+        )
+        b_iap_b = (
+            _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
+            if need_beta_b
+            else None
+        )
+
+        do_aa = b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2
+        do_bb = b_iap_b is not None and n_beta_active >= 2 and n_virt_beta >= 2
+        do_os = (
+            b_iap_a is not None
+            and b_iap_b is not None
+            and n_alpha_active >= 1
+            and n_beta_active >= 1
+            and n_virt_alpha >= 1
+            and n_virt_beta >= 1
+        )
+
+        blk_aa = (
+            _select_backend_tile_sizes(
+                n_alpha_active,
+                n_virt_alpha,
+                n_alpha_active,
+                n_virt_alpha,
+                n_aux,
+                block_override=cfg.block_size,
+                backend="ozaki",
+                workspace=cfg.ozaki_workspace_bytes,
+                target_prefix=cfg.ozaki_target_prefix,
+                recommended_bytes=host.recommended_bytes,
+                same_spin=True,
+            )[0]
+            if do_aa
+            else 1
+        )
+        blk_bb = (
+            _select_backend_tile_sizes(
+                n_beta_active,
+                n_virt_beta,
+                n_beta_active,
+                n_virt_beta,
+                n_aux,
+                block_override=cfg.block_size,
+                backend="ozaki",
+                workspace=cfg.ozaki_workspace_bytes,
+                target_prefix=cfg.ozaki_target_prefix,
+                recommended_bytes=host.recommended_bytes,
+                same_spin=True,
+            )[0]
+            if do_bb
+            else 1
+        )
+        blk_os_a, blk_os_b = (
+            _select_backend_tile_sizes(
+                n_alpha_active,
+                n_virt_alpha,
+                n_beta_active,
+                n_virt_beta,
+                n_aux,
+                block_override=cfg.block_size,
+                backend="ozaki",
+                workspace=cfg.ozaki_workspace_bytes,
+                target_prefix=cfg.ozaki_target_prefix,
+                recommended_bytes=host.recommended_bytes,
+                same_spin=False,
+            )
+            if do_os
+            else (1, 1)
+        )
+
+        elig_aa = do_aa and _has_ozaki_eligible_same_spin_block(
+            n_alpha_active,
+            n_virt_alpha,
+            n_aux,
+            blk_aa,
+            min_dim=cfg.ozaki_min_dim,
+            min_ops=cfg.ozaki_min_ops,
+        )
+        elig_bb = do_bb and _has_ozaki_eligible_same_spin_block(
+            n_beta_active,
+            n_virt_beta,
+            n_aux,
+            blk_bb,
+            min_dim=cfg.ozaki_min_dim,
+            min_ops=cfg.ozaki_min_ops,
+        )
+        elig_os = do_os and _has_ozaki_eligible_os_block(
             n_alpha_active,
             n_virt_alpha,
             n_beta_active,
             n_virt_beta,
-            cfg.block_size,
+            n_aux,
+            blk_os_a,
+            blk_os_b,
+            min_dim=cfg.ozaki_min_dim,
+            min_ops=cfg.ozaki_min_ops,
         )
-        e_os = _accumulate_opposite_spin_mp2(
-            b_iap_a,
-            b_iap_b,
-            eps_oa,
-            eps_va,
-            eps_ob,
-            eps_vb,
-            block_a=blk_a,
-            block_b=blk_b,
+        if elig_aa or elig_bb or elig_os:
+            max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
+            if b_iap_a is not None and (elig_aa or elig_os):
+                _preround_b_iap_inplace(b_iap_a, max_width=max_width)
+            if b_iap_b is not None and (elig_bb or elig_os):
+                _preround_b_iap_inplace(b_iap_b, max_width=max_width)
+
+        with bounded_qc_allocator():
+            if do_aa:
+                assert b_iap_a is not None
+                _, e_ss_a, infos_aa = run_rimp2_ozaki_metal(
+                    b_iap_a,
+                    eps_oa,
+                    eps_va,
+                    block_size=blk_aa,
+                    target_prefix=cfg.ozaki_target_prefix,
+                    workspace=cfg.ozaki_workspace_bytes,
+                    min_dim=cfg.ozaki_min_dim,
+                    min_ops=cfg.ozaki_min_ops,
+                    host=host,
+                )
+                e_aa = 0.5 * e_ss_a
+                gemm_infos.extend(infos_aa)
+            if do_bb:
+                assert b_iap_b is not None
+                _, e_ss_b, infos_bb = run_rimp2_ozaki_metal(
+                    b_iap_b,
+                    eps_ob,
+                    eps_vb,
+                    block_size=blk_bb,
+                    target_prefix=cfg.ozaki_target_prefix,
+                    workspace=cfg.ozaki_workspace_bytes,
+                    min_dim=cfg.ozaki_min_dim,
+                    min_ops=cfg.ozaki_min_ops,
+                    host=host,
+                )
+                e_bb = 0.5 * e_ss_b
+                gemm_infos.extend(infos_bb)
+            if do_os:
+                assert b_iap_a is not None and b_iap_b is not None
+                e_os, infos_os = run_riump2_os_ozaki_metal(
+                    b_iap_a,
+                    b_iap_b,
+                    eps_oa,
+                    eps_va,
+                    eps_ob,
+                    eps_vb,
+                    block_a=blk_os_a,
+                    block_b=blk_os_b,
+                    target_prefix=cfg.ozaki_target_prefix,
+                    workspace=cfg.ozaki_workspace_bytes,
+                    min_dim=cfg.ozaki_min_dim,
+                    min_ops=cfg.ozaki_min_ops,
+                    host=host,
+                )
+                gemm_infos.extend(infos_os)
+    else:
+        n_spin_tensors = int(need_alpha_b) + int(need_beta_b)
+        resident_total_cap = (
+            min(512 << 20, fp32_working_set // 4)
+            if fp32_working_set is not None and fp32_working_set > 0
+            else (512 << 20)
         )
+        per_spin_cap = resident_total_cap // max(1, n_spin_tensors)
+        with bounded_qc_allocator():
+            b_iap_a = None
+            b_iap_b = None
+            try:
+                b_iap_a = (
+                    _build_spin_b_iap_metal(
+                        resolved_b,
+                        c_occ_a,
+                        c_vir_a,
+                        symmetrize_chunks=symmetrize_chunks,
+                        return_gpu=True,
+                        resident_cap_bytes=per_spin_cap,
+                    )
+                    if need_alpha_b
+                    else None
+                )
+                b_iap_b = (
+                    _build_spin_b_iap_metal(
+                        resolved_b,
+                        c_occ_b,
+                        c_vir_b,
+                        symmetrize_chunks=symmetrize_chunks,
+                        return_gpu=True,
+                        resident_cap_bytes=per_spin_cap,
+                    )
+                    if need_beta_b
+                    else None
+                )
+
+                if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
+                    blk_aa, _ = _select_backend_tile_sizes(
+                        n_alpha_active,
+                        n_virt_alpha,
+                        n_alpha_active,
+                        n_virt_alpha,
+                        n_aux,
+                        block_override=cfg.block_size,
+                        backend="mlx_fp32",
+                        workspace=cfg.ozaki_workspace_bytes,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        recommended_bytes=None,
+                        same_spin=True,
+                    )
+                    _, e_ss_a, infos_aa = run_rimp2_mlx_fp32(
+                        b_iap_a,
+                        eps_oa,
+                        eps_va,
+                        block_size=blk_aa,
+                        working_set_bytes=fp32_working_set,
+                    )
+                    e_aa = 0.5 * e_ss_a
+                    gemm_infos.extend(infos_aa)
+
+                if b_iap_b is not None and n_beta_active >= 2 and n_virt_beta >= 2:
+                    blk_bb, _ = _select_backend_tile_sizes(
+                        n_beta_active,
+                        n_virt_beta,
+                        n_beta_active,
+                        n_virt_beta,
+                        n_aux,
+                        block_override=cfg.block_size,
+                        backend="mlx_fp32",
+                        workspace=cfg.ozaki_workspace_bytes,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        recommended_bytes=None,
+                        same_spin=True,
+                    )
+                    _, e_ss_b, infos_bb = run_rimp2_mlx_fp32(
+                        b_iap_b,
+                        eps_ob,
+                        eps_vb,
+                        block_size=blk_bb,
+                        working_set_bytes=fp32_working_set,
+                    )
+                    e_bb = 0.5 * e_ss_b
+                    gemm_infos.extend(infos_bb)
+
+                if (
+                    b_iap_a is not None
+                    and b_iap_b is not None
+                    and n_alpha_active >= 1
+                    and n_beta_active >= 1
+                    and n_virt_alpha >= 1
+                    and n_virt_beta >= 1
+                ):
+                    blk_os_a, blk_os_b = _select_backend_tile_sizes(
+                        n_alpha_active,
+                        n_virt_alpha,
+                        n_beta_active,
+                        n_virt_beta,
+                        n_aux,
+                        block_override=cfg.block_size,
+                        backend="mlx_fp32",
+                        workspace=cfg.ozaki_workspace_bytes,
+                        target_prefix=cfg.ozaki_target_prefix,
+                        recommended_bytes=None,
+                        same_spin=False,
+                    )
+                    e_os, infos_os = run_riump2_os_mlx_fp32(
+                        b_iap_a,
+                        b_iap_b,
+                        eps_oa,
+                        eps_va,
+                        eps_ob,
+                        eps_vb,
+                        block_a=blk_os_a,
+                        block_b=blk_os_b,
+                        working_set_bytes=fp32_working_set,
+                    )
+                    gemm_infos.extend(infos_os)
+            finally:
+                b_iap_a = None
+                b_iap_b = None
 
     e_ss = e_aa + e_bb
     e_corr = e_ss + e_os
@@ -671,6 +1161,8 @@ def run_riump2(
         n_beta_active=n_beta_active,
         n_virt_alpha=n_virt_alpha,
         n_virt_beta=n_virt_beta,
+        backend_used=cfg.backend,
+        gemm_info=tuple(gemm_infos),
     )
 
 
@@ -714,6 +1206,7 @@ def run_ri_ump2(
         ValueError: If any input is invalid, UHF fails to converge (unless
             ``ump2_config.allow_unconverged=True``), or active orbital
             denominators are non-positive.
+        RuntimeError: If a GPU backend is requested on an unsupported host.
     """
 
     if not isinstance(system, MolecularSystem):
