@@ -8,13 +8,24 @@ import numpy as np
 import pytest
 import scipy.linalg
 
-from mlx_atomistic.qc import MolecularSystem
+from mlx_atomistic.qc import (
+    MolecularSystem,
+    PointChargeField,
+    RHFConfig,
+    UHFConfig,
+    build_ri_integrals,
+    load_basis,
+    run_rhf,
+    run_uhf,
+)
 from mlx_atomistic.qc.excited import (
     _solve_folded_adc2_roots,
     davidson_eigensolver,
     run_ri_adc2,
     run_ri_cis,
     run_ri_cis_d,
+    run_ri_uadc2,
+    run_ri_ucis,
 )
 
 
@@ -358,3 +369,174 @@ def test_p1d_folded_adc2_partner_root_pole_guard_and_certification() -> None:
         rel_tol=0.0,
         abs_tol=1e-13,
     )
+
+
+def test_p1b_closed_shell_rejects_swapped_frame_and_embedding_mismatches() -> None:
+    """Closed-shell excited drivers must reject stale frame, basis, and embedding pairs."""
+
+    rhf_cfg = RHFConfig(max_iterations=100, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    h2_a = _h2_system(spin=0, bond_bohr=1.4)
+    # Swapped atom order (identical S, T, V, E_nuc, n_ao, n_electrons).
+    h2_swapped = MolecularSystem.from_positions(
+        ["H", "H"],
+        [(0.0, 0.0, 1.4), (0.0, 0.0, 0.0)],
+        spin=0,
+        unit="bohr",
+    )
+    # Rotated/translated frame at identical bond length R = 1.4 Bohr.
+    h2_rot = MolecularSystem.from_positions(
+        ["H", "H"],
+        [(2.0, 0.0, 0.0), (3.4, 0.0, 0.0)],
+        spin=0,
+        unit="bohr",
+    )
+    # Stretched bond length.
+    h2_stretch = _h2_system(spin=0, bond_bohr=1.8)
+
+    bas_a = load_basis(h2_a, "sto-3g")
+    bas_swapped = load_basis(h2_swapped, "sto-3g")
+    bas_rot = load_basis(h2_rot, "sto-3g")
+    bas_stretch = load_basis(h2_stretch, "sto-3g")
+
+    ints_a = build_ri_integrals(h2_a, bas_a)
+    ints_swapped = build_ri_integrals(h2_swapped, bas_swapped)
+    ints_rot = build_ri_integrals(h2_rot, bas_rot)
+    ints_stretch = build_ri_integrals(h2_stretch, bas_stretch)
+    rhf_a = run_rhf(ints_a, config=rhf_cfg)
+
+    for driver in (run_ri_cis, run_ri_cis_d, run_ri_adc2):
+        # Swapped-frame integrals (atom-swapped, rotated/translated, stretched).
+        for stale_ints in (ints_swapped, ints_rot, ints_stretch):
+            with pytest.raises(ValueError, match="does not match"):
+                driver(rhf_a, stale_ints, n_roots=1, backend="cpu")
+
+        # Mismatched orbital basis supplied alongside valid (rhf, ints).
+        with pytest.raises(ValueError, match="basis"):
+            driver(rhf_a, ints_a, n_roots=1, basis=bas_rot, backend="cpu")
+
+    # Exact audit H2 STO-3G +/-0.25 e point charges for both include_nuc_mm settings.
+    pc_coords = np.array([[1.3, 0.0, 2.7], [1.3, 0.0, -1.3]], dtype=np.float64)
+    pc_charges = np.array([0.25, -0.25], dtype=np.float64)
+    pc_other = PointChargeField(
+        coords_bohr=pc_coords,
+        charges=np.array([0.15, -0.15], dtype=np.float64),
+        include_nuc_mm=False,
+    )
+    ints_other = build_ri_integrals(h2_a, bas_a, point_charges=pc_other)
+
+    for include_nuc_mm in (True, False):
+        pc_field = PointChargeField(
+            coords_bohr=pc_coords,
+            charges=pc_charges,
+            include_nuc_mm=include_nuc_mm,
+        )
+        ints_emb = build_ri_integrals(h2_a, bas_a, point_charges=pc_field)
+        rhf_emb = run_rhf(ints_emb, config=rhf_cfg)
+
+        for driver in (run_ri_cis, run_ri_cis_d, run_ri_adc2):
+            # Vacuum SCF paired with embedded integrals.
+            with pytest.raises(ValueError, match="embedding|nuclear_repulsion"):
+                driver(rhf_a, ints_emb, n_roots=1, backend="cpu")
+            # Embedded SCF paired with vacuum integrals.
+            with pytest.raises(ValueError, match="embedding|nuclear_repulsion"):
+                driver(rhf_emb, ints_a, n_roots=1, backend="cpu")
+            # Embedded SCF paired with differently embedded integrals.
+            with pytest.raises(ValueError, match="embedding|nuclear_repulsion"):
+                driver(rhf_emb, ints_other, n_roots=1, backend="cpu")
+
+        # Consistent embedded (rhf_emb, ints_emb) succeeds and matches autonomous run.
+        cis_pre = run_ri_cis(rhf_emb, ints_emb, n_roots=1, basis=bas_a, backend="cpu")
+        cis_auto = run_ri_cis(h2_a, "sto-3g", n_roots=1, point_charges=pc_field, backend="cpu")
+        assert cis_pre.converged and cis_auto.converged
+        np.testing.assert_allclose(
+            cis_pre.excitation_energies,
+            cis_auto.excitation_energies,
+            rtol=0.0,
+            atol=1e-10,
+        )
+
+    # Mismatched SCF auxiliary basis between RHF and integrals must be rejected.
+    ints_aux_jk = build_ri_integrals(h2_a, bas_a, aux_basis="def2-svp-jkfit")
+    ints_aux_ri = build_ri_integrals(h2_a, bas_a, aux_basis="def2-svp-rifit")
+    rhf_aux_jk = run_rhf(ints_aux_jk, config=rhf_cfg)
+    with pytest.raises(ValueError, match="auxiliary basis"):
+        run_ri_cis(rhf_aux_jk, ints_aux_ri, n_roots=1, backend="cpu")
+
+    # Separate aux_basis_mp2 on matching integrals remains accepted.
+    ints_dual_aux = build_ri_integrals(
+        h2_a,
+        bas_a,
+        aux_basis="def2-svp-jkfit",
+        aux_basis_mp2="def2-svp-rifit",
+    )
+    rhf_dual = run_rhf(ints_dual_aux, config=rhf_cfg)
+    adc_dual = run_ri_adc2(rhf_dual, ints_dual_aux, n_roots=1, backend="cpu")
+    assert adc_dual.converged
+
+
+def test_p1b_open_shell_rejects_swapped_frame_and_embedding_mismatches() -> None:
+    """Open-shell UCIS and UADC(2) must reject stale frame, basis, and embedding pairs."""
+
+    uhf_cfg = UHFConfig(max_iterations=100, energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    # Use H2 spin=2 in 6-31g* (2 alpha occupied, 2 alpha virtual, 0 beta occupied)
+    # so both UCIS and UADC(2) are genuinely open-shell and sub-10ms on CPU.
+    h2_a = _h2_system(spin=2, bond_bohr=1.4)
+    h2_swapped = MolecularSystem.from_positions(
+        ["H", "H"],
+        [(0.0, 0.0, 1.4), (0.0, 0.0, 0.0)],
+        spin=2,
+        unit="bohr",
+    )
+    h2_rot = MolecularSystem.from_positions(
+        ["H", "H"],
+        [(2.0, 0.0, 0.0), (3.4, 0.0, 0.0)],
+        spin=2,
+        unit="bohr",
+    )
+    h2_stretch = _h2_system(spin=2, bond_bohr=1.8)
+
+    bas_a = load_basis(h2_a, "6-31g*")
+    bas_swapped = load_basis(h2_swapped, "6-31g*")
+    bas_rot = load_basis(h2_rot, "6-31g*")
+    bas_stretch = load_basis(h2_stretch, "6-31g*")
+
+    ints_a = build_ri_integrals(h2_a, bas_a)
+    ints_swapped = build_ri_integrals(h2_swapped, bas_swapped)
+    ints_rot = build_ri_integrals(h2_rot, bas_rot)
+    ints_stretch = build_ri_integrals(h2_stretch, bas_stretch)
+    uhf_a = run_uhf(ints_a, spin=2, config=uhf_cfg)
+
+    for driver in (run_ri_ucis, run_ri_uadc2):
+        for stale_ints in (ints_swapped, ints_rot, ints_stretch):
+            with pytest.raises(ValueError, match="does not match"):
+                driver(uhf_a, stale_ints, n_roots=1, backend="cpu")
+        with pytest.raises(ValueError, match="basis"):
+            driver(uhf_a, ints_a, n_roots=1, basis=bas_rot, backend="cpu")
+
+    pc_coords = np.array([[1.3, 0.0, 2.7], [1.3, 0.0, -1.3]], dtype=np.float64)
+    pc_charges = np.array([0.25, -0.25], dtype=np.float64)
+    for include_nuc_mm in (True, False):
+        pc_field = PointChargeField(
+            coords_bohr=pc_coords,
+            charges=pc_charges,
+            include_nuc_mm=include_nuc_mm,
+        )
+        ints_emb = build_ri_integrals(h2_a, bas_a, point_charges=pc_field)
+        uhf_emb = run_uhf(ints_emb, spin=2, config=uhf_cfg)
+
+        for driver in (run_ri_ucis, run_ri_uadc2):
+            with pytest.raises(ValueError, match="embedding|nuclear_repulsion"):
+                driver(uhf_a, ints_emb, n_roots=1, backend="cpu")
+            with pytest.raises(ValueError, match="embedding|nuclear_repulsion"):
+                driver(uhf_emb, ints_a, n_roots=1, backend="cpu")
+
+        ucis_pre = run_ri_ucis(uhf_emb, ints_emb, n_roots=1, basis=bas_a, backend="cpu")
+        ucis_auto = run_ri_ucis(h2_a, "6-31g*", n_roots=1, point_charges=pc_field, backend="cpu")
+        assert ucis_pre.converged and ucis_auto.converged
+        np.testing.assert_allclose(
+            ucis_pre.excitation_energies,
+            ucis_auto.excitation_energies,
+            rtol=0.0,
+            atol=1e-10,
+        )
+

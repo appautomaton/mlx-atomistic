@@ -29,6 +29,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _transform_2d_block,
 )
 from mlx_atomistic.qc._spherical import cart_exponents
+from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
@@ -1769,6 +1770,14 @@ def _resolve_closed_shell_inputs(
             f"2 * rhf.n_occ ({2 * rhf.n_occ})"
         )
         raise ValueError(msg)
+    validate_scf_integrals_pair(
+        rhf,
+        integrals,
+        basis=basis,
+        aux_basis=aux_basis if isinstance(aux_basis, BasisSet) else None,
+        check_aux_basis=True,
+        context="rhf",
+    )
     return rhf, integrals, basis
 
 
@@ -1890,6 +1899,14 @@ def _resolve_open_shell_inputs(
             f"uhf.n_alpha + uhf.n_beta ({uhf.n_alpha + uhf.n_beta})"
         )
         raise ValueError(msg)
+    validate_scf_integrals_pair(
+        uhf,
+        integrals,
+        basis=basis,
+        aux_basis=aux_basis if isinstance(aux_basis, BasisSet) else None,
+        check_aux_basis=True,
+        context="uhf",
+    )
     return uhf, integrals, basis
 
 
