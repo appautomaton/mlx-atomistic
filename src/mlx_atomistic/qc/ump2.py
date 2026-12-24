@@ -1,0 +1,637 @@
+"""Open-shell RI-UMP2 correlation energy solver in float64."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import scipy.linalg
+
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _check_chunked_finite_and_symmetric,
+    _check_matrix_finite_and_symmetric,
+)
+from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
+from mlx_atomistic.qc.uhf import UHFResult
+
+__all__ = [
+    "RIUMP2Config",
+    "RIUMP2Result",
+    "run_riump2",
+]
+
+_UMP2_HALF_TRANSFORM_CAP_BYTES = 64 << 20
+_UMP2_TILE_CAP_BYTES = 64 << 20
+_SEMICANON_OFFDIAG_TOL = 1e-12
+_ORTHO_TOL = 1e-8
+_MATCH_TOL = 1e-10
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        msg = f"{name} must be a bool, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _require_nonneg_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a nonnegative integer, got {value!r}"
+        raise ValueError(msg)
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_finite_real_scalar(value: object, name: str) -> float:
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite real number, got {value!r}"
+        raise ValueError(msg)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg) from exc
+    if not np.isfinite(out):
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+@dataclass(frozen=True)
+class RIUMP2Config:
+    """Configuration for open-shell RI-UMP2 correlation calculations.
+
+    Attributes:
+        n_frozen: Explicit number of lowest core orbitals to freeze in both
+            alpha and beta spin channels. Must satisfy ``n_frozen <= n_beta``.
+        frozen_core: If ``True``, freeze core orbitals using ``system`` atomic
+            numbers matching PySCF ``chemcore``. Cannot be combined with
+            ``n_frozen > 0``.
+        block_size: Optional occupied-orbital tile size for pair-batched
+            contractions. Automatically bounded to keep tiles within 64 MiB
+            when ``None``.
+        allow_unconverged: If ``True``, allow evaluating doubles-only
+            semicanonical RI-UMP2 (without a non-Brillouin singles term) on an
+            unconverged `UHFResult` for diagnostics. Defaults to ``False``.
+    """
+
+    n_frozen: int = 0
+    frozen_core: bool = False
+    block_size: int | None = None
+    allow_unconverged: bool = False
+
+    def __post_init__(self) -> None:
+        n_frozen = _require_nonneg_int(self.n_frozen, "n_frozen")
+        frozen_core = _require_bool(self.frozen_core, "frozen_core")
+        allow_unconverged = _require_bool(self.allow_unconverged, "allow_unconverged")
+        if frozen_core and n_frozen > 0:
+            msg = "frozen_core=True cannot be combined with n_frozen > 0"
+            raise ValueError(msg)
+        block_size: int | None = None
+        if self.block_size is not None:
+            blk = _require_nonneg_int(self.block_size, "block_size")
+            if blk < 1:
+                msg = f"block_size must be at least 1, got {blk}"
+                raise ValueError(msg)
+            block_size = blk
+
+        object.__setattr__(self, "n_frozen", n_frozen)
+        object.__setattr__(self, "frozen_core", frozen_core)
+        object.__setattr__(self, "block_size", block_size)
+        object.__setattr__(self, "allow_unconverged", allow_unconverged)
+
+
+@dataclass(frozen=True)
+class RIUMP2Result:
+    """Result container for an open-shell RI-UMP2 correlation calculation.
+
+    Attributes:
+        alpha_alpha_energy: Same-spin alpha-alpha correlation energy in Hartree.
+        beta_beta_energy: Same-spin beta-beta correlation energy in Hartree.
+        same_spin_energy: Total same-spin energy ``E_aa + E_bb`` in Hartree.
+        opposite_spin_energy: Opposite-spin alpha-beta correlation energy in Hartree.
+        correlation_energy: Total UMP2 correlation energy ``E_ss + E_os`` in Hartree.
+        total_energy: Total energy ``E_UHF + E_corr`` in Hartree.
+        n_frozen: Number of frozen core orbitals per spin channel.
+        n_alpha_active: Number of correlated alpha occupied orbitals.
+        n_beta_active: Number of correlated beta occupied orbitals.
+        n_virt_alpha: Number of alpha virtual orbitals.
+        n_virt_beta: Number of beta virtual orbitals.
+    """
+
+    alpha_alpha_energy: float
+    beta_beta_energy: float
+    same_spin_energy: float
+    opposite_spin_energy: float
+    correlation_energy: float
+    total_energy: float
+    n_frozen: int
+    n_alpha_active: int
+    n_beta_active: int
+    n_virt_alpha: int
+    n_virt_beta: int
+
+    def __post_init__(self) -> None:
+        e_aa = _require_finite_real_scalar(self.alpha_alpha_energy, "alpha_alpha_energy")
+        e_bb = _require_finite_real_scalar(self.beta_beta_energy, "beta_beta_energy")
+        e_ss = _require_finite_real_scalar(self.same_spin_energy, "same_spin_energy")
+        e_os = _require_finite_real_scalar(self.opposite_spin_energy, "opposite_spin_energy")
+        e_corr = _require_finite_real_scalar(self.correlation_energy, "correlation_energy")
+        e_tot = _require_finite_real_scalar(self.total_energy, "total_energy")
+        n_frozen = _require_nonneg_int(self.n_frozen, "n_frozen")
+        n_alpha_active = _require_nonneg_int(self.n_alpha_active, "n_alpha_active")
+        n_beta_active = _require_nonneg_int(self.n_beta_active, "n_beta_active")
+        n_virt_alpha = _require_nonneg_int(self.n_virt_alpha, "n_virt_alpha")
+        n_virt_beta = _require_nonneg_int(self.n_virt_beta, "n_virt_beta")
+
+        object.__setattr__(self, "alpha_alpha_energy", e_aa)
+        object.__setattr__(self, "beta_beta_energy", e_bb)
+        object.__setattr__(self, "same_spin_energy", e_ss)
+        object.__setattr__(self, "opposite_spin_energy", e_os)
+        object.__setattr__(self, "correlation_energy", e_corr)
+        object.__setattr__(self, "total_energy", e_tot)
+        object.__setattr__(self, "n_frozen", n_frozen)
+        object.__setattr__(self, "n_alpha_active", n_alpha_active)
+        object.__setattr__(self, "n_beta_active", n_beta_active)
+        object.__setattr__(self, "n_virt_alpha", n_virt_alpha)
+        object.__setattr__(self, "n_virt_beta", n_virt_beta)
+
+
+def _semicanonicalize_spin_channel(
+    c_occ: np.ndarray,
+    c_vir: np.ndarray,
+    fock_ao: np.ndarray,
+    label: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Ensure active occupied and virtual Fock blocks are diagonal for one spin."""
+
+    n_occ = c_occ.shape[1]
+    n_vir = c_vir.shape[1]
+    if n_occ == 0 or n_vir == 0:
+        return (
+            c_occ,
+            c_vir,
+            np.empty((n_occ,), dtype=np.float64),
+            np.empty((n_vir,), dtype=np.float64),
+        )
+
+    f_oo = np.ascontiguousarray(c_occ.T @ fock_ao @ c_occ, dtype=np.float64)
+    f_oo = 0.5 * f_oo + 0.5 * f_oo.T
+    f_vv = np.ascontiguousarray(c_vir.T @ fock_ao @ c_vir, dtype=np.float64)
+    f_vv = 0.5 * f_vv + 0.5 * f_vv.T
+    if not (np.all(np.isfinite(f_oo)) and np.all(np.isfinite(f_vv))):
+        msg = f"{label} active MO Fock matrices contain non-finite values"
+        raise ValueError(msg)
+
+    off_oo = float(np.max(np.abs(f_oo - np.diag(np.diag(f_oo)))))
+    off_vv = float(np.max(np.abs(f_vv - np.diag(np.diag(f_vv)))))
+
+    if off_oo <= _SEMICANON_OFFDIAG_TOL:
+        eps_o = np.ascontiguousarray(np.diag(f_oo), dtype=np.float64)
+        c_occ_sc = c_occ
+    else:
+        eps_o, u_o = scipy.linalg.eigh(f_oo, check_finite=False)
+        c_occ_sc = np.ascontiguousarray(c_occ @ u_o, dtype=np.float64)
+
+    if off_vv <= _SEMICANON_OFFDIAG_TOL:
+        eps_v = np.ascontiguousarray(np.diag(f_vv), dtype=np.float64)
+        c_vir_sc = c_vir
+    else:
+        eps_v, u_v = scipy.linalg.eigh(f_vv, check_finite=False)
+        c_vir_sc = np.ascontiguousarray(c_vir @ u_v, dtype=np.float64)
+
+    if not (np.all(np.isfinite(eps_o)) and np.all(np.isfinite(eps_v))):
+        msg = f"{label} semicanonical orbital energies must be finite"
+        raise ValueError(msg)
+    if float(np.max(eps_o)) >= float(np.min(eps_v)):
+        msg = (
+            f"RI-UMP2 requires strictly positive active {label} virtual-occupied "
+            "energy denominators"
+        )
+        raise ValueError(msg)
+    return c_occ_sc, c_vir_sc, eps_o, eps_v
+
+
+def _build_spin_b_iap(
+    b_tensor: np.ndarray,
+    c_occ: np.ndarray,
+    c_vir: np.ndarray,
+    *,
+    symmetrize_chunks: bool = False,
+) -> np.ndarray:
+    """Transform AO three-center tensor into ``(n_occ_act, n_virt, n_aux)`` order."""
+
+    n_aux, n_ao, _ = b_tensor.shape
+    n_occ = c_occ.shape[1]
+    n_vir = c_vir.shape[1]
+    b_iap = np.empty((n_occ, n_vir, n_aux), dtype=np.float64, order="C")
+    bytes_per_p = max(1, 16 * n_ao * n_ao if symmetrize_chunks else 8 * n_ao * n_occ)
+    p_blk = max(1, min(n_aux, _UMP2_HALF_TRANSFORM_CAP_BYTES // bytes_per_p))
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        b_blk = b_tensor[p0:p1]
+        if symmetrize_chunks:
+            b_blk = 0.5 * b_blk + 0.5 * b_blk.transpose(0, 2, 1)
+        tmp_pui = (b_blk.reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
+        tmp_piu = np.ascontiguousarray(tmp_pui.transpose(0, 2, 1)).reshape(bp * n_occ, n_ao)
+        b_pia = (tmp_piu @ c_vir).reshape(bp, n_occ, n_vir)
+        b_iap[:, :, p0:p1] = b_pia.transpose(1, 2, 0)
+    return b_iap
+
+
+def _select_tile_sizes(
+    n_occ_a: int,
+    n_virt_a: int,
+    n_occ_b: int,
+    n_virt_b: int,
+    block_override: int | None,
+) -> tuple[int, int]:
+    if block_override is not None:
+        return min(block_override, max(1, n_occ_a)), min(block_override, max(1, n_occ_b))
+    max_elems = max(1, _UMP2_TILE_CAP_BYTES // 8)
+    # Keep bi * bj * n_va * n_vb <= max_elems whenever a single (1, 1) pair fits.
+    max_side = max(1, int(np.sqrt(max_elems)))
+    ba = max(1, min(n_occ_a, max_side // max(1, n_virt_a)))
+    bb = max(1, min(n_occ_b, max_side // max(1, n_virt_b)))
+    max_pairs = max(1, max_elems // (max(1, n_virt_a) * max(1, n_virt_b)))
+    if ba * bb > max_pairs:
+        if ba > 1:
+            ba = max(1, min(ba, max_pairs // bb))
+        if ba * bb > max_pairs and bb > 1:
+            bb = max(1, min(bb, max_pairs // ba))
+    return ba, bb
+
+
+def _accumulate_same_spin_mp2(
+    b_iap: np.ndarray,
+    eps_occ: np.ndarray,
+    eps_vir: np.ndarray,
+    *,
+    block_size: int,
+) -> float:
+    """Compute exact antisymmetrized same-spin MP2 energy via upper-triangle tiles."""
+
+    n_occ, n_vir, n_aux = b_iap.shape
+    if n_occ <= 1 or n_vir <= 1:
+        return 0.0
+
+    eps_vv = eps_vir[:, None] + eps_vir[None, :]
+    e_ss = 0.0
+    for i0 in range(0, n_occ, block_size):
+        i1 = min(n_occ, i0 + block_size)
+        bi = i1 - i0
+        b_i = b_iap[i0:i1].reshape(bi * n_vir, n_aux)
+        for j0 in range(i0, n_occ, block_size):
+            j1 = min(n_occ, j0 + block_size)
+            bj = j1 - j0
+            if i0 == j0 and bi <= 1:
+                continue
+            b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_vir, n_aux)
+            g_blk = (b_i @ b_j.T).reshape(bi, n_vir, bj, n_vir)
+            for ii in range(bi):
+                gi = i0 + ii
+                j_start = ii + 1 if i0 == j0 else 0
+                for jj in range(j_start, bj):
+                    gj = j0 + jj
+                    iajb = g_blk[ii, :, jj, :]
+                    asym = iajb - iajb.T
+                    denom = (eps_occ[gi] + eps_occ[gj]) - eps_vv
+                    e_ss += 0.5 * float(np.sum((asym * asym) / denom))
+    return float(e_ss)
+
+
+def _accumulate_opposite_spin_mp2(
+    b_iap_a: np.ndarray,
+    b_iap_b: np.ndarray,
+    eps_occ_a: np.ndarray,
+    eps_vir_a: np.ndarray,
+    eps_occ_b: np.ndarray,
+    eps_vir_b: np.ndarray,
+    *,
+    block_a: int,
+    block_b: int,
+) -> float:
+    """Compute exact opposite-spin alpha-beta MP2 energy via rectangular tiles."""
+
+    n_oa, n_va, n_aux = b_iap_a.shape
+    n_ob, n_vb, _ = b_iap_b.shape
+    if n_oa == 0 or n_ob == 0 or n_va == 0 or n_vb == 0:
+        return 0.0
+
+    eps_vv = eps_vir_a[:, None] + eps_vir_b[None, :]
+    e_os = 0.0
+    for i0 in range(0, n_oa, block_a):
+        i1 = min(n_oa, i0 + block_a)
+        bi = i1 - i0
+        b_i = b_iap_a[i0:i1].reshape(bi * n_va, n_aux)
+        for j0 in range(0, n_ob, block_b):
+            j1 = min(n_ob, j0 + block_b)
+            bj = j1 - j0
+            b_j = b_iap_b[j0:j1].reshape(bj * n_vb, n_aux)
+            g_blk = (b_i @ b_j.T).reshape(bi, n_va, bj, n_vb)
+            for ii in range(bi):
+                ei = eps_occ_a[i0 + ii]
+                for jj in range(bj):
+                    iajb = g_blk[ii, :, jj, :]
+                    denom = (ei + eps_occ_b[j0 + jj]) - eps_vv
+                    e_os += float(np.sum((iajb * iajb) / denom))
+    return float(e_os)
+
+
+def _validate_uhf_and_resolve_b(
+    uhf: UHFResult,
+    integrals: RIIntegrals | None,
+    b_tensor: np.ndarray | None,
+    *,
+    allow_unconverged: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    if not isinstance(uhf, UHFResult):
+        msg = f"uhf must be a UHFResult instance, got {type(uhf).__name__}"
+        raise ValueError(msg)
+    if not uhf.converged and not allow_unconverged:
+        msg = "RI-UMP2 requires a converged UHFResult (or allow_unconverged=True)"
+        raise ValueError(msg)
+
+    n_ao = int(uhf.mo_coefficients_alpha.shape[0])
+    n_mo = int(uhf.n_mo)
+    n_elec = uhf.n_alpha + uhf.n_beta
+
+    _check_matrix_finite_and_symmetric(uhf.overlap_matrix, "uhf.overlap_matrix")
+    _check_matrix_finite_and_symmetric(uhf.fock_matrix_alpha, "uhf.fock_matrix_alpha")
+    _check_matrix_finite_and_symmetric(uhf.fock_matrix_beta, "uhf.fock_matrix_beta")
+    overlap = 0.5 * uhf.overlap_matrix + 0.5 * uhf.overlap_matrix.T
+    f_a = np.ascontiguousarray(
+        0.5 * uhf.fock_matrix_alpha + 0.5 * uhf.fock_matrix_alpha.T,
+        dtype=np.float64,
+    )
+    f_b = np.ascontiguousarray(
+        0.5 * uhf.fock_matrix_beta + 0.5 * uhf.fock_matrix_beta.T,
+        dtype=np.float64,
+    )
+
+    eye_mo = np.eye(n_mo, dtype=np.float64)
+    for c_mo, label in (
+        (uhf.mo_coefficients_alpha, "mo_coefficients_alpha"),
+        (uhf.mo_coefficients_beta, "mo_coefficients_beta"),
+    ):
+        ortho_err = float(np.max(np.abs(c_mo.T @ overlap @ c_mo - eye_mo)))
+        if not np.isfinite(ortho_err) or ortho_err > _ORTHO_TOL:
+            msg = (
+                f"uhf.{label} must be orthonormal under uhf.overlap_matrix "
+                f"(max error {ortho_err:.3e} > {_ORTHO_TOL:.1e})"
+            )
+            raise ValueError(msg)
+
+    if integrals is not None:
+        if not isinstance(integrals, RIIntegrals):
+            msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+            raise ValueError(msg)
+        if integrals.n_ao != n_ao:
+            msg = f"integrals.n_ao ({integrals.n_ao}) does not match uhf AO count ({n_ao})"
+            raise ValueError(msg)
+        if integrals.n_electrons != n_elec:
+            msg = (
+                f"integrals.n_electrons ({integrals.n_electrons}) does not match "
+                f"uhf.n_alpha + uhf.n_beta ({n_elec})"
+            )
+            raise ValueError(msg)
+        ov_diff = float(np.max(np.abs(integrals.overlap - overlap)))
+        if ov_diff > _MATCH_TOL:
+            msg = (
+                "integrals.overlap does not match uhf.overlap_matrix "
+                f"(max diff {ov_diff:.3e} > {_MATCH_TOL:.1e})"
+            )
+            raise ValueError(msg)
+        nuc_diff = abs(float(integrals.nuclear_repulsion_energy) - uhf.nuclear_repulsion_energy)
+        if nuc_diff > _MATCH_TOL:
+            msg = (
+                "integrals.nuclear_repulsion_energy does not match uhf.nuclear_repulsion_energy "
+                f"(diff {nuc_diff:.3e} > {_MATCH_TOL:.1e})"
+            )
+            raise ValueError(msg)
+
+    if b_tensor is not None:
+        resolved = _as_real_f64_contiguous(b_tensor, "b_tensor")
+        if resolved.ndim != 3 or resolved.shape[0] < 1 or resolved.shape[1:] != (n_ao, n_ao):
+            msg = (
+                f"b_tensor must have shape (n_aux, {n_ao}, {n_ao}) with n_aux >= 1, "
+                f"got {resolved.shape}"
+            )
+            raise ValueError(msg)
+        max_asym = _check_chunked_finite_and_symmetric(resolved, "b_tensor")
+        return (
+            uhf.mo_coefficients_alpha,
+            uhf.mo_coefficients_beta,
+            f_a,
+            f_b,
+            resolved,
+            max_asym > 0.0,
+        )
+
+    if integrals is None:
+        msg = "either integrals or b_tensor must be provided"
+        raise ValueError(msg)
+
+    selected = integrals.b_tensor_mp2 if integrals.b_tensor_mp2 is not None else integrals.b_tensor
+    return uhf.mo_coefficients_alpha, uhf.mo_coefficients_beta, f_a, f_b, selected, False
+
+
+def run_riump2(
+    uhf: UHFResult,
+    integrals: RIIntegrals | None = None,
+    *,
+    b_tensor: np.ndarray | None = None,
+    system: MolecularSystem | None = None,
+    config: RIUMP2Config | None = None,
+) -> RIUMP2Result:
+    """Compute the open-shell RI-UMP2 correlation energy in float64.
+
+    Transforms the three-center factor into separate alpha and beta active
+    ``(n_occ_act, n_virt, n_aux)`` blocks (semicanonicalizing non-diagonal
+    active Fock blocks when needed) and contracts occupied tile pairs without
+    allocating any four-index ``(ia|jb)`` tensor.
+
+    Args:
+        uhf: Converged `UHFResult` (or unconverged if
+            ``config.allow_unconverged=True``).
+        integrals: Optional `RIIntegrals` supplying ``b_tensor_mp2`` (preferred)
+            or ``b_tensor``.
+        b_tensor: Optional explicit three-center factor ``(n_aux, n_ao, n_ao)``
+            overriding ``integrals``.
+        system: Optional `MolecularSystem` required when
+            ``config.frozen_core=True`` and validated against electron count
+            and spin when provided.
+        config: Optional `RIUMP2Config`. Uses default all-electron settings
+            when omitted.
+
+    Returns:
+        Frozen `RIUMP2Result` with spin-resolved ``E_aa``, ``E_bb``, ``E_ss``,
+        ``E_os``, total correlation, and total UMP2 energies.
+
+    Raises:
+        ValueError: If UHF is unconverged (unless allowed), frozen-core count
+            exceeds ``n_beta``, integral or system metadata mismatch, or active
+            virtual-occupied energy denominators are non-positive.
+    """
+
+    cfg = RIUMP2Config() if config is None else config
+    if not isinstance(cfg, RIUMP2Config):
+        msg = f"config must be an RIUMP2Config instance, got {type(cfg).__name__}"
+        raise ValueError(msg)
+
+    c_a_all, c_b_all, f_a, f_b, resolved_b, symmetrize_chunks = _validate_uhf_and_resolve_b(
+        uhf,
+        integrals,
+        b_tensor,
+        allow_unconverged=cfg.allow_unconverged,
+    )
+    n_elec = uhf.n_alpha + uhf.n_beta
+
+    if system is not None:
+        if not isinstance(system, MolecularSystem):
+            msg = f"system must be a MolecularSystem instance, got {type(system).__name__}"
+            raise ValueError(msg)
+        if system.n_electrons != n_elec:
+            msg = (
+                f"system.n_electrons ({system.n_electrons}) does not match "
+                f"uhf.n_alpha + uhf.n_beta ({n_elec})"
+            )
+            raise ValueError(msg)
+        if system.spin != uhf.spin:
+            msg = f"system.spin ({system.spin}) does not match uhf.spin ({uhf.spin})"
+            raise ValueError(msg)
+        nuc_diff = abs(system.nuclear_repulsion_energy - uhf.nuclear_repulsion_energy)
+        if nuc_diff > _MATCH_TOL:
+            msg = (
+                "system.nuclear_repulsion_energy does not match uhf.nuclear_repulsion_energy "
+                f"(diff {nuc_diff:.3e} > {_MATCH_TOL:.1e})"
+            )
+            raise ValueError(msg)
+
+    if cfg.frozen_core:
+        if system is None:
+            msg = "system must be provided when frozen_core=True"
+            raise ValueError(msg)
+        n_frozen = sum(_CHEMCORE_ORBITALS[z] for z in system.atomic_numbers)
+    else:
+        n_frozen = cfg.n_frozen
+
+    if n_frozen < 0 or n_frozen > uhf.n_beta:
+        msg = f"n_frozen ({n_frozen}) must lie in [0, uhf.n_beta ({uhf.n_beta})]"
+        raise ValueError(msg)
+
+    n_mo = uhf.n_mo
+    n_alpha_active = uhf.n_alpha - n_frozen
+    n_beta_active = uhf.n_beta - n_frozen
+    n_virt_alpha = n_mo - uhf.n_alpha
+    n_virt_beta = n_mo - uhf.n_beta
+
+    c_occ_a_raw = np.ascontiguousarray(c_a_all[:, n_frozen : uhf.n_alpha], dtype=np.float64)
+    c_vir_a_raw = np.ascontiguousarray(c_a_all[:, uhf.n_alpha : n_mo], dtype=np.float64)
+    c_occ_b_raw = np.ascontiguousarray(c_b_all[:, n_frozen : uhf.n_beta], dtype=np.float64)
+    c_vir_b_raw = np.ascontiguousarray(c_b_all[:, uhf.n_beta : n_mo], dtype=np.float64)
+
+    c_occ_a, c_vir_a, eps_oa, eps_va = _semicanonicalize_spin_channel(
+        c_occ_a_raw,
+        c_vir_a_raw,
+        f_a,
+        "alpha",
+    )
+    c_occ_b, c_vir_b, eps_ob, eps_vb = _semicanonicalize_spin_channel(
+        c_occ_b_raw,
+        c_vir_b_raw,
+        f_b,
+        "beta",
+    )
+
+    need_alpha_b = (n_alpha_active >= 2 and n_virt_alpha >= 2) or (
+        n_alpha_active >= 1 and n_virt_alpha >= 1 and n_beta_active >= 1 and n_virt_beta >= 1
+    )
+    need_beta_b = (n_beta_active >= 2 and n_virt_beta >= 2) or (
+        n_alpha_active >= 1 and n_virt_alpha >= 1 and n_beta_active >= 1 and n_virt_beta >= 1
+    )
+
+    b_iap_a = (
+        _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
+        if need_alpha_b
+        else None
+    )
+    b_iap_b = (
+        _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
+        if need_beta_b
+        else None
+    )
+
+    e_aa = 0.0
+    if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
+        blk_a, _ = _select_tile_sizes(
+            n_alpha_active,
+            n_virt_alpha,
+            n_alpha_active,
+            n_virt_alpha,
+            cfg.block_size,
+        )
+        e_aa = _accumulate_same_spin_mp2(b_iap_a, eps_oa, eps_va, block_size=blk_a)
+
+    e_bb = 0.0
+    if b_iap_b is not None and n_beta_active >= 2 and n_virt_beta >= 2:
+        blk_b, _ = _select_tile_sizes(
+            n_beta_active,
+            n_virt_beta,
+            n_beta_active,
+            n_virt_beta,
+            cfg.block_size,
+        )
+        e_bb = _accumulate_same_spin_mp2(b_iap_b, eps_ob, eps_vb, block_size=blk_b)
+
+    e_os = 0.0
+    if (
+        b_iap_a is not None
+        and b_iap_b is not None
+        and n_alpha_active >= 1
+        and n_beta_active >= 1
+        and n_virt_alpha >= 1
+        and n_virt_beta >= 1
+    ):
+        blk_a, blk_b = _select_tile_sizes(
+            n_alpha_active,
+            n_virt_alpha,
+            n_beta_active,
+            n_virt_beta,
+            cfg.block_size,
+        )
+        e_os = _accumulate_opposite_spin_mp2(
+            b_iap_a,
+            b_iap_b,
+            eps_oa,
+            eps_va,
+            eps_ob,
+            eps_vb,
+            block_a=blk_a,
+            block_b=blk_b,
+        )
+
+    e_ss = e_aa + e_bb
+    e_corr = e_ss + e_os
+    return RIUMP2Result(
+        alpha_alpha_energy=e_aa,
+        beta_beta_energy=e_bb,
+        same_spin_energy=e_ss,
+        opposite_spin_energy=e_os,
+        correlation_energy=e_corr,
+        total_energy=uhf.total_energy + e_corr,
+        n_frozen=n_frozen,
+        n_alpha_active=n_alpha_active,
+        n_beta_active=n_beta_active,
+        n_virt_alpha=n_virt_alpha,
+        n_virt_beta=n_virt_beta,
+    )

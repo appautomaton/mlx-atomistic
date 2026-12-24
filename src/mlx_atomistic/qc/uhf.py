@@ -1,0 +1,1139 @@
+"""Open-shell RI-UHF self-consistent field solver in float64."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import scipy.linalg
+
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _check_matrix_finite_and_symmetric,
+    build_ri_integrals,
+)
+from mlx_atomistic.qc.molecule import MolecularSystem
+
+__all__ = [
+    "UHFConfig",
+    "UHFResult",
+    "run_uhf",
+]
+
+_UHF_HOST_BUFFER_CAP_BYTES = 128 << 20
+_SYMMETRY_TOL = 1e-10
+_DIIS_MAX_COEFF_NORM = 1e4
+_DIIS_RCOND_TOL = 1e-12
+_DIIS_COLLINEAR_TOL = 1e-12
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        msg = f"{name} must be a bool, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _require_nonneg_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a nonnegative integer, got {value!r}"
+        raise ValueError(msg)
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_finite_real_scalar(value: object, name: str) -> float:
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite real number, got {value!r}"
+        raise ValueError(msg)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg) from exc
+    if not np.isfinite(out):
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_float(value: object, name: str) -> float:
+    out = _require_finite_real_scalar(value, name)
+    if out <= 0.0:
+        msg = f"{name} must be positive and finite, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_nonneg_float(value: object, name: str) -> float:
+    out = _require_finite_real_scalar(value, name)
+    if out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _freeze_array(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if out.shape != expected_shape or not np.all(np.isfinite(out)):
+        msg = f"{name} must be a finite float64 array of shape {expected_shape}, got {out.shape}"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+@dataclass(frozen=True)
+class UHFConfig:
+    """Configuration for open-shell RI-UHF SCF convergence and symmetry breaking.
+
+    Attributes:
+        max_iterations: Maximum number of SCF iterations.
+        energy_tol: Total-energy convergence threshold in Hartree.
+        density_tol: Maximum spin-channel RMS density-change threshold.
+        grad_tol: Maximum absolute orthonormalized commutator threshold across
+            alpha and beta spin channels.
+        diis_space: Maximum number of joint alpha/beta Fock and error vectors
+            retained by CDIIS. Set to ``0`` to disable DIIS.
+        diis_start: First 1-indexed iteration at which DIIS extrapolation is
+            applied. Values ``0`` and ``1`` both start on the first iteration.
+        damping: Linear Fock damping factor in ``[0.0, 1.0)`` blending the new
+            Fock matrices with the previous iterate.
+        level_shift: Nonnegative virtual-orbital level shift in Hartree applied
+            during SCF diagonalization to aid convergence on small-gap systems.
+        lindep_ao: Overlap eigenvalue threshold for canonical orthogonalization.
+        mix_homo_lumo: If ``True``, break alpha/beta spin symmetry on the
+            default initial guess by mixing HOMO and LUMO orbitals in opposite
+            directions for alpha and beta spins.
+    """
+
+    max_iterations: int = 100
+    energy_tol: float = 1e-10
+    density_tol: float = 1e-8
+    grad_tol: float = 1e-8
+    diis_space: int = 8
+    diis_start: int = 1
+    damping: float = 0.0
+    level_shift: float = 0.0
+    lindep_ao: float = 1e-10
+    mix_homo_lumo: bool = False
+
+    def __post_init__(self) -> None:
+        max_iter = _require_nonneg_int(self.max_iterations, "max_iterations")
+        if max_iter < 1:
+            msg = f"max_iterations must be at least 1, got {max_iter}"
+            raise ValueError(msg)
+        energy_tol = _require_pos_float(self.energy_tol, "energy_tol")
+        density_tol = _require_pos_float(self.density_tol, "density_tol")
+        grad_tol = _require_pos_float(self.grad_tol, "grad_tol")
+        diis_space = _require_nonneg_int(self.diis_space, "diis_space")
+        diis_start = _require_nonneg_int(self.diis_start, "diis_start")
+        damping = _require_nonneg_float(self.damping, "damping")
+        if damping >= 1.0:
+            msg = f"damping must lie in [0.0, 1.0), got {damping!r}"
+            raise ValueError(msg)
+        level_shift = _require_nonneg_float(self.level_shift, "level_shift")
+        lindep_ao = _require_nonneg_float(self.lindep_ao, "lindep_ao")
+        mix_homo_lumo = _require_bool(self.mix_homo_lumo, "mix_homo_lumo")
+
+        object.__setattr__(self, "max_iterations", max_iter)
+        object.__setattr__(self, "energy_tol", energy_tol)
+        object.__setattr__(self, "density_tol", density_tol)
+        object.__setattr__(self, "grad_tol", grad_tol)
+        object.__setattr__(self, "diis_space", diis_space)
+        object.__setattr__(self, "diis_start", diis_start)
+        object.__setattr__(self, "damping", damping)
+        object.__setattr__(self, "level_shift", level_shift)
+        object.__setattr__(self, "lindep_ao", lindep_ao)
+        object.__setattr__(self, "mix_homo_lumo", mix_homo_lumo)
+
+
+@dataclass(frozen=True)
+class UHFResult:
+    """Result container for an open-shell RI-UHF SCF calculation.
+
+    All array attributes are defensively copied, C-contiguous, and read-only
+    float64 arrays.
+
+    Attributes:
+        converged: Whether all SCF convergence criteria were satisfied.
+        iterations: Number of SCF iterations executed.
+        total_energy: Total UHF energy including nuclear repulsion in Hartree.
+        electronic_energy: Electronic UHF energy in Hartree.
+        nuclear_repulsion_energy: Nuclear repulsion energy in Hartree.
+        mo_energies_alpha: Canonical alpha MO eigenvalues ``(n_mo,)``.
+        mo_energies_beta: Canonical beta MO eigenvalues ``(n_mo,)``.
+        mo_coefficients_alpha: Canonical alpha MO coefficients ``(n_ao, n_mo)``.
+        mo_coefficients_beta: Canonical beta MO coefficients ``(n_ao, n_mo)``.
+        density_matrix_alpha: Alpha spin density matrix ``(n_ao, n_ao)`` with
+            ``Tr(P_alpha S) == n_alpha``.
+        density_matrix_beta: Beta spin density matrix ``(n_ao, n_ao)`` with
+            ``Tr(P_beta S) == n_beta``.
+        overlap_matrix: AO overlap matrix ``(n_ao, n_ao)``.
+        fock_matrix_alpha: Final unextrapolated alpha AO Fock matrix ``(n_ao, n_ao)``.
+        fock_matrix_beta: Final unextrapolated beta AO Fock matrix ``(n_ao, n_ao)``.
+        n_alpha: Number of occupied alpha spin orbitals.
+        n_beta: Number of occupied beta spin orbitals.
+        n_mo: Number of linearly independent molecular orbitals.
+        spin: Spin excess ``n_alpha - n_beta``.
+        s_squared: Expectation value ``<S^2>`` of the UHF determinant.
+        spin_contamination: Difference ``<S^2> - Sz * (Sz + 1)``.
+        multiplicity: Effective spin multiplicity ``sqrt(1 + 4 * <S^2>)``.
+        max_diis_error: Final maximum absolute orthonormal commutator entry.
+    """
+
+    converged: bool
+    iterations: int
+    total_energy: float
+    electronic_energy: float
+    nuclear_repulsion_energy: float
+    mo_energies_alpha: np.ndarray
+    mo_energies_beta: np.ndarray
+    mo_coefficients_alpha: np.ndarray
+    mo_coefficients_beta: np.ndarray
+    density_matrix_alpha: np.ndarray
+    density_matrix_beta: np.ndarray
+    overlap_matrix: np.ndarray
+    fock_matrix_alpha: np.ndarray
+    fock_matrix_beta: np.ndarray
+    n_alpha: int
+    n_beta: int
+    n_mo: int
+    spin: int
+    s_squared: float
+    spin_contamination: float
+    multiplicity: float
+    max_diis_error: float
+
+    def __post_init__(self) -> None:
+        converged = _require_bool(self.converged, "converged")
+        iterations = _require_nonneg_int(self.iterations, "iterations")
+        total_energy = _require_finite_real_scalar(self.total_energy, "total_energy")
+        electronic_energy = _require_finite_real_scalar(
+            self.electronic_energy,
+            "electronic_energy",
+        )
+        nuclear_repulsion_energy = _require_finite_real_scalar(
+            self.nuclear_repulsion_energy,
+            "nuclear_repulsion_energy",
+        )
+        n_alpha = _require_nonneg_int(self.n_alpha, "n_alpha")
+        n_beta = _require_nonneg_int(self.n_beta, "n_beta")
+        n_mo = _require_nonneg_int(self.n_mo, "n_mo")
+        spin = _require_nonneg_int(self.spin, "spin")
+        if n_alpha < 1:
+            msg = f"n_alpha must be at least 1, got {n_alpha}"
+            raise ValueError(msg)
+        if n_alpha - n_beta != spin:
+            msg = f"spin ({spin}) must equal n_alpha - n_beta ({n_alpha - n_beta})"
+            raise ValueError(msg)
+        if n_mo < n_alpha:
+            msg = f"n_mo ({n_mo}) must be at least n_alpha ({n_alpha})"
+            raise ValueError(msg)
+
+        s_squared = _require_nonneg_float(self.s_squared, "s_squared")
+        spin_contamination = _require_finite_real_scalar(
+            self.spin_contamination,
+            "spin_contamination",
+        )
+        multiplicity = _require_pos_float(self.multiplicity, "multiplicity")
+        max_diis_error = _require_nonneg_float(self.max_diis_error, "max_diis_error")
+
+        c_a_raw = _as_real_f64_contiguous(self.mo_coefficients_alpha, "mo_coefficients_alpha")
+        if c_a_raw.ndim != 2 or c_a_raw.shape[0] < n_mo or c_a_raw.shape[1] != n_mo:
+            msg = (
+                f"mo_coefficients_alpha must have shape (n_ao, {n_mo}) with n_ao >= {n_mo}, "
+                f"got {c_a_raw.shape}"
+            )
+            raise ValueError(msg)
+        n_ao = int(c_a_raw.shape[0])
+
+        mo_energies_alpha = _freeze_array(self.mo_energies_alpha, (n_mo,), "mo_energies_alpha")
+        mo_energies_beta = _freeze_array(self.mo_energies_beta, (n_mo,), "mo_energies_beta")
+        mo_coefficients_alpha = _freeze_array(c_a_raw, (n_ao, n_mo), "mo_coefficients_alpha")
+        mo_coefficients_beta = _freeze_array(
+            self.mo_coefficients_beta,
+            (n_ao, n_mo),
+            "mo_coefficients_beta",
+        )
+        density_matrix_alpha = _freeze_array(
+            self.density_matrix_alpha,
+            (n_ao, n_ao),
+            "density_matrix_alpha",
+        )
+        density_matrix_beta = _freeze_array(
+            self.density_matrix_beta,
+            (n_ao, n_ao),
+            "density_matrix_beta",
+        )
+        overlap_matrix = _freeze_array(self.overlap_matrix, (n_ao, n_ao), "overlap_matrix")
+        fock_matrix_alpha = _freeze_array(
+            self.fock_matrix_alpha,
+            (n_ao, n_ao),
+            "fock_matrix_alpha",
+        )
+        fock_matrix_beta = _freeze_array(
+            self.fock_matrix_beta,
+            (n_ao, n_ao),
+            "fock_matrix_beta",
+        )
+        _check_matrix_finite_and_symmetric(
+            density_matrix_alpha,
+            "density_matrix_alpha",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            density_matrix_beta,
+            "density_matrix_beta",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            overlap_matrix,
+            "overlap_matrix",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            fock_matrix_alpha,
+            "fock_matrix_alpha",
+            tol=_SYMMETRY_TOL,
+        )
+        _check_matrix_finite_and_symmetric(
+            fock_matrix_beta,
+            "fock_matrix_beta",
+            tol=_SYMMETRY_TOL,
+        )
+
+        object.__setattr__(self, "converged", converged)
+        object.__setattr__(self, "iterations", iterations)
+        object.__setattr__(self, "total_energy", total_energy)
+        object.__setattr__(self, "electronic_energy", electronic_energy)
+        object.__setattr__(self, "nuclear_repulsion_energy", nuclear_repulsion_energy)
+        object.__setattr__(self, "mo_energies_alpha", mo_energies_alpha)
+        object.__setattr__(self, "mo_energies_beta", mo_energies_beta)
+        object.__setattr__(self, "mo_coefficients_alpha", mo_coefficients_alpha)
+        object.__setattr__(self, "mo_coefficients_beta", mo_coefficients_beta)
+        object.__setattr__(self, "density_matrix_alpha", density_matrix_alpha)
+        object.__setattr__(self, "density_matrix_beta", density_matrix_beta)
+        object.__setattr__(self, "overlap_matrix", overlap_matrix)
+        object.__setattr__(self, "fock_matrix_alpha", fock_matrix_alpha)
+        object.__setattr__(self, "fock_matrix_beta", fock_matrix_beta)
+        object.__setattr__(self, "n_alpha", n_alpha)
+        object.__setattr__(self, "n_beta", n_beta)
+        object.__setattr__(self, "n_mo", n_mo)
+        object.__setattr__(self, "spin", spin)
+        object.__setattr__(self, "s_squared", s_squared)
+        object.__setattr__(self, "spin_contamination", spin_contamination)
+        object.__setattr__(self, "multiplicity", multiplicity)
+        object.__setattr__(self, "max_diis_error", max_diis_error)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `UHFResult` instances by exact value equality."""
+
+        if not isinstance(other, UHFResult):
+            return NotImplemented
+        return (
+            self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.total_energy == other.total_energy
+            and self.electronic_energy == other.electronic_energy
+            and self.nuclear_repulsion_energy == other.nuclear_repulsion_energy
+            and self.n_alpha == other.n_alpha
+            and self.n_beta == other.n_beta
+            and self.n_mo == other.n_mo
+            and self.spin == other.spin
+            and self.s_squared == other.s_squared
+            and self.spin_contamination == other.spin_contamination
+            and self.multiplicity == other.multiplicity
+            and self.max_diis_error == other.max_diis_error
+            and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
+            and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
+            and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
+            and np.array_equal(self.mo_coefficients_beta, other.mo_coefficients_beta)
+            and np.array_equal(self.density_matrix_alpha, other.density_matrix_alpha)
+            and np.array_equal(self.density_matrix_beta, other.density_matrix_beta)
+            and np.array_equal(self.overlap_matrix, other.overlap_matrix)
+            and np.array_equal(self.fock_matrix_alpha, other.fock_matrix_alpha)
+            and np.array_equal(self.fock_matrix_beta, other.fock_matrix_beta)
+        )
+
+
+class _JointUHFDIIS:
+    """Joint alpha/beta CDIIS using one shared coefficient vector on stacked errors."""
+
+    def __init__(self, max_space: int) -> None:
+        self.max_space = max_space
+        self._focks_a: list[np.ndarray] = []
+        self._focks_b: list[np.ndarray] = []
+        self._errors: list[np.ndarray] = []
+
+    def _solve_subset(
+        self,
+        indices: list[int],
+        last_err_norm: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        m = len(indices)
+        if m < 2:
+            return None
+        focks_a = [self._focks_a[idx] for idx in indices]
+        focks_b = [self._focks_b[idx] for idx in indices]
+        errors = [self._errors[idx] for idx in indices]
+
+        norms = np.empty(m, dtype=np.float64)
+        units: list[np.ndarray] = []
+        for i, ei in enumerate(errors):
+            norm_i = float(np.linalg.norm(ei))
+            if not np.isfinite(norm_i) or norm_i <= 0.0:
+                return None
+            norms[i] = norm_i
+            units.append(ei / norm_i)
+
+        c_mat = np.eye(m, dtype=np.float64)
+        for i in range(m):
+            ui = units[i]
+            for j in range(i + 1, m):
+                val = float(np.dot(ui, units[j]))
+                c_mat[i, j] = val
+                c_mat[j, i] = val
+        if not np.all(np.isfinite(c_mat)):
+            return None
+
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            d_inv = 1.0 / norms
+        if not np.all(np.isfinite(d_inv)):
+            return None
+        alpha = float(np.linalg.norm(d_inv))
+        if not np.isfinite(alpha) or alpha <= 0.0:
+            return None
+        u_vec = d_inv / alpha
+
+        system = np.empty((m + 1, m + 1), dtype=np.float64)
+        system[:m, :m] = c_mat
+        system[:m, m] = -u_vec
+        system[m, :m] = -u_vec
+        system[m, m] = 0.0
+        rhs = np.zeros(m + 1, dtype=np.float64)
+        rhs[m] = -1.0 / alpha
+
+        try:
+            svals = np.linalg.svd(system, compute_uv=False)
+            if svals[0] <= 0.0 or svals[-1] <= _DIIS_RCOND_TOL * svals[0]:
+                return None
+            sol = np.linalg.solve(system, rhs)
+        except np.linalg.LinAlgError:
+            return None
+
+        coeffs = d_inv * sol[:m]
+        if (
+            not np.all(np.isfinite(coeffs))
+            or abs(float(np.sum(coeffs)) - 1.0) > 1e-6
+            or float(np.sum(np.abs(coeffs))) > _DIIS_MAX_COEFF_NORM
+        ):
+            return None
+
+        err_extrap = np.zeros_like(errors[-1], dtype=np.float64)
+        for coeff, err in zip(coeffs, errors, strict=True):
+            err_extrap += float(coeff) * err
+        extrap_norm = float(np.linalg.norm(err_extrap))
+        if not np.isfinite(extrap_norm) or extrap_norm > (1.0 + 1e-6) * last_err_norm:
+            return None
+
+        fa_extrap = np.zeros_like(focks_a[-1], dtype=np.float64)
+        fb_extrap = np.zeros_like(focks_b[-1], dtype=np.float64)
+        with np.errstate(over="ignore", invalid="ignore"):
+            for coeff, fa, fb in zip(coeffs, focks_a, focks_b, strict=True):
+                c_val = float(coeff)
+                fa_extrap += c_val * fa
+                fb_extrap += c_val * fb
+        if not (np.all(np.isfinite(fa_extrap)) and np.all(np.isfinite(fb_extrap))):
+            return None
+        fa_sym = np.ascontiguousarray(0.5 * fa_extrap + 0.5 * fa_extrap.T, dtype=np.float64)
+        fb_sym = np.ascontiguousarray(0.5 * fb_extrap + 0.5 * fb_extrap.T, dtype=np.float64)
+        return fa_sym, fb_sym
+
+    def _deduplicate_indices(self, indices: list[int]) -> list[int]:
+        kept_rev: list[int] = []
+        kept_norms: list[float] = []
+        kept_units: list[np.ndarray] = []
+        for idx in reversed(indices):
+            ei = self._errors[idx]
+            norm_i = float(np.linalg.norm(ei))
+            if not np.isfinite(norm_i) or norm_i <= 0.0:
+                continue
+            ui = ei / norm_i
+            redundant = False
+            for kj, norm_j, uj in zip(kept_rev, kept_norms, kept_units, strict=True):
+                ej = self._errors[kj]
+                diff_norm = float(np.linalg.norm(ei - ej))
+                if not np.isfinite(diff_norm) or diff_norm <= _DIIS_COLLINEAR_TOL * max(
+                    norm_i, norm_j
+                ):
+                    redundant = True
+                    break
+                cos_val = abs(float(np.dot(ui, uj)))
+                if not np.isfinite(cos_val) or 1.0 - cos_val <= _DIIS_COLLINEAR_TOL:
+                    redundant = True
+                    break
+            if not redundant:
+                kept_rev.append(idx)
+                kept_norms.append(norm_i)
+                kept_units.append(ui)
+        kept_rev.reverse()
+        return kept_rev
+
+    def update(
+        self,
+        fock_a: np.ndarray,
+        fock_b: np.ndarray,
+        err_a: np.ndarray,
+        err_b: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        fa_sym = np.ascontiguousarray(0.5 * fock_a + 0.5 * fock_a.T, dtype=np.float64)
+        fb_sym = np.ascontiguousarray(0.5 * fock_b + 0.5 * fock_b.T, dtype=np.float64)
+        err_joint = np.concatenate([err_a.ravel(), err_b.ravel()])
+        if not (
+            np.all(np.isfinite(fa_sym))
+            and np.all(np.isfinite(fb_sym))
+            and np.all(np.isfinite(err_joint))
+        ):
+            msg = "UHF DIIS received non-finite Fock or commutator arrays"
+            raise ValueError(msg)
+
+        self._focks_a.append(fa_sym)
+        self._focks_b.append(fb_sym)
+        self._errors.append(err_joint)
+        if len(self._errors) > self.max_space:
+            self._focks_a.pop(0)
+            self._focks_b.pop(0)
+            self._errors.pop(0)
+
+        n_hist = len(self._errors)
+        if n_hist < 2:
+            return fa_sym.copy(), fb_sym.copy()
+
+        last_err_norm = float(np.linalg.norm(err_joint))
+        if not np.isfinite(last_err_norm) or last_err_norm <= 0.0:
+            return fa_sym.copy(), fb_sym.copy()
+
+        for start in range(n_hist - 1):
+            window = list(range(start, n_hist))
+            solved = self._solve_subset(window, last_err_norm)
+            if solved is not None:
+                return solved
+            if len(window) >= 3:
+                dedup = self._deduplicate_indices(window)
+                if len(dedup) < len(window) and len(dedup) >= 2:
+                    solved = self._solve_subset(dedup, last_err_norm)
+                    if solved is not None:
+                        return solved
+
+        return fa_sym.copy(), fb_sym.copy()
+
+
+def _validate_initial_density_pair(
+    initial_density: object,
+    n_ao: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if not isinstance(initial_density, (tuple, list)) or len(initial_density) != 2:
+        msg = "initial_density must be a 2-tuple (density_alpha, density_beta)"
+        raise ValueError(msg)
+    out: list[np.ndarray] = []
+    for raw, name in zip(initial_density, ("density_alpha", "density_beta"), strict=True):
+        arr = _as_real_f64_contiguous(raw, name, copy=True)
+        if arr.shape != (n_ao, n_ao):
+            msg = f"{name} must have shape {(n_ao, n_ao)}, got {arr.shape}"
+            raise ValueError(msg)
+        _check_matrix_finite_and_symmetric(arr, name, tol=_SYMMETRY_TOL)
+        out.append(np.ascontiguousarray(0.5 * arr + 0.5 * arr.T, dtype=np.float64))
+    return out[0], out[1]
+
+
+def _build_spin_exchange_from_mo(b_tensor: np.ndarray, c_occ: np.ndarray) -> np.ndarray:
+    n_aux, n_ao, _ = b_tensor.shape
+    n_occ = c_occ.shape[1]
+    if n_occ == 0:
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+    bytes_per_p = max(1, 8 * n_ao * n_occ)
+    p_blk = max(1, min(n_aux, _UHF_HOST_BUFFER_CAP_BYTES // bytes_per_p))
+    k_mat = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
+        l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+        k_mat += l_2d @ l_2d.T
+    return np.ascontiguousarray(0.5 * k_mat + 0.5 * k_mat.T, dtype=np.float64)
+
+
+def _build_spin_exchange_from_density(b_tensor: np.ndarray, density: np.ndarray) -> np.ndarray:
+    n_aux, n_ao, _ = b_tensor.shape
+    if not np.any(density):
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+    p_blk = max(1, min(n_aux, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
+    k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        b_blk = b_tensor[p0:p1]
+        t_blk = np.matmul(density, b_blk)
+        k_acc += b_blk.reshape(bp * n_ao, n_ao).T @ t_blk.reshape(bp * n_ao, n_ao)
+    return np.ascontiguousarray(0.5 * k_acc + 0.5 * k_acc.T, dtype=np.float64)
+
+
+def _diagonalize_spin_fock(
+    fock: np.ndarray,
+    ortho: np.ndarray,
+    n_occ: int,
+    *,
+    level_shift: float = 0.0,
+    prev_p_orth: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    f_orth = ortho.T @ fock @ ortho
+    f_orth = 0.5 * f_orth + 0.5 * f_orth.T
+    if level_shift > 0.0 and prev_p_orth is not None and n_occ > 0:
+        n_mo = f_orth.shape[0]
+        q_orth = np.eye(n_mo, dtype=np.float64) - prev_p_orth
+        f_orth_diag = f_orth + level_shift * q_orth
+        f_orth_diag = 0.5 * f_orth_diag + 0.5 * f_orth_diag.T
+    else:
+        f_orth_diag = f_orth
+
+    eps, c_orth = scipy.linalg.eigh(f_orth_diag, check_finite=False)
+    mo_coeff = np.ascontiguousarray(ortho @ c_orth, dtype=np.float64)
+    c_occ = np.ascontiguousarray(mo_coeff[:, :n_occ], dtype=np.float64)
+    c_orth_occ = np.ascontiguousarray(c_orth[:, :n_occ], dtype=np.float64)
+    if n_occ > 0:
+        density = c_occ @ c_occ.T
+        density = np.ascontiguousarray(0.5 * density + 0.5 * density.T, dtype=np.float64)
+        p_orth = c_orth_occ @ c_orth_occ.T
+        p_orth = 0.5 * p_orth + 0.5 * p_orth.T
+    else:
+        n_ao = ortho.shape[0]
+        n_mo = ortho.shape[1]
+        density = np.zeros((n_ao, n_ao), dtype=np.float64)
+        p_orth = np.zeros((n_mo, n_mo), dtype=np.float64)
+    return eps, mo_coeff, c_occ, density, p_orth, c_orth_occ
+
+
+def _build_fock_and_energy(
+    h_core: np.ndarray,
+    b_tensor: np.ndarray,
+    b_flat: np.ndarray,
+    p_a: np.ndarray,
+    p_b: np.ndarray,
+    c_occ_a: np.ndarray | None,
+    c_occ_b: np.ndarray | None,
+    e_nuc: float,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
+    n_ao = h_core.shape[0]
+    with np.errstate(over="ignore", invalid="ignore"):
+        p_tot = p_a + p_b
+        v_aux = b_flat @ p_tot.ravel()
+        coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+        coulomb = 0.5 * coulomb + 0.5 * coulomb.T
+
+        k_a = (
+            _build_spin_exchange_from_mo(b_tensor, c_occ_a)
+            if c_occ_a is not None
+            else _build_spin_exchange_from_density(b_tensor, p_a)
+        )
+        k_b = (
+            _build_spin_exchange_from_mo(b_tensor, c_occ_b)
+            if c_occ_b is not None
+            else _build_spin_exchange_from_density(b_tensor, p_b)
+        )
+
+        f_a = np.ascontiguousarray(h_core + coulomb - k_a, dtype=np.float64)
+        f_a = 0.5 * f_a + 0.5 * f_a.T
+        f_b = np.ascontiguousarray(h_core + coulomb - k_b, dtype=np.float64)
+        f_b = 0.5 * f_b + 0.5 * f_b.T
+
+        e_elec = 0.5 * (
+            float(np.sum(p_a * (h_core + f_a))) + float(np.sum(p_b * (h_core + f_b)))
+        )
+        e_tot = e_elec + e_nuc
+    return f_a, f_b, e_elec, e_tot
+
+
+def _compute_spin_diagnostics(
+    c_orth_occ_a: np.ndarray,
+    c_orth_occ_b: np.ndarray,
+    n_alpha: int,
+    n_beta: int,
+) -> tuple[float, float, float]:
+    """Compute exact UHF spin diagnostics in the orthonormal MO basis."""
+
+    sz = 0.5 * (n_alpha - n_beta)
+    s_exact = sz * (sz + 1.0)
+    if n_beta == 0:
+        overlap_trace = 0.0
+    else:
+        # Compute S_ab directly from orthonormal eigenvectors to avoid cond(S)
+        # roundoff amplification in C_a^T S C_b on near-linearly-dependent bases.
+        s_ab = c_orth_occ_a.T @ c_orth_occ_b
+        overlap_trace = float(np.sum(s_ab * s_ab))
+    raw_s2 = s_exact + float(n_beta) - overlap_trace
+    # Clamp only tiny negative floating-point noise on exact singlet determinants.
+    if raw_s2 < 0.0 and raw_s2 > -1e-11:
+        s_squared = 0.0
+    elif raw_s2 < 0.0:
+        msg = f"computed <S^2> is significantly negative ({raw_s2:.3e})"
+        raise ValueError(msg)
+    else:
+        s_squared = raw_s2
+    spin_contamination = s_squared - s_exact
+    multiplicity = float(np.sqrt(1.0 + 4.0 * s_squared))
+    return s_squared, spin_contamination, multiplicity
+
+
+def _initial_guess(
+    h_core: np.ndarray,
+    overlap: np.ndarray,
+    ortho: np.ndarray,
+    n_alpha: int,
+    n_beta: int,
+    *,
+    mix_homo_lumo: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build initial alpha/beta guess densities using core (1e) or GWH (>1e)."""
+
+    n_ao = ortho.shape[0]
+    n_mo = ortho.shape[1]
+    if n_alpha + n_beta == 1:
+        f_guess = h_core
+    else:
+        s_diag = np.diag(overlap)
+        h_diag = np.diag(h_core)
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            raw_eps = h_diag / s_diag
+        eps_ao = np.where((s_diag > 0.0) & np.isfinite(raw_eps), raw_eps, 0.0)
+        f_guess = 0.5 * 1.75 * overlap * (eps_ao[:, None] + eps_ao[None, :])
+        np.fill_diagonal(f_guess, h_diag)
+        f_guess = 0.5 * f_guess + 0.5 * f_guess.T
+
+    f_orth_guess = ortho.T @ f_guess @ ortho
+    f_orth_guess = 0.5 * f_orth_guess + 0.5 * f_orth_guess.T
+    _, c_orth_guess = scipy.linalg.eigh(f_orth_guess, check_finite=False)
+
+    c_orth_a = c_orth_guess.copy()
+    c_orth_b = c_orth_guess.copy()
+    if mix_homo_lumo and n_beta >= 1 and n_mo > n_alpha:
+        inv_sqrt2 = 1.0 / np.sqrt(2.0)
+        ha, la = n_alpha - 1, n_alpha
+        hb, lb = n_beta - 1, n_beta
+        va_h = c_orth_guess[:, ha]
+        va_l = c_orth_guess[:, la]
+        vb_h = c_orth_guess[:, hb]
+        vb_l = c_orth_guess[:, lb]
+        c_orth_a[:, ha] = inv_sqrt2 * (va_h + va_l)
+        c_orth_a[:, la] = inv_sqrt2 * (-va_h + va_l)
+        c_orth_b[:, hb] = inv_sqrt2 * (vb_h - vb_l)
+        c_orth_b[:, lb] = inv_sqrt2 * (vb_h + vb_l)
+
+    c_occ_a = np.ascontiguousarray(ortho @ c_orth_a[:, :n_alpha], dtype=np.float64)
+    p_a = c_occ_a @ c_occ_a.T
+    p_a = np.ascontiguousarray(0.5 * p_a + 0.5 * p_a.T, dtype=np.float64)
+    p_orth_a = c_orth_a[:, :n_alpha] @ c_orth_a[:, :n_alpha].T
+    p_orth_a = 0.5 * p_orth_a + 0.5 * p_orth_a.T
+
+    if n_beta > 0:
+        c_occ_b = np.ascontiguousarray(ortho @ c_orth_b[:, :n_beta], dtype=np.float64)
+        p_b = c_occ_b @ c_occ_b.T
+        p_b = np.ascontiguousarray(0.5 * p_b + 0.5 * p_b.T, dtype=np.float64)
+        p_orth_b = c_orth_b[:, :n_beta] @ c_orth_b[:, :n_beta].T
+        p_orth_b = 0.5 * p_orth_b + 0.5 * p_orth_b.T
+    else:
+        c_occ_b = np.zeros((n_ao, 0), dtype=np.float64)
+        p_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+        p_orth_b = np.zeros((n_mo, n_mo), dtype=np.float64)
+
+    return c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b
+
+
+def run_uhf(
+    system_or_integrals: MolecularSystem | RIIntegrals,
+    basis: str | BasisSet | None = None,
+    *,
+    aux_basis: str | BasisSet | None = None,
+    aux_basis_mp2: str | BasisSet | None = None,
+    spin: int | None = None,
+    spherical: bool | None = None,
+    lindep: float | None = None,
+    pair_screen_tol: float | None = None,
+    config: UHFConfig | None = None,
+    initial_density: tuple[np.ndarray, np.ndarray] | None = None,
+) -> UHFResult:
+    """Run open-shell resolution-of-the-identity UHF in float64.
+
+    Accepts either a prebuilt `RIIntegrals` container (mirroring `run_rhf`) or
+    a `MolecularSystem` together with an orbital ``basis`` (autonomous integral
+    construction via `build_ri_integrals`). When SCF does not converge within
+    ``config.max_iterations``, ``total_energy``, ``electronic_energy``,
+    ``fock_matrix_*``, and ``max_diis_error`` reflect the final SCF density
+    while ``mo_energies_*``, ``mo_coefficients_*``, ``density_matrix_*``, and
+    ``s_squared`` come from one canonical diagonalization of those final Fock
+    matrices (matching `run_rhf`).
+
+    Args:
+        system_or_integrals: Either a `MolecularSystem` or a validated
+            `RIIntegrals` container.
+        basis: Orbital basis name or `BasisSet`, required when
+            ``system_or_integrals`` is a `MolecularSystem` and forbidden when
+            it is `RIIntegrals`.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet` for
+            autonomous builds.
+        aux_basis_mp2: Optional MP2 auxiliary basis name or `BasisSet` for
+            autonomous builds.
+        spin: Spin excess ``n_alpha - n_beta >= 0``. Defaults to
+            ``system.spin`` for `MolecularSystem` or ``n_electrons % 2`` for
+            `RIIntegrals`.
+        spherical: Optional spherical/Cartesian override for autonomous builds.
+        lindep: Optional auxiliary metric cutoff passed to
+            `build_ri_integrals` (defaults to ``1e-12`` for autonomous builds
+            and is forbidden with prebuilt `RIIntegrals`).
+        pair_screen_tol: Optional shell-pair screening tolerance passed to
+            `build_ri_integrals` (defaults to ``1e-12`` for autonomous builds
+            and is forbidden with prebuilt `RIIntegrals`).
+        config: Optional `UHFConfig`. Uses defaults when omitted.
+        initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
+            matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
+
+    Returns:
+        Frozen `UHFResult` with converged energies, spin diagnostics, and
+        read-only alpha and beta orbitals, densities, and Fock matrices.
+
+    Raises:
+        ValueError: If spin parity, orbital counts, overlap PSD check,
+            autonomous build arguments, or ``initial_density`` are invalid, or
+            if Fock matrices or energies become non-finite during SCF.
+    """
+
+    cfg = UHFConfig() if config is None else config
+    if not isinstance(cfg, UHFConfig):
+        msg = f"config must be a UHFConfig instance, got {type(cfg).__name__}"
+        raise ValueError(msg)
+
+    if isinstance(system_or_integrals, RIIntegrals):
+        if (
+            basis is not None
+            or aux_basis is not None
+            or aux_basis_mp2 is not None
+            or spherical is not None
+            or lindep is not None
+            or pair_screen_tol is not None
+        ):
+            msg = (
+                "basis, aux_basis, aux_basis_mp2, spherical, lindep, and "
+                "pair_screen_tol cannot be passed when calling run_uhf with "
+                "prebuilt RIIntegrals"
+            )
+            raise ValueError(msg)
+        integrals = system_or_integrals
+        resolved_spin = (
+            integrals.n_electrons % 2
+            if spin is None
+            else _require_nonneg_int(spin, "spin")
+        )
+    elif isinstance(system_or_integrals, MolecularSystem):
+        if basis is None:
+            msg = "basis must be provided when calling run_uhf with a MolecularSystem"
+            raise ValueError(msg)
+        system = system_or_integrals
+        if spin is not None:
+            spin_arg = _require_nonneg_int(spin, "spin")
+            if spin_arg != system.spin:
+                msg = f"spin ({spin_arg}) conflicts with system.spin ({system.spin})"
+                raise ValueError(msg)
+        resolved_spin = system.spin
+        integrals = build_ri_integrals(
+            system,
+            basis,
+            aux_basis=aux_basis,
+            aux_basis_mp2=aux_basis_mp2,
+            spherical=spherical,
+            lindep=1e-12 if lindep is None else lindep,
+            pair_screen_tol=1e-12 if pair_screen_tol is None else pair_screen_tol,
+        )
+    else:
+        msg = (
+            "system_or_integrals must be a MolecularSystem or RIIntegrals, "
+            f"got {type(system_or_integrals).__name__}"
+        )
+        raise ValueError(msg)
+
+    if initial_density is not None and cfg.mix_homo_lumo:
+        msg = "mix_homo_lumo=True cannot be combined with explicit initial_density"
+        raise ValueError(msg)
+
+    n_elec = integrals.n_electrons
+    if resolved_spin > n_elec:
+        msg = f"spin ({resolved_spin}) cannot exceed n_electrons ({n_elec})"
+        raise ValueError(msg)
+    if (n_elec - resolved_spin) % 2 != 0:
+        msg = f"n_electrons ({n_elec}) and spin ({resolved_spin}) have inconsistent parity"
+        raise ValueError(msg)
+    n_alpha = (n_elec + resolved_spin) // 2
+    n_beta = (n_elec - resolved_spin) // 2
+    n_ao = integrals.n_ao
+    n_aux = integrals.n_aux
+
+    overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
+    s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
+    if (
+        not np.all(np.isfinite(s_evals))
+        or float(s_evals[0]) < -_SYMMETRY_TOL
+        or float(s_evals[-1]) <= 0.0
+    ):
+        msg = (
+            "overlap must be positive semidefinite with positive maximum eigenvalue, "
+            f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
+        )
+        raise ValueError(msg)
+    keep = s_evals > cfg.lindep_ao
+    n_mo = int(np.sum(keep))
+    if n_mo < n_alpha:
+        msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
+        raise ValueError(msg)
+    ortho = np.ascontiguousarray(
+        s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
+        dtype=np.float64,
+    )
+    h_raw = integrals.kinetic + integrals.nuclear
+    h_core = np.ascontiguousarray(0.5 * h_raw + 0.5 * h_raw.T, dtype=np.float64)
+    b_tensor = integrals.b_tensor
+    b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
+    e_nuc = integrals.nuclear_repulsion_energy
+
+    c_occ_a: np.ndarray | None
+    c_occ_b: np.ndarray | None
+    if initial_density is None:
+        c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
+            h_core,
+            overlap,
+            ortho,
+            n_alpha,
+            n_beta,
+            mix_homo_lumo=cfg.mix_homo_lumo,
+        )
+    else:
+        p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        c_occ_a = None
+        c_occ_b = None
+        s_x = overlap @ ortho
+        p_orth_a = s_x.T @ p_a @ s_x
+        p_orth_a = 0.5 * p_orth_a + 0.5 * p_orth_a.T
+        p_orth_b = s_x.T @ p_b @ s_x
+        p_orth_b = 0.5 * p_orth_b + 0.5 * p_orth_b.T
+
+    diis = _JointUHFDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
+    prev_e_tot: float | None = None
+    prev_p_a: np.ndarray | None = None
+    prev_p_b: np.ndarray | None = None
+    prev_f_a: np.ndarray | None = None
+    prev_f_b: np.ndarray | None = None
+
+    converged = False
+    iterations = 0
+    max_err = float("inf")
+    f_a = h_core
+    f_b = h_core
+    e_elec = 0.0
+    e_tot = e_nuc
+
+    for it in range(1, cfg.max_iterations + 1):
+        iterations = it
+        f_a, f_b, e_elec, e_tot = _build_fock_and_energy(
+            h_core,
+            b_tensor,
+            b_flat,
+            p_a,
+            p_b,
+            c_occ_a,
+            c_occ_b,
+            e_nuc,
+        )
+        if not (
+            np.all(np.isfinite(f_a))
+            and np.all(np.isfinite(f_b))
+            and np.isfinite(e_elec)
+            and np.isfinite(e_tot)
+        ):
+            msg = f"RI-UHF Fock matrix or energy diverged to non-finite values at iteration {it}"
+            raise ValueError(msg)
+
+        if c_occ_a is not None:
+            f_orth_a = ortho.T @ f_a @ ortho
+            f_orth_a = 0.5 * f_orth_a + 0.5 * f_orth_a.T
+            err_a = f_orth_a @ p_orth_a - p_orth_a @ f_orth_a
+        else:
+            comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
+            err_a = ortho.T @ comm_a @ ortho
+        if c_occ_b is not None:
+            f_orth_b = ortho.T @ f_b @ ortho
+            f_orth_b = 0.5 * f_orth_b + 0.5 * f_orth_b.T
+            err_b = f_orth_b @ p_orth_b - p_orth_b @ f_orth_b
+        else:
+            comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
+            err_b = ortho.T @ comm_b @ ortho
+        max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
+        if not np.isfinite(max_err):
+            msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
+            raise ValueError(msg)
+
+        if it >= 2 and prev_e_tot is not None and prev_p_a is not None and prev_p_b is not None:
+            delta_e = abs(e_tot - prev_e_tot)
+            rms_d = max(
+                float(np.linalg.norm(p_a - prev_p_a)) / n_ao,
+                float(np.linalg.norm(p_b - prev_p_b)) / n_ao,
+            )
+            if delta_e <= cfg.energy_tol and rms_d <= cfg.density_tol and max_err <= cfg.grad_tol:
+                if cfg.level_shift > 0.0:
+                    # Verify that removing the virtual level shift does not jump
+                    # to a lower aufbau occupation before certifying convergence.
+                    _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                        f_a, ortho, n_alpha
+                    )
+                    _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                        f_b, ortho, n_beta
+                    )
+                    rms_unsh = max(
+                        float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                        float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+                    )
+                    if rms_unsh <= cfg.density_tol:
+                        converged = True
+                        break
+                    if it == cfg.max_iterations:
+                        break
+                    if diis is not None:
+                        diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                    prev_p_a = p_a
+                    prev_p_b = p_b
+                    prev_f_a = f_a
+                    prev_f_b = f_b
+                    prev_e_tot = e_tot
+                    p_a = p_a_u
+                    p_b = p_b_u
+                    c_occ_a = c_a_u
+                    c_occ_b = c_b_u
+                    p_orth_a = p_orth_a_u
+                    p_orth_b = p_orth_b_u
+                    continue
+                converged = True
+                break
+
+        if it == cfg.max_iterations and it > 1:
+            break
+
+        if diis is not None and it >= cfg.diis_start:
+            f_step_a, f_step_b = diis.update(f_a, f_b, err_a, err_b)
+        else:
+            f_step_a, f_step_b = f_a, f_b
+
+        if cfg.damping > 0.0 and prev_f_a is not None and prev_f_b is not None:
+            f_step_a = (1.0 - cfg.damping) * f_step_a + cfg.damping * prev_f_a
+            f_step_b = (1.0 - cfg.damping) * f_step_b + cfg.damping * prev_f_b
+            f_step_a = 0.5 * f_step_a + 0.5 * f_step_a.T
+            f_step_b = 0.5 * f_step_b + 0.5 * f_step_b.T
+
+        _, _, c_occ_a_next, p_a_next, p_orth_a_next, _ = _diagonalize_spin_fock(
+            f_step_a,
+            ortho,
+            n_alpha,
+            level_shift=cfg.level_shift,
+            prev_p_orth=p_orth_a,
+        )
+        _, _, c_occ_b_next, p_b_next, p_orth_b_next, _ = _diagonalize_spin_fock(
+            f_step_b,
+            ortho,
+            n_beta,
+            level_shift=cfg.level_shift,
+            prev_p_orth=p_orth_b,
+        )
+
+        # Handle already-stationary 1-step guesses (1e H/H2+ or exact initial_density)
+        # using unshifted aufbau orbitals plus energy and electron-count checks.
+        if it == 1 and max_err <= cfg.grad_tol:
+            if cfg.level_shift > 0.0:
+                _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+                _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(f_b, ortho, n_beta)
+            else:
+                c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
+                c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
+
+            rms_d1 = max(
+                float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+            )
+            de1 = abs(
+                float(np.sum((p_a_u - p_a) * f_a)) + float(np.sum((p_b_u - p_b) * f_b))
+            )
+            tr_err = max(
+                abs(float(np.sum(p_a * overlap)) - float(n_alpha)),
+                abs(float(np.sum(p_b * overlap)) - float(n_beta)),
+            )
+            if rms_d1 <= cfg.density_tol and de1 <= cfg.energy_tol and tr_err <= cfg.density_tol:
+                converged = True
+                break
+            if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
+                # Escape non-aufbau initial_density instead of letting level_shift lock it.
+                c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
+                c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
+                if diis is not None:
+                    diis = _JointUHFDIIS(max_space=cfg.diis_space)
+
+        if it == cfg.max_iterations:
+            break
+
+        prev_p_a = p_a
+        prev_p_b = p_b
+        prev_f_a = f_a
+        prev_f_b = f_b
+        prev_e_tot = e_tot
+        p_a = p_a_next
+        p_b = p_b_next
+        c_occ_a = c_occ_a_next
+        c_occ_b = c_occ_b_next
+        p_orth_a = p_orth_a_next
+        p_orth_b = p_orth_b_next
+
+    # Diagonalize the final unextrapolated, unshifted Fock matrices for canonical MOs.
+    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
+        c_orth_occ_a_f,
+        c_orth_occ_b_f,
+        n_alpha,
+        n_beta,
+    )
+
+    return UHFResult(
+        converged=converged,
+        iterations=iterations,
+        total_energy=e_tot,
+        electronic_energy=e_elec,
+        nuclear_repulsion_energy=e_nuc,
+        mo_energies_alpha=eps_a,
+        mo_energies_beta=eps_b,
+        mo_coefficients_alpha=c_a,
+        mo_coefficients_beta=c_b,
+        density_matrix_alpha=p_a_f,
+        density_matrix_beta=p_b_f,
+        overlap_matrix=overlap,
+        fock_matrix_alpha=f_a,
+        fock_matrix_beta=f_b,
+        n_alpha=n_alpha,
+        n_beta=n_beta,
+        n_mo=n_mo,
+        spin=resolved_spin,
+        s_squared=s_squared,
+        spin_contamination=spin_contamination,
+        multiplicity=multiplicity,
+        max_diis_error=max_err,
+    )

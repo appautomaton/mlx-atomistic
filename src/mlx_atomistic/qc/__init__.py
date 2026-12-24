@@ -1,4 +1,4 @@
-"""All-electron Gaussian-orbital RI-RHF, RI-MP2, and RI-CCSD(T) quantum chemistry."""
+"""All-electron Gaussian-orbital RI-RHF, RI-UHF, RI-MP2, RI-UMP2, and RI-CCSD(T)."""
 
 from __future__ import annotations
 
@@ -40,6 +40,8 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.molecule import MolecularSystem
     from mlx_atomistic.qc.mp2 import RIMP2Config, RIMP2Result, run_rimp2
     from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf
+    from mlx_atomistic.qc.uhf import UHFConfig, UHFResult, run_uhf
+    from mlx_atomistic.qc.ump2 import RIUMP2Config, RIUMP2Result, run_riump2
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "BasisSet": ("mlx_atomistic.qc.basis", "BasisSet"),
@@ -56,6 +58,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RIMP2GradientConfig": ("mlx_atomistic.qc.grad", "RIMP2GradientConfig"),
     "RIMP2GradientResult": ("mlx_atomistic.qc.grad", "RIMP2GradientResult"),
     "RIMP2Result": ("mlx_atomistic.qc.mp2", "RIMP2Result"),
+    "RIUMP2Config": ("mlx_atomistic.qc.ump2", "RIUMP2Config"),
+    "RIUMP2Result": ("mlx_atomistic.qc.ump2", "RIUMP2Result"),
+    "UHFConfig": ("mlx_atomistic.qc.uhf", "UHFConfig"),
+    "UHFResult": ("mlx_atomistic.qc.uhf", "UHFResult"),
     "available_basis_sets": ("mlx_atomistic.qc.basis", "available_basis_sets"),
     "build_ri_b_tensor": ("mlx_atomistic.qc.integrals", "build_ri_b_tensor"),
     "build_ri_integrals": ("mlx_atomistic.qc.integrals", "build_ri_integrals"),
@@ -72,6 +78,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "run_riccsd": ("mlx_atomistic.qc.ccsd", "run_riccsd"),
     "run_rimp2": ("mlx_atomistic.qc.mp2", "run_rimp2"),
     "run_rimp2_gradient": ("mlx_atomistic.qc.grad", "run_rimp2_gradient"),
+    "run_riump2": ("mlx_atomistic.qc.ump2", "run_riump2"),
+    "run_uhf": ("mlx_atomistic.qc.uhf", "run_uhf"),
 }
 
 _SUBMODULES: frozenset[str] = frozenset(
@@ -96,6 +104,10 @@ __all__ = [
     "RIMP2GradientConfig",
     "RIMP2GradientResult",
     "RIMP2Result",
+    "RIUMP2Config",
+    "RIUMP2Result",
+    "UHFConfig",
+    "UHFResult",
     "available_basis_sets",
     "build_ri_b_tensor",
     "build_ri_integrals",
@@ -112,6 +124,8 @@ __all__ = [
     "run_riccsd",
     "run_rimp2",
     "run_rimp2_gradient",
+    "run_riump2",
+    "run_uhf",
 ]
 
 
