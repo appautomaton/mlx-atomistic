@@ -182,18 +182,82 @@ def _atomic_write_bytes(target: Path, payload: bytes) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
-def _prune_empty_dirs(root: Path) -> None:
-    """Remove empty subdirectories beneath ``root`` without removing ``root``."""
+def _reject_symlinks_in_scope(target_out: Path, expected: dict[Path, str]) -> None:
+    """Fail closed if any symlink appears inside the generated output scope."""
 
-    if not root.is_dir():
-        return
-    for directory in sorted(
-        (path for path in root.rglob("*") if path.is_dir()),
-        key=lambda path: len(path.parts),
-        reverse=True,
-    ):
+    out_abs = os.path.abspath(str(target_out))
+    root_abs = os.path.abspath(str(ROOT))
+    if os.path.islink(out_abs):
+        msg = f"refusing to write through symlinked output directory: {out_abs}"
+        raise RuntimeError(msg)
+    try:
+        rel_out = os.path.relpath(out_abs, root_abs)
+    except ValueError:
+        rel_out = ".."
+    if rel_out != ".." and not rel_out.startswith(".." + os.sep):
+        cursor = root_abs
+        for part in Path(rel_out).parts:
+            cursor = os.path.join(cursor, part)
+            if os.path.islink(cursor):
+                msg = f"refusing to write through symlinked path component: {cursor}"
+                raise RuntimeError(msg)
+
+    overview_abs = os.path.join(out_abs, "overview.md")
+    if os.path.islink(overview_abs):
+        msg = f"refusing to manage symlinked file: {overview_abs}"
+        raise RuntimeError(msg)
+
+    for target in expected:
+        target_abs = os.path.abspath(str(target))
+        if os.path.islink(target_abs):
+            msg = f"refusing to overwrite symlinked file: {target_abs}"
+            raise RuntimeError(msg)
         try:
-            directory.rmdir()
+            rel_target = os.path.relpath(target_abs, out_abs)
+        except ValueError:
+            rel_target = ".."
+        if rel_target != ".." and not rel_target.startswith(".." + os.sep):
+            cursor = out_abs
+            for part in Path(rel_target).parts:
+                cursor = os.path.join(cursor, part)
+                if os.path.islink(cursor):
+                    msg = f"refusing to write through symlinked path component: {cursor}"
+                    raise RuntimeError(msg)
+
+    for name in GENERATED_DIRS:
+        dir_abs = os.path.join(out_abs, name)
+        if os.path.islink(dir_abs):
+            msg = f"refusing to manage symlinked directory: {dir_abs}"
+            raise RuntimeError(msg)
+        if not os.path.exists(dir_abs):
+            continue
+        for dirpath, dirnames, filenames in os.walk(dir_abs, followlinks=False):
+            if os.path.islink(dirpath):
+                msg = f"refusing to traverse symlinked directory: {dirpath}"
+                raise RuntimeError(msg)
+            for dirname in dirnames:
+                full_dir = os.path.join(dirpath, dirname)
+                if os.path.islink(full_dir):
+                    msg = f"refusing to manage symlinked directory: {full_dir}"
+                    raise RuntimeError(msg)
+            for filename in filenames:
+                full_file = os.path.join(dirpath, filename)
+                if os.path.islink(full_file):
+                    msg = f"refusing to manage symlinked file: {full_file}"
+                    raise RuntimeError(msg)
+
+
+def _prune_empty_dirs(root: Path) -> None:
+    """Remove empty non-symlink subdirectories beneath ``root``."""
+
+    root_abs = os.path.abspath(str(root))
+    if os.path.islink(root_abs) or not os.path.isdir(root_abs):
+        return
+    for dirpath, _dirnames, _filenames in os.walk(root_abs, topdown=False, followlinks=False):
+        if dirpath == root_abs or os.path.islink(dirpath):
+            continue
+        try:
+            os.rmdir(dirpath)
         except OSError:
             continue
 
@@ -206,35 +270,51 @@ def _write_pages(
     """Incrementally sync generated narrative pages without touching unchanged files."""
 
     target_out = OUT if out_dir is None else out_dir
-    expected_paths = {path.resolve() for path in expected}
+    out_abs = os.path.abspath(str(target_out))
+    _reject_symlinks_in_scope(target_out, expected)
+    expected_abs = {os.path.abspath(str(path)) for path in expected}
     updated = 0
     pruned = 0
 
     for target, content in expected.items():
+        target_abs = Path(os.path.abspath(str(target)))
         payload = content.encode("utf-8")
-        if target.is_file() and target.read_bytes() == payload:
+        if (
+            target_abs.is_file()
+            and not os.path.islink(target_abs)
+            and target_abs.read_bytes() == payload
+        ):
             continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _atomic_write_bytes(target, payload)
+        target_abs.parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write_bytes(target_abs, payload)
         updated += 1
 
-    owned_paths: set[Path] = set()
-    overview = target_out / "overview.md"
-    if overview.is_file():
-        owned_paths.add(overview.resolve())
+    owned_md_paths: list[str] = []
+    overview_abs = os.path.join(out_abs, "overview.md")
+    if os.path.isfile(overview_abs) and not os.path.islink(overview_abs):
+        owned_md_paths.append(overview_abs)
     for name in GENERATED_DIRS:
-        directory = target_out / name
-        if directory.is_dir():
-            for existing in directory.rglob("*"):
-                if existing.is_file():
-                    owned_paths.add(existing.resolve())
+        dir_abs = os.path.join(out_abs, name)
+        if not os.path.isdir(dir_abs) or os.path.islink(dir_abs):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(dir_abs, followlinks=False):
+            if os.path.islink(dirpath):
+                continue
+            for filename in filenames:
+                if not filename.endswith(".md"):
+                    continue
+                full_file = os.path.join(dirpath, filename)
+                if os.path.islink(full_file) or not os.path.isfile(full_file):
+                    continue
+                owned_md_paths.append(full_file)
 
-    for orphan in sorted(owned_paths - expected_paths):
-        orphan.unlink()
-        pruned += 1
+    for orphan_abs in sorted(set(owned_md_paths) - expected_abs):
+        if not os.path.islink(orphan_abs):
+            os.unlink(orphan_abs)
+            pruned += 1
 
     for name in GENERATED_DIRS:
-        _prune_empty_dirs(target_out / name)
+        _prune_empty_dirs(Path(os.path.join(out_abs, name)))
 
     return updated, pruned
 

@@ -1432,30 +1432,128 @@ def _restore_checkpoint_neighbor_state(
     neighbor_manager.last_max_displacement = last_max_displacement
 
 
+def _path_identity(raw: str | Path) -> tuple[Path, Path, tuple[int, int] | None]:
+    """Return lexical absolute path, resolved path, and ``(st_dev, st_ino)`` if present."""
+
+    expanded = os.path.expanduser(str(raw))
+    lex = Path(os.path.abspath(expanded))
+    res = Path(expanded).resolve(strict=False)
+    stat_id: tuple[int, int] | None = None
+    try:
+        st = os.stat(lex)
+    except OSError:
+        stat_id = None
+    else:
+        stat_id = (st.st_dev, st.st_ino)
+    return lex, res, stat_id
+
+
+def _paths_alias(
+    a_lex: Path,
+    a_res: Path,
+    a_id: tuple[int, int] | None,
+    b_lex: Path,
+    b_res: Path,
+    b_id: tuple[int, int] | None,
+) -> bool:
+    if a_lex == b_lex or a_res == b_res:
+        return True
+    if a_id is not None and b_id is not None:
+        if a_id == b_id:
+            return True
+        try:
+            if os.path.samefile(a_lex, b_lex):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _is_strict_ancestor(
+    parent_lex: Path,
+    parent_res: Path,
+    child_lex: Path,
+    child_res: Path,
+) -> bool:
+    return parent_lex in child_lex.parents or parent_res in child_res.parents
+
+
 def _validate_output_paths(
     named_paths: Mapping[str, str | Path | None],
     *,
+    protected_inputs: Mapping[str, str | Path | None] | None = None,
+    reserved_dirs: Mapping[str, str | Path | None] | None = None,
     resume_checkpoint: str | Path | None = None,
 ) -> None:
-    """Reject aliased output destinations before creating directories or truncating files."""
+    """Reject aliased or colliding output, input, and directory paths before disk mutation."""
 
-    seen: dict[Path, str] = {}
+    outputs: list[tuple[str, str | Path, Path, Path, tuple[int, int] | None]] = []
     for label, raw_path in named_paths.items():
         if raw_path is None:
             continue
-        resolved = Path(raw_path).expanduser().resolve(strict=False)
-        existing = seen.get(resolved)
-        if existing is not None:
-            msg = f"output path {label} ({raw_path}) conflicts with {existing}"
+        lex, res, stat_id = _path_identity(raw_path)
+        if lex.exists() and lex.is_dir():
+            msg = f"output path {label} ({raw_path}) points to an existing directory"
             raise ValueError(msg)
-        seen[resolved] = label
-    ckpt_raw = named_paths.get("checkpoint_out")
-    if ckpt_raw is not None and resume_checkpoint is not None:
-        ckpt_resolved = Path(ckpt_raw).expanduser().resolve(strict=False)
-        resume_resolved = Path(resume_checkpoint).expanduser().resolve(strict=False)
-        if ckpt_resolved == resume_resolved:
-            msg = "checkpoint_out cannot overwrite resume_checkpoint in place"
-            raise ValueError(msg)
+        outputs.append((label, raw_path, lex, res, stat_id))
+
+    inputs: list[tuple[str, str | Path, Path, Path, tuple[int, int] | None]] = []
+    if protected_inputs is not None:
+        for label, raw_path in protected_inputs.items():
+            if raw_path is None:
+                continue
+            lex, res, stat_id = _path_identity(raw_path)
+            inputs.append((label, raw_path, lex, res, stat_id))
+    if resume_checkpoint is not None:
+        lex, res, stat_id = _path_identity(resume_checkpoint)
+        inputs.append(("resume_checkpoint", resume_checkpoint, lex, res, stat_id))
+
+    dirs: list[tuple[str, str | Path, Path, Path, tuple[int, int] | None]] = []
+    if reserved_dirs is not None:
+        for label, raw_path in reserved_dirs.items():
+            if raw_path is None:
+                continue
+            lex, res, stat_id = _path_identity(raw_path)
+            dirs.append((label, raw_path, lex, res, stat_id))
+
+    # Output vs output: reject exact aliases and file-vs-ancestor conflicts.
+    for i, (la, _raw_a, lex_a, res_a, id_a) in enumerate(outputs):
+        for lb, _raw_b, lex_b, res_b, id_b in outputs[i + 1 :]:
+            if _paths_alias(lex_a, res_a, id_a, lex_b, res_b, id_b):
+                msg = f"output path {lb} ({_raw_b}) conflicts with {la}"
+                raise ValueError(msg)
+            if _is_strict_ancestor(lex_a, res_a, lex_b, res_b) or _is_strict_ancestor(
+                lex_b, res_b, lex_a, res_a
+            ):
+                msg = f"output path {lb} ({_raw_b}) conflicts with ancestor/descendant {la}"
+                raise ValueError(msg)
+
+    # Output vs protected input (including resume_checkpoint and prepared_system files).
+    for lo, raw_o, lex_o, res_o, id_o in outputs:
+        for li, _raw_i, lex_i, res_i, id_i in inputs:
+            if _paths_alias(lex_o, res_o, id_o, lex_i, res_i, id_i):
+                if li == "resume_checkpoint" and lo == "checkpoint_out":
+                    msg = "checkpoint_out cannot overwrite resume_checkpoint in place"
+                else:
+                    msg = f"output path {lo} ({raw_o}) conflicts with protected input {li}"
+                raise ValueError(msg)
+            if _is_strict_ancestor(lex_o, res_o, lex_i, res_i) or _is_strict_ancestor(
+                lex_i, res_i, lex_o, res_o
+            ):
+                msg = (
+                    f"output path {lo} ({raw_o}) conflicts with "
+                    f"ancestor/descendant of protected input {li}"
+                )
+                raise ValueError(msg)
+
+    # Output vs reserved directory: files may live inside reserved dirs, never replace them.
+    for lo, raw_o, lex_o, res_o, id_o in outputs:
+        for ld, _raw_d, lex_d, res_d, id_d in dirs:
+            if _paths_alias(lex_o, res_o, id_o, lex_d, res_d, id_d) or _is_strict_ancestor(
+                lex_o, res_o, lex_d, res_d
+            ):
+                msg = f"output path {lo} ({raw_o}) conflicts with reserved directory {ld}"
+                raise ValueError(msg)
 
 
 def _resolve_topology_output_path(
@@ -1610,6 +1708,11 @@ def run_mlx(
         if needs_topology
         else None
     )
+    input_base = (
+        (prepared_dir.parent if prepared_dir.is_file() else prepared_dir)
+        if prepared_dir is not None
+        else None
+    )
     _validate_output_paths(
         {
             "out": effective_out,
@@ -1619,6 +1722,15 @@ def run_mlx(
             "thermo_log_out": thermo_log_out,
             "checkpoint_out": checkpoint_out,
         },
+        protected_inputs=(
+            {
+                "prepared_system_json": input_base / JSON_NAME,
+                "prepared_system_npz": input_base / NPZ_NAME,
+            }
+            if input_base is not None
+            else None
+        ),
+        reserved_dirs=({"prepared_dir": input_base} if input_base is not None else None),
         resume_checkpoint=resume_checkpoint,
     )
     if resume_checkpoint is not None:

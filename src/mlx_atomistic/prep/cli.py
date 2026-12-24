@@ -44,6 +44,7 @@ from mlx_atomistic.prep.builder import (
 from mlx_atomistic.prep.io import (
     JSON_NAME,
     NPZ_ARRAY_NAMES,
+    NPZ_NAME,
     OPTIONAL_NPZ_ARRAY_DEFAULTS,
     load_prepared_system,
     save_prepared_system,
@@ -341,20 +342,36 @@ def run_staged_protocol(
         raise ValueError(msg)
 
     target_dir = Path(out_dir)
+    input_base = prepared_path.parent if prepared_path.is_file() else prepared_path
     view_pdb = target_dir / "view.pdb"
     dcd_path = target_dir / "production.dcd" if dcd_out is None else Path(dcd_out)
     log_path = target_dir / "thermo.csv" if thermo_log_out is None else Path(thermo_log_out)
     prod_npz_path = (target_dir / "production.npz") if save_npz else None
     summary_path = target_dir / "staged_run_summary.json"
+    staged_outputs: dict[str, str | Path | None] = {
+        "view_pdb": view_pdb,
+        "dcd_out": dcd_path,
+        "thermo_log_out": log_path,
+        "out": prod_npz_path,
+        "checkpoint_out": checkpoint_out,
+        "staged_run_summary": summary_path,
+    }
+    staged_reserved_dirs: dict[str, str | Path | None] = {
+        "prepared_dir": input_base,
+        "out_dir": target_dir,
+    }
+    if save_equilibrated_prepared:
+        eq_dir = target_dir / "equilibrated_prepared"
+        staged_reserved_dirs["equilibrated_prepared_dir"] = eq_dir
+        staged_outputs["equilibrated_prepared_json"] = eq_dir / JSON_NAME
+        staged_outputs["equilibrated_prepared_npz"] = eq_dir / NPZ_NAME
     _validate_output_paths(
-        {
-            "view_pdb": view_pdb,
-            "dcd_out": dcd_path,
-            "thermo_log_out": log_path,
-            "out": prod_npz_path,
-            "checkpoint_out": checkpoint_out,
-            "staged_run_summary": summary_path,
-        }
+        staged_outputs,
+        protected_inputs={
+            "prepared_system_json": input_base / JSON_NAME,
+            "prepared_system_npz": input_base / NPZ_NAME,
+        },
+        reserved_dirs=staged_reserved_dirs,
     )
 
     target_dir.mkdir(parents=True, exist_ok=True)

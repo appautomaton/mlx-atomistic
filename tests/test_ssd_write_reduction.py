@@ -20,7 +20,17 @@ from mlx_atomistic.md import ReporterEvent
 from mlx_atomistic.prep.cli import main as cli_main
 from mlx_atomistic.prep.io import save_prepared_system, synthetic_prepared_system
 from mlx_atomistic.prep.runner import _artifact_from_prepared_system, run_mlx
-from scripts import sync_site_docs
+
+
+def _load_sync_site_docs():
+    """Load scripts/sync_site_docs.py without requiring scripts/ on sys.path."""
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "sync_site_docs.py"
+    spec = importlib.util.spec_from_file_location("_sync_site_docs_under_test", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _load_gen_api_docs(monkeypatch: pytest.MonkeyPatch):
@@ -84,8 +94,9 @@ def _sample_diag_event(step: int) -> ReporterEvent:
 
 
 def test_sync_site_docs_idempotent_zero_mtime_and_orphan_pruning(tmp_path: Path) -> None:
-    """Second run of sync_site_docs._write_pages writes zero bytes and prunes orphans."""
+    """Second run writes zero bytes, preserves non-.md files, and rejects symlinks."""
 
+    sync_site_docs = _load_sync_site_docs()
     unrelated = tmp_path / "custom" / "keep.md"
     unrelated.parent.mkdir(parents=True)
     unrelated.write_text("keep me\n", encoding="utf-8")
@@ -104,22 +115,34 @@ def test_sync_site_docs_idempotent_zero_mtime_and_orphan_pruning(tmp_path: Path)
     orphan = tmp_path / "mm" / "stale" / "orphan.md"
     orphan.parent.mkdir(parents=True)
     orphan.write_text("stale\n", encoding="utf-8")
+    notes = tmp_path / "mm" / "notes.txt"
+    notes.write_text("keep notes\n", encoding="utf-8")
 
     updated2, pruned2 = sync_site_docs._write_pages(expected, out_dir=tmp_path)
     assert updated2 == 0
     assert pruned2 == 1
     assert not orphan.exists()
     assert not orphan.parent.exists()
+    assert notes.read_text(encoding="utf-8") == "keep notes\n"
     assert unrelated.exists()
     assert unrelated.stat().st_mtime_ns == unrelated_mtime
     assert {path: path.stat().st_mtime_ns for path in expected} == mtimes1
+
+    outside = tmp_path / "outside_real.md"
+    outside.write_text("keep outside\n", encoding="utf-8")
+    sym = tmp_path / "mm" / "orphan.md"
+    sym.symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symlink"):
+        sync_site_docs._write_pages(expected, out_dir=tmp_path)
+    assert outside.read_text(encoding="utf-8") == "keep outside\n"
+    sym.unlink()
 
 
 def test_gen_api_docs_idempotent_zero_mtime_and_orphan_pruning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Second run of gen_api_docs._sync_generated_tree writes zero bytes and prunes orphans."""
+    """Second run writes zero bytes, preserves non-.md files, and rejects symlinks."""
 
     gen_api_docs = _load_gen_api_docs(monkeypatch)
     out_dir = tmp_path / "api"
@@ -135,22 +158,35 @@ def test_gen_api_docs_idempotent_zero_mtime_and_orphan_pruning(
     orphan = out_dir / "old" / "removed.md"
     orphan.parent.mkdir(parents=True)
     orphan.write_text("old\n", encoding="utf-8")
+    notes = out_dir / "notes.txt"
+    notes.write_text("keep notes\n", encoding="utf-8")
 
     updated2, pruned2 = gen_api_docs._sync_generated_tree(out_dir, expected)
     assert updated2 == 0
     assert pruned2 == 1
     assert not orphan.exists()
     assert not orphan.parent.exists()
+    assert notes.read_text(encoding="utf-8") == "keep notes\n"
     assert {path: path.stat().st_mtime_ns for path in expected} == mtimes1
 
+    outside = tmp_path / "outside_api.md"
+    outside.write_text("keep outside\n", encoding="utf-8")
+    sym = out_dir / "orphan.md"
+    sym.symlink_to(outside)
+    with pytest.raises(RuntimeError, match="symlink"):
+        gen_api_docs._sync_generated_tree(out_dir, expected)
+    assert outside.read_text(encoding="utf-8") == "keep outside\n"
+    sym.unlink()
 
-def test_md_performance_run_atp_case_pure_ram_and_split_io(
-    tmp_path: Path,
+
+def test_md_performance_run_atp_case_pure_ram(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """run_atp_case avoids TemporaryDirectory and NPZ writes while checking non-empty drift."""
+    """run_atp_case runs strictly in memory with zero TemporaryDirectory or NPZ writes."""
 
     import tempfile
+
+    import mlx_atomistic.prep.runner as runner_mod
 
     prepared = synthetic_prepared_system()
 
@@ -158,14 +194,14 @@ def test_md_performance_run_atp_case_pure_ram_and_split_io(
         raise AssertionError("run_atp_case must not create a TemporaryDirectory")
 
     save_calls: list[Path] = []
-    orig_save = md_performance.save_npz_trajectory
+    orig_save = runner_mod.save_npz_trajectory
 
     def _spy_save(path, *args, **kwargs):
         save_calls.append(Path(path))
         return orig_save(path, *args, **kwargs)
 
     monkeypatch.setattr(tempfile, "TemporaryDirectory", _forbid_tmpdir)
-    monkeypatch.setattr(md_performance, "save_npz_trajectory", _spy_save)
+    monkeypatch.setattr(runner_mod, "save_npz_trajectory", _spy_save)
 
     res = md_performance.run_atp_case(
         prepared=prepared,
@@ -181,23 +217,7 @@ def test_md_performance_run_atp_case_pure_ram_and_split_io(
     assert res.frames == 3
     assert res.timing_boundary == "pure_compute_in_memory"
     assert res.timing_schema_version == "v2"
-    assert res.persisted_io_wall_s is None
-
-    persist_path = tmp_path / "atp.npz"
-    res_io = md_performance.run_atp_case(
-        prepared=prepared,
-        steps=2,
-        dt=0.001,
-        sample_interval=1,
-        diagnostic_interval=1,
-        constraint_max_iterations=4,
-        require_production=False,
-        persist_out=persist_path,
-    )
-    assert save_calls == [persist_path]
-    assert persist_path.exists()
-    assert res_io.persisted_io_wall_s is not None
-    assert res_io.persisted_io_wall_s >= 0.0
+    assert not hasattr(res, "persisted_io_wall_s")
 
     from dataclasses import replace
 
@@ -269,6 +289,68 @@ def test_run_mlx_legacy_npz_opt_out_read_only_input_and_alias_rejection(tmp_path
 
     with pytest.raises(ValueError, match="save_npz=False"):
         run_mlx(legacy_dir, out=tmp_path / "nope.npz", save_npz=False, steps=1)
+
+    # out=resume_checkpoint and topology_out=resume_checkpoint must fail before mutation.
+    ckpt_guard = tmp_path / "resume_guard.npz"
+    ckpt_guard.write_bytes(b"preserve-checkpoint")
+    for kwargs in (
+        {"out": ckpt_guard, "resume_checkpoint": ckpt_guard},
+        {"topology_out": ckpt_guard, "resume_checkpoint": ckpt_guard, "save_npz": False},
+    ):
+        with pytest.raises(ValueError, match="resume_checkpoint"):
+            run_mlx(
+                legacy_dir,
+                steps=1,
+                sample_interval=1,
+                temperature=0.0,
+                minimize_steps=0,
+                equilibration_steps=0,
+                **kwargs,
+            )
+    assert ckpt_guard.read_bytes() == b"preserve-checkpoint"
+
+    # Direct --no-npz must not overwrite input prepared_system.json.
+    prep_json = legacy_dir / "prepared_system.json"
+    orig_json_bytes = prep_json.read_bytes()
+    with pytest.raises(ValueError, match="protected input"):
+        cli_main(
+            [
+                "run",
+                str(legacy_dir),
+                "--allow-nonproduction",
+                "--no-npz",
+                "--dcd-out",
+                str(prep_json),
+                "--steps",
+                "1",
+            ]
+        )
+    assert prep_json.read_bytes() == orig_json_bytes
+
+    # Staged dcd_out must not collide with equilibrated_prepared/prepared_system.npz.
+    staged_collide = tmp_path / "staged_collide"
+    with pytest.raises(ValueError, match="equilibrated_prepared_npz"):
+        cli_main(
+            [
+                "run",
+                str(legacy_dir),
+                "--out",
+                str(staged_collide),
+                "--staged",
+                "--allow-nonproduction",
+                "--dcd-out",
+                str(staged_collide / "equilibrated_prepared" / "prepared_system.npz"),
+                "--minimize-steps",
+                "0",
+                "--heat-steps",
+                "0",
+                "--equil-steps",
+                "1",
+                "--steps",
+                "1",
+            ]
+        )
+    assert not staged_collide.exists()
 
 
 def test_cli_no_npz_and_no_equilibrated_prepared(tmp_path: Path, capsys) -> None:

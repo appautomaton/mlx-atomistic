@@ -22,7 +22,7 @@ from mlx_atomistic.benchmarks import (
 )
 from mlx_atomistic.benchmarks._paths import SAME_WORKLOAD_OUTPUT_ROOT
 from mlx_atomistic.initialize import fcc_lattice, thermal_velocities
-from mlx_atomistic.io import save_npz_trajectory, trajectory_record_from_result
+from mlx_atomistic.io import trajectory_record_from_result
 from mlx_atomistic.md import (
     RUNTIME_SYNC_REASONS,
     LangevinThermostat,
@@ -109,7 +109,6 @@ class MDPerformanceResult:
     policy_blocker: str | None = None
     timing_boundary: str = "pure_compute_in_memory"
     timing_schema_version: str = "v2"
-    persisted_io_wall_s: float | None = None
 
     def to_dict(self) -> dict:
         """Return a JSON- and CSV-safe row."""
@@ -614,7 +613,6 @@ def run_atp_case(
     diagnostic_interval: int,
     constraint_max_iterations: int,
     require_production: bool = True,
-    persist_out: Path | None = None,
 ) -> MDPerformanceResult:
     """Run the prepared ATP-pocket benchmark through mlx_atomistic.prep in memory."""
 
@@ -658,11 +656,6 @@ def run_atp_case(
         symbols=symbols,
         cell=cell,
     )
-    persisted_io_wall_s: float | None = None
-    if persist_out is not None:
-        io_start = perf_counter()
-        save_npz_trajectory(persist_out, result, symbols=symbols, cell=cell)
-        persisted_io_wall_s = perf_counter() - io_start
 
     sampled_positions = np.asarray(record.sampled_positions)
     total_energy = np.asarray(record.total_energy, dtype=np.float64)
@@ -741,7 +734,6 @@ def run_atp_case(
         evaluation_sync_count=_evaluation_sync_count(steps=steps, evaluation_interval=25),
         timing_boundary="pure_compute_in_memory",
         timing_schema_version="v2",
-        persisted_io_wall_s=persisted_io_wall_s,
     )
 
 
