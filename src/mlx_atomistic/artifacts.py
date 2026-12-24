@@ -1422,13 +1422,14 @@ def _validate_electrostatics_arrays(
     if mode not in {"ewald_reference", "pme"}:
         return
     cell_matrix = _cell_matrix_from_artifact_arrays(arrays, mode=mode)
-    off_diagonal = cell_matrix - np.diag(np.diag(cell_matrix))
-    if not np.allclose(off_diagonal, 0.0, atol=1e-7):
-        msg = (
-            f"{mode} artifacts require an orthorhombic cell; "
-            "triclinic cell_matrix is not supported by this electrostatics path"
-        )
-        raise MLXCompatibilityError(msg)
+    if mode == "ewald_reference":
+        off_diagonal = cell_matrix - np.diag(np.diag(cell_matrix))
+        if not np.allclose(off_diagonal, 0.0, atol=1e-7):
+            msg = (
+                "ewald_reference artifacts require an orthorhombic cell and "
+                "do not support a triclinic cell_matrix"
+            )
+            raise MLXCompatibilityError(msg)
     charges = np.asarray(arrays["charges"], dtype=np.float32)
     if not np.all(np.isfinite(charges)):
         msg = f"{mode} artifacts must include finite charges"
@@ -1438,16 +1439,26 @@ def _validate_electrostatics_arrays(
     if mode == "pme":
         pme_config = _pme_config_from_artifact(metadata, arrays, required=True)
         charge_tolerance = float(pme_config.charge_tolerance)
+        if pme_config.real_cutoff is not None:
+            inv_cell = np.linalg.inv(np.asarray(cell_matrix, dtype=np.float64))
+            heights = 1.0 / np.linalg.norm(inv_cell, axis=0)
+            half_min_height = 0.5 * float(np.min(heights))
+            if float(pme_config.real_cutoff) >= half_min_height:
+                msg = (
+                    f"pme artifact real_cutoff {float(pme_config.real_cutoff):g} must be "
+                    f"smaller than half the minimum perpendicular cell height {half_min_height:g}"
+                )
+                raise MLXCompatibilityError(msg)
     net_charge = float(np.sum(charges, dtype=np.float64))
     if abs(net_charge) > charge_tolerance:
         if mode != "pme" or pme_config is None:
-            msg = f"{mode} artifacts must be neutral; net_charge={net_charge:g}"
+            msg = f"{mode} artifacts must be neutral, got net_charge={net_charge:g}"
             raise MLXCompatibilityError(msg)
         if pme_config.background_policy != "uniform_neutralizing_plasma":
             msg = (
                 "pme artifacts with non-zero net charge require "
-                "background_policy='uniform_neutralizing_plasma'; "
-                f"net_charge={net_charge:g}"
+                "background_policy='uniform_neutralizing_plasma', "
+                f"got net_charge={net_charge:g}"
             )
             raise MLXCompatibilityError(msg)
 

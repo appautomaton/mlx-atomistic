@@ -14,11 +14,37 @@ from mlx_atomistic.core import Cell
 
 _INT_BYTES = np.dtype(np.int32).itemsize
 _FLOAT_BYTES = np.dtype(np.float32).itemsize
+_TRICLINIC_OFFSETS_NP = np.asarray(
+    tuple(product((-1.0, 0.0, 1.0), repeat=3)),
+    dtype=np.float64,
+)
+
+
+def _triclinic_cell_geometry(
+    cell: Cell,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return FP64 matrix, inverse, perpendicular heights, and 27 image shifts."""
+
+    matrix = np.asarray(cell.matrix, dtype=np.float64)
+    if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+        msg = "cell matrix must be finite with shape (3, 3)"
+        raise ValueError(msg)
+    det = float(np.linalg.det(matrix))
+    if not isfinite(det) or det <= 0.0:
+        msg = "cell matrix must have a positive non-singular determinant"
+        raise ValueError(msg)
+    inv_matrix = np.linalg.inv(matrix)
+    heights = 1.0 / np.linalg.norm(inv_matrix, axis=0)
+    if not np.all(np.isfinite(heights)) or np.any(heights <= 0.0):
+        msg = "cell perpendicular heights must be finite and positive"
+        raise ValueError(msg)
+    image_shifts = _TRICLINIC_OFFSETS_NP @ matrix
+    return matrix, inv_matrix, heights, image_shifts
 
 
 @dataclass(frozen=True)
 class PeriodicCellList:
-    """Binned particles for orthorhombic periodic pair construction."""
+    """Binned particles for orthorhombic or triclinic periodic pair construction."""
 
     bins: dict[tuple[int, int, int], np.ndarray]
     n_cells: tuple[int, int, int]
@@ -75,7 +101,20 @@ def build_periodic_cell_list(
     *,
     search_radius: float,
 ) -> PeriodicCellList:
-    """Bin wrapped positions into a periodic orthorhombic grid."""
+    """Bin wrapped positions into a periodic orthorhombic or triclinic grid.
+
+    Args:
+        positions: Particle coordinates, shape ``(n_particles, 3)``.
+        cell: Periodic orthorhombic or triclinic cell.
+        search_radius: Pair search radius (cutoff plus skin).
+
+    Returns:
+        A `PeriodicCellList` binned along fractional axes using perpendicular
+        heights so neighboring bins always cover ``search_radius``.
+
+    Raises:
+        ValueError: If inputs, cell geometry, or ``search_radius`` are invalid.
+    """
 
     if not isfinite(search_radius) or search_radius <= 0.0:
         msg = "search_radius must be finite and positive"
@@ -94,10 +133,18 @@ def build_periodic_cell_list(
         msg = "cell lengths must be finite and positive"
         raise ValueError(msg)
 
-    n_cells_array = np.maximum(np.floor(lengths / search_radius).astype(np.int32), 1)
-    wrapped = positions_np - np.floor(positions_np / lengths) * lengths
-    cell_indices = np.floor(wrapped / lengths * n_cells_array).astype(np.int32)
-    cell_indices = np.clip(cell_indices, 0, n_cells_array - 1)
+    if cell.is_orthorhombic:
+        n_cells_array = np.maximum(np.floor(lengths / search_radius).astype(np.int32), 1)
+        wrapped = positions_np - np.floor(positions_np / lengths) * lengths
+        cell_indices = np.floor(wrapped / lengths * n_cells_array).astype(np.int32)
+        cell_indices = np.clip(cell_indices, 0, n_cells_array - 1)
+    else:
+        _, inv_matrix, heights, _ = _triclinic_cell_geometry(cell)
+        n_cells_array = np.maximum(np.floor(heights / float(search_radius)).astype(np.int32), 1)
+        fractional = positions_np.astype(np.float64) @ inv_matrix
+        fractional = fractional - np.floor(fractional)
+        cell_indices = np.floor(fractional * n_cells_array.astype(np.float64)).astype(np.int32)
+        cell_indices = np.clip(cell_indices, 0, n_cells_array - 1)
 
     bins: dict[tuple[int, int, int], list[int]] = defaultdict(list)
     for particle_index, index in enumerate(cell_indices):
@@ -131,13 +178,34 @@ def build_periodic_pair_list(
     sort_pairs: bool = True,
     max_workers: int | None = None,
 ) -> tuple[np.ndarray, PairListStats]:
-    """Build deterministic unique `i < j` pairs within `search_radius`."""
+    """Build deterministic unique `i < j` pairs within `search_radius`.
+
+    Args:
+        positions: Particle coordinates, shape ``(n_particles, 3)``.
+        cell: Periodic orthorhombic or triclinic cell.
+        search_radius: Pair search radius (cutoff plus skin).
+        sort_pairs: Whether to sort pairs lexicographically. Defaults to ``True``.
+        max_workers: Optional worker count for threaded bin evaluation.
+
+    Returns:
+        A ``(pairs, stats)`` tuple with ``(n_pairs, 2)`` int32 indices and
+        `PairListStats`.
+    """
 
     cell_list = build_periodic_cell_list(positions, cell, search_radius=search_radius)
     positions_np = np.asarray(positions, dtype=np.float32)
-    positions_np = positions_np - np.floor(positions_np / cell_list.cell_lengths) * (
-        cell_list.cell_lengths
-    )
+    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if cell.is_orthorhombic:
+        positions_np = positions_np - np.floor(positions_np / cell_list.cell_lengths) * (
+            cell_list.cell_lengths
+        )
+    else:
+        matrix, inv_matrix, _, image_shifts = _triclinic_cell_geometry(cell)
+        fractional = positions_np.astype(np.float64) @ inv_matrix
+        positions_np = (positions_np.astype(np.float64) - np.floor(fractional) @ matrix).astype(
+            np.float32
+        )
+        triclinic_geometry = (matrix, inv_matrix, image_shifts)
     search_radius2 = float(search_radius) * float(search_radius)
     offsets = tuple(product((-1, 0, 1), repeat=3))
     pair_chunks: list[np.ndarray] = []
@@ -155,6 +223,7 @@ def build_periodic_pair_list(
                     cell_list.cell_lengths,
                     search_radius2,
                     offsets,
+                    triclinic_geometry=triclinic_geometry,
                 ),
                 cell_items,
             ):
@@ -171,6 +240,7 @@ def build_periodic_pair_list(
                     cell_list.cell_lengths,
                     search_radius2,
                     offsets,
+                    triclinic_geometry=triclinic_geometry,
                 )
             )
 
@@ -202,6 +272,8 @@ def _pair_chunks_for_cell(
     lengths: np.ndarray,
     search_radius2: float,
     offsets: tuple[tuple[int, int, int], ...],
+    *,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> list[np.ndarray]:
     pair_chunks: list[np.ndarray] = []
     neighbor_indices = sorted(
@@ -226,6 +298,7 @@ def _pair_chunks_for_cell(
                 members,
                 lengths,
                 search_radius2,
+                triclinic_geometry=triclinic_geometry,
             )
         else:
             _append_cross_cell_pairs(
@@ -235,6 +308,7 @@ def _pair_chunks_for_cell(
                 neighbors,
                 lengths,
                 search_radius2,
+                triclinic_geometry=triclinic_geometry,
             )
     return pair_chunks
 
@@ -245,6 +319,8 @@ def _append_same_cell_pairs(
     members: np.ndarray,
     lengths: np.ndarray,
     search_radius2: float,
+    *,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> None:
     if members.shape[0] < 2:
         return
@@ -256,6 +332,7 @@ def _append_same_cell_pairs(
         members[right],
         lengths,
         search_radius2,
+        triclinic_geometry=triclinic_geometry,
     )
 
 
@@ -266,6 +343,8 @@ def _append_cross_cell_pairs(
     neighbors: np.ndarray,
     lengths: np.ndarray,
     search_radius2: float,
+    *,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> None:
     if members.shape[0] == 0 or neighbors.shape[0] == 0:
         return
@@ -278,6 +357,7 @@ def _append_cross_cell_pairs(
         right,
         lengths,
         search_radius2,
+        triclinic_geometry=triclinic_geometry,
     )
 
 
@@ -288,10 +368,21 @@ def _append_index_pairs_within_radius(
     right: np.ndarray,
     lengths: np.ndarray,
     search_radius2: float,
+    *,
+    triclinic_geometry: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> None:
     displacement = positions[left] - positions[right]
-    displacement -= lengths * np.round(displacement / lengths)
-    close = np.sum(displacement * displacement, axis=1) < search_radius2
+    if triclinic_geometry is None:
+        displacement = displacement - lengths * np.round(displacement / lengths)
+        dist_sq = np.sum(displacement * displacement, axis=1)
+    else:
+        matrix, inv_matrix, image_shifts = triclinic_geometry
+        disp_f64 = displacement.astype(np.float64, copy=False)
+        base_offset = np.round(disp_f64 @ inv_matrix)
+        base_disp = disp_f64 - base_offset @ matrix
+        candidates = base_disp[:, None, :] + image_shifts[None, :, :]
+        dist_sq = np.min(np.sum(candidates * candidates, axis=-1), axis=1)
+    close = dist_sq < search_radius2
     if not np.any(close):
         return
     selected_left = left[close]

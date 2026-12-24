@@ -410,7 +410,7 @@ def build_mlx_simulation_bundle(
         restraint_k=restraint_k,
         constraint_max_iterations=constraint_max_iterations,
     )
-    if system.cell is not None and system.cell.is_orthorhombic:
+    if system.cell is not None:
         force_terms = _bind_initial_pme_plans(
             terms,
             system.cell,
@@ -857,12 +857,12 @@ def _production_neighbor_manager(
             ):
                 msg = "production PME cutoff must match the nonbonded cutoff"
                 raise ValueError(msg)
-            if not system.cell.is_orthorhombic:
-                msg = "production PME neighbors require an orthorhombic cell"
-                raise ValueError(msg)
-            cell_lengths = np.asarray(system.cell.lengths, dtype=np.float64)
-            if cutoff_value > 0.5 * float(np.min(cell_lengths)) + 1e-7:
-                msg = "production PME cutoff must not exceed half the minimum box length"
+            heights = np.asarray(system.cell.perpendicular_heights, dtype=np.float64)
+            if cutoff_value >= 0.5 * float(np.min(heights)):
+                msg = (
+                    "production PME cutoff must be smaller than half the minimum "
+                    "perpendicular cell height"
+                )
                 raise ValueError(msg)
     reference_cutoff = cutoffs[0]
     if any(not np.isclose(value, reference_cutoff, rtol=1e-6, atol=1e-7) for value in cutoffs[1:]):
@@ -903,7 +903,11 @@ def _production_neighbor_manager(
         else (
             "mlx_cell_tiles"
             if accelerated_pme_eligible
-            else ("mlx_cell_pairs" if uses_pme else "auto")
+            else (
+                "periodic_cell_list"
+                if (uses_pme and not system.cell.is_orthorhombic)
+                else ("mlx_cell_pairs" if uses_pme else "auto")
+            )
         )
     )
     if recorded_backend is not None:

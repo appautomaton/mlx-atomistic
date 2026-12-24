@@ -633,7 +633,6 @@ def test_triclinic_dense_neighbor_pairs_use_minimum_image():
 @pytest.mark.parametrize(
     "backend",
     [
-        "periodic_cell_list",
         "mlx_cell_pairs",
         "mlx_cell_blocks",
         "mlx_cell_tiles",
@@ -657,6 +656,37 @@ def test_triclinic_compact_neighbor_backends_fail_closed(backend):
             skin=0.0,
             backend=backend,  # type: ignore[arg-type]
         )
+
+
+def test_triclinic_periodic_cell_list_matches_dense_pairs():
+    matrix = np.array(
+        [
+            [8.0, 0.0, 0.0],
+            [2.4, 7.2, 0.0],
+            [1.2, -1.6, 6.8],
+        ],
+        dtype=np.float32,
+    )
+    cell = Cell.triclinic(matrix)
+    rng = np.random.default_rng(17)
+    positions = (rng.uniform(-0.2, 1.3, size=(48, 3)) @ matrix).astype(np.float32)
+
+    cell_pairs = build_neighbor_list(
+        positions,
+        cell,
+        cutoff=2.4,
+        skin=0.3,
+        backend="periodic_cell_list",
+    )
+    dense_pairs = build_neighbor_list(
+        positions,
+        cell,
+        cutoff=2.4,
+        skin=0.3,
+        backend="mlx_dense_pairs",
+    )
+
+    assert _neighbor_pair_set(cell_pairs) == _neighbor_pair_set(dense_pairs)
 
 
 def test_triclinic_numpy_rebuild_check_uses_minimum_image():

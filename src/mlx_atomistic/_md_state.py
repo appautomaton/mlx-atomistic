@@ -402,6 +402,100 @@ class MonteCarloBarostat:
 
 
 @dataclass(frozen=True)
+class CRescaleBarostat:
+    """Stochastic cell-rescaling barostat (Bernetti and Bussi, JCP 2020).
+
+    Couples instantaneous kinetic and analytic 3x3 configurational virial
+    pressure to stochastic exponential cell scaling in isotropic, anisotropic,
+    or semi-isotropic membrane modes.
+
+    Args:
+        pressure: Target pressure in the simulation's internal pressure unit
+            (energy per volume). Defaults to ``1.0``.
+        temperature: Target temperature in the simulation's temperature unit.
+            Defaults to ``1.0``.
+        tau_p: Barostat relaxation time constant in the simulation's time unit.
+            Defaults to ``1.0``.
+        compressibility: Isothermal compressibility in inverse pressure units
+            (volume per energy). Defaults to ``4.5e-5``.
+        mode: Pressure coupling mode, one of ``"isotropic"``,
+            ``"anisotropic"``, or ``"membrane"`` (alias ``"semi_isotropic"``).
+            Defaults to ``"isotropic"``.
+        axes: Three booleans selecting which axes couple in ``"anisotropic"``
+            mode. Defaults to ``(True, True, True)``.
+        interval: Number of MD steps between cell-rescaling updates. Defaults
+            to ``1``.
+        seed: Deterministic RNG seed for stochastic pressure fluctuations.
+            Defaults to ``11``.
+        membrane_plane: Lateral coupled plane in ``"membrane"`` mode (such as
+            ``"xy"``). Defaults to ``"xy"``.
+        normal_axis: Independent normal axis in ``"membrane"`` mode (such as
+            ``"z"``). Defaults to ``"z"``.
+    """
+
+    pressure: float = 1.0
+    temperature: float = 1.0
+    tau_p: float = 1.0
+    compressibility: float = 4.5e-5
+    mode: str = "isotropic"
+    axes: tuple[bool, bool, bool] = (True, True, True)
+    interval: int = 1
+    seed: int | None = 11
+    membrane_plane: str = "xy"
+    normal_axis: str = "z"
+
+    def __post_init__(self) -> None:
+        pressure = float(self.pressure)
+        if not np.isfinite(pressure) or pressure < 0.0:
+            msg = "pressure must be finite and non-negative"
+            raise ValueError(msg)
+        object.__setattr__(self, "pressure", pressure)
+        temperature = float(self.temperature)
+        if not np.isfinite(temperature) or temperature <= 0.0:
+            msg = "temperature must be finite and positive"
+            raise ValueError(msg)
+        object.__setattr__(self, "temperature", temperature)
+        tau_p = float(self.tau_p)
+        if not np.isfinite(tau_p) or tau_p <= 0.0:
+            msg = "tau_p must be finite and positive"
+            raise ValueError(msg)
+        object.__setattr__(self, "tau_p", tau_p)
+        compressibility = float(self.compressibility)
+        if not np.isfinite(compressibility) or compressibility <= 0.0:
+            msg = "compressibility must be finite and positive"
+            raise ValueError(msg)
+        object.__setattr__(self, "compressibility", compressibility)
+        if (
+            isinstance(self.interval, bool)
+            or int(self.interval) != self.interval
+            or self.interval <= 0
+        ):
+            msg = "barostat interval must be a positive integer"
+            raise ValueError(msg)
+        object.__setattr__(self, "interval", int(self.interval))
+        mode = _normalize_barostat_mode(self.mode)
+        object.__setattr__(self, "mode", mode)
+        axes = tuple(bool(axis) for axis in self.axes)
+        if len(axes) != 3:
+            msg = "barostat axes must contain three booleans"
+            raise ValueError(msg)
+        object.__setattr__(self, "axes", axes)
+        if mode == "anisotropic" and not any(axes):
+            msg = "anisotropic barostat requires at least one enabled axis"
+            raise ValueError(msg)
+        plane_axes = _barostat_plane_axes(self.membrane_plane)
+        normal_axis = _barostat_axis_index(self.normal_axis)
+        if mode == "membrane" and normal_axis in plane_axes:
+            msg = "membrane normal_axis must be outside membrane_plane"
+            raise ValueError(msg)
+        object.__setattr__(self, "membrane_plane", "".join("xyz"[axis] for axis in plane_axes))
+        object.__setattr__(self, "normal_axis", "xyz"[normal_axis])
+
+
+Barostat = MonteCarloBarostat | CRescaleBarostat
+
+
+@dataclass(frozen=True)
 class BarostatProposal:
     """One explicit Monte Carlo cell proposal and its proposal-density ratio."""
 
@@ -489,7 +583,7 @@ def _barostat_plane_axes(plane: str | tuple[str | int, str | int]) -> tuple[int,
     return tuple(sorted(axes))
 
 
-def _validate_barostat_cell_support(cell: Cell, barostat: MonteCarloBarostat) -> None:
+def _validate_barostat_cell_support(cell: Cell, barostat: Barostat) -> None:
     volume = float(np.asarray(cell.volume))
     if not np.isfinite(volume) or volume <= 0.0:
         msg = "NPT barostat requires a positive finite cell volume"

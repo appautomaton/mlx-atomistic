@@ -316,6 +316,18 @@ class Cell:
         return mx.sqrt(mx.sum(self.matrix * self.matrix, axis=1))
 
     @property
+    def perpendicular_heights(self) -> mx.array:
+        """Perpendicular distances ``(3,)`` between opposite periodic cell faces.
+
+        For row-vector cell matrix ``H``, the height along lattice axis ``i``
+        is ``1 / ||(H^-1)[:, i]||_2``. Orthorhombic cells return `lengths`.
+        """
+
+        if self.is_orthorhombic:
+            return self.lengths
+        return 1.0 / mx.sqrt(mx.sum(self._inv_matrix * self._inv_matrix, axis=0))
+
+    @property
     def is_orthorhombic(self) -> bool:
         """Whether the cell is axis-aligned orthorhombic (no off-diagonal terms)."""
 

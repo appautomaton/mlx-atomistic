@@ -20,7 +20,9 @@ from mlx_atomistic._md_langevin import (
     _next_recording_local_step,
 )
 from mlx_atomistic._md_state import (
+    Barostat,
     BarostatProposal,
+    CRescaleBarostat,
     LangevinThermostat,
     MonteCarloBarostat,
     NoseHooverThermostat,
@@ -189,7 +191,8 @@ def configurational_virial_tensor(
             ``finite_difference_oracle`` for validation.
 
     Returns:
-        The diagonal ``(3, 3)`` configurational virial tensor.
+        The ``(3, 3)`` configurational virial tensor (full 3x3 for analytic
+        mode, or diagonal for the finite-difference oracle).
 
     Raises:
         ValueError: If the requested support level or cell is invalid.
@@ -232,13 +235,15 @@ def analytic_configurational_virial_tensor(
     masses: mx.array | None = None,
     molecule_ids: object | None = None,
 ) -> mx.array:
-    """Return the production analytic diagonal configurational virial."""
+    """Return the production analytic full 3x3 configurational virial."""
 
     validate_analytic_virial_support(force_terms)
     positions = as_mx_array(positions)
     if cell is None:
         return virial_tensor(positions, forces)
-    _validate_orthorhombic_pressure_cell(cell)
+    if float(np.asarray(cell.volume)) <= 0.0:
+        msg = "analytic pressure requires a positive cell volume"
+        raise ValueError(msg)
     contributions = []
     for _, term in _named_force_terms(force_terms):
         method = getattr(term, "analytic_virial_tensor", None)
@@ -257,7 +262,7 @@ def analytic_configurational_virial_tensor(
         if contribution.shape != (3, 3):
             msg = "analytic virial contributions must have shape (3, 3)"
             raise ValueError(msg)
-        contributions.append(mx.diag(mx.diag(contribution)))
+        contributions.append(contribution)
     if not contributions:
         return mx.zeros((3, 3), dtype=positions.dtype)
     return sum(contributions[1:], start=contributions[0])
@@ -835,7 +840,9 @@ def _analytic_diagnostic_by_term(
     ):
         return NotImplemented
     validate_analytic_virial_support(unnamed_terms)
-    _validate_orthorhombic_pressure_cell(cell)
+    if float(np.asarray(cell.volume)) <= 0.0:
+        msg = "analytic pressure requires a positive cell volume"
+        raise ValueError(msg)
     eval_positions = as_mx_array(positions)
     total_energy = None
     total_forces = mx.zeros_like(eval_positions)
@@ -948,7 +955,7 @@ def _analytic_diagnostic_by_term(
             raise ValueError(msg)
         total_energy = energy if total_energy is None else total_energy + energy
         total_forces = total_forces + forces
-        total_virial = total_virial + mx.diag(mx.diag(term_virial))
+        total_virial = total_virial + term_virial
 
     if total_energy is None:
         msg = "force_terms must not be empty"
@@ -4744,29 +4751,31 @@ def simulate_npt(
     neighbor_manager: NeighborListManager | None = None,
     config: SimulationConfig | None = None,
     thermostat: Thermostat | None = None,
-    barostat: MonteCarloBarostat | None = None,
+    barostat: Barostat | None = None,
     barostat_state: dict[str, Any] | None = None,
     _resume_forces: np.ndarray | None = None,
     constraints: DistanceConstraints | None = None,
     molecule_ids: object | None = None,
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
 ) -> NPTResult:
-    """Run molecular Monte Carlo pressure coupling at exact in-loop intervals.
+    """Run pressure-coupled NPT dynamics with Monte Carlo or C-rescale barostats.
 
     Args:
         positions: Initial coordinates, shape ``(n_particles, 3)``.
         velocities: Initial velocities, shape ``(n_particles, 3)``.
-        masses: Per-particle masses, shape ``(n_particles,)``; ``None`` uses unit
-            masses. Defaults to ``None``.
+        masses: Per-particle masses, shape ``(n_particles,)``. Passing ``None``
+            uses unit masses. Defaults to ``None``.
         cell: Periodic cell (required for NPT). Defaults to ``None``.
-        force_terms: One or more force terms; ``None`` uses a default
+        force_terms: One or more force terms. Passing ``None`` uses a default
             `LennardJonesPotential`. Defaults to ``None``.
         neighbor_manager: Optional neighbor-list manager. Defaults to ``None``.
-        config: Run configuration; ``None`` uses defaults. Defaults to ``None``.
-        thermostat: Thermostat for the NVT stage; ``None`` uses a default
-            `LangevinThermostat`. Defaults to ``None``.
-        barostat: Monte Carlo barostat; ``None`` uses one matched to the
-            thermostat temperature. Defaults to ``None``.
+        config: Run configuration. Passing ``None`` uses defaults. Defaults to
+            ``None``.
+        thermostat: Thermostat for the NVT stage. Passing ``None`` uses a
+            default `LangevinThermostat`. Defaults to ``None``.
+        barostat: `MonteCarloBarostat` or `CRescaleBarostat`. Passing ``None``
+            uses a `MonteCarloBarostat` matched to the thermostat temperature.
+            Defaults to ``None``.
         barostat_state: Optional serialized persistent barostat state from a
             prior committed NPT boundary. Defaults to ``None``.
         _resume_forces: Integration forces from a prepared checkpoint whose
@@ -4783,7 +4792,9 @@ def simulate_npt(
             and persistent barostat counters.
 
     Raises:
-        ValueError: If ``cell`` is ``None`` (NPT requires a periodic cell).
+        ValueError: If ``cell`` is ``None``, a force term rejects NPT, or
+            `CRescaleBarostat` is paired with a force term lacking analytic
+            virial support.
     """
 
     if cell is None:
@@ -4795,6 +4806,9 @@ def simulate_npt(
         thermostat = LangevinThermostat()
     if barostat is None:
         barostat = MonteCarloBarostat(temperature=thermostat.temperature)
+    if not isinstance(barostat, (MonteCarloBarostat, CRescaleBarostat)):
+        msg = "barostat must be a MonteCarloBarostat or CRescaleBarostat"
+        raise TypeError(msg)
     if force_terms is None:
         force_terms = LennardJonesPotential()
     terms = tuple(force_terms) if isinstance(force_terms, (list, tuple)) else (force_terms,)
@@ -4802,6 +4816,14 @@ def simulate_npt(
         if getattr(term, "supports_npt", None) is False:
             name = getattr(term, "name", type(term).__name__)
             raise ValueError(f"{name} does not support NPT")
+    if isinstance(barostat, CRescaleBarostat):
+        validate_analytic_virial_support(terms)
+        if config.virtual_sites is not None and config.virtual_sites.n_virtual_sites > 0:
+            msg = (
+                "CRescaleBarostat does not support virtual sites without "
+                "analytic virtual-site virial"
+            )
+            raise ValueError(msg)
     if config.pressure_diagnostics:
         _validate_pressure_virial_support(
             terms,
@@ -4945,28 +4967,53 @@ def simulate_npt(
         boundary_has_sample = False
         if should_attempt:
             attempts += 1
-            (
-                final_state,
-                final_cell,
-                current_terms,
-                accepted,
-                proposal,
-            ) = _attempt_barostat_move(
-                segment.final_state,
-                current_terms,
-                current_cell,
-                current_energy=segment_carry.boundary_potential_energy,
-                barostat=barostat,
-                rng=barostat_rng,
-                volume_step=proposal_volume_step,
-                axis_volume_steps=proposal_volume_steps,
-                constraints=constraints,
-                boltzmann_constant=config.boltzmann_constant,
-                neighbor_manager=neighbor_manager,
-                virtual_sites=config.virtual_sites,
-                molecule_ids=molecule_labels,
-                barostat_topology=barostat_topology,
-            )
+            extra_proposal_fields: dict[str, Any] = {}
+            if isinstance(barostat, CRescaleBarostat):
+                (
+                    final_state,
+                    final_cell,
+                    current_terms,
+                    accepted,
+                    proposal,
+                    extra_proposal_fields,
+                ) = _apply_crescale_barostat_step(
+                    segment.final_state,
+                    current_terms,
+                    current_cell,
+                    barostat=barostat,
+                    rng=barostat_rng,
+                    dt_eff=float(barostat.interval) * float(config.dt),
+                    kinetic_energy_scale=config.kinetic_energy_scale,
+                    boltzmann_constant=config.boltzmann_constant,
+                    constraints=constraints,
+                    neighbor_manager=neighbor_manager,
+                    virtual_sites=config.virtual_sites,
+                    molecule_ids=molecule_labels,
+                    barostat_topology=barostat_topology,
+                )
+            else:
+                (
+                    final_state,
+                    final_cell,
+                    current_terms,
+                    accepted,
+                    proposal,
+                ) = _attempt_barostat_move(
+                    segment.final_state,
+                    current_terms,
+                    current_cell,
+                    current_energy=segment_carry.boundary_potential_energy,
+                    barostat=barostat,
+                    rng=barostat_rng,
+                    volume_step=proposal_volume_step,
+                    axis_volume_steps=proposal_volume_steps,
+                    constraints=constraints,
+                    boltzmann_constant=config.boltzmann_constant,
+                    neighbor_manager=neighbor_manager,
+                    virtual_sites=config.virtual_sites,
+                    molecule_ids=molecule_labels,
+                    barostat_topology=barostat_topology,
+                )
             boundary_has_sample = (
                 segment.sampled_steps.shape[0] > 0
                 and int(np.asarray(segment.sampled_steps[-1])) == final_state.step
@@ -4990,7 +5037,7 @@ def simulate_npt(
             current_cell = final_cell
             accepted_count += int(accepted)
             axis_name = None if proposal.axis is None else "xyz"[proposal.axis]
-            if axis_name is not None:
+            if isinstance(barostat, MonteCarloBarostat) and axis_name is not None:
                 axis_attempts[axis_name] += 1
                 axis_accepted[axis_name] += int(accepted)
                 adaptation_attempts[axis_name] += 1
@@ -5023,6 +5070,7 @@ def simulate_npt(
                 "volume_step": proposal.volume_step,
                 "old_volume": old_volume,
                 "new_volume": float(np.asarray(final_cell.volume)),
+                **extra_proposal_fields,
             }
             proposal_history.append(proposal_record)
             boundary_constraint_error = (
@@ -5716,9 +5764,9 @@ def _auto_bind_pme_force_terms(
     require_binder: bool = False,
     rebuild_plans: bool = False,
 ) -> tuple[ForceTerm, ...]:
-    """Bind or refresh orthorhombic PME execution plans for periodic MD loops."""
+    """Bind or refresh orthorhombic or triclinic PME execution plans for MD loops."""
 
-    if cell is None or not cell.is_orthorhombic:
+    if cell is None:
         return force_terms
     bound_terms: list[ForceTerm] = []
     rebindable_fields = {"cell_matrix", "real_cutoff", "device"}
@@ -5815,21 +5863,20 @@ def _validate_dynamic_cell_cutoffs(
     *,
     neighbor_manager: NeighborListManager | None,
 ) -> None:
-    if neighbor_manager is None:
-        return
-    min_box_length = float(np.min(np.asarray(cell.lengths, dtype=np.float64)))
-    min_box_length_f32 = float(np.min(np.asarray(cell.lengths, dtype=np.float32)))
-    half_minimum_length = 0.5 * min_box_length
-    if (
-        neighbor_manager.backend == "mlx_interaction32"
-        and 2.0 * (float(neighbor_manager.cutoff) + float(neighbor_manager.skin))
-        >= min_box_length_f32 - 1.0e-4
-    ):
-        msg = (
-            "dynamic-cell Interaction32 search_radius (cutoff + skin) must be smaller "
-            "than half the minimum box length"
-        )
-        raise ValueError(msg)
+    min_height = float(np.min(np.asarray(cell.perpendicular_heights, dtype=np.float64)))
+    half_minimum_height = 0.5 * min_height
+    if neighbor_manager is not None:
+        min_box_length_f32 = float(np.min(np.asarray(cell.lengths, dtype=np.float32)))
+        if (
+            neighbor_manager.backend == "mlx_interaction32"
+            and 2.0 * (float(neighbor_manager.cutoff) + float(neighbor_manager.skin))
+            >= min_box_length_f32 - 1.0e-4
+        ):
+            msg = (
+                "dynamic-cell Interaction32 search_radius (cutoff + skin) must be smaller "
+                "than half the minimum box length"
+            )
+            raise ValueError(msg)
     for term in force_terms:
         if getattr(term, "electrostatics", None) != "pme":
             continue
@@ -5837,9 +5884,334 @@ def _validate_dynamic_cell_cutoffs(
         cutoff = None if config is None else getattr(config, "real_cutoff", None)
         if cutoff is None:
             continue
-        if float(cutoff) > half_minimum_length + 1.0e-7:
-            msg = "dynamic-cell PME real_cutoff must not exceed half the minimum box length"
+        if float(cutoff) >= half_minimum_height:
+            if cell.is_orthorhombic:
+                msg = (
+                    "dynamic-cell PME real_cutoff must be smaller than "
+                    "half the minimum box length"
+                )
+            else:
+                msg = (
+                    "dynamic-cell PME real_cutoff must be smaller than half the minimum "
+                    "perpendicular cell height"
+                )
             raise ValueError(msg)
+
+
+def _safe_crescale_exp(d_log: float, label: str) -> float:
+    """Exponentiate a C-rescale log-strain increment and fail closed on overflow."""
+
+    if not np.isfinite(d_log):
+        msg = f"CRescaleBarostat produced a non-finite {label} cell scaling step"
+        raise ValueError(msg)
+    try:
+        scale = float(exp(d_log))
+    except OverflowError as exc:
+        msg = f"CRescaleBarostat {label} cell scaling step overflowed"
+        raise ValueError(msg) from exc
+    if not np.isfinite(scale) or scale <= 0.0:
+        msg = f"CRescaleBarostat {label} cell scale factor must be finite and positive"
+        raise ValueError(msg)
+    return scale
+
+
+def _crescale_scale_factors(
+    barostat: CRescaleBarostat,
+    rng: np.random.Generator,
+    *,
+    pressure_tensor_np: np.ndarray,
+    volume: float,
+    dt_eff: float,
+    boltzmann_constant: float,
+) -> tuple[float, float, float]:
+    """Compute exact Bernetti and Bussi (JCP 2020) exponential cell scale factors."""
+
+    if not np.isfinite(volume) or volume <= 0.0:
+        msg = "CRescaleBarostat requires a positive finite cell volume"
+        raise ValueError(msg)
+    if not np.isfinite(dt_eff) or dt_eff <= 0.0:
+        msg = "CRescaleBarostat requires a positive effective timestep"
+        raise ValueError(msg)
+    beta_t = barostat.compressibility
+    tau_p = barostat.tau_p
+    p0 = barostat.pressure
+    kbt = float(boltzmann_constant) * barostat.temperature
+
+    if barostat.mode == "isotropic":
+        p_inst = float(np.trace(pressure_tensor_np) / 3.0)
+        drift = -(beta_t * dt_eff / (3.0 * tau_p)) * (p0 - p_inst)
+        sigma = sqrt(2.0 * kbt * beta_t * dt_eff / (9.0 * volume * tau_p))
+        d_log = drift + sigma * float(rng.standard_normal())
+        scale = _safe_crescale_exp(d_log, "isotropic")
+        return (scale, scale, scale)
+
+    if barostat.mode == "membrane":
+        plane_axes = _barostat_plane_axes(barostat.membrane_plane)
+        normal_axis = _barostat_axis_index(barostat.normal_axis)
+        p_plane = 0.5 * (
+            float(pressure_tensor_np[plane_axes[0], plane_axes[0]])
+            + float(pressure_tensor_np[plane_axes[1], plane_axes[1]])
+        )
+        p_normal = float(pressure_tensor_np[normal_axis, normal_axis])
+        d_log_plane = (
+            -(beta_t * dt_eff / (3.0 * tau_p)) * (p0 - p_plane)
+            + sqrt(kbt * beta_t * dt_eff / (3.0 * volume * tau_p)) * float(rng.standard_normal())
+        )
+        d_log_normal = (
+            -(beta_t * dt_eff / (3.0 * tau_p)) * (p0 - p_normal)
+            + sqrt(2.0 * kbt * beta_t * dt_eff / (3.0 * volume * tau_p))
+            * float(rng.standard_normal())
+        )
+        factors = [1.0, 1.0, 1.0]
+        mu_plane = _safe_crescale_exp(d_log_plane, "membrane")
+        mu_normal = _safe_crescale_exp(d_log_normal, "membrane")
+        factors[plane_axes[0]] = mu_plane
+        factors[plane_axes[1]] = mu_plane
+        factors[normal_axis] = mu_normal
+        return (factors[0], factors[1], factors[2])
+
+    factors = [1.0, 1.0, 1.0]
+    sigma_axis = sqrt(2.0 * kbt * beta_t * dt_eff / (3.0 * volume * tau_p))
+    for axis in range(3):
+        if not barostat.axes[axis]:
+            continue
+        p_axis = float(pressure_tensor_np[axis, axis])
+        d_log = (
+            -(beta_t * dt_eff / (3.0 * tau_p)) * (p0 - p_axis)
+            + sigma_axis * float(rng.standard_normal())
+        )
+        factors[axis] = _safe_crescale_exp(d_log, "anisotropic")
+    return (factors[0], factors[1], factors[2])
+
+
+def _crescale_scaled_cell(cell: Cell, scale_factors: np.ndarray) -> Cell:
+    """Scale cell matrix by Cartesian diagonal factors ``H -> H diag(mu_x, mu_y, mu_z)``."""
+
+    factors = np.asarray(scale_factors, dtype=np.float64)
+    if np.any(~np.isfinite(factors)) or np.any(factors <= 0.0):
+        msg = "CRescaleBarostat scale factors must be finite and positive"
+        raise ValueError(msg)
+    if cell._from_1d and cell._lengths is not None:
+        lengths = np.asarray(cell._lengths, dtype=np.float64) * factors
+        return Cell(as_mx_array(lengths))
+    matrix = np.asarray(cell.matrix, dtype=np.float64) * factors[None, :]
+    return Cell(matrix)
+
+
+def _crescale_scale_velocities(
+    velocities: mx.array,
+    masses: mx.array,
+    scale_factors: tuple[float, float, float],
+    *,
+    topology: _PreparedBarostatTopology | None,
+    molecule_ids: object | None,
+) -> mx.array:
+    """Apply canonical inverse velocity scaling matching molecular COM position scaling."""
+
+    vel = as_mx_array(velocities)
+    inv_scales = mx.array(1.0 / np.asarray(scale_factors, dtype=np.float64), dtype=vel.dtype)
+    reduction = None if topology is None else topology.reduction
+    if reduction is None and topology is None and molecule_ids is not None:
+        labels = normalize_molecule_ids(molecule_ids, particle_count=int(vel.shape[0]))
+        if not np.array_equal(labels, np.arange(int(vel.shape[0]), dtype=np.int32)):
+            reduction = _MoleculeReduction.from_ids(labels, dtype=vel.dtype)
+    if reduction is None:
+        return vel * inv_scales
+    masses_mx = as_mx_array(masses, dtype=vel.dtype)
+    molecule_masses = reduction.sums(masses_mx)
+    molecule_momenta = reduction.sums(masses_mx[:, None] * vel)
+    molecule_velocities = (molecule_momenta / molecule_masses[:, None])[reduction.molecule_index]
+    return vel + (inv_scales - 1.0) * molecule_velocities
+
+
+def _apply_crescale_barostat_step(
+    state: SimulationState,
+    force_terms: tuple[ForceTerm, ...],
+    cell: Cell,
+    *,
+    barostat: CRescaleBarostat,
+    rng: np.random.Generator,
+    dt_eff: float,
+    kinetic_energy_scale: float,
+    boltzmann_constant: float,
+    constraints: DistanceConstraints | None,
+    neighbor_manager: NeighborListManager | None = None,
+    virtual_sites: VirtualSiteManager | None = None,
+    molecule_ids: object | None = None,
+    barostat_topology: _PreparedBarostatTopology | None = None,
+) -> tuple[
+    SimulationState,
+    Cell,
+    tuple[ForceTerm, ...],
+    bool,
+    BarostatProposal,
+    dict[str, Any],
+]:
+    """Apply one stochastic cell-rescaling (Bernetti-Bussi C-rescale) update."""
+
+    current_force_terms = _cell_bound_force_terms(
+        force_terms,
+        cell,
+        rebuild_plans=False,
+    )
+    if neighbor_manager is not None:
+        _validate_neighbor_manager_cell(neighbor_manager, cell)
+        old_neighbor_list = neighbor_manager.neighbor_list
+        if old_neighbor_list is None:
+            msg = "barostat requires an initialized current neighbor list"
+            raise RuntimeError(msg)
+        virial_pairs = _select_diagnostic_pairs(
+            old_neighbor_list,
+            current_force_terms,
+            cell=cell,
+            pressure_diagnostics=True,
+        )
+    else:
+        virial_pairs = None
+
+    virial = analytic_configurational_virial_tensor(
+        state.positions,
+        state.forces,
+        current_force_terms,
+        cell=cell,
+        pairs=virial_pairs,
+        masses=state.masses,
+        molecule_ids=molecule_ids,
+    )
+    kinetic_tensor = kinetic_pressure_tensor(
+        state.velocities,
+        state.masses,
+        kinetic_energy_scale=kinetic_energy_scale,
+        molecule_ids=molecule_ids,
+    )
+    volume = float(np.asarray(cell.volume))
+    pressure_tensor_mx = (kinetic_tensor + virial) / volume
+    mx.eval(pressure_tensor_mx)
+    pressure_tensor_np = np.asarray(pressure_tensor_mx, dtype=np.float64)
+    if not np.all(np.isfinite(pressure_tensor_np)):
+        msg = "CRescaleBarostat encountered a non-finite instantaneous pressure tensor"
+        raise ValueError(msg)
+
+    scale_factors = _crescale_scale_factors(
+        barostat,
+        rng,
+        pressure_tensor_np=pressure_tensor_np,
+        volume=volume,
+        dt_eff=dt_eff,
+        boltzmann_constant=boltzmann_constant,
+    )
+    new_cell = _crescale_scaled_cell(cell, np.asarray(scale_factors, dtype=np.float64))
+    _validate_dynamic_cell_cutoffs(
+        current_force_terms,
+        new_cell,
+        neighbor_manager=neighbor_manager,
+    )
+    if barostat_topology is not None:
+        new_positions = _strained_positions_from_topology(
+            state.positions,
+            source_cell=cell,
+            target_cell=new_cell,
+            masses=state.masses,
+            topology=barostat_topology,
+        )
+    else:
+        new_positions = molecularly_strained_positions(
+            state.positions,
+            source_cell=cell,
+            target_cell=new_cell,
+            masses=state.masses,
+            molecule_ids=molecule_ids,
+        )
+    new_velocities = _crescale_scale_velocities(
+        state.velocities,
+        state.masses,
+        scale_factors,
+        topology=barostat_topology,
+        molecule_ids=molecule_ids,
+    )
+    constraint_error = _zero_constraint_error(new_positions)
+    if constraints is not None:
+        projection_required = (
+            barostat_topology.constraint_projection_required
+            if barostat_topology is not None
+            else _barostat_constraint_projection_required(
+                constraints,
+                molecule_ids=molecule_ids,
+                particle_count=state.positions.shape[0],
+            )
+        )
+        if projection_required:
+            new_positions, constraint_error = constraints.apply_positions(
+                new_positions,
+                state.masses,
+                new_cell,
+            )
+            new_velocities = constraints.apply_velocities(
+                new_positions,
+                new_velocities,
+                state.masses,
+                new_cell,
+            )
+        else:
+            constraint_error = constraints.max_error(new_positions, new_cell)
+
+    new_eval_positions = _neighbor_evaluation_positions(
+        new_positions,
+        virtual_sites,
+        cell=new_cell,
+    )
+    new_force_terms = _cell_bound_force_terms(
+        current_force_terms,
+        new_cell,
+        rebuild_plans=True,
+    )
+    if neighbor_manager is not None:
+        candidate_neighbor_manager = neighbor_manager.build_cell_candidate(
+            new_eval_positions,
+            new_cell,
+        )
+        neighbor_manager.commit_cell_candidate(candidate_neighbor_manager)
+        new_neighbor_list = neighbor_manager.neighbor_list
+    else:
+        new_neighbor_list = None
+    _, new_forces = _evaluate_energy_forces_for_neighbor_list(
+        new_positions,
+        new_force_terms,
+        cell=new_cell,
+        neighbor_list=new_neighbor_list,
+        virtual_sites=virtual_sites,
+        need_forces=True,
+    )
+    assert new_forces is not None
+    mx.eval(new_positions, new_velocities, new_forces, constraint_error)
+    proposal = BarostatProposal(
+        scale_factors=scale_factors,
+        axis=None,
+        log_reverse_over_forward=0.0,
+        kernel="c_rescale",
+        volume_step=0.0,
+        source_pme_plan_fingerprints=_pme_plan_fingerprints(current_force_terms),
+        candidate_pme_plan_fingerprints=_pme_plan_fingerprints(new_force_terms),
+    )
+    extra_fields = {
+        "instantaneous_pressure": float(np.trace(pressure_tensor_np) / 3.0),
+        "pressure_tensor_diag": [float(pressure_tensor_np[i, i]) for i in range(3)],
+    }
+    return (
+        SimulationState(
+            positions=new_positions,
+            velocities=new_velocities,
+            masses=state.masses,
+            forces=new_forces,
+            step=state.step,
+            time=state.time,
+        ),
+        new_cell,
+        new_force_terms,
+        True,
+        proposal,
+        extra_fields,
+    )
 
 
 def _barostat_proposal(
@@ -5926,7 +6298,7 @@ def _adapt_anisotropic_volume_step(
 
 
 def _restore_barostat_state(
-    barostat: MonteCarloBarostat,
+    barostat: Barostat,
     rng: np.random.Generator,
     state: dict[str, Any] | None,
     *,
@@ -5945,7 +6317,11 @@ def _restore_barostat_state(
     list[dict[str, Any]],
 ]:
     if state is None:
-        initial_volume_step = current_volume * float(np.expm1(barostat.max_log_volume_scale))
+        initial_volume_step = (
+            0.0
+            if isinstance(barostat, CRescaleBarostat)
+            else current_volume * float(np.expm1(barostat.max_log_volume_scale))
+        )
         return (
             0,
             0,
@@ -5963,7 +6339,12 @@ def _restore_barostat_state(
         if restored.get(name) != expected[name]:
             msg = f"barostat checkpoint {name} does not match requested configuration"
             raise ValueError(msg)
-    for name in ("pressure", "temperature", "max_log_volume_scale"):
+    float_fields = (
+        ("pressure", "temperature", "tau_p", "compressibility")
+        if isinstance(barostat, CRescaleBarostat)
+        else ("pressure", "temperature", "max_log_volume_scale")
+    )
+    for name in float_fields:
         if not np.isclose(
             float(restored.get(name, np.nan)),
             float(expected[name]),
@@ -5992,39 +6373,47 @@ def _restore_barostat_state(
     if attempts < 0 or accepted < 0 or accepted > attempts:
         msg = "barostat checkpoint counters are invalid"
         raise ValueError(msg)
-    proposal_volume_step = float(restored.get("proposal_volume_step", np.nan))
-    if not np.isfinite(proposal_volume_step) or proposal_volume_step <= 0.0:
-        msg = "barostat checkpoint proposal_volume_step must be finite and positive"
-        raise ValueError(msg)
-    proposal_volume_steps = _restore_barostat_axis_values(
-        restored.get(
-            "proposal_volume_steps",
-            {axis: proposal_volume_step for axis in "xyz"},
-        ),
-        name="proposal_volume_steps",
-    )
-    axis_attempts = _restore_barostat_axis_counts(
-        restored.get("axis_attempts"),
-        name="axis_attempts",
-    )
-    axis_accepted = _restore_barostat_axis_counts(
-        restored.get("axis_accepted"),
-        name="axis_accepted",
-    )
-    if any(axis_accepted[axis] > axis_attempts[axis] for axis in "xyz"):
-        msg = "barostat checkpoint per-axis counters are invalid"
-        raise ValueError(msg)
-    adaptation_attempts = _restore_barostat_axis_counts(
-        restored.get("adaptation_attempts", axis_attempts),
-        name="adaptation_attempts",
-    )
-    adaptation_accepted = _restore_barostat_axis_counts(
-        restored.get("adaptation_accepted", axis_accepted),
-        name="adaptation_accepted",
-    )
-    if any(adaptation_accepted[axis] > adaptation_attempts[axis] for axis in "xyz"):
-        msg = "barostat checkpoint adaptation counters are invalid"
-        raise ValueError(msg)
+    if isinstance(barostat, CRescaleBarostat):
+        proposal_volume_step = 0.0
+        proposal_volume_steps = {axis: 0.0 for axis in "xyz"}
+        axis_attempts = {axis: 0 for axis in "xyz"}
+        axis_accepted = {axis: 0 for axis in "xyz"}
+        adaptation_attempts = {axis: 0 for axis in "xyz"}
+        adaptation_accepted = {axis: 0 for axis in "xyz"}
+    else:
+        proposal_volume_step = float(restored.get("proposal_volume_step", np.nan))
+        if not np.isfinite(proposal_volume_step) or proposal_volume_step <= 0.0:
+            msg = "barostat checkpoint proposal_volume_step must be finite and positive"
+            raise ValueError(msg)
+        proposal_volume_steps = _restore_barostat_axis_values(
+            restored.get(
+                "proposal_volume_steps",
+                {axis: proposal_volume_step for axis in "xyz"},
+            ),
+            name="proposal_volume_steps",
+        )
+        axis_attempts = _restore_barostat_axis_counts(
+            restored.get("axis_attempts"),
+            name="axis_attempts",
+        )
+        axis_accepted = _restore_barostat_axis_counts(
+            restored.get("axis_accepted"),
+            name="axis_accepted",
+        )
+        if any(axis_accepted[axis] > axis_attempts[axis] for axis in "xyz"):
+            msg = "barostat checkpoint per-axis counters are invalid"
+            raise ValueError(msg)
+        adaptation_attempts = _restore_barostat_axis_counts(
+            restored.get("adaptation_attempts", axis_attempts),
+            name="adaptation_attempts",
+        )
+        adaptation_accepted = _restore_barostat_axis_counts(
+            restored.get("adaptation_accepted", axis_accepted),
+            name="adaptation_accepted",
+        )
+        if any(adaptation_accepted[axis] > adaptation_attempts[axis] for axis in "xyz"):
+            msg = "barostat checkpoint adaptation counters are invalid"
+            raise ValueError(msg)
     history = restored.get("proposal_history")
     if not isinstance(history, list) or len(history) != attempts:
         msg = "barostat checkpoint proposal history does not match attempts"
@@ -6077,15 +6466,26 @@ def _restore_barostat_axis_values(
     return values
 
 
-def _barostat_metadata(barostat: MonteCarloBarostat) -> dict[str, Any]:
-    metadata = {
-        "family": "monte_carlo",
-        "mode": barostat.mode,
-        "pressure": barostat.pressure,
-        "temperature": barostat.temperature,
-        "interval": barostat.interval,
-        "max_log_volume_scale": barostat.max_log_volume_scale,
-    }
+def _barostat_metadata(barostat: Barostat) -> dict[str, Any]:
+    if isinstance(barostat, CRescaleBarostat):
+        metadata: dict[str, Any] = {
+            "family": "c_rescale",
+            "mode": barostat.mode,
+            "pressure": barostat.pressure,
+            "temperature": barostat.temperature,
+            "tau_p": barostat.tau_p,
+            "compressibility": barostat.compressibility,
+            "interval": barostat.interval,
+        }
+    else:
+        metadata = {
+            "family": "monte_carlo",
+            "mode": barostat.mode,
+            "pressure": barostat.pressure,
+            "temperature": barostat.temperature,
+            "interval": barostat.interval,
+            "max_log_volume_scale": barostat.max_log_volume_scale,
+        }
     if barostat.mode == "anisotropic":
         metadata["axes"] = {
             axis: enabled for axis, enabled in zip(("x", "y", "z"), barostat.axes, strict=True)

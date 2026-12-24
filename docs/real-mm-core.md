@@ -70,8 +70,10 @@ Available integrators and ensembles:
 
 - `simulate_nve(...)` for microcanonical dynamics and energy-drift verification
 - `simulate_nvt(...)` with `LangevinThermostat` or `NoseHooverThermostat`
-- `simulate_npt(...)` with `MonteCarloBarostat` for orthorhombic isotropic,
-  anisotropic, and membrane-mode constant-pressure sampling
+- `simulate_npt(...)` with `MonteCarloBarostat` or `CRescaleBarostat`
+  (Bernetti-Bussi stochastic cell rescaling) for isotropic, anisotropic, and
+  membrane-mode constant-pressure sampling with full `3 x 3` analytic PME and
+  nonbonded virials on both orthorhombic and triclinic cells
 - Born-Oppenheimer MD by passing `mlx_atomistic.bomd.PeriodicDFTForceTerm` as
   a `ForceTerm` into `simulate_nve(...)` or `simulate_nvt(...)`
 
@@ -107,10 +109,10 @@ diagnostics, and energy decomposition.
 
 Current boundaries still outside production certification:
 
-- triclinic PME (triclinic `Cell` minimum-image geometry and autodiff work for
-  direct nonbonded and bonded terms, while production PME stays orthorhombic)
-- broad production NPT workload certification beyond the validated orthorhombic
-  Monte Carlo barostat gates
+- accelerated GPU Interaction32 and tile-kernel paths remain orthorhombic-only
+  (triclinic PME runs on validated minimum-image cell-list and full FFT paths)
+- broad multi-nanosecond NPT equilibrium certification beyond validated water
+  and DHFR gates
 - unrestricted AMBER, CHARMM, and GROMACS force-field coverage beyond the
   accepted fail-closed native importer subsets
 - polarizable and Drude force fields

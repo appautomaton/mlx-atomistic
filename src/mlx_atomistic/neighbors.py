@@ -1671,6 +1671,8 @@ def build_neighbor_list(
     if backend == "auto":
         if positions_mx.shape[0] <= max_mlx_dense_atoms:
             backend = "mlx_dense_pairs"
+        elif not cell.is_orthorhombic:
+            backend = "periodic_cell_list"
         else:
             backend = DEFAULT_LARGE_SYSTEM_NEIGHBOR_BACKEND
     if backend == "mlx_cell_pairs" and _uses_metal_device():
@@ -1741,7 +1743,6 @@ def build_neighbor_list(
             sort_pairs=sort_pairs,
             generation=generation,
         )
-    _require_orthorhombic_cell_for_compact_neighbor_backend(cell, backend)
     pair_array, stats = build_periodic_pair_list(
         positions_np,
         cell,
@@ -1781,8 +1782,8 @@ def _require_orthorhombic_cell_for_compact_neighbor_backend(
     if cell.is_orthorhombic:
         return
     msg = (
-        f"{backend} neighbor backend currently supports orthorhombic cells only; "
-        "triclinic cell matrices require mlx_dense_pairs or another minimum-image-safe path"
+        f"{backend} neighbor backend currently supports orthorhombic cells only, "
+        "triclinic cell matrices require periodic_cell_list or mlx_dense_pairs"
     )
     raise ValueError(msg)
 

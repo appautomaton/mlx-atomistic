@@ -386,7 +386,7 @@ class AlchemicalLigandPotential:
         masses: mx.array | None = None,
         molecule_ids: object | None = None,
     ) -> mx.array:
-        """Return the analytic diagonal molecular cell-strain virial tensor.
+        """Return the analytic full 3x3 molecular cell-strain virial tensor.
 
         Args:
             positions: Atomic coordinates, shape ``(n_atoms, 3)``.
@@ -399,7 +399,7 @@ class AlchemicalLigandPotential:
                 rigid-molecule strain. Defaults to ``None``.
 
         Returns:
-            Diagonal ``(3, 3)`` configurational virial tensor.
+            Full ``(3, 3)`` configurational virial tensor.
 
         Raises:
             ValueError: If ``cell`` is not orthorhombic or ``masses`` has an
@@ -415,12 +415,13 @@ class AlchemicalLigandPotential:
             msg = "masses must have shape (n_particles,)"
             raise ValueError(msg)
         _, forces, atomic_virial = self.energy_forces_virial(coords, cell=cell)
-        diagonal = mx.diag(atomic_virial)
+        virial = atomic_virial
         ids = normalize_molecule_ids(molecule_ids, particle_count=self.n_atoms)
         if not np.array_equal(ids, np.arange(self.n_atoms, dtype=np.int32)):
             reduction = _MoleculeReduction.from_ids(ids, dtype=coords.dtype)
             centers = reduction.centers_by_atom(coords)
-            diagonal = diagonal + mx.sum(forces * (centers - coords), axis=0)
+            delta = centers - coords
+            virial = virial + mx.sum(delta[:, :, None] * forces[:, None, :], axis=0)
         if (
             self.lj_cutoff is not None
             and not self.lj_shift
@@ -430,17 +431,19 @@ class AlchemicalLigandPotential:
                 or self._tables.ll_regular_lj is not None
             )
         ):
-            diagonal = diagonal + _lj_cutoff_finite_strain_correction_diagonal(
-                coords,
-                cell=cell,
-                tables=self._tables,
-                cutoff=self.lj_cutoff,
-                lambda_lj=self.state.lambda_lj,
-                softcore_alpha=self.softcore_alpha,
-                masses=masses,
-                molecule_ids=ids,
+            virial = virial + mx.diag(
+                _lj_cutoff_finite_strain_correction_diagonal(
+                    coords,
+                    cell=cell,
+                    tables=self._tables,
+                    cutoff=self.lj_cutoff,
+                    lambda_lj=self.state.lambda_lj,
+                    softcore_alpha=self.softcore_alpha,
+                    masses=masses,
+                    molecule_ids=ids,
+                )
             )
-        return mx.diag(diagonal)
+        return virial
 
 
 def build_alchemical_force_terms(
