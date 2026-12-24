@@ -621,7 +621,12 @@ def test_grad_and_force_term_eri_option_validation_and_forwarding(
         return orig_grad_eri(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(_grad_mod, "resolve_grad_backend", lambda *a, **k: "metal")
+        patch.setattr(mx.metal, "is_available", lambda: False)
+        patch.setattr(
+            _grad_mod,
+            "resolve_grad_backend",
+            lambda req, *a, **k: "cpu" if req == "cpu" else "metal",
+        )
         patch.setattr(_grad_mod, "compute_eri_3c_for_grad", _spy_mp2_rebuild)
         # Keep CPHF and 3c-grad on CPU for this unit check while testing ERI option resolution.
         orig_3c_grad = _grad_mod.contract_eri_3c_gradient
