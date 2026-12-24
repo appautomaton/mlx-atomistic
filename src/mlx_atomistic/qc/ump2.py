@@ -27,6 +27,10 @@ from mlx_atomistic.qc._ump2_metal import (
     run_riump2_os_mlx_fp32,
     run_riump2_os_ozaki_metal,
 )
+from mlx_atomistic.qc._validation import (
+    validate_scf_identity,
+    validate_scf_integrals_pair,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField, nuclear_mm_repulsion_energy
 from mlx_atomistic.qc.integrals import (
@@ -756,6 +760,25 @@ def run_riump2(
                 f"(diff {nuc_diff:.3e} > {_MATCH_TOL:.1e})"
             )
             raise ValueError(msg)
+
+    if integrals is not None:
+        validate_scf_integrals_pair(
+            uhf,
+            integrals,
+            system=system,
+            point_charges=point_charges,
+            check_embedding=point_charges is not None,
+            check_aux_basis=False,
+            context="uhf",
+        )
+    else:
+        validate_scf_identity(
+            uhf,
+            system=system,
+            point_charges=point_charges,
+            check_embedding=point_charges is not None,
+            context="uhf",
+        )
 
     if cfg.frozen_core:
         if system is None:

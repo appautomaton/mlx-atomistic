@@ -24,6 +24,11 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_gemm_fp32_nt,
     _gpu_syrk_df,
 )
+from mlx_atomistic.qc._validation import (
+    _validate_optional_fingerprint,
+    compute_core_hamiltonian_fingerprint,
+    compute_electronic_embedding_fingerprint,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
@@ -250,6 +255,19 @@ class UHFResult:
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from GPU-dispatched Fock
             builds.
+        geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
+            geometry used for SCF.
+        basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis
+            used for SCF.
+        aux_basis_fingerprint: Optional SHA-256 fingerprint of the SCF
+            auxiliary basis.
+        geometry_basis_fingerprint: Optional SHA-256 fingerprint binding
+            molecular geometry and orbital basis.
+        electronic_embedding_fingerprint: Optional SHA-256 fingerprint
+            capturing the electronic point-charge field independent of
+            ``include_nuc_mm``.
+        core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding the
+            one-electron overlap, kinetic, and nuclear attraction matrices.
     """
 
     converged: bool
@@ -276,6 +294,12 @@ class UHFResult:
     max_diis_error: float
     backend_used: UHFBackend = "cpu"
     gemm_info: tuple[GemmInfo, ...] = ()
+    geometry_fingerprint: str | None = None
+    basis_fingerprint: str | None = None
+    aux_basis_fingerprint: str | None = None
+    geometry_basis_fingerprint: str | None = None
+    electronic_embedding_fingerprint: str | None = None
+    core_hamiltonian_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         converged = _require_bool(self.converged, "converged")
@@ -412,8 +436,33 @@ class UHFResult:
         object.__setattr__(self, "spin_contamination", spin_contamination)
         object.__setattr__(self, "multiplicity", multiplicity)
         object.__setattr__(self, "max_diis_error", max_diis_error)
+        geom_fp = _validate_optional_fingerprint(
+            self.geometry_fingerprint, "geometry_fingerprint"
+        )
+        basis_fp = _validate_optional_fingerprint(
+            self.basis_fingerprint, "basis_fingerprint"
+        )
+        aux_fp = _validate_optional_fingerprint(
+            self.aux_basis_fingerprint, "aux_basis_fingerprint"
+        )
+        geom_basis_fp = _validate_optional_fingerprint(
+            self.geometry_basis_fingerprint, "geometry_basis_fingerprint"
+        )
+        emb_fp = _validate_optional_fingerprint(
+            self.electronic_embedding_fingerprint, "electronic_embedding_fingerprint"
+        )
+        hcore_fp = _validate_optional_fingerprint(
+            self.core_hamiltonian_fingerprint, "core_hamiltonian_fingerprint"
+        )
+
         object.__setattr__(self, "backend_used", self.backend_used)
         object.__setattr__(self, "gemm_info", self.gemm_info)
+        object.__setattr__(self, "geometry_fingerprint", geom_fp)
+        object.__setattr__(self, "basis_fingerprint", basis_fp)
+        object.__setattr__(self, "aux_basis_fingerprint", aux_fp)
+        object.__setattr__(self, "geometry_basis_fingerprint", geom_basis_fp)
+        object.__setattr__(self, "electronic_embedding_fingerprint", emb_fp)
+        object.__setattr__(self, "core_hamiltonian_fingerprint", hcore_fp)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `UHFResult` instances by exact value equality."""
@@ -436,6 +485,12 @@ class UHFResult:
             and self.max_diis_error == other.max_diis_error
             and self.backend_used == other.backend_used
             and self.gemm_info == other.gemm_info
+            and self.geometry_fingerprint == other.geometry_fingerprint
+            and self.basis_fingerprint == other.basis_fingerprint
+            and self.aux_basis_fingerprint == other.aux_basis_fingerprint
+            and self.geometry_basis_fingerprint == other.geometry_basis_fingerprint
+            and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
+            and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -1944,6 +1999,23 @@ def run_uhf(
         n_beta,
     )
 
+    geom_fp = getattr(integrals, "geometry_fingerprint", None)
+    basis_fp = getattr(integrals, "basis_fingerprint", None)
+    aux_fp = getattr(integrals, "aux_basis_fingerprint", None)
+    geom_basis_fp = getattr(integrals, "geometry_basis_fingerprint", None)
+    emb_fp = getattr(integrals, "electronic_embedding_fingerprint", None)
+    if emb_fp is None:
+        emb_fp = compute_electronic_embedding_fingerprint(
+            getattr(integrals, "point_charges", None)
+        )
+    hcore_fp = getattr(integrals, "core_hamiltonian_fingerprint", None)
+    if hcore_fp is None:
+        hcore_fp = compute_core_hamiltonian_fingerprint(
+            integrals.overlap,
+            integrals.kinetic,
+            integrals.nuclear,
+        )
+
     return UHFResult(
         converged=converged,
         iterations=iterations,
@@ -1969,6 +2041,12 @@ def run_uhf(
         max_diis_error=max_err,
         backend_used="cpu" if automatic and not gemm_infos else cfg.backend,
         gemm_info=tuple(gemm_infos),
+        geometry_fingerprint=geom_fp,
+        basis_fingerprint=basis_fp,
+        aux_basis_fingerprint=aux_fp,
+        geometry_basis_fingerprint=geom_basis_fp,
+        electronic_embedding_fingerprint=emb_fp,
+        core_hamiltonian_fingerprint=hcore_fp,
     )
 
 

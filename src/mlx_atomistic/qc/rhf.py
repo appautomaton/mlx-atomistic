@@ -25,6 +25,10 @@ from mlx_atomistic.qc._ump2_metal import (
     _gpu_gemm_fp32_nt,
     _gpu_syrk_df,
 )
+from mlx_atomistic.qc._validation import (
+    compute_core_hamiltonian_fingerprint,
+    compute_electronic_embedding_fingerprint,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
@@ -181,6 +185,19 @@ class RHFResult:
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from the Fock builds.
         max_diis_error: Maximum absolute entry of the final orbital gradient.
+        geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
+            geometry used for SCF.
+        basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis
+            used for SCF.
+        aux_basis_fingerprint: Optional SHA-256 fingerprint of the SCF
+            auxiliary basis.
+        geometry_basis_fingerprint: Optional SHA-256 fingerprint binding
+            molecular geometry and orbital basis.
+        electronic_embedding_fingerprint: Optional SHA-256 fingerprint
+            capturing the electronic point-charge field independent of
+            ``include_nuc_mm``.
+        core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding the
+            one-electron overlap, kinetic, and nuclear attraction matrices.
     """
 
     converged: bool
@@ -198,6 +215,12 @@ class RHFResult:
     backend_used: RHFResolvedBackend
     gemm_info: tuple[GemmInfo, ...]
     max_diis_error: float
+    geometry_fingerprint: str | None = None
+    basis_fingerprint: str | None = None
+    aux_basis_fingerprint: str | None = None
+    geometry_basis_fingerprint: str | None = None
+    electronic_embedding_fingerprint: str | None = None
+    core_hamiltonian_fingerprint: str | None = None
 
 
 def _build_exchange_half(
@@ -892,6 +915,22 @@ def run_rhf(
     # Keep e_elec and e_tot from the consistent (density, fock(density)) pair so
     # the returned energy stays variationally accurate to second order.
     eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    geom_fp = getattr(integrals, "geometry_fingerprint", None)
+    basis_fp = getattr(integrals, "basis_fingerprint", None)
+    aux_fp = getattr(integrals, "aux_basis_fingerprint", None)
+    geom_basis_fp = getattr(integrals, "geometry_basis_fingerprint", None)
+    emb_fp = getattr(integrals, "electronic_embedding_fingerprint", None)
+    if emb_fp is None:
+        emb_fp = compute_electronic_embedding_fingerprint(
+            getattr(integrals, "point_charges", None)
+        )
+    hcore_fp = getattr(integrals, "core_hamiltonian_fingerprint", None)
+    if hcore_fp is None:
+        hcore_fp = compute_core_hamiltonian_fingerprint(
+            integrals.overlap,
+            integrals.kinetic,
+            integrals.nuclear,
+        )
     return RHFResult(
         converged=converged,
         iterations=iterations,
@@ -908,6 +947,12 @@ def run_rhf(
         backend_used="cpu" if automatic and not gemm_infos else cfg.backend,
         gemm_info=tuple(gemm_infos),
         max_diis_error=max_err,
+        geometry_fingerprint=geom_fp,
+        basis_fingerprint=basis_fp,
+        aux_basis_fingerprint=aux_fp,
+        geometry_basis_fingerprint=geom_basis_fp,
+        electronic_embedding_fingerprint=emb_fp,
+        core_hamiltonian_fingerprint=hcore_fp,
     )
 
 

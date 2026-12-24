@@ -22,6 +22,14 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._mp2_metal import contract_ri_b_metal
+from mlx_atomistic.qc._validation import (
+    _validate_optional_fingerprint,
+    compute_basis_fingerprint,
+    compute_core_hamiltonian_fingerprint,
+    compute_electronic_embedding_fingerprint,
+    compute_geometry_basis_fingerprint,
+    compute_geometry_fingerprint,
+)
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import (
     PointChargeField,
@@ -468,6 +476,20 @@ class RIIntegrals:
         eri_precision: Precision used when evaluating the three-center ERIs
             that formed ``b_tensor`` (``"fp64"`` or ``"fp32"``). Defaults to
             ``"fp64"``.
+        geometry_fingerprint: Optional SHA-256 fingerprint binding nuclear
+            species and coordinates in Bohr.
+        basis_fingerprint: Optional SHA-256 fingerprint binding the orbital
+            basis shells.
+        aux_basis_fingerprint: Optional SHA-256 fingerprint binding the SCF
+            auxiliary basis shells.
+        aux_basis_mp2_fingerprint: Optional SHA-256 fingerprint binding a
+            distinct MP2 auxiliary basis when ``b_tensor_mp2`` is populated.
+        geometry_basis_fingerprint: Optional SHA-256 fingerprint binding
+            molecular geometry and orbital basis together.
+        electronic_embedding_fingerprint: SHA-256 fingerprint capturing the
+            electronic point-charge field independent of ``include_nuc_mm``.
+        core_hamiltonian_fingerprint: SHA-256 fingerprint binding the
+            one-electron overlap, kinetic, and nuclear attraction matrices.
     """
 
     overlap: np.ndarray
@@ -479,6 +501,13 @@ class RIIntegrals:
     b_tensor_mp2: np.ndarray | None = None
     point_charges: PointChargeField | None = None
     eri_precision: Literal["fp64", "fp32"] = "fp64"
+    geometry_fingerprint: str | None = None
+    basis_fingerprint: str | None = None
+    aux_basis_fingerprint: str | None = None
+    aux_basis_mp2_fingerprint: str | None = None
+    geometry_basis_fingerprint: str | None = None
+    electronic_embedding_fingerprint: str | None = None
+    core_hamiltonian_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         if self.point_charges is not None and not isinstance(
@@ -528,6 +557,24 @@ class RIIntegrals:
             _symmetrize_tensor_inplace(b_mp2)
             b_mp2.setflags(write=False)
 
+        geom_fp = _validate_optional_fingerprint(
+            self.geometry_fingerprint, "geometry_fingerprint"
+        )
+        basis_fp = _validate_optional_fingerprint(
+            self.basis_fingerprint, "basis_fingerprint"
+        )
+        aux_fp = _validate_optional_fingerprint(
+            self.aux_basis_fingerprint, "aux_basis_fingerprint"
+        )
+        aux_mp2_fp = _validate_optional_fingerprint(
+            self.aux_basis_mp2_fingerprint, "aux_basis_mp2_fingerprint"
+        )
+        geom_basis_fp = _validate_optional_fingerprint(
+            self.geometry_basis_fingerprint, "geometry_basis_fingerprint"
+        )
+        emb_fp = compute_electronic_embedding_fingerprint(self.point_charges)
+        hcore_fp = compute_core_hamiltonian_fingerprint(overlap, kinetic, nuclear)
+
         object.__setattr__(self, "overlap", overlap)
         object.__setattr__(self, "kinetic", kinetic)
         object.__setattr__(self, "nuclear", nuclear)
@@ -537,6 +584,13 @@ class RIIntegrals:
         object.__setattr__(self, "b_tensor_mp2", b_mp2)
         object.__setattr__(self, "point_charges", self.point_charges)
         object.__setattr__(self, "eri_precision", self.eri_precision)
+        object.__setattr__(self, "geometry_fingerprint", geom_fp)
+        object.__setattr__(self, "basis_fingerprint", basis_fp)
+        object.__setattr__(self, "aux_basis_fingerprint", aux_fp)
+        object.__setattr__(self, "aux_basis_mp2_fingerprint", aux_mp2_fp)
+        object.__setattr__(self, "geometry_basis_fingerprint", geom_basis_fp)
+        object.__setattr__(self, "electronic_embedding_fingerprint", emb_fp)
+        object.__setattr__(self, "core_hamiltonian_fingerprint", hcore_fp)
 
     @property
     def has_point_charges(self) -> bool:
@@ -651,6 +705,9 @@ class RIIntegrals:
             b_tensor_mp2 = build_ri_b_tensor(metric_2c_mp2, eri_3c_mp2, lindep=lindep)
             b_tensor_mp2.setflags(write=False)
 
+        emb_fp = compute_electronic_embedding_fingerprint(point_charges)
+        hcore_fp = compute_core_hamiltonian_fingerprint(ovlp, kin, nuc)
+
         instance = object.__new__(cls)
         object.__setattr__(instance, "overlap", ovlp)
         object.__setattr__(instance, "kinetic", kin)
@@ -661,6 +718,13 @@ class RIIntegrals:
         object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
         object.__setattr__(instance, "point_charges", point_charges)
         object.__setattr__(instance, "eri_precision", eri_precision)
+        object.__setattr__(instance, "geometry_fingerprint", None)
+        object.__setattr__(instance, "basis_fingerprint", None)
+        object.__setattr__(instance, "aux_basis_fingerprint", None)
+        object.__setattr__(instance, "aux_basis_mp2_fingerprint", None)
+        object.__setattr__(instance, "geometry_basis_fingerprint", None)
+        object.__setattr__(instance, "electronic_embedding_fingerprint", emb_fp)
+        object.__setattr__(instance, "core_hamiltonian_fingerprint", hcore_fp)
         return instance
 
 
@@ -1092,6 +1156,18 @@ def build_ri_integrals(
     actual_eri_precision: Literal["fp64", "fp32"] = (
         "fp32" if (used_fp32_scf or used_fp32_mp2) else "fp64"
     )
+    geom_fp = compute_geometry_fingerprint(system)
+    basis_fp = compute_basis_fingerprint(orb_basis)
+    aux_fp = compute_basis_fingerprint(scf_aux)
+    aux_mp2_fp = (
+        compute_basis_fingerprint(mp2_aux)
+        if b_tensor_mp2 is not None and mp2_aux is not None
+        else None
+    )
+    geom_basis_fp = compute_geometry_basis_fingerprint(system, orb_basis)
+    emb_fp = compute_electronic_embedding_fingerprint(point_charges)
+    hcore_fp = compute_core_hamiltonian_fingerprint(ovlp, kin, nuc)
+
     instance = object.__new__(RIIntegrals)
     object.__setattr__(instance, "overlap", ovlp)
     object.__setattr__(instance, "kinetic", kin)
@@ -1102,4 +1178,11 @@ def build_ri_integrals(
     object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
     object.__setattr__(instance, "point_charges", point_charges)
     object.__setattr__(instance, "eri_precision", actual_eri_precision)
+    object.__setattr__(instance, "geometry_fingerprint", geom_fp)
+    object.__setattr__(instance, "basis_fingerprint", basis_fp)
+    object.__setattr__(instance, "aux_basis_fingerprint", aux_fp)
+    object.__setattr__(instance, "aux_basis_mp2_fingerprint", aux_mp2_fp)
+    object.__setattr__(instance, "geometry_basis_fingerprint", geom_basis_fp)
+    object.__setattr__(instance, "electronic_embedding_fingerprint", emb_fp)
+    object.__setattr__(instance, "core_hamiltonian_fingerprint", hcore_fp)
     return instance

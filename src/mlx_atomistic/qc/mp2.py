@@ -29,6 +29,10 @@ from mlx_atomistic.qc._mp2_metal import (
     run_rimp2_ozaki_metal,
 )
 from mlx_atomistic.qc._ump2_metal import _build_spin_b_iap_metal
+from mlx_atomistic.qc._validation import (
+    validate_scf_identity,
+    validate_scf_integrals_pair,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
@@ -346,15 +350,20 @@ def _run_rimp2_impl(
         msg = "rhf orbital arrays must contain only finite values"
         raise ValueError(msg)
 
-    if cfg.frozen_core:
-        if system is None:
-            msg = "system must be provided when frozen_core=True"
+    if system is not None:
+        if not isinstance(system, MolecularSystem):
+            msg = f"system must be a MolecularSystem, got {type(system).__name__}"
             raise ValueError(msg)
         if system.n_electrons != 2 * n_occ:
             msg = (
                 f"system.n_electrons ({system.n_electrons}) does not match "
                 f"2 * rhf.n_occ ({2 * n_occ})"
             )
+            raise ValueError(msg)
+
+    if cfg.frozen_core:
+        if system is None:
+            msg = "system must be provided when frozen_core=True"
             raise ValueError(msg)
         n_frozen = sum(_CHEMCORE_ORBITALS[z] for z in system.atomic_numbers)
     else:
@@ -365,6 +374,22 @@ def _run_rimp2_impl(
         raise ValueError(msg)
 
     resolved_b, symmetrize_chunks = _resolve_b_tensor(integrals, b_tensor, n_ao, n_occ)
+    if integrals is not None:
+        validate_scf_integrals_pair(
+            rhf,
+            integrals,
+            system=system,
+            check_embedding=False,
+            check_aux_basis=False,
+            context="rhf",
+        )
+    elif system is not None:
+        validate_scf_identity(
+            rhf,
+            system=system,
+            check_embedding=False,
+            context="rhf",
+        )
     n_aux = int(resolved_b.shape[0])
     n_occ_active = n_occ - n_frozen
     n_virt = n_mo - n_occ
