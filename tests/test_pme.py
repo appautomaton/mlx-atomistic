@@ -745,7 +745,7 @@ def test_pme_config_rejects_non_finite_public_values(kwargs, message):
         PMEConfig(**kwargs)
 
 
-def test_pme_fails_closed_for_triclinic_cells():
+def test_pme_supports_triclinic_cells_and_enforces_perpendicular_heights():
     cell = Cell.triclinic(
         [
             [12.0, 0.0, 0.0],
@@ -753,11 +753,19 @@ def test_pme_fails_closed_for_triclinic_cells():
             [0.0, 0.0, 12.0],
         ]
     )
+    config = PMEConfig(mesh_shape=(16, 16, 16), alpha=0.35, real_cutoff=5.0, assignment_order=4)
+    energy, forces, components = pme_coulomb_energy_forces(
+        _positions(),
+        _charges(),
+        cell,
+        config=config,
+    )
+    report = pme_direct_space_policy_report(cell, config=config)
 
-    with pytest.raises(ValueError, match="triclinic"):
-        pme_coulomb_energy_forces(_positions(), _charges(), cell)
-    with pytest.raises(ValueError, match="triclinic"):
-        pme_direct_space_policy_report(cell)
+    assert np.isfinite(float(np.asarray(energy)))
+    assert np.all(np.isfinite(np.asarray(forces)))
+    assert components["diagnostics"].volume == pytest.approx(float(np.asarray(cell.volume)))
+    assert report["minimum_image_safe"] is True
 
 
 def test_pme_readiness_report_accepts_mlx_fft_backend_for_production():
@@ -794,7 +802,7 @@ def test_pme_readiness_report_accepts_mlx_fft_backend_for_production():
     assert report["checks"]["explicit_exceptions"] is True
     assert report["blockers"] == ()
     assert report["virial"] == {
-        "status": "analytic_diagonal_cell_strain",
+        "status": "analytic_full_3x3_cell_strain",
         "support_level": "analytic",
         "analytic_supported": True,
         "production_pressure_ready": True,
@@ -1270,9 +1278,9 @@ def test_pme_readiness_admits_94k_atoms_and_maximum_validated_mesh():
         (
             4,
             (16, 16, 16),
-            np.asarray([[12.0, 0.0, 0.0], [1.0, 12.0, 0.0], [0.0, 0.0, 12.0]]),
+            np.asarray([[12.0, 0.0, 0.0], [12.0, 0.0, 0.0], [0.0, 0.0, 12.0]]),
             5.0,
-            "cell_shape:orthorhombic_required",
+            "cell_shape:invertible_positive_determinant_required",
         ),
         (4, (16, 16, 16), None, 7.0, "pme_cutoff:exceeds_half_minimum_box_length"),
     ],

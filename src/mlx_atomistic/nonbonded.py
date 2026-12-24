@@ -10,7 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.neighbors import DEFAULT_LARGE_SYSTEM_NEIGHBOR_BACKEND
 from mlx_atomistic.topology import Topology
 
@@ -204,12 +204,57 @@ def molecularly_strained_positions(
     # Expand centers before applying strain so differentiation with respect
     # to the cell does not scatter per-atom gradients back to a shared center.
     centers = _MoleculeReduction.from_ids(ids, dtype=positions.dtype).centers_by_atom(positions)
-    if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
+    if source_cell._from_1d and target_cell._from_1d:
         target_centers = centers * (target_cell.lengths / source_cell.lengths)
     else:
         fractional_centers = source_cell.fractional_coordinates(centers)
         target_centers = target_cell.cartesian_coordinates(fractional_centers)
     return positions + (target_centers - centers)
+
+
+def full_strain_virial(
+    positions: mx.array,
+    cell: Cell,
+    energy_function: Callable[[mx.array, Cell], mx.array],
+    *,
+    masses: mx.array | None,
+    molecule_ids: object | None,
+) -> mx.array:
+    """Differentiate one MLX energy graph with respect to a full 3x3 cell strain.
+
+    Applies homogeneous strain ``H -> H (I + eps)`` with molecularly strained
+    coordinates and returns ``-dU/d_eps`` with shape ``(3, 3)``.
+
+    Args:
+        positions: Particle coordinates, shape ``(n_particles, 3)``.
+        cell: Source orthorhombic or triclinic cell.
+        energy_function: Scalar energy callable accepting strained coordinates
+            and the corresponding strained cell.
+        masses: Optional per-particle masses for molecular centers.
+        molecule_ids: Optional contiguous per-particle molecule identifiers.
+
+    Returns:
+        The full ``(3, 3)`` configurational virial tensor ``-dU/d_eps``.
+    """
+
+    positions = as_mx_array(positions)
+    source_matrix = cell.matrix
+
+    def strained_energy(strain: mx.array) -> mx.array:
+        target_cell = Cell(source_matrix + _matmul_3x3(source_matrix, strain))
+        target_positions = molecularly_strained_positions(
+            positions,
+            source_cell=cell,
+            target_cell=target_cell,
+            masses=masses,
+            molecule_ids=molecule_ids,
+        )
+        return energy_function(target_positions, target_cell)
+
+    gradient = mx.grad(strained_energy)(
+        mx.zeros((3, 3), dtype=positions.dtype),
+    )
+    return -gradient
 
 
 def diagonal_strain_virial(

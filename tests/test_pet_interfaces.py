@@ -421,17 +421,20 @@ def test_md_virial_matches_the_oracle_and_the_energy(weights, molecules):
     *_, expected = central_differences(energy, (3, 3), limits.INTERFACE_STRAIN_STEPS)
     assert largest(whole, expected) <= limits.P5_RELATIVE * np.abs(expected).max()
 
-    # The pressure code keeps the diagonal and rounds it to FP32. It must change nothing else.
+    # The pressure code preserves the full 3x3 analytic virial rounded to FP32.
     points = mx.array(positions, dtype=mx.float32)
     _, forces = term.energy_forces(points, box)
     options = {"cell": box, "pairs": None, "molecule_ids": molecules}
     found = configurational_virial_tensor(
         points, forces, (term,), virial_mode="analytic", **options
     )
-    np.testing.assert_array_equal(np.array(found), np.diag(np.diag(whole)).astype(np.float32))
-    # Its own finite differences strain FP32 positions, so they are only a rough check.
+    np.testing.assert_array_equal(np.array(found), whole.astype(np.float32))
+    # The diagonal finite-difference oracle strains FP32 positions for a diagonal sanity check.
     rough = finite_difference_configurational_virial_oracle(points, forces, (term,), **options)
-    assert largest(np.array(rough), np.array(found)) <= 1e-3 * np.abs(np.diag(whole)).max()
+    assert (
+        largest(np.diag(np.array(rough)), np.diag(np.array(found)))
+        <= 1e-3 * np.abs(np.diag(whole)).max()
+    )
 
 
 def test_md_diagnostics_need_one_model_evaluation(weights, monkeypatch):

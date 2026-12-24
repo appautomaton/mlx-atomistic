@@ -113,14 +113,16 @@ def test_pme_reciprocal_grids_reuses_execution_plan_and_validates_inputs():
         pme_coulomb_reciprocal_grids(positions, charges[:-1], cell, config)
     with pytest.raises(ValueError, match="neutral"):
         pme_coulomb_reciprocal_grids(positions, charges + 0.1, cell, config)
-    with pytest.raises(ValueError, match="orthorhombic"):
-        triclinic = Cell(
-            np.array(
-                [[12.0, 0.0, 0.0], [1.0, 12.0, 0.0], [0.0, 0.0, 12.0]],
-                dtype=np.float32,
-            )
+    triclinic = Cell(
+        np.array(
+            [[12.0, 0.0, 0.0], [1.0, 12.0, 0.0], [0.0, 0.0, 12.0]],
+            dtype=np.float32,
         )
-        pme_coulomb_reciprocal_grids(positions, charges, triclinic, config)
+    )
+    tri_grids = pme_coulomb_reciprocal_grids(positions, charges, triclinic, config)
+    mx.eval(tri_grids.potential_grid)
+    assert tri_grids.potential_grid.shape == config.mesh_shape
+    assert np.all(np.isfinite(np.asarray(tri_grids.potential_grid)))
     with pytest.raises(TypeError, match="PMEConfig"):
         pme_coulomb_reciprocal_grids(positions, charges, cell, "not-a-config")  # type: ignore[arg-type]
 

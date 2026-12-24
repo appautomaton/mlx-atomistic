@@ -981,9 +981,12 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
     float coulomb_energy_value = 0.0f;
 #endif
 #ifdef MLX_ATOMISTIC_VIRIAL
-    float virial_x = 0.0f;
-    float virial_y = 0.0f;
-    float virial_z = 0.0f;
+    float virial_xx = 0.0f;
+    float virial_yy = 0.0f;
+    float virial_zz = 0.0f;
+    float virial_xy = 0.0f;
+    float virial_xz = 0.0f;
+    float virial_yz = 0.0f;
 #endif
     if (r2 > 0.0f && r2 < params[0]) {
 #ifdef MLX_ATOMISTIC_PREPARED_INVARIANTS
@@ -1093,9 +1096,12 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
         float fy = scalar * dy;
         float fz = scalar * dz;
 #ifdef MLX_ATOMISTIC_VIRIAL
-        virial_x = dx * fx;
-        virial_y = dy * fy;
-        virial_z = dz * fz;
+        virial_xx = dx * fx;
+        virial_yy = dy * fy;
+        virial_zz = dz * fz;
+        virial_xy = dx * fy;
+        virial_xz = dx * fz;
+        virial_yz = dy * fz;
 #endif
 #ifdef MLX_ATOMISTIC_PAIRS_PER_WORKER
         if (accumulated_i != i) {
@@ -1133,13 +1139,22 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
 #endif
 #ifdef MLX_ATOMISTIC_VIRIAL
     atomic_store_explicit(
-        &pair_virial[3 * t + 0], virial_x, memory_order_relaxed
+        &pair_virial[6 * t + 0], virial_xx, memory_order_relaxed
     );
     atomic_store_explicit(
-        &pair_virial[3 * t + 1], virial_y, memory_order_relaxed
+        &pair_virial[6 * t + 1], virial_yy, memory_order_relaxed
     );
     atomic_store_explicit(
-        &pair_virial[3 * t + 2], virial_z, memory_order_relaxed
+        &pair_virial[6 * t + 2], virial_zz, memory_order_relaxed
+    );
+    atomic_store_explicit(
+        &pair_virial[6 * t + 3], virial_xy, memory_order_relaxed
+    );
+    atomic_store_explicit(
+        &pair_virial[6 * t + 4], virial_xz, memory_order_relaxed
+    );
+    atomic_store_explicit(
+        &pair_virial[6 * t + 5], virial_yz, memory_order_relaxed
     );
 #endif
 #ifdef MLX_ATOMISTIC_PAIRS_PER_WORKER
@@ -4069,93 +4084,112 @@ _PME_CUTOFF_CORRECTION_VIRIAL_SOURCE = r"""
     float qij = charges[i] * charges[j];
     float strain_epsilon = params[2];
 
-    for (int axis = 0; axis < 3; axis++) {
-        float3 strained_displacement[2];
-        float lj_pair_energy[2] = {0.0f, 0.0f};
-        float coulomb_boundary_energy[2] = {0.0f, 0.0f};
-        for (int sign_index = 0; sign_index < 2; sign_index++) {
-            float signed_epsilon = (
-                sign_index == 0 ? strain_epsilon : -strain_epsilon
-            );
-            float slx = lx * (axis == 0 ? 1.0f + signed_epsilon : 1.0f);
-            float sly = ly * (axis == 1 ? 1.0f + signed_epsilon : 1.0f);
-            float slz = lz * (axis == 2 ? 1.0f + signed_epsilon : 1.0f);
-            float sdx = raw_dx + (
-                axis == 0 ? signed_epsilon * center_dx : 0.0f
-            );
-            float sdy = raw_dy + (
-                axis == 1 ? signed_epsilon * center_dy : 0.0f
-            );
-            float sdz = raw_dz + (
-                axis == 2 ? signed_epsilon * center_dz : 0.0f
-            );
-            sdx -= slx * rint(sdx / slx);
-            sdy -= sly * rint(sdy / sly);
-            sdz -= slz * rint(sdz / slz);
-            strained_displacement[sign_index] = float3(sdx, sdy, sdz);
-            float r2 = sdx * sdx + sdy * sdy + sdz * sdz;
-            bool strained_cutoff = r2 > 0.0f && r2 < params[0];
-            float safe_r2 = (
-                strained_cutoff || base_cutoff ? r2 : 1.0f
-            );
-            if (params[5] > 0.5f && strained_cutoff && lj_scale != 0.0f) {
-                float sigma2_over_r2 =
-                    sigma_ij * sigma_ij / safe_r2;
-                float inv_r6 =
-                    sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2;
-                lj_pair_energy[sign_index] = (
-                    4.0f
-                    * epsilon_ij
-                    * (inv_r6 * inv_r6 - inv_r6)
-                    * lj_scale
+    float raw_d[3] = {raw_dx, raw_dy, raw_dz};
+    float center_d[3] = {center_dx, center_dy, center_dz};
+    float box_l[3] = {lx, ly, lz};
+
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+            float3 strained_displacement[2];
+            float lj_pair_energy[2] = {0.0f, 0.0f};
+            float coulomb_boundary_energy[2] = {0.0f, 0.0f};
+            for (int sign_index = 0; sign_index < 2; sign_index++) {
+                float signed_epsilon = (
+                    sign_index == 0 ? strain_epsilon : -strain_epsilon
                 );
+                float sd[3] = {raw_d[0], raw_d[1], raw_d[2]};
+                sd[b] += signed_epsilon * center_d[a];
+                if (a == b) {
+                    float sl[3] = {box_l[0], box_l[1], box_l[2]};
+                    sl[a] = box_l[a] * (1.0f + signed_epsilon);
+                    sd[0] -= sl[0] * rint(sd[0] / sl[0]);
+                    sd[1] -= sl[1] * rint(sd[1] / sl[1]);
+                    sd[2] -= sl[2] * rint(sd[2] / sl[2]);
+                } else {
+                    float frac[3] = {
+                        sd[0] / box_l[0],
+                        sd[1] / box_l[1],
+                        sd[2] / box_l[2],
+                    };
+                    frac[b] = (sd[b] - signed_epsilon * sd[a]) / box_l[b];
+                    float img[3] = {
+                        rint(frac[0]),
+                        rint(frac[1]),
+                        rint(frac[2]),
+                    };
+                    sd[0] -= img[0] * box_l[0];
+                    sd[1] -= img[1] * box_l[1];
+                    sd[2] -= img[2] * box_l[2];
+                    sd[b] -= signed_epsilon * img[a] * box_l[a];
+                }
+                float sdx = sd[0];
+                float sdy = sd[1];
+                float sdz = sd[2];
+                strained_displacement[sign_index] = float3(sdx, sdy, sdz);
+                float r2 = sdx * sdx + sdy * sdy + sdz * sdz;
+                bool strained_cutoff = r2 > 0.0f && r2 < params[0];
+                float safe_r2 = (
+                    strained_cutoff || base_cutoff ? r2 : 1.0f
+                );
+                if (params[5] > 0.5f && strained_cutoff && lj_scale != 0.0f) {
+                    float sigma2_over_r2 =
+                        sigma_ij * sigma_ij / safe_r2;
+                    float inv_r6 =
+                        sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2;
+                    lj_pair_energy[sign_index] = (
+                        4.0f
+                        * epsilon_ij
+                        * (inv_r6 * inv_r6 - inv_r6)
+                        * lj_scale
+                    );
+                }
+                if (params[6] > 0.5f) {
+                    float distance = sqrt(safe_r2);
+                    float mask_delta = (
+                        (strained_cutoff ? 1.0f : 0.0f)
+                        - (base_cutoff ? 1.0f : 0.0f)
+                    );
+                    coulomb_boundary_energy[sign_index] = (
+                        mask_delta
+                        * params[3]
+                        * qij
+                        * (1.0f - mlx_atomistic_erf(params[4] * distance))
+                        / distance
+                    );
+                }
+            }
+            float correction = 0.0f;
+            if (params[5] > 0.5f) {
+                float finite_strain_lj_virial = -(
+                    lj_pair_energy[0] - lj_pair_energy[1]
+                ) / (2.0f * strain_epsilon);
+                float3 displacement_derivative = (
+                    strained_displacement[0] - strained_displacement[1]
+                ) / (2.0f * strain_epsilon);
+                float distance_derivative = (
+                    dx * displacement_derivative.x
+                    + dy * displacement_derivative.y
+                    + dz * displacement_derivative.z
+                ) / base_distance;
+                float local_lj_virial = base_lj ? (
+                    -base_d_energy_d_distance
+                    * distance_derivative
+                    * lj_scale
+                ) : 0.0f;
+                correction += finite_strain_lj_virial - local_lj_virial;
             }
             if (params[6] > 0.5f) {
-                float distance = sqrt(safe_r2);
-                float mask_delta = (
-                    (strained_cutoff ? 1.0f : 0.0f)
-                    - (base_cutoff ? 1.0f : 0.0f)
-                );
-                coulomb_boundary_energy[sign_index] = (
-                    mask_delta
-                    * params[3]
-                    * qij
-                    * (1.0f - mlx_atomistic_erf(params[4] * distance))
-                    / distance
-                );
+                correction -= (
+                    coulomb_boundary_energy[0]
+                    - coulomb_boundary_energy[1]
+                ) / (2.0f * strain_epsilon);
             }
+            atomic_store_explicit(
+                &pair_correction[9 * t + 3 * a + b],
+                correction,
+                memory_order_relaxed
+            );
         }
-        float correction = 0.0f;
-        if (params[5] > 0.5f) {
-            float finite_strain_lj_virial = -(
-                lj_pair_energy[0] - lj_pair_energy[1]
-            ) / (2.0f * strain_epsilon);
-            float3 displacement_derivative = (
-                strained_displacement[0] - strained_displacement[1]
-            ) / (2.0f * strain_epsilon);
-            float distance_derivative = (
-                dx * displacement_derivative.x
-                + dy * displacement_derivative.y
-                + dz * displacement_derivative.z
-            ) / base_distance;
-            float local_lj_virial = base_lj ? (
-                -base_d_energy_d_distance
-                * distance_derivative
-                * lj_scale
-            ) : 0.0f;
-            correction += finite_strain_lj_virial - local_lj_virial;
-        }
-        if (params[6] > 0.5f) {
-            correction -= (
-                coulomb_boundary_energy[0]
-                - coulomb_boundary_energy[1]
-            ) / (2.0f * strain_epsilon);
-        }
-        atomic_store_explicit(
-            &pair_correction[3 * t + axis],
-            correction,
-            memory_order_relaxed
-        );
     }
 """
 
@@ -9822,7 +9856,7 @@ def fused_parameterized_pme_direct_components_virial(
     coulomb_constant: float,
     alpha: float,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
-    """Evaluate direct components, forces, and atomic diagonal virial.
+    """Evaluate direct components, forces, and full 3x3 atomic virial.
 
     Args:
         positions: Atomic coordinates with shape ``(n_atoms, 3)``.
@@ -9831,7 +9865,7 @@ def fused_parameterized_pme_direct_components_virial(
         sigma: Per-atom LJ sigma values.
         epsilon: Per-atom LJ epsilon values.
         charges: Per-atom partial charges.
-        lj_scales: One aligned LJ scale per candidate; zero excludes LJ only.
+        lj_scales: One aligned LJ scale per candidate. Zero excludes LJ only.
         cutoff: Shared finite LJ and PME real-space cutoff.
         shift: Whether to subtract each LJ pair's cutoff energy.
         switch_distance: Optional start of the smooth LJ potential switch.
@@ -9840,7 +9874,7 @@ def fused_parameterized_pme_direct_components_virial(
 
     Returns:
         Combined energy, forces, LJ energy, direct Coulomb energy, and the
-        three diagonal atomic-virial components.
+        symmetric ``(3, 3)`` atomic virial tensor.
 
     Raises:
         ValueError: If the cutoff, alpha, or aligned scale count is invalid.
@@ -9861,7 +9895,7 @@ def fused_parameterized_pme_direct_components_virial(
             mx.zeros_like(positions),
             zero,
             zero,
-            mx.zeros((3,), dtype=mx.float32),
+            mx.zeros((3, 3), dtype=mx.float32),
         )
     if cutoff is None or cutoff <= 0.0:
         msg = "fused_parameterized_pme_direct_components_virial requires a positive cutoff"
@@ -9914,7 +9948,7 @@ def fused_parameterized_pme_direct_components_virial(
                 (n_atoms, 3, 3),
                 (n_pairs,),
                 (n_pairs,),
-                (n_pairs, 3),
+                (n_pairs, 6),
             ],
             output_dtypes=[
                 mx.uint32,
@@ -9930,12 +9964,20 @@ def fused_parameterized_pme_direct_components_virial(
     forces = _fixed_sum_result(forces)
     lj_energy = mx.sum(pair_lj_energy)
     coulomb_energy = mx.sum(pair_coulomb_energy)
+    virial_components = mx.sum(pair_virial, axis=0)
+    virial = mx.stack(
+        [
+            mx.stack([virial_components[0], virial_components[3], virial_components[4]]),
+            mx.stack([virial_components[3], virial_components[1], virial_components[5]]),
+            mx.stack([virial_components[4], virial_components[5], virial_components[2]]),
+        ]
+    )
     return (
         lj_energy + coulomb_energy,
         forces,
         lj_energy,
         coulomb_energy,
-        mx.sum(pair_virial, axis=0),
+        virial,
     )
 
 
@@ -9976,7 +10018,7 @@ def fused_pme_cutoff_correction_virial(
         include_coulomb: Whether to include the PME real-space boundary term.
 
     Returns:
-        A diagonal ``(3, 3)`` cutoff-correction virial tensor.
+        A full ``(3, 3)`` cutoff-correction virial tensor.
 
     Raises:
         ValueError: If shapes or positive scalar parameters are invalid.
@@ -10043,13 +10085,13 @@ def fused_pme_cutoff_correction_virial(
             params,
             npair,
         ],
-        output_shapes=[(pair_count, 3)],
+        output_shapes=[(pair_count, 9)],
         output_dtypes=[mx.float32],
         grid=(pair_count, 1, 1),
         threadgroup=(threads, 1, 1),
         init_value=0.0,
     )
-    return mx.diag(mx.sum(pair_correction, axis=0))
+    return mx.reshape(mx.sum(pair_correction, axis=0), (3, 3))
 
 
 def fused_parameterized_pme_direct_forces(

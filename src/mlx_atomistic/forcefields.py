@@ -32,7 +32,7 @@ from mlx_atomistic.charmm_terms import (
 from mlx_atomistic.charmm_terms import (
     CHARMMUreyBradleyPotential as CHARMMUreyBradleyPotential,
 )
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.custom_force import (
     CustomForcePotential as CustomForcePotential,
 )
@@ -67,10 +67,10 @@ from mlx_atomistic.nonbonded import (
     _MoleculeReduction,
     choose_nonbonded_backend,
     dense_combined_energy_forces,
-    diagonal_strain_virial,
     estimate_dense_nonbonded_bytes,
     ewald_reference_coulomb_energy_forces,
     ewald_reference_coulomb_total_energy_forces,
+    full_strain_virial,
     molecularly_strained_positions,
     normalize_force_scope,
     normalize_molecule_ids,
@@ -78,10 +78,12 @@ from mlx_atomistic.nonbonded import (
 from mlx_atomistic.pme import (
     PMEConfig,
     PMEExecutionPlan,
-    _pme_coulomb_nonreciprocal_strain_energy,
+    _neutralizing_plasma_energy_mx,
     _pme_coulomb_reciprocal_energy_forces_virial,
-    _pme_coulomb_reciprocal_virial,
     _prepared_pme_reciprocal_space_forces,
+    _real_space_energy_forces_virial_with_policy_mx,
+    _resolve_real_cutoff,
+    _validated_plan_cell,
     pme_coulomb_direct_space_energy_forces,
     pme_coulomb_energy_forces,
     pme_coulomb_reciprocal_space_energy_forces,
@@ -329,7 +331,7 @@ class HarmonicBondPotential:
         )
         if zero is not None:
             return zero
-        return diagonal_strain_virial(
+        return full_strain_virial(
             positions,
             cell,
             self.potential_energy,
@@ -467,7 +469,7 @@ class HarmonicAnglePotential:
         )
         if zero is not None:
             return zero
-        return diagonal_strain_virial(
+        return full_strain_virial(
             positions,
             cell,
             self.potential_energy,
@@ -676,7 +678,7 @@ class PeriodicDihedralPotential:
         )
         if zero is not None:
             return zero
-        return diagonal_strain_virial(
+        return full_strain_virial(
             positions,
             cell,
             self.potential_energy,
@@ -1564,7 +1566,7 @@ class NonbondedPotential:
         """Build a compatible fixed-cell PME execution plan for this potential.
 
         Args:
-            cell: Orthorhombic periodic cell to bind.
+            cell: Periodic orthorhombic or triclinic cell to bind.
 
         Returns:
             A materialized plan matching this potential's PME configuration and
@@ -1587,8 +1589,8 @@ class NonbondedPotential:
         """Return a copy explicitly bound to a compatible fixed-cell PME plan.
 
         Args:
-            plan: Existing compatible plan, or an orthorhombic cell from which
-                to build one.
+            plan: Existing compatible plan, or a periodic orthorhombic or
+                triclinic cell from which to build one.
 
         Returns:
             A new potential that reuses the bound plan for every PME scope.
@@ -3270,7 +3272,7 @@ class NonbondedPotential:
         forces = direct_forces + exception_lj_forces + reciprocal_forces + correction_forces
         return lj_energy + coulomb_energy, forces, components
 
-    def _sparse_pme_virial_diagonal(
+    def _sparse_pme_virial_tensor(
         self,
         positions: mx.array,
         cell: Cell,
@@ -3279,7 +3281,7 @@ class NonbondedPotential:
         dispersion_energy: mx.array,
         background_energy: mx.array,
     ) -> mx.array:
-        """Return the molecular strain virial of sparse PME and volume terms.
+        """Return the full 3x3 molecular strain virial of sparse PME and volume terms.
 
         A molecular strain translates each atom with its geometric center.
         The periodic image also scales with the orthorhombic box. Contract
@@ -3287,11 +3289,14 @@ class NonbondedPotential:
         so shared atoms need no reverse-mode scatter on Metal.
         """
 
-        # For U = C / V, the negative derivative along each axis is U.
-        volume_terms = dispersion_energy + background_energy
+        # For U = C / V, the negative derivative with respect to strain is U * I.
+        volume_terms = (dispersion_energy + background_energy) * mx.eye(
+            3,
+            dtype=positions.dtype,
+        )
         pairs = self._sparse_correction_pairs
         if pairs.shape[0] == 0:
-            return mx.broadcast_to(volume_terms, (3,))
+            return volume_terms
 
         left, right = pairs[:, 0], pairs[:, 1]
         separation = positions[left] - positions[right]
@@ -3311,7 +3316,31 @@ class NonbondedPotential:
             + 24.0 * epsilon * (2.0 * lj6 * lj6 - lj6) / safe_r2
         )
         pair_forces = mx.where(r2 > 0.0, scalar, 0.0)[:, None] * displacement
-        return mx.sum(pair_forces * strain_displacement, axis=0) + volume_terms
+        return (
+            mx.sum(strain_displacement[:, :, None] * pair_forces[:, None, :], axis=0)
+            + volume_terms
+        )
+
+    def _sparse_pme_virial_diagonal(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        strain_centers: mx.array,
+        *,
+        dispersion_energy: mx.array,
+        background_energy: mx.array,
+    ) -> mx.array:
+        """Return the diagonal molecular strain virial of sparse PME and volume terms."""
+
+        return mx.diag(
+            self._sparse_pme_virial_tensor(
+                positions,
+                cell,
+                strain_centers,
+                dispersion_energy=dispersion_energy,
+                background_energy=background_energy,
+            )
+        )
 
     def _runtime_energy_forces_with_components_virial(
         self,
@@ -3363,7 +3392,7 @@ class NonbondedPotential:
             direct_forces,
             lj_energy,
             coulomb_real_energy,
-            direct_atomic_diagonal,
+            direct_atomic_virial,
         ) = fused_parameterized_pme_direct_components_virial(
             positions,
             direct_space_pairs,
@@ -3449,23 +3478,29 @@ class NonbondedPotential:
             np.arange(particle_count, dtype=np.int32),
         ):
             strain_centers = positions
-            molecular_correction = mx.zeros((3,), dtype=positions.dtype)
+            molecular_correction = mx.zeros((3, 3), dtype=positions.dtype)
         else:
             reduction = _MoleculeReduction.from_ids(ids, dtype=positions.dtype)
             strain_centers = reduction.centers_by_atom(positions)
+            delta = strain_centers - positions
             molecular_correction = mx.sum(
-                direct_forces * (strain_centers - positions),
+                delta[:, :, None] * direct_forces[:, None, :],
                 axis=0,
             )
 
-        sparse_diagonal = self._sparse_pme_virial_diagonal(
+        direct_virial_tensor = (
+            mx.diag(direct_atomic_virial)
+            if direct_atomic_virial.ndim == 1
+            else direct_atomic_virial
+        )
+        sparse_virial = self._sparse_pme_virial_tensor(
             positions,
             cell,
             strain_centers,
             dispersion_energy=dispersion_energy,
             background_energy=background_energy,
         )
-        local_virial = mx.diag(direct_atomic_diagonal + molecular_correction + sparse_diagonal)
+        local_virial = direct_virial_tensor + molecular_correction + sparse_virial
         strain_pairs = cutoff_strain_pairs
         if strain_pairs is None:
             strain_pairs = self._compact_cutoff_strain_pairs(
@@ -3783,6 +3818,7 @@ class NonbondedPotential:
         if (
             self.electrostatics != "pme"
             or cell is None
+            or not cell.is_orthorhombic
             or self.pme_config is None
             or self.pme_plan is None
         ):
@@ -3897,7 +3933,7 @@ class NonbondedPotential:
     ) -> mx.array:
         """Evaluate recurring PME sparse corrections through one GPU force buffer."""
 
-        if "gpu" not in str(mx.default_device()).lower():
+        if "gpu" not in str(mx.default_device()).lower() or not binding.cell.is_orthorhombic:
             return self._exception_lj_forces(
                 positions,
                 binding.cell,
@@ -3921,8 +3957,10 @@ class NonbondedPotential:
     ) -> _FusedSparsePMECorrectionBinding | None:
         """Expose validated sparse PME inputs to a shared Metal force dispatch."""
 
-        if "gpu" not in str(mx.default_device()).lower() or not isinstance(
-            binding, _NonbondedForceBinding
+        if (
+            "gpu" not in str(mx.default_device()).lower()
+            or not isinstance(binding, _NonbondedForceBinding)
+            or not binding.cell.is_orthorhombic
         ):
             return None
         return _FusedSparsePMECorrectionBinding(
@@ -4499,6 +4537,367 @@ class NonbondedPotential:
         msg = f"PME production direct-space shared pair policy unsupported: {reason}"
         raise ValueError(msg)
 
+    def _regular_lj_components_with_virial(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        pairs: mx.array | NeighborBlocks | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Return regular LJ energy, forces, and atomic 3x3 pair virial."""
+
+        if isinstance(pairs, NeighborBlocks):
+            if pairs.candidate_count == 0:
+                return (
+                    _zero_energy(positions),
+                    mx.zeros_like(positions),
+                    mx.zeros((3, 3), dtype=positions.dtype),
+                )
+            i = pairs.left
+            j = pairs.right
+            displacement = cell.minimum_image(positions[i] - positions[j])
+            topology_mask, lj_scales, _ = self._block_masks_and_scales(pairs)
+            r2 = mx.sum(displacement * displacement, axis=-1)
+            pair_mask = topology_mask & (r2 > 0.0)
+            if self.cutoff is not None:
+                pair_mask = pair_mask & (r2 < self.cutoff * self.cutoff)
+            safe_r2 = mx.where(pair_mask, r2, 1.0)
+            distance = mx.sqrt(safe_r2)
+            sigma_ij, epsilon_ij = self._mixed_block_parameters(i, j)
+            sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
+            inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+            inv_r12 = inv_r6 * inv_r6
+            pair_energy = 4.0 * epsilon_ij * (inv_r12 - inv_r6)
+            if self.lj_shift and self.cutoff is not None:
+                sigma2_over_rc2 = (sigma_ij * sigma_ij) / (self.cutoff * self.cutoff)
+                inv_rc6 = sigma2_over_rc2 * sigma2_over_rc2 * sigma2_over_rc2
+                inv_rc12 = inv_rc6 * inv_rc6
+                pair_energy = pair_energy - 4.0 * epsilon_ij * (inv_rc12 - inv_rc6)
+            switch, switch_derivative = self._switch(distance)
+            unswitched_pair_energy = pair_energy
+            pair_energy = mx.where(pair_mask, pair_energy * switch * lj_scales, 0.0)
+            scalar = (
+                24.0 * epsilon_ij * (2.0 * inv_r12 - inv_r6) / safe_r2 * switch
+                - unswitched_pair_energy * switch_derivative / distance
+            )
+            scalar = mx.where(pair_mask, scalar * lj_scales, 0.0)
+            pair_forces = scalar[..., None] * displacement
+            flat_i = mx.reshape(i, (-1,))
+            flat_j = mx.reshape(j, (-1,))
+            flat_disp = mx.reshape(displacement, (-1, 3))
+            flat_forces = mx.reshape(pair_forces, (-1, 3))
+            forces = mx.zeros_like(positions).at[flat_i].add(flat_forces).at[flat_j].add(
+                -flat_forces
+            )
+            virial = mx.sum(flat_disp[:, :, None] * flat_forces[:, None, :], axis=0)
+            return mx.sum(pair_energy), forces, virial
+
+        pair_indices, lj_scales, _ = self._pairs_and_scales(positions, pairs)
+        if pair_indices.shape[0] == 0:
+            return (
+                _zero_energy(positions),
+                mx.zeros_like(positions),
+                mx.zeros((3, 3), dtype=positions.dtype),
+            )
+        i = pair_indices[:, 0]
+        j = pair_indices[:, 1]
+        displacement = cell.minimum_image(positions[i] - positions[j])
+        r2 = mx.sum(displacement * displacement, axis=-1)
+        pair_mask = r2 > 0.0
+        if self.cutoff is not None:
+            pair_mask = pair_mask & (r2 < self.cutoff * self.cutoff)
+        safe_r2 = mx.where(pair_mask, r2, 1.0)
+        distance = mx.sqrt(safe_r2)
+        sigma_ij, epsilon_ij = self.mixed_pair_parameters(pair_indices)
+        sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
+        inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+        inv_r12 = inv_r6 * inv_r6
+        pair_energy = 4.0 * epsilon_ij * (inv_r12 - inv_r6)
+        if self.lj_shift and self.cutoff is not None:
+            sigma2_over_rc2 = (sigma_ij * sigma_ij) / (self.cutoff * self.cutoff)
+            inv_rc6 = sigma2_over_rc2 * sigma2_over_rc2 * sigma2_over_rc2
+            inv_rc12 = inv_rc6 * inv_rc6
+            pair_energy = pair_energy - 4.0 * epsilon_ij * (inv_rc12 - inv_rc6)
+        switch, switch_derivative = self._switch(distance)
+        unswitched_pair_energy = pair_energy
+        pair_energy = mx.where(pair_mask, pair_energy * switch * lj_scales, 0.0)
+        scalar = (
+            24.0 * epsilon_ij * (2.0 * inv_r12 - inv_r6) / safe_r2 * switch
+            - unswitched_pair_energy * switch_derivative / distance
+        )
+        scalar = mx.where(pair_mask, scalar * lj_scales, 0.0)
+        pair_forces = scalar[:, None] * displacement
+        forces = mx.zeros_like(positions).at[i].add(pair_forces).at[j].add(-pair_forces)
+        virial = mx.sum(displacement[:, :, None] * pair_forces[:, None, :], axis=0)
+        return mx.sum(pair_energy), forces, virial
+
+    def _exception_lj_components_with_virial(
+        self,
+        positions: mx.array,
+        cell: Cell,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Return explicit exception LJ energy, forces, and atomic 3x3 virial."""
+
+        if not self.has_exceptions:
+            return (
+                _zero_energy(positions),
+                mx.zeros_like(positions),
+                mx.zeros((3, 3), dtype=positions.dtype),
+            )
+        pairs = self.exception_pairs
+        i = pairs[:, 0]
+        j = pairs[:, 1]
+        displacement = cell.minimum_image(positions[i] - positions[j])
+        r2 = mx.sum(displacement * displacement, axis=-1)
+        mask = r2 > 0.0
+        safe_r2 = mx.where(mask, r2, 1.0)
+        sigma2_over_r2 = (self.exception_sigma * self.exception_sigma) / safe_r2
+        inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+        inv_r12 = inv_r6 * inv_r6
+        lj_pair_energy = mx.where(mask, 4.0 * self.exception_epsilon * (inv_r12 - inv_r6), 0.0)
+        scalar = mx.where(
+            mask,
+            24.0 * self.exception_epsilon * (2.0 * inv_r12 - inv_r6) / safe_r2,
+            0.0,
+        )
+        pair_forces = scalar[:, None] * displacement
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
+        virial = mx.sum(displacement[:, :, None] * pair_forces[:, None, :], axis=0)
+        return mx.sum(lj_pair_energy), forces, virial
+
+    def _bare_coulomb_components_with_virial(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        pairs: mx.array,
+        charge_products: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Return bare Coulomb pair energy, forces, and atomic 3x3 virial."""
+
+        if pairs.shape[0] == 0:
+            return (
+                _zero_energy(positions),
+                mx.zeros_like(positions),
+                mx.zeros((3, 3), dtype=positions.dtype),
+            )
+        i = pairs[:, 0]
+        j = pairs[:, 1]
+        displacement = cell.minimum_image(positions[i] - positions[j])
+        r2 = mx.sum(displacement * displacement, axis=-1)
+        mask = r2 > 0.0
+        safe_r2 = mx.where(mask, r2, 1.0)
+        distance = mx.sqrt(safe_r2)
+        pair_energy = mx.where(mask, self.coulomb_constant * charge_products / distance, 0.0)
+        scalar = mx.where(
+            mask,
+            self.coulomb_constant * charge_products / (safe_r2 * distance),
+            0.0,
+        )
+        pair_forces = scalar[:, None] * displacement
+        forces = _sum_atom_vectors(positions, (i, pair_forces), (j, -pair_forces))
+        virial = mx.sum(displacement[:, :, None] * pair_forces[:, None, :], axis=0)
+        return mx.sum(pair_energy), forces, virial
+
+    def _periodic_coulomb_corrections_with_virial(
+        self,
+        positions: mx.array,
+        cell: Cell,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Return exclusion, exception, and 1-4 Coulomb energy, forces, and 3x3 virial."""
+
+        correction_pairs = self._ewald_correction_pairs()
+        correction_energy, correction_forces, correction_virial = (
+            self._bare_coulomb_components_with_virial(
+                positions,
+                cell,
+                correction_pairs,
+                self._ewald_correction_charge_products,
+            )
+        )
+        exception_energy, exception_forces, exception_virial = (
+            self._bare_coulomb_components_with_virial(
+                positions,
+                cell,
+                self.exception_pairs,
+                self.exception_charge_products,
+            )
+        )
+        one_four_pairs = self._ewald_one_four_pairs()
+        one_four_energy, one_four_forces, one_four_virial = (
+            self._bare_coulomb_components_with_virial(
+                positions,
+                cell,
+                one_four_pairs,
+                self._ewald_one_four_charge_products,
+            )
+        )
+        return (
+            correction_energy + exception_energy + one_four_energy,
+            correction_forces + exception_forces + one_four_forces,
+            correction_virial + exception_virial + one_four_virial,
+        )
+
+    def energy_forces_virial(
+        self,
+        positions: mx.array,
+        cell: Cell,
+        pairs: object | None = None,
+        *,
+        masses: mx.array | None = None,
+        molecule_ids: object | None = None,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Return energy, forces, and exact full 3x3 analytic virial tensor.
+
+        Works on both orthorhombic and general invertible triclinic cells.
+        Includes direct LJ and Coulomb pairs, exclusions, 1-4 corrections,
+        explicit exceptions, reciprocal PME, neutralizing background plasma,
+        and long-range dispersion tail virials.
+
+        Args:
+            positions: Particle coordinates, shape ``(n_atoms, 3)``.
+            cell: Periodic orthorhombic or triclinic cell.
+            pairs: Optional neighbor pairs or neighbor blocks.
+            masses: Optional per-particle masses for boundary validation.
+            molecule_ids: Optional contiguous per-particle molecule identifiers
+                for rigid molecular strain virials.
+
+        Returns:
+            An ``(energy, forces, virial)`` tuple where ``virial`` has shape
+            ``(3, 3)`` and equals ``-dE/d_eps`` under ``H -> H (I + eps)``.
+
+        Raises:
+            ValueError: If this configuration lacks analytic virial support or
+                if inputs are invalid.
+        """
+
+        if not self.analytic_virial_supported:
+            msg = "nonbonded configuration lacks analytic virial support"
+            raise ValueError(msg)
+        if not isinstance(cell, Cell):
+            msg = "energy_forces_virial requires a periodic Cell"
+            raise ValueError(msg)
+        positions_mx = as_mx_array(positions, dtype=mx.float32)
+        particle_count = int(positions_mx.shape[0])
+        if masses is not None and as_mx_array(masses).shape != (particle_count,):
+            msg = "masses must have shape (n_particles,)"
+            raise ValueError(msg)
+
+        pair_data = pairs
+        if isinstance(pair_data, (NeighborTiles, _DeviceFusedHalfSchedule32)):
+            pair_data = self._compact_cutoff_strain_pairs(
+                positions_mx,
+                cell=cell,
+                strain_epsilon=1.0e-3,
+            )
+        elif pair_data is not None and not isinstance(pair_data, NeighborBlocks):
+            pair_data = mx.array(pair_data, dtype=mx.int32)
+
+        if self.electrostatics != "pme":
+            energy, forces = self.energy_forces(positions_mx, cell, pair_data)
+            virial = full_strain_virial(
+                positions_mx,
+                cell,
+                lambda strained_pos, strained_cell: self.energy_forces(
+                    strained_pos,
+                    strained_cell,
+                    pair_data,
+                )[0],
+                masses=masses,
+                molecule_ids=molecule_ids,
+            )
+            return energy, forces, virial
+
+        if self.pme_config is None:
+            msg = "analytic PME virial requires pme_config"
+            raise ValueError(msg)
+        direct_space_pairs = self._validated_pme_direct_space_pairs(cell, pair_data)
+        _, _, _, heights_np, volume_f64 = _validated_plan_cell(cell)
+        real_cutoff = _resolve_real_cutoff(self.pme_config, heights_np)
+
+        lj_energy, lj_forces, lj_virial_atom = self._regular_lj_components_with_virial(
+            positions_mx,
+            cell,
+            direct_space_pairs,
+        )
+        exc_lj_energy, exc_lj_forces, exc_lj_virial_atom = (
+            self._exception_lj_components_with_virial(positions_mx, cell)
+        )
+        dispersion_energy = self._dispersion_correction_energy(cell)
+        direct_energy, direct_forces, direct_virial_atom, _ = (
+            _real_space_energy_forces_virial_with_policy_mx(
+                cell.wrap(positions_mx),
+                self.charges,
+                cell,
+                heights_np,
+                alpha=self.pme_config.alpha,
+                cutoff=real_cutoff,
+                coulomb_constant=self.coulomb_constant,
+                pairs=direct_space_pairs,
+            )
+        )
+        corr_energy, corr_forces, corr_virial_atom = (
+            self._periodic_coulomb_corrections_with_virial(positions_mx, cell)
+        )
+        rec_energy, rec_forces, rec_virial = _pme_coulomb_reciprocal_energy_forces_virial(
+            positions_mx,
+            self.charges,
+            cell,
+            coulomb_constant=self.coulomb_constant,
+            config=self.pme_config,
+            plan=self.pme_plan,
+            masses=masses,
+            molecule_ids=molecule_ids,
+        )
+        self_energy = (
+            -float(self.coulomb_constant)
+            * self.pme_config.alpha
+            / float(np.sqrt(np.pi))
+            * mx.sum(self.charges * self.charges)
+        )
+        background_energy = _neutralizing_plasma_energy_mx(
+            self.charges,
+            volume=volume_f64,
+            alpha=self.pme_config.alpha,
+            coulomb_constant=self.coulomb_constant,
+            background_policy=self.pme_config.background_policy,
+        )
+        volume_virial = (dispersion_energy + background_energy) * mx.eye(3, dtype=mx.float32)
+
+        nonrec_forces = lj_forces + exc_lj_forces + direct_forces + corr_forces
+        nonrec_virial = (
+            lj_virial_atom
+            + exc_lj_virial_atom
+            + direct_virial_atom
+            + corr_virial_atom
+            + volume_virial
+        )
+        ids = normalize_molecule_ids(molecule_ids, particle_count=particle_count)
+        if not np.array_equal(ids, np.arange(particle_count, dtype=np.int32)):
+            reduction = _MoleculeReduction.from_ids(ids, dtype=positions_mx.dtype)
+            centers = reduction.centers_by_atom(positions_mx)
+            delta = centers - positions_mx
+            nonrec_virial = nonrec_virial + mx.sum(
+                delta[:, :, None] * nonrec_forces[:, None, :],
+                axis=0,
+            )
+
+        total_energy = (
+            lj_energy
+            + exc_lj_energy
+            + dispersion_energy
+            + direct_energy
+            + corr_energy
+            + rec_energy
+            + self_energy
+            + background_energy
+        )
+        total_forces = nonrec_forces + rec_forces
+        total_virial = nonrec_virial + rec_virial
+        return (
+            total_energy.astype(mx.float32),
+            total_forces.astype(mx.float32),
+            total_virial.astype(mx.float32),
+        )
+
     def analytic_virial_tensor(
         self,
         positions: mx.array,
@@ -4508,18 +4907,18 @@ class NonbondedPotential:
         masses: mx.array | None,
         molecule_ids: object | None,
     ) -> mx.array:
-        """Return the analytic molecular diagonal cell-strain virial.
+        """Return the analytic full 3x3 molecular cell-strain virial tensor.
 
         Args:
             positions: Particle coordinates, shape ``(n_atoms, 3)``.
-            cell: Source orthorhombic periodic cell.
+            cell: Source orthorhombic or triclinic periodic cell.
             pairs: Neighbor blocks or compact pairs held fixed during the local
                 cell derivative.
             masses: Optional per-particle masses for molecular centers.
             molecule_ids: Optional contiguous per-particle molecule identifiers.
 
         Returns:
-            The diagonal ``(3, 3)`` configurational virial tensor.
+            The full ``(3, 3)`` configurational virial tensor ``-dE/d_eps``.
 
         Raises:
             ValueError: If this configuration is outside the admitted analytic
@@ -4530,14 +4929,19 @@ class NonbondedPotential:
             msg = "nonbonded configuration lacks analytic virial support"
             raise ValueError(msg)
         pair_data = pairs
-        if pair_data is not None and not isinstance(pair_data, NeighborBlocks):
+        if pair_data is not None and not isinstance(
+            pair_data,
+            (NeighborBlocks, NeighborTiles, _DeviceFusedHalfSchedule32),
+        ):
             pair_data = mx.array(pair_data, dtype=mx.int32)
         strain_pairs = None
         if (
             self.electrostatics == "pme"
             and self.cutoff is not None
-            and self.topology is not None
-            and self.topology.nonbonded_pair_policy == "lazy"
+            and (
+                (self.topology is not None and self.topology.nonbonded_pair_policy == "lazy")
+                or isinstance(pair_data, (NeighborTiles, _DeviceFusedHalfSchedule32))
+            )
         ):
             strain_pairs = self._compact_cutoff_strain_pairs(
                 positions,
@@ -4545,75 +4949,14 @@ class NonbondedPotential:
                 strain_epsilon=1.0e-3,
             )
             pair_data = strain_pairs
+        if self.electrostatics == "pme" and self.pme_config is None:
+            msg = "analytic PME virial requires pme_config"
+            raise ValueError(msg)
 
-        if self.electrostatics == "pme":
-            if self.pme_config is None:
-                msg = "analytic PME virial requires pme_config"
-                raise ValueError(msg)
-            if pair_data is None:
-                msg = "analytic PME virial requires direct-space pairs or blocks"
-                raise ValueError(msg)
-            reciprocal_virial = _pme_coulomb_reciprocal_virial(
-                positions,
-                self.charges,
-                cell,
-                coulomb_constant=self.coulomb_constant,
-                config=self.pme_config,
-                plan=self.pme_plan,
-                masses=masses,
-                molecule_ids=molecule_ids,
-            )
-
-            def strain_energy(
-                strained_positions: mx.array,
-                strained_cell: Cell,
-            ) -> mx.array:
-                lj_energy, _ = self._regular_lj_components(
-                    strained_positions,
-                    strained_cell,
-                    pair_data,
-                    allow_fused_metal=False,
-                )
-                exception_lj, _ = self._exception_lj_components(
-                    strained_positions,
-                    strained_cell,
-                )
-                pme_energy = _pme_coulomb_nonreciprocal_strain_energy(
-                    strained_positions,
-                    self.charges,
-                    strained_cell,
-                    coulomb_constant=self.coulomb_constant,
-                    config=self.pme_config,
-                    direct_space_pairs=pair_data,
-                )
-                correction_energy, _, _ = self._periodic_coulomb_corrections(
-                    strained_positions,
-                    strained_cell,
-                )
-                return (
-                    lj_energy
-                    + exception_lj
-                    + self._dispersion_correction_energy(strained_cell)
-                    + pme_energy
-                    + correction_energy
-                )
-
-        else:
-
-            def strain_energy(
-                strained_positions: mx.array,
-                strained_cell: Cell,
-            ) -> mx.array:
-                return self.energy_forces(
-                    strained_positions,
-                    strained_cell,
-                    pair_data,
-                )[0]
-
-        local_virial = diagonal_strain_virial(
+        _, _, local_virial = self.energy_forces_virial(
             positions,
             cell,
-            strain_energy,
+            pair_data,
             masses=masses,
             molecule_ids=molecule_ids,
         )
@@ -4627,8 +4970,6 @@ class NonbondedPotential:
             strain_pairs=strain_pairs,
         )
         mx.eval(correction)
-        if self.electrostatics == "pme":
-            return local_virial + reciprocal_virial + correction
         return local_virial + correction
 
     def _compact_cutoff_strain_pairs(
@@ -4642,12 +4983,13 @@ class NonbondedPotential:
             msg = "cutoff strain pairs require a finite cutoff"
             raise ValueError(msg)
         shell = float(np.max(np.asarray(cell.lengths, dtype=np.float64))) * strain_epsilon * 1.1
+        backend = "mlx_cell_pairs" if cell.is_orthorhombic else "periodic_cell_list"
         pairs = build_neighbor_list(
             positions,
             cell,
             cutoff=float(self.cutoff),
             skin=shell,
-            backend="mlx_cell_pairs",
+            backend=backend,
             sort_pairs=False,
         ).diagnostic_pairs
         if isinstance(pairs, NeighborBlocks):
@@ -4708,87 +5050,91 @@ class NonbondedPotential:
         base_d_energy_d_distance = (
             24.0 * epsilon_ij * (base_inv_r6 - 2.0 * base_inv_r6 * base_inv_r6) / base_distance
         )
-        diagonal = []
-        for axis in range(3):
-            coulomb_boundary_energies = []
-            lj_pair_energies = []
-            strained_displacements = []
-            for signed_epsilon in (strain_epsilon, -strain_epsilon):
-                factors = mx.ones((3,), dtype=positions.dtype).at[axis].add(signed_epsilon)
-                strained_cell = Cell(cell.lengths * factors)
-                strained_positions = molecularly_strained_positions(
-                    positions,
-                    source_cell=cell,
-                    target_cell=strained_cell,
-                    masses=masses,
-                    molecule_ids=molecule_ids,
-                )
-                displacement = strained_cell.minimum_image(
-                    strained_positions[left] - strained_positions[right]
-                )
-                strained_displacements.append(displacement)
-                r2 = mx.sum(displacement * displacement, axis=-1)
-                strained_cutoff_mask = (r2 > 0.0) & (r2 < self.cutoff * self.cutoff)
-                strained_lj_mask = topology_mask & strained_cutoff_mask
-                safe_r2 = mx.where(
-                    strained_cutoff_mask | base_cutoff_mask,
-                    r2,
-                    1.0,
-                )
-                sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
-                inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+        source_matrix = cell.matrix
+        rows = []
+        for a in range(3):
+            cols = []
+            for b in range(3):
+                coulomb_boundary_energies = []
+                lj_pair_energies = []
+                strained_displacements = []
+                for signed_epsilon in (strain_epsilon, -strain_epsilon):
+                    delta = mx.zeros((3, 3), dtype=positions.dtype).at[a, b].add(signed_epsilon)
+                    strained_cell = Cell(source_matrix + _matmul_3x3(source_matrix, delta))
+                    strained_positions = molecularly_strained_positions(
+                        positions,
+                        source_cell=cell,
+                        target_cell=strained_cell,
+                        masses=masses,
+                        molecule_ids=molecule_ids,
+                    )
+                    displacement = strained_cell.minimum_image(
+                        strained_positions[left] - strained_positions[right]
+                    )
+                    strained_displacements.append(displacement)
+                    r2 = mx.sum(displacement * displacement, axis=-1)
+                    strained_cutoff_mask = (r2 > 0.0) & (r2 < self.cutoff * self.cutoff)
+                    strained_lj_mask = topology_mask & strained_cutoff_mask
+                    safe_r2 = mx.where(
+                        strained_cutoff_mask | base_cutoff_mask,
+                        r2,
+                        1.0,
+                    )
+                    sigma2_over_r2 = (sigma_ij * sigma_ij) / safe_r2
+                    inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
+                    if needs_lj:
+                        lj_pair_energies.append(
+                            mx.where(
+                                strained_lj_mask,
+                                4.0 * epsilon_ij * (inv_r6 * inv_r6 - inv_r6) * lj_scales,
+                                0.0,
+                            )
+                        )
+                    if needs_coulomb:
+                        distance = mx.sqrt(safe_r2)
+                        coulomb_mask_delta = strained_cutoff_mask.astype(
+                            positions.dtype
+                        ) - base_cutoff_mask.astype(positions.dtype)
+                        coulomb_boundary_energies.append(
+                            mx.sum(
+                                coulomb_mask_delta
+                                * self.coulomb_constant
+                                * charge_products
+                                * (1.0 - mx.erf(self.pme_config.alpha * distance))
+                                / distance
+                            )
+                        )
+                correction = mx.array(0.0, dtype=positions.dtype)
                 if needs_lj:
-                    lj_pair_energies.append(
+                    finite_strain_lj_virial = mx.sum(
+                        -(lj_pair_energies[0] - lj_pair_energies[1]) / (2.0 * strain_epsilon)
+                    )
+                    displacement_derivative = (
+                        strained_displacements[0] - strained_displacements[1]
+                    ) / (2.0 * strain_epsilon)
+                    distance_derivative = (
+                        mx.sum(
+                            base_displacement * displacement_derivative,
+                            axis=-1,
+                        )
+                        / base_distance
+                    )
+                    local_lj_virial = mx.sum(
                         mx.where(
-                            strained_lj_mask,
-                            4.0 * epsilon_ij * (inv_r6 * inv_r6 - inv_r6) * lj_scales,
+                            base_lj_mask,
+                            -base_d_energy_d_distance * distance_derivative * lj_scales,
                             0.0,
                         )
                     )
+                    correction = correction + (finite_strain_lj_virial - local_lj_virial)
                 if needs_coulomb:
-                    distance = mx.sqrt(safe_r2)
-                    coulomb_mask_delta = strained_cutoff_mask.astype(
-                        positions.dtype
-                    ) - base_cutoff_mask.astype(positions.dtype)
-                    coulomb_boundary_energies.append(
-                        mx.sum(
-                            coulomb_mask_delta
-                            * self.coulomb_constant
-                            * charge_products
-                            * (1.0 - mx.erf(self.pme_config.alpha * distance))
-                            / distance
-                        )
-                    )
-            correction = mx.array(0.0, dtype=positions.dtype)
-            if needs_lj:
-                finite_strain_lj_virial = mx.sum(
-                    -(lj_pair_energies[0] - lj_pair_energies[1]) / (2.0 * strain_epsilon)
-                )
-                displacement_derivative = (
-                    strained_displacements[0] - strained_displacements[1]
-                ) / (2.0 * strain_epsilon)
-                distance_derivative = (
-                    mx.sum(
-                        base_displacement * displacement_derivative,
-                        axis=-1,
-                    )
-                    / base_distance
-                )
-                local_lj_virial = mx.sum(
-                    mx.where(
-                        base_lj_mask,
-                        -base_d_energy_d_distance * distance_derivative * lj_scales,
-                        0.0,
-                    )
-                )
-                correction = correction + (finite_strain_lj_virial - local_lj_virial)
-            if needs_coulomb:
-                correction = correction - (
-                    coulomb_boundary_energies[0] - coulomb_boundary_energies[1]
-                ) / (2.0 * strain_epsilon)
-            mx.eval(correction)
-            diagonal.append(correction)
-        return mx.diag(mx.stack(diagonal))
+                    correction = correction - (
+                        coulomb_boundary_energies[0] - coulomb_boundary_energies[1]
+                    ) / (2.0 * strain_epsilon)
+                mx.eval(correction)
+                cols.append(correction)
+            rows.append(mx.stack(cols))
+        return mx.stack(rows)
 
     def finite_difference_virial_tensor(
         self,
@@ -4811,12 +5157,13 @@ class NonbondedPotential:
             raise ValueError(msg)
 
         shell = float(np.max(np.asarray(cell.lengths, dtype=np.float64))) * strain_epsilon * 1.1
+        backend = "mlx_cell_pairs" if cell.is_orthorhombic else "periodic_cell_list"
         direct_space_pairs = build_neighbor_list(
             positions,
             cell,
             cutoff=float(self.cutoff),
             skin=shell,
-            backend="mlx_cell_pairs",
+            backend=backend,
             sort_pairs=False,
         ).diagnostic_pairs
 
@@ -4867,12 +5214,13 @@ class NonbondedPotential:
             inv_r6 = sigma2_over_r2 * sigma2_over_r2 * sigma2_over_r2
             return 4.0 * self.exception_epsilon * (inv_r6 * inv_r6 - inv_r6)
 
+        source_matrix = cell.matrix
         diagonal = []
         for axis in range(3):
             states = []
             for signed_epsilon in (strain_epsilon, -strain_epsilon):
-                factors = mx.ones((3,), dtype=positions.dtype).at[axis].add(signed_epsilon)
-                strained_cell = Cell(cell.lengths * factors)
+                delta = mx.zeros((3, 3), dtype=positions.dtype).at[axis, axis].add(signed_epsilon)
+                strained_cell = Cell(source_matrix + _matmul_3x3(source_matrix, delta))
                 strained_positions = molecularly_strained_positions(
                     positions,
                     source_cell=cell,

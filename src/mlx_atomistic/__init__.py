@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     )
     from mlx_atomistic.lj import LennardJonesPotential
     from mlx_atomistic.md import (
+        CRescaleBarostat,
         LangevinThermostat,
         MonteCarloBarostat,
         NoseHooverThermostat,
@@ -391,6 +392,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "BasisSet": ("mlx_atomistic.qc", "BasisSet"),
     "BasisShell": ("mlx_atomistic.qc", "BasisShell"),
     "BondParameter": ("mlx_atomistic.mm", "BondParameter"),
+    "CRescaleBarostat": ("mlx_atomistic.md", "CRescaleBarostat"),
     "Cell": ("mlx_atomistic.core", "Cell"),
     "CollectiveVariable": ("mlx_atomistic.enhanced_sampling", "CollectiveVariable"),
     "CompositeConstraints": ("mlx_atomistic.constraints", "CompositeConstraints"),
@@ -804,6 +806,7 @@ __all__ = [
     "BasisSet",
     "BasisShell",
     "BondParameter",
+    "CRescaleBarostat",
     "Cell",
     "CollectiveVariable",
     "CompositeConstraints",

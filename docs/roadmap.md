@@ -79,11 +79,13 @@ crystal structure (`7PNN` `mVenus`) end to end.
 
 ### Wave B: Production MD Maturation, Core Analysis, and ML/MM Breadth
 
-1. **Production NPT maturation.** Add triclinic PME, full `3 x 3` analytic PME
-   virials (cutting solvent counts by `25%` to `30%` via truncated-octahedral
-   and rhombic-dodecahedral cells), a stochastic cell-rescaling (C-rescale)
-   barostat, and multi-nanosecond equilibrium certification on bulk water and
-   DHFR with block uncertainties and effective sample sizes.
+1. **Production NPT maturation.** General triclinic PME (including
+   truncated-octahedral and rhombic-dodecahedral boxes with exact
+   perpendicular-height cutoff validation), full `3 x 3` analytic PME and
+   nonbonded virials, and the stochastic cell-rescaling (`CRescaleBarostat`,
+   Bernetti-Bussi JCP 2020) barostat are now implemented in `mlx_atomistic`.
+   Multi-nanosecond equilibrium certification on bulk water and DHFR with block
+   uncertainties and effective sample sizes remains queued.
 2. **Lightweight core trajectory analysis (`mlx_atomistic.analysis`).** Ship
    pure NumPy/MLX core diagnostics without heavy visualization extras: PBC
    molecule unwrapping and imaging, Kabsch RMSD, RMSF, radius of gyration,
