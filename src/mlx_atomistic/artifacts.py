@@ -1439,16 +1439,6 @@ def _validate_electrostatics_arrays(
     if mode == "pme":
         pme_config = _pme_config_from_artifact(metadata, arrays, required=True)
         charge_tolerance = float(pme_config.charge_tolerance)
-        if pme_config.real_cutoff is not None:
-            inv_cell = np.linalg.inv(np.asarray(cell_matrix, dtype=np.float64))
-            heights = 1.0 / np.linalg.norm(inv_cell, axis=0)
-            half_min_height = 0.5 * float(np.min(heights))
-            if float(pme_config.real_cutoff) >= half_min_height:
-                msg = (
-                    f"pme artifact real_cutoff {float(pme_config.real_cutoff):g} must be "
-                    f"smaller than half the minimum perpendicular cell height {half_min_height:g}"
-                )
-                raise MLXCompatibilityError(msg)
     net_charge = float(np.sum(charges, dtype=np.float64))
     if abs(net_charge) > charge_tolerance:
         if mode != "pme" or pme_config is None:

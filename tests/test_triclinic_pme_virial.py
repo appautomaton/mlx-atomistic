@@ -311,7 +311,8 @@ def test_perpendicular_height_minimum_image_gate_rejects_naive_edge_length_cutof
     assert good_readiness["status"] == "ready"
     assert good_readiness["checks"]["minimum_image_cutoff"] is True
 
-    # Artifact validation lifts orthorhombic-only gate for PME and enforces perpendicular height.
+    # Artifact validation lifts the orthorhombic-only gate for PME while keeping
+    # ewald_reference orthorhombic-only.
     base_meta = {"compatibility_report": {"electrostatics": "pme"}}
     base_arrays = {
         "cell_matrix": skewed_matrix.astype(np.float32),
@@ -326,10 +327,10 @@ def test_perpendicular_height_minimum_image_gate_rejects_naive_edge_length_cutof
         base_meta,
         {**base_arrays, "pme_real_cutoff": np.array([3.5], dtype=np.float32)},
     )
-    with pytest.raises(MLXCompatibilityError, match="perpendicular cell height"):
+    with pytest.raises(MLXCompatibilityError, match="orthorhombic"):
         _validate_electrostatics_arrays(
-            base_meta,
-            {**base_arrays, "pme_real_cutoff": np.array([5.0], dtype=np.float32)},
+            {"compatibility_report": {"electrostatics": "ewald_reference"}},
+            base_arrays,
         )
 
     # Dynamic-cell cutoff guard in md.py enforces exact perpendicular height.
