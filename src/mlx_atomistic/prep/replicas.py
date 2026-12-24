@@ -111,6 +111,7 @@ def run_ligand_receptor_replicas(
     friction: float = 1.0,
     seed: int = 7,
     force: bool = False,
+    refresh_prepared: bool | None = None,
     water_count: int = 48,
     minimize_steps: int = 100,
     equilibration_steps: int = 250,
@@ -141,10 +142,11 @@ def run_ligand_receptor_replicas(
     if diagnostic_interval is None:
         diagnostic_interval = sample_interval
 
+    prepared_force = force if refresh_prepared is None else bool(refresh_prepared)
     prepared_status = ensure_solvated_ligand_receptor_prepared(
         out_path,
         water_count=water_count,
-        force=force,
+        force=prepared_force,
     )
     prepared = prepared_status["prepared"]
     validate_complete_solvated_ligand_receptor_system(prepared)
@@ -356,6 +358,7 @@ def profile_ligand_receptor_performance(
                 diagnostic_interval=diagnostic_interval,
                 save_all_replicas=save_all_replicas,
                 force=force,
+                refresh_prepared=False,
             )
             metadata = dict(summary.metadata)
             max_constraint_error = _max_constraint_error(summary.selected_trajectory_path)
