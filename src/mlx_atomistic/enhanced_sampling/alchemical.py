@@ -10,8 +10,8 @@ electrostatics, and the missing long-range Lennard-Jones dispersion tail.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import ClassVar
 
 import mlx.core as mx
@@ -26,114 +26,39 @@ from mlx_atomistic.enhanced_sampling._alchemical_kernels import (
     _lj_cutoff_finite_strain_correction_diagonal,
     _pair_virial_3x3,
 )
-from mlx_atomistic.force_evaluation import ForceTerm, _as_force_terms
+from mlx_atomistic.enhanced_sampling._alchemical_ukn import (
+    _build_modified_nonbonded,
+    _evaluate_alchemical_u_kn_impl,
+    _locate_base_nonbonded,
+    _summarize_mbar_leg,
+    _validate_alchemical_atoms,
+    _validate_base_nonbonded,
+)
+from mlx_atomistic.enhanced_sampling._restraints_helpers import (
+    _freeze_array,
+    _validate_bool_flag,
+    _validate_non_negative_float,
+    _validate_positive_float,
+    _validate_real_float,
+    _validate_unit_interval_float,
+)
+from mlx_atomistic.enhanced_sampling.mbar import MBARResult, solve_mbar
+from mlx_atomistic.enhanced_sampling.restraints import (
+    BoreschRestraintPotential,
+    COMRestraintPotential,
+)
+from mlx_atomistic.force_evaluation import ForceTerm
 from mlx_atomistic.forcefields import NonbondedPotential
 from mlx_atomistic.nonbonded import _MoleculeReduction, normalize_molecule_ids
 
 __all__ = [
-    "AlchemicalState",
+    "ABFECycleResult",
     "AlchemicalLigandPotential",
+    "AlchemicalState",
+    "assemble_abfe_cycle",
     "build_alchemical_force_terms",
+    "evaluate_alchemical_u_kn",
 ]
-
-
-def _validate_unit_interval_float(value: object, *, name: str) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        msg = f"{name} must be a real scalar in [0, 1]"
-        raise ValueError(msg)
-    scalar = float(value)
-    if not math.isfinite(scalar) or not 0.0 <= scalar <= 1.0:
-        msg = f"{name} must be finite and in [0, 1], got {value!r}"
-        raise ValueError(msg)
-    return scalar
-
-
-def _validate_non_negative_float(value: object, *, name: str) -> float:
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        msg = f"{name} must be a finite non-negative real scalar"
-        raise ValueError(msg)
-    scalar = float(value)
-    if not math.isfinite(scalar) or scalar < 0.0:
-        msg = f"{name} must be finite and non-negative, got {value!r}"
-        raise ValueError(msg)
-    return scalar
-
-
-def _validate_bool_flag(value: object, *, name: str) -> bool:
-    if not isinstance(value, (bool, np.bool_)):
-        msg = f"{name} must be a bool"
-        raise TypeError(msg)
-    return bool(value)
-
-
-def _validate_alchemical_atoms(
-    alchemical_atoms: Iterable[int],
-    *,
-    n_atoms: int,
-) -> tuple[int, ...]:
-    if isinstance(alchemical_atoms, (str, bytes)):
-        msg = "alchemical_atoms must be a non-empty sequence of integer atom indices"
-        raise TypeError(msg)
-    if isinstance(alchemical_atoms, (np.ndarray, mx.array)):
-        raw_np = np.asarray(alchemical_atoms)
-        if raw_np.ndim != 1:
-            msg = "alchemical_atoms array must be 1D"
-            raise ValueError(msg)
-        if raw_np.dtype == np.bool_ or not np.issubdtype(raw_np.dtype, np.integer):
-            msg = "alchemical_atoms must contain non-boolean integer indices"
-            raise ValueError(msg)
-        raw_items: list[object] = raw_np.tolist()
-    else:
-        try:
-            raw_items = list(alchemical_atoms)
-        except TypeError as exc:
-            msg = "alchemical_atoms must be an iterable of integer atom indices"
-            raise TypeError(msg) from exc
-
-    if not raw_items:
-        msg = "alchemical_atoms must not be empty"
-        raise ValueError(msg)
-
-    seen: set[int] = set()
-    validated: list[int] = []
-    for item in raw_items:
-        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
-            msg = f"alchemical_atoms entries must be non-boolean integers, got {item!r}"
-            raise ValueError(msg)
-        index = int(item)
-        if index < 0 or index >= n_atoms:
-            msg = f"alchemical atom index {index} is outside [0, {n_atoms})"
-            raise ValueError(msg)
-        if index in seen:
-            msg = f"alchemical_atoms contains duplicate atom index {index}"
-            raise ValueError(msg)
-        seen.add(index)
-        validated.append(index)
-
-    validated.sort()
-    return tuple(validated)
-
-
-def _validate_base_nonbonded(nonbonded: NonbondedPotential) -> None:
-    if not isinstance(nonbonded, NonbondedPotential):
-        msg = "nonbonded must be a NonbondedPotential instance"
-        raise TypeError(msg)
-    if nonbonded.electrostatics != "pme" or nonbonded.pme_config is None:
-        msg = "alchemical PME decomposition requires NonbondedPotential with electrostatics='pme'"
-        raise ValueError(msg)
-    if float(nonbonded.lambda_lj) != 1.0 or float(nonbonded.lambda_electrostatics) != 1.0:
-        msg = (
-            "base NonbondedPotential must be unscaled "
-            "(lambda_lj=1.0 and lambda_electrostatics=1.0)"
-        )
-        raise ValueError(msg)
-    if nonbonded.has_nbfix:
-        msg = "alchemical PME decomposition does not support NBFIX overrides"
-        raise ValueError(msg)
 
 
 @dataclass(frozen=True)
@@ -518,67 +443,6 @@ class AlchemicalLigandPotential:
         return mx.diag(diagonal)
 
 
-def _build_modified_nonbonded(
-    base: NonbondedPotential,
-    *,
-    alchemical_atoms: tuple[int, ...],
-    state: AlchemicalState,
-) -> NonbondedPotential:
-    lig_arr = np.asarray(alchemical_atoms, dtype=np.int64)
-    lig_set = frozenset(alchemical_atoms)
-    lam_e = state.lambda_electrostatics
-
-    eps_mod = np.asarray(base.epsilon, dtype=np.float32).copy()
-    eps_mod[lig_arr] = 0.0
-
-    charges_f64 = np.asarray(base.charges, dtype=np.float64)
-    charges_mod_f64 = charges_f64.copy()
-    charges_mod_f64[lig_arr] = lam_e * charges_f64[lig_arr]
-    charges_mod = charges_mod_f64.astype(np.float32)
-
-    exc_pairs_np = np.asarray(base.exception_pairs, dtype=np.int32)
-    exc_q_mod = np.asarray(base.exception_charge_products, dtype=np.float64).copy()
-    exc_eps_mod = np.asarray(base.exception_epsilon, dtype=np.float32).copy()
-    for idx in range(exc_pairs_np.shape[0]):
-        in_i = int(exc_pairs_np[idx, 0]) in lig_set
-        in_j = int(exc_pairs_np[idx, 1]) in lig_set
-        if in_i and in_j:
-            exc_eps_mod[idx] = 0.0
-            exc_q_mod[idx] *= lam_e * lam_e
-        elif in_i or in_j:
-            exc_eps_mod[idx] = 0.0
-            exc_q_mod[idx] *= lam_e
-
-    pme_config = base.pme_config
-    pme_plan = base.pme_plan
-    if pme_config is None:
-        msg = "alchemical PME decomposition requires pme_config"
-        raise ValueError(msg)
-    sum_f64 = float(np.sum(charges_mod.astype(np.float64), dtype=np.float64))
-    sum_f32_np = float(np.sum(charges_mod, dtype=np.float32))
-    sum_f32_mx = float(np.asarray(mx.sum(mx.array(charges_mod, dtype=mx.float32))))
-    if (
-        max(abs(sum_f64), abs(sum_f32_np), abs(sum_f32_mx)) > pme_config.charge_tolerance
-        and pme_config.background_policy != "uniform_neutralizing_plasma"
-    ):
-        pme_config = replace(
-            pme_config,
-            background_policy="uniform_neutralizing_plasma",
-        )
-        if pme_plan is not None:
-            pme_plan = pme_plan.rebuild(config=pme_config)
-
-    return replace(
-        base,
-        epsilon=eps_mod,
-        charges=charges_mod,
-        exception_charge_products=exc_q_mod.astype(np.float32),
-        exception_epsilon=exc_eps_mod,
-        pme_config=pme_config,
-        pme_plan=pme_plan,
-    )
-
-
 def build_alchemical_force_terms(
     force_terms: ForceTerm | Sequence[ForceTerm],
     *,
@@ -625,21 +489,7 @@ def build_alchemical_force_terms(
             indices or parameters.
     """
 
-    terms = _as_force_terms(force_terms)
-    nonbonded_indices = [
-        idx for idx, term in enumerate(terms) if isinstance(term, NonbondedPotential)
-    ]
-    if len(nonbonded_indices) == 0:
-        msg = "force_terms must contain a NonbondedPotential"
-        raise ValueError(msg)
-    if len(nonbonded_indices) > 1:
-        msg = "force_terms must contain exactly one NonbondedPotential"
-        raise ValueError(msg)
-
-    nb_index = nonbonded_indices[0]
-    base_nonbonded = terms[nb_index]
-    assert isinstance(base_nonbonded, NonbondedPotential)
-
+    terms, nb_index, base_nonbonded = _locate_base_nonbonded(force_terms)
     alchemical_term = AlchemicalLigandPotential(
         base_nonbonded,
         alchemical_atoms=alchemical_atoms,
@@ -651,7 +501,7 @@ def build_alchemical_force_terms(
     modified_nonbonded = _build_modified_nonbonded(
         base_nonbonded,
         alchemical_atoms=alchemical_term.alchemical_atoms,
-        state=state,
+        lambda_electrostatics=state.lambda_electrostatics,
     )
 
     result: list[ForceTerm] = []
@@ -662,3 +512,290 @@ def build_alchemical_force_terms(
         else:
             result.append(term)
     return result
+
+
+def evaluate_alchemical_u_kn(
+    frames_positions: np.ndarray | mx.array,
+    frames_cells: Cell | Sequence[Cell] | np.ndarray,
+    *,
+    base_force_terms: ForceTerm | Sequence[ForceTerm],
+    alchemical_atoms: Sequence[int],
+    states: Sequence[AlchemicalState],
+    restraint: COMRestraintPotential | BoreschRestraintPotential | None = None,
+    kbt: float,
+    softcore_alpha: float = 0.5,
+    annihilate_electrostatics: bool = False,
+    annihilate_sterics: bool = False,
+    ewald_reciprocal_tolerance: float = 1e-8,
+) -> np.ndarray:
+    """Evaluate zero-cancellation FP64 reduced alchemical energies ``u_kn``.
+
+    Computes only the ``lambda``-dependent ligand-environment, intra-ligand,
+    neutralizing-plasma, dispersion-tail, and optional restraint contributions
+    in FP64 for every state ``k`` and frame ``n``, returning
+    ``u_kn[k, n] = Delta U_k(x_n) / kbt`` without ever subtracting large FP32
+    full-box PME totals. Supports both orthorhombic and triclinic periodic
+    cells.
+
+    Args:
+        frames_positions: Coordinate trajectory of shape
+            ``(n_frames, n_atoms, 3)``.
+        frames_cells: Periodic box specification: a single `Cell`, a sequence
+            of ``n_frames`` `Cell` instances, or a numeric array of shape
+            ``(3,)``, ``(3, 3)``, ``(n_frames, 3)``, or ``(n_frames, 3, 3)``.
+        base_force_terms: Unscaled force term or sequence of terms containing
+            exactly one unscaled PME `NonbondedPotential`. Lambda-independent
+            bonded terms are ignored.
+        alchemical_atoms: Non-empty unique integer indices of the ligand atoms
+            in ``[0, n_atoms)``.
+        states: Non-empty sequence of ``K`` `AlchemicalState` targets.
+        restraint: Optional `COMRestraintPotential` or
+            `BoreschRestraintPotential` scaled by each state's
+            ``lambda_restraints``. Defaults to ``None``.
+        kbt: Thermal energy ``k_B * T`` in the active energy unit. Must be
+            finite and strictly positive.
+        softcore_alpha: Non-negative Beutler soft-core ``alpha`` parameter.
+            Defaults to ``0.5``.
+        annihilate_electrostatics: If ``True``, annihilate intra-ligand
+            electrostatics at ``lambda_electrostatics**2``. If ``False``,
+            restore full vacuum intra-ligand Coulomb interactions for
+            decoupling. Defaults to ``False``.
+        annihilate_sterics: If ``True``, scale intra-ligand LJ sterics with
+            Beutler soft-core ``lambda_lj``. If ``False``, keep intra-ligand LJ
+            unscaled. Defaults to ``False``.
+        ewald_reciprocal_tolerance: Reciprocal-space Ewald truncation tolerance
+            strictly in ``(0, 1)``, setting
+            ``k_cut = 2 * alpha * sqrt(-ln(tol))``. Defaults to ``1e-8``.
+
+    Returns:
+        FP64 NumPy array of shape ``(K, n_frames)`` containing reduced
+        ``lambda``-dependent potentials ``Delta U_k(x_n) / kbt``.
+
+    Raises:
+        TypeError: If ``states``, ``restraint``, or boolean flags have invalid
+            types.
+        ValueError: If any input shape, cell matrix, atom index, force term, or
+            scalar parameter is invalid.
+    """
+
+    _, _, base_nonbonded = _locate_base_nonbonded(base_force_terms)
+    _validate_base_nonbonded(base_nonbonded)
+    n_atoms = int(base_nonbonded.sigma.shape[0])
+    lig_tuple = _validate_alchemical_atoms(alchemical_atoms, n_atoms=n_atoms)
+
+    if isinstance(states, (str, bytes)):
+        msg = "states must be a non-empty sequence of AlchemicalState instances"
+        raise TypeError(msg)
+    try:
+        state_tuple = tuple(states)
+    except TypeError as exc:
+        msg = "states must be a non-empty sequence of AlchemicalState instances"
+        raise TypeError(msg) from exc
+    if not state_tuple:
+        msg = "states must not be empty"
+        raise ValueError(msg)
+    for item in state_tuple:
+        if not isinstance(item, AlchemicalState):
+            msg = "every entry in states must be an AlchemicalState instance"
+            raise TypeError(msg)
+
+    return _evaluate_alchemical_u_kn_impl(
+        frames_positions,
+        frames_cells,
+        base_nonbonded=base_nonbonded,
+        lig_tuple=lig_tuple,
+        states=state_tuple,
+        restraint=restraint,
+        kbt=kbt,
+        softcore_alpha=softcore_alpha,
+        annihilate_electrostatics=annihilate_electrostatics,
+        annihilate_sterics=annihilate_sterics,
+        ewald_reciprocal_tolerance=ewald_reciprocal_tolerance,
+    )
+
+
+@dataclass(frozen=True)
+class ABFECycleResult:
+    """Assembled absolute binding free energy cycle from MBAR legs.
+
+    All energy quantities are expressed in the units of ``kbt`` (kJ/mol in
+    standard `mlx_atomistic` MD units). Stage arrays are stored as read-only
+    FP64 NumPy arrays of shape ``(K - 1,)`` reporting adjacent window steps
+    ``k -> k + 1``.
+
+    Attributes:
+        delta_g_bind: Standard binding free energy
+            ``delta_g_solvent - delta_g_complex - delta_g_restraint_off`` plus
+            ``symmetry_correction_kj_mol``.
+        uncertainty: Propagated 1-sigma uncertainty
+            ``sqrt(se_complex**2 + se_solvent**2)``.
+        delta_g_complex: Complex-leg free energy ``kbt * (f_c[-1] - f_c[0])``.
+        se_complex: Complex-leg 1-sigma MBAR standard error.
+        delta_g_solvent: Solvent-leg free energy ``kbt * (f_s[-1] - f_s[0])``.
+        se_solvent: Solvent-leg 1-sigma MBAR standard error.
+        delta_g_restraint_off: Standard-state restraint release free energy
+            passed to `assemble_abfe_cycle` (negative for a tight restraint).
+        symmetry_correction_kj_mol: Additive symmetry correction included in
+            ``delta_g_bind``.
+        complex_mbar: Converged `MBARResult` for the complex leg.
+        solvent_mbar: Converged `MBARResult` for the solvent leg.
+        complex_stage_delta_g: Read-only FP64 array of adjacent complex-leg
+            free energy steps, shape ``(K_c - 1,)``.
+        complex_stage_se: Read-only FP64 array of adjacent complex-leg step
+            uncertainties from full MBAR covariance, shape ``(K_c - 1,)``.
+        solvent_stage_delta_g: Read-only FP64 array of adjacent solvent-leg
+            free energy steps, shape ``(K_s - 1,)``.
+        solvent_stage_se: Read-only FP64 array of adjacent solvent-leg step
+            uncertainties from full MBAR covariance, shape ``(K_s - 1,)``.
+        complex_min_adjacent_overlap: Minimum adjacent entry
+            ``min_k min(O[k, k + 1], O[k + 1, k])`` of
+            ``complex_mbar.overlap_matrix``.
+        solvent_min_adjacent_overlap: Minimum adjacent entry
+            ``min_k min(O[k, k + 1], O[k + 1, k])`` of
+            ``solvent_mbar.overlap_matrix``.
+    """
+
+    delta_g_bind: float
+    uncertainty: float
+    delta_g_complex: float
+    se_complex: float
+    delta_g_solvent: float
+    se_solvent: float
+    delta_g_restraint_off: float
+    symmetry_correction_kj_mol: float
+    complex_mbar: MBARResult
+    solvent_mbar: MBARResult
+    complex_stage_delta_g: np.ndarray
+    complex_stage_se: np.ndarray
+    solvent_stage_delta_g: np.ndarray
+    solvent_stage_se: np.ndarray
+    complex_min_adjacent_overlap: float
+    solvent_min_adjacent_overlap: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "complex_stage_delta_g",
+            _freeze_array(self.complex_stage_delta_g, dtype=np.float64),
+        )
+        object.__setattr__(
+            self,
+            "complex_stage_se",
+            _freeze_array(self.complex_stage_se, dtype=np.float64),
+        )
+        object.__setattr__(
+            self,
+            "solvent_stage_delta_g",
+            _freeze_array(self.solvent_stage_delta_g, dtype=np.float64),
+        )
+        object.__setattr__(
+            self,
+            "solvent_stage_se",
+            _freeze_array(self.solvent_stage_se, dtype=np.float64),
+        )
+
+
+def assemble_abfe_cycle(
+    complex_u_kn: np.ndarray,
+    complex_n_k: np.ndarray,
+    solvent_u_kn: np.ndarray,
+    solvent_n_k: np.ndarray,
+    *,
+    restraint_correction_kj_mol: float,
+    kbt: float,
+    complex_g_k: float | np.ndarray | None = None,
+    solvent_g_k: float | np.ndarray | None = None,
+    symmetry_correction_kj_mol: float = 0.0,
+) -> ABFECycleResult:
+    """Solve complex and solvent MBAR legs and assemble standard ``Delta G_bind``.
+
+    Expects state ``0`` to be the coupled physical state and state ``K - 1`` to
+    be the decoupled end state in both legs, and expects
+    ``restraint_correction_kj_mol`` to follow the release convention
+    ``Delta G_rest_off < 0`` returned by
+    `COMRestraintPotential.standard_state_correction` and
+    `BoreschRestraintPotential.standard_state_correction`:
+
+        Delta G_bind = Delta G_solvent - Delta G_complex
+                       - Delta G_rest_off + symmetry_correction_kj_mol
+
+    Args:
+        complex_u_kn: Complex-leg reduced potential matrix of shape
+            ``(K_c, N_c)`` with ``K_c >= 2``.
+        complex_n_k: Complex-leg sample counts per state of shape ``(K_c,)``.
+        solvent_u_kn: Solvent-leg reduced potential matrix of shape
+            ``(K_s, N_s)`` with ``K_s >= 2``.
+        solvent_n_k: Solvent-leg sample counts per state of shape ``(K_s,)``.
+        restraint_correction_kj_mol: Standard-state restraint release free
+            energy ``Delta G_rest_off`` in the energy units of ``kbt``
+            (negative for a tight restraint).
+        kbt: Thermal energy ``k_B * T`` (positive finite scalar).
+        complex_g_k: Optional scalar or per-window statistical inefficiencies
+            ``g_k >= 1`` for the complex leg. Defaults to ``None``.
+        solvent_g_k: Optional scalar or per-window statistical inefficiencies
+            ``g_k >= 1`` for the solvent leg. Defaults to ``None``.
+        symmetry_correction_kj_mol: Optional additive symmetry correction in
+            the energy units of ``kbt``. Defaults to ``0.0``.
+
+    Returns:
+        `ABFECycleResult` with assembled binding free energy, propagated
+        uncertainty, per-leg MBAR solutions, per-stage step profiles, and
+        adjacent overlap diagnostics.
+
+    Raises:
+        ValueError: If either leg has fewer than 2 states, ``kbt <= 0``, or any
+            scalar or MBAR input is invalid.
+    """
+
+    kbt_val = _validate_positive_float(kbt, name="kbt")
+    rest_corr = _validate_real_float(
+        restraint_correction_kj_mol,
+        name="restraint_correction_kj_mol",
+    )
+    sym_corr = _validate_real_float(
+        symmetry_correction_kj_mol,
+        name="symmetry_correction_kj_mol",
+    )
+
+    complex_mbar = solve_mbar(
+        complex_u_kn,
+        complex_n_k,
+        statistical_inefficiencies=complex_g_k,
+    )
+    solvent_mbar = solve_mbar(
+        solvent_u_kn,
+        solvent_n_k,
+        statistical_inefficiencies=solvent_g_k,
+    )
+
+    dg_c, se_c, stage_dg_c, stage_se_c, min_ov_c = _summarize_mbar_leg(
+        complex_mbar,
+        kbt=kbt_val,
+        leg_name="complex",
+    )
+    dg_s, se_s, stage_dg_s, stage_se_s, min_ov_s = _summarize_mbar_leg(
+        solvent_mbar,
+        kbt=kbt_val,
+        leg_name="solvent",
+    )
+
+    dg_bind = float(dg_s - dg_c - rest_corr + sym_corr)
+    uncertainty = float(math.hypot(se_c, se_s))
+    return ABFECycleResult(
+        delta_g_bind=dg_bind,
+        uncertainty=uncertainty,
+        delta_g_complex=dg_c,
+        se_complex=se_c,
+        delta_g_solvent=dg_s,
+        se_solvent=se_s,
+        delta_g_restraint_off=rest_corr,
+        symmetry_correction_kj_mol=sym_corr,
+        complex_mbar=complex_mbar,
+        solvent_mbar=solvent_mbar,
+        complex_stage_delta_g=stage_dg_c,
+        complex_stage_se=stage_se_c,
+        solvent_stage_delta_g=stage_dg_s,
+        solvent_stage_se=stage_se_s,
+        complex_min_adjacent_overlap=min_ov_c,
+        solvent_min_adjacent_overlap=min_ov_s,
+    )
