@@ -12,8 +12,13 @@ future spec explicitly changes that boundary.
 - Core package dependencies stay lean: MLX, NumPy, and SciPy are the runtime
   surface in `project.dependencies`.
 - `src/mlx_atomistic/prep/` prepares and validates inputs for MLX-ready artifacts.
-  It may use chemistry tooling, but it should not turn OpenMM or LAMMPS into the
-  main runtime path.
+  `src/mlx_atomistic/prep/builder/` provides a pure-Python zero-OpenMM builder
+  (structure cleaning, pH protonation, OpenMM-format XML force-field matching,
+  CHARMM RTF/STR/PRM-to-XML conversion, periodic TIP3P solvation and ionization,
+  and small-molecule import) backed by bundled AMBER `ff14SB` and TIP3P XML data
+  under `src/mlx_atomistic/prep/ff_data/` (attributions in
+  [`src/mlx_atomistic/prep/ff_data/FF_DATA_NOTICES.txt`](../src/mlx_atomistic/prep/ff_data/FF_DATA_NOTICES.txt)).
+  OpenMM and LAMMPS never sit on the runtime or preparation path.
 
 ## Platform Boundary
 

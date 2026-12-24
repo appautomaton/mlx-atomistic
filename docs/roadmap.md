@@ -34,12 +34,12 @@ rely on today.
 
 ## Active and Planned Engineering Waves
 
-### Wave A (In Progress): Zero-Friction Foundation and Native Data Prep
+### Wave A (Landed): Zero-Friction Foundation and Native Data Prep
 
 Wave A removes the two remaining adoption walls exposed by running a raw RCSB
 crystal structure (`7PNN` `mVenus`) end to end.
 
-1. **Runtime acceleration un-gating, auto-PME binding, streaming I/O, and SHAKE precision.**
+1. **Runtime acceleration un-gating, auto-PME binding, streaming I/O, and SHAKE precision (landed).**
    - Automatically bind `pme_plan` inside `simulate_nve()`, `simulate_nvt()`,
      and `simulate_npt()` whenever a periodic orthorhombic PME term arrives with
      `pme_plan is None` (eliminating a silent `100x` fallback from
@@ -53,22 +53,25 @@ crystal structure (`7PNN` `mVenus`) end to end.
      in RAM and writing at exit through `mdtraj`.
    - Upgrade `_ShakeClusterConstraints` to compensated impulse-form updates
      matching SETTLE to tighten FP32 X-H constraint residuals.
-2. **Zero-OpenMM native biomolecular builder, covalent ML/MM, and CLI.**
-   - Build `mlx_atomistic.prep.build` in pure Python + NumPy + SciPy (zero
+2. **Zero-OpenMM native biomolecular builder, covalent ML/MM, and CLI (landed).**
+   - Ship `mlx_atomistic.prep.builder` in pure Python + NumPy + SciPy (zero
      required OpenMM, `gemmi`, or `rdkit`, with optional fast paths when those
      packages are installed): PDB and mmCIF parsing and cleaning, chain and
      altloc selection, disulfide and covalent `LINK` detection, missing
      sidechain heavy-atom and terminal `OXT` reconstruction, deterministic pH
      protonation with explicit per-residue overrides (such as
      `{("A", 221): "GLH"}`), clash-free geometric hydrogen addition, a
-     pure-Python OpenMM-format XML force-field matcher with bundled open-license
-     `ff14SB` + `TIP3P` plus arbitrary user XML and CHARMM `.str` support,
-     periodic `cKDTree` solvation and salt ionization, and `XYZ`/`SDF`/`MOL2`
+     pure-Python OpenMM-format XML force-field matcher (`XMLForceField`) with
+     bundled open-license `ff14SB` + `TIP3P` plus arbitrary user XML and CHARMM
+     `.str`/`.rtf`/`.prm` conversion (`charmm_residue_to_xml`), periodic
+     `cKDTree` solvation and salt ionization, and `XYZ`/`SDF`/`MOL2`/SMILES
      small-molecule import.
    - Extend `prep/mlmm.py` and `mlmm.py` to support **covalent-boundary ML/MM**
-     (link-atom projection `L = R_Q1 + g * (R_M1 - R_Q1)` with exact analytic
-     chain-rule force redistribution, boundary charge-shift redistribution, and
-     classical-environment `nbfix_type_pairs` compatibility) so covalently
+     (`strip_covalent_active_region()`, `LinkAtomSpec`, `project_link_atoms()`,
+     `project_link_forces()`, and `CovalentMLMMForceTerm`) with link-atom
+     projection `L = R_Q1 + g * (R_M1 - R_Q1)`, exact analytic chain-rule force
+     redistribution, boundary charge-shift redistribution (`M1 -> M2`), and
+     classical-environment `nbfix_type_pairs` compatibility so covalently
      embedded active sites such as `mVenus` `CR2 + Glu221` run natively without
      rejecting cross-boundary bonds.
    - Expose a user-facing `mlx-atomistic` CLI (`prep`, `run`, `inspect`) with

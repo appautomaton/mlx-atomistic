@@ -11,11 +11,39 @@ results, but `mlx_atomistic` owns trajectory generation.
   parsing helpers. These tools do not run MD.
 - `mlx-atomistic[viz]`: notebook visualization and trajectory analysis.
 
-Raw PDB/mmCIF coordinates are accepted for visualization and selection, not as
-general production MD input. Bundled examples are explicit exceptions:
-`mlx_atomistic.prep` includes versioned internal templates for specific systems so
-notebooks can build runnable MLX artifacts without an external simulator or
-user-supplied topology files.
+## Native Zero-OpenMM Preparation and CLI
+
+`mlx_atomistic.prep.builder` prepares production `PreparedSystem` artifacts
+directly from raw PDB, mmCIF, XYZ, SDF, MOL2, or SMILES inputs using only
+Python, NumPy, SciPy, and MLX. No OpenMM, gemmi, or RDKit installation is
+required for standard protein preparation, and optional gemmi or RDKit hooks
+are used only when installed.
+
+- **Structure cleaning and protonation:** `load_structure()`,
+  `clean_structure()`, and `add_hydrogens()` select highest-occupancy altlocs,
+  strip non-protein hetero records unless kept, detect disulfide bridges and
+  missing loops, rebuild missing sidechain atoms and terminal `OXT`, add
+  optional `ACE`/`NME` caps, and assign pH-dependent or explicit per-residue
+  protonation states such as `{("A", 221): "GLH"}`.
+- **Native XML force-field matching:** `XMLForceField` parses OpenMM-format
+  XML force fields directly, including bundled AMBER `amber14/protein.ff14SB.xml`
+  and `amber14/tip3p.xml` under `src/mlx_atomistic/prep/ff_data/` as well as
+  user-supplied CHARMM36 XML files (`<CustomTorsionForce>`, `<Script>` improper
+  tables, Urey-Bradley, CMAP, and `<LennardJonesForce>` NBFIX overrides).
+  `charmm_residue_to_xml()` converts custom CHARMM `.rtf`, `.str`, and `.prm`
+  residues into OpenMM-format XML.
+- **Solvation, ionization, and small molecules:** `solvate_and_ionize()` tiles
+  the bundled 216-water TIP3P box (`tip3p_box_216.json`), removes steric
+  clashes, neutralizes net charge, and adds physiological salt.
+  `prepare_molecule_from_file()` and `prepare_molecule_from_smiles()` build
+  neutral or charged small-molecule inputs for MLIP or QC workflows.
+- **End-to-end pipeline and CLI:** `prepare_pdb()` runs the full raw-PDB to
+  `PreparedSystem` pipeline. The `mlx-atomistic` command-line tool exposes
+  `mlx-atomistic prep`, `mlx-atomistic run` (including `--staged`
+  minimize, heat, equilibrate, and production), and `mlx-atomistic inspect`.
+
+Bundled examples remain available under `mlx_atomistic.prep` so notebooks can
+also build fixed test fixtures without external inputs.
 
 ## Production Artifact Contract
 

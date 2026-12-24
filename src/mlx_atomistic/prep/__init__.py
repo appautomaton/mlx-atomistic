@@ -7,6 +7,33 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from mlx_atomistic.prep._errors import TopologyImportError
+    from mlx_atomistic.prep.builder import (
+        BUNDLED_FF_DATA_DIR,
+        DEFAULT_FORCEFIELD_FILES,
+        AtomRecord,
+        Chain,
+        CleanStructureResult,
+        CrossLink,
+        MissingAtomsReport,
+        MissingLoop,
+        MoleculeInput,
+        Residue,
+        Structure,
+        XMLForceField,
+        add_hydrogens,
+        charmm_residue_to_xml,
+        clean_structure,
+        load_structure,
+        prepare_molecule_from_file,
+        prepare_molecule_from_smiles,
+        prepare_pdb,
+        resolve_ff_xml_path,
+        solvate_and_ionize,
+    )
+    from mlx_atomistic.prep.cli import (
+        StagedProtocolConfig,
+        run_staged_protocol,
+    )
     from mlx_atomistic.prep.gpcrmd import (
         GPCRMD_IMPORT_REPORT_NAME,
         GPCRMD_WORKLOAD_MANIFEST_NAME,
@@ -40,6 +67,12 @@ if TYPE_CHECKING:
         save_prepared_system,
         synthetic_prepared_system,
         write_view_pdb,
+    )
+    from mlx_atomistic.prep.mlmm import (
+        COVALENT_STRIP_SCHEMA,
+        DEFAULT_LINK_SCALE_FACTORS,
+        strip_covalent_active_region,
+        strip_solute_internal_terms,
     )
     from mlx_atomistic.prep.prepare import (
         MissingPrepDependencyError,
@@ -81,9 +114,46 @@ if TYPE_CHECKING:
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     "ARTIFACT_VERSION": ("mlx_atomistic.prep.schema", "ARTIFACT_VERSION"),
+    "BUNDLED_FF_DATA_DIR": ("mlx_atomistic.prep.builder", "BUNDLED_FF_DATA_DIR"),
+    "COVALENT_STRIP_SCHEMA": ("mlx_atomistic.prep.mlmm", "COVALENT_STRIP_SCHEMA"),
+    "DEFAULT_FORCEFIELD_FILES": ("mlx_atomistic.prep.builder", "DEFAULT_FORCEFIELD_FILES"),
     "DEFAULT_HMR_TARGET_HYDROGEN_MASS": (
         "mlx_atomistic.prep.hmr",
         "DEFAULT_HMR_TARGET_HYDROGEN_MASS",
+    ),
+    "DEFAULT_LINK_SCALE_FACTORS": ("mlx_atomistic.prep.mlmm", "DEFAULT_LINK_SCALE_FACTORS"),
+    "AtomRecord": ("mlx_atomistic.prep.builder", "AtomRecord"),
+    "Chain": ("mlx_atomistic.prep.builder", "Chain"),
+    "CleanStructureResult": ("mlx_atomistic.prep.builder", "CleanStructureResult"),
+    "CrossLink": ("mlx_atomistic.prep.builder", "CrossLink"),
+    "MissingAtomsReport": ("mlx_atomistic.prep.builder", "MissingAtomsReport"),
+    "MissingLoop": ("mlx_atomistic.prep.builder", "MissingLoop"),
+    "MoleculeInput": ("mlx_atomistic.prep.builder", "MoleculeInput"),
+    "Residue": ("mlx_atomistic.prep.builder", "Residue"),
+    "Structure": ("mlx_atomistic.prep.builder", "Structure"),
+    "XMLForceField": ("mlx_atomistic.prep.builder", "XMLForceField"),
+    "add_hydrogens": ("mlx_atomistic.prep.builder", "add_hydrogens"),
+    "charmm_residue_to_xml": ("mlx_atomistic.prep.builder", "charmm_residue_to_xml"),
+    "clean_structure": ("mlx_atomistic.prep.builder", "clean_structure"),
+    "load_structure": ("mlx_atomistic.prep.builder", "load_structure"),
+    "prepare_molecule_from_file": (
+        "mlx_atomistic.prep.builder",
+        "prepare_molecule_from_file",
+    ),
+    "prepare_molecule_from_smiles": (
+        "mlx_atomistic.prep.builder",
+        "prepare_molecule_from_smiles",
+    ),
+    "prepare_pdb": ("mlx_atomistic.prep.builder", "prepare_pdb"),
+    "resolve_ff_xml_path": ("mlx_atomistic.prep.builder", "resolve_ff_xml_path"),
+    "solvate_and_ionize": ("mlx_atomistic.prep.builder", "solvate_and_ionize"),
+    "strip_covalent_active_region": (
+        "mlx_atomistic.prep.mlmm",
+        "strip_covalent_active_region",
+    ),
+    "strip_solute_internal_terms": (
+        "mlx_atomistic.prep.mlmm",
+        "strip_solute_internal_terms",
     ),
     "GPCRMD_IMPORT_REPORT_NAME": (
         "mlx_atomistic.prep.gpcrmd",
@@ -124,6 +194,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "SOLVATED_LIGAND_RECEPTOR_PARAMETER_SOURCE",
     ),
     "SolvatedExampleError": ("mlx_atomistic.prep.solvated_example", "SolvatedExampleError"),
+    "StagedProtocolConfig": ("mlx_atomistic.prep.cli", "StagedProtocolConfig"),
     "T4L_BENZENE_PARAMETER_SOURCE": (
         "mlx_atomistic.prep.t4l_benzene",
         "T4L_BENZENE_PARAMETER_SOURCE",
@@ -197,6 +268,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "run_gpcrmd_mlx": ("mlx_atomistic.prep.runner", "run_gpcrmd_mlx"),
     "run_mlx": ("mlx_atomistic.prep.runner", "run_mlx"),
+    "run_staged_protocol": ("mlx_atomistic.prep.cli", "run_staged_protocol"),
     "run_steered_mlx": ("mlx_atomistic.prep.runner", "run_steered_mlx"),
     "save_prepared_system": ("mlx_atomistic.prep.io", "save_prepared_system"),
     "select_gpcrmd_target": ("mlx_atomistic.prep.gpcrmd", "select_gpcrmd_target"),
@@ -220,12 +292,37 @@ _SUBMODULES: frozenset[str] = (
         if module_name.startswith("mlx_atomistic.prep.")
         and not module_name.split(".", 3)[2].startswith("_")
     )
-    | {"gpcrmd_benchmark", "notebook", "replicas"}
+    | {"builder", "gpcrmd_benchmark", "mlmm", "notebook", "replicas"}
 )
 
 __all__ = [
     "ARTIFACT_VERSION",
+    "AtomRecord",
+    "BUNDLED_FF_DATA_DIR",
+    "COVALENT_STRIP_SCHEMA",
+    "Chain",
+    "CleanStructureResult",
+    "CrossLink",
+    "DEFAULT_FORCEFIELD_FILES",
     "DEFAULT_HMR_TARGET_HYDROGEN_MASS",
+    "DEFAULT_LINK_SCALE_FACTORS",
+    "MissingAtomsReport",
+    "MissingLoop",
+    "MoleculeInput",
+    "Residue",
+    "Structure",
+    "XMLForceField",
+    "add_hydrogens",
+    "charmm_residue_to_xml",
+    "clean_structure",
+    "load_structure",
+    "prepare_molecule_from_file",
+    "prepare_molecule_from_smiles",
+    "prepare_pdb",
+    "resolve_ff_xml_path",
+    "solvate_and_ionize",
+    "strip_covalent_active_region",
+    "strip_solute_internal_terms",
     "GPCRMD_IMPORT_REPORT_NAME",
     "GPCRMD_WORKLOAD_MANIFEST_NAME",
     "GPCRmdCacheFileStatus",
@@ -244,6 +341,7 @@ __all__ = [
     "ProductionPrepNotImplementedError",
     "SOLVATED_LIGAND_RECEPTOR_PARAMETER_SOURCE",
     "SolvatedExampleError",
+    "StagedProtocolConfig",
     "T4L_BENZENE_PARAMETER_SOURCE",
     "TopologyImportError",
     "apply_hydrogen_mass_repartitioning",
@@ -275,6 +373,7 @@ __all__ = [
     "require_production_prep_dependencies",
     "run_gpcrmd_mlx",
     "run_mlx",
+    "run_staged_protocol",
     "run_steered_mlx",
     "save_prepared_system",
     "select_gpcrmd_target",
