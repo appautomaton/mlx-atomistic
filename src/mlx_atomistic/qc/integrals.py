@@ -330,6 +330,9 @@ class RIIntegrals:
             ``(n_aux_mp2, n_ao, n_ao)``.
         point_charges: Optional `PointChargeField` already embedded in
             ``nuclear`` and ``nuclear_repulsion_energy``.
+        eri_precision: Precision used when evaluating the three-center ERIs
+            that formed ``b_tensor`` (``"fp64"`` or ``"fp32"``). Defaults to
+            ``"fp64"``.
     """
 
     overlap: np.ndarray
@@ -340,6 +343,7 @@ class RIIntegrals:
     n_electrons: int
     b_tensor_mp2: np.ndarray | None = None
     point_charges: PointChargeField | None = None
+    eri_precision: Literal["fp64", "fp32"] = "fp64"
 
     def __post_init__(self) -> None:
         if self.point_charges is not None and not isinstance(
@@ -349,6 +353,9 @@ class RIIntegrals:
                 "point_charges must be a PointChargeField or None, "
                 f"got {type(self.point_charges).__name__}"
             )
+            raise ValueError(msg)
+        if self.eri_precision not in ("fp64", "fp32"):
+            msg = f"eri_precision must be 'fp64' or 'fp32', got {self.eri_precision!r}"
             raise ValueError(msg)
         overlap, kinetic, nuclear, e_nuc, n_elec = _validate_one_electron_and_scalars(
             self.overlap,
@@ -394,6 +401,7 @@ class RIIntegrals:
         object.__setattr__(self, "n_electrons", n_elec)
         object.__setattr__(self, "b_tensor_mp2", b_mp2)
         object.__setattr__(self, "point_charges", self.point_charges)
+        object.__setattr__(self, "eri_precision", self.eri_precision)
 
     @property
     def has_point_charges(self) -> bool:
@@ -436,6 +444,7 @@ class RIIntegrals:
         metric_2c_mp2: np.ndarray | None = None,
         eri_3c_mp2: np.ndarray | None = None,
         point_charges: PointChargeField | None = None,
+        eri_precision: Literal["fp64", "fp32"] = "fp64",
     ) -> RIIntegrals:
         """Construct `RIIntegrals` by factoring raw two- and three-center integrals.
 
@@ -452,6 +461,8 @@ class RIIntegrals:
             eri_3c_mp2: Optional three-center integrals for MP2.
             point_charges: Optional `PointChargeField` already embedded in
                 ``nuclear`` and ``nuclear_repulsion_energy``.
+            eri_precision: Precision tag recording how ``eri_3c`` was evaluated
+                (``"fp64"`` or ``"fp32"``). Defaults to ``"fp64"``.
 
         Returns:
             A validated `RIIntegrals` instance.
@@ -466,6 +477,9 @@ class RIIntegrals:
                 "point_charges must be a PointChargeField or None, "
                 f"got {type(point_charges).__name__}"
             )
+            raise ValueError(msg)
+        if eri_precision not in ("fp64", "fp32"):
+            msg = f"eri_precision must be 'fp64' or 'fp32', got {eri_precision!r}"
             raise ValueError(msg)
         if (metric_2c_mp2 is None) != (eri_3c_mp2 is None):
             msg = "metric_2c_mp2 and eri_3c_mp2 must both be provided or both be None"
@@ -511,6 +525,7 @@ class RIIntegrals:
         object.__setattr__(instance, "n_electrons", n_elec)
         object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
         object.__setattr__(instance, "point_charges", point_charges)
+        object.__setattr__(instance, "eri_precision", eri_precision)
         return instance
 
 
@@ -636,10 +651,14 @@ def compute_eri_3c(
     """Compute the three-center ERI tensor ``(P|mu nu)`` on CPU or Metal GPU.
 
     Defaults to exact float64 CPU evaluation. When ``precision="fp32"`` and
-    ``backend`` is ``"auto"`` or ``"metal"`` on an active Apple Silicon Metal
-    device, dispatches to the parallel Metal 3-center kernel with Schwarz
-    screening and automatic CPU fallback for unsupported devices or angular
-    momenta above the Metal ceiling.
+    ``backend`` is ``"auto"`` or ``"metal"``, dispatches to the parallel Metal
+    3-center kernel with Schwarz screening only when both an Apple Silicon
+    Metal GPU is available and ``mx.default_device() == mx.gpu``. Under a CPU
+    default device, unavailable Metal, or angular momenta above the Metal
+    ceiling, both ``"auto"`` and ``"metal"`` fall back cleanly to exact float64
+    CPU evaluation. This differs from `compute_point_charge_attraction`, where
+    ``backend="metal"`` streams directly on ``mx.gpu`` and raises
+    `RuntimeError` if Metal is unavailable.
 
     Args:
         basis: Orbital `BasisSet` instance.
@@ -712,6 +731,14 @@ def build_ri_integrals(
     orbital basis when ``basis`` is given as a name. String auxiliary basis
     names always use their canonical spherical convention, and custom auxiliary
     angular conventions can be supplied via a pre-built `BasisSet`.
+
+    When ``eri_precision="fp32"`` and ``eri_backend="metal"``, three-center
+    ERIs follow `compute_eri_3c` (requiring ``mx.default_device() == mx.gpu``
+    and falling back to float64 CPU otherwise), whereas point-charge embedding
+    integrals follow `compute_point_charge_attraction` (streaming explicitly on
+    ``mx.gpu`` and raising `RuntimeError` if Metal is unavailable). The
+    resulting `RIIntegrals.eri_precision` attribute records whether Metal FP32
+    three-center ERIs were actually used.
 
     Args:
         system: Target `MolecularSystem` in Bohr.
@@ -854,6 +881,11 @@ def build_ri_integrals(
         system.n_electrons,
     )
 
+    used_fp32_scf = (
+        eri_precision == "fp32"
+        and eri_backend != "cpu"
+        and can_use_metal_eri_3c(orb_basis, scf_aux)
+    )
     j2c_scf = compute_eri_2c_matrix(scf_aux)
     eri3c_scf = compute_eri_3c(
         orb_basis,
@@ -868,7 +900,13 @@ def build_ri_integrals(
     del j2c_scf, eri3c_scf
 
     b_tensor_mp2: np.ndarray | None = None
+    used_fp32_mp2 = False
     if mp2_aux is not None and mp2_aux.shells != scf_aux.shells:
+        used_fp32_mp2 = (
+            eri_precision == "fp32"
+            and eri_backend != "cpu"
+            and can_use_metal_eri_3c(orb_basis, mp2_aux)
+        )
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
         eri3c_mp2 = compute_eri_3c(
             orb_basis,
@@ -882,6 +920,9 @@ def build_ri_integrals(
         b_tensor_mp2.setflags(write=False)
         del j2c_mp2, eri3c_mp2
 
+    actual_eri_precision: Literal["fp64", "fp32"] = (
+        "fp32" if (used_fp32_scf or used_fp32_mp2) else "fp64"
+    )
     instance = object.__new__(RIIntegrals)
     object.__setattr__(instance, "overlap", ovlp)
     object.__setattr__(instance, "kinetic", kin)
@@ -891,4 +932,5 @@ def build_ri_integrals(
     object.__setattr__(instance, "n_electrons", n_elec)
     object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
     object.__setattr__(instance, "point_charges", point_charges)
+    object.__setattr__(instance, "eri_precision", actual_eri_precision)
     return instance

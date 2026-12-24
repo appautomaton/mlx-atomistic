@@ -484,12 +484,16 @@ def run_ri_cis_gradient(
     pair_screen_tol: float = 1e-15,
     backend: GradBackend = "auto",
 ) -> RICISGradientResult:
-    """Compute the analytical float64 nuclear gradient for closed-shell RI-CIS.
+    """Compute the analytical nuclear gradient for closed-shell RI-CIS.
 
-    Evaluates exact Maurice-Head-Gordon (1996) / RI-CIS nuclear gradients for
-    any singlet or triplet excited state ``state_index`` (1-indexed, for example
+    Evaluates Maurice-Head-Gordon (1996) / RI-CIS nuclear gradients for any
+    singlet or triplet excited state ``state_index`` (1-indexed, for example
     ``1`` for S1 or T1), including optional electrostatic QM/MM embedding with
-    both QM nuclear gradients and MM point-charge gradients.
+    both QM nuclear gradients and MM point-charge gradients. Uses exact float64
+    evaluation on CPU and Metal FP32/double-float kernels for three-center
+    ERIs, three-center derivatives, CIS Davidson/CPHF responses, and
+    point-charge embedding when running on Metal, accumulating and returning
+    float64 gradients.
 
     Args:
         system: Closed-shell `MolecularSystem` in Bohr.
@@ -619,7 +623,7 @@ def run_ri_cis_gradient(
             nuclear = nuclear + compute_point_charge_attraction(
                 pc_field,
                 orb_basis,
-                backend=resolved_backend,
+                backend=backend_req,
             )
         ovlp, kin, nuc, e_nuc_val, n_elec = _validate_one_electron_and_scalars(
             overlap_exact,
@@ -639,6 +643,7 @@ def run_ri_cis_gradient(
         object.__setattr__(ints_work, "n_electrons", n_elec)
         object.__setattr__(ints_work, "b_tensor_mp2", None)
         object.__setattr__(ints_work, "point_charges", pc_field)
+        object.__setattr__(ints_work, "eri_precision", eri_precision_eff)
     else:
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
@@ -659,8 +664,7 @@ def run_ri_cis_gradient(
             lindep=lindep_val,
             screen_tol=screen_tol,
             name="b_tensor",
-            eri_backend=eri_backend_eff,
-            eri_precision=eri_precision_eff,
+            eri_precision=integrals.eri_precision,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -849,7 +853,7 @@ def run_ri_cis_gradient(
             orb_basis,
             pc_field,
             d_hf,
-            backend=resolved_backend,
+            backend=backend_req,
         )
         rhf_grad = rhf_grad + g_nuc_mm_qm + g_el_mm_qm_rhf
         mm_grad_rhf = g_nuc_mm_mm + g_el_mm_mm_rhf
@@ -979,7 +983,7 @@ def run_ri_cis_gradient(
             orb_basis,
             pc_field,
             p_rel_ao,
-            backend=resolved_backend,
+            backend=backend_req,
         )
         cis_grad = cis_grad + g_qm_mm_cis
         mm_grad_tot = mm_grad_rhf + mm_grad_cis

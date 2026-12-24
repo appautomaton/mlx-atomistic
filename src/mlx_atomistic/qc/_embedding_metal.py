@@ -100,6 +100,12 @@ inline float2 df_mul(float2 a, float2 b) {
     return df_two_sum(p.x, p.y);
 }
 
+inline float2 df_mul_f(float2 a, float b) {
+    float2 p = df_two_prod(a.x, b);
+    p.y = metal::precise::fma(a.y, b, p.y);
+    return df_two_sum(p.x, p.y);
+}
+
 inline float2 df_div_f(float2 a, float b) {
     float q1 = a.x / b;
     float2 p1 = df_two_prod(q1, b);
@@ -119,7 +125,7 @@ inline float2 df_div(float2 a, float2 b) {
 }
 
 template <typename FloatPtr>
-inline float3 emb_load3(FloatPtr coords, int idx) {
+inline float3 emb_load3(FloatPtr coords, uint idx) {
     const size_t base = size_t(idx) * 3u;
     return float3(coords[base + 0u], coords[base + 1u], coords[base + 2u]);
 }
@@ -367,7 +373,7 @@ def _build_r_sum_kernel_sources(l_max: int) -> tuple[str, str]:
     if l_max == 0:
         inner_body = """
         emb_boys_hat_df(0, t_arg, lam2, f_hat);
-        acc[0] = df_add_f(acc[0], -q_m * f_hat[0]);
+        acc[0] = df_add(acc[0], df_mul_f(neg_q, f_hat[0]));
 """
         loop_decls = ""
         p_scale_decl = ""
@@ -390,10 +396,9 @@ def _build_r_sum_kernel_sources(l_max: int) -> tuple[str, str]:
         for (int d = 1; d <= {l_max}; ++d) {{
             inv_lam_pow[d] = inv_lam_pow[d - 1] * inv_lam;
         }}
-        const float neg_q = -q_m;
         for (int t = 0; t < {n_tuv}; ++t) {{
-            const float val = neg_q * (r_buf[t] * inv_lam_pow[k_emb_degs_l{l_max}[t]]);
-            acc[t] = df_add_f(acc[t], val);
+            const float r_val = r_buf[t] * inv_lam_pow[k_emb_degs_l{l_max}[t]];
+            acc[t] = df_add(acc[t], df_mul_f(neg_q, r_val));
         }}
 """
 
@@ -414,7 +419,7 @@ def _build_r_sum_kernel_sources(l_max: int) -> tuple[str, str]:
     const uint m1 = (m1_cand < n_mm) ? m1_cand : n_mm;
 
     const float p_val = p_arr[p_idx];
-{p_scale_decl}    const float3 p_xyz = emb_load3(p_pos, int(p_idx));
+{p_scale_decl}    const float3 p_xyz = emb_load3(p_pos, p_idx);
 
     float2 acc[{n_tuv}];
     for (int t = 0; t < {n_tuv}; ++t) {{
@@ -424,16 +429,18 @@ def _build_r_sum_kernel_sources(l_max: int) -> tuple[str, str]:
     float f_hat[{l_max + 1}];
 {loop_decls}
     for (uint m = m0; m < m1; ++m) {{
-        const float q_m = q_mm[m];
-        if (q_m == 0.0f) {{
+        const float q_h = q_hi[m];
+        const float q_l = q_lo[m];
+        if (q_h == 0.0f && q_l == 0.0f) {{
             continue;
         }}
-        const float3 r_xyz = emb_load3(mm_pos, int(m));
+        const float3 r_xyz = emb_load3(mm_pos, m);
         const float3 disp = p_xyz - r_xyz;
         const float r2 = dot(disp, disp);
         const float t_arg = (r2 == 0.0f) ? 0.0f : max(0.0f, p_val * r2);
         const float w2 = 2.0f * t_arg;
         const float lam2 = (w2 > 1.0f) ? w2 : 1.0f;
+        const float2 neg_q = float2(-q_h, -q_l);
 {inner_body}    }}
 
     const size_t tile_base = size_t(tile_id) * size_t({n_tuv}) * size_t(n_p) + size_t(p_idx);
@@ -478,7 +485,7 @@ def _build_grad_mm_kernel_sources(l_ab: int) -> tuple[str, str]:
     const uint p1_cand = p0 + tile_p;
     const uint p1 = (p1_cand < n_p) ? p1_cand : n_p;
 
-    const float3 r_xyz = emb_load3(mm_pos, int(m_idx));
+    const float3 r_xyz = emb_load3(mm_pos, m_idx);
     float2 acc_x = float2(0.0f, 0.0f);
     float2 acc_y = float2(0.0f, 0.0f);
     float2 acc_z = float2(0.0f, 0.0f);
@@ -491,7 +498,7 @@ def _build_grad_mm_kernel_sources(l_ab: int) -> tuple[str, str]:
     for (uint p_i = p0; p_i < p1; ++p_i) {{
         const float p_val = p_arr[p_i];
         const float s = sqrt(2.0f * p_val);
-        const float3 p_xyz = emb_load3(p_pos, int(p_i));
+        const float3 p_xyz = emb_load3(p_pos, p_i);
         const float3 disp = p_xyz - r_xyz;
         const float r2 = dot(disp, disp);
         const float t_arg = (r2 == 0.0f) ? 0.0f : max(0.0f, p_val * r2);
@@ -538,7 +545,7 @@ def _emb_r_sum_kernel(l_max: int):
     header, source = _build_r_sum_kernel_sources(l_max)
     return mx.fast.metal_kernel(
         name=f"qc_emb_r_sum_l{l_max}",
-        input_names=["p_arr", "p_pos", "mm_pos", "q_mm", "dims"],
+        input_names=["p_arr", "p_pos", "mm_pos", "q_hi", "q_lo", "dims"],
         output_names=["out_hi", "out_lo"],
         header=header,
         source=source,
@@ -643,39 +650,50 @@ def _choose_tile_layout(
     return n_tiles, tile_inner
 
 
+def _split_f64_hi_lo(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Split a float64 array into an exact double-float ``(hi, lo)`` pair."""
+
+    f64 = np.ascontiguousarray(arr, dtype=np.float64)
+    hi = np.ascontiguousarray(f64.astype(np.float32), dtype=np.float32)
+    lo = np.ascontiguousarray((f64 - hi.astype(np.float64)).astype(np.float32), dtype=np.float32)
+    return hi, lo
+
+
 def _eval_r_hat_sum_metal(
     l_max: int,
     p_gpu: mx.array,
     p_pos_gpu: mx.array,
     n_p: int,
     mm_pos_shifted: np.ndarray,
-    q_norm: np.ndarray,
+    q_hi: np.ndarray,
+    q_lo: np.ndarray,
     *,
     q_scale: float,
-    preloaded_mm: tuple[mx.array, mx.array] | None,
+    preloaded_mm: tuple[mx.array, mx.array, mx.array] | None,
     mm_upload_cap: int,
     chunk_bytes: int,
 ) -> np.ndarray:
     """Evaluate ``r_hat_sum[t, p] = -sum_M q_M * lam(p,M)^(-deg(t)) * R_hat_t`` on Metal."""
 
     n_tuv = _tuv_count(l_max)
-    n_mm_total = q_norm.shape[0]
+    n_mm_total = q_hi.shape[0]
     kernel = _emb_r_sum_kernel(l_max)
     acc = np.zeros((n_tuv, n_p), dtype=np.float64)
-    out_mem_cap = max(1 << 20, chunk_bytes // 2)
+    out_mem_cap = max(1, chunk_bytes // 2)
 
     for m0 in range(0, n_mm_total, mm_upload_cap):
         m1 = min(n_mm_total, m0 + mm_upload_cap)
         n_mm = m1 - m0
         if preloaded_mm is not None:
-            mm_pos_gpu, q_norm_gpu = preloaded_mm
+            mm_pos_gpu, q_hi_gpu, q_lo_gpu = preloaded_mm
             owns_mm = False
         else:
             mm_pos_gpu = mx.array(
                 mm_pos_shifted[m0:m1].astype(np.float32).reshape(-1),
                 dtype=mx.float32,
             )
-            q_norm_gpu = mx.array(q_norm[m0:m1].astype(np.float32), dtype=mx.float32)
+            q_hi_gpu = mx.array(q_hi[m0:m1], dtype=mx.float32)
+            q_lo_gpu = mx.array(q_lo[m0:m1], dtype=mx.float32)
             owns_mm = True
 
         n_tiles, tile_mm = _choose_tile_layout(
@@ -693,7 +711,7 @@ def _eval_r_hat_sum_metal(
             dtype=mx.int32,
         )
         out_hi_gpu, out_lo_gpu = kernel(
-            inputs=[p_gpu, p_pos_gpu, mm_pos_gpu, q_norm_gpu, dims_gpu],
+            inputs=[p_gpu, p_pos_gpu, mm_pos_gpu, q_hi_gpu, q_lo_gpu, dims_gpu],
             output_shapes=[(n_tiles, n_tuv, n_p), (n_tiles, n_tuv, n_p)],
             output_dtypes=[mx.float32, mx.float32],
             grid=(n_threads, 1, 1),
@@ -705,7 +723,7 @@ def _eval_r_hat_sum_metal(
         lo = np.asarray(out_lo_gpu, dtype=np.float32)
         del out_hi_gpu, out_lo_gpu, dims_gpu
         if owns_mm:
-            del mm_pos_gpu, q_norm_gpu
+            del mm_pos_gpu, q_hi_gpu, q_lo_gpu
 
         for tile_i in range(n_tiles):
             acc += hi[tile_i]
@@ -747,7 +765,7 @@ def _eval_grad_mm_metal(
     ed_gpu = mx.array(ed_upload.reshape(-1), dtype=mx.float32)
     kernel = _emb_grad_mm_kernel(l_ab)
     n_tuv_ab = _tuv_count(l_ab)
-    out_mem_cap = max(1 << 20, chunk_bytes // 2)
+    out_mem_cap = max(1, chunk_bytes // 2)
 
     try:
         for m0 in range(0, n_mm_total, mm_upload_cap):
@@ -880,21 +898,21 @@ def compute_point_charge_attraction_metal(
     field: PointChargeField,
     basis: BasisSet,
     *,
-    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+    chunk_bytes: int | None = None,
 ) -> np.ndarray:
     """Compute the symmetric AO point-charge attraction matrix ``V_mm`` on Metal GPU.
 
     Evaluates ``V_mm[mu, nu] = -sum_M q_M <mu | 1 / |r - R_M| | nu>`` using a
-    dimensionless scaled Hermite recurrence with double-float accumulation over
-    MM point charges. Automatically delegates any ``(l_a, l_b)`` bucket above
-    ``MAX_METAL_EMBEDDING_L_AB`` or outside FP32 dynamic range to exact float64
-    CPU evaluation.
+    dimensionless scaled Hermite recurrence with double-float charge splitting
+    and accumulation over MM point charges. Automatically delegates any
+    ``(l_a, l_b)`` bucket above ``MAX_METAL_EMBEDDING_L_AB`` or outside FP32
+    dynamic range to exact float64 CPU evaluation.
 
     Args:
         field: Validated classical `PointChargeField` in Bohr.
         basis: Validated orbital `BasisSet` instance.
-        chunk_bytes: Maximum transient Metal buffer budget per chunk in bytes.
-            Defaults to 64 MiB.
+        chunk_bytes: Optional maximum transient Metal buffer budget per chunk in
+            bytes. Uses the default 64 MiB budget when omitted.
 
     Returns:
         Contiguous symmetric float64 matrix of shape ``(n_ao, n_ao)`` in
@@ -914,7 +932,9 @@ def compute_point_charge_attraction_metal(
     if not isinstance(basis, BasisSet):
         msg = f"basis must be a BasisSet, got {type(basis).__name__}"
         raise ValueError(msg)
-    chunk_cap = _validate_chunk_bytes(chunk_bytes)
+    chunk_cap = _validate_chunk_bytes(
+        _DEFAULT_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    )
     if not mx.metal.is_available():
         msg = "compute_point_charge_attraction_metal requires Apple Silicon Metal GPU"
         raise RuntimeError(msg)
@@ -937,23 +957,25 @@ def compute_point_charge_attraction_metal(
     subs = _expand_basis(basis)
     origin = np.mean(np.array([sh.center for sh in subs], dtype=np.float64), axis=0)
     mm_pos_shifted = np.ascontiguousarray(coords_mm - origin[None, :], dtype=np.float64)
-    mm_max_norm = float(np.max(np.linalg.norm(mm_pos_shifted, axis=1)))
     mm_fp32_ok = _fp32_safe_array(
         mm_pos_shifted, max_limit=_FP32_SAFE_COORD_MAX
     ) and _fp32_safe_array(q_mm, max_limit=_FP32_SAFE_COEFF_MAX)
     if not mm_fp32_ok:
         return compute_nuclear_matrix(q_mm, coords_mm, basis)  # type: ignore[arg-type]
 
+    mm_max_norm = float(np.max(np.linalg.norm(mm_pos_shifted, axis=1)))
     q_norm = np.ascontiguousarray(q_mm / q_scale, dtype=np.float64)
+    q_hi, q_lo = _split_f64_hi_lo(q_norm)
     buckets = _group_shell_pairs_by_l(subs)
-    mm_upload_cap = max(1, (chunk_cap // 4) // 16)
+    mm_upload_cap = max(1, (chunk_cap // 4) // 20)
 
     with _bounded_embedding_metal_allocator(chunk_cap), mx.stream(mx.gpu):
-        preloaded_mm: tuple[mx.array, mx.array] | None = None
+        preloaded_mm: tuple[mx.array, mx.array, mx.array] | None = None
         if n_mm <= mm_upload_cap:
             preloaded_mm = (
                 mx.array(mm_pos_shifted.astype(np.float32).reshape(-1), dtype=mx.float32),
-                mx.array(q_norm.astype(np.float32), dtype=mx.float32),
+                mx.array(q_hi, dtype=mx.float32),
+                mx.array(q_lo, dtype=mx.float32),
             )
 
         try:
@@ -1016,14 +1038,26 @@ def compute_point_charge_attraction_metal(
                         p_pos[active_mask] - origin[None, :],
                         dtype=np.float64,
                     )
+                    e_scaled: np.ndarray | None = None
                     use_metal = l_ab <= MAX_METAL_EMBEDDING_L_AB and _can_use_metal_chunk(
                         p_act,
                         p_pos_act_shifted,
                         mm_max_norm=mm_max_norm,
                         l_max=l_ab,
                     )
+                    if use_metal:
+                        with np.errstate(**_IGNORE_FP):
+                            scale_p = pref[active_mask, None] * np.power(
+                                2.0 * p_act[:, None],
+                                0.5 * degs[None, :],
+                            )
+                            e_scaled = e_3d[active_mask] * scale_p[:, None, :]
+                        if not bool(np.all(np.isfinite(e_scaled))):
+                            use_metal = False
+                            e_scaled = None
 
                     if use_metal:
+                        assert e_scaled is not None
                         p_gpu = mx.array(p_act.astype(np.float32), dtype=mx.float32)
                         p_pos_gpu = mx.array(
                             p_pos_act_shifted.astype(np.float32).reshape(-1),
@@ -1036,7 +1070,8 @@ def compute_point_charge_attraction_metal(
                                 p_pos_gpu,
                                 p_act.shape[0],
                                 mm_pos_shifted,
-                                q_norm,
+                                q_hi,
+                                q_lo,
                                 q_scale=q_scale,
                                 preloaded_mm=preloaded_mm,
                                 mm_upload_cap=mm_upload_cap,
@@ -1046,11 +1081,6 @@ def compute_point_charge_attraction_metal(
                             del p_gpu, p_pos_gpu
 
                         with np.errstate(**_IGNORE_FP):
-                            scale_p = pref[active_mask, None] * np.power(
-                                2.0 * p_act[:, None],
-                                0.5 * degs[None, :],
-                            )
-                            e_scaled = e_3d[active_mask] * scale_p[:, None, :]
                             v_act = np.einsum("pmt,pt->pm", e_scaled, r_hat_sum.T).reshape(
                                 -1, n_fa, n_fb
                             )
@@ -1091,23 +1121,23 @@ def contract_point_charge_gradients_metal(
     field: PointChargeField,
     density: np.ndarray,
     *,
-    chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+    chunk_bytes: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Contract electronic point-charge derivatives with a density on Metal GPU.
 
     Evaluates both QM Pulay basis-center gradients and MM Hellmann-Feynman
     point-charge gradients using overflow-free scaled Hermite recurrences with
-    double-float accumulation. Automatically delegates any bucket above
-    ``MAX_METAL_EMBEDDING_L_AB`` or outside FP32 dynamic range to exact float64
-    CPU evaluation.
+    double-float charge splitting and accumulation. Automatically delegates any
+    bucket above ``MAX_METAL_EMBEDDING_L_AB`` or outside FP32 dynamic range to
+    exact float64 CPU evaluation.
 
     Args:
         system: Target QM `MolecularSystem` in Bohr.
         basis: Validated orbital `BasisSet` bound to ``system``.
         field: Validated classical `PointChargeField` in Bohr.
         density: Symmetric AO density matrix ``P`` of shape ``(n_ao, n_ao)``.
-        chunk_bytes: Maximum transient Metal buffer budget per chunk in bytes.
-            Defaults to 64 MiB.
+        chunk_bytes: Optional maximum transient Metal buffer budget per chunk in
+            bytes. Uses the default 64 MiB budget when omitted.
 
     Returns:
         Tuple ``(grad_qm, grad_mm)`` of contiguous float64 arrays with shapes
@@ -1136,7 +1166,9 @@ def contract_point_charge_gradients_metal(
     if not isinstance(field, PointChargeField):
         msg = f"field must be a PointChargeField, got {type(field).__name__}"
         raise ValueError(msg)
-    chunk_cap = _validate_chunk_bytes(chunk_bytes)
+    chunk_cap = _validate_chunk_bytes(
+        _DEFAULT_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    )
 
     n_atoms = system.n_atoms
     n_mm = field.n_charges
@@ -1170,7 +1202,6 @@ def contract_point_charge_gradients_metal(
     buckets = _group_shell_pairs_by_l_grad(subs)
     origin = np.mean(np.array([sh.center for sh in subs], dtype=np.float64), axis=0)
     mm_pos_shifted = np.ascontiguousarray(coords_mm - origin[None, :], dtype=np.float64)
-    mm_max_norm = float(np.max(np.linalg.norm(mm_pos_shifted, axis=1)))
     mm_fp32_ok = _fp32_safe_array(
         mm_pos_shifted, max_limit=_FP32_SAFE_COORD_MAX
     ) and _fp32_safe_array(q_mm, max_limit=_FP32_SAFE_COEFF_MAX)
@@ -1179,15 +1210,18 @@ def contract_point_charge_gradients_metal(
 
         return contract_point_charge_gradients(system, basis, field, d_raw, backend="cpu")
 
+    mm_max_norm = float(np.max(np.linalg.norm(mm_pos_shifted, axis=1)))
     q_norm = np.ascontiguousarray(q_mm / q_scale, dtype=np.float64)
-    mm_upload_cap = max(1, (chunk_cap // 4) // 16)
+    q_hi, q_lo = _split_f64_hi_lo(q_norm)
+    mm_upload_cap = max(1, (chunk_cap // 4) // 20)
 
     with _bounded_embedding_metal_allocator(chunk_cap), mx.stream(mx.gpu):
-        preloaded_mm: tuple[mx.array, mx.array] | None = None
-        if mm_fp32_ok and n_mm <= mm_upload_cap:
+        preloaded_mm: tuple[mx.array, mx.array, mx.array] | None = None
+        if n_mm <= mm_upload_cap:
             preloaded_mm = (
                 mx.array(mm_pos_shifted.astype(np.float32).reshape(-1), dtype=mx.float32),
-                mx.array(q_norm.astype(np.float32), dtype=mx.float32),
+                mx.array(q_hi, dtype=mx.float32),
+                mx.array(q_lo, dtype=mx.float32),
             )
 
         try:
@@ -1292,8 +1326,7 @@ def contract_point_charge_gradients_metal(
                         and _fp32_safe_array(ed_scaled_qm, max_limit=_FP32_SAFE_COEFF_MAX)
                     )
                     use_metal = (
-                        mm_fp32_ok
-                        and l_ab <= MAX_METAL_EMBEDDING_L_AB
+                        l_ab <= MAX_METAL_EMBEDDING_L_AB
                         and ed_ok
                         and _can_use_metal_chunk(
                             p_qm,
@@ -1316,7 +1349,8 @@ def contract_point_charge_gradients_metal(
                                 p_pos_gpu,
                                 p_qm.shape[0],
                                 mm_pos_shifted,
-                                q_norm,
+                                q_hi,
+                                q_lo,
                                 q_scale=q_scale,
                                 preloaded_mm=preloaded_mm,
                                 mm_upload_cap=mm_upload_cap,

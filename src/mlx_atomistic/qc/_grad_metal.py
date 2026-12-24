@@ -463,14 +463,15 @@ def compute_eri_3c_for_grad(
     *,
     pair_screen_tol: float = 1e-15,
     precision: Literal["fp64", "fp32"] = "fp64",
-    backend: Literal["cpu", "metal"] = "cpu",
+    backend: GradBackend = "cpu",
 ) -> np.ndarray:
     """Evaluate three-center ERIs for gradient workflows on CPU or Metal GPU.
 
     When ``backend == "metal"`` and ``precision == "fp32"``, dispatches
     directly to `compute_eri_3c_metal` with ``require_default_gpu=False`` so
     explicit ``backend="metal"`` gradient calls execute on Metal GPU even under
-    a CPU default MLX device.
+    a CPU default MLX device. Raises `RuntimeError` if ``backend == "metal"``
+    is requested without an available Apple Silicon Metal GPU.
 
     Args:
         basis: Orbital `BasisSet` instance.
@@ -478,29 +479,43 @@ def compute_eri_3c_for_grad(
         pair_screen_tol: Primitive-pair screening tolerance. Defaults to
             ``1e-15``.
         precision: Integral precision, ``"fp64"`` or ``"fp32"``.
-        backend: Concrete execution backend, ``"cpu"`` or ``"metal"``.
+        backend: Execution backend selector, ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"cpu"``.
 
     Returns:
         Contiguous float64 three-center ERI tensor of shape
         ``(n_aux, n_ao, n_ao)``.
+
+    Raises:
+        ValueError: If ``backend`` or ``precision`` is invalid.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     from mlx_atomistic.qc.integrals import compute_eri_3c
 
-    if backend == "metal" and precision == "fp32":
-        return compute_eri_3c_metal(
-            basis,
-            aux_basis,
-            pair_screen_tol=pair_screen_tol,
-            precision="fp32",
-            require_default_gpu=False,
-        )
+    backend_val = validate_grad_backend(backend)
+    if precision not in ("fp64", "fp32"):
+        msg = f"precision must be 'fp64' or 'fp32', got {precision!r}"
+        raise ValueError(msg)
+    if backend_val == "metal":
+        if not mx.metal.is_available():
+            msg = "compute_eri_3c_for_grad backend='metal' requires Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
+        if precision == "fp32":
+            return compute_eri_3c_metal(
+                basis,
+                aux_basis,
+                pair_screen_tol=pair_screen_tol,
+                precision="fp32",
+                require_default_gpu=False,
+            )
     return compute_eri_3c(
         basis,
         aux_basis,
         pair_screen_tol=pair_screen_tol,
         precision=precision,
-        backend=backend,
+        backend=backend_val,
     )
 
 
@@ -645,8 +660,19 @@ class _BaseCPHFMetalOperator:
         if not mx.metal.is_available():
             msg = "Metal GPU CPHF operator requires Apple Silicon Metal GPU"
             raise RuntimeError(msg)
-        if resident_cap_bytes < 1 or stream_slab_bytes < 1:
-            msg = "resident_cap_bytes and stream_slab_bytes must be positive integers"
+        if (
+            isinstance(resident_cap_bytes, bool)
+            or not isinstance(resident_cap_bytes, (int, np.integer))
+            or int(resident_cap_bytes) < 1
+        ):
+            msg = f"resident_cap_bytes must be a positive integer, got {resident_cap_bytes!r}"
+            raise ValueError(msg)
+        if (
+            isinstance(stream_slab_bytes, bool)
+            or not isinstance(stream_slab_bytes, (int, np.integer))
+            or int(stream_slab_bytes) < 1
+        ):
+            msg = f"stream_slab_bytes must be a positive integer, got {stream_slab_bytes!r}"
             raise ValueError(msg)
 
         b_arr = _validate_b_tensor_for_cphf(b_tensor)
@@ -1580,7 +1606,7 @@ def contract_eri_3c_gradient_metal(
     *,
     pair_screen_tol: float = 1e-15,
     n_atoms: int | None = None,
-    chunk_bytes: int = _DEFAULT_GRAD_CHUNK_BYTES,
+    chunk_bytes: int | None = None,
 ) -> np.ndarray:
     """Contract three-center ERI derivatives on Apple Silicon Metal GPU.
 
@@ -1600,8 +1626,8 @@ def contract_eri_3c_gradient_metal(
             ``1e-15``. Set to ``0.0`` to disable screening.
         n_atoms: Optional atom count. Inferred from ``basis`` and ``aux_basis``
             when omitted.
-        chunk_bytes: Maximum transient Metal buffer budget per chunk in bytes.
-            Defaults to 64 MiB.
+        chunk_bytes: Optional maximum transient Metal buffer budget per chunk in
+            bytes. Uses the default 64 MiB budget when omitted.
 
     Returns:
         Contiguous float64 gradient array of shape ``(n_atoms, 3)`` in
@@ -1633,10 +1659,11 @@ def contract_eri_3c_gradient_metal(
     if not math.isfinite(screen_tol) or screen_tol < 0.0:
         msg = f"pair_screen_tol must be finite and nonnegative, got {screen_tol!r}"
         raise ValueError(msg)
-    if isinstance(chunk_bytes, bool) or not isinstance(chunk_bytes, (int, np.integer)):
-        msg = f"chunk_bytes must be a positive integer, got {chunk_bytes!r}"
+    chunk_raw = _DEFAULT_GRAD_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    if isinstance(chunk_raw, bool) or not isinstance(chunk_raw, (int, np.integer)):
+        msg = f"chunk_bytes must be a positive integer, got {chunk_raw!r}"
         raise ValueError(msg)
-    chunk_cap = int(chunk_bytes)
+    chunk_cap = int(chunk_raw)
     if chunk_cap < 1:
         msg = f"chunk_bytes must be at least 1, got {chunk_cap}"
         raise ValueError(msg)
