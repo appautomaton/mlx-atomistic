@@ -1480,13 +1480,112 @@ def _matmul_transpose_no_tf32(a: mx.array, b: mx.array) -> mx.array:
     return mx.sum(a[..., :, None, :] * b[..., None, :, :], axis=-1)
 
 
+def _horn_kabsch_rotation_mx(cov: mx.array) -> mx.array:
+    """Compute proper batched SO(3) Kabsch rotations via Horn's 4x4 Jacobi solver.
+
+    Maximizes ``Tr(R^T cov)`` over ``R in SO(3)`` purely in MLX FP32 ops with no
+    host synchronization and no TF32 matrix multiplication.
+    """
+    batch = cov.shape[0]
+    if batch == 0:
+        return mx.zeros((0, 3, 3), dtype=mx.float32)
+    finite_mask = mx.all(mx.isfinite(cov), axis=(-2, -1))
+    cov_safe = mx.where(mx.isfinite(cov), cov, mx.zeros_like(cov))
+    max_abs = mx.max(mx.abs(cov_safe), axis=(-2, -1))
+    valid = finite_mask & (max_abs > 1e-30)
+    scale = mx.where(valid, max_abs, mx.ones_like(max_abs))[:, None, None]
+    m = cov_safe / scale
+
+    m00, m01, m02 = m[:, 0, 0], m[:, 0, 1], m[:, 0, 2]
+    m10, m11, m12 = m[:, 1, 0], m[:, 1, 1], m[:, 1, 2]
+    m20, m21, m22 = m[:, 2, 0], m[:, 2, 1], m[:, 2, 2]
+
+    # Symmetric 4x4 Horn-Davenport matrix stored as 4x4 scalar channels.
+    k00 = m00 + m11 + m22
+    k11 = m00 - m11 - m22
+    k22 = -m00 + m11 - m22
+    k33 = -m00 - m11 + m22
+    k01 = m21 - m12
+    k02 = m02 - m20
+    k03 = m10 - m01
+    k12 = m01 + m10
+    k13 = m02 + m20
+    k23 = m12 + m21
+
+    a = [
+        [k00, k01, k02, k03],
+        [k01, k11, k12, k13],
+        [k02, k12, k22, k23],
+        [k03, k13, k23, k33],
+    ]
+    ones = mx.ones((batch,), dtype=mx.float32)
+    zeros = mx.zeros((batch,), dtype=mx.float32)
+    v = [
+        [ones, zeros, zeros, zeros],
+        [zeros, ones, zeros, zeros],
+        [zeros, zeros, ones, zeros],
+        [zeros, zeros, zeros, ones],
+    ]
+
+    pairs = ((0, 1), (2, 3), (0, 2), (1, 3), (0, 3), (1, 2))
+    for _ in range(7):
+        for p, q in pairs:
+            apq = a[p][q]
+            app = a[p][p]
+            aqq = a[q][q]
+            active = mx.abs(apq) > 1e-12
+            apq_safe = mx.where(active, apq, ones)
+            tau = (aqq - app) / (2.0 * apq_safe)
+            sign_tau = mx.where(tau >= 0.0, ones, -ones)
+            t = mx.where(active, sign_tau / (mx.abs(tau) + mx.sqrt(1.0 + tau * tau)), zeros)
+            c = mx.rsqrt(1.0 + t * t)
+            s = t * c
+
+            # Symmetric Jacobi similarity transform A <- G^T A G.
+            new_app = c * c * app - 2.0 * s * c * apq + s * s * aqq
+            new_aqq = s * s * app + 2.0 * s * c * apq + c * c * aqq
+            a[p][p] = new_app
+            a[q][q] = new_aqq
+            a[p][q] = zeros
+            a[q][p] = zeros
+            for r in range(4):
+                if r in (p, q):
+                    continue
+                arp = a[r][p]
+                arq = a[r][q]
+                nrp = c * arp - s * arq
+                nrq = s * arp + c * arq
+                a[r][p] = nrp
+                a[p][r] = nrp
+                a[r][q] = nrq
+                a[q][r] = nrq
+            # Accumulate eigenvector columns V <- V G.
+            for r in range(4):
+                vrp = v[r][p]
+                vrq = v[r][q]
+                v[r][p] = c * vrp - s * vrq
+                v[r][q] = s * vrp + c * vrq
+
+    diag = mx.stack([a[0][0], a[1][1], a[2][2], a[3][3]], axis=-1)
+    best_idx = mx.argmax(diag, axis=-1)
+    mask_best = (mx.arange(4, dtype=best_idx.dtype)[None, :] == best_idx[:, None]).astype(
+        mx.float32
+    )
+    v_mat = mx.stack([mx.stack(row, axis=-1) for row in v], axis=-2)
+    q_best = mx.sum(v_mat * mask_best[:, None, :], axis=-1)
+    rot = _quaternion_to_matrix(q_best)
+    eye3 = mx.broadcast_to(mx.eye(3, dtype=mx.float32), (batch, 3, 3))
+    rot_finite = valid & mx.all(mx.isfinite(rot), axis=(-2, -1))
+    return mx.where(rot_finite[:, None, None], rot, eye3)
+
+
 def weighted_rigid_align(
     source_coords: mx.array,
     dest_coords: mx.array,
     weights: mx.array,
     mask: mx.array,
 ) -> tuple[mx.array, mx.array, mx.array]:
-    """Align ``source_coords`` onto ``dest_coords`` via weighted Kabsch SVD on CPU.
+    """Align ``source_coords`` onto ``dest_coords`` via batched MLX Horn-Kabsch alignment.
 
     Args:
         source_coords: Mobile coordinates with shape ``(B, N, 3)``.
@@ -1510,21 +1609,7 @@ def weighted_rigid_align(
     dst_c = dst - dst_centroid
 
     cov = matmul_fp32(mx.swapaxes(w * dst_c, -1, -2), src_c)
-    cov_np = np.asarray(cov, dtype=np.float64)
-    batch = src.shape[0]
-    rot_np = np.broadcast_to(np.eye(3, dtype=np.float64), (batch, 3, 3)).copy()
-    if np.all(np.isfinite(cov_np)):
-        try:
-            u_np, _, vt_np = np.linalg.svd(cov_np)
-        except np.linalg.LinAlgError:
-            u_np = vt_np = None
-        if u_np is not None and np.all(np.isfinite(u_np)) and np.all(np.isfinite(vt_np)):
-            det_np = np.linalg.det(u_np @ vt_np)
-            u_signed = u_np.copy()
-            # Flipping the last singular vector yields the optimal proper SO(3) rotation.
-            u_signed[det_np < 0.0, :, 2] *= -1.0
-            rot_np = u_signed @ vt_np
-    rotation = mx.array(rot_np.astype(np.float32), dtype=mx.float32)
+    rotation = _horn_kabsch_rotation_mx(cov)
 
     aligned = _matmul_transpose_no_tf32(src_c, rotation) + dst_centroid
     translation = (dst_centroid - _matmul_transpose_no_tf32(src_centroid, rotation)).squeeze(1)
@@ -1719,7 +1804,7 @@ def run_edm_sampler(
     gamma_0: float = DEFAULT_EDM_GAMMA_0,
     gamma_min: float = DEFAULT_EDM_GAMMA_MIN,
     alignment_reverse_diff: bool = True,
-    injected_noise: Mapping[str, np.ndarray] | None = None,
+    injected_noise: Mapping[str, np.ndarray | mx.array] | None = None,
     record_steps: Sequence[int] | None = None,
     mode: Literal["structure", "equilibrium"] | None = None,
 ) -> SamplingDiagnostics:
@@ -1812,29 +1897,56 @@ def run_edm_sampler(
     sigmas = np.asarray(sigmas_mx, dtype=np.float32)
     gammas = np.where(sigmas > gamma_min, gamma_0, 0.0).astype(np.float32)
 
-    rng = np.random.default_rng(seed)
+    root_seed_u64 = int(np.random.SeedSequence(seed).generate_state(1, dtype=np.uint64)[0])
+    step_keys = mx.random.split(mx.random.key(root_seed_u64), 1 + 3 * num_steps)
+
     if injected_noise is not None and "init_noise" in injected_noise:
-        init_noise = np.asarray(injected_noise["init_noise"], dtype=np.float32)
+        raw_init = injected_noise["init_noise"]
+        init_noise_mx = (
+            raw_init.astype(mx.float32)
+            if isinstance(raw_init, mx.array)
+            else mx.array(np.asarray(raw_init, dtype=np.float32), dtype=mx.float32)
+        )
     else:
-        init_noise = rng.standard_normal((batch_total, num_atoms, 3), dtype=np.float32)
+        init_noise_mx = mx.random.normal(
+            (batch_total, num_atoms, 3), dtype=mx.float32, key=step_keys[0]
+        )
 
-    inj_quat = (
-        np.asarray(injected_noise["quat_gauss"], dtype=np.float32)
-        if injected_noise is not None and "quat_gauss" in injected_noise
-        else None
+    inj_quat_mx = (
+        injected_noise["quat_gauss"].astype(mx.float32)
+        if injected_noise is not None
+        and "quat_gauss" in injected_noise
+        and isinstance(injected_noise["quat_gauss"], mx.array)
+        else (
+            mx.array(np.asarray(injected_noise["quat_gauss"], dtype=np.float32), dtype=mx.float32)
+            if injected_noise is not None and "quat_gauss" in injected_noise
+            else None
+        )
     )
-    inj_trans = (
-        np.asarray(injected_noise["trans_gauss"], dtype=np.float32)
-        if injected_noise is not None and "trans_gauss" in injected_noise
-        else None
+    inj_trans_mx = (
+        injected_noise["trans_gauss"].astype(mx.float32)
+        if injected_noise is not None
+        and "trans_gauss" in injected_noise
+        and isinstance(injected_noise["trans_gauss"], mx.array)
+        else (
+            mx.array(np.asarray(injected_noise["trans_gauss"], dtype=np.float32), dtype=mx.float32)
+            if injected_noise is not None and "trans_gauss" in injected_noise
+            else None
+        )
     )
-    inj_eps = (
-        np.asarray(injected_noise["eps_gauss"], dtype=np.float32)
-        if injected_noise is not None and "eps_gauss" in injected_noise
-        else None
+    inj_eps_mx = (
+        injected_noise["eps_gauss"].astype(mx.float32)
+        if injected_noise is not None
+        and "eps_gauss" in injected_noise
+        and isinstance(injected_noise["eps_gauss"], mx.array)
+        else (
+            mx.array(np.asarray(injected_noise["eps_gauss"], dtype=np.float32), dtype=mx.float32)
+            if injected_noise is not None and "eps_gauss" in injected_noise
+            else None
+        )
     )
 
-    atom_coords = mx.array(float(sigmas[0]) * init_noise, dtype=mx.float32)
+    atom_coords = float(sigmas[0]) * init_noise_mx
     mx.eval(atom_coords)
 
     step_active_memory: list[int] = []
@@ -1847,32 +1959,37 @@ def run_edm_sampler(
         sigma_t = float(sigmas[step_idx + 1])
         gamma = float(gammas[step_idx + 1])
 
-        quat_np = (
-            inj_quat[step_idx]
-            if inj_quat is not None
-            else rng.standard_normal((batch_total, 4), dtype=np.float32)
+        base_k = 1 + 3 * step_idx
+        quat_mx = (
+            inj_quat_mx[step_idx]
+            if inj_quat_mx is not None
+            else mx.random.normal((batch_total, 4), dtype=mx.float32, key=step_keys[base_k])
         )
-        trans_np = (
-            inj_trans[step_idx]
-            if inj_trans is not None
-            else rng.standard_normal((batch_total, 1, 3), dtype=np.float32)
+        trans_mx = (
+            inj_trans_mx[step_idx]
+            if inj_trans_mx is not None
+            else mx.random.normal(
+                (batch_total, 1, 3), dtype=mx.float32, key=step_keys[base_k + 1]
+            )
         )
-        eps_np = (
-            inj_eps[step_idx]
-            if inj_eps is not None
-            else rng.standard_normal((batch_total, num_atoms, 3), dtype=np.float32)
+        eps_mx = (
+            inj_eps_mx[step_idx]
+            if inj_eps_mx is not None
+            else mx.random.normal(
+                (batch_total, num_atoms, 3), dtype=mx.float32, key=step_keys[base_k + 2]
+            )
         )
 
         rotation, translation = compute_random_augmentation_from_noise(
-            mx.array(quat_np, dtype=mx.float32),
-            mx.array(trans_np, dtype=mx.float32),
+            quat_mx,
+            trans_mx,
             s_trans=1.0,
         )
         atom_coords = augment_coordinates(atom_coords, rotation, translation, atom_mask_f)
 
         t_hat = sigma_tm * (1.0 + gamma)
         noise_std = noise_scale * math.sqrt(max(t_hat * t_hat - sigma_tm * sigma_tm, 0.0))
-        atom_coords_noisy = atom_coords + mx.array(noise_std * eps_np, dtype=mx.float32)
+        atom_coords_noisy = atom_coords + noise_std * eps_mx
 
         sigmas_step = mx.full((batch_total,), t_hat, dtype=mx.float32)
         denoised = denoise_step(
@@ -1926,7 +2043,7 @@ def run_edm_sampler(
 
 def _slice_or_draw_chunk_noise(
     *,
-    injected_noise: Mapping[str, np.ndarray] | None,
+    injected_noise: Mapping[str, np.ndarray | mx.array] | None,
     child_seeds: list[np.random.SeedSequence],
     batch_base: int,
     total_samples: int,
@@ -1934,112 +2051,113 @@ def _slice_or_draw_chunk_noise(
     end: int,
     num_steps: int,
     num_atoms: int,
-) -> dict[str, np.ndarray]:
-    """Slice injected ensemble noise or draw chunk-invariant per-sample Gaussian noise."""
+) -> dict[str, mx.array]:
+    """Slice injected ensemble noise or draw chunk-invariant per-sample MLX Gaussian noise."""
     chunk_size = end - start
     chunk_batch = batch_base * chunk_size
-    chunk_noise: dict[str, np.ndarray] = {}
+    chunk_noise: dict[str, mx.array] = {}
 
     if injected_noise is not None and "init_noise" in injected_noise:
-        arr = np.asarray(injected_noise["init_noise"], dtype=np.float32)
+        raw = injected_noise["init_noise"]
+        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
+            np.asarray(raw, dtype=np.float32), dtype=mx.float32
+        )
         expected = (batch_base * total_samples, num_atoms, 3)
-        if arr.shape != expected:
+        if tuple(arr.shape) != expected:
             raise ValueError(
-                f"injected_noise['init_noise'] expected shape {expected}, got {arr.shape}."
+                f"injected_noise['init_noise'] expected shape {expected}, got {tuple(arr.shape)}."
             )
-        chunk_noise["init_noise"] = (
-            arr.reshape(batch_base, total_samples, num_atoms, 3)[:, start:end, :, :]
-            .reshape(chunk_batch, num_atoms, 3)
-            .copy()
-        )
+        chunk_noise["init_noise"] = arr.reshape(
+            batch_base, total_samples, num_atoms, 3
+        )[:, start:end, :, :].reshape(chunk_batch, num_atoms, 3)
     if injected_noise is not None and "quat_gauss" in injected_noise:
-        arr = np.asarray(injected_noise["quat_gauss"], dtype=np.float32)
+        raw = injected_noise["quat_gauss"]
+        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
+            np.asarray(raw, dtype=np.float32), dtype=mx.float32
+        )
         expected = (num_steps, batch_base * total_samples, 4)
-        if arr.shape != expected:
+        if tuple(arr.shape) != expected:
             raise ValueError(
-                f"injected_noise['quat_gauss'] expected shape {expected}, got {arr.shape}."
+                f"injected_noise['quat_gauss'] expected shape {expected}, got {tuple(arr.shape)}."
             )
-        chunk_noise["quat_gauss"] = (
-            arr.reshape(num_steps, batch_base, total_samples, 4)[:, :, start:end, :]
-            .reshape(num_steps, chunk_batch, 4)
-            .copy()
-        )
+        chunk_noise["quat_gauss"] = arr.reshape(
+            num_steps, batch_base, total_samples, 4
+        )[:, :, start:end, :].reshape(num_steps, chunk_batch, 4)
     if injected_noise is not None and "trans_gauss" in injected_noise:
-        arr = np.asarray(injected_noise["trans_gauss"], dtype=np.float32)
+        raw = injected_noise["trans_gauss"]
+        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
+            np.asarray(raw, dtype=np.float32), dtype=mx.float32
+        )
         expected = (num_steps, batch_base * total_samples, 1, 3)
-        if arr.shape != expected:
+        if tuple(arr.shape) != expected:
             raise ValueError(
-                f"injected_noise['trans_gauss'] expected shape {expected}, got {arr.shape}."
+                f"injected_noise['trans_gauss'] expected shape {expected}, got {tuple(arr.shape)}."
             )
-        chunk_noise["trans_gauss"] = (
-            arr.reshape(num_steps, batch_base, total_samples, 1, 3)[:, :, start:end, :, :]
-            .reshape(num_steps, chunk_batch, 1, 3)
-            .copy()
-        )
+        chunk_noise["trans_gauss"] = arr.reshape(
+            num_steps, batch_base, total_samples, 1, 3
+        )[:, :, start:end, :, :].reshape(num_steps, chunk_batch, 1, 3)
     if injected_noise is not None and "eps_gauss" in injected_noise:
-        arr = np.asarray(injected_noise["eps_gauss"], dtype=np.float32)
-        expected = (num_steps, batch_base * total_samples, num_atoms, 3)
-        if arr.shape != expected:
-            raise ValueError(
-                f"injected_noise['eps_gauss'] expected shape {expected}, got {arr.shape}."
-            )
-        chunk_noise["eps_gauss"] = (
-            arr.reshape(num_steps, batch_base, total_samples, num_atoms, 3)[:, :, start:end, :, :]
-            .reshape(num_steps, chunk_batch, num_atoms, 3)
-            .copy()
+        raw = injected_noise["eps_gauss"]
+        arr = raw.astype(mx.float32) if isinstance(raw, mx.array) else mx.array(
+            np.asarray(raw, dtype=np.float32), dtype=mx.float32
         )
+        expected = (num_steps, batch_base * total_samples, num_atoms, 3)
+        if tuple(arr.shape) != expected:
+            raise ValueError(
+                f"injected_noise['eps_gauss'] expected shape {expected}, got {tuple(arr.shape)}."
+            )
+        chunk_noise["eps_gauss"] = arr.reshape(
+            num_steps, batch_base, total_samples, num_atoms, 3
+        )[:, :, start:end, :, :].reshape(num_steps, chunk_batch, num_atoms, 3)
 
     need_init = "init_noise" not in chunk_noise
     need_quat = "quat_gauss" not in chunk_noise
     need_trans = "trans_gauss" not in chunk_noise
     need_eps = "eps_gauss" not in chunk_noise
     if need_init or need_quat or need_trans or need_eps:
-        init_buf = (
-            np.empty((batch_base, chunk_size, num_atoms, 3), dtype=np.float32)
-            if need_init
-            else None
-        )
-        quat_buf = (
-            np.empty((num_steps, batch_base, chunk_size, 4), dtype=np.float32)
-            if need_quat
-            else None
-        )
-        trans_buf = (
-            np.empty((num_steps, batch_base, chunk_size, 1, 3), dtype=np.float32)
-            if need_trans
-            else None
-        )
-        eps_buf = (
-            np.empty((num_steps, batch_base, chunk_size, num_atoms, 3), dtype=np.float32)
-            if need_eps
-            else None
-        )
-        for local_idx, sample_idx in enumerate(range(start, end)):
-            sample_rng = np.random.default_rng(child_seeds[sample_idx])
-            if init_buf is not None:
-                init_buf[:, local_idx, :, :] = sample_rng.standard_normal(
-                    (batch_base, num_atoms, 3), dtype=np.float32
+        init_parts: list[mx.array] = []
+        quat_parts: list[mx.array] = []
+        trans_parts: list[mx.array] = []
+        eps_parts: list[mx.array] = []
+        for sample_idx in range(start, end):
+            s_u64 = int(child_seeds[sample_idx].generate_state(1, dtype=np.uint64)[0])
+            s_keys = mx.random.split(mx.random.key(s_u64), 4)
+            if need_init:
+                init_parts.append(
+                    mx.random.normal((batch_base, 1, num_atoms, 3), dtype=mx.float32, key=s_keys[0])
                 )
-            if quat_buf is not None:
-                quat_buf[:, :, local_idx, :] = sample_rng.standard_normal(
-                    (num_steps, batch_base, 4), dtype=np.float32
+            if need_quat:
+                quat_parts.append(
+                    mx.random.normal((num_steps, batch_base, 1, 4), dtype=mx.float32, key=s_keys[1])
                 )
-            if trans_buf is not None:
-                trans_buf[:, :, local_idx, :, :] = sample_rng.standard_normal(
-                    (num_steps, batch_base, 1, 3), dtype=np.float32
+            if need_trans:
+                trans_parts.append(
+                    mx.random.normal(
+                        (num_steps, batch_base, 1, 1, 3), dtype=mx.float32, key=s_keys[2]
+                    )
                 )
-            if eps_buf is not None:
-                eps_buf[:, :, local_idx, :, :] = sample_rng.standard_normal(
-                    (num_steps, batch_base, num_atoms, 3), dtype=np.float32
+            if need_eps:
+                eps_parts.append(
+                    mx.random.normal(
+                        (num_steps, batch_base, 1, num_atoms, 3), dtype=mx.float32, key=s_keys[3]
+                    )
                 )
-        if init_buf is not None:
-            chunk_noise["init_noise"] = init_buf.reshape(chunk_batch, num_atoms, 3)
-        if quat_buf is not None:
-            chunk_noise["quat_gauss"] = quat_buf.reshape(num_steps, chunk_batch, 4)
-        if trans_buf is not None:
-            chunk_noise["trans_gauss"] = trans_buf.reshape(num_steps, chunk_batch, 1, 3)
-        if eps_buf is not None:
-            chunk_noise["eps_gauss"] = eps_buf.reshape(num_steps, chunk_batch, num_atoms, 3)
+        if need_init:
+            chunk_noise["init_noise"] = mx.concatenate(init_parts, axis=1).reshape(
+                chunk_batch, num_atoms, 3
+            )
+        if need_quat:
+            chunk_noise["quat_gauss"] = mx.concatenate(quat_parts, axis=2).reshape(
+                num_steps, chunk_batch, 4
+            )
+        if need_trans:
+            chunk_noise["trans_gauss"] = mx.concatenate(trans_parts, axis=2).reshape(
+                num_steps, chunk_batch, 1, 3
+            )
+        if need_eps:
+            chunk_noise["eps_gauss"] = mx.concatenate(eps_parts, axis=2).reshape(
+                num_steps, chunk_batch, num_atoms, 3
+            )
     return chunk_noise
 
 
@@ -2061,7 +2179,7 @@ def sample_bioemu2_ensemble(
     alignment_reverse_diff: bool = True,
     seed: int = 0,
     record_steps: Sequence[int] | None = None,
-    injected_noise: Mapping[str, np.ndarray] | None = None,
+    injected_noise: Mapping[str, np.ndarray | mx.array] | None = None,
     cache_limit_bytes: int = DEFAULT_ENSEMBLE_CACHE_LIMIT_BYTES,
     method_feature: int | None = None,
     trunk: TrunkEmbeddings | None = None,
@@ -2222,7 +2340,12 @@ def sample_bioemu2_ensemble(
         }
         for key, expected in expected_shapes.items():
             if key in injected_noise:
-                arr_shape = np.asarray(injected_noise[key]).shape
+                raw_val = injected_noise[key]
+                arr_shape = (
+                    tuple(raw_val.shape)
+                    if isinstance(raw_val, mx.array)
+                    else np.asarray(raw_val).shape
+                )
                 if arr_shape != expected:
                     raise ValueError(
                         f"injected_noise[{key!r}] expected shape {expected}, got {arr_shape}."

@@ -254,7 +254,7 @@ def prepare_pdb(
                 cell=bundle.system.cell,
                 cutoff=float(nonbonded_cutoff),
                 skin=2.0,
-                backend="periodic_cell_list",
+                backend="auto",
             )
             if bundle.system.cell is not None
             else None

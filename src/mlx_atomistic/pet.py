@@ -437,6 +437,65 @@ class PETModel:
         return self._arrays[f"{name}.weight"] * scaled + self._arrays[f"{name}.bias"]
 
 
+_EV_TO_KJ_HI_F32 = float(np.float32(EV_TO_KJ_MOL_CODATA))
+_EV_TO_KJ_LO_F32 = float(np.float32(EV_TO_KJ_MOL_CODATA - _EV_TO_KJ_HI_F32))
+
+
+def _df_two_sum(a: mx.array, b: mx.array) -> tuple[mx.array, mx.array]:
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def _df_add(
+    a_hi: mx.array, a_lo: mx.array, b_hi: mx.array, b_lo: mx.array
+) -> tuple[mx.array, mx.array]:
+    s_hi, s_lo = _df_two_sum(a_hi, b_hi)
+    t_hi, t_lo = _df_two_sum(a_lo, b_lo)
+    s_lo = s_lo + t_hi
+    s_hi, s_lo = _df_two_sum(s_hi, s_lo)
+    s_lo = s_lo + t_lo
+    return _df_two_sum(s_hi, s_lo)
+
+
+def _sum_scaled_compensated(energies: mx.array, dtype: mx.Dtype) -> mx.array:
+    """Sum atomic energies with double-float accuracy on device and scale to kJ/mol."""
+
+    if dtype == mx.float64:
+        return mx.sum(energies) * mx.array(EV_TO_KJ_MOL_CODATA, dtype=mx.float64)
+    hi = energies.astype(mx.float32).reshape(-1)
+    n = hi.shape[0]
+    if n == 0:
+        return mx.array(0.0, dtype=dtype)
+    lo = mx.zeros_like(hi)
+    while n > 1:
+        half = n // 2
+        s_hi, s_lo = _df_add(hi[:half], lo[:half], hi[half : 2 * half], lo[half : 2 * half])
+        if n % 2 == 1:
+            hi = mx.concatenate([s_hi, hi[-1:]], axis=0)
+            lo = mx.concatenate([s_lo, lo[-1:]], axis=0)
+        else:
+            hi, lo = s_hi, s_lo
+        n = hi.shape[0]
+    # Multiply (hi + lo) by (_EV_TO_KJ_HI_F32 + _EV_TO_KJ_LO_F32) in double-float.
+    k_hi = mx.array(_EV_TO_KJ_HI_F32, dtype=mx.float32)
+    k_lo = mx.array(_EV_TO_KJ_LO_F32, dtype=mx.float32)
+    # Dekker split for exact float32 product hi * k_hi without FMA dependency.
+    split = mx.array(4097.0, dtype=mx.float32)
+    p = hi * k_hi
+    ca = split * hi
+    a1 = ca - (ca - hi)
+    a2 = hi - a1
+    cb = split * k_hi
+    b1 = cb - (cb - k_hi)
+    b2 = k_hi - b1
+    err = ((a1 * b1 - p) + a1 * b2 + a2 * b1) + a2 * b2
+    p_lo = err + hi * k_lo + lo * k_hi
+    res_hi, _ = _df_two_sum(p, p_lo)
+    return res_hi[0].astype(dtype)
+
+
 @mx.custom_function
 def _from_host(value: mx.array, *sources: mx.array) -> mx.array:
     """Return ``value`` and record that it depends on ``sources``."""
@@ -585,8 +644,9 @@ class PETForceTerm:
         del pairs
         graph, vectors, energies, gradient = self._evaluate(positions, cell, derivative=True)
         forces, strain = edge_derivatives(graph, vectors, gradient)
-        energy = mx.array(energies.sum() * EV_TO_KJ_MOL_CODATA, dtype=self.model.dtype)
-        results = (energy, forces * EV_TO_KJ_MOL_CODATA, strain * -EV_TO_KJ_MOL_CODATA)
+        scale = mx.array(EV_TO_KJ_MOL_CODATA, dtype=self.model.dtype)
+        energy = _sum_scaled_compensated(energies, self.model.dtype)
+        results = (energy, forces * scale, strain * (-scale))
         matrix = cell.matrix if isinstance(cell, Cell) else cell
         sources = [source for source in (positions, matrix) if isinstance(source, mx.array)]
         return tuple(_from_host(result, *sources) for result in results)
@@ -607,8 +667,9 @@ class PETForceTerm:
         """
 
         graph, _, energies, _ = self._evaluate(positions, cell, derivative=False)
+        energies_np = np.asarray(energies, dtype=np.float64)
         result = np.zeros(self._atom_count)
-        result[graph.active_indices] = (energies + self._composition) * EV_TO_KJ_MOL_CODATA
+        result[graph.active_indices] = (energies_np + self._composition) * EV_TO_KJ_MOL_CODATA
         return result
 
     def analytic_virial_tensor(
@@ -669,11 +730,24 @@ class PETForceTerm:
         if molecule_ids is None:
             return virial
         molecule = normalize_molecule_ids(molecule_ids, particle_count=self._atom_count)
-        points = np.asarray(positions, dtype=np.float64)
-        centers = np.zeros((molecule.max() + 1, 3))
-        np.add.at(centers, molecule, points)
-        centers /= np.bincount(molecule)[:, None]
-        inside = mx.array(points - centers[molecule], dtype=self.model.dtype)
+        n_mol = int(molecule.max()) + 1
+        if not isinstance(positions, mx.array) or positions.dtype == mx.float64:
+            points = np.asarray(positions, dtype=np.float64)
+            centers_np = np.zeros((n_mol, 3), dtype=np.float64)
+            np.add.at(centers_np, molecule, points)
+            centers_np /= np.bincount(molecule, minlength=n_mol)[:, None]
+            inside = mx.array(points - centers_np[molecule], dtype=self.model.dtype)
+            return virial - mx.sum(inside[:, :, None] * forces[:, None, :], axis=0)
+        mol_mx = mx.array(molecule, dtype=mx.int32)
+        inv_counts_mx = mx.array(
+            1.0 / np.maximum(np.bincount(molecule, minlength=n_mol), 1),
+            dtype=mx.float32,
+        )
+        pos_f32 = positions.astype(mx.float32)
+        shifted = pos_f32 - mx.mean(pos_f32, axis=0, keepdims=True)
+        centers = mx.zeros((n_mol, 3), dtype=mx.float32).at[mol_mx].add(shifted)
+        centers = centers * inv_counts_mx[:, None]
+        inside = (shifted - centers[mol_mx]).astype(self.model.dtype)
         return virial - mx.sum(inside[:, :, None] * forces[:, None, :], axis=0)
 
     def _evaluate(
@@ -682,13 +756,14 @@ class PETForceTerm:
         cell: Cell | np.ndarray | None,
         *,
         derivative: bool,
-    ) -> tuple[CandidateGraph, mx.array, np.ndarray, mx.array | None]:
+    ) -> tuple[CandidateGraph, mx.array, mx.array, mx.array | None]:
         """Return the graph, edge vectors, energies in eV, and gradient on edge vectors."""
 
         if np.shape(positions) != (self._atom_count, 3):
             raise ValueError(f"positions must have shape ({self._atom_count}, 3)")
-        graph = self._graphs.update(positions, cell)
-        vectors = graph.edge_vectors(positions, cell, dtype=self.model.dtype)
+        graph, vectors = self._graphs.update_and_edge_vectors(
+            positions, cell, dtype=self.model.dtype
+        )
 
         def energy(edge_vectors: mx.array) -> tuple[mx.array, tuple[mx.array, mx.array]]:
             energies, counts = self.model.atom_energies(
@@ -699,17 +774,19 @@ class PETForceTerm:
         while True:
             if derivative:
                 (_, (energies, counts)), gradient = mx.value_and_grad(energy)(vectors)
-                mx.eval(energies, counts, gradient)
+                max_edges_mx = mx.max(counts)
+                mx.eval(energies, max_edges_mx, gradient)
             else:
                 (_, (energies, counts)), gradient = energy(vectors), None
-                mx.eval(energies, counts)
+                max_edges_mx = mx.max(counts)
+                mx.eval(energies, max_edges_mx)
+            if int(max_edges_mx.item()) <= self._capacity:
+                return graph, vectors, energies, gradient
             needed = edge_capacity(
                 counts,
                 limit=MAX_KEPT_EDGES,
                 minimum=self._capacity,
                 atom_indices=graph.active_indices,
             )
-            if needed == self._capacity:
-                return graph, vectors, np.asarray(energies, dtype=np.float64), gradient
             # Some kept edges did not fit, so this result is incomplete.
             self._capacity = needed

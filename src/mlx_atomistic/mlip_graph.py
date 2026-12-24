@@ -16,8 +16,9 @@ reverse edge ``(j, i, -S)`` is always present. Lengths use the unit of the calle
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import mlx.core as mx
 import numpy as np
@@ -103,6 +104,103 @@ class CandidateGraph:
     periodic: tuple[bool, bool, bool]
     reference_positions: np.ndarray
     reference_cell: np.ndarray
+    _active_indices_mx: mx.array = field(init=False, repr=False, compare=False)
+    _ref_positions_f32: mx.array = field(init=False, repr=False, compare=False)
+    _ref_cell_f32: mx.array = field(init=False, repr=False, compare=False)
+    _ref_cell_inv_f32: mx.array = field(init=False, repr=False, compare=False)
+    _periodic_mx: mx.array = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "_active_indices_mx",
+            as_mx_array(self.active_indices, dtype=mx.int32),
+        )
+        object.__setattr__(
+            self,
+            "_ref_positions_f32",
+            as_mx_array(self.reference_positions, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_ref_cell_f32",
+            as_mx_array(self.reference_cell, dtype=mx.float32),
+        )
+        ref_inv = np.linalg.inv(self.reference_cell) if any(self.periodic) else np.eye(3)
+        object.__setattr__(
+            self,
+            "_ref_cell_inv_f32",
+            as_mx_array(ref_inv, dtype=mx.float32),
+        )
+        object.__setattr__(
+            self,
+            "_periodic_mx",
+            as_mx_array(np.asarray(self.periodic, dtype=bool), dtype=mx.bool_),
+        )
+
+    def _can_follow_on_device(
+        self, positions: np.ndarray | mx.array, dtype: mx.Dtype
+    ) -> bool:
+        return (
+            isinstance(positions, mx.array)
+            and positions.dtype == mx.float32
+            and dtype != mx.float64
+        )
+
+    def _cell_transform_3x3(
+        self, cell: Cell | np.ndarray | None
+    ) -> tuple[mx.array, mx.array, mx.array | None, float]:
+        """Compute 3x3 FP32 cell arrays and shrink factor without touching atom coordinates."""
+
+        if not any(self.periodic):
+            return self._ref_cell_f32, self._ref_cell_inv_f32, None, 1.0
+        matrix, _ = _host_cell(cell, self.periodic)
+        if np.array_equal(matrix, self.reference_cell):
+            return self._ref_cell_f32, self._ref_cell_inv_f32, None, 1.0
+        axes = np.flatnonzero(self.periodic)
+        start = self.reference_cell[axes]
+        deformation = np.eye(3) + np.linalg.pinv(start) @ (matrix[axes] - start)
+        shrink = float(np.linalg.svd(deformation, compute_uv=False)[-1])
+        inv_matrix = np.linalg.inv(matrix)
+        return (
+            mx.array(matrix, dtype=mx.float32),
+            mx.array(inv_matrix, dtype=mx.float32),
+            mx.array(deformation, dtype=mx.float32),
+            shrink,
+        )
+
+    def _follow_mx(
+        self,
+        positions: mx.array,
+        cell: Cell | np.ndarray | None,
+    ) -> tuple[mx.array, mx.array, mx.array, float]:
+        """Unwrap active atoms and compute non-affine motion in FP32 on the active MLX device."""
+
+        if positions.ndim != 2 or positions.shape[1] != 3 or positions.shape[0] == 0:
+            raise ValueError("positions must have shape (N, 3) with at least one atom")
+        if positions.shape[0] != self.atom_count:
+            raise ValueError(f"expected {self.atom_count} atoms, got {positions.shape[0]}")
+        mat_mx, inv_mat_mx, def_mx, shrink = self._cell_transform_3x3(cell)
+        local = positions[self._active_indices_mx]
+        ref_pos = self._ref_positions_f32
+        mapped_ref = ref_pos if def_mx is None else _lattice_sum(ref_pos, def_mx)
+        motion = local - mapped_ref
+        if any(self.periodic):
+            frac_motion = _lattice_sum(motion, inv_mat_mx)
+            wraps = mx.where(self._periodic_mx, mx.round(frac_motion), mx.zeros_like(frac_motion))
+            offset = _lattice_sum(wraps, mat_mx)
+            return mat_mx, local - offset, motion - offset, shrink
+        return mat_mx, local, motion, shrink
+
+    def _vectors_from_local(
+        self, unwrapped: mx.array, mat_mx: mx.array, dtype: mx.Dtype
+    ) -> mx.array:
+        centered = unwrapped - mx.mean(unwrapped, axis=0, keepdims=True)
+        points = centered.astype(dtype)
+        images = _lattice_sum(self.shifts.astype(dtype), mat_mx.astype(dtype))
+        vectors = points[self.neighbors] - points[:, None] + images
+        unused = mx.array([self.cutoff + self.skin, 0.0, 0.0], dtype=dtype)
+        return mx.where(self.mask[..., None], vectors, unused)
 
     def covers(
         self,
@@ -126,6 +224,16 @@ class CandidateGraph:
             True if the graph can be reused for this geometry.
         """
 
+        if self._can_follow_on_device(positions, mx.float32):
+            assert isinstance(positions, mx.array)
+            _, _, motion, shrink = self._follow_mx(positions, cell)
+            all_finite_mx = mx.all(mx.isfinite(positions))
+            max_sq_mx = mx.max(mx.sum(motion * motion, axis=-1))
+            mx.eval(all_finite_mx, max_sq_mx)
+            if not bool(all_finite_mx.item()):
+                raise ValueError("positions must be finite")
+            max_sq = float(max_sq_mx.item())
+            return bool(shrink * (self.cutoff + self.skin) - 2.0 * math.sqrt(max_sq) >= self.cutoff)
         _, _, motion, deformation = self._follow(positions, cell)
         shrink = np.linalg.svd(deformation, compute_uv=False)[-1]
         farthest = np.sqrt(np.max(_squared_length(motion)))
@@ -140,9 +248,10 @@ class CandidateGraph:
     ) -> mx.array:
         """Compute the vector of every slot for the current geometry.
 
-        Atoms are first moved next to their reference positions in FP64, which removes
+        Atoms are first moved next to their reference positions, which removes
         wrapping by an integrator. Coordinates are then measured from the mean position,
-        so a system far from the origin loses no precision in FP32.
+        so a system far from the origin loses no precision in FP32. FP64 NumPy inputs
+        retain FP64 host unwrapping while MLX FP32 inputs stay on device.
 
         Args:
             positions: Positions of the complete system, shape ``(N, 3)``.
@@ -154,6 +263,12 @@ class CandidateGraph:
             hold a fixed nonzero vector, so a later square root has a finite gradient.
         """
 
+        if self._can_follow_on_device(positions, dtype):
+            assert isinstance(positions, mx.array)
+            mat_mx, unwrapped, _, _ = self._follow_mx(positions, cell)
+            if not bool(mx.all(mx.isfinite(positions)).item()):
+                raise ValueError("positions must be finite")
+            return self._vectors_from_local(unwrapped, mat_mx, dtype)
         matrix, local, _, _ = self._follow(positions, cell)
         points = mx.array(local - local.mean(axis=0), dtype=dtype)
         images = _lattice_sum(self.shifts.astype(dtype), mx.array(matrix, dtype=dtype))
@@ -330,6 +445,49 @@ class CandidateGraphManager:
             self.rebuild_count += 1
         return self.graph
 
+    def update_and_edge_vectors(
+        self,
+        positions: np.ndarray | mx.array,
+        cell: Cell | np.ndarray | None = None,
+        *,
+        dtype: mx.Dtype = mx.float32,
+    ) -> tuple[CandidateGraph, mx.array]:
+        """Update the candidate graph and compute edge vectors in a single pass.
+
+        On device-resident MLX FP32 coordinates, avoids redundant unwrapping and
+        host copies when the cached candidate graph still covers the geometry.
+
+        Args:
+            positions: Positions of the complete system, shape ``(N, 3)``.
+            cell: Current cell, or ``None`` for a molecule.
+            dtype: Floating-point type of the returned edge vectors.
+
+        Returns:
+            Tuple ``(graph, vectors)`` for the current geometry.
+        """
+
+        periodic = tuple(_host_cell(cell, self._options["pbc"])[1])
+        if (
+            self.graph is not None
+            and self.graph.periodic == periodic
+            and self.graph._can_follow_on_device(positions, dtype)
+        ):
+            assert isinstance(positions, mx.array)
+            mat_mx, unwrapped, motion, shrink = self.graph._follow_mx(positions, cell)
+            all_finite_mx = mx.all(mx.isfinite(positions))
+            max_sq_mx = mx.max(mx.sum(motion * motion, axis=-1))
+            mx.eval(all_finite_mx, max_sq_mx)
+            if not bool(all_finite_mx.item()):
+                raise ValueError("positions must be finite")
+            max_sq = float(max_sq_mx.item())
+            if (
+                shrink * (self.graph.cutoff + self.graph.skin) - 2.0 * math.sqrt(max_sq)
+                >= self.graph.cutoff
+            ):
+                return self.graph, self.graph._vectors_from_local(unwrapped, mat_mx, dtype)
+        graph = self.update(positions, cell)
+        return graph, graph.edge_vectors(positions, cell, dtype=dtype)
+
 
 @dataclass(frozen=True)
 class PackedEdges:
@@ -432,7 +590,7 @@ def edge_derivatives(
     gradient = mx.where(graph.mask[..., None], gradient, 0.0)
     incoming = gradient.reshape(-1, 3)[graph.reverse]
     forces = mx.zeros((graph.atom_count, 3), dtype=gradient.dtype)
-    forces[mx.array(graph.active_indices, dtype=mx.int32)] = mx.sum(gradient - incoming, axis=1)
+    forces[graph._active_indices_mx] = mx.sum(gradient - incoming, axis=1)
     strain = mx.sum(vectors[..., None] * gradient[..., None, :], axis=(0, 1))
     return forces, strain
 

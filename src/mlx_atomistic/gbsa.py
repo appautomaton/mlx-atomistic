@@ -119,18 +119,17 @@ class GBSAForcePotential:
         object.__setattr__(self, "_cached_all_pairs", _build_all_pairs(count))
 
     def _validate_positions(self, positions: object) -> mx.array:
-        positions_np = np.asarray(positions, dtype=np.float32)
-        if not np.all(np.isfinite(positions_np)):
-            msg = "positions values must be finite"
-            raise ValueError(msg)
-        positions = as_mx_array(positions)
-        if positions.ndim != 2 or positions.shape[1] != 3:
+        positions_mx = as_mx_array(positions)
+        if positions_mx.ndim != 2 or positions_mx.shape[1] != 3:
             msg = "positions must have shape (n_atoms, 3)"
             raise ValueError(msg)
-        if positions.shape[0] != self.charges.shape[0]:
+        if positions_mx.shape[0] != self.charges.shape[0]:
             msg = f"positions must contain {self.charges.shape[0]} atoms"
             raise ValueError(msg)
-        return positions
+        if not bool(mx.all(mx.isfinite(positions_mx)).item()):
+            msg = "positions values must be finite"
+            raise ValueError(msg)
+        return positions_mx
 
     def _all_pairs(self, count: int) -> mx.array:
         if count == self.charges.shape[0]:
@@ -140,6 +139,20 @@ class GBSAForcePotential:
     def _validated_pairs(self, pairs: object | None, count: int) -> mx.array:
         if pairs is None:
             return self._all_pairs(count)
+        if isinstance(pairs, mx.array):
+            pair_mx = pairs.astype(mx.int32)
+            if pair_mx.size == 0:
+                return mx.zeros((0, 2), dtype=mx.int32)
+            if pair_mx.ndim != 2 or pair_mx.shape[1] != 2:
+                msg = "pairs must have shape (n, 2)"
+                raise ValueError(msg)
+            min_idx = mx.min(pair_mx)
+            max_idx = mx.max(pair_mx)
+            mx.eval(min_idx, max_idx)
+            if int(min_idx.item()) < 0 or int(max_idx.item()) >= count:
+                msg = "pairs contain atom indices outside [0, n_atoms)"
+                raise ValueError(msg)
+            return pair_mx
         array = np.asarray(pairs, dtype=np.int32)
         if array.size == 0:
             array = np.empty((0, 2), dtype=np.int32)

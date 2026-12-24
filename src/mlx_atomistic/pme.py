@@ -2398,14 +2398,18 @@ def _validate_inputs_mx(
     if charges_mx.shape != (positions_mx.shape[0],):
         msg = "charges must have shape (n_atoms,)"
         raise ValueError(msg)
-    if not bool(np.asarray(mx.all(mx.isfinite(positions_mx)))):
+    pos_finite_mx = mx.all(mx.isfinite(positions_mx))
+    chg_finite_mx = mx.all(mx.isfinite(charges_mx))
+    net_charge_mx = mx.sum(charges_mx)
+    mx.eval(pos_finite_mx, chg_finite_mx, net_charge_mx)
+    if not bool(pos_finite_mx.item()):
         msg = "positions must be finite"
         raise ValueError(msg)
-    if not bool(np.asarray(mx.all(mx.isfinite(charges_mx)))):
+    if not bool(chg_finite_mx.item()):
         msg = "charges must be finite"
         raise ValueError(msg)
     cell_lengths_mx = mx.array(cell_lengths_np, dtype=mx.float32)
-    net_charge = float(np.asarray(mx.sum(charges_mx)))
+    net_charge = float(net_charge_mx.item())
     if (
         abs(net_charge) > charge_tolerance
         and background_policy != "uniform_neutralizing_plasma"
@@ -2558,27 +2562,38 @@ def _direct_space_policy_report(
 
 
 def _validate_compact_pairs(pairs: mx.array, n_atoms: int) -> mx.array:
-    pair_array = mx.array(pairs, dtype=mx.int32)
+    pair_array = (
+        pairs.astype(mx.int32)
+        if isinstance(pairs, mx.array)
+        else mx.array(pairs, dtype=mx.int32)
+    )
     if pair_array.ndim != 2 or pair_array.shape[1] != 2:
         msg = "PME direct-space pairs must have shape (n_pairs, 2)"
         raise ValueError(msg)
-    pair_np = np.asarray(pair_array, dtype=np.int32)
-    if pair_np.size and (np.any(pair_np < 0) or np.any(pair_np >= n_atoms)):
-        msg = "PME direct-space pairs contain atom indices outside [0, n_atoms)"
-        raise ValueError(msg)
+    if pair_array.size > 0:
+        min_idx = mx.min(pair_array)
+        max_idx = mx.max(pair_array)
+        mx.eval(min_idx, max_idx)
+        if int(min_idx.item()) < 0 or int(max_idx.item()) >= n_atoms:
+            msg = "PME direct-space pairs contain atom indices outside [0, n_atoms)"
+            raise ValueError(msg)
     return pair_array
 
 
 def _validate_neighbor_blocks(blocks: NeighborBlocks, n_atoms: int) -> NeighborBlocks:
-    left = np.asarray(blocks.left, dtype=np.int32)
-    right = np.asarray(blocks.right, dtype=np.int32)
-    valid = np.asarray(blocks.valid_mask, dtype=bool)
-    if np.any(left[valid] < 0) or np.any(right[valid] < 0):
-        msg = "PME direct-space blocks contain atom indices outside [0, n_atoms)"
-        raise ValueError(msg)
-    if np.any(left[valid] >= n_atoms) or np.any(right[valid] >= n_atoms):
-        msg = "PME direct-space blocks contain atom indices outside [0, n_atoms)"
-        raise ValueError(msg)
+    if blocks.valid_mask.size > 0:
+        bad = mx.any(
+            blocks.valid_mask
+            & (
+                (blocks.left < 0)
+                | (blocks.right < 0)
+                | (blocks.left >= n_atoms)
+                | (blocks.right >= n_atoms)
+            )
+        )
+        if bool(bad.item()):
+            msg = "PME direct-space blocks contain atom indices outside [0, n_atoms)"
+            raise ValueError(msg)
     return blocks
 
 

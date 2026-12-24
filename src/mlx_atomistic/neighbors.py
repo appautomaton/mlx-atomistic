@@ -1621,7 +1621,7 @@ def build_neighbor_list(
     skin: float = 0.3,
     sort_pairs: bool = True,
     max_workers: int | None = None,
-    backend: NeighborBackend = "periodic_cell_list",
+    backend: NeighborBackend | None = None,
     max_mlx_dense_atoms: int = DEFAULT_MLX_DENSE_PAIR_LIMIT,
     block_size: int = DEFAULT_MLX_CELL_BLOCK_SIZE,
     generation: int = 0,
@@ -1637,8 +1637,9 @@ def build_neighbor_list(
             to ``True``.
         max_workers: Worker count for the threaded CPU builder. Defaults to
             ``None``.
-        backend: Neighbor construction backend. Defaults to
-            ``"periodic_cell_list"``.
+        backend: Neighbor construction backend. Defaults to ``None``, which
+            resolves to ``"auto"`` on Metal GPU (selecting Metal GPU pair lists
+            for orthorhombic boxes) and ``"periodic_cell_list"`` on CPU.
         max_mlx_dense_atoms: Largest atom count the dense MLX pair backend
             accepts. Defaults to `DEFAULT_MLX_DENSE_PAIR_LIMIT`.
         block_size: Atom-block width for block-structured backends. Defaults to
@@ -1651,7 +1652,12 @@ def build_neighbor_list(
         The constructed neighbor list.
     """
 
-    backend = validate_neighbor_backend(backend)
+    resolved_backend = (
+        ("auto" if _uses_metal_device() else "periodic_cell_list")
+        if backend is None
+        else backend
+    )
+    backend = validate_neighbor_backend(resolved_backend)
     if not np.isfinite(cutoff) or cutoff <= 0.0:
         msg = "cutoff must be finite and positive"
         raise ValueError(msg)

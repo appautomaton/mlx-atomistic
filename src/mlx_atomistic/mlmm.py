@@ -624,7 +624,8 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
             raise ValueError(msg)
         lengths = self._cell_lengths(cell)
         molecule = self._unwrapped_solute(positions, lengths)
-        self._require_within_cutoff(molecule, positions, lengths)
+        delta = molecule[:, None] - molecule[None]
+        within_mx = mx.all(mx.sum(delta * delta, axis=-1) < self.real_cutoff**2)
         potential, forces_at = self._coupling(positions, lengths)
         # The potential is dE/dq and depends only on positions. As the cotangent of the
         # charges it gives the charge-response force in the model's own backward pass.
@@ -640,9 +641,19 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         )
         resp_charges = output.final_charges[:, 0]
         difference = resp_charges - self._classical_charges
-        resp_total, net_difference = np.asarray(
-            mx.stack([mx.sum(resp_charges), mx.sum(difference)]), dtype=np.float64
-        ).tolist()
+        resp_sum_mx = mx.sum(resp_charges)
+        diff_sum_mx = mx.sum(difference)
+        mx.eval(within_mx, resp_sum_mx, diff_sum_mx)
+        if not bool(within_mx.item()):
+            require_solute_within_cutoff(
+                np.asarray(positions),
+                self._solute,
+                self._bonds,
+                cell_lengths=np.asarray(lengths),
+                real_cutoff=self.real_cutoff,
+            )
+        resp_total = float(resp_sum_mx.item())
+        net_difference = float(diff_sum_mx.item())
         if (
             not np.isfinite(resp_total)
             or abs(resp_total - float(self.total_charge)) > _NEUTRAL_LIMIT_E
@@ -1236,9 +1247,13 @@ def _unwrap_active_with_tree(
             return unwrapped - mx.stop_gradient(shifts * (lengths - coarse))
         return local - mx.stop_gradient(shifts * lengths)
 
-    matrix_np = np.asarray(cell.matrix, dtype=np.float64)
-    matrix = mx.array(matrix_np, dtype=dtype)
-    inv_matrix = mx.array(np.linalg.inv(matrix_np), dtype=dtype)
+    if dtype != mx.float64:
+        matrix = cell.matrix.astype(dtype)
+        inv_matrix = cell._inv_matrix.astype(dtype)
+    else:
+        matrix_np = np.asarray(cell.matrix, dtype=np.float64)
+        matrix = mx.array(matrix_np, dtype=dtype)
+        inv_matrix = mx.array(np.linalg.inv(matrix_np), dtype=dtype)
     base_n = mx.floor(_matmul_3x3(local[0:1], inv_matrix))
     if local.shape[0] > 1:
         steps = local[children] - local[parents]
@@ -1714,6 +1729,13 @@ class CovalentMLMMForceTerm:
             else as_mx_array(np.empty((0,), dtype=np.int32), dtype=mx.int32)
         )
         self._scales_np = np.asarray([spec.scale for spec in specs], dtype=np.float64)
+        self._scales_f32 = as_mx_array(self._scales_np, dtype=mx.float32)[:, None]
+        self._length_scale_f32 = as_mx_array(self.length_scale, dtype=mx.float32)
+        self._energy_scale_f32 = as_mx_array(self.energy_scale, dtype=mx.float32)
+        self._force_factor_f32 = as_mx_array(
+            self.energy_scale * self.length_scale, dtype=mx.float32
+        )
+        self._one_f32 = as_mx_array(1.0, dtype=mx.float32)
         self._qm_atomic_numbers = qm_z
         self._qm_atomic_numbers_mx = (
             None if qm_z is None else as_mx_array(qm_z, dtype=mx.int32)
@@ -1844,7 +1866,11 @@ class CovalentMLMMForceTerm:
         )
         if self._n_links == 0:
             return unwrapped
-        scales = mx.array(self._scales_np, dtype=pos.dtype)[:, None]
+        scales = (
+            self._scales_f32
+            if pos.dtype == mx.float32
+            else mx.array(self._scales_np, dtype=pos.dtype)[:, None]
+        )
         raw_delta = pos[self._m1_global_mx] - pos[self._q1_global_mx]
         bond_vectors = (
             raw_delta if cell is None else _minimum_image_preserve_dtype(raw_delta, cell)
@@ -1860,7 +1886,12 @@ class CovalentMLMMForceTerm:
         qm_positions = self.project_positions(positions, cell=cell)
         if self.length_scale == 1.0:
             return qm_positions
-        return qm_positions * mx.array(self.length_scale, dtype=qm_positions.dtype)
+        scale = (
+            self._length_scale_f32
+            if qm_positions.dtype == mx.float32
+            else mx.array(self.length_scale, dtype=qm_positions.dtype)
+        )
+        return qm_positions * scale
 
     def potential_energy(
         self,
@@ -1887,7 +1918,12 @@ class CovalentMLMMForceTerm:
                     raise ValueError(msg)
                 if self.energy_scale == 1.0:
                     return raw_energy
-                return raw_energy * mx.array(self.energy_scale, dtype=raw_energy.dtype)
+                escale = (
+                    self._energy_scale_f32
+                    if raw_energy.dtype == mx.float32
+                    else mx.array(self.energy_scale, dtype=raw_energy.dtype)
+                )
+                return raw_energy * escale
         energy, _ = self.energy_forces(positions, cell=cell)
         return energy
 
@@ -1930,18 +1966,32 @@ class CovalentMLMMForceTerm:
             raise ValueError(msg)
 
         if self.energy_scale != 1.0:
-            energy_mx = energy_mx * mx.array(self.energy_scale, dtype=energy_mx.dtype)
+            escale = (
+                self._energy_scale_f32
+                if energy_mx.dtype == mx.float32
+                else mx.array(self.energy_scale, dtype=energy_mx.dtype)
+            )
+            energy_mx = energy_mx * escale
         force_factor = self.energy_scale * self.length_scale
         if force_factor != 1.0:
-            forces_mx = forces_mx * mx.array(force_factor, dtype=forces_mx.dtype)
+            fscale = (
+                self._force_factor_f32
+                if forces_mx.dtype == mx.float32
+                else mx.array(force_factor, dtype=forces_mx.dtype)
+            )
+            forces_mx = forces_mx * fscale
 
         dtype = forces_mx.dtype
         global_forces = mx.zeros((self._atom_count, 3), dtype=dtype)
         global_forces = global_forces.at[self._active_mx].add(forces_mx[: self._n_active])
         if self._n_links > 0:
             link_forces = forces_mx[self._n_active :]
-            scales = mx.array(self._scales_np, dtype=dtype)[:, None]
-            one = mx.array(1.0, dtype=dtype)
+            scales = (
+                self._scales_f32
+                if dtype == mx.float32
+                else mx.array(self._scales_np, dtype=dtype)[:, None]
+            )
+            one = self._one_f32 if dtype == mx.float32 else mx.array(1.0, dtype=dtype)
             global_forces = global_forces.at[self._q1_global_mx].add((one - scales) * link_forces)
             global_forces = global_forces.at[self._m1_global_mx].add(scales * link_forces)
         return energy_mx, global_forces
