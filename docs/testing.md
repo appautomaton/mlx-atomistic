@@ -163,6 +163,62 @@ buffer for another shape, so the cache can fill the memory of the Mac. Check
 out the cache. The [PET-MAD page](./pet-mad.md#memory-with-many-different-structures)
 shows an example and the measurements.
 
+## Ozaki-II precision checks
+
+Run the focused tests before timing a change to packing, integer accumulation,
+reconstruction or quantum chemistry (QC) dispatch. The first command runs in
+the Linux CPU lane. Use the second on a supported Apple Silicon Metal device.
+
+```bash
+uv run --locked python -m pytest tests/test_ozaki_precision.py -m "not gpu"
+uv run --locked python -m pytest --run-gpu -ra tests/test_ozaki_precision.py \
+  tests/test_qc_rhf_mp2.py::test_ozaki_h2o_frozen_energies
+```
+
+- **Raw dot products** (`project-derived`). For finite inputs admitted by
+  Ozaki-II, the target is the exact dot rounded once to IEEE 754 binary64
+  with `roundTiesToEven`. Compare the bits, including the sign of a nonzero
+  value that rounds to zero. The small analytic cases straddle rounding
+  midpoints, the normal range and overflow. This contract covers dot results.
+  It makes no claim about a complete IEEE 754 arithmetic environment, other
+  rounding modes or exception flags. The explicit GPU path rejects nonfinite
+  inputs and products beyond its integer capacity.
+- **QC pre-rounding** (`project-derived`). The test computes `1 + tail - 1`
+  with zero padding to a dot length of 1024. The exact answer is the original
+  tail. With unit row maxima, target prefixes of 16 and 18 moduli give grid
+  steps of `2^-56` and `2^-63`. Only one term can change, so the absolute
+  error limits are half a step, `2^-57` and `2^-64` respectively. These bounds
+  apply to this fixture only. Keep them independent of the implementation.
+- **Water energies** (`historical-frozen`). The Metal integration test feeds
+  the restricted Hartree-Fock orbitals into second-order Møller–Plesset
+  perturbation theory (MP2). It checks convergence, actual GPU dispatch and
+  the four stored PySCF energies in `tests/fixtures/qc/h2o_sto3g_ri.npz` within
+  `1e-10` Hartree each. It needs no live PySCF run or duplicate CPU solve.
+
+For broader coverage run `uv run --locked python -m pytest --run-gpu -ra
+tests/test_ozaki_*.py tests/test_qc_rhf_mp2.py`. This adds exact rational
+checks, complex products, split contractions, capacity rejection and CPU
+comparisons. Check that Metal cases ran before reporting GPU accuracy.
+Different summation orders can give different binary64 answers in NumPy
+BLAS. Use exact or analytic answers to decide rounding correctness and keep
+reference checks outside the timed region of performance benchmarks.
+
+### Checking buffer reuse
+
+The Metal tests in `tests/test_ozaki_metal.py` check shared memory and
+result lifetime. A contiguous, native-endian, read-only input of at least
+16 MiB can share its word buffer when Metal accepts the allocation. Leave
+the backing storage unchanged through every alias until the call returns.
+Writable inputs keep snapshot semantics. QC can share its privately rounded
+panels without freezing caller-owned arrays.
+
+A single unpadded real output tile can back a writable NumPy result. The
+view holds the MLX allocation until the caller releases it. Complex, padded
+and multi-tile results use a separate allocation. The synchronous host API
+still waits for reconstruction and checks for invalid results. In the
+Ozaki benchmark, `copy_bytes` estimates explicit copies and metadata reads.
+It excludes shared word buffers. It does not measure physical memory traffic.
+
 ## Dependency groups
 
 - **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, `ruff`, and `ase`. Installed

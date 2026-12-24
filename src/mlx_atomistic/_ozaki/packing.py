@@ -185,6 +185,15 @@ def shared_transpose(a: np.ndarray, b: np.ndarray) -> bool:
     )
 
 
+def gram_source(a: np.ndarray, b: np.ndarray) -> np.ndarray | None:
+    """Select one row view for a Gram product, preserving either input's write access."""
+    if not shared_transpose(a, b):
+        return None
+    # The scanner snapshots writable inputs. Do not lose that requirement
+    # when the two views expose different permissions on the same storage.
+    return b.T if b.flags.writeable and not a.flags.writeable else a
+
+
 def squared_norm_bound(rows: np.ndarray, units: np.ndarray, widths: np.ndarray) -> int:
     """Bound the largest squared norm of the lossless integer rows, rounding outward."""
     k = rows.shape[1]

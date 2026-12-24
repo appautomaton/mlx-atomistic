@@ -774,6 +774,7 @@ def _build_spin_exchange_from_mo_ozaki(
             min_ops=config.ozaki_min_ops,
         )
         k_mat += k_blk
+        del k_blk  # Release any exported MLX result before the next block.
         infos.append(info)
     return np.ascontiguousarray(0.5 * k_mat + 0.5 * k_mat.T, dtype=np.float64), infos
 

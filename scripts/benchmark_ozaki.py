@@ -340,8 +340,9 @@ def main() -> int:
         "adjacent_qualifiers": admission(records),
         "auto_enabled": False,
         "accounting": (
-            "peak_bytes bounds live Metal payload. copy_bytes counts uploads, scan metadata reads "
-            "and result writes per call. RSS is the isolated route process high-water mark. "
+            "peak_bytes bounds live Metal payload. copy_bytes estimates explicit copies and "
+            "scan metadata reads per call, excluding shared input and result buffers. "
+            "RSS is the isolated route process high-water mark. "
             "Reused B keeps the host operand fixed and includes all repacking."
         ),
     }

@@ -7,7 +7,7 @@ from functools import cache
 import numpy as np
 
 from .complex import Product, combine, contractions
-from .packing import ScaledRows, centered_residues, scale_rows, shared_transpose, validate_layout
+from .packing import ScaledRows, centered_residues, gram_source, scale_rows, validate_layout
 from .policy import (
     MAX_WORKSPACE,
     MODULI,
@@ -182,6 +182,12 @@ def gemm(
     Empty outputs and zero-length dots return zeros before device admission.
 
     Metal keeps both complete operands resident and streams output tiles.
+    Large, contiguous, read-only host inputs may share storage with Metal.
+    Keep their backing storage unchanged through all aliases until return.
+    Writable inputs are copied before scanning and packing.
+    A real result that fills one unpadded tile can be a writable NumPy
+    view of the completed MLX buffer. The view keeps the buffer alive and
+    is independent of both inputs. Other results use a host allocation.
     The byte budget includes input words, scan metadata and tile scratch.
     It cannot exceed 512 MiB or 10% of the recommended working set.
     For example, independent square complex128 products of order 4096 and float64
@@ -214,11 +220,11 @@ def gemm(
         if backend != "gpu" and op_b == "H" and right.dtype.kind == "c":
             right = np.conjugate(right)
             copies += right.nbytes
-        shared = backend == "gpu" and shared_transpose(left, right)
-        operands = (left,) if shared else (left, right)
+        gram = gram_source(left, right) if backend == "gpu" else None
+        operands = (gram,) if gram is not None else (left, right)
         copies += sum(x.size * dtype.itemsize for x in operands if x.dtype != dtype)
-        left = left.astype(dtype, copy=False)
-        right = left.T if shared else right.astype(dtype, copy=False)
+        left = operands[0].astype(dtype, copy=False)
+        right = left.T if gram is not None else right.astype(dtype, copy=False)
         certified = precision == "certified"
         if backend == "gpu":
             from .metal import metal_product

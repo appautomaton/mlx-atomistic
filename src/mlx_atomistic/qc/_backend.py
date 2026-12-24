@@ -12,7 +12,7 @@ import numpy as np
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki import gemm as ozaki_gemm
 from mlx_atomistic._ozaki import metal as _ozaki_metal
-from mlx_atomistic._ozaki.packing import shared_transpose
+from mlx_atomistic._ozaki.packing import gram_source
 from mlx_atomistic._ozaki.policy import HEADROOM, MAX_WORKSPACE, Hardware, blas_provider
 from mlx_atomistic._ozaki.tiles import Geometry
 from mlx_atomistic.core import _bounded_metal_limit_bytes, _metal_working_set_bytes
@@ -149,32 +149,28 @@ def round_rows_for_ozaki(matrix: np.ndarray, *, max_width: int) -> np.ndarray:
     arr_f64 = np.asarray(arr, dtype=np.float64)
     if arr_f64.size == 0:
         return np.empty(arr_f64.shape, dtype=np.float64)
-    if not np.all(np.isfinite(arr_f64)):
+    # Reduce each row before taking magnitudes. Both extrema propagate NaNs
+    # and together they catch either sign of infinity without a matrix mask.
+    row_max = np.maximum(np.max(arr_f64, axis=1), -np.min(arr_f64, axis=1))
+    if not np.all(np.isfinite(row_max)):
         msg = "round_rows_for_ozaki expects finite values"
         raise ValueError(msg)
 
     w = max_width_val - 1 if max_width_val >= 53 else max_width_val - 2
-    row_max = np.max(np.abs(arr_f64), axis=1)
-    nonzero = row_max > 0.0
-    out = np.zeros(arr_f64.shape, dtype=np.float64)
-    if np.any(nonzero):
-        _, exp1 = np.frexp(row_max[nonzero])
-        e_max = exp1 - 1
-        shift = np.maximum(e_max - w, -1074)[:, None]
-        src = arr_f64[nonzero]
-        with np.errstate(over="ignore"):
-            tmp = np.ldexp(src, -shift)
-            np.rint(tmp, out=tmp)
-            np.ldexp(tmp, shift, out=tmp)
-            if w < 52 and not np.all(np.isfinite(tmp)):
-                bad = ~np.isfinite(tmp)
-                shift_full = np.broadcast_to(shift, src.shape)
-                trunc_bad = np.ldexp(
-                    np.trunc(np.ldexp(src[bad], -shift_full[bad])),
-                    shift_full[bad],
-                )
-                tmp[bad] = trunc_bad
-        out[nonzero] = tmp
+    _, exp1 = np.frexp(row_max)
+    shift = np.maximum(exp1 - 1 - w, -1074)[:, None]
+    # Round directly into the contiguous panel consumed by Metal. Boolean
+    # row indexing would make another full operand when every row is nonzero.
+    out = np.empty(arr_f64.shape, dtype=np.float64)
+    with np.errstate(over="ignore"):
+        np.ldexp(arr_f64, -shift, out=out)
+        np.rint(out, out=out)
+        np.ldexp(out, shift, out=out)
+        if w < 52 and not np.all(np.isfinite(out)):
+            bad = ~np.isfinite(out)
+            powers = np.broadcast_to(shift, out.shape)[bad]
+            out[bad] = np.ldexp(np.trunc(np.ldexp(arr_f64[bad], -powers)), powers)
+    out[row_max == 0.0] = 0.0
     return out
 
 
@@ -248,43 +244,26 @@ def qc_gemm(
         result = np.asarray(left @ right, dtype=np.float64)
         return result, GemmInfo("blas", "below ozaki crossover", blas=blas_provider())
 
-    shared = shared_transpose(left, right)
+    gram = gram_source(left, right)
     max_width = max_width_for_ozaki(k, target_prefix=target_prefix)
-    if shared:
-        lhs_arg = (
-            np.ascontiguousarray(left, dtype=np.float64)
-            if pre_rounded
-            else round_rows_for_ozaki(left, max_width=max_width)
+
+    def prepare_rows(rows: np.ndarray) -> np.ndarray:
+        if pre_rounded:
+            return np.ascontiguousarray(rows, dtype=np.float64)
+        # Only freeze the private result. Never change a caller's array flags.
+        rounded = round_rows_for_ozaki(rows, max_width=max_width)
+        rounded.flags.writeable = False
+        return rounded
+
+    lhs_arg = prepare_rows(gram if gram is not None else left)
+    rhs_t_arg = lhs_arg if gram is not None else prepare_rows(right.T)
+    with mx.stream(mx.gpu):
+        result, info = ozaki_gemm(
+            lhs_arg,
+            rhs_t_arg,
+            op_b="T",
+            backend="gpu",
+            workspace=workspace_val,
+            return_info=True,
         )
-        with mx.stream(mx.gpu):
-            result, info = ozaki_gemm(
-                lhs_arg,
-                lhs_arg,
-                op_a="N",
-                op_b="T",
-                backend="gpu",
-                workspace=workspace_val,
-                return_info=True,
-            )
-    else:
-        lhs_arg = (
-            np.ascontiguousarray(left, dtype=np.float64)
-            if pre_rounded
-            else round_rows_for_ozaki(left, max_width=max_width)
-        )
-        rhs_t_arg = (
-            np.ascontiguousarray(right.T, dtype=np.float64)
-            if pre_rounded
-            else round_rows_for_ozaki(right.T, max_width=max_width)
-        )
-        with mx.stream(mx.gpu):
-            result, info = ozaki_gemm(
-                lhs_arg,
-                rhs_t_arg,
-                op_a="N",
-                op_b="T",
-                backend="gpu",
-                workspace=workspace_val,
-                return_info=True,
-            )
     return np.asarray(result, dtype=np.float64), info

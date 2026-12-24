@@ -494,7 +494,10 @@ def _pack_ozaki_block(
     column: bool = False,
 ) -> _PackedOzakiBlock:
     m, k = b_2d.shape
-    bits, metadata, _ = _ozaki_metal._scan(b_2d, column=False)
+    # The private pre-rounded block stays unchanged through mx.eval(packed).
+    source = b_2d.view()
+    source.flags.writeable = False
+    bits, metadata, _, shared_bytes = _ozaki_metal._scan(source, column=False)
     mx.eval(metadata)
     bounds = np.asarray(metadata)[: 3 * m].reshape(3, m)
     if bounds[2].any():
@@ -534,7 +537,7 @@ def _pack_ozaki_block(
         padded_m=padded_m,
         width=max_w,
         planes=planes,
-        upload_bytes=int(b_2d.nbytes + 12 * m),
+        upload_bytes=int(b_2d.nbytes - shared_bytes + 12 * m),
     )
 
 
@@ -709,6 +712,7 @@ def run_rimp2_ozaki_metal(
                     denom_buf=denom_buf,
                     t_buf=t_buf,
                 )
+                del i_flat  # Release any exported MLX result before the next block.
                 e_os += d_os
                 e_ss += d_ss
         contract_reduce_s += time.perf_counter() - t_fb

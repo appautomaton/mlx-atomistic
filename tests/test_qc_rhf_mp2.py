@@ -848,6 +848,59 @@ def test_pyscf_reference_parity_alanine_dipeptide():
 
 
 @pytest.mark.gpu
+def test_ozaki_private_panels_preserve_caller_ownership(ozaki_gpu, monkeypatch):
+    monkeypatch.setattr(ozaki_metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    scan = ozaki_metal._scan
+    borrowed = []
+
+    def capture(values, column):
+        scanned = scan(values, column)
+        # A private allocation may still require a copy on this Metal device.
+        borrowed.append(np.shares_memory(values, np.asarray(scanned[0])))
+        return scanned
+
+    monkeypatch.setattr(ozaki_metal, "_scan", capture)
+    a = np.arange(64 * 64, dtype=np.float64).reshape(64, 64)
+    original = a.copy()
+    options = dict(op_b="T", backend="ozaki", allow_cpu_fallback_for_small=False)
+    rounded, private = qc_gemm(a, a, **options)
+    supplied, caller = qc_gemm(a, a, pre_rounded=True, **options)
+    assert private.route == caller.route == "gpu"
+    assert len(borrowed) == 2 and not borrowed[1]
+    assert caller.copy_bytes - private.copy_bytes == (a.nbytes if borrowed[0] else 0)
+    np.testing.assert_array_equal(rounded, supplied, strict=True)
+
+    block = _mp2_metal._pack_ozaki_block(a, padded_m=64, depth=64, planes=16)
+    assert len(borrowed) == 3
+    assert block.upload_bytes == 12 * len(a) + (0 if borrowed[2] else a.nbytes)
+    assert a.flags.writeable
+    np.testing.assert_array_equal(a, original)
+
+
+@pytest.mark.integration
+@pytest.mark.gpu
+@pytest.mark.parametrize("target_prefix", [16, 18])
+def test_ozaki_h2o_frozen_energies(ozaki_gpu, target_prefix):
+    """Feed Ozaki RHF orbitals into MP2 and check both against the frozen PySCF run."""
+    _, integrals, refs = _load_h2o_fixture()
+    # Force the Ozaki route on this tiny molecule. An empty dispatch log must fail.
+    options = dict(
+        backend="ozaki", ozaki_target_prefix=target_prefix, ozaki_min_dim=0, ozaki_min_ops=0
+    )
+    config = RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10, **options)
+    rhf = run_rhf(integrals, config=config)
+    assert rhf.gemm_info and all(info.route == "gpu" for info in rhf.gemm_info)
+    assert rhf.converged and rhf.max_diis_error <= config.grad_tol
+    assert abs(rhf.total_energy - refs["e_rhf"]) <= 1e-10
+
+    mp2 = run_rimp2(rhf, integrals, config=RIMP2Config(**options))
+    assert mp2.gemm_info and all(info.route == "gpu" for info in mp2.gemm_info)
+    assert abs(mp2.correlation_energy - refs["e_mp2_corr"]) <= 1e-10
+    assert abs(mp2.opposite_spin_energy - refs["e_mp2_os"]) <= 1e-10
+    assert abs(mp2.same_spin_energy - refs["e_mp2_ss"]) <= 1e-10
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("target_prefix", [18, 16])
 def test_ozaki_gpu_parity_h2o_with_screened_tails(ozaki_gpu, target_prefix):
     _, integrals, _ = _load_h2o_fixture()

@@ -1,6 +1,7 @@
 """CPU geometry checks and opt-in execution gates for the real Metal backend."""
 
 import math
+import mmap
 from dataclasses import replace
 from fractions import Fraction
 from time import monotonic
@@ -360,6 +361,129 @@ def test_gpu_rejects_nonfinite_before_packing(ozaki_gpu, monkeypatch):
         for x, y in ((a, np.ones((259, 2))), (np.ones((2, 259)), a.T)):
             with pytest.raises(ValueError, match="NaN or infinity"):
                 gemm(x, y, backend="gpu")
+
+
+def _aligned_matrix(rows, cols):
+    # An anonymous mapping starts at a page boundary on macOS.
+    return np.ndarray((rows, cols), dtype=np.float64, buffer=mmap.mmap(-1, rows * cols * 8))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("readonly_left", [False, True])
+@pytest.mark.parametrize("qc", [False, True])
+def test_mixed_gram_views_take_one_snapshot(ozaki_gpu, monkeypatch, readonly_left, qc):
+    from mlx_atomistic.qc._backend import qc_gemm
+
+    monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    writable = _aligned_matrix(64, 32)
+    writable.fill(1.0)
+    readonly = writable.view()
+    readonly.flags.writeable = False
+    left, right = (readonly, writable) if readonly_left else (writable, readonly)
+    scan = metal._scan
+    scans = []
+
+    def capture(values, column):
+        scans.append(values.shape)
+        return scan(values, column)
+
+    prefixes = metal._prefixes
+
+    def mutate_after_scan(*args):
+        # Both operands must use the same snapshot even after the caller writes.
+        result = prefixes(*args)
+        writable.fill(0.0)
+        return result
+
+    monkeypatch.setattr(metal, "_scan", capture)
+    monkeypatch.setattr(metal, "_prefixes", mutate_after_scan)
+    if qc:
+        result, info = qc_gemm(
+            left,
+            right,
+            op_b="T",
+            backend="ozaki",
+            pre_rounded=True,
+            allow_cpu_fallback_for_small=False,
+        )
+    else:
+        result, info = gemm(left, right.T, backend="gpu", return_info=True)
+    assert info.route == "gpu" and scans == [writable.shape]
+    assert np.all(result == 32.0)
+    assert not readonly.flags.writeable and writable.flags.writeable
+
+
+@pytest.mark.gpu
+def test_gpu_readonly_gram_borrows_one_panel(ozaki_gpu, monkeypatch):
+    a = _aligned_matrix(1024, 2048)
+    a.fill(1.0)
+    scan = metal._scan
+    aliases = []
+
+    def capture(values, column):
+        scanned = scan(values, column)
+        aliases.append(np.shares_memory(np.asarray(scanned[0]), a))
+        return scanned
+
+    monkeypatch.setattr(metal, "_scan", capture)
+    copied, first = gemm(a, a.T, backend="gpu", return_info=True)
+    a.flags.writeable = False
+    shared, second = gemm(a, a.T, backend="gpu", return_info=True)
+    assert first.route == second.route == "gpu"
+    assert aliases == [False, True]
+    assert first.copy_bytes - second.copy_bytes == a.nbytes
+    assert first.peak_bytes == second.peak_bytes
+    np.testing.assert_array_equal(copied, shared, strict=True)
+    assert np.all(shared == a.shape[1])
+
+
+@pytest.mark.gpu
+def test_gpu_borrowed_panel_lifetime_and_layout(ozaki_gpu, monkeypatch):
+    monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    a = _aligned_matrix(64, 32)
+    a.flat = np.arange(a.size)
+    a.flags.writeable = False
+    for matrix in (a, a.T):
+        bits, metadata, _, shared_bytes = metal._scan(matrix, column=False)
+        ozaki_gpu.eval(metadata)
+        assert shared_bytes == a.nbytes and np.shares_memory(np.asarray(bits), a)
+    # Packing a reversed view first requires a contiguous host allocation.
+    packed, metadata, _, shared_bytes = metal._scan(a[:, ::-1], column=False)
+    ozaki_gpu.eval(metadata)
+    assert not np.shares_memory(np.asarray(packed), a) and shared_bytes == 0
+    del a, matrix
+    np.testing.assert_array_equal(np.asarray(bits).view(np.float64), np.arange(64 * 32))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("m", "n", "shared"), [(64, 32, True), (63, 32, False), (64, 31, False)])
+def test_gpu_result_reuses_only_a_complete_real_tile(ozaki_gpu, monkeypatch, m, n, shared):
+    from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+
+    outputs = []
+    reconstruct = metal._reconstruct
+
+    def record(*args):
+        words = reconstruct(*args)
+        outputs.append(words)
+        return words
+
+    monkeypatch.setattr(metal, "_reconstruct", record)
+    a = np.arange(m * n, dtype=np.float64).reshape(m, n)
+    b = np.eye(n)
+    result, info = gemm(a, b, backend="gpu", return_info=True)
+    assert info.route == "gpu" and info.tiles == len(outputs) == 1
+    assert np.shares_memory(result, np.asarray(outputs.pop())) == shared
+    assert result.flags.c_contiguous and result.flags.writeable
+    assert not np.shares_memory(result, a) and not np.shares_memory(result, b)
+    inputs = input_usage(m, n, n, False)
+    tile = tile_usage(m, n, n, info.prefixes)
+    assert info.copy_bytes == inputs.copy_bytes + tile.copy_bytes - (result.nbytes if shared else 0)
+    # The first result must outlive its local MLX owner and later allocations.
+    second = gemm(a, b, backend="gpu")
+    np.testing.assert_array_equal(result, a, strict=True)
+    result[0, 0] = -99.0
+    assert a[0, 0] == second[0, 0] == 0.0
 
 
 @pytest.mark.gpu
