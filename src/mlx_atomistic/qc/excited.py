@@ -413,6 +413,168 @@ def _select_initial_subspace(
     return basis
 
 
+def _apply_matvec(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    vec: np.ndarray,
+    n_dim: int,
+) -> np.ndarray:
+    """Evaluate ``matvec(vec)`` and validate 1D float64 shape and finiteness."""
+
+    out = _as_real_f64_contiguous(matvec(vec), "matvec(v)")
+    if out.shape != (n_dim,) or not np.all(np.isfinite(out)):
+        msg = f"matvec returned invalid shape {out.shape} or non-finite values"
+        raise ValueError(msg)
+    return out
+
+
+def _probe_orthogonal_subspace(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    diag: np.ndarray,
+    v_sub: np.ndarray,
+    av_sub: np.ndarray,
+    h_raw: np.ndarray,
+    best_evals: np.ndarray,
+    order: np.ndarray,
+    *,
+    tol_val: float,
+    shift_floor: float,
+    anti_tol_val: float | None,
+    max_add: int,
+    probe_round: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Probe the orthogonal complement of ``v_sub`` for missed lower eigenvalues."""
+
+    n_dim = diag.shape[0]
+    n_sub = v_sub.shape[1]
+    rem_dim = n_dim - n_sub
+    if rem_dim <= 0 or max_add <= 0:
+        return (
+            np.empty((n_dim, 0), dtype=np.float64),
+            np.empty((n_dim, 0), dtype=np.float64),
+        )
+
+    n_req = best_evals.shape[0]
+    theta_cut = float(best_evals[n_req - 1])
+    probe_tol = max(tol_val, 1e-11 * max(1.0, abs(theta_cut)))
+    if anti_tol_val is not None:
+        probe_tol = max(probe_tol, anti_tol_val)
+
+    block = min(2, rem_dim)
+    cand_cols: list[np.ndarray] = []
+
+    # Include uncovered canonical coordinates whose diagonal lies below theta_cut.
+    v_row_n2 = np.sum(v_sub * v_sub, axis=1)
+    n_low_added = 0
+    for idx in order:
+        idx_i = int(idx)
+        if diag[idx_i] >= theta_cut + probe_tol:
+            break
+        if 1.0 - float(v_row_n2[idx_i]) > 1e-12:
+            unit = np.zeros(n_dim, dtype=np.float64)
+            unit[idx_i] = 1.0
+            cand_cols.append(unit)
+            n_low_added += 1
+            if n_low_added >= block:
+                break
+
+    # Add deterministic dense probe vectors spanning all remaining coordinates
+    # so block-decoupled subspaces at arbitrary indices are always excited.
+    rng = np.random.default_rng(0x5EEDDA71 + probe_round)
+    rand_block = rng.standard_normal((n_dim, block))
+    for col_idx in range(block):
+        cand_cols.append(rand_block[:, col_idx])
+
+    u_basis = _mgs_orthonormalize_columns(v_sub, np.column_stack(cand_cols))
+    if u_basis.shape[1] == 0:
+        return (
+            np.empty((n_dim, 0), dtype=np.float64),
+            np.empty((n_dim, 0), dtype=np.float64),
+        )
+
+    au_basis = np.column_stack(
+        [_apply_matvec(matvec, u_basis[:, j], n_dim) for j in range(u_basis.shape[1])]
+    )
+
+    # Extract off-diagonal-coupled directions directly via (A - diag) U.
+    # For sparse hidden blocks, this isolates the coupled block immediately.
+    q_off = au_basis - diag[:, None] * u_basis
+    q_orth = _mgs_orthonormalize_columns(np.hstack([v_sub, u_basis]), q_off)
+    if q_orth.shape[1] > 0:
+        aq_cols = [_apply_matvec(matvec, q_orth[:, j], n_dim) for j in range(q_orth.shape[1])]
+        u_basis = np.hstack([u_basis, q_orth])
+        au_basis = np.hstack([au_basis, np.column_stack(aq_cols)])
+
+    max_probe_steps = 4 if q_orth.shape[1] > 0 else 1
+    for step in range(max_probe_steps):
+        h_uu_raw = u_basis.T @ au_basis
+        h_uu = 0.5 * h_uu_raw + 0.5 * h_uu_raw.T
+        ev_u, rv_u = scipy.linalg.eigh(h_uu, check_finite=False)
+        low_mask = ev_u < theta_cut - probe_tol
+        if np.any(low_mask):
+            low_idx = np.flatnonzero(low_mask)[:max_add]
+            return (
+                np.ascontiguousarray(u_basis @ rv_u[:, low_idx], dtype=np.float64),
+                np.ascontiguousarray(au_basis @ rv_u[:, low_idx], dtype=np.float64),
+            )
+
+        # Also check the combined [V_sub, U] Rayleigh-Ritz problem using already
+        # computed actions to catch states straddling V_sub and V_sub^perp.
+        h_vu = v_sub.T @ au_basis
+        h_uv = u_basis.T @ av_sub
+        h_comb_raw = np.block([[h_raw, h_vu], [h_uv, h_uu_raw]])
+        h_comb = 0.5 * h_comb_raw + 0.5 * h_comb_raw.T
+        ev_c, rv_c = scipy.linalg.eigh(h_comb, check_finite=False)
+        improved = np.flatnonzero(ev_c[:n_req] < best_evals - probe_tol)
+        if improved.size > 0:
+            u_coords = rv_c[n_sub:, improved]
+            q_coeff, r_coeff = np.linalg.qr(u_coords, mode="reduced")
+            keep = np.abs(np.diag(r_coeff)) > 1e-12
+            if np.any(keep):
+                q_use = q_coeff[:, keep][:, :max_add]
+                return (
+                    np.ascontiguousarray(u_basis @ q_use, dtype=np.float64),
+                    np.ascontiguousarray(au_basis @ q_use, dtype=np.float64),
+                )
+
+        if step == max_probe_steps - 1 or v_sub.shape[1] + u_basis.shape[1] >= n_dim:
+            break
+
+        # Expand the probe subspace in V_sub^perp with one diagonal-preconditioned
+        # direction and one raw Lanczos residual direction to handle both
+        # diagonally dominant and strongly off-diagonal hidden blocks.
+        r_pick: np.ndarray | None = None
+        ev_pick = 0.0
+        for k_probe in range(min(2, ev_u.shape[0])):
+            r_cand = (au_basis @ rv_u[:, k_probe]) - ev_u[k_probe] * (u_basis @ rv_u[:, k_probe])
+            r_cand = r_cand - v_sub @ (v_sub.T @ r_cand)
+            if float(np.linalg.norm(r_cand)) > tol_val:
+                r_pick = r_cand
+                ev_pick = float(ev_u[k_probe])
+                break
+        if r_pick is None:
+            break
+        diff = diag - ev_pick
+        safe_denom = np.where(
+            np.abs(diff) >= shift_floor,
+            diff,
+            np.where(diff >= 0.0, shift_floor, -shift_floor),
+        )
+        next_cands = np.column_stack([r_pick / safe_denom, r_pick])
+        new_u = _mgs_orthonormalize_columns(np.hstack([v_sub, u_basis]), next_cands)
+        if new_u.shape[1] == 0:
+            break
+        new_au = np.column_stack(
+            [_apply_matvec(matvec, new_u[:, j], n_dim) for j in range(new_u.shape[1])]
+        )
+        u_basis = np.hstack([u_basis, new_u])
+        au_basis = np.hstack([au_basis, new_au])
+
+    return (
+        np.empty((n_dim, 0), dtype=np.float64),
+        np.empty((n_dim, 0), dtype=np.float64),
+    )
+
+
 def davidson_eigensolver(
     matvec: Callable[[np.ndarray], np.ndarray],
     diag: np.ndarray,
@@ -501,24 +663,47 @@ def davidson_eigensolver(
         max_sub = min(n_dim, max_sub)
 
     if n_dim <= _DIRECT_EIGH_MAX_DIM or (n_dim <= 256 and n_req * 2 >= n_dim):
-        mat = np.empty((n_dim, n_dim), dtype=np.float64)
+        mat_raw = np.empty((n_dim, n_dim), dtype=np.float64)
         eye_vec = np.zeros(n_dim, dtype=np.float64)
         for j in range(n_dim):
             eye_vec[j] = 1.0
-            col = _as_real_f64_contiguous(matvec(eye_vec), "matvec(v)")
-            if col.shape != (n_dim,) or not np.all(np.isfinite(col)):
-                msg = f"matvec returned invalid shape {col.shape} or non-finite values"
-                raise ValueError(msg)
-            mat[:, j] = col
+            mat_raw[:, j] = _apply_matvec(matvec, eye_vec, n_dim)
             eye_vec[j] = 0.0
-        mat = 0.5 * mat + 0.5 * mat.T
-        evals, evecs = scipy.linalg.eigh(mat, check_finite=False)
-        return (
-            np.ascontiguousarray(evals[:n_req], dtype=np.float64),
-            np.ascontiguousarray(evecs[:, :n_req], dtype=np.float64),
-            True,
-            1,
-        )
+        mat_sym = 0.5 * mat_raw + 0.5 * mat_raw.T
+        skew = 0.5 * (mat_raw - mat_raw.T)
+        evals, evecs = scipy.linalg.eigh(mat_sym, check_finite=False)
+        evals_req = np.ascontiguousarray(evals[:n_req], dtype=np.float64)
+        evecs_req = np.ascontiguousarray(evecs[:, :n_req], dtype=np.float64)
+
+        av_req = np.empty((n_dim, n_req), dtype=np.float64)
+        for k in range(n_req):
+            av_req[:, k] = _apply_matvec(matvec, evecs_req[:, k], n_dim)
+
+        true_res = av_req - evecs_req * evals_req[None, :]
+        true_res_norms = np.linalg.norm(true_res, axis=0)
+        mat_scale = float(np.max(np.linalg.norm(mat_sym, axis=0)))
+        if anti_tol_val is None:
+            mat_res = (mat_raw @ evecs_req) - evecs_req * evals_req[None, :]
+            mat_res_norms = np.linalg.norm(mat_res, axis=0)
+            max_col_skew = float(np.max(np.linalg.norm(skew, axis=0)))
+            sym_tol = max(tol_val, 1e-12 * mat_scale)
+            direct_conv = (
+                float(np.max(true_res_norms)) <= tol_val
+                and float(np.max(mat_res_norms)) <= tol_val
+                and max_col_skew <= sym_tol
+            )
+        else:
+            anti_norms = np.linalg.norm(skew @ evecs_req, axis=0)
+            action_diff = np.linalg.norm(av_req - (mat_raw @ evecs_req), axis=0)
+            max_abs_skew = float(np.max(np.abs(skew)))
+            skew_floor = max(anti_tol_val, 1e-5 * mat_scale)
+            direct_conv = (
+                float(np.max(anti_norms)) <= anti_tol_val
+                and float(np.max(true_res_norms)) <= tol_val + anti_tol_val
+                and float(np.max(action_diff)) <= max(tol_val, anti_tol_val)
+                and max_abs_skew <= skew_floor
+            )
+        return evals_req, evecs_req, direct_conv, 1
 
     v_sub = _select_initial_subspace(
         diag_arr,
@@ -527,17 +712,13 @@ def davidson_eigensolver(
         initial_guess,
         min_init_subspace=min_init_val,
     )
-    av_cols: list[np.ndarray] = []
-    for col_idx in range(v_sub.shape[1]):
-        av_vec = _as_real_f64_contiguous(matvec(v_sub[:, col_idx]), "matvec(v)")
-        if av_vec.shape != (n_dim,) or not np.all(np.isfinite(av_vec)):
-            msg = f"matvec returned invalid shape {av_vec.shape} or non-finite values"
-            raise ValueError(msg)
-        av_cols.append(av_vec)
-    av_sub = np.column_stack(av_cols)
+    av_sub = np.column_stack(
+        [_apply_matvec(matvec, v_sub[:, col_idx], n_dim) for col_idx in range(v_sub.shape[1])]
+    )
 
     order = np.argsort(diag_arr, kind="mergesort")
     fallback_cursor = 0
+    probe_round = 0
     best_evals = np.empty(n_req, dtype=np.float64)
     best_evecs = np.empty((n_dim, n_req), dtype=np.float64)
     converged = False
@@ -554,21 +735,67 @@ def davidson_eigensolver(
         if anti_tol_val is None:
             residuals = (av_sub @ ritz_req) - best_evecs * best_evals[None, :]
             res_norms = np.linalg.norm(residuals, axis=0)
-            if float(np.max(res_norms)) <= tol_val:
-                converged = True
-                break
+            sub_converged = float(np.max(res_norms)) <= tol_val
         else:
             # Project out bounded in-subspace antisymmetry from FP32 matvecs
             # while still failing closed if operator asymmetry exceeds ceiling.
             residuals = (av_sub @ ritz_req) - v_sub @ (h_raw @ ritz_req)
             res_norms = np.linalg.norm(residuals, axis=0)
             anti_norms = np.linalg.norm((h_raw - h_proj) @ ritz_req, axis=0)
-            if (
+            sub_converged = (
                 float(np.max(res_norms)) <= tol_val
                 and float(np.max(anti_norms)) <= anti_tol_val
-            ):
+            )
+
+        if sub_converged:
+            if v_sub.shape[1] >= n_dim:
                 converged = True
                 break
+            probe_round += 1
+            probe_vecs, probe_avs = _probe_orthogonal_subspace(
+                matvec,
+                diag_arr,
+                v_sub,
+                av_sub,
+                h_raw,
+                best_evals,
+                order,
+                tol_val=tol_val,
+                shift_floor=shift_floor,
+                anti_tol_val=anti_tol_val,
+                max_add=min(4, max_sub),
+                probe_round=probe_round,
+            )
+            if probe_vecs.shape[1] == 0:
+                converged = True
+                break
+            if it == max_it:
+                break
+            if v_sub.shape[1] + probe_vecs.shape[1] <= max_sub:
+                v_sub = np.hstack([v_sub, probe_vecs])
+                av_sub = np.hstack([av_sub, probe_avs])
+            else:
+                v_comb = np.hstack([v_sub, probe_vecs])
+                av_comb = np.hstack([av_sub, probe_avs])
+                h_c_raw = v_comb.T @ av_comb
+                h_c = 0.5 * h_c_raw + 0.5 * h_c_raw.T
+                _, ritz_c = scipy.linalg.eigh(h_c, check_finite=False)
+                n_keep = min(
+                    v_comb.shape[1],
+                    max(
+                        n_req,
+                        min(max_sub, max(2 * n_req, n_req + 6, max_sub // 2)),
+                    ),
+                )
+                v_keep = v_comb @ ritz_c[:, :n_keep]
+                av_keep = av_comb @ ritz_c[:, :n_keep]
+                gram_err = float(np.max(np.abs(v_keep.T @ v_keep - np.eye(n_keep))))
+                if gram_err > 1e-11:
+                    v_keep, r_qr = np.linalg.qr(v_keep, mode="reduced")
+                    av_keep = scipy.linalg.solve_triangular(r_qr.T, av_keep.T, lower=True).T
+                v_sub = v_keep
+                av_sub = av_keep
+            continue
 
         if it == max_it:
             break
@@ -632,13 +859,10 @@ def davidson_eigensolver(
             if new_vecs.shape[1] == 0:
                 continue
 
-        new_av_cols: list[np.ndarray] = []
-        for col_idx in range(new_vecs.shape[1]):
-            av_vec = _as_real_f64_contiguous(matvec(new_vecs[:, col_idx]), "matvec(v)")
-            if av_vec.shape != (n_dim,) or not np.all(np.isfinite(av_vec)):
-                msg = f"matvec returned invalid shape {av_vec.shape} or non-finite values"
-                raise ValueError(msg)
-            new_av_cols.append(av_vec)
+        new_av_cols = [
+            _apply_matvec(matvec, new_vecs[:, col_idx], n_dim)
+            for col_idx in range(new_vecs.shape[1])
+        ]
         v_sub = np.hstack([v_sub, new_vecs])
         av_sub = np.hstack([av_sub, np.column_stack(new_av_cols)])
 
@@ -1462,6 +1686,12 @@ def _resolve_closed_shell_inputs(
             raise ValueError(msg)
         if rhf is not None or integrals is not None:
             msg = "system cannot be combined with precomputed rhf or integrals"
+            raise ValueError(msg)
+        if system.spin != 0 or system.n_electrons % 2 != 0:
+            msg = (
+                "closed-shell excited-state solvers require spin == 0 and an even "
+                f"electron count, got spin={system.spin}, n_electrons={system.n_electrons}"
+            )
             raise ValueError(msg)
         if basis is None:
             msg = "basis must be provided when calling excited-state solver with system"
@@ -2699,11 +2929,14 @@ def _solve_folded_adc2_roots(
         cur_evals = np.empty(n_eval, dtype=np.float64)
         cur_evecs = np.empty((n_dim, n_eval), dtype=np.float64)
         cur_x2_n2 = 0.0
+        eval_omega = omega
         prev_g_abs = math.inf
+        fp_res_tol = eff_tol + (anti_tol or 0.0)
 
         for macro_step in range(max_iter):
             total_iters += 1
             omega_cur = omega
+            eval_omega = omega_cur
 
             def mv(vec: np.ndarray, om: float = omega_cur) -> np.ndarray:
                 return m_eff_matvec(vec, om)[0]
@@ -2753,7 +2986,9 @@ def _solve_folded_adc2_roots(
                 last_full_omega = omega_cur
             lam = float(cur_evals[k])
             xk = cur_evecs[:, k]
-            _, cur_x2_n2 = m_eff_matvec(xk, omega_cur)
+            sig_k, cur_x2_n2 = m_eff_matvec(xk, omega_cur)
+            sig_k_arr = _as_real_f64_contiguous(sig_k, "m_eff_matvec(v, omega)[0]")
+            fp_res = float(np.linalg.norm(sig_k_arr - omega_cur * xk))
             g_val = lam - omega_cur
 
             bound_margin = 2.0 * inner_tol + (anti_tol or 0.0)
@@ -2776,15 +3011,22 @@ def _solve_folded_adc2_roots(
                 prev_g_abs = 0.0
                 continue
 
-            if abs(g_val) <= eff_tol and dav_conv and lam <= safe_upper:
-                if inner_tol <= dav_tol:
-                    omega = lam
+            if (
+                abs(g_val) <= eff_tol
+                and dav_conv
+                and omega_cur <= safe_upper
+                and omega_cur < d2_min
+                and lam <= safe_upper
+                and lam < d2_min
+            ):
+                if inner_tol <= dav_tol and np.isfinite(fp_res) and fp_res <= fp_res_tol:
                     root_conv = True
                     break
-                # Re-solve once at full dav_tol without crossing safe_upper.
-                prev_g_abs = 0.0
-                omega = min(omega_cur + g_val / (1.0 + cur_x2_n2), safe_upper)
-                continue
+                if inner_tol > dav_tol:
+                    # Re-solve once at full dav_tol without crossing safe_upper.
+                    prev_g_abs = 0.0
+                    omega = min(omega_cur + g_val / (1.0 + cur_x2_n2), safe_upper)
+                    continue
 
             prev_g_abs = abs(g_val)
             step = g_val / (1.0 + cur_x2_n2)
@@ -2802,23 +3044,36 @@ def _solve_folded_adc2_roots(
                 and not (lo_bound < omega_next < hi_bound)
             ):
                 omega_next = 0.5 * (lo_bound + hi_bound)
-            omega = omega_next
+            if macro_step < max_iter - 1:
+                omega = omega_next
 
         all_conv = all_conv and root_conv
         s2 = 1.0 / (1.0 + cur_x2_n2)
-        roots[k] = omega
+        roots[k] = eval_omega
         singles_n2[k] = s2
         x1_vecs[:, k] = cur_evecs[:, k] * math.sqrt(s2)
 
-        # Accept exact-degenerate partner roots at the same omega directly so
-        # their eigenvectors remain strictly orthogonal.
+        # Accept exact-degenerate partner roots at the same omega directly only
+        # when strictly below the doubles pole and certified at eval_omega.
         k_next = k + 1
-        while k_next < n_roots and root_conv and abs(float(cur_evals[k_next]) - omega) <= eff_tol:
-            _, x2_partner = m_eff_matvec(cur_evecs[:, k_next], omega)
+        while k_next < n_roots and root_conv:
+            lam_p = float(cur_evals[k_next])
+            if (
+                lam_p > safe_upper
+                or lam_p >= d2_min
+                or abs(lam_p - eval_omega) > eff_tol
+            ):
+                break
+            xp = cur_evecs[:, k_next]
+            sig_p, x2_partner = m_eff_matvec(xp, eval_omega)
+            sig_p_arr = _as_real_f64_contiguous(sig_p, "m_eff_matvec(v, omega)[0]")
+            fp_res_p = float(np.linalg.norm(sig_p_arr - eval_omega * xp))
+            if not np.isfinite(fp_res_p) or fp_res_p > fp_res_tol:
+                break
             s2_p = 1.0 / (1.0 + x2_partner)
-            roots[k_next] = float(cur_evals[k_next])
+            roots[k_next] = eval_omega
             singles_n2[k_next] = s2_p
-            x1_vecs[:, k_next] = cur_evecs[:, k_next] * math.sqrt(s2_p)
+            x1_vecs[:, k_next] = xp * math.sqrt(s2_p)
             k_next += 1
         k = k_next
 
