@@ -52,6 +52,7 @@ from mlx_atomistic.qc._mp2_metal import contract_ri_b_metal
 from mlx_atomistic.qc._spherical import n_cart
 from mlx_atomistic.qc._validation import (
     _validate_optional_fingerprint,
+    _validate_optional_schwarz_tol,
     compute_basis_fingerprint,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
@@ -767,6 +768,12 @@ class RIIntegrals:
             electronic point-charge field independent of ``include_nuc_mm``.
         core_hamiltonian_fingerprint: SHA-256 fingerprint binding the
             one-electron overlap, kinetic, and nuclear attraction matrices.
+        eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
+            for SCF three-center ERIs (``0.0`` when unscreened, ``None`` when
+            unknown on manually built containers).
+        eri_schwarz_tol_mp2: Optional applied Cauchy-Schwarz screening
+            threshold for separate MP2 three-center ERIs when ``b_tensor_mp2``
+            is populated.
     """
 
     overlap: np.ndarray
@@ -785,6 +792,8 @@ class RIIntegrals:
     geometry_basis_fingerprint: str | None = None
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
+    eri_schwarz_tol: float | None = None
+    eri_schwarz_tol_mp2: float | None = None
 
     def __post_init__(self) -> None:
         if self.point_charges is not None and not isinstance(
@@ -851,6 +860,12 @@ class RIIntegrals:
         )
         emb_fp = compute_electronic_embedding_fingerprint(self.point_charges)
         hcore_fp = compute_core_hamiltonian_fingerprint(overlap, kinetic, nuclear)
+        eri_s_tol = _validate_optional_schwarz_tol(
+            self.eri_schwarz_tol, "eri_schwarz_tol"
+        )
+        eri_s_tol_mp2 = _validate_optional_schwarz_tol(
+            self.eri_schwarz_tol_mp2, "eri_schwarz_tol_mp2"
+        )
 
         object.__setattr__(self, "overlap", overlap)
         object.__setattr__(self, "kinetic", kinetic)
@@ -868,6 +883,8 @@ class RIIntegrals:
         object.__setattr__(self, "geometry_basis_fingerprint", geom_basis_fp)
         object.__setattr__(self, "electronic_embedding_fingerprint", emb_fp)
         object.__setattr__(self, "core_hamiltonian_fingerprint", hcore_fp)
+        object.__setattr__(self, "eri_schwarz_tol", eri_s_tol)
+        object.__setattr__(self, "eri_schwarz_tol_mp2", eri_s_tol_mp2)
 
     @property
     def has_point_charges(self) -> bool:
@@ -911,6 +928,8 @@ class RIIntegrals:
         eri_3c_mp2: np.ndarray | None = None,
         point_charges: PointChargeField | None = None,
         eri_precision: Literal["fp64", "fp32"] = "fp64",
+        eri_schwarz_tol: float | None = None,
+        eri_schwarz_tol_mp2: float | None = None,
     ) -> RIIntegrals:
         """Construct `RIIntegrals` by factoring raw two- and three-center integrals.
 
@@ -929,6 +948,10 @@ class RIIntegrals:
                 ``nuclear`` and ``nuclear_repulsion_energy``.
             eri_precision: Precision tag recording how ``eri_3c`` was evaluated
                 (``"fp64"`` or ``"fp32"``). Defaults to ``"fp64"``.
+            eri_schwarz_tol: Optional applied Cauchy-Schwarz screening
+                threshold for ``eri_3c`` (``0.0`` when unscreened).
+            eri_schwarz_tol_mp2: Optional applied Cauchy-Schwarz screening
+                threshold for ``eri_3c_mp2`` when supplied.
 
         Returns:
             A validated `RIIntegrals` instance.
@@ -947,6 +970,10 @@ class RIIntegrals:
         if eri_precision not in ("fp64", "fp32"):
             msg = f"eri_precision must be 'fp64' or 'fp32', got {eri_precision!r}"
             raise ValueError(msg)
+        eri_s_tol = _validate_optional_schwarz_tol(eri_schwarz_tol, "eri_schwarz_tol")
+        eri_s_tol_mp2 = _validate_optional_schwarz_tol(
+            eri_schwarz_tol_mp2, "eri_schwarz_tol_mp2"
+        )
         if (metric_2c_mp2 is None) != (eri_3c_mp2 is None):
             msg = "metric_2c_mp2 and eri_3c_mp2 must both be provided or both be None"
             raise ValueError(msg)
@@ -1002,6 +1029,8 @@ class RIIntegrals:
         object.__setattr__(instance, "geometry_basis_fingerprint", None)
         object.__setattr__(instance, "electronic_embedding_fingerprint", emb_fp)
         object.__setattr__(instance, "core_hamiltonian_fingerprint", hcore_fp)
+        object.__setattr__(instance, "eri_schwarz_tol", eri_s_tol)
+        object.__setattr__(instance, "eri_schwarz_tol_mp2", eri_s_tol_mp2)
         return instance
 
 
@@ -1443,6 +1472,20 @@ def build_ri_integrals(
     actual_eri_precision: Literal["fp64", "fp32"] = (
         "fp32" if (used_fp32_scf or used_fp32_mp2) else "fp64"
     )
+    scf_entered_metal = (
+        eri_precision == "fp32"
+        and eri_backend != "cpu"
+        and can_use_metal_eri_3c(orb_basis, scf_aux)
+    )
+    eri_s_tol_scf = float(schwarz_val) if (scf_entered_metal and schwarz_val > 0.0) else 0.0
+    eri_s_tol_mp2: float | None = None
+    if b_tensor_mp2 is not None and mp2_aux is not None:
+        mp2_entered_metal = (
+            eri_precision == "fp32"
+            and eri_backend != "cpu"
+            and can_use_metal_eri_3c(orb_basis, mp2_aux)
+        )
+        eri_s_tol_mp2 = float(schwarz_val) if (mp2_entered_metal and schwarz_val > 0.0) else 0.0
     geom_fp = compute_geometry_fingerprint(system)
     basis_fp = compute_basis_fingerprint(orb_basis)
     aux_fp = compute_basis_fingerprint(scf_aux)
@@ -1472,4 +1515,6 @@ def build_ri_integrals(
     object.__setattr__(instance, "geometry_basis_fingerprint", geom_basis_fp)
     object.__setattr__(instance, "electronic_embedding_fingerprint", emb_fp)
     object.__setattr__(instance, "core_hamiltonian_fingerprint", hcore_fp)
+    object.__setattr__(instance, "eri_schwarz_tol", eri_s_tol_scf)
+    object.__setattr__(instance, "eri_schwarz_tol_mp2", eri_s_tol_mp2)
     return instance

@@ -307,28 +307,38 @@ def _chunked_row_max_abs(matrix: np.ndarray) -> np.ndarray:
 
 def _ozaki_rows_safe_against(
     rows: np.ndarray,
+    partner: np.ndarray,
     col_weights: np.ndarray,
+    col_max_abs: np.ndarray,
     *,
     max_width: int,
     rel_tol: float = 1e-12,
     transpose_rows: bool = False,
 ) -> bool:
-    """Verify row pre-rounding error stays bounded relative to contraction scale.
+    """Verify row pre-rounding stays accurate under weighted, span, and probe bounds.
 
-    For each row ``r`` of ``A`` (or column of ``B`` when ``transpose_rows`` is
-    ``True``), compares the upper bound ``min(|A[r, :]|, 0.5 * grid[r]) @ w``
-    against ``|A[r, :]| @ w`` where ``w[l] = max_j |B[l, j]|``. This stays
-    scale-invariant and catches adversarial extreme intra-row dynamic range
-    where large entries lie in the null space of the partner operand.
+    Checks three complementary conditions before Ozaki-II pre-rounding:
+
+    1. Weighted contraction bound comparing ``min(|A[r, :]|, 0.5 * grid[r]) @ w``
+       against ``|A[r, :]| @ w`` where ``w[l] = max_j |B[l, j]|``.
+    2. Raw unweighted intra-row dynamic span ``max_abs / min_nonzero_abs``
+       against the certified ``max_width`` headroom ``tol * 2**(w + 1)`` (so
+       every entry satisfies ``0.5 * grid <= tol * |x|`` on the fast path).
+       Rows exceeding that span are rejected immediately if ``0.5 * grid``
+       exceeds ``8 * col_max`` on any active column, or verified via a
+       4-column deterministic Freivalds probe with exact Shewchuk summation
+       (``math.fsum``) whenever cancellation is detected.
     """
 
     if transpose_rows:
         k, m = rows.shape
+        ncols = partner.shape[0]
     else:
         m, k = rows.shape
-    if m == 0 or k == 0:
+        ncols = partner.shape[1]
+    if m == 0 or k == 0 or ncols == 0:
         return True
-    if not np.all(np.isfinite(col_weights)):
+    if not (np.all(np.isfinite(col_weights)) and np.all(np.isfinite(col_max_abs))):
         return False
     w_sum = float(np.sum(col_weights))
     if not np.isfinite(w_sum):
@@ -338,7 +348,11 @@ def _ozaki_rows_safe_against(
 
     w = max_width - 1 if max_width >= 53 else max_width - 2
     tol = max(rel_tol, float(k) * math.ldexp(1.0, -(w - 2)))
+    probe_tol = max(1e-10, tol)
     row_chunk = max(1, (8 << 20) // max(1, 8 * k))
+    active_col_mask = col_weights > 0.0
+    suspect_rows: list[int] = []
+
     with np.errstate(over="ignore", invalid="ignore"):
         for r0 in range(0, m, row_chunk):
             r1 = min(m, r0 + row_chunk)
@@ -356,16 +370,101 @@ def _ozaki_rows_safe_against(
             if not np.all(np.isfinite(eff)):
                 return False
             nz = eff > 0.0
-            if not np.any(nz):
+            if np.any(nz):
+                # Fast upper bound avoids allocating the clipped block on well-scaled rows.
+                suspect = (half_grid[nz] * w_sum) > (tol * eff[nz])
+                if np.any(suspect):
+                    nz_idx = np.flatnonzero(nz)[suspect]
+                    pert = np.minimum(blk[nz_idx], half_grid[nz_idx, None]) @ col_weights
+                    if not np.all(np.isfinite(pert)) or bool(np.any(pert > tol * eff[nz_idx])):
+                        return False
+
+            # Check raw unweighted intra-row dynamic span against certified headroom.
+            rmin_nz = np.where(blk > 0.0, blk, np.inf).min(axis=1)
+            wide = (rmax > 0.0) & np.isfinite(rmin_nz) & (half_grid > tol * rmin_nz)
+            if np.any(wide):
+                wide_idx = np.flatnonzero(wide)
+                if ncols > 1:
+                    blk_w = blk[wide_idx]
+                    act_w = (blk_w > 0.0) & active_col_mask[None, :]
+                    col_collapsed = half_grid[wide_idx, None] > 8.0 * col_max_abs[None, :]
+                    if bool(np.any(act_w & col_collapsed)):
+                        return False
+                suspect_rows.extend((r0 + wide_idx).tolist())
+
+        if not suspect_rows:
+            return True
+
+        s_arr = np.asarray(suspect_rows, dtype=np.intp)
+        if ncols == 1:
+            b_vec = np.abs(partner[0, :] if transpose_rows else partner[:, 0])
+            for s0 in range(0, s_arr.size, row_chunk):
+                idx = s_arr[s0 : min(s_arr.size, s0 + row_chunk)]
+                sub_abs = np.abs(rows[:, idx].T if transpose_rows else rows[idx])
+                rmax_s = np.max(sub_abs, axis=1)
+                _, exp1_s = np.frexp(rmax_s)
+                hg_s = np.where(
+                    rmax_s > 0.0,
+                    np.ldexp(0.5, np.maximum(exp1_s - 1 - w, -1074)),
+                    0.0,
+                )
+                ref_v = sub_abs @ b_vec
+                pert_v = np.minimum(sub_abs, hg_s[:, None]) @ b_vec
+                nz_v = ref_v > 0.0
+                if np.any(nz_v) and bool(np.any(pert_v[nz_v] > tol * ref_v[nz_v])):
+                    return False
+            return True
+
+        # Deterministic 4-column Freivalds probe catches cancelling outliers (such as
+        # [1, 2**90, -2**90] against orthonormal columns) even when |A| @ w is inflated.
+        j_idx = np.arange(ncols, dtype=np.float64)
+        z_probe = np.column_stack(
+            [
+                np.cos(1.0 + 0.7 * j_idx),
+                np.sin(2.0 + 1.3 * j_idx),
+                np.cos(3.0 + 2.1 * j_idx),
+                np.sin(4.0 + 2.9 * j_idx),
+            ]
+        )
+        v_probe = np.zeros((k, 4), dtype=np.float64)
+        b_chunk = max(1, (8 << 20) // max(1, 8 * k))
+        for c0 in range(0, ncols, b_chunk):
+            c1 = min(ncols, c0 + b_chunk)
+            b_blk = partner[c0:c1, :].T if transpose_rows else partner[:, c0:c1]
+            v_probe += b_blk @ z_probe[c0:c1]
+        if not np.all(np.isfinite(v_probe)):
+            return False
+        abs_v = np.abs(v_probe)
+        for s0 in range(0, s_arr.size, row_chunk):
+            idx = s_arr[s0 : min(s_arr.size, s0 + row_chunk)]
+            sub = np.ascontiguousarray(
+                rows[:, idx].T if transpose_rows else rows[idx],
+                dtype=np.float64,
+            )
+            sub_r = round_rows_for_ozaki(sub, max_width=max_width)
+            delta = sub_r - sub
+            y_delta = delta @ v_probe
+            y_blas = sub @ v_probe
+            row_bound = np.abs(sub) @ abs_v
+            abs_yd = np.abs(y_delta)
+            abs_yb = np.abs(y_blas)
+            need_check = (abs_yd > 0.0) & (
+                (abs_yd > probe_tol * abs_yb) | (abs_yb < 1e-4 * row_bound)
+            )
+            if not np.any(need_check):
                 continue
-            # Fast upper bound avoids allocating the clipped block on well-scaled rows.
-            suspect = (half_grid[nz] * w_sum) > (tol * eff[nz])
-            if not np.any(suspect):
-                continue
-            nz_idx = np.flatnonzero(nz)[suspect]
-            pert = np.minimum(blk[nz_idx], half_grid[nz_idx, None]) @ col_weights
-            if not np.all(np.isfinite(pert)) or bool(np.any(pert > tol * eff[nz_idx])):
-                return False
+            chk_r, chk_c = np.nonzero(need_check)
+            for ii, col_p in zip(chk_r.tolist(), chk_c.tolist(), strict=True):
+                yb = float(abs_yb[ii, col_p])
+                rb = float(row_bound[ii, col_p])
+                if yb < 1e-4 * rb:
+                    ye = abs(math.fsum((sub[ii] * v_probe[:, col_p]).tolist()))
+                    yd_ex = abs(math.fsum((delta[ii] * v_probe[:, col_p]).tolist()))
+                else:
+                    ye = yb
+                    yd_ex = float(abs_yd[ii, col_p])
+                if yd_ex > 0.0 and (ye == 0.0 or yd_ex > probe_tol * ye):
+                    return False
     return True
 
 
@@ -385,24 +484,30 @@ def ozaki_operands_safe(
         col_weights = _chunked_col_max_abs(left)
         return _ozaki_rows_safe_against(
             left,
+            right,
+            col_weights,
             col_weights,
             max_width=max_width,
             rel_tol=rel_tol,
             transpose_rows=False,
         )
+    a_col_max = _chunked_col_max_abs(left)
     b_row_max = _chunked_row_max_abs(right)
     if not _ozaki_rows_safe_against(
         left,
+        right,
         b_row_max,
+        a_col_max,
         max_width=max_width,
         rel_tol=rel_tol,
         transpose_rows=False,
     ):
         return False
-    a_col_max = _chunked_col_max_abs(left)
     return _ozaki_rows_safe_against(
         right,
+        left,
         a_col_max,
+        b_row_max,
         max_width=max_width,
         rel_tol=rel_tol,
         transpose_rows=True,

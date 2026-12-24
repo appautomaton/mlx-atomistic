@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -86,6 +87,45 @@ def _validate_optional_fingerprint(value: object, name: str) -> str | None:
         msg = f"{name} must be a nonempty string or None, got {value!r}"
         raise ValueError(msg)
     return value
+
+
+def _validate_optional_schwarz_tol(value: object, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite nonnegative real number or None, got {value!r}"
+        raise ValueError(msg)
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _schwarz_tols_match(actual: float, expected: float) -> bool:
+    if actual == 0.0 or expected == 0.0:
+        return actual == 0.0 and expected == 0.0
+    return math.isclose(actual, expected, rel_tol=1e-12, abs_tol=0.0)
+
+
+def _check_schwarz_tol_match(
+    actual: float | None,
+    expected: float | None,
+    *,
+    actual_label: str,
+    expected_label: str,
+) -> None:
+    if actual is None or expected is None:
+        return
+    if not _schwarz_tols_match(actual, expected):
+        msg = (
+            f"{actual_label} ({actual:.3e}) does not match "
+            f"{expected_label} ({expected:.3e})"
+        )
+        raise ValueError(msg)
 
 
 def compute_geometry_fingerprint(system: MolecularSystem) -> str:
@@ -319,14 +359,17 @@ def validate_integrals_identity(
     aux_basis_mp2: BasisSet | None = None,
     point_charges: PointChargeField | None = None,
     check_embedding: bool = True,
+    expected_schwarz_tol: float | None = None,
+    expected_schwarz_tol_mp2: float | None = None,
     context: str = "integrals",
 ) -> None:
     """Validate that `RIIntegrals` metadata matches expected model inputs.
 
-    Checks geometry, orbital basis, SCF/MP2 auxiliary bases, and electronic
-    point-charge embedding fingerprints whenever present. Manual `RIIntegrals`
-    instances without geometry or basis fingerprints remain backward-compatible
-    for geometry and basis checks while still enforcing embedding consistency.
+    Checks geometry, orbital basis, SCF/MP2 auxiliary bases, electronic
+    point-charge embedding fingerprints, and applied Schwarz screening
+    thresholds whenever present. Manual `RIIntegrals` instances without
+    geometry or basis fingerprints remain backward-compatible for geometry and
+    basis checks while still enforcing embedding consistency.
 
     Args:
         integrals: Prebuilt `RIIntegrals` container to validate.
@@ -338,10 +381,15 @@ def validate_integrals_identity(
             vacuum) when ``check_embedding`` is ``True``.
         check_embedding: Whether to validate electronic point-charge embedding
             against ``point_charges``. Defaults to ``True``.
+        expected_schwarz_tol: Optional expected applied SCF ERI Schwarz
+            screening threshold (``0.0`` for unscreened).
+        expected_schwarz_tol_mp2: Optional expected applied MP2 ERI Schwarz
+            screening threshold (``0.0`` for unscreened).
         context: Label used in error messages. Defaults to ``"integrals"``.
 
     Raises:
-        ValueError: If any identity or embedding fingerprint mismatches.
+        ValueError: If any identity, embedding, or screening metadata
+            mismatches.
     """
 
     if system is not None:
@@ -388,6 +436,32 @@ def validate_integrals_identity(
             target_label="requested point_charges",
         )
 
+    exp_s_tol = _validate_optional_schwarz_tol(
+        expected_schwarz_tol, "expected_schwarz_tol"
+    )
+    act_s_tol = _validate_optional_schwarz_tol(
+        getattr(integrals, "eri_schwarz_tol", None), f"{context}.eri_schwarz_tol"
+    )
+    _check_schwarz_tol_match(
+        act_s_tol,
+        exp_s_tol,
+        actual_label=f"{context}.eri_schwarz_tol",
+        expected_label="expected_schwarz_tol",
+    )
+
+    exp_s_mp2 = _validate_optional_schwarz_tol(
+        expected_schwarz_tol_mp2, "expected_schwarz_tol_mp2"
+    )
+    act_s_mp2 = _validate_optional_schwarz_tol(
+        getattr(integrals, "eri_schwarz_tol_mp2", None), f"{context}.eri_schwarz_tol_mp2"
+    )
+    _check_schwarz_tol_match(
+        act_s_mp2,
+        exp_s_mp2,
+        actual_label=f"{context}.eri_schwarz_tol_mp2",
+        expected_label="expected_schwarz_tol_mp2",
+    )
+
 
 def validate_scf_integrals_pair(
     scf_result: RHFResult | UHFResult,
@@ -399,6 +473,7 @@ def validate_scf_integrals_pair(
     point_charges: PointChargeField | None = None,
     check_embedding: bool = False,
     check_aux_basis: bool = False,
+    expected_schwarz_tol: float | None = None,
     overlap_tol: float = 1e-10,
     e_nuc_tol: float = 1e-10,
     context: str = "scf_result",
@@ -424,6 +499,8 @@ def validate_scf_integrals_pair(
         check_aux_basis: Whether to require SCF auxiliary basis fingerprints
             on ``scf_result`` and ``integrals`` to match when both are set.
             Defaults to ``False``.
+        expected_schwarz_tol: Optional expected applied SCF ERI Schwarz
+            screening threshold (``0.0`` for unscreened).
         overlap_tol: Maximum allowed absolute difference between overlap
             matrices. Defaults to ``1e-10``.
         e_nuc_tol: Maximum allowed absolute difference between nuclear
@@ -503,11 +580,25 @@ def validate_scf_integrals_pair(
             msg = f"{context} {label} fingerprint does not match integrals"
             raise ValueError(msg)
 
+    scf_s_tol = _validate_optional_schwarz_tol(
+        getattr(scf_result, "eri_schwarz_tol", None), f"{context}.eri_schwarz_tol"
+    )
+    int_s_tol = _validate_optional_schwarz_tol(
+        getattr(integrals, "eri_schwarz_tol", None), "integrals.eri_schwarz_tol"
+    )
+    _check_schwarz_tol_match(
+        scf_s_tol,
+        int_s_tol,
+        actual_label=f"{context}.eri_schwarz_tol",
+        expected_label="integrals.eri_schwarz_tol",
+    )
+
     if (
         system is not None
         or basis is not None
         or aux_basis is not None
         or check_embedding
+        or expected_schwarz_tol is not None
     ):
         validate_integrals_identity(
             integrals,
@@ -516,6 +607,7 @@ def validate_scf_integrals_pair(
             aux_basis=aux_basis if check_aux_basis else None,
             point_charges=point_charges,
             check_embedding=check_embedding,
+            expected_schwarz_tol=expected_schwarz_tol,
             context="integrals",
         )
         validate_scf_identity(
@@ -526,6 +618,7 @@ def validate_scf_integrals_pair(
             point_charges=point_charges,
             check_embedding=check_embedding,
             check_aux_basis=check_aux_basis,
+            expected_schwarz_tol=expected_schwarz_tol,
             context=context,
         )
 
@@ -540,6 +633,7 @@ def validate_scf_identity(
     check_embedding: bool = True,
     integrals: RIIntegrals | None = None,
     check_aux_basis: bool = True,
+    expected_schwarz_tol: float | None = None,
     overlap_tol: float = 1e-10,
     e_nuc_tol: float = 1e-10,
     context: str = "scf_result",
@@ -564,6 +658,8 @@ def validate_scf_identity(
             ``scf_result``.
         check_aux_basis: Whether to validate ``aux_basis_fingerprint`` against
             ``aux_basis`` and ``integrals``. Defaults to ``True``.
+        expected_schwarz_tol: Optional expected applied SCF ERI Schwarz
+            screening threshold (``0.0`` for unscreened).
         overlap_tol: Maximum allowed absolute difference between overlap
             matrices when ``integrals`` is supplied. Defaults to ``1e-10``.
         e_nuc_tol: Maximum allowed absolute difference between nuclear
@@ -612,12 +708,26 @@ def validate_scf_identity(
             target_label="requested point_charges",
         )
 
+    exp_s_tol = _validate_optional_schwarz_tol(
+        expected_schwarz_tol, "expected_schwarz_tol"
+    )
+    act_s_tol = _validate_optional_schwarz_tol(
+        getattr(scf_result, "eri_schwarz_tol", None), f"{context}.eri_schwarz_tol"
+    )
+    _check_schwarz_tol_match(
+        act_s_tol,
+        exp_s_tol,
+        actual_label=f"{context}.eri_schwarz_tol",
+        expected_label="expected_schwarz_tol",
+    )
+
     if integrals is not None:
         validate_scf_integrals_pair(
             scf_result,
             integrals,
             check_embedding=False,
             check_aux_basis=check_aux_basis,
+            expected_schwarz_tol=exp_s_tol,
             overlap_tol=overlap_tol,
             e_nuc_tol=e_nuc_tol,
             context=context,
@@ -634,6 +744,7 @@ def validate_rhf_identity(
     check_embedding: bool = True,
     integrals: RIIntegrals | None = None,
     check_aux_basis: bool = True,
+    expected_schwarz_tol: float | None = None,
     overlap_tol: float = 1e-10,
     e_nuc_tol: float = 1e-10,
     context: str = "rhf_result",
@@ -649,6 +760,7 @@ def validate_rhf_identity(
         check_embedding=check_embedding,
         integrals=integrals,
         check_aux_basis=check_aux_basis,
+        expected_schwarz_tol=expected_schwarz_tol,
         overlap_tol=overlap_tol,
         e_nuc_tol=e_nuc_tol,
         context=context,
@@ -665,6 +777,7 @@ def validate_uhf_identity(
     check_embedding: bool = True,
     integrals: RIIntegrals | None = None,
     check_aux_basis: bool = True,
+    expected_schwarz_tol: float | None = None,
     overlap_tol: float = 1e-10,
     e_nuc_tol: float = 1e-10,
     context: str = "uhf_result",
@@ -680,6 +793,7 @@ def validate_uhf_identity(
         check_embedding=check_embedding,
         integrals=integrals,
         check_aux_basis=check_aux_basis,
+        expected_schwarz_tol=expected_schwarz_tol,
         overlap_tol=overlap_tol,
         e_nuc_tol=e_nuc_tol,
         context=context,

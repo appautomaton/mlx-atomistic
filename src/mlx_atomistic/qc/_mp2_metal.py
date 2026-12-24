@@ -1480,11 +1480,26 @@ def run_rimp2_ozaki_metal(
         mx.eval(eps_occ_df, eps_vir_df)
 
         for stripe in stripes:
-            stripe_set = set(stripe)
-            stripe_min = stripe[0]
+            stripe_used = [
+                ib
+                for ib in stripe
+                if any(
+                    pair_mode[(ib, jb)] == "gpu_prepacked"
+                    for jb in range(ib, n_blocks)
+                )
+                or any(
+                    pair_mode[(other_ib, ib)] == "gpu_prepacked"
+                    for other_ib in stripe
+                    if other_ib <= ib
+                )
+            ]
+            if not stripe_used:
+                continue
+            stripe_set = set(stripe_used)
+            stripe_min = stripe_used[0]
             packed_lhs: dict[int, _PackedOzakiBlock] = {}
             t_pack = time.perf_counter()
-            for ib in stripe:
+            for ib in stripe_used:
                 i0, i1 = ranges[ib]
                 bi = i1 - i0
                 b_i = np.ascontiguousarray(b_iap[i0:i1].reshape(bi * n_virt, n_aux))
@@ -1497,14 +1512,14 @@ def run_rimp2_ozaki_metal(
                     column=False,
                 )
             lhs_unbilled: dict[int, int] = {
-                ib: packed_lhs[ib].upload_bytes for ib in stripe
+                ib: packed_lhs[ib].upload_bytes for ib in stripe_used
             }
             prepack_s += time.perf_counter() - t_pack
             _record_memory_peak(profile)
 
             for jb in range(stripe_min, n_blocks):
                 active_ibs = [
-                    ib for ib in stripe if ib <= jb and pair_mode[(ib, jb)] == "gpu_prepacked"
+                    ib for ib in stripe_used if ib <= jb and pair_mode[(ib, jb)] == "gpu_prepacked"
                 ]
                 if not active_ibs:
                     continue

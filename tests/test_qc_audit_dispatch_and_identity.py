@@ -20,6 +20,7 @@ from mlx_atomistic.qc import (
     PointChargeField,
     RHFConfig,
     RHFResult,
+    RIIntegrals,
     RIUMP2Config,
     UHFConfig,
     UHFResult,
@@ -782,6 +783,8 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
             self.nbytes = int(nbytes)
             self.shape = shape
 
+    pack_bytes_seen: list[int] = []
+
     def _fake_pack(
         b_2d: np.ndarray,
         *,
@@ -791,6 +794,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
         column: bool = False,
     ):
         upload_bytes = int(b_2d.nbytes + 12 * b_2d.shape[0])
+        pack_bytes_seen.append(upload_bytes)
         shape = (planes, depth, padded_m) if column else (planes, padded_m, depth)
         return _mp2_metal._PackedOzakiBlock(
             lhs=_DummyArray(planes * padded_m * depth, shape=shape),
@@ -879,6 +883,7 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
     # pairs (0, 0) and (0, 1) run on GPU while (1, 1) (ops=2048 < 4096) is cpu_small.
     # Block 1 LHS upload must still be billed once when transposed for (0, 1).
     b_tail = np.ones((3, 4, n_aux), dtype=np.float64)
+    pack_bytes_seen.clear()
     _, _, infos_tail = _mp2_metal.run_rimp2_ozaki_metal(
         b_tail,
         eps_o[:3],
@@ -897,6 +902,29 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
     assert sum(info.copy_bytes for info in gpu_tail_infos) == (
         blk0_up + blk1_up + 2 * partials_bytes
     )
+    assert sum(pack_bytes_seen) == blk0_up + blk1_up
+
+    # 3b. Same small-tail setup with _pack_cap_bytes=1 (multi-stripe): block 1 is packed
+    # once as RHS in stripe 0 and must NOT be redundantly packed as LHS in stripe 1.
+    pack_bytes_seen.clear()
+    _, _, infos_tail_ms = _mp2_metal.run_rimp2_ozaki_metal(
+        b_tail,
+        eps_o[:3],
+        eps_v,
+        block_size=2,
+        target_prefix=18,
+        workspace=MAX_WORKSPACE,
+        min_dim=4,
+        min_ops=4096,
+        host=_FAKE_APPLE10,
+        _pack_cap_bytes=1,
+    )
+    gpu_tail_ms = [info for info in infos_tail_ms if info.route == "gpu"]
+    assert len(gpu_tail_ms) == 2
+    assert len(pack_bytes_seen) == 2
+    spy_total = sum(pack_bytes_seen) + 2 * partials_bytes
+    reported_total = sum(info.copy_bytes for info in gpu_tail_ms)
+    assert reported_total == spy_total == blk0_up + blk1_up + 2 * partials_bytes
 
     # 4. Opposite-spin UMP2 Ozaki: single stripe (2 alpha blocks x 2 beta blocks = 4 pairs).
     b_a = np.ones((4, 4, n_aux), dtype=np.float64)
@@ -964,3 +992,149 @@ def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPat
     )
     assert len(infos_fp32_os) == 4
     assert sum(info.copy_bytes for info in infos_fp32_os) == (2 + 2) * fp32_blk + 4 * partials_bytes
+
+
+def test_p1g_orthonormal_cancelling_outliers_counterexample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify P1-G rejects cancelling +-2**90 outliers against orthonormal C and Gram."""
+
+    n_ao = 1024
+    c_occ = np.zeros((n_ao, 256), dtype=np.float64)
+    c_occ[0, 0] = 1.0
+    c_occ[1:5, 1] = 0.5
+    c_occ[5:259, 2:] = np.eye(254, dtype=np.float64)
+    np.testing.assert_allclose(c_occ.T @ c_occ, np.eye(256), atol=1e-15)
+
+    b_tensor = np.zeros((4, n_ao, n_ao), dtype=np.float64)
+    b_tensor[0, -1, :3] = [1.0, float(2**90), -float(2**90)]
+    b_tensor[0, :3, -1] = [1.0, float(2**90), -float(2**90)]
+    a_mat = b_tensor.reshape(-1, n_ao)
+
+    # Exact Oracle counterexample: must be rejected before pre-rounding.
+    assert not _backend.ozaki_operands_safe(a_mat, c_occ, max_width=64)
+
+    # Even when col_max[0] is also inflated to 2**90, Freivalds probe still catches it.
+    b_inflated = b_tensor.copy()
+    b_inflated[0, 10, 0] = b_inflated[0, 0, 10] = float(2**90)
+    assert not _backend.ozaki_operands_safe(b_inflated.reshape(-1, n_ao), c_occ, max_width=64)
+
+    # Adversarial Gram (shared=True) cancelling pair is also rejected.
+    l_gram = np.zeros((4, n_ao), dtype=np.float64)
+    l_gram[0, :3] = [1.0, float(2**90), -float(2**90)]
+    l_gram[1, :3] = [1.0, float(2**90), float(2**90)]
+    assert not _backend.ozaki_operands_safe(l_gram, l_gram.T, max_width=64, shared=True)
+
+    # Full RHF and UHF exchange contractions preserve exact K[-1, -1] == 1.0.
+    calls: list[tuple[int, int, int, bool]] = []
+    spy = _make_budget_checked_ozaki_spy(MAX_WORKSPACE, calls)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_rhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_uhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ozaki_gemm", spy)
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    k_rhf, _ = _rhf_mod._build_exchange_half(
+        b_tensor,
+        c_occ,
+        p_blk=4,
+        config=RHFConfig(backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0),
+    )
+    assert k_rhf[-1, -1] == pytest.approx(1.0, abs=1e-14)
+
+    k_uhf, _ = _uhf_mod._build_spin_exchange_from_mo_ozaki(
+        b_tensor,
+        c_occ,
+        p_blk=4,
+        config=UHFConfig(backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0),
+    )
+    assert k_uhf[-1, -1] == pytest.approx(1.0, abs=1e-14)
+
+
+def test_eri_schwarz_tol_metadata_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify eri_schwarz_tol and eri_schwarz_tol_mp2 propagation and mismatch rejection."""
+
+    h2 = _h2_system(1.4, axis="z")
+    orb = load_basis(h2, "sto-3g")
+    aux_jk = load_basis(h2, "def2-svp-jkfit")
+    aux_ri = load_basis(h2, "def2-svp-ri")
+
+    # CPU unscreened build stamps eri_schwarz_tol=0.0 on integrals and SCF results.
+    ri_cpu = build_ri_integrals(h2, orb, aux_basis=aux_jk, aux_basis_mp2=aux_ri, eri_backend="cpu")
+    assert ri_cpu.eri_schwarz_tol == 0.0
+    assert ri_cpu.eri_schwarz_tol_mp2 == 0.0
+    rhf_cpu = run_rhf(ri_cpu, config=RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10))
+    uhf_cpu = run_uhf(
+        ri_cpu, spin=0, config=UHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    )
+    assert rhf_cpu.eri_schwarz_tol == 0.0
+    assert uhf_cpu.eri_schwarz_tol == 0.0
+
+    # All-screened Metal build (schwarz_tol=1e30): eri_precision="fp64" yet eri_schwarz_tol=1e30.
+    monkeypatch.setattr(_integrals_mod, "can_use_metal_eri_3c", lambda b, a: True)
+    monkeypatch.setattr(
+        _integrals_mod,
+        "compute_eri_3c_metal",
+        lambda b, a, **kw: np.zeros((a.n_ao, b.n_ao, b.n_ao), dtype=np.float64),
+    )
+    monkeypatch.setattr(_integrals_mod.mx.metal, "is_available", lambda: False)
+    ri_scr = build_ri_integrals(
+        h2,
+        orb,
+        aux_basis=aux_jk,
+        eri_precision="fp32",
+        eri_backend="metal",
+        schwarz_tol=1e30,
+    )
+    assert ri_scr.eri_precision == "fp64"
+    assert ri_scr.eri_schwarz_tol == pytest.approx(1e30)
+    rhf_scr = run_rhf(ri_scr, config=RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10))
+    uhf_scr = run_uhf(
+        ri_scr, spin=0, config=UHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    )
+    assert rhf_scr.eri_schwarz_tol == pytest.approx(1e30)
+    assert uhf_scr.eri_schwarz_tol == pytest.approx(1e30)
+
+    # Validation helpers accept matching schwarz tolerances and reject mismatches (incl 0 vs >0).
+    _validation.validate_integrals_identity(
+        ri_cpu, expected_schwarz_tol=0.0, expected_schwarz_tol_mp2=0.0, check_embedding=False
+    )
+    _validation.validate_rhf_identity(
+        rhf_scr, integrals=ri_scr, expected_schwarz_tol=1e30, check_embedding=False
+    )
+    _validation.validate_uhf_identity(
+        uhf_scr, integrals=ri_scr, expected_schwarz_tol=1e30, check_embedding=False
+    )
+    with pytest.raises(ValueError, match="eri_schwarz_tol"):
+        _validation.validate_integrals_identity(
+            ri_cpu, expected_schwarz_tol=1e-12, check_embedding=False
+        )
+    with pytest.raises(ValueError, match="eri_schwarz_tol_mp2"):
+        _validation.validate_integrals_identity(
+            ri_cpu, expected_schwarz_tol=0.0, expected_schwarz_tol_mp2=4.0, check_embedding=False
+        )
+    with pytest.raises(ValueError, match="eri_schwarz_tol"):
+        _validation.validate_rhf_identity(
+            rhf_scr, expected_schwarz_tol=0.0, check_embedding=False
+        )
+    with pytest.raises(ValueError, match="eri_schwarz_tol"):
+        _validation.validate_uhf_identity(
+            uhf_scr, expected_schwarz_tol=4.0, check_embedding=False
+        )
+    with pytest.raises(ValueError, match="eri_schwarz_tol"):
+        _validation.validate_scf_integrals_pair(rhf_scr, ri_cpu)
+
+    # Invalid negative/bool/nonfinite eri_schwarz_tol rejected on RIIntegrals and UHFResult.
+    for bad in (-1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="eri_schwarz_tol"):
+            RIIntegrals(
+                overlap=ri_cpu.overlap,
+                kinetic=ri_cpu.kinetic,
+                nuclear=ri_cpu.nuclear,
+                b_tensor=ri_cpu.b_tensor,
+                nuclear_repulsion_energy=ri_cpu.nuclear_repulsion_energy,
+                n_electrons=ri_cpu.n_electrons,
+                eri_schwarz_tol=bad,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ValueError, match="eri_schwarz_tol"):
+            replace(uhf_cpu, eri_schwarz_tol=bad)  # type: ignore[arg-type]

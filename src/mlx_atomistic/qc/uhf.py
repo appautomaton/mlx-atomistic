@@ -32,6 +32,7 @@ from mlx_atomistic.qc._ump2_metal import (
 )
 from mlx_atomistic.qc._validation import (
     _validate_optional_fingerprint,
+    _validate_optional_schwarz_tol,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -274,6 +275,8 @@ class UHFResult:
             ``include_nuc_mm``.
         core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding the
             one-electron overlap, kinetic, and nuclear attraction matrices.
+        eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
+            propagated from the SCF `RIIntegrals` container.
     """
 
     converged: bool
@@ -306,6 +309,7 @@ class UHFResult:
     geometry_basis_fingerprint: str | None = None
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
+    eri_schwarz_tol: float | None = None
 
     def __post_init__(self) -> None:
         converged = _require_bool(self.converged, "converged")
@@ -460,6 +464,9 @@ class UHFResult:
         hcore_fp = _validate_optional_fingerprint(
             self.core_hamiltonian_fingerprint, "core_hamiltonian_fingerprint"
         )
+        eri_s_tol = _validate_optional_schwarz_tol(
+            self.eri_schwarz_tol, "eri_schwarz_tol"
+        )
 
         object.__setattr__(self, "backend_used", self.backend_used)
         object.__setattr__(self, "gemm_info", self.gemm_info)
@@ -469,6 +476,7 @@ class UHFResult:
         object.__setattr__(self, "geometry_basis_fingerprint", geom_basis_fp)
         object.__setattr__(self, "electronic_embedding_fingerprint", emb_fp)
         object.__setattr__(self, "core_hamiltonian_fingerprint", hcore_fp)
+        object.__setattr__(self, "eri_schwarz_tol", eri_s_tol)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `UHFResult` instances by exact value equality."""
@@ -497,6 +505,7 @@ class UHFResult:
             and self.geometry_basis_fingerprint == other.geometry_basis_fingerprint
             and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
+            and self.eri_schwarz_tol == other.eri_schwarz_tol
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -2057,6 +2066,7 @@ def run_uhf(
             integrals.kinetic,
             integrals.nuclear,
         )
+    eri_s_tol = getattr(integrals, "eri_schwarz_tol", None)
 
     return UHFResult(
         converged=converged,
@@ -2089,6 +2099,7 @@ def run_uhf(
         geometry_basis_fingerprint=geom_basis_fp,
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
+        eri_schwarz_tol=eri_s_tol,
     )
 
 

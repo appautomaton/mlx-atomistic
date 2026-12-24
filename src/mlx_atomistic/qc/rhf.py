@@ -204,6 +204,8 @@ class RHFResult:
             ``include_nuc_mm``.
         core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding the
             one-electron overlap, kinetic, and nuclear attraction matrices.
+        eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
+            propagated from the SCF `RIIntegrals` container.
     """
 
     converged: bool
@@ -227,6 +229,7 @@ class RHFResult:
     geometry_basis_fingerprint: str | None = None
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
+    eri_schwarz_tol: float | None = None
 
 
 def _build_exchange_half(
@@ -976,6 +979,7 @@ def run_rhf(
             integrals.kinetic,
             integrals.nuclear,
         )
+    eri_s_tol = getattr(integrals, "eri_schwarz_tol", None)
     return RHFResult(
         converged=converged,
         iterations=iterations,
@@ -998,6 +1002,7 @@ def run_rhf(
         geometry_basis_fingerprint=geom_basis_fp,
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
+        eri_schwarz_tol=eri_s_tol,
     )
 
 
