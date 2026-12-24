@@ -16,6 +16,7 @@ import math
 import os
 import resource
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -29,17 +30,26 @@ import numpy as np  # noqa: E402
 
 from mlx_atomistic._bioemu2_features import (  # noqa: E402
     CHIGNOLIN_SEQUENCE,
+    BioEmu2Features,
     build_chignolin_features,
     evaluate_protein_geometry,
+    format_heavy_atom_pdb,
     write_heavy_atom_pdb,
 )
 from mlx_atomistic._bioemu2_model import (  # noqa: E402
+    BIOEMU2_MODE_METHOD_IDS,
+    BIOEMU2_MODE_STEP_SCALES,
+    DEFAULT_EDM_GAMMA_0,
+    DEFAULT_EDM_GAMMA_MIN,
+    DEFAULT_EDM_NOISE_SCALE,
+    DEFAULT_EDM_RHO,
     compute_static_context,
     compute_trunk_embeddings,
     denoise_step,
     edm_sample_schedule,
     release_mlx_memory,
     run_edm_sampler,
+    sample_bioemu2_ensemble,
 )
 from mlx_atomistic._bioemu2_weights import (  # noqa: E402
     BIOEMU2_CHECKPOINT_FILENAME,
@@ -54,17 +64,142 @@ from mlx_atomistic._bioemu2_weights import (  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CHECKPOINT_DIR = REPO_ROOT / "results" / "models" / "bioemu2-preview"
 DEFAULT_OUTPUT_PDB = REPO_ROOT / "results" / "demos" / "bioemu2_chignolin.pdb"
-DEFAULT_RHO = 7
-DEFAULT_GAMMA_0 = 0.8
-DEFAULT_GAMMA_MIN = 1.0
-DEFAULT_NOISE_SCALE = 1.0
+DEFAULT_RHO = DEFAULT_EDM_RHO
+DEFAULT_GAMMA_0 = DEFAULT_EDM_GAMMA_0
+DEFAULT_GAMMA_MIN = DEFAULT_EDM_GAMMA_MIN
+DEFAULT_NOISE_SCALE = DEFAULT_EDM_NOISE_SCALE
 PADDING_CHECK_ATOMS = 128
 SMOKE_DETERMINISM_ATOL = 1e-5
 SMOKE_PADDING_ATOL = 1e-4
 SMOKE_CPU_GPU_ATOL = 1e-3
 SMOKE_CPU_GPU_TRUNK_RTOL = 1e-4
-MODE_STEP_SCALES: dict[str, float] = {"structure": 1.5}
+MODE_STEP_SCALES: dict[str, float] = dict(BIOEMU2_MODE_STEP_SCALES)
+MODE_METHOD_IDS: dict[str, int] = dict(BIOEMU2_MODE_METHOD_IDS)
 _BYTES_PER_MIB = 1024.0 * 1024.0
+
+
+def format_multi_model_pdb(
+    features: BioEmu2Features,
+    coords_ensemble: np.ndarray,
+    *,
+    chain_id: str = "A",
+    title: str = "BIOEMU2 MLX CHIGNOLIN ENSEMBLE",
+) -> str:
+    """Format multiple heavy-atom conformations as a multi-MODEL PDB string."""
+    coords_arr = np.asarray(coords_ensemble, dtype=np.float64)
+    if coords_arr.ndim != 3 or coords_arr.shape[0] < 1 or coords_arr.shape[2] != 3:
+        raise ValueError(
+            "Expected coords_ensemble with shape (num_models, N, 3) and num_models >= 1, "
+            f"got {coords_arr.shape}."
+        )
+    if coords_arr.shape[1] not in (features.num_atoms, features.num_atoms_padded):
+        raise ValueError(
+            f"Expected {features.num_atoms} or {features.num_atoms_padded} atoms, "
+            f"got {coords_arr.shape[1]}."
+        )
+
+    clean_title = " ".join(title.splitlines()).strip()
+    lines = [f"TITLE     {clean_title[:70]:<70}"]
+    for model_idx in range(1, coords_arr.shape[0] + 1):
+        single_pdb = format_heavy_atom_pdb(
+            features,
+            coords_arr[model_idx - 1],
+            chain_id=chain_id,
+            title=title,
+        )
+        body_lines = [
+            line
+            for line in single_pdb.splitlines()
+            if not line.startswith("TITLE") and line != "END"
+        ]
+        lines.append(f"MODEL     {model_idx:4d}")
+        lines.extend(body_lines)
+        lines.append("ENDMDL")
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def write_multi_model_pdb(
+    path: str | Path,
+    features: BioEmu2Features,
+    coords_ensemble: np.ndarray,
+    *,
+    chain_id: str = "A",
+    title: str = "BIOEMU2 MLX CHIGNOLIN ENSEMBLE",
+) -> Path:
+    """Atomically write multiple heavy-atom conformations to a multi-MODEL PDB file."""
+    pdb_text = format_multi_model_pdb(
+        features,
+        coords_ensemble,
+        chain_id=chain_id,
+        title=title,
+    )
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(pdb_text)
+            handle.flush()
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
+
+
+def _write_ensemble_npz(
+    path: str | Path,
+    *,
+    features: BioEmu2Features,
+    coords_centered: np.ndarray,
+    mode: str,
+    step_scale: float,
+    seed: int,
+    num_steps: int,
+) -> Path:
+    """Atomically write centered ensemble coordinates and metadata to an ``.npz`` archive."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            np.savez(
+                handle,
+                coords=np.asarray(coords_centered, dtype=np.float32),
+                sequence=np.asarray(features.sequence),
+                atom_names=np.asarray(features.atom_names),
+                residue_names=np.asarray(features.residue_names),
+                atom_residue_indices=np.asarray(features.atom_residue_indices, dtype=np.int32),
+                mode=np.asarray(mode),
+                method_feature=np.int32(MODE_METHOD_IDS[mode]),
+                step_scale=np.float32(step_scale),
+                seed=np.int64(seed),
+                num_steps=np.int32(num_steps),
+            )
+            handle.flush()
+        os.replace(tmp_path, dest)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return dest
 
 
 def _bytes_to_mb(num_bytes: int) -> float:
@@ -473,9 +608,14 @@ def _run_scoped(
     mode: str,
     smoke_only: bool,
     compare_cpu: bool,
+    num_samples: int = 1,
+    batch_size: int | None = None,
+    out_npz: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Execute loading and inference in an isolated scope returning plain telemetry."""
     step_scale = MODE_STEP_SCALES[mode]
+    method_feature = MODE_METHOD_IDS[mode]
+    resolved_batch_size = num_samples if batch_size is None else batch_size
     config_path = checkpoint_dir / BIOEMU2_CONFIG_FILENAME
     checkpoint_path = checkpoint_dir / BIOEMU2_CHECKPOINT_FILENAME
 
@@ -484,6 +624,7 @@ def _run_scoped(
     trunk = None
     static_context = None
     diag = None
+    ensemble_diag = None
     exit_code = 0
 
     try:
@@ -537,7 +678,10 @@ def _run_scoped(
             "num_atoms": features.num_atoms,
             "num_atoms_padded": features.num_atoms_padded,
             "mode": mode,
+            "method_feature": method_feature,
             "step_scale": step_scale,
+            "num_samples": num_samples,
+            "batch_size": resolved_batch_size,
             "seed": seed,
             "num_steps": num_steps,
             "num_recycles": num_recycles,
@@ -548,6 +692,7 @@ def _run_scoped(
             "config": _config_summary(config),
             "checkpoint": ckpt_meta,
             "output_pdb": None,
+            "output_npz": None,
         }
 
         if smoke_only:
@@ -578,47 +723,113 @@ def _run_scoped(
             payload["smoke"] = smoke_payload
         else:
             sample_t0 = time.perf_counter()
-            diag = run_edm_sampler(
-                features,
-                trunk,
-                static_context,
-                weights,
-                config,
-                num_samples=1,
-                seed=seed,
-                num_steps=num_steps,
-                step_scale=step_scale,
-                noise_scale=DEFAULT_NOISE_SCALE,
-                rho=DEFAULT_RHO,
-                gamma_0=DEFAULT_GAMMA_0,
-                gamma_min=DEFAULT_GAMMA_MIN,
-                alignment_reverse_diff=True,
-            )
+            if num_samples == 1 and batch_size is None:
+                diag = run_edm_sampler(
+                    features,
+                    trunk,
+                    static_context,
+                    weights,
+                    config,
+                    num_samples=1,
+                    seed=seed,
+                    num_steps=num_steps,
+                    step_scale=step_scale,
+                    noise_scale=DEFAULT_NOISE_SCALE,
+                    rho=DEFAULT_RHO,
+                    gamma_0=DEFAULT_GAMMA_0,
+                    gamma_min=DEFAULT_GAMMA_MIN,
+                    alignment_reverse_diff=True,
+                )
+                coords_raw = np.asarray(diag.coords[:, : features.num_atoms], dtype=np.float64)
+                step_active_bytes = list(diag.step_active_memory_bytes)
+                peak_mlx_bytes = max(diag.peak_mlx_memory_bytes, int(mx.get_peak_memory()))
+                del diag
+                diag = None
+            else:
+                ensemble_diag = sample_bioemu2_ensemble(
+                    features,
+                    weights,
+                    config,
+                    total_samples=num_samples,
+                    batch_size=resolved_batch_size,
+                    mode=mode,
+                    num_steps=num_steps,
+                    num_recycles=num_recycles,
+                    step_scale=step_scale,
+                    noise_scale=DEFAULT_NOISE_SCALE,
+                    rho=DEFAULT_RHO,
+                    gamma_0=DEFAULT_GAMMA_0,
+                    gamma_min=DEFAULT_GAMMA_MIN,
+                    alignment_reverse_diff=True,
+                    seed=seed,
+                    trunk=trunk,
+                    static_context=static_context,
+                )
+                coords_raw = np.asarray(
+                    ensemble_diag.coords[:, : features.num_atoms], dtype=np.float64
+                )
+                step_active_bytes = list(ensemble_diag.step_active_memory_bytes)
+                peak_mlx_bytes = max(
+                    ensemble_diag.peak_mlx_memory_bytes, int(mx.get_peak_memory())
+                )
+                payload["chunk_sizes"] = list(ensemble_diag.chunk_sizes)
+                del ensemble_diag
+                ensemble_diag = None
             sample_s = time.perf_counter() - sample_t0
             timings["sample_s"] = sample_s
 
-            coords_np = np.asarray(diag.coords[0, : features.num_atoms], dtype=np.float64)
-            coords_centered = coords_np - coords_np.mean(axis=0, keepdims=True)
-            step_active_bytes = list(diag.step_active_memory_bytes)
-            peak_mlx_bytes = max(diag.peak_mlx_memory_bytes, int(mx.get_peak_memory()))
-            del diag
-            diag = None
+            coords_centered = coords_raw - coords_raw.mean(axis=1, keepdims=True)
+            geometries = [
+                evaluate_protein_geometry(features, coords_centered[idx])
+                for idx in range(coords_centered.shape[0])
+            ]
+            payload["geometry"] = geometries[0]
+            if coords_centered.shape[0] > 1:
+                payload["ensemble_geometry"] = {
+                    "num_samples": int(coords_centered.shape[0]),
+                    "all_finite_count": sum(1 for g in geometries if g["all_finite"]),
+                    "geometry_windows_passed_count": sum(
+                        1 for g in geometries if g["geometry_windows_passed"]
+                    ),
+                }
 
-            geometry = evaluate_protein_geometry(features, coords_centered)
-            payload["geometry"] = geometry
-            title = f"BIOEMU2 MLX CHIGNOLIN SEED={seed} STEPS={num_steps}"
+            title = (
+                f"BIOEMU2 MLX CHIGNOLIN MODE={mode.upper()} "
+                f"SEED={seed} STEPS={num_steps}"
+            )
             try:
-                written_path = write_heavy_atom_pdb(
-                    output_path,
-                    features,
-                    coords_centered,
-                    chain_id="A",
-                    title=title,
-                )
+                if coords_centered.shape[0] == 1:
+                    written_path = write_heavy_atom_pdb(
+                        output_path,
+                        features,
+                        coords_centered[0],
+                        chain_id="A",
+                        title=title,
+                    )
+                else:
+                    written_path = write_multi_model_pdb(
+                        output_path,
+                        features,
+                        coords_centered,
+                        chain_id="A",
+                        title=title,
+                    )
                 payload["output_pdb"] = str(written_path)
             except ValueError as error:
                 payload["output_error"] = str(error)
                 exit_code = 1
+
+            if out_npz is not None:
+                written_npz = _write_ensemble_npz(
+                    out_npz,
+                    features=features,
+                    coords_centered=coords_centered,
+                    mode=mode,
+                    step_scale=step_scale,
+                    seed=seed,
+                    num_steps=num_steps,
+                )
+                payload["output_npz"] = str(written_npz)
 
         payload["timings"] = timings
         payload["peak_rss_mb"] = _peak_rss_mb()
@@ -626,7 +837,7 @@ def _run_scoped(
         payload["step_active_memory_mb"] = _summarize_memory_bytes(step_active_bytes)
         return payload, exit_code
     finally:
-        del diag, static_context, trunk, weights, checkpoint
+        del ensemble_diag, diag, static_context, trunk, weights, checkpoint
 
 
 def run_demo(
@@ -640,6 +851,9 @@ def run_demo(
     device: str,
     smoke_only: bool,
     compare_cpu: bool,
+    num_samples: int = 1,
+    batch_size: int | None = None,
+    out_npz: Path | None = None,
 ) -> tuple[dict[str, Any], int]:
     """Configure device, run the scoped workflow, and report teardown memory."""
     total_t0 = time.perf_counter()
@@ -659,6 +873,9 @@ def run_demo(
             mode=mode,
             smoke_only=smoke_only,
             compare_cpu=compare_cpu,
+            num_samples=num_samples,
+            batch_size=batch_size,
+            out_npz=out_npz,
         )
     finally:
         gc.collect()
@@ -700,6 +917,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Destination path for the centered 76-atom PDB in full sample mode.",
     )
     parser.add_argument(
+        "--out-npz",
+        type=Path,
+        default=None,
+        help="Optional destination path for saving sampled coordinates as an .npz archive.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=0,
@@ -718,10 +941,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of trunk recycling steps after the initial pass.",
     )
     parser.add_argument(
+        "--num-samples",
+        type=int,
+        default=1,
+        help="Total number of independent conformations to sample (must be >= 1).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Maximum conformations generated per chunk (defaults to --num-samples).",
+    )
+    parser.add_argument(
         "--mode",
         choices=tuple(MODE_STEP_SCALES),
         default="structure",
-        help="Inference mode (structure uses step_scale=1.5).",
+        help="Inference mode (structure uses step_scale=1.5, equilibrium uses step_scale=1.0).",
     )
     parser.add_argument(
         "--device",
@@ -751,6 +986,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--num-steps must be >= 1.")
     if args.num_recycles < 0:
         parser.error("--num-recycles must be >= 0.")
+    if args.num_samples < 1:
+        parser.error("--num-samples must be >= 1.")
+    if args.batch_size is not None and args.batch_size < 1:
+        parser.error("--batch-size must be >= 1.")
     if args.compare_cpu and not args.smoke_only:
         parser.error("--compare-cpu requires --smoke-only.")
     if args.compare_cpu and args.device != "gpu":
@@ -766,6 +1005,9 @@ def main(argv: list[str] | None = None) -> int:
         device=args.device,
         smoke_only=args.smoke_only,
         compare_cpu=args.compare_cpu,
+        num_samples=args.num_samples,
+        batch_size=args.batch_size,
+        out_npz=args.out_npz,
     )
     print(json.dumps(payload, indent=2))
     return exit_code

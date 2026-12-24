@@ -8,19 +8,30 @@ rigid alignment, and unsteered EDM sampler matching upstream
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Literal
 
 import mlx.core as mx
 import numpy as np
+
+from mlx_atomistic._metal_precision import linear_fp32, matmul_fp32
 
 if TYPE_CHECKING:
     from mlx_atomistic._bioemu2_features import BioEmu2Features
     from mlx_atomistic._bioemu2_weights import BioEmu2Config
 
 __all__ = [
+    "BIOEMU2_MODE_METHOD_IDS",
+    "BIOEMU2_MODE_STEP_SCALES",
+    "DEFAULT_EDM_GAMMA_0",
+    "DEFAULT_EDM_GAMMA_MIN",
+    "DEFAULT_EDM_NOISE_SCALE",
+    "DEFAULT_EDM_RHO",
+    "DEFAULT_ENSEMBLE_CACHE_LIMIT_BYTES",
     "DenoiseOutput",
+    "EnsembleSamplingDiagnostics",
     "SamplingDiagnostics",
     "StaticContext",
     "TrunkEmbeddings",
@@ -32,8 +43,21 @@ __all__ = [
     "edm_sample_schedule",
     "release_mlx_memory",
     "run_edm_sampler",
+    "sample_bioemu2_ensemble",
     "weighted_rigid_align",
 ]
+
+BIOEMU2_MODE_METHOD_IDS: Mapping[str, int] = MappingProxyType(
+    {"structure": 7, "equilibrium": 4}
+)
+BIOEMU2_MODE_STEP_SCALES: Mapping[str, float] = MappingProxyType(
+    {"structure": 1.5, "equilibrium": 1.0}
+)
+DEFAULT_EDM_NOISE_SCALE: float = 1.0
+DEFAULT_EDM_GAMMA_0: float = 0.8
+DEFAULT_EDM_GAMMA_MIN: float = 1.0
+DEFAULT_EDM_RHO: int = 7
+DEFAULT_ENSEMBLE_CACHE_LIMIT_BYTES: int = 512 * 1024 * 1024
 
 _LAYER_NORM_EPS = 1e-5
 _ATTENTION_MASK_VALUE = -1e6
@@ -55,6 +79,8 @@ class TrunkEmbeddings:
             shape ``(B, T, T, token_z)``.
         distogram: Symmetrized distogram logits with shape
             ``(B, T, T, num_bins_distogram)``.
+        method_feature: Optional read-only int32 copy of ``features.method_feature``
+            used to build this trunk, enabling downstream mode-consistency checks.
     """
 
     s_inputs: mx.array
@@ -62,6 +88,15 @@ class TrunkEmbeddings:
     z_trunk: mx.array
     relative_position_encoding: mx.array
     distogram: mx.array
+    method_feature: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.method_feature is not None:
+            object.__setattr__(
+                self,
+                "method_feature",
+                _freeze_ro(np.asarray(self.method_feature, dtype=np.int32), dtype=np.int32),
+            )
 
 
 @dataclass(frozen=True)
@@ -107,12 +142,73 @@ class SamplingDiagnostics:
         num_steps: Number of EDM reverse diffusion steps executed.
         step_active_memory_bytes: Active MLX memory recorded after each step.
         peak_mlx_memory_bytes: Peak MLX memory observed by the end of sampling.
+        trajectory_coords: Optional recorded coordinates at ``record_steps`` with
+            shape ``(len(record_steps), B * M, N_pad, 3)``.
+        trajectory_denoised: Optional recorded denoised predictions at
+            ``record_steps`` with shape ``(len(record_steps), B * M, N_pad, 3)``.
+        trajectory_sigmas: Optional recorded target noise levels at
+            ``record_steps`` with shape ``(len(record_steps),)``.
     """
 
     coords: mx.array
     num_steps: int
     step_active_memory_bytes: list[int]
     peak_mlx_memory_bytes: int
+    trajectory_coords: np.ndarray | None = None
+    trajectory_denoised: np.ndarray | None = None
+    trajectory_sigmas: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class EnsembleSamplingDiagnostics:
+    """Concatenated ensemble coordinates and telemetry from chunked EDM sampling.
+
+    Attributes:
+        coords: Concatenated final denoised coordinates with shape
+            ``(B * total_samples, N_pad, 3)`` as a read-only float32 NumPy array.
+        mode: Verified BioEmu-2 inference mode (``"equilibrium"`` or ``"structure"``).
+        method_feature: Integer method conditioning ID applied to the trunk.
+        total_samples: Total number of independent samples generated per trunk item.
+        batch_size: Maximum samples generated per chunk.
+        chunk_sizes: Tuple of per-chunk sample counts summing to ``total_samples``.
+        num_steps: Number of EDM denoising steps executed per chunk.
+        step_scale: Reverse-step multiplier used during sampling.
+        noise_scale: Stochastic noise multiplier used during sampling.
+        rho: Karras schedule curvature exponent.
+        gamma_0: Stochastic churn factor above ``gamma_min``.
+        gamma_min: Minimum noise level for stochastic churn.
+        chunk_peak_mlx_memory_bytes: Peak MLX memory recorded after each chunk.
+        chunk_post_release_cache_bytes: Remaining MLX cache bytes after
+            ``release_mlx_memory()`` following each chunk.
+        step_active_memory_bytes: Active MLX memory recorded across all chunk steps.
+        peak_mlx_memory_bytes: Overall peak MLX memory observed across all chunks.
+        trajectory_coords: Optional concatenated recorded coordinates with shape
+            ``(len(record_steps), B * total_samples, N_pad, 3)``.
+        trajectory_denoised: Optional concatenated recorded denoised predictions
+            with shape ``(len(record_steps), B * total_samples, N_pad, 3)``.
+        trajectory_sigmas: Optional recorded target noise levels with shape
+            ``(len(record_steps),)``.
+    """
+
+    coords: np.ndarray
+    mode: str
+    method_feature: int
+    total_samples: int
+    batch_size: int
+    chunk_sizes: tuple[int, ...]
+    num_steps: int
+    step_scale: float
+    noise_scale: float
+    rho: int
+    gamma_0: float
+    gamma_min: float
+    chunk_peak_mlx_memory_bytes: tuple[int, ...]
+    chunk_post_release_cache_bytes: tuple[int, ...]
+    step_active_memory_bytes: list[int]
+    peak_mlx_memory_bytes: int
+    trajectory_coords: np.ndarray | None = None
+    trajectory_denoised: np.ndarray | None = None
+    trajectory_sigmas: np.ndarray | None = None
 
 
 def _as_mlx(value: mx.array | np.ndarray, dtype: mx.Dtype) -> mx.array:
@@ -123,8 +219,8 @@ def _as_mlx(value: mx.array | np.ndarray, dtype: mx.Dtype) -> mx.array:
 
 
 def _linear(x: mx.array, weight: mx.array, bias: mx.array | None = None) -> mx.array:
-    """Apply an affine map matching PyTorch ``nn.Linear`` weight layout."""
-    out = mx.matmul(x, weight.T)
+    """Apply an affine map matching PyTorch ``nn.Linear`` weight layout in FP32."""
+    out = linear_fp32(x, weight)
     if bias is not None:
         out = out + bias
     return out
@@ -330,10 +426,10 @@ def _triangle_multiplication(
     a, b = mx.split(proj, 2, axis=-1)
     if outgoing:
         # out[b, i, j, d] = sum_k a[b, i, k, d] * b[b, j, k, d]
-        out = mx.matmul(a.transpose(0, 3, 1, 2), b.transpose(0, 3, 2, 1)).transpose(0, 2, 3, 1)
+        out = matmul_fp32(a.transpose(0, 3, 1, 2), b.transpose(0, 3, 2, 1)).transpose(0, 2, 3, 1)
     else:
         # out[b, i, j, d] = sum_k a[b, k, i, d] * b[b, k, j, d]
-        out = mx.matmul(a.transpose(0, 3, 2, 1), b.transpose(0, 3, 1, 2)).transpose(0, 2, 3, 1)
+        out = matmul_fp32(a.transpose(0, 3, 2, 1), b.transpose(0, 3, 1, 2)).transpose(0, 2, 3, 1)
     out = _layer_norm(
         out,
         weights[f"{prefix}.norm_out.weight"],
@@ -367,7 +463,7 @@ def _pair_weighted_averaging(
     bias = mx.where(pair_mask[:, None, :, :], bias, _ATTENTION_MASK_VALUE)
     attn = mx.softmax(bias.astype(mx.float32), axis=-1).astype(m.dtype)
 
-    out = mx.matmul(attn[:, :, None, :, :], v)
+    out = matmul_fp32(attn[:, :, None, :, :], v)
     out = out.transpose(0, 2, 3, 1, 4).reshape(batch, num_seqs, num_tokens, num_heads * head_dim)
     gate = mx.sigmoid(_linear(m_norm, weights[f"{prefix}.proj_g.weight"]))
     return _linear(gate * out, weights[f"{prefix}.proj_o.weight"])
@@ -386,8 +482,16 @@ def _outer_product_mean(
     ab = mx.where(msa_mask[..., None], ab, 0.0)
     a, b = mx.split(ab, 2, axis=-1)
     num_valid = mx.maximum(mx.sum(mx.any(msa_mask, axis=-1).astype(mx.float32), axis=1), 1.0)
-    outer = mx.einsum("bsic,bsjd->bijcd", a.astype(mx.float32), b.astype(mx.float32))
-    outer = outer.reshape(batch, num_tokens, num_tokens, -1) / num_valid[:, None, None, None]
+    a_f = a.astype(mx.float32)
+    b_f = b.astype(mx.float32)
+    num_seqs = a_f.shape[1]
+    c_dim = a_f.shape[3]
+    d_dim = b_f.shape[3]
+    a_mat = a_f.transpose(0, 2, 3, 1).reshape(batch, num_tokens * c_dim, num_seqs)
+    b_mat = b_f.reshape(batch, num_seqs, num_tokens * d_dim)
+    outer = matmul_fp32(a_mat, b_mat).reshape(batch, num_tokens, c_dim, num_tokens, d_dim)
+    outer = outer.transpose(0, 1, 3, 2, 4).reshape(batch, num_tokens, num_tokens, c_dim * d_dim)
+    outer = outer / num_valid[:, None, None, None]
     return _linear(
         outer.astype(m.dtype),
         weights[f"{prefix}.proj_o.weight"],
@@ -532,11 +636,11 @@ def _attention_pair_bias_full(
     z_norm = _layer_norm(z, weights[f"{prefix}.norm_z.weight"], None)
     bias = _linear(z_norm, proj_z_w).transpose(0, 3, 1, 2)[:, None, :, :, :]
 
-    logits = mx.matmul(q * scale, mx.swapaxes(k, -1, -2)) + bias
+    logits = matmul_fp32(q * scale, mx.swapaxes(k, -1, -2)) + bias
     logits = mx.where(token_pad_mask[:, None, None, None, :], logits, _ATTENTION_MASK_VALUE)
     attn = mx.softmax(logits.astype(mx.float32), axis=-1).astype(x.dtype)
 
-    out = mx.matmul(attn, v).transpose(0, 1, 3, 2, 4).reshape(batch_mult, num_tokens, dim)
+    out = matmul_fp32(attn, v).transpose(0, 1, 3, 2, 4).reshape(batch_mult, num_tokens, dim)
     gate = mx.sigmoid(_linear(x, weights[f"{prefix}.proj_g.weight"]))
     return _linear(gate * out, weights[f"{prefix}.proj_o.weight"])
 
@@ -580,11 +684,11 @@ def _attention_pair_bias_windowed(
     bias = _linear(p_norm, proj_z_w).transpose(0, 1, 4, 2, 3)[:, None, :, :, :, :]
     mask_win = _unfold_1d_windows(atom_pad_mask, window_queries, window_keys, pad_value=False)
 
-    logits = mx.matmul(q * scale, mx.swapaxes(k_win, -1, -2)) + bias
+    logits = matmul_fp32(q * scale, mx.swapaxes(k_win, -1, -2)) + bias
     logits = mx.where(mask_win[:, None, :, None, None, :], logits, _ATTENTION_MASK_VALUE)
     attn = mx.softmax(logits.astype(mx.float32), axis=-1).astype(x.dtype)
 
-    out = mx.matmul(attn, v_win)
+    out = matmul_fp32(attn, v_win)
     out = out.transpose(0, 1, 2, 4, 3, 5).reshape(batch_mult, num_atoms, dim)
     gate = mx.sigmoid(_linear(x, weights[f"{prefix}.proj_g.weight"]))
     return _linear(gate * out, weights[f"{prefix}.proj_o.weight"])
@@ -1071,6 +1175,7 @@ def compute_trunk_embeddings(
         z_trunk=z,
         relative_position_encoding=rel_pos,
         distogram=distogram,
+        method_feature=np.asarray(features.method_feature, dtype=np.int32),
     )
 
 
@@ -1339,7 +1444,7 @@ def weighted_rigid_align(
     src_c = src - src_centroid
     dst_c = dst - dst_centroid
 
-    cov = mx.einsum("bni,bnj->bij", w * dst_c, src_c)
+    cov = matmul_fp32(mx.swapaxes(w * dst_c, -1, -2), src_c)
     cov_np = np.asarray(cov, dtype=np.float64)
     batch = src.shape[0]
     rot_np = np.broadcast_to(np.eye(3, dtype=np.float64), (batch, 3, 3)).copy()
@@ -1444,7 +1549,93 @@ def augment_coordinates(
     trans_f = translation.astype(mx.float32)
     if trans_f.ndim == coords_f.ndim - 1:
         trans_f = trans_f[..., None, :]
-    return mx.matmul(centered, rotation.astype(mx.float32)) + trans_f
+    return matmul_fp32(centered, rotation.astype(mx.float32)) + trans_f
+
+
+def _validate_int_arg(
+    value: object,
+    name: str,
+    *,
+    min_value: int | None = None,
+    max_value: int | None = None,
+) -> int:
+    """Validate a non-boolean integer scalar and optional inclusive bounds."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a non-boolean integer, got {value!r}.")
+    result = int(value)
+    if min_value is not None and result < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {result}.")
+    if max_value is not None and result > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {result}.")
+    return result
+
+
+def _validate_float_arg(
+    value: object,
+    name: str,
+    *,
+    min_value: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    """Validate a finite non-boolean floating-point scalar and optional lower bound."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a finite non-boolean real number, got {value!r}.")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be finite, got {value!r}.")
+    if min_value is not None:
+        if strict_min and result <= min_value:
+            raise ValueError(f"{name} must be > {min_value}, got {result}.")
+        if not strict_min and result < min_value:
+            raise ValueError(f"{name} must be >= {min_value}, got {result}.")
+    return result
+
+
+def _validate_mode(mode: object) -> str:
+    """Validate a BioEmu-2 inference mode string."""
+    if not isinstance(mode, str) or mode not in BIOEMU2_MODE_METHOD_IDS:
+        supported = ", ".join(sorted(BIOEMU2_MODE_METHOD_IDS))
+        raise ValueError(f"Unsupported mode {mode!r}. Expected one of: {supported}.")
+    return mode
+
+
+def _validate_record_steps(
+    record_steps: Sequence[int] | None,
+    num_steps: int,
+) -> tuple[int, ...] | None:
+    """Validate strictly increasing denoising step indices in ``[0, num_steps)``."""
+    if record_steps is None:
+        return None
+    if isinstance(record_steps, (str, bytes, bytearray)) or not isinstance(record_steps, Sequence):
+        raise ValueError("record_steps must be a sequence of integers or None.")
+    if len(record_steps) == 0:
+        raise ValueError("record_steps must not be empty when provided.")
+
+    validated: list[int] = []
+    prev: int | None = None
+    for idx, raw_step in enumerate(record_steps):
+        step = _validate_int_arg(
+            raw_step,
+            f"record_steps[{idx}]",
+            min_value=0,
+            max_value=num_steps - 1,
+        )
+        if prev is not None and step <= prev:
+            raise ValueError(
+                "record_steps must contain unique integers in strictly increasing order."
+            )
+        validated.append(step)
+        prev = step
+    return tuple(validated)
+
+
+def _freeze_ro(arr: np.ndarray, *, dtype: np.dtype[object] | type = np.float32) -> np.ndarray:
+    """Copy a NumPy array into a contiguous read-only buffer."""
+    out = np.array(arr, dtype=dtype, copy=True)
+    out.setflags(write=False)
+    return out
 
 
 def run_edm_sampler(
@@ -1457,15 +1648,21 @@ def run_edm_sampler(
     num_samples: int = 1,
     seed: int = 0,
     num_steps: int = 200,
-    step_scale: float = 1.5,
-    noise_scale: float = 1.0,
-    rho: int = 7,
-    gamma_0: float = 0.8,
-    gamma_min: float = 1.0,
+    step_scale: float | None = None,
+    noise_scale: float = DEFAULT_EDM_NOISE_SCALE,
+    rho: int = DEFAULT_EDM_RHO,
+    gamma_0: float = DEFAULT_EDM_GAMMA_0,
+    gamma_min: float = DEFAULT_EDM_GAMMA_MIN,
     alignment_reverse_diff: bool = True,
     injected_noise: Mapping[str, np.ndarray] | None = None,
+    record_steps: Sequence[int] | None = None,
+    mode: Literal["structure", "equilibrium"] | None = None,
 ) -> SamplingDiagnostics:
     """Run the unsteered BioEmu-2 EDM reverse diffusion sampler.
+
+    All linear projections and attention matrix products inside the sampler
+    route through exact FP32 helpers so Metal GPUs do not silently downgrade
+    to TF32 when ``MLX_ENABLE_TF32`` is unset.
 
     Args:
         features: Batched input features produced by the BioEmu-2 featurizer.
@@ -1476,8 +1673,8 @@ def run_edm_sampler(
         num_samples: Multiplicity of independent samples drawn per trunk item.
         seed: Seed for deterministic NumPy Gaussian noise generation.
         num_steps: Number of EDM denoising steps.
-        step_scale: Reverse-step multiplier (``1.5`` for structure, ``1.0`` for
-            equilibrium sampling).
+        step_scale: Reverse-step multiplier. Defaults to ``1.5`` when ``mode``
+            is omitted or ``"structure"``, and ``1.0`` when ``mode="equilibrium"``.
         noise_scale: Multiplier on stochastic noise injection at each step.
         rho: Karras schedule curvature exponent.
         gamma_0: Stochasticity factor when ``sigma_t > gamma_min``.
@@ -1489,25 +1686,54 @@ def run_edm_sampler(
             ``(num_steps, B*M, 4)``, ``"trans_gauss"``
             ``(num_steps, B*M, 1, 3)``, and ``"eps_gauss"``
             ``(num_steps, B*M, N_pad, 3)``.
+        record_steps: Optional strictly increasing sequence of step indices in
+            ``[0, num_steps)`` at which to capture ``trajectory_coords``,
+            ``trajectory_denoised``, and ``trajectory_sigmas``.
+        mode: Optional verified BioEmu-2 mode (``"structure"`` or
+            ``"equilibrium"``) used to resolve default ``step_scale`` when
+            ``step_scale`` is ``None``.
 
     Returns:
-        Sampled coordinates together with per-step active and peak MLX memory.
+        Sampled coordinates together with per-step active memory, peak MLX
+        memory, and optional denoising trajectory snapshots.
     """
-    if num_samples < 1:
-        msg = f"num_samples must be >= 1, got {num_samples}."
-        raise ValueError(msg)
-    if num_steps < 1:
-        msg = f"num_steps must be >= 1, got {num_steps}."
-        raise ValueError(msg)
-    if not math.isfinite(step_scale) or step_scale <= 0.0:
-        msg = f"step_scale must be finite and positive, got {step_scale}."
-        raise ValueError(msg)
-    if not math.isfinite(noise_scale) or noise_scale < 0.0:
-        msg = f"noise_scale must be finite and non-negative, got {noise_scale}."
-        raise ValueError(msg)
-    if rho < 1:
-        msg = f"rho must be >= 1, got {rho}."
-        raise ValueError(msg)
+    num_samples = _validate_int_arg(num_samples, "num_samples", min_value=1)
+    seed = _validate_int_arg(seed, "seed")
+    num_steps = _validate_int_arg(num_steps, "num_steps", min_value=1)
+    rho = _validate_int_arg(rho, "rho", min_value=1)
+    if mode is not None:
+        resolved_mode = _validate_mode(mode)
+        default_scale = BIOEMU2_MODE_STEP_SCALES[resolved_mode]
+        expected_method_id = BIOEMU2_MODE_METHOD_IDS[resolved_mode]
+        feat_methods = np.asarray(features.method_feature, dtype=np.int32)
+        if not np.all(feat_methods == expected_method_id):
+            found = sorted(set(int(v) for v in feat_methods.flat))
+            raise ValueError(
+                f"features.method_feature ({found}) does not match mode={resolved_mode!r} "
+                f"(expected method_feature={expected_method_id})."
+            )
+        if trunk.method_feature is not None and not np.all(
+            trunk.method_feature == expected_method_id
+        ):
+            found = sorted(set(int(v) for v in trunk.method_feature.flat))
+            raise ValueError(
+                f"trunk.method_feature ({found}) does not match mode={resolved_mode!r} "
+                f"(expected method_feature={expected_method_id})."
+            )
+    else:
+        default_scale = BIOEMU2_MODE_STEP_SCALES["structure"]
+    resolved_step_scale = (
+        default_scale
+        if step_scale is None
+        else _validate_float_arg(step_scale, "step_scale", min_value=0.0, strict_min=True)
+    )
+    noise_scale = _validate_float_arg(noise_scale, "noise_scale", min_value=0.0, strict_min=False)
+    gamma_0 = _validate_float_arg(gamma_0, "gamma_0", min_value=0.0, strict_min=False)
+    gamma_min = _validate_float_arg(gamma_min, "gamma_min")
+    validated_record_steps = _validate_record_steps(record_steps, num_steps)
+    record_step_set = (
+        frozenset(validated_record_steps) if validated_record_steps is not None else frozenset()
+    )
 
     atom_mask = _as_mlx(features.atom_mask, mx.bool_)
     batch_base, num_atoms = atom_mask.shape
@@ -1547,6 +1773,10 @@ def run_edm_sampler(
     mx.eval(atom_coords)
 
     step_active_memory: list[int] = []
+    recorded_coords: list[np.ndarray] = []
+    recorded_denoised: list[np.ndarray] = []
+    recorded_sigmas: list[float] = []
+
     for step_idx in range(num_steps):
         sigma_tm = float(sigmas[step_idx])
         sigma_t = float(sigmas[step_idx + 1])
@@ -1597,16 +1827,442 @@ def run_edm_sampler(
             )
 
         denoised_over_sigma = (atom_coords_noisy - denoised) / t_hat
-        atom_coords = atom_coords_noisy + step_scale * (sigma_t - t_hat) * denoised_over_sigma
-        mx.eval(atom_coords)
+        atom_coords = (
+            atom_coords_noisy + resolved_step_scale * (sigma_t - t_hat) * denoised_over_sigma
+        )
+        if step_idx in record_step_set:
+            mx.eval(atom_coords, denoised)
+            recorded_coords.append(np.asarray(atom_coords, dtype=np.float32).copy())
+            recorded_denoised.append(np.asarray(denoised, dtype=np.float32).copy())
+            recorded_sigmas.append(sigma_t)
+        else:
+            mx.eval(atom_coords)
         step_active_memory.append(int(mx.get_active_memory()))
 
     peak_memory = max(int(mx.get_peak_memory()), max(step_active_memory, default=0))
+    traj_coords: np.ndarray | None = None
+    traj_denoised: np.ndarray | None = None
+    traj_sigmas: np.ndarray | None = None
+    if validated_record_steps is not None:
+        traj_coords = _freeze_ro(np.stack(recorded_coords, axis=0), dtype=np.float32)
+        traj_denoised = _freeze_ro(np.stack(recorded_denoised, axis=0), dtype=np.float32)
+        traj_sigmas = _freeze_ro(np.asarray(recorded_sigmas, dtype=np.float32), dtype=np.float32)
+
     return SamplingDiagnostics(
         coords=atom_coords,
         num_steps=num_steps,
         step_active_memory_bytes=step_active_memory,
         peak_mlx_memory_bytes=peak_memory,
+        trajectory_coords=traj_coords,
+        trajectory_denoised=traj_denoised,
+        trajectory_sigmas=traj_sigmas,
+    )
+
+
+def _slice_or_draw_chunk_noise(
+    *,
+    injected_noise: Mapping[str, np.ndarray] | None,
+    child_seeds: list[np.random.SeedSequence],
+    batch_base: int,
+    total_samples: int,
+    start: int,
+    end: int,
+    num_steps: int,
+    num_atoms: int,
+) -> dict[str, np.ndarray]:
+    """Slice injected ensemble noise or draw chunk-invariant per-sample Gaussian noise."""
+    chunk_size = end - start
+    chunk_batch = batch_base * chunk_size
+    chunk_noise: dict[str, np.ndarray] = {}
+
+    if injected_noise is not None and "init_noise" in injected_noise:
+        arr = np.asarray(injected_noise["init_noise"], dtype=np.float32)
+        expected = (batch_base * total_samples, num_atoms, 3)
+        if arr.shape != expected:
+            raise ValueError(
+                f"injected_noise['init_noise'] expected shape {expected}, got {arr.shape}."
+            )
+        chunk_noise["init_noise"] = (
+            arr.reshape(batch_base, total_samples, num_atoms, 3)[:, start:end, :, :]
+            .reshape(chunk_batch, num_atoms, 3)
+            .copy()
+        )
+    if injected_noise is not None and "quat_gauss" in injected_noise:
+        arr = np.asarray(injected_noise["quat_gauss"], dtype=np.float32)
+        expected = (num_steps, batch_base * total_samples, 4)
+        if arr.shape != expected:
+            raise ValueError(
+                f"injected_noise['quat_gauss'] expected shape {expected}, got {arr.shape}."
+            )
+        chunk_noise["quat_gauss"] = (
+            arr.reshape(num_steps, batch_base, total_samples, 4)[:, :, start:end, :]
+            .reshape(num_steps, chunk_batch, 4)
+            .copy()
+        )
+    if injected_noise is not None and "trans_gauss" in injected_noise:
+        arr = np.asarray(injected_noise["trans_gauss"], dtype=np.float32)
+        expected = (num_steps, batch_base * total_samples, 1, 3)
+        if arr.shape != expected:
+            raise ValueError(
+                f"injected_noise['trans_gauss'] expected shape {expected}, got {arr.shape}."
+            )
+        chunk_noise["trans_gauss"] = (
+            arr.reshape(num_steps, batch_base, total_samples, 1, 3)[:, :, start:end, :, :]
+            .reshape(num_steps, chunk_batch, 1, 3)
+            .copy()
+        )
+    if injected_noise is not None and "eps_gauss" in injected_noise:
+        arr = np.asarray(injected_noise["eps_gauss"], dtype=np.float32)
+        expected = (num_steps, batch_base * total_samples, num_atoms, 3)
+        if arr.shape != expected:
+            raise ValueError(
+                f"injected_noise['eps_gauss'] expected shape {expected}, got {arr.shape}."
+            )
+        chunk_noise["eps_gauss"] = (
+            arr.reshape(num_steps, batch_base, total_samples, num_atoms, 3)[:, :, start:end, :, :]
+            .reshape(num_steps, chunk_batch, num_atoms, 3)
+            .copy()
+        )
+
+    need_init = "init_noise" not in chunk_noise
+    need_quat = "quat_gauss" not in chunk_noise
+    need_trans = "trans_gauss" not in chunk_noise
+    need_eps = "eps_gauss" not in chunk_noise
+    if need_init or need_quat or need_trans or need_eps:
+        init_buf = (
+            np.empty((batch_base, chunk_size, num_atoms, 3), dtype=np.float32)
+            if need_init
+            else None
+        )
+        quat_buf = (
+            np.empty((num_steps, batch_base, chunk_size, 4), dtype=np.float32)
+            if need_quat
+            else None
+        )
+        trans_buf = (
+            np.empty((num_steps, batch_base, chunk_size, 1, 3), dtype=np.float32)
+            if need_trans
+            else None
+        )
+        eps_buf = (
+            np.empty((num_steps, batch_base, chunk_size, num_atoms, 3), dtype=np.float32)
+            if need_eps
+            else None
+        )
+        for local_idx, sample_idx in enumerate(range(start, end)):
+            sample_rng = np.random.default_rng(child_seeds[sample_idx])
+            if init_buf is not None:
+                init_buf[:, local_idx, :, :] = sample_rng.standard_normal(
+                    (batch_base, num_atoms, 3), dtype=np.float32
+                )
+            if quat_buf is not None:
+                quat_buf[:, :, local_idx, :] = sample_rng.standard_normal(
+                    (num_steps, batch_base, 4), dtype=np.float32
+                )
+            if trans_buf is not None:
+                trans_buf[:, :, local_idx, :, :] = sample_rng.standard_normal(
+                    (num_steps, batch_base, 1, 3), dtype=np.float32
+                )
+            if eps_buf is not None:
+                eps_buf[:, :, local_idx, :, :] = sample_rng.standard_normal(
+                    (num_steps, batch_base, num_atoms, 3), dtype=np.float32
+                )
+        if init_buf is not None:
+            chunk_noise["init_noise"] = init_buf.reshape(chunk_batch, num_atoms, 3)
+        if quat_buf is not None:
+            chunk_noise["quat_gauss"] = quat_buf.reshape(num_steps, chunk_batch, 4)
+        if trans_buf is not None:
+            chunk_noise["trans_gauss"] = trans_buf.reshape(num_steps, chunk_batch, 1, 3)
+        if eps_buf is not None:
+            chunk_noise["eps_gauss"] = eps_buf.reshape(num_steps, chunk_batch, num_atoms, 3)
+    return chunk_noise
+
+
+def sample_bioemu2_ensemble(
+    features: BioEmu2Features,
+    weights: Mapping[str, mx.array],
+    config: BioEmu2Config,
+    *,
+    total_samples: int,
+    batch_size: int = 16,
+    mode: Literal["structure", "equilibrium"] = "equilibrium",
+    num_steps: int = 200,
+    num_recycles: int = 3,
+    step_scale: float | None = None,
+    noise_scale: float = DEFAULT_EDM_NOISE_SCALE,
+    rho: int = DEFAULT_EDM_RHO,
+    gamma_0: float = DEFAULT_EDM_GAMMA_0,
+    gamma_min: float = DEFAULT_EDM_GAMMA_MIN,
+    alignment_reverse_diff: bool = True,
+    seed: int = 0,
+    record_steps: Sequence[int] | None = None,
+    injected_noise: Mapping[str, np.ndarray] | None = None,
+    cache_limit_bytes: int = DEFAULT_ENSEMBLE_CACHE_LIMIT_BYTES,
+    method_feature: int | None = None,
+    trunk: TrunkEmbeddings | None = None,
+    static_context: StaticContext | None = None,
+) -> EnsembleSamplingDiagnostics:
+    """Sample a BioEmu-2 conformational ensemble in bounded-memory chunks.
+
+    Evaluates ``compute_trunk_embeddings`` and ``compute_static_context`` once
+    (unless precomputed tensors are supplied), caps the MLX allocator cache
+    across the chunk loop with ``mx.set_cache_limit`` restored in ``finally``,
+    and calls ``release_mlx_memory()`` after every chunk.
+
+    Args:
+        features: Batched input features produced by the BioEmu-2 featurizer.
+        weights: Checkpoint parameter mapping with stripped key names.
+        config: Model architecture configuration.
+        total_samples: Total number of independent samples to generate per trunk item.
+        batch_size: Maximum number of samples generated per chunk.
+        mode: Verified upstream BioEmu-2 mode (``"equilibrium"`` uses
+            ``method_feature=4`` and ``step_scale=1.0``, while ``"structure"``
+            uses ``method_feature=7`` and ``step_scale=1.5``).
+        num_steps: Number of EDM reverse diffusion steps per chunk.
+        num_recycles: Number of trunk recycling iterations when computing trunk
+            embeddings.
+        step_scale: Optional explicit override for the EDM reverse-step multiplier.
+        noise_scale: Multiplier on stochastic noise injection at each step.
+        rho: Karras schedule curvature exponent.
+        gamma_0: Stochasticity factor when ``sigma_t > gamma_min``.
+        gamma_min: Minimum noise level for stochastic churn.
+        alignment_reverse_diff: Whether to rigidly align noisy coordinates to
+            the denoised prediction before each Euler step.
+        seed: Base seed used to spawn independent per-sample RNG streams when
+            ``injected_noise`` is omitted or partial.
+        record_steps: Optional strictly increasing sequence of step indices in
+            ``[0, num_steps)`` to record across all chunks.
+        injected_noise: Optional mapping supplying full-ensemble deterministic
+            float32 arrays with sample axis size ``B * total_samples``.
+        cache_limit_bytes: Maximum MLX allocator cache size in bytes while
+            running the chunk loop. Restored to the prior limit on exit.
+        method_feature: Optional explicit integer override for the trunk
+            ``method_feature`` ID.
+        trunk: Optional precomputed ``TrunkEmbeddings`` to reuse instead of
+            calling ``compute_trunk_embeddings``.
+        static_context: Optional precomputed ``StaticContext`` to reuse instead
+            of calling ``compute_static_context``.
+
+    Returns:
+        ``EnsembleSamplingDiagnostics`` containing concatenated float32
+        coordinates, per-chunk memory telemetry, and optional trajectories.
+
+    Raises:
+        ValueError: If any parameter, mode, noise shape, or step list is invalid.
+    """
+    total_samples = _validate_int_arg(total_samples, "total_samples", min_value=1)
+    batch_size = _validate_int_arg(batch_size, "batch_size", min_value=1)
+    resolved_mode = _validate_mode(mode)
+    num_steps = _validate_int_arg(num_steps, "num_steps", min_value=1)
+    num_recycles = _validate_int_arg(num_recycles, "num_recycles", min_value=0)
+    rho = _validate_int_arg(rho, "rho", min_value=1)
+    seed = _validate_int_arg(seed, "seed")
+    cache_limit_bytes = _validate_int_arg(cache_limit_bytes, "cache_limit_bytes", min_value=0)
+    resolved_step_scale = (
+        BIOEMU2_MODE_STEP_SCALES[resolved_mode]
+        if step_scale is None
+        else _validate_float_arg(step_scale, "step_scale", min_value=0.0, strict_min=True)
+    )
+    noise_scale = _validate_float_arg(noise_scale, "noise_scale", min_value=0.0, strict_min=False)
+    gamma_0 = _validate_float_arg(gamma_0, "gamma_0", min_value=0.0, strict_min=False)
+    gamma_min = _validate_float_arg(gamma_min, "gamma_min")
+    validated_record_steps = _validate_record_steps(record_steps, num_steps)
+    resolved_method_id = (
+        BIOEMU2_MODE_METHOD_IDS[resolved_mode]
+        if method_feature is None
+        else _validate_int_arg(
+            method_feature,
+            "method_feature",
+            min_value=0,
+            max_value=config.num_method_types - 1,
+        )
+    )
+    if trunk is None and static_context is not None:
+        raise ValueError("static_context cannot be provided when trunk is None.")
+
+    atom_mask_np = np.asarray(features.atom_mask, dtype=bool)
+    batch_base, num_atoms = atom_mask_np.shape
+    if trunk is not None:
+        if int(trunk.s_trunk.shape[0]) != batch_base:
+            raise ValueError(
+                f"trunk batch dimension ({int(trunk.s_trunk.shape[0])}) must match "
+                f"features batch dimension ({batch_base})."
+            )
+        feat_methods = np.asarray(features.method_feature, dtype=np.int32)
+        if not np.all(feat_methods == resolved_method_id):
+            found = sorted(set(int(v) for v in feat_methods.flat))
+            raise ValueError(
+                f"Precomputed trunk requires features.method_feature={resolved_method_id} "
+                f"for mode={resolved_mode!r}, got {found}."
+            )
+        if trunk.method_feature is not None and not np.all(
+            trunk.method_feature == resolved_method_id
+        ):
+            found = sorted(set(int(v) for v in trunk.method_feature.flat))
+            raise ValueError(
+                f"Precomputed trunk.method_feature ({found}) does not match "
+                f"mode={resolved_mode!r} (expected method_feature={resolved_method_id})."
+            )
+        features_for_run = features
+    else:
+        features_for_run = replace(
+            features,
+            method_feature=np.full(
+                features.method_feature.shape, resolved_method_id, dtype=np.int32
+            ),
+        )
+
+    child_seeds = np.random.SeedSequence(seed).spawn(total_samples)
+    chunk_bounds: list[tuple[int, int]] = []
+    start = 0
+    while start < total_samples:
+        end = min(start + batch_size, total_samples)
+        chunk_bounds.append((start, end))
+        start = end
+
+    # Validate injected noise shapes upfront before allocating trunk or chunk state.
+    if injected_noise is not None:
+        expected_shapes = {
+            "init_noise": (batch_base * total_samples, num_atoms, 3),
+            "quat_gauss": (num_steps, batch_base * total_samples, 4),
+            "trans_gauss": (num_steps, batch_base * total_samples, 1, 3),
+            "eps_gauss": (num_steps, batch_base * total_samples, num_atoms, 3),
+        }
+        for key, expected in expected_shapes.items():
+            if key in injected_noise:
+                arr_shape = np.asarray(injected_noise[key]).shape
+                if arr_shape != expected:
+                    raise ValueError(
+                        f"injected_noise[{key!r}] expected shape {expected}, got {arr_shape}."
+                    )
+
+    chunk_coords_list: list[np.ndarray] = []
+    chunk_traj_coords: list[np.ndarray] = []
+    chunk_traj_denoised: list[np.ndarray] = []
+    traj_sigmas: np.ndarray | None = None
+    chunk_sizes: list[int] = []
+    chunk_peaks: list[int] = []
+    chunk_post_caches: list[int] = []
+    all_step_active: list[int] = []
+    overall_peak = 0
+
+    old_cache_limit = mx.set_cache_limit(cache_limit_bytes)
+    try:
+        if trunk is None:
+            trunk_used = compute_trunk_embeddings(
+                features_for_run, weights, config, num_steps_recycle=num_recycles
+            )
+            static_used = compute_static_context(features_for_run, trunk_used, weights, config)
+        else:
+            trunk_used = trunk
+            static_used = (
+                compute_static_context(features_for_run, trunk_used, weights, config)
+                if static_context is None
+                else static_context
+            )
+
+        for chunk_start, chunk_end in chunk_bounds:
+            chunk_size = chunk_end - chunk_start
+            chunk_sizes.append(chunk_size)
+            chunk_noise = _slice_or_draw_chunk_noise(
+                injected_noise=injected_noise,
+                child_seeds=child_seeds,
+                batch_base=batch_base,
+                total_samples=total_samples,
+                start=chunk_start,
+                end=chunk_end,
+                num_steps=num_steps,
+                num_atoms=num_atoms,
+            )
+            diag = run_edm_sampler(
+                features_for_run,
+                trunk_used,
+                static_used,
+                weights,
+                config,
+                num_samples=chunk_size,
+                seed=seed,
+                num_steps=num_steps,
+                step_scale=resolved_step_scale,
+                noise_scale=noise_scale,
+                rho=rho,
+                gamma_0=gamma_0,
+                gamma_min=gamma_min,
+                alignment_reverse_diff=alignment_reverse_diff,
+                injected_noise=chunk_noise,
+                record_steps=validated_record_steps,
+                mode=resolved_mode if method_feature is None else None,
+            )
+            coords_np = np.asarray(diag.coords, dtype=np.float32).reshape(
+                batch_base, chunk_size, num_atoms, 3
+            )
+            chunk_coords_list.append(coords_np.copy())
+
+            if validated_record_steps is not None:
+                assert diag.trajectory_coords is not None
+                assert diag.trajectory_denoised is not None
+                assert diag.trajectory_sigmas is not None
+                n_rec = len(validated_record_steps)
+                chunk_traj_coords.append(
+                    diag.trajectory_coords.reshape(n_rec, batch_base, chunk_size, num_atoms, 3)
+                )
+                chunk_traj_denoised.append(
+                    diag.trajectory_denoised.reshape(n_rec, batch_base, chunk_size, num_atoms, 3)
+                )
+                if traj_sigmas is None:
+                    traj_sigmas = diag.trajectory_sigmas
+
+            chunk_peak = max(diag.peak_mlx_memory_bytes, int(mx.get_peak_memory()))
+            chunk_peaks.append(chunk_peak)
+            overall_peak = max(overall_peak, chunk_peak)
+            all_step_active.extend(diag.step_active_memory_bytes)
+            del diag
+            chunk_post_caches.append(int(release_mlx_memory()))
+    finally:
+        mx.set_cache_limit(old_cache_limit)
+
+    concat_coords = np.concatenate(chunk_coords_list, axis=1).reshape(
+        batch_base * total_samples, num_atoms, 3
+    )
+    coords_ro = _freeze_ro(concat_coords, dtype=np.float32)
+
+    out_traj_coords: np.ndarray | None = None
+    out_traj_denoised: np.ndarray | None = None
+    if validated_record_steps is not None:
+        n_rec = len(validated_record_steps)
+        out_traj_coords = _freeze_ro(
+            np.concatenate(chunk_traj_coords, axis=2).reshape(
+                n_rec, batch_base * total_samples, num_atoms, 3
+            ),
+            dtype=np.float32,
+        )
+        out_traj_denoised = _freeze_ro(
+            np.concatenate(chunk_traj_denoised, axis=2).reshape(
+                n_rec, batch_base * total_samples, num_atoms, 3
+            ),
+            dtype=np.float32,
+        )
+
+    return EnsembleSamplingDiagnostics(
+        coords=coords_ro,
+        mode=resolved_mode,
+        method_feature=resolved_method_id,
+        total_samples=total_samples,
+        batch_size=batch_size,
+        chunk_sizes=tuple(chunk_sizes),
+        num_steps=num_steps,
+        step_scale=resolved_step_scale,
+        noise_scale=noise_scale,
+        rho=rho,
+        gamma_0=gamma_0,
+        gamma_min=gamma_min,
+        chunk_peak_mlx_memory_bytes=tuple(chunk_peaks),
+        chunk_post_release_cache_bytes=tuple(chunk_post_caches),
+        step_active_memory_bytes=all_step_active,
+        peak_mlx_memory_bytes=overall_peak,
+        trajectory_coords=out_traj_coords,
+        trajectory_denoised=out_traj_denoised,
+        trajectory_sigmas=traj_sigmas,
     )
 
 
