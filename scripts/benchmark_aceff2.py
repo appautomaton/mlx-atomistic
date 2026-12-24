@@ -622,6 +622,8 @@ def run_benchmark(
     )
     if "gpu" in order and os.environ.get("MLX_ATOMISTIC_DEVICE") == "cpu":
         raise ValueError("Unset MLX_ATOMISTIC_DEVICE=cpu or run with --devices cpu")
+    if "gpu" in order and not mx.metal.is_available():
+        raise ValueError("Metal GPU is unavailable, run with --devices cpu")
 
     host = collect_host_provenance()
     identity = {}

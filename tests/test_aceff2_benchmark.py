@@ -123,6 +123,12 @@ def test_dev_budget_rejects_oversized_requests_before_bundle(
             bench.main(argv)
         assert exc.value.code == 2
 
+    monkeypatch.delenv("MLX_ATOMISTIC_DEVICE", raising=False)
+    monkeypatch.setattr(bench.mx.metal, "is_available", lambda: False)
+    with pytest.raises(SystemExit) as exc:
+        bench.main(["--mode", "dev", "--devices", "abba", "--synthetic"])
+    assert exc.value.code == 2
+
 
 def test_dev_cpu_synthetic_zero_write_and_restores_state(
     monkeypatch: pytest.MonkeyPatch,
