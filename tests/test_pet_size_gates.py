@@ -90,9 +90,9 @@ def metal(monkeypatch):
         yield
 
 
-def test_gate_p0_checkpoint(model, tmp_path):
+def test_gate_p0_checkpoint(model, weights, tmp_path):
     groups, values = limits.P0_GROUPS[model], limits.P0_FP32_VALUES[model]
-    check_checkpoint(FILES[model], model, groups, values, tmp_path)
+    check_checkpoint(FILES[model], model, groups, values, tmp_path, preloaded_weights=weights)
 
 
 def test_gate_p3_fp64(weights, solver, reference, clock):

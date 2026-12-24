@@ -7,6 +7,7 @@ charged periodic Ewald coupling against OpenMM Reference.
 
 from __future__ import annotations
 
+import functools
 from dataclasses import replace
 
 import mlx.core as mx
@@ -610,10 +611,60 @@ def test_solute_init_rejects_bad_charge_arguments(synthetic_aceff):
 # --- 3. AceFFRespSoluteForceTerm: static and dynamic charged embedding -------------------
 
 
+@functools.lru_cache(maxsize=2048)
+def _cached_direct_potential(
+    positions_bytes: bytes,
+    positions_shape: tuple[int, ...],
+    box_bytes: bytes,
+    active_bytes: bytes,
+    charges_bytes: bytes,
+    alpha: float,
+) -> np.ndarray:
+    positions = np.frombuffer(positions_bytes, dtype=np.float64).reshape(positions_shape)
+    box = np.frombuffer(box_bytes, dtype=np.float64)
+    active = np.frombuffer(active_bytes, dtype=np.int64)
+    charges = np.frombuffer(charges_bytes, dtype=np.float64)
+    result = np.asarray(direct_potential(positions, box, active, charges, alpha), dtype=np.float64)
+    result.setflags(write=False)
+    return result
+
+
+@functools.lru_cache(maxsize=2048)
+def _cached_reciprocal_potential(
+    positions_bytes: bytes,
+    positions_shape: tuple[int, ...],
+    box_bytes: bytes,
+    active_bytes: bytes,
+    charges_bytes: bytes,
+    alpha: float,
+) -> np.ndarray:
+    positions = np.frombuffer(positions_bytes, dtype=np.float64).reshape(positions_shape)
+    box = np.frombuffer(box_bytes, dtype=np.float64)
+    active = np.frombuffer(active_bytes, dtype=np.int64)
+    charges = np.frombuffer(charges_bytes, dtype=np.float64)
+    result = np.asarray(
+        reciprocal_potential(positions, box, active, charges, alpha), dtype=np.float64
+    )
+    result.setflags(write=False)
+    return result
+
+
 def _fp64_ewald_potential(positions, active, charges, alpha, *, reciprocal=True):
-    phi = direct_potential(positions, BOX, active, charges, alpha)
+    pos = np.ascontiguousarray(positions, dtype=np.float64)
+    cell_box = np.ascontiguousarray(BOX, dtype=np.float64)
+    active_idx = np.ascontiguousarray(active, dtype=np.int64)
+    q = np.ascontiguousarray(charges, dtype=np.float64)
+    key = (
+        pos.tobytes(),
+        pos.shape,
+        cell_box.tobytes(),
+        active_idx.tobytes(),
+        q.tobytes(),
+        float(alpha),
+    )
+    phi = _cached_direct_potential(*key).copy()
     if reciprocal:
-        phi = phi + reciprocal_potential(positions, BOX, active, charges, alpha)
+        phi = phi + _cached_reciprocal_potential(*key)
     return phi
 
 
