@@ -114,15 +114,24 @@ flagship scientific benchmark covering absorption (`~515 nm`), fluorescence
 emission (`~528 nm`), `~25 us` triplet dark-state (`T1`) kinetics, and `> 700 nm`
 optical modulation (`T1 -> Tn -> rISC -> S1`).
 
-1. **Metal GPU 3-center RI integral kernel and QM/MM electrostatic embedding.**
-   Move `(mu nu | P)` shell-triple integral construction from pure-Python loops
-   onto a parallel Metal kernel so 30-atom chromophores in `def2-SVP` (`~325`
-   AOs, `~1,100` auxiliary functions) run in seconds per snapshot, and embed
-   classical protein and solvent point charges directly into `H_core` with exact
-   QM-to-MM electrostatic forces.
-2. **Open-shell `RI-UHF` and `RI-UMP2` analytic nuclear gradients.** Enable
-   geometry relaxation of triplet dark states (`T1`) inside the classical
-   protein pocket.
+1. **Metal GPU 3-center RI integral kernel and QM/MM electrostatic embedding (landed).**
+   Added parallel Metal GPU `(mu nu | P)` 3-center ERI evaluation
+   (`compute_eri_3c_metal`, wired into `compute_eri_3c` and
+   `build_ri_integrals`) with exact Cauchy-Schwarz screening, overflow-free
+   scaled Hermite recurrence, MLX 0.33 `constant`/`device` template safety,
+   bounded Metal cache management, and clean float64 CPU fallback, running the
+   25-atom `p-HBI` chromophore (`260` AOs, `1,313` auxiliary functions) in
+   under `1 s` on Apple Silicon Metal. Added `PointChargeField` QM/MM
+   electrostatic embedding (`qc/embedding.py`) across `build_ri_integrals`,
+   `run_ri_rhf`, `run_ri_uhf`, `run_ri_mp2`, `run_ri_ump2`, all analytic
+   gradients, and `QCForceTerm` with exact analytic QM and MM forces.
+2. **Open-shell `RI-UHF` and `RI-UMP2` analytic nuclear gradients (landed).**
+   Implemented `run_uhf_gradient` (`ri_uhf_gradient`) and
+   `run_riump2_gradient` (`ri_ump2_gradient`) with spin-separated Z-vector
+   CPHF orbital relaxation, frozen-core and split-auxiliary support, dropped
+   subspace corrections, and optional QM/MM embedding, and wired
+   `method="ri-uhf"` / `"ri-ump2"` into `QCForceTerm` for open-shell triplet
+   `T1` geometry relaxation and MD.
 3. **Closed- and open-shell excited states, spin-orbit coupling, and kinetics.**
    Implement `RI-TD-DFT` (`O(N^3)` to `O(N^4)`, seconds per snapshot) and
    `RI-ADC(2)` / `U-ADC(2)` (`O(N^5)` wavefunction benchmark) for both singlet

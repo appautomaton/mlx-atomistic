@@ -7,18 +7,22 @@ from dataclasses import dataclass
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.embedding import PointChargeField, nuclear_mm_repulsion_energy
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
     _check_chunked_finite_and_symmetric,
     _check_matrix_finite_and_symmetric,
+    build_ri_integrals,
 )
 from mlx_atomistic.qc.molecule import _CHEMCORE_ORBITALS, MolecularSystem
-from mlx_atomistic.qc.uhf import UHFResult
+from mlx_atomistic.qc.uhf import UHFConfig, UHFResult, run_uhf
 
 __all__ = [
     "RIUMP2Config",
     "RIUMP2Result",
+    "run_ri_ump2",
     "run_riump2",
 ]
 
@@ -452,6 +456,7 @@ def run_riump2(
     b_tensor: np.ndarray | None = None,
     system: MolecularSystem | None = None,
     config: RIUMP2Config | None = None,
+    point_charges: PointChargeField | None = None,
 ) -> RIUMP2Result:
     """Compute the open-shell RI-UMP2 correlation energy in float64.
 
@@ -472,6 +477,10 @@ def run_riump2(
             and spin when provided.
         config: Optional `RIUMP2Config`. Uses default all-electron settings
             when omitted.
+        point_charges: Optional classical `PointChargeField` used to validate
+            nuclear-MM repulsion energy when ``system`` is provided without
+            embedded ``integrals``. Must match ``integrals.point_charges`` if
+            both are supplied.
 
     Returns:
         Frozen `RIUMP2Result` with spin-resolved ``E_aa``, ``E_bb``, ``E_ss``,
@@ -479,14 +488,31 @@ def run_riump2(
 
     Raises:
         ValueError: If UHF is unconverged (unless allowed), frozen-core count
-            exceeds ``n_beta``, integral or system metadata mismatch, or active
-            virtual-occupied energy denominators are non-positive.
+            exceeds ``n_beta``, integral, system, or point-charge metadata
+            mismatch, or active virtual-occupied energy denominators are
+            non-positive.
     """
 
     cfg = RIUMP2Config() if config is None else config
     if not isinstance(cfg, RIUMP2Config):
         msg = f"config must be an RIUMP2Config instance, got {type(cfg).__name__}"
         raise ValueError(msg)
+    if point_charges is not None and not isinstance(point_charges, PointChargeField):
+        msg = (
+            "point_charges must be a PointChargeField or None, "
+            f"got {type(point_charges).__name__}"
+        )
+        raise ValueError(msg)
+    if integrals is not None and point_charges is not None:
+        if integrals.point_charges is None:
+            msg = (
+                "point_charges cannot be passed alongside unembedded integrals. "
+                "Build integrals with point_charges or omit point_charges."
+            )
+            raise ValueError(msg)
+        if integrals.point_charges != point_charges:
+            msg = "point_charges does not match integrals.point_charges"
+            raise ValueError(msg)
 
     c_a_all, c_b_all, f_a, f_b, resolved_b, symmetrize_chunks = _validate_uhf_and_resolve_b(
         uhf,
@@ -495,6 +521,12 @@ def run_riump2(
         allow_unconverged=cfg.allow_unconverged,
     )
     n_elec = uhf.n_alpha + uhf.n_beta
+
+    resolved_pc = (
+        integrals.point_charges
+        if integrals is not None and integrals.point_charges is not None
+        else point_charges
+    )
 
     if system is not None:
         if not isinstance(system, MolecularSystem):
@@ -509,7 +541,12 @@ def run_riump2(
         if system.spin != uhf.spin:
             msg = f"system.spin ({system.spin}) does not match uhf.spin ({uhf.spin})"
             raise ValueError(msg)
-        nuc_diff = abs(system.nuclear_repulsion_energy - uhf.nuclear_repulsion_energy)
+        expected_e_nuc = system.nuclear_repulsion_energy
+        if resolved_pc is not None:
+            expected_e_nuc = expected_e_nuc + nuclear_mm_repulsion_energy(
+                system, resolved_pc
+            )
+        nuc_diff = abs(expected_e_nuc - uhf.nuclear_repulsion_energy)
         if nuc_diff > _MATCH_TOL:
             msg = (
                 "system.nuclear_repulsion_energy does not match uhf.nuclear_repulsion_energy "
@@ -635,3 +672,62 @@ def run_riump2(
         n_virt_alpha=n_virt_alpha,
         n_virt_beta=n_virt_beta,
     )
+
+
+def run_ri_ump2(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    aux_basis: str | BasisSet | None = None,
+    aux_basis_mp2: str | BasisSet | None = None,
+    uhf_config: UHFConfig | None = None,
+    ump2_config: RIUMP2Config | None = None,
+    point_charges: PointChargeField | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+) -> RIUMP2Result:
+    """Build RI integrals and run open-shell RI-UMP2 with optional MM embedding.
+
+    Args:
+        system: Target `MolecularSystem` in Bohr with any valid ``spin >= 0``.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            the bundled ``jkfit`` pairing for ``basis`` when omitted.
+        aux_basis_mp2: Optional MP2 auxiliary basis name or `BasisSet`. Reuses
+            ``aux_basis`` when omitted or identical.
+        uhf_config: Optional `UHFConfig` for the underlying RI-UHF step.
+        ump2_config: Optional `RIUMP2Config` for the RI-UMP2 correlation step.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue threshold for two-center RI metric factorization.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals. Defaults to ``1e-15``.
+
+    Returns:
+        Frozen `RIUMP2Result` with spin-resolved correlation and total energies.
+
+    Raises:
+        ValueError: If any input is invalid, UHF fails to converge (unless
+            ``ump2_config.allow_unconverged=True``), or active orbital
+            denominators are non-positive.
+    """
+
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    integrals = build_ri_integrals(
+        system,
+        basis,
+        aux_basis=aux_basis,
+        aux_basis_mp2=aux_basis_mp2,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        point_charges=point_charges,
+    )
+    uhf = run_uhf(integrals, spin=system.spin, config=uhf_config)
+    return run_riump2(uhf, integrals, system=system, config=ump2_config)

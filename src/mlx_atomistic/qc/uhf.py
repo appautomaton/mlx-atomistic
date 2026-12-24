@@ -8,6 +8,7 @@ import numpy as np
 import scipy.linalg
 
 from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
@@ -19,6 +20,7 @@ from mlx_atomistic.qc.molecule import MolecularSystem
 __all__ = [
     "UHFConfig",
     "UHFResult",
+    "run_ri_uhf",
     "run_uhf",
 ]
 
@@ -768,6 +770,7 @@ def run_uhf(
     pair_screen_tol: float | None = None,
     config: UHFConfig | None = None,
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
+    point_charges: PointChargeField | None = None,
 ) -> UHFResult:
     """Run open-shell resolution-of-the-identity UHF in float64.
 
@@ -803,6 +806,9 @@ def run_uhf(
         config: Optional `UHFConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
+        point_charges: Optional classical `PointChargeField` for autonomous
+            `MolecularSystem` builds. Forbidden when ``system_or_integrals`` is
+            a prebuilt `RIIntegrals`.
 
     Returns:
         Frozen `UHFResult` with converged energies, spin diagnostics, and
@@ -827,11 +833,12 @@ def run_uhf(
             or spherical is not None
             or lindep is not None
             or pair_screen_tol is not None
+            or point_charges is not None
         ):
             msg = (
-                "basis, aux_basis, aux_basis_mp2, spherical, lindep, and "
-                "pair_screen_tol cannot be passed when calling run_uhf with "
-                "prebuilt RIIntegrals"
+                "basis, aux_basis, aux_basis_mp2, spherical, lindep, "
+                "pair_screen_tol, and point_charges cannot be passed when "
+                "calling run_uhf with prebuilt RIIntegrals"
             )
             raise ValueError(msg)
         integrals = system_or_integrals
@@ -859,6 +866,7 @@ def run_uhf(
             spherical=spherical,
             lindep=1e-12 if lindep is None else lindep,
             pair_screen_tol=1e-12 if pair_screen_tol is None else pair_screen_tol,
+            point_charges=point_charges,
         )
     else:
         msg = (
@@ -1136,4 +1144,76 @@ def run_uhf(
         spin_contamination=spin_contamination,
         multiplicity=multiplicity,
         max_diis_error=max_err,
+    )
+
+
+def run_ri_uhf(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    aux_basis: str | BasisSet | None = None,
+    config: UHFConfig | None = None,
+    point_charges: PointChargeField | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    initial_density_alpha: np.ndarray | None = None,
+    initial_density_beta: np.ndarray | None = None,
+) -> UHFResult:
+    """Build RI integrals and run open-shell RI-UHF with optional MM embedding.
+
+    Args:
+        system: Target `MolecularSystem` in Bohr with any valid ``spin >= 0``.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            the bundled ``jkfit`` pairing for ``basis`` when omitted.
+        config: Optional `UHFConfig`. Uses defaults when omitted.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue threshold for two-center RI metric factorization.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals. Defaults to ``1e-15``.
+        initial_density_alpha: Optional symmetric ``(n_ao, n_ao)`` initial
+            alpha density matrix. Must be paired with ``initial_density_beta``.
+        initial_density_beta: Optional symmetric ``(n_ao, n_ao)`` initial beta
+            density matrix. Must be paired with ``initial_density_alpha``.
+
+    Returns:
+        Frozen `UHFResult` with converged energies, spin diagnostics, and
+        read-only alpha and beta orbitals, densities, and Fock matrices.
+
+    Raises:
+        ValueError: If only one of ``initial_density_alpha`` and
+            ``initial_density_beta`` is provided, or if any system, basis,
+            embedding, or SCF validation fails.
+    """
+
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if (initial_density_alpha is None) != (initial_density_beta is None):
+        msg = "initial_density_alpha and initial_density_beta must both be provided or both be None"
+        raise ValueError(msg)
+    init_pair = (
+        None
+        if initial_density_alpha is None or initial_density_beta is None
+        else (initial_density_alpha, initial_density_beta)
+    )
+    integrals = build_ri_integrals(
+        system,
+        basis,
+        aux_basis=aux_basis,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        point_charges=point_charges,
+    )
+    return run_uhf(
+        integrals,
+        spin=system.spin,
+        config=config,
+        initial_density=init_pair,
     )

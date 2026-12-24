@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc._eri_metal import can_use_metal_eri_3c, compute_eri_3c_metal
 from mlx_atomistic.qc._gto_kernels import (
     compute_eri_2c_matrix,
     compute_eri_3c_tensor,
@@ -15,6 +17,11 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
+from mlx_atomistic.qc.embedding import (
+    PointChargeField,
+    compute_point_charge_attraction,
+    nuclear_mm_repulsion_energy,
+)
 from mlx_atomistic.qc.molecule import MolecularSystem
 
 _SYMMETRY_TOL = 1e-10
@@ -321,6 +328,8 @@ class RIIntegrals:
         n_electrons: Total number of electrons.
         b_tensor_mp2: Optional read-only RI factor dedicated to MP2 of shape
             ``(n_aux_mp2, n_ao, n_ao)``.
+        point_charges: Optional `PointChargeField` already embedded in
+            ``nuclear`` and ``nuclear_repulsion_energy``.
     """
 
     overlap: np.ndarray
@@ -330,8 +339,17 @@ class RIIntegrals:
     nuclear_repulsion_energy: float
     n_electrons: int
     b_tensor_mp2: np.ndarray | None = None
+    point_charges: PointChargeField | None = None
 
     def __post_init__(self) -> None:
+        if self.point_charges is not None and not isinstance(
+            self.point_charges, PointChargeField
+        ):
+            msg = (
+                "point_charges must be a PointChargeField or None, "
+                f"got {type(self.point_charges).__name__}"
+            )
+            raise ValueError(msg)
         overlap, kinetic, nuclear, e_nuc, n_elec = _validate_one_electron_and_scalars(
             self.overlap,
             self.kinetic,
@@ -375,6 +393,13 @@ class RIIntegrals:
         object.__setattr__(self, "nuclear_repulsion_energy", e_nuc)
         object.__setattr__(self, "n_electrons", n_elec)
         object.__setattr__(self, "b_tensor_mp2", b_mp2)
+        object.__setattr__(self, "point_charges", self.point_charges)
+
+    @property
+    def has_point_charges(self) -> bool:
+        """Return whether classical MM point charges are embedded in these integrals."""
+
+        return self.point_charges is not None
 
     @property
     def n_ao(self) -> int:
@@ -410,6 +435,7 @@ class RIIntegrals:
         lindep: float = 1e-12,
         metric_2c_mp2: np.ndarray | None = None,
         eri_3c_mp2: np.ndarray | None = None,
+        point_charges: PointChargeField | None = None,
     ) -> RIIntegrals:
         """Construct `RIIntegrals` by factoring raw two- and three-center integrals.
 
@@ -424,6 +450,8 @@ class RIIntegrals:
             lindep: Eigenvalue cutoff passed to `build_ri_b_tensor`.
             metric_2c_mp2: Optional two-center metric matrix for MP2.
             eri_3c_mp2: Optional three-center integrals for MP2.
+            point_charges: Optional `PointChargeField` already embedded in
+                ``nuclear`` and ``nuclear_repulsion_energy``.
 
         Returns:
             A validated `RIIntegrals` instance.
@@ -433,6 +461,12 @@ class RIIntegrals:
                 supplied, or if any integral validation fails.
         """
 
+        if point_charges is not None and not isinstance(point_charges, PointChargeField):
+            msg = (
+                "point_charges must be a PointChargeField or None, "
+                f"got {type(point_charges).__name__}"
+            )
+            raise ValueError(msg)
         if (metric_2c_mp2 is None) != (eri_3c_mp2 is None):
             msg = "metric_2c_mp2 and eri_3c_mp2 must both be provided or both be None"
             raise ValueError(msg)
@@ -476,6 +510,7 @@ class RIIntegrals:
         object.__setattr__(instance, "nuclear_repulsion_energy", e_nuc)
         object.__setattr__(instance, "n_electrons", n_elec)
         object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
+        object.__setattr__(instance, "point_charges", point_charges)
         return instance
 
 
@@ -594,21 +629,37 @@ def compute_eri_3c(
     aux_basis: BasisSet,
     *,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    precision: Literal["fp64", "fp32"] = "fp64",
+    backend: Literal["auto", "cpu", "metal"] = "auto",
 ) -> np.ndarray:
-    """Compute the three-center ERI tensor ``(P|mu nu)`` in float64.
+    """Compute the three-center ERI tensor ``(P|mu nu)`` on CPU or Metal GPU.
+
+    Defaults to exact float64 CPU evaluation. When ``precision="fp32"`` and
+    ``backend`` is ``"auto"`` or ``"metal"`` on an active Apple Silicon Metal
+    device, dispatches to the parallel Metal 3-center kernel with Schwarz
+    screening and automatic CPU fallback for unsupported devices or angular
+    momenta above the Metal ceiling.
 
     Args:
         basis: Orbital `BasisSet` instance.
         aux_basis: Auxiliary `BasisSet` instance.
         pair_screen_tol: Tight primitive-pair overlap screening threshold.
             Defaults to ``1e-15``. Set to ``0.0`` to disable screening.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold used on
+            the Metal path. Defaults to ``1e-12``. Set to ``0.0`` to disable
+            Schwarz screening.
+        precision: Integral evaluation precision, ``"fp64"`` or ``"fp32"``.
+            Defaults to ``"fp64"``.
+        backend: Execution backend, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``.
 
     Returns:
         Contiguous float64 tensor of shape ``(n_aux, n_ao, n_ao)``.
 
     Raises:
-        ValueError: If ``basis``, ``aux_basis``, or ``pair_screen_tol`` is
-            invalid.
+        ValueError: If ``basis``, ``aux_basis``, ``pair_screen_tol``,
+            ``schwarz_tol``, ``precision``, or ``backend`` is invalid.
     """
 
     if not isinstance(basis, BasisSet):
@@ -618,6 +669,24 @@ def compute_eri_3c(
         msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
         raise ValueError(msg)
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
+    if precision not in ("fp64", "fp32"):
+        msg = f"precision must be 'fp64' or 'fp32', got {precision!r}"
+        raise ValueError(msg)
+    if backend not in ("auto", "cpu", "metal"):
+        msg = f"backend must be 'auto', 'cpu', or 'metal', got {backend!r}"
+        raise ValueError(msg)
+
+    if backend == "cpu" or precision == "fp64":
+        return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=screen_tol)
+    if can_use_metal_eri_3c(basis, aux_basis):
+        return compute_eri_3c_metal(
+            basis,
+            aux_basis,
+            pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
+            precision="fp32",
+        )
     return compute_eri_3c_tensor(basis, aux_basis, pair_screen_tol=screen_tol)
 
 
@@ -630,6 +699,10 @@ def build_ri_integrals(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    point_charges: PointChargeField | None = None,
 ) -> RIIntegrals:
     """Build complete float64 RI integrals directly from geometry and basis names.
 
@@ -653,13 +726,27 @@ def build_ri_integrals(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance passed to
             `compute_eri_3c`. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `compute_eri_3c` when using Metal FP32 evaluation. Defaults to
+            ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Three-center ERI backend, ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding. Adds ``V_mm`` into ``nuclear`` and
+            nuclear-MM repulsion into ``nuclear_repulsion_energy`` when
+            ``point_charges.include_nuc_mm`` is ``True``.
 
     Returns:
-        Validated, immutable `RIIntegrals` ready for `run_rhf` and `run_rimp2`.
+        Validated, immutable `RIIntegrals` ready for `run_rhf`, `run_uhf`,
+        `run_rimp2`, and `run_riump2`.
 
     Raises:
         ValueError: If ``system``, basis names, pre-built basis coordinates,
-            ``spherical``, ``lindep``, or ``pair_screen_tol`` are invalid.
+            ``spherical``, ``lindep``, ``pair_screen_tol``, ``schwarz_tol``,
+            ``eri_precision``, ``eri_backend``, or ``point_charges`` are
+            invalid.
     """
 
     if not isinstance(system, MolecularSystem):
@@ -668,8 +755,21 @@ def build_ri_integrals(
     if spherical is not None and not isinstance(spherical, bool):
         msg = f"spherical must be a bool or None, got {spherical!r}"
         raise ValueError(msg)
+    if point_charges is not None and not isinstance(point_charges, PointChargeField):
+        msg = (
+            "point_charges must be a PointChargeField or None, "
+            f"got {type(point_charges).__name__}"
+        )
+        raise ValueError(msg)
     lindep_val = _validate_nonneg_real(lindep, "lindep")
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
+    schwarz_val = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
+    if eri_precision not in ("fp64", "fp32"):
+        msg = f"eri_precision must be 'fp64' or 'fp32', got {eri_precision!r}"
+        raise ValueError(msg)
+    if eri_backend not in ("auto", "cpu", "metal"):
+        msg = f"eri_backend must be 'auto', 'cpu', or 'metal', got {eri_backend!r}"
+        raise ValueError(msg)
 
     if isinstance(basis, str):
         orb_basis = load_basis(system, basis, spherical=spherical)
@@ -726,16 +826,28 @@ def build_ri_integrals(
     overlap = compute_overlap_matrix(orb_basis)
     kinetic = compute_kinetic_matrix(orb_basis)
     nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
+    e_nuc_total = system.nuclear_repulsion_energy
+    if point_charges is not None:
+        e_nuc_total = e_nuc_total + nuclear_mm_repulsion_energy(system, point_charges)
+        if point_charges.n_charges > 0:
+            nuclear = nuclear + compute_point_charge_attraction(point_charges, orb_basis)
     ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
         overlap,
         kinetic,
         nuclear,
-        system.nuclear_repulsion_energy,
+        e_nuc_total,
         system.n_electrons,
     )
 
     j2c_scf = compute_eri_2c_matrix(scf_aux)
-    eri3c_scf = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+    eri3c_scf = compute_eri_3c(
+        orb_basis,
+        scf_aux,
+        pair_screen_tol=screen_tol,
+        schwarz_tol=schwarz_val,
+        precision=eri_precision,
+        backend=eri_backend,
+    )
     b_tensor = build_ri_b_tensor(j2c_scf, eri3c_scf, lindep=lindep_val)
     b_tensor.setflags(write=False)
     del j2c_scf, eri3c_scf
@@ -743,7 +855,14 @@ def build_ri_integrals(
     b_tensor_mp2: np.ndarray | None = None
     if mp2_aux is not None and mp2_aux.shells != scf_aux.shells:
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
-        eri3c_mp2 = compute_eri_3c_tensor(orb_basis, mp2_aux, pair_screen_tol=screen_tol)
+        eri3c_mp2 = compute_eri_3c(
+            orb_basis,
+            mp2_aux,
+            pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
+            precision=eri_precision,
+            backend=eri_backend,
+        )
         b_tensor_mp2 = build_ri_b_tensor(j2c_mp2, eri3c_mp2, lindep=lindep_val)
         b_tensor_mp2.setflags(write=False)
         del j2c_mp2, eri3c_mp2
@@ -756,4 +875,5 @@ def build_ri_integrals(
     object.__setattr__(instance, "nuclear_repulsion_energy", e_nuc)
     object.__setattr__(instance, "n_electrons", n_elec)
     object.__setattr__(instance, "b_tensor_mp2", b_tensor_mp2)
+    object.__setattr__(instance, "point_charges", point_charges)
     return instance

@@ -19,7 +19,10 @@ from mlx_atomistic.qc._backend import (
     qc_gemm,
 )
 from mlx_atomistic.qc._diis import PulayDIIS
-from mlx_atomistic.qc.integrals import RIIntegrals
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.embedding import PointChargeField
+from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
+from mlx_atomistic.qc.molecule import MolecularSystem
 
 _RHF_HOST_BUFFER_CAP_BYTES = 128 << 20
 
@@ -460,3 +463,66 @@ def run_rhf(
         gemm_info=tuple(gemm_infos),
         max_diis_error=max_err,
     )
+
+
+def run_ri_rhf(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    aux_basis: str | BasisSet | None = None,
+    config: RHFConfig | None = None,
+    point_charges: PointChargeField | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    initial_density: np.ndarray | None = None,
+) -> RHFResult:
+    """Build RI integrals and run closed-shell RI-RHF with optional MM embedding.
+
+    Args:
+        system: Closed-shell `MolecularSystem` in Bohr.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            the bundled ``jkfit`` pairing for ``basis`` when omitted.
+        config: Optional `RHFConfig`. Uses default CPU settings when omitted.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue threshold for two-center RI metric factorization.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals. Defaults to ``1e-15``.
+        initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
+            matrix.
+
+    Returns:
+        Frozen `RHFResult` containing converged energies, canonical orbitals,
+        density matrix, and final unextrapolated Fock matrix.
+
+    Raises:
+        ValueError: If ``system`` is open-shell, any basis or embedding input
+            is invalid, or SCF validation fails.
+        RuntimeError: If ``config.backend="ozaki"`` is requested on an
+            unsupported host.
+    """
+
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if system.spin != 0 or system.n_electrons % 2 != 0:
+        msg = (
+            "closed-shell RI-RHF requires spin == 0 and an even electron count, "
+            f"got spin={system.spin}, n_electrons={system.n_electrons}"
+        )
+        raise ValueError(msg)
+    integrals = build_ri_integrals(
+        system,
+        basis,
+        aux_basis=aux_basis,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        point_charges=point_charges,
+    )
+    return run_rhf(integrals, config=config, initial_density=initial_density)
