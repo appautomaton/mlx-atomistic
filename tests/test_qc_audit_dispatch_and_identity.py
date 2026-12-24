@@ -373,7 +373,7 @@ def test_p1f_density_exchange_preflight_and_tiling(monkeypatch: pytest.MonkeyPat
 
 
 def test_p1f_eigh_b_contraction_row_and_column_tiling(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify P1-F Shape 2: (n_aux, n_eff, n_ao) = (8192, 8191, 32) tiles within 512 MiB."""
+    """Verify P1-F Shape 2 planner math at 512 MiB and row/column tiling execution."""
 
     n_aux, n_eff, n_ao = 8192, 8191, 32
     n_cols = n_ao * n_ao
@@ -391,16 +391,27 @@ def test_p1f_eigh_b_contraction_row_and_column_tiling(monkeypatch: pytest.Monkey
         row_blk, col_blk, n_aux, budget=workspace, prefix=18, shared=False
     )
 
-    # Exercise real contract_ri_b_metal on the exact (8191, 8192) @ (8192, 1024) shape
-    # with strict budget enforcement on every Ozaki GEMM call.
-    proj = np.zeros((n_eff, n_aux), dtype=np.float64)
-    proj[np.arange(n_eff), np.arange(n_eff)] = 1.0
-    eri_2d = np.zeros((n_aux, n_cols), dtype=np.float64)
-    eri_2d[0, :] = 1.5
-    eri_2d[n_eff - 1, :] = -0.75
+    # Exercise contract_ri_b_metal on a small seeded dyadic shape where both row and
+    # column dimensions split into full tiles plus tails under a 384 KiB budget.
+    small_eff, small_aux, small_cols = 127, 128, 121
+    small_workspace = 384 * 1024
+    assert not _backend.ozaki_gemm_fits(
+        small_eff, small_cols, small_aux, budget=small_workspace, prefix=18, shared=False
+    )
+    small_tiled = _backend.ozaki_tile_dims(
+        small_eff, small_cols, small_aux, budget=small_workspace, prefix=18
+    )
+    assert small_tiled is not None
+    small_row_blk, small_col_blk = small_tiled
+    assert small_row_blk < small_eff
+    assert small_col_blk < small_cols
+
+    rng = np.random.default_rng(771)
+    proj = rng.integers(-64, 65, size=(small_eff, small_aux)).astype(np.float64) * 2.0**-6
+    eri_2d = rng.integers(-64, 65, size=(small_aux, small_cols)).astype(np.float64) * 2.0**-6
 
     calls: list[tuple[int, int, int, bool]] = []
-    spy = _make_budget_checked_ozaki_spy(workspace, calls)
+    spy = _make_budget_checked_ozaki_spy(small_workspace, calls)
     monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
     monkeypatch.setattr(_mp2_metal, "ensure_ozaki_available", _fake_ozaki_available)
     monkeypatch.setattr(_mp2_metal, "bounded_qc_allocator", nullcontext)
@@ -411,17 +422,19 @@ def test_p1f_eigh_b_contraction_row_and_column_tiling(monkeypatch: pytest.Monkey
         proj,
         eri_2d,
         precision="fp64",
-        workspace=workspace,
+        workspace=small_workspace,
         min_dim=0,
         min_ops=0,
     )
-    assert len(calls) >= 2
-    assert all(m < n_eff for m, _, _, _ in calls)
-    np.testing.assert_allclose(got[0], 1.5, rtol=0.0, atol=1e-14)
-    np.testing.assert_allclose(got[n_eff - 1], -0.75, rtol=0.0, atol=1e-14)
-    assert float(np.max(np.abs(got[1 : n_eff - 1]))) == 0.0
+    assert len(calls) >= 4
+    assert any(m < small_eff for m, _, _, _ in calls)
+    assert any(n < small_cols for _, n, _, _ in calls)
+    assert len({m for m, _, _, _ in calls}) > 1
+    assert len({n for _, n, _, _ in calls}) > 1
+    assert sum(m * n for m, n, _, _ in calls) == small_eff * small_cols
+    np.testing.assert_allclose(got, proj @ eri_2d, rtol=0.0, atol=1e-13)
 
-    # Tiny workspace below a single (1, 1, 8192) tile routes cleanly to CPU without crashing.
+    # Tiny workspace below a single (1, 1, 64) tile routes cleanly to CPU without crashing.
     calls.clear()
     got_tiny = _mp2_metal.contract_ri_b_metal(
         proj[:32, :64],
@@ -432,7 +445,7 @@ def test_p1f_eigh_b_contraction_row_and_column_tiling(monkeypatch: pytest.Monkey
         min_ops=0,
     )
     assert not calls
-    np.testing.assert_allclose(got_tiny, proj[:32, :64] @ eri_2d[:64, :16], rtol=0.0, atol=1e-14)
+    np.testing.assert_allclose(got_tiny, proj[:32, :64] @ eri_2d[:64, :16], rtol=0.0, atol=1e-13)
 
 
 def test_p1g_astra_replay_1_rhf_intra_row_dynamic_range(

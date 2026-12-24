@@ -1,11 +1,13 @@
 """CPU streaming, complex arithmetic and G10 checks, plus opt-in Metal gates."""
 
+import importlib.util
 import json
 import math
 import subprocess
 import sys
 from dataclasses import replace
 from fractions import Fraction
+from pathlib import Path
 from time import monotonic
 
 import numpy as np
@@ -18,7 +20,16 @@ from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, MODULI, SLAB_K, Hardware
 from mlx_atomistic._ozaki.reference import garner
 from mlx_atomistic._ozaki.tiles import Geometry
 from mlx_atomistic._ozaki.workspace import input_usage, plan_workspace, tile_usage
-from scripts import benchmark_ozaki as bench
+
+try:
+    from scripts import benchmark_ozaki as bench
+except ModuleNotFoundError:
+    _bench_path = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_ozaki.py"
+    _bench_spec = importlib.util.spec_from_file_location("benchmark_ozaki", _bench_path)
+    assert _bench_spec is not None and _bench_spec.loader is not None
+    bench = importlib.util.module_from_spec(_bench_spec)
+    sys.modules[_bench_spec.name] = bench
+    _bench_spec.loader.exec_module(bench)
 
 _HOST = Hardware("darwin", True, True, 27, 10, 32 << 30)
 
@@ -285,16 +296,29 @@ def test_complex_cancellation_with_host_stand_ins(cpu_buffers):
 def _cli(*args):
     return subprocess.run(
         [sys.executable, "scripts/benchmark_ozaki.py", *args],
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
         timeout=20,
     )
 
 
-def test_g10_cli_dry_run_cpu_and_invalid_requests():
-    dry = _cli("--backend", "gpu", "--dry-run")
-    assert dry.returncode == 0, dry.stderr
-    plan = json.loads(dry.stdout)
+def _assert_cpu_report(data, expected_cases):
+    assert [c["name"] for c in data["cases"]] == expected_cases
+    assert [m["case"] for m in data["measurements"]] == expected_cases
+    assert not data["auto_enabled"] and not data["adjacent_qualifiers"]
+    for measured in data["measurements"]:
+        record = measured["cpu"]
+        assert measured["status"] == "ok" and "gpu" not in measured
+        assert len(record["samples_s"]) == 5 and record["cold_s"] > 0
+        assert record["range_s"][0] <= record["median_s"] <= record["range_s"][1]
+        assert record["peak_bytes"] == record["copy_bytes"] == 0
+        assert record["process_peak_rss_bytes"] > 0
+
+
+def test_g10_cli_dry_run_cpu_and_invalid_requests(monkeypatch, capsys):
+    assert bench.main(["--backend", "gpu", "--dry-run"]) == 0
+    plan = json.loads(capsys.readouterr().out)
     assert plan["dry_run"] and plan["measurements"] == []
     assert plan["timeout_s_per_shape"] == 240 and plan["timed_calls"] == 5
     assert {c["family"] for c in plan["cases"]} == {
@@ -307,19 +331,76 @@ def test_g10_cli_dry_run_cpu_and_invalid_requests():
         "split-k",
         "complex",
     }
+
+    worker_calls = []
+
+    def fake_worker(cmd, **kwargs):
+        assert 0 < kwargs["timeout"] <= 240
+        case_name, route, workspace = cmd[3], cmd[4], int(cmd[5])
+        worker_calls.append((case_name, route, workspace))
+        payload = {
+            "cold_s": 0.01,
+            "median_s": 0.005,
+            "range_s": [0.004, 0.006],
+            "samples_s": [0.004, 0.005, 0.005, 0.005, 0.006],
+            "peak_bytes": 0,
+            "copy_bytes": 0,
+            "process_peak_rss_bytes": 4096,
+            "mlx_peak_bytes": None,
+            "tiles": 1,
+            "prefixes": None,
+            "route": "blas",
+            "slabs": 1,
+            "relative_frobenius_error": None,
+            "validation": ["0" * 64] * (bench.REPEATS + 2),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    monkeypatch.setattr(bench.subprocess, "run", fake_worker)
+    assert bench.main(["--case", "square-512", "--case", "gram"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert worker_calls == [
+        ("square-512", "cpu", MAX_WORKSPACE),
+        ("gram", "cpu", MAX_WORKSPACE),
+    ]
+    _assert_cpu_report(data, ["square-512", "gram"])
+
+    for bad_args in (
+        ["--case", "made-up"],
+        ["--case", "gram", "--case", "gram"],
+        ["--workspace", "0"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            bench.main(bad_args)
+        assert exc_info.value.code == 2
+        capsys.readouterr()
+
+
+def test_g10_cli_smoke_and_micro_measure():
+    dry = _cli("--dry-run", "--case", "split-k")
+    assert dry.returncode == 0, dry.stderr
+    plan = json.loads(dry.stdout)
+    assert plan["dry_run"] is True
+    assert [c["name"] for c in plan["cases"]] == ["split-k"]
+    assert plan["measurements"] == []
+
+    micro = bench._measure(bench.Case("micro", "square", 8, 8, 8), "cpu", MAX_WORKSPACE)
+    assert micro["route"] == "blas"
+    assert len(micro["samples_s"]) == 5 and micro["cold_s"] > 0
+    assert micro["range_s"][0] <= micro["median_s"] <= micro["range_s"][1]
+    assert micro["peak_bytes"] == micro["copy_bytes"] == 0
+    assert micro["process_peak_rss_bytes"] > 0
+    assert len(micro["validation"]) == 7
+
+
+@pytest.mark.perf
+def test_g10_cli_timed_cpu_cases():
     cpu = _cli("--case", "square-512", "--case", "gram")
     assert cpu.returncode == 0, cpu.stderr
     data = json.loads(cpu.stdout)
-    assert not data["auto_enabled"] and not data["adjacent_qualifiers"]
-    for measured in data["measurements"]:
-        record = measured["cpu"]
-        assert measured["status"] == "ok" and "gpu" not in measured
-        assert len(record["samples_s"]) == 5 and record["cold_s"] > 0
-        assert record["range_s"][0] <= record["median_s"] <= record["range_s"][1]
-        assert record["peak_bytes"] == record["copy_bytes"] == 0
-        assert record["process_peak_rss_bytes"] > 0
-    assert _cli("--case", "made-up").returncode == 2
-    assert _cli("--workspace", "0").returncode == 2
+    _assert_cpu_report(data, ["square-512", "gram"])
 
 
 def test_g10_timeout_and_adjacent_admission(monkeypatch):
