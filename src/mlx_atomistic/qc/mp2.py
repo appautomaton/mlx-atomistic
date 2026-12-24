@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -20,6 +20,7 @@ from mlx_atomistic.qc._backend import (
     qc_gemm,
     round_rows_for_ozaki,
 )
+from mlx_atomistic.qc._dispatch import plan_auto_correlation, resident_factor_bytes
 from mlx_atomistic.qc._mp2_metal import (
     _cpu_accumulate_block,
     run_rimp2_mlx_fp32,
@@ -67,8 +68,9 @@ class RIMP2Config:
         block_size: Optional occupied-orbital tile size. Automatically selected
             when ``None`` to keep tile buffers within cache and workspace
             budgets.
-        backend: Execution backend for ``(ia|jb)`` tile contractions and energy
-            accumulation. ``"cpu"`` uses float64 BLAS on CPU. ``"ozaki"`` can
+        backend: The default ``"auto"`` chooses CPU or Ozaki-II after checking
+            active orbitals, tile sizes, energy gaps and available Metal memory.
+            ``"mlx_fp32"`` is opt-in. ``"cpu"`` uses float64 BLAS. ``"ozaki"`` can
             pre-round transformed integrals to fit the modulus budget. Its
             prepacked Metal path rounds each dot once to binary64 and uses a
             double-float GPU reduction. ``"mlx_fp32"`` uses mixed-precision Metal FP32
@@ -84,7 +86,7 @@ class RIMP2Config:
     n_frozen: int = 0
     frozen_core: bool = False
     block_size: int | None = None
-    backend: RIMP2Backend = "cpu"
+    backend: Literal["auto", RIMP2Backend] = "auto"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
@@ -110,10 +112,16 @@ class RIMP2Config:
                 msg = f"block_size must be at least 1, got {blk}"
                 raise ValueError(msg)
             block_size = blk
-        if self.backend not in ("cpu", "ozaki", "mlx_fp32"):
-            msg = f"backend must be 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+        if not isinstance(self.backend, str) or self.backend not in (
+            "auto", "cpu", "ozaki", "mlx_fp32"
+        ):
+            msg = f"backend must be 'auto', 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
             raise ValueError(msg)
-        if self.ozaki_target_prefix not in (16, 18):
+        if (
+            isinstance(self.ozaki_target_prefix, bool)
+            or not isinstance(self.ozaki_target_prefix, (int, np.integer))
+            or self.ozaki_target_prefix not in (16, 18)
+        ):
             msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
             raise ValueError(msg)
         workspace = _require_nonneg_int(self.ozaki_workspace_bytes, "ozaki_workspace_bytes")
@@ -123,6 +131,7 @@ class RIMP2Config:
         object.__setattr__(self, "n_frozen", n_frozen)
         object.__setattr__(self, "block_size", block_size)
         object.__setattr__(self, "ozaki_workspace_bytes", workspace)
+        object.__setattr__(self, "ozaki_target_prefix", int(self.ozaki_target_prefix))
         object.__setattr__(self, "ozaki_min_dim", min_dim)
         object.__setattr__(self, "ozaki_min_ops", min_ops)
 
@@ -139,7 +148,7 @@ class RIMP2Result:
         n_frozen: Number of frozen core occupied orbitals.
         n_occ_active: Number of correlated occupied orbitals.
         n_virt: Number of virtual orbitals.
-        backend_used: Requested backend (``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``).
+        backend_used: Resolved backend (``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from tile contractions.
     """
 
@@ -366,7 +375,7 @@ def _run_rimp2_impl(
             n_frozen=n_frozen,
             n_occ_active=n_occ_active,
             n_virt=n_virt,
-            backend_used=cfg.backend,
+            backend_used="cpu" if cfg.backend == "auto" else cfg.backend,
             gemm_info=(),
         )
 
@@ -386,6 +395,13 @@ def _run_rimp2_impl(
     b_iap_transform_s = time.perf_counter() - t_b
     if profile is not None:
         profile["b_iap_transform_s"] = b_iap_transform_s
+
+    if cfg.backend == "auto":
+        host, block = plan_auto_correlation(
+            cfg, n_aux, ((b_iap, eps_occ, eps_vir),),
+            resident_bytes=resident_factor_bytes(integrals, resolved_b),
+        )
+        cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
 
     if cfg.block_size is None:
         block_size = _select_mp2_block_size(
@@ -547,7 +563,7 @@ def run_rimp2(
             that overrides ``integrals``.
         system: Optional `MolecularSystem` required when
             ``config.frozen_core=True``.
-        config: Optional `RIMP2Config`. Uses default CPU settings when omitted.
+        config: Optional `RIMP2Config`. Uses automatic dispatch when omitted.
 
     Returns:
         Opposite-spin, same-spin, total correlation, and total MP2 energies

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
@@ -18,6 +18,7 @@ from mlx_atomistic.qc._backend import (
     max_width_for_ozaki,
     round_rows_for_ozaki,
 )
+from mlx_atomistic.qc._dispatch import plan_auto_correlation, resident_factor_bytes
 from mlx_atomistic.qc._ump2_metal import (
     _build_spin_b_iap_metal,
     run_rimp2_mlx_fp32,
@@ -108,11 +109,11 @@ class RIUMP2Config:
         allow_unconverged: If ``True``, allow evaluating doubles-only
             semicanonical RI-UMP2 (without a non-Brillouin singles term) on an
             unconverged `UHFResult` for diagnostics. Defaults to ``False``.
-        backend: Execution backend for ``(ia|jb)`` tile contractions and energy
-            accumulation. ``"cpu"`` uses float64 BLAS on CPU, ``"ozaki"`` uses
-            exact Metal 4 Ozaki-II FP64 with fused double-float GPU reduction,
-            and ``"mlx_fp32"`` uses mixed-precision Metal FP32 GEMM with
-            double-float GPU accumulation.
+        backend: The default ``"auto"`` chooses CPU or Ozaki-II for all active
+            spin channels using tile sizes, energy gaps and available Metal memory.
+            ``"cpu"`` uses float64 BLAS. ``"ozaki"`` can pre-round transformed
+            integrals before binary64 dots and double-float GPU reduction.
+            Explicit ``"mlx_fp32"`` uses mixed-precision Metal FP32 GEMM.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
         ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
@@ -123,7 +124,7 @@ class RIUMP2Config:
     frozen_core: bool = False
     block_size: int | None = None
     allow_unconverged: bool = False
-    backend: RIUMP2Backend = "cpu"
+    backend: Literal["auto", RIUMP2Backend] = "auto"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
@@ -143,8 +144,10 @@ class RIUMP2Config:
                 msg = f"block_size must be at least 1, got {blk}"
                 raise ValueError(msg)
             block_size = blk
-        if not isinstance(self.backend, str) or self.backend not in ("cpu", "ozaki", "mlx_fp32"):
-            msg = f"backend must be 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+        if not isinstance(self.backend, str) or self.backend not in (
+            "auto", "cpu", "ozaki", "mlx_fp32"
+        ):
+            msg = f"backend must be 'auto', 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
             raise ValueError(msg)
         if (
             isinstance(self.ozaki_target_prefix, bool)
@@ -184,7 +187,7 @@ class RIUMP2Result:
         n_beta_active: Number of correlated beta occupied orbitals.
         n_virt_alpha: Number of alpha virtual orbitals.
         n_virt_beta: Number of beta virtual orbitals.
-        backend_used: Requested backend (``"cpu"``, ``"ozaki"``, or
+        backend_used: Resolved backend (``"cpu"``, ``"ozaki"``, or
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from GPU tile contractions.
     """
@@ -809,7 +812,7 @@ def run_riump2(
     e_os = 0.0
     gemm_infos: list[GemmInfo] = []
 
-    if cfg.backend == "cpu":
+    if cfg.backend != "mlx_fp32":
         b_iap_a = (
             _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
             if need_alpha_b
@@ -821,6 +824,14 @@ def run_riump2(
             else None
         )
 
+        if cfg.backend == "auto":
+            host, block = plan_auto_correlation(
+                cfg, n_aux, ((b_iap_a, eps_oa, eps_va), (b_iap_b, eps_ob, eps_vb)),
+                resident_bytes=resident_factor_bytes(integrals, resolved_b),
+            )
+            cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
+
+    if cfg.backend == "cpu":
         if b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2:
             blk_a, _ = _select_tile_sizes(
                 n_alpha_active,
@@ -868,17 +879,6 @@ def run_riump2(
             )
     elif cfg.backend == "ozaki":
         assert host is not None
-        b_iap_a = (
-            _build_spin_b_iap(resolved_b, c_occ_a, c_vir_a, symmetrize_chunks=symmetrize_chunks)
-            if need_alpha_b
-            else None
-        )
-        b_iap_b = (
-            _build_spin_b_iap(resolved_b, c_occ_b, c_vir_b, symmetrize_chunks=symmetrize_chunks)
-            if need_beta_b
-            else None
-        )
-
         do_aa = b_iap_a is not None and n_alpha_active >= 2 and n_virt_alpha >= 2
         do_bb = b_iap_b is not None and n_beta_active >= 2 and n_virt_beta >= 2
         do_os = (

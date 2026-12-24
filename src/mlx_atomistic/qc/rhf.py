@@ -3,22 +3,21 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K
-from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
 from mlx_atomistic.qc._backend import (
     QCGemmBackend,
     bounded_qc_allocator,
-    ensure_ozaki_available,
     qc_gemm,
 )
 from mlx_atomistic.qc._diis import PulayDIIS
+from mlx_atomistic.qc._dispatch import plan_exchange
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
@@ -64,7 +63,9 @@ class RHFConfig:
         diis_space: Maximum number of Fock vectors retained by Pulay DIIS.
         diis_start: First iteration at which DIIS extrapolation is applied.
         lindep_ao: Overlap eigenvalue threshold for canonical orthogonalization.
-        backend: GEMM backend for the exchange build, ``"cpu"`` or ``"ozaki"``.
+        backend: Exchange backend. The default ``"auto"`` chooses ``"cpu"`` or
+            ``"ozaki"`` using tolerance, block size and available Metal memory.
+            An explicit backend overrides automatic selection.
             Ozaki-II can round input rows to fit the requested modulus budget
             before computing each dot with a single binary64 rounding.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
@@ -80,7 +81,7 @@ class RHFConfig:
     diis_space: int = 8
     diis_start: int = 1
     lindep_ao: float = 1e-10
-    backend: QCGemmBackend = "cpu"
+    backend: Literal["auto", QCGemmBackend] = "auto"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
@@ -108,10 +109,14 @@ class RHFConfig:
         if not np.isfinite(lindep_ao) or lindep_ao < 0.0:
             msg = f"lindep_ao must be finite and nonnegative, got {lindep_ao!r}"
             raise ValueError(msg)
-        if self.backend not in ("cpu", "ozaki"):
-            msg = f"backend must be 'cpu' or 'ozaki', got {self.backend!r}"
+        if not isinstance(self.backend, str) or self.backend not in ("auto", "cpu", "ozaki"):
+            msg = f"backend must be 'auto', 'cpu' or 'ozaki', got {self.backend!r}"
             raise ValueError(msg)
-        if self.ozaki_target_prefix not in (16, 18):
+        if (
+            isinstance(self.ozaki_target_prefix, bool)
+            or not isinstance(self.ozaki_target_prefix, (int, np.integer))
+            or self.ozaki_target_prefix not in (16, 18)
+        ):
             msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
             raise ValueError(msg)
         workspace = _require_nonneg_int(self.ozaki_workspace_bytes, "ozaki_workspace_bytes")
@@ -126,6 +131,7 @@ class RHFConfig:
         object.__setattr__(self, "diis_start", diis_start)
         object.__setattr__(self, "lindep_ao", lindep_ao)
         object.__setattr__(self, "ozaki_workspace_bytes", workspace)
+        object.__setattr__(self, "ozaki_target_prefix", int(self.ozaki_target_prefix))
         object.__setattr__(self, "ozaki_min_dim", min_dim)
         object.__setattr__(self, "ozaki_min_ops", min_ops)
 
@@ -148,7 +154,7 @@ class RHFResult:
         fock_matrix: Final unextrapolated AO Fock matrix ``(n_ao, n_ao)``.
         n_occ: Number of doubly occupied spatial orbitals.
         n_mo: Number of linearly independent molecular orbitals.
-        backend_used: Requested GEMM backend (``"cpu"`` or ``"ozaki"``).
+        backend_used: Resolved GEMM backend (``"cpu"`` or ``"ozaki"``).
         gemm_info: Recorded GEMM routing metadata from the exchange builds.
         max_diis_error: Maximum absolute entry of the final orbital gradient.
     """
@@ -170,44 +176,6 @@ class RHFResult:
     max_diis_error: float
 
 
-def _select_rhf_p_block(
-    n_ao: int,
-    n_occ: int,
-    n_aux: int,
-    *,
-    backend: QCGemmBackend,
-    workspace: int,
-    target_prefix: Literal[16, 18],
-    recommended_bytes: int | None,
-) -> int:
-    max_k_host = max(1, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao))
-    max_k = min(SLAB_K, max_k_host)
-    upper = max(1, min(n_aux, max_k // max(1, n_occ)))
-    if backend != "ozaki":
-        return upper
-
-    eff_budget = min(workspace, MAX_WORKSPACE)
-    if recommended_bytes is not None:
-        eff_budget = min(eff_budget, recommended_bytes // 10)
-
-    def fits(p_blk: int) -> bool:
-        k = p_blk * n_occ
-        inp = input_usage(n_ao, n_ao, k, False, shared=True).peak_bytes
-        tile = tile_usage(n_ao, n_ao, k, (target_prefix,)).peak_bytes
-        return inp + tile <= eff_budget
-
-    lo, hi = 1, upper
-    best = 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if fits(mid):
-            best = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return best
-
-
 def _build_exchange_half(
     b_tensor: np.ndarray,
     c_occ: np.ndarray,
@@ -217,6 +185,12 @@ def _build_exchange_half(
 ) -> tuple[np.ndarray, list[GemmInfo]]:
     n_aux, n_ao, _ = b_tensor.shape
     n_occ = c_occ.shape[1]
+    # A standalone exchange build may receive an unresolved configuration.
+    # Solver iterations already carry the plan selected before the SCF loop.
+    if config.backend == "auto":
+        backend, (limit,) = plan_exchange(config, n_ao, n_aux, (n_occ,))
+        config = replace(config, backend=backend)
+        p_blk = min(p_blk, limit)
     k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
     infos: list[GemmInfo] = []
     for p0 in range(0, n_aux, p_blk):
@@ -306,7 +280,7 @@ def run_rhf(
 
     Args:
         integrals: Validated `RIIntegrals` container with an even electron count.
-        config: Optional `RHFConfig`. Uses default CPU settings when omitted.
+        config: Optional `RHFConfig`. Uses automatic dispatch when omitted.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix. Uses the core Hamiltonian guess when omitted.
 
@@ -329,12 +303,6 @@ def run_rhf(
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
 
-    host = (
-        ensure_ozaki_available(workspace=cfg.ozaki_workspace_bytes)
-        if cfg.backend == "ozaki"
-        else None
-    )
-
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
     if (
@@ -352,21 +320,18 @@ def run_rhf(
     if n_mo < n_occ:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_occ ({n_occ})"
         raise ValueError(msg)
+    backend, (p_blk,) = plan_exchange(
+        cfg, n_ao, n_aux, (n_occ,), extra_factors=integrals.b_tensor_mp2
+    )
+    automatic = cfg.backend == "auto"
+    if automatic:
+        cfg = replace(cfg, backend=backend)
+
     ortho = s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :]
     h_raw = integrals.kinetic + integrals.nuclear
     h_core = 0.5 * h_raw + 0.5 * h_raw.T
     b_tensor = integrals.b_tensor
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
-
-    p_blk = _select_rhf_p_block(
-        n_ao,
-        n_occ,
-        n_aux,
-        backend=cfg.backend,
-        workspace=cfg.ozaki_workspace_bytes,
-        target_prefix=cfg.ozaki_target_prefix,
-        recommended_bytes=None if host is None else host.recommended_bytes,
-    )
 
     c_occ: np.ndarray | None
     if initial_density is None:
@@ -462,7 +427,7 @@ def run_rhf(
         fock_matrix=fock,
         n_occ=n_occ,
         n_mo=n_mo,
-        backend_used=cfg.backend,
+        backend_used="cpu" if automatic and not gemm_infos else cfg.backend,
         gemm_info=tuple(gemm_infos),
         max_diis_error=max_err,
     )
@@ -487,7 +452,7 @@ def run_ri_rhf(
         basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             the bundled ``jkfit`` pairing for ``basis`` when omitted.
-        config: Optional `RHFConfig`. Uses default CPU settings when omitted.
+        config: Optional `RHFConfig`. Uses automatic dispatch when omitted.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a

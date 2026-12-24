@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import mlx.core as mx
@@ -12,14 +12,12 @@ import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
-from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K
-from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
 from mlx_atomistic.qc._backend import (
     bounded_qc_allocator,
-    ensure_metal_fp32_available,
-    ensure_ozaki_available,
     qc_gemm,
 )
+from mlx_atomistic.qc._dispatch import plan_exchange
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
@@ -138,9 +136,10 @@ class UHFConfig:
         mix_homo_lumo: If ``True``, break alpha/beta spin symmetry on the
             default initial guess by mixing HOMO and LUMO orbitals in opposite
             directions for alpha and beta spins.
-        backend: Execution backend for two-electron Fock builds: ``"cpu"`` uses
-            float64 BLAS on CPU, ``"ozaki"`` routes MO exchange builds through
-            exact Metal 4 Ozaki-II FP64 GEMMs, and ``"mlx_fp32"`` evaluates
+        backend: The default ``"auto"`` chooses CPU or Ozaki-II exchange for
+            both spins using tolerance, block size and available Metal memory.
+            ``"cpu"`` uses float64 BLAS. ``"ozaki"`` can pre-round input rows
+            before the binary64 dot products. Explicit ``"mlx_fp32"`` evaluates
             Coulomb and spin exchange on Metal GPU in exact IEEE-754 float32
             with host float64 accumulation.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
@@ -159,7 +158,7 @@ class UHFConfig:
     level_shift: float = 0.0
     lindep_ao: float = 1e-10
     mix_homo_lumo: bool = False
-    backend: UHFBackend = "cpu"
+    backend: Literal["auto", UHFBackend] = "auto"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
@@ -182,8 +181,10 @@ class UHFConfig:
         level_shift = _require_nonneg_float(self.level_shift, "level_shift")
         lindep_ao = _require_nonneg_float(self.lindep_ao, "lindep_ao")
         mix_homo_lumo = _require_bool(self.mix_homo_lumo, "mix_homo_lumo")
-        if not isinstance(self.backend, str) or self.backend not in ("cpu", "ozaki", "mlx_fp32"):
-            msg = f"backend must be 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+        if not isinstance(self.backend, str) or self.backend not in (
+            "auto", "cpu", "ozaki", "mlx_fp32"
+        ):
+            msg = f"backend must be 'auto', 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
             raise ValueError(msg)
         if (
             isinstance(self.ozaki_target_prefix, bool)
@@ -245,7 +246,7 @@ class UHFResult:
         spin_contamination: Difference ``<S^2> - Sz * (Sz + 1)``.
         multiplicity: Effective spin multiplicity ``sqrt(1 + 4 * <S^2>)``.
         max_diis_error: Final maximum absolute orthonormal commutator entry.
-        backend_used: Requested execution backend (``"cpu"``, ``"ozaki"``, or
+        backend_used: Resolved execution backend (``"cpu"``, ``"ozaki"``, or
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from GPU-dispatched Fock
             builds.
@@ -702,46 +703,6 @@ def _diagonalize_spin_fock(
         density = np.zeros((n_ao, n_ao), dtype=np.float64)
         p_orth = np.zeros((n_mo, n_mo), dtype=np.float64)
     return eps, mo_coeff, c_occ, density, p_orth, c_orth_occ
-
-
-def _select_uhf_p_block(
-    n_ao: int,
-    n_occ: int,
-    n_aux: int,
-    *,
-    backend: UHFBackend,
-    workspace: int,
-    target_prefix: Literal[16, 18],
-    recommended_bytes: int | None,
-) -> int:
-    if n_occ == 0:
-        return 1
-    max_k_host = max(1, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao))
-    max_k = min(SLAB_K, max_k_host)
-    upper = max(1, min(n_aux, max_k // max(1, n_occ)))
-    if backend != "ozaki":
-        return upper
-
-    eff_budget = min(workspace, MAX_WORKSPACE)
-    if recommended_bytes is not None:
-        eff_budget = min(eff_budget, recommended_bytes // 10)
-
-    def fits(p_blk: int) -> bool:
-        k = p_blk * n_occ
-        inp = input_usage(n_ao, n_ao, k, False, shared=True).peak_bytes
-        tile = tile_usage(n_ao, n_ao, k, (target_prefix,)).peak_bytes
-        return inp + tile <= eff_budget
-
-    lo, hi = 1, upper
-    best = 1
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        if fits(mid):
-            best = mid
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return best
 
 
 def _build_spin_exchange_from_mo_ozaki(
@@ -1561,12 +1522,6 @@ def run_uhf(
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
 
-    host = None
-    if cfg.backend == "ozaki":
-        host = ensure_ozaki_available(workspace=cfg.ozaki_workspace_bytes)
-    elif cfg.backend == "mlx_fp32":
-        ensure_metal_fp32_available()
-
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
     if (
@@ -1584,6 +1539,13 @@ def run_uhf(
     if n_mo < n_alpha:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
         raise ValueError(msg)
+    backend, (p_blk_a, p_blk_b) = plan_exchange(
+        cfg, n_ao, n_aux, (n_alpha, n_beta), extra_factors=integrals.b_tensor_mp2
+    )
+    automatic = cfg.backend == "auto"
+    if automatic:
+        cfg = replace(cfg, backend=backend)
+
     ortho = np.ascontiguousarray(
         s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
         dtype=np.float64,
@@ -1593,25 +1555,6 @@ def run_uhf(
     b_tensor = integrals.b_tensor
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
-
-    p_blk_a = _select_uhf_p_block(
-        n_ao,
-        n_alpha,
-        n_aux,
-        backend=cfg.backend,
-        workspace=cfg.ozaki_workspace_bytes,
-        target_prefix=cfg.ozaki_target_prefix,
-        recommended_bytes=None if host is None else host.recommended_bytes,
-    )
-    p_blk_b = _select_uhf_p_block(
-        n_ao,
-        n_beta,
-        n_aux,
-        backend=cfg.backend,
-        workspace=cfg.ozaki_workspace_bytes,
-        target_prefix=cfg.ozaki_target_prefix,
-        recommended_bytes=None if host is None else host.recommended_bytes,
-    )
 
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
@@ -1897,7 +1840,7 @@ def run_uhf(
         spin_contamination=spin_contamination,
         multiplicity=multiplicity,
         max_diis_error=max_err,
-        backend_used=cfg.backend,
+        backend_used="cpu" if automatic and not gemm_infos else cfg.backend,
         gemm_info=tuple(gemm_infos),
     )
 

@@ -203,6 +203,54 @@ Different summation orders can give different binary64 answers in NumPy
 BLAS. Use exact or analytic answers to decide rounding correctness and keep
 reference checks outside the timed region of performance benchmarks.
 
+### Checking automatic QC dispatch
+
+`RHFConfig`, `UHFConfig`, `RIMP2Config` and `RIUMP2Config` default to
+`backend="auto"`. Inspect `result.backend_used` for the resolved backend and
+`result.gemm_info` for individual contractions. Set `backend="cpu"` for
+reproducible CPU runs or `backend="ozaki"` to request Ozaki-II explicitly.
+The latter still checks the hardware and can use BLAS for small products.
+Where supported, `mlx_fp32` requires an explicit request.
+
+Automatic dispatch plans exchange once before the self-consistent field
+loop. For correlation it uses the active orbitals after freezing and the
+transformed factors before any row rounding. Both plans respect
+`MLX_ATOMISTIC_DEVICE=cpu`, the current device, the configured workspace
+and a unified memory estimate that includes MLX active and cached bytes
+and the resident integral factors. No solver times both backends or runs
+a second solve to check parity. Execution errors propagate.
+
+For MP2, every active spin and tail tile must fit the prepacked Metal
+path. The double-float reduction has a narrower exponent range than
+binary64. The automatic policy keeps small relative orbital gaps and
+extreme input scales on CPU. These checks cannot guarantee an absolute
+error bound on every correlation energy.
+
+The following tests use synthetic inputs and require no reference engine.
+Two nonzero transitions with gaps of 4 and 2 Hartree give analytic
+same-spin and opposite-spin energies (`project-derived`). The integration
+test checks the default Metal route against those values within `1e-12`
+Hartree without a second correlation solve.
+
+```bash
+uv run --locked python -m pytest tests/test_qc_auto.py -m "not gpu"
+uv run --locked python -m pytest tests/test_qc_auto.py --run-gpu -m gpu -ra
+```
+
+To recalibrate the policy, run the paired benchmark on an idle machine.
+It times exchange Gram products including row rounding, one full RHF or
+UHF iteration, and complete correlation solves including the orbital
+transformation. A single iteration measures the exchange decision without
+claiming convergence. The first round warms each path. Six measured rounds
+cover all permutations of CPU, Ozaki-II and automatic solver dispatch.
+The standalone Gram timings compare the two explicit routes. Compare
+median times, actual routes and numerical differences before changing a
+threshold. Omit `--crossover` for the larger synthetic cases.
+
+```bash
+uv run --locked python scripts/benchmark_qc_dispatch.py --repeats 6 --crossover
+```
+
 ### Checking buffer reuse
 
 The Metal tests in `tests/test_ozaki_metal.py` check shared memory and
