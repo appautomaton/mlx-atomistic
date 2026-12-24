@@ -372,24 +372,62 @@ def test_invariance_extensivity_lindep_noncanonical_chunked_and_convergence_aids
     assert abs(ump2_chunk.beta_beta_energy - ump2_oh.beta_beta_energy) <= 1e-14
     assert abs(ump2_chunk.opposite_spin_energy - ump2_oh.opposite_spin_energy) <= 1e-14
 
-    # 5. Exact block-diagonal size-extensivity on two non-interacting OH radicals (triplet).
+    # 5. Exact block-diagonal size-extensivity on two non-interacting doublets (triplet).
+    def _block_diag_dimer(ri_mono: RIIntegrals) -> RIIntegrals:
+        n_ao_m, n_aux_m = ri_mono.n_ao, ri_mono.n_aux
+        zeros_ao = np.zeros((n_ao_m, n_ao_m), dtype=np.float64)
+        b_pair = np.zeros((2 * n_aux_m, 2 * n_ao_m, 2 * n_ao_m), dtype=np.float64)
+        b_pair[:n_aux_m, :n_ao_m, :n_ao_m] = ri_mono.b_tensor
+        b_pair[n_aux_m:, n_ao_m:, n_ao_m:] = ri_mono.b_tensor
+        return RIIntegrals(
+            overlap=np.block([[ri_mono.overlap, zeros_ao], [zeros_ao, ri_mono.overlap]]),
+            kinetic=np.block([[ri_mono.kinetic, zeros_ao], [zeros_ao, ri_mono.kinetic]]),
+            nuclear=np.block([[ri_mono.nuclear, zeros_ao], [zeros_ao, ri_mono.nuclear]]),
+            b_tensor=b_pair,
+            nuclear_repulsion_energy=2.0 * ri_mono.nuclear_repulsion_energy,
+            n_electrons=2 * ri_mono.n_electrons,
+        )
+
+    # 5a. Unseeded dimer on bent NH2 (^2 B1), which has a non-degenerate SOMO so
+    # both monomer subspaces stay uniquely occupied under any LAPACK tie-breaking.
+    half_angle = np.deg2rad(103.3 / 2.0)
+    r_nh = 1.024
+    nh2 = MolecularSystem.from_positions(
+        ["N", "H", "H"],
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, r_nh * np.sin(half_angle), r_nh * np.cos(half_angle)],
+            [0.0, -r_nh * np.sin(half_angle), r_nh * np.cos(half_angle)],
+        ],
+        unit="angstrom",
+        spin=1,
+    )
+    ri_nh2 = build_ri_integrals(nh2, "sto-3g", aux_basis="def2-svp-jkfit")
+    uhf_nh2 = run_uhf(ri_nh2, spin=1, config=_TIGHT_UHF_CFG)
+    ump2_nh2 = run_riump2(uhf_nh2, ri_nh2, system=nh2, config=RIUMP2Config(frozen_core=True))
+    ri_nh2_dim = _block_diag_dimer(ri_nh2)
+    uhf_nh2_dim = run_uhf(ri_nh2_dim, spin=2, config=_TIGHT_UHF_CFG)
+    ump2_nh2_dim = run_riump2(uhf_nh2_dim, ri_nh2_dim, config=RIUMP2Config(n_frozen=2))
+    assert uhf_nh2.converged and uhf_nh2_dim.converged
+    assert abs(uhf_nh2_dim.total_energy - 2.0 * uhf_nh2.total_energy) <= 1e-12
+    assert abs(uhf_nh2_dim.spin_contamination - 2.0 * uhf_nh2.spin_contamination) <= 1e-12
+    assert abs(ump2_nh2_dim.correlation_energy - 2.0 * ump2_nh2.correlation_energy) <= 1e-12
+
+    # 5b. Degenerate OH (^2 Pi) dimer seeded with the block-diagonal monomer density
+    # so the 4-fold pi frontier degeneracy resolves deterministically across BLAS builds.
     ri_oh_min = build_ri_integrals(oh, "sto-3g", aux_basis="def2-svp-jkfit")
     uhf_m = run_uhf(ri_oh_min, spin=1, config=_TIGHT_UHF_CFG)
     ump2_m = run_riump2(uhf_m, ri_oh_min, system=oh, config=RIUMP2Config(frozen_core=True))
     na, n_aux = ri_oh_min.n_ao, ri_oh_min.n_aux
-    z_ao = np.zeros((na, na), dtype=np.float64)
-    b_dim = np.zeros((2 * n_aux, 2 * na, 2 * na), dtype=np.float64)
-    b_dim[:n_aux, :na, :na] = ri_oh_min.b_tensor
-    b_dim[n_aux:, na:, na:] = ri_oh_min.b_tensor
-    ri_dim = RIIntegrals(
-        overlap=np.block([[ri_oh_min.overlap, z_ao], [z_ao, ri_oh_min.overlap]]),
-        kinetic=np.block([[ri_oh_min.kinetic, z_ao], [z_ao, ri_oh_min.kinetic]]),
-        nuclear=np.block([[ri_oh_min.nuclear, z_ao], [z_ao, ri_oh_min.nuclear]]),
-        b_tensor=b_dim,
-        nuclear_repulsion_energy=2.0 * ri_oh_min.nuclear_repulsion_energy,
-        n_electrons=2 * ri_oh_min.n_electrons,
+    ri_dim = _block_diag_dimer(ri_oh_min)
+    p_a_dim = scipy.linalg.block_diag(uhf_m.density_matrix_alpha, uhf_m.density_matrix_alpha)
+    p_b_dim = scipy.linalg.block_diag(uhf_m.density_matrix_beta, uhf_m.density_matrix_beta)
+    uhf_dim = run_uhf(
+        ri_dim,
+        spin=2,
+        initial_density=(p_a_dim, p_b_dim),
+        config=_TIGHT_UHF_CFG,
     )
-    uhf_dim = run_uhf(ri_dim, spin=2, config=_TIGHT_UHF_CFG)
     ump2_dim = run_riump2(uhf_dim, ri_dim, config=RIUMP2Config(n_frozen=2))
     assert uhf_dim.converged
     assert abs(uhf_dim.total_energy - 2.0 * uhf_m.total_energy) <= 1e-12
