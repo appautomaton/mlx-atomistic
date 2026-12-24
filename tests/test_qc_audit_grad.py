@@ -109,6 +109,8 @@ def _build_schwarz_screened_ri(
     aux_basis_name: str,
     *,
     schwarz_tol: float,
+    eri_precision: str = "fp32",
+    eri_schwarz_tol: float | None = None,
 ) -> RIIntegrals:
     """Build exact float64 RI integrals masked by the canonical Schwarz rule."""
 
@@ -131,7 +133,8 @@ def _build_schwarz_screened_ri(
         b_tensor=b_tensor,
         nuclear_repulsion_energy=system.nuclear_repulsion_energy,
         n_electrons=system.n_electrons,
-        eri_precision="fp32",
+        eri_precision=eri_precision,  # type: ignore[arg-type]
+        eri_schwarz_tol=schwarz_tol if eri_schwarz_tol is None else eri_schwarz_tol,
     )
 
 
@@ -968,4 +971,382 @@ def test_p1b_swapped_frame_and_mismatched_integrals_rejected_in_gradients() -> N
             rhf_result=rhf_b,
             backend="cpu",
         )
+
+
+def test_p1e_g4_screened_scf_without_integrals_and_mismatch_rejection() -> None:
+    """Verify screened SCF passed with integrals=None matches FD and rejects conflicts."""
+
+    r0 = 1.4
+    h = 1e-4
+    s_tol = 4.0
+
+    def make_h2(r_bohr: float) -> tuple[MolecularSystem, RIIntegrals]:
+        sys = MolecularSystem.from_positions(
+            ["H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r_bohr]], dtype=np.float64),
+            unit="bohr",
+        )
+        return sys, _build_schwarz_screened_ri(
+            sys,
+            "sto-3g",
+            "sto-3g",
+            schwarz_tol=s_tol,
+            eri_precision="fp64",
+            eri_schwarz_tol=s_tol,
+        )
+
+    sys0, ri0 = make_h2(r0)
+    _, ri_p = make_h2(r0 + h)
+    _, ri_m = make_h2(r0 - h)
+
+    rhf0 = run_rhf(ri0, config=_TIGHT_RHF_CFG)
+    uhf0 = run_uhf(ri0, spin=0, config=_TIGHT_UHF_CFG)
+    assert rhf0.eri_schwarz_tol == pytest.approx(s_tol)
+    assert uhf0.eri_schwarz_tol == pytest.approx(s_tol)
+
+    fd_rhf = (
+        run_rhf(ri_p, config=_TIGHT_RHF_CFG).total_energy
+        - run_rhf(ri_m, config=_TIGHT_RHF_CFG).total_energy
+    ) / (2.0 * h)
+    assert abs(fd_rhf - 0.1934419468) < 1e-6
+
+    # RHF gradient without integrals= masks local B and derivatives at 4.0 even on CPU.
+    g_rhf_no_int = run_rhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        rhf_result=rhf0,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    assert abs(g_rhf_no_int.gradient[1, 2] - fd_rhf) < 1e-7
+
+    # UHF, RI-MP2, RI-UMP2, and RI-CIS gradients without integrals= also match screened FD.
+    g_uhf_no_int = run_uhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        uhf_result=uhf0,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    assert abs(g_uhf_no_int.gradient[1, 2] - fd_rhf) < 1e-7
+
+    fd_mp2 = (
+        run_rimp2(run_rhf(ri_p, config=_TIGHT_RHF_CFG), ri_p).total_energy
+        - run_rimp2(run_rhf(ri_m, config=_TIGHT_RHF_CFG), ri_m).total_energy
+    ) / (2.0 * h)
+    g_mp2_no_int = run_rimp2_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        rhf_result=rhf0,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    assert abs(g_mp2_no_int.gradient[1, 2] - fd_mp2) < 1e-7
+
+    g_ump2_no_int = run_riump2_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        uhf_result=uhf0,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    assert abs(g_ump2_no_int.gradient[1, 2] - fd_mp2) < 1e-7
+
+    rhf_p = run_rhf(ri_p, config=_TIGHT_RHF_CFG)
+    rhf_m = run_rhf(ri_m, config=_TIGHT_RHF_CFG)
+    fd_cis = (
+        (rhf_p.total_energy + float(run_ri_cis(rhf_p, ri_p, n_roots=1).excitation_energies[0]))
+        - (rhf_m.total_energy + float(run_ri_cis(rhf_m, ri_m, n_roots=1).excitation_energies[0]))
+    ) / (2.0 * h)
+    g_cis_no_int = run_ri_cis_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        state_index=1,
+        spin_state="singlet",
+        rhf_result=rhf0,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    assert abs(g_cis_no_int.gradient[1, 2] - fd_cis) < 1e-7
+
+    # Conflicting explicit schwarz_tol must fail closed with ValueError.
+    for bad_tol in (0.0, 1.0, 1e-12):
+        with pytest.raises(ValueError, match="eri_schwarz_tol"):
+            run_rhf_gradient(
+                sys0,
+                "sto-3g",
+                aux_basis="sto-3g",
+                rhf_result=rhf0,
+                schwarz_tol=bad_tol,
+                backend="cpu",
+            )
+        with pytest.raises(ValueError, match="eri_schwarz_tol"):
+            run_uhf_gradient(
+                sys0,
+                "sto-3g",
+                aux_basis="sto-3g",
+                uhf_result=uhf0,
+                schwarz_tol=bad_tol,
+                backend="cpu",
+            )
+        with pytest.raises(ValueError, match="eri_schwarz_tol"):
+            run_ri_cis_gradient(
+                sys0,
+                "sto-3g",
+                aux_basis="sto-3g",
+                state_index=1,
+                rhf_result=rhf0,
+                schwarz_tol=bad_tol,
+                backend="cpu",
+            )
+
+    # Screened integrals with conflicting explicit schwarz_tol or unscreened SCF must reject.
+    ri_unscreened = build_ri_integrals(sys0, "sto-3g", aux_basis="sto-3g", eri_backend="cpu")
+    rhf_unscreened = run_rhf(ri_unscreened, config=_TIGHT_RHF_CFG)
+    with pytest.raises(ValueError, match="eri_schwarz_tol"):
+        run_rhf_gradient(
+            sys0,
+            "sto-3g",
+            aux_basis="sto-3g",
+            integrals=ri0,
+            schwarz_tol=1.0,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="eri_schwarz_tol"):
+        run_rhf_gradient(
+            sys0,
+            "sto-3g",
+            aux_basis="sto-3g",
+            integrals=ri0,
+            rhf_result=rhf_unscreened,
+            backend="cpu",
+        )
+
+
+def test_p1e_g4_all_screened_zero_b_passes_gauge_and_matches_fd() -> None:
+    """Verify all-screened schwarz_tol=1e30 (B==0, eri_precision='fp64') works end-to-end."""
+
+    r0 = 1.4
+    h = 1e-4
+    s_tol = 1e30
+
+    def make_zero_b(r_bohr: float) -> tuple[MolecularSystem, RIIntegrals]:
+        sys = MolecularSystem.from_positions(
+            ["H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r_bohr]], dtype=np.float64),
+            unit="bohr",
+        )
+        ri = _build_schwarz_screened_ri(
+            sys,
+            "sto-3g",
+            "sto-3g",
+            schwarz_tol=s_tol,
+            eri_precision="fp64",
+            eri_schwarz_tol=s_tol,
+        )
+        assert float(np.max(np.abs(ri.b_tensor))) == 0.0
+        assert ri.eri_precision == "fp64"
+        assert ri.eri_schwarz_tol == pytest.approx(s_tol)
+        return sys, ri
+
+    sys0, ri0 = make_zero_b(r0)
+    _, ri_p = make_zero_b(r0 + h)
+    _, ri_m = make_zero_b(r0 - h)
+
+    rhf0 = run_rhf(ri0, config=_TIGHT_RHF_CFG)
+    uhf0 = run_uhf(ri0, spin=0, config=_TIGHT_UHF_CFG)
+    fd_zero = (
+        run_rhf(ri_p, config=_TIGHT_RHF_CFG).total_energy
+        - run_rhf(ri_m, config=_TIGHT_RHF_CFG).total_energy
+    ) / (2.0 * h)
+
+    # 1. With integrals= supplied (passes gauge check cleanly despite eri_precision='fp64').
+    g_with_int = run_rhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        integrals=ri0,
+        rhf_result=rhf0,
+        backend="cpu",
+    )
+    assert abs(g_with_int.gradient[1, 2] - fd_zero) < 1e-7
+    np.testing.assert_allclose(g_with_int.two_electron_gradient, np.zeros((2, 3)), atol=1e-15)
+
+    # 2. With rhf_result= and integrals=None (both explicit schwarz_tol=1e30 and omitted).
+    g_no_int_exp = run_rhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        rhf_result=rhf0,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    g_no_int_imp = run_rhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        rhf_result=rhf0,
+        backend="cpu",
+    )
+    assert abs(g_no_int_exp.gradient[1, 2] - fd_zero) < 1e-7
+    assert abs(g_no_int_imp.gradient[1, 2] - fd_zero) < 1e-7
+
+    # 3. UHF and RI-CIS all-screened zero-B gradients also pass gauge and match FD.
+    g_uhf_zero = run_uhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        integrals=ri0,
+        uhf_result=uhf0,
+        backend="cpu",
+    )
+    assert abs(g_uhf_zero.gradient[1, 2] - fd_zero) < 1e-7
+
+    rhf_p = run_rhf(ri_p, config=_TIGHT_RHF_CFG)
+    rhf_m = run_rhf(ri_m, config=_TIGHT_RHF_CFG)
+    fd_cis_zero = (
+        (rhf_p.total_energy + float(run_ri_cis(rhf_p, ri_p, n_roots=1).excitation_energies[0]))
+        - (rhf_m.total_energy + float(run_ri_cis(rhf_m, ri_m, n_roots=1).excitation_energies[0]))
+    ) / (2.0 * h)
+    g_cis_zero = run_ri_cis_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        state_index=1,
+        integrals=ri0,
+        rhf_result=rhf0,
+        backend="cpu",
+    )
+    assert abs(g_cis_zero.gradient[1, 2] - fd_cis_zero) < 1e-7
+
+
+def test_p1e_g4_steep_fallback_and_split_aux_independent_schwarz() -> None:
+    """Verify #18 steep-exponent fallback (fp64 + schwarz) and split-aux reverse mismatch."""
+
+    r0 = 1.4
+    h = 1e-4
+
+    # 1. #18 steep-exponent repro: H2 STO-3G + extra exp=2e15 s-shell (n_ao=3), aux=STO-3G,
+    # tagged eri_precision="fp64" and eri_schwarz_tol=4.0.
+    def make_steep_h2(r_bohr: float) -> tuple[MolecularSystem, BasisSet, BasisSet, RIIntegrals]:
+        sys = MolecularSystem.from_positions(
+            ["H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r_bohr]], dtype=np.float64),
+            unit="bohr",
+        )
+        base_orb = load_basis(sys, "sto-3g")
+        orb = BasisSet(
+            name="sto-3g-steep",
+            role="orbital",
+            spherical=True,
+            shells=(
+                *base_orb.shells,
+                BasisShell(
+                    0,
+                    sys.positions_bohr[0],
+                    0,
+                    np.array([2.0e15], dtype=np.float64),
+                    np.array([1.0], dtype=np.float64),
+                    spherical=True,
+                ),
+            ),
+            n_ao=base_orb.n_ao + 1,
+            max_l=0,
+        )
+        aux = load_basis(sys, "sto-3g")
+        e3 = apply_eri_3c_schwarz_mask(
+            compute_eri_3c_tensor(orb, aux), orb, aux, schwarz_tol=4.0
+        )
+        b_ten = build_ri_b_tensor(compute_eri_2c_matrix(aux), e3)
+        ri = RIIntegrals(
+            overlap=compute_overlap_matrix(orb),
+            kinetic=compute_kinetic_matrix(orb),
+            nuclear=compute_nuclear_matrix(sys.atomic_numbers, sys.positions_bohr, orb),
+            b_tensor=b_ten,
+            nuclear_repulsion_energy=sys.nuclear_repulsion_energy,
+            n_electrons=sys.n_electrons,
+            eri_precision="fp64",
+            eri_schwarz_tol=4.0,
+        )
+        return sys, orb, aux, ri
+
+    sys0, orb0, aux0, ri0 = make_steep_h2(r0)
+    _, _, _, ri_p = make_steep_h2(r0 + h)
+    _, _, _, ri_m = make_steep_h2(r0 - h)
+    fd_steep = (
+        run_rhf(ri_p, config=_TIGHT_RHF_CFG).total_energy
+        - run_rhf(ri_m, config=_TIGHT_RHF_CFG).total_energy
+    ) / (2.0 * h)
+    g_steep = run_rhf_gradient(
+        sys0,
+        orb0,
+        aux_basis=aux0,
+        integrals=ri0,
+        rhf_config=_TIGHT_RHF_CFG,
+        schwarz_tol=4.0,
+        backend="cpu",
+    )
+    assert abs(g_steep.gradient[1, 2] - fd_steep) < 1e-7
+
+    # 2. #18 split-aux independent SCF vs MP2 Schwarz thresholds (both directions).
+    for scf_tol, mp2_tol in ((4.0, 0.0), (0.0, 0.7)):
+        def make_split_ri(
+            r_bohr: float,
+            s_scf: float = scf_tol,
+            s_mp2: float = mp2_tol,
+        ) -> tuple[MolecularSystem, RIIntegrals]:
+            sys = MolecularSystem.from_positions(
+                ["H", "H"],
+                np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r_bohr]], dtype=np.float64),
+                unit="bohr",
+            )
+            orb = load_basis(sys, "sto-3g")
+            aux_scf = load_basis(sys, "sto-3g")
+            aux_mp2 = load_basis(sys, "def2-svp-jkfit")
+            e3_scf = compute_eri_3c_tensor(orb, aux_scf)
+            if s_scf > 0.0:
+                apply_eri_3c_schwarz_mask(e3_scf, orb, aux_scf, schwarz_tol=s_scf, in_place=True)
+            e3_mp2 = compute_eri_3c_tensor(orb, aux_mp2)
+            if s_mp2 > 0.0:
+                apply_eri_3c_schwarz_mask(e3_mp2, orb, aux_mp2, schwarz_tol=s_mp2, in_place=True)
+            b_scf = build_ri_b_tensor(compute_eri_2c_matrix(aux_scf), e3_scf)
+            b_mp2 = build_ri_b_tensor(compute_eri_2c_matrix(aux_mp2), e3_mp2)
+            ri = RIIntegrals(
+                overlap=compute_overlap_matrix(orb),
+                kinetic=compute_kinetic_matrix(orb),
+                nuclear=compute_nuclear_matrix(sys.atomic_numbers, sys.positions_bohr, orb),
+                b_tensor=b_scf,
+                b_tensor_mp2=b_mp2,
+                nuclear_repulsion_energy=sys.nuclear_repulsion_energy,
+                n_electrons=sys.n_electrons,
+                eri_precision="fp32",
+                eri_schwarz_tol=s_scf,
+                eri_schwarz_tol_mp2=s_mp2,
+            )
+            return sys, ri
+
+        s0, sp_ri0 = make_split_ri(r0)
+        _, sp_rip = make_split_ri(r0 + h)
+        _, sp_rim = make_split_ri(r0 - h)
+        fd_split = (
+            run_rimp2(run_rhf(sp_rip, config=_TIGHT_RHF_CFG), sp_rip).total_energy
+            - run_rimp2(run_rhf(sp_rim, config=_TIGHT_RHF_CFG), sp_rim).total_energy
+        ) / (2.0 * h)
+        g_split = run_rimp2_gradient(
+            s0,
+            "sto-3g",
+            aux_basis="sto-3g",
+            aux_basis_mp2="def2-svp-jkfit",
+            integrals=sp_ri0,
+            rhf_config=_TIGHT_RHF_CFG,
+            backend="cpu",
+        )
+        assert g_split.cphf_converged
+        assert abs(g_split.gradient[1, 2] - fd_split) < 1e-7
+
 

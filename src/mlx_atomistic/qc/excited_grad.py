@@ -69,7 +69,6 @@ from mlx_atomistic.qc.grad import (
     _build_rhf_2e_densities,
     _contract_eri_3c_gradient_with_schwarz,
     _energy_scale_from_hartree,
-    _eri_3c_schwarz_active,
     _factorize_metric_2c,
     _freeze_grad_array,
     _make_local_ri_integrals,
@@ -77,10 +76,12 @@ from mlx_atomistic.qc.grad import (
     _merge_eri_precision_request,
     _merge_grad_backend_request,
     _merge_schwarz_tol,
+    _merge_schwarz_tol_with_explicit,
     _MetricFactor,
     _require_finite_real_scalar,
     _resolve_bases_for_gradient,
     _resolve_grad_eri_options,
+    _resolve_scf_schwarz_state,
     _ri_jk_response,
     _solve_cphf_zvector,
     _validate_point_charges_for_integrals,
@@ -298,6 +299,7 @@ def _validate_rhf_for_cis_grad(
     aux_basis: BasisSet | None = None,
     point_charges: PointChargeField | None = None,
     integrals: RIIntegrals | None = None,
+    expected_schwarz_tol: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not isinstance(rhf_result, RHFResult):
         msg = f"rhf_result must be an RHFResult, got {type(rhf_result).__name__}"
@@ -361,6 +363,7 @@ def _validate_rhf_for_cis_grad(
         check_embedding=True,
         integrals=integrals,
         check_aux_basis=aux_basis is not None,
+        expected_schwarz_tol=expected_schwarz_tol,
     )
     return mo_coeff, eps_mo, _symmetrize_matrix(fock_rhf)
 
@@ -612,7 +615,9 @@ def run_ri_cis_gradient(
         raise ValueError(msg)
     g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
     backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
-    schwarz_val = _merge_schwarz_tol(schwarz_tol, g_cfg.schwarz_tol)
+    schwarz_val, schwarz_explicit = _merge_schwarz_tol_with_explicit(
+        schwarz_tol, g_cfg.schwarz_tol
+    )
     eri_precision_req = _merge_eri_precision_request(eri_precision, g_cfg.eri_precision)
     eri_backend_req = _merge_eri_backend_request(eri_backend, g_cfg.eri_backend)
 
@@ -641,14 +646,17 @@ def run_ri_cis_gradient(
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
-    scf_schwarz_active = _eri_3c_schwarz_active(
+    scf_schwarz_tol, exp_int_schwarz_tol, exp_scf_schwarz_tol = _resolve_scf_schwarz_state(
         orb_basis,
         scf_aux,
-        schwarz_tol=schwarz_val,
-        eri_precision=actual_eri_precision if integrals is None else integrals.eri_precision,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
         eri_backend=eri_backend_eff,
-        prebuilt=integrals is not None,
+        integrals=integrals,
+        scf_result=rhf_result,
     )
+    scf_schwarz_active = scf_schwarz_tol > 0.0
 
     pc_field = _coerce_point_charge_field(point_charges)
     pc_field = _validate_point_charges_for_integrals(pc_field, integrals)
@@ -673,6 +681,14 @@ def run_ri_cis_gradient(
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
+        if scf_schwarz_active:
+            apply_eri_3c_schwarz_mask(
+                eri_3c_scf_raw,
+                orb_basis,
+                scf_aux,
+                schwarz_tol=scf_schwarz_tol,
+                in_place=True,
+            )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -698,6 +714,7 @@ def run_ri_cis_gradient(
             nuclear_repulsion_energy=expected_e_nuc,
             point_charges=pc_field,
             eri_precision=actual_eri_precision,
+            eri_schwarz_tol=scf_schwarz_tol,
         )
     else:
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
@@ -720,7 +737,7 @@ def run_ri_cis_gradient(
             screen_tol=screen_tol,
             name="b_tensor",
             eri_precision=integrals.eri_precision,
-            schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+            schwarz_tol=scf_schwarz_tol,
         )
         validate_integrals_identity(
             integrals,
@@ -728,6 +745,7 @@ def run_ri_cis_gradient(
             basis=orb_basis,
             aux_basis=scf_aux,
             point_charges=pc_field,
+            expected_schwarz_tol=exp_int_schwarz_tol,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -735,16 +753,16 @@ def run_ri_cis_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
-            if scf_schwarz_active and eri_backend_eff != "metal":
+            if scf_schwarz_active:
                 apply_eri_3c_schwarz_mask(
                     eri_3c_scf_raw,
                     orb_basis,
                     scf_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=scf_schwarz_tol,
                     in_place=True,
                 )
         ints_work = integrals
@@ -770,6 +788,7 @@ def run_ri_cis_gradient(
         aux_basis=scf_aux,
         point_charges=pc_field,
         integrals=integrals,
+        expected_schwarz_tol=exp_scf_schwarz_tol,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
@@ -918,7 +937,7 @@ def run_ri_cis_gradient(
         scf_aux,
         gamma_3c_rhf,
         pair_screen_tol=screen_tol,
-        schwarz_tol=schwarz_val,
+        schwarz_tol=scf_schwarz_tol,
         apply_schwarz=scf_schwarz_active,
         n_atoms=system.n_atoms,
         backend=resolved_backend,
@@ -1051,7 +1070,7 @@ def run_ri_cis_gradient(
         scf_aux,
         gamma_3c_cis,
         pair_screen_tol=screen_tol,
-        schwarz_tol=schwarz_val,
+        schwarz_tol=scf_schwarz_tol,
         apply_schwarz=scf_schwarz_active,
         n_atoms=system.n_atoms,
         backend=resolved_backend,

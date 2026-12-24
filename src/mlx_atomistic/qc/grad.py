@@ -264,10 +264,10 @@ def _validate_optional_nonneg_real(
     return _validate_nonneg_real(value, name)
 
 
-def _merge_schwarz_tol(
+def _merge_schwarz_tol_with_explicit(
     schwarz_tol: object,
     config_schwarz_tol: float | None,
-) -> float:
+) -> tuple[float, bool]:
     req = _validate_optional_nonneg_real(schwarz_tol, "schwarz_tol")
     cfg = _validate_optional_nonneg_real(config_schwarz_tol, "grad_config.schwarz_tol")
     if req is not None and cfg is not None and req != cfg:
@@ -277,10 +277,18 @@ def _merge_schwarz_tol(
         )
         raise ValueError(msg)
     if req is not None:
-        return req
+        return req, True
     if cfg is not None:
-        return cfg
-    return _DEFAULT_SCHWARZ_TOL
+        return cfg, True
+    return _DEFAULT_SCHWARZ_TOL, False
+
+
+def _merge_schwarz_tol(
+    schwarz_tol: object,
+    config_schwarz_tol: float | None,
+) -> float:
+    val, _ = _merge_schwarz_tol_with_explicit(schwarz_tol, config_schwarz_tol)
+    return val
 
 
 def _merge_eri_precision_request(
@@ -1166,9 +1174,12 @@ def _eri_3c_schwarz_active(
     eri_precision: EriPrecision,
     eri_backend: EriBackend,
     prebuilt: bool,
+    recorded_schwarz_tol: float | None = None,
 ) -> bool:
     """Return whether three-center ERIs for ``(orb_basis, aux_basis)`` used Schwarz screening."""
 
+    if prebuilt and recorded_schwarz_tol is not None:
+        return float(recorded_schwarz_tol) > 0.0
     if schwarz_tol <= 0.0 or eri_precision != "fp32":
         return False
     if prebuilt:
@@ -1178,6 +1189,82 @@ def _eri_3c_schwarz_active(
         aux_basis,
         require_default_gpu=False,
     )
+
+
+def _resolve_scf_schwarz_state(
+    orb_basis: BasisSet,
+    scf_aux: BasisSet,
+    *,
+    schwarz_val: float,
+    schwarz_explicit: bool,
+    eri_precision: EriPrecision,
+    eri_backend: EriBackend,
+    integrals: RIIntegrals | None,
+    scf_result: RHFResult | UHFResult | None,
+) -> tuple[float, float | None, float | None]:
+    """Return ``(applied_tol, expected_integrals_tol, expected_scf_tol)`` for SCF ERIs."""
+
+    if integrals is not None:
+        int_tol = getattr(integrals, "eri_schwarz_tol", None)
+        if int_tol is not None:
+            applied = float(int_tol)
+            exp_int = (
+                schwarz_val
+                if (schwarz_explicit and (applied > 0.0 or integrals.eri_precision == "fp32"))
+                else None
+            )
+            return applied, exp_int, applied
+        applied = schwarz_val if integrals.eri_precision == "fp32" else 0.0
+        return applied, None, None
+
+    metal_screens = (
+        eri_precision == "fp32"
+        and eri_backend == "metal"
+        and can_use_metal_eri_3c(orb_basis, scf_aux, require_default_gpu=False)
+    )
+    default_local_tol = schwarz_val if metal_screens else 0.0
+    scf_tol = getattr(scf_result, "eri_schwarz_tol", None) if scf_result is not None else None
+    if scf_tol is not None and scf_tol > 0.0:
+        applied = float(scf_tol)
+        exp_scf = schwarz_val if schwarz_explicit else applied
+        return applied, None, exp_scf
+    return default_local_tol, None, default_local_tol
+
+
+def _resolve_mp2_schwarz_state(
+    orb_basis: BasisSet,
+    mp2_aux: BasisSet,
+    *,
+    split_aux: bool,
+    schwarz_val: float,
+    schwarz_explicit: bool,
+    eri_precision: EriPrecision,
+    eri_backend: EriBackend,
+    integrals: RIIntegrals | None,
+    scf_schwarz_tol: float,
+) -> tuple[float, float | None]:
+    """Return ``(applied_mp2_tol, expected_integrals_mp2_tol)`` for MP2 ERIs."""
+
+    if integrals is not None and integrals.b_tensor_mp2 is not None:
+        int_mp2_tol = getattr(integrals, "eri_schwarz_tol_mp2", None)
+        if int_mp2_tol is not None:
+            applied = float(int_mp2_tol)
+            exp_mp2 = (
+                schwarz_val
+                if (schwarz_explicit and (applied > 0.0 or integrals.eri_precision == "fp32"))
+                else None
+            )
+            return applied, exp_mp2
+        applied = schwarz_val if integrals.eri_precision == "fp32" else 0.0
+        return applied, None
+    if not split_aux:
+        return scf_schwarz_tol, None
+    metal_screens = (
+        eri_precision == "fp32"
+        and eri_backend == "metal"
+        and can_use_metal_eri_3c(orb_basis, mp2_aux, require_default_gpu=False)
+    )
+    return (schwarz_val if metal_screens else 0.0), None
 
 
 def _contract_eri_3c_gradient_with_schwarz(
@@ -1260,7 +1347,7 @@ def _verify_or_align_b_gauge(
         precision="fp64",
         backend="cpu",
     )
-    if eri_precision == "fp32" and schwarz_tol > 0.0:
+    if schwarz_tol > 0.0:
         apply_eri_3c_schwarz_mask(
             e3_probe,
             probe_orb,
@@ -1518,6 +1605,8 @@ def _make_local_ri_integrals(
     nuclear_repulsion_energy: float,
     point_charges: PointChargeField | None,
     eri_precision: EriPrecision,
+    eri_schwarz_tol: float | None = None,
+    eri_schwarz_tol_mp2: float | None = None,
 ) -> RIIntegrals:
     """Build a read-only local `RIIntegrals` with full canonical identity metadata."""
 
@@ -1565,6 +1654,8 @@ def _make_local_ri_integrals(
         "core_hamiltonian_fingerprint",
         compute_core_hamiltonian_fingerprint(ovlp, kin, nuc),
     )
+    object.__setattr__(ints_local, "eri_schwarz_tol", eri_schwarz_tol)
+    object.__setattr__(ints_local, "eri_schwarz_tol_mp2", eri_schwarz_tol_mp2)
     return ints_local
 
 
@@ -1578,6 +1669,7 @@ def _validate_rhf_result_for_gradient(
     aux_basis: BasisSet | None = None,
     point_charges: PointChargeField | None = None,
     integrals: RIIntegrals | None = None,
+    expected_schwarz_tol: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not isinstance(rhf_result, RHFResult):
         msg = f"rhf_result must be an RHFResult, got {type(rhf_result).__name__}"
@@ -1659,6 +1751,7 @@ def _validate_rhf_result_for_gradient(
         check_embedding=True,
         integrals=integrals,
         check_aux_basis=aux_basis is not None,
+        expected_schwarz_tol=expected_schwarz_tol,
     )
     return mo_coeff, eps_mo, _symmetrize_matrix(fock_rhf)
 
@@ -1673,6 +1766,7 @@ def _validate_uhf_result_for_gradient(
     aux_basis: BasisSet | None = None,
     point_charges: PointChargeField | None = None,
     integrals: RIIntegrals | None = None,
+    expected_schwarz_tol: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if not isinstance(uhf_result, UHFResult):
         msg = f"uhf_result must be a UHFResult, got {type(uhf_result).__name__}"
@@ -1764,6 +1858,7 @@ def _validate_uhf_result_for_gradient(
         check_embedding=True,
         integrals=integrals,
         check_aux_basis=aux_basis is not None,
+        expected_schwarz_tol=expected_schwarz_tol,
     )
     return c_a, c_b, eps_a, eps_b, _symmetrize_matrix(fock_a), _symmetrize_matrix(fock_b)
 
@@ -2709,7 +2804,7 @@ def run_rhf_gradient(
         backend,
         None if grad_config is None else grad_config.backend,
     )
-    schwarz_val = _merge_schwarz_tol(
+    schwarz_val, schwarz_explicit = _merge_schwarz_tol_with_explicit(
         schwarz_tol,
         None if grad_config is None else grad_config.schwarz_tol,
     )
@@ -2744,14 +2839,17 @@ def run_rhf_gradient(
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
-    scf_schwarz_active = _eri_3c_schwarz_active(
+    scf_schwarz_tol, exp_int_schwarz_tol, exp_scf_schwarz_tol = _resolve_scf_schwarz_state(
         orb_basis,
         scf_aux,
-        schwarz_tol=schwarz_val,
-        eri_precision=actual_eri_precision if integrals is None else integrals.eri_precision,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
         eri_backend=eri_backend_eff,
-        prebuilt=integrals is not None,
+        integrals=integrals,
+        scf_result=rhf_result,
     )
+    scf_schwarz_active = scf_schwarz_tol > 0.0
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
     if integrals is not None:
@@ -2780,6 +2878,14 @@ def run_rhf_gradient(
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
+        if scf_schwarz_active:
+            apply_eri_3c_schwarz_mask(
+                eri_3c_scf_raw,
+                orb_basis,
+                scf_aux,
+                schwarz_tol=scf_schwarz_tol,
+                in_place=True,
+            )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -2808,6 +2914,7 @@ def run_rhf_gradient(
                 nuclear_repulsion_energy=expected_e_nuc,
                 point_charges=pc_field,
                 eri_precision=actual_eri_precision,
+                eri_schwarz_tol=scf_schwarz_tol,
             )
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
             rhf = run_rhf(ints_local, config=cfg)
@@ -2830,7 +2937,7 @@ def run_rhf_gradient(
             screen_tol=screen_tol,
             name="b_tensor",
             eri_precision=integrals.eri_precision,
-            schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+            schwarz_tol=scf_schwarz_tol,
         )
         validate_integrals_identity(
             integrals,
@@ -2838,6 +2945,7 @@ def run_rhf_gradient(
             basis=orb_basis,
             aux_basis=scf_aux,
             point_charges=pc_field,
+            expected_schwarz_tol=exp_int_schwarz_tol,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -2845,16 +2953,16 @@ def run_rhf_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
-            if scf_schwarz_active and eri_backend_eff != "metal":
+            if scf_schwarz_active:
                 apply_eri_3c_schwarz_mask(
                     eri_3c_scf_raw,
                     orb_basis,
                     scf_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=scf_schwarz_tol,
                     in_place=True,
                 )
         if rhf_result is None:
@@ -2878,6 +2986,7 @@ def run_rhf_gradient(
         aux_basis=scf_aux,
         point_charges=pc_field,
         integrals=integrals,
+        expected_schwarz_tol=exp_scf_schwarz_tol,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
@@ -2923,7 +3032,7 @@ def run_rhf_gradient(
         scf_aux,
         gamma_3c,
         pair_screen_tol=screen_tol,
-        schwarz_tol=schwarz_val,
+        schwarz_tol=scf_schwarz_tol,
         apply_schwarz=scf_schwarz_active,
         n_atoms=system.n_atoms,
         backend=resolved_backend,
@@ -3049,7 +3158,10 @@ def run_rimp2_gradient(
     m_cfg = RIMP2Config() if mp2_config is None else mp2_config
     g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
     backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
-    schwarz_val = _merge_schwarz_tol(schwarz_tol, g_cfg.schwarz_tol)
+    schwarz_val, schwarz_explicit = _merge_schwarz_tol_with_explicit(
+        schwarz_tol,
+        g_cfg.schwarz_tol,
+    )
     eri_precision_req = _merge_eri_precision_request(eri_precision, g_cfg.eri_precision)
     eri_backend_req = _merge_eri_backend_request(eri_backend, g_cfg.eri_backend)
 
@@ -3082,14 +3194,17 @@ def run_rimp2_gradient(
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
-    scf_schwarz_active = _eri_3c_schwarz_active(
+    scf_schwarz_tol, exp_int_schwarz_tol, exp_scf_schwarz_tol = _resolve_scf_schwarz_state(
         orb_basis,
         scf_aux,
-        schwarz_tol=schwarz_val,
-        eri_precision=actual_eri_precision if integrals is None else integrals.eri_precision,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
         eri_backend=eri_backend_eff,
-        prebuilt=integrals is not None,
+        integrals=integrals,
+        scf_result=rhf_result,
     )
+    scf_schwarz_active = scf_schwarz_tol > 0.0
 
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -3120,6 +3235,14 @@ def run_rimp2_gradient(
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
+        if scf_schwarz_active:
+            apply_eri_3c_schwarz_mask(
+                eri_3c_scf_raw,
+                orb_basis,
+                scf_aux,
+                schwarz_tol=scf_schwarz_tol,
+                in_place=True,
+            )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -3148,6 +3271,7 @@ def run_rimp2_gradient(
                 nuclear_repulsion_energy=expected_e_nuc,
                 point_charges=pc_field,
                 eri_precision=actual_eri_precision,
+                eri_schwarz_tol=scf_schwarz_tol,
             )
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
             rhf = run_rhf(ints_local, config=cfg)
@@ -3170,7 +3294,7 @@ def run_rimp2_gradient(
             screen_tol=screen_tol,
             name="b_tensor",
             eri_precision=integrals.eri_precision,
-            schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+            schwarz_tol=scf_schwarz_tol,
         )
         validate_integrals_identity(
             integrals,
@@ -3178,6 +3302,7 @@ def run_rimp2_gradient(
             basis=orb_basis,
             aux_basis=scf_aux,
             point_charges=pc_field,
+            expected_schwarz_tol=exp_int_schwarz_tol,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -3185,16 +3310,16 @@ def run_rimp2_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
-            if scf_schwarz_active and eri_backend_eff != "metal":
+            if scf_schwarz_active:
                 apply_eri_3c_schwarz_mask(
                     eri_3c_scf_raw,
                     orb_basis,
                     scf_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=scf_schwarz_tol,
                     in_place=True,
                 )
         if rhf_result is None:
@@ -3218,6 +3343,7 @@ def run_rimp2_gradient(
         aux_basis=scf_aux,
         point_charges=pc_field,
         integrals=integrals,
+        expected_schwarz_tol=exp_scf_schwarz_tol,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
@@ -3274,7 +3400,7 @@ def run_rimp2_gradient(
         scf_aux,
         gamma_3c_rhf,
         pair_screen_tol=screen_tol,
-        schwarz_tol=schwarz_val,
+        schwarz_tol=scf_schwarz_tol,
         apply_schwarz=scf_schwarz_active,
         n_atoms=system.n_atoms,
         backend=resolved_backend,
@@ -3317,23 +3443,18 @@ def run_rimp2_gradient(
             raise ValueError(msg)
 
     # Factorize MP2 auxiliary metric and obtain B_mp2.
-    mp2_prebuilt = integrals is not None and integrals.b_tensor_mp2 is not None
-    mp2_schwarz_active = (
-        _eri_3c_schwarz_active(
-            orb_basis,
-            mp2_aux,
-            schwarz_tol=schwarz_val,
-            eri_precision=(
-                integrals.eri_precision
-                if (mp2_prebuilt and integrals is not None)
-                else actual_eri_precision
-            ),
-            eri_backend=eri_backend_eff,
-            prebuilt=mp2_prebuilt,
-        )
-        if (split_aux or mp2_prebuilt)
-        else scf_schwarz_active
+    mp2_schwarz_tol, exp_int_mp2_schwarz_tol = _resolve_mp2_schwarz_state(
+        orb_basis,
+        mp2_aux,
+        split_aux=split_aux,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
+        eri_backend=eri_backend_eff,
+        integrals=integrals,
+        scf_schwarz_tol=scf_schwarz_tol,
     )
+    mp2_schwarz_active = mp2_schwarz_tol > 0.0
     if split_aux:
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
         j2c_mp2_sym = _symmetrize_matrix(j2c_mp2)
@@ -3350,12 +3471,13 @@ def run_rimp2_gradient(
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
                 eri_precision=integrals.eri_precision,
-                schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
+                schwarz_tol=mp2_schwarz_tol,
             )
             validate_integrals_identity(
                 integrals,
                 aux_basis_mp2=mp2_aux,
                 check_embedding=False,
+                expected_schwarz_tol_mp2=exp_int_mp2_schwarz_tol,
             )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
@@ -3363,16 +3485,16 @@ def run_rimp2_gradient(
                     orb_basis,
                     mp2_aux,
                     pair_screen_tol=screen_tol,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
                     precision=eri_precision_eff,
                     backend=eri_backend_eff,
                 )
-                if mp2_schwarz_active and eri_backend_eff != "metal":
+                if mp2_schwarz_active:
                     apply_eri_3c_schwarz_mask(
                         eri_3c_mp2_raw,
                         orb_basis,
                         mp2_aux,
-                        schwarz_tol=schwarz_val,
+                        schwarz_tol=mp2_schwarz_tol,
                         in_place=True,
                     )
         else:
@@ -3384,6 +3506,14 @@ def run_rimp2_gradient(
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
+            if mp2_schwarz_active:
+                apply_eri_3c_schwarz_mask(
+                    eri_3c_mp2_raw,
+                    orb_basis,
+                    mp2_aux,
+                    schwarz_tol=mp2_schwarz_tol,
+                    in_place=True,
+                )
             factor_mp2, b_mp2 = _build_b_from_factor(
                 j2c_mp2_sym,
                 factor_mp2,
@@ -3402,12 +3532,13 @@ def run_rimp2_gradient(
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
                 eri_precision=integrals.eri_precision,
-                schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
+                schwarz_tol=mp2_schwarz_tol,
             )
             validate_integrals_identity(
                 integrals,
                 aux_basis_mp2=mp2_aux,
                 check_embedding=False,
+                expected_schwarz_tol_mp2=exp_int_mp2_schwarz_tol,
             )
             b_mp2 = integrals.b_tensor_mp2
             eri_3c_mp2_raw = (
@@ -3418,7 +3549,7 @@ def run_rimp2_gradient(
                         orb_basis,
                         mp2_aux,
                         pair_screen_tol=screen_tol,
-                        schwarz_tol=schwarz_val,
+                        schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
                         precision=eri_precision_eff,
                         backend=eri_backend_eff,
                     )
@@ -3430,13 +3561,12 @@ def run_rimp2_gradient(
                 eri_3c_mp2_raw is not None
                 and eri_3c_mp2_raw is not eri_3c_scf_raw
                 and mp2_schwarz_active
-                and eri_backend_eff != "metal"
             ):
                 apply_eri_3c_schwarz_mask(
                     eri_3c_mp2_raw,
                     orb_basis,
                     mp2_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=mp2_schwarz_tol,
                     in_place=True,
                 )
         else:
@@ -3687,7 +3817,7 @@ def run_rimp2_gradient(
                 scf_aux,
                 gamma_3c_scf_mp2,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 apply_schwarz=scf_schwarz_active,
                 n_atoms=system.n_atoms,
                 backend=resolved_backend,
@@ -3699,7 +3829,7 @@ def run_rimp2_gradient(
                 mp2_aux,
                 gamma_3c_mp2,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=mp2_schwarz_tol,
                 apply_schwarz=mp2_schwarz_active,
                 n_atoms=system.n_atoms,
                 backend=resolved_backend,
@@ -3716,7 +3846,7 @@ def run_rimp2_gradient(
             scf_aux,
             gamma_3c_scf_mp2,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             apply_schwarz=scf_schwarz_active,
             n_atoms=system.n_atoms,
             backend=resolved_backend,
@@ -3840,7 +3970,7 @@ def run_uhf_gradient(
         backend,
         None if grad_config is None else grad_config.backend,
     )
-    schwarz_val = _merge_schwarz_tol(
+    schwarz_val, schwarz_explicit = _merge_schwarz_tol_with_explicit(
         schwarz_tol,
         None if grad_config is None else grad_config.schwarz_tol,
     )
@@ -3876,14 +4006,17 @@ def run_uhf_gradient(
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
-    scf_schwarz_active = _eri_3c_schwarz_active(
+    scf_schwarz_tol, exp_int_schwarz_tol, exp_scf_schwarz_tol = _resolve_scf_schwarz_state(
         orb_basis,
         scf_aux,
-        schwarz_tol=schwarz_val,
-        eri_precision=actual_eri_precision if integrals is None else integrals.eri_precision,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
         eri_backend=eri_backend_eff,
-        prebuilt=integrals is not None,
+        integrals=integrals,
+        scf_result=uhf_result,
     )
+    scf_schwarz_active = scf_schwarz_tol > 0.0
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
     if integrals is not None:
@@ -3912,6 +4045,14 @@ def run_uhf_gradient(
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
+        if scf_schwarz_active:
+            apply_eri_3c_schwarz_mask(
+                eri_3c_scf_raw,
+                orb_basis,
+                scf_aux,
+                schwarz_tol=scf_schwarz_tol,
+                in_place=True,
+            )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -3940,6 +4081,7 @@ def run_uhf_gradient(
                 nuclear_repulsion_energy=expected_e_nuc,
                 point_charges=pc_field,
                 eri_precision=actual_eri_precision,
+                eri_schwarz_tol=scf_schwarz_tol,
             )
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
             uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
@@ -3962,7 +4104,7 @@ def run_uhf_gradient(
             screen_tol=screen_tol,
             name="b_tensor",
             eri_precision=integrals.eri_precision,
-            schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+            schwarz_tol=scf_schwarz_tol,
         )
         validate_integrals_identity(
             integrals,
@@ -3970,6 +4112,7 @@ def run_uhf_gradient(
             basis=orb_basis,
             aux_basis=scf_aux,
             point_charges=pc_field,
+            expected_schwarz_tol=exp_int_schwarz_tol,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -3977,16 +4120,16 @@ def run_uhf_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
-            if scf_schwarz_active and eri_backend_eff != "metal":
+            if scf_schwarz_active:
                 apply_eri_3c_schwarz_mask(
                     eri_3c_scf_raw,
                     orb_basis,
                     scf_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=scf_schwarz_tol,
                     in_place=True,
                 )
         if uhf_result is None:
@@ -4010,6 +4153,7 @@ def run_uhf_gradient(
         aux_basis=scf_aux,
         point_charges=pc_field,
         integrals=integrals,
+        expected_schwarz_tol=exp_scf_schwarz_tol,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_a, c_b)
 
@@ -4071,7 +4215,7 @@ def run_uhf_gradient(
         scf_aux,
         gamma_3c,
         pair_screen_tol=screen_tol,
-        schwarz_tol=schwarz_val,
+        schwarz_tol=scf_schwarz_tol,
         apply_schwarz=scf_schwarz_active,
         n_atoms=system.n_atoms,
         backend=resolved_backend,
@@ -4199,7 +4343,10 @@ def run_riump2_gradient(
     m_cfg = RIUMP2Config() if ump2_config is None else ump2_config
     g_cfg = RIUMP2GradientConfig() if grad_config is None else grad_config
     backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
-    schwarz_val = _merge_schwarz_tol(schwarz_tol, g_cfg.schwarz_tol)
+    schwarz_val, schwarz_explicit = _merge_schwarz_tol_with_explicit(
+        schwarz_tol,
+        g_cfg.schwarz_tol,
+    )
     eri_precision_req = _merge_eri_precision_request(eri_precision, g_cfg.eri_precision)
     eri_backend_req = _merge_eri_backend_request(eri_backend, g_cfg.eri_backend)
 
@@ -4233,14 +4380,17 @@ def run_riump2_gradient(
     actual_eri_precision: EriPrecision = (
         "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
-    scf_schwarz_active = _eri_3c_schwarz_active(
+    scf_schwarz_tol, exp_int_schwarz_tol, exp_scf_schwarz_tol = _resolve_scf_schwarz_state(
         orb_basis,
         scf_aux,
-        schwarz_tol=schwarz_val,
-        eri_precision=actual_eri_precision if integrals is None else integrals.eri_precision,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
         eri_backend=eri_backend_eff,
-        prebuilt=integrals is not None,
+        integrals=integrals,
+        scf_result=uhf_result,
     )
+    scf_schwarz_active = scf_schwarz_tol > 0.0
 
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -4270,6 +4420,14 @@ def run_riump2_gradient(
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
+        if scf_schwarz_active:
+            apply_eri_3c_schwarz_mask(
+                eri_3c_scf_raw,
+                orb_basis,
+                scf_aux,
+                schwarz_tol=scf_schwarz_tol,
+                in_place=True,
+            )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -4298,6 +4456,7 @@ def run_riump2_gradient(
                 nuclear_repulsion_energy=expected_e_nuc,
                 point_charges=pc_field,
                 eri_precision=actual_eri_precision,
+                eri_schwarz_tol=scf_schwarz_tol,
             )
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
             uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
@@ -4320,7 +4479,7 @@ def run_riump2_gradient(
             screen_tol=screen_tol,
             name="b_tensor",
             eri_precision=integrals.eri_precision,
-            schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+            schwarz_tol=scf_schwarz_tol,
         )
         validate_integrals_identity(
             integrals,
@@ -4328,6 +4487,7 @@ def run_riump2_gradient(
             basis=orb_basis,
             aux_basis=scf_aux,
             point_charges=pc_field,
+            expected_schwarz_tol=exp_int_schwarz_tol,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -4335,16 +4495,16 @@ def run_riump2_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
-            if scf_schwarz_active and eri_backend_eff != "metal":
+            if scf_schwarz_active:
                 apply_eri_3c_schwarz_mask(
                     eri_3c_scf_raw,
                     orb_basis,
                     scf_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=scf_schwarz_tol,
                     in_place=True,
                 )
         if uhf_result is None:
@@ -4368,6 +4528,7 @@ def run_riump2_gradient(
         aux_basis=scf_aux,
         point_charges=pc_field,
         integrals=integrals,
+        expected_schwarz_tol=exp_scf_schwarz_tol,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_a_raw, c_b_raw)
 
@@ -4477,7 +4638,7 @@ def run_riump2_gradient(
         scf_aux,
         gamma_3c_uhf,
         pair_screen_tol=screen_tol,
-        schwarz_tol=schwarz_val,
+        schwarz_tol=scf_schwarz_tol,
         apply_schwarz=scf_schwarz_active,
         n_atoms=system.n_atoms,
         backend=resolved_backend,
@@ -4551,23 +4712,18 @@ def run_riump2_gradient(
                 raise ValueError(msg)
 
     # Factorize MP2 auxiliary metric and obtain B_mp2.
-    mp2_prebuilt = integrals is not None and integrals.b_tensor_mp2 is not None
-    mp2_schwarz_active = (
-        _eri_3c_schwarz_active(
-            orb_basis,
-            mp2_aux,
-            schwarz_tol=schwarz_val,
-            eri_precision=(
-                integrals.eri_precision
-                if (mp2_prebuilt and integrals is not None)
-                else actual_eri_precision
-            ),
-            eri_backend=eri_backend_eff,
-            prebuilt=mp2_prebuilt,
-        )
-        if (split_aux or mp2_prebuilt)
-        else scf_schwarz_active
+    mp2_schwarz_tol, exp_int_mp2_schwarz_tol = _resolve_mp2_schwarz_state(
+        orb_basis,
+        mp2_aux,
+        split_aux=split_aux,
+        schwarz_val=schwarz_val,
+        schwarz_explicit=schwarz_explicit,
+        eri_precision=actual_eri_precision,
+        eri_backend=eri_backend_eff,
+        integrals=integrals,
+        scf_schwarz_tol=scf_schwarz_tol,
     )
+    mp2_schwarz_active = mp2_schwarz_tol > 0.0
     if split_aux:
         j2c_mp2 = compute_eri_2c_matrix(mp2_aux)
         j2c_mp2_sym = _symmetrize_matrix(j2c_mp2)
@@ -4584,12 +4740,13 @@ def run_riump2_gradient(
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
                 eri_precision=integrals.eri_precision,
-                schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
+                schwarz_tol=mp2_schwarz_tol,
             )
             validate_integrals_identity(
                 integrals,
                 aux_basis_mp2=mp2_aux,
                 check_embedding=False,
+                expected_schwarz_tol_mp2=exp_int_mp2_schwarz_tol,
             )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
@@ -4597,16 +4754,16 @@ def run_riump2_gradient(
                     orb_basis,
                     mp2_aux,
                     pair_screen_tol=screen_tol,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
                     precision=eri_precision_eff,
                     backend=eri_backend_eff,
                 )
-                if mp2_schwarz_active and eri_backend_eff != "metal":
+                if mp2_schwarz_active:
                     apply_eri_3c_schwarz_mask(
                         eri_3c_mp2_raw,
                         orb_basis,
                         mp2_aux,
-                        schwarz_tol=schwarz_val,
+                        schwarz_tol=mp2_schwarz_tol,
                         in_place=True,
                     )
         else:
@@ -4618,6 +4775,14 @@ def run_riump2_gradient(
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
+            if mp2_schwarz_active:
+                apply_eri_3c_schwarz_mask(
+                    eri_3c_mp2_raw,
+                    orb_basis,
+                    mp2_aux,
+                    schwarz_tol=mp2_schwarz_tol,
+                    in_place=True,
+                )
             factor_mp2, b_mp2 = _build_b_from_factor(
                 j2c_mp2_sym,
                 factor_mp2,
@@ -4636,12 +4801,13 @@ def run_riump2_gradient(
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
                 eri_precision=integrals.eri_precision,
-                schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
+                schwarz_tol=mp2_schwarz_tol,
             )
             validate_integrals_identity(
                 integrals,
                 aux_basis_mp2=mp2_aux,
                 check_embedding=False,
+                expected_schwarz_tol_mp2=exp_int_mp2_schwarz_tol,
             )
             b_mp2 = integrals.b_tensor_mp2
             eri_3c_mp2_raw = (
@@ -4652,7 +4818,7 @@ def run_riump2_gradient(
                         orb_basis,
                         mp2_aux,
                         pair_screen_tol=screen_tol,
-                        schwarz_tol=schwarz_val,
+                        schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
                         precision=eri_precision_eff,
                         backend=eri_backend_eff,
                     )
@@ -4664,13 +4830,12 @@ def run_riump2_gradient(
                 eri_3c_mp2_raw is not None
                 and eri_3c_mp2_raw is not eri_3c_scf_raw
                 and mp2_schwarz_active
-                and eri_backend_eff != "metal"
             ):
                 apply_eri_3c_schwarz_mask(
                     eri_3c_mp2_raw,
                     orb_basis,
                     mp2_aux,
-                    schwarz_tol=schwarz_val,
+                    schwarz_tol=mp2_schwarz_tol,
                     in_place=True,
                 )
         else:
@@ -5107,7 +5272,7 @@ def run_riump2_gradient(
                 scf_aux,
                 gamma_3c_scf_mp2,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 apply_schwarz=scf_schwarz_active,
                 n_atoms=system.n_atoms,
                 backend=resolved_backend,
@@ -5119,7 +5284,7 @@ def run_riump2_gradient(
                 mp2_aux,
                 gamma_3c_mp2,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=mp2_schwarz_tol,
                 apply_schwarz=mp2_schwarz_active,
                 n_atoms=system.n_atoms,
                 backend=resolved_backend,
@@ -5136,7 +5301,7 @@ def run_riump2_gradient(
             scf_aux,
             gamma_3c_scf_mp2,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             apply_schwarz=scf_schwarz_active,
             n_atoms=system.n_atoms,
             backend=resolved_backend,
