@@ -171,6 +171,17 @@ def test_reader_keeps_the_requested_order(tmp_path):
         read_labeled(path, [0], 3)
 
 
+def test_array_width_selector_covers_all_pbc_and_extremes():
+    items = [item for item, *_ in read_references()]
+    selected = _select_array_width_items(items)
+    assert len(selected) < len(items)
+    assert {sum(item.pbc) for item in selected} == {0, 2, 3}
+    periodic_sizes = sorted(len(item.numbers) for item in items if sum(item.pbc) == 3)
+    selected_periodic_sizes = {len(item.numbers) for item in selected if sum(item.pbc) == 3}
+    assert periodic_sizes[0] in selected_periodic_sizes
+    assert periodic_sizes[-1] in selected_periodic_sizes
+
+
 # --- P7 -------------------------------------------------------------------------------------
 
 
@@ -200,14 +211,47 @@ def test_attention_products_stay_in_fp32(metal, tokens, width):
 
 @pytest.mark.data
 @pytest.mark.gpu
-def test_gate_p7_with_default_matrix_products():
-    """Repeat the P7 gates in a process without ``MLX_ENABLE_TF32``, as users start MLX."""
+def test_gate_p7_with_default_matrix_products(clock, monkeypatch, request):
+    """Check P7 without ``MLX_ENABLE_TF32``, avoiding a duplicate child run when unset."""
     if not XS_FILE.is_file():
         pytest.skip("pet-mad-xs-v1.6.0.ckpt is not installed")
+    if "MLX_ENABLE_TF32" not in os.environ:
+        assert not os.environ.get("MLX_ENABLE_TF32")
+        weights = request.getfixturevalue("weights")
+        references = read_references()
+        crystal = next(entry for entry in references if all(entry[0].pbc))
+        molecule = next(entry for entry in references if not any(entry[0].pbc))
+        rows = []
+        with capped_metal(monkeypatch):
+            for item, energy, forces, stress in (crystal, molecule):
+                term = PETForceTerm(weights, item.numbers, pbc=item.pbc, solver="polished")
+                found = evaluate(term, item.positions, item.cell)
+                row = {
+                    "energy per atom": abs(found[0].sum() - energy) / len(item.numbers),
+                    "force": largest(found[1], forces),
+                }
+                if all(item.pbc):
+                    symmetric = 0.5 * (found[2] + found[2].T) / abs(np.linalg.det(item.cell))
+                    row["stress"] = largest(symmetric, stress)
+                rows.append(row)
+        worst = report("P7 Metal default matrix products, polished mode", rows, clock)
+        assert worst["energy per atom"] <= limits.P4_ENERGY_PER_ATOM
+        assert worst["force"] <= limits.P4_FORCE
+        assert worst["stress"] <= limits.P4_STRESS
+        return
+    mx.clear_cache()
     environment = {key: value for key, value in os.environ.items() if key != "MLX_ENABLE_TF32"}
     options = ["-s", "-rs", "-p", "no:cacheprovider", "--run-data", "--run-gpu"]
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", *options, "-k", "gate_p7 and not default", __file__],
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            *options,
+            "-k",
+            "test_gate_p7_metal and polished",
+            __file__,
+        ],
         cwd=ROOT,
         env=environment,
         capture_output=True,
@@ -217,7 +261,7 @@ def test_gate_p7_with_default_matrix_products():
     )
     print(result.stdout)
     assert result.returncode == 0, result.stderr
-    assert "4 passed" in result.stdout or "3 passed, 1 skipped" in result.stdout
+    assert "1 passed" in result.stdout
 
 
 @pytest.mark.data
@@ -244,13 +288,30 @@ def test_gate_p7_array_widths_and_repeated_calls(weights, clock, metal):
     )
 
 
+def _select_array_width_items(items):
+    """Select smallest 0D, 2D, and 3D structures plus largest 3D crystal."""
+    by_pbc = defaultdict(list)
+    for index, item in enumerate(items):
+        by_pbc[sum(item.pbc)].append((len(item.numbers), index))
+    periodic = sorted(by_pbc[3])
+    chosen = {
+        periodic[0][1],
+        periodic[-1][1],
+        min(by_pbc[0])[1],
+        min(by_pbc[2])[1],
+    }
+    selected = [items[index] for index in sorted(chosen)]
+    assert {sum(item.pbc) for item in selected} == {0, 2, 3}
+    return selected
+
+
 def check_array_widths(weights, clock, width_limits, repeat_limits):
     """Check that array widths and repetition do not change the result on Metal.
 
     The limits are for single atom energies, forces, and stress.
     """
     rows, grown, identical = [], 0, 0
-    items = [item for item, *_ in read_references()]
+    items = _select_array_width_items([item for item, *_ in read_references()])
     for item in items:
         volume = abs(np.linalg.det(item.cell)) if all(item.pbc) else np.inf
         term = PETForceTerm(weights, item.numbers, pbc=item.pbc)

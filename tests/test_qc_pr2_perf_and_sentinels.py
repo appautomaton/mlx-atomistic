@@ -1252,6 +1252,7 @@ def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
         "route_checks_passed": True,
         "memory_checks_passed": True,
         "power_mode": "powermode 0",
+        "memory_cap_bytes": 512 << 20,
         "ac_power_verified": True,
         "quiescent_host_verified": True,
         "calibration_window_approved": True,
@@ -1271,11 +1272,42 @@ def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
         {"counterbalanced": False},
         {"structural_only": True},
         {"memory_checked": False, "memory_checks_passed": None},
+        {"memory_cap_bytes": None},
+        {"memory_cap_bytes": 0},
+        {"memory_checks_passed": False},
     ):
         eligible, status, reasons = bench._evaluate_formal_row_eligibility(**(base | missing_gate))
         assert eligible is False
         assert status == "unverified"
         assert reasons
+
+    assert "memory_cap_undeclared" in bench._evaluate_formal_row_eligibility(
+        **(base | {"memory_cap_bytes": None})
+    )[2]
+    assert "memory_exceeded_declared_cap" in bench._evaluate_formal_row_eligibility(
+        **(base | {"memory_checks_passed": False})
+    )[2]
+
+    for bad_cap in ("0", "-1"):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "dev",
+                "--method",
+                "exchange",
+                "--case",
+                "dev_small",
+                "--memory-cap-bytes",
+                bad_cap,
+            ],
+        )
+        with pytest.raises(SystemExit) as exc:
+            bench.main()
+        assert exc.value.code != 0
+    capsys.readouterr()
 
     # CLI --mode formal records intent only and stays unverified even with 6 paired repeats.
     monkeypatch.setattr(bench, "ensure_ozaki_available", lambda: None)
@@ -1310,6 +1342,8 @@ def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
     assert header["evidence_status"] == "unverified"
     assert header["calibration_eligible"] is False
     assert header["workload"] == "formal-calibration-intent"
+    assert header["declared_memory_cap_bytes"] == 512 << 20
+    assert row["declared_memory_cap_bytes"] == 512 << 20
     assert row["evidence_status"] == "unverified"
     assert row["calibration_eligible"] is False
     assert row["comparison_status"] == "compared"
@@ -1317,3 +1351,86 @@ def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
     assert "AC power supply is unverified" in row["calibration_disqualifications"]
     assert "quiescent host state is unverified" in row["calibration_disqualifications"]
     assert "approved calibration window is unverified" in row["calibration_disqualifications"]
+
+    # Dev mode without a cap records counters without claiming a cap pass.
+    with monkeypatch.context() as mp:
+        mp.setattr(bench, "_active_plus_cache_bytes", lambda: 2048)
+        mp.setattr(bench, "_peak_memory_bytes", lambda: 4096)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "dev",
+                "--method",
+                "exchange",
+                "--case",
+                "dev_small",
+            ],
+        )
+        bench.main()
+        dev_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+        dev_row = json.loads(dev_lines[1])
+        assert dev_row["memory_checked"] is True
+        assert dev_row["declared_memory_cap_bytes"] is None
+        assert dev_row["memory_gate_passed"] is None
+
+        # Explicit dev cap passes when both counters fit and fails when either exceeds it.
+        for cap_str, expected_pass in (("4096", True), ("3000", False), ("1024", False)):
+            monkeypatch.setattr(
+                sys,
+                "argv",
+                [
+                    "benchmark_qc_dispatch.py",
+                    "--mode",
+                    "dev",
+                    "--method",
+                    "exchange",
+                    "--case",
+                    "dev_small",
+                    "--memory-cap-bytes",
+                    cap_str,
+                ],
+            )
+            bench.main()
+            cap_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+            cap_row = json.loads(cap_lines[1])
+            assert cap_row["memory_checked"] is True
+            assert cap_row["declared_memory_cap_bytes"] == int(cap_str)
+            assert cap_row["memory_gate_passed"] is expected_pass
+            if not expected_pass:
+                assert "memory_exceeded_declared_cap" in cap_row["calibration_disqualifications"]
+
+        # Formal mode disqualifies when sampled or peak memory exceeds the declared cap.
+        mp.setattr(bench, "_active_plus_cache_bytes", lambda: (512 << 20) + 1)
+        mp.setattr(bench, "_peak_memory_bytes", lambda: 1024)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "formal",
+                "--method",
+                "exchange",
+                "--case",
+                "16x16",
+                "--repeats",
+                "6",
+            ],
+        )
+        bench.main()
+        over_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+        over_row = json.loads(over_lines[1])
+        assert over_row["declared_memory_cap_bytes"] == 512 << 20
+        assert over_row["memory_gate_passed"] is False
+        assert "memory_exceeded_declared_cap" in over_row["calibration_disqualifications"]
+
+        mp.setattr(bench, "_active_plus_cache_bytes", lambda: 1024)
+        mp.setattr(bench, "_peak_memory_bytes", lambda: (512 << 20) + 1)
+        bench.main()
+        peak_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+        peak_row = json.loads(peak_lines[1])
+        assert peak_row["memory_gate_passed"] is False
+        assert "memory_exceeded_declared_cap" in peak_row["calibration_disqualifications"]

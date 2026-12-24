@@ -512,6 +512,7 @@ def _evaluate_formal_row_eligibility(
     memory_checks_passed: bool | None,
     power_mode: str | None,
     memory_checked: bool = True,
+    memory_cap_bytes: int | None = None,
     ac_power_verified: bool = False,
     quiescent_host_verified: bool = False,
     calibration_window_approved: bool = False,
@@ -533,8 +534,14 @@ def _evaluate_formal_row_eligibility(
         reasons.append("ozaki backend was not compared against CPU baseline")
     if not route_checks_passed:
         reasons.append("route verification did not pass")
-    if not memory_checked or memory_checks_passed is not True:
-        reasons.append("memory counters are unavailable or memory check did not pass")
+    if memory_cap_bytes is None or memory_cap_bytes <= 0:
+        reasons.append("memory_cap_undeclared")
+    if not memory_checked:
+        reasons.append("memory counters are unavailable")
+    elif memory_checks_passed is False:
+        reasons.append("memory_exceeded_declared_cap")
+    elif memory_checks_passed is not True:
+        reasons.append("memory check did not pass")
     if not _is_normal_power_mode(power_mode):
         reasons.append(f"power mode {power_mode!r} is not normal")
     if not ac_power_verified:
@@ -555,6 +562,7 @@ def _build_structural_only_row(
     mode: str,
     source_sha: str,
     source_sha256: str,
+    memory_cap_bytes: int | None = None,
 ) -> dict[str, Any]:
     planner = _plan_case_structural(method, case)
     eligible, evidence_status, disqualifications = _evaluate_formal_row_eligibility(
@@ -570,6 +578,7 @@ def _build_structural_only_row(
         memory_checks_passed=None,
         power_mode=None,
         memory_checked=False,
+        memory_cap_bytes=memory_cap_bytes,
         ac_power_verified=False,
         quiescent_host_verified=False,
         calibration_window_approved=False,
@@ -610,6 +619,7 @@ def _build_structural_only_row(
         "speedup": None,
         "auto_speedup": None,
         "stage_telemetry": {},
+        "declared_memory_cap_bytes": memory_cap_bytes,
         "memory_checked": False,
         "memory_gate_passed": None,
         "sampled_active_plus_cache_bytes": None,
@@ -905,6 +915,7 @@ def _measure(
     power_mode: str | None,
     source_sha: str,
     source_sha256: str,
+    memory_cap_bytes: int | None = None,
 ) -> dict[str, Any]:
     run, plan_fn = _make_case(method, case)
     planner = plan_fn()
@@ -984,9 +995,12 @@ def _measure(
     )
     peak_active = _peak_memory_bytes()
     memory_checked = sampled_memory is not None and peak_active is not None
-    memory_gate_passed: bool | None = (
-        bool(sampled_memory >= 0 and peak_active >= 0) if memory_checked else None
-    )
+    if not memory_checked or memory_cap_bytes is None:
+        memory_gate_passed: bool | None = None
+    else:
+        memory_gate_passed = bool(
+            0 <= sampled_memory <= memory_cap_bytes and 0 <= peak_active <= memory_cap_bytes
+        )
     eligible, evidence_status, disqualifications = _evaluate_formal_row_eligibility(
         mode=mode,
         structural_only=False,
@@ -1000,6 +1014,7 @@ def _measure(
         memory_checks_passed=memory_gate_passed,
         power_mode=power_mode,
         memory_checked=memory_checked,
+        memory_cap_bytes=memory_cap_bytes,
         ac_power_verified=False,
         quiescent_host_verified=False,
         calibration_window_approved=False,
@@ -1059,6 +1074,7 @@ def _measure(
         "speedup": oz_speedup,
         "auto_speedup": auto_speedup,
         "stage_telemetry": telemetry,
+        "declared_memory_cap_bytes": memory_cap_bytes,
         "memory_checked": memory_checked,
         "memory_gate_passed": memory_gate_passed,
         "sampled_active_plus_cache_bytes": sampled_memory,
@@ -1142,6 +1158,12 @@ def main() -> None:
         action="store_true",
         help="Print the named case catalog as JSON and exit.",
     )
+    parser.add_argument(
+        "--memory-cap-bytes",
+        type=int,
+        default=None,
+        help="Declared active+cache and peak memory cap in bytes.",
+    )
     args = parser.parse_args()
 
     if args.list_cases:
@@ -1170,6 +1192,13 @@ def main() -> None:
     repeats = default_repeats if args.repeats is None else args.repeats
     if repeats < 1:
         parser.error("--repeats must be positive")
+    if args.memory_cap_bytes is not None and args.memory_cap_bytes <= 0:
+        parser.error("--memory-cap-bytes must be positive")
+    effective_memory_cap = (
+        args.memory_cap_bytes
+        if args.memory_cap_bytes is not None
+        else (MAX_WORKSPACE if args.mode == "formal" else None)
+    )
 
     methods = (args.method,) if args.method else tuple(_CASES)
     resolved_work: list[tuple[str, _BenchCase]] = []
@@ -1208,6 +1237,7 @@ def main() -> None:
             "ozaki_available": None,
             "device": "not-probed",
             "power_mode": None,
+            "declared_memory_cap_bytes": effective_memory_cap,
             "blas": blas_provider(),
             "source_sha": sha,
             "source_sha256": digest,
@@ -1223,6 +1253,7 @@ def main() -> None:
                 mode=args.mode,
                 source_sha=sha,
                 source_sha256=digest,
+                memory_cap_bytes=effective_memory_cap,
             )
             print(json.dumps(row), flush=True)
         return
@@ -1251,6 +1282,7 @@ def main() -> None:
         ),
         "device": _device_name(),
         "power_mode": power_mode,
+        "declared_memory_cap_bytes": effective_memory_cap,
         "blas": blas_provider(),
         "source_sha": sha,
         "source_sha256": digest,
@@ -1276,6 +1308,7 @@ def main() -> None:
                 power_mode=power_mode,
                 source_sha=sha,
                 source_sha256=digest,
+                memory_cap_bytes=effective_memory_cap,
             )
             print(json.dumps(row), flush=True)
     finally:
