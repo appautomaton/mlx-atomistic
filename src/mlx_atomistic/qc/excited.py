@@ -16,6 +16,8 @@ from mlx_atomistic.qc._excited_metal import (
     ExcitedBackend,
     OpenShellUADC2MetalOps,
     OpenShellUCISMetalOperator,
+    _transform_dipole_ao_blocks,
+    _transform_dipole_ao_ov,
     resolve_excited_backend,
     transform_b_mo_block_metal,
     validate_excited_backend,
@@ -2215,10 +2217,76 @@ def _cis_transition_dipoles_closed_shell(
     n_roots = amplitudes.shape[0]
     if not is_singlet:
         return np.zeros((n_roots, 3), dtype=np.float64), np.zeros((n_roots,), dtype=np.float64)
-    r_ov = np.einsum("xuv,ui,va->xia", dipole_ao, c_act, c_vir)
+    r_ov = _transform_dipole_ao_ov(dipole_ao, c_act, c_vir)
     tdips = math.sqrt(2.0) * np.einsum("nia,xia->nx", amplitudes, r_ov)
     osc = (2.0 / 3.0) * energies_ha * np.sum(tdips * tdips, axis=1)
     return tdips, osc
+
+
+def _solve_closed_shell_cis_from_blocks(
+    eps_act: np.ndarray,
+    eps_vir: np.ndarray,
+    b_oo: np.ndarray,
+    b_ov: np.ndarray,
+    b_vv: np.ndarray,
+    *,
+    n_roots: int,
+    is_singlet: bool,
+    tol: float,
+    max_iter: int,
+    backend: Literal["cpu", "metal"],
+    cis_metal_op: ClosedShellCISMetalOperator | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool, int]:
+    n_occ_act = int(eps_act.shape[0])
+    n_virt = int(eps_vir.shape[0])
+    if backend == "metal":
+        metal_tol = max(tol, _METAL_FP32_DAVIDSON_TOL_FLOOR)
+        if cis_metal_op is not None:
+            diag = cis_metal_op.diag()
+            evals, evecs, converged, iters = davidson_eigensolver(
+                cis_metal_op.matvec,
+                diag,
+                n_roots,
+                tol=metal_tol,
+                max_iter=max_iter,
+                antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
+            )
+        else:
+            with ClosedShellCISMetalOperator(
+                eps_act,
+                eps_vir,
+                b_oo,
+                b_ov,
+                b_vv,
+                is_singlet=is_singlet,
+            ) as cis_op:
+                diag = cis_op.diag()
+                evals, evecs, converged, iters = davidson_eigensolver(
+                    cis_op.matvec,
+                    diag,
+                    n_roots,
+                    tol=metal_tol,
+                    max_iter=max_iter,
+                    antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
+                )
+    else:
+        eps_diff = eps_vir[None, :] - eps_act[:, None]
+        diag = _cis_diag_closed_shell(eps_act, eps_vir, b_oo, b_ov, b_vv, is_singlet=is_singlet)
+
+        def matvec(vec: np.ndarray) -> np.ndarray:
+            return _cis_matvec_closed_shell(vec, eps_diff, b_oo, b_ov, b_vv, is_singlet=is_singlet)
+
+        evals, evecs, converged, iters = davidson_eigensolver(
+            matvec,
+            diag,
+            n_roots,
+            tol=tol,
+            max_iter=max_iter,
+        )
+    amplitudes = np.ascontiguousarray(
+        evecs.T.reshape(n_roots, n_occ_act, n_virt), dtype=np.float64
+    )
+    return evals, amplitudes, converged, iters
 
 
 def run_ri_cis(
@@ -2354,40 +2422,18 @@ def run_ri_cis(
     )
 
     is_singlet = spin_norm == "singlet"
-    if resolved_backend == "metal":
-        metal_tol = max(tol_val, _METAL_FP32_DAVIDSON_TOL_FLOOR)
-        with ClosedShellCISMetalOperator(
-            eps_act,
-            eps_vir,
-            b_oo,
-            b_ov,
-            b_vv,
-            is_singlet=is_singlet,
-        ) as cis_op:
-            diag = cis_op.diag()
-            evals, evecs, converged, iters = davidson_eigensolver(
-                cis_op.matvec,
-                diag,
-                n_req,
-                tol=metal_tol,
-                max_iter=max_it,
-                antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
-            )
-    else:
-        eps_diff = eps_vir[None, :] - eps_act[:, None]
-        diag = _cis_diag_closed_shell(eps_act, eps_vir, b_oo, b_ov, b_vv, is_singlet=is_singlet)
-
-        def matvec(vec: np.ndarray) -> np.ndarray:
-            return _cis_matvec_closed_shell(vec, eps_diff, b_oo, b_ov, b_vv, is_singlet=is_singlet)
-
-        evals, evecs, converged, iters = davidson_eigensolver(
-            matvec,
-            diag,
-            n_req,
-            tol=tol_val,
-            max_iter=max_it,
-        )
-    amplitudes = np.ascontiguousarray(evecs.T.reshape(n_req, n_occ_act, n_virt), dtype=np.float64)
+    evals, amplitudes, converged, iters = _solve_closed_shell_cis_from_blocks(
+        eps_act,
+        eps_vir,
+        b_oo,
+        b_ov,
+        b_vv,
+        n_roots=n_req,
+        is_singlet=is_singlet,
+        tol=tol_val,
+        max_iter=max_it,
+        backend=resolved_backend,
+    )
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
     tdips, osc = _cis_transition_dipoles_closed_shell(
@@ -2425,6 +2471,10 @@ class _ClosedShellADC2Context:
         spin_state: Literal["singlet", "triplet"],
         backend: Literal["cpu", "metal"] = "cpu",
         need_cis_op: bool = True,
+        precomputed_scf_blocks: tuple[
+            np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]
+        | None = None,
     ) -> None:
         self.spin_state = spin_state
         self.is_singlet = spin_state == "singlet"
@@ -2433,12 +2483,15 @@ class _ClosedShellADC2Context:
         self.backend = backend
 
         _validate_closed_shell_active_space(rhf, n_frozen, require_positive_gap=True)
-        c_act, c_vir, eps_act, eps_vir, b_oo_scf, b_ov_scf, b_vv_scf = _closed_shell_cis_blocks(
-            rhf,
-            integrals.b_tensor,
-            n_frozen,
-            backend=backend,
-        )
+        if precomputed_scf_blocks is None:
+            c_act, c_vir, eps_act, eps_vir, b_oo_scf, b_ov_scf, b_vv_scf = _closed_shell_cis_blocks(
+                rhf,
+                integrals.b_tensor,
+                n_frozen,
+                backend=backend,
+            )
+        else:
+            c_act, c_vir, eps_act, eps_vir, b_oo_scf, b_ov_scf, b_vv_scf = precomputed_scf_blocks
 
         self.c_act = c_act
         self.c_vir = c_vir
@@ -2794,11 +2847,15 @@ class _ClosedShellADC2Context:
         x1_norm: np.ndarray,
         omega: float,
         dipole_ao: np.ndarray,
+        *,
+        dipole_mo: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Compute first-order ISR transition dipole for a normalized ADC(2) singlet root."""
 
         if self._adc2_metal is not None:
-            return self._adc2_metal.isr1_transition_dipole(x1_norm, omega, dipole_ao)
+            return self._adc2_metal.isr1_transition_dipole(
+                x1_norm, omega, dipole_ao, dipole_mo=dipole_mo
+            )
 
         if not self.is_singlet:
             return np.zeros(3, dtype=np.float64)
@@ -2810,9 +2867,10 @@ class _ClosedShellADC2Context:
         eps_vv = ev[:, None] + ev[None, :]
         c_act, c_vir = self.c_act, self.c_vir
 
-        r_oo = np.einsum("xuv,ui,vj->xij", dipole_ao, c_act, c_act)
-        r_ov = np.einsum("xuv,ui,va->xia", dipole_ao, c_act, c_vir)
-        r_vv = np.einsum("xuv,ua,vb->xab", dipole_ao, c_vir, c_vir)
+        if dipole_mo is None:
+            r_oo, r_ov, r_vv = _transform_dipole_ao_blocks(dipole_ao, c_act, c_vir)
+        else:
+            r_oo, r_ov, r_vv = dipole_mo
 
         # 0th-order singles term.
         tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x1_norm, r_ov)
@@ -2993,17 +3051,27 @@ def run_ri_cis_d(
         tol=tol_val,
     )
 
+    precomputed_scf_blocks = None
+    cis_tdips: np.ndarray | None = None
     if cis_result is None:
-        cis_res = run_ri_cis(
+        max_it = _require_pos_int(max_iter, "max_iter")
+        precomputed_scf_blocks = _closed_shell_cis_blocks(
             rhf_res,
-            ri_ints,
+            ri_ints.b_tensor,
+            n_frz,
+            backend=resolved_backend,
+        )
+        _, _, eps_act_c, eps_vir_c, b_oo_c, b_ov_c, b_vv_c = precomputed_scf_blocks
+        e_cis, amps, cis_converged, cis_iters = _solve_closed_shell_cis_from_blocks(
+            eps_act_c,
+            eps_vir_c,
+            b_oo_c,
+            b_ov_c,
+            b_vv_c,
             n_roots=n_req,
-            spin_state=spin_norm,
-            n_frozen=n_frz,
-            basis=orb_basis,
-            dipole_ao=dipole_ao,
-            tol=tol,
-            max_iter=max_iter,
+            is_singlet=spin_norm == "singlet",
+            tol=tol_val,
+            max_iter=max_it,
             backend=resolved_backend,
         )
     else:
@@ -3034,10 +3102,12 @@ def run_ri_cis_d(
                 f"need at least n_roots={n_req}"
             )
             raise ValueError(msg)
-        cis_res = cis_result
+        e_cis = np.ascontiguousarray(cis_result.excitation_energies[:n_req], dtype=np.float64)
+        amps = np.ascontiguousarray(cis_result.amplitudes[:n_req], dtype=np.float64)
+        cis_converged = cis_result.converged
+        cis_iters = cis_result.iterations
+        cis_tdips = cis_result.transition_dipoles
 
-    e_cis = np.ascontiguousarray(cis_res.excitation_energies[:n_req], dtype=np.float64)
-    amps = np.ascontiguousarray(cis_res.amplitudes[:n_req], dtype=np.float64)
     e_direct = np.empty(n_req, dtype=np.float64)
     e_indirect = np.empty(n_req, dtype=np.float64)
 
@@ -3048,6 +3118,7 @@ def run_ri_cis_d(
         spin_state=spin_norm,
         backend=resolved_backend,
         need_cis_op=False,
+        precomputed_scf_blocks=precomputed_scf_blocks,
     ) as ctx:
         for k in range(n_req):
             xk = amps[k]
@@ -3069,8 +3140,8 @@ def run_ri_cis_d(
         tdips, osc = _cis_transition_dipoles_closed_shell(
             amps, e_cisd, c_act, c_vir, dip_ao, is_singlet=is_singlet
         )
-    elif cis_res.transition_dipoles is not None:
-        tdips = np.ascontiguousarray(cis_res.transition_dipoles[:n_req], dtype=np.float64)
+    elif cis_tdips is not None:
+        tdips = np.ascontiguousarray(cis_tdips[:n_req], dtype=np.float64)
         osc = (2.0 / 3.0) * e_cisd * np.sum(tdips * tdips, axis=1)
     else:
         tdips = None
@@ -3089,8 +3160,8 @@ def run_ri_cis_d(
         transition_dipoles=tdips,
         oscillator_strengths=osc,
         spin_state=spin_norm,
-        converged=cis_res.converged,
-        iterations=cis_res.iterations,
+        converged=cis_converged,
+        iterations=cis_iters,
         rhf_energy=e_rhf,
         mp2_correlation_energy=e_mp2_corr,
         ground_energy=e_mp2_tot,
@@ -3436,18 +3507,8 @@ def run_ri_adc2(
         tol=tol_val,
     )
 
-    # Warm-start from CIS eigenvectors and CIS(D) energies.
+    # Warm-start from CIS eigenvectors and CIS(D) energies reusing B blocks.
     n_guess = min(n_dim, max(n_req + 2, n_req))
-    cis_init = run_ri_cis(
-        rhf_res,
-        ri_ints,
-        n_roots=n_guess,
-        spin_state=spin_norm,
-        n_frozen=n_frz,
-        tol=min(tol_val, 1e-8),
-        backend=resolved_backend,
-    )
-
     dip_ao = _resolve_dipole_ao(rhf_res.mo_coefficients.shape[0], orb_basis, dipole_ao)
     with _ClosedShellADC2Context(
         rhf_res,
@@ -3457,11 +3518,24 @@ def run_ri_adc2(
         backend=resolved_backend,
         need_cis_op=True,
     ) as ctx:
-        vec_guesses = cis_init.amplitudes.reshape(n_guess, ctx.n_dim).T
+        cis_evals, cis_amps, _, _ = _solve_closed_shell_cis_from_blocks(
+            ctx.eps_act,
+            ctx.eps_vir,
+            ctx.b_oo_scf,
+            ctx.b_ov_scf,
+            ctx.b_vv_scf,
+            n_roots=n_guess,
+            is_singlet=ctx.is_singlet,
+            tol=min(tol_val, 1e-8),
+            max_iter=200,
+            backend=resolved_backend,
+            cis_metal_op=ctx._cis_metal,
+        )
+        vec_guesses = cis_amps.reshape(n_guess, ctx.n_dim).T
         omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
-            xk = cis_init.amplitudes[k]
-            ok = float(cis_init.excitation_energies[k])
+            xk = cis_amps[k]
+            ok = float(cis_evals[k])
             e_ind = float(np.sum(xk * ctx.apply_m11_2(xk)))
             _, e_dir, _ = ctx.apply_folded_doubles(xk, ok, return_sigma=False)
             omega_guesses[k] = ok + e_ind + e_dir
@@ -3483,9 +3557,16 @@ def run_ri_adc2(
             dtype=np.float64,
         )
         if dip_ao is not None:
+            dipole_mo = (
+                _transform_dipole_ao_blocks(dip_ao, ctx.c_act, ctx.c_vir)
+                if ctx.is_singlet
+                else None
+            )
             tdips = np.empty((n_req, 3), dtype=np.float64)
             for k in range(n_req):
-                tdips[k] = ctx.isr1_transition_dipole(amplitudes[k], float(roots[k]), dip_ao)
+                tdips[k] = ctx.isr1_transition_dipole(
+                    amplitudes[k], float(roots[k]), dip_ao, dipole_mo=dipole_mo
+                )
             osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
         else:
             tdips = None
@@ -3638,12 +3719,26 @@ def _open_shell_cis_blocks(
     e_ob = np.ascontiguousarray(uhf.mo_energies_beta[n_frozen : uhf.n_beta], dtype=np.float64)
     e_vb = np.ascontiguousarray(uhf.mo_energies_beta[uhf.n_beta : n_mo], dtype=np.float64)
 
-    boo_a = _transform_b_mo_block(b_tensor, c_oa, c_oa, backend=backend)
-    bov_a = _transform_b_mo_block(b_tensor, c_oa, c_va, backend=backend)
-    bvv_a = _transform_b_mo_block(b_tensor, c_va, c_va, backend=backend)
-    boo_b = _transform_b_mo_block(b_tensor, c_ob, c_ob, backend=backend)
-    bov_b = _transform_b_mo_block(b_tensor, c_ob, c_vb, backend=backend)
-    bvv_b = _transform_b_mo_block(b_tensor, c_vb, c_vb, backend=backend)
+    b_dtype = np.float32 if backend == "metal" else np.float64
+    n_aux = int(b_tensor.shape[0])
+    noa, nva = c_oa.shape[1], c_va.shape[1]
+    nob, nvb = c_ob.shape[1], c_vb.shape[1]
+    if noa > 0 and nva > 0:
+        boo_a = _transform_b_mo_block(b_tensor, c_oa, c_oa, backend=backend)
+        bov_a = _transform_b_mo_block(b_tensor, c_oa, c_va, backend=backend)
+        bvv_a = _transform_b_mo_block(b_tensor, c_va, c_va, backend=backend)
+    else:
+        boo_a = np.empty((n_aux, noa, noa), dtype=b_dtype)
+        bov_a = np.empty((n_aux, noa, nva), dtype=b_dtype)
+        bvv_a = np.empty((n_aux, nva, nva), dtype=b_dtype)
+    if nob > 0 and nvb > 0:
+        boo_b = _transform_b_mo_block(b_tensor, c_ob, c_ob, backend=backend)
+        bov_b = _transform_b_mo_block(b_tensor, c_ob, c_vb, backend=backend)
+        bvv_b = _transform_b_mo_block(b_tensor, c_vb, c_vb, backend=backend)
+    else:
+        boo_b = np.empty((n_aux, nob, nob), dtype=b_dtype)
+        bov_b = np.empty((n_aux, nob, nvb), dtype=b_dtype)
+        bvv_b = np.empty((n_aux, nvb, nvb), dtype=b_dtype)
     return (
         c_oa,
         c_va,
@@ -3660,6 +3755,91 @@ def _open_shell_cis_blocks(
         bov_b,
         bvv_b,
     )
+
+
+def _solve_open_shell_ucis_from_blocks(
+    e_oa: np.ndarray,
+    e_va: np.ndarray,
+    e_ob: np.ndarray,
+    e_vb: np.ndarray,
+    boo_a: np.ndarray,
+    bov_a: np.ndarray,
+    bvv_a: np.ndarray,
+    boo_b: np.ndarray,
+    bov_b: np.ndarray,
+    bvv_b: np.ndarray,
+    *,
+    n_roots: int,
+    tol: float,
+    max_iter: int,
+    backend: Literal["cpu", "metal"],
+    ucis_metal_op: OpenShellUCISMetalOperator | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool, int]:
+    noa, nva = int(e_oa.shape[0]), int(e_va.shape[0])
+    nob, nvb = int(e_ob.shape[0]), int(e_vb.shape[0])
+    na1 = noa * nva
+    if backend == "metal":
+        metal_tol = max(tol, _METAL_FP32_DAVIDSON_TOL_FLOOR)
+        if ucis_metal_op is not None:
+            diag = ucis_metal_op.diag()
+            evals, evecs, converged, iters = davidson_eigensolver(
+                ucis_metal_op.matvec,
+                diag,
+                n_roots,
+                tol=metal_tol,
+                max_iter=max_iter,
+                antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
+            )
+        else:
+            with OpenShellUCISMetalOperator(
+                e_oa,
+                e_va,
+                e_ob,
+                e_vb,
+                boo_a,
+                bov_a,
+                bvv_a,
+                boo_b,
+                bov_b,
+                bvv_b,
+            ) as ucis_op:
+                diag = ucis_op.diag()
+                evals, evecs, converged, iters = davidson_eigensolver(
+                    ucis_op.matvec,
+                    diag,
+                    n_roots,
+                    tol=metal_tol,
+                    max_iter=max_iter,
+                    antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
+                )
+    else:
+        eps_diff_a = e_va[None, :] - e_oa[:, None]
+        eps_diff_b = e_vb[None, :] - e_ob[:, None]
+        diag = _ucis_diag(e_oa, e_va, e_ob, e_vb, boo_a, bov_a, bvv_a, boo_b, bov_b, bvv_b)
+
+        def matvec(vec: np.ndarray) -> np.ndarray:
+            return _ucis_matvec(
+                vec,
+                eps_diff_a,
+                eps_diff_b,
+                boo_a,
+                bov_a,
+                bvv_a,
+                boo_b,
+                bov_b,
+                bvv_b,
+            )
+
+        evals, evecs, converged, iters = davidson_eigensolver(
+            matvec,
+            diag,
+            n_roots,
+            tol=tol,
+            max_iter=max_iter,
+        )
+    amps_a = np.ascontiguousarray(evecs[:na1, :].T.reshape(n_roots, noa, nva), dtype=np.float64)
+    amps_b = np.ascontiguousarray(evecs[na1:, :].T.reshape(n_roots, nob, nvb), dtype=np.float64)
+    return evals, amps_a, amps_b, converged, iters
 
 
 def _ucis_diag(
@@ -3868,56 +4048,22 @@ def run_ri_ucis(
         backend=resolved_backend,
     )
 
-    if resolved_backend == "metal":
-        metal_tol = max(tol_val, _METAL_FP32_DAVIDSON_TOL_FLOOR)
-        with OpenShellUCISMetalOperator(
-            e_oa,
-            e_va,
-            e_ob,
-            e_vb,
-            boo_a,
-            bov_a,
-            bvv_a,
-            boo_b,
-            bov_b,
-            bvv_b,
-        ) as ucis_op:
-            diag = ucis_op.diag()
-            evals, evecs, converged, iters = davidson_eigensolver(
-                ucis_op.matvec,
-                diag,
-                n_req,
-                tol=metal_tol,
-                max_iter=max_it,
-                antisymmetry_tol=_METAL_FP32_ANTISYMMETRY_TOL,
-            )
-    else:
-        eps_diff_a = e_va[None, :] - e_oa[:, None]
-        eps_diff_b = e_vb[None, :] - e_ob[:, None]
-        diag = _ucis_diag(e_oa, e_va, e_ob, e_vb, boo_a, bov_a, bvv_a, boo_b, bov_b, bvv_b)
-
-        def matvec(vec: np.ndarray) -> np.ndarray:
-            return _ucis_matvec(
-                vec,
-                eps_diff_a,
-                eps_diff_b,
-                boo_a,
-                bov_a,
-                bvv_a,
-                boo_b,
-                bov_b,
-                bvv_b,
-            )
-
-        evals, evecs, converged, iters = davidson_eigensolver(
-            matvec,
-            diag,
-            n_req,
-            tol=tol_val,
-            max_iter=max_it,
-        )
-    amps_a = np.ascontiguousarray(evecs[:na1, :].T.reshape(n_req, noa, nva), dtype=np.float64)
-    amps_b = np.ascontiguousarray(evecs[na1:, :].T.reshape(n_req, nob, nvb), dtype=np.float64)
+    evals, amps_a, amps_b, converged, iters = _solve_open_shell_ucis_from_blocks(
+        e_oa,
+        e_va,
+        e_ob,
+        e_vb,
+        boo_a,
+        bov_a,
+        bvv_a,
+        boo_b,
+        bov_b,
+        bvv_b,
+        n_roots=n_req,
+        tol=tol_val,
+        max_iter=max_it,
+        backend=resolved_backend,
+    )
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     delta_s2, exc_s2 = _compute_ucis_spin_squared(uhf_res, amps_a, amps_b, n_frozen=n_frz)
 
@@ -3925,10 +4071,10 @@ def run_ri_ucis(
     if dip_ao is not None:
         tdips = np.zeros((n_req, 3), dtype=np.float64)
         if na1 > 0:
-            r_ov_a = np.einsum("xuv,ui,va->xia", dip_ao, c_oa, c_va)
+            r_ov_a = _transform_dipole_ao_ov(dip_ao, c_oa, c_va)
             tdips += np.einsum("nia,xia->nx", amps_a, r_ov_a)
         if nb1 > 0:
-            r_ov_b = np.einsum("xuv,ui,va->xia", dip_ao, c_ob, c_vb)
+            r_ov_b = _transform_dipole_ao_ov(dip_ao, c_ob, c_vb)
             tdips += np.einsum("njb,xjb->nx", amps_b, r_ov_b)
         osc = (2.0 / 3.0) * evals * np.sum(tdips * tdips, axis=1)
     else:
@@ -4007,12 +4153,24 @@ class _OpenShellUADC2Context:
 
         if integrals.b_tensor_mp2 is not None:
             b_corr = integrals.b_tensor_mp2
-            self.boo_a = _transform_b_mo_block(b_corr, c_oa, c_oa, backend=backend)
-            self.bov_a = _transform_b_mo_block(b_corr, c_oa, c_va, backend=backend)
-            self.bvv_a = _transform_b_mo_block(b_corr, c_va, c_va, backend=backend)
-            self.boo_b = _transform_b_mo_block(b_corr, c_ob, c_ob, backend=backend)
-            self.bov_b = _transform_b_mo_block(b_corr, c_ob, c_vb, backend=backend)
-            self.bvv_b = _transform_b_mo_block(b_corr, c_vb, c_vb, backend=backend)
+            b_dtype = np.float32 if backend == "metal" else np.float64
+            n_aux_corr = int(b_corr.shape[0])
+            if self.na1 > 0:
+                self.boo_a = _transform_b_mo_block(b_corr, c_oa, c_oa, backend=backend)
+                self.bov_a = _transform_b_mo_block(b_corr, c_oa, c_va, backend=backend)
+                self.bvv_a = _transform_b_mo_block(b_corr, c_va, c_va, backend=backend)
+            else:
+                self.boo_a = np.empty((n_aux_corr, self.noa, self.noa), dtype=b_dtype)
+                self.bov_a = np.empty((n_aux_corr, self.noa, self.nva), dtype=b_dtype)
+                self.bvv_a = np.empty((n_aux_corr, self.nva, self.nva), dtype=b_dtype)
+            if self.nb1 > 0:
+                self.boo_b = _transform_b_mo_block(b_corr, c_ob, c_ob, backend=backend)
+                self.bov_b = _transform_b_mo_block(b_corr, c_ob, c_vb, backend=backend)
+                self.bvv_b = _transform_b_mo_block(b_corr, c_vb, c_vb, backend=backend)
+            else:
+                self.boo_b = np.empty((n_aux_corr, self.nob, self.nob), dtype=b_dtype)
+                self.bov_b = np.empty((n_aux_corr, self.nob, self.nvb), dtype=b_dtype)
+                self.bvv_b = np.empty((n_aux_corr, self.nvb, self.nvb), dtype=b_dtype)
         else:
             self.boo_a, self.bov_a, self.bvv_a = boo_a_scf, bov_a_scf, bvv_a_scf
             self.boo_b, self.bov_b, self.bvv_b = boo_b_scf, bov_b_scf, bvv_b_scf
@@ -4382,17 +4540,30 @@ class _OpenShellUADC2Context:
         xb_norm: np.ndarray,
         omega: float,
         dipole_ao: np.ndarray,
+        *,
+        dipole_mo_alpha: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+        dipole_mo_beta: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> np.ndarray:
         if self._uadc2_metal is not None:
-            return self._uadc2_metal.isr1_transition_dipole(xa_norm, xb_norm, omega, dipole_ao)
+            return self._uadc2_metal.isr1_transition_dipole(
+                xa_norm,
+                xb_norm,
+                omega,
+                dipole_ao,
+                dipole_mo_alpha=dipole_mo_alpha,
+                dipole_mo_beta=dipole_mo_beta,
+            )
 
         tdip = np.zeros(3, dtype=np.float64)
         y_aa, y_bb, y_ab, _ = self._compute_doubles(xa_norm, xb_norm, omega)
 
         if self.na1 > 0:
-            r_oo_a = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_oa, self.c_oa)
-            r_ov_a = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_oa, self.c_va)
-            r_vv_a = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_va, self.c_va)
+            if dipole_mo_alpha is None:
+                r_oo_a, r_ov_a, r_vv_a = _transform_dipole_ao_blocks(
+                    dipole_ao, self.c_oa, self.c_va
+                )
+            else:
+                r_oo_a, r_ov_a, r_vv_a = dipole_mo_alpha
             tdip += np.einsum("ia,xia->x", xa_norm, r_ov_a)
 
             ty_vo_a = np.einsum("ijab,jb->ai", self.t2_aa, xa_norm)
@@ -4406,9 +4577,12 @@ class _OpenShellUADC2Context:
             tdip += np.einsum("ij,xij->x", d_oo_a, r_oo_a) + np.einsum("ab,xab->x", d_vv_a, r_vv_a)
 
         if self.nb1 > 0:
-            r_oo_b = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_ob, self.c_ob)
-            r_ov_b = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_ob, self.c_vb)
-            r_vv_b = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_vb, self.c_vb)
+            if dipole_mo_beta is None:
+                r_oo_b, r_ov_b, r_vv_b = _transform_dipole_ao_blocks(
+                    dipole_ao, self.c_ob, self.c_vb
+                )
+            else:
+                r_oo_b, r_ov_b, r_vv_b = dipole_mo_beta
             tdip += np.einsum("ia,xia->x", xb_norm, r_ov_b)
 
             ty_vo_b = np.einsum("ijab,jb->ai", self.t2_bb, xb_norm)
@@ -4556,16 +4730,8 @@ def run_ri_uadc2(
         tol=tol_val,
     )
 
+    # Warm-start from UCIS eigenvectors reusing already-transformed B blocks.
     n_guess = min(n_dim, max(n_req + 2, n_req))
-    ucis_init = run_ri_ucis(
-        uhf_res,
-        ri_ints,
-        n_roots=n_guess,
-        n_frozen=n_frz,
-        tol=min(tol_val, 1e-8),
-        backend=resolved_backend,
-    )
-
     dip_ao = _resolve_dipole_ao(uhf_res.mo_coefficients_alpha.shape[0], orb_basis, dipole_ao)
     with _OpenShellUADC2Context(
         uhf_res,
@@ -4573,16 +4739,33 @@ def run_ri_uadc2(
         n_frozen=n_frz,
         backend=resolved_backend,
     ) as ctx:
+        ucis_evals, ucis_amps_a, ucis_amps_b, _, _ = _solve_open_shell_ucis_from_blocks(
+            ctx.e_oa,
+            ctx.e_va,
+            ctx.e_ob,
+            ctx.e_vb,
+            ctx.boo_a_scf,
+            ctx.bov_a_scf,
+            ctx.bvv_a_scf,
+            ctx.boo_b_scf,
+            ctx.bov_b_scf,
+            ctx.bvv_b_scf,
+            n_roots=n_guess,
+            tol=min(tol_val, 1e-8),
+            max_iter=200,
+            backend=resolved_backend,
+            ucis_metal_op=ctx._ucis_metal,
+        )
         vec_guesses = np.vstack(
             [
-                ucis_init.amplitudes_alpha.reshape(n_guess, ctx.na1).T,
-                ucis_init.amplitudes_beta.reshape(n_guess, ctx.nb1).T,
+                ucis_amps_a.reshape(n_guess, ctx.na1).T,
+                ucis_amps_b.reshape(n_guess, ctx.nb1).T,
             ]
         )
         omega_guesses = np.empty(n_req, dtype=np.float64)
         for k in range(n_req):
             vk = vec_guesses[:, k]
-            ok = float(ucis_init.excitation_energies[k])
+            ok = float(ucis_evals[k])
             sig_k, _ = ctx.m_eff_matvec(vk, ok)
             omega_guesses[k] = float(np.dot(vk, sig_k))
 
@@ -4605,10 +4788,21 @@ def run_ri_uadc2(
             x1_vecs[ctx.na1 :, :].T.reshape(n_req, ctx.nob, ctx.nvb), dtype=np.float64
         )
         if dip_ao is not None:
+            dipole_mo_a = (
+                _transform_dipole_ao_blocks(dip_ao, ctx.c_oa, ctx.c_va) if ctx.na1 > 0 else None
+            )
+            dipole_mo_b = (
+                _transform_dipole_ao_blocks(dip_ao, ctx.c_ob, ctx.c_vb) if ctx.nb1 > 0 else None
+            )
             tdips = np.empty((n_req, 3), dtype=np.float64)
             for k in range(n_req):
                 tdips[k] = ctx.isr1_transition_dipole(
-                    amps_a[k], amps_b[k], float(roots[k]), dip_ao
+                    amps_a[k],
+                    amps_b[k],
+                    float(roots[k]),
+                    dip_ao,
+                    dipole_mo_alpha=dipole_mo_a,
+                    dipole_mo_beta=dipole_mo_b,
                 )
             osc = (2.0 / 3.0) * roots * np.sum(tdips * tdips, axis=1)
         else:

@@ -929,6 +929,18 @@ def _build_b_iap_ozaki(
     return b_iap
 
 
+def _max_abs_without_copy(arr: np.ndarray) -> float:
+    """Return max(|arr|) without materializing a full abs(arr) temporary."""
+
+    if arr.size == 0:
+        return 0.0
+    lo = float(np.min(arr))
+    hi = float(np.max(arr))
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        return math.nan if (math.isnan(lo) or math.isnan(hi)) else math.inf
+    return max(abs(lo), abs(hi))
+
+
 def contract_ri_b_metal(
     projector: np.ndarray,
     eri_2d: np.ndarray,
@@ -1028,8 +1040,8 @@ def contract_ri_b_metal(
 
     ensure_metal_fp32_available()
     with np.errstate(over="ignore", invalid="ignore"):
-        proj_max = float(np.max(np.abs(proj)))
-        eri_max = float(np.max(np.abs(eri)))
+        proj_max = _max_abs_without_copy(proj)
+        eri_max = _max_abs_without_copy(eri)
     if proj_max == 0.0 or eri_max == 0.0:
         return np.zeros((n_eff, n_cols), dtype=np.float64)
     if not (

@@ -30,7 +30,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
-from mlx_atomistic.qc._mp2_metal import contract_ri_b_metal
+from mlx_atomistic.qc._mp2_metal import _max_abs_without_copy, contract_ri_b_metal
 from mlx_atomistic.qc._validation import (
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
@@ -122,6 +122,36 @@ def _symmetrize_tensor_inplace(tensor: np.ndarray, *, chunk: int = _CHECK_CHUNK)
         blk = tensor[p0 : p0 + chunk]
         sym = 0.5 * blk + 0.5 * blk.transpose(0, 2, 1)
         tensor[p0 : p0 + chunk] = sym
+
+
+def _freeze_ri_b_tensor(value: np.ndarray, name: str, n_ao: int) -> np.ndarray:
+    if (
+        isinstance(value, np.ndarray)
+        and value.base is None
+        and not value.flags.writeable
+        and value.dtype == np.float64
+        and value.flags.c_contiguous
+        and value.ndim == 3
+        and value.shape[0] >= 1
+        and value.shape[1:] == (n_ao, n_ao)
+    ):
+        if _check_chunked_finite_and_symmetric(value, name) == 0.0:
+            return value
+        out = _as_real_f64_contiguous(value, name, copy=True)
+        _symmetrize_tensor_inplace(out)
+        out.setflags(write=False)
+        return out
+    out = _as_real_f64_contiguous(value, name, copy=True)
+    if out.ndim != 3 or out.shape[0] < 1 or out.shape[1:] != (n_ao, n_ao):
+        msg = (
+            f"{name} must have shape (n_aux, {n_ao}, {n_ao}) with n_aux >= 1, "
+            f"got {out.shape}"
+        )
+        raise ValueError(msg)
+    _check_chunked_finite_and_symmetric(out, name)
+    _symmetrize_tensor_inplace(out)
+    out.setflags(write=False)
+    return out
 
 
 def _validate_overlap_psd(overlap: np.ndarray) -> None:
@@ -216,8 +246,8 @@ def _fp32_contraction_operands_safe(proj: np.ndarray, eri: np.ndarray) -> bool:
     """Return True when both contraction operands sit safely in normal float32 range."""
 
     with np.errstate(over="ignore", invalid="ignore"):
-        proj_max = float(np.max(np.abs(proj))) if proj.size else 0.0
-        eri_max = float(np.max(np.abs(eri))) if eri.size else 0.0
+        proj_max = _max_abs_without_copy(proj)
+        eri_max = _max_abs_without_copy(eri)
     return (
         np.isfinite(proj_max)
         and np.isfinite(eri_max)
@@ -317,7 +347,7 @@ def build_ri_b_tensor(
 
     with np.errstate(over="ignore", invalid="ignore"):
         anorm = float(np.max(np.sum(np.abs(j2c_sym), axis=0)))
-        eri_max = float(np.max(np.abs(eri_2d))) if eri_2d.size else 0.0
+        eri_max = _max_abs_without_copy(eri_2d)
     eri_fp32_ok = np.isfinite(eri_max) and 1e-15 <= eri_max <= 1e15
     use_eigh = (
         not np.isfinite(anorm)
@@ -608,33 +638,11 @@ class RIIntegrals:
             self.n_electrons,
         )
         n_ao = overlap.shape[0]
-        b_tensor = _as_real_f64_contiguous(self.b_tensor, "b_tensor", copy=True)
-        if (
-            b_tensor.ndim != 3
-            or b_tensor.shape[0] < 1
-            or b_tensor.shape[1:] != (n_ao, n_ao)
-        ):
-            msg = (
-                f"b_tensor must have shape (n_aux, {n_ao}, {n_ao}) with n_aux >= 1, "
-                f"got {b_tensor.shape}"
-            )
-            raise ValueError(msg)
-        _check_chunked_finite_and_symmetric(b_tensor, "b_tensor")
-        _symmetrize_tensor_inplace(b_tensor)
-        b_tensor.setflags(write=False)
+        b_tensor = _freeze_ri_b_tensor(self.b_tensor, "b_tensor", n_ao)
 
         b_mp2: np.ndarray | None = None
         if self.b_tensor_mp2 is not None:
-            b_mp2 = _as_real_f64_contiguous(self.b_tensor_mp2, "b_tensor_mp2", copy=True)
-            if b_mp2.ndim != 3 or b_mp2.shape[0] < 1 or b_mp2.shape[1:] != (n_ao, n_ao):
-                msg = (
-                    f"b_tensor_mp2 must have shape (n_aux_mp2, {n_ao}, {n_ao}) with "
-                    f"n_aux_mp2 >= 1, got {b_mp2.shape}"
-                )
-                raise ValueError(msg)
-            _check_chunked_finite_and_symmetric(b_mp2, "b_tensor_mp2")
-            _symmetrize_tensor_inplace(b_mp2)
-            b_mp2.setflags(write=False)
+            b_mp2 = _freeze_ri_b_tensor(self.b_tensor_mp2, "b_tensor_mp2", n_ao)
 
         geom_fp = _validate_optional_fingerprint(
             self.geometry_fingerprint, "geometry_fingerprint"

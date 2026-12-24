@@ -405,6 +405,10 @@ def _run_rimp2_impl(
     n_virt = n_mo - n_occ
 
     if n_occ_active == 0 or n_virt == 0:
+        if profile is not None:
+            profile["b_iap_transform_s"] = 0.0
+            profile["prepack_s"] = 0.0
+            profile["contract_reduce_s"] = 0.0
         return RIMP2Result(
             correlation_energy=0.0,
             total_energy=float(rhf.total_energy),

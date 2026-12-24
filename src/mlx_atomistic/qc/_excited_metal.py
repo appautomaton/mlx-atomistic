@@ -432,6 +432,61 @@ def _contract_v_to_sigma_gpu(
     return sig
 
 
+def _transform_dipole_ao_ov(
+    dipole_ao: np.ndarray,
+    c_occ: np.ndarray,
+    c_vir: np.ndarray,
+) -> np.ndarray:
+    """Transform AO dipole integrals to the ``(3, n_occ, n_virt)`` MO block."""
+
+    n_occ = c_occ.shape[1]
+    n_vir = c_vir.shape[1]
+    r_ov = np.empty((3, n_occ, n_vir), dtype=np.float64)
+    if n_occ == 0 or n_vir == 0:
+        return r_ov
+    occ_first = n_occ <= n_vir
+    for x in range(3):
+        dip_x = dipole_ao[x]
+        if occ_first:
+            r_ov[x] = (c_occ.T @ dip_x) @ c_vir
+        else:
+            r_ov[x] = c_occ.T @ (dip_x @ c_vir)
+    return r_ov
+
+
+def _transform_dipole_ao_blocks(
+    dipole_ao: np.ndarray,
+    c_occ: np.ndarray,
+    c_vir: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Transform AO dipole integrals to ``(r_oo, r_ov, r_vv)`` MO blocks."""
+
+    n_occ = c_occ.shape[1]
+    n_vir = c_vir.shape[1]
+    r_oo = np.empty((3, n_occ, n_occ), dtype=np.float64)
+    r_ov = np.empty((3, n_occ, n_vir), dtype=np.float64)
+    r_vv = np.empty((3, n_vir, n_vir), dtype=np.float64)
+    if n_occ == 0 and n_vir == 0:
+        return r_oo, r_ov, r_vv
+    if n_occ == 0:
+        for x in range(3):
+            r_vv[x] = (c_vir.T @ dipole_ao[x]) @ c_vir
+        return r_oo, r_ov, r_vv
+    if n_vir == 0:
+        for x in range(3):
+            r_oo[x] = (c_occ.T @ dipole_ao[x]) @ c_occ
+        return r_oo, r_ov, r_vv
+    c_all = np.concatenate((c_occ, c_vir), axis=1)
+    for x in range(3):
+        half = c_all.T @ dipole_ao[x]
+        half_o = half[:n_occ]
+        half_v = half[n_occ:]
+        r_oo[x] = half_o @ c_occ
+        r_ov[x] = half_o @ c_vir
+        r_vv[x] = half_v @ c_vir
+    return r_oo, r_ov, r_vv
+
+
 def transform_b_mo_block_metal(
     b_tensor: np.ndarray,
     c_left: np.ndarray,
@@ -441,7 +496,7 @@ def transform_b_mo_block_metal(
 
     Chunks along ``n_aux`` so live GPU scratch stays within 128 MiB per chunk,
     contracting the smaller orbital dimension first to minimize FLOPs and
-    temporary memory.
+    temporary memory. Returns FP32 slabs directly to avoid host FP64 round-trips.
 
     Args:
         b_tensor: AO-basis RI three-center factor of shape
@@ -450,18 +505,18 @@ def transform_b_mo_block_metal(
         c_right: Right MO coefficient matrix of shape ``(n_ao, n_r)``.
 
     Returns:
-        Contiguous float64 array of shape ``(n_aux, n_l, n_r)``.
+        Contiguous float32 array of shape ``(n_aux, n_l, n_r)``.
     """
 
     n_aux, n_ao, _ = b_tensor.shape
     n_l = c_left.shape[1]
     n_r = c_right.shape[1]
     if n_aux == 0 or n_l == 0 or n_r == 0:
-        return np.empty((n_aux, n_l, n_r), dtype=np.float64)
+        return np.empty((n_aux, n_l, n_r), dtype=np.float32)
     if n_ao == 0:
-        return np.zeros((n_aux, n_l, n_r), dtype=np.float64)
+        return np.zeros((n_aux, n_l, n_r), dtype=np.float32)
 
-    out = np.empty((n_aux, n_l, n_r), dtype=np.float64)
+    out = np.empty((n_aux, n_l, n_r), dtype=np.float32)
     bytes_per_p = max(1, 4 * (n_ao * n_ao + n_ao * min(n_l, n_r) + n_l * n_r))
     p_blk = max(1, min(n_aux, _TRANSFORM_CHUNK_CAP_BYTES // bytes_per_p))
     left_first = n_l < n_r
@@ -495,7 +550,7 @@ def transform_b_mo_block_metal(
             if c_left is c_right:
                 res = 0.5 * (res + mx.swapaxes(res, 1, 2))
             mx.eval(res)
-            out[p0:p1] = np.asarray(res, dtype=np.float64)
+            out[p0:p1] = np.asarray(res, dtype=np.float32)
             del b_blk, res
         del c_left_t, c_right_t
     return out
@@ -590,9 +645,9 @@ class ClosedShellCISMetalOperator:
 
         diag = self.eps_diff.copy()
         if self.is_singlet:
-            diag += 2.0 * np.einsum("pia,pia->ia", self.b_ov, self.b_ov)
-        b_oo_d = np.diagonal(self.b_oo, axis1=1, axis2=2)
-        b_vv_d = np.diagonal(self.b_vv, axis1=1, axis2=2)
+            diag += 2.0 * np.einsum("pia,pia->ia", self.b_ov, self.b_ov, dtype=np.float64)
+        b_oo_d = np.diagonal(self.b_oo, axis1=1, axis2=2).astype(np.float64, copy=False)
+        b_vv_d = np.diagonal(self.b_vv, axis1=1, axis2=2).astype(np.float64, copy=False)
         diag -= b_oo_d.T @ b_vv_d
         return np.ascontiguousarray(diag.ravel(), dtype=np.float64)
 
@@ -809,8 +864,10 @@ class OpenShellUCISMetalOperator:
             if eo.size == 0 or ev.size == 0:
                 continue
             d = (ev[None, :] - eo[:, None]).copy()
-            d += np.einsum("pia,pia->ia", bov, bov)
-            d -= np.diagonal(boo, axis1=1, axis2=2).T @ np.diagonal(bvv, axis1=1, axis2=2)
+            d += np.einsum("pia,pia->ia", bov, bov, dtype=np.float64)
+            b_oo_d = np.diagonal(boo, axis1=1, axis2=2).astype(np.float64, copy=False)
+            b_vv_d = np.diagonal(bvv, axis1=1, axis2=2).astype(np.float64, copy=False)
+            d -= b_oo_d.T @ b_vv_d
             parts.append(d.ravel())
         return np.ascontiguousarray(np.concatenate(parts), dtype=np.float64)
 
@@ -1435,6 +1492,8 @@ class ClosedShellADC2MetalOps:
         x1_norm: np.ndarray,
         omega: float,
         dipole_ao: np.ndarray,
+        *,
+        dipole_mo: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Compute first-order ISR transition dipole for a closed-shell ADC(2) root.
 
@@ -1442,6 +1501,8 @@ class ClosedShellADC2MetalOps:
             x1_norm: Normalized singles amplitude matrix ``(n_occ, n_virt)``.
             omega: Root excitation energy in Hartree.
             dipole_ao: AO electric dipole integrals of shape ``(3, n_ao, n_ao)``.
+            dipole_mo: Optional pre-transformed ``(r_oo, r_ov, r_vv)`` MO dipole
+                blocks.
 
         Returns:
             Transition dipole vector of shape ``(3,)`` in atomic units.
@@ -1453,9 +1514,10 @@ class ClosedShellADC2MetalOps:
         assert self._eps_act_gpu is not None and self._eps_vv_gpu is not None
 
         no, nv, n_aux = self.no, self.nv, self.n_aux
-        r_oo = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_act, self.c_act)
-        r_ov = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_act, self.c_vir)
-        r_vv = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_vir, self.c_vir)
+        if dipole_mo is None:
+            r_oo, r_ov, r_vv = _transform_dipole_ao_blocks(dipole_ao, self.c_act, self.c_vir)
+        else:
+            r_oo, r_ov, r_vv = dipole_mo
 
         tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x1_norm, r_ov)
         vo_eff = np.zeros((no, nv), dtype=np.float64)
@@ -2765,6 +2827,9 @@ class OpenShellUADC2MetalOps:
         xb_norm: np.ndarray,
         omega: float,
         dipole_ao: np.ndarray,
+        *,
+        dipole_mo_alpha: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+        dipole_mo_beta: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> np.ndarray:
         """Compute first-order ISR transition dipole for an open-shell UADC(2) root.
 
@@ -2773,6 +2838,10 @@ class OpenShellUADC2MetalOps:
             xb_norm: Normalized beta singles matrix ``(nob, nvb)``.
             omega: Root excitation energy in Hartree.
             dipole_ao: AO electric dipole integrals of shape ``(3, n_ao, n_ao)``.
+            dipole_mo_alpha: Optional pre-transformed alpha ``(r_oo, r_ov, r_vv)``
+                MO dipole blocks.
+            dipole_mo_beta: Optional pre-transformed beta ``(r_oo, r_ov, r_vv)``
+                MO dipole blocks.
 
         Returns:
             Transition dipole vector of shape ``(3,)`` in atomic units.
@@ -3019,16 +3088,22 @@ class OpenShellUADC2MetalOps:
             del xa_gpu, xb_gpu, bta_iap, btb_iap
 
         if self.na1 > 0:
-            r_oo_a = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_oa, self.c_oa)
-            r_ov_a = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_oa, self.c_va)
-            r_vv_a = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_va, self.c_va)
+            if dipole_mo_alpha is None:
+                r_oo_a, r_ov_a, r_vv_a = _transform_dipole_ao_blocks(
+                    dipole_ao, self.c_oa, self.c_va
+                )
+            else:
+                r_oo_a, r_ov_a, r_vv_a = dipole_mo_alpha
             tdip += np.einsum("ia,xia->x", xa_norm + ty_ov_a, r_ov_a)
             tdip += np.einsum("ij,xij->x", d_oo_a, r_oo_a) + np.einsum("ab,xab->x", d_vv_a, r_vv_a)
 
         if self.nb1 > 0:
-            r_oo_b = np.einsum("xuv,ui,vj->xij", dipole_ao, self.c_ob, self.c_ob)
-            r_ov_b = np.einsum("xuv,ui,va->xia", dipole_ao, self.c_ob, self.c_vb)
-            r_vv_b = np.einsum("xuv,ua,vb->xab", dipole_ao, self.c_vb, self.c_vb)
+            if dipole_mo_beta is None:
+                r_oo_b, r_ov_b, r_vv_b = _transform_dipole_ao_blocks(
+                    dipole_ao, self.c_ob, self.c_vb
+                )
+            else:
+                r_oo_b, r_ov_b, r_vv_b = dipole_mo_beta
             tdip += np.einsum("ia,xia->x", xb_norm + ty_ov_b, r_ov_b)
             tdip += np.einsum("ij,xij->x", d_oo_b, r_oo_b) + np.einsum("ab,xab->x", d_vv_b, r_vv_b)
 

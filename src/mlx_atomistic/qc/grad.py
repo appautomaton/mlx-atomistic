@@ -1617,7 +1617,14 @@ def _make_local_ri_integrals(
         nuclear_repulsion_energy,
         system.n_electrons,
     )
-    b_ro = b_scf.copy()
+    if (
+        isinstance(b_scf, np.ndarray)
+        and b_scf.dtype == np.float64
+        and b_scf.flags.c_contiguous
+    ):
+        b_ro = b_scf.view()
+    else:
+        b_ro = np.ascontiguousarray(b_scf, dtype=np.float64)
     b_ro.setflags(write=False)
     ints_local = object.__new__(RIIntegrals)
     object.__setattr__(ints_local, "overlap", ovlp)
