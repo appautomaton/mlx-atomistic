@@ -1471,25 +1471,21 @@ def compute_hbonds(
             cross_norm = mx.sqrt(cross_x * cross_x + cross_y * cross_y + cross_z * cross_z)
             dot_val = mx.sum(vec_hd * vec_ha, axis=-1)
             ang_deg_mx = mx.arctan2(cross_norm, dot_val) * (180.0 / float(np.pi))
-            mx.eval(dist_mx, ang_deg_mx, hd_r2_mx, ha_r2_mx)
-
-            dist_np = np.asarray(dist_mx, dtype=np.float64)
-            ang_np = np.asarray(ang_deg_mx, dtype=np.float64)
-            hd_r2_np = np.asarray(hd_r2_mx, dtype=np.float64)
-            ha_r2_np = np.asarray(ha_r2_mx, dtype=np.float64)
-            chunk_contacts = (dist_np <= dist_cut) & (ang_np >= ang_cut)
-
-            # Refine cutoff-borderline or near-zero vector candidates in FP64 for exactness.
-            borderline = (
-                (np.abs(dist_np - dist_cut) <= _HBOND_DIST_REFINE_MARGIN)
-                | (np.abs(ang_np - ang_cut) <= _HBOND_ANGLE_REFINE_MARGIN_DEG)
-                | (hd_r2_np < 1e-4)
-                | (ha_r2_np < 1e-4)
-                | (~np.isfinite(dist_np))
-                | (~np.isfinite(ang_np))
+            chunk_contacts_mx = (dist_mx <= dist_cut) & (ang_deg_mx >= ang_cut)
+            borderline_mx = (
+                (mx.abs(dist_mx - dist_cut) <= _HBOND_DIST_REFINE_MARGIN)
+                | (mx.abs(ang_deg_mx - ang_cut) <= _HBOND_ANGLE_REFINE_MARGIN_DEG)
+                | (hd_r2_mx < 1e-4)
+                | (ha_r2_mx < 1e-4)
+                | (~mx.isfinite(dist_mx))
+                | (~mx.isfinite(ang_deg_mx))
             )
-            if np.any(borderline):
-                b_idx = np.flatnonzero(borderline)
+            any_borderline_mx = mx.any(borderline_mx)
+            mx.eval(chunk_contacts_mx, any_borderline_mx)
+
+            chunk_contacts = np.asarray(chunk_contacts_mx, dtype=bool).copy()
+            if bool(any_borderline_mx.item()):
+                b_idx = np.flatnonzero(np.asarray(borderline_mx, dtype=bool))
                 chunk_contacts[b_idx] = _eval_hbonds_fp64(
                     frame_pos_f64, sub_trip[b_idx], mat_f64, inv_f64, is_ortho
                 )

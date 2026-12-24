@@ -138,6 +138,83 @@ def _float64_grid_dot(left: mx.array, right: mx.array, dv: float) -> float:
     return float(np.dot(left_np, right_np) * float(dv))
 
 
+def _float64_scaled_diff_norm(
+    target: mx.array,
+    scale: float,
+    current: mx.array,
+    dv: float,
+) -> float:
+    """Compute ``sqrt(sum((target * scale - current)^2) * dv)`` in double-float on device."""
+
+    scale_f64 = float(scale)
+    if (
+        isinstance(target, mx.array)
+        and isinstance(current, mx.array)
+        and target.dtype == mx.float32
+        and current.dtype == mx.float32
+        and np.isfinite(scale_f64)
+    ):
+        t_flat = target.reshape(-1)
+        c_flat = current.reshape(-1)
+        if t_flat.shape != c_flat.shape:
+            msg = (
+                "scaled diff norm requires matching sizes, "
+                f"got {t_flat.shape[0]} and {c_flat.shape[0]}"
+            )
+            raise ValueError(msg)
+        if t_flat.shape[0] == 0:
+            return 0.0
+        s_hi = float(np.float32(scale_f64))
+        s_lo = float(np.float32(scale_f64 - s_hi))
+        s_hi_mx = mx.array(s_hi, dtype=mx.float32)
+        s_lo_mx = mx.array(s_lo, dtype=mx.float32)
+        p_hi, p_lo = _df_two_prod(t_flat, s_hi_mx)
+        t_hi, t_lo = _df_two_sum(p_hi, p_lo + t_flat * s_lo_mx)
+        d_hi, d_lo = _df_add(t_hi, t_lo, -c_flat, mx.zeros_like(c_flat))
+        max_d_mx = mx.max(mx.abs(d_hi))
+        max_t_mx = mx.max(mx.abs(t_flat))
+        sq_p_hi, sq_p_lo = _df_two_prod(d_hi, d_hi)
+        sq_hi, sq_lo = _df_two_sum(sq_p_hi, sq_p_lo + 2.0 * d_hi * d_lo)
+        hi_1d = sq_hi
+        lo_1d = sq_lo
+        n = hi_1d.shape[0]
+        while n > 1:
+            half = n // 2
+            r_hi, r_lo = _df_add(
+                hi_1d[:half], lo_1d[:half], hi_1d[half : 2 * half], lo_1d[half : 2 * half]
+            )
+            if n % 2 == 1:
+                hi_1d = mx.concatenate([r_hi, hi_1d[-1:]], axis=0)
+                lo_1d = mx.concatenate([r_lo, lo_1d[-1:]], axis=0)
+            else:
+                hi_1d, lo_1d = r_hi, r_lo
+            n = hi_1d.shape[0]
+        mx.eval(max_d_mx, max_t_mx, hi_1d, lo_1d)
+        max_d = float(max_d_mx.item())
+        max_t = float(max_t_mx.item())
+        total_sq = float(hi_1d[0].item()) + float(lo_1d[0].item())
+        if (
+            np.isfinite(max_d)
+            and np.isfinite(max_t)
+            and np.isfinite(total_sq)
+            and total_sq >= 0.0
+            and max_t <= _DEKKER_SAFE_MAX_F32
+            and abs(s_hi) <= _DEKKER_SAFE_MAX_F32
+            and (
+                max_d == 0.0
+                or (
+                    max_d <= _DEKKER_SAFE_MAX_F32
+                    and (max_d * max_d) >= _DEKKER_SAFE_MIN_PROD_F32
+                )
+            )
+        ):
+            return float(np.sqrt(total_sq * float(dv)))
+    delta_np = np.asarray(target, dtype=np.float64) * scale_f64 - np.asarray(
+        current, dtype=np.float64
+    )
+    return float(np.sqrt(np.sum(delta_np * delta_np, dtype=np.float64) * float(dv)))
+
+
 @dataclass(frozen=True)
 class XCResult:
     """Exchange-correlation energy density, total energy, and potential."""

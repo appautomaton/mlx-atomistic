@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -10,7 +12,12 @@ import mlx_atomistic.analysis as analysis_mod
 import mlx_atomistic.forcefields as ff_mod
 from mlx_atomistic.analysis import compute_hbonds, compute_local_electric_field
 from mlx_atomistic.core import Cell
-from mlx_atomistic.dft.xc import _float64_grid_dot, _float64_grid_integral
+from mlx_atomistic.dft import _periodic_scf_engine as scf_engine
+from mlx_atomistic.dft.xc import (
+    _float64_grid_dot,
+    _float64_grid_integral,
+    _float64_scaled_diff_norm,
+)
 from mlx_atomistic.forcefields import HarmonicBondPotential, NonbondedPotential
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.pme import PMEConfig
@@ -49,6 +56,49 @@ def test_dft_xc_compensated_grid_integral_and_dot_parity() -> None:
         _float64_grid_dot(mx.zeros((0,), dtype=mx.float32), mx.ones((5,), dtype=mx.float32), dv)
     with pytest.raises(ValueError, match="matching sizes"):
         _float64_grid_dot(mx.ones((1,), dtype=mx.float32), mx.ones((5,), dtype=mx.float32), dv)
+
+
+def test_dft_scf_scaled_diff_norm_preserves_density_gate_boundary() -> None:
+    """Verify on-device scaled residual matches FP64 at the default 1e-5 SCF gate."""
+
+    cfg = scf_engine.PeriodicSCFConfig()
+    raw = np.empty((8, 8, 8), dtype=np.float32)
+    raw[:4] = 0.031250886619091034
+    raw[4:] = 0.031249117106199265
+    current = np.full_like(raw, 0.03125)
+    dv, electrons = 0.25, 4.0
+
+    old_scale = electrons / (raw.astype(np.float64).sum() * dv)
+    old_delta = raw.astype(np.float64) * old_scale - current.astype(np.float64)
+    old_res = float(np.sqrt(np.sum(old_delta * old_delta, dtype=np.float64) * dv))
+
+    target_mx = mx.array(raw, dtype=mx.float32)
+    current_mx = mx.array(current, dtype=mx.float32)
+    new_scale = electrons / _float64_grid_integral(target_mx, dv)
+    new_res = _float64_scaled_diff_norm(target_mx, new_scale, current_mx, dv)
+    assert abs(new_res - old_res) <= 1e-12 * max(old_res, 1.0)
+
+    controller = SimpleNamespace(setup=SimpleNamespace(config=cfg), progress=SimpleNamespace())
+
+    def _accepts(res_val: float) -> bool:
+        outcome = SimpleNamespace(
+            density_residual=res_val,
+            energy_delta=0.0,
+            eigen_residuals_directly_validated=True,
+            all_eigen_converged=True,
+            max_orbital_residual=0.0,
+            target_density=target_mx * new_scale,
+            spin_densities=None,
+            target_spin_densities=None,
+        )
+        return bool(
+            scf_engine._PeriodicSCFController._accept_converged(
+                controller, cfg.min_iterations + 1, outcome
+            )
+        )
+
+    assert _accepts(old_res) is False
+    assert _accepts(new_res) is False
 
 
 def test_hbonds_chunking_cutoff_inclusivity_and_skewed_offset(

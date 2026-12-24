@@ -98,6 +98,7 @@ from mlx_atomistic.dft.xc import (
     XCResult,
     _float64_grid_dot,
     _float64_grid_integral,
+    _float64_scaled_diff_norm,
 )
 
 _ORIGINAL_NONLOCAL_BUILDER = _periodic_nonlocal_operator
@@ -1162,9 +1163,10 @@ class _PeriodicSCFController:
             dv = self.setup.system.grid.dv
             target_count = _float64_grid_integral(target_density, dv)
             scale = self.setup.system.electron_count / target_count
+            density_residual = _float64_scaled_diff_norm(
+                target_density, scale, self.progress.density, dv
+            )
             target_density = target_density * scale
-            delta = target_density - self.progress.density
-            density_residual = float(np.sqrt(_float64_grid_dot(delta, delta, dv)))
         band_energy = sum(
             result.integration_weight
             * float(
