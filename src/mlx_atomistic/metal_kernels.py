@@ -5076,31 +5076,47 @@ _SMALL_CONSTRAINT_CLUSTER_POSITION_SOURCE = r"""
     int iterations = params[1];
     int periodic = params[2];
     float3 reference[4];
-    float3 original[4];
-    float3 current[4];
+    float3 predicted[4];
+    float3 delta[4] = {
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f)
+    };
     float inverse_mass[4];
     float3 reference_delta[3];
+    float3 predicted_delta[3];
 
     for (int slot = 0; slot < 4; slot++) {
         bool valid = slot < atom_count;
         int atom = valid ? cluster_atoms[4 * cluster + slot] : 0;
         reference[slot] = constraint_load3(reference_positions, atom);
-        original[slot] = constraint_load3(predicted_positions, atom);
-        current[slot] = original[slot];
+        predicted[slot] = constraint_load3(predicted_positions, atom);
         inverse_mass[slot] = valid ? 1.0f / masses[atom] : 0.0f;
     }
     for (int pair = 0; pair < 3; pair++) {
         int left_slot = pair_slots[6 * cluster + 2 * pair + 0];
         int right_slot = pair_slots[6 * cluster + 2 * pair + 1];
-        reference_delta[pair] = pair < pair_count
-            ? constraint_minimum_image(
+        if (pair < pair_count) {
+            reference_delta[pair] = constraint_minimum_image(
                 reference[left_slot] - reference[right_slot],
                 box,
                 periodic
-            )
-            : float3(0.0f);
+            );
+            predicted_delta[pair] = constraint_minimum_image(
+                predicted[left_slot] - predicted[right_slot],
+                box,
+                periodic
+            );
+        }
+        else {
+            reference_delta[pair] = float3(0.0f);
+            predicted_delta[pair] = float3(0.0f);
+        }
     }
 
+    // Keep displacements relative to the predicted bond vectors so FP32 rounding
+    // does not depend on the magnitude of the absolute coordinates.
     for (int iteration = 0; iteration < iterations; iteration++) {
         float3 correction[4] = {
             float3(0.0f),
@@ -5111,18 +5127,15 @@ _SMALL_CONSTRAINT_CLUSTER_POSITION_SOURCE = r"""
         for (int pair = 0; pair < pair_count; pair++) {
             int left_slot = pair_slots[6 * cluster + 2 * pair + 0];
             int right_slot = pair_slots[6 * cluster + 2 * pair + 1];
-            float3 displacement = constraint_minimum_image(
-                current[left_slot] - current[right_slot],
-                box,
-                periodic
-            );
+            float3 displacement =
+                predicted_delta[pair] + (delta[left_slot] - delta[right_slot]);
             float target = target_distances[3 * cluster + pair];
             float error_squared = target * target - dot(displacement, displacement);
             float inverse_mass_sum =
                 inverse_mass[left_slot] + inverse_mass[right_slot];
             float denominator = 2.0f * inverse_mass_sum
                 * dot(displacement, reference_delta[pair]);
-            float safe_denominator = abs(denominator) > 1.0e-20f
+            float safe_denominator = fabs(denominator) > 1.0e-20f
                 ? denominator
                 : (denominator < 0.0f ? -1.0e-20f : 1.0e-20f);
             float multiplier = error_squared / safe_denominator;
@@ -5131,18 +5144,16 @@ _SMALL_CONSTRAINT_CLUSTER_POSITION_SOURCE = r"""
             correction[right_slot] -= inverse_mass[right_slot] * pair_correction;
         }
         for (int slot = 0; slot < atom_count; slot++) {
-            current[slot] += correction[slot];
+            delta[slot] += correction[slot];
         }
     }
 
     for (int slot = 0; slot < 4; slot++) {
         uint output = 12u * cluster + 3u * (uint)slot;
-        float3 delta = slot < atom_count
-            ? current[slot] - original[slot]
-            : float3(0.0f);
-        deltas[output + 0] = delta.x;
-        deltas[output + 1] = delta.y;
-        deltas[output + 2] = delta.z;
+        float3 out_delta = slot < atom_count ? delta[slot] : float3(0.0f);
+        deltas[output + 0] = out_delta.x;
+        deltas[output + 1] = out_delta.y;
+        deltas[output + 2] = out_delta.z;
     }
 """
 
@@ -5398,111 +5409,161 @@ _SHAKE_CLUSTER_POSITION_SOURCE = r"""
     }
 
     int peripheral_count = peripheral_counts[cluster];
-    int atom[4];
-    float x[4];
-    float y[4];
-    float z[4];
-    float base_x[4];
-    float base_y[4];
-    float base_z[4];
-    float inverse_mass[4];
-    for (int slot = 0; slot < 4; slot++) {
-        atom[slot] = cluster_atoms[4 * cluster + slot];
-        if (slot <= peripheral_count) {
-            int index = atom[slot];
-            x[slot] = predicted_positions[3 * index + 0];
-            y[slot] = predicted_positions[3 * index + 1];
-            z[slot] = predicted_positions[3 * index + 2];
-            base_x[slot] = x[slot];
-            base_y[slot] = y[slot];
-            base_z[slot] = z[slot];
-            inverse_mass[slot] = 1.0f / masses[index];
-        } else {
-            x[slot] = 0.0f;
-            y[slot] = 0.0f;
-            z[slot] = 0.0f;
-            base_x[slot] = 0.0f;
-            base_y[slot] = 0.0f;
-            base_z[slot] = 0.0f;
-            inverse_mass[slot] = 0.0f;
-        }
-    }
+    int iterations = params[1];
+    int periodic = params[2];
+    int center_atom = cluster_atoms[4 * cluster];
+    float3 reference_center = float3(
+        reference_positions[3 * center_atom + 0],
+        reference_positions[3 * center_atom + 1],
+        reference_positions[3 * center_atom + 2]
+    );
+    float3 predicted_center = float3(
+        predicted_positions[3 * center_atom + 0],
+        predicted_positions[3 * center_atom + 1],
+        predicted_positions[3 * center_atom + 2]
+    );
+    float inverse_center = 1.0f / masses[center_atom];
 
-    float reference_x[3];
-    float reference_y[3];
-    float reference_z[3];
+    float3 old_bond[3] = {
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f)
+    };
+    float3 new_bond[3] = {
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f)
+    };
+    float inverse_outer[3] = {0.0f, 0.0f, 0.0f};
     for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
-        int slot = peripheral + 1;
-        int center_atom = atom[0];
-        int outer_atom = atom[slot];
-        float dx = reference_positions[3 * center_atom + 0]
-            - reference_positions[3 * outer_atom + 0];
-        float dy = reference_positions[3 * center_atom + 1]
-            - reference_positions[3 * outer_atom + 1];
-        float dz = reference_positions[3 * center_atom + 2]
-            - reference_positions[3 * outer_atom + 2];
-        if (params[2] != 0) {
-            dx -= box[0] * rint(dx / box[0]);
-            dy -= box[1] * rint(dy / box[1]);
-            dz -= box[2] * rint(dz / box[2]);
+        int outer_atom = cluster_atoms[4 * cluster + peripheral + 1];
+        float3 reference_outer = float3(
+            reference_positions[3 * outer_atom + 0],
+            reference_positions[3 * outer_atom + 1],
+            reference_positions[3 * outer_atom + 2]
+        );
+        float3 predicted_outer = float3(
+            predicted_positions[3 * outer_atom + 0],
+            predicted_positions[3 * outer_atom + 1],
+            predicted_positions[3 * outer_atom + 2]
+        );
+        float3 old_vec = reference_center - reference_outer;
+        float3 new_vec = predicted_center - predicted_outer;
+        if (periodic != 0) {
+            old_vec.x -= box[0] * rint(old_vec.x / box[0]);
+            old_vec.y -= box[1] * rint(old_vec.y / box[1]);
+            old_vec.z -= box[2] * rint(old_vec.z / box[2]);
+            new_vec.x -= box[0] * rint(new_vec.x / box[0]);
+            new_vec.y -= box[1] * rint(new_vec.y / box[1]);
+            new_vec.z -= box[2] * rint(new_vec.z / box[2]);
         }
-        reference_x[peripheral] = dx;
-        reference_y[peripheral] = dy;
-        reference_z[peripheral] = dz;
+        old_bond[peripheral] = old_vec;
+        new_bond[peripheral] = new_vec;
+        inverse_outer[peripheral] = 1.0f / masses[outer_atom];
     }
 
     float target_squared = distances[cluster] * distances[cluster];
-    for (int iteration = 0; iteration < params[1]; iteration++) {
-        float center_delta_x = 0.0f;
-        float center_delta_y = 0.0f;
-        float center_delta_z = 0.0f;
-        for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
-            int slot = peripheral + 1;
-            float dx = x[0] - x[slot];
-            float dy = y[0] - y[slot];
-            float dz = z[0] - z[slot];
-            if (params[2] != 0) {
-                dx -= box[0] * rint(dx / box[0]);
-                dy -= box[1] * rint(dy / box[1]);
-                dz -= box[2] * rint(dz / box[2]);
-            }
-            float reference_dot = dx * reference_x[peripheral]
-                + dy * reference_y[peripheral]
-                + dz * reference_z[peripheral];
-            float denominator = 2.0f
-                * (inverse_mass[0] + inverse_mass[slot])
-                * reference_dot;
-            if (fabs(denominator) <= 1.0e-20f) {
-                denominator = denominator < 0.0f ? -1.0e-20f : 1.0e-20f;
-            }
-            float error_squared = target_squared - (dx * dx + dy * dy + dz * dz);
-            float multiplier = error_squared / denominator;
-            float correction_x = multiplier * reference_x[peripheral];
-            float correction_y = multiplier * reference_y[peripheral];
-            float correction_z = multiplier * reference_z[peripheral];
-            center_delta_x += inverse_mass[0] * correction_x;
-            center_delta_y += inverse_mass[0] * correction_y;
-            center_delta_z += inverse_mass[0] * correction_z;
-            x[slot] -= inverse_mass[slot] * correction_x;
-            y[slot] -= inverse_mass[slot] * correction_y;
-            z[slot] -= inverse_mass[slot] * correction_z;
+    float exit_tolerance = 2.5e-7f * target_squared;
+
+    // Impulses act along the reference bonds. Displacements stay relative to the
+    // predicted geometry, so FP32 rounding never scales with coordinate magnitude.
+    float3 multipliers = float3(0.0f);
+    float3 delta_center = float3(0.0f);
+    float3 delta_outer[3] = {
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f)
+    };
+    for (int iteration = 0; iteration < iterations; iteration++) {
+        float3 bond_0 = peripheral_count > 0
+            ? new_bond[0] + (delta_center - delta_outer[0])
+            : float3(0.0f);
+        float3 bond_1 = peripheral_count > 1
+            ? new_bond[1] + (delta_center - delta_outer[1])
+            : float3(0.0f);
+        float3 bond_2 = peripheral_count > 2
+            ? new_bond[2] + (delta_center - delta_outer[2])
+            : float3(0.0f);
+        float3 error = float3(
+            peripheral_count > 0 ? target_squared - dot(bond_0, bond_0) : 0.0f,
+            peripheral_count > 1 ? target_squared - dot(bond_1, bond_1) : 0.0f,
+            peripheral_count > 2 ? target_squared - dot(bond_2, bond_2) : 0.0f
+        );
+        float max_abs_error = max(
+            fabs(error.x),
+            max(fabs(error.y), fabs(error.z))
+        );
+        if (max_abs_error <= exit_tolerance) {
+            break;
         }
-        x[0] += center_delta_x;
-        y[0] += center_delta_y;
-        z[0] += center_delta_z;
+
+        float3 row_0 = float3(
+            peripheral_count > 0
+                ? 2.0f * (inverse_center + inverse_outer[0]) * dot(bond_0, old_bond[0])
+                : 1.0f,
+            peripheral_count > 1
+                ? 2.0f * inverse_center * dot(bond_0, old_bond[1])
+                : 0.0f,
+            peripheral_count > 2
+                ? 2.0f * inverse_center * dot(bond_0, old_bond[2])
+                : 0.0f
+        );
+        float3 row_1 = float3(
+            peripheral_count > 1
+                ? 2.0f * inverse_center * dot(bond_1, old_bond[0])
+                : 0.0f,
+            peripheral_count > 1
+                ? 2.0f * (inverse_center + inverse_outer[1]) * dot(bond_1, old_bond[1])
+                : 1.0f,
+            peripheral_count > 2
+                ? 2.0f * inverse_center * dot(bond_1, old_bond[2])
+                : 0.0f
+        );
+        float3 row_2 = float3(
+            peripheral_count > 2
+                ? 2.0f * inverse_center * dot(bond_2, old_bond[0])
+                : 0.0f,
+            peripheral_count > 2
+                ? 2.0f * inverse_center * dot(bond_2, old_bond[1])
+                : 0.0f,
+            peripheral_count > 2
+                ? 2.0f * (inverse_center + inverse_outer[2]) * dot(bond_2, old_bond[2])
+                : 1.0f
+        );
+
+        float3 cross_12 = cross(row_1, row_2);
+        float determinant = dot(row_0, cross_12);
+        if (fabs(determinant) <= 1.0e-20f) {
+            break;
+        }
+        multipliers += (
+            error.x * cross_12
+            + error.y * cross(row_2, row_0)
+            + error.z * cross(row_0, row_1)
+        ) / determinant;
+
+        delta_center = inverse_center * (
+            multipliers.x * old_bond[0]
+            + multipliers.y * old_bond[1]
+            + multipliers.z * old_bond[2]
+        );
+        delta_outer[0] = -inverse_outer[0] * multipliers.x * old_bond[0];
+        delta_outer[1] = -inverse_outer[1] * multipliers.y * old_bond[1];
+        delta_outer[2] = -inverse_outer[2] * multipliers.z * old_bond[2];
     }
 
-    for (int slot = 0; slot < 4; slot++) {
-        uint output = 12 * cluster + 3 * slot;
-        if (slot <= peripheral_count) {
-            deltas[output + 0] = x[slot] - base_x[slot];
-            deltas[output + 1] = y[slot] - base_y[slot];
-            deltas[output + 2] = z[slot] - base_z[slot];
-        } else {
-            deltas[output + 0] = 0.0f;
-            deltas[output + 1] = 0.0f;
-            deltas[output + 2] = 0.0f;
-        }
+    uint center_output = 12u * cluster;
+    deltas[center_output + 0] = delta_center.x;
+    deltas[center_output + 1] = delta_center.y;
+    deltas[center_output + 2] = delta_center.z;
+    for (int peripheral = 0; peripheral < 3; peripheral++) {
+        uint output = center_output + 3u * (uint)(peripheral + 1);
+        float3 outer_delta = peripheral < peripheral_count
+            ? delta_outer[peripheral]
+            : float3(0.0f);
+        deltas[output + 0] = outer_delta.x;
+        deltas[output + 1] = outer_delta.y;
+        deltas[output + 2] = outer_delta.z;
     }
 """
 
@@ -5527,7 +5588,6 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
         float3(0.0f)
     };
     float inverse_outer[3] = {0.0f, 0.0f, 0.0f};
-    float relative[3] = {0.0f, 0.0f, 0.0f};
     for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
         int outer_atom = cluster_atoms[4 * cluster + peripheral + 1];
         float3 displacement = constraint_minimum_image(
@@ -5539,10 +5599,6 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
         unit[peripheral] = constraint_safe_normalize(displacement);
         outer_velocity[peripheral] = constraint_load3(velocities, outer_atom);
         inverse_outer[peripheral] = 1.0f / masses[outer_atom];
-        relative[peripheral] = dot(
-            center_velocity - outer_velocity[peripheral],
-            unit[peripheral]
-        );
     }
 
     float coupling_01 = inverse_center * dot(unit[0], unit[1]);
@@ -5563,32 +5619,53 @@ _SHAKE_CLUSTER_VELOCITY_SOURCE = r"""
         peripheral_count > 2 ? coupling_12 : 0.0f,
         peripheral_count > 2 ? inverse_center + inverse_outer[2] : 1.0f
     );
-    float3 rhs = -float3(relative[0], relative[1], relative[2]);
     float3 cross_12 = cross(row_1, row_2);
+    float3 cross_20 = cross(row_2, row_0);
+    float3 cross_01 = cross(row_0, row_1);
     float determinant = dot(row_0, cross_12);
-    float safe_determinant = fabs(determinant) > 1.0e-20f ? determinant : 1.0f;
-    float3 multipliers = (
-        rhs.x * cross_12
-        + rhs.y * cross(row_2, row_0)
-        + rhs.z * cross(row_0, row_1)
-    ) / safe_determinant;
+    bool valid = fabs(determinant) > 1.0e-20f;
+    float safe_determinant = valid ? determinant : 1.0f;
 
+    // Two residual refinement passes match the CPU coupled 3x3 velocity solve.
+    float3 multipliers = float3(0.0f);
     float3 center_delta = float3(0.0f);
-    for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
-        center_delta += inverse_center * multipliers[peripheral] * unit[peripheral];
+    float3 outer_delta[3] = {
+        float3(0.0f),
+        float3(0.0f),
+        float3(0.0f)
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        float rel[3] = {0.0f, 0.0f, 0.0f};
+        for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
+            rel[peripheral] = dot(
+                (center_velocity + center_delta)
+                    - (outer_velocity[peripheral] + outer_delta[peripheral]),
+                unit[peripheral]
+            );
+        }
+        float3 step = valid
+            ? (-rel[0] * cross_12 - rel[1] * cross_20 - rel[2] * cross_01)
+                / safe_determinant
+            : float3(0.0f);
+        multipliers += step;
+        center_delta = float3(0.0f);
+        for (int peripheral = 0; peripheral < peripheral_count; peripheral++) {
+            center_delta += inverse_center * multipliers[peripheral] * unit[peripheral];
+            outer_delta[peripheral] =
+                -inverse_outer[peripheral] * multipliers[peripheral] * unit[peripheral];
+        }
     }
+
     uint center_output = 12 * cluster;
     deltas[center_output + 0] = center_delta.x;
     deltas[center_output + 1] = center_delta.y;
     deltas[center_output + 2] = center_delta.z;
     for (int peripheral = 0; peripheral < 3; peripheral++) {
         uint output = center_output + 3 * (peripheral + 1);
-        float3 outer_delta = peripheral < peripheral_count
-            ? -inverse_outer[peripheral] * multipliers[peripheral] * unit[peripheral]
-            : float3(0.0f);
-        deltas[output + 0] = outer_delta.x;
-        deltas[output + 1] = outer_delta.y;
-        deltas[output + 2] = outer_delta.z;
+        float3 od = peripheral < peripheral_count ? outer_delta[peripheral] : float3(0.0f);
+        deltas[output + 0] = od.x;
+        deltas[output + 1] = od.y;
+        deltas[output + 2] = od.z;
     }
 """
 

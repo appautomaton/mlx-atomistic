@@ -8,6 +8,7 @@ import math
 import os
 import time
 from collections.abc import Mapping
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -37,7 +38,9 @@ from mlx_atomistic.constraints import (
 )
 from mlx_atomistic.core import Cell
 from mlx_atomistic.io import (
+    ScalarLogReporter,
     SimulationCheckpoint,
+    StreamingDCDReporter,
     TrajectoryRecord,
     _cell_payload,
     load_npz_trajectory,
@@ -51,13 +54,18 @@ from mlx_atomistic.md import (
     MonteCarloBarostat,
     RuntimeReporter,
     SimulationConfig,
+    missing_analytic_virial_support,
     simulate_npt,
     simulate_nvt,
 )
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.mm import MMSystem
 from mlx_atomistic.neighbors import NeighborListManager
-from mlx_atomistic.pme import PMEConfig, pme_readiness_report
+from mlx_atomistic.pme import (
+    PME_SUPPORTED_ASSIGNMENT_ORDERS,
+    PMEConfig,
+    pme_readiness_report,
+)
 from mlx_atomistic.prep.gpcrmd import (
     GPCRMD_IMPORT_REPORT_NAME,
     GPCRmdInspectionError,
@@ -109,12 +117,12 @@ _PROTOCOL_OVERRIDE_FIELDS = frozenset(
 # matched 750-step JAC run remained faster at 5.5 A (18.036 versus 18.472 s at
 # 4.0 A) because it rebuilt 15 fewer times. Both runs preserved cutoff physics.
 GPCRMD_NEIGHBOR_SKIN = 5.5
+DEFAULT_LONG_CUTOFF_NEIGHBOR_SKIN = 3.5
 GPCRMD_NEIGHBOR_WORKERS = max(1, min(8, os.cpu_count() or 1))
-_PRODUCTION_ACCELERATED_PME_ATOM_WINDOWS = (
-    (23_000, 31_000),
-    (90_000, 100_000),
-)
-_PRODUCTION_ACCELERATED_PME_CUTOFF = 9.0
+_PRODUCTION_ACCELERATED_PME_MIN_ATOMS = 2_000
+_PRODUCTION_ACCELERATED_PME_MIN_CUTOFF = 6.0
+_PRODUCTION_ACCELERATED_PME_MAX_CUTOFF = 15.0
+_NPT_ACCELERATED_PME_BOX_MARGIN_FACTOR = 1.10
 _CHECKPOINT_NEIGHBOR_BACKENDS = frozenset(
     {
         "auto",
@@ -635,6 +643,7 @@ def _run_virtual_site_minimize_then_nvt(
             sample_interval=protocol.sample_interval,
             diagnostic_interval=protocol.diagnostic_interval,
             compile_force_evaluator=protocol.compile_force_evaluator,
+            retain_sampled_frames=protocol.retain_sampled_frames,
             pressure_diagnostics=pressure_diagnostics,
             virtual_sites=virtual_sites,
             **simulation_units,
@@ -682,46 +691,107 @@ def _project_and_rescale_velocities(
     return velocities.astype(np.float32)
 
 
+def _default_production_neighbor_skin(cutoff: float | None) -> float:
+    """Return the default neighbor skin for a nonbonded cutoff in Angstrom."""
+
+    if cutoff is not None and math.isfinite(float(cutoff)) and float(cutoff) >= 10.0:
+        return DEFAULT_LONG_CUTOFF_NEIGHBOR_SKIN
+    return GPCRMD_NEIGHBOR_SKIN
+
+
+def _resolve_run_neighbor_skin(
+    neighbor_skin: float | None,
+    force_terms,
+) -> float:
+    """Resolve an explicit or cutoff-aware default neighbor skin for ``run_mlx``."""
+
+    if neighbor_skin is not None:
+        skin_value = float(neighbor_skin)
+        if not np.isfinite(skin_value) or skin_value < 0.0:
+            msg = "neighbor_skin must be finite and non-negative"
+            raise ValueError(msg)
+        return skin_value
+    cutoffs: list[float] = []
+    for term in force_terms:
+        cutoff = getattr(term, "cutoff", None)
+        if cutoff is None:
+            continue
+        cutoff_value = float(cutoff)
+        if math.isfinite(cutoff_value) and cutoff_value > 0.0:
+            cutoffs.append(cutoff_value)
+    reference_cutoff = max(cutoffs) if cutoffs else None
+    return _default_production_neighbor_skin(reference_cutoff)
+
+
+def _merge_reporters(
+    user_reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None,
+    extra_reporters: list[RuntimeReporter],
+) -> tuple[RuntimeReporter, ...] | None:
+    """Combine user-supplied reporters with internal streaming reporters."""
+
+    merged: list[RuntimeReporter] = []
+    if user_reporters is not None:
+        if isinstance(user_reporters, (list, tuple)):
+            merged.extend(user_reporters)
+        else:
+            merged.append(user_reporters)
+    merged.extend(extra_reporters)
+    return tuple(merged) if merged else None
+
+
 def _production_accelerated_pme_eligible(
     system,
     lazy_terms,
     *,
-    fixed_cell: bool,
+    fixed_cell: bool = True,
     neighbor_skin: float,
+    require_npt_margin: bool = True,
 ) -> bool:
-    """Return whether the measured large fixed-cell PME envelope applies."""
+    """Return whether a periodic GPU PME workload qualifies for accelerated kernels."""
 
-    if not fixed_cell or "gpu" not in str(mx.default_device()).lower():
+    if "gpu" not in str(mx.default_device()).lower():
+        return False
+    cell = getattr(system, "cell", None)
+    if cell is None or not cell.is_orthorhombic:
+        return False
+    if not np.isfinite(neighbor_skin) or float(neighbor_skin) <= 0.0:
         return False
     pme_terms = tuple(term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme")
-    if not pme_terms or not np.isclose(
-        neighbor_skin,
-        GPCRMD_NEIGHBOR_SKIN,
-        rtol=1e-8,
-        atol=1e-10,
-    ):
+    if not pme_terms:
         return False
     topology = getattr(pme_terms[0], "topology", None)
     atom_count = int(getattr(topology, "n_atoms", 0))
     positions = getattr(system, "positions", None)
     if positions is not None and getattr(positions, "ndim", 0) == 2:
         atom_count = int(positions.shape[0])
-    if not any(
-        minimum <= atom_count <= maximum
-        for minimum, maximum in _PRODUCTION_ACCELERATED_PME_ATOM_WINDOWS
-    ):
+    if atom_count < _PRODUCTION_ACCELERATED_PME_MIN_ATOMS:
         return False
+    min_box_length = float(np.min(np.asarray(cell.lengths, dtype=np.float32)))
+    if not math.isfinite(min_box_length) or min_box_length <= 0.0:
+        return False
+    box_margin = (
+        1.0 if (fixed_cell or not require_npt_margin) else _NPT_ACCELERATED_PME_BOX_MARGIN_FACTOR
+    )
     for term in pme_terms:
         config = getattr(term, "pme_config", None)
         nbfix_pairs = getattr(term, "nbfix_pairs", None)
         has_atom_pair_nbfix = bool(nbfix_pairs is not None and int(nbfix_pairs.shape[0]) > 0)
+        raw_cutoff = getattr(term, "cutoff", None)
+        cutoff = float("nan") if raw_cutoff is None else float(raw_cutoff)
+        real_cutoff = None if config is None else getattr(config, "real_cutoff", None)
+        search_radius = cutoff + float(neighbor_skin)
         if (
             has_atom_pair_nbfix
             or config is None
-            or int(getattr(config, "assignment_order", 0)) != 5
+            or real_cutoff is None
+            or int(getattr(config, "assignment_order", 0)) not in PME_SUPPORTED_ASSIGNMENT_ORDERS
+            or not math.isfinite(cutoff)
+            or cutoff < _PRODUCTION_ACCELERATED_PME_MIN_CUTOFF
+            or cutoff > _PRODUCTION_ACCELERATED_PME_MAX_CUTOFF
+            or 2.0 * search_radius * box_margin >= min_box_length - 1.0e-4
             or not np.isclose(
-                float(getattr(term, "cutoff", np.nan)),
-                _PRODUCTION_ACCELERATED_PME_CUTOFF,
+                cutoff,
+                float(real_cutoff),
                 rtol=1e-6,
                 atol=1e-7,
             )
@@ -736,7 +806,7 @@ def _production_neighbor_manager(
     *,
     require_production: bool,
     fixed_cell: bool = True,
-    neighbor_skin: float = GPCRMD_NEIGHBOR_SKIN,
+    neighbor_skin: float | None = None,
     neighbor_check_interval: int = 1,
     recorded_backend: str | None = None,
 ) -> NeighborListManager | None:
@@ -798,11 +868,17 @@ def _production_neighbor_manager(
     if any(not np.isclose(value, reference_cutoff, rtol=1e-6, atol=1e-7) for value in cutoffs[1:]):
         msg = "production compact-neighbor force terms require one shared cutoff"
         raise ValueError(msg)
+    resolved_skin = (
+        _default_production_neighbor_skin(reference_cutoff)
+        if neighbor_skin is None
+        else float(neighbor_skin)
+    )
     accelerated_pme_eligible = uses_pme and _production_accelerated_pme_eligible(
         system,
         lazy_terms,
         fixed_cell=fixed_cell,
-        neighbor_skin=neighbor_skin,
+        neighbor_skin=resolved_skin,
+        require_npt_margin=(recorded_backend is None),
     )
     pme_terms = tuple(term for term in lazy_terms if getattr(term, "electrostatics", None) == "pme")
     interaction32_term = pme_terms[0] if len(pme_terms) == 1 else None
@@ -856,7 +932,7 @@ def _production_neighbor_manager(
     return NeighborListManager(
         system.cell,
         cutoff=reference_cutoff,
-        skin=neighbor_skin,
+        skin=resolved_skin,
         check_interval=neighbor_check_interval,
         sort_pairs=False,
         max_workers=GPCRMD_NEIGHBOR_WORKERS,
@@ -1368,7 +1444,7 @@ def run_mlx(
     equilibration_steps: int = 100,
     constraint_max_iterations: int = 4,
     diagnostic_interval: int | None = None,
-    neighbor_skin: float = GPCRMD_NEIGHBOR_SKIN,
+    neighbor_skin: float | None = None,
     neighbor_check_interval: int = 1,
     eager_nonbonded_pair_limit: int | None = DEFAULT_EAGER_NONBONDED_PAIR_LIMIT,
     rescale_initial_velocities: bool = True,
@@ -1381,6 +1457,10 @@ def run_mlx(
     dcd_out: str | Path | None = None,
     xtc_out: str | Path | None = None,
     topology_out: str | Path | None = None,
+    thermo_log_out: str | Path | None = None,
+    dcd_flush_interval: int = 1,
+    thermo_log_flush_interval: int = 1,
+    retain_sampled_frames: bool | None = None,
     _capture_outputs: dict[str, Any] | None = None,
 ):
     """Run an MLX NVT or admitted NPT trajectory and optionally save it."""
@@ -1418,12 +1498,37 @@ def run_mlx(
     ):
         msg = "barostat mode does not match the resolved protocol"
         raise ValueError(msg)
-    if not np.isfinite(neighbor_skin) or neighbor_skin < 0.0:
+    if neighbor_skin is not None and (not np.isfinite(neighbor_skin) or neighbor_skin < 0.0):
         msg = "neighbor_skin must be finite and non-negative"
         raise ValueError(msg)
     if neighbor_check_interval <= 0:
         msg = "neighbor_check_interval must be positive"
         raise ValueError(msg)
+    if dcd_flush_interval <= 0:
+        msg = "dcd_flush_interval must be positive"
+        raise ValueError(msg)
+    if thermo_log_flush_interval <= 0:
+        msg = "thermo_log_flush_interval must be positive"
+        raise ValueError(msg)
+    effective_retain_sampled_frames = (
+        True if retain_sampled_frames is None else bool(retain_sampled_frames)
+    )
+    if not effective_retain_sampled_frames and xtc_out is not None:
+        msg = "xtc_out requires retain_sampled_frames=True"
+        raise ValueError(msg)
+    if resume_checkpoint is not None:
+        if dcd_out is not None and Path(dcd_out).exists():
+            msg = (
+                f"resume_checkpoint cannot overwrite existing dcd_out {dcd_out}, "
+                "specify a distinct per-segment DCD output path"
+            )
+            raise ValueError(msg)
+        if thermo_log_out is not None and Path(thermo_log_out).exists():
+            msg = (
+                f"resume_checkpoint cannot overwrite existing thermo_log_out {thermo_log_out}, "
+                "specify a distinct per-segment scalar log path"
+            )
+            raise ValueError(msg)
     if runtime_electrostatics_model is not None:
         artifact = _artifact_with_runtime_electrostatics(
             artifact,
@@ -1452,14 +1557,37 @@ def run_mlx(
         system.cell,
         require_production=require_production,
     )
+    resolved_neighbor_skin = _resolve_run_neighbor_skin(neighbor_skin, force_terms)
+    uses_pme = any(getattr(term, "electrostatics", None) == "pme" for term in force_terms)
     bound_pme_plan = any(getattr(term, "pme_plan", None) is not None for term in force_terms)
     lazy_nonbonded = any(
         getattr(getattr(term, "topology", None), "nonbonded_pair_policy", None) == "lazy"
         for term in force_terms
     )
-    pressure_diagnostics = artifact.atom_count <= PRESSURE_DIAGNOSTIC_ATOM_LIMIT and (
-        not bound_pme_plan or (use_npt and lazy_nonbonded)
-    )
+    analytic_virial_supported = not missing_analytic_virial_support(force_terms)
+    if artifact.atom_count > PRESSURE_DIAGNOSTIC_ATOM_LIMIT:
+        pressure_diagnostics = False
+        pressure_diagnostics_reason: str | None = (
+            "disabled_large_system_analytic_virial"
+            if use_npt
+            else "disabled_large_system_finite_difference_virial"
+        )
+    elif use_npt:
+        pressure_diagnostics = analytic_virial_supported and (not uses_pme or lazy_nonbonded)
+        pressure_diagnostics_reason = (
+            None
+            if pressure_diagnostics
+            else (
+                "disabled_unsupported_analytic_virial_terms"
+                if not analytic_virial_supported
+                else "disabled_pme_without_compact_pairs"
+            )
+        )
+    else:
+        pressure_diagnostics = not bound_pme_plan
+        pressure_diagnostics_reason = (
+            None if pressure_diagnostics else "disabled_bound_pme_without_analytic_virial"
+        )
     hmr_state = artifact.hmr_state
     cmm_interval = center_of_mass_motion_interval(prepared_system.metadata.protocol_metadata)
     compile_force_evaluator = _compile_force_evaluator_safe(force_terms)
@@ -1501,7 +1629,7 @@ def run_mlx(
             temperature=temperature,
             friction=friction,
             seed=seed,
-            neighbor_skin=neighbor_skin,
+            neighbor_skin=resolved_neighbor_skin,
             neighbor_check_interval=neighbor_check_interval,
             hmr_state=hmr_state,
             protocol_identity=protocol_identity,
@@ -1565,7 +1693,7 @@ def run_mlx(
         force_terms,
         require_production=require_production,
         fixed_cell=not use_npt,
-        neighbor_skin=neighbor_skin,
+        neighbor_skin=resolved_neighbor_skin,
         neighbor_check_interval=neighbor_check_interval,
         recorded_backend=(
             None if checkpoint is None else checkpoint.neighbor_policy.get("backend")
@@ -1579,132 +1707,172 @@ def run_mlx(
             virtual_sites=system.virtual_sites,
         )
 
+    topology_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
+    topology_path: Path | None = None
+    if topology_out is not None or any(path is not None for path, _ in topology_outputs):
+        topology_path = _trajectory_topology_path(
+            prepared_system,
+            prepared_dir=prepared_dir,
+            out=out,
+            topology_out=topology_out,
+            auxiliary_outputs=topology_outputs,
+        )
+
     run_started = time.perf_counter()
-    if use_npt:
-        result = simulate_npt(
-            run_positions,
-            velocities,
-            masses=masses,
-            cell=run_cell,
-            force_terms=force_terms,
-            config=_simulation_config_with_virtual_sites(
-                dt=dt,
-                steps=steps,
-                sample_interval=sample_interval,
-                kinetic_energy_scale=kinetic_energy_scale,
-                force_to_acceleration_scale=force_to_acceleration_scale,
-                boltzmann_constant=boltzmann_constant,
-                diagnostic_interval=diagnostic_interval,
-                compile_force_evaluator=compile_force_evaluator,
-                pressure_diagnostics=pressure_diagnostics,
-                pressure_virial_mode="analytic",
-                initial_step=initial_step,
-                initial_time=initial_time,
-                virtual_sites=system.virtual_sites,
-                center_of_mass_motion_interval=cmm_interval,
-            ),
-            thermostat=LangevinThermostat(
-                temperature=temperature,
-                friction=friction,
-                seed=seed,
-                rng_step_offset=rng_step_offset,
-            ),
-            barostat=MonteCarloBarostat(
-                pressure=pressure_internal,
-                temperature=temperature,
-                interval=barostat_interval,
-                max_log_volume_scale=barostat_max_log_volume_scale,
-                seed=seed,
-                mode=selected_barostat_mode,
-                axes=barostat_axes,
-            ),
-            barostat_state=barostat_state,
-            _resume_forces=resume_forces,
-            constraints=constraints,
-            neighbor_manager=neighbor_manager,
-            molecule_ids=system.molecule_ids,
-            reporters=reporters,
-        )
-    elif minimize_steps > 0 or equilibration_steps > 0:
-        protocol = MinimizeThenNVTProtocol(
-            minimize_steps=minimize_steps,
-            equilibration_steps=equilibration_steps,
-            production_steps=steps,
-            dt=dt,
-            sample_interval=sample_interval,
-            temperature=temperature,
-            friction=friction,
-            seed=seed,
-            diagnostic_interval=diagnostic_interval,
-            compile_force_evaluator=compile_force_evaluator,
-            center_of_mass_motion_interval=cmm_interval,
-            ensemble=protocol_report.metadata["ensemble"],
-            proof_mode=protocol_report.metadata["proof_mode"],
-            barostat=protocol_report.metadata["barostat"],
-            npt_barostat=protocol_report.metadata["npt_barostat"],
-            membrane_barostat=protocol_report.metadata["membrane_barostat"],
-        )
-        if system.virtual_sites is None:
-            protocol_result = run_minimize_then_nvt(
-                run_positions,
-                velocities,
-                masses=masses,
-                force_terms=force_terms,
-                protocol=protocol,
-                cell=system.cell,
-                constraints=constraints,
-                unit_system=unit_system,
-                neighbor_manager=neighbor_manager,
-                pressure_diagnostics=pressure_diagnostics,
-                reporters=reporters,
+    with ExitStack() as reporter_stack:
+        streaming_reporters: list[RuntimeReporter] = []
+        if dcd_out is not None:
+            streaming_reporters.append(
+                reporter_stack.enter_context(
+                    StreamingDCDReporter(
+                        dcd_out,
+                        dt=dt,
+                        cell=run_cell,
+                        flush_interval=dcd_flush_interval,
+                        n_atoms=int(run_positions.shape[0]),
+                        istart=initial_step,
+                        nsavc=sample_interval,
+                    )
+                )
             )
-        else:
-            protocol_result = _run_virtual_site_minimize_then_nvt(
+        if thermo_log_out is not None:
+            streaming_reporters.append(
+                reporter_stack.enter_context(
+                    ScalarLogReporter(
+                        thermo_log_out,
+                        flush_interval=thermo_log_flush_interval,
+                    )
+                )
+            )
+        active_reporters = _merge_reporters(reporters, streaming_reporters)
+        if use_npt:
+            result = simulate_npt(
                 run_positions,
                 velocities,
                 masses=masses,
-                force_terms=force_terms,
-                protocol=protocol,
-                virtual_sites=system.virtual_sites,
                 cell=run_cell,
+                force_terms=force_terms,
+                config=_simulation_config_with_virtual_sites(
+                    dt=dt,
+                    steps=steps,
+                    sample_interval=sample_interval,
+                    kinetic_energy_scale=kinetic_energy_scale,
+                    force_to_acceleration_scale=force_to_acceleration_scale,
+                    boltzmann_constant=boltzmann_constant,
+                    diagnostic_interval=diagnostic_interval,
+                    compile_force_evaluator=compile_force_evaluator,
+                    retain_sampled_frames=effective_retain_sampled_frames,
+                    pressure_diagnostics=pressure_diagnostics,
+                    pressure_virial_mode="analytic",
+                    initial_step=initial_step,
+                    initial_time=initial_time,
+                    virtual_sites=system.virtual_sites,
+                    center_of_mass_motion_interval=cmm_interval,
+                ),
+                thermostat=LangevinThermostat(
+                    temperature=temperature,
+                    friction=friction,
+                    seed=seed,
+                    rng_step_offset=rng_step_offset,
+                ),
+                barostat=MonteCarloBarostat(
+                    pressure=pressure_internal,
+                    temperature=temperature,
+                    interval=barostat_interval,
+                    max_log_volume_scale=barostat_max_log_volume_scale,
+                    seed=seed,
+                    mode=selected_barostat_mode,
+                    axes=barostat_axes,
+                ),
+                barostat_state=barostat_state,
+                _resume_forces=resume_forces,
                 constraints=constraints,
-                unit_system=unit_system,
-                pressure_diagnostics=pressure_diagnostics,
-                reporters=reporters,
+                neighbor_manager=neighbor_manager,
+                molecule_ids=system.molecule_ids,
+                reporters=active_reporters,
             )
-        result = protocol_result.production
-    else:
-        result = simulate_nvt(
-            run_positions,
-            velocities,
-            masses=masses,
-            cell=run_cell,
-            force_terms=force_terms,
-            config=_simulation_config_with_virtual_sites(
+        elif minimize_steps > 0 or equilibration_steps > 0:
+            protocol = MinimizeThenNVTProtocol(
+                minimize_steps=minimize_steps,
+                equilibration_steps=equilibration_steps,
+                production_steps=steps,
                 dt=dt,
-                steps=steps,
                 sample_interval=sample_interval,
-                kinetic_energy_scale=kinetic_energy_scale,
-                force_to_acceleration_scale=force_to_acceleration_scale,
-                boltzmann_constant=boltzmann_constant,
-                diagnostic_interval=diagnostic_interval,
-                compile_force_evaluator=compile_force_evaluator,
-                pressure_diagnostics=pressure_diagnostics,
-                initial_step=initial_step,
-                initial_time=initial_time,
-                virtual_sites=system.virtual_sites,
-                center_of_mass_motion_interval=cmm_interval,
-            ),
-            thermostat=LangevinThermostat(
                 temperature=temperature,
                 friction=friction,
                 seed=seed,
-                rng_step_offset=rng_step_offset,
-            ),
-            constraints=constraints,
-            neighbor_manager=neighbor_manager,
-            reporters=reporters,
-        )
+                diagnostic_interval=diagnostic_interval,
+                compile_force_evaluator=compile_force_evaluator,
+                retain_sampled_frames=effective_retain_sampled_frames,
+                center_of_mass_motion_interval=cmm_interval,
+                ensemble=protocol_report.metadata["ensemble"],
+                proof_mode=protocol_report.metadata["proof_mode"],
+                barostat=protocol_report.metadata["barostat"],
+                npt_barostat=protocol_report.metadata["npt_barostat"],
+                membrane_barostat=protocol_report.metadata["membrane_barostat"],
+            )
+            if system.virtual_sites is None:
+                protocol_result = run_minimize_then_nvt(
+                    run_positions,
+                    velocities,
+                    masses=masses,
+                    force_terms=force_terms,
+                    protocol=protocol,
+                    cell=system.cell,
+                    constraints=constraints,
+                    unit_system=unit_system,
+                    neighbor_manager=neighbor_manager,
+                    pressure_diagnostics=pressure_diagnostics,
+                    reporters=active_reporters,
+                )
+            else:
+                protocol_result = _run_virtual_site_minimize_then_nvt(
+                    run_positions,
+                    velocities,
+                    masses=masses,
+                    force_terms=force_terms,
+                    protocol=protocol,
+                    virtual_sites=system.virtual_sites,
+                    cell=run_cell,
+                    constraints=constraints,
+                    unit_system=unit_system,
+                    pressure_diagnostics=pressure_diagnostics,
+                    reporters=active_reporters,
+                )
+            result = protocol_result.production
+        else:
+            result = simulate_nvt(
+                run_positions,
+                velocities,
+                masses=masses,
+                cell=run_cell,
+                force_terms=force_terms,
+                config=_simulation_config_with_virtual_sites(
+                    dt=dt,
+                    steps=steps,
+                    sample_interval=sample_interval,
+                    kinetic_energy_scale=kinetic_energy_scale,
+                    force_to_acceleration_scale=force_to_acceleration_scale,
+                    boltzmann_constant=boltzmann_constant,
+                    diagnostic_interval=diagnostic_interval,
+                    compile_force_evaluator=compile_force_evaluator,
+                    retain_sampled_frames=effective_retain_sampled_frames,
+                    pressure_diagnostics=pressure_diagnostics,
+                    initial_step=initial_step,
+                    initial_time=initial_time,
+                    virtual_sites=system.virtual_sites,
+                    center_of_mass_motion_interval=cmm_interval,
+                ),
+                thermostat=LangevinThermostat(
+                    temperature=temperature,
+                    friction=friction,
+                    seed=seed,
+                    rng_step_offset=rng_step_offset,
+                ),
+                constraints=constraints,
+                neighbor_manager=neighbor_manager,
+                reporters=active_reporters,
+            )
     elapsed_wall_seconds = time.perf_counter() - run_started
     if use_npt:
         force_terms = result.final_force_terms
@@ -1730,7 +1898,7 @@ def run_mlx(
         )
         nonbonded_report.update(runtime_execution_contract)
         nonbonded_report["constraint_solver_report"] = constraint_solver_report
-    if out is None and prepared_dir is not None:
+    if out is None and prepared_dir is not None and effective_retain_sampled_frames:
         out = prepared_dir / TRAJECTORY_NAME
     if checkpoint_out is not None:
         result_cell_history_cursor = cell_history_cursor
@@ -1749,7 +1917,7 @@ def run_mlx(
         checkpoint_barostat = result.barostat_metadata if use_npt else None
         checkpoint_molecule_ids = system.molecule_ids if use_npt else None
         checkpoint_neighbor_policy = {
-            "skin": neighbor_skin,
+            "skin": resolved_neighbor_skin,
             "check_interval": neighbor_check_interval,
             "backend": result.nonbonded_report.get("backend"),
         }
@@ -1888,8 +2056,11 @@ def run_mlx(
             "equilibration_steps": equilibration_steps,
             "diagnostic_interval": diagnostic_interval,
             "pressure_diagnostics": pressure_diagnostics,
-            "neighbor_skin": neighbor_skin,
+            "neighbor_skin": resolved_neighbor_skin,
             "neighbor_check_interval": neighbor_check_interval,
+            "retain_sampled_frames": effective_retain_sampled_frames,
+            "dcd_out": None if dcd_out is None else str(dcd_out),
+            "thermo_log_out": None if thermo_log_out is None else str(thermo_log_out),
             "eager_nonbonded_pair_limit": eager_nonbonded_pair_limit,
             "rescale_initial_velocities": rescale_initial_velocities,
             "initial_velocity_policy": (
@@ -1901,15 +2072,7 @@ def run_mlx(
                     else "prepared_constraint_projected"
                 )
             ),
-            "pressure_diagnostics_reason": (
-                None
-                if pressure_diagnostics
-                else (
-                    "disabled_bound_pme_without_analytic_virial"
-                    if bound_pme_plan
-                    else "disabled_large_system_finite_difference_virial"
-                )
-            ),
+            "pressure_diagnostics_reason": pressure_diagnostics_reason,
             "elapsed_wall_seconds": elapsed_wall_seconds,
             "integration_steps_per_second": (
                 (steps + minimize_steps + equilibration_steps) / elapsed_wall_seconds
@@ -1992,8 +2155,7 @@ def run_mlx(
         metadata = {}
         trajectory_cell = result.final_cell if use_npt else system.cell
         captured_trajectory = None
-    auxiliary_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
-    if any(path is not None for path, _ in auxiliary_outputs):
+    if xtc_out is not None:
         if captured_trajectory is not None:
             record = captured_trajectory
         else:
@@ -2004,21 +2166,13 @@ def run_mlx(
                 cell=trajectory_cell,
                 metadata=metadata,
             )
-        topology_path = _trajectory_topology_path(
-            prepared_system,
-            prepared_dir=prepared_dir,
-            out=out,
-            topology_out=topology_out,
-            auxiliary_outputs=auxiliary_outputs,
+        assert topology_path is not None
+        write_mdtraj_trajectory(
+            topology_path,
+            record,
+            xtc_out,
+            file_format="xtc",
         )
-        for output_path, output_format in auxiliary_outputs:
-            if output_path is not None:
-                write_mdtraj_trajectory(
-                    topology_path,
-                    record,
-                    output_path,
-                    file_format=output_format,
-                )
     return result
 
 

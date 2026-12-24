@@ -222,6 +222,7 @@ if TYPE_CHECKING:
     )
     from mlx_atomistic.io import (
         DCDTrajectory,
+        ScalarLogReporter,
         StreamingDCDReporter,
         TrajectoryRecord,
         load_npz_trajectory,
@@ -558,6 +559,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "SCFConfig": ("mlx_atomistic.dft", "SCFConfig"),
     "SCFForceConsistencyResult": ("mlx_atomistic.dft", "SCFForceConsistencyResult"),
     "SCFResult": ("mlx_atomistic.dft", "SCFResult"),
+    "ScalarLogReporter": ("mlx_atomistic.io", "ScalarLogReporter"),
     "SettleWaterConstraints": ("mlx_atomistic.constraints", "SettleWaterConstraints"),
     "SimulationConfig": ("mlx_atomistic.md", "SimulationConfig"),
     "SpinMode": ("mlx_atomistic.dft", "SpinMode"),
@@ -945,6 +947,7 @@ __all__ = [
     "SCFConfig",
     "SCFForceConsistencyResult",
     "SCFResult",
+    "ScalarLogReporter",
     "SettleWaterConstraints",
     "SimulationConfig",
     "SpinMode",
