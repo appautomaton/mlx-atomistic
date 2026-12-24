@@ -32,11 +32,20 @@ __all__ = [
 ]
 
 _LOG_TWO_PI: float = math.log(2.0 * math.pi)
+_MAX_SCALE_CLIP: float = 20.0
+_PI_F32: float = float(np.float32(math.pi))
+_PI_F32_IN: float = float(np.nextafter(np.float32(math.pi), np.float32(0.0)))
 
 
 def _wrap_pi(angles: mx.array) -> mx.array:
-    """Wrap angles smoothly onto ``[-pi, pi]`` with unit derivative everywhere."""
-    return mx.arctan2(mx.sin(angles), mx.cos(angles))
+    """Wrap angles onto ``[-pi, pi)`` in float32 with unit derivative everywhere."""
+    raw = mx.arctan2(mx.sin(angles), mx.cos(angles))
+    wrapped = mx.where(
+        raw >= _PI_F32,
+        -_PI_F32_IN,
+        mx.where(raw < -_PI_F32_IN, -_PI_F32_IN, raw),
+    )
+    return raw + mx.stop_gradient(wrapped - raw)
 
 
 class _ExactFP32Linear(nn.Module):
@@ -194,7 +203,7 @@ class RealNVPFlow(nn.Module):
         periodic_mask: Optional length-``dim`` sequence of booleans marking
             periodic coordinates on ``[-pi, pi)``. Defaults to all Euclidean.
         scale_clip: Positive maximum magnitude of Euclidean log-scale outputs
-            enforced via ``scale_clip * tanh(...)``.
+            enforced via ``scale_clip * tanh(...)`` (must be in ``(0, 20]``).
         seed: Deterministic NumPy seed for conditioner weight initialization.
     """
 
@@ -213,7 +222,13 @@ class RealNVPFlow(nn.Module):
         self._n_layers = _validate_int(n_layers, "n_layers", min_value=1)
         self._hidden_dim = _validate_int(hidden_dim, "hidden_dim", min_value=1)
         self._periodic_mask = _validate_periodic_mask(periodic_mask, self._dim)
-        self._scale_clip = _validate_float(scale_clip, "scale_clip", min_value=0.0, strict_min=True)
+        self._scale_clip = _validate_float(
+            scale_clip,
+            "scale_clip",
+            min_value=0.0,
+            strict_min=True,
+            max_value=_MAX_SCALE_CLIP,
+        )
         seed_int = _validate_int(seed, "seed")
 
         self._euclid_indices = tuple(
@@ -374,8 +389,8 @@ class RealNVPFlow(nn.Module):
             )
         if self._periodic_indices:
             z_np[:, list(self._periodic_indices)] = rng.uniform(
-                -math.pi,
-                math.pi,
+                -_PI_F32_IN,
+                _PI_F32_IN,
                 size=(n_samples, len(self._periodic_indices)),
             ).astype(np.float32)
         return mx.array(z_np, dtype=mx.float32)
@@ -513,19 +528,28 @@ def _clip_and_validate_grads(
     leaves = [leaf for _, leaf in tree_flatten(grads)]
     if not leaves:
         return grads, True
-    sq_norm = mx.array(0.0, dtype=mx.float32)
+    max_abs = mx.array(0.0, dtype=mx.float32)
     all_finite = mx.array(True, dtype=mx.bool_)
     for leaf in leaves:
-        all_finite = mx.logical_and(all_finite, mx.all(mx.isfinite(leaf)))
-        sq_norm = sq_norm + mx.sum(leaf.astype(mx.float32) * leaf.astype(mx.float32))
-    mx.eval(all_finite, sq_norm)
-    norm_val = float(sq_norm.item())
-    if not bool(all_finite.item()) or not math.isfinite(norm_val):
+        leaf_f32 = leaf.astype(mx.float32)
+        all_finite = mx.logical_and(all_finite, mx.all(mx.isfinite(leaf_f32)))
+        max_abs = mx.maximum(max_abs, mx.max(mx.abs(leaf_f32)))
+    mx.eval(all_finite, max_abs)
+    max_abs_val = float(max_abs.item())
+    if not bool(all_finite.item()) or not math.isfinite(max_abs_val):
         return grads, False
-    if max_norm is not None:
-        total_norm = math.sqrt(max(norm_val, 0.0))
+    if max_norm is not None and max_abs_val > 0.0:
+        inv_scale = mx.array(1.0 / max_abs_val, dtype=mx.float32)
+        sq_scaled = mx.array(0.0, dtype=mx.float32)
+        for leaf in leaves:
+            scaled_leaf = leaf.astype(mx.float32) * inv_scale
+            sq_scaled = sq_scaled + mx.sum(scaled_leaf * scaled_leaf)
+        mx.eval(sq_scaled)
+        total_norm = max_abs_val * math.sqrt(max(float(sq_scaled.item()), 0.0))
+        if not math.isfinite(total_norm):
+            return grads, False
         if total_norm > max_norm:
-            scale = mx.array(max_norm / (total_norm + 1e-12), dtype=mx.float32)
+            scale = mx.array(max_norm / total_norm, dtype=mx.float32)
             grads = tree_map(lambda leaf: leaf * scale, grads)
     return grads, True
 
@@ -637,6 +661,8 @@ def train_boltzmann_generator(
             x_gen, log_det_inv = model.inverse_and_log_det(z_batch)
             log_q = model.base_log_prob(z_batch) - log_det_inv
             energies = energy_fn(x_gen)
+            if _contains_bool(energies):
+                raise ValueError("energy_fn must return real numeric energies, not booleans.")
             if not isinstance(energies, mx.array):
                 energies = mx.array(np.asarray(energies), dtype=mx.float32)
             energies = energies.astype(mx.float32)

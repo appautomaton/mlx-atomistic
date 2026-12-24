@@ -535,3 +535,96 @@ def test_1d_bimodal_reweight_boltzmann_samples() -> None:
     non_ref = well_mask & (res_1d.reweighted_free_energy > 0.0)
     assert np.all(np.isfinite(res_1d.reweighted_uncertainty[non_ref]))
     assert np.all(res_1d.reweighted_uncertainty[non_ref] > 0.0)
+
+
+def test_boltzmann_p2_hardening_scale_clip_wrap_boundary_grads_and_high_energy() -> None:
+    import warnings
+
+    from mlx_atomistic.boltzmann_generator import _clip_and_validate_grads, _wrap_pi
+
+    # 1. scale_clip upper bound <= 20.0.
+    with pytest.raises(ValueError, match="scale_clip"):
+        RealNVPFlow(dim=2, scale_clip=20.1)
+    flow_max_clip = RealNVPFlow(dim=2, n_layers=2, hidden_dim=8, scale_clip=20.0)
+    assert flow_max_clip.scale_clip == 20.0
+
+    # 2. _wrap_pi stays strictly in [-pi, pi) in float64 with unit derivative everywhere,
+    #    so boundary torus points are never dropped by reweight_boltzmann_samples.
+    pi_f32 = float(np.float32(math.pi))
+    boundary_angles = mx.array(
+        [-pi_f32, -math.pi, 0.0, math.pi, pi_f32, 3.0 * math.pi],
+        dtype=mx.float32,
+    )
+    wrapped = _wrap_pi(boundary_angles)
+    mx.eval(wrapped)
+    wrapped_f64 = np.asarray(wrapped, dtype=np.float64)
+    assert np.all(wrapped_f64 >= -math.pi)
+    assert np.all(wrapped_f64 < math.pi)
+    grad_fn = mx.grad(lambda u: mx.sum(_wrap_pi(u)))
+    grad_vals = grad_fn(boundary_angles)
+    mx.eval(grad_vals)
+    np.testing.assert_allclose(np.asarray(grad_vals, dtype=np.float64), 1.0, atol=1e-6)
+
+    rew_boundary = reweight_boltzmann_samples(
+        wrapped_f64,
+        np.zeros_like(wrapped_f64),
+        np.zeros_like(wrapped_f64),
+        bins=8,
+        ranges=np.array([-math.pi, math.pi]),
+        n_bootstrap=20,
+        seed=0,
+    )
+    assert int(np.sum(rew_boundary.counts)) == wrapped_f64.size
+
+    # 3. Large finite gradients (>1e19) clip cleanly without overflowing sq_norm to inf.
+    huge_grads = {"w": mx.array([3.0e25, 4.0e25], dtype=mx.float32)}
+    clipped, ok = _clip_and_validate_grads(huge_grads, max_norm=10.0)
+    assert ok is True
+    mx.eval(clipped["w"])
+    clipped_norm = float(np.linalg.norm(np.asarray(clipped["w"], dtype=np.float64)))
+    assert clipped_norm == pytest.approx(10.0, rel=1e-5)
+
+    # 4. Reject boolean energies from energy_fn in reverse-KL training.
+    flow_kl = RealNVPFlow(dim=2, n_layers=2, hidden_dim=8)
+    with pytest.raises(ValueError, match="booleans"):
+        train_boltzmann_generator(
+            flow_kl,
+            energy_fn=lambda x: mx.ones((x.shape[0],), dtype=mx.bool_),
+            mle_weight=0.0,
+            kl_weight=1.0,
+            epochs=1,
+            batch_size=8,
+        )
+
+    # 5. Underflowing -inf log_weights from extreme high-energy samples produce no
+    #    RuntimeWarning or NaN corruption on finite bins, and accept ndarray 2D ranges.
+    samples_2d = np.array(
+        [
+            [-0.5, -0.5],
+            [-0.4, -0.4],
+            [0.5, 0.5],
+            [0.6, 0.6],
+            [0.55, 0.55],
+        ],
+        dtype=np.float64,
+    )
+    log_q = np.zeros(5, dtype=np.float64)
+    energies = np.array([1.0e308, 1.0e308, 0.0, 0.2, 0.1], dtype=np.float64)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = reweight_boltzmann_samples(
+            samples_2d,
+            log_q,
+            energies,
+            kbt=1.0e-10,
+            bins=2,
+            ranges=np.array([[-1.0, 1.0], [-1.0, 1.0]]),
+            n_bootstrap=20,
+            seed=3,
+        )
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings
+    assert np.isfinite(res.reweighted_free_energy[1, 1])
+    assert res.reweighted_free_energy[1, 1] == 0.0
+    assert np.isnan(res.reweighted_free_energy[0, 0])
+    assert res.counts[0, 0] == 2

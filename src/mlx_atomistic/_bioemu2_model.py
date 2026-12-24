@@ -79,6 +79,8 @@ class TrunkEmbeddings:
             shape ``(B, T, T, token_z)``.
         distogram: Symmetrized distogram logits with shape
             ``(B, T, T, num_bins_distogram)``.
+        method_feature: Optional read-only int32 copy of ``features.method_feature``
+            used to build this trunk, enabling downstream mode-consistency checks.
     """
 
     s_inputs: mx.array
@@ -86,6 +88,15 @@ class TrunkEmbeddings:
     z_trunk: mx.array
     relative_position_encoding: mx.array
     distogram: mx.array
+    method_feature: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        if self.method_feature is not None:
+            object.__setattr__(
+                self,
+                "method_feature",
+                _freeze_ro(np.asarray(self.method_feature, dtype=np.int32), dtype=np.int32),
+            )
 
 
 @dataclass(frozen=True)
@@ -1164,6 +1175,7 @@ def compute_trunk_embeddings(
         z_trunk=z,
         relative_position_encoding=rel_pos,
         distogram=distogram,
+        method_feature=np.asarray(features.method_feature, dtype=np.int32),
     )
 
 
@@ -1692,6 +1704,22 @@ def run_edm_sampler(
     if mode is not None:
         resolved_mode = _validate_mode(mode)
         default_scale = BIOEMU2_MODE_STEP_SCALES[resolved_mode]
+        expected_method_id = BIOEMU2_MODE_METHOD_IDS[resolved_mode]
+        feat_methods = np.asarray(features.method_feature, dtype=np.int32)
+        if not np.all(feat_methods == expected_method_id):
+            found = sorted(set(int(v) for v in feat_methods.flat))
+            raise ValueError(
+                f"features.method_feature ({found}) does not match mode={resolved_mode!r} "
+                f"(expected method_feature={expected_method_id})."
+            )
+        if trunk.method_feature is not None and not np.all(
+            trunk.method_feature == expected_method_id
+        ):
+            found = sorted(set(int(v) for v in trunk.method_feature.flat))
+            raise ValueError(
+                f"trunk.method_feature ({found}) does not match mode={resolved_mode!r} "
+                f"(expected method_feature={expected_method_id})."
+            )
     else:
         default_scale = BIOEMU2_MODE_STEP_SCALES["structure"]
     resolved_step_scale = (
@@ -2054,10 +2082,35 @@ def sample_bioemu2_ensemble(
 
     atom_mask_np = np.asarray(features.atom_mask, dtype=bool)
     batch_base, num_atoms = atom_mask_np.shape
-    features_for_run = replace(
-        features,
-        method_feature=np.full(features.method_feature.shape, resolved_method_id, dtype=np.int32),
-    )
+    if trunk is not None:
+        if int(trunk.s_trunk.shape[0]) != batch_base:
+            raise ValueError(
+                f"trunk batch dimension ({int(trunk.s_trunk.shape[0])}) must match "
+                f"features batch dimension ({batch_base})."
+            )
+        feat_methods = np.asarray(features.method_feature, dtype=np.int32)
+        if not np.all(feat_methods == resolved_method_id):
+            found = sorted(set(int(v) for v in feat_methods.flat))
+            raise ValueError(
+                f"Precomputed trunk requires features.method_feature={resolved_method_id} "
+                f"for mode={resolved_mode!r}, got {found}."
+            )
+        if trunk.method_feature is not None and not np.all(
+            trunk.method_feature == resolved_method_id
+        ):
+            found = sorted(set(int(v) for v in trunk.method_feature.flat))
+            raise ValueError(
+                f"Precomputed trunk.method_feature ({found}) does not match "
+                f"mode={resolved_mode!r} (expected method_feature={resolved_method_id})."
+            )
+        features_for_run = features
+    else:
+        features_for_run = replace(
+            features,
+            method_feature=np.full(
+                features.method_feature.shape, resolved_method_id, dtype=np.int32
+            ),
+        )
 
     child_seeds = np.random.SeedSequence(seed).spawn(total_samples)
     chunk_bounds: list[tuple[int, int]] = []
@@ -2138,7 +2191,7 @@ def sample_bioemu2_ensemble(
                 alignment_reverse_diff=alignment_reverse_diff,
                 injected_noise=chunk_noise,
                 record_steps=validated_record_steps,
-                mode=resolved_mode,
+                mode=resolved_mode if method_feature is None else None,
             )
             coords_np = np.asarray(diag.coords, dtype=np.float32).reshape(
                 batch_base, chunk_size, num_atoms, 3

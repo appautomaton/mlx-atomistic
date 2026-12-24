@@ -277,7 +277,7 @@ def test_run_edm_sampler_uses_exact_fp32_matmul_helpers(
 ) -> None:
     cfg = _tiny_config()
     weights = _make_tiny_weights(cfg, seed=31)
-    feats = _make_tiny_features()
+    feats = _make_tiny_features(method_id=4)
     trunk = compute_trunk_embeddings(feats, weights, cfg, num_steps_recycle=0)
     static_ctx = compute_static_context(feats, trunk, weights, cfg)
 
@@ -329,7 +329,7 @@ def test_run_edm_sampler_uses_exact_fp32_matmul_helpers(
 def test_run_edm_sampler_record_steps_and_validation() -> None:
     cfg = _tiny_config()
     weights = _make_tiny_weights(cfg, seed=37)
-    feats = _make_tiny_features()
+    feats = _make_tiny_features(method_id=4)
     trunk = compute_trunk_embeddings(feats, weights, cfg, num_steps_recycle=0)
     static_ctx = compute_static_context(feats, trunk, weights, cfg)
 
@@ -704,6 +704,86 @@ def test_demo_cli_parsing_and_multi_model_pdb_and_npz(tmp_path: Path) -> None:
         assert int(archive["method_feature"]) == 4
         assert float(archive["step_scale"]) == pytest.approx(1.0)
         assert str(archive["sequence"]) == feats.sequence
+
+
+def test_mode_and_precomputed_trunk_method_feature_mismatch_rejected() -> None:
+    cfg = _tiny_config()
+    weights = _make_tiny_weights(cfg)
+    feats_struct = _make_tiny_features(method_id=7)
+    feats_eq = _make_tiny_features(method_id=4)
+    trunk_struct = compute_trunk_embeddings(feats_struct, weights, cfg, num_steps_recycle=0)
+    static_struct = compute_static_context(feats_struct, trunk_struct, weights, cfg)
+    assert trunk_struct.method_feature is not None
+    assert not trunk_struct.method_feature.flags.writeable
+    assert np.all(trunk_struct.method_feature == 7)
+
+    # Mismatched features.method_feature in run_edm_sampler.
+    with pytest.raises(ValueError, match="features.method_feature"):
+        run_edm_sampler(
+            feats_struct,
+            trunk_struct,
+            static_struct,
+            weights,
+            cfg,
+            num_samples=1,
+            num_steps=2,
+            mode="equilibrium",
+        )
+
+    # Matching features.method_feature but mismatched trunk.method_feature in run_edm_sampler.
+    with pytest.raises(ValueError, match="trunk.method_feature"):
+        run_edm_sampler(
+            feats_eq,
+            trunk_struct,
+            static_struct,
+            weights,
+            cfg,
+            num_samples=1,
+            num_steps=2,
+            mode="equilibrium",
+        )
+
+    # Precomputed structure trunk passed to sample_bioemu2_ensemble(mode="equilibrium").
+    with pytest.raises(ValueError, match="Precomputed trunk requires features.method_feature"):
+        sample_bioemu2_ensemble(
+            feats_struct,
+            weights,
+            cfg,
+            total_samples=2,
+            batch_size=1,
+            mode="equilibrium",
+            num_steps=2,
+            trunk=trunk_struct,
+        )
+
+    with pytest.raises(ValueError, match="Precomputed trunk.method_feature"):
+        sample_bioemu2_ensemble(
+            feats_eq,
+            weights,
+            cfg,
+            total_samples=2,
+            batch_size=1,
+            mode="equilibrium",
+            num_steps=2,
+            trunk=trunk_struct,
+        )
+
+    # Trunk batch dimension mismatch is rejected.
+    bad_trunk = replace(
+        trunk_struct,
+        s_trunk=mx.concatenate([trunk_struct.s_trunk, trunk_struct.s_trunk], axis=0),
+    )
+    with pytest.raises(ValueError, match="trunk batch dimension"):
+        sample_bioemu2_ensemble(
+            feats_struct,
+            weights,
+            cfg,
+            total_samples=1,
+            batch_size=1,
+            mode="structure",
+            num_steps=2,
+            trunk=bad_trunk,
+        )
 
 
 @pytest.mark.data

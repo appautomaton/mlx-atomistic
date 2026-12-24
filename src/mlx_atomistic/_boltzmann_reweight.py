@@ -41,8 +41,9 @@ def _validate_float(
     *,
     min_value: float | None = None,
     strict_min: bool = False,
+    max_value: float | None = None,
 ) -> float:
-    """Validate a finite non-boolean real scalar with an optional lower bound."""
+    """Validate a finite non-boolean real scalar with optional bounds."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
     ):
@@ -55,6 +56,8 @@ def _validate_float(
             raise ValueError(f"{name} must be > {min_value}, got {result}.")
         if not strict_min and result < min_value:
             raise ValueError(f"{name} must be >= {min_value}, got {result}.")
+    if max_value is not None and result > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {result}.")
     return result
 
 
@@ -153,12 +156,18 @@ def _normalize_1d_vector(value: object, name: str, expected_len: int) -> np.ndar
 
 def _validate_range_pair(pair: object, name: str) -> tuple[float, float]:
     """Validate a ``(low, high)`` pair with ``low < high``."""
-    if isinstance(pair, (str, bytes, bytearray)) or not isinstance(pair, Sequence):
+    if isinstance(pair, np.ndarray):
+        if pair.ndim != 1 or pair.shape[0] != 2 or pair.dtype == np.bool_:
+            raise ValueError(f"{name} must be a 1D numeric (low, high) pair, got {pair!r}.")
+        items: Sequence[object] = pair.tolist()
+    elif isinstance(pair, (str, bytes, bytearray)) or not isinstance(pair, Sequence):
         raise ValueError(f"{name} must be a (low, high) pair, got {pair!r}.")
-    if len(pair) != 2:
-        raise ValueError(f"{name} must have length 2, got length {len(pair)}.")
-    low = _validate_float(pair[0], f"{name}[0]")
-    high = _validate_float(pair[1], f"{name}[1]")
+    else:
+        items = pair
+    if len(items) != 2:
+        raise ValueError(f"{name} must have length 2, got length {len(items)}.")
+    low = _validate_float(items[0], f"{name}[0]")
+    high = _validate_float(items[1], f"{name}[1]")
     if not low < high:
         raise ValueError(f"{name} must satisfy low < high, got ({low}, {high}).")
     return (low, high)
@@ -206,15 +215,23 @@ def _normalize_bins_and_ranges(
                 pair_list.append((lo, hi))
             axis_ranges = (pair_list[0], pair_list[1])
         else:
-            if isinstance(ranges, (str, bytes, bytearray)) or not isinstance(ranges, Sequence):
+            if isinstance(ranges, np.ndarray):
+                if ranges.ndim != 2 or ranges.shape != (2, 2) or ranges.dtype == np.bool_:
+                    raise ValueError(
+                        "For 2D samples, ranges array must have numeric shape (2, 2)."
+                    )
+                range_items: Sequence[object] = (ranges[0], ranges[1])
+            elif isinstance(ranges, (str, bytes, bytearray)) or not isinstance(ranges, Sequence):
                 raise ValueError("For 2D samples, ranges must be ((lo_x, hi_x), (lo_y, hi_y)).")
-            if len(ranges) != 2:
+            else:
+                range_items = ranges
+            if len(range_items) != 2:
                 raise ValueError(
-                    f"For 2D samples, ranges must have length 2, got length {len(ranges)}."
+                    f"For 2D samples, ranges must have length 2, got length {len(range_items)}."
                 )
             axis_ranges = (
-                _validate_range_pair(ranges[0], "ranges[0]"),
-                _validate_range_pair(ranges[1], "ranges[1]"),
+                _validate_range_pair(range_items[0], "ranges[0]"),
+                _validate_range_pair(range_items[1], "ranges[1]"),
             )
 
     edges_list: list[np.ndarray] = []
@@ -262,13 +279,15 @@ def _compute_importance_weights(
     kbt: float,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Compute normalized FP64 Boltzmann importance weights and Kish ESS."""
-    raw_log_w = -potential_energies / kbt - log_q
+    with np.errstate(over="ignore"):
+        raw_log_w = -potential_energies / kbt - log_q
     log_z = float(logsumexp(raw_log_w))
     if not math.isfinite(log_z):
         raise ValueError("Importance weights overflowed or became non-finite.")
     log_weights = raw_log_w - log_z
     weights = np.exp(log_weights)
-    log_sum_w2 = float(logsumexp(2.0 * log_weights))
+    with np.errstate(over="ignore"):
+        log_sum_w2 = float(logsumexp(2.0 * log_weights))
     ess = float(np.exp(-log_sum_w2))
     ess_fraction = float(ess / float(log_q.shape[0]))
     return log_weights, weights, ess, ess_fraction
@@ -282,16 +301,18 @@ def _raw_free_energy_per_bin(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Accumulate unshifted bin free energies ``-kbt * log(sum w_i)`` in log space."""
     counts_flat = np.bincount(valid_bins, minlength=n_total_bins).astype(np.int64)
-    occupied = counts_flat > 0
     raw_fe = np.full(n_total_bins, np.nan, dtype=np.float64)
-    if not np.any(occupied):
+    finite_lw = np.isfinite(valid_log_weights)
+    if not np.any(finite_lw):
         return raw_fe, counts_flat
 
+    fin_bins = valid_bins[finite_lw]
+    fin_lw = valid_log_weights[finite_lw]
     max_lw = np.full(n_total_bins, -np.inf, dtype=np.float64)
-    np.maximum.at(max_lw, valid_bins, valid_log_weights)
-    scaled = np.exp(valid_log_weights - max_lw[valid_bins])
-    sum_scaled = np.bincount(valid_bins, weights=scaled, minlength=n_total_bins)
-    positive = occupied & (sum_scaled > 0.0)
+    np.maximum.at(max_lw, fin_bins, fin_lw)
+    scaled = np.exp(fin_lw - max_lw[fin_bins])
+    sum_scaled = np.bincount(fin_bins, weights=scaled, minlength=n_total_bins)
+    positive = (counts_flat > 0) & np.isfinite(max_lw) & (sum_scaled > 0.0)
     log_p = max_lw[positive] + np.log(sum_scaled[positive])
     raw_fe[positive] = -kbt * log_p
     return raw_fe, counts_flat
