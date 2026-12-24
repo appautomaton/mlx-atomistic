@@ -262,6 +262,44 @@ def test_p1c_davidson_tridiagonal_complement_and_budget_fail_closed() -> None:
         res = mat_tri @ evecs[:, 0] - evals[0] * evecs[:, 0]
         assert float(np.linalg.norm(res)) <= 1e-8
 
+    # Cross-boundary deflation check: coupling M[15, 16] crosses the initial
+    # 16-vector trial subspace boundary from unrequested v_15 into v_16.
+    for coupling in (-0.8, -0.65, -1.0):
+        expected_cross = 0.5 * (3.3 - math.sqrt(0.49 + 4.0 * coupling * coupling))
+        mat_cross = np.diag(np.r_[np.linspace(1.0, 1.3, 16), np.full(49, 2.0)])
+        mat_cross[15, 16] = coupling
+        mat_cross[16, 15] = coupling
+        evals_cross, evecs_cross, conv_cross, _ = davidson_eigensolver(
+            lambda x, m=mat_cross: m @ x,
+            mat_cross.diagonal(),
+            1,
+            tol=1e-8,
+        )
+        assert conv_cross
+        assert math.isclose(float(evals_cross[0]), expected_cross, rel_tol=0.0, abs_tol=1e-8)
+        if coupling == -0.8:
+            assert math.isclose(
+                float(evals_cross[0]),
+                0.7767875401713509,
+                rel_tol=0.0,
+                abs_tol=1e-8,
+            )
+        res_cross = mat_cross @ evecs_cross[:, 0] - evals_cross[0] * evecs_cross[:, 0]
+        assert float(np.linalg.norm(res_cross)) <= 1e-8
+
+    # P2-3: non-symmetric complement must not be certified when space is exhausted.
+    mat_nonsym = np.diag(np.r_[1.0, np.full(64, 2.0)])
+    mat_nonsym[1, 2] = 0.5
+    mat_nonsym[2, 1] = -0.5
+    _, _, conv_nonsym, _ = davidson_eigensolver(
+        lambda x: mat_nonsym @ x,
+        mat_nonsym.diagonal(),
+        1,
+        tol=1e-8,
+        max_iter=200,
+    )
+    assert not conv_nonsym
+
     # Randomly rotated copy of the 49x49 tridiagonal block must also be discovered.
     rng = np.random.default_rng(202612)
     q_rot, _ = np.linalg.qr(rng.standard_normal((49, 49)))
@@ -662,4 +700,3 @@ def test_p1b_open_shell_rejects_swapped_frame_and_embedding_mismatches() -> None
             rtol=0.0,
             atol=1e-10,
         )
-

@@ -1163,3 +1163,95 @@ def test_eri_schwarz_tol_metadata_and_validation(monkeypatch: pytest.MonkeyPatch
             )
         with pytest.raises(ValueError, match="eri_schwarz_tol"):
             replace(uhf_cpu, eri_schwarz_tol=bad)  # type: ignore[arg-type]
+
+
+def test_p1g_hadamard_nullspace_and_signed_single_column_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject Hadamard nullspace and signed ncols==1 attacks without false CO2 fallback."""
+
+    n_ao = 1024
+    q_big = 2.0**100
+    c_had = np.zeros((n_ao, 256), dtype=np.float64)
+    c_had[:4, 0] = 0.5
+    cols = [1, 6, 8]
+    c_had[4:8, cols] = 0.5 * np.array(
+        [[1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [1.0, -1.0, 1.0], [1.0, -1.0, -1.0]],
+        dtype=np.float64,
+    )
+    c_had[8:260, [i for i in range(1, 256) if i not in cols]] = np.eye(252, dtype=np.float64)
+    np.testing.assert_allclose(c_had.T @ c_had, np.eye(256), atol=1e-15)
+
+    b_had = np.zeros((4, n_ao, n_ao), dtype=np.float64)
+    b_had[0, -1, 0] = b_had[0, 0, -1] = 2.0
+    b_had[0, -1, 4:8] = b_had[0, 4:8, -1] = q_big * np.array([1.0, -1.0, -1.0, 1.0])
+    b_had[1, :2, :2] = q_big * np.array([[1.0, -1.0], [-1.0, 1.0]])
+    a_had = b_had.reshape(-1, n_ao)
+    assert not _backend.ozaki_operands_safe(a_had, c_had, max_width=64)
+
+    # Single-column signed cancellation counterexamples (normal and downscaled).
+    a_13 = np.array([[float(2**90), -float(2**90), 1.0]], dtype=np.float64)
+    b_13 = np.ones((3, 1), dtype=np.float64) / math.sqrt(3.0)
+    assert not _backend.ozaki_operands_safe(a_13, b_13, max_width=64)
+    assert not _backend.ozaki_operands_safe(a_13 * (2.0**-110), b_13, max_width=64)
+
+    b_small = np.zeros((1, 8, 8), dtype=np.float64)
+    c_small = np.zeros((8, 1), dtype=np.float64)
+    c_small[:4, 0] = 0.5
+    b_small[0, -1, :4] = [float(2**90), 2.0, -float(2**90), 0.0]
+    b_small[0, :4, -1] = [float(2**90), 2.0, -float(2**90), 0.0]
+    assert not _backend.ozaki_operands_safe(b_small.reshape(-1, 8), c_small, max_width=64)
+
+    # Full RHF exchange contractions preserve exact K[-1, -1] == 1.0.
+    calls: list[tuple[int, int, int, bool]] = []
+    spy = _make_budget_checked_ozaki_spy(MAX_WORKSPACE, calls)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_rhf_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ozaki_gemm", spy)
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    k_had, _ = _rhf_mod._build_exchange_half(
+        b_had,
+        c_had,
+        p_blk=4,
+        config=RHFConfig(backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0),
+    )
+    assert k_had[-1, -1] == pytest.approx(1.0, abs=1e-14)
+
+    k_small, _ = _rhf_mod._build_exchange_half(
+        b_small,
+        c_small,
+        p_blk=1,
+        config=RHFConfig(backend="ozaki", ozaki_min_dim=0, ozaki_min_ops=0),
+    )
+    assert k_small[-1, -1] == pytest.approx(1.0, abs=1e-14)
+
+    # Symmetric CO2 in def2-svp and def2-tzvp must pass without false CPU fallback.
+    co2 = MolecularSystem.from_positions(
+        ["C", "O", "O"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.162], [0.0, 0.0, -1.162]], dtype=np.float64),
+        unit="angstrom",
+    )
+    for basis_name in ("def2-svp", "def2-tzvp"):
+        ri_co2 = build_ri_integrals(co2, basis_name, eri_backend="cpu")
+        rhf_co2 = run_rhf(ri_co2)
+        c_occ = rhf_co2.mo_coefficients[:, : rhf_co2.n_occ]
+        a_co2 = ri_co2.b_tensor.reshape(-1, ri_co2.b_tensor.shape[-1])
+        for mw in (57, 64):
+            assert _backend.ozaki_operands_safe(a_co2, c_occ, max_width=mw)
+
+
+def test_p2_2_run_rimp2_rejects_open_shell_system() -> None:
+    """Closed-shell run_rimp2 rejects MolecularSystem with spin != 0 when supplied."""
+
+    h2_closed = _h2_system(1.4, axis="z")
+    h2_open = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], dtype=np.float64),
+        spin=2,
+        unit="bohr",
+    )
+    ri = build_ri_integrals(h2_closed, "sto-3g", eri_backend="cpu")
+    rhf = run_rhf(ri, config=RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10))
+    with pytest.raises(ValueError, match="spin == 0"):
+        run_rimp2(rhf, ri, system=h2_open)

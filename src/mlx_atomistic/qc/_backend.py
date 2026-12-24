@@ -315,19 +315,20 @@ def _ozaki_rows_safe_against(
     rel_tol: float = 1e-12,
     transpose_rows: bool = False,
 ) -> bool:
-    """Verify row pre-rounding stays accurate under weighted, span, and probe bounds.
+    """Verify row pre-rounding stays accurate under weighted and triangle bounds.
 
     Checks three complementary conditions before Ozaki-II pre-rounding:
 
     1. Weighted contraction bound comparing ``min(|A[r, :]|, 0.5 * grid[r]) @ w``
        against ``|A[r, :]| @ w`` where ``w[l] = max_j |B[l, j]|``.
-    2. Raw unweighted intra-row dynamic span ``max_abs / min_nonzero_abs``
-       against the certified ``max_width`` headroom ``tol * 2**(w + 1)`` (so
-       every entry satisfies ``0.5 * grid <= tol * |x|`` on the fast path).
-       Rows exceeding that span are rejected immediately if ``0.5 * grid``
-       exceeds ``8 * col_max`` on any active column, or verified via a
-       4-column deterministic Freivalds probe with exact Shewchuk summation
-       (``math.fsum``) whenever cancellation is detected.
+    2. Exact triangle-inequality absolute error bound ``|A_r - A| @ w <= 1e-13``
+       on any wide-span row where ``half_grid`` can perturb a nonzero entry,
+       closing Hadamard nullspace, cancellation, and partial-truncation attacks.
+       For artificially downscaled synthetic matrices whose global product scale
+       lies below ``1e-10``, also rejects active entries flushed to zero or
+       exceeding relative error against the smallest active product.
+    3. Signed single-column exact Shewchuk (``math.fsum``) cancellation check
+       when ``ncols == 1``.
     """
 
     if transpose_rows:
@@ -346,17 +347,27 @@ def _ozaki_rows_safe_against(
     if w_sum == 0.0:
         return True
 
+    abs_tol = 1e-13
     w = max_width - 1 if max_width >= 53 else max_width - 2
     tol = max(rel_tol, float(k) * math.ldexp(1.0, -(w - 2)))
     probe_tol = max(1e-10, tol)
     row_chunk = max(1, (8 << 20) // max(1, 8 * k))
     active_col_mask = col_weights > 0.0
-    suspect_rows: list[int] = []
+    global_row_max = float(np.max(col_max_abs))
+    global_col_w_max = float(np.max(col_weights))
+    downscaled = (global_row_max * global_col_w_max) < 1e-10
+    b_vec_single = (
+        np.ascontiguousarray(partner[0, :] if transpose_rows else partner[:, 0], dtype=np.float64)
+        if ncols == 1
+        else None
+    )
+    abs_b_single = np.abs(b_vec_single) if b_vec_single is not None else None
 
     with np.errstate(over="ignore", invalid="ignore"):
         for r0 in range(0, m, row_chunk):
             r1 = min(m, r0 + row_chunk)
-            blk = np.abs(rows[:, r0:r1].T if transpose_rows else rows[r0:r1])
+            blk_signed = rows[:, r0:r1].T if transpose_rows else rows[r0:r1]
+            blk = np.abs(blk_signed)
             rmax = np.max(blk, axis=1)
             if not np.all(np.isfinite(rmax)):
                 return False
@@ -376,95 +387,63 @@ def _ozaki_rows_safe_against(
                 if np.any(suspect):
                     nz_idx = np.flatnonzero(nz)[suspect]
                     pert = np.minimum(blk[nz_idx], half_grid[nz_idx, None]) @ col_weights
-                    if not np.all(np.isfinite(pert)) or bool(np.any(pert > tol * eff[nz_idx])):
+                    if not np.all(np.isfinite(pert)) or bool(
+                        np.any(
+                            (pert > tol * eff[nz_idx])
+                            & (downscaled | (ncols == 1) | (pert > abs_tol))
+                        )
+                    ):
                         return False
 
-            # Check raw unweighted intra-row dynamic span against certified headroom.
+            # Check raw unweighted intra-row dynamic span and exact triangle bound.
             rmin_nz = np.where(blk > 0.0, blk, np.inf).min(axis=1)
-            wide = (rmax > 0.0) & np.isfinite(rmin_nz) & (half_grid > tol * rmin_nz)
-            if np.any(wide):
-                wide_idx = np.flatnonzero(wide)
-                if ncols > 1:
-                    blk_w = blk[wide_idx]
-                    act_w = (blk_w > 0.0) & active_col_mask[None, :]
-                    col_collapsed = half_grid[wide_idx, None] > 8.0 * col_max_abs[None, :]
-                    if bool(np.any(act_w & col_collapsed)):
-                        return False
-                suspect_rows.extend((r0 + wide_idx).tolist())
-
-        if not suspect_rows:
-            return True
-
-        s_arr = np.asarray(suspect_rows, dtype=np.intp)
-        if ncols == 1:
-            b_vec = np.abs(partner[0, :] if transpose_rows else partner[:, 0])
-            for s0 in range(0, s_arr.size, row_chunk):
-                idx = s_arr[s0 : min(s_arr.size, s0 + row_chunk)]
-                sub_abs = np.abs(rows[:, idx].T if transpose_rows else rows[idx])
-                rmax_s = np.max(sub_abs, axis=1)
-                _, exp1_s = np.frexp(rmax_s)
-                hg_s = np.where(
-                    rmax_s > 0.0,
-                    np.ldexp(0.5, np.maximum(exp1_s - 1 - w, -1074)),
-                    0.0,
+            wide_any = (
+                (rmax > 0.0)
+                & np.isfinite(rmin_nz)
+                & (
+                    (half_grid > tol * rmin_nz)
+                    | ((half_grid > np.ldexp(rmin_nz, -54)) & ((half_grid * w_sum) > abs_tol))
                 )
-                ref_v = sub_abs @ b_vec
-                pert_v = np.minimum(sub_abs, hg_s[:, None]) @ b_vec
-                nz_v = ref_v > 0.0
-                if np.any(nz_v) and bool(np.any(pert_v[nz_v] > tol * ref_v[nz_v])):
-                    return False
-            return True
-
-        # Deterministic 4-column Freivalds probe catches cancelling outliers (such as
-        # [1, 2**90, -2**90] against orthonormal columns) even when |A| @ w is inflated.
-        j_idx = np.arange(ncols, dtype=np.float64)
-        z_probe = np.column_stack(
-            [
-                np.cos(1.0 + 0.7 * j_idx),
-                np.sin(2.0 + 1.3 * j_idx),
-                np.cos(3.0 + 2.1 * j_idx),
-                np.sin(4.0 + 2.9 * j_idx),
-            ]
-        )
-        v_probe = np.zeros((k, 4), dtype=np.float64)
-        b_chunk = max(1, (8 << 20) // max(1, 8 * k))
-        for c0 in range(0, ncols, b_chunk):
-            c1 = min(ncols, c0 + b_chunk)
-            b_blk = partner[c0:c1, :].T if transpose_rows else partner[:, c0:c1]
-            v_probe += b_blk @ z_probe[c0:c1]
-        if not np.all(np.isfinite(v_probe)):
-            return False
-        abs_v = np.abs(v_probe)
-        for s0 in range(0, s_arr.size, row_chunk):
-            idx = s_arr[s0 : min(s_arr.size, s0 + row_chunk)]
-            sub = np.ascontiguousarray(
-                rows[:, idx].T if transpose_rows else rows[idx],
-                dtype=np.float64,
             )
+            need_exact = wide_any & ((half_grid * w_sum > abs_tol) | downscaled | (ncols == 1))
+            if not np.any(need_exact):
+                continue
+
+            w_idx = np.flatnonzero(need_exact)
+            sub = np.ascontiguousarray(blk_signed[w_idx], dtype=np.float64)
             sub_r = round_rows_for_ozaki(sub, max_width=max_width)
             delta = sub_r - sub
-            y_delta = delta @ v_probe
-            y_blas = sub @ v_probe
-            row_bound = np.abs(sub) @ abs_v
-            abs_yd = np.abs(y_delta)
-            abs_yb = np.abs(y_blas)
-            need_check = (abs_yd > 0.0) & (
-                (abs_yd > probe_tol * abs_yb) | (abs_yb < 1e-4 * row_bound)
-            )
-            if not np.any(need_check):
-                continue
-            chk_r, chk_c = np.nonzero(need_check)
-            for ii, col_p in zip(chk_r.tolist(), chk_c.tolist(), strict=True):
-                yb = float(abs_yb[ii, col_p])
-                rb = float(row_bound[ii, col_p])
-                if yb < 1e-4 * rb:
-                    ye = abs(math.fsum((sub[ii] * v_probe[:, col_p]).tolist()))
-                    yd_ex = abs(math.fsum((delta[ii] * v_probe[:, col_p]).tolist()))
-                else:
-                    ye = yb
-                    yd_ex = float(abs_yd[ii, col_p])
-                if yd_ex > 0.0 and (ye == 0.0 or yd_ex > probe_tol * ye):
+            err_rows = np.abs(delta) @ col_weights
+            if not np.all(np.isfinite(err_rows)) or bool(np.any(err_rows > abs_tol)):
+                return False
+
+            if downscaled:
+                blk_w = blk[w_idx]
+                act = (blk_w > 0.0) & active_col_mask[None, :]
+                if bool(np.any(act & (sub_r == 0.0))):
                     return False
+                min_act_prod = np.where(act, blk_w * col_weights[None, :], np.inf).min(axis=1)
+                if bool(np.any(np.isfinite(min_act_prod) & (err_rows > rel_tol * min_act_prod))):
+                    return False
+
+            if b_vec_single is not None and abs_b_single is not None:
+                y_blas = sub @ b_vec_single
+                y_delta = delta @ b_vec_single
+                row_bound = blk[w_idx] @ abs_b_single
+                abs_yb = np.abs(y_blas)
+                abs_yd = np.abs(y_delta)
+                chk = (abs_yd > 0.0) & (
+                    (abs_yd > probe_tol * abs_yb) | (abs_yb < 1e-4 * row_bound)
+                )
+                for ii in np.flatnonzero(chk).tolist():
+                    if float(abs_yb[ii]) < 1e-4 * float(row_bound[ii]):
+                        ye = abs(math.fsum((sub[ii] * b_vec_single).tolist()))
+                        yd_ex = abs(math.fsum((delta[ii] * b_vec_single).tolist()))
+                    else:
+                        ye = float(abs_yb[ii])
+                        yd_ex = float(abs_yd[ii])
+                    if yd_ex > 0.0 and (ye == 0.0 or yd_ex > probe_tol * ye):
+                        return False
     return True
 
 

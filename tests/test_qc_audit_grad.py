@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -634,6 +636,8 @@ def test_eri_3c_metal_with_info_reports_actual_fp32_and_schwarz_independently(
     # while still recording schwarz_applied=True and schwarz_tol=1e30.
     with monkeypatch.context() as patch:
         patch.setattr(_eri_metal_mod, "can_use_metal_eri_3c", lambda *a, **k: True)
+        patch.setattr(_eri_metal_mod, "_bounded_eri_metal_allocator", lambda cap: nullcontext())
+        patch.setattr(_eri_metal_mod.mx, "stream", lambda dev: nullcontext())
         eri_zero, info_zero = compute_eri_3c_metal_with_info(
             orb,
             aux,
@@ -669,6 +673,8 @@ def test_eri_3c_metal_with_info_reports_actual_fp32_and_schwarz_independently(
     )
     with monkeypatch.context() as patch:
         patch.setattr(_eri_metal_mod, "can_use_metal_eri_3c", lambda *a, **k: True)
+        patch.setattr(_eri_metal_mod, "_bounded_eri_metal_allocator", lambda cap: nullcontext())
+        patch.setattr(_eri_metal_mod.mx, "stream", lambda dev: nullcontext())
         eri_cpu_fb, info_cpu_fb = compute_eri_3c_metal_with_info(
             orb,
             steep_aux,
@@ -718,6 +724,8 @@ def test_eri_3c_metal_with_info_reports_actual_fp32_and_schwarz_independently(
     )
     with monkeypatch.context() as patch:
         patch.setattr(_eri_metal_mod, "can_use_metal_eri_3c", lambda *a, **k: True)
+        patch.setattr(_eri_metal_mod, "_bounded_eri_metal_allocator", lambda cap: nullcontext())
+        patch.setattr(_eri_metal_mod.mx, "stream", lambda dev: nullcontext())
         eri_orb_fb, info_orb_fb = compute_eri_3c_metal_with_info(
             steep_orb,
             aux,
@@ -1350,3 +1358,108 @@ def test_p1e_g4_steep_fallback_and_split_aux_independent_schwarz() -> None:
         assert abs(g_split.gradient[1, 2] - fd_split) < 1e-7
 
 
+def test_p1_2_compute_eri_3c_for_grad_forwards_resolved_schwarz_tol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All compute_eri_3c_for_grad calls forward resolved SCF/MP2 Schwarz tolerances."""
+
+    import mlx_atomistic.qc.excited_grad as _excited_grad_mod
+
+    h2 = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], dtype=np.float64),
+        unit="bohr",
+    )
+    ri_fine = _build_schwarz_screened_ri(h2, "sto-3g", "sto-3g", schwarz_tol=1e-14)
+    rhf_fine = run_rhf(ri_fine, config=_TIGHT_RHF_CFG)
+
+    seen_tols: list[float] = []
+    orig_grad_fn = _grad_mod.compute_eri_3c_for_grad
+    orig_ex_fn = _excited_grad_mod.compute_eri_3c_for_grad
+
+    def _spy_grad(*args, **kwargs):
+        seen_tols.append(float(kwargs["schwarz_tol"]))
+        return orig_grad_fn(*args, **kwargs)
+
+    def _spy_ex(*args, **kwargs):
+        seen_tols.append(float(kwargs["schwarz_tol"]))
+        return orig_ex_fn(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_grad_mod, "compute_eri_3c_for_grad", _spy_grad)
+        patch.setattr(_excited_grad_mod, "compute_eri_3c_for_grad", _spy_ex)
+
+        # Case 1: prebuilt RHF with finer eri_schwarz_tol=1e-14 and integrals=None
+        # must forward 1e-14 (not default 1e-12) to compute_eri_3c_for_grad.
+        run_rhf_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="sto-3g",
+            rhf_result=rhf_fine,
+            rhf_config=_TIGHT_RHF_CFG,
+            backend="cpu",
+        )
+        assert seen_tols and all(t == pytest.approx(1e-14) for t in seen_tols)
+
+        seen_tols.clear()
+        run_ri_cis_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="sto-3g",
+            state_index=1,
+            spin_state="singlet",
+            rhf_result=rhf_fine,
+            rhf_config=_TIGHT_RHF_CFG,
+            backend="cpu",
+        )
+        assert seen_tols and all(t == pytest.approx(1e-14) for t in seen_tols)
+
+        # Case 2: unscreened prebuilt integrals (eri_schwarz_tol=0.0) with dropped
+        # auxiliary eigenvalue (has_dropped=True) and caller schwarz_tol=4.0 must
+        # forward 0.0 (not 4.0) to compute_eri_3c_for_grad.
+        seen_tols.clear()
+        orb = load_basis(h2, "sto-3g")
+        aux_base = load_basis(h2, "sto-3g")
+        aux_dup = BasisSet(
+            name="sto-3g-dup",
+            role="jkfit",
+            spherical=aux_base.spherical,
+            shells=aux_base.shells + (aux_base.shells[0],),
+            n_ao=aux_base.n_ao + aux_base.shells[0].n_functions,
+            max_l=aux_base.max_l,
+        )
+        ri_dup = build_ri_integrals(
+            h2,
+            orb,
+            aux_basis=aux_dup,
+            lindep=1e-8,
+            eri_backend="cpu",
+        )
+        assert ri_dup.eri_schwarz_tol == 0.0
+        assert ri_dup.b_tensor.shape[0] < aux_dup.n_ao
+        run_rhf_gradient(
+            h2,
+            orb,
+            aux_basis=aux_dup,
+            integrals=ri_dup,
+            lindep=1e-8,
+            schwarz_tol=4.0,
+            rhf_config=_TIGHT_RHF_CFG,
+            backend="cpu",
+        )
+        assert seen_tols and all(t == 0.0 for t in seen_tols)
+
+        seen_tols.clear()
+        run_ri_cis_gradient(
+            h2,
+            orb,
+            aux_basis=aux_dup,
+            state_index=1,
+            spin_state="singlet",
+            integrals=ri_dup,
+            lindep=1e-8,
+            schwarz_tol=4.0,
+            rhf_config=_TIGHT_RHF_CFG,
+            backend="cpu",
+        )
+        assert seen_tols and all(t == 0.0 for t in seen_tols)

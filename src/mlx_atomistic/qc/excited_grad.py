@@ -677,7 +677,7 @@ def run_ri_cis_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -753,7 +753,7 @@ def run_ri_cis_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )

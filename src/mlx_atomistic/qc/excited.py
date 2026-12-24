@@ -454,9 +454,8 @@ def _orth_single_against(
 def _certify_orthogonal_complement(
     matvec: Callable[[np.ndarray], np.ndarray],
     diag: np.ndarray,
-    v_sub: np.ndarray,
-    av_sub: np.ndarray,
-    h_raw: np.ndarray,
+    u_conv: np.ndarray,
+    au_conv: np.ndarray,
     best_evals: np.ndarray,
     order: np.ndarray,
     *,
@@ -466,45 +465,63 @@ def _certify_orthogonal_complement(
     max_steps: int,
     probe_round: int,
 ) -> tuple[Literal["found", "certified", "unresolved"], np.ndarray, np.ndarray, int]:
-    """Certify the orthogonal complement of ``v_sub`` via deflated Lanczos.
+    """Certify the orthogonal complement of converged Ritz vectors ``u_conv``.
 
-    Drives a full-reorthogonalization Lanczos search on ``P_{V^perp} A P_{V^perp}``
-    seeded by a dense Gaussian vector until one of three outcomes occurs:
-    ``"found"`` (a lower Ritz root or improved combined Ritz value is discovered),
-    ``"certified"`` (the complement lowest eigenpair converges above ``theta_cut``
-    or the complement space is exhausted), or ``"unresolved"`` (the step budget
-    is exhausted without certification, requiring the caller to fail closed).
+    Drives a full-reorthogonalization Lanczos search on
+    ``P_{U_conv^perp} A P_{U_conv^perp}`` seeded by a dense Gaussian vector
+    until one of three outcomes occurs: ``"found"`` (a lower Ritz root or
+    improved combined Ritz value is discovered), ``"certified"`` (the
+    complement lowest eigenpair converges above ``theta_cut`` or the complement
+    space is exhausted with verified symmetry), or ``"unresolved"`` (the step
+    budget is exhausted or symmetry fails, requiring the caller to fail closed).
     """
 
     n_dim = diag.shape[0]
-    n_sub = v_sub.shape[1]
-    rem_dim = n_dim - n_sub
+    n_req = best_evals.shape[0]
+    rem_dim = n_dim - n_req
     empty = np.empty((n_dim, 0), dtype=np.float64)
     if rem_dim <= 0:
         return "certified", empty, empty, 0
     if max_add <= 0 or max_steps <= 0:
         return "unresolved", empty, empty, 0
 
-    n_req = best_evals.shape[0]
+    h_conv_raw = u_conv.T @ au_conv
     theta_cut = float(best_evals[n_req - 1])
     probe_tol = max(tol_val, 1e-11 * max(1.0, abs(theta_cut)))
     if anti_tol_val is not None:
         probe_tol = max(probe_tol, anti_tol_val)
+
+    def _projected_symmetry_ok(
+        u_cur: np.ndarray,
+        au_cur: np.ndarray,
+        h_uu_cur: np.ndarray,
+    ) -> bool:
+        h_cu = u_conv.T @ au_cur
+        h_uc = u_cur.T @ au_conv
+        h_all_raw = np.block([[h_conv_raw, h_cu], [h_uc, h_uu_cur]])
+        h_all_sym = 0.5 * h_all_raw + 0.5 * h_all_raw.T
+        skew_all = 0.5 * (h_all_raw - h_all_raw.T)
+        mat_scale = float(np.max(np.linalg.norm(h_all_sym, axis=0))) if h_all_sym.size else 0.0
+        if anti_tol_val is None:
+            sym_tol = max(tol_val, 1e-12 * mat_scale)
+            return float(np.max(np.linalg.norm(skew_all, axis=0))) <= sym_tol
+        skew_floor = max(anti_tol_val, 1e-5 * mat_scale)
+        return float(np.max(np.abs(skew_all))) <= skew_floor
 
     def _check_combined(
         u_cur: np.ndarray,
         au_cur: np.ndarray,
         h_uu_cur: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray] | None:
-        h_vu = v_sub.T @ au_cur
-        h_uv = u_cur.T @ av_sub
-        h_comb_raw = np.block([[h_raw, h_vu], [h_uv, h_uu_cur]])
+        h_cu = u_conv.T @ au_cur
+        h_uc = u_cur.T @ au_conv
+        h_comb_raw = np.block([[h_conv_raw, h_cu], [h_uc, h_uu_cur]])
         h_comb = 0.5 * h_comb_raw + 0.5 * h_comb_raw.T
         ev_c, rv_c = scipy.linalg.eigh(h_comb, check_finite=False)
         improved = np.flatnonzero(ev_c[:n_req] < best_evals - probe_tol)
         if improved.size == 0:
             return None
-        u_coords = rv_c[n_sub:, improved]
+        u_coords = rv_c[n_req:, improved]
         q_coeff, r_coeff = np.linalg.qr(u_coords, mode="reduced")
         keep = np.abs(np.diag(r_coeff)) > 1e-12
         if not np.any(keep):
@@ -516,8 +533,8 @@ def _certify_orthogonal_complement(
         )
 
     steps = 0
-    v_row_n2 = np.sum(v_sub * v_sub, axis=1)
-    uncov_mask = (1.0 - v_row_n2) > 1e-12
+    u_row_n2 = np.sum(u_conv * u_conv, axis=1)
+    uncov_mask = (1.0 - u_row_n2) > 1e-12
 
     # First check up to 2 uncovered coordinates whose diagonal already sits below
     # theta_cut so warm starts pinned to a higher invariant subspace recover fast.
@@ -532,7 +549,7 @@ def _certify_orthogonal_complement(
             continue
         unit = np.zeros(n_dim, dtype=np.float64)
         unit[idx_i] = 1.0
-        u_low = _orth_single_against(v_sub, empty, 0, unit)
+        u_low = _orth_single_against(u_conv, empty, 0, unit)
         if u_low is None:
             continue
         au_low = _apply_matvec(matvec, u_low, n_dim)
@@ -570,9 +587,9 @@ def _certify_orthogonal_complement(
         h_uu_raw[k_u, k_u] = float(np.dot(vec, avec))
         k_u += 1
 
-    # Seed pure Lanczos with a deterministic dense Gaussian vector in V_sub^perp.
+    # Seed pure Lanczos with a deterministic dense Gaussian vector in U_conv^perp.
     rng = np.random.default_rng(0x5EEDDA71 + probe_round)
-    u0 = _orth_single_against(v_sub, u_buf, 0, rng.standard_normal(n_dim))
+    u0 = _orth_single_against(u_conv, u_buf, 0, rng.standard_normal(n_dim))
     if u0 is None:
         return "certified", empty, empty, steps
     au0 = _apply_matvec(matvec, u0, n_dim)
@@ -580,7 +597,7 @@ def _certify_orthogonal_complement(
     _append_basis(u0, au0)
 
     # Exact diagonal fast path: when A agrees with diag on dense random vectors
-    # in V_sub^perp and every uncovered diagonal lies above theta_cut, certify.
+    # in U_conv^perp and every uncovered diagonal lies above theta_cut, certify.
     diag_floor_ok = (not np.any(uncov_mask)) or (
         float(np.min(diag[uncov_mask])) >= theta_cut - probe_tol
     )
@@ -591,7 +608,7 @@ def _certify_orthogonal_complement(
     ):
         diag_confirmed = True
         if rem_dim >= 2 and steps < max_steps:
-            u1 = _orth_single_against(v_sub, u_buf, k_u, rng.standard_normal(n_dim))
+            u1 = _orth_single_against(u_conv, u_buf, k_u, rng.standard_normal(n_dim))
             if u1 is not None:
                 au1 = _apply_matvec(matvec, u1, n_dim)
                 steps += 1
@@ -627,7 +644,7 @@ def _certify_orthogonal_complement(
 
         y0 = rv_u[:, 0]
         r0_full = (au_cur @ y0) - mu0 * (u_cur @ y0)
-        r0_perp = r0_full - v_sub @ (v_sub.T @ r0_full)
+        r0_perp = r0_full - u_conv @ (u_conv.T @ r0_full)
         gap = max(0.0, mu0 - theta_cut)
         cert_tol = max(tol_val, min(1e-6 * max(1.0, abs(mu0)), 1e-3 * gap))
 
@@ -651,22 +668,29 @@ def _certify_orthogonal_complement(
             if comb_hit is not None:
                 return "found", comb_hit[0], comb_hit[1], steps
 
-        if exhausted_space or lanczos_conv:
+        if exhausted_space:
+            if not _projected_symmetry_ok(u_cur, au_cur, h_cur):
+                return "unresolved", empty, empty, steps
+            return "certified", empty, empty, steps
+
+        if lanczos_conv:
             return "certified", empty, empty, steps
 
         if steps >= max_steps:
             return "unresolved", empty, empty, steps
 
-        new_u = _orth_single_against(v_sub, u_buf, k_u, r0_perp)
+        new_u = _orth_single_against(u_conv, u_buf, k_u, r0_perp)
         if new_u is None:
             if anti_tol_val is not None and res0_anti > anti_tol_val:
                 return "unresolved", empty, empty, steps
             # Invariant subspace reached in B: probe remaining orthogonal space.
-            new_u = _orth_single_against(v_sub, u_buf, k_u, rng.standard_normal(n_dim))
+            new_u = _orth_single_against(u_conv, u_buf, k_u, rng.standard_normal(n_dim))
             if new_u is None:
                 comb_end = _check_combined(u_cur, au_cur, h_cur)
                 if comb_end is not None:
                     return "found", comb_end[0], comb_end[1], steps
+                if not _projected_symmetry_ok(u_cur, au_cur, h_cur):
+                    return "unresolved", empty, empty, steps
                 return "certified", empty, empty, steps
 
         if k_u >= max_u:
@@ -682,9 +706,9 @@ def _certify_orthogonal_complement(
             au_buf[:, :n_keep] = au_keep
             h_uu_raw[:n_keep, :n_keep] = u_keep.T @ au_keep
             k_u = n_keep
-            new_u = _orth_single_against(v_sub, u_buf, k_u, new_u)
+            new_u = _orth_single_against(u_conv, u_buf, k_u, new_u)
             if new_u is None:
-                new_u = _orth_single_against(v_sub, u_buf, k_u, rng.standard_normal(n_dim))
+                new_u = _orth_single_against(u_conv, u_buf, k_u, rng.standard_normal(n_dim))
                 if new_u is None:
                     return "unresolved", empty, empty, steps
 
@@ -829,19 +853,32 @@ def _davidson_eigensolver_impl(
             )
 
         if sub_converged:
-            if not certify_complement or v_sub.shape[1] >= n_dim:
+            if not certify_complement:
                 converged = True
+                break
+            if v_sub.shape[1] >= n_dim:
+                skew_full = 0.5 * (h_raw - h_raw.T)
+                mat_scale = float(np.max(np.linalg.norm(h_proj, axis=0))) if h_proj.size else 0.0
+                if anti_tol_val is None:
+                    sym_ok = float(np.max(np.linalg.norm(skew_full, axis=0))) <= max(
+                        tol_val, 1e-12 * mat_scale
+                    )
+                else:
+                    sym_ok = float(np.max(np.abs(skew_full))) <= max(
+                        anti_tol_val, 1e-5 * mat_scale
+                    )
+                converged = sym_ok
                 break
             rem_probe_budget = max_it - probe_steps_used
             if rem_probe_budget <= 0:
                 break
             probe_round += 1
+            au_conv = np.ascontiguousarray(av_sub @ ritz_req, dtype=np.float64)
             probe_status, probe_vecs, probe_avs, probe_used = _certify_orthogonal_complement(
                 matvec,
                 diag_arr,
-                v_sub,
-                av_sub,
-                h_raw,
+                best_evecs,
+                au_conv,
                 best_evals,
                 order,
                 tol_val=tol_val,
@@ -856,12 +893,25 @@ def _davidson_eigensolver_impl(
                 break
             if probe_status != "found" or it == max_it:
                 break
-            if v_sub.shape[1] + probe_vecs.shape[1] <= max_sub:
-                v_sub = np.hstack([v_sub, probe_vecs])
-                av_sub = np.hstack([av_sub, probe_avs])
+            # Probe vectors lie in U_conv^perp and may overlap unrequested columns
+            # of v_sub, so project against v_sub (or their operator images) first.
+            new_probe = _mgs_orthonormalize_columns(v_sub, probe_vecs)
+            if new_probe.shape[1] == 0:
+                new_probe = _mgs_orthonormalize_columns(v_sub, probe_avs)
+            if new_probe.shape[1] == 0:
+                break
+            new_probe_avs = np.column_stack(
+                [
+                    _apply_matvec(matvec, new_probe[:, col_idx], n_dim)
+                    for col_idx in range(new_probe.shape[1])
+                ]
+            )
+            if v_sub.shape[1] + new_probe.shape[1] <= max_sub:
+                v_sub = np.hstack([v_sub, new_probe])
+                av_sub = np.hstack([av_sub, new_probe_avs])
             else:
-                v_comb = np.hstack([v_sub, probe_vecs])
-                av_comb = np.hstack([av_sub, probe_avs])
+                v_comb = np.hstack([v_sub, new_probe])
+                av_comb = np.hstack([av_sub, new_probe_avs])
                 h_c_raw = v_comb.T @ av_comb
                 h_c = 0.5 * h_c_raw + 0.5 * h_c_raw.T
                 _, ritz_c = scipy.linalg.eigh(h_c, check_finite=False)

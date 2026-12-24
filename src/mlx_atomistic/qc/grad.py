@@ -2874,7 +2874,7 @@ def run_rhf_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -2953,7 +2953,7 @@ def run_rhf_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -3231,7 +3231,7 @@ def run_rimp2_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -3310,7 +3310,7 @@ def run_rimp2_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -3485,7 +3485,7 @@ def run_rimp2_gradient(
                     orb_basis,
                     mp2_aux,
                     pair_screen_tol=screen_tol,
-                    schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
+                    schwarz_tol=mp2_schwarz_tol,
                     precision=eri_precision_eff,
                     backend=eri_backend_eff,
                 )
@@ -3502,7 +3502,7 @@ def run_rimp2_gradient(
                 orb_basis,
                 mp2_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=mp2_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -3549,7 +3549,7 @@ def run_rimp2_gradient(
                         orb_basis,
                         mp2_aux,
                         pair_screen_tol=screen_tol,
-                        schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
+                        schwarz_tol=mp2_schwarz_tol,
                         precision=eri_precision_eff,
                         backend=eri_backend_eff,
                     )
@@ -4041,7 +4041,7 @@ def run_uhf_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -4120,7 +4120,7 @@ def run_uhf_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -4416,7 +4416,7 @@ def run_riump2_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
-            schwarz_tol=schwarz_val,
+            schwarz_tol=scf_schwarz_tol,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -4495,7 +4495,7 @@ def run_riump2_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=scf_schwarz_tol if scf_schwarz_active else schwarz_val,
+                schwarz_tol=scf_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -4754,7 +4754,7 @@ def run_riump2_gradient(
                     orb_basis,
                     mp2_aux,
                     pair_screen_tol=screen_tol,
-                    schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
+                    schwarz_tol=mp2_schwarz_tol,
                     precision=eri_precision_eff,
                     backend=eri_backend_eff,
                 )
@@ -4771,7 +4771,7 @@ def run_riump2_gradient(
                 orb_basis,
                 mp2_aux,
                 pair_screen_tol=screen_tol,
-                schwarz_tol=schwarz_val,
+                schwarz_tol=mp2_schwarz_tol,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -4818,7 +4818,7 @@ def run_riump2_gradient(
                         orb_basis,
                         mp2_aux,
                         pair_screen_tol=screen_tol,
-                        schwarz_tol=mp2_schwarz_tol if mp2_schwarz_active else schwarz_val,
+                        schwarz_tol=mp2_schwarz_tol,
                         precision=eri_precision_eff,
                         backend=eri_backend_eff,
                     )

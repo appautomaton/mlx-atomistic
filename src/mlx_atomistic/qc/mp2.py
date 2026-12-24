@@ -358,6 +358,12 @@ def _run_rimp2_impl(
         if not isinstance(system, MolecularSystem):
             msg = f"system must be a MolecularSystem, got {type(system).__name__}"
             raise ValueError(msg)
+        if system.spin != 0 or system.n_electrons % 2 != 0:
+            msg = (
+                "closed-shell RI-MP2 requires spin == 0 and an even electron count, "
+                f"got spin={system.spin}, n_electrons={system.n_electrons}"
+            )
+            raise ValueError(msg)
         if system.n_electrons != 2 * n_occ:
             msg = (
                 f"system.n_electrons ({system.n_electrons}) does not match "
