@@ -167,14 +167,15 @@ def test_p1c_davidson_iterative_probe_finds_block_decoupled_lower_eigenvalues() 
     )
     assert not conv_1
 
-    # Even with tight max_subspace == n_roots == 1, probe replaces the higher root.
+    # Tight max_subspace=2 still refines and certifies the discovered lower root,
+    # while max_subspace=1 (no Davidson expansion room) must not falsely certify 1.0.
     evals_tight, evecs_tight, conv_tight, _ = davidson_eigensolver(
         lambda v: mat_neg @ v,
         diag_65,
         1,
         tol=1e-8,
-        max_iter=20,
-        max_subspace=1,
+        max_iter=100,
+        max_subspace=2,
     )
     assert conv_tight
     np.testing.assert_allclose(
@@ -185,6 +186,16 @@ def test_p1c_davidson_iterative_probe_finds_block_decoupled_lower_eigenvalues() 
     )
     res_tight = mat_neg @ evecs_tight[:, 0] - evals_tight[0] * evecs_tight[:, 0]
     assert float(np.linalg.norm(res_tight)) <= 1e-8
+
+    _, _, conv_sub1, _ = davidson_eigensolver(
+        lambda v: mat_neg @ v,
+        diag_65,
+        1,
+        tol=1e-8,
+        max_iter=20,
+        max_subspace=1,
+    )
+    assert not conv_sub1
 
     # Dense decoupled hidden 20x20 block whose diagonals all exceed 1.5 but
     # whose lowest eigenvalue is 0.65 < 1.0.
@@ -225,6 +236,118 @@ def test_p1c_davidson_iterative_probe_finds_block_decoupled_lower_eigenvalues() 
     )
     assert conv_ws
     np.testing.assert_allclose(evals_ws, np.array([1.0]), rtol=0.0, atol=1e-12)
+
+
+def test_p1c_davidson_tridiagonal_complement_and_budget_fail_closed() -> None:
+    """Complement certification must resolve hidden tridiagonal blocks or fail closed."""
+
+    # Exact 65x65 SPD tridiagonal counterexample:
+    # M = diag([linspace(1.0, 1.3, 16), full(49, 2.0)]) with -0.51 tridiagonal couplings
+    # on indices 16..64 has true lowest eigenvalue 2 - 1.02 * cos(pi / 50).
+    expected_min = 2.0 - 1.02 * math.cos(math.pi / 50.0)
+    idx = np.arange(16, 64)
+    for off_diag in (-0.51, 0.51):
+        mat_tri = np.diag(np.r_[np.linspace(1.0, 1.3, 16), np.full(49, 2.0)])
+        mat_tri[idx, idx + 1] = off_diag
+        mat_tri[idx + 1, idx] = off_diag
+
+        evals, evecs, conv, _ = davidson_eigensolver(
+            lambda x, m=mat_tri: m @ x,
+            mat_tri.diagonal(),
+            1,
+            tol=1e-8,
+        )
+        assert conv
+        assert math.isclose(float(evals[0]), expected_min, rel_tol=0.0, abs_tol=1e-10)
+        res = mat_tri @ evecs[:, 0] - evals[0] * evecs[:, 0]
+        assert float(np.linalg.norm(res)) <= 1e-8
+
+    # Randomly rotated copy of the 49x49 tridiagonal block must also be discovered.
+    rng = np.random.default_rng(202612)
+    q_rot, _ = np.linalg.qr(rng.standard_normal((49, 49)))
+    mat_base = np.diag(np.r_[np.linspace(1.0, 1.3, 16), np.full(49, 2.0)])
+    mat_base[idx, idx + 1] = -0.51
+    mat_base[idx + 1, idx] = -0.51
+    mat_rot = mat_base.copy()
+    blk_rot = q_rot @ mat_base[16:, 16:] @ q_rot.T
+    mat_rot[16:, 16:] = 0.5 * (blk_rot + blk_rot.T)
+    evals_rot, evecs_rot, conv_rot, _ = davidson_eigensolver(
+        lambda x: mat_rot @ x,
+        mat_rot.diagonal(),
+        1,
+        tol=1e-8,
+    )
+    assert conv_rot
+    assert math.isclose(float(evals_rot[0]), expected_min, rel_tol=0.0, abs_tol=1e-10)
+    assert float(np.linalg.norm(mat_rot @ evecs_rot[:, 0] - evals_rot[0] * evecs_rot[:, 0])) <= 1e-8
+
+    # Budget-exhausted fail-closed checks: when the complement probe cannot resolve
+    # V_sub^perp within max_iter, Davidson must return converged=False.
+    _, _, conv_budget_65, _ = davidson_eigensolver(
+        lambda x: mat_base @ x,
+        mat_base.diagonal(),
+        1,
+        tol=1e-8,
+        max_iter=5,
+    )
+    assert not conv_budget_65
+
+    mat_big_tri = np.diag(np.r_[np.linspace(1.0, 1.3, 16), np.full(200, 2.0)])
+    idx_big = np.arange(16, 215)
+    mat_big_tri[idx_big, idx_big + 1] = -0.501
+    mat_big_tri[idx_big + 1, idx_big] = -0.501
+    _, _, conv_budget_big, _ = davidson_eigensolver(
+        lambda x: mat_big_tri @ x,
+        mat_big_tri.diagonal(),
+        1,
+        tol=1e-8,
+        max_iter=15,
+    )
+    assert not conv_budget_big
+
+    # Even when V_sub already contains the true lowest eigenvector, an unresolved
+    # non-diagonal complement under an insufficient budget must fail closed, and
+    # succeed cleanly once given sufficient budget.
+    mat_safe_tri = np.diag(np.r_[np.linspace(0.5, 0.8, 16), np.full(100, 2.0)])
+    idx_safe = np.arange(16, 115)
+    mat_safe_tri[idx_safe, idx_safe + 1] = -0.45
+    mat_safe_tri[idx_safe + 1, idx_safe] = -0.45
+    _, _, conv_safe_short, _ = davidson_eigensolver(
+        lambda x: mat_safe_tri @ x,
+        mat_safe_tri.diagonal(),
+        1,
+        tol=1e-8,
+        max_iter=2,
+    )
+    assert not conv_safe_short
+    evals_safe, _, conv_safe_ok, _ = davidson_eigensolver(
+        lambda x: mat_safe_tri @ x,
+        mat_safe_tri.diagonal(),
+        1,
+        tol=1e-8,
+        max_iter=200,
+    )
+    assert conv_safe_ok
+    assert math.isclose(float(evals_safe[0]), 0.5, rel_tol=0.0, abs_tol=1e-12)
+
+    # High-multiplicity interior eigenspace must not fool Lanczos into stopping
+    # before discovering a small decoupled block at 0.80.
+    mat_mult = np.diag(
+        np.r_[np.linspace(1.0, 1.3, 16), np.full(500, 1.20), np.full(482, 30.0), [2.0, 2.0]]
+    )
+    mat_mult[998, 999] = -1.2
+    mat_mult[999, 998] = -1.2
+    evals_mult, evecs_mult, conv_mult, _ = davidson_eigensolver(
+        lambda x: mat_mult @ x,
+        mat_mult.diagonal(),
+        1,
+        tol=1e-8,
+        max_iter=200,
+    )
+    assert conv_mult
+    assert math.isclose(float(evals_mult[0]), 0.8, rel_tol=0.0, abs_tol=1e-10)
+    res_mult = mat_mult @ evecs_mult[:, 0] - evals_mult[0] * evecs_mult[:, 0]
+    assert float(np.linalg.norm(res_mult)) <= 1e-8
 
 
 def test_p1d_folded_adc2_scalar_residual_and_singles_norm_certification() -> None:

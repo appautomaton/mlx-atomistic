@@ -428,7 +428,30 @@ def _apply_matvec(
     return out
 
 
-def _probe_orthogonal_subspace(
+def _orth_single_against(
+    v_sub: np.ndarray,
+    u_buf: np.ndarray,
+    k_u: int,
+    vec: np.ndarray,
+    *,
+    norm_tol: float = 1e-12,
+) -> np.ndarray | None:
+    """Two-pass MGS orthonormalization of ``vec`` against ``v_sub`` and ``u_buf[:, :k_u]``."""
+
+    out = np.array(vec, dtype=np.float64, copy=True)
+    for _ in range(2):
+        if v_sub.shape[1] > 0:
+            out -= v_sub @ (v_sub.T @ out)
+        if k_u > 0:
+            u_cur = u_buf[:, :k_u]
+            out -= u_cur @ (u_cur.T @ out)
+    nrm = float(np.linalg.norm(out))
+    if np.isfinite(nrm) and nrm > norm_tol:
+        return out / nrm
+    return None
+
+
+def _certify_orthogonal_complement(
     matvec: Callable[[np.ndarray], np.ndarray],
     diag: np.ndarray,
     v_sub: np.ndarray,
@@ -438,21 +461,29 @@ def _probe_orthogonal_subspace(
     order: np.ndarray,
     *,
     tol_val: float,
-    shift_floor: float,
     anti_tol_val: float | None,
     max_add: int,
+    max_steps: int,
     probe_round: int,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Probe the orthogonal complement of ``v_sub`` for missed lower eigenvalues."""
+) -> tuple[Literal["found", "certified", "unresolved"], np.ndarray, np.ndarray, int]:
+    """Certify the orthogonal complement of ``v_sub`` via deflated Lanczos.
+
+    Drives a full-reorthogonalization Lanczos search on ``P_{V^perp} A P_{V^perp}``
+    seeded by a dense Gaussian vector until one of three outcomes occurs:
+    ``"found"`` (a lower Ritz root or improved combined Ritz value is discovered),
+    ``"certified"`` (the complement lowest eigenpair converges above ``theta_cut``
+    or the complement space is exhausted), or ``"unresolved"`` (the step budget
+    is exhausted without certification, requiring the caller to fail closed).
+    """
 
     n_dim = diag.shape[0]
     n_sub = v_sub.shape[1]
     rem_dim = n_dim - n_sub
-    if rem_dim <= 0 or max_add <= 0:
-        return (
-            np.empty((n_dim, 0), dtype=np.float64),
-            np.empty((n_dim, 0), dtype=np.float64),
-        )
+    empty = np.empty((n_dim, 0), dtype=np.float64)
+    if rem_dim <= 0:
+        return "certified", empty, empty, 0
+    if max_add <= 0 or max_steps <= 0:
+        return "unresolved", empty, empty, 0
 
     n_req = best_evals.shape[0]
     theta_cut = float(best_evals[n_req - 1])
@@ -460,123 +491,209 @@ def _probe_orthogonal_subspace(
     if anti_tol_val is not None:
         probe_tol = max(probe_tol, anti_tol_val)
 
-    block = min(2, rem_dim)
-    cand_cols: list[np.ndarray] = []
-
-    # Include uncovered canonical coordinates whose diagonal lies below theta_cut.
-    v_row_n2 = np.sum(v_sub * v_sub, axis=1)
-    n_low_added = 0
-    for idx in order:
-        idx_i = int(idx)
-        if diag[idx_i] >= theta_cut + probe_tol:
-            break
-        if 1.0 - float(v_row_n2[idx_i]) > 1e-12:
-            unit = np.zeros(n_dim, dtype=np.float64)
-            unit[idx_i] = 1.0
-            cand_cols.append(unit)
-            n_low_added += 1
-            if n_low_added >= block:
-                break
-
-    # Add deterministic dense probe vectors spanning all remaining coordinates
-    # so block-decoupled subspaces at arbitrary indices are always excited.
-    rng = np.random.default_rng(0x5EEDDA71 + probe_round)
-    rand_block = rng.standard_normal((n_dim, block))
-    for col_idx in range(block):
-        cand_cols.append(rand_block[:, col_idx])
-
-    u_basis = _mgs_orthonormalize_columns(v_sub, np.column_stack(cand_cols))
-    if u_basis.shape[1] == 0:
-        return (
-            np.empty((n_dim, 0), dtype=np.float64),
-            np.empty((n_dim, 0), dtype=np.float64),
-        )
-
-    au_basis = np.column_stack(
-        [_apply_matvec(matvec, u_basis[:, j], n_dim) for j in range(u_basis.shape[1])]
-    )
-
-    # Extract off-diagonal-coupled directions directly via (A - diag) U.
-    # For sparse hidden blocks, this isolates the coupled block immediately.
-    q_off = au_basis - diag[:, None] * u_basis
-    q_orth = _mgs_orthonormalize_columns(np.hstack([v_sub, u_basis]), q_off)
-    if q_orth.shape[1] > 0:
-        aq_cols = [_apply_matvec(matvec, q_orth[:, j], n_dim) for j in range(q_orth.shape[1])]
-        u_basis = np.hstack([u_basis, q_orth])
-        au_basis = np.hstack([au_basis, np.column_stack(aq_cols)])
-
-    max_probe_steps = 4 if q_orth.shape[1] > 0 else 1
-    for step in range(max_probe_steps):
-        h_uu_raw = u_basis.T @ au_basis
-        h_uu = 0.5 * h_uu_raw + 0.5 * h_uu_raw.T
-        ev_u, rv_u = scipy.linalg.eigh(h_uu, check_finite=False)
-        low_mask = ev_u < theta_cut - probe_tol
-        if np.any(low_mask):
-            low_idx = np.flatnonzero(low_mask)[:max_add]
-            return (
-                np.ascontiguousarray(u_basis @ rv_u[:, low_idx], dtype=np.float64),
-                np.ascontiguousarray(au_basis @ rv_u[:, low_idx], dtype=np.float64),
-            )
-
-        # Also check the combined [V_sub, U] Rayleigh-Ritz problem using already
-        # computed actions to catch states straddling V_sub and V_sub^perp.
-        h_vu = v_sub.T @ au_basis
-        h_uv = u_basis.T @ av_sub
-        h_comb_raw = np.block([[h_raw, h_vu], [h_uv, h_uu_raw]])
+    def _check_combined(
+        u_cur: np.ndarray,
+        au_cur: np.ndarray,
+        h_uu_cur: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        h_vu = v_sub.T @ au_cur
+        h_uv = u_cur.T @ av_sub
+        h_comb_raw = np.block([[h_raw, h_vu], [h_uv, h_uu_cur]])
         h_comb = 0.5 * h_comb_raw + 0.5 * h_comb_raw.T
         ev_c, rv_c = scipy.linalg.eigh(h_comb, check_finite=False)
         improved = np.flatnonzero(ev_c[:n_req] < best_evals - probe_tol)
-        if improved.size > 0:
-            u_coords = rv_c[n_sub:, improved]
-            q_coeff, r_coeff = np.linalg.qr(u_coords, mode="reduced")
-            keep = np.abs(np.diag(r_coeff)) > 1e-12
-            if np.any(keep):
-                q_use = q_coeff[:, keep][:, :max_add]
-                return (
-                    np.ascontiguousarray(u_basis @ q_use, dtype=np.float64),
-                    np.ascontiguousarray(au_basis @ q_use, dtype=np.float64),
-                )
-
-        if step == max_probe_steps - 1 or v_sub.shape[1] + u_basis.shape[1] >= n_dim:
-            break
-
-        # Expand the probe subspace in V_sub^perp with one diagonal-preconditioned
-        # direction and one raw Lanczos residual direction to handle both
-        # diagonally dominant and strongly off-diagonal hidden blocks.
-        r_pick: np.ndarray | None = None
-        ev_pick = 0.0
-        for k_probe in range(min(2, ev_u.shape[0])):
-            r_cand = (au_basis @ rv_u[:, k_probe]) - ev_u[k_probe] * (u_basis @ rv_u[:, k_probe])
-            r_cand = r_cand - v_sub @ (v_sub.T @ r_cand)
-            if float(np.linalg.norm(r_cand)) > tol_val:
-                r_pick = r_cand
-                ev_pick = float(ev_u[k_probe])
-                break
-        if r_pick is None:
-            break
-        diff = diag - ev_pick
-        safe_denom = np.where(
-            np.abs(diff) >= shift_floor,
-            diff,
-            np.where(diff >= 0.0, shift_floor, -shift_floor),
+        if improved.size == 0:
+            return None
+        u_coords = rv_c[n_sub:, improved]
+        q_coeff, r_coeff = np.linalg.qr(u_coords, mode="reduced")
+        keep = np.abs(np.diag(r_coeff)) > 1e-12
+        if not np.any(keep):
+            return None
+        q_use = q_coeff[:, keep][:, :max_add]
+        return (
+            np.ascontiguousarray(u_cur @ q_use, dtype=np.float64),
+            np.ascontiguousarray(au_cur @ q_use, dtype=np.float64),
         )
-        next_cands = np.column_stack([r_pick / safe_denom, r_pick])
-        new_u = _mgs_orthonormalize_columns(np.hstack([v_sub, u_basis]), next_cands)
-        if new_u.shape[1] == 0:
-            break
-        new_au = np.column_stack(
-            [_apply_matvec(matvec, new_u[:, j], n_dim) for j in range(new_u.shape[1])]
-        )
-        u_basis = np.hstack([u_basis, new_u])
-        au_basis = np.hstack([au_basis, new_au])
 
-    return (
-        np.empty((n_dim, 0), dtype=np.float64),
-        np.empty((n_dim, 0), dtype=np.float64),
+    steps = 0
+    v_row_n2 = np.sum(v_sub * v_sub, axis=1)
+    uncov_mask = (1.0 - v_row_n2) > 1e-12
+
+    # First check up to 2 uncovered coordinates whose diagonal already sits below
+    # theta_cut so warm starts pinned to a higher invariant subspace recover fast.
+    n_low_checked = 0
+    for idx in order:
+        if n_low_checked >= 2 or steps >= max_steps:
+            break
+        idx_i = int(idx)
+        if diag[idx_i] >= theta_cut - probe_tol:
+            break
+        if not uncov_mask[idx_i]:
+            continue
+        unit = np.zeros(n_dim, dtype=np.float64)
+        unit[idx_i] = 1.0
+        u_low = _orth_single_against(v_sub, empty, 0, unit)
+        if u_low is None:
+            continue
+        au_low = _apply_matvec(matvec, u_low, n_dim)
+        steps += 1
+        n_low_checked += 1
+        rq_low = float(np.dot(u_low, au_low))
+        if rq_low < theta_cut - probe_tol:
+            return "found", u_low[:, None], au_low[:, None], steps
+        comb_low = _check_combined(
+            u_low[:, None],
+            au_low[:, None],
+            np.array([[rq_low]], dtype=np.float64),
+        )
+        if comb_low is not None:
+            return "found", comb_low[0], comb_low[1], steps
+
+    if steps >= max_steps:
+        return "unresolved", empty, empty, steps
+
+    # Preallocate Lanczos complement basis buffers and incremental projection.
+    max_u = min(rem_dim, max(64, min(256, max_steps + 1)))
+    u_buf = np.empty((n_dim, max_u), dtype=np.float64)
+    au_buf = np.empty((n_dim, max_u), dtype=np.float64)
+    h_uu_raw = np.empty((max_u, max_u), dtype=np.float64)
+    k_u = 0
+    restarted = False
+
+    def _append_basis(vec: np.ndarray, avec: np.ndarray) -> None:
+        nonlocal k_u
+        u_buf[:, k_u] = vec
+        au_buf[:, k_u] = avec
+        if k_u > 0:
+            h_uu_raw[:k_u, k_u] = u_buf[:, :k_u].T @ avec
+            h_uu_raw[k_u, :k_u] = vec @ au_buf[:, :k_u]
+        h_uu_raw[k_u, k_u] = float(np.dot(vec, avec))
+        k_u += 1
+
+    # Seed pure Lanczos with a deterministic dense Gaussian vector in V_sub^perp.
+    rng = np.random.default_rng(0x5EEDDA71 + probe_round)
+    u0 = _orth_single_against(v_sub, u_buf, 0, rng.standard_normal(n_dim))
+    if u0 is None:
+        return "certified", empty, empty, steps
+    au0 = _apply_matvec(matvec, u0, n_dim)
+    steps += 1
+    _append_basis(u0, au0)
+
+    # Exact diagonal fast path: when A agrees with diag on dense random vectors
+    # in V_sub^perp and every uncovered diagonal lies above theta_cut, certify.
+    diag_floor_ok = (not np.any(uncov_mask)) or (
+        float(np.min(diag[uncov_mask])) >= theta_cut - probe_tol
     )
+    if (
+        anti_tol_val is None
+        and diag_floor_ok
+        and float(np.linalg.norm(au0 - diag * u0)) <= 1e-13 * max(1.0, float(np.linalg.norm(au0)))
+    ):
+        diag_confirmed = True
+        if rem_dim >= 2 and steps < max_steps:
+            u1 = _orth_single_against(v_sub, u_buf, k_u, rng.standard_normal(n_dim))
+            if u1 is not None:
+                au1 = _apply_matvec(matvec, u1, n_dim)
+                steps += 1
+                _append_basis(u1, au1)
+                diag_confirmed = float(np.linalg.norm(au1 - diag * u1)) <= 1e-13 * max(
+                    1.0, float(np.linalg.norm(au1))
+                )
+        if diag_confirmed:
+            u_cur = u_buf[:, :k_u]
+            au_cur = au_buf[:, :k_u]
+            h_cur = h_uu_raw[:k_u, :k_u]
+            comb_diag = _check_combined(u_cur, au_cur, h_cur)
+            if comb_diag is not None:
+                return "found", comb_diag[0], comb_diag[1], steps
+            return "certified", empty, empty, steps
+
+    while True:
+        u_cur = u_buf[:, :k_u]
+        au_cur = au_buf[:, :k_u]
+        h_cur = h_uu_raw[:k_u, :k_u]
+        h_sym = 0.5 * h_cur + 0.5 * h_cur.T
+        ev_u, rv_u = scipy.linalg.eigh(h_sym, check_finite=False)
+        mu0 = float(ev_u[0])
+
+        if mu0 < theta_cut - probe_tol:
+            take = min(max_add, k_u)
+            return (
+                "found",
+                np.ascontiguousarray(u_cur @ rv_u[:, :take], dtype=np.float64),
+                np.ascontiguousarray(au_cur @ rv_u[:, :take], dtype=np.float64),
+                steps,
+            )
+
+        y0 = rv_u[:, 0]
+        r0_full = (au_cur @ y0) - mu0 * (u_cur @ y0)
+        r0_perp = r0_full - v_sub @ (v_sub.T @ r0_full)
+        gap = max(0.0, mu0 - theta_cut)
+        cert_tol = max(tol_val, min(1e-6 * max(1.0, abs(mu0)), 1e-3 * gap))
+
+        res0_anti = 0.0
+        if anti_tol_val is None:
+            res0 = float(np.linalg.norm(r0_perp))
+            lanczos_conv = res0 <= cert_tol and (mu0 - res0) >= theta_cut - probe_tol
+        else:
+            r0_orth = r0_perp - u_cur @ (u_cur.T @ r0_perp)
+            res0_orth = float(np.linalg.norm(r0_orth))
+            res0_anti = float(np.linalg.norm((h_cur - h_sym) @ y0))
+            lanczos_conv = (
+                res0_orth <= cert_tol
+                and res0_anti <= anti_tol_val
+                and (mu0 - (res0_orth + res0_anti)) >= theta_cut - probe_tol
+            )
+
+        exhausted_space = (not restarted) and (k_u >= rem_dim)
+        if k_u <= 4 or (k_u % 8 == 0) or lanczos_conv or exhausted_space:
+            comb_hit = _check_combined(u_cur, au_cur, h_cur)
+            if comb_hit is not None:
+                return "found", comb_hit[0], comb_hit[1], steps
+
+        if exhausted_space or lanczos_conv:
+            return "certified", empty, empty, steps
+
+        if steps >= max_steps:
+            return "unresolved", empty, empty, steps
+
+        new_u = _orth_single_against(v_sub, u_buf, k_u, r0_perp)
+        if new_u is None:
+            if anti_tol_val is not None and res0_anti > anti_tol_val:
+                return "unresolved", empty, empty, steps
+            # Invariant subspace reached in B: probe remaining orthogonal space.
+            new_u = _orth_single_against(v_sub, u_buf, k_u, rng.standard_normal(n_dim))
+            if new_u is None:
+                comb_end = _check_combined(u_cur, au_cur, h_cur)
+                if comb_end is not None:
+                    return "found", comb_end[0], comb_end[1], steps
+                return "certified", empty, empty, steps
+
+        if k_u >= max_u:
+            restarted = True
+            n_keep = max(4, max_u // 2)
+            u_keep = u_cur @ rv_u[:, :n_keep]
+            au_keep = au_cur @ rv_u[:, :n_keep]
+            gram_err = float(np.max(np.abs(u_keep.T @ u_keep - np.eye(n_keep))))
+            if gram_err > 1e-11:
+                u_keep, r_qr = np.linalg.qr(u_keep, mode="reduced")
+                au_keep = scipy.linalg.solve_triangular(r_qr.T, au_keep.T, lower=True).T
+            u_buf[:, :n_keep] = u_keep
+            au_buf[:, :n_keep] = au_keep
+            h_uu_raw[:n_keep, :n_keep] = u_keep.T @ au_keep
+            k_u = n_keep
+            new_u = _orth_single_against(v_sub, u_buf, k_u, new_u)
+            if new_u is None:
+                new_u = _orth_single_against(v_sub, u_buf, k_u, rng.standard_normal(n_dim))
+                if new_u is None:
+                    return "unresolved", empty, empty, steps
+
+        new_au = _apply_matvec(matvec, new_u, n_dim)
+        steps += 1
+        _append_basis(new_u, new_au)
 
 
-def davidson_eigensolver(
+def _davidson_eigensolver_impl(
     matvec: Callable[[np.ndarray], np.ndarray],
     diag: np.ndarray,
     n_roots: int,
@@ -588,47 +705,9 @@ def davidson_eigensolver(
     initial_guess: np.ndarray | None = None,
     antisymmetry_tol: float | None = None,
     min_init_subspace: int | None = None,
+    certify_complement: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, bool, int]:
-    """Compute the lowest eigenpairs of a symmetric operator via block Davidson.
-
-    Uses thick-restart block-preconditioned Davidson with two-pass Modified
-    Gram-Schmidt re-orthogonalization. Falls back to direct ``scipy.linalg.eigh``
-    when the operator dimension is at most 64, or when the operator dimension
-    is at most 256 and ``n_roots`` is at least half the operator dimension.
-
-    Args:
-        matvec: Linear operator callable mapping a 1D float64 vector of length
-            ``n_dim`` to a 1D float64 vector of length ``n_dim``.
-        diag: Diagonal preconditioner vector of shape ``(n_dim,)``.
-        n_roots: Number of lowest eigenpairs to compute.
-        tol: Convergence threshold on the maximum Euclidean residual norm across
-            all requested roots. Defaults to ``1e-8``.
-        max_iter: Maximum number of Davidson iterations. Defaults to ``200``.
-        max_subspace: Maximum Krylov subspace dimension before thick restart.
-            Chosen automatically when ``None``.
-        level_shift: Floor on ``|diag - theta|`` in the diagonal preconditioner
-            to avoid division near zero. Defaults to ``1e-4``.
-        initial_guess: Optional 2D array of shape ``(n_dim, k)`` supplying warm
-            start trial vectors.
-        antisymmetry_tol: Optional upper bound on in-subspace operator
-            antisymmetry ``||(H_raw - H_sym) y_k||_2`` for reduced-precision
-            (FP32) matvecs. When ``None`` (default), checks the exact full
-            Euclidean eigenpair residual ``||A x_k - theta_k x_k||_2 <= tol``.
-        min_init_subspace: Optional minimum initial Krylov subspace size used
-            when warm-starting from high-quality ``initial_guess`` vectors.
-            Uses the default padded size when ``None``.
-
-    Returns:
-        Tuple ``(eigenvalues, eigenvectors, converged, iterations)`` where
-        ``eigenvalues`` has shape ``(n_roots,)`` in ascending order and
-        ``eigenvectors`` has shape ``(n_dim, n_roots)`` with orthonormal columns.
-
-    Raises:
-        ValueError: If ``diag``, ``n_roots``, ``tol``, ``max_iter``,
-            ``max_subspace``, ``level_shift``, ``initial_guess``,
-            ``antisymmetry_tol``, ``min_init_subspace``, or ``matvec`` outputs
-            are invalid.
-    """
+    """Internal implementation of block Davidson with optional complement certification."""
 
     diag_arr = _as_real_f64_contiguous(diag, "diag")
     if diag_arr.ndim != 1 or diag_arr.shape[0] < 1 or not np.all(np.isfinite(diag_arr)):
@@ -720,6 +799,7 @@ def davidson_eigensolver(
     order = np.argsort(diag_arr, kind="mergesort")
     fallback_cursor = 0
     probe_round = 0
+    probe_steps_used = 0
     best_evals = np.empty(n_req, dtype=np.float64)
     best_evecs = np.empty((n_dim, n_req), dtype=np.float64)
     converged = False
@@ -749,11 +829,14 @@ def davidson_eigensolver(
             )
 
         if sub_converged:
-            if v_sub.shape[1] >= n_dim:
+            if not certify_complement or v_sub.shape[1] >= n_dim:
                 converged = True
                 break
+            rem_probe_budget = max_it - probe_steps_used
+            if rem_probe_budget <= 0:
+                break
             probe_round += 1
-            probe_vecs, probe_avs = _probe_orthogonal_subspace(
+            probe_status, probe_vecs, probe_avs, probe_used = _certify_orthogonal_complement(
                 matvec,
                 diag_arr,
                 v_sub,
@@ -762,15 +845,16 @@ def davidson_eigensolver(
                 best_evals,
                 order,
                 tol_val=tol_val,
-                shift_floor=shift_floor,
                 anti_tol_val=anti_tol_val,
                 max_add=min(4, max_sub),
+                max_steps=rem_probe_budget,
                 probe_round=probe_round,
             )
-            if probe_vecs.shape[1] == 0:
+            probe_steps_used += probe_used
+            if probe_status == "certified":
                 converged = True
                 break
-            if it == max_it:
+            if probe_status != "found" or it == max_it:
                 break
             if v_sub.shape[1] + probe_vecs.shape[1] <= max_sub:
                 v_sub = np.hstack([v_sub, probe_vecs])
@@ -872,6 +956,75 @@ def davidson_eigensolver(
         np.ascontiguousarray(best_evecs, dtype=np.float64),
         converged,
         iters,
+    )
+
+
+def davidson_eigensolver(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    diag: np.ndarray,
+    n_roots: int,
+    *,
+    tol: float = 1e-8,
+    max_iter: int = 200,
+    max_subspace: int | None = None,
+    level_shift: float = 1e-4,
+    initial_guess: np.ndarray | None = None,
+    antisymmetry_tol: float | None = None,
+    min_init_subspace: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool, int]:
+    """Compute the lowest eigenpairs of a symmetric operator via block Davidson.
+
+    Uses thick-restart block-preconditioned Davidson with two-pass Modified
+    Gram-Schmidt re-orthogonalization. Falls back to direct ``scipy.linalg.eigh``
+    when the operator dimension is at most 64, or when the operator dimension
+    is at most 256 and ``n_roots`` is at least half the operator dimension.
+
+    Args:
+        matvec: Linear operator callable mapping a 1D float64 vector of length
+            ``n_dim`` to a 1D float64 vector of length ``n_dim``.
+        diag: Diagonal preconditioner vector of shape ``(n_dim,)``.
+        n_roots: Number of lowest eigenpairs to compute.
+        tol: Convergence threshold on the maximum Euclidean residual norm across
+            all requested roots. Defaults to ``1e-8``.
+        max_iter: Maximum number of Davidson iterations. Defaults to ``200``.
+        max_subspace: Maximum Krylov subspace dimension before thick restart.
+            Chosen automatically when ``None``.
+        level_shift: Floor on ``|diag - theta|`` in the diagonal preconditioner
+            to avoid division near zero. Defaults to ``1e-4``.
+        initial_guess: Optional 2D array of shape ``(n_dim, k)`` supplying warm
+            start trial vectors.
+        antisymmetry_tol: Optional upper bound on in-subspace operator
+            antisymmetry ``||(H_raw - H_sym) y_k||_2`` for reduced-precision
+            (FP32) matvecs. When ``None`` (default), checks the exact full
+            Euclidean eigenpair residual ``||A x_k - theta_k x_k||_2 <= tol``.
+        min_init_subspace: Optional minimum initial Krylov subspace size used
+            when warm-starting from high-quality ``initial_guess`` vectors.
+            Uses the default padded size when ``None``.
+
+    Returns:
+        Tuple ``(eigenvalues, eigenvectors, converged, iterations)`` where
+        ``eigenvalues`` has shape ``(n_roots,)`` in ascending order and
+        ``eigenvectors`` has shape ``(n_dim, n_roots)`` with orthonormal columns.
+
+    Raises:
+        ValueError: If ``diag``, ``n_roots``, ``tol``, ``max_iter``,
+            ``max_subspace``, ``level_shift``, ``initial_guess``,
+            ``antisymmetry_tol``, ``min_init_subspace``, or ``matvec`` outputs
+            are invalid.
+    """
+
+    return _davidson_eigensolver_impl(
+        matvec,
+        diag,
+        n_roots,
+        tol=tol,
+        max_iter=max_iter,
+        max_subspace=max_subspace,
+        level_shift=level_shift,
+        initial_guess=initial_guess,
+        antisymmetry_tol=antisymmetry_tol,
+        min_init_subspace=min_init_subspace,
+        certify_complement=True,
     )
 
 
@@ -2987,15 +3140,16 @@ def _solve_folded_adc2_roots(
                 if (local_refine or not has_adc2_warm)
                 else np.hstack([warm_vecs, vec_guesses])
             )
-            cur_evals, cur_evecs, dav_conv, _ = davidson_eigensolver(
+            cur_evals, cur_evecs, dav_conv, _ = _davidson_eigensolver_impl(
                 mv,
                 diag,
                 n_eval,
                 tol=inner_tol,
-                max_iter=max(100, max_iter),
+                max_iter=max(200, max_iter),
                 initial_guess=guess_cols,
                 antisymmetry_tol=anti_tol,
                 min_init_subspace=init_sub,
+                certify_complement=inner_tol <= dav_tol,
             )
             warm_vecs = cur_evecs
             has_adc2_warm = True
