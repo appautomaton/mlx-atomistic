@@ -116,14 +116,25 @@ def _is_finite_state(
     energy: mx.array | float,
     forces: mx.array | np.ndarray,
 ) -> bool:
-    pos_arr = np.asarray(positions, dtype=np.float64)
-    energy_val = float(np.asarray(energy))
-    forces_arr = np.asarray(forces, dtype=np.float64)
-    return bool(
-        np.isfinite(energy_val)
-        and np.isfinite(pos_arr).all()
-        and np.isfinite(forces_arr).all()
-    )
+    mx_flags: list[mx.array] = []
+    if isinstance(positions, mx.array):
+        mx_flags.append(mx.all(mx.isfinite(positions)))
+    elif not np.isfinite(np.asarray(positions, dtype=np.float64)).all():
+        return False
+    if isinstance(energy, mx.array):
+        mx_flags.append(mx.all(mx.isfinite(energy)))
+    elif not np.isfinite(float(energy)):
+        return False
+    if isinstance(forces, mx.array):
+        mx_flags.append(mx.all(mx.isfinite(forces)))
+    elif not np.isfinite(np.asarray(forces, dtype=np.float64)).all():
+        return False
+    if not mx_flags:
+        return True
+    combined = mx_flags[0]
+    for flag in mx_flags[1:]:
+        combined = combined & flag
+    return bool(combined.item())
 
 
 def _non_finite_initial_result(
@@ -687,14 +698,14 @@ def _minimize_steepest_descent(
             energy=energy,
             forces=forces,
         )
+    max_force = mx.max(mx.abs(forces))
     energy_history = [energy]
-    max_force_history = [mx.max(mx.abs(forces))]
+    max_force_history = [max_force]
     positions_history = [current_positions] if record_trajectory else None
     forces_history = [forces] if record_trajectory else None
     search_directions: list[mx.array] | None = [] if record_trajectory else None
-    converged = _is_finite_state(current_positions, energy, forces) and bool(
-        float(np.asarray(max_force_history[-1])) <= force_tolerance
-    )
+    mx.eval(max_force, energy)
+    converged = bool(float(max_force.item()) <= force_tolerance)
     steps_taken = 0
     convergence_reason = "force_tolerance" if converged else "max_steps"
 
@@ -704,12 +715,12 @@ def _minimize_steepest_descent(
         trial_step = step_size
         accepted = False
         step_direction = forces
-        current_energy_value = float(np.asarray(energy))
+        current_energy_value = float(energy.item())
         while trial_step >= min_step_size:
             trial_positions = current_positions + trial_step * step_direction
             if cell is not None:
                 trial_positions = cell.wrap(trial_positions)
-            if not np.isfinite(np.asarray(trial_positions, dtype=np.float64)).all():
+            if not bool(mx.all(mx.isfinite(trial_positions)).item()):
                 trial_step *= backtracking
                 continue
             trial_energy, trial_forces = _energy_forces(
@@ -718,14 +729,17 @@ def _minimize_steepest_descent(
                 cell,
                 neighbor_manager,
             )
-            trial_energy_value = float(np.asarray(trial_energy))
-            if (
-                _is_finite_state(trial_positions, trial_energy, trial_forces)
-                and trial_energy_value <= current_energy_value
-            ):
+            trial_finite_mx = mx.all(mx.isfinite(trial_energy)) & mx.all(
+                mx.isfinite(trial_forces)
+            )
+            trial_max_force = mx.max(mx.abs(trial_forces))
+            mx.eval(trial_finite_mx, trial_energy, trial_max_force)
+            trial_energy_value = float(trial_energy.item())
+            if bool(trial_finite_mx.item()) and trial_energy_value <= current_energy_value:
                 current_positions = trial_positions
                 energy = trial_energy
                 forces = trial_forces
+                max_force = trial_max_force
                 accepted = True
                 break
             trial_step *= backtracking
@@ -733,7 +747,6 @@ def _minimize_steepest_descent(
             convergence_reason = "line_search_failed"
             break
         steps_taken = step
-        max_force = mx.max(mx.abs(forces))
         energy_history.append(energy)
         max_force_history.append(max_force)
         if (
@@ -744,9 +757,7 @@ def _minimize_steepest_descent(
             positions_history.append(current_positions)
             forces_history.append(forces)
             search_directions.append(step_direction)
-        converged = _is_finite_state(current_positions, energy, forces) and bool(
-            float(np.asarray(max_force)) <= force_tolerance
-        )
+        converged = bool(float(max_force.item()) <= force_tolerance)
 
     if converged:
         convergence_reason = "force_tolerance"

@@ -71,7 +71,6 @@ from mlx_atomistic.nonbonded import (
     ewald_reference_coulomb_energy_forces,
     ewald_reference_coulomb_total_energy_forces,
     full_strain_virial,
-    molecularly_strained_positions,
     normalize_force_scope,
     normalize_molecule_ids,
 )
@@ -1612,7 +1611,21 @@ class NonbondedPotential:
             config=self.pme_config,
             coulomb_constant=self.coulomb_constant,
         )
-        return replace(self, pme_plan=execution_plan)
+        if type(self) is not NonbondedPotential:
+            return replace(self, pme_plan=execution_plan)
+        # Reuse validated static parameters, topology, exclusions, and NBFIX tables
+        # directly instead of re-running __post_init__ on every NPT cell proposal.
+        clone = object.__new__(NonbondedPotential)
+        for attr_name, attr_value in self.__dict__.items():
+            object.__setattr__(clone, attr_name, attr_value)
+        object.__setattr__(clone, "pme_plan", execution_plan)
+        object.__setattr__(clone, "_pair_scale_cache", None)
+        object.__setattr__(clone, "_block_scale_cache", None)
+        object.__setattr__(clone, "_aligned_lj_scale_cache", None)
+        object.__setattr__(clone, "_pme_direct_space_cache", None)
+        object.__setattr__(clone, "_force_binding_cache", None)
+        object.__setattr__(clone, "_prepared_box_cache", None)
+        return clone
 
     @property
     def pme_plan_diagnostics(self) -> dict[str, object] | None:
@@ -5051,6 +5064,20 @@ class NonbondedPotential:
             24.0 * epsilon_ij * (base_inv_r6 - 2.0 * base_inv_r6 * base_inv_r6) / base_distance
         )
         source_matrix = cell.matrix
+        ids = normalize_molecule_ids(molecule_ids, particle_count=positions.shape[0])
+        if masses is not None and as_mx_array(masses).shape != (positions.shape[0],):
+            msg = "masses must have shape (n_particles,)"
+            raise ValueError(msg)
+        if np.array_equal(ids, np.arange(positions.shape[0], dtype=np.int32)):
+            source_centers = positions
+            source_frac = cell.fractional_coordinates(positions)
+            source_frac = source_frac - mx.floor(source_frac)
+        else:
+            source_centers = _MoleculeReduction.from_ids(
+                ids, dtype=positions.dtype
+            ).centers_by_atom(positions)
+            source_frac = cell.fractional_coordinates(source_centers)
+
         rows = []
         for a in range(3):
             cols = []
@@ -5061,13 +5088,8 @@ class NonbondedPotential:
                 for signed_epsilon in (strain_epsilon, -strain_epsilon):
                     delta = mx.zeros((3, 3), dtype=positions.dtype).at[a, b].add(signed_epsilon)
                     strained_cell = Cell(source_matrix + _matmul_3x3(source_matrix, delta))
-                    strained_positions = molecularly_strained_positions(
-                        positions,
-                        source_cell=cell,
-                        target_cell=strained_cell,
-                        masses=masses,
-                        molecule_ids=molecule_ids,
-                    )
+                    target_centers = strained_cell.cartesian_coordinates(source_frac)
+                    strained_positions = positions + (target_centers - source_centers)
                     displacement = strained_cell.minimum_image(
                         strained_positions[left] - strained_positions[right]
                     )
@@ -5215,19 +5237,28 @@ class NonbondedPotential:
             return 4.0 * self.exception_epsilon * (inv_r6 * inv_r6 - inv_r6)
 
         source_matrix = cell.matrix
+        ids = normalize_molecule_ids(molecule_ids, particle_count=positions.shape[0])
+        if masses is not None and as_mx_array(masses).shape != (positions.shape[0],):
+            msg = "masses must have shape (n_particles,)"
+            raise ValueError(msg)
+        if np.array_equal(ids, np.arange(positions.shape[0], dtype=np.int32)):
+            source_centers = positions
+            source_frac = cell.fractional_coordinates(positions)
+            source_frac = source_frac - mx.floor(source_frac)
+        else:
+            source_centers = _MoleculeReduction.from_ids(
+                ids, dtype=positions.dtype
+            ).centers_by_atom(positions)
+            source_frac = cell.fractional_coordinates(source_centers)
+
         diagonal = []
         for axis in range(3):
             states = []
             for signed_epsilon in (strain_epsilon, -strain_epsilon):
                 delta = mx.zeros((3, 3), dtype=positions.dtype).at[axis, axis].add(signed_epsilon)
                 strained_cell = Cell(source_matrix + _matmul_3x3(source_matrix, delta))
-                strained_positions = molecularly_strained_positions(
-                    positions,
-                    source_cell=cell,
-                    target_cell=strained_cell,
-                    masses=masses,
-                    molecule_ids=molecule_ids,
-                )
+                target_centers = strained_cell.cartesian_coordinates(source_frac)
+                strained_positions = positions + (target_centers - source_centers)
                 displacement = strained_cell.minimum_image(
                     strained_positions[left] - strained_positions[right]
                 )
