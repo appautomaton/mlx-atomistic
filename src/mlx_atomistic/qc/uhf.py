@@ -18,6 +18,7 @@ from mlx_atomistic.qc._backend import (
     qc_gemm,
 )
 from mlx_atomistic.qc._dispatch import plan_exchange
+from mlx_atomistic.qc._mp2_metal import build_coulomb_metal_df64
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
     _gpu_gemm_fp32_nn,
@@ -718,11 +719,50 @@ def _build_spin_exchange_from_mo_ozaki(
         return np.zeros((n_ao, n_ao), dtype=np.float64), []
     k_mat = np.zeros((n_ao, n_ao), dtype=np.float64)
     infos: list[GemmInfo] = []
+    c_occ_c = np.ascontiguousarray(c_occ, dtype=np.float64)
+    ht_cap = max(1, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao))
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
-        l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
-        l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+        if bp <= ht_cap:
+            l_flat, info_ht = qc_gemm(
+                b_tensor[p0:p1].reshape(bp * n_ao, n_ao),
+                c_occ_c,
+                op_a="N",
+                op_b="N",
+                backend="ozaki",
+                workspace=config.ozaki_workspace_bytes,
+                target_prefix=config.ozaki_target_prefix,
+                min_dim=config.ozaki_min_dim,
+                min_ops=config.ozaki_min_ops,
+            )
+            if info_ht.route == "gpu":
+                infos.append(info_ht)
+            l_pui = l_flat.reshape(bp, n_ao, n_occ)
+            l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+            del l_flat, l_pui
+        else:
+            l_pui = np.empty((bp, n_ao, n_occ), dtype=np.float64)
+            for q0 in range(0, bp, ht_cap):
+                q1 = min(bp, q0 + ht_cap)
+                bq = q1 - q0
+                l_sub, info_ht = qc_gemm(
+                    b_tensor[p0 + q0 : p0 + q1].reshape(bq * n_ao, n_ao),
+                    c_occ_c,
+                    op_a="N",
+                    op_b="N",
+                    backend="ozaki",
+                    workspace=config.ozaki_workspace_bytes,
+                    target_prefix=config.ozaki_target_prefix,
+                    min_dim=config.ozaki_min_dim,
+                    min_ops=config.ozaki_min_ops,
+                )
+                if info_ht.route == "gpu":
+                    infos.append(info_ht)
+                l_pui[q0:q1] = l_sub.reshape(bq, n_ao, n_occ)
+                del l_sub
+            l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+            del l_pui
         k_blk, info = qc_gemm(
             l_2d,
             l_2d,
@@ -735,9 +775,62 @@ def _build_spin_exchange_from_mo_ozaki(
             min_ops=config.ozaki_min_ops,
         )
         k_mat += k_blk
-        del k_blk  # Release any exported MLX result before the next block.
+        del l_2d, k_blk  # Release any exported MLX result before the next block.
         infos.append(info)
     return np.ascontiguousarray(0.5 * k_mat + 0.5 * k_mat.T, dtype=np.float64), infos
+
+
+def _build_spin_exchange_from_density_ozaki(
+    b_tensor: np.ndarray,
+    density: np.ndarray,
+    *,
+    config: UHFConfig,
+) -> tuple[np.ndarray, list[GemmInfo]]:
+    n_aux, n_ao, _ = b_tensor.shape
+    if not np.any(density):
+        return np.zeros((n_ao, n_ao), dtype=np.float64), []
+    p_blk = max(1, min(n_aux, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 16 * n_ao * n_ao)))
+    k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
+    d_c = np.ascontiguousarray(density, dtype=np.float64)
+    infos: list[GemmInfo] = []
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        b_2d = b_tensor[p0:p1].reshape(bp * n_ao, n_ao)
+        t_2d, info1 = qc_gemm(
+            b_2d,
+            d_c,
+            op_a="N",
+            op_b="N",
+            backend="ozaki",
+            workspace=config.ozaki_workspace_bytes,
+            target_prefix=config.ozaki_target_prefix,
+            min_dim=config.ozaki_min_dim,
+            min_ops=config.ozaki_min_ops,
+        )
+        if info1.route == "gpu":
+            infos.append(info1)
+        w_2d = np.ascontiguousarray(
+            t_2d.reshape(bp, n_ao, n_ao).transpose(0, 2, 1),
+            dtype=np.float64,
+        ).reshape(bp * n_ao, n_ao)
+        del t_2d
+        k_blk, info2 = qc_gemm(
+            w_2d,
+            b_2d,
+            op_a="T",
+            op_b="N",
+            backend="ozaki",
+            workspace=config.ozaki_workspace_bytes,
+            target_prefix=config.ozaki_target_prefix,
+            min_dim=config.ozaki_min_dim,
+            min_ops=config.ozaki_min_ops,
+        )
+        if info2.route == "gpu":
+            infos.append(info2)
+        k_acc += k_blk
+        del w_2d, k_blk
+    return np.ascontiguousarray(0.5 * k_acc + 0.5 * k_acc.T, dtype=np.float64), infos
 
 
 def _align_occupied_orbitals(
@@ -1238,7 +1331,6 @@ def _build_fock_and_energy(
 def _build_fock_and_energy_ozaki(
     h_core: np.ndarray,
     b_tensor: np.ndarray,
-    b_flat: np.ndarray,
     p_a: np.ndarray,
     p_b: np.ndarray,
     c_occ_a: np.ndarray | None,
@@ -1249,13 +1341,10 @@ def _build_fock_and_energy_ozaki(
     p_blk_b: int,
     config: UHFConfig,
 ) -> tuple[np.ndarray, np.ndarray, float, float, list[GemmInfo]]:
-    n_ao = h_core.shape[0]
     infos: list[GemmInfo] = []
     with np.errstate(over="ignore", invalid="ignore"):
         p_tot = p_a + p_b
-        v_aux = b_flat @ p_tot.ravel()
-        coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
-        coulomb = 0.5 * coulomb + 0.5 * coulomb.T
+        coulomb = build_coulomb_metal_df64(b_tensor, p_tot)
 
         if c_occ_a is not None:
             k_a, infos_a = _build_spin_exchange_from_mo_ozaki(
@@ -1266,7 +1355,12 @@ def _build_fock_and_energy_ozaki(
             )
             infos.extend(infos_a)
         else:
-            k_a = _build_spin_exchange_from_density(b_tensor, p_a)
+            k_a, infos_a = _build_spin_exchange_from_density_ozaki(
+                b_tensor,
+                p_a,
+                config=config,
+            )
+            infos.extend(infos_a)
 
         if c_occ_b is not None:
             k_b, infos_b = _build_spin_exchange_from_mo_ozaki(
@@ -1277,7 +1371,12 @@ def _build_fock_and_energy_ozaki(
             )
             infos.extend(infos_b)
         else:
-            k_b = _build_spin_exchange_from_density(b_tensor, p_b)
+            k_b, infos_b = _build_spin_exchange_from_density_ozaki(
+                b_tensor,
+                p_b,
+                config=config,
+            )
+            infos.extend(infos_b)
 
         f_a = np.ascontiguousarray(h_core + coulomb - k_a, dtype=np.float64)
         f_a = 0.5 * f_a + 0.5 * f_a.T
@@ -1396,6 +1495,9 @@ def run_uhf(
     spherical: bool | None = None,
     lindep: float | None = None,
     pair_screen_tol: float | None = None,
+    schwarz_tol: float | None = None,
+    eri_precision: Literal["fp64", "fp32"] | None = None,
+    eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     config: UHFConfig | None = None,
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
     point_charges: PointChargeField | None = None,
@@ -1432,6 +1534,17 @@ def run_uhf(
         pair_screen_tol: Optional shell-pair screening tolerance passed to
             `build_ri_integrals` (defaults to ``1e-12`` for autonomous builds
             and is forbidden with prebuilt `RIIntegrals`).
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            passed to `build_ri_integrals` (defaults to ``1e-12`` for
+            autonomous builds and is forbidden with prebuilt `RIIntegrals`).
+        eri_precision: Optional three-center ERI evaluation precision,
+            ``"fp64"`` or ``"fp32"``, passed to `build_ri_integrals` (defaults
+            to ``"fp64"`` for autonomous builds and is forbidden with prebuilt
+            `RIIntegrals`).
+        eri_backend: Optional three-center ERI execution backend, ``"auto"``,
+            ``"cpu"``, or ``"metal"``, passed to `build_ri_integrals` (defaults
+            to ``"auto"`` for autonomous builds and is forbidden with prebuilt
+            `RIIntegrals`).
         config: Optional `UHFConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
@@ -1464,12 +1577,16 @@ def run_uhf(
             or spherical is not None
             or lindep is not None
             or pair_screen_tol is not None
+            or schwarz_tol is not None
+            or eri_precision is not None
+            or eri_backend is not None
             or point_charges is not None
         ):
             msg = (
                 "basis, aux_basis, aux_basis_mp2, spherical, lindep, "
-                "pair_screen_tol, and point_charges cannot be passed when "
-                "calling run_uhf with prebuilt RIIntegrals"
+                "pair_screen_tol, schwarz_tol, eri_precision, eri_backend, "
+                "and point_charges cannot be passed when calling run_uhf "
+                "with prebuilt RIIntegrals"
             )
             raise ValueError(msg)
         integrals = system_or_integrals
@@ -1497,6 +1614,9 @@ def run_uhf(
             spherical=spherical,
             lindep=1e-12 if lindep is None else lindep,
             pair_screen_tol=1e-12 if pair_screen_tol is None else pair_screen_tol,
+            schwarz_tol=1e-12 if schwarz_tol is None else schwarz_tol,
+            eri_precision="fp64" if eri_precision is None else eri_precision,
+            eri_backend="auto" if eri_backend is None else eri_backend,
             point_charges=point_charges,
         )
     else:
@@ -1617,7 +1737,6 @@ def run_uhf(
                     f_a, f_b, e_elec, e_tot, step_infos = _build_fock_and_energy_ozaki(
                         h_core,
                         b_tensor,
-                        b_flat,
                         p_a,
                         p_b,
                         c_occ_a,
@@ -1855,6 +1974,9 @@ def run_ri_uhf(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
     initial_density_alpha: np.ndarray | None = None,
     initial_density_beta: np.ndarray | None = None,
 ) -> UHFResult:
@@ -1874,6 +1996,12 @@ def run_ri_uhf(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `build_ri_integrals`. Defaults to ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Execution backend for three-center ERIs, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
         initial_density_alpha: Optional symmetric ``(n_ao, n_ao)`` initial
             alpha density matrix. Must be paired with ``initial_density_beta``.
         initial_density_beta: Optional symmetric ``(n_ao, n_ao)`` initial beta
@@ -1908,6 +2036,9 @@ def run_ri_uhf(
         spherical=spherical,
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
         point_charges=point_charges,
     )
     return run_uhf(

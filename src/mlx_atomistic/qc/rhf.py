@@ -1,29 +1,42 @@
-"""Closed-shell RI-RHF self-consistent field solver in float64."""
+"""Closed-shell RI-RHF self-consistent field solver in float64 and Metal FP32."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Literal
 
+import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
 from mlx_atomistic.qc._backend import (
-    QCGemmBackend,
     bounded_qc_allocator,
     qc_gemm,
 )
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import plan_exchange
+from mlx_atomistic.qc._mp2_metal import build_coulomb_metal_df64
+from mlx_atomistic.qc._ump2_metal import (
+    _gpu_coulomb_df,
+    _gpu_gemm_fp32_nn,
+    _gpu_gemm_fp32_nt,
+    _gpu_syrk_df,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
 from mlx_atomistic.qc.molecule import MolecularSystem
 
+RHFBackend = Literal["auto", "cpu", "ozaki", "mlx_fp32"]
+RHFResolvedBackend = Literal["cpu", "ozaki", "mlx_fp32"]
+
 _RHF_HOST_BUFFER_CAP_BYTES = 128 << 20
+_RHF_GPU_FP32_SLAB_CAP_BYTES = 256 << 20
+_RHF_GPU_FP32_RESIDENT_CAP_BYTES = 512 << 20
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
@@ -63,11 +76,14 @@ class RHFConfig:
         diis_space: Maximum number of Fock vectors retained by Pulay DIIS.
         diis_start: First iteration at which DIIS extrapolation is applied.
         lindep_ao: Overlap eigenvalue threshold for canonical orthogonalization.
-        backend: Exchange backend. The default ``"auto"`` chooses ``"cpu"`` or
-            ``"ozaki"`` using tolerance, block size and available Metal memory.
-            An explicit backend overrides automatic selection.
-            Ozaki-II can round input rows to fit the requested modulus budget
-            before computing each dot with a single binary64 rounding.
+        backend: Exchange and Fock backend. The default ``"auto"`` chooses
+            ``"cpu"`` or ``"ozaki"`` using tolerance, block size, and available
+            Metal memory. Explicit ``"cpu"`` uses float64 BLAS. Explicit
+            ``"ozaki"`` uses binary64-grade Metal Coulomb and Ozaki-II exchange,
+            rounding input rows to fit the requested modulus budget before
+            computing each dot with a single binary64 rounding. Explicit
+            ``"mlx_fp32"`` evaluates Coulomb and exchange on Metal GPU in exact
+            IEEE-754 float32 with host float64 accumulation.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
         ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
@@ -81,7 +97,7 @@ class RHFConfig:
     diis_space: int = 8
     diis_start: int = 1
     lindep_ao: float = 1e-10
-    backend: Literal["auto", QCGemmBackend] = "auto"
+    backend: RHFBackend = "auto"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
     ozaki_min_dim: int = 256
@@ -109,8 +125,16 @@ class RHFConfig:
         if not np.isfinite(lindep_ao) or lindep_ao < 0.0:
             msg = f"lindep_ao must be finite and nonnegative, got {lindep_ao!r}"
             raise ValueError(msg)
-        if not isinstance(self.backend, str) or self.backend not in ("auto", "cpu", "ozaki"):
-            msg = f"backend must be 'auto', 'cpu' or 'ozaki', got {self.backend!r}"
+        if not isinstance(self.backend, str) or self.backend not in (
+            "auto",
+            "cpu",
+            "ozaki",
+            "mlx_fp32",
+        ):
+            msg = (
+                "backend must be 'auto', 'cpu', 'ozaki', or 'mlx_fp32', "
+                f"got {self.backend!r}"
+            )
             raise ValueError(msg)
         if (
             isinstance(self.ozaki_target_prefix, bool)
@@ -154,8 +178,9 @@ class RHFResult:
         fock_matrix: Final unextrapolated AO Fock matrix ``(n_ao, n_ao)``.
         n_occ: Number of doubly occupied spatial orbitals.
         n_mo: Number of linearly independent molecular orbitals.
-        backend_used: Resolved GEMM backend (``"cpu"`` or ``"ozaki"``).
-        gemm_info: Recorded GEMM routing metadata from the exchange builds.
+        backend_used: Resolved execution backend (``"cpu"``, ``"ozaki"``, or
+            ``"mlx_fp32"``).
+        gemm_info: Recorded GEMM routing metadata from the Fock builds.
         max_diis_error: Maximum absolute entry of the final orbital gradient.
     """
 
@@ -171,7 +196,7 @@ class RHFResult:
     fock_matrix: np.ndarray
     n_occ: int
     n_mo: int
-    backend_used: QCGemmBackend
+    backend_used: RHFResolvedBackend
     gemm_info: tuple[GemmInfo, ...]
     max_diis_error: float
 
@@ -191,26 +216,77 @@ def _build_exchange_half(
         backend, (limit,) = plan_exchange(config, n_ao, n_aux, (n_occ,))
         config = replace(config, backend=backend)
         p_blk = min(p_blk, limit)
+    if config.backend not in ("cpu", "ozaki"):
+        msg = f"_build_exchange_half requires backend 'cpu' or 'ozaki', got {config.backend!r}"
+        raise ValueError(msg)
+    gemm_backend: Literal["cpu", "ozaki"] = config.backend
     k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
     infos: list[GemmInfo] = []
+    c_occ_c = (
+        np.ascontiguousarray(c_occ, dtype=np.float64)
+        if gemm_backend == "ozaki"
+        else c_occ
+    )
+    ht_cap = max(1, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao))
     for p0 in range(0, n_aux, p_blk):
         p1 = min(n_aux, p0 + p_blk)
         bp = p1 - p0
-        l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
-        l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+        if gemm_backend == "ozaki":
+            if bp <= ht_cap:
+                l_flat, info_ht = qc_gemm(
+                    b_tensor[p0:p1].reshape(bp * n_ao, n_ao),
+                    c_occ_c,
+                    op_a="N",
+                    op_b="N",
+                    backend="ozaki",
+                    workspace=config.ozaki_workspace_bytes,
+                    target_prefix=config.ozaki_target_prefix,
+                    min_dim=config.ozaki_min_dim,
+                    min_ops=config.ozaki_min_ops,
+                )
+                if info_ht.route == "gpu":
+                    infos.append(info_ht)
+                l_pui = l_flat.reshape(bp, n_ao, n_occ)
+                l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+                del l_flat, l_pui
+            else:
+                l_pui = np.empty((bp, n_ao, n_occ), dtype=np.float64)
+                for q0 in range(0, bp, ht_cap):
+                    q1 = min(bp, q0 + ht_cap)
+                    bq = q1 - q0
+                    l_sub, info_ht = qc_gemm(
+                        b_tensor[p0 + q0 : p0 + q1].reshape(bq * n_ao, n_ao),
+                        c_occ_c,
+                        op_a="N",
+                        op_b="N",
+                        backend="ozaki",
+                        workspace=config.ozaki_workspace_bytes,
+                        target_prefix=config.ozaki_target_prefix,
+                        min_dim=config.ozaki_min_dim,
+                        min_ops=config.ozaki_min_ops,
+                    )
+                    if info_ht.route == "gpu":
+                        infos.append(info_ht)
+                    l_pui[q0:q1] = l_sub.reshape(bq, n_ao, n_occ)
+                    del l_sub
+                l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+                del l_pui
+        else:
+            l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
+            l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
         k_blk, info = qc_gemm(
             l_2d,
             l_2d,
             op_a="N",
             op_b="T",
-            backend=config.backend,
+            backend=gemm_backend,
             workspace=config.ozaki_workspace_bytes,
             target_prefix=config.ozaki_target_prefix,
             min_dim=config.ozaki_min_dim,
             min_ops=config.ozaki_min_ops,
         )
         k_half += k_blk
-        del k_blk  # Release any exported MLX result before the next block.
+        del l_2d, k_blk  # Release any exported MLX result before the next block.
         infos.append(info)
     return 0.5 * k_half + 0.5 * k_half.T, infos
 
@@ -230,6 +306,381 @@ def _build_exchange_half_from_density(
         t_blk = np.matmul(density, b_blk)
         k_acc += b_blk.reshape(bp * n_ao, n_ao).T @ t_blk.reshape(bp * n_ao, n_ao)
     return 0.25 * k_acc + 0.25 * k_acc.T
+
+
+def _build_exchange_half_from_density_ozaki(
+    b_tensor: np.ndarray,
+    density: np.ndarray,
+    *,
+    config: RHFConfig,
+) -> tuple[np.ndarray, list[GemmInfo]]:
+    n_aux, n_ao, _ = b_tensor.shape
+    if not np.any(density):
+        return np.zeros((n_ao, n_ao), dtype=np.float64), []
+    p_blk = max(1, min(n_aux, _RHF_HOST_BUFFER_CAP_BYTES // max(1, 16 * n_ao * n_ao)))
+    k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
+    d_c = np.ascontiguousarray(density, dtype=np.float64)
+    infos: list[GemmInfo] = []
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        b_2d = b_tensor[p0:p1].reshape(bp * n_ao, n_ao)
+        t_2d, info1 = qc_gemm(
+            b_2d,
+            d_c,
+            op_a="N",
+            op_b="N",
+            backend="ozaki",
+            workspace=config.ozaki_workspace_bytes,
+            target_prefix=config.ozaki_target_prefix,
+            min_dim=config.ozaki_min_dim,
+            min_ops=config.ozaki_min_ops,
+        )
+        if info1.route == "gpu":
+            infos.append(info1)
+        w_2d = np.ascontiguousarray(
+            t_2d.reshape(bp, n_ao, n_ao).transpose(0, 2, 1),
+            dtype=np.float64,
+        ).reshape(bp * n_ao, n_ao)
+        del t_2d
+        k_blk, info2 = qc_gemm(
+            w_2d,
+            b_2d,
+            op_a="T",
+            op_b="N",
+            backend="ozaki",
+            workspace=config.ozaki_workspace_bytes,
+            target_prefix=config.ozaki_target_prefix,
+            min_dim=config.ozaki_min_dim,
+            min_ops=config.ozaki_min_ops,
+        )
+        if info2.route == "gpu":
+            infos.append(info2)
+        k_acc += k_blk
+        del w_2d, k_blk
+    return 0.25 * k_acc + 0.25 * k_acc.T, infos
+
+
+def _align_occupied_orbitals(
+    c_new: np.ndarray,
+    c_ref: np.ndarray,
+    overlap: np.ndarray,
+) -> np.ndarray:
+    if c_new.shape[1] == 0:
+        return c_new
+    u_mat, _, vt_mat = scipy.linalg.svd(
+        c_ref.T @ overlap @ c_new,
+        full_matrices=False,
+    )
+    return np.ascontiguousarray(c_new @ (vt_mat.T @ u_mat.T), dtype=np.float64)
+
+
+class _MetalFP32RHFFockBuilder:
+    """Chunked exact-FP32 Metal Coulomb and exchange builder with host FP64 accumulation."""
+
+    def __init__(self, b_tensor: np.ndarray, overlap: np.ndarray) -> None:
+        self._b_tensor = b_tensor
+        self._overlap = overlap
+        self._n_aux, self._n_ao, _ = b_tensor.shape
+        bytes_per_p = max(1, 20 * self._n_ao * self._n_ao)
+        self._p_blk = max(1, min(self._n_aux, _RHF_GPU_FP32_SLAB_CAP_BYTES // bytes_per_p))
+        self._b_gpu_full: mx.array | None = None
+        self._b_full_bytes = 0
+        self._b_full_reported = False
+        b_fp32_bytes = 4 * self._n_aux * self._n_ao * self._n_ao
+        if b_fp32_bytes <= _RHF_GPU_FP32_RESIDENT_CAP_BYTES:
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = np.ascontiguousarray(b_tensor, dtype=np.float32)
+            self._b_gpu_full = mx.array(arr, dtype=mx.float32)
+            mx.eval(self._b_gpu_full)
+            self._b_full_bytes = int(arr.nbytes)
+        self._prev_density: np.ndarray | None = None
+        self._anchor: dict[str, np.ndarray] | None = None
+        self._anchor_stage = 0
+
+    def close(self) -> None:
+        self._b_gpu_full = None
+
+    def _iter_slabs(self) -> Iterator[tuple[int, mx.array, int, bool]]:
+        if self._b_gpu_full is not None:
+            copy_bytes = 0 if self._b_full_reported else self._b_full_bytes
+            self._b_full_reported = True
+            if self._p_blk >= self._n_aux:
+                yield self._n_aux, self._b_gpu_full, copy_bytes, False
+                return
+            for p0 in range(0, self._n_aux, self._p_blk):
+                p1 = min(self._n_aux, p0 + self._p_blk)
+                slab_copy = copy_bytes if p0 == 0 else 0
+                yield p1 - p0, self._b_gpu_full[p0:p1], slab_copy, False
+            return
+        for p0 in range(0, self._n_aux, self._p_blk):
+            p1 = min(self._n_aux, p0 + self._p_blk)
+            bp = p1 - p0
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = np.ascontiguousarray(self._b_tensor[p0:p1], dtype=np.float32)
+            yield bp, mx.array(arr, dtype=mx.float32), int(arr.nbytes), True
+
+    @staticmethod
+    def _upload_f32(arr: np.ndarray) -> tuple[mx.array, int]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = np.ascontiguousarray(arr, dtype=np.float32)
+        return mx.array(raw, dtype=mx.float32), int(raw.nbytes)
+
+    @staticmethod
+    def _upload_df(arr: np.ndarray) -> tuple[mx.array, int]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = np.ascontiguousarray(arr, dtype=np.float64).ravel()
+            hi = raw.astype(np.float32)
+            lo = (raw - hi.astype(np.float64)).astype(np.float32)
+            packed = np.ascontiguousarray(
+                np.stack([hi, lo], axis=-1).reshape(-1),
+                dtype=np.float32,
+            )
+        return mx.array(packed, dtype=mx.float32), int(packed.nbytes)
+
+    def _build_j_k_full_gpu(
+        self,
+        density: np.ndarray,
+        c_occ: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, list[GemmInfo]]:
+        n_ao = self._n_ao
+        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+        k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
+        infos: list[GemmInfo] = []
+
+        d_df, copy_in = self._upload_df(density)
+        c_gpu: mx.array | None = None
+        d_gpu: mx.array | None = None
+        has_dens = c_occ is None and bool(np.any(density))
+        n_occ = 0 if c_occ is None else int(c_occ.shape[1])
+
+        if c_occ is not None and n_occ > 0:
+            c_gpu, c_bytes = self._upload_f32(c_occ)
+            copy_in += c_bytes
+        elif has_dens:
+            d_gpu, d_bytes = self._upload_f32(density)
+            copy_in += d_bytes
+
+        first_slab = True
+        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+            j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, d_df, n_ao)
+            coulomb += j_blk
+            slab_peak = j_peak
+            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+            first_slab = False
+            del b_flat_gpu
+
+            b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+            if c_gpu is not None:
+                l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, c_gpu), (bp, n_ao, n_occ))
+                l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_occ))
+                k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                k_half += k_blk
+                slab_peak = max(
+                    slab_peak,
+                    int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak,
+                )
+                slab_copy += k_out
+                del l_pui, l_2d
+            elif d_gpu is not None:
+                b_mat_dens = mx.reshape(
+                    mx.transpose(b_blk_gpu, (1, 0, 2)),
+                    (n_ao, bp * n_ao),
+                )
+                w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, d_gpu), (bp, n_ao, n_ao))
+                w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                k_full_blk = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                mx.eval(k_full_blk)
+                k_half += 0.5 * np.asarray(k_full_blk, dtype=np.float64)
+                slab_peak = max(
+                    slab_peak,
+                    int(
+                        b_blk_gpu.nbytes
+                        + b_mat_dens.nbytes
+                        + w_3d.nbytes
+                        + w_mat.nbytes
+                        + k_full_blk.nbytes
+                    ),
+                )
+                slab_copy += int(k_full_blk.nbytes)
+                del b_mat_dens, w_3d, w_mat, k_full_blk
+
+            del b_2d
+            if owns_slab:
+                del b_blk_gpu
+            infos.append(
+                GemmInfo(
+                    "gpu_fp32",
+                    "mlx_fp32 metal",
+                    tiles=1,
+                    peak_bytes=slab_peak,
+                    copy_bytes=slab_copy,
+                )
+            )
+
+        del d_df, c_gpu, d_gpu
+        return (
+            0.5 * coulomb + 0.5 * coulomb.T,
+            0.5 * k_half + 0.5 * k_half.T,
+            infos,
+        )
+
+    def _build_j_k_delta_gpu(
+        self,
+        dd: np.ndarray,
+        c_ref: np.ndarray,
+        dc: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, list[GemmInfo]]:
+        n_ao = self._n_ao
+        dj = np.zeros((n_ao, n_ao), dtype=np.float64)
+        dk = np.zeros((n_ao, n_ao), dtype=np.float64)
+        infos: list[GemmInfo] = []
+
+        dd_df, copy_in = self._upload_df(dd)
+        n_occ = int(c_ref.shape[1])
+        cr_gpu: mx.array | None = None
+        dc_gpu: mx.array | None = None
+        if n_occ > 0:
+            cr_gpu, b1 = self._upload_f32(c_ref)
+            dc_gpu, b2 = self._upload_f32(dc)
+            copy_in += b1 + b2
+
+        first_slab = True
+        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+            dj_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, dd_df, n_ao)
+            dj += dj_blk
+            slab_peak = j_peak
+            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+            first_slab = False
+            del b_flat_gpu
+
+            b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+            if cr_gpu is not None and dc_gpu is not None:
+                l_ref = mx.reshape(_gpu_gemm_fp32_nn(b_2d, cr_gpu), (bp, n_ao, n_occ))
+                l_dc = mx.reshape(_gpu_gemm_fp32_nn(b_2d, dc_gpu), (bp, n_ao, n_occ))
+                lr_2d = mx.reshape(mx.transpose(l_ref, (1, 0, 2)), (n_ao, bp * n_occ))
+                ld_2d = mx.reshape(mx.transpose(l_dc, (1, 0, 2)), (n_ao, bp * n_occ))
+                cross = _gpu_gemm_fp32_nt(lr_2d, ld_2d)
+                quad = _gpu_gemm_fp32_nt(ld_2d, ld_2d)
+                dk_blk = cross + mx.swapaxes(cross, 0, 1) + quad
+                mx.eval(dk_blk)
+                dk += np.asarray(dk_blk, dtype=np.float64)
+                slab_peak = max(
+                    slab_peak,
+                    int(
+                        b_blk_gpu.nbytes
+                        + l_ref.nbytes
+                        + l_dc.nbytes
+                        + lr_2d.nbytes
+                        + ld_2d.nbytes
+                        + dk_blk.nbytes
+                    ),
+                )
+                slab_copy += int(dk_blk.nbytes)
+                del l_ref, l_dc, lr_2d, ld_2d, cross, quad, dk_blk
+
+            del b_2d
+            if owns_slab:
+                del b_blk_gpu
+            infos.append(
+                GemmInfo(
+                    "gpu_fp32",
+                    "mlx_fp32 metal",
+                    tiles=1,
+                    peak_bytes=slab_peak,
+                    copy_bytes=slab_copy,
+                )
+            )
+
+        del dd_df, cr_gpu, dc_gpu
+        return 0.5 * dj + 0.5 * dj.T, 0.5 * dk + 0.5 * dk.T, infos
+
+    def build(
+        self,
+        h_core: np.ndarray,
+        density: np.ndarray,
+        c_occ: np.ndarray | None,
+        e_nuc: float,
+    ) -> tuple[np.ndarray, float, float, list[GemmInfo]]:
+        n_ao = self._n_ao
+        with np.errstate(over="ignore", invalid="ignore"):
+            step_prev = (
+                float(np.linalg.norm(density - self._prev_density)) / max(1, n_ao)
+                if self._prev_density is not None
+                else float("inf")
+            )
+
+            # Anchor the FP32 Fock build once SCF nears convergence so float32
+            # rounding noise scales with the density step instead of stalling DIIS.
+            use_anchor = False
+            c_al = c_occ
+            dd = density
+            dc = c_occ
+            if (
+                self._anchor is not None
+                and c_occ is not None
+                and np.all(np.isfinite(density))
+                and np.all(np.isfinite(c_occ))
+            ):
+                c_al = _align_occupied_orbitals(c_occ, self._anchor["c"], self._overlap)
+                dc = c_al - self._anchor["c"]
+                dd = density - self._anchor["d"]
+                dist = max(
+                    float(np.linalg.norm(dc)) / max(1, n_ao),
+                    float(np.linalg.norm(dd)) / max(1, n_ao),
+                )
+                if np.isfinite(dist) and dist <= 0.05:
+                    use_anchor = True
+                else:
+                    self._anchor = None
+                    self._anchor_stage = 0
+
+            if use_anchor:
+                assert self._anchor is not None
+                assert dc is not None and c_al is not None
+                dj, dk, infos = self._build_j_k_delta_gpu(dd, self._anchor["c"], dc)
+                coulomb = self._anchor["j"] + dj
+                k_half = self._anchor["k"] + dk
+                if (
+                    self._anchor_stage == 1
+                    and np.isfinite(step_prev)
+                    and step_prev <= 1e-6
+                    and np.all(np.isfinite(coulomb))
+                    and np.all(np.isfinite(k_half))
+                ):
+                    self._anchor = {
+                        "d": density.copy(),
+                        "j": coulomb.copy(),
+                        "c": c_al.copy(),
+                        "k": k_half.copy(),
+                    }
+                    self._anchor_stage = 2
+            else:
+                coulomb, k_half, infos = self._build_j_k_full_gpu(density, c_occ)
+                if (
+                    c_occ is not None
+                    and np.isfinite(step_prev)
+                    and step_prev <= 1e-3
+                    and np.all(np.isfinite(coulomb))
+                    and np.all(np.isfinite(k_half))
+                ):
+                    self._anchor = {
+                        "d": density.copy(),
+                        "j": coulomb.copy(),
+                        "c": c_occ.copy(),
+                        "k": k_half.copy(),
+                    }
+                    self._anchor_stage = 1
+
+            self._prev_density = density.copy()
+
+            fock = np.ascontiguousarray(h_core + coulomb - k_half, dtype=np.float64)
+            fock = 0.5 * fock + 0.5 * fock.T
+            e_elec = 0.5 * float(np.sum(density * (h_core + fock)))
+            e_tot = e_elec + e_nuc
+        return fock, e_elec, e_tot, infos
 
 
 def _diagonalize_fock(
@@ -276,7 +727,7 @@ def run_rhf(
     config: RHFConfig | None = None,
     initial_density: np.ndarray | None = None,
 ) -> RHFResult:
-    """Run closed-shell resolution-of-the-identity RHF in float64.
+    """Run closed-shell resolution-of-the-identity RHF on CPU or Metal GPU.
 
     Args:
         integrals: Validated `RIIntegrals` container with an even electron count.
@@ -285,14 +736,15 @@ def run_rhf(
             matrix. Uses the core Hamiltonian guess when omitted.
 
     Returns:
-        Converged energies, canonical orbitals, density matrix,
-            unextrapolated Fock matrix, and GEMM routing metadata.
+        Converged energies, canonical orbitals, density matrix, unextrapolated
+        Fock matrix, and GEMM routing metadata.
 
     Raises:
         ValueError: If the electron count is odd, the overlap matrix is not
             positive semidefinite, the orthogonal basis has fewer orbitals than
             ``n_occ``, or ``initial_density`` is invalid.
-        RuntimeError: If ``backend="ozaki"`` is requested on an unsupported host.
+        RuntimeError: If ``backend="ozaki"`` or ``backend="mlx_fp32"`` is
+            requested on an unsupported host.
     """
 
     cfg = RHFConfig() if config is None else config
@@ -332,6 +784,7 @@ def run_rhf(
     h_core = 0.5 * h_raw + 0.5 * h_raw.T
     b_tensor = integrals.b_tensor
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
+    e_nuc = integrals.nuclear_repulsion_energy
 
     c_occ: np.ndarray | None
     if initial_density is None:
@@ -349,67 +802,108 @@ def run_rhf(
     max_err = float("inf")
     fock = h_core
     e_elec = 0.0
-    e_tot = integrals.nuclear_repulsion_energy
+    e_tot = e_nuc
 
-    allocator_ctx = bounded_qc_allocator() if cfg.backend == "ozaki" else nullcontext()
-    with allocator_ctx:
-        for it in range(1, cfg.max_iterations + 1):
-            iterations = it
-            v_aux = b_flat @ density.ravel()
-            coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
-            coulomb = 0.5 * coulomb + 0.5 * coulomb.T
+    allocator_ctx = bounded_qc_allocator() if cfg.backend != "cpu" else nullcontext()
+    stream_ctx = mx.stream(mx.gpu) if cfg.backend == "mlx_fp32" else nullcontext()
+    with allocator_ctx, stream_ctx:
+        fp32_builder = (
+            _MetalFP32RHFFockBuilder(b_tensor, overlap)
+            if cfg.backend == "mlx_fp32"
+            else None
+        )
+        try:
+            for it in range(1, cfg.max_iterations + 1):
+                iterations = it
+                if cfg.backend == "mlx_fp32":
+                    assert fp32_builder is not None
+                    fock, e_elec, e_tot, step_infos = fp32_builder.build(
+                        h_core,
+                        density,
+                        c_occ,
+                        e_nuc,
+                    )
+                    gemm_infos.extend(step_infos)
+                elif cfg.backend == "ozaki":
+                    coulomb = build_coulomb_metal_df64(b_tensor, density)
+                    if c_occ is not None:
+                        k_half, step_infos = _build_exchange_half(
+                            b_tensor,
+                            c_occ,
+                            p_blk=p_blk,
+                            config=cfg,
+                        )
+                        gemm_infos.extend(step_infos)
+                    else:
+                        k_half, step_infos = _build_exchange_half_from_density_ozaki(
+                            b_tensor,
+                            density,
+                            config=cfg,
+                        )
+                        gemm_infos.extend(step_infos)
+                    fock = h_core + coulomb - k_half
+                    fock = 0.5 * fock + 0.5 * fock.T
+                    e_elec = 0.5 * float(np.sum(density * (h_core + fock)))
+                    e_tot = e_elec + e_nuc
+                else:
+                    v_aux = b_flat @ density.ravel()
+                    coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+                    coulomb = 0.5 * coulomb + 0.5 * coulomb.T
 
-            if c_occ is not None:
-                k_half, step_infos = _build_exchange_half(
-                    b_tensor,
-                    c_occ,
-                    p_blk=p_blk,
-                    config=cfg,
+                    if c_occ is not None:
+                        k_half, step_infos = _build_exchange_half(
+                            b_tensor,
+                            c_occ,
+                            p_blk=p_blk,
+                            config=cfg,
+                        )
+                        gemm_infos.extend(step_infos)
+                    else:
+                        k_half = _build_exchange_half_from_density(b_tensor, density)
+
+                    fock = h_core + coulomb - k_half
+                    fock = 0.5 * fock + 0.5 * fock.T
+
+                    e_elec = 0.5 * float(np.sum(density * (h_core + fock)))
+                    e_tot = e_elec + e_nuc
+
+                comm = fock @ density @ overlap - overlap @ density @ fock
+                err_orth = ortho.T @ comm @ ortho
+                max_err = float(np.max(np.abs(err_orth)))
+
+                if it >= 2 and prev_e_tot is not None and prev_density is not None:
+                    delta_e = abs(e_tot - prev_e_tot)
+                    rms_d = float(np.linalg.norm(density - prev_density)) / n_ao
+                    if (
+                        delta_e <= cfg.energy_tol
+                        and rms_d <= cfg.density_tol
+                        and max_err <= cfg.grad_tol
+                    ):
+                        converged = True
+                        break
+
+                if it == cfg.max_iterations and not (initial_density is not None and it == 1):
+                    break
+
+                f_step = (
+                    diis.update(fock, err_orth)
+                    if diis is not None and it >= cfg.diis_start
+                    else fock
                 )
-                gemm_infos.extend(step_infos)
-            else:
-                k_half = _build_exchange_half_from_density(b_tensor, density)
+                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
+                if initial_density is not None and it == 1:
+                    rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
+                    if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
+                        converged = True
+                        break
 
-            fock = h_core + coulomb - k_half
-            fock = 0.5 * fock + 0.5 * fock.T
-
-            e_elec = 0.5 * float(np.sum(density * (h_core + fock)))
-            e_tot = e_elec + integrals.nuclear_repulsion_energy
-
-            comm = fock @ density @ overlap - overlap @ density @ fock
-            err_orth = ortho.T @ comm @ ortho
-            max_err = float(np.max(np.abs(err_orth)))
-
-            if it >= 2 and prev_e_tot is not None and prev_density is not None:
-                delta_e = abs(e_tot - prev_e_tot)
-                rms_d = float(np.linalg.norm(density - prev_density)) / n_ao
-                if (
-                    delta_e <= cfg.energy_tol
-                    and rms_d <= cfg.density_tol
-                    and max_err <= cfg.grad_tol
-                ):
-                    converged = True
-                    break
-
-            if it == cfg.max_iterations and not (initial_density is not None and it == 1):
-                break
-
-            f_step = (
-                diis.update(fock, err_orth)
-                if diis is not None and it >= cfg.diis_start
-                else fock
-            )
-            _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
-            if initial_density is not None and it == 1:
-                rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
-                if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
-                    converged = True
-                    break
-
-            prev_density = density
-            density = density_next
-            c_occ = c_occ_next
-            prev_e_tot = e_tot
+                prev_density = density
+                density = density_next
+                c_occ = c_occ_next
+                prev_e_tot = e_tot
+        finally:
+            if fp32_builder is not None:
+                fp32_builder.close()
 
     # Keep e_elec and e_tot from the consistent (density, fock(density)) pair so
     # the returned energy stays variationally accurate to second order.
@@ -419,7 +913,7 @@ def run_rhf(
         iterations=iterations,
         total_energy=e_tot,
         electronic_energy=e_elec,
-        nuclear_repulsion_energy=integrals.nuclear_repulsion_energy,
+        nuclear_repulsion_energy=e_nuc,
         orbital_energies=eps,
         mo_coefficients=mo_coeff,
         density_matrix=density_final,
@@ -443,6 +937,9 @@ def run_ri_rhf(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
     initial_density: np.ndarray | None = None,
 ) -> RHFResult:
     """Build RI integrals and run closed-shell RI-RHF with optional MM embedding.
@@ -461,6 +958,12 @@ def run_ri_rhf(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `build_ri_integrals`. Defaults to ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Execution backend for three-center ERIs, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix.
 
@@ -471,8 +974,7 @@ def run_ri_rhf(
     Raises:
         ValueError: If ``system`` is open-shell, any basis or embedding input
             is invalid, or SCF validation fails.
-        RuntimeError: If ``config.backend="ozaki"`` is requested on an
-            unsupported host.
+        RuntimeError: If a GPU backend is requested on an unsupported host.
     """
 
     if not isinstance(system, MolecularSystem):
@@ -491,6 +993,9 @@ def run_ri_rhf(
         spherical=spherical,
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
         point_charges=point_charges,
     )
     return run_rhf(integrals, config=config, initial_density=initial_density)

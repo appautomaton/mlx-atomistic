@@ -53,8 +53,11 @@ from mlx_atomistic.qc.excited import (
 )
 from mlx_atomistic.qc.grad import (
     _DEFAULT_GRAD_RHF_CONFIG,
+    _DEFAULT_SCHWARZ_TOL,
     _FROZEN_ACTIVE_GAP_TOL,
     _GRAD_HOST_BUFFER_CAP_BYTES,
+    EriBackend,
+    EriPrecision,
     RIMP2GradientConfig,
     _build_b_from_factor,
     _build_dropped_ao_subspace,
@@ -63,10 +66,14 @@ from mlx_atomistic.qc.grad import (
     _energy_scale_from_hartree,
     _factorize_metric_2c,
     _freeze_grad_array,
+    _merge_eri_backend_request,
+    _merge_eri_precision_request,
     _merge_grad_backend_request,
+    _merge_schwarz_tol,
     _MetricFactor,
     _require_finite_real_scalar,
     _resolve_bases_for_gradient,
+    _resolve_grad_eri_options,
     _ri_jk_response,
     _solve_cphf_zvector,
     _validate_point_charges_for_integrals,
@@ -482,6 +489,9 @@ def run_ri_cis_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
 ) -> RICISGradientResult:
     """Compute the analytical nuclear gradient for closed-shell RI-CIS.
@@ -517,7 +527,8 @@ def run_ri_cis_gradient(
             embedding.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
         grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
-            Z-vector tolerance, iteration limit, and backend.
+            Z-vector tolerance, iteration limit, execution backend, and
+            three-center ERI options.
         cis_tol: Davidson convergence tolerance when solving CIS internally.
             Defaults to ``1e-10``.
         cis_max_iter: Maximum Davidson iterations when solving CIS internally.
@@ -527,6 +538,14 @@ def run_ri_cis_gradient(
         lindep: Eigenvalue cutoff for two-center RI metric factorization.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for Metal
+            FP32 three-center ERIs. Defaults to ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+            gradient backend.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
             ``"metal"``. Defaults to ``"auto"``.
 
@@ -537,11 +556,13 @@ def run_ri_cis_gradient(
 
     Raises:
         ValueError: If inputs are invalid, ``system`` is open-shell,
-            ``state_index`` exceeds the CIS space, SCF or CIS fails to converge,
-            precomputed results are inconsistent, or the target excited state is
-            degenerate with an adjacent root (within ``1e-6`` Hartree).
-        RuntimeError: If ``backend="metal"`` is requested without an available
-            Apple Silicon Metal GPU.
+            ``state_index`` exceeds the CIS space, direct ERI or backend
+            options conflict with ``grad_config``, SCF or CIS fails to
+            converge, precomputed results are inconsistent, or the target
+            excited state is degenerate with an adjacent root (within ``1e-6``
+            Hartree).
+        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+            requested without an available Apple Silicon Metal GPU.
     """
 
     state_idx = _require_pos_int(state_index, "state_index")
@@ -568,6 +589,9 @@ def run_ri_cis_gradient(
         raise ValueError(msg)
     g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
     backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
+    schwarz_val = _merge_schwarz_tol(schwarz_tol, g_cfg.schwarz_tol)
+    eri_precision_req = _merge_eri_precision_request(eri_precision, g_cfg.eri_precision)
+    eri_backend_req = _merge_eri_backend_request(eri_backend, g_cfg.eri_backend)
 
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
         system,
@@ -581,9 +605,13 @@ def run_ri_cis_gradient(
         n_ao=orb_basis.n_ao,
         n_aux=scf_aux.n_ao,
     )
-    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
-    eri_precision_eff: Literal["fp64", "fp32"] = (
-        "fp32" if resolved_backend == "metal" else "fp64"
+    eri_backend_eff, eri_precision_eff = _resolve_grad_eri_options(
+        resolved_backend,
+        eri_backend=eri_backend_req,
+        eri_precision=eri_precision_req,
+    )
+    actual_eri_precision: EriPrecision = (
+        "fp32" if (eri_backend_eff == "metal" and eri_precision_eff == "fp32") else "fp64"
     )
 
     if integrals is not None and not isinstance(integrals, RIIntegrals):
@@ -608,6 +636,7 @@ def run_ri_cis_gradient(
             orb_basis,
             scf_aux,
             pair_screen_tol=screen_tol,
+            schwarz_tol=schwarz_val,
             precision=eri_precision_eff,
             backend=eri_backend_eff,
         )
@@ -643,7 +672,7 @@ def run_ri_cis_gradient(
         object.__setattr__(ints_work, "n_electrons", n_elec)
         object.__setattr__(ints_work, "b_tensor_mp2", None)
         object.__setattr__(ints_work, "point_charges", pc_field)
-        object.__setattr__(ints_work, "eri_precision", eri_precision_eff)
+        object.__setattr__(ints_work, "eri_precision", actual_eri_precision)
     else:
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
@@ -672,6 +701,7 @@ def run_ri_cis_gradient(
                 orb_basis,
                 scf_aux,
                 pair_screen_tol=screen_tol,
+                schwarz_tol=schwarz_val,
                 precision=eri_precision_eff,
                 backend=eri_backend_eff,
             )
@@ -1056,6 +1086,9 @@ class CISForceTerm:
         cis_max_iter: int = 200,
         lindep: float = 1e-12,
         pair_screen_tol: float = 1e-15,
+        schwarz_tol: float = _DEFAULT_SCHWARZ_TOL,
+        eri_precision: EriPrecision | None = None,
+        eri_backend: EriBackend | None = None,
         backend: GradBackend = "auto",
         name: str = "cis",
     ) -> None:
@@ -1088,15 +1121,24 @@ class CISForceTerm:
             lindep: Auxiliary metric eigenvalue threshold. Defaults to ``1e-12``.
             pair_screen_tol: Three-center pair screening threshold. Defaults to
                 ``1e-15``.
+            schwarz_tol: Cauchy-Schwarz shell-triple screening threshold for
+                Metal FP32 three-center ERIs. Defaults to ``1e-12``.
+            eri_precision: Optional three-center ERI precision override,
+                ``"fp64"`` or ``"fp32"``. When ``None``, derives ``"fp32"`` on
+                Metal and ``"fp64"`` on CPU.
+            eri_backend: Optional three-center ERI backend override, ``"auto"``,
+                ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
+                gradient backend.
             backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
                 or ``"metal"``. Defaults to ``"auto"``.
             name: Force-term label for diagnostics. Defaults to ``"cis"``.
 
         Raises:
             ValueError: If any chemical, basis, state, unit, or solver parameter
-                is invalid.
-            RuntimeError: If ``backend="metal"`` is requested without an
-                available Apple Silicon Metal GPU.
+                is invalid, or if direct ERI or backend options conflict with
+                ``grad_config``.
+            RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+                requested without an available Apple Silicon Metal GPU.
         """
 
         if not isinstance(basis, str):
@@ -1128,8 +1170,23 @@ class CISForceTerm:
             backend,
             None if grad_config is None else grad_config.backend,
         )
+        schwarz_val = _merge_schwarz_tol(
+            schwarz_tol,
+            None if grad_config is None else grad_config.schwarz_tol,
+        )
+        eri_precision_req = _merge_eri_precision_request(
+            eri_precision,
+            None if grad_config is None else grad_config.eri_precision,
+        )
+        eri_backend_req = _merge_eri_backend_request(
+            eri_backend,
+            None if grad_config is None else grad_config.eri_backend,
+        )
         if backend_req == "metal" and not mx.metal.is_available():
             msg = "Metal GPU gradient backend requires Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
+        if eri_backend_req == "metal" and not mx.metal.is_available():
+            msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
             raise RuntimeError(msg)
 
         state_idx = _require_pos_int(state_index, "state_index")
@@ -1202,6 +1259,9 @@ class CISForceTerm:
         self.cis_max_iter = cis_max_it
         self.lindep = lindep_val
         self.pair_screen_tol = screen_tol
+        self.schwarz_tol = schwarz_val
+        self.eri_precision: EriPrecision | None = eri_precision_req
+        self.eri_backend: EriBackend | None = eri_backend_req
         self.backend: GradBackend = backend_req
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
@@ -1231,7 +1291,8 @@ class CISForceTerm:
                 are invalid, SCF/CIS fails to converge, or the target excited
                 state is degenerate with an adjacent root.
             RuntimeError: If the CPHF Z-vector linear solver fails to converge,
-                or if ``backend="metal"`` is requested without a Metal GPU.
+                or if ``backend="metal"`` or ``eri_backend="metal"`` is
+                requested without a Metal GPU.
         """
 
         _ = pairs
@@ -1252,12 +1313,20 @@ class CISForceTerm:
             unit=self.unit,
         )
         g_cfg = (
-            RIMP2GradientConfig(backend=self.backend)
+            RIMP2GradientConfig(
+                backend=self.backend,
+                schwarz_tol=self.schwarz_tol,
+                eri_precision=self.eri_precision,
+                eri_backend=self.eri_backend,
+            )
             if self.grad_config is None
             else RIMP2GradientConfig(
                 cphf_tol=self.grad_config.cphf_tol,
                 cphf_max_iter=self.grad_config.cphf_max_iter,
                 backend=self.backend,
+                schwarz_tol=self.schwarz_tol,
+                eri_precision=self.eri_precision,
+                eri_backend=self.eri_backend,
             )
         )
         res = run_ri_cis_gradient(
@@ -1276,6 +1345,9 @@ class CISForceTerm:
             spherical=self.spherical,
             lindep=self.lindep,
             pair_screen_tol=self.pair_screen_tol,
+            schwarz_tol=self.schwarz_tol,
+            eri_precision=self.eri_precision,
+            eri_backend=self.eri_backend,
             backend=self.backend,
         )
         if not res.cphf_converged:

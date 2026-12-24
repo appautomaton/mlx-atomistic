@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Literal
 
+import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._ozaki import GemmInfo
@@ -22,10 +23,12 @@ from mlx_atomistic.qc._backend import (
 )
 from mlx_atomistic.qc._dispatch import plan_auto_correlation, resident_factor_bytes
 from mlx_atomistic.qc._mp2_metal import (
+    _build_b_iap_ozaki,
     _cpu_accumulate_block,
     run_rimp2_mlx_fp32,
     run_rimp2_ozaki_metal,
 )
+from mlx_atomistic.qc._ump2_metal import _build_spin_b_iap_metal
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
@@ -388,144 +391,193 @@ def _run_rimp2_impl(
         msg = "RI-MP2 requires strictly positive virtual-occupied energy denominators"
         raise ValueError(msg)
 
-    t_b = time.perf_counter()
     c_occ = np.ascontiguousarray(rhf.mo_coefficients[:, n_frozen:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(rhf.mo_coefficients[:, n_occ:n_mo], dtype=np.float64)
-    b_iap = _build_b_iap(resolved_b, c_occ, c_vir, symmetrize_chunks=symmetrize_chunks)
-    b_iap_transform_s = time.perf_counter() - t_b
-    if profile is not None:
-        profile["b_iap_transform_s"] = b_iap_transform_s
-
-    if cfg.backend == "auto":
-        host, block = plan_auto_correlation(
-            cfg, n_aux, ((b_iap, eps_occ, eps_vir),),
-            resident_bytes=resident_factor_bytes(integrals, resolved_b),
-        )
-        cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
-
-    if cfg.block_size is None:
-        block_size = _select_mp2_block_size(
-            n_occ_active,
-            n_virt,
-            n_aux,
-            backend=cfg.backend,
-            workspace=cfg.ozaki_workspace_bytes,
-            target_prefix=cfg.ozaki_target_prefix,
-            recommended_bytes=None if host is None else host.recommended_bytes,
-        )
-    else:
-        block_size = min(cfg.block_size, n_occ_active)
-    if profile is not None:
-        profile["block_size"] = block_size
 
     if cfg.backend == "mlx_fp32":
-        with bounded_qc_allocator():
-            e_os, e_ss, gemm_infos = run_rimp2_mlx_fp32(
-                b_iap,
-                eps_occ,
-                eps_vir,
-                block_size=block_size,
-                working_set_bytes=fp32_working_set,
-                profile=profile,
-            )
-    elif cfg.backend == "ozaki" and n_aux <= SLAB_K:
-        assert host is not None
-        prepack_round_s = 0.0
-        if _has_ozaki_eligible_block(
-            n_occ_active,
-            n_virt,
-            n_aux,
-            block_size,
-            min_dim=cfg.ozaki_min_dim,
-            min_ops=cfg.ozaki_min_ops,
-        ):
-            t_r = time.perf_counter()
-            max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
-            _preround_b_iap_inplace(b_iap, max_width=max_width)
-            prepack_round_s = time.perf_counter() - t_r
-        if profile is not None:
-            profile["prepack_s"] = prepack_round_s
-        with bounded_qc_allocator():
-            e_os, e_ss, gemm_infos = run_rimp2_ozaki_metal(
-                b_iap,
-                eps_occ,
-                eps_vir,
-                block_size=block_size,
-                target_prefix=cfg.ozaki_target_prefix,
+        if cfg.block_size is None:
+            block_size = _select_mp2_block_size(
+                n_occ_active,
+                n_virt,
+                n_aux,
+                backend="mlx_fp32",
                 workspace=cfg.ozaki_workspace_bytes,
+                target_prefix=cfg.ozaki_target_prefix,
+                recommended_bytes=None,
+            )
+        else:
+            block_size = min(cfg.block_size, n_occ_active)
+        if profile is not None:
+            profile["block_size"] = block_size
+        resident_cap = (
+            min(512 << 20, fp32_working_set // 4)
+            if fp32_working_set is not None and fp32_working_set > 0
+            else (512 << 20)
+        )
+        with bounded_qc_allocator():
+            b_iap_gpu: np.ndarray | mx.array | None = None
+            try:
+                t_b = time.perf_counter()
+                b_iap_gpu = _build_spin_b_iap_metal(
+                    resolved_b,
+                    c_occ,
+                    c_vir,
+                    symmetrize_chunks=symmetrize_chunks,
+                    return_gpu=True,
+                    resident_cap_bytes=resident_cap,
+                )
+                if profile is not None:
+                    profile["b_iap_transform_s"] = time.perf_counter() - t_b
+                e_os, e_ss, gemm_infos = run_rimp2_mlx_fp32(
+                    b_iap_gpu,
+                    eps_occ,
+                    eps_vir,
+                    block_size=block_size,
+                    working_set_bytes=fp32_working_set,
+                    profile=profile,
+                )
+            finally:
+                b_iap_gpu = None
+    else:
+        t_b = time.perf_counter()
+        if cfg.backend == "ozaki":
+            with bounded_qc_allocator():
+                b_iap = _build_b_iap_ozaki(
+                    resolved_b,
+                    c_occ,
+                    c_vir,
+                    symmetrize_chunks=symmetrize_chunks,
+                    workspace=cfg.ozaki_workspace_bytes,
+                    target_prefix=cfg.ozaki_target_prefix,
+                    min_dim=cfg.ozaki_min_dim,
+                    min_ops=cfg.ozaki_min_ops,
+                )
+        else:
+            b_iap = _build_b_iap(resolved_b, c_occ, c_vir, symmetrize_chunks=symmetrize_chunks)
+        b_iap_transform_s = time.perf_counter() - t_b
+        if profile is not None:
+            profile["b_iap_transform_s"] = b_iap_transform_s
+
+        if cfg.backend == "auto":
+            host, block = plan_auto_correlation(
+                cfg, n_aux, ((b_iap, eps_occ, eps_vir),),
+                resident_bytes=resident_factor_bytes(integrals, resolved_b),
+            )
+            cfg = replace(cfg, backend="ozaki" if host is not None else "cpu", block_size=block)
+
+        if cfg.block_size is None:
+            block_size = _select_mp2_block_size(
+                n_occ_active,
+                n_virt,
+                n_aux,
+                backend=cfg.backend,
+                workspace=cfg.ozaki_workspace_bytes,
+                target_prefix=cfg.ozaki_target_prefix,
+                recommended_bytes=None if host is None else host.recommended_bytes,
+            )
+        else:
+            block_size = min(cfg.block_size, n_occ_active)
+        if profile is not None:
+            profile["block_size"] = block_size
+
+        if cfg.backend == "ozaki" and n_aux <= SLAB_K:
+            assert host is not None
+            prepack_round_s = 0.0
+            if _has_ozaki_eligible_block(
+                n_occ_active,
+                n_virt,
+                n_aux,
+                block_size,
                 min_dim=cfg.ozaki_min_dim,
                 min_ops=cfg.ozaki_min_ops,
-                host=host,
-                profile=profile,
-            )
-    else:
-        pre_rounded = False
-        prepack_round_s = 0.0
-        if cfg.backend == "ozaki" and _has_ozaki_eligible_block(
-            n_occ_active,
-            n_virt,
-            n_aux,
-            block_size,
-            min_dim=cfg.ozaki_min_dim,
-            min_ops=cfg.ozaki_min_ops,
-        ):
-            t_r = time.perf_counter()
-            max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
-            _preround_b_iap_inplace(b_iap, max_width=max_width)
-            prepack_round_s = time.perf_counter() - t_r
-            pre_rounded = True
+            ):
+                t_r = time.perf_counter()
+                max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
+                _preround_b_iap_inplace(b_iap, max_width=max_width)
+                prepack_round_s = time.perf_counter() - t_r
+            if profile is not None:
+                profile["prepack_s"] = prepack_round_s
+            with bounded_qc_allocator():
+                e_os, e_ss, gemm_infos = run_rimp2_ozaki_metal(
+                    b_iap,
+                    eps_occ,
+                    eps_vir,
+                    block_size=block_size,
+                    target_prefix=cfg.ozaki_target_prefix,
+                    workspace=cfg.ozaki_workspace_bytes,
+                    min_dim=cfg.ozaki_min_dim,
+                    min_ops=cfg.ozaki_min_ops,
+                    host=host,
+                    profile=profile,
+                )
+        else:
+            pre_rounded = False
+            prepack_round_s = 0.0
+            if cfg.backend == "ozaki" and _has_ozaki_eligible_block(
+                n_occ_active,
+                n_virt,
+                n_aux,
+                block_size,
+                min_dim=cfg.ozaki_min_dim,
+                min_ops=cfg.ozaki_min_ops,
+            ):
+                t_r = time.perf_counter()
+                max_width = max_width_for_ozaki(n_aux, target_prefix=cfg.ozaki_target_prefix)
+                _preround_b_iap_inplace(b_iap, max_width=max_width)
+                prepack_round_s = time.perf_counter() - t_r
+                pre_rounded = True
 
-        e_os = 0.0
-        e_ss = 0.0
-        gemm_infos = []
-        eps_vv = eps_vir[:, None] + eps_vir[None, :]
-        iajb_buf = np.empty((n_virt, n_virt), dtype=np.float64)
-        denom_buf = np.empty((n_virt, n_virt), dtype=np.float64)
-        t_buf = np.empty((n_virt, n_virt), dtype=np.float64)
+            e_os = 0.0
+            e_ss = 0.0
+            gemm_infos = []
+            eps_vv = eps_vir[:, None] + eps_vir[None, :]
+            iajb_buf = np.empty((n_virt, n_virt), dtype=np.float64)
+            denom_buf = np.empty((n_virt, n_virt), dtype=np.float64)
+            t_buf = np.empty((n_virt, n_virt), dtype=np.float64)
 
-        allocator_ctx = bounded_qc_allocator() if cfg.backend == "ozaki" else nullcontext()
-        t_c = time.perf_counter()
-        with allocator_ctx:
-            for i0 in range(0, n_occ_active, block_size):
-                i1 = min(n_occ_active, i0 + block_size)
-                bi = i1 - i0
-                b_i = b_iap[i0:i1].reshape(bi * n_virt, n_aux)
-                for j0 in range(i0, n_occ_active, block_size):
-                    j1 = min(n_occ_active, j0 + block_size)
-                    bj = j1 - j0
-                    b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_virt, n_aux)
-                    i_flat, info = qc_gemm(
-                        b_i,
-                        b_j,
-                        op_a="N",
-                        op_b="T",
-                        backend="ozaki" if cfg.backend == "ozaki" else "cpu",
-                        workspace=cfg.ozaki_workspace_bytes,
-                        target_prefix=cfg.ozaki_target_prefix,
-                        min_dim=cfg.ozaki_min_dim,
-                        min_ops=cfg.ozaki_min_ops,
-                        pre_rounded=pre_rounded,
-                    )
-                    gemm_infos.append(info)
-                    d_os, d_ss = _cpu_accumulate_block(
-                        i_flat,
-                        eps_occ,
-                        eps_vv,
-                        i0=i0,
-                        j0=j0,
-                        bi=bi,
-                        bj=bj,
-                        n_virt=n_virt,
-                        iajb_buf=iajb_buf,
-                        denom_buf=denom_buf,
-                        t_buf=t_buf,
-                    )
-                    del i_flat  # Release any exported MLX result before the next block.
-                    e_os += d_os
-                    e_ss += d_ss
-        if profile is not None:
-            profile["prepack_s"] = prepack_round_s
-            profile["contract_reduce_s"] = time.perf_counter() - t_c
+            allocator_ctx = bounded_qc_allocator() if cfg.backend == "ozaki" else nullcontext()
+            t_c = time.perf_counter()
+            with allocator_ctx:
+                for i0 in range(0, n_occ_active, block_size):
+                    i1 = min(n_occ_active, i0 + block_size)
+                    bi = i1 - i0
+                    b_i = b_iap[i0:i1].reshape(bi * n_virt, n_aux)
+                    for j0 in range(i0, n_occ_active, block_size):
+                        j1 = min(n_occ_active, j0 + block_size)
+                        bj = j1 - j0
+                        b_j = b_i if i0 == j0 else b_iap[j0:j1].reshape(bj * n_virt, n_aux)
+                        i_flat, info = qc_gemm(
+                            b_i,
+                            b_j,
+                            op_a="N",
+                            op_b="T",
+                            backend="ozaki" if cfg.backend == "ozaki" else "cpu",
+                            workspace=cfg.ozaki_workspace_bytes,
+                            target_prefix=cfg.ozaki_target_prefix,
+                            min_dim=cfg.ozaki_min_dim,
+                            min_ops=cfg.ozaki_min_ops,
+                            pre_rounded=pre_rounded,
+                        )
+                        gemm_infos.append(info)
+                        d_os, d_ss = _cpu_accumulate_block(
+                            i_flat,
+                            eps_occ,
+                            eps_vv,
+                            i0=i0,
+                            j0=j0,
+                            bi=bi,
+                            bj=bj,
+                            n_virt=n_virt,
+                            iajb_buf=iajb_buf,
+                            denom_buf=denom_buf,
+                            t_buf=t_buf,
+                        )
+                        del i_flat  # Release any exported MLX result before the next block.
+                        e_os += d_os
+                        e_ss += d_ss
+            if profile is not None:
+                profile["prepack_s"] = prepack_round_s
+                profile["contract_reduce_s"] = time.perf_counter() - t_c
 
     e_corr = e_os + e_ss
     return RIMP2Result(
@@ -598,6 +650,9 @@ def run_ri_mp2(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
 ) -> RIMP2Result:
     """Build RI integrals and run closed-shell RI-MP2 with optional MM embedding.
 
@@ -618,6 +673,12 @@ def run_ri_mp2(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `build_ri_integrals`. Defaults to ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Execution backend for three-center ERIs, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Frozen `RIMP2Result` with opposite-spin, same-spin, correlation, and
@@ -646,6 +707,9 @@ def run_ri_mp2(
         spherical=spherical,
         lindep=lindep,
         pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
         point_charges=point_charges,
     )
     rhf = run_rhf(integrals, config=rhf_config)
