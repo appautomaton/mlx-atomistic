@@ -1706,26 +1706,6 @@ def _ewald_reciprocal_field_frame(
     return (phase * weights[None, :]) @ k_vecs
 
 
-def _cardinal_bspline_np(values: np.ndarray, order: int) -> np.ndarray:
-    """Evaluate cardinal B-spline of ``order`` at ``values`` in FP64."""
-
-    if order == 1:
-        return np.where((values >= 0.0) & (values < 1.0), 1.0, 0.0)
-    prev = _cardinal_bspline_np(values, order - 1)
-    shifted = _cardinal_bspline_np(values - 1.0, order - 1)
-    degree = float(order - 1)
-    return (values / degree) * prev + ((float(order) - values) / degree) * shifted
-
-
-def _sinc_np(values: np.ndarray) -> np.ndarray:
-    """Compute normalized ``sin(pi * x) / (pi * x)`` stably."""
-
-    arg = np.pi * values
-    near_zero = np.abs(arg) < 1e-12
-    safe_arg = np.where(near_zero, 1.0, arg)
-    return np.where(near_zero, 1.0, np.sin(safe_arg) / safe_arg)
-
-
 def _pme_reciprocal_field_orthorhombic(
     positions: np.ndarray,
     charges: np.ndarray,
@@ -1811,103 +1791,68 @@ def _pme_reciprocal_field_triclinic(
     pme_order: int,
     coulomb_constant: float,
 ) -> np.ndarray:
-    """Compute PME reciprocal electric field in fractional coordinates for a triclinic cell."""
+    """Compute PME reciprocal electric field via MLX fractional B-splines and FFT."""
 
     n_probes = probes.shape[0]
     active_idx = np.flatnonzero(active_mask)
     if active_idx.size == 0 or n_probes == 0:
         return np.zeros((n_probes, 3), dtype=np.float64)
 
-    nx, ny, nz = mesh_shape
-    mesh_np = np.asarray(mesh_shape, dtype=np.float64)
     active_pos = positions[active_idx]
     active_q = charges[active_idx]
-
+    # Wrap in FP64 before casting to FP32 so drifted trajectories keep sub-Angstrom accuracy.
     frac_atoms = active_pos @ inv_matrix
-    frac_atoms = frac_atoms - np.floor(frac_atoms)
-    scaled_atoms = frac_atoms * mesh_np[None, :]
-    base_atoms = np.floor(scaled_atoms).astype(np.int64) - ((pme_order - 1) // 2)
-    f_atoms = scaled_atoms - np.floor(scaled_atoms)
-
-    weights_atoms = [
-        [
-            _cardinal_bspline_np(float(offset + 1) - f_atoms[:, axis], pme_order)
-            for offset in range(pme_order)
-        ]
-        for axis in range(3)
-    ]
-    charge_grid = np.zeros((nx * ny * nz,), dtype=np.float64)
-    for dx in range(pme_order):
-        wx = weights_atoms[0][dx]
-        ix = (base_atoms[:, 0] + dx) % nx
-        for dy in range(pme_order):
-            wy = weights_atoms[1][dy]
-            iy = (base_atoms[:, 1] + dy) % ny
-            for dz in range(pme_order):
-                wz = weights_atoms[2][dz]
-                iz = (base_atoms[:, 2] + dz) % nz
-                flat_idx = (ix * ny + iy) * nz + iz
-                np.add.at(charge_grid, flat_idx, active_q * wx * wy * wz)
-    charge_grid_3d = charge_grid.reshape(mesh_shape)
-
-    m0 = np.fft.fftfreq(nx) * float(nx)
-    m1 = np.fft.fftfreq(ny) * float(ny)
-    m2 = np.fft.fftfreq(nz) * float(nz)
-    g0, g1, g2 = np.meshgrid(m0, m1, m2, indexing="ij")
-    recip_basis = 2.0 * np.pi * inv_matrix.T
-    kx = g0 * recip_basis[0, 0] + g1 * recip_basis[1, 0] + g2 * recip_basis[2, 0]
-    ky = g0 * recip_basis[0, 1] + g1 * recip_basis[1, 1] + g2 * recip_basis[2, 1]
-    kz = g0 * recip_basis[0, 2] + g1 * recip_basis[1, 2] + g2 * recip_basis[2, 2]
-    k2 = kx * kx + ky * ky + kz * kz
-
-    w0 = _sinc_np(m0 / float(nx)) ** pme_order
-    w1 = _sinc_np(m1 / float(ny)) ** pme_order
-    w2 = _sinc_np(m2 / float(nz)) ** pme_order
-    window = w0[:, None, None] * w1[None, :, None] * w2[None, None, :]
-    mask = k2 > 0.0
-    denom = k2 * np.maximum(window * window, 1e-12)
-    safe_denom = np.where(mask, denom, 1.0)
-    volume = float(np.linalg.det(matrix))
-    influence = (
-        coulomb_constant
-        * (4.0 * np.pi / volume)
-        * np.exp(-k2 / (4.0 * alpha * alpha))
-        / safe_denom
-    )
-    influence = np.where(mask, influence, 0.0)
-
-    rho_hat = np.fft.fftn(charge_grid_3d)
-    phi_hat = influence * rho_hat
-    grid_size = float(nx * ny * nz)
-    field_grid = np.empty((nx, ny, nz, 3), dtype=np.float64)
-    field_grid[..., 0] = np.real(np.fft.ifftn((-1j * kx) * phi_hat)) * grid_size
-    field_grid[..., 1] = np.real(np.fft.ifftn((-1j * ky) * phi_hat)) * grid_size
-    field_grid[..., 2] = np.real(np.fft.ifftn((-1j * kz) * phi_hat)) * grid_size
-
+    wrapped_active_pos = (frac_atoms - np.floor(frac_atoms)) @ matrix
     frac_probes = probes @ inv_matrix
-    frac_probes = frac_probes - np.floor(frac_probes)
-    scaled_probes = frac_probes * mesh_np[None, :]
-    base_probes = np.floor(scaled_probes).astype(np.int64) - ((pme_order - 1) // 2)
-    f_probes = scaled_probes - np.floor(scaled_probes)
-    weights_probes = [
-        [
-            _cardinal_bspline_np(float(offset + 1) - f_probes[:, axis], pme_order)
-            for offset in range(pme_order)
-        ]
-        for axis in range(3)
-    ]
-    result = np.zeros((n_probes, 3), dtype=np.float64)
-    for dx in range(pme_order):
-        wx = weights_probes[0][dx]
-        ix = (base_probes[:, 0] + dx) % nx
-        for dy in range(pme_order):
-            wy = weights_probes[1][dy]
-            iy = (base_probes[:, 1] + dy) % ny
-            for dz in range(pme_order):
-                wz = weights_probes[2][dz]
-                iz = (base_probes[:, 2] + dz) % nz
-                result += (wx * wy * wz)[:, None] * field_grid[ix, iy, iz]
-    return result
+    wrapped_probes = (frac_probes - np.floor(frac_probes)) @ matrix
+
+    cell_lengths_mx = as_mx_array(np.linalg.norm(matrix, axis=1), dtype=mx.float32)
+    inv_matrix_mx = as_mx_array(inv_matrix, dtype=mx.float32)
+    charge_grid = _assign_charges_bspline_mx(
+        as_mx_array(wrapped_active_pos, dtype=mx.float32),
+        as_mx_array(active_q, dtype=mx.float32),
+        cell_lengths_mx,
+        mesh_shape,
+        assignment_order=pme_order,
+        inv_cell_matrix=inv_matrix_mx,
+    )
+    influence_k, wavevectors, _ = _influence_function_mx(
+        matrix,
+        mesh_shape,
+        alpha=alpha,
+        coulomb_constant=coulomb_constant,
+        deconvolve_assignment=True,
+        assignment_order=pme_order,
+    )
+    phi_hat = influence_k * mx.fft.fftn(charge_grid)
+    kx, ky, kz = wavevectors
+    field_hat = mx.stack(
+        (
+            (-1j * kx) * phi_hat,
+            (-1j * ky) * phi_hat,
+            (-1j * kz) * phi_hat,
+        ),
+        axis=0,
+    )
+    grid_size = float(np.prod(mesh_shape, dtype=np.int64))
+    field_grid = (
+        mx.moveaxis(
+            mx.real(mx.fft.ifftn(field_hat, axes=(-3, -2, -1))),
+            0,
+            -1,
+        )
+        * grid_size
+    )
+    probes_mx = as_mx_array(wrapped_probes, dtype=mx.float32)
+    field_at_probes = _interpolate_bspline_mx(
+        probes_mx,
+        field_grid,
+        cell_lengths_mx,
+        assignment_order=pme_order,
+        inv_cell_matrix=inv_matrix_mx,
+    )
+    mx.eval(field_at_probes)
+    return np.asarray(field_at_probes, dtype=np.float64)
 
 
 def compute_local_electric_field(

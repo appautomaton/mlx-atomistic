@@ -6093,9 +6093,10 @@ def _apply_crescale_barostat_step(
         kinetic_energy_scale=kinetic_energy_scale,
         molecule_ids=molecule_ids,
     )
-    volume = float(np.asarray(cell.volume))
-    pressure_tensor_mx = (kinetic_tensor + virial) / volume
-    mx.eval(pressure_tensor_mx)
+    volume_mx = cell.volume
+    pressure_tensor_mx = (kinetic_tensor + virial) / volume_mx
+    mx.eval(volume_mx, pressure_tensor_mx)
+    volume = float(volume_mx.item())
     pressure_tensor_np = np.asarray(pressure_tensor_mx, dtype=np.float64)
     if not np.all(np.isfinite(pressure_tensor_np)):
         msg = "CRescaleBarostat encountered a non-finite instantaneous pressure tensor"

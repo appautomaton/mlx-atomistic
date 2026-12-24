@@ -5,60 +5,31 @@ from __future__ import annotations
 from typing import Literal
 
 import mlx.core as mx
-import numpy as np
 
-FFTBackend = Literal["mlx", "numpy"]
-
-
-def _mlx_fftn(field: mx.array, *, inverse: bool = False) -> mx.array | None:
-    fft_module = getattr(mx, "fft", None)
-    if fft_module is None:
-        return None
-    fn_name = "ifftn" if inverse else "fftn"
-    fn = getattr(fft_module, fn_name, None)
-    if fn is None:
-        return None
-    try:
-        return fn(field, axes=(-3, -2, -1))
-    except (RuntimeError, TypeError, ValueError, AttributeError):
-        return None
+FFTBackend = Literal["mlx"]
 
 
 def fft_backend() -> FFTBackend:
-    """Return the backend that will be used by the FFT helpers."""
+    """Return the active MLX FFT backend."""
 
-    probe = mx.zeros((2, 2, 2), dtype=mx.float32)
-    result = _mlx_fftn(probe)
-    if result is None:
-        return "numpy"
+    if not hasattr(mx, "fft") or not hasattr(mx.fft, "fftn"):
+        msg = "mlx.core.fft.fftn is required for DFT FFT operations"
+        raise RuntimeError(msg)
     return "mlx"
 
 
-def _numpy_fft(field: mx.array, *, inverse: bool = False) -> mx.array:
-    field_np = np.array(field)
-    fn = np.fft.ifftn if inverse else np.fft.fftn
-    transformed = fn(field_np, axes=(-3, -2, -1)).astype(np.complex64)
-    return mx.array(transformed)
-
-
 def fft3(field: mx.array) -> mx.array:
-    """Return the 3D FFT of a real or complex field."""
+    """Return the 3D FFT of a real or complex field on the active MLX device."""
 
-    field_mx = mx.array(field)
-    transformed = _mlx_fftn(field_mx)
-    if transformed is not None:
-        return transformed
-    return _numpy_fft(field_mx)
+    field_mx = field if isinstance(field, mx.array) else mx.array(field)
+    return mx.fft.fftn(field_mx, axes=(-3, -2, -1))
 
 
 def ifft3(field_g: mx.array) -> mx.array:
-    """Return the inverse 3D FFT of a reciprocal-space field."""
+    """Return the inverse 3D FFT of a reciprocal-space field on the active MLX device."""
 
-    field_mx = mx.array(field_g)
-    transformed = _mlx_fftn(field_mx, inverse=True)
-    if transformed is not None:
-        return transformed
-    return _numpy_fft(field_mx, inverse=True)
+    field_mx = field_g if isinstance(field_g, mx.array) else mx.array(field_g)
+    return mx.fft.ifftn(field_mx, axes=(-3, -2, -1))
 
 
 def real_to_reciprocal(field: mx.array) -> mx.array:
