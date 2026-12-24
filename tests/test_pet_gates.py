@@ -53,15 +53,26 @@ def checkpoint():
     return XS_FILE
 
 
-def test_gate_p0_checkpoint(checkpoint, tmp_path):
-    check_checkpoint(checkpoint, XS, limits.P0_XS_GROUPS, limits.P0_XS_FP32_VALUES, tmp_path)
+def test_gate_p0_checkpoint(checkpoint, weights, tmp_path):
+    check_checkpoint(
+        checkpoint,
+        XS,
+        limits.P0_XS_GROUPS,
+        limits.P0_XS_FP32_VALUES,
+        tmp_path,
+        preloaded_weights=weights,
+    )
 
 
-def check_checkpoint(checkpoint, model, groups, values, tmp_path):
+def check_checkpoint(checkpoint, model, groups, values, tmp_path, *, preloaded_weights=None):
     start = time.perf_counter()
     assert dict(PET_CHECKPOINTS[model].groups) == groups
     # Loading compares size, digest, versions, settings, names, shapes, types, and totals.
-    weights = load_pet_checkpoint(checkpoint, model)
+    weights = (
+        load_pet_checkpoint(checkpoint, model)
+        if preloaded_weights is None
+        else preloaded_weights
+    )
     assert len(weights.arrays) == groups["energy"][0] - 1
     assert sum(array.size for array in weights.arrays.values()) == values
 
@@ -86,7 +97,7 @@ def check_checkpoint(checkpoint, model, groups, values, tmp_path):
     assert time.perf_counter() - start < limits.GATE_SECONDS
 
 
-def test_gate_p2_oracle(checkpoint):
+def test_gate_p2_oracle(weights):
     """Compare the NumPy oracle in upstream mode with the upstream FP64 values."""
     start = time.perf_counter()
 
@@ -94,7 +105,7 @@ def test_gate_p2_oracle(checkpoint):
         if time.perf_counter() - start > limits.GATE_SECONDS:
             pytest.fail("no verdict: the gate reached its time limit")
 
-    oracle = PETOracle(load_pet_checkpoint(checkpoint, XS), "upstream")
+    oracle = PETOracle(weights, "upstream")
     structures = read_structures(FIXTURE / "test_mini.xyz")
     with np.load(FIXTURE / "test_mini_pet-mad-xs-v1.6.npz", allow_pickle=False) as file:
         reference = {name: file[name] for name in ("energy", "forces", "stress")}

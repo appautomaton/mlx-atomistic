@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -272,6 +273,20 @@ def _run_to_checkpoint(tmp_path: Path, *, mixer: str = "diis", adaptive: bool = 
     return system, mesh, config, context, destination, partial
 
 
+@pytest.fixture(scope="module")
+def diis_checkpoint_seed(tmp_path_factory):
+    """Build the default DIIS 2-iteration checkpoint once for reuse across tests."""
+    seed_root = tmp_path_factory.mktemp("dft-diis-seed")
+    return _run_to_checkpoint(seed_root, mixer="diis", adaptive=False)
+
+
+def _clone_checkpoint_seed(tmp_path: Path, seed):
+    system, mesh, config, context, seed_checkpoint, partial = seed
+    cloned = tmp_path / "diis-checkpoint"
+    shutil.copytree(seed_checkpoint, cloned)
+    return system, mesh, config, context, cloned, partial
+
+
 @pytest.mark.parametrize(
     ("mixer", "adaptive"),
     [("linear", False), ("diis", False), ("diis", True)],
@@ -472,8 +487,11 @@ def test_smeared_periodic_resume_preserves_occupations_and_free_energy(tmp_path)
         )
 
 
-def test_shared_envelope_and_shared_publisher_checkpoint_serialization(tmp_path):
-    system, mesh, config, context, checkpoint, partial = _run_to_checkpoint(tmp_path)
+def test_shared_envelope_and_shared_publisher_checkpoint_serialization(
+    tmp_path,
+    diis_checkpoint_seed,
+):
+    system, mesh, config, context, checkpoint, partial = diis_checkpoint_seed
     manifest = inspect_generation(checkpoint)
     summary = inspect_periodic_scf_checkpoint(
         checkpoint,
@@ -515,8 +533,11 @@ def test_shared_envelope_and_shared_publisher_checkpoint_serialization(tmp_path)
     assert republished["complete"] is True
 
 
-def test_atomic_collision_and_concurrent_checkpoint_publishers(tmp_path):
-    system, mesh, config, context, checkpoint, partial = _run_to_checkpoint(tmp_path)
+def test_atomic_collision_and_concurrent_checkpoint_publishers(tmp_path, diis_checkpoint_seed):
+    system, mesh, config, context, checkpoint, partial = _clone_checkpoint_seed(
+        tmp_path,
+        diis_checkpoint_seed,
+    )
     before = {
         path.relative_to(checkpoint): path.read_bytes()
         for path in checkpoint.rglob("*")
@@ -564,8 +585,8 @@ def test_atomic_collision_and_concurrent_checkpoint_publishers(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["after_payload_sync", "after_manifest"])
-def test_fault_injection_before_completion_is_atomic(tmp_path, stage):
-    system, mesh, config, context, _, partial = _run_to_checkpoint(tmp_path)
+def test_fault_injection_before_completion_is_atomic(tmp_path, diis_checkpoint_seed, stage):
+    system, mesh, config, context, _, partial = diis_checkpoint_seed
     destination = tmp_path / f"fault-{stage}"
 
     def fail(observed_stage):
@@ -588,8 +609,11 @@ def test_fault_injection_before_completion_is_atomic(tmp_path, stage):
     assert not list(tmp_path.glob(f".{destination.name}.tmp-*"))
 
 
-def test_fault_injection_after_completion_preserves_valid_generation(tmp_path):
-    system, mesh, config, context, _, partial = _run_to_checkpoint(tmp_path)
+def test_fault_injection_after_completion_preserves_valid_generation(
+    tmp_path,
+    diis_checkpoint_seed,
+):
+    system, mesh, config, context, _, partial = diis_checkpoint_seed
     destination = tmp_path / "fault-after-rename"
 
     def fail(stage):
@@ -611,8 +635,11 @@ def test_fault_injection_after_completion_preserves_valid_generation(tmp_path):
     assert inspect_generation(destination)["complete"] is True
 
 
-def test_stale_temp_is_ignored_and_direct_resume_is_rejected(tmp_path):
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+def test_stale_temp_is_ignored_and_direct_resume_is_rejected(tmp_path, diis_checkpoint_seed):
+    system, mesh, config, context, checkpoint, _ = _clone_checkpoint_seed(
+        tmp_path,
+        diis_checkpoint_seed,
+    )
     stale = tmp_path / ".unrelated.tmp-stale"
     stale.mkdir()
     (stale / "artifact-manifest.json").write_text("{}")
@@ -680,14 +707,14 @@ def test_timeout_cleanup_kills_child_and_publishes_no_checkpoint(tmp_path):
     ],
 )
 def test_resume_rejects_execution_identity_mismatch_before_array_decode(
-    tmp_path,
+    diis_checkpoint_seed,
     monkeypatch,
     field,
     value,
 ):
     import mlx_atomistic.dft._periodic_checkpoint_codec as checkpoint_module
 
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+    system, mesh, config, context, checkpoint, _ = diis_checkpoint_seed
     mismatched = _mutated_context(context, field, value)
 
     def forbidden_decode(*_args, **_kwargs):
@@ -706,10 +733,13 @@ def test_resume_rejects_execution_identity_mismatch_before_array_decode(
         )
 
 
-def test_resume_rejects_solver_batch_and_pseudopotential_mismatch(tmp_path, monkeypatch):
+def test_resume_rejects_solver_batch_and_pseudopotential_mismatch(
+    diis_checkpoint_seed,
+    monkeypatch,
+):
     import mlx_atomistic.dft._periodic_checkpoint_codec as checkpoint_module
 
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+    system, mesh, config, context, checkpoint, _ = diis_checkpoint_seed
 
     def forbidden_decode(*_args, **_kwargs):
         raise AssertionError("array decoding crossed the calculation gate")
@@ -794,11 +824,15 @@ def test_resume_rejects_initialization_identity_mismatch_before_running(tmp_path
 
 def test_checksum_completion_and_unknown_schema_fail_before_array_decode(
     tmp_path,
+    diis_checkpoint_seed,
     monkeypatch,
 ):
     import mlx_atomistic.dft._periodic_checkpoint_codec as checkpoint_module
 
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+    system, mesh, config, context, checkpoint, _ = _clone_checkpoint_seed(
+        tmp_path,
+        diis_checkpoint_seed,
+    )
     coefficient = next(checkpoint.joinpath("owned").glob("*.npy"))
     coefficient.write_bytes(coefficient.read_bytes() + b"tamper")
 
@@ -818,8 +852,8 @@ def test_checksum_completion_and_unknown_schema_fail_before_array_decode(
         )
 
 
-def test_completion_envelope_and_checkpoint_payload_must_agree(tmp_path):
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+def test_completion_envelope_and_checkpoint_payload_must_agree(tmp_path, diis_checkpoint_seed):
+    system, mesh, config, context, checkpoint, _ = diis_checkpoint_seed
     inconsistent = tmp_path / "inconsistent-envelope"
 
     def mutate(envelope):
@@ -838,9 +872,8 @@ def test_completion_envelope_and_checkpoint_payload_must_agree(tmp_path):
             execution_context=context,
         )
 
-    _, _, _, _, valid, _ = _run_to_checkpoint(tmp_path / "valid")
     unknown = tmp_path / "unknown-schema"
-    _republish_checkpoint(valid, unknown, artifact_schema="unknown-checkpoint.v9")
+    _republish_checkpoint(checkpoint, unknown, artifact_schema="unknown-checkpoint.v9")
     with pytest.raises(ArtifactIntegrityError, match="supported"):
         load_periodic_scf_checkpoint(
             unknown,
@@ -869,9 +902,10 @@ def test_completion_envelope_and_checkpoint_payload_must_agree(tmp_path):
 @pytest.mark.parametrize("invalid_path", ["../density.npy", "/density.npy", "a/../b.npy"])
 def test_confinement_rejects_absolute_parent_and_noncanonical_payload_refs(
     tmp_path,
+    diis_checkpoint_seed,
     invalid_path,
 ):
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+    system, mesh, config, context, checkpoint, _ = diis_checkpoint_seed
     invalid = tmp_path / "invalid-reference"
 
     def mutate(metadata):
@@ -891,8 +925,11 @@ def test_confinement_rejects_absolute_parent_and_noncanonical_payload_refs(
         )
 
 
-def test_confinement_rejects_symlink_payload(tmp_path):
-    system, mesh, config, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+def test_confinement_rejects_symlink_payload(tmp_path, diis_checkpoint_seed):
+    system, mesh, config, context, checkpoint, _ = _clone_checkpoint_seed(
+        tmp_path,
+        diis_checkpoint_seed,
+    )
     density = checkpoint / "density.npy"
     outside = tmp_path / "outside.npy"
     outside.write_bytes(density.read_bytes())
@@ -910,8 +947,11 @@ def test_confinement_rejects_symlink_payload(tmp_path):
         )
 
 
-def test_path_independent_identity_excludes_output_resume_locator_and_git_state(tmp_path):
-    system, mesh, config, context, first, partial = _run_to_checkpoint(tmp_path)
+def test_path_independent_identity_excludes_output_resume_locator_and_git_state(
+    tmp_path,
+    diis_checkpoint_seed,
+):
+    system, mesh, config, context, first, partial = diis_checkpoint_seed
     second = tmp_path / "elsewhere" / "second"
     second.parent.mkdir()
     second_context = json.loads(json.dumps(context))
@@ -939,6 +979,7 @@ def test_path_independent_identity_excludes_output_resume_locator_and_git_state(
             "calculation": first_metadata["calculation_contract"],
         }
     )
+    assert str(first.parent).encode() not in semantic_bytes
     assert str(tmp_path).encode() not in semantic_bytes
 
 
@@ -1222,8 +1263,11 @@ def test_legacy_restart_is_not_reinterpreted_as_periodic_resume(tmp_path):
         )
 
 
-def test_dft_artifacts_cli_serialization_is_read_only_and_json_stable(tmp_path):
-    _, _, _, context, checkpoint, _ = _run_to_checkpoint(tmp_path)
+def test_dft_artifacts_cli_serialization_is_read_only_and_json_stable(
+    tmp_path,
+    diis_checkpoint_seed,
+):
+    _, _, _, context, checkpoint, _ = _clone_checkpoint_seed(tmp_path, diis_checkpoint_seed)
     context_path = tmp_path / "execution-context.json"
     context_path.write_bytes(canonical_json_bytes(context) + b"\n")
     before = {
