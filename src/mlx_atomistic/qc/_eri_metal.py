@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import cache, lru_cache
@@ -11,7 +12,6 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic._metal_precision import matmul_fp32
 from mlx_atomistic.qc._backend import bounded_qc_allocator
 from mlx_atomistic.qc._boys import boys_f
 from mlx_atomistic.qc._gto_kernels import (
@@ -1283,16 +1283,25 @@ def _scatter_eri_chunk(
             )
 
 
-def can_use_metal_eri_3c(basis: BasisSet, aux_basis: BasisSet) -> bool:
+def can_use_metal_eri_3c(
+    basis: BasisSet,
+    aux_basis: BasisSet,
+    *,
+    require_default_gpu: bool = True,
+) -> bool:
     """Return whether Metal GPU three-center ERI evaluation can run for this basis pair.
 
     Returns ``True`` when Metal is available, the active MLX default device is
-    a GPU, and at least one orbital-pair plus auxiliary angular-momentum bucket
-    satisfies ``l_a + l_b + l_q <= MAX_METAL_L_TOT``.
+    a GPU when ``require_default_gpu`` is ``True``, and at least one
+    orbital-pair plus auxiliary angular-momentum bucket satisfies
+    ``l_a + l_b + l_q <= MAX_METAL_L_TOT``.
 
     Args:
         basis: Orbital `BasisSet` instance.
         aux_basis: Auxiliary `BasisSet` instance.
+        require_default_gpu: When ``True`` (default), requires the active MLX
+            default device to be a GPU and ``MLX_ATOMISTIC_DEVICE`` not set to
+            ``"cpu"``. Pass ``False`` for explicit ``mx.stream(mx.gpu)`` calls.
 
     Returns:
         ``True`` if Metal GPU ERI-3C execution is available and eligible,
@@ -1306,11 +1315,55 @@ def can_use_metal_eri_3c(basis: BasisSet, aux_basis: BasisSet) -> bool:
     aux = _validate_basis(aux_basis, "aux_basis")
     if not mx.metal.is_available():
         return False
-    if "gpu" not in str(mx.default_device()).lower():
-        return False
+    if require_default_gpu:
+        if os.environ.get("MLX_ATOMISTIC_DEVICE", "").strip().lower() == "cpu":
+            return False
+        if "gpu" not in str(mx.default_device()).lower():
+            return False
     min_l_orb = min(sh.angular_momentum for sh in orb_basis.shells)
     min_l_aux = min(sh.angular_momentum for sh in aux.shells)
     return 2 * min_l_orb + min_l_aux <= MAX_METAL_L_TOT
+
+
+@cache
+def _eri3c_gpu_uses_block_matmul() -> bool:
+    """Probe directly on ``mx.gpu`` whether ``mx.matmul`` applies TF32 rounding."""
+
+    with mx.stream(mx.gpu):
+        x = mx.full((64, 128), 1.0 + 2.0**-12, dtype=mx.float32)
+        weight = mx.ones((128, 128), dtype=mx.float32)
+        expected = 128.03125
+        probe = mx.matmul(x, mx.swapaxes(weight, 0, 1))[0, 0]
+        mx.eval(probe)
+        if probe.item() == expected:
+            return False
+        probe_blk = mx.block_masked_mm(
+            x,
+            mx.swapaxes(weight, 0, 1),
+            block_size=32,
+            mask_out=mx.ones((1, 1), dtype=mx.bool_),
+        )[0, 0]
+        mx.eval(probe_blk)
+        if probe_blk.item() != expected:
+            msg = (
+                "MLX did not preserve FP32 matrix products on Metal GPU. "
+                "Restart with MLX_ENABLE_TF32=0."
+            )
+            raise RuntimeError(msg)
+        return True
+
+
+def _eri3c_gpu_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
+    """Multiply FP32 arrays on ``mx.gpu`` without TF32 rounding."""
+
+    if _eri3c_gpu_uses_block_matmul():
+        return mx.block_masked_mm(
+            a,
+            b,
+            block_size=32,
+            mask_out=mx.ones((1, 1), dtype=mx.bool_),
+        )
+    return mx.matmul(a, b)
 
 
 def compute_eri_3c_metal(
@@ -1321,12 +1374,13 @@ def compute_eri_3c_metal(
     schwarz_tol: float = 1e-12,
     precision: Literal["fp32", "fp64"] = "fp32",
     chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+    require_default_gpu: bool = True,
 ) -> np.ndarray:
     """Compute the three-center ERI tensor ``(P | mu nu)`` on Metal GPU or CPU fallback.
 
     Uses an overflow-free dimensionless scaled Hermite recurrence on Apple
-    Silicon Metal GPU when ``precision == "fp32"`` and a Metal GPU default
-    device is active. Delegates cleanly to float64 CPU evaluation when
+    Silicon Metal GPU when ``precision == "fp32"`` and Metal GPU execution is
+    eligible. Delegates cleanly to float64 CPU evaluation when
     ``precision == "fp64"``, when Metal GPU is unavailable or inactive, or
     per ``(l_a, l_b, l_q)`` bucket whenever ``l_a + l_b + l_q > MAX_METAL_L_TOT``.
 
@@ -1342,6 +1396,9 @@ def compute_eri_3c_metal(
             ``"fp64"`` for exact CPU delegation. Defaults to ``"fp32"``.
         chunk_bytes: Maximum transient Metal buffer budget per chunk in bytes.
             Defaults to 64 MiB.
+        require_default_gpu: When ``True`` (default), delegates to CPU unless
+            the active MLX default device is a GPU. Pass ``False`` when
+            explicitly requesting Metal execution on ``mx.stream(mx.gpu)``.
 
     Returns:
         Contiguous float64 array of shape ``(aux_basis.n_ao, basis.n_ao, basis.n_ao)``
@@ -1359,7 +1416,11 @@ def compute_eri_3c_metal(
     prec = _validate_precision(precision)
     chunk_cap = _validate_chunk_bytes(chunk_bytes)
 
-    if prec == "fp64" or not can_use_metal_eri_3c(orb_basis, aux):
+    if prec == "fp64" or not can_use_metal_eri_3c(
+        orb_basis,
+        aux,
+        require_default_gpu=require_default_gpu,
+    ):
         return compute_eri_3c_tensor(orb_basis, aux, pair_screen_tol=pair_tol)
 
     ao_subs = _expand_basis(orb_basis)
@@ -1762,7 +1823,7 @@ def compute_eri_3c_metal(
                         if n_ab == 1 and n_tuv_ab == 1:
                             eri_pp_gpu = e_3d_gpu * r_for_ab_gpu
                         else:
-                            eri_pp_gpu = matmul_fp32(e_3d_gpu, r_for_ab_gpu)
+                            eri_pp_gpu = _eri3c_gpu_matmul_fp32(e_3d_gpu, r_for_ab_gpu)
 
                         n_out_elems = n_sp * n_qsh_c * n_fq * n_ab
                         red_dims_gpu = mx.array(

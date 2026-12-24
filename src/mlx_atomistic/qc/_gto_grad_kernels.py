@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Literal
 
 import numpy as np
 
@@ -1343,6 +1344,7 @@ def contract_eri_3c_gradient(
     *,
     pair_screen_tol: float = 1e-15,
     n_atoms: int | None = None,
+    backend: Literal["auto", "cpu", "metal"] = "auto",
 ) -> np.ndarray:
     """Contract three-center ERI derivatives ``sum_{P,mu,nu} gamma[P,mu,nu] d(P|mu nu)/dR``.
 
@@ -1360,12 +1362,26 @@ def contract_eri_3c_gradient(
             ``1e-15``. Set to ``0.0`` to disable screening.
         n_atoms: Optional atom count. Inferred from ``basis`` and ``aux_basis``
             when omitted.
+        backend: Execution backend, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Contiguous float64 gradient array of shape ``(n_atoms, 3)`` in
         Hartree/bohr.
+
+    Raises:
+        ValueError: If any argument is invalid or produces non-finite values.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
+    from mlx_atomistic.qc._grad_metal import (
+        contract_eri_3c_gradient_metal,
+        resolve_grad_backend,
+        validate_grad_backend,
+    )
+
+    backend_req = validate_grad_backend(backend)
     if not isinstance(basis, BasisSet):
         msg = f"basis must be a BasisSet, got {type(basis).__name__}"
         raise ValueError(msg)
@@ -1394,6 +1410,16 @@ def contract_eri_3c_gradient(
     _check_finite_array(g3, "gamma_3c")
 
     n_at = _resolve_n_atoms((basis, aux_basis), n_atoms)
+    resolved_backend = resolve_grad_backend(backend_req, n_ao=n_ao, n_aux=n_aux)
+    if resolved_backend == "metal":
+        return contract_eri_3c_gradient_metal(
+            basis,
+            aux_basis,
+            g3,
+            pair_screen_tol=screen_tol,
+            n_atoms=n_at,
+        )
+
     grad = np.zeros((n_at, 3), dtype=np.float64)
 
     ao_subs = _expand_basis_grad(basis)

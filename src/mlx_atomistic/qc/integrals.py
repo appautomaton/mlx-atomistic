@@ -731,8 +731,9 @@ def build_ri_integrals(
             ``1e-12``.
         eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
             ``"fp32"``. Defaults to ``"fp64"``.
-        eri_backend: Three-center ERI backend, ``"auto"``, ``"cpu"``, or
-            ``"metal"``. Defaults to ``"auto"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding. Adds ``V_mm`` into ``nuclear`` and
             nuclear-MM repulsion into ``nuclear_repulsion_energy`` when
@@ -747,6 +748,9 @@ def build_ri_integrals(
             ``spherical``, ``lindep``, ``pair_screen_tol``, ``schwarz_tol``,
             ``eri_precision``, ``eri_backend``, or ``point_charges`` are
             invalid.
+        RuntimeError: If ``eri_precision="fp32"`` and ``eri_backend="metal"``
+            are requested with ``point_charges`` when an Apple Silicon Metal
+            GPU is unavailable.
     """
 
     if not isinstance(system, MolecularSystem):
@@ -828,9 +832,20 @@ def build_ri_integrals(
     nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
     e_nuc_total = system.nuclear_repulsion_energy
     if point_charges is not None:
+        emb_backend = "cpu" if eri_precision == "fp64" else eri_backend
         e_nuc_total = e_nuc_total + nuclear_mm_repulsion_energy(system, point_charges)
         if point_charges.n_charges > 0:
-            nuclear = nuclear + compute_point_charge_attraction(point_charges, orb_basis)
+            nuclear = nuclear + compute_point_charge_attraction(
+                point_charges,
+                orb_basis,
+                backend=emb_backend,
+            )
+        elif emb_backend == "metal":
+            compute_point_charge_attraction(
+                point_charges,
+                orb_basis,
+                backend=emb_backend,
+            )
     ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
         overlap,
         kinetic,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Literal
 
@@ -12,6 +13,16 @@ import scipy.linalg
 import scipy.sparse.linalg
 
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.qc._grad_metal import (
+    ClosedShellCPHFMetalOperator,
+    GradBackend,
+    OpenShellCPHFMetalOperator,
+    compute_eri_3c_for_grad,
+    resolve_grad_backend,
+    ri_jk_response_metal,
+    ri_uhf_jk_response_metal,
+    validate_grad_backend,
+)
 from mlx_atomistic.qc._gto_grad_kernels import (
     contract_1e_gradients,
     contract_eri_2c_gradient,
@@ -20,7 +31,6 @@ from mlx_atomistic.qc._gto_grad_kernels import (
 )
 from mlx_atomistic.qc._gto_kernels import (
     compute_eri_2c_matrix,
-    compute_eri_3c_tensor,
     compute_kinetic_matrix,
     compute_nuclear_matrix,
     compute_overlap_matrix,
@@ -41,6 +51,7 @@ from mlx_atomistic.qc.integrals import (
     _validate_basis_matches_system,
     _validate_nonneg_real,
     _validate_one_electron_and_scalars,
+    compute_eri_3c,
 )
 from mlx_atomistic.qc.molecule import (
     _CHEMCORE_ORBITALS,
@@ -183,6 +194,23 @@ def _validate_point_charges_for_integrals(
             msg = "point_charges does not match integrals.point_charges"
             raise ValueError(msg)
     return point_charges
+
+
+def _merge_grad_backend_request(
+    backend: object,
+    config_backend: GradBackend | None,
+) -> GradBackend:
+    req = validate_grad_backend(backend)
+    if config_backend is None:
+        return req
+    cfg = validate_grad_backend(config_backend)
+    if req != "auto" and cfg != "auto" and req != cfg:
+        msg = (
+            f"backend={req!r} conflicts with grad_config.backend={cfg!r}, "
+            "set only one or pass matching values"
+        )
+        raise ValueError(msg)
+    return req if req != "auto" else cfg
 
 
 def _expected_nuclear_repulsion(
@@ -372,6 +400,36 @@ class UHFGradientResult:
 
 
 @dataclass(frozen=True)
+class RHFGradientConfig:
+    """Configuration for closed-shell RI-RHF analytical nuclear gradients.
+
+    Attributes:
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
+    """
+
+    backend: GradBackend = "auto"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "backend", validate_grad_backend(self.backend))
+
+
+@dataclass(frozen=True)
+class UHFGradientConfig:
+    """Configuration for open-shell RI-UHF analytical nuclear gradients.
+
+    Attributes:
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
+    """
+
+    backend: GradBackend = "auto"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "backend", validate_grad_backend(self.backend))
+
+
+@dataclass(frozen=True)
 class RIMP2GradientConfig:
     """Configuration for the CPHF / Z-vector linear solver in RI-MP2 gradients.
 
@@ -380,10 +438,13 @@ class RIMP2GradientConfig:
             CPHF Z-vector equation. Defaults to ``1e-11``.
         cphf_max_iter: Maximum number of preconditioned conjugate gradient
             iterations. Defaults to ``100``.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
     """
 
     cphf_tol: float = 1e-11
     cphf_max_iter: int = 100
+    backend: GradBackend = "auto"
 
     def __post_init__(self) -> None:
         tol = _require_pos_float(self.cphf_tol, "cphf_tol")
@@ -393,6 +454,7 @@ class RIMP2GradientConfig:
             raise ValueError(msg)
         object.__setattr__(self, "cphf_tol", tol)
         object.__setattr__(self, "cphf_max_iter", max_iter)
+        object.__setattr__(self, "backend", validate_grad_backend(self.backend))
 
 
 @dataclass(frozen=True)
@@ -404,10 +466,13 @@ class RIUMP2GradientConfig:
             coupled alpha/beta CPHF Z-vector equation. Defaults to ``1e-11``.
         cphf_max_iter: Maximum number of linear solver iterations. Defaults to
             ``100``.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
     """
 
     cphf_tol: float = 1e-11
     cphf_max_iter: int = 100
+    backend: GradBackend = "auto"
 
     def __post_init__(self) -> None:
         tol = _require_pos_float(self.cphf_tol, "cphf_tol")
@@ -417,6 +482,7 @@ class RIUMP2GradientConfig:
             raise ValueError(msg)
         object.__setattr__(self, "cphf_tol", tol)
         object.__setattr__(self, "cphf_max_iter", max_iter)
+        object.__setattr__(self, "backend", validate_grad_backend(self.backend))
 
 
 @dataclass(frozen=True)
@@ -849,6 +915,8 @@ def _verify_or_align_b_gauge(
     lindep: float,
     screen_tol: float,
     name: str,
+    eri_backend: Literal["cpu", "metal"] = "cpu",
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
 ) -> _MetricFactor:
     """Verify caller-supplied ``B`` matches ``(orb_basis, aux_basis, factor)`` gauge."""
 
@@ -875,7 +943,13 @@ def _verify_or_align_b_gauge(
         n_ao=len(idx_list),
         max_l=max(sh.angular_momentum for sh in probe_shells),
     )
-    e3_probe = compute_eri_3c_tensor(probe_orb, aux_basis, pair_screen_tol=screen_tol)
+    e3_probe = compute_eri_3c(
+        probe_orb,
+        aux_basis,
+        pair_screen_tol=screen_tol,
+        precision="fp64",
+        backend="cpu",
+    )
     e3_probe_2d = e3_probe.reshape(aux_basis.n_ao, -1)
     idx_arr = np.asarray(idx_list, dtype=np.intp)
     b_in_probe = b_tensor[:, idx_arr][:, :, idx_arr].reshape(b_tensor.shape[0], -1)
@@ -883,7 +957,17 @@ def _verify_or_align_b_gauge(
     with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
         b_exp = factor.apply_inv_sqrt(e3_probe_2d)
     scale = max(1.0, float(np.max(np.abs(b_in_probe))))
-    tol = 1e-7 * scale
+    if eri_precision == "fp32":
+        if factor.evals_keep is not None:
+            inv_sqrt_bound = 1.0 / float(np.sqrt(max(float(np.min(factor.evals_keep)), 1e-12)))
+        elif factor.chol is not None:
+            inv_sqrt_bound = 1.0 / max(float(np.min(np.diag(factor.chol))), 1e-12)
+        else:
+            inv_sqrt_bound = 1.0
+        probe_norm = max(1.0, float(np.max(np.abs(e3_probe_2d))))
+        tol = max(1e-4 * scale, min(1e-1 * scale, 1e-5 * probe_norm * inv_sqrt_bound))
+    else:
+        tol = 1e-7 * scale
     if np.all(np.isfinite(b_exp)) and float(np.max(np.abs(b_exp - b_in_probe))) <= tol:
         return factor
 
@@ -1295,10 +1379,23 @@ def _semicanonicalize_block(
     )
 
 
-def _ri_jk_response(b_tensor: np.ndarray, matrix_ao: np.ndarray) -> np.ndarray:
+def _ri_jk_response(
+    b_tensor: np.ndarray,
+    matrix_ao: np.ndarray,
+    *,
+    backend: GradBackend = "cpu",
+    metal_op: ClosedShellCPHFMetalOperator | None = None,
+) -> np.ndarray:
     """Compute ``G(M) = J(M) - K_half(M)`` in AO basis for any symmetric ``M``."""
 
+    backend_req = validate_grad_backend(backend)
+    if metal_op is not None:
+        return metal_op.response(matrix_ao)
     n_aux, n_ao, _ = b_tensor.shape
+    resolved = resolve_grad_backend(backend_req, n_ao=n_ao, n_aux=n_aux)
+    if resolved == "metal":
+        return ri_jk_response_metal(b_tensor, matrix_ao)
+
     m_sym = np.ascontiguousarray(0.5 * matrix_ao + 0.5 * matrix_ao.T, dtype=np.float64)
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     v_aux = b_flat @ m_sym.ravel()
@@ -1313,10 +1410,20 @@ def _ri_uhf_jk_response(
     b_tensor: np.ndarray,
     matrix_a: np.ndarray,
     matrix_b: np.ndarray,
+    *,
+    backend: GradBackend = "cpu",
+    metal_op: OpenShellCPHFMetalOperator | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute spin-separated ``(J(M_a + M_b) - K(M_a), J(M_a + M_b) - K(M_b))``."""
 
+    backend_req = validate_grad_backend(backend)
+    if metal_op is not None:
+        return metal_op.response(matrix_a, matrix_b)
     n_aux, n_ao, _ = b_tensor.shape
+    resolved = resolve_grad_backend(backend_req, n_ao=n_ao, n_aux=n_aux)
+    if resolved == "metal":
+        return ri_uhf_jk_response_metal(b_tensor, matrix_a, matrix_b)
+
     ma_sym = np.ascontiguousarray(0.5 * matrix_a + 0.5 * matrix_a.T, dtype=np.float64)
     mb_sym = np.ascontiguousarray(0.5 * matrix_b + 0.5 * matrix_b.T, dtype=np.float64)
     m_tot = ma_sym + mb_sym
@@ -1341,78 +1448,95 @@ def _solve_cphf_zvector(
     *,
     tol: float,
     max_iter: int,
+    backend: GradBackend = "cpu",
+    metal_op: ClosedShellCPHFMetalOperator | None = None,
 ) -> tuple[np.ndarray, bool, int, float]:
     """Solve ``H_CPHF Z = -L`` via Jacobi-preconditioned conjugate gradient."""
 
+    backend_req = validate_grad_backend(backend)
+    resolved = (
+        "metal"
+        if metal_op is not None
+        else resolve_grad_backend(backend_req, n_ao=b_scf.shape[1], n_aux=b_scf.shape[0])
+    )
     eps_diff = eps_vir[:, None] - eps_occ[None, :]
     if float(np.min(eps_diff)) <= _FROZEN_ACTIVE_GAP_TOL:
         msg = "CPHF Z-vector requires strictly positive virtual-occupied orbital energy gaps"
         raise ValueError(msg)
     rhs = -np.ascontiguousarray(lagrangian_vo, dtype=np.float64)
     rhs_norm = float(np.max(np.abs(rhs)))
-    if rhs_norm <= tol:
+    eff_tol = max(tol, 1e-6 * rhs_norm) if resolved == "metal" else tol
+    if rhs_norm <= eff_tol:
         return np.zeros_like(rhs), True, 0, rhs_norm
 
     inv_diag = 1.0 / eps_diff
 
-    def matvec(z_mat: np.ndarray) -> np.ndarray:
-        half_m = c_vir @ z_mat @ c_occ.T
-        m_ao = half_m + half_m.T
-        g_ao = _ri_jk_response(b_scf, m_ao)
-        return eps_diff * z_mat + 2.0 * (c_vir.T @ g_ao @ c_occ)
+    with ExitStack() as stack:
+        active_op = metal_op
+        if active_op is None and resolved == "metal":
+            active_op = stack.enter_context(ClosedShellCPHFMetalOperator(b_scf))
 
-    x = inv_diag * rhs
-    r = rhs - matvec(x)
-    res_max = float(np.max(np.abs(r)))
-    if res_max <= tol:
-        return x, True, 1, res_max
+        def matvec(z_mat: np.ndarray) -> np.ndarray:
+            half_m = c_vir @ z_mat @ c_occ.T
+            m_ao = half_m + half_m.T
+            if active_op is not None:
+                g_ao = active_op.response(m_ao)
+            else:
+                g_ao = _ri_jk_response(b_scf, m_ao, backend="cpu")
+            return eps_diff * z_mat + 2.0 * (c_vir.T @ g_ao @ c_occ)
 
-    z_pre = inv_diag * r
-    p = z_pre.copy()
-    rz_old = float(np.sum(r * z_pre))
-    if not np.isfinite(rz_old) or rz_old <= 0.0:
-        return x, res_max <= tol, 1, res_max
-    converged = False
-    iters = 0
-    res_true = res_max
-
-    for it in range(1, max_iter + 1):
-        iters = it
-        ap = matvec(p)
-        p_ap = float(np.sum(p * ap))
-        if not np.isfinite(p_ap) or p_ap <= 0.0:
-            msg = f"CPHF orbital Hessian is not positive definite (p^T H p = {p_ap:.3e})"
-            raise ValueError(msg)
-        alpha = rz_old / p_ap
-        x = x + alpha * p
-        r = r - alpha * ap
+        x = inv_diag * rhs
+        r = rhs - matvec(x)
         res_max = float(np.max(np.abs(r)))
-        if res_max <= tol:
+        if res_max <= eff_tol:
+            return x, True, 1, res_max
+
+        z_pre = inv_diag * r
+        p = z_pre.copy()
+        rz_old = float(np.sum(r * z_pre))
+        if not np.isfinite(rz_old) or rz_old <= 0.0:
+            return x, res_max <= eff_tol, 1, res_max
+        converged = False
+        iters = 0
+        res_true = res_max
+
+        for it in range(1, max_iter + 1):
+            iters = it
+            ap = matvec(p)
+            p_ap = float(np.sum(p * ap))
+            if not np.isfinite(p_ap) or p_ap <= 0.0:
+                msg = f"CPHF orbital Hessian is not positive definite (p^T H p = {p_ap:.3e})"
+                raise ValueError(msg)
+            alpha = rz_old / p_ap
+            x = x + alpha * p
+            r = r - alpha * ap
+            res_max = float(np.max(np.abs(r)))
+            if res_max <= eff_tol:
+                r_true = rhs - matvec(x)
+                res_true = float(np.max(np.abs(r_true)))
+                if res_true <= eff_tol:
+                    converged = True
+                    break
+                # Residual drifted below tolerance while true residual did not, reset and continue.
+                r = r_true
+                z_pre = inv_diag * r
+                p = z_pre.copy()
+                rz_old = float(np.sum(r * z_pre))
+                if not np.isfinite(rz_old) or rz_old <= 0.0:
+                    break
+                continue
+            z_pre = inv_diag * r
+            rz_new = float(np.sum(r * z_pre))
+            if not np.isfinite(rz_new) or rz_new <= 0.0:
+                break
+            p = z_pre + (rz_new / rz_old) * p
+            rz_old = rz_new
+
+        if not converged:
             r_true = rhs - matvec(x)
             res_true = float(np.max(np.abs(r_true)))
-            if res_true <= tol:
-                converged = True
-                break
-            # Residual drifted below tolerance while true residual did not: reset and continue.
-            r = r_true
-            z_pre = inv_diag * r
-            p = z_pre.copy()
-            rz_old = float(np.sum(r * z_pre))
-            if not np.isfinite(rz_old) or rz_old <= 0.0:
-                break
-            continue
-        z_pre = inv_diag * r
-        rz_new = float(np.sum(r * z_pre))
-        if not np.isfinite(rz_new) or rz_new <= 0.0:
-            break
-        p = z_pre + (rz_new / rz_old) * p
-        rz_old = rz_new
-
-    if not converged:
-        r_true = rhs - matvec(x)
-        res_true = float(np.max(np.abs(r_true)))
-        converged = res_true <= tol
-    return x, converged, iters, res_true
+            converged = res_true <= eff_tol
+        return x, converged, iters, res_true
 
 
 def _solve_uhf_cphf_zvector(
@@ -1430,10 +1554,18 @@ def _solve_uhf_cphf_zvector(
     *,
     tol: float,
     max_iter: int,
+    backend: GradBackend = "cpu",
+    metal_op: OpenShellCPHFMetalOperator | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, int, float]:
     """Solve coupled spin-separated ``H_UHF_CPHF [Z_a, Z_b] = -[L_a, L_b]``."""
 
+    backend_req = validate_grad_backend(backend)
     n_ao = b_scf.shape[1]
+    resolved = (
+        "metal"
+        if metal_op is not None
+        else resolve_grad_backend(backend_req, n_ao=n_ao, n_aux=b_scf.shape[0])
+    )
     n_va, n_oa = lag_vo_a.shape
     n_vb, n_ob = lag_vo_b.shape
     size_a = n_va * n_oa
@@ -1474,144 +1606,154 @@ def _solve_uhf_cphf_zvector(
         return max(m_a, m_b)
 
     rhs_norm = max_abs_pair(rhs_a, rhs_b)
-    if rhs_norm <= tol:
+    eff_tol = max(tol, 1e-6 * rhs_norm) if resolved == "metal" else tol
+    if rhs_norm <= eff_tol:
         return np.zeros_like(rhs_a), np.zeros_like(rhs_b), True, 0, rhs_norm
 
     inv_diag_a = (1.0 / eps_diff_a) if size_a > 0 else np.empty((n_va, n_oa), dtype=np.float64)
     inv_diag_b = (1.0 / eps_diff_b) if size_b > 0 else np.empty((n_vb, n_ob), dtype=np.float64)
     zeros_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
 
-    def matvec_pair(za: np.ndarray, zb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if size_a > 0:
-            half_a = c_vir_a @ za @ c_occ_a.T
-            m_a = 0.5 * (half_a + half_a.T)
-        else:
-            m_a = zeros_ao
-        if size_b > 0:
-            half_b = c_vir_b @ zb @ c_occ_b.T
-            m_b = 0.5 * (half_b + half_b.T)
-        else:
-            m_b = zeros_ao
-        g_a, g_b = _ri_uhf_jk_response(b_scf, m_a, m_b)
-        out_a = (
-            eps_diff_a * za + 2.0 * (c_vir_a.T @ g_a @ c_occ_a)
-            if size_a > 0
-            else np.empty((n_va, n_oa), dtype=np.float64)
-        )
-        out_b = (
-            eps_diff_b * zb + 2.0 * (c_vir_b.T @ g_b @ c_occ_b)
-            if size_b > 0
-            else np.empty((n_vb, n_ob), dtype=np.float64)
-        )
-        return out_a, out_b
+    with ExitStack() as stack:
+        active_op = metal_op
+        if active_op is None and resolved == "metal":
+            active_op = stack.enter_context(OpenShellCPHFMetalOperator(b_scf))
 
-    def _solve_gmres_fallback() -> tuple[np.ndarray, np.ndarray, bool, int, float]:
-        n_total = size_a + size_b
-        rhs_vec = np.concatenate([rhs_a.ravel(), rhs_b.ravel()])
-        inv_vec = np.concatenate([inv_diag_a.ravel(), inv_diag_b.ravel()])
-        gmres_iters = [0]
+        def matvec_pair(za: np.ndarray, zb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            if size_a > 0:
+                half_a = c_vir_a @ za @ c_occ_a.T
+                m_a = 0.5 * (half_a + half_a.T)
+            else:
+                m_a = zeros_ao
+            if size_b > 0:
+                half_b = c_vir_b @ zb @ c_occ_b.T
+                m_b = 0.5 * (half_b + half_b.T)
+            else:
+                m_b = zeros_ao
+            if active_op is not None:
+                g_a, g_b = active_op.response(m_a, m_b)
+            else:
+                g_a, g_b = _ri_uhf_jk_response(b_scf, m_a, m_b, backend="cpu")
+            out_a = (
+                eps_diff_a * za + 2.0 * (c_vir_a.T @ g_a @ c_occ_a)
+                if size_a > 0
+                else np.empty((n_va, n_oa), dtype=np.float64)
+            )
+            out_b = (
+                eps_diff_b * zb + 2.0 * (c_vir_b.T @ g_b @ c_occ_b)
+                if size_b > 0
+                else np.empty((n_vb, n_ob), dtype=np.float64)
+            )
+            return out_a, out_b
 
-        def mv_flat(vec: np.ndarray) -> np.ndarray:
-            gmres_iters[0] += 1
-            va = vec[:size_a].reshape(n_va, n_oa)
-            vb = vec[size_a:].reshape(n_vb, n_ob)
-            oa, ob = matvec_pair(va, vb)
-            return np.concatenate([oa.ravel(), ob.ravel()])
+        def _solve_gmres_fallback() -> tuple[np.ndarray, np.ndarray, bool, int, float]:
+            n_total = size_a + size_b
+            rhs_vec = np.concatenate([rhs_a.ravel(), rhs_b.ravel()])
+            inv_vec = np.concatenate([inv_diag_a.ravel(), inv_diag_b.ravel()])
+            gmres_iters = [0]
 
-        lin_op = scipy.sparse.linalg.LinearOperator(
-            (n_total, n_total),
-            matvec=mv_flat,
-            dtype=np.float64,
-        )
-        precond = scipy.sparse.linalg.LinearOperator(
-            (n_total, n_total),
-            matvec=lambda v: inv_vec * v,
-            dtype=np.float64,
-        )
-        rhs_l2 = float(np.linalg.norm(rhs_vec))
-        rtol_gmres = min(1e-13, tol / max(1.0, rhs_l2))
-        sol, _ = scipy.sparse.linalg.gmres(
-            lin_op,
-            rhs_vec,
-            M=precond,
-            rtol=rtol_gmres,
-            atol=tol * 0.1,
-            maxiter=max_iter,
-        )
-        if not np.all(np.isfinite(sol)):
-            msg = "UHF CPHF linear solver diverged to non-finite values"
-            raise ValueError(msg)
-        xa_sol = sol[:size_a].reshape(n_va, n_oa)
-        xb_sol = sol[size_a:].reshape(n_vb, n_ob)
-        oa_sol, ob_sol = matvec_pair(xa_sol, xb_sol)
-        res_g = max_abs_pair(rhs_a - oa_sol, rhs_b - ob_sol)
-        return xa_sol, xb_sol, res_g <= tol, gmres_iters[0], res_g
+            def mv_flat(vec: np.ndarray) -> np.ndarray:
+                gmres_iters[0] += 1
+                va = vec[:size_a].reshape(n_va, n_oa)
+                vb = vec[size_a:].reshape(n_vb, n_ob)
+                oa, ob = matvec_pair(va, vb)
+                return np.concatenate([oa.ravel(), ob.ravel()])
 
-    xa = inv_diag_a * rhs_a
-    xb = inv_diag_b * rhs_b
-    axa, axb = matvec_pair(xa, xb)
-    ra = rhs_a - axa
-    rb = rhs_b - axb
-    res_max = max_abs_pair(ra, rb)
-    if res_max <= tol:
-        return xa, xb, True, 1, res_max
+            lin_op = scipy.sparse.linalg.LinearOperator(
+                (n_total, n_total),
+                matvec=mv_flat,
+                dtype=np.float64,
+            )
+            precond = scipy.sparse.linalg.LinearOperator(
+                (n_total, n_total),
+                matvec=lambda v: inv_vec * v,
+                dtype=np.float64,
+            )
+            rhs_l2 = float(np.linalg.norm(rhs_vec))
+            rtol_cap = 1e-6 if resolved == "metal" else 1e-13
+            rtol_gmres = min(rtol_cap, eff_tol / max(1.0, rhs_l2))
+            sol, _ = scipy.sparse.linalg.gmres(
+                lin_op,
+                rhs_vec,
+                M=precond,
+                rtol=rtol_gmres,
+                atol=eff_tol * 0.1,
+                maxiter=max_iter,
+            )
+            if not np.all(np.isfinite(sol)):
+                msg = "UHF CPHF linear solver diverged to non-finite values"
+                raise ValueError(msg)
+            xa_sol = sol[:size_a].reshape(n_va, n_oa)
+            xb_sol = sol[size_a:].reshape(n_vb, n_ob)
+            oa_sol, ob_sol = matvec_pair(xa_sol, xb_sol)
+            res_g = max_abs_pair(rhs_a - oa_sol, rhs_b - ob_sol)
+            return xa_sol, xb_sol, res_g <= eff_tol, gmres_iters[0], res_g
 
-    za = inv_diag_a * ra
-    zb = inv_diag_b * rb
-    pa = za.copy()
-    pb = zb.copy()
-    rz_old = float(np.sum(ra * za)) + float(np.sum(rb * zb))
-    if not np.isfinite(rz_old) or rz_old <= 0.0:
-        return xa, xb, res_max <= tol, 1, res_max
-
-    converged = False
-    iters = 0
-    res_true = res_max
-
-    for it in range(1, max_iter + 1):
-        iters = it
-        apa, apb = matvec_pair(pa, pb)
-        p_ap = float(np.sum(pa * apa)) + float(np.sum(pb * apb))
-        if not np.isfinite(p_ap) or p_ap <= 0.0:
-            return _solve_gmres_fallback()
-        alpha = rz_old / p_ap
-        xa = xa + alpha * pa
-        xb = xb + alpha * pb
-        ra = ra - alpha * apa
-        rb = rb - alpha * apb
+        xa = inv_diag_a * rhs_a
+        xb = inv_diag_b * rhs_b
+        axa, axb = matvec_pair(xa, xb)
+        ra = rhs_a - axa
+        rb = rhs_b - axb
         res_max = max_abs_pair(ra, rb)
-        if res_max <= tol:
-            axa_t, axb_t = matvec_pair(xa, xb)
-            ra_t = rhs_a - axa_t
-            rb_t = rhs_b - axb_t
-            res_true = max_abs_pair(ra_t, rb_t)
-            if res_true <= tol:
-                converged = True
-                break
-            ra, rb = ra_t, rb_t
-            za = inv_diag_a * ra
-            zb = inv_diag_b * rb
-            pa = za.copy()
-            pb = zb.copy()
-            rz_old = float(np.sum(ra * za)) + float(np.sum(rb * zb))
-            if not np.isfinite(rz_old) or rz_old <= 0.0:
-                break
-            continue
+        if res_max <= eff_tol:
+            return xa, xb, True, 1, res_max
+
         za = inv_diag_a * ra
         zb = inv_diag_b * rb
-        rz_new = float(np.sum(ra * za)) + float(np.sum(rb * zb))
-        if not np.isfinite(rz_new) or rz_new <= 0.0:
-            break
-        beta = rz_new / rz_old
-        pa = za + beta * pa
-        pb = zb + beta * pb
-        rz_old = rz_new
+        pa = za.copy()
+        pb = zb.copy()
+        rz_old = float(np.sum(ra * za)) + float(np.sum(rb * zb))
+        if not np.isfinite(rz_old) or rz_old <= 0.0:
+            return xa, xb, res_max <= eff_tol, 1, res_max
 
-    if not converged:
-        axa_t, axb_t = matvec_pair(xa, xb)
-        res_true = max_abs_pair(rhs_a - axa_t, rhs_b - axb_t)
-        converged = res_true <= tol
-    return xa, xb, converged, iters, res_true
+        converged = False
+        iters = 0
+        res_true = res_max
+
+        for it in range(1, max_iter + 1):
+            iters = it
+            apa, apb = matvec_pair(pa, pb)
+            p_ap = float(np.sum(pa * apa)) + float(np.sum(pb * apb))
+            if not np.isfinite(p_ap) or p_ap <= 0.0:
+                return _solve_gmres_fallback()
+            alpha = rz_old / p_ap
+            xa = xa + alpha * pa
+            xb = xb + alpha * pb
+            ra = ra - alpha * apa
+            rb = rb - alpha * apb
+            res_max = max_abs_pair(ra, rb)
+            if res_max <= eff_tol:
+                axa_t, axb_t = matvec_pair(xa, xb)
+                ra_t = rhs_a - axa_t
+                rb_t = rhs_b - axb_t
+                res_true = max_abs_pair(ra_t, rb_t)
+                if res_true <= eff_tol:
+                    converged = True
+                    break
+                ra, rb = ra_t, rb_t
+                za = inv_diag_a * ra
+                zb = inv_diag_b * rb
+                pa = za.copy()
+                pb = zb.copy()
+                rz_old = float(np.sum(ra * za)) + float(np.sum(rb * zb))
+                if not np.isfinite(rz_old) or rz_old <= 0.0:
+                    break
+                continue
+            za = inv_diag_a * ra
+            zb = inv_diag_b * rb
+            rz_new = float(np.sum(ra * za)) + float(np.sum(rb * zb))
+            if not np.isfinite(rz_new) or rz_new <= 0.0:
+                break
+            beta = rz_new / rz_old
+            pa = za + beta * pa
+            pb = zb + beta * pb
+            rz_old = rz_new
+
+        if not converged:
+            axa_t, axb_t = matvec_pair(xa, xb)
+            res_true = max_abs_pair(rhs_a - axa_t, rhs_b - axb_t)
+            converged = res_true <= eff_tol
+        return xa, xb, converged, iters, res_true
 
 
 def _build_rhf_2e_densities(
@@ -1899,10 +2041,12 @@ def run_rhf_gradient(
     rhf_result: RHFResult | None = None,
     integrals: RIIntegrals | None = None,
     rhf_config: RHFConfig | None = None,
+    grad_config: RHFGradientConfig | None = None,
     point_charges: PointChargeField | None = None,
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    backend: GradBackend = "auto",
 ) -> RHFGradientResult:
     """Compute the analytical float64 nuclear gradient for closed-shell RI-RHF.
 
@@ -1919,6 +2063,8 @@ def run_rhf_gradient(
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``) so Pulay stationarity
             holds cleanly.
+        grad_config: Optional `RHFGradientConfig` selecting the execution
+            backend.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding. When provided, returns both QM nuclear and
             MM point-charge gradients.
@@ -1928,6 +2074,8 @@ def run_rhf_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Frozen `RHFGradientResult` with total gradient, forces, energy,
@@ -1938,6 +2086,8 @@ def run_rhf_gradient(
         ValueError: If inputs are invalid, ``system`` is open-shell,
             ``point_charges`` conflicts with ``integrals``, ``rhf_result`` is
             unconverged or mismatched, or SCF fails to converge.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -1945,9 +2095,16 @@ def run_rhf_gradient(
     if rhf_config is not None and not isinstance(rhf_config, RHFConfig):
         msg = f"rhf_config must be an RHFConfig or None, got {type(rhf_config).__name__}"
         raise ValueError(msg)
+    if grad_config is not None and not isinstance(grad_config, RHFGradientConfig):
+        msg = f"grad_config must be an RHFGradientConfig or None, got {type(grad_config).__name__}"
+        raise ValueError(msg)
     if integrals is not None and not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals or None, got {type(integrals).__name__}"
         raise ValueError(msg)
+    backend_req = _merge_grad_backend_request(
+        backend,
+        None if grad_config is None else grad_config.backend,
+    )
     pc_field = _validate_point_charges_for_integrals(point_charges, integrals)
 
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
@@ -1956,6 +2113,15 @@ def run_rhf_gradient(
         aux_basis=aux_basis,
         aux_basis_mp2=None,
         spherical=spherical,
+    )
+    resolved_backend = resolve_grad_backend(
+        backend_req,
+        n_ao=orb_basis.n_ao,
+        n_aux=scf_aux.n_ao,
+    )
+    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
+    eri_precision_eff: Literal["fp64", "fp32"] = (
+        "fp32" if resolved_backend == "metal" else "fp64"
     )
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -1977,7 +2143,13 @@ def run_rhf_gradient(
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
-        eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        eri_3c_scf_raw = compute_eri_3c_for_grad(
+            orb_basis,
+            scf_aux,
+            pair_screen_tol=screen_tol,
+            precision=eri_precision_eff,
+            backend=eri_backend_eff,
+        )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -1990,7 +2162,11 @@ def run_rhf_gradient(
                 system.atomic_numbers, system.positions_bohr, orb_basis
             )
             if pc_field is not None and pc_field.n_charges > 0:
-                nuclear = nuclear + compute_point_charge_attraction(pc_field, orb_basis)
+                nuclear = nuclear + compute_point_charge_attraction(
+                    pc_field,
+                    orb_basis,
+                    backend=resolved_backend,
+                )
             ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
                 overlap_exact,
                 kinetic,
@@ -2029,11 +2205,17 @@ def run_rhf_gradient(
             lindep=lindep_val,
             screen_tol=screen_tol,
             name="b_tensor",
+            eri_backend=eri_backend_eff,
+            eri_precision=eri_precision_eff,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
-            eri_3c_scf_raw = compute_eri_3c_tensor(
-                orb_basis, scf_aux, pair_screen_tol=screen_tol
+            eri_3c_scf_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
             )
         if rhf_result is None:
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
@@ -2082,7 +2264,11 @@ def run_rhf_gradient(
     if pc_field is not None:
         g_nuc_mm_qm, g_nuc_mm_mm = nuclear_mm_repulsion_gradients(system, pc_field)
         g_el_mm_qm, g_el_mm_mm = contract_point_charge_gradients(
-            system, orb_basis, pc_field, d_hf
+            system,
+            orb_basis,
+            pc_field,
+            d_hf,
+            backend=resolved_backend,
         )
         g_nuc = g_nuc + g_nuc_mm_qm
         g_1e = g_1e + g_el_mm_qm
@@ -2095,6 +2281,7 @@ def run_rhf_gradient(
         gamma_3c,
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
+        backend=resolved_backend,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c, n_atoms=system.n_atoms)
     total_grad = g_nuc + g_1e + g_2e
 
@@ -2125,6 +2312,7 @@ def run_rimp2_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    backend: GradBackend = "auto",
 ) -> RIMP2GradientResult:
     """Compute the analytical float64 nuclear gradient for closed-shell RI-MP2.
 
@@ -2147,7 +2335,7 @@ def run_rimp2_gradient(
         mp2_config: Optional `RIMP2Config` supplying ``frozen_core`` or
             ``n_frozen``.
         grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
-            Z-vector tolerance and iteration limit.
+            Z-vector tolerance, iteration limit, and backend.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
@@ -2156,6 +2344,8 @@ def run_rimp2_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Frozen `RIMP2GradientResult` with total gradient, forces, RHF and MP2
@@ -2167,6 +2357,8 @@ def run_rimp2_gradient(
             ``point_charges`` conflicts with ``integrals``, frozen-core
             configuration is invalid, orbitals are degenerate across the
             frozen/active or HOMO/LUMO gap, or SCF fails to converge.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -2190,6 +2382,7 @@ def run_rimp2_gradient(
 
     m_cfg = RIMP2Config() if mp2_config is None else mp2_config
     g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
+    backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
 
     orb_basis, scf_aux, mp2_aux_opt = _resolve_bases_for_gradient(
         system,
@@ -2206,6 +2399,15 @@ def run_rimp2_gradient(
         raise ValueError(msg)
     split_aux = mp2_aux_opt is not None and mp2_aux_opt.shells != scf_aux.shells
     mp2_aux = mp2_aux_opt if split_aux and mp2_aux_opt is not None else scf_aux
+    resolved_backend = resolve_grad_backend(
+        backend_req,
+        n_ao=orb_basis.n_ao,
+        n_aux=max(scf_aux.n_ao, mp2_aux.n_ao),
+    )
+    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
+    eri_precision_eff: Literal["fp64", "fp32"] = (
+        "fp32" if resolved_backend == "metal" else "fp64"
+    )
 
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -2228,7 +2430,13 @@ def run_rimp2_gradient(
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
-        eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        eri_3c_scf_raw = compute_eri_3c_for_grad(
+            orb_basis,
+            scf_aux,
+            pair_screen_tol=screen_tol,
+            precision=eri_precision_eff,
+            backend=eri_backend_eff,
+        )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -2241,7 +2449,11 @@ def run_rimp2_gradient(
                 system.atomic_numbers, system.positions_bohr, orb_basis
             )
             if pc_field is not None and pc_field.n_charges > 0:
-                nuclear = nuclear + compute_point_charge_attraction(pc_field, orb_basis)
+                nuclear = nuclear + compute_point_charge_attraction(
+                    pc_field,
+                    orb_basis,
+                    backend=resolved_backend,
+                )
             ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
                 overlap_exact,
                 kinetic,
@@ -2280,11 +2492,17 @@ def run_rimp2_gradient(
             lindep=lindep_val,
             screen_tol=screen_tol,
             name="b_tensor",
+            eri_backend=eri_backend_eff,
+            eri_precision=eri_precision_eff,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
-            eri_3c_scf_raw = compute_eri_3c_tensor(
-                orb_basis, scf_aux, pair_screen_tol=screen_tol
+            eri_3c_scf_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
             )
         if rhf_result is None:
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
@@ -2345,7 +2563,11 @@ def run_rimp2_gradient(
     if pc_field is not None:
         g_nuc_mm_qm, g_nuc_mm_mm = nuclear_mm_repulsion_gradients(system, pc_field)
         g_el_mm_qm, g_el_mm_mm = contract_point_charge_gradients(
-            system, orb_basis, pc_field, d_hf
+            system,
+            orb_basis,
+            pc_field,
+            d_hf,
+            backend=resolved_backend,
         )
         g_nuc = g_nuc + g_nuc_mm_qm
         g_1e_rhf = g_1e_rhf + g_el_mm_qm
@@ -2357,6 +2579,7 @@ def run_rimp2_gradient(
         gamma_3c_rhf,
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
+        backend=resolved_backend,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_rhf, n_atoms=system.n_atoms)
     del gamma_3c_rhf, gamma_2c_rhf
     rhf_grad = g_nuc + g_1e_rhf + g_2e_rhf
@@ -2410,15 +2633,25 @@ def run_rimp2_gradient(
                 lindep=lindep_val,
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
+                eri_backend=eri_backend_eff,
+                eri_precision=eri_precision_eff,
             )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
-                eri_3c_mp2_raw = compute_eri_3c_tensor(
-                    orb_basis, mp2_aux, pair_screen_tol=screen_tol
+                eri_3c_mp2_raw = compute_eri_3c_for_grad(
+                    orb_basis,
+                    mp2_aux,
+                    pair_screen_tol=screen_tol,
+                    precision=eri_precision_eff,
+                    backend=eri_backend_eff,
                 )
         else:
-            eri_3c_mp2_raw = compute_eri_3c_tensor(
-                orb_basis, mp2_aux, pair_screen_tol=screen_tol
+            eri_3c_mp2_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                mp2_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
             )
             factor_mp2, b_mp2 = _build_b_from_factor(
                 j2c_mp2_sym,
@@ -2437,13 +2670,21 @@ def run_rimp2_gradient(
                 lindep=lindep_val,
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
+                eri_backend=eri_backend_eff,
+                eri_precision=eri_precision_eff,
             )
             b_mp2 = integrals.b_tensor_mp2
             eri_3c_mp2_raw = (
                 eri_3c_scf_raw
                 if eri_3c_scf_raw is not None
                 else (
-                    compute_eri_3c_tensor(orb_basis, mp2_aux, pair_screen_tol=screen_tol)
+                    compute_eri_3c_for_grad(
+                        orb_basis,
+                        mp2_aux,
+                        pair_screen_tol=screen_tol,
+                        precision=eri_precision_eff,
+                        backend=eri_backend_eff,
+                    )
                     if factor_mp2.has_dropped
                     else None
                 )
@@ -2543,28 +2784,47 @@ def run_rimp2_gradient(
     p2_unrel_ao = c_mo @ p2_mo @ c_mo.T
     p2_unrel_ao = 0.5 * p2_unrel_ao + 0.5 * p2_unrel_ao.T
 
-    # Build virtual-occupied Lagrangian L_{a, m} for m in all_occ = frz U act.
-    g_p2_unrel_ao = _ri_jk_response(b_scf, p2_unrel_ao)
-    lag_vo = 4.0 * (c_vir.T @ g_p2_unrel_ao @ c_occ) - y_mo_vir[:n_occ, :].T
-    lag_vo[:, n_frozen:n_occ] += x_mo_act[n_occ:n_mo, :]
+    # Build virtual-occupied Lagrangian L_{a, m}, solve CPHF Z-vector, and build W^(2).
+    with ExitStack() as cphf_stack:
+        cphf_op = (
+            cphf_stack.enter_context(ClosedShellCPHFMetalOperator(b_scf))
+            if resolved_backend == "metal"
+            else None
+        )
+        g_p2_unrel_ao = _ri_jk_response(
+            b_scf,
+            p2_unrel_ao,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
+        lag_vo = 4.0 * (c_vir.T @ g_p2_unrel_ao @ c_occ) - y_mo_vir[:n_occ, :].T
+        lag_vo[:, n_frozen:n_occ] += x_mo_act[n_occ:n_mo, :]
 
-    # Solve CPHF / Z-vector equation H_CPHF Z = -L_vo.
-    z_vo, cphf_converged, cphf_iters, cphf_res = _solve_cphf_zvector(
-        b_scf,
-        c_occ,
-        c_vir,
-        eps_occ,
-        eps_vir,
-        lag_vo,
-        tol=g_cfg.cphf_tol,
-        max_iter=g_cfg.cphf_max_iter,
-    )
+        z_vo, cphf_converged, cphf_iters, cphf_res = _solve_cphf_zvector(
+            b_scf,
+            c_occ,
+            c_vir,
+            eps_occ,
+            eps_vir,
+            lag_vo,
+            tol=g_cfg.cphf_tol,
+            max_iter=g_cfg.cphf_max_iter,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
 
-    # Complete relaxed MO 1-RDM P^(2, rel): add P_{a, m} = P_{m, a} = +0.5 * Z_{a, m}.
-    p2_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
-    p2_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
-    p_rel_ao = c_mo @ p2_mo @ c_mo.T
-    p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
+        # Complete relaxed MO 1-RDM P^(2, rel): add P_{a, m} = P_{m, a} = +0.5 * Z_{a, m}.
+        p2_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
+        p2_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
+        p_rel_ao = c_mo @ p2_mo @ c_mo.T
+        p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
+
+        g_p_rel_ao = _ri_jk_response(
+            b_scf,
+            p_rel_ao,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
 
     # Build MP2 energy-weighted density matrix W^(2) in MO basis.
     w2_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
@@ -2584,7 +2844,6 @@ def run_rimp2_gradient(
     w2_mo[n_occ:n_mo, :n_occ] = w_vo
     w2_mo[:n_occ, n_occ:n_mo] = w_vo.T
     # 5. Full occ-occ (including frz-frz, frz-act, act-act) Fock-response term.
-    g_p_rel_ao = _ri_jk_response(b_scf, p_rel_ao)
     w_oo_resp = 2.0 * (c_occ.T @ g_p_rel_ao @ c_occ)
     w2_mo[:n_occ, :n_occ] += 0.5 * w_oo_resp + 0.5 * w_oo_resp.T
 
@@ -2661,7 +2920,11 @@ def run_rimp2_gradient(
     mm_grad: np.ndarray | None = mm_grad_scf
     if pc_field is not None:
         g_el_mm_qm_mp2, g_el_mm_mm_mp2 = contract_point_charge_gradients(
-            system, orb_basis, pc_field, p_rel_ao
+            system,
+            orb_basis,
+            pc_field,
+            p_rel_ao,
+            backend=resolved_backend,
         )
         g_1e_mp2 = g_1e_mp2 + g_el_mm_qm_mp2
         assert mm_grad is not None
@@ -2675,6 +2938,7 @@ def run_rimp2_gradient(
                 gamma_3c_scf_mp2,
                 pair_screen_tol=screen_tol,
                 n_atoms=system.n_atoms,
+                backend=resolved_backend,
             )
             - contract_eri_2c_gradient(scf_aux, gamma_2c_scf_mp2, n_atoms=system.n_atoms)
             + contract_eri_3c_gradient(
@@ -2683,6 +2947,7 @@ def run_rimp2_gradient(
                 gamma_3c_mp2,
                 pair_screen_tol=screen_tol,
                 n_atoms=system.n_atoms,
+                backend=resolved_backend,
             )
             - contract_eri_2c_gradient(mp2_aux, gamma_2c_mp2, n_atoms=system.n_atoms)
         )
@@ -2696,6 +2961,7 @@ def run_rimp2_gradient(
             gamma_3c_scf_mp2,
             pair_screen_tol=screen_tol,
             n_atoms=system.n_atoms,
+            backend=resolved_backend,
         ) - contract_eri_2c_gradient(
             scf_aux,
             gamma_2c_scf_mp2,
@@ -2730,10 +2996,12 @@ def run_uhf_gradient(
     uhf_result: UHFResult | None = None,
     integrals: RIIntegrals | None = None,
     uhf_config: UHFConfig | None = None,
+    grad_config: UHFGradientConfig | None = None,
     point_charges: PointChargeField | None = None,
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    backend: GradBackend = "auto",
 ) -> UHFGradientResult:
     """Compute the analytical float64 nuclear gradient for open-shell RI-UHF.
 
@@ -2754,6 +3022,8 @@ def run_uhf_gradient(
         uhf_config: Optional `UHFConfig` used when ``uhf_result`` is omitted.
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
+        grad_config: Optional `UHFGradientConfig` selecting the execution
+            backend.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
@@ -2762,6 +3032,8 @@ def run_uhf_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Frozen `UHFGradientResult` with total gradient, forces, energy,
@@ -2772,6 +3044,8 @@ def run_uhf_gradient(
         ValueError: If inputs are invalid, ``point_charges`` conflicts with
             ``integrals``, ``uhf_result`` is unconverged or mismatched, or SCF
             fails to converge.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -2779,9 +3053,16 @@ def run_uhf_gradient(
     if uhf_config is not None and not isinstance(uhf_config, UHFConfig):
         msg = f"uhf_config must be a UHFConfig or None, got {type(uhf_config).__name__}"
         raise ValueError(msg)
+    if grad_config is not None and not isinstance(grad_config, UHFGradientConfig):
+        msg = f"grad_config must be a UHFGradientConfig or None, got {type(grad_config).__name__}"
+        raise ValueError(msg)
     if integrals is not None and not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals or None, got {type(integrals).__name__}"
         raise ValueError(msg)
+    backend_req = _merge_grad_backend_request(
+        backend,
+        None if grad_config is None else grad_config.backend,
+    )
     pc_field = _validate_point_charges_for_integrals(point_charges, integrals)
 
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
@@ -2791,6 +3072,15 @@ def run_uhf_gradient(
         aux_basis_mp2=None,
         spherical=spherical,
         allow_open_shell=True,
+    )
+    resolved_backend = resolve_grad_backend(
+        backend_req,
+        n_ao=orb_basis.n_ao,
+        n_aux=scf_aux.n_ao,
+    )
+    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
+    eri_precision_eff: Literal["fp64", "fp32"] = (
+        "fp32" if resolved_backend == "metal" else "fp64"
     )
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -2812,7 +3102,13 @@ def run_uhf_gradient(
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
-        eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        eri_3c_scf_raw = compute_eri_3c_for_grad(
+            orb_basis,
+            scf_aux,
+            pair_screen_tol=screen_tol,
+            precision=eri_precision_eff,
+            backend=eri_backend_eff,
+        )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -2825,7 +3121,11 @@ def run_uhf_gradient(
                 system.atomic_numbers, system.positions_bohr, orb_basis
             )
             if pc_field is not None and pc_field.n_charges > 0:
-                nuclear = nuclear + compute_point_charge_attraction(pc_field, orb_basis)
+                nuclear = nuclear + compute_point_charge_attraction(
+                    pc_field,
+                    orb_basis,
+                    backend=resolved_backend,
+                )
             ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
                 overlap_exact,
                 kinetic,
@@ -2864,11 +3164,17 @@ def run_uhf_gradient(
             lindep=lindep_val,
             screen_tol=screen_tol,
             name="b_tensor",
+            eri_backend=eri_backend_eff,
+            eri_precision=eri_precision_eff,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
-            eri_3c_scf_raw = compute_eri_3c_tensor(
-                orb_basis, scf_aux, pair_screen_tol=screen_tol
+            eri_3c_scf_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
             )
         if uhf_result is None:
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
@@ -2933,7 +3239,11 @@ def run_uhf_gradient(
     if pc_field is not None:
         g_nuc_mm_qm, g_nuc_mm_mm = nuclear_mm_repulsion_gradients(system, pc_field)
         g_el_mm_qm, g_el_mm_mm = contract_point_charge_gradients(
-            system, orb_basis, pc_field, d_tot
+            system,
+            orb_basis,
+            pc_field,
+            d_tot,
+            backend=resolved_backend,
         )
         g_nuc = g_nuc + g_nuc_mm_qm
         g_1e = g_1e + g_el_mm_qm
@@ -2946,6 +3256,7 @@ def run_uhf_gradient(
         gamma_3c,
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
+        backend=resolved_backend,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c, n_atoms=system.n_atoms)
     total_grad = g_nuc + g_1e + g_2e
 
@@ -2977,6 +3288,7 @@ def run_riump2_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    backend: GradBackend = "auto",
 ) -> RIUMP2GradientResult:
     """Compute the analytical float64 nuclear gradient for open-shell RI-UMP2.
 
@@ -3000,7 +3312,8 @@ def run_riump2_gradient(
         ump2_config: Optional `RIUMP2Config` supplying ``frozen_core`` or
             ``n_frozen``.
         grad_config: Optional `RIUMP2GradientConfig` controlling the coupled
-            spin-separated CPHF Z-vector tolerance and iteration limit.
+            spin-separated CPHF Z-vector tolerance, iteration limit, and
+            backend.
         point_charges: Optional classical `PointChargeField` for QM/MM
             electrostatic embedding.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
@@ -3009,6 +3322,8 @@ def run_riump2_gradient(
             Defaults to ``1e-12``.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives. Defaults to ``1e-15``.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Frozen `RIUMP2GradientResult` with total gradient, forces, UHF and MP2
@@ -3020,6 +3335,8 @@ def run_riump2_gradient(
             ``integrals``, frozen-core configuration is invalid, orbitals are
             degenerate across frozen/active or HOMO/LUMO gaps, or SCF fails to
             converge.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     lindep_val = _validate_nonneg_real(lindep, "lindep")
@@ -3043,6 +3360,7 @@ def run_riump2_gradient(
 
     m_cfg = RIUMP2Config() if ump2_config is None else ump2_config
     g_cfg = RIUMP2GradientConfig() if grad_config is None else grad_config
+    backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
 
     orb_basis, scf_aux, mp2_aux_opt = _resolve_bases_for_gradient(
         system,
@@ -3060,6 +3378,15 @@ def run_riump2_gradient(
         raise ValueError(msg)
     split_aux = mp2_aux_opt is not None and mp2_aux_opt.shells != scf_aux.shells
     mp2_aux = mp2_aux_opt if split_aux and mp2_aux_opt is not None else scf_aux
+    resolved_backend = resolve_grad_backend(
+        backend_req,
+        n_ao=orb_basis.n_ao,
+        n_aux=max(scf_aux.n_ao, mp2_aux.n_ao),
+    )
+    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
+    eri_precision_eff: Literal["fp64", "fp32"] = (
+        "fp32" if resolved_backend == "metal" else "fp64"
+    )
 
     expected_e_nuc = _expected_nuclear_repulsion(system, pc_field)
     overlap_exact = compute_overlap_matrix(orb_basis)
@@ -3081,7 +3408,13 @@ def run_riump2_gradient(
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
-        eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        eri_3c_scf_raw = compute_eri_3c_for_grad(
+            orb_basis,
+            scf_aux,
+            pair_screen_tol=screen_tol,
+            precision=eri_precision_eff,
+            backend=eri_backend_eff,
+        )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -3094,7 +3427,11 @@ def run_riump2_gradient(
                 system.atomic_numbers, system.positions_bohr, orb_basis
             )
             if pc_field is not None and pc_field.n_charges > 0:
-                nuclear = nuclear + compute_point_charge_attraction(pc_field, orb_basis)
+                nuclear = nuclear + compute_point_charge_attraction(
+                    pc_field,
+                    orb_basis,
+                    backend=resolved_backend,
+                )
             ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
                 overlap_exact,
                 kinetic,
@@ -3133,11 +3470,17 @@ def run_riump2_gradient(
             lindep=lindep_val,
             screen_tol=screen_tol,
             name="b_tensor",
+            eri_backend=eri_backend_eff,
+            eri_precision=eri_precision_eff,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
-            eri_3c_scf_raw = compute_eri_3c_tensor(
-                orb_basis, scf_aux, pair_screen_tol=screen_tol
+            eri_3c_scf_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
             )
         if uhf_result is None:
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
@@ -3251,7 +3594,11 @@ def run_riump2_gradient(
     if pc_field is not None:
         g_nuc_mm_qm, g_nuc_mm_mm = nuclear_mm_repulsion_gradients(system, pc_field)
         g_el_mm_qm, g_el_mm_mm = contract_point_charge_gradients(
-            system, orb_basis, pc_field, d_tot
+            system,
+            orb_basis,
+            pc_field,
+            d_tot,
+            backend=resolved_backend,
         )
         g_nuc = g_nuc + g_nuc_mm_qm
         g_1e_uhf = g_1e_uhf + g_el_mm_qm
@@ -3263,6 +3610,7 @@ def run_riump2_gradient(
         gamma_3c_uhf,
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
+        backend=resolved_backend,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_uhf, n_atoms=system.n_atoms)
     del gamma_3c_uhf, gamma_2c_uhf
     uhf_grad = g_nuc + g_1e_uhf + g_2e_uhf
@@ -3347,15 +3695,25 @@ def run_riump2_gradient(
                 lindep=lindep_val,
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
+                eri_backend=eri_backend_eff,
+                eri_precision=eri_precision_eff,
             )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
-                eri_3c_mp2_raw = compute_eri_3c_tensor(
-                    orb_basis, mp2_aux, pair_screen_tol=screen_tol
+                eri_3c_mp2_raw = compute_eri_3c_for_grad(
+                    orb_basis,
+                    mp2_aux,
+                    pair_screen_tol=screen_tol,
+                    precision=eri_precision_eff,
+                    backend=eri_backend_eff,
                 )
         else:
-            eri_3c_mp2_raw = compute_eri_3c_tensor(
-                orb_basis, mp2_aux, pair_screen_tol=screen_tol
+            eri_3c_mp2_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                mp2_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
             )
             factor_mp2, b_mp2 = _build_b_from_factor(
                 j2c_mp2_sym,
@@ -3374,13 +3732,21 @@ def run_riump2_gradient(
                 lindep=lindep_val,
                 screen_tol=screen_tol,
                 name="b_tensor_mp2",
+                eri_backend=eri_backend_eff,
+                eri_precision=eri_precision_eff,
             )
             b_mp2 = integrals.b_tensor_mp2
             eri_3c_mp2_raw = (
                 eri_3c_scf_raw
                 if eri_3c_scf_raw is not None
                 else (
-                    compute_eri_3c_tensor(orb_basis, mp2_aux, pair_screen_tol=screen_tol)
+                    compute_eri_3c_for_grad(
+                        orb_basis,
+                        mp2_aux,
+                        pair_screen_tol=screen_tol,
+                        precision=eri_precision_eff,
+                        backend=eri_backend_eff,
+                    )
                     if factor_mp2.has_dropped
                     else None
                 )
@@ -3596,50 +3962,70 @@ def run_riump2_gradient(
     p2_unrel_b_ao = c_b @ p2_mo_b @ c_b.T
     p2_unrel_b_ao = 0.5 * p2_unrel_b_ao + 0.5 * p2_unrel_b_ao.T
 
-    # Build spin-separated virtual-occupied Lagrangians L_vo_a and L_vo_b.
-    g_unrel_a, g_unrel_b = _ri_uhf_jk_response(b_scf, p2_unrel_a_ao, p2_unrel_b_ao)
-    lag_vo_a = np.zeros((n_va, n_alpha), dtype=np.float64)
-    if n_va > 0 and n_alpha > 0:
-        lag_vo_a = 2.0 * (c_vir_a.T @ g_unrel_a @ c_occ_a) - y_mo_vir_a[:n_alpha, :].T
-        if n_oa > 0:
-            lag_vo_a[:, n_frozen:n_alpha] += x_mo_act_a[n_alpha:n_mo, :]
-    lag_vo_b = np.zeros((n_vb, n_beta), dtype=np.float64)
-    if n_vb > 0 and n_beta > 0:
-        lag_vo_b = 2.0 * (c_vir_b.T @ g_unrel_b @ c_occ_b) - y_mo_vir_b[:n_beta, :].T
-        if n_ob > 0:
-            lag_vo_b[:, n_frozen:n_beta] += x_mo_act_b[n_beta:n_mo, :]
+    # Build spin-separated virtual-occupied Lagrangians, solve CPHF, and compute response.
+    with ExitStack() as cphf_stack:
+        cphf_op = (
+            cphf_stack.enter_context(OpenShellCPHFMetalOperator(b_scf))
+            if resolved_backend == "metal"
+            else None
+        )
+        g_unrel_a, g_unrel_b = _ri_uhf_jk_response(
+            b_scf,
+            p2_unrel_a_ao,
+            p2_unrel_b_ao,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
+        lag_vo_a = np.zeros((n_va, n_alpha), dtype=np.float64)
+        if n_va > 0 and n_alpha > 0:
+            lag_vo_a = 2.0 * (c_vir_a.T @ g_unrel_a @ c_occ_a) - y_mo_vir_a[:n_alpha, :].T
+            if n_oa > 0:
+                lag_vo_a[:, n_frozen:n_alpha] += x_mo_act_a[n_alpha:n_mo, :]
+        lag_vo_b = np.zeros((n_vb, n_beta), dtype=np.float64)
+        if n_vb > 0 and n_beta > 0:
+            lag_vo_b = 2.0 * (c_vir_b.T @ g_unrel_b @ c_occ_b) - y_mo_vir_b[:n_beta, :].T
+            if n_ob > 0:
+                lag_vo_b[:, n_frozen:n_beta] += x_mo_act_b[n_beta:n_mo, :]
 
-    z_vo_a, z_vo_b, cphf_converged, cphf_iters, cphf_res = _solve_uhf_cphf_zvector(
-        b_scf,
-        c_occ_a,
-        c_vir_a,
-        eps_occ_a,
-        eps_vir_a,
-        c_occ_b,
-        c_vir_b,
-        eps_occ_b,
-        eps_vir_b,
-        lag_vo_a,
-        lag_vo_b,
-        tol=g_cfg.cphf_tol,
-        max_iter=g_cfg.cphf_max_iter,
-    )
+        z_vo_a, z_vo_b, cphf_converged, cphf_iters, cphf_res = _solve_uhf_cphf_zvector(
+            b_scf,
+            c_occ_a,
+            c_vir_a,
+            eps_occ_a,
+            eps_vir_a,
+            c_occ_b,
+            c_vir_b,
+            eps_occ_b,
+            eps_vir_b,
+            lag_vo_a,
+            lag_vo_b,
+            tol=g_cfg.cphf_tol,
+            max_iter=g_cfg.cphf_max_iter,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
 
-    # Complete relaxed spin-separated 1-RDMs P_rel_a and P_rel_b.
-    if n_va > 0 and n_alpha > 0:
-        p2_mo_a[n_alpha:n_mo, :n_alpha] = 0.5 * z_vo_a
-        p2_mo_a[:n_alpha, n_alpha:n_mo] = 0.5 * z_vo_a.T
-    if n_vb > 0 and n_beta > 0:
-        p2_mo_b[n_beta:n_mo, :n_beta] = 0.5 * z_vo_b
-        p2_mo_b[:n_beta, n_beta:n_mo] = 0.5 * z_vo_b.T
-    p_rel_a_ao = c_a @ p2_mo_a @ c_a.T
-    p_rel_a_ao = 0.5 * p_rel_a_ao + 0.5 * p_rel_a_ao.T
-    p_rel_b_ao = c_b @ p2_mo_b @ c_b.T
-    p_rel_b_ao = 0.5 * p_rel_b_ao + 0.5 * p_rel_b_ao.T
-    p_rel_tot_ao = 0.5 * (p_rel_a_ao + p_rel_b_ao) + 0.5 * (p_rel_a_ao + p_rel_b_ao).T
+        # Complete relaxed spin-separated 1-RDMs P_rel_a and P_rel_b.
+        if n_va > 0 and n_alpha > 0:
+            p2_mo_a[n_alpha:n_mo, :n_alpha] = 0.5 * z_vo_a
+            p2_mo_a[:n_alpha, n_alpha:n_mo] = 0.5 * z_vo_a.T
+        if n_vb > 0 and n_beta > 0:
+            p2_mo_b[n_beta:n_mo, :n_beta] = 0.5 * z_vo_b
+            p2_mo_b[:n_beta, n_beta:n_mo] = 0.5 * z_vo_b.T
+        p_rel_a_ao = c_a @ p2_mo_a @ c_a.T
+        p_rel_a_ao = 0.5 * p_rel_a_ao + 0.5 * p_rel_a_ao.T
+        p_rel_b_ao = c_b @ p2_mo_b @ c_b.T
+        p_rel_b_ao = 0.5 * p_rel_b_ao + 0.5 * p_rel_b_ao.T
+        p_rel_tot_ao = 0.5 * (p_rel_a_ao + p_rel_b_ao) + 0.5 * (p_rel_a_ao + p_rel_b_ao).T
 
-    # Build spin-separated MP2 energy-weighted density matrices W^(2)_a and W^(2)_b.
-    g_p_rel_a_ao, g_p_rel_b_ao = _ri_uhf_jk_response(b_scf, p_rel_a_ao, p_rel_b_ao)
+        # Build spin-separated MP2 energy-weighted density matrices W^(2)_a and W^(2)_b.
+        g_p_rel_a_ao, g_p_rel_b_ao = _ri_uhf_jk_response(
+            b_scf,
+            p_rel_a_ao,
+            p_rel_b_ao,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
 
     w2_mo_a = np.zeros((n_mo, n_mo), dtype=np.float64)
     if n_oa > 0:
@@ -3782,7 +4168,11 @@ def run_riump2_gradient(
     mm_grad: np.ndarray | None = mm_grad_scf
     if pc_field is not None:
         g_el_mm_qm_mp2, g_el_mm_mm_mp2 = contract_point_charge_gradients(
-            system, orb_basis, pc_field, p_rel_tot_ao
+            system,
+            orb_basis,
+            pc_field,
+            p_rel_tot_ao,
+            backend=resolved_backend,
         )
         g_1e_mp2 = g_1e_mp2 + g_el_mm_qm_mp2
         assert mm_grad is not None
@@ -3796,6 +4186,7 @@ def run_riump2_gradient(
                 gamma_3c_scf_mp2,
                 pair_screen_tol=screen_tol,
                 n_atoms=system.n_atoms,
+                backend=resolved_backend,
             )
             - contract_eri_2c_gradient(scf_aux, gamma_2c_scf_mp2, n_atoms=system.n_atoms)
             + contract_eri_3c_gradient(
@@ -3804,6 +4195,7 @@ def run_riump2_gradient(
                 gamma_3c_mp2,
                 pair_screen_tol=screen_tol,
                 n_atoms=system.n_atoms,
+                backend=resolved_backend,
             )
             - contract_eri_2c_gradient(mp2_aux, gamma_2c_mp2, n_atoms=system.n_atoms)
         )
@@ -3817,6 +4209,7 @@ def run_riump2_gradient(
             gamma_3c_scf_mp2,
             pair_screen_tol=screen_tol,
             n_atoms=system.n_atoms,
+            backend=resolved_backend,
         ) - contract_eri_2c_gradient(
             scf_aux,
             gamma_2c_scf_mp2,
@@ -3908,10 +4301,17 @@ class QCForceTerm:
         mp2_config: RIMP2Config | None = None,
         uhf_config: UHFConfig | None = None,
         ump2_config: RIUMP2Config | None = None,
-        grad_config: RIMP2GradientConfig | RIUMP2GradientConfig | None = None,
+        grad_config: (
+            RHFGradientConfig
+            | RIMP2GradientConfig
+            | UHFGradientConfig
+            | RIUMP2GradientConfig
+            | None
+        ) = None,
         point_charges: PointChargeField | None = None,
         lindep: float = 1e-12,
         pair_screen_tol: float = 1e-15,
+        backend: GradBackend = "auto",
         name: str = "qc",
     ) -> None:
         """Configure a quantum chemistry `ForceTerm` for isolated molecules.
@@ -3941,18 +4341,23 @@ class QCForceTerm:
             mp2_config: Optional `RIMP2Config` (for closed-shell frozen core).
             uhf_config: Optional `UHFConfig` overriding open-shell defaults.
             ump2_config: Optional `RIUMP2Config` (for open-shell frozen core).
-            grad_config: Optional `RIMP2GradientConfig` or
-                `RIUMP2GradientConfig` for the CPHF solver.
+            grad_config: Optional gradient configuration matching ``method``
+                (`RHFGradientConfig`, `UHFGradientConfig`,
+                `RIMP2GradientConfig`, or `RIUMP2GradientConfig`).
             point_charges: Optional default `PointChargeField` for QM/MM
                 electrostatic embedding.
             lindep: Auxiliary metric eigenvalue threshold. Defaults to ``1e-12``.
             pair_screen_tol: Three-center pair screening threshold. Defaults to
                 ``1e-15``.
+            backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
+                or ``"metal"``. Defaults to ``"auto"``.
             name: Force-term label for diagnostics. Defaults to ``"qc"``.
 
         Raises:
             ValueError: If any chemical, basis, unit, embedding, or solver
                 parameter is invalid.
+            RuntimeError: If ``backend="metal"`` is requested without an
+                available Apple Silicon Metal GPU.
         """
 
         if not isinstance(basis, str):
@@ -3992,11 +4397,12 @@ class QCForceTerm:
             msg = f"ump2_config must be an RIUMP2Config or None, got {type(ump2_config).__name__}"
             raise ValueError(msg)
         if grad_config is not None and not isinstance(
-            grad_config, (RIMP2GradientConfig, RIUMP2GradientConfig)
+            grad_config,
+            (RHFGradientConfig, RIMP2GradientConfig, UHFGradientConfig, RIUMP2GradientConfig),
         ):
             msg = (
-                "grad_config must be an RIMP2GradientConfig, RIUMP2GradientConfig, "
-                f"or None, got {type(grad_config).__name__}"
+                "grad_config must be a gradient config dataclass or None, "
+                f"got {type(grad_config).__name__}"
             )
             raise ValueError(msg)
         if point_charges is not None and not isinstance(point_charges, PointChargeField):
@@ -4026,8 +4432,23 @@ class QCForceTerm:
         if not is_mp2 and ump2_config is not None:
             msg = f"ump2_config cannot be specified when method={method!r}"
             raise ValueError(msg)
-        if not is_mp2 and grad_config is not None:
-            msg = f"grad_config cannot be specified when method={method!r}"
+        if method_norm == "rhf" and grad_config is not None and not isinstance(
+            grad_config, RHFGradientConfig
+        ):
+            msg = f"grad_config must be RHFGradientConfig or None when method={method!r}"
+            raise ValueError(msg)
+        if method_norm == "uhf" and grad_config is not None and not isinstance(
+            grad_config, UHFGradientConfig
+        ):
+            msg = f"grad_config must be UHFGradientConfig or None when method={method!r}"
+            raise ValueError(msg)
+        if is_mp2 and grad_config is not None and not isinstance(
+            grad_config, (RIMP2GradientConfig, RIUMP2GradientConfig)
+        ):
+            msg = (
+                "grad_config must be RIMP2GradientConfig, RIUMP2GradientConfig, "
+                f"or None when method={method!r}"
+            )
             raise ValueError(msg)
         if is_open_shell and rhf_config is not None:
             msg = "rhf_config cannot be used with open-shell methods, pass uhf_config"
@@ -4041,6 +4462,14 @@ class QCForceTerm:
         if not is_open_shell and ump2_config is not None:
             msg = "ump2_config cannot be used with closed-shell methods, pass mp2_config"
             raise ValueError(msg)
+
+        backend_req = _merge_grad_backend_request(
+            backend,
+            None if grad_config is None else grad_config.backend,
+        )
+        if backend_req == "metal" and not mx.metal.is_available():
+            msg = "Metal GPU gradient backend requires Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
 
         # Validate elements, charge, spin, and basis coverage upfront on a dummy line geometry.
         if isinstance(symbols_or_numbers, (str, bytes)):
@@ -4097,6 +4526,7 @@ class QCForceTerm:
         self.point_charges = point_charges
         self.lindep = lindep_val
         self.pair_screen_tol = screen_tol
+        self.backend: GradBackend = backend_req
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
 
@@ -4125,7 +4555,8 @@ class QCForceTerm:
         Raises:
             ValueError: If ``cell is not None``, ``positions`` or
                 ``point_charges`` are invalid, or SCF fails to converge.
-            RuntimeError: If RI-MP2 or RI-UMP2 CPHF fails to converge.
+            RuntimeError: If RI-MP2 or RI-UMP2 CPHF fails to converge, or if
+                ``backend="metal"`` is requested without a Metal GPU.
         """
 
         if cell is not None:
@@ -4159,23 +4590,28 @@ class QCForceTerm:
                 self.basis,
                 aux_basis=self.aux_basis,
                 rhf_config=self.rhf_config,
+                grad_config=RHFGradientConfig(backend=self.backend),
                 point_charges=active_pc,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                backend=self.backend,
             )
             energy_out = res_rhf.total_energy * self._energy_scale
             forces_out = res_rhf.forces * self._force_scale
             mm_forces_raw = res_rhf.mm_forces
         elif self.method == "rimp2":
-            r_gcfg = (
-                None
-                if self.grad_config is None
-                else RIMP2GradientConfig(
+            if self.grad_config is None:
+                r_gcfg = RIMP2GradientConfig(backend=self.backend)
+            else:
+                assert isinstance(
+                    self.grad_config, (RIMP2GradientConfig, RIUMP2GradientConfig)
+                )
+                r_gcfg = RIMP2GradientConfig(
                     cphf_tol=self.grad_config.cphf_tol,
                     cphf_max_iter=self.grad_config.cphf_max_iter,
+                    backend=self.backend,
                 )
-            )
             res_mp2 = run_rimp2_gradient(
                 system,
                 self.basis,
@@ -4188,6 +4624,7 @@ class QCForceTerm:
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                backend=self.backend,
             )
             if not res_mp2.cphf_converged:
                 msg = (
@@ -4204,23 +4641,28 @@ class QCForceTerm:
                 self.basis,
                 aux_basis=self.aux_basis,
                 uhf_config=self.uhf_config,
+                grad_config=UHFGradientConfig(backend=self.backend),
                 point_charges=active_pc,
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                backend=self.backend,
             )
             energy_out = res_uhf.total_energy * self._energy_scale
             forces_out = res_uhf.forces * self._force_scale
             mm_forces_raw = res_uhf.mm_forces
         else:
-            u_gcfg = (
-                None
-                if self.grad_config is None
-                else RIUMP2GradientConfig(
+            if self.grad_config is None:
+                u_gcfg = RIUMP2GradientConfig(backend=self.backend)
+            else:
+                assert isinstance(
+                    self.grad_config, (RIMP2GradientConfig, RIUMP2GradientConfig)
+                )
+                u_gcfg = RIUMP2GradientConfig(
                     cphf_tol=self.grad_config.cphf_tol,
                     cphf_max_iter=self.grad_config.cphf_max_iter,
+                    backend=self.backend,
                 )
-            )
             res_ump2 = run_riump2_gradient(
                 system,
                 self.basis,
@@ -4233,6 +4675,7 @@ class QCForceTerm:
                 spherical=self.spherical,
                 lindep=self.lindep,
                 pair_screen_tol=self.pair_screen_tol,
+                backend=self.backend,
             )
             if not res_ump2.cphf_converged:
                 msg = (

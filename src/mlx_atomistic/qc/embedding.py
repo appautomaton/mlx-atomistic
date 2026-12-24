@@ -8,6 +8,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from mlx_atomistic.qc._embedding_metal import (
+    EmbeddingBackend,
+    compute_point_charge_attraction_metal,
+    contract_point_charge_gradients_metal,
+    resolve_embedding_backend,
+)
 from mlx_atomistic.qc._gto_kernels import (
     _IGNORE_FP,
     _check_finite_array,
@@ -24,6 +30,7 @@ from mlx_atomistic.qc.molecule import (
 )
 
 __all__ = [
+    "EmbeddingBackend",
     "PointChargeField",
     "compute_point_charge_attraction",
     "contract_point_charge_gradients",
@@ -326,23 +333,30 @@ def nuclear_mm_repulsion_gradients(
 def compute_point_charge_attraction(
     field: PointChargeField,
     basis: BasisSet,
+    *,
+    backend: EmbeddingBackend = "auto",
 ) -> np.ndarray:
     """Compute the symmetric float64 AO point-charge attraction matrix ``V_mm``.
 
     Evaluates ``V_mm[mu, nu] = -sum_M q_M <mu | 1 / |r - R_M| | nu>`` using the
-    exact McMurchie-Davidson nuclear attraction kernel.
+    exact McMurchie-Davidson nuclear attraction kernel on CPU or the scaled
+    double-float Hermite Metal GPU kernel.
 
     Args:
         field: Validated classical `PointChargeField` in Bohr.
         basis: Validated orbital `BasisSet` instance.
+        backend: Execution backend, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Contiguous symmetric float64 matrix of shape ``(n_ao, n_ao)`` in
         Hartree.
 
     Raises:
-        ValueError: If ``field`` or ``basis`` has an invalid type or integral
-            evaluation produces non-finite values.
+        ValueError: If ``field``, ``basis``, or ``backend`` has an invalid
+            type or value, or integral evaluation produces non-finite values.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     if not isinstance(field, PointChargeField):
@@ -351,8 +365,11 @@ def compute_point_charge_attraction(
     if not isinstance(basis, BasisSet):
         msg = f"basis must be a BasisSet, got {type(basis).__name__}"
         raise ValueError(msg)
+    resolved = resolve_embedding_backend(backend, n_ao=basis.n_ao, n_mm=field.n_charges)
     if field.n_charges == 0:
         return np.zeros((basis.n_ao, basis.n_ao), dtype=np.float64)
+    if resolved == "metal":
+        return compute_point_charge_attraction_metal(field, basis)
     return compute_nuclear_matrix(field.charges, field.coords_bohr, basis)  # type: ignore[arg-type]
 
 
@@ -361,6 +378,8 @@ def contract_point_charge_gradients(
     basis: BasisSet,
     field: PointChargeField,
     density: np.ndarray,
+    *,
+    backend: EmbeddingBackend = "auto",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Contract electronic point-charge attraction derivatives with a density.
 
@@ -375,15 +394,20 @@ def contract_point_charge_gradients(
         basis: Validated orbital `BasisSet` bound to ``system``.
         field: Validated classical `PointChargeField` in Bohr.
         density: Symmetric AO density matrix ``P`` of shape ``(n_ao, n_ao)``.
+        backend: Execution backend, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Tuple ``(grad_qm, grad_mm)`` of contiguous float64 arrays with shapes
-        ``(n_atoms, 3)`` and ``(n_mm, 3)`` in Hartree/bohr satisfying exact
-        translational invariance ``sum(grad_qm) + sum(grad_mm) == 0``.
+        ``(n_atoms, 3)`` and ``(n_mm, 3)`` in Hartree/bohr satisfying
+        translational invariance ``sum(grad_qm) + sum(grad_mm) == 0`` to
+        float64 precision on CPU and FP32 tolerance on Metal.
 
     Raises:
         ValueError: If any argument is invalid, mismatched, or produces
             non-finite gradient values.
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     from mlx_atomistic.qc._gto_grad_kernels import (
@@ -412,11 +436,14 @@ def contract_point_charge_gradients(
         msg = f"density must have shape {(n_ao, n_ao)}, got {d_raw.shape}"
         raise ValueError(msg)
     _check_finite_array(d_raw, "density")
+    resolved = resolve_embedding_backend(backend, n_ao=n_ao, n_mm=n_mm)
 
     grad_qm = np.zeros((n_atoms, 3), dtype=np.float64)
     grad_mm = np.zeros((n_mm, 3), dtype=np.float64)
     if n_mm == 0:
         return grad_qm, grad_mm
+    if resolved == "metal":
+        return contract_point_charge_gradients_metal(system, basis, field, d_raw)
 
     d_mat = np.ascontiguousarray(0.5 * d_raw + 0.5 * d_raw.T, dtype=np.float64)
     q_mm = field.charges
