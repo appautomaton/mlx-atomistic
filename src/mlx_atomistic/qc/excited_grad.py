@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -11,33 +12,30 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.qc._grad_metal import (
+    ClosedShellCPHFMetalOperator,
+    GradBackend,
+    compute_eri_3c_for_grad,
+    resolve_grad_backend,
+)
 from mlx_atomistic.qc._gto_grad_kernels import (
-    _IGNORE_FP,
-    _NUC_GRAD_SCRATCH_CAP_BYTES,
-    _build_pair_e3d_and_grad_small,
-    _collect_ao_pair_batch_grad,
-    _expand_basis_grad,
-    _group_shell_pairs_by_l_grad,
-    _tuv_add_table_shifted,
     contract_1e_gradients,
     contract_eri_2c_gradient,
     contract_eri_3c_gradient,
     nuclear_repulsion_gradient,
 )
 from mlx_atomistic.qc._gto_kernels import (
-    _check_finite_array,
-    _coulomb_r_tensor,
-    _tuv_count,
     compute_eri_2c_matrix,
-    compute_eri_3c_tensor,
     compute_kinetic_matrix,
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
-from mlx_atomistic.qc._spherical import n_cart
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import (
+    compute_point_charge_attraction,
+    contract_point_charge_gradients,
     nuclear_mm_repulsion_energy,
+    nuclear_mm_repulsion_gradients,
 )
 from mlx_atomistic.qc.excited import (
     _HARTREE_TO_EV,
@@ -65,6 +63,7 @@ from mlx_atomistic.qc.grad import (
     _energy_scale_from_hartree,
     _factorize_metric_2c,
     _freeze_grad_array,
+    _merge_grad_backend_request,
     _MetricFactor,
     _require_finite_real_scalar,
     _resolve_bases_for_gradient,
@@ -276,143 +275,6 @@ class RICISGradientResult:
         )
 
 
-def _contract_point_charge_gradient(
-    system: MolecularSystem,
-    basis: BasisSet,
-    density: np.ndarray,
-    coords_mm: np.ndarray,
-    charges_mm: np.ndarray,
-    *,
-    include_nuc_mm: bool,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute QM and MM gradients of ``Tr(D V_mm)`` plus optional QM-MM nuclear repulsion."""
-
-    n_atoms = system.n_atoms
-    n_mm = coords_mm.shape[0]
-    g_qm = np.zeros((n_atoms, 3), dtype=np.float64)
-    g_mm = np.zeros((n_mm, 3), dtype=np.float64)
-    if n_mm == 0:
-        return g_qm, g_mm
-
-    if include_nuc_mm:
-        z_qm = np.asarray(system.atomic_numbers, dtype=np.float64)
-        deltas = system.positions_bohr[:, None, :] - coords_mm[None, :, :]
-        dists = np.linalg.norm(deltas, axis=2)
-        if np.any(dists == 0.0) or not np.all(np.isfinite(dists)):
-            msg = "MM point charge coincides with a QM nucleus"
-            raise ValueError(msg)
-        with np.errstate(**_IGNORE_FP):
-            inv_r3 = 1.0 / (dists * dists * dists)
-            pair_g = -(z_qm[:, None] * charges_mm[None, :] * inv_r3)[:, :, None] * deltas
-        g_qm += np.sum(pair_g, axis=1)
-        g_mm -= np.sum(pair_g, axis=0)
-
-    d_mat = np.ascontiguousarray(0.5 * density + 0.5 * density.T, dtype=np.float64)
-    subs = _expand_basis_grad(basis)
-    buckets = _group_shell_pairs_by_l_grad(subs)
-
-    for (l_a, l_b), pairs in buckets.items():
-        l_ab = l_a + l_b
-        n_tuv1 = _tuv_count(l_ab + 1)
-        n_fa = (2 * l_a + 1) if basis.spherical else n_cart(l_a)
-        n_fb = (2 * l_b + 1) if basis.spherical else n_cart(l_b)
-        n_ab = n_fa * n_fb
-        shift_idx = [
-            _tuv_add_table_shifted(l_ab, 0, axis, bra_exact_deg=False, ket_exact_deg=True)[:, 0]
-            for axis in range(3)
-        ]
-
-        n_ca = n_cart(l_a)
-        n_cb = n_cart(l_b)
-        bytes_per_pp = max(1, 24 * n_tuv1 * max(1, n_mm) + 32 * n_ca * n_cb * n_tuv1)
-        max_pp = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // bytes_per_pp)
-        sp_idx = 0
-        while sp_idx < len(pairs):
-            chunk_pairs: list[tuple[int, int]] = []
-            pp_est = 0
-            while sp_idx < len(pairs):
-                ia_sh, ib_sh = pairs[sp_idx]
-                n_pp = subs[ia_sh].exponents.size * subs[ib_sh].exponents.size
-                if chunk_pairs and pp_est + n_pp > max_pp:
-                    break
-                chunk_pairs.append((ia_sh, ib_sh))
-                pp_est += n_pp
-                sp_idx += 1
-
-            kept, starts, alpha_all, beta_all, p, p_pos, pa, pb, k_ab, c_ab = (
-                _collect_ao_pair_batch_grad(subs, chunk_pairs, l_a, l_b, screen_tol=0.0)
-            )
-            if not kept:
-                continue
-            n_p = p.shape[0]
-            n_sp = len(kept)
-            e_3d, e_3d_ds, mask_bra = _build_pair_e3d_and_grad_small(
-                l_a,
-                l_b,
-                alpha_all,
-                beta_all,
-                p,
-                pa,
-                pb,
-                spherical_a=basis.spherical,
-                spherical_b=basis.spherical,
-            )
-
-            d_sp = np.empty((n_sp, n_ab), dtype=np.float64)
-            counts = np.empty(n_sp, dtype=np.intp)
-            for k_sp, (ia_sh, ib_sh) in enumerate(kept):
-                sa, sb = subs[ia_sh], subs[ib_sh]
-                weight = 1.0 if ia_sh == ib_sh else 2.0
-                d_sp[k_sp] = (
-                    weight * d_mat[sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop].ravel()
-                )
-                p_end = int(starts[k_sp + 1]) if k_sp + 1 < n_sp else n_p
-                counts[k_sp] = p_end - int(starts[k_sp])
-            d_prim = np.repeat(d_sp, counts, axis=0)
-
-            with np.errstate(**_IGNORE_FP):
-                pref = (2.0 * math.pi / p) * k_ab * c_ab
-                ed_prim = np.einsum("pm,pmt->pt", d_prim, e_3d) * pref[:, None]
-                eds_prim = np.einsum("pm,gpmt->gpt", d_prim, e_3d_ds) * pref[None, :, None]
-
-            r_mm_sum = np.zeros((n_tuv1, n_p), dtype=np.float64)
-            g_c_sum_per_prim = np.zeros((n_p, 3), dtype=np.float64)
-            mm_chunk = max(1, _NUC_GRAD_SCRATCH_CAP_BYTES // max(1, 24 * n_tuv1 * n_p))
-            for m0 in range(0, n_mm, mm_chunk):
-                m1 = min(n_mm, m0 + mm_chunk)
-                bm = m1 - m0
-                disp = (p_pos[:, None, :] - coords_mm[None, m0:m1, :]).reshape(n_p * bm, 3)
-                rho = np.repeat(p, bm)
-                r_blk = _coulomb_r_tensor(l_ab + 1, rho, disp).reshape(n_tuv1, n_p, bm)
-                with np.errstate(**_IGNORE_FP):
-                    r_mm_sum -= np.tensordot(r_blk, charges_mm[m0:m1], axes=([2], [0]))
-                    for axis in range(3):
-                        r_shift = r_blk[shift_idx[axis]]
-                        contrib_pm = (
-                            np.einsum("pt,tpm->pm", ed_prim, r_shift) * charges_mm[None, m0:m1]
-                        )
-                        g_mm[m0:m1, axis] += np.sum(contrib_pm, axis=0)
-                        g_c_sum_per_prim[:, axis] += np.sum(contrib_pm, axis=1)
-
-            with np.errstate(**_IGNORE_FP):
-                g_small_prim = np.einsum("gpt,tp->pg", eds_prim, r_mm_sum)
-                g_a_prim = np.where(
-                    mask_bra[:, None],
-                    g_small_prim,
-                    -(g_small_prim + g_c_sum_per_prim),
-                )
-            g_a_sh = np.add.reduceat(g_a_prim, starts, axis=0)
-            g_c_sh = np.add.reduceat(g_c_sum_per_prim, starts, axis=0)
-            g_b_sh = -(g_a_sh + g_c_sh)
-            for k_sp, (ia_sh, ib_sh) in enumerate(kept):
-                g_qm[subs[ia_sh].atom_index] += g_a_sh[k_sp]
-                g_qm[subs[ib_sh].atom_index] += g_b_sh[k_sp]
-
-    _check_finite_array(g_qm, "point_charge_qm_gradient")
-    _check_finite_array(g_mm, "point_charge_mm_gradient")
-    return g_qm, g_mm
-
-
 def _validate_rhf_for_cis_grad(
     rhf_result: RHFResult,
     system: MolecularSystem,
@@ -620,13 +482,18 @@ def run_ri_cis_gradient(
     spherical: bool | None = None,
     lindep: float = 1e-12,
     pair_screen_tol: float = 1e-15,
+    backend: GradBackend = "auto",
 ) -> RICISGradientResult:
-    """Compute the analytical float64 nuclear gradient for closed-shell RI-CIS.
+    """Compute the analytical nuclear gradient for closed-shell RI-CIS.
 
-    Evaluates exact Maurice-Head-Gordon (1996) / RI-CIS nuclear gradients for
-    any singlet or triplet excited state ``state_index`` (1-indexed, for example
+    Evaluates Maurice-Head-Gordon (1996) / RI-CIS nuclear gradients for any
+    singlet or triplet excited state ``state_index`` (1-indexed, for example
     ``1`` for S1 or T1), including optional electrostatic QM/MM embedding with
-    both QM nuclear gradients and MM point-charge gradients.
+    both QM nuclear gradients and MM point-charge gradients. Uses exact float64
+    evaluation on CPU and Metal FP32/double-float kernels for three-center
+    ERIs, three-center derivatives, CIS Davidson/CPHF responses, and
+    point-charge embedding when running on Metal, accumulating and returning
+    float64 gradients.
 
     Args:
         system: Closed-shell `MolecularSystem` in Bohr.
@@ -650,7 +517,7 @@ def run_ri_cis_gradient(
             embedding.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
         grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
-            Z-vector tolerance and iteration limit.
+            Z-vector tolerance, iteration limit, and backend.
         cis_tol: Davidson convergence tolerance when solving CIS internally.
             Defaults to ``1e-10``.
         cis_max_iter: Maximum Davidson iterations when solving CIS internally.
@@ -660,6 +527,8 @@ def run_ri_cis_gradient(
         lindep: Eigenvalue cutoff for two-center RI metric factorization.
         pair_screen_tol: Primitive-pair screening tolerance for three-center
             integrals and derivatives.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
 
     Returns:
         Frozen `RICISGradientResult` with total excited-state gradient, forces,
@@ -671,6 +540,8 @@ def run_ri_cis_gradient(
             ``state_index`` exceeds the CIS space, SCF or CIS fails to converge,
             precomputed results are inconsistent, or the target excited state is
             degenerate with an adjacent root (within ``1e-6`` Hartree).
+        RuntimeError: If ``backend="metal"`` is requested without an available
+            Apple Silicon Metal GPU.
     """
 
     state_idx = _require_pos_int(state_index, "state_index")
@@ -696,6 +567,7 @@ def run_ri_cis_gradient(
         )
         raise ValueError(msg)
     g_cfg = RIMP2GradientConfig() if grad_config is None else grad_config
+    backend_req = _merge_grad_backend_request(backend, g_cfg.backend)
 
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
         system,
@@ -704,17 +576,24 @@ def run_ri_cis_gradient(
         aux_basis_mp2=None,
         spherical=spherical,
     )
+    resolved_backend = resolve_grad_backend(
+        backend_req,
+        n_ao=orb_basis.n_ao,
+        n_aux=scf_aux.n_ao,
+    )
+    eri_backend_eff: Literal["cpu", "metal"] = resolved_backend
+    eri_precision_eff: Literal["fp64", "fp32"] = (
+        "fp32" if resolved_backend == "metal" else "fp64"
+    )
+
     if integrals is not None and not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals or None, got {type(integrals).__name__}"
         raise ValueError(msg)
     pc_field = _coerce_point_charge_field(point_charges)
     pc_field = _validate_point_charges_for_integrals(pc_field, integrals)
-    coords_mm = pc_field.coords_bohr if pc_field is not None else None
-    charges_mm = pc_field.charges if pc_field is not None else None
-    include_nuc_mm = pc_field.include_nuc_mm if pc_field is not None else True
     e_nuc_mm = (
         nuclear_mm_repulsion_energy(system, pc_field)
-        if pc_field is not None and include_nuc_mm
+        if pc_field is not None and pc_field.include_nuc_mm
         else 0.0
     )
     expected_e_nuc = system.nuclear_repulsion_energy + e_nuc_mm
@@ -725,7 +604,13 @@ def run_ri_cis_gradient(
     eri_3c_scf_raw: np.ndarray | None = None
 
     if integrals is None:
-        eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+        eri_3c_scf_raw = compute_eri_3c_for_grad(
+            orb_basis,
+            scf_aux,
+            pair_screen_tol=screen_tol,
+            precision=eri_precision_eff,
+            backend=eri_backend_eff,
+        )
         factor_scf, b_scf = _build_b_from_factor(
             j2c_scf_sym,
             factor_scf,
@@ -734,8 +619,12 @@ def run_ri_cis_gradient(
         )
         kinetic = compute_kinetic_matrix(orb_basis)
         nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
-        if coords_mm is not None and charges_mm is not None and coords_mm.shape[0] > 0:
-            nuclear = nuclear + compute_nuclear_matrix(charges_mm, coords_mm, orb_basis)
+        if pc_field is not None and pc_field.n_charges > 0:
+            nuclear = nuclear + compute_point_charge_attraction(
+                pc_field,
+                orb_basis,
+                backend=backend_req,
+            )
         ovlp, kin, nuc, e_nuc_val, n_elec = _validate_one_electron_and_scalars(
             overlap_exact,
             kinetic,
@@ -754,6 +643,7 @@ def run_ri_cis_gradient(
         object.__setattr__(ints_work, "n_electrons", n_elec)
         object.__setattr__(ints_work, "b_tensor_mp2", None)
         object.__setattr__(ints_work, "point_charges", pc_field)
+        object.__setattr__(ints_work, "eri_precision", eri_precision_eff)
     else:
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
@@ -774,10 +664,17 @@ def run_ri_cis_gradient(
             lindep=lindep_val,
             screen_tol=screen_tol,
             name="b_tensor",
+            eri_precision=integrals.eri_precision,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
-            eri_3c_scf_raw = compute_eri_3c_tensor(orb_basis, scf_aux, pair_screen_tol=screen_tol)
+            eri_3c_scf_raw = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                precision=eri_precision_eff,
+                backend=eri_backend_eff,
+            )
         ints_work = integrals
 
     if rhf_result is None:
@@ -844,9 +741,9 @@ def run_ri_cis_gradient(
             spin_state=spin_norm,
             n_frozen=n_frz,
             basis=orb_basis,
-            tol=cis_tol_val,
+            tol=max(cis_tol_val, 1e-6) if resolved_backend == "metal" else cis_tol_val,
             max_iter=cis_max_it,
-            backend="cpu",
+            backend=resolved_backend,
         )
         if not cis.converged:
             msg = (
@@ -943,21 +840,23 @@ def run_ri_cis_gradient(
         gamma_3c_rhf,
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
+        backend=resolved_backend,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_rhf, n_atoms=system.n_atoms)
     del gamma_3c_rhf, gamma_2c_rhf
     rhf_grad = g_nuc + g_1e_rhf + g_2e_rhf
 
     mm_grad_rhf: np.ndarray | None = None
-    if coords_mm is not None and charges_mm is not None:
-        g_qm_mm_rhf, mm_grad_rhf = _contract_point_charge_gradient(
+    if pc_field is not None:
+        g_nuc_mm_qm, g_nuc_mm_mm = nuclear_mm_repulsion_gradients(system, pc_field)
+        g_el_mm_qm_rhf, g_el_mm_mm_rhf = contract_point_charge_gradients(
             system,
             orb_basis,
+            pc_field,
             d_hf,
-            coords_mm,
-            charges_mm,
-            include_nuc_mm=include_nuc_mm,
+            backend=backend_req,
         )
-        rhf_grad = rhf_grad + g_qm_mm_rhf
+        rhf_grad = rhf_grad + g_nuc_mm_qm + g_el_mm_qm_rhf
+        mm_grad_rhf = g_nuc_mm_mm + g_el_mm_mm_rhf
 
     # 2. Excited-state CIS densities, Z-vector Lagrangian, and energy-weighted density.
     r_ao = c_act @ x_amp @ c_vir.T
@@ -982,28 +881,46 @@ def run_ri_cis_gradient(
     p_unrel_ao = c_mo @ p_mo @ c_mo.T
     p_unrel_ao = 0.5 * p_unrel_ao + 0.5 * p_unrel_ao.T
 
-    g_p_unrel = _ri_jk_response(b_scf, p_unrel_ao)
-    lag_vo = 4.0 * (c_vir.T @ g_p_unrel @ c_occ) - (c_occ.T @ y_ao_vir).T
-    lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
+    with ExitStack() as cphf_stack:
+        cphf_op = (
+            cphf_stack.enter_context(ClosedShellCPHFMetalOperator(b_scf))
+            if resolved_backend == "metal"
+            else None
+        )
+        g_p_unrel = _ri_jk_response(
+            b_scf,
+            p_unrel_ao,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
+        lag_vo = 4.0 * (c_vir.T @ g_p_unrel @ c_occ) - (c_occ.T @ y_ao_vir).T
+        lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
 
-    z_vo, cphf_converged, cphf_iters, cphf_res = _solve_cphf_zvector(
-        b_scf,
-        c_occ,
-        c_vir,
-        eps_occ,
-        eps_vir,
-        lag_vo,
-        tol=g_cfg.cphf_tol,
-        max_iter=g_cfg.cphf_max_iter,
-    )
+        z_vo, cphf_converged, cphf_iters, cphf_res = _solve_cphf_zvector(
+            b_scf,
+            c_occ,
+            c_vir,
+            eps_occ,
+            eps_vir,
+            lag_vo,
+            tol=g_cfg.cphf_tol,
+            max_iter=g_cfg.cphf_max_iter,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
 
-    p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
-    p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
-    p_rel_ao = c_mo @ p_mo @ c_mo.T
-    p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
+        p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
+        p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
+        p_rel_ao = c_mo @ p_mo @ c_mo.T
+        p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
 
-    # Build exact CIS energy-weighted density W_CIS = 0.5 * C A_tot C^T (+ dropped-AO term).
-    g_p_rel = _ri_jk_response(b_scf, p_rel_ao)
+        # Build exact CIS energy-weighted density W_CIS = 0.5 * C A_tot C^T (+ dropped-AO term).
+        g_p_rel = _ri_jk_response(
+            b_scf,
+            p_rel_ao,
+            backend=resolved_backend,
+            metal_op=cphf_op,
+        )
     a_tot = 2.0 * (eps_mo[:, None] * p_mo)
     a_tot[:, :n_occ] += 4.0 * (c_mo.T @ g_p_rel @ c_occ)
     a_tot[:, n_frz:n_occ] += c_mo.T @ x_ao_act
@@ -1053,20 +970,20 @@ def run_ri_cis_gradient(
         gamma_3c_cis,
         pair_screen_tol=screen_tol,
         n_atoms=system.n_atoms,
+        backend=resolved_backend,
     ) - contract_eri_2c_gradient(scf_aux, gamma_2c_cis, n_atoms=system.n_atoms)
     cis_grad = g_1e_cis + g_2e_cis
 
     mm_grad_tot: np.ndarray | None = None
     mm_forces_tot: np.ndarray | None = None
-    if coords_mm is not None and charges_mm is not None:
+    if pc_field is not None:
         assert mm_grad_rhf is not None
-        g_qm_mm_cis, mm_grad_cis = _contract_point_charge_gradient(
+        g_qm_mm_cis, mm_grad_cis = contract_point_charge_gradients(
             system,
             orb_basis,
+            pc_field,
             p_rel_ao,
-            coords_mm,
-            charges_mm,
-            include_nuc_mm=False,
+            backend=backend_req,
         )
         cis_grad = cis_grad + g_qm_mm_cis
         mm_grad_tot = mm_grad_rhf + mm_grad_cis
@@ -1139,6 +1056,7 @@ class CISForceTerm:
         cis_max_iter: int = 200,
         lindep: float = 1e-12,
         pair_screen_tol: float = 1e-15,
+        backend: GradBackend = "auto",
         name: str = "cis",
     ) -> None:
         """Configure a closed-shell RI-CIS excited-state `ForceTerm`.
@@ -1170,11 +1088,15 @@ class CISForceTerm:
             lindep: Auxiliary metric eigenvalue threshold. Defaults to ``1e-12``.
             pair_screen_tol: Three-center pair screening threshold. Defaults to
                 ``1e-15``.
+            backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
+                or ``"metal"``. Defaults to ``"auto"``.
             name: Force-term label for diagnostics. Defaults to ``"cis"``.
 
         Raises:
             ValueError: If any chemical, basis, state, unit, or solver parameter
                 is invalid.
+            RuntimeError: If ``backend="metal"`` is requested without an
+                available Apple Silicon Metal GPU.
         """
 
         if not isinstance(basis, str):
@@ -1201,6 +1123,14 @@ class CISForceTerm:
         if not isinstance(name, str) or not name.strip():
             msg = f"name must be a nonempty string, got {name!r}"
             raise ValueError(msg)
+
+        backend_req = _merge_grad_backend_request(
+            backend,
+            None if grad_config is None else grad_config.backend,
+        )
+        if backend_req == "metal" and not mx.metal.is_available():
+            msg = "Metal GPU gradient backend requires Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
 
         state_idx = _require_pos_int(state_index, "state_index")
         spin_norm = _require_spin_state(spin_state)
@@ -1272,6 +1202,7 @@ class CISForceTerm:
         self.cis_max_iter = cis_max_it
         self.lindep = lindep_val
         self.pair_screen_tol = screen_tol
+        self.backend: GradBackend = backend_req
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
         self.last_result: RICISGradientResult | None = None
@@ -1299,7 +1230,8 @@ class CISForceTerm:
             ValueError: If ``cell is not None``, ``positions`` shape or values
                 are invalid, SCF/CIS fails to converge, or the target excited
                 state is degenerate with an adjacent root.
-            RuntimeError: If the CPHF Z-vector linear solver fails to converge.
+            RuntimeError: If the CPHF Z-vector linear solver fails to converge,
+                or if ``backend="metal"`` is requested without a Metal GPU.
         """
 
         _ = pairs
@@ -1319,6 +1251,15 @@ class CISForceTerm:
             spin=self.spin,
             unit=self.unit,
         )
+        g_cfg = (
+            RIMP2GradientConfig(backend=self.backend)
+            if self.grad_config is None
+            else RIMP2GradientConfig(
+                cphf_tol=self.grad_config.cphf_tol,
+                cphf_max_iter=self.grad_config.cphf_max_iter,
+                backend=self.backend,
+            )
+        )
         res = run_ri_cis_gradient(
             system,
             self.basis,
@@ -1329,12 +1270,13 @@ class CISForceTerm:
             aux_basis=self.aux_basis,
             point_charges=self.point_charges,
             rhf_config=self.rhf_config,
-            grad_config=self.grad_config,
+            grad_config=g_cfg,
             cis_tol=self.cis_tol,
             cis_max_iter=self.cis_max_iter,
             spherical=self.spherical,
             lindep=self.lindep,
             pair_screen_tol=self.pair_screen_tol,
+            backend=self.backend,
         )
         if not res.cphf_converged:
             msg = (
