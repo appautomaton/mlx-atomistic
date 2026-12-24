@@ -503,6 +503,7 @@ def _run_rimp2_impl(
                         denom_buf=denom_buf,
                         t_buf=t_buf,
                     )
+                    del i_flat  # Release any exported MLX result before the next block.
                     e_os += d_os
                     e_ss += d_ss
         if profile is not None:

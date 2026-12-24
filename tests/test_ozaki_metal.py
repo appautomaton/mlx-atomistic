@@ -363,6 +363,37 @@ def test_gpu_rejects_nonfinite_before_packing(ozaki_gpu, monkeypatch):
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize(("m", "n", "shared"), [(64, 32, True), (63, 32, False), (64, 31, False)])
+def test_gpu_result_reuses_only_a_complete_real_tile(ozaki_gpu, monkeypatch, m, n, shared):
+    from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+
+    outputs = []
+    reconstruct = metal._reconstruct
+
+    def record(*args):
+        words = reconstruct(*args)
+        outputs.append(words)
+        return words
+
+    monkeypatch.setattr(metal, "_reconstruct", record)
+    a = np.arange(m * n, dtype=np.float64).reshape(m, n)
+    b = np.eye(n)
+    result, info = gemm(a, b, backend="gpu", return_info=True)
+    assert info.route == "gpu" and info.tiles == len(outputs) == 1
+    assert np.shares_memory(result, np.asarray(outputs.pop())) == shared
+    assert result.flags.c_contiguous and result.flags.writeable
+    assert not np.shares_memory(result, a) and not np.shares_memory(result, b)
+    inputs = input_usage(m, n, n, False)
+    tile = tile_usage(m, n, n, info.prefixes)
+    assert info.copy_bytes == inputs.copy_bytes + tile.copy_bytes - (result.nbytes if shared else 0)
+    # The first result must outlive its local MLX owner and later allocations.
+    second = gemm(a, b, backend="gpu")
+    np.testing.assert_array_equal(result, a, strict=True)
+    result[0, 0] = -99.0
+    assert a[0, 0] == second[0, 0] == 0.0
+
+
+@pytest.mark.gpu
 def test_gpu_word_upload_once_per_operand_and_split_k(ozaki_gpu, monkeypatch):
     from mlx_atomistic._ozaki.packing import Panel
 

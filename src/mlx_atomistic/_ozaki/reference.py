@@ -182,6 +182,9 @@ def gemm(
     Empty outputs and zero-length dots return zeros before device admission.
 
     Metal keeps both complete operands resident and streams output tiles.
+    A real result that fills one unpadded tile can be a writable NumPy
+    view of the completed MLX buffer. The view keeps the buffer alive and
+    is independent of both inputs. Other results use a host allocation.
     The byte budget includes input words, scan metadata and tile scratch.
     It cannot exceed 512 MiB or 10% of the recommended working set.
     For example, independent square complex128 products of order 4096 and float64

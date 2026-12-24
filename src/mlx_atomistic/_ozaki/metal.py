@@ -12,7 +12,7 @@ import numpy as np
 from .complex import Product, combine, contractions
 from .packing import pack_words, shared_transpose, squared_norm_bound
 from .policy import HEADROOM, MAX_WORKSPACE, MODULI, SLAB_K, Hardware, choose_prefix
-from .tiles import GROUP, TILE_K, Geometry, _padded
+from .tiles import GROUP, TILE_K, TILE_M, TILE_N, Geometry, _padded
 from .workspace import input_usage, plan_workspace
 
 _TILE_HEADER = """
@@ -781,7 +781,7 @@ def _planes(g: Geometry, a: _DevicePanel, b: _DevicePanel, rows: slice, cols: sl
 
 
 def _component(
-    out: np.ndarray,
+    out: np.ndarray | None,
     rows: slice,
     cols: slice,
     pairs: tuple,
@@ -789,13 +789,13 @@ def _component(
     sign: int,
     check_garner: bool,
     rhs=None,
-) -> None:
-    """Complete one independent real component before reusing the workspace."""
+) -> np.ndarray:
+    """Write one real component or export its complete buffer as a checked view."""
     import mlx.core as mx
 
     from .reference import garner
 
-    m, n = out.shape
+    m, n = rows.stop - rows.start, cols.stop - cols.start
     planes, units = [], []
     for (a, b), prefix in zip(pairs, prefixes, strict=True):
         g = Geometry(m, n, a.k, prefix)
@@ -808,8 +808,12 @@ def _component(
     else:
         words = _pair_words(g, planes, units, sign)
     mx.eval(words)
-    # View the padded words directly. Only the cropped destination is copied.
-    out[:] = np.asarray(words).view("<f8")[:m, :n, 0]
+    values = np.asarray(words).view("<f8")[:m, :n, 0]
+    if out is None:
+        # The NumPy buffer export holds the completed MLX words alive.
+        out = np.require(values, requirements=["C", "W", "A"])
+    else:
+        out[:] = values
     if np.isnan(out).any():
         raise ArithmeticError("Ambiguous GPU CRT midpoint")
     if check_garner:
@@ -824,6 +828,7 @@ def _component(
             ]
             if combine(*products, sign=sign).tobytes() != out.tobytes():
                 raise ArithmeticError("Complex Metal Garner disagrees with CPU")
+    return out
 
 
 def _prefixes(a, b, pairs, allow_14):
@@ -873,7 +878,10 @@ def metal_product(
     pairs = _panels(a, b, conjugate)
     prefixes = _prefixes(a, b, pairs, allow_14)
     plan = plan_workspace(m, n, k, prefixes, host, budget - inputs.peak_bytes)
-    result = np.empty((m, n), dtype=a.dtype.type)
+    # A cropped result could retain a much larger allocation. Complex and
+    # multi-tile outputs need assembly into a single contiguous array.
+    direct = len(pairs) == 1 and plan.tile_count == 1 and m % TILE_M == 0 and n % TILE_N == 0
+    result = None if direct else np.empty((m, n), dtype=a.dtype.type)
     rhs = None
     for rows, cols in plan.tiles():
         local = prefixes
@@ -889,10 +897,15 @@ def metal_product(
             # A shorter launch reads only the leading planes of the resident strip.
             row_bits = int(left.widths[rows].max())
             local = (choose_prefix(row_bits, col_bits, k, allow_14=allow_14) or strip,)
+        if result is None:
+            result = _component(None, rows, cols, pairs, local, -1, check_garner, rhs)
+            break
         out = result[rows, cols]
         _component(out.real, rows, cols, pairs[:2], local[:2], -1, check_garner, rhs)
         if len(pairs) == 4:
             _component(out.imag, rows, cols, pairs[2:], prefixes[2:], 1, check_garner)
+    assert result is not None
+    shared_output_bytes = result.nbytes if direct and not result.flags.owndata else 0
     usage = plan.usage
     return result, GemmInfo(
         "gpu",
@@ -902,6 +915,7 @@ def metal_product(
         tiles=plan.tile_count,
         peak_bytes=usage.peak_bytes + inputs.peak_bytes,
         copy_bytes=usage.copy_bytes
+        - shared_output_bytes
         + inputs.copy_bytes
         + sum(
             v.nbytes

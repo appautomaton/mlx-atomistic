@@ -234,6 +234,7 @@ def _build_exchange_half(
             min_ops=config.ozaki_min_ops,
         )
         k_half += k_blk
+        del k_blk  # Release any exported MLX result before the next block.
         infos.append(info)
     return 0.5 * k_half + 0.5 * k_half.T, infos
 

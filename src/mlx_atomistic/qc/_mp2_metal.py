@@ -677,6 +677,7 @@ def run_rimp2_ozaki_metal(
                     denom_buf=denom_buf,
                     t_buf=t_buf,
                 )
+                del i_flat  # Release any exported MLX result before the next block.
                 e_os += d_os
                 e_ss += d_ss
         contract_reduce_s += time.perf_counter() - t_fb
