@@ -942,6 +942,15 @@ def test_benchmark_qc_dispatch_structural_only_zero_alloc_and_no_solvers(
             assert planner["planned_backend"] == "ozaki"
             assert isinstance(planner["block_size"], int) and planner["block_size"] >= 1
             assert planner["resident_factor_bytes"] == 8 * (1080 + 1) * 326 * 326
+        elif method == "exchange":
+            planner = row["planner"]
+            assert planner["route_policy"] == "forced-explicit-backends"
+            assert planner["forced_routes"] == ["cpu", "ozaki"]
+            assert "planned_backend" not in planner
+            assert "workspace_fit" in planner
+            assert "hypothetical_auto_gates" in planner
+        assert row["memory_checked"] is False
+        assert row["memory_gate_passed"] is None
 
 
 def test_benchmark_qc_dispatch_dev_bounds_reject_oversized_before_alloc(
@@ -973,6 +982,60 @@ def test_benchmark_qc_dispatch_dev_bounds_reject_oversized_before_alloc(
             "--case",
             "1024x1024",
         ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "exchange",
+            "--case",
+            "4096x1",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "rhf",
+            "--case",
+            "720,1,1",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "uhf",
+            "--case",
+            "720,1,1",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "mp2",
+            "--case",
+            "511,1,1,510",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "ump2",
+            "--case",
+            "511,1,1,510",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "ump2",
+            "--case",
+            "510,2,1,508",
+        ],
         ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "mp2", "--case", "32,128,512,0"],
         ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "rhf", "--case", "occ256"],
         [
@@ -992,10 +1055,15 @@ def test_benchmark_qc_dispatch_dev_bounds_reject_oversized_before_alloc(
             bench.main()
         assert exc.value.code != 0
 
-    with pytest.raises(ValueError, match="exceeding --mode dev limit"):
-        bench._validate_dev_numerical_budget(
-            "mp2", bench._BenchCase("big", (68, 258, 1080, 19)), 1
-        )
+    for method, shape in (
+        ("exchange", (4096, 1)),
+        ("rhf", (720, 1, 1)),
+        ("uhf", (720, 1, 1)),
+        ("mp2", (511, 1, 1, 510)),
+        ("ump2", (510, 2, 1, 508)),
+    ):
+        with pytest.raises(ValueError, match="exceeds --mode dev"):
+            bench._validate_dev_numerical_budget(method, bench._BenchCase("leak", shape), 1)
     with pytest.raises(ValueError, match="limits --repeats"):
         bench._validate_dev_numerical_budget(
             "mp2", bench._BenchCase("dev_small", (8, 12, 32, 2), dev_only=True), 3
@@ -1103,6 +1171,37 @@ def test_benchmark_qc_dispatch_dev_numerical_smoke_and_missing_candidate(
     assert ex_row["max_abs_difference"] is None
     assert ex_row["check_passed"] is None
 
+    # Unavailable Metal memory counters report None / memory_checked=False.
+    with monkeypatch.context() as mp:
+        mp.setattr(bench.mx.metal, "is_available", lambda: False)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "dev",
+                "--method",
+                "exchange",
+                "--case",
+                "dev_small",
+            ],
+        )
+        bench.main()
+        nm_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+        nm_row = json.loads(nm_lines[1])
+        assert nm_row["memory_checked"] is False
+        assert nm_row["memory_gate_passed"] is None
+        assert nm_row["sampled_active_plus_cache_bytes"] is None
+        assert nm_row["peak_active_bytes"] is None
+
+    def _mem_boom():
+        raise RuntimeError("no memory counter")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bench.mx, "get_active_memory", _mem_boom)
+        assert bench._active_plus_cache_bytes() is None
+
     # Route verifier allows mixed BLAS + GPU on Ozaki and rejects GPU on CPU.
     mixed = (
         GemmInfo("blas", "exact cpu coulomb j"),
@@ -1171,6 +1270,7 @@ def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
         {"compared_backends": ["auto"]},
         {"counterbalanced": False},
         {"structural_only": True},
+        {"memory_checked": False, "memory_checks_passed": None},
     ):
         eligible, status, reasons = bench._evaluate_formal_row_eligibility(**(base | missing_gate))
         assert eligible is False

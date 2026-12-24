@@ -32,7 +32,7 @@ from mlx_atomistic.qc import (
     run_rhf,
     run_uhf,
 )
-from mlx_atomistic.qc._backend import ensure_ozaki_available, qc_gemm
+from mlx_atomistic.qc._backend import ensure_ozaki_available, ozaki_gemm_fits, qc_gemm
 from mlx_atomistic.qc._dispatch import (
     _CORRELATION_TILE_BYTES,
     _MIN_CORRELATION_ROWS,
@@ -46,6 +46,10 @@ from mlx_atomistic.qc.mp2 import _run_rimp2_impl
 from mlx_atomistic.qc.ump2 import _run_riump2_impl
 
 _DEV_MAX_REPEATS = 2
+_DEV_MAX_EXCHANGE_M = 256
+_DEV_MAX_EXCHANGE_K = 1024
+_DEV_MAX_AO = 128
+_DEV_MAX_AUX = 256
 _DEV_MAX_OPERAND_BYTES = 4 << 20
 _DEV_MAX_ESTIMATED_OPS = 50_000_000
 _FORMAL_MIN_REPEATS = 6
@@ -195,14 +199,19 @@ def _estimated_case_bytes_and_ops(method: str, case: _BenchCase) -> tuple[int, i
     shape = case.shape
     if method == "exchange":
         m, k = shape
-        return 8 * m * k, 2 * m * m * k
+        # Include input, Gram output, and comparison scratch arrays.
+        return 8 * m * k + 24 * m * m, 2 * m * m * k
     if method in ("rhf", "uhf"):
         n_ao, occ, aux = shape
-        return 8 * aux * n_ao * n_ao, 2 * aux * n_ao * n_ao * occ
+        # Include multi-matrix n_ao^2 SCF scratch and cubic diagonalization ops.
+        return 8 * (aux + 12) * n_ao * n_ao, 2 * aux * n_ao * n_ao * occ + 20 * n_ao**3
     occ, virt, aux, frozen = shape
     n_ao = occ + virt
     o_act = max(1, occ - frozen)
-    return 8 * (aux + 1) * n_ao * n_ao, 2 * (o_act * virt) ** 2 * aux
+    # Include full reference SCF scratch, transformed B_iap, and cubic SCF ops.
+    est_bytes = 8 * (aux + 12) * n_ao * n_ao + 8 * occ * virt * aux
+    est_ops = 2 * (o_act * virt) ** 2 * aux + 40 * n_ao**3
+    return est_bytes, est_ops
 
 
 def _validate_dev_numerical_budget(method: str, case: _BenchCase, repeats: int) -> None:
@@ -211,6 +220,31 @@ def _validate_dev_numerical_budget(method: str, case: _BenchCase, repeats: int) 
         raise ValueError(
             f"--mode dev numerical smoke limits --repeats to {_DEV_MAX_REPEATS}, got {repeats}"
         )
+    if method == "exchange":
+        m, k = case.shape
+        if m > _DEV_MAX_EXCHANGE_M or k > _DEV_MAX_EXCHANGE_K:
+            raise ValueError(
+                f"Case {case.name!r} shape {(m, k)} exceeds --mode dev dimension caps "
+                f"({_DEV_MAX_EXCHANGE_M}, {_DEV_MAX_EXCHANGE_K}). "
+                "Pass --structural-only for metadata planning."
+            )
+    elif method in ("rhf", "uhf"):
+        n_ao, _occ, aux = case.shape
+        if n_ao > _DEV_MAX_AO or aux > _DEV_MAX_AUX:
+            raise ValueError(
+                f"Case {case.name!r} (n_ao={n_ao}, n_aux={aux}) exceeds --mode dev caps "
+                f"(n_ao<={_DEV_MAX_AO}, n_aux<={_DEV_MAX_AUX}). "
+                "Pass --structural-only for metadata planning."
+            )
+    else:
+        occ, virt, aux, _frozen = case.shape
+        n_ao = occ + virt
+        if n_ao > _DEV_MAX_AO or aux > _DEV_MAX_AUX:
+            raise ValueError(
+                f"Case {case.name!r} (n_ao={n_ao}, n_aux={aux}) exceeds --mode dev caps "
+                f"(n_ao<={_DEV_MAX_AO}, n_aux<={_DEV_MAX_AUX}). "
+                "Pass --structural-only for metadata planning."
+            )
     est_bytes, est_ops = _estimated_case_bytes_and_ops(method, case)
     if est_bytes > _DEV_MAX_OPERAND_BYTES:
         raise ValueError(
@@ -291,22 +325,39 @@ def _plan_case_structural(method: str, case: _BenchCase) -> dict[str, Any]:
         workspace = MAX_WORKSPACE
         inp = input_usage(m, m, k, False, shared=True).peak_bytes
         tile = tile_usage(m, m, k, (prefix,)).peak_bytes
+        fits_workspace = bool(
+            inp + tile <= workspace
+            and ozaki_gemm_fits(m, m, k, budget=workspace, prefix=prefix, shared=True)
+        )
         row_gate = m >= _MIN_EXCHANGE_ROWS
         min_dim_met = min(m, k) >= 256
         min_ops_met = 2 * m * m * k >= 2**31
-        planned = "ozaki" if (row_gate and min_dim_met and min_ops_met) else "cpu"
+        would_auto = (
+            "ozaki"
+            if (row_gate and min_dim_met and min_ops_met and fits_workspace)
+            else "cpu"
+        )
         return {
             "method": method,
             "shape": [m, k],
             "plan_basis": "metadata-shape-only",
-            "planned_backend": planned,
+            "route_policy": "forced-explicit-backends",
+            "forced_routes": ["cpu", "ozaki"],
             "allow_cpu_fallback_for_small": False,
             "estimated_input_bytes": 8 * m * k,
+            "estimated_output_bytes": 8 * m * m,
             "input_peak_bytes": inp,
             "tile_peak_bytes": tile,
-            "row_gate_met": row_gate,
-            "min_dim_met": min_dim_met,
-            "min_ops_met": min_ops_met,
+            "workspace_fit": {
+                "workspace_bytes": workspace,
+                "fits_workspace": fits_workspace,
+            },
+            "hypothetical_auto_gates": {
+                "row_gate_met": row_gate,
+                "min_dim_met": min_dim_met,
+                "min_ops_met": min_ops_met,
+                "would_select_if_auto": would_auto,
+            },
             "assumptions": _structural_assumptions(
                 workspace_bytes=workspace,
                 value_bounds="shape-and-byte-bounds-only",
@@ -458,8 +509,9 @@ def _evaluate_formal_row_eligibility(
     parity_passed: bool | None,
     compared_backends: list[str],
     route_checks_passed: bool,
-    memory_checks_passed: bool,
+    memory_checks_passed: bool | None,
     power_mode: str | None,
+    memory_checked: bool = True,
     ac_power_verified: bool = False,
     quiescent_host_verified: bool = False,
     calibration_window_approved: bool = False,
@@ -481,8 +533,8 @@ def _evaluate_formal_row_eligibility(
         reasons.append("ozaki backend was not compared against CPU baseline")
     if not route_checks_passed:
         reasons.append("route verification did not pass")
-    if not memory_checks_passed:
-        reasons.append("memory check did not pass")
+    if not memory_checked or memory_checks_passed is not True:
+        reasons.append("memory counters are unavailable or memory check did not pass")
     if not _is_normal_power_mode(power_mode):
         reasons.append(f"power mode {power_mode!r} is not normal")
     if not ac_power_verified:
@@ -515,8 +567,9 @@ def _build_structural_only_row(
         parity_passed=None,
         compared_backends=[],
         route_checks_passed=False,
-        memory_checks_passed=False,
+        memory_checks_passed=None,
         power_mode=None,
+        memory_checked=False,
         ac_power_verified=False,
         quiescent_host_verified=False,
         calibration_window_approved=False,
@@ -557,6 +610,8 @@ def _build_structural_only_row(
         "speedup": None,
         "auto_speedup": None,
         "stage_telemetry": {},
+        "memory_checked": False,
+        "memory_gate_passed": None,
         "sampled_active_plus_cache_bytes": None,
         "peak_active_bytes": None,
         "source_sha": source_sha,
@@ -626,18 +681,22 @@ def _verify_route(method: str, request: str, resolved: str, infos: tuple[Any, ..
         raise RuntimeError("Automatic correlation dispatch missed the prepacked path")
 
 
-def _active_plus_cache_bytes() -> int:
+def _active_plus_cache_bytes() -> int | None:
+    if not mx.metal.is_available():
+        return None
     try:
         return int(mx.get_active_memory() + mx.get_cache_memory())
     except RuntimeError:
-        return 0
+        return None
 
 
-def _peak_memory_bytes() -> int:
+def _peak_memory_bytes() -> int | None:
+    if not mx.metal.is_available():
+        return None
     try:
         return int(mx.get_peak_memory())
     except RuntimeError:
-        return 0
+        return None
 
 
 def _make_case(method: str, case: _BenchCase, *, seed: int = 771):
@@ -863,7 +922,7 @@ def _measure(
     telemetry: dict[str, dict[str, Any]] = {}
     orders = tuple(permutations(backends))
     chosen: str | None = None
-    memory = 0
+    sampled_memory: int | None = None
     errors: dict[str, float] = {}
     compared_backends: list[str] = []
     iterations = repeats if mode == "dev" else repeats + 1
@@ -889,7 +948,11 @@ def _measure(
                 if stage_t["contraction_s"] is not None:
                     contraction_s[backend].append(float(stage_t["contraction_s"]))
             telemetry[backend] = _stage_telemetry(resolved, infos)
-            memory = max(memory, _active_plus_cache_bytes())
+            current_mem = _active_plus_cache_bytes()
+            if current_mem is not None:
+                sampled_memory = (
+                    current_mem if sampled_memory is None else max(sampled_memory, current_mem)
+                )
             outputs[backend] = payload
         baseline = outputs.pop("cpu")
         if outputs:
@@ -920,7 +983,10 @@ def _measure(
         len(backends) >= 2 and repeats >= len(orders) and repeats % len(orders) == 0
     )
     peak_active = _peak_memory_bytes()
-    memory_checks_passed = memory >= 0 and peak_active >= 0
+    memory_checked = sampled_memory is not None and peak_active is not None
+    memory_gate_passed: bool | None = (
+        bool(sampled_memory >= 0 and peak_active >= 0) if memory_checked else None
+    )
     eligible, evidence_status, disqualifications = _evaluate_formal_row_eligibility(
         mode=mode,
         structural_only=False,
@@ -931,8 +997,9 @@ def _measure(
         parity_passed=parity_passed,
         compared_backends=compared_backends,
         route_checks_passed=True,
-        memory_checks_passed=memory_checks_passed,
+        memory_checks_passed=memory_gate_passed,
         power_mode=power_mode,
+        memory_checked=memory_checked,
         ac_power_verified=False,
         quiescent_host_verified=False,
         calibration_window_approved=False,
@@ -992,7 +1059,9 @@ def _measure(
         "speedup": oz_speedup,
         "auto_speedup": auto_speedup,
         "stage_telemetry": telemetry,
-        "sampled_active_plus_cache_bytes": memory,
+        "memory_checked": memory_checked,
+        "memory_gate_passed": memory_gate_passed,
+        "sampled_active_plus_cache_bytes": sampled_memory,
         "peak_active_bytes": peak_active,
         "source_sha": source_sha,
         "source_sha256": source_sha256,
