@@ -397,8 +397,9 @@ def charmm_residue_to_xml(
             existing XML atom type names when extending a parent XML force field.
         include_atom_types: Emit ``<AtomTypes>`` definitions for residue atom
             types not overridden by ``class_to_type_map``.
-        include_nonbonded: Emit ``<NonbondedForce>`` (and ``<LennardJonesForce>``
-            when 1-4 LJ overrides or NBFIX records exist) for included atom types.
+        include_nonbonded: Emit zero-epsilon ``<NonbondedForce>`` entries paired
+            with ``<LennardJonesForce>`` (including 1-4 LJ overrides and NBFIX
+            records when present) for included atom types.
         extra_env_classes: Extra atom type/class names (such as flanking peptide
             backbone types) to include when filtering bonded parameter records.
 
@@ -666,9 +667,14 @@ def charmm_residue_to_xml(
                 map=str(m_idx),
             )
 
-    # 8. NonbondedForce (and optional LennardJonesForce for 1-4 / NBFIX)
+    # 8. NonbondedForce + LennardJonesForce (always zero-epsilon NonbondedForce +
+    # LennardJonesForce so generated XML composes cleanly with charmm36_2024.xml).
     if include_nonbonded:
-        relevant_nb = [cls for cls in sorted(used_classes) if cls in parsed.nonbonded]
+        relevant_nb = [
+            cls
+            for cls in sorted(used_classes)
+            if cls in parsed.nonbonded and cls not in type_map
+        ]
         relevant_nbfix = [
             rec
             for rec in parsed.nbfix
@@ -676,47 +682,32 @@ def charmm_residue_to_xml(
             and rec[1] in env_classes
             and (rec[0] in used_classes or rec[1] in used_classes)
         ]
-        has_special_14 = any(
-            parsed.nonbonded[cls][2] is not None or parsed.nonbonded[cls][3] is not None
-            for cls in relevant_nb
-        )
-        if relevant_nb:
+        if relevant_nb or relevant_nbfix:
             nb_el = ET.SubElement(root, "NonbondedForce", coulomb14scale="1.0", lj14scale="1.0")
             ET.SubElement(nb_el, "UseAttributeFromResidue", name="charge")
-            if has_special_14 or relevant_nbfix:
-                lj_el = ET.SubElement(root, "LennardJonesForce", lj14scale="1.0")
-                for cls in relevant_nb:
-                    sig_nm, eps_kj, sig14_nm, eps14_kj = parsed.nonbonded[cls]
-                    ET.SubElement(nb_el, "Atom", **{"class": cls}, sigma="1.0", epsilon="0.0")
-                    lj_attrs: dict[str, str] = {
-                        "class": cls,
-                        "sigma": f"{sig_nm:.8f}",
-                        "epsilon": f"{eps_kj:.8f}",
-                    }
-                    if sig14_nm is not None:
-                        lj_attrs["sigma14"] = f"{sig14_nm:.8f}"
-                    if eps14_kj is not None:
-                        lj_attrs["epsilon14"] = f"{eps14_kj:.8f}"
-                    ET.SubElement(lj_el, "Atom", **lj_attrs)
-                for c1, c2, sig_nm, eps_kj in relevant_nbfix:
-                    ET.SubElement(
-                        lj_el,
-                        "NBFixPair",
-                        class1=c1,
-                        class2=c2,
-                        sigma=f"{sig_nm:.8f}",
-                        epsilon=f"{eps_kj:.8f}",
-                    )
-            else:
-                for cls in relevant_nb:
-                    sig_nm, eps_kj, _, _ = parsed.nonbonded[cls]
-                    ET.SubElement(
-                        nb_el,
-                        "Atom",
-                        **{"class": cls},
-                        sigma=f"{sig_nm:.8f}",
-                        epsilon=f"{eps_kj:.8f}",
-                    )
+            lj_el = ET.SubElement(root, "LennardJonesForce", lj14scale="1.0")
+            for cls in relevant_nb:
+                sig_nm, eps_kj, sig14_nm, eps14_kj = parsed.nonbonded[cls]
+                ET.SubElement(nb_el, "Atom", **{"class": cls}, sigma="1.0", epsilon="0.0")
+                lj_attrs: dict[str, str] = {
+                    "class": cls,
+                    "sigma": f"{sig_nm:.8f}",
+                    "epsilon": f"{eps_kj:.8f}",
+                }
+                if sig14_nm is not None:
+                    lj_attrs["sigma14"] = f"{sig14_nm:.8f}"
+                if eps14_kj is not None:
+                    lj_attrs["epsilon14"] = f"{eps14_kj:.8f}"
+                ET.SubElement(lj_el, "Atom", **lj_attrs)
+            for c1, c2, sig_nm, eps_kj in relevant_nbfix:
+                ET.SubElement(
+                    lj_el,
+                    "NBFixPair",
+                    class1=c1,
+                    class2=c2,
+                    sigma=f"{sig_nm:.8f}",
+                    epsilon=f"{eps_kj:.8f}",
+                )
 
     ET.indent(root, space="  ")
     xml_bytes = ET.tostring(root, encoding="utf-8", xml_declaration=True)

@@ -563,9 +563,11 @@ class XMLForceField:
                 and node.targets[0].id in wanted
             ):
                 try:
-                    extracted[node.targets[0].id] = ast.literal_eval(node.value)
-                except (ValueError, SyntaxError):
+                    val = ast.literal_eval(node.value)
+                except (ValueError, SyntaxError, TypeError):
                     continue
+                if isinstance(val, dict):
+                    extracted[node.targets[0].id] = val
         if not extracted.get("residue_impropers"):
             return
         res_offset = len(self._script_residue_order)
@@ -2430,15 +2432,18 @@ def infer_residue_net_charges(
 
         total = 0.0
         for chain in structure.chains:
-            polymer = [r for r in chain.residues if is_protein_residue(r.name)]
-            poly_keys = {r.key for r in polymer}
             for res in chain.residues:
                 upper = res.name.strip().upper()
                 total += RESIDUE_FORMAL_CHARGES.get(upper, 0.0)
-                if res.key in poly_keys and upper not in {"ACE", "NME", "NHE"}:
+                if is_protein_residue(upper) and upper not in {"ACE", "NME", "NHE"}:
                     amap = res.atom_map()
-                    if {"H1", "H2", "H3"}.issubset(amap) or (
-                        upper == "PRO" and {"H2", "H3"}.issubset(amap)
+                    if (
+                        {"H1", "H2", "H3"}.issubset(amap)
+                        or {"HT1", "HT2", "HT3"}.issubset(amap)
+                        or (
+                            upper == "PRO"
+                            and ({"H2", "H3"}.issubset(amap) or {"HN1", "HN2"}.issubset(amap))
+                        )
                     ):
                         total += 1.0
                     if "OXT" in amap or "OT2" in amap:

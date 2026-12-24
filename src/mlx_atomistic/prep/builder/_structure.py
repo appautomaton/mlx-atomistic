@@ -197,11 +197,18 @@ class Structure:
                 res_atoms: list[tuple[int, AtomRecord]] = []
                 for atom in residue.atoms:
                     name_to_idx[atom.name] = global_idx
-                    akey = (chain.chain_id, residue.resid, residue.insertion_code, atom.name)
-                    atom_key_to_index[akey] = global_idx
                     res_atoms.append((global_idx, atom))
                     global_idx += 1
                 residue_slices.append((chain, residue, name_to_idx, res_atoms))
+
+        # Two-pass cross-link atom lookup: non-water atoms take priority over wrapped waters.
+        for pass_water in (False, True):
+            for chain, residue, _, res_atoms in residue_slices:
+                if is_water_residue(residue.name) != pass_water:
+                    continue
+                for idx, atom in res_atoms:
+                    akey = (chain.chain_id, residue.resid, residue.insertion_code, atom.name)
+                    atom_key_to_index.setdefault(akey, idx)
 
         def _add(i: int, j: int) -> None:
             if i != j:
@@ -236,8 +243,10 @@ class Structure:
                     for a1, a2 in HEAVY_BONDS_BY_RESIDUE[template_key]:
                         if a1 in name_to_idx and a2 in name_to_idx:
                             _add(name_to_idx[a1], name_to_idx[a2])
-                if "C" in name_to_idx and "OXT" in name_to_idx:
-                    _add(name_to_idx["C"], name_to_idx["OXT"])
+                if "C" in name_to_idx:
+                    for cterm_o in ("OXT", "OT1", "OT2"):
+                        if cterm_o in name_to_idx:
+                            _add(name_to_idx["C"], name_to_idx[cterm_o])
                 # Bond each hydrogen to its nearest heavy atom in the same residue.
                 heavy = [(idx, a) for idx, a in res_atoms if a.element != "H"]
                 hyds = [(idx, a) for idx, a in res_atoms if a.element == "H"]
@@ -324,7 +333,10 @@ class Structure:
         for chain in self.chains:
             for residue in chain.residues:
                 rec = "HETATM" if residue.is_hetatm else "ATOM  "
-                resname = residue.name[:3].rjust(3)
+                raw_name = residue.name.strip()
+                resname_field = (
+                    f"{raw_name[:4]:<4s}" if len(raw_name) >= 4 else f"{raw_name[:3]:>3s} "
+                )
                 chain_char = (chain.chain_id or "A")[0]
                 resid_str = format_pdb_field_hybrid36(int(residue.resid), 4)
                 icode = (residue.insertion_code or " ")[0]
@@ -335,7 +347,8 @@ class Structure:
                     x, y, z = (float(v) for v in atom.position)
                     elem = atom.element[:2].upper().rjust(2)
                     lines.append(
-                        f"{rec}{ser_str} {aname_fmt} {resname} {chain_char}{resid_str}{icode}   "
+                        f"{rec}{ser_str} {aname_fmt} {resname_field}"
+                        f"{chain_char}{resid_str}{icode}   "
                         f"{x:8.3f}{y:8.3f}{z:8.3f}{atom.occupancy:6.2f}{atom.b_factor:6.2f}"
                         f"          {elem}"
                     )
@@ -1182,7 +1195,7 @@ def _rebuild_missing_heavy_atoms(
         return [], [], False, False
 
     present = {atom.name: atom for atom in residue.atoms}
-    has_charmm_cterm_oxygens = is_c_terminus and ("OT1" in present or "OT2" in present)
+    has_charmm_cterm_oxygens = "OT1" in present or "OT2" in present
     expected = CANONICAL_HEAVY_ATOMS[canon]
     missing = [
         name
@@ -1231,10 +1244,11 @@ def _rebuild_missing_heavy_atoms(
     rebuilt_oxt = False
     if is_c_terminus and "OXT" not in present and "OT2" not in present:
         missing_oxt = True
-        if rebuild and {"CA", "C", "O"}.issubset(present):
+        ref_o_atom = present.get("O") or present.get("OT1")
+        if rebuild and "CA" in present and "C" in present and ref_o_atom is not None:
             ca_pos = present["CA"].position
             c_pos = present["C"].position
-            o_pos = present["O"].position
+            o_pos = ref_o_atom.position
             v_ca_c = c_pos - ca_pos
             ca_c_norm = float(np.linalg.norm(v_ca_c))
             if ca_c_norm > 1e-8:
@@ -1476,7 +1490,14 @@ def clean_structure(
     disulfides: list[tuple[ResidueKey, ResidueKey]] = []
     if detect_disulfides:
         cys_sg: list[tuple[Residue, np.ndarray]] = []
-        res_by_key = {res.key: res for chain in work.chains for res in chain.residues}
+        res_by_key: dict[ResidueKey, Residue] = {}
+        for chain in work.chains:
+            for res in chain.residues:
+                if not is_water_residue(res.name):
+                    res_by_key.setdefault(res.key, res)
+        for chain in work.chains:
+            for res in chain.residues:
+                res_by_key.setdefault(res.key, res)
         for chain in work.chains:
             for res in chain.residues:
                 if canonical_amino_acid(res.name) == "CYS":
@@ -1550,7 +1571,9 @@ def clean_structure(
         polymer_indices = [
             i
             for i, res in enumerate(chain.residues)
-            if is_protein_residue(res.name) or res.key in covalently_linked_res_keys
+            if not is_water_residue(res.name)
+            and not is_ion_residue(res.name)
+            and (is_protein_residue(res.name) or res.key in covalently_linked_res_keys)
         ]
         if not polymer_indices:
             continue
@@ -1645,6 +1668,10 @@ def clean_structure(
 
                 if idx in c_term_indices:
                     res.atoms = [a for a in res.atoms if a.name not in {"OXT", "OT2"}]
+                    if res.get_atom("O") is None:
+                        ot1 = res.get_atom("OT1")
+                        if ot1 is not None:
+                            ot1.name = "O"
                 rebuilt_residues.append(res)
 
                 if (

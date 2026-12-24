@@ -413,9 +413,11 @@ def _heavy_neighbors_in_residue(
             if a1 in adj and a2 in adj:
                 adj[a1].append(a2)
                 adj[a2].append(a1)
-    if "C" in adj and "OXT" in adj:
-        adj["C"].append("OXT")
-        adj["OXT"].append("C")
+    if "C" in adj:
+        for cterm_o in ("OXT", "OT1", "OT2"):
+            if cterm_o in adj:
+                adj["C"].append(cterm_o)
+                adj[cterm_o].append("C")
     return adj
 
 
@@ -559,19 +561,27 @@ def add_hydrogens(
             for residue in chain.residues:
                 residue.atoms = [atom for atom in residue.atoms if atom.element != "H"]
 
-    # Build global heavy-atom spatial index and per-residue index sets.
+    # Build global heavy-atom spatial index and per-residue index sets keyed by
+    # sequential residue index (never residue.key, so >9,999 wrapped waters never collide).
     heavy_coords_list: list[np.ndarray] = []
     heavy_elements: list[str] = []
-    res_heavy_indices: dict[ResidueKey, set[int]] = {}
+    flat_residues: list[Residue] = []
+    res_heavy_indices: list[set[int]] = []
+    chain_res_indices: list[list[int]] = []
     for chain in work.chains:
+        c_indices: list[int] = []
         for residue in chain.residues:
+            r_idx = len(flat_residues)
+            flat_residues.append(residue)
+            c_indices.append(r_idx)
             idx_set: set[int] = set()
             for atom in residue.atoms:
                 if atom.element != "H":
                     idx_set.add(len(heavy_coords_list))
                     heavy_coords_list.append(atom.position)
                     heavy_elements.append(atom.element)
-            res_heavy_indices[residue.key] = idx_set
+            res_heavy_indices.append(idx_set)
+        chain_res_indices.append(c_indices)
 
     heavy_coords = (
         np.asarray(heavy_coords_list, dtype=np.float64)
@@ -582,27 +592,33 @@ def add_hydrogens(
 
     # Track disulfide residues and inter-residue cross-links bonded to backbone N.
     disulfide_keys: set[ResidueKey] = set()
-    external_n_partner_pos: dict[ResidueKey, np.ndarray] = {}
-    res_by_key: dict[ResidueKey, Residue] = {
-        res.key: res for chain in work.chains for res in chain.residues
-    }
+    external_n_partner_pos: dict[int, np.ndarray] = {}
+    res_idx_by_key: dict[ResidueKey, int] = {}
+    for r_idx, res in enumerate(flat_residues):
+        if not is_water_residue(res.name):
+            res_idx_by_key.setdefault(res.key, r_idx)
+    for r_idx, res in enumerate(flat_residues):
+        res_idx_by_key.setdefault(res.key, r_idx)
+
     for link in work.cross_links:
         rk1, an1 = link.atom1[:3], link.atom1[3]
         rk2, an2 = link.atom2[:3], link.atom2[3]
         if link.kind == "disulfide":
             disulfide_keys.add(rk1)
             disulfide_keys.add(rk2)
-        if rk1 in res_by_key and rk2 in res_by_key:
-            a1 = res_by_key[rk1].get_atom(an1)
-            a2 = res_by_key[rk2].get_atom(an2)
+        if rk1 in res_idx_by_key and rk2 in res_idx_by_key:
+            idx1 = res_idx_by_key[rk1]
+            idx2 = res_idx_by_key[rk2]
+            a1 = flat_residues[idx1].get_atom(an1)
+            a2 = flat_residues[idx2].get_atom(an2)
             if a1 is not None and a2 is not None:
                 if an1 == "N":
-                    external_n_partner_pos[rk1] = a2.position
+                    external_n_partner_pos[idx1] = a2.position
                 if an2 == "N":
-                    external_n_partner_pos[rk2] = a1.position
+                    external_n_partner_pos[idx2] = a1.position
 
     # Detect consecutive peptide C -> N links within each chain.
-    for chain in work.chains:
+    for chain, c_indices in zip(work.chains, chain_res_indices, strict=True):
         for pos in range(len(chain.residues) - 1):
             res_prev = chain.residues[pos]
             res_curr = chain.residues[pos + 1]
@@ -613,191 +629,190 @@ def add_hydrogens(
                 and n_curr is not None
                 and float(np.linalg.norm(c_prev.position - n_curr.position)) <= peptide_bond_cutoff
             ):
-                external_n_partner_pos[res_curr.key] = c_prev.position
+                external_n_partner_pos[c_indices[pos + 1]] = c_prev.position
 
     # Assign protonation variants and build hydrogens residue by residue.
-    for chain in work.chains:
-        for residue in chain.residues:
-            res_upper = residue.name.strip().upper()
-            if is_ion_residue(res_upper):
-                continue
+    for r_idx, residue in enumerate(flat_residues):
+        res_upper = residue.name.strip().upper()
+        if is_ion_residue(res_upper):
+            continue
 
-            if is_water_residue(res_upper):
-                existing_h = [a for a in residue.atoms if a.element == "H"]
-                oxy = residue.get_atom("O") or next(
-                    (a for a in residue.atoms if a.element == "O"),
-                    None,
+        if is_water_residue(res_upper):
+            existing_h = [a for a in residue.atoms if a.element == "H"]
+            oxy = residue.get_atom("O") or next(
+                (a for a in residue.atoms if a.element == "O"),
+                None,
+            )
+            if oxy is not None and len(existing_h) == 0:
+                h1_pos, h2_pos = _place_water_hydrogens(
+                    oxy.position,
+                    heavy_tree,
+                    heavy_coords,
+                    res_heavy_indices[r_idx],
                 )
-                if oxy is not None and len(existing_h) == 0:
-                    h1_pos, h2_pos = _place_water_hydrogens(
-                        oxy.position,
-                        heavy_tree,
-                        heavy_coords,
-                        res_heavy_indices[residue.key],
+                residue.atoms.append(
+                    AtomRecord(
+                        name="H1", element="H", position=h1_pos, is_hetatm=residue.is_hetatm
                     )
-                    residue.atoms.append(
-                        AtomRecord(
-                            name="H1", element="H", position=h1_pos, is_hetatm=residue.is_hetatm
-                        )
+                )
+                residue.atoms.append(
+                    AtomRecord(
+                        name="H2", element="H", position=h2_pos, is_hetatm=residue.is_hetatm
                     )
-                    residue.atoms.append(
-                        AtomRecord(
-                            name="H2", element="H", position=h2_pos, is_hetatm=residue.is_hetatm
-                        )
-                    )
-                continue
+                )
+            continue
 
-            if not is_protein_residue(res_upper):
-                if custom_templates and res_upper in custom_templates:
-                    _add_custom_template_hydrogens(
-                        residue,
-                        custom_templates[res_upper],
-                        heavy_tree=heavy_tree,
-                        heavy_coords=heavy_coords,
-                        heavy_elements=heavy_elements,
-                        res_heavy_indices=res_heavy_indices[residue.key],
-                    )
-                continue
-
-            if res_upper in CAP_RESIDUES:
-                variant_name = res_upper
-                canon = None
-            else:
-                variant_name = _choose_protonation_name(
+        if not is_protein_residue(res_upper):
+            if custom_templates and res_upper in custom_templates:
+                _add_custom_template_hydrogens(
                     residue,
-                    ph=ph,
-                    residue_variants=residue_variants,
-                    disulfide_keys=disulfide_keys,
+                    custom_templates[res_upper],
                     heavy_tree=heavy_tree,
                     heavy_coords=heavy_coords,
                     heavy_elements=heavy_elements,
-                    res_heavy_indices=res_heavy_indices[residue.key],
+                    res_heavy_indices=res_heavy_indices[r_idx],
                 )
-                residue.name = variant_name
-                residue.variant = variant_name
-                canon = VARIANT_TO_CANONICAL.get(variant_name, canonical_amino_acid(variant_name))
+            continue
 
-            amap = residue.atom_map()
-            adj = _heavy_neighbors_in_residue(residue, canon)
-            excl = res_heavy_indices[residue.key]
+        if res_upper in CAP_RESIDUES:
+            variant_name = res_upper
+            canon = None
+        else:
+            variant_name = _choose_protonation_name(
+                residue,
+                ph=ph,
+                residue_variants=residue_variants,
+                disulfide_keys=disulfide_keys,
+                heavy_tree=heavy_tree,
+                heavy_coords=heavy_coords,
+                heavy_elements=heavy_elements,
+                res_heavy_indices=res_heavy_indices[r_idx],
+            )
+            residue.name = variant_name
+            residue.variant = variant_name
+            canon = VARIANT_TO_CANONICAL.get(variant_name, canonical_amino_acid(variant_name))
 
-            # Step A: Backbone nitrogen hydrogens (amide H or N-terminal NH3+/NH2+).
-            if variant_name != "ACE" and "N" in amap:
-                n_pos = amap["N"].position
-                prev_c_pos = external_n_partner_pos.get(residue.key)
-                if variant_name == "NME":
-                    if "H" not in amap and "CH3" in amap:
-                        partner = (
-                            prev_c_pos
-                            if prev_c_pos is not None
-                            else n_pos + np.array([-1.33, 0.0, 0.0])
+        amap = residue.atom_map()
+        adj = _heavy_neighbors_in_residue(residue, canon)
+        excl = res_heavy_indices[r_idx]
+
+        # Step A: Backbone nitrogen hydrogens (amide H or N-terminal NH3+/NH2+).
+        if variant_name != "ACE" and "N" in amap:
+            n_pos = amap["N"].position
+            prev_c_pos = external_n_partner_pos.get(r_idx)
+            if variant_name == "NME":
+                if "H" not in amap and "CH3" in amap:
+                    partner = (
+                        prev_c_pos
+                        if prev_c_pos is not None
+                        else n_pos + np.array([-1.33, 0.0, 0.0])
+                    )
+                    h_pos = _place_sp2_1(n_pos, partner, amap["CH3"].position, 1.010)
+                    residue.atoms.append(AtomRecord(name="H", element="H", position=h_pos))
+                    amap["H"] = residue.atoms[-1]
+            elif prev_c_pos is not None:
+                # Internal or C-terminal residue: single amide H (except PRO).
+                if canon != "PRO" and "H" not in amap and "CA" in amap:
+                    h_pos = _place_sp2_1(n_pos, prev_c_pos, amap["CA"].position, 1.010)
+                    residue.atoms.append(AtomRecord(name="H", element="H", position=h_pos))
+                    amap["H"] = residue.atoms[-1]
+            else:
+                # Uncapped N-terminus.
+                if canon == "PRO":
+                    if "CA" in amap and "CD" in amap and not ({"H2", "H3"}.issubset(amap)):
+                        h2, h3 = _place_sp3_2(
+                            n_pos, amap["CA"].position, amap["CD"].position, 1.010
                         )
-                        h_pos = _place_sp2_1(n_pos, partner, amap["CH3"].position, 1.010)
-                        residue.atoms.append(AtomRecord(name="H", element="H", position=h_pos))
-                        amap["H"] = residue.atoms[-1]
-                elif prev_c_pos is not None:
-                    # Internal or C-terminal residue: single amide H (except PRO).
-                    if canon != "PRO" and "H" not in amap and "CA" in amap:
-                        h_pos = _place_sp2_1(n_pos, prev_c_pos, amap["CA"].position, 1.010)
-                        residue.atoms.append(AtomRecord(name="H", element="H", position=h_pos))
-                        amap["H"] = residue.atoms[-1]
-                else:
-                    # Uncapped N-terminus.
-                    if canon == "PRO":
-                        if "CA" in amap and "CD" in amap and not ({"H2", "H3"}.issubset(amap)):
-                            h2, h3 = _place_sp3_2(
-                                n_pos, amap["CA"].position, amap["CD"].position, 1.010
-                            )
-                            for hname, hpos in (("H2", h2), ("H3", h3)):
-                                if hname not in amap:
-                                    atom = AtomRecord(name=hname, element="H", position=hpos)
-                                    residue.atoms.append(atom)
-                                    amap[hname] = atom
-                    elif "CA" in amap and not ({"H1", "H2", "H3"}.issubset(amap)):
-                        ref = (
-                            amap["C"].position
-                            if "C" in amap
-                            else _find_reference_atom("N", "CA", adj, amap)
-                        )
-                        h1, h2, h3 = _place_sp3_3(
-                            n_pos, amap["CA"].position, ref, 1.010, heavy_tree, heavy_coords, excl
-                        )
-                        for hname, hpos in (("H1", h1), ("H2", h2), ("H3", h3)):
+                        for hname, hpos in (("H2", h2), ("H3", h3)):
                             if hname not in amap:
                                 atom = AtomRecord(name=hname, element="H", position=hpos)
                                 residue.atoms.append(atom)
                                 amap[hname] = atom
-
-            # Step B: Sidechain and alpha-carbon hydrogens.
-            h_groups = SIDECHAIN_HYDROGENS.get(variant_name, ())
-            for parent_name, h_names, bond_len, geom_kind in h_groups:
-                if parent_name not in amap:
-                    continue
-                if all(hname in amap for hname in h_names):
-                    continue
-                parent_pos = amap[parent_name].position
-                nbr_names = [n for n in adj.get(parent_name, ()) if n in amap]
-                nbr_positions = [amap[n].position for n in nbr_names]
-
-                placed: list[tuple[str, np.ndarray]] = []
-                if geom_kind == "sp3_1" and len(nbr_positions) >= 3:
-                    pos = _place_sp3_1(
-                        parent_pos, nbr_positions[0], nbr_positions[1], nbr_positions[2], bond_len
+                elif "CA" in amap and not ({"H1", "H2", "H3"}.issubset(amap)):
+                    ref = (
+                        amap["C"].position
+                        if "C" in amap
+                        else _find_reference_atom("N", "CA", adj, amap)
                     )
-                    placed.append((h_names[0], pos))
-                elif geom_kind == "sp3_2" and len(nbr_positions) >= 2:
-                    h1, h2 = _place_sp3_2(parent_pos, nbr_positions[0], nbr_positions[1], bond_len)
-                    placed.extend([(h_names[0], h1), (h_names[1], h2)])
-                elif geom_kind == "sp3_3" and len(nbr_positions) >= 1:
-                    ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
                     h1, h2, h3 = _place_sp3_3(
-                        parent_pos, nbr_positions[0], ref, bond_len, heavy_tree, heavy_coords, excl
+                        n_pos, amap["CA"].position, ref, 1.010, heavy_tree, heavy_coords, excl
                     )
-                    placed.extend([(h_names[0], h1), (h_names[1], h2), (h_names[2], h3)])
-                elif geom_kind == "sp3_2_rot" and len(nbr_positions) >= 1:
-                    ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
-                    h1, h2 = _place_sp3_2_rot(
-                        parent_pos, nbr_positions[0], ref, bond_len, heavy_tree, heavy_coords, excl
-                    )
-                    placed.extend([(h_names[0], h1), (h_names[1], h2)])
-                elif geom_kind == "sp2_1" and len(nbr_positions) >= 2:
-                    pos = _place_sp2_1(parent_pos, nbr_positions[0], nbr_positions[1], bond_len)
-                    placed.append((h_names[0], pos))
-                elif geom_kind == "sp2_2" and len(nbr_positions) >= 1:
-                    ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
-                    h1, h2 = _place_sp2_2(parent_pos, nbr_positions[0], ref, bond_len)
-                    placed.extend([(h_names[0], h1), (h_names[1], h2)])
-                elif geom_kind == "rot_1" and len(nbr_positions) >= 1:
-                    ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
-                    if variant_name in {"ASH", "GLH"}:
-                        # Carboxylic acid OH prefers planar syn/anti orientation.
-                        angle = 113.0
-                        grid = (0.0, 180.0, 15.0, -15.0, 165.0, -165.0)
-                    elif parent_name == "SG":
-                        angle = 96.0
-                        grid = tuple(float(a) for a in range(0, 360, 15))
-                    else:
-                        angle = 109.5
-                        grid = tuple(float(a) for a in range(0, 360, 15))
-                    pos = _place_rot_1(
-                        parent_pos,
-                        nbr_positions[0],
-                        ref,
-                        bond_len,
-                        angle,
-                        grid,
-                        heavy_tree,
-                        heavy_coords,
-                        heavy_elements,
-                        excl,
-                    )
-                    placed.append((h_names[0], pos))
+                    for hname, hpos in (("H1", h1), ("H2", h2), ("H3", h3)):
+                        if hname not in amap:
+                            atom = AtomRecord(name=hname, element="H", position=hpos)
+                            residue.atoms.append(atom)
+                            amap[hname] = atom
 
-                for hname, hpos in placed:
-                    if hname not in amap:
-                        atom = AtomRecord(name=hname, element="H", position=hpos)
-                        residue.atoms.append(atom)
-                        amap[hname] = atom
+        # Step B: Sidechain and alpha-carbon hydrogens.
+        h_groups = SIDECHAIN_HYDROGENS.get(variant_name, ())
+        for parent_name, h_names, bond_len, geom_kind in h_groups:
+            if parent_name not in amap:
+                continue
+            if all(hname in amap for hname in h_names):
+                continue
+            parent_pos = amap[parent_name].position
+            nbr_names = [n for n in adj.get(parent_name, ()) if n in amap]
+            nbr_positions = [amap[n].position for n in nbr_names]
+
+            placed: list[tuple[str, np.ndarray]] = []
+            if geom_kind == "sp3_1" and len(nbr_positions) >= 3:
+                pos = _place_sp3_1(
+                    parent_pos, nbr_positions[0], nbr_positions[1], nbr_positions[2], bond_len
+                )
+                placed.append((h_names[0], pos))
+            elif geom_kind == "sp3_2" and len(nbr_positions) >= 2:
+                h1, h2 = _place_sp3_2(parent_pos, nbr_positions[0], nbr_positions[1], bond_len)
+                placed.extend([(h_names[0], h1), (h_names[1], h2)])
+            elif geom_kind == "sp3_3" and len(nbr_positions) >= 1:
+                ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
+                h1, h2, h3 = _place_sp3_3(
+                    parent_pos, nbr_positions[0], ref, bond_len, heavy_tree, heavy_coords, excl
+                )
+                placed.extend([(h_names[0], h1), (h_names[1], h2), (h_names[2], h3)])
+            elif geom_kind == "sp3_2_rot" and len(nbr_positions) >= 1:
+                ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
+                h1, h2 = _place_sp3_2_rot(
+                    parent_pos, nbr_positions[0], ref, bond_len, heavy_tree, heavy_coords, excl
+                )
+                placed.extend([(h_names[0], h1), (h_names[1], h2)])
+            elif geom_kind == "sp2_1" and len(nbr_positions) >= 2:
+                pos = _place_sp2_1(parent_pos, nbr_positions[0], nbr_positions[1], bond_len)
+                placed.append((h_names[0], pos))
+            elif geom_kind == "sp2_2" and len(nbr_positions) >= 1:
+                ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
+                h1, h2 = _place_sp2_2(parent_pos, nbr_positions[0], ref, bond_len)
+                placed.extend([(h_names[0], h1), (h_names[1], h2)])
+            elif geom_kind == "rot_1" and len(nbr_positions) >= 1:
+                ref = _find_reference_atom(parent_name, nbr_names[0], adj, amap)
+                if variant_name in {"ASH", "GLH"}:
+                    # Carboxylic acid OH prefers planar syn/anti orientation.
+                    angle = 113.0
+                    grid = (0.0, 180.0, 15.0, -15.0, 165.0, -165.0)
+                elif parent_name == "SG":
+                    angle = 96.0
+                    grid = tuple(float(a) for a in range(0, 360, 15))
+                else:
+                    angle = 109.5
+                    grid = tuple(float(a) for a in range(0, 360, 15))
+                pos = _place_rot_1(
+                    parent_pos,
+                    nbr_positions[0],
+                    ref,
+                    bond_len,
+                    angle,
+                    grid,
+                    heavy_tree,
+                    heavy_coords,
+                    heavy_elements,
+                    excl,
+                )
+                placed.append((h_names[0], pos))
+
+            for hname, hpos in placed:
+                if hname not in amap:
+                    atom = AtomRecord(name=hname, element="H", position=hpos)
+                    residue.atoms.append(atom)
+                    amap[hname] = atom
 
     work.renumber_serials()
     work.bonds = []

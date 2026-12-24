@@ -243,3 +243,92 @@ def test_cli_inspect_disulfide_and_missing_loop_and_sdf_charge(tmp_path: Path, c
                 "LIG",
             ]
         )
+
+
+def test_cli_staged_defaults_and_fail_closed_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+    import numpy as np
+
+    import mlx_atomistic.prep.cli as cli_mod
+    from mlx_atomistic.core import Cell
+    from mlx_atomistic.prep.cli import (
+        StagedProtocolConfig,
+        _build_stage_neighbor_manager,
+        build_parser,
+        run_staged_protocol,
+    )
+
+    parser = build_parser()
+    ns = parser.parse_args(["run", "prep_dir", "--staged"])
+    assert ns.minimize_steps is None
+    assert ns.equil_steps is None
+    assert ns.restraint_k is None
+
+    # Prepare a non-periodic vacuum artifact and verify NPT fails closed.
+    pdb = _write_mini_tripeptide_pdb(tmp_path / "vac.pdb")
+    vac_dir = tmp_path / "vac_prepared"
+    main(["--json", "prep", str(pdb), "--out", str(vac_dir), "--no-solvate"])
+
+    with pytest.raises(ValueError, match="periodic system"):
+        run_staged_protocol(
+            vac_dir,
+            config=StagedProtocolConfig(ensemble="npt", minimize_steps=0, heat_steps=0),
+            out_dir=tmp_path / "vac_npt_out",
+        )
+
+    with pytest.raises(ValueError, match="--resume-checkpoint is not supported with --staged"):
+        main(
+            [
+                "run",
+                str(vac_dir),
+                "--staged",
+                "--resume-checkpoint",
+                str(tmp_path / "ckpt.npz"),
+            ]
+        )
+
+    with pytest.raises(ValueError, match="diagnostic_interval must be positive"):
+        main(
+            [
+                "run",
+                str(vac_dir),
+                "--staged",
+                "--diagnostic-interval",
+                "0",
+            ]
+        )
+
+    # Triclinic cell falls back to periodic_cell_list (not orthorhombic mlx_cell_pairs).
+    triclinic = Cell.triclinic([[30.0, 0.0, 0.0], [4.0, 30.0, 0.0], [0.0, 0.0, 30.0]])
+    tri_bundle = SimpleNamespace(
+        system=SimpleNamespace(cell=triclinic, positions=mx.zeros((10, 3), dtype=mx.float32)),
+        force_terms=(SimpleNamespace(cutoff=9.0, electrostatics="cutoff"),),
+    )
+    nbr = _build_stage_neighbor_manager(tri_bundle)
+    assert nbr is not None
+    assert nbr.backend == "periodic_cell_list"
+
+    # Unbound pme_plan (None) does not admit mlx_interaction32 even on GPU.
+    monkeypatch.setattr(cli_mod.mx, "default_device", lambda: "Device(gpu, 0)")
+    ortho = Cell.cubic(60.0)
+    unbound_pme_term = SimpleNamespace(
+        cutoff=9.0,
+        electrostatics="pme",
+        pme_plan=None,
+        _aligned_lj_exclusion_pairs=np.empty((0, 2), dtype=np.int32),
+        _aligned_lj_one_four_pairs=np.empty((0, 2), dtype=np.int32),
+        topology=SimpleNamespace(n_atoms=3000),
+        nbfix_pairs=np.empty((0, 2), dtype=np.int32),
+    )
+    ortho_bundle = SimpleNamespace(
+        system=SimpleNamespace(cell=ortho, positions=mx.zeros((3000, 3), dtype=mx.float32)),
+        force_terms=(unbound_pme_term,),
+    )
+    nbr_ortho = _build_stage_neighbor_manager(ortho_bundle)
+    assert nbr_ortho is not None
+    assert nbr_ortho.backend == "mlx_cell_pairs"

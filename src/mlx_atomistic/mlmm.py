@@ -22,7 +22,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic.artifacts import PreparedMLXArtifact
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.mlip import MLIPForceTerm
 from mlx_atomistic.mlip_weights import SUPPORTED_TOTAL_CHARGES
 from mlx_atomistic.qc.molecule import (
@@ -1029,7 +1029,7 @@ class LinkAtomSpec:
     active-region atom ``Q1`` and a classical environment host atom ``M1``. The
     link atom sits at ``R_L = R_Q1 + scale * minimum_image(R_M1 - R_Q1)``.
 
-    Attributes:
+    Args:
         q1_local: Index of the active boundary atom inside ``active_indices``.
         q1_global: Global atom index of the active boundary atom.
         m1_global: Global atom index of the classical boundary host atom.
@@ -1098,6 +1098,7 @@ def _validate_active_and_links(
     active_i64 = active.astype(np.int64)
     active_set = set(active_i64.tolist())
     specs = tuple(link_specs)
+    seen_cut_bonds: set[tuple[int, int]] = set()
     for spec in specs:
         if not isinstance(spec, LinkAtomSpec):
             msg = f"link_specs entries must be LinkAtomSpec instances, got {type(spec).__name__}"
@@ -1120,6 +1121,11 @@ def _validate_active_and_links(
         if spec.m1_global in active_set:
             msg = f"link spec m1_global={spec.m1_global} must lie outside active_indices"
             raise ValueError(msg)
+        cut_key = (spec.q1_global, spec.m1_global)
+        if cut_key in seen_cut_bonds:
+            msg = f"duplicate link spec for cut bond ({spec.q1_global}, {spec.m1_global})"
+            raise ValueError(msg)
+        seen_cut_bonds.add(cut_key)
     return active_i64, specs
 
 
@@ -1227,15 +1233,15 @@ def _unwrap_active_with_tree(
     matrix_np = np.asarray(cell.matrix, dtype=np.float64)
     matrix = mx.array(matrix_np, dtype=dtype)
     inv_matrix = mx.array(np.linalg.inv(matrix_np), dtype=dtype)
-    base_n = mx.floor(mx.matmul(local[0:1], inv_matrix))
+    base_n = mx.floor(_matmul_3x3(local[0:1], inv_matrix))
     if local.shape[0] > 1:
         steps = local[children] - local[parents]
         min_steps = _minimum_image_preserve_dtype(steps, cell)
-        edge_n = mx.round(mx.matmul(steps - min_steps, inv_matrix))
+        edge_n = mx.round(_matmul_3x3(steps - min_steps, inv_matrix))
         atom_n = base_n + mx.round(mx.matmul(paths.astype(dtype), edge_n))
     else:
         atom_n = base_n
-    return local - mx.stop_gradient(mx.matmul(atom_n, matrix))
+    return local - mx.stop_gradient(_matmul_3x3(atom_n, matrix))
 
 
 def project_link_atoms(
@@ -1459,6 +1465,12 @@ def _resolve_active_term_adapter(
                 f"but active plus link cluster has {n_qm}"
             )
             raise ValueError(msg)
+        if active_term._n_active != n_qm:
+            msg = (
+                f"MLIPForceTerm used inside CovalentMLMMForceTerm must act on all {n_qm} "
+                f"active plus link atoms, got subset of {active_term._n_active}"
+            )
+            raise ValueError(msg)
         if qm_atomic_numbers is not None:
             term_z = np.asarray(active_term._numbers)
             if not np.array_equal(term_z, qm_atomic_numbers):
@@ -1501,6 +1513,21 @@ def _resolve_active_term_adapter(
                 f"but active plus link cluster has {n_qm}"
             )
             raise ValueError(msg)
+        graph_opts = getattr(getattr(active_term, "_graphs", None), "_options", {})
+        pet_pbc = graph_opts.get("pbc")
+        if pet_pbc is not None and any(bool(flag) for flag in pet_pbc):
+            raise ValueError(
+                "PETForceTerm used inside CovalentMLMMForceTerm must not enable periodic pbc"
+            )
+        pet_active = graph_opts.get("active_indices")
+        if pet_active is not None:
+            pet_active_arr = np.asarray(pet_active, dtype=np.int64).reshape(-1)
+            if not np.array_equal(pet_active_arr, np.arange(n_qm, dtype=np.int64)):
+                msg = (
+                    "PETForceTerm used inside CovalentMLMMForceTerm must act on all "
+                    f"{n_qm} active plus link atoms without subset active_indices"
+                )
+                raise ValueError(msg)
         term_z = getattr(active_term, "atomic_numbers", None)
         if qm_atomic_numbers is not None and term_z is not None:
             expected_z = np.asarray(term_z, dtype=np.int32).reshape(-1)

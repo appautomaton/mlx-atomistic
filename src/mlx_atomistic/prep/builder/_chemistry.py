@@ -84,12 +84,13 @@ ION_FORMAL_CHARGES: dict[str, float] = {
 }
 
 RESIDUE_FORMAL_CHARGES: dict[str, float] = {
-    "ALA": 0.0, "ARG": 1.0, "ARN": 0.0, "ASH": 0.0, "ASN": 0.0, "ASP": -1.0,
-    "CYM": -1.0, "CYS": 0.0, "CYX": 0.0, "GLH": 0.0, "GLN": 0.0, "GLU": -1.0,
-    "GLY": 0.0, "HID": 0.0, "HIE": 0.0, "HIP": 1.0, "HIS": 0.0, "HYP": 0.0,
-    "ILE": 0.0, "LEU": 0.0, "LYN": 0.0, "LYS": 1.0, "MET": 0.0, "PHE": 0.0,
-    "PRO": 0.0, "SER": 0.0, "THR": 0.0, "TRP": 0.0, "TYR": 0.0, "VAL": 0.0,
-    "ACE": 0.0, "NME": 0.0, "NHE": 0.0, "HOH": 0.0, "WAT": 0.0, "TIP3": 0.0,
+    "ALA": 0.0, "ARG": 1.0, "ARN": 0.0, "ASH": 0.0, "ASPP": 0.0, "ASN": 0.0, "ASP": -1.0,
+    "CYM": -1.0, "CYT": -1.0, "CYS": 0.0, "CYX": 0.0, "GLH": 0.0, "GLUP": 0.0, "GLN": 0.0,
+    "GLU": -1.0, "GLY": 0.0, "HID": 0.0, "HIE": 0.0, "HIP": 1.0, "HIS": 0.0, "HSD": 0.0,
+    "HSE": 0.0, "HSP": 1.0, "HYP": 0.0, "ILE": 0.0, "LEU": 0.0, "LYN": 0.0, "LSN": 0.0,
+    "LYS": 1.0, "MET": 0.0, "PHE": 0.0, "PRO": 0.0, "SER": 0.0, "THR": 0.0, "TRP": 0.0,
+    "TYR": 0.0, "VAL": 0.0, "ACE": 0.0, "NME": 0.0, "NHE": 0.0, "HOH": 0.0, "WAT": 0.0,
+    "TIP3": 0.0,
     **ION_FORMAL_CHARGES,
 }
 

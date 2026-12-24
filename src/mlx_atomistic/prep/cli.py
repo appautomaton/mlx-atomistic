@@ -217,8 +217,18 @@ def _build_stage_neighbor_manager(
     ]
     if not cutoffs:
         return None
-    cutoff = max(cutoffs)
+    cutoff = cutoffs[0]
+    single_cutoff = all(np.isclose(value, cutoff, rtol=1e-6, atol=1e-7) for value in cutoffs[1:])
+    if not single_cutoff:
+        cutoff = max(cutoffs)
     skin = 3.5 if cutoff >= 10.0 else 2.0
+    if not bundle.system.cell.is_orthorhombic:
+        return NeighborListManager(
+            bundle.system.cell,
+            cutoff=cutoff,
+            skin=skin,
+            backend="periodic_cell_list",
+        )
     pme_terms = [
         t for t in bundle.force_terms if getattr(t, "electrostatics", None) == "pme"
     ]
@@ -229,8 +239,9 @@ def _build_stage_neighbor_manager(
     n_atoms = int(bundle.system.positions.shape[0])
     if (
         is_gpu
+        and single_cutoff
         and pme_term is not None
-        and bundle.system.cell.is_orthorhombic
+        and getattr(pme_term, "pme_plan", None) is not None
         and n_atoms >= 2_000
         and 6.0 <= cutoff <= 15.0
         and 2.0 * (cutoff + skin) * box_margin < min_box - 1.0e-4
@@ -282,21 +293,31 @@ def run_staged_protocol(
         Summary dictionary describing every completed stage and output artifact.
     """
 
+    ensemble = config.ensemble.strip().lower()
+    if ensemble not in {"nvt", "npt"}:
+        msg = f"unsupported ensemble {config.ensemble!r}, expected 'nvt' or 'npt'"
+        raise ValueError(msg)
+    if config.sample_interval <= 0:
+        msg = "sample_interval must be positive"
+        raise ValueError(msg)
+    if config.diagnostic_interval <= 0:
+        msg = "diagnostic_interval must be positive"
+        raise ValueError(msg)
+
     prepared_path = Path(prepared_dir)
+    prepared = load_prepared_system(prepared_path)
+    if ensemble == "npt" and prepared.cell_lengths.size != 3:
+        msg = "NPT ensemble requires a periodic system with a 3D unit cell"
+        raise ValueError(msg)
+
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
-    prepared = load_prepared_system(prepared_path)
     view_pdb = target_dir / "view.pdb"
     write_view_pdb(view_pdb, prepared)
 
     dcd_path = target_dir / "production.dcd" if dcd_out is None else Path(dcd_out)
     log_path = target_dir / "thermo.csv" if thermo_log_out is None else Path(thermo_log_out)
     thermo_reporter = _CSVThermoReporter(log_path)
-
-    ensemble = config.ensemble.strip().lower()
-    if ensemble not in {"nvt", "npt"}:
-        msg = f"unsupported ensemble {config.ensemble!r}, expected 'nvt' or 'npt'"
-        raise ValueError(msg)
 
     stages_summary: list[dict[str, Any]] = []
     current_prepared = prepared
@@ -754,16 +775,34 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
     _select_device(args.device)
     prepared_dir = Path(args.prepared)
     if args.staged or args.protocol_json is not None:
+        if args.resume_checkpoint is not None:
+            msg = (
+                "--resume-checkpoint is not supported with --staged or --protocol-json. "
+                "Resume a direct run instead"
+            )
+            raise ValueError(msg)
         if args.protocol_json is not None:
             raw_cfg = json.loads(Path(args.protocol_json).read_text(encoding="utf-8"))
             cfg = StagedProtocolConfig(**raw_cfg)
         else:
+            defaults = StagedProtocolConfig()
+            diag_interval = (
+                args.sample_interval
+                if args.diagnostic_interval is None
+                else args.diagnostic_interval
+            )
             cfg = StagedProtocolConfig(
-                minimize_steps=args.minimize_steps,
+                minimize_steps=(
+                    defaults.minimize_steps
+                    if args.minimize_steps is None
+                    else args.minimize_steps
+                ),
                 heat_steps=args.heat_steps,
                 heat_start_temperature=args.heat_start_temp,
                 heat_stages=args.heat_stages,
-                equil_steps=args.equil_steps,
+                equil_steps=(
+                    defaults.equil_steps if args.equil_steps is None else args.equil_steps
+                ),
                 production_steps=args.steps,
                 dt=args.dt,
                 temperature=args.temperature,
@@ -772,9 +811,9 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
                 pressure_atm=args.pressure_atm,
                 barostat_interval=args.barostat_interval,
                 barostat_mode=args.barostat_mode,
-                restraint_k=5.0 if args.restraint_k is None else args.restraint_k,
+                restraint_k=defaults.restraint_k if args.restraint_k is None else args.restraint_k,
                 sample_interval=args.sample_interval,
-                diagnostic_interval=args.diagnostic_interval or args.sample_interval,
+                diagnostic_interval=diag_interval,
                 seed=args.seed,
                 require_production=not args.allow_nonproduction,
             )
@@ -817,8 +856,8 @@ def _cmd_run(args: argparse.Namespace) -> dict[str, Any]:
         barostat_mode=args.barostat_mode if protocol_overrides is not None else None,
         restraint_k=0.0 if args.restraint_k is None else args.restraint_k,
         require_production=not args.allow_nonproduction,
-        minimize_steps=args.minimize_steps,
-        equilibration_steps=args.equil_steps,
+        minimize_steps=0 if args.minimize_steps is None else args.minimize_steps,
+        equilibration_steps=0 if args.equil_steps is None else args.equil_steps,
         protocol_overrides=protocol_overrides,
         checkpoint_out=args.checkpoint_out,
         resume_checkpoint=args.resume_checkpoint,
@@ -1113,8 +1152,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument("--sample-interval", type=int, default=50)
     run_p.add_argument("--diagnostic-interval", type=int, default=None)
-    run_p.add_argument("--minimize-steps", type=int, default=0)
-    run_p.add_argument("--equil-steps", type=int, default=0)
+    run_p.add_argument(
+        "--minimize-steps",
+        type=int,
+        default=None,
+        help="Minimization steps (defaults to 200 for --staged, 0 otherwise).",
+    )
+    run_p.add_argument(
+        "--equil-steps",
+        type=int,
+        default=None,
+        help="Equilibration steps (defaults to 500 for --staged, 0 otherwise).",
+    )
     run_p.add_argument(
         "--restraint-k",
         type=float,

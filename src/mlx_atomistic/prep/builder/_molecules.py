@@ -13,6 +13,8 @@ import numpy as np
 
 from mlx_atomistic.core import Atoms
 from mlx_atomistic.prep.builder._chemistry import (
+    SYMBOL_TO_Z,
+    Z_TO_SYMBOL,
     atomic_mass_from_symbol,
     atomic_number_from_symbol,
     normalize_element,
@@ -48,7 +50,21 @@ _MOL2_BOND_ORDER: dict[str, float] = {
 
 @dataclass(frozen=True)
 class MoleculeInput:
-    """Lightweight molecular geometry container for MLIP, QC, and MD workflows."""
+    """Lightweight molecular geometry container for MLIP, QC, and MD workflows.
+
+    Args:
+        symbols: Tuple of canonical chemical element symbols.
+        atomic_numbers: Integer atomic numbers with shape ``(n_atoms,)``.
+        positions: Cartesian coordinates in Angstrom with shape ``(n_atoms, 3)``.
+        masses: Atomic masses in Dalton with shape ``(n_atoms,)``.
+        bonds: Optional covalent bond index pairs with shape ``(n_bonds, 2)``.
+        bond_orders: Optional floating-point bond orders with shape ``(n_bonds,)``.
+        total_charge: Net integer molecular charge in elementary charge units.
+        spin: Spin multiplicity offset ``2S`` (number of unpaired electrons).
+        atom_names: Optional per-atom label strings.
+        name: Human-readable molecule title.
+        source_path: Optional path to the originating structure file.
+    """
 
     symbols: tuple[str, ...]
     atomic_numbers: np.ndarray
@@ -124,7 +140,15 @@ class MoleculeInput:
         charge: int | None = None,
         spin: int | None = None,
     ) -> MolecularSystem:
-        """Convert to an ``mlx_atomistic.qc.molecule.MolecularSystem`` in Bohr."""
+        """Convert to an ``mlx_atomistic.qc.molecule.MolecularSystem`` in Bohr.
+
+        Args:
+            charge: Optional net integer charge override. Defaults to ``self.total_charge``.
+            spin: Optional unpaired-electron count ``2S`` override. Defaults to ``self.spin``.
+
+        Returns:
+            ``MolecularSystem`` with coordinates converted to Bohr.
+        """
 
         from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 
@@ -141,7 +165,16 @@ class MoleculeInput:
         *,
         active_indices: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        """Return keyword arrays ready for ``MLIPForceTerm`` and MLIP inference."""
+        """Return keyword arrays ready for ``MLIPForceTerm`` and MLIP inference.
+
+        Args:
+            active_indices: Optional subset of atom indices defining the MLIP
+                active region. Defaults to all atoms in the molecule.
+
+        Returns:
+            Dictionary with ``atomic_numbers``, ``positions``, ``total_charge``,
+            and ``active_indices``.
+        """
 
         active = (
             np.arange(self.atom_count, dtype=np.int32)
@@ -156,6 +189,102 @@ class MoleculeInput:
         }
 
 
+_MOL2_DUMMY_TYPES: frozenset[str] = frozenset({"du", "lp", "any", "het", "hev", "hal", "*"})
+_GAFF_LEADING_ORGANIC: dict[str, str] = {
+    "c": "C",
+    "n": "N",
+    "o": "O",
+    "h": "H",
+    "s": "S",
+    "p": "P",
+}
+_MDL_BOND_ORDER: dict[int, float] = {
+    1: 1.0,
+    2: 2.0,
+    3: 3.0,
+    4: 1.5,
+    5: 1.5,
+    6: 1.5,
+    7: 1.5,
+    8: 1.0,
+    9: 1.0,
+    10: 1.0,
+}
+
+
+def _strict_element_symbol(token: str, *, context: str) -> str:
+    """Validate an explicit element token strictly against the periodic table."""
+
+    cleaned = token.strip()
+    if not cleaned or not cleaned.isalpha():
+        msg = f"unsupported or malformed element symbol {token!r} in {context}"
+        raise ValueError(msg)
+    upper = cleaned.upper()
+    if upper == "D":
+        return "H"
+    if upper in SYMBOL_TO_Z:
+        return Z_TO_SYMBOL[SYMBOL_TO_Z[upper]]
+    msg = f"unknown or dummy element symbol {token!r} in {context}"
+    raise ValueError(msg)
+
+
+def _resolve_mol2_element(atom_type: str, atom_name: str, *, context: str) -> str:
+    """Resolve a SYBYL or GAFF/GAFF2 MOL2 atom type to a canonical element symbol."""
+
+    raw = atom_type.strip()
+    if not raw:
+        msg = f"empty MOL2 atom type for atom {atom_name!r} in {context}"
+        raise ValueError(msg)
+    lower = raw.lower()
+    if lower in _MOL2_DUMMY_TYPES or lower.split(".", 1)[0] in _MOL2_DUMMY_TYPES:
+        msg = f"unsupported dummy or pseudo MOL2 atom type {atom_type!r} in {context}"
+        raise ValueError(msg)
+
+    # Standard dotted SYBYL types (e.g. C.ar, N.am, O.co2, Co.oh, Fe.oh).
+    if "." in raw:
+        prefix = raw.split(".", 1)[0]
+        return _strict_element_symbol(prefix, context=context)
+
+    # Properly capitalized element symbols (e.g. Ca, Cl, Br, Fe, Na, Zn, C, H).
+    if raw[0].isupper() and (len(raw) == 1 or raw[1:].islower()):
+        upper = raw.upper()
+        if upper == "D":
+            return "H"
+        if upper in SYMBOL_TO_Z:
+            return Z_TO_SYMBOL[SYMBOL_TO_Z[upper]]
+
+    # Explicit lowercase 2-letter halogens used in GAFF/GAFF2.
+    if lower == "cl":
+        return "Cl"
+    if lower == "br":
+        return "Br"
+
+    # Lowercase GAFF/GAFF2 atom types (ca, os, ho, hs, nb, nd, ne, nh, no, cf, cu, c3, ...).
+    if raw.islower():
+        if len(raw) == 1:
+            return _strict_element_symbol(raw, context=context)
+        if raw[0] in _GAFF_LEADING_ORGANIC:
+            return _GAFF_LEADING_ORGANIC[raw[0]]
+        if raw.upper() in SYMBOL_TO_Z:
+            return Z_TO_SYMBOL[SYMBOL_TO_Z[raw.upper()]]
+
+    # All-uppercase element tokens without dots (e.g. CL, BR, FE, NA).
+    if raw.isupper():
+        return _strict_element_symbol(raw, context=context)
+
+    msg = f"unrecognized MOL2 atom type {atom_type!r} for atom {atom_name!r} in {context}"
+    raise ValueError(msg)
+
+
+def _mdl_bond_order(btype: int, *, context: str) -> float:
+    """Convert an MDL CTfile bond type integer to a floating-point bond order."""
+
+    if btype not in _MDL_BOND_ORDER:
+        msg = f"unsupported MDL bond type {btype} in {context}"
+        raise ValueError(msg)
+    return _MDL_BOND_ORDER[btype]
+
+
 def _build_molecule(
     *,
     symbols: Sequence[str],
@@ -167,8 +296,13 @@ def _build_molecule(
     atom_names: Sequence[str] = (),
     name: str = "",
     source_path: str | None = None,
+    strict_elements: bool = False,
 ) -> MoleculeInput:
-    norm_symbols = tuple(normalize_element(sym) for sym in symbols)
+    context = source_path or name or "molecule"
+    norm_symbols = tuple(
+        _strict_element_symbol(sym, context=context) if strict_elements else normalize_element(sym)
+        for sym in symbols
+    )
     atomic_numbers = np.asarray(
         [atomic_number_from_symbol(sym) for sym in norm_symbols],
         dtype=np.int32,
@@ -228,9 +362,13 @@ def _parse_xyz(path: Path, *, total_charge: int | None, spin: int) -> MoleculeIn
             raise ValueError(msg)
         sym = toks[0]
         if sym.isdigit():
-            from mlx_atomistic.prep.builder._chemistry import Z_TO_SYMBOL
-
-            sym = Z_TO_SYMBOL[int(sym)]
+            z_num = int(sym)
+            if z_num not in Z_TO_SYMBOL:
+                msg = f"unsupported atomic number {z_num} in XYZ file {path}"
+                raise ValueError(msg)
+            sym = Z_TO_SYMBOL[z_num]
+        else:
+            sym = _strict_element_symbol(sym, context=str(path))
         symbols.append(sym)
         coords.append([float(toks[1]), float(toks[2]), float(toks[3])])
         if len(symbols) == n_atoms:
@@ -245,6 +383,7 @@ def _parse_xyz(path: Path, *, total_charge: int | None, spin: int) -> MoleculeIn
         spin=spin,
         name=comment or path.stem,
         source_path=str(path),
+        strict_elements=True,
     )
 
 
@@ -279,7 +418,8 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
         x = float(line[0:10].strip())
         y = float(line[10:20].strip())
         z = float(line[20:30].strip())
-        sym = line[31:34].strip() if len(line) >= 34 else line.split()[3]
+        sym_raw = line[31:34].strip() if len(line) >= 34 else line.split()[3]
+        sym = _strict_element_symbol(sym_raw, context=str(path))
         chg_code = 0
         if len(line) >= 39 and line[36:39].strip():
             try:
@@ -297,8 +437,11 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
         line = lines[bond_start + idx]
         a1 = int(line[0:3].strip()) - 1
         a2 = int(line[3:6].strip()) - 1
+        if not (0 <= a1 < n_atoms and 0 <= a2 < n_atoms) or a1 == a2:
+            msg = f"V2000 bond indices ({a1 + 1}, {a2 + 1}) out of range for {n_atoms} atoms"
+            raise ValueError(msg)
         btype = int(line[6:9].strip())
-        order = 1.5 if btype == 4 else float(btype)
+        order = _mdl_bond_order(btype, context=str(path))
         bonds.append((min(a1, a2), max(a1, a2)))
         orders.append(order)
 
@@ -312,8 +455,14 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
             toks = line[6:].split()
             if toks:
                 count = int(toks[0])
+                if len(toks) < 1 + 2 * count:
+                    msg = f"truncated M  CHG record in {path}: {line!r}"
+                    raise ValueError(msg)
                 for pair_idx in range(count):
                     a_idx = int(toks[1 + 2 * pair_idx]) - 1
+                    if not (0 <= a_idx < n_atoms):
+                        msg = f"M  CHG atom index {a_idx + 1} out of range for {n_atoms} atoms"
+                        raise ValueError(msg)
                     q_val = int(toks[2 + 2 * pair_idx])
                     m_chg_map[a_idx] = q_val
                 m_chg_found = True
@@ -328,7 +477,34 @@ def _parse_sdf_or_mol(path: Path, *, total_charge: int | None, spin: int) -> Mol
         spin=spin,
         name=mol_name,
         source_path=str(path),
+        strict_elements=True,
     )
+
+
+def _join_v3000_lines(lines: Sequence[str]) -> list[str]:
+    """Assemble logical V3000 records, joining trailing '-' continuation lines."""
+
+    records: list[str] = []
+    pending: list[str] = []
+    for raw in lines:
+        if raw.startswith("M  END") or raw.startswith("$$$$"):
+            break
+        if not raw.startswith("M  V30 "):
+            continue
+        fragment = raw[7:].rstrip("\r\n")
+        stripped_right = fragment.rstrip()
+        if stripped_right.endswith("-"):
+            pending.append(stripped_right[:-1])
+        else:
+            if pending:
+                pending.append(fragment)
+                records.append("".join(pending).strip())
+                pending.clear()
+            else:
+                records.append(fragment.strip())
+    if pending:
+        records.append("".join(pending).strip())
+    return records
 
 
 def _parse_sdf_v3000(
@@ -347,12 +523,7 @@ def _parse_sdf_v3000(
     orders: list[float] = []
 
     section: str | None = None
-    for raw in lines:
-        if raw.startswith("M  END") or raw.startswith("$$$$"):
-            break
-        if not raw.startswith("M  V30 "):
-            continue
-        body = raw[7:].strip()
+    for body in _join_v3000_lines(lines):
         if body == "BEGIN ATOM":
             section = "ATOM"
             continue
@@ -368,7 +539,7 @@ def _parse_sdf_v3000(
         toks = body.split()
         if section == "ATOM" and len(toks) >= 5:
             atom_id = int(toks[0])
-            sym = toks[1]
+            sym = _strict_element_symbol(toks[1], context=str(path))
             x, y, z = float(toks[2]), float(toks[3]), float(toks[4])
             atom_id_to_idx[atom_id] = len(symbols)
             symbols.append(sym)
@@ -378,10 +549,15 @@ def _parse_sdf_v3000(
                     parsed_charge += int(tok.split("=", 1)[1])
         elif section == "BOND" and len(toks) >= 4:
             btype = int(toks[1])
-            a1 = atom_id_to_idx[int(toks[2])]
-            a2 = atom_id_to_idx[int(toks[3])]
+            id1 = int(toks[2])
+            id2 = int(toks[3])
+            if id1 not in atom_id_to_idx or id2 not in atom_id_to_idx or id1 == id2:
+                msg = f"V3000 bond references invalid atom IDs ({id1}, {id2}) in {path}"
+                raise ValueError(msg)
+            a1 = atom_id_to_idx[id1]
+            a2 = atom_id_to_idx[id2]
             bonds.append((min(a1, a2), max(a1, a2)))
-            orders.append(1.5 if btype == 4 else float(btype))
+            orders.append(_mdl_bond_order(btype, context=str(path)))
 
     if not symbols:
         msg = f"V3000 SDF/MOL file {path} contains no atoms"
@@ -395,6 +571,7 @@ def _parse_sdf_v3000(
         spin=spin,
         name=mol_name,
         source_path=str(path),
+        strict_elements=True,
     )
 
 
@@ -403,6 +580,7 @@ def _parse_mol2(path: Path, *, total_charge: int | None, spin: int) -> MoleculeI
     section: str | None = None
     mol_name = path.stem
     mol_header_seen = False
+    mol_record_count = 0
 
     symbols: list[str] = []
     atom_names: list[str] = []
@@ -417,7 +595,12 @@ def _parse_mol2(path: Path, *, total_charge: int | None, spin: int) -> MoleculeI
         if not stripped or stripped.startswith("#"):
             continue
         if stripped.startswith("@<TRIPOS>"):
-            section = stripped[9:].upper()
+            next_section = stripped[9:].upper()
+            if next_section == "MOLECULE":
+                mol_record_count += 1
+                if mol_record_count > 1:
+                    break
+            section = next_section
             continue
         if section == "MOLECULE" and not mol_header_seen:
             mol_name = stripped
@@ -430,8 +613,7 @@ def _parse_mol2(path: Path, *, total_charge: int | None, spin: int) -> MoleculeI
             atom_id = int(toks[0])
             aname = toks[1]
             x, y, z = float(toks[2]), float(toks[3]), float(toks[4])
-            sybyl = toks[5].split(".", 1)[0]
-            elem = normalize_element(sybyl, aname)
+            elem = _resolve_mol2_element(toks[5], aname, context=str(path))
             atom_id_to_idx[atom_id] = len(symbols)
             symbols.append(elem)
             atom_names.append(aname)
@@ -443,8 +625,13 @@ def _parse_mol2(path: Path, *, total_charge: int | None, spin: int) -> MoleculeI
             toks = stripped.split()
             if len(toks) < 4:
                 continue
-            a1 = atom_id_to_idx[int(toks[1])]
-            a2 = atom_id_to_idx[int(toks[2])]
+            id1 = int(toks[1])
+            id2 = int(toks[2])
+            if id1 not in atom_id_to_idx or id2 not in atom_id_to_idx or id1 == id2:
+                msg = f"MOL2 bond references invalid atom IDs ({id1}, {id2}) in {path}"
+                raise ValueError(msg)
+            a1 = atom_id_to_idx[id1]
+            a2 = atom_id_to_idx[id2]
             btype = toks[3].lower()
             bonds.append((min(a1, a2), max(a1, a2)))
             orders.append(_MOL2_BOND_ORDER.get(btype, 1.0))
@@ -464,6 +651,7 @@ def _parse_mol2(path: Path, *, total_charge: int | None, spin: int) -> MoleculeI
         atom_names=atom_names,
         name=mol_name,
         source_path=str(path),
+        strict_elements=True,
     )
 
 

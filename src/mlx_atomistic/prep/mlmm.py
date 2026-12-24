@@ -790,22 +790,23 @@ def _covalent_excluded_exceptions(
     )
     all_cp = np.asarray(prepared.nonbonded_exception_charge_product, dtype=np.float64)
     kept_pairs = all_pairs[keep]
-    kept_cp = np.asarray(
-        prepared.nonbonded_exception_charge_product, dtype=np.float32
-    )[keep].copy()
+    kept_cp_f64 = all_cp[keep].copy()
     if charge_scheme == "shift" and modified_atoms and kept_pairs.shape[0] > 0:
         pairs_14 = _bond_graph_14_pairs(bonds, prepared.atom_count)
         inferred_coulomb14scale: float | None = None
+        ambiguous_coulomb14scale = False
         for row_idx, (a, b) in enumerate(all_pairs.tolist()):
             if (a, b) not in pairs_14:
                 continue
             old_cp = float(all_cp[row_idx])
             old_prod = float(charges_orig[a] * charges_orig[b])
             if old_cp != 0.0 and abs(old_prod) > 1.0e-12:
-                inferred_coulomb14scale = old_cp / old_prod
-                break
+                scale = old_cp / old_prod
+                if inferred_coulomb14scale is None:
+                    inferred_coulomb14scale = scale
+                elif not np.isclose(scale, inferred_coulomb14scale, rtol=1.0e-4, atol=1.0e-5):
+                    ambiguous_coulomb14scale = True
 
-        kept_cp_f64 = kept_cp.astype(np.float64)
         for row_idx, (a, b) in enumerate(kept_pairs.tolist()):
             if a not in modified_atoms and b not in modified_atoms:
                 continue
@@ -815,11 +816,18 @@ def _covalent_excluded_exceptions(
             old_cp = float(kept_cp_f64[row_idx])
             old_prod = float(charges_orig[a] * charges_orig[b])
             new_prod = float(charges_new[a] * charges_new[b])
-            if old_cp != 0.0 and old_prod != 0.0:
+            if old_cp != 0.0 and abs(old_prod) > 1.0e-12:
                 kept_cp_f64[row_idx] = old_cp * (new_prod / old_prod)
-            elif (a, b) in pairs_14 and inferred_coulomb14scale is not None:
-                kept_cp_f64[row_idx] = inferred_coulomb14scale * new_prod
-        kept_cp = kept_cp_f64.astype(np.float32)
+            elif (a, b) in pairs_14 and abs(old_prod) <= 1.0e-12:
+                if ambiguous_coulomb14scale:
+                    msg = (
+                        "cannot unambiguously infer coulomb14scale for zero-charge M2 "
+                        f"1-4 exception pair ({a}, {b}) across heterogeneous 1-4 scales"
+                    )
+                    raise SoluteStripError(msg)
+                if inferred_coulomb14scale is not None:
+                    kept_cp_f64[row_idx] = inferred_coulomb14scale * new_prod
+    kept_cp = kept_cp_f64.astype(np.float32)
 
     ordered = np.sort(active)
     left, right = np.triu_indices(ordered.size, k=1)

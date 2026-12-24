@@ -1401,21 +1401,25 @@ def test_covalent_charge_shift_updates_14_exception_when_m2_starts_zero():
     """Verify M2 atoms starting with q=0 receive updated 1-4 Coulomb exception products."""
 
     full = _build_peptide_chromophore_system(with_pme=False)
-    # Zero out M2 atom 0 (CA_prev, bonded to M1=3 -> 1-4 with active atom 6/11 via 0-3-5-6).
+    # Zero out M2 atom 0 (CA_prev, bonded to M1=3 -> 1-4 with active atom 6 via 0-3-5-6).
     charges = full.charges.copy()
     orig_q0 = float(charges[0])
-    # Move atom 0 charge onto distant environment atom 16 to keep net charge unchanged.
+    # Move atom 0 charge onto distant water oxygen (atom 23, no 1-4 rows) to keep net charge.
     charges[0] = 0.0
-    charges[16] = float(charges[16]) + orig_q0
+    charges[23] = float(charges[23]) + orig_q0
     # Zero out any existing 1-4 charge products involving atom 0 (since q0 == 0.0),
     # and include 1-4 pair (0, 6) via bond path 0-3-5-6 with initial q_prod == 0.0.
     exc_pairs = np.asarray(full.nonbonded_exception_pairs, dtype=np.int32)
     exc_cp = np.asarray(full.nonbonded_exception_charge_product, dtype=np.float32).copy()
     exc_sig = np.asarray(full.nonbonded_exception_sigma, dtype=np.float32).copy()
     exc_eps = np.asarray(full.nonbonded_exception_epsilon, dtype=np.float32).copy()
+    # Normalize all existing nonzero 1-4 rows to a uniform 1/1.2 scale for homogeneous test.
+    scale_14 = 1.0 / 1.2
     for idx, (a, b) in enumerate(exc_pairs.tolist()):
         if a == 0 or b == 0:
             exc_cp[idx] = 0.0
+        elif float(exc_cp[idx]) != 0.0:
+            exc_cp[idx] = np.float32(scale_14 * float(charges[a]) * float(charges[b]))
     if (0, 6) not in {tuple(int(x) for x in row) for row in exc_pairs.tolist()}:
         exc_pairs = np.vstack([exc_pairs, np.asarray([[0, 6]], dtype=np.int32)])
         exc_cp = np.concatenate([exc_cp, np.asarray([0.0], dtype=np.float32)])
@@ -1437,15 +1441,98 @@ def test_covalent_charge_shift_updates_14_exception_when_m2_starts_zero():
         expected_charge=0,
     )
     assert float(stripped.charges[0]) != 0.0
-    # Pair (0, 6) is a 1-4 pair (0-3-5-6) where atom 0 started at q=0 and atom 6 is active.
     stripped_pairs = [
         tuple(int(x) for x in row) for row in stripped.nonbonded_exception_pairs.tolist()
     ]
     assert (0, 6) in stripped_pairs
     pair_idx = stripped_pairs.index((0, 6))
-    # Original system uses coulomb14scale = 1.0 / 1.2 or inferred scale from nonzero 1-4 pairs.
-    assert float(stripped.nonbonded_exception_charge_product[pair_idx]) != 0.0
-    expected_qprod_sign = np.sign(float(stripped.charges[0]) * float(stripped.charges[6]))
-    assert np.sign(float(stripped.nonbonded_exception_charge_product[pair_idx])) == (
-        expected_qprod_sign
+    expected_cp = scale_14 * float(stripped.charges[0]) * float(stripped.charges[6])
+    assert float(stripped.nonbonded_exception_charge_product[pair_idx]) == pytest.approx(
+        expected_cp, rel=1e-5, abs=1e-6
     )
+
+    # Heterogeneous 1-4 scales must fail closed when a zero-charge M2 pair needs inference.
+    ambig_cp = exc_cp.copy()
+    for idx, (a, b) in enumerate(exc_pairs.tolist()):
+        if (a, b) == (4, 6):
+            ambig_cp[idx] = np.float32(0.5 * float(charges[a]) * float(charges[b]))
+    ambig_full = replace(modified_full, nonbonded_exception_charge_product=ambig_cp)
+    with pytest.raises(SoluteStripError, match="heterogeneous 1-4 scales"):
+        strip_covalent_active_region(
+            ambig_full,
+            CR2_ACTIVE,
+            charge_scheme="shift",
+            expected_charge=0,
+        )
+
+
+def test_covalent_charge_shift_preserves_explicit_14_zero_exclusion_and_rejects_ambiguous_scale():
+    full = _build_peptide_chromophore_system(with_pme=False)
+    # Atom 0 (M2) and atom 6 (active) form a 1-4 pair where both have nonzero original charges.
+    assert float(full.charges[0]) != 0.0
+    assert float(full.charges[6]) != 0.0
+    exc_pairs = np.vstack(
+        [np.asarray(full.nonbonded_exception_pairs, dtype=np.int32), np.asarray([[0, 6]])]
+    ).astype(np.int32)
+    exc_cp = np.concatenate(
+        [np.asarray(full.nonbonded_exception_charge_product, dtype=np.float32), [0.0]]
+    ).astype(np.float32)
+    exc_sig = np.concatenate(
+        [np.asarray(full.nonbonded_exception_sigma, dtype=np.float32), [3.4]]
+    ).astype(np.float32)
+    exc_eps = np.concatenate(
+        [np.asarray(full.nonbonded_exception_epsilon, dtype=np.float32), [0.2]]
+    ).astype(np.float32)
+    explicit_excl_full = replace(
+        full,
+        nonbonded_exception_pairs=exc_pairs,
+        nonbonded_exception_charge_product=exc_cp,
+        nonbonded_exception_sigma=exc_sig,
+        nonbonded_exception_epsilon=exc_eps,
+    )
+    stripped = strip_covalent_active_region(
+        explicit_excl_full,
+        CR2_ACTIVE,
+        charge_scheme="shift",
+        expected_charge=0,
+    )
+    pairs_list = [
+        tuple(int(x) for x in row) for row in stripped.nonbonded_exception_pairs.tolist()
+    ]
+    # Explicit 1-4 exclusion (old_cp == 0.0 with nonzero old_prod) must stay strictly 0.0!
+    assert float(stripped.nonbonded_exception_charge_product[pairs_list.index((0, 6))]) == 0.0
+
+
+def test_covalent_mlmm_rejects_duplicate_link_specs_and_subset_mlip():
+    def dummy_fn(pos: mx.array, z: mx.array):
+        del z
+        return mx.sum(pos * pos), -2.0 * pos
+
+    dup_spec = LinkAtomSpec(q1_local=0, q1_global=5, m1_global=3, scale=0.723)
+    with pytest.raises(ValueError, match="duplicate link spec"):
+        CovalentMLMMForceTerm(
+            dummy_fn,
+            CR2_ACTIVE,
+            [dup_spec, dup_spec],
+            atom_count=26,
+            atomic_numbers=[7, 6, 6, 7, 6, 8, 1, 1, 1, 1],
+        )
+
+    # MLIPForceTerm with subset active_indices must be rejected fail-closed.
+    n_qm = CR2_ACTIVE.size + 1
+    z_qm = np.array([7, 6, 6, 7, 6, 8, 1, 1, 1], dtype=np.int32)
+    subset_mlip = MLIPForceTerm(
+        lambda graph: mx.array(0.0, dtype=mx.float32),
+        atomic_numbers=z_qm,
+        active_indices=np.arange(n_qm - 1, dtype=np.int32),
+        cutoff=5.0,
+        periodic=False,
+    )
+    with pytest.raises(ValueError, match="subset"):
+        CovalentMLMMForceTerm(
+            subset_mlip,
+            CR2_ACTIVE,
+            [dup_spec],
+            atom_count=26,
+            atomic_numbers=z_qm,
+        )

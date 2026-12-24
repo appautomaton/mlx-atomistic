@@ -1246,3 +1246,300 @@ harmonic_improper_types = {
     assert prep.impropers.shape == (2, 4)
     assert np.allclose(prep.improper_k, 125.0)
     assert np.all(prep.improper_periodicity == 0.0)
+
+
+def test_charmm_cterm_ot1_ot2_bonding_rebuild_and_capping() -> None:
+    from mlx_atomistic.prep.builder._protonation import _heavy_neighbors_in_residue
+
+    gly_ot = Residue(
+        name="GLY",
+        resid=1,
+        chain_id="A",
+        atoms=[
+            AtomRecord("N", "N", np.array([0.0, 0.0, 0.0])),
+            AtomRecord("CA", "C", np.array([1.458, 0.0, 0.0])),
+            AtomRecord("C", "C", np.array([2.009, 1.420, 0.0])),
+            AtomRecord("OT1", "O", np.array([1.251, 2.390, 0.0])),
+            AtomRecord("OT2", "O", np.array([3.240, 1.560, 0.0])),
+        ],
+    )
+    st = Structure(chains=[Chain("A", [gly_ot])])
+    st.infer_bonds()
+    assert (2, 3) in st.bonds
+    assert (2, 4) in st.bonds
+    adj = _heavy_neighbors_in_residue(gly_ot, "GLY")
+    assert "OT1" in adj["C"] and "OT2" in adj["C"]
+
+    # Missing OT2 is rebuilt using OT1 as the reference carbonyl oxygen.
+    gly_ot1_only = Residue(
+        name="GLY",
+        resid=1,
+        chain_id="A",
+        atoms=[
+            AtomRecord("N", "N", np.array([0.0, 0.0, 0.0])),
+            AtomRecord("CA", "C", np.array([1.458, 0.0, 0.0])),
+            AtomRecord("C", "C", np.array([2.009, 1.420, 0.0])),
+            AtomRecord("OT1", "O", np.array([1.251, 2.390, 0.0])),
+        ],
+    )
+    cleaned = clean_structure(Structure(chains=[Chain("A", [gly_ot1_only])]))
+    res_atoms = cleaned.structure.chains[0].residues[0].atom_map()
+    assert "OXT" in res_atoms
+    assert (2, 4) in cleaned.structure.bonds
+
+    # Capping C-terminus renames OT1 -> O so peptide carbonyl is preserved.
+    capped = clean_structure(Structure(chains=[Chain("A", [gly_ot])]), cap_termini=True)
+    gly_capped = next(r for r in capped.structure.chains[0].residues if r.name == "GLY")
+    assert "O" in gly_capped.atom_map()
+    assert "OT1" not in gly_capped.atom_map()
+    assert "OT2" not in gly_capped.atom_map()
+
+
+def test_gaff_mol2_types_multi_record_and_strict_xyz_sdf_elements(tmp_path: Path) -> None:
+    # Lowercase GAFF/GAFF2 types (ca, os, ho, hs, nb, nd, ne, nh, no, cf, cu, cl, br)
+    # must resolve to organic elements, never metals (Ca, Os, Ho, Hs, Nb, Cf, Cu).
+    mol2 = tmp_path / "gaff_multi.mol2"
+    mol2.write_text(
+        "\n".join(
+            [
+                "@<TRIPOS>MOLECULE",
+                "gaff_test",
+                "15 2 0 0 0",
+                "SMALL",
+                "NO_CHARGES",
+                "@<TRIPOS>ATOM",
+                "  1 C1   0.0 0.0 0.0 ca 1 LIG 0.0",
+                "  2 O1   1.4 0.0 0.0 os 1 LIG 0.0",
+                "  3 H1   2.0 0.8 0.0 ho 1 LIG 0.0",
+                "  4 H2   2.0 -0.8 0.0 hs 1 LIG 0.0",
+                "  5 N1   3.0 0.0 0.0 nb 1 LIG 0.0",
+                "  6 N2   4.0 0.0 0.0 nd 1 LIG 0.0",
+                "  7 N3   5.0 0.0 0.0 ne 1 LIG 0.0",
+                "  8 N4   6.0 0.0 0.0 nh 1 LIG 0.0",
+                "  9 N5   7.0 0.0 0.0 no 1 LIG 0.0",
+                " 10 C2   8.0 0.0 0.0 cf 1 LIG 0.0",
+                " 11 C3   9.0 0.0 0.0 cu 1 LIG 0.0",
+                " 12 CL1 10.0 0.0 0.0 cl 1 LIG 0.0",
+                " 13 BR1 11.0 0.0 0.0 br 1 LIG 0.0",
+                " 14 CO1 12.0 0.0 0.0 Co.oh 1 LIG 0.0",
+                " 15 CA1 13.0 0.0 0.0 Ca 1 LIG 0.0",
+                "@<TRIPOS>BOND",
+                "  1 1 2 1",
+                "  2 2 3 1",
+                "@<TRIPOS>MOLECULE",
+                "second_record_should_be_ignored",
+                "1 0 0 0 0",
+                "@<TRIPOS>ATOM",
+                "  1 X1   0.0 0.0 0.0 Fe 1 LIG 0.0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mol = prepare_molecule_from_file(mol2)
+    assert mol.name == "gaff_test"
+    assert mol.atom_count == 15
+    assert mol.symbols == (
+        "C", "O", "H", "H", "N", "N", "N", "N", "N", "C", "C", "Cl", "Br", "Co", "Ca"
+    )
+
+    # Dummy/unknown tokens in XYZ and SDF fail closed instead of falling back to C/F.
+    for bad_tok in ("Du", "LP", "X", "*", "R1", "Foo"):
+        bad_xyz = tmp_path / f"bad_{abs(hash(bad_tok))}.xyz"
+        bad_xyz.write_text(f"1\nbad\n{bad_tok} 0.0 0.0 0.0\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="element"):
+            prepare_molecule_from_file(bad_xyz)
+
+    bad_sdf = tmp_path / "bad_elem.sdf"
+    bad_sdf.write_text(
+        "\n".join(
+            [
+                "bad",
+                "  test",
+                "",
+                "  1  0  0  0  0  0  0  0  0  0999 V2000",
+                "    0.0000    0.0000    0.0000 R1  0  0  0  0  0  0  0  0  0  0  0  0",
+                "M  END",
+                "$$$$",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="element"):
+        prepare_molecule_from_file(bad_sdf)
+
+
+def test_v3000_continuation_lines_and_sdf_bounds(tmp_path: Path) -> None:
+    v3000 = tmp_path / "wrapped_v3000.sdf"
+    v3000.write_text(
+        "\n".join(
+            [
+                "wrapped_anion",
+                "  mlx-atomistic",
+                "",
+                "  0  0  0     0  0            999 V3000",
+                "M  V30 BEGIN CTAB",
+                "M  V30 COUNTS 2 1 0 0 0",
+                "M  V30 BEGIN ATOM",
+                "M  V30 1 O 0.0000 0.0000 0.0000 0 -",
+                "M  V30 CHG=-1",
+                "M  V30 2 H 0.9600 0.0000 0.0000 0",
+                "M  V30 END ATOM",
+                "M  V30 BEGIN BOND",
+                "M  V30 1 8 1 2",
+                "M  V30 END BOND",
+                "M  V30 END CTAB",
+                "M  END",
+                "$$$$",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    mol = prepare_molecule_from_file(v3000)
+    assert mol.symbols == ("O", "H")
+    assert mol.total_charge == -1
+    assert mol.bonds.shape == (1, 2)
+
+    bad_bond_sdf = tmp_path / "bad_bond.sdf"
+    bad_bond_sdf.write_text(
+        "\n".join(
+            [
+                "bad_bond",
+                "  test",
+                "",
+                "  1  1  0  0  0  0  0  0  0  0999 V2000",
+                "    0.0000    0.0000    0.0000 O   0  0  0  0  0  0  0  0  0  0  0  0",
+                "  1  5  1  0  0  0  0",
+                "M  END",
+                "$$$$",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="out of range"):
+        prepare_molecule_from_file(bad_bond_sdf)
+
+
+def test_charmm_xml_composes_with_lj_force_and_4char_pdb_roundtrip(tmp_path: Path) -> None:
+    str_file = tmp_path / "plain_lig.str"
+    str_file.write_text(
+        "\n".join(
+            [
+                "* plain CHARMM residue with no special 1-4 or NBFIX",
+                "read rtf card append",
+                "MASS 1 C1 12.011 C",
+                "MASS 2 H1 1.008 H",
+                "RESI PLG 0.0",
+                "ATOM C1 C1 0.0",
+                "ATOM H1 H1 0.0",
+                "BOND C1 H1",
+                "END",
+                "read para card flex append",
+                "BONDS",
+                "C1 H1 340.0 1.09",
+                "NONBONDED",
+                "C1 0.0 -0.10 1.90",
+                "H1 0.0 -0.02 1.20",
+                "END",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    lig_xml = charmm_residue_to_xml(str_file, "PLG", class_to_type_map={"H1": "PARENT_H"})
+    parent_xml = """<ForceField>
+      <AtomTypes><Type name="PARENT_H" class="PARENT_H" element="H" mass="1.008"/></AtomTypes>
+      <NonbondedForce coulomb14scale="1.0" lj14scale="1.0">
+        <UseAttributeFromResidue name="charge"/>
+        <Atom type="PARENT_H" sigma="1.0" epsilon="0.0"/>
+      </NonbondedForce>
+      <LennardJonesForce lj14scale="1.0">
+        <Atom type="PARENT_H" sigma="0.22" epsilon="0.08"/>
+      </LennardJonesForce>
+    </ForceField>"""
+    ff = XMLForceField.from_xml_strings(parent_xml, lig_xml)
+    assert ff.has_lj_force is True
+    assert "C1" in ff.lj_atoms
+    assert "H1" not in ff.lj_atoms
+
+    # 4-character residue names round-trip through Structure.to_pdb_string() cleanly.
+    res_tip3 = Residue(
+        name="TIP3",
+        resid=1,
+        chain_id="W",
+        is_hetatm=True,
+        atoms=[AtomRecord("O", "O", np.array([1.0, 2.0, 3.0]))],
+    )
+    pdb_str = Structure(chains=[Chain("W", [res_tip3])]).to_pdb_string()
+    pdb_file = tmp_path / "tip3_rt.pdb"
+    pdb_file.write_text(pdb_str, encoding="utf-8")
+    loaded = load_structure(pdb_file, use_gemmi=False)
+    assert loaded.chains[0].chain_id == "W"
+    assert loaded.chains[0].residues[0].name == "TIP3"
+
+
+def test_wrapped_water_resid_collision_and_charmm_formal_charges() -> None:
+    from mlx_atomistic.prep.builder._xml_ff import infer_residue_net_charges
+
+    # Protein chain A resid 1 + wrapped water in chain A also with resid 1 must not collide.
+    ala = Residue(
+        name="ALA",
+        resid=1,
+        chain_id="A",
+        atoms=[
+            AtomRecord("N", "N", np.array([0.0, 0.0, 0.0])),
+            AtomRecord("CA", "C", np.array([1.458, 0.0, 0.0])),
+            AtomRecord("C", "C", np.array([2.009, 1.420, 0.0])),
+            AtomRecord("O", "O", np.array([1.251, 2.390, 0.0])),
+            AtomRecord("OXT", "O", np.array([3.240, 1.560, 0.0])),
+            AtomRecord("CB", "C", np.array([1.986, -0.773, -1.209])),
+        ],
+    )
+    wat = Residue(
+        name="HOH",
+        resid=1,
+        chain_id="A",
+        is_hetatm=True,
+        atoms=[AtomRecord("O", "O", np.array([10.0, 10.0, 10.0]))],
+    )
+    st = add_hydrogens(Structure(chains=[Chain("A", [ala, wat])]))
+    assert len(st.chains[0].residues) == 2
+    assert len([a for a in st.chains[0].residues[1].atoms if a.element == "H"]) == 2
+    assert len([a for a in st.chains[0].residues[0].atoms if a.element == "H"]) == 7
+
+    # CHARMM N-term HT1/HT2/HT3, PRO HN1/HN2, and HSP/ASPP/GLUP/CYT formal charges.
+    charmm_res = [
+        Residue(
+            name="HSP",
+            resid=1,
+            chain_id="A",
+            atoms=[
+                AtomRecord("N", "N", np.zeros(3)),
+                AtomRecord("HT1", "H", np.zeros(3)),
+                AtomRecord("HT2", "H", np.zeros(3)),
+                AtomRecord("HT3", "H", np.zeros(3)),
+            ],
+        ),
+        Residue(name="ASPP", resid=2, chain_id="A", atoms=[AtomRecord("CA", "C", np.zeros(3))]),
+        Residue(name="GLUP", resid=3, chain_id="A", atoms=[AtomRecord("CA", "C", np.zeros(3))]),
+        Residue(name="CYT", resid=4, chain_id="A", atoms=[AtomRecord("CA", "C", np.zeros(3))]),
+        Residue(
+            name="PRO",
+            resid=5,
+            chain_id="A",
+            atoms=[
+                AtomRecord("N", "N", np.zeros(3)),
+                AtomRecord("HN1", "H", np.zeros(3)),
+                AtomRecord("HN2", "H", np.zeros(3)),
+                AtomRecord("OT2", "O", np.zeros(3)),
+            ],
+        ),
+    ]
+    # Charges: HSP (+1 sidechain +1 HT1/2/3) + ASPP (0) + GLUP (0) + CYT (-1)
+    #          + PRO (+1 HN1/2 -1 OT2) = +1.0
+    assert infer_residue_net_charges(Structure(chains=[Chain("A", charmm_res)])) == pytest.approx(
+        1.0
+    )
