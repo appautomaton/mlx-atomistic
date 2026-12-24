@@ -52,6 +52,7 @@ from mlx_atomistic.prep.io import (
 )
 from mlx_atomistic.prep.runner import (
     _pressure_atm_to_internal,
+    _protected_prepared_inputs,
     _validate_output_paths,
     build_mlx_simulation_bundle,
     run_mlx,
@@ -367,10 +368,11 @@ def run_staged_protocol(
         staged_outputs["equilibrated_prepared_npz"] = eq_dir / NPZ_NAME
     _validate_output_paths(
         staged_outputs,
-        protected_inputs={
-            "prepared_system_json": input_base / JSON_NAME,
-            "prepared_system_npz": input_base / NPZ_NAME,
-        },
+        protected_inputs=_protected_prepared_inputs(
+            prepared_path,
+            base_dir=input_base,
+            metadata=prepared.metadata.to_json_dict(),
+        ),
         reserved_dirs=staged_reserved_dirs,
     )
 

@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import struct
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -708,15 +709,23 @@ def load_simulation_checkpoint(path: str | Path) -> SimulationCheckpoint:
 
 def _atomic_savez_compressed(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.tmp")
+    tmp_path: Path | None = None
     try:
-        with temporary.open("wb") as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.tmp-",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
             np.savez_compressed(handle, **payload)
             handle.flush()
             _fsync_descriptor(handle.fileno())
-        temporary.replace(path)
+        tmp_path.replace(path)
+        tmp_path = None
     finally:
-        temporary.unlink(missing_ok=True)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _load_diagnostic_axis(data, metadata: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:

@@ -523,3 +523,96 @@ def test_streaming_reporters_batch_writes_and_sync_headers(tmp_path: Path) -> No
         log_rep.flush()
     lines = csv_path.read_text(encoding="utf-8").strip().splitlines()
     assert len(lines) == 3
+
+
+def test_custom_prepared_json_is_protected_from_overwrite(tmp_path: Path) -> None:
+    """Custom-named prepared JSON inputs and their NPZ arrays stay protected."""
+
+    custom_dir = tmp_path / "custom_prep"
+    save_prepared_system(synthetic_prepared_system(), custom_dir)
+    custom_json = custom_dir / "custom-metadata.json"
+    (custom_dir / "prepared_system.json").rename(custom_json)
+    prep_npz = custom_dir / "prepared_system.npz"
+    orig_json_bytes = custom_json.read_bytes()
+    orig_npz_bytes = prep_npz.read_bytes()
+
+    with pytest.raises(ValueError, match="protected input"):
+        run_mlx(
+            custom_json,
+            dcd_out=custom_json,
+            save_npz=False,
+            steps=1,
+            sample_interval=1,
+            diagnostic_interval=1,
+            minimize_steps=0,
+            equilibration_steps=0,
+            temperature=0.0,
+            require_production=False,
+        )
+    assert custom_json.read_bytes() == orig_json_bytes
+
+    with pytest.raises(ValueError, match="protected input"):
+        run_mlx(
+            custom_json,
+            dcd_out=prep_npz,
+            save_npz=False,
+            steps=1,
+            sample_interval=1,
+            diagnostic_interval=1,
+            minimize_steps=0,
+            equilibration_steps=0,
+            temperature=0.0,
+            require_production=False,
+        )
+    assert prep_npz.read_bytes() == orig_npz_bytes
+
+    staged_custom = tmp_path / "staged_custom"
+    with pytest.raises(ValueError, match="protected input"):
+        cli_main(
+            [
+                "run",
+                str(custom_json),
+                "--out",
+                str(staged_custom),
+                "--staged",
+                "--allow-nonproduction",
+                "--dcd-out",
+                str(custom_json),
+                "--minimize-steps",
+                "0",
+                "--heat-steps",
+                "0",
+                "--equil-steps",
+                "1",
+                "--steps",
+                "1",
+            ]
+        )
+    assert custom_json.read_bytes() == orig_json_bytes
+    assert not staged_custom.exists()
+
+
+def test_atomic_savez_compressed_uses_unique_temp_name(tmp_path: Path) -> None:
+    """Saving trajectory.npz must not clobber a DCD named .trajectory.npz.tmp."""
+
+    prep_dir = tmp_path / "prep_atomic"
+    save_prepared_system(synthetic_prepared_system(), prep_dir)
+    out_dir = tmp_path / "out_atomic"
+    npz_out = out_dir / "trajectory.npz"
+    dcd_out = out_dir / ".trajectory.npz.tmp"
+
+    run_mlx(
+        prep_dir,
+        out=npz_out,
+        dcd_out=dcd_out,
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        minimize_steps=0,
+        equilibration_steps=0,
+        temperature=0.0,
+        require_production=False,
+    )
+    assert npz_out.exists()
+    assert dcd_out.exists()
+    assert read_dcd_frames(dcd_out).n_frames == 3

@@ -1556,6 +1556,36 @@ def _validate_output_paths(
                 raise ValueError(msg)
 
 
+def _protected_prepared_inputs(
+    prepared_path: Path | None,
+    *,
+    base_dir: Path | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> dict[str, Path] | None:
+    if prepared_path is None:
+        return None
+    resolved_base = (
+        base_dir
+        if base_dir is not None
+        else (prepared_path.parent if prepared_path.is_file() else prepared_path)
+    )
+    protected: dict[str, Path] = {
+        "prepared_system_json": resolved_base / JSON_NAME,
+        "prepared_system_npz": resolved_base / NPZ_NAME,
+    }
+    if prepared_path.is_file():
+        protected["prepared_input_file"] = prepared_path
+    if metadata is not None:
+        for key in ("npz_path", "arrays_path"):
+            raw = metadata.get(key)
+            if isinstance(raw, (str, Path)) and str(raw):
+                candidate = Path(raw)
+                protected[f"prepared_metadata_{key}"] = (
+                    candidate if candidate.is_absolute() else resolved_base / candidate
+                )
+    return protected
+
+
 def _resolve_topology_output_path(
     *,
     prepared_dir: Path | None,
@@ -1566,17 +1596,22 @@ def _resolve_topology_output_path(
 ) -> Path:
     """Resolve companion topology destination beside outputs, avoiding read-only inputs."""
 
+    base_dir = (
+        prepared_dir.parent
+        if (prepared_dir is not None and prepared_dir.is_file())
+        else prepared_dir
+    )
     if topology_out is not None:
         return Path(topology_out)
-    if prefer_prepared_dir and prepared_dir is not None and os.access(prepared_dir, os.W_OK):
-        return prepared_dir / VIEW_PDB_NAME
+    if prefer_prepared_dir and base_dir is not None and os.access(base_dir, os.W_OK):
+        return base_dir / VIEW_PDB_NAME
     if out is not None:
         return Path(out).parent / VIEW_PDB_NAME
     first_aux = next((Path(item) for item, _ in auxiliary_outputs if item is not None), None)
     if first_aux is not None:
         return first_aux.parent / VIEW_PDB_NAME
-    if prepared_dir is not None:
-        return prepared_dir / VIEW_PDB_NAME
+    if base_dir is not None:
+        return base_dir / VIEW_PDB_NAME
     msg = "cannot determine companion topology output path"
     raise ValueError(msg)
 
@@ -1684,13 +1719,18 @@ def run_mlx(
     if not effective_retain_sampled_frames and xtc_out is not None:
         msg = "xtc_out requires retain_sampled_frames=True"
         raise ValueError(msg)
+    input_base = (
+        (prepared_dir.parent if prepared_dir.is_file() else prepared_dir)
+        if prepared_dir is not None
+        else None
+    )
     effective_out: Path | None
     if not save_npz:
         effective_out = None
     elif out is not None:
         effective_out = Path(out)
-    elif prepared_dir is not None and effective_retain_sampled_frames:
-        effective_out = prepared_dir / TRAJECTORY_NAME
+    elif input_base is not None and effective_retain_sampled_frames:
+        effective_out = input_base / TRAJECTORY_NAME
     else:
         effective_out = None
     topology_outputs = [(dcd_out, "dcd"), (xtc_out, "xtc")]
@@ -1699,18 +1739,13 @@ def run_mlx(
     )
     planned_topology_path: Path | None = (
         _resolve_topology_output_path(
-            prepared_dir=prepared_dir,
+            prepared_dir=input_base,
             out=effective_out,
             topology_out=topology_out,
             auxiliary_outputs=topology_outputs,
             prefer_prepared_dir=save_npz,
         )
         if needs_topology
-        else None
-    )
-    input_base = (
-        (prepared_dir.parent if prepared_dir.is_file() else prepared_dir)
-        if prepared_dir is not None
         else None
     )
     _validate_output_paths(
@@ -1722,13 +1757,10 @@ def run_mlx(
             "thermo_log_out": thermo_log_out,
             "checkpoint_out": checkpoint_out,
         },
-        protected_inputs=(
-            {
-                "prepared_system_json": input_base / JSON_NAME,
-                "prepared_system_npz": input_base / NPZ_NAME,
-            }
-            if input_base is not None
-            else None
+        protected_inputs=_protected_prepared_inputs(
+            prepared_dir,
+            base_dir=input_base,
+            metadata=artifact.metadata,
         ),
         reserved_dirs=({"prepared_dir": input_base} if input_base is not None else None),
         resume_checkpoint=resume_checkpoint,
@@ -1928,7 +1960,7 @@ def run_mlx(
     if planned_topology_path is not None:
         topology_path = _trajectory_topology_path(
             prepared_system,
-            prepared_dir=prepared_dir,
+            prepared_dir=input_base,
             out=effective_out,
             topology_out=topology_out,
             auxiliary_outputs=topology_outputs,
