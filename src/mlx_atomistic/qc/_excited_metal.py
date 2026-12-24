@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from functools import cache
 from typing import Literal
 
@@ -99,6 +100,8 @@ def resolve_excited_backend(
         return "cpu"
     if validated == "metal":
         return "metal"
+    if os.environ.get("MLX_ATOMISTIC_DEVICE", "").strip().lower() == "cpu":
+        return "cpu"
     if tol is not None and tol < _AUTO_METAL_MIN_TOL:
         return "cpu"
     if (
@@ -142,10 +145,6 @@ def _gpu_fp32_probe() -> tuple[bool, bool]:
         mx.eval(probe_mv_r, probe_mv_l)
         gemv_exact = (probe_mv_r.item() == expected) and (probe_mv_l.item() == expected)
         return True, gemv_exact
-
-
-def _gpu_requires_block_matmul() -> bool:
-    return _gpu_fp32_probe()[0]
 
 
 def _gpu_exact_matmul(a: mx.array, b: mx.array) -> mx.array:

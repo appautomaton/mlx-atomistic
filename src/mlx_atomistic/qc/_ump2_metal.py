@@ -636,7 +636,11 @@ def _build_spin_b_iap_metal(
 
         del c_occ_gpu, c_vir_gpu
         if keep_on_gpu:
-            out_gpu = gpu_slabs[0] if len(gpu_slabs) == 1 else mx.concatenate(gpu_slabs, axis=2)
+            out_gpu = (
+                mx.contiguous(gpu_slabs[0])
+                if len(gpu_slabs) == 1
+                else mx.concatenate(gpu_slabs, axis=2)
+            )
             mx.eval(out_gpu)
             gpu_slabs.clear()
             return out_gpu

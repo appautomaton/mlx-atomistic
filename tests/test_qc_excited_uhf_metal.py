@@ -285,9 +285,46 @@ def test_folded_adc2_warm_start_inexact_newton_edge_cases() -> None:
         assert max_omega_seen <= safe_up + 1e-12
         assert not conv_pole
 
+    # 4. Orthogonal-irrep state crossing during small local Newton shift (< 1e-2)
+    # must still be detected when final certification probes the full subspace.
+    d2_loc = 0.40
+    diag_loc = np.linspace(0.55, 2.50, n_dim)
+    diag_loc[0] = 0.35
+    diag_loc[1] = 0.3445
+    diag_loc[2] = 0.3448
+    diag_loc[20] = 0.38
+    c0_sq = 0.0004
+    c20_sq = 0.0023
+
+    def local_cross_matvec(v: np.ndarray, omega: float) -> tuple[np.ndarray, float]:
+        out = diag_loc * v
+        denom = d2_loc - omega
+        out[0] -= (c0_sq / denom) * v[0]
+        out[20] -= (c20_sq / denom) * v[20]
+        x2_n2 = float((c0_sq * (v[0] ** 2) + c20_sq * (v[20] ** 2)) / (denom * denom))
+        return out, x2_n2
+
+    w20_exact = 0.5 * (0.78 - np.sqrt(0.78 * 0.78 - 4.0 * (0.38 * 0.40 - c20_sq)))
+    w0_exact = 0.5 * (0.75 - np.sqrt(0.75 * 0.75 - 4.0 * (0.35 * 0.40 - c0_sq)))
+    assert w20_exact < w0_exact < 0.3445
+    # At omega_guess=0.334, state 20 sits above states {0, 1, 2}, then drops below
+    # state 0 within a < 1e-2 Newton step toward 0.343.
+    roots_loc, _, _, conv_loc, _ = _solve_folded_adc2_roots(
+        local_cross_matvec,
+        diag_loc,
+        2,
+        np.array([0.334, 0.3445]),
+        init_vecs[:, :3],
+        d2_loc,
+        tol=1e-7,
+        max_iter=40,
+    )
+    assert conv_loc
+    np.testing.assert_allclose(roots_loc, np.array([w20_exact, w0_exact]), rtol=0.0, atol=1e-6)
+
 
 def test_resolve_excited_backend_routing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify auto routing honors Metal availability, device, size, and tolerance."""
+    """Verify auto routing honors Metal availability, env, device, size, and tolerance."""
 
     assert resolve_excited_backend("cpu", n_dim=10_000, n_aux=2_000) == "cpu"
 
@@ -297,6 +334,12 @@ def test_resolve_excited_backend_routing(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
+    # MLX_ATOMISTIC_DEVICE=cpu overrides auto even before mx.default_device changes.
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "cpu")
+    assert resolve_excited_backend("auto", n_dim=10_000, n_aux=2_000) == "cpu"
+    assert resolve_excited_backend("metal", n_dim=10, n_aux=10) == "metal"
+
+    monkeypatch.delenv("MLX_ATOMISTIC_DEVICE", raising=False)
     assert resolve_excited_backend("auto", n_dim=64, n_aux=100) == "cpu"
     assert resolve_excited_backend("auto", n_dim=512, n_aux=100) == "metal"
     assert resolve_excited_backend("auto", n_dim=200, n_aux=5_000) == "metal"
@@ -568,8 +611,10 @@ def test_excited_metal_multislab_and_auto_routing(monkeypatch: pytest.MonkeyPatc
     ri_ch2 = build_ri_integrals(ch2, "def2-svp", aux_basis="def2-svp-jkfit")
     uhf_ch2 = run_uhf(ri_ch2, spin=2, config=_TIGHT_UHF_CFG)
 
-    adc_cpu = run_ri_adc2(rhf_h2co, ri_h2co, n_roots=3, backend="cpu")
-    uadc_cpu = run_ri_uadc2(uhf_ch2, ri_ch2, n_roots=2, backend="cpu")
+    dip_h2co = compute_dipole_integrals(load_basis(h2co, "def2-svp"))
+    dip_ch2 = compute_dipole_integrals(load_basis(ch2, "def2-svp"))
+    adc_cpu = run_ri_adc2(rhf_h2co, ri_h2co, dipole_ao=dip_h2co, n_roots=3, backend="cpu")
+    uadc_cpu = run_ri_uadc2(uhf_ch2, ri_ch2, dipole_ao=dip_ch2, n_roots=2, backend="cpu")
 
     # Force multi-slab and multi-tile execution paths on small systems.
     with monkeypatch.context() as patch:
@@ -579,8 +624,20 @@ def test_excited_metal_multislab_and_auto_routing(monkeypatch: pytest.MonkeyPatc
         patch.setattr(_excited_metal_mod, "_ADC2_SLAB_CAP_BYTES", 4096)
         patch.setattr(_excited_metal_mod, "_ADC2_PAIR_CAP_BYTES", 4096)
         patch.setattr(_excited_metal_mod, "_V_RESIDENT_CAP_BYTES", 1024)
-        adc_tiled = run_ri_adc2(rhf_h2co, ri_h2co, n_roots=3, backend="metal")
-        uadc_tiled = run_ri_uadc2(uhf_ch2, ri_ch2, n_roots=2, backend="metal")
+        adc_tiled = run_ri_adc2(
+            rhf_h2co,
+            ri_h2co,
+            dipole_ao=dip_h2co,
+            n_roots=3,
+            backend="metal",
+        )
+        uadc_tiled = run_ri_uadc2(
+            uhf_ch2,
+            ri_ch2,
+            dipole_ao=dip_ch2,
+            n_roots=2,
+            backend="metal",
+        )
 
     np.testing.assert_allclose(
         adc_tiled.excitation_energies,
@@ -588,11 +645,27 @@ def test_excited_metal_multislab_and_auto_routing(monkeypatch: pytest.MonkeyPatc
         rtol=0.0,
         atol=1e-4,
     )
+    assert adc_cpu.oscillator_strengths is not None
+    assert adc_tiled.oscillator_strengths is not None
+    np.testing.assert_allclose(
+        adc_tiled.oscillator_strengths,
+        adc_cpu.oscillator_strengths,
+        rtol=0.0,
+        atol=1e-3,
+    )
     np.testing.assert_allclose(
         uadc_tiled.excitation_energies,
         uadc_cpu.excitation_energies,
         rtol=0.0,
         atol=1e-4,
+    )
+    assert uadc_cpu.oscillator_strengths is not None
+    assert uadc_tiled.oscillator_strengths is not None
+    np.testing.assert_allclose(
+        uadc_tiled.oscillator_strengths,
+        uadc_cpu.oscillator_strengths,
+        rtol=0.0,
+        atol=1e-3,
     )
 
     # Confirm multi-slab apply_m11_2 stays GPU-resident between pass 1 and pass 2
@@ -617,7 +690,6 @@ def test_excited_metal_multislab_and_auto_routing(monkeypatch: pytest.MonkeyPatc
                 backend="metal",
             ) as ctx_gpu,
         ):
-            patch.setattr(_excited_metal_mod, "_ADC2_SLAB_CAP_BYTES", 4096)
             assert ctx_gpu._adc2_metal is not None
             ctx_gpu._adc2_metal.bi_slab = 2
             x_probe = rng.standard_normal((ctx_cpu.n_occ_act, ctx_cpu.n_virt))
@@ -847,6 +919,24 @@ def test_ump2_metal_multitile_frozen_core_and_gpu_reuse(
     )
     assert abs(e_os_multi - ump2_cpu.opposite_spin_energy) <= 1e-5
     assert len(infos_multi) == (uhf_cpu.n_alpha - 1) * (uhf_cpu.n_beta - 1)
+    # GPU-resident b_iap feeds opposite-spin tiles without host->GPU re-uploads
+    # (only small double-float partial readbacks are counted in copy_bytes).
+    e_os_host, infos_host = _ump2_metal_mod.run_riump2_os_mlx_fp32(
+        np.asarray(b_iap_a_gpu, dtype=np.float32),
+        np.asarray(b_iap_b_gpu, dtype=np.float32),
+        uhf_cpu.mo_energies_alpha[1 : uhf_cpu.n_alpha],
+        uhf_cpu.mo_energies_alpha[uhf_cpu.n_alpha :],
+        uhf_cpu.mo_energies_beta[1 : uhf_cpu.n_beta],
+        uhf_cpu.mo_energies_beta[uhf_cpu.n_beta :],
+        block_a=1,
+        block_b=1,
+        working_set_bytes=None,
+        _cap_bytes=1,
+    )
+    assert abs(e_os_host - e_os_multi) <= 1e-6
+    assert sum(info.copy_bytes for info in infos_multi) < sum(
+        info.copy_bytes for info in infos_host
+    )
     # Also verify low-budget host-staging fallback.
     with monkeypatch.context() as patch:
         patch.setattr(_ump2_metal_mod, "_UMP2_METAL_RESIDENT_B_IAP_CAP_BYTES", 0)
@@ -868,6 +958,7 @@ def test_ump2_metal_multitile_frozen_core_and_gpu_reuse(
         (_CH2_TRIPLET_ANGSTROM, 0, 2),
         (_OH_RADICAL_ANGSTROM, 0, 1),
         (_H2_TRIPLET_ANGSTROM, 0, 2),
+        (_H2_PLUS_ANGSTROM, 1, 1),
     ],
 )
 def test_uhf_and_ump2_ozaki_metal_parity(
@@ -914,7 +1005,8 @@ def test_uhf_and_ump2_ozaki_metal_parity(
         ),
     )
     assert ump2_oz.backend_used == "ozaki"
-    assert any(info.route == "gpu" for info in ump2_oz.gemm_info)
+    if ump2_cpu.correlation_energy != 0.0:
+        assert any(info.route == "gpu" for info in ump2_oz.gemm_info)
     assert abs(ump2_oz.total_energy - ump2_cpu.total_energy) <= 1e-10
     assert abs(ump2_oz.correlation_energy - ump2_cpu.correlation_energy) <= 1e-10
     assert abs(ump2_oz.alpha_alpha_energy - ump2_cpu.alpha_alpha_energy) <= 1e-10

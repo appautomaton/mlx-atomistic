@@ -2585,7 +2585,7 @@ def _solve_folded_adc2_roots(
     warm_vecs = vec_guesses.copy()
 
     has_adc2_warm = False
-    last_omega: float | None = None
+    last_full_omega: float | None = None
     k = 0
     while k < n_roots:
         omega = float(omega_guesses[k])
@@ -2623,13 +2623,15 @@ def _solve_folded_adc2_roots(
             else:
                 inner_tol = max(dav_tol, 1e-3)
 
-            # Reuse a tight warm-start subspace only during local Newton
-            # refinement of the same root so irrep crossings cannot lock out.
+            # Reuse a tight warm-start subspace only on inexact local Newton
+            # steps close to the last full-subspace probe so certification
+            # always checks the full subspace for orthogonal-irrep crossings.
             local_refine = (
                 has_adc2_warm
                 and macro_step > 0
-                and last_omega is not None
-                and abs(omega_cur - last_omega) <= 1e-2
+                and inner_tol > dav_tol
+                and last_full_omega is not None
+                and abs(omega_cur - last_full_omega) <= 1e-2
             )
             init_sub = n_eval if local_refine else None
             guess_cols = (
@@ -2649,7 +2651,8 @@ def _solve_folded_adc2_roots(
             )
             warm_vecs = cur_evecs
             has_adc2_warm = True
-            last_omega = omega_cur
+            if not local_refine:
+                last_full_omega = omega_cur
             lam = float(cur_evals[k])
             xk = cur_evecs[:, k]
             _, cur_x2_n2 = m_eff_matvec(xk, omega_cur)

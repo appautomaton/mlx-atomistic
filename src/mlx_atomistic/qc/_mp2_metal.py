@@ -10,7 +10,6 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic._metal_precision import matmul_fp32
 from mlx_atomistic._ozaki import GemmInfo
 from mlx_atomistic._ozaki import metal as _ozaki_metal
 from mlx_atomistic._ozaki.policy import (
@@ -315,6 +314,39 @@ def _mpp_fp32_kernel(rows_per_group: int):
 def _supports_mpp_fp32() -> bool:
     host = _ozaki_metal.hardware()
     return host.apple_family == 10 and host.macos_major >= 26
+
+
+def _block_matmul_gpu(a: mx.array, b: mx.array) -> mx.array:
+    return mx.block_masked_mm(a, b, block_size=32, mask_out=mx.ones((1, 1), dtype=mx.bool_))
+
+
+@cache
+def _mp2_gpu_uses_block_matmul() -> bool:
+    """Probe directly on ``mx.gpu`` whether ``mx.matmul`` applies TF32 rounding."""
+
+    with mx.stream(mx.gpu):
+        x = mx.full((64, 128), 1.0 + 2.0**-12, dtype=mx.float32)
+        weight = mx.ones((128, 128), dtype=mx.float32)
+        expected = 128.03125
+        probe = mx.matmul(x, mx.swapaxes(weight, 0, 1))[0, 0]
+        mx.eval(probe)
+        if probe.item() == expected:
+            return False
+        probe_blk = _block_matmul_gpu(x, mx.swapaxes(weight, 0, 1))[0, 0]
+        mx.eval(probe_blk)
+        if probe_blk.item() != expected:
+            msg = (
+                "MLX did not preserve FP32 matrix products on Metal GPU. "
+                "Restart with MLX_ENABLE_TF32=0."
+            )
+            raise RuntimeError(msg)
+        return True
+
+
+def _mp2_gpu_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
+    """Multiply FP32 arrays on ``mx.gpu`` without TF32 rounding."""
+
+    return _block_matmul_gpu(a, b) if _mp2_gpu_uses_block_matmul() else mx.matmul(a, b)
 
 
 def _fp32_padded_extent(size: int) -> int:
@@ -990,14 +1022,14 @@ def run_rimp2_mlx_fp32(
                     elif use_mpp:
                         m_i = bi * n_virt
                         n_j = bj * n_virt
-                        i_flat = matmul_fp32(
+                        i_flat = _mp2_gpu_matmul_fp32(
                             b_i_gpu[:m_i, :],
                             mx.swapaxes(b_j_gpu[:n_j, :], 0, 1),
                         )
                         reduce_padded_n = n_j
                     else:
                         assert b_j_t is not None
-                        i_flat = matmul_fp32(b_i_gpu, b_j_t)
+                        i_flat = _mp2_gpu_matmul_fp32(b_i_gpu, b_j_t)
                         reduce_padded_n = pn
                     partials = _dispatch_mp2_reduce(
                         i_flat,
@@ -1121,7 +1153,7 @@ def warmup_mp2_metal_kernels(*, include_ozaki: bool = True) -> None:
         else:
             a32 = mx.array(rng.standard_normal((256, 256)).astype(np.float32))
             b32 = mx.array(rng.standard_normal((256, 256)).astype(np.float32))
-            c32 = matmul_fp32(a32, mx.swapaxes(b32, 0, 1))
+            c32 = _mp2_gpu_matmul_fp32(a32, mx.swapaxes(b32, 0, 1))
             mx.eval(p_f32, p_u64, transposed, c32)
             del a32, b32, c32
         del eps_occ_df, eps_vir_df, dummy_f32, p_f32, dummy_u64, p_u64, dummy_planes
