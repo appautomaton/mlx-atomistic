@@ -26,6 +26,7 @@ from mlx_atomistic.qc import (
     UHFResult,
     _backend,
     _dispatch,
+    _eri_metal,
     _mp2_metal,
     _ump2_metal,
     _validation,
@@ -686,14 +687,15 @@ def test_p1g_astra_replay_3_same_spin_double_float_decode_and_guard(
 def test_p2_1_eri_precision_records_actual_per_bucket_execution(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify P2 #1: RIIntegrals.eri_precision records actual per-bucket execution precision."""
+    """Verify P2 #1: RIIntegrals.eri_precision and eri_schwarz_tol come from actual execution."""
 
     h2 = _h2_system(1.4, axis="z")
     aux_norm = load_basis(h2, "def2-svp-jkfit")
     orb_norm = load_basis(h2, "sto-3g")
 
     # Build an s-only orbital basis whose exponents exceed _FP32_SAFE_EXP_MAX (1e15).
-    # can_use_metal_eri_3c predicts True (l=0), yet every bucket falls back to CPU FP64.
+    # Real compute_eri_3c_metal_with_info runs every bucket via CPU FP64 fallback while
+    # still applying Schwarz screening.
     extreme_shells = tuple(
         BasisShell.from_raw(
             atom_index=idx,
@@ -714,40 +716,31 @@ def test_p2_1_eri_precision_records_actual_per_bucket_execution(
         max_l=0,
     )
 
-    # Simulate Metal GPU default device safely on CPU without touching GPU kernels.
-    monkeypatch.setattr(_integrals_mod, "can_use_metal_eri_3c", lambda b, a: True)
-    monkeypatch.setattr(
-        _integrals_mod,
-        "compute_eri_3c_metal",
-        lambda b, a, **kw: _integrals_mod.compute_eri_3c_tensor(
-            b, a, pair_screen_tol=kw.get("pair_screen_tol", 1e-15)
-        ),
-    )
+    assert not hasattr(_integrals_mod, "_eri_3c_executes_fp32_bucket")
+
+    # Allow real compute_eri_3c_metal_with_info to enter its bucket loop on CPU without
+    # executing any Metal GPU kernel (every bucket either falls back to CPU or is screened).
+    monkeypatch.setattr(_integrals_mod, "can_use_metal_eri_3c", lambda b, a, **kw: True)
+    monkeypatch.setattr(_eri_metal, "can_use_metal_eri_3c", lambda b, a, **kw: True)
+    monkeypatch.setattr(_eri_metal, "_bounded_eri_metal_allocator", lambda cap: nullcontext())
+    monkeypatch.setattr(_eri_metal.mx, "stream", lambda dev: nullcontext())
     monkeypatch.setattr(_integrals_mod.mx.metal, "is_available", lambda: False)
 
-    # 1. Extreme exponents: every bucket has ao_fp32_ok == False -> actual precision is "fp64".
-    assert not _integrals_mod._eri_3c_executes_fp32_bucket(
-        orb_extreme,
-        aux_norm,
-        pair_screen_tol=1e-15,
-        schwarz_tol=1e-12,
-    )
+    # 1. Extreme exponents: real compute_eri_3c_metal_with_info executes CPU FP64 fallback
+    # buckets -> eri_precision="fp64" while still recording applied schwarz_tol.
     ri_extreme = build_ri_integrals(
         h2,
         orb_extreme,
         aux_basis=aux_norm,
         eri_precision="fp32",
         eri_backend="metal",
+        schwarz_tol=1e-12,
     )
     assert ri_extreme.eri_precision == "fp64"
+    assert ri_extreme.eri_schwarz_tol == pytest.approx(1e-12)
 
-    # 2. All buckets screened out by Schwarz -> zero Metal FP32 buckets -> "fp64".
-    assert not _integrals_mod._eri_3c_executes_fp32_bucket(
-        orb_norm,
-        aux_norm,
-        pair_screen_tol=1e-15,
-        schwarz_tol=1e30,
-    )
+    # 2. All buckets screened out by Schwarz (schwarz_tol=1e30) -> eri_precision="fp64"
+    # AND eri_schwarz_tol=1e30 (independent of eri_precision).
     ri_screened = build_ri_integrals(
         h2,
         orb_norm,
@@ -757,22 +750,55 @@ def test_p2_1_eri_precision_records_actual_per_bucket_execution(
         schwarz_tol=1e30,
     )
     assert ri_screened.eri_precision == "fp64"
+    assert ri_screened.eri_schwarz_tol == pytest.approx(1e30)
 
-    # 3. Normal basis with eligible FP32 buckets -> actual precision is "fp32".
-    assert _integrals_mod._eri_3c_executes_fp32_bucket(
-        orb_norm,
-        aux_norm,
-        pair_screen_tol=1e-15,
-        schwarz_tol=1e-12,
-    )
-    ri_normal = build_ri_integrals(
+    # 3. When compute_eri_3c_metal_with_info reports actual used_fp32=True, build_ri_integrals
+    # records eri_precision="fp32" and propagates b_prec="fp32" + eri_schwarz_tol.
+    def _fake_with_info(b, a, **kw):
+        s_tol = float(kw.get("schwarz_tol", 0.0))
+        return (
+            _integrals_mod.compute_eri_3c_tensor(
+                b, a, pair_screen_tol=kw.get("pair_screen_tol", 1e-15)
+            ),
+            _eri_metal.Eri3cExecutionInfo(
+                used_fp32=True,
+                schwarz_applied=s_tol > 0.0,
+                schwarz_tol=s_tol if s_tol > 0.0 else 0.0,
+            ),
+        )
+
+    monkeypatch.setattr(_integrals_mod, "compute_eri_3c_metal_with_info", _fake_with_info)
+    ri_fp32 = build_ri_integrals(
         h2,
         orb_norm,
         aux_basis=aux_norm,
         eri_precision="fp32",
         eri_backend="metal",
+        schwarz_tol=1e-12,
     )
-    assert ri_normal.eri_precision == "fp32"
+    assert ri_fp32.eri_precision == "fp32"
+    assert ri_fp32.eri_schwarz_tol == pytest.approx(1e-12)
+
+    # 4. Split-aux where SCF enters Metal FP32 and MP2 falls back to CPU FP64 tracks
+    # eri_schwarz_tol and eri_schwarz_tol_mp2 independently.
+    aux_ri = load_basis(h2, "def2-svp-ri")
+    monkeypatch.setattr(
+        _integrals_mod,
+        "can_use_metal_eri_3c",
+        lambda b, a, **kw: a.shells == aux_norm.shells,
+    )
+    ri_split = build_ri_integrals(
+        h2,
+        orb_norm,
+        aux_basis=aux_norm,
+        aux_basis_mp2=aux_ri,
+        eri_precision="fp32",
+        eri_backend="metal",
+        schwarz_tol=4.0,
+    )
+    assert ri_split.eri_precision == "fp32"
+    assert ri_split.eri_schwarz_tol == pytest.approx(4.0)
+    assert ri_split.eri_schwarz_tol_mp2 == 0.0
 
 
 def test_mp2_and_ump2_lhs_transfer_bytes_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1070,13 +1096,12 @@ def test_eri_schwarz_tol_metadata_and_validation(monkeypatch: pytest.MonkeyPatch
     assert rhf_cpu.eri_schwarz_tol == 0.0
     assert uhf_cpu.eri_schwarz_tol == 0.0
 
-    # All-screened Metal build (schwarz_tol=1e30): eri_precision="fp64" yet eri_schwarz_tol=1e30.
-    monkeypatch.setattr(_integrals_mod, "can_use_metal_eri_3c", lambda b, a: True)
-    monkeypatch.setattr(
-        _integrals_mod,
-        "compute_eri_3c_metal",
-        lambda b, a, **kw: np.zeros((a.n_ao, b.n_ao, b.n_ao), dtype=np.float64),
-    )
+    # All-screened Metal build (schwarz_tol=1e30): real compute_eri_3c_metal_with_info
+    # screens every bucket -> eri_precision="fp64" yet eri_schwarz_tol=1e30.
+    monkeypatch.setattr(_integrals_mod, "can_use_metal_eri_3c", lambda b, a, **kw: True)
+    monkeypatch.setattr(_eri_metal, "can_use_metal_eri_3c", lambda b, a, **kw: True)
+    monkeypatch.setattr(_eri_metal, "_bounded_eri_metal_allocator", lambda cap: nullcontext())
+    monkeypatch.setattr(_eri_metal.mx, "stream", lambda dev: nullcontext())
     monkeypatch.setattr(_integrals_mod.mx.metal, "is_available", lambda: False)
     ri_scr = build_ri_integrals(
         h2,
