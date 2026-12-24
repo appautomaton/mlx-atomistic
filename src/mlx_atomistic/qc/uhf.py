@@ -1,12 +1,31 @@
-"""Open-shell RI-UHF self-consistent field solver in float64."""
+"""Open-shell RI-UHF self-consistent field solver in float64 and Metal FP32."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import Literal
 
+import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic._ozaki import GemmInfo
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE, SLAB_K
+from mlx_atomistic._ozaki.workspace import input_usage, tile_usage
+from mlx_atomistic.qc._backend import (
+    bounded_qc_allocator,
+    ensure_metal_fp32_available,
+    ensure_ozaki_available,
+    qc_gemm,
+)
+from mlx_atomistic.qc._ump2_metal import (
+    _gpu_coulomb_df,
+    _gpu_gemm_fp32_nn,
+    _gpu_gemm_fp32_nt,
+    _gpu_syrk_df,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.integrals import (
@@ -17,7 +36,10 @@ from mlx_atomistic.qc.integrals import (
 )
 from mlx_atomistic.qc.molecule import MolecularSystem
 
+UHFBackend = Literal["cpu", "ozaki", "mlx_fp32"]
+
 __all__ = [
+    "UHFBackend",
     "UHFConfig",
     "UHFResult",
     "run_ri_uhf",
@@ -25,6 +47,8 @@ __all__ = [
 ]
 
 _UHF_HOST_BUFFER_CAP_BYTES = 128 << 20
+_UHF_GPU_FP32_SLAB_CAP_BYTES = 256 << 20
+_UHF_GPU_FP32_RESIDENT_CAP_BYTES = 512 << 20
 _SYMMETRY_TOL = 1e-10
 _DIIS_MAX_COEFF_NORM = 1e4
 _DIIS_RCOND_TOL = 1e-12
@@ -114,6 +138,15 @@ class UHFConfig:
         mix_homo_lumo: If ``True``, break alpha/beta spin symmetry on the
             default initial guess by mixing HOMO and LUMO orbitals in opposite
             directions for alpha and beta spins.
+        backend: Execution backend for two-electron Fock builds: ``"cpu"`` uses
+            float64 BLAS on CPU, ``"ozaki"`` routes MO exchange builds through
+            exact Metal 4 Ozaki-II FP64 GEMMs, and ``"mlx_fp32"`` evaluates
+            Coulomb and spin exchange on Metal GPU in exact IEEE-754 float32
+            with host float64 accumulation.
+        ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
+        ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
+        ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
+        ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
     """
 
     max_iterations: int = 100
@@ -126,6 +159,11 @@ class UHFConfig:
     level_shift: float = 0.0
     lindep_ao: float = 1e-10
     mix_homo_lumo: bool = False
+    backend: UHFBackend = "cpu"
+    ozaki_workspace_bytes: int = MAX_WORKSPACE
+    ozaki_target_prefix: Literal[16, 18] = 18
+    ozaki_min_dim: int = 256
+    ozaki_min_ops: int = 2**31
 
     def __post_init__(self) -> None:
         max_iter = _require_nonneg_int(self.max_iterations, "max_iterations")
@@ -144,6 +182,20 @@ class UHFConfig:
         level_shift = _require_nonneg_float(self.level_shift, "level_shift")
         lindep_ao = _require_nonneg_float(self.lindep_ao, "lindep_ao")
         mix_homo_lumo = _require_bool(self.mix_homo_lumo, "mix_homo_lumo")
+        if not isinstance(self.backend, str) or self.backend not in ("cpu", "ozaki", "mlx_fp32"):
+            msg = f"backend must be 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+            raise ValueError(msg)
+        if (
+            isinstance(self.ozaki_target_prefix, bool)
+            or not isinstance(self.ozaki_target_prefix, (int, np.integer))
+            or int(self.ozaki_target_prefix) not in (16, 18)
+        ):
+            msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
+            raise ValueError(msg)
+        target_prefix: Literal[16, 18] = 16 if int(self.ozaki_target_prefix) == 16 else 18
+        workspace = _require_nonneg_int(self.ozaki_workspace_bytes, "ozaki_workspace_bytes")
+        min_dim = _require_nonneg_int(self.ozaki_min_dim, "ozaki_min_dim")
+        min_ops = _require_nonneg_int(self.ozaki_min_ops, "ozaki_min_ops")
 
         object.__setattr__(self, "max_iterations", max_iter)
         object.__setattr__(self, "energy_tol", energy_tol)
@@ -155,6 +207,10 @@ class UHFConfig:
         object.__setattr__(self, "level_shift", level_shift)
         object.__setattr__(self, "lindep_ao", lindep_ao)
         object.__setattr__(self, "mix_homo_lumo", mix_homo_lumo)
+        object.__setattr__(self, "ozaki_workspace_bytes", workspace)
+        object.__setattr__(self, "ozaki_target_prefix", target_prefix)
+        object.__setattr__(self, "ozaki_min_dim", min_dim)
+        object.__setattr__(self, "ozaki_min_ops", min_ops)
 
 
 @dataclass(frozen=True)
@@ -189,6 +245,10 @@ class UHFResult:
         spin_contamination: Difference ``<S^2> - Sz * (Sz + 1)``.
         multiplicity: Effective spin multiplicity ``sqrt(1 + 4 * <S^2>)``.
         max_diis_error: Final maximum absolute orthonormal commutator entry.
+        backend_used: Requested execution backend (``"cpu"``, ``"ozaki"``, or
+            ``"mlx_fp32"``).
+        gemm_info: Recorded GEMM routing metadata from GPU-dispatched Fock
+            builds.
     """
 
     converged: bool
@@ -213,6 +273,8 @@ class UHFResult:
     spin_contamination: float
     multiplicity: float
     max_diis_error: float
+    backend_used: UHFBackend = "cpu"
+    gemm_info: tuple[GemmInfo, ...] = ()
 
     def __post_init__(self) -> None:
         converged = _require_bool(self.converged, "converged")
@@ -247,6 +309,21 @@ class UHFResult:
         )
         multiplicity = _require_pos_float(self.multiplicity, "multiplicity")
         max_diis_error = _require_nonneg_float(self.max_diis_error, "max_diis_error")
+        if not isinstance(self.backend_used, str) or self.backend_used not in (
+            "cpu",
+            "ozaki",
+            "mlx_fp32",
+        ):
+            msg = (
+                "backend_used must be 'cpu', 'ozaki', or 'mlx_fp32', "
+                f"got {self.backend_used!r}"
+            )
+            raise ValueError(msg)
+        if not isinstance(self.gemm_info, tuple) or not all(
+            isinstance(item, GemmInfo) for item in self.gemm_info
+        ):
+            msg = "gemm_info must be a tuple of GemmInfo instances"
+            raise ValueError(msg)
 
         c_a_raw = _as_real_f64_contiguous(self.mo_coefficients_alpha, "mo_coefficients_alpha")
         if c_a_raw.ndim != 2 or c_a_raw.shape[0] < n_mo or c_a_raw.shape[1] != n_mo:
@@ -334,6 +411,8 @@ class UHFResult:
         object.__setattr__(self, "spin_contamination", spin_contamination)
         object.__setattr__(self, "multiplicity", multiplicity)
         object.__setattr__(self, "max_diis_error", max_diis_error)
+        object.__setattr__(self, "backend_used", self.backend_used)
+        object.__setattr__(self, "gemm_info", self.gemm_info)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `UHFResult` instances by exact value equality."""
@@ -354,6 +433,8 @@ class UHFResult:
             and self.spin_contamination == other.spin_contamination
             and self.multiplicity == other.multiplicity
             and self.max_diis_error == other.max_diis_error
+            and self.backend_used == other.backend_used
+            and self.gemm_info == other.gemm_info
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -623,6 +704,535 @@ def _diagonalize_spin_fock(
     return eps, mo_coeff, c_occ, density, p_orth, c_orth_occ
 
 
+def _select_uhf_p_block(
+    n_ao: int,
+    n_occ: int,
+    n_aux: int,
+    *,
+    backend: UHFBackend,
+    workspace: int,
+    target_prefix: Literal[16, 18],
+    recommended_bytes: int | None,
+) -> int:
+    if n_occ == 0:
+        return 1
+    max_k_host = max(1, _UHF_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao))
+    max_k = min(SLAB_K, max_k_host)
+    upper = max(1, min(n_aux, max_k // max(1, n_occ)))
+    if backend != "ozaki":
+        return upper
+
+    eff_budget = min(workspace, MAX_WORKSPACE)
+    if recommended_bytes is not None:
+        eff_budget = min(eff_budget, recommended_bytes // 10)
+
+    def fits(p_blk: int) -> bool:
+        k = p_blk * n_occ
+        inp = input_usage(n_ao, n_ao, k, False, shared=True).peak_bytes
+        tile = tile_usage(n_ao, n_ao, k, (target_prefix,)).peak_bytes
+        return inp + tile <= eff_budget
+
+    lo, hi = 1, upper
+    best = 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
+def _build_spin_exchange_from_mo_ozaki(
+    b_tensor: np.ndarray,
+    c_occ: np.ndarray,
+    *,
+    p_blk: int,
+    config: UHFConfig,
+) -> tuple[np.ndarray, list[GemmInfo]]:
+    n_aux, n_ao, _ = b_tensor.shape
+    n_occ = c_occ.shape[1]
+    if n_occ == 0:
+        return np.zeros((n_ao, n_ao), dtype=np.float64), []
+    k_mat = np.zeros((n_ao, n_ao), dtype=np.float64)
+    infos: list[GemmInfo] = []
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        l_pui = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
+        l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+        k_blk, info = qc_gemm(
+            l_2d,
+            l_2d,
+            op_a="N",
+            op_b="T",
+            backend="ozaki",
+            workspace=config.ozaki_workspace_bytes,
+            target_prefix=config.ozaki_target_prefix,
+            min_dim=config.ozaki_min_dim,
+            min_ops=config.ozaki_min_ops,
+        )
+        k_mat += k_blk
+        infos.append(info)
+    return np.ascontiguousarray(0.5 * k_mat + 0.5 * k_mat.T, dtype=np.float64), infos
+
+
+def _align_occupied_orbitals(
+    c_new: np.ndarray,
+    c_ref: np.ndarray,
+    overlap: np.ndarray,
+) -> np.ndarray:
+    if c_new.shape[1] == 0:
+        return c_new
+    u_mat, _, vt_mat = scipy.linalg.svd(
+        c_ref.T @ overlap @ c_new,
+        full_matrices=False,
+    )
+    return np.ascontiguousarray(c_new @ (vt_mat.T @ u_mat.T), dtype=np.float64)
+
+
+class _MetalFP32UHFFockBuilder:
+    """Chunked exact-FP32 Metal Coulomb and exchange builder with host FP64 accumulation."""
+
+    def __init__(self, b_tensor: np.ndarray, overlap: np.ndarray) -> None:
+        self._b_tensor = b_tensor
+        self._overlap = overlap
+        self._n_aux, self._n_ao, _ = b_tensor.shape
+        bytes_per_p = max(1, 20 * self._n_ao * self._n_ao)
+        self._p_blk = max(1, min(self._n_aux, _UHF_GPU_FP32_SLAB_CAP_BYTES // bytes_per_p))
+        self._b_gpu_full: mx.array | None = None
+        self._b_full_bytes = 0
+        self._b_full_reported = False
+        b_fp32_bytes = 4 * self._n_aux * self._n_ao * self._n_ao
+        if b_fp32_bytes <= _UHF_GPU_FP32_RESIDENT_CAP_BYTES:
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = np.ascontiguousarray(b_tensor, dtype=np.float32)
+            self._b_gpu_full = mx.array(arr, dtype=mx.float32)
+            mx.eval(self._b_gpu_full)
+            self._b_full_bytes = int(arr.nbytes)
+        self._prev_p_a: np.ndarray | None = None
+        self._prev_p_b: np.ndarray | None = None
+        self._anchor: dict[str, np.ndarray] | None = None
+        self._anchor_stage = 0
+
+    def close(self) -> None:
+        self._b_gpu_full = None
+
+    def _iter_slabs(self) -> Iterator[tuple[int, mx.array, int, bool]]:
+        if self._b_gpu_full is not None:
+            copy_bytes = 0 if self._b_full_reported else self._b_full_bytes
+            self._b_full_reported = True
+            if self._p_blk >= self._n_aux:
+                yield self._n_aux, self._b_gpu_full, copy_bytes, False
+                return
+            for p0 in range(0, self._n_aux, self._p_blk):
+                p1 = min(self._n_aux, p0 + self._p_blk)
+                slab_copy = copy_bytes if p0 == 0 else 0
+                yield p1 - p0, self._b_gpu_full[p0:p1], slab_copy, False
+            return
+        for p0 in range(0, self._n_aux, self._p_blk):
+            p1 = min(self._n_aux, p0 + self._p_blk)
+            bp = p1 - p0
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = np.ascontiguousarray(self._b_tensor[p0:p1], dtype=np.float32)
+            yield bp, mx.array(arr, dtype=mx.float32), int(arr.nbytes), True
+
+    @staticmethod
+    def _upload_f32(arr: np.ndarray) -> tuple[mx.array, int]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = np.ascontiguousarray(arr, dtype=np.float32)
+        return mx.array(raw, dtype=mx.float32), int(raw.nbytes)
+
+    @staticmethod
+    def _upload_df(arr: np.ndarray) -> tuple[mx.array, int]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = np.ascontiguousarray(arr, dtype=np.float64).ravel()
+            hi = raw.astype(np.float32)
+            lo = (raw - hi.astype(np.float64)).astype(np.float32)
+            packed = np.ascontiguousarray(
+                np.stack([hi, lo], axis=-1).reshape(-1),
+                dtype=np.float32,
+            )
+        return mx.array(packed, dtype=mx.float32), int(packed.nbytes)
+
+    def _build_j_k_full_gpu(
+        self,
+        p_tot: np.ndarray,
+        p_a: np.ndarray,
+        p_b: np.ndarray,
+        c_occ_a: np.ndarray | None,
+        c_occ_b: np.ndarray | None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[GemmInfo]]:
+        n_ao = self._n_ao
+        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+        k_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+        k_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+        infos: list[GemmInfo] = []
+
+        p_tot_df, copy_in = self._upload_df(p_tot)
+        c_a_gpu: mx.array | None = None
+        c_b_gpu: mx.array | None = None
+        p_a_gpu: mx.array | None = None
+        p_b_gpu: mx.array | None = None
+        has_a_dens = c_occ_a is None and bool(np.any(p_a))
+        has_b_dens = c_occ_b is None and bool(np.any(p_b))
+        n_oa = 0 if c_occ_a is None else int(c_occ_a.shape[1])
+        n_ob = 0 if c_occ_b is None else int(c_occ_b.shape[1])
+
+        if c_occ_a is not None and n_oa > 0:
+            c_a_gpu, c_bytes = self._upload_f32(c_occ_a)
+            copy_in += c_bytes
+        elif has_a_dens:
+            p_a_gpu, p_bytes = self._upload_f32(p_a)
+            copy_in += p_bytes
+
+        if c_occ_b is not None and n_ob > 0:
+            c_b_gpu, c_bytes = self._upload_f32(c_occ_b)
+            copy_in += c_bytes
+        elif has_b_dens:
+            p_b_gpu, p_bytes = self._upload_f32(p_b)
+            copy_in += p_bytes
+
+        first_slab = True
+        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+            j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, p_tot_df, n_ao)
+            coulomb += j_blk
+            slab_peak = j_peak
+            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+            first_slab = False
+            del b_flat_gpu
+
+            b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+            b_mat_dens: mx.array | None = None
+
+            if c_a_gpu is not None:
+                l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, c_a_gpu), (bp, n_ao, n_oa))
+                l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_oa))
+                k_a_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                k_a += k_a_blk
+                slab_peak = max(
+                    slab_peak,
+                    int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak,
+                )
+                slab_copy += k_out
+                del l_pui, l_2d
+            elif p_a_gpu is not None:
+                b_mat_dens = mx.reshape(mx.transpose(b_blk_gpu, (1, 0, 2)), (n_ao, bp * n_ao))
+                w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, p_a_gpu), (bp, n_ao, n_ao))
+                w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                k_a_blk = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                mx.eval(k_a_blk)
+                k_a += np.asarray(k_a_blk, dtype=np.float64)
+                slab_peak = max(
+                    slab_peak,
+                    int(
+                        b_blk_gpu.nbytes
+                        + b_mat_dens.nbytes
+                        + w_3d.nbytes
+                        + w_mat.nbytes
+                        + k_a_blk.nbytes
+                    ),
+                )
+                slab_copy += int(k_a_blk.nbytes)
+                del w_3d, w_mat, k_a_blk
+
+            if c_b_gpu is not None:
+                l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, c_b_gpu), (bp, n_ao, n_ob))
+                l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_ob))
+                k_b_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                k_b += k_b_blk
+                slab_peak = max(
+                    slab_peak,
+                    int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak,
+                )
+                slab_copy += k_out
+                del l_pui, l_2d
+            elif p_b_gpu is not None:
+                if b_mat_dens is None:
+                    b_mat_dens = mx.reshape(
+                        mx.transpose(b_blk_gpu, (1, 0, 2)),
+                        (n_ao, bp * n_ao),
+                    )
+                w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, p_b_gpu), (bp, n_ao, n_ao))
+                w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                k_b_blk = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                mx.eval(k_b_blk)
+                k_b += np.asarray(k_b_blk, dtype=np.float64)
+                slab_peak = max(
+                    slab_peak,
+                    int(
+                        b_blk_gpu.nbytes
+                        + b_mat_dens.nbytes
+                        + w_3d.nbytes
+                        + w_mat.nbytes
+                        + k_b_blk.nbytes
+                    ),
+                )
+                slab_copy += int(k_b_blk.nbytes)
+                del w_3d, w_mat, k_b_blk
+
+            if b_mat_dens is not None:
+                del b_mat_dens
+            del b_2d
+            if owns_slab:
+                del b_blk_gpu
+            infos.append(
+                GemmInfo(
+                    "gpu_fp32",
+                    "mlx_fp32 metal",
+                    tiles=1,
+                    peak_bytes=slab_peak,
+                    copy_bytes=slab_copy,
+                )
+            )
+
+        del p_tot_df, c_a_gpu, c_b_gpu, p_a_gpu, p_b_gpu
+        return (
+            0.5 * coulomb + 0.5 * coulomb.T,
+            0.5 * k_a + 0.5 * k_a.T,
+            0.5 * k_b + 0.5 * k_b.T,
+            infos,
+        )
+
+    def _build_j_k_delta_gpu(
+        self,
+        dp: np.ndarray,
+        c_ref_a: np.ndarray,
+        dc_a: np.ndarray,
+        c_ref_b: np.ndarray,
+        dc_b: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[GemmInfo]]:
+        n_ao = self._n_ao
+        dj = np.zeros((n_ao, n_ao), dtype=np.float64)
+        dk_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+        dk_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+        infos: list[GemmInfo] = []
+
+        dp_df, copy_in = self._upload_df(dp)
+        n_oa = int(c_ref_a.shape[1])
+        n_ob = int(c_ref_b.shape[1])
+        cr_a_gpu: mx.array | None = None
+        dc_a_gpu: mx.array | None = None
+        cr_b_gpu: mx.array | None = None
+        dc_b_gpu: mx.array | None = None
+
+        if n_oa > 0:
+            cr_a_gpu, b1 = self._upload_f32(c_ref_a)
+            dc_a_gpu, b2 = self._upload_f32(dc_a)
+            copy_in += b1 + b2
+        if n_ob > 0:
+            cr_b_gpu, b1 = self._upload_f32(c_ref_b)
+            dc_b_gpu, b2 = self._upload_f32(dc_b)
+            copy_in += b1 + b2
+
+        first_slab = True
+        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+            dj_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, dp_df, n_ao)
+            dj += dj_blk
+            slab_peak = j_peak
+            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+            first_slab = False
+            del b_flat_gpu
+
+            b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+            if cr_a_gpu is not None and dc_a_gpu is not None:
+                l_ref = mx.reshape(_gpu_gemm_fp32_nn(b_2d, cr_a_gpu), (bp, n_ao, n_oa))
+                l_dc = mx.reshape(_gpu_gemm_fp32_nn(b_2d, dc_a_gpu), (bp, n_ao, n_oa))
+                lr_2d = mx.reshape(mx.transpose(l_ref, (1, 0, 2)), (n_ao, bp * n_oa))
+                ld_2d = mx.reshape(mx.transpose(l_dc, (1, 0, 2)), (n_ao, bp * n_oa))
+                cross = _gpu_gemm_fp32_nt(lr_2d, ld_2d)
+                quad = _gpu_gemm_fp32_nt(ld_2d, ld_2d)
+                dk_a_blk = cross + mx.swapaxes(cross, 0, 1) + quad
+                mx.eval(dk_a_blk)
+                dk_a += np.asarray(dk_a_blk, dtype=np.float64)
+                slab_peak = max(
+                    slab_peak,
+                    int(
+                        b_blk_gpu.nbytes
+                        + l_ref.nbytes
+                        + l_dc.nbytes
+                        + lr_2d.nbytes
+                        + ld_2d.nbytes
+                        + dk_a_blk.nbytes
+                    ),
+                )
+                slab_copy += int(dk_a_blk.nbytes)
+                del l_ref, l_dc, lr_2d, ld_2d, cross, quad, dk_a_blk
+
+            if cr_b_gpu is not None and dc_b_gpu is not None:
+                l_ref = mx.reshape(_gpu_gemm_fp32_nn(b_2d, cr_b_gpu), (bp, n_ao, n_ob))
+                l_dc = mx.reshape(_gpu_gemm_fp32_nn(b_2d, dc_b_gpu), (bp, n_ao, n_ob))
+                lr_2d = mx.reshape(mx.transpose(l_ref, (1, 0, 2)), (n_ao, bp * n_ob))
+                ld_2d = mx.reshape(mx.transpose(l_dc, (1, 0, 2)), (n_ao, bp * n_ob))
+                cross = _gpu_gemm_fp32_nt(lr_2d, ld_2d)
+                quad = _gpu_gemm_fp32_nt(ld_2d, ld_2d)
+                dk_b_blk = cross + mx.swapaxes(cross, 0, 1) + quad
+                mx.eval(dk_b_blk)
+                dk_b += np.asarray(dk_b_blk, dtype=np.float64)
+                slab_peak = max(
+                    slab_peak,
+                    int(
+                        b_blk_gpu.nbytes
+                        + l_ref.nbytes
+                        + l_dc.nbytes
+                        + lr_2d.nbytes
+                        + ld_2d.nbytes
+                        + dk_b_blk.nbytes
+                    ),
+                )
+                slab_copy += int(dk_b_blk.nbytes)
+                del l_ref, l_dc, lr_2d, ld_2d, cross, quad, dk_b_blk
+
+            del b_2d
+            if owns_slab:
+                del b_blk_gpu
+            infos.append(
+                GemmInfo(
+                    "gpu_fp32",
+                    "mlx_fp32 metal",
+                    tiles=1,
+                    peak_bytes=slab_peak,
+                    copy_bytes=slab_copy,
+                )
+            )
+
+        del dp_df, cr_a_gpu, dc_a_gpu, cr_b_gpu, dc_b_gpu
+        return (
+            0.5 * dj + 0.5 * dj.T,
+            0.5 * dk_a + 0.5 * dk_a.T,
+            0.5 * dk_b + 0.5 * dk_b.T,
+            infos,
+        )
+
+    def build(
+        self,
+        h_core: np.ndarray,
+        p_a: np.ndarray,
+        p_b: np.ndarray,
+        c_occ_a: np.ndarray | None,
+        c_occ_b: np.ndarray | None,
+        e_nuc: float,
+    ) -> tuple[np.ndarray, np.ndarray, float, float, list[GemmInfo]]:
+        n_ao = self._n_ao
+        with np.errstate(over="ignore", invalid="ignore"):
+            p_tot = p_a + p_b
+            step_prev = (
+                max(
+                    float(np.linalg.norm(p_a - self._prev_p_a)),
+                    float(np.linalg.norm(p_b - self._prev_p_b)),
+                )
+                / max(1, n_ao)
+                if (self._prev_p_a is not None and self._prev_p_b is not None)
+                else float("inf")
+            )
+
+            # Anchor the FP32 Fock build once SCF nears convergence so float32
+            # rounding noise scales with the density step instead of stalling DIIS.
+            use_anchor = False
+            ca_al = c_occ_a
+            cb_al = c_occ_b
+            dp = p_tot
+            dca = c_occ_a
+            dcb = c_occ_b
+            if (
+                self._anchor is not None
+                and c_occ_a is not None
+                and c_occ_b is not None
+                and np.all(np.isfinite(p_tot))
+                and np.all(np.isfinite(c_occ_a))
+                and np.all(np.isfinite(c_occ_b))
+            ):
+                ca_al = _align_occupied_orbitals(c_occ_a, self._anchor["ca"], self._overlap)
+                cb_al = _align_occupied_orbitals(c_occ_b, self._anchor["cb"], self._overlap)
+                dca = ca_al - self._anchor["ca"]
+                dcb = cb_al - self._anchor["cb"]
+                dp = p_tot - self._anchor["p_tot"]
+                dist = max(
+                    float(np.linalg.norm(dca)) / max(1, n_ao),
+                    float(np.linalg.norm(dcb)) / max(1, n_ao),
+                    float(np.linalg.norm(dp)) / max(1, n_ao),
+                )
+                if np.isfinite(dist) and dist <= 0.05:
+                    use_anchor = True
+                else:
+                    self._anchor = None
+                    self._anchor_stage = 0
+
+            if use_anchor:
+                assert self._anchor is not None
+                assert dca is not None and dcb is not None
+                assert ca_al is not None and cb_al is not None
+                dj, dk_a, dk_b, infos = self._build_j_k_delta_gpu(
+                    dp,
+                    self._anchor["ca"],
+                    dca,
+                    self._anchor["cb"],
+                    dcb,
+                )
+                coulomb = self._anchor["j"] + dj
+                k_a = self._anchor["ka"] + dk_a
+                k_b = self._anchor["kb"] + dk_b
+                if (
+                    self._anchor_stage == 1
+                    and np.isfinite(step_prev)
+                    and step_prev <= 1e-6
+                    and np.all(np.isfinite(coulomb))
+                    and np.all(np.isfinite(k_a))
+                    and np.all(np.isfinite(k_b))
+                ):
+                    self._anchor = {
+                        "p_tot": p_tot.copy(),
+                        "j": coulomb.copy(),
+                        "ca": ca_al.copy(),
+                        "ka": k_a.copy(),
+                        "cb": cb_al.copy(),
+                        "kb": k_b.copy(),
+                    }
+                    self._anchor_stage = 2
+            else:
+                coulomb, k_a, k_b, infos = self._build_j_k_full_gpu(
+                    p_tot,
+                    p_a,
+                    p_b,
+                    c_occ_a,
+                    c_occ_b,
+                )
+                if (
+                    c_occ_a is not None
+                    and c_occ_b is not None
+                    and np.isfinite(step_prev)
+                    and step_prev <= 1e-3
+                    and np.all(np.isfinite(coulomb))
+                    and np.all(np.isfinite(k_a))
+                    and np.all(np.isfinite(k_b))
+                ):
+                    self._anchor = {
+                        "p_tot": p_tot.copy(),
+                        "j": coulomb.copy(),
+                        "ca": c_occ_a.copy(),
+                        "ka": k_a.copy(),
+                        "cb": c_occ_b.copy(),
+                        "kb": k_b.copy(),
+                    }
+                    self._anchor_stage = 1
+
+            self._prev_p_a = p_a.copy()
+            self._prev_p_b = p_b.copy()
+
+            f_a = np.ascontiguousarray(h_core + coulomb - k_a, dtype=np.float64)
+            f_a = 0.5 * f_a + 0.5 * f_a.T
+            f_b = np.ascontiguousarray(h_core + coulomb - k_b, dtype=np.float64)
+            f_b = 0.5 * f_b + 0.5 * f_b.T
+            e_elec = 0.5 * (
+                float(np.sum(p_a * (h_core + f_a))) + float(np.sum(p_b * (h_core + f_b)))
+            )
+            e_tot = e_elec + e_nuc
+        return f_a, f_b, e_elec, e_tot, infos
+
+
 def _build_fock_and_energy(
     h_core: np.ndarray,
     b_tensor: np.ndarray,
@@ -661,6 +1271,62 @@ def _build_fock_and_energy(
         )
         e_tot = e_elec + e_nuc
     return f_a, f_b, e_elec, e_tot
+
+
+def _build_fock_and_energy_ozaki(
+    h_core: np.ndarray,
+    b_tensor: np.ndarray,
+    b_flat: np.ndarray,
+    p_a: np.ndarray,
+    p_b: np.ndarray,
+    c_occ_a: np.ndarray | None,
+    c_occ_b: np.ndarray | None,
+    e_nuc: float,
+    *,
+    p_blk_a: int,
+    p_blk_b: int,
+    config: UHFConfig,
+) -> tuple[np.ndarray, np.ndarray, float, float, list[GemmInfo]]:
+    n_ao = h_core.shape[0]
+    infos: list[GemmInfo] = []
+    with np.errstate(over="ignore", invalid="ignore"):
+        p_tot = p_a + p_b
+        v_aux = b_flat @ p_tot.ravel()
+        coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+        coulomb = 0.5 * coulomb + 0.5 * coulomb.T
+
+        if c_occ_a is not None:
+            k_a, infos_a = _build_spin_exchange_from_mo_ozaki(
+                b_tensor,
+                c_occ_a,
+                p_blk=p_blk_a,
+                config=config,
+            )
+            infos.extend(infos_a)
+        else:
+            k_a = _build_spin_exchange_from_density(b_tensor, p_a)
+
+        if c_occ_b is not None:
+            k_b, infos_b = _build_spin_exchange_from_mo_ozaki(
+                b_tensor,
+                c_occ_b,
+                p_blk=p_blk_b,
+                config=config,
+            )
+            infos.extend(infos_b)
+        else:
+            k_b = _build_spin_exchange_from_density(b_tensor, p_b)
+
+        f_a = np.ascontiguousarray(h_core + coulomb - k_a, dtype=np.float64)
+        f_a = 0.5 * f_a + 0.5 * f_a.T
+        f_b = np.ascontiguousarray(h_core + coulomb - k_b, dtype=np.float64)
+        f_b = 0.5 * f_b + 0.5 * f_b.T
+
+        e_elec = 0.5 * (
+            float(np.sum(p_a * (h_core + f_a))) + float(np.sum(p_b * (h_core + f_b)))
+        )
+        e_tot = e_elec + e_nuc
+    return f_a, f_b, e_elec, e_tot, infos
 
 
 def _compute_spin_diagnostics(
@@ -772,16 +1438,17 @@ def run_uhf(
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
     point_charges: PointChargeField | None = None,
 ) -> UHFResult:
-    """Run open-shell resolution-of-the-identity UHF in float64.
+    """Run open-shell resolution-of-the-identity UHF on CPU or Metal GPU.
 
-    Accepts either a prebuilt `RIIntegrals` container (mirroring `run_rhf`) or
-    a `MolecularSystem` together with an orbital ``basis`` (autonomous integral
-    construction via `build_ri_integrals`). When SCF does not converge within
-    ``config.max_iterations``, ``total_energy``, ``electronic_energy``,
-    ``fock_matrix_*``, and ``max_diis_error`` reflect the final SCF density
-    while ``mo_energies_*``, ``mo_coefficients_*``, ``density_matrix_*``, and
-    ``s_squared`` come from one canonical diagonalization of those final Fock
-    matrices (matching `run_rhf`).
+    Supports exact CPU float64, Apple10 Ozaki-II FP64, and Metal FP32 backends
+    via ``UHFConfig.backend``. Accepts either a prebuilt `RIIntegrals` container
+    (mirroring `run_rhf`) or a `MolecularSystem` together with an orbital
+    ``basis`` (autonomous integral construction via `build_ri_integrals`). When
+    SCF does not converge within ``config.max_iterations``, ``total_energy``,
+    ``electronic_energy``, ``fock_matrix_*``, and ``max_diis_error`` reflect
+    the final SCF density while ``mo_energies_*``, ``mo_coefficients_*``,
+    ``density_matrix_*``, and ``s_squared`` come from one canonical
+    diagonalization of those final Fock matrices (matching `run_rhf`).
 
     Args:
         system_or_integrals: Either a `MolecularSystem` or a validated
@@ -818,6 +1485,8 @@ def run_uhf(
         ValueError: If spin parity, orbital counts, overlap PSD check,
             autonomous build arguments, or ``initial_density`` are invalid, or
             if Fock matrices or energies become non-finite during SCF.
+        RuntimeError: If ``config.backend="ozaki"`` or
+            ``config.backend="mlx_fp32"`` is requested on an unsupported host.
     """
 
     cfg = UHFConfig() if config is None else config
@@ -891,6 +1560,12 @@ def run_uhf(
     n_ao = integrals.n_ao
     n_aux = integrals.n_aux
 
+    host = None
+    if cfg.backend == "ozaki":
+        host = ensure_ozaki_available(workspace=cfg.ozaki_workspace_bytes)
+    elif cfg.backend == "mlx_fp32":
+        ensure_metal_fp32_available()
+
     overlap = np.ascontiguousarray(0.5 * integrals.overlap + 0.5 * integrals.overlap.T)
     s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
     if (
@@ -918,6 +1593,25 @@ def run_uhf(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
+    p_blk_a = _select_uhf_p_block(
+        n_ao,
+        n_alpha,
+        n_aux,
+        backend=cfg.backend,
+        workspace=cfg.ozaki_workspace_bytes,
+        target_prefix=cfg.ozaki_target_prefix,
+        recommended_bytes=None if host is None else host.recommended_bytes,
+    )
+    p_blk_b = _select_uhf_p_block(
+        n_ao,
+        n_beta,
+        n_aux,
+        backend=cfg.backend,
+        workspace=cfg.ozaki_workspace_bytes,
+        target_prefix=cfg.ozaki_target_prefix,
+        recommended_bytes=None if host is None else host.recommended_bytes,
+    )
+
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
     if initial_density is None:
@@ -940,6 +1634,7 @@ def run_uhf(
         p_orth_b = 0.5 * p_orth_b + 0.5 * p_orth_b.T
 
     diis = _JointUHFDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
+    gemm_infos: list[GemmInfo] = []
     prev_e_tot: float | None = None
     prev_p_a: np.ndarray | None = None
     prev_p_b: np.ndarray | None = None
@@ -954,162 +1649,219 @@ def run_uhf(
     e_elec = 0.0
     e_tot = e_nuc
 
-    for it in range(1, cfg.max_iterations + 1):
-        iterations = it
-        f_a, f_b, e_elec, e_tot = _build_fock_and_energy(
-            h_core,
-            b_tensor,
-            b_flat,
-            p_a,
-            p_b,
-            c_occ_a,
-            c_occ_b,
-            e_nuc,
+    allocator_ctx = bounded_qc_allocator() if cfg.backend != "cpu" else nullcontext()
+    stream_ctx = mx.stream(mx.gpu) if cfg.backend == "mlx_fp32" else nullcontext()
+    with allocator_ctx, stream_ctx:
+        fp32_builder = (
+            _MetalFP32UHFFockBuilder(b_tensor, overlap) if cfg.backend == "mlx_fp32" else None
         )
-        if not (
-            np.all(np.isfinite(f_a))
-            and np.all(np.isfinite(f_b))
-            and np.isfinite(e_elec)
-            and np.isfinite(e_tot)
-        ):
-            msg = f"RI-UHF Fock matrix or energy diverged to non-finite values at iteration {it}"
-            raise ValueError(msg)
-
-        if c_occ_a is not None:
-            f_orth_a = ortho.T @ f_a @ ortho
-            f_orth_a = 0.5 * f_orth_a + 0.5 * f_orth_a.T
-            err_a = f_orth_a @ p_orth_a - p_orth_a @ f_orth_a
-        else:
-            comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
-            err_a = ortho.T @ comm_a @ ortho
-        if c_occ_b is not None:
-            f_orth_b = ortho.T @ f_b @ ortho
-            f_orth_b = 0.5 * f_orth_b + 0.5 * f_orth_b.T
-            err_b = f_orth_b @ p_orth_b - p_orth_b @ f_orth_b
-        else:
-            comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
-            err_b = ortho.T @ comm_b @ ortho
-        max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
-        if not np.isfinite(max_err):
-            msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
-            raise ValueError(msg)
-
-        if it >= 2 and prev_e_tot is not None and prev_p_a is not None and prev_p_b is not None:
-            delta_e = abs(e_tot - prev_e_tot)
-            rms_d = max(
-                float(np.linalg.norm(p_a - prev_p_a)) / n_ao,
-                float(np.linalg.norm(p_b - prev_p_b)) / n_ao,
-            )
-            if delta_e <= cfg.energy_tol and rms_d <= cfg.density_tol and max_err <= cfg.grad_tol:
-                if cfg.level_shift > 0.0:
-                    # Verify that removing the virtual level shift does not jump
-                    # to a lower aufbau occupation before certifying convergence.
-                    _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
-                        f_a, ortho, n_alpha
+        try:
+            for it in range(1, cfg.max_iterations + 1):
+                iterations = it
+                if cfg.backend == "cpu":
+                    f_a, f_b, e_elec, e_tot = _build_fock_and_energy(
+                        h_core,
+                        b_tensor,
+                        b_flat,
+                        p_a,
+                        p_b,
+                        c_occ_a,
+                        c_occ_b,
+                        e_nuc,
                     )
-                    _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
-                        f_b, ortho, n_beta
+                elif cfg.backend == "ozaki":
+                    f_a, f_b, e_elec, e_tot, step_infos = _build_fock_and_energy_ozaki(
+                        h_core,
+                        b_tensor,
+                        b_flat,
+                        p_a,
+                        p_b,
+                        c_occ_a,
+                        c_occ_b,
+                        e_nuc,
+                        p_blk_a=p_blk_a,
+                        p_blk_b=p_blk_b,
+                        config=cfg,
                     )
-                    rms_unsh = max(
+                    gemm_infos.extend(step_infos)
+                else:
+                    assert fp32_builder is not None
+                    f_a, f_b, e_elec, e_tot, step_infos = fp32_builder.build(
+                        h_core,
+                        p_a,
+                        p_b,
+                        c_occ_a,
+                        c_occ_b,
+                        e_nuc,
+                    )
+                    gemm_infos.extend(step_infos)
+                if not (
+                    np.all(np.isfinite(f_a))
+                    and np.all(np.isfinite(f_b))
+                    and np.isfinite(e_elec)
+                    and np.isfinite(e_tot)
+                ):
+                    msg = (
+                        f"RI-UHF Fock matrix or energy diverged to non-finite values "
+                        f"at iteration {it}"
+                    )
+                    raise ValueError(msg)
+
+                if c_occ_a is not None:
+                    f_orth_a = ortho.T @ f_a @ ortho
+                    f_orth_a = 0.5 * f_orth_a + 0.5 * f_orth_a.T
+                    err_a = f_orth_a @ p_orth_a - p_orth_a @ f_orth_a
+                else:
+                    comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
+                    err_a = ortho.T @ comm_a @ ortho
+                if c_occ_b is not None:
+                    f_orth_b = ortho.T @ f_b @ ortho
+                    f_orth_b = 0.5 * f_orth_b + 0.5 * f_orth_b.T
+                    err_b = f_orth_b @ p_orth_b - p_orth_b @ f_orth_b
+                else:
+                    comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
+                    err_b = ortho.T @ comm_b @ ortho
+                max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
+                if not np.isfinite(max_err):
+                    msg = f"RI-UHF orbital gradient diverged to non-finite values at iteration {it}"
+                    raise ValueError(msg)
+
+                if (
+                    it >= 2
+                    and prev_e_tot is not None
+                    and prev_p_a is not None
+                    and prev_p_b is not None
+                ):
+                    delta_e = abs(e_tot - prev_e_tot)
+                    rms_d = max(
+                        float(np.linalg.norm(p_a - prev_p_a)) / n_ao,
+                        float(np.linalg.norm(p_b - prev_p_b)) / n_ao,
+                    )
+                    if (
+                        delta_e <= cfg.energy_tol
+                        and rms_d <= cfg.density_tol
+                        and max_err <= cfg.grad_tol
+                    ):
+                        if cfg.level_shift > 0.0:
+                            # Verify that removing the virtual level shift does not jump
+                            # to a lower aufbau occupation before certifying convergence.
+                            _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                                f_a, ortho, n_alpha
+                            )
+                            _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                                f_b, ortho, n_beta
+                            )
+                            rms_unsh = max(
+                                float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                                float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+                            )
+                            if rms_unsh <= cfg.density_tol:
+                                converged = True
+                                break
+                            if it == cfg.max_iterations:
+                                break
+                            if diis is not None:
+                                diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                            prev_p_a = p_a
+                            prev_p_b = p_b
+                            prev_f_a = f_a
+                            prev_f_b = f_b
+                            prev_e_tot = e_tot
+                            p_a = p_a_u
+                            p_b = p_b_u
+                            c_occ_a = c_a_u
+                            c_occ_b = c_b_u
+                            p_orth_a = p_orth_a_u
+                            p_orth_b = p_orth_b_u
+                            continue
+                        converged = True
+                        break
+
+                if it == cfg.max_iterations and it > 1:
+                    break
+
+                if diis is not None and it >= cfg.diis_start:
+                    f_step_a, f_step_b = diis.update(f_a, f_b, err_a, err_b)
+                else:
+                    f_step_a, f_step_b = f_a, f_b
+
+                if cfg.damping > 0.0 and prev_f_a is not None and prev_f_b is not None:
+                    f_step_a = (1.0 - cfg.damping) * f_step_a + cfg.damping * prev_f_a
+                    f_step_b = (1.0 - cfg.damping) * f_step_b + cfg.damping * prev_f_b
+                    f_step_a = 0.5 * f_step_a + 0.5 * f_step_a.T
+                    f_step_b = 0.5 * f_step_b + 0.5 * f_step_b.T
+
+                _, _, c_occ_a_next, p_a_next, p_orth_a_next, _ = _diagonalize_spin_fock(
+                    f_step_a,
+                    ortho,
+                    n_alpha,
+                    level_shift=cfg.level_shift,
+                    prev_p_orth=p_orth_a,
+                )
+                _, _, c_occ_b_next, p_b_next, p_orth_b_next, _ = _diagonalize_spin_fock(
+                    f_step_b,
+                    ortho,
+                    n_beta,
+                    level_shift=cfg.level_shift,
+                    prev_p_orth=p_orth_b,
+                )
+
+                # Handle already-stationary 1-step guesses (1e H/H2+ or exact initial_density)
+                # using unshifted aufbau orbitals plus energy and electron-count checks.
+                if it == 1 and max_err <= cfg.grad_tol:
+                    if cfg.level_shift > 0.0:
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                            f_a, ortho, n_alpha
+                        )
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                            f_b, ortho, n_beta
+                        )
+                    else:
+                        c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
+                        c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
+
+                    rms_d1 = max(
                         float(np.linalg.norm(p_a_u - p_a)) / n_ao,
                         float(np.linalg.norm(p_b_u - p_b)) / n_ao,
                     )
-                    if rms_unsh <= cfg.density_tol:
+                    de1 = abs(
+                        float(np.sum((p_a_u - p_a) * f_a)) + float(np.sum((p_b_u - p_b) * f_b))
+                    )
+                    tr_err = max(
+                        abs(float(np.sum(p_a * overlap)) - float(n_alpha)),
+                        abs(float(np.sum(p_b * overlap)) - float(n_beta)),
+                    )
+                    if (
+                        rms_d1 <= cfg.density_tol
+                        and de1 <= cfg.energy_tol
+                        and tr_err <= cfg.density_tol
+                    ):
                         converged = True
                         break
-                    if it == cfg.max_iterations:
-                        break
-                    if diis is not None:
-                        diis = _JointUHFDIIS(max_space=cfg.diis_space)
-                    prev_p_a = p_a
-                    prev_p_b = p_b
-                    prev_f_a = f_a
-                    prev_f_b = f_b
-                    prev_e_tot = e_tot
-                    p_a = p_a_u
-                    p_b = p_b_u
-                    c_occ_a = c_a_u
-                    c_occ_b = c_b_u
-                    p_orth_a = p_orth_a_u
-                    p_orth_b = p_orth_b_u
-                    continue
-                converged = True
-                break
+                    if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
+                        # Escape non-aufbau initial_density instead of letting level_shift lock it.
+                        c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
+                        c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
+                        if diis is not None:
+                            diis = _JointUHFDIIS(max_space=cfg.diis_space)
 
-        if it == cfg.max_iterations and it > 1:
-            break
+                if it == cfg.max_iterations:
+                    break
 
-        if diis is not None and it >= cfg.diis_start:
-            f_step_a, f_step_b = diis.update(f_a, f_b, err_a, err_b)
-        else:
-            f_step_a, f_step_b = f_a, f_b
-
-        if cfg.damping > 0.0 and prev_f_a is not None and prev_f_b is not None:
-            f_step_a = (1.0 - cfg.damping) * f_step_a + cfg.damping * prev_f_a
-            f_step_b = (1.0 - cfg.damping) * f_step_b + cfg.damping * prev_f_b
-            f_step_a = 0.5 * f_step_a + 0.5 * f_step_a.T
-            f_step_b = 0.5 * f_step_b + 0.5 * f_step_b.T
-
-        _, _, c_occ_a_next, p_a_next, p_orth_a_next, _ = _diagonalize_spin_fock(
-            f_step_a,
-            ortho,
-            n_alpha,
-            level_shift=cfg.level_shift,
-            prev_p_orth=p_orth_a,
-        )
-        _, _, c_occ_b_next, p_b_next, p_orth_b_next, _ = _diagonalize_spin_fock(
-            f_step_b,
-            ortho,
-            n_beta,
-            level_shift=cfg.level_shift,
-            prev_p_orth=p_orth_b,
-        )
-
-        # Handle already-stationary 1-step guesses (1e H/H2+ or exact initial_density)
-        # using unshifted aufbau orbitals plus energy and electron-count checks.
-        if it == 1 and max_err <= cfg.grad_tol:
-            if cfg.level_shift > 0.0:
-                _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-                _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(f_b, ortho, n_beta)
-            else:
-                c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
-                c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
-
-            rms_d1 = max(
-                float(np.linalg.norm(p_a_u - p_a)) / n_ao,
-                float(np.linalg.norm(p_b_u - p_b)) / n_ao,
-            )
-            de1 = abs(
-                float(np.sum((p_a_u - p_a) * f_a)) + float(np.sum((p_b_u - p_b) * f_b))
-            )
-            tr_err = max(
-                abs(float(np.sum(p_a * overlap)) - float(n_alpha)),
-                abs(float(np.sum(p_b * overlap)) - float(n_beta)),
-            )
-            if rms_d1 <= cfg.density_tol and de1 <= cfg.energy_tol and tr_err <= cfg.density_tol:
-                converged = True
-                break
-            if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
-                # Escape non-aufbau initial_density instead of letting level_shift lock it.
-                c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
-                c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
-                if diis is not None:
-                    diis = _JointUHFDIIS(max_space=cfg.diis_space)
-
-        if it == cfg.max_iterations:
-            break
-
-        prev_p_a = p_a
-        prev_p_b = p_b
-        prev_f_a = f_a
-        prev_f_b = f_b
-        prev_e_tot = e_tot
-        p_a = p_a_next
-        p_b = p_b_next
-        c_occ_a = c_occ_a_next
-        c_occ_b = c_occ_b_next
-        p_orth_a = p_orth_a_next
-        p_orth_b = p_orth_b_next
+                prev_p_a = p_a
+                prev_p_b = p_b
+                prev_f_a = f_a
+                prev_f_b = f_b
+                prev_e_tot = e_tot
+                p_a = p_a_next
+                p_b = p_b_next
+                c_occ_a = c_occ_a_next
+                c_occ_b = c_occ_b_next
+                p_orth_a = p_orth_a_next
+                p_orth_b = p_orth_b_next
+        finally:
+            if fp32_builder is not None:
+                fp32_builder.close()
 
     # Diagonalize the final unextrapolated, unshifted Fock matrices for canonical MOs.
     eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
@@ -1144,6 +1896,8 @@ def run_uhf(
         spin_contamination=spin_contamination,
         multiplicity=multiplicity,
         max_diis_error=max_err,
+        backend_used=cfg.backend,
+        gemm_info=tuple(gemm_infos),
     )
 
 
@@ -1189,6 +1943,7 @@ def run_ri_uhf(
         ValueError: If only one of ``initial_density_alpha`` and
             ``initial_density_beta`` is provided, or if any system, basis,
             embedding, or SCF validation fails.
+        RuntimeError: If a GPU backend is requested on an unsupported host.
     """
 
     if not isinstance(system, MolecularSystem):
