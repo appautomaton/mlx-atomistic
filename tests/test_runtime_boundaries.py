@@ -1015,6 +1015,10 @@ def test_all_public_exports_resolve_and_match_dir():
         "RIMP2GradientConfig",
         "RIMP2GradientResult",
         "RIMP2Result",
+        "RIUMP2Config",
+        "RIUMP2Result",
+        "UHFConfig",
+        "UHFResult",
         "available_basis_sets",
         "build_ri_b_tensor",
         "build_ri_integrals",
@@ -1031,6 +1035,8 @@ def test_all_public_exports_resolve_and_match_dir():
         "run_riccsd",
         "run_rimp2",
         "run_rimp2_gradient",
+        "run_riump2",
+        "run_uhf",
     }
 
     root_all = set(mlx_atomistic.__all__)
