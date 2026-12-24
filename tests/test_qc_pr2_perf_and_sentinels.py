@@ -855,29 +855,229 @@ def test_metal_embedding_sentinels_and_cache_restoration(
 # ---------------------------------------------------------------------------
 
 
-def test_benchmark_qc_dispatch_dev_mode_cli_and_route_rules(
+def test_benchmark_qc_dispatch_structural_only_zero_alloc_and_no_solvers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bench = _load_benchmark_qc_dispatch()
+
+    def _forbidden(name: str):
+        def _boom(*_args, **_kwargs):
+            raise AssertionError(f"{name} must not be called in --structural-only mode")
+
+        return _boom
+
+    monkeypatch.setattr(bench, "_make_case", _forbidden("_make_case"))
+    monkeypatch.setattr(bench, "run_rhf", _forbidden("run_rhf"))
+    monkeypatch.setattr(bench, "run_uhf", _forbidden("run_uhf"))
+    monkeypatch.setattr(bench, "_run_rimp2_impl", _forbidden("_run_rimp2_impl"))
+    monkeypatch.setattr(bench, "_run_riump2_impl", _forbidden("_run_riump2_impl"))
+    monkeypatch.setattr(bench, "qc_gemm", _forbidden("qc_gemm"))
+    monkeypatch.setattr(bench, "ensure_ozaki_available", _forbidden("ensure_ozaki_available"))
+    monkeypatch.setattr(bench.mx, "device_info", _forbidden("mx.device_info"))
+    monkeypatch.setattr(bench.mx, "set_cache_limit", _forbidden("mx.set_cache_limit"))
+    monkeypatch.setattr(bench.mx, "clear_cache", _forbidden("mx.clear_cache"))
+    monkeypatch.setattr(bench.mx, "reset_peak_memory", _forbidden("mx.reset_peak_memory"))
+
+    for method, case_name in (
+        ("mp2", "68_258_1080_f19"),
+        ("rhf", "occ256_init_density"),
+        ("ump2", "tail_frozen"),
+        ("exchange", "4096x512"),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "dev",
+                "--method",
+                method,
+                "--case",
+                case_name,
+                "--structural-only",
+            ],
+        )
+        bench.main()
+        lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+        assert len(lines) == 2
+        header = json.loads(lines[0])
+        row = json.loads(lines[1])
+        assert header["execution_kind"] == "structural-only"
+        assert header["device"] == "not-probed"
+        assert header["power_mode"] is None
+        assert header["ozaki_available"] is None
+        assert header["evidence_status"] == "unverified"
+        assert header["calibration_eligible"] is False
+
+        assert row["method"] == method
+        assert row["execution_kind"] == "structural-only"
+        assert row["executed_route"] is None
+        assert row["auto_backend"] is None
+        assert row["comparison_status"] == "not_compared"
+        assert row["compared_backends"] == []
+        assert row["parity_checked"] is False
+        assert row["parity_passed"] is None
+        assert row["max_abs_error"] is None
+        assert row["max_abs_difference"] is None
+        assert row["check_passed"] is None
+        assert row["seconds"] is None
+        assert row["calibration_eligible"] is False
+        assert row["evidence_status"] == "unverified"
+        assert row["calibration_disqualifications"]
+
+        assumptions = row["assumptions"]
+        assert assumptions == row["planner"]["assumptions"]
+        assert assumptions["hardware_probed"] is False
+        assert assumptions["operands_materialized"] is False
+        assert assumptions["actual_route_observed"] is False
+        assert assumptions["actual_parity_observed"] is False
+        assert assumptions["assumed_hardware"]
+        assert assumptions["assumed_operand_value_bounds"]
+        assert row["planner"]["plan_basis"] == "metadata-shape-only"
+
+        if method == "mp2":
+            planner = row["planner"]
+            assert planner["planned_backend"] == "ozaki"
+            assert isinstance(planner["block_size"], int) and planner["block_size"] >= 1
+            assert planner["resident_factor_bytes"] == 8 * (1080 + 1) * 326 * 326
+        elif method == "exchange":
+            planner = row["planner"]
+            assert planner["route_policy"] == "forced-explicit-backends"
+            assert planner["forced_routes"] == ["cpu", "ozaki"]
+            assert "planned_backend" not in planner
+            assert "workspace_fit" in planner
+            assert "hypothetical_auto_gates" in planner
+        assert row["memory_checked"] is False
+        assert row["memory_gate_passed"] is None
+
+
+def test_benchmark_qc_dispatch_dev_bounds_reject_oversized_before_alloc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench = _load_benchmark_qc_dispatch()
+
+    def _no_alloc(*_args, **_kwargs):
+        raise AssertionError("_make_case must not run for oversized dev requests")
+
+    monkeypatch.setattr(bench, "_make_case", _no_alloc)
+
+    for argv in (
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "mp2",
+            "--case",
+            "68_258_1080_f19",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "exchange",
+            "--case",
+            "1024x1024",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "exchange",
+            "--case",
+            "4096x1",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "rhf",
+            "--case",
+            "720,1,1",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "uhf",
+            "--case",
+            "720,1,1",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "mp2",
+            "--case",
+            "511,1,1,510",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "ump2",
+            "--case",
+            "511,1,1,510",
+        ],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "ump2",
+            "--case",
+            "510,2,1,508",
+        ],
+        ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "mp2", "--case", "32,128,512,0"],
+        ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "rhf", "--case", "occ256"],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "dev",
+            "--method",
+            "mp2",
+            "--case",
+            "dev_small",
+            "--repeats",
+            "6",
+        ],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            bench.main()
+        assert exc.value.code != 0
+
+    for method, shape in (
+        ("exchange", (4096, 1)),
+        ("rhf", (720, 1, 1)),
+        ("uhf", (720, 1, 1)),
+        ("mp2", (511, 1, 1, 510)),
+        ("ump2", (510, 2, 1, 508)),
+    ):
+        with pytest.raises(ValueError, match="exceeds --mode dev"):
+            bench._validate_dev_numerical_budget(method, bench._BenchCase("leak", shape), 1)
+    with pytest.raises(ValueError, match="limits --repeats"):
+        bench._validate_dev_numerical_budget(
+            "mp2", bench._BenchCase("dev_small", (8, 12, 32, 2), dev_only=True), 3
+        )
+
+
+def test_benchmark_qc_dispatch_dev_numerical_smoke_and_missing_candidate(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     bench = _load_benchmark_qc_dispatch()
     monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "cpu")
 
-    # --crossover requires --mode formal.
-    monkeypatch.setattr(
-        sys, "argv", ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "mp2", "--crossover"]
-    )
-    with pytest.raises(SystemExit) as exc_cross:
-        bench.main()
-    assert exc_cross.value.code != 0
-
-    # --mode dev requires --method to avoid implicit full sweeps.
-    monkeypatch.setattr(sys, "argv", ["benchmark_qc_dispatch.py", "--mode", "dev"])
-    with pytest.raises(SystemExit) as exc_method:
-        bench.main()
-    assert exc_method.value.code != 0
-    capsys.readouterr()
-
-    # Single targeted dev runs emit governance metadata and separate timings/errors.
+    # Tiny per-channel numerical smoke runs stay unverified and non-calibrating.
     for argv, method, extra_key in (
         (
             ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "mp2", "--case", "dev_small"],
@@ -902,6 +1102,19 @@ def test_benchmark_qc_dispatch_dev_mode_cli_and_route_rules(
             "uhf",
             "fock_alpha_max_abs_diff",
         ),
+        (
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "dev",
+                "--method",
+                "ump2",
+                "--case",
+                "dev_tail_frozen",
+            ],
+            "ump2",
+            "alpha_alpha_max_abs_diff",
+        ),
     ):
         monkeypatch.setattr(sys, "argv", argv)
         bench.main()
@@ -911,27 +1124,28 @@ def test_benchmark_qc_dispatch_dev_mode_cli_and_route_rules(
         row = json.loads(lines[1])
         assert header["workload"] == "non-quiescent/dev-qualitative"
         assert header["calibration_eligible"] is False
-        assert header["evidence"] == "dev-qualitative"
+        assert header["evidence_status"] == "unverified"
         assert row["method"] == method
-        assert row["workload"] == "non-quiescent/dev-qualitative"
+        assert row["execution_kind"] == "dev-numerical-smoke"
         assert row["calibration_eligible"] is False
-        assert row["evidence"] == "dev-qualitative"
+        assert row["evidence_status"] == "unverified"
+        assert row["comparison_status"] == "compared"
+        assert row["compared_backends"] == ["auto"]
+        assert row["parity_checked"] is True
+        assert row["parity_passed"] is True
+        assert row["max_abs_error"] <= 1e-10
+        assert row["check_passed"] is True
+        assert row["ozaki_available"] is False
         assert row["source_sha"] and row["source_sha256"] and row["fixture_digest"]
         assert extra_key in row
         assert "stage_telemetry" in row
-        if method == "mp2":
+        if method in ("mp2", "ump2"):
             assert row["transform_seconds"] is not None
             assert row["contraction_seconds"] is not None
             assert len(row["transform_seconds"]["cpu"]) == 1
             assert len(row["contraction_seconds"]["cpu"]) == 1
-        assert row["ozaki_available"] is False
-        assert row["check_passed"] is True
 
-    # Structural-only UMP2 dev mode runs cleanly even when Ozaki is unavailable.
-    def _no_ozaki(**_kwargs):
-        raise RuntimeError("unavailable")
-
-    monkeypatch.setattr(bench, "ensure_ozaki_available", _no_ozaki)
+    # Single-backend run without a candidate reports not_compared (no self-comparison).
     monkeypatch.setattr(
         sys,
         "argv",
@@ -940,23 +1154,53 @@ def test_benchmark_qc_dispatch_dev_mode_cli_and_route_rules(
             "--mode",
             "dev",
             "--method",
-            "ump2",
+            "exchange",
             "--case",
-            "dev_tail_frozen",
-            "--structural-only",
+            "dev_small",
         ],
     )
     bench.main()
-    ump2_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
-    assert len(ump2_lines) == 2
-    ump2_row = json.loads(ump2_lines[1])
-    assert ump2_row["method"] == "ump2"
-    assert ump2_row["ozaki_available"] is False
-    assert ump2_row["check_passed"] is True
-    assert "alpha_alpha_max_abs_diff" in ump2_row
-    assert "beta_beta_max_abs_diff" in ump2_row
-    assert ump2_row["transform_seconds"] is not None
-    assert ump2_row["contraction_seconds"] is not None
+    ex_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+    assert len(ex_lines) == 2
+    ex_row = json.loads(ex_lines[1])
+    assert ex_row["comparison_status"] == "not_compared"
+    assert ex_row["compared_backends"] == []
+    assert ex_row["parity_checked"] is False
+    assert ex_row["parity_passed"] is None
+    assert ex_row["max_abs_error"] is None
+    assert ex_row["max_abs_difference"] is None
+    assert ex_row["check_passed"] is None
+
+    # Unavailable Metal memory counters report None / memory_checked=False.
+    with monkeypatch.context() as mp:
+        mp.setattr(bench.mx.metal, "is_available", lambda: False)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_qc_dispatch.py",
+                "--mode",
+                "dev",
+                "--method",
+                "exchange",
+                "--case",
+                "dev_small",
+            ],
+        )
+        bench.main()
+        nm_lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+        nm_row = json.loads(nm_lines[1])
+        assert nm_row["memory_checked"] is False
+        assert nm_row["memory_gate_passed"] is None
+        assert nm_row["sampled_active_plus_cache_bytes"] is None
+        assert nm_row["peak_active_bytes"] is None
+
+    def _mem_boom():
+        raise RuntimeError("no memory counter")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bench.mx, "get_active_memory", _mem_boom)
+        assert bench._active_plus_cache_bytes() is None
 
     # Route verifier allows mixed BLAS + GPU on Ozaki and rejects GPU on CPU.
     mixed = (
@@ -967,3 +1211,109 @@ def test_benchmark_qc_dispatch_dev_mode_cli_and_route_rules(
     bench._verify_route("rhf", "ozaki", "ozaki", (GemmInfo("blas", "small half-transform"),))
     with pytest.raises(RuntimeError, match="Unexpected GPU contraction"):
         bench._verify_route("mp2", "cpu", "cpu", (GemmInfo("gpu", "bad"),))
+
+
+def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bench = _load_benchmark_qc_dispatch()
+
+    for argv in (
+        ["benchmark_qc_dispatch.py", "--mode", "dev", "--method", "mp2", "--crossover"],
+        ["benchmark_qc_dispatch.py", "--mode", "dev"],
+        ["benchmark_qc_dispatch.py", "--mode", "formal", "--method", "mp2", "--case", "dev_small"],
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "formal",
+            "--method",
+            "mp2",
+            "--case",
+            "8_64_256_f0",
+            "--structural-only",
+        ],
+    ):
+        monkeypatch.setattr(sys, "argv", argv)
+        with pytest.raises(SystemExit) as exc:
+            bench.main()
+        assert exc.value.code != 0
+    capsys.readouterr()
+
+    base = {
+        "mode": "formal",
+        "structural_only": False,
+        "dev_only_case": False,
+        "repeats": 6,
+        "counterbalanced": True,
+        "parity_checked": True,
+        "parity_passed": True,
+        "compared_backends": ["ozaki"],
+        "route_checks_passed": True,
+        "memory_checks_passed": True,
+        "power_mode": "powermode 0",
+        "ac_power_verified": True,
+        "quiescent_host_verified": True,
+        "calibration_window_approved": True,
+    }
+    assert bench._evaluate_formal_row_eligibility(**base) == (True, "current-verified", [])
+
+    # Raw powermode string alone cannot authorize calibration eligibility.
+    for missing_gate in (
+        {"ac_power_verified": False},
+        {"quiescent_host_verified": False},
+        {"calibration_window_approved": False},
+        {"repeats": 5},
+        {"power_mode": "powermode 1"},
+        {"power_mode": None},
+        {"parity_checked": False},
+        {"compared_backends": ["auto"]},
+        {"counterbalanced": False},
+        {"structural_only": True},
+        {"memory_checked": False, "memory_checks_passed": None},
+    ):
+        eligible, status, reasons = bench._evaluate_formal_row_eligibility(**(base | missing_gate))
+        assert eligible is False
+        assert status == "unverified"
+        assert reasons
+
+    # CLI --mode formal records intent only and stays unverified even with 6 paired repeats.
+    monkeypatch.setattr(bench, "ensure_ozaki_available", lambda: None)
+    monkeypatch.setattr(bench, "_power_mode", lambda: "powermode 0")
+
+    def _stub_gemm(a, b, *, op_b="T", backend="cpu", allow_cpu_fallback_for_small=False):
+        del op_b, allow_cpu_fallback_for_small
+        route = "gpu" if backend == "ozaki" else "blas"
+        return a @ b.T, GemmInfo(route, "stubbed test contraction")
+
+    monkeypatch.setattr(bench, "qc_gemm", _stub_gemm)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_qc_dispatch.py",
+            "--mode",
+            "formal",
+            "--method",
+            "exchange",
+            "--case",
+            "16x16",
+            "--repeats",
+            "6",
+        ],
+    )
+    bench.main()
+    lines = [ln for ln in capsys.readouterr().out.strip().splitlines() if ln]
+    assert len(lines) == 2
+    header = json.loads(lines[0])
+    row = json.loads(lines[1])
+    assert header["evidence_status"] == "unverified"
+    assert header["calibration_eligible"] is False
+    assert header["workload"] == "formal-calibration-intent"
+    assert row["evidence_status"] == "unverified"
+    assert row["calibration_eligible"] is False
+    assert row["comparison_status"] == "compared"
+    assert row["parity_passed"] is True
+    assert "AC power supply is unverified" in row["calibration_disqualifications"]
+    assert "quiescent host state is unverified" in row["calibration_disqualifications"]
+    assert "approved calibration window is unverified" in row["calibration_disqualifications"]
