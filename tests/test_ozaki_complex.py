@@ -178,6 +178,27 @@ def cpu_buffers(monkeypatch):
         yield
 
 
+def test_readonly_word_import_falls_back_to_a_snapshot(cpu_buffers, monkeypatch):
+    import mlx.core as mx
+
+    attempted = []
+
+    def reject_buffer(words, *, copy):
+        assert copy is False
+        attempted.append(words.nbytes)
+        raise ValueError("cannot import this buffer without a copy")
+
+    monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    monkeypatch.setattr(mx, "asarray", reject_buffer)
+    a = np.eye(8)
+    a.flags.writeable = False
+    result, info = gemm(a, a.T, backend="gpu", return_info=True)
+    assert attempted == [a.nbytes]
+    inputs = input_usage(8, 8, 8, False, shared=True)
+    assert info.copy_bytes == inputs.copy_bytes + tile_usage(8, 8, 8, info.prefixes).copy_bytes
+    np.testing.assert_array_equal(result, a)
+
+
 @pytest.mark.parametrize("complex_data", [False, True])
 def test_outer_tiles_with_host_stand_ins(cpu_buffers, complex_data):
     rng = np.random.default_rng(771)

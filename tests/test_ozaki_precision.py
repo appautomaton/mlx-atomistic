@@ -80,9 +80,44 @@ _QC_BUDGETS = [(16, 2.0**-57), (18, 2.0**-64)]
 @pytest.mark.parametrize(("target", "budget"), _QC_BUDGETS)
 def test_qc_row_rounding_budget(target, budget):
     a, _, _ = _tail_case()
+    original = a.copy()
     width = max_width_for_ozaki(a.shape[1], target_prefix=target)
     rounded = round_rows_for_ozaki(a, max_width=width)
-    np.testing.assert_allclose(rounded, a, rtol=0, atol=budget, strict=True)
+    np.testing.assert_array_equal(a, original)
+    assert not np.shares_memory(rounded, a)
+    np.testing.assert_allclose(rounded, original, rtol=0, atol=budget, strict=True)
+
+
+@pytest.mark.parametrize("invalid", [math.inf, -math.inf, math.nan])
+def test_qc_rounding_rejects_nonfinite_rows(invalid):
+    with pytest.raises(ValueError, match="finite"):
+        round_rows_for_ozaki(np.array([[0.0, 0.0], [-1.0, invalid]]), max_width=57)
+
+
+def test_qc_rounding_strided_rows_and_extremes():
+    tiny = math.ulp(0.0)
+    # A width of 53 keeps the dominant binade. Each smaller binade uses
+    # the same absolute grid, with 2^-1074 as the minimum step.
+    a = np.array(
+        [
+            [-0.0, 0.0, -0.0],
+            [-1.0, 2.0**-53, 3 * 2.0**-53],
+            [0.5, 2.0**-54, -3 * 2.0**-54],
+            [tiny, -tiny, sys.float_info.min],
+        ]
+    )[:, ::-1]
+    a.flags.writeable = False
+    expected = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [2.0**-51, 0.0, -1.0],
+            [-(2.0**-52), 0.0, 0.5],
+            [sys.float_info.min, -tiny, tiny],
+        ]
+    )
+    result = round_rows_for_ozaki(a, max_width=53)
+    assert result.flags.c_contiguous
+    np.testing.assert_array_equal(result.view(np.uint64), expected.view(np.uint64))
 
 
 @pytest.mark.gpu

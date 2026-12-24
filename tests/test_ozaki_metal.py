@@ -363,6 +363,46 @@ def test_gpu_rejects_nonfinite_before_packing(ozaki_gpu, monkeypatch):
 
 
 @pytest.mark.gpu
+def test_gpu_readonly_gram_borrows_one_panel(ozaki_gpu, monkeypatch):
+    a = np.ones((1024, 2048))
+    scan = metal._scan
+    aliases = []
+
+    def capture(values, column):
+        scanned = scan(values, column)
+        aliases.append(np.shares_memory(np.asarray(scanned[0]), a))
+        return scanned
+
+    monkeypatch.setattr(metal, "_scan", capture)
+    copied, first = gemm(a, a.T, backend="gpu", return_info=True)
+    a.flags.writeable = False
+    shared, second = gemm(a, a.T, backend="gpu", return_info=True)
+    assert first.route == second.route == "gpu"
+    assert aliases == [False, True]
+    assert first.copy_bytes - second.copy_bytes == a.nbytes
+    assert first.peak_bytes == second.peak_bytes
+    np.testing.assert_array_equal(copied, shared, strict=True)
+    assert np.all(shared == a.shape[1])
+
+
+@pytest.mark.gpu
+def test_gpu_borrowed_panel_lifetime_and_layout(ozaki_gpu, monkeypatch):
+    monkeypatch.setattr(metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    a = np.arange(64 * 32, dtype=np.float64).reshape(64, 32)
+    a.flags.writeable = False
+    for matrix in (a, a.T):
+        bits, metadata, _, shared_bytes = metal._scan(matrix, column=False)
+        ozaki_gpu.eval(metadata)
+        assert shared_bytes == a.nbytes and np.shares_memory(np.asarray(bits), a)
+    # Packing a reversed view first requires a contiguous host allocation.
+    packed, metadata, _, shared_bytes = metal._scan(a[:, ::-1], column=False)
+    ozaki_gpu.eval(metadata)
+    assert not np.shares_memory(np.asarray(packed), a) and shared_bytes == 0
+    del a, matrix
+    np.testing.assert_array_equal(np.asarray(bits).view(np.float64), np.arange(64 * 32))
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize(("m", "n", "shared"), [(64, 32, True), (63, 32, False), (64, 31, False)])
 def test_gpu_result_reuses_only_a_complete_real_tile(ozaki_gpu, monkeypatch, m, n, shared):
     from mlx_atomistic._ozaki.workspace import input_usage, tile_usage

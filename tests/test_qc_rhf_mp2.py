@@ -847,6 +847,24 @@ def test_pyscf_reference_parity_alanine_dipeptide():
     assert abs(mp2_fc.correlation_energy - float(mp_fc.e_corr)) <= 1e-10
 
 
+@pytest.mark.gpu
+def test_ozaki_private_panels_preserve_caller_ownership(ozaki_gpu, monkeypatch):
+    monkeypatch.setattr(ozaki_metal, "_MIN_SHARED_INPUT_BYTES", 0)
+    a = np.arange(64 * 64, dtype=np.float64).reshape(64, 64)
+    original = a.copy()
+    options = dict(op_b="T", backend="ozaki", allow_cpu_fallback_for_small=False)
+    rounded, private = qc_gemm(a, a, **options)
+    supplied, caller = qc_gemm(a, a, pre_rounded=True, **options)
+    assert private.route == caller.route == "gpu"
+    assert caller.copy_bytes - private.copy_bytes == a.nbytes
+    np.testing.assert_array_equal(rounded, supplied, strict=True)
+
+    block = _mp2_metal._pack_ozaki_block(a, padded_m=64, depth=64, planes=16)
+    assert block.upload_bytes == 12 * len(a)  # Only the scan metadata remains.
+    assert a.flags.writeable
+    np.testing.assert_array_equal(a, original)
+
+
 @pytest.mark.integration
 @pytest.mark.gpu
 @pytest.mark.parametrize("target_prefix", [16, 18])

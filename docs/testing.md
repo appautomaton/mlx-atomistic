@@ -203,6 +203,22 @@ Different summation orders can give different binary64 answers in NumPy
 BLAS. Use exact or analytic answers to decide rounding correctness and keep
 reference checks outside the timed region of performance benchmarks.
 
+### Checking buffer reuse
+
+The Metal tests in `tests/test_ozaki_metal.py` check shared memory and
+result lifetime. A contiguous, native-endian, read-only input of at least
+16 MiB can share its word buffer when Metal accepts the allocation. Leave
+the backing storage unchanged through every alias until the call returns.
+Writable inputs keep snapshot semantics. QC can share its privately rounded
+panels without freezing caller-owned arrays.
+
+A single unpadded real output tile can back a writable NumPy result. The
+view holds the MLX allocation until the caller releases it. Complex, padded
+and multi-tile results use a separate allocation. The synchronous host API
+still waits for reconstruction and checks for invalid results. In the
+Ozaki benchmark, `copy_bytes` estimates explicit copies and metadata reads.
+It excludes shared word buffers. It does not measure physical memory traffic.
+
 ## Dependency groups
 
 - **`test`:** `pytest`, `pytest-cov`, `pytest-xdist`, `ruff`, and `ase`. Installed

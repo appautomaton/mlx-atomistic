@@ -68,9 +68,10 @@ class RIMP2Config:
             when ``None`` to keep tile buffers within cache and workspace
             budgets.
         backend: Execution backend for ``(ia|jb)`` tile contractions and energy
-            accumulation. ``"cpu"`` uses float64 BLAS on CPU, ``"ozaki"`` uses
-            exact Metal 4 Ozaki-II FP64 with fused double-float GPU reduction,
-            and ``"mlx_fp32"`` uses mixed-precision chemical-accuracy Metal FP32
+            accumulation. ``"cpu"`` uses float64 BLAS on CPU. ``"ozaki"`` can
+            pre-round transformed integrals to fit the modulus budget. Its
+            prepacked Metal path rounds each dot once to binary64 and uses a
+            double-float GPU reduction. ``"mlx_fp32"`` uses mixed-precision Metal FP32
             GEMM with double-float GPU accumulation (typically around ``1e-6``
             Hartree vs float64 CPU, three orders of magnitude tighter than
             chemical accuracy ``1.6e-3`` Hartree).

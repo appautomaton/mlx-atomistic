@@ -3,6 +3,7 @@
 import os
 import platform
 import sys
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from math import prod
@@ -476,6 +477,11 @@ PACK = Kernel(
 )
 
 
+# Importing a host buffer creates a Metal resource. Keep the cached copy
+# path for small panels, where setup can cost more than the copy.
+_MIN_SHARED_INPUT_BYTES = 16 << 20
+
+
 @dataclass(frozen=True)
 class _DevicePanel:
     bits: object
@@ -490,6 +496,7 @@ class _DevicePanel:
     strided: bool
     conjugate: bool
     widths: np.ndarray
+    shared_bytes: int = 0
 
     def encode(self, outer: slice, block: slice, depth: int, g: Geometry):
         """Pack one slab from resident binary64 words, including the physical padding."""
@@ -553,7 +560,16 @@ def _scan(values: np.ndarray, column: bool):
     words = pack_words(values.T if transpose else values).reshape(-1)
     if words.size < 8:
         words = np.pad(words, (0, 8 - words.size))
-    bits = mx.array(words)
+    # Scan and pack must see the same bits. Snapshot writable inputs and
+    # borrow only stable word buffers for the duration of this synchronous call.
+    bits = None
+    if not words.flags.writeable and words.nbytes >= _MIN_SHARED_INPUT_BYTES:
+        # Some host allocations cannot be wrapped as Metal buffers.
+        with suppress(ValueError):
+            bits = mx.asarray(words, copy=False)
+    shared_bytes = words.nbytes if bits is not None else 0
+    if bits is None:
+        bits = mx.array(words)
     dims = mx.array([count, k, components, int(strided)], dtype=mx.int32)
     # The grouped reduction amortizes its barrier on broad column strips.
     columns = strided and count >= 2048
@@ -565,7 +581,7 @@ def _scan(values: np.ndarray, column: bool):
         threadgroup=(32, 8, 1) if columns else GROUP,
         stream=mx.gpu,
     )
-    return bits, metadata, strided
+    return bits, metadata, strided, shared_bytes
 
 
 def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
@@ -576,10 +592,10 @@ def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
     left = _scan(a, False)
     shared = shared_transpose(a, b)
     inputs = (left,) if shared else (left, _scan(b, True))
-    mx.eval(*(metadata for _, metadata, _ in inputs))
+    mx.eval(*(metadata for _, metadata, _, _ in inputs))
     panels = []
     # Read only O(M + N) scan metadata. The word buffers stay resident across all tiles.
-    for column, (bits, metadata, strided) in enumerate(inputs):
+    for column, (bits, metadata, strided, shared_bytes) in enumerate(inputs):
         count = b.shape[1] if column else a.shape[0]
         components = 2 if a.dtype.kind == "c" else 1
         bounds = np.asarray(metadata)[: 3 * components * count].reshape(components, 3, count)
@@ -600,6 +616,7 @@ def _panels(a: np.ndarray, b: np.ndarray, conjugate=(False, False)):
                     strided=strided,
                     conjugate=conjugate[column],
                     widths=widths,
+                    shared_bytes=shared_bytes,
                 )
             )
     if shared:
@@ -876,6 +893,9 @@ def metal_product(
     if inputs.peak_bytes >= budget:
         raise MemoryError("Resident binary64 inputs exceed the workspace budget")
     pairs = _panels(a, b, conjugate)
+    # Complex components share one word buffer per operand, as do Gram views.
+    left, right = pairs[0]
+    shared_input_bytes = left.shared_bytes + (0 if shared else right.shared_bytes)
     prefixes = _prefixes(a, b, pairs, allow_14)
     plan = plan_workspace(m, n, k, prefixes, host, budget - inputs.peak_bytes)
     # A cropped result could retain a much larger allocation. Complex and
@@ -917,6 +937,7 @@ def metal_product(
         copy_bytes=usage.copy_bytes
         - shared_output_bytes
         + inputs.copy_bytes
+        - shared_input_bytes
         + sum(
             v.nbytes
             for v in ((a,) if shared else (a, b))

@@ -65,6 +65,8 @@ class RHFConfig:
         diis_start: First iteration at which DIIS extrapolation is applied.
         lindep_ao: Overlap eigenvalue threshold for canonical orthogonalization.
         backend: GEMM backend for the exchange build, ``"cpu"`` or ``"ozaki"``.
+            Ozaki-II can round input rows to fit the requested modulus budget
+            before computing each dot with a single binary64 rounding.
         ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
         ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
         ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.

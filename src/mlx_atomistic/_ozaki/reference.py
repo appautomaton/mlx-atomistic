@@ -182,6 +182,9 @@ def gemm(
     Empty outputs and zero-length dots return zeros before device admission.
 
     Metal keeps both complete operands resident and streams output tiles.
+    Large, contiguous, read-only host inputs may share storage with Metal.
+    Keep their backing storage unchanged through all aliases until return.
+    Writable inputs are copied before scanning and packing.
     A real result that fills one unpadded tile can be a writable NumPy
     view of the completed MLX buffer. The view keeps the buffer alive and
     is independent of both inputs. Other results use a host allocation.
