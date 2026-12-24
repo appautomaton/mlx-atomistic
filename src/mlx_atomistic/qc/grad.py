@@ -39,6 +39,16 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._validation import (
+    compute_basis_fingerprint,
+    compute_core_hamiltonian_fingerprint,
+    compute_electronic_embedding_fingerprint,
+    compute_geometry_basis_fingerprint,
+    compute_geometry_fingerprint,
+    validate_integrals_identity,
+    validate_rhf_identity,
+    validate_uhf_identity,
+)
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import (
     PointChargeField,
@@ -1496,6 +1506,68 @@ def _resolve_bases_for_gradient(
     return orb_basis, scf_aux, mp2_aux
 
 
+def _make_local_ri_integrals(
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    scf_aux: BasisSet,
+    *,
+    overlap: np.ndarray,
+    kinetic: np.ndarray,
+    nuclear: np.ndarray,
+    b_scf: np.ndarray,
+    nuclear_repulsion_energy: float,
+    point_charges: PointChargeField | None,
+    eri_precision: EriPrecision,
+) -> RIIntegrals:
+    """Build a read-only local `RIIntegrals` with full canonical identity metadata."""
+
+    ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
+        overlap,
+        kinetic,
+        nuclear,
+        nuclear_repulsion_energy,
+        system.n_electrons,
+    )
+    b_ro = b_scf.copy()
+    b_ro.setflags(write=False)
+    ints_local = object.__new__(RIIntegrals)
+    object.__setattr__(ints_local, "overlap", ovlp)
+    object.__setattr__(ints_local, "kinetic", kin)
+    object.__setattr__(ints_local, "nuclear", nuc)
+    object.__setattr__(ints_local, "b_tensor", b_ro)
+    object.__setattr__(ints_local, "nuclear_repulsion_energy", e_nuc)
+    object.__setattr__(ints_local, "n_electrons", n_elec)
+    object.__setattr__(ints_local, "b_tensor_mp2", None)
+    object.__setattr__(ints_local, "point_charges", point_charges)
+    object.__setattr__(ints_local, "eri_precision", eri_precision)
+    object.__setattr__(
+        ints_local, "geometry_fingerprint", compute_geometry_fingerprint(system)
+    )
+    object.__setattr__(
+        ints_local, "basis_fingerprint", compute_basis_fingerprint(orb_basis)
+    )
+    object.__setattr__(
+        ints_local, "aux_basis_fingerprint", compute_basis_fingerprint(scf_aux)
+    )
+    object.__setattr__(ints_local, "aux_basis_mp2_fingerprint", None)
+    object.__setattr__(
+        ints_local,
+        "geometry_basis_fingerprint",
+        compute_geometry_basis_fingerprint(system, orb_basis),
+    )
+    object.__setattr__(
+        ints_local,
+        "electronic_embedding_fingerprint",
+        compute_electronic_embedding_fingerprint(point_charges),
+    )
+    object.__setattr__(
+        ints_local,
+        "core_hamiltonian_fingerprint",
+        compute_core_hamiltonian_fingerprint(ovlp, kin, nuc),
+    )
+    return ints_local
+
+
 def _validate_rhf_result_for_gradient(
     rhf_result: RHFResult,
     system: MolecularSystem,
@@ -1503,6 +1575,9 @@ def _validate_rhf_result_for_gradient(
     overlap_ref: np.ndarray,
     *,
     expected_e_nuc: float,
+    aux_basis: BasisSet | None = None,
+    point_charges: PointChargeField | None = None,
+    integrals: RIIntegrals | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not isinstance(rhf_result, RHFResult):
         msg = f"rhf_result must be an RHFResult, got {type(rhf_result).__name__}"
@@ -1575,6 +1650,16 @@ def _validate_rhf_result_for_gradient(
     if not np.isfinite(ortho_err) or ortho_err > 1e-6:
         msg = f"rhf_result.mo_coefficients are not S-orthonormal (max error {ortho_err:.3e})"
         raise ValueError(msg)
+    validate_rhf_identity(
+        rhf_result,
+        system=system,
+        basis=orb_basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        check_embedding=True,
+        integrals=integrals,
+        check_aux_basis=aux_basis is not None,
+    )
     return mo_coeff, eps_mo, _symmetrize_matrix(fock_rhf)
 
 
@@ -1585,6 +1670,9 @@ def _validate_uhf_result_for_gradient(
     overlap_ref: np.ndarray,
     *,
     expected_e_nuc: float,
+    aux_basis: BasisSet | None = None,
+    point_charges: PointChargeField | None = None,
+    integrals: RIIntegrals | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     if not isinstance(uhf_result, UHFResult):
         msg = f"uhf_result must be a UHFResult, got {type(uhf_result).__name__}"
@@ -1667,6 +1755,16 @@ def _validate_uhf_result_for_gradient(
         if not np.isfinite(ortho_err) or ortho_err > 1e-6:
             msg = f"uhf_result.{label} are not S-orthonormal (max error {ortho_err:.3e})"
             raise ValueError(msg)
+    validate_uhf_identity(
+        uhf_result,
+        system=system,
+        basis=orb_basis,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        check_embedding=True,
+        integrals=integrals,
+        check_aux_basis=aux_basis is not None,
+    )
     return c_a, c_b, eps_a, eps_b, _symmetrize_matrix(fock_a), _symmetrize_matrix(fock_b)
 
 
@@ -2695,25 +2793,18 @@ def run_rhf_gradient(
                     orb_basis,
                     backend=backend_req,
                 )
-            ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
-                overlap_exact,
-                kinetic,
-                nuclear,
-                expected_e_nuc,
-                system.n_electrons,
+            ints_local = _make_local_ri_integrals(
+                system,
+                orb_basis,
+                scf_aux,
+                overlap=overlap_exact,
+                kinetic=kinetic,
+                nuclear=nuclear,
+                b_scf=b_scf,
+                nuclear_repulsion_energy=expected_e_nuc,
+                point_charges=pc_field,
+                eri_precision=actual_eri_precision,
             )
-            b_ro = b_scf.copy()
-            b_ro.setflags(write=False)
-            ints_local = object.__new__(RIIntegrals)
-            object.__setattr__(ints_local, "overlap", ovlp)
-            object.__setattr__(ints_local, "kinetic", kin)
-            object.__setattr__(ints_local, "nuclear", nuc)
-            object.__setattr__(ints_local, "b_tensor", b_ro)
-            object.__setattr__(ints_local, "nuclear_repulsion_energy", e_nuc)
-            object.__setattr__(ints_local, "n_electrons", n_elec)
-            object.__setattr__(ints_local, "b_tensor_mp2", None)
-            object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
             rhf = run_rhf(ints_local, config=cfg)
             if not rhf.converged:
@@ -2736,6 +2827,13 @@ def run_rhf_gradient(
             name="b_tensor",
             eri_precision=integrals.eri_precision,
             schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+        )
+        validate_integrals_identity(
+            integrals,
+            system=system,
+            basis=orb_basis,
+            aux_basis=scf_aux,
+            point_charges=pc_field,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -2773,6 +2871,9 @@ def run_rhf_gradient(
         orb_basis,
         overlap_exact,
         expected_e_nuc=expected_e_nuc,
+        aux_basis=scf_aux,
+        point_charges=pc_field,
+        integrals=integrals,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
@@ -3032,25 +3133,18 @@ def run_rimp2_gradient(
                     orb_basis,
                     backend=backend_req,
                 )
-            ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
-                overlap_exact,
-                kinetic,
-                nuclear,
-                expected_e_nuc,
-                system.n_electrons,
+            ints_local = _make_local_ri_integrals(
+                system,
+                orb_basis,
+                scf_aux,
+                overlap=overlap_exact,
+                kinetic=kinetic,
+                nuclear=nuclear,
+                b_scf=b_scf,
+                nuclear_repulsion_energy=expected_e_nuc,
+                point_charges=pc_field,
+                eri_precision=actual_eri_precision,
             )
-            b_ro = b_scf.copy()
-            b_ro.setflags(write=False)
-            ints_local = object.__new__(RIIntegrals)
-            object.__setattr__(ints_local, "overlap", ovlp)
-            object.__setattr__(ints_local, "kinetic", kin)
-            object.__setattr__(ints_local, "nuclear", nuc)
-            object.__setattr__(ints_local, "b_tensor", b_ro)
-            object.__setattr__(ints_local, "nuclear_repulsion_energy", e_nuc)
-            object.__setattr__(ints_local, "n_electrons", n_elec)
-            object.__setattr__(ints_local, "b_tensor_mp2", None)
-            object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
             rhf = run_rhf(ints_local, config=cfg)
             if not rhf.converged:
@@ -3073,6 +3167,13 @@ def run_rimp2_gradient(
             name="b_tensor",
             eri_precision=integrals.eri_precision,
             schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+        )
+        validate_integrals_identity(
+            integrals,
+            system=system,
+            basis=orb_basis,
+            aux_basis=scf_aux,
+            point_charges=pc_field,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -3110,6 +3211,9 @@ def run_rimp2_gradient(
         orb_basis,
         overlap_exact,
         expected_e_nuc=expected_e_nuc,
+        aux_basis=scf_aux,
+        point_charges=pc_field,
+        integrals=integrals,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
@@ -3244,6 +3348,11 @@ def run_rimp2_gradient(
                 eri_precision=integrals.eri_precision,
                 schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
             )
+            validate_integrals_identity(
+                integrals,
+                aux_basis_mp2=mp2_aux,
+                check_embedding=False,
+            )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
                 eri_3c_mp2_raw = compute_eri_3c_for_grad(
@@ -3290,6 +3399,11 @@ def run_rimp2_gradient(
                 name="b_tensor_mp2",
                 eri_precision=integrals.eri_precision,
                 schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
+            )
+            validate_integrals_identity(
+                integrals,
+                aux_basis_mp2=mp2_aux,
+                check_embedding=False,
             )
             b_mp2 = integrals.b_tensor_mp2
             eri_3c_mp2_raw = (
@@ -3811,25 +3925,18 @@ def run_uhf_gradient(
                     orb_basis,
                     backend=backend_req,
                 )
-            ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
-                overlap_exact,
-                kinetic,
-                nuclear,
-                expected_e_nuc,
-                system.n_electrons,
+            ints_local = _make_local_ri_integrals(
+                system,
+                orb_basis,
+                scf_aux,
+                overlap=overlap_exact,
+                kinetic=kinetic,
+                nuclear=nuclear,
+                b_scf=b_scf,
+                nuclear_repulsion_energy=expected_e_nuc,
+                point_charges=pc_field,
+                eri_precision=actual_eri_precision,
             )
-            b_ro = b_scf.copy()
-            b_ro.setflags(write=False)
-            ints_local = object.__new__(RIIntegrals)
-            object.__setattr__(ints_local, "overlap", ovlp)
-            object.__setattr__(ints_local, "kinetic", kin)
-            object.__setattr__(ints_local, "nuclear", nuc)
-            object.__setattr__(ints_local, "b_tensor", b_ro)
-            object.__setattr__(ints_local, "nuclear_repulsion_energy", e_nuc)
-            object.__setattr__(ints_local, "n_electrons", n_elec)
-            object.__setattr__(ints_local, "b_tensor_mp2", None)
-            object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
             uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
             if not uhf.converged:
@@ -3852,6 +3959,13 @@ def run_uhf_gradient(
             name="b_tensor",
             eri_precision=integrals.eri_precision,
             schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+        )
+        validate_integrals_identity(
+            integrals,
+            system=system,
+            basis=orb_basis,
+            aux_basis=scf_aux,
+            point_charges=pc_field,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -3889,6 +4003,9 @@ def run_uhf_gradient(
         orb_basis,
         overlap_exact,
         expected_e_nuc=expected_e_nuc,
+        aux_basis=scf_aux,
+        point_charges=pc_field,
+        integrals=integrals,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_a, c_b)
 
@@ -4166,25 +4283,18 @@ def run_riump2_gradient(
                     orb_basis,
                     backend=backend_req,
                 )
-            ovlp, kin, nuc, e_nuc, n_elec = _validate_one_electron_and_scalars(
-                overlap_exact,
-                kinetic,
-                nuclear,
-                expected_e_nuc,
-                system.n_electrons,
+            ints_local = _make_local_ri_integrals(
+                system,
+                orb_basis,
+                scf_aux,
+                overlap=overlap_exact,
+                kinetic=kinetic,
+                nuclear=nuclear,
+                b_scf=b_scf,
+                nuclear_repulsion_energy=expected_e_nuc,
+                point_charges=pc_field,
+                eri_precision=actual_eri_precision,
             )
-            b_ro = b_scf.copy()
-            b_ro.setflags(write=False)
-            ints_local = object.__new__(RIIntegrals)
-            object.__setattr__(ints_local, "overlap", ovlp)
-            object.__setattr__(ints_local, "kinetic", kin)
-            object.__setattr__(ints_local, "nuclear", nuc)
-            object.__setattr__(ints_local, "b_tensor", b_ro)
-            object.__setattr__(ints_local, "nuclear_repulsion_energy", e_nuc)
-            object.__setattr__(ints_local, "n_electrons", n_elec)
-            object.__setattr__(ints_local, "b_tensor_mp2", None)
-            object.__setattr__(ints_local, "point_charges", pc_field)
-            object.__setattr__(ints_local, "eri_precision", actual_eri_precision)
             cfg = _DEFAULT_GRAD_UHF_CONFIG if uhf_config is None else uhf_config
             uhf = run_uhf(ints_local, spin=system.spin, config=cfg)
             if not uhf.converged:
@@ -4207,6 +4317,13 @@ def run_riump2_gradient(
             name="b_tensor",
             eri_precision=integrals.eri_precision,
             schwarz_tol=schwarz_val if scf_schwarz_active else 0.0,
+        )
+        validate_integrals_identity(
+            integrals,
+            system=system,
+            basis=orb_basis,
+            aux_basis=scf_aux,
+            point_charges=pc_field,
         )
         b_scf = integrals.b_tensor
         if factor_scf.has_dropped:
@@ -4244,6 +4361,9 @@ def run_riump2_gradient(
         orb_basis,
         overlap_exact,
         expected_e_nuc=expected_e_nuc,
+        aux_basis=scf_aux,
+        point_charges=pc_field,
+        integrals=integrals,
     )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_a_raw, c_b_raw)
 
@@ -4462,6 +4582,11 @@ def run_riump2_gradient(
                 eri_precision=integrals.eri_precision,
                 schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
             )
+            validate_integrals_identity(
+                integrals,
+                aux_basis_mp2=mp2_aux,
+                check_embedding=False,
+            )
             b_mp2 = integrals.b_tensor_mp2
             if factor_mp2.has_dropped:
                 eri_3c_mp2_raw = compute_eri_3c_for_grad(
@@ -4508,6 +4633,11 @@ def run_riump2_gradient(
                 name="b_tensor_mp2",
                 eri_precision=integrals.eri_precision,
                 schwarz_tol=schwarz_val if mp2_schwarz_active else 0.0,
+            )
+            validate_integrals_identity(
+                integrals,
+                aux_basis_mp2=mp2_aux,
+                check_embedding=False,
             )
             b_mp2 = integrals.b_tensor_mp2
             eri_3c_mp2_raw = (

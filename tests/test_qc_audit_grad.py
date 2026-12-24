@@ -11,12 +11,14 @@ import mlx_atomistic.qc.grad as _grad_mod
 from mlx_atomistic.qc import (
     CISForceTerm,
     MolecularSystem,
+    PointChargeField,
     QCForceTerm,
     RHFConfig,
     RIIntegrals,
     RIMP2GradientConfig,
     RIUMP2GradientConfig,
     UHFConfig,
+    build_ri_integrals,
     load_basis,
     run_rhf,
     run_rhf_gradient,
@@ -508,3 +510,238 @@ def test_p1e_mixed_aux_partial_schwarz_and_scatter_chunk_invariance() -> None:
     )
     assert abs(g_rhf.gradient[1, 2] - fd_rhf) < 1e-7
     assert _eri_metal_mod.apply_eri_3c_schwarz_mask is apply_eri_3c_schwarz_mask
+
+
+@pytest.mark.parametrize("include_nuc_mm", [True, False])
+def test_p1b_h2_sto3g_embedding_and_scf_identity_validation(
+    include_nuc_mm: bool,
+) -> None:
+    """Verify Astra's exact symmetric-dipole H2 counterexample rejects stale SCF/integrals."""
+
+    # Exact Astra P1-B counterexample: H2 STO-3G (R = 1.4 Bohr) with +/-0.25 e point charges
+    # at (1.3, 0, 2.7) and (1.3, 0, -1.3). Nuclear-MM repulsion cancels identically to 0.0
+    # by symmetry, so E_nuc matches vacuum even when include_nuc_mm=True.
+    h2 = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], dtype=np.float64),
+        unit="bohr",
+    )
+    pc_field = PointChargeField(
+        coords_bohr=np.array([[1.3, 0.0, 2.7], [1.3, 0.0, -1.3]], dtype=np.float64),
+        charges=np.array([0.25, -0.25], dtype=np.float64),
+        include_nuc_mm=include_nuc_mm,
+    )
+    pc_flipped = PointChargeField(
+        coords_bohr=np.array([[1.3, 0.0, 2.7], [1.3, 0.0, -1.3]], dtype=np.float64),
+        charges=np.array([-0.25, 0.25], dtype=np.float64),
+        include_nuc_mm=include_nuc_mm,
+    )
+
+    ri_vac = build_ri_integrals(h2, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_emb = build_ri_integrals(
+        h2, "sto-3g", aux_basis="def2-svp-jkfit", point_charges=pc_field
+    )
+    assert abs(ri_emb.nuclear_repulsion_energy - ri_vac.nuclear_repulsion_energy) < 1e-14
+
+    rhf_vac = run_rhf(ri_vac, config=_TIGHT_RHF_CFG)
+    rhf_emb = run_rhf(ri_emb, config=_TIGHT_RHF_CFG)
+    uhf_vac = run_uhf(ri_vac, spin=0, config=_TIGHT_UHF_CFG)
+    uhf_emb = run_uhf(ri_emb, spin=0, config=_TIGHT_UHF_CFG)
+
+    # Confirm the exact Astra energy gap between vacuum and embedded H2.
+    assert abs(rhf_vac.total_energy - (-1.116738329)) < 1e-6
+    assert abs(rhf_emb.total_energy - (-1.123988142)) < 1e-6
+
+    # 1. Stale vacuum RHFResult must be rejected across all embedded closed-shell gradients.
+    with pytest.raises(ValueError, match="embedding"):
+        run_rhf_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            rhf_result=rhf_vac,
+            point_charges=pc_field,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="embedding"):
+        run_rimp2_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            rhf_result=rhf_vac,
+            point_charges=pc_field,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="embedding"):
+        run_ri_cis_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            state_index=1,
+            spin_state="singlet",
+            rhf_result=rhf_vac,
+            point_charges=pc_field,
+            backend="cpu",
+        )
+
+    # 2. Stale vacuum UHFResult must be rejected across embedded open-shell gradients.
+    with pytest.raises(ValueError, match="embedding"):
+        run_uhf_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            uhf_result=uhf_vac,
+            point_charges=pc_field,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="embedding"):
+        run_riump2_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            uhf_result=uhf_vac,
+            point_charges=pc_field,
+            backend="cpu",
+        )
+
+    # 3. Embedded SCF results must be rejected for vacuum or different-field gradients.
+    with pytest.raises(ValueError, match="embedding"):
+        run_rhf_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            rhf_result=rhf_emb,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="embedding"):
+        run_rhf_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            rhf_result=rhf_emb,
+            point_charges=pc_flipped,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="embedding"):
+        run_uhf_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            uhf_result=uhf_emb,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="embedding"):
+        run_ri_cis_gradient(
+            h2,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            state_index=1,
+            spin_state="singlet",
+            rhf_result=rhf_emb,
+            backend="cpu",
+        )
+
+    # 4. Matching embedded RHFResult/UHFResult and RIIntegrals succeed and match fresh runs.
+    g_rhf_fresh = run_rhf_gradient(
+        h2,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        rhf_config=_TIGHT_RHF_CFG,
+        point_charges=pc_field,
+        backend="cpu",
+    )
+    g_rhf_pre = run_rhf_gradient(
+        h2,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        rhf_result=rhf_emb,
+        integrals=ri_emb,
+        point_charges=pc_field,
+        backend="cpu",
+    )
+    np.testing.assert_allclose(g_rhf_pre.gradient, g_rhf_fresh.gradient, rtol=0.0, atol=1e-12)
+    assert g_rhf_pre.mm_gradient is not None and g_rhf_fresh.mm_gradient is not None
+    np.testing.assert_allclose(
+        g_rhf_pre.mm_gradient, g_rhf_fresh.mm_gradient, rtol=0.0, atol=1e-12
+    )
+
+    g_cis_fresh = run_ri_cis_gradient(
+        h2,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        state_index=1,
+        spin_state="singlet",
+        rhf_config=_TIGHT_RHF_CFG,
+        point_charges=pc_field,
+        backend="cpu",
+    )
+    g_cis_pre = run_ri_cis_gradient(
+        h2,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        state_index=1,
+        spin_state="singlet",
+        rhf_result=rhf_emb,
+        integrals=ri_emb,
+        point_charges=pc_field,
+        backend="cpu",
+    )
+    np.testing.assert_allclose(g_cis_pre.gradient, g_cis_fresh.gradient, rtol=0.0, atol=1e-12)
+
+
+def test_p1b_swapped_frame_and_mismatched_integrals_rejected_in_gradients() -> None:
+    """Verify translated/swapped-frame H2 RIIntegrals with identical S/E_nuc/B are rejected."""
+
+    h2_a = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], dtype=np.float64),
+        unit="bohr",
+    )
+    # Rigidly translated frame: identical overlap, nuclear repulsion, and B tensor.
+    h2_b = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[5.0, 0.0, 0.0], [5.0, 0.0, 1.4]], dtype=np.float64),
+        unit="bohr",
+    )
+    ri_b = build_ri_integrals(h2_b, "sto-3g", aux_basis="def2-svp-jkfit")
+    rhf_b = run_rhf(ri_b, config=_TIGHT_RHF_CFG)
+    uhf_b = run_uhf(ri_b, spin=0, config=_TIGHT_UHF_CFG)
+
+    with pytest.raises(ValueError, match="geometry"):
+        run_rhf_gradient(h2_a, "sto-3g", aux_basis="def2-svp-jkfit", integrals=ri_b, backend="cpu")
+    with pytest.raises(ValueError, match="geometry"):
+        run_rimp2_gradient(
+            h2_a, "sto-3g", aux_basis="def2-svp-jkfit", integrals=ri_b, backend="cpu"
+        )
+    with pytest.raises(ValueError, match="geometry"):
+        run_uhf_gradient(h2_a, "sto-3g", aux_basis="def2-svp-jkfit", integrals=ri_b, backend="cpu")
+    with pytest.raises(ValueError, match="geometry"):
+        run_riump2_gradient(
+            h2_a, "sto-3g", aux_basis="def2-svp-jkfit", integrals=ri_b, backend="cpu"
+        )
+    with pytest.raises(ValueError, match="geometry"):
+        run_ri_cis_gradient(
+            h2_a,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            state_index=1,
+            integrals=ri_b,
+            backend="cpu",
+        )
+    with pytest.raises(ValueError, match="geometry"):
+        run_rhf_gradient(
+            h2_a, "sto-3g", aux_basis="def2-svp-jkfit", rhf_result=rhf_b, backend="cpu"
+        )
+    with pytest.raises(ValueError, match="geometry"):
+        run_uhf_gradient(
+            h2_a, "sto-3g", aux_basis="def2-svp-jkfit", uhf_result=uhf_b, backend="cpu"
+        )
+    with pytest.raises(ValueError, match="geometry"):
+        run_ri_cis_gradient(
+            h2_a,
+            "sto-3g",
+            aux_basis="def2-svp-jkfit",
+            state_index=1,
+            rhf_result=rhf_b,
+            backend="cpu",
+        )
+
