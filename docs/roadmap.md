@@ -1,36 +1,53 @@
 # Engineering Roadmap
 
-`mlx_atomistic` is an Apple-Silicon-native, Torch-free, differentiable
-five-scale atomistic platform built on MLX and Metal. One Python process on
-unified memory brings together classical molecular dynamics (MD), machine
-learning interatomic potentials and ML/MM, all-electron post-Hartree-Fock
-quantum chemistry (`qc`), periodic plane-wave DFT (`dft`), and conformational
-sampling (`BioEmu-2` and normalizing flows).
+`mlx_atomistic` combines molecular dynamics (MD), machine learning potentials,
+quantum chemistry (QC), periodic density functional theory (DFT) and
+conformational sampling in one Python process on Apple Silicon. The priority
+is to connect native structure preparation, differentiable hybrid models
+and excited-state calculations on MLX and Metal. Classical MD provides the
+solvent and protein environment.
 
-The strategic goal is not to chase single-digit throughput wins over OpenMM's
-C++ Metal backend on standalone classical protein MD. Classical Metal MD already
-reaches `91%` to `93%` of OpenMM 8.7 native Metal speed on realistic solvated
-proteins and serves as the fast solvent and environment engine. The primary
-product differentiators are zero-OpenMM native structure preparation,
-differentiable covalent ML/MM, Metal-accelerated quantum chemistry and
-excited-state photophysics, and bit-reproducible deterministic trajectories in a
-single MLX graph.
+## Delivery and next steps
 
-This is the active engineering plan. The
-[runtime boundaries](./runtime-boundaries.md) and
-[validation ledger](./validation-and-performance.md) describe what users can
-rely on today.
+**The next dependency for mVenus is Metal electrostatic embedding and
+analytic gradients at protein scale.** The independent MD task is to
+certify equilibrium sampling in bulk water and dihydrofolate reductase
+(DHFR) at constant pressure and temperature (NPT).
 
-## Completed Foundation (`main @ bba2594`)
+As of 24 December 2026, seven of the eight numbered items in Waves A–C
+are marked landed (`project-derived`). The remaining item, B1, has working
+code and an open equilibrium study. This count tracks the current feature
+list. Scientific acceptance and optional extensions are tracked separately.
+The original proposal for `RI-TD-DFT` is now optional. The `AceFF-2-OMOL`
+port depends on a need for metal ions in the active region.
 
-| Area | Status | Landed capabilities and key evidence |
+| Track | Merged through `ef74a26` (`source`) | What remains |
 | --- | --- | --- |
-| Classical Metal MD | `current-verified` | `mlx_interaction32` SIMD32 Metal kernel, CHARMM36/AMBER/GROMACS topology importers, type-pair NBFIX, CMAP, CHARMM harmonic impropers, PME, SETTLE/SHAKE, HMR, deterministic fixed-point replay (`0.0` A split replay on DHFR NPT). On Apple M5 Max (`39,710`-atom solvated `mVenus` PDB `7PNN`, `2` fs, `PME 64^3`, `cutoff=10.0` A, `25` NBFIX pairs, `3,500` steps), `mlx_atomistic` reaches `103.32 ns/day` (`1.672 ms/step`, `37.2 MB` active / `93.3 MB` peak, `RMS\|dF\| = 0.00164 kJ/(mol*A)` vs OpenMM 8.7 FP64 `Reference`) against `110.85 ns/day` (`single`) and `113.75 ns/day` (`mixed`) on OpenMM 8.7 native Metal (`91%` to `93%`). |
-| Local ML/MM and MLIP | `current-verified` | Native Torch-free `AceFF-2.0`, `AceFF-2-RESP-1` (geometry-dependent charges with complete Ewald coupling and exact `-(dq/dR)^T (dE/dq)`, gates R0 to R7 pass), `PET-MAD` XS/S/M (`Graph v2`, elements 1 to 102, analytic stress), charged-solute ML/MM, gas-phase `MLIPForceTerm`, and `BehlerParrinelloMLP` trainer. |
-| Post-HF Quantum Chemistry (`qc`) | `current-verified` | Autonomous pure-Python GTO integrals (`l <= 6`) and 8 bundled basis sets (`Z = 1..36`), `RI-RHF`, `RI-UHF`, `RI-MP2`, `RI-UMP2`, `RI-CCSD`, `RI-CCSD(T)`, Ozaki-II FP64 emulation, and closed-shell analytic `RI-RHF`/`RI-MP2` nuclear gradients with `QCForceTerm`. |
-| Enhanced Sampling and Free Energy | `current-verified` | Metadynamics, 1D collective variables, harmonic umbrella sampling, correlated Woodbury 1D MBAR PMF, momentum-conserving steering, native NEB and CI-NEB, Beutler soft-core LJ and PME alchemical potentials, COM and 6-DOF Boresch restraints, zero-cancellation FP64 `evaluate_alchemical_u_kn`, and `assemble_abfe_cycle`. |
-| Conformational Sampling | `current-verified` | Torch-free BioEmu-2 structure and verified `equilibrium` modes, denoising trajectories, chunked ensemble sampling, pure-MLX `RealNVPFlow` Boltzmann generator, and FP64 reweighting. |
-| Periodic DFT and Atomic Reference | `current-verified` | Periodic PBE plane-wave DFT with stress, phonons, BOMD, UPF `PP_PSWFC`, FP64 radial atomic DFT, and constant-density PME reciprocal grids. See [DFT roadmap](./dft-roadmap.md) for periodic pseudopotential gates. |
+| A · Native preparation and MD | [#105](https://github.com/appautomaton/mlx-atomistic/pull/105) and [#106](https://github.com/appautomaton/mlx-atomistic/pull/106) delivered both items. | Keep preparation, boundary forces and restart behavior covered by regression tests. |
+| B · Production MD and analysis | [#107](https://github.com/appautomaton/mlx-atomistic/pull/107) added triclinic PME, virials and cell rescaling. [#108](https://github.com/appautomaton/mlx-atomistic/pull/108) delivered analysis, PET-MAD coupling and the BioEmu-2 bridge. | Complete the two multi-nanosecond NPT studies with uncertainty and effective sample size estimates. |
+| C · Quantum chemistry | [#109](https://github.com/appautomaton/mlx-atomistic/pull/109) and [#110](https://github.com/appautomaton/mlx-atomistic/pull/110) delivered all three solver and photophysics items. | Verify the [four mVenus observables](#mvenus-validation) with a documented environment. |
+| D · Metal QC | [#113](https://github.com/appautomaton/mlx-atomistic/pull/113) accelerated excited states, UHF and UMP2. | Finish [embedding and gradients](#wave-d-metal-quantum-chemistry), then integrate the remaining transforms and driver options. |
+| E and F · Device residency and precision | [#111](https://github.com/appautomaton/mlx-atomistic/pull/111) and [#112](https://github.com/appautomaton/mlx-atomistic/pull/112) removed targeted host transfers and added compensated reductions. | Measure remaining transfers, synchronization and memory on complete workloads. |
+| QC backend selection | [#114](https://github.com/appautomaton/mlx-atomistic/pull/114) added Ozaki-II precision checks and buffer reuse. [#115](https://github.com/appautomaton/mlx-atomistic/pull/115) made four solvers select a backend automatically. | [Calibrate crossover thresholds](./testing.md#checking-automatic-qc-dispatch) on an idle device. |
+
+Periodic DFT follows its own
+[eight-phase roadmap](./dft-roadmap.md#general-core-exit-criteria).
+See [runtime boundaries](./runtime-boundaries.md) and the
+[validation ledger](./validation-and-performance.md) for supported uses.
+
+## Foundation before Wave A
+
+These records describe the `bba2594` baseline. Performance numbers apply
+to the named systems and configurations at that revision.
+
+| Area | Evidence | Landed capabilities and key evidence |
+| --- | --- | --- |
+| Classical Metal MD | `historical-frozen` | `mlx_interaction32` SIMD32 Metal kernel, CHARMM36/AMBER/GROMACS topology importers, type-pair NBFIX, CMAP, CHARMM harmonic impropers, PME, SETTLE/SHAKE, HMR, deterministic fixed-point replay (`0.0` A split replay on DHFR NPT). On Apple M5 Max (`39,710`-atom solvated `mVenus` PDB `7PNN`, `2` fs, `PME 64^3`, `cutoff=10.0` A, `25` NBFIX pairs, `3,500` steps), `mlx_atomistic` reached `103.32 ns/day` (`1.672 ms/step`, `37.2 MB` active / `93.3 MB` peak, `RMS\|dF\| = 0.00164 kJ/(mol*A)` vs OpenMM 8.7 FP64 `Reference`) against `110.85 ns/day` (`single`) and `113.75 ns/day` (`mixed`) on OpenMM 8.7 native Metal (`91%` to `93%`). |
+| Local ML/MM and MLIP | `historical-frozen` | Native Torch-free `AceFF-2.0`, `AceFF-2-RESP-1` (geometry-dependent charges with complete Ewald coupling and exact `-(dq/dR)^T (dE/dq)`, gates R0 to R7 pass), `PET-MAD` XS/S/M (`Graph v2`, elements 1 to 102, analytic stress), charged-solute ML/MM, gas-phase `MLIPForceTerm`, and `BehlerParrinelloMLP` trainer. |
+| Post-HF Quantum Chemistry (`qc`) | `historical-frozen` | Autonomous pure-Python GTO integrals (`l <= 6`) and 8 bundled basis sets (`Z = 1..36`), `RI-RHF`, `RI-UHF`, `RI-MP2`, `RI-UMP2`, `RI-CCSD`, `RI-CCSD(T)`, Ozaki-II FP64 emulation, and closed-shell analytic `RI-RHF`/`RI-MP2` nuclear gradients with `QCForceTerm`. |
+| Enhanced Sampling and Free Energy | `historical-frozen` | Metadynamics, 1D collective variables, harmonic umbrella sampling, correlated Woodbury 1D MBAR PMF, momentum-conserving steering, native NEB and CI-NEB, Beutler soft-core LJ and PME alchemical potentials, COM and 6-DOF Boresch restraints, zero-cancellation FP64 `evaluate_alchemical_u_kn`, and `assemble_abfe_cycle`. |
+| Conformational Sampling | `historical-frozen` | Torch-free BioEmu-2 structure and verified `equilibrium` modes, denoising trajectories, chunked ensemble sampling, pure-MLX `RealNVPFlow` Boltzmann generator, and FP64 reweighting. |
+| Periodic DFT and Atomic Reference | `historical-frozen` | Periodic PBE plane-wave DFT with stress, phonons, BOMD, UPF `PP_PSWFC`, FP64 radial atomic DFT, and constant-density PME reciprocal grids. See [DFT roadmap](./dft-roadmap.md) for periodic pseudopotential gates. |
 
 ## Active and Planned Engineering Waves
 
@@ -79,13 +96,14 @@ crystal structure (`7PNN` `mVenus`) end to end.
 
 ### Wave B: Production MD Maturation, Core Analysis, and ML/MM Breadth
 
-1. **Production NPT maturation.** General triclinic PME (including
+1. **Production NPT (implemented, validation open).** General triclinic PME (including
    truncated-octahedral and rhombic-dodecahedral boxes with exact
    perpendicular-height cutoff validation), full `3 x 3` analytic PME and
    nonbonded virials, and the stochastic cell-rescaling (`CRescaleBarostat`,
-   Bernetti-Bussi JCP 2020) barostat are now implemented in `mlx_atomistic`.
-   Multi-nanosecond equilibrium certification on bulk water and DHFR with block
-   uncertainties and effective sample sizes remains queued.
+   Bernetti-Bussi JCP 2020) barostat are implemented. For both bulk water
+   and DHFR, run multi-nanosecond trajectories and report the equilibration
+   interval, block uncertainties and effective sample sizes. Keep short
+   stability and deterministic restart checks separate from this analysis.
 2. **Lightweight core trajectory analysis (`mlx_atomistic.analysis`, landed).**
    Pure NumPy/MLX core diagnostics without heavy visualization extras: native
    CHARMM/NAMD/OpenMM binary DCD reader (`read_dcd_trajectory`), PBC molecule
@@ -137,7 +155,7 @@ optical modulation (`T1 -> Tn -> rISC -> S1`).
    GTO electric dipole integrals (`compute_dipole_integrals`), closed-shell
    `run_ri_cis` (singlet and triplet), `run_ri_cis_d`, and strict 2nd-order
    `run_ri_adc2`, open-shell `run_ri_ucis` and `run_ri_uadc2` for triplet-triplet
-   NIR absorption (`T1 -> Tn` above `700 nm`) with excited-state `<S^2>`
+   absorption (`T1 -> Tn`) with excited-state `<S^2>`
    diagnostics, exact closed-shell `RI-CIS` analytic nuclear gradients
    (`run_ri_cis_gradient` and `CISForceTerm`) for `S1` geometry relaxation and
    Stokes shifts, exact 1-electron Breit-Pauli spin-orbit coupling
@@ -147,6 +165,51 @@ optical modulation (`T1 -> Tn -> rISC -> S1`).
    `compute_optical_modulation_curve`). `RI-TD-DFT` remains optional future
    work alongside the landed `RI-CIS`/`RI-CIS(D)`/`RI-ADC(2)`/`RI-UADC(2)`
    wavefunction stack.
+
+#### mVenus validation
+
+The `historical-frozen` calculation at `b89067f` used one `7PNN` snapshot,
+31 quantum atoms including two link hydrogens, and 3,823 classical point
+charges from the protein and a 16 Å hydration shell. The recorded run used
+the `def2-SVP` orbital basis and 19 frozen orbitals. Before comparing it
+with a full environment, record the exact charge selection, net charge,
+boundary redistribution and solver settings. Changing the backend alone
+leaves the hydration shell unchanged.
+
+| Observable and target | Evidence and limits | Next check |
+| --- | --- | --- |
+| Absorption near 515 nm | QM/MM RI-ADC(2) gave 513.8 nm for the first excited singlet (S1). | Repeat on the same geometry with the full charge environment and report the shift. |
+| Emission near 528 nm | The calculated radiative lifetime was 3.26 ns. The emission wavelength remains open. | Track S1 during geometry relaxation, compute the emission energy at the relaxed geometry and report the Stokes shift. |
+| Triplet lifetime near 25 µs | The lowest triplet (T1) reference gave `<S^2> = 3.0825`, above the pure-triplet value of 2. The exploratory model sets the decay rate to 40,000 per second, which fixes the 25 µs timescale by construction. | Assess spin contamination before using the triplet energies. Distinguish assumed rates from independent lifetime predictions. |
+| Optical modulation above 700 nm | The open-shell RI-UADC(2) calculation stopped before completion. The exploratory search admitted wavelengths from 600 nm. | Check for a bright transition strictly above 700 nm and report its oscillator strength. If one qualifies, evaluate spin-orbit coupling and the modulation curve. Otherwise report that no qualifying transition was found among the computed roots. |
+
+### Wave D: Metal quantum chemistry
+
+1. **Excited states and open-shell calculations (landed).** `source`
+   The Metal paths cover selected contractions in CIS, CIS(D), ADC(2),
+   UCIS and UADC(2), along with UHF and UMP2. See the
+   [solver tests](../tests/test_qc_excited_uhf_metal.py).
+2. **Electrostatic embedding and gradients (in progress).** Check the
+   embedding potential and forces on both quantum and classical atoms
+   against CPU float64. Include a small quantum region with tens of
+   thousands of point charges, exercise multiple charge tiles and check
+   convergence of the coupled-perturbed Hartree-Fock response.
+3. **Transforms and solver options (planned integration).** Reuse the
+   [automatic QC policy](./testing.md#checking-automatic-qc-dispatch) when
+   adding Metal integral transforms. Expose integral backend, precision
+   and screening choices consistently in excited-state and gradient drivers.
+   Preserve explicit CPU selection and keep `mlx_fp32` opt-in.
+
+### Waves E and F: Device residency and precision
+
+- **Wave E (landed).** `source` BioEmu-2 alignment, PET graph cache hits,
+  triclinic field evaluation and DFT Fourier transforms avoid specific
+  CPU operations. The [residency tests](../tests/test_wave_e_gpu_residency.py)
+  identify the paths covered.
+- **Wave F (landed).** `source` DFT grid integrals use compensated reductions.
+  Analysis bounds hydrogen-bond and Ewald work by tiling. NPT reuses static
+  nonbonded state when only the PME plan changes. The minimizer reads
+  scalar finiteness checks. See the [regression tests](../tests/test_wave_f_handoff_residency.py).
 
 ### Explicit Non-Goals (Scope Guardrails)
 
@@ -168,15 +231,14 @@ Keep engineering focus tight by leaving the following out of core scope:
 - Full visualization GUIs or heavy trajectory suites (MDAnalysis, MDTraj, or
   PyMOL). Ship the core 80% analysis helpers and keep `trajectory_adapters.py`
   for external tools.
-- Chasing isolated single-digit classical PME micro-optimizations ahead of
-  Waves A to C. Multi-kernel step fusion and two-level neighbor schedules remain
-  an optional later performance track once general atom counts and NPT are
-  unlocked.
+- Chasing isolated single-digit classical PME speedups ahead of the open
+  scientific checks. Kernel fusion and two-level neighbor schedules remain
+  optional performance work.
 
 ## 1. Local ML/MM Architecture and Verified Models
 
-Start with one whole molecule in explicit water, then extend to covalently
-embedded active regions in Wave A. `AceFF-2.0` and `AceFF-2-RESP-1` supply the
+Choose a whole molecule in explicit water or a covalently embedded active
+region. `AceFF-2.0` and `AceFF-2-RESP-1` supply the
 active region's internal energy while classical MM keeps the surrounding
 solvent, protein scaffold, and coupling interactions. The active region's
 classical internal terms must be removed first so interactions are never double
@@ -192,21 +254,22 @@ counted.
    0.004 kJ/mol/ps (isolated) and 0.014 kJ/mol/ps (hybrid).
 2. **AceFF-2-RESP-1 (landed).** Geometry-dependent solute charges coupled to
    water through a complete Ewald sum (direct and reciprocal space with exact
-   `-(dq/dR)^T (dE/dq)`). `current-verified` at `07b4c64`, all
+   `-(dq/dR)^T (dE/dq)`). `historical-frozen` at `07b4c64`, all
    [gates R0 to R7](./mlmm-explicit-water.md#results-for-gates-r0-to-r7) pass
    under an explicit waiver of Gate 8's integration-order check.
 3. **PET-MAD with `Graph v2` (landed).** Cartesian Transformer without
    spherical harmonics in sizes XS, S, and M covering elements 1 to 102 for
-   molecules, slabs, and crystals (`current-verified` at `cdd021c`, all
+   molecules, slabs, and crystals (`historical-frozen` at `cdd021c`, all
    applicable [gates](./pet-mad.md#results) pass). Forces and stress are exact
-   energy derivatives. Coupling to classical MM and dispersion support remain
-   planned for Wave B.
+   energy derivatives. Wave B added classical MM coupling for whole molecules
+   and covalent active regions. The [PET-MAD model](./pet-mad.md) still
+   lacks a dispersion correction.
 4. **Conformational sampling and normalizing flows (landed).**
    [`scripts/demo_bioemu2_chignolin.py`](../scripts/demo_bioemu2_chignolin.py)
    and `_bioemu2_model.py` run BioEmu-2 in strict FP32 MLX (`MLX_ENABLE_TF32=0`)
    with bundled upstream notices in
    [`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](../src/mlx_atomistic/BIOEMU2_NOTICES.txt).
-   PR #100 (`265a9ec`, `current-verified`) verified upstream `equilibrium` mode
+   PR #100 (`265a9ec`, `historical-frozen`) verified upstream `equilibrium` mode
    (`method_feature=4`, `step_scale=1.0`), denoising trajectories, chunked
    ensemble sampling, and pure-MLX `RealNVPFlow` Boltzmann generators with FP64
    reweighting.
@@ -224,7 +287,7 @@ verification suites, and benchmark runners. Choose additional model ports by
 measured force accuracy, supported chemistry, FP32 stability, and complete-step
 latency.
 
-- **Deferred, `AceFF-2-OMOL`.** Schedule in Wave B when active regions require
+- **Deferred, `AceFF-2-OMOL`.** Revisit when active regions require
   `Na`, `K`, `Mg`, or `Zn`. `source` The upstream checkpoint uses a separate
   `RepulsionZBL` module with weighted Coulomb interactions that the loader
   currently rejects. Verify its exact units against the pinned source before
@@ -330,10 +393,10 @@ normal-power benchmark.
 multi-image crystal graphs alongside non-periodic mode, the split
 `E_total = E_ref + E_interaction(R)` avoiding FP32 loss of `0.094` to
 `0.754 kJ/mol`, fixed-step capacity padding, and exact cell and strain
-derivatives at fixed fractional coordinates. Open items carried into Waves A and
-B are coupling `PET-MAD` to classical MM, covalent link atoms and polarization,
-batched multi-structure graphs, GPU graph construction, and periodic
-position-dependent charges.
+derivatives at fixed fractional coordinates. Waves A and B added covalent
+link atoms and PET-MAD coupling to classical MM. Open work includes
+polarization, batched multi-structure graphs, GPU graph construction and
+periodic position-dependent charges.
 
 ### Try a differentiable active region
 
@@ -385,7 +448,7 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest \
 
 `historical-frozen` at `a219226`: the 94,232-atom fixed-cell JAC 4-cell workload
 took `1.8169 ms/step` on M5 Max in normal power mode
-([ledger](./benchmarks/md-performance-decisions-m5max.md)). `current-verified`
+([ledger](./benchmarks/md-performance-decisions-m5max.md)). `historical-frozen`
 at `bba2594`: the 39,710-atom monomeric `mVenus` CHARMM36+NBFIX+CMAP+PME box
 took `1.672 ms/step` (`103.32 ns/day`, `skin=3.5` A, 3,500 steps) on M5 Max
 Metal against `1.559 ms/step` (`110.85 ns/day`, single) and `1.519 ms/step`
@@ -400,6 +463,22 @@ optional OpenMM CPU, OpenCL, or Metal baseline explicitly with its release
 version and precision mode.
 
 ## 2. Make derivatives and numerical precision observable
+
+`source` The default `backend="auto"` in `RHFConfig`, `UHFConfig`,
+`RIMP2Config` and `RIUMP2Config` chooses CPU float64 or Ozaki-II once
+per solve. The [planner](../src/mlx_atomistic/qc/_dispatch.py) checks
+device and memory constraints, exchange tolerances, or active spin
+channels and energy gaps before rounding inputs. Inspect `backend_used`
+and `gemm_info` to see what ran. Production solves do not time both
+backends or repeat a calculation for parity.
+
+`project-derived` The [Ozaki-II tests](./testing.md#ozaki-ii-precision-checks)
+check admitted raw dots against a single rounding to IEEE 754 binary64.
+QC row rounding and the double-float energy reduction need separate
+[analytic energy checks](../tests/test_qc_auto.py). Before changing
+the provisional thresholds, run the [offline benchmark](../scripts/benchmark_qc_dispatch.py)
+on an idle GPU and compare warmed wall times, numerical differences and
+actual routes. Include active and cached memory in performance reports.
 
 Keep a pure MLX energy path as the derivative reference. Check forces with
 coordinate perturbations, virials with homogeneous strain, and parameter
@@ -422,8 +501,13 @@ actions. Test higher-precision kernels where the measured error originates.
 
 ## 3. Establish a small-cell DFT reference
 
-Keep existing periodic DFT code and gates intact. When periodic DFT work resumes
-in Wave D, the bounded return point is the **same scalar norm-conserving ONCVPSP
+`source` The [DFT roadmap](./dft-roadmap.md#general-core-exit-criteria)
+records seven closed phases. [Phase 7](./dft-roadmap.md#phase-7-expand-pseudopotential-transferability)
+has an implementation, but MgO transferability failures and incomplete
+identities for older calculations still block a general pseudopotential
+claim. Retain the failed cases as regression evidence.
+
+The next comparison uses the **same scalar norm-conserving ONCVPSP
 (UPF) file** in MLX and Quantum ESPRESSO. Begin with primitive diamond Si, a
 nonzero atomic displacement, and a cell strain. Lock input hashes, PBE
 conventions, k points, occupations, cutoff and grid convergence, pressure sign,
