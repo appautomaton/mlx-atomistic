@@ -847,6 +847,29 @@ def test_pyscf_reference_parity_alanine_dipeptide():
     assert abs(mp2_fc.correlation_energy - float(mp_fc.e_corr)) <= 1e-10
 
 
+@pytest.mark.integration
+@pytest.mark.gpu
+@pytest.mark.parametrize("target_prefix", [16, 18])
+def test_ozaki_h2o_frozen_energies(ozaki_gpu, target_prefix):
+    """Feed Ozaki RHF orbitals into MP2 and check both against the frozen PySCF run."""
+    _, integrals, refs = _load_h2o_fixture()
+    # Force the Ozaki route on this tiny molecule. An empty dispatch log must fail.
+    options = dict(
+        backend="ozaki", ozaki_target_prefix=target_prefix, ozaki_min_dim=0, ozaki_min_ops=0
+    )
+    config = RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10, **options)
+    rhf = run_rhf(integrals, config=config)
+    assert rhf.gemm_info and all(info.route == "gpu" for info in rhf.gemm_info)
+    assert rhf.converged and rhf.max_diis_error <= config.grad_tol
+    assert abs(rhf.total_energy - refs["e_rhf"]) <= 1e-10
+
+    mp2 = run_rimp2(rhf, integrals, config=RIMP2Config(**options))
+    assert mp2.gemm_info and all(info.route == "gpu" for info in mp2.gemm_info)
+    assert abs(mp2.correlation_energy - refs["e_mp2_corr"]) <= 1e-10
+    assert abs(mp2.opposite_spin_energy - refs["e_mp2_os"]) <= 1e-10
+    assert abs(mp2.same_spin_energy - refs["e_mp2_ss"]) <= 1e-10
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("target_prefix", [18, 16])
 def test_ozaki_gpu_parity_h2o_with_screened_tails(ozaki_gpu, target_prefix):
