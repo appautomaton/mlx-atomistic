@@ -1260,25 +1260,135 @@ def _fp32_safe_exponents(arr: np.ndarray) -> bool:
     )
 
 
+def _build_aux_func_schwarz_bounds(
+    aux_subs: list[_ContractedSubShell],
+    q_aux_sub: np.ndarray,
+    n_aux: int,
+) -> np.ndarray:
+    """Expand per-subshell auxiliary Schwarz bounds to a per-function array."""
+
+    q_aux_func = np.empty(n_aux, dtype=np.float64)
+    for iq, sq in enumerate(aux_subs):
+        q_aux_func[sq.ao_start : sq.ao_stop] = q_aux_sub[iq]
+    return q_aux_func
+
+
+def apply_eri_3c_schwarz_mask(
+    tensor: np.ndarray,
+    basis: BasisSet,
+    aux_basis: BasisSet,
+    *,
+    schwarz_tol: float,
+    in_place: bool = False,
+) -> np.ndarray:
+    """Apply the canonical subshell-triple Schwarz mask ``Q_ab * Q_P >= schwarz_tol``.
+
+    Zeros entries of a three-center tensor ``(n_aux, n_ao, n_ao)`` whose exact
+    Cauchy-Schwarz product ``Q_ab * Q_P`` falls strictly below ``schwarz_tol``.
+    Matches the exact subshell-triple screening rule enforced by
+    `compute_eri_3c_metal`, independent of Metal chunking.
+
+    Args:
+        tensor: Three-center float64 array of shape ``(n_aux, n_ao, n_ao)``.
+        basis: Orbital `BasisSet` instance.
+        aux_basis: Auxiliary `BasisSet` instance.
+        schwarz_tol: Nonnegative finite Cauchy-Schwarz screening threshold.
+        in_place: When ``True``, modifies ``tensor`` in place when masking is
+            needed. Defaults to ``False``.
+
+    Returns:
+        Float64 array of shape ``(n_aux, n_ao, n_ao)`` with screened
+        subshell-triple blocks set to zero.
+
+    Raises:
+        ValueError: If ``basis``, ``aux_basis``, ``schwarz_tol``, or
+            ``tensor.shape`` is invalid.
+    """
+
+    orb_basis = _validate_basis(basis, "basis")
+    aux = _validate_basis(aux_basis, "aux_basis")
+    s_tol = _validate_nonneg_real(schwarz_tol, "schwarz_tol")
+    expected_shape = (aux.n_ao, orb_basis.n_ao, orb_basis.n_ao)
+    if tensor.shape != expected_shape:
+        msg = f"tensor must have shape {expected_shape}, got {tensor.shape}"
+        raise ValueError(msg)
+    if s_tol == 0.0:
+        return tensor if in_place else np.array(tensor, dtype=np.float64, copy=True)
+
+    ao_subs = _expand_basis(orb_basis)
+    aux_subs = _expand_basis(aux)
+    q_pair_sub = _compute_subshell_schwarz_bounds(ao_subs, spherical=orb_basis.spherical)
+    q_aux_sub = _compute_aux_subshell_schwarz_bounds(aux_subs, spherical=aux.spherical)
+    if (
+        q_pair_sub.size > 0
+        and q_aux_sub.size > 0
+        and float(np.min(q_pair_sub)) * float(np.min(q_aux_sub)) >= s_tol
+    ):
+        return tensor if in_place else np.array(tensor, dtype=np.float64, copy=True)
+
+    out = tensor if in_place else np.array(tensor, dtype=np.float64, copy=True)
+    max_q_aux = float(np.max(q_aux_sub)) if q_aux_sub.size > 0 else 0.0
+    if max_q_aux == 0.0:
+        out.fill(0.0)
+        return out
+
+    min_q_aux = float(np.min(q_aux_sub))
+    q_aux_func = _build_aux_func_schwarz_bounds(aux_subs, q_aux_sub, aux.n_ao)
+    n_ao_sub = len(ao_subs)
+    for ia in range(n_ao_sub):
+        sa = ao_subs[ia]
+        for ib in range(ia, n_ao_sub):
+            q_ab = float(q_pair_sub[ia, ib])
+            if q_ab * min_q_aux >= s_tol:
+                continue
+            sb = ao_subs[ib]
+            if q_ab * max_q_aux < s_tol:
+                out[:, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = 0.0
+                if ia != ib:
+                    out[:, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = 0.0
+                continue
+            drop_aux = (q_ab * q_aux_func) < s_tol
+            if np.any(drop_aux):
+                out[drop_aux, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = 0.0
+                if ia != ib:
+                    out[drop_aux, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = 0.0
+    return out
+
+
 def _scatter_eri_chunk(
     out: np.ndarray,
     eri_chunk: np.ndarray,
     chunk_kept: list[tuple[int, int]],
     ao_subs: list[_ContractedSubShell],
     q_ao_idx: np.ndarray,
+    *,
+    q_pair_sub: np.ndarray | None = None,
+    q_aux_func: np.ndarray | None = None,
+    schwarz_tol: float = 0.0,
 ) -> None:
     """Scatter a shell-pair ERI-3C chunk symmetrically into ``out``."""
+
+    use_schwarz = q_pair_sub is not None and q_aux_func is not None and schwarz_tol > 0.0
+    q_aux_slice = q_aux_func[q_ao_idx] if use_schwarz and q_aux_func is not None else None
 
     for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
         sa = ao_subs[ia_sh]
         sb = ao_subs[ib_sh]
         blk = eri_chunk[s_i]
+        q_idx_cur = q_ao_idx
+        if use_schwarz and q_pair_sub is not None and q_aux_slice is not None:
+            keep_q = (float(q_pair_sub[ia_sh, ib_sh]) * q_aux_slice) >= schwarz_tol
+            if not np.any(keep_q):
+                continue
+            if not np.all(keep_q):
+                q_idx_cur = q_ao_idx[keep_q]
+                blk = blk[keep_q]
         if ia_sh == ib_sh:
             blk = 0.5 * (blk + blk.transpose(0, 2, 1))
-            out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
+            out[q_idx_cur, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
         else:
-            out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
-            out[q_ao_idx, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = blk.transpose(
+            out[q_idx_cur, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
+            out[q_idx_cur, sb.ao_start : sb.ao_stop, sa.ao_start : sa.ao_stop] = blk.transpose(
                 0, 2, 1
             )
 
@@ -1439,6 +1549,7 @@ def compute_eri_3c_metal(
 
     q_pair_sub: np.ndarray | None = None
     q_aux_sub: np.ndarray | None = None
+    q_aux_func: np.ndarray | None = None
     max_q_aux = math.inf
     if s_tol > 0.0:
         q_pair_sub = _compute_subshell_schwarz_bounds(ao_subs, spherical=orb_basis.spherical)
@@ -1446,6 +1557,7 @@ def compute_eri_3c_metal(
         max_q_aux = float(np.max(q_aux_sub))
         if max_q_aux == 0.0:
             return out
+        q_aux_func = _build_aux_func_schwarz_bounds(aux_subs, q_aux_sub, n_aux)
 
     ao_buckets = _group_shell_pairs_by_l(ao_subs)
     aux_groups = _group_aux_by_l(aux_subs, spherical=aux.spherical)
@@ -1699,7 +1811,16 @@ def compute_eri_3c_metal(
                             cart_h_eff=cart_h_act,
                             chunk_bytes=chunk_cap,
                         )
-                        _scatter_eri_chunk(out, eri_blk, chunk_kept, ao_subs, q_ao_all)
+                        _scatter_eri_chunk(
+                            out,
+                            eri_blk,
+                            chunk_kept,
+                            ao_subs,
+                            q_ao_all,
+                            q_pair_sub=q_pair_sub,
+                            q_aux_func=q_aux_func,
+                            schwarz_tol=s_tol,
+                        )
                         continue
 
                     # Lazily upload AO chunk arrays to Metal GPU once across all aux groups.
@@ -1853,7 +1974,16 @@ def compute_eri_3c_metal(
                             eri_chunk_gpu,
                         )
 
-                        _scatter_eri_chunk(out, eri_chunk, chunk_kept, ao_subs, q_ao_idx)
+                        _scatter_eri_chunk(
+                            out,
+                            eri_chunk,
+                            chunk_kept,
+                            ao_subs,
+                            q_ao_idx,
+                            q_pair_sub=q_pair_sub,
+                            q_aux_func=q_aux_func,
+                            schwarz_tol=s_tol,
+                        )
 
                     del add_idx_gpu
                     if c_q_gpu is not None:

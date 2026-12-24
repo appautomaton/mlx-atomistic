@@ -1,0 +1,510 @@
+"""CPU regression tests for Hardening PR 1 gradient, CPHF, and Schwarz fixes."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+import mlx_atomistic.qc._eri_metal as _eri_metal_mod
+import mlx_atomistic.qc.grad as _grad_mod
+from mlx_atomistic.qc import (
+    CISForceTerm,
+    MolecularSystem,
+    QCForceTerm,
+    RHFConfig,
+    RIIntegrals,
+    RIMP2GradientConfig,
+    RIUMP2GradientConfig,
+    UHFConfig,
+    load_basis,
+    run_rhf,
+    run_rhf_gradient,
+    run_ri_cis,
+    run_ri_cis_gradient,
+    run_rimp2,
+    run_rimp2_gradient,
+    run_riump2,
+    run_riump2_gradient,
+    run_uhf,
+    run_uhf_gradient,
+)
+from mlx_atomistic.qc._eri_metal import (
+    _build_aux_func_schwarz_bounds,
+    _compute_aux_subshell_schwarz_bounds,
+    _compute_subshell_schwarz_bounds,
+    _expand_basis,
+    _scatter_eri_chunk,
+    apply_eri_3c_schwarz_mask,
+)
+from mlx_atomistic.qc._gto_kernels import (
+    compute_eri_2c_matrix,
+    compute_eri_3c_tensor,
+    compute_kinetic_matrix,
+    compute_nuclear_matrix,
+    compute_overlap_matrix,
+)
+from mlx_atomistic.qc.integrals import build_ri_b_tensor
+
+_TIGHT_RHF_CFG = RHFConfig(
+    max_iterations=150,
+    energy_tol=1e-12,
+    density_tol=1e-10,
+    grad_tol=1e-10,
+)
+_TIGHT_UHF_CFG = UHFConfig(
+    max_iterations=200,
+    energy_tol=1e-12,
+    density_tol=1e-10,
+    grad_tol=1e-10,
+)
+
+
+class _ExactClosedShellMetalOpStub:
+    """CPU-backed stub exercising the Metal CPHF stopping rule without GPU."""
+
+    def __init__(self, b_tensor: np.ndarray, *, bias: float = 0.0) -> None:
+        self._b = np.ascontiguousarray(b_tensor, dtype=np.float64)
+        self._bias = float(bias)
+        self.calls = 0
+
+    def response(self, matrix_ao: np.ndarray) -> np.ndarray:
+        self.calls += 1
+        out = _grad_mod._ri_jk_response(self._b, matrix_ao, backend="cpu")
+        if self._bias != 0.0:
+            out = out + self._bias * matrix_ao
+        return out
+
+
+class _ExactOpenShellMetalOpStub:
+    """CPU-backed stub exercising the Metal UHF CPHF stopping rule without GPU."""
+
+    def __init__(self, b_tensor: np.ndarray, *, bias: float = 0.0) -> None:
+        self._b = np.ascontiguousarray(b_tensor, dtype=np.float64)
+        self._bias = float(bias)
+        self.calls = 0
+
+    def response(
+        self,
+        matrix_a: np.ndarray,
+        matrix_b: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        self.calls += 1
+        ga, gb = _grad_mod._ri_uhf_jk_response(self._b, matrix_a, matrix_b, backend="cpu")
+        if self._bias != 0.0:
+            ga = ga + self._bias * matrix_a
+            gb = gb + self._bias * matrix_b
+        return ga, gb
+
+
+def _build_schwarz_screened_ri(
+    system: MolecularSystem,
+    basis_name: str,
+    aux_basis_name: str,
+    *,
+    schwarz_tol: float,
+) -> RIIntegrals:
+    """Build exact float64 RI integrals masked by the canonical Schwarz rule."""
+
+    orb = load_basis(system, basis_name)
+    aux = load_basis(system, aux_basis_name)
+    eri_3c = compute_eri_3c_tensor(orb, aux)
+    eri_3c_masked = apply_eri_3c_schwarz_mask(
+        eri_3c,
+        orb,
+        aux,
+        schwarz_tol=schwarz_tol,
+        in_place=False,
+    )
+    j2c = compute_eri_2c_matrix(aux)
+    b_tensor = build_ri_b_tensor(j2c, eri_3c_masked)
+    return RIIntegrals(
+        overlap=compute_overlap_matrix(orb),
+        kinetic=compute_kinetic_matrix(orb),
+        nuclear=compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb),
+        b_tensor=b_tensor,
+        nuclear_repulsion_energy=system.nuclear_repulsion_energy,
+        n_electrons=system.n_electrons,
+        eri_precision="fp32",
+    )
+
+
+def test_p1a_cphf_metal_stopping_rule_rejects_large_z_residual_and_falls_back() -> None:
+    """Verify Astra's exact counterexample rejects Z=1e5 at residual 0.9 and reaches Z=1e6."""
+
+    # Exact Astra counterexample: B = 0.003 * I[None], C = I, gap = 1e-5, RHS = 1, tol = 1e-11.
+    # Operator is (1e-5 - 9e-6) * Z = 1e-6 * Z, exact solution Z = 1e6.
+    # Jacobi initial guess is Z_0 = 1e5 with true residual 0.9.
+    b_scf = 0.003 * np.eye(2, dtype=np.float64)[None, :, :]
+    c_occ = np.array([[1.0], [0.0]], dtype=np.float64)
+    c_vir = np.array([[0.0], [1.0]], dtype=np.float64)
+    eps_occ = np.array([0.0], dtype=np.float64)
+    eps_vir = np.array([1e-5], dtype=np.float64)
+    lag_vo = np.array([[-1.0]], dtype=np.float64)
+
+    # 1. Exact CPU reference converges to Z = 1e6 with zero residual.
+    z_cpu, conv_cpu, _, res_cpu = _grad_mod._solve_cphf_zvector(
+        b_scf,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        tol=1e-11,
+        max_iter=20,
+        backend="cpu",
+    )
+    assert conv_cpu
+    assert res_cpu <= 1e-11
+    np.testing.assert_allclose(z_cpu, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+
+    # 2. Metal stopping rule with exact operator must reject Z = 1e5 (residual 0.9)
+    # and converge to Z = 1e6.
+    stub_exact = _ExactClosedShellMetalOpStub(b_scf)
+    z_m, conv_m, _, res_m = _grad_mod._solve_cphf_zvector(
+        b_scf,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        tol=1e-11,
+        max_iter=20,
+        backend="metal",
+        metal_op=stub_exact,  # type: ignore[arg-type]
+    )
+    assert conv_m
+    assert res_m <= 1e-11
+    assert stub_exact.calls >= 2
+    np.testing.assert_allclose(z_m, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+
+    # 3. Metal operator corrupted by FP32-like bias cannot certify against CPU binary64
+    # and falls back to exact CPU binary64 rather than returning an unconverged Z.
+    stub_noisy = _ExactClosedShellMetalOpStub(b_scf, bias=2e-6)
+    z_fb, conv_fb, _, res_fb = _grad_mod._solve_cphf_zvector(
+        b_scf,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        tol=1e-11,
+        max_iter=20,
+        backend="metal",
+        metal_op=stub_noisy,  # type: ignore[arg-type]
+    )
+    assert conv_fb
+    assert res_fb <= 1e-11
+    np.testing.assert_allclose(z_fb, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+
+    # 4. Same Astra counterexample on open-shell UHF CPHF (alpha-only and symmetric alpha/beta).
+    stub_uhf_exact = _ExactOpenShellMetalOpStub(b_scf)
+    za_m, zb_m, conv_u, _, res_u = _grad_mod._solve_uhf_cphf_zvector(
+        b_scf,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        lag_vo,
+        tol=1e-11,
+        max_iter=20,
+        backend="metal",
+        metal_op=stub_uhf_exact,  # type: ignore[arg-type]
+    )
+    assert conv_u
+    assert res_u <= 1e-11
+    assert stub_uhf_exact.calls >= 2
+    np.testing.assert_allclose(za_m, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(zb_m, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+
+    stub_uhf_noisy = _ExactOpenShellMetalOpStub(b_scf, bias=2e-6)
+    za_fb, zb_fb, conv_ufb, _, res_ufb = _grad_mod._solve_uhf_cphf_zvector(
+        b_scf,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        c_occ,
+        c_vir,
+        eps_occ,
+        eps_vir,
+        lag_vo,
+        lag_vo,
+        tol=1e-11,
+        max_iter=20,
+        backend="metal",
+        metal_op=stub_uhf_noisy,  # type: ignore[arg-type]
+    )
+    assert conv_ufb
+    assert res_ufb <= 1e-11
+    np.testing.assert_allclose(za_fb, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(zb_fb, np.array([[1e6]]), rtol=1e-12, atol=0.0)
+
+
+def test_p1a_force_terms_fail_closed_when_cphf_cannot_converge() -> None:
+    """Verify QCForceTerm and CISForceTerm never consume unconverged CPHF Z-vectors."""
+
+    h2o = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, -0.757, 0.587],
+                [0.0, 0.757, 0.587],
+            ],
+            dtype=np.float64,
+        ),
+        unit="angstrom",
+    )
+    pos_h2o = mx.array(h2o.positions_bohr, dtype=mx.float64)
+
+    mp2_term = QCForceTerm(
+        h2o.symbols,
+        "sto-3g",
+        method="rimp2",
+        aux_basis="def2-svp-jkfit",
+        grad_config=RIMP2GradientConfig(cphf_tol=1e-15, cphf_max_iter=1, backend="cpu"),
+        unit="bohr",
+        backend="cpu",
+    )
+    with pytest.raises(RuntimeError, match="CPHF"):
+        mp2_term.energy_forces(pos_h2o)
+
+    cis_term = CISForceTerm(
+        h2o.symbols,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        state_index=1,
+        grad_config=RIMP2GradientConfig(cphf_tol=1e-15, cphf_max_iter=1, backend="cpu"),
+        unit="bohr",
+        backend="cpu",
+    )
+    with pytest.raises(RuntimeError, match="CPHF"):
+        cis_term.energy_forces(pos_h2o)
+
+    ch2 = MolecularSystem.from_positions(
+        ["C", "H", "H"],
+        np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.86, 0.65],
+                [0.0, -0.86, 0.65],
+            ],
+            dtype=np.float64,
+        ),
+        spin=2,
+        unit="angstrom",
+    )
+    pos_ch2 = mx.array(ch2.positions_bohr, dtype=mx.float64)
+    ump2_term = QCForceTerm(
+        ch2.symbols,
+        "sto-3g",
+        method="riump2",
+        spin=2,
+        aux_basis="def2-svp-jkfit",
+        grad_config=RIUMP2GradientConfig(cphf_tol=1e-15, cphf_max_iter=1, backend="cpu"),
+        unit="bohr",
+        backend="cpu",
+    )
+    with pytest.raises(RuntimeError, match="CPHF"):
+        ump2_term.energy_forces(pos_ch2)
+
+
+def test_p1e_h2_sto3g_loose_schwarz_gradients_match_finite_difference() -> None:
+    """Verify loose Schwarz screening propagates consistently to all gradient drivers."""
+
+    r0 = 1.4
+    h = 1e-4
+    schwarz_tol = 4.0
+
+    def make_h2(r_bohr: float) -> tuple[MolecularSystem, RIIntegrals]:
+        sys = MolecularSystem.from_positions(
+            ["H", "H"],
+            np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r_bohr]], dtype=np.float64),
+            unit="bohr",
+        )
+        return sys, _build_schwarz_screened_ri(
+            sys, "sto-3g", "sto-3g", schwarz_tol=schwarz_tol
+        )
+
+    sys0, ri0 = make_h2(r0)
+    _, ri_p = make_h2(r0 + h)
+    _, ri_m = make_h2(r0 - h)
+
+    # 1. RHF gradient matches screened finite difference (~0.19344 Ha/Bohr, not 0.01852).
+    fd_rhf = (
+        run_rhf(ri_p, config=_TIGHT_RHF_CFG).total_energy
+        - run_rhf(ri_m, config=_TIGHT_RHF_CFG).total_energy
+    ) / (2.0 * h)
+    g_rhf = run_rhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        integrals=ri0,
+        rhf_config=_TIGHT_RHF_CFG,
+        schwarz_tol=schwarz_tol,
+        backend="cpu",
+    )
+    assert abs(fd_rhf - 0.1934419468) < 1e-6
+    assert abs(g_rhf.gradient[1, 2] - fd_rhf) < 1e-7
+    np.testing.assert_allclose(np.sum(g_rhf.gradient, axis=0), np.zeros(3), atol=1e-13)
+
+    # 2. RI-MP2 gradient matches screened finite difference.
+    e_mp2_p = run_rimp2(run_rhf(ri_p, config=_TIGHT_RHF_CFG), ri_p).total_energy
+    e_mp2_m = run_rimp2(run_rhf(ri_m, config=_TIGHT_RHF_CFG), ri_m).total_energy
+    fd_mp2 = (e_mp2_p - e_mp2_m) / (2.0 * h)
+    g_mp2 = run_rimp2_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        integrals=ri0,
+        rhf_config=_TIGHT_RHF_CFG,
+        schwarz_tol=schwarz_tol,
+        backend="cpu",
+    )
+    assert g_mp2.cphf_converged
+    assert abs(g_mp2.gradient[1, 2] - fd_mp2) < 1e-7
+    np.testing.assert_allclose(np.sum(g_mp2.gradient, axis=0), np.zeros(3), atol=1e-13)
+
+    # 3. RI-CIS singlet gradient matches screened finite difference.
+    rhf_p = run_rhf(ri_p, config=_TIGHT_RHF_CFG)
+    rhf_m = run_rhf(ri_m, config=_TIGHT_RHF_CFG)
+    cis_p = run_ri_cis(rhf_p, ri_p, n_roots=1, spin_state="singlet")
+    cis_m = run_ri_cis(rhf_m, ri_m, n_roots=1, spin_state="singlet")
+    fd_cis = (
+        (rhf_p.total_energy + float(cis_p.excitation_energies[0]))
+        - (rhf_m.total_energy + float(cis_m.excitation_energies[0]))
+    ) / (2.0 * h)
+    g_cis = run_ri_cis_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        state_index=1,
+        spin_state="singlet",
+        integrals=ri0,
+        rhf_config=_TIGHT_RHF_CFG,
+        schwarz_tol=schwarz_tol,
+        backend="cpu",
+    )
+    assert g_cis.cphf_converged
+    assert abs(g_cis.gradient[1, 2] - fd_cis) < 1e-7
+    np.testing.assert_allclose(np.sum(g_cis.gradient, axis=0), np.zeros(3), atol=1e-13)
+
+    # 4. UHF and RI-UMP2 gradients (spin=0 closed-shell symmetry-broken or open-shell H2+ -> H2).
+    # Test open-shell H2 (singlet UHF) and H2 with stretched bond / UHF.
+    uhf_p = run_uhf(ri_p, spin=0, config=_TIGHT_UHF_CFG)
+    uhf_m = run_uhf(ri_m, spin=0, config=_TIGHT_UHF_CFG)
+    fd_uhf = (uhf_p.total_energy - uhf_m.total_energy) / (2.0 * h)
+    g_uhf = run_uhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        integrals=ri0,
+        uhf_config=_TIGHT_UHF_CFG,
+        schwarz_tol=schwarz_tol,
+        backend="cpu",
+    )
+    assert abs(g_uhf.gradient[1, 2] - fd_uhf) < 1e-7
+
+    e_ump2_p = run_riump2(uhf_p, ri_p).total_energy
+    e_ump2_m = run_riump2(uhf_m, ri_m).total_energy
+    fd_ump2 = (e_ump2_p - e_ump2_m) / (2.0 * h)
+    g_ump2 = run_riump2_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="sto-3g",
+        integrals=ri0,
+        uhf_config=_TIGHT_UHF_CFG,
+        schwarz_tol=schwarz_tol,
+        backend="cpu",
+    )
+    assert g_ump2.cphf_converged
+    assert abs(g_ump2.gradient[1, 2] - fd_ump2) < 1e-7
+
+
+def test_p1e_mixed_aux_partial_schwarz_and_scatter_chunk_invariance() -> None:
+    """Verify per-pair-per-aux Schwarz masking is chunk-independent and matches FD."""
+
+    r0 = 1.4
+    h = 1e-4
+    sys0 = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r0]], dtype=np.float64),
+        unit="bohr",
+    )
+    orb = load_basis(sys0, "sto-3g")
+    aux = load_basis(sys0, "def2-svp-jkfit")
+    ao_subs = _expand_basis(orb)
+    aux_subs = _expand_basis(aux)
+    q_pair = _compute_subshell_schwarz_bounds(ao_subs, spherical=orb.spherical)
+    q_aux = _compute_aux_subshell_schwarz_bounds(aux_subs, spherical=aux.spherical)
+    q_aux_func = _build_aux_func_schwarz_bounds(aux_subs, q_aux, aux.n_ao)
+
+    # Pick a threshold well inside the [0.54, 0.82] gap so partial aux screening removes
+    # only the weakest off-diagonal aux triples while keeping RHF physically stable across R +/- h.
+    s_tol = 0.7
+
+    # Verify _scatter_eri_chunk enforces the exact canonical mask independent of chunk grouping.
+    raw = compute_eri_3c_tensor(orb, aux)
+    ref_masked = apply_eri_3c_schwarz_mask(raw, orb, aux, schwarz_tol=s_tol, in_place=False)
+    assert np.any(ref_masked != raw) and np.any(ref_masked != 0.0)
+
+    out_scattered = np.zeros_like(raw)
+    all_pairs = [(0, 0), (0, 1), (1, 1)]
+    chunk_data = np.stack(
+        [
+            raw[
+                :,
+                ao_subs[ia].ao_start : ao_subs[ia].ao_stop,
+                ao_subs[ib].ao_start : ao_subs[ib].ao_stop,
+            ]
+            for ia, ib in all_pairs
+        ],
+        axis=0,
+    )
+    _scatter_eri_chunk(
+        out_scattered,
+        chunk_data,
+        all_pairs,
+        ao_subs,
+        np.arange(aux.n_ao, dtype=np.intp),
+        q_pair_sub=q_pair,
+        q_aux_func=q_aux_func,
+        schwarz_tol=s_tol,
+    )
+    np.testing.assert_array_equal(out_scattered, ref_masked)
+
+    # Verify analytic RHF gradient matches central finite difference under partial aux screening.
+    ri0 = _build_schwarz_screened_ri(sys0, "sto-3g", "def2-svp-jkfit", schwarz_tol=s_tol)
+    sys_p = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r0 + h]], dtype=np.float64),
+        unit="bohr",
+    )
+    sys_m = MolecularSystem.from_positions(
+        ["H", "H"],
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, r0 - h]], dtype=np.float64),
+        unit="bohr",
+    )
+    ri_p = _build_schwarz_screened_ri(sys_p, "sto-3g", "def2-svp-jkfit", schwarz_tol=s_tol)
+    ri_m = _build_schwarz_screened_ri(sys_m, "sto-3g", "def2-svp-jkfit", schwarz_tol=s_tol)
+    fd_rhf = (
+        run_rhf(ri_p, config=_TIGHT_RHF_CFG).total_energy
+        - run_rhf(ri_m, config=_TIGHT_RHF_CFG).total_energy
+    ) / (2.0 * h)
+    g_rhf = run_rhf_gradient(
+        sys0,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        integrals=ri0,
+        rhf_config=_TIGHT_RHF_CFG,
+        schwarz_tol=s_tol,
+        backend="cpu",
+    )
+    assert abs(g_rhf.gradient[1, 2] - fd_rhf) < 1e-7
+    assert _eri_metal_mod.apply_eri_3c_schwarz_mask is apply_eri_3c_schwarz_mask
