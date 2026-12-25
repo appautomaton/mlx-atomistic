@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan pull-request pytest file selection for reviewed molecular QC changes.
+"""Plan pull-request pytest file selection for reviewed QC and periodic DFT changes.
 
 Uses only the Python standard library and Git plumbing. Evaluates one shared
 fail-broad decision for both GitHub Actions pull-request merge commits and local
@@ -87,6 +87,141 @@ QC_FORCE_TERMS: frozenset[str] = frozenset(
     {"QCForceTerm", "KSForceTerm", "CISForceTerm", "TDAForceTerm", "D3ForceTerm"}
 )
 
+PERIODIC_DFT_TEST_RE = re.compile(
+    r"^tests/(?:test_dft(?:_[A-Za-z0-9_]+)?|test_mgo_[A-Za-z0-9_]+|test_pbe_[A-Za-z0-9_]+)\.py$"
+)
+ROOT_DFT_EXPORT_RE = re.compile(
+    r'"([A-Za-z_][A-Za-z0-9_]*)":\s*\(\s*"mlx_atomistic\.dft(?:\.[^"]*)?"'
+)
+PERIODIC_DFT_CANDIDATE_TEST_RE = re.compile(
+    r"^tests/(?:"
+    r"test_dft(?:_[A-Za-z0-9_]+)?"
+    r"|test_mgo_[A-Za-z0-9_]+"
+    r"|test_pbe_[A-Za-z0-9_]+"
+    r"|test_bomd(?:_[A-Za-z0-9_]+)?"
+    r")\.py$"
+)
+
+PERIODIC_DFT_BRIDGE_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "BOMDSCFRecord",
+        "PeriodicDFTForceTerm",
+        "evaluate_phonopy_supercells",
+        "periodic_dft_system_from_ase",
+    }
+)
+
+ALLOWLISTED_PERIODIC_DFT_MODULES: frozenset[str] = frozenset(
+    f"src/mlx_atomistic/dft/{name}"
+    for name in (
+        "kpoints.py",
+        "spin_gga.py",
+        "periodic_electrostatics.py",
+        "periodic_gth.py",
+        "periodic_upf.py",
+        "periodic_scf.py",
+        "periodic_forces.py",
+        "periodic_stress.py",
+        "periodic_observables.py",
+        "_periodic_models.py",
+        "_periodic_density.py",
+        "_periodic_hamiltonian.py",
+        "_periodic_orthonormalization.py",
+        "_periodic_davidson.py",
+        "_periodic_davidson_subspace.py",
+        "_periodic_scf_engine.py",
+    )
+)
+
+PERIODIC_DFT_BASELINE_CROSSING_TESTS: frozenset[str] = frozenset(
+    {
+        "tests/test_ase_bridge.py",
+        "tests/test_benchmarks.py",
+        "tests/test_bomd.py",
+        "tests/test_minimize.py",
+        "tests/test_real_mm_core.py",
+        "tests/test_runtime_boundaries.py",
+        "tests/test_site_docs.py",
+        "tests/test_wave_e_gpu_residency.py",
+        "tests/test_wave_f_handoff_residency.py",
+    }
+)
+
+REVIEWED_PERIODIC_DFT_CONSUMERS: frozenset[str] = frozenset(
+    {
+        "src/mlx_atomistic/__init__.py",
+        "src/mlx_atomistic/ase.py",
+        "src/mlx_atomistic/bomd.py",
+        "src/mlx_atomistic/examples.py",
+    }
+)
+REVIEWED_PERIODIC_DFT_CONSUMER_RE = re.compile(
+    r"^src/mlx_atomistic/benchmarks/_?dft_[A-Za-z0-9_]+\.py$"
+)
+
+
+@dataclass(frozen=True)
+class DomainRule:
+    """Declarative policy for one reviewed pull-request allowlist domain."""
+
+    name: str
+    eligible_reason: str
+    package_prefix: str
+    module_dot_prefix: str
+    rel_import_stem: str
+    root_export_re: re.Pattern[str]
+    special_symbols: frozenset[str]
+    allowlisted_modules: frozenset[str]
+    allowlisted_test_re: re.Pattern[str]
+    candidate_test_re: re.Pattern[str]
+    baseline_crossing_tests: frozenset[str]
+    reviewed_app_consumers: frozenset[str]
+    reviewed_consumer_re: re.Pattern[str] | None = None
+    extra_module_prefixes: tuple[str, ...] = ()
+
+    @property
+    def required_crossing_tests(self) -> frozenset[str]:
+        return self.baseline_crossing_tests | {SELECTOR_CONTRACT_TEST}
+
+
+QC_DOMAIN_RULE = DomainRule(
+    name="qc",
+    eligible_reason="eligible_qc_allowlist",
+    package_prefix="src/mlx_atomistic/qc/",
+    module_dot_prefix="mlx_atomistic.qc",
+    rel_import_stem="qc",
+    root_export_re=ROOT_QC_EXPORT_RE,
+    special_symbols=QC_FORCE_TERMS,
+    allowlisted_modules=ALLOWLISTED_QC_MODULES,
+    allowlisted_test_re=QC_TEST_RE,
+    candidate_test_re=CANDIDATE_TEST_RE,
+    baseline_crossing_tests=BASELINE_CROSSING_TESTS,
+    reviewed_app_consumers=REVIEWED_APP_CONSUMERS,
+)
+
+PERIODIC_DFT_DOMAIN_RULE = DomainRule(
+    name="periodic_dft",
+    eligible_reason="eligible_periodic_dft_allowlist",
+    package_prefix="src/mlx_atomistic/dft/",
+    module_dot_prefix="mlx_atomistic.dft",
+    rel_import_stem="dft",
+    root_export_re=ROOT_DFT_EXPORT_RE,
+    special_symbols=PERIODIC_DFT_BRIDGE_SYMBOLS,
+    allowlisted_modules=ALLOWLISTED_PERIODIC_DFT_MODULES,
+    allowlisted_test_re=PERIODIC_DFT_TEST_RE,
+    candidate_test_re=PERIODIC_DFT_CANDIDATE_TEST_RE,
+    baseline_crossing_tests=PERIODIC_DFT_BASELINE_CROSSING_TESTS,
+    reviewed_app_consumers=REVIEWED_PERIODIC_DFT_CONSUMERS,
+    reviewed_consumer_re=REVIEWED_PERIODIC_DFT_CONSUMER_RE,
+    extra_module_prefixes=(
+        "mlx_atomistic.bomd",
+        "mlx_atomistic.benchmarks.dft_",
+        "mlx_atomistic.benchmarks._dft_",
+    ),
+)
+
+DOMAIN_RULES: tuple[DomainRule, ...] = (QC_DOMAIN_RULE, PERIODIC_DFT_DOMAIN_RULE)
+
 
 @dataclass(frozen=True)
 class ChangedRecord:
@@ -172,11 +307,13 @@ def parse_raw_diff_z(raw: bytes) -> tuple[ChangedRecord, ...] | None:
 
 def is_candidate_test(
     path: str,
-    required_crossing: AbstractSet[str] = REQUIRED_CROSSING_TESTS,
+    required_crossing: AbstractSet[str] | None = None,
+    rule: DomainRule = QC_DOMAIN_RULE,
 ) -> bool:
-    """Return whether ``path`` belongs to the molecular QC and crossing candidate test set."""
+    """Return whether ``path`` belongs to the domain candidate and crossing test set."""
 
-    return bool(CANDIDATE_TEST_RE.fullmatch(path)) or path in required_crossing
+    crossing = rule.required_crossing_tests if required_crossing is None else required_crossing
+    return bool(rule.candidate_test_re.fullmatch(path)) or path in crossing
 
 
 def _resolve_relative_module(path: str, module: str | None, level: int) -> str:
@@ -190,11 +327,57 @@ def _resolve_relative_module(path: str, module: str | None, level: int) -> str:
     return ".".join([*base, *module.split(".")]) if module else ".".join(base)
 
 
-def _first_qc_reference(path: str, src: bytes, qc_exports: AbstractSet[str]) -> str | None:
+def _extract_root_exports(init_bytes: bytes, rule: DomainRule) -> frozenset[str] | None:
+    text = init_bytes.decode("utf-8", errors="replace")
+    names = set(rule.root_export_re.findall(text))
+    try:
+        tree = ast.parse(init_bytes, filename="src/mlx_atomistic/__init__.py")
+    except SyntaxError:
+        return None
+    dot_sub = f"{rule.module_dot_prefix}."
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = _resolve_relative_module(
+                "src/mlx_atomistic/__init__.py",
+                node.module,
+                node.level,
+            )
+            if mod == rule.module_dot_prefix or mod.startswith(dot_sub):
+                for alias in node.names:
+                    if alias.name != "*":
+                        names.add(alias.asname or alias.name)
+    return frozenset(names)
+
+
+def _first_domain_reference(
+    path: str,
+    src: bytes,
+    rule: DomainRule,
+    domain_exports: AbstractSet[str],
+) -> str | None:
     try:
         tree = ast.parse(src, filename=path)
     except SyntaxError:
         return f"syntax_error:{path}"
+
+    prefix = rule.name
+    dot_prefix = rule.module_dot_prefix
+    dot_sub = f"{dot_prefix}."
+    stem = rule.rel_import_stem
+    stem_sub = f"{stem}."
+    special = rule.special_symbols
+    extra_prefixes = rule.extra_module_prefixes
+
+    def _matches_module(mod_name: str) -> bool:
+        if mod_name == dot_prefix or mod_name.startswith(dot_sub):
+            return True
+        for extra in extra_prefixes:
+            if extra.endswith("_"):
+                if mod_name.startswith(extra):
+                    return True
+            elif mod_name == extra or mod_name.startswith(f"{extra}."):
+                return True
+        return False
 
     nodes = list(ast.walk(tree))
     doc_ids = {
@@ -212,33 +395,33 @@ def _first_qc_reference(path: str, src: bytes, qc_exports: AbstractSet[str]) -> 
             for alias in node.names:
                 if alias.name == "mlx_atomistic":
                     root_aliases.add(alias.asname or "mlx_atomistic")
-                elif alias.name == "mlx_atomistic.qc" or alias.name.startswith("mlx_atomistic.qc."):
-                    return f"qc_import:{path}"
+                elif _matches_module(alias.name):
+                    return f"{prefix}_import:{path}"
         elif isinstance(node, ast.ImportFrom):
             mod = _resolve_relative_module(path, node.module, node.level)
-            if mod == "mlx_atomistic.qc" or mod.startswith("mlx_atomistic.qc."):
-                return f"qc_import:{path}"
+            if _matches_module(mod):
+                return f"{prefix}_import:{path}"
             if mod == "mlx_atomistic":
                 for alias in node.names:
                     if (
-                        alias.name in ("*", "qc")
-                        or alias.name in qc_exports
-                        or alias.name in QC_FORCE_TERMS
+                        alias.name in ("*", stem)
+                        or alias.name in domain_exports
+                        or alias.name in special
                     ):
-                        return f"qc_reexport:{path}:{alias.name}"
+                        return f"{prefix}_reexport:{path}:{alias.name}"
 
     for node in nodes:
-        if isinstance(node, ast.Name) and node.id in QC_FORCE_TERMS:
-            return f"qc_force_term:{path}:{node.id}"
+        if special and isinstance(node, ast.Name) and node.id in special:
+            return f"{prefix}_force_term:{path}:{node.id}"
         if isinstance(node, ast.Attribute):
-            if node.attr in QC_FORCE_TERMS:
-                return f"qc_force_term:{path}:{node.attr}"
+            if special and node.attr in special:
+                return f"{prefix}_force_term:{path}:{node.attr}"
             if (
                 isinstance(node.value, ast.Name)
                 and node.value.id in root_aliases
-                and (node.attr == "qc" or node.attr in qc_exports)
+                and (node.attr == stem or node.attr in domain_exports)
             ):
-                return f"qc_root_attr:{path}:{node.attr}"
+                return f"{prefix}_root_attr:{path}:{node.attr}"
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -248,9 +431,9 @@ def _first_qc_reference(path: str, src: bytes, qc_exports: AbstractSet[str]) -> 
             and node.args[0].id in root_aliases
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
-            and (node.args[1].value == "qc" or node.args[1].value in qc_exports)
+            and (node.args[1].value == stem or node.args[1].value in domain_exports)
         ):
-            return f"qc_root_getattr:{path}:{node.args[1].value}"
+            return f"{prefix}_root_getattr:{path}:{node.args[1].value}"
         if (
             isinstance(node, ast.Call)
             and (
@@ -262,29 +445,39 @@ def _first_qc_reference(path: str, src: bytes, qc_exports: AbstractSet[str]) -> 
             and isinstance(node.args[0].value, str)
             and node.args[0].value.startswith(".")
             and (
-                node.args[0].value.lstrip(".") == "qc"
-                or node.args[0].value.lstrip(".").startswith("qc.")
+                node.args[0].value.lstrip(".") == stem
+                or node.args[0].value.lstrip(".").startswith(stem_sub)
             )
         ):
-            return f"qc_rel_import_module:{path}"
+            return f"{prefix}_rel_import_module:{path}"
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
             and id(node) not in doc_ids
-            and ("mlx_atomistic.qc" in node.value or node.value in QC_FORCE_TERMS)
+            and (
+                dot_prefix in node.value
+                or any(extra in node.value for extra in extra_prefixes)
+                or (special and node.value in special)
+            )
         ):
-            return f"qc_string_ref:{path}"
+            return f"{prefix}_string_ref:{path}"
     return None
 
 
-def scan_qc_consumer_drift(
+def scan_domain_consumer_drift(
+    rule: DomainRule,
     tracked_modes: Mapping[str, str],
     blob_loader: Callable[[Iterable[str]], Mapping[str, bytes]],
     candidate_tests: AbstractSet[str],
+    *,
+    reviewed_app_consumers: AbstractSet[str] | None = None,
 ) -> tuple[str, ...]:
-    """Detect direct, re-exported, string, or force-term QC consumers outside reviewed files."""
+    """Detect direct, re-exported, string, or symbol domain consumers outside reviewed files."""
 
-    for req in sorted(REVIEWED_APP_CONSUMERS):
+    reviewed = (
+        rule.reviewed_app_consumers if reviewed_app_consumers is None else reviewed_app_consumers
+    )
+    for req in sorted(reviewed):
         if tracked_modes.get(req) != "100644":
             return (f"missing_reviewed_consumer:{req}",)
 
@@ -292,10 +485,14 @@ def scan_qc_consumer_drift(
     for path, mode in sorted(tracked_modes.items()):
         if not path.endswith(".py"):
             continue
+        if rule.reviewed_consumer_re is not None and rule.reviewed_consumer_re.fullmatch(path):
+            if mode != "100644":
+                return (f"non_regular_python_file:{path}",)
+            continue
         in_unreviewed_src = (
             path.startswith("src/mlx_atomistic/")
-            and not path.startswith("src/mlx_atomistic/qc/")
-            and path not in REVIEWED_APP_CONSUMERS
+            and not path.startswith(rule.package_prefix)
+            and path not in reviewed
         )
         in_unselected_tests = path.startswith("tests/") and path not in candidate_tests
         if in_unreviewed_src or in_unselected_tests:
@@ -307,8 +504,10 @@ def scan_qc_consumer_drift(
     init_bytes = blobs.get("src/mlx_atomistic/__init__.py")
     if init_bytes is None:
         return ("unreadable_root_exports:src/mlx_atomistic/__init__.py",)
-    qc_exports = frozenset(ROOT_QC_EXPORT_RE.findall(init_bytes.decode("utf-8", errors="replace")))
-    if not qc_exports:
+    domain_exports = _extract_root_exports(init_bytes, rule)
+    if domain_exports is None:
+        return ("syntax_error:src/mlx_atomistic/__init__.py",)
+    if not domain_exports:
         return ("empty_root_exports:src/mlx_atomistic/__init__.py",)
 
     findings: list[str] = []
@@ -317,10 +516,20 @@ def scan_qc_consumer_drift(
         if src is None:
             findings.append(f"unreadable_file:{path}")
             continue
-        hit = _first_qc_reference(path, src, qc_exports)
+        hit = _first_domain_reference(path, src, rule, domain_exports)
         if hit is not None:
             findings.append(hit)
     return tuple(findings)
+
+
+def scan_qc_consumer_drift(
+    tracked_modes: Mapping[str, str],
+    blob_loader: Callable[[Iterable[str]], Mapping[str, bytes]],
+    candidate_tests: AbstractSet[str],
+) -> tuple[str, ...]:
+    """Detect direct, re-exported, string, or force-term QC consumers outside reviewed files."""
+
+    return scan_domain_consumer_drift(QC_DOMAIN_RULE, tracked_modes, blob_loader, candidate_tests)
 
 
 def _domain_for_path(path: str) -> str:
@@ -330,6 +539,12 @@ def _domain_for_path(path: str) -> str:
         return "qc-tests"
     if path.startswith("src/mlx_atomistic/qc/"):
         return "qc-shared"
+    if path in ALLOWLISTED_PERIODIC_DFT_MODULES:
+        return "periodic-dft-allowlist"
+    if PERIODIC_DFT_TEST_RE.fullmatch(path):
+        return "periodic-dft-tests"
+    if path.startswith("src/mlx_atomistic/dft/"):
+        return "periodic-dft-shared"
     if path.startswith("src/mlx_atomistic/"):
         return "src-other"
     if path.startswith("tests/"):
@@ -339,6 +554,14 @@ def _domain_for_path(path: str) -> str:
     if path.startswith((".github/", "scripts/")):
         return "ci-or-scripts"
     return "other"
+
+
+def _matching_rules(path: str) -> tuple[DomainRule, ...]:
+    return tuple(
+        rule
+        for rule in DOMAIN_RULES
+        if path in rule.allowlisted_modules or rule.allowlisted_test_re.fullmatch(path)
+    )
 
 
 def decide_selection(
@@ -353,7 +576,8 @@ def decide_selection(
     merge_sha: str = "",
     tree_sha: str = "",
     precheck_error: str | None = None,
-    required_crossing_tests: AbstractSet[str] = REQUIRED_CROSSING_TESTS,
+    required_crossing_tests: AbstractSet[str] | None = None,
+    historical_base_modes: Mapping[str, str] | None = None,
 ) -> SelectionPlan:
     """Evaluate the shared fail-broad selection rule on tracked Git records."""
 
@@ -396,9 +620,20 @@ def decide_selection(
     if not changes:
         return _broad("empty_diff")
 
+    matched_rules: dict[str, DomainRule] = {}
+    for rec in changes:
+        hits = _matching_rules(rec.path)
+        if not hits:
+            return _broad(f"path_outside_allowlist:{rec.status}:{rec.path}")
+        for hit in hits:
+            matched_rules[hit.name] = hit
+    if len(matched_rules) > 1:
+        return _broad(f"mixed_domain_changes:{','.join(sorted(matched_rules))}")
+    rule = next(iter(matched_rules.values()))
+
     changed_tests: list[str] = []
     for rec in changes:
-        if rec.path in ALLOWLISTED_QC_MODULES:
+        if rec.path in rule.allowlisted_modules:
             if (
                 rec.status != "M"
                 or rec.old_mode != "100644"
@@ -406,27 +641,51 @@ def decide_selection(
                 or tracked_modes.get(rec.path) != "100644"
             ):
                 return _broad(
-                    f"disallowed_qc_module_change:{rec.status}:{rec.old_mode}->{rec.new_mode}:{rec.path}"
+                    f"disallowed_{rule.name}_module_change:"
+                    f"{rec.status}:{rec.old_mode}->{rec.new_mode}:{rec.path}"
                 )
-        elif QC_TEST_RE.fullmatch(rec.path):
+        elif rule.allowlisted_test_re.fullmatch(rec.path):
             valid_edit = rec.status == "M" and rec.old_mode == "100644" and rec.new_mode == "100644"
             valid_add = rec.status == "A" and rec.old_mode == "000000" and rec.new_mode == "100644"
             if not (valid_edit or valid_add) or tracked_modes.get(rec.path) != "100644":
                 return _broad(
-                    f"disallowed_qc_test_change:{rec.status}:{rec.old_mode}->{rec.new_mode}:{rec.path}"
+                    f"disallowed_{rule.name}_test_change:"
+                    f"{rec.status}:{rec.old_mode}->{rec.new_mode}:{rec.path}"
                 )
             changed_tests.append(rec.path)
         else:
             return _broad(f"path_outside_allowlist:{rec.status}:{rec.path}")
 
+    if required_crossing_tests is not None:
+        effective_crossing: AbstractSet[str] = required_crossing_tests
+    elif historical_base_modes is not None:
+        effective_crossing = frozenset(
+            path
+            for path in rule.required_crossing_tests
+            if path in historical_base_modes or path in tracked_modes
+        )
+    else:
+        effective_crossing = rule.required_crossing_tests
+
+    if historical_base_modes is not None:
+        effective_reviewed: AbstractSet[str] = frozenset(
+            path
+            for path in rule.reviewed_app_consumers
+            if path == "src/mlx_atomistic/__init__.py"
+            or path in historical_base_modes
+            or path in tracked_modes
+        )
+    else:
+        effective_reviewed = rule.reviewed_app_consumers
+
     candidates = tuple(
-        path for path in all_tests if is_candidate_test(path, required_crossing_tests)
+        path for path in all_tests if is_candidate_test(path, effective_crossing, rule)
     )
     if not candidates:
         return _broad("empty_candidate_selection")
     candidate_set = frozenset(candidates)
 
-    for req in sorted(required_crossing_tests):
+    for req in sorted(effective_crossing):
         if tracked_modes.get(req) != "100644" or req not in candidate_set:
             return _broad(f"missing_required_crossing_test:{req}")
     for path in candidates:
@@ -436,7 +695,13 @@ def decide_selection(
         if path not in candidate_set:
             return _broad(f"changed_test_excluded:{path}")
 
-    drift = scan_qc_consumer_drift(tracked_modes, blob_loader, candidate_set)
+    drift = scan_domain_consumer_drift(
+        rule,
+        tracked_modes,
+        blob_loader,
+        candidate_set,
+        reviewed_app_consumers=effective_reviewed,
+    )
     if drift:
         return _broad(f"consumer_drift:{drift[0]}", drift=drift)
 
@@ -446,7 +711,7 @@ def decide_selection(
         event_name=event_name,
         proposed_scope="narrow",
         actual_scope=actual_scope,
-        reason="eligible_qc_allowlist",
+        reason=rule.eligible_reason,
         base_sha=base_sha,
         head_sha=head_sha,
         merge_sha=merge_sha,
@@ -650,10 +915,17 @@ def plan_local_diff(
     base_sha = _rev_parse_hex(repo_root, f"{base_rev}^{{commit}}") or ""
     target_sha = _rev_parse_hex(repo_root, f"{target_rev}^{{commit}}") or ""
     tree_sha = _rev_parse_hex(repo_root, f"{target_rev}^{{tree}}") or ""
-    tree_info = read_git_tree(repo_root, target_rev) if target_sha else None
+    base_tree_info = read_git_tree(repo_root, base_sha) if base_sha else None
+    tree_info = read_git_tree(repo_root, target_sha) if target_sha else None
     modes, loader = tree_info if tree_info is not None else ({}, lambda _: {})
 
-    if not (base_sha and target_sha and tree_sha and tree_info is not None):
+    if not (
+        base_sha
+        and target_sha
+        and tree_sha
+        and base_tree_info is not None
+        and tree_info is not None
+    ):
         return decide_selection(
             None,
             modes,
@@ -667,6 +939,10 @@ def plan_local_diff(
             precheck_error="invalid_local_revisions",
         )
 
+    base_modes, _ = base_tree_info
+    pre_selector_history = (
+        SELECTOR_CONTRACT_TEST not in base_modes and SELECTOR_CONTRACT_TEST not in modes
+    )
     diff_raw = _git_bytes(
         repo_root,
         ["diff", "--no-renames", "--raw", "-z", base_sha, target_sha],
@@ -682,11 +958,7 @@ def plan_local_diff(
         merge_sha=target_sha,
         tree_sha=tree_sha,
         precheck_error="git_diff_failed" if diff_raw is None else None,
-        required_crossing_tests=(
-            REQUIRED_CROSSING_TESTS
-            if SELECTOR_CONTRACT_TEST in modes
-            else BASELINE_CROSSING_TESTS
-        ),
+        historical_base_modes=base_modes if pre_selector_history else None,
     )
 
 

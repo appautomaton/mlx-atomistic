@@ -69,13 +69,16 @@ proposed candidate set. Setting `CI_TEST_SELECTION_MODE: "enforce"` in
 `.github/workflows/ci.yml` activates narrowed file selection for qualifying pull
 requests only, and restoring `"report-only"` or `"broad"` switches back in one line.
 Selection never applies to `push`, `schedule`, `workflow_dispatch`, or release runs. A
-pull request qualifies for the molecular quantum chemistry candidate set only when its
-verified two-parent merge diff edits existing allowlisted modules under
-`src/mlx_atomistic/qc/` or adds or edits `tests/test_qc_*.py` files with regular
-`100644` file modes and passes the static consumer drift check. All other changes,
-including deletions, renames, non-regular files, shared helpers, workflow edits,
-missing planner outputs, and unexpected event or history shapes, fall back to the broad
-all-non-slow run before `pytest` starts, and a failing `pytest` command never retries.
+pull request qualifies for narrowed selection only when its verified two-parent merge
+diff stays within one reviewed allowlist (molecular quantum chemistry modules under
+`src/mlx_atomistic/qc/` with `tests/test_qc_*.py`, or periodic plane-wave DFT modules
+under `src/mlx_atomistic/dft/` with `tests/test_dft.py`, `tests/test_dft_*.py`,
+`tests/test_mgo_*.py`, or `tests/test_pbe_*.py`) using regular `100644` file modes and
+zero static consumer drift.
+Mixed-domain changes and all other edits, including deletions, renames, non-regular
+files, shared helpers, workflow edits, missing planner outputs, and unexpected event or
+history shapes, fall back to the broad all-non-slow run before `pytest` starts, and a
+failing `pytest` command never retries.
 When a run executes in narrowed mode, it restores compatible MLX CPU kernel caches
 without saving a partial broad cache. Do not switch `CI_TEST_SELECTION_MODE` to
 `"enforce"` until hosted `report-only` summaries on both qualifying and broad pull
