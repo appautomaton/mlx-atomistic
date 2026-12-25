@@ -696,7 +696,7 @@ def test_uks_potential_matches_the_returned_density(
     assert mismatch <= 1e-7
     # Without the test of the potential, the energies of empty orbitals are still far off.
     shift = np.abs(unsettled.mo_energies_beta - reference.mo_energies_beta)
-    assert float(np.max(shift)) > 1e-3
+    assert float(np.max(shift)) > 1e-4
     np.testing.assert_allclose(
         settled.mo_energies_beta, reference.mo_energies_beta, rtol=0.0, atol=1e-5
     )

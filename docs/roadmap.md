@@ -270,6 +270,13 @@ current closed, open and virtual orbital subspaces.
    targets. Apply the same residual and state identity checks to fresh and
    reused roots. Track nearly degenerate states together and withhold a
    single-state force if the requested state remains ambiguous.
+   `current-verified` Converged molecular RKS and UKS results return the
+   density that was tested, with its own orbitals, Fock and XC matrices and
+   energy. If an occupied orbital lies above an empty one, the SCF keeps the
+   state only if moving the electrons down does not lower the energy.
+   Otherwise, and always for UKS with PBE correlation, it continues and
+   reports `converged=False` if it does not settle. It warns if it leaves a stationary state that the caller chose.
+   Other instabilities remain untested.
 3. **Extend the exchange-correlation (XC) interface before adding a new
    family.** `FunctionalSpec` holds mixing weights, the range-separation
    parameter and a flag for density gradients. Have each component declare
