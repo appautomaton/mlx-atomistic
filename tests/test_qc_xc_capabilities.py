@@ -57,6 +57,7 @@ def test_declared_requests_match_the_potential(
         return (ends[0] - ends[1]) / (2.0 * step)
 
     served = {"potential"}
+    closed_shell = {}
     half, change = 0.5 * total, 0.5 * change_a
     for spin_state, sign in (("singlet", 1.0), ("triplet", -1.0)):
         kernel = build_fxc_contraction_rks(
@@ -65,6 +66,7 @@ def test_declared_requests_match_the_potential(
         expected = slopes(half, half, change, sign * change)[0]
         np.testing.assert_allclose(kernel, expected, rtol=0.0, atol=2e-6)
         assert np.max(np.abs(kernel)) > 1e-3
+        closed_shell[spin_state] = kernel
         served.add(spin_state)
 
     # Both spins change by unrelated amounts, so this needs more than the two directions above.
@@ -73,6 +75,9 @@ def test_declared_requests_match_the_potential(
     np.testing.assert_allclose(np.array(kernels), expected, rtol=0.0, atol=2e-6)
     served.add("collinear")
 
+    # Where the spins balance, the flip kernel is f_aa - f_ab, twice the triplet kernel above.
+    balanced = build_fxc_contraction_sf(basis, grid, half, half, change_a, spec)
+    np.testing.assert_allclose(balanced, 2.0 * closed_shell["triplet"], rtol=0.0, atol=1e-12)
     # Turning the spin axis costs no energy, so the flip of the spin density itself gives the
     # difference of the two potentials. This is exact without the closed-shell limit, which the
     # kernel uses in the tail, where the spin density is tiny.
@@ -80,6 +85,11 @@ def test_declared_requests_match_the_potential(
     flip = build_fxc_contraction_sf(basis, grid, alpha, beta, alpha - beta, spec)
     _, v_a, v_b, _ = build_vxc_matrix_uks(basis, grid, alpha, beta, spec)
     np.testing.assert_allclose(flip, v_a - v_b, rtol=0.0, atol=1e-12)
+    # That is one direction only. A kernel without its gradient coupling passes it, but is not
+    # symmetric.
+    flip_a = build_fxc_contraction_sf(basis, grid, alpha, beta, change_a, spec)
+    flip_b = build_fxc_contraction_sf(basis, grid, alpha, beta, change_b, spec)
+    assert np.sum(change_b * flip_a) == pytest.approx(np.sum(change_a * flip_b), rel=0, abs=1e-12)
     served.add("spin_flip")
 
     assert component.supports == served == mol_xc._XC_REQUESTS

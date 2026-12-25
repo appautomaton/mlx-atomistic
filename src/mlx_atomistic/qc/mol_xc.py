@@ -955,8 +955,9 @@ _XC_INPUTS = frozenset({"rho", "sigma", "omega"})
 #     by the three gradient products, at any two spin densities. The formulas return it.
 # "singlet", "triplet": how the potential of a closed shell changes if both spin densities change
 #     equally or oppositely. Each is a derivative along one direction, not the full tensor.
-# "collinear": every second derivative by the two spin densities and three gradient products, at
-#     any two spin densities.
+# "collinear": every second derivative by the two spin densities and three gradient products,
+#     where both spin densities exceed the density floor. Derivatives by a smaller spin density
+#     are set to zero, so the response of an empty spin is incomplete.
 # "spin_flip": the difference between the potentials of the two spins, divided by the spin
 #     density. It is no second derivative. Where the spins balance, its limit is "triplet".
 #
