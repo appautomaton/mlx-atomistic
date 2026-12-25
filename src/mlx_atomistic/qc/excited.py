@@ -168,6 +168,17 @@ def _validate_optional_eri_backend(value: object) -> Literal["auto", "cpu", "met
     return value
 
 
+def _validate_optional_resolved_backend(
+    value: object, name: str = "backend_used"
+) -> Literal["cpu", "metal"] | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in ("cpu", "metal"):
+        msg = f"{name} must be 'cpu', 'metal', or None, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
 def _opt_array_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
     if a is None or b is None:
         return a is b
@@ -1108,6 +1119,12 @@ class CISResult:
         n_frozen: Number of frozen occupied spatial orbitals.
         n_occ_active: Number of active occupied spatial orbitals.
         n_virt: Number of virtual spatial orbitals.
+        backend_used: Execution backend used by the CIS solver, ``"cpu"``,
+            ``"metal"``, or ``None`` when omitted on manually constructed
+            instances.
+        eri_precision: Three-center ERI precision of the `RIIntegrals` used by
+            the CIS solver, ``"fp64"``, ``"fp32"``, or ``None`` when omitted on
+            manually constructed instances.
     """
 
     excitation_energies: np.ndarray
@@ -1124,6 +1141,8 @@ class CISResult:
     n_frozen: int
     n_occ_active: int
     n_virt: int
+    backend_used: Literal["cpu", "metal"] | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
 
     def __post_init__(self) -> None:
         e_ha = _freeze_array(self.excitation_energies, "excitation_energies")
@@ -1148,6 +1167,8 @@ class CISResult:
         n_frz = _require_nonneg_int(self.n_frozen, "n_frozen")
         n_oa = _require_pos_int(self.n_occ_active, "n_occ_active")
         n_v = _require_pos_int(self.n_virt, "n_virt")
+        backend_used = _validate_optional_resolved_backend(self.backend_used, "backend_used")
+        eri_precision = _validate_optional_eri_precision(self.eri_precision)
 
         object.__setattr__(self, "excitation_energies", e_ha)
         object.__setattr__(self, "excitation_energies_ev", e_ev)
@@ -1163,6 +1184,8 @@ class CISResult:
         object.__setattr__(self, "n_frozen", n_frz)
         object.__setattr__(self, "n_occ_active", n_oa)
         object.__setattr__(self, "n_virt", n_v)
+        object.__setattr__(self, "backend_used", backend_used)
+        object.__setattr__(self, "eri_precision", eri_precision)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `CISResult` instances by exact value equality."""
@@ -1177,6 +1200,8 @@ class CISResult:
             and self.n_frozen == other.n_frozen
             and self.n_occ_active == other.n_occ_active
             and self.n_virt == other.n_virt
+            and self.backend_used == other.backend_used
+            and self.eri_precision == other.eri_precision
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
@@ -2456,6 +2481,8 @@ def run_ri_cis(
         n_frozen=n_frz,
         n_occ_active=n_occ_act,
         n_virt=n_virt,
+        backend_used=resolved_backend,
+        eri_precision=ri_ints.eri_precision,
     )
 
 

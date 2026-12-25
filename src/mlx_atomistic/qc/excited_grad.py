@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import mlx.core as mx
@@ -123,6 +123,32 @@ __all__ = [
 ]
 
 _EXCITED_STATE_DEGENERACY_TOL: float = 1e-6
+_FP32_CLOSEROOT_REFINEMENT_GAP_HA: float = 1e-3
+
+
+def _min_root_gap(
+    energies: np.ndarray,
+    root0: int,
+    *,
+    omega_ref: float | None = None,
+) -> float:
+    """Return the minimum energy gap in Hartree from ``root0`` to any other root."""
+
+    if energies.shape[0] <= 1:
+        return math.inf
+    self_idx = root0 if omega_ref is None else int(np.argmin(np.abs(energies - omega_ref)))
+    omega = float(energies[self_idx])
+    gaps = np.abs(energies - omega)
+    gaps[self_idx] = np.inf
+    return float(np.min(gaps))
+
+
+def _min_adjacent_gap(energies: np.ndarray) -> float:
+    """Return the smallest energy gap in Hartree between any two distinct roots."""
+
+    if energies.shape[0] <= 1:
+        return math.inf
+    return float(np.min(np.diff(np.sort(energies))))
 
 
 def _freeze_mm_grad_array(arr: np.ndarray, name: str) -> np.ndarray:
@@ -630,6 +656,14 @@ def _prepare_reference_amplitudes(
     raise ValueError(msg)
 
 
+class _NeedsFloat64Integrals(Exception):
+    """Internal signal that close-root CPU refinement requires float64 inputs."""
+
+    def __init__(self, n_roots: int) -> None:
+        super().__init__()
+        self.n_roots = n_roots
+
+
 def _run_ri_cis_gradient_core(
     system: MolecularSystem,
     basis: str | BasisSet,
@@ -668,6 +702,107 @@ def _run_ri_cis_gradient_core(
     np.ndarray | None,
 ]:
     """Internal driver returning gradient result, amplitudes, and current MO frame."""
+
+    kwargs: dict[str, Any] = {
+        "state_index": state_index,
+        "spin_state": spin_state,
+        "n_roots": n_roots,
+        "n_frozen": n_frozen,
+        "aux_basis": aux_basis,
+        "point_charges": point_charges,
+        "rhf_result": rhf_result,
+        "cis_result": cis_result,
+        "integrals": integrals,
+        "rhf_config": rhf_config,
+        "grad_config": grad_config,
+        "cis_tol": cis_tol,
+        "cis_max_iter": cis_max_iter,
+        "spherical": spherical,
+        "lindep": lindep,
+        "pair_screen_tol": pair_screen_tol,
+        "schwarz_tol": schwarz_tol,
+        "eri_precision": eri_precision,
+        "eri_backend": eri_backend,
+        "backend": backend,
+        "reference_amplitudes": reference_amplitudes,
+        "reference_orbital_frame": reference_orbital_frame,
+        "track_min_overlap": track_min_overlap,
+        "allow_ambiguous_state_match": allow_ambiguous_state_match,
+    }
+    try:
+        return _run_ri_cis_gradient_once(system, basis, **kwargs)
+    except _NeedsFloat64Integrals as exc:
+        if (
+            integrals is not None
+            or rhf_result is not None
+            or eri_precision == "fp32"
+            or (grad_config is not None and grad_config.eri_precision == "fp32")
+            or (rhf_config is not None and rhf_config.backend == "mlx_fp32")
+        ):
+            msg = (
+                "RI-CIS roots within 1e-3 Ha need float64 integrals and reference "
+                "orbitals. Pass eri_precision='fp64', do not supply FP32 integrals or "
+                "an FP32 rhf_result, and do not set RHFConfig(backend='mlx_fp32')"
+            )
+            raise ValueError(msg) from None
+        retry_grad_config = (
+            replace(grad_config, eri_precision="fp64")
+            if grad_config is not None and grad_config.eri_precision is None
+            else grad_config
+        )
+        return _run_ri_cis_gradient_once(
+            system,
+            basis,
+            **{
+                **kwargs,
+                "eri_precision": "fp64",
+                "grad_config": retry_grad_config,
+                "_force_cpu_cis": True,
+                "_min_cis_roots": exc.n_roots,
+            },
+        )
+
+
+def _run_ri_cis_gradient_once(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    state_index: int = 1,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_roots: int | None = None,
+    n_frozen: int = 0,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    rhf_result: RHFResult | None = None,
+    cis_result: CISResult | None = None,
+    integrals: RIIntegrals | None = None,
+    rhf_config: RHFConfig | None = None,
+    grad_config: RIMP2GradientConfig | None = None,
+    cis_tol: float = 1e-10,
+    cis_max_iter: int = 200,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    schwarz_tol: float | None = None,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
+    backend: GradBackend = "auto",
+    reference_amplitudes: np.ndarray | CISResult | None = None,
+    reference_orbital_frame: _ReferenceOrbitalFrame | None = None,
+    track_min_overlap: float = 0.5,
+    allow_ambiguous_state_match: bool = False,
+    _force_cpu_cis: bool = False,
+    _min_cis_roots: int = 0,
+) -> tuple[
+    RICISGradientResult,
+    np.ndarray,
+    RHFResult,
+    BasisSet,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+]:
+    """Single-pass internal gradient driver supporting optional forced CPU CIS."""
 
     state_idx = _require_pos_int(state_index, "state_index")
     spin_norm = _require_spin_state(spin_state)
@@ -790,7 +925,7 @@ def _run_ri_cis_gradient_core(
             nuclear = nuclear + compute_point_charge_attraction(
                 pc_field,
                 orb_basis,
-                backend=backend_req,
+                backend="cpu" if actual_eri_precision == "fp64" else backend_req,
             )
         ints_work = _make_local_ri_integrals(
             system,
@@ -940,7 +1075,15 @@ def _run_ri_cis_gradient_core(
 
     # Solve or validate CIS state, ensuring at least one upper neighbor root
     # when available so excited-state degeneracies fail closed cleanly.
-    def _solve_roots(n_requested: int) -> CISResult:
+    def _solve_roots(
+        n_requested: int,
+        *,
+        solve_backend: Literal["cpu", "metal"] = resolved_backend,
+    ) -> CISResult:
+        if solve_backend != resolved_backend and (
+            ints_work.eri_precision == "fp32" or rhf.backend_used == "mlx_fp32"
+        ):
+            raise _NeedsFloat64Integrals(n_requested)
         solved = run_ri_cis(
             rhf,
             ints_work,
@@ -948,9 +1091,9 @@ def _run_ri_cis_gradient_core(
             spin_state=spin_norm,
             n_frozen=n_frz,
             basis=orb_basis,
-            tol=max(cis_tol_val, 1e-6) if resolved_backend == "metal" else cis_tol_val,
+            tol=max(cis_tol_val, 1e-6) if solve_backend == "metal" else cis_tol_val,
             max_iter=cis_max_it,
-            backend=resolved_backend,
+            backend=solve_backend,
         )
         if not solved.converged:
             msg = (
@@ -968,7 +1111,11 @@ def _run_ri_cis_gradient_core(
             if n_roots_val is None
             else min(n_cis_dim, max(n_roots_val, n_min_check))
         )
-        cis = _solve_roots(n_solve)
+        if _force_cpu_cis:
+            n_solve = min(n_cis_dim, max(n_solve, _min_cis_roots))
+            cis = _solve_roots(n_solve, solve_backend="cpu")
+        else:
+            cis = _solve_roots(n_solve)
     else:
         if not isinstance(cis_result, CISResult):
             msg = f"cis_result must be a CISResult or None, got {type(cis_result).__name__}"
@@ -1010,6 +1157,26 @@ def _run_ri_cis_gradient_core(
     tracking_res: StateTrackingResult | None = None
     ref_amps_match: np.ndarray | None = None
     phase_sign = 1.0
+    refined_on_cpu = _force_cpu_cis
+    probe_energies: np.ndarray | None = None
+
+    def _match_target(
+        cis_cur: CISResult,
+    ) -> tuple[StateTrackingResult, int, float]:
+        assert ref_amps_match is not None
+        tr = match_excited_states(
+            ref_amps_match,
+            cis_cur,
+            min_overlap=track_min_ovlp,
+        )
+        matched_root0, matched_sign = resolve_tracked_root(
+            ref_root0,
+            tr,
+            min_overlap=track_min_ovlp,
+            allow_ambiguous=allow_ambig_match,
+        )
+        return tr, matched_root0, matched_sign
+
     if ref_amps_3d is not None:
         if reference_orbital_frame is not None:
             ref_basis, ref_c_act, ref_c_vir = reference_orbital_frame
@@ -1029,18 +1196,85 @@ def _run_ri_cis_gradient_core(
             cis,
             min_overlap=track_min_ovlp,
         )
-        root0, phase_sign = resolve_tracked_root(
-            ref_root0,
-            tracking_res,
-            min_overlap=track_min_ovlp,
-            allow_ambiguous=allow_ambig_match,
-        )
+        try:
+            root0, phase_sign = resolve_tracked_root(
+                ref_root0,
+                tracking_res,
+                min_overlap=track_min_ovlp,
+                allow_ambiguous=allow_ambig_match,
+            )
+        except StateTrackingError as exc:
+            if cis_result is None and cis.backend_used == "metal":
+                cand = int(tracking_res.reference_to_target[ref_root0])
+                n_needed_cand = min(n_cis_dim, cand + 2) if cand >= 0 else 0
+                should_refine = (
+                    _min_adjacent_gap(cis.excitation_energies)
+                    <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+                )
+                if not should_refine and cis.excitation_energies.shape[0] < n_needed_cand:
+                    try:
+                        cis_probe = _solve_roots(n_needed_cand, solve_backend="metal")
+                    except Exception:
+                        raise exc from None
+                    should_refine = (
+                        _min_adjacent_gap(cis_probe.excitation_energies)
+                        <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+                    )
+                if should_refine:
+                    n_refine = max(
+                        cis.excitation_energies.shape[0],
+                        min(n_cis_dim, state_idx + 1),
+                        n_needed_cand,
+                    )
+                    cis = _solve_roots(n_refine, solve_backend="cpu")
+                    refined_on_cpu = True
+                    tracking_res, root0, phase_sign = _match_target(cis)
+                else:
+                    raise
+            else:
+                raise
         selected_state_idx = root0 + 1
     else:
         root0 = state_idx - 1
         selected_state_idx = state_idx
 
+    # Refine fresh Metal FP32 solves on float64 CPU when the target root sits
+    # within _FP32_CLOSEROOT_REFINEMENT_GAP_HA of another root so FP32 operator
+    # noise cannot mix the close pair by r / gap.
+    if cis_result is None and cis.backend_used == "metal" and not refined_on_cpu:
+        n_needed = min(n_cis_dim, root0 + 2)
+        min_gap = _min_root_gap(cis.excitation_energies, root0)
+        if (
+            min_gap > _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+            and cis.excitation_energies.shape[0] < n_needed
+        ):
+            cis_probe = _solve_roots(n_needed, solve_backend="metal")
+            probe_energies = cis_probe.excitation_energies
+            min_gap = min(
+                min_gap,
+                _min_root_gap(
+                    probe_energies,
+                    root0,
+                    omega_ref=float(cis.excitation_energies[root0]),
+                ),
+            )
+        if min_gap <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+            n_refine = max(cis.excitation_energies.shape[0], n_needed)
+            cis = _solve_roots(n_refine, solve_backend="cpu")
+            refined_on_cpu = True
+            probe_energies = None
+            if ref_amps_match is not None:
+                tracking_res, root0, phase_sign = _match_target(cis)
+                selected_state_idx = root0 + 1
+
     omega = float(cis.excitation_energies[root0])
+
+    def _solve_check_energies(n_req: int) -> np.ndarray:
+        if probe_energies is not None and probe_energies.shape[0] >= n_req:
+            return probe_energies
+        check_backend: Literal["cpu", "metal"] = "cpu" if refined_on_cpu else resolved_backend
+        return _solve_roots(n_req, solve_backend=check_backend).excitation_energies
+
     validate_nondegenerate_root(
         cis.excitation_energies,
         root0,
@@ -1048,11 +1282,7 @@ def _run_ri_cis_gradient_core(
         "RI-CIS",
         "cis_result",
         tol=_EXCITED_STATE_DEGENERACY_TOL,
-        solve_energies=(
-            (lambda n_needed: _solve_roots(n_needed).excitation_energies)
-            if cis_result is None
-            else None
-        ),
+        solve_energies=_solve_check_energies if cis_result is None else None,
     )
 
     if cis_result is not None:
@@ -1073,8 +1303,7 @@ def _run_ri_cis_gradient_core(
             _apply_cis,
             eps_diff,
             "cis_result",
-            # CISResult does not record its solver, so allow for a Metal FP32 one.
-            is_fp32=True,
+            is_fp32=cis.backend_used != "cpu" or cis.eri_precision == "fp32",
         )
 
     x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
@@ -1364,8 +1593,11 @@ def run_ri_cis_gradient(
             ``n_frozen``, with orthonormal amplitudes, every root below the
             selected one, and the next root above it unless none exists. A
             root that mixes with a neighbor or is otherwise inaccurate is
-            rejected. A missing lower root is rejected when one trial vector
-            reveals it, which does not catch every case.
+            rejected. Loosely solved supplied CPU results (with ``tol`` of
+            ``1e-5`` or looser) can be rejected by the residual consistency
+            check, and solving with a tighter ``tol`` resolves it. A missing
+            lower root is rejected when one trial vector reveals it, which does
+            not catch every case.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
@@ -1393,7 +1625,11 @@ def run_ri_cis_gradient(
             prebuilt ``fp64`` integrals and follows the resolved gradient
             backend otherwise.
         backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
-            ``"metal"``. Defaults to ``"auto"``.
+            ``"metal"``. Defaults to ``"auto"``. When close roots within
+            ``1e-3`` Hartree are encountered on Metal, integrals, reference
+            orbitals, and CIS roots are refined on the CPU in float64 (or
+            raise ``ValueError`` when FP32 inputs or FP32 options are
+            supplied).
         reference_amplitudes: Optional reference CIS amplitudes (3D array
             ``(n_ref, n_occ_active, n_virt)``, single-state 2D array
             ``(n_occ_active, n_virt)``, flattened 2D array, or `CISResult`)
@@ -1549,7 +1785,11 @@ class CISForceTerm:
                 ``"cpu"``, or ``"metal"``. When ``None``, follows the resolved
                 gradient backend.
             backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
-                or ``"metal"``. Defaults to ``"auto"``.
+                or ``"metal"``. Defaults to ``"auto"``. When close roots within
+                ``1e-3`` Hartree are encountered on Metal, integrals, reference
+                orbitals, and CIS roots are refined on the CPU in float64 (or
+                require ``eri_precision="fp64"`` when explicit FP32 options are
+                supplied).
             track_state: If ``True``, track the target excited state across
                 steps using orbital-frame-transported one-to-one amplitude
                 overlap matching. Defaults to ``False``.
@@ -2032,7 +2272,11 @@ class CISForceTerm:
                 next_ref = np.array(cis_amps, dtype=np.float64, copy=True)
                 next_ref.setflags(write=False)
                 self.reference_amplitudes = next_ref
-            elif ref_arg.ndim == 2 and ref_arg.shape == cis_amps.shape[1:]:
+            elif (
+                ref_arg.ndim == 2
+                and ref_frame is not None
+                and ref_arg.shape == (ref_frame[1].shape[1], ref_frame[2].shape[1])
+            ):
                 self.reference_amplitudes = res.state_amplitudes
             else:
                 assert res.tracking_result is not None and ref_amps_proj is not None
