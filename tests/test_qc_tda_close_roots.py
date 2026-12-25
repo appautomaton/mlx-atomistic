@@ -90,11 +90,31 @@ def nh3_case():
     return system, basis, options, roots, exact
 
 
+def _forbid_gpu(monkeypatch) -> None:
+    """Fail as soon as an emulated route opens a GPU stream, which Linux CI does not have."""
+
+    open_stream = mx.stream
+
+    def cpu_stream(target):
+        device = target.device if isinstance(target, mx.Stream) else target
+        if device == mx.gpu:
+            pytest.fail("the emulated Metal route opened a GPU stream")
+        return open_stream(target)
+
+    monkeypatch.setattr(mx, "stream", cpu_stream)
+
+
 def _emulate_fp32_route(monkeypatch, mixing: float, jitter: float = 0.0) -> list[dict]:
     """Run the FP32 route on the CPU, with roots 2 and 3 rotated by ``mixing`` in its solves."""
 
     solves: list[dict] = []
     solve = tda_grad.run_ri_tda
+    resolve_grid = tda_grad.resolve_tda_grid_backend
+
+    def fake_resolve_grid(grid_backend, **sizes):
+        # Only the "auto" request of the gradient selects FP32. The grid contractions resolve that
+        # choice again and must reach the real rule, which uses the CPU without Metal.
+        return "mlx_fp32" if grid_backend == "auto" else resolve_grid(grid_backend, **sizes)
 
     def fake_run_ri_tda(*args, **kwargs):
         solves.append(kwargs)
@@ -116,9 +136,12 @@ def _emulate_fp32_route(monkeypatch, mixing: float, jitter: float = 0.0) -> list
             grid_backend_used="mlx_fp32",
         )
 
+    _forbid_gpu(monkeypatch)
     monkeypatch.setattr(mx.metal, "is_available", lambda: False)
-    for name in ("resolve_tda_grad_backend", "resolve_tda_grid_backend"):
-        monkeypatch.setattr(tda_grad, name, lambda *_args, **_kwargs: "mlx_fp32")
+    monkeypatch.setattr(
+        tda_grad, "resolve_tda_grad_backend", lambda *_args, **_kwargs: "mlx_fp32"
+    )
+    monkeypatch.setattr(tda_grad, "resolve_tda_grid_backend", fake_resolve_grid)
     monkeypatch.setattr(tda_grad, "_open_metal_ri_response_executor", RICPUResponseExecutor)
     monkeypatch.setattr(tda_grad, "run_ri_tda", fake_run_ri_tda)
     return solves
@@ -223,6 +246,7 @@ def _emulate_metal_integrals(monkeypatch) -> list[str]:
         orbitals[:, res.n_occ :] = _swap_e_pair(orbitals[:, res.n_occ :], res)
         return replace(res, mo_coefficients=orbitals)
 
+    _forbid_gpu(monkeypatch)
     monkeypatch.setattr(mx.metal, "is_available", lambda: True)
     monkeypatch.setattr(tda_grad, "compute_eri_3c_for_grad", fake_eri)
     monkeypatch.setattr(tda_grad, "run_rks", fake_run_rks)
