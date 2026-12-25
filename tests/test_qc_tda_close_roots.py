@@ -282,8 +282,10 @@ def test_fp32_integrals_are_rebuilt_for_a_close_root(monkeypatch):
     )
     assert built == ["fp32", "fp64"] * 2
     assert tracked.state_index == 2
+    # The sign of a state follows the signs of its orbitals, which an SCF does not fix.
+    sign = np.sign(np.sum(tracked.state_amplitudes * exact.state_amplitudes))
     np.testing.assert_allclose(
-        tracked.state_amplitudes, exact.state_amplitudes, rtol=0.0, atol=1e-6
+        sign * tracked.state_amplitudes, exact.state_amplitudes, rtol=0.0, atol=1e-6
     )
     np.testing.assert_allclose(tracked.gradient, exact.gradient, rtol=0.0, atol=1e-8)
 
