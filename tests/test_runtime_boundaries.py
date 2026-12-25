@@ -580,8 +580,8 @@ def test_engine_dependencies_are_not_core_runtime_dependencies():
     }
 
 
-def _write_complete_wheel(path: Path, *, omit: str | None = None) -> None:
-    """Write a wheel with an empty member for each package file, except ``omit``."""
+@functools.cache
+def _complete_wheel_members() -> tuple[str, ...]:
     source = ROOT / "src"
     members = {
         file.relative_to(source).as_posix()
@@ -592,11 +592,34 @@ def _write_complete_wheel(path: Path, *, omit: str | None = None) -> None:
         f"mlx_atomistic-0.0.1.dist-info/{name}"
         for name in ("METADATA", "WHEEL", "entry_points.txt", "licenses/LICENSE")
     )
-    if omit is not None:
-        members.remove(omit)
-    with zipfile.ZipFile(path, "w") as archive:
-        for member in sorted(members):
-            archive.writestr(member, "")
+    return tuple(sorted(members))
+
+
+def _write_complete_wheel(path: Path, *, omit: str | None = None) -> None:
+    """Assemble a wheel in RAM with an empty member for each package file, except ``omit``."""
+    members = _complete_wheel_members()
+    if omit is not None and omit not in members:
+        msg = f"cannot omit absent wheel member: {omit}"
+        raise KeyError(msg)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        for member in members:
+            if member != omit:
+                archive.writestr(member, "")
+    path.write_bytes(buf.getvalue())
+
+
+def _check_dist_in_process(
+    archive_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[int, str, str]:
+    """Run ``scripts/check_dist_contents.py`` in-process and capture stdout and stderr."""
+    from scripts import check_dist_contents
+
+    capsys.readouterr()
+    returncode = check_dist_contents.main([str(archive_path)])
+    captured = capsys.readouterr()
+    return returncode, captured.out, captured.err
 
 
 @pytest.mark.parametrize(
@@ -607,31 +630,27 @@ def _write_complete_wheel(path: Path, *, omit: str | None = None) -> None:
         "mlx_atomistic/BIOEMU2_NOTICES.txt",
     ],
 )
-def test_dist_content_checker_requires_every_package_file(tmp_path, missing):
+def test_dist_content_checker_requires_every_package_file(tmp_path, capsys, missing):
     archive_path = tmp_path / "incomplete.whl"
     _write_complete_wheel(archive_path, omit=missing)
 
-    result = subprocess.run(
-        [sys.executable, "scripts/check_dist_contents.py", str(archive_path)],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    returncode, _, stderr = _check_dist_in_process(archive_path, capsys)
 
-    assert result.returncode == 1
-    assert result.stderr.splitlines()[1:] == [
+    assert returncode == 1
+    assert stderr.splitlines()[1:] == [
         f"- incomplete.whl: missing required wheel member {missing}"
     ]
 
 
-def test_dist_content_checker_rejects_monorepo_surfaces(tmp_path):
+def test_dist_content_checker_rejects_monorepo_surfaces(tmp_path, capsys):
     safe_archive = tmp_path / "safe.whl"
     unsafe_archive = tmp_path / "unsafe.whl"
     _write_complete_wheel(safe_archive)
-    with zipfile.ZipFile(unsafe_archive, "w") as archive:
+    unsafe_buf = io.BytesIO()
+    with zipfile.ZipFile(unsafe_buf, "w") as archive:
         archive.writestr("mlx_atomistic/__pycache__/stale.pyc", "")
         archive.writestr("vendors/reference.py", "")
+    unsafe_archive.write_bytes(unsafe_buf.getvalue())
 
     safe = subprocess.run(
         [sys.executable, "scripts/check_dist_contents.py", str(safe_archive)],
@@ -640,21 +659,16 @@ def test_dist_content_checker_rejects_monorepo_surfaces(tmp_path):
         capture_output=True,
         check=False,
     )
-    unsafe = subprocess.run(
-        [sys.executable, "scripts/check_dist_contents.py", str(unsafe_archive)],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    unsafe_rc, _, unsafe_stderr = _check_dist_in_process(unsafe_archive, capsys)
 
     assert safe.returncode == 0, safe.stdout + safe.stderr
-    assert unsafe.returncode == 1
-    assert "__pycache__" in unsafe.stderr
-    assert "vendors" in unsafe.stderr
+    assert "checked 1 distribution archive(s)" in safe.stdout
+    assert unsafe_rc == 1
+    assert "__pycache__" in unsafe_stderr
+    assert "vendors" in unsafe_stderr
 
 
-def test_dist_content_checker_rejects_documented_forbidden_surfaces(tmp_path):
+def test_dist_content_checker_rejects_documented_forbidden_surfaces(tmp_path, capsys):
     archive_path = tmp_path / "unsafe.tar.gz"
     forbidden_members = [
         "mlx_atomistic-0.0.1/.github/workflow.yml",
@@ -673,21 +687,17 @@ def test_dist_content_checker_rejects_documented_forbidden_surfaces(tmp_path):
         "mlx_atomistic-0.0.1/uv.lock",
     ]
 
-    with tarfile.open(archive_path, "w:gz") as archive:
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz") as archive:
         for member in forbidden_members:
             info = tarfile.TarInfo(member)
             info.size = 0
             archive.addfile(info, io.BytesIO())
+    archive_path.write_bytes(tar_buf.getvalue())
 
-    result = subprocess.run(
-        [sys.executable, "scripts/check_dist_contents.py", str(archive_path)],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    returncode, _, stderr = _check_dist_in_process(archive_path, capsys)
 
-    assert result.returncode == 1
+    assert returncode == 1
     for expected in [
         ".github",
         ".coverage",
@@ -704,49 +714,41 @@ def test_dist_content_checker_rejects_documented_forbidden_surfaces(tmp_path):
         "CLAUDE.md",
         "uv.lock",
     ]:
-        assert expected in result.stderr
+        assert expected in stderr
 
 
-def test_dist_content_checker_requires_release_metadata(tmp_path):
+def test_dist_content_checker_requires_release_metadata(tmp_path, capsys):
     archive_path = tmp_path / "missing-metadata.whl"
-    with zipfile.ZipFile(archive_path, "w") as archive:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
         archive.writestr("mlx_atomistic/__init__.py", "")
         archive.writestr("mlx_atomistic-0.0.1.dist-info/METADATA", "")
+    archive_path.write_bytes(buf.getvalue())
 
-    result = subprocess.run(
-        [sys.executable, "scripts/check_dist_contents.py", str(archive_path)],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    returncode, _, stderr = _check_dist_in_process(archive_path, capsys)
 
-    assert result.returncode == 1
-    assert "missing required wheel member mlx_atomistic/py.typed" in result.stderr
-    assert "missing required dist-info file WHEEL" in result.stderr
-    assert "missing required dist-info file entry_points.txt" in result.stderr
-    assert "missing required dist-info file LICENSE" in result.stderr
+    assert returncode == 1
+    assert "missing required wheel member mlx_atomistic/py.typed" in stderr
+    assert "missing required dist-info file WHEEL" in stderr
+    assert "missing required dist-info file entry_points.txt" in stderr
+    assert "missing required dist-info file LICENSE" in stderr
 
 
-def test_dist_content_checker_requires_package_code(tmp_path):
+def test_dist_content_checker_requires_package_code(tmp_path, capsys):
     archive_path = tmp_path / "metadata-only.whl"
-    with zipfile.ZipFile(archive_path, "w") as archive:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
         archive.writestr("mlx_atomistic/py.typed", "")
         archive.writestr("mlx_atomistic-0.0.1.dist-info/METADATA", "")
         archive.writestr("mlx_atomistic-0.0.1.dist-info/WHEEL", "")
         archive.writestr("mlx_atomistic-0.0.1.dist-info/entry_points.txt", "")
         archive.writestr("mlx_atomistic-0.0.1.dist-info/licenses/LICENSE", "")
+    archive_path.write_bytes(buf.getvalue())
 
-    result = subprocess.run(
-        [sys.executable, "scripts/check_dist_contents.py", str(archive_path)],
-        cwd=ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    returncode, _, stderr = _check_dist_in_process(archive_path, capsys)
 
-    assert result.returncode == 1
-    assert "missing required wheel member mlx_atomistic/__init__.py" in result.stderr
+    assert returncode == 1
+    assert "missing required wheel member mlx_atomistic/__init__.py" in stderr
 
 
 def test_runtime_boundary_docs_label_reference_surfaces():
