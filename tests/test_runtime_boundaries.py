@@ -920,6 +920,21 @@ def test_pull_request_test_selector_workflow_and_consumer_boundaries():
     assert plan.proposed_scope == "narrow", plan.reason
     assert plan.consumer_drift == ()
 
+    dft_plan = select_ci_tests.decide_selection(
+        (
+            select_ci_tests.ChangedRecord(
+                "100644",
+                "100644",
+                "M",
+                "src/mlx_atomistic/dft/periodic_scf.py",
+            ),
+        ),
+        modes,
+        loader,
+    )
+    assert dft_plan.proposed_scope == "narrow", dft_plan.reason
+    assert dft_plan.consumer_drift == ()
+
 
 def test_pull_request_and_release_jobs_run_the_same_package_checks():
     testing_doc = (ROOT / "docs/testing.md").read_text()
