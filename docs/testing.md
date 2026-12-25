@@ -151,6 +151,9 @@ uv run --locked --no-default-groups --extra prep --group test python -m pytest -
 
 ## Verifying the execution device
 
+Linux CPU tests provide the routine correctness baseline. Metal is a local
+target for GPU validation and performance checks on Apple Silicon.
+
 Start with the [production operation](./roadmap.md#device-placement) and
 the question the check should answer. A code review or a call-count assertion
 can establish that a redundant calculation was removed. Time an operation
