@@ -1,0 +1,1025 @@
+"""Deterministic CPU tests for candidate model evaluation and quantum fallback."""
+
+from __future__ import annotations
+
+import math
+import sys
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic.qc.model_eval import (
+    CANONICAL_CANDIDATE_SPECS,
+    EV_TO_MEV,
+    HARTREE_TO_EV,
+    HARTREE_TO_MEV,
+    ModelDomainSpec,
+    PanelGeometryCase,
+    PanelPrediction,
+    QuantumFallbackPolicy,
+    check_model_applicability,
+    compute_weighted_block_stats,
+    evaluate_candidate_panel,
+    evaluate_quantum_fallback,
+)
+
+
+class _CountingArrayProxy:
+    """Wrapper counting host conversions via the NumPy array protocol."""
+
+    def __init__(self, value: object) -> None:
+        self._arr = np.asarray(value, dtype=np.float32)
+        self.array_calls = 0
+
+    def __array__(self, dtype: object = None, copy: object = None) -> np.ndarray:
+        self.array_calls += 1
+        if dtype is not None:
+            return np.asarray(self._arr, dtype=dtype)
+        return self._arr
+
+
+def _analytic_weighted_block_stats(
+    values: list[float],
+    weights: list[float],
+    block_size: int,
+) -> tuple[float, float | None, float | None, float]:
+    block_means: list[float] = []
+    block_weights: list[float] = []
+    for start in range(0, len(values), block_size):
+        v_blk = values[start : start + block_size]
+        w_blk = weights[start : start + block_size]
+        w_sum = sum(w_blk)
+        block_weights.append(w_sum)
+        block_means.append(sum(w * v for w, v in zip(w_blk, v_blk, strict=True)) / w_sum)
+    total_w = sum(block_weights)
+    probs = [w / total_w for w in block_weights]
+    grand_mean = sum(p * m for p, m in zip(probs, block_means, strict=True))
+    sum_p2 = sum(p * p for p in probs)
+    k_eff = 1.0 / sum_p2
+    if len(block_means) < 2 or sum_p2 >= 1.0:
+        return grand_mean, None, None, k_eff
+    var_w = sum(p * (m - grand_mean) ** 2 for p, m in zip(probs, block_means, strict=True)) / (
+        1.0 - sum_p2
+    )
+    se_w = math.sqrt(var_w / k_eff)
+    return grand_mean, var_w, se_w, k_eff
+
+
+def test_canonical_specs_and_domain_applicability_gates():
+    expected_keys = {
+        "aceff2",
+        "omni_p3x",
+        "uma_ground",
+        "logos_sequence",
+        "xmace_neutral_singlet",
+        "cismace_neutral",
+        "native_ri_qc",
+    }
+    assert set(CANONICAL_CANDIDATE_SPECS) == expected_keys
+
+    logos = CANONICAL_CANDIDATE_SPECS["logos_sequence"]
+    assert check_model_applicability(
+        logos, observable="sequence_fitness", charge=-1, multiplicity=1
+    ).eligible
+    for blocked_obs in ("singlet_excitation", "triplet_excitation", "ground_energy_forces"):
+        rep = check_model_applicability(logos, observable=blocked_obs, charge=-1, multiplicity=1)
+        assert not rep.eligible
+        assert "observable_not_supported" in rep.disqualifying_reasons
+
+    uma = CANONICAL_CANDIDATE_SPECS["uma_ground"]
+    for charge, mult in ((-3, 1), (-1, 1), (0, 3), (2, 4)):
+        assert check_model_applicability(
+            uma, observable="ground_energy_forces", charge=charge, multiplicity=mult
+        ).eligible
+    uma_s1 = check_model_applicability(
+        uma, observable="singlet_excitation", charge=-1, multiplicity=1
+    )
+    assert not uma_s1.eligible
+    assert "observable_not_supported" in uma_s1.disqualifying_reasons
+    assert "multiplicity_cannot_identify_excited_singlet" in uma_s1.disqualifying_reasons
+
+    uma_root = check_model_applicability(
+        uma,
+        observable="ground_energy_forces",
+        charge=-1,
+        multiplicity=1,
+        requires_excited_root_identity=True,
+    )
+    assert not uma_root.eligible
+    assert uma_root.disqualifying_reasons == ("multiplicity_cannot_identify_excited_singlet",)
+
+    xmace = CANONICAL_CANDIDATE_SPECS["xmace_neutral_singlet"]
+    assert check_model_applicability(
+        xmace, observable="singlet_excitation", charge=0, multiplicity=1
+    ).eligible
+    xmace_anion = check_model_applicability(
+        xmace, observable="singlet_excitation", charge=-1, multiplicity=1
+    )
+    assert not xmace_anion.eligible
+    assert "charge_outside_domain" in xmace_anion.disqualifying_reasons
+
+    omni = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    for obs in ("singlet_excitation", "singlet_excited_gradient"):
+        assert check_model_applicability(
+            omni, observable=obs, charge=-1, multiplicity=1, has_point_charges=False
+        ).eligible
+    for blocked_obs in ("triplet_excitation", "spin_orbit_coupling"):
+        rep = check_model_applicability(
+            omni, observable=blocked_obs, charge=-1, multiplicity=1
+        )
+        assert not rep.eligible
+        assert "observable_not_supported" in rep.disqualifying_reasons
+    omni_emb = check_model_applicability(
+        omni, observable="singlet_excitation", charge=-1, multiplicity=1, has_point_charges=True
+    )
+    assert not omni_emb.eligible
+    assert "electrostatic_embedding_unsupported" in omni_emb.disqualifying_reasons
+
+    cismace = CANONICAL_CANDIDATE_SPECS["cismace_neutral"]
+    assert check_model_applicability(
+        cismace, observable="triplet_excitation", charge=0, multiplicity=3
+    ).eligible
+    assert check_model_applicability(
+        cismace, observable="spin_orbit_coupling", charge=0, multiplicity=1
+    ).eligible
+    cismace_anion = check_model_applicability(
+        cismace, observable="triplet_excitation", charge=-1, multiplicity=3
+    )
+    assert not cismace_anion.eligible
+    assert "charge_outside_domain" in cismace_anion.disqualifying_reasons
+
+    aceff2 = CANONICAL_CANDIDATE_SPECS["aceff2"]
+    assert check_model_applicability(
+        aceff2, observable="ground_energy_forces", charge=-1, multiplicity=1
+    ).eligible
+    assert not check_model_applicability(
+        aceff2, observable="ground_energy_forces", charge=3, multiplicity=1
+    ).eligible
+
+    native_qc = CANONICAL_CANDIDATE_SPECS["native_ri_qc"]
+    for obs in (
+        "ground_energy_forces",
+        "singlet_excitation",
+        "singlet_excited_gradient",
+        "triplet_excitation",
+        "spin_orbit_coupling",
+    ):
+        assert check_model_applicability(
+            native_qc,
+            observable=obs,
+            charge=-1,
+            multiplicity=3,
+            has_point_charges=True,
+            requires_excited_root_identity=True,
+        ).eligible
+    assert not check_model_applicability(
+        native_qc, observable="sequence_fitness", charge=-1, multiplicity=1
+    ).eligible
+
+
+def test_character_matched_state_swap_and_phase_invariance():
+    spec = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    ref_case = PanelGeometryCase(
+        case_id="crossing_frame",
+        split="holdout",
+        variant_group="wt_7pnn",
+        charge=-1,
+        multiplicity=1,
+        has_point_charges=False,
+        ref_excitation_energies_ev=np.array([2.37, 2.43]),
+        ref_oscillator_strengths=np.array([0.85, 0.04]),
+    )
+    overlap = np.array([[0.05, 0.98], [0.97, 0.06]])
+    pred = PanelPrediction(
+        case_id="crossing_frame",
+        pred_excitation_energies_ev=np.array([2.42, 2.38]),
+        pred_oscillator_strengths=np.array([0.05, 0.83]),
+        state_overlap_matrix=overlap,
+    )
+
+    result = evaluate_candidate_panel(
+        spec,
+        [ref_case],
+        [pred],
+        observable="singlet_excitation",
+    )
+    assert result.calibration is None
+    assert result.holdout is not None
+    holdout = result.holdout
+    assert holdout.state_order_swaps == 1
+    assert holdout.unresolved_state_matches == 0
+    assert holdout.state_matches[0].assigned_pred_indices == (1, 0)
+    assert holdout.state_matches[0].overlaps == pytest.approx((0.98, 0.97))
+    assert holdout.excitation_mae_mev == pytest.approx(10.0, abs=1e-12)
+    assert holdout.excitation_max_abs_error_mev == pytest.approx(10.0, abs=1e-12)
+    # Character-matched oscillator strengths compare 0.83 vs 0.85 and 0.05 vs 0.04.
+    assert holdout.oscillator_strength_mae == pytest.approx(0.015, abs=1e-12)
+
+    # Flip wavefunction global phase signs and confirm identical evaluation.
+    signed_overlap = np.array([[-0.05, 0.98], [-0.97, -0.06]])
+    signed_result = evaluate_candidate_panel(
+        spec,
+        [ref_case],
+        [
+            PanelPrediction(
+                case_id="crossing_frame",
+                pred_excitation_energies_ev=np.array([2.42, 2.38]),
+                pred_oscillator_strengths=np.array([0.05, 0.83]),
+                state_overlap_matrix=signed_overlap,
+            )
+        ],
+        observable="singlet_excitation",
+    )
+    assert signed_result == result
+
+
+def test_rectangular_overlap_and_unresolved_root_flagging():
+    spec = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    cases = [
+        PanelGeometryCase(
+            case_id="intruder_ok",
+            split="holdout",
+            variant_group="wt_7pnn",
+            charge=-1,
+            multiplicity=1,
+            has_point_charges=False,
+            ref_excitation_energies_ev=np.array([2.40, 3.10]),
+        ),
+        PanelGeometryCase(
+            case_id="unresolved_t2_like",
+            split="holdout",
+            variant_group="wt_7pnn",
+            charge=-1,
+            multiplicity=1,
+            has_point_charges=False,
+            ref_excitation_energies_ev=np.array([2.40, 3.10]),
+        ),
+    ]
+    preds = [
+        PanelPrediction(
+            case_id="intruder_ok",
+            pred_excitation_energies_ev=np.array([2.41, 2.80, 3.12]),
+            state_overlap_matrix=np.array([[0.96, 0.10, 0.02], [0.03, 0.05, 0.95]]),
+        ),
+        PanelPrediction(
+            case_id="unresolved_t2_like",
+            pred_excitation_energies_ev=np.array([2.405, 3.90]),
+            state_overlap_matrix=np.array([[0.94, 0.04], [0.05, 0.08]]),
+        ),
+    ]
+
+    result = evaluate_candidate_panel(
+        spec,
+        cases,
+        preds,
+        observable="singlet_excitation",
+        min_state_overlap=0.70,
+    )
+    assert result.holdout is not None
+    holdout = result.holdout
+    assert holdout.state_order_swaps == 0
+    assert holdout.unresolved_state_matches == 1
+    assert holdout.state_matches[0].assigned_pred_indices == (0, 2)
+    assert holdout.state_matches[1].resolved_mask == (True, False)
+    # First case resolved mean error = (10 + 20)/2 = 15 meV. Second case resolved error = 5 meV.
+    assert holdout.excitation_mae_mev == pytest.approx(10.0, abs=1e-12)
+    assert holdout.excitation_max_abs_error_mev == pytest.approx(20.0, abs=1e-12)
+
+
+def test_paired_stokes_shift_budget_pass_fail_and_boundary():
+    spec = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    refs = [
+        PanelGeometryCase(
+            case_id="s0_geom",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="stokes_wt",
+            charge=-1,
+            multiplicity=1,
+            has_point_charges=False,
+            ref_excitation_energies_ev=np.array([2.408]),
+        ),
+        PanelGeometryCase(
+            case_id="s1_geom",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="stokes_wt",
+            charge=-1,
+            multiplicity=1,
+            has_point_charges=False,
+            ref_excitation_energies_ev=np.array([2.349]),
+        ),
+    ]
+
+    # Reference Stokes shift is -59.0 meV. Shift error = +11.5 meV < 15.0 meV -> pass.
+    pass_preds = [
+        PanelPrediction(case_id="s0_geom", pred_excitation_energies_ev=np.array([2.420])),
+        PanelPrediction(case_id="s1_geom", pred_excitation_energies_ev=np.array([2.3725])),
+    ]
+    pass_res = evaluate_candidate_panel(
+        spec, refs, pass_preds, observable="singlet_excitation", paired_shift_budget_mev=15.0
+    )
+    assert pass_res.holdout is not None
+    assert pass_res.holdout.passes_paired_shift_budget is True
+    assert pass_res.holdout.max_abs_paired_shift_error_mev == pytest.approx(11.5, abs=1e-12)
+    assert pass_res.holdout.paired_shifts[0].shift_error_mev == pytest.approx(11.5, abs=1e-12)
+
+    # Reversing pair input order flips signed shift error while preserving abs error and gate.
+    rev_res = evaluate_candidate_panel(
+        spec, list(reversed(refs)), pass_preds, observable="singlet_excitation"
+    )
+    assert rev_res.holdout is not None
+    assert rev_res.holdout.passes_paired_shift_budget is True
+    assert rev_res.holdout.paired_shifts[0].shift_error_mev == pytest.approx(-11.5, abs=1e-12)
+    assert rev_res.holdout.max_abs_paired_shift_error_mev == pytest.approx(11.5, abs=1e-12)
+
+    # Shift error = +18.2 meV >= 15.0 meV -> fail closed.
+    fail_preds = [
+        PanelPrediction(case_id="s0_geom", pred_excitation_energies_ev=np.array([2.420])),
+        PanelPrediction(case_id="s1_geom", pred_excitation_energies_ev=np.array([2.3792])),
+    ]
+    fail_res = evaluate_candidate_panel(
+        spec, refs, fail_preds, observable="singlet_excitation", paired_shift_budget_mev=15.0
+    )
+    assert fail_res.holdout is not None
+    assert fail_res.holdout.passes_paired_shift_budget is False
+    assert fail_res.holdout.max_abs_paired_shift_error_mev == pytest.approx(18.2, abs=1e-12)
+    assert fail_res.holdout.paired_shifts[0].within_budget is False
+
+    # Exact 15.0 meV boundary fails strict `< 15.0 meV` budget.
+    edge_refs = [
+        PanelGeometryCase(
+            case_id="edge_a",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="edge_pair",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.5]),
+        ),
+        PanelGeometryCase(
+            case_id="edge_b",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="edge_pair",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.0]),
+        ),
+    ]
+    edge_preds = [
+        PanelPrediction(case_id="edge_a", pred_excitation_energies_ev=np.array([2.5])),
+        PanelPrediction(
+            case_id="edge_b", pred_excitation_energies_ev=np.array([2.0 + 1.0 / 64.0])
+        ),
+    ]
+    edge_res = evaluate_candidate_panel(
+        spec,
+        edge_refs,
+        edge_preds,
+        observable="singlet_excitation",
+        paired_shift_budget_mev=15.625,
+    )
+    assert edge_res.holdout is not None
+    assert edge_res.holdout.max_abs_paired_shift_error_mev == 15.625
+    assert edge_res.holdout.passes_paired_shift_budget is False
+
+
+def test_paired_stokes_shift_uses_character_matched_root_and_handles_failures():
+    spec = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    refs = [
+        PanelGeometryCase(
+            case_id="s0_swapped",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="p_swapped",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.37, 2.43]),
+        ),
+        PanelGeometryCase(
+            case_id="s1_ordered",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="p_swapped",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.31, 2.40]),
+        ),
+    ]
+    preds = [
+        PanelPrediction(
+            case_id="s0_swapped",
+            pred_excitation_energies_ev=np.array([2.42, 2.38]),
+            state_overlap_matrix=np.array([[0.05, 0.98], [0.97, 0.06]]),
+        ),
+        PanelPrediction(
+            case_id="s1_ordered",
+            pred_excitation_energies_ev=np.array([2.318, 2.405]),
+            state_overlap_matrix=np.array([[0.99, 0.02], [0.03, 0.98]]),
+        ),
+    ]
+    res = evaluate_candidate_panel(spec, refs, preds, observable="singlet_excitation")
+    assert res.holdout is not None
+    assert res.holdout.passes_paired_shift_budget is True
+    # Reference shift: (2.31 - 2.37) = -60 meV. Matched pred shift: (2.318 - 2.38) = -62 meV.
+    assert res.holdout.paired_shifts[0].shift_error_mev == pytest.approx(-2.0, abs=1e-12)
+
+    # Unresolved target root overlap on a pair member fails closed on paired budget.
+    unresolved_pair_preds = [
+        preds[0],
+        PanelPrediction(
+            case_id="s1_ordered",
+            pred_excitation_energies_ev=np.array([2.318, 2.405]),
+            state_overlap_matrix=np.array([[0.30, 0.25], [0.10, 0.96]]),
+        ),
+    ]
+    unres_pair = evaluate_candidate_panel(
+        spec, refs, unresolved_pair_preds, observable="singlet_excitation", min_state_overlap=0.70
+    )
+    assert unres_pair.holdout is not None
+    assert unres_pair.holdout.unresolved_state_matches == 1
+    assert unres_pair.holdout.passes_paired_shift_budget is False
+    assert unres_pair.holdout.paired_shifts[0].resolved is False
+
+    # Non-converged pair member fails closed and increments convergence_failures.
+    unconv_preds = [
+        preds[0],
+        PanelPrediction(
+            case_id="s1_ordered",
+            pred_excitation_energies_ev=np.array([float("nan"), float("nan")]),
+            converged=False,
+        ),
+    ]
+    unconv_res = evaluate_candidate_panel(spec, refs, unconv_preds, observable="singlet_excitation")
+    assert unconv_res.holdout is not None
+    assert unconv_res.holdout.convergence_failures == 1
+    assert unconv_res.holdout.n_converged == 1
+    assert unconv_res.holdout.passes_paired_shift_budget is False
+    assert unconv_res.holdout.paired_shifts[0].resolved is False
+
+
+def test_weighted_cluster_stats_and_analytic_block_variance():
+    values = [4.0, 10.0, 14.0, 20.0, 30.0]
+    weights = [0.4, 0.2, 0.3, 0.1, 0.5]
+
+    for block_size in (1, 2, 3, 5):
+        stats = compute_weighted_block_stats(values, weights, block_size=block_size)
+        exp_mean, exp_var, exp_se, exp_keff = _analytic_weighted_block_stats(
+            values, weights, block_size
+        )
+        assert stats.mean == pytest.approx(exp_mean, rel=1e-14, abs=1e-15)
+        assert stats.effective_blocks == pytest.approx(exp_keff, rel=1e-14, abs=1e-15)
+        if exp_se is None:
+            assert stats.block_variance is None
+            assert stats.standard_error is None
+        else:
+            assert stats.block_variance == pytest.approx(exp_var, rel=1e-14, abs=1e-15)
+            assert stats.standard_error == pytest.approx(exp_se, rel=1e-14, abs=1e-15)
+
+        # Weight scale invariance across 9 orders of magnitude.
+        scaled = compute_weighted_block_stats(
+            values, [w * 1e4 for w in weights], block_size=block_size
+        )
+        assert scaled.mean == pytest.approx(stats.mean, rel=1e-14, abs=1e-15)
+        assert scaled.effective_blocks == pytest.approx(stats.effective_blocks, rel=1e-14)
+        if stats.standard_error is not None:
+            assert scaled.standard_error == pytest.approx(stats.standard_error, rel=1e-14)
+
+    # Verify panel energy/force/excitation block SE matches the analytic formula.
+    spec = CANONICAL_CANDIDATE_SPECS["uma_ground"]
+    refs = []
+    preds = []
+    for idx, (err_mev, wt) in enumerate(zip(values, weights, strict=True)):
+        refs.append(
+            PanelGeometryCase(
+                case_id=f"c_{idx}",
+                split="holdout",
+                variant_group="wt_7pnn",
+                charge=-1,
+                multiplicity=1,
+                ref_energy_ev=-100.0 + 0.1 * idx,
+                ref_forces_ev_ang=np.zeros((2, 3)),
+                weight=wt,
+            )
+        )
+        preds.append(
+            PanelPrediction(
+                case_id=f"c_{idx}",
+                pred_energy_ev=-100.0 + 0.1 * idx + err_mev / EV_TO_MEV,
+                pred_forces_ev_ang=np.full((2, 3), 0.02 * (idx + 1)),
+                ensemble_energy_std_ev=0.01,
+            )
+        )
+
+    panel_res = evaluate_candidate_panel(
+        spec, refs, preds, observable="ground_energy_forces", block_size=2
+    )
+    assert panel_res.holdout is not None
+    exp_mean, _, exp_se, _ = _analytic_weighted_block_stats(values, weights, block_size=2)
+    assert panel_res.holdout.energy_mae_mev == pytest.approx(exp_mean, rel=1e-12)
+    assert panel_res.holdout.energy_mae_block_se_mev == pytest.approx(exp_se, rel=1e-12)
+    expected_e_rmse = math.sqrt(
+        sum(w * (e**2) for w, e in zip(weights, values, strict=True)) / sum(weights)
+    )
+    assert panel_res.holdout.energy_rmse_mev == pytest.approx(expected_e_rmse, rel=1e-12)
+    expected_f_rmse = math.sqrt(
+        sum(w * ((0.02 * (i + 1)) ** 2) for i, w in enumerate(weights)) / sum(weights)
+    )
+    assert panel_res.holdout.force_rmse_ev_ang == pytest.approx(expected_f_rmse, rel=1e-12)
+    assert panel_res.holdout.mean_ensemble_energy_std_mev == pytest.approx(10.0, abs=1e-12)
+
+
+def test_calibration_holdout_isolation_and_leakage_fail_closed():
+    spec = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+
+    holdout_refs = [
+        PanelGeometryCase(
+            case_id="h_wt",
+            split="holdout",
+            variant_group="wt_7pnn",
+            pair_id="pair_hold",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.40]),
+        ),
+        PanelGeometryCase(
+            case_id="h_mut",
+            split="holdout",
+            variant_group="h148s_7pnn",
+            pair_id="pair_hold",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.44]),
+        ),
+    ]
+    holdout_preds = [
+        PanelPrediction(case_id="h_wt", pred_excitation_energies_ev=np.array([2.405])),
+        PanelPrediction(case_id="h_mut", pred_excitation_energies_ev=np.array([2.451])),
+    ]
+
+    cal_refs = [
+        PanelGeometryCase(
+            case_id="c_wt",
+            split="calibration",
+            variant_group="wt_7pnn",
+            pair_id="pair_cal",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.40]),
+        ),
+        PanelGeometryCase(
+            case_id="c_mut",
+            split="calibration",
+            variant_group="h148s_7pnn",
+            pair_id="pair_cal",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.44]),
+        ),
+    ]
+    cal_preds_bad = [
+        PanelPrediction(case_id="c_wt", pred_excitation_energies_ev=np.array([2.50])),
+        PanelPrediction(case_id="c_mut", pred_excitation_energies_ev=np.array([2.60])),
+    ]
+
+    res_with_cal = evaluate_candidate_panel(
+        spec,
+        cal_refs + holdout_refs,
+        cal_preds_bad + holdout_preds,
+        observable="singlet_excitation",
+    )
+    res_holdout_only = evaluate_candidate_panel(
+        spec,
+        holdout_refs,
+        holdout_preds,
+        observable="singlet_excitation",
+    )
+    assert res_with_cal.calibration is not None
+    assert res_with_cal.calibration.passes_paired_shift_budget is False
+    assert res_with_cal.calibration.max_abs_paired_shift_error_mev == pytest.approx(60.0)
+    assert res_with_cal.holdout == res_holdout_only.holdout
+    assert res_with_cal.holdout is not None
+    assert res_with_cal.holdout.passes_paired_shift_budget is True
+    assert res_with_cal.holdout.max_abs_paired_shift_error_mev == pytest.approx(6.0)
+
+    # Leakage: same case_id in calibration and holdout raises ValueError.
+    leaked_refs = [
+        PanelGeometryCase(
+            case_id="shared_id",
+            split="calibration",
+            variant_group="wt_7pnn",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.40]),
+        ),
+        PanelGeometryCase(
+            case_id="shared_id",
+            split="holdout",
+            variant_group="wt_7pnn",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.40]),
+        ),
+    ]
+    with pytest.raises(ValueError, match="calibration and holdout case_ids overlap"):
+        evaluate_candidate_panel(
+            spec,
+            leaked_refs,
+            [PanelPrediction(case_id="shared_id", pred_excitation_energies_ev=np.array([2.40]))],
+            observable="singlet_excitation",
+        )
+
+    # Cross-split pair_id leakage raises ValueError.
+    cross_pair_refs = [
+        PanelGeometryCase(
+            case_id="cal_a",
+            split="calibration",
+            variant_group="wt_7pnn",
+            pair_id="leaked_pair",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.40]),
+        ),
+        PanelGeometryCase(
+            case_id="hold_b",
+            split="holdout",
+            variant_group="h148s_7pnn",
+            pair_id="leaked_pair",
+            charge=-1,
+            multiplicity=1,
+            ref_excitation_energies_ev=np.array([2.44]),
+        ),
+    ]
+    with pytest.raises(ValueError, match="cannot span calibration and holdout"):
+        evaluate_candidate_panel(
+            spec,
+            cross_pair_refs,
+            [
+                PanelPrediction(case_id="cal_a", pred_excitation_energies_ev=np.array([2.40])),
+                PanelPrediction(case_id="hold_b", pred_excitation_energies_ev=np.array([2.44])),
+            ],
+            observable="singlet_excitation",
+        )
+
+    # Duplicate reference case_id in same split fails closed.
+    with pytest.raises(ValueError, match="duplicate reference case_id"):
+        evaluate_candidate_panel(
+            spec,
+            [holdout_refs[0], holdout_refs[0]],
+            [holdout_preds[0]],
+            observable="singlet_excitation",
+        )
+
+    # Duplicate prediction case_id fails closed.
+    with pytest.raises(ValueError, match="duplicate prediction case_id"):
+        evaluate_candidate_panel(
+            spec,
+            holdout_refs,
+            [holdout_preds[0], holdout_preds[0]],
+            observable="singlet_excitation",
+        )
+
+    # Missing or unexpected prediction case_id fails closed.
+    with pytest.raises(ValueError, match="prediction case_ids must match"):
+        evaluate_candidate_panel(
+            spec,
+            holdout_refs,
+            [holdout_preds[0]],
+            observable="singlet_excitation",
+        )
+
+    # Orphan pair_id with only one member fails closed.
+    with pytest.raises(ValueError, match="must link exactly 2 cases"):
+        evaluate_candidate_panel(
+            spec,
+            [holdout_refs[0]],
+            [holdout_preds[0]],
+            observable="singlet_excitation",
+        )
+
+    # Out-of-domain case fails closed inside evaluate_candidate_panel.
+    with pytest.raises(ValueError, match="charge_outside_domain"):
+        evaluate_candidate_panel(
+            CANONICAL_CANDIDATE_SPECS["xmace_neutral_singlet"],
+            holdout_refs,
+            holdout_preds,
+            observable="singlet_excitation",
+        )
+
+
+def test_quantum_fallback_gate_triggers_and_ml_pass_path():
+    omni = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    xmace = CANONICAL_CANDIDATE_SPECS["xmace_neutral_singlet"]
+    policy = QuantumFallbackPolicy(
+        min_adiabatic_gap_ev=0.15,
+        max_energy_std_ev=0.05,
+        max_force_std_ev_ang=0.10,
+        min_tracking_overlap=0.70,
+    )
+
+    # In-domain, well-separated (0.65 eV), low uncertainty, high overlap -> stay on ML.
+    stay = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 2.40, 3.05],
+        target_root_index=1,
+        energy_std_ev=0.02,
+        force_std_ev_ang=0.04,
+        tracking_overlap=0.96,
+        tracking_ambiguous=False,
+    )
+    assert stay.use_quantum_fallback is False
+    assert stay.reasons == ()
+    assert stay.min_adjacent_gap_ev == pytest.approx(0.65, abs=1e-12)
+
+    # Exact policy thresholds stay on ML path.
+    boundary = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 0.15],
+        energy_std_ev=0.05,
+        force_std_ev_ang=0.10,
+        tracking_overlap=0.70,
+    )
+    assert boundary.use_quantum_fallback is False
+    assert boundary.reasons == ()
+    assert boundary.min_adjacent_gap_ev == 0.15
+
+    # Small S1/S2 gap (0.08 eV < 0.15 eV) triggers fallback.
+    small_gap = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 2.40, 2.48],
+        target_root_index=1,
+        energy_std_ev=0.01,
+        force_std_ev_ang=0.02,
+        tracking_overlap=0.95,
+    )
+    assert small_gap.use_quantum_fallback is True
+    assert small_gap.reasons == ("small_adiabatic_gap",)
+    assert small_gap.min_adjacent_gap_ev == pytest.approx(0.08, abs=1e-12)
+
+    # Target root gap ignores distant crossing among higher roots, while global detects it.
+    targeted_ok = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 2.40, 3.05, 3.10],
+        target_root_index=1,
+    )
+    assert targeted_ok.use_quantum_fallback is False
+    assert targeted_ok.min_adjacent_gap_ev == pytest.approx(0.65, abs=1e-12)
+
+    global_crossing = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 2.40, 3.05, 3.10],
+        target_root_index=None,
+    )
+    assert global_crossing.use_quantum_fallback is True
+    assert global_crossing.reasons == ("small_adiabatic_gap",)
+    assert global_crossing.min_adjacent_gap_ev == pytest.approx(0.05, abs=1e-12)
+
+    # Unsorted character-tracked energies still detect true nearest-state gap around target.
+    unsorted_crossing = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 2.48, 3.50, 2.40],
+        target_root_index=1,
+    )
+    assert unsorted_crossing.use_quantum_fallback is True
+    assert unsorted_crossing.min_adjacent_gap_ev == pytest.approx(0.08, abs=1e-12)
+
+    # High force uncertainty (0.18 > 0.10 eV/A) triggers fallback.
+    high_force = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excited_gradient",
+        charge=-1,
+        multiplicity=1,
+        force_std_ev_ang=0.18,
+    )
+    assert high_force.use_quantum_fallback is True
+    assert high_force.reasons == ("high_force_uncertainty",)
+
+    # High energy uncertainty triggers fallback.
+    high_energy = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        energy_std_ev=0.07,
+    )
+    assert high_energy.use_quantum_fallback is True
+    assert high_energy.reasons == ("high_energy_uncertainty",)
+
+    # Anionic charge on neutral-only X-MACE triggers domain fallback.
+    anion_xmace = evaluate_quantum_fallback(
+        xmace,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[0.0, 2.40, 3.05],
+        target_root_index=1,
+        tracking_overlap=0.96,
+    )
+    assert anion_xmace.use_quantum_fallback is True
+    assert anion_xmace.reasons == ("charge_outside_domain",)
+
+    # Ambiguous tracking and low overlap trigger fallback.
+    ambig = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        tracking_overlap=0.52,
+        tracking_ambiguous=True,
+    )
+    assert ambig.use_quantum_fallback is True
+    assert ambig.reasons == ("ambiguous_state_tracking", "low_tracking_overlap")
+
+    # Single supplied state energy has no adjacent neighbor gap.
+    single_state = evaluate_quantum_fallback(
+        omni,
+        policy=policy,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=[2.40],
+        target_root_index=0,
+    )
+    assert single_state.use_quantum_fallback is False
+    assert single_state.min_adjacent_gap_ev is None
+
+
+def test_mlx_single_conversion_handoff_and_precision_constants():
+    assert math.isclose(HARTREE_TO_EV, 27.211386245988, rel_tol=0.0, abs_tol=0.0)
+    assert math.isclose(HARTREE_TO_MEV, 27.211386245988 * 1000.0, rel_tol=0.0, abs_tol=1e-12)
+    for forbidden in ("torch", "fairchem", "pyscf"):
+        assert forbidden not in sys.modules
+
+    spec = CANONICAL_CANDIDATE_SPECS["omni_p3x"]
+    ref = PanelGeometryCase(
+        case_id="mlx_case",
+        split="holdout",
+        variant_group="wt_7pnn",
+        charge=-1,
+        multiplicity=1,
+        ref_energy_ev=2.40,
+        ref_excitation_energies_ev=np.array([2.37, 2.43]),
+    )
+    mlx_pred = PanelPrediction(
+        case_id="mlx_case",
+        pred_energy_ev=mx.array(2.41, dtype=mx.float32),
+        pred_excitation_energies_ev=mx.array([2.42, 2.38], dtype=mx.float32),
+        state_overlap_matrix=mx.array([[0.05, 0.98], [0.97, 0.06]], dtype=mx.float32),
+        ensemble_energy_std_ev=mx.array(0.015, dtype=mx.float32),
+    )
+    assert isinstance(mlx_pred.pred_energy_ev, float)
+    assert mlx_pred.pred_excitation_energies_ev is not None
+    assert mlx_pred.pred_excitation_energies_ev.dtype == np.float64
+    with pytest.raises(ValueError, match="read-only"):
+        mlx_pred.pred_excitation_energies_ev[0] = 0.0
+    res = evaluate_candidate_panel(spec, [ref], [mlx_pred], observable="singlet_excitation")
+    assert res.holdout is not None
+    assert res.holdout.state_order_swaps == 1
+    assert res.holdout.excitation_mae_mev == pytest.approx(10.0, abs=1e-3)
+
+    # Confirm MLX inputs work in evaluate_quantum_fallback too.
+    fb = evaluate_quantum_fallback(
+        spec,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=mx.array([0.0, 2.40, 3.05], dtype=mx.float32),
+        target_root_index=1,
+        energy_std_ev=mx.array(0.02, dtype=mx.float32),
+        force_std_ev_ang=mx.array(0.04, dtype=mx.float32),
+        tracking_overlap=mx.array(0.96, dtype=mx.float32),
+    )
+    assert fb.use_quantum_fallback is False
+    assert fb.min_adjacent_gap_ev == pytest.approx(0.65, abs=1e-5)
+
+    # Verify each device-like array/scalar is converted at most once at the boundary.
+    e_proxy = _CountingArrayProxy(2.41)
+    exc_proxy = _CountingArrayProxy([2.42, 2.38])
+    ov_proxy = _CountingArrayProxy([[0.05, 0.98], [0.97, 0.06]])
+    std_proxy = _CountingArrayProxy(0.015)
+    proxy_pred = PanelPrediction(
+        case_id="mlx_case",
+        pred_energy_ev=e_proxy,  # type: ignore[arg-type]
+        pred_excitation_energies_ev=exc_proxy,  # type: ignore[arg-type]
+        state_overlap_matrix=ov_proxy,  # type: ignore[arg-type]
+        ensemble_energy_std_ev=std_proxy,  # type: ignore[arg-type]
+    )
+    evaluate_candidate_panel(spec, [ref], [proxy_pred], observable="singlet_excitation")
+    assert e_proxy.array_calls == 1
+    assert exc_proxy.array_calls == 1
+    assert ov_proxy.array_calls == 1
+    assert std_proxy.array_calls == 1
+
+    fb_states = _CountingArrayProxy([0.0, 2.40, 3.05])
+    fb_std = _CountingArrayProxy(0.02)
+    fb_fstd = _CountingArrayProxy(0.04)
+    fb_ov = _CountingArrayProxy(0.96)
+    evaluate_quantum_fallback(
+        spec,
+        observable="singlet_excitation",
+        charge=-1,
+        multiplicity=1,
+        predicted_state_energies_ev=fb_states,  # type: ignore[arg-type]
+        target_root_index=1,
+        energy_std_ev=fb_std,  # type: ignore[arg-type]
+        force_std_ev_ang=fb_fstd,  # type: ignore[arg-type]
+        tracking_overlap=fb_ov,  # type: ignore[arg-type]
+    )
+    assert fb_states.array_calls == 1
+    assert fb_std.array_calls == 1
+    assert fb_fstd.array_calls == 1
+    assert fb_ov.array_calls == 1
+
+
+@pytest.mark.parametrize(
+    "bad_call",
+    [
+        lambda: ModelDomainSpec(
+            model_name=" ",
+            supported_observables=frozenset({"ground_energy_forces"}),
+            allowed_charges=None,
+            allowed_multiplicities=None,
+            supports_electrostatic_embedding=False,
+            identifies_excited_roots_beyond_multiplicity=False,
+        ),
+        lambda: check_model_applicability(
+            CANONICAL_CANDIDATE_SPECS["omni_p3x"],
+            observable="unknown_obs",  # type: ignore[arg-type]
+            charge=0,
+            multiplicity=1,
+        ),
+        lambda: check_model_applicability(
+            CANONICAL_CANDIDATE_SPECS["omni_p3x"],
+            observable="singlet_excitation",
+            charge=True,  # type: ignore[arg-type]
+            multiplicity=1,
+        ),
+        lambda: check_model_applicability(
+            CANONICAL_CANDIDATE_SPECS["omni_p3x"],
+            observable="singlet_excitation",
+            charge=0,
+            multiplicity=0,
+        ),
+        lambda: compute_weighted_block_stats([], [], block_size=1),
+        lambda: compute_weighted_block_stats([1.0, 2.0], [1.0, 0.0], block_size=1),
+        lambda: compute_weighted_block_stats([1.0, 2.0], [1.0, 1.0], block_size=0),
+        lambda: PanelGeometryCase(
+            case_id="bad_wt",
+            split="holdout",
+            variant_group="wt",
+            weight=-1.0,
+        ),
+        lambda: PanelPrediction(
+            case_id="bad_ov",
+            state_overlap_matrix=np.array([[1.2, 0.0], [0.0, 0.9]]),
+        ),
+        lambda: evaluate_quantum_fallback(
+            CANONICAL_CANDIDATE_SPECS["omni_p3x"],
+            observable="singlet_excitation",
+            charge=-1,
+            multiplicity=1,
+            predicted_state_energies_ev=[2.4, 3.0],
+            target_root_index=5,
+        ),
+        lambda: evaluate_quantum_fallback(
+            CANONICAL_CANDIDATE_SPECS["omni_p3x"],
+            observable="singlet_excitation",
+            charge=-1,
+            multiplicity=1,
+            tracking_overlap=1.5,
+        ),
+    ],
+)
+def test_malformed_inputs_fail_closed(bad_call):
+    with pytest.raises(ValueError):
+        bad_call()
