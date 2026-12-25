@@ -1,10 +1,14 @@
-"""Second-order minimization of the RI-ROHF energy over orbital rotations, in float64 on the CPU."""
+"""Second-order RI-ROHF minimization and curvature screening over orbital rotations.
+
+Everything here runs in float64 on the CPU.
+"""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import scipy.linalg
@@ -19,6 +23,10 @@ _RELATIVE_CURVATURE_TOL = 1e-10
 # Rounding in the total energy hides smaller changes. The energy of one determinant scatters by
 # 6e-12 Ha at 11,000 Ha. A much larger limit makes the minimizer cycle near convergence.
 _ENERGY_NOISE_HA = 1e-11
+_CURVATURE_TOL_HA = 1e-4
+_SCREEN_RESIDUAL_HA = 1e-4
+_SCREEN_DIAGONAL_FLOOR_HA = 0.1
+_MAX_SCREEN_PRODUCTS = 60
 
 
 @dataclass(frozen=True)
@@ -50,6 +58,26 @@ class ROHFPoint:
     e_elec: float
     e_tot: float
     energy_error: float = 0.0
+
+
+@dataclass(frozen=True)
+class CurvatureScreen:
+    """Outcome of `screen_curvature`.
+
+    Attributes:
+        status: ``"unstable"`` if a negative curvature was found, ``"marginal"`` if the
+            lowest value found is within 1e-4 Ha of zero, otherwise
+            ``"no_instability_found"``.
+        curvature: Lowest value found in Hartree. It is an upper bound on the lowest
+            Hessian eigenvalue.
+        mode: Unit rotation vector of that value when ``status`` is ``"unstable"``.
+        n_products: Number of Hessian products.
+    """
+
+    status: Literal["unstable", "marginal", "no_instability_found"]
+    curvature: float
+    mode: np.ndarray | None
+    n_products: int
 
 
 def rotation_pairs(n_mo: int, n_closed: int, n_alpha: int) -> tuple[np.ndarray, np.ndarray]:
@@ -102,24 +130,30 @@ def _exchange_response(
 
 
 def build_rohf_hessian_product(
-    point: ROHFPoint, b_tensor: np.ndarray, n_closed: int, n_alpha: int
+    c_mo: np.ndarray,
+    f_alpha: np.ndarray,
+    f_beta: np.ndarray,
+    gradient: np.ndarray,
+    b_tensor: np.ndarray,
+    n_closed: int,
+    n_alpha: int,
 ) -> Callable[[np.ndarray], np.ndarray]:
-    """Return the product with the second derivative of the energy at ``point``.
+    """Return the product with the second derivative of the energy at ``c_mo``.
 
-    The Hessian is that of ``E(mo_coeff @ expm(K))`` at ``K = 0``, over `rotation_pairs`. It
+    The Fock matrices and the gradient must belong to these orbitals, as in `ROHFPoint`. The
+    Hessian is that of ``E(c_mo @ expm(K))`` at ``K = 0``, over `rotation_pairs`. It
     is symmetric at any orbitals. The derivative of the gradient along a rotation is
     symmetric only at a stationary point, so its antisymmetric part is removed.
     """
 
     n_aux, n_ao, _ = b_tensor.shape
-    c_mo = point.mo_coeff
     n_mo = c_mo.shape[1]
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     c_occ = np.ascontiguousarray(c_mo[:, :n_alpha])
     pairs = rotation_pairs(n_mo, n_closed, n_alpha)
     orbitals = np.arange(n_mo)
     focks_and_weights = []
-    for fock, n_occ in ((point.f_alpha, n_alpha), (point.f_beta, n_closed)):
+    for fock, n_occ in ((f_alpha, n_alpha), (f_beta, n_closed)):
         occ = (orbitals < n_occ).astype(np.float64)
         focks_and_weights.append((c_mo.T @ fock @ c_mo, 2.0 * (occ[None, :] - occ[:, None])))
 
@@ -129,7 +163,7 @@ def build_rohf_hessian_product(
         d_half = dc_occ @ c_occ.T + dc_occ[:, :n_closed] @ c_occ[:, :n_closed].T
         coulomb = ((b_flat @ (d_half + d_half.T).ravel()) @ b_flat).reshape(n_ao, n_ao)
         exchange = _exchange_response(b_tensor, c_occ, dc_occ, n_closed)
-        out = 0.5 * (k_mat @ point.gradient - point.gradient @ k_mat)
+        out = 0.5 * (k_mat @ gradient - gradient @ k_mat)
         for (fock_mo, weight), k_spin in zip(focks_and_weights, exchange, strict=True):
             response = c_mo.T @ (coulomb - k_spin) @ c_mo
             out += weight * (fock_mo @ k_mat - k_mat @ fock_mo + response)
@@ -138,17 +172,89 @@ def build_rohf_hessian_product(
     return product
 
 
-def _orbital_energy_differences(point: ROHFPoint, n_closed: int, n_alpha: int) -> np.ndarray:
+def orbital_energy_differences(
+    c_mo: np.ndarray, f_alpha: np.ndarray, f_beta: np.ndarray, n_closed: int, n_alpha: int
+) -> np.ndarray:
     """Return the diagonal of the Hessian without its two-electron response."""
 
-    c_mo = point.mo_coeff
     rows, cols = rotation_pairs(c_mo.shape[1], n_closed, n_alpha)
     out = np.zeros(rows.size, dtype=np.float64)
-    for fock, n_occ in ((point.f_alpha, n_alpha), (point.f_beta, n_closed)):
+    for fock, n_occ in ((f_alpha, n_alpha), (f_beta, n_closed)):
         diag = np.einsum("pi,pq,qi->i", c_mo, fock, c_mo, optimize=True)
         crosses = (rows < n_occ) & (cols >= n_occ)
         out += 2.0 * (diag[cols] - diag[rows]) * crosses
     return out
+
+
+def _quadratic_model(
+    point: ROHFPoint, b_tensor: np.ndarray, n_closed: int, n_alpha: int
+) -> tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]:
+    """Return the Hessian product at ``point`` and its approximate diagonal."""
+
+    orbitals = (point.mo_coeff, point.f_alpha, point.f_beta)
+    return (
+        build_rohf_hessian_product(*orbitals, point.gradient, b_tensor, n_closed, n_alpha),
+        orbital_energy_differences(*orbitals, n_closed, n_alpha),
+    )
+
+
+def screen_curvature(
+    point: ROHFPoint, b_tensor: np.ndarray, n_closed: int, n_alpha: int, *, refine_mode: bool
+) -> CurvatureScreen:
+    """Search briefly for a rotation along which the energy falls.
+
+    This is a Davidson search for one root over all three rotation blocks. Its values are
+    upper bounds on the lowest Hessian eigenvalue, so one value below -1e-4 Ha proves a
+    saddle point. A search that ends without one proves nothing.
+
+    Args:
+        point: Stationary state to examine.
+        b_tensor: RI three-center tensor ``(n_aux, n_ao, n_ao)``.
+        n_closed: Number of closed orbitals.
+        n_alpha: Number of closed and open orbitals.
+        refine_mode: Continue after the first negative value until the residual of the mode
+            is a tenth of its curvature. Use this to follow the mode.
+    """
+
+    product, diagonal = _quadratic_model(point, b_tensor, n_closed, n_alpha)
+    n_dim = diagonal.size
+    if n_dim == 0:
+        return CurvatureScreen("no_instability_found", math.inf, None, 0)
+    basis = np.zeros((0, n_dim), dtype=np.float64)
+    images = np.zeros((0, n_dim), dtype=np.float64)
+    # A random start has a part along every mode. A start built from the orbitals could share
+    # their symmetry and miss the modes that break it.
+    trial = np.random.default_rng(0).standard_normal(n_dim)
+    trial /= np.maximum(diagonal, _SCREEN_DIAGONAL_FLOOR_HA)
+    curvature, mode = math.inf, trial
+    for _ in range(min(n_dim, _MAX_SCREEN_PRODUCTS)):
+        for _ in range(2):
+            trial = trial - (basis @ trial) @ basis
+        norm = float(np.linalg.norm(trial))
+        if norm < 1e-10:
+            break
+        trial = trial / norm
+        basis = np.vstack((basis, trial))
+        images = np.vstack((images, product(trial)))
+        projected = basis @ images.T
+        values, vectors = scipy.linalg.eigh(0.5 * (projected + projected.T))
+        curvature = float(values[0])
+        mode = vectors[:, 0] @ basis
+        residual = vectors[:, 0] @ images - curvature * mode
+        size = float(np.linalg.norm(residual))
+        if curvature < -_CURVATURE_TOL_HA:
+            if not refine_mode or size < 0.1 * abs(curvature):
+                break
+        elif size <= min(_SCREEN_RESIDUAL_HA, curvature + _CURVATURE_TOL_HA):
+            break
+        scale = diagonal - curvature
+        small = np.abs(scale) < _SCREEN_DIAGONAL_FLOOR_HA
+        trial = residual / np.where(small, _SCREEN_DIAGONAL_FLOOR_HA, scale)
+    n_products = basis.shape[0]
+    if curvature < -_CURVATURE_TOL_HA:
+        return CurvatureScreen("unstable", curvature, mode / np.linalg.norm(mode), n_products)
+    status = "marginal" if curvature <= _CURVATURE_TOL_HA else "no_instability_found"
+    return CurvatureScreen(status, curvature, None, n_products)
 
 
 def _trust_region_step(
@@ -232,12 +338,9 @@ def minimize_rohf_energy(
     while point.max_err > grad_tol and n_evaluations < max_evaluations:
         gradient = point.gradient[pairs]
         if model is None:
-            diagonal = np.abs(_orbital_energy_differences(point, n_closed, n_alpha))
-            model = (
-                build_rohf_hessian_product(point, b_tensor, n_closed, n_alpha),
-                np.maximum(diagonal, _PRECONDITIONER_FLOOR_HA),
-            )
-        step, predicted = _trust_region_step(*model[:1], gradient, model[1], radius)
+            product, diagonal = _quadratic_model(point, b_tensor, n_closed, n_alpha)
+            model = (product, np.maximum(np.abs(diagonal), _PRECONDITIONER_FLOOR_HA))
+        step, predicted = _trust_region_step(model[0], gradient, model[1], radius)
         trial = evaluate(point.u_orth @ scipy.linalg.expm(rotation_matrix(step, pairs, n_mo)))
         n_evaluations += 1
         # A rejected step can be much shorter than the radius. Shrinking the radius alone would

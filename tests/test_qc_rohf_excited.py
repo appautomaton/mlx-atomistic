@@ -881,9 +881,12 @@ def test_rocis_backend_fallback_immutability_and_validation(
     o2 = _make_system(_O2_ANGSTROM, spin=2)
     orb_basis = load_basis(o2, "sto-3g")
     ri_o2 = build_ri_integrals(o2, orb_basis, aux_basis="def2-svp-jkfit")
-    rohf_o2 = run_rohf(ri_o2, spin=2, config=_TIGHT_ROHF_CFG)
+    rohf_o2 = run_rohf(ri_o2, spin=2, config=replace(_TIGHT_ROHF_CFG, stability="off"))
+    rohf_o2 = replace(rohf_o2, stability="unstable")
 
     res_cpu = run_ri_rocis(rohf_o2, ri_o2, basis=orb_basis, n_roots=3, backend="cpu")
+    assert res_cpu.reference_stability == rohf_o2.stability == "unstable"
+    assert res_cpu != replace(res_cpu, reference_stability="not_checked")
 
     # Simulate host without Metal: explicit mlx_fp32 falls back cleanly to cpu.
     monkeypatch.setattr(_rohf_excited_mod.mx.metal, "is_available", lambda: False)

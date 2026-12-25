@@ -29,7 +29,7 @@ from mlx_atomistic.qc.photophysics import (
     ProtocolSpectrumSummary,
     evaluate_spectrum_at_protocol,
 )
-from mlx_atomistic.qc.rohf import ROHFResult
+from mlx_atomistic.qc.rohf import ROHFResult, ROHFStability, _require_stability
 from mlx_atomistic.qc.stability import (
     SpinPurityGateResult,
     evaluate_spin_contamination_gate,
@@ -236,6 +236,9 @@ class ROCISResult:
             returned roots.
         backend_used: Concrete execution backend used (``"cpu"`` or
             ``"mlx_fp32"``).
+        reference_stability: ``ROHFResult.stability`` of the reference. States
+            built on an ``"unstable"`` reference belong to a saddle point. Any
+            other value does not prove that the reference is the lowest state.
     """
 
     ground_energy: float
@@ -258,6 +261,7 @@ class ROCISResult:
     iterations: int
     max_residual: float
     backend_used: ROCISBackend = "cpu"
+    reference_stability: ROHFStability = "not_checked"
 
     def __post_init__(self) -> None:
         e0 = _require_finite_real_scalar(self.ground_energy, "ground_energy")
@@ -339,6 +343,7 @@ class ROCISResult:
         iterations = _require_nonneg_int(self.iterations, "iterations")
         max_residual = _require_nonneg_float(self.max_residual, "max_residual")
         backend_used = _validate_rocis_backend(self.backend_used)
+        _require_stability(self.reference_stability, "reference_stability")
 
         object.__setattr__(self, "ground_energy", e0)
         object.__setattr__(self, "excitation_energies", e_ha)
@@ -384,6 +389,7 @@ class ROCISResult:
             and self.iterations == other.iterations
             and self.max_residual == other.max_residual
             and self.backend_used == other.backend_used
+            and self.reference_stability == other.reference_stability
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.total_energies, other.total_energies)
@@ -1809,6 +1815,7 @@ def run_ri_rocis(
         iterations=iters,
         max_residual=max_res,
         backend_used=resolved_backend,
+        reference_stability=rohf_result.stability,
     )
 
 

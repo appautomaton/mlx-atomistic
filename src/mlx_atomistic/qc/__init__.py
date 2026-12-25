@@ -302,6 +302,7 @@ if TYPE_CHECKING:
         ROHFConfig,
         ROHFResolvedBackend,
         ROHFResult,
+        ROHFStability,
         run_ri_rohf,
         run_rohf,
     )
@@ -333,10 +334,12 @@ if TYPE_CHECKING:
         StabilityChannel,
         StabilityReferenceKind,
         analyze_rhf_stability,
+        analyze_rohf_stability,
         analyze_uhf_stability,
         build_rhf_stability_hvp,
         build_uhf_stability_hvp,
         evaluate_spin_contamination_gate,
+        rotate_rohf_orbitals,
         rotate_uhf_orbitals,
     )
     from mlx_atomistic.qc.state_tracking import (
@@ -496,6 +499,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ROHFConfig": ("mlx_atomistic.qc.rohf", "ROHFConfig"),
     "ROHFResolvedBackend": ("mlx_atomistic.qc.rohf", "ROHFResolvedBackend"),
     "ROHFResult": ("mlx_atomistic.qc.rohf", "ROHFResult"),
+    "ROHFStability": ("mlx_atomistic.qc.rohf", "ROHFStability"),
     "RateParameterEntry": ("mlx_atomistic.qc.prediction_protocol", "RateParameterEntry"),
     "ReplicaDecorrelationInfo": (
         "mlx_atomistic.qc.ensemble_spectroscopy",
@@ -556,6 +560,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "align_overlap_signs": ("mlx_atomistic.qc.nonadiabatic", "align_overlap_signs"),
     "analyze_rhf_stability": ("mlx_atomistic.qc.stability", "analyze_rhf_stability"),
+    "analyze_rohf_stability": ("mlx_atomistic.qc.stability", "analyze_rohf_stability"),
     "analyze_uhf_stability": ("mlx_atomistic.qc.stability", "analyze_uhf_stability"),
     "available_basis_sets": ("mlx_atomistic.qc.basis", "available_basis_sets"),
     "bragg_slater_radius_bohr": ("mlx_atomistic.qc.mol_grids", "bragg_slater_radius_bohr"),
@@ -770,6 +775,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "ri_uhf_gradient": ("mlx_atomistic.qc.grad", "ri_uhf_gradient"),
     "ri_uks_gradient": ("mlx_atomistic.qc.mol_ks_grad", "ri_uks_gradient"),
     "ri_ump2_gradient": ("mlx_atomistic.qc.grad", "ri_ump2_gradient"),
+    "rotate_rohf_orbitals": ("mlx_atomistic.qc.stability", "rotate_rohf_orbitals"),
     "rotate_uhf_orbitals": ("mlx_atomistic.qc.stability", "rotate_uhf_orbitals"),
     "run_polarizable_ri_rhf": (
         "mlx_atomistic.qc.polarizable_embedding",
@@ -953,6 +959,7 @@ __all__ = [
     "ROHFConfig",
     "ROHFResolvedBackend",
     "ROHFResult",
+    "ROHFStability",
     "RateParameterEntry",
     "ReplicaDecorrelationInfo",
     "ReplicaTrajectorySlice",
@@ -998,6 +1005,7 @@ __all__ = [
     "WeightedClusterResult",
     "align_overlap_signs",
     "analyze_rhf_stability",
+    "analyze_rohf_stability",
     "analyze_uhf_stability",
     "available_basis_sets",
     "bragg_slater_radius_bohr",
@@ -1101,6 +1109,7 @@ __all__ = [
     "ri_uhf_gradient",
     "ri_uks_gradient",
     "ri_ump2_gradient",
+    "rotate_rohf_orbitals",
     "rotate_uhf_orbitals",
     "run_polarizable_ri_rhf",
     "run_rhf",

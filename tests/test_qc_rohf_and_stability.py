@@ -12,6 +12,7 @@ import pytest
 import scipy.linalg
 
 import mlx_atomistic.qc._dispatch as _dispatch_mod
+import mlx_atomistic.qc._rohf_newton as _newton_mod
 import mlx_atomistic.qc.rohf as _rohf_mod
 import mlx_atomistic.qc.stability as _stability_mod
 from mlx_atomistic.qc import (
@@ -33,16 +34,19 @@ from mlx_atomistic.qc._rohf_newton import (
     minimize_rohf_energy,
     rotation_matrix,
     rotation_pairs,
+    screen_curvature,
 )
 from mlx_atomistic.qc.rohf import ROHFConfig, ROHFResult, run_ri_rohf, run_rohf
 from mlx_atomistic.qc.stability import (
     OrbitalStabilityResult,
     SpinPurityGateResult,
     analyze_rhf_stability,
+    analyze_rohf_stability,
     analyze_uhf_stability,
     build_rhf_stability_hvp,
     build_uhf_stability_hvp,
     evaluate_spin_contamination_gate,
+    rotate_rohf_orbitals,
     rotate_uhf_orbitals,
 )
 
@@ -910,30 +914,37 @@ def _ion_pair(halogen: str, basis: str) -> tuple[MolecularSystem, RIIntegrals]:
     return system, build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
 
 
-def _fluorine_anion_saddle(grad_tol: float = 1e-8) -> tuple[RIIntegrals, ROHFResult]:
-    """Return F2- with the hole in the highest sigma orbital, a saddle point 0.16 Ha too high.
+def _saddle_point(ri: RIIntegrals, spin: int, grad_tol: float = 1e-8) -> ROHFResult:
+    """Return the state in which the highest closed orbital and an open one trade places.
 
-    Its levels overlap, so a retry would leave it. The start is the minimum with two orbitals
-    exchanged. The default guess is not used, because its choice among equal levels depends on
-    the linear algebra library.
+    The start is the lower state with these orbitals exchanged. The default guess is not used,
+    because its choice among equal levels depends on the linear algebra library.
     """
 
-    f2 = _make_system([("F", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 1.95))], charge=-1, spin=1)
-    ri = build_ri_integrals(f2, "sto-3g", aux_basis="def2-svp-jkfit")
-    minimum = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
-    assert abs(minimum.total_energy + 195.671447) < 1e-6
-    order = np.arange(minimum.n_mo)
-    order[[8, 9]] = order[[9, 8]]
+    lower = run_rohf(ri, spin=spin, config=ROHFConfig(backend="cpu", stability="follow"))
+    order = np.arange(lower.n_mo)
+    order[[lower.n_closed - 1, lower.n_closed]] = [lower.n_closed, lower.n_closed - 1]
+    # The shift holds the orbitals close to the start, and there is no retry.
+    config = ROHFConfig(backend="cpu", level_shift=1.0, grad_tol=grad_tol, stability="off")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(_rohf_mod, "_is_order_ascending", lambda *_: True)
         saddle = run_rohf(
             ri,
-            spin=1,
-            # The shift holds the orbitals close to the start.
-            config=ROHFConfig(backend="cpu", level_shift=1.0, grad_tol=grad_tol),
-            initial_mo_coefficients=minimum.mo_coefficients[:, order],
+            spin=spin,
+            config=config,
+            initial_mo_coefficients=lower.mo_coefficients[:, order],
         )
-    assert saddle.converged and abs(saddle.total_energy + 195.515299) < 1e-5
+    assert saddle.converged and saddle.total_energy > lower.total_energy + 0.01
+    return saddle
+
+
+def _fluorine_anion_saddle(grad_tol: float = 1e-8) -> tuple[RIIntegrals, ROHFResult]:
+    """Return a saddle point of F2- with overlapping levels, which a retry would leave."""
+
+    f2 = _make_system([("F", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 1.95))], charge=-1, spin=1)
+    ri = build_ri_integrals(f2, "sto-3g", aux_basis="def2-svp-jkfit")
+    saddle = _saddle_point(ri, 1, grad_tol)
+    assert abs(saddle.total_energy + 195.515299) < 1e-5
     assert saddle.orbital_energies[saddle.n_closed] < saddle.orbital_energies[saddle.n_closed - 1]
     return ri, saddle
 
@@ -1316,12 +1327,15 @@ def test_rohf_fp32_keeps_a_supplied_saddle_point(monkeypatch: pytest.MonkeyPatch
 
     ri, saddle = _fluorine_anion_saddle()
     builder = _emulate_fp32_route(monkeypatch)
-    kept = run_rohf(
-        ri,
-        spin=1,
-        config=ROHFConfig(backend="mlx_fp32"),
-        initial_mo_coefficients=saddle.mo_coefficients,
-    )
+    with pytest.warns(RuntimeWarning, match="saddle point") as record:
+        kept = run_rohf(
+            ri,
+            spin=1,
+            config=ROHFConfig(backend="mlx_fp32", stability="follow"),
+            initial_mo_coefficients=saddle.mo_coefficients,
+        )
+    assert "max_iterations" not in str(record[0].message)
+    assert (kept.stability, kept.stability_moves) == ("unstable", 0)
     assert kept.converged and kept.iterations == 1 and builder.n_builds == 0
     assert abs(kept.total_energy - saddle.total_energy) < 1e-11
 
@@ -1366,7 +1380,15 @@ def test_rohf_minimizer_alone_and_its_hessian(
     assert np.max(np.abs(point.gradient)) > 1e-2
     n_mo = result.n_mo
     pairs = rotation_pairs(n_mo, result.n_closed, result.n_alpha)
-    product = build_rohf_hessian_product(point, ri.b_tensor, result.n_closed, result.n_alpha)
+    product = build_rohf_hessian_product(
+        point.mo_coeff,
+        point.f_alpha,
+        point.f_beta,
+        point.gradient,
+        ri.b_tensor,
+        result.n_closed,
+        result.n_alpha,
+    )
     x, y = np.random.default_rng(3).standard_normal((2, pairs[0].size))
     x, y = x / np.linalg.norm(x), y / np.linalg.norm(y)
     assert abs(float(y @ product(x)) - float(x @ product(y))) < 1e-12
@@ -1413,6 +1435,374 @@ def test_rohf_dispatch_ignores_the_deprecated_thresholds(monkeypatch: pytest.Mon
         config = ROHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-7)
     run_rohf(ri, spin=1, config=config)
     assert seen == [(1e-10, 1e-8, 1e-7)]
+
+
+def _h2o_cation() -> MolecularSystem:
+    return _make_system(
+        [("O", (0.0, 0.0, 0.0)), ("H", (0.79, 0.61, 0.0)), ("H", (-0.79, 0.61, 0.0))],
+        charge=1,
+        spin=1,
+    )
+
+
+def _nh2() -> MolecularSystem:
+    return _make_system(
+        [("N", (0.0, 0.0, 0.0)), ("H", (0.8, 0.6, 0.0)), ("H", (-0.8, 0.6, 0.0))], spin=1
+    )
+
+
+def _n2_triplet() -> MolecularSystem:
+    return _make_system([("N", (0.0, 0.0, 0.0)), ("N", (0.0, 0.0, 1.25))], spin=2)
+
+
+def _dense_hessian(product, n_dim: int, *, tol: float = 1e-10) -> np.ndarray:
+    dense = np.array([product(unit) for unit in np.eye(n_dim)])
+    np.testing.assert_allclose(dense, dense.T, rtol=0.0, atol=tol)
+    return 0.5 * (dense + dense.T)
+
+
+def _result_hessian(result: ROHFResult, integrals: RIIntegrals) -> np.ndarray:
+    """Return the dense Hessian at a stationary state, leaving out the tiny gradient."""
+
+    pairs = rotation_pairs(result.n_mo, result.n_closed, result.n_alpha)
+    product = build_rohf_hessian_product(
+        result.mo_coefficients,
+        result.fock_alpha,
+        result.fock_beta,
+        np.zeros((result.n_mo, result.n_mo)),
+        integrals.b_tensor,
+        result.n_closed,
+        result.n_alpha,
+    )
+    return _dense_hessian(product, pairs[0].size, tol=1e-7)
+
+
+@pytest.mark.parametrize(
+    ("make_system", "basis", "gain"),
+    [
+        (_h2o_cation, "def2-svp", 0.078661),
+        (_nh2, "sto-3g", 0.086917),
+        (_n2_triplet, "def2-svp", 0.042541),
+    ],
+)
+def test_rohf_reports_a_saddle_point_and_follows_it_on_request(
+    make_system, basis: str, gain: float
+) -> None:
+    """Verify check keeps the state, and follow reaches one without a negative curvature."""
+
+    system = make_system()
+    ri = build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
+    near_saddle = _saddle_point(ri, system.spin, grad_tol=1e-4).mo_coefficients
+
+    def run(stability: str, start: np.ndarray = near_saddle) -> ROHFResult:
+        config = ROHFConfig(backend="cpu", stability=stability)  # type: ignore[arg-type]
+        return run_rohf(ri, spin=system.spin, config=config, initial_mo_coefficients=start)
+
+    off = run("off")
+    assert off.iterations > 1
+    assert (off.stability, off.lowest_curvature, off.stability_moves) == ("not_checked", None, 0)
+    with pytest.warns(RuntimeWarning, match="saddle point.*stability='follow'"):
+        checked = run("check")
+    assert checked.converged and checked.stability == "unstable"
+    assert replace(checked, stability="not_checked", lowest_curvature=None) == off
+    for change in ({"stability": "marginal"}, {"lowest_curvature": 1.0}, {"stability_moves": 1}):
+        assert replace(off, **change) != off
+    lowest = np.linalg.eigvalsh(_result_hessian(checked, ri))[0]
+    assert lowest <= checked.lowest_curvature < -1e-4
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        lower = run("follow")
+    assert lower.converged and lower.stability_moves == 1
+    assert lower.stability in ("marginal", "no_instability_found")
+    assert lower.iterations > checked.iterations
+    assert abs(checked.total_energy - lower.total_energy - gain) < 1e-6
+    assert np.linalg.eigvalsh(_result_hessian(lower, ri))[0] > -1e-4
+    _assert_result_describes_one_state(lower, ri)
+
+    # The caller chose this saddle point, so even follow keeps it.
+    with pytest.warns(RuntimeWarning, match="saddle point"):
+        kept = run("follow", checked.mo_coefficients)
+    assert (kept.stability, kept.stability_moves, kept.iterations) == ("unstable", 0, 1)
+    assert abs(kept.total_energy - checked.total_energy) < 1e-11
+
+
+def test_rohf_follow_repairs_the_level_shifted_o2_run() -> None:
+    """Verify the run that once stopped 0.26 Ha too high reaches the lowest known state."""
+
+    oxygen = _make_system(_O2_ANGSTROM, spin=2)
+    ri = build_ri_integrals(oxygen, "sto-3g", aux_basis="def2-svp-jkfit")
+    config = ROHFConfig(backend="cpu", level_shift=0.3, damping=0.2, stability="follow")
+    result = run_rohf(ri, spin=2, config=config)
+    assert result.converged and result.stability != "unstable"
+    assert abs(result.total_energy + 147.633636) < 1e-6
+
+
+def test_rohf_follow_without_iterations_left_reports_the_saddle_point() -> None:
+    """Verify follow respects max_iterations and still says that the state is unstable."""
+
+    ri = build_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
+    start = _saddle_point(ri, 1, grad_tol=1e-4).mo_coefficients
+    config = ROHFConfig(backend="cpu", stability="off")
+    used = run_rohf(ri, spin=1, config=config, initial_mo_coefficients=start)
+    for spare in (0, 4):
+        config = ROHFConfig(
+            backend="cpu", stability="follow", max_iterations=used.iterations + spare
+        )
+        with pytest.warns(RuntimeWarning, match="larger max_iterations may help") as record:
+            result = run_rohf(ri, spin=1, config=config, initial_mo_coefficients=start)
+        assert record[0].filename == __file__
+        assert result.converged and result.stability == "unstable"
+        assert result.stability_moves == 0 and result.iterations <= config.max_iterations
+        assert result.total_energy == used.total_energy
+
+
+def test_rohf_saddle_point_warning_names_the_line_that_called_run_ri_rohf() -> None:
+    """Verify the warning does not point into the library."""
+
+    start = _saddle_point(build_ri_integrals(_nh2(), "sto-3g"), 1).mo_coefficients
+    config = ROHFConfig(backend="cpu", grad_tol=1e-6)
+    with pytest.warns(RuntimeWarning, match="saddle point") as record:
+        run_ri_rohf(_nh2(), "sto-3g", config=config, initial_mo_coefficients=start)
+    assert [entry.filename for entry in record] == [__file__]
+
+
+def test_rohf_follow_tries_both_directions_along_a_refined_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify that the minimizer starts from the lower one of two displaced states."""
+
+    ri = build_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
+    near_saddle = _saddle_point(ri, 1, grad_tol=1e-4).mo_coefficients
+    energies, starts, refined = [], [], []
+    build = _rohf_mod._build_spin_focks_and_energy_cpu
+    minimize = _rohf_mod.minimize_rohf_energy
+    search = _rohf_mod.screen_curvature
+
+    def record_build(*args, **options):
+        out = build(*args, **options)
+        energies.append(out[3])
+        return out
+
+    def record_start(evaluate, start, *args, **options):
+        starts.append((start.e_tot, len(energies)))
+        return minimize(evaluate, start, *args, **options)
+
+    def record_search(*args, refine_mode: bool):
+        refined.append(refine_mode)
+        screen = search(*args, refine_mode=refine_mode)
+        if screen.mode is None:
+            return screen
+        # Tilt the mode, because by symmetry both directions would give the same energy.
+        tilt = np.random.default_rng(7).standard_normal(screen.mode.size)
+        mode = screen.mode + 0.1 * tilt / np.linalg.norm(tilt)
+        return replace(screen, mode=mode / np.linalg.norm(mode))
+
+    monkeypatch.setattr(_rohf_mod, "_build_spin_focks_and_energy_cpu", record_build)
+    monkeypatch.setattr(_rohf_mod, "minimize_rohf_energy", record_start)
+    monkeypatch.setattr(_rohf_mod, "screen_curvature", record_search)
+    config = ROHFConfig(backend="cpu", stability="follow")
+    lower = run_rohf(ri, spin=1, config=config, initial_mo_coefficients=near_saddle)
+    assert lower.converged and lower.stability_moves == 1
+    assert refined == [True, True]
+    assert len(energies) == lower.iterations
+    start, n_builds = starts[-1]
+    pair = energies[n_builds - 2 : n_builds]
+    assert abs(pair[0] - pair[1]) > 1e-5 and start == min(pair)
+
+    refined.clear()
+    with pytest.warns(RuntimeWarning, match="saddle point"):
+        run_rohf(
+            ri, spin=1, config=ROHFConfig(backend="cpu"), initial_mo_coefficients=near_saddle
+        )
+    assert refined == [False]
+
+
+def test_rohf_follow_stops_after_three_moves(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify the limit, with a search that never ends and a minimizer that always gains."""
+
+    ri = build_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
+    energies = []
+
+    def gain(evaluate, start, *args, **options):
+        base = energies[-1] if energies else start.e_tot
+        energies.append(base - 100.0)
+        return replace(start, e_tot=energies[-1], max_err=0.0), 1
+
+    def search(point, *args, **options):
+        n_modes = rotation_pairs(point.mo_coeff.shape[1], 4, 5)[0].size
+        return _newton_mod.CurvatureScreen("unstable", -1.0, np.eye(n_modes)[0], 1)
+
+    monkeypatch.setattr(_rohf_mod, "minimize_rohf_energy", gain)
+    monkeypatch.setattr(_rohf_mod, "screen_curvature", search)
+    with pytest.warns(RuntimeWarning, match="saddle point") as record:
+        result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", stability="follow"))
+    assert result.stability == "unstable" and result.stability_moves == 3
+    assert "max_iterations" not in str(record[0].message)
+
+
+@pytest.mark.parametrize(
+    ("lowest", "second", "seeds"), [(-1e-3, 5e-4, (13, 14, 21)), (-1.3e-4, -5e-5, (0, 3))]
+)
+def test_curvature_search_does_not_stop_on_the_second_lowest_mode(
+    lowest: float, second: float, seeds: tuple[int, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify matrices whose second mode looks converged before the lowest one appears."""
+
+    values = np.concatenate(([lowest, second], np.linspace(0.3, 3.0, 38)))
+    for seed in seeds:
+        vectors = np.linalg.qr(np.random.default_rng(seed).standard_normal((40, 40)))[0]
+        matrix = (vectors * values) @ vectors.T
+        model = (lambda x, matrix=matrix: matrix @ x, np.diag(matrix).copy())
+        monkeypatch.setattr(_newton_mod, "_quadratic_model", lambda *_, model=model: model)
+        screen = screen_curvature(None, None, 0, 0, refine_mode=False)  # type: ignore[arg-type]
+        assert screen.status == "unstable" and lowest - 1e-12 <= screen.curvature < -1e-4
+
+
+def test_curvature_search_breaks_the_symmetry_of_the_orbitals() -> None:
+    """Verify C2-, where a start from the smallest orbital gap misses the unstable mode."""
+
+    system = _make_system([("C", (0.0, 0.0, 0.0)), ("C", (0.0, 0.0, 1.27))], charge=-1, spin=1)
+    ri = build_ri_integrals(system, "sto-3g", aux_basis="def2-svp-jkfit")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
+    # The default guess decides which state this is, so compare with its own Hessian.
+    is_saddle = np.linalg.eigvalsh(_result_hessian(result, ri))[0] < -1e-3
+    assert (result.stability == "unstable") == is_saddle
+
+
+def test_rohf_curvature_check_does_not_warn_without_an_instability() -> None:
+    """Verify zero modes, missing rotations and unconverged runs give no warning."""
+
+    oxygen = [("O", (0.0, 0.0, 0.0))]
+    hydrogen = [("H", (0.0, 0.0, 0.0))]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for atoms, spin, status in (
+            (_OH_ANGSTROM, 1, "marginal"),
+            (oxygen, 2, "marginal"),
+            (_H2O_ANGSTROM, 0, "no_instability_found"),
+            (hydrogen, 1, "no_instability_found"),
+        ):
+            ri = build_ri_integrals(
+                _make_system(atoms, spin=spin), "sto-3g", aux_basis="def2-svp-jkfit"
+            )
+            result = run_rohf(ri, spin=spin, config=ROHFConfig(backend="cpu"))
+            assert result.stability == status
+            if atoms is hydrogen:
+                assert result.lowest_curvature is None
+            else:
+                limits = (-1e-4, 1e-4) if status == "marginal" else (0.1, 10.0)
+                assert limits[0] <= result.lowest_curvature <= limits[1]
+        _, ri = _ion_pair("F", "def2-svp")
+        result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", max_iterations=1))
+        assert not result.converged
+        assert (result.stability, result.lowest_curvature) == ("not_checked", None)
+    with pytest.raises(ValueError, match="stability must be"):
+        ROHFConfig(stability="always")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="stability must be one of"):
+        replace(result, stability="stable")  # type: ignore[arg-type]
+
+
+def test_rohf_curvature_screen_covers_closed_virtual_rotations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the screen finds an instability that does not involve the open shell."""
+
+    hydroxyl = _make_system(_OH_ANGSTROM, spin=1)
+    ri = build_ri_integrals(hydroxyl, "sto-3g", aux_basis="def2-svp-jkfit")
+    points = []
+    minimize = _rohf_mod.minimize_rohf_energy
+
+    def record(evaluate, u_orth, *args, **options):
+        points.append(evaluate)
+        return minimize(evaluate, u_orth, *args, **options)
+
+    monkeypatch.setattr(_rohf_mod, "_MAX_DIIS_ITERATIONS", 1)
+    monkeypatch.setattr(_rohf_mod, "minimize_rohf_energy", record)
+    result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", stability="off"))
+    # Put a closed orbital of the minimum into the virtual space.
+    s_val, s_vec = scipy.linalg.eigh(result.overlap_matrix)
+    order = np.arange(result.n_mo)
+    order[[2, -1]] = order[[-1, 2]]
+    u_orth = (s_vec * np.sqrt(s_val)).T @ result.mo_coefficients[:, order]
+    point = points[0](u_orth)
+    product = build_rohf_hessian_product(
+        point.mo_coeff,
+        point.f_alpha,
+        point.f_beta,
+        point.gradient,
+        ri.b_tensor,
+        result.n_closed,
+        result.n_alpha,
+    )
+    rows, cols = rotation_pairs(result.n_mo, result.n_closed, result.n_alpha)
+    values, vectors = np.linalg.eigh(_dense_hessian(product, rows.size))
+    closed_virtual = (rows < result.n_closed) & (cols >= result.n_alpha)
+    assert values[0] < -0.1 and np.sum(vectors[closed_virtual, 0] ** 2) > 0.9
+
+    screen = screen_curvature(
+        point, ri.b_tensor, result.n_closed, result.n_alpha, refine_mode=True
+    )
+    assert screen.status == "unstable"
+    assert values[0] - 1e-10 <= screen.curvature < -1e-4
+    image = product(screen.mode)
+    assert abs(float(screen.mode @ image) - screen.curvature) < 1e-10
+    assert np.linalg.norm(image - screen.curvature * screen.mode) < 0.1 * abs(screen.curvature)
+
+
+def test_rohf_stability_analysis_matches_dense_hessian_and_energy() -> None:
+    """Verify the full analysis at the O2 saddle point, which has two equal unstable modes."""
+
+    oxygen = _make_system(_O2_ANGSTROM, spin=2)
+    ri = build_ri_integrals(oxygen, "def2-svp", aux_basis="def2-svp-jkfit")
+    result = run_rohf(ri, spin=2, config=replace(_TIGHT_ROHF_CFG, stability="off"))
+    dense = _result_hessian(result, ri)
+    assert dense.shape[0] > 64
+    values, vectors = np.linalg.eigh(dense)
+    assert abs(values[0] - values[1]) < 1e-8 and values[2] > values[1] + 0.01
+
+    analysis = analyze_rohf_stability(result, ri)
+    assert (analysis.reference_kind, analysis.stability_channel) == ("rohf", "rohf_internal")
+    assert analysis.converged and not analysis.is_stable
+    np.testing.assert_allclose(analysis.lowest_eigenvalues, values[:3], rtol=0.0, atol=1e-8)
+    # Any combination of the two equal modes is a valid answer, so compare with their space.
+    mode = analysis.unstable_rotation_vector
+    assert abs(np.linalg.norm(vectors[:, :2].T @ mode) - 1.0) < 1e-6
+
+    # The Hessian stays symmetric for a loosely converged state, so the solver still converges.
+    config = ROHFConfig(backend="cpu", grad_tol=1e-3, stability="off")
+    loose = run_rohf(ri, spin=2, config=config)
+    assert loose.max_diis_error > 1e-6
+    loose_analysis = analyze_rohf_stability(loose, ri)
+    assert loose_analysis.converged and loose_analysis.max_residual < 1e-6
+
+    h = 0.02
+    energies = []
+    for step in (h, -h, 2.0 * h, -2.0 * h):
+        c_mo = rotate_rohf_orbitals(result, mode, step_size=step)
+        np.testing.assert_allclose(
+            c_mo.T @ ri.overlap @ c_mo, np.eye(result.n_mo), rtol=0.0, atol=1e-11
+        )
+        energies.append(
+            _eval_uhf_energy_from_orbitals(ri, c_mo, c_mo, result.n_alpha, result.n_beta)
+        )
+    second = 16.0 * sum(energies[:2]) - sum(energies[2:]) - 30.0 * result.total_energy
+    assert abs(second / (12.0 * h * h) - values[0]) < 1e-5
+
+    start = rotate_rohf_orbitals(result, mode, step_size=0.3)
+    lower = run_rohf(
+        ri, spin=2, config=ROHFConfig(backend="cpu"), initial_mo_coefficients=start
+    )
+    assert lower.converged and lower.total_energy < result.total_energy - 2e-4
+
+    with pytest.raises(ValueError, match="length 185"):
+        rotate_rohf_orbitals(result, np.ones(3))
+    with pytest.raises(ValueError, match="must be converged"):
+        analyze_rohf_stability(replace(result, converged=False), ri)
+    with pytest.raises(ValueError, match="must be an ROHFResult"):
+        analyze_rohf_stability(ri, ri)  # type: ignore[arg-type]
 
 
 @pytest.mark.gpu
@@ -1474,15 +1864,16 @@ def test_rohf_mlx_fp32_results_hold_in_float64() -> None:
     _assert_result_describes_one_state(gpu, ri)
     assert abs(gpu.total_energy - cpu.total_energy) < 1e-9
 
+    # A supplied saddle point is kept, even on request to follow it.
     ri, saddle = _fluorine_anion_saddle()
-    kept = run_rohf(
-        ri,
-        spin=1,
-        config=ROHFConfig(backend="mlx_fp32"),
-        initial_mo_coefficients=saddle.mo_coefficients,
-    )
-    assert kept.converged and kept.iterations == 1
-    assert abs(kept.total_energy - saddle.total_energy) < 1e-11
+    for grad_tol in (1e-8, 1e-6):
+        config = ROHFConfig(backend="mlx_fp32", grad_tol=grad_tol, stability="follow")
+        with pytest.warns(RuntimeWarning, match="saddle point"):
+            kept = run_rohf(
+                ri, spin=1, config=config, initial_mo_coefficients=saddle.mo_coefficients
+            )
+        assert (kept.stability, kept.stability_moves, kept.iterations) == ("unstable", 0, 1)
+        assert abs(kept.total_energy - saddle.total_energy) < 1e-11
 
 
 @pytest.mark.gpu
@@ -1501,3 +1892,26 @@ def test_rohf_gpu_backends_reach_the_cpu_state_after_stalls_and_retries(backend:
         assert gpu.converged and gpu.backend_used == backend
         assert gpu.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=1e-8)
         _assert_result_describes_one_state(gpu, ri)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["mlx_fp32", "ozaki"])
+def test_rohf_gpu_backends_report_and_follow_a_saddle_point(backend: str) -> None:
+    """Verify the curvature check and follow mode after GPU iterations match the CPU."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Apple Silicon Metal GPU unavailable")
+
+    ri = build_ri_integrals(_nh2(), "sto-3g", aux_basis="def2-svp-jkfit")
+    start = _saddle_point(ri, 1, grad_tol=1e-4).mo_coefficients
+    follow = ROHFConfig(backend="cpu", stability="follow")
+    cpu = run_rohf(ri, spin=1, config=follow, initial_mo_coefficients=start)
+    config = ROHFConfig(backend=backend, grad_tol=1e-6)  # type: ignore[arg-type]
+    with pytest.warns(RuntimeWarning, match="saddle point"):
+        checked = run_rohf(ri, spin=1, config=config, initial_mo_coefficients=start)
+    assert checked.converged and checked.stability == "unstable"
+    follow = replace(config, stability="follow")
+    lower = run_rohf(ri, spin=1, config=follow, initial_mo_coefficients=start)
+    assert lower.converged and lower.stability == cpu.stability == "no_instability_found"
+    assert lower.stability_moves == cpu.stability_moves == 1
+    assert lower.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=1e-8)
