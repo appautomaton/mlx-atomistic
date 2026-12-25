@@ -64,6 +64,14 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   `uv run --locked --isolated --only-group docs python scripts/gen_api_docs.py`
   before pushing doc or API changes.
 
+## Reporting progress
+
+Prioritize active goals, recent changes and blockers that affect current
+work. The MgO q10 60 Ha v5 precision investigation is a regression case.
+Discuss it when the user asks about it or a workload needs that numerical
+path. The wider GTH transferability boundary still applies to material
+claims. See [the cold-start check](docs/dft-gth-transferability.md#cold-start-metal-precision-check-at-60-ha).
+
 ## Worktrees and parallel work
 
 An editing worker finishes its assignment by reporting the changes it made, the

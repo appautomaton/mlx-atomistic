@@ -218,7 +218,10 @@ material workload was rerun merely to exercise these analysis contracts.
 
 ## Phase 7: Expand Pseudopotential Transferability
 
-Status: implementation complete; scientific exit blocked. The fail-closed
+The implementation is complete. The broad GTH claim remains unverified.
+The [60 Ha MgO precision investigation](./dft-gth-transferability.md#cold-start-metal-precision-check-at-60-ha)
+is closed as a regression case. Revisit it only for a workload that needs
+this path. The fail-closed
 matrix and efficient material decision policy are defined in
 [Periodic GTH Transferability](./dft-gth-transferability.md).
 
