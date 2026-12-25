@@ -464,6 +464,10 @@ def _orth_single_against(
     return None
 
 
+# Plain Krylov vectors that the missed-root check needs before it may certify.
+_ROOT_CHECK_KRYLOV_VECTORS = 20
+
+
 def _certify_orthogonal_complement(
     matvec: Callable[[np.ndarray], np.ndarray],
     diag: np.ndarray,
@@ -480,9 +484,13 @@ def _certify_orthogonal_complement(
 ) -> tuple[Literal["found", "certified", "unresolved"], np.ndarray, np.ndarray, int]:
     """Certify the orthogonal complement of converged Ritz vectors ``u_conv``.
 
-    Drives a full-reorthogonalization Lanczos search on
-    ``P_{U_conv^perp} A P_{U_conv^perp}`` seeded by a dense Gaussian vector
-    until one of three outcomes occurs: ``"found"`` (a lower Ritz root or
+    Searches ``P_{U_conv^perp} A P_{U_conv^perp}`` from a dense Gaussian vector.
+    Preconditioned residuals and plain Krylov vectors expand the subspace in
+    turn. The first kind converges quickly. The second kind also reaches roots
+    that live on high diagonals, which the preconditioner suppresses, so
+    ``_ROOT_CHECK_KRYLOV_VECTORS`` of them are required.
+
+    The search ends with one of three outcomes: ``"found"`` (a lower Ritz root or
     improved combined Ritz value is discovered), ``"certified"`` (the
     complement lowest eigenpair converges above ``theta_cut`` or the complement
     space is exhausted with verified symmetry), or ``"unresolved"`` (the step
@@ -582,13 +590,20 @@ def _certify_orthogonal_complement(
     if steps >= max_steps:
         return "unresolved", empty, empty, steps
 
-    # Preallocate Lanczos complement basis buffers and incremental projection.
+    # The spectrum spans tens of Hartree because of core excitations, so a plain
+    # Lanczos search needs hundreds of steps. Dividing the residual by this positive
+    # diagonal reaches the lowest root in tens of steps.
+    diag_shifted = diag - theta_cut
+    precond = np.maximum(diag_shifted, 1e-3 * max(float(np.max(np.abs(diag_shifted))), 1e-12))
+
+    # Preallocate complement basis buffers and incremental projection.
     max_u = min(rem_dim, max(64, min(256, max_steps + 1)))
     u_buf = np.empty((n_dim, max_u), dtype=np.float64)
     au_buf = np.empty((n_dim, max_u), dtype=np.float64)
     h_uu_raw = np.empty((max_u, max_u), dtype=np.float64)
     k_u = 0
     restarted = False
+    n_krylov = 1
 
     def _append_basis(vec: np.ndarray, avec: np.ndarray) -> None:
         nonlocal k_u
@@ -600,7 +615,7 @@ def _certify_orthogonal_complement(
         h_uu_raw[k_u, k_u] = float(np.dot(vec, avec))
         k_u += 1
 
-    # Seed pure Lanczos with a deterministic dense Gaussian vector in U_conv^perp.
+    # Seed the search with a deterministic dense Gaussian vector in U_conv^perp.
     rng = np.random.default_rng(0x5EEDDA71 + probe_round)
     u0 = _orth_single_against(u_conv, u_buf, 0, rng.standard_normal(n_dim))
     if u0 is None:
@@ -608,6 +623,7 @@ def _certify_orthogonal_complement(
     au0 = _apply_matvec(matvec, u0, n_dim)
     steps += 1
     _append_basis(u0, au0)
+    krylov_next = au0
 
     # Exact diagonal fast path: when A agrees with diag on dense random vectors
     # in U_conv^perp and every uncovered diagonal lies above theta_cut, certify.
@@ -664,19 +680,19 @@ def _certify_orthogonal_complement(
         res0_anti = 0.0
         if anti_tol_val is None:
             res0 = float(np.linalg.norm(r0_perp))
-            lanczos_conv = res0 <= cert_tol and (mu0 - res0) >= theta_cut - probe_tol
+            search_conv = res0 <= cert_tol and (mu0 - res0) >= theta_cut - probe_tol
         else:
             r0_orth = r0_perp - u_cur @ (u_cur.T @ r0_perp)
             res0_orth = float(np.linalg.norm(r0_orth))
             res0_anti = float(np.linalg.norm((h_cur - h_sym) @ y0))
-            lanczos_conv = (
+            search_conv = (
                 res0_orth <= cert_tol
                 and res0_anti <= anti_tol_val
                 and (mu0 - (res0_orth + res0_anti)) >= theta_cut - probe_tol
             )
 
         exhausted_space = (not restarted) and (k_u >= rem_dim)
-        if k_u <= 4 or (k_u % 8 == 0) or lanczos_conv or exhausted_space:
+        if k_u <= 4 or (k_u % 8 == 0) or search_conv or exhausted_space:
             comb_hit = _check_combined(u_cur, au_cur, h_cur)
             if comb_hit is not None:
                 return "found", comb_hit[0], comb_hit[1], steps
@@ -686,13 +702,24 @@ def _certify_orthogonal_complement(
                 return "unresolved", empty, empty, steps
             return "certified", empty, empty, steps
 
-        if lanczos_conv:
+        if search_conv and n_krylov >= _ROOT_CHECK_KRYLOV_VECTORS:
             return "certified", empty, empty, steps
 
         if steps >= max_steps:
             return "unresolved", empty, empty, steps
 
-        new_u = _orth_single_against(u_conv, u_buf, k_u, r0_perp)
+        new_u = None
+        is_krylov = False
+        if n_krylov < _ROOT_CHECK_KRYLOV_VECTORS and k_u % 2 == 0:
+            new_u = _orth_single_against(u_conv, u_buf, k_u, krylov_next)
+            is_krylov = new_u is not None
+            if not is_krylov:
+                # The next Krylov vector lies in the basis, so the chain adds nothing.
+                n_krylov = _ROOT_CHECK_KRYLOV_VECTORS
+        if new_u is None:
+            # In FP32 the in-basis part of the residual is only operator asymmetry.
+            r_expand = r0_perp if anti_tol_val is None else r0_orth
+            new_u = _orth_single_against(u_conv, u_buf, k_u, r_expand / precond)
         if new_u is None:
             if anti_tol_val is not None and res0_anti > anti_tol_val:
                 return "unresolved", empty, empty, steps
@@ -728,6 +755,9 @@ def _certify_orthogonal_complement(
         new_au = _apply_matvec(matvec, new_u, n_dim)
         steps += 1
         _append_basis(new_u, new_au)
+        if is_krylov:
+            n_krylov += 1
+            krylov_next = new_au
 
 
 def _davidson_eigensolver_impl(

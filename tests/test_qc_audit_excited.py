@@ -700,3 +700,108 @@ def test_p1b_open_shell_rejects_swapped_frame_and_embedding_mismatches() -> None
             rtol=0.0,
             atol=1e-10,
         )
+
+
+def _wide_spectrum_operator(
+    n_dim: int, seed: int, coupling: float = 0.1
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return a symmetric matrix with valence and core-like diagonals and its eigenpairs."""
+
+    rng = np.random.default_rng(seed)
+    n_valence = (3 * n_dim) // 4
+    diag = np.concatenate(
+        [rng.uniform(0.3, 3.0, n_valence), rng.uniform(8.0, 20.0, n_dim - n_valence)]
+    )
+    noise = rng.normal(size=(n_dim, n_dim)) / math.sqrt(n_dim)
+    mat = np.diag(diag) + coupling * (noise + noise.T)
+    evals, evecs = scipy.linalg.eigh(mat)
+    return mat, evals, evecs
+
+
+def test_davidson_root_check_converges_on_a_wide_spectrum() -> None:
+    """The missed-root check must finish within the default budget and stay cheap.
+
+    Core excitations put diagonals above 10 Ha next to valence roots below 1 Ha.
+    The check once spent its whole step budget there and rejected good roots.
+    """
+
+    mat, evals, _ = _wide_spectrum_operator(900, seed=3)
+    n_matvec = 0
+
+    def matvec(vec: np.ndarray) -> np.ndarray:
+        nonlocal n_matvec
+        n_matvec += 1
+        return mat @ vec
+
+    found, _, converged, _ = davidson_eigensolver(matvec, np.diag(mat).copy(), 4, tol=1e-9)
+    assert converged
+    np.testing.assert_allclose(found, evals[:4], atol=1e-9)
+    assert n_matvec < 200
+
+
+def test_davidson_recovers_a_root_missing_from_the_start_vectors() -> None:
+    """Start on exact eigenvectors that skip one low root, then require that root."""
+
+    mat, evals, evecs = _wide_spectrum_operator(400, seed=11)
+    found, _, converged, _ = davidson_eigensolver(
+        lambda v: mat @ v,
+        np.diag(mat).copy(),
+        4,
+        tol=1e-9,
+        initial_guess=evecs[:, [0, 1, 3, 4]],
+    )
+    assert converged
+    np.testing.assert_allclose(found, evals[:4], atol=1e-9)
+
+
+def test_davidson_finds_a_low_root_hidden_on_high_diagonals() -> None:
+    """Two isolated coordinates with diagonal 20 couple strongly and give the lowest root.
+
+    A search that only follows preconditioned residuals converges on the next
+    visible root first and reports that nothing is missing.
+    """
+
+    for seed in range(6):
+        mat, _, _ = _wide_spectrum_operator(200, seed=seed, coupling=0.02)
+        mat[-2:, :] = 0.0
+        mat[:, -2:] = 0.0
+        mat[-2, -2] = mat[-1, -1] = 20.0
+        mat[-2, -1] = mat[-1, -2] = -(20.0 - 0.28)
+        mat32 = mat.astype(np.float32)
+        evals = scipy.linalg.eigvalsh(mat, subset_by_index=[0, 2])
+        found, _, converged, _ = davidson_eigensolver(
+            lambda v, a=mat32: (a @ v.astype(np.float32)).astype(np.float64),
+            np.diag(mat).copy(),
+            3,
+            tol=1e-5,
+            antisymmetry_tol=1e-4,
+        )
+        assert converged
+        np.testing.assert_allclose(found, evals, atol=1e-5)
+
+
+def test_davidson_root_check_accepts_bounded_fp32_asymmetry() -> None:
+    """Rounding-sized asymmetry inside the allowance must not block the root check."""
+
+    mat, evals, _ = _wide_spectrum_operator(300, seed=5)
+    noise = np.random.default_rng(5).normal(size=mat.shape)
+    noisy = mat + 1e-5 * (noise - noise.T) / math.sqrt(2.0 * mat.shape[0])
+    found, _, converged, _ = davidson_eigensolver(
+        lambda v: noisy @ v, np.diag(mat).copy(), 3, tol=1e-6, antisymmetry_tol=1e-4
+    )
+    assert converged
+    np.testing.assert_allclose(found, evals[:3], atol=1e-6)
+
+
+def test_davidson_root_check_passes_when_the_krylov_space_is_small() -> None:
+    """An operator with two distinct eigenvalues has no 20 independent Krylov vectors."""
+
+    n_dim = 600
+    vec = np.random.default_rng(2).normal(size=n_dim)
+    vec /= np.linalg.norm(vec)
+    mat = 2.0 * np.eye(n_dim) - 1.5 * np.outer(vec, vec)
+    found, _, converged, _ = davidson_eigensolver(
+        lambda v: mat @ v, np.diag(mat).copy(), 1, tol=1e-9
+    )
+    assert converged
+    np.testing.assert_allclose(found, [0.5], atol=1e-9)
