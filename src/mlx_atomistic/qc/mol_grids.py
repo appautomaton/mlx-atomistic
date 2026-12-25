@@ -459,9 +459,13 @@ def _becke_chunk_plan(
 
     if n_atoms <= 1:
         return _DEFAULT_GRID_CHUNK_SIZE, 1
-    effective_cap = max(1, (3 * scratch_cap_bytes) // 4)
-    # Base resident buffers per point: dists (8*n_atoms), cell_p (8*n_atoms), and 1D vectors.
-    base_bytes_per_pt = 16 * n_atoms + 64
+    # Reserve space for NumPy's 64 KiB buffered broadcast ufunc scratch plus overhead.
+    if scratch_cap_bytes > (128 << 10):
+        effective_cap = max(1, min((3 * scratch_cap_bytes) // 4, scratch_cap_bytes - (88 << 10)))
+    else:
+        effective_cap = max(1, scratch_cap_bytes // 2)
+    # Resident base buffers per point: dists (8*n_atoms), cell_p (8*n_atoms), and 1D buffers.
+    base_bytes_per_pt = 16 * n_atoms + 128
     chunk_size = max(
         1,
         min(_DEFAULT_GRID_CHUNK_SIZE, ((2 * effective_cap) // 3) // base_bytes_per_pt),
@@ -491,43 +495,67 @@ def _becke_partition_weights_chunked(
 
     out = np.empty(n_pts, dtype=np.float64)
     chunk_size, j_chunk = _becke_chunk_plan(n_atoms, scratch_cap_bytes=_scratch_cap_bytes)
+    max_blk = min(n_pts, chunk_size)
+    max_j = min(j_chunk, n_atoms - 1)
 
-    ax = atom_positions[:, 0]
-    ay = atom_positions[:, 1]
-    az = atom_positions[:, 2]
+    # Preallocate flat pools once before the chunk loop so multi-chunk runs never
+    # overlap old and new chunk buffers and partial tail chunks stay C-contiguous.
+    dists_pool = np.empty(n_atoms * max_blk, dtype=np.float64)
+    cell_p_pool = np.empty(n_atoms * max_blk, dtype=np.float64)
+    mu_pool = np.empty(max_j * max_blk, dtype=np.float64)
+    nu_pool = np.empty(max_j * max_blk, dtype=np.float64)
+    prod_pool = np.empty(max_blk, dtype=np.float64)
+    denom_pool = np.empty(max_blk, dtype=np.float64)
+    coord_pool = np.empty(max_blk, dtype=np.float64)
+
+    ax = np.ascontiguousarray(atom_positions[:, 0], dtype=np.float64)
+    ay = np.ascontiguousarray(atom_positions[:, 1], dtype=np.float64)
+    az = np.ascontiguousarray(atom_positions[:, 2], dtype=np.float64)
 
     for g0 in range(0, n_pts, chunk_size):
         g1 = min(n_pts, g0 + chunk_size)
         blk = coords[g0:g1]
         n_blk = g1 - g0
 
-        # Use (n_atoms, n_blk) layout so atom-slice views stay C-contiguous.
-        diff = blk[None, :, 0] - ax[:, None]
-        dists = np.multiply(diff, diff)
-        np.subtract(blk[None, :, 1], ay[:, None], out=diff)
-        diff *= diff
-        dists += diff
-        np.subtract(blk[None, :, 2], az[:, None], out=diff)
-        diff *= diff
-        dists += diff
-        del diff
+        dists = dists_pool[: n_atoms * n_blk].reshape(n_atoms, n_blk)
+        cell_p = cell_p_pool[: n_atoms * n_blk].reshape(n_atoms, n_blk)
+        prod_buf = prod_pool[:n_blk]
+        denom = denom_pool[:n_blk]
+        coord_buf = coord_pool[:n_blk]
+
+        # Reuse cell_p as temporary displacement scratch before initializing it to 1.0.
+        # Copying the 1D coordinate row before in-place subtraction caps ufunc broadcast
+        # scratch to a single 64 KiB buffer.
+        np.copyto(coord_buf, blk[:, 0])
+        cell_p[:] = coord_buf[None, :]
+        cell_p -= ax[:, None]
+        np.multiply(cell_p, cell_p, out=dists)
+
+        np.copyto(coord_buf, blk[:, 1])
+        cell_p[:] = coord_buf[None, :]
+        cell_p -= ay[:, None]
+        np.multiply(cell_p, cell_p, out=cell_p)
+        dists += cell_p
+
+        np.copyto(coord_buf, blk[:, 2])
+        cell_p[:] = coord_buf[None, :]
+        cell_p -= az[:, None]
+        np.multiply(cell_p, cell_p, out=cell_p)
+        dists += cell_p
         np.sqrt(dists, out=dists)
 
-        cell_p = np.ones((n_atoms, n_blk), dtype=np.float64)
-        max_j = min(j_chunk, n_atoms - 1)
-        mu_pool = np.empty((max_j, n_blk), dtype=np.float64)
-        nu_pool = np.empty((max_j, n_blk), dtype=np.float64)
-        prod_buf = np.empty(n_blk, dtype=np.float64)
+        cell_p.fill(1.0)
 
         for i in range(n_atoms - 1):
             di = dists[i : i + 1, :]
             for j0 in range(i + 1, n_atoms, j_chunk):
                 j1 = min(n_atoms, j0 + j_chunk)
                 j_blk = j1 - j0
-                mu = mu_pool[:j_blk, :]
-                nu = nu_pool[:j_blk, :]
+                mu = mu_pool[: j_blk * n_blk].reshape(j_blk, n_blk)
+                nu = nu_pool[: j_blk * n_blk].reshape(j_blk, n_blk)
 
-                np.subtract(di, dists[j0:j1, :], out=mu)
+                mu[:] = di
+                mu -= dists[j0:j1, :]
                 mu /= pair_distances[i, j0:j1, None]
                 np.clip(mu, -1.0, 1.0, out=mu)
 
@@ -550,9 +578,10 @@ def _becke_partition_weights_chunked(
                 np.subtract(1.0, nu, out=nu)
                 cell_p[j0:j1, :] *= nu
 
-        denom = np.sum(cell_p, axis=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            out[g0:g1] = np.where(denom > 0.0, cell_p[parent_atom, :] / denom, 0.0)
+        np.sum(cell_p, axis=0, out=denom)
+        out_blk = out[g0:g1]
+        out_blk.fill(0.0)
+        np.divide(cell_p[parent_atom, :], denom, out=out_blk, where=(denom > 0.0))
     return out
 
 
@@ -779,11 +808,22 @@ def _shell_cutoff_radius_cached(
 ) -> float:
     """Compute a conservative cutoff radius in Bohr where the shell envelope is <= tol."""
 
+    if not math.isfinite(tol) or tol <= 0.0:
+        return math.inf
+
     exps = np.frombuffer(exps_bytes, dtype=np.float64)
     coeffs = np.frombuffer(coeffs_bytes, dtype=np.float64).reshape(exps.shape[0], n_contr)
-    eff_c = coeffs * common_fac_sp(ang)
-    gamma_sph = _spherical_row_l1_max(ang) if (spherical and ang >= 2) else 1.0
-    c_p = np.max(np.abs(eff_c), axis=1) * gamma_sph
+    if not np.all(np.isfinite(exps)) or bool(np.any(exps <= 0.0)):
+        return math.inf
+    if not np.all(np.isfinite(coeffs)):
+        return math.inf
+
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        eff_c = coeffs * common_fac_sp(ang)
+        gamma_sph = _spherical_row_l1_max(ang) if (spherical and ang >= 2) else 1.0
+        c_p = np.max(np.abs(eff_c), axis=1) * gamma_sph
+    if not np.all(np.isfinite(c_p)):
+        return math.inf
 
     pos = c_p > 0.0
     if not np.any(pos):
@@ -792,48 +832,79 @@ def _shell_cutoff_radius_cached(
     active_exps = tuple(float(a) for a in exps[pos])
     active_log_c = tuple(math.log(float(c)) for c in c_p[pos])
     alpha_min = min(active_exps)
+    denom = 2.0 * alpha_min
+    if not math.isfinite(denom) or denom <= 0.0:
+        return math.inf
     # Beyond r_peak, every positive term in U(r) is strictly decreasing.
-    r_peak = math.sqrt((ang + 2.0) / (2.0 * alpha_min))
+    r_peak_sq = (ang + 2.0) / denom
+    if not math.isfinite(r_peak_sq) or r_peak_sq <= 0.0:
+        return math.inf
+    r_peak = math.sqrt(r_peak_sq)
+    if not math.isfinite(r_peak) or r_peak <= 0.0:
+        return math.inf
+
+    # Solve against a 1% tighter threshold to absorb log/exp and direction ULP rounding.
+    target_tol = 0.99 * tol
 
     def _envelope(r: float) -> float:
+        if not math.isfinite(r) or r <= 0.0:
+            return math.inf
         r2 = r * r
+        if not math.isfinite(r2) or r2 <= 0.0:
+            return math.inf
         log_r = math.log(r)
         l_log_r = ang * log_r if ang > 0 else 0.0
         lm1_log_r = (ang - 1) * log_r if ang > 1 else 0.0
         total = 0.0
         for alpha, log_c in zip(active_exps, active_log_c, strict=True):
             ar2 = alpha * r2
+            if not math.isfinite(ar2):
+                return math.inf
             log_val = l_log_r - ar2
             if deriv == 0:
                 log_m = log_val
             elif ang == 0:
-                log_grad = math.log(2.0 * alpha * r) - ar2
+                two_a_r = 2.0 * alpha * r
+                if not math.isfinite(two_a_r) or two_a_r <= 0.0:
+                    return math.inf
+                log_grad = math.log(two_a_r) - ar2
                 log_m = log_val if log_val >= log_grad else log_grad
             else:
-                log_grad = lm1_log_r + math.log(ang + 2.0 * ar2) - ar2
+                two_ar2 = 2.0 * ar2
+                if not math.isfinite(two_ar2):
+                    return math.inf
+                log_grad = lm1_log_r + math.log(ang + two_ar2) - ar2
                 log_m = log_val if log_val >= log_grad else log_grad
             exponent = log_c + log_m
-            if exponent > 700.0:
+            if not math.isfinite(exponent) or exponent > 700.0:
                 return math.inf
             if exponent > -745.0:
                 total += math.exp(exponent)
+                if not math.isfinite(total):
+                    return math.inf
         return total
 
-    if _envelope(r_peak) <= tol:
+    if _envelope(r_peak) <= target_tol:
         return r_peak
 
     r_lo = r_peak
     r_hi = max(2.0 * r_peak, r_peak + 1.0)
-    while _envelope(r_hi) > tol:
+    if not math.isfinite(r_hi) or not math.isfinite(r_hi * r_hi):
+        return math.inf
+    while _envelope(r_hi) > target_tol:
         r_lo = r_hi
         r_hi *= 2.0
+        if not math.isfinite(r_hi) or not math.isfinite(r_hi * r_hi):
+            return math.inf
 
     for _ in range(44):
         mid = 0.5 * (r_lo + r_hi)
-        if _envelope(mid) > tol:
+        if _envelope(mid) > target_tol:
             r_lo = mid
         else:
             r_hi = mid
+    if not math.isfinite(r_hi) or not math.isfinite(r_hi * r_hi):
+        return math.inf
     return r_hi
 
 
@@ -867,7 +938,13 @@ def _basis_shell_cutoffs_sq(
     out: list[float] = []
     for sh in basis.shells:
         r_cut = _shell_cutoff_radius(sh, deriv=deriv, tol=tol)
-        out.append(-1.0 if r_cut == 0.0 else r_cut * r_cut)
+        if not math.isfinite(r_cut):
+            out.append(math.inf)
+        elif r_cut == 0.0:
+            out.append(-1.0)
+        else:
+            r_sq = r_cut * r_cut
+            out.append(r_sq if math.isfinite(r_sq) else math.inf)
     return tuple(out)
 
 
@@ -1306,28 +1383,50 @@ class GridAOCache:
             Tuple ``(weights_chunk, ao_chunk)`` where ``weights_chunk`` has
             shape ``(n_blk,)`` and ``ao_chunk`` has shape ``(n_blk, n_ao)`` for
             ``deriv == 0`` or ``(4, n_blk, n_ao)`` for ``deriv == 1``.
+
+        Raises:
+            ValueError: If streaming validation detects an invalid ``basis``,
+                ``grid``, ``deriv``, or ``chunk_size``.
         """
 
         if self.cached_chunks is not None:
             yield from self.cached_chunks
             return
+        if not isinstance(self.basis, BasisSet):
+            msg = f"basis must be a BasisSet, got {type(self.basis).__name__}"
+            raise ValueError(msg)
+        if not isinstance(self.grid, MolecularGrid):
+            msg = f"grid must be a MolecularGrid, got {type(self.grid).__name__}"
+            raise ValueError(msg)
+        if (
+            isinstance(self.deriv, bool)
+            or not isinstance(self.deriv, (int, np.integer))
+            or int(self.deriv) not in (0, 1)
+        ):
+            msg = f"deriv must be 0 or 1, got {self.deriv!r}"
+            raise ValueError(msg)
+        deriv_order = int(self.deriv)
+        step = _require_pos_int(self.chunk_size, "chunk_size")
         n_pts = self.grid.n_grid
         coords = self.grid.coords_bohr
         weights = self.grid.weights
         cutoffs_sq = (
             self._shell_r_cut_sq
-            if self._shell_r_cut_sq is not None
+            if (
+                self._shell_r_cut_sq is not None
+                and len(self._shell_r_cut_sq) == len(self.basis.shells)
+            )
             else _basis_shell_cutoffs_sq(self.basis, deriv=1)
         )
-        for g0 in range(0, n_pts, self.chunk_size):
-            g1 = min(n_pts, g0 + self.chunk_size)
+        for g0 in range(0, n_pts, step):
+            g1 = min(n_pts, g0 + step)
             # Yield without a local name so a released batch is freed before the next one.
             yield (
                 weights[g0:g1],
                 _eval_ao_on_grid_impl(
                     self.basis,
                     coords[g0:g1],
-                    deriv=self.deriv,
+                    deriv=deriv_order,
                     screen=True,
                     shell_r_cut_sq=cutoffs_sq,
                     validate=False,

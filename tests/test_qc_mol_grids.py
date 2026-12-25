@@ -540,7 +540,7 @@ def test_becke_vectorized_parity_and_scratch_bounds() -> None:
         planned_bytes = 8 * c_size * (2 * n_atoms + 2 * j_size + 1)
         assert planned_bytes <= _GRID_SCRATCH_CAP_BYTES
 
-    # Verify tracemalloc peak stays within _GRID_SCRATCH_CAP_BYTES on a 120-atom system.
+    # Verify tracemalloc peak stays within _GRID_SCRATCH_CAP_BYTES on multi-chunk 120-atom run.
     n_large = 120
     pos_large = rng.uniform(-20.0, 20.0, size=(n_large, 3))
     radii_large = np.array(
@@ -549,7 +549,9 @@ def test_becke_vectorized_parity_and_scratch_bounds() -> None:
     )
     pd_large = np.linalg.norm(pos_large[:, None, :] - pos_large[None, :, :], axis=2)
     a_large = _becke_heteroatom_matrix(radii_large)
-    pts_large = rng.uniform(-22.0, 22.0, size=(1024, 3))
+    c_large, _ = _becke_chunk_plan(n_large)
+    n_pts_large = 2 * c_large + 137
+    pts_large = rng.uniform(-22.0, 22.0, size=(n_pts_large, 3))
 
     tracemalloc.start()
     try:
@@ -557,5 +559,174 @@ def test_becke_vectorized_parity_and_scratch_bounds() -> None:
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
-    assert w_large.shape == (1024,)
+    assert w_large.shape == (n_pts_large,)
     assert peak <= _GRID_SCRATCH_CAP_BYTES
+
+    # Verify tight multi-chunk scratch cap (200 atoms, 80 points, 256 KiB cap across >= 2 chunks).
+    n_cap_atoms = 200
+    n_cap_pts = 80
+    tight_cap = 256 * 1024
+    c_cap, j_cap = _becke_chunk_plan(n_cap_atoms, scratch_cap_bytes=tight_cap)
+    assert math.ceil(n_cap_pts / c_cap) >= 2
+    assert j_cap < n_cap_atoms - 1
+    pos_cap = rng.uniform(-20.0, 20.0, size=(n_cap_atoms, 3))
+    radii_cap = np.array(
+        [bragg_slater_radius_bohr(int(z)) for z in rng.integers(1, 18, size=n_cap_atoms)],
+        dtype=np.float64,
+    )
+    pd_cap = np.linalg.norm(pos_cap[:, None, :] - pos_cap[None, :, :], axis=2)
+    a_cap = _becke_heteroatom_matrix(radii_cap)
+    pts_cap = rng.uniform(-22.0, 22.0, size=(n_cap_pts, 3))
+
+    tracemalloc.start()
+    try:
+        w_cap = _becke_partition_weights_chunked(
+            pts_cap, 0, pos_cap, pd_cap, a_cap, _scratch_cap_bytes=tight_cap
+        )
+        peak_tight = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak_tight <= tight_cap
+    w_cap_ref = _reference_becke_weights(pts_cap, 0, pos_cap, pd_cap, a_cap)
+    assert float(np.max(np.abs(w_cap - w_cap_ref))) <= 1e-15
+
+
+def test_all_bundled_bases_cutoff_strict_bound_and_extreme_shell_guards() -> None:
+    """Verify strict <= 1e-15 cutoffs across all 8 bundled bases and fail-safe extreme guards."""
+
+    mol = MolecularSystem.from_positions(
+        ["C", "O", "H", "H"],
+        [[0.0, 0.0, 0.0], [2.3, 0.0, 0.0], [-1.0, 1.8, 0.0], [-1.0, -1.8, 0.0]],
+        unit="bohr",
+    )
+    rng = np.random.default_rng(19)
+    dirs = rng.standard_normal((16, 3))
+    dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
+    dirs = np.vstack((np.eye(3, dtype=np.float64), dirs))
+
+    bundled = (
+        "sto-3g",
+        "6-31g*",
+        "def2-svp",
+        "def2-svp-jkfit",
+        "def2-svp-ri",
+        "def2-tzvp",
+        "def2-tzvp-jkfit",
+        "def2-tzvp-ri",
+    )
+    for basis_name in bundled:
+        for spherical in (True, False):
+            basis = load_basis(mol, basis_name, spherical=spherical)
+            for sh in basis.shells:
+                r0 = _shell_cutoff_radius(sh, deriv=0)
+                r1 = _shell_cutoff_radius(sh, deriv=1)
+                single = BasisSet(
+                    name="single",
+                    role="orbital",
+                    spherical=spherical,
+                    shells=(sh,),
+                    n_ao=sh.n_functions,
+                    max_l=sh.angular_momentum,
+                )
+                ao0 = _eval_ao_on_grid_impl(
+                    single, sh.center_bohr[None, :] + r0 * dirs, deriv=0, screen=False
+                )
+                ao1 = _eval_ao_on_grid_impl(
+                    single, sh.center_bohr[None, :] + r1 * dirs, deriv=1, screen=False
+                )
+                assert float(np.max(np.abs(ao0))) <= 1e-15, f"{basis_name} sph={spherical} d0"
+                assert float(np.max(np.abs(ao1))) <= 1e-15, f"{basis_name} sph={spherical} d1"
+
+    # Direct extreme BasisShell inputs must fail safe to +inf and never be screened out.
+    extreme_cases = (
+        ("huge-alpha", 0, True, [1e308], [[1.0]]),
+        ("tiny-alpha", 1, True, [1e-308], [[1.0]]),
+        ("overflow-cp", 2, True, [1.0], [[1.5e308]]),
+        ("mixed-overflow", 1, False, [1e308, 0.1], [[1.0], [1.0]]),
+        ("r-hi-sq-overflow", 2, True, [1e-306], [[1.0]]),
+    )
+    for label, ang, spherical, exps, coeffs in extreme_cases:
+        sh = BasisShell(
+            atom_index=0,
+            center_bohr=np.zeros(3, dtype=np.float64),
+            angular_momentum=ang,
+            exponents=np.array(exps, dtype=np.float64),
+            coefficients=np.array(coeffs, dtype=np.float64),
+            spherical=spherical,
+        )
+        assert _shell_cutoff_radius(sh, deriv=0) == math.inf, f"{label} deriv=0"
+        assert _shell_cutoff_radius(sh, deriv=1) == math.inf, f"{label} deriv=1"
+        single = BasisSet(
+            name=label,
+            role="orbital",
+            spherical=spherical,
+            shells=(sh,),
+            n_ao=sh.n_functions,
+            max_l=ang,
+        )
+        assert _basis_shell_cutoffs_sq(single, deriv=1) == (math.inf,)
+        stats = _AOScreeningStats()
+        _eval_ao_on_grid_impl(
+            single,
+            np.array([[100.0, 0.0, 0.0]], dtype=np.float64),
+            deriv=0,
+            screen=True,
+            stats=stats,
+        )
+        assert stats.skipped_point_shells == 0
+
+    # Raw NaN inputs and non-positive tolerance also fail safe to +inf rather than 0.0.
+    nan_arr = np.array([math.nan], dtype=np.float64)
+    one_arr = np.array([1.0], dtype=np.float64)
+    assert (
+        _shell_cutoff_radius_cached(0, True, one_arr.tobytes(), nan_arr.tobytes(), 1, 1, 1e-15)
+        == math.inf
+    )
+    assert (
+        _shell_cutoff_radius_cached(0, True, nan_arr.tobytes(), one_arr.tobytes(), 1, 1, 1e-15)
+        == math.inf
+    )
+    assert (
+        _shell_cutoff_radius_cached(0, True, one_arr.tobytes(), one_arr.tobytes(), 1, 1, 0.0)
+        == math.inf
+    )
+
+
+def test_grid_ao_cache_streaming_validation_guards() -> None:
+    """Verify hand-built streaming GridAOCache validates basis, grid, deriv, and chunk_size."""
+
+    h2 = MolecularSystem.from_positions(["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr")
+    h2_basis = load_basis(h2, "sto-3g")
+    h2_grid = build_molecular_grid(h2, level="coarse", n_radial=8, angular_degree=5)
+
+    h2o = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [0.0, 1.43, 1.11], [0.0, -1.43, 1.11]],
+        unit="bohr",
+    )
+    h2o_basis = load_basis(h2o, "def2-svp")
+    h2o_grid = build_molecular_grid(h2o, level="coarse", n_radial=8, angular_degree=5)
+
+    invalid_caches = (
+        (GridAOCache(h2_basis, h2_grid, deriv=2, chunk_size=64, cached_chunks=None), "deriv"),
+        (GridAOCache(h2o_basis, h2o_grid, deriv=2, chunk_size=64, cached_chunks=None), "deriv"),
+        (
+            GridAOCache(h2o_basis, h2o_grid, deriv=True, chunk_size=64, cached_chunks=None),
+            "deriv",
+        ),
+        (
+            GridAOCache("not-a-basis", h2o_grid, deriv=1, chunk_size=64, cached_chunks=None),  # type: ignore[arg-type]
+            "basis",
+        ),
+        (
+            GridAOCache(h2o_basis, "not-a-grid", deriv=1, chunk_size=64, cached_chunks=None),  # type: ignore[arg-type]
+            "grid",
+        ),
+        (
+            GridAOCache(h2o_basis, h2o_grid, deriv=1, chunk_size=0, cached_chunks=None),
+            "chunk_size",
+        ),
+    )
+    for bad_cache, pattern in invalid_caches:
+        with pytest.raises(ValueError, match=pattern):
+            next(bad_cache.iter_batches())
