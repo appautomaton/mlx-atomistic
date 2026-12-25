@@ -33,11 +33,15 @@ jobs:
     # preamble bug (ml-explore/mlx#2281, #3463, #4999).
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      # Reviewed test-selection switch: report-only (default), enforce, or broad.
+      CI_TEST_SELECTION_MODE: "report-only"
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
@@ -87,13 +91,29 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache MLX CPU kernels
-        uses: actions/cache@v6
+        id: mlx-cache
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/mlx-cpu-cache
           key: mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-fast-${{ hashFiles('src/**/*.py', 'tests/**/*.py') }}
           restore-keys: |
             mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-fast-
             mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-
+
+      - name: Plan pull-request test selection
+        id: test-plan
+        continue-on-error: true
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          MLX_CPU_CACHE_HIT: ${{ steps.mlx-cache.outputs.cache-hit }}
+          MLX_CPU_CACHE_MATCHED_KEY: ${{ steps.mlx-cache.outputs.cache-matched-key }}
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          XDIST_WORKERS: "4"
+        run: uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --ci --output-nul "${{ runner.temp }}/ci-selected-tests.nul"
 
       # CPU-first correctness gate. Linux runners install mlx-cpu (via the cpu
       # extra), the headless CPU backend, so the suite runs with no GPU and no
@@ -104,11 +124,78 @@ jobs:
       # four vCPUs, so each of the four workers gets one BLAS and one OpenMP thread. Each file
       # stays on one worker, which keeps its module fixtures and caches in one process.
       - name: CPU test suite (not slow)
+        id: cpu-tests
         env:
           MLX_CPU_CACHE_DIR: ${{ runner.temp }}/mlx-cpu-cache
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
-        run: uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs --durations=25
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          args=()
+          executed_scope="broad"
+          launch_reason="default_or_broad_plan"
+          manifest="${{ runner.temp }}/ci-selected-tests.nul"
+          plan_outcome="${{ steps.test-plan.outcome }}"
+          target_scope="${{ steps.test-plan.outputs.target_scope }}"
+          exp_count="${{ steps.test-plan.outputs.manifest_count }}"
+          exp_sha="${{ steps.test-plan.outputs.manifest_sha256 }}"
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] && [ "${CI_TEST_SELECTION_MODE:-}" = "enforce" ]; then
+            if [ "$plan_outcome" != "success" ]; then
+              launch_reason="planner_outcome_${plan_outcome:-unknown}"
+            elif [ "$target_scope" = "narrow" ]; then
+              if [[ "$exp_count" =~ ^[1-9][0-9]*$ ]] && [[ "$exp_sha" =~ ^[0-9a-f]{64}$ ]] && [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -r "$manifest" ]; then
+                act_sha=""
+                if command -v sha256sum >/dev/null 2>&1; then
+                  act_sha="$(sha256sum 2>/dev/null < "$manifest" | awk '{print $1}')" || act_sha=""
+                else
+                  act_sha="$(shasum -a 256 2>/dev/null < "$manifest" | awk '{print $1}')" || act_sha=""
+                fi
+                if [ "$act_sha" = "$exp_sha" ]; then
+                  valid=1
+                  path=""
+                  if ! while IFS= read -r -d '' path; do
+                    if [[ "$path" =~ ^tests/test_[A-Za-z0-9_]+\.py$ ]] && [ -f "$path" ] && [ ! -L "$path" ]; then
+                      args+=("$path")
+                    else
+                      valid=0
+                      break
+                    fi
+                  done 2>/dev/null < "$manifest"; then
+                    valid=0
+                  fi
+                  if [ "$valid" -eq 1 ] && [ -z "$path" ] && [ "${#args[@]}" -eq "$exp_count" ]; then
+                    executed_scope="narrow"
+                    launch_reason="verified_manifest_${#args[@]}_files"
+                  else
+                    args=()
+                    launch_reason="manifest_entry_or_count_mismatch"
+                  fi
+                else
+                  launch_reason="manifest_digest_mismatch"
+                fi
+              else
+                launch_reason="missing_or_invalid_manifest_metadata"
+              fi
+            fi
+          fi
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "executed_scope=${executed_scope}" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Actual test launch: ${executed_scope} (${launch_reason})"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            printf -- '\n- Actual test launch: `%s` (`%s`)\n' "$executed_scope" "$launch_reason" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          uv run --locked --no-default-groups --extra prep --group test python -m pytest -m "not slow" -n 4 --dist loadfile -rs --durations=25 ${args[@]+"${args[@]}"}
+
+      # Narrow pull-request runs only restore existing caches so they never publish a
+      # partial broad MLX kernel cache. Broad runs (including pre-launch fallbacks) save
+      # normally when the suite passes.
+      - name: Save MLX CPU kernels
+        if: steps.mlx-cache.outputs.cache-hit != 'true' && steps.cpu-tests.outputs.executed_scope == 'broad'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/mlx-cpu-cache
+          key: ${{ steps.mlx-cache.outputs.cache-primary-key }}
 
   full:
     # The entire CPU suite including slow tests. The weekly run first upgrades every

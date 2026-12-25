@@ -61,6 +61,31 @@ without a GPU (`ml-explore/mlx#3148`).
 The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 
+Before running the CPU suite, the pull-request lane runs `scripts/select_ci_tests.py --ci`
+to record a proposed test-selection plan and a bounded runner and cache summary. The
+workflow checks in `CI_TEST_SELECTION_MODE: "report-only"` as its default setting, so
+every pull request and branch push still executes all non-slow tests while logging the
+proposed candidate set. Setting `CI_TEST_SELECTION_MODE: "enforce"` in
+`.github/workflows/ci.yml` activates narrowed file selection for qualifying pull
+requests only, and restoring `"report-only"` or `"broad"` switches back in one line.
+Selection never applies to `push`, `schedule`, `workflow_dispatch`, or release runs. A
+pull request qualifies for the molecular quantum chemistry candidate set only when its
+verified two-parent merge diff edits existing allowlisted modules under
+`src/mlx_atomistic/qc/` or adds or edits `tests/test_qc_*.py` files with regular
+`100644` file modes and passes the static consumer drift check. All other changes,
+including deletions, renames, non-regular files, shared helpers, workflow edits,
+missing planner outputs, and unexpected event or history shapes, fall back to the broad
+all-non-slow run before `pytest` starts, and a failing `pytest` command never retries.
+When a run executes in narrowed mode, it restores compatible MLX CPU kernel caches
+without saving a partial broad cache. Do not switch `CI_TEST_SELECTION_MODE` to
+`"enforce"` until hosted `report-only` summaries on both qualifying and broad pull
+requests confirm expected candidate coverage, runner counts, and cache behavior.
+Preview the selector decision locally against `main`:
+
+```bash
+uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --base main --target HEAD
+```
+
 The pull-request and release workflows also build the wheel and the source
 distribution, run `twine check`, and compare the archive contents with the release
 rules. Every file under `src/mlx_atomistic` must be in both archives. They then install
