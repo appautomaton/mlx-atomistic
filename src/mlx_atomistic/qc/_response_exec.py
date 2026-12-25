@@ -273,14 +273,12 @@ class RICPUResponseExecutor:
             backend_used="cpu",
         )
 
-    def close(self) -> None:
-        """Release all borrowed views and owned scratch buffers deterministically."""
+    def release_scratch(self) -> None:
+        """Free the scratch buffers and keep the checked tensors for later calls.
 
-        if self._closed:
-            return
-        self._closed = True
-        self._b_scf = None
-        self._b_lr = None
+        Use it before other large allocations. The next ``apply`` allocates its buffers again.
+        """
+
         self._m_sym_buf = None
         self._m_gen_buf = None
         self._stage_ao = None
@@ -289,6 +287,14 @@ class RICPUResponseExecutor:
         self._work_bmt_flat = None
         self._slab_repack_buf = None
         self._owned_persistent_bytes = 0
+
+    def close(self) -> None:
+        """Release all borrowed views and owned scratch buffers deterministically."""
+
+        self._closed = True
+        self._b_scf = None
+        self._b_lr = None
+        self.release_scratch()
 
     def __enter__(self) -> RICPUResponseExecutor:
         if self._closed:

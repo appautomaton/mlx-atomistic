@@ -1563,6 +1563,7 @@ def _run_ri_cis_gradient_once(
             return True
 
         if _min_root_gap(cis.excitation_energies, root0) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+            response_exec.release_scratch()  # The check may build all integrals again.
             _require_accurate_integrals()
             if has_fp32_inputs or _is_rhf_too_loose() or not _meets_float64_limits():
                 raise _float64_rerun(

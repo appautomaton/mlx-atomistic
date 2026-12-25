@@ -15,6 +15,7 @@ from mlx_atomistic.qc.excited import run_ri_cis
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.rhf import RHFConfig, run_rhf
+from tests.test_qc_cis_grad_hardening import _nh3_system
 
 
 def _tensor(n_aux: int, n_ao: int, *, is_symmetric: bool = True) -> np.ndarray:
@@ -146,3 +147,35 @@ def test_gradient_opens_one_executor_for_checks_and_response(
         grad_mod.run_ri_cis_gradient(**options, cis_result=wrong)
     (executor,) = opened
     assert executor.is_closed and executor.live_owned_bytes == 0
+
+
+def test_scratch_is_free_while_close_root_integrals_are_rebuilt(
+    opened: list[RICPUResponseExecutor], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    system = _nh3_system(delta_x_bohr=1e-4)
+    basis = load_basis(system, "sto-3g")
+    integrals = build_ri_integrals(system, basis)
+    config = RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10, backend="cpu")
+    rhf = run_rhf(integrals, config=config)
+    cis = run_ri_cis(rhf, integrals, n_roots=4, basis=basis, tol=1e-10, backend="cpu")
+    live: list[tuple[int, int]] = []
+    build = grad_mod.compute_eri_3c_for_grad
+
+    def spy(*args: Any, **kwargs: Any) -> np.ndarray:
+        live.append((opened[-1].telemetry.action_count, opened[-1].live_owned_bytes))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(grad_mod, "compute_eri_3c_for_grad", spy)
+    grad_mod.run_ri_cis_gradient(
+        system,
+        basis,
+        rhf_result=rhf,
+        cis_result=cis,
+        integrals=integrals,
+        state_index=2,
+        backend="cpu",
+    )
+    # The first checks ran before the rebuild, and the later ones used the same executor.
+    (executor,) = opened
+    assert len(live) == 1 and live[0][0] > 0 and live[0][1] == 0
+    assert executor.telemetry.action_count > live[0][0]
