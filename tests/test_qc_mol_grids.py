@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import tracemalloc
 
@@ -14,13 +15,11 @@ from mlx_atomistic.qc.basis import BasisSet, BasisShell, load_basis
 from mlx_atomistic.qc.mol_grids import (
     _GRID_SCRATCH_CAP_BYTES,
     GridAOCache,
-    _AOScreeningStats,
     _basis_shell_cutoffs_sq,
     _becke_chunk_plan,
     _becke_heteroatom_matrix,
     _becke_partition_weights_chunked,
     _chunk_size_for_ao,
-    _eval_ao_on_grid_impl,
     _shell_cutoff_radius,
     _shell_cutoff_radius_cached,
     bragg_slater_radius_bohr,
@@ -30,6 +29,70 @@ from mlx_atomistic.qc.mol_grids import (
 )
 from mlx_atomistic.qc.mol_xc import build_vxc_matrix
 from mlx_atomistic.qc.molecule import MolecularSystem
+
+
+def _eval_ao_unscreened(
+    basis: BasisSet,
+    coords_bohr: np.ndarray,
+    *,
+    deriv: int = 1,
+) -> np.ndarray:
+    """Evaluate AOs without spatial screening by patching shell cutoffs to +inf."""
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            mol_grids,
+            "_basis_shell_cutoffs_sq",
+            lambda b, deriv=1: (math.inf,) * len(b.shells),
+        )
+        return eval_ao_on_grid(basis, coords_bohr, deriv=deriv)
+
+
+def _screening_skip_counts(
+    basis: BasisSet,
+    coords_bohr: np.ndarray,
+    chunk_size: int,
+) -> tuple[float, float, int, int]:
+    """Compute chunk-level and point-shell skip fractions from shell cutoffs."""
+
+    cutoffs_sq = _basis_shell_cutoffs_sq(basis, deriv=1)
+    n_grid = int(coords_bohr.shape[0])
+    total_shell_chunks = 0
+    skipped_aabb_chunks = 0
+    skipped_empty_chunks = 0
+    subset_chunks = 0
+    total_point_shells = 0
+    evaluated_point_shells = 0
+
+    for g0 in range(0, n_grid, chunk_size):
+        blk = coords_bohr[g0 : min(n_grid, g0 + chunk_size)]
+        n_pts = int(blk.shape[0])
+        box_min = np.min(blk, axis=0)
+        box_max = np.max(blk, axis=0)
+        subset_cap = (3 * n_pts) // 4
+        for sh_idx, sh in enumerate(basis.shells):
+            total_shell_chunks += 1
+            total_point_shells += n_pts
+            center = sh.center_bohr
+            gap = np.maximum(0.0, np.maximum(box_min - center, center - box_max))
+            if float(gap @ gap) > cutoffs_sq[sh_idx]:
+                skipped_aabb_chunks += 1
+                continue
+            disp = blk - center[None, :]
+            r2 = np.sum(disp * disp, axis=1)
+            n_act = int(np.count_nonzero(r2 <= cutoffs_sq[sh_idx]))
+            if n_act == 0:
+                skipped_empty_chunks += 1
+                continue
+            if n_pts >= 64 and n_act < subset_cap:
+                subset_chunks += 1
+                evaluated_point_shells += n_act
+            else:
+                evaluated_point_shells += n_pts
+
+    skipped_pt_frac = (total_point_shells - evaluated_point_shells) / float(total_point_shells)
+    skipped_chunk_frac = (skipped_aabb_chunks + skipped_empty_chunks) / float(total_shell_chunks)
+    return skipped_pt_frac, skipped_chunk_frac, skipped_aabb_chunks, subset_chunks
 
 
 def _linear_alkane(n_carbons: int) -> MolecularSystem:
@@ -179,8 +242,8 @@ def test_shell_cutoff_radius_rigor_and_edge_cases() -> None:
             )
             pts_r0 = sh.center_bohr[None, :] + r0 * unit_dirs
             pts_r1 = sh.center_bohr[None, :] + r1 * unit_dirs
-            ao0 = _eval_ao_on_grid_impl(single_basis, pts_r0, deriv=0, screen=False)
-            ao1 = _eval_ao_on_grid_impl(single_basis, pts_r1, deriv=1, screen=False)
+            ao0 = _eval_ao_unscreened(single_basis, pts_r0, deriv=0)
+            ao1 = _eval_ao_unscreened(single_basis, pts_r1, deriv=1)
             assert float(np.max(np.abs(ao0))) <= 1e-15
             assert float(np.max(np.abs(ao1))) <= 1e-15
 
@@ -245,7 +308,7 @@ def test_screened_eval_ao_parity_spherical_cartesian_and_edge_cases() -> None:
                     g1 = min(coords.shape[0], g0 + chunk)
                     blk = coords[g0:g1]
                     ao_s = eval_ao_on_grid(basis, blk, deriv=deriv)
-                    ao_u = _eval_ao_on_grid_impl(basis, blk, deriv=deriv, screen=False)
+                    ao_u = _eval_ao_unscreened(basis, blk, deriv=deriv)
                     max_diff = max(max_diff, float(np.max(np.abs(ao_s - ao_u))))
                 assert max_diff <= 1e-14, (
                     f"{label} sph={spherical} deriv={deriv}: max_diff={max_diff:.3e}"
@@ -281,7 +344,7 @@ def test_screened_eval_ao_parity_spherical_cartesian_and_edge_cases() -> None:
         pts = rng.uniform(-10.0, 70.0, size=(256, 3))
         for deriv in (0, 1):
             ao_s = eval_ao_on_grid(diffuse_basis, pts, deriv=deriv)
-            ao_u = _eval_ao_on_grid_impl(diffuse_basis, pts, deriv=deriv, screen=False)
+            ao_u = _eval_ao_unscreened(diffuse_basis, pts, deriv=deriv)
             assert float(np.max(np.abs(ao_s - ao_u))) <= 1e-14
 
     # Edge cases: n_pts = 0, n_pts = 1 (near and far), n_pts = 63, and n_pts = 64.
@@ -295,7 +358,7 @@ def test_screened_eval_ao_parity_spherical_cartesian_and_edge_cases() -> None:
     ):
         for deriv in (0, 1):
             ao_s = eval_ao_on_grid(edge_basis, single_pt, deriv=deriv)
-            ao_u = _eval_ao_on_grid_impl(edge_basis, single_pt, deriv=deriv, screen=False)
+            ao_u = _eval_ao_unscreened(edge_basis, single_pt, deriv=deriv)
             assert float(np.max(np.abs(ao_s - ao_u))) <= 1e-15
 
     for n_pts in (63, 64):
@@ -304,81 +367,45 @@ def test_screened_eval_ao_parity_spherical_cartesian_and_edge_cases() -> None:
         pts_edge[10:] = rng.uniform(42.0, 52.0, size=(n_pts - 10, 3))
         for deriv in (0, 1):
             ao_s = eval_ao_on_grid(edge_basis, pts_edge, deriv=deriv)
-            ao_u = _eval_ao_on_grid_impl(edge_basis, pts_edge, deriv=deriv, screen=False)
+            ao_u = _eval_ao_unscreened(edge_basis, pts_edge, deriv=deriv)
             assert float(np.max(np.abs(ao_s - ao_u))) <= 1e-14
 
 
-def test_spatial_screening_skip_ratio_vxc_parity_and_cache_reuse(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Assert >= 40% screening skips, <= 1e-13 V_xc parity, and cutoff reuse in GridAOCache."""
+def test_spatial_screening_skip_ratio_and_vxc_parity() -> None:
+    """Assert >= 40% screening skips and <= 1e-13 build_vxc_matrix parity."""
 
     alkane = _linear_alkane(10)
     alkane_basis = load_basis(alkane, "def2-svp", spherical=True)
     alkane_grid = build_molecular_grid(alkane, level="coarse")
     alkane_chunk = _chunk_size_for_ao(alkane_basis.n_ao, deriv=1)
-    alkane_cutoffs = _basis_shell_cutoffs_sq(alkane_basis, deriv=1)
-    alkane_stats = _AOScreeningStats()
-
-    for g0 in range(0, alkane_grid.n_grid, alkane_chunk):
-        g1 = min(alkane_grid.n_grid, g0 + alkane_chunk)
-        _eval_ao_on_grid_impl(
-            alkane_basis,
-            alkane_grid.coords_bohr[g0:g1],
-            deriv=1,
-            screen=True,
-            shell_r_cut_sq=alkane_cutoffs,
-            stats=alkane_stats,
-            validate=False,
-        )
-
-    assert alkane_stats.skipped_point_shell_fraction >= 0.40
-    assert alkane_stats.skipped_aabb_shell_chunks > 0
-    assert alkane_stats.subset_shell_chunks > 0
-    assert (
-        alkane_stats.total_shell_chunks
-        == alkane_stats.skipped_aabb_shell_chunks
-        + alkane_stats.skipped_empty_shell_chunks
-        + alkane_stats.subset_shell_chunks
-        + alkane_stats.full_shell_chunks
+    skip_pt_frac, _, aabb_skips, subset_hits = _screening_skip_counts(
+        alkane_basis, alkane_grid.coords_bohr, alkane_chunk
     )
-    assert (
-        alkane_stats.total_point_shells
-        == alkane_stats.evaluated_point_shells + alkane_stats.skipped_point_shells
-    )
+    assert skip_pt_frac >= 0.40
+    assert aabb_skips > 0
+    assert subset_hits > 0
 
     # Separated fragments exercise both high AABB skip fraction and full build_vxc_matrix parity.
     waters = _separated_waters(4, spacing_bohr=22.0)
     basis = load_basis(waters, "def2-svp", spherical=True)
     grid = build_molecular_grid(waters, level="coarse", n_radial=20, angular_degree=11)
     chunk_size = _chunk_size_for_ao(basis.n_ao, deriv=1)
-    cutoffs = _basis_shell_cutoffs_sq(basis, deriv=1)
+    w_skip_pt, w_skip_chunk, _, _ = _screening_skip_counts(basis, grid.coords_bohr, chunk_size)
+    assert w_skip_pt >= 0.60
+    assert w_skip_chunk >= 0.40
 
-    w_stats = _AOScreeningStats()
     unscreened_chunks_d0: list[tuple[np.ndarray, np.ndarray]] = []
     unscreened_chunks_d1: list[tuple[np.ndarray, np.ndarray]] = []
     for g0 in range(0, grid.n_grid, chunk_size):
         g1 = min(grid.n_grid, g0 + chunk_size)
         blk = grid.coords_bohr[g0:g1]
         w_blk = grid.weights[g0:g1]
-        _eval_ao_on_grid_impl(
-            basis,
-            blk,
-            deriv=1,
-            screen=True,
-            shell_r_cut_sq=cutoffs,
-            stats=w_stats,
-            validate=False,
-        )
-        ao_u1 = _eval_ao_on_grid_impl(basis, blk, deriv=1, screen=False, validate=False)
+        ao_u1 = _eval_ao_unscreened(basis, blk, deriv=1)
         ao_u0 = ao_u1[0].copy()
         ao_u1.setflags(write=False)
         ao_u0.setflags(write=False)
         unscreened_chunks_d1.append((w_blk, ao_u1))
         unscreened_chunks_d0.append((w_blk, ao_u0))
-
-    assert w_stats.skipped_point_shell_fraction >= 0.60
-    assert w_stats.skipped_shell_chunk_fraction >= 0.40
 
     density = _synthetic_spd_density(basis, waters.n_electrons, seed=99)
 
@@ -421,20 +448,61 @@ def test_spatial_screening_skip_ratio_vxc_parity_and_cache_reuse(
         assert abs(ne_str - ne_cat) <= 1e-14
         assert float(np.max(np.abs(v_str - v_cat))) <= 1e-14
 
-    # Verify streaming GridAOCache.iter_batches reuses precomputed cutoffs without recomputing.
-    stream_cache = prepare_grid_ao_cache(basis, grid, deriv=1, chunk_size=512, cache_budget_bytes=0)
-    cutoff_calls = 0
 
-    def _fail_if_recomputed(*_args: object, **_kwargs: object) -> tuple[float, ...]:
-        nonlocal cutoff_calls
-        cutoff_calls += 1
-        raise AssertionError("streaming iter_batches recomputed shell cutoffs")
+def test_grid_ao_cache_streaming_replace_basis_recomputes_cutoffs() -> None:
+    """Verify dataclasses.replace on a streaming cache uses cutoffs from the new basis."""
 
-    monkeypatch.setattr(mol_grids, "_basis_shell_cutoffs_sq", _fail_if_recomputed)
-    monkeypatch.setattr(mol_grids, "_shell_cutoff_radius", _fail_if_recomputed)
-    batch_pts = sum(w.shape[0] for w, _ in stream_cache.iter_batches())
-    assert batch_pts == grid.n_grid
-    assert cutoff_calls == 0
+    co2 = MolecularSystem.from_positions(
+        ["C", "O", "O"],
+        [[0.0, 0.0, 0.0], [0.0, 0.0, 2.2], [0.0, 0.0, -2.2]],
+        unit="bohr",
+    )
+    basis = load_basis(co2, "def2-svp")
+    grid = build_molecular_grid(co2, level="coarse")
+
+    for deriv in (0, 1):
+        stream_cache = prepare_grid_ao_cache(basis, grid, deriv=deriv, cache_budget_bytes=0)
+        assert stream_cache.is_cached is False
+        concat_axis = 0 if deriv == 0 else 1
+
+        for scale in (0.5, 0.2):
+            scaled_shells = tuple(
+                BasisShell.from_raw(
+                    atom_index=sh.atom_index,
+                    center_bohr=sh.center_bohr,
+                    angular_momentum=sh.angular_momentum,
+                    exponents=sh.exponents * scale,
+                    raw_coefficients=sh.coefficients,
+                    spherical=sh.spherical,
+                )
+                for sh in basis.shells
+            )
+            scaled_basis = BasisSet(
+                name=f"co2-def2-svp-scale-{scale}",
+                role=basis.role,
+                spherical=basis.spherical,
+                shells=scaled_shells,
+                n_ao=basis.n_ao,
+                max_l=basis.max_l,
+            )
+            replaced = dataclasses.replace(stream_cache, basis=scaled_basis)
+            got = np.concatenate([ao for _, ao in replaced.iter_batches()], axis=concat_axis)
+
+            # Exact bitwise match against chunk-matched evaluation on the replaced basis.
+            ref_chunks = [
+                eval_ao_on_grid(
+                    scaled_basis,
+                    grid.coords_bohr[g0 : min(grid.n_grid, g0 + stream_cache.chunk_size)],
+                    deriv=deriv,
+                )
+                for g0 in range(0, grid.n_grid, stream_cache.chunk_size)
+            ]
+            ref_chunked = np.concatenate(ref_chunks, axis=concat_axis)
+            assert float(np.max(np.abs(got - ref_chunked))) == 0.0
+
+            # Also matches a single full-grid evaluation within the 1e-15 screening bound.
+            ref_full = eval_ao_on_grid(scaled_basis, grid.coords_bohr, deriv=deriv)
+            assert float(np.max(np.abs(got - ref_full))) <= 1e-15
 
 
 def test_becke_vectorized_parity_and_scratch_bounds() -> None:
@@ -628,12 +696,8 @@ def test_all_bundled_bases_cutoff_strict_bound_and_extreme_shell_guards() -> Non
                     n_ao=sh.n_functions,
                     max_l=sh.angular_momentum,
                 )
-                ao0 = _eval_ao_on_grid_impl(
-                    single, sh.center_bohr[None, :] + r0 * dirs, deriv=0, screen=False
-                )
-                ao1 = _eval_ao_on_grid_impl(
-                    single, sh.center_bohr[None, :] + r1 * dirs, deriv=1, screen=False
-                )
+                ao0 = _eval_ao_unscreened(single, sh.center_bohr[None, :] + r0 * dirs, deriv=0)
+                ao1 = _eval_ao_unscreened(single, sh.center_bohr[None, :] + r1 * dirs, deriv=1)
                 assert float(np.max(np.abs(ao0))) <= 1e-15, f"{basis_name} sph={spherical} d0"
                 assert float(np.max(np.abs(ao1))) <= 1e-15, f"{basis_name} sph={spherical} d1"
 
@@ -645,6 +709,7 @@ def test_all_bundled_bases_cutoff_strict_bound_and_extreme_shell_guards() -> Non
         ("mixed-overflow", 1, False, [1e308, 0.1], [[1.0], [1.0]]),
         ("r-hi-sq-overflow", 2, True, [1e-306], [[1.0]]),
     )
+    far_pt = np.array([[100.0, 0.0, 0.0]], dtype=np.float64)
     for label, ang, spherical, exps, coeffs in extreme_cases:
         sh = BasisShell(
             atom_index=0,
@@ -665,15 +730,9 @@ def test_all_bundled_bases_cutoff_strict_bound_and_extreme_shell_guards() -> Non
             max_l=ang,
         )
         assert _basis_shell_cutoffs_sq(single, deriv=1) == (math.inf,)
-        stats = _AOScreeningStats()
-        _eval_ao_on_grid_impl(
-            single,
-            np.array([[100.0, 0.0, 0.0]], dtype=np.float64),
-            deriv=0,
-            screen=True,
-            stats=stats,
-        )
-        assert stats.skipped_point_shells == 0
+        ao_s = eval_ao_on_grid(single, far_pt, deriv=0)
+        ao_u = _eval_ao_unscreened(single, far_pt, deriv=0)
+        assert np.array_equal(ao_s, ao_u)
 
     # Raw NaN inputs and non-positive tolerance also fail safe to +inf rather than 0.0.
     nan_arr = np.array([math.nan], dtype=np.float64)
@@ -690,43 +749,3 @@ def test_all_bundled_bases_cutoff_strict_bound_and_extreme_shell_guards() -> Non
         _shell_cutoff_radius_cached(0, True, one_arr.tobytes(), one_arr.tobytes(), 1, 1, 0.0)
         == math.inf
     )
-
-
-def test_grid_ao_cache_streaming_validation_guards() -> None:
-    """Verify hand-built streaming GridAOCache validates basis, grid, deriv, and chunk_size."""
-
-    h2 = MolecularSystem.from_positions(["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr")
-    h2_basis = load_basis(h2, "sto-3g")
-    h2_grid = build_molecular_grid(h2, level="coarse", n_radial=8, angular_degree=5)
-
-    h2o = MolecularSystem.from_positions(
-        ["O", "H", "H"],
-        [[0.0, 0.0, 0.0], [0.0, 1.43, 1.11], [0.0, -1.43, 1.11]],
-        unit="bohr",
-    )
-    h2o_basis = load_basis(h2o, "def2-svp")
-    h2o_grid = build_molecular_grid(h2o, level="coarse", n_radial=8, angular_degree=5)
-
-    invalid_caches = (
-        (GridAOCache(h2_basis, h2_grid, deriv=2, chunk_size=64, cached_chunks=None), "deriv"),
-        (GridAOCache(h2o_basis, h2o_grid, deriv=2, chunk_size=64, cached_chunks=None), "deriv"),
-        (
-            GridAOCache(h2o_basis, h2o_grid, deriv=True, chunk_size=64, cached_chunks=None),
-            "deriv",
-        ),
-        (
-            GridAOCache("not-a-basis", h2o_grid, deriv=1, chunk_size=64, cached_chunks=None),  # type: ignore[arg-type]
-            "basis",
-        ),
-        (
-            GridAOCache(h2o_basis, "not-a-grid", deriv=1, chunk_size=64, cached_chunks=None),  # type: ignore[arg-type]
-            "grid",
-        ),
-        (
-            GridAOCache(h2o_basis, h2o_grid, deriv=1, chunk_size=0, cached_chunks=None),
-            "chunk_size",
-        ),
-    )
-    for bad_cache, pattern in invalid_caches:
-        with pytest.raises(ValueError, match=pattern):
-            next(bad_cache.iter_batches())
