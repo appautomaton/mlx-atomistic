@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import mlx.core as mx
 import numpy as np
@@ -45,6 +46,8 @@ from mlx_atomistic.qc.mol_ks_grad import (
     run_rks_gradient,
     run_uks_gradient,
 )
+from mlx_atomistic.qc.mol_tda_grad import contract_tda_xc_gradient_rks, run_ri_tda_gradient
+from mlx_atomistic.qc.mol_tddft import run_ri_tda, run_ri_tddft, run_ri_utda
 from mlx_atomistic.qc.mol_xc import build_vxc_matrix, build_vxc_matrix_uks
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 
@@ -224,6 +227,7 @@ def test_becke_weight_derivative_fd_parity_and_invariance() -> None:
         weights=grid_sorted.weights[perm],
         atom_indices=grid_sorted.atom_indices[perm],
         level=grid_sorted.level,
+        atom_positions_bohr=mol_h2o.positions_bohr,
     )
     vals_s = np.exp(-0.4 * np.sum(grid_sorted.coords_bohr**2, axis=1))
     g_sorted = contract_becke_weight_gradient(mol_h2o, grid_sorted, vals_s)
@@ -237,6 +241,8 @@ def test_xc_ao_pulay_fixed_grid_and_moving_grid_fd_parity() -> None:
     mol = _bent_h2o()
     basis = load_basis(mol, "sto-3g")
     grid = build_molecular_grid(mol, level="coarse", n_radial=10, angular_degree=5)
+    # Finite differences below hold these points still while the atoms move.
+    free_grid = replace(grid, atom_positions_bohr=None)
     rks_ref = run_ri_rks(mol, basis, functional="pbe", grid=grid, config=_tight_rks_cfg("pbe"))
     d_fixed = rks_ref.density_matrix
     # 4-point Richardson FD eliminates O(h^2) truncation from sharp 1s core shells.
@@ -276,7 +282,7 @@ def test_xc_ao_pulay_fixed_grid_and_moving_grid_fd_parity() -> None:
 
             def _e_fixed(delta: float, _a: int = a, _k: int = k, _f: str = func) -> float:
                 b_d = load_basis(_displaced_system(mol, _a, _k, delta), "sto-3g")
-                return build_vxc_matrix(b_d, grid, d_fixed, _f)[0]
+                return build_vxc_matrix(b_d, free_grid, d_fixed, _f)[0]
 
             def _e_moving(
                 delta: float,
@@ -298,6 +304,7 @@ def test_xc_ao_pulay_fixed_grid_and_moving_grid_fd_parity() -> None:
     oh = _oh_radical()
     b_oh = load_basis(oh, "sto-3g")
     g_oh = build_molecular_grid(oh, level="coarse", n_radial=10, angular_degree=5)
+    free_g_oh = replace(g_oh, atom_positions_bohr=None)
     uks_ref = run_ri_uks(oh, b_oh, functional="pbe", grid=g_oh, config=_tight_uks_cfg("pbe"))
     pa = uks_ref.density_matrix_alpha
     pb = uks_ref.density_matrix_beta
@@ -329,7 +336,7 @@ def test_xc_ao_pulay_fixed_grid_and_moving_grid_fd_parity() -> None:
 
         def _eu_fixed(delta: float, _a: int = a, _k: int = k) -> float:
             b_d = load_basis(_displaced_system(oh, _a, _k, delta), "sto-3g")
-            return build_vxc_matrix_uks(b_d, g_oh, pa, pb, "pbe")[0]
+            return build_vxc_matrix_uks(b_d, free_g_oh, pa, pb, "pbe")[0]
 
         def _eu_moving(
             delta: float,
@@ -345,6 +352,70 @@ def test_xc_ao_pulay_fixed_grid_and_moving_grid_fd_parity() -> None:
 
         assert abs(g_uks_fixed[a, k] - _richardson(_eu_fixed)) < 1e-10
         assert abs(g_uks_moving[a, k] - _richardson(_eu_moving)) < 1e-10
+
+
+def test_grid_for_another_geometry_is_rejected() -> None:
+    """Verify energies, response, and gradients check which geometry the grid was built for."""
+
+    mol = _bent_h2o()
+    basis = load_basis(mol, "sto-3g")
+    aux = load_basis(mol, default_aux_basis("sto-3g", role="jkfit"))
+    ints = build_ri_integrals(mol, basis, aux_basis=aux)
+    grid = build_molecular_grid(mol, level="coarse", n_radial=8, angular_degree=5)
+    rks_cfg = RKSConfig(functional="lda", grid_level="coarse", backend="cpu")
+    uks_cfg = UKSConfig(functional="lda", grid_level="coarse", backend="cpu")
+    rks = run_rks(ints, basis, grid, config=rks_cfg)
+    uks = run_uks(ints, basis, grid, config=uks_cfg)
+    density = rks.density_matrix
+    half = 0.5 * density
+    response = {"system": mol, "basis": basis, "n_roots": 1}
+    options = {"functional": "lda", "aux_basis": aux, "integrals": ints, "backend": "cpu"}
+
+    energies = (
+        lambda g: run_rks(ints, basis, g, config=rks_cfg),
+        lambda g: run_uks(ints, basis, g, config=uks_cfg),
+        lambda g: build_vxc_matrix(basis, g, density, "lda"),
+        lambda g: build_vxc_matrix_uks(basis, g, half, half, "lda"),
+        lambda g: run_ri_tda(rks, ints, grid=g, **response),
+        lambda g: run_ri_tddft(rks, ints, grid=g, **response),
+        lambda g: run_ri_utda(uks, ints, grid=g, **response),
+    )
+    gradients = (
+        lambda g: contract_becke_weight_gradient(mol, g, np.ones(g.n_grid)),
+        lambda g: contract_xc_gradient_rks(mol, basis, g, density, "lda"),
+        lambda g: contract_xc_gradient_uks(mol, basis, g, half, half, "lda"),
+        lambda g: contract_tda_xc_gradient_rks(mol, basis, g, density, density, density, "lda"),
+        lambda g: run_rks_gradient(mol, basis, grid=g, rks_result=rks, **options),
+        lambda g: run_uks_gradient(mol, basis, grid=g, uks_result=uks, **options),
+        lambda g: run_ri_tda_gradient(mol, basis, grid=g, rks_result=rks, **options),
+    )
+    moved = build_molecular_grid(
+        _displaced_system(mol, 1, 1, 1e-4), level="coarse", n_radial=8, angular_degree=5
+    )
+    for consume in energies + gradients:
+        with pytest.raises(ValueError, match="built for a different geometry"):
+            consume(moved)
+
+    # Hand-built points without positions can integrate energies but cannot move with the atoms.
+    unlabelled = replace(grid, atom_positions_bohr=None)
+    assert run_rks(ints, basis, unlabelled, config=rks_cfg).total_energy == rks.total_energy
+    for consume in gradients:
+        with pytest.raises(ValueError, match="no atom_positions_bohr"):
+            consume(unlabelled)
+
+    # Unit conversion and FP32 coordinates of the same geometry are accepted.
+    for pos_ang in (
+        mol.positions_bohr * BOHR_TO_ANGSTROM,
+        np.asarray(mol.positions_bohr * BOHR_TO_ANGSTROM, dtype=np.float32),
+    ):
+        rounded = MolecularSystem.from_positions(mol.symbols, pos_ang, unit="angstrom")
+        near = build_molecular_grid(rounded, level="coarse", n_radial=8, angular_degree=5)
+        contract_xc_gradient_rks(mol, basis, near, density, "lda")
+
+    with pytest.raises(ValueError, match="was built for 2 atom"):
+        build_vxc_matrix(basis, build_molecular_grid(_oh_radical(), level="coarse"), density, "lda")
+    with pytest.raises(ValueError, match="atom_positions_bohr must be finite"):
+        replace(grid, atom_positions_bohr=np.zeros((3, 2)))
 
 
 def test_range_separated_eri_2c_and_3c_gradients_limit_and_fd() -> None:

@@ -92,6 +92,7 @@ from mlx_atomistic.qc.mol_grids import (
     GridAOCache,
     GridLevel,
     MolecularGrid,
+    _validate_grid_geometry,
     build_molecular_grid,
     eval_ao_on_grid,
     prepare_grid_ao_cache,
@@ -1043,9 +1044,11 @@ def contract_tda_xc_gradient_rks(
     grad_wt = np.zeros((n_atoms, 3), dtype=np.float64)
     if not spec.has_dft_xc or grid.n_grid == 0:
         return grad_ao, grad_wt
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(
+        grid,
+        system,
+        require_atom_positions=include_trans or include_wt,
+    )
 
     is_singlet = spin_norm == "singlet"
     ao_atom_idx = _ao_atom_indices(basis)
@@ -2109,6 +2112,8 @@ def _run_ri_tda_gradient_core(
     )
 
     if grid is not None:
+        if spec.has_dft_xc:
+            _validate_grid_geometry(grid, system, require_atom_positions=True)
         mol_grid = grid
     else:
         if norm_grid_level is not None:

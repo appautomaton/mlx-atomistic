@@ -102,6 +102,7 @@ from mlx_atomistic.qc.mol_grids import (
     GridLevel,
     MolecularGrid,
     _becke_heteroatom_matrix,
+    _validate_grid_geometry,
     bragg_slater_radius_bohr,
     build_molecular_grid,
     eval_ao_on_grid,
@@ -595,9 +596,7 @@ def contract_becke_weight_gradient(
     grad = np.zeros((n_atoms, 3), dtype=np.float64)
     if grid.n_grid == 0 or n_atoms < 2:
         return grad
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(grid, system, require_atom_positions=True)
 
     positions, pair_dist, pair_unit, a_ij = _becke_geometry_tables(system)
     sorted_atoms = bool(np.all(grid.atom_indices[:-1] <= grid.atom_indices[1:]))
@@ -761,9 +760,11 @@ def contract_xc_gradient_rks(
     grad_wt = np.zeros((n_atoms, 3), dtype=np.float64)
     if not spec.has_dft_xc or grid.n_grid == 0:
         return grad_ao, grad_wt
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(
+        grid,
+        system,
+        require_atom_positions=include_grid_translation or include_weight_gradient,
+    )
 
     ao_atom_idx = _ao_atom_indices(basis)
     chunk_size = _chunk_size_for_ao_deriv2(n_ao, is_gga=spec.is_gga)
@@ -913,9 +914,11 @@ def contract_xc_gradient_uks(
     grad_wt = np.zeros((n_atoms, 3), dtype=np.float64)
     if not spec.has_dft_xc or grid.n_grid == 0:
         return grad_ao, grad_wt
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(
+        grid,
+        system,
+        require_atom_positions=include_grid_translation or include_weight_gradient,
+    )
 
     ao_atom_idx = _ao_atom_indices(basis)
     chunk_size = _chunk_size_for_ao_deriv2(n_ao, is_gga=spec.is_gga)
@@ -2477,6 +2480,8 @@ def _resolve_ks_functional_and_grid(
         spec = resolve_functional("pbe")
 
     if grid is not None:
+        if spec.has_dft_xc:
+            _validate_grid_geometry(grid, system, require_atom_positions=True)
         mol_grid = grid
     else:
         if grid_level is not None:
@@ -2531,7 +2536,7 @@ def run_rks_gradient(
             ``"pbe"``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             ``default_aux_basis(basis.name, role="jkfit")`` when omitted.
-        grid: Optional pre-built `MolecularGrid` matching ``system``.
+        grid: Optional pre-built `MolecularGrid` built for ``system``.
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         rks_result: Optional converged `RKSResult` computed with the matching
@@ -2971,7 +2976,7 @@ def run_uks_gradient(
             ``"pbe"``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             ``default_aux_basis(basis.name, role="jkfit")`` when omitted.
-        grid: Optional pre-built `MolecularGrid` matching ``system``.
+        grid: Optional pre-built `MolecularGrid` built for ``system``.
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         uks_result: Optional converged `UKSResult` computed with the matching

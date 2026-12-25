@@ -32,6 +32,9 @@ __all__ = [
 _DEFAULT_GRID_CHUNK_SIZE = 2048
 _GRID_SCRATCH_CAP_BYTES = 32 << 20
 _AO_CACHE_BUDGET_BYTES = 64 << 20
+# Larger than rounding from unit conversion or FP32 coordinates of a molecule. A shift this
+# small changes XC forces by less than 1e-6 Hartree/bohr.
+_GRID_ATOM_POSITION_TOL_BOHR = 1e-6
 
 # Bragg-Slater atomic radii in Angstrom (Slater 1964, with Becke 1988 H radius
 # and noble-gas values for Z = 1..36).
@@ -295,12 +298,20 @@ class MolecularGrid:
             shape ``(n_grid,)``.
         level: Quadrature quality preset, one of ``"coarse"``, ``"medium"``,
             or ``"fine"``.
+        atom_positions_bohr: Optional read-only float64 nuclear positions of
+            shape ``(n_atoms, 3)`` in Bohr that the grid was built for.
+            `build_molecular_grid` always sets them. When present, functions
+            that take a grid with a molecule or basis reject a different
+            geometry. A hand-built grid may omit them for energies and response
+            calculations, but gradients that move the grid with the atoms
+            require them.
     """
 
     coords_bohr: np.ndarray
     weights: np.ndarray
     atom_indices: np.ndarray
     level: GridLevel
+    atom_positions_bohr: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.level, str) or self.level not in ("coarse", "medium", "fine"):
@@ -348,6 +359,22 @@ class MolecularGrid:
         if n_pts > 0 and bool(np.any(atoms < 0)):
             msg = "atom_indices must be nonnegative"
             raise ValueError(msg)
+        if self.atom_positions_bohr is not None:
+            if np.iscomplexobj(self.atom_positions_bohr):
+                msg = "atom_positions_bohr must be real-valued"
+                raise ValueError(msg)
+            centers = np.array(self.atom_positions_bohr, dtype=np.float64, copy=True, order="C")
+            if centers.ndim != 2 or centers.shape[1] != 3 or not np.all(np.isfinite(centers)):
+                msg = (
+                    "atom_positions_bohr must be finite with shape (n_atoms, 3), "
+                    f"got {centers.shape}"
+                )
+                raise ValueError(msg)
+            if n_pts > 0 and int(np.max(atoms)) >= centers.shape[0]:
+                msg = f"atom_indices must be below the {centers.shape[0]} atom_positions_bohr rows"
+                raise ValueError(msg)
+            centers.setflags(write=False)
+            object.__setattr__(self, "atom_positions_bohr", centers)
 
         coords.setflags(write=False)
         weights.setflags(write=False)
@@ -366,6 +393,11 @@ class MolecularGrid:
             and np.array_equal(self.coords_bohr, other.coords_bohr)
             and np.array_equal(self.weights, other.weights)
             and np.array_equal(self.atom_indices, other.atom_indices)
+            and (self.atom_positions_bohr is None) == (other.atom_positions_bohr is None)
+            and (
+                self.atom_positions_bohr is None
+                or np.array_equal(self.atom_positions_bohr, other.atom_positions_bohr)
+            )
         )
 
     @property
@@ -551,6 +583,7 @@ def build_molecular_grid(
             weights=empty_w,
             atom_indices=empty_a,
             level=level,
+            atom_positions_bohr=positions,
         )
 
     return MolecularGrid(
@@ -558,7 +591,51 @@ def build_molecular_grid(
         weights=np.concatenate(weights_parts),
         atom_indices=np.concatenate(atom_parts),
         level=level,
+        atom_positions_bohr=positions,
     )
+
+
+def _validate_grid_geometry(
+    grid: MolecularGrid,
+    owner: MolecularSystem | BasisSet,
+    *,
+    require_atom_positions: bool = False,
+) -> None:
+    """Require ``grid`` to be built for the geometry of ``owner``.
+
+    A grid without `MolecularGrid.atom_positions_bohr` passes unless
+    ``require_atom_positions`` is set. Any quadrature can integrate an energy, but
+    a gradient that moves grid points with their atoms has to know the atoms.
+    """
+
+    if isinstance(owner, MolecularSystem):
+        n_atoms = owner.n_atoms
+        centers = [(idx, owner.positions_bohr[idx]) for idx in range(n_atoms)]
+        if bool(np.any(grid.atom_indices >= n_atoms)):
+            msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
+            raise ValueError(msg)
+    else:
+        centers = [(shell.atom_index, shell.center_bohr) for shell in owner.shells]
+        n_atoms = max((idx for idx, _ in centers), default=-1) + 1
+    built_for = grid.atom_positions_bohr
+    if built_for is None:
+        if require_atom_positions:
+            msg = (
+                "grid has no atom_positions_bohr, which a moving-grid gradient requires. Use "
+                "build_molecular_grid or pass the positions to MolecularGrid"
+            )
+            raise ValueError(msg)
+        return
+    if built_for.shape[0] != n_atoms:
+        msg = f"grid was built for {built_for.shape[0]} atom(s), but {n_atoms} were given"
+        raise ValueError(msg)
+    shift = max((float(np.max(np.abs(pos - built_for[idx]))) for idx, pos in centers), default=0.0)
+    if shift > _GRID_ATOM_POSITION_TOL_BOHR:
+        msg = (
+            "grid was built for a different geometry (largest atom coordinate difference "
+            f"{shift:.3e} bohr). Rebuild it with build_molecular_grid"
+        )
+        raise ValueError(msg)
 
 
 def eval_ao_on_grid(
@@ -812,7 +889,8 @@ def prepare_grid_ao_cache(
         Frozen `GridAOCache` ready for iteration across SCF steps.
 
     Raises:
-        ValueError: If arguments have invalid types or out-of-range values.
+        ValueError: If arguments have invalid types or out-of-range values, or
+            ``grid`` was built for a different geometry than ``basis``.
     """
 
     if not isinstance(basis, BasisSet):
@@ -821,6 +899,7 @@ def prepare_grid_ao_cache(
     if not isinstance(grid, MolecularGrid):
         msg = f"grid must be a MolecularGrid, got {type(grid).__name__}"
         raise ValueError(msg)
+    _validate_grid_geometry(grid, basis)
     if isinstance(deriv, bool) or not isinstance(deriv, (int, np.integer)) or int(deriv) not in (
         0,
         1,
