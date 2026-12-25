@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
 from math import exp, sqrt
@@ -113,6 +114,8 @@ _ForceEvaluationMode = Literal[
     "energy",
     "diagnostic",
 ]
+
+_DEFAULT_STREAMING_BAROSTAT_PROPOSAL_HISTORY_CAP = 256
 
 
 @dataclass(frozen=True)
@@ -4832,9 +4835,10 @@ def simulate_npt(
         )
     _validate_barostat_cell_support(cell, barostat)
     initial_positions = as_mx_array(positions)
+    initial_positions_shape = initial_positions.shape
     barostat_topology = _prepare_barostat_topology(
         molecule_ids,
-        particle_count=initial_positions.shape[0],
+        particle_count=initial_positions_shape[0],
         dtype=initial_positions.dtype,
         constraints=constraints,
     )
@@ -4854,6 +4858,7 @@ def simulate_npt(
     current_step = config.initial_step
     current_time = config.initial_time
     current_positions = initial_positions
+    del initial_positions
     current_velocities = as_mx_array(velocities)
     current_masses = masses
     current_cell = cell
@@ -4879,9 +4884,9 @@ def simulate_npt(
     )
     active_thermostat: Thermostat = thermostat
     next_barostat_step = ((current_step // barostat.interval) + 1) * barostat.interval
-    segments: list[NVTResult] = []
-    cell_history_chunks: list[mx.array] = []
-    seen_reporter_events: set[tuple[str, int]] = set()
+    accumulator = _NPTSegmentAccumulator(cell_dtype=cell.matrix.dtype)
+    last_forwarded_step_by_type: dict[str, int] = {}
+    emitted_sample_count = 0
     (
         attempts,
         accepted_count,
@@ -4891,7 +4896,7 @@ def simulate_npt(
         axis_accepted,
         adaptation_attempts,
         adaptation_accepted,
-        proposal_history,
+        restored_proposal_history,
     ) = _restore_barostat_state(
         barostat,
         barostat_rng,
@@ -4900,6 +4905,12 @@ def simulate_npt(
         molecule_count=molecule_count,
         center_of_mass_motion_interval=config.center_of_mass_motion_interval,
     )
+    history_mode, history_cap = _resolve_barostat_proposal_history_policy(config)
+    proposal_history: deque[dict[str, Any]] = deque(
+        restored_proposal_history,
+        maxlen=history_cap,
+    )
+    del restored_proposal_history
     if barostat_state is not None and barostat_state.get(
         "final_pme_plan_fingerprints", []
     ) != list(_pme_plan_fingerprints(current_terms)):
@@ -4909,7 +4920,7 @@ def simulate_npt(
     if _resume_forces is not None:
         if barostat_state is None:
             raise ValueError("NPT checkpoint forces require restored barostat state")
-        if _resume_forces.shape != initial_positions.shape or not np.all(
+        if _resume_forces.shape != initial_positions_shape or not np.all(
             np.isfinite(_resume_forces)
         ):
             raise ValueError("NPT checkpoint forces must be finite and match positions")
@@ -4918,8 +4929,8 @@ def simulate_npt(
     boundary_term_names: tuple[str, ...] | None = None
     live_prepared_pipeline: _PreparedForcePipeline | None = None
 
-    while not segments or current_step < end_step:
-        is_first_segment = len(segments) == 0
+    while accumulator.segment_count == 0 or current_step < end_step:
+        is_first_segment = accumulator.segment_count == 0
         segment_end = min(end_step, next_barostat_step)
         segment_steps = segment_end - current_step
         is_final_segment = segment_end == end_step
@@ -4971,6 +4982,7 @@ def simulate_npt(
         _materialize_npt_segment(segment, prng_key=live_prng_key)
         segment_source_cell = current_cell
         proposal: BarostatProposal | None = None
+        proposal_record: dict[str, Any] | None = None
         accepted = False
         old_volume = float(np.asarray(current_cell.volume))
         boundary_has_sample = False
@@ -5023,7 +5035,11 @@ def simulate_npt(
                     molecule_ids=molecule_labels,
                     barostat_topology=barostat_topology,
                 )
-            boundary_has_sample = (
+            buffered_has_boundary_sample = any(
+                event.event_type == "sample" and event.step == final_state.step
+                for event in buffered_events
+            )
+            boundary_has_sample = buffered_has_boundary_sample or (
                 segment.sampled_steps.shape[0] > 0
                 and int(np.asarray(segment.sampled_steps[-1])) == final_state.step
             )
@@ -5095,6 +5111,7 @@ def simulate_npt(
             final_state = segment.final_state
             boundary_constraint_error = segment_carry.boundary_constraint_error
         sampled_frame_count = int(segment.sampled_positions.shape[0])
+        segment_cells: mx.array | None = None
         if sampled_frame_count > 0:
             segment_cells = mx.broadcast_to(
                 segment_source_cell.matrix,
@@ -5105,28 +5122,25 @@ def simulate_npt(
                     segment_cells,
                     current_cell.matrix,
                 )
-        else:
-            segment_cells = mx.zeros((0, 3, 3), dtype=segment_source_cell.matrix.dtype)
         _materialize_npt_segment(segment, segment_cells, prng_key=live_prng_key)
-        cell_history_chunks.append(segment_cells)
-        segments.append(segment)
+        accumulator.add_segment(segment, segment_cells=segment_cells)
         boundary_forces = final_state.forces
 
-        _forward_npt_segment_events(
+        emitted_sample_count += _forward_npt_segment_events(
             buffered_events,
             reporters_tuple,
             segment=segment,
             final_cell=current_cell,
-            seen=seen_reporter_events,
+            last_forwarded_step_by_type=last_forwarded_step_by_type,
         )
-        if should_attempt and proposal is not None:
+        if should_attempt and proposal_record is not None:
             _notify_barostat_reporters(
                 reporters_tuple,
                 final_state=final_state,
                 final_cell=current_cell,
                 metadata={
                     **_barostat_metadata(barostat),
-                    **proposal_history[-1],
+                    **proposal_record,
                 },
             )
             next_barostat_step += barostat.interval
@@ -5142,11 +5156,15 @@ def simulate_npt(
                 chain_position=float(segment.thermostat_metadata["chain_position"]),
                 chain_velocity=float(segment.thermostat_metadata["chain_velocity"]),
             )
+        # Drop references to the completed segment and its buffered events
+        # before the next barostat interval allocates new states.
+        buffered_events.clear()
+        del segment, segment_cells, buffered_events
         if current_step >= end_step:
             break
 
-    production = _concatenate_nvt_segments(segments)
-    cell_matrix = mx.concatenate(cell_history_chunks, axis=0)
+    production = accumulator.finalize_production()
+    cell_matrix = accumulator.finalize_cell_matrix()
     cell_lengths = mx.sqrt(mx.sum(cell_matrix * cell_matrix, axis=2))
     volumes = (
         cell_matrix[:, 0, 0]
@@ -5165,6 +5183,25 @@ def simulate_npt(
             - cell_matrix[:, 1, 1] * cell_matrix[:, 2, 0]
         )
     )
+    proposal_history_list = list(proposal_history)
+    dropped_count = attempts - len(proposal_history_list)
+    emitted_history_mode = history_mode
+    emitted_history_cap = history_cap
+    if emitted_history_mode == "full" and dropped_count > 0:
+        # Resuming a previously bounded checkpoint with retain_sampled_frames=True
+        # cannot recover dropped proposals, so keep bounded schema metadata.
+        emitted_history_mode = "bounded"
+        emitted_history_cap = len(proposal_history_list)
+    elif (
+        emitted_history_mode == "bounded"
+        and emitted_history_cap is not None
+        and emitted_history_cap > 0
+        and attempts > 0
+        and len(proposal_history_list) == 0
+    ):
+        # Resuming a zero-cap checkpoint with zero new attempts leaves no retained
+        # records, so keep cap zero to satisfy bounded checkpoint validation.
+        emitted_history_cap = 0
     barostat_metadata = _barostat_metadata(barostat)
     barostat_metadata.update(
         {
@@ -5174,13 +5211,18 @@ def simulate_npt(
             "initial_volume": float(np.asarray(cell.volume)),
             "final_volume": float(np.asarray(current_cell.volume)),
             "molecule_count": molecule_count,
+            "sampled_frame_count": emitted_sample_count,
             "proposal_volume_step": proposal_volume_step,
             "proposal_volume_steps": proposal_volume_steps,
             "axis_attempts": axis_attempts,
             "axis_accepted": axis_accepted,
             "adaptation_attempts": adaptation_attempts,
             "adaptation_accepted": adaptation_accepted,
-            "proposal_history": proposal_history,
+            "proposal_history_schema_version": 2,
+            "proposal_history_mode": emitted_history_mode,
+            "proposal_history_max_entries": emitted_history_cap,
+            "proposal_history_dropped_count": dropped_count,
+            "proposal_history": proposal_history_list,
             "rng_state": dict(barostat_rng.bit_generator.state),
             "center_of_mass_motion_interval": config.center_of_mass_motion_interval,
             "final_pme_plan_fingerprints": list(_pme_plan_fingerprints(current_terms)),
@@ -5252,65 +5294,232 @@ def _nvt_boundary_diagnostics(
     )
 
 
-def _concatenate_nvt_segments(segments: list[NVTResult]) -> NVTResult:
-    if not segments:
-        msg = "NPT integration requires at least one NVT segment"
-        raise ValueError(msg)
+class _NPTSegmentAccumulator:
+    """Incrementally combine NPT segment outputs without retaining past segment states."""
 
-    def concatenate(field_name: str) -> mx.array:
-        chunks = [getattr(segment, field_name) for segment in segments]
-        return mx.concatenate(chunks, axis=0)
+    _TEMPLATE_FIELDS = (
+        "sampled_positions",
+        "sampled_velocities",
+        "sampled_steps",
+        "sampled_time",
+        "diagnostic_steps",
+        "diagnostic_time",
+        "potential_energy",
+        "kinetic_energy",
+        "temperature",
+        "virial_tensor",
+        "pressure_tensor",
+        "pressure",
+        "pair_count",
+        "rebuild_count",
+        "constraint_max_error",
+    )
 
-    first = segments[0]
-    final = segments[-1]
-    runtime_sync_report: dict[str, int | float] = {}
-    for key in final.runtime_sync_report:
-        runtime_sync_report[key] = sum(
-            float(segment.runtime_sync_report.get(key, 0.0))
-            if "seconds" in key
-            else int(segment.runtime_sync_report.get(key, 0))
-            for segment in segments
+    def __init__(self, *, cell_dtype: mx.Dtype | None = None) -> None:
+        self.segment_count: int = 0
+        self._cell_dtype: mx.Dtype | None = cell_dtype
+        self._term_names: tuple[str, ...] = ()
+        self._sampled_positions_chunks: list[mx.array] = []
+        self._sampled_velocities_chunks: list[mx.array] = []
+        self._sampled_steps_chunks: list[mx.array] = []
+        self._sampled_time_chunks: list[mx.array] = []
+        self._cell_history_chunks: list[mx.array] = []
+        self._diagnostic_steps_chunks: list[mx.array] = []
+        self._diagnostic_time_chunks: list[mx.array] = []
+        self._potential_energy_chunks: list[mx.array] = []
+        self._kinetic_energy_chunks: list[mx.array] = []
+        self._potential_energy_by_term_chunks: dict[str, list[mx.array]] = {}
+        self._temperature_chunks: list[mx.array] = []
+        self._virial_tensor_chunks: list[mx.array] = []
+        self._pressure_tensor_chunks: list[mx.array] = []
+        self._pressure_chunks: list[mx.array] = []
+        self._pair_count_chunks: list[mx.array] = []
+        self._rebuild_count_chunks: list[mx.array] = []
+        self._constraint_max_error_chunks: list[mx.array] = []
+        self._empty_templates: dict[str, tuple[tuple[int, ...], mx.Dtype]] = {}
+        self._term_dtypes: dict[str, mx.Dtype] = {}
+        self._latest_final_state: SimulationState | None = None
+        self._latest_target_temperature: float = 0.0
+        self._latest_thermostat_metadata: dict[str, Any] = {}
+        self._latest_nonbonded_report: dict[str, int | float | str | None] = {}
+        self._latest_route_profile: dict[str, Any] = {}
+        self._latest_runtime_sync_keys: tuple[str, ...] = ()
+        self._runtime_sync_totals: dict[str, int | float] = {}
+        self._force_evaluation_wall_seconds: float = 0.0
+
+    def add_segment(
+        self,
+        segment: NVTResult,
+        *,
+        segment_cells: mx.array | None = None,
+    ) -> None:
+        """Record one completed NPT segment and release previous state references."""
+
+        if self.segment_count == 0:
+            for field_name in self._TEMPLATE_FIELDS:
+                arr = getattr(segment, field_name)
+                self._empty_templates[field_name] = (tuple(arr.shape[1:]), arr.dtype)
+        if not self._term_names and segment.potential_energy_by_term:
+            self._term_names = tuple(segment.potential_energy_by_term.keys())
+            self._potential_energy_by_term_chunks = {name: [] for name in self._term_names}
+            self._term_dtypes = {
+                name: arr.dtype for name, arr in segment.potential_energy_by_term.items()
+            }
+        if self._cell_dtype is None and segment_cells is not None:
+            self._cell_dtype = segment_cells.dtype
+
+        self.segment_count += 1
+        self._latest_final_state = segment.final_state
+        self._latest_target_temperature = segment.target_temperature
+        self._latest_thermostat_metadata = segment.thermostat_metadata
+        self._latest_nonbonded_report = segment.nonbonded_report
+        self._latest_route_profile = segment.route_profile
+        self._latest_runtime_sync_keys = tuple(segment.runtime_sync_report.keys())
+
+        for key, value in segment.runtime_sync_report.items():
+            if "seconds" in key:
+                self._runtime_sync_totals[key] = float(
+                    self._runtime_sync_totals.get(key, 0.0)
+                ) + float(value)
+            else:
+                self._runtime_sync_totals[key] = int(
+                    self._runtime_sync_totals.get(key, 0)
+                ) + int(value)
+        self._force_evaluation_wall_seconds += float(
+            segment.nonbonded_report.get("force_evaluation_wall_seconds", 0.0)
         )
-    nonbonded_report = dict(final.nonbonded_report)
-    nonbonded_report["force_evaluation_wall_seconds"] = sum(
-        float(segment.nonbonded_report.get("force_evaluation_wall_seconds", 0.0))
-        for segment in segments
-    )
-    potential_energy = concatenate("potential_energy")
-    kinetic_energy_values = concatenate("kinetic_energy")
-    term_names = tuple(first.potential_energy_by_term.keys())
-    return replace(
-        final,
-        sampled_positions=concatenate("sampled_positions"),
-        sampled_velocities=concatenate("sampled_velocities"),
-        sampled_steps=concatenate("sampled_steps"),
-        sampled_time=concatenate("sampled_time"),
-        diagnostic_steps=concatenate("diagnostic_steps"),
-        diagnostic_time=concatenate("diagnostic_time"),
-        potential_energy=potential_energy,
-        kinetic_energy=kinetic_energy_values,
-        total_energy=potential_energy + kinetic_energy_values,
-        potential_energy_by_term={
-            name: mx.concatenate(
-                [
-                    segment.potential_energy_by_term[name]
-                    for segment in segments
-                    if name in segment.potential_energy_by_term
-                ],
-                axis=0,
-            )
-            for name in term_names
-        },
-        temperature=concatenate("temperature"),
-        virial_tensor=concatenate("virial_tensor"),
-        pressure_tensor=concatenate("pressure_tensor"),
-        pressure=concatenate("pressure"),
-        pair_count=concatenate("pair_count"),
-        rebuild_count=concatenate("rebuild_count"),
-        constraint_max_error=concatenate("constraint_max_error"),
-        nonbonded_report=nonbonded_report,
-        runtime_sync_report=runtime_sync_report,
-    )
+
+        if int(segment.sampled_positions.shape[0]) > 0:
+            self._sampled_positions_chunks.append(segment.sampled_positions)
+            self._sampled_velocities_chunks.append(segment.sampled_velocities)
+            self._sampled_steps_chunks.append(segment.sampled_steps)
+            self._sampled_time_chunks.append(segment.sampled_time)
+            if segment_cells is not None:
+                self._cell_history_chunks.append(segment_cells)
+
+        if int(segment.diagnostic_steps.shape[0]) > 0:
+            self._diagnostic_steps_chunks.append(segment.diagnostic_steps)
+            self._diagnostic_time_chunks.append(segment.diagnostic_time)
+            self._potential_energy_chunks.append(segment.potential_energy)
+            self._kinetic_energy_chunks.append(segment.kinetic_energy)
+            for name in self._term_names:
+                if name in segment.potential_energy_by_term:
+                    self._potential_energy_by_term_chunks[name].append(
+                        segment.potential_energy_by_term[name]
+                    )
+            self._temperature_chunks.append(segment.temperature)
+            self._virial_tensor_chunks.append(segment.virial_tensor)
+            self._pressure_tensor_chunks.append(segment.pressure_tensor)
+            self._pressure_chunks.append(segment.pressure)
+            self._pair_count_chunks.append(segment.pair_count)
+            self._rebuild_count_chunks.append(segment.rebuild_count)
+            self._constraint_max_error_chunks.append(segment.constraint_max_error)
+
+    def _concat_or_empty(self, chunks: list[mx.array], field_name: str) -> mx.array:
+        if len(chunks) == 1:
+            return chunks[0]
+        if chunks:
+            return mx.concatenate(chunks, axis=0)
+        tail_shape, dtype = self._empty_templates[field_name]
+        return mx.zeros((0, *tail_shape), dtype=dtype)
+
+    def finalize_production(self) -> NVTResult:
+        """Assemble the combined `NVTResult` from all accumulated segments."""
+
+        if self.segment_count == 0 or self._latest_final_state is None:
+            msg = "NPT integration requires at least one NVT segment"
+            raise ValueError(msg)
+        runtime_sync_report: dict[str, int | float] = {}
+        for key in self._latest_runtime_sync_keys:
+            if "seconds" in key:
+                runtime_sync_report[key] = float(self._runtime_sync_totals.get(key, 0.0))
+            else:
+                runtime_sync_report[key] = int(self._runtime_sync_totals.get(key, 0))
+        nonbonded_report = dict(self._latest_nonbonded_report)
+        nonbonded_report["force_evaluation_wall_seconds"] = self._force_evaluation_wall_seconds
+        potential_energy = self._concat_or_empty(
+            self._potential_energy_chunks,
+            "potential_energy",
+        )
+        kinetic_energy_values = self._concat_or_empty(
+            self._kinetic_energy_chunks,
+            "kinetic_energy",
+        )
+        potential_energy_by_term: dict[str, mx.array] = {}
+        for name in self._term_names:
+            term_chunks = self._potential_energy_by_term_chunks[name]
+            if len(term_chunks) == 1:
+                potential_energy_by_term[name] = term_chunks[0]
+            elif term_chunks:
+                potential_energy_by_term[name] = mx.concatenate(term_chunks, axis=0)
+            else:
+                potential_energy_by_term[name] = mx.zeros((0,), dtype=self._term_dtypes[name])
+        return NVTResult(
+            sampled_positions=self._concat_or_empty(
+                self._sampled_positions_chunks,
+                "sampled_positions",
+            ),
+            sampled_velocities=self._concat_or_empty(
+                self._sampled_velocities_chunks,
+                "sampled_velocities",
+            ),
+            sampled_steps=self._concat_or_empty(
+                self._sampled_steps_chunks,
+                "sampled_steps",
+            ),
+            sampled_time=self._concat_or_empty(
+                self._sampled_time_chunks,
+                "sampled_time",
+            ),
+            diagnostic_steps=self._concat_or_empty(
+                self._diagnostic_steps_chunks,
+                "diagnostic_steps",
+            ),
+            diagnostic_time=self._concat_or_empty(
+                self._diagnostic_time_chunks,
+                "diagnostic_time",
+            ),
+            potential_energy=potential_energy,
+            kinetic_energy=kinetic_energy_values,
+            total_energy=potential_energy + kinetic_energy_values,
+            potential_energy_by_term=potential_energy_by_term,
+            temperature=self._concat_or_empty(self._temperature_chunks, "temperature"),
+            virial_tensor=self._concat_or_empty(self._virial_tensor_chunks, "virial_tensor"),
+            pressure_tensor=self._concat_or_empty(
+                self._pressure_tensor_chunks,
+                "pressure_tensor",
+            ),
+            pressure=self._concat_or_empty(self._pressure_chunks, "pressure"),
+            pair_count=self._concat_or_empty(self._pair_count_chunks, "pair_count"),
+            rebuild_count=self._concat_or_empty(self._rebuild_count_chunks, "rebuild_count"),
+            constraint_max_error=self._concat_or_empty(
+                self._constraint_max_error_chunks,
+                "constraint_max_error",
+            ),
+            final_state=self._latest_final_state,
+            target_temperature=self._latest_target_temperature,
+            thermostat_metadata=self._latest_thermostat_metadata,
+            nonbonded_report=nonbonded_report,
+            runtime_sync_report=runtime_sync_report,
+            route_profile=self._latest_route_profile,
+        )
+
+    def finalize_cell_matrix(self) -> mx.array:
+        """Assemble the sampled cell-matrix history or return an empty array."""
+
+        if len(self._cell_history_chunks) == 1:
+            return self._cell_history_chunks[0]
+        if self._cell_history_chunks:
+            return mx.concatenate(self._cell_history_chunks, axis=0)
+        cell_dtype = mx.float32 if self._cell_dtype is None else self._cell_dtype
+        return mx.zeros((0, 3, 3), dtype=cell_dtype)
+
+
+def _concatenate_nvt_segments(segments: list[NVTResult]) -> NVTResult:
+    accumulator = _NPTSegmentAccumulator()
+    for segment in segments:
+        accumulator.add_segment(segment)
+    return accumulator.finalize_production()
 
 
 def _forward_npt_segment_events(
@@ -5319,13 +5528,17 @@ def _forward_npt_segment_events(
     *,
     segment: NVTResult,
     final_cell: Cell,
-    seen: set[tuple[str, int]],
-) -> None:
+    last_forwarded_step_by_type: dict[str, int],
+) -> int:
+    emitted_samples = 0
     for event in events:
-        key = (event.event_type, event.step)
-        if key in seen:
+        if event.step <= last_forwarded_step_by_type.get(event.event_type, -1):
             continue
-        seen.add(key)
+        last_forwarded_step_by_type[event.event_type] = event.step
+        if event.event_type == "sample":
+            emitted_samples += 1
+        if not reporters:
+            continue
         forwarded = replace(event, ensemble="npt")
         if event.step == segment.final_state.step:
             if event.event_type == "sample":
@@ -5357,6 +5570,7 @@ def _forward_npt_segment_events(
                 )
         for reporter in reporters:
             reporter(forwarded)
+    return emitted_samples
 
 
 def _npt_production_with_final_barostat_state(
@@ -6424,10 +6638,7 @@ def _restore_barostat_state(
         if any(adaptation_accepted[axis] > adaptation_attempts[axis] for axis in "xyz"):
             msg = "barostat checkpoint adaptation counters are invalid"
             raise ValueError(msg)
-    history = restored.get("proposal_history")
-    if not isinstance(history, list) or len(history) != attempts:
-        msg = "barostat checkpoint proposal history does not match attempts"
-        raise ValueError(msg)
+    history = _restore_barostat_proposal_history(restored, attempts=attempts)
     rng_state = restored.get("rng_state")
     if not isinstance(rng_state, dict):
         msg = "barostat checkpoint RNG state is missing"
@@ -6446,8 +6657,116 @@ def _restore_barostat_state(
         axis_accepted,
         adaptation_attempts,
         adaptation_accepted,
-        [dict(record) for record in history],
+        history,
     )
+
+
+def _is_non_bool_int(value: Any) -> bool:
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
+
+
+def _resolve_barostat_proposal_history_policy(
+    config: SimulationConfig,
+) -> tuple[str, int | None]:
+    if config.max_barostat_proposal_history is not None:
+        return "bounded", int(config.max_barostat_proposal_history)
+    if not config.retain_sampled_frames:
+        return "bounded", _DEFAULT_STREAMING_BAROSTAT_PROPOSAL_HISTORY_CAP
+    return "full", None
+
+
+def _restore_barostat_proposal_history(
+    restored: dict[str, Any],
+    *,
+    attempts: int,
+) -> list[dict[str, Any]]:
+    history_mode = restored.get("proposal_history_mode", "full")
+    schema_version = restored.get("proposal_history_schema_version")
+    history = restored.get("proposal_history")
+    if history_mode == "full":
+        if schema_version is not None and (
+            not _is_non_bool_int(schema_version) or int(schema_version) not in {1, 2}
+        ):
+            msg = "barostat checkpoint proposal_history_schema_version is unsupported"
+            raise ValueError(msg)
+        if (
+            "proposal_history_max_entries" in restored
+            and restored["proposal_history_max_entries"] is not None
+        ):
+            msg = "full barostat checkpoint proposal_history_max_entries must be None"
+            raise ValueError(msg)
+        if "proposal_history_dropped_count" in restored:
+            dropped = restored["proposal_history_dropped_count"]
+            if not _is_non_bool_int(dropped) or int(dropped) != 0:
+                msg = "full barostat checkpoint proposal_history_dropped_count must be zero"
+                raise ValueError(msg)
+        if not isinstance(history, list) or len(history) != attempts:
+            msg = "barostat checkpoint proposal history does not match attempts"
+            raise ValueError(msg)
+        return [dict(record) for record in history]
+
+    if history_mode != "bounded":
+        msg = f"unsupported barostat checkpoint proposal_history_mode: {history_mode!r}"
+        raise ValueError(msg)
+
+    if schema_version is not None and (
+        not _is_non_bool_int(schema_version) or int(schema_version) != 2
+    ):
+        msg = "bounded barostat checkpoint requires proposal_history_schema_version 2"
+        raise ValueError(msg)
+    cap = restored.get("proposal_history_max_entries")
+    if not _is_non_bool_int(cap) or int(cap) < 0:
+        msg = (
+            "bounded barostat checkpoint proposal_history_max_entries "
+            "must be a non-negative integer"
+        )
+        raise ValueError(msg)
+    cap_int = int(cap)
+    dropped = restored.get("proposal_history_dropped_count")
+    if not _is_non_bool_int(dropped) or int(dropped) < 0:
+        msg = (
+            "bounded barostat checkpoint proposal_history_dropped_count "
+            "must be a non-negative integer"
+        )
+        raise ValueError(msg)
+    dropped_int = int(dropped)
+    if not isinstance(history, list):
+        msg = "bounded barostat checkpoint proposal_history must be a list"
+        raise ValueError(msg)
+    if len(history) > cap_int:
+        msg = "bounded barostat checkpoint proposal_history exceeds proposal_history_max_entries"
+        raise ValueError(msg)
+    if dropped_int + len(history) != attempts:
+        msg = (
+            "bounded barostat checkpoint proposal_history_dropped_count plus "
+            "retained proposal_history length does not match attempts"
+        )
+        raise ValueError(msg)
+    if cap_int > 0 and attempts > 0 and (len(history) < 1 or len(history) > min(attempts, cap_int)):
+        msg = "bounded barostat checkpoint proposal_history length is inconsistent with attempts"
+        raise ValueError(msg)
+    restored_records: list[dict[str, Any]] = []
+    expected_attempt = dropped_int + 1
+    for record in history:
+        if not isinstance(record, dict):
+            msg = "bounded barostat checkpoint proposal_history entries must be mappings"
+            raise ValueError(msg)
+        attempt_value = record.get("attempt")
+        if not _is_non_bool_int(attempt_value) or int(attempt_value) != expected_attempt:
+            msg = (
+                "bounded barostat checkpoint proposal_history attempt numbers "
+                "must be consecutive and end at attempts"
+            )
+            raise ValueError(msg)
+        expected_attempt += 1
+        restored_records.append(dict(record))
+    if restored_records and int(restored_records[-1]["attempt"]) != attempts:
+        msg = (
+            "bounded barostat checkpoint trailing proposal_history attempt "
+            "does not match attempts"
+        )
+        raise ValueError(msg)
+    return restored_records
 
 
 def _restore_barostat_axis_counts(value: Any, *, name: str) -> dict[str, int]:
@@ -6515,7 +6834,8 @@ def _notify_barostat_reporters(
     final_cell: Cell,
     metadata: dict[str, Any],
 ) -> None:
-    if reporters is None:
+    normalized_reporters = _normalize_reporters(reporters)
+    if not normalized_reporters:
         return
     event_metadata = dict(metadata)
     event_metadata["final_cell"] = np.asarray(final_cell.matrix, dtype=np.float32).tolist()
@@ -6528,5 +6848,5 @@ def _notify_barostat_reporters(
         barostat=event_metadata,
         cell=final_cell,
     )
-    for reporter in _normalize_reporters(reporters):
+    for reporter in normalized_reporters:
         reporter(event)

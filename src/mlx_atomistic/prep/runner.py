@@ -537,6 +537,29 @@ def _simulation_config_with_virtual_sites(*, virtual_sites=None, **kwargs) -> Si
     return SimulationConfig(virtual_sites=virtual_sites, **kwargs)
 
 
+def _npt_sampled_frame_count(
+    result: Any,
+    *,
+    retain_sampled_frames: bool,
+) -> int:
+    """Return the emitted NPT sample frame count for cell-history cursor updates."""
+
+    retained_frames = int(np.asarray(result.cell_history).shape[0])
+    barostat_metadata = getattr(result, "barostat_metadata", None) or {}
+    recorded = barostat_metadata.get("sampled_frame_count")
+    if retain_sampled_frames:
+        if recorded is not None and int(recorded) != retained_frames:
+            msg = (
+                "NPT barostat_metadata sampled_frame_count does not match "
+                "retained cell_history frame count"
+            )
+            raise ValueError(msg)
+        return retained_frames
+    if recorded is None:
+        return retained_frames
+    return int(recorded)
+
+
 class _VirtualSiteForceAdapter:
     name = "virtual_site_force_adapter"
     supports_virial = True
@@ -1658,6 +1681,7 @@ def run_mlx(
     dcd_flush_interval: int = 1,
     thermo_log_flush_interval: int = 1,
     retain_sampled_frames: bool | None = None,
+    max_barostat_proposal_history: int | None = None,
     _capture_outputs: dict[str, Any] | None = None,
 ):
     """Run an MLX NVT or admitted NPT trajectory and optionally save it."""
@@ -1716,6 +1740,15 @@ def run_mlx(
     effective_retain_sampled_frames = (
         True if retain_sampled_frames is None else bool(retain_sampled_frames)
     )
+    if max_barostat_proposal_history is not None:
+        if (
+            isinstance(max_barostat_proposal_history, bool)
+            or not isinstance(max_barostat_proposal_history, (int, np.integer))
+            or int(max_barostat_proposal_history) < 0
+        ):
+            msg = "max_barostat_proposal_history must be a non-negative integer or None"
+            raise ValueError(msg)
+        max_barostat_proposal_history = int(max_barostat_proposal_history)
     if not effective_retain_sampled_frames and xtc_out is not None:
         msg = "xtc_out requires retain_sampled_frames=True"
         raise ValueError(msg)
@@ -2011,6 +2044,7 @@ def run_mlx(
                     diagnostic_interval=diagnostic_interval,
                     compile_force_evaluator=compile_force_evaluator,
                     retain_sampled_frames=effective_retain_sampled_frames,
+                    max_barostat_proposal_history=max_barostat_proposal_history,
                     pressure_diagnostics=pressure_diagnostics,
                     pressure_virial_mode="analytic",
                     initial_step=initial_step,
@@ -2106,6 +2140,7 @@ def run_mlx(
                     diagnostic_interval=diagnostic_interval,
                     compile_force_evaluator=compile_force_evaluator,
                     retain_sampled_frames=effective_retain_sampled_frames,
+                    max_barostat_proposal_history=max_barostat_proposal_history,
                     pressure_diagnostics=pressure_diagnostics,
                     initial_step=initial_step,
                     initial_time=initial_time,
@@ -2147,13 +2182,18 @@ def run_mlx(
         )
         nonbonded_report.update(runtime_execution_contract)
         nonbonded_report["constraint_solver_report"] = constraint_solver_report
+    npt_segment_sample_frames = (
+        _npt_sampled_frame_count(
+            result,
+            retain_sampled_frames=effective_retain_sampled_frames,
+        )
+        if use_npt
+        else 0
+    )
     if checkpoint_out is not None:
         result_cell_history_cursor = cell_history_cursor
         if use_npt:
-            result_cell_history_cursor += max(
-                int(np.asarray(result.cell_history).shape[0]) - 1,
-                0,
-            )
+            result_cell_history_cursor += max(npt_segment_sample_frames - 1, 0)
         checkpoint_cell = result.final_cell if use_npt else run_cell
         checkpoint_thermostat = {
             "temperature": temperature,
@@ -2369,7 +2409,7 @@ def run_mlx(
             metadata["barostat_max_log_volume_scale"] = barostat_max_log_volume_scale
             metadata["cell_history_cursor_start"] = cell_history_cursor
             metadata["cell_history_cursor_end"] = cell_history_cursor + max(
-                int(np.asarray(result.cell_history).shape[0]) - 1,
+                npt_segment_sample_frames - 1,
                 0,
             )
         metadata["platform_readiness"] = {
