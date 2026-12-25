@@ -2321,6 +2321,21 @@ def _validate_rks_result_for_gradient(
     return mo_coeff, eps_mo, _symmetrize_matrix(fock_rks)
 
 
+def _uks_failure_message(uks: UKSResult) -> str:
+    """Return why a UKS result is not converged."""
+
+    if uks.charge_transfer_suspected:
+        return (
+            "RI-UKS reached a state that fails the charge-transfer test of run_uks, and repeating "
+            "the SCF did not resolve it. To use a chosen state, pass its densities to run_uks as "
+            "initial_density, and pass that result as uks_result"
+        )
+    return (
+        f"RI-UKS failed to converge in {uks.iterations} iterations "
+        f"(max_diis_error={uks.max_diis_error:.3e})"
+    )
+
+
 def _validate_uks_result_for_gradient(
     uks_result: UKSResult,
     system: MolecularSystem,
@@ -2342,6 +2357,8 @@ def _validate_uks_result_for_gradient(
         raise ValueError(msg)
     if not isinstance(uks_result.converged, bool) or not uks_result.converged:
         msg = "analytical gradient requires a converged UKSResult"
+        if uks_result.charge_transfer_suspected:
+            msg += f". {_uks_failure_message(uks_result)}"
         raise ValueError(msg)
     if uks_result.functional != spec.name:
         msg = (
@@ -3199,11 +3216,7 @@ def run_uks_gradient(
                 config=eff_uks_cfg,
             )
             if not uks.converged:
-                msg = (
-                    f"RI-UKS failed to converge in {uks.iterations} iterations "
-                    f"(max_diis_error={uks.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+                raise ValueError(_uks_failure_message(uks))
         else:
             uks = uks_result
     else:
@@ -3256,11 +3269,7 @@ def run_uks_gradient(
                 config=eff_uks_cfg,
             )
             if not uks.converged:
-                msg = (
-                    f"RI-UKS failed to converge in {uks.iterations} iterations "
-                    f"(max_diis_error={uks.max_diis_error:.3e})"
-                )
-                raise ValueError(msg)
+                raise ValueError(_uks_failure_message(uks))
         else:
             uks = uks_result
 

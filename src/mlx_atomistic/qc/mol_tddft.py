@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -64,6 +65,7 @@ _DEFAULT_DENSITY_FLOOR: float = 1e-15
 _SF_UNPOLARIZED_TOL: float = 1e-10
 _SF_GGA_RELATIVE_POL_TOL: float = 1e-2
 _SF_LDA_RELATIVE_POL_TOL: float = 1e-6
+_SF_FLOOR_ENERGY_TOL_HA: float = 1e-6
 _FD_REL_STEP: float = 1e-4
 _RI_CHUNK_CAP_BYTES: int = 64 << 20
 _KERNEL_CACHE_CAP_BYTES: int = 64 << 20
@@ -564,7 +566,10 @@ class SFTDAResult:
         delta_ms: Spin projection change (always ``-1`` for alpha-to-beta
             spin-flip excitations).
         functional: Canonical lowercase XC functional name.
-        converged: Whether the Davidson eigensolver converged for all roots.
+        converged: Whether the Davidson eigensolver converged for all roots. With
+            PBE correlation, also whether no root takes more than ``1e-6`` Ha
+            from points below ``density_floor``. Other functionals are not
+            checked for this.
         iterations: Number of Davidson iterations performed.
         ground_energy: Reference RI-UKS total energy in Hartree.
         excited_total_energies: Target-state total energies
@@ -3920,6 +3925,48 @@ def run_ri_utda(
     )
 
 
+def _sf_floor_energy_share(
+    kernel: _SFGridKernel,
+    amps: np.ndarray,
+    c_oa: np.ndarray,
+    c_vb: np.ndarray,
+) -> np.ndarray:
+    """Return the energy in Hartree that each spin-flip root owes to the density floor.
+
+    PBE correlation gives ``v_rho_b`` no finite limit as the beta density vanishes, so
+    ``density_floor`` sets its value there. For a root ``X`` with
+    ``psi_i = sum_a X_ia phi_a``, that value enters the excitation energy as
+    ``v_rho_b * (sum_i psi_i^2 - (sum_i phi_i psi_i)^2 / rho_a)``. The bracket is never
+    negative. It is zero for the spin-rotated reference and for a single alpha orbital.
+    """
+
+    share = np.zeros(amps.shape[0], dtype=np.float64)
+    for w_blk, ao_blk in kernel.ao_cache.iter_batches():
+        ra, ga = _chunk_density_and_grad_cpu(ao_blk, kernel.pa_sym, is_gga=True)
+        rb, gb = _chunk_density_and_grad_cpu(ao_blk, kernel.pb_sym, is_gga=True)
+        idx = np.flatnonzero((rb < kernel.density_floor) & (ra > kernel.density_floor))
+        if idx.size == 0:
+            continue
+        ra, rb, ga, gb = ra[idx], rb[idx], ga[idx], gb[idx]
+        v_rho_b = eval_xc_uks(
+            kernel.spec,
+            ra,
+            rb,
+            sigma_aa=np.sum(ga * ga, axis=1),
+            sigma_ab=np.sum(ga * gb, axis=1),
+            sigma_bb=np.sum(gb * gb, axis=1),
+            density_floor=kernel.density_floor,
+        ).v_rho_b
+        phi_occ = ao_blk[0][idx] @ c_oa
+        phi_vir = ao_blk[0][idx] @ c_vb
+        w_abs_v = w_blk[idx] * np.abs(v_rho_b)
+        for root, x_mat in enumerate(amps):
+            psi = phi_vir @ x_mat.T
+            excess = np.sum(psi * psi, axis=1) - np.sum(phi_occ * psi, axis=1) ** 2 / ra
+            share[root] += float(w_abs_v @ np.maximum(excess, 0.0))
+    return share
+
+
 def run_ri_sftda(
     uks_result: UKSResult,
     integrals: RIIntegrals,
@@ -3952,6 +3999,19 @@ def run_ri_sftda(
     to prevent ``1 / m_z^2`` nodal poles while recovering closed-shell triplet
     TDA identically. Enables conical-intersection ``S0/S1`` and singlet-triplet
     gap calculations from a high-spin ``M_S = +1`` triplet reference.
+
+    PBE correlation (``"pbe"`` and ``"pbe0"``) has no finite potential where the
+    beta density vanishes and its gradient does not. Roots that move flipped
+    density into such a region, as in triplet H2, depend on ``density_floor``.
+    They trigger a ``RuntimeWarning`` and ``converged=False``. The spin-rotated
+    reference near zero energy does not, provided that the UKS reference was
+    converged at the default tolerances on the CPU. It is a triplet, and the
+    singlet that other functionals place lowest can be missing, so check
+    ``excited_s_squared``.
+
+    Functionals with B88 exchange (``"blyp"``, ``"b3lyp"`` and ``"cam-b3lyp"``) have a
+    finite limit there, but their roots can still move by about ``1e-3`` Ha with
+    ``density_floor`` where the beta density is close to it. This is not checked.
 
     Args:
         uks_result: Converged `UKSResult` reference (for example, a high-spin
@@ -4120,6 +4180,18 @@ def run_ri_sftda(
         antisymmetry_tol=_FP32_ANTISYMMETRY_TOL if use_fp32 else None,
     )
     amps = np.ascontiguousarray(evecs.T.reshape(n_req, noa, nvb), dtype=np.float64)
+    if converged and xc_kernel is not None and spec.is_gga and spec.pbe_c_weight != 0.0:
+        share = _sf_floor_energy_share(xc_kernel, amps, c_oa, c_vb)
+        floor_roots = np.flatnonzero(share > _SF_FLOOR_ENERGY_TOL_HA)
+        if floor_roots.size > 0:
+            converged = False
+            msg = (
+                f"RI-SF-TDA roots {floor_roots.tolist()} (zero-based) with {spec.name!r} depend "
+                "on density_floor, because the PBE correlation potential diverges where the "
+                "beta density vanishes. The result is reported as not converged. Use a "
+                "functional without PBE correlation for these states."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
     e_ev, wl_nm = _energies_to_ev_and_nm(evals)
     exc_s2 = _compute_sftda_spin_squared(uks_result, amps)
     e0 = float(uks_result.total_energy)

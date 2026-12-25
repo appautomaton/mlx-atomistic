@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import replace
 
 import mlx.core as mx
@@ -26,6 +27,7 @@ from mlx_atomistic.qc.mol_ks import (
     run_uks,
 )
 from mlx_atomistic.qc.mol_tddft import (
+    SFTDAResult,
     _solve_casida_rpa,
     build_fxc_contraction_rks,
     build_fxc_contraction_sf,
@@ -37,6 +39,7 @@ from mlx_atomistic.qc.mol_tddft import (
     run_ri_utda,
 )
 from mlx_atomistic.qc.mol_xc import (
+    FunctionalSpec,
     build_vxc_matrix,
     build_vxc_matrix_uks,
     resolve_functional,
@@ -946,6 +949,86 @@ def test_gga_sftda_nodal_surface_stability_ch3_and_o2() -> None:
     assert abs(float(sf_refined.excitation_energies[0])) < 0.01
     assert abs(float(sf_refined.excitation_energies[1] - sf_refined.excitation_energies[2])) < 1e-6
     assert abs(float(sf_refined.excitation_energies[1] - sf_coarse.excitation_energies[1])) < 1e-3
+
+
+@pytest.mark.parametrize(
+    ("symbols", "z_bohr", "spin", "functional", "floor_roots"),
+    [
+        (["H", "H"], [0.0, 2.5], 2, "pbe", [1, 2]),
+        (["H", "H"], [0.0, 2.5], 2, "pbe0", [1, 2]),
+        (["H", "H", "He"], [0.0, 2.5, 22.5], 2, "pbe", [1, 2]),
+        (["H", "H"], [0.0, 2.5], 2, "blyp", []),
+        (["H"], [0.0], 1, "pbe", []),
+        (["H", "He"], [0.0, 16.0], 1, "pbe", []),
+        (["H", "He"], [0.0, 11.0], 1, "pbe0", []),
+        (["H", "Ne"], [0.0, 11.0], 1, "pbe", []),
+        (["Li", "H"], [0.0, 6.0], 2, "pbe", []),
+    ],
+)
+def test_sftda_flags_only_roots_that_depend_on_the_density_floor(
+    symbols: list[str], z_bohr: list[float], spin: int, functional: str, floor_roots: list[int]
+) -> None:
+    """Verify PBE roots set by the density floor are never reported as converged."""
+
+    mol = MolecularSystem.from_positions(
+        symbols, [[0.0, 0.0, z] for z in z_bohr], spin=spin, unit="bohr"
+    )
+    basis = load_basis(mol, "def2-svp")
+    ints = build_ri_integrals(mol, basis)
+    grid = build_molecular_grid(mol, level="coarse")
+
+    def solve(floor: float, n_roots: int) -> tuple[SFTDAResult, list[str]]:
+        uks = run_uks(
+            ints,
+            basis,
+            grid,
+            spin=spin,
+            functional=functional,
+            config=UKSConfig(backend="cpu", density_floor=floor),
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = run_ri_sftda(
+                uks,
+                ints,
+                system=mol,
+                basis=basis,
+                grid=grid,
+                n_roots=n_roots,
+                density_floor=floor,
+            )
+        return result, [str(w.message) for w in caught if w.category is RuntimeWarning]
+
+    result, messages = solve(1e-15, 3)
+    shifted, _ = solve(1e-14, 3)
+    change = np.abs(result.excitation_energies - shifted.excitation_energies)
+    assert np.flatnonzero(change > 1e-6).tolist() == floor_roots
+    assert result.converged is (not floor_roots)
+    assert len(messages) == bool(floor_roots)
+    if floor_roots:
+        assert f"roots {floor_roots}" in messages[0]
+        # The spin-rotated reference is unaffected and stays available on its own.
+        lowest, lowest_messages = solve(1e-15, 1)
+        assert lowest.converged is True and lowest_messages == []
+        assert abs(float(lowest.excitation_energies[0])) < 1e-6
+        assert abs(float(lowest.excited_s_squared[0]) - 2.0) < 1e-3
+
+
+def test_sftda_floor_check_ignores_functionals_without_gradients() -> None:
+    """Verify PBE correlation used without gradients does not reach the gradient-based check."""
+
+    mol = MolecularSystem.from_positions(["H"], [[0.0, 0.0, 0.0]], spin=1, unit="bohr")
+    basis = load_basis(mol, "def2-svp")
+    ints = build_ri_integrals(mol, basis)
+    grid = build_molecular_grid(mol, level="coarse")
+    spec = FunctionalSpec("local_pbe_c", False, 0.0, 0.0, 0.0, pbe_c_weight=1.0)
+    uks = run_uks(
+        ints, basis, grid, spin=1, functional=spec, config=UKSConfig(backend="cpu")
+    )
+    result = run_ri_sftda(
+        uks, ints, system=mol, basis=basis, grid=grid, n_roots=1, functional=spec
+    )
+    assert result.converged is True
 
 
 def test_iterative_casida_fp32_asymmetry_convergence_and_p2_guards(
