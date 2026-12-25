@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage lightweight linked Git worktrees inside PRIMARY/.agent/worktrees/.
+"""Manage lightweight linked Git worktrees inside PRIMARY/.agents/worktrees/.
 
 Usage (from primary checkout or any linked worktree):
 
@@ -28,7 +28,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-WORKTREES_REL = Path(".agent") / "worktrees"
+WORKTREES_REL = Path(".agents") / "worktrees"
 META_DIR = ".meta"
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 STRIP_ENV = (
@@ -455,13 +455,13 @@ def remove_worktree(name: str, *, repo: Path | None = None) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="uv run --no-project scripts/worktree.py",
-        description="Manage linked Git worktrees under PRIMARY/.agent/worktrees/<name>.",
+        description="Manage linked Git worktrees under PRIMARY/.agents/worktrees/<name>.",
     )
     parser.add_argument("--repo", type=Path, default=None, help="Path inside the Git repository.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_create = sub.add_parser("create", help="Create a linked worktree, links, and test .venv.")
-    p_create.add_argument("name", help="Lowercase worktree name under .agent/worktrees/.")
+    p_create.add_argument("name", help="Lowercase worktree name under .agents/worktrees/.")
     p_create.add_argument("--base", default=None, help="Committed base ref (default: HEAD).")
     p_create.add_argument("--branch", default=None, help="New branch name (default: feat/<name>).")
     p_create.add_argument("--no-sync", action="store_true", help="Skip `uv sync --locked`.")

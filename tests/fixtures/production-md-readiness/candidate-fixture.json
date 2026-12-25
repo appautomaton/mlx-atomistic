@@ -42,7 +42,7 @@
     "prep_reproduction_command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run mlx_atomistic.prep Python API gpcrmd-import --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 --out <ignored-output-dir> --json",
     "source_kind": "ignored_local_cache",
     "source_path": "notebooks/ligand-receptor-motion/data/gpcrmd-cache/729",
-    "source_reproduction_command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/select_production_md_fixture.py --out .agent/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
+    "source_reproduction_command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/select_production_md_fixture.py --out .agents/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
     "source_url": "https://www.gpcrmd.org/dynadb/dynamics/id/729/"
   },
   "known_pre_execution_blockers": [

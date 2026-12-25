@@ -1,6 +1,6 @@
 {
   "change": "production-md-readiness-fixture-probe",
-  "command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/run_mlx_production_md_probe.py --candidate .agent/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json --out .agent/work/production-md-readiness-fixture-probe/evidence/mlx-probe.json",
+  "command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/run_mlx_production_md_probe.py --candidate .agents/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json --out .agents/work/production-md-readiness-fixture-probe/evidence/mlx-probe.json",
   "dependency_boundary": {
     "product_runtime": "mlx_atomistic",
     "reference_engines_imported": false,
@@ -36,7 +36,7 @@
     "prep_reproduction_command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run mlx_atomistic.prep Python API gpcrmd-import --cache notebooks/ligand-receptor-motion/data/gpcrmd-cache/729 --out <ignored-output-dir> --json",
     "source_kind": "ignored_local_cache",
     "source_path": "notebooks/ligand-receptor-motion/data/gpcrmd-cache/729",
-    "source_reproduction_command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/select_production_md_fixture.py --out .agent/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
+    "source_reproduction_command": "UV_CACHE_DIR=/tmp/mlx-atomistic-uv-cache uv run python scripts/select_production_md_fixture.py --out .agents/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
     "source_url": "https://www.gpcrmd.org/dynadb/dynamics/id/729/"
   },
   "platform_readiness": {

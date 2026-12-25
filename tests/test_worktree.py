@@ -46,7 +46,7 @@ def _init_repo(
     _git(repo, "config", "user.name", "Test")
     _git(repo, "config", "user.email", "test@example.com")
     ignores = [
-        ".agent/",
+        ".agents/",
         ".venv/",
         "__pycache__/",
         "*.pyc",
@@ -119,7 +119,7 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
 
     a = wt.create_worktree("alpha", repo=repo, sync=False)
     wt_a = Path(a["path"])
-    assert wt_a == repo / ".agent" / "worktrees" / "alpha"
+    assert wt_a == repo / ".agents" / "worktrees" / "alpha"
     assert a["branch"] == "feat/alpha"
     assert a["base_commit"] == base_sha
     assert (wt_a / "README.md").read_text(encoding="utf-8") == "demo\n"
@@ -139,8 +139,8 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     # Creating from a subdirectory inside linked worktree alpha still targets PRIMARY.
     b = wt.create_worktree("beta", repo=wt_a / "pkg", sync=False)
     wt_b = Path(b["path"])
-    assert wt_b == repo / ".agent" / "worktrees" / "beta"
-    assert not (wt_a / ".agent").exists()
+    assert wt_b == repo / ".agents" / "worktrees" / "beta"
+    assert not (wt_a / ".agents").exists()
 
     # Per-tree results stay isolated, and unarchived results block removal until moved/cleaned.
     (wt_a / "results" / "out.json").write_text('{"a": 1}\n', encoding="utf-8")
@@ -217,13 +217,13 @@ def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
 
     outside = tmp_path / "outside"
     outside.mkdir()
-    os.symlink(outside, repo / ".agent")
+    os.symlink(outside, repo / ".agents")
     with pytest.raises(wt.WorktreeError, match="symlinked directory"):
         wt.create_worktree("ok", repo=repo, sync=False)
-    (repo / ".agent").unlink()
+    (repo / ".agents").unlink()
 
     # Preexisting path and preexisting branch are never touched or destroyed.
-    pre = repo / ".agent" / "worktrees" / "taken"
+    pre = repo / ".agents" / "worktrees" / "taken"
     pre.mkdir(parents=True)
     (pre / "keep.txt").write_text("safe\n", encoding="utf-8")
     with pytest.raises(wt.WorktreeError, match="already exists"):
@@ -258,11 +258,11 @@ def test_uv_env_sanitization_and_failed_setup_preserved(
     dirty_stub, _ = _make_uv_stub(tmp_path, "fail_dirty")
     with pytest.raises(wt.WorktreeError, match="Worktree preserved"):
         wt.create_worktree("failed", repo=repo, sync=True, uv_bin=str(dirty_stub))
-    wt_fail = repo / ".agent" / "worktrees" / "failed"
+    wt_fail = repo / ".agents" / "worktrees" / "failed"
     assert (wt_fail / "notes.txt").read_text(encoding="utf-8") == "keep\n"
     assert (wt_fail / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
     assert (wt_fail / "results" / "models").is_symlink()
-    assert (repo / ".agent" / "worktrees" / ".meta" / "failed.json").is_file()
+    assert (repo / ".agents" / "worktrees" / ".meta" / "failed.json").is_file()
     assert _git(repo, "branch", "--list", "feat/failed") != ""
 
 
@@ -298,7 +298,7 @@ def test_remove_guards_and_unconditional_branch_preservation(tmp_path: Path) -> 
         wt.remove_worktree("guard", repo=repo)
     _git(repo, "worktree", "unlock", str(wt_path))
 
-    stray = repo / ".agent" / "worktrees" / "stray"
+    stray = repo / ".agents" / "worktrees" / "stray"
     stray.mkdir()
     with pytest.raises(wt.WorktreeError, match="not a registered Git worktree"):
         wt.remove_worktree("stray", repo=repo)
@@ -333,4 +333,4 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
             check=True,
         )
         assert proc.returncode == 0
-    assert not (repo / ".agent" / "worktrees" / "cli-ok").exists()
+    assert not (repo / ".agents" / "worktrees" / "cli-ok").exists()

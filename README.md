@@ -141,7 +141,7 @@ environment and invoke it through `python3 scripts/run_ref.py` instead of
 disposable `uv run --with` environments or local simulator builds.
 
 For isolated feature branches or parallel agent work, create a linked worktree under
-`.agent/worktrees/<name>` instead of cloning sibling checkouts:
+`.agents/worktrees/<name>` instead of cloning sibling checkouts:
 
 ```bash
 uv run --no-project scripts/worktree.py create my-feature
@@ -161,7 +161,7 @@ recovery, and `remove` blocks on dirty or unarchived outputs while keeping the G
 
 For short one-off runs where local bytecode or pytest caches are unwanted, pass
 `PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider` rather than disabling the global
-`uv` cache. `.agent/` is already gitignored, and you can exclude `.agent/worktrees/**` from
+`uv` cache. `.agents/` is already gitignored, and you can exclude `.agents/worktrees/**` from
 IDE watchers and OS search indexers. See [`AGENTS.md`](AGENTS.md#worktrees-and-parallel-work)
 for worker handoff and ownership rules.
 

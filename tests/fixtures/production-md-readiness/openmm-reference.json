@@ -5,12 +5,12 @@
     "argv": [
       "scripts/run_openmm_production_md_reference.py",
       "--candidate",
-      ".agent/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
+      ".agents/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
       "--out",
-      ".agent/work/production-md-readiness-fixture-probe/evidence/openmm-reference.json"
+      ".agents/work/production-md-readiness-fixture-probe/evidence/openmm-reference.json"
     ],
-    "candidate": ".agent/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
-    "command": "scripts/run_openmm_production_md_reference.py --candidate .agent/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json --out .agent/work/production-md-readiness-fixture-probe/evidence/openmm-reference.json"
+    "candidate": ".agents/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json",
+    "command": "scripts/run_openmm_production_md_reference.py --candidate .agents/work/production-md-readiness-fixture-probe/evidence/candidate-fixture.json --out .agents/work/production-md-readiness-fixture-probe/evidence/openmm-reference.json"
   },
   "evidence_source": {
     "heavy_artifacts_reused": false,

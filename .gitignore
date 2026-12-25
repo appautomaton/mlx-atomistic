@@ -18,7 +18,7 @@
 .python-version.local
 
 # Local agent/tool runtime payloads
-.agent/
+.agents/
 .claude/
 .codex/
 .opencode/

@@ -67,7 +67,7 @@ Read-only inspection needs no new worktree or environment. When several agents
 or sessions edit files in parallel, the coordinator assigns one isolated
 checkout to each editing worker. If the host or workflow already gave you an
 isolated checkout, reuse it instead of creating a second one. Otherwise create a
-managed tree under `.agent/worktrees/<name>` from the repository root:
+managed tree under `.agents/worktrees/<name>` from the repository root:
 
     uv run --no-project scripts/worktree.py create feat-x
     uv run --no-project scripts/worktree.py list

@@ -62,7 +62,7 @@ def build_candidate_record(
             "source_reproduction_command": (
                 "uv run python "
                 "scripts/select_production_md_fixture.py --out "
-                ".agent/work/production-md-readiness-fixture-probe/evidence/"
+                ".agents/work/production-md-readiness-fixture-probe/evidence/"
                 "candidate-fixture.json"
             ),
             "prep_reproduction_command": (
