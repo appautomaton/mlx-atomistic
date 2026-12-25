@@ -30,6 +30,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._response_exec import RICPUResponseExecutor
 from mlx_atomistic.qc._supplied_results import (
     _SUPPLIED_ROOT_ENERGY_TOL,
     validate_nondegenerate_root,
@@ -522,36 +523,36 @@ def _validate_rhf_for_cis_grad(
     return mo_coeff, eps_mo, _symmetrize_matrix(fock_rhf)
 
 
+def _open_cis_response_executor(b_scf: np.ndarray) -> RICPUResponseExecutor:
+    """Open the float64 CPU response executor of a CIS gradient.
+
+    The executor refuses a budget that cannot hold one auxiliary slice. It needs at most seven
+    AO matrices for that, so a very large basis raises the budget and is not refused.
+    """
+
+    n_ao = b_scf.shape[1]
+    return RICPUResponseExecutor(
+        b_scf,
+        workspace_budget_bytes=max(_GRAD_HOST_BUFFER_CAP_BYTES, 8 * (7 * n_ao * n_ao + 1)),
+    )
+
+
 def _build_cis_r_response_ao(
     b_scf: np.ndarray,
     r_ao: np.ndarray,
     *,
     delta_s: float,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
 ) -> np.ndarray:
-    """Compute ``H_R = 2 * delta_s * J(R) - K(R)`` for non-symmetric ``R = C_act X C_vir^T``."""
+    """Compute ``H_R = 2 * delta_s * J(R) - K(R)`` for non-symmetric ``R = C_act X C_vir^T``.
 
-    n_eff, n_ao, _ = b_scf.shape
-    r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
-    h_r = np.zeros((n_ao, n_ao), dtype=np.float64)
-    if delta_s != 0.0:
-        b_flat = b_scf.reshape(n_eff, n_ao * n_ao)
-        v_r = b_flat @ r_sym.ravel()
-        j_r = (v_r @ b_flat).reshape(n_ao, n_ao)
-        h_r += (2.0 * delta_s) * (0.5 * j_r + 0.5 * j_r.T)
+    Pass ``cpu_ri_exec`` to reuse one open executor of ``b_scf`` over several calls.
+    """
 
-    # K(R) = sum_Q B_Q @ R @ B_Q in memory-bounded P-chunks.
-    p_blk = max(1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
-    k_r = np.zeros((n_ao, n_ao), dtype=np.float64)
-    for p0 in range(0, n_eff, p_blk):
-        p1 = min(n_eff, p0 + p_blk)
-        bp = p1 - p0
-        b_blk = b_scf[p0:p1]
-        br = np.matmul(b_blk, r_ao)
-        k_r += np.ascontiguousarray(br.transpose(1, 0, 2)).reshape(n_ao, bp * n_ao) @ b_blk.reshape(
-            bp * n_ao, n_ao
-        )
-    h_r -= k_r
-    return h_r
+    if cpu_ri_exec is None:
+        with _open_cis_response_executor(b_scf) as local_exec:
+            return local_exec.apply(r_ao, symmetric=False, c_j=2.0 * delta_s, c_k=-1.0)
+    return cpu_ri_exec.apply(r_ao, symmetric=False, c_j=2.0 * delta_s, c_k=-1.0)
 
 
 def _build_cis_r_2e_densities(
@@ -1519,14 +1520,17 @@ def _run_ri_cis_gradient_once(
         solve_energies=_solve_check_energies if cis_result is None else None,
     )
 
-    if cis_result is not None:
+    delta_s = 1.0 if spin_norm == "singlet" else 0.0
+
+    def _validate_supplied_cis_roots(response_exec: RICPUResponseExecutor) -> None:
         eps_diff = eps_vir[None, :] - eps_act[:, None]
 
         def _apply_cis(x_mat: np.ndarray) -> np.ndarray:
             response = _build_cis_r_response_ao(
                 b_scf,
                 c_act @ x_mat @ c_vir.T,
-                delta_s=1.0 if spin_norm == "singlet" else 0.0,
+                delta_s=delta_s,
+                cpu_ri_exec=response_exec,
             )
             return eps_diff * x_mat + c_act.T @ response @ c_vir
 
@@ -1596,9 +1600,13 @@ def _run_ri_cis_gradient_once(
         if ref_amps_match is None and overlap < 0.0:
             phase_sign = -1.0
 
-    x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
-    delta_s = 1.0 if spin_norm == "singlet" else 0.0
-    r_ao = np.ascontiguousarray(c_act @ x_amp @ c_vir.T, dtype=np.float64)
+    # The response is built here, so that its workspace is free before the gradient tensors exist.
+    with _open_cis_response_executor(b_scf) as response_exec:
+        if cis_result is not None:
+            _validate_supplied_cis_roots(response_exec)
+        x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
+        r_ao = np.ascontiguousarray(c_act @ x_amp @ c_vir.T, dtype=np.float64)
+        h_r = _build_cis_r_response_ao(b_scf, r_ao, delta_s=delta_s, cpu_ri_exec=response_exec)
 
     # Transition dipole and oscillator strength for the target state.
     # Computed here because dipoles in a supplied result are not otherwise verified.
@@ -1656,7 +1664,6 @@ def _run_ri_cis_gradient_once(
 
     # 2. Excited-state CIS densities, Z-vector Lagrangian, and energy-weighted density.
     r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
-    h_r = _build_cis_r_response_ao(b_scf, r_ao, delta_s=delta_s)
 
     x_ao_act = 2.0 * (h_r @ c_vir @ x_amp.T)
     y_ao_vir = 2.0 * (h_r.T @ c_act @ x_amp)
