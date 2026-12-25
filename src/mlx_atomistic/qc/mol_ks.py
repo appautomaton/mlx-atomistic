@@ -1101,8 +1101,8 @@ class UKSConfig:
         level_shift: Nonnegative virtual-orbital level shift in Hartree.
         lindep_ao: Overlap eigenvalue cutoff for canonical orthogonalization.
         density_floor: Density threshold masking tiny quadrature tail points.
-            A value of 1e-4 or more also turns off the charge-transfer test that
-            `run_uks` applies to PBE correlation.
+            A value of 1e-4 or more also turns off the charge-transfer test and the
+            repeated SCF that `run_uks` applies to PBE correlation.
         mix_homo_lumo: Whether to break alpha/beta spin symmetry on the default
             initial guess by mixing HOMO and LUMO orbitals.
         backend: RI Coulomb and full-range exchange backend (``"auto"``,
@@ -1370,7 +1370,8 @@ class UKSResult:
             correlation, the stored XC potential must also match the one of the
             returned densities, to 1e-7 Ha (1e-4 Ha if any part runs in FP32) or
             to ``10 * grad_tol`` if that is larger. The state must also pass the
-            charge-transfer test of `run_uks`.
+            charge-transfer test of `run_uks`, unless it was started from
+            ``initial_density`` or the test is turned off.
         iterations: Number of SCF iterations executed. With PBE correlation a
             repeated SCF can add two more stages. All stages are counted, so the
             total can exceed ``max_iterations``.
@@ -1425,8 +1426,10 @@ class UKSResult:
         core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding
             ``overlap``, ``kinetic``, and ``nuclear`` matrices.
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold.
-        charge_transfer_suspected: Whether ``converged`` is ``False`` because the
-            state failed the charge-transfer test of `run_uks`.
+        charge_transfer_suspected: Whether the SCF reached a state that failed the
+            charge-transfer test of `run_uks` and repeating it did not resolve this.
+            ``converged`` is then ``False``. Stays ``False`` for a state kept from
+            ``initial_density``.
     """
 
     converged: bool
@@ -2109,13 +2112,16 @@ def run_uks(
       passes the test, the result has ``converged=False`` and a
       ``RuntimeWarning`` is raised. This is common for separated ions such as
       He2+ or F- and H, where these functionals favor fractional charges.
-    - The SCF did not converge. The new state is used if it converges and passes
-      the test.
+    - The SCF did not converge. The new state is used if it converges, passes the
+      test and is not higher in energy.
     - ``spin_contamination`` exceeds 0.5, as for a fragment in the wrong spin
       state. The new state must also be lower, unless the first SCF did not
       converge. Broken-symmetry states that are already the lowest are kept, but
       take longer. The softened solution then starts from the default guess, and
       otherwise from the densities of the first SCF.
+
+    If the first SCF converged and the repeated SCF finds a lower energy but does not
+    settle there, the first state is returned with a ``RuntimeWarning``.
 
     This removes known kinds of wrong states and does not prove that the result is
     the ground state. There is no test and no repeated SCF if
@@ -2192,9 +2198,10 @@ def run_uks(
         return result
     retry, retry_moved = solve(restart_cfg, (soft.density_matrix_alpha, soft.density_matrix_beta))
     is_lower = retry.total_energy < result.total_energy - _SOFT_CHECK_ENERGY_MARGIN_HA
+    is_higher = retry.total_energy > result.total_energy + _SOFT_CHECK_ENERGY_MARGIN_HA
     is_settled = retry.converged and retry_moved <= _SOFT_CHECK_MOVED_ELECTRONS
     stages = (result, soft, retry)
-    if is_settled and (is_lower or not result.converged):
+    if is_settled and (is_lower or not (result.converged or is_higher)):
         result, is_suspect = retry, False
     elif is_suspect:
         msg = (
@@ -2204,6 +2211,13 @@ def run_uks(
         )
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
         result = retry if is_lower else result
+    elif result.converged and is_lower:
+        msg = (
+            "RI-UKS converged, but repeating the SCF found a lower energy and did not settle "
+            "there. The returned state is not the ground state. Try damping, a level shift or "
+            "another initial_density."
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return replace(
         result,
         converged=result.converged and not is_suspect,
@@ -2241,7 +2255,7 @@ def _run_uks_scf(
     config: UKSConfig | None,
     initial_density: tuple[np.ndarray, np.ndarray] | None,
 ) -> tuple[UKSResult, float | None]:
-    """Run one UKS SCF and return it with its softened-check electron count."""
+    """Run one UKS SCF. Also return its softened-check electron count, or None if not checked."""
 
     cfg = UKSConfig() if config is None else config
     if not isinstance(cfg, UKSConfig):

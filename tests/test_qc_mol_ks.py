@@ -485,6 +485,57 @@ def test_uks_reports_unresolved_charge_transfer_and_keeps_a_chosen_state() -> No
     assert "kept the state reached from initial_density" in chosen_messages[0]
 
 
+def test_uks_does_not_accept_a_repeat_above_an_unconverged_state() -> None:
+    """Verify stretched BO, where the repeated SCF settles 84 mHa above the first one."""
+
+    result, stages, _ = _uks_on_axis(["B", "O"], [0.0, 7.296], 1, "pbe0")
+    assert result.total_energy < -99.48
+    assert result.total_energy <= stages[0].total_energy + 1e-6
+
+
+@pytest.mark.parametrize(
+    ("converges", "shift", "expected", "warns"),
+    [
+        ((False, True), 0.05, False, False),
+        ((False, True), 0.0, True, False),
+        ((True, False), -0.05, True, True),
+        ((True, False), 0.05, True, False),
+    ],
+)
+def test_uks_compares_a_repeat_with_the_first_energy(
+    converges: tuple[bool, bool],
+    shift: float,
+    expected: bool,
+    warns: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify which state is returned, and the warning, for set energies and flags."""
+
+    real = mol_ks._run_uks_scf
+    runs: list[UKSResult] = []
+
+    def staged(*args, **kwargs) -> tuple[UKSResult, float | None]:
+        stage, moved = real(*args, **kwargs)
+        if len(runs) != 1:
+            is_repeat = len(runs) == 2
+            stage = replace(
+                stage,
+                converged=converges[is_repeat],
+                spin_contamination=1.0,
+                total_energy=-3.0 + shift * is_repeat,
+            )
+        runs.append(stage)
+        return stage, moved
+
+    monkeypatch.setattr(mol_ks, "_run_uks_scf", staged)
+    result, _, messages = _uks_on_axis(["H", "He"], [0.0, 6.0], 1, "pbe0")
+    assert len(runs) == 3
+    assert result.converged is expected
+    assert result.total_energy == -3.0
+    assert len(messages) == int(warns)
+    assert all("did not settle there" in message for message in messages)
+
+
 @pytest.mark.parametrize("functional", ["pbe", "pbe0"])
 @pytest.mark.parametrize(
     ("symbols", "z_bohr", "spin", "charge"),
@@ -493,7 +544,7 @@ def test_uks_reports_unresolved_charge_transfer_and_keeps_a_chosen_state() -> No
         (["O", "H"], [0.0, 1.834], 1, 0),
         (["O", "O"], [0.0, 2.55], 1, -1),
         (["He", "He"], [0.0, 2.04], 1, 1),
-        (["Li", "F"], [0.0, 14.0], 2, 0),
+        (["Li", "F"], [0.0, 8.0], 2, 0),
         (["H"], [0.0], 1, 0),
     ],
 )
