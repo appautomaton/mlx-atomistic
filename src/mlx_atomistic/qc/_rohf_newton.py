@@ -1,0 +1,261 @@
+"""Second-order minimization of the RI-ROHF energy over orbital rotations, in float64 on the CPU."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+
+import numpy as np
+import scipy.linalg
+
+_HOST_BUFFER_CAP_BYTES = 128 << 20
+_INITIAL_RADIUS = 0.4
+_MAX_RADIUS = 1.0
+_TAIL_MIN_RADIUS = 0.1
+_MAX_CG_ITERATIONS = 25
+_PRECONDITIONER_FLOOR_HA = 0.2
+_RELATIVE_CURVATURE_TOL = 1e-10
+# Rounding in the total energy hides smaller changes. The energy of one determinant scatters by
+# 6e-12 Ha at 11,000 Ha. A much larger limit makes the minimizer cycle near convergence.
+_ENERGY_NOISE_HA = 1e-11
+
+
+@dataclass(frozen=True)
+class ROHFPoint:
+    """Orbitals together with everything built from them.
+
+    Attributes:
+        u_orth: Orbitals in the orthonormal AO basis ``(n_mo, n_mo)``.
+        mo_coeff: The same orbitals in the AO basis ``(n_ao, n_mo)``.
+        f_alpha: Alpha AO Fock matrix.
+        f_beta: Beta AO Fock matrix.
+        f_eff_ao: Effective AO Fock matrix.
+        gradient: Antisymmetric energy derivative ``dE/dK`` for the rotation
+            ``mo_coeff @ expm(K)``, of shape ``(n_mo, n_mo)``.
+        max_err: Largest orthonormalized orbital-gradient entry.
+        e_elec: Electronic energy in Hartree.
+        e_tot: Total energy in Hartree.
+        energy_error: Largest expected error of ``e_tot`` from FP32 rounding, or zero for a
+            float64 build.
+    """
+
+    u_orth: np.ndarray
+    mo_coeff: np.ndarray
+    f_alpha: np.ndarray
+    f_beta: np.ndarray
+    f_eff_ao: np.ndarray
+    gradient: np.ndarray
+    max_err: float
+    e_elec: float
+    e_tot: float
+    energy_error: float = 0.0
+
+
+def rotation_pairs(n_mo: int, n_closed: int, n_alpha: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return row and column indices of the rotations that can change the energy.
+
+    These are the closed-open, closed-virtual and open-virtual pairs. A rotation between
+    two orbitals of equal occupation changes nothing.
+    """
+
+    block = np.zeros(n_mo, dtype=np.int64)
+    block[n_closed:n_alpha] = 1
+    block[n_alpha:] = 2
+    return np.nonzero(block[:, None] < block[None, :])
+
+
+def rotation_matrix(x: np.ndarray, pairs: tuple[np.ndarray, np.ndarray], n_mo: int) -> np.ndarray:
+    """Return the antisymmetric generator whose independent entries are ``x``."""
+
+    generator = np.zeros((n_mo, n_mo), dtype=np.float64)
+    generator[pairs] = x
+    return generator - generator.T
+
+
+def _exchange_response(
+    b_tensor: np.ndarray, c_occ: np.ndarray, dc_occ: np.ndarray, n_closed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return alpha and beta exchange for ``dD = dc_occ @ c_occ.T + c_occ @ dc_occ.T``."""
+
+    n_aux, n_ao, _ = b_tensor.shape
+    n_occ = c_occ.shape[1]
+    p_blk = max(1, min(n_aux, _HOST_BUFFER_CAP_BYTES // max(1, 16 * n_ao * n_occ)))
+    k_closed = np.zeros((n_ao, n_ao), dtype=np.float64)
+    k_open = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for p0 in range(0, n_aux, p_blk):
+        block = b_tensor[p0 : p0 + p_blk]
+        bp = block.shape[0]
+        flat = block.reshape(bp * n_ao, n_ao)
+        # Order (n_ao, n_occ, n_aux), so the closed and open orbitals are contiguous.
+        half, d_half = (
+            np.ascontiguousarray((flat @ c).reshape(bp, n_ao, n_occ).transpose(1, 2, 0)).reshape(
+                n_ao, n_occ * bp
+            )
+            for c in (c_occ, dc_occ)
+        )
+        split = n_closed * bp
+        k_closed += d_half[:, :split] @ half[:, :split].T
+        k_open += d_half[:, split:] @ half[:, split:].T
+    k_beta = k_closed + k_closed.T
+    return k_beta + k_open + k_open.T, k_beta
+
+
+def build_rohf_hessian_product(
+    point: ROHFPoint, b_tensor: np.ndarray, n_closed: int, n_alpha: int
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Return the product with the second derivative of the energy at ``point``.
+
+    The Hessian is that of ``E(mo_coeff @ expm(K))`` at ``K = 0``, over `rotation_pairs`. It
+    is symmetric at any orbitals. The derivative of the gradient along a rotation is
+    symmetric only at a stationary point, so its antisymmetric part is removed.
+    """
+
+    n_aux, n_ao, _ = b_tensor.shape
+    c_mo = point.mo_coeff
+    n_mo = c_mo.shape[1]
+    b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
+    c_occ = np.ascontiguousarray(c_mo[:, :n_alpha])
+    pairs = rotation_pairs(n_mo, n_closed, n_alpha)
+    orbitals = np.arange(n_mo)
+    focks_and_weights = []
+    for fock, n_occ in ((point.f_alpha, n_alpha), (point.f_beta, n_closed)):
+        occ = (orbitals < n_occ).astype(np.float64)
+        focks_and_weights.append((c_mo.T @ fock @ c_mo, 2.0 * (occ[None, :] - occ[:, None])))
+
+    def product(x: np.ndarray) -> np.ndarray:
+        k_mat = rotation_matrix(x, pairs, n_mo)
+        dc_occ = c_mo @ k_mat[:, :n_alpha]
+        d_half = dc_occ @ c_occ.T + dc_occ[:, :n_closed] @ c_occ[:, :n_closed].T
+        coulomb = ((b_flat @ (d_half + d_half.T).ravel()) @ b_flat).reshape(n_ao, n_ao)
+        exchange = _exchange_response(b_tensor, c_occ, dc_occ, n_closed)
+        out = 0.5 * (k_mat @ point.gradient - point.gradient @ k_mat)
+        for (fock_mo, weight), k_spin in zip(focks_and_weights, exchange, strict=True):
+            response = c_mo.T @ (coulomb - k_spin) @ c_mo
+            out += weight * (fock_mo @ k_mat - k_mat @ fock_mo + response)
+        return out[pairs]
+
+    return product
+
+
+def _orbital_energy_differences(point: ROHFPoint, n_closed: int, n_alpha: int) -> np.ndarray:
+    """Return the diagonal of the Hessian without its two-electron response."""
+
+    c_mo = point.mo_coeff
+    rows, cols = rotation_pairs(c_mo.shape[1], n_closed, n_alpha)
+    out = np.zeros(rows.size, dtype=np.float64)
+    for fock, n_occ in ((point.f_alpha, n_alpha), (point.f_beta, n_closed)):
+        diag = np.einsum("pi,pq,qi->i", c_mo, fock, c_mo, optimize=True)
+        crosses = (rows < n_occ) & (cols >= n_occ)
+        out += 2.0 * (diag[cols] - diag[rows]) * crosses
+    return out
+
+
+def _trust_region_step(
+    product: Callable[[np.ndarray], np.ndarray],
+    gradient: np.ndarray,
+    preconditioner: np.ndarray,
+    radius: float,
+) -> tuple[np.ndarray, float]:
+    """Minimize the quadratic model inside ``radius`` by Steihaug conjugate gradients.
+
+    Returns the step and the energy change that the model predicts for it.
+    """
+
+    step = np.zeros_like(gradient)
+    h_step = np.zeros_like(gradient)
+    residual = -gradient
+    z = residual / preconditioner
+    direction = z
+    rz = float(residual @ z)
+    g_norm = float(np.linalg.norm(gradient))
+    target = min(0.1, math.sqrt(g_norm)) * g_norm
+    for _ in range(_MAX_CG_ITERATIONS):
+        h_dir = product(direction)
+        dd = float(direction @ direction)
+        curvature = float(direction @ h_dir)
+        # The limit scales with the direction. A fixed one reads ordinary curvature as
+        # negative near convergence, where directions are very short.
+        negative = curvature <= _RELATIVE_CURVATURE_TOL * dd
+        alpha = math.inf if negative else rz / curvature
+        if negative or float(np.linalg.norm(step + alpha * direction)) >= radius:
+            sd = float(step @ direction)
+            gap = radius * radius - float(step @ step)
+            alpha = (-sd + math.sqrt(max(0.0, sd * sd + dd * gap))) / dd
+            step = step + alpha * direction
+            h_step = h_step + alpha * h_dir
+            break
+        step = step + alpha * direction
+        h_step = h_step + alpha * h_dir
+        residual = residual - alpha * h_dir
+        if float(np.linalg.norm(residual)) < target:
+            break
+        z = residual / preconditioner
+        rz_next = float(residual @ z)
+        direction = z + (rz_next / rz) * direction
+        rz = rz_next
+    return step, float(gradient @ step + 0.5 * (step @ h_step))
+
+
+def minimize_rohf_energy(
+    evaluate: Callable[[np.ndarray], ROHFPoint],
+    start: ROHFPoint,
+    b_tensor: np.ndarray,
+    n_closed: int,
+    n_alpha: int,
+    *,
+    grad_tol: float,
+    max_evaluations: int,
+) -> tuple[ROHFPoint, int]:
+    """Minimize the energy from ``start`` with a trust-region Newton method.
+
+    Args:
+        evaluate: Builds the `ROHFPoint` of a set of orthonormal orbitals.
+        start: Starting point, built in float64.
+        b_tensor: RI three-center tensor ``(n_aux, n_ao, n_ao)``.
+        n_closed: Number of closed orbitals.
+        n_alpha: Number of closed and open orbitals.
+        grad_tol: Limit on `ROHFPoint.max_err`.
+        max_evaluations: Largest number of calls to ``evaluate``.
+
+    Returns:
+        The last accepted point and the number of calls to ``evaluate``. The point is
+        stationary if its ``max_err`` is within ``grad_tol``.
+    """
+
+    point = start
+    n_evaluations = 0
+    n_mo = point.mo_coeff.shape[1]
+    pairs = rotation_pairs(n_mo, n_closed, n_alpha)
+    radius = _INITIAL_RADIUS
+    model: tuple[Callable[[np.ndarray], np.ndarray], np.ndarray] | None = None
+    while point.max_err > grad_tol and n_evaluations < max_evaluations:
+        gradient = point.gradient[pairs]
+        if model is None:
+            diagonal = np.abs(_orbital_energy_differences(point, n_closed, n_alpha))
+            model = (
+                build_rohf_hessian_product(point, b_tensor, n_closed, n_alpha),
+                np.maximum(diagonal, _PRECONDITIONER_FLOOR_HA),
+            )
+        step, predicted = _trust_region_step(*model[:1], gradient, model[1], radius)
+        trial = evaluate(point.u_orth @ scipy.linalg.expm(rotation_matrix(step, pairs, n_mo)))
+        n_evaluations += 1
+        # A rejected step can be much shorter than the radius. Shrinking the radius alone would
+        # then repeat the same step.
+        smaller_radius = 0.25 * float(np.linalg.norm(step))
+        if abs(predicted) < _ENERGY_NOISE_HA:
+            accepted = np.linalg.norm(trial.gradient) < np.linalg.norm(point.gradient)
+            radius = max(radius, _TAIL_MIN_RADIUS) if accepted else smaller_radius
+        else:
+            ratio = (trial.e_tot - point.e_tot) / predicted
+            accepted = ratio > 0.05
+            if not accepted:
+                radius = smaller_radius
+            elif ratio < 0.25:
+                radius *= 0.5
+            elif ratio > 0.7:
+                radius = min(_MAX_RADIUS, 2.0 * radius)
+        if accepted:
+            point = trial
+            model = None
+    return point, n_evaluations

@@ -49,8 +49,6 @@ _TIGHT_UHF_CFG = UHFConfig(
 )
 _TIGHT_ROHF_CFG = ROHFConfig(
     max_iterations=200,
-    energy_tol=1e-13,
-    density_tol=1e-11,
     grad_tol=1e-11,
     backend="cpu",
 )
