@@ -142,9 +142,11 @@ def fit_oadf_intensity_series(
     inverse = vt.T / s
     with np.errstate(over="raise", divide="raise", invalid="raise"):
         try:
-            # Subtract a constant so a flat series gives exactly zero slope.
-            coefficients = inverse @ (u.T @ (weights * (rates - rates[0])))
-            coefficients[0] += rates[0]
+            # Subtract the highest-weight rate so flat series give zero slope
+            # and noisy low-weight outliers never destroy mantissa precision.
+            anchor = float(rates[int(np.argmax(weights))])
+            coefficients = inverse @ (u.T @ (weights * (rates - anchor)))
+            coefficients[0] += anchor
             residuals = rates - design @ coefficients
             intercept, slope = coefficients / [1.0, scale]
             if sigma is None:

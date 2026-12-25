@@ -416,9 +416,11 @@ class WeightedBlockStats:
     Args:
         mean: Exact sampling-weighted mean across all observations.
         block_variance: Unbiased reliability-weighted variance across block
-            means, or ``None`` when fewer than two effective blocks exist.
+            means, or ``None`` when fewer than two blocks carry resolvable weight.
         standard_error: Weighted block standard error of the grand mean, or
-            ``None`` when fewer than two effective blocks exist.
+            ``None`` when fewer than two blocks carry resolvable weight. Check
+            ``effective_blocks`` before relying on it, because one dominant block
+            leaves too little information for a meaningful error estimate.
         n_observations: Number of input observations.
         n_blocks: Number of contiguous blocks formed.
         effective_blocks: Kish effective block count ``(sum W_b)^2 / sum W_b^2``.
@@ -485,15 +487,18 @@ def compute_weighted_block_stats(
         end = min(start + bsize, n_obs)
         w_slice = wts[start:end]
         v_slice = vals[start:end]
+        w_max = float(np.max(w_slice))
+        w_rel = w_slice / w_max
+        w_rel_sum = math.fsum(w_rel.tolist())
         w_block = math.fsum(w_slice.tolist())
         if not math.isfinite(w_block) or w_block <= 0.0:
             msg = "block weight sum must be finite and positive"
             raise ValueError(msg)
-        weighted_sum = math.fsum((w_slice * v_slice).tolist())
+        weighted_sum = math.fsum((w_rel * v_slice).tolist())
         if not math.isfinite(weighted_sum):
             msg = "weighted observation sum overflowed float64"
             raise ValueError(msg)
-        block_means_list.append(weighted_sum / w_block)
+        block_means_list.append(weighted_sum / w_rel_sum)
         block_weights_list.append(w_block)
 
     total_weight = math.fsum(block_weights_list)
@@ -513,7 +518,10 @@ def compute_weighted_block_stats(
     effective_blocks = 1.0 / sum_p2
     n_blocks = len(block_means_list)
 
-    denom = 1.0 - sum_p2
+    k_max = int(np.argmax(norm_weights))
+    p_max = float(norm_weights[k_max])
+    other_weights = norm_weights[np.arange(n_blocks) != k_max]
+    denom = math.fsum((other_weights * (1.0 + p_max - other_weights)).tolist())
     if n_blocks < 2 or denom <= 0.0 or not math.isfinite(denom):
         return WeightedBlockStats(
             mean=float(grand_mean),
@@ -532,6 +540,9 @@ def compute_weighted_block_stats(
         raise ValueError(msg)
 
     block_var = max(0.0, weighted_sq_dev / denom)
+    if not math.isfinite(block_var):
+        msg = "weighted block variance overflowed float64"
+        raise ValueError(msg)
     se = math.sqrt(max(0.0, block_var * sum_p2))
     return WeightedBlockStats(
         mean=float(grand_mean),

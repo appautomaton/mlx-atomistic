@@ -553,3 +553,109 @@ def test_typed_spin_state_mismatch_rejection_and_cross_ao_orbital_frame_transpor
     )
     assert float(np.asarray(e1_flip)) == pytest.approx(float(np.asarray(e1_base)), rel=1e-13)
     np.testing.assert_allclose(np.asarray(f1_flip), np.asarray(f1_base), rtol=0.0, atol=1e-13)
+
+
+def test_excited_grad_reuses_supplied_states_and_releases_raw_integrals(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    import mlx_atomistic.qc.excited_grad as excited_grad_mod
+    from mlx_atomistic.qc.basis import BasisSet
+    from mlx_atomistic.qc.integrals import build_ri_integrals
+    from mlx_atomistic.qc.rhf import run_rhf
+
+    # 1. run_ri_cis_gradient skips dead 1e assembly when both rhf_result and cis_result
+    #    are supplied, matches full gradient, handles transition-dipole fallback, and
+    #    preserves dropped-eigenvalue auxiliary parity.
+    lih = _lih_system(1.60)
+    orb = load_basis(lih, "sto-3g")
+    ints = build_ri_integrals(lih, orb)
+    rhf = run_rhf(ints)
+    cis = run_ri_cis(rhf, ints, n_roots=4)
+    g_full = run_ri_cis_gradient(
+        lih, orb, state_index=1, integrals=ints, rhf_result=rhf, cis_result=cis
+    )
+
+    one_e_calls = 0
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal one_e_calls
+        one_e_calls += 1
+        raise AssertionError("1e integral builder should be skipped when rhf and cis are supplied")
+
+    density_kwargs: list[dict[str, object]] = []
+    orig_densities = excited_grad_mod._build_cis_r_2e_densities
+
+    def _spy_densities(*args, **kwargs):
+        density_kwargs.append(kwargs)
+        return orig_densities(*args, **kwargs)
+
+    cis_no_tdip = replace(cis, transition_dipoles=None, oscillator_strengths=None)
+    with monkeypatch.context() as patch:
+        patch.setattr(excited_grad_mod, "_build_cis_r_2e_densities", _spy_densities)
+        patch.setattr(excited_grad_mod, "compute_kinetic_matrix", _fail_if_called)
+        patch.setattr(excited_grad_mod, "compute_nuclear_matrix", _fail_if_called)
+        g_fast = run_ri_cis_gradient(
+            lih,
+            orb,
+            state_index=1,
+            rhf_result=rhf,
+            cis_result=cis_no_tdip,
+        )
+    assert one_e_calls == 0
+    # The raw three-center tensor is released, and densities accumulate in place.
+    assert len(density_kwargs) == 1
+    assert density_kwargs[0]["eri_3c_scf_raw"] is None
+    assert density_kwargs[0]["gamma_3c_out"] is not None
+    assert density_kwargs[0]["gamma_2c_out"] is not None
+    np.testing.assert_allclose(g_fast.gradient, g_full.gradient, rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(
+        g_fast.transition_dipole, g_full.transition_dipole, rtol=0.0, atol=1e-13
+    )
+    assert g_fast.oscillator_strength == pytest.approx(g_full.oscillator_strength, rel=1e-13)
+
+    # Verify dropped auxiliary eigenvalue path (has_dropped=True) matches finite differences.
+    h2 = MolecularSystem.from_positions(
+        ["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr"
+    )
+    orb_h2 = load_basis(h2, "sto-3g")
+    aux_base = load_basis(h2, "sto-3g")
+    aux_dup = BasisSet(
+        name="sto-3g-dup",
+        role="jkfit",
+        spherical=aux_base.spherical,
+        shells=aux_base.shells + (aux_base.shells[0],),
+        n_ao=aux_base.n_ao + aux_base.shells[0].n_functions,
+        max_l=aux_base.max_l,
+    )
+    g_base = run_ri_cis_gradient(h2, orb_h2, aux_basis=aux_base, state_index=1, backend="cpu")
+    g_dup = run_ri_cis_gradient(h2, orb_h2, aux_basis=aux_dup, state_index=1, backend="cpu")
+    np.testing.assert_allclose(g_dup.gradient, g_base.gradient, rtol=0.0, atol=1e-11)
+
+    # 2. CISForceTerm renormalizes unmatched reference rows (t_j == -1) across displaced steps.
+    pos0 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.60]], dtype=np.float64)
+    term = CISForceTerm(
+        ["Li", "H"],
+        "sto-3g",
+        state_index=1,
+        n_roots=2,
+        unit="angstrom",
+        energy_unit="hartree",
+        track_state=True,
+        initial_reference_amplitudes=cis.amplitudes,
+        initial_reference_rhf=rhf,
+        initial_reference_positions=pos0,
+        require_reference_on_track=True,
+    )
+    saw_unmatched = False
+    for step in range(1, 5):
+        pos = mx.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.60 + 0.12 * step]], dtype=mx.float64)
+        term.energy_forces(pos)
+        assert term.last_tracking is not None
+        assert term.reference_amplitudes is not None
+        if np.any(term.last_tracking.reference_to_target < 0):
+            saw_unmatched = True
+        row_norms = np.linalg.norm(
+            term.reference_amplitudes.reshape(term.reference_amplitudes.shape[0], -1), axis=1
+        )
+        np.testing.assert_allclose(row_norms, 1.0, rtol=0.0, atol=1e-13)
+    assert saw_unmatched is True

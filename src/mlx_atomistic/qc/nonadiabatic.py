@@ -25,6 +25,7 @@ __all__ = [
 
 _SQRT2: float = math.sqrt(2.0)
 _TIEBREAK_EPS: float = 1e-12
+_ROTATION_TIE_TOL: float = 1e-9
 _NORM_TOL: float = 1e-8
 _SKEW_TOL: float = 1e-10
 _POP_ZERO_TOL: float = 1e-30
@@ -220,35 +221,137 @@ def _validate_cis_step_inputs(
     return c_occ, c_vir, amps_full
 
 
+def _match_states(overlap: np.ndarray) -> list[int]:
+    """Return the current column matched to each previous state by maximum overlap."""
+
+    abs_u = np.abs(overlap)
+    _, col_ind = linear_sum_assignment(-(abs_u * abs_u + _TIEBREAK_EPS * abs_u))
+    return [int(col) for col in col_ind]
+
+
+def _orient_state_cycles(overlap: np.ndarray, perm: list[int]) -> None:
+    """Flip column signs in place so every cycle of the state matching is a rotation.
+
+    A global determinant cannot see two simultaneous swaps because their
+    reflections cancel. Each remaining reflection leaves an eigenvalue of -1, and
+    the matrix logarithm then pairs them into couplings between unrelated states.
+    """
+
+    visited = [False] * len(perm)
+    for start in range(len(perm)):
+        cycle: list[int] = []
+        cur = start
+        while not visited[cur]:
+            visited[cur] = True
+            cycle.append(cur)
+            cur = perm[cur]
+        if not cycle:
+            continue
+        negative = sum(float(overlap[row, perm[row]]) < 0.0 for row in cycle)
+        if (negative + len(cycle) - 1) % 2 == 1:
+            flip_col = min(cycle, key=lambda col: (float(overlap[col, col]), col))
+            overlap[:, flip_col] *= -1.0
+
+
 def _phase_align_overlap_columns(u_raw: np.ndarray) -> np.ndarray:
     """Align excited-state column signs for tracked adiabatic continuity."""
 
     u_aligned = np.array(u_raw, dtype=np.float64, copy=True, order="C")
-    n_states = int(u_aligned.shape[0])
-    if n_states <= 1:
+    if u_aligned.shape[0] <= 1:
         return u_aligned
 
-    exc_block = u_aligned[1:, 1:]
-    abs_exc = np.abs(exc_block)
-    cost = -(abs_exc * abs_exc + _TIEBREAK_EPS * abs_exc)
-    row_ind, col_ind = linear_sum_assignment(cost)
+    # The ground state always matches itself. Only excited states can swap.
+    perm = [0, *(1 + col for col in _match_states(u_aligned[1:, 1:]))]
+    for row, col in enumerate(perm[1:], start=1):
+        if float(u_aligned[row, col]) < 0.0:
+            u_aligned[:, col] *= -1.0
+    _orient_state_cycles(u_aligned, perm)
+    return u_aligned
 
-    swapped_cols: list[int] = []
-    for r_raw, c_raw in zip(row_ind, col_ind, strict=True):
-        r_idx = int(r_raw)
-        c_idx = int(c_raw)
-        if float(exc_block[r_idx, c_idx]) < 0.0:
-            u_aligned[:, 1 + c_idx] *= -1.0
-        if r_idx != c_idx:
-            swapped_cols.append(1 + c_idx)
 
-    # Restore proper orientation if an odd state permutation produced det < 0.
-    if swapped_cols and float(np.linalg.det(u_aligned)) < 0.0:
-        diag_vals = [float(u_aligned[col, col]) for col in swapped_cols]
-        flip_col = swapped_cols[int(np.argmin(diag_vals))]
-        u_aligned[:, flip_col] *= -1.0
+def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
+    """Choose column signs that turn an orthogonal overlap into its smallest rotation.
 
-    return np.ascontiguousarray(u_aligned, dtype=np.float64)
+    Wavefunction signs are arbitrary, so every sign choice with ``det = +1`` is an
+    equally valid overlap. The one with the smallest rotation angles is the
+    continuous path over a short step, and it does not depend on the input signs.
+    Starting from the choice closest to the identity, pairs of columns are flipped
+    while that shrinks the rotation. Ties, such as an exact swap, keep the signs.
+    """
+
+    diag = np.diag(u_orth)
+    u_rot = u_orth * np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
+    if float(np.linalg.det(u_rot)) < 0.0:
+        u_rot[:, int(np.argmin(np.diag(u_rot)))] *= -1.0
+
+    first, second = np.triu_indices(u_rot.shape[0], 1)
+    flips = np.ones((first.size, u_rot.shape[0]), dtype=np.float64)
+    rows = np.arange(first.size)
+    flips[rows, first] = -1.0
+    flips[rows, second] = -1.0
+
+    def squared_angles(mats: np.ndarray) -> np.ndarray:
+        return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
+
+    current = float(squared_angles(u_rot))
+    while True:
+        candidates = u_rot[None, :, :] * flips[:, None, :]
+        sizes = squared_angles(candidates)
+        best = int(np.argmin(sizes))
+        if float(sizes[best]) >= current - _ROTATION_TIE_TOL:
+            return u_rot
+        u_rot = candidates[best]
+        current = float(sizes[best])
+
+
+def _real_orthogonal_logm(u_orth: np.ndarray) -> np.ndarray:
+    """Compute a real skew-symmetric matrix logarithm of an SO(n) matrix via real Schur form."""
+
+    n_states = int(u_orth.shape[0])
+    t_schur, z_schur = scipy.linalg.schur(u_orth, output="real")
+    log_schur = np.zeros((n_states, n_states), dtype=np.float64)
+    neg_one_indices: list[int] = []
+
+    idx = 0
+    while idx < n_states:
+        if idx + 1 < n_states and float(t_schur[idx + 1, idx]) != 0.0:
+            t00 = float(t_schur[idx, idx])
+            t01 = float(t_schur[idx, idx + 1])
+            t10 = float(t_schur[idx + 1, idx])
+            t11 = float(t_schur[idx + 1, idx + 1])
+            det_blk = t00 * t11 - t01 * t10
+            if not math.isfinite(det_blk) or det_blk <= 0.0:
+                msg = (
+                    "real Schur 2x2 block of orthogonal overlap matrix has "
+                    f"nonpositive determinant ({det_blk:.3e})"
+                )
+                raise ValueError(msg)
+            cos_theta = 0.5 * (t00 + t11)
+            sin_theta = 0.5 * (t10 - t01)
+            theta = math.atan2(sin_theta, cos_theta)
+            log_schur[idx, idx + 1] = -theta
+            log_schur[idx + 1, idx] = theta
+            idx += 2
+        else:
+            if float(t_schur[idx, idx]) < 0.0:
+                neg_one_indices.append(idx)
+            idx += 1
+
+    if len(neg_one_indices) % 2 != 0:
+        msg = (
+            "orthogonal overlap matrix retains an odd number of -1 eigenvalues "
+            f"({len(neg_one_indices)}), preventing a real skew-symmetric logarithm"
+        )
+        raise ValueError(msg)
+
+    for pair_start in range(0, len(neg_one_indices), 2):
+        i0 = neg_one_indices[pair_start]
+        i1 = neg_one_indices[pair_start + 1]
+        log_schur[i0, i1] = -math.pi
+        log_schur[i1, i0] = math.pi
+
+    log_u = z_schur @ log_schur @ z_schur.T
+    return np.ascontiguousarray(0.5 * (log_u - log_u.T), dtype=np.float64)
 
 
 def compute_cis_wavefunction_overlaps(
@@ -344,8 +447,11 @@ def compute_cis_wavefunction_overlaps(
     g_vec = np.einsum("ria,ai->r", x_prev, r_vo)
     h_vec = np.einsum("rjb,jb->r", x_curr, r_ov)
 
-    z_curr = np.einsum("ji,rjb,ab->ria", adj_oo, x_curr, w_vv)
-    u_exc = np.einsum("ria,sia->rs", x_prev, z_curr) + 2.0 * np.outer(g_vec, h_vec)
+    z_curr = np.matmul(np.matmul(adj_oo.T, x_curr), w_vv.T)
+    u_exc = (
+        x_prev.reshape(n_roots, -1) @ z_curr.reshape(n_roots, -1).T
+        + 2.0 * np.outer(g_vec, h_vec)
+    )
 
     u_mat = np.empty((1 + n_roots, 1 + n_roots), dtype=np.float64)
     u_mat[0, 0] = det_0 * det_0
@@ -378,6 +484,13 @@ def compute_time_derivative_nac(
     (``scheme="hst"``). Fails closed when the smallest singular value of ``U``
     falls below ``min_singular_value``, signaling severe state-subspace
     truncation or intruder-state loss.
+
+    The ``"logm"`` scheme treats column signs of ``overlap_step`` as arbitrary
+    phases and returns the smallest rotation that any choice of signs allows, so
+    ``expm(T * dt_au)`` can differ from the orthogonalized overlap by column
+    signs. An exact swap has two equally small rotations that differ only in the
+    sign of the coupling. The ``"hst"`` scheme uses the signs as given and expects
+    a phase-aligned overlap.
 
     Args:
         overlap_step: Square float64 wavefunction overlap matrix of shape
@@ -434,23 +547,8 @@ def compute_time_derivative_nac(
     # Polar / Loewdin orthogonalization: U @ (U^T U)^{-1/2} = U_svd @ Vt_svd.
     u_orth = np.ascontiguousarray(u_svd @ vt_svd, dtype=np.float64)
 
-    # Remove arbitrary negative column phases on diagonal-dominant states and
-    # ensure proper SO(n) orientation so real skew-symmetric logm exists even
-    # across exact pi/2 trivial crossings.
-    for col in range(n_states):
-        diag_val = float(u_orth[col, col])
-        if diag_val < -0.5:
-            col_abs = np.abs(u_orth[:, col])
-            col_abs[col] = 0.0
-            if abs(diag_val) >= float(np.max(col_abs)):
-                u_orth[:, col] *= -1.0
-
-    if float(np.linalg.det(u_orth)) < 0.0:
-        flip_col = int(np.argmin(np.diag(u_orth)))
-        u_orth[:, flip_col] *= -1.0
-
-    log_u = scipy.linalg.logm(u_orth)
-    t_raw = np.real(log_u) / dt_val
+    log_u = _real_orthogonal_logm(_smallest_rotation(u_orth))
+    t_raw = log_u / dt_val
     t_mat = 0.5 * (t_raw - t_raw.T)
     if not np.all(np.isfinite(t_mat)):
         msg = "matrix logarithm time-derivative coupling contains non-finite values"

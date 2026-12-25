@@ -1561,6 +1561,9 @@ def _gth_extrap_propagate(
                     break
             e_step = row[-1]
         if e_step is not None and np.all(np.isfinite(e_step)):
+            col_sums = np.sum(e_step, axis=0)
+            if bool(np.all(col_sums > 0.0)) and float(np.max(np.abs(col_sums - 1.0))) <= 1e-6:
+                e_step = e_step / col_sums[None, :]
             e_total = np.linalg.matrix_power(e_step, n_sub)
             p_cand = e_total @ p0
             if np.all(np.isfinite(p_cand)):
@@ -1952,14 +1955,24 @@ def _solve_wcc(
 
 
 def _clean_population_vector(vec: np.ndarray) -> np.ndarray:
-    """Clean tiny floating-point roundoff negatives while conserving unit sum."""
+    """Clean tiny roundoff negatives and unit-sum drift while failing closed on large errors."""
 
     out = np.array(vec, dtype=np.float64, copy=True)
-    if float(np.min(out)) < 0.0 and float(np.min(out)) >= -1e-12:
+    if not np.all(np.isfinite(out)):
+        msg = "master-equation population vector contains non-finite values"
+        raise ValueError(msg)
+    min_val = float(np.min(out))
+    if min_val < -1e-9:
+        msg = f"master-equation population vector contains negative entry {min_val:.3e}"
+        raise ValueError(msg)
+    if min_val < 0.0:
         out = np.maximum(out, 0.0)
-        s = float(np.sum(out))
-        if s > 0.0:
-            out /= s
+    s = float(np.sum(out))
+    if not math.isfinite(s) or s <= 0.0 or abs(s - 1.0) > 1e-6:
+        msg = f"master-equation population sum {s:.12g} deviated from 1.0 by more than 1e-6"
+        raise ValueError(msg)
+    if s != 1.0:
+        out /= s
     return out
 
 
@@ -3060,7 +3073,9 @@ def simulate_safire_frequency_response(
             Defaults to ``1e-10``.
         phase_amplitude_floor: Nonnegative threshold on ``|F_1|`` at or below
             which ``phase_lags_rad`` is reported as ``math.nan``. Defaults to
-            ``1e-14``.
+            ``1e-14``. Double-precision rounding limits ``|F_1|`` for modulation
+            intensities many orders of magnitude below the constant intensity,
+            so raise this floor when probing such weak modulation.
 
     Returns:
         Frozen `SAFIReFrequencyResult` containing frequency grids, DC
@@ -3154,6 +3169,7 @@ def simulate_safire_frequency_response(
     if waveform == "square":
         seg_fracs = [duty, 1.0 - duty]
         seg_ks_full = [_build_k(i2_high), _build_k(i2_low)]
+        unique_ks_full = seg_ks_full
         # Under exp(-i * omega * t), high-first square drive has argument -pi * duty_cycle.
         # Multiplying by exp(+1j * pi * duty_cycle) aligns an instantaneous response to lag 0.
         phi_rot = (math.pi * duty) if i2_high > i2_low else 0.0
@@ -3161,16 +3177,21 @@ def simulate_safire_frequency_response(
         i_mean = 0.5 * (i2_high + i2_low)
         i_amp = 0.5 * (i2_high - i2_low)
         seg_fracs = [1.0 / float(n_sine)] * n_sine
-        seg_ks_full = []
-        for step_idx in range(n_sine):
+        n_unique = (n_sine + 1) // 2
+        unique_ks_full = []
+        for step_idx in range(n_unique):
             phase_mid = 2.0 * math.pi * (step_idx + 0.5) / float(n_sine)
             i2_mid = max(0.0, i_mean + i_amp * math.cos(phase_mid))
-            seg_ks_full.append(_build_k(i2_mid))
+            unique_ks_full.append(_build_k(i2_mid))
+        seg_ks_full = [
+            unique_ks_full[step_idx if step_idx < n_unique else (n_sine - 1 - step_idx)]
+            for step_idx in range(n_sine)
+        ]
         phi_rot = 0.0
 
     # Determine reachable set R from initial_support_state and verify a unique terminal SCC.
     w_cycle = np.zeros((n_states, n_states), dtype=np.float64)
-    for k_seg in seg_ks_full:
+    for k_seg in unique_ks_full:
         w_cycle += _offdiag_transition_weights(k_seg)
 
     reachable = _reachable_states_from(w_cycle, init_state)
@@ -3236,13 +3257,31 @@ def simulate_safire_frequency_response(
             g_segs: list[complex] = []
             d_cyc = np.zeros((m_c, m_c), dtype=np.float64)
 
-            for k_seg, dt_seg in zip(seg_ks_c, dts, strict=True):
-                d_s, y_s, w_s, g_s = _segment_periodic_integrals(k_seg, dt_seg, c_vec_c, omega)
-                d_segs.append(d_s)
-                y_segs.append(y_s)
-                w_segs.append(w_s)
-                g_segs.append(g_s)
-                d_cyc = _enforce_colsum_zero_delta(d_s + d_cyc + d_s @ d_cyc)
+            if waveform == "sine":
+                n_unique = (n_sine + 1) // 2
+                dt_uniform = period / float(n_sine)
+                unique_ops = [
+                    _segment_periodic_integrals(seg_ks_c[idx], dt_uniform, c_vec_c, omega)
+                    for idx in range(n_unique)
+                ]
+                for step_idx in range(n_sine):
+                    u_idx = step_idx if step_idx < n_unique else (n_sine - 1 - step_idx)
+                    d_s, y_s, w_s, g_s = unique_ops[u_idx]
+                    d_segs.append(d_s)
+                    y_segs.append(y_s)
+                    w_segs.append(w_s)
+                    g_segs.append(g_s)
+                    d_cyc = _enforce_colsum_zero_delta(d_s + d_cyc + d_s @ d_cyc)
+            else:
+                for k_seg, dt_seg in zip(seg_ks_c, dts, strict=True):
+                    d_s, y_s, w_s, g_s = _segment_periodic_integrals(
+                        k_seg, dt_seg, c_vec_c, omega
+                    )
+                    d_segs.append(d_s)
+                    y_segs.append(y_s)
+                    w_segs.append(w_s)
+                    g_segs.append(g_s)
+                    d_cyc = _enforce_colsum_zero_delta(d_s + d_cyc + d_s @ d_cyc)
 
             scale = max(float(np.max(np.abs(d_cyc))), 1e-30)
             if m_c > 1:
@@ -3290,21 +3329,22 @@ def simulate_safire_frequency_response(
                 )
                 raise ValueError(msg)
 
-            p_cur = p_c.copy()
+            dp_cur = np.zeros_like(p_c)
             t_cur = 0.0
             dc_int = 0.0
             h1_int = 0.0 + 0.0j
             for d_s, y_s, w_s, g_s, dt_seg in zip(
                 d_segs, y_segs, w_segs, g_segs, dts, strict=True
             ):
-                dc_int += float(np.dot(y_s, p_cur))
-                dp_cur = p_cur - p_c
+                dc_int += float(np.dot(y_s, p_c)) + float(np.dot(y_s, dp_cur))
                 angle_start = omega * t_cur
                 phase_start = complex(math.cos(angle_start), -math.sin(angle_start))
                 h1_int += phase_start * (
-                    g_s * float(np.dot(c_vec_c, dp_cur)) + complex(np.dot(w_s, p_cur))
+                    g_s * float(np.dot(c_vec_c, dp_cur))
+                    + complex(np.dot(w_s, p_c))
+                    + complex(np.dot(w_s, dp_cur))
                 )
-                p_cur = p_cur + d_s @ p_cur
+                dp_cur = dp_cur + d_s @ p_c + d_s @ dp_cur
                 t_cur += dt_seg
 
             f0 = max(0.0, dc_int / period)
