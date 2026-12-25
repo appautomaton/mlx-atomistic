@@ -236,18 +236,18 @@ observations.
 #### Molecular QC architecture
 
 `project-derived` This plan extends checks that individual solvers already
-perform. Preserve the public entry points and separate self-consistent
-field (SCF) loops during migration. Keep molecule-specific choices in the
-calling application.
+perform. Preserve the public entry points and keep each self-consistent
+field (SCF) loop separate during migration. Keep molecule-specific choices
+in the calling application.
 
 **Separate the electronic model from orbital optimization.** The model
-should compute the energy, spin Fock matrices and the first-order change
-in those matrices under a perturbation. Reuse this response in optimization,
-stability analysis and excited-state calculations for compatible perturbations
-and spin channels. Each solver controls occupations, allowed rotations and
-orbital updates. For example, restricted open-shell Hartree–Fock builds its
-effective Fock matrix from the spin matrices and the current closed, open
-and virtual orbital subspaces.
+should compute the energy, spin Fock matrices and the first-order change in
+those matrices under a perturbation. Reuse this response in optimization,
+stability analysis and excited-state calculations for compatible
+perturbations and spin channels. Each solver controls occupations, allowed
+rotations and orbital updates. For example, restricted open-shell
+Hartree–Fock builds its effective Fock matrix from the spin matrices and the
+current closed, open and virtual orbital subspaces.
 
 1. **Preserve method and state identity.** Molecular Kohn–Sham results
    record the functional name, grid level and point count. Carry the full
@@ -256,9 +256,9 @@ and virtual orbital subspaces.
    spin and occupations. The RI-TDA gradient already rebuilds the Fock
    matrix for a supplied result. Test that changing coefficients under the
    same name or weights at fixed grid size invalidates a previous solution.
-   Distinguish an initial guess from a solution valid for the current inputs.
-   The low-level `run_uks` receives prebuilt integrals and defaults to
-   `spin = n_electrons % 2`. Check that callers with a molecule pass its
+   Distinguish an initial guess from a solution valid for the current
+   inputs. The low-level `run_uks` receives prebuilt integrals and defaults
+   to `spin = n_electrons % 2`. Check that callers with a molecule pass its
    spin explicitly, as `run_ri_uks` does.
 2. **Check the returned state.** Verify the energy, density and orbital
    gradient without a level shift against the returned orbitals. Report
@@ -269,26 +269,28 @@ and virtual orbital subspaces.
    reused roots. Track nearly degenerate states together and withhold a
    single-state force if the requested state remains ambiguous.
 3. **Extend the exchange-correlation (XC) interface before adding a new
-   family.** `FunctionalSpec` holds mixing weights and a flag for density
-   gradients. Have each component declare its inputs, spin channels and
-   supported derivative orders. Reject unsupported requests before allocating
-   solver workspaces. Keep pointwise XC evaluation separate from molecular
-   and periodic grid integration, exact exchange and dispersion. Share the
-   molecular code that turns grid derivatives into orbital operators and
-   their response. For r²SCAN, include the contribution from orbital kinetic
-   energy density. For range-separated hybrids, carry the exchange fractions
-   and range parameters through every stage. As each functional moves to
-   this interface, compare energies, potentials, response and gradients with
-   independent float64 references.
-4. **Reuse numerical operations.** When a second solver needs a trust-region
-   step, share the routine that minimizes a quadratic model within a step
-   limit. Each method supplies a symmetric Hessian-vector product in its
-   allowed rotation space. Check the Fock response against finite differences
-   along an allowed rotation. Test incremental Coulomb and exchange builds
-   separately from nonlinear XC updates. Count all buffers in use at the same
-   time against the memory budget. Follow the [device plan](#device-placement),
-   record the actual backend, precision and fallback reason, and compare each
-   optimized path with CPU float64.
+   family.** `FunctionalSpec` holds mixing weights, the range-separation
+   parameter and a flag for density gradients. Have each component declare
+   its inputs, spin channels and supported derivative orders. Reject
+   unsupported requests before allocating solver workspaces. Keep pointwise
+   XC evaluation separate from molecular and periodic grid integration,
+   exact exchange and dispersion. Share the molecular code that turns grid
+   derivatives into orbital operators and their response. A meta-GGA such as
+   r²SCAN, which is not supported yet, also needs the contribution from
+   orbital kinetic energy density. For range-separated hybrids, carry the
+   exchange fractions and range parameters through every stage. As each
+   functional moves to this interface, compare energies, potentials,
+   response and gradients with independent float64 references.
+4. **Reuse numerical operations.** Where more than one solver needs a
+   trust-region step, share one routine that minimizes a quadratic model
+   within a step limit. Each method supplies a symmetric Hessian-vector
+   product in its allowed rotation space. Check the Fock response against
+   finite differences along an allowed rotation. If incremental Coulomb and
+   exchange builds are added, test them separately from nonlinear XC
+   updates. Count all buffers in use at the same time against the memory
+   budget. Follow the [device plan](#device-placement), record the actual
+   backend, precision and fallback reason, and compare each optimized path
+   with CPU float64.
 
 #### Parallel development for mVenus
 
