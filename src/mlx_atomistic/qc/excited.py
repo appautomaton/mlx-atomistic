@@ -714,7 +714,7 @@ def _certify_orthogonal_complement(
             new_u = _orth_single_against(u_conv, u_buf, k_u, krylov_next)
             is_krylov = new_u is not None
             if not is_krylov:
-                # The basis already holds the whole Krylov space of the seed.
+                # The next Krylov vector lies in the basis, so the chain adds nothing.
                 n_krylov = _ROOT_CHECK_KRYLOV_VECTORS
         if new_u is None:
             # In FP32 the in-basis part of the residual is only operator asymmetry.

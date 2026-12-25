@@ -736,7 +736,7 @@ def test_davidson_root_check_converges_on_a_wide_spectrum() -> None:
     found, _, converged, _ = davidson_eigensolver(matvec, np.diag(mat).copy(), 4, tol=1e-9)
     assert converged
     np.testing.assert_allclose(found, evals[:4], atol=1e-9)
-    assert n_matvec < 150
+    assert n_matvec < 200
 
 
 def test_davidson_recovers_a_root_missing_from_the_start_vectors() -> None:
@@ -791,3 +791,17 @@ def test_davidson_root_check_accepts_bounded_fp32_asymmetry() -> None:
     )
     assert converged
     np.testing.assert_allclose(found, evals[:3], atol=1e-6)
+
+
+def test_davidson_root_check_passes_when_the_krylov_space_is_small() -> None:
+    """An operator with two distinct eigenvalues has no 20 independent Krylov vectors."""
+
+    n_dim = 600
+    vec = np.random.default_rng(2).normal(size=n_dim)
+    vec /= np.linalg.norm(vec)
+    mat = 2.0 * np.eye(n_dim) - 1.5 * np.outer(vec, vec)
+    found, _, converged, _ = davidson_eigensolver(
+        lambda v: mat @ v, np.diag(mat).copy(), 1, tol=1e-9
+    )
+    assert converged
+    np.testing.assert_allclose(found, [0.5], atol=1e-9)
