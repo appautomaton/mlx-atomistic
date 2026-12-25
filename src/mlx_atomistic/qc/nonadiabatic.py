@@ -1,4 +1,31 @@
-"""Time-derivative nonadiabatic couplings and Tully FSSH surface hopping."""
+"""Time-derivative nonadiabatic couplings and Tully FSSH surface hopping.
+
+The sign of every CIS state is arbitrary and changes between geometries. A run over
+several steps must carry the chosen signs forward, or later couplings act on the
+electronic amplitudes with the wrong sign. Each entry of ``solutions`` below holds
+the ``(basis, rhf, cis)`` results of one geometry, and ``energies_ha`` holds the
+matching state energies::
+
+    signs = None
+    for k, (previous, current) in enumerate(itertools.pairwise(solutions)):
+        raw = compute_cis_wavefunction_overlaps(*previous, *current, phase_align=False)
+        overlap, signs = align_overlap_signs(raw, signs)
+        result = fssh_step(
+            state,
+            energies_prev_ha=energies_ha[k],
+            energies_curr_ha=energies_ha[k + 1],
+            td_nac_au=compute_time_derivative_nac(overlap, dt_au),
+            velocities_au=velocities_au,
+            masses_au=masses_au,
+            dt_au=dt_au,
+            rng=rng,
+        )
+        state = result.next_state
+        velocities_au = result.velocities_au
+
+When the nuclei respond, solve the next geometry inside the loop with the updated
+velocities. To retry a failed step, first restore the signs from before that step.
+"""
 
 from __future__ import annotations
 
@@ -18,6 +45,7 @@ from mlx_atomistic.qc.state_tracking import compute_cross_ao_overlap
 __all__ = [
     "FSSHState",
     "FSSHStepResult",
+    "align_overlap_signs",
     "compute_cis_wavefunction_overlaps",
     "compute_time_derivative_nac",
     "fssh_step",
@@ -269,25 +297,40 @@ def _phase_align_overlap_columns(u_raw: np.ndarray) -> np.ndarray:
     return u_aligned
 
 
-def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
-    """Choose column signs that turn an orthogonal overlap into its smallest rotation.
+def _standard_column_signs(u_mat: np.ndarray) -> np.ndarray:
+    """Return the signs that make the largest entry of every column positive.
+
+    With these signs an overlap looks the same whatever signs the solver chose, so
+    everything computed from it is independent of the solver signs.
+    """
+
+    size = np.abs(u_mat)
+    rows = np.argmax(size >= np.max(size, axis=0) - _ROTATION_TIE_TOL, axis=0)
+    return np.where(u_mat[rows, np.arange(u_mat.shape[1])] < 0.0, -1.0, 1.0)
+
+
+def _first_smallest(values: np.ndarray) -> int:
+    """Return the first index that ties with the minimum, so rounding never decides."""
+
+    return int(np.argmax(values <= np.min(values) + _ROTATION_TIE_TOL))
+
+
+def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
+    """Return column signs that turn an orthogonal overlap into its smallest rotation.
 
     Wavefunction signs are arbitrary, so every sign choice with ``det = +1`` is an
     equally valid overlap. The one with the smallest rotation angles is the
-    continuous path over a short step, and it does not depend on the input signs.
-    Starting from the choice closest to the identity, pairs of columns are flipped
-    while that shrinks the rotation. Ties, such as an exact swap, keep the signs.
-    This descent is not exhaustive. For many strongly mixed states it can stop at a
-    rotation a fraction of a percent larger than the smallest one.
+    continuous path over a short step. The search is not exhaustive. For many strongly
+    mixed states it can stop at a rotation a few percent larger than the smallest one.
+
+    Callers pass an overlap with `_standard_column_signs`. Two overlaps that differ
+    only in column signs then give the same aligned overlap, also when several choices
+    tie. This keeps `align_overlap_signs` and `compute_time_derivative_nac` in agreement.
     """
 
-    diag = np.diag(u_orth)
-    u_rot = u_orth * np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
-    if float(np.linalg.det(u_rot)) < 0.0:
-        u_rot[:, int(np.argmin(np.diag(u_rot)))] *= -1.0
-
-    first, second = np.triu_indices(u_rot.shape[0], 1)
-    flips = np.ones((first.size, u_rot.shape[0]), dtype=np.float64)
+    n_states = int(u_orth.shape[0])
+    first, second = np.triu_indices(n_states, 1)
+    flips = np.ones((first.size, n_states), dtype=np.float64)
     rows = np.arange(first.size)
     flips[rows, first] = -1.0
     flips[rows, second] = -1.0
@@ -295,15 +338,20 @@ def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
     def squared_angles(mats: np.ndarray) -> np.ndarray:
         return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
 
-    current = float(squared_angles(u_rot))
-    while True:
-        candidates = u_rot[None, :, :] * flips[:, None, :]
-        sizes = squared_angles(candidates)
-        best = int(np.argmin(sizes))
-        if float(sizes[best]) >= current - _ROTATION_TIE_TOL:
-            return u_rot
-        u_rot = candidates[best]
-        current = float(sizes[best])
+    # Begin at the choice closest to the identity, then flip pairs of columns.
+    diag = np.diag(u_orth)
+    signs = np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
+    if float(np.linalg.det(u_orth * signs)) < 0.0:
+        signs[_first_smallest(diag * signs)] *= -1.0
+    size = float(squared_angles(u_orth * signs))
+    while first.size:
+        sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
+        best = _first_smallest(sizes)
+        if float(sizes[best]) >= size - _ROTATION_TIE_TOL:
+            break
+        signs = signs * flips[best]
+        size = float(sizes[best])
+    return signs
 
 
 def _real_orthogonal_logm(u_orth: np.ndarray) -> np.ndarray:
@@ -385,8 +433,10 @@ def compute_cis_wavefunction_overlaps(
             root count and orbital space dimensions.
         phase_align: If ``True``, align excited-state column signs so tracked
             states retain positive continuity overlaps (``diag(U) > 0`` on
-            non-swapped adiabatic steps). Set to ``False`` to return raw
-            signed overlaps matching the input amplitudes. Defaults to ``True``.
+            non-swapped adiabatic steps). This is enough for a single step.
+            Runs over several steps must set ``False`` and pass the raw signed
+            overlaps to `align_overlap_signs`, which carries the signs forward.
+            Defaults to ``True``.
 
     Returns:
         Contiguous float64 array of shape ``(1 + n_roots, 1 + n_roots)``
@@ -470,6 +520,67 @@ def compute_cis_wavefunction_overlaps(
     return np.ascontiguousarray(u_mat, dtype=np.float64)
 
 
+def align_overlap_signs(
+    overlap_raw: np.ndarray,
+    previous_signs: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Align one step's overlap and return the state signs to pass to the next step.
+
+    Surface hopping over several steps needs this function. Electronic amplitudes
+    keep the state signs chosen at earlier steps, while each CIS solution arrives
+    with new arbitrary signs. Pass raw overlaps from
+    ``compute_cis_wavefunction_overlaps(..., phase_align=False)`` and feed the
+    returned signs back in at the next step.
+
+    Signs are chosen by the rule that `compute_time_derivative_nac` uses, so the
+    coupling computed from the aligned overlap refers to the returned signs.
+
+    Signs cannot repair a lost state. If a state leaves the computed set and another
+    enters, the newcomer takes its column. As long as the smallest singular value of
+    the overlap stays above the ``min_singular_value`` floor of
+    `compute_time_derivative_nac` (``1e-3`` by default), no error is raised and the
+    newcomer inherits the lost state's amplitude. Compute enough roots, and check the
+    singular values when states may enter or leave.
+
+    At an exact swap two sign choices are equally valid. For a coherent superposition
+    with a finite energy gap they can give different populations from that step on.
+    This function always takes the same one, so the solver signs at later geometries
+    do not matter. The signs at the first geometry still can, because the electronic
+    amplitudes are defined in them.
+
+    Args:
+        overlap_raw: Square overlap matrix ``<Psi_I(t) | Psi_J(t + dt)>`` in the
+            solver's own signs.
+        previous_signs: Signs returned for the previous step, or ``None`` at the
+            first step.
+
+    Returns:
+        Tuple ``(overlap_aligned, signs)``, where ``overlap_aligned`` equals
+        ``previous_signs[:, None] * overlap_raw * signs`` and ``signs`` holds
+        ``+1.0`` or ``-1.0`` for each state at ``t + dt``.
+
+    Raises:
+        ValueError: If ``overlap_raw`` is not a nonempty square finite matrix, or
+            ``previous_signs`` does not hold one ``+1`` or ``-1`` per state.
+    """
+
+    u_mat = _as_real_f64_array(overlap_raw, "overlap_raw")
+    if u_mat.ndim != 2 or u_mat.shape[0] < 1 or u_mat.shape[0] != u_mat.shape[1]:
+        msg = f"overlap_raw must be a nonempty square 2D array, got shape {u_mat.shape}"
+        raise ValueError(msg)
+    if previous_signs is not None:
+        row_signs = _as_real_f64_array(previous_signs, "previous_signs")
+        if row_signs.shape != (u_mat.shape[0],) or not np.all(np.abs(row_signs) == 1.0):
+            msg = f"previous_signs must hold {u_mat.shape[0]} values of +1 or -1"
+            raise ValueError(msg)
+        u_mat = row_signs[:, None] * u_mat
+
+    signs = _standard_column_signs(u_mat)
+    u_svd, _, vt_svd = scipy.linalg.svd(u_mat * signs, check_finite=False)
+    signs = signs * _smallest_rotation_signs(u_svd @ vt_svd)
+    return np.ascontiguousarray(u_mat * signs), signs
+
+
 def compute_time_derivative_nac(
     overlap_step: np.ndarray,
     dt_au: float,
@@ -490,10 +601,20 @@ def compute_time_derivative_nac(
     The ``"logm"`` scheme treats column signs of ``overlap_step`` as arbitrary
     phases and searches for the choice that gives the smallest rotation, so
     ``expm(T * dt_au)`` can differ from the orthogonalized overlap by column
-    signs. For many strongly mixed states the result can be a fraction of a percent
-    above the minimum. An exact swap has two equally small rotations that differ
-    only in the sign of the coupling. The ``"hst"`` scheme uses the signs as given and expects
-    a phase-aligned overlap.
+    signs. For many strongly mixed states the result can be a few percent above the
+    minimum. An exact swap has two equally small rotations that differ
+    only in the sign of the coupling. The ``"hst"`` scheme uses the signs as given
+    and expects a phase-aligned overlap.
+
+    Runs over several steps must take ``overlap_step`` from `align_overlap_signs`.
+    Overlaps aligned one step at a time give couplings whose signs no longer match
+    the electronic amplitudes. A weak overlap above ``min_singular_value`` raises no
+    error, so a state that enters the computed set can inherit the amplitude of the
+    state it replaces.
+
+    Prefer ``"logm"`` when states swap almost completely within one step. The
+    ``"hst"`` formula then gives a rotation of 1 rad instead of ``pi / 2``, and
+    shorter steps may not remove the error.
 
     Args:
         overlap_step: Square float64 wavefunction overlap matrix of shape
@@ -526,7 +647,9 @@ def compute_time_derivative_nac(
         raise ValueError(msg)
 
     n_states = int(u_mat.shape[0])
-    u_svd, s_svd, vt_svd = scipy.linalg.svd(u_mat, full_matrices=True, check_finite=False)
+    u_svd, s_svd, vt_svd = scipy.linalg.svd(
+        u_mat * _standard_column_signs(u_mat), full_matrices=True, check_finite=False
+    )
     s_min = float(s_svd[-1])
     if not math.isfinite(s_min) or s_min < min_sv:
         msg = (
@@ -550,7 +673,7 @@ def compute_time_derivative_nac(
     # Polar / Loewdin orthogonalization: U @ (U^T U)^{-1/2} = U_svd @ Vt_svd.
     u_orth = np.ascontiguousarray(u_svd @ vt_svd, dtype=np.float64)
 
-    log_u = _real_orthogonal_logm(_smallest_rotation(u_orth))
+    log_u = _real_orthogonal_logm(u_orth * _smallest_rotation_signs(u_orth))
     t_raw = log_u / dt_val
     t_mat = 0.5 * (t_raw - t_raw.T)
     if not np.all(np.isfinite(t_mat)):
@@ -773,7 +896,9 @@ def fssh_step(
             shape ``(n_states,)``.
         td_nac_au: Skew-symmetric time-derivative nonadiabatic coupling matrix
             ``T[I, J] = <Psi_I | d/dt | Psi_J>`` of shape
-            ``(n_states, n_states)`` in inverse atomic time units.
+            ``(n_states, n_states)`` in inverse atomic time units. Its state
+            signs must match ``state.amplitudes``. Over several steps, obtain
+            them from `align_overlap_signs`.
         velocities_au: Nuclear velocities of shape ``(n_atoms, 3)`` in atomic
             units at the end of the nuclear step.
         masses_au: Strictly positive nuclear masses of shape ``(n_atoms,)`` in

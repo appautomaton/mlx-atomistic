@@ -227,6 +227,7 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.nonadiabatic import (
         FSSHState,
         FSSHStepResult,
+        align_overlap_signs,
         compute_cis_wavefunction_overlaps,
         compute_time_derivative_nac,
         fssh_step,
@@ -553,6 +554,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.ensemble_spectroscopy",
         "WeightedClusterResult",
     ),
+    "align_overlap_signs": ("mlx_atomistic.qc.nonadiabatic", "align_overlap_signs"),
     "analyze_rhf_stability": ("mlx_atomistic.qc.stability", "analyze_rhf_stability"),
     "analyze_uhf_stability": ("mlx_atomistic.qc.stability", "analyze_uhf_stability"),
     "available_basis_sets": ("mlx_atomistic.qc.basis", "available_basis_sets"),
@@ -994,6 +996,7 @@ __all__ = [
     "UncertaintySweepResult",
     "WeightedBlockStats",
     "WeightedClusterResult",
+    "align_overlap_signs",
     "analyze_rhf_stability",
     "analyze_uhf_stability",
     "available_basis_sets",
