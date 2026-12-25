@@ -14,9 +14,11 @@ from mlx_atomistic.qc.mol_ks import (
     RKSResult,
     UKSConfig,
     UKSResult,
+    run_ri_uks,
     run_rks,
     run_uks,
 )
+from mlx_atomistic.qc.mol_ks_grad import run_uks_gradient
 from mlx_atomistic.qc.mol_xc import build_vxc_matrix_uks, resolve_functional
 from mlx_atomistic.qc.molecule import MolecularSystem
 
@@ -175,3 +177,20 @@ def test_orbitals_of_density_keep_the_density_and_check_its_order() -> None:
     assert solve(np.diag([1.0, 0.0, 1.0, 0.0, 0.0, 0.0]), 2) is not None
     assert solve(np.diag([1.0, 0.5, 0.5, 0.0, 0.0, 0.0]), 2) is None
     assert solve(np.diag([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), 3) is None
+
+
+def test_uks_gradient_solves_for_the_spin_of_the_molecule() -> None:
+    """Verify triplet H2, where the default spin of `run_uks` would give the singlet."""
+
+    mol, ints, basis, grid = _inputs(["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], 0, 2)
+    config = UKSConfig(functional="lda", backend="cpu")
+    triplet = run_ri_uks(mol, basis, grid=grid, config=config, eri_backend="cpu")
+    singlet = run_uks(ints, basis, grid, config=config)
+    assert (triplet.spin, singlet.spin) == (2, 0)
+    assert triplet.total_energy - singlet.total_energy > 0.1
+    for integrals in (None, ints):
+        gradient = run_uks_gradient(
+            mol, basis, grid=grid, integrals=integrals, uks_config=config, backend="cpu"
+        )
+        assert abs(gradient.total_energy - triplet.total_energy) < 1e-8
+        assert abs(gradient.s_squared - 2.0) < 1e-8
