@@ -15,13 +15,14 @@ import scipy.linalg
 
 from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
-from mlx_atomistic.qc._validation import validate_scf_integrals_pair
+from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.excited import compute_dipole_integrals, davidson_eigensolver
 from mlx_atomistic.qc.integrals import (
     RIIntegrals,
     _as_real_f64_contiguous,
     _check_chunked_finite_and_symmetric,
+    _symmetrize_matrix,
     _validate_basis_matches_system,
 )
 from mlx_atomistic.qc.mol_grids import (
@@ -31,7 +32,13 @@ from mlx_atomistic.qc.mol_grids import (
     build_molecular_grid,
     prepare_grid_ao_cache,
 )
-from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult, build_ri_b_lr_tensor
+from mlx_atomistic.qc.mol_ks import (
+    RKSResult,
+    UKSResult,
+    build_ri_b_lr_tensor,
+    compute_eri_2c_lr,
+    compute_eri_3c_lr,
+)
 from mlx_atomistic.qc.mol_xc import (
     FunctionalSpec,
     GridBackend,
@@ -76,6 +83,11 @@ _DIRECT_CASIDA_MAX_DIM: int = 64
 _INSTABILITY_TOL: float = 1e-12
 _FP32_DAVIDSON_TOL_FLOOR: float = 1e-5
 _FP32_ANTISYMMETRY_TOL: float = 1e-4
+_LR_DEFAULT_LINDEP: float = 1e-12
+_LR_MAX_CUSTOM_LINDEP: float = 1e-6
+_LR_GRAM_REL_TOL: float = 1e-7
+_LR_GRAM_ABS_TOL: float = 1e-12
+_LR_PROBE_MAX_AO: int = 24
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -2480,16 +2492,98 @@ def _resolve_ks_models(
     return scf_model, response_model
 
 
-def _resolve_basis_grid_and_lr(
+@dataclass(frozen=True)
+class _ValidatedLRTensor:
+    """Trusted internal range-separated RI tensor bound to its basis fingerprints and omega."""
+
+    tensor: np.ndarray
+    orb_basis_fingerprint: str
+    aux_basis_fingerprint: str
+    omega: float
+
+
+def _wrap_trusted_b_lr_tensor(
+    tensor: np.ndarray,
+    orb_basis: BasisSet,
+    aux_basis: BasisSet,
+    omega: float,
+) -> _ValidatedLRTensor:
+    """Bind an internally built or already-validated ``B_lr(omega)`` to its identity.
+
+    Internal callers such as ``mol_tda_grad`` that invoke ``run_ri_tda`` more than
+    once on the same pre-validated factor can pass this wrapper as ``b_lr_tensor``
+    to skip repeated 2c eigendecompositions and 3c probe integrals while still
+    checking basis fingerprints and ``omega`` in O(1).
+    """
+
+    if not isinstance(orb_basis, BasisSet):
+        msg = f"orb_basis must be a BasisSet, got {type(orb_basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(aux_basis, BasisSet):
+        msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
+        raise ValueError(msg)
+    w_val = _require_finite_real(omega, "omega")
+    if w_val < 0.0:
+        msg = f"omega must be nonnegative, got {w_val!r}"
+        raise ValueError(msg)
+    arr = _as_real_f64_contiguous(tensor, "b_lr_tensor")
+    n_ao = orb_basis.n_ao
+    if arr.ndim != 3 or arr.shape[1:] != (n_ao, n_ao):
+        msg = f"b_lr_tensor must have shape (n_aux_lr, {n_ao}, {n_ao}), got {arr.shape}"
+        raise ValueError(msg)
+    return _ValidatedLRTensor(
+        tensor=arr,
+        orb_basis_fingerprint=compute_basis_fingerprint(orb_basis),
+        aux_basis_fingerprint=compute_basis_fingerprint(aux_basis),
+        omega=w_val,
+    )
+
+
+def _symmetry_check_chunk(n_ao: int) -> int:
+    return max(1, min(64, _RI_CHUNK_CAP_BYTES // max(1, 24 * n_ao * n_ao)))
+
+
+def _check_chunked_finite_only(tensor: np.ndarray, name: str, *, chunk: int) -> None:
+    for p0 in range(0, tensor.shape[0], chunk):
+        if not np.all(np.isfinite(tensor[p0 : p0 + chunk])):
+            msg = f"{name} must contain only finite values"
+            raise ValueError(msg)
+
+
+def _coerce_3d_f64_lr_array(
+    value: np.ndarray,
+    n_ao: int,
+    *,
+    require_nonempty: bool,
+) -> np.ndarray:
+    raw = np.asarray(value)
+    if np.iscomplexobj(raw) or raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+        _as_real_f64_contiguous(value, "b_lr_tensor")
+    min_aux = 1 if require_nonempty else 0
+    if raw.ndim != 3 or raw.shape[0] < min_aux or raw.shape[1:] != (n_ao, n_ao):
+        if require_nonempty:
+            msg = (
+                f"b_lr_tensor must be a nonempty finite float64 array of shape "
+                f"(n_aux_lr, {n_ao}, {n_ao}) with n_aux_lr >= 1, got {raw.shape}"
+            )
+        else:
+            msg = (
+                f"b_lr_tensor must be a finite float64 array of shape "
+                f"(n_aux_lr, {n_ao}, {n_ao}), got {raw.shape}"
+            )
+        raise ValueError(msg)
+    return _as_real_f64_contiguous(raw, "b_lr_tensor")
+
+
+def _resolve_basis_and_grid(
     system: MolecularSystem,
     basis: str | BasisSet,
     aux_basis: str | BasisSet | None,
     grid: MolecularGrid | None,
     default_grid_level: Literal["coarse", "medium", "fine"],
-    b_lr_tensor: np.ndarray | None,
     spec: FunctionalSpec,
     n_ao: int,
-) -> tuple[BasisSet, BasisSet | None, MolecularGrid | None, np.ndarray | None]:
+) -> tuple[BasisSet, str | None, BasisSet | None, MolecularGrid | None]:
     if not isinstance(system, MolecularSystem):
         msg = f"system must be a MolecularSystem, got {type(system).__name__}"
         raise ValueError(msg)
@@ -2534,41 +2628,348 @@ def _resolve_basis_grid_and_lr(
     else:
         mol_grid = None
 
-    b_lr: np.ndarray | None = None
-    if spec.lr_exchange_beta != 0.0 and spec.range_sep_omega_bohr_inv > 0.0:
-        if b_lr_tensor is not None:
-            arr = _as_real_f64_contiguous(b_lr_tensor, "b_lr_tensor")
-            if (
-                arr.ndim != 3
-                or arr.shape[0] < 1
-                or arr.shape[1:] != (n_ao, n_ao)
-                or not np.all(np.isfinite(arr))
-            ):
-                msg = (
-                    f"b_lr_tensor must be a nonempty finite float64 array of shape "
-                    f"(n_aux_lr, {n_ao}, {n_ao}) with n_aux_lr >= 1, got {arr.shape}"
-                )
-                raise ValueError(msg)
-            b_lr = arr
-        else:
-            if scf_aux is None and basis_name is not None:
-                scf_aux = load_basis(system, default_aux_basis(basis_name, role="jkfit"))
-            if scf_aux is None:
-                msg = (
-                    f"range-separated functional {spec.name!r} "
-                    f"(beta={spec.lr_exchange_beta}, omega={spec.range_sep_omega_bohr_inv}) "
-                    "requires b_lr_tensor or aux_basis"
-                )
-                raise ValueError(msg)
-            b_lr = build_ri_b_lr_tensor(orb_basis, scf_aux, spec.range_sep_omega_bohr_inv)
-            if b_lr.shape[0] < 1:
-                msg = (
-                    f"range-separated functional {spec.name!r} produced an empty "
-                    "b_lr_tensor from aux_basis"
-                )
-                raise ValueError(msg)
+    return orb_basis, basis_name, scf_aux, mol_grid
 
-    return orb_basis, scf_aux, mol_grid, b_lr
+
+def _select_lr_probe_basis(orb_basis: BasisSet) -> tuple[BasisSet, np.ndarray | None]:
+    """Select a bounded AO shell subset to probe ``b_lr_tensor`` without full 3c materialization."""
+
+    if orb_basis.n_ao <= _LR_PROBE_MAX_AO:
+        return orb_basis, None
+
+    shells = orb_basis.shells
+    n_sh = len(shells)
+    starts = np.empty(n_sh, dtype=np.intp)
+    pos = 0
+    max_l_idx = 0
+    for idx, sh in enumerate(shells):
+        starts[idx] = pos
+        pos += sh.n_functions
+        if (
+            sh.angular_momentum == orb_basis.max_l
+            and shells[max_l_idx].angular_momentum != orb_basis.max_l
+        ):
+            max_l_idx = idx
+
+    chosen: list[int] = []
+    chosen_set: set[int] = set()
+    total_ao = 0
+    for must_idx in (0, max_l_idx, n_sh - 1):
+        if must_idx not in chosen_set:
+            chosen.append(must_idx)
+            chosen_set.add(must_idx)
+            total_ao += shells[must_idx].n_functions
+
+    seen_atoms = {shells[i].atom_index for i in chosen}
+    for idx, sh in enumerate(shells):
+        if sh.atom_index not in seen_atoms and total_ao + sh.n_functions <= _LR_PROBE_MAX_AO:
+            chosen.append(idx)
+            chosen_set.add(idx)
+            seen_atoms.add(sh.atom_index)
+            total_ao += sh.n_functions
+
+    step = max(1, n_sh // 8)
+    for idx in range(0, n_sh, step):
+        if idx not in chosen_set and total_ao + shells[idx].n_functions <= _LR_PROBE_MAX_AO:
+            chosen.append(idx)
+            chosen_set.add(idx)
+            total_ao += shells[idx].n_functions
+
+    chosen.sort()
+    probe_shells = tuple(shells[i] for i in chosen)
+    idx_list: list[int] = []
+    for i in chosen:
+        s0 = int(starts[i])
+        idx_list.extend(range(s0, s0 + shells[i].n_functions))
+    probe_orb = BasisSet(
+        name="lr-verify-probe",
+        role="orbital",
+        spherical=orb_basis.spherical,
+        shells=probe_shells,
+        n_ao=len(idx_list),
+        max_l=max(sh.angular_momentum for sh in probe_shells),
+    )
+    return probe_orb, np.asarray(idx_list, dtype=np.intp)
+
+
+def _check_inferred_aux_matches_inputs(
+    lr_aux: BasisSet,
+    scf_result: RKSResult | UKSResult,
+    integrals: RIIntegrals,
+    scf_name: str,
+    *,
+    for_supplied_b_lr: bool,
+) -> None:
+    lr_aux_fp = compute_basis_fingerprint(lr_aux)
+    for src_label, recorded_fp in (
+        (scf_name, getattr(scf_result, "aux_basis_fingerprint", None)),
+        ("integrals", getattr(integrals, "aux_basis_fingerprint", None)),
+    ):
+        if recorded_fp is not None and recorded_fp != lr_aux_fp:
+            if for_supplied_b_lr:
+                msg = (
+                    f"cannot verify supplied b_lr_tensor against default auxiliary basis "
+                    f"{lr_aux.name!r} because {src_label} used another auxiliary basis. "
+                    "Pass the matching aux_basis explicitly"
+                )
+            else:
+                msg = (
+                    f"{src_label} SCF auxiliary basis fingerprint does not match "
+                    f"default aux_basis {lr_aux.name!r}. Pass the matching aux_basis explicitly"
+                )
+            raise ValueError(msg)
+    if integrals.n_aux > lr_aux.n_ao:
+        msg = (
+            f"default auxiliary basis {lr_aux.name!r} ({lr_aux.n_ao} functions) does not "
+            f"match integrals.n_aux ({integrals.n_aux}). Pass the matching aux_basis explicitly"
+        )
+        raise ValueError(msg)
+
+
+def _validate_supplied_b_lr_tensor(
+    b_lr_tensor: np.ndarray,
+    *,
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    scf_aux: BasisSet | None,
+    omega: float,
+    scf_result: RKSResult | UKSResult,
+    integrals: RIIntegrals,
+    scf_name: str,
+) -> np.ndarray:
+    """Check shape, slice symmetry, metric rank, and sampled 4c RI consistency of ``b_lr_tensor``.
+
+    For ``orb_basis.n_ao > _LR_PROBE_MAX_AO`` this probes a strided AO shell
+    subset to keep memory bounded, serving as a consistency check against wrong
+    ``omega`` or basis inputs rather than an element-by-element proof.
+    """
+
+    n_ao = orb_basis.n_ao
+    arr = _coerce_3d_f64_lr_array(b_lr_tensor, n_ao, require_nonempty=True)
+    _check_chunked_finite_and_symmetric(
+        arr,
+        "b_lr_tensor",
+        chunk=_symmetry_check_chunk(n_ao),
+    )
+
+    if scf_aux is not None:
+        lr_aux = scf_aux
+    else:
+        try:
+            default_aux_name = default_aux_basis(orb_basis.name, role="jkfit")
+            lr_aux = load_basis(system, default_aux_name)
+        except ValueError as exc:
+            msg = (
+                f"cannot verify supplied b_lr_tensor for orbital basis "
+                f"{orb_basis.name!r} without aux_basis. Pass aux_basis explicitly"
+            )
+            raise ValueError(msg) from exc
+        _check_inferred_aux_matches_inputs(
+            lr_aux,
+            scf_result,
+            integrals,
+            scf_name,
+            for_supplied_b_lr=True,
+        )
+
+    n_aux_lr = int(arr.shape[0])
+    n_aux = lr_aux.n_ao
+    if n_aux_lr > n_aux:
+        msg = (
+            f"b_lr_tensor auxiliary dimension ({n_aux_lr}) exceeds "
+            f"aux_basis ({lr_aux.name!r}) function count ({n_aux})"
+        )
+        raise ValueError(msg)
+
+    j2c_lr = _symmetrize_matrix(compute_eri_2c_lr(lr_aux, omega))
+    with np.errstate(over="ignore", invalid="ignore"):
+        evals, evecs = scipy.linalg.eigh(j2c_lr, check_finite=False)
+    del j2c_lr
+    if not np.all(np.isfinite(evals)) or float(evals[0]) < -1e-8:
+        msg = f"J_2c_lr metric is invalid for aux_basis {lr_aux.name!r} and omega={omega!r}"
+        raise ValueError(msg)
+
+    n_eff_default = int(np.sum(evals > _LR_DEFAULT_LINDEP))
+    min_kept = float(evals[n_aux - n_aux_lr])
+    max_dropped = float(evals[n_aux - n_aux_lr - 1]) if n_aux_lr < n_aux else 0.0
+    if min_kept <= 0.0 or (
+        n_aux_lr != n_eff_default
+        and (min_kept <= 1e-15 or max_dropped > _LR_MAX_CUSTOM_LINDEP)
+    ):
+        msg = (
+            f"b_lr_tensor auxiliary dimension ({n_aux_lr}) does not match "
+            f"expected rank ({n_eff_default}) for aux_basis {lr_aux.name!r} "
+            f"and omega={omega!r}"
+        )
+        raise ValueError(msg)
+
+    probe_orb, idx_arr = _select_lr_probe_basis(orb_basis)
+    e3_probe = compute_eri_3c_lr(probe_orb, lr_aux, omega).reshape(n_aux, -1)
+    evals_keep = evals[n_aux - n_aux_lr :]
+    evecs_keep = evecs[:, n_aux - n_aux_lr :]
+    if idx_arr is None:
+        b_in = arr.reshape(n_aux_lr, -1)
+    else:
+        m_probe = int(idx_arr.size * idx_arr.size)
+        b_in = np.empty((n_aux_lr, m_probe), dtype=np.float64)
+        row_idx = idx_arr[:, None]
+        col_idx = idx_arr[None, :]
+        p_blk = max(1, min(n_aux_lr, _RI_CHUNK_CAP_BYTES // max(1, 8 * m_probe)))
+        for p0 in range(0, n_aux_lr, p_blk):
+            p1 = min(n_aux_lr, p0 + p_blk)
+            b_in[p0:p1] = arr[p0:p1, row_idx, col_idx].reshape(p1 - p0, m_probe)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        b_exp = (1.0 / np.sqrt(evals_keep))[:, None] * (evecs_keep.T @ e3_probe)
+        g_exp = b_exp.T @ b_exp
+        g_in = b_in.T @ b_in
+    scale = max(float(np.max(np.abs(g_exp))), float(np.max(np.abs(g_in))))
+    tol = max(_LR_GRAM_ABS_TOL, _LR_GRAM_REL_TOL * scale)
+    finite_ok = bool(np.all(np.isfinite(g_exp)) and np.all(np.isfinite(g_in)))
+    g_exp -= g_in
+    diff = float(np.max(np.abs(g_exp)))
+    if not (finite_ok and math.isfinite(diff) and diff <= tol):
+        msg = (
+            f"b_lr_tensor does not match system, basis ({orb_basis.name!r}), "
+            f"aux_basis ({lr_aux.name!r}), or omega={omega!r} "
+            f"(max 4c RI error {diff:.3e} > {tol:.1e}). Rebuild b_lr_tensor for "
+            "these inputs, pass matching aux_basis, or omit b_lr_tensor"
+        )
+        raise ValueError(msg)
+    return arr
+
+
+def _validate_trusted_b_lr_wrapper(
+    wrapped: _ValidatedLRTensor,
+    *,
+    orb_basis: BasisSet,
+    scf_aux: BasisSet | None,
+    omega: float,
+    scf_result: RKSResult | UKSResult,
+    integrals: RIIntegrals,
+    scf_name: str,
+) -> np.ndarray:
+    n_ao = orb_basis.n_ao
+    arr = wrapped.tensor
+    if arr.ndim != 3 or arr.shape[0] < 1 or arr.shape[1:] != (n_ao, n_ao):
+        msg = (
+            f"b_lr_tensor must have shape (n_aux_lr, {n_ao}, {n_ao}) with n_aux_lr >= 1, "
+            f"got {arr.shape}"
+        )
+        raise ValueError(msg)
+    if wrapped.omega != omega:
+        msg = f"trusted b_lr_tensor omega ({wrapped.omega!r}) does not match omega={omega!r}"
+        raise ValueError(msg)
+    if wrapped.orb_basis_fingerprint != compute_basis_fingerprint(orb_basis):
+        msg = "trusted b_lr_tensor orbital basis fingerprint does not match basis"
+        raise ValueError(msg)
+    if scf_aux is not None and wrapped.aux_basis_fingerprint != compute_basis_fingerprint(scf_aux):
+        msg = "trusted b_lr_tensor auxiliary basis fingerprint does not match aux_basis"
+        raise ValueError(msg)
+    for src_label, recorded_fp in (
+        (scf_name, getattr(scf_result, "aux_basis_fingerprint", None)),
+        ("integrals", getattr(integrals, "aux_basis_fingerprint", None)),
+    ):
+        if recorded_fp is not None and recorded_fp != wrapped.aux_basis_fingerprint:
+            msg = (
+                f"trusted b_lr_tensor auxiliary basis fingerprint does not match {src_label}"
+            )
+            raise ValueError(msg)
+    return arr
+
+
+def _resolve_b_lr_tensor(
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    basis_name: str | None,
+    scf_aux: BasisSet | None,
+    b_lr_tensor: np.ndarray | _ValidatedLRTensor | None,
+    spec: FunctionalSpec,
+    *,
+    scf_result: RKSResult | UKSResult,
+    integrals: RIIntegrals,
+    scf_name: str,
+) -> np.ndarray | None:
+    n_ao = orb_basis.n_ao
+    if spec.lr_exchange_beta == 0.0:
+        if isinstance(b_lr_tensor, _ValidatedLRTensor):
+            if b_lr_tensor.tensor.ndim != 3 or b_lr_tensor.tensor.shape[1:] != (n_ao, n_ao):
+                msg = (
+                    f"b_lr_tensor must have shape (n_aux_lr, {n_ao}, {n_ao}), "
+                    f"got {b_lr_tensor.tensor.shape}"
+                )
+                raise ValueError(msg)
+        elif b_lr_tensor is not None:
+            arr = _coerce_3d_f64_lr_array(b_lr_tensor, n_ao, require_nonempty=False)
+            _check_chunked_finite_only(arr, "b_lr_tensor", chunk=_symmetry_check_chunk(n_ao))
+        return None
+
+    omega = spec.range_sep_omega_bohr_inv
+    if omega == 0.0:
+        if isinstance(b_lr_tensor, _ValidatedLRTensor):
+            if b_lr_tensor.omega != 0.0 or b_lr_tensor.tensor.shape != (0, n_ao, n_ao):
+                msg = (
+                    f"b_lr_tensor shape {b_lr_tensor.tensor.shape} does not match empty "
+                    f"range-separated tensor (0, {n_ao}, {n_ao}) for omega=0.0"
+                )
+                raise ValueError(msg)
+        elif b_lr_tensor is not None:
+            arr = _coerce_3d_f64_lr_array(b_lr_tensor, n_ao, require_nonempty=False)
+            if arr.shape != (0, n_ao, n_ao):
+                msg = (
+                    f"b_lr_tensor shape {arr.shape} does not match empty "
+                    f"range-separated tensor (0, {n_ao}, {n_ao}) for omega=0.0"
+                )
+                raise ValueError(msg)
+        return None
+
+    if isinstance(b_lr_tensor, _ValidatedLRTensor):
+        return _validate_trusted_b_lr_wrapper(
+            b_lr_tensor,
+            orb_basis=orb_basis,
+            scf_aux=scf_aux,
+            omega=omega,
+            scf_result=scf_result,
+            integrals=integrals,
+            scf_name=scf_name,
+        )
+
+    if b_lr_tensor is not None:
+        return _validate_supplied_b_lr_tensor(
+            b_lr_tensor,
+            system=system,
+            orb_basis=orb_basis,
+            scf_aux=scf_aux,
+            omega=omega,
+            scf_result=scf_result,
+            integrals=integrals,
+            scf_name=scf_name,
+        )
+
+    eff_aux = scf_aux
+    if eff_aux is None and basis_name is not None:
+        eff_aux = load_basis(system, default_aux_basis(basis_name, role="jkfit"))
+        _check_inferred_aux_matches_inputs(
+            eff_aux,
+            scf_result,
+            integrals,
+            scf_name,
+            for_supplied_b_lr=False,
+        )
+    if eff_aux is None:
+        msg = (
+            f"range-separated functional {spec.name!r} "
+            f"(beta={spec.lr_exchange_beta}, omega={omega}) "
+            "requires b_lr_tensor or aux_basis"
+        )
+        raise ValueError(msg)
+    b_lr = build_ri_b_lr_tensor(orb_basis, eff_aux, omega)
+    if b_lr.shape[0] < 1:
+        msg = (
+            f"range-separated functional {spec.name!r} produced an empty "
+            "b_lr_tensor from aux_basis"
+        )
+        raise ValueError(msg)
+    return b_lr
 
 
 def _resolve_dipole_ao(
@@ -3092,8 +3493,15 @@ def run_ri_tda(
         basis: Orbital `BasisSet` or basis name string matching ``system``.
         b_lr_tensor: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids such as ``"cam-b3lyp"``.
-        aux_basis: Optional SCF auxiliary basis used to construct ``b_lr_tensor``
-            when omitted for range-separated hybrids.
+            Checked for shape, slice symmetry, metric rank, and sampled 4c RI
+            consistency against ``system``, ``basis``, ``aux_basis`` (or the
+            default bundled ``jkfit`` basis when ``aux_basis`` is omitted), and
+            the active functional ``omega``. This sampled check catches wrong
+            ``omega`` or basis inputs without proving every tensor entry.
+        aux_basis: Optional SCF auxiliary basis used to build or verify
+            ``b_lr_tensor`` for range-separated hybrids. Required when
+            ``b_lr_tensor`` uses a non-default auxiliary basis or ``basis`` has
+            no bundled ``jkfit`` default.
         grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
             omitted, and raises if that grid cannot be recovered. A result without
             ``ks_model`` uses the standard grid of ``rks_result.grid_level``.
@@ -3153,18 +3561,28 @@ def run_ri_tda(
     spec, response_grid, floor = _inherit_ks_options(
         rks_result, functional, grid, density_floor, "rks_result"
     )
-    orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
+    orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
         basis,
         aux_basis,
         response_grid,
         rks_result.grid_level,
-        b_lr_tensor,
         spec,
         integrals.n_ao,
     )
     n_occ_act, n_virt = _validate_rks_and_integrals(
         rks_result, integrals, system, orb_basis, scf_aux, n_frz
+    )
+    b_lr = _resolve_b_lr_tensor(
+        system,
+        orb_basis,
+        basis_name,
+        scf_aux,
+        b_lr_tensor,
+        spec,
+        scf_result=rks_result,
+        integrals=integrals,
+        scf_name="rks_result",
     )
     scf_model, response_model = _resolve_ks_models(
         rks_result,
@@ -3356,8 +3774,15 @@ def run_ri_tddft(
         basis: Orbital `BasisSet` or basis name string matching ``system``.
         b_lr_tensor: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids such as ``"cam-b3lyp"``.
-        aux_basis: Optional SCF auxiliary basis used to construct ``b_lr_tensor``
-            when omitted for range-separated hybrids.
+            Checked for shape, slice symmetry, metric rank, and sampled 4c RI
+            consistency against ``system``, ``basis``, ``aux_basis`` (or the
+            default bundled ``jkfit`` basis when ``aux_basis`` is omitted), and
+            the active functional ``omega``. This sampled check catches wrong
+            ``omega`` or basis inputs without proving every tensor entry.
+        aux_basis: Optional SCF auxiliary basis used to build or verify
+            ``b_lr_tensor`` for range-separated hybrids. Required when
+            ``b_lr_tensor`` uses a non-default auxiliary basis or ``basis`` has
+            no bundled ``jkfit`` default.
         grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
             omitted, and raises if that grid cannot be recovered. A result without
             ``ks_model`` uses the standard grid of ``rks_result.grid_level``.
@@ -3418,18 +3843,28 @@ def run_ri_tddft(
     spec, response_grid, floor = _inherit_ks_options(
         rks_result, functional, grid, density_floor, "rks_result"
     )
-    orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
+    orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
         basis,
         aux_basis,
         response_grid,
         rks_result.grid_level,
-        b_lr_tensor,
         spec,
         integrals.n_ao,
     )
     n_occ_act, n_virt = _validate_rks_and_integrals(
         rks_result, integrals, system, orb_basis, scf_aux, n_frz
+    )
+    b_lr = _resolve_b_lr_tensor(
+        system,
+        orb_basis,
+        basis_name,
+        scf_aux,
+        b_lr_tensor,
+        spec,
+        scf_result=rks_result,
+        integrals=integrals,
+        scf_name="rks_result",
     )
     scf_model, response_model = _resolve_ks_models(
         rks_result,
@@ -3693,9 +4128,16 @@ def run_ri_utda(
         system: Target `MolecularSystem` in Bohr.
         basis: Orbital `BasisSet` or basis name string matching ``system``.
         b_lr_tensor: Optional precomputed range-separated RI tensor
-            ``B_lr(omega)`` for range-separated hybrids.
-        aux_basis: Optional SCF auxiliary basis used to build ``b_lr_tensor``
-            when omitted for range-separated hybrids.
+            ``B_lr(omega)`` for range-separated hybrids. Checked for shape,
+            slice symmetry, metric rank, and sampled 4c RI consistency against
+            ``system``, ``basis``, ``aux_basis`` (or the default bundled
+            ``jkfit`` basis when ``aux_basis`` is omitted), and the active
+            functional ``omega``. This sampled check catches wrong ``omega`` or
+            basis inputs without proving every tensor entry.
+        aux_basis: Optional SCF auxiliary basis used to build or verify
+            ``b_lr_tensor`` for range-separated hybrids. Required when
+            ``b_lr_tensor`` uses a non-default auxiliary basis or ``basis`` has
+            no bundled ``jkfit`` default.
         grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
             omitted, and raises if that grid cannot be recovered. A result without
             ``ks_model`` uses the standard grid of ``uks_result.grid_level``.
@@ -3750,17 +4192,27 @@ def run_ri_utda(
     spec, response_grid, floor = _inherit_ks_options(
         uks_result, functional, grid, density_floor, "uks_result"
     )
-    orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
+    orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
         basis,
         aux_basis,
         response_grid,
         uks_result.grid_level,
-        b_lr_tensor,
         spec,
         integrals.n_ao,
     )
     _validate_uks_and_integrals(uks_result, integrals, system, orb_basis, scf_aux)
+    b_lr = _resolve_b_lr_tensor(
+        system,
+        orb_basis,
+        basis_name,
+        scf_aux,
+        b_lr_tensor,
+        spec,
+        scf_result=uks_result,
+        integrals=integrals,
+        scf_name="uks_result",
+    )
     scf_model, response_model = _resolve_ks_models(
         uks_result,
         spec,
@@ -4199,9 +4651,16 @@ def run_ri_sftda(
         system: Target `MolecularSystem` in Bohr.
         basis: Orbital `BasisSet` or basis name string matching ``system``.
         b_lr_tensor: Optional precomputed range-separated RI tensor
-            ``B_lr(omega)`` for range-separated hybrids.
-        aux_basis: Optional SCF auxiliary basis used to build ``b_lr_tensor``
-            when omitted for range-separated hybrids.
+            ``B_lr(omega)`` for range-separated hybrids. Checked for shape,
+            slice symmetry, metric rank, and sampled 4c RI consistency against
+            ``system``, ``basis``, ``aux_basis`` (or the default bundled
+            ``jkfit`` basis when ``aux_basis`` is omitted), and the active
+            functional ``omega``. This sampled check catches wrong ``omega`` or
+            basis inputs without proving every tensor entry.
+        aux_basis: Optional SCF auxiliary basis used to build or verify
+            ``b_lr_tensor`` for range-separated hybrids. Required when
+            ``b_lr_tensor`` uses a non-default auxiliary basis or ``basis`` has
+            no bundled ``jkfit`` default.
         grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
             omitted, and raises if that grid cannot be recovered. A result without
             ``ks_model`` uses the standard grid of ``uks_result.grid_level``.
@@ -4252,17 +4711,27 @@ def run_ri_sftda(
     spec, response_grid, floor = _inherit_ks_options(
         uks_result, functional, grid, density_floor, "uks_result"
     )
-    orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
+    orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
         basis,
         aux_basis,
         response_grid,
         uks_result.grid_level,
-        b_lr_tensor,
         spec,
         integrals.n_ao,
     )
     _validate_uks_and_integrals(uks_result, integrals, system, orb_basis, scf_aux)
+    b_lr = _resolve_b_lr_tensor(
+        system,
+        orb_basis,
+        basis_name,
+        scf_aux,
+        b_lr_tensor,
+        spec,
+        scf_result=uks_result,
+        integrals=integrals,
+        scf_name="uks_result",
+    )
     scf_model, response_model = _resolve_ks_models(
         uks_result,
         spec,
