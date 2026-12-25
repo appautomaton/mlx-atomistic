@@ -73,9 +73,13 @@ from mlx_atomistic.qc.excited_grad import (
     _min_adjacent_gap,
     _min_root_gap,
     _prepare_reference_amplitudes,
+    _reference_orbital_frame,
+    _ReferenceOrbitalFrame,
     _require_energy_order,
     _require_supplied_neighbors,
     _sort_roots,
+    _supplied_reference_frame,
+    _warn_if_reference_orbitals_are_unknown,
 )
 from mlx_atomistic.qc.grad import (
     _FROZEN_ACTIVE_GAP_TOL,
@@ -214,8 +218,6 @@ _GRID_LEVEL_INT_MAP: dict[int, GridLevel] = {
     2: "medium",
     3: "fine",
 }
-
-_ReferenceOrbitalFrame = tuple[BasisSet, np.ndarray, np.ndarray]
 
 
 def _normalize_grid_level(grid_level: GridLevel | int | None) -> GridLevel | None:
@@ -2173,6 +2175,7 @@ def _run_ri_tda_gradient_once(
     backend: TDAGradBackend = "auto",
     grid_backend: TDAGridBackend = "auto",
     reference_amplitudes: np.ndarray | TDDFTResult | None = None,
+    reference_rks: RKSResult | None = None,
     reference_orbital_frame: _ReferenceOrbitalFrame | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
@@ -2185,7 +2188,11 @@ def _run_ri_tda_gradient_once(
     np.ndarray,
     np.ndarray | None,
 ]:
-    """Internal RI-TDA gradient driver returning result, amplitudes, and MO frame."""
+    """Internal RI-TDA gradient driver returning result, amplitudes, and MO frame.
+
+    ``reference_orbital_frame`` holds the orbitals of the reference amplitudes. Of
+    ``reference_rks`` only the functional is checked here, because it is resolved here.
+    """
 
     state_idx = _require_pos_int(state_index, "state_index")
     spin_norm = _require_spin_state(spin_state)
@@ -2252,6 +2259,14 @@ def _run_ri_tda_gradient_once(
         tda_result=tda_result,
         rks_config=rks_config,
     )
+    if reference_rks is not None:
+        _require_reference_functional(
+            reference_rks.functional,
+            recorded_ks_model(reference_rks, "reference_rks"),
+            spec,
+            "reference_rks",
+            "SCF",
+        )
 
     resolved_backend = resolve_tda_grad_backend(
         backend,
@@ -2539,6 +2554,9 @@ def _run_ri_tda_gradient_once(
             ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
             ref_n_virt = int(reference_orbital_frame[2].shape[1])
         else:
+            _warn_if_reference_orbitals_are_unknown(
+                reference_amplitudes, rks_result, "reference_rks"
+            )
             ref_n_occ_act = n_occ_act
             ref_n_virt = n_virt
         ref_amps_3d, ref_root0 = _prepare_reference_amplitudes(
@@ -3311,6 +3329,8 @@ def run_ri_tda_gradient(
     backend: TDAGradBackend = "auto",
     grid_backend: TDAGridBackend = "auto",
     reference_amplitudes: np.ndarray | TDDFTResult | None = None,
+    reference_rks: RKSResult | None = None,
+    reference_system: MolecularSystem | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
 ) -> RITDAGradientResult:
@@ -3425,13 +3445,18 @@ def run_ri_tda_gradient(
             ``"auto"``. Close roots are solved as described for ``backend``.
         reference_amplitudes: Optional reference TDA amplitudes (3D array,
             single-state 2D array, flattened 2D array, or `TDDFTResult`) for
-            one-to-one overlap-based root selection in the current MO frame. A
-            `TDDFTResult` must be converged and use the same functional parameters. Its
-            geometry and grid are not checked, and arrays carry no method to check. The
-            amplitudes are read as they are, so the orbitals behind them must have the
-            order and signs of those of this gradient. Another SCF does not ensure that,
-            and another state can then be selected without an error. `TDAForceTerm`
-            takes the reference orbitals as well and transports the amplitudes.
+            one-to-one overlap-based root selection. A `TDDFTResult` must be converged
+            and use the same functional parameters. Its grid is not checked, and arrays
+            carry no method to check. Without ``reference_rks`` the amplitudes are read
+            in the orbitals of this gradient, which is only correct for amplitudes of
+            ``rks_result``. A `RuntimeWarning` says when they cannot belong to it.
+        reference_rks: Optional converged `RKSResult` that ``reference_amplitudes``
+            were solved on, with the same functional parameters. The amplitudes are
+            then transformed to the orbitals of this gradient, so other orbital signs,
+            another order or another geometry cannot select a wrong state unnoticed.
+            Defaults to ``None``.
+        reference_system: Optional geometry of ``reference_rks`` in Bohr with the
+            atoms, charge and spin of ``system``. Defaults to ``system``.
         track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
             ``reference_amplitudes`` is supplied. Defaults to ``0.5``.
         allow_ambiguous_state_match: If ``False``, fail closed with
@@ -3459,6 +3484,17 @@ def run_ri_tda_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    reference_orbital_frame = _supplied_reference_frame(
+        reference_rks,
+        "reference_rks",
+        RKSResult,
+        reference_amplitudes,
+        reference_system=reference_system,
+        system=system,
+        basis=basis,
+        spherical=spherical,
+        n_frozen=n_frozen,
+    )
     res, *_ = _run_ri_tda_gradient_core(
         system,
         basis,
@@ -3489,6 +3525,8 @@ def run_ri_tda_gradient(
         backend=backend,
         grid_backend=grid_backend,
         reference_amplitudes=reference_amplitudes,
+        reference_rks=reference_rks,
+        reference_orbital_frame=reference_orbital_frame,
         track_min_overlap=track_min_overlap,
         allow_ambiguous_state_match=allow_ambiguous_state_match,
     )
@@ -3808,31 +3846,6 @@ class TDAForceTerm:
         init_ref_pos_ro: np.ndarray | None = None
         if track_state_val and init_ref_arr is not None:
             assert initial_reference_rks is not None and initial_reference_positions is not None
-            if not isinstance(initial_reference_rks, RKSResult):
-                msg = (
-                    "initial_reference_rks must be an RKSResult, "
-                    f"got {type(initial_reference_rks).__name__}"
-                )
-                raise ValueError(msg)
-            if not isinstance(initial_reference_rks.converged, bool) or (
-                not initial_reference_rks.converged
-            ):
-                msg = "initial_reference_rks must be a converged RKSResult"
-                raise ValueError(msg)
-            _require_reference_functional(
-                initial_reference_rks.functional,
-                recorded_ks_model(initial_reference_rks, "initial_reference_rks"),
-                spec,
-                "initial_reference_rks",
-                "SCF",
-            )
-            validate_reference_result(
-                initial_reference_amplitudes,
-                "initial_reference_amplitudes",
-                scf_energy=float(initial_reference_rks.total_energy),
-                scf_name="initial_reference_rks",
-            )
-
             raw_ref_pos = _validate_real_numeric_positions(
                 initial_reference_positions, "initial_reference_positions"
             )
@@ -3850,76 +3863,36 @@ class TDAForceTerm:
                 spin=probe_sys.spin,
                 unit=unit_lit,
             )
-            ref_orb_basis, _, _ = _resolve_bases_for_gradient(
+            init_ref_frame = _reference_orbital_frame(
+                initial_reference_rks,
+                "initial_reference_rks",
+                RKSResult,
                 ref_sys,
+                "initial_reference_positions",
                 basis,
-                aux_basis=aux_basis,
-                aux_basis_mp2=None,
                 spherical=spherical,
+                n_frozen=n_frz,
             )
-            ref_n_occ = _require_nonneg_int(
-                initial_reference_rks.n_occ, "initial_reference_rks.n_occ"
+            _require_reference_functional(
+                initial_reference_rks.functional,
+                recorded_ks_model(initial_reference_rks, "initial_reference_rks"),
+                spec,
+                "initial_reference_rks",
+                "SCF",
             )
-            ref_n_mo = _require_nonneg_int(
-                initial_reference_rks.n_mo, "initial_reference_rks.n_mo"
+            validate_reference_result(
+                initial_reference_amplitudes,
+                "initial_reference_amplitudes",
+                scf_energy=float(initial_reference_rks.total_energy),
+                scf_name="initial_reference_rks",
             )
-            if 2 * ref_n_occ != ref_sys.n_electrons:
-                msg = (
-                    f"2 * initial_reference_rks.n_occ ({2 * ref_n_occ}) does not match "
-                    f"n_electrons ({ref_sys.n_electrons})"
-                )
-                raise ValueError(msg)
-            if n_frz >= ref_n_occ or ref_n_mo <= ref_n_occ or ref_n_mo > ref_orb_basis.n_ao:
-                msg = (
-                    "initial_reference_rks orbital counts are incompatible with "
-                    f"n_frozen={n_frz} and basis n_ao={ref_orb_basis.n_ao}"
-                )
-                raise ValueError(msg)
-            ref_c_mo = _as_real_f64_contiguous(
-                initial_reference_rks.mo_coefficients,
-                "initial_reference_rks.mo_coefficients",
-            )
-            if ref_c_mo.shape != (ref_orb_basis.n_ao, ref_n_mo) or not np.all(
-                np.isfinite(ref_c_mo)
-            ):
-                msg = (
-                    "initial_reference_rks.mo_coefficients must be finite with shape "
-                    f"{(ref_orb_basis.n_ao, ref_n_mo)}, got {ref_c_mo.shape}"
-                )
-                raise ValueError(msg)
-            ref_ovlp_expected = compute_overlap_matrix(ref_orb_basis)
-            ref_ovlp_given = _as_real_f64_contiguous(
-                initial_reference_rks.overlap_matrix,
-                "initial_reference_rks.overlap_matrix",
-            )
-            if ref_ovlp_given.shape != ref_ovlp_expected.shape:
-                msg = (
-                    "initial_reference_rks.overlap_matrix shape "
-                    f"{ref_ovlp_given.shape} does not match basis {ref_ovlp_expected.shape}"
-                )
-                raise ValueError(msg)
-            ovlp_err = float(np.max(np.abs(ref_ovlp_given - ref_ovlp_expected)))
-            if not np.isfinite(ovlp_err) or ovlp_err > 1e-10:
-                msg = (
-                    "initial_reference_rks.overlap_matrix disagrees with "
-                    f"initial_reference_positions and basis by {ovlp_err:.3e}"
-                )
-                raise ValueError(msg)
-
-            ref_n_occ_act = ref_n_occ - n_frz
-            ref_n_virt = ref_n_mo - ref_n_occ
             _prepare_reference_amplitudes(
                 init_ref_arr,
                 state_idx=state_idx,
-                n_occ_act=ref_n_occ_act,
-                n_virt=ref_n_virt,
+                n_occ_act=init_ref_frame[1].shape[1],
+                n_virt=init_ref_frame[2].shape[1],
                 spin_state=spin_norm,
             )
-            ref_c_act = np.array(ref_c_mo[:, n_frz:ref_n_occ], dtype=np.float64, copy=True)
-            ref_c_vir = np.array(ref_c_mo[:, ref_n_occ:ref_n_mo], dtype=np.float64, copy=True)
-            ref_c_act.setflags(write=False)
-            ref_c_vir.setflags(write=False)
-            init_ref_frame = (ref_orb_basis, ref_c_act, ref_c_vir)
             init_ref_rks_val = initial_reference_rks
             init_ref_pos_ro = np.array(ref_pos_np, dtype=np.float64, copy=True)
             init_ref_pos_ro.setflags(write=False)
