@@ -77,7 +77,6 @@ from mlx_atomistic.qc.rhf import (
     _build_exchange_half,
     _build_exchange_half_from_density,
     _build_exchange_half_from_density_ozaki,
-    _diagonalize_fock,
     _validate_initial_density,
 )
 from mlx_atomistic.qc.uhf import (
@@ -122,11 +121,13 @@ _SOFT_CHECK_DENSITY_FLOOR = 1e-4
 _SOFT_CHECK_MOVED_ELECTRONS = 0.5
 _SOFT_CHECK_ENERGY_MARGIN_HA = 1e-6
 _RESTART_SPIN_CONTAMINATION = 0.5
-# Largest difference between the stored potential and the one of the returned density. FP32
-# noise in ordinary molecules reaches about 1e-5 Ha.
+# Largest change of the potential in one more SCF step. FP32 noise in ordinary molecules
+# reaches about 1e-5 Ha.
 _VXC_CONSISTENCY_TOL_HA = 1e-7
 _VXC_CONSISTENCY_TOL_FP32_HA = 1e-4
 _SYMMETRY_TOL = 1e-10
+# Largest distance of an occupation number from 0 or 1 in the density of a determinant.
+_OCCUPATION_TOL = 1e-10
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
@@ -1228,7 +1229,9 @@ class RKSResult:
         functional: Canonical lowercase functional name.
         grid_level: Quadrature grid quality preset used.
         grid_points: Number of quadrature points on the molecular grid.
-        orbital_energies: Read-only canonical MO eigenvalues ``(n_mo,)``.
+        orbital_energies: Read-only orbital energies ``(n_mo,)``. If ``converged``, orbitals are
+            canonical within the occupied and the virtual space. Fock matrix elements between
+            the two are the orbital gradient, which ``grad_tol`` limits.
         mo_coefficients: Read-only canonical MO coefficients ``(n_ao, n_mo)``.
         density_matrix: Read-only closed-shell density matrix ``(n_ao, n_ao)``.
         overlap_matrix: Read-only AO overlap matrix ``(n_ao, n_ao)``.
@@ -1407,8 +1410,10 @@ class UKSResult:
         functional: Canonical lowercase functional name.
         grid_level: Quadrature grid quality preset used.
         grid_points: Number of quadrature points on the molecular grid.
-        mo_energies_alpha: Read-only canonical alpha MO eigenvalues ``(n_mo,)``.
-        mo_energies_beta: Read-only canonical beta MO eigenvalues ``(n_mo,)``.
+        mo_energies_alpha: Read-only alpha orbital energies ``(n_mo,)``. If ``converged``,
+            orbitals are canonical within the occupied and the virtual space. Fock matrix
+            elements between the two are the orbital gradient, which ``grad_tol`` limits.
+        mo_energies_beta: Read-only beta orbital energies ``(n_mo,)``.
         mo_coefficients_alpha: Read-only alpha MO coefficients ``(n_ao, n_mo)``.
         mo_coefficients_beta: Read-only beta MO coefficients ``(n_ao, n_mo)``.
         density_matrix_alpha: Read-only alpha spin density ``(n_ao, n_ao)``.
@@ -1704,6 +1709,54 @@ def _resolve_bases_for_driver(
     return orb_basis, scf_aux
 
 
+def _orbitals_of_density(
+    fock: np.ndarray,
+    ortho: np.ndarray,
+    p_orth: np.ndarray,
+    n_occ: int,
+    order_tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return the orbitals of a converged density without changing that density.
+
+    Diagonalizing the converged Fock matrix gives the orbitals of the next iteration. For
+    separated fragments these can hold an electron on another fragment although the orbital
+    gradient is tiny. The energy and the Fock matrix would then belong to another state. Here
+    the orbitals are rotated only within the occupied and within the virtual space.
+
+    Args:
+        fock: Fock matrix built from the density.
+        ortho: Orthogonalizer of shape ``(n_ao, n_mo)``.
+        p_orth: Density of one spin in the orthonormal basis, with occupations 0 and 1.
+        n_occ: Number of occupied orbitals.
+        order_tol: How far the highest occupied energy may exceed the lowest virtual one.
+
+    Returns:
+        Orbital energies, MO coefficients and the occupied orbitals in the orthonormal basis,
+        or ``None`` if the density has fractional occupations or if its occupied orbitals are
+        not the lowest ones of ``fock``.
+    """
+
+    n_virt = p_orth.shape[0] - n_occ
+    occupations, basis = scipy.linalg.eigh(p_orth, check_finite=False)
+    expected = np.repeat((0.0, 1.0), (n_virt, n_occ))
+    if float(np.max(np.abs(occupations - expected))) > _OCCUPATION_TOL:
+        return None
+    f_orth = ortho.T @ fock @ ortho
+    f_orth = 0.5 * f_orth + 0.5 * f_orth.T
+    energies: list[np.ndarray] = []
+    orbitals: list[np.ndarray] = []
+    for space in (basis[:, n_virt:], basis[:, :n_virt]):
+        if space.shape[1] > 0:
+            eps, u = scipy.linalg.eigh(space.T @ f_orth @ space, check_finite=False)
+            energies.append(eps)
+            orbitals.append(space @ u)
+    if n_occ > 0 and n_virt > 0 and energies[0][-1] > energies[1][0] + order_tol:
+        return None
+    c_orth = np.concatenate(orbitals, axis=1)
+    mo_coeff = np.ascontiguousarray(ortho @ c_orth, dtype=np.float64)
+    return np.concatenate(energies), mo_coeff, np.ascontiguousarray(c_orth[:, :n_occ])
+
+
 def run_rks(
     integrals: RIIntegrals,
     basis: BasisSet,
@@ -1715,6 +1768,12 @@ def run_rks(
     initial_density: np.ndarray | None = None,
 ) -> RKSResult:
     """Run closed-shell density-fitted molecular RKS SCF on prebuilt integrals.
+
+    With ``converged=True`` the energies, orbitals, density, Fock and XC matrices all describe
+    one stationary density whose occupied orbitals are the lowest of its Fock matrix. The SCF
+    continues from any other density. If it finds none, as for separated fragments where the
+    functional favors fractional charges, the result has ``converged=False``. The stability of
+    the state is not tested.
 
     Args:
         integrals: Validated `RIIntegrals` container with an even electron
@@ -1834,17 +1893,20 @@ def run_rks(
 
     c_occ: np.ndarray | None
     if initial_density is None:
-        _, _, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
+        _, _, c_occ, p_spin, p_orth, _ = _diagonalize_spin_fock(h_core, ortho, n_occ)
+        density = 2.0 * p_spin
     else:
         density = _validate_initial_density(initial_density, n_ao)
         c_occ = None
+        s_x = overlap @ ortho
+        p_orth = 0.5 * (s_x.T @ density @ s_x)
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
     prev_e_tot: float | None = None
     prev_density: np.ndarray | None = None
     prev_fock: np.ndarray | None = None
-    converged = False
+    returned: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     iterations = 0
     max_err = float("inf")
     fock = h_core
@@ -1942,8 +2004,14 @@ def run_rks(
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
                     ):
-                        converged = True
-                        break
+                        returned = _orbitals_of_density(
+                            fock, ortho, p_orth, n_occ, cfg.grad_tol
+                        )
+                        if returned is not None:
+                            break
+                        # The extrapolation holds this density, so restart it.
+                        if diis is not None:
+                            diis = PulayDIIS(max_space=cfg.diis_space)
 
                 if it == cfg.max_iterations and not (initial_density is not None and it == 1):
                     break
@@ -1957,26 +2025,37 @@ def run_rks(
                     f_step = (1.0 - cfg.damping) * f_step + cfg.damping * prev_fock
                     f_step = 0.5 * (f_step + f_step.T)
 
-                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
+                _, _, c_occ_next, p_spin, p_orth_next, _ = _diagonalize_spin_fock(
+                    f_step, ortho, n_occ
+                )
+                density_next = 2.0 * p_spin
                 if initial_density is not None and it == 1:
                     rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
                     if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
-                        converged = True
-                        break
+                        returned = _orbitals_of_density(
+                            fock, ortho, p_orth, n_occ, cfg.grad_tol
+                        )
+                        if returned is not None:
+                            break
 
                 prev_density = density
                 prev_fock = fock
                 prev_e_tot = e_tot
                 density = density_next
                 c_occ = c_occ_next
+                p_orth = p_orth_next
         finally:
             if fp32_jk is not None:
                 fp32_jk.close()
 
-    eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    if returned is not None:
+        eps, mo_coeff, _ = returned
+    else:
+        eps, mo_coeff, _, p_spin, _, _ = _diagonalize_spin_fock(fock, ortho, n_occ)
+        density = 2.0 * p_spin
     prov = _extract_provenance(integrals)
     return RKSResult(
-        converged=converged,
+        converged=returned is not None,
         iterations=iterations,
         total_energy=e_tot,
         electronic_energy=e_elec,
@@ -1991,7 +2070,7 @@ def run_rks(
         grid_points=grid.n_grid,
         orbital_energies=eps,
         mo_coefficients=mo_coeff,
-        density_matrix=density_final,
+        density_matrix=density,
         overlap_matrix=overlap,
         fock_matrix=fock,
         vxc_matrix=v_xc,
@@ -2149,6 +2228,12 @@ def run_uks(
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> UKSResult:
     """Run open-shell density-fitted molecular UKS SCF on prebuilt integrals.
+
+    With ``converged=True`` the energies, orbitals, densities, Fock and XC matrices all
+    describe one stationary pair of densities whose occupied orbitals are the lowest of their
+    Fock matrices. The SCF continues from any other densities. If it finds none, the result
+    has ``converged=False``. This happens for separated fragments and for some degenerate open
+    shells, where the functional favors fractional occupations.
 
     PBE correlation (``"pbe"`` and ``"pbe0"``) can hold an electron on the wrong
     fragment of a separated system, because its potential diverges where one spin
@@ -2405,8 +2490,9 @@ def _run_uks_scf(
     )
     h_raw = integrals.kinetic + integrals.nuclear
     h_core = np.ascontiguousarray(0.5 * (h_raw + h_raw.T), dtype=np.float64)
-    # PBE correlation has no finite potential where one spin density vanishes, so the stored
-    # potential can differ from the one of the returned density even when the SCF has converged.
+    # PBE correlation has no finite potential where one spin density vanishes. The potential,
+    # and with it the virtual orbital energies, can still move by 0.1 Ha after the usual
+    # criteria are met.
     has_steep_vxc = spec.is_gga and spec.pbe_c_weight != 0.0 and n_beta > 0
     uses_fp32 = "mlx_fp32" in (resolved_backend, resolved_grid_backend)
     vxc_tol = max(
@@ -2434,7 +2520,16 @@ def _run_uks_scf(
             density_floor=floor,
         )
 
-    def is_vxc_consistent(p_alpha: np.ndarray, p_beta: np.ndarray) -> bool:
+    def orbitals_of_densities() -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] | None:
+        spins = []
+        for f, p_orth, n_occ in ((f_a, p_orth_a, n_alpha), (f_b, p_orth_b, n_beta)):
+            orbitals = _orbitals_of_density(f, ortho, p_orth, n_occ, cfg.grad_tol)
+            if orbitals is None:
+                return None
+            spins.append(orbitals)
+        return tuple(spins)
+
+    def is_vxc_settled(p_alpha: np.ndarray, p_beta: np.ndarray) -> bool:
         if not has_steep_vxc:
             return True
         _, v_a, v_b, _ = build_vxc(p_alpha, p_beta, cfg.density_floor)
@@ -2470,6 +2565,7 @@ def _run_uks_scf(
     prev_f_a: np.ndarray | None = None
     prev_f_b: np.ndarray | None = None
     converged = False
+    returned: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] | None = None
     iterations = 0
     max_err = float("inf")
     f_a = h_core
@@ -2629,7 +2725,9 @@ def _run_uks_scf(
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
                     ):
-                        if not (has_steep_vxc or cfg.level_shift > 0.0):
+                        returned = orbitals_of_densities()
+                        needs_step = has_steep_vxc or cfg.level_shift > 0.0
+                        if returned is not None and not needs_step:
                             converged = True
                             break
                         _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
@@ -2642,13 +2740,16 @@ def _run_uks_scf(
                             float(np.linalg.norm(p_a_u - p_a)) / n_ao,
                             float(np.linalg.norm(p_b_u - p_b)) / n_ao,
                         )
-                        is_unshifted = cfg.level_shift == 0.0 or rms_unsh <= cfg.density_tol
-                        if is_unshifted and is_vxc_consistent(p_a_u, p_b_u):
+                        is_held = returned is None or (
+                            cfg.level_shift > 0.0 and rms_unsh > cfg.density_tol
+                        )
+                        if not is_held and is_vxc_settled(p_a_u, p_b_u):
                             converged = True
                             break
                         if it == cfg.max_iterations:
                             break
-                        if diis is not None and not is_unshifted:
+                        # The extrapolation or the level shift holds these densities.
+                        if diis is not None and is_held:
                             diis = _JointUHFDIIS(max_space=cfg.diis_space)
                         prev_p_a = p_a
                         prev_p_b = p_b
@@ -2719,10 +2820,12 @@ def _run_uks_scf(
                         rms_d1 <= cfg.density_tol
                         and de1 <= cfg.energy_tol
                         and tr_err <= cfg.density_tol
-                        and is_vxc_consistent(p_a_u, p_b_u)
+                        and is_vxc_settled(p_a_u, p_b_u)
                     ):
-                        converged = True
-                        break
+                        returned = orbitals_of_densities()
+                        if returned is not None:
+                            converged = True
+                            break
                     if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
                         c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
                         c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
@@ -2747,8 +2850,13 @@ def _run_uks_scf(
             if fp32_jk is not None:
                 fp32_jk.close()
 
-    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    if converged:
+        assert returned is not None
+        (eps_a, c_a, c_orth_occ_a_f), (eps_b, c_b, c_orth_occ_b_f) = returned
+        p_a_f, p_b_f = p_a, p_b
+    else:
+        eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+        eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
     s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
         c_orth_occ_a_f,
         c_orth_occ_b_f,
