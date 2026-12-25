@@ -83,7 +83,11 @@ from mlx_atomistic.prep.io import (
     load_prepared_system,
     write_view_pdb,
 )
-from mlx_atomistic.prep.schema import PreparedSystem, center_of_mass_motion_interval
+from mlx_atomistic.prep.schema import (
+    PreparedSystem,
+    PreparedSystemMetadata,
+    center_of_mass_motion_interval,
+)
 from mlx_atomistic.protocols import (
     MinimizeThenNVTProtocol,
     ProtocolCompatibilityError,
@@ -141,6 +145,7 @@ def _artifact_from_prepared_system(
     prepared: PreparedSystem,
     *,
     require_production: bool,
+    base_dir: Path | None = None,
 ) -> PreparedMLXArtifact:
     prepared.validate()
     metadata = prepared.metadata.to_json_dict()
@@ -161,11 +166,25 @@ def _artifact_from_prepared_system(
         arrays=arrays,
     )
     return PreparedMLXArtifact(
-        base_dir=Path("."),
+        base_dir=Path(".") if base_dir is None else Path(base_dir),
         metadata=metadata,
         arrays=arrays,
         unit_system=unit_system,
     )
+
+
+def _prepared_system_from_artifact(artifact: PreparedMLXArtifact) -> PreparedSystem:
+    """Build a validated PreparedSystem in memory from an already-loaded artifact."""
+
+    metadata = PreparedSystemMetadata.from_json_dict(artifact.metadata)
+    payload = {name: np.asarray(artifact.arrays[name]) for name in NPZ_ARRAY_NAMES}
+    for name, default_factory in OPTIONAL_NPZ_ARRAY_DEFAULTS.items():
+        payload[name] = (
+            np.asarray(artifact.arrays[name]) if name in artifact.arrays else default_factory()
+        )
+    prepared = PreparedSystem(metadata=metadata, **payload)
+    prepared.validate()
+    return prepared
 
 
 _FFT_LEGAL_PRIME_FACTORS = (2, 3, 5, 7, 11, 13)
@@ -1678,8 +1697,8 @@ def run_mlx(
     xtc_out: str | Path | None = None,
     topology_out: str | Path | None = None,
     thermo_log_out: str | Path | None = None,
-    dcd_flush_interval: int = 1,
-    thermo_log_flush_interval: int = 1,
+    dcd_flush_interval: int = 32,
+    thermo_log_flush_interval: int = 32,
     retain_sampled_frames: bool | None = None,
     max_barostat_proposal_history: int | None = None,
     _capture_outputs: dict[str, Any] | None = None,
@@ -1692,11 +1711,11 @@ def run_mlx(
         raise ValueError(msg)
     if isinstance(prepared, (str, Path)):
         prepared_dir = Path(prepared)
-        prepared_system = load_prepared_system(prepared_dir)
         artifact = load_prepared_mlx_artifact(
             prepared_dir,
             require_production=require_production,
         )
+        prepared_system = _prepared_system_from_artifact(artifact)
     else:
         prepared_dir = None
         prepared_system = prepared
@@ -1770,13 +1789,14 @@ def run_mlx(
     needs_topology = topology_out is not None or any(
         path is not None for path, _ in topology_outputs
     )
+    prefer_prepared_dir = save_npz and effective_out is not None
     planned_topology_path: Path | None = (
         _resolve_topology_output_path(
             prepared_dir=input_base,
             out=effective_out,
             topology_out=topology_out,
             auxiliary_outputs=topology_outputs,
-            prefer_prepared_dir=save_npz,
+            prefer_prepared_dir=prefer_prepared_dir,
         )
         if needs_topology
         else None
@@ -1997,7 +2017,8 @@ def run_mlx(
             out=effective_out,
             topology_out=topology_out,
             auxiliary_outputs=topology_outputs,
-            prefer_prepared_dir=save_npz,
+            prefer_prepared_dir=prefer_prepared_dir,
+            skip_existing=resume_checkpoint is not None,
         )
 
     run_started = time.perf_counter()
@@ -2502,6 +2523,7 @@ def _trajectory_topology_path(
     topology_out: str | Path | None,
     auxiliary_outputs: list[tuple[str | Path | None, str]],
     prefer_prepared_dir: bool = False,
+    skip_existing: bool = False,
 ) -> Path:
     path = _resolve_topology_output_path(
         prepared_dir=prepared_dir,
@@ -2512,9 +2534,14 @@ def _trajectory_topology_path(
     )
     if (
         topology_out is None
-        and prepared_dir is not None
-        and path.parent.resolve(strict=False) == prepared_dir.resolve(strict=False)
         and path.exists()
+        and (
+            skip_existing
+            or (
+                prepared_dir is not None
+                and path.parent.resolve(strict=False) == prepared_dir.resolve(strict=False)
+            )
+        )
     ):
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3146,8 +3173,8 @@ def run_steered_mlx(
 
     if isinstance(prepared, (str, Path)):
         prepared_dir = Path(prepared)
-        prepared_system = load_prepared_system(prepared_dir)
         artifact = load_prepared_mlx_artifact(prepared_dir, require_production=False)
+        prepared_system = _prepared_system_from_artifact(artifact)
     else:
         prepared_dir = None
         prepared_system = prepared
@@ -3209,14 +3236,6 @@ def run_steered_mlx(
         )
     direction = np.asarray(direction, dtype=np.float32)
     direction = direction / np.linalg.norm(direction)
-    start_bias = SteeredCOMBiasPotential(
-        ligand_indices,
-        direction=direction,
-        target=0.0,
-        k=bias_k,
-        masses=masses,
-    )
-    start_cv = float(np.asarray(start_bias.collective_variable(system.positions, cell=system.cell)))
 
     run_started = time.perf_counter()
     if minimize_steps > 0 or equilibration_steps > 0:

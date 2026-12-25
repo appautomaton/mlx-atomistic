@@ -989,3 +989,549 @@ def test_barostat_proposal_history_migration_and_tamper_guards() -> None:
                 molecule_count=positions.shape[0],
                 center_of_mass_motion_interval=None,
             )
+
+
+def test_lazy_diagnostic_scalars_drain_at_evaluation_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All intermediate diagnostic mx.arrays drain at evaluation_interval without extra syncs."""
+
+    import mlx.core as mx
+
+    from mlx_atomistic.lj import LennardJonesPotential
+    from mlx_atomistic.md import simulate_nve, simulate_nvt
+    from mlx_atomistic.neighbors import NeighborListManager
+    from mlx_atomistic.prep.replicas import _simulate_batched_nvt
+    from mlx_atomistic.units import MDUnitSystem
+
+    positions, velocities, masses, cell, force_term = _small_periodic_fluid()
+
+    def _run_and_track_evals(runner_fn):
+        evaluated_ids: set[int] = set()
+        eval_calls = 0
+        orig_eval = mx.eval
+
+        def _spy_eval(*args, **kwargs):
+            nonlocal eval_calls
+            eval_calls += 1
+            for item in args:
+                if isinstance(item, mx.array):
+                    evaluated_ids.add(id(item))
+            return orig_eval(*args, **kwargs)
+
+        stacked_inputs: list[list[mx.array]] = []
+        orig_stack = mx.stack
+
+        def _spy_stack(arrays, *args, **kwargs):
+            stacked_inputs.append([arr for arr in arrays if isinstance(arr, mx.array)])
+            return orig_stack(arrays, *args, **kwargs)
+
+        monkeypatch.setattr(mx, "eval", _spy_eval)
+        monkeypatch.setattr(mx, "stack", _spy_stack)
+        result = runner_fn()
+        return result, evaluated_ids, eval_calls, stacked_inputs
+
+    # 1. simulate_nve with diagnostic_interval=1, evaluation_interval=5, retain_sampled_frames=False
+    nve_cfg = SimulationConfig(
+        dt=0.002,
+        steps=10,
+        sample_interval=5,
+        diagnostic_interval=1,
+        evaluation_interval=5,
+        pressure_diagnostics=True,
+        pressure_virial_mode="analytic",
+        retain_sampled_frames=False,
+    )
+    nve_res, nve_eval_ids, nve_eval_calls, nve_stacked = _run_and_track_evals(
+        lambda: simulate_nve(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=nve_cfg,
+        )
+    )
+    assert nve_res.potential_energy.shape == (11,)
+    # Every stacked diagnostic series from steps 0..10 was evaluated before mx.stack.
+    nve_diag_stacks = [group for group in nve_stacked if len(group) == 11]
+    assert len(nve_diag_stacks) >= 7
+    for group in nve_diag_stacks:
+        for arr in group:
+            assert id(arr) in nve_eval_ids
+    # Compare runtime barrier sync count against diagnostic_interval=5: zero extra barriers.
+    nve_sparse_res, _, _, _ = _run_and_track_evals(
+        lambda: simulate_nve(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=replace(nve_cfg, diagnostic_interval=5),
+        )
+    )
+    assert (
+        nve_res.runtime_sync_report["runtime_sync_total_count"]
+        == nve_sparse_res.runtime_sync_report["runtime_sync_total_count"]
+    )
+    # Without analytic virial host checks, even raw mx.eval count matches identically.
+    nve_nop_cfg = replace(nve_cfg, pressure_diagnostics=False)
+    _, _, nve_nop_dense_calls, _ = _run_and_track_evals(
+        lambda: simulate_nve(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=nve_nop_cfg,
+        )
+    )
+    _, _, nve_nop_sparse_calls, _ = _run_and_track_evals(
+        lambda: simulate_nve(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=replace(nve_nop_cfg, diagnostic_interval=5),
+        )
+    )
+    assert nve_nop_dense_calls == nve_nop_sparse_calls
+
+    # 2. simulate_nvt per-step path
+    thermostat = LangevinThermostat(temperature=0.8, friction=1.0, seed=11)
+    nvt_res, nvt_eval_ids, _, nvt_stacked = _run_and_track_evals(
+        lambda: simulate_nvt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=nve_cfg,
+            thermostat=thermostat,
+        )
+    )
+    assert nvt_res.potential_energy.shape == (11,)
+    nvt_diag_stacks = [group for group in nvt_stacked if len(group) == 11]
+    assert len(nvt_diag_stacks) >= 7
+    for group in nvt_diag_stacks:
+        for arr in group:
+            assert id(arr) in nvt_eval_ids
+    nvt_sparse_res, _, _, _ = _run_and_track_evals(
+        lambda: simulate_nvt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=replace(nve_cfg, diagnostic_interval=5),
+            thermostat=thermostat,
+        )
+    )
+    assert (
+        nvt_res.runtime_sync_report["runtime_sync_total_count"]
+        == nvt_sparse_res.runtime_sync_report["runtime_sync_total_count"]
+    )
+
+    # 3. simulate_nvt compiled batched Langevin path (block_size=2)
+    lj = LennardJonesPotential(cutoff=2.5)
+    batched_cfg = SimulationConfig(
+        dt=0.002,
+        steps=10,
+        sample_interval=5,
+        diagnostic_interval=1,
+        evaluation_interval=5,
+        block_size=2,
+        pressure_diagnostics=False,
+        retain_sampled_frames=False,
+    )
+    batched_mgr = NeighborListManager(cell, cutoff=2.5, skin=0.6, backend="mlx_cell_pairs")
+    batched_res, batched_eval_ids, _, batched_stacked = _run_and_track_evals(
+        lambda: simulate_nvt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=lj,
+            neighbor_manager=batched_mgr,
+            config=batched_cfg,
+            thermostat=thermostat,
+        )
+    )
+    assert batched_res.potential_energy.shape == (11,)
+    batched_diag_stacks = [group for group in batched_stacked if len(group) == 11]
+    assert len(batched_diag_stacks) >= 7
+    for group in batched_diag_stacks:
+        for arr in group:
+            assert id(arr) in batched_eval_ids
+
+    # 4. replicas._simulate_batched_nvt drains intermediate diagnostics at the 25-step barrier.
+    class _ZeroForce:
+        def energy_forces(self, pos, cell=None, pairs=None):
+            del cell, pairs
+            return mx.sum(pos[:, 0] * 0.0), mx.zeros_like(pos)
+
+    rep_pos = np.repeat(positions[None, :, :], 2, axis=0)
+    rep_vel = np.repeat(velocities[None, :, :], 2, axis=0)
+    rep_res, rep_eval_ids, _, rep_stacked = _run_and_track_evals(
+        lambda: _simulate_batched_nvt(
+            rep_pos,
+            rep_vel,
+            masses=masses,
+            cell=None,
+            force_terms=(_ZeroForce(),),
+            constraints=None,
+            steps=10,
+            dt=0.001,
+            sample_interval=5,
+            diagnostic_interval=1,
+            temperature=300.0,
+            friction=1.0,
+            seed=7,
+            unit_system=MDUnitSystem(),
+            selected_replica=0,
+        )
+    )
+    assert rep_res.potential_energy.shape == (11, 2)
+    rep_diag_stacks = [group for group in rep_stacked if len(group) == 11]
+    assert len(rep_diag_stacks) >= 6
+    for group in rep_diag_stacks:
+        for arr in group:
+            assert id(arr) in rep_eval_ids
+
+
+def test_crescale_speed_precomputed_reduction_silent_npt_and_float64_precision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify C-rescale force-only paths, hoisted reductions, silent NPT, and float64 accuracy."""
+
+    import math
+
+    import mlx.core as mx
+
+    import mlx_atomistic._md_thermodynamics as thermo_mod
+
+    # 1. CRescaleBarostat avoids unused boundary energy and post-barostat energy evaluations.
+    class _CountingAnalyticTerm:
+        name = "counting_analytic"
+        supports_virial = True
+        analytic_virial_supported = True
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def _runtime_forces(self, positions, *, cell=None, pairs=None):
+            del cell, pairs
+            self.calls.append("forces")
+            return mx.zeros_like(positions)
+
+        def _runtime_energy(self, positions, *, cell=None, pairs=None):
+            del cell, pairs
+            self.calls.append("energy")
+            return mx.sum(positions * 0.0)
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            self.calls.append("energy_forces")
+            return mx.sum(positions * 0.0), mx.zeros_like(positions)
+
+        def energy_forces_with_components(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            self.calls.append("diagnostic")
+            energy = mx.sum(positions * 0.0)
+            return energy, mx.zeros_like(positions), {"zero": energy}
+
+        def analytic_virial_tensor(
+            self,
+            positions,
+            *,
+            cell=None,
+            pairs=None,
+            masses=None,
+            molecule_ids=None,
+        ):
+            del cell, pairs, masses, molecule_ids
+            self.calls.append("virial")
+            return mx.zeros((3, 3), dtype=positions.dtype)
+
+    positions, velocities, masses, cell, force_term = _small_periodic_fluid()
+    counting_term = _CountingAnalyticTerm()
+    crescale = CRescaleBarostat(
+        pressure=0.2,
+        temperature=0.8,
+        tau_p=1.0,
+        compressibility=0.05,
+        interval=3,
+        seed=17,
+    )
+    thermostat = LangevinThermostat(temperature=0.8, friction=1.0, seed=13)
+    simulate_npt(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=(counting_term,),
+        config=SimulationConfig(
+            dt=0.002,
+            steps=3,
+            sample_interval=3,
+            diagnostic_interval=10,
+            pressure_diagnostics=False,
+            retain_sampled_frames=False,
+        ),
+        thermostat=thermostat,
+        barostat=crescale,
+        reporters=None,
+    )
+    assert "energy" not in counting_term.calls
+    assert "energy_forces" not in counting_term.calls
+    assert counting_term.calls.count("forces") == 4
+
+    # 2. Precomputed barostat_topology.reduction skips CPU label grouping in kinetic pressure.
+    orig_normalize = thermo_mod.normalize_molecule_ids
+    thermo_normalize_calls = 0
+
+    def _spy_normalize(*args, **kwargs):
+        nonlocal thermo_normalize_calls
+        thermo_normalize_calls += 1
+        return orig_normalize(*args, **kwargs)
+
+    monkeypatch.setattr(thermo_mod, "normalize_molecule_ids", _spy_normalize)
+    n_atoms = positions.shape[0]
+    poly_ids = np.repeat(np.arange(n_atoms // 2, dtype=np.int32), 2)
+    for mol_ids in (None, poly_ids):
+        simulate_npt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            molecule_ids=mol_ids,
+            config=SimulationConfig(
+                dt=0.002,
+                steps=6,
+                sample_interval=2,
+                diagnostic_interval=2,
+                pressure_diagnostics=True,
+                pressure_virial_mode="analytic",
+                retain_sampled_frames=False,
+            ),
+            thermostat=thermostat,
+            barostat=crescale,
+            reporters=None,
+        )
+    assert thermo_normalize_calls == 0
+
+    # 3. Silent simulate_npt (reporters=None) skips _forward_npt_segment_events and keeps counts.
+    def _forbid_forward(*_args, **_kwargs):
+        raise AssertionError("_forward_npt_segment_events must not run when reporters=None")
+
+    monkeypatch.setattr(md_mod, "_forward_npt_segment_events", _forbid_forward)
+    for initial_step, steps, sample_interval, expected_count in (
+        (0, 0, 2, 1),
+        (0, 20, 2, 11),
+        (0, 21, 2, 12),
+        (10, 10, 3, 5),
+    ):
+        silent_res = simulate_npt(
+            positions,
+            velocities,
+            masses=masses,
+            cell=cell,
+            force_terms=force_term,
+            config=SimulationConfig(
+                dt=0.002,
+                steps=steps,
+                initial_step=initial_step,
+                initial_time=initial_step * 0.002,
+                sample_interval=sample_interval,
+                diagnostic_interval=max(1, sample_interval),
+                pressure_diagnostics=False,
+                retain_sampled_frames=False,
+            ),
+            thermostat=thermostat,
+            barostat=crescale,
+            reporters=None,
+        )
+        assert silent_res.barostat_metadata["sampled_frame_count"] == expected_count
+
+    # 4. Monatomic coordinate strain preserves unwrapped coordinates and 1e-5 float64 strain.
+    topo_mono = md_mod._prepare_barostat_topology(
+        None,
+        particle_count=2,
+        dtype=mx.float32,
+        constraints=None,
+    )
+    unwrapped = mx.array([[1000.0, -500.0, 250.0], [1005.0, 502.0, -750.0]], dtype=mx.float32)
+    src_ortho = Cell.orthorhombic([10.0, 10.0, 10.0])
+    eps = 1.0e-5
+    tgt_ortho = Cell.orthorhombic(
+        [10.0 * (1.0 + eps), 10.0 * (1.0 - eps), 10.0 * (1.0 + 2.0 * eps)]
+    )
+    strained_ortho = np.asarray(
+        md_mod._strained_positions_from_topology(
+            unwrapped,
+            source_cell=src_ortho,
+            target_cell=tgt_ortho,
+            masses=None,
+            topology=topo_mono,
+        ),
+        dtype=np.float64,
+    )
+    m_ortho = np.linalg.solve(
+        np.asarray(src_ortho.matrix, dtype=np.float64),
+        np.asarray(tgt_ortho.matrix, dtype=np.float64),
+    )
+    expected_ortho = np.asarray(unwrapped, dtype=np.float64) @ m_ortho
+    np.testing.assert_allclose(strained_ortho, expected_ortho, rtol=1e-6, atol=1e-4)
+
+    src_tri = Cell.triclinic([[10.0, 0.0, 0.0], [1.2, 9.8, 0.0], [0.4, -0.6, 9.5]])
+    tgt_tri = Cell.triclinic(
+        np.asarray(src_tri.matrix, dtype=np.float64)
+        * np.asarray([1.0 + eps, 1.0 - eps, 1.0 + 2.0 * eps])[None, :]
+    )
+    strained_tri = np.asarray(
+        md_mod._strained_positions_from_topology(
+            unwrapped,
+            source_cell=src_tri,
+            target_cell=tgt_tri,
+            masses=None,
+            topology=topo_mono,
+        ),
+        dtype=np.float64,
+    )
+    m_tri = np.linalg.solve(
+        np.asarray(src_tri.matrix, dtype=np.float64),
+        np.asarray(tgt_tri.matrix, dtype=np.float64),
+    )
+    expected_tri = np.asarray(unwrapped, dtype=np.float64) @ m_tri
+    np.testing.assert_allclose(strained_tri, expected_tri, rtol=1e-6, atol=1e-4)
+
+    # 5. _crescale_scale_velocities avoids float32 (1/s - 1) cancellation on tiny strains.
+    vel_arr = mx.array([[1.5, -2.5, 0.75], [-0.5, 1.25, -1.75]], dtype=mx.float32)
+    mass_arr = mx.array([1.0, 2.0], dtype=mx.float32)
+    tiny_scales = (1.0 + 1.0e-5, 1.0 - 2.0e-5, 1.0 + 3.0e-5)
+    factors64 = np.asarray(tiny_scales, dtype=np.float64)
+    delta64 = (1.0 - factors64) / factors64
+    scaled_mono = np.asarray(
+        md_mod._crescale_scale_velocities(
+            vel_arr,
+            mass_arr,
+            tiny_scales,
+            topology=topo_mono,
+            molecule_ids=None,
+        ),
+        dtype=np.float64,
+    )
+    vel64 = np.asarray(vel_arr, dtype=np.float64)
+    np.testing.assert_allclose(
+        scaled_mono - vel64,
+        vel64 * delta64[None, :],
+        rtol=5e-3,
+        atol=1e-7,
+    )
+    topo_mol = md_mod._prepare_barostat_topology(
+        np.array([0, 0], dtype=np.int32),
+        particle_count=2,
+        dtype=mx.float32,
+        constraints=None,
+    )
+    scaled_mol = np.asarray(
+        md_mod._crescale_scale_velocities(
+            vel_arr,
+            mass_arr,
+            tiny_scales,
+            topology=topo_mol,
+            molecule_ids=np.array([0, 0], dtype=np.int32),
+        ),
+        dtype=np.float64,
+    )
+    com_v = (mass_arr[0].item() * vel64[0] + mass_arr[1].item() * vel64[1]) / 3.0
+    np.testing.assert_allclose(
+        scaled_mol - vel64,
+        np.broadcast_to(com_v * delta64, vel64.shape),
+        rtol=5e-3,
+        atol=1e-7,
+    )
+
+    # 6. MC acceptance log1p matches exact float64 on tiny dV / V.
+    v_old = 1024.0
+    dv = 2.0**-30
+    v_new = v_old + dv
+    log_acc = md_mod._barostat_log_acceptance_probability(
+        delta_energy=0.0,
+        pressure=0.0,
+        old_volume=v_old,
+        new_volume=v_new,
+        molecule_count=1000,
+        beta=1.0,
+        log_reverse_over_forward=0.0,
+    )
+    assert log_acc == pytest.approx(1000.0 * math.log1p(dv / v_old), rel=1e-14, abs=1e-22)
+
+    # 7. C-rescale pressure tensor combines kinetic and virial in float64 to avoid cancellation.
+    large_val = 200_000.0
+    net_diag = 123.5
+    box_vol = 1000.0
+
+    class _CancelVirialTerm:
+        name = "cancel_virial"
+        supports_virial = True
+        analytic_virial_supported = True
+
+        def _runtime_forces(self, pos, *, cell=None, pairs=None):
+            del cell, pairs
+            return mx.zeros_like(pos)
+
+        def energy_forces(self, pos, cell=None, pairs=None):
+            del cell, pairs
+            return mx.array(0.0, dtype=pos.dtype), mx.zeros_like(pos)
+
+        def analytic_virial_tensor(
+            self,
+            pos,
+            *,
+            cell=None,
+            pairs=None,
+            masses=None,
+            molecule_ids=None,
+        ):
+            del pos, cell, pairs, masses, molecule_ids
+            return mx.diag(mx.array([net_diag - large_val] * 3, dtype=mx.float32))
+
+    # Craft velocities whose float32 kinetic tensor diagonal is +200000.0.
+    v_mag = math.sqrt(large_val)
+    cancel_state = SimulationState(
+        positions=mx.array([[1.0, 1.0, 1.0], [5.0, 5.0, 5.0]], dtype=mx.float32),
+        velocities=mx.array([[v_mag, v_mag, v_mag], [0.0, 0.0, 0.0]], dtype=mx.float32),
+        masses=mx.array([1.0, 1.0], dtype=mx.float32),
+        forces=mx.zeros((2, 3), dtype=mx.float32),
+        step=1,
+        time=0.001,
+    )
+    cancel_cell = Cell.cubic(10.0)
+    k_exact = np.asarray(
+        thermo_mod.kinetic_pressure_tensor(cancel_state.velocities, cancel_state.masses),
+        dtype=np.float64,
+    )
+    w_exact = np.diag(np.array([net_diag - large_val] * 3, dtype=np.float32)).astype(np.float64)
+    expected_p = float(np.trace((k_exact + w_exact) / box_vol) / 3.0)
+    _, _, _, _, _, extra = md_mod._apply_crescale_barostat_step(
+        cancel_state,
+        (_CancelVirialTerm(),),
+        cancel_cell,
+        barostat=CRescaleBarostat(
+            pressure=0.0,
+            temperature=1.0,
+            tau_p=100.0,
+            compressibility=1e-4,
+            interval=1,
+            seed=3,
+        ),
+        rng=np.random.default_rng(3),
+        dt_eff=0.001,
+        kinetic_energy_scale=1.0,
+        boltzmann_constant=1.0,
+        constraints=None,
+    )
+    assert extra["instantaneous_pressure"] == pytest.approx(expected_p, rel=1e-12, abs=1e-12)

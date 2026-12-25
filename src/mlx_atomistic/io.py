@@ -919,7 +919,7 @@ class StreamingDCDReporter:
         dt: float = 0.001,
         cell: Cell | None = None,
         title: str = "Created by mlx_atomistic StreamingDCDReporter",
-        flush_interval: int = 1,
+        flush_interval: int = 32,
         n_atoms: int | None = None,
         has_unit_cell: bool | None = None,
         istart: int | None = None,
@@ -937,7 +937,7 @@ class StreamingDCDReporter:
             title: Title line stored in the DCD title block. Defaults to
                 ``"Created by mlx_atomistic StreamingDCDReporter"``.
             flush_interval: Update header counters and flush the stream every
-                ``flush_interval`` written frames. Defaults to ``1``.
+                ``flush_interval`` written frames. Defaults to ``32``.
             n_atoms: Optional expected atom count validated on each frame.
                 Defaults to ``None`` (inferred from the first frame).
             has_unit_cell: Optional explicit override for whether the DCD
@@ -1405,7 +1405,7 @@ class ScalarLogReporter:
         path: str | Path,
         *,
         file_format: str | None = None,
-        flush_interval: int = 1,
+        flush_interval: int = 32,
         append: bool = False,
     ) -> None:
         """Initialize an incremental scalar diagnostic reporter.
@@ -1416,7 +1416,7 @@ class ScalarLogReporter:
                 ``"jsonl"``. Defaults to ``None``, which infers the format from
                 the path suffix.
             flush_interval: Flush buffered rows every ``flush_interval``
-                written records. Defaults to ``1``.
+                written records. Defaults to ``32``.
             append: When ``True``, append to an existing log file instead of
                 truncating it. Defaults to ``False``.
 
