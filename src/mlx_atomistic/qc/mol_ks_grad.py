@@ -2315,6 +2315,32 @@ def _build_rks_fock(
     return _symmetrize_matrix(fock)
 
 
+def _validate_result_grid_labels(
+    ks_result: RKSResult | UKSResult,
+    spec: FunctionalSpec,
+    mol_grid: MolecularGrid,
+    name: str,
+) -> None:
+    """Require the grid level and size of ``ks_result`` unless its model makes them irrelevant.
+
+    Labels that differ are accepted only if the recorded functional is the requested one and
+    either uses no grid or used exactly the points, weights and owners of ``mol_grid``.
+    """
+
+    if ks_result.grid_level == mol_grid.level and ks_result.grid_points == mol_grid.n_grid:
+        return
+    model = ks_result.ks_model
+    if model is not None:
+        used = KSModel.from_inputs(spec, model.density_floor, mol_grid)
+        if not used.differences_from(model):
+            return
+    msg = (
+        f"{name} grid ({ks_result.grid_level!r}, {ks_result.grid_points} pts) "
+        f"does not match grid ({mol_grid.level!r}, {mol_grid.n_grid} pts)"
+    )
+    raise ValueError(msg)
+
+
 def _validate_rks_result_for_gradient(
     rks_result: RKSResult,
     system: MolecularSystem,
@@ -2343,12 +2369,7 @@ def _validate_rks_result_for_gradient(
             f"requested functional ({spec.name!r})"
         )
         raise ValueError(msg)
-    if rks_result.grid_level != mol_grid.level or rks_result.grid_points != mol_grid.n_grid:
-        msg = (
-            f"rks_result grid ({rks_result.grid_level!r}, {rks_result.grid_points} pts) "
-            f"does not match grid ({mol_grid.level!r}, {mol_grid.n_grid} pts)"
-        )
-        raise ValueError(msg)
+    _validate_result_grid_labels(rks_result, spec, mol_grid, "rks_result")
 
     n_ao = orb_basis.n_ao
     n_occ = _require_nonneg_int(rks_result.n_occ, "rks_result.n_occ")
@@ -2461,12 +2482,7 @@ def _validate_uks_result_for_gradient(
             f"requested functional ({spec.name!r})"
         )
         raise ValueError(msg)
-    if uks_result.grid_level != mol_grid.level or uks_result.grid_points != mol_grid.n_grid:
-        msg = (
-            f"uks_result grid ({uks_result.grid_level!r}, {uks_result.grid_points} pts) "
-            f"does not match grid ({mol_grid.level!r}, {mol_grid.n_grid} pts)"
-        )
-        raise ValueError(msg)
+    _validate_result_grid_labels(uks_result, spec, mol_grid, "uks_result")
 
     n_ao = orb_basis.n_ao
     n_alpha = _require_nonneg_int(uks_result.n_alpha, "uks_result.n_alpha")

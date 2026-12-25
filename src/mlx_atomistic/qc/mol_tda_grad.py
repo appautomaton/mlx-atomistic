@@ -2462,7 +2462,8 @@ def _run_ri_tda_gradient_core(
         if not tda_result.converged:
             msg = "RI-TDA analytical gradient requires a converged TDDFTResult"
             raise ValueError(msg)
-        if tda_result.functional != spec.name:
+        # A recorded model was already compared by its parameters, whatever its name.
+        if tda_result.response_model is None and tda_result.functional != spec.name:
             msg = (
                 f"tda_result.functional ({tda_result.functional!r}) does not match "
                 f"requested functional ({spec.name!r})"

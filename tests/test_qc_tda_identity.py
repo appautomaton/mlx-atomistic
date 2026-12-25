@@ -174,6 +174,22 @@ def test_results_without_a_model_keep_the_old_behavior(case: _Case) -> None:
     np.testing.assert_array_equal(old, recorded)
 
 
+def test_name_of_the_tda_functional_matters_only_without_a_model(
+    case: _Case, expected: np.ndarray
+) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        renamed = case.solve_tda(functional=replace(_CUSTOM_PBE0, name="other"))
+        gradient = case.gradient(rks_result=case.rks, tda_result=renamed)
+    np.testing.assert_allclose(gradient, expected, atol=1e-8)
+
+    edited = replace(renamed, functional="pbe0")
+    legacy = replace(renamed, scf_model=None, response_model=None)
+    for result, message in ((edited, "response_model"), (legacy, "requested functional")):
+        with pytest.raises(ValueError, match=f"tda_result.functional.*{message}"):
+            case.gradient(rks_result=case.rks, tda_result=result)
+
+
 def test_tracking_reference_of_another_geometry_is_accepted(case: _Case) -> None:
     """A reference has the grid of its own geometry and only selects the root."""
 

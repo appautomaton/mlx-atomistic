@@ -269,6 +269,29 @@ def test_fresh_scf_uses_only_its_own_options(case: _Case) -> None:
     np.testing.assert_allclose(fresh, supplied, rtol=0.0, atol=1e-6)
 
 
+def test_grid_labels_yield_to_the_recorded_model(case: _Case) -> None:
+    """Verify level and size count only if the model cannot show that the grid is the same."""
+
+    # Hartree-Fock never used the nonstandard grid, so an omitted one need not match.
+    scf = case.scf("hf")
+    omitted, messages = case.gradient(scf)
+    explicit, explicit_messages = case.gradient(scf, grid=case.grid)
+    assert messages == explicit_messages == []
+    np.testing.assert_array_equal(omitted, explicit)
+    with pytest.raises(ValueError, match="does not match grid"):
+        case.gradient(replace(scf, ks_model=None))
+
+    scf = case.scf("lda")
+    relabelled = replace(case.grid, level="fine")
+    same, messages = case.gradient(scf, grid=relabelled)
+    assert messages == []
+    np.testing.assert_array_equal(same, case.gradient(scf)[0])
+    standard = build_molecular_grid(case.system, level="coarse")
+    for result, grid in ((replace(scf, ks_model=None), relabelled), (scf, standard)):
+        with pytest.raises(ValueError, match="does not match grid"):
+            case.gradient(result, grid=grid)
+
+
 def test_edited_labels_are_rejected(case: _Case) -> None:
     """Verify a label that disagrees with the recorded model is not ignored."""
 
