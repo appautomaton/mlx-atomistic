@@ -83,8 +83,7 @@ photophysics runtime:
    batches the broadening of precomputed transitions across frames.
    [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py)
    fingerprints a declared protocol with SHA-256 and compares dark-state
-   mechanisms by BIC. The fingerprint does not cover every input. See
-   [what it covers](#mvenus-validation) in step 5.
+   mechanisms by BIC. See [what it covers](#mvenus-validation) in step 5.
 3. **Excited-state gradient quantum fallback and responsive dynamics (`project-derived` fallback policy, `current-verified` supporting modules).**
    If paired `S1` geometry relaxation exceeds the `15 meV` `RI-CIS` Stokes-shift
    budget, use the `RI-TDA` hybrid and range-separated excited-state analytical
@@ -281,8 +280,6 @@ structural pairing and charge selection pass.
 - Compare a capped chromophore with an independent double-precision reference.
 - Fit rates from resolved pump-off traces and inspect the residuals for curvature.
 - Change the charge selection alone before changing the quantum region or geometry.
-- Freeze the inputs that the protocol does not cover yet, as described in step 5
-  of [mVenus validation](#mvenus-validation), and test each hashed field.
 - Evaluate each new molecular DFT method or machine learning model on the same
   small panel before committing to a native implementation.
 
@@ -455,21 +452,16 @@ method, parameters, measurement protocol and error budgets before revealing
 held-out variant or illumination data. Invalidate the comparison when an input
 changes. The known H148S response is a positive control.
 
-The current fingerprint hashes the fields of `ProtocolInputs` and nothing else.
-`current-verified` Tests confirm that it detects changes to the geometry (down
-to 1 ULP), selected MM indices, state map, electronic method, rate entries and
-error budgets. `source` It also hashes the remaining fields. Among these, the
-net MM charge, orbital basis and illumination schedule have no tamper test. The
-holdout check compares a rate entry with the simulated rates only when its name
-is a `PhotophysicalRates` field, within a relative tolerance of `1e-9`.
+`current-verified` The fingerprint covers every field of `ProtocolInputs`,
+including the MM positions and charges, QM charge and spin, complete rate model,
+calibration data and all holdout settings. A test changes each field in turn. The
+held-out observation is the only new input after the freeze. Protocols frozen
+before these fields were added cannot be verified. Freeze them again before the
+held-out data are known.
 
-`source` Anything outside `ProtocolInputs` is not frozen. This includes the
-withheld intensity, preparation settings and other options passed to the holdout
-evaluation, and the positions and charges of individual MM atoms. A
-protocol frozen for the parent can therefore accept a mutant pocket that keeps
-the same construct ID, atom indices and net charge. Until this is fixed, record
-all evaluation arguments, the MM charge field and the QM charge and spin
-separately before revealing held-out data.
+`source` The geometry, method, rates and software revision are recorded as
+declared. Nothing checks that a calculation really used them. SAFIRe,
+Stokes-shift and dark-state comparisons do not go through the frozen evaluation.
 
 ### Wave D: Metal quantum chemistry
 

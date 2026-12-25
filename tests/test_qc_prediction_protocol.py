@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import numpy as np
 import pytest
 
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import select_embedding_shell
-from mlx_atomistic.qc.isc_channels import ISCChannelCoupling, compute_isc_channel_rates
 from mlx_atomistic.qc.photophysics import (
     PhotophysicalRates,
     compute_optical_modulation_curve,
@@ -20,6 +19,7 @@ from mlx_atomistic.qc.photophysics import (
 from mlx_atomistic.qc.prediction_protocol import (
     FrozenHoldoutReport,
     FrozenPredictionProtocol,
+    HoldoutSettings,
     MechanismComparisonResult,
     MechanismHypothesis,
     ProtocolInputs,
@@ -30,7 +30,6 @@ from mlx_atomistic.qc.prediction_protocol import (
     compare_dark_state_mechanisms,
     evaluate_frozen_oadf_holdout,
     freeze_prediction_protocol,
-    rate_entry_from_isc_channels,
     sweep_assumed_rate_uncertainty,
     verify_protocol_integrity,
 )
@@ -90,6 +89,15 @@ def _default_oadf_gates() -> np.ndarray:
     )
 
 
+def _rate_entry(rates: PhotophysicalRates, name: str) -> RateParameterEntry:
+    """Return a provenance entry that matches one model rate."""
+
+    unit = "cm^2" if name.endswith("_cm2") else "s^-1"
+    return RateParameterEntry(
+        name=name, value=getattr(rates, name), unit=unit, origin="experimental_source"
+    )
+
+
 def _sample_protocol_inputs() -> ProtocolInputs:
     """Construct a complete mVenus_7PNN_chainA pre-registered protocol fixture."""
 
@@ -131,17 +139,12 @@ def _sample_protocol_inputs() -> ProtocolInputs:
     )
     tracking = match_excited_states(ref_states, tgt_states)
 
-    isc = compute_isc_channel_rates(
-        "S1",
-        {"S1": 2.41, "T1": 1.98},
-        [ISCChannelCoupling("S1", "T1", 0.35)],
-        reorganization_energy_ev=0.25,
-        initial_spin="singlet",
-    )
-    isc_entry = rate_entry_from_isc_channels("k_isc_ab_initio", isc)
-
+    rates = _mvenus_parent_rates()
     entries = (
-        isc_entry,
+        *(
+            _rate_entry(rates, name)
+            for name in ("k_ic", "k_isc", "k_tn_ic", "sigma_s0_s1_cm2", "sigma_t1_tn_cm2")
+        ),
         RateParameterEntry(
             name="k_r",
             value=2.0e8,
@@ -180,16 +183,23 @@ def _sample_protocol_inputs() -> ProtocolInputs:
         geometry_positions_bohr=geom,
         atomic_numbers=(6, 6, 7, 8),
         embedding_shell=shell,
+        qm_charge=-1,
+        qm_spin=0,
         state_tracking=tracking,
         electronic_method="ri-adc2",
         orbital_basis="def2-svp",
         aux_basis="def2-svp-rifit",
+        software_revision="0123abc",
         primary_wavelength_nm=515.0,
         secondary_wavelength_nm=830.0,
         oadf_gate_windows_s=_default_oadf_gates(),
         calibration_secondary_intensities_w_cm2=(200.0, 400.0, 600.0, 800.0),
         safire_frequencies_hz=(1.0, 10.0, 100.0, 1000.0, 10000.0),
+        rates=rates,
         rate_parameters=entries,
+        holdout_settings=HoldoutSettings(
+            holdout_secondary_intensity_w_cm2=500.0, prep_primary_intensity_w_cm2=2.0e4
+        ),
         error_budgets={
             "oadf_holdout_rel_rate": 0.05,
             "stokes_shift_mev": 15.0,
@@ -235,8 +245,6 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
     with pytest.raises(TypeError):
         frozen.error_budgets["oadf_holdout_rel_rate"] = 0.99  # type: ignore[index]
 
-    rates = _mvenus_parent_rates()
-
     # 1. Perturb geometry by 1e-12 Bohr and by exact 1 ULP.
     geom_pert = inputs.geometry_positions_bohr.copy()
     geom_pert[0, 0] += 1e-12
@@ -252,8 +260,8 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
     assert rep_ulp.valid is False
     assert rep_ulp.changed_components == ("geometry",)
 
-    # 2. Add 1 water atom to selected_mm_indices.
-    live_emb = replace(inputs, selected_mm_indices=(*inputs.selected_mm_indices, 3))
+    # 2. Select a different MM atom.
+    live_emb = replace(inputs, selected_mm_indices=(0, 1, 3))
     rep_emb = verify_protocol_integrity(frozen, live_emb)
     assert rep_emb.valid is False
     assert rep_emb.changed_components == ("embedding",)
@@ -264,9 +272,9 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
     assert rep_state.valid is False
     assert rep_state.changed_components == ("state_map",)
 
-    # 4. Alter an assumed rate after freeze.
+    # 4. Relabel an assumed rate as fitted after freeze.
     tweaked_params = tuple(
-        replace(entry, value=8.5e9) if entry.name == "k_risc" else entry
+        replace(entry, origin="calibration_fitted") if entry.name == "k_risc" else entry
         for entry in inputs.rate_parameters
     )
     live_param = replace(inputs, rate_parameters=tweaked_params)
@@ -291,21 +299,18 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
             evaluate_frozen_oadf_holdout(
                 frozen,
                 tampered,
-                rates,
-                prep_primary_intensity_w_cm2=2.0e4,
-                holdout_secondary_intensity_w_cm2=500.0,
             )
 
     # Holdout equal to or within 1e-9 relative tolerance of a calibration intensity is rejected.
     for leaked_i2 in (400.0, 400.0 * (1.0 + 5.0e-10)):
+        leaked = replace(
+            inputs,
+            holdout_settings=replace(
+                inputs.holdout_settings, holdout_secondary_intensity_w_cm2=leaked_i2
+            ),
+        )
         with pytest.raises(ProtocolInvalidatedError, match="leakage"):
-            evaluate_frozen_oadf_holdout(
-                frozen,
-                inputs,
-                rates,
-                prep_primary_intensity_w_cm2=2.0e4,
-                holdout_secondary_intensity_w_cm2=leaked_i2,
-            )
+            evaluate_frozen_oadf_holdout(freeze_prediction_protocol(leaked), leaked)
 
     # Low-overlap unverified state assignment (e.g. unresolved T2 overlap 0.080) is rejected.
     unverified_inputs = replace(inputs, min_state_overlap=0.08)
@@ -314,21 +319,11 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
         evaluate_frozen_oadf_holdout(
             frozen_unverified,
             unverified_inputs,
-            rates,
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
         )
 
-    # Wavelength drift between frozen protocol and PhotophysicalRates is rejected.
-    wrong_wl_rates = replace(rates, secondary_wavelength_nm=800.0)
-    with pytest.raises(ProtocolInvalidatedError, match="wavelengths"):
-        evaluate_frozen_oadf_holdout(
-            frozen,
-            inputs,
-            wrong_wl_rates,
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
-        )
+    # Wavelength drift between the protocol and its rate model is rejected.
+    with pytest.raises(ValueError, match="wavelengths"):
+        replace(inputs, rates=replace(inputs.rates, secondary_wavelength_nm=800.0))
 
     # Missing required error budget is rejected.
     no_oadf_budget = replace(inputs, error_budgets={"stokes_shift_mev": 15.0})
@@ -337,9 +332,6 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
         evaluate_frozen_oadf_holdout(
             frozen_no_budget,
             no_oadf_budget,
-            rates,
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
         )
 
 
@@ -398,15 +390,20 @@ def test_protocol_inputs_validation_rejects_unmatched_states_and_bad_gates():
             atomic_numbers=base.atomic_numbers,
             embedding_shell=shell,
             state_tracking=ambig_tracking,
+            qm_charge=base.qm_charge,
+            qm_spin=base.qm_spin,
             electronic_method=base.electronic_method,
             orbital_basis=base.orbital_basis,
             aux_basis=base.aux_basis,
+            software_revision=base.software_revision,
             primary_wavelength_nm=base.primary_wavelength_nm,
             secondary_wavelength_nm=base.secondary_wavelength_nm,
             oadf_gate_windows_s=base.oadf_gate_windows_s,
             calibration_secondary_intensities_w_cm2=base.calibration_secondary_intensities_w_cm2,
             safire_frequencies_hz=base.safire_frequencies_hz,
+            rates=base.rates,
             rate_parameters=base.rate_parameters,
+            holdout_settings=base.holdout_settings,
             error_budgets=base.error_budgets,
         )
 
@@ -419,9 +416,6 @@ def test_end_to_end_frozen_oadf_multi_intensity_holdout_and_uncertainty_sweep():
     report = evaluate_frozen_oadf_holdout(
         frozen,
         inputs,
-        rates,
-        prep_primary_intensity_w_cm2=2.0e4,
-        holdout_secondary_intensity_w_cm2=500.0,
     )
     assert isinstance(report, FrozenHoldoutReport)
     assert report.integrity.valid is True
@@ -441,14 +435,17 @@ def test_end_to_end_frozen_oadf_multi_intensity_holdout_and_uncertainty_sweep():
     obs_cal_rates = [r * 1.002 for r in report.calibration_rates_used_s_inv]
     obs_cal_se = [15.0, 20.0, 25.0, 30.0]
     obs_holdout = report.simulated_holdout_rate_s_inv * 1.002
-    report_obs = evaluate_frozen_oadf_holdout(
-        frozen,
+    measured_inputs = replace(
         inputs,
-        rates,
-        prep_primary_intensity_w_cm2=2.0e4,
-        calibration_observed_rates_s_inv=obs_cal_rates,
-        calibration_rate_standard_errors_s_inv=obs_cal_se,
-        holdout_secondary_intensity_w_cm2=500.0,
+        holdout_settings=replace(
+            inputs.holdout_settings,
+            calibration_observed_rates_s_inv=obs_cal_rates,
+            calibration_rate_standard_errors_s_inv=obs_cal_se,
+        ),
+    )
+    report_obs = evaluate_frozen_oadf_holdout(
+        freeze_prediction_protocol(measured_inputs),
+        measured_inputs,
         holdout_observed_rate_s_inv=obs_holdout,
     )
     assert report_obs.observed_holdout_rel_error is not None
@@ -471,9 +468,6 @@ def test_end_to_end_frozen_oadf_multi_intensity_holdout_and_uncertainty_sweep():
         evaluate_frozen_oadf_holdout(
             frozen_blank,
             blank_inputs,
-            rates,
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
         )
 
     # Assumed branching uncertainty sweep contrasting CW enhancement vs OADF photon yield.
@@ -777,31 +771,18 @@ def test_protocol_tamper_edges_budget_failure_and_sweep_guards():
     assert rep_forged.valid is False
     assert rep_forged.changed_components == ("protocol_fingerprint",)
 
-    # Sneaking modified PhotophysicalRates past unchanged live_inputs fails closed.
-    tweaked_rates = replace(rates, k_risc=1.2e10)
-    with pytest.raises(ProtocolInvalidatedError, match="k_risc"):
-        evaluate_frozen_oadf_holdout(
-            frozen,
-            inputs,
-            tweaked_rates,
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
-        )
+    # A rate model that disagrees with its provenance entries cannot be built.
+    with pytest.raises(ValueError, match="k_risc"):
+        replace(inputs, rates=replace(rates, k_risc=1.2e10))
 
     # Observed holdout rate far outside the frozen 5% budget grades as failed.
     baseline_rep = evaluate_frozen_oadf_holdout(
         frozen,
         inputs,
-        rates,
-        prep_primary_intensity_w_cm2=2.0e4,
-        holdout_secondary_intensity_w_cm2=500.0,
     )
     failed_rep = evaluate_frozen_oadf_holdout(
         frozen,
         inputs,
-        rates,
-        prep_primary_intensity_w_cm2=2.0e4,
-        holdout_secondary_intensity_w_cm2=500.0,
         holdout_observed_rate_s_inv=baseline_rep.simulated_holdout_rate_s_inv * 1.25,
     )
     assert failed_rep.passed_error_budget is False
@@ -948,19 +929,12 @@ def test_cross_section_precision_and_hardening_invariants():
         origin="assumed",
         uncertainty_bounds=(1.0e-17, 1.0e-15),
     )
-    sigma_inputs = replace(inputs, rate_parameters=(*inputs.rate_parameters, sigma_entry))
-    frozen_sigma = freeze_prediction_protocol(sigma_inputs)
+    frozen = freeze_prediction_protocol(inputs)
 
     for tampered_sigma in (5.0e-16, 0.0):
         tampered_rates = replace(rates, sigma_t1_tn_cm2=tampered_sigma)
-        with pytest.raises(ProtocolInvalidatedError, match="sigma_t1_tn_cm2"):
-            evaluate_frozen_oadf_holdout(
-                frozen_sigma,
-                sigma_inputs,
-                tampered_rates,
-                prep_primary_intensity_w_cm2=2.0e4,
-                holdout_secondary_intensity_w_cm2=500.0,
-            )
+        with pytest.raises(ValueError, match="sigma_t1_tn_cm2"):
+            replace(inputs, rates=tampered_rates)
         with pytest.raises(ValueError, match="sigma_t1_tn_cm2"):
             sweep_assumed_rate_uncertainty(
                 tampered_rates,
@@ -999,15 +973,20 @@ def test_cross_section_precision_and_hardening_invariants():
             atomic_numbers=(True, 6, 7, 8),  # type: ignore[arg-type]
             embedding_shell=shell,
             state_tracking=tracking,
+            qm_charge=inputs.qm_charge,
+            qm_spin=inputs.qm_spin,
             electronic_method=inputs.electronic_method,
             orbital_basis=inputs.orbital_basis,
             aux_basis=inputs.aux_basis,
+            software_revision=inputs.software_revision,
             primary_wavelength_nm=inputs.primary_wavelength_nm,
             secondary_wavelength_nm=inputs.secondary_wavelength_nm,
             oadf_gate_windows_s=inputs.oadf_gate_windows_s,
             calibration_secondary_intensities_w_cm2=inputs.calibration_secondary_intensities_w_cm2,
             safire_frequencies_hz=inputs.safire_frequencies_hz,
+            rates=inputs.rates,
             rate_parameters=inputs.rate_parameters,
+            holdout_settings=inputs.holdout_settings,
             error_budgets=inputs.error_budgets,
         )
     with pytest.raises(ValueError, match="real numeric"):
@@ -1017,15 +996,20 @@ def test_cross_section_precision_and_hardening_invariants():
             atomic_numbers=inputs.atomic_numbers,
             embedding_shell=shell,
             state_tracking=tracking,
+            qm_charge=inputs.qm_charge,
+            qm_spin=inputs.qm_spin,
             electronic_method=inputs.electronic_method,
             orbital_basis=inputs.orbital_basis,
             aux_basis=inputs.aux_basis,
+            software_revision=inputs.software_revision,
             primary_wavelength_nm=inputs.primary_wavelength_nm,
             secondary_wavelength_nm=inputs.secondary_wavelength_nm,
             oadf_gate_windows_s=inputs.oadf_gate_windows_s,
             calibration_secondary_intensities_w_cm2=("200", "400", "600"),  # type: ignore[arg-type]
             safire_frequencies_hz=inputs.safire_frequencies_hz,
+            rates=inputs.rates,
             rate_parameters=inputs.rate_parameters,
+            holdout_settings=inputs.holdout_settings,
             error_budgets=inputs.error_budgets,
         )
 
@@ -1035,7 +1019,7 @@ def test_cross_section_precision_and_hardening_invariants():
 
     # Bare str is rejected on FrozenPredictionProtocol.assumed_or_fitted_parameters.
     with pytest.raises(ValueError, match="not str or bytes"):
-        replace(frozen_sigma, assumed_or_fitted_parameters="k_risc")  # type: ignore[arg-type]
+        replace(frozen, assumed_or_fitted_parameters="k_risc")  # type: ignore[arg-type]
 
     # Oversized corner sweeps fail fast before invoking observable_fn.
     call_count = 0
@@ -1151,3 +1135,150 @@ def test_cross_section_precision_and_hardening_invariants():
             holdout_secondary_w_cm2=500.0,
             observed_holdout_oadf_photons=oadf_5.net_delayed_photons,
         )
+
+
+def test_every_protocol_field_changes_the_fingerprint():
+    """Change each input in turn, and fail when a new field has no check here."""
+
+    rates = _mvenus_h148s_rates()
+    rate_names = [f.name for f in fields(PhotophysicalRates) if f.name != "include_second_dark"]
+    settings = HoldoutSettings(
+        holdout_secondary_intensity_w_cm2=500.0,
+        prep_primary_intensity_w_cm2=2.0e4,
+        prep_duration_s=1.0e-3,
+        calibration_observed_rates_s_inv=(6e3, 1e4, 1.4e4, 1.8e4),
+        calibration_rate_standard_errors_s_inv=(15.0, 20.0, 25.0, 30.0),
+    )
+    # An entry that is not a model rate can be renamed. The first entry carries bounds.
+    extra = RateParameterEntry(name="note_a", value=1.0, unit="1", origin="assumed")
+    entries = [
+        _rate_entry(rates, name) for name in rate_names if not name.endswith("_wavelength_nm")
+    ]
+    entries[0] = replace(entries[0], uncertainty_bounds=(1.0e8, 3.0e8))
+    base = replace(
+        _sample_protocol_inputs(),
+        rates=rates,
+        rate_parameters=(*entries, extra),
+        holdout_settings=settings,
+    )
+    frozen = freeze_prediction_protocol(base)
+    assert verify_protocol_integrity(frozen, base).valid is True
+
+    def up(value: float) -> float:
+        return float(np.nextafter(value, math.inf))
+
+    moved = np.array(base.mm_field.coords_bohr)
+    moved[0, 0] = up(moved[0, 0])
+    recharged = np.array(base.mm_field.charges)
+    recharged[0] = up(recharged[0])
+    geometry = np.array(base.geometry_positions_bohr)
+    geometry[1, 0] = up(geometry[1, 0])
+    budgets = dict(base.error_budgets)
+    # One field at a time, by the smallest possible step where the field is a number.
+    variants: dict[str, list[object]] = {
+        "construct_id": ["other"],
+        "geometry_positions_bohr": [geometry],
+        "atomic_numbers": [(6, 6, 7, 7)],
+        "selected_mm_indices": [(0, 1, 3)],
+        "mm_net_charge": [up(base.mm_net_charge)],
+        "mm_field": [
+            replace(base.mm_field, coords_bohr=moved),
+            replace(base.mm_field, charges=recharged),
+            replace(base.mm_field, include_nuc_mm=False),
+        ],
+        "qm_charge": [0],
+        "qm_spin": [2],
+        "state_assignment_map": [(1, 0, 2)],
+        "min_state_overlap": [up(base.min_state_overlap)],
+        "electronic_method": ["ri-cis-d"],
+        "orbital_basis": ["def2-tzvp"],
+        "aux_basis": [None],
+        "software_revision": ["0123abd"],
+        "primary_wavelength_nm": [up(base.primary_wavelength_nm)],
+        "secondary_wavelength_nm": [up(base.secondary_wavelength_nm)],
+        "oadf_gate_windows_s": [base.oadf_gate_windows_s[:-1]],
+        "calibration_secondary_intensities_w_cm2": [(up(200.0), 400.0, 600.0, 800.0)],
+        "safire_frequencies_hz": [(1.0, 10.0)],
+        "rates": [replace(rates, **{name: up(getattr(rates, name))}) for name in rate_names],
+        "rate_parameters": [
+            (*entries, replace(extra, name="note_b")),
+            *(
+                (replace(entries[0], **change), *entries[1:], extra)
+                for change in (
+                    {"value": up(entries[0].value)},
+                    {"unit": "1/s"},
+                    {"origin": "assumed"},
+                    {"uncertainty_bounds": None},
+                    {"uncertainty_bounds": (up(1.0e8), 3.0e8)},
+                    {"uncertainty_bounds": (1.0e8, up(3.0e8))},
+                    {"reference_note": "note"},
+                )
+            ),
+        ],
+        "holdout_settings": [
+            replace(settings, **change)
+            for change in (
+                {"holdout_secondary_intensity_w_cm2": up(500.0)},
+                {"prep_primary_intensity_w_cm2": up(2.0e4)},
+                {"prep_duration_s": None},
+                {"calibration_observed_rates_s_inv": (up(6e3), 1e4, 1.4e4, 1.8e4)},
+                {"calibration_rate_standard_errors_s_inv": None},
+                {"min_state_overlap_threshold": up(0.5)},
+                {"detection_efficiency": 0.5},
+                {"include_stimulated_emission": True},
+                {"signal_floor": up(1e-12)},
+            )
+        ],
+        "error_budgets": [
+            {**base.error_budgets, "oadf_holdout_rel_rate": up(0.05)},
+            {k.replace("stokes_shift_mev", "stokes_shift_new"): v for k, v in budgets.items()},
+        ],
+    }
+    assert set(variants) == {f.name for f in fields(ProtocolInputs)}
+    assert len(variants["mm_field"]) == len(fields(PointChargeField))
+    # Two more than the fields, because each uncertainty bound is changed separately.
+    assert len(variants["rate_parameters"]) == len(fields(RateParameterEntry)) + 2
+    assert len(variants["holdout_settings"]) == len(fields(HoldoutSettings))
+
+    fingerprints = {frozen.protocol_fingerprint}
+    for name, values in variants.items():
+        for value in values:
+            tampered = replace(base, **{name: value})
+            assert verify_protocol_integrity(frozen, tampered).valid is False, name
+            assert tampered != base, name
+            fingerprints.add(freeze_prediction_protocol(tampered).protocol_fingerprint)
+    assert len(fingerprints) == 1 + sum(len(values) for values in variants.values())
+
+    # The second dark state is a separate switch, even while all of its rates are zero.
+    plain = _sample_protocol_inputs()
+    switched = replace(plain, rates=replace(plain.rates, include_second_dark=True))
+    assert verify_protocol_integrity(freeze_prediction_protocol(plain), switched).valid is False
+
+
+def test_undeclared_rates_mismatched_fields_and_v1_records_are_rejected():
+    """Reject incomplete inputs, and tell owners of v1 records to freeze again."""
+
+    inputs = _sample_protocol_inputs()
+    renamed = tuple(
+        replace(entry, name="k_isc_ab_initio") if entry.name == "k_isc" else entry
+        for entry in inputs.rate_parameters
+    )
+    with pytest.raises(ValueError, match="entry for nonzero PhotophysicalRates.k_isc"):
+        replace(inputs, rate_parameters=renamed)
+    with pytest.raises(ValueError, match="mm_field rows"):
+        replace(inputs, selected_mm_indices=(0, 1))
+    with pytest.raises(ValueError, match="must match calibration intensities"):
+        replace(
+            inputs,
+            holdout_settings=replace(
+                inputs.holdout_settings, calibration_observed_rates_s_inv=(1.0, 2.0)
+            ),
+        )
+    for bad in ({"detection_efficiency": 1.5}, {"signal_floor": -1.0}, {"prep_duration_s": 0.0}):
+        with pytest.raises(ValueError, match=next(iter(bad))):
+            replace(inputs.holdout_settings, **bad)
+
+    v1_record = replace(freeze_prediction_protocol(inputs), evaluation_sha256=None)
+    for check in (verify_protocol_integrity, evaluate_frozen_oadf_holdout):
+        with pytest.raises(ProtocolInvalidatedError, match="Freeze the protocol again before"):
+            check(v1_record, inputs)

@@ -277,6 +277,7 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.prediction_protocol import (
         FrozenHoldoutReport,
         FrozenPredictionProtocol,
+        HoldoutSettings,
         MechanismComparisonResult,
         MechanismHypothesis,
         MechanismScore,
@@ -401,6 +402,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "FrozenPredictionProtocol": (
         "mlx_atomistic.qc.prediction_protocol",
         "FrozenPredictionProtocol",
+    ),
+    "HoldoutSettings": (
+        "mlx_atomistic.qc.prediction_protocol",
+        "HoldoutSettings",
     ),
     "FunctionalSpec": ("mlx_atomistic.qc.mol_xc", "FunctionalSpec"),
     "GridAOCache": ("mlx_atomistic.qc.mol_grids", "GridAOCache"),
@@ -879,6 +884,7 @@ __all__ = [
     "HARTREE_TO_CM_INV",
     "HARTREE_TO_EV",
     "HARTREE_TO_MEV",
+    "HoldoutSettings",
     "ISCChannelCoupling",
     "ISCChannelRate",
     "ISCChannelRates",

@@ -978,7 +978,7 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
 
     # 6. Frozen protocol, withheld-intensity self-consistency, tamper checks, and BIC. The same
     # simulator supplies calibration and holdout, so this does not test predictive accuracy.
-    # The name must match the PhotophysicalRates field for the holdout check to compare values.
+    # The entry name matches the PhotophysicalRates field, which the protocol checks.
     isc_entry = qc.rate_entry_from_isc_channels(
         "k_isc",
         isc_fwd,
@@ -1015,16 +1015,23 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
         geometry_positions_bohr=chromophore.positions_bohr,
         atomic_numbers=tuple(int(z) for z in chromophore.atomic_numbers),
         embedding_shell=shell_wt,
+        qm_charge=0,
+        qm_spin=0,
         state_tracking=tracking_s,
         electronic_method="ri-tda-pbe0-d3bj",
         orbital_basis="sto-3g",
         aux_basis=qc.default_aux_basis("sto-3g", role="jkfit"),
+        software_revision="synthetic-fixture",
         primary_wavelength_nm=515.0,
         secondary_wavelength_nm=830.0,
         oadf_gate_windows_s=gate_windows,
         calibration_secondary_intensities_w_cm2=cal_intensities,
         safire_frequencies_hz=safire_freqs,
+        rates=parent_rates,
         rate_parameters=proto_entries,
+        holdout_settings=qc.HoldoutSettings(
+            holdout_secondary_intensity_w_cm2=500.0, prep_primary_intensity_w_cm2=2.0e4
+        ),
         error_budgets={
             "oadf_holdout_rel_rate": 0.05,
             "stokes_shift_mev": 15.0,
@@ -1034,28 +1041,26 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     frozen = qc.freeze_prediction_protocol(proto_inputs)
     assert qc.verify_protocol_integrity(frozen, proto_inputs).valid is True
 
-    holdout_report = qc.evaluate_frozen_oadf_holdout(
-        frozen,
-        proto_inputs,
-        parent_rates,
-        prep_primary_intensity_w_cm2=2.0e4,
-        holdout_secondary_intensity_w_cm2=500.0,
-    )
+    holdout_report = qc.evaluate_frozen_oadf_holdout(frozen, proto_inputs)
     assert holdout_report.integrity.valid is True
     assert holdout_report.passed_error_budget is True
     assert holdout_report.simulated_holdout_rel_error < 0.01
 
-    # The holdout check compares only declared rates, so every nonzero model rate is declared.
-    # Simulating with any of them changed must fail closed.
+    # Changing a model rate without its provenance entry is rejected.
     for entry in proto_entries:
-        with pytest.raises(qc.ProtocolInvalidatedError, match=entry.name):
-            qc.evaluate_frozen_oadf_holdout(
-                frozen,
-                proto_inputs,
-                replace(parent_rates, **{entry.name: 2.0 * entry.value}),
-                prep_primary_intensity_w_cm2=2.0e4,
-                holdout_secondary_intensity_w_cm2=500.0,
+        with pytest.raises(ValueError, match=entry.name):
+            replace(
+                proto_inputs, rates=replace(parent_rates, **{entry.name: 2.0 * entry.value})
             )
+
+    # The variant pocket has the same atom indices and net charge, so its MM field must differ.
+    assert shell_mut.selected_indices == shell_wt.selected_indices
+    variant_pocket = replace(
+        proto_inputs, mm_field=shell_mut.field, mm_net_charge=shell_mut.net_charge
+    )
+    pocket_report = qc.verify_protocol_integrity(frozen, variant_pocket)
+    assert pocket_report.valid is False
+    assert pocket_report.changed_components == ("embedding",)
 
     # Single-ULP geometry tamper must fail closed before holdout evaluation.
     tampered_geom = proto_inputs.geometry_positions_bohr.copy()
@@ -1065,13 +1070,7 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert tamper_report.valid is False
     assert tamper_report.changed_components == ("geometry",)
     with pytest.raises(qc.ProtocolInvalidatedError):
-        qc.evaluate_frozen_oadf_holdout(
-            frozen,
-            tampered_inputs,
-            parent_rates,
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
-        )
+        qc.evaluate_frozen_oadf_holdout(frozen, tampered_inputs)
 
     variant_rates = replace(
         parent_rates,
