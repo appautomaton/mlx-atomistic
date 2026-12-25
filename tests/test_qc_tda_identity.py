@@ -9,11 +9,11 @@ from typing import Any
 import numpy as np
 import pytest
 
-from mlx_atomistic.qc import mol_ks_grad
-from mlx_atomistic.qc.basis import BasisSet, load_basis
+from mlx_atomistic.qc import mol_ks_grad, mol_tda_grad, mol_tddft
+from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
 from mlx_atomistic.qc.mol_grids import MolecularGrid, build_molecular_grid
-from mlx_atomistic.qc.mol_ks import RKSConfig, RKSResult, run_rks
+from mlx_atomistic.qc.mol_ks import RKSConfig, RKSResult, build_ri_b_lr_tensor, run_rks
 from mlx_atomistic.qc.mol_tda_grad import run_ri_tda_gradient
 from mlx_atomistic.qc.mol_tddft import TDDFTResult, run_ri_tda
 from mlx_atomistic.qc.mol_xc import resolve_functional
@@ -197,3 +197,59 @@ def test_tracking_reference_of_another_geometry_is_accepted(case: _Case) -> None
     assert not moved.tda.response_model.has_grid_of(case.tda.response_model)
     tracked = moved.gradient(rks_result=moved.rks, reference_amplitudes=case.tda)
     np.testing.assert_allclose(tracked, moved.gradient(rks_result=moved.rks), atol=1e-8)
+
+
+def test_only_a_long_range_factor_built_here_skips_the_solver_check(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tracking onto the highest solved root makes the gradient solve the roots twice."""
+
+    calls = {"solves": 0, "checks": 0}
+    solve, metric = mol_tda_grad.run_ri_tda, mol_tddft.compute_eri_2c_lr
+
+    def spy_solve(*args: Any, **kwargs: Any) -> TDDFTResult:
+        calls["solves"] += 1
+        return solve(*args, **kwargs)
+
+    def spy_metric(*args: Any, **kwargs: Any) -> np.ndarray:
+        calls["checks"] += 1
+        return metric(*args, **kwargs)
+
+    monkeypatch.setattr(mol_tda_grad, "run_ri_tda", spy_solve)
+    monkeypatch.setattr(mol_tddft, "compute_eri_2c_lr", spy_metric)
+    options = {
+        "functional": "cam-b3lyp",
+        "grid": case.grid,
+        "rks_config": _config(1e-15),
+        "n_roots": 2,
+    }
+    # Its amplitudes refer to the orbitals of an SCF with the same inputs.
+    upper = run_ri_tda_gradient(
+        case.system,
+        case.basis,
+        integrals=case.integrals,
+        backend="cpu",
+        grid_backend="cpu",
+        state_index=2,
+        **options,
+    )
+
+    calls.update(solves=0, checks=0)
+    tracked = case.gradient(reference_amplitudes=upper.state_amplitudes, **options)
+    assert calls == {"solves": 2, "checks": 0}
+    np.testing.assert_allclose(tracked, upper.gradient, atol=1e-8)
+
+    aux = load_basis(case.system, default_aux_basis("sto-3g", role="jkfit"))
+    omega = resolve_functional("cam-b3lyp").range_sep_omega_bohr_inv
+    calls.update(solves=0, checks=0)
+    supplied = build_ri_b_lr_tensor(case.basis, aux, omega)
+    same = case.gradient(
+        reference_amplitudes=upper.state_amplitudes, b_tensor_lr=supplied, **options
+    )
+    assert calls == {"solves": 2, "checks": 2}
+    np.testing.assert_allclose(same, upper.gradient, atol=1e-8)
+    # The number of kept auxiliary vectors differs for the first one, and only the values for the
+    # second.
+    for wrong in (omega + 0.1, 1.0001 * omega):
+        with pytest.raises(ValueError, match="b_tensor_lr .*does not match"):
+            case.gradient(b_tensor_lr=build_ri_b_lr_tensor(case.basis, aux, wrong), **options)

@@ -147,6 +147,7 @@ from mlx_atomistic.qc.mol_tddft import (
     _chunk_density_and_grad_metal_fp32,
     _eval_rks_chunk_kernel,
     _RKSGridKernel,
+    _wrap_trusted_b_lr_tensor,
     resolve_tddft_backend,
     run_ri_tda,
 )
@@ -2557,6 +2558,13 @@ def _run_ri_tda_gradient_once(
         )
 
     root_backends = (resolved_backend, resolved_grid_backend)
+    # A long-range factor built here needs no second check by the solver, which would repeat its
+    # metric and integrals for every solve. A tensor from the caller is still checked there.
+    b_lr_solver = b_lr if need_lr else None
+    if b_lr_solver is not None and b_tensor_lr is None and b_lr_solver.shape[0] > 0:
+        b_lr_solver = _wrap_trusted_b_lr_tensor(
+            b_lr_solver, orb_basis, scf_aux, spec.range_sep_omega_bohr_inv
+        )
 
     def _solve_roots(n_requested: int) -> TDDFTResult:
         solved = run_ri_tda(
@@ -2564,7 +2572,7 @@ def _run_ri_tda_gradient_once(
             ints_work,
             system=system,
             basis=orb_basis,
-            b_lr_tensor=b_lr if need_lr else None,
+            b_lr_tensor=b_lr_solver,
             aux_basis=scf_aux,
             grid=mol_grid,
             n_roots=n_requested,
