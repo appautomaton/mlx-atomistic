@@ -740,9 +740,9 @@ def _run_ri_cis_gradient_core(
             or (rhf_config is not None and rhf_config.backend == "mlx_fp32")
         ):
             msg = (
-                "close RI-CIS roots within 1e-3 Ha require float64 integrals and "
-                "reference orbitals, pass eri_precision='fp64' with float64 inputs "
-                "or omit prebuilt FP32 inputs"
+                "RI-CIS roots within 1e-3 Ha need float64 integrals and reference "
+                "orbitals. Pass eri_precision='fp64', do not supply FP32 integrals or "
+                "an FP32 rhf_result, and do not set RHFConfig(backend='mlx_fp32')"
             )
             raise ValueError(msg) from None
         retry_grad_config = (
@@ -1628,8 +1628,8 @@ def run_ri_cis_gradient(
             ``"metal"``. Defaults to ``"auto"``. When close roots within
             ``1e-3`` Hartree are encountered on Metal, integrals, reference
             orbitals, and CIS roots are refined on the CPU in float64 (or
-            require ``eri_precision="fp64"`` when prebuilt inputs or explicit
-            FP32 options are supplied).
+            raise ``ValueError`` when FP32 inputs or FP32 options are
+            supplied).
         reference_amplitudes: Optional reference CIS amplitudes (3D array
             ``(n_ref, n_occ_active, n_virt)``, single-state 2D array
             ``(n_occ_active, n_virt)``, flattened 2D array, or `CISResult`)
