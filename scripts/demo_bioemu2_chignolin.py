@@ -18,6 +18,7 @@ import resource
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -78,15 +79,12 @@ MODE_METHOD_IDS: dict[str, int] = dict(BIOEMU2_MODE_METHOD_IDS)
 _BYTES_PER_MIB = 1024.0 * 1024.0
 
 
-def format_multi_model_pdb(
+def _validated_multi_model_coords(
     features: BioEmu2Features,
     coords_ensemble: np.ndarray,
-    *,
-    chain_id: str = "A",
-    title: str = "BIOEMU2 MLX CHIGNOLIN ENSEMBLE",
-) -> str:
-    """Format multiple heavy-atom conformations as a multi-MODEL PDB string."""
-    coords_arr = np.asarray(coords_ensemble, dtype=np.float64)
+) -> np.ndarray:
+    """Validate ensemble coordinate shape without copying the full array."""
+    coords_arr = np.asarray(coords_ensemble)
     if coords_arr.ndim != 3 or coords_arr.shape[0] < 1 or coords_arr.shape[2] != 3:
         raise ValueError(
             "Expected coords_ensemble with shape (num_models, N, 3) and num_models >= 1, "
@@ -97,9 +95,19 @@ def format_multi_model_pdb(
             f"Expected {features.num_atoms} or {features.num_atoms_padded} atoms, "
             f"got {coords_arr.shape[1]}."
         )
+    return coords_arr
 
+
+def _iter_multi_model_pdb_chunks(
+    features: BioEmu2Features,
+    coords_arr: np.ndarray,
+    *,
+    chain_id: str = "A",
+    title: str = "BIOEMU2 MLX CHIGNOLIN ENSEMBLE",
+) -> Iterator[str]:
+    """Yield header, per-model PDB blocks, and trailer incrementally."""
     clean_title = " ".join(title.splitlines()).strip()
-    lines = [f"TITLE     {clean_title[:70]:<70}"]
+    yield f"TITLE     {clean_title[:70]:<70}\n"
     for model_idx in range(1, coords_arr.shape[0] + 1):
         single_pdb = format_heavy_atom_pdb(
             features,
@@ -112,11 +120,27 @@ def format_multi_model_pdb(
             for line in single_pdb.splitlines()
             if not line.startswith("TITLE") and line != "END"
         ]
-        lines.append(f"MODEL     {model_idx:4d}")
-        lines.extend(body_lines)
-        lines.append("ENDMDL")
-    lines.append("END")
-    return "\n".join(lines) + "\n"
+        yield "\n".join([f"MODEL     {model_idx:4d}", *body_lines, "ENDMDL"]) + "\n"
+    yield "END\n"
+
+
+def format_multi_model_pdb(
+    features: BioEmu2Features,
+    coords_ensemble: np.ndarray,
+    *,
+    chain_id: str = "A",
+    title: str = "BIOEMU2 MLX CHIGNOLIN ENSEMBLE",
+) -> str:
+    """Format multiple heavy-atom conformations as a multi-MODEL PDB string."""
+    coords_arr = _validated_multi_model_coords(features, coords_ensemble)
+    return "".join(
+        _iter_multi_model_pdb_chunks(
+            features,
+            coords_arr,
+            chain_id=chain_id,
+            title=title,
+        )
+    )
 
 
 def write_multi_model_pdb(
@@ -127,13 +151,8 @@ def write_multi_model_pdb(
     chain_id: str = "A",
     title: str = "BIOEMU2 MLX CHIGNOLIN ENSEMBLE",
 ) -> Path:
-    """Atomically write multiple heavy-atom conformations to a multi-MODEL PDB file."""
-    pdb_text = format_multi_model_pdb(
-        features,
-        coords_ensemble,
-        chain_id=chain_id,
-        title=title,
-    )
+    """Atomically stream multiple heavy-atom conformations to a multi-MODEL PDB file."""
+    coords_arr = _validated_multi_model_coords(features, coords_ensemble)
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -147,7 +166,13 @@ def write_multi_model_pdb(
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            handle.write(pdb_text)
+            for chunk in _iter_multi_model_pdb_chunks(
+                features,
+                coords_arr,
+                chain_id=chain_id,
+                title=title,
+            ):
+                handle.write(chunk)
             handle.flush()
         os.replace(tmp_path, dest)
     except Exception:

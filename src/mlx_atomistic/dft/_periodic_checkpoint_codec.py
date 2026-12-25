@@ -78,7 +78,7 @@ class PeriodicSCFCheckpoint:
 
 def _mixer_payload(
     state: _MixerCheckpointState,
-    payloads: dict[str, bytes],
+    array_entries: list[tuple[str, object]],
     payload_roles: dict[str, str],
     *,
     prefix: str = "mixer",
@@ -87,12 +87,12 @@ def _mixer_payload(
     residual_files = []
     for index, values in enumerate(state.densities):
         path = f"{prefix}/density-{index:04d}.npy"
-        payloads[path] = _npy_bytes(values)
+        array_entries.append((path, values))
         payload_roles[path] = "diis_density_history"
         density_files.append(path)
     for index, values in enumerate(state.residuals):
         path = f"{prefix}/residual-{index:04d}.npy"
-        payloads[path] = _npy_bytes(values)
+        array_entries.append((path, values))
         payload_roles[path] = "diis_residual_history"
         residual_files.append(path)
     return {
@@ -116,29 +116,30 @@ def _publish_checkpoint_state(
     provenance: Mapping[str, object] | None = None,
     fault_hook: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
-    payloads: dict[str, bytes] = {}
+    array_entries: list[tuple[str, object]] = []
     payload_roles: dict[str, str] = {}
     density_file = "density.npy"
-    payloads[density_file] = _npy_bytes(state.density)
+    array_entries.append((density_file, state.density))
     payload_roles[density_file] = "next_iteration_density"
 
     coefficient_map = state.coefficient_map
     owned_lanes = []
     for lane in state.owned_lanes:
         owner_index = int(lane["owner_index"])
+        coefficients = coefficient_map[owner_index]
         path = f"owned/{owner_index:04d}-coefficients.npy"
-        payloads[path] = _npy_bytes(coefficient_map[owner_index])
+        array_entries.append((path, coefficients))
         payload_roles[path] = "owned_compact_coefficients"
         owned_lanes.append(
             {
                 **dict(lane),
                 "coefficient_file": path,
                 "coefficient_dtype": "complex64",
-                "coefficient_shape": list(coefficient_map[owner_index].shape),
+                "coefficient_shape": list(coefficients.shape),
             }
         )
 
-    mixer = _mixer_payload(state.mixer_state, payloads, payload_roles)
+    mixer = _mixer_payload(state.mixer_state, array_entries, payload_roles)
     spin_payload: dict[str, object] | None = None
     if state.spin_densities is not None:
         if state.magnetization_mixer_state is None:
@@ -150,21 +151,22 @@ def _publish_checkpoint_state(
             state.spin_densities,
             strict=True,
         ):
-            payloads[path] = _npy_bytes(values)
+            array_entries.append((path, values))
             payload_roles[path] = f"next_iteration_spin_{label}_density"
         down_coefficient_map = state.down_coefficient_map
         down_owned_lanes = []
         for lane in state.down_owned_lanes:
             owner_index = int(lane["owner_index"])
+            coefficients = down_coefficient_map[owner_index]
             path = f"owned/down/{owner_index:04d}-coefficients.npy"
-            payloads[path] = _npy_bytes(down_coefficient_map[owner_index])
+            array_entries.append((path, coefficients))
             payload_roles[path] = "owned_spin_down_compact_coefficients"
             down_owned_lanes.append(
                 {
                     **dict(lane),
                     "coefficient_file": path,
                     "coefficient_dtype": "complex64",
-                    "coefficient_shape": list(down_coefficient_map[owner_index].shape),
+                    "coefficient_shape": list(coefficients.shape),
                 }
             )
         spin_payload = {
@@ -172,7 +174,7 @@ def _publish_checkpoint_state(
             "down_owned_lanes": down_owned_lanes,
             "magnetization_mixer": _mixer_payload(
                 state.magnetization_mixer_state,
-                payloads,
+                array_entries,
                 payload_roles,
                 prefix="spin/magnetization-mixer",
             ),
@@ -218,8 +220,8 @@ def _publish_checkpoint_state(
         },
         fault_hook=fault_hook,
     ) as generation:
-        for relative_path, payload in sorted(payloads.items()):
-            generation.write_bytes(relative_path, payload)
+        for relative_path, values in sorted(array_entries, key=lambda item: item[0]):
+            generation.write_bytes(relative_path, _npy_bytes(values))
         generation.write_json(PERIODIC_SCF_CHECKPOINT_PAYLOAD, metadata)
         return generation.publish()
 

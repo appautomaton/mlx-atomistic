@@ -211,19 +211,26 @@ def _periodic_nonlocal_forces(
 def _validated_force_sum(
     local: mx.array,
     nonlocal_force: mx.array,
-    ion_ewald: mx.array,
+    ion_ewald: np.ndarray | mx.array,
 ) -> mx.array:
-    forces = (local + nonlocal_force + ion_ewald).astype(mx.float32)
-    finite = (
-        mx.all(mx.isfinite(local))
-        & mx.all(mx.isfinite(nonlocal_force))
-        & mx.all(mx.isfinite(ion_ewald))
-        & mx.all(mx.isfinite(forces))
-    )
-    mx.eval(forces, finite)
-    if not bool(finite):
+    """Accumulate opposing force terms in float64 before float32 output."""
+
+    local_f64 = np.asarray(local, dtype=np.float64)
+    nonlocal_f64 = np.asarray(nonlocal_force, dtype=np.float64)
+    ewald_f64 = np.asarray(ion_ewald, dtype=np.float64)
+    ewald_f32 = ewald_f64.astype(np.float32)
+    forces_f32 = (local_f64 + nonlocal_f64 + ewald_f64).astype(np.float32)
+    if (
+        not np.all(np.isfinite(local_f64))
+        or not np.all(np.isfinite(nonlocal_f64))
+        or not np.all(np.isfinite(ewald_f64))
+        or not np.all(np.isfinite(ewald_f32))
+        or not np.all(np.isfinite(forces_f32))
+    ):
         msg = "periodic force evaluation produced a non-finite value"
         raise ValueError(msg)
+    forces = mx.array(forces_f32, dtype=mx.float32)
+    mx.eval(forces)
     return forces
 
 
@@ -300,19 +307,21 @@ def periodic_scf_forces(
         timings["nonlocal"] = (perf_counter() - phase_start) * 1000.0
 
     phase_start = perf_counter()
-    ion_ewald = mx.array(
+    ion_ewald_f64 = np.asarray(
         periodic_ewald_forces(
             system.charges,
             system.positions,
             system.grid.cell,
             tolerance=ewald_tolerance,
             method="analytic",
-        ).astype(np.float32)
+        ),
+        dtype=np.float64,
     )
+    ion_ewald = mx.array(ion_ewald_f64.astype(np.float32), dtype=mx.float32)
     mx.eval(ion_ewald)
     timings["ion_ewald"] = (perf_counter() - phase_start) * 1000.0
 
-    forces = _validated_force_sum(local, nonlocal_force, ion_ewald)
+    forces = _validated_force_sum(local, nonlocal_force, ion_ewald_f64)
     timings["total"] = (perf_counter() - total_start) * 1000.0
     return PeriodicForceResult(
         forces=forces,

@@ -573,6 +573,28 @@ def _flattened_gth_coupling(
     return mx.array(coupling), projector_count
 
 
+def _compensated_projector_overlaps(
+    beta_conj: mx.array,
+    right_matrix: mx.array,
+) -> mx.array:
+    """Accumulate projector overlaps in chunks using Kahan compensation."""
+
+    n_pw = int(beta_conj.shape[1])
+    overlaps = mx.zeros(
+        (int(beta_conj.shape[0]), int(right_matrix.shape[1])),
+        dtype=mx.complex64,
+    )
+    compensation = mx.zeros_like(overlaps)
+    for start in range(0, n_pw, _GTH_OVERLAP_CHUNK_SIZE):
+        stop = min(start + _GTH_OVERLAP_CHUNK_SIZE, n_pw)
+        partial = mx.matmul(beta_conj[:, start:stop], right_matrix[start:stop])
+        adjusted = partial - compensation
+        updated = overlaps + adjusted
+        compensation = (updated - overlaps) - adjusted
+        overlaps = updated
+    return overlaps
+
+
 def _nonlocal_forces_from_flattened_projectors(
     beta: mx.array,
     flattened_coupling: mx.array,
@@ -588,14 +610,14 @@ def _nonlocal_forces_from_flattened_projectors(
     coefficient_matrix = mx.transpose(coefficients.values)
     projector_count = int(beta.shape[0])
     band_count = int(coefficients.vector_count)
-    overlaps = mx.matmul(beta_conj, coefficient_matrix)
+    overlaps = _compensated_projector_overlaps(beta_conj, coefficient_matrix)
     mixed = mx.matmul(flattened_coupling, overlaps)
     deriv_coeff = mx.reshape(
         (imaginary * vectors[:, :, None]) * coefficient_matrix[:, None, :],
         (int(vectors.shape[0]), 3 * band_count),
     )
     derivative_overlaps = mx.reshape(
-        mx.matmul(beta_conj, deriv_coeff),
+        _compensated_projector_overlaps(beta_conj, deriv_coeff),
         (projector_count, 3, band_count),
     )
     weighted_mixed = mixed * occupation_array[None, :]
