@@ -111,6 +111,7 @@ def kinetic_pressure_tensor(
     *,
     kinetic_energy_scale: float = 1.0,
     molecule_ids: object | None = None,
+    molecule_reduction: _MoleculeReduction | None = None,
 ) -> mx.array:
     """Return the kinetic momentum-flux tensor in the configured units.
 
@@ -121,6 +122,9 @@ def kinetic_pressure_tensor(
             quantity into the configured energy unit. Defaults to ``1.0``.
         molecule_ids: Optional contiguous per-particle molecule identifiers.
             When present, the tensor uses molecular center-of-mass momenta.
+        molecule_reduction: Optional precomputed molecular reduction matching
+            ``molecule_ids`` to avoid repeated CPU label grouping. Defaults to
+            ``None``.
 
     Returns:
         The ``(3, 3)`` tensor ``scale · Σ_i m_i v_i ⊗ v_i``.
@@ -138,12 +142,15 @@ def kinetic_pressure_tensor(
     if masses.shape != (velocities.shape[0],):
         msg = "masses must have shape (n_particles,)"
         raise ValueError(msg)
-    if molecule_ids is not None:
-        ids = normalize_molecule_ids(
-            molecule_ids,
-            particle_count=velocities.shape[0],
-        )
-        reduction = _MoleculeReduction.from_ids(ids, dtype=masses.dtype)
+    if molecule_reduction is not None or molecule_ids is not None:
+        if molecule_reduction is not None:
+            reduction = molecule_reduction
+        else:
+            ids = normalize_molecule_ids(
+                molecule_ids,
+                particle_count=velocities.shape[0],
+            )
+            reduction = _MoleculeReduction.from_ids(ids, dtype=masses.dtype)
         molecule_masses = reduction.sums(masses)
         molecule_momenta = reduction.sums(masses[:, None] * velocities)
         molecule_velocities = molecule_momenta / molecule_masses[:, None]
@@ -169,6 +176,7 @@ def _pressure_diagnostics_from_virial(
     kinetic_energy_scale: float,
     enabled: bool,
     molecule_ids: object | None = None,
+    molecule_reduction: _MoleculeReduction | None = None,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """Assemble pressure from the virial owned by one diagnostic evaluation."""
 
@@ -190,6 +198,7 @@ def _pressure_diagnostics_from_virial(
         masses,
         kinetic_energy_scale=kinetic_energy_scale,
         molecule_ids=molecule_ids,
+        molecule_reduction=molecule_reduction,
     )
     tensor = (kinetic_tensor + virial) / volume
     return virial, tensor, mx.trace(tensor) / 3.0

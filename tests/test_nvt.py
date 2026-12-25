@@ -1167,5 +1167,89 @@ def test_nose_hoover_conserves_the_extended_energy_of_harmonic_wells():
     for steps in (150, 400):
         energy, reservoir = extended_energy(steps)
         assert reservoir > 0.1 * start
-        # The integrator itself drifts by about 1e-3 at this time step.
-        assert energy == pytest.approx(start, rel=5.0e-3)
+        assert energy == pytest.approx(start, rel=5.0e-4)
+
+
+def test_nose_hoover_extended_hamiltonian_is_second_order_and_time_reversible():
+    """Symmetric Nose-Hoover Velocity Verlet conserves extended energy at O(dt^2)."""
+
+    class Wells:
+        def energy_forces(self, positions, cell=None, pairs=None):
+            del cell, pairs
+            return 2.0 * mx.sum(positions**2), -4.0 * positions
+
+    rng = np.random.default_rng(8)
+    positions = rng.normal(size=(20, 3)).astype(np.float32)
+    velocities = 3.0 * rng.normal(size=(20, 3))
+    velocities = (velocities - velocities.mean(axis=0)).astype(np.float32)
+    temperature = 1.0
+    relaxation_time = 0.3
+    dof = 57
+    start = float(
+        2.0 * np.sum(positions.astype(np.float64) ** 2)
+        + 0.5 * np.sum(velocities.astype(np.float64) ** 2)
+    )
+
+    errors: list[float] = []
+    for dt in (0.008, 0.004, 0.002):
+        steps = int(round(0.8 / dt))
+        result = simulate_nvt(
+            positions,
+            velocities,
+            force_terms=Wells(),
+            config=SimulationConfig(
+                dt=dt,
+                steps=steps,
+                sample_interval=steps,
+                diagnostic_interval=steps,
+            ),
+            thermostat=NoseHooverThermostat(
+                temperature=temperature,
+                relaxation_time=relaxation_time,
+            ),
+        )
+        chain = result.thermostat_metadata
+        reservoir = 0.5 * chain["thermal_mass"] * chain["chain_velocity"] ** 2
+        reservoir += dof * temperature * chain["chain_position"]
+        extended = float(np.asarray(result.total_energy)[-1]) + reservoir
+        errors.append(abs(extended - start))
+
+    # Halving dt from 0.008 to 0.004 must reduce extended-Hamiltonian error by ~4x (O(dt^2)).
+    assert errors[0] / errors[1] > 3.5
+    assert errors[1] / errors[2] > 3.0
+    assert errors[2] / start < 1.0e-4
+
+    # Time-reversibility: integrate forward, negate velocities and chain_velocity, integrate back.
+    forward = simulate_nvt(
+        positions,
+        velocities,
+        force_terms=Wells(),
+        config=SimulationConfig(dt=0.004, steps=100, sample_interval=100, diagnostic_interval=100),
+        thermostat=NoseHooverThermostat(temperature=temperature, relaxation_time=relaxation_time),
+    )
+    backward = simulate_nvt(
+        forward.final_state.positions,
+        -forward.final_state.velocities,
+        force_terms=Wells(),
+        config=SimulationConfig(dt=0.004, steps=100, sample_interval=100, diagnostic_interval=100),
+        thermostat=NoseHooverThermostat(
+            temperature=temperature,
+            relaxation_time=relaxation_time,
+            chain_position=forward.thermostat_metadata["chain_position"],
+            chain_velocity=-forward.thermostat_metadata["chain_velocity"],
+        ),
+    )
+    np.testing.assert_allclose(
+        np.asarray(backward.final_state.positions),
+        positions,
+        rtol=0.0,
+        atol=5.0e-5,
+    )
+    np.testing.assert_allclose(
+        -np.asarray(backward.final_state.velocities),
+        velocities,
+        rtol=0.0,
+        atol=1.0e-4,
+    )
+    assert backward.thermostat_metadata["chain_position"] == pytest.approx(0.0, abs=1.0e-4)
+    assert -backward.thermostat_metadata["chain_velocity"] == pytest.approx(0.0, abs=1.0e-4)

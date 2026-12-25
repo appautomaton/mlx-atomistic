@@ -14,7 +14,12 @@ import numpy as np
 
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
-from mlx_atomistic.io import save_npz_trajectory
+from mlx_atomistic.io import (
+    _atomic_savez_compressed,
+    _decode_npz_json,
+    _encode_npz_json,
+    save_npz_trajectory,
+)
 from mlx_atomistic.md import (
     ForceTerm,
     SimulationState,
@@ -26,6 +31,7 @@ from mlx_atomistic.md import (
     _temperature_degrees_of_freedom,
 )
 from mlx_atomistic.minimize import minimize_energy
+from mlx_atomistic.neighbors import _bounded_metal_md_cache
 from mlx_atomistic.prep.runner import (
     TRAJECTORY_NAME,
     _project_and_rescale_velocities,
@@ -258,6 +264,10 @@ def run_ligand_receptor_replicas(
     )
     elapsed_wall_seconds = time.perf_counter() - run_started
 
+    selected_result = _select_replica_result(result, selected_replica)
+    max_constraint_error_a = float(
+        np.max(np.asarray(selected_result.constraint_max_error, dtype=np.float32))
+    )
     metadata = _replica_metadata(
         prepared,
         replicas=replicas,
@@ -275,8 +285,8 @@ def run_ligand_receptor_replicas(
         constraint_max_iterations=constraint_max_iterations,
         diagnostic_interval=diagnostic_interval,
         elapsed_wall_seconds=elapsed_wall_seconds,
+        max_constraint_error_a=max_constraint_error_a,
     )
-    selected_result = _select_replica_result(result, selected_replica)
     save_npz_trajectory(
         trajectory_path,
         selected_result,
@@ -361,7 +371,12 @@ def profile_ligand_receptor_performance(
                 refresh_prepared=False,
             )
             metadata = dict(summary.metadata)
-            max_constraint_error = _max_constraint_error(summary.selected_trajectory_path)
+            cached_constraint_error = metadata.get("max_constraint_error_A")
+            max_constraint_error = (
+                float(cached_constraint_error)
+                if cached_constraint_error is not None
+                else _max_constraint_error(summary.selected_trajectory_path)
+            )
             row = {
                 "duration_ps": float(duration_ps),
                 "steps": steps,
@@ -484,6 +499,7 @@ def profile_batched_components(
     }
 
 
+@_bounded_metal_md_cache()
 def _simulate_batched_nvt(
     positions,
     velocities,
@@ -568,6 +584,17 @@ def _simulate_batched_nvt(
     potential_energy_by_term = {
         name: [energy] for name, energy in selected_energy_by_term.items()
     }
+    pending_eval: list[mx.array] = [
+        state.positions,
+        state.velocities,
+        potential_energy,
+        *selected_energy_by_term.values(),
+        kinetic_value,
+        temperatures[-1],
+        pair_counts[-1],
+        rebuild_counts[-1],
+        constraint_error,
+    ]
 
     key = mx.random.key(seed)
     velocity_decay = float(np.exp(-friction * dt))
@@ -639,6 +666,7 @@ def _simulate_batched_nvt(
             sampled_velocities.append(state.velocities)
             sampled_steps.append(step)
             sampled_times.append(state.time)
+            pending_eval.extend((state.positions, state.velocities))
         if step % diagnostic_interval == 0 or step == steps:
             diagnostic_steps.append(step)
             diagnostic_times.append(state.time)
@@ -668,8 +696,30 @@ def _simulate_batched_nvt(
             )
             rebuild_counts.append(mx.zeros((replicas,), dtype=mx.int32))
             constraint_errors.append(constraint_error)
+            pending_eval.extend(
+                (
+                    potential_energy,
+                    *selected_energy_by_term.values(),
+                    kinetic_value,
+                    temperatures[-1],
+                    pair_counts[-1],
+                    rebuild_counts[-1],
+                    constraint_error,
+                )
+            )
         if step % 25 == 0 or step == steps:
-            mx.eval(state.positions, state.velocities, state.forces, potential_energy)
+            mx.eval(
+                state.positions,
+                state.velocities,
+                state.forces,
+                potential_energy,
+                *pending_eval,
+            )
+            pending_eval.clear()
+
+    if pending_eval:
+        mx.eval(*pending_eval)
+        pending_eval.clear()
 
     potential_energy_series = mx.stack(potential_energies)
     kinetic_energy_series = mx.stack(kinetic_energies)
@@ -962,6 +1012,7 @@ def _replica_metadata(
     constraint_max_iterations: int,
     diagnostic_interval: int,
     elapsed_wall_seconds: float,
+    max_constraint_error_a: float | None = None,
 ) -> dict[str, Any]:
     atoms_per_replica = prepared.atom_count
     frames = steps // sample_interval + 1
@@ -1001,6 +1052,7 @@ def _replica_metadata(
         "minimize_steps": minimize_steps,
         "equilibration_steps": equilibration_steps,
         "constraint_max_iterations": constraint_max_iterations,
+        "max_constraint_error_A": max_constraint_error_a,
         "diagnostic_interval": diagnostic_interval,
         "elapsed_wall_seconds": elapsed_wall_seconds,
         "per_replica_steps_per_second": (
@@ -1040,25 +1092,25 @@ def _save_all_replicas_trajectory(
     metadata: dict[str, Any],
 ) -> None:
     cell_array = np.asarray([] if cell is None else np.asarray(cell.lengths), dtype=np.float32)
-    np.savez_compressed(
-        path,
-        sampled_positions=np.asarray(result.sampled_positions),
-        sampled_velocities=np.asarray(result.sampled_velocities),
-        sampled_steps=np.asarray(result.sampled_steps),
-        sampled_time=np.asarray(result.sampled_time),
-        diagnostic_steps=np.asarray(result.diagnostic_steps),
-        diagnostic_time=np.asarray(result.diagnostic_time),
-        potential_energy=np.asarray(result.potential_energy),
-        kinetic_energy=np.asarray(result.kinetic_energy),
-        total_energy=np.asarray(result.total_energy),
-        temperature=np.asarray(result.temperature),
-        pair_count=np.asarray(result.pair_count),
-        rebuild_count=np.asarray(result.rebuild_count),
-        constraint_max_error=np.asarray(result.constraint_max_error),
-        symbols=np.asarray(list(symbols), dtype=str),
-        cell=cell_array,
-        metadata_json=np.asarray(json.dumps(metadata)),
-    )
+    payload = {
+        "sampled_positions": np.asarray(result.sampled_positions),
+        "sampled_velocities": np.asarray(result.sampled_velocities),
+        "sampled_steps": np.asarray(result.sampled_steps),
+        "sampled_time": np.asarray(result.sampled_time),
+        "diagnostic_steps": np.asarray(result.diagnostic_steps),
+        "diagnostic_time": np.asarray(result.diagnostic_time),
+        "potential_energy": np.asarray(result.potential_energy),
+        "kinetic_energy": np.asarray(result.kinetic_energy),
+        "total_energy": np.asarray(result.total_energy),
+        "temperature": np.asarray(result.temperature),
+        "pair_count": np.asarray(result.pair_count),
+        "rebuild_count": np.asarray(result.rebuild_count),
+        "constraint_max_error": np.asarray(result.constraint_max_error),
+        "symbols": np.asarray(list(symbols), dtype=str),
+        "cell": cell_array,
+        "metadata_json": _encode_npz_json(metadata),
+    }
+    _atomic_savez_compressed(path, payload)
 
 
 def _selected_replica_trajectory_is_stale(
@@ -1102,7 +1154,7 @@ def _selected_replica_trajectory_is_stale(
 
 def _load_trajectory_metadata(path: Path) -> dict[str, Any]:
     with np.load(path, allow_pickle=False) as data:
-        return json.loads(str(np.asarray(data["metadata_json"])))
+        return _decode_npz_json(data["metadata_json"])
 
 
 def _max_constraint_error(path: Path) -> float:

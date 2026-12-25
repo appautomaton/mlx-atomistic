@@ -616,3 +616,322 @@ def test_atomic_savez_compressed_uses_unique_temp_name(tmp_path: Path) -> None:
     assert npz_out.exists()
     assert dcd_out.exists()
     assert read_dcd_frames(dcd_out).n_frames == 3
+
+
+def test_replicas_uint8_npz_cache_hit_and_atomic_all_replicas_save(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replicas decode uint8 metadata, reuse fresh cache on force=False, and save atomically."""
+
+    import mlx.core as mx
+
+    import mlx_atomistic.prep.replicas as replicas_mod
+    from mlx_atomistic.io import save_npz_trajectory
+
+    prepared = synthetic_prepared_system()
+    metadata = replicas_mod._replica_metadata(
+        prepared,
+        replicas=2,
+        selected_replica=0,
+        steps=4,
+        dt=0.001,
+        sample_interval=2,
+        temperature=300.0,
+        friction=1.0,
+        seed=7,
+        water_count=4,
+        minimize_steps=0,
+        equilibration_steps=0,
+        restraint_k=10.0,
+        constraint_max_iterations=40,
+        diagnostic_interval=2,
+        elapsed_wall_seconds=0.5,
+        max_constraint_error_a=1.25e-5,
+    )
+    n_atoms = prepared.atom_count
+    batched_result = replicas_mod._BatchedNVTResult(
+        sampled_positions=mx.zeros((3, 2, n_atoms, 3), dtype=mx.float32),
+        sampled_velocities=mx.zeros((3, 2, n_atoms, 3), dtype=mx.float32),
+        sampled_steps=mx.array([0, 2, 4], dtype=mx.int32),
+        sampled_time=mx.array([0.0, 0.002, 0.004], dtype=mx.float32),
+        diagnostic_steps=mx.array([0, 2, 4], dtype=mx.int32),
+        diagnostic_time=mx.array([0.0, 0.002, 0.004], dtype=mx.float32),
+        potential_energy=mx.zeros((3, 2), dtype=mx.float32),
+        kinetic_energy=mx.zeros((3, 2), dtype=mx.float32),
+        total_energy=mx.zeros((3, 2), dtype=mx.float32),
+        temperature=mx.full((3, 2), 300.0, dtype=mx.float32),
+        pair_count=mx.zeros((3, 2), dtype=mx.int32),
+        rebuild_count=mx.zeros((3, 2), dtype=mx.int32),
+        constraint_max_error=mx.full((3, 2), 1.25e-5, dtype=mx.float32),
+        selected_potential_energy_by_term={"bond": mx.zeros((3,), dtype=mx.float32)},
+        final_state=types.SimpleNamespace(
+            positions=mx.zeros((2, n_atoms, 3), dtype=mx.float32),
+            velocities=mx.zeros((2, n_atoms, 3), dtype=mx.float32),
+            masses=mx.ones((n_atoms,), dtype=mx.float32),
+            forces=mx.zeros((2, n_atoms, 3), dtype=mx.float32),
+            step=4,
+            time=0.004,
+        ),  # type: ignore[arg-type]
+        target_temperature=300.0,
+    )
+    selected_result = replicas_mod._select_replica_result(batched_result, 0)
+    out_dir = tmp_path / "replicas_cache"
+    out_dir.mkdir(parents=True)
+    traj_path = out_dir / "trajectory.npz"
+    symbols = tuple(str(item) for item in prepared.symbols.tolist())
+    save_npz_trajectory(
+        traj_path,
+        selected_result,
+        symbols=symbols,
+        cell=None,
+        metadata=metadata,
+    )
+
+    with np.load(traj_path, allow_pickle=False) as raw:
+        assert np.asarray(raw["metadata_json"]).dtype == np.uint8
+
+    decoded = replicas_mod._load_trajectory_metadata(traj_path)
+    assert decoded["workflow"] == replicas_mod.REPLICA_WORKFLOW
+    assert decoded["max_constraint_error_A"] == pytest.approx(1.25e-5)
+    assert not replicas_mod._selected_replica_trajectory_is_stale(
+        traj_path,
+        replicas=2,
+        selected_replica=0,
+        steps=4,
+        dt=0.001,
+        sample_interval=2,
+        water_count=4,
+        minimize_steps=0,
+        equilibration_steps=0,
+        restraint_k=10.0,
+        constraint_max_iterations=40,
+        diagnostic_interval=2,
+    )
+
+    # Legacy string-scalar metadata_json remains decodable.
+    legacy_path = tmp_path / "legacy_scalar_meta.npz"
+    np.savez_compressed(legacy_path, metadata_json=np.asarray(json.dumps({"legacy": True})))
+    assert replicas_mod._load_trajectory_metadata(legacy_path) == {"legacy": True}
+
+    # _save_all_replicas_trajectory uses atomic uint8 encoding.
+    atomic_calls: list[Path] = []
+    orig_atomic = replicas_mod._atomic_savez_compressed
+
+    def _spy_atomic(path: Path, payload: dict[str, object]) -> None:
+        atomic_calls.append(Path(path))
+        assert np.asarray(payload["metadata_json"]).dtype == np.uint8
+        orig_atomic(path, payload)
+
+    monkeypatch.setattr(replicas_mod, "_atomic_savez_compressed", _spy_atomic)
+    all_path = out_dir / replicas_mod.ALL_REPLICAS_TRAJECTORY_NAME
+    replicas_mod._save_all_replicas_trajectory(
+        all_path,
+        batched_result,
+        symbols=symbols,
+        cell=None,
+        metadata=metadata,
+    )
+    assert atomic_calls == [all_path]
+    assert replicas_mod._load_trajectory_metadata(all_path)["replicas"] == 2
+
+    # Cache hit on force=False avoids simulating and avoids rewriting trajectory.npz.
+    orig_mtime = traj_path.stat().st_mtime_ns
+    monkeypatch.setattr(
+        replicas_mod,
+        "ensure_solvated_ligand_receptor_prepared",
+        lambda *_a, **_kw: {"prepared": prepared, "generated_artifact": False},
+    )
+    monkeypatch.setattr(
+        replicas_mod,
+        "validate_complete_solvated_ligand_receptor_system",
+        lambda _prepared: None,
+    )
+
+    def _forbid_simulate(*_args, **_kwargs):
+        raise AssertionError("_simulate_batched_nvt must not run on a fresh cache hit")
+
+    monkeypatch.setattr(replicas_mod, "_simulate_batched_nvt", _forbid_simulate)
+    summary = replicas_mod.run_ligand_receptor_replicas(
+        out_dir,
+        replicas=2,
+        selected_replica=0,
+        steps=4,
+        dt=0.001,
+        sample_interval=2,
+        water_count=4,
+        minimize_steps=0,
+        equilibration_steps=0,
+        restraint_k=10.0,
+        constraint_max_iterations=40,
+        diagnostic_interval=2,
+        force=False,
+    )
+    assert summary.generated_trajectory is False
+    assert traj_path.stat().st_mtime_ns == orig_mtime
+
+    # profile_ligand_receptor_performance reuses in-memory max_constraint_error_A without disk read.
+    monkeypatch.setattr(
+        replicas_mod,
+        "profile_batched_components",
+        lambda *_a, **_kw: {"force_total_ms": 1.0},
+    )
+    monkeypatch.setattr(
+        replicas_mod,
+        "run_ligand_receptor_replicas",
+        lambda *_a, **_kw: summary,
+    )
+
+    def _forbid_disk_error(_path):
+        raise AssertionError("_max_constraint_error must not re-read trajectory.npz from disk")
+
+    monkeypatch.setattr(replicas_mod, "_max_constraint_error", _forbid_disk_error)
+    rows = replicas_mod.profile_ligand_receptor_performance(
+        tmp_path / "profile_cache",
+        durations_ps=(0.004,),
+        replica_counts=(2,),
+        dt=0.001,
+        sample_interval=2,
+        write_json=False,
+        write_csv=False,
+    )
+    assert len(rows) == 1
+    assert rows[0]["max_constraint_error_A"] == pytest.approx(1.25e-5)
+
+
+def test_streaming_reporter_defaults_and_runner_single_read_and_resume_view_pdb(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reporters default to flush_interval=32, runners decompress NPZ once, resume skips PDB."""
+
+    import inspect
+
+    import mlx_atomistic.prep.runner as runner_mod
+    from mlx_atomistic.prep.runner import run_steered_mlx
+
+    dcd_sig = inspect.signature(StreamingDCDReporter.__init__)
+    log_sig = inspect.signature(ScalarLogReporter.__init__)
+    run_sig = inspect.signature(run_mlx)
+    assert dcd_sig.parameters["flush_interval"].default == 32
+    assert log_sig.parameters["flush_interval"].default == 32
+    assert run_sig.parameters["dcd_flush_interval"].default == 32
+    assert run_sig.parameters["thermo_log_flush_interval"].default == 32
+
+    prepared = synthetic_prepared_system()
+    prep_dir = tmp_path / "prep_single_read"
+    save_prepared_system(prepared, prep_dir)
+
+    npz_loads: list[Path] = []
+    orig_np_load = np.load
+
+    def _spy_np_load(file, *args, **kwargs):
+        path = Path(file) if isinstance(file, (str, os.PathLike)) else None
+        if path is not None and path.name == "prepared_system.npz":
+            npz_loads.append(path)
+        return orig_np_load(file, *args, **kwargs)
+
+    monkeypatch.setattr(np, "load", _spy_np_load)
+
+    # 1. run_mlx reads and decompresses prepared_system.npz exactly once.
+    out_stream = tmp_path / "stream_out"
+    ckpt_path = out_stream / "seg1.ckpt.npz"
+    run_mlx(
+        prep_dir,
+        save_npz=False,
+        retain_sampled_frames=False,
+        dcd_out=out_stream / "seg1.dcd",
+        checkpoint_out=ckpt_path,
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=False,
+    )
+    assert len(npz_loads) == 1
+    assert not (prep_dir / "view.pdb").exists()
+    view_pdb = out_stream / "view.pdb"
+    assert view_pdb.exists()
+
+    # 2. Resume with existing view.pdb and topology_out=None does not rewrite view.pdb.
+    pdb_writes: list[Path] = []
+    orig_write_pdb = runner_mod.write_view_pdb
+
+    def _spy_write_pdb(path, prep):
+        pdb_writes.append(Path(path))
+        return orig_write_pdb(path, prep)
+
+    monkeypatch.setattr(runner_mod, "write_view_pdb", _spy_write_pdb)
+    orig_pdb_mtime = view_pdb.stat().st_mtime_ns
+    npz_loads.clear()
+    run_mlx(
+        prep_dir,
+        save_npz=False,
+        retain_sampled_frames=False,
+        dcd_out=out_stream / "seg2.dcd",
+        resume_checkpoint=ckpt_path,
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=False,
+    )
+    assert len(npz_loads) == 1
+    assert pdb_writes == []
+    assert view_pdb.stat().st_mtime_ns == orig_pdb_mtime
+
+    # 3. save_npz=True with retain_sampled_frames=False and out=None skips prepared_dir view.pdb.
+    no_npz_out = tmp_path / "no_npz_stream"
+    run_mlx(
+        prep_dir,
+        save_npz=True,
+        retain_sampled_frames=False,
+        dcd_out=no_npz_out / "traj.dcd",
+        steps=1,
+        sample_interval=1,
+        diagnostic_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+        require_production=False,
+    )
+    assert not (prep_dir / "view.pdb").exists()
+    assert (no_npz_out / "view.pdb").exists()
+
+    # 4. run_steered_mlx reads and decompresses prepared_system.npz exactly once.
+    from dataclasses import replace
+
+    steered_prep_dir = tmp_path / "prep_steered_single_read"
+    steered_prepared = replace(
+        prepared,
+        metadata=replace(
+            prepared.metadata,
+            units={
+                "coordinates": "angstrom",
+                "mass": "dalton",
+                "charge": "elementary_charge",
+                "energy": "kilojoule_per_mole",
+                "time": "picosecond",
+                "temperature": "kelvin",
+            },
+        ),
+    )
+    save_prepared_system(steered_prepared, steered_prep_dir)
+    npz_loads.clear()
+    steered_out = tmp_path / "steered.npz"
+    run_steered_mlx(
+        steered_prep_dir,
+        out=steered_out,
+        steps=2,
+        sample_interval=1,
+        diagnostic_interval=1,
+        temperature=0.0,
+        minimize_steps=0,
+        equilibration_steps=0,
+    )
+    assert len(npz_loads) == 1
+    assert steered_out.exists()

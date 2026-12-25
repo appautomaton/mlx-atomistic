@@ -6,7 +6,7 @@ import os
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from math import exp, sqrt
+from math import exp, log1p, sqrt
 from time import perf_counter
 from types import NotImplementedType
 from typing import Any, Literal
@@ -57,7 +57,7 @@ from mlx_atomistic.constraints import (
     SettleWaterConstraints,
     _constraint_step_displacement,
 )
-from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.force_evaluation import (
     ForceTerm,
     _dense_pair_count,
@@ -1711,9 +1711,43 @@ def _evaluate_energy_forces_for_neighbor_list(
     cell: Cell | None,
     neighbor_list: NeighborList | None,
     virtual_sites: VirtualSiteManager | None = None,
+    need_energy: bool = True,
     need_forces: bool = True,
-) -> tuple[mx.array, mx.array | None]:
-    """Evaluate potential energy (and optional forces) without forcing pair materialization."""
+) -> tuple[mx.array | None, mx.array | None]:
+    """Evaluate potential energy and optional forces without forcing pair materialization."""
+
+    if not need_energy:
+        if not need_forces:
+            return None, None
+        if neighbor_list is None:
+            return (
+                None,
+                _forces_from_terms(
+                    positions,
+                    force_terms,
+                    cell=cell,
+                    pairs=None,
+                    virtual_sites=virtual_sites,
+                ),
+            )
+        if neighbor_list.interaction32 is not None or neighbor_list.tiles is not None:
+            binding = _PreparedForcePipeline.prepare(
+                force_terms,
+                cell=cell,
+                virtual_sites=virtual_sites,
+                route_profiler=None,
+            ).bind(neighbor_list)
+            return None, binding.forces(positions)
+        return (
+            None,
+            _forces_from_terms(
+                positions,
+                force_terms,
+                cell=cell,
+                pairs=neighbor_list.diagnostic_pairs,
+                virtual_sites=virtual_sites,
+            ),
+        )
 
     if neighbor_list is None:
         if not need_forces:
@@ -1913,6 +1947,42 @@ def _with_runtime_sync_report(
     return report
 
 
+def _cell_volume_float64(cell: Cell) -> float:
+    """Compute cell volume in float64 from the 3x3 cell matrix."""
+
+    return float(abs(np.linalg.det(np.asarray(cell.matrix, dtype=np.float64))))
+
+
+def _append_pending_diagnostics(
+    pending: list[mx.array],
+    *,
+    potential_energy: mx.array | None,
+    kinetic_energy_value: mx.array,
+    temperature_value: mx.array,
+    virial_value: mx.array,
+    pressure_tensor_value: mx.array,
+    pressure_value: mx.array,
+    constraint_error: mx.array,
+    energy_by_term: dict[str, mx.array] | None,
+) -> None:
+    """Queue lazy diagnostic scalars so they drain at the next evaluation barrier."""
+
+    if potential_energy is not None:
+        pending.append(potential_energy)
+    pending.extend(
+        (
+            kinetic_energy_value,
+            temperature_value,
+            virial_value,
+            pressure_tensor_value,
+            pressure_value,
+            constraint_error,
+        )
+    )
+    if energy_by_term is not None:
+        pending.extend(energy_by_term.values())
+
+
 def _eval_step_state(
     state: SimulationState,
     potential_energy: mx.array,
@@ -2109,10 +2179,17 @@ def _strained_positions_from_topology(
         msg = "masses must have shape (n_particles,)"
         raise ValueError(msg)
     if topology.reduction is None:
-        fractional_centers = source_cell.fractional_coordinates(positions)
-        fractional_centers = fractional_centers - mx.floor(fractional_centers)
-        target_centers = target_cell.cartesian_coordinates(fractional_centers)
-        return positions + (target_centers - positions)
+        source_matrix = np.asarray(source_cell.matrix, dtype=np.float64)
+        target_matrix = np.asarray(target_cell.matrix, dtype=np.float64)
+        delta_matrix = np.linalg.solve(source_matrix, target_matrix) - np.eye(
+            3,
+            dtype=np.float64,
+        )
+        if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
+            delta_diag = mx.array(np.diag(delta_matrix), dtype=positions.dtype)
+            return positions + positions * delta_diag
+        delta_mx = mx.array(delta_matrix, dtype=positions.dtype)
+        return positions + _matmul_3x3(positions, delta_mx)
     centers = topology.reduction.centers_by_atom(positions)
     if source_cell.is_orthorhombic and target_cell.is_orthorhombic:
         target_centers = centers * (target_cell.lengths / source_cell.lengths)
@@ -2380,6 +2457,33 @@ def _notify_reporters(
                 "reporter",
                 lambda reporter=reporter, event=event: reporter(event),
             )
+
+
+def _flush_reporters(reporters: tuple[RuntimeReporter, ...]) -> None:
+    """Flush any buffered streaming reporters once a simulation finishes."""
+
+    for reporter in reporters:
+        flush = getattr(reporter, "flush", None)
+        if callable(flush):
+            flush()
+
+
+def _segment_sampled_frame_count(
+    start_step: int,
+    end_step: int,
+    *,
+    sample_interval: int,
+    is_first_segment: bool,
+    is_final_segment: bool,
+) -> int:
+    """Count sampled frames emitted by one NPT segment without reporter callbacks."""
+
+    count = 1 if is_first_segment else 0
+    if end_step > start_step:
+        count += end_step // sample_interval - start_step // sample_interval
+        if is_final_segment and end_step % sample_interval != 0:
+            count += 1
+    return count
 
 
 def _zero_constraint_error(positions: mx.array) -> mx.array:
@@ -2932,6 +3036,18 @@ def simulate_nve(
     pair_counts = [pair_count]
     rebuild_counts = [rebuild_count]
     constraint_errors = [constraint_error]
+    pending_diagnostic_eval: list[mx.array] = []
+    _append_pending_diagnostics(
+        pending_diagnostic_eval,
+        potential_energy=potential_energy,
+        kinetic_energy_value=kinetic_energies[-1],
+        temperature_value=temperatures[-1],
+        virial_value=virials[-1],
+        pressure_tensor_value=pressure_tensors[-1],
+        pressure_value=pressures[-1],
+        constraint_error=constraint_error,
+        energy_by_term=energy_by_term,
+    )
     _notify_reporters(
         reporters_tuple,
         ReporterEvent(
@@ -3232,6 +3348,21 @@ def simulate_nve(
             pair_counts.append(pair_count)
             rebuild_counts.append(rebuild_count)
             constraint_errors.append(constraint_error)
+            if not (
+                (current_step % config.evaluation_interval == 0 or local_step == config.steps)
+                and energy_by_term is not None
+            ):
+                _append_pending_diagnostics(
+                    pending_diagnostic_eval,
+                    potential_energy=potential_energy,
+                    kinetic_energy_value=kinetic_energies[-1],
+                    temperature_value=temperatures[-1],
+                    virial_value=virials[-1],
+                    pressure_tensor_value=pressure_tensors[-1],
+                    pressure_value=pressures[-1],
+                    constraint_error=constraint_error,
+                    energy_by_term=energy_by_term,
+                )
             _notify_reporters(
                 reporters_tuple,
                 ReporterEvent(
@@ -3256,6 +3387,7 @@ def simulate_nve(
                 runtime_sync=runtime_sync,
             )
         if current_step % config.evaluation_interval == 0 or local_step == config.steps:
+            pending_extra = tuple(pending_diagnostic_eval)
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
                     state,
@@ -3270,6 +3402,7 @@ def simulate_nve(
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="diagnostic",
+                    extra_values=pending_extra,
                 )
             else:
                 _eval_runtime_state(
@@ -3279,7 +3412,10 @@ def simulate_nve(
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="failure_check",
+                    extra_values=pending_extra,
                 )
+            pending_diagnostic_eval.clear()
+    _flush_reporters(reporters_tuple)
     potential_energy_series = mx.stack(potential_energies)
     kinetic_energy_series = mx.stack(kinetic_energies)
     runtime_sync_report = runtime_sync.to_report()
@@ -3360,7 +3496,8 @@ def simulate_nvt(
             temperature-control metrics.
     """
 
-    return _simulate_nvt(
+    reporters_tuple = _normalize_reporters(reporters)
+    result = _simulate_nvt(
         positions,
         velocities,
         masses=masses,
@@ -3370,8 +3507,10 @@ def simulate_nvt(
         config=config,
         thermostat=thermostat,
         constraints=constraints,
-        reporters=reporters,
+        reporters=reporters_tuple,
     )
+    _flush_reporters(reporters_tuple)
+    return result
 
 
 @_bounded_metal_md_cache()
@@ -3392,7 +3531,9 @@ def _simulate_nvt(
     initial_constraint_error: mx.array | None = None,
     resumed_boundary: bool = False,
     defer_final_diagnostics: bool = False,
+    capture_boundary_energy: bool | None = None,
     molecule_ids: object | None = None,
+    barostat_topology: _PreparedBarostatTopology | None = None,
     record_initial_frame: bool = True,
     record_final_frame_always: bool = True,
     boundary_energy_term_names: tuple[str, ...] | None = None,
@@ -3402,6 +3543,17 @@ def _simulate_nvt(
 
     if config is None:
         config = SimulationConfig()
+    effective_capture_boundary_energy = (
+        defer_final_diagnostics if capture_boundary_energy is None else capture_boundary_energy
+    )
+    kinetic_molecule_ids = (
+        None
+        if (barostat_topology is not None and barostat_topology.reduction is None)
+        else molecule_ids
+    )
+    kinetic_molecule_reduction = (
+        None if barostat_topology is None else barostat_topology.reduction
+    )
     route_profiler = _ExclusiveRouteProfiler() if config.runtime_profile else None
     virtual_sites = config.virtual_sites
     reporters_tuple = _normalize_reporters(reporters)
@@ -3654,6 +3806,7 @@ def _simulate_nvt(
     pair_counts: list[int] = []
     rebuild_counts: list[int] = []
     constraint_errors: list[mx.array] = []
+    pending_diagnostic_eval: list[mx.array] = []
 
     rng_step_offset = None
     key = None
@@ -3776,7 +3929,8 @@ def _simulate_nvt(
                 cell=cell,
                 kinetic_energy_scale=config.kinetic_energy_scale,
                 enabled=config.pressure_diagnostics,
-                molecule_ids=molecule_ids,
+                molecule_ids=kinetic_molecule_ids,
+                molecule_reduction=kinetic_molecule_reduction,
             )
         else:
             virial = initial_diagnostics.virial_tensor
@@ -3788,6 +3942,17 @@ def _simulate_nvt(
         pair_counts.append(pair_count)
         rebuild_counts.append(rebuild_count)
         constraint_errors.append(constraint_error)
+        _append_pending_diagnostics(
+            pending_diagnostic_eval,
+            potential_energy=potential_energy,
+            kinetic_energy_value=kinetic_energies[-1],
+            temperature_value=temperatures[-1],
+            virial_value=virials[-1],
+            pressure_tensor_value=pressure_tensors[-1],
+            pressure_value=pressures[-1],
+            constraint_error=constraint_error,
+            energy_by_term=energy_by_term,
+        )
         _notify_reporters(
             reporters_tuple,
             ReporterEvent(
@@ -3933,12 +4098,15 @@ def _simulate_nvt(
                     final=is_recorded_final,
                 )
                 sample_step = current_step % config.sample_interval == 0 or is_recorded_final
-                needs_deferred_barostat_energy = defer_final_diagnostics and is_final_local
-                deferred_final = diagnostic_step and needs_deferred_barostat_energy
+                deferred_final = diagnostic_step and defer_final_diagnostics and is_final_local
+                needs_deferred_barostat_energy = (
+                    effective_capture_boundary_energy and is_final_local
+                )
+                full_diagnostic_step = diagnostic_step and not deferred_final
                 energy_by_term = None
                 potential_energy = None
                 diagnostic_virial = None
-                if diagnostic_step or needs_deferred_barostat_energy:
+                if full_diagnostic_step or needs_deferred_barostat_energy:
                     force_start = perf_counter()
                     if needs_deferred_barostat_energy:
                         potential_energy = _energy_from_terms(
@@ -3950,11 +4118,6 @@ def _simulate_nvt(
                         )
                         if segment_carry is not None:
                             segment_carry.boundary_potential_energy = potential_energy
-                        if deferred_final:
-                            energy_by_term = {
-                                name: mx.array(0.0, dtype=pos.dtype)
-                                for name in potential_energy_by_term
-                            }
                     else:
                         cutoff_strain_pairs = (
                             _diagnostic_cutoff_strain_pairs(
@@ -3984,6 +4147,13 @@ def _simulate_nvt(
                             cutoff_strain_pairs=cutoff_strain_pairs,
                         )
                     fe_wall += perf_counter() - force_start
+                if deferred_final:
+                    if potential_energy is None:
+                        potential_energy = mx.array(0.0, dtype=pos.dtype)
+                    energy_by_term = {
+                        name: mx.array(0.0, dtype=pos.dtype)
+                        for name in potential_energy_by_term
+                    }
 
                 sampled_state_evaluated = False
                 if sample_step:
@@ -4048,7 +4218,8 @@ def _simulate_nvt(
                                 cell=cell,
                                 kinetic_energy_scale=config.kinetic_energy_scale,
                                 enabled=config.pressure_diagnostics,
-                                molecule_ids=molecule_ids,
+                                molecule_ids=kinetic_molecule_ids,
+                                molecule_reduction=kinetic_molecule_reduction,
                             )
                         )
                     virials.append(virial)
@@ -4057,6 +4228,24 @@ def _simulate_nvt(
                     pair_counts.append(pair_count)
                     rebuild_counts.append(rebuild_count)
                     constraint_errors.append(constraint_error)
+                    if not (
+                        (
+                            current_step % config.evaluation_interval == 0
+                            or local_step == config.steps
+                        )
+                        and energy_by_term is not None
+                    ):
+                        _append_pending_diagnostics(
+                            pending_diagnostic_eval,
+                            potential_energy=potential_energy,
+                            kinetic_energy_value=kinetic_energies[-1],
+                            temperature_value=temperatures[-1],
+                            virial_value=virials[-1],
+                            pressure_tensor_value=pressure_tensors[-1],
+                            pressure_value=pressures[-1],
+                            constraint_error=constraint_error,
+                            energy_by_term=energy_by_term,
+                        )
                     _notify_reporters(
                         reporters_tuple,
                         ReporterEvent(
@@ -4099,12 +4288,22 @@ def _simulate_nvt(
                         evaluate_sampled_state=not sampled_state_evaluated,
                         runtime_sync=runtime_sync,
                         sync_reason="diagnostic",
+                        extra_values=tuple(pending_diagnostic_eval),
                     )
+                    pending_diagnostic_eval.clear()
                 # Bound the lazy graph and catch divergence: one sync per block
                 # (every block_size steps) instead of per step. The manager
-                # update above already materialized positions; this covers the
-                # velocity/force/PRNG state carried into the next block.
-                runtime_sync.record_sync("failure_check", vel, forces, block_state.key)
+                # update above already materialized positions. This covers the
+                # velocity/force/PRNG state carried into the next block and any
+                # queued diagnostic scalars from intermediate blocks.
+                runtime_sync.record_sync(
+                    "failure_check",
+                    vel,
+                    forces,
+                    block_state.key,
+                    *pending_diagnostic_eval,
+                )
+                pending_diagnostic_eval.clear()
             return (
                 state,
                 block_state.key,
@@ -4247,9 +4446,9 @@ def _simulate_nvt(
                 )
 
         eval_positions = _neighbor_evaluation_positions(next_positions, virtual_sites, cell=cell)
-        needs_deferred_barostat_energy = defer_final_diagnostics and is_final_local
-        deferred_final = diagnostic_step and needs_deferred_barostat_energy
-        full_diagnostic_step = diagnostic_step and not needs_deferred_barostat_energy
+        deferred_final = diagnostic_step and defer_final_diagnostics and is_final_local
+        needs_deferred_barostat_energy = effective_capture_boundary_energy and is_final_local
+        full_diagnostic_step = diagnostic_step and not deferred_final
         speculative_submission = None
         # Queue the displacement probe before current-generation force work.
         # Split pipelines queue independent and dependent forces separately so
@@ -4414,6 +4613,8 @@ def _simulate_nvt(
                 )
             energy_by_term = None
         if deferred_final:
+            if potential_energy is None:
+                potential_energy = mx.array(0.0, dtype=next_positions.dtype)
             energy_by_term = {
                 name: mx.array(0.0, dtype=next_positions.dtype)
                 for name in potential_energy_by_term
@@ -4499,6 +4700,7 @@ def _simulate_nvt(
             )
         if isinstance(thermostat, NoseHooverThermostat):
             next_velocities = next_velocities * mx.exp(-0.5 * config.dt * nh_chain_velocity)
+            nh_chain_position = nh_chain_position + config.dt * nh_chain_velocity
             next_kinetic = kinetic_energy(
                 next_velocities,
                 masses,
@@ -4507,7 +4709,6 @@ def _simulate_nvt(
             nh_chain_velocity = nh_chain_velocity + 0.5 * config.dt * (
                 (2.0 * next_kinetic - nh_target_kinetic) / nh_thermal_mass
             )
-            nh_chain_position = nh_chain_position + config.dt * nh_chain_velocity
         state = SimulationState(
             positions=next_positions,
             velocities=next_velocities,
@@ -4609,7 +4810,8 @@ def _simulate_nvt(
                     cell=cell,
                     kinetic_energy_scale=config.kinetic_energy_scale,
                     enabled=config.pressure_diagnostics,
-                    molecule_ids=molecule_ids,
+                    molecule_ids=kinetic_molecule_ids,
+                    molecule_reduction=kinetic_molecule_reduction,
                 )
             virials.append(virial)
             pressure_tensors.append(pressure_tensor_value)
@@ -4617,6 +4819,21 @@ def _simulate_nvt(
             pair_counts.append(pair_count)
             rebuild_counts.append(rebuild_count)
             constraint_errors.append(constraint_error)
+            if not (
+                (current_step % config.evaluation_interval == 0 or local_step == config.steps)
+                and energy_by_term is not None
+            ):
+                _append_pending_diagnostics(
+                    pending_diagnostic_eval,
+                    potential_energy=potential_energy,
+                    kinetic_energy_value=kinetic_energies[-1],
+                    temperature_value=temperatures[-1],
+                    virial_value=virials[-1],
+                    pressure_tensor_value=pressure_tensors[-1],
+                    pressure_value=pressures[-1],
+                    constraint_error=constraint_error,
+                    energy_by_term=energy_by_term,
+                )
             _notify_reporters(
                 reporters_tuple,
                 ReporterEvent(
@@ -4647,6 +4864,7 @@ def _simulate_nvt(
                 if isinstance(thermostat, NoseHooverThermostat)
                 else ()
             )
+            extra_eval_values = (*thermostat_eval_values, *pending_diagnostic_eval)
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
                     state,
@@ -4661,7 +4879,7 @@ def _simulate_nvt(
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="diagnostic",
-                    extra_values=thermostat_eval_values,
+                    extra_values=extra_eval_values,
                 )
             else:
                 _eval_runtime_state(
@@ -4671,8 +4889,9 @@ def _simulate_nvt(
                     evaluate_sampled_state=not sampled_state_evaluated,
                     runtime_sync=runtime_sync,
                     sync_reason="failure_check",
-                    extra_values=thermostat_eval_values,
+                    extra_values=extra_eval_values,
                 )
+            pending_diagnostic_eval.clear()
 
     if segment_carry is not None:
         segment_carry.prng_key = key
@@ -4901,7 +5120,7 @@ def simulate_npt(
         barostat,
         barostat_rng,
         barostat_state,
-        current_volume=float(np.asarray(cell.volume)),
+        current_volume=_cell_volume_float64(cell),
         molecule_count=molecule_count,
         center_of_mass_motion_interval=config.center_of_mass_motion_interval,
     )
@@ -4949,7 +5168,7 @@ def simulate_npt(
                 thermostat,
                 rng_step_offset=base_rng_offset + (current_step - config.initial_step),
             )
-        buffered_events: list[ReporterEvent] = []
+        buffered_events: list[ReporterEvent] | None = [] if reporters_tuple else None
         segment_carry = _NVTSegmentCarry(
             prng_key=live_prng_key,
             prepared_force_pipeline=live_prepared_pipeline,
@@ -4964,12 +5183,16 @@ def simulate_npt(
             config=segment_config,
             thermostat=active_thermostat,
             constraints=constraints,
-            reporters=buffered_events.append,
+            reporters=(None if buffered_events is None else buffered_events.append),
             initial_forces=boundary_forces,
             initial_constraint_error=boundary_constraint_error,
             resumed_boundary=is_first_segment and barostat_state is not None,
             defer_final_diagnostics=should_attempt,
+            capture_boundary_energy=(
+                should_attempt and isinstance(barostat, MonteCarloBarostat)
+            ),
             molecule_ids=molecule_labels,
+            barostat_topology=barostat_topology,
             record_initial_frame=is_first_segment,
             record_final_frame_always=is_final_segment,
             boundary_energy_term_names=boundary_term_names,
@@ -4979,12 +5202,11 @@ def simulate_npt(
         live_prepared_pipeline = segment_carry.prepared_force_pipeline
         if boundary_term_names is None:
             boundary_term_names = tuple(segment.potential_energy_by_term.keys())
-        _materialize_npt_segment(segment, prng_key=live_prng_key)
         segment_source_cell = current_cell
         proposal: BarostatProposal | None = None
         proposal_record: dict[str, Any] | None = None
         accepted = False
-        old_volume = float(np.asarray(current_cell.volume))
+        old_volume = _cell_volume_float64(current_cell)
         boundary_has_sample = False
         if should_attempt:
             attempts += 1
@@ -5035,10 +5257,15 @@ def simulate_npt(
                     molecule_ids=molecule_labels,
                     barostat_topology=barostat_topology,
                 )
-            buffered_has_boundary_sample = any(
-                event.event_type == "sample" and event.step == final_state.step
-                for event in buffered_events
-            )
+            if buffered_events is not None:
+                buffered_has_boundary_sample = any(
+                    event.event_type == "sample" and event.step == final_state.step
+                    for event in buffered_events
+                )
+            else:
+                buffered_has_boundary_sample = (
+                    final_state.step % segment_config.sample_interval == 0 or is_final_segment
+                )
             boundary_has_sample = buffered_has_boundary_sample or (
                 segment.sampled_steps.shape[0] > 0
                 and int(np.asarray(segment.sampled_steps[-1])) == final_state.step
@@ -5056,6 +5283,7 @@ def simulate_npt(
                 config=segment_config,
                 neighbor_manager=neighbor_manager,
                 molecule_ids=molecule_labels,
+                barostat_topology=barostat_topology,
                 update_sampled_frame=boundary_has_sample,
                 update_diagnostic_frame=boundary_has_diagnostic,
             )
@@ -5094,7 +5322,7 @@ def simulate_npt(
                 "log_uniform_draw": proposal.log_uniform_draw,
                 "volume_step": proposal.volume_step,
                 "old_volume": old_volume,
-                "new_volume": float(np.asarray(final_cell.volume)),
+                "new_volume": _cell_volume_float64(final_cell),
                 **extra_proposal_fields,
             }
             proposal_history.append(proposal_record)
@@ -5126,13 +5354,22 @@ def simulate_npt(
         accumulator.add_segment(segment, segment_cells=segment_cells)
         boundary_forces = final_state.forces
 
-        emitted_sample_count += _forward_npt_segment_events(
-            buffered_events,
-            reporters_tuple,
-            segment=segment,
-            final_cell=current_cell,
-            last_forwarded_step_by_type=last_forwarded_step_by_type,
-        )
+        if buffered_events is not None:
+            emitted_sample_count += _forward_npt_segment_events(
+                buffered_events,
+                reporters_tuple,
+                segment=segment,
+                final_cell=current_cell,
+                last_forwarded_step_by_type=last_forwarded_step_by_type,
+            )
+        else:
+            emitted_sample_count += _segment_sampled_frame_count(
+                current_step,
+                segment_end,
+                sample_interval=segment_config.sample_interval,
+                is_first_segment=is_first_segment,
+                is_final_segment=is_final_segment,
+            )
         if should_attempt and proposal_record is not None:
             _notify_barostat_reporters(
                 reporters_tuple,
@@ -5158,7 +5395,8 @@ def simulate_npt(
             )
         # Drop references to the completed segment and its buffered events
         # before the next barostat interval allocates new states.
-        buffered_events.clear()
+        if buffered_events is not None:
+            buffered_events.clear()
         del segment, segment_cells, buffered_events
         if current_step >= end_step:
             break
@@ -5208,8 +5446,8 @@ def simulate_npt(
             "attempts": attempts,
             "accepted": accepted_count,
             "target_pressure": barostat.pressure,
-            "initial_volume": float(np.asarray(cell.volume)),
-            "final_volume": float(np.asarray(current_cell.volume)),
+            "initial_volume": _cell_volume_float64(cell),
+            "final_volume": _cell_volume_float64(current_cell),
             "molecule_count": molecule_count,
             "sampled_frame_count": emitted_sample_count,
             "proposal_volume_step": proposal_volume_step,
@@ -5228,6 +5466,7 @@ def simulate_npt(
             "final_pme_plan_fingerprints": list(_pme_plan_fingerprints(current_terms)),
         }
     )
+    _flush_reporters(reporters_tuple)
     return NPTResult(
         production=production,
         final_state=production.final_state,
@@ -5583,6 +5822,7 @@ def _npt_production_with_final_barostat_state(
     config: SimulationConfig,
     neighbor_manager: NeighborListManager | None,
     molecule_ids: object | None = None,
+    barostat_topology: _PreparedBarostatTopology | None = None,
     update_sampled_frame: bool = True,
     update_diagnostic_frame: bool = True,
 ) -> NVTResult:
@@ -5681,6 +5921,14 @@ def _npt_production_with_final_barostat_state(
         kinetic_energy_scale=config.kinetic_energy_scale,
         boltzmann_constant=config.boltzmann_constant,
     )
+    kinetic_molecule_ids = (
+        None
+        if (barostat_topology is not None and barostat_topology.reduction is None)
+        else molecule_ids
+    )
+    kinetic_molecule_reduction = (
+        None if barostat_topology is None else barostat_topology.reduction
+    )
     virial, pressure_tensor_value, pressure_value = _pressure_diagnostics_from_virial(
         diagnostic_virial,
         final_state.positions,
@@ -5689,7 +5937,8 @@ def _npt_production_with_final_barostat_state(
         cell=final_cell,
         kinetic_energy_scale=config.kinetic_energy_scale,
         enabled=config.pressure_diagnostics,
-        molecule_ids=molecule_ids,
+        molecule_ids=kinetic_molecule_ids,
+        molecule_reduction=kinetic_molecule_reduction,
     )
     constraint_error = (
         _zero_constraint_error(final_state.positions)
@@ -5890,8 +6139,8 @@ def _attempt_barostat_move(
         need_forces=True,
     )
     assert new_forces is not None
-    old_volume = float(np.asarray(cell.volume))
-    new_volume = float(np.asarray(proposed_cell.volume))
+    old_volume = _cell_volume_float64(cell)
+    new_volume = _cell_volume_float64(proposed_cell)
     beta = 1.0 / (boltzmann_constant * barostat.temperature)
     molecule_count = (
         barostat_topology.molecule_count
@@ -5959,7 +6208,7 @@ def _barostat_log_acceptance_probability(
     acceptance_work = (
         delta_energy
         + pressure * (new_volume - old_volume)
-        - molecule_count / beta * float(np.log(new_volume / old_volume))
+        - molecule_count / beta * log1p((new_volume - old_volume) / old_volume)
     )
     return -beta * acceptance_work + log_reverse_over_forward
 
@@ -6232,19 +6481,20 @@ def _crescale_scale_velocities(
     """Apply canonical inverse velocity scaling matching molecular COM position scaling."""
 
     vel = as_mx_array(velocities)
-    inv_scales = mx.array(1.0 / np.asarray(scale_factors, dtype=np.float64), dtype=vel.dtype)
+    factors = np.asarray(scale_factors, dtype=np.float64)
+    inv_scale_delta = mx.array((1.0 - factors) / factors, dtype=vel.dtype)
     reduction = None if topology is None else topology.reduction
     if reduction is None and topology is None and molecule_ids is not None:
         labels = normalize_molecule_ids(molecule_ids, particle_count=int(vel.shape[0]))
         if not np.array_equal(labels, np.arange(int(vel.shape[0]), dtype=np.int32)):
             reduction = _MoleculeReduction.from_ids(labels, dtype=vel.dtype)
     if reduction is None:
-        return vel * inv_scales
+        return vel + inv_scale_delta * vel
     masses_mx = as_mx_array(masses, dtype=vel.dtype)
     molecule_masses = reduction.sums(masses_mx)
     molecule_momenta = reduction.sums(masses_mx[:, None] * vel)
     molecule_velocities = (molecule_momenta / molecule_masses[:, None])[reduction.molecule_index]
-    return vel + (inv_scales - 1.0) * molecule_velocities
+    return vel + inv_scale_delta * molecule_velocities
 
 
 def _apply_crescale_barostat_step(
@@ -6301,17 +6551,26 @@ def _apply_crescale_barostat_step(
         masses=state.masses,
         molecule_ids=molecule_ids,
     )
+    kinetic_molecule_ids = (
+        None
+        if (barostat_topology is not None and barostat_topology.reduction is None)
+        else molecule_ids
+    )
+    kinetic_molecule_reduction = (
+        None if barostat_topology is None else barostat_topology.reduction
+    )
     kinetic_tensor = kinetic_pressure_tensor(
         state.velocities,
         state.masses,
         kinetic_energy_scale=kinetic_energy_scale,
-        molecule_ids=molecule_ids,
+        molecule_ids=kinetic_molecule_ids,
+        molecule_reduction=kinetic_molecule_reduction,
     )
-    volume_mx = cell.volume
-    pressure_tensor_mx = (kinetic_tensor + virial) / volume_mx
-    mx.eval(volume_mx, pressure_tensor_mx)
-    volume = float(volume_mx.item())
-    pressure_tensor_np = np.asarray(pressure_tensor_mx, dtype=np.float64)
+    mx.eval(kinetic_tensor, virial)
+    volume = _cell_volume_float64(cell)
+    pressure_tensor_np = (
+        np.asarray(kinetic_tensor, dtype=np.float64) + np.asarray(virial, dtype=np.float64)
+    ) / volume
     if not np.all(np.isfinite(pressure_tensor_np)):
         msg = "CRescaleBarostat encountered a non-finite instantaneous pressure tensor"
         raise ValueError(msg)
@@ -6404,6 +6663,7 @@ def _apply_crescale_barostat_step(
         cell=new_cell,
         neighbor_list=new_neighbor_list,
         virtual_sites=virtual_sites,
+        need_energy=False,
         need_forces=True,
     )
     assert new_forces is not None
