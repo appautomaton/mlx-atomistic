@@ -73,6 +73,7 @@ from mlx_atomistic.qc.excited_grad import (
     _min_adjacent_gap,
     _min_root_gap,
     _prepare_reference_amplitudes,
+    _reference_disagrees_with_solved_roots,
     _reference_orbital_frame,
     _ReferenceOrbitalFrame,
     _require_energy_order,
@@ -80,6 +81,7 @@ from mlx_atomistic.qc.excited_grad import (
     _sort_roots,
     _supplied_reference_frame,
     _warn_if_reference_orbitals_are_unknown,
+    _warn_reference_orbitals,
 )
 from mlx_atomistic.qc.grad import (
     _FROZEN_ACTIVE_GAP_TOL,
@@ -2002,6 +2004,27 @@ def _validate_reference_tddft_identity(
         )
 
 
+def _require_matching_reference_scf_model(
+    reference: Any,
+    rks_model: KSModel | None,
+    ref_name: str,
+    scf_name: str,
+) -> None:
+    """Require a reference `TDDFTResult` to record the same SCF model as its reference RKS."""
+
+    if not isinstance(reference, TDDFTResult):
+        return
+    if reference.scf_model is None or rks_model is None:
+        return
+    differences = reference.scf_model.differences_from(rks_model)
+    if differences:
+        msg = (
+            f"{ref_name} was not solved on {scf_name}, because its SCF used "
+            f"{', '.join(differences)}. Pass the RKSResult that produced {ref_name}"
+        )
+        raise ValueError(msg)
+
+
 def _resolve_tda_gradient_model(
     system: MolecularSystem,
     *,
@@ -2190,8 +2213,9 @@ def _run_ri_tda_gradient_once(
 ]:
     """Internal RI-TDA gradient driver returning result, amplitudes, and MO frame.
 
-    ``reference_orbital_frame`` holds the orbitals of the reference amplitudes. Of
-    ``reference_rks`` only the functional is checked here, because it is resolved here.
+    ``reference_orbital_frame`` holds the orbitals of the reference amplitudes. The
+    functional and recorded SCF model of ``reference_rks`` are checked here once the
+    gradient functional is resolved.
     """
 
     state_idx = _require_pos_int(state_index, "state_index")
@@ -2259,13 +2283,22 @@ def _run_ri_tda_gradient_once(
         tda_result=tda_result,
         rks_config=rks_config,
     )
+    if reference_amplitudes is not None:
+        _validate_reference_tddft_identity(reference_amplitudes, spec, "reference_amplitudes")
     if reference_rks is not None:
+        ref_rks_model = recorded_ks_model(reference_rks, "reference_rks")
         _require_reference_functional(
             reference_rks.functional,
-            recorded_ks_model(reference_rks, "reference_rks"),
+            ref_rks_model,
             spec,
             "reference_rks",
             "SCF",
+        )
+        _require_matching_reference_scf_model(
+            reference_amplitudes,
+            ref_rks_model,
+            "reference_amplitudes",
+            "reference_rks",
         )
 
     resolved_backend = resolve_tda_grad_backend(
@@ -2548,13 +2581,13 @@ def _run_ri_tda_gradient_once(
 
     ref_amps_3d: np.ndarray | None = None
     ref_root0 = state_idx - 1
+    warned_ref_orbitals = True
     if reference_amplitudes is not None:
-        _validate_reference_tddft_identity(reference_amplitudes, spec, "reference_amplitudes")
         if reference_orbital_frame is not None:
             ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
             ref_n_virt = int(reference_orbital_frame[2].shape[1])
         else:
-            _warn_if_reference_orbitals_are_unknown(
+            warned_ref_orbitals = _warn_if_reference_orbitals_are_unknown(
                 reference_amplitudes, rks_result, "reference_rks"
             )
             ref_n_occ_act = n_occ_act
@@ -2730,6 +2763,7 @@ def _run_ri_tda_gradient_once(
             ref_amps_match = ref_amps_3d
 
     def _select_root(solved: TDDFTResult) -> tuple[StateTrackingResult | None, int, float]:
+        nonlocal warned_ref_orbitals
         if ref_amps_match is None:
             return None, state_idx - 1, 1.0
         tracked = match_excited_states(
@@ -2738,6 +2772,24 @@ def _run_ri_tda_gradient_once(
             target_energies_ev=solved.excitation_energies_ev,
             min_overlap=track_min_ovlp,
         )
+        if reference_orbital_frame is None and not warned_ref_orbitals:
+            is_fp32_match = (
+                is_fp32_reference
+                or "mlx_fp32" in (solved.backend_used, solved.grid_backend_used)
+                or "mlx_fp32" in (
+                    getattr(reference_amplitudes, "backend_used", None),
+                    getattr(reference_amplitudes, "grid_backend_used", None),
+                )
+            )
+            if _reference_disagrees_with_solved_roots(
+                reference_amplitudes,
+                tracked,
+                ref_root0,
+                solved.excitation_energies,
+                is_fp32=is_fp32_match,
+            ):
+                _warn_reference_orbitals("reference_rks", stacklevel=6)
+                warned_ref_orbitals = True
         selected, sign = resolve_tracked_root(
             ref_root0,
             tracked,
@@ -3446,10 +3498,13 @@ def run_ri_tda_gradient(
         reference_amplitudes: Optional reference TDA amplitudes (3D array,
             single-state 2D array, flattened 2D array, or `TDDFTResult`) for
             one-to-one overlap-based root selection. A `TDDFTResult` must be converged
-            and use the same functional parameters. Its grid is not checked, and arrays
-            carry no method to check. Without ``reference_rks`` the amplitudes are read
-            in the orbitals of this gradient, which is only correct for amplitudes of
-            ``rks_result``. A `RuntimeWarning` says when they cannot belong to it.
+            and use the same functional parameters. Its grid is not checked against the
+            gradient grid, and arrays carry no method to check. Without
+            ``reference_rks`` the amplitudes are read in the orbitals of this gradient,
+            which is only correct for amplitudes of ``rks_result``. A `RuntimeWarning`
+            is emitted when no ``rks_result`` is supplied or when a reference result
+            comes from another SCF or disagrees with the orbitals of ``rks_result``.
+            Bare arrays passed next to ``rks_result`` are trusted.
         reference_rks: Optional converged `RKSResult` that ``reference_amplitudes``
             were solved on, with the same functional parameters. The amplitudes are
             then transformed to the orbitals of this gradient, so other orbital signs,
@@ -3873,9 +3928,10 @@ class TDAForceTerm:
                 spherical=spherical,
                 n_frozen=n_frz,
             )
+            init_rks_model = recorded_ks_model(initial_reference_rks, "initial_reference_rks")
             _require_reference_functional(
                 initial_reference_rks.functional,
-                recorded_ks_model(initial_reference_rks, "initial_reference_rks"),
+                init_rks_model,
                 spec,
                 "initial_reference_rks",
                 "SCF",
@@ -3885,6 +3941,12 @@ class TDAForceTerm:
                 "initial_reference_amplitudes",
                 scf_energy=float(initial_reference_rks.total_energy),
                 scf_name="initial_reference_rks",
+            )
+            _require_matching_reference_scf_model(
+                initial_reference_amplitudes,
+                init_rks_model,
+                "initial_reference_amplitudes",
+                "initial_reference_rks",
             )
             _prepare_reference_amplitudes(
                 init_ref_arr,
