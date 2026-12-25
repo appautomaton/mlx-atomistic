@@ -15,8 +15,10 @@ from mlx_atomistic.qc import (
     CISForceTerm,
     CISResult,
     MolecularSystem,
+    PointChargeField,
     RHFConfig,
     RIIntegrals,
+    RIMP2GradientConfig,
     StateTrackingError,
     build_ri_integrals,
     load_basis,
@@ -25,7 +27,9 @@ from mlx_atomistic.qc import (
     run_ri_cis_gradient,
 )
 from mlx_atomistic.qc.excited_grad import _build_cis_r_response_ao, _min_root_gap
+from mlx_atomistic.qc.integrals import compute_eri_3c
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM
+from tests.helpers.metal import metal_device
 
 _TIGHT_RHF_CFG = RHFConfig(
     max_iterations=150,
@@ -62,6 +66,47 @@ def _nh3_system(delta_x_bohr: float = 0.0) -> MolecularSystem:
         dtype=np.float64,
     )
     return MolecularSystem.from_positions(["N", "H", "H", "H"], coords, unit="bohr")
+
+
+def _rotated_distorted_nh3(trial: int = 1) -> tuple[MolecularSystem, np.ndarray]:
+    """Return rotated NH3 with ~2e-4 Angstrom distortions so mirror symmetry cannot hide FP32."""
+
+    r_xy = 1.012 * float(np.sin(np.deg2rad(106.7) / 2.0)) * 2.0 / float(np.sqrt(3.0))
+    z_h = -float(np.sqrt(1.012 * 1.012 - r_xy * r_xy))
+    angles = 2.0 * np.pi * np.arange(3, dtype=np.float64) / 3.0
+    base = np.array(
+        [[0.0, 0.0, 0.0]]
+        + [[r_xy * float(np.cos(a)), r_xy * float(np.sin(a)), z_h] for a in angles],
+        dtype=np.float64,
+    )
+    rng = np.random.default_rng(5)
+    xyz = base
+    for _ in range(trial + 1):
+        q_rot, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        xyz = (base + rng.normal(scale=2e-4, size=base.shape)) @ q_rot
+    mol = MolecularSystem.from_positions(["N", "H", "H", "H"], xyz, unit="angstrom")
+    return mol, np.ascontiguousarray(xyz, dtype=np.float64)
+
+
+def _fibonacci_point_charges(
+    n_charges: int = 120,
+    *,
+    charge: float = 2.0,
+    radius_bohr: float = 50.0,
+) -> PointChargeField:
+    """Build a uniform-potential sphere of point charges that preserves close NH3 roots."""
+
+    idx = np.arange(n_charges, dtype=np.float64) + 0.5
+    phi = np.arccos(1.0 - 2.0 * idx / float(n_charges))
+    theta = np.pi * (1.0 + np.sqrt(5.0)) * idx
+    coords = radius_bohr * np.column_stack(
+        [np.sin(phi) * np.cos(theta), np.sin(phi) * np.sin(theta), np.cos(phi)]
+    )
+    return PointChargeField(
+        coords_bohr=coords,
+        charges=np.full(n_charges, charge, dtype=np.float64),
+        include_nuc_mm=True,
+    )
 
 
 def _rotate_root_pair(amplitudes: np.ndarray, i: int, j: int, theta_rad: float) -> np.ndarray:
@@ -905,3 +950,442 @@ def test_cis_force_term_2d_reference_amplitudes_across_lindep_ao_n_virt_change()
     assert term_multi.reference_amplitudes.shape == (3, 5, 14)
     assert term_multi.last_result is not None
     assert term_multi.last_result.state_index == 2
+
+
+def _patch_emulated_metal_fp32_pipeline(
+    patch: pytest.MonkeyPatch,
+) -> tuple[list[str], list[str], list[tuple[str, int, float]]]:
+    """Emulate Metal FP32 ERIs, point-charge attraction, RHF, and CIS strictly on CPU."""
+
+    eri_calls: list[str] = []
+    pc_calls: list[str] = []
+    cis_calls: list[tuple[str, int, float]] = []
+
+    orig_pc_attr = _excited_grad_mod.compute_point_charge_attraction
+    orig_pc_grad = _excited_grad_mod.contract_point_charge_gradients
+    orig_run_rhf = _excited_grad_mod.run_rhf
+    orig_run_ri_cis = _excited_grad_mod.run_ri_cis
+    orig_jk = _excited_grad_mod._ri_jk_response
+    orig_cphf = _excited_grad_mod._solve_cphf_zvector
+    orig_3c_grad = _excited_grad_mod._contract_eri_3c_gradient_with_schwarz
+
+    def _emulated_eri_3c(basis, aux_basis, **kwargs) -> np.ndarray:
+        prec = str(kwargs.get("precision", "fp64"))
+        eri_calls.append(prec)
+        e3 = compute_eri_3c(
+            basis,
+            aux_basis,
+            pair_screen_tol=float(kwargs.get("pair_screen_tol", 1e-15)),
+            precision="fp64",
+            backend="cpu",
+        )
+        if prec == "fp32":
+            e3 = np.ascontiguousarray(e3.astype(np.float32), dtype=np.float64)
+        return e3
+
+    def _emulated_pc_attr(pc_field, basis, **kwargs) -> np.ndarray:
+        req_backend = str(kwargs.get("backend", "auto"))
+        pc_calls.append(req_backend)
+        v_mat = orig_pc_attr(pc_field, basis, backend="cpu")
+        if req_backend != "cpu":
+            v_mat = np.ascontiguousarray(v_mat.astype(np.float32), dtype=np.float64)
+            v_mat = 0.5 * (v_mat + v_mat.T)
+        return v_mat
+
+    def _emulated_run_rhf(ints, *, config=None, **kwargs):
+        cfg = RHFConfig() if config is None else config
+        if cfg.backend == "mlx_fp32":
+            res = orig_run_rhf(ints, config=replace(cfg, backend="cpu"), **kwargs)
+            return replace(res, backend_used="mlx_fp32")
+        return orig_run_rhf(ints, config=replace(cfg, backend="cpu"), **kwargs)
+
+    def _emulated_run_ri_cis(rhf_obj, ints_obj, **kwargs) -> CISResult:
+        req_backend = str(kwargs.get("backend", "auto"))
+        n_req = int(kwargs.get("n_roots", 5))
+        tol_req = float(kwargs.get("tol", 1e-8))
+        cis_calls.append((req_backend, n_req, tol_req))
+        if req_backend == "metal":
+            b_f32 = np.ascontiguousarray(
+                ints_obj.b_tensor.astype(np.float32), dtype=np.float64
+            )
+            ints_f32 = replace(ints_obj, b_tensor=b_f32)
+            res = orig_run_ri_cis(
+                rhf_obj,
+                ints_f32,
+                **{**kwargs, "tol": max(tol_req, 1e-6), "backend": "cpu"},
+            )
+            return replace(res, backend_used="metal")
+        return orig_run_ri_cis(rhf_obj, ints_obj, **{**kwargs, "backend": "cpu"})
+
+    patch.setattr(mx.metal, "is_available", lambda: True)
+    patch.setattr(
+        _excited_grad_mod,
+        "resolve_grad_backend",
+        lambda req, *a, **k: "cpu" if req == "cpu" else "metal",
+    )
+    patch.setattr(_excited_grad_mod, "compute_eri_3c_for_grad", _emulated_eri_3c)
+    patch.setattr(_excited_grad_mod, "compute_point_charge_attraction", _emulated_pc_attr)
+    patch.setattr(
+        _excited_grad_mod,
+        "contract_point_charge_gradients",
+        lambda *a, **k: orig_pc_grad(*a, **{**k, "backend": "cpu"}),
+    )
+    patch.setattr(_excited_grad_mod, "run_rhf", _emulated_run_rhf)
+    patch.setattr(_excited_grad_mod, "run_ri_cis", _emulated_run_ri_cis)
+    patch.setattr(
+        _excited_grad_mod,
+        "ClosedShellCPHFMetalOperator",
+        lambda *a, **k: contextlib.nullcontext(None),
+    )
+    patch.setattr(
+        _excited_grad_mod,
+        "_ri_jk_response",
+        lambda b, d, **k: orig_jk(b, d, backend="cpu", metal_op=None),
+    )
+    patch.setattr(
+        _excited_grad_mod,
+        "_solve_cphf_zvector",
+        lambda *a, **k: orig_cphf(*a, **{**k, "backend": "cpu", "metal_op": None}),
+    )
+    patch.setattr(
+        _excited_grad_mod,
+        "_contract_eri_3c_gradient_with_schwarz",
+        lambda *a, **k: orig_3c_grad(*a, **{**k, "backend": "cpu"}),
+    )
+    return eri_calls, pc_calls, cis_calls
+
+
+def test_metal_closeroot_default_rebuilds_fp64_eri_rhf_and_point_charges_cpu_emulated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify close-root Metal solves rebuild float64 ERIs, RHF, and MM attraction."""
+
+    mol, xyz0 = _rotated_distorted_nh3(trial=1)
+    pc_field = _fibonacci_point_charges(n_charges=120, charge=2.0, radius_bohr=50.0)
+    rhf_cfg = RHFConfig(
+        max_iterations=200,
+        energy_tol=1e-12,
+        density_tol=1e-10,
+        grad_tol=1e-10,
+        backend="cpu",
+    )
+
+    cpu_s1 = run_ri_cis_gradient(
+        mol, "def2-svp", state_index=1, rhf_config=rhf_cfg, backend="cpu"
+    )
+    cpu_s2 = run_ri_cis_gradient(
+        mol, "def2-svp", state_index=2, rhf_config=rhf_cfg, backend="cpu"
+    )
+    cpu_s2_pc = run_ri_cis_gradient(
+        mol,
+        "def2-svp",
+        state_index=2,
+        point_charges=pc_field,
+        rhf_config=rhf_cfg,
+        backend="cpu",
+    )
+
+    with monkeypatch.context() as patch:
+        eri_calls, pc_calls, cis_calls = _patch_emulated_metal_fp32_pipeline(patch)
+
+        # (a) Plain S2 rebuilds float64 ERIs and recovers exact float64 gradient.
+        #     Well-separated S1 runs a single FP32 pass with zero CPU refinement.
+        met_s2 = run_ri_cis_gradient(
+            mol, "def2-svp", state_index=2, rhf_config=rhf_cfg, backend="metal"
+        )
+        assert eri_calls == ["fp32", "fp64"]
+        assert [b for b, _, _ in cis_calls] == ["metal", "cpu"]
+        np.testing.assert_allclose(met_s2.gradient, cpu_s2.gradient, rtol=0.0, atol=1e-8)
+        np.testing.assert_allclose(met_s2.forces, cpu_s2.forces, rtol=0.0, atol=1e-8)
+
+        eri_calls.clear()
+        pc_calls.clear()
+        cis_calls.clear()
+        met_s1 = run_ri_cis_gradient(
+            mol, "def2-svp", state_index=1, rhf_config=rhf_cfg, backend="metal"
+        )
+        assert eri_calls == ["fp32"]
+        assert [b for b, _, _ in cis_calls] == ["metal"]
+        np.testing.assert_allclose(met_s1.gradient, cpu_s1.gradient, rtol=0.0, atol=5e-5)
+
+        # (b) PointChargeField S2 rebuilds both ERIs and point-charge attraction in float64.
+        eri_calls.clear()
+        pc_calls.clear()
+        cis_calls.clear()
+        met_s2_pc = run_ri_cis_gradient(
+            mol,
+            "def2-svp",
+            state_index=2,
+            point_charges=pc_field,
+            rhf_config=rhf_cfg,
+            backend="metal",
+        )
+        assert eri_calls == ["fp32", "fp64"]
+        assert pc_calls == ["metal", "cpu"]
+        assert [b for b, _, _ in cis_calls] == ["metal", "cpu"]
+        np.testing.assert_allclose(met_s2_pc.gradient, cpu_s2_pc.gradient, rtol=0.0, atol=1e-8)
+        assert met_s2_pc.mm_gradient is not None and cpu_s2_pc.mm_gradient is not None
+        np.testing.assert_allclose(
+            met_s2_pc.mm_gradient, cpu_s2_pc.mm_gradient, rtol=0.0, atol=1e-8
+        )
+
+        # (c) CISForceTerm with default eri_precision=None and track_state=True over 2 steps.
+        xyz1 = xyz0.copy()
+        xyz1[1, 0] += 1e-3
+        term_cpu = CISForceTerm(
+            mol.symbols,
+            "def2-svp",
+            state_index=2,
+            unit="angstrom",
+            energy_unit="hartree",
+            rhf_config=rhf_cfg,
+            backend="cpu",
+            track_state=True,
+        )
+        term_met = CISForceTerm(
+            mol.symbols,
+            "def2-svp",
+            state_index=2,
+            unit="angstrom",
+            energy_unit="hartree",
+            rhf_config=rhf_cfg,
+            backend="metal",
+            track_state=True,
+        )
+        for step_xyz in (xyz0, xyz1):
+            e_c, f_c = term_cpu.energy_forces(mx.array(step_xyz, dtype=mx.float64))
+            eri_calls.clear()
+            cis_calls.clear()
+            e_m, f_m = term_met.energy_forces(mx.array(step_xyz, dtype=mx.float64))
+            assert eri_calls == ["fp32", "fp64"]
+            assert [b for b, _, _ in cis_calls] == ["metal", "cpu"]
+            assert float(np.asarray(e_m)) == pytest.approx(
+                float(np.asarray(e_c)), rel=0.0, abs=1e-8
+            )
+            np.testing.assert_allclose(
+                np.asarray(f_m), np.asarray(f_c), rtol=0.0, atol=1e-8
+            )
+
+        # (d) Caller-supplied or explicitly requested FP32 inputs fail closed with ValueError.
+        with pytest.raises(ValueError, match="eri_precision='fp64'"):
+            run_ri_cis_gradient(
+                mol,
+                "def2-svp",
+                state_index=2,
+                rhf_config=rhf_cfg,
+                eri_precision="fp32",
+                backend="metal",
+            )
+        with pytest.raises(ValueError, match="eri_precision='fp64'"):
+            run_ri_cis_gradient(
+                mol,
+                "def2-svp",
+                state_index=2,
+                rhf_config=rhf_cfg,
+                grad_config=RIMP2GradientConfig(eri_precision="fp32"),
+                backend="metal",
+            )
+
+        bas = load_basis(mol, "def2-svp")
+        ints_f64 = build_ri_integrals(mol, bas)
+        ints_f32 = replace(
+            ints_f64,
+            b_tensor=np.ascontiguousarray(
+                ints_f64.b_tensor.astype(np.float32), dtype=np.float64
+            ),
+            eri_precision="fp32",
+        )
+        with pytest.raises(ValueError, match="eri_precision='fp64'"):
+            run_ri_cis_gradient(
+                mol,
+                bas,
+                integrals=ints_f32,
+                state_index=2,
+                rhf_config=rhf_cfg,
+                backend="metal",
+            )
+
+        rhf_supplied = run_rhf(replace(ints_f32, eri_schwarz_tol=1e-12), config=rhf_cfg)
+        with pytest.raises(ValueError, match="eri_precision='fp64'"):
+            run_ri_cis_gradient(
+                mol,
+                bas,
+                rhf_result=rhf_supplied,
+                state_index=2,
+                backend="metal",
+            )
+
+        rhf_supplied_mlx = replace(run_rhf(ints_f64, config=rhf_cfg), backend_used="mlx_fp32")
+        with pytest.raises(ValueError, match="eri_precision='fp64'"):
+            run_ri_cis_gradient(
+                mol,
+                bas,
+                integrals=ints_f64,
+                rhf_result=rhf_supplied_mlx,
+                state_index=2,
+                backend="metal",
+            )
+
+        rhf_cfg_fp32 = replace(rhf_cfg, backend="mlx_fp32")
+        for prec_opt in (None, "fp64"):
+            with pytest.raises(ValueError, match="eri_precision='fp64'"):
+                run_ri_cis_gradient(
+                    mol,
+                    "def2-svp",
+                    state_index=2,
+                    rhf_config=rhf_cfg_fp32,
+                    eri_precision=prec_opt,
+                    backend="metal",
+                )
+
+        term_fp32 = CISForceTerm(
+            mol.symbols,
+            "def2-svp",
+            state_index=2,
+            unit="angstrom",
+            energy_unit="hartree",
+            rhf_config=rhf_cfg,
+            eri_precision="fp32",
+            backend="metal",
+        )
+        with pytest.raises(ValueError, match="eri_precision='fp64'"):
+            term_fp32.energy_forces(mx.array(xyz0, dtype=mx.float64))
+
+
+@pytest.mark.gpu
+def test_metal_ri_cis_closeroot_default_rebuilds_fp64_plain_and_point_charges() -> None:
+    """Verify Metal close-root default route rebuilds float64 plain and MM-embedded forces."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    mol, _ = _rotated_distorted_nh3(trial=1)
+    pc_field = _fibonacci_point_charges(n_charges=120, charge=2.0, radius_bohr=50.0)
+    rhf_cfg = RHFConfig(
+        max_iterations=200,
+        energy_tol=1e-11,
+        density_tol=1e-9,
+        grad_tol=1e-9,
+        backend="cpu",
+    )
+
+    cpu_s1 = run_ri_cis_gradient(
+        mol, "def2-svp", state_index=1, rhf_config=rhf_cfg, backend="cpu"
+    )
+    met_s1 = run_ri_cis_gradient(
+        mol, "def2-svp", state_index=1, rhf_config=rhf_cfg, backend="metal"
+    )
+    np.testing.assert_allclose(met_s1.forces, cpu_s1.forces, rtol=0.0, atol=5e-5)
+
+    cpu_s2 = run_ri_cis_gradient(
+        mol, "def2-svp", state_index=2, rhf_config=rhf_cfg, backend="cpu"
+    )
+    met_s2 = run_ri_cis_gradient(
+        mol, "def2-svp", state_index=2, rhf_config=rhf_cfg, backend="metal"
+    )
+    np.testing.assert_allclose(met_s2.forces, cpu_s2.forces, rtol=0.0, atol=1e-5)
+
+    cpu_s2_pc = run_ri_cis_gradient(
+        mol,
+        "def2-svp",
+        state_index=2,
+        point_charges=pc_field,
+        rhf_config=rhf_cfg,
+        backend="cpu",
+    )
+    met_s2_pc = run_ri_cis_gradient(
+        mol,
+        "def2-svp",
+        state_index=2,
+        point_charges=pc_field,
+        rhf_config=rhf_cfg,
+        backend="metal",
+    )
+    np.testing.assert_allclose(met_s2_pc.forces, cpu_s2_pc.forces, rtol=0.0, atol=1e-5)
+    assert met_s2_pc.mm_forces is not None and cpu_s2_pc.mm_forces is not None
+    np.testing.assert_allclose(met_s2_pc.mm_forces, cpu_s2_pc.mm_forces, rtol=0.0, atol=1e-5)
+
+
+@pytest.mark.gpu
+def test_metal_cis_force_term_closeroot_default_rebuilds_fp64_and_rejects_explicit_fp32(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Metal CISForceTerm rebuilds float64 on close roots and rejects explicit FP32."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    mol, xyz0 = _rotated_distorted_nh3(trial=1)
+    xyz1 = xyz0.copy()
+    xyz1[1, 0] += 1e-3
+    rhf_cfg = RHFConfig(
+        max_iterations=200,
+        energy_tol=1e-11,
+        density_tol=1e-9,
+        grad_tol=1e-9,
+        backend="cpu",
+    )
+
+    term_cpu = CISForceTerm(
+        mol.symbols,
+        "def2-svp",
+        state_index=2,
+        unit="angstrom",
+        energy_unit="hartree",
+        rhf_config=rhf_cfg,
+        backend="cpu",
+        track_state=True,
+    )
+    term_met = CISForceTerm(
+        mol.symbols,
+        "def2-svp",
+        state_index=2,
+        unit="angstrom",
+        energy_unit="hartree",
+        rhf_config=rhf_cfg,
+        backend="metal",
+        track_state=True,
+    )
+    for step_xyz in (xyz0, xyz1):
+        e_c, f_c = term_cpu.energy_forces(step_xyz)
+        e_m, f_m = term_met.energy_forces(step_xyz)
+        assert float(np.asarray(e_m)) == pytest.approx(float(np.asarray(e_c)), rel=0.0, abs=1e-5)
+        np.testing.assert_allclose(np.asarray(f_m), np.asarray(f_c), rtol=0.0, atol=1e-5)
+
+    with pytest.raises(ValueError, match="eri_precision='fp64'"):
+        run_ri_cis_gradient(
+            mol,
+            "def2-svp",
+            state_index=2,
+            rhf_config=rhf_cfg,
+            eri_precision="fp32",
+            backend="metal",
+        )
+
+    term_fp32 = CISForceTerm(
+        mol.symbols,
+        "def2-svp",
+        state_index=2,
+        unit="angstrom",
+        energy_unit="hartree",
+        rhf_config=rhf_cfg,
+        eri_precision="fp32",
+        backend="metal",
+    )
+    with pytest.raises(ValueError, match="eri_precision='fp64'"):
+        term_fp32.energy_forces(xyz0)
+
+    with metal_device(monkeypatch):
+        ints_fp32 = build_ri_integrals(
+            mol, "def2-svp", eri_precision="fp32", eri_backend="metal"
+        )
+    assert ints_fp32.eri_precision == "fp32"
+    with pytest.raises(ValueError, match="eri_precision='fp64'"):
+        run_ri_cis_gradient(
+            mol,
+            "def2-svp",
+            integrals=ints_fp32,
+            state_index=2,
+            rhf_config=rhf_cfg,
+            backend="metal",
+        )
