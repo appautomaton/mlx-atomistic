@@ -150,9 +150,15 @@ def solvers() -> dict[str, Callable[..., object]]:
     ("request_name", "refused"),
     (
         ("singlet", {"tda-singlet", "tddft-singlet"}),
-        ("triplet", {"tda-triplet", "tddft-triplet"}),
+        # The spin-flip kernel is the triplet kernel where the spins balance.
+        ("triplet", {"tda-triplet", "tddft-triplet", "sftda"}),
         ("collinear", {"utda"}),
         ("spin_flip", {"sftda"}),
+        # Every kernel is built from potentials.
+        (
+            "potential",
+            {"tda-singlet", "tddft-singlet", "tda-triplet", "tddft-triplet", "utda", "sftda"},
+        ),
     ),
 )
 def test_unsupported_response_stops_before_setup(
@@ -161,7 +167,7 @@ def test_unsupported_response_stops_before_setup(
     solvers: dict[str, Callable[..., object]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify one missing request stops exactly its solvers, and not by the functional name."""
+    """Verify a missing request stops exactly the solvers that need it, whatever the name."""
 
     _withdraw(monkeypatch, request_name)
     for name in solvers.keys() - refused:
@@ -181,13 +187,18 @@ def test_unsupported_response_stops_before_setup(
                 solvers[name](functional="blyp")
 
 
-def test_unsupported_kernel_stops_before_ao_values(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "withdrawn", (("singlet", "triplet", "collinear", "spin_flip"), ("potential",))
+)
+def test_unsupported_kernel_stops_before_ao_values(
+    withdrawn: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify the public contractions, which build a kernel without a solver."""
 
     basis = load_basis(_h2(), "sto-3g")
     grid = build_molecular_grid(_h2(), level="coarse", n_radial=10, angular_degree=7)
     density = np.eye(2)
-    _withdraw(monkeypatch, "singlet", "triplet", "collinear", "spin_flip")
+    _withdraw(monkeypatch, *withdrawn)
     monkeypatch.setattr(mol_tddft, "prepare_grid_ao_cache", _refuse)
     for call in (
         lambda: build_fxc_contraction_rks(basis, grid, density, density, "blyp"),

@@ -965,6 +965,16 @@ _XC_INPUTS = frozenset({"rho", "sigma", "omega"})
 _XCRequest = Literal["potential", "singlet", "triplet", "collinear", "spin_flip"]
 _XC_REQUESTS: frozenset[_XCRequest] = frozenset(get_args(_XCRequest))
 
+# What the response kernels evaluate to serve a request. The spin-flip kernel uses the triplet
+# kernel where the spins balance.
+_XC_PREREQUISITES: dict[_XCRequest, tuple[_XCRequest, ...]] = {
+    "potential": (),
+    "singlet": ("potential",),
+    "triplet": ("potential",),
+    "collinear": ("potential",),
+    "spin_flip": ("potential", "triplet"),
+}
+
 
 @dataclass(frozen=True)
 class _XCComponent:
@@ -1094,11 +1104,12 @@ def _require_xc_support(
 ) -> tuple[tuple[float, _XCComponent], ...]:
     """Return the active terms of ``spec`` after checking that all of them serve ``request``.
 
-    A functional without semilocal terms, such as Hartree-Fock, supports every request.
+    A term must also support the prerequisites of ``request``. A functional without semilocal
+    terms, such as Hartree-Fock, supports every request.
 
     Raises:
         ValueError: If a term needs an input that the grid code does not provide, or does not
-            support ``request``.
+            support ``request`` or one of its prerequisites.
     """
 
     terms = _xc_terms(spec)
@@ -1111,12 +1122,14 @@ def _require_xc_support(
                 "which the molecular grid code does not provide"
             )
             raise ValueError(msg)
-        if request not in component.supports:
-            msg = (
-                f"the {term} term of functional {spec.name!r} does not support the XC request "
-                f"{request!r}"
-            )
-            raise ValueError(msg)
+        for needed in (request, *_XC_PREREQUISITES[request]):
+            if needed not in component.supports:
+                reason = "" if needed == request else f", which {request!r} needs"
+                msg = (
+                    f"the {term} term of functional {spec.name!r} does not support the XC "
+                    f"request {needed!r}{reason}"
+                )
+                raise ValueError(msg)
     return terms
 
 
