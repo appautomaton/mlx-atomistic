@@ -480,7 +480,7 @@ def _certify_orthogonal_complement(
 ) -> tuple[Literal["found", "certified", "unresolved"], np.ndarray, np.ndarray, int]:
     """Certify the orthogonal complement of converged Ritz vectors ``u_conv``.
 
-    Drives a full-reorthogonalization Lanczos search on
+    Drives a diagonally preconditioned Davidson search on
     ``P_{U_conv^perp} A P_{U_conv^perp}`` seeded by a dense Gaussian vector
     until one of three outcomes occurs: ``"found"`` (a lower Ritz root or
     improved combined Ritz value is discovered), ``"certified"`` (the
@@ -582,7 +582,14 @@ def _certify_orthogonal_complement(
     if steps >= max_steps:
         return "unresolved", empty, empty, steps
 
-    # Preallocate Lanczos complement basis buffers and incremental projection.
+    # The spectrum spans tens of Hartree because of core excitations, so an
+    # unpreconditioned Lanczos search needs hundreds of steps. Dividing the residual
+    # by this positive diagonal reaches the lowest root in tens of steps. The floor
+    # keeps every coordinate in the search.
+    diag_shifted = diag - theta_cut
+    precond = np.maximum(diag_shifted, 1e-3 * max(float(np.max(np.abs(diag_shifted))), 1e-12))
+
+    # Preallocate complement basis buffers and incremental projection.
     max_u = min(rem_dim, max(64, min(256, max_steps + 1)))
     u_buf = np.empty((n_dim, max_u), dtype=np.float64)
     au_buf = np.empty((n_dim, max_u), dtype=np.float64)
@@ -600,7 +607,7 @@ def _certify_orthogonal_complement(
         h_uu_raw[k_u, k_u] = float(np.dot(vec, avec))
         k_u += 1
 
-    # Seed pure Lanczos with a deterministic dense Gaussian vector in U_conv^perp.
+    # Seed the search with a deterministic dense Gaussian vector in U_conv^perp.
     rng = np.random.default_rng(0x5EEDDA71 + probe_round)
     u0 = _orth_single_against(u_conv, u_buf, 0, rng.standard_normal(n_dim))
     if u0 is None:
@@ -664,19 +671,19 @@ def _certify_orthogonal_complement(
         res0_anti = 0.0
         if anti_tol_val is None:
             res0 = float(np.linalg.norm(r0_perp))
-            lanczos_conv = res0 <= cert_tol and (mu0 - res0) >= theta_cut - probe_tol
+            search_conv = res0 <= cert_tol and (mu0 - res0) >= theta_cut - probe_tol
         else:
             r0_orth = r0_perp - u_cur @ (u_cur.T @ r0_perp)
             res0_orth = float(np.linalg.norm(r0_orth))
             res0_anti = float(np.linalg.norm((h_cur - h_sym) @ y0))
-            lanczos_conv = (
+            search_conv = (
                 res0_orth <= cert_tol
                 and res0_anti <= anti_tol_val
                 and (mu0 - (res0_orth + res0_anti)) >= theta_cut - probe_tol
             )
 
         exhausted_space = (not restarted) and (k_u >= rem_dim)
-        if k_u <= 4 or (k_u % 8 == 0) or lanczos_conv or exhausted_space:
+        if k_u <= 4 or (k_u % 8 == 0) or search_conv or exhausted_space:
             comb_hit = _check_combined(u_cur, au_cur, h_cur)
             if comb_hit is not None:
                 return "found", comb_hit[0], comb_hit[1], steps
@@ -686,13 +693,13 @@ def _certify_orthogonal_complement(
                 return "unresolved", empty, empty, steps
             return "certified", empty, empty, steps
 
-        if lanczos_conv:
+        if search_conv:
             return "certified", empty, empty, steps
 
         if steps >= max_steps:
             return "unresolved", empty, empty, steps
 
-        new_u = _orth_single_against(u_conv, u_buf, k_u, r0_perp)
+        new_u = _orth_single_against(u_conv, u_buf, k_u, r0_perp / precond)
         if new_u is None:
             if anti_tol_val is not None and res0_anti > anti_tol_val:
                 return "unresolved", empty, empty, steps

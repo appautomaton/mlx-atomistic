@@ -700,3 +700,55 @@ def test_p1b_open_shell_rejects_swapped_frame_and_embedding_mismatches() -> None
             rtol=0.0,
             atol=1e-10,
         )
+
+
+def _wide_spectrum_operator(n_dim: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return a symmetric matrix with valence and core-like diagonals and its eigenpairs."""
+
+    rng = np.random.default_rng(seed)
+    n_valence = (3 * n_dim) // 4
+    diag = np.concatenate(
+        [rng.uniform(0.3, 3.0, n_valence), rng.uniform(8.0, 20.0, n_dim - n_valence)]
+    )
+    noise = rng.normal(size=(n_dim, n_dim)) / math.sqrt(n_dim)
+    mat = np.diag(diag) + 0.1 * (noise + noise.T)
+    evals, evecs = scipy.linalg.eigh(mat)
+    return mat, evals, evecs
+
+
+def test_davidson_root_check_converges_on_a_wide_spectrum() -> None:
+    """The missed-root check must finish within the default budget and stay cheap.
+
+    Core excitations put diagonals above 10 Ha next to valence roots below 1 Ha.
+    The check once spent its whole step budget there and rejected good roots.
+    """
+
+    mat, evals, _ = _wide_spectrum_operator(900, seed=3)
+    n_matvec = 0
+
+    def matvec(vec: np.ndarray) -> np.ndarray:
+        nonlocal n_matvec
+        n_matvec += 1
+        return mat @ vec
+
+    found, _, converged, _ = davidson_eigensolver(matvec, np.diag(mat).copy(), 4, tol=1e-9)
+    assert converged
+    np.testing.assert_allclose(found, evals[:4], atol=1e-9)
+    assert n_matvec < 150
+
+
+@pytest.mark.parametrize("missing", [0, 2])
+def test_davidson_recovers_a_root_missing_from_the_start_vectors(missing: int) -> None:
+    """Start on exact eigenvectors that skip one low root, then require that root."""
+
+    mat, evals, evecs = _wide_spectrum_operator(400, seed=11)
+    start = np.delete(np.arange(5), missing)
+    found, _, converged, _ = davidson_eigensolver(
+        lambda v: mat @ v,
+        np.diag(mat).copy(),
+        4,
+        tol=1e-9,
+        initial_guess=evecs[:, start],
+    )
+    assert converged
+    np.testing.assert_allclose(found, evals[:4], atol=1e-9)
