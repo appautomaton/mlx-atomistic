@@ -625,11 +625,12 @@ def eval_ao_on_grid(
             return np.empty((0, n_ao), dtype=np.float64)
         return np.empty((4, 0, n_ao), dtype=np.float64)
 
-    out_val = np.empty((n_pts, n_ao), dtype=np.float64)
     if deriv_order == 1:
-        out_dx = np.empty((n_pts, n_ao), dtype=np.float64)
-        out_dy = np.empty((n_pts, n_ao), dtype=np.float64)
-        out_dz = np.empty((n_pts, n_ao), dtype=np.float64)
+        # Views into the returned array avoid holding a second full copy.
+        out = np.empty((4, n_pts, n_ao), dtype=np.float64)
+        out_val, out_dx, out_dy, out_dz = out
+    else:
+        out = out_val = np.empty((n_pts, n_ao), dtype=np.float64)
 
     col0 = 0
     for sh in basis.shells:
@@ -723,13 +724,11 @@ def eval_ao_on_grid(
             out_dz[:, col0 : col0 + n_func] = rk * d_poly_z_eff + (gk * dz[:, None]) * ang_eff
             col0 += n_func
 
-    if deriv_order == 0:
-        return out_val
-    return np.ascontiguousarray(np.stack((out_val, out_dx, out_dy, out_dz), axis=0))
+    return out
 
 
 def _chunk_size_for_ao(n_ao: int, *, deriv: int, max_chunk: int = _DEFAULT_GRID_CHUNK_SIZE) -> int:
-    """Return a grid batch size keeping AO scratch within ``_GRID_SCRATCH_CAP_BYTES``."""
+    """Return a batch size keeping one AO evaluation within ``_GRID_SCRATCH_CAP_BYTES``."""
 
     n_comp = 4 if deriv == 1 else 1
     # Reserve space for AO evaluation, weighted AO panel, and gradient buffers.
@@ -743,8 +742,10 @@ class GridAOCache:
 
     When the evaluated AO tensor fits within ``cache_budget_bytes`` (default
     ``64 MiB``), chunked read-only AO arrays are materialized once and reused
-    across SCF iterations. Larger grids stream chunks on demand within a
-    ``32 MiB`` scratch cap.
+    across SCF iterations. Larger grids stream chunks on demand, sized so that
+    evaluating one AO batch stays within a ``32 MiB`` scratch cap. The cap does
+    not cover the caller's own work arrays, and a caller that still holds the
+    previous batch, as a plain ``for`` loop does, adds it to the peak.
 
     Attributes:
         basis: Orbital `BasisSet` evaluated on the grid.
@@ -784,8 +785,8 @@ class GridAOCache:
         weights = self.grid.weights
         for g0 in range(0, n_pts, self.chunk_size):
             g1 = min(n_pts, g0 + self.chunk_size)
-            ao_blk = eval_ao_on_grid(self.basis, coords[g0:g1], deriv=self.deriv)
-            yield weights[g0:g1], ao_blk
+            # Yield without a local name so a released batch is freed before the next one.
+            yield weights[g0:g1], eval_ao_on_grid(self.basis, coords[g0:g1], deriv=self.deriv)
 
 
 def prepare_grid_ao_cache(

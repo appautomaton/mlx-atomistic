@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import math
+import tracemalloc
+import weakref
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.qc import _dispatch, mol_grids
 from mlx_atomistic.qc._gto_kernels import compute_overlap_matrix
 from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField, nuclear_mm_repulsion_energy
@@ -625,6 +629,41 @@ def test_open_shell_uks_and_qmmm_point_charge_embedding(
     assert u_li_emb.electronic_embedding_fingerprint != u_li.electronic_embedding_fingerprint
 
 
+def test_eval_ao_on_grid_gradients_stay_within_scratch_cap() -> None:
+    """One AO evaluation fits the scratch cap, and streaming keeps no reference to it."""
+
+    waters = [
+        [x, y + 6.0 * i, z]
+        for i in range(4)
+        for x, y, z in ([0.0, 0.0, 0.0], [0.0, 1.43, 1.11], [0.0, -1.43, 1.11])
+    ]
+    mol = MolecularSystem.from_positions(["O", "H", "H"] * 4, waters, unit="bohr")
+    basis = load_basis(mol, "def2-svp")
+    n_pts = mol_grids._chunk_size_for_ao(basis.n_ao, deriv=1, max_chunk=1 << 30)
+    coords = np.random.default_rng(4).uniform(-6.0, 6.0, size=(n_pts, 3))
+
+    tracemalloc.start()
+    try:
+        ao = eval_ao_on_grid(basis, coords, deriv=1)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert ao.shape == (4, n_pts, basis.n_ao)
+    assert ao.flags.c_contiguous
+    assert peak <= mol_grids._GRID_SCRATCH_CAP_BYTES
+    np.testing.assert_array_equal(ao[0], eval_ao_on_grid(basis, coords, deriv=0))
+
+    grid = build_molecular_grid(_h2o_molecule(), level="coarse", n_radial=12, angular_degree=7)
+    cache = prepare_grid_ao_cache(
+        load_basis(_h2o_molecule(), "sto-3g"), grid, chunk_size=64, cache_budget_bytes=0
+    )
+    batches = cache.iter_batches()
+    _, batch = next(batches)
+    released = weakref.ref(batch)
+    del batch
+    assert released() is None
+
+
 def test_validation_guards_for_grids_xc_and_ks(h2o_coarse_grid: MolecularGrid) -> None:
     """Verify clear ValueError messages for invalid inputs across grids, XC, and KS solvers."""
 
@@ -645,6 +684,52 @@ def test_validation_guards_for_grids_xc_and_ks(h2o_coarse_grid: MolecularGrid) -
 
     with pytest.raises(ValueError, match="even electron count"):
         run_ri_rks(_h_atom(), "def2-svp", functional="pbe", grid_level="coarse")
+
+
+@pytest.mark.parametrize("functional", ["lda", "pbe"])
+def test_explicit_ozaki_reports_cpu_when_no_exact_exchange_runs(
+    functional: str, h2o_coarse_grid: MolecularGrid, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pure functionals run no Ozaki product, so results must not claim that backend."""
+
+    monkeypatch.setattr(
+        _dispatch,
+        "ensure_ozaki_available",
+        lambda **_kwargs: SimpleNamespace(recommended_bytes=8 << 30),
+    )
+    h2o = _h2o_molecule()
+    basis = load_basis(h2o, "sto-3g")
+    ints = build_ri_integrals(h2o, basis)
+    rks = run_rks(
+        ints, basis, h2o_coarse_grid, functional=functional, config=RKSConfig(backend="ozaki")
+    )
+    uks = run_uks(
+        ints,
+        basis,
+        h2o_coarse_grid,
+        functional=functional,
+        spin=0,
+        config=UKSConfig(backend="ozaki"),
+    )
+    for res in (rks, uks):
+        assert res.converged
+        assert res.gemm_info == ()
+        assert res.backend_used == "cpu"
+
+    # An explicit request still fails on a host without Ozaki support.
+    def _unavailable(**_kwargs: object) -> None:
+        raise RuntimeError("no Ozaki host")
+
+    monkeypatch.setattr(_dispatch, "ensure_ozaki_available", _unavailable)
+    for run, config in ((run_rks, RKSConfig), (run_uks, UKSConfig)):
+        with pytest.raises(RuntimeError, match="no Ozaki host"):
+            run(
+                ints,
+                basis,
+                h2o_coarse_grid,
+                functional=functional,
+                config=config(backend="ozaki"),
+            )
 
 
 @pytest.mark.gpu

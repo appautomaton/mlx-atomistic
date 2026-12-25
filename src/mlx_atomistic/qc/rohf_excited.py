@@ -728,7 +728,7 @@ def _transform_b_mo_block_cpu(
             res = (tmp_plu @ c_right).reshape(bp, n_l, n_r)
         else:
             tmp = (b_blk.reshape(bp * n_ao, n_ao) @ c_right).reshape(bp, n_ao, n_r)
-            res = np.einsum("ul,pur->plr", c_left, tmp)
+            res = np.matmul(c_left.T, tmp)
         if same_side:
             res = 0.5 * res + 0.5 * res.transpose(0, 2, 1)
         out[p0:p1] = res

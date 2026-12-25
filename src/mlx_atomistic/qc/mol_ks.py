@@ -1219,7 +1219,8 @@ class RKSResult:
         n_occ: Number of doubly occupied spatial orbitals.
         n_mo: Number of linearly independent molecular orbitals.
         backend_used: Resolved RI J/K backend (``"cpu"``, ``"ozaki"``, or
-            ``"mlx_fp32"``).
+            ``"mlx_fp32"``). An Ozaki request reports ``"cpu"`` when the
+            functional has no exact exchange for it to accelerate.
         grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from RI exchange and Fock
@@ -1386,7 +1387,8 @@ class UKSResult:
         spin_contamination: Difference ``<S^2> - Sz * (Sz + 1)``.
         multiplicity: Effective spin multiplicity ``sqrt(1 + 4 * <S^2>)``.
         backend_used: Resolved RI J/K backend (``"cpu"``, ``"ozaki"``, or
-            ``"mlx_fp32"``).
+            ``"mlx_fp32"``). An Ozaki request reports ``"cpu"`` when the
+            functional has no exact exchange for it to accelerate.
         grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
         gemm_info: Recorded GEMM routing metadata from RI exchange and Fock
@@ -1728,7 +1730,6 @@ def run_rks(
         ozaki_min_dim=cfg.ozaki_min_dim,
         ozaki_min_ops=cfg.ozaki_min_ops,
     )
-    automatic = cfg.backend == "auto"
     if not need_full_k and cfg.backend == "auto":
         resolved_backend: KSResolvedBackend = "cpu"
         p_blk = n_aux
@@ -1925,7 +1926,10 @@ def run_rks(
         vxc_matrix=v_xc,
         n_occ=n_occ,
         n_mo=n_mo,
-        backend_used="cpu" if automatic and not gemm_infos else resolved_backend,
+        # Pure functionals build no exchange, so an Ozaki request runs no Ozaki product.
+        backend_used=(
+            "cpu" if resolved_backend == "ozaki" and not gemm_infos else resolved_backend
+        ),
         grid_backend_used=resolved_grid_backend,
         gemm_info=tuple(gemm_infos),
         max_diis_error=max_err,
@@ -2173,7 +2177,6 @@ def run_uks(
         ozaki_min_dim=cfg.ozaki_min_dim,
         ozaki_min_ops=cfg.ozaki_min_ops,
     )
-    automatic = cfg.backend == "auto"
     if not need_full_k and cfg.backend == "auto":
         resolved_backend: KSResolvedBackend = "cpu"
         p_blk_a, p_blk_b = n_aux, n_aux
@@ -2559,7 +2562,10 @@ def run_uks(
         s_squared=s_squared,
         spin_contamination=spin_contamination,
         multiplicity=multiplicity,
-        backend_used="cpu" if automatic and not gemm_infos else resolved_backend,
+        # Pure functionals build no exchange, so an Ozaki request runs no Ozaki product.
+        backend_used=(
+            "cpu" if resolved_backend == "ozaki" and not gemm_infos else resolved_backend
+        ),
         grid_backend_used=resolved_grid_backend,
         gemm_info=tuple(gemm_infos),
         max_diis_error=max_err,

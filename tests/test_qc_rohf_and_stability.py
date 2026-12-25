@@ -816,6 +816,24 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
         analyze_uhf_stability(uhf_h_unconv, ri_h_min)
 
 
+def test_stability_rejects_integrals_from_another_auxiliary_basis() -> None:
+    """The orbital Hessian must use the same fitted repulsion as the SCF energy."""
+
+    h2o = _make_system(_H2O_ANGSTROM, spin=0)
+    ri = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
+    other = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-rifit")
+    rhf = run_rhf(ri, config=_TIGHT_RHF_CFG)
+    uhf = run_uhf(ri, spin=0, config=_TIGHT_UHF_CFG)
+    with pytest.raises(ValueError, match="auxiliary basis"):
+        analyze_rhf_stability(rhf, other)
+    with pytest.raises(ValueError, match="auxiliary basis"):
+        build_rhf_stability_hvp(rhf, other)
+    with pytest.raises(ValueError, match="auxiliary basis"):
+        analyze_uhf_stability(uhf, other)
+    with pytest.raises(ValueError, match="auxiliary basis"):
+        build_uhf_stability_hvp(uhf, other)
+
+
 def test_spin_contamination_gate_passes_clean_and_rejects_contaminated() -> None:
     """Verify spin-purity gate passes pure ROHF and clean UHF and rejects contaminated triplets."""
 
