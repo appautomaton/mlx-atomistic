@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import subprocess
-from pathlib import Path
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -50,9 +51,15 @@ def test_allowlisted_edits_and_new_qc_test_select_candidate_set(repo_tracked) ->
     assert plan.reason == "eligible_qc_allowlist"
     assert "tests/test_qc_new_case.py" in plan.selected_tests
     assert sel.SELECTOR_CONTRACT_TEST in plan.selected_tests
-    assert tuple(sorted(plan.selected_tests)) == plan.selected_tests
-    # 69 baseline candidate files at 934cee8 + this selector test + synthetic new QC test.
-    assert len(plan.selected_tests) == 71
+    # Every tracked file with one of these names must be selected once, however many there are.
+    names = ("test_qc_*.py", "test_*mlmm*.py", "test_*ozaki*.py", "test_native_builder*.py")
+    tests = [PurePosixPath(path) for path in modes_with_new]
+    expected = {
+        str(path)
+        for path in tests
+        if str(path.parent) == "tests" and any(fnmatchcase(path.name, name) for name in names)
+    }
+    assert plan.selected_tests == tuple(sorted(expected | sel.REQUIRED_CROSSING_TESTS))
 
 
 @pytest.mark.parametrize(

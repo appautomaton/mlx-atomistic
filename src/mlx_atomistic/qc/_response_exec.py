@@ -21,6 +21,11 @@ __all__ = [
 
 _DEFAULT_RESPONSE_WORKSPACE_BYTES: int = 64 << 20
 _DEFAULT_METAL_RESPONSE_WORKSPACE_BYTES: int = 512 << 20
+# AO matrices that live at the same time besides the slabs. One matrix: the result, a stage, the
+# symmetrized input and a contiguous copy. A spin pair: two results, a stage, two symmetrized
+# inputs and their sum.
+_FIXED_AO: int = 4
+_FIXED_AO_SPIN_PAIR: int = 6
 _DEFAULT_METAL_SLAB_CAP_BYTES: int = 64 << 20
 _DEFAULT_METAL_CACHE_CAP_BYTES: int = 64 << 20
 # Allowance for Metal allocation rounding on the MPP exchange route. MLX rounds a buffer up to
@@ -112,6 +117,24 @@ def _validate_ao_perturbation(matrix_ao: object, n_ao: int, name: str) -> np.nda
     return arr
 
 
+def _symmetrize_into(buf: np.ndarray, arr: np.ndarray) -> np.ndarray:
+    np.copyto(buf, arr, casting="unsafe")
+    buf += arr.T
+    buf *= 0.5
+    return buf
+
+
+def cpu_response_budget(n_ao: int, cap_bytes: int, *, spin_pair: bool = False) -> int:
+    """Return ``cap_bytes``, raised if it cannot hold one auxiliary slice of any RI tensor.
+
+    `RICPUResponseExecutor` refuses such a cap. Callers that must also run a very large basis
+    raise it here. One slice needs at most three AO matrices next to the fixed ones.
+    """
+
+    fixed = _FIXED_AO_SPIN_PAIR if spin_pair else _FIXED_AO
+    return max(cap_bytes, 8 * ((fixed + 3) * n_ao * n_ao + 1))
+
+
 @dataclass(frozen=True)
 class ResponseTelemetry:
     """Memory and slab-traversal counters for scoped RI response executors.
@@ -146,7 +169,7 @@ class RICPUResponseExecutor:
     ``workspace_budget_bytes``, and reuses one lazily allocated scratch pool
     across repeated calls. Each ``apply`` call traverses ``b_scf`` at most once
     for combined ``(J, K)`` and accumulates directly into a single output
-    matrix.
+    matrix. ``spin_pair=True`` reserves memory for ``apply_spin_pair``.
     """
 
     def __init__(
@@ -155,6 +178,7 @@ class RICPUResponseExecutor:
         b_lr: np.ndarray | None = None,
         *,
         workspace_budget_bytes: int = _DEFAULT_RESPONSE_WORKSPACE_BYTES,
+        spin_pair: bool = False,
     ) -> None:
         budget = _require_positive_int(workspace_budget_bytes, "workspace_budget_bytes")
         scf_arr, n_aux, n_ao, scf_native, scf_ao_sym = _inspect_ri_tensor(b_scf, "b_scf")
@@ -172,18 +196,17 @@ class RICPUResponseExecutor:
 
         ao_mat_bytes = 8 * n_ao * n_ao
         if n_aux == 0 and n_aux_lr == 0:
-            if budget < ao_mat_bytes:
+            out_bytes = (2 if spin_pair else 1) * ao_mat_bytes
+            if budget < out_bytes:
                 msg = (
                     f"workspace_budget_bytes ({budget}) is below minimum output matrix size "
-                    f"({ao_mat_bytes} bytes) for n_ao={n_ao}"
+                    f"({out_bytes} bytes) for n_ao={n_ao}"
                 )
                 raise ValueError(msg)
             scf_slab_size = 0
             lr_slab_size = 0
         else:
-            # Reserve 4 * (8 * n_ao^2) for simultaneously live AO matrices:
-            # returned out_ao + _stage_ao + _m_sym_buf + optional _m_gen_buf.
-            fixed_ao_bytes = 4 * ao_mat_bytes
+            fixed_ao_bytes = (_FIXED_AO_SPIN_PAIR if spin_pair else _FIXED_AO) * ao_mat_bytes
             all_ao_sym = (scf_ao_sym or n_aux == 0) and (lr_ao_sym or n_aux_lr == 0)
             exch_words_per_p = 1 if all_ao_sym else 2
             needs_stream_repack = (n_aux > 0 and not scf_native) or (
@@ -217,12 +240,15 @@ class RICPUResponseExecutor:
         self._scf_slab_size = scf_slab_size
         self._lr_slab_size = lr_slab_size
         self._max_slab_size = max(scf_slab_size, lr_slab_size)
+        self._spin_pair = spin_pair
         self._closed = False
 
         self._owned_persistent_bytes = 0
         self._peak_live_bytes = 0
         self._m_sym_buf: np.ndarray | None = None
         self._m_gen_buf: np.ndarray | None = None
+        self._m_beta_buf: np.ndarray | None = None
+        self._m_total_buf: np.ndarray | None = None
         self._stage_ao: np.ndarray | None = None
         self._v_buf: np.ndarray | None = None
         self._work_bm_flat: np.ndarray | None = None
@@ -273,22 +299,30 @@ class RICPUResponseExecutor:
             backend_used="cpu",
         )
 
-    def close(self) -> None:
-        """Release all borrowed views and owned scratch buffers deterministically."""
+    def release_scratch(self) -> None:
+        """Free the scratch buffers and keep the checked tensors for later calls.
 
-        if self._closed:
-            return
-        self._closed = True
-        self._b_scf = None
-        self._b_lr = None
+        Use it before other large allocations. The next ``apply`` allocates its buffers again.
+        """
+
         self._m_sym_buf = None
         self._m_gen_buf = None
+        self._m_beta_buf = None
+        self._m_total_buf = None
         self._stage_ao = None
         self._v_buf = None
         self._work_bm_flat = None
         self._work_bmt_flat = None
         self._slab_repack_buf = None
         self._owned_persistent_bytes = 0
+
+    def close(self) -> None:
+        """Release all borrowed views and owned scratch buffers deterministically."""
+
+        self._closed = True
+        self._b_scf = None
+        self._b_lr = None
+        self.release_scratch()
 
     def __enter__(self) -> RICPUResponseExecutor:
         if self._closed:
@@ -324,11 +358,7 @@ class RICPUResponseExecutor:
     def _prepare_m_sym(self, arr: np.ndarray, *, out_bytes: int) -> np.ndarray:
         if self._m_sym_buf is None:
             self._m_sym_buf = self._alloc_owned((self._n_ao, self._n_ao), out_bytes=out_bytes)
-        buf = self._m_sym_buf
-        np.copyto(buf, arr, casting="unsafe")
-        buf += arr.T
-        buf *= 0.5
-        return buf
+        return _symmetrize_into(self._m_sym_buf, arr)
 
     def _prepare_m_general(self, arr: np.ndarray, *, out_bytes: int) -> np.ndarray:
         if arr.dtype == np.float64 and arr.flags.c_contiguous:
@@ -337,6 +367,25 @@ class RICPUResponseExecutor:
             self._m_gen_buf = self._alloc_owned((self._n_ao, self._n_ao), out_bytes=out_bytes)
         np.copyto(self._m_gen_buf, arr, casting="unsafe")
         return self._m_gen_buf
+
+    def _ensure_coulomb(self, *, out_bytes: int) -> np.ndarray:
+        if self._v_buf is None:
+            self._v_buf = self._alloc_owned(max(1, self._scf_slab_size), out_bytes=out_bytes)
+            if "coulomb" not in self._allocated_channels:
+                self._allocated_channels.append("coulomb")
+        return self._v_buf
+
+    def _ensure_exchange(
+        self, *, needs_transpose: bool, out_bytes: int
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        slab_elems = max(1, self._max_slab_size) * self._n_ao * self._n_ao
+        if self._work_bm_flat is None:
+            self._work_bm_flat = self._alloc_owned(slab_elems, out_bytes=out_bytes)
+            if "exchange" not in self._allocated_channels:
+                self._allocated_channels.append("exchange")
+        if needs_transpose and self._work_bmt_flat is None:
+            self._work_bmt_flat = self._alloc_owned(slab_elems, out_bytes=out_bytes)
+        return self._work_bm_flat, self._work_bmt_flat
 
     def _get_slab(self, *, is_lr: bool, p0: int, p1: int, out_bytes: int) -> np.ndarray:
         src = self._b_lr if is_lr else self._b_scf
@@ -461,24 +510,14 @@ class RICPUResponseExecutor:
 
         if need_j:
             stage_ao = self._ensure_stage_ao(out_bytes=out_bytes)
-            if self._v_buf is None:
-                self._v_buf = self._alloc_owned(max(1, self._scf_slab_size), out_bytes=out_bytes)
-                if "coulomb" not in self._allocated_channels:
-                    self._allocated_channels.append("coulomb")
-            v_buf = self._v_buf
+            v_buf = self._ensure_coulomb(out_bytes=out_bytes)
 
         if need_k or need_klr:
             stage_ao = self._ensure_stage_ao(out_bytes=out_bytes)
-            slab_elems = max(1, self._max_slab_size) * self._n_ao * self._n_ao
-            if self._work_bm_flat is None:
-                self._work_bm_flat = self._alloc_owned(slab_elems, out_bytes=out_bytes)
-                if "exchange" not in self._allocated_channels:
-                    self._allocated_channels.append("exchange")
             need_tr = (need_k and not self._scf_ao_sym) or (need_klr and not self._lr_ao_sym)
-            if need_tr and self._work_bmt_flat is None:
-                self._work_bmt_flat = self._alloc_owned(slab_elems, out_bytes=out_bytes)
-            work_bm_flat = self._work_bm_flat
-            work_bmt_flat = self._work_bmt_flat
+            work_bm_flat, work_bmt_flat = self._ensure_exchange(
+                needs_transpose=need_tr, out_bytes=out_bytes
+            )
 
         if need_j or need_k:
             assert stage_ao is not None
@@ -542,6 +581,88 @@ class RICPUResponseExecutor:
             out_ao += stage_ao
             out_ao *= 0.5
         return out_ao
+
+    def apply_spin_pair(
+        self, matrix_a: np.ndarray, matrix_b: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return ``J(Ma + Mb) - K(Ma)`` and ``J(Ma + Mb) - K(Mb)`` in one RI traversal.
+
+        Both inputs and both results are symmetrized. The RI slices must be symmetric, as
+        `RIIntegrals` stores them. Open the executor with ``spin_pair=True``. Non-finite
+        entries are not refused here. They reach the result, so an iterative solver can react
+        to them.
+        """
+
+        if self._closed:
+            msg = "cannot call apply_spin_pair() on a closed RICPUResponseExecutor"
+            raise RuntimeError(msg)
+        if not self._spin_pair:
+            msg = "open RICPUResponseExecutor with spin_pair=True to call apply_spin_pair()"
+            raise ValueError(msg)
+        n_ao = self._n_ao
+        for name, matrix in (("matrix_a", matrix_a), ("matrix_b", matrix_b)):
+            if matrix.shape != (n_ao, n_ao):
+                msg = f"{name} must have shape {(n_ao, n_ao)}, got {matrix.shape}"
+                raise ValueError(msg)
+
+        if self._m_gen_buf is not None:
+            # Only ``apply`` uses this copy, and the spin-pair budget has no room for it.
+            self._owned_persistent_bytes -= int(self._m_gen_buf.nbytes)
+            self._m_gen_buf = None
+        out_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+        out_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+        out_bytes = 2 * int(out_a.nbytes)
+        self._peak_live_bytes = max(self._peak_live_bytes, self._owned_persistent_bytes + out_bytes)
+        self._action_count += 1
+        has_a, has_b = bool(np.any(matrix_a)), bool(np.any(matrix_b))
+        if self._n_aux == 0 or not (has_a or has_b):
+            return out_a, out_b
+
+        spins: list[tuple[np.ndarray, np.ndarray]] = []
+        if has_a:
+            spins.append((self._prepare_m_sym(matrix_a, out_bytes=out_bytes), out_a))
+        if has_b:
+            if self._m_beta_buf is None:
+                self._m_beta_buf = self._alloc_owned((n_ao, n_ao), out_bytes=out_bytes)
+            spins.append((_symmetrize_into(self._m_beta_buf, matrix_b), out_b))
+        m_total = spins[0][0]
+        if len(spins) == 2:
+            if self._m_total_buf is None:
+                self._m_total_buf = self._alloc_owned((n_ao, n_ao), out_bytes=out_bytes)
+            m_total = np.add(spins[0][0], spins[1][0], out=self._m_total_buf)
+        stage_ao = self._ensure_stage_ao(out_bytes=out_bytes)
+        v_buf = self._ensure_coulomb(out_bytes=out_bytes)
+        work_bm_flat, work_bmt_flat = self._ensure_exchange(
+            needs_transpose=not self._scf_ao_sym, out_bytes=out_bytes
+        )
+
+        for p0 in range(0, self._n_aux, self._scf_slab_size):
+            p1 = min(self._n_aux, p0 + self._scf_slab_size)
+            b_blk = self._get_slab(is_lr=False, p0=p0, p1=p1, out_bytes=out_bytes)
+            self._scf_slab_visits += 1
+            b_2d = b_blk.reshape(p1 - p0, n_ao * n_ao)
+            v_view = np.dot(b_2d, m_total.ravel(), out=v_buf[: p1 - p0])
+            np.dot(v_view, b_2d, out=stage_ao.ravel())
+            out_a += stage_ao
+            out_b += stage_ao
+            self._j_contractions += 1
+            for m_spin, out_spin in spins:
+                self._contract_exchange_slab(
+                    b_blk,
+                    m_spin,
+                    -1.0,
+                    out_spin,
+                    stage_ao,
+                    work_bm_flat,
+                    work_bmt_flat,
+                    b_ao_sym=self._scf_ao_sym,
+                    is_lr=False,
+                )
+        for out in (out_a, out_b):
+            np.copyto(stage_ao, out.T)
+            out += stage_ao
+            out *= 0.5
+        return out_a, out_b
 
 
 def _exchange_uses_mpp(n_ao: int) -> bool:
