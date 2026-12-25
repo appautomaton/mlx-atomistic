@@ -65,3 +65,57 @@ np.savez(
 )
 '
 ```
+
+## `mvenus_q0_7pnn.json`
+
+Structure record of the mVenus chromophore region Q0: residue `CR2` A66 of PDB
+entry [7PNN](https://doi.org/10.2210/pdb7PNN/pdb) (Y. Bloch and S. N. Savvides)
+with one link hydrogen at each peptide cut (31 atoms, charge -1, singlet, 136
+electrons). It holds inputs only and no reference energy. PDB data files are
+[CC0 1.0](https://www.wwpdb.org/about/usage-policies).
+
+- **Coordinates**: `source`. The 29 atoms are deposited positions in their
+  original order, with serial numbers and names. The cleaned input of the MD
+  preparation has the same coordinates under slightly different names. The
+  hydrogens come from the refined model at ideal bond lengths, so they are not
+  measured positions.
+- **Link hydrogens**: `project-derived`. They replace `LEU` A65 `C` and `LEU`
+  A67 `N`, on the cut bond at 1.01 Angstrom from nitrogen and 1.09 Angstrom from
+  carbon, the rule of `extract_nested_qm_regions`. `strip_covalent_active_region`
+  scales the bond instead and gives other positions.
+- **Boundary groups**: the caps leave `CA1-NH2` and `CA3-CHO` where the protein
+  has two amides. That is fine for comparing codes. Excited states of this amine
+  and aldehyde would not belong to the protein.
+- **Phenolate**: `project-derived` hypothesis. The deposited model has a phenol
+  (C-O 1.363 Angstrom). Its hydrogen is removed and nothing is relaxed, so the
+  geometry serves to compare codes and not to predict spectra or forces.
+- **Environment**: none. The MM charges of the MD system go with its minimized
+  coordinates, and earlier Q0 energies came from an MD snapshot. Neither matches
+  this geometry.
+- **Frozen core**: 19 orbitals, for later correlated or excited-state
+  comparisons. The all-electron RHF energy does not use them.
+
+Compare atom, electron and basis counts and the nuclear repulsion with PySCF:
+
+```bash
+uv run python scripts/prepare_mvenus_q0_reference.py compare
+```
+
+Adding `--solve` runs density-fitted RHF/def2-SVP with `def2-svp-jkfit` in both
+codes. The three-index tensor of Q0 takes 1.4 GB and this package holds several
+copies, so allow about 6 GB (estimated from a 27-atom fragment). That run has not
+been done yet. The solver route is tested on water. Total energies must agree
+within 1e-8 Hartree and occupied orbital energies within 1e-6. Neither code
+checks whether its SCF solution is stable.
+
+Regenerate the record from the two source files, whose SHA-256 the script checks.
+They are local inputs of the primary checkout, so pass full paths from a managed
+worktree. The opt-in `--run-data` test finds them through
+`MLX_ATOMISTIC_MVENUS_INPUTS`.
+
+```bash
+uv run python scripts/prepare_mvenus_q0_reference.py prepare \
+  --deposited results/mvenus/inputs/7PNN.pdb \
+  --clean results/mvenus/inputs/7PNN_clean_anionic.pdb \
+  --output tests/fixtures/qc/mvenus_q0_7pnn.json
+```
