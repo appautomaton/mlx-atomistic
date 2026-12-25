@@ -805,6 +805,24 @@ def test_logm_coupling_is_the_smallest_rotation_for_any_column_signs() -> None:
     assert float(np.linalg.norm(t_pi)) == pytest.approx(math.sqrt(2.0) * math.acos(-1.0 / 3.0))
 
 
+@pytest.mark.parametrize("degrees", [(90.0, 20.0, 90.0), (88.0, 40.0, 80.0)])
+def test_logm_sign_search_improves_on_the_positive_diagonal_choice(
+    degrees: tuple[float, float, float],
+) -> None:
+    """Strongly mixed chains need the pair-flip search, not only its starting signs."""
+
+    gen = np.zeros((4, 4))
+    gen[[0, 1, 2], [1, 2, 3]] = np.radians(degrees)
+    overlap = scipy.linalg.expm(gen.T - gen)
+    all_signs = np.array(list(itertools.product((1.0, -1.0), repeat=4)))
+    choices = overlap[None, :, :] * all_signs[:, None, :]
+    angles = np.angle(np.linalg.eigvals(choices[np.linalg.det(choices) > 0.0]))
+    smallest = math.sqrt(float(np.min(np.sum(angles * angles, axis=1))))
+    for signs in all_signs:
+        t_mat = compute_time_derivative_nac(overlap * signs, 1.0)
+        assert float(np.linalg.norm(t_mat)) == pytest.approx(smallest, abs=1e-10)
+
+
 def test_real_orthogonal_logm_is_exact_up_to_pi() -> None:
     from mlx_atomistic.qc.nonadiabatic import _real_orthogonal_logm
 

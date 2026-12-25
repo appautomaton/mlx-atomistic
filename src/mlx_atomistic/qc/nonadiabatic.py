@@ -277,6 +277,8 @@ def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
     continuous path over a short step, and it does not depend on the input signs.
     Starting from the choice closest to the identity, pairs of columns are flipped
     while that shrinks the rotation. Ties, such as an exact swap, keep the signs.
+    This descent is not exhaustive. For many strongly mixed states it can stop at a
+    rotation a fraction of a percent larger than the smallest one.
     """
 
     diag = np.diag(u_orth)
@@ -486,10 +488,11 @@ def compute_time_derivative_nac(
     truncation or intruder-state loss.
 
     The ``"logm"`` scheme treats column signs of ``overlap_step`` as arbitrary
-    phases and returns the smallest rotation that any choice of signs allows, so
+    phases and searches for the choice that gives the smallest rotation, so
     ``expm(T * dt_au)`` can differ from the orthogonalized overlap by column
-    signs. An exact swap has two equally small rotations that differ only in the
-    sign of the coupling. The ``"hst"`` scheme uses the signs as given and expects
+    signs. For many strongly mixed states the result can be a fraction of a percent
+    above the minimum. An exact swap has two equally small rotations that differ
+    only in the sign of the coupling. The ``"hst"`` scheme uses the signs as given and expects
     a phase-aligned overlap.
 
     Args:
