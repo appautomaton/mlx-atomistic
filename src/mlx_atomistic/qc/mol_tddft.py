@@ -42,6 +42,8 @@ from mlx_atomistic.qc.mol_ks import (
 from mlx_atomistic.qc.mol_xc import (
     FunctionalSpec,
     GridBackend,
+    _require_xc_support,
+    _XCRequest,
     eval_xc_rks,
     eval_xc_uks,
     resolve_functional,
@@ -1428,6 +1430,7 @@ class _RKSGridKernel:
         grid_backend: GridBackend = "cpu",
         density_floor: float = _DEFAULT_DENSITY_FLOOR,
     ) -> None:
+        _require_xc_support(spec, "singlet" if is_singlet else "triplet")
         self.basis = basis
         self.grid = grid
         self.n_ao = basis.n_ao
@@ -1576,6 +1579,7 @@ class _UKSGridKernel:
         grid_backend: GridBackend = "cpu",
         density_floor: float = _DEFAULT_DENSITY_FLOOR,
     ) -> None:
+        _require_xc_support(spec, "collinear")
         self.basis = basis
         self.grid = grid
         self.n_ao = basis.n_ao
@@ -1831,6 +1835,7 @@ class _SFGridKernel:
         grid_backend: GridBackend = "cpu",
         density_floor: float = _DEFAULT_DENSITY_FLOOR,
     ) -> None:
+        _require_xc_support(spec, "spin_flip")
         self.basis = basis
         self.grid = grid
         self.n_ao = basis.n_ao
@@ -2411,15 +2416,18 @@ def _inherit_ks_options(
     grid: MolecularGrid | None,
     density_floor: float | None,
     name: str,
+    request: _XCRequest,
 ) -> tuple[FunctionalSpec, MolecularGrid | None, float]:
-    """Fill omitted options with those of the SCF.
+    """Fill omitted options with those of the SCF, and check the functional for ``request``.
 
-    The grid stays ``None`` if it has to be built from ``result.grid_level``.
+    The grid stays ``None`` if it has to be built from ``result.grid_level``. An unsupported
+    functional is refused here, before a solver builds a grid or integrals.
     """
 
     model = result.ks_model
     if model is None:
         spec = resolve_functional(result.functional if functional is None else functional)
+        _require_xc_support(spec, request)
         return spec, grid, _DEFAULT_DENSITY_FLOOR if density_floor is None else density_floor
     if result.functional != model.functional.name or (
         model.grid_fingerprint is not None
@@ -2432,6 +2440,7 @@ def _inherit_ks_options(
         )
         raise ValueError(msg)
     spec = model.functional if functional is None else resolve_functional(functional)
+    _require_xc_support(spec, request)
     if density_floor is None:
         density_floor = model.density_floor
     return (
@@ -3559,7 +3568,7 @@ def run_ri_tda(
         raise ValueError(msg)
 
     spec, response_grid, floor = _inherit_ks_options(
-        rks_result, functional, grid, density_floor, "rks_result"
+        rks_result, functional, grid, density_floor, "rks_result", spin_norm
     )
     orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
@@ -3841,7 +3850,7 @@ def run_ri_tddft(
         raise ValueError(msg)
 
     spec, response_grid, floor = _inherit_ks_options(
-        rks_result, functional, grid, density_floor, "rks_result"
+        rks_result, functional, grid, density_floor, "rks_result", spin_norm
     )
     orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
@@ -4190,7 +4199,7 @@ def run_ri_utda(
         raise ValueError(msg)
 
     spec, response_grid, floor = _inherit_ks_options(
-        uks_result, functional, grid, density_floor, "uks_result"
+        uks_result, functional, grid, density_floor, "uks_result", "collinear"
     )
     orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,
@@ -4709,7 +4718,7 @@ def run_ri_sftda(
         raise ValueError(msg)
 
     spec, response_grid, floor = _inherit_ks_options(
-        uks_result, functional, grid, density_floor, "uks_result"
+        uks_result, functional, grid, density_floor, "uks_result", "spin_flip"
     )
     orb_basis, basis_name, scf_aux, mol_grid = _resolve_basis_and_grid(
         system,

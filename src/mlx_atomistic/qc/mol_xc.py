@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
 import mlx.core as mx
 import numpy as np
@@ -950,9 +950,20 @@ _SigmaDerivatives = tuple[np.ndarray | None, np.ndarray | None, np.ndarray | Non
 _XC_INPUTS = frozenset({"rho", "sigma", "omega"})
 
 # What a caller can ask of a functional.
+#
 # "potential": the energy density and all of its first derivatives, by both spin densities and
-# by the three gradient products, at any two spin densities.
-_XCRequest = Literal["potential"]
+#     by the three gradient products, at any two spin densities. The formulas return it.
+# "singlet", "triplet": how the potential of a closed shell changes if both spin densities change
+#     equally or oppositely. Each is a derivative along one direction, not the full tensor.
+# "collinear": every second derivative by the two spin densities and three gradient products, at
+#     any two spin densities.
+# "spin_flip": the difference between the potentials of the two spins, divided by the spin
+#     density. It is no second derivative. Where the spins balance, its limit is "triplet".
+#
+# The response kernels get all but the first from finite differences or quotients of the
+# potential. Third derivatives are no request, because the RI-TDA gradient takes those itself.
+_XCRequest = Literal["potential", "singlet", "triplet", "collinear", "spin_flip"]
+_XC_REQUESTS: frozenset[_XCRequest] = frozenset(get_args(_XCRequest))
 
 
 @dataclass(frozen=True)
@@ -969,7 +980,8 @@ class _XCComponent:
         inputs: Quantities that the formula depends on.
         couples_spins: Whether the formula takes both spins at once. Otherwise it takes one,
             and the term is the sum over the two spins.
-        supports: Requests that the formula can serve.
+        supports: Requests that the term can serve. A term must name each response request,
+            since none of them follows from another.
     """
 
     weight_field: str
@@ -1006,16 +1018,64 @@ class _XCComponent:
 
 # Terms are summed in this order, which fixes the rounding of the result.
 _XC_COMPONENTS: tuple[_XCComponent, ...] = (
-    _XCComponent("slater_x_weight", _slater_x_spin, ("rho",), couples_spins=False),
-    _XCComponent("pbe_x_weight", _pbe_x_spin, ("rho", "sigma"), couples_spins=False),
-    _XCComponent("b88_x_weight", _b88_x_spin, ("rho", "sigma"), couples_spins=False),
     _XCComponent(
-        "sr_b88_x_weight", _sr_b88_x_spin, ("rho", "sigma", "omega"), couples_spins=False
+        "slater_x_weight",
+        _slater_x_spin,
+        ("rho",),
+        couples_spins=False,
+        supports=_XC_REQUESTS,
     ),
-    _XCComponent("vwn5_c_weight", _vwn5_c_uks, ("rho",), couples_spins=True),
-    _XCComponent("pw92_c_weight", _pw92_c_uks, ("rho",), couples_spins=True),
-    _XCComponent("pbe_c_weight", _pbe_c_uks, ("rho", "sigma"), couples_spins=True),
-    _XCComponent("lyp_c_weight", _lyp_c_uks, ("rho", "sigma"), couples_spins=True),
+    _XCComponent(
+        "pbe_x_weight",
+        _pbe_x_spin,
+        ("rho", "sigma"),
+        couples_spins=False,
+        supports=_XC_REQUESTS,
+    ),
+    _XCComponent(
+        "b88_x_weight",
+        _b88_x_spin,
+        ("rho", "sigma"),
+        couples_spins=False,
+        supports=_XC_REQUESTS,
+    ),
+    _XCComponent(
+        "sr_b88_x_weight",
+        _sr_b88_x_spin,
+        ("rho", "sigma", "omega"),
+        couples_spins=False,
+        supports=_XC_REQUESTS,
+    ),
+    _XCComponent(
+        "vwn5_c_weight",
+        _vwn5_c_uks,
+        ("rho",),
+        couples_spins=True,
+        supports=_XC_REQUESTS,
+    ),
+    _XCComponent(
+        "pw92_c_weight",
+        _pw92_c_uks,
+        ("rho",),
+        couples_spins=True,
+        supports=_XC_REQUESTS,
+    ),
+    # Its potential diverges where one of the two spin densities vanishes. The solvers that this
+    # affects check their own results for it.
+    _XCComponent(
+        "pbe_c_weight",
+        _pbe_c_uks,
+        ("rho", "sigma"),
+        couples_spins=True,
+        supports=_XC_REQUESTS,
+    ),
+    _XCComponent(
+        "lyp_c_weight",
+        _lyp_c_uks,
+        ("rho", "sigma"),
+        couples_spins=True,
+        supports=_XC_REQUESTS,
+    ),
 )
 
 
@@ -1052,7 +1112,10 @@ def _require_xc_support(
             )
             raise ValueError(msg)
         if request not in component.supports:
-            msg = f"the {term} term of functional {spec.name!r} does not support {request!r}"
+            msg = (
+                f"the {term} term of functional {spec.name!r} does not support the XC request "
+                f"{request!r}"
+            )
             raise ValueError(msg)
     return terms
 
