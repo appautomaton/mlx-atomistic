@@ -55,9 +55,13 @@ class _Case:
         return cls(backend="cpu", density_floor=density_floor)
 
     def scf(
-        self, functional: str | FunctionalSpec, *, density_floor: float = 1e-15
+        self,
+        functional: str | FunctionalSpec,
+        *,
+        density_floor: float = 1e-15,
+        grid: MolecularGrid | None = None,
     ) -> RKSResult | UKSResult:
-        args = (self.integrals, self.basis, self.grid)
+        args = (self.integrals, self.basis, self.grid if grid is None else grid)
         config = self.config(density_floor)
         if self.is_closed:
             return run_rks(*args, functional=functional, config=config)
@@ -191,6 +195,29 @@ def test_omitted_grid_is_the_scf_grid(case: _Case) -> None:
     np.testing.assert_allclose(near, omitted, rtol=0.0, atol=1e-6)
     with pytest.raises(ValueError, match="max Fock residual"):
         case.gradient(scf, grid=replace(case.grid, weights=1.01 * case.grid.weights))
+
+
+def test_grid_points_must_keep_their_atoms(case: _Case) -> None:
+    """Verify swapped owners are refused, which change the gradient but not the Fock matrix."""
+
+    scf = case.scf("lda")
+    owners = case.grid.atom_indices.copy()
+    owners[case.grid.atom_indices == 0] = 1
+    owners[case.grid.atom_indices == 1] = 0
+    swapped = replace(case.grid, atom_indices=owners)
+    assert case.scf("lda", grid=swapped).total_energy == scf.total_energy
+    # The SCF grid itself is not needed to notice.
+    for result in (scf, replace(scf, ks_model=scf.ks_model.without_grid())):
+        with pytest.raises(ValueError, match="assigns points to other atoms"):
+            case.gradient(result, grid=swapped)
+
+    # Rounded coordinates move the points and keep their owners.
+    positions = case.system.positions_bohr.astype(np.float32).astype(np.float64)
+    rounded = _small_grid(replace(case.system, positions_bohr=positions))
+    assert not np.array_equal(rounded.coords_bohr, case.grid.coords_bohr)
+    near, messages = case.gradient(scf, grid=rounded)
+    assert len(messages) == 1 and "points and weights that" in messages[0]
+    np.testing.assert_allclose(near, case.gradient(scf)[0], rtol=0.0, atol=1e-6)
 
 
 def test_standard_grid_is_rebuilt(case: _Case) -> None:
