@@ -1170,3 +1170,21 @@ def test_ks_gradient_metal_backend_parity() -> None:
         oh, "def2-svp", functional="pbe0", grid_level="coarse", backend="metal"
     )
     assert float(np.max(np.abs(u_gpu.gradient - u_cpu.gradient))) < 1e-4
+
+
+def test_ks_force_term_inherits_omitted_settings_from_config() -> None:
+    """Verify omitted functional and grid level come from the config, explicit ones win."""
+
+    symbols = _bent_h2o().symbols
+    rks_cfg = RKSConfig(functional="b3lyp", grid_level="coarse")
+    uks_cfg = UKSConfig(functional="b3lyp", grid_level="coarse")
+    for options in ({"rks_config": rks_cfg}, {"uks_config": uks_cfg, "unrestricted": True}):
+        inherited = KSForceTerm(symbols, "sto-3g", **options)
+        assert (inherited.functional.name, inherited.grid_level) == ("b3lyp", "coarse")
+        explicit = KSForceTerm(
+            symbols, "sto-3g", functional="blyp", grid_level="fine", **options
+        )
+        assert (explicit.functional.name, explicit.grid_level) == ("blyp", "fine")
+
+    default = KSForceTerm(symbols, "sto-3g")
+    assert (default.functional.name, default.grid_level) == ("pbe", "medium")

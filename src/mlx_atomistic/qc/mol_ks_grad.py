@@ -3571,9 +3571,9 @@ class KSForceTerm:
         symbols_or_numbers: Sequence[str | int | np.integer],
         basis: str,
         *,
-        functional: str | FunctionalSpec = "pbe",
+        functional: str | FunctionalSpec | None = None,
         aux_basis: str | None = None,
-        grid_level: GridLevel = "medium",
+        grid_level: GridLevel | None = None,
         charge: int = 0,
         spin: int = 0,
         unrestricted: bool | None = None,
@@ -3600,11 +3600,15 @@ class KSForceTerm:
                 ``"def2-svp"``).
             functional: Canonical functional name (``"lda"``, ``"pbe"``,
                 ``"blyp"``, ``"pbe0"``, ``"b3lyp"``, ``"cam-b3lyp"``, ``"hf"``)
-                or `FunctionalSpec`. Defaults to ``"pbe"``.
+                or `FunctionalSpec`. When omitted, taken from ``rks_config`` or
+                ``uks_config``, or ``"pbe"`` without one. An explicit value
+                overrides the config.
             aux_basis: Optional SCF auxiliary basis name. Uses the bundled
                 default ``jkfit`` pairing when omitted.
             grid_level: Becke quadrature grid level (``"coarse"``,
-                ``"medium"``, or ``"fine"``). Defaults to ``"medium"``.
+                ``"medium"``, or ``"fine"``). When omitted, taken from
+                ``rks_config`` or ``uks_config``, or ``"medium"`` without one.
+                An explicit value overrides the config.
             charge: Net molecular charge. Defaults to ``0``.
             spin: Spin excess ``N_alpha - N_beta >= 0``. Defaults to ``0``.
             unrestricted: Whether to run spin-unrestricted UKS. Defaults to
@@ -3648,10 +3652,6 @@ class KSForceTerm:
         if aux_basis is not None and not isinstance(aux_basis, str):
             msg = f"aux_basis must be a basis name string or None, got {type(aux_basis).__name__}"
             raise ValueError(msg)
-        spec = resolve_functional(functional)
-        if not isinstance(grid_level, str) or grid_level not in ("coarse", "medium", "fine"):
-            msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {grid_level!r}"
-            raise ValueError(msg)
         if unrestricted is not None and not isinstance(unrestricted, bool):
             msg = f"unrestricted must be a bool or None, got {unrestricted!r}"
             raise ValueError(msg)
@@ -3666,6 +3666,16 @@ class KSForceTerm:
             raise ValueError(msg)
         if uks_config is not None and not isinstance(uks_config, UKSConfig):
             msg = f"uks_config must be a UKSConfig or None, got {type(uks_config).__name__}"
+            raise ValueError(msg)
+        # Passing the config of the other spin treatment is rejected below.
+        ks_config = rks_config if rks_config is not None else uks_config
+        if functional is None:
+            functional = "pbe" if ks_config is None else ks_config.functional
+        if grid_level is None:
+            grid_level = "medium" if ks_config is None else ks_config.grid_level
+        spec = resolve_functional(functional)
+        if not isinstance(grid_level, str) or grid_level not in ("coarse", "medium", "fine"):
+            msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {grid_level!r}"
             raise ValueError(msg)
         if grad_config is not None and not isinstance(
             grad_config, (RKSGradientConfig, UKSGradientConfig)
