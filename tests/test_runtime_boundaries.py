@@ -584,9 +584,13 @@ def test_engine_dependencies_are_not_core_runtime_dependencies():
 def _complete_wheel_members() -> tuple[str, ...]:
     source = ROOT / "src"
     members = {
-        file.relative_to(source).as_posix()
+        rel.as_posix()
         for file in (source / "mlx_atomistic").rglob("*")
-        if file.is_file() and file.suffix != ".pyc"
+        if file.is_file()
+        and (rel := file.relative_to(source))
+        and "__pycache__" not in rel.parts
+        and not any(part.startswith(".") for part in rel.parts)
+        and file.suffix not in {".pyc", ".pyo"}
     }
     members.update(
         f"mlx_atomistic-0.0.1.dist-info/{name}"

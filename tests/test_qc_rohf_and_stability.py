@@ -24,6 +24,7 @@ from mlx_atomistic.qc import (
     UHFConfig,
     UHFResult,
     build_ri_integrals,
+    default_aux_basis,
     nuclear_mm_repulsion_energy,
     run_rhf,
     run_ri_rhf,
@@ -116,6 +117,12 @@ def _h2o_cation() -> MolecularSystem:
     )
 
 
+def _nh2() -> MolecularSystem:
+    return _make_system(
+        [("N", (0.0, 0.0, 0.0)), ("H", (0.8, 0.6, 0.0)), ("H", (-0.8, 0.6, 0.0))], spin=1
+    )
+
+
 @dataclass(frozen=True)
 class _RIInputKey:
     atomic_numbers: tuple[int, ...]
@@ -123,7 +130,7 @@ class _RIInputKey:
     charge: int
     spin: int
     basis: str
-    aux_basis: str | None
+    aux_basis: str
 
 
 def _ri_input_key(
@@ -132,48 +139,42 @@ def _ri_input_key(
     *,
     aux_basis: str | None = None,
 ) -> _RIInputKey:
+    resolved_aux = default_aux_basis(basis, role="jkfit") if aux_basis is None else aux_basis
     return _RIInputKey(
         atomic_numbers=system.atomic_numbers,
         positions_bohr=np.ascontiguousarray(system.positions_bohr, dtype=np.float64).tobytes(),
         charge=system.charge,
         spin=system.spin,
         basis=basis,
-        aux_basis=aux_basis,
+        aux_basis=resolved_aux,
     )
 
 
 _REUSABLE_RI_INPUTS: frozenset[_RIInputKey] = frozenset(
-    _ri_input_key(system, basis, aux_basis=aux_basis)
-    for system, basis, aux_basis in (
-        (_make_system(_OH_ANGSTROM, spin=1), "sto-3g", "def2-svp-jkfit"),
-        (_make_system(_OH_ANGSTROM, spin=1), "sto-3g", None),
-        (_make_system(_H2O_ANGSTROM, spin=0), "sto-3g", "def2-svp-jkfit"),
-        (_make_system(_H2O_ANGSTROM, spin=0), "def2-svp", "def2-svp-jkfit"),
+    _ri_input_key(system, basis, aux_basis="def2-svp-jkfit")
+    for system, basis in (
+        (_make_system(_OH_ANGSTROM, spin=1), "sto-3g"),
+        (_make_system(_H2O_ANGSTROM, spin=0), "sto-3g"),
+        (_make_system(_H2O_ANGSTROM, spin=0), "def2-svp"),
         (
             _make_system([("H", (0.0, 0.0, 0.0)), ("Cl", (0.0, 0.0, 8.0))], charge=-1, spin=1),
             "sto-3g",
-            "def2-svp-jkfit",
         ),
         (
             _make_system([("F", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 1.95))], charge=-1, spin=1),
             "sto-3g",
-            "def2-svp-jkfit",
         ),
         (
             _make_system([("H", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 8.0))], charge=-1, spin=1),
             "def2-svp",
-            "def2-svp-jkfit",
         ),
-        (_make_system(_O2_ANGSTROM, spin=2), "sto-3g", "def2-svp-jkfit"),
-        (_make_system([("H", (0.0, 0.0, 0.0))], spin=1), "sto-3g", "def2-svp-jkfit"),
-        (_make_system([("H", (0.0, 0.0, 0.0))], spin=1), "def2-svp", "def2-svp-jkfit"),
-        (_h2o_cation(), "def2-svp", "def2-svp-jkfit"),
-        (
-            _make_system([("H", (0.0, 0.0, 0.0)), ("H", (0.0, 0.0, 0.74))], spin=0),
-            "sto-3g",
-            "def2-svp-jkfit",
-        ),
-        (_make_system([("He", (0.0, 0.0, 0.0))], spin=0), "sto-3g", "def2-svp-jkfit"),
+        (_make_system(_O2_ANGSTROM, spin=2), "sto-3g"),
+        (_make_system([("H", (0.0, 0.0, 0.0))], spin=1), "sto-3g"),
+        (_make_system([("H", (0.0, 0.0, 0.0))], spin=1), "def2-svp"),
+        (_h2o_cation(), "def2-svp"),
+        (_nh2(), "sto-3g"),
+        (_make_system([("H", (0.0, 0.0, 0.0)), ("H", (0.0, 0.0, 0.74))], spin=0), "sto-3g"),
+        (_make_system([("He", (0.0, 0.0, 0.0))], spin=0), "sto-3g"),
     )
 )
 
@@ -1429,8 +1430,8 @@ def test_rohf_confirms_fp32_states_in_float64(monkeypatch: pytest.MonkeyPatch) -
 def test_rohf_fp32_checks_count_as_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that the float64 checks stay within max_iterations, also when a retry follows."""
 
-    _emulate_fp32_route(monkeypatch)
     _, ri = _ion_pair("Cl", "sto-3g")
+    _emulate_fp32_route(monkeypatch)
     for max_iterations in (2, 3, 4):
         config = ROHFConfig(backend="mlx_fp32", max_iterations=max_iterations, grad_tol=1e-6)
         result = run_rohf(ri, spin=1, config=config)
@@ -1553,12 +1554,6 @@ def test_rohf_dispatch_ignores_the_deprecated_thresholds(monkeypatch: pytest.Mon
     assert seen == [(1e-10, 1e-8, 1e-7)]
 
 
-def _nh2() -> MolecularSystem:
-    return _make_system(
-        [("N", (0.0, 0.0, 0.0)), ("H", (0.8, 0.6, 0.0)), ("H", (-0.8, 0.6, 0.0))], spin=1
-    )
-
-
 def _n2_triplet() -> MolecularSystem:
     return _make_system([("N", (0.0, 0.0, 0.0)), ("N", (0.0, 0.0, 1.25))], spin=2)
 
@@ -1668,7 +1663,7 @@ def test_rohf_follow_without_iterations_left_reports_the_saddle_point() -> None:
 def test_rohf_saddle_point_warning_names_the_line_that_called_run_ri_rohf() -> None:
     """Verify the warning does not point into the library."""
 
-    start = _saddle_point(build_ri_integrals(_nh2(), "sto-3g"), 1).mo_coefficients
+    start = _saddle_point(_shared_ri_integrals(_nh2(), "sto-3g"), 1).mo_coefficients
     config = ROHFConfig(backend="cpu", grad_tol=1e-6)
     with pytest.warns(RuntimeWarning, match="saddle point") as record:
         run_ri_rohf(_nh2(), "sto-3g", config=config, initial_mo_coefficients=start)
