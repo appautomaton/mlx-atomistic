@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import replace
 
 import mlx.core as mx
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+import mlx_atomistic.qc.rohf as _rohf_mod
 import mlx_atomistic.qc.stability as _stability_mod
 from mlx_atomistic.qc import (
     MolecularSystem,
@@ -24,6 +26,11 @@ from mlx_atomistic.qc import (
     run_ri_rhf,
     run_ri_uhf,
     run_uhf,
+)
+from mlx_atomistic.qc._rohf_newton import (
+    build_rohf_hessian_product,
+    rotation_matrix,
+    rotation_pairs,
 )
 from mlx_atomistic.qc.rohf import ROHFConfig, ROHFResult, run_ri_rohf, run_rohf
 from mlx_atomistic.qc.stability import (
@@ -53,8 +60,6 @@ _TIGHT_UHF_CFG = UHFConfig(
 )
 _TIGHT_ROHF_CFG = ROHFConfig(
     max_iterations=200,
-    energy_tol=1e-13,
-    density_tol=1e-11,
     grad_tol=1e-11,
     backend="cpu",
 )
@@ -889,6 +894,239 @@ def test_spin_contamination_gate_passes_clean_and_rejects_contaminated() -> None
         evaluate_spin_contamination_gate(unphysical_triplet)
 
 
+def _ion_pair(halogen: str, basis: str) -> tuple[MolecularSystem, RIIntegrals]:
+    """Return a hydrogen atom 8 Angstrom from a halide anion."""
+
+    system = MolecularSystem.from_positions(
+        ["H", halogen], [[0.0, 0.0, 0.0], [0.0, 0.0, 8.0]], charge=-1, spin=1, unit="angstrom"
+    )
+    return system, build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
+
+
+def _rotated(c_mo: np.ndarray, n_closed: int, n_alpha: int, size: float) -> np.ndarray:
+    """Return orbitals rotated by a fixed random step of norm ``size``."""
+
+    pairs = rotation_pairs(c_mo.shape[1], n_closed, n_alpha)
+    step = np.random.default_rng(5).standard_normal(pairs[0].size)
+    generator = rotation_matrix(size * step / np.linalg.norm(step), pairs, c_mo.shape[1])
+    return c_mo @ scipy.linalg.expm(generator)
+
+
+def _assert_result_describes_one_state(result: ROHFResult, integrals: RIIntegrals) -> None:
+    """Rebuild the energy, densities and gradient from the returned orbitals."""
+
+    c_mo = result.mo_coefficients
+    rebuilt = _rohf_mod._build_spin_focks_and_energy_cpu(
+        integrals.kinetic + integrals.nuclear,
+        integrals.b_tensor,
+        integrals.b_tensor.reshape(integrals.n_aux, -1),
+        c_mo[:, : result.n_alpha] @ c_mo[:, : result.n_alpha].T,
+        c_mo[:, : result.n_beta] @ c_mo[:, : result.n_beta].T,
+        c_mo[:, : result.n_alpha],
+        c_mo[:, : result.n_beta],
+        integrals.nuclear_repulsion_energy,
+        is_closed_shell=result.n_open == 0,
+    )
+    assert abs(rebuilt[3] - result.total_energy) < 1e-10
+    np.testing.assert_allclose(rebuilt[0], result.fock_alpha, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(rebuilt[1], result.fock_beta, rtol=0.0, atol=1e-10)
+    f_eff = c_mo.T @ result.effective_fock @ c_mo
+    occ = (np.arange(result.n_mo) < result.n_alpha).astype(float)
+    occ += np.arange(result.n_mo) < result.n_beta
+    u_orth = scipy.linalg.sqrtm(result.overlap_matrix).real @ c_mo
+    gradient = u_orth @ (f_eff * occ[None, :] - occ[:, None] * f_eff) @ u_orth.T
+    # The largest entry depends on the orthonormal basis, but the norm does not.
+    assert result.max_diis_error <= np.linalg.norm(gradient) + 1e-10
+    assert np.linalg.norm(gradient) <= result.n_mo * result.max_diis_error + 1e-10
+
+
+@pytest.mark.parametrize(
+    ("halogen", "basis"), [("F", "def2-svp"), ("Cl", "sto-3g"), ("Cl", "def2-svp")]
+)
+def test_rohf_converges_minima_with_overlapping_levels(halogen: str, basis: str) -> None:
+    """Verify H next to a halide, whose open level lies below a closed one at the minimum."""
+
+    system, ri = _ion_pair(halogen, basis)
+    rohf = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
+    assert rohf.converged
+    assert rohf.orbital_energies[rohf.n_closed] < rohf.orbital_energies[rohf.n_closed - 1]
+    _assert_result_describes_one_state(rohf, ri)
+    # This state has no spin contamination, so UHF is an independent reference.
+    uhf = run_uhf(ri, spin=1, config=_TIGHT_UHF_CFG)
+    assert uhf.converged and abs(uhf.s_squared - 0.75) < 1e-9
+    assert abs(rohf.total_energy - uhf.total_energy) < 1e-9
+    assert system.n_electrons == rohf.n_alpha + rohf.n_beta
+
+    # Rounding errors of this size stop DIIS, and the minimizer has to finish the run.
+    for size in (1e-5, 1e-2):
+        start = _rotated(rohf.mo_coefficients, rohf.n_closed, rohf.n_alpha, size)
+        again = run_rohf(
+            ri, spin=1, config=ROHFConfig(backend="cpu"), initial_mo_coefficients=start
+        )
+        assert again.converged
+        assert abs(again.total_energy - rohf.total_energy) < 1e-9
+
+
+def test_unconverged_rohf_result_describes_one_state() -> None:
+    """Verify energy, Fock matrices and orbitals agree when the iterations run out."""
+
+    _, ri = _ion_pair("F", "def2-svp")
+    for max_iterations in (1, 10, 32):
+        config = ROHFConfig(backend="cpu", max_iterations=max_iterations)
+        rohf = run_rohf(ri, spin=1, config=config)
+        assert not rohf.converged and rohf.iterations == max_iterations
+        _assert_result_describes_one_state(rohf, ri)
+
+
+@pytest.mark.parametrize(
+    ("symbols", "distance", "charge", "spin", "shift", "damping", "energy"),
+    [
+        (["H", "F"], 8.0, -1, 1, 0.0, 0.0, -98.145373),
+        (["F", "F"], 1.95, -1, 1, 0.3, 0.2, None),
+        (["O", "O"], 1.208, 0, 2, 0.3, 0.2, -147.632259),
+    ],
+)
+def test_rohf_retry_leaves_saddle_points(
+    symbols: list[str],
+    distance: float,
+    charge: int,
+    spin: int,
+    shift: float,
+    damping: float,
+    energy: float | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify a stationary state with overlapping levels triggers one retry for a lower one."""
+
+    system = MolecularSystem.from_positions(
+        symbols, [[0.0, 0.0, 0.0], [0.0, 0.0, distance]], charge=charge, spin=spin, unit="angstrom"
+    )
+    ri = build_ri_integrals(system, "sto-3g", aux_basis="def2-svp-jkfit")
+    config = ROHFConfig(backend="cpu", level_shift=shift, damping=damping)
+    result = run_rohf(ri, spin=spin, config=config)
+    assert result.converged
+    _assert_result_describes_one_state(result, ri)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_rohf_mod, "_is_order_ascending", lambda *_: True)
+        saddle = run_rohf(ri, spin=spin, config=config)
+    assert saddle.converged
+    assert result.total_energy < saddle.total_energy - 0.06
+    if energy is not None:
+        assert abs(result.total_energy - energy) < 1e-5
+
+    # A stationary state from the caller is kept, even a saddle point. The input checks allow
+    # a normalization error of 1e-8, which must not reach the result.
+    start = (1.0 + 4e-9) * saddle.mo_coefficients
+    kept = run_rohf(ri, spin=spin, config=config, initial_mo_coefficients=start)
+    assert kept.converged and kept.iterations == 1
+    assert abs(kept.total_energy - saddle.total_energy) < 1e-11
+    np.testing.assert_allclose(kept.density_alpha, saddle.density_alpha, rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(kept.density_beta, saddle.density_beta, rtol=0.0, atol=1e-11)
+
+
+def test_rohf_retry_keeps_the_saved_state_unless_the_new_one_is_clearly_lower(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the choice between two stationary states, and a retry that finds the same one."""
+
+    _, ri = _ion_pair("Cl", "sto-3g")
+    choices = []
+    choose = _rohf_mod._lower_stationary_state
+
+    def record(saved, retried, **options):
+        choices.append((saved, retried, choose(saved, retried, **options)))
+        return choices[-1][2]
+
+    monkeypatch.setattr(_rohf_mod, "_lower_stationary_state", record)
+    result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
+    ((saved, retried, chosen),) = choices
+    assert chosen is saved and retried is not saved
+    assert result.converged and result.total_energy == saved.e_tot
+    # The same state comes back after two more Fock builds, and there is no second retry.
+    assert 1 < result.iterations < 10
+
+    def pick(energy_change: float, max_err: float = 1e-9, backend: str = "cpu"):
+        candidate = replace(saved, e_tot=saved.e_tot + energy_change, max_err=max_err)
+        return choose(saved, candidate, grad_tol=1e-8, backend=backend) is candidate
+
+    assert pick(-1e-6)
+    assert not pick(-1e-9)
+    assert not pick(1e-6)
+    assert not pick(-1.0, max_err=1e-7)
+    # One FP32 rounding unit of the electronic energy is 5.5e-5 Ha here.
+    assert not pick(-1e-5, backend="mlx_fp32")
+    assert pick(-1e-4, backend="mlx_fp32")
+
+
+def test_rohf_retry_keeps_the_saved_state_when_iterations_run_out() -> None:
+    """Verify a retry that cannot finish does not discard the stationary state."""
+
+    _, ri = _ion_pair("Cl", "sto-3g")
+    rohf = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", max_iterations=2))
+    assert rohf.converged and rohf.iterations == 2
+    _assert_result_describes_one_state(rohf, ri)
+
+
+@pytest.mark.parametrize(
+    ("atoms", "spin"), [(_OH_ANGSTROM, 1), (_O2_ANGSTROM, 2), (_H2O_ANGSTROM, 0)]
+)
+def test_rohf_minimizer_alone_and_its_hessian(
+    atoms: list, spin: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify the Hessian product at displaced orbitals and a run that uses almost no DIIS."""
+
+    ri = build_ri_integrals(_make_system(atoms, spin=spin), "sto-3g", aux_basis="def2-svp-jkfit")
+    points = []
+    minimize = _rohf_mod.minimize_rohf_energy
+
+    def record(evaluate, u_orth, *args, **options):
+        points.append((evaluate, evaluate(u_orth)))
+        return minimize(evaluate, u_orth, *args, **options)
+
+    monkeypatch.setattr(_rohf_mod, "_MAX_DIIS_ITERATIONS", 1)
+    monkeypatch.setattr(_rohf_mod, "minimize_rohf_energy", record)
+    result = run_rohf(ri, spin=spin, config=_TIGHT_ROHF_CFG)
+    monkeypatch.undo()
+    _assert_rohf_stationarity_and_invariants(result, ri)
+    diis = run_rohf(ri, spin=spin, config=_TIGHT_ROHF_CFG)
+    assert abs(result.total_energy - diis.total_energy) < 1e-10
+
+    ((evaluate, point),) = points
+    assert np.max(np.abs(point.gradient)) > 1e-2
+    n_mo = result.n_mo
+    pairs = rotation_pairs(n_mo, result.n_closed, result.n_alpha)
+    product = build_rohf_hessian_product(point, ri.b_tensor, result.n_closed, result.n_alpha)
+    x, y = np.random.default_rng(3).standard_normal((2, pairs[0].size))
+    x, y = x / np.linalg.norm(x), y / np.linalg.norm(y)
+    assert abs(float(y @ product(x)) - float(x @ product(y))) < 1e-12
+
+    def energy(t: float) -> float:
+        return evaluate(point.u_orth @ scipy.linalg.expm(rotation_matrix(t * x, pairs, n_mo))).e_tot
+
+    h = 0.02
+    e_1, e_2 = energy(h) + energy(-h), energy(2.0 * h) + energy(-2.0 * h)
+    second = (16.0 * e_1 - e_2 - 30.0 * point.e_tot) / (12.0 * h * h)
+    assert abs(float(x @ product(x)) - second) < 1e-5
+    first = (8.0 * (energy(h) - energy(-h)) - energy(2.0 * h) + energy(-2.0 * h)) / (12.0 * h)
+    assert abs(float(point.gradient[pairs] @ x) - first) < 1e-6
+
+
+def test_rohf_config_deprecates_the_energy_and_density_thresholds() -> None:
+    """Verify ignored thresholds warn once when set, and the defaults do not."""
+
+    with pytest.warns(DeprecationWarning, match="use grad_tol") as record:
+        config = ROHFConfig(energy_tol=1e-6)
+        ri = build_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
+        run_rohf(ri, spin=1, config=config)
+    assert len(record) == 1
+    with pytest.warns(DeprecationWarning, match="use grad_tol"):
+        ROHFConfig(density_tol=1e-6)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        ROHFConfig(grad_tol=1e-6)
+
+
 @pytest.mark.gpu
 def test_rohf_mlx_fp32_metal_dispatch_and_cpu_parity() -> None:
     """Opt-in Metal GPU test verifying ROHF mlx_fp32 dispatch route and CPU float64 parity."""
@@ -905,8 +1143,6 @@ def test_rohf_mlx_fp32_metal_dispatch_and_cpu_parity() -> None:
         spin=1,
         config=ROHFConfig(
             max_iterations=200,
-            energy_tol=1e-9,
-            density_tol=1e-7,
             grad_tol=1e-6,
             backend="mlx_fp32",
         ),
@@ -917,3 +1153,22 @@ def test_rohf_mlx_fp32_metal_dispatch_and_cpu_parity() -> None:
     assert abs(rohf_gpu.total_energy - rohf_cpu.total_energy) <= 1e-5
     assert rohf_gpu.s_squared == 0.75
     assert rohf_gpu.multiplicity == 2
+    # The second-order steps run on the CPU, so FP32 must reach the threshold without them.
+    assert rohf_gpu.iterations <= _rohf_mod._MAX_DIIS_ITERATIONS
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["mlx_fp32", "ozaki"])
+def test_rohf_gpu_backends_reach_the_cpu_state_after_stalls_and_retries(backend: str) -> None:
+    """Verify an ion pair that stalls in DIIS and one that retries, on both GPU routes."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Apple Silicon Metal GPU unavailable")
+
+    for basis in ("def2-svp", "sto-3g"):
+        _, ri = _ion_pair("F", basis)
+        cpu = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu"))
+        config = ROHFConfig(backend=backend, grad_tol=1e-6)  # type: ignore[arg-type]
+        gpu = run_rohf(ri, spin=1, config=config)
+        assert gpu.converged and gpu.backend_used == backend
+        assert gpu.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=2e-5)

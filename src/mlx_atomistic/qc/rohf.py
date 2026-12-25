@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import warnings
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal
 
 import mlx.core as mx
@@ -20,6 +21,7 @@ from mlx_atomistic.qc._backend import (
 )
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import _half_transform_block, plan_exchange
+from mlx_atomistic.qc._rohf_newton import ROHFPoint, minimize_rohf_energy
 from mlx_atomistic.qc._validation import (
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
@@ -56,6 +58,11 @@ _ADAPTIVE_RISE_TOL = 1e-8
 _ADAPTIVE_RESET_TOL = 1e-3
 _ADAPTIVE_DAMPING = 0.35
 _ADAPTIVE_LEVEL_SHIFT = 0.25
+_MAX_DIIS_ITERATIONS = 30
+_ORDER_TOL_HA = 1e-6
+_ENERGY_NOISE_HA = 1e-8
+_DEFAULT_ENERGY_TOL = 1e-10
+_DEFAULT_DENSITY_TOL = 1e-8
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -124,11 +131,13 @@ class ROHFConfig:
     """Configuration for density-fitted restricted open-shell Hartree-Fock SCF.
 
     Attributes:
-        max_iterations: Maximum number of SCF iterations.
-        energy_tol: Total-energy convergence threshold in Hartree.
-        density_tol: Maximum spin-channel RMS density-change threshold.
+        max_iterations: Maximum number of Fock builds. The first 30 belong to
+            the DIIS iterations. Any others are second-order steps.
+        energy_tol: Deprecated and ignored. Convergence depends on ``grad_tol``
+            alone.
+        density_tol: Deprecated and ignored, like ``energy_tol``.
         grad_tol: Maximum absolute orthonormalized orbital-gradient commutator
-            threshold.
+            threshold. This is the only convergence criterion.
         diis_space: Maximum number of effective Fock vectors retained by Pulay
             DIIS. Set to ``0`` to disable DIIS.
         diis_start: First 1-indexed iteration at which DIIS extrapolation is
@@ -149,8 +158,8 @@ class ROHFConfig:
     """
 
     max_iterations: int = 100
-    energy_tol: float = 1e-10
-    density_tol: float = 1e-8
+    energy_tol: float = _DEFAULT_ENERGY_TOL
+    density_tol: float = _DEFAULT_DENSITY_TOL
     grad_tol: float = 1e-8
     diis_space: int = 8
     diis_start: int = 1
@@ -170,6 +179,12 @@ class ROHFConfig:
             raise ValueError(msg)
         energy_tol = _require_pos_float(self.energy_tol, "energy_tol")
         density_tol = _require_pos_float(self.density_tol, "density_tol")
+        if energy_tol != _DEFAULT_ENERGY_TOL or density_tol != _DEFAULT_DENSITY_TOL:
+            warnings.warn(
+                "ROHFConfig.energy_tol and density_tol are deprecated and ignored, use grad_tol",
+                DeprecationWarning,
+                stacklevel=3,
+            )
         grad_tol = _require_pos_float(self.grad_tol, "grad_tol")
         diis_space = _require_nonneg_int(self.diis_space, "diis_space")
         diis_start = _require_nonneg_int(self.diis_start, "diis_start")
@@ -230,8 +245,9 @@ class ROHFResult:
         nuclear_repulsion_energy: Nuclear repulsion energy in Hartree.
         mo_coefficients: Canonical spatial MO coefficients ``(n_ao, n_mo)``
             ordered as closed, open, then virtual orbitals.
-        orbital_energies: Canonical eigenvalues ``(n_mo,)`` from the diagonal
-            of the converged Guest-Saunders effective Fock matrix.
+        orbital_energies: Eigenvalues ``(n_mo,)`` of the closed, open and
+            virtual blocks of the Guest-Saunders effective Fock matrix. They
+            ascend within each block, but not always across blocks.
         fock_alpha: Final unextrapolated alpha AO Fock matrix ``(n_ao, n_ao)``.
         fock_beta: Final unextrapolated beta AO Fock matrix ``(n_ao, n_ao)``.
         effective_fock: Final unextrapolated Roothaan/Guest-Saunders AO
@@ -249,12 +265,14 @@ class ROHFResult:
         s_squared: Exact spin-squared expectation value
             ``0.5 * n_open * (0.5 * n_open + 1.0)``.
         multiplicity: Exact spin multiplicity ``n_open + 1``.
-        converged: Whether all SCF convergence criteria were satisfied.
-        iterations: Number of SCF iterations executed.
+        converged: Whether ``max_diis_error`` is within ``ROHFConfig.grad_tol``.
+            The state is then stationary, but not always a minimum.
+        iterations: Number of Fock builds, including second-order steps.
         max_diis_error: Final maximum absolute orthonormalized orbital-gradient
             commutator entry.
-        backend_used: Resolved execution backend (``"cpu"``, ``"ozaki"``, or
-            ``"mlx_fp32"``).
+        backend_used: Execution backend of the DIIS iterations (``"cpu"``,
+            ``"ozaki"``, or ``"mlx_fp32"``). Second-order steps always run on
+            the CPU in float64.
         gemm_info: Recorded GEMM routing metadata from GPU-dispatched builds.
         geometry_fingerprint: Optional SHA-256 fingerprint of the molecular
             geometry used for SCF.
@@ -761,7 +779,7 @@ def _diagonalize_effective_fock(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Diagonalize the effective Fock matrix with optional subspace level shift."""
 
-    n_ao, n_mo = ortho.shape
+    n_mo = ortho.shape[1]
     f_orth = ortho.T @ f_eff_ao @ ortho
     f_orth = 0.5 * f_orth + 0.5 * f_orth.T
     if level_shift > 0.0 and prev_u_orth is not None:
@@ -782,16 +800,64 @@ def _diagonalize_effective_fock(
 
     eps, u_orth = scipy.linalg.eigh(f_orth_diag, check_finite=False)
     mo_coeff = np.ascontiguousarray(ortho @ u_orth, dtype=np.float64)
+    c_alpha, c_beta, d_alpha, d_beta = _spin_densities(mo_coeff, n_closed, n_alpha)
+    return eps, mo_coeff, u_orth, c_alpha, c_beta, d_alpha, d_beta
+
+
+def _canonicalize_occupation_blocks(
+    f_eff_ao: np.ndarray, mo_coeff: np.ndarray, n_closed: int, n_alpha: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Diagonalize the closed, open and virtual blocks separately.
+
+    Sorting all eigenvalues together could move an orbital to another block, which would
+    change the state.
+    """
+
+    n_mo = mo_coeff.shape[1]
+    f_mo = mo_coeff.T @ f_eff_ao @ mo_coeff
+    eps = np.empty(n_mo, dtype=np.float64)
+    canonical = np.empty_like(mo_coeff)
+    for start, stop in ((0, n_closed), (n_closed, n_alpha), (n_alpha, n_mo)):
+        if stop > start:
+            block = f_mo[start:stop, start:stop]
+            eps[start:stop], vecs = scipy.linalg.eigh(0.5 * (block + block.T), check_finite=False)
+            canonical[:, start:stop] = mo_coeff[:, start:stop] @ vecs
+    return eps, canonical
+
+
+def _is_order_ascending(eps: np.ndarray, n_closed: int, n_alpha: int) -> bool:
+    """Return whether closed, open and virtual levels follow each other without overlap."""
+
+    return all(
+        float(np.max(eps[:cut])) <= float(np.min(eps[cut:])) + _ORDER_TOL_HA
+        for cut in (n_closed, n_alpha)
+        if 0 < cut < eps.size
+    )
+
+
+def _lower_stationary_state(
+    saved: ROHFPoint, retried: ROHFPoint, *, grad_tol: float, backend: ROHFResolvedBackend
+) -> ROHFPoint:
+    """Return ``retried`` if it is stationary and clearly lower, otherwise ``saved``."""
+
+    noise = _ENERGY_NOISE_HA
+    if backend == "mlx_fp32":
+        # Allow for one FP32 rounding unit of the electronic energy.
+        noise = max(noise, float(np.finfo(np.float32).eps) * abs(saved.e_elec))
+    is_lower = retried.max_err <= grad_tol and retried.e_tot < saved.e_tot - noise
+    return retried if is_lower else saved
+
+
+def _spin_densities(
+    mo_coeff: np.ndarray, n_closed: int, n_alpha: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the occupied alpha and beta orbitals and their densities."""
+
     c_alpha = np.ascontiguousarray(mo_coeff[:, :n_alpha], dtype=np.float64)
     c_beta = np.ascontiguousarray(mo_coeff[:, :n_closed], dtype=np.float64)
     d_alpha = c_alpha @ c_alpha.T
-    d_alpha = np.ascontiguousarray(0.5 * d_alpha + 0.5 * d_alpha.T, dtype=np.float64)
-    if n_closed > 0:
-        d_beta = c_beta @ c_beta.T
-        d_beta = np.ascontiguousarray(0.5 * d_beta + 0.5 * d_beta.T, dtype=np.float64)
-    else:
-        d_beta = np.zeros((n_ao, n_ao), dtype=np.float64)
-    return eps, mo_coeff, u_orth, c_alpha, c_beta, d_alpha, d_beta
+    d_beta = c_beta @ c_beta.T
+    return c_alpha, c_beta, 0.5 * d_alpha + 0.5 * d_alpha.T, 0.5 * d_beta + 0.5 * d_beta.T
 
 
 def _validate_initial_mo_coefficients(
@@ -825,6 +891,10 @@ def _validate_initial_mo_coefficients(
             f"subspace (projected orthonormality error {proj_err:.3e} > {_ORTHO_CHECK_TOL:.1e})"
         )
         raise ValueError(msg)
+    # Remove the orthonormality error that the checks allow. A stationary start is returned
+    # without another diagonalization.
+    left, _, right = scipy.linalg.svd(u_orth, check_finite=False)
+    u_orth = np.ascontiguousarray(left @ right, dtype=np.float64)
     c_proj = np.ascontiguousarray(ortho @ u_orth, dtype=np.float64)
     return c_proj, u_orth
 
@@ -842,6 +912,19 @@ def run_rohf(
     each SCF iteration, accelerates convergence with `PulayDIIS` on the exact
     orthonormalized orbital-gradient commutator, and applies adaptive damping
     and subspace level-shifting if the variational energy rises during SCF.
+    After 30 iterations without convergence, a second-order trust-region
+    minimizer continues from the last orbitals. It runs on the CPU in float64
+    for every backend.
+
+    The solver retries once if it reaches a stationary state whose closed, open
+    and virtual effective-Fock levels overlap. It saves that state, continues
+    from the orbitals sorted by level, and returns the new state only if it is
+    also stationary and lower by more than the energy noise. There is no retry
+    when ``initial_mo_coefficients`` are already stationary.
+
+    A converged result is a stationary point of the energy, with or without a
+    retry. It can be a saddle point or a local minimum above the lowest state.
+    This function does not check for either.
 
     Args:
         integrals: Validated `RIIntegrals` container.
@@ -850,7 +933,8 @@ def run_rohf(
         config: Optional `ROHFConfig`. Uses automatic dispatch when omitted.
         initial_mo_coefficients: Optional ``(n_ao, n_mo)`` S-orthonormal
             initial spatial orbital matrix. Uses the core Hamiltonian guess
-            when omitted.
+            when omitted. A stationary state is returned as supplied, apart
+            from rotations within the closed, open and virtual blocks.
 
     Returns:
         Frozen `ROHFResult` with converged energies, canonical spatial
@@ -916,8 +1000,6 @@ def run_rohf(
         has_initial_density=False,
     )
     automatic = cfg.backend == "auto"
-    if automatic:
-        cfg = replace(cfg, backend=backend)
 
     ortho = np.ascontiguousarray(
         s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
@@ -944,43 +1026,59 @@ def run_rohf(
             n_ao,
             n_mo,
         )
-        c_alpha = np.ascontiguousarray(mo_coeff[:, :n_alpha], dtype=np.float64)
-        c_beta = np.ascontiguousarray(mo_coeff[:, :n_closed], dtype=np.float64)
-        d_alpha = np.ascontiguousarray(c_alpha @ c_alpha.T, dtype=np.float64)
-        d_alpha = 0.5 * d_alpha + 0.5 * d_alpha.T
-        if n_closed > 0:
-            d_beta = np.ascontiguousarray(c_beta @ c_beta.T, dtype=np.float64)
-            d_beta = 0.5 * d_beta + 0.5 * d_beta.T
-        else:
-            d_beta = np.zeros((n_ao, n_ao), dtype=np.float64)
+        c_alpha, c_beta, d_alpha, d_beta = _spin_densities(mo_coeff, n_closed, n_alpha)
+
+    def make_point(
+        u_step: np.ndarray,
+        mo_step: np.ndarray,
+        build: tuple[np.ndarray, np.ndarray, float, float],
+        iteration: int,
+    ) -> tuple[ROHFPoint, np.ndarray]:
+        fa, fb, e_el, e_all = build
+        with np.errstate(over="ignore", invalid="ignore"):
+            f_eff, f_eff_mo, grad_orth = _build_roothaan_effective_fock(
+                fa, fb, mo_step, u_step, overlap, n_closed, n_alpha
+            )
+        error = float(np.max(np.abs(grad_orth), initial=0.0))
+        if not all(np.all(np.isfinite(x)) for x in (fa, fb, e_el, e_all, error)):
+            msg = f"RI-ROHF SCF diverged to non-finite values at iteration {iteration}"
+            raise ValueError(msg)
+        occ = np.zeros(n_mo, dtype=np.float64)
+        occ[:n_closed] = 2.0
+        occ[n_closed:n_alpha] = 1.0
+        step_point = ROHFPoint(
+            u_orth=u_step,
+            mo_coeff=mo_step,
+            f_alpha=fa,
+            f_beta=fb,
+            f_eff_ao=f_eff,
+            gradient=2.0 * f_eff_mo * (occ[None, :] - occ[:, None]),
+            max_err=error,
+            e_elec=e_el,
+            e_tot=e_all,
+        )
+        return step_point, grad_orth
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
     prev_e_tot: float | None = None
-    prev_d_alpha: np.ndarray | None = None
-    prev_d_beta: np.ndarray | None = None
     prev_f_eff: np.ndarray | None = None
     adaptive_shift = 0.0
 
     converged = False
     iterations = 0
-    max_err = float("inf")
-    f_alpha = h_core
-    f_beta = h_core
-    f_eff_ao = h_core
-    e_elec = 0.0
-    e_tot = e_nuc
+    saved: ROHFPoint | None = None
 
-    allocator_ctx = bounded_qc_allocator() if cfg.backend != "cpu" else nullcontext()
-    stream_ctx = mx.stream(mx.gpu) if cfg.backend == "mlx_fp32" else nullcontext()
+    allocator_ctx = bounded_qc_allocator() if backend != "cpu" else nullcontext()
+    stream_ctx = mx.stream(mx.gpu) if backend == "mlx_fp32" else nullcontext()
     with allocator_ctx, stream_ctx:
         fp32_builder = (
-            _MetalFP32UHFFockBuilder(b_tensor, overlap) if cfg.backend == "mlx_fp32" else None
+            _MetalFP32UHFFockBuilder(b_tensor, overlap) if backend == "mlx_fp32" else None
         )
         try:
-            for it in range(1, cfg.max_iterations + 1):
+            for it in range(1, min(cfg.max_iterations, _MAX_DIIS_ITERATIONS) + 1):
                 iterations = it
-                if cfg.backend == "cpu":
+                if backend == "cpu":
                     f_alpha, f_beta, e_elec, e_tot = _build_spin_focks_and_energy_cpu(
                         h_core,
                         b_tensor,
@@ -992,7 +1090,7 @@ def run_rohf(
                         e_nuc,
                         is_closed_shell=is_closed_shell,
                     )
-                elif cfg.backend == "ozaki":
+                elif backend == "ozaki":
                     (
                         f_alpha,
                         f_beta,
@@ -1026,94 +1124,33 @@ def run_rohf(
                     )
                     gemm_infos.extend(step_infos)
 
-                if not (
-                    np.all(np.isfinite(f_alpha))
-                    and np.all(np.isfinite(f_beta))
-                    and np.isfinite(e_elec)
-                    and np.isfinite(e_tot)
-                ):
-                    msg = (
-                        f"RI-ROHF Fock matrix or energy diverged to non-finite values "
-                        f"at iteration {it}"
-                    )
-                    raise ValueError(msg)
-
-                f_eff_ao, _, grad_orth = _build_roothaan_effective_fock(
-                    f_alpha,
-                    f_beta,
-                    mo_coeff,
-                    u_orth,
-                    overlap,
-                    n_closed,
-                    n_alpha,
+                point, grad_orth = make_point(
+                    u_orth, mo_coeff, (f_alpha, f_beta, e_elec, e_tot), it
                 )
-                max_err = float(np.max(np.abs(grad_orth))) if grad_orth.size > 0 else 0.0
-                if not np.isfinite(max_err):
-                    msg = (
-                        f"RI-ROHF orbital gradient diverged to non-finite values at iteration {it}"
-                    )
-                    raise ValueError(msg)
-
-                active_shift = max(cfg.level_shift, adaptive_shift)
-
-                if (
-                    it >= 2
-                    and prev_e_tot is not None
-                    and prev_d_alpha is not None
-                    and prev_d_beta is not None
-                ):
-                    delta_e = abs(e_tot - prev_e_tot)
-                    rms_d = max(
-                        float(np.linalg.norm(d_alpha - prev_d_alpha)) / n_ao,
-                        float(np.linalg.norm(d_beta - prev_d_beta)) / n_ao,
+                f_eff_ao = point.f_eff_ao
+                resort = False
+                # The gradient alone decides. The energy error is second order in it.
+                if point.max_err <= cfg.grad_tol:
+                    # Overlapping levels do not rule out a minimum, but they are common at saddle
+                    # points. Save the state, continue once from the sorted levels, and return the
+                    # lower of the two. A stationary state from the caller is always kept.
+                    is_callers_state = it == 1 and initial_mo_coefficients is not None
+                    eps, _ = _canonicalize_occupation_blocks(
+                        f_eff_ao, mo_coeff, n_closed, n_alpha
                     )
                     if (
-                        delta_e <= cfg.energy_tol
-                        and rms_d <= cfg.density_tol
-                        and max_err <= cfg.grad_tol
+                        saved is not None
+                        or is_callers_state
+                        or _is_order_ascending(eps, n_closed, n_alpha)
                     ):
-                        if active_shift > 0.0:
-                            (
-                                _,
-                                mo_u,
-                                u_u,
-                                ca_u,
-                                cb_u,
-                                da_u,
-                                db_u,
-                            ) = _diagonalize_effective_fock(
-                                f_eff_ao,
-                                ortho,
-                                n_closed,
-                                n_alpha,
-                            )
-                            rms_unsh = max(
-                                float(np.linalg.norm(da_u - d_alpha)) / n_ao,
-                                float(np.linalg.norm(db_u - d_beta)) / n_ao,
-                            )
-                            if rms_unsh <= cfg.density_tol:
-                                converged = True
-                                break
-                            if it == cfg.max_iterations:
-                                break
-                            adaptive_shift = 0.0
-                            if diis is not None:
-                                diis = PulayDIIS(max_space=cfg.diis_space)
-                            prev_d_alpha = d_alpha
-                            prev_d_beta = d_beta
-                            prev_f_eff = f_eff_ao
-                            prev_e_tot = e_tot
-                            mo_coeff = mo_u
-                            u_orth = u_u
-                            c_alpha = ca_u
-                            c_beta = cb_u
-                            d_alpha = da_u
-                            d_beta = db_u
-                            continue
                         converged = True
                         break
-
-                if it == cfg.max_iterations and it > 1:
+                    saved = point
+                    resort = True
+                    adaptive_shift = 0.0
+                    if diis is not None:
+                        diis = PulayDIIS(max_space=cfg.diis_space)
+                if it == cfg.max_iterations:
                     break
 
                 # Guard against variational energy rises with safe damping and level shift.
@@ -1129,12 +1166,12 @@ def run_rohf(
 
                 step_shift = max(cfg.level_shift, adaptive_shift)
 
-                if diis is not None and it >= cfg.diis_start:
+                if diis is not None and it >= cfg.diis_start and not resort:
                     f_step = diis.update(f_eff_ao, grad_orth)
                 else:
                     f_step = f_eff_ao
 
-                if step_damping > 0.0 and prev_f_eff is not None:
+                if step_damping > 0.0 and prev_f_eff is not None and not resort:
                     f_step = (1.0 - step_damping) * f_step + step_damping * prev_f_eff
                     f_step = 0.5 * f_step + 0.5 * f_step.T
 
@@ -1151,58 +1188,10 @@ def run_rohf(
                     ortho,
                     n_closed,
                     n_alpha,
-                    level_shift=step_shift,
+                    level_shift=0.0 if resort else step_shift,
                     prev_u_orth=u_orth,
                 )
 
-                # Certify already-stationary 1-step references (such as 1e H or exact starts).
-                if it == 1 and max_err <= cfg.grad_tol:
-                    if step_shift > 0.0:
-                        _, mo_u, u_u, ca_u, cb_u, da_u, db_u = _diagonalize_effective_fock(
-                            f_eff_ao,
-                            ortho,
-                            n_closed,
-                            n_alpha,
-                        )
-                    else:
-                        mo_u, u_u = mo_next, u_next
-                        ca_u, cb_u = ca_next, cb_next
-                        da_u, db_u = da_next, db_next
-                    rms_d1 = max(
-                        float(np.linalg.norm(da_u - d_alpha)) / n_ao,
-                        float(np.linalg.norm(db_u - d_beta)) / n_ao,
-                    )
-                    de1 = abs(
-                        float(np.sum((da_u - d_alpha) * f_alpha))
-                        + float(np.sum((db_u - d_beta) * f_beta))
-                    )
-                    tr_err = max(
-                        abs(float(np.sum(d_alpha * overlap)) - float(n_alpha)),
-                        abs(float(np.sum(d_beta * overlap)) - float(n_beta)),
-                    )
-                    e_floor = max(
-                        cfg.energy_tol,
-                        32.0 * float(np.finfo(np.float64).eps) * (abs(e_elec) + 1.0),
-                    )
-                    if (
-                        rms_d1 <= cfg.density_tol
-                        and de1 <= e_floor
-                        and tr_err <= cfg.density_tol
-                    ):
-                        converged = True
-                        break
-                    if step_shift > 0.0 and rms_d1 > cfg.density_tol:
-                        mo_next, u_next = mo_u, u_u
-                        ca_next, cb_next = ca_u, cb_u
-                        da_next, db_next = da_u, db_u
-                        if diis is not None:
-                            diis = PulayDIIS(max_space=cfg.diis_space)
-
-                if it == cfg.max_iterations:
-                    break
-
-                prev_d_alpha = d_alpha
-                prev_d_beta = d_beta
                 prev_f_eff = f_eff_ao
                 prev_e_tot = e_tot
                 mo_coeff = mo_next
@@ -1215,13 +1204,35 @@ def run_rohf(
             if fp32_builder is not None:
                 fp32_builder.close()
 
-    # Canonicalize orbitals from one unshifted diagonalization of the final effective Fock.
-    eps_final, mo_final, _, _, _, da_final, db_final = _diagonalize_effective_fock(
-        f_eff_ao,
-        ortho,
-        n_closed,
-        n_alpha,
+    if not converged and iterations < cfg.max_iterations:
+
+        def evaluate(u_step: np.ndarray) -> ROHFPoint:
+            mo_step = np.ascontiguousarray(ortho @ u_step, dtype=np.float64)
+            ca, cb, da, db = _spin_densities(mo_step, n_closed, n_alpha)
+            build = _build_spin_focks_and_energy_cpu(
+                h_core, b_tensor, b_flat, da, db, ca, cb, e_nuc, is_closed_shell=is_closed_shell
+            )
+            return make_point(u_step, mo_step, build, iterations + 1)[0]
+
+        point, n_evaluations = minimize_rohf_energy(
+            evaluate,
+            u_orth,
+            b_tensor,
+            n_closed,
+            n_alpha,
+            grad_tol=cfg.grad_tol,
+            max_evaluations=cfg.max_iterations - iterations,
+        )
+        iterations += n_evaluations
+        converged = point.max_err <= cfg.grad_tol
+    if saved is not None:
+        point = _lower_stationary_state(saved, point, grad_tol=cfg.grad_tol, backend=backend)
+        converged = True
+
+    eps_final, mo_final = _canonicalize_occupation_blocks(
+        point.f_eff_ao, point.mo_coeff, n_closed, n_alpha
     )
+    _, _, da_final, db_final = _spin_densities(mo_final, n_closed, n_alpha)
     s_squared = 0.5 * float(n_open) * (0.5 * float(n_open) + 1.0)
     multiplicity = n_open + 1
 
@@ -1245,14 +1256,14 @@ def run_rohf(
     eri_s_tol = getattr(integrals, "eri_schwarz_tol", None)
 
     return ROHFResult(
-        total_energy=e_tot,
-        electronic_energy=e_elec,
+        total_energy=point.e_tot,
+        electronic_energy=point.e_elec,
         nuclear_repulsion_energy=e_nuc,
         mo_coefficients=mo_final,
         orbital_energies=eps_final,
-        fock_alpha=f_alpha,
-        fock_beta=f_beta,
-        effective_fock=f_eff_ao,
+        fock_alpha=point.f_alpha,
+        fock_beta=point.f_beta,
+        effective_fock=point.f_eff_ao,
         density_alpha=da_final,
         density_beta=db_final,
         overlap_matrix=overlap,
@@ -1265,8 +1276,8 @@ def run_rohf(
         multiplicity=multiplicity,
         converged=converged,
         iterations=iterations,
-        max_diis_error=max_err,
-        backend_used="cpu" if automatic and not gemm_infos else cfg.backend,
+        max_diis_error=point.max_err,
+        backend_used="cpu" if automatic and not gemm_infos else backend,
         gemm_info=tuple(gemm_infos),
         geometry_fingerprint=geom_fp,
         basis_fingerprint=basis_fp,
