@@ -176,7 +176,13 @@ _METAL_CACHE_LIMIT_BYTES: int = 64 << 20
 _AUTO_GRID_MIN_N_AO: int = 32
 _AUTO_GRID_MIN_N_GRID: int = 4096
 _GXC_REL_STEP: float = 2e-3
+# Smallest relative perturbation given a stencil. The hyperkernel is quadratic in the
+# perturbation, so skipped points contribute below 1e-300, and 24 * h**2 stays finite.
+_GXC_MIN_REL_SCALE: float = 1e-150
+# A norm error d changes the excitation gradient by about 2 * d in relative terms.
+_AMPLITUDE_NORM_TOL: float = 1e-6
 _FP32_CPKS_TOL_FLOOR: float = 1e-5
+_GMRES_RESTART: int = 20
 _GRID_LEVEL_INT_MAP: dict[int, GridLevel] = {
     1: "coarse",
     2: "medium",
@@ -598,7 +604,7 @@ def _eval_gxc_pointwise(
         r43 = r0_act * np.cbrt(r0_act)
         scale = np.maximum(scale, dg_norm / np.maximum(g0_norm, r43))
 
-    nonzero = scale > 0.0
+    nonzero = scale > _GXC_MIN_REL_SCALE
     if not np.any(nonzero):
         return a_d, b_d, a_p, b_p
 
@@ -1513,7 +1519,12 @@ def _solve_cpks_zvector(
     backend: TDDFTBackend,
     use_fp32: bool,
 ) -> tuple[np.ndarray, bool, int, float]:
-    """Solve the closed-shell CPKS Z-vector equation via preconditioned CG with GMRES fallback."""
+    """Solve the closed-shell CPKS Z-vector equation via preconditioned CG with GMRES fallback.
+
+    CG and the GMRES fallback each take at most ``max_iter`` Krylov steps. With
+    ``use_fp32`` the residual comes from the FP32 response operator, so ``tol`` is
+    raised to ``_FP32_CPKS_TOL_FLOOR * max(1, max|rhs|)``.
+    """
 
     eps_diff = eps_vir[:, None] - eps_occ[None, :]
     if float(np.min(eps_diff)) <= _FROZEN_ACTIVE_GAP_TOL:
@@ -1566,6 +1577,8 @@ def _solve_cpks_zvector(
         rhs_l2 = float(np.linalg.norm(rhs_vec))
         rtol_gmres = min(0.5 * eff_tol / max(1.0, rhs_l2), 1e-12 if not use_fp32 else 1e-6)
         x0 = x_init.ravel() if np.all(np.isfinite(x_init)) else None
+        # SciPy counts restart cycles in maxiter, so cap cycles * restart at max_iter.
+        restart = min(_GMRES_RESTART, max_iter, n_total)
         sol, _ = scipy.sparse.linalg.gmres(
             lin_op,
             rhs_vec,
@@ -1573,7 +1586,8 @@ def _solve_cpks_zvector(
             M=precond,
             rtol=rtol_gmres,
             atol=0.5 * eff_tol,
-            maxiter=max_iter,
+            restart=restart,
+            maxiter=max_iter // restart,
         )
         if not np.all(np.isfinite(sol)):
             return x_init, False, gmres_iters[0], float("inf")
@@ -1849,6 +1863,31 @@ def _validate_rks_exact_exchange_consistency(
             f"rks_result.exact_exchange_energy ({rks.exact_exchange_energy:.10f} Ha) "
             f"disagrees with requested functional {spec.name!r} "
             f"(expected {e_x_exp:.10f} Ha, diff={diff:.3e} Ha)"
+        )
+        raise ValueError(msg)
+
+
+def _validate_reference_tddft_identity(
+    reference: Any,
+    spec: FunctionalSpec,
+    name: str,
+) -> None:
+    """Require a reference `TDDFTResult` to be a TDA result for the target functional.
+
+    Amplitudes are only meaningful in the MO basis that produced them, so a result
+    from another functional cannot be read in this functional's MO frame. Plain
+    arrays carry no identity and pass through.
+    """
+
+    if not isinstance(reference, TDDFTResult):
+        return
+    if reference.method != "tda":
+        msg = f"{name} TDDFTResult must have method='tda', got {reference.method!r}"
+        raise ValueError(msg)
+    if reference.functional != spec.name:
+        msg = (
+            f"{name}.functional ({reference.functional!r}) does not match "
+            f"functional ({spec.name!r})"
         )
         raise ValueError(msg)
 
@@ -2230,12 +2269,7 @@ def _run_ri_tda_gradient_core(
     ref_amps_3d: np.ndarray | None = None
     ref_root0 = state_idx - 1
     if reference_amplitudes is not None:
-        if isinstance(reference_amplitudes, TDDFTResult) and reference_amplitudes.method != "tda":
-            msg = (
-                "reference_amplitudes TDDFTResult must have method='tda', "
-                f"got {reference_amplitudes.method!r}"
-            )
-            raise ValueError(msg)
+        _validate_reference_tddft_identity(reference_amplitudes, spec, "reference_amplitudes")
         if reference_orbital_frame is not None:
             ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
             ref_n_virt = int(reference_orbital_frame[2].shape[1])
@@ -2359,6 +2393,13 @@ def _run_ri_tda_gradient_core(
 
     omega = float(tda.excitation_energies[root0])
     n_avail = int(tda.excitation_energies.shape[0])
+    if n_avail < min(n_tda_dim, root0 + 2):
+        msg = (
+            f"tracked RI-TDA state {selected_state_idx} is the highest of {n_avail} available "
+            "root(s), so its non-degeneracy cannot be verified. Increase n_roots or supply a "
+            "tda_result with more roots"
+        )
+        raise ValueError(msg)
     for other_idx in range(n_avail):
         if other_idx == root0:
             continue
@@ -2372,6 +2413,15 @@ def _run_ri_tda_gradient_core(
             raise ValueError(msg)
 
     x_amp = np.ascontiguousarray(phase_sign * tda.amplitudes[root0], dtype=np.float64)
+    # The eigenpair residual below is linear in the amplitudes while the densities are
+    # quadratic, so a wrong norm passes that check but gives wrong forces.
+    amp_norm = float(np.linalg.norm(x_amp))
+    if not abs(amp_norm - 1.0) <= _AMPLITUDE_NORM_TOL:
+        msg = (
+            f"RI-TDA amplitudes for state {selected_state_idx} must have unit norm, "
+            f"got {amp_norm:.6e}"
+        )
+        raise ValueError(msg)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
 
     if tda.transition_dipoles is not None and tda.oscillator_strengths is not None:
@@ -2860,20 +2910,27 @@ def run_ri_tda_gradient(
             ``point_charges``.
         tda_result: Optional converged `TDDFTResult` with ``method="tda"``
             matching ``rks_result``, ``functional``, ``spin_state``, and
-            ``n_frozen``.
+            ``n_frozen``, with unit-norm amplitudes.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids.
-        rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted.
+        rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted. An
+            explicit ``functional``, ``grid``, or ``grid_level`` overrides the
+            matching config field.
         tda_tol: Davidson residual tolerance when solving RI-TDA internally.
             Defaults to ``1e-10``.
         tda_max_iter: Maximum Davidson iterations when solving RI-TDA
             internally. Defaults to ``200``.
         cpks_tol: Convergence tolerance on the maximum absolute CPKS Z-vector
-            residual. Defaults to ``1e-10``.
-        cpks_max_iter: Maximum CPKS Z-vector solver iterations. Defaults to
-            ``80``.
+            residual. Defaults to ``1e-10``. When either resolved backend is
+            ``"mlx_fp32"``, the tolerance is raised to at least
+            ``1e-5 * max(1, max|rhs|)`` and ``cpks_residual`` reports the FP32
+            residual. Select ``"cpu"`` for both backends to enforce a tighter
+            value.
+        cpks_max_iter: Maximum conjugate-gradient steps for the CPKS Z-vector.
+            If CG does not converge, a GMRES fallback takes at most this many
+            further steps. Defaults to ``80``.
         spherical: Optional spherical/Cartesian override when ``basis`` is a
             basis name string.
         lindep: Eigenvalue cutoff for two-center RI metric factorization.
@@ -2894,7 +2951,8 @@ def run_ri_tda_gradient(
             ``"auto"``.
         reference_amplitudes: Optional reference TDA amplitudes (3D array,
             single-state 2D array, flattened 2D array, or `TDDFTResult`) for
-            one-to-one overlap-based root selection in the current MO frame.
+            one-to-one overlap-based root selection in the current MO frame. A
+            `TDDFTResult` must use the same functional.
         track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
             ``reference_amplitudes`` is supplied. Defaults to ``0.5``.
         allow_ambiguous_state_match: If ``False``, fail closed with
@@ -2979,13 +3037,13 @@ class TDAForceTerm:
         symbols_or_numbers: Sequence[str | int | np.integer],
         basis: str,
         *,
-        functional: str | FunctionalSpec = "pbe",
+        functional: str | FunctionalSpec | None = None,
         state_index: int = 1,
         spin_state: Literal["singlet", "triplet"] = "singlet",
         n_roots: int | None = None,
         n_frozen: int = 0,
         aux_basis: str | None = None,
-        grid_level: GridLevel | int = "medium",
+        grid_level: GridLevel | int | None = None,
         point_charges: Any | None = None,
         charge: int = 0,
         spin: int = 0,
@@ -3018,8 +3076,9 @@ class TDAForceTerm:
         Args:
             symbols_or_numbers: Sequence of element symbols or atomic numbers.
             basis: Bundled orbital basis set name (for example ``"def2-svp"``).
-            functional: Canonical functional name or `FunctionalSpec`. Defaults
-                to ``"pbe"``.
+            functional: Optional canonical functional name or `FunctionalSpec`.
+                When omitted, taken from ``rks_config``, or ``"pbe"`` without
+                one. An explicit value overrides ``rks_config.functional``.
             state_index: One-based target excited state (``1`` for S1 or T1).
                 Defaults to ``1``.
             spin_state: Spin multiplicity channel, ``"singlet"`` or
@@ -3030,7 +3089,9 @@ class TDAForceTerm:
             aux_basis: Optional SCF auxiliary basis name.
             grid_level: Becke quadrature grid level, either a literal
                 (``"coarse"``, ``"medium"``, ``"fine"``) or integer alias
-                (``1``, ``2``, ``3``). Defaults to ``"medium"``.
+                (``1``, ``2``, ``3``). When omitted, taken from ``rks_config``,
+                or ``"medium"`` without one. An explicit value overrides
+                ``rks_config.grid_level``.
             point_charges: Optional `PointChargeField` or duck-typed MM
                 point-charge field held fixed during QM geometry optimization.
             charge: Net molecular charge. Defaults to ``0``.
@@ -3046,8 +3107,10 @@ class TDAForceTerm:
             tda_tol: Davidson residual tolerance. Defaults to ``1e-10``.
             tda_max_iter: Maximum Davidson iterations. Defaults to ``200``.
             cpks_tol: CPKS Z-vector convergence tolerance. Defaults to
-                ``1e-10``.
-            cpks_max_iter: Maximum CPKS Z-vector iterations. Defaults to ``80``.
+                ``1e-10``. Raised on FP32 backends as described in
+                `run_ri_tda_gradient`.
+            cpks_max_iter: Maximum CPKS Z-vector iterations for CG, and again
+                for its GMRES fallback. Defaults to ``80``.
             lindep: Auxiliary metric eigenvalue threshold. Defaults to
                 ``1e-12``.
             pair_screen_tol: Three-center pair screening threshold. Defaults to
@@ -3072,7 +3135,8 @@ class TDAForceTerm:
                 ``track_state`` is ``True``. Requires both
                 ``initial_reference_rks`` and ``initial_reference_positions``
                 so amplitudes are transported across SCF orbital gauges and
-                geometries. Defaults to ``None``.
+                geometries. A `TDDFTResult` must use the same functional and
+                come from ``initial_reference_rks``. Defaults to ``None``.
             initial_reference_rks: Optional converged `RKSResult` defining the
                 MO basis of ``initial_reference_amplitudes``. Required when
                 ``track_state`` is ``True`` and
@@ -3112,19 +3176,20 @@ class TDAForceTerm:
         if aux_basis is not None and not isinstance(aux_basis, str):
             msg = f"aux_basis must be a basis name string or None, got {type(aux_basis).__name__}"
             raise ValueError(msg)
+        if rks_config is not None and not isinstance(rks_config, RKSConfig):
+            msg = f"rks_config must be an RKSConfig or None, got {type(rks_config).__name__}"
+            raise ValueError(msg)
+        if functional is None:
+            functional = "pbe" if rks_config is None else rks_config.functional
         spec = resolve_functional(functional)
         grid_level_norm = _normalize_grid_level(grid_level)
         if grid_level_norm is None:
-            msg = "grid_level cannot be None for TDAForceTerm"
-            raise ValueError(msg)
+            grid_level_norm = "medium" if rks_config is None else rks_config.grid_level
         if not isinstance(unit, str) or unit.strip().lower() not in ("angstrom", "bohr"):
             msg = f"unit must be 'angstrom' or 'bohr', got {unit!r}"
             raise ValueError(msg)
         if spherical is not None and not isinstance(spherical, bool):
             msg = f"spherical must be a bool or None, got {spherical!r}"
-            raise ValueError(msg)
-        if rks_config is not None and not isinstance(rks_config, RKSConfig):
-            msg = f"rks_config must be an RKSConfig or None, got {type(rks_config).__name__}"
             raise ValueError(msg)
         if not isinstance(name, str) or not name.strip():
             msg = f"name must be a nonempty string, got {name!r}"
@@ -3151,14 +3216,9 @@ class TDAForceTerm:
 
         init_ref_arr: np.ndarray | None = None
         if initial_reference_amplitudes is not None:
-            if isinstance(initial_reference_amplitudes, TDDFTResult) and (
-                initial_reference_amplitudes.method != "tda"
-            ):
-                msg = (
-                    "initial_reference_amplitudes TDDFTResult must have method='tda', "
-                    f"got {initial_reference_amplitudes.method!r}"
-                )
-                raise ValueError(msg)
+            _validate_reference_tddft_identity(
+                initial_reference_amplitudes, spec, "initial_reference_amplitudes"
+            )
             if hasattr(initial_reference_amplitudes, "spin_state"):
                 ref_spin = _require_spin_state(initial_reference_amplitudes.spin_state)
                 if ref_spin != spin_norm:
@@ -3279,6 +3339,20 @@ class TDAForceTerm:
                 msg = (
                     f"initial_reference_rks.functional ({initial_reference_rks.functional!r}) "
                     f"does not match functional ({spec.name!r})"
+                )
+                raise ValueError(msg)
+            if isinstance(initial_reference_amplitudes, TDDFTResult) and (
+                abs(
+                    initial_reference_amplitudes.ground_energy
+                    - float(initial_reference_rks.total_energy)
+                )
+                > 1e-10
+            ):
+                msg = (
+                    "initial_reference_amplitudes.ground_energy does not match "
+                    "initial_reference_rks.total_energy "
+                    f"({initial_reference_amplitudes.ground_energy:.12f} vs "
+                    f"{initial_reference_rks.total_energy:.12f})"
                 )
                 raise ValueError(msg)
 

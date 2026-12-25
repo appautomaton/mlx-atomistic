@@ -205,6 +205,29 @@ def test_gxc_hyperkernel_matches_finite_difference(h2o_sto3g_fd_bundles):
             )
 
 
+@pytest.mark.parametrize("functional", ("lda", "pbe"))
+@pytest.mark.parametrize("spin_state", ("singlet", "triplet"))
+def test_gxc_hyperkernel_vanishing_perturbation(functional, spin_state, h2o_sto3g_fd_bundles):
+    """Verify vanishing transition densities give a finite V_gxc without overflow."""
+
+    _, orb0, _, _, grid0, cache0, _ = h2o_sto3g_fd_bundles[0]
+    density = np.eye(orb0.n_ao)
+    perturbation = np.ones((orb0.n_ao, orb0.n_ao))
+    for factor in (1e-160, 1e-310):
+        with np.errstate(over="raise", divide="raise", invalid="raise"):
+            v_gxc = build_gxc_contraction_rks(
+                orb0,
+                grid0,
+                density,
+                factor * perturbation,
+                functional,
+                spin_state=spin_state,
+                ao_cache=cache0,
+            )
+        assert np.all(np.isfinite(v_gxc))
+        assert float(np.max(np.abs(v_gxc))) <= 1e-290
+
+
 def test_hf_parity_with_ri_cis_gradient(h2o_sto3g_fd_bundles):
     """Verify functional='hf' reproduces run_ri_cis_gradient to machine precision."""
 
@@ -246,7 +269,7 @@ def test_hf_parity_with_ri_cis_gradient(h2o_sto3g_fd_bundles):
 
 @pytest.mark.parametrize("functional", _ALL_DFT_FUNCTIONALS)
 def test_dft_nuclear_gradient_fd_parity(functional, h2o_sto3g_fd_bundles):
-    """Verify full 9-coord central FD parity for S1 and T1 across all DFT functionals."""
+    """Verify FD parity along two mixed 9-coordinate directions for S1 and T1."""
 
     base, displaced = h2o_sto3g_fd_bundles
     sys0, orb0, aux0, ints0, grid0, cache0, b_lr0 = base
@@ -644,6 +667,23 @@ def test_tda_force_term_state_tracking_orbital_flip_and_energy_consistency():
             initial_reference_positions=pos_ang,
         )
 
+    # Reject reference results from another functional or another SCF solution.
+    for bad_ref, pattern in (
+        (replace(tda_s, functional="cam-b3lyp"), "functional"),
+        (replace(tda_s, ground_energy=tda_s.ground_energy + 1e-6), "ground_energy"),
+    ):
+        with pytest.raises(ValueError, match=rf"initial_reference_amplitudes\.{pattern}"):
+            TDAForceTerm(
+                _H2O_SYMBOLS,
+                "sto-3g",
+                functional="lda",
+                grid_level=1,
+                track_state=True,
+                initial_reference_amplitudes=bad_ref,
+                initial_reference_rks=rks0,
+                initial_reference_positions=pos_ang,
+            )
+
     with pytest.raises(StateTrackingError, match="initial_reference_rks"):
         TDAForceTerm(
             _H2O_SYMBOLS,
@@ -754,6 +794,92 @@ def test_tda_force_term_state_tracking_orbital_flip_and_energy_consistency():
     assert np.isfinite(float(e_disp.item()))
 
 
+def test_tda_force_term_follows_target_across_root_crossing():
+    """Verify tracking through the crossing of roots 2 and 3 near 0.017 bohr."""
+
+    term = TDAForceTerm(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        functional="lda",
+        state_index=2,
+        grid_level=1,
+        unit="bohr",
+        energy_unit="hartree",
+        backend="cpu",
+        grid_backend="cpu",
+        track_state=True,
+    )
+    for step_bohr, expected_root in ((0.0, 2), (0.03, 3)):
+        pos = _H2O_POS_BOHR + step_bohr * _H2O_DIRECTIONS[0]
+        _, forces = term.energy_forces(mx.array(pos, dtype=mx.float64))
+        assert term.last_result is not None
+        assert term.last_result.state_index == expected_root
+
+    fixed = run_ri_tda_gradient(
+        _make_h2o(pos),
+        "sto-3g",
+        functional="lda",
+        state_index=3,
+        grid_level=1,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    np.testing.assert_allclose(np.asarray(forces), fixed.forces, rtol=0.0, atol=1e-9)
+
+
+def test_tda_force_term_inherits_omitted_settings_from_rks_config():
+    """Verify omitted functional and grid level come from rks_config, explicit ones win."""
+
+    cfg = _tight_rks_config("cam-b3lyp")
+    inherited = TDAForceTerm(_H2O_SYMBOLS, "sto-3g", rks_config=cfg)
+    assert inherited.functional.name == "cam-b3lyp"
+    assert inherited.grid_level == "coarse"
+
+    explicit = TDAForceTerm(
+        _H2O_SYMBOLS, "sto-3g", functional="blyp", grid_level="fine", rks_config=cfg
+    )
+    assert explicit.functional.name == "blyp"
+    assert explicit.grid_level == "fine"
+
+    default = TDAForceTerm(_H2O_SYMBOLS, "sto-3g")
+    assert default.functional.name == "pbe"
+    assert default.grid_level == "medium"
+
+
+def test_cpks_iteration_cap_bounds_gmres_fallback(h2o_sto3g_fd_bundles):
+    """Verify cpks_max_iter also bounds the GMRES fallback and reports nonconvergence."""
+
+    sys0, orb0, aux0, ints0, grid0, _, _ = h2o_sto3g_fd_bundles[0]
+    res = run_ri_tda_gradient(
+        sys0,
+        orb0,
+        functional="lda",
+        aux_basis=aux0,
+        grid=grid0,
+        integrals=ints0,
+        cpks_max_iter=1,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    assert not res.cpks_converged
+    assert res.cpks_residual > 1e-10
+    # One CG step, one GMRES step, and the GMRES initial and final residual products.
+    assert res.cpks_iterations <= 4
+
+    term = TDAForceTerm(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        functional="lda",
+        grid_level=1,
+        unit="bohr",
+        cpks_max_iter=1,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    with pytest.raises(RuntimeError, match="did not converge"):
+        term.energy_forces(mx.array(_H2O_POS_BOHR, dtype=mx.float64))
+
+
 def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
     """Verify fail-closed guards on inputs, degeneracy, identity, and read-only outputs."""
 
@@ -860,6 +986,54 @@ def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
             grid=grid0,
             rks_result=rks_pbe,
             tda_result=tda_pbe,
+            integrals=ints0,
+        )
+
+    # Supplied results from another functional or SCF solution, or without unit norm, rejected.
+    for bad_tda, pattern in (
+        (replace(tda_pbe, functional="blyp"), "functional"),
+        (replace(tda_pbe, ground_energy=tda_pbe.ground_energy + 1e-6), "ground_energy"),
+        (replace(tda_pbe, amplitudes=2.0 * tda_pbe.amplitudes), "unit norm"),
+        (replace(tda_pbe, amplitudes=tda_pbe.amplitudes / np.sqrt(2.0)), "unit norm"),
+        (replace(tda_pbe, amplitudes=0.0 * tda_pbe.amplitudes), "unit norm"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            run_ri_tda_gradient(
+                sys0,
+                orb0,
+                functional="pbe",
+                aux_basis=aux0,
+                grid=grid0,
+                rks_result=rks_pbe,
+                tda_result=bad_tda,
+                integrals=ints0,
+            )
+
+    # A tracked root without a higher neighbor cannot be certified non-degenerate.
+    with pytest.raises(ValueError, match="non-degeneracy cannot be verified"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=tda_pbe,
+            reference_amplitudes=tda_pbe.amplitudes[1],
+            integrals=ints0,
+        )
+
+    # A reference result from another functional is not in the current MO frame.
+    with pytest.raises(ValueError, match=r"reference_amplitudes\.functional"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=tda_pbe,
+            reference_amplitudes=replace(tda_pbe, functional="lda"),
             integrals=ints0,
         )
 
@@ -986,3 +1160,65 @@ def test_metal_fp32_cam_b3lyp_parity_and_gemm_route(monkeypatch):
     assert nt_calls > 0
     max_diff = float(np.max(np.abs(res_gpu.forces - res_cpu.forces)))
     assert max_diff <= 5e-5, f"Metal FP32 force diff vs CPU FP64: {max_diff:.3e} Ha/bohr"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("spin_state", ("singlet", "triplet"))
+@pytest.mark.parametrize(
+    ("basis_name", "ri_backend"),
+    (("def2-svp", "cpu"), ("def2-tzvp", "mlx_fp32")),
+)
+def test_auto_backend_metal_route_matches_cpu(monkeypatch, basis_name, ri_backend, spin_state):
+    """Verify the default ``"auto"`` Metal routes match CPU FP64 forces within 5e-5.
+
+    CH2O has 38 AOs in def2-SVP, which moves only the grid work to Metal, and 74
+    AOs in def2-TZVP, which also moves the RI contractions.
+    """
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    system = MolecularSystem.from_positions(
+        ("C", "O", "H", "H"),
+        [[0.02, -0.01, 0.0], [0.03, 0.04, 2.28], [0.05, 1.77, -1.10], [-0.04, -1.80, -1.06]],
+        unit="bohr",
+    )
+    grid = build_molecular_grid(system, level="coarse", n_radial=20, angular_degree=13)
+    assert load_basis(system, basis_name).n_ao >= 32
+    assert grid.n_grid >= 4096
+
+    options = {"functional": "cam-b3lyp", "spin_state": spin_state, "grid": grid}
+    res_cpu = run_ri_tda_gradient(
+        system, basis_name, backend="cpu", grid_backend="cpu", **options
+    )
+
+    # RI contractions are the only callers of the NT product, so it separates the routes.
+    calls = {"_gpu_gemm_fp32_nn": 0, "_gpu_gemm_fp32_nt": 0}
+
+    def _spy(name):
+        original = getattr(mol_tda_grad, name)
+
+        def wrapped(lhs, rhs):
+            calls[name] += 1
+            return original(lhs, rhs)
+
+        return wrapped
+
+    for name in calls:
+        monkeypatch.setattr(mol_tda_grad, name, _spy(name))
+    monkeypatch.delenv("MLX_ATOMISTIC_DEVICE")
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        res_auto = run_ri_tda_gradient(system, basis_name, **options)
+    finally:
+        mx.set_default_device(previous_device)
+
+    assert res_auto.grid_backend_used == "mlx_fp32"
+    assert res_auto.backend_used == ri_backend
+    assert calls["_gpu_gemm_fp32_nn"] > 0
+    assert (calls["_gpu_gemm_fp32_nt"] > 0) == (ri_backend == "mlx_fp32")
+    assert res_auto.cpks_converged
+    assert abs(res_auto.total_energy - res_cpu.total_energy) <= 5e-5
+    max_diff = float(np.max(np.abs(res_auto.forces - res_cpu.forces)))
+    assert max_diff <= 5e-5, f"auto Metal force diff vs CPU FP64: {max_diff:.3e} Ha/bohr"
