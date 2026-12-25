@@ -48,7 +48,7 @@ from mlx_atomistic.qc.mol_ks_grad import (
 )
 from mlx_atomistic.qc.mol_tda_grad import contract_tda_xc_gradient_rks, run_ri_tda_gradient
 from mlx_atomistic.qc.mol_tddft import run_ri_tda, run_ri_tddft, run_ri_utda
-from mlx_atomistic.qc.mol_xc import build_vxc_matrix, build_vxc_matrix_uks
+from mlx_atomistic.qc.mol_xc import build_vxc_matrix, build_vxc_matrix_uks, resolve_functional
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 
 ALL_FUNCTIONALS = ("lda", "pbe", "blyp", "pbe0", "b3lyp", "cam-b3lyp")
@@ -998,6 +998,76 @@ def test_uks_gradient_names_a_suspected_charge_transfer() -> None:
     )
     with pytest.warns(RuntimeWarning), pytest.raises(ValueError, match=reason):
         term.energy_forces(positions * BOHR_TO_ANGSTROM)
+
+
+def _equal_size_grids(system: MolecularSystem) -> tuple[MolecularGrid, MolecularGrid]:
+    """Return two different quadratures with the same level and point count."""
+
+    grid_a, grid_b = (
+        build_molecular_grid(
+            system,
+            level="coarse",
+            n_radial=n_radial,
+            angular_degree=degree,
+            prune=False,
+            weight_cutoff=0.0,
+        )
+        for n_radial, degree in ((25, 7), (16, 9))
+    )
+    assert grid_a.n_grid == grid_b.n_grid
+    return grid_a, grid_b
+
+
+@pytest.mark.parametrize("supply_integrals", [True, False])
+@pytest.mark.parametrize("functional", ["lda", "pbe0", "cam-b3lyp"])
+def test_rks_gradient_requires_a_result_that_fits_the_inputs(
+    functional: str, supply_integrals: bool
+) -> None:
+    """Verify a supplied RKS result must reproduce its Fock matrix on the current inputs."""
+
+    mol = _bent_h2o()
+    charges = PointChargeField(coords_bohr=np.array([[0.0, 0.0, 7.0]]), charges=np.array([0.4]))
+    grid_a, grid_b = _equal_size_grids(mol)
+    basis = load_basis(mol, "sto-3g")
+    aux = load_basis(mol, default_aux_basis("sto-3g", role="jkfit"))
+    ints = build_ri_integrals(mol, basis, aux_basis=aux, point_charges=charges)
+    spec = resolve_functional(functional)
+    b_lr = (
+        build_ri_b_lr_tensor(basis, aux, spec.range_sep_omega_bohr_inv)
+        if spec.lr_exchange_beta
+        else None
+    )
+    # The default SCF thresholds must pass.
+    config = RKSConfig(functional=functional, grid_level="coarse", backend="cpu")
+    rks = run_rks(ints, basis, grid_a, b_tensor_lr=b_lr, config=config)
+    options = {
+        "functional": functional,
+        "aux_basis": aux,
+        "point_charges": charges,
+        "backend": "cpu",
+        "eri_backend": "cpu",
+        **({"integrals": ints} if supply_integrals else {}),
+    }
+    supplied = run_rks_gradient(mol, basis, grid=grid_a, rks_result=rks, **options)
+    internal = run_rks_gradient(mol, basis, grid=grid_a, **options)
+    np.testing.assert_allclose(supplied.gradient, internal.gradient, rtol=0.0, atol=1e-6)
+
+    shifted = rks.orbital_energies + 1e-3 * np.arange(rks.n_mo)
+    for grid, result in (
+        (grid_b, rks),
+        (grid_a, replace(rks, orbital_energies=shifted)),
+        (grid_a, replace(rks, fock_matrix=rks.fock_matrix + 1e-3)),
+    ):
+        with pytest.raises(ValueError, match="max Fock residual"):
+            run_rks_gradient(mol, basis, grid=grid, rks_result=result, **options)
+    with pytest.raises(ValueError, match="does not match its occupied orbitals"):
+        run_rks_gradient(
+            mol,
+            basis,
+            grid=grid_a,
+            rks_result=replace(rks, density_matrix=0.999 * rks.density_matrix),
+            **options,
+        )
 
 
 def test_ks_gradient_fail_closed_validation() -> None:
