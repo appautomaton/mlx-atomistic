@@ -38,6 +38,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0
@@ -87,6 +88,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Cache MLX CPU kernels
+        id: mlx-cache
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/mlx-cpu-cache
@@ -94,6 +96,19 @@ jobs:
           restore-keys: |
             mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-${{ hashFiles('uv.lock') }}-fast-
             mlx-cpu-ubuntu-24.04-${{ runner.os }}-${{ runner.arch }}-${{ steps.mlx.outputs.version }}-
+
+      - name: Plan pull-request test selection
+        continue-on-error: true
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+          MLX_CPU_CACHE_HIT: ${{ steps.mlx-cache.outputs.cache-hit }}
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          XDIST_WORKERS: "4"
+        run: uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --ci
 
       # CPU-first correctness gate. Linux runners install mlx-cpu (via the cpu
       # extra), the headless CPU backend, so the suite runs with no GPU and no
@@ -125,6 +140,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
 
       - name: Install uv
         uses: astral-sh/setup-uv@v8.2.0

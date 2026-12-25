@@ -866,6 +866,43 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     assert "never maintain those copies by hand" in agents_doc
 
 
+def test_pull_request_test_selector_workflow_and_consumer_boundaries():
+    from scripts import select_ci_tests
+
+    testing_doc = (ROOT / "docs/testing.md").read_text()
+    fast = _workflow_jobs("ci.yml")["fast"]
+    step_names = list(fast)
+
+    assert "fetch-depth: 2\n" in fast["Check out repository"]
+    assert "id: mlx-cache\n" in fast["Cache MLX CPU kernels"]
+    planner_step = fast["Plan pull-request test selection"]
+    assert "continue-on-error: true\n" in planner_step
+    assert (
+        "run: uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --ci\n"
+        in planner_step
+    )
+    assert "GITHUB_EVENT_NAME: ${{ github.event_name }}\n" in planner_step
+    assert "GITHUB_EVENT_PATH: ${{ github.event_path }}\n" in planner_step
+    assert "MLX_CPU_CACHE_HIT: ${{ steps.mlx-cache.outputs.cache-hit }}\n" in planner_step
+    assert (
+        step_names.index("Cache MLX CPU kernels")
+        < step_names.index("Plan pull-request test selection")
+        < step_names.index("CPU test suite (not slow)")
+    )
+    assert "scripts/select_ci_tests.py --base main --target HEAD" in testing_doc
+
+    tracked = select_ci_tests.read_worktree_tracked(ROOT)
+    assert tracked is not None
+    modes, loader = tracked
+    plan = select_ci_tests.decide_selection(
+        (select_ci_tests.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),),
+        modes,
+        loader,
+    )
+    assert plan.proposed_scope == "narrow", plan.reason
+    assert plan.consumer_drift == ()
+
+
 def test_pull_request_and_release_jobs_run_the_same_package_checks():
     testing_doc = (ROOT / "docs/testing.md").read_text()
     package_steps = (

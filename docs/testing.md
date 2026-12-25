@@ -61,6 +61,20 @@ without a GPU (`ml-explore/mlx#3148`).
 The opt-in `reference`, `data`, `gpu`, and `perf` tests stay skipped unless
 their matching flag is passed.
 
+Before running the CPU suite, the pull-request lane runs `scripts/select_ci_tests.py --ci`
+in report-only mode to record a proposed test-selection plan and a bounded runner and
+cache summary while still executing all non-slow tests. A pull request qualifies for
+the molecular quantum chemistry candidate set only when its verified two-parent merge
+diff edits existing allowlisted modules under `src/mlx_atomistic/qc/` or adds or edits
+`tests/test_qc_*.py` files with regular `100644` file modes and passes the static
+consumer drift check. All other changes, including deletions, renames, non-regular
+files, shared helpers, workflow edits, and unexpected event or history shapes, stay
+broad. Preview the selector decision locally against `main`:
+
+```bash
+uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --base main --target HEAD
+```
+
 The pull-request and release workflows also build the wheel and the source
 distribution, run `twine check`, and compare the archive contents with the release
 rules. Every file under `src/mlx_atomistic` must be in both archives. They then install
