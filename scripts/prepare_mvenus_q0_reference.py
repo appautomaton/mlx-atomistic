@@ -455,6 +455,7 @@ def pyscf_values(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
         mean_field = scf.RHF(mol).density_fit(auxbasis=METHOD["aux_basis"])
         for name, value in SOLVER_SETTINGS["pyscf"].items():
             setattr(mean_field, name, value)
+        mean_field.chkfile = None  # The result goes through the pipe, so write no checkpoint.
         values["total_energy"] = float(mean_field.kernel())
         values["converged"] = bool(mean_field.converged)
         values["iterations"] = int(mean_field.cycles)
