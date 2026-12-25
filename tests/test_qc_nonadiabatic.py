@@ -1079,3 +1079,110 @@ def test_align_overlap_signs_matches_the_coupling_rule_and_validates() -> None:
             align_overlap_signs(np.eye(2), bad)
     with pytest.raises(ValueError, match="square"):
         align_overlap_signs(np.ones((2, 3)))
+
+
+def test_smallest_rotation_signs_fastpath_parity_and_no_candidate_tensor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove fast-path parity across ties/boundaries and verify O(n^4) tensor bypass."""
+
+    from mlx_atomistic.qc.nonadiabatic import (
+        _ROTATION_TIE_TOL,
+        _first_smallest,
+        _smallest_rotation_signs,
+        _standard_column_signs,
+    )
+
+    def _reference_search(u_orth: np.ndarray) -> np.ndarray:
+        n_states = int(u_orth.shape[0])
+        first, second = np.triu_indices(n_states, 1)
+        flips = np.ones((first.size, n_states), dtype=np.float64)
+        flips[np.arange(first.size), first] = -1.0
+        flips[np.arange(first.size), second] = -1.0
+
+        def squared_angles(mats: np.ndarray) -> np.ndarray:
+            return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
+
+        diag = np.diag(u_orth)
+        signs = np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
+        if float(np.linalg.det(u_orth * signs)) < 0.0:
+            signs[_first_smallest(diag * signs)] *= -1.0
+        size = float(squared_angles(u_orth * signs))
+        while first.size:
+            sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
+            best = _first_smallest(sizes)
+            if float(sizes[best]) >= size - _ROTATION_TIE_TOL:
+                break
+            signs = signs * flips[best]
+            size = float(sizes[best])
+        return signs
+
+    rng = np.random.default_rng(202604)
+
+    # 1. Exact parity across identity, near-90 deg boundaries, exact ties, and strong mixing.
+    for delta in (-1e-5, -1e-8, -1e-10, -1e-12, 0.0, 1e-12, 1e-10, 1e-8, 1e-5):
+        angle = 0.5 * math.pi + delta
+        for n_states in (2, 3, 5):
+            rot = np.eye(n_states)
+            rot[0, 0] = math.cos(angle)
+            rot[0, 1] = -math.sin(angle)
+            rot[1, 0] = math.sin(angle)
+            rot[1, 1] = math.cos(angle)
+            q_mat, _ = np.linalg.qr(rng.normal(size=(n_states, n_states)))
+            u_case = q_mat @ rot @ q_mat.T
+            u_case = u_case * _standard_column_signs(u_case)
+            np.testing.assert_array_equal(
+                _smallest_rotation_signs(u_case), _reference_search(u_case)
+            )
+
+    for n_states in (2, 3, 4, 6):
+        for _ in range(120):
+            u_tie = np.eye(n_states)
+            for _ in range(int(rng.integers(1, 8))):
+                i, j = rng.choice(n_states, size=2, replace=False)
+                ang = math.radians(float(rng.choice([15.0, 30.0, 45.0, 60.0, 90.0])))
+                turn = np.eye(n_states)
+                turn[[i, j], [i, j]] = math.cos(ang)
+                turn[i, j], turn[j, i] = -math.sin(ang), math.sin(ang)
+                u_tie = u_tie @ turn
+            u_tie = u_tie * rng.choice([-1.0, 1.0], size=n_states)
+            u_tie = u_tie * _standard_column_signs(u_tie)
+            np.testing.assert_array_equal(
+                _smallest_rotation_signs(u_tie), _reference_search(u_tie)
+            )
+
+    # 2. Structural verification: fast path skips the 3D O(n^4) candidate tensor when
+    #    size <= pi^2 / 2, while strongly mixed rotations (size > pi^2 / 2) still search.
+    eigvals_shapes: list[tuple[int, ...]] = []
+    orig_eigvals = np.linalg.eigvals
+
+    def _spy_eigvals(arr: np.ndarray) -> np.ndarray:
+        eigvals_shapes.append(tuple(arr.shape))
+        return orig_eigvals(arr)
+
+    small_gen = np.triu(rng.normal(0.0, 0.05, size=(10, 10)), 1)
+    u_adiabatic = scipy.linalg.expm(small_gen - small_gen.T)
+    u_swap = np.eye(6)
+    u_swap[1:3, 1:3] = [[0.0, -1.0], [1.0, 0.0]]
+
+    chain_gen = np.zeros((4, 4))
+    chain_gen[[0, 1, 2], [1, 2, 3]] = np.radians((90.0, 20.0, 90.0))
+    u_strong = scipy.linalg.expm(chain_gen.T - chain_gen)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(np.linalg, "eigvals", _spy_eigvals)
+
+        eigvals_shapes.clear()
+        s_adiab = _smallest_rotation_signs(u_adiabatic)
+        assert eigvals_shapes == [(10, 10)]
+        np.testing.assert_array_equal(s_adiab, np.ones(10))
+
+        eigvals_shapes.clear()
+        s_swap = _smallest_rotation_signs(u_swap)
+        assert eigvals_shapes == [(6, 6)]
+        np.testing.assert_array_equal(s_swap, np.ones(6))
+
+        eigvals_shapes.clear()
+        s_strong = _smallest_rotation_signs(u_strong)
+        assert any(len(shape) == 3 and shape == (6, 4, 4) for shape in eigvals_shapes)
+        np.testing.assert_array_equal(s_strong, _reference_search(u_strong))

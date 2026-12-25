@@ -490,18 +490,42 @@ def compute_weighted_block_stats(
         w_max = float(np.max(w_slice))
         w_rel = w_slice / w_max
         w_rel_sum = math.fsum(w_rel.tolist())
-        w_block = math.fsum(w_slice.tolist())
+        try:
+            w_block = math.fsum(w_slice.tolist())
+        except OverflowError as exc:
+            msg = "block weight sum must be finite and positive"
+            raise ValueError(msg) from exc
         if not math.isfinite(w_block) or w_block <= 0.0:
             msg = "block weight sum must be finite and positive"
             raise ValueError(msg)
-        weighted_sum = math.fsum((w_rel * v_slice).tolist())
-        if not math.isfinite(weighted_sum):
+        v_anchor = float(v_slice[int(np.argmax(w_rel))])
+        with np.errstate(over="ignore", invalid="ignore"):
+            v_shifted = v_slice - v_anchor
+        if np.all(np.isfinite(v_shifted)):
+            try:
+                weighted_shift = math.fsum((w_rel * v_shifted).tolist())
+            except OverflowError as exc:
+                msg = "weighted observation sum overflowed float64"
+                raise ValueError(msg) from exc
+            block_mean = v_anchor + weighted_shift / w_rel_sum
+        else:
+            try:
+                weighted_sum = math.fsum((w_rel * v_slice).tolist())
+            except OverflowError as exc:
+                msg = "weighted observation sum overflowed float64"
+                raise ValueError(msg) from exc
+            block_mean = weighted_sum / w_rel_sum
+        if not math.isfinite(block_mean):
             msg = "weighted observation sum overflowed float64"
             raise ValueError(msg)
-        block_means_list.append(weighted_sum / w_rel_sum)
+        block_means_list.append(block_mean)
         block_weights_list.append(w_block)
 
-    total_weight = math.fsum(block_weights_list)
+    try:
+        total_weight = math.fsum(block_weights_list)
+    except OverflowError as exc:
+        msg = "total weight must be finite and positive"
+        raise ValueError(msg) from exc
     if not math.isfinite(total_weight) or total_weight <= 0.0:
         msg = "total weight must be finite and positive"
         raise ValueError(msg)
@@ -509,7 +533,26 @@ def compute_weighted_block_stats(
     block_means = np.asarray(block_means_list, dtype=np.float64)
     block_weights = np.asarray(block_weights_list, dtype=np.float64)
     norm_weights = block_weights / total_weight
-    grand_mean = math.fsum((norm_weights * block_means).tolist())
+
+    k_max = int(np.argmax(norm_weights))
+    mean_anchor = float(block_means[k_max])
+    with np.errstate(over="ignore", invalid="ignore"):
+        shifted = block_means - mean_anchor
+    use_shifted = bool(np.all(np.isfinite(shifted)))
+    mean_shift = 0.0
+    if use_shifted:
+        try:
+            mean_shift = math.fsum((norm_weights * shifted).tolist())
+        except OverflowError as exc:
+            msg = "weighted grand mean overflowed float64"
+            raise ValueError(msg) from exc
+        grand_mean = mean_anchor + mean_shift
+    else:
+        try:
+            grand_mean = math.fsum((norm_weights * block_means).tolist())
+        except OverflowError as exc:
+            msg = "weighted grand mean overflowed float64"
+            raise ValueError(msg) from exc
     if not math.isfinite(grand_mean):
         msg = "weighted grand mean overflowed float64"
         raise ValueError(msg)
@@ -518,7 +561,6 @@ def compute_weighted_block_stats(
     effective_blocks = 1.0 / sum_p2
     n_blocks = len(block_means_list)
 
-    k_max = int(np.argmax(norm_weights))
     p_max = float(norm_weights[k_max])
     other_weights = norm_weights[np.arange(n_blocks) != k_max]
     denom = math.fsum((other_weights * (1.0 + p_max - other_weights)).tolist())
@@ -533,8 +575,17 @@ def compute_weighted_block_stats(
             total_weight=float(total_weight),
         )
 
-    deviations = block_means - grand_mean
-    weighted_sq_dev = math.fsum((norm_weights * deviations * deviations).tolist())
+    with np.errstate(over="ignore", invalid="ignore"):
+        deviations = (shifted - mean_shift) if use_shifted else (block_means - grand_mean)
+        sq_terms = norm_weights * deviations * deviations
+    if not np.all(np.isfinite(sq_terms)):
+        msg = "weighted block variance overflowed float64"
+        raise ValueError(msg)
+    try:
+        weighted_sq_dev = math.fsum(sq_terms.tolist())
+    except OverflowError as exc:
+        msg = "weighted block variance overflowed float64"
+        raise ValueError(msg) from exc
     if not math.isfinite(weighted_sq_dev):
         msg = "weighted block variance overflowed float64"
         raise ValueError(msg)

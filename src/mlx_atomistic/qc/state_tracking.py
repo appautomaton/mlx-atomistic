@@ -6,6 +6,7 @@ import math
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -17,7 +18,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _hermite_e_1d,
     _transform_2d_block,
 )
-from mlx_atomistic.qc._spherical import cart_exponents
+from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.excited import (
     ADC2Result,
@@ -38,6 +39,7 @@ __all__ = [
 
 _DEGENERATE_WEIGHT_THRESHOLD: float = 0.2
 _TIEBREAK_EPS: float = 1e-12
+_CROSS_AO_OVERLAP_SCREEN_TOL: float = 1e-16
 
 
 class StateTrackingError(ValueError):
@@ -176,32 +178,107 @@ class StateTrackingResult:
         )
 
 
-def compute_cross_ao_overlap(
+@lru_cache(maxsize=32)
+def _spherical_row_l1_norm(ang: int, spherical: bool) -> float:
+    """Return the maximum row L1 norm of the Cartesian-to-spherical transform."""
+
+    if not spherical or ang < 2:
+        return 1.0
+    return float(np.max(np.sum(np.abs(cart_to_sph_matrix(ang)), axis=1)))
+
+
+def _subshell_pair_overlap_upper_bound(
+    l_a: int,
+    l_b: int,
+    p: np.ndarray,
+    mu_r2: np.ndarray,
+    eff_coeffs_a: np.ndarray,
+    eff_coeffs_b: np.ndarray,
+    r_norm: float,
+    *,
+    gamma_ab: float,
+) -> float:
+    """Return a rigorous upper bound on ``max |S_shell|`` for one subshell pair.
+
+    Applies 1D Cauchy-Schwarz around the Gaussian product center ``P``:
+    ``int |u + PA|^a |u + PB|^b exp(-p u^2) du <= sqrt(pi / p) *
+    (2 * R_AB^2 + (2 * a + 1) / p)^(a / 2) * (2 * R_AB^2 + (2 * b + 1) / p)^(b / 2)``
+    with exact factor ``1`` when ``a == 0`` or ``b == 0``. Multiplying across
+    the three Cartesian axes and by the spherical transform row L1 norms yields
+    a strict upper bound on every element of the contracted subshell block.
+    Evaluated in log space using ``log(|c_a|) + log(|c_b|)`` so neither
+    ``c_a * c_b`` underflow nor ``exp(-mu * R_AB^2)`` underflow can hide large
+    primitive contributions. Returns ``math.inf`` if any input is non-finite so
+    overflow paths are never screened out.
+    """
+
+    if (
+        not np.all(np.isfinite(eff_coeffs_a))
+        or not np.all(np.isfinite(eff_coeffs_b))
+        or not np.all(np.isfinite(p))
+        or not math.isfinite(r_norm)
+        or not math.isfinite(gamma_ab)
+    ):
+        return math.inf
+
+    abs_ca = np.abs(eff_coeffs_a)
+    abs_cb = np.abs(eff_coeffs_b)
+    nz_a = abs_ca > 0.0
+    nz_b = abs_cb > 0.0
+    nz = (nz_a[:, None] & nz_b[None, :]).ravel()
+    if not np.any(nz):
+        return 0.0
+
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        log_abs_ca = np.full(abs_ca.shape, -math.inf, dtype=np.float64)
+        log_abs_ca[nz_a] = np.log(abs_ca[nz_a])
+        log_abs_cb = np.full(abs_cb.shape, -math.inf, dtype=np.float64)
+        log_abs_cb[nz_b] = np.log(abs_cb[nz_b])
+        log_abs_c = (log_abs_ca[:, None] + log_abs_cb[None, :]).ravel()[nz]
+
+        p_nz = p[nz]
+        mu_r2_nz = mu_r2[nz]
+        log_p = np.log(p_nz)
+        log_prim = (
+            math.log(gamma_ab)
+            + log_abs_c
+            - mu_r2_nz
+            + 1.5 * (math.log(math.pi) - log_p)
+        )
+        if r_norm > 0.0:
+            log_2r2 = math.log(2.0) + 2.0 * math.log(r_norm)
+            if l_a > 0:
+                log_prim = log_prim + (0.5 * l_a) * np.logaddexp(
+                    log_2r2, math.log(2 * l_a + 1) - log_p
+                )
+            if l_b > 0:
+                log_prim = log_prim + (0.5 * l_b) * np.logaddexp(
+                    log_2r2, math.log(2 * l_b + 1) - log_p
+                )
+        else:
+            if l_a > 0:
+                log_prim = log_prim + (0.5 * l_a) * (math.log(2 * l_a + 1) - log_p)
+            if l_b > 0:
+                log_prim = log_prim + (0.5 * l_b) * (math.log(2 * l_b + 1) - log_p)
+
+        max_log = float(np.max(log_prim))
+        if max_log == -math.inf:
+            return 0.0
+        if not math.isfinite(max_log):
+            return math.inf
+        log_total = max_log + math.log(float(np.sum(np.exp(log_prim - max_log))))
+        if log_total > 709.0:
+            return math.inf
+        return math.exp(log_total)
+
+
+def _compute_cross_ao_overlap_with_stats(
     basis_ref: BasisSet,
     basis_target: BasisSet,
-) -> np.ndarray:
-    """Compute the cross-geometry AO overlap matrix ``<chi_{mu, ref} | chi_{nu, target}>``.
-
-    Evaluates exact float64 McMurchie-Davidson overlap integrals between two
-    Gaussian orbital `BasisSet` instances (for example, the same molecule at
-    two displaced nuclear geometries) with matching Cartesian or spherical
-    angular conventions. When ``basis_ref`` and ``basis_target`` share the same
-    centers and shells, matches `compute_overlap` to machine precision.
-
-    Args:
-        basis_ref: Reference orbital `BasisSet` defining the row AO functions.
-        basis_target: Target orbital `BasisSet` defining the column AO
-            functions. Must have the same ``spherical`` flag as ``basis_ref``.
-
-    Returns:
-        Contiguous float64 array of shape ``(basis_ref.n_ao, basis_target.n_ao)``
-        holding ``<chi_{mu, ref} | chi_{nu, target}>``.
-
-    Raises:
-        ValueError: If either argument is not a `BasisSet`, if their
-            ``spherical`` conventions differ, or if intermediate exponents or
-            integrals overflow to non-finite values.
-    """
+    *,
+    screen_tol: float = _CROSS_AO_OVERLAP_SCREEN_TOL,
+) -> tuple[np.ndarray, int, int]:
+    """Compute cross-geometry AO overlap along with evaluated and skipped pair counts."""
 
     if not isinstance(basis_ref, BasisSet):
         msg = f"basis_ref must be a BasisSet, got {type(basis_ref).__name__}"
@@ -215,6 +292,7 @@ def compute_cross_ao_overlap(
             f"got {basis_ref.spherical} vs {basis_target.spherical}"
         )
         raise ValueError(msg)
+    tol = _require_nonneg_float(screen_tol, "screen_tol")
 
     subs_ref = _expand_basis(basis_ref)
     subs_tgt = _expand_basis(basis_target)
@@ -225,7 +303,14 @@ def compute_cross_ao_overlap(
         for j_tgt, sb in enumerate(subs_tgt):
             buckets.setdefault((sa.ang, sb.ang), []).append((i_ref, j_tgt))
 
+    evaluated_pairs = 0
+    skipped_pairs = 0
+    spherical = basis_ref.spherical
+
     for (l_a, l_b), pairs in buckets.items():
+        gamma_ab = _spherical_row_l1_norm(l_a, spherical) * _spherical_row_l1_norm(
+            l_b, spherical
+        )
         kept: list[tuple[int, int]] = []
         starts: list[int] = []
         p_chunks: list[np.ndarray] = []
@@ -249,9 +334,26 @@ def compute_cross_ao_overlap(
             beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
             ab = sa.center - sb.center
             r_norm = math.hypot(float(ab[0]), float(ab[1]), float(ab[2]))
-            _, k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)
+            mu_r2, k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)
             with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                 c_ab = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel()
+
+            if tol > 0.0 and np.all(np.isfinite(c_ab)):
+                upper_bound = _subshell_pair_overlap_upper_bound(
+                    l_a,
+                    l_b,
+                    p,
+                    mu_r2,
+                    sa.eff_coeffs,
+                    sb.eff_coeffs,
+                    r_norm,
+                    gamma_ab=gamma_ab,
+                )
+                if upper_bound <= tol:
+                    skipped_pairs += 1
+                    continue
+
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
                 p_pos = (
                     (alpha_f / p)[:, None] * sa.center[None, :]
                     + (beta_f / p)[:, None] * sb.center[None, :]
@@ -259,6 +361,7 @@ def compute_cross_ao_overlap(
             pa = p_pos - sa.center[None, :]
             pb = p_pos - sb.center[None, :]
 
+            evaluated_pairs += 1
             kept.append((idx_a, idx_b))
             starts.append(cursor)
             cursor += p.shape[0]
@@ -308,7 +411,40 @@ def compute_cross_ao_overlap(
 
     res = np.ascontiguousarray(out, dtype=np.float64)
     _check_finite_array(res, "cross_ao_overlap")
-    return res
+    return res, evaluated_pairs, skipped_pairs
+
+
+def compute_cross_ao_overlap(
+    basis_ref: BasisSet,
+    basis_target: BasisSet,
+) -> np.ndarray:
+    """Compute the cross-geometry AO overlap matrix ``<chi_{mu, ref} | chi_{nu, target}>``.
+
+    Evaluates exact float64 McMurchie-Davidson overlap integrals between two
+    Gaussian orbital `BasisSet` instances (for example, the same molecule at
+    two displaced nuclear geometries) with matching Cartesian or spherical
+    angular conventions. Subshell pairs whose rigorous Cauchy-Schwarz overlap
+    upper bound is at most ``1e-16`` are skipped prior to Hermite evaluation.
+    When ``basis_ref`` and ``basis_target`` share the same centers and shells,
+    matches `compute_overlap` to machine precision.
+
+    Args:
+        basis_ref: Reference orbital `BasisSet` defining the row AO functions.
+        basis_target: Target orbital `BasisSet` defining the column AO
+            functions. Must have the same ``spherical`` flag as ``basis_ref``.
+
+    Returns:
+        Contiguous float64 array of shape ``(basis_ref.n_ao, basis_target.n_ao)``
+        holding ``<chi_{mu, ref} | chi_{nu, target}>``.
+
+    Raises:
+        ValueError: If either argument is not a `BasisSet`, if their
+            ``spherical`` conventions differ, or if intermediate exponents or
+            integrals overflow to non-finite values.
+    """
+
+    overlap, _, _ = _compute_cross_ao_overlap_with_stats(basis_ref, basis_target)
+    return overlap
 
 
 def project_cis_amplitudes_across_geometries(

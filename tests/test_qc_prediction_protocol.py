@@ -8,7 +8,7 @@ import pickle
 import struct
 import subprocess
 import sys
-from dataclasses import fields, replace
+from dataclasses import dataclass, fields, replace
 
 import numpy as np
 import pytest
@@ -1350,3 +1350,229 @@ def test_pickled_records_verify_in_another_process_and_reject_tampering():
     ):
         with pytest.raises(TypeError):
             mapping["geometry"] = True  # type: ignore[index]
+
+
+@dataclass(frozen=True)
+class _TaggedPointChargeField(PointChargeField):
+    """Frozen subclass used to verify PointChargeField.__reduce__ preserves extra fields."""
+
+    tag: str = "default"
+
+
+def test_nested_record_deserialization_readonly_arrays_and_finiteness_guards():
+    """Verify nested record pickle/deepcopy validation, read-only flags, and digest guards."""
+
+    import hashlib
+
+    from mlx_atomistic.qc.prediction_protocol import (
+        _predict_rate_se_and_halfwidth,
+        _update_f64,
+        _update_f64_array,
+        _update_f64_seq,
+    )
+
+    def _replace_f64_bytes(blob: bytes, old: float, new: float) -> bytes:
+        out = blob
+        for order in ("<d", ">d"):
+            out = out.replace(struct.pack(order, old), struct.pack(order, new))
+        assert out != blob
+        return out
+
+    # 1. PointChargeField round-trip for angstrom, bohr, and empty fields preserves
+    #    exact Bohr coordinates without double conversion and restores WRITEABLE=False.
+    coords_ang = np.array([[1.25, -2.5, 3.75], [0.0, 4.0, -1.5]], dtype=np.float64)
+    charges = np.array([-0.834, 0.417], dtype=np.float64)
+    field_ang = PointChargeField.from_positions(
+        coords_ang, charges, unit="angstrom", include_nuc_mm=False
+    )
+    field_bohr = PointChargeField.from_positions(
+        field_ang.coords_bohr, charges, unit="bohr", include_nuc_mm=True
+    )
+    field_empty = PointChargeField.from_positions([], [], unit="bohr")
+
+    for field in (field_ang, field_bohr, field_empty):
+        for restored in (
+            pickle.loads(pickle.dumps(field)),
+            copy.deepcopy(field),
+            copy.copy(field),
+        ):
+            assert restored == field
+            assert restored.include_nuc_mm is field.include_nuc_mm
+            np.testing.assert_array_equal(restored.coords_bohr, field.coords_bohr)
+            np.testing.assert_array_equal(restored.charges, field.charges)
+            assert restored.coords_bohr.flags.writeable is False
+            assert restored.charges.flags.writeable is False
+            with pytest.raises(ValueError, match="read-only"):
+                restored.coords_bohr[...] = 0.0
+            with pytest.raises(ValueError, match="read-only"):
+                restored.charges[...] = 0.0
+
+    # Tampered pickle payloads on PointChargeField (NaN coords or charges) fail closed.
+    raw_field = pickle.dumps(field_bohr)
+    with pytest.raises(ValueError, match="coords_bohr"):
+        pickle.loads(_replace_f64_bytes(raw_field, float(field_bohr.coords_bohr[0, 0]), math.nan))
+    with pytest.raises(ValueError, match="charges"):
+        pickle.loads(_replace_f64_bytes(raw_field, -0.834, math.nan))
+
+    # In-memory mutation bypassing __post_init__ is rejected on deepcopy and pickle.
+    bad_field = copy.deepcopy(field_bohr)
+    object.__setattr__(bad_field, "charges", np.array([math.nan, 0.417], dtype=np.float64))
+    with pytest.raises(ValueError, match="charges"):
+        copy.deepcopy(bad_field)
+    with pytest.raises(ValueError, match="charges"):
+        pickle.loads(pickle.dumps(bad_field))
+
+    # Frozen PointChargeField subclass preserves extra dataclass fields and read-only flags.
+    tagged = _TaggedPointChargeField(
+        coords_bohr=field_bohr.coords_bohr,
+        charges=field_bohr.charges,
+        include_nuc_mm=False,
+        tag="protein_shell_a",
+    )
+    for restored_sub in (
+        pickle.loads(pickle.dumps(tagged)),
+        copy.copy(tagged),
+        copy.deepcopy(tagged),
+    ):
+        assert type(restored_sub) is _TaggedPointChargeField
+        assert restored_sub.tag == "protein_shell_a"
+        assert restored_sub.include_nuc_mm is False
+        np.testing.assert_array_equal(restored_sub.coords_bohr, tagged.coords_bohr)
+        np.testing.assert_array_equal(restored_sub.charges, tagged.charges)
+        assert restored_sub.coords_bohr.flags.writeable is False
+        assert restored_sub.charges.flags.writeable is False
+
+    # 2. Nested HoldoutSettings, RateParameterEntry, PhotophysicalRates, and mm_field
+    #    re-run constructor validation both standalone and inside ProtocolInputs.
+    inputs = _sample_protocol_inputs()
+    inputs_dc = copy.deepcopy(inputs)
+    inputs_pk = pickle.loads(pickle.dumps(inputs))
+    for restored_inputs in (inputs_dc, inputs_pk):
+        assert restored_inputs == inputs
+        assert restored_inputs.mm_field.coords_bohr.flags.writeable is False
+        assert restored_inputs.mm_field.charges.flags.writeable is False
+
+    # Standalone tampered pickles for nested records.
+    hs = inputs.holdout_settings
+    assert pickle.loads(pickle.dumps(hs)) == hs
+    assert copy.deepcopy(hs) == hs
+    with pytest.raises(ValueError, match="holdout_secondary_intensity_w_cm2"):
+        pickle.loads(_replace_f64_bytes(pickle.dumps(hs), 500.0, math.nan))
+    with pytest.raises(ValueError, match="signal_floor"):
+        pickle.loads(_replace_f64_bytes(pickle.dumps(hs), 1e-12, -1e-12))
+
+    entry = next(e for e in inputs.rate_parameters if e.name == "k_risc")
+    assert pickle.loads(pickle.dumps(entry)) == entry
+    assert copy.deepcopy(entry) == entry
+    with pytest.raises(ValueError, match="value"):
+        pickle.loads(_replace_f64_bytes(pickle.dumps(entry), 8.0e9, math.nan))
+    with pytest.raises(ValueError, match="uncertainty_bounds"):
+        pickle.loads(_replace_f64_bytes(pickle.dumps(entry), 2.0e9, 1.0e10))
+
+    rates = inputs.rates
+    assert pickle.loads(pickle.dumps(rates)) == rates
+    assert copy.deepcopy(rates) == rates
+    with pytest.raises(ValueError, match="k_r"):
+        pickle.loads(_replace_f64_bytes(pickle.dumps(rates), 2.0e8, math.nan))
+    with pytest.raises(ValueError, match="primary_wavelength_nm"):
+        pickle.loads(_replace_f64_bytes(pickle.dumps(rates), 515.0, -515.0))
+    bad_rates = copy.deepcopy(rates)
+    object.__setattr__(bad_rates, "k_s1_to_d", 10.0)
+    with pytest.raises(ValueError, match="include_second_dark"):
+        pickle.loads(pickle.dumps(bad_rates))
+
+    # Tampered nested fields inside a pickled ProtocolInputs fail on pickle.loads.
+    raw_inputs = pickle.dumps(inputs)
+    with pytest.raises(ValueError, match="signal_floor"):
+        pickle.loads(_replace_f64_bytes(raw_inputs, 1e-12, math.nan))
+    with pytest.raises(ValueError, match="coords_bohr"):
+        pickle.loads(_replace_f64_bytes(raw_inputs, 4.5, math.nan))
+    with pytest.raises(ValueError, match="k_tn_ic"):
+        pickle.loads(_replace_f64_bytes(raw_inputs, 9.0e10, math.nan))
+
+    # 3. ProtocolInputs.__post_init__ mm_net_charge overflow, non-finite, and formatting guards.
+    huge_field = PointChargeField(
+        coords_bohr=np.array([[0.0, 0.0, 4.0], [0.0, 1.4, 4.5]], dtype=np.float64),
+        charges=np.array([1e308, 1e308], dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="overflowed float64"):
+        replace(inputs, selected_mm_indices=(0, 1), mm_field=huge_field, mm_net_charge=0.0)
+
+    nan_field = PointChargeField(
+        coords_bohr=np.array([[0.0, 0.0, 4.0]], dtype=np.float64),
+        charges=np.array([0.0], dtype=np.float64),
+    )
+    object.__setattr__(nan_field, "charges", np.array([math.nan], dtype=np.float64))
+    with pytest.raises(ValueError, match="must be finite"):
+        replace(inputs, selected_mm_indices=(0,), mm_field=nan_field, mm_net_charge=0.0)
+
+    offset_field = PointChargeField(
+        coords_bohr=np.array([[0.0, 0.0, 4.0]], dtype=np.float64),
+        charges=np.array([100.00001], dtype=np.float64),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        replace(inputs, selected_mm_indices=(0,), mm_field=offset_field, mm_net_charge=100.0)
+    err_text = str(exc_info.value)
+    assert "100.00001" in err_text
+    assert "100)" in err_text
+    assert "diff=+1e-05" in err_text
+
+    # 4. Digest helpers refuse NaN and Inf so non-finite values can never be hashed.
+    for bad_val in (math.nan, math.inf, -math.inf):
+        with pytest.raises(ValueError, match="non-finite"):
+            _update_f64(hashlib.sha256(), bad_val)
+        with pytest.raises(ValueError, match="non-finite"):
+            _update_f64_seq(hashlib.sha256(), (1.0, bad_val))
+        with pytest.raises(ValueError, match="non-finite"):
+            _update_f64_array(hashlib.sha256(), np.array([[1.0, bad_val]], dtype=np.float64))
+
+    corrupt_inputs = copy.deepcopy(inputs)
+    object.__setattr__(corrupt_inputs, "min_state_overlap", math.nan)
+    with pytest.raises(ValueError, match="non-finite"):
+        freeze_prediction_protocol(corrupt_inputs)
+
+    corrupt_geom = copy.deepcopy(inputs)
+    bad_geom = inputs.geometry_positions_bohr.copy()
+    bad_geom[0, 0] = math.inf
+    object.__setattr__(corrupt_geom, "geometry_positions_bohr", bad_geom)
+    with pytest.raises(ValueError, match="non-finite"):
+        verify_protocol_integrity(freeze_prediction_protocol(inputs), corrupt_geom)
+
+    # 5. _predict_rate_se_and_halfwidth avoids discarded residuals in WLS mode and
+    #    anchors OLS residuals against baseline cancellation.
+    cal_i2 = (200.0, 400.0, 600.0, 800.0)
+    cal_sigma = (10.0, 20.0, 30.0, 40.0)
+    se_wls_normal, half_wls_normal = _predict_rate_se_and_halfwidth(
+        cal_i2, (100.0, 200.0, 300.0, 400.0), 500.0, rate_standard_errors_s_inv=cal_sigma
+    )
+    se_wls_extreme, half_wls_extreme = _predict_rate_se_and_halfwidth(
+        cal_i2, (1e308, 1.0, 2.0, 3.0), 500.0, rate_standard_errors_s_inv=cal_sigma
+    )
+    assert se_wls_extreme == se_wls_normal
+    assert half_wls_extreme == half_wls_normal
+
+    # Large baseline offset with tiny exact-float64 signal preserves full OLS SE precision.
+    # Multiples of 2^-18 are exact when added to 1e10, isolating residual cancellation.
+    step_exact = 2.0**-18
+    delta_rates = np.array(
+        [0.0, step_exact + 2.0 * step_exact, 2.0 * step_exact, 3.0 * step_exact],
+        dtype=np.float64,
+    )
+    offset = 1.0e10
+    se_base, half_base = _predict_rate_se_and_halfwidth(
+        cal_i2, delta_rates, 500.0, rate_standard_errors_s_inv=None
+    )
+    se_offset, half_offset = _predict_rate_se_and_halfwidth(
+        cal_i2, offset + delta_rates, 500.0, rate_standard_errors_s_inv=None
+    )
+    assert se_offset == pytest.approx(se_base, rel=1e-13, abs=0.0)
+    assert half_offset == pytest.approx(half_base, rel=1e-13, abs=0.0)
+
+    # Exact flat offset line has essentially zero OLS residual SE.
+    se_flat, _ = _predict_rate_se_and_halfwidth(
+        cal_i2,
+        np.array([1.0e10, 1.0e10 + 1.0, 1.0e10 + 2.0, 1.0e10 + 3.0], dtype=np.float64),
+        500.0,
+        rate_standard_errors_s_inv=None,
+    )
+    assert se_flat < 1e-14

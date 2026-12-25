@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -485,6 +485,15 @@ def marcus_jortner_isc_rate(
     return rate
 
 
+def _rebuild_photophysical_rates(
+    cls: type[PhotophysicalRates],
+    values: dict[str, object],
+) -> PhotophysicalRates:
+    """Rebuild a pickled or copied PhotophysicalRates through its validating constructor."""
+
+    return cls(**values)
+
+
 @dataclass(frozen=True)
 class PhotophysicalRates:
     """Rate constants and cross sections for 4-state or 5-state photophysics models.
@@ -542,6 +551,14 @@ class PhotophysicalRates:
     k_d_decay: float = 0.0
     sigma_d_to_s0_cm2: float = 0.0
     sigma_d_to_s1_cm2: float = 0.0
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild through the validating constructor on pickle and deepcopy."""
+
+        return (
+            _rebuild_photophysical_rates,
+            (type(self), {f.name: getattr(self, f.name) for f in fields(self)}),
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.include_second_dark, bool):

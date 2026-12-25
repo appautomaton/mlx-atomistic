@@ -1047,3 +1047,34 @@ def test_weighted_block_stats_extreme_weight_scales_and_peaked_boltzmann_varianc
         # wsq = eps * (10^2 + 20^2) = 500 * eps, denom = 4 * eps, var = 125.0.
         assert stats.block_variance == pytest.approx(125.0, rel=1e-11, abs=0.0)
         assert stats.standard_error == pytest.approx(math.sqrt(125.0), rel=1e-11, abs=0.0)
+
+    # Anchored grand mean and deviations prevent catastrophic variance blowup at large offset.
+    peaked_w = [1.0, 0.56e-16, 0.56e-16]
+    const_offset = compute_weighted_block_stats([8.5e9, 8.5e9, 8.5e9], peaked_w, block_size=1)
+    assert const_offset.mean == 8.5e9
+    assert const_offset.block_variance == 0.0
+    assert const_offset.standard_error == 0.0
+
+    shifted_offset = compute_weighted_block_stats(
+        [8.5e9, 8.5e9 + 1.0, 8.5e9 + 2.0], peaked_w, block_size=1
+    )
+    assert shifted_offset.mean == pytest.approx(8.5e9, rel=1e-15, abs=0.0)
+    assert shifted_offset.block_variance == pytest.approx(1.25, rel=1e-11, abs=0.0)
+    assert shifted_offset.standard_error == pytest.approx(math.sqrt(1.25), rel=1e-11, abs=0.0)
+
+    # Anchoring inside multi-observation blocks preserves zero variance on constant large offsets.
+    multi_blk = compute_weighted_block_stats(
+        [8.5e9, 8.5e9, 8.5e9, 8.5e9],
+        [1.0, 1.12e-16, 1.0, 1.0],
+        block_size=2,
+    )
+    assert multi_blk.mean == 8.5e9
+    assert multi_blk.block_variance == 0.0
+    assert multi_blk.standard_error == 0.0
+
+    # Extreme +/-1e308 inputs fall back cleanly when shifted differences overflow float64.
+    extreme_single = compute_weighted_block_stats([1.0e308, -1.0e308], [1.0, 1.0], block_size=2)
+    assert extreme_single.mean == 0.0
+    assert extreme_single.block_variance is None
+    with pytest.raises(ValueError, match="overflowed float64"):
+        compute_weighted_block_stats([1.0e308, -1.0e308], [1.0, 1.0], block_size=1)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import numpy as np
 
@@ -46,6 +46,15 @@ def _as_real_f64_copy(value: object, name: str) -> np.ndarray:
     return np.array(raw, dtype=np.float64, copy=True, order="C")
 
 
+def _rebuild_point_charge_field(
+    cls: type[PointChargeField],
+    values: dict[str, object],
+) -> PointChargeField:
+    """Rebuild a pickled or copied PointChargeField through its validating constructor."""
+
+    return cls(**values)
+
+
 @dataclass(frozen=True)
 class PointChargeField:
     """Immutable classical point-charge field for QM/MM electrostatic embedding.
@@ -68,6 +77,14 @@ class PointChargeField:
     coords_bohr: np.ndarray
     charges: np.ndarray
     include_nuc_mm: bool = True
+
+    def __reduce__(self) -> tuple[object, ...]:
+        """Rebuild through the validating constructor on pickle and deepcopy."""
+
+        return (
+            _rebuild_point_charge_field,
+            (type(self), {f.name: getattr(self, f.name) for f in fields(self)}),
+        )
 
     def __post_init__(self) -> None:
         if not isinstance(self.include_nuc_mm, bool):
