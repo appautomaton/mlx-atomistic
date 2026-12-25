@@ -78,10 +78,12 @@ photophysics runtime:
    `mx.matmul`) inside bounded scratch and cache limits. Three-center
    integral builds screen primitive pairs and can apply Cauchy-Schwarz
    bounds. Molecular grids prune angular points and negligible weights, and
-   XC kernels mask low densities. `project-derived` Spatial screening of
-   atomic-orbital shells against each grid chunk is not implemented. The
-   grid evaluator still computes every shell at every point, so add this
-   screening before scaling to large quantum regions.
+   XC kernels mask low densities. `current-verified`
+   [`eval_ao_on_grid`](../src/mlx_atomistic/qc/mol_grids.py) screens
+   atomic-orbital shells against each grid chunk bounding box and point
+   using conservative `1e-15` upper-bound cutoffs, while
+   [`eval_ao_on_grid_deriv2`](../src/mlx_atomistic/qc/mol_ks_grad.py)
+   remains unscreened so GGA nuclear gradients gain no AO speedup there.
 2. **Ensemble batching and frozen holdouts.** `current-verified`
    [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py)
    batches the broadening of precomputed transitions across frames.
