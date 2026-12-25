@@ -9,6 +9,7 @@ from dataclasses import replace
 import mlx.core as mx
 import numpy as np
 import pytest
+import scipy.linalg
 
 import mlx_atomistic.qc.mol_tda_grad as mol_tda_grad
 from mlx_atomistic.core import Cell
@@ -926,8 +927,25 @@ def test_supplied_rks_result_must_satisfy_current_fock(h2o_sto3g_fd_bundles):
     assert run_ri_tda_gradient(sys0, orb0, grid=grid_a, rks_result=rks_a, **options).cpks_converged
 
     shifted = rks_a.orbital_energies + 1e-3 * np.arange(rks_a.n_mo)
-    for grid, result in ((grid_b, rks_a), (grid_a, replace(rks_a, orbital_energies=shifted))):
-        with pytest.raises(ValueError, match="max Fock residual"):
+    # One Fock build from the core guess, marked converged. Its fields agree with the guess
+    # density, but the occupied orbitals do not reproduce that density.
+    first = run_rks(
+        ints0, orb0, grid_a, functional="lda", config=replace(config, max_iterations=1)
+    )
+    _, guess = scipy.linalg.eigh(ints0.kinetic + ints0.nuclear, ints0.overlap)
+    guess_density = 2.0 * guess[:, : first.n_occ] @ guess[:, : first.n_occ].T
+    for grid, result, pattern in (
+        (grid_b, rks_a, "max Fock residual"),
+        (grid_a, replace(rks_a, orbital_energies=shifted), "max Fock residual"),
+        (grid_a, replace(rks_a, fock_matrix=rks_a.fock_matrix + 1e-3), "max Fock residual"),
+        (grid_a, replace(first, converged=True), "max Fock residual"),
+        (
+            grid_a,
+            replace(first, converged=True, density_matrix=guess_density),
+            "does not match its occupied orbitals",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
             run_ri_tda_gradient(sys0, orb0, grid=grid, rks_result=result, **options)
 
 
@@ -960,7 +978,13 @@ def test_supplied_tda_result_accuracy_near_crossing():
             grid_backend="cpu",
         )
 
-    assert gradient(tda).cpks_converged
+    res = gradient(tda)
+    assert res.cpks_converged
+    np.testing.assert_allclose(res.transition_dipole, tda.transition_dipoles[1], atol=1e-12)
+    np.testing.assert_allclose(res.oscillator_strength, tda.oscillator_strengths[1], atol=1e-12)
+    # Edited dipoles in a supplied result are not passed on.
+    edited = gradient(replace(tda, transition_dipoles=5.0 * tda.transition_dipoles))
+    np.testing.assert_array_equal(edited.transition_dipole, res.transition_dipole)
 
     def rotated(first, second, angle):
         amps = np.array(tda.amplitudes)
@@ -991,8 +1015,9 @@ def test_supplied_tda_result_accuracy_near_crossing():
     for bad, pattern in (
         # This rotation leaves a residual of only 7e-6 Hartree.
         (rotated(1, 2, 0.01), inaccurate),
-        # The mixed-in root is not part of the result, and the energy error is only 6e-7 Hartree.
-        (without(rotated(1, 3, 0.002), 3), inaccurate),
+        # The mixed-in root is not part of the result. Its residual of about 1.4e-5 Hartree is
+        # rejected only because the limit shrinks with the gap to the highest supplied root.
+        (without(rotated(1, 3, 1e-4), 3), inaccurate),
         (replace(tda, excitation_energies=energies), inaccurate),
         (without(tda, 0), "missing a root below"),
     ):

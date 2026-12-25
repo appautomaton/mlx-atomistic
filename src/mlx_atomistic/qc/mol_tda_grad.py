@@ -181,8 +181,10 @@ _GXC_REL_STEP: float = 2e-3
 # perturbation, so skipped points contribute below 1e-300, and 24 * h**2 stays finite.
 _GXC_MIN_REL_SCALE: float = 1e-150
 _AMPLITUDE_ORTHONORMALITY_TOL: float = 1e-6
-# Limits for supplied results, as (float64, FP32) pairs in Hartree or radians. They keep the
-# force error from an accepted result within the gradient tolerance of each precision.
+# Limits for supplied results, as (float64, FP32) pairs in Hartree or radians. They sit well
+# above converged solver output. An edit just inside a limit can still change forces by a few
+# 1e-5 Hartree/bohr.
+_SUPPLIED_DENSITY_TOL: float = 1e-8
 _SUPPLIED_FOCK_TOL: tuple[float, float] = (3e-5, 1e-4)
 _SUPPLIED_TDA_ENERGY_TOL: tuple[float, float] = (1e-6, 5e-5)
 _SUPPLIED_TDA_MIXING_TOL: tuple[float, float] = (1e-5, 3e-4)
@@ -1843,13 +1845,22 @@ def _validate_supplied_rks_fock(
 ) -> None:
     """Require a supplied `RKSResult` to be self-consistent on the current inputs.
 
-    Rebuilds the float64 Fock matrix from the supplied density and compares it with
+    Rebuilds the float64 Fock matrix from the occupied orbitals and compares it with
     the stored Fock matrix, orbitals, and orbital energies. This detects results
     from another quadrature or functional definition, which can share the grid
     label, the point count, and the functional name.
     """
 
-    density = np.ascontiguousarray(rks.density_matrix, dtype=np.float64)
+    c_mo = rks.mo_coefficients
+    c_occ = c_mo[:, : rks.n_occ]
+    density = np.ascontiguousarray(2.0 * (c_occ @ c_occ.T), dtype=np.float64)
+    density_err = float(np.max(np.abs(density - rks.density_matrix)))
+    if not density_err <= _SUPPLIED_DENSITY_TOL:
+        msg = (
+            "rks_result.density_matrix does not match its occupied orbitals "
+            f"(max error {density_err:.3e})"
+        )
+        raise ValueError(msg)
     fock = integrals.kinetic + integrals.nuclear
     fock = fock + _ks_fock_response_ao(
         b_scf,
@@ -1870,7 +1881,6 @@ def _validate_supplied_rks_fock(
             density_floor=density_floor,
         )
         fock = fock + v_xc
-    c_mo = rks.mo_coefficients
     fock_mo = c_mo.T @ fock @ c_mo
     residual = max(
         float(np.max(np.abs(fock_mo - np.diag(rks.orbital_energies)))),
@@ -1882,7 +1892,8 @@ def _validate_supplied_rks_fock(
         msg = (
             "rks_result orbitals, orbital energies, or Fock matrix are inconsistent with the "
             f"current grid, functional, or integrals (max Fock residual {residual:.3e} Ha > "
-            f"{tol:.1e} Ha)"
+            f"{tol:.1e} Ha). Rerun the SCF on these inputs, with tighter thresholds if it was "
+            "loosely converged"
         )
         raise ValueError(msg)
 
@@ -2521,18 +2532,14 @@ def _run_ri_tda_gradient_core(
     x_amp = np.ascontiguousarray(phase_sign * tda.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
 
-    if tda.transition_dipoles is not None and tda.oscillator_strengths is not None:
-        tdip = np.ascontiguousarray(phase_sign * tda.transition_dipoles[root0], dtype=np.float64)
-        osc = float(tda.oscillator_strengths[root0])
+    # Computed here because dipoles in a supplied result are not otherwise verified.
+    if spin_norm == "triplet":
+        tdip = np.zeros(3, dtype=np.float64)
     else:
-        if spin_norm == "triplet":
-            tdip = np.zeros(3, dtype=np.float64)
-            osc = 0.0
-        else:
-            dip_ao = compute_dipole_integrals(orb_basis)
-            r_ov = np.einsum("xuv,ui,va->xia", dip_ao, c_act, c_vir)
-            tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x_amp, r_ov)
-            osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
+        dip_ao = compute_dipole_integrals(orb_basis)
+        r_ov = np.einsum("xuv,ui,va->xia", dip_ao, c_act, c_vir, optimize=True)
+        tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x_amp, r_ov)
+    osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
 
     # 1. Ground-state RI-RKS nuclear gradient component.
     d_rks = 2.0 * (c_occ @ c_occ.T)
