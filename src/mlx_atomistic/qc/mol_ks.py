@@ -1201,6 +1201,12 @@ class UKSConfig:
         object.__setattr__(self, "ozaki_min_ops", min_ops)
 
 
+def _require_optional_eri_precision(value: object) -> None:
+    if value not in (None, "fp64", "fp32"):
+        msg = f"eri_precision must be 'fp64', 'fp32', or None, got {value!r}"
+        raise ValueError(msg)
+
+
 @dataclass(frozen=True)
 class RKSResult:
     """Result container for a closed-shell molecular RI-RKS SCF calculation.
@@ -1256,6 +1262,9 @@ class RKSResult:
             used. The response solvers take omitted options from it. A grid passed by
             the caller is kept as a reference. ``None`` if unknown, as for a result
             stored before this field existed.
+        eri_precision: Precision of the three-center integrals that the SCF used,
+            ``"fp64"`` or ``"fp32"``, as recorded by its `RIIntegrals`. ``None`` if
+            unknown, as for a result stored before this field existed.
     """
 
     converged: bool
@@ -1291,8 +1300,10 @@ class RKSResult:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     ks_model: KSModel | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
 
     def __post_init__(self) -> None:
+        _require_optional_eri_precision(self.eri_precision)
         n_mo = int(self.n_mo)
         n_ao = int(np.asarray(self.overlap_matrix).shape[0])
         object.__setattr__(
@@ -1359,6 +1370,7 @@ class RKSResult:
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and self.eri_schwarz_tol == other.eri_schwarz_tol
             and self.ks_model == other.ks_model
+            and self.eri_precision == other.eri_precision
             and np.array_equal(self.orbital_energies, other.orbital_energies)
             and np.array_equal(self.mo_coefficients, other.mo_coefficients)
             and np.array_equal(self.density_matrix, other.density_matrix)
@@ -1441,6 +1453,9 @@ class UKSResult:
             used. The response solvers take omitted options from it. A grid passed by
             the caller is kept as a reference. ``None`` if unknown, as for a result
             stored before this field existed.
+        eri_precision: Precision of the three-center integrals that the SCF used,
+            ``"fp64"`` or ``"fp32"``, as recorded by its `RIIntegrals`. ``None`` if
+            unknown, as for a result stored before this field existed.
     """
 
     converged: bool
@@ -1487,8 +1502,10 @@ class UKSResult:
     eri_schwarz_tol: float | None = None
     charge_transfer_suspected: bool = False
     ks_model: KSModel | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
 
     def __post_init__(self) -> None:
+        _require_optional_eri_precision(self.eri_precision)
         n_mo = int(self.n_mo)
         n_ao = int(np.asarray(self.overlap_matrix).shape[0])
         for name, shape in (
@@ -1545,6 +1562,7 @@ class UKSResult:
             and self.eri_schwarz_tol == other.eri_schwarz_tol
             and self.charge_transfer_suspected == other.charge_transfer_suspected
             and self.ks_model == other.ks_model
+            and self.eri_precision == other.eri_precision
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -1595,6 +1613,7 @@ class _SCFProvenance:
     electronic_embedding_fingerprint: str | None
     core_hamiltonian_fingerprint: str | None
     eri_schwarz_tol: float | None
+    eri_precision: Literal["fp64", "fp32"] | None
 
 
 def _extract_provenance(integrals: RIIntegrals) -> _SCFProvenance:
@@ -1618,6 +1637,7 @@ def _extract_provenance(integrals: RIIntegrals) -> _SCFProvenance:
         electronic_embedding_fingerprint=emb_fp,
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
+        eri_precision=getattr(integrals, "eri_precision", None),
     )
 
 
@@ -1992,6 +2012,7 @@ def run_rks(
         core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
         eri_schwarz_tol=prov.eri_schwarz_tol,
         ks_model=KSModel.from_inputs(spec, cfg.density_floor, grid),
+        eri_precision=prov.eri_precision,
     )
 
 
@@ -2789,6 +2810,7 @@ def _run_uks_scf(
         core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
         eri_schwarz_tol=prov.eri_schwarz_tol,
         ks_model=KSModel.from_inputs(spec, cfg.density_floor, grid),
+        eri_precision=prov.eri_precision,
     )
     return result, moved
 
