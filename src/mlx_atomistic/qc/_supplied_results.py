@@ -63,6 +63,57 @@ def validate_supplied_scf(
         raise ValueError(msg)
 
 
+def validate_supplied_occupied_orbitals(
+    c_mo: tuple[np.ndarray, np.ndarray],
+    mo_energies: tuple[np.ndarray, np.ndarray],
+    n_occ: tuple[int, int],
+    focks: tuple[np.ndarray, np.ndarray],
+    stored_focks: tuple[np.ndarray, np.ndarray] | None,
+    name: str,
+    *,
+    is_fp32: bool,
+) -> None:
+    """Require the occupied orbitals of a supplied UKS result to fit the current inputs.
+
+    This covers what a ground-state gradient uses, and nothing else. Virtual orbitals are
+    not checked, so passing does not qualify a result for excited-state methods. They are
+    left out because the PBE potential of an empty orbital diverges where one spin density
+    vanishes. There, valid FP32 results differ from a float64 rebuild by about 1e-3 Ha.
+
+    Args:
+        c_mo: Alpha and beta MO coefficients of shape ``(n_ao, n_mo)``.
+        mo_energies: Alpha and beta orbital energies of shape ``(n_mo,)``.
+        n_occ: Alpha and beta occupied counts.
+        focks: Alpha and beta float64 Fock matrices, rebuilt from the occupied orbitals on
+            the current inputs.
+        stored_focks: Alpha and beta Fock matrices of the result when the gradient uses
+            them, otherwise ``None``.
+        name: Argument name used in error messages.
+        is_fp32: Whether the result may come from an FP32 solver.
+
+    Raises:
+        ValueError: If a residual exceeds its limit.
+    """
+
+    residual = 0.0
+    for spin in range(2):
+        c_occ = c_mo[spin][:, : n_occ[spin]]
+        fock_occ = c_mo[spin].T @ focks[spin] @ c_occ
+        fock_occ[np.diag_indices(n_occ[spin])] -= mo_energies[spin][: n_occ[spin]]
+        residual = max(residual, float(np.max(np.abs(fock_occ), initial=0.0)))
+        if stored_focks is not None:
+            stored_err = (focks[spin] - stored_focks[spin]) @ c_occ
+            residual = max(residual, float(np.max(np.abs(stored_err), initial=0.0)))
+    tol = _SUPPLIED_FOCK_TOL[is_fp32]
+    if not residual <= tol:
+        msg = (
+            f"{name} occupied orbitals, their energies, or Fock matrices are inconsistent with "
+            f"the current inputs (max Fock residual {residual:.3e} Ha > {tol:.1e} Ha). Rerun the "
+            "SCF on these inputs, with tighter thresholds if it was loosely converged"
+        )
+        raise ValueError(msg)
+
+
 def validate_supplied_root(
     amplitudes: np.ndarray,
     energies: np.ndarray,

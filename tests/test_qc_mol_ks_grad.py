@@ -23,6 +23,7 @@ from mlx_atomistic.qc.mol_grids import MolecularGrid, build_molecular_grid, eval
 from mlx_atomistic.qc.mol_ks import (
     RKSConfig,
     UKSConfig,
+    UKSResult,
     build_ri_b_lr_tensor,
     compute_eri_2c_lr,
     compute_eri_3c_lr,
@@ -1068,6 +1069,120 @@ def test_rks_gradient_requires_a_result_that_fits_the_inputs(
             rks_result=replace(rks, density_matrix=0.999 * rks.density_matrix),
             **options,
         )
+
+
+@pytest.mark.parametrize("supply_integrals", [True, False])
+@pytest.mark.parametrize("functional", ["pbe", "b3lyp", "cam-b3lyp"])
+def test_uks_gradient_requires_occupied_orbitals_that_fit_the_inputs(
+    functional: str, supply_integrals: bool
+) -> None:
+    """Verify a supplied UKS result is checked for the quantities its gradient uses."""
+
+    mol = _oh_radical()
+    charges = PointChargeField(coords_bohr=np.array([[0.0, 0.0, 7.0]]), charges=np.array([0.4]))
+    grid_a, grid_b = _equal_size_grids(mol)
+    basis = load_basis(mol, "sto-3g")
+    aux = load_basis(mol, default_aux_basis("sto-3g", role="jkfit"))
+    ints = build_ri_integrals(mol, basis, aux_basis=aux, point_charges=charges)
+    spec = resolve_functional(functional)
+    b_lr = (
+        build_ri_b_lr_tensor(basis, aux, spec.range_sep_omega_bohr_inv)
+        if spec.lr_exchange_beta
+        else None
+    )
+    # The default SCF thresholds must pass.
+    config = UKSConfig(functional=functional, grid_level="coarse", backend="cpu")
+    uks = run_uks(ints, basis, grid_a, spin=1, b_tensor_lr=b_lr, config=config)
+    options = {
+        "functional": functional,
+        "aux_basis": aux,
+        "point_charges": charges,
+        "backend": "cpu",
+        "eri_backend": "cpu",
+        **({"integrals": ints} if supply_integrals else {}),
+    }
+
+    def gradient(result: UKSResult | None, grid: MolecularGrid = grid_a) -> np.ndarray:
+        return run_uks_gradient(mol, basis, grid=grid, uks_result=result, **options).gradient
+
+    np.testing.assert_allclose(gradient(uks), gradient(None), rtol=0.0, atol=1e-6)
+
+    ramp = 1e-3 * np.arange(uks.n_mo)
+    with pytest.raises(ValueError, match="max Fock residual"):
+        gradient(uks, grid_b)
+    for name in ("mo_energies_alpha", "mo_energies_beta"):
+        with pytest.raises(ValueError, match="max Fock residual"):
+            gradient(replace(uks, **{name: getattr(uks, name) + ramp}))
+    # The gradient does not use virtual orbitals, so they are neither checked nor certified.
+    virtual = np.where(np.arange(uks.n_mo) < uks.n_beta, 0.0, 1e-2)
+    edited = replace(uks, mo_energies_beta=uks.mo_energies_beta + virtual)
+    np.testing.assert_array_equal(gradient(edited), gradient(uks))
+
+
+def test_uks_gradient_checks_the_stored_fock_matrix_only_when_it_is_used() -> None:
+    """Verify an edited Fock matrix is rejected when the basis has dropped functions."""
+
+    mol = _oh_radical()
+    basis = load_basis(mol, "sto-3g")
+    aux = load_basis(mol, default_aux_basis("sto-3g", role="jkfit"))
+    ints = build_ri_integrals(mol, basis, aux_basis=aux)
+    grid = build_molecular_grid(mol, level="coarse", n_radial=12, angular_degree=7)
+    cutoff = 1.01 * float(np.linalg.eigvalsh(ints.overlap)[0])
+    options = {"functional": "blyp", "aux_basis": aux, "integrals": ints, "backend": "cpu"}
+
+    def solve(lindep_ao: float) -> UKSResult:
+        config = UKSConfig(
+            functional="blyp", grid_level="coarse", backend="cpu", lindep_ao=lindep_ao
+        )
+        return run_uks(ints, basis, grid, spin=1, config=config)
+
+    def gradient(result: UKSResult) -> np.ndarray:
+        return run_uks_gradient(mol, basis, grid=grid, uks_result=result, **options).gradient
+
+    full, dropped = solve(1e-10), solve(cutoff)
+    assert (full.n_mo, dropped.n_mo) == (basis.n_ao, basis.n_ao - 1)
+    gradient(dropped)
+    for name in ("fock_matrix_alpha", "fock_matrix_beta"):
+        edited = replace(full, **{name: getattr(full, name) + 1e-3})
+        np.testing.assert_array_equal(gradient(edited), gradient(full))
+        with pytest.raises(ValueError, match="max Fock residual"):
+            gradient(replace(dropped, **{name: getattr(dropped, name) + 1e-3}))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("functional", ["pbe", "pbe0"])
+def test_uks_gradient_accepts_fp32_results_with_empty_beta_regions(functional: str) -> None:
+    """Verify FP32 results pass although the PBE potential of empty orbitals is imprecise."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    systems = (
+        (["N", "He"], [[0.0, 0.0, 0.0], [0.0, 0.0, 16.0]], 3),
+        (["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 2.5]], 2),
+        (["O", "O"], [[0.0, 0.0, 0.0], [0.0, 0.0, 2.282]], 2),
+    )
+    for symbols, positions, spin in systems:
+        mol = MolecularSystem.from_positions(symbols, positions, spin=spin, unit="bohr")
+        basis = load_basis(mol, "def2-svp")
+        ints = build_ri_integrals(mol, basis)
+        grid = build_molecular_grid(mol, level="coarse")
+        options = {"functional": functional, "grid": grid, "integrals": ints, "backend": "cpu"}
+        reference = run_uks_gradient(mol, basis, **options).gradient
+        for backend, grid_backend in (("cpu", "mlx_fp32"), ("mlx_fp32", "mlx_fp32")):
+            config = UKSConfig(
+                functional=functional,
+                grid_level="coarse",
+                backend=backend,
+                grid_backend=grid_backend,
+                energy_tol=1e-6,
+                density_tol=1e-5,
+                grad_tol=1e-5,
+            )
+            uks = run_uks(ints, basis, grid, spin=spin, config=config)
+            assert uks.converged is True
+            supplied = run_uks_gradient(mol, basis, uks_result=uks, **options).gradient
+            np.testing.assert_allclose(supplied, reference, rtol=0.0, atol=5e-5)
 
 
 def test_ks_gradient_fail_closed_validation() -> None:
