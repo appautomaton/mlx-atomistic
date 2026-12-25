@@ -149,11 +149,20 @@ uv run --no-project scripts/worktree.py list
 uv run --no-project scripts/worktree.py remove my-feature
 ```
 
-`scripts/worktree.py` resolves the primary checkout via Git even from a linked tree, branches
-`feat/<name>` (or `--branch`) from the current committed `HEAD` (or `--base`), and runs
-`uv sync --locked` with inherited `UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` stripped so the
-worktree gets its own test `.venv` from the global `uv` cache via copy-on-write. Pass
-`--no-sync` to skip syncing or `--offline` to use only cached wheels. Shared `.env` (when
+`create` fetches `origin/main` and starts `feat/<name>` (or `--branch`) at that commit,
+even from a linked checkout. It leaves local `main` and existing checkouts untouched.
+If the fetch fails, creation stops before writing a branch or worktree. Repositories
+without an `origin` remote default to the calling checkout's committed `HEAD`.
+
+- Pass `--base HEAD` to build on the current branch or `--base <SHA>` to pin a local commit.
+  An explicit `--base origin/main` also refreshes that ref.
+- Pass `--offline` to use the cached `origin/main` and cached wheels. A cached ref can
+  be stale. If it is missing, fetch first or choose an explicit local base.
+- Pass `--no-sync` to skip environment setup. The Git refresh still runs unless offline.
+
+The script resolves the primary checkout via Git and runs `uv sync --locked` with inherited
+`UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` stripped so the worktree gets its own test
+`.venv` from the global `uv` cache via copy-on-write. Shared `.env` (when
 present), `vendors/`, `results/models`, and `results/reference-inputs` are linked by symlink
 when present (read-only by convention, not enforced by the OS), per-tree outputs stay isolated
 inside the worktree's own `results/` directory, failed setup leaves the checkout intact for

@@ -180,6 +180,57 @@ def test_remove_blocks_if_reference_inputs_symlink_is_replaced(tmp_path: Path) -
     assert (ref_link / "keep.txt").exists()
 
 
+def test_default_base_refreshes_origin_main_even_from_linked_tree(tmp_path: Path) -> None:
+    upstream = _init_repo(tmp_path)
+    repo = tmp_path / "clone"
+    _git(tmp_path, "clone", str(upstream), str(repo))
+    original = _git(repo, "rev-parse", "HEAD")
+    linked = Path(wt.create_worktree("first", repo=repo, sync=False)["path"])
+    _git(
+        linked, "-c", "user.name=Test", "-c", "user.email=test@example.com",
+        "commit", "--allow-empty", "-m", "private feature",
+    )
+    feature = _git(linked, "rev-parse", "HEAD")
+    (repo / "README.md").write_text("local edits\n", encoding="utf-8")
+    (upstream / "README.md").write_text("new main\n", encoding="utf-8")
+    _git(upstream, "commit", "-am", "advance remote main")
+    latest = _git(upstream, "rev-parse", "HEAD")
+    assert _git(repo, "rev-parse", "origin/main") == original
+
+    created = wt.create_worktree("next", repo=linked / "pkg", sync=False)
+    target = Path(created["path"])
+    assert created["base_commit"] == _git(target, "rev-parse", "HEAD") == latest
+    assert json.loads(wt._meta_path(repo, "next").read_text())["base_commit"] == latest
+    assert _git(repo, "rev-parse", "origin/main") == latest
+    assert _git(repo, "rev-parse", "HEAD") == original
+    assert _git(linked, "rev-parse", "HEAD") == feature
+    assert (target / "README.md").read_text() == "new main\n"
+    assert (repo / "README.md").read_text() == "local edits\n"
+
+
+def test_unreachable_origin_never_silently_uses_stale_main(tmp_path: Path, capsys) -> None:
+    repo = _init_repo(tmp_path)
+    _git(repo, "remote", "add", "origin", str(tmp_path / "missing"))
+    with pytest.raises(wt.WorktreeError, match="origin/main"):
+        wt.create_worktree("missing", repo=repo, sync=False, offline=True)
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    cached = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "commit", "--allow-empty", "-m", "local only")
+    local = _git(repo, "rev-parse", "HEAD")
+    argv = ["--repo", str(repo), "create", "example", "--no-sync"]
+    assert wt.main(argv) == 1
+    assert "origin/main" in capsys.readouterr().err
+    assert not (repo / wt.WORKTREES_REL).exists()
+    assert not _git(repo, "branch", "--list", "feat/example")
+
+    assert wt.main([*argv, "--offline"]) == 0
+    output = capsys.readouterr()
+    assert "offline" in (output.out + output.err).lower()
+    assert _git(repo, "rev-parse", "feat/example") == cached
+    pinned = wt.create_worktree("pinned", repo=repo, base="HEAD", sync=False)
+    assert pinned["base_commit"] == local
+
+
 def test_dotenv_symlink_is_linked_and_replacement_blocks_remove(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     primary_env = repo / ".env"
