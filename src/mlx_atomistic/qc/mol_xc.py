@@ -10,6 +10,7 @@ import mlx.core as mx
 import numpy as np
 import scipy.special
 
+from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.mol_grids import (
     GridAOCache,
@@ -1230,7 +1231,7 @@ def _chunk_density_and_grad_metal_fp32(
             dchi_gpu = mx.array(
                 np.ascontiguousarray(ao_blk[1:4], dtype=np.float32), dtype=mx.float32
             )
-            f_gpu = mx.matmul(chi_gpu, d_gpu)
+            f_gpu = _gpu_gemm_fp32_nn(chi_gpu, d_gpu)
             rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
             gx_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[0], axis=1)
             gy_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[1], axis=1)
@@ -1244,7 +1245,7 @@ def _chunk_density_and_grad_metal_fp32(
                 dchi_gpu,
             )
         chi_gpu = mx.array(np.ascontiguousarray(ao_blk, dtype=np.float32), dtype=mx.float32)
-        f_gpu = mx.matmul(chi_gpu, d_gpu)
+        f_gpu = _gpu_gemm_fp32_nn(chi_gpu, d_gpu)
         rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
         mx.eval(rho_gpu)
         return np.asarray(rho_gpu, dtype=np.float64), None, chi_gpu, None
@@ -1260,18 +1261,25 @@ def _chunk_vxc_metal_fp32(
     is_gga: bool,
 ) -> np.ndarray:
     with mx.stream(mx.gpu):
-        a_gpu = mx.array(np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32))
+        a_gpu = mx.array(
+            np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32),
+            dtype=mx.float32,
+        )
         w_gpu = a_gpu[:, None] * chi_gpu
         if is_gga:
             assert dchi_gpu is not None and grad_coeff is not None
-            b_gpu = mx.array(np.ascontiguousarray(grad_coeff, dtype=np.float32))
+            b_gpu = mx.array(
+                np.ascontiguousarray(grad_coeff, dtype=np.float32),
+                dtype=mx.float32,
+            )
             w_gpu = (
                 w_gpu
                 + b_gpu[:, 0:1] * dchi_gpu[0]
                 + b_gpu[:, 1:2] * dchi_gpu[1]
                 + b_gpu[:, 2:3] * dchi_gpu[2]
             )
-        m_gpu = mx.matmul(mx.transpose(chi_gpu), w_gpu)
+        chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
+        m_gpu = _gpu_gemm_fp32_nn(chi_t_gpu, w_gpu)
         mx.eval(m_gpu)
         return np.asarray(m_gpu, dtype=np.float64)
 
@@ -1490,7 +1498,7 @@ def build_vxc_matrix_uks(
                         pa_gpu,
                         is_gga=spec.is_gga,
                     )
-                    fb_gpu = mx.matmul(chi_gpu, pb_gpu)
+                    fb_gpu = _gpu_gemm_fp32_nn(chi_gpu, pb_gpu)
                     rho_b_gpu = mx.sum(fb_gpu * chi_gpu, axis=1)
                     if spec.is_gga:
                         assert dchi_gpu is not None
