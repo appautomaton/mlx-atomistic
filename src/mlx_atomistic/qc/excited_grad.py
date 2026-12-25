@@ -100,6 +100,14 @@ from mlx_atomistic.qc.molecule import (
     _validate_real_numeric_positions,
 )
 from mlx_atomistic.qc.rhf import RHFConfig, RHFResult, run_rhf
+from mlx_atomistic.qc.state_tracking import (
+    StateTrackingError,
+    StateTrackingResult,
+    compute_cross_ao_overlap,
+    match_excited_states,
+    project_cis_amplitudes_across_geometries,
+    resolve_tracked_root,
+)
 
 __all__ = [
     "CISForceTerm",
@@ -164,6 +172,11 @@ class RICISGradientResult:
         cphf_converged: Whether the CPHF Z-vector solver met ``cphf_tol``.
         cphf_iterations: Number of preconditioned CG iterations executed.
         cphf_residual: Final maximum absolute CPHF residual entry.
+        state_amplitudes: Optional read-only float64 array of shape
+            ``(n_occ_active, n_virt)`` holding the phase-aligned CIS singles
+            amplitudes of the differentiated state.
+        tracking_result: Optional `StateTrackingResult` when
+            ``reference_amplitudes`` was used to select the target root.
     """
 
     gradient: np.ndarray
@@ -185,6 +198,8 @@ class RICISGradientResult:
     cphf_converged: bool
     cphf_iterations: int
     cphf_residual: float
+    state_amplitudes: np.ndarray | None = None
+    tracking_result: StateTrackingResult | None = None
 
     def __post_init__(self) -> None:
         grad_raw = _as_real_f64_contiguous(self.gradient, "gradient", copy=True)
@@ -260,6 +275,24 @@ class RICISGradientResult:
         object.__setattr__(
             self, "cphf_residual", _require_finite_real_scalar(self.cphf_residual, "cphf_residual")
         )
+        if self.state_amplitudes is not None:
+            sa = _as_real_f64_contiguous(self.state_amplitudes, "state_amplitudes", copy=True)
+            if sa.ndim != 2 or not np.all(np.isfinite(sa)):
+                msg = (
+                    "state_amplitudes must be a finite 2D float64 array, "
+                    f"got shape {sa.shape}"
+                )
+                raise ValueError(msg)
+            sa.setflags(write=False)
+            object.__setattr__(self, "state_amplitudes", sa)
+        if self.tracking_result is not None and not isinstance(
+            self.tracking_result, StateTrackingResult
+        ):
+            msg = (
+                "tracking_result must be a StateTrackingResult or None, "
+                f"got {type(self.tracking_result).__name__}"
+            )
+            raise ValueError(msg)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `RICISGradientResult` instances by exact value equality."""
@@ -279,6 +312,7 @@ class RICISGradientResult:
             and self.cphf_converged == other.cphf_converged
             and self.cphf_iterations == other.cphf_iterations
             and self.cphf_residual == other.cphf_residual
+            and self.tracking_result == other.tracking_result
             and np.array_equal(self.gradient, other.gradient)
             and np.array_equal(self.forces, other.forces)
             and np.array_equal(self.rhf_gradient, other.rhf_gradient)
@@ -286,6 +320,7 @@ class RICISGradientResult:
             and np.array_equal(self.transition_dipole, other.transition_dipole)
             and _opt_array_equal(self.mm_gradient, other.mm_gradient)
             and _opt_array_equal(self.mm_forces, other.mm_forces)
+            and _opt_array_equal(self.state_amplitudes, other.state_amplitudes)
         )
 
 
@@ -492,7 +527,92 @@ def _build_cis_r_2e_densities(
     return gamma_3c, gamma_2c
 
 
-def run_ri_cis_gradient(
+_ReferenceOrbitalFrame = tuple[BasisSet, np.ndarray, np.ndarray]
+
+
+def _prepare_reference_amplitudes(
+    reference_amplitudes: Any,
+    *,
+    state_idx: int,
+    n_occ_act: int,
+    n_virt: int,
+    spin_state: Literal["singlet", "triplet"],
+) -> tuple[np.ndarray, int]:
+    """Validate and normalize reference CIS amplitudes and return ``(ref_3d, ref_root0)``."""
+
+    if hasattr(reference_amplitudes, "spin_state"):
+        ref_spin = _require_spin_state(reference_amplitudes.spin_state)
+        if ref_spin != spin_state:
+            msg = (
+                f"reference_amplitudes.spin_state ({ref_spin!r}) does not match "
+                f"spin_state ({spin_state!r})"
+            )
+            raise ValueError(msg)
+
+    if isinstance(reference_amplitudes, CISResult) or (
+        hasattr(reference_amplitudes, "amplitudes")
+        and hasattr(reference_amplitudes, "n_occ_active")
+        and hasattr(reference_amplitudes, "n_virt")
+    ):
+        if reference_amplitudes.n_occ_active != n_occ_act or reference_amplitudes.n_virt != n_virt:
+            msg = (
+                "reference_amplitudes orbital dimensions "
+                f"({reference_amplitudes.n_occ_active}, {reference_amplitudes.n_virt}) "
+                f"do not match ({n_occ_act}, {n_virt})"
+            )
+            raise ValueError(msg)
+        ref_3d = _as_real_f64_contiguous(reference_amplitudes.amplitudes, "reference_amplitudes")
+        if state_idx > ref_3d.shape[0]:
+            msg = (
+                f"state_index ({state_idx}) exceeds reference_amplitudes root count "
+                f"({ref_3d.shape[0]})"
+            )
+            raise ValueError(msg)
+        return ref_3d, state_idx - 1
+
+    arr = _as_real_f64_contiguous(reference_amplitudes, "reference_amplitudes")
+    if not np.all(np.isfinite(arr)):
+        msg = "reference_amplitudes must contain only finite values"
+        raise ValueError(msg)
+    if arr.ndim == 3:
+        if arr.shape[0] < 1 or arr.shape[1:] != (n_occ_act, n_virt):
+            msg = (
+                "3D reference_amplitudes must have shape "
+                f"(n_ref, {n_occ_act}, {n_virt}), got {arr.shape}"
+            )
+            raise ValueError(msg)
+        if state_idx > arr.shape[0]:
+            msg = (
+                f"state_index ({state_idx}) exceeds reference_amplitudes root count "
+                f"({arr.shape[0]})"
+            )
+            raise ValueError(msg)
+        return arr, state_idx - 1
+    if arr.ndim == 2:
+        if arr.shape == (n_occ_act, n_virt):
+            return np.ascontiguousarray(arr[None, :, :], dtype=np.float64), 0
+        if arr.shape[0] >= 1 and arr.shape[1] == n_occ_act * n_virt:
+            if state_idx > arr.shape[0]:
+                msg = (
+                    f"state_index ({state_idx}) exceeds reference_amplitudes root count "
+                    f"({arr.shape[0]})"
+                )
+                raise ValueError(msg)
+            return (
+                np.ascontiguousarray(
+                    arr.reshape(arr.shape[0], n_occ_act, n_virt), dtype=np.float64
+                ),
+                state_idx - 1,
+            )
+    msg = (
+        "reference_amplitudes must have shape (n_ref, n_occ_active, n_virt), "
+        "(n_occ_active, n_virt), or (n_ref, n_occ_active * n_virt) matching "
+        f"({n_occ_act}, {n_virt}), got {arr.shape}"
+    )
+    raise ValueError(msg)
+
+
+def _run_ri_cis_gradient_core(
     system: MolecularSystem,
     basis: str | BasisSet,
     *,
@@ -516,80 +636,20 @@ def run_ri_cis_gradient(
     eri_precision: EriPrecision | None = None,
     eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
-) -> RICISGradientResult:
-    """Compute the analytical nuclear gradient for closed-shell RI-CIS.
-
-    Evaluates Maurice-Head-Gordon (1996) / RI-CIS nuclear gradients for any
-    singlet or triplet excited state ``state_index`` (1-indexed, for example
-    ``1`` for S1 or T1), including optional electrostatic QM/MM embedding with
-    both QM nuclear gradients and MM point-charge gradients. Uses exact float64
-    evaluation on CPU and Metal FP32/double-float kernels for three-center
-    ERIs, three-center derivatives, CIS Davidson/CPHF responses, and
-    point-charge embedding when running on Metal, accumulating and returning
-    float64 gradients.
-
-    Args:
-        system: Closed-shell `MolecularSystem` in Bohr.
-        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
-        state_index: One-based index of the excited state to differentiate
-            (``1`` selects S1 or T1). Defaults to ``1``.
-        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
-            Defaults to ``"singlet"``.
-        n_roots: Optional number of CIS roots solved during Davidson diagonalization.
-            Defaults to ``max(state_index + 2, 4)`` clamped to the CIS space.
-        n_frozen: Number of lowest occupied orbitals to freeze. Defaults to ``0``.
-        aux_basis: Optional SCF auxiliary basis name or `BasisSet`.
-        point_charges: Optional duck-typed MM point-charge field exposing
-            ``.coords_bohr``, ``.charges``, and optional ``.include_nuc_mm``.
-        rhf_result: Optional converged `RHFResult` matching ``system``,
-            ``basis``, ``aux_basis``, and ``point_charges``.
-        cis_result: Optional converged `CISResult` matching ``spin_state`` and
-            ``n_frozen``. Must supply at least ``min(n_cis_dim, state_index + 1)``
-            roots so non-degeneracy with adjacent excited states can be certified.
-        integrals: Optional `RIIntegrals` matching the requested bases and
-            embedding.
-        rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
-        grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
-            Z-vector tolerance, iteration limit, execution backend, and
-            three-center ERI options.
-        cis_tol: Davidson convergence tolerance when solving CIS internally.
-            Defaults to ``1e-10``.
-        cis_max_iter: Maximum Davidson iterations when solving CIS internally.
-            Defaults to ``200``.
-        spherical: Optional spherical/Cartesian override when ``basis`` is a
-            basis name string.
-        lindep: Eigenvalue cutoff for two-center RI metric factorization.
-        pair_screen_tol: Primitive-pair screening tolerance for three-center
-            integrals and derivatives.
-        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
-            for Metal FP32 three-center ERIs. When ``None``, defaults to
-            ``1e-12``.
-        eri_precision: Optional three-center ERI precision override, ``"fp64"``
-            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
-            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
-            ``"fp64"`` on CPU otherwise.
-        eri_backend: Optional three-center ERI backend override, ``"auto"``,
-            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
-            prebuilt ``fp64`` integrals and follows the resolved gradient
-            backend otherwise.
-        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
-            ``"metal"``. Defaults to ``"auto"``.
-
-    Returns:
-        Frozen `RICISGradientResult` with total excited-state gradient, forces,
-        RHF and CIS gradient decomposition, optional MM point-charge gradient,
-        energies, transition dipole, oscillator strength, and CPHF diagnostics.
-
-    Raises:
-        ValueError: If inputs are invalid, ``system`` is open-shell,
-            ``state_index`` exceeds the CIS space, direct ERI or backend
-            options conflict with ``grad_config``, SCF or CIS fails to
-            converge, precomputed results are inconsistent, or the target
-            excited state is degenerate with an adjacent root (within ``1e-6``
-            Hartree).
-        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
-            requested without an available Apple Silicon Metal GPU.
-    """
+    reference_amplitudes: np.ndarray | CISResult | None = None,
+    reference_orbital_frame: _ReferenceOrbitalFrame | None = None,
+    track_min_overlap: float = 0.5,
+    allow_ambiguous_state_match: bool = False,
+) -> tuple[
+    RICISGradientResult,
+    np.ndarray,
+    RHFResult,
+    BasisSet,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+]:
+    """Internal driver returning gradient result, amplitudes, and current MO frame."""
 
     state_idx = _require_pos_int(state_index, "state_index")
     spin_norm = _require_spin_state(spin_state)
@@ -598,6 +658,13 @@ def run_ri_cis_gradient(
     screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
     cis_tol_val = _require_pos_float(cis_tol, "cis_tol")
     cis_max_it = _require_pos_int(cis_max_iter, "cis_max_iter")
+    track_min_ovlp = _require_finite_real_scalar(track_min_overlap, "track_min_overlap")
+    if track_min_ovlp < 0.0 or track_min_ovlp > 1.0:
+        msg = f"track_min_overlap must lie in [0.0, 1.0], got {track_min_ovlp!r}"
+        raise ValueError(msg)
+    allow_ambig_match = _require_bool(
+        allow_ambiguous_state_match, "allow_ambiguous_state_match"
+    )
     if n_roots is not None:
         n_roots_val = _require_pos_int(n_roots, "n_roots")
         if n_roots_val < state_idx:
@@ -823,12 +890,30 @@ def run_ri_cis_gradient(
             )
             raise ValueError(msg)
 
+    ref_amps_3d: np.ndarray | None = None
+    ref_root0 = state_idx - 1
+    if reference_amplitudes is not None:
+        if reference_orbital_frame is not None:
+            ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
+            ref_n_virt = int(reference_orbital_frame[2].shape[1])
+        else:
+            ref_n_occ_act = n_occ_act
+            ref_n_virt = n_virt
+        ref_amps_3d, ref_root0 = _prepare_reference_amplitudes(
+            reference_amplitudes,
+            state_idx=state_idx,
+            n_occ_act=ref_n_occ_act,
+            n_virt=ref_n_virt,
+            spin_state=spin_norm,
+        )
+
     # Solve or validate CIS state, ensuring at least one upper neighbor root
     # when available so excited-state degeneracies fail closed cleanly.
     if cis_result is None:
         n_min_check = min(n_cis_dim, state_idx + 1)
+        ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
         n_solve = (
-            min(n_cis_dim, max(state_idx + 2, 4))
+            min(n_cis_dim, max(state_idx + 2, ref_floor, 4))
             if n_roots_val is None
             else min(n_cis_dim, max(n_roots_val, n_min_check))
         )
@@ -871,7 +956,9 @@ def run_ri_cis_gradient(
         if cis_result.n_occ_active != n_occ_act or cis_result.n_virt != n_virt:
             msg = "cis_result orbital dimensions do not match rhf"
             raise ValueError(msg)
-        n_min_check = min(n_cis_dim, state_idx + 1)
+        n_min_check = (
+            min(n_cis_dim, 2) if ref_amps_3d is not None else min(n_cis_dim, state_idx + 1)
+        )
         if cis_result.excitation_energies.shape[0] < n_min_check:
             msg = (
                 f"cis_result has only {cis_result.excitation_energies.shape[0]} root(s), "
@@ -881,7 +968,43 @@ def run_ri_cis_gradient(
             raise ValueError(msg)
         cis = cis_result
 
-    root0 = state_idx - 1
+    c_occ = np.ascontiguousarray(c_mo[:, :n_occ], dtype=np.float64)
+    c_act = np.ascontiguousarray(c_mo[:, n_frz:n_occ], dtype=np.float64)
+    c_vir = np.ascontiguousarray(c_mo[:, n_occ:n_mo], dtype=np.float64)
+
+    tracking_res: StateTrackingResult | None = None
+    ref_amps_match: np.ndarray | None = None
+    phase_sign = 1.0
+    if ref_amps_3d is not None:
+        if reference_orbital_frame is not None:
+            ref_basis, ref_c_act, ref_c_vir = reference_orbital_frame
+            s_ao_cross = compute_cross_ao_overlap(ref_basis, orb_basis)
+            ref_amps_match = project_cis_amplitudes_across_geometries(
+                ref_amps_3d,
+                c_occ_ref=ref_c_act,
+                c_vir_ref=ref_c_vir,
+                c_occ_target=c_act,
+                c_vir_target=c_vir,
+                ao_overlap_ref_target=s_ao_cross,
+            )
+        else:
+            ref_amps_match = ref_amps_3d
+        tracking_res = match_excited_states(
+            ref_amps_match,
+            cis,
+            min_overlap=track_min_ovlp,
+        )
+        root0, phase_sign = resolve_tracked_root(
+            ref_root0,
+            tracking_res,
+            min_overlap=track_min_ovlp,
+            allow_ambiguous=allow_ambig_match,
+        )
+        selected_state_idx = root0 + 1
+    else:
+        root0 = state_idx - 1
+        selected_state_idx = state_idx
+
     omega = float(cis.excitation_energies[root0])
     n_avail = int(cis.excitation_energies.shape[0])
     for other_idx in range(n_avail):
@@ -890,16 +1013,17 @@ def run_ri_cis_gradient(
         gap = abs(float(cis.excitation_energies[other_idx]) - omega)
         if gap <= _EXCITED_STATE_DEGENERACY_TOL:
             msg = (
-                f"RI-CIS target state {state_idx} is degenerate with state {other_idx + 1} "
+                f"RI-CIS target state {selected_state_idx} is degenerate with "
+                f"state {other_idx + 1} "
                 f"(gap = {gap:.3e} Ha <= {_EXCITED_STATE_DEGENERACY_TOL:.1e} Ha)"
             )
             raise ValueError(msg)
-    x_amp = np.ascontiguousarray(cis.amplitudes[root0], dtype=np.float64)
+    x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
 
     # Transition dipole and oscillator strength for the target state.
     if cis.transition_dipoles is not None and cis.oscillator_strengths is not None:
-        tdip = np.ascontiguousarray(cis.transition_dipoles[root0], dtype=np.float64)
+        tdip = np.ascontiguousarray(phase_sign * cis.transition_dipoles[root0], dtype=np.float64)
         osc = float(cis.oscillator_strengths[root0])
     else:
         if spin_norm == "triplet":
@@ -907,14 +1031,11 @@ def run_ri_cis_gradient(
             osc = 0.0
         else:
             dip_ao = compute_dipole_integrals(orb_basis)
-            r_ov = np.einsum("xuv,ui,va->xia", dip_ao, c_mo[:, n_frz:n_occ], c_mo[:, n_occ:n_mo])
+            r_ov = np.einsum("xuv,ui,va->xia", dip_ao, c_act, c_vir)
             tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x_amp, r_ov)
             osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
 
     # 1. Ground-state RI-RHF gradient component.
-    c_occ = np.ascontiguousarray(c_mo[:, :n_occ], dtype=np.float64)
-    c_act = np.ascontiguousarray(c_mo[:, n_frz:n_occ], dtype=np.float64)
-    c_vir = np.ascontiguousarray(c_mo[:, n_occ:n_mo], dtype=np.float64)
     d_hf = 2.0 * (c_occ @ c_occ.T)
     d_hf = 0.5 * d_hf + 0.5 * d_hf.T
     w_hf = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
@@ -1098,7 +1219,7 @@ def run_ri_cis_gradient(
     wl_nm = _HC_EV_NM / omega_ev if omega_ev > 0.0 else math.inf
     e_rhf = float(rhf.total_energy)
 
-    return RICISGradientResult(
+    res = RICISGradientResult(
         gradient=total_grad,
         forces=-total_grad,
         rhf_gradient=rhf_grad,
@@ -1112,13 +1233,170 @@ def run_ri_cis_gradient(
         wavelength_nm=wl_nm,
         transition_dipole=tdip,
         oscillator_strength=osc,
-        state_index=state_idx,
+        state_index=selected_state_idx,
         spin_state=spin_norm,
         n_frozen=n_frz,
         cphf_converged=cphf_converged,
         cphf_iterations=cphf_iters,
         cphf_residual=cphf_res,
+        state_amplitudes=x_amp,
+        tracking_result=tracking_res,
     )
+    return (
+        res,
+        np.ascontiguousarray(cis.amplitudes, dtype=np.float64),
+        rhf,
+        orb_basis,
+        c_act,
+        c_vir,
+        ref_amps_match,
+    )
+
+
+def run_ri_cis_gradient(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    state_index: int = 1,
+    spin_state: Literal["singlet", "triplet"] = "singlet",
+    n_roots: int | None = None,
+    n_frozen: int = 0,
+    aux_basis: str | BasisSet | None = None,
+    point_charges: Any | None = None,
+    rhf_result: RHFResult | None = None,
+    cis_result: CISResult | None = None,
+    integrals: RIIntegrals | None = None,
+    rhf_config: RHFConfig | None = None,
+    grad_config: RIMP2GradientConfig | None = None,
+    cis_tol: float = 1e-10,
+    cis_max_iter: int = 200,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    schwarz_tol: float | None = None,
+    eri_precision: EriPrecision | None = None,
+    eri_backend: EriBackend | None = None,
+    backend: GradBackend = "auto",
+    reference_amplitudes: np.ndarray | CISResult | None = None,
+    track_min_overlap: float = 0.5,
+    allow_ambiguous_state_match: bool = False,
+) -> RICISGradientResult:
+    """Compute the analytical nuclear gradient for closed-shell RI-CIS.
+
+    Evaluates Maurice-Head-Gordon (1996) RI-CIS nuclear gradients for any
+    singlet or triplet excited state ``state_index`` (1-indexed, for example
+    ``1`` for S1 or T1), including optional electrostatic QM/MM embedding with
+    both QM nuclear gradients and MM point-charge gradients. When
+    ``reference_amplitudes`` is supplied, selects the physical target root via
+    one-to-one overlap matching (`match_excited_states` and
+    `resolve_tracked_root`) rather than positional indexing.
+
+    Args:
+        system: Closed-shell `MolecularSystem` in Bohr.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        state_index: One-based index of the excited state to differentiate
+            (``1`` selects S1 or T1). Defaults to ``1``.
+        spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
+            Defaults to ``"singlet"``.
+        n_roots: Optional number of CIS roots solved during Davidson diagonalization.
+            Defaults to ``max(state_index + 2, 4)`` clamped to the CIS space.
+        n_frozen: Number of lowest occupied orbitals to freeze. Defaults to ``0``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`.
+        point_charges: Optional duck-typed MM point-charge field exposing
+            ``.coords_bohr``, ``.charges``, and optional ``.include_nuc_mm``.
+        rhf_result: Optional converged `RHFResult` matching ``system``,
+            ``basis``, ``aux_basis``, and ``point_charges``.
+        cis_result: Optional converged `CISResult` matching ``spin_state`` and
+            ``n_frozen``.
+        integrals: Optional `RIIntegrals` matching the requested bases and
+            embedding.
+        rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
+        grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
+            Z-vector tolerance, iteration limit, execution backend, and
+            three-center ERI options.
+        cis_tol: Davidson convergence tolerance when solving CIS internally.
+            Defaults to ``1e-10``.
+        cis_max_iter: Maximum Davidson iterations when solving CIS internally.
+            Defaults to ``200``.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue cutoff for two-center RI metric factorization.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals and derivatives.
+        schwarz_tol: Optional Cauchy-Schwarz shell-triple screening threshold
+            for Metal FP32 three-center ERIs. When ``None``, defaults to
+            ``1e-12``.
+        eri_precision: Optional three-center ERI precision override, ``"fp64"``
+            or ``"fp32"``. When ``None``, follows ``integrals.eri_precision``
+            if ``integrals`` is supplied, or derives ``"fp32"`` on Metal and
+            ``"fp64"`` on CPU otherwise.
+        eri_backend: Optional three-center ERI backend override, ``"auto"``,
+            ``"cpu"``, or ``"metal"``. When ``None``, defaults to ``"cpu"`` for
+            prebuilt ``fp64`` integrals and follows the resolved gradient
+            backend otherwise.
+        backend: Execution backend selector, one of ``"auto"``, ``"cpu"``, or
+            ``"metal"``. Defaults to ``"auto"``.
+        reference_amplitudes: Optional reference CIS amplitudes (3D array
+            ``(n_ref, n_occ_active, n_virt)``, single-state 2D array
+            ``(n_occ_active, n_virt)``, flattened 2D array, or `CISResult`)
+            enabling one-to-one overlap-based state tracking in the current MO
+            frame. When matching across different geometries or independent SCF
+            orbital gauges, project reference amplitudes into the target MO
+            basis first with `compute_cross_ao_overlap` and
+            `project_cis_amplitudes_across_geometries`. Defaults to ``None``.
+        track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
+            ``reference_amplitudes`` is supplied. Defaults to ``0.5``.
+        allow_ambiguous_state_match: If ``False``, fail closed with
+            `StateTrackingError` when the tracked root is flagged ambiguous.
+            Defaults to ``False``.
+
+    Returns:
+        Frozen `RICISGradientResult` with total excited-state gradient, forces,
+        RHF and CIS gradient decomposition, optional MM point-charge gradient,
+        energies, transition dipole, oscillator strength, phase-aligned state
+        amplitudes, optional tracking diagnostics, and CPHF diagnostics.
+
+    Raises:
+        ValueError: If inputs are invalid, ``system`` is open-shell,
+            ``state_index`` exceeds the CIS space, direct ERI or backend
+            options conflict with ``grad_config``, SCF or CIS fails to
+            converge, precomputed results are inconsistent, or the target
+            excited state is degenerate with an adjacent root (within ``1e-6``
+            Hartree).
+        StateTrackingError: If ``reference_amplitudes`` is supplied and state
+            tracking fails overlap or ambiguity checks.
+        RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
+            requested without an available Apple Silicon Metal GPU.
+    """
+
+    res, *_ = _run_ri_cis_gradient_core(
+        system,
+        basis,
+        state_index=state_index,
+        spin_state=spin_state,
+        n_roots=n_roots,
+        n_frozen=n_frozen,
+        aux_basis=aux_basis,
+        point_charges=point_charges,
+        rhf_result=rhf_result,
+        cis_result=cis_result,
+        integrals=integrals,
+        rhf_config=rhf_config,
+        grad_config=grad_config,
+        cis_tol=cis_tol,
+        cis_max_iter=cis_max_iter,
+        spherical=spherical,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
+        backend=backend,
+        reference_amplitudes=reference_amplitudes,
+        track_min_overlap=track_min_overlap,
+        allow_ambiguous_state_match=allow_ambiguous_state_match,
+    )
+    return res
 
 
 ri_cis_gradient = run_ri_cis_gradient
@@ -1130,7 +1408,8 @@ class CISForceTerm:
     Wraps `run_ri_cis_gradient` for MLX geometry optimizers such as
     `minimize_energy`, enabling direct S1 or T1 excited-state geometry
     optimization, vertical emission wavelengths, and Stokes shift calculations
-    in gas phase or in an external MM point-charge environment.
+    in gas phase or in an external MM point-charge environment, with optional
+    one-to-one overlap-based excited-state tracking across steps.
     """
 
     uses_neighbor_list = False
@@ -1164,6 +1443,13 @@ class CISForceTerm:
         eri_precision: EriPrecision | None = None,
         eri_backend: EriBackend | None = None,
         backend: GradBackend = "auto",
+        track_state: bool = False,
+        initial_reference_amplitudes: np.ndarray | CISResult | None = None,
+        initial_reference_rhf: RHFResult | None = None,
+        initial_reference_positions: Any | None = None,
+        require_reference_on_track: bool = False,
+        track_min_overlap: float = 0.5,
+        allow_ambiguous_state_match: bool = False,
         name: str = "cis",
     ) -> None:
         """Configure a closed-shell RI-CIS excited-state `ForceTerm`.
@@ -1206,12 +1492,46 @@ class CISForceTerm:
                 gradient backend.
             backend: Execution backend selector, one of ``"auto"``, ``"cpu"``,
                 or ``"metal"``. Defaults to ``"auto"``.
+            track_state: If ``True``, track the target excited state across
+                steps using orbital-frame-transported one-to-one amplitude
+                overlap matching. Defaults to ``False``.
+            initial_reference_amplitudes: Optional initial reference CIS
+                amplitudes (2D/3D array or `CISResult`) used when
+                ``track_state`` is ``True``. Requires both
+                ``initial_reference_rhf`` and ``initial_reference_positions``
+                so amplitudes are transported across SCF orbital gauges and
+                geometries. Defaults to ``None``.
+            initial_reference_rhf: Optional converged `RHFResult` defining the
+                MO basis of ``initial_reference_amplitudes``. Required when
+                ``track_state`` is ``True`` and
+                ``initial_reference_amplitudes`` is provided. Defaults to
+                ``None``.
+            initial_reference_positions: Optional nuclear coordinates of shape
+                ``(n_atoms, 3)`` in ``unit`` corresponding to
+                ``initial_reference_rhf``. Required when ``track_state`` is
+                ``True`` and ``initial_reference_amplitudes`` is provided.
+                Defaults to ``None``.
+            require_reference_on_track: If ``True`` and ``track_state`` is
+                ``True``, fail closed with `StateTrackingError` when
+                ``initial_reference_amplitudes`` is omitted so restarts never
+                silently fall back to positional indexing. Defaults to
+                ``False``.
+            track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
+                ``track_state`` is ``True``. Defaults to ``0.5``.
+            allow_ambiguous_state_match: If ``False``, fail closed with
+                `StateTrackingError` on ambiguous state matches. Defaults to
+                ``False``.
             name: Force-term label for diagnostics. Defaults to ``"cis"``.
 
         Raises:
-            ValueError: If any chemical, basis, state, unit, or solver parameter
-                is invalid, or if direct ERI or backend options conflict with
-                ``grad_config``.
+            ValueError: If any chemical, basis, state, spin, unit, reference
+                orbital frame, or solver parameter is invalid, or if direct ERI
+                or backend options conflict with ``grad_config``.
+            StateTrackingError: If ``track_state=True`` and
+                ``require_reference_on_track=True`` without
+                ``initial_reference_amplitudes``, or if ``track_state=True``
+                with ``initial_reference_amplitudes`` omits either
+                ``initial_reference_rhf`` or ``initial_reference_positions``.
             RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
                 requested without an available Apple Silicon Metal GPU.
         """
@@ -1241,6 +1561,62 @@ class CISForceTerm:
             msg = f"name must be a nonempty string, got {name!r}"
             raise ValueError(msg)
 
+        state_idx = _require_pos_int(state_index, "state_index")
+        spin_norm = _require_spin_state(spin_state)
+        n_frz = _require_nonneg_int(n_frozen, "n_frozen")
+        track_state_val = _require_bool(track_state, "track_state")
+        req_ref_val = _require_bool(require_reference_on_track, "require_reference_on_track")
+        track_ovlp_val = _require_finite_real_scalar(track_min_overlap, "track_min_overlap")
+        if track_ovlp_val < 0.0 or track_ovlp_val > 1.0:
+            msg = f"track_min_overlap must lie in [0.0, 1.0], got {track_ovlp_val!r}"
+            raise ValueError(msg)
+        allow_ambig_val = _require_bool(
+            allow_ambiguous_state_match, "allow_ambiguous_state_match"
+        )
+
+        init_ref_arr: np.ndarray | None = None
+        if initial_reference_amplitudes is not None:
+            if hasattr(initial_reference_amplitudes, "spin_state"):
+                ref_spin = _require_spin_state(initial_reference_amplitudes.spin_state)
+                if ref_spin != spin_norm:
+                    msg = (
+                        f"initial_reference_amplitudes.spin_state ({ref_spin!r}) "
+                        f"does not match spin_state ({spin_norm!r})"
+                    )
+                    raise ValueError(msg)
+            raw_ref = (
+                initial_reference_amplitudes.amplitudes
+                if hasattr(initial_reference_amplitudes, "amplitudes")
+                else initial_reference_amplitudes
+            )
+            init_ref_arr = _as_real_f64_contiguous(
+                raw_ref, "initial_reference_amplitudes", copy=True
+            )
+            if init_ref_arr.ndim not in (2, 3) or not np.all(np.isfinite(init_ref_arr)):
+                msg = (
+                    "initial_reference_amplitudes must be a finite 2D or 3D float64 "
+                    f"array, got shape {init_ref_arr.shape}"
+                )
+                raise ValueError(msg)
+            init_ref_arr.setflags(write=False)
+
+        if track_state_val and req_ref_val and init_ref_arr is None:
+            msg = (
+                "CISForceTerm with track_state=True and require_reference_on_track=True "
+                "requires initial_reference_amplitudes"
+            )
+            raise StateTrackingError(msg)
+
+        if track_state_val and init_ref_arr is not None and (
+            initial_reference_rhf is None or initial_reference_positions is None
+        ):
+            msg = (
+                "CISForceTerm with track_state=True and initial_reference_amplitudes "
+                "requires both initial_reference_rhf and initial_reference_positions "
+                "for cross-step orbital-frame transport"
+            )
+            raise StateTrackingError(msg)
+
         backend_req = _merge_grad_backend_request(
             backend,
             None if grad_config is None else grad_config.backend,
@@ -1264,9 +1640,6 @@ class CISForceTerm:
             msg = "Metal GPU three-center ERI backend requires Apple Silicon Metal GPU"
             raise RuntimeError(msg)
 
-        state_idx = _require_pos_int(state_index, "state_index")
-        spin_norm = _require_spin_state(spin_state)
-        n_frz = _require_nonneg_int(n_frozen, "n_frozen")
         if n_roots is not None:
             n_roots_val = _require_pos_int(n_roots, "n_roots")
             if n_roots_val < state_idx:
@@ -1280,6 +1653,7 @@ class CISForceTerm:
         screen_tol = _validate_nonneg_real(pair_screen_tol, "pair_screen_tol")
         energy_unit_norm, energy_scale = _energy_scale_from_hartree(energy_unit)
         unit_norm = unit.strip().lower()
+        unit_lit: Literal["angstrom", "bohr"] = "bohr" if unit_norm == "bohr" else "angstrom"
         pc_field = _coerce_point_charge_field(point_charges)
 
         if isinstance(symbols_or_numbers, (str, bytes)):
@@ -1312,6 +1686,114 @@ class CISForceTerm:
             spherical=spherical,
         )
 
+        init_ref_frame: _ReferenceOrbitalFrame | None = None
+        init_ref_rhf_val: RHFResult | None = None
+        init_ref_pos_ro: np.ndarray | None = None
+        if track_state_val and init_ref_arr is not None:
+            assert initial_reference_rhf is not None and initial_reference_positions is not None
+            if not isinstance(initial_reference_rhf, RHFResult):
+                msg = (
+                    "initial_reference_rhf must be an RHFResult, "
+                    f"got {type(initial_reference_rhf).__name__}"
+                )
+                raise ValueError(msg)
+            if not isinstance(initial_reference_rhf.converged, bool) or (
+                not initial_reference_rhf.converged
+            ):
+                msg = "initial_reference_rhf must be a converged RHFResult"
+                raise ValueError(msg)
+
+            raw_ref_pos = _validate_real_numeric_positions(
+                initial_reference_positions, "initial_reference_positions"
+            )
+            ref_pos_np = np.ascontiguousarray(raw_ref_pos, dtype=np.float64)
+            if ref_pos_np.shape != (probe_sys.n_atoms, 3) or not np.all(np.isfinite(ref_pos_np)):
+                msg = (
+                    "initial_reference_positions must be finite with shape "
+                    f"{(probe_sys.n_atoms, 3)}, got {ref_pos_np.shape}"
+                )
+                raise ValueError(msg)
+            ref_sys = MolecularSystem.from_positions(
+                probe_sys.symbols,
+                ref_pos_np,
+                charge=probe_sys.charge,
+                spin=probe_sys.spin,
+                unit=unit_lit,
+            )
+            ref_orb_basis, _, _ = _resolve_bases_for_gradient(
+                ref_sys,
+                basis,
+                aux_basis=aux_basis,
+                aux_basis_mp2=None,
+                spherical=spherical,
+            )
+            ref_n_occ = _require_nonneg_int(
+                initial_reference_rhf.n_occ, "initial_reference_rhf.n_occ"
+            )
+            ref_n_mo = _require_nonneg_int(
+                initial_reference_rhf.n_mo, "initial_reference_rhf.n_mo"
+            )
+            if 2 * ref_n_occ != ref_sys.n_electrons:
+                msg = (
+                    f"2 * initial_reference_rhf.n_occ ({2 * ref_n_occ}) does not match "
+                    f"n_electrons ({ref_sys.n_electrons})"
+                )
+                raise ValueError(msg)
+            if n_frz >= ref_n_occ or ref_n_mo <= ref_n_occ or ref_n_mo > ref_orb_basis.n_ao:
+                msg = (
+                    "initial_reference_rhf orbital counts are incompatible with "
+                    f"n_frozen={n_frz} and basis n_ao={ref_orb_basis.n_ao}"
+                )
+                raise ValueError(msg)
+            ref_c_mo = _as_real_f64_contiguous(
+                initial_reference_rhf.mo_coefficients,
+                "initial_reference_rhf.mo_coefficients",
+            )
+            if ref_c_mo.shape != (ref_orb_basis.n_ao, ref_n_mo) or not np.all(
+                np.isfinite(ref_c_mo)
+            ):
+                msg = (
+                    "initial_reference_rhf.mo_coefficients must be finite with shape "
+                    f"{(ref_orb_basis.n_ao, ref_n_mo)}, got {ref_c_mo.shape}"
+                )
+                raise ValueError(msg)
+            ref_ovlp_expected = compute_overlap_matrix(ref_orb_basis)
+            ref_ovlp_given = _as_real_f64_contiguous(
+                initial_reference_rhf.overlap_matrix,
+                "initial_reference_rhf.overlap_matrix",
+            )
+            if ref_ovlp_given.shape != ref_ovlp_expected.shape:
+                msg = (
+                    "initial_reference_rhf.overlap_matrix shape "
+                    f"{ref_ovlp_given.shape} does not match basis {ref_ovlp_expected.shape}"
+                )
+                raise ValueError(msg)
+            ovlp_err = float(np.max(np.abs(ref_ovlp_given - ref_ovlp_expected)))
+            if not np.isfinite(ovlp_err) or ovlp_err > 1e-10:
+                msg = (
+                    "initial_reference_rhf.overlap_matrix disagrees with "
+                    f"initial_reference_positions and basis by {ovlp_err:.3e}"
+                )
+                raise ValueError(msg)
+
+            ref_n_occ_act = ref_n_occ - n_frz
+            ref_n_virt = ref_n_mo - ref_n_occ
+            _prepare_reference_amplitudes(
+                init_ref_arr,
+                state_idx=state_idx,
+                n_occ_act=ref_n_occ_act,
+                n_virt=ref_n_virt,
+                spin_state=spin_norm,
+            )
+            ref_c_act = np.array(ref_c_mo[:, n_frz:ref_n_occ], dtype=np.float64, copy=True)
+            ref_c_vir = np.array(ref_c_mo[:, ref_n_occ:ref_n_mo], dtype=np.float64, copy=True)
+            ref_c_act.setflags(write=False)
+            ref_c_vir.setflags(write=False)
+            init_ref_frame = (ref_orb_basis, ref_c_act, ref_c_vir)
+            init_ref_rhf_val = initial_reference_rhf
+            init_ref_pos_ro = np.array(ref_pos_np, dtype=np.float64, copy=True)
+            init_ref_pos_ro.setflags(write=False)
+
         self.name = name.strip()
         self.symbols = probe_sys.symbols
         self.atomic_numbers = probe_sys.atomic_numbers
@@ -1326,7 +1808,7 @@ class CISForceTerm:
         self.charge = probe_sys.charge
         self.spin = probe_sys.spin
         self.spherical = spherical
-        self.unit: Literal["angstrom", "bohr"] = "bohr" if unit_norm == "bohr" else "angstrom"
+        self.unit: Literal["angstrom", "bohr"] = unit_lit
         self.energy_unit = energy_unit_norm
         self.rhf_config = rhf_config
         self.grad_config = grad_config
@@ -1338,9 +1820,18 @@ class CISForceTerm:
         self.eri_precision: EriPrecision | None = eri_precision_req
         self.eri_backend: EriBackend | None = eri_backend_req
         self.backend: GradBackend = backend_req
+        self.track_state = track_state_val
+        self.require_reference_on_track = req_ref_val
+        self.track_min_overlap = track_ovlp_val
+        self.allow_ambiguous_state_match = allow_ambig_val
+        self.reference_amplitudes: np.ndarray | None = init_ref_arr
+        self.reference_rhf: RHFResult | None = init_ref_rhf_val
+        self.reference_positions: np.ndarray | None = init_ref_pos_ro
+        self._reference_orbital_frame: _ReferenceOrbitalFrame | None = init_ref_frame
         self._energy_scale = energy_scale
         self._force_scale = energy_scale * (1.0 if unit_norm == "bohr" else 1.0 / BOHR_TO_ANGSTROM)
         self.last_result: RICISGradientResult | None = None
+        self.last_tracking: StateTrackingResult | None = None
 
     def energy_forces(
         self,
@@ -1365,6 +1856,9 @@ class CISForceTerm:
             ValueError: If ``cell is not None``, ``positions`` shape or values
                 are invalid, SCF/CIS fails to converge, or the target excited
                 state is degenerate with an adjacent root.
+            StateTrackingError: If ``track_state`` is enabled and the required
+                reference or orbital frame is missing, or state matching fails
+                overlap or ambiguity checks.
             RuntimeError: If the CPHF Z-vector linear solver fails to converge,
                 or if ``backend="metal"`` or ``eri_backend="metal"`` is
                 requested without a Metal GPU.
@@ -1374,6 +1868,27 @@ class CISForceTerm:
         if cell is not None:
             msg = "CISForceTerm only supports isolated non-periodic molecules (cell must be None)"
             raise ValueError(msg)
+        if (
+            self.track_state
+            and self.require_reference_on_track
+            and self.reference_amplitudes is None
+        ):
+            msg = (
+                "CISForceTerm requires reference_amplitudes when track_state=True and "
+                "require_reference_on_track=True"
+            )
+            raise StateTrackingError(msg)
+        if (
+            self.track_state
+            and self.reference_amplitudes is not None
+            and self._reference_orbital_frame is None
+        ):
+            msg = (
+                "CISForceTerm requires a stored reference orbital frame when tracking "
+                "with reference_amplitudes"
+            )
+            raise StateTrackingError(msg)
+
         raw_pos = _validate_real_numeric_positions(positions, "positions")
         pos_np = np.asarray(raw_pos, dtype=np.float64)
         if pos_np.shape != (self.n_atoms, 3) or not np.all(np.isfinite(pos_np)):
@@ -1404,7 +1919,17 @@ class CISForceTerm:
                 eri_backend=self.eri_backend,
             )
         )
-        res = run_ri_cis_gradient(
+        ref_arg = self.reference_amplitudes if self.track_state else None
+        ref_frame = self._reference_orbital_frame if self.track_state else None
+        (
+            res,
+            cis_amps,
+            rhf_cur,
+            orb_basis_cur,
+            c_act_cur,
+            c_vir_cur,
+            ref_amps_proj,
+        ) = _run_ri_cis_gradient_core(
             system,
             self.basis,
             state_index=self.state_index,
@@ -1424,6 +1949,10 @@ class CISForceTerm:
             eri_precision=self.eri_precision,
             eri_backend=self.eri_backend,
             backend=self.backend,
+            reference_amplitudes=ref_arg,
+            reference_orbital_frame=ref_frame,
+            track_min_overlap=self.track_min_overlap,
+            allow_ambiguous_state_match=self.allow_ambiguous_state_match,
         )
         if not res.cphf_converged:
             msg = (
@@ -1432,6 +1961,35 @@ class CISForceTerm:
             )
             raise RuntimeError(msg)
         self.last_result = res
+        self.last_tracking = res.tracking_result
+
+        if self.track_state:
+            if ref_arg is None:
+                next_ref = np.array(cis_amps, dtype=np.float64, copy=True)
+                next_ref.setflags(write=False)
+                self.reference_amplitudes = next_ref
+            elif ref_arg.ndim == 2 and ref_arg.shape == cis_amps.shape[1:]:
+                self.reference_amplitudes = res.state_amplitudes
+            else:
+                assert res.tracking_result is not None and ref_amps_proj is not None
+                next_ref = np.array(ref_amps_proj, dtype=np.float64, copy=True)
+                for r_i, t_j_raw in enumerate(res.tracking_result.reference_to_target):
+                    t_j = int(t_j_raw)
+                    if t_j >= 0:
+                        next_ref[r_i] = res.tracking_result.phase_signs[t_j] * cis_amps[t_j]
+                next_ref.setflags(write=False)
+                self.reference_amplitudes = next_ref
+
+            c_act_ro = np.array(c_act_cur, dtype=np.float64, copy=True)
+            c_vir_ro = np.array(c_vir_cur, dtype=np.float64, copy=True)
+            pos_ro = np.array(pos_np, dtype=np.float64, copy=True)
+            c_act_ro.setflags(write=False)
+            c_vir_ro.setflags(write=False)
+            pos_ro.setflags(write=False)
+            self._reference_orbital_frame = (orb_basis_cur, c_act_ro, c_vir_ro)
+            self.reference_rhf = rhf_cur
+            self.reference_positions = pos_ro
+
         energy_out = res.total_energy * self._energy_scale
         forces_out = res.forces * self._force_scale
 

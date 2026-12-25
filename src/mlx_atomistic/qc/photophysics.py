@@ -54,19 +54,27 @@ _EINSTEIN_EV2_PREFACTOR: float = (
 _SIGMA_CM2_TO_EPSILON_M_INV_CM_INV: float = 1e-3 * AVOGADRO_MOL_INV / math.log(10.0)
 
 STATE_LABELS_4STATE: tuple[str, str, str, str] = ("S0", "S1", "T1", "Tn")
+STATE_LABELS_5STATE: tuple[str, str, str, str, str] = ("S0", "S1", "T1", "Tn", "D")
 
 __all__ = [
     "KineticsResult",
+    "OADFGateResult",
     "OpticalModulationResult",
     "PhotophysicalRates",
+    "ProtocolSpectrumSummary",
+    "SAFIReFrequencyResult",
     "SIGMA_EV_CM2_PREFACTOR",
     "STATE_LABELS_4STATE",
+    "STATE_LABELS_5STATE",
     "SpectrumResult",
     "broadened_spectrum",
     "build_rate_matrix",
     "compute_optical_modulation_curve",
     "einstein_radiative_rate",
+    "evaluate_spectrum_at_protocol",
     "marcus_jortner_isc_rate",
+    "simulate_oadf_gate",
+    "simulate_safire_frequency_response",
     "solve_master_equation",
 ]
 
@@ -479,11 +487,13 @@ def marcus_jortner_isc_rate(
 
 @dataclass(frozen=True)
 class PhotophysicalRates:
-    """Rate constants and cross sections for a 4-state ``(S0, S1, T1, Tn)`` model.
+    """Rate constants and cross sections for 4-state or 5-state photophysics models.
 
     Models single-molecule and ensemble fluorescence kinetics with dark-state
-    triplet shelving (``S1 -> T1``) and secondary near-infrared optically
-    activated reverse intersystem crossing (``T1 -> Tn -> S1``, SAFIRe / OADF).
+    triplet shelving (``S1 -> T1``), optically activated reverse intersystem
+    crossing (``T1 -> Tn -> S1``, SAFIRe and OADF), optional direct nonemissive
+    ground recovery (``Tn -> S0``), and an optional fifth dark reservoir ``D``
+    with states ``(S0, S1, T1, Tn, D)``.
 
     Attributes:
         k_r: Radiative fluorescence rate ``S1 -> S0`` in ``s^-1``.
@@ -501,6 +511,18 @@ class PhotophysicalRates:
         primary_wavelength_nm: Primary excitation laser wavelength in nm.
         secondary_wavelength_nm: Secondary NIR modulation laser wavelength in
             nm.
+        k_tn_to_s0: Direct nonemissive ground recovery rate ``Tn -> S0`` in
+            ``s^-1``. Defaults to ``0.0``.
+        include_second_dark: Whether to include the fifth dark reservoir ``D``
+            in rate matrices and kinetic simulations. Defaults to ``False``.
+        k_s1_to_d: Transfer rate ``S1 -> D`` in ``s^-1``. Defaults to ``0.0``.
+        k_t1_to_d: Transfer rate ``T1 -> D`` in ``s^-1``. Defaults to ``0.0``.
+        k_d_decay: Thermal recovery rate ``D -> S0`` in ``s^-1``. Defaults to
+            ``0.0``.
+        sigma_d_to_s0_cm2: Secondary-beam optical recovery cross section
+            ``D -> S0`` in ``cm^2``. Defaults to ``0.0``.
+        sigma_d_to_s1_cm2: Secondary-beam optical recovery cross section
+            ``D -> S1`` in ``cm^2``. Defaults to ``0.0``.
     """
 
     k_r: float
@@ -513,8 +535,21 @@ class PhotophysicalRates:
     sigma_t1_tn_cm2: float
     primary_wavelength_nm: float
     secondary_wavelength_nm: float
+    k_tn_to_s0: float = 0.0
+    include_second_dark: bool = False
+    k_s1_to_d: float = 0.0
+    k_t1_to_d: float = 0.0
+    k_d_decay: float = 0.0
+    sigma_d_to_s0_cm2: float = 0.0
+    sigma_d_to_s1_cm2: float = 0.0
 
     def __post_init__(self) -> None:
+        if not isinstance(self.include_second_dark, bool):
+            msg = (
+                "include_second_dark must be a bool, "
+                f"got {self.include_second_dark!r}"
+            )
+            raise ValueError(msg)
         object.__setattr__(self, "k_r", _require_nonneg_float(self.k_r, "k_r"))
         object.__setattr__(self, "k_ic", _require_nonneg_float(self.k_ic, "k_ic"))
         object.__setattr__(self, "k_isc", _require_nonneg_float(self.k_isc, "k_isc"))
@@ -543,34 +578,78 @@ class PhotophysicalRates:
             "secondary_wavelength_nm",
             _require_pos_float(self.secondary_wavelength_nm, "secondary_wavelength_nm"),
         )
+        object.__setattr__(
+            self, "k_tn_to_s0", _require_nonneg_float(self.k_tn_to_s0, "k_tn_to_s0")
+        )
+        object.__setattr__(
+            self, "k_s1_to_d", _require_nonneg_float(self.k_s1_to_d, "k_s1_to_d")
+        )
+        object.__setattr__(
+            self, "k_t1_to_d", _require_nonneg_float(self.k_t1_to_d, "k_t1_to_d")
+        )
+        object.__setattr__(
+            self, "k_d_decay", _require_nonneg_float(self.k_d_decay, "k_d_decay")
+        )
+        object.__setattr__(
+            self,
+            "sigma_d_to_s0_cm2",
+            _require_nonneg_float(self.sigma_d_to_s0_cm2, "sigma_d_to_s0_cm2"),
+        )
+        object.__setattr__(
+            self,
+            "sigma_d_to_s1_cm2",
+            _require_nonneg_float(self.sigma_d_to_s1_cm2, "sigma_d_to_s1_cm2"),
+        )
+        if not self.include_second_dark and any(
+            val > 0.0
+            for val in (
+                self.k_s1_to_d,
+                self.k_t1_to_d,
+                self.k_d_decay,
+                self.sigma_d_to_s0_cm2,
+                self.sigma_d_to_s1_cm2,
+            )
+        ):
+            msg = (
+                "nonzero second dark reservoir D rates or cross sections require "
+                "include_second_dark=True"
+            )
+            raise ValueError(msg)
 
     @property
     def s1_lifetime_s(self) -> float:
-        """Return the natural ``S1`` lifetime ``1 / (k_r + k_ic + k_isc)`` in seconds."""
+        """Return the natural ``S1`` lifetime ``1 / (k_r + k_ic + k_isc + k_s1_to_d)``."""
 
-        total = self.k_r + self.k_ic + self.k_isc
+        total = self.k_r + self.k_ic + self.k_isc + self.k_s1_to_d
         return (1.0 / total) if total > 0.0 else math.inf
 
     @property
     def quantum_yield_s1(self) -> float:
-        """Return the intrinsic fluorescence quantum yield ``k_r / (k_r + k_ic + k_isc)``."""
+        """Return the intrinsic fluorescence quantum yield out of ``S1``."""
 
-        total = self.k_r + self.k_ic + self.k_isc
+        total = self.k_r + self.k_ic + self.k_isc + self.k_s1_to_d
         return (self.k_r / total) if total > 0.0 else 0.0
 
     @property
     def triplet_yield(self) -> float:
-        """Return the triplet formation quantum yield ``k_isc / (k_r + k_ic + k_isc)``."""
+        """Return the triplet formation quantum yield out of ``S1``."""
 
-        total = self.k_r + self.k_ic + self.k_isc
+        total = self.k_r + self.k_ic + self.k_isc + self.k_s1_to_d
         return (self.k_isc / total) if total > 0.0 else 0.0
 
     @property
     def risc_efficiency(self) -> float:
-        """Return the ``Tn -> S1`` branching efficiency ``k_risc / (k_tn_ic + k_risc)``."""
+        """Return the emissive branching yield ``k_risc / (k_tn_ic + k_risc + k_tn_to_s0)``."""
 
-        total = self.k_tn_ic + self.k_risc
+        total = self.k_tn_ic + self.k_risc + self.k_tn_to_s0
         return (self.k_risc / total) if total > 0.0 else 0.0
+
+    @property
+    def tn_depletion_yield(self) -> float:
+        """Return total triplet exit yield ``(k_risc + k_tn_to_s0) / k_tn_total``."""
+
+        total = self.k_tn_ic + self.k_risc + self.k_tn_to_s0
+        return ((self.k_risc + self.k_tn_to_s0) / total) if total > 0.0 else 0.0
 
 
 def _photon_excitation_rate(
@@ -596,11 +675,13 @@ def build_rate_matrix(
     secondary_wavelength_nm: float | None = None,
     include_stimulated_emission: bool = False,
 ) -> np.ndarray:
-    """Build the 4-state ``(S0, S1, T1, Tn)`` Markov rate generator matrix ``K``.
+    """Build the 4-state or 5-state Markov rate generator matrix ``K``.
 
-    Constructs the ``4 x 4`` column-sum-zero matrix governing ``dp/dt = K @ p``
-    for the state vector ``p = [p(S0), p(S1), p(T1), p(Tn)]``. Optical
-    pumping rates are computed from photon flux as
+    Constructs the column-sum-zero matrix governing ``dp/dt = K @ p`` for the
+    state vector ``[p(S0), p(S1), p(T1), p(Tn)]`` when
+    ``rates.include_second_dark`` is ``False``, or
+    ``[p(S0), p(S1), p(T1), p(Tn), p(D)]`` when ``rates.include_second_dark``
+    is ``True``. Optical pumping rates are computed from photon flux as
     ``k_exc = sigma * I / (h * c / lambda)``.
 
     Args:
@@ -617,8 +698,8 @@ def build_rate_matrix(
             emission ``S1 -> S0`` at rate ``k_exc_1``. Defaults to ``False``.
 
     Returns:
-        Contiguous float64 array of shape ``(4, 4)`` in ``s^-1`` with exact
-        zero column sums.
+        Contiguous float64 array of shape ``(4, 4)`` or ``(5, 5)`` in ``s^-1``
+        with exact zero column sums.
 
     Raises:
         ValueError: If ``rates``, laser intensities, wavelengths, or flags are
@@ -651,13 +732,30 @@ def build_rate_matrix(
     k_exc1 = _photon_excitation_rate(rates.sigma_s0_s1_cm2, i1, wl1)
     k_exc2 = _photon_excitation_rate(rates.sigma_t1_tn_cm2, i2, wl2)
     k_s1_to_s0 = rates.k_r + rates.k_ic + (k_exc1 if include_stimulated_emission else 0.0)
+    k_tn_out = rates.k_tn_ic + rates.k_risc + rates.k_tn_to_s0
 
+    if not rates.include_second_dark:
+        k_mat = np.array(
+            [
+                [-k_exc1, k_s1_to_s0, rates.k_t1_decay, rates.k_tn_to_s0],
+                [k_exc1, -(k_s1_to_s0 + rates.k_isc), 0.0, rates.k_risc],
+                [0.0, rates.k_isc, -(rates.k_t1_decay + k_exc2), rates.k_tn_ic],
+                [0.0, 0.0, k_exc2, -k_tn_out],
+            ],
+            dtype=np.float64,
+        )
+        return np.ascontiguousarray(k_mat, dtype=np.float64)
+
+    k_d_s0_opt = _photon_excitation_rate(rates.sigma_d_to_s0_cm2, i2, wl2)
+    k_d_s1_opt = _photon_excitation_rate(rates.sigma_d_to_s1_cm2, i2, wl2)
+    k_d_to_s0 = rates.k_d_decay + k_d_s0_opt
     k_mat = np.array(
         [
-            [-k_exc1, k_s1_to_s0, rates.k_t1_decay, 0.0],
-            [k_exc1, -(k_s1_to_s0 + rates.k_isc), 0.0, rates.k_risc],
-            [0.0, rates.k_isc, -(rates.k_t1_decay + k_exc2), rates.k_tn_ic],
-            [0.0, 0.0, k_exc2, -(rates.k_tn_ic + rates.k_risc)],
+            [-k_exc1, k_s1_to_s0, rates.k_t1_decay, rates.k_tn_to_s0, k_d_to_s0],
+            [k_exc1, -(k_s1_to_s0 + rates.k_isc + rates.k_s1_to_d), 0.0, rates.k_risc, k_d_s1_opt],
+            [0.0, rates.k_isc, -(rates.k_t1_decay + k_exc2 + rates.k_t1_to_d), rates.k_tn_ic, 0.0],
+            [0.0, 0.0, k_exc2, -k_tn_out, 0.0],
+            [0.0, rates.k_s1_to_d, rates.k_t1_to_d, 0.0, -(k_d_to_s0 + k_d_s1_opt)],
         ],
         dtype=np.float64,
     )
@@ -1988,14 +2086,17 @@ class OpticalModulationResult:
         fluorescence_rates: Read-only float64 array of steady-state photon
             emission rates ``F(I_2) = k_r * p_ss[S1]`` in ``s^-1``.
         enhancement_percent: Read-only float64 array of percentage fluorescence
-            enhancement ``100 * (F(I_2) - F(0)) / F(0)``.
-        dark_state_fractions: Read-only float64 array of steady-state triplet
-            dark-state populations ``p_ss[T1]``.
+            enhancement ``100 * (F(I_2) - F(0)) / F(0)``. When ``F(0) == 0.0``,
+            entries are ``0.0`` where ``F(I_2) == 0.0`` and ``NaN`` where
+            ``F(I_2) > 0.0``.
+        dark_state_fractions: Read-only float64 array of steady-state dark-state
+            populations (``p_ss[T1]`` for 4-state models, or
+            ``p_ss[T1] + p_ss[D]`` when ``include_second_dark`` is ``True``).
         dark_state_lifetimes_s: Read-only float64 array of effective dark-state
             relaxation lifetimes ``tau_dark`` in seconds.
         steady_state_populations: Read-only float64 array of shape
-            ``(n_points, 4)`` holding ``[p(S0), p(S1), p(T1), p(Tn)]`` at each
-            intensity point.
+            ``(n_points, n_states)`` holding equilibrium state populations at
+            each intensity point.
     """
 
     primary_intensity_w_cm2: float
@@ -2008,6 +2109,8 @@ class OpticalModulationResult:
     steady_state_populations: np.ndarray
 
     def __eq__(self, other: object) -> bool:
+        """Compare two `OpticalModulationResult` instances with NaN-aware enhancement equality."""
+
         if not isinstance(other, OpticalModulationResult):
             return NotImplemented
         return (
@@ -2015,7 +2118,9 @@ class OpticalModulationResult:
             and np.array_equal(self.secondary_intensities_w_cm2, other.secondary_intensities_w_cm2)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
             and np.array_equal(self.fluorescence_rates, other.fluorescence_rates)
-            and np.array_equal(self.enhancement_percent, other.enhancement_percent)
+            and np.array_equal(
+                self.enhancement_percent, other.enhancement_percent, equal_nan=True
+            )
             and np.array_equal(self.dark_state_fractions, other.dark_state_fractions)
             and np.array_equal(self.dark_state_lifetimes_s, other.dark_state_lifetimes_s)
             and np.array_equal(self.steady_state_populations, other.steady_state_populations)
@@ -2031,12 +2136,14 @@ def compute_optical_modulation_curve(
     secondary_cross_sections_cm2: Sequence[float] | np.ndarray | None = None,
     include_stimulated_emission: bool = False,
 ) -> OpticalModulationResult:
-    """Evaluate steady-state SAFIRe / OADF fluorescence modulation across NIR intensities.
+    """Evaluate steady-state SAFIRe or OADF fluorescence modulation across NIR intensities.
 
     Computes the baseline single-laser steady state ``F(0) = k_r * p_ss[S1]``
     at ``I_2 = 0`` and evaluates ``F(I_2)``, percentage fluorescence
-    enhancement, triplet dark-state fraction, and dark-state relaxation
-    lifetime across ``secondary_intensities_w_cm2``.
+    enhancement, dark-state fraction, and dark-state relaxation lifetime across
+    ``secondary_intensities_w_cm2``. When ``F(0) == 0.0``, enhancement is
+    reported as ``0.0`` where ``F(I_2) == 0.0`` and ``math.nan`` where
+    ``F(I_2) > 0.0``.
 
     Args:
         rates: Validated `PhotophysicalRates` parameter container.
@@ -2073,6 +2180,7 @@ def compute_optical_modulation_curve(
         msg = "secondary_intensities_w_cm2 must contain nonnegative values"
         raise ValueError(msg)
     n_pts = i2_arr.shape[0]
+    n_states = 5 if rates.include_second_dark else 4
 
     if wavelengths_nm is None:
         wl_arr = np.full(n_pts, rates.secondary_wavelength_nm, dtype=np.float64)
@@ -2108,7 +2216,8 @@ def compute_optical_modulation_curve(
             raise ValueError(msg)
 
     # Evaluate exact baseline steady state at I_2 == 0.
-    p0_ref = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    p0_ref = np.zeros(n_states, dtype=np.float64)
+    p0_ref[0] = 1.0
     t_dummy = np.array([0.0], dtype=np.float64)
     k0 = build_rate_matrix(
         rates,
@@ -2122,7 +2231,7 @@ def compute_optical_modulation_curve(
     fluor = np.empty(n_pts, dtype=np.float64)
     dark_frac = np.empty(n_pts, dtype=np.float64)
     dark_tau = np.empty(n_pts, dtype=np.float64)
-    ss_pops = np.empty((n_pts, 4), dtype=np.float64)
+    ss_pops = np.empty((n_pts, n_states), dtype=np.float64)
 
     for idx in range(n_pts):
         pt_rates = (
@@ -2141,13 +2250,13 @@ def compute_optical_modulation_curve(
         p_ss = kin.steady_state
         ss_pops[idx] = p_ss
         fluor[idx] = rates.k_r * p_ss[1]
-        dark_frac[idx] = p_ss[2]
+        dark_frac[idx] = float(p_ss[2] + p_ss[4]) if rates.include_second_dark else float(p_ss[2])
         dark_tau[idx] = kin.dark_state_lifetime_s
 
     if f_base > 0.0:
         enh = np.ascontiguousarray(100.0 * (fluor - f_base) / f_base, dtype=np.float64)
     else:
-        enh = np.zeros(n_pts, dtype=np.float64)
+        enh = np.where(fluor > 0.0, math.nan, 0.0).astype(np.float64)
 
     i2_ro = np.array(i2_arr, dtype=np.float64, copy=True)
     wl_ro = np.array(wl_arr, dtype=np.float64, copy=True)
@@ -2163,4 +2272,1269 @@ def compute_optical_modulation_curve(
         dark_state_fractions=dark_frac,
         dark_state_lifetimes_s=dark_tau,
         steady_state_populations=ss_pops,
+    )
+
+
+def _expm_minus_eye_taylor(a_mat: np.ndarray) -> np.ndarray:
+    """Compute ``exp(A) - I`` via Taylor series for ``||A||_1 <= 0.25`` without cancellation."""
+
+    res = np.zeros_like(a_mat)
+    term = a_mat.copy()
+    for m in range(1, 25):
+        res += term
+        scale = max(1e-300, float(np.max(np.abs(res))))
+        if float(np.max(np.abs(term))) <= 1e-17 * scale:
+            break
+        term = (term @ a_mat) / float(m + 1)
+    return res
+
+
+def _phi1_taylor(a_mat: np.ndarray) -> np.ndarray:
+    """Compute ``phi_1(A) = sum_{m>=0} A^m / (m + 1)!`` for ``||A||_1 <= 0.5``."""
+
+    n = a_mat.shape[0]
+    res = np.eye(n, dtype=a_mat.dtype)
+    term = np.eye(n, dtype=a_mat.dtype)
+    for m in range(1, 25):
+        term = (term @ a_mat) / float(m + 1)
+        res += term
+        scale = max(1e-300, float(np.max(np.abs(res))))
+        if float(np.max(np.abs(term))) <= 1e-17 * scale:
+            break
+    return res
+
+
+def _phi1_scalar(b_val: complex) -> complex:
+    """Compute ``(exp(b) - 1) / b`` accurately for arbitrary small or moderate complex ``b``."""
+
+    if abs(b_val) < 1e-4:
+        res = 1.0 + 0.0j
+        term = 1.0 + 0.0j
+        for m in range(1, 16):
+            term = term * b_val / float(m + 1)
+            res += term
+        return res
+    return complex((np.exp(b_val) - 1.0) / b_val)
+
+
+def _phi1_diff_taylor(a_h: np.ndarray, b_scalar: complex) -> np.ndarray:
+    """Compute ``phi_1(A_h + b I) - phi_1(b) I`` without subtracting the identity term."""
+
+    n = a_h.shape[0]
+    a_c = a_h.astype(np.complex128)
+    a_w = a_c + b_scalar * np.eye(n, dtype=np.complex128)
+    res = np.zeros((n, n), dtype=np.complex128)
+    d_m = a_c.copy()
+    b_pow = 1.0 + 0.0j
+    fact = 2.0
+    for m in range(1, 25):
+        term = d_m / fact
+        res += term
+        scale = max(1e-300, float(np.max(np.abs(res))))
+        if float(np.max(np.abs(term))) <= 1e-17 * scale:
+            break
+        b_pow *= b_scalar
+        d_m = a_w @ d_m + b_pow * a_c
+        fact *= float(m + 2)
+    return res
+
+
+def _enforce_colsum_zero_delta(delta: np.ndarray) -> np.ndarray:
+    """Enforce exact zero column sum and stochastic off-diagonals on ``Delta = P - I``.
+
+    Eliminates exponential ``2**s`` amplification of column-sum floating-point
+    roundoff during repeated matrix squaring without touching the identity
+    matrix, preserving full relative precision even when ``||Delta|| << 1e-16``.
+    """
+
+    out = np.array(delta, dtype=np.float64, copy=True)
+    np.fill_diagonal(out, 0.0)
+    out = np.maximum(out, 0.0)
+    col_off = np.sum(out, axis=0)
+    over = col_off > 1.0
+    if bool(np.any(over)):
+        out[:, over] /= col_off[None, over]
+        col_off = np.sum(out, axis=0)
+    np.fill_diagonal(out, -col_off)
+    return out
+
+
+def _segment_propagator_and_integral(
+    k_mat: np.ndarray,
+    dt: float,
+    c_vec: np.ndarray,
+    *,
+    scaling_power: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(Delta, y)`` for an augmented propagator over ``[0, dt]``.
+
+    Computes ``Delta = exp(K * dt) - I`` and ``y^T = c^T @ int_0^{dt} exp(K * u) du``
+    via exact block scaling-and-squaring of the ``(n_states + 1) x (n_states + 1)``
+    augmented generator ``[[K, 0], [c^T, 0]]`` without ``expm`` overflow or
+    identity-subtraction cancellation.
+    """
+
+    n = k_mat.shape[0]
+    if dt == 0.0:
+        return np.zeros((n, n), dtype=np.float64), np.zeros(n, dtype=np.float64)
+
+    a_mat = k_mat * dt
+    norm = float(np.linalg.norm(a_mat, ord=1))
+    if not np.isfinite(norm):
+        msg = "matrix exponential norm overflowed to a non-finite value"
+        raise ValueError(msg)
+    s_auto = max(0, int(math.ceil(math.log2(norm / 0.25)))) if norm > 0.25 else 0
+    s = s_auto if scaling_power is None else max(s_auto, scaling_power)
+    scale = math.ldexp(1.0, -s)
+    h = dt * scale
+    a_h = a_mat * scale
+
+    delta = _enforce_colsum_zero_delta(_expm_minus_eye_taylor(a_h))
+    y_vec = h * (c_vec @ _phi1_taylor(a_h))
+    for _ in range(s):
+        y_vec = 2.0 * y_vec + y_vec @ delta
+        delta = _enforce_colsum_zero_delta(2.0 * delta + delta @ delta)
+    return np.ascontiguousarray(delta, dtype=np.float64), np.ascontiguousarray(
+        y_vec, dtype=np.float64
+    )
+
+
+def _segment_periodic_integrals(
+    k_mat: np.ndarray,
+    dt: float,
+    c_vec: np.ndarray,
+    omega: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, complex]:
+    """Return ``(Delta, y, w, g)`` for exact DC and DC-free first-harmonic integration.
+
+    Evaluates ``Delta = exp(K * dt) - I``, ``y^T = c^T @ int_0^{dt} exp(K u) du``,
+    ``w^T = c^T @ int_0^{dt} exp(-i * omega * u) * (exp(K u) - I) du``, and
+    ``g = int_0^{dt} exp(-i * omega * u) du`` by scaling-and-squaring with zero
+    identity-subtraction loss across arbitrary stiffness and modulation frequency.
+    """
+
+    n = k_mat.shape[0]
+    if dt == 0.0:
+        return (
+            np.zeros((n, n), dtype=np.float64),
+            np.zeros(n, dtype=np.float64),
+            np.zeros(n, dtype=np.complex128),
+            0.0 + 0.0j,
+        )
+
+    a_mat = k_mat * dt
+    norm = max(float(np.linalg.norm(a_mat, ord=1)), abs(omega * dt))
+    if not np.isfinite(norm):
+        msg = "periodic propagator norm overflowed to a non-finite value"
+        raise ValueError(msg)
+    s = max(0, int(math.ceil(math.log2(norm / 0.25)))) if norm > 0.25 else 0
+    scale = math.ldexp(1.0, -s)
+    h = dt * scale
+    a_h = a_mat * scale
+
+    delta = _enforce_colsum_zero_delta(_expm_minus_eye_taylor(a_h))
+    y_vec = h * (c_vec @ _phi1_taylor(a_h))
+    b_h = complex(0.0, -omega * h)
+    g_val = h * _phi1_scalar(b_h)
+    c_c = c_vec.astype(np.complex128)
+    w_vec = h * (c_c @ _phi1_diff_taylor(a_h, b_h))
+
+    for step in range(s):
+        u_step = math.ldexp(h, step)
+        angle = omega * u_step
+        eu = complex(math.cos(angle), -math.sin(angle))
+        w_vec = (1.0 + eu) * w_vec + eu * (w_vec @ delta) + eu * g_val * (c_c @ delta)
+        g_val = (1.0 + eu) * g_val
+        y_vec = 2.0 * y_vec + y_vec @ delta
+        delta = _enforce_colsum_zero_delta(2.0 * delta + delta @ delta)
+
+    return (
+        np.ascontiguousarray(delta, dtype=np.float64),
+        np.ascontiguousarray(y_vec, dtype=np.float64),
+        np.ascontiguousarray(w_vec, dtype=np.complex128),
+        complex(g_val),
+    )
+
+
+def _as_gate_windows_f64(value: object) -> np.ndarray:
+    if isinstance(value, (str, bytes)):
+        msg = "gate_windows_s must be a 2D numeric sequence of (t_start, t_end) pairs"
+        raise ValueError(msg)
+    if np.iscomplexobj(value):
+        msg = "gate_windows_s must be real-valued"
+        raise ValueError(msg)
+    raw = np.asarray(value)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+        msg = f"gate_windows_s must contain real numeric values, got dtype {raw.dtype}"
+        raise ValueError(msg)
+    arr = np.ascontiguousarray(raw, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != 2:
+        msg = f"gate_windows_s must have shape (n_gates, 2) with n_gates >= 1, got {arr.shape}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(arr)):
+        msg = "gate_windows_s must contain only finite values"
+        raise ValueError(msg)
+    if bool(np.any(arr[:, 0] < 0.0)):
+        msg = "gate_windows_s start times must be nonnegative"
+        raise ValueError(msg)
+    if bool(np.any(arr[:, 1] <= arr[:, 0])):
+        msg = "every gate window must satisfy t_start < t_end"
+        raise ValueError(msg)
+    return arr
+
+
+def _infer_oadf_decay_lifetime(
+    windows: np.ndarray,
+    net_photons: np.ndarray,
+    signal_floor: float,
+) -> float | None:
+    """Infer OADF decay lifetime strictly from equal-width non-overlapping gate counts.
+
+    Regresses ``log(net_delayed_photons)`` against bin midpoint time across
+    non-overlapping gate bins exceeding ``max(signal_floor, 1e-15)``. Because
+    midpoint log-regression of integrated bin counts is exact for a single
+    exponential only when all accepted bins share the same width, returns
+    ``None`` whenever accepted bins have unequal widths beyond tight relative
+    tolerance ``1e-9``. Returns ``1.0 / (-slope)`` only when ``slope < 0.0``
+    (positive observed decay rate ``k_obs = -slope > 0``) and ``None``
+    otherwise.
+    """
+
+    n_gates = windows.shape[0]
+    if n_gates < 2:
+        return None
+
+    order = np.lexsort((windows[:, 1], windows[:, 0]))
+    w_ord = windows[order]
+    y_ord = net_photons[order]
+
+    for idx in range(n_gates - 1):
+        tol_ov = 1e-15 * max(1.0, float(w_ord[idx, 1]))
+        if float(w_ord[idx + 1, 0]) < float(w_ord[idx, 1]) - tol_ov:
+            return None
+
+    thresh = max(signal_floor, 1e-15)
+    valid = y_ord > thresh
+    if int(np.sum(valid)) < 2:
+        return None
+
+    w_sel = w_ord[valid]
+    y_sel = y_ord[valid]
+    widths = w_sel[:, 1] - w_sel[:, 0]
+    w0 = float(widths[0])
+    if bool(np.any(np.abs(widths - w0) > 1e-9 * max(w0, 1e-30))):
+        return None
+
+    midpoints = 0.5 * (w_sel[:, 0] + w_sel[:, 1])
+    t_mean = float(np.mean(midpoints))
+    dt = midpoints - t_mean
+    denom = float(np.dot(dt, dt))
+    if denom <= 0.0:
+        return None
+
+    y_log = np.log(y_sel)
+    y_mean = float(np.mean(y_log))
+    slope = float(np.dot(dt, y_log - y_mean)) / denom
+    if not np.isfinite(slope) or slope >= 0.0:
+        return None
+
+    k_obs = -slope
+    t_span = float(midpoints[-1] - midpoints[0])
+    if k_obs <= 1e-15 / max(t_span, 1e-30):
+        return None
+
+    tau = 1.0 / k_obs
+    if not np.isfinite(tau) or tau <= 0.0:
+        return None
+    return float(tau)
+
+
+@dataclass(frozen=True)
+class OADFGateResult:
+    """Matched four-condition fixed-gate OADF delayed fluorescence simulation result.
+
+    Attributes:
+        gate_windows_s: Read-only float64 array of shape ``(n_gates, 2)``
+            giving ``(t_start, t_end)`` gate windows in seconds.
+        both_photons: Read-only float64 array of integrated detected photons
+            per gate under the matched ``both`` illumination protocol.
+        pump_only_photons: Read-only float64 array of integrated detected
+            photons per gate under the ``pump_only`` control.
+        secondary_only_photons: Read-only float64 array of integrated detected
+            photons per gate under the ``secondary_only`` control.
+        dark_photons: Read-only float64 array of integrated detected photons
+            per gate under the ``dark`` control.
+        net_delayed_photons: Read-only float64 array equal to
+            ``both_photons - pump_only_photons - secondary_only_photons + dark_photons``.
+        prepared_populations: Read-only float64 array of shape ``(n_states,)``
+            giving the prepared state vector immediately before the gate under
+            the ``both`` condition.
+        total_net_delayed_photons: Sum of ``net_delayed_photons`` across all
+            gates.
+        inferred_decay_lifetime_s: Observable-only decay lifetime in seconds
+            regressed strictly from ``net_delayed_photons`` across
+            non-overlapping equal-width gates with a negative log-count slope
+            under pump-off gate conditions
+            (``gate_primary_intensity_w_cm2 == 0.0``), or ``None`` when gate
+            primary excitation is active, accepted gates have unequal widths,
+            or no decaying net delayed photon signal is present.
+    """
+
+    gate_windows_s: np.ndarray
+    both_photons: np.ndarray
+    pump_only_photons: np.ndarray
+    secondary_only_photons: np.ndarray
+    dark_photons: np.ndarray
+    net_delayed_photons: np.ndarray
+    prepared_populations: np.ndarray
+    total_net_delayed_photons: float
+    inferred_decay_lifetime_s: float | None
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `OADFGateResult` instances by exact value equality."""
+
+        if not isinstance(other, OADFGateResult):
+            return NotImplemented
+        return (
+            self.total_net_delayed_photons == other.total_net_delayed_photons
+            and self.inferred_decay_lifetime_s == other.inferred_decay_lifetime_s
+            and np.array_equal(self.gate_windows_s, other.gate_windows_s)
+            and np.array_equal(self.both_photons, other.both_photons)
+            and np.array_equal(self.pump_only_photons, other.pump_only_photons)
+            and np.array_equal(self.secondary_only_photons, other.secondary_only_photons)
+            and np.array_equal(self.dark_photons, other.dark_photons)
+            and np.array_equal(self.net_delayed_photons, other.net_delayed_photons)
+            and np.array_equal(self.prepared_populations, other.prepared_populations)
+        )
+
+
+def simulate_oadf_gate(
+    rates: PhotophysicalRates,
+    *,
+    gate_windows_s: Sequence[tuple[float, float]] | np.ndarray,
+    prep_primary_intensity_w_cm2: float,
+    secondary_intensity_w_cm2: float,
+    prep_duration_s: float | None = None,
+    prep_secondary_intensity_w_cm2: float = 0.0,
+    gate_primary_intensity_w_cm2: float = 0.0,
+    initial_populations: Sequence[float] | np.ndarray | None = None,
+    detection_efficiency: float = 1.0,
+    primary_wavelength_nm: float | None = None,
+    secondary_wavelength_nm: float | None = None,
+    include_stimulated_emission: bool = False,
+    signal_floor: float = 1e-12,
+) -> OADFGateResult:
+    """Simulate a matched four-condition fixed-gate OADF photon-counting protocol.
+
+    Integrates detected photons ``C = int_{t_start}^{t_end} eta * k_r * p[S1](t) dt``
+    analytically over every gate window using exact scaling-and-squaring of the
+    augmented generator ``[[K, 0], [c^T, 0]]``. Evaluates all four whole-protocol
+    2x2 factorial beam-toggle controls with identical preparation duration and
+    gate windows: ``both`` (primary on, secondary on), ``pump_only`` (primary
+    on, secondary off in both prep and gate), ``secondary_only`` (primary off
+    in both prep and gate, secondary on), and ``dark`` (both beams off in prep
+    and gate). Any inferred decay lifetime is derived strictly from
+    ``net_delayed_photons`` across non-overlapping equal-width gate bins with a
+    negative log-count slope (positive observed decay rate
+    ``k_obs = -slope > 0``) only under pump-off gate conditions
+    (``gate_primary_intensity_w_cm2 == 0.0``). It returns ``None`` when
+    ``gate_primary_intensity_w_cm2 > 0.0``, when accepted gate bins have
+    unequal widths, or when no decaying net delayed photon signal is present,
+    and it never substitutes latent dark-state populations or generator
+    eigenvalues.
+
+    Args:
+        rates: Validated `PhotophysicalRates` parameter container.
+        gate_windows_s: Nonempty sequence or 2D array of shape ``(n_gates, 2)``
+            specifying ``(t_start, t_end)`` gate windows in seconds with
+            ``0.0 <= t_start < t_end``.
+        prep_primary_intensity_w_cm2: Primary laser intensity during the
+            preparation stage in ``W cm^-2`` (nonnegative).
+        secondary_intensity_w_cm2: Secondary NIR laser intensity during the
+            detection gate in ``W cm^-2`` (nonnegative).
+        prep_duration_s: Optional preparation duration in seconds (strictly
+            positive when supplied). When ``None``, prepares the system at the
+            exact steady state of the preparation generator.
+        prep_secondary_intensity_w_cm2: Secondary laser intensity during the
+            preparation stage in ``W cm^-2`` (nonnegative). Defaults to ``0.0``.
+        gate_primary_intensity_w_cm2: Primary laser intensity during the
+            detection gate in ``W cm^-2`` (nonnegative). Defaults to ``0.0``.
+        initial_populations: Optional length-``n_states`` nonnegative initial
+            state vector summing to ``1.0``. Defaults to ``[1, 0, ...]``.
+        detection_efficiency: Photon collection efficiency ``eta`` satisfying
+            ``0.0 < detection_efficiency <= 1.0``. Defaults to ``1.0``.
+        primary_wavelength_nm: Optional override for the primary laser
+            wavelength in nm. Defaults to ``rates.primary_wavelength_nm``.
+        secondary_wavelength_nm: Optional override for the secondary laser
+            wavelength in nm. Defaults to ``rates.secondary_wavelength_nm``.
+        include_stimulated_emission: Forwarded to `build_rate_matrix`. Defaults
+            to ``False``.
+        signal_floor: Nonnegative net photon floor below which gate bins are
+            excluded from observable lifetime regression. Defaults to ``1e-12``.
+
+    Returns:
+        Frozen `OADFGateResult` containing per-gate photon counts for all four
+        conditions, net delayed photons, prepared populations, total net
+        delayed photons, and observable-only inferred decay lifetime.
+
+    Raises:
+        ValueError: If any rate, window, intensity, efficiency, population, or
+            duration argument fails validation.
+    """
+
+    if not isinstance(rates, PhotophysicalRates):
+        msg = f"rates must be a PhotophysicalRates instance, got {type(rates).__name__}"
+        raise ValueError(msg)
+    if not isinstance(include_stimulated_emission, bool):
+        msg = (
+            "include_stimulated_emission must be a bool, "
+            f"got {include_stimulated_emission!r}"
+        )
+        raise ValueError(msg)
+
+    n_states = 5 if rates.include_second_dark else 4
+    windows = _as_gate_windows_f64(gate_windows_s)
+    i1_prep = _require_nonneg_float(prep_primary_intensity_w_cm2, "prep_primary_intensity_w_cm2")
+    i2_gate = _require_nonneg_float(secondary_intensity_w_cm2, "secondary_intensity_w_cm2")
+    i2_prep = _require_nonneg_float(
+        prep_secondary_intensity_w_cm2, "prep_secondary_intensity_w_cm2"
+    )
+    i1_gate = _require_nonneg_float(gate_primary_intensity_w_cm2, "gate_primary_intensity_w_cm2")
+    eta = _require_pos_float(detection_efficiency, "detection_efficiency")
+    if eta > 1.0:
+        msg = f"detection_efficiency must satisfy 0.0 < detection_efficiency <= 1.0, got {eta!r}"
+        raise ValueError(msg)
+    floor = _require_nonneg_float(signal_floor, "signal_floor")
+    if prep_duration_s is not None:
+        t_prep: float | None = _require_pos_float(prep_duration_s, "prep_duration_s")
+    else:
+        t_prep = None
+
+    if primary_wavelength_nm is not None:
+        wl1 = _require_pos_float(primary_wavelength_nm, "primary_wavelength_nm")
+    else:
+        wl1 = None
+    if secondary_wavelength_nm is not None:
+        wl2 = _require_pos_float(secondary_wavelength_nm, "secondary_wavelength_nm")
+    else:
+        wl2 = None
+
+    if initial_populations is None:
+        p0 = np.zeros(n_states, dtype=np.float64)
+        p0[0] = 1.0
+    else:
+        p0_raw = _as_real_f64_1d(initial_populations, "initial_populations")
+        if p0_raw.shape[0] != n_states:
+            msg = f"initial_populations must have length {n_states}, got {p0_raw.shape[0]}"
+            raise ValueError(msg)
+        if bool(np.any(p0_raw < 0.0)):
+            msg = "initial_populations must contain nonnegative values"
+            raise ValueError(msg)
+        p0_sum = float(np.sum(p0_raw))
+        if abs(p0_sum - 1.0) > _POPSUM_TOL:
+            msg = (
+                f"initial_populations must sum to 1.0 within {_POPSUM_TOL:.1e}, "
+                f"got {p0_sum:.12g}"
+            )
+            raise ValueError(msg)
+        p0 = np.ascontiguousarray(p0_raw / p0_sum, dtype=np.float64)
+
+    def _build_k(i1_val: float, i2_val: float) -> np.ndarray:
+        return build_rate_matrix(
+            rates,
+            primary_intensity_w_cm2=i1_val,
+            secondary_intensity_w_cm2=i2_val,
+            primary_wavelength_nm=wl1,
+            secondary_wavelength_nm=wl2,
+            include_stimulated_emission=include_stimulated_emission,
+        )
+
+    def _prepare_state(k_prep: np.ndarray) -> np.ndarray:
+        if t_prep is None:
+            return solve_master_equation(k_prep, p0, [0.0]).steady_state.copy()
+        return solve_master_equation(k_prep, p0, [t_prep]).populations[0].copy()
+
+    # Whole-protocol 2x2 factorial beam toggles: (primary_enabled, secondary_enabled).
+    k_prep_dark = _build_k(0.0, 0.0)
+    p_prep_dark = _prepare_state(k_prep_dark)
+
+    if i1_prep == 0.0 and i2_prep == 0.0:
+        p_prep_both = p_prep_dark.copy()
+    else:
+        p_prep_both = _prepare_state(_build_k(i1_prep, i2_prep))
+
+    if i2_prep == 0.0:
+        p_prep_pump = p_prep_both.copy()
+    elif i1_prep == 0.0:
+        p_prep_pump = p_prep_dark.copy()
+    else:
+        p_prep_pump = _prepare_state(_build_k(i1_prep, 0.0))
+
+    if i1_prep == 0.0:
+        p_prep_sec = p_prep_both.copy()
+    elif i2_prep == 0.0:
+        p_prep_sec = p_prep_dark.copy()
+    else:
+        p_prep_sec = _prepare_state(_build_k(0.0, i2_prep))
+
+    k_gate_both = _build_k(i1_gate, i2_gate)
+    k_gate_pump = _build_k(i1_gate, 0.0)
+    k_gate_sec = _build_k(0.0, i2_gate)
+    k_gate_dark = _build_k(0.0, 0.0)
+
+    c_vec = np.zeros(n_states, dtype=np.float64)
+    c_vec[1] = eta * rates.k_r
+
+    t_grid = np.unique(np.concatenate(([0.0], windows[:, 0], windows[:, 1])))
+    n_intervals = t_grid.shape[0] - 1
+    dts = np.diff(t_grid)
+    n_gates = windows.shape[0]
+    start_idx = np.searchsorted(t_grid, windows[:, 0])
+    end_idx = np.searchsorted(t_grid, windows[:, 1])
+
+    # Use a shared scaling power per interval across all four controls so decoupled
+    # channels cancel bit-for-bit identically.
+    shared_powers: list[int] = []
+    for k_idx in range(n_intervals):
+        dt_k = float(dts[k_idx])
+        max_norm = max(
+            float(np.linalg.norm(k_g * dt_k, ord=1))
+            for k_g in (k_gate_both, k_gate_pump, k_gate_sec, k_gate_dark)
+        )
+        if not np.isfinite(max_norm):
+            msg = "OADF gate propagation norm overflowed to a non-finite value"
+            raise ValueError(msg)
+        s_k = max(0, int(math.ceil(math.log2(max_norm / 0.25)))) if max_norm > 0.25 else 0
+        shared_powers.append(s_k)
+
+    gate_ops_cache: dict[tuple[float, float], list[tuple[np.ndarray, np.ndarray]]] = {}
+
+    def _get_gate_ops(
+        key: tuple[float, float],
+        k_gate: np.ndarray,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        if key not in gate_ops_cache:
+            ops: list[tuple[np.ndarray, np.ndarray]] = []
+            for k_idx in range(n_intervals):
+                ops.append(
+                    _segment_propagator_and_integral(
+                        k_gate,
+                        float(dts[k_idx]),
+                        c_vec,
+                        scaling_power=shared_powers[k_idx],
+                    )
+                )
+            gate_ops_cache[key] = ops
+        return gate_ops_cache[key]
+
+    def _integrate_condition(
+        p_init: np.ndarray,
+        gate_key: tuple[float, float],
+        k_gate: np.ndarray,
+    ) -> np.ndarray:
+        # Exact closed-form integral when S1 receives zero inflow during the gate
+        # so decoupled channels cancel bit-for-bit across matched controls.
+        s1_inflow = any(float(k_gate[1, j]) > 0.0 for j in range(n_states) if j != 1)
+        if not s1_inflow:
+            k11 = float(k_gate[1, 1])
+            pref = float(c_vec[1] * p_init[1])
+            counts = np.empty(n_gates, dtype=np.float64)
+            for g_idx in range(n_gates):
+                ta = float(windows[g_idx, 0])
+                tb = float(windows[g_idx, 1])
+                if pref == 0.0:
+                    counts[g_idx] = 0.0
+                elif k11 < 0.0:
+                    exp_arg = k11 * ta
+                    if exp_arg <= -745.0:
+                        counts[g_idx] = 0.0
+                    else:
+                        counts[g_idx] = (
+                            pref * math.exp(exp_arg) * (-math.expm1(k11 * (tb - ta))) / (-k11)
+                        )
+                else:
+                    counts[g_idx] = pref * (tb - ta)
+            return counts
+
+        ops = _get_gate_ops(gate_key, k_gate)
+        dc_intervals = np.empty(n_intervals, dtype=np.float64)
+        p_cur = p_init.copy()
+        for k_idx, (delta_k, y_k) in enumerate(ops):
+            dc_val = float(np.dot(y_k, p_cur))
+            dc_intervals[k_idx] = 0.0 if (dc_val < 0.0 and dc_val >= -1e-15) else dc_val
+            p_cur = p_cur + delta_k @ p_cur
+        counts = np.empty(n_gates, dtype=np.float64)
+        for g_idx in range(n_gates):
+            counts[g_idx] = float(np.sum(dc_intervals[int(start_idx[g_idx]) : int(end_idx[g_idx])]))
+        return counts
+
+    both_c = _integrate_condition(p_prep_both, (i1_gate, i2_gate), k_gate_both)
+    pump_c = _integrate_condition(p_prep_pump, (i1_gate, 0.0), k_gate_pump)
+    sec_c = _integrate_condition(p_prep_sec, (0.0, i2_gate), k_gate_sec)
+    dark_c = _integrate_condition(p_prep_dark, (0.0, 0.0), k_gate_dark)
+
+    if i1_prep == 0.0 and i1_gate == 0.0:
+        net_raw = (both_c - sec_c) - (pump_c - dark_c)
+    else:
+        net_raw = (both_c - pump_c) - (sec_c - dark_c)
+    net_c = np.ascontiguousarray(net_raw, dtype=np.float64)
+    total_net = float(np.sum(net_c))
+    inferred_tau = _infer_oadf_decay_lifetime(windows, net_c, floor) if i1_gate == 0.0 else None
+
+    windows_ro = np.array(windows, dtype=np.float64, copy=True)
+    prep_ro = np.ascontiguousarray(p_prep_both, dtype=np.float64)
+    for arr in (windows_ro, both_c, pump_c, sec_c, dark_c, net_c, prep_ro):
+        arr.setflags(write=False)
+
+    return OADFGateResult(
+        gate_windows_s=windows_ro,
+        both_photons=both_c,
+        pump_only_photons=pump_c,
+        secondary_only_photons=sec_c,
+        dark_photons=dark_c,
+        net_delayed_photons=net_c,
+        prepared_populations=prep_ro,
+        total_net_delayed_photons=total_net,
+        inferred_decay_lifetime_s=inferred_tau,
+    )
+
+
+@dataclass(frozen=True)
+class SAFIReFrequencyResult:
+    """Periodic frequency-resolved SAFIRe lock-in demodulation result.
+
+    Attributes:
+        frequencies_hz: Read-only float64 array of modulation frequencies in Hz.
+        angular_frequencies_rad_s: Read-only float64 array of angular
+            modulation frequencies ``2 * pi * frequencies_hz`` in ``rad s^-1``.
+        waveform: Modulation waveform used, ``"square"`` or ``"sine"``.
+        duty_cycle: High-phase duty cycle for ``"square"`` modulation.
+        dc_fluorescence_rates: Read-only float64 array of cycle-averaged
+            detected fluorescence rates ``F_0`` in ``s^-1``.
+        first_harmonic_complex: Read-only complex128 array of demodulated
+            first-harmonic amplitudes ``F_1`` in ``s^-1``.
+        modulation_amplitudes: Read-only float64 array of peak first-harmonic
+            modulation amplitudes ``2 * |F_1|`` in ``s^-1``.
+        modulation_depths: Read-only float64 array of dimensionless modulation
+            depths ``2 * |F_1| / F_0`` (``NaN`` when ``F_0 == 0.0``).
+        phase_lags_rad: Read-only float64 array of phase lags ``-angle(F_1)``
+            in radians (positive in ``(0, pi/2)`` for a first-order low-pass
+            response, and ``NaN`` when ``|F_1| <= phase_amplitude_floor``).
+        cycle_start_populations: Read-only float64 array of shape
+            ``(n_freq, n_states)`` giving the periodic fixed-point state
+            ``p(0) == p(T)`` at each modulation frequency.
+        cycle_residuals: Read-only float64 array of scaled L1 periodic closure
+            residuals ``||Delta_cyc @ p_cyc||_1 / scale`` at each frequency.
+        reachable_states: Sorted tuple of state indices reachable from
+            ``initial_support_state`` under the active cycle generators.
+    """
+
+    frequencies_hz: np.ndarray
+    angular_frequencies_rad_s: np.ndarray
+    waveform: Literal["square", "sine"]
+    duty_cycle: float
+    dc_fluorescence_rates: np.ndarray
+    first_harmonic_complex: np.ndarray
+    modulation_amplitudes: np.ndarray
+    modulation_depths: np.ndarray
+    phase_lags_rad: np.ndarray
+    cycle_start_populations: np.ndarray
+    cycle_residuals: np.ndarray
+    reachable_states: tuple[int, ...]
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `SAFIReFrequencyResult` instances with NaN-aware array equality."""
+
+        if not isinstance(other, SAFIReFrequencyResult):
+            return NotImplemented
+        return (
+            self.waveform == other.waveform
+            and self.duty_cycle == other.duty_cycle
+            and self.reachable_states == other.reachable_states
+            and np.array_equal(self.frequencies_hz, other.frequencies_hz)
+            and np.array_equal(self.angular_frequencies_rad_s, other.angular_frequencies_rad_s)
+            and np.array_equal(self.dc_fluorescence_rates, other.dc_fluorescence_rates)
+            and np.array_equal(
+                self.first_harmonic_complex, other.first_harmonic_complex, equal_nan=True
+            )
+            and np.array_equal(self.modulation_amplitudes, other.modulation_amplitudes)
+            and np.array_equal(self.modulation_depths, other.modulation_depths, equal_nan=True)
+            and np.array_equal(self.phase_lags_rad, other.phase_lags_rad, equal_nan=True)
+            and np.array_equal(self.cycle_start_populations, other.cycle_start_populations)
+            and np.array_equal(self.cycle_residuals, other.cycle_residuals)
+        )
+
+
+def _reachable_states_from(w_mat: np.ndarray, start_state: int) -> list[int]:
+    """Return sorted states reachable from ``start_state`` along positive transitions."""
+
+    n = w_mat.shape[0]
+    visited = [False] * n
+    visited[start_state] = True
+    queue = deque([start_state])
+    reached: list[int] = []
+    while queue:
+        src = queue.popleft()
+        reached.append(src)
+        for dst in range(n):
+            if not visited[dst] and w_mat[dst, src] > 0.0:
+                visited[dst] = True
+                queue.append(dst)
+    reached.sort()
+    return reached
+
+
+def simulate_safire_frequency_response(
+    rates: PhotophysicalRates,
+    *,
+    primary_intensity_w_cm2: float,
+    secondary_high_w_cm2: float,
+    frequencies_hz: Sequence[float] | np.ndarray,
+    secondary_low_w_cm2: float = 0.0,
+    waveform: Literal["square", "sine"] = "square",
+    duty_cycle: float = 0.5,
+    sine_steps_per_cycle: int = 128,
+    detection_efficiency: float = 1.0,
+    initial_support_state: int = 0,
+    primary_wavelength_nm: float | None = None,
+    secondary_wavelength_nm: float | None = None,
+    include_stimulated_emission: bool = False,
+    cycle_tol: float = 1e-10,
+    phase_amplitude_floor: float = 1e-14,
+) -> SAFIReFrequencyResult:
+    """Compute exact periodic frequency-resolved SAFIRe modulation depth and phase lag.
+
+    Restricts the Markov chain to the unique terminal communicating class inside
+    the states reachable from ``initial_support_state`` under the active cycle
+    generators (failing closed if the reachable subspace splits into multiple
+    disconnected terminal classes). Solves the one-cycle periodic fixed point
+    via subtraction-free transition increments ``Delta_cyc = P_cyc - I`` and
+    Grassmann-Taksar-Heyman elimination so full relative precision is preserved
+    even near the high-frequency identity limit ``P_cyc -> I``.
+
+    Under the Fourier convention ``int_0^T F(t) exp(-i * omega * t) dt``, the
+    cosine drive ``I_2(t) = I_mean + I_amp * cos(omega * t)`` has drive
+    fundamental argument ``0.0``. For a high-first square drive with
+    ``I_2(t) = secondary_high_w_cm2`` on ``[0, duty_cycle * T)`` and
+    ``secondary_low_w_cm2`` on ``[duty_cycle * T, T)``
+    (``secondary_high_w_cm2 > secondary_low_w_cm2``), the drive fundamental
+    ``(1 / T) * int_0^T (I_2(t) - I_mean) * exp(-i * omega * t) dt`` equals
+    ``((I_high - I_low) / pi) * sin(pi * d) * exp(-i * pi * d)`` with argument
+    ``-pi * d``. Multiplying the raw fluorescence first harmonic by the
+    demodulation rotation factor ``exp(+1j * pi * d)`` removes the ``-pi * d``
+    drive phase so that an instantaneous zero-lag response has
+    ``phase_lag_rad == 0.0`` and a first-order low-pass response has positive
+    phase lag ``+atan(omega * tau)`` for both waveforms.
+
+    Args:
+        rates: Validated `PhotophysicalRates` parameter container.
+        primary_intensity_w_cm2: Constant primary excitation intensity in
+            ``W cm^-2`` (nonnegative).
+        secondary_high_w_cm2: Upper secondary NIR modulation intensity in
+            ``W cm^-2`` (nonnegative).
+        frequencies_hz: Nonempty 1D sequence of strictly positive modulation
+            frequencies in Hz.
+        secondary_low_w_cm2: Lower secondary NIR modulation intensity in
+            ``W cm^-2`` (nonnegative and at most ``secondary_high_w_cm2``).
+            Defaults to ``0.0``.
+        waveform: Secondary modulation waveform, ``"square"`` or ``"sine"``.
+            Defaults to ``"square"``.
+        duty_cycle: High-phase duty cycle ``d`` satisfying ``0.0 < d < 1.0``
+            for ``"square"`` modulation. Defaults to ``0.5``.
+        sine_steps_per_cycle: Number of piecewise-constant midpoint segments
+            per cycle for ``"sine"`` modulation (at least ``16``). Defaults to
+            ``128``.
+        detection_efficiency: Photon detection efficiency ``eta`` satisfying
+            ``0.0 < detection_efficiency <= 1.0``. Defaults to ``1.0``.
+        initial_support_state: Zero-based initial state index whose reachable
+            subspace defines the periodic fixed-point support. Defaults to
+            ``0`` (``S0``).
+        primary_wavelength_nm: Optional override for the primary laser
+            wavelength in nm. Defaults to ``rates.primary_wavelength_nm``.
+        secondary_wavelength_nm: Optional override for the secondary laser
+            wavelength in nm. Defaults to ``rates.secondary_wavelength_nm``.
+        include_stimulated_emission: Forwarded to `build_rate_matrix`. Defaults
+            to ``False``.
+        cycle_tol: Maximum allowed scaled L1 periodic closure residual
+            ``||Delta_cyc @ p_cyc||_1 / max(||Delta_cyc||_max, 1e-30)``.
+            Defaults to ``1e-10``.
+        phase_amplitude_floor: Nonnegative threshold on ``|F_1|`` at or below
+            which ``phase_lags_rad`` is reported as ``math.nan``. Defaults to
+            ``1e-14``.
+
+    Returns:
+        Frozen `SAFIReFrequencyResult` containing frequency grids, DC
+        fluorescence rates, complex first harmonics, modulation amplitudes,
+        modulation depths, phase lags, periodic fixed-point populations, and
+        cycle closure residuals.
+
+    Raises:
+        ValueError: If inputs fail validation, if the reachable subspace splits
+            into multiple disconnected terminal classes, or if periodic closure
+            residuals exceed ``cycle_tol``.
+    """
+
+    if not isinstance(rates, PhotophysicalRates):
+        msg = f"rates must be a PhotophysicalRates instance, got {type(rates).__name__}"
+        raise ValueError(msg)
+    if not isinstance(include_stimulated_emission, bool):
+        msg = (
+            "include_stimulated_emission must be a bool, "
+            f"got {include_stimulated_emission!r}"
+        )
+        raise ValueError(msg)
+    if not isinstance(waveform, str) or waveform not in ("square", "sine"):
+        msg = f"waveform must be 'square' or 'sine', got {waveform!r}"
+        raise ValueError(msg)
+
+    n_states = 5 if rates.include_second_dark else 4
+    i1 = _require_nonneg_float(primary_intensity_w_cm2, "primary_intensity_w_cm2")
+    i2_high = _require_nonneg_float(secondary_high_w_cm2, "secondary_high_w_cm2")
+    i2_low = _require_nonneg_float(secondary_low_w_cm2, "secondary_low_w_cm2")
+    if i2_high < i2_low:
+        msg = (
+            f"secondary_high_w_cm2 ({i2_high}) must be greater than or equal to "
+            f"secondary_low_w_cm2 ({i2_low})"
+        )
+        raise ValueError(msg)
+
+    freqs = _as_real_f64_1d(frequencies_hz, "frequencies_hz")
+    if bool(np.any(freqs <= 0.0)):
+        msg = "frequencies_hz must contain strictly positive values"
+        raise ValueError(msg)
+    omegas = np.ascontiguousarray(2.0 * math.pi * freqs, dtype=np.float64)
+
+    if waveform == "square":
+        duty = _require_pos_float(duty_cycle, "duty_cycle")
+        if duty >= 1.0:
+            msg = f"duty_cycle must satisfy 0.0 < duty_cycle < 1.0, got {duty!r}"
+            raise ValueError(msg)
+        n_sine = 0
+    else:
+        n_sine = _require_nonneg_int(sine_steps_per_cycle, "sine_steps_per_cycle")
+        if n_sine < 16:
+            msg = f"sine_steps_per_cycle must be at least 16, got {n_sine}"
+            raise ValueError(msg)
+        duty = 0.5
+
+    eta = _require_pos_float(detection_efficiency, "detection_efficiency")
+    if eta > 1.0:
+        msg = f"detection_efficiency must satisfy 0.0 < detection_efficiency <= 1.0, got {eta!r}"
+        raise ValueError(msg)
+    init_state = _require_nonneg_int(initial_support_state, "initial_support_state")
+    if init_state >= n_states:
+        msg = (
+            f"initial_support_state ({init_state}) must be less than n_states ({n_states})"
+        )
+        raise ValueError(msg)
+
+    tol_cyc = _require_pos_float(cycle_tol, "cycle_tol")
+    amp_floor = _require_nonneg_float(phase_amplitude_floor, "phase_amplitude_floor")
+    wl1 = (
+        None
+        if primary_wavelength_nm is None
+        else _require_pos_float(primary_wavelength_nm, "primary_wavelength_nm")
+    )
+    wl2 = (
+        None
+        if secondary_wavelength_nm is None
+        else _require_pos_float(secondary_wavelength_nm, "secondary_wavelength_nm")
+    )
+
+    def _build_k(i2_val: float) -> np.ndarray:
+        return build_rate_matrix(
+            rates,
+            primary_intensity_w_cm2=i1,
+            secondary_intensity_w_cm2=i2_val,
+            primary_wavelength_nm=wl1,
+            secondary_wavelength_nm=wl2,
+            include_stimulated_emission=include_stimulated_emission,
+        )
+
+    if waveform == "square":
+        seg_fracs = [duty, 1.0 - duty]
+        seg_ks_full = [_build_k(i2_high), _build_k(i2_low)]
+        # Under exp(-i * omega * t), high-first square drive has argument -pi * duty_cycle.
+        # Multiplying by exp(+1j * pi * duty_cycle) aligns an instantaneous response to lag 0.
+        phi_rot = (math.pi * duty) if i2_high > i2_low else 0.0
+    else:
+        i_mean = 0.5 * (i2_high + i2_low)
+        i_amp = 0.5 * (i2_high - i2_low)
+        seg_fracs = [1.0 / float(n_sine)] * n_sine
+        seg_ks_full = []
+        for step_idx in range(n_sine):
+            phase_mid = 2.0 * math.pi * (step_idx + 0.5) / float(n_sine)
+            i2_mid = max(0.0, i_mean + i_amp * math.cos(phase_mid))
+            seg_ks_full.append(_build_k(i2_mid))
+        phi_rot = 0.0
+
+    # Determine reachable set R from initial_support_state and verify a unique terminal SCC.
+    w_cycle = np.zeros((n_states, n_states), dtype=np.float64)
+    for k_seg in seg_ks_full:
+        w_cycle += _offdiag_transition_weights(k_seg)
+
+    reachable = _reachable_states_from(w_cycle, init_state)
+    r_idx = np.array(reachable, dtype=np.int64)
+    w_reach = np.ascontiguousarray(w_cycle[np.ix_(r_idx, r_idx)], dtype=np.float64)
+    sccs_r, term_flags_r = _tarjan_sccs(w_reach)
+    term_sccs_r = [scc for scc, is_t in zip(sccs_r, term_flags_r, strict=True) if is_t]
+    if len(term_sccs_r) != 1:
+        msg = "ambiguous reducible periodic steady state on reachable subspace"
+        raise ValueError(msg)
+
+    c_term = [reachable[idx] for idx in term_sccs_r[0]]
+    c_idx = np.array(c_term, dtype=np.int64)
+    m_c = len(c_term)
+
+    seg_ks_c = [
+        np.ascontiguousarray(k_seg[np.ix_(c_idx, c_idx)], dtype=np.float64)
+        for k_seg in seg_ks_full
+    ]
+    c_vec_full = np.zeros(n_states, dtype=np.float64)
+    c_vec_full[1] = eta * rates.k_r
+    c_vec_c = np.ascontiguousarray(c_vec_full[c_idx], dtype=np.float64)
+
+    is_constant_on_c = all(np.array_equal(k_s, seg_ks_c[0]) for k_s in seg_ks_c[1:])
+    rot_factor = complex(math.cos(phi_rot), math.sin(phi_rot))
+
+    n_freq = freqs.shape[0]
+    dc_rates = np.empty(n_freq, dtype=np.float64)
+    h1_vals = np.empty(n_freq, dtype=np.complex128)
+    mod_amps = np.empty(n_freq, dtype=np.float64)
+    mod_depths = np.empty(n_freq, dtype=np.float64)
+    phase_lags = np.empty(n_freq, dtype=np.float64)
+    cycle_pops = np.zeros((n_freq, n_states), dtype=np.float64)
+    cycle_res = np.empty(n_freq, dtype=np.float64)
+
+    if is_constant_on_c:
+        p_c_const = (
+            np.array([1.0], dtype=np.float64)
+            if m_c == 1
+            else _gth_steady_state(seg_ks_c[0])
+        )
+        p_full_const = np.zeros(n_states, dtype=np.float64)
+        p_full_const[c_idx] = p_c_const
+        f0_const = float(np.dot(c_vec_c, p_c_const))
+        for f_idx in range(n_freq):
+            cycle_pops[f_idx] = p_full_const
+            cycle_res[f_idx] = 0.0
+            dc_rates[f_idx] = f0_const
+            h1_vals[f_idx] = 0.0 + 0.0j
+            mod_amps[f_idx] = 0.0
+            mod_depths[f_idx] = 0.0 if f0_const > 0.0 else math.nan
+            phase_lags[f_idx] = math.nan
+    else:
+        for f_idx in range(n_freq):
+            freq_hz = float(freqs[f_idx])
+            omega = float(omegas[f_idx])
+            period = 1.0 / freq_hz
+            dts = [frac * period for frac in seg_fracs]
+
+            d_segs: list[np.ndarray] = []
+            y_segs: list[np.ndarray] = []
+            w_segs: list[np.ndarray] = []
+            g_segs: list[complex] = []
+            d_cyc = np.zeros((m_c, m_c), dtype=np.float64)
+
+            for k_seg, dt_seg in zip(seg_ks_c, dts, strict=True):
+                d_s, y_s, w_s, g_s = _segment_periodic_integrals(k_seg, dt_seg, c_vec_c, omega)
+                d_segs.append(d_s)
+                y_segs.append(y_s)
+                w_segs.append(w_s)
+                g_segs.append(g_s)
+                d_cyc = _enforce_colsum_zero_delta(d_s + d_cyc + d_s @ d_cyc)
+
+            scale = max(float(np.max(np.abs(d_cyc))), 1e-30)
+            if m_c > 1:
+                off_mask = ~np.eye(m_c, dtype=bool)
+                min_off = float(np.min(d_cyc[off_mask]))
+                if not np.isfinite(min_off) or min_off < -1e-10 * scale:
+                    msg = (
+                        "periodic cycle propagator encountered negative off-diagonal "
+                        f"entry {min_off:.3e} at f={freq_hz:.6g} Hz"
+                    )
+                    raise ValueError(msg)
+
+            if m_c == 1:
+                p_c = np.array([1.0], dtype=np.float64)
+            else:
+                w_d = _offdiag_transition_weights(d_cyc)
+                sccs_d, tflags_d = _tarjan_sccs(w_d)
+                term_d = [scc for scc, is_t in zip(sccs_d, tflags_d, strict=True) if is_t]
+                if len(term_d) != 1:
+                    msg = "ambiguous reducible periodic steady state on reachable subspace"
+                    raise ValueError(msg)
+                t_sub = term_d[0]
+                t_arr = np.array(t_sub, dtype=np.int64)
+                pi_sub = _gth_steady_state(
+                    np.ascontiguousarray(d_cyc[np.ix_(t_arr, t_arr)], dtype=np.float64)
+                )
+                p_c = np.zeros(m_c, dtype=np.float64)
+                p_c[t_arr] = pi_sub
+
+            if not np.all(np.isfinite(p_c)) or bool(np.any(p_c < 0.0)):
+                msg = f"periodic fixed-point population vector is invalid at f={freq_hz:.6g} Hz"
+                raise ValueError(msg)
+            p_sum = float(np.sum(p_c))
+            if abs(p_sum - 1.0) > 1e-10:
+                msg = (
+                    f"periodic fixed-point population sum {p_sum:.12g} deviated from 1.0 "
+                    f"at f={freq_hz:.6g} Hz"
+                )
+                raise ValueError(msg)
+            res_l1 = float(np.sum(np.abs(d_cyc @ p_c)))
+            if not np.isfinite(res_l1) or res_l1 > tol_cyc * scale:
+                msg = (
+                    f"periodic steady-state residual {res_l1:.3e} exceeded "
+                    f"cycle_tol * scale ({tol_cyc * scale:.3e}) at f={freq_hz:.6g} Hz"
+                )
+                raise ValueError(msg)
+
+            p_cur = p_c.copy()
+            t_cur = 0.0
+            dc_int = 0.0
+            h1_int = 0.0 + 0.0j
+            for d_s, y_s, w_s, g_s, dt_seg in zip(
+                d_segs, y_segs, w_segs, g_segs, dts, strict=True
+            ):
+                dc_int += float(np.dot(y_s, p_cur))
+                dp_cur = p_cur - p_c
+                angle_start = omega * t_cur
+                phase_start = complex(math.cos(angle_start), -math.sin(angle_start))
+                h1_int += phase_start * (
+                    g_s * float(np.dot(c_vec_c, dp_cur)) + complex(np.dot(w_s, p_cur))
+                )
+                p_cur = p_cur + d_s @ p_cur
+                t_cur += dt_seg
+
+            f0 = max(0.0, dc_int / period)
+            f1 = rot_factor * (h1_int / period)
+            f1_abs = float(abs(f1))
+            amp = 2.0 * f1_abs
+
+            cycle_pops[f_idx, c_idx] = p_c
+            cycle_res[f_idx] = res_l1 / scale
+            dc_rates[f_idx] = f0
+            h1_vals[f_idx] = f1
+            mod_amps[f_idx] = amp
+            mod_depths[f_idx] = (amp / f0) if f0 > 0.0 else math.nan
+            if f1_abs > amp_floor:
+                lag = -float(np.angle(f1))
+                phase_lags[f_idx] = 0.0 if lag == 0.0 else lag
+            else:
+                phase_lags[f_idx] = math.nan
+
+    freqs_ro = np.array(freqs, dtype=np.float64, copy=True)
+    for arr in (
+        freqs_ro,
+        omegas,
+        dc_rates,
+        h1_vals,
+        mod_amps,
+        mod_depths,
+        phase_lags,
+        cycle_pops,
+        cycle_res,
+    ):
+        arr.setflags(write=False)
+
+    return SAFIReFrequencyResult(
+        frequencies_hz=freqs_ro,
+        angular_frequencies_rad_s=omegas,
+        waveform=waveform,
+        duty_cycle=duty,
+        dc_fluorescence_rates=dc_rates,
+        first_harmonic_complex=h1_vals,
+        modulation_amplitudes=mod_amps,
+        modulation_depths=mod_depths,
+        phase_lags_rad=phase_lags,
+        cycle_start_populations=cycle_pops,
+        cycle_residuals=cycle_res,
+        reachable_states=tuple(reachable),
+    )
+
+
+@dataclass(frozen=True)
+class ProtocolSpectrumSummary:
+    """Fixed-protocol summary comparing stick peak, broadened peak, and probe wavelength.
+
+    Attributes:
+        probe_wavelength_nm: Fixed experimental probe wavelength in nanometers.
+        fwhm_ev: Broadening full width at half maximum in eV.
+        lineshape: Broadening profile used, ``"gaussian"`` or ``"lorentzian"``.
+        refractive_index: Medium refractive index ``n > 0``.
+        local_field: Dielectric local-field convention used.
+        strongest_stick_index: Zero-based index of the stick transition with
+            the largest oscillator strength.
+        strongest_stick_energy_ev: Transition energy of the strongest stick in
+            eV.
+        strongest_stick_wavelength_nm: Transition wavelength of the strongest
+            stick in nanometers.
+        strongest_stick_oscillator_strength: Oscillator strength of the
+            strongest stick.
+        broadened_peak_wavelength_nm: Wavelength of maximum broadened cross
+            section on the evaluation grid in nanometers.
+        broadened_peak_cross_section_cm2: Maximum broadened absorption cross
+            section in ``cm^2``.
+        broadened_peak_molar_extinction: Maximum broadened molar extinction
+            coefficient in ``M^-1 cm^-1``.
+        probe_cross_section_cm2: Exact broadened absorption cross section
+            evaluated directly at ``probe_wavelength_nm`` in ``cm^2``.
+        probe_molar_extinction: Exact broadened molar extinction coefficient
+            evaluated directly at ``probe_wavelength_nm`` in ``M^-1 cm^-1``.
+    """
+
+    probe_wavelength_nm: float
+    fwhm_ev: float
+    lineshape: Literal["gaussian", "lorentzian"]
+    refractive_index: float
+    local_field: Literal["strickler_berg", "none", "lorentz"]
+    strongest_stick_index: int
+    strongest_stick_energy_ev: float
+    strongest_stick_wavelength_nm: float
+    strongest_stick_oscillator_strength: float
+    broadened_peak_wavelength_nm: float
+    broadened_peak_cross_section_cm2: float
+    broadened_peak_molar_extinction: float
+    probe_cross_section_cm2: float
+    probe_molar_extinction: float
+
+
+def evaluate_spectrum_at_protocol(
+    energies_ev: Sequence[float] | np.ndarray,
+    oscillator_strengths: Sequence[float] | np.ndarray,
+    *,
+    probe_wavelength_nm: float,
+    wavelength_grid_nm: Sequence[float] | np.ndarray | None = None,
+    fwhm_ev: float = 0.25,
+    lineshape: Literal["gaussian", "lorentzian"] = "gaussian",
+    refractive_index: float = 1.0,
+    local_field: Literal["strickler_berg", "none", "lorentz"] = "strickler_berg",
+) -> ProtocolSpectrumSummary:
+    """Evaluate a broadened absorption spectrum under a fixed wavelength protocol.
+
+    Records protocol metadata alongside both the individual stick and broadened
+    peak summaries and the exact broadened cross section and molar extinction
+    evaluated directly at ``probe_wavelength_nm``. Separating peak and fixed
+    probe observables prevents peak-ranking comparisons from obscuring
+    off-resonance cross-section rankings at a fixed laser wavelength.
+
+    Args:
+        energies_ev: 1D sequence of positive stick transition energies in eV.
+        oscillator_strengths: 1D sequence of nonnegative dimensionless
+            oscillator strengths matching ``energies_ev`` in length.
+        probe_wavelength_nm: Fixed experimental probe wavelength in nanometers
+            (strictly positive).
+        wavelength_grid_nm: Optional 1D sequence of positive wavelengths in nm
+            used to locate the broadened peak. When ``None``, constructs a
+            deterministic dense grid spanning all stick transitions and
+            ``probe_wavelength_nm``.
+        fwhm_ev: Broadening full width at half maximum in eV. Defaults to
+            ``0.25``.
+        lineshape: Broadening profile, ``"gaussian"`` or ``"lorentzian"``.
+            Defaults to ``"gaussian"``.
+        refractive_index: Medium refractive index ``n > 0``. Defaults to
+            ``1.0``.
+        local_field: Dielectric local-field convention, one of
+            ``"strickler_berg"``, ``"none"``, or ``"lorentz"``. Defaults to
+            ``"strickler_berg"``.
+
+    Returns:
+        Frozen `ProtocolSpectrumSummary` containing protocol metadata, stick
+        peak summary, broadened peak summary, and exact broadened observables
+        at ``probe_wavelength_nm``.
+
+    Raises:
+        ValueError: If transition arrays, ``probe_wavelength_nm``,
+            ``wavelength_grid_nm``, ``fwhm_ev``, ``lineshape``,
+            ``refractive_index``, or ``local_field`` are invalid.
+    """
+
+    e_trans = _as_real_f64_1d(energies_ev, "energies_ev")
+    f_trans = _as_real_f64_1d(oscillator_strengths, "oscillator_strengths")
+    if e_trans.shape != f_trans.shape:
+        msg = (
+            f"energies_ev and oscillator_strengths must have matching lengths, "
+            f"got {e_trans.shape[0]} and {f_trans.shape[0]}"
+        )
+        raise ValueError(msg)
+    if bool(np.any(e_trans <= 0.0)):
+        msg = "energies_ev must contain strictly positive values"
+        raise ValueError(msg)
+    if bool(np.any(f_trans < 0.0)):
+        msg = "oscillator_strengths must contain nonnegative values"
+        raise ValueError(msg)
+
+    probe_wl = _require_pos_float(probe_wavelength_nm, "probe_wavelength_nm")
+    fwhm = _require_pos_float(fwhm_ev, "fwhm_ev")
+    n_ref = _require_pos_float(refractive_index, "refractive_index")
+
+    probe_spec = broadened_spectrum(
+        e_trans,
+        f_trans,
+        [probe_wl],
+        fwhm_ev=fwhm,
+        lineshape=lineshape,
+        refractive_index=n_ref,
+        local_field=local_field,
+    )
+
+    if wavelength_grid_nm is not None:
+        grid_spec = broadened_spectrum(
+            e_trans,
+            f_trans,
+            wavelength_grid_nm,
+            fwhm_ev=fwhm,
+            lineshape=lineshape,
+            refractive_index=n_ref,
+            local_field=local_field,
+        )
+    else:
+        e_min = float(np.min(e_trans))
+        e_max = float(np.max(e_trans))
+        e_lo = max(1e-4, min(0.5 * e_min, e_min - 2.0 * fwhm))
+        e_hi = e_max + 2.0 * fwhm
+        probe_e = EV_NM_PRODUCT / probe_wl
+        e_parts: list[np.ndarray] = [
+            np.linspace(e_lo, e_hi, 2001, dtype=np.float64),
+            e_trans,
+            np.array([probe_e], dtype=np.float64),
+        ]
+        for e0 in e_trans:
+            win_lo = max(1e-4, float(e0) - fwhm)
+            win_hi = float(e0) + fwhm
+            e_parts.append(np.linspace(win_lo, win_hi, 51, dtype=np.float64))
+        e_grid = np.unique(np.concatenate(e_parts))
+        wl_grid = np.ascontiguousarray(EV_NM_PRODUCT / e_grid[::-1], dtype=np.float64)
+        grid_spec = broadened_spectrum(
+            e_trans,
+            f_trans,
+            wl_grid,
+            fwhm_ev=fwhm,
+            lineshape=lineshape,
+            refractive_index=n_ref,
+            local_field=local_field,
+        )
+
+    strongest_idx = int(np.argmax(f_trans))
+    strongest_e = float(e_trans[strongest_idx])
+    strongest_wl = float(EV_NM_PRODUCT / strongest_e)
+    strongest_f = float(f_trans[strongest_idx])
+
+    peak_idx = int(np.argmax(grid_spec.cross_section_cm2))
+    return ProtocolSpectrumSummary(
+        probe_wavelength_nm=probe_wl,
+        fwhm_ev=fwhm,
+        lineshape=lineshape,
+        refractive_index=n_ref,
+        local_field=local_field,
+        strongest_stick_index=strongest_idx,
+        strongest_stick_energy_ev=strongest_e,
+        strongest_stick_wavelength_nm=strongest_wl,
+        strongest_stick_oscillator_strength=strongest_f,
+        broadened_peak_wavelength_nm=float(grid_spec.wavelengths_nm[peak_idx]),
+        broadened_peak_cross_section_cm2=float(grid_spec.cross_section_cm2[peak_idx]),
+        broadened_peak_molar_extinction=float(grid_spec.molar_extinction[peak_idx]),
+        probe_cross_section_cm2=float(probe_spec.cross_section_cm2[0]),
+        probe_molar_extinction=float(probe_spec.molar_extinction[0]),
     )
