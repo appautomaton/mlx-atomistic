@@ -1138,7 +1138,8 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     # 7. Ensemble spectroscopy, Stokes shift 15 meV gate, and model_eval fallback gate. The
     # emission energies and panel predictions are typed offsets that exercise the interfaces.
     e_abs = float(tda_s_wt.excitation_energies_ev[bright_idx])
-    f_abs = max(float(tda_s_wt.oscillator_strengths[bright_idx]), 0.01)
+    f_abs = float(tda_s_wt.oscillator_strengths[bright_idx])
+    assert f_abs > 1.0e-3
     e_em_primary = e_abs - 0.0593
     ground_ens = [
         qc.EnsembleFrameExcitation(

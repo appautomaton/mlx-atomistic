@@ -62,6 +62,7 @@ and tests identify current coverage. A target alone gives no timing evidence.
 | State assignment and excited-state forces | CPU for matching a few roots in a common orbital basis. Eligible [tensor contractions](../src/mlx_atomistic/qc/_excited_metal.py) and [gradients](../tests/test_qc_embedding_and_grad_metal.py) can run on Metal. | Change orbital phases without changing the physical state. Compare a matched gradient on both paths. |
 | [Embedding potentials](../src/mlx_atomistic/qc/_embedding_metal.py), exchange and correlation | Use the existing size and precision policies. Small or accuracy-sensitive work can stay on CPU. Eligible large contractions use Metal within the workspace budget. | Check a CPU case and a case that reaches the intended kernel. Verify the reason for any fallback. |
 | Repeated MD force evaluation, periodic DFT grid transforms and ML potential inference | Target Metal for supported repeated array work. Keep intermediates on device across steps. Prepare inputs and summarize results on CPU where needed. | Run one representative step, transform or batch. Check [device residency](../tests/test_wave_e_gpu_residency.py) and numerical parity. |
+| New ML models | Establish a CPU reference on a small case. Identify candidate Metal operations before designing the data layout. | Compare energies, gradients or state order at fixed inputs. Verify each accelerated operation before claiming GPU coverage. |
 | [Molecular DFT](../src/mlx_atomistic/qc/mol_ks.py), [TDDFT](../src/mlx_atomistic/qc/mol_tddft.py), [dispersion](../src/mlx_atomistic/qc/dispersion.py), [periodic](../src/mlx_atomistic/qc/periodic_embedding.py) and [polarizable embedding](../src/mlx_atomistic/qc/polarizable_embedding.py), and [ensemble spectroscopy](../src/mlx_atomistic/qc/ensemble_spectroscopy.py) | CPU float64 for reference quadrature, [D3(BJ) dispersion](../src/mlx_atomistic/qc/dispersion.py), exchange-correlation and Becke-weight terms of [KS nuclear gradients](../src/mlx_atomistic/qc/mol_ks_grad.py) (their three-center integral and point-charge terms can use Metal), [RHF/UHF stability and spin-purity gates](../src/mlx_atomistic/qc/stability.py), [FSSH](../src/mlx_atomistic/qc/nonadiabatic.py), and small systems. Opt-in Metal FP32 uses IEEE-754 24-bit `_gpu_gemm_fp32_nn` and `_gpu_gemm_fp32_nt` contractions (never raw 10-bit TF32 `mx.matmul`) with bounded cache caps for grid XC contractions, RI exchange/response builds, Ewald reciprocal sums, induced-dipole iterations, and batched cross-frame spectra. | Compare energies, gradients, excitation spectra, and state order on matched CPU and Metal fixtures. Verify each accelerated kernel before claiming GPU coverage. |
 
 Three architectural rules govern the molecular DFT, TDDFT, and mVenus
@@ -81,15 +82,9 @@ photophysics runtime:
    [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py)
    batches the broadening of precomputed transitions across frames.
    [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py)
-   fingerprints the geometry, selected MM indices and net charge, state map,
-   method names, illumination schedule, declared rates and error budgets with
-   SHA-256, and compares dark-state mechanisms by BIC. A change of 1 ULP in the
-   geometry invalidates the protocol. The holdout check compares the simulated
-   rates with declared entries only, within a relative tolerance of `1e-9`.
-   `project-derived` The fingerprint does not yet cover MM positions and
-   individual charges, undeclared rates or the preparation intensity. Until it
-   does, a protocol frozen for the parent can accept a mutant pocket that has
-   the same atom indices and net charge.
+   fingerprints a declared protocol with SHA-256 and compares dark-state
+   mechanisms by BIC. The fingerprint does not cover every input. See
+   [what it covers](#mvenus-validation) in step 5.
 3. **Excited-state gradient quantum fallback and responsive dynamics (`project-derived` fallback policy, `current-verified` supporting modules).**
    If paired `S1` geometry relaxation exceeds the `15 meV` `RI-CIS` Stokes-shift
    budget, implement and engage `RI-TDA` hybrid and range-separated excited-state
@@ -275,14 +270,17 @@ It checks that the interfaces fit together and does not test accuracy:
 - The withheld-intensity check is a self-consistency test, because one
   simulator supplies both the calibration and the holdout.
 
+Combine optical and molecular results for `mVenus` only after state identity,
+structural pairing and charge selection pass.
+
 **Remaining small checks.** `project-derived` Close these before the
 [molecular study](#mvenus-validation):
 
 - Compare a capped chromophore with an independent double-precision reference.
 - Fit rates from resolved pump-off traces and inspect the residuals for curvature.
 - Change the charge selection alone before changing the quantum region or geometry.
-- Add MM positions, individual charges and the preparation intensity to the
-  protocol fingerprint, and reject undeclared model rates.
+- Freeze the inputs that the protocol does not cover yet, as described in step 5
+  of [mVenus validation](#mvenus-validation), and test each hashed field.
 - Evaluate each new molecular DFT method or machine learning model on the same
   small panel before committing to a native implementation.
 
@@ -453,9 +451,23 @@ separate using [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_pro
 Freeze the SHA-256 source and geometry hashes, state mapping, charge selection,
 method, parameters, measurement protocol and error budgets before revealing
 held-out variant or illumination data. Invalidate the comparison when an input
-changes. The current fingerprint has [known gaps](#device-placement), so also
-record the MM charge field and preparation intensity separately. The known
-H148S response is a positive control.
+changes. The known H148S response is a positive control.
+
+The current fingerprint hashes the fields of `ProtocolInputs` and nothing else.
+`current-verified` Tests confirm that it detects changes to the geometry (down
+to 1 ULP), selected MM indices, state map, electronic method, rate entries and
+error budgets. `source` It also hashes the remaining fields. Among these, the
+net MM charge, orbital basis and illumination schedule have no tamper test. The
+holdout check compares a rate entry with the simulated rates only when its name
+is a `PhotophysicalRates` field, within a relative tolerance of `1e-9`.
+
+`source` Anything outside `ProtocolInputs` is not frozen. This includes the
+withheld intensity, preparation settings and other options passed to the holdout
+evaluation, and the positions and charges of individual MM atoms. A
+protocol frozen for the parent can therefore accept a mutant pocket that keeps
+the same construct ID, atom indices and net charge. Until this is fixed, record
+all evaluation arguments, the MM charge field and the QM charge and spin
+separately before revealing held-out data.
 
 ### Wave D: Metal quantum chemistry
 
