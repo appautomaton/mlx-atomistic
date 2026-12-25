@@ -138,6 +138,16 @@ def test_results_without_a_record_are_compared_by_name(solved) -> None:
     with pytest.raises(ValueError, match=r"initial_reference_rks\.functional"):
         _term(rks_renamed, tda)
 
+    # The record of the SCF does not replace the missing one of the response kernel.
+    scf_only = replace(solved["renamed"][1], response_model=None)
+    with pytest.raises(ValueError, match=r"^reference_amplitudes\.functional"):
+        _gradient(scf_only)
+    assert _gradient(replace(solved["same"][1], response_model=None)).state_index == 1
+    # The parameters of the kernel decide if only the SCF is unknown.
+    assert _gradient(replace(solved["renamed"][1], scf_model=None)).state_index == 1
+    with pytest.raises(ValueError, match="its response kernel .* other parameters"):
+        _gradient(replace(solved["changed"][1], scf_model=None))
+
     # A name that contradicts the record is refused, even if it is the requested one.
     rks, tda = solved["renamed"]
     with pytest.raises(ValueError, match=r"reference_amplitudes\.functional .*response_model"):

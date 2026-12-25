@@ -1932,35 +1932,37 @@ def _build_tda_r_2e_densities(
 
 def _require_reference_functional(
     label: str,
-    models: dict[str, KSModel | None],
+    model: KSModel | None,
     spec: FunctionalSpec,
     name: str,
+    part: str,
 ) -> None:
-    """Require a tracking reference to come from the functional of the gradient.
+    """Require one calculation behind a tracking reference to use the functional of the gradient.
 
     The recorded parameters decide, so another name for the same functional is accepted. The
     grid and the density floor may differ, because the reference can belong to another
-    geometry. If no model is recorded, only the names can be compared.
+    geometry. Without a record, only the names can be compared.
 
     Args:
-        label: Functional name of the reference.
-        models: Recorded model, or ``None``, of each calculation behind the reference.
+        label: Functional name that the reference gives for this calculation.
+        model: Recorded model of the calculation, or ``None``.
         spec: Functional of the gradient.
         name: Argument name used in error messages.
+        part: Name of the calculation used in error messages.
     """
 
-    recorded = {part: model for part, model in models.items() if model is not None}
-    if not recorded and label != spec.name:
-        msg = f"{name}.functional ({label!r}) does not match functional ({spec.name!r})"
-        raise ValueError(msg)
-    for part, model in recorded.items():
-        differences = model.differences_from(KSModel(spec))
-        if differences:
-            msg = (
-                f"{name} cannot select a state of this gradient, because its {part} used "
-                f"{', '.join(differences)}. Solve the reference with the same functional"
-            )
+    if model is None:
+        if label != spec.name:
+            msg = f"{name}.functional ({label!r}) does not match functional ({spec.name!r})"
             raise ValueError(msg)
+        return
+    differences = model.differences_from(KSModel(spec))
+    if differences:
+        msg = (
+            f"{name} cannot select a state of this gradient, because its {part} used "
+            f"{', '.join(differences)}. Solve the reference with the same functional"
+        )
+        raise ValueError(msg)
 
 
 def _validate_reference_tddft_identity(
@@ -1989,11 +1991,13 @@ def _validate_reference_tddft_identity(
         )
         raise ValueError(msg)
     _require_reference_functional(
-        reference.functional,
-        {"SCF": reference.scf_model, "response kernel": response_model},
-        spec,
-        name,
+        reference.functional, response_model, spec, name, "response kernel"
     )
+    # The name of a TDA result belongs to its response kernel and says nothing about the SCF.
+    if reference.scf_model is not None:
+        _require_reference_functional(
+            reference.functional, reference.scf_model, spec, name, "SCF"
+        )
 
 
 def _resolve_tda_gradient_model(
@@ -3813,9 +3817,10 @@ class TDAForceTerm:
                 raise ValueError(msg)
             _require_reference_functional(
                 initial_reference_rks.functional,
-                {"SCF": recorded_ks_model(initial_reference_rks, "initial_reference_rks")},
+                recorded_ks_model(initial_reference_rks, "initial_reference_rks"),
                 spec,
                 "initial_reference_rks",
+                "SCF",
             )
             validate_reference_result(
                 initial_reference_amplitudes,
