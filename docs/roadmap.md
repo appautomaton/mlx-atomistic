@@ -36,7 +36,7 @@ on a need for metal ions in the active region.
 | D · Metal QC | [#113](https://github.com/appautomaton/mlx-atomistic/pull/113) accelerated excited states, UHF and UMP2. [#117](https://github.com/appautomaton/mlx-atomistic/pull/117) added Metal embedding and gradients. [#119](https://github.com/appautomaton/mlx-atomistic/pull/119) added [transforms and driver options](#wave-d-metal-quantum-chemistry). | Check route selection, numerical parity and memory on representative cases as drivers change. |
 | E and F · Device residency and precision | [#111](https://github.com/appautomaton/mlx-atomistic/pull/111) and [#112](https://github.com/appautomaton/mlx-atomistic/pull/112) removed targeted host transfers and added compensated reductions. | Measure remaining transfers, synchronization and memory on complete workloads. |
 | QC backend selection | [#114](https://github.com/appautomaton/mlx-atomistic/pull/114) added Ozaki-II precision checks and buffer reuse. [#115](https://github.com/appautomaton/mlx-atomistic/pull/115) made four solvers select a backend automatically. | Keep the defaults until an approved [calibration run](./testing.md#checking-automatic-qc-dispatch) on a quiescent host. |
-| Molecular DFT, TDDFT and mVenus photophysics stack | [#126](https://github.com/appautomaton/mlx-atomistic/pull/126), [#128](https://github.com/appautomaton/mlx-atomistic/pull/128), and [#130](https://github.com/appautomaton/mlx-atomistic/pull/130) to [#137](https://github.com/appautomaton/mlx-atomistic/pull/137) delivered the solvers and structure tools. [#138](https://github.com/appautomaton/mlx-atomistic/pull/138) added [dispersion](../src/mlx_atomistic/qc/dispersion.py) and [periodic embedding](../src/mlx_atomistic/qc/periodic_embedding.py), [#139](https://github.com/appautomaton/mlx-atomistic/pull/139) the [prediction protocol](../src/mlx_atomistic/qc/prediction_protocol.py), and [#140](https://github.com/appautomaton/mlx-atomistic/pull/140) [ensemble spectroscopy](../src/mlx_atomistic/qc/ensemble_spectroscopy.py). All have lazy [`qc`](../src/mlx_atomistic/qc/__init__.py) / [`prep`](../src/mlx_atomistic/prep/__init__.py) exports (`current-verified` by unit tests, with a subset composed in a synthetic CPU integration test). | Run production `mVenus` parent and `H148S` ensembles, benchmark hybrid `RI-TDA` against reference calculations, add hybrid/range-separated `RI-TDA` excited-state analytical gradients if `RI-CIS` exceeds the 15 meV Stokes budget, and run blind holdout validation (`project-derived`, uncalibrated). |
+| Molecular DFT, TDDFT and mVenus photophysics stack | [#126](https://github.com/appautomaton/mlx-atomistic/pull/126), [#128](https://github.com/appautomaton/mlx-atomistic/pull/128), and [#130](https://github.com/appautomaton/mlx-atomistic/pull/130) to [#137](https://github.com/appautomaton/mlx-atomistic/pull/137) delivered the solvers and structure tools. [#138](https://github.com/appautomaton/mlx-atomistic/pull/138) added [dispersion](../src/mlx_atomistic/qc/dispersion.py) and [periodic embedding](../src/mlx_atomistic/qc/periodic_embedding.py), [#139](https://github.com/appautomaton/mlx-atomistic/pull/139) the [prediction protocol](../src/mlx_atomistic/qc/prediction_protocol.py), and [#140](https://github.com/appautomaton/mlx-atomistic/pull/140) [ensemble spectroscopy](../src/mlx_atomistic/qc/ensemble_spectroscopy.py). All have lazy [`qc`](../src/mlx_atomistic/qc/__init__.py) / [`prep`](../src/mlx_atomistic/prep/__init__.py) exports (`current-verified` by unit tests, with a subset composed in a synthetic CPU integration test). | Run production `mVenus` parent and `H148S` ensembles, benchmark hybrid `RI-TDA` against reference calculations, use the [`RI-TDA` gradients](../src/mlx_atomistic/qc/mol_tda_grad.py) for `S1` relaxation if `RI-CIS` exceeds the 15 meV Stokes budget, and run blind holdout validation (`project-derived`, uncalibrated). |
 
 Periodic DFT follows its own
 [eight-phase roadmap](./dft-roadmap.md#general-core-exit-criteria).
@@ -87,9 +87,10 @@ photophysics runtime:
    [what it covers](#mvenus-validation) in step 5.
 3. **Excited-state gradient quantum fallback and responsive dynamics (`project-derived` fallback policy, `current-verified` supporting modules).**
    If paired `S1` geometry relaxation exceeds the `15 meV` `RI-CIS` Stokes-shift
-   budget, implement and engage `RI-TDA` hybrid and range-separated excited-state
-   analytical gradients as the quantum fallback. These gradients are not yet
-   implemented. The supporting modules have landed:
+   budget, use the `RI-TDA` hybrid and range-separated excited-state analytical
+   gradients in [`mol_tda_grad.py`](../src/mlx_atomistic/qc/mol_tda_grad.py) as
+   the quantum fallback. They are tested on small molecules only and have not
+   run on `mVenus`. The other supporting modules are
    [`nonadiabatic.py`](../src/mlx_atomistic/qc/nonadiabatic.py) (`FSSH` surface
    hopping) and [`polarizable_embedding.py`](../src/mlx_atomistic/qc/polarizable_embedding.py)
    (AMOEBA Thole induced dipoles).
@@ -249,6 +250,7 @@ executed yet and remain uncalibrated.
 | Neutral, periodic, and polarizable embedding plus dispersion | `current-verified` [`embedding_selection.py`](../src/mlx_atomistic/qc/embedding_selection.py), [`periodic_embedding.py`](../src/mlx_atomistic/qc/periodic_embedding.py), [`polarizable_embedding.py`](../src/mlx_atomistic/qc/polarizable_embedding.py), [`dispersion.py`](../src/mlx_atomistic/qc/dispersion.py) | Keeps whole neutral MM groups across cutoffs, compensates finite shells with 3D Ewald outer-sphere surface charges, couples AMOEBA Thole induced dipoles, and adds Grimme `DFT-D3(BJ)` energies and gradients. |
 | Spin-pure open-shell reference and triplet NIR | `current-verified` [`rohf.py`](../src/mlx_atomistic/qc/rohf.py), [`stability.py`](../src/mlx_atomistic/qc/stability.py), [`rohf_excited.py`](../src/mlx_atomistic/qc/rohf_excited.py) | Provides density-fitted `RI-ROHF`, matrix-free `RHF`/`UHF` orbital stability and `<S^2>` spin-purity gates, and spin-pure `RI-ROCIS` `T1 -> Tn` NIR diagnostics. |
 | Molecular DFT, gradients, and TDDFT | `current-verified` [`mol_grids.py`](../src/mlx_atomistic/qc/mol_grids.py), [`mol_xc.py`](../src/mlx_atomistic/qc/mol_xc.py), [`mol_ks.py`](../src/mlx_atomistic/qc/mol_ks.py), [`mol_ks_grad.py`](../src/mlx_atomistic/qc/mol_ks_grad.py), [`mol_tddft.py`](../src/mlx_atomistic/qc/mol_tddft.py) | Delivers Becke-Lebedev quadrature grids, semilocal/global/range-separated hybrid `RI-RKS`/`RI-UKS`, analytical `KSForceTerm` nuclear gradients, and `RI-TDA`/`RI-TDDFT`/`RI-UTDA`/`RI-SF-TDA`. The opt-in Metal FP32 routes have separate GPU tests. |
+| `RI-TDA` excited-state gradients | `current-verified` on small molecules, [`mol_tda_grad.py`](../src/mlx_atomistic/qc/mol_tda_grad.py) | Provides `run_ri_tda_gradient` and `TDAForceTerm` for closed-shell singlets and triplets with LDA, GGA, global-hybrid and range-separated functionals, frozen cores, MM point charges and state tracking. [CPU float64 tests](../tests/test_qc_mol_tda_grad.py) match finite differences on water. Opt-in GPU tests match Metal FP32 forces to CPU within `5e-5` Hartree/bohr on water and formaldehyde, up to 74 basis functions. With `auto` on a Metal default device, grid work moves to Metal from 32 basis functions and 4,096 grid points. No production `mVenus` run exists. Known gap: a caller-supplied grid built for another geometry can be accepted and give wrong forces. Without a supplied `RKSResult` nothing checks it, and with one, small displacements still pass. |
 | Ensemble spectroscopy, model panel, and frozen protocol | `current-verified` [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py), [`model_eval.py`](../src/mlx_atomistic/qc/model_eval.py), [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py) | Runs replica decorrelation, weighted conformer clustering, chromophore mode summaries, batched ensemble spectra, the 15 meV paired Stokes gate, candidate model fallback gating, SHA-256 protocol fingerprints, withheld-intensity OADF checks, and BIC dark-state selection. |
 
 **First integration (`current-verified` on synthetic fixtures, `project-derived`
@@ -381,9 +383,9 @@ energy method fixed. The proposed geometry budget requires the absolute
 change in predicted Stokes shift to be **less than 15 meV** on each paired
 validation case. Report uncertainty and tighten the budget for smaller
 mutant effects. If paired `S1` relaxation exceeds the `15 meV` `RI-CIS`
-Stokes budget, implement and engage the `RI-TDA` hybrid and range-separated
-excited-state analytical gradient fallback (not yet implemented) before
-scaling up.
+Stokes budget, switch to the `RI-TDA` hybrid and range-separated
+excited-state analytical gradients before scaling up. They have not run on
+`mVenus` yet.
 
 `source` Use [7PNN](https://www.rcsb.org/structure/7PNN) chain A author
 numbering. Conventional GFP Tyr203, His148, Glu222, Ser205 and Arg96 map
@@ -419,8 +421,8 @@ nuclear gradients, `RI-TDA`, full Casida `RI-TDDFT`, `RI-UTDA`, and
 range-separated (`CAM-B3LYP`) and a global hybrid (`PBE0`, `B3LYP`) in the
 Tamm-Dancoff approximation against correlated reference calculations on the
 same `mVenus` geometries (`project-derived`, unexecuted). Check state
-character and oscillator strengths. Once `RI-TDA` gradients are implemented,
-check them against finite differences on tracked states. Keep the [periodic DFT roadmap](./dft-roadmap.md)
+character and oscillator strengths. Check the `RI-TDA` gradients against finite
+differences on tracked `mVenus` states. Keep the [periodic DFT roadmap](./dft-roadmap.md)
 independent.
 
 `project-derived` Evaluate machine learning candidates by the observable
