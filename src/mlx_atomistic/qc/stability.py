@@ -1,0 +1,1126 @@
+"""Matrix-free RI orbital stability analysis, orbital rotation, and spin-purity gating."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+import scipy.linalg
+
+from mlx_atomistic.qc._validation import validate_scf_integrals_pair
+from mlx_atomistic.qc.excited import davidson_eigensolver
+from mlx_atomistic.qc.integrals import RIIntegrals, _as_real_f64_contiguous
+from mlx_atomistic.qc.rhf import RHFResult
+from mlx_atomistic.qc.rohf import ROHFResult
+from mlx_atomistic.qc.uhf import UHFResult
+
+StabilityReferenceKind = Literal["rhf", "uhf"]
+StabilityChannel = Literal["rhf_internal_singlet", "rhf_to_uhf_triplet", "uhf_internal"]
+RHFStabilityChannel = Literal["rhf_internal_singlet", "rhf_to_uhf_triplet"]
+
+__all__ = [
+    "OrbitalStabilityResult",
+    "RHFStabilityChannel",
+    "SpinPurityGateResult",
+    "StabilityChannel",
+    "StabilityReferenceKind",
+    "analyze_rhf_stability",
+    "analyze_uhf_stability",
+    "build_rhf_stability_hvp",
+    "build_uhf_stability_hvp",
+    "evaluate_spin_contamination_gate",
+    "rotate_uhf_orbitals",
+]
+
+_STABILITY_CHUNK_BYTES = 64 << 20
+_S2_PHYSICAL_FLOOR_TOL = 1e-8
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if not isinstance(value, bool):
+        msg = f"{name} must be a bool, got {value!r}"
+        raise ValueError(msg)
+    return value
+
+
+def _require_nonneg_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a nonnegative integer, got {value!r}"
+        raise ValueError(msg)
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_int(value: object, name: str) -> int:
+    out = _require_nonneg_int(value, name)
+    if out < 1:
+        msg = f"{name} must be at least 1, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_finite_real_scalar(value: object, name: str) -> float:
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite real number, got {value!r}"
+        raise ValueError(msg)
+    out = float(value)
+    if not math.isfinite(out):
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_float(value: object, name: str) -> float:
+    out = _require_finite_real_scalar(value, name)
+    if out <= 0.0:
+        msg = f"{name} must be positive and finite, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_nonneg_float(value: object, name: str) -> float:
+    out = _require_finite_real_scalar(value, name)
+    if out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _freeze_1d_array(arr: np.ndarray, name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if out.ndim != 1 or not np.all(np.isfinite(out)):
+        msg = f"{name} must be a finite 1D float64 array, got shape {out.shape}"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+def _opt_array_equal(a: np.ndarray | None, b: np.ndarray | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return bool(np.array_equal(a, b))
+
+
+def _canonicalize_unit_vector(vec: np.ndarray) -> np.ndarray:
+    out = np.array(vec, dtype=np.float64, copy=True, order="C").ravel()
+    norm = float(np.linalg.norm(out))
+    if norm > 0.0:
+        out /= norm
+    if out.size > 0:
+        idx = int(np.argmax(np.abs(out)))
+        if out[idx] < 0.0:
+            out = -out
+    out.setflags(write=False)
+    return out
+
+
+@dataclass(frozen=True)
+class OrbitalStabilityResult:
+    """Result container for real internal RHF or UHF orbital stability analysis.
+
+    All array fields are defensively copied, C-contiguous, and read-only
+    float64 arrays.
+
+    Attributes:
+        reference_kind: Electronic reference type, ``"rhf"`` or ``"uhf"``.
+        stability_channel: Hessian channel evaluated, one of
+            ``"rhf_internal_singlet"``, ``"rhf_to_uhf_triplet"``, or
+            ``"uhf_internal"``.
+        lowest_eigenvalues: Read-only 1D float64 array of the lowest stability
+            Hessian eigenvalues in Hartree, sorted ascending. Empty when the
+            occupied-virtual rotation space has zero dimension.
+        min_eigenvalue: Lowest stability Hessian eigenvalue in Hartree, or
+            ``math.inf`` when the rotation space is empty.
+        is_stable: ``True`` when ``min_eigenvalue >= -stability_tol``.
+        unstable_rotation_vector: Read-only 1D float64 unit eigenvector for the
+            most negative stability mode when ``is_stable`` is ``False``, or
+            ``None`` when stable.
+        converged: Whether the eigensolver converged for all requested roots.
+        iterations: Number of eigensolver iterations performed.
+        max_residual: Maximum Euclidean eigenpair residual norm across all
+            returned roots.
+    """
+
+    reference_kind: StabilityReferenceKind
+    stability_channel: StabilityChannel
+    lowest_eigenvalues: np.ndarray
+    min_eigenvalue: float
+    is_stable: bool
+    unstable_rotation_vector: np.ndarray | None
+    converged: bool
+    iterations: int
+    max_residual: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reference_kind, str) or self.reference_kind not in ("rhf", "uhf"):
+            msg = f"reference_kind must be 'rhf' or 'uhf', got {self.reference_kind!r}"
+            raise ValueError(msg)
+        if not isinstance(self.stability_channel, str) or self.stability_channel not in (
+            "rhf_internal_singlet",
+            "rhf_to_uhf_triplet",
+            "uhf_internal",
+        ):
+            msg = (
+                "stability_channel must be 'rhf_internal_singlet', "
+                f"'rhf_to_uhf_triplet', or 'uhf_internal', got {self.stability_channel!r}"
+            )
+            raise ValueError(msg)
+        evals = _freeze_1d_array(self.lowest_eigenvalues, "lowest_eigenvalues")
+        is_stable = _require_bool(self.is_stable, "is_stable")
+        converged = _require_bool(self.converged, "converged")
+        iterations = _require_nonneg_int(self.iterations, "iterations")
+        max_residual = _require_nonneg_float(self.max_residual, "max_residual")
+
+        if evals.size == 0:
+            if isinstance(self.min_eigenvalue, bool) or not isinstance(
+                self.min_eigenvalue, (int, float, np.number)
+            ):
+                msg = (
+                    "min_eigenvalue must be math.inf for empty spectrum, "
+                    f"got {self.min_eigenvalue!r}"
+                )
+                raise ValueError(msg)
+            min_eval = float(self.min_eigenvalue)
+            if not math.isinf(min_eval) or min_eval <= 0.0:
+                msg = f"min_eigenvalue must be +inf for empty spectrum, got {min_eval!r}"
+                raise ValueError(msg)
+        else:
+            min_eval = _require_finite_real_scalar(self.min_eigenvalue, "min_eigenvalue")
+
+        if is_stable:
+            if self.unstable_rotation_vector is not None:
+                msg = "unstable_rotation_vector must be None when is_stable is True"
+                raise ValueError(msg)
+            rot_vec: np.ndarray | None = None
+        else:
+            if self.unstable_rotation_vector is None:
+                msg = "unstable_rotation_vector must be provided when is_stable is False"
+                raise ValueError(msg)
+            rot_vec = _freeze_1d_array(self.unstable_rotation_vector, "unstable_rotation_vector")
+            if rot_vec.size == 0:
+                msg = "unstable_rotation_vector must be nonempty when is_stable is False"
+                raise ValueError(msg)
+
+        object.__setattr__(self, "lowest_eigenvalues", evals)
+        object.__setattr__(self, "min_eigenvalue", min_eval)
+        object.__setattr__(self, "is_stable", is_stable)
+        object.__setattr__(self, "unstable_rotation_vector", rot_vec)
+        object.__setattr__(self, "converged", converged)
+        object.__setattr__(self, "iterations", iterations)
+        object.__setattr__(self, "max_residual", max_residual)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `OrbitalStabilityResult` instances by exact value equality."""
+
+        if not isinstance(other, OrbitalStabilityResult):
+            return NotImplemented
+        return (
+            self.reference_kind == other.reference_kind
+            and self.stability_channel == other.stability_channel
+            and self.min_eigenvalue == other.min_eigenvalue
+            and self.is_stable == other.is_stable
+            and self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.max_residual == other.max_residual
+            and np.array_equal(self.lowest_eigenvalues, other.lowest_eigenvalues)
+            and _opt_array_equal(self.unstable_rotation_vector, other.unstable_rotation_vector)
+        )
+
+
+@dataclass(frozen=True)
+class SpinPurityGateResult:
+    """Result container for a spin-contamination quality gate check.
+
+    Attributes:
+        reference_kind: Electronic reference type, ``"rohf"`` or ``"uhf"``.
+        n_alpha: Number of alpha electrons.
+        n_beta: Number of beta electrons.
+        spin: Spin excess ``n_alpha - n_beta``.
+        expected_s2: Pure spin-state expectation value
+            ``0.25 * spin * (spin + 2)``.
+        observed_s2: Observed ``<S^2>`` expectation value from the SCF result.
+        s2_deviation: Absolute deviation ``abs(observed_s2 - expected_s2)``.
+        max_s2_deviation: Maximum permitted ``<S^2>`` deviation threshold.
+        passed: ``True`` when ``s2_deviation <= max_s2_deviation``.
+        reason: Plain-English diagnostic summary of the gate decision.
+    """
+
+    reference_kind: Literal["rohf", "uhf"]
+    n_alpha: int
+    n_beta: int
+    spin: int
+    expected_s2: float
+    observed_s2: float
+    s2_deviation: float
+    max_s2_deviation: float
+    passed: bool
+    reason: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reference_kind, str) or self.reference_kind not in ("rohf", "uhf"):
+            msg = f"reference_kind must be 'rohf' or 'uhf', got {self.reference_kind!r}"
+            raise ValueError(msg)
+        n_alpha = _require_nonneg_int(self.n_alpha, "n_alpha")
+        n_beta = _require_nonneg_int(self.n_beta, "n_beta")
+        spin = _require_nonneg_int(self.spin, "spin")
+        if n_alpha - n_beta != spin:
+            msg = f"spin ({spin}) must equal n_alpha - n_beta ({n_alpha - n_beta})"
+            raise ValueError(msg)
+        expected_s2 = _require_nonneg_float(self.expected_s2, "expected_s2")
+        observed_s2 = _require_nonneg_float(self.observed_s2, "observed_s2")
+        s2_deviation = _require_nonneg_float(self.s2_deviation, "s2_deviation")
+        max_s2_deviation = _require_nonneg_float(self.max_s2_deviation, "max_s2_deviation")
+        passed = _require_bool(self.passed, "passed")
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            msg = "reason must be a nonempty string"
+            raise ValueError(msg)
+
+        object.__setattr__(self, "n_alpha", n_alpha)
+        object.__setattr__(self, "n_beta", n_beta)
+        object.__setattr__(self, "spin", spin)
+        object.__setattr__(self, "expected_s2", expected_s2)
+        object.__setattr__(self, "observed_s2", observed_s2)
+        object.__setattr__(self, "s2_deviation", s2_deviation)
+        object.__setattr__(self, "max_s2_deviation", max_s2_deviation)
+        object.__setattr__(self, "passed", passed)
+
+
+def _transform_b_mo_block_chunked(
+    b_tensor: np.ndarray,
+    c_left: np.ndarray,
+    c_right: np.ndarray,
+) -> np.ndarray:
+    """Transform AO RI factor ``(n_aux, n_ao, n_ao)`` to ``(n_aux, n_l, n_r)`` in 64 MiB chunks."""
+
+    n_aux, n_ao, _ = b_tensor.shape
+    n_l = c_left.shape[1]
+    n_r = c_right.shape[1]
+    out = np.empty((n_aux, n_l, n_r), dtype=np.float64)
+    if n_l == 0 or n_r == 0:
+        return out
+    bytes_per_p = max(1, 8 * n_ao * max(n_l, n_r))
+    p_blk = max(1, min(n_aux, _STABILITY_CHUNK_BYTES // bytes_per_p))
+    c_left_t = np.ascontiguousarray(c_left.T, dtype=np.float64)
+    c_right_c = np.ascontiguousarray(c_right, dtype=np.float64)
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        tmp = (b_tensor[p0:p1].reshape(bp * n_ao, n_ao) @ c_right_c).reshape(bp, n_ao, n_r)
+        out[p0:p1] = np.matmul(c_left_t, tmp)
+    return out
+
+
+def _build_spin_mo_blocks(
+    b_tensor: np.ndarray,
+    mo_coeff: np.ndarray,
+    n_occ: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build ``(B_oo, B_ov, B_vv)`` MO RI blocks for one spin channel in bounded chunks."""
+
+    c_occ = mo_coeff[:, :n_occ]
+    c_virt = mo_coeff[:, n_occ:]
+    b_oo = _transform_b_mo_block_chunked(b_tensor, c_occ, c_occ)
+    b_ov = _transform_b_mo_block_chunked(b_tensor, c_occ, c_virt)
+    b_vv = _transform_b_mo_block_chunked(b_tensor, c_virt, c_virt)
+    return b_oo, b_ov, b_vv
+
+
+def _exchange_contractions_chunked(
+    b_oo: np.ndarray,
+    b_ov: np.ndarray,
+    b_vv: np.ndarray,
+    x_ov: np.ndarray,
+) -> np.ndarray:
+    """Compute ``sum_{jb} ((ij|ab) + (ib|aj)) X[j, b]`` in bounded 64 MiB chunks."""
+
+    n_aux, n_occ, n_virt = b_ov.shape
+    out = np.zeros((n_occ, n_virt), dtype=np.float64)
+    if n_occ == 0 or n_virt == 0:
+        return out
+    bytes_per_p = max(1, 8 * (n_occ * n_virt + n_virt * n_virt + n_occ * n_occ))
+    p_blk = max(1, min(n_aux, _STABILITY_CHUNK_BYTES // bytes_per_p))
+    x_c = np.ascontiguousarray(x_ov, dtype=np.float64)
+    x_t = np.ascontiguousarray(x_ov.T, dtype=np.float64)
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bp = p1 - p0
+        # K1: sum_{p, j, b} B_oo[p, i, j] X[j, b] B_vv[p, a, b]
+        t_pib = (b_oo[p0:p1].reshape(bp * n_occ, n_occ) @ x_c).reshape(bp, n_occ, n_virt)
+        t_2d = np.ascontiguousarray(t_pib.transpose(1, 0, 2)).reshape(n_occ, bp * n_virt)
+        bvv_2d = np.ascontiguousarray(b_vv[p0:p1].transpose(1, 0, 2)).reshape(n_virt, bp * n_virt)
+        out += t_2d @ bvv_2d.T
+        del t_pib, t_2d, bvv_2d
+
+        # K2: sum_{p, j, b} B_ov[p, i, b] X[j, b] B_ov[p, j, a]
+        bov_2d = b_ov[p0:p1].reshape(bp * n_occ, n_virt)
+        w_pij = (bov_2d @ x_t).reshape(bp, n_occ, n_occ)
+        w_2d = np.ascontiguousarray(w_pij.transpose(1, 0, 2)).reshape(n_occ, bp * n_occ)
+        out += w_2d @ bov_2d
+        del w_pij, w_2d
+    return out
+
+
+def _channel_diagonal_components(
+    b_oo: np.ndarray,
+    b_ov: np.ndarray,
+    b_vv: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact diagonal ``(ia|ia)`` and ``(ii|aa)`` arrays in bounded chunks."""
+
+    n_aux, n_occ, n_virt = b_ov.shape
+    j_diag = np.zeros((n_occ, n_virt), dtype=np.float64)
+    k1_diag = np.zeros((n_occ, n_virt), dtype=np.float64)
+    if n_occ == 0 or n_virt == 0:
+        return j_diag, k1_diag
+    bytes_per_p = max(1, 8 * (n_occ * n_virt + n_occ + n_virt))
+    p_blk = max(1, min(n_aux, _STABILITY_CHUNK_BYTES // bytes_per_p))
+    for p0 in range(0, n_aux, p_blk):
+        p1 = min(n_aux, p0 + p_blk)
+        bov_blk = b_ov[p0:p1]
+        j_diag += np.einsum("pia,pia->ia", bov_blk, bov_blk)
+        oo_d = np.diagonal(b_oo[p0:p1], axis1=1, axis2=2)
+        vv_d = np.diagonal(b_vv[p0:p1], axis1=1, axis2=2)
+        k1_diag += oo_d.T @ vv_d
+    return j_diag, k1_diag
+
+
+def _make_rhf_channel_operator(
+    eps_occ: np.ndarray,
+    eps_virt: np.ndarray,
+    b_oo: np.ndarray,
+    b_ov: np.ndarray,
+    b_vv: np.ndarray,
+    j_diag: np.ndarray,
+    k1_diag: np.ndarray,
+    channel: RHFStabilityChannel,
+) -> tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]:
+    n_aux, n_occ, n_virt = b_ov.shape
+    n_dim = n_occ * n_virt
+    delta_eps = eps_virt[None, :] - eps_occ[:, None]
+    bov_flat = b_ov.reshape(n_aux, n_dim)
+
+    if channel == "rhf_internal_singlet":
+        # ((A + B) x)_{ia} = (eps_a - eps_i) x_{ia} + 4 (ia|jb) x_{jb}
+        #                    - (ij|ab) x_{jb} - (ib|aj) x_{jb}
+        diag = np.ascontiguousarray((delta_eps + 3.0 * j_diag - k1_diag).ravel(), dtype=np.float64)
+
+        def matvec(vec: np.ndarray) -> np.ndarray:
+            x_flat = _as_real_f64_contiguous(vec, "vec")
+            if x_flat.shape != (n_dim,):
+                msg = f"vec must have shape ({n_dim},), got {x_flat.shape}"
+                raise ValueError(msg)
+            x_ov = x_flat.reshape(n_occ, n_virt)
+            v_aux = bov_flat @ x_flat
+            j_term = (v_aux @ bov_flat).reshape(n_occ, n_virt)
+            k_sum = _exchange_contractions_chunked(b_oo, b_ov, b_vv, x_ov)
+            out = delta_eps * x_ov + 4.0 * j_term - k_sum
+            return np.ascontiguousarray(out.ravel(), dtype=np.float64)
+
+        return matvec, diag
+
+    # rhf_to_uhf_triplet:
+    # ((A - B) x)_{ia} = (eps_a - eps_i) x_{ia} - (ij|ab) x_{jb} - (ib|aj) x_{jb}
+    diag = np.ascontiguousarray((delta_eps - j_diag - k1_diag).ravel(), dtype=np.float64)
+
+    def matvec_triplet(vec: np.ndarray) -> np.ndarray:
+        x_flat = _as_real_f64_contiguous(vec, "vec")
+        if x_flat.shape != (n_dim,):
+            msg = f"vec must have shape ({n_dim},), got {x_flat.shape}"
+            raise ValueError(msg)
+        x_ov = x_flat.reshape(n_occ, n_virt)
+        k_sum = _exchange_contractions_chunked(b_oo, b_ov, b_vv, x_ov)
+        out = delta_eps * x_ov - k_sum
+        return np.ascontiguousarray(out.ravel(), dtype=np.float64)
+
+    return matvec_triplet, diag
+
+
+def _solve_stability_channel(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    diag: np.ndarray,
+    *,
+    reference_kind: StabilityReferenceKind,
+    stability_channel: StabilityChannel,
+    n_roots: int,
+    tol: float,
+    stability_tol: float,
+    max_iter: int,
+) -> OrbitalStabilityResult:
+    n_dim = int(diag.shape[0])
+    if n_dim == 0:
+        return OrbitalStabilityResult(
+            reference_kind=reference_kind,
+            stability_channel=stability_channel,
+            lowest_eigenvalues=np.empty((0,), dtype=np.float64),
+            min_eigenvalue=math.inf,
+            is_stable=True,
+            unstable_rotation_vector=None,
+            converged=True,
+            iterations=0,
+            max_residual=0.0,
+        )
+
+    k_roots = min(n_roots, n_dim)
+    evals, evecs, converged, iterations = davidson_eigensolver(
+        matvec,
+        diag,
+        k_roots,
+        tol=tol,
+        max_iter=max_iter,
+    )
+    max_residual = 0.0
+    for idx in range(k_roots):
+        vec_k = evecs[:, idx]
+        res_k = matvec(vec_k) - float(evals[idx]) * vec_k
+        norm_k = float(np.linalg.norm(res_k))
+        if norm_k > max_residual:
+            max_residual = norm_k
+
+    min_eval = float(evals[0])
+    is_stable = bool(min_eval >= -stability_tol)
+    rot_vec = None if is_stable else _canonicalize_unit_vector(evecs[:, 0])
+    return OrbitalStabilityResult(
+        reference_kind=reference_kind,
+        stability_channel=stability_channel,
+        lowest_eigenvalues=evals,
+        min_eigenvalue=min_eval,
+        is_stable=is_stable,
+        unstable_rotation_vector=rot_vec,
+        converged=converged,
+        iterations=iterations,
+        max_residual=max_residual,
+    )
+
+
+def build_rhf_stability_hvp(
+    rhf_result: RHFResult,
+    integrals: RIIntegrals,
+    *,
+    channel: RHFStabilityChannel = "rhf_internal_singlet",
+) -> tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]:
+    """Build a matrix-free RHF stability Hessian-vector product operator and diagonal.
+
+    Under exponential orbital rotation ``C(t) = C @ expm(t * K)`` with
+    ``K_{ia} = -K_{ai} = x_{ia}``, the energy curvature satisfies
+    ``d^2 E_RHF / dt^2 = 4 * x^T M_singlet x`` for ``"rhf_internal_singlet"``
+    (same alpha and beta rotation) and ``d^2 E_UHF / dt^2 = 4 * x^T M_triplet x``
+    for ``"rhf_to_uhf_triplet"`` (opposite alpha and beta rotations).
+
+    Args:
+        rhf_result: Converged closed-shell `RHFResult`.
+        integrals: Matching `RIIntegrals` container.
+        channel: Stability channel, ``"rhf_internal_singlet"`` or
+            ``"rhf_to_uhf_triplet"``. Defaults to ``"rhf_internal_singlet"``.
+
+    Returns:
+        Tuple ``(matvec, diag)`` where ``matvec`` maps a 1D float64 vector of
+        length ``n_occ * n_virt`` to the matrix-free stability Hessian product
+        and ``diag`` is the exact diagonal preconditioner vector.
+
+    Raises:
+        ValueError: If ``rhf_result`` is unconverged, or if ``rhf_result``,
+            ``integrals``, or ``channel`` is invalid or mismatched.
+    """
+
+    if not isinstance(rhf_result, RHFResult):
+        msg = f"rhf_result must be an RHFResult instance, got {type(rhf_result).__name__}"
+        raise ValueError(msg)
+    if not rhf_result.converged:
+        msg = "rhf_result must be converged before stability analysis"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if not isinstance(channel, str) or channel not in (
+        "rhf_internal_singlet",
+        "rhf_to_uhf_triplet",
+    ):
+        msg = (
+            "channel must be 'rhf_internal_singlet' or 'rhf_to_uhf_triplet', "
+            f"got {channel!r}"
+        )
+        raise ValueError(msg)
+    validate_scf_integrals_pair(rhf_result, integrals, context="rhf_result")
+
+    n_occ = int(rhf_result.n_occ)
+    n_mo = int(rhf_result.n_mo)
+    n_virt = n_mo - n_occ
+    if n_occ == 0 or n_virt == 0:
+        empty = np.empty((0,), dtype=np.float64)
+
+        def empty_matvec(vec: np.ndarray) -> np.ndarray:
+            arr = _as_real_f64_contiguous(vec, "vec")
+            if arr.shape != (0,):
+                msg = f"vec must have shape (0,), got {arr.shape}"
+                raise ValueError(msg)
+            return np.empty((0,), dtype=np.float64)
+
+        return empty_matvec, empty
+
+    eps = np.asarray(rhf_result.orbital_energies, dtype=np.float64)
+    b_oo, b_ov, b_vv = _build_spin_mo_blocks(
+        integrals.b_tensor,
+        np.asarray(rhf_result.mo_coefficients, dtype=np.float64),
+        n_occ,
+    )
+    j_diag, k1_diag = _channel_diagonal_components(b_oo, b_ov, b_vv)
+    return _make_rhf_channel_operator(
+        eps[:n_occ],
+        eps[n_occ:],
+        b_oo,
+        b_ov,
+        b_vv,
+        j_diag,
+        k1_diag,
+        channel,
+    )
+
+
+def analyze_rhf_stability(
+    rhf_result: RHFResult,
+    integrals: RIIntegrals,
+    *,
+    n_roots: int = 3,
+    tol: float = 1e-7,
+    stability_tol: float = 1e-5,
+    max_iter: int = 200,
+) -> dict[RHFStabilityChannel, OrbitalStabilityResult]:
+    """Analyze closed-shell RHF internal singlet and RHF-to-UHF triplet stability.
+
+    Transforms the RI ``B_oo``, ``B_ov``, and ``B_vv`` MO blocks once in
+    bounded 64 MiB chunks and solves for the lowest eigenvalues of both the
+    restricted real internal singlet stability Hessian and the spin-symmetry
+    breaking RHF-to-UHF triplet stability Hessian via matrix-free Davidson.
+
+    Args:
+        rhf_result: Converged closed-shell `RHFResult`.
+        integrals: Matching `RIIntegrals` container.
+        n_roots: Maximum number of lowest eigenvalues to compute per channel.
+            Clamped automatically to the rotation-space dimension. Defaults to
+            ``3``.
+        tol: Residual norm convergence tolerance for the Davidson eigensolver.
+            Defaults to ``1e-7``.
+        stability_tol: Nonnegative threshold below zero marking an eigenvalue
+            unstable (``is_stable = min_eigenvalue >= -stability_tol``).
+            Defaults to ``1e-5``.
+        max_iter: Maximum number of Davidson iterations per channel. Defaults
+            to ``200``.
+
+    Returns:
+        Dictionary mapping ``"rhf_internal_singlet"`` and
+        ``"rhf_to_uhf_triplet"`` to their respective `OrbitalStabilityResult`.
+
+    Raises:
+        ValueError: If ``rhf_result`` is unconverged, or if ``rhf_result``,
+            ``integrals``, or solver parameters are invalid or mismatched.
+    """
+
+    if not isinstance(rhf_result, RHFResult):
+        msg = f"rhf_result must be an RHFResult instance, got {type(rhf_result).__name__}"
+        raise ValueError(msg)
+    if not rhf_result.converged:
+        msg = "rhf_result must be converged before stability analysis"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    n_roots_val = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    stab_tol_val = _require_nonneg_float(stability_tol, "stability_tol")
+    max_iter_val = _require_pos_int(max_iter, "max_iter")
+    validate_scf_integrals_pair(rhf_result, integrals, context="rhf_result")
+
+    n_occ = int(rhf_result.n_occ)
+    n_mo = int(rhf_result.n_mo)
+    n_virt = n_mo - n_occ
+    if n_occ == 0 or n_virt == 0:
+        empty = np.empty((0,), dtype=np.float64)
+        return {
+            "rhf_internal_singlet": OrbitalStabilityResult(
+                reference_kind="rhf",
+                stability_channel="rhf_internal_singlet",
+                lowest_eigenvalues=empty,
+                min_eigenvalue=math.inf,
+                is_stable=True,
+                unstable_rotation_vector=None,
+                converged=True,
+                iterations=0,
+                max_residual=0.0,
+            ),
+            "rhf_to_uhf_triplet": OrbitalStabilityResult(
+                reference_kind="rhf",
+                stability_channel="rhf_to_uhf_triplet",
+                lowest_eigenvalues=empty,
+                min_eigenvalue=math.inf,
+                is_stable=True,
+                unstable_rotation_vector=None,
+                converged=True,
+                iterations=0,
+                max_residual=0.0,
+            ),
+        }
+
+    eps = np.asarray(rhf_result.orbital_energies, dtype=np.float64)
+    eps_occ = eps[:n_occ]
+    eps_virt = eps[n_occ:]
+    b_oo, b_ov, b_vv = _build_spin_mo_blocks(
+        integrals.b_tensor,
+        np.asarray(rhf_result.mo_coefficients, dtype=np.float64),
+        n_occ,
+    )
+    j_diag, k1_diag = _channel_diagonal_components(b_oo, b_ov, b_vv)
+
+    results: dict[RHFStabilityChannel, OrbitalStabilityResult] = {}
+    channels: tuple[RHFStabilityChannel, RHFStabilityChannel] = (
+        "rhf_internal_singlet",
+        "rhf_to_uhf_triplet",
+    )
+    for chan in channels:
+        matvec, diag = _make_rhf_channel_operator(
+            eps_occ,
+            eps_virt,
+            b_oo,
+            b_ov,
+            b_vv,
+            j_diag,
+            k1_diag,
+            chan,
+        )
+        results[chan] = _solve_stability_channel(
+            matvec,
+            diag,
+            reference_kind="rhf",
+            stability_channel=chan,
+            n_roots=n_roots_val,
+            tol=tol_val,
+            stability_tol=stab_tol_val,
+            max_iter=max_iter_val,
+        )
+    return results
+
+
+def build_uhf_stability_hvp(
+    uhf_result: UHFResult,
+    integrals: RIIntegrals,
+) -> tuple[Callable[[np.ndarray], np.ndarray], np.ndarray]:
+    """Build a matrix-free real internal UHF stability Hessian-vector operator.
+
+    Evaluates the coupled alpha/beta occupied-virtual orbital Hessian on
+    concatenated rotation vectors ``[kappa_alpha.ravel(), kappa_beta.ravel()]``.
+    Under ``C_s(t) = C_s @ expm(t * K_s)`` with ``(K_s)_{ia} = kappa_{s, ia}``,
+    the UHF energy curvature satisfies ``d^2 E_UHF / dt^2 = 2 * kappa^T M kappa``.
+
+    Args:
+        uhf_result: Converged open-shell or broken-symmetry `UHFResult`.
+        integrals: Matching `RIIntegrals` container.
+
+    Returns:
+        Tuple ``(matvec, diag)`` where ``matvec`` maps a 1D float64 vector of
+        length ``n_occ_a * n_virt_a + n_occ_b * n_virt_b`` to the matrix-free
+        UHF stability Hessian product and ``diag`` is the exact diagonal
+        preconditioner vector.
+
+    Raises:
+        ValueError: If ``uhf_result`` is unconverged, or if ``uhf_result`` or
+            ``integrals`` is invalid or mismatched.
+    """
+
+    if not isinstance(uhf_result, UHFResult):
+        msg = f"uhf_result must be a UHFResult instance, got {type(uhf_result).__name__}"
+        raise ValueError(msg)
+    if not uhf_result.converged:
+        msg = "uhf_result must be converged before stability analysis"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    validate_scf_integrals_pair(uhf_result, integrals, context="uhf_result")
+
+    n_mo = int(uhf_result.n_mo)
+    n_occ_a = int(uhf_result.n_alpha)
+    n_virt_a = n_mo - n_occ_a
+    n_occ_b = int(uhf_result.n_beta)
+    n_virt_b = n_mo - n_occ_b
+    dim_a = n_occ_a * n_virt_a
+    dim_b = n_occ_b * n_virt_b
+    n_dim = dim_a + dim_b
+
+    if n_dim == 0:
+        empty = np.empty((0,), dtype=np.float64)
+
+        def empty_matvec(vec: np.ndarray) -> np.ndarray:
+            arr = _as_real_f64_contiguous(vec, "vec")
+            if arr.shape != (0,):
+                msg = f"vec must have shape (0,), got {arr.shape}"
+                raise ValueError(msg)
+            return np.empty((0,), dtype=np.float64)
+
+        return empty_matvec, empty
+
+    n_aux = integrals.n_aux
+    b_tensor = integrals.b_tensor
+
+    has_a = dim_a > 0
+    has_b = dim_b > 0
+
+    b_oo_a: np.ndarray | None = None
+    b_ov_a: np.ndarray | None = None
+    b_vv_a: np.ndarray | None = None
+    bov_a_flat: np.ndarray | None = None
+    delta_a: np.ndarray | None = None
+    diag_parts: list[np.ndarray] = []
+
+    if has_a:
+        eps_a = np.asarray(uhf_result.mo_energies_alpha, dtype=np.float64)
+        delta_a = eps_a[n_occ_a:][None, :] - eps_a[:n_occ_a, None]
+        b_oo_a, b_ov_a, b_vv_a = _build_spin_mo_blocks(
+            b_tensor,
+            np.asarray(uhf_result.mo_coefficients_alpha, dtype=np.float64),
+            n_occ_a,
+        )
+        bov_a_flat = b_ov_a.reshape(n_aux, dim_a)
+        j_da, k1_da = _channel_diagonal_components(b_oo_a, b_ov_a, b_vv_a)
+        diag_parts.append((delta_a + j_da - k1_da).ravel())
+
+    b_oo_b: np.ndarray | None = None
+    b_ov_b: np.ndarray | None = None
+    b_vv_b: np.ndarray | None = None
+    bov_b_flat: np.ndarray | None = None
+    delta_b: np.ndarray | None = None
+
+    if has_b:
+        eps_b = np.asarray(uhf_result.mo_energies_beta, dtype=np.float64)
+        delta_b = eps_b[n_occ_b:][None, :] - eps_b[:n_occ_b, None]
+        b_oo_b, b_ov_b, b_vv_b = _build_spin_mo_blocks(
+            b_tensor,
+            np.asarray(uhf_result.mo_coefficients_beta, dtype=np.float64),
+            n_occ_b,
+        )
+        bov_b_flat = b_ov_b.reshape(n_aux, dim_b)
+        j_db, k1_db = _channel_diagonal_components(b_oo_b, b_ov_b, b_vv_b)
+        diag_parts.append((delta_b + j_db - k1_db).ravel())
+
+    diag = np.ascontiguousarray(np.concatenate(diag_parts), dtype=np.float64)
+
+    def matvec(vec: np.ndarray) -> np.ndarray:
+        x_flat = _as_real_f64_contiguous(vec, "vec")
+        if x_flat.shape != (n_dim,):
+            msg = f"vec must have shape ({n_dim},), got {x_flat.shape}"
+            raise ValueError(msg)
+        x_a_flat = x_flat[:dim_a]
+        x_b_flat = x_flat[dim_a:]
+
+        # Total Coulomb auxiliary vector couples alpha-alpha, beta-beta, and alpha-beta.
+        v_tot = np.zeros(n_aux, dtype=np.float64)
+        if has_a:
+            assert bov_a_flat is not None
+            v_tot += bov_a_flat @ x_a_flat
+        if has_b:
+            assert bov_b_flat is not None
+            v_tot += bov_b_flat @ x_b_flat
+
+        out_parts: list[np.ndarray] = []
+        if has_a:
+            assert (
+                delta_a is not None
+                and b_oo_a is not None
+                and b_ov_a is not None
+                and b_vv_a is not None
+                and bov_a_flat is not None
+            )
+            x_a = x_a_flat.reshape(n_occ_a, n_virt_a)
+            j_a = (v_tot @ bov_a_flat).reshape(n_occ_a, n_virt_a)
+            k_a = _exchange_contractions_chunked(b_oo_a, b_ov_a, b_vv_a, x_a)
+            sigma_a = delta_a * x_a + 2.0 * j_a - k_a
+            out_parts.append(sigma_a.ravel())
+        if has_b:
+            assert (
+                delta_b is not None
+                and b_oo_b is not None
+                and b_ov_b is not None
+                and b_vv_b is not None
+                and bov_b_flat is not None
+            )
+            x_b = x_b_flat.reshape(n_occ_b, n_virt_b)
+            j_b = (v_tot @ bov_b_flat).reshape(n_occ_b, n_virt_b)
+            k_b = _exchange_contractions_chunked(b_oo_b, b_ov_b, b_vv_b, x_b)
+            sigma_b = delta_b * x_b + 2.0 * j_b - k_b
+            out_parts.append(sigma_b.ravel())
+        return np.ascontiguousarray(np.concatenate(out_parts), dtype=np.float64)
+
+    return matvec, diag
+
+
+def analyze_uhf_stability(
+    uhf_result: UHFResult,
+    integrals: RIIntegrals,
+    *,
+    n_roots: int = 3,
+    tol: float = 1e-7,
+    stability_tol: float = 1e-5,
+    max_iter: int = 200,
+) -> OrbitalStabilityResult:
+    """Analyze real internal orbital stability of a UHF determinant.
+
+    Evaluates the coupled alpha/beta occupied-virtual orbital stability Hessian
+    matrix-free using bounded 64 MiB RI MO contractions and computes the lowest
+    eigenvalues via block Davidson. Zero-dimension spin channels (such as
+    ``n_beta == 0``) and completely filled shells (zero total rotation
+    dimension) are handled cleanly.
+
+    Args:
+        uhf_result: Converged `UHFResult`.
+        integrals: Matching `RIIntegrals` container.
+        n_roots: Maximum number of lowest eigenvalues to compute. Clamped
+            automatically to the total rotation-space dimension. Defaults to
+            ``3``.
+        tol: Residual norm convergence tolerance for the Davidson eigensolver.
+            Defaults to ``1e-7``.
+        stability_tol: Nonnegative threshold below zero marking an eigenvalue
+            unstable (``is_stable = min_eigenvalue >= -stability_tol``).
+            Defaults to ``1e-5``.
+        max_iter: Maximum number of Davidson iterations. Defaults to ``200``.
+
+    Returns:
+        Frozen `OrbitalStabilityResult` with ``reference_kind="uhf"`` and
+        ``stability_channel="uhf_internal"``.
+
+    Raises:
+        ValueError: If ``uhf_result`` is unconverged, or if ``uhf_result``,
+            ``integrals``, or solver parameters are invalid or mismatched.
+    """
+
+    n_roots_val = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    stab_tol_val = _require_nonneg_float(stability_tol, "stability_tol")
+    max_iter_val = _require_pos_int(max_iter, "max_iter")
+
+    matvec, diag = build_uhf_stability_hvp(uhf_result, integrals)
+    return _solve_stability_channel(
+        matvec,
+        diag,
+        reference_kind="uhf",
+        stability_channel="uhf_internal",
+        n_roots=n_roots_val,
+        tol=tol_val,
+        stability_tol=stab_tol_val,
+        max_iter=max_iter_val,
+    )
+
+
+def _apply_expm_ov_rotation(
+    mo_coeff: np.ndarray,
+    kappa_ov: np.ndarray,
+    n_occ: int,
+    step_size: float,
+) -> np.ndarray:
+    n_mo = int(mo_coeff.shape[1])
+    n_virt = n_mo - n_occ
+    if n_occ == 0 or n_virt == 0 or step_size == 0.0:
+        return np.array(mo_coeff, dtype=np.float64, copy=True, order="C")
+    k_mat = np.zeros((n_mo, n_mo), dtype=np.float64)
+    k_mat[:n_occ, n_occ:] = step_size * kappa_ov
+    k_mat[n_occ:, :n_occ] = -step_size * kappa_ov.T
+    u_rot = scipy.linalg.expm(k_mat)
+    return np.ascontiguousarray(mo_coeff @ u_rot, dtype=np.float64)
+
+
+def rotate_uhf_orbitals(
+    uhf_result_or_rhf: UHFResult | RHFResult,
+    rotation_vector: np.ndarray,
+    *,
+    step_size: float = 0.25,
+    spin_opposite: bool = True,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply an exact unitary ``expm`` occupied-virtual MO rotation for UHF relaxation.
+
+    Generates S-orthonormal alpha and beta MO coefficient matrices
+    ``(c_alpha_new, c_beta_new)`` via ``C_s_new = C_s @ expm(step_size * K_s)``
+    with skew-symmetric ``(K_s)_{ia} = -(K_s)_{ai} = kappa_{s, ia}``. For an
+    `RHFResult` with a single-channel vector of length ``n_occ * n_virt``,
+    ``spin_opposite=True`` rotates alpha by ``+step_size * K`` and beta by
+    ``-step_size * K`` to break RHF-to-UHF triplet symmetry.
+
+    Args:
+        uhf_result_or_rhf: Converged `UHFResult` or `RHFResult`.
+        rotation_vector: 1D real finite occupied-virtual rotation vector. For
+            `UHFResult`, length must equal
+            ``n_alpha * (n_mo - n_alpha) + n_beta * (n_mo - n_beta)``. For
+            `RHFResult`, length must equal ``n_occ * n_virt`` (single channel)
+            or ``2 * n_occ * n_virt`` (explicit alpha and beta blocks).
+        step_size: Finite real scaling factor multiplying the skew-symmetric
+            generator inside ``expm``. Defaults to ``0.25``.
+        spin_opposite: When ``uhf_result_or_rhf`` is an `RHFResult` and
+            ``rotation_vector`` has length ``n_occ * n_virt``, apply opposite
+            rotations to alpha and beta spins when ``True`` (default) or
+            identical restricted rotations when ``False``.
+
+    Returns:
+        Tuple ``(c_alpha_new, c_beta_new)`` of contiguous float64 MO
+        coefficient matrices of shape ``(n_ao, n_mo)`` preserving
+        S-orthonormality to machine precision.
+
+    Raises:
+        ValueError: If inputs have invalid types, shapes, or non-finite values.
+    """
+
+    step = _require_finite_real_scalar(step_size, "step_size")
+    opp = _require_bool(spin_opposite, "spin_opposite")
+    vec = _as_real_f64_contiguous(rotation_vector, "rotation_vector")
+    if vec.ndim != 1 or not np.all(np.isfinite(vec)):
+        msg = f"rotation_vector must be a finite 1D real array, got shape {vec.shape}"
+        raise ValueError(msg)
+
+    if isinstance(uhf_result_or_rhf, RHFResult):
+        n_occ = int(uhf_result_or_rhf.n_occ)
+        n_mo = int(uhf_result_or_rhf.n_mo)
+        n_virt = n_mo - n_occ
+        n_ov = n_occ * n_virt
+        c_ref = np.asarray(uhf_result_or_rhf.mo_coefficients, dtype=np.float64)
+        if vec.size == n_ov:
+            kappa = vec.reshape(n_occ, n_virt)
+            c_alpha_new = _apply_expm_ov_rotation(c_ref, kappa, n_occ, step)
+            beta_step = -step if opp else step
+            c_beta_new = _apply_expm_ov_rotation(c_ref, kappa, n_occ, beta_step)
+            return c_alpha_new, c_beta_new
+        if vec.size == 2 * n_ov:
+            kappa_a = vec[:n_ov].reshape(n_occ, n_virt)
+            kappa_b = vec[n_ov:].reshape(n_occ, n_virt)
+            c_alpha_new = _apply_expm_ov_rotation(c_ref, kappa_a, n_occ, step)
+            c_beta_new = _apply_expm_ov_rotation(c_ref, kappa_b, n_occ, step)
+            return c_alpha_new, c_beta_new
+        msg = (
+            f"rotation_vector length ({vec.size}) for RHFResult must be "
+            f"{n_ov} or {2 * n_ov}"
+        )
+        raise ValueError(msg)
+
+    if isinstance(uhf_result_or_rhf, UHFResult):
+        n_mo = int(uhf_result_or_rhf.n_mo)
+        n_occ_a = int(uhf_result_or_rhf.n_alpha)
+        n_virt_a = n_mo - n_occ_a
+        n_occ_b = int(uhf_result_or_rhf.n_beta)
+        n_virt_b = n_mo - n_occ_b
+        dim_a = n_occ_a * n_virt_a
+        dim_b = n_occ_b * n_virt_b
+        expected_dim = dim_a + dim_b
+        if vec.size != expected_dim:
+            msg = (
+                f"rotation_vector length ({vec.size}) for UHFResult must equal "
+                f"{expected_dim} (alpha {dim_a} + beta {dim_b})"
+            )
+            raise ValueError(msg)
+        kappa_a = vec[:dim_a].reshape(n_occ_a, n_virt_a)
+        kappa_b = vec[dim_a:].reshape(n_occ_b, n_virt_b)
+        c_alpha_new = _apply_expm_ov_rotation(
+            np.asarray(uhf_result_or_rhf.mo_coefficients_alpha, dtype=np.float64),
+            kappa_a,
+            n_occ_a,
+            step,
+        )
+        c_beta_new = _apply_expm_ov_rotation(
+            np.asarray(uhf_result_or_rhf.mo_coefficients_beta, dtype=np.float64),
+            kappa_b,
+            n_occ_b,
+            step,
+        )
+        return c_alpha_new, c_beta_new
+
+    msg = (
+        "uhf_result_or_rhf must be a UHFResult or RHFResult instance, "
+        f"got {type(uhf_result_or_rhf).__name__}"
+    )
+    raise ValueError(msg)
+
+
+def evaluate_spin_contamination_gate(
+    scf_result: UHFResult | ROHFResult,
+    *,
+    max_s2_deviation: float = 0.05,
+) -> SpinPurityGateResult:
+    """Evaluate a spin-purity quality gate on an open-shell or broken-symmetry SCF result.
+
+    Computes ``expected_s2 = 0.25 * (n_alpha - n_beta) * (n_alpha - n_beta + 2)``,
+    verifies that ``observed_s2 >= expected_s2 - 1e-8``, and fails closed when
+    ``abs(observed_s2 - expected_s2) > max_s2_deviation``.
+
+    Args:
+        scf_result: `UHFResult` or `ROHFResult` to inspect.
+        max_s2_deviation: Nonnegative maximum allowed deviation between
+            observed ``<S^2>`` and pure ``S(S + 1)``. Defaults to ``0.05``.
+
+    Returns:
+        Frozen `SpinPurityGateResult` containing expected and observed
+        ``<S^2>``, absolute deviation, pass/fail status, and diagnostic reason.
+
+    Raises:
+        ValueError: If ``scf_result`` is neither `UHFResult` nor `ROHFResult`,
+            ``max_s2_deviation`` is invalid, or ``observed_s2`` lies below
+            ``expected_s2 - 1e-8``.
+    """
+
+    if isinstance(scf_result, ROHFResult):
+        ref_kind: Literal["rohf", "uhf"] = "rohf"
+    elif isinstance(scf_result, UHFResult):
+        ref_kind = "uhf"
+    else:
+        msg = (
+            "scf_result must be a UHFResult or ROHFResult instance, "
+            f"got {type(scf_result).__name__}"
+        )
+        raise ValueError(msg)
+
+    threshold = _require_nonneg_float(max_s2_deviation, "max_s2_deviation")
+    n_alpha = _require_nonneg_int(scf_result.n_alpha, "n_alpha")
+    n_beta = _require_nonneg_int(scf_result.n_beta, "n_beta")
+    spin = n_alpha - n_beta
+    if spin < 0:
+        msg = f"n_alpha ({n_alpha}) must be at least n_beta ({n_beta})"
+        raise ValueError(msg)
+
+    expected_s2 = 0.25 * float(spin) * float(spin + 2)
+    observed_s2 = _require_finite_real_scalar(scf_result.s_squared, "s_squared")
+    if observed_s2 < expected_s2 - _S2_PHYSICAL_FLOOR_TOL:
+        msg = (
+            f"observed <S^2> ({observed_s2:.6f}) lies below physical minimum "
+            f"S(S + 1) = {expected_s2:.6f} for spin = {spin}"
+        )
+        raise ValueError(msg)
+
+    s2_deviation = abs(observed_s2 - expected_s2)
+    passed = bool(s2_deviation <= threshold)
+    s_val = 0.5 * float(spin)
+    if passed:
+        reason = (
+            f"passed: {ref_kind.upper()} <S^2> = {observed_s2:.6f} matches pure "
+            f"S = {s_val:.1f} expectation {expected_s2:.6f} with deviation "
+            f"{s2_deviation:.6f} <= {threshold:.6f}"
+        )
+    else:
+        reason = (
+            f"failed: {ref_kind.upper()} <S^2> = {observed_s2:.6f} deviates from pure "
+            f"S = {s_val:.1f} expectation {expected_s2:.6f} by {s2_deviation:.6f}, "
+            f"exceeding threshold {threshold:.6f}"
+        )
+
+    return SpinPurityGateResult(
+        reference_kind=ref_kind,
+        n_alpha=n_alpha,
+        n_beta=n_beta,
+        spin=spin,
+        expected_s2=expected_s2,
+        observed_s2=observed_s2,
+        s2_deviation=s2_deviation,
+        max_s2_deviation=threshold,
+        passed=passed,
+        reason=reason,
+    )
