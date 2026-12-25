@@ -1,0 +1,526 @@
+"""Unit tests for responsive Thole-damped polarizable QM/MM embedding."""
+
+from __future__ import annotations
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+from mlx_atomistic.qc.basis import load_basis
+from mlx_atomistic.qc.embedding import PointChargeField, compute_point_charge_attraction
+from mlx_atomistic.qc.excited import run_ri_cis
+from mlx_atomistic.qc.integrals import build_ri_integrals
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+from mlx_atomistic.qc.polarizable_embedding import (
+    PolarizableSiteField,
+    _solve_induced_dipoles_pcg,
+    _tiled_dipole_matvec_cpu,
+    compute_electric_field_integrals,
+    compute_permanent_mm_field,
+    compute_state_specific_polarization_shift,
+    run_polarizable_ri_rhf,
+    solve_induced_dipoles,
+    thole_damping_factors,
+)
+from mlx_atomistic.qc.rhf import RHFConfig, run_ri_rhf
+
+
+def _water_system() -> MolecularSystem:
+    return MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [
+            [0.0, 0.0, 0.0],
+            [0.757, 0.586, 0.0],
+            [-0.757, 0.586, 0.0],
+        ],
+        unit="angstrom",
+    )
+
+
+@pytest.mark.parametrize("spherical", [True, False])
+def test_electric_field_integrals_match_finite_difference_of_point_charge_attraction(
+    spherical: bool,
+) -> None:
+    system = _water_system()
+    basis = load_basis(system, "def2-svp", spherical=spherical)
+    sites = np.array(
+        [
+            [3.2, -1.7, 2.4],
+            [-2.6, 2.9, -1.8],
+        ],
+        dtype=np.float64,
+    )
+
+    f_ints = compute_electric_field_integrals(basis, sites)
+    assert f_ints.shape == (2, 3, basis.n_ao, basis.n_ao)
+    for m in range(2):
+        for axis in range(3):
+            np.testing.assert_allclose(
+                f_ints[m, axis], f_ints[m, axis].T, atol=1e-14, rtol=0.0
+            )
+
+    step = 1e-5
+    for m in range(2):
+        for axis in range(3):
+            r_plus = sites[m].copy()
+            r_minus = sites[m].copy()
+            r_plus[axis] += step
+            r_minus[axis] -= step
+            v_plus = compute_point_charge_attraction(
+                PointChargeField(r_plus[None, :], np.array([1.0])),
+                basis,
+                backend="cpu",
+            )
+            v_minus = compute_point_charge_attraction(
+                PointChargeField(r_minus[None, :], np.array([1.0])),
+                basis,
+                backend="cpu",
+            )
+            # V_mm(R_m, q=+1) = -<mu | 1/|r - R_m| | nu>, so
+            # -d/dR_m V_mm == +d/dR_m <mu | 1/|r - R_m| | nu> == <mu | (r - R_m)/|r - R_m|^3 | nu>.
+            fd = -(v_plus - v_minus) / (2.0 * step)
+            np.testing.assert_allclose(f_ints[m, axis], fd, atol=1e-10, rtol=1e-9)
+
+    empty = compute_electric_field_integrals(basis, np.empty((0, 3), dtype=np.float64))
+    assert empty.shape == (0, 3, basis.n_ao, basis.n_ao)
+
+
+def test_thole_damping_derivative_consistency_and_two_site_analytic_polarizability() -> None:
+    alpha = 8.5
+    thole_a = 0.39
+    r_vec = np.array([1.4, -2.1, 3.3], dtype=np.float64)
+    r_norm = float(np.linalg.norm(r_vec))
+    f_e, f_t = thole_damping_factors(r_norm, alpha, alpha, thole_damping=thole_a)
+
+    # Analytic tensor T = 3 f_t r r^T / r^5 - f_e I / r^3 must equal d(-f_e r / r^3) / dr.
+    t_analytic = (3.0 * float(f_t) / (r_norm**5)) * np.outer(r_vec, r_vec) - (
+        float(f_e) / (r_norm**3)
+    ) * np.eye(3)
+    np.testing.assert_allclose(t_analytic, t_analytic.T, atol=1e-15)
+
+    step = 1e-6
+    t_fd = np.zeros((3, 3), dtype=np.float64)
+    for beta in range(3):
+        rp = r_vec.copy()
+        rm = r_vec.copy()
+        rp[beta] += step
+        rm[beta] -= step
+        np_norm = float(np.linalg.norm(rp))
+        nm_norm = float(np.linalg.norm(rm))
+        fe_p, _ = thole_damping_factors(np_norm, alpha, alpha, thole_damping=thole_a)
+        fe_m, _ = thole_damping_factors(nm_norm, alpha, alpha, thole_damping=thole_a)
+        gp = -float(fe_p) * rp / (np_norm**3)
+        gm = -float(fe_m) * rm / (nm_norm**3)
+        t_fd[:, beta] = (gp - gm) / (2.0 * step)
+    np.testing.assert_allclose(t_analytic, t_fd, atol=1e-10, rtol=1e-9)
+
+    # Two identical sites separated by R along z.
+    sep = 4.5
+    field = PolarizableSiteField(
+        positions_bohr=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, sep]], dtype=np.float64),
+        charges=np.zeros(2, dtype=np.float64),
+        polarizabilities_bohr3=np.array([alpha, alpha], dtype=np.float64),
+        thole_damping=thole_a,
+    )
+    fe_pair, ft_pair = thole_damping_factors(sep, alpha, alpha, thole_damping=thole_a)
+
+    # Perpendicular uniform field along x: alpha_perp = alpha / (1 + alpha * f_e / R^3).
+    e_perp = np.array([[0.15, 0.0, 0.0], [0.15, 0.0, 0.0]], dtype=np.float64)
+    mu_perp = solve_induced_dipoles(field, e_perp, backend="cpu")
+    alpha_perp_expected = alpha / (1.0 + alpha * float(fe_pair) / (sep**3))
+    np.testing.assert_allclose(
+        mu_perp[:, 0], alpha_perp_expected * e_perp[:, 0], atol=1e-13, rtol=1e-13
+    )
+    np.testing.assert_allclose(mu_perp[:, 1:], 0.0, atol=1e-14)
+
+    # Parallel uniform field along z: alpha_par = alpha / (1 - alpha * (3 f_t - f_e) / R^3).
+    e_par = np.array([[0.0, 0.0, 0.15], [0.0, 0.0, 0.15]], dtype=np.float64)
+    mu_par = solve_induced_dipoles(field, e_par, backend="cpu")
+    alpha_par_expected = alpha / (
+        1.0 - alpha * (3.0 * float(ft_pair) - float(fe_pair)) / (sep**3)
+    )
+    np.testing.assert_allclose(
+        mu_par[:, 2], alpha_par_expected * e_par[:, 2], atol=1e-13, rtol=1e-13
+    )
+
+    # Far-field undamped limit (f_e -> 1, f_t -> 1): alpha_par -> alpha / (1 - 2*alpha/R^3).
+    sep_far = 10.0
+    field_far = PolarizableSiteField(
+        positions_bohr=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, sep_far]], dtype=np.float64),
+        charges=np.zeros(2, dtype=np.float64),
+        polarizabilities_bohr3=np.array([alpha, alpha], dtype=np.float64),
+        thole_damping=thole_a,
+    )
+    mu_par_far = solve_induced_dipoles(field_far, e_par, backend="cpu")
+    alpha_par_undamped = alpha / (1.0 - 2.0 * alpha / (sep_far**3))
+    np.testing.assert_allclose(
+        mu_par_far[:, 2], alpha_par_undamped * e_par[:, 2], atol=1e-12, rtol=1e-12
+    )
+
+    # Polarization catastrophe guard on both direct Cholesky and iterative PCG paths.
+    cat_field = PolarizableSiteField(
+        positions_bohr=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float64),
+        charges=np.zeros(2, dtype=np.float64),
+        polarizabilities_bohr3=np.array([10.0, 10.0], dtype=np.float64),
+        thole_damping=10.0,
+    )
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        solve_induced_dipoles(cat_field, e_par, backend="cpu")
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        _solve_induced_dipoles_pcg(
+            cat_field.positions_bohr,
+            cat_field.polarizabilities_bohr3,
+            cat_field.thole_damping,
+            e_par,
+            tol=1e-11,
+            max_iter=100,
+            backend="cpu",
+        )
+
+
+def test_tiled_pcg_matches_direct_cholesky_and_exclusion_groups() -> None:
+    rng = np.random.default_rng(42)
+    n_sites = 24
+    # Place sites on a spaced 3D lattice with random jitter to avoid close contacts.
+    grid = np.array(
+        [[4.5 * ix, 4.5 * iy, 4.5 * iz] for ix in range(3) for iy in range(4) for iz in range(2)],
+        dtype=np.float64,
+    )
+    positions = grid + rng.uniform(-0.4, 0.4, size=(n_sites, 3))
+    charges = rng.uniform(-0.8, 0.8, size=n_sites)
+    alphas = rng.uniform(2.0, 10.0, size=n_sites)
+    # Mark several sites as nonpolarizable to verify exact zero induced dipoles.
+    alphas[[0, 7, 15]] = 0.0
+    excl = np.repeat(np.arange(n_sites // 3, dtype=np.int64), 3)
+
+    field = PolarizableSiteField(
+        positions_bohr=positions,
+        charges=charges,
+        polarizabilities_bohr3=alphas,
+        thole_damping=0.39,
+        exclusion_groups=excl,
+    )
+    e_perm = compute_permanent_mm_field(field)
+    e_ext = e_perm + rng.uniform(-0.05, 0.05, size=(n_sites, 3))
+
+    mu_direct = solve_induced_dipoles(field, e_ext, backend="cpu")
+    np.testing.assert_allclose(mu_direct[[0, 7, 15]], 0.0, atol=0.0)
+
+    pol_idx = np.flatnonzero(alphas > 0.0)
+    mu_pcg = _solve_induced_dipoles_pcg(
+        positions[pol_idx],
+        alphas[pol_idx],
+        field.thole_damping,
+        e_ext[pol_idx],
+        tol=1e-12,
+        max_iter=200,
+        backend="cpu",
+    )
+    np.testing.assert_allclose(mu_pcg, mu_direct[pol_idx], atol=1e-11, rtol=1e-11)
+
+    # Two sites in the same exclusion group produce zero intra-group permanent field.
+    two_same = PolarizableSiteField(
+        positions_bohr=np.array([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]),
+        charges=np.array([-0.8, 0.4]),
+        polarizabilities_bohr3=np.array([5.0, 2.0]),
+        exclusion_groups=np.array([1, 1]),
+    )
+    np.testing.assert_allclose(compute_permanent_mm_field(two_same), 0.0, atol=1e-15)
+
+    # Check from_angstrom conversion matches Bohr positions.
+    pos_ang = positions[:3] * BOHR_TO_ANGSTROM
+    field_ang = PolarizableSiteField.from_angstrom(pos_ang, charges[:3], alphas[:3])
+    np.testing.assert_allclose(field_ang.positions_bohr, positions[:3], atol=1e-13)
+
+
+def test_polarizable_ri_rhf_variational_charge_and_field_derivatives() -> None:
+    system = _water_system()
+    basis = load_basis(system, "sto-3g")
+    rhf_cfg = RHFConfig(backend="cpu", energy_tol=1e-13, density_tol=1e-11, grad_tol=1e-11)
+
+    site_pos = np.array(
+        [
+            [0.0, 5.2, 0.4],
+            [1.4, 6.2, -0.3],
+            [-4.8, -1.5, 2.0],
+        ],
+        dtype=np.float64,
+    )
+    charges = np.array([-0.7, 0.35, 0.35], dtype=np.float64)
+    alphas = np.array([8.0, 3.0, 6.5], dtype=np.float64)
+    excl = np.array([0, 0, 1], dtype=np.int64)
+
+    field = PolarizableSiteField(
+        positions_bohr=site_pos,
+        charges=charges,
+        polarizabilities_bohr3=alphas,
+        thole_damping=0.39,
+        exclusion_groups=excl,
+    )
+    res = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=rhf_cfg,
+        dipole_tol=1e-13,
+    )
+    assert res.converged
+    assert res.polarization_energy < 0.0
+
+    # 1) Variational derivative wrt perturbing external site charge q_k -> q_k +- h:
+    # dE_total / dq_k = phi_qm(R_k) - sum_{m != k, not excl} mu_ind_m . (dE_perm_m / dq_k).
+    k_site = 2
+    h_q = 1e-4
+    q_plus = charges.copy()
+    q_minus = charges.copy()
+    q_plus[k_site] += h_q
+    q_minus[k_site] -= h_q
+
+    res_p = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=PolarizableSiteField(
+            site_pos, q_plus, alphas, thole_damping=0.39, exclusion_groups=excl
+        ),
+        rhf_config=rhf_cfg,
+        dipole_tol=1e-13,
+    )
+    res_m = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=PolarizableSiteField(
+            site_pos, q_minus, alphas, thole_damping=0.39, exclusion_groups=excl
+        ),
+        rhf_config=rhf_cfg,
+        dipole_tol=1e-13,
+    )
+    de_dq_fd = (res_p.total_energy - res_m.total_energy) / (2.0 * h_q)
+
+    # Exact QM electrostatic potential at site k: nuclear + electronic.
+    dists_qm = np.linalg.norm(system.positions_bohr - site_pos[k_site][None, :], axis=1)
+    phi_nuc = float(np.sum(np.asarray(system.atomic_numbers, dtype=np.float64) / dists_qm))
+    v_unit = compute_point_charge_attraction(
+        PointChargeField(site_pos[k_site][None, :], np.array([1.0])),
+        basis,
+        backend="cpu",
+    )
+    phi_elec = float(np.sum(res.rhf.density_matrix * v_unit))
+    phi_qm = phi_nuc + phi_elec
+
+    # Exact derivative of permanent MM field wrt q_k (unit charge at site k only).
+    unit_q = np.zeros_like(charges)
+    unit_q[k_site] = 1.0
+    de_perm_dqk = compute_permanent_mm_field(
+        PolarizableSiteField(
+            site_pos, unit_q, alphas, thole_damping=0.39, exclusion_groups=excl
+        )
+    )
+    de_pol_dqk = -float(np.sum(res.induced_dipoles_au * de_perm_dqk))
+    de_dq_exact = phi_qm + de_pol_dqk
+    assert abs(de_dq_fd - de_dq_exact) < 1e-8
+
+    # 2) Variational derivative wrt external field E_ext[m, a]:
+    # dE_total / dE_ext[m, a] == -mu_ind[m, a].
+    h_e = 1e-4
+    e_plus = np.zeros((3, 3), dtype=np.float64)
+    e_minus = np.zeros((3, 3), dtype=np.float64)
+    e_plus[0, 1] = h_e
+    e_minus[0, 1] = -h_e
+    res_ep = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=rhf_cfg,
+        dipole_tol=1e-13,
+        external_field_at_sites=e_plus,
+    )
+    res_em = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=rhf_cfg,
+        dipole_tol=1e-13,
+        external_field_at_sites=e_minus,
+    )
+    de_de_fd = (res_ep.total_energy - res_em.total_energy) / (2.0 * h_e)
+    assert abs(de_de_fd - (-float(res.induced_dipoles_au[0, 1]))) < 1e-9
+
+    # 3) Zero-polarizability limit reproduces standard permanent-charge RI-RHF exactly.
+    zero_field = PolarizableSiteField(
+        positions_bohr=site_pos,
+        charges=charges,
+        polarizabilities_bohr3=np.zeros_like(alphas),
+        thole_damping=0.39,
+    )
+    res_zero = run_polarizable_ri_rhf(
+        system, basis, polarizable_field=zero_field, rhf_config=rhf_cfg
+    )
+    ref_rhf = run_ri_rhf(
+        system,
+        basis,
+        config=rhf_cfg,
+        point_charges=zero_field.to_point_charge_field(),
+    )
+    assert res_zero.polarization_energy == 0.0
+    np.testing.assert_allclose(res_zero.induced_dipoles_au, 0.0, atol=0.0)
+    assert abs(res_zero.total_energy - ref_rhf.total_energy) < 1e-12
+
+
+def test_state_specific_s0_to_s1_reaction_field_shift() -> None:
+    system = _water_system()
+    basis = load_basis(system, "sto-3g")
+    rhf_cfg = RHFConfig(backend="cpu", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+
+    site_pos = np.array([[0.0, 4.8, 0.0], [2.5, -3.5, 1.2]], dtype=np.float64)
+    charges = np.array([-0.5, 0.5], dtype=np.float64)
+    alphas = np.array([9.0, 6.0], dtype=np.float64)
+
+    field = PolarizableSiteField(site_pos, charges, alphas, thole_damping=0.39)
+    pol_res = run_polarizable_ri_rhf(
+        system, basis, polarizable_field=field, rhf_config=rhf_cfg
+    )
+    integrals = build_ri_integrals(
+        system, basis, point_charges=field.to_point_charge_field()
+    )
+    cis = run_ri_cis(
+        pol_res.rhf,
+        integrals,
+        n_roots=2,
+        spin_state="singlet",
+        tol=1e-10,
+        backend="cpu",
+    )
+
+    # Construct S0 -> S1 unrelaxed AO difference density
+    # Delta D = C_v (X^T X) C_v^T - C_o (X X^T) C_o^T.
+    x_s1 = cis.amplitudes[0]
+    n_occ = pol_res.rhf.n_occ
+    c_occ = pol_res.rhf.mo_coefficients[:, :n_occ]
+    c_vir = pol_res.rhf.mo_coefficients[:, n_occ:]
+    delta_d = c_vir @ (x_s1.T @ x_s1) @ c_vir.T - c_occ @ (x_s1 @ x_s1.T) @ c_occ.T
+    delta_d = 0.5 * (delta_d + delta_d.T)
+    assert abs(float(np.sum(delta_d * pol_res.rhf.overlap_matrix))) < 1e-13
+
+    shift_reorg = compute_state_specific_polarization_shift(pol_res, delta_d)
+    assert shift_reorg < 0.0
+
+    # Verify exact match to -0.5 * Delta E^T A^{-1} Delta E and frozen cross term.
+    delta_e = np.einsum("ij,maij->ma", delta_d, pol_res.electric_field_integrals)
+    delta_mu = solve_induced_dipoles(field, delta_e, backend="cpu")
+    expected_reorg = -0.5 * float(np.sum(delta_e * delta_mu))
+    assert abs(shift_reorg - expected_reorg) < 1e-14
+
+    shift_full = compute_state_specific_polarization_shift(
+        pol_res, delta_d, include_frozen_ground_shift=True
+    )
+    expected_full = expected_reorg - float(np.sum(pol_res.induced_dipoles_au * delta_e))
+    assert abs(shift_full - expected_full) < 1e-14
+
+    # Vanishes identically when all site polarizabilities are zero.
+    zero_field = PolarizableSiteField(site_pos, charges, np.zeros_like(alphas))
+    pol_zero = run_polarizable_ri_rhf(
+        system, basis, polarizable_field=zero_field, rhf_config=rhf_cfg
+    )
+    assert compute_state_specific_polarization_shift(pol_zero, delta_d) == 0.0
+
+
+def test_large_site_matrix_free_tiled_pcg_and_validation_guards() -> None:
+    # Exercise n_pol > 512 automatic tiled Jacobi-PCG path on CPU float64.
+    rng = np.random.default_rng(7)
+    grid = np.array(
+        [
+            [6.0 * ix, 6.0 * iy, 6.0 * iz]
+            for ix in range(9)
+            for iy in range(10)
+            for iz in range(6)
+        ],
+        dtype=np.float64,
+    )
+    n_sites = grid.shape[0]
+    assert n_sites == 540
+    alphas = rng.uniform(3.0, 8.0, size=n_sites)
+    field = PolarizableSiteField(
+        positions_bohr=grid,
+        charges=np.zeros(n_sites, dtype=np.float64),
+        polarizabilities_bohr3=alphas,
+        thole_damping=0.39,
+    )
+    e_ext = rng.uniform(-0.05, 0.05, size=(n_sites, 3))
+    mu = solve_induced_dipoles(field, e_ext, tol=1e-11, max_iter=200, backend="cpu")
+    assert mu.shape == (n_sites, 3)
+    assert np.all(np.isfinite(mu))
+    # Verify exact linear-system residual and positive polarization energy.
+    t_mu = _tiled_dipole_matvec_cpu(grid, np.sqrt(alphas), 0.39, mu)
+    residual = mu / alphas[:, None] - t_mu - e_ext
+    assert float(np.linalg.norm(residual)) / float(np.linalg.norm(e_ext)) < 1e-11
+    assert float(np.sum(mu * e_ext)) > 0.0
+
+    # Empty field matches gas-phase RI-RHF cleanly.
+    system = _water_system()
+    basis = load_basis(system, "sto-3g")
+    cfg = RHFConfig(backend="cpu", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10)
+    empty_field = PolarizableSiteField.from_positions([], [], [])
+    pol_empty = run_polarizable_ri_rhf(
+        system, basis, polarizable_field=empty_field, rhf_config=cfg
+    )
+    gas_rhf = run_ri_rhf(system, basis, config=cfg)
+    assert abs(pol_empty.total_energy - gas_rhf.total_energy) < 1e-12
+    assert pol_empty.polarization_energy == 0.0
+
+    # Validation guards.
+    with pytest.raises(ValueError, match="nonnegative"):
+        PolarizableSiteField(
+            positions_bohr=np.zeros((1, 3)),
+            charges=np.zeros(1),
+            polarizabilities_bohr3=np.array([-1.0]),
+        )
+    with pytest.raises(ValueError, match="positive"):
+        PolarizableSiteField(
+            positions_bohr=np.zeros((1, 3)),
+            charges=np.zeros(1),
+            polarizabilities_bohr3=np.array([1.0]),
+            thole_damping=0.0,
+        )
+    coinc_field = PolarizableSiteField(
+        positions_bohr=np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        charges=np.array([0.0, 0.0]),
+        polarizabilities_bohr3=np.array([5.0, 5.0]),
+    )
+    with pytest.raises(ValueError, match="coincident"):
+        solve_induced_dipoles(coinc_field, np.ones((2, 3)), backend="cpu")
+
+
+@pytest.mark.gpu
+def test_solve_induced_dipoles_mlx_fp32_parity_and_cache_limit_restoration() -> None:
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    rng = np.random.default_rng(123)
+    n_sites = 32
+    grid = np.array(
+        [
+            [4.5 * ix, 4.5 * iy, 4.5 * iz]
+            for ix in range(4)
+            for iy in range(4)
+            for iz in range(2)
+        ],
+        dtype=np.float64,
+    )
+    positions = grid + rng.uniform(-0.3, 0.3, size=(n_sites, 3))
+    charges = rng.uniform(-0.5, 0.5, size=n_sites)
+    alphas = rng.uniform(3.0, 9.0, size=n_sites)
+    field = PolarizableSiteField(positions, charges, alphas, thole_damping=0.39)
+    e_ext = rng.uniform(-0.1, 0.1, size=(n_sites, 3))
+
+    mu_cpu = solve_induced_dipoles(field, e_ext, tol=1e-12, backend="cpu")
+
+    sentinel_limit = 128 << 20
+    orig_limit = mx.set_cache_limit(sentinel_limit)
+    try:
+        mu_gpu = solve_induced_dipoles(field, e_ext, tol=1e-5, backend="mlx_fp32")
+        after_limit = mx.set_cache_limit(sentinel_limit)
+        assert after_limit == sentinel_limit
+    finally:
+        mx.set_cache_limit(orig_limit)
+
+    np.testing.assert_allclose(mu_gpu, mu_cpu, atol=1e-4, rtol=1e-4)
