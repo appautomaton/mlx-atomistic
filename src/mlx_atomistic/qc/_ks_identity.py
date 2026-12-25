@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult
 
 _GRID_DOMAIN = b"mlx_atomistic.qc.molecular_grid.v1\0"
+_GRID_OWNER_DOMAIN = b"mlx_atomistic.qc.molecular_grid_owners.v1\0"
 
 
 def compute_grid_fingerprint(grid: MolecularGrid) -> str:
@@ -27,9 +28,21 @@ def compute_grid_fingerprint(grid: MolecularGrid) -> str:
     hasher = hashlib.sha256(_GRID_DOMAIN)
     _update_f64_array(hasher, grid.coords_bohr, "coords_bohr")
     _update_f64_array(hasher, grid.weights, "weights")
+    _update_owners(hasher, grid)
+    return hasher.hexdigest()
+
+
+def compute_grid_owner_fingerprint(grid: MolecularGrid) -> str:
+    """Return a SHA-256 digest of the owning atom of every point of ``grid``, in order."""
+
+    hasher = hashlib.sha256(_GRID_OWNER_DOMAIN)
+    _update_owners(hasher, grid)
+    return hasher.hexdigest()
+
+
+def _update_owners(hasher: hashlib._Hash, grid: MolecularGrid) -> None:
     _update_int(hasher, grid.atom_indices.size)
     hasher.update(np.ascontiguousarray(grid.atom_indices, dtype="<i8").tobytes())
-    return hasher.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -48,6 +61,8 @@ class KSModel:
         grid_level: Level label of the grid.
         grid_points: Number of grid points.
         grid_fingerprint: SHA-256 digest of the points, weights and owning atoms.
+        grid_owner_fingerprint: SHA-256 digest of the owning atoms alone. Energies and
+            Fock matrices do not depend on them, but nuclear gradients do.
         grid: The grid object that the caller passed to the SCF. It is a reference and
             not a copy. ``None`` if the SCF driver built the grid from ``grid_level``,
             and always ``None`` in a response result. Not compared.
@@ -58,6 +73,7 @@ class KSModel:
     grid_level: GridLevel | None = None
     grid_points: int | None = None
     grid_fingerprint: str | None = None
+    grid_owner_fingerprint: str | None = None
     grid: MolecularGrid | None = field(default=None, repr=False, compare=False)
 
     @classmethod
@@ -74,6 +90,7 @@ class KSModel:
             grid_level=grid.level,
             grid_points=grid.n_grid,
             grid_fingerprint=compute_grid_fingerprint(grid),
+            grid_owner_fingerprint=compute_grid_owner_fingerprint(grid),
             grid=grid,
         )
 
@@ -158,9 +175,10 @@ def require_scf_model(
     This compares records and does not replace a check of the orbitals. It finds changes
     that are too small for a residual limit, and it says what differs.
 
-    A grid that the caller passed is not rejected here. Coordinates that were rounded to
-    FP32 give another fingerprint for practically the same grid, so its effect on the Fock
-    matrix has to decide.
+    Other points or weights in a grid that the caller passed are not rejected here.
+    Coordinates that were rounded to FP32 give another fingerprint for practically the same
+    grid, so its effect on the Fock matrix has to decide. That matrix does not depend on
+    which atom owns a point, but a gradient does, so other owners are rejected here.
 
     Args:
         used: Model of the new calculation.
@@ -172,8 +190,8 @@ def require_scf_model(
         Whether the grid is known to be the one of the SCF, or the model is unknown.
 
     Raises:
-        ValueError: If the functional or density floor differs, or if an omitted grid
-            could not be recovered.
+        ValueError: If the functional or density floor differs, if an omitted grid could
+            not be recovered, or if the points of a grid belong to other atoms.
     """
 
     scf = result.ks_model
@@ -189,6 +207,18 @@ def require_scf_model(
         msg = (
             f"{source} is not the grid that the SCF used. Pass the SCF grid as grid, or rerun "
             "the SCF"
+        )
+        raise ValueError(msg)
+    # Grids of different sizes are reported by the caller, which compares the labels.
+    if (
+        not is_same_grid
+        and used.grid_points == scf.grid_points
+        and used.grid_owner_fingerprint != scf.grid_owner_fingerprint
+    ):
+        msg = (
+            f"grid.atom_indices assigns points to other atoms than the grid of {name}, or in "
+            "another order. The gradient moves each point with its atom. Omit grid to use the "
+            "SCF grid, or rerun the SCF with this one"
         )
         raise ValueError(msg)
     differences = used.differences_from(scf, ignore_grid=True)
