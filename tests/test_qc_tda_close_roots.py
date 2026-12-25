@@ -15,11 +15,19 @@ import pytest
 
 import mlx_atomistic.qc.mol_tda_grad as tda_grad
 from mlx_atomistic.qc._response_exec import RICPUResponseExecutor
-from mlx_atomistic.qc.basis import load_basis
+from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_grids import build_molecular_grid
-from mlx_atomistic.qc.mol_ks import RKSConfig, UKSConfig, run_ri_rks, run_rks, run_uks
+from mlx_atomistic.qc.mol_ks import (
+    RKSConfig,
+    UKSConfig,
+    build_ri_b_lr_tensor,
+    run_ri_rks,
+    run_rks,
+    run_uks,
+)
 from mlx_atomistic.qc.mol_tddft import run_ri_tda
+from mlx_atomistic.qc.mol_xc import resolve_functional
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.state_tracking import StateTrackingError
 
@@ -375,6 +383,97 @@ def test_mislabeled_integrals_are_refused_for_a_close_root(is_scf_supplied, rota
         tda_grad.run_ri_tda_gradient(system, basis, state_index=2, **options)
     isolated = tda_grad.run_ri_tda_gradient(system, basis, state_index=1, **options)
     np.testing.assert_allclose(isolated.gradient, exact[1], rtol=0.0, atol=2e-6)
+
+
+def test_supplied_close_roots_must_be_accurate_and_in_order(nh3_case):
+    """Verify exchanged, mixed, and hidden close roots are refused. An exchange returned S3."""
+
+    system, basis, options, roots, exact = nh3_case
+    options = {**options, "backend": "cpu", "grid_backend": "cpu"}
+
+    def supplied(order=(0, 1, 2, 3), energies=None, mixing=0.0, label="cpu"):
+        order = list(order)
+        amps = np.array(roots.amplitudes)
+        pair = amps[1:3].copy()
+        amps[1] = np.cos(mixing) * pair[0] + np.sin(mixing) * pair[1]
+        amps[2] = np.cos(mixing) * pair[1] - np.sin(mixing) * pair[0]
+        per_root = {
+            name: getattr(roots, name)[order]
+            for name in (
+                "wavelengths_nm", "y_amplitudes", "transition_dipoles", "oscillator_strengths",
+                "excited_total_energies",
+            )
+        }
+        order_e = order if energies is None else list(energies)
+        return replace(
+            roots,
+            amplitudes=amps[order],
+            x_amplitudes=amps[order],
+            excitation_energies=roots.excitation_energies[order_e],
+            excitation_energies_ev=roots.excitation_energies_ev[order_e],
+            backend_used=label,
+            **per_root,
+        )
+
+    def gradient(result, state_index=2):
+        return tda_grad.run_ri_tda_gradient(
+            system, basis, state_index=state_index, tda_result=result, **options
+        ).gradient
+
+    swapped, kept = (0, 2, 1, 3), (0, 1, 2, 3)
+    fp32 = {"label": "mlx_fp32"}
+    for result, message in (
+        # Amplitudes only, then with their energies. Wide FP32 limits passed both.
+        (supplied(swapped, kept, **fp32), "accurate eigenpair.*backend='cpu'"),
+        (supplied(swapped, **fp32), "not in the order of their energies"),
+        # The second kind also passed the float64 limits.
+        (supplied(swapped), "not in the order of their energies"),
+        (supplied(mixing=_OBSERVED_MIXING / 4, **fp32), "accurate eigenpair.*backend='cpu'"),
+        # S3 is left out, so S2 looks isolated.
+        (supplied((0, 1, 3), mixing=_OBSERVED_MIXING, **fp32), "missing a root above root 2"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            gradient(result)
+
+    # Accurate close roots, and an isolated root of an FP32 result, are still accepted.
+    np.testing.assert_allclose(gradient(supplied(**fp32)), exact[2].gradient, rtol=0.0, atol=1e-9)
+    mixed = supplied(mixing=_OBSERVED_MIXING, **fp32)
+    np.testing.assert_allclose(gradient(mixed, 1), exact[1].gradient, rtol=0.0, atol=1e-9)
+
+
+def test_supplied_long_range_tensor_is_verified_for_a_close_root(monkeypatch):
+    """Verify a rounded long-range tensor is refused. It is in both Fock matrices, so they agree."""
+
+    system = _system(_rotated_nh3())
+    basis = load_basis(system, "sto-3g")
+    aux = load_basis(system, default_aux_basis("sto-3g", role="jkfit"))
+    tensor = build_ri_b_lr_tensor(
+        basis, aux, resolve_functional("cam-b3lyp").range_sep_omega_bohr_inv
+    )
+    rounded = tensor.astype(np.float32).astype(np.float64)
+    options = {
+        "functional": "cam-b3lyp", "grid_level": "coarse", "backend": "cpu", "grid_backend": "cpu",
+    }
+
+    def gradient(b_tensor_lr=None, state_index=2):
+        return tda_grad.run_ri_tda_gradient(
+            system, basis, state_index=state_index, b_tensor_lr=b_tensor_lr, **options
+        ).gradient
+
+    np.testing.assert_allclose(gradient(tensor), gradient(), rtol=0.0, atol=1e-9)
+    with pytest.raises(ValueError, match="b_tensor_lr is off by .* Omit b_tensor_lr"):
+        gradient(rounded)
+    np.testing.assert_allclose(gradient(rounded, 1), gradient(None, 1), rtol=0.0, atol=2e-6)
+
+    # Without dropped metric eigenvectors there is nothing in memory to compare with.
+    prepare = tda_grad._prepare_lr_factor_and_b
+    monkeypatch.setattr(
+        tda_grad,
+        "_prepare_lr_factor_and_b",
+        lambda *args, **kwargs: (*prepare(*args, **kwargs)[:2], None),
+    )
+    with pytest.raises(ValueError, match="cannot be verified. Omit b_tensor_lr"):
+        gradient(tensor)
 
 
 @pytest.mark.parametrize(("solve", "config"), ((run_rks, RKSConfig), (run_uks, UKSConfig)))
