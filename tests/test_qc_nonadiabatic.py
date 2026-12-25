@@ -1014,8 +1014,40 @@ def test_aligned_signs_and_coupling_agree_at_exact_ties() -> None:
         aligned, _ = align_overlap_signs(overlap * rng.choice([-1.0, 1.0], size=6))
         _, repeated = align_overlap_signs(aligned)
         np.testing.assert_array_equal(repeated, np.ones(6))
+
+        # Neither the solver signs nor rounding may choose between tied candidates.
+        noisy = overlap * rng.choice([-1.0, 1.0], size=6) + rng.normal(0.0, 1e-15, size=(6, 6))
+        np.testing.assert_allclose(align_overlap_signs(noisy)[0], aligned, rtol=0.0, atol=1e-12)
         td_nac = compute_time_derivative_nac(aligned, 1.0)
         np.testing.assert_allclose(scipy.linalg.expm(td_nac), aligned, rtol=0.0, atol=1e-10)
+        np.testing.assert_allclose(
+            compute_time_derivative_nac(noisy, 1.0), td_nac, rtol=0.0, atol=1e-10
+        )
+
+
+def test_exact_swap_populations_depend_only_on_the_first_state_signs() -> None:
+    """An exact swap has two valid paths, and later solver signs must not choose one."""
+
+    mix = np.eye(4)
+    mix[1:3, 1:3] = [[math.cos(0.7), -math.sin(0.7)], [math.sin(0.7), math.cos(0.7)]]
+    swap = np.eye(4)[[0, 2, 1, 3]]
+    overlaps = [mix, swap, mix]
+    energies = np.tile([-0.3, 0.0, 0.01, 0.03], (4, 1))
+    start = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.complex128)
+    reference = _propagate_with_carried_signs(overlaps, energies, 40.0, start)
+
+    rng = np.random.default_rng(5)
+    for _ in range(12):
+        flipped = _flip_step_signs(overlaps, rng)
+        populations = _propagate_with_carried_signs(flipped, energies, 40.0, start)
+        np.testing.assert_allclose(populations, reference, rtol=0.0, atol=1e-12)
+
+    # The documented limit: the first geometry defines the amplitudes, so its signs remain.
+    first = np.array([1.0, 1.0, -1.0, 1.0])
+    other = _propagate_with_carried_signs(
+        [first[:, None] * mix, swap, mix], energies, 40.0, start * first
+    )
+    assert float(np.max(np.abs(other - reference))) > 0.01
 
 
 def test_align_overlap_signs_matches_the_coupling_rule_and_validates() -> None:

@@ -297,18 +297,35 @@ def _phase_align_overlap_columns(u_raw: np.ndarray) -> np.ndarray:
     return u_aligned
 
 
+def _standard_column_signs(u_mat: np.ndarray) -> np.ndarray:
+    """Return the signs that make the largest entry of every column positive.
+
+    With these signs an overlap looks the same whatever signs the solver chose, so
+    everything computed from it is independent of the solver signs.
+    """
+
+    size = np.abs(u_mat)
+    rows = np.argmax(size >= np.max(size, axis=0) - _ROTATION_TIE_TOL, axis=0)
+    return np.where(u_mat[rows, np.arange(u_mat.shape[1])] < 0.0, -1.0, 1.0)
+
+
+def _first_smallest(values: np.ndarray) -> int:
+    """Return the first index that ties with the minimum, so rounding never decides."""
+
+    return int(np.argmax(values <= np.min(values) + _ROTATION_TIE_TOL))
+
+
 def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
     """Return column signs that turn an orthogonal overlap into its smallest rotation.
 
     Wavefunction signs are arbitrary, so every sign choice with ``det = +1`` is an
     equally valid overlap. The one with the smallest rotation angles is the
-    continuous path over a short step. Ties, such as an exact swap, keep the input
-    signs. The search is not exhaustive. For many strongly mixed states it can stop
-    at a rotation a fraction of a percent larger than the smallest one.
+    continuous path over a short step. The search is not exhaustive. For many strongly
+    mixed states it can stop at a rotation a few percent larger than the smallest one.
 
-    The search restarts from its own answer until that no longer improves. An
-    overlap that already has these signs is therefore returned unchanged, which
-    keeps `align_overlap_signs` and `compute_time_derivative_nac` in agreement.
+    Callers pass an overlap with `_standard_column_signs`. Two overlaps that differ
+    only in column signs then give the same aligned overlap, also when several choices
+    tie. This keeps `align_overlap_signs` and `compute_time_derivative_nac` in agreement.
     """
 
     n_states = int(u_orth.shape[0])
@@ -321,30 +338,20 @@ def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
     def squared_angles(mats: np.ndarray) -> np.ndarray:
         return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
 
-    def descend(start: np.ndarray) -> tuple[np.ndarray, float]:
-        # Begin at the choice closest to the identity, then flip pairs of columns.
-        diag = np.diag(u_orth) * start
-        signs = start * np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
-        if float(np.linalg.det(u_orth * signs)) < 0.0:
-            signs[int(np.argmin(np.diag(u_orth) * signs))] *= -1.0
-        size = float(squared_angles(u_orth * signs))
-        while first.size:
-            sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
-            best = int(np.argmin(sizes))
-            if float(sizes[best]) >= size - _ROTATION_TIE_TOL:
-                break
-            signs = signs * flips[best]
-            size = float(sizes[best])
-        return signs, size
-
-    signs = np.ones((n_states,), dtype=np.float64)
-    is_rotation = float(np.linalg.det(u_orth)) > 0.0
-    size = float(squared_angles(u_orth)) if is_rotation else math.inf
-    while True:
-        candidate, candidate_size = descend(signs)
-        if candidate_size >= size - _ROTATION_TIE_TOL:
-            return signs
-        signs, size = candidate, candidate_size
+    # Begin at the choice closest to the identity, then flip pairs of columns.
+    diag = np.diag(u_orth)
+    signs = np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
+    if float(np.linalg.det(u_orth * signs)) < 0.0:
+        signs[_first_smallest(diag * signs)] *= -1.0
+    size = float(squared_angles(u_orth * signs))
+    while first.size:
+        sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
+        best = _first_smallest(sizes)
+        if float(sizes[best]) >= size - _ROTATION_TIE_TOL:
+            break
+        signs = signs * flips[best]
+        size = float(sizes[best])
+    return signs
 
 
 def _real_orthogonal_logm(u_orth: np.ndarray) -> np.ndarray:
@@ -536,7 +543,10 @@ def align_overlap_signs(
     singular values when states may enter or leave.
 
     At an exact swap two sign choices are equally valid. For a coherent superposition
-    with a finite energy gap they can give different populations within that step.
+    with a finite energy gap they can give different populations from that step on.
+    This function always takes the same one, so the solver signs at later geometries
+    do not matter. The signs at the first geometry still can, because the electronic
+    amplitudes are defined in them.
 
     Args:
         overlap_raw: Square overlap matrix ``<Psi_I(t) | Psi_J(t + dt)>`` in the
@@ -565,8 +575,9 @@ def align_overlap_signs(
             raise ValueError(msg)
         u_mat = row_signs[:, None] * u_mat
 
-    u_svd, _, vt_svd = scipy.linalg.svd(u_mat, check_finite=False)
-    signs = _smallest_rotation_signs(u_svd @ vt_svd)
+    signs = _standard_column_signs(u_mat)
+    u_svd, _, vt_svd = scipy.linalg.svd(u_mat * signs, check_finite=False)
+    signs = signs * _smallest_rotation_signs(u_svd @ vt_svd)
     return np.ascontiguousarray(u_mat * signs), signs
 
 
@@ -590,8 +601,8 @@ def compute_time_derivative_nac(
     The ``"logm"`` scheme treats column signs of ``overlap_step`` as arbitrary
     phases and searches for the choice that gives the smallest rotation, so
     ``expm(T * dt_au)`` can differ from the orthogonalized overlap by column
-    signs. For many strongly mixed states the result can be a fraction of a percent
-    above the minimum. An exact swap has two equally small rotations that differ
+    signs. For many strongly mixed states the result can be a few percent above the
+    minimum. An exact swap has two equally small rotations that differ
     only in the sign of the coupling. The ``"hst"`` scheme uses the signs as given
     and expects a phase-aligned overlap.
 
@@ -636,7 +647,9 @@ def compute_time_derivative_nac(
         raise ValueError(msg)
 
     n_states = int(u_mat.shape[0])
-    u_svd, s_svd, vt_svd = scipy.linalg.svd(u_mat, full_matrices=True, check_finite=False)
+    u_svd, s_svd, vt_svd = scipy.linalg.svd(
+        u_mat * _standard_column_signs(u_mat), full_matrices=True, check_finite=False
+    )
     s_min = float(s_svd[-1])
     if not math.isfinite(s_min) or s_min < min_sv:
         msg = (
