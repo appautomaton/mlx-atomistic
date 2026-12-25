@@ -479,6 +479,7 @@ def test_external_engine_imports_stay_in_documented_reference_scripts():
         Path("scripts/benchmark_openmm_opencl.py"),
         Path("scripts/calibrate_openmm_dhfr_npt.py"),
         Path("scripts/generate_openmm_golden_reference.py"),
+        Path("scripts/generate_pyscf_mol_dft_reference.py"),
         Path("scripts/generate_pyscf_silicon_reference.py"),
         Path("scripts/generate_qc_basis_bundle.py"),
         Path("scripts/openmm_mlx_parity.py"),
