@@ -794,8 +794,7 @@ def _run_ri_cis_gradient_core(
                 "an FP32 rhf_result, and do not set RHFConfig(backend='mlx_fp32')"
             )
             raise ValueError(msg) from None
-        rerun = {
-            **kwargs,
+        rerun: dict[str, Any] = {
             "cis_result": None,
             "_force_cpu_cis": True,
             "_min_cis_roots": exc.n_roots,
@@ -810,7 +809,9 @@ def _run_ri_cis_gradient_core(
             rerun["reference_orbital_frame"] = exc.orbital_frame
         if exc.supplied_root is not None:
             rerun["_supplied_root"] = (*exc.orbital_frame[1:], exc.supplied_root)
-        return _run_ri_cis_gradient_once(system, basis, **rerun)
+    # The traceback of the signal holds the integrals of the first pass. Leaving the handler
+    # frees them before the second pass builds its own.
+    return _run_ri_cis_gradient_once(system, basis, **{**kwargs, **rerun})
 
 
 def _run_ri_cis_gradient_once(
