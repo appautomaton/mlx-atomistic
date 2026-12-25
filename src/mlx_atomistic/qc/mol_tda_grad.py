@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import warnings
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -32,6 +33,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._supplied_results import (
     validate_nondegenerate_root,
     validate_reference_result,
@@ -39,7 +41,7 @@ from mlx_atomistic.qc._supplied_results import (
     validate_supplied_scf,
 )
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
-from mlx_atomistic.qc._validation import validate_integrals_identity
+from mlx_atomistic.qc._validation import compute_geometry_fingerprint, validate_integrals_identity
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import (
     compute_point_charge_attraction,
@@ -99,7 +101,6 @@ from mlx_atomistic.qc.mol_grids import (
     GridLevel,
     MolecularGrid,
     _validate_grid_geometry,
-    build_molecular_grid,
     eval_ao_on_grid,
     prepare_grid_ao_cache,
 )
@@ -120,7 +121,9 @@ from mlx_atomistic.qc.mol_ks_grad import (
     _chunk_size_for_ao_deriv2,
     _iter_atom_grid_chunks,
     _ks_energy_scale_from_hartree,
+    _other_grid_message,
     _prepare_lr_factor_and_b,
+    _resolve_ks_options,
     _validate_rks_result_for_gradient,
     contract_eri_2c_lr_gradient,
     contract_eri_3c_lr_gradient,
@@ -1854,6 +1857,83 @@ def _validate_reference_tddft_identity(
         raise ValueError(msg)
 
 
+def _resolve_tda_gradient_model(
+    system: MolecularSystem,
+    *,
+    functional: str | FunctionalSpec | None,
+    grid: MolecularGrid | None,
+    grid_level: GridLevel | None,
+    rks_result: RKSResult | None,
+    tda_result: TDDFTResult | None,
+    rks_config: RKSConfig | None,
+) -> tuple[FunctionalSpec, MolecularGrid, float, bool]:
+    """Resolve the Kohn-Sham model of the gradient and check it against supplied results.
+
+    Omitted options come from ``rks_result``. Without one, the gradient runs its own SCF,
+    and ``tda_result`` supplies the functional and whatever ``rks_config`` does not set.
+
+    Both the SCF and the response of ``tda_result`` must have used exactly this model. Unlike
+    for ``rks_result``, another grid is always an error, because the later check of the roots
+    can miss a small difference. Nothing is compared for a model that is not recorded.
+
+    A tracking reference is not checked here. It belongs to another geometry, so its grid
+    differs, and its amplitudes only select a root.
+
+    Returns:
+        The functional, grid and density floor, and ``False`` if the caller passed a grid
+        other than the one of ``rks_result``.
+    """
+
+    tda_model = None if tda_result is None else tda_result.response_model
+    if tda_model is not None and tda_result.functional != tda_model.functional.name:
+        msg = (
+            "tda_result.functional does not match tda_result.response_model. Pass the result "
+            "as returned by run_ri_tda"
+        )
+        raise ValueError(msg)
+    is_floor_from_tda = False
+    if rks_result is None and tda_result is not None:
+        if functional is None:
+            functional = tda_result.functional if tda_model is None else tda_model.functional
+        if tda_model is not None and rks_config is None:
+            if grid is None and grid_level is None:
+                grid_level = tda_model.grid_level
+            is_floor_from_tda = tda_model.density_floor is not None
+
+    spec, mol_grid, density_floor, is_scf_grid = _resolve_ks_options(
+        system,
+        functional=functional,
+        grid=grid,
+        grid_level=grid_level,
+        ks_result=rks_result,
+        ks_config=rks_config,
+        name="rks_result",
+    )
+    if is_floor_from_tda:
+        density_floor = tda_model.density_floor
+
+    # For an SCF of another geometry, the later check of the geometry gives the better error.
+    is_same_frame = rks_result is None or rks_result.geometry_fingerprint in (
+        None,
+        compute_geometry_fingerprint(system),
+    )
+    if tda_result is not None and is_same_frame:
+        used = KSModel.from_inputs(spec, density_floor, mol_grid)
+        for part, model in (
+            ("SCF reference", tda_result.scf_model),
+            ("response kernel", tda_result.response_model),
+        ):
+            differences = [] if model is None else used.differences_from(model)
+            if differences:
+                msg = (
+                    f"the {part} of tda_result used another Kohn-Sham model or geometry than "
+                    f"this gradient, which has {', '.join(differences)}. Solve the SCF, the TDA "
+                    "and the gradient with the same functional, grid and density_floor"
+                )
+                raise ValueError(msg)
+    return spec, mol_grid, density_floor, is_scf_grid
+
+
 def _run_ri_tda_gradient_core(
     system: MolecularSystem,
     basis: str | BasisSet,
@@ -1947,17 +2027,6 @@ def _run_ri_tda_gradient_core(
     eri_prec_opt = _validate_optional_eri_precision(eri_precision, "eri_precision")
     eri_bk_opt = _validate_optional_eri_backend(eri_backend, "eri_backend")
 
-    if functional is not None:
-        spec = resolve_functional(functional)
-    elif rks_result is not None:
-        spec = resolve_functional(rks_result.functional)
-    elif tda_result is not None:
-        spec = resolve_functional(tda_result.functional)
-    elif rks_config is not None:
-        spec = resolve_functional(rks_config.functional)
-    else:
-        spec = resolve_functional("pbe")
-
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
         system,
         basis,
@@ -1966,20 +2035,15 @@ def _run_ri_tda_gradient_core(
         spherical=spherical,
     )
 
-    if grid is not None:
-        if spec.has_dft_xc:
-            _validate_grid_geometry(grid, system, require_atom_positions=True)
-        mol_grid = grid
-    else:
-        if norm_grid_level is not None:
-            eff_level: GridLevel = norm_grid_level
-        elif rks_result is not None:
-            eff_level = rks_result.grid_level
-        elif rks_config is not None:
-            eff_level = rks_config.grid_level
-        else:
-            eff_level = "medium"
-        mol_grid = build_molecular_grid(system, level=eff_level)
+    spec, mol_grid, density_floor, is_scf_grid = _resolve_tda_gradient_model(
+        system,
+        functional=functional,
+        grid=grid,
+        grid_level=norm_grid_level,
+        rks_result=rks_result,
+        tda_result=tda_result,
+        rks_config=rks_config,
+    )
 
     resolved_backend = resolve_tda_grad_backend(
         backend,
@@ -2052,6 +2116,7 @@ def _run_ri_tda_gradient_core(
             energy_tol=1e-12,
             density_tol=1e-10,
             grad_tol=1e-10,
+            density_floor=density_floor,
             backend="cpu",
         )
     else:
@@ -2231,6 +2296,8 @@ def _run_ri_tda_gradient_core(
             "rks_result",
             is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used),
         )
+        if not is_scf_grid:
+            warnings.warn(_other_grid_message("rks_result"), RuntimeWarning, stacklevel=3)
 
     eps_frz = eps_mo[:n_frz]
     eps_occ = eps_mo[:n_occ]
@@ -2877,8 +2944,9 @@ def run_ri_tda_gradient(
         system: Closed-shell `MolecularSystem` in Bohr.
         basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
         functional: Optional canonical functional name or `FunctionalSpec`.
-            Inferred from ``rks_result``, ``tda_result``, or ``rks_config``
-            when omitted, defaulting to ``"pbe"``.
+            When omitted, uses the one of ``rks_result`` with all its parameters,
+            then the one of ``tda_result``, then the one of ``rks_config``, then
+            ``"pbe"``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
             Defaults to ``"singlet"``.
         state_index: One-based index of the excited state to differentiate
@@ -2893,29 +2961,35 @@ def run_ri_tda_gradient(
             passed together with ``grid_level``.
         grid_level: Optional quadrature grid level, either a literal
             (``"coarse"``, ``"medium"``, ``"fine"``) or integer alias
-            (``1``, ``2``, ``3``). Defaults to ``"medium"`` (``2``) when
-            neither ``grid`` nor ``rks_result`` sets a level.
+            (``1``, ``2``, ``3``). When ``grid`` and ``grid_level`` are omitted,
+            uses the grid of ``rks_result``, or without one the level of
+            ``rks_config``, then of ``tda_result``, then ``"medium"``.
         point_charges: Optional `PointChargeField` or duck-typed point-charge
             object exposing ``.coords_bohr``, ``.charges``, and optional
             ``.include_nuc_mm``.
         rks_result: Optional converged `RKSResult` matching ``system``,
             ``basis``, ``aux_basis``, ``functional``, ``grid``, and
-            ``point_charges``. Its orbitals and orbital energies must satisfy
-            the Fock matrix rebuilt on the current grid.
+            ``point_charges``. Its functional parameters and density floor must
+            match. Its orbitals and orbital energies must satisfy the Fock matrix
+            rebuilt on the current grid. If they do so on an explicit ``grid`` other
+            than the one of the SCF, a `RuntimeWarning` says so.
         tda_result: Optional converged `TDDFTResult` with ``method="tda"``
             matching ``rks_result``, ``functional``, ``spin_state``, and
             ``n_frozen``, with orthonormal amplitudes, every root below the
             selected one, and the next root above it unless none exists. A
             root that mixes with a neighbor or is otherwise inaccurate is
             rejected. A missing lower root is rejected when one trial vector
-            reveals it, which does not catch every case.
+            reveals it, which does not catch every case. Its SCF and response must
+            both have used the functional parameters, grid, and density floor of
+            this gradient. A result that does not record them is not compared.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids.
         rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted. An
             explicit ``functional``, ``grid``, or ``grid_level`` overrides the
-            matching config field.
+            matching config field. With a result only ``density_floor`` is used,
+            and it must be the one of the SCF.
         tda_tol: Davidson residual tolerance when solving RI-TDA internally.
             Defaults to ``1e-10``.
         tda_max_iter: Maximum Davidson iterations when solving RI-TDA
