@@ -80,6 +80,20 @@ def test_spin_pair_budget_is_checked_when_the_executor_opens() -> None:
         single.apply_spin_pair(m_a, m_b)
 
 
+def test_both_methods_fit_one_minimum_budget() -> None:
+    b, m_a, m_b = _inputs()
+    minimum = 7 * _AO_BYTES + 8
+    with RICPUResponseExecutor(b, workspace_budget_bytes=minimum, spin_pair=True) as op:
+        for _ in range(2):
+            # The transposed view needs a contiguous copy, which the spin pair has no room for.
+            op.apply(m_a.T, symmetric=False, c_j=1.0, c_k=-1.0)
+            for got, expected in zip(
+                op.apply_spin_pair(m_a, m_b), _direct(b, m_a, m_b), strict=True
+            ):
+                np.testing.assert_allclose(got, expected, rtol=0.0, atol=1e-13)
+        assert op.telemetry.peak_live_bytes <= minimum
+
+
 def test_non_finite_perturbations_reach_the_solver() -> None:
     b, m_a, m_b = _inputs()
     m_a[0, 0] = np.nan
@@ -103,4 +117,6 @@ def test_open_shell_gradient_reuses_one_workspace(opened: list[RICPUResponseExec
         ["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]], unit="bohr", spin=2
     )
     assert grad_mod.run_riump2_gradient(triplet, "def2-svp", backend="cpu").cphf_converged
-    assert all(op.is_closed for op in opened)
+    (executor,) = opened
+    assert executor.is_closed
+    assert executor.telemetry.k_contractions == executor.telemetry.j_contractions > 0

@@ -587,9 +587,10 @@ class RICPUResponseExecutor:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return ``J(Ma + Mb) - K(Ma)`` and ``J(Ma + Mb) - K(Mb)`` in one RI traversal.
 
-        Both inputs and both results are symmetrized. Open the executor with
-        ``spin_pair=True``. Non-finite entries are not refused here. They reach the result, so
-        an iterative solver can react to them.
+        Both inputs and both results are symmetrized. The RI slices must be symmetric, as
+        `RIIntegrals` stores them. Open the executor with ``spin_pair=True``. Non-finite
+        entries are not refused here. They reach the result, so an iterative solver can react
+        to them.
         """
 
         if self._closed:
@@ -604,6 +605,10 @@ class RICPUResponseExecutor:
                 msg = f"{name} must have shape {(n_ao, n_ao)}, got {matrix.shape}"
                 raise ValueError(msg)
 
+        if self._m_gen_buf is not None:
+            # Only ``apply`` uses this copy, and the spin-pair budget has no room for it.
+            self._owned_persistent_bytes -= int(self._m_gen_buf.nbytes)
+            self._m_gen_buf = None
         out_a = np.zeros((n_ao, n_ao), dtype=np.float64)
         out_b = np.zeros((n_ao, n_ao), dtype=np.float64)
         out_bytes = 2 * int(out_a.nbytes)
