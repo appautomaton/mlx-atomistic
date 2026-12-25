@@ -13,6 +13,8 @@ import pytest
 
 from scripts import prepare_mvenus_q0_reference as q0
 
+WATER_EVIDENCE = q0.DEFAULT_RECORD.with_name("water_rhf_comparison.json")
+
 
 @pytest.fixture
 def record() -> dict[str, Any]:
@@ -166,12 +168,118 @@ def test_comparison_reports_disagreement(
         return q0.compare(record, solve=True)
 
     assert run()["within_tolerance"]
-    assert not run(total_energy=-1.0 + 2e-8)["within_tolerance"]
-    assert not run(occupied_energies=[-0.5, -0.4 + 2e-6])["within_tolerance"]
+    lower = run(total_energy=-1.0 - 2e-8)
+    assert not lower["within_tolerance"]
+    # The sign is this package minus PySCF.
+    assert lower["differences"]["total_energy"]["signed"] == pytest.approx(2e-8, rel=1e-6)
+    orbital = run(occupied_energies=[-0.5, -0.4 + 2e-6])["differences"]["occupied_energies"]
+    assert orbital["signed"] == pytest.approx(-2e-6) and not orbital["within_tolerance"]
+    for name, value in (
+        ("spin", 2),
+        ("charge", 0),
+        ("geometry_sha256", "other atom order"),
+        ("basis_sha256", "other contraction"),
+        ("aux_basis_sha256", "other fitting basis"),
+    ):
+        with pytest.raises(ValueError, match=name):
+            run(**{name: value})
     with pytest.raises(ValueError, match="nuclear repulsion differs"):
         run(nuclear_repulsion=values["nuclear_repulsion"] + 1e-8)
     with pytest.raises(RuntimeError, match="PySCF RHF did not converge"):
         run(converged=False)
+
+
+def _water() -> dict[str, Any]:
+    """Return a tiny molecule for the solver route. Q0 itself is too large for a test."""
+
+    record = json.loads(q0.DEFAULT_RECORD.read_text(encoding="utf-8"))
+    return q0.seal_record(
+        {
+            **{name: record[name] for name in ("schema", "method", "bohr_to_angstrom")},
+            "source": {"name": "water test geometry, not from 7PNN"},
+            "charge": 0,
+            "spin": 0,
+            "expected": {"n_atoms": 3, "n_electrons": 10, "n_ao": 24},
+            "atoms": [
+                {"element": "O", "position_angstrom": [0.0, 0.0, 0.0]},
+                {"element": "H", "position_angstrom": [0.0, 0.757, 0.587]},
+                {"element": "H", "position_angstrom": [0.0, -0.757, 0.587]},
+            ],
+            "cuts": [],
+        }
+    )
+
+
+@pytest.fixture
+def water_evidence() -> dict[str, Any]:
+    """Evidence with energies that PySCF computed for `_water`."""
+
+    return json.loads(WATER_EVIDENCE.read_text(encoding="utf-8"))
+
+
+def test_stored_pyscf_energies_check_this_package_without_pyscf(
+    water_evidence: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(q0, "run_pyscf", lambda *_, **__: pytest.fail("PySCF was called"))
+    water = _water()
+    fresh = q0.compare(water, solve=True, reuse=water_evidence)
+    assert fresh["within_tolerance"], fresh["differences"]
+    assert fresh["pyscf"] == water_evidence["pyscf"]
+    assert fresh["pyscf_reused_from"] == water_evidence["record_sha256"]
+    q0.verify_evidence(fresh, water)
+
+    # A change of the quantum chemistry code makes only the energies of this package stale.
+    monkeypatch.setattr(q0, "_package_sha256", lambda: "changed code")
+    with pytest.raises(ValueError, match="energies are stale.*--reuse"):
+        q0.verify_evidence(fresh, water)
+    again = q0.compare(water, solve=True, reuse=fresh)
+    q0.verify_evidence(again, water)
+
+
+def test_mismatched_or_edited_evidence_is_refused(
+    record: dict[str, Any], water_evidence: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    water = _water()
+    package = water_evidence["mlx_atomistic"]["package_sha256"]
+    monkeypatch.setattr(q0, "_package_sha256", lambda: package)
+    q0.verify_evidence(water_evidence, water)
+    for refuse in (q0.verify_evidence, lambda e, r: q0.compare(r, solve=True, reuse=e)):
+        with pytest.raises(ValueError, match="another structure"):
+            refuse(water_evidence, record)
+        edited = copy.deepcopy(water_evidence)
+        edited["pyscf"]["total_energy"] += 1e-3
+        with pytest.raises(ValueError, match="edited"):
+            refuse(edited, water)
+        unsolved = q0.seal_record({**water_evidence, "solved": False})
+        with pytest.raises(ValueError, match="no energies"):
+            refuse(unsolved, water)
+    # A new checksum does not hide an energy that no longer fits the stored difference.
+    with pytest.raises(ValueError, match="do not follow"):
+        q0.verify_evidence(q0.seal_record(edited), water)
+
+    with monkeypatch.context() as patch:
+        patch.setitem(q0.TOLERANCES, "total_energy", 1e-3)
+        with pytest.raises(ValueError, match="tolerances changed"):
+            q0.verify_evidence(water_evidence, water)
+        q0._require_reusable_reference(water_evidence, water)
+    monkeypatch.setitem(q0.SOLVER_SETTINGS, "pyscf", {"conv_tol": 1e-6})
+    with pytest.raises(ValueError, match="PySCF energies are stale"):
+        q0.compare(water, solve=True, reuse=water_evidence)
+
+
+def test_command_line_keeps_and_verifies_evidence(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    structure, output = tmp_path / "water.json", tmp_path / "evidence.json"
+    structure.write_text(q0.format_record(_water()), encoding="utf-8")
+    command = ["compare", "--structure", str(structure), "--solve"]
+    command += ["--reuse", str(WATER_EVIDENCE), "--output", str(output)]
+    assert q0.main(command) == 0
+    assert q0.main(["verify", str(output), "--structure", str(structure)]) == 0
+    assert "total_energy" in json.loads(capsys.readouterr().out)
+    with pytest.raises(SystemExit):
+        q0.main(command)
+    assert "never overwritten" in capsys.readouterr().err
 
 
 @pytest.mark.data
@@ -193,20 +301,11 @@ def test_pyscf_agrees_on_the_q0_setup(record: dict[str, Any]) -> None:
 
 
 @pytest.mark.reference
-def test_comparison_route_solves_water_in_both_codes(record: dict[str, Any]) -> None:
-    """Run the SCF part on water. Q0 itself is too large for a routine test."""
-
-    water = {
-        **record,
-        "charge": 0,
-        "expected": {"n_atoms": 3, "n_electrons": 10, "n_ao": 24},
-        "atoms": [
-            {"element": "O", "position_angstrom": [0.0, 0.0, 0.0]},
-            {"element": "H", "position_angstrom": [0.0, 0.757, 0.587]},
-            {"element": "H", "position_angstrom": [0.0, -0.757, 0.587]},
-        ],
-        "cuts": [],
-    }
-    report = q0.compare(q0.seal_record(water), solve=True)
-    assert report["within_tolerance"], report
-    assert len(report["pyscf"]["occupied_energies"]) == 5
+def test_pyscf_still_gives_the_stored_water_energies(water_evidence: dict[str, Any]) -> None:
+    live = q0.compare(_water(), solve=True)
+    assert live["within_tolerance"], live["differences"]
+    stored = water_evidence["pyscf"]
+    assert live["pyscf"]["total_energy"] == pytest.approx(stored["total_energy"], abs=1e-10)
+    np.testing.assert_allclose(
+        live["pyscf"]["occupied_energies"], stored["occupied_energies"], rtol=0.0, atol=1e-8
+    )

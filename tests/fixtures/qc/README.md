@@ -95,7 +95,8 @@ electrons). It holds inputs only and no reference energy. PDB data files are
 - **Frozen core**: 19 orbitals, for later correlated or excited-state
   comparisons. The all-electron RHF energy does not use them.
 
-Compare atom, electron and basis counts and the nuclear repulsion with PySCF:
+Compare the setup with PySCF: counts, charge and spin, atom order and positions,
+every basis function, and the nuclear repulsion.
 
 ```bash
 uv run python scripts/prepare_mvenus_q0_reference.py compare
@@ -108,6 +109,22 @@ been done yet. The solver route is tested on water. Total energies must agree
 within 1e-8 Hartree and occupied orbital energies within 1e-6. Neither code
 checks whether its SCF solution is stable.
 
+Keep the result of a solved comparison, check it later, or run only this package
+against PySCF energies that were stored before:
+
+```bash
+uv run python scripts/prepare_mvenus_q0_reference.py compare --solve --output evidence.json
+uv run python scripts/prepare_mvenus_q0_reference.py verify evidence.json
+uv run python scripts/prepare_mvenus_q0_reference.py compare --solve \
+  --reuse evidence.json --output newer.json
+```
+
+The file holds the energies of both codes, convergence, versions, settings, input
+checksums, and signed and absolute differences in Hartree (`mlx_atomistic` minus
+PySCF). `verify` refuses edited files and files for another structure, method,
+setting or version of the quantum chemistry code. After a code change the PySCF
+energies can still be reused. The checksum finds accidental edits only.
+
 Regenerate the record from the two source files, whose SHA-256 the script checks.
 They are local inputs of the primary checkout, so pass full paths from a managed
 worktree. The opt-in `--run-data` test finds them through
@@ -119,3 +136,11 @@ uv run python scripts/prepare_mvenus_q0_reference.py prepare \
   --clean results/mvenus/inputs/7PNN_clean_anionic.pdb \
   --output tests/fixtures/qc/mvenus_q0_7pnn.json
 ```
+
+## `water_rhf_comparison.json`
+
+Evidence file of the same comparison for a water molecule, with energies from
+PySCF 2.15.1. The default tests reuse these PySCF energies to check this package
+without PySCF. The `mlx_atomistic` values are those of the day it was written, so
+`verify` calls the file stale after any change of the quantum chemistry code. The
+`--run-reference` tests repeat the PySCF run.

@@ -3,9 +3,14 @@
 
 Q0 is the chromophore residue CR2 A66 with one link hydrogen at each peptide cut. ``prepare``
 writes a deterministic structure record. ``compare`` reads it and checks atom, electron and
-basis counts and the nuclear repulsion in both codes. Only ``--solve`` runs the two SCF
-calculations, in vacuum with density-fitted RHF/def2-SVP. PySCF runs in the external
-reference environment through ``scripts/run_ref.py``.
+basis counts, geometry, basis functions and the nuclear repulsion in both codes. Only
+``--solve`` runs the two SCF calculations, in vacuum with density-fitted RHF/def2-SVP. PySCF
+runs in the external reference environment through ``scripts/run_ref.py``.
+
+``compare --solve --output`` keeps the energies of both codes, their differences and all inputs
+in one evidence file. ``compare --solve --reuse`` takes the PySCF energies from such a file and
+runs only this package. ``verify`` refuses a file that was edited or no longer fits the
+structure, the settings or the code.
 
 The 29 residue atoms are deposited coordinates, with hydrogens that the refinement placed at
 ideal bond lengths. The deposited model has a phenol. This script removes its hydrogen to model
@@ -18,6 +23,7 @@ Examples:
         --deposited results/mvenus/inputs/7PNN.pdb \
         --clean results/mvenus/inputs/7PNN_clean_anionic.pdb
     python scripts/prepare_mvenus_q0_reference.py compare
+    python scripts/prepare_mvenus_q0_reference.py verify evidence.json
 """
 
 from __future__ import annotations
@@ -45,10 +51,14 @@ PHENOL_HYDROGEN = "HOH"
 CLEAN_NAMES = {"N1": "N", "C3": "C", "O3": "O", "HA1": "HA11"}
 # PySCF has another Bohr radius built in, so both codes receive positions in Bohr.
 BOHR_TO_ANGSTROM = 0.529177210903
-# Largest accepted RHF differences in Hartree. Water and other small molecules agree within 1e-12
-# in the total energy and 1e-7 in the orbital energies, which depend more on SCF convergence.
-TOTAL_ENERGY_TOL = 1e-8
-ORBITAL_ENERGY_TOL = 1e-6
+EVIDENCE_SCHEMA = "rhf-comparison-evidence-v1"
+# Largest accepted differences in Hartree. Water and other small molecules agree within 1e-12 in
+# the total energy and 1e-7 in the orbital energies, which depend more on SCF convergence.
+TOLERANCES = {"nuclear_repulsion": 1e-9, "total_energy": 1e-8, "occupied_energies": 1e-6}
+SOLVER_SETTINGS = {
+    "mlx_atomistic": {"energy_tol": 1e-11, "density_tol": 1e-9, "grad_tol": 1e-8},
+    "pyscf": {"conv_tol": 1e-11, "conv_tol_grad": 1e-7, "init_guess": "minao"},
+}
 Q0_COUNTS = {"n_atoms": 31, "n_electrons": 136, "n_ao": 326}
 METHOD = {
     "reference": "rhf",
@@ -60,14 +70,17 @@ METHOD = {
 }
 
 
-def _record_sha256(record: dict[str, Any]) -> str:
-    body = {key: value for key, value in record.items() if key != "record_sha256"}
-    text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+def _sha256(content: Any) -> str:
+    text = json.dumps(content, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _record_sha256(record: dict[str, Any]) -> str:
+    return _sha256({key: value for key, value in record.items() if key != "record_sha256"})
+
+
 def seal_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Return the record with the checksum of its content."""
+    """Return the record or evidence with the checksum of its content."""
 
     return {**record, "record_sha256": _record_sha256(record)}
 
@@ -301,9 +314,44 @@ def _geometry(record: dict[str, Any]) -> tuple[list[str], np.ndarray]:
     return [atom["element"] for atom in record["atoms"]], positions / BOHR_TO_ANGSTROM
 
 
-def mlx_values(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
-    """Return counts and nuclear repulsion of this package, and RHF energies with ``solve``."""
+def _setup_sha256(
+    elements: list[str], positions_bohr: np.ndarray, **bases: list[tuple[Any, ...]]
+) -> dict[str, str]:
+    """Return digests of the geometry and basis sets that a code really uses.
 
+    Every row of a basis is ``(atom, angular momentum, exponents, coefficients)``. Atom order is
+    part of all digests. Coefficients agree between the codes to 1e-15, so ten digits are kept.
+    """
+
+    rows = {
+        name: [
+            [int(atom), int(momentum), *([f"{x:.10e}" for x in np.ravel(v)] for v in numbers)]
+            for atom, momentum, *numbers in basis
+        ]
+        for name, basis in bases.items()
+    }
+    geometry = [elements, [[x.hex() for x in row] for row in positions_bohr.tolist()]]
+    return {"geometry_sha256": _sha256(geometry)} | {
+        f"{name}_sha256": _sha256(content) for name, content in rows.items()
+    }
+
+
+def _package_sha256() -> str:
+    """Return a digest of the quantum chemistry code and its basis data."""
+
+    import mlx_atomistic.qc
+
+    folder = Path(mlx_atomistic.qc.__file__).parent
+    files = [path for path in folder.rglob("*") if path.suffix in {".py", ".gz"}]
+    return _sha256(
+        {str(p.relative_to(folder)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    )
+
+
+def mlx_values(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
+    """Return the setup of this package, and RHF energies with ``solve``."""
+
+    from mlx_atomistic import __version__
     from mlx_atomistic.qc.basis import load_basis
     from mlx_atomistic.qc.integrals import build_ri_integrals
     from mlx_atomistic.qc.molecule import MolecularSystem
@@ -315,26 +363,40 @@ def mlx_values(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
     )
     basis = load_basis(system, METHOD["basis"])
     aux = load_basis(system, METHOD["aux_basis"])
+    shells = {
+        name: [(s.atom_index, s.angular_momentum, s.exponents, s.coefficients) for s in b.shells]
+        for name, b in (("basis", basis), ("aux_basis", aux))
+    }
     values: dict[str, Any] = {
+        "version": __version__,
+        "package_sha256": _package_sha256(),
+        "charge": system.charge,
+        "spin": system.spin,
         "n_atoms": system.n_atoms,
         "n_electrons": system.n_electrons,
         "n_ao": basis.n_ao,
         "n_aux": aux.n_ao,
         "spherical": bool(basis.spherical and aux.spherical),
+        **_setup_sha256(list(system.symbols), system.positions_bohr, **shells),
         "nuclear_repulsion": float(system.nuclear_repulsion_energy),
     }
     if solve:
         integrals = build_ri_integrals(system, basis, aux_basis=aux, eri_backend="cpu")
-        config = RHFConfig(energy_tol=1e-11, density_tol=1e-9, grad_tol=1e-8, backend="cpu")
+        config = RHFConfig(**SOLVER_SETTINGS["mlx_atomistic"], backend="cpu")
         result = run_rhf(integrals, config=config)
         values["converged"] = bool(result.converged)
+        values["iterations"] = int(result.iterations)
         values["total_energy"] = float(result.total_energy)
         values["occupied_energies"] = result.orbital_energies[: result.n_occ].tolist()
     return values
 
 
 def pyscf_values(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
-    """Return the same values from PySCF. Runs only in the external reference environment."""
+    """Return the same values from PySCF. Runs only in the external reference environment.
+
+    PySCF gets elements, positions, charge, spin and basis names, and nothing that this package
+    computed.
+    """
 
     import pyscf
     from pyscf import df, gto, scf
@@ -350,21 +412,33 @@ def pyscf_values(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
         verbose=0,
     )
     aux = df.addons.make_auxmol(mol, METHOD["aux_basis"])
+    shells = {
+        name: [
+            (m.bas_atom(i), m.bas_angular(i), m.bas_exp(i), m._libcint_ctr_coeff(i))
+            for i in range(m.nbas)
+        ]
+        for name, m in (("basis", mol), ("aux_basis", aux))
+    }
+    elements = [mol.atom_pure_symbol(i) for i in range(mol.natm)]
     values: dict[str, Any] = {
-        "pyscf_version": pyscf.__version__,
+        "version": pyscf.__version__,
+        "charge": int(mol.charge),
+        "spin": int(mol.spin),
         "n_atoms": mol.natm,
         "n_electrons": int(mol.nelectron),
         "n_ao": int(mol.nao),
         "n_aux": int(aux.nao),
         "spherical": not (mol.cart or aux.cart),
+        **_setup_sha256(elements, mol.atom_coords(unit="Bohr"), **shells),
         "nuclear_repulsion": float(mol.energy_nuc()),
     }
     if solve:
         mean_field = scf.RHF(mol).density_fit(auxbasis=METHOD["aux_basis"])
-        mean_field.conv_tol = 1e-11
-        mean_field.conv_tol_grad = 1e-7
+        for name, value in SOLVER_SETTINGS["pyscf"].items():
+            setattr(mean_field, name, value)
         values["total_energy"] = float(mean_field.kernel())
         values["converged"] = bool(mean_field.converged)
+        values["iterations"] = int(mean_field.cycles)
         n_occ = mol.nelectron // 2
         values["occupied_energies"] = np.sort(mean_field.mo_energy)[:n_occ].tolist()
     return values
@@ -387,54 +461,136 @@ def run_pyscf(record: dict[str, Any], *, solve: bool) -> dict[str, Any]:
 def _require_matching_setup(
     record: dict[str, Any], ours: dict[str, Any], reference: dict[str, Any]
 ) -> None:
-    for name, expected in record["expected"].items():
-        if ours[name] != expected or reference[name] != expected:
-            msg = f"{name}: expected {expected}, got {ours[name]} here and {reference[name]} there"
+    expected = {**record["expected"], "charge": record["charge"], "spin": record["spin"]}
+    for name, value in expected.items():
+        if ours[name] != value or reference[name] != value:
+            msg = f"{name}: expected {value}, got {ours[name]} here and {reference[name]} in PySCF"
             raise ValueError(msg)
-    for name in ("n_aux", "spherical"):
+    for name in ("geometry_sha256", "n_aux", "spherical", "basis_sha256", "aux_basis_sha256"):
         if ours[name] != reference[name]:
             msg = f"{name} differs: {ours[name]} here, {reference[name]} in PySCF"
             raise ValueError(msg)
     error = abs(ours["nuclear_repulsion"] - reference["nuclear_repulsion"])
-    if not error <= 1e-9:
+    if not error <= TOLERANCES["nuclear_repulsion"]:
         msg = f"nuclear repulsion differs by {error:.3e} Ha"
         raise ValueError(msg)
 
 
-def compare(
-    record: dict[str, Any], *, solve: bool = False, tol: float = TOTAL_ENERGY_TOL
-) -> dict[str, Any]:
-    """Compare both codes. The SCF runs only with ``solve`` and after the setup checks passed.
+def _differences(ours: dict[str, Any], reference: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Return signed and absolute differences, of the worst orbital for a list of energies."""
 
-    ``tol`` is the largest accepted difference of the total energies in Hartree. Occupied orbital
-    energies must agree within ``ORBITAL_ENERGY_TOL``.
+    out = {}
+    for name, tolerance in TOLERANCES.items():
+        if name in ours:
+            delta = np.atleast_1d(np.subtract(ours[name], reference[name]))
+            signed = float(delta[np.argmax(np.abs(delta))])
+            out[name] = {
+                "signed": signed,
+                "absolute": abs(signed),
+                "tolerance": tolerance,
+                "within_tolerance": abs(signed) <= tolerance,
+            }
+    return out
+
+
+def _require_reusable_reference(evidence: dict[str, Any], record: dict[str, Any]) -> None:
+    """Refuse evidence whose PySCF energies do not belong to this structure and method."""
+
+    if evidence.get("schema") != EVIDENCE_SCHEMA:
+        msg = f"unsupported evidence schema {evidence.get('schema')!r}"
+        raise ValueError(msg)
+    if evidence.get("record_sha256") != _record_sha256(evidence):
+        msg = "the checksum does not match the evidence, so it was edited"
+        raise ValueError(msg)
+    if evidence["structure"]["record_sha256"] != record["record_sha256"]:
+        msg = "the evidence belongs to another structure record"
+        raise ValueError(msg)
+    settings = evidence["solver_settings"]["pyscf"]
+    if evidence["method"] != METHOD or settings != SOLVER_SETTINGS["pyscf"]:
+        msg = "the PySCF energies are stale, the method or the PySCF settings changed"
+        raise ValueError(msg)
+    if not evidence["solved"]:
+        msg = "the evidence has no energies, run compare with --solve"
+        raise ValueError(msg)
+
+
+def _require_converged(ours: dict[str, Any], reference: dict[str, Any]) -> None:
+    for name, values in (("mlx_atomistic", ours), ("PySCF", reference)):
+        if not values["converged"]:
+            msg = f"the {name} RHF did not converge"
+            raise RuntimeError(msg)
+
+
+def compare(
+    record: dict[str, Any], *, solve: bool = False, reuse: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Compare both codes and return sealed evidence.
+
+    The SCF runs only with ``solve`` and after the setup checks passed. ``reuse`` is earlier
+    evidence whose PySCF values replace a new PySCF run.
     """
 
     validate_record(record)
+    if reuse is not None:
+        _require_reusable_reference(reuse, record)
     ours = mlx_values(record, solve=False)
-    reference = run_pyscf(record, solve=False)
+    reference = run_pyscf(record, solve=False) if reuse is None else reuse["pyscf"]
     _require_matching_setup(record, ours, reference)
-    report: dict[str, Any] = {
-        "record_sha256": record["record_sha256"],
-        "solved": solve,
-        "ri_tensor_bytes": 8 * ours["n_aux"] * ours["n_ao"] ** 2,
-    }
     if solve:
-        reference = run_pyscf(record, solve=True)
+        if reuse is None:
+            reference = run_pyscf(record, solve=True)
         ours = mlx_values(record, solve=True)
-        for name, values in (("mlx_atomistic", ours), ("PySCF", reference)):
-            if not values["converged"]:
-                msg = f"the {name} RHF did not converge"
-                raise RuntimeError(msg)
-        occupied = np.subtract(ours["occupied_energies"], reference["occupied_energies"])
-        report["total_energy_error"] = abs(ours["total_energy"] - reference["total_energy"])
-        report["occupied_energy_error"] = float(np.max(np.abs(occupied)))
-        report["within_tolerance"] = (
-            report["total_energy_error"] <= tol
-            and report["occupied_energy_error"] <= ORBITAL_ENERGY_TOL
+        _require_converged(ours, reference)
+    differences = _differences(ours, reference)
+    return seal_record(
+        {
+            "schema": EVIDENCE_SCHEMA,
+            "structure": {
+                name: record[name] for name in ("record_sha256", "source", "charge", "spin")
+            },
+            "method": METHOD,
+            "solver_settings": SOLVER_SETTINGS,
+            "tolerances": TOLERANCES,
+            "units": {"energies": "hartree", "differences": "hartree, mlx_atomistic minus pyscf"},
+            "solved": solve,
+            "within_tolerance": all(d["within_tolerance"] for d in differences.values()),
+            "differences": differences,
+            "pyscf_reused_from": None if reuse is None else reuse["record_sha256"],
+            "mlx_atomistic": ours,
+            "pyscf": reference,
+        }
+    )
+
+
+def verify_evidence(evidence: dict[str, Any], record: dict[str, Any]) -> None:
+    """Refuse evidence that was edited, belongs to other inputs, or is out of date.
+
+    This runs no SCF. It checks the stored energies against each other, and the setup against
+    this package. After a change of the quantum chemistry code only the PySCF energies are still
+    valid, and ``compare`` can reuse them.
+    """
+
+    validate_record(record)
+    _require_reusable_reference(evidence, record)
+    if evidence["solver_settings"] != SOLVER_SETTINGS or evidence["tolerances"] != TOLERANCES:
+        msg = "the evidence is stale, the solver settings or tolerances changed"
+        raise ValueError(msg)
+    stored = evidence["mlx_atomistic"]
+    _require_matching_setup(record, stored, evidence["pyscf"])
+    _require_converged(stored, evidence["pyscf"])
+    differences = _differences(stored, evidence["pyscf"])
+    within = all(d["within_tolerance"] for d in differences.values())
+    if evidence["differences"] != differences or evidence["within_tolerance"] != within:
+        msg = "the stored differences do not follow from the stored energies"
+        raise ValueError(msg)
+    current = mlx_values(record, solve=False)
+    _require_matching_setup(record, current, evidence["pyscf"])
+    if stored["package_sha256"] != current["package_sha256"]:
+        msg = (
+            "the mlx_atomistic energies are stale, because the quantum chemistry code changed. "
+            "Run compare --solve --reuse with this file"
         )
-        report["tolerances"] = {"total_energy": tol, "occupied_energies": ORBITAL_ENERGY_TOL}
-    return {**report, "mlx_atomistic": ours, "pyscf": reference}
+        raise ValueError(msg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -449,7 +605,11 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("compare", help="check the setup in both codes")
     check.add_argument("--structure", type=Path, default=DEFAULT_RECORD)
     check.add_argument("--solve", action="store_true", help="also run both SCF calculations")
-    check.add_argument("--tol", type=float, default=TOTAL_ENERGY_TOL, help="total energy, Hartree")
+    check.add_argument("--reuse", type=Path, help="take the PySCF values from this evidence")
+    check.add_argument("--output", type=Path, help="write new evidence here, default is stdout")
+    audit = commands.add_parser("verify", help="check an evidence file without running an SCF")
+    audit.add_argument("evidence", type=Path)
+    audit.add_argument("--structure", type=Path, default=DEFAULT_RECORD)
     worker = commands.add_parser("pyscf-worker", help="internal, reads a record from stdin")
     worker.add_argument("--solve", action="store_true")
     args = parser.parse_args(argv)
@@ -467,9 +627,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(pyscf_values(record, solve=args.solve)))
         return 0
     record = json.loads(args.structure.read_text(encoding="utf-8"))
-    report = compare(record, solve=args.solve, tol=args.tol)
-    print(json.dumps(report, indent=2))
-    return 0 if report.get("within_tolerance", True) else 1
+    if args.command == "verify":
+        evidence = json.loads(args.evidence.read_text(encoding="utf-8"))
+        verify_evidence(evidence, record)
+        print(json.dumps(evidence["differences"], indent=2))
+        return 0 if evidence["within_tolerance"] else 1
+    if args.output is not None and args.output.exists():
+        parser.error(f"{args.output} exists, and evidence is never overwritten")
+    reuse = None if args.reuse is None else json.loads(args.reuse.read_text(encoding="utf-8"))
+    evidence = compare(record, solve=args.solve, reuse=reuse)
+    text = json.dumps(evidence, indent=2) + "\n"
+    if args.output is None:
+        sys.stdout.write(text)
+    else:
+        with args.output.open("x", encoding="utf-8") as file:
+            file.write(text)
+    return 0 if evidence["within_tolerance"] else 1
 
 
 if __name__ == "__main__":

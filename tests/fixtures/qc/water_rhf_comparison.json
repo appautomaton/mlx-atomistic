@@ -1,0 +1,113 @@
+{
+  "schema": "rhf-comparison-evidence-v1",
+  "structure": {
+    "record_sha256": "598bffa1f8ac11adba5d2e0c164d336b7ac5d3cc457a5128797f02be6263dc0f",
+    "source": {
+      "name": "water test geometry, not from 7PNN"
+    },
+    "charge": 0,
+    "spin": 0
+  },
+  "method": {
+    "reference": "rhf",
+    "coulomb_exchange": "density_fitted",
+    "basis": "def2-svp",
+    "aux_basis": "def2-svp-jkfit",
+    "spherical": true,
+    "embedding": "none"
+  },
+  "solver_settings": {
+    "mlx_atomistic": {
+      "energy_tol": 1e-11,
+      "density_tol": 1e-09,
+      "grad_tol": 1e-08
+    },
+    "pyscf": {
+      "conv_tol": 1e-11,
+      "conv_tol_grad": 1e-07,
+      "init_guess": "minao"
+    }
+  },
+  "tolerances": {
+    "nuclear_repulsion": 1e-09,
+    "total_energy": 1e-08,
+    "occupied_energies": 1e-06
+  },
+  "units": {
+    "energies": "hartree",
+    "differences": "hartree, mlx_atomistic minus pyscf"
+  },
+  "solved": true,
+  "within_tolerance": true,
+  "differences": {
+    "nuclear_repulsion": {
+      "signed": 1.7763568394002505e-15,
+      "absolute": 1.7763568394002505e-15,
+      "tolerance": 1e-09,
+      "within_tolerance": true
+    },
+    "total_energy": {
+      "signed": 8.526512829121202e-14,
+      "absolute": 8.526512829121202e-14,
+      "tolerance": 1e-08,
+      "within_tolerance": true
+    },
+    "occupied_energies": {
+      "signed": -2.974025470336983e-09,
+      "absolute": 2.974025470336983e-09,
+      "tolerance": 1e-06,
+      "within_tolerance": true
+    }
+  },
+  "pyscf_reused_from": null,
+  "mlx_atomistic": {
+    "version": "0.0.1",
+    "package_sha256": "8a1d4d521bcfd9c1872081eadcb2ff228d3ae6236bdd3043aeece0c4ddf5cdc1",
+    "charge": 0,
+    "spin": 0,
+    "n_atoms": 3,
+    "n_electrons": 10,
+    "n_ao": 24,
+    "n_aux": 113,
+    "spherical": true,
+    "geometry_sha256": "71aa333ec0b2ab39eb9530b223bcb7041af9bae01f0ed1d617ebd3bf2ac12efe",
+    "basis_sha256": "baeeebd68616281547179b451bbd0bca0e477523daefb3c4e0edbcaabdcbc940",
+    "aux_basis_sha256": "aa3fbe9cd1ea8668cb59dc0ce3929a2f06f56f9011b700798a3abc5bf0d6add6",
+    "nuclear_repulsion": 9.188258417450937,
+    "converged": true,
+    "iterations": 15,
+    "total_energy": -75.96091927371619,
+    "occupied_energies": [
+      -20.54589135233239,
+      -1.318651611972454,
+      -0.7031054522174403,
+      -0.5682514809135544,
+      -0.4980656639579797
+    ]
+  },
+  "pyscf": {
+    "version": "2.15.1",
+    "charge": 0,
+    "spin": 0,
+    "n_atoms": 3,
+    "n_electrons": 10,
+    "n_ao": 24,
+    "n_aux": 113,
+    "spherical": true,
+    "geometry_sha256": "71aa333ec0b2ab39eb9530b223bcb7041af9bae01f0ed1d617ebd3bf2ac12efe",
+    "basis_sha256": "baeeebd68616281547179b451bbd0bca0e477523daefb3c4e0edbcaabdcbc940",
+    "aux_basis_sha256": "aa3fbe9cd1ea8668cb59dc0ce3929a2f06f56f9011b700798a3abc5bf0d6add6",
+    "nuclear_repulsion": 9.188258417450935,
+    "total_energy": -75.96091927371627,
+    "converged": true,
+    "iterations": 10,
+    "occupied_energies": [
+      -20.545891354553596,
+      -1.3186516109331627,
+      -0.7031054538978507,
+      -0.5682514779395289,
+      -0.4980656654037201
+    ]
+  },
+  "record_sha256": "f75c71c263b7273cadb1cf3e6b55092bf5fe146bf145b62ca21e1384aee776e6"
+}
