@@ -119,11 +119,14 @@ uv run python scripts/prepare_mvenus_q0_reference.py compare --solve \
   --reuse evidence.json --output newer.json
 ```
 
-The file holds the energies of both codes, convergence, versions, settings, input
-checksums, and signed and absolute differences in Hartree (`mlx_atomistic` minus
-PySCF). `verify` refuses edited files and files for another structure, method,
-setting or version of the quantum chemistry code. After a code change the PySCF
-energies can still be reused. The checksum finds accidental edits only.
+The file holds the structure, the energies of both codes, convergence, versions,
+settings, and signed and absolute differences in Hartree (`mlx_atomistic` minus
+PySCF). `verify` refuses incomplete or edited files and files for another
+structure, method, setting or version of the code in `mlx_atomistic/qc`. PySCF
+energies stay reusable while the atoms, charge, spin, basis sets and PySCF
+settings are the same, also after a code change. Exit code 1 means that the codes
+disagree, and 2 that something was refused. The checksum finds accidental edits
+only, and a new NumPy or SciPy version does not make a file stale.
 
 Regenerate the record from the two source files, whose SHA-256 the script checks.
 They are local inputs of the primary checkout, so pass full paths from a managed
@@ -142,5 +145,5 @@ uv run python scripts/prepare_mvenus_q0_reference.py prepare \
 Evidence file of the same comparison for a water molecule, with energies from
 PySCF 2.15.1. The default tests reuse these PySCF energies to check this package
 without PySCF. The `mlx_atomistic` values are those of the day it was written, so
-`verify` calls the file stale after any change of the quantum chemistry code. The
-`--run-reference` tests repeat the PySCF run.
+`verify --structure` with the file itself calls it stale after any change of the
+quantum chemistry code. The `--run-reference` tests repeat the PySCF run.
