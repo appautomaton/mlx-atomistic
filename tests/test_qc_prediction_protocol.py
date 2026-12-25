@@ -934,3 +934,220 @@ def test_protocol_tamper_edges_budget_failure_and_sweep_guards():
             holdout_secondary_w_cm2=500.0,
             observed_holdout_oadf_photons=oadf_4.net_delayed_photons,
         )
+
+
+def test_cross_section_precision_and_hardening_invariants():
+    inputs = _sample_protocol_inputs()
+    rates = _mvenus_parent_rates()
+
+    # Optical cross sections (1e-17 cm^2) must not be masked by an absolute tolerance.
+    sigma_entry = RateParameterEntry(
+        name="sigma_t1_tn_cm2",
+        value=rates.sigma_t1_tn_cm2,
+        unit="cm^2",
+        origin="assumed",
+        uncertainty_bounds=(1.0e-17, 1.0e-15),
+    )
+    sigma_inputs = replace(inputs, rate_parameters=(*inputs.rate_parameters, sigma_entry))
+    frozen_sigma = freeze_prediction_protocol(sigma_inputs)
+
+    for tampered_sigma in (5.0e-16, 0.0):
+        tampered_rates = replace(rates, sigma_t1_tn_cm2=tampered_sigma)
+        with pytest.raises(ProtocolInvalidatedError, match="sigma_t1_tn_cm2"):
+            evaluate_frozen_oadf_holdout(
+                frozen_sigma,
+                sigma_inputs,
+                tampered_rates,
+                prep_primary_intensity_w_cm2=2.0e4,
+                holdout_secondary_intensity_w_cm2=500.0,
+            )
+        with pytest.raises(ValueError, match="sigma_t1_tn_cm2"):
+            sweep_assumed_rate_uncertainty(
+                tampered_rates,
+                [sigma_entry],
+                lambda r: r.sigma_t1_tn_cm2,
+            )
+
+    # Exact zero matches exact zero cleanly under abs_tol=0.0.
+    zero_entry = RateParameterEntry(
+        name="k_tn_to_s0",
+        value=0.0,
+        unit="s^-1",
+        origin="assumed",
+        uncertainty_bounds=(0.0, 2.0e9),
+    )
+    zero_sweep = sweep_assumed_rate_uncertainty(
+        replace(rates, k_tn_to_s0=0.0),
+        [zero_entry],
+        lambda r: r.tn_depletion_yield,
+        n_grid=3,
+    )
+    assert zero_sweep.per_parameter_spans[0].low_bound == 0.0
+
+    # ProtocolInputs.from_components preserves strict validation without pre-casting.
+    shell = select_embedding_shell(
+        PointChargeField(np.array([[0.0, 0.0, 4.0]]), np.array([-0.5])),
+        anchors_bohr=inputs.geometry_positions_bohr,
+        group_ids=[0],
+        cutoff_bohr=10.0,
+    )
+    tracking = match_excited_states(np.eye(3), np.eye(3))
+    with pytest.raises(ValueError, match="booleans"):
+        ProtocolInputs.from_components(
+            construct_id=inputs.construct_id,
+            geometry_positions_bohr=inputs.geometry_positions_bohr,
+            atomic_numbers=(True, 6, 7, 8),  # type: ignore[arg-type]
+            embedding_shell=shell,
+            state_tracking=tracking,
+            electronic_method=inputs.electronic_method,
+            orbital_basis=inputs.orbital_basis,
+            aux_basis=inputs.aux_basis,
+            primary_wavelength_nm=inputs.primary_wavelength_nm,
+            secondary_wavelength_nm=inputs.secondary_wavelength_nm,
+            oadf_gate_windows_s=inputs.oadf_gate_windows_s,
+            calibration_secondary_intensities_w_cm2=inputs.calibration_secondary_intensities_w_cm2,
+            safire_frequencies_hz=inputs.safire_frequencies_hz,
+            rate_parameters=inputs.rate_parameters,
+            error_budgets=inputs.error_budgets,
+        )
+    with pytest.raises(ValueError, match="real numeric"):
+        ProtocolInputs.from_components(
+            construct_id=inputs.construct_id,
+            geometry_positions_bohr=inputs.geometry_positions_bohr,
+            atomic_numbers=inputs.atomic_numbers,
+            embedding_shell=shell,
+            state_tracking=tracking,
+            electronic_method=inputs.electronic_method,
+            orbital_basis=inputs.orbital_basis,
+            aux_basis=inputs.aux_basis,
+            primary_wavelength_nm=inputs.primary_wavelength_nm,
+            secondary_wavelength_nm=inputs.secondary_wavelength_nm,
+            oadf_gate_windows_s=inputs.oadf_gate_windows_s,
+            calibration_secondary_intensities_w_cm2=("200", "400", "600"),  # type: ignore[arg-type]
+            safire_frequencies_hz=inputs.safire_frequencies_hz,
+            rate_parameters=inputs.rate_parameters,
+            error_budgets=inputs.error_budgets,
+        )
+
+    # Int64 overflow is rejected at ProtocolInputs construction before SHA-256 hashing.
+    with pytest.raises(ValueError, match="selected_mm_indices"):
+        replace(inputs, selected_mm_indices=(2**63,))
+
+    # Bare str is rejected on FrozenPredictionProtocol.assumed_or_fitted_parameters.
+    with pytest.raises(ValueError, match="not str or bytes"):
+        replace(frozen_sigma, assumed_or_fitted_parameters="k_risc")  # type: ignore[arg-type]
+
+    # Oversized corner sweeps fail fast before invoking observable_fn.
+    call_count = 0
+
+    def _counting_observable(r: PhotophysicalRates) -> float:
+        nonlocal call_count
+        call_count += 1
+        return r.risc_efficiency
+
+    with pytest.raises(ValueError, match="max_joint_corners"):
+        sweep_assumed_rate_uncertainty(
+            rates,
+            [
+                RateParameterEntry(
+                    name="k_risc",
+                    value=rates.k_risc,
+                    unit="s^-1",
+                    origin="assumed",
+                    uncertainty_bounds=(2.0e9, 1.6e10),
+                ),
+                RateParameterEntry(
+                    name="k_tn_to_s0",
+                    value=rates.k_tn_to_s0,
+                    unit="s^-1",
+                    origin="assumed",
+                    uncertainty_bounds=(0.0, 8.0e9),
+                ),
+            ],
+            _counting_observable,
+            max_joint_corners=2,
+        )
+    assert call_count == 0
+
+    # Phase-wrap invariance, wavelength mismatch guard, and exact tie flagging at thresh=0.
+    freqs = np.geomspace(1.0, 1.0e5, 8, dtype=np.float64)
+    gates = _default_oadf_gates()
+    rates_5 = _mvenus_h148s_rates()
+    safire_5 = simulate_safire_frequency_response(
+        rates_5,
+        primary_intensity_w_cm2=2.0e4,
+        secondary_high_w_cm2=2.0e3,
+        frequencies_hz=freqs,
+    )
+    oadf_5 = simulate_oadf_gate(
+        rates_5,
+        gate_windows_s=gates,
+        prep_primary_intensity_w_cm2=2.0e4,
+        secondary_intensity_w_cm2=500.0,
+    )
+    hyp_4 = MechanismHypothesis("h4", rates, 4, ("epr",))
+    hyp_5a = MechanismHypothesis("h5_iso", rates_5, 9, ("ir_torsion",))
+    hyp_5b = MechanismHypothesis("h5_prot", rates_5, 9, ("ph_band",))
+
+    base_cmp = compare_dark_state_mechanisms(
+        [hyp_4, hyp_5a, hyp_5b],
+        primary_intensity_w_cm2=2.0e4,
+        safire_frequencies_hz=freqs,
+        observed_safire_depths=safire_5.modulation_depths,
+        observed_safire_phases_rad=safire_5.phase_lags_rad,
+        secondary_high_w_cm2=2.0e3,
+        holdout_oadf_windows_s=gates,
+        holdout_secondary_w_cm2=500.0,
+        observed_holdout_oadf_photons=oadf_5.net_delayed_photons,
+        delta_bic_threshold=0.0,
+    )
+    assert "h5_prot" in base_cmp.indistinguishable_hypotheses
+
+    for shift in (2.0 * math.pi, -2.0 * math.pi):
+        wrapped_cmp = compare_dark_state_mechanisms(
+            [hyp_4, hyp_5a, hyp_5b],
+            primary_intensity_w_cm2=2.0e4,
+            safire_frequencies_hz=freqs,
+            observed_safire_depths=safire_5.modulation_depths,
+            observed_safire_phases_rad=safire_5.phase_lags_rad + shift,
+            secondary_high_w_cm2=2.0e3,
+            holdout_oadf_windows_s=gates,
+            holdout_secondary_w_cm2=500.0,
+            observed_holdout_oadf_photons=oadf_5.net_delayed_photons,
+            delta_bic_threshold=0.0,
+        )
+        assert wrapped_cmp.selected_mechanism == base_cmp.selected_mechanism
+        assert wrapped_cmp.scores_by_name["h4"].safire_phase_sse == pytest.approx(
+            base_cmp.scores_by_name["h4"].safire_phase_sse,
+            rel=1e-12,
+            abs=1e-15,
+        )
+        assert wrapped_cmp.scores_by_name["h4"].bic == pytest.approx(
+            base_cmp.scores_by_name["h4"].bic,
+            rel=1e-12,
+            abs=1e-12,
+        )
+        assert wrapped_cmp.delta_bic_four_vs_five == pytest.approx(
+            base_cmp.delta_bic_four_vs_five,
+            rel=1e-12,
+            abs=1e-12,
+        )
+
+    hyp_wrong_wl = MechanismHypothesis(
+        "h4_wrong_wl",
+        replace(rates, secondary_wavelength_nm=800.0),
+        4,
+        ("epr",),
+    )
+    with pytest.raises(ValueError, match="laser wavelengths"):
+        compare_dark_state_mechanisms(
+            [hyp_4, hyp_wrong_wl],
+            primary_intensity_w_cm2=2.0e4,
+            safire_frequencies_hz=freqs,
+            observed_safire_depths=safire_5.modulation_depths,
+            observed_safire_phases_rad=safire_5.phase_lags_rad,
+            secondary_high_w_cm2=2.0e3,
+            holdout_oadf_windows_s=gates,
+            holdout_secondary_w_cm2=500.0,
+            observed_holdout_oadf_photons=oadf_5.net_delayed_photons,
+        )

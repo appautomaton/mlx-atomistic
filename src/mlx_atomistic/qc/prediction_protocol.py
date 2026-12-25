@@ -115,6 +115,7 @@ _PHOTOPHYSICAL_RATE_FLOAT_FIELDS: frozenset[str] = frozenset(
 
 _HOLDOUT_LEAKAGE_REL_TOL: float = 1e-9
 _GATE_WIDTH_REL_TOL: float = 1e-9
+_INT64_MAX: int = int(np.iinfo(np.int64).max)
 
 
 class ProtocolInvalidatedError(RuntimeError):
@@ -184,6 +185,9 @@ def _as_int_tuple(
             raise ValueError(msg) from exc
         if iv < min_value:
             msg = f"{name} entries must be >= {min_value}, got {iv}"
+            raise ValueError(msg)
+        if iv > _INT64_MAX:
+            msg = f"{name} entries must be <= {_INT64_MAX}, got {iv}"
             raise ValueError(msg)
         if require_unique:
             if iv in seen:
@@ -711,23 +715,23 @@ class ProtocolInputs:
             raise ProtocolInvalidatedError(msg)
         return cls(
             construct_id=construct_id,
-            geometry_positions_bohr=np.asarray(geometry_positions_bohr, dtype=np.float64),
-            atomic_numbers=tuple(int(z) for z in atomic_numbers),
+            geometry_positions_bohr=geometry_positions_bohr,  # type: ignore[arg-type]
+            atomic_numbers=atomic_numbers,  # type: ignore[arg-type]
             selected_mm_indices=embedding_shell.selected_indices,
             mm_net_charge=embedding_shell.net_charge,
-            state_assignment_map=tuple(int(i) for i in state_tracking.reference_to_target),
+            state_assignment_map=state_tracking.reference_to_target,  # type: ignore[arg-type]
             min_state_overlap=state_tracking.min_assigned_overlap,
             electronic_method=electronic_method,
             orbital_basis=orbital_basis,
             aux_basis=aux_basis,
             primary_wavelength_nm=primary_wavelength_nm,
             secondary_wavelength_nm=secondary_wavelength_nm,
-            oadf_gate_windows_s=np.asarray(oadf_gate_windows_s, dtype=np.float64),
-            calibration_secondary_intensities_w_cm2=tuple(
-                float(v) for v in calibration_secondary_intensities_w_cm2
+            oadf_gate_windows_s=oadf_gate_windows_s,  # type: ignore[arg-type]
+            calibration_secondary_intensities_w_cm2=(
+                calibration_secondary_intensities_w_cm2  # type: ignore[arg-type]
             ),
-            safire_frequencies_hz=tuple(float(v) for v in safire_frequencies_hz),
-            rate_parameters=tuple(rate_parameters),
+            safire_frequencies_hz=safire_frequencies_hz,  # type: ignore[arg-type]
+            rate_parameters=rate_parameters,  # type: ignore[arg-type]
             error_budgets=error_budgets,
         )
 
@@ -929,6 +933,12 @@ class FrozenPredictionProtocol:
                 raise ValueError(msg)
             origins_copy[clean_k] = v  # type: ignore[assignment]
         object.__setattr__(self, "parameter_origins", MappingProxyType(origins_copy))
+        if isinstance(self.assumed_or_fitted_parameters, (str, bytes)):
+            msg = (
+                "assumed_or_fitted_parameters must be a sequence of parameter names, "
+                "not str or bytes"
+            )
+            raise ValueError(msg)
         object.__setattr__(
             self,
             "assumed_or_fitted_parameters",
@@ -1316,7 +1326,7 @@ def evaluate_frozen_oadf_holdout(
                 live_rate_val,
                 entry.value,
                 rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
-                abs_tol=1e-15,
+                abs_tol=0.0,
             ):
                 msg = (
                     f"PhotophysicalRates.{entry.name} ({live_rate_val!r}) does not match "
@@ -1636,7 +1646,7 @@ def sweep_assumed_rate_uncertainty(
                     rate_val,
                     entry.value,
                     rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
-                    abs_tol=1e-15,
+                    abs_tol=0.0,
                 ):
                     msg = (
                         f"Nominal PhotophysicalRates.{entry.name} ({rate_val!r}) does not "
@@ -1644,6 +1654,21 @@ def sweep_assumed_rate_uncertainty(
                     )
                     raise ValueError(msg)
                 swept.append(entry)
+
+    corner_choices: list[tuple[float, ...]] = []
+    n_corners = 1
+    for entry in swept:
+        assert entry.uncertainty_bounds is not None
+        low, high = entry.uncertainty_bounds
+        opts = (low,) if low == high else (low, high)
+        corner_choices.append(opts)
+        n_corners *= len(opts)
+        if n_corners > corner_cap:
+            msg = (
+                f"Joint uncertainty corner count ({n_corners}) exceeds "
+                f"max_joint_corners ({corner_cap})"
+            )
+            raise ValueError(msg)
 
     nominal_obs = _require_real_float(observable_fn(rates), "observable_fn(rates)")
     nominal_swept_map = {entry.name: entry.value for entry in swept}
@@ -1695,21 +1720,6 @@ def sweep_assumed_rate_uncertainty(
                 span=max_obs - min_obs,
             )
         )
-
-    corner_choices: list[tuple[float, ...]] = []
-    n_corners = 1
-    for entry in swept:
-        assert entry.uncertainty_bounds is not None
-        low, high = entry.uncertainty_bounds
-        opts = (low,) if low == high else (low, high)
-        corner_choices.append(opts)
-        n_corners *= len(opts)
-        if n_corners > corner_cap:
-            msg = (
-                f"Joint uncertainty corner count ({n_corners}) exceeds "
-                f"max_joint_corners ({corner_cap})"
-            )
-            raise ValueError(msg)
 
     if swept:
         swept_names = [entry.name for entry in swept]
@@ -1954,8 +1964,8 @@ def compare_dark_state_mechanisms(
         indistinguishable competitors, and full per-hypothesis scores.
 
     Raises:
-        ValueError: If hypotheses, observed arrays, intensities, windows, or
-            thresholds fail validation.
+        ValueError: If hypotheses, observed arrays, intensities, windows,
+            wavelengths across hypotheses, or thresholds fail validation.
     """
 
     if isinstance(hypotheses, (str, bytes)):
@@ -1966,6 +1976,8 @@ def compare_dark_state_mechanisms(
         msg = "hypotheses must contain at least one MechanismHypothesis"
         raise ValueError(msg)
     seen_names: set[str] = set()
+    ref_primary_wl: float | None = None
+    ref_secondary_wl: float | None = None
     for hyp in hyp_list:
         if not isinstance(hyp, MechanismHypothesis):
             msg = (
@@ -1977,6 +1989,29 @@ def compare_dark_state_mechanisms(
             msg = f"Duplicate MechanismHypothesis name {hyp.name!r}"
             raise ValueError(msg)
         seen_names.add(hyp.name)
+        if ref_primary_wl is None:
+            ref_primary_wl = hyp.rates.primary_wavelength_nm
+            ref_secondary_wl = hyp.rates.secondary_wavelength_nm
+        else:
+            assert ref_secondary_wl is not None
+            if not math.isclose(
+                hyp.rates.primary_wavelength_nm,
+                ref_primary_wl,
+                rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
+                abs_tol=0.0,
+            ) or not math.isclose(
+                hyp.rates.secondary_wavelength_nm,
+                ref_secondary_wl,
+                rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
+                abs_tol=0.0,
+            ):
+                msg = (
+                    f"MechanismHypothesis {hyp.name!r} laser wavelengths "
+                    f"({hyp.rates.primary_wavelength_nm:g}/"
+                    f"{hyp.rates.secondary_wavelength_nm:g} nm) do not match "
+                    f"reference wavelengths ({ref_primary_wl:g}/{ref_secondary_wl:g} nm)"
+                )
+                raise ValueError(msg)
 
     i1 = _require_nonneg_float(primary_intensity_w_cm2, "primary_intensity_w_cm2")
     i2_high = _require_nonneg_float(secondary_high_w_cm2, "secondary_high_w_cm2")
@@ -2014,8 +2049,9 @@ def compare_dark_state_mechanisms(
 
     # Hypothesis-independent RMS scales put depth, phase, and photon counts on a
     # common dimensionless likelihood scale without favoring any candidate.
+    obs_phases_wrapped = np.arctan2(np.sin(obs_phases), np.cos(obs_phases))
     depth_scale = max(float(np.sqrt(np.mean(np.square(obs_depths)))), 1e-12)
-    phase_scale = max(float(np.sqrt(np.mean(np.square(obs_phases)))), 1e-12)
+    phase_scale = max(float(np.sqrt(np.mean(np.square(obs_phases_wrapped)))), 1e-12)
     oadf_scale = max(float(np.sqrt(np.mean(np.square(obs_oadf)))), 1e-12)
     obs_oadf_norm = float(np.linalg.norm(obs_oadf))
 
@@ -2045,7 +2081,7 @@ def compare_dark_state_mechanisms(
             safire_res.modulation_depths,
             0.0,
         )
-        raw_phase_diff = safire_res.phase_lags_rad - obs_phases
+        raw_phase_diff = safire_res.phase_lags_rad - obs_phases_wrapped
         wrapped_phase_diff = np.where(
             np.isfinite(safire_res.phase_lags_rad),
             np.arctan2(np.sin(raw_phase_diff), np.cos(raw_phase_diff)),
@@ -2126,7 +2162,8 @@ def compare_dark_state_mechanisms(
     indistinguishable = tuple(
         s.name
         for s in ordered_scores
-        if s.name != selected.name and abs(s.bic - selected.bic) < bic_thresh
+        if s.name != selected.name
+        and (s.bic == selected.bic or abs(s.bic - selected.bic) < bic_thresh)
     )
 
     return MechanismComparisonResult(
