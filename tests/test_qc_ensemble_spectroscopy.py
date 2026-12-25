@@ -7,6 +7,7 @@ import inspect
 import math
 import os
 import re
+import tracemalloc
 
 import mlx.core as mx
 import numpy as np
@@ -139,13 +140,22 @@ def test_statistical_inefficiency_ar1_trend_and_edge_cases() -> None:
 
     g_uncorr = estimate_statistical_inefficiency(_generate_ar1(2000, 0.0, seed=101))
     g_mid = estimate_statistical_inefficiency(_generate_ar1(2000, 0.5, seed=202))
-    g_corr = estimate_statistical_inefficiency(_generate_ar1(2000, 0.8, seed=303))
+    ar1_corr = _generate_ar1(2000, 0.8, seed=303)
+    g_corr = estimate_statistical_inefficiency(ar1_corr)
 
     assert 1.0 <= g_uncorr < 1.5
     assert g_uncorr < g_mid < g_corr
     assert g_corr > 4.0
     # Analytic AR(1) limit: (1 + 0.8) / (1 - 0.8) = 9.0.
     assert abs(g_corr - 9.0) < 3.0
+
+    # Rescaling prevents float64 underflow/overflow at extreme observable scales.
+    assert estimate_statistical_inefficiency(ar1_corr * 1e-200) == pytest.approx(
+        g_corr, rel=1e-12
+    )
+    assert estimate_statistical_inefficiency(ar1_corr * 1e200) == pytest.approx(
+        g_corr, rel=1e-12
+    )
 
 
 def test_multi_replica_decorrelation_burn_in_boundaries_and_weights() -> None:
@@ -355,6 +365,63 @@ def test_weighted_kabsch_medoid_clustering_conservation_and_rigid_invariance(
         res_core_pert.cluster_weights, res_core_ref.cluster_weights, rtol=1e-14
     )
 
+    # Kabsch alignment rejects improper reflections (det < 0): chiral enantiomers stay distinct.
+    chiral_tet = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.6, 0.0, 0.0],
+            [0.3, 2.1, 0.0],
+            [0.4, 0.5, 2.7],
+        ],
+        dtype=np.float64,
+    )
+    chiral_mirror = chiral_tet * np.array([1.0, 1.0, -1.0], dtype=np.float64)
+    rot_proper = _rotation_matrix((1.0, 2.0, -1.0), 1.1)
+    chiral_rotated = chiral_tet @ rot_proper.T + np.array([3.0, -4.0, 5.0])
+
+    res_proper = cluster_weighted_conformers(
+        np.stack([chiral_tet, chiral_rotated], axis=0),
+        [1.0, 1.0],
+        n_clusters=1,
+    )
+    assert res_proper.within_cluster_rmsd_angstrom[0] < 1e-13
+
+    res_mirror = cluster_weighted_conformers(
+        np.stack([chiral_tet, chiral_mirror], axis=0),
+        [1.0, 1.0],
+        n_clusters=1,
+    )
+    assert res_mirror.within_cluster_rmsd_angstrom[0] > 0.3
+    assert float(np.max(res_mirror.frame_to_medoid_rmsd_angstrom)) > 0.5
+
+
+def test_cluster_streaming_assignment_stays_within_scratch_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify streaming assignment stays within cap when n_frames * k_clusters exceeds it."""
+
+    rng = np.random.default_rng(77)
+    n_frames = 240
+    n_clusters = 96
+    cap_bytes = 96 << 10
+    assert 8 * n_frames * n_clusters > int(1.8 * cap_bytes)
+
+    pos = rng.normal(0.0, 1.0, size=(n_frames, 3, 3))
+    weights = rng.uniform(0.5, 1.5, size=n_frames)
+    monkeypatch.setattr(ensemble_mod, "_PAIRWISE_RMSD_SCRATCH_CAP_BYTES", cap_bytes)
+
+    tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        res = cluster_weighted_conformers(pos, weights, n_clusters=n_clusters, max_iter=1)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert res.medoid_frame_indices.shape == (n_clusters,)
+    assert abs(math.fsum(res.cluster_weights) - math.fsum(weights)) <= 1e-14 * math.fsum(weights)
+    assert peak_bytes <= cap_bytes
+
 
 def test_chromophore_bla_circular_torsion_mean_and_hbonds() -> None:
     """Verify BLA shift, +-180 deg circular torsion mean, and pocket H-bond tracking."""
@@ -459,6 +526,33 @@ def test_chromophore_bla_circular_torsion_mean_and_hbonds() -> None:
     assert bla_only.torsions_deg.shape == (2, 0)
     assert bla_only.circular_mean_torsions_deg.shape == (0,)
     assert bla_only.hbond_distances_angstrom.shape == (2, 0)
+
+    # Antipodal and 3-fold symmetric zero-resultant torsion ensembles yield exact R == 0 and 0 deg.
+    zero_spec = ChromophoreModeSpec(
+        single_bond_pairs=((0, 1), (2, 3)),
+        double_bond_pairs=((1, 2), (3, 4)),
+        torsion_quadruplets=((0, 1, 2, 3),),
+    )
+    for symmetric_angles in ((0.0, 180.0), (45.0, -135.0), (10.0, 130.0, -110.0)):
+        sym_frames = np.stack(
+            [
+                _make_phbi_bridge_frame(
+                    d_single_a=1.42,
+                    d_double_a=1.39,
+                    d_single_b=1.42,
+                    d_double_b=1.39,
+                    tau_i_deg=ang,
+                    tau_p_deg=180.0,
+                    hbond_his_angstrom=2.8,
+                    hbond_wat_angstrom=2.9,
+                )
+                for ang in symmetric_angles
+            ],
+            axis=0,
+        )
+        sym_summary = measure_chromophore_modes(sym_frames, zero_spec)
+        assert sym_summary.circular_resultant_length[0] == 0.0
+        assert sym_summary.circular_mean_torsions_deg[0] == 0.0
 
 
 def test_batched_ensemble_spectrum_cpu_parity_chunking_and_sum_rule() -> None:
@@ -567,6 +661,42 @@ def test_batched_ensemble_spectrum_cpu_parity_chunking_and_sum_rule() -> None:
     np.testing.assert_array_equal(dark_spec.cross_section_cm2, np.zeros_like(wavelengths_nm))
     assert math.isnan(dark_spec.peak_wavelength_nm)
     assert math.isnan(dark_spec.peak_energy_ev)
+
+
+def test_batched_spectrum_cpu_tile_scratch_bounded_by_max_chunk_bytes() -> None:
+    """Verify in-place CPU spectral tiling stays strictly within max_chunk_bytes."""
+
+    rng = np.random.default_rng(515)
+    n_grid = 512
+    n_sticks = 10_000
+    cap_bytes = 16 << 20
+    # Unchunked float64 (512 x 10_000) matrix alone would require ~39 MiB.
+    assert 8 * n_grid * n_sticks > 2 * cap_bytes
+
+    e_grid = np.linspace(1.5, 4.0, n_grid, dtype=np.float64)
+    e_sticks = rng.uniform(2.0, 3.2, size=n_sticks)
+    f_sticks = rng.uniform(1e-4, 1e-3, size=n_sticks)
+
+    for lineshape in ("gaussian", "lorentzian"):
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            sigma, n_chunks = ensemble_mod._evaluate_spectrum_cpu(
+                e_grid,
+                e_sticks,
+                f_sticks,
+                fwhm_ev=0.25,
+                lineshape=lineshape,
+                scale=SIGMA_EV_CM2_PREFACTOR,
+                max_chunk_bytes=cap_bytes,
+            )
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        assert n_chunks > 1
+        assert np.all(np.isfinite(sigma))
+        assert peak_bytes <= cap_bytes
 
 
 def test_paired_stokes_shift_gate_and_replica_standard_errors() -> None:
@@ -729,6 +859,20 @@ def test_paired_stokes_shift_gate_and_replica_standard_errors() -> None:
     assert res_unequal.absorption_se_ev == pytest.approx(expected_se_g, rel=1e-14)
     assert res_unequal.emission_se_ev == pytest.approx(0.01, rel=1e-14)
 
+    # Sub-0.1 eV transitions keep default wavelength grid strictly ascending and bracketing.
+    low_e_ground = [
+        EnsembleFrameExcitation("ir_g0", "r0", np.array([0.06]), np.array([0.5])),
+    ]
+    low_e_emit = [
+        EnsembleFrameExcitation("ir_e0", "r0", np.array([0.04]), np.array([0.5])),
+    ]
+    res_low_e = evaluate_ensemble_stokes_shift(
+        low_e_ground, low_e_emit, wavelength_grid_nm=None, fwhm_ev=0.25
+    )
+    wl_low = res_low_e.absorption_spectrum.wavelengths_nm
+    assert bool(np.all(np.diff(wl_low) > 0.0))
+    assert wl_low[0] < EV_NM_PRODUCT / 0.06 < EV_NM_PRODUCT / 0.04 < wl_low[-1]
+
 
 def test_validation_contracts_and_no_raw_metal_matmul(
     monkeypatch: pytest.MonkeyPatch,
@@ -751,6 +895,11 @@ def test_validation_contracts_and_no_raw_metal_matmul(
         select_decorrelated_frames([sl_a, sl_dup])
     with pytest.raises(ValueError, match="burn_in_fraction"):
         select_decorrelated_frames([sl_a], burn_in_fraction=1.0)
+    with pytest.raises(ValueError, match="real-valued"):
+        select_decorrelated_frames([sl_a], burn_in_fraction=np.complex128(0.1 + 2j))  # type: ignore[arg-type]
+    neg_zero_ens = select_decorrelated_frames([sl_a], burn_in_fraction=-0.0)
+    assert neg_zero_ens.burn_in_fraction == 0.0
+    assert math.copysign(1.0, neg_zero_ens.burn_in_fraction) == 1.0
     with pytest.raises(ValueError, match="min_stride"):
         select_decorrelated_frames([sl_a], min_stride=0)
     with pytest.raises(ValueError, match="strictly positive"):
@@ -881,6 +1030,7 @@ def test_mlx_fp32_dispatch_structure_chunking_and_cache_restoration_on_cpu(
     assert all(target == mx.gpu for target in stream_targets)
     assert len(gemm_shapes) >= 4
     assert all(r_shape[1] == 1 and l_shape[1] == r_shape[0] for l_shape, r_shape in gemm_shapes)
+    assert all(32 * l_shape[0] * l_shape[1] <= 8192 for l_shape, _ in gemm_shapes)
     assert cache_history[-1] == 128 << 20
 
 
@@ -914,6 +1064,7 @@ def test_batched_ensemble_spectrum_mlx_fp32_route_parity_and_cache_restore(
     gemm_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
 
     def _spy_gemm(lhs: mx.array, rhs: mx.array) -> mx.array:
+        assert lhs.dtype == mx.float32 and rhs.dtype == mx.float32
         gemm_calls.append((tuple(int(d) for d in lhs.shape), tuple(int(d) for d in rhs.shape)))
         return orig_gemm(lhs, rhs)
 
@@ -992,6 +1143,7 @@ def test_batched_ensemble_spectrum_mlx_fp32_route_parity_and_cache_restore(
             )
 
         assert len(gemm_calls) >= 3
+        assert mx.get_active_memory() + mx.get_cache_memory() <= sentinel_cache + (64 << 20)
         assert mx.default_device() == mx.Device(mx.cpu, 0)
     finally:
         mx.set_cache_limit(orig_cache)

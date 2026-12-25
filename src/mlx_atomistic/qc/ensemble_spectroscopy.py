@@ -20,6 +20,7 @@ from mlx_atomistic.qc.photophysics import (
     _as_real_f64_1d,
     _local_field_scales,
     _require_pos_float,
+    _require_real_float,
 )
 
 __all__ = [
@@ -45,6 +46,7 @@ _SPECTRUM_BATCH_CAP_BYTES: int = 64 << 20
 _SPECTRUM_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
 _DEFAULT_WAVELENGTH_GRID_POINTS: int = 512
 _MEDOID_TIE_TOL: float = 1e-14
+_CIRCULAR_ZERO_RESULTANT_TOL: float = 1e-14
 
 
 def _require_nonblank_str(value: object, name: str) -> str:
@@ -446,9 +448,12 @@ class ChromophoreModeSummary:
             ``(-180.0, 180.0]`` degrees with shape ``(n_frames, n_torsions)``.
         circular_mean_torsions_deg: Read-only float64 weighted circular mean
             angles in ``(-180.0, 180.0]`` degrees with shape ``(n_torsions,)``.
+            Set to ``0.0`` when ``circular_resultant_length <= 1e-14``.
         circular_resultant_length: Read-only float64 weighted mean resultant
             length ``R`` in ``[0.0, 1.0]`` for each torsion with shape
-            ``(n_torsions,)``.
+            ``(n_torsions,)``. Values with ``R <= 1e-14`` are clamped to
+            ``0.0`` to treat antipodal or symmetric zero-resultant ensembles
+            deterministically.
         hbond_distances_angstrom: Read-only float64 heavy-atom ``D...A``
             distances in Angstrom with shape ``(n_frames, n_hbonds)``.
         mean_hbond_distances_angstrom: Read-only float64 weighted mean
@@ -797,6 +802,10 @@ def estimate_statistical_inefficiency(series: Sequence[float] | np.ndarray) -> f
 
     mean_val = float(math.fsum(arr)) / float(n)
     dx = arr - mean_val
+    scale = float(np.max(np.abs(dx)))
+    if not math.isfinite(scale) or scale <= 0.0:
+        return 1.0
+    dx = dx / scale
     var_sum = float(np.dot(dx, dx))
     if not math.isfinite(var_sum) or var_sum <= 0.0:
         return 1.0
@@ -864,13 +873,10 @@ def select_decorrelated_frames(
         msg = "replicas must be a nonempty sequence of ReplicaTrajectorySlice"
         raise ValueError(msg)
 
-    if isinstance(burn_in_fraction, bool) or not isinstance(
-        burn_in_fraction, (int, float, np.number)
-    ):
-        msg = f"burn_in_fraction must be a finite real number in [0, 1), got {burn_in_fraction!r}"
-        raise ValueError(msg)
-    burn_frac = float(burn_in_fraction)
-    if not math.isfinite(burn_frac) or burn_frac < 0.0 or burn_frac >= 1.0:
+    burn_frac = _require_real_float(burn_in_fraction, "burn_in_fraction")
+    if burn_frac == 0.0:
+        burn_frac = 0.0
+    if burn_frac < 0.0 or burn_frac >= 1.0:
         msg = f"burn_in_fraction must lie in [0.0, 1.0), got {burn_frac!r}"
         raise ValueError(msg)
 
@@ -1103,8 +1109,9 @@ def cluster_weighted_conformers(
             converged=True,
         )
 
-    selected_pos = np.ascontiguousarray(pos[:, align_idx, :], dtype=np.float64)
-    centered = selected_pos - np.mean(selected_pos, axis=1, keepdims=True)
+    centered = np.array(pos[:, align_idx, :], dtype=np.float64, copy=True, order="C")
+    del pos
+    centered -= np.mean(centered, axis=1, keepdims=True)
     scratch_half = max(4096, _PAIRWISE_RMSD_SCRATCH_CAP_BYTES // 2)
 
     pairwise_cache: np.ndarray | None = None
@@ -1152,14 +1159,18 @@ def cluster_weighted_conformers(
     medoid_arr = np.asarray(medoids, dtype=np.int64)
 
     def _assign_frames(curr_medoids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        dist_cols = np.empty((n_frames, k_clusters), dtype=np.float64)
+        best_dist = np.full((n_frames,), np.inf, dtype=np.float64)
+        best_assign = np.zeros((n_frames,), dtype=np.int64)
         for c_idx, m_idx in enumerate(curr_medoids):
-            dist_cols[:, c_idx] = _dist_to_frame(int(m_idx))
-        assignments = np.argmin(dist_cols, axis=1).astype(np.int64)
+            dists = _dist_to_frame(int(m_idx))
+            better = dists < best_dist
+            best_dist[better] = dists[better]
+            best_assign[better] = c_idx
         for c_idx, m_idx in enumerate(curr_medoids):
-            assignments[int(m_idx)] = c_idx
-        assigned_dists = dist_cols[np.arange(n_frames), assignments]
-        return assignments, assigned_dists
+            m_int = int(m_idx)
+            best_assign[m_int] = c_idx
+            best_dist[m_int] = 0.0
+        return best_assign, best_dist
 
     assignments, assigned_dists = _assign_frames(medoid_arr)
     converged = False
@@ -1369,10 +1380,11 @@ def measure_chromophore_modes(
             s_mean = float(math.fsum(w_norm * sin_vals[:, col]))
             c_mean = float(math.fsum(w_norm * cos_vals[:, col]))
             r_len = math.hypot(s_mean, c_mean)
-            circ_r[col] = min(1.0, max(0.0, r_len))
-            if r_len == 0.0:
+            if r_len <= _CIRCULAR_ZERO_RESULTANT_TOL:
+                circ_r[col] = 0.0
                 circ_mean_deg[col] = 0.0
             else:
+                circ_r[col] = min(1.0, r_len)
                 if abs(s_mean) <= 1e-15 * abs(c_mean):
                     s_mean = 0.0
                 ang = math.degrees(math.atan2(s_mean, c_mean))
@@ -1465,29 +1477,39 @@ def _evaluate_spectrum_cpu(
         norm = 1.0 / (sigma_g * math.sqrt(2.0 * math.pi))
         for m0 in range(0, n_grid, m_chunk):
             m1 = min(n_grid, m0 + m_chunk)
-            e_m = e_grid[m0:m1]
+            e_m = e_grid[m0:m1, None]
             for s0 in range(0, n_sticks, k_chunk):
                 s1 = min(n_sticks, s0 + k_chunk)
-                delta = e_m[:, None] - e_sticks[None, s0:s1]
+                tile = np.empty((m1 - m0, s1 - s0), dtype=np.float64)
+                np.subtract(e_m, e_sticks[None, s0:s1], out=tile)
+                tile /= sigma_g
+                np.square(tile, out=tile)
+                tile *= -0.5
                 with np.errstate(over="ignore", under="ignore"):
-                    profile = norm * np.exp(-0.5 * (delta / sigma_g) ** 2)
-                acc[m0:m1] += profile @ f_sticks[s0:s1]
+                    np.exp(tile, out=tile)
+                acc[m0:m1] += tile @ f_sticks[s0:s1]
+                del tile
                 n_chunks += 1
-    else:
-        gamma = 0.5 * fwhm_ev
-        gamma_over_pi = gamma / math.pi
-        gamma_sq = gamma * gamma
-        for m0 in range(0, n_grid, m_chunk):
-            m1 = min(n_grid, m0 + m_chunk)
-            e_m = e_grid[m0:m1]
-            for s0 in range(0, n_sticks, k_chunk):
-                s1 = min(n_sticks, s0 + k_chunk)
-                delta = e_m[:, None] - e_sticks[None, s0:s1]
-                profile = gamma_over_pi / (delta * delta + gamma_sq)
-                acc[m0:m1] += profile @ f_sticks[s0:s1]
-                n_chunks += 1
+        return np.ascontiguousarray((scale * norm) * acc, dtype=np.float64), n_chunks
 
-    return np.ascontiguousarray(scale * acc, dtype=np.float64), n_chunks
+    gamma = 0.5 * fwhm_ev
+    gamma_over_pi = gamma / math.pi
+    gamma_sq = gamma * gamma
+    for m0 in range(0, n_grid, m_chunk):
+        m1 = min(n_grid, m0 + m_chunk)
+        e_m = e_grid[m0:m1, None]
+        for s0 in range(0, n_sticks, k_chunk):
+            s1 = min(n_sticks, s0 + k_chunk)
+            tile = np.empty((m1 - m0, s1 - s0), dtype=np.float64)
+            np.subtract(e_m, e_sticks[None, s0:s1], out=tile)
+            np.square(tile, out=tile)
+            tile += gamma_sq
+            np.reciprocal(tile, out=tile)
+            acc[m0:m1] += tile @ f_sticks[s0:s1]
+            del tile
+            n_chunks += 1
+
+    return np.ascontiguousarray((scale * gamma_over_pi) * acc, dtype=np.float64), n_chunks
 
 
 def _evaluate_spectrum_mlx_fp32(
@@ -1516,9 +1538,9 @@ def _evaluate_spectrum_mlx_fp32(
     e_grid_f32 = np.ascontiguousarray(e_grid, dtype=np.float32)
     e_sticks_f32 = np.ascontiguousarray(e_sticks, dtype=np.float32)
 
-    bytes_per_col = max(1, 16 * n_grid)
+    bytes_per_col = max(1, 32 * n_grid)
     k_chunk = max(1, max_chunk_bytes // bytes_per_col)
-    m_chunk = n_grid if 16 * n_grid <= max_chunk_bytes else max(1, max_chunk_bytes // 16)
+    m_chunk = n_grid if 32 * n_grid <= max_chunk_bytes else max(1, max_chunk_bytes // 32)
 
     acc_f64 = np.zeros((n_grid,), dtype=np.float64)
     n_chunks = 0
@@ -1763,7 +1785,8 @@ def _default_wavelength_grid(
         [frame.energies_ev for ens in ensembles for frame in ens],
         axis=0,
     )
-    e_low = max(0.1, float(np.min(all_e)) - 4.0 * fwhm_ev)
+    e_min = float(np.min(all_e))
+    e_low = max(min(0.1, 0.5 * e_min), e_min - 4.0 * fwhm_ev)
     e_high = float(np.max(all_e)) + 4.0 * fwhm_ev
     wl_min = EV_NM_PRODUCT / e_high
     wl_max = EV_NM_PRODUCT / e_low
@@ -1788,8 +1811,10 @@ def evaluate_ensemble_stokes_shift(
     Computes weighted vertical absorption and emission means from the tracked
     bright roots of separate ground-state and emitting-state ensembles,
     estimates replica-level weighted block standard errors whenever at least
-    two independent replicas are present, and constructs broadened ensemble
-    spectra via `evaluate_batched_ensemble_spectrum`.
+    two independent replicas are present, combines them in quadrature as
+    ``stokes_shift_se_mev = 1000.0 * math.hypot(abs_se_ev, em_se_ev)`` under
+    the assumption of independent ground and emitting replicas, and constructs
+    broadened ensemble spectra via `evaluate_batched_ensemble_spectrum`.
 
     When ``alternative_emitting_ensemble`` is provided (representing a second
     excited-state geometry protocol evaluated with the same vertical energy
