@@ -176,8 +176,10 @@ class ROHFConfig:
             searches briefly for a rotation that lowers the energy, and warns
             if it finds one. It never changes the state. ``"follow"`` also
             moves along that rotation and minimizes the energy again, up to
-            three times. The new state can have lower symmetry. ``"off"`` skips
-            the search. The search runs on the CPU in float64.
+            three times. The new state can have lower symmetry. If
+            ``max_iterations`` runs out first, the saddle point is returned with
+            a warning. ``"off"`` skips the search. The search runs on the CPU in
+            float64.
         backend: Execution backend for Coulomb and exchange builds. ``"auto"``
             chooses ``"cpu"`` or ``"ozaki"`` via `plan_exchange`. ``"cpu"``
             uses float64 BLAS. ``"ozaki"`` uses Apple10 Ozaki-II FP64 exchange.
