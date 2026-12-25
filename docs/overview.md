@@ -5,10 +5,11 @@ runtime built on MLX and Metal. It targets Python 3.13 through `uv` and executes
 both molecular dynamics and density-functional-theory kernels locally on Apple
 Silicon GPUs.
 
-The [engineering roadmap](./roadmap.md) prioritizes a local ML/MM
-workbench for differentiable simulations. It describes how to couple a
-learned active region to classical solvent and how to qualify small-cell
-DFT calculations for reference labels.
+Use the [engineering roadmap](./roadmap.md) to choose the next calculation
+and its acceptance criteria. The [delivery history](./delivery-history.md)
+records implemented capabilities and their evidence. The
+[mVenus protocol](./mvenus-validation.md) explains how to test molecular
+predictions against optical measurements.
 
 ## Runtime Boundary
 

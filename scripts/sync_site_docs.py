@@ -40,6 +40,8 @@ NARRATIVE_TARGETS = {
     "dft-roadmap.md": "dft/dft-roadmap.md",
     "dft-scf-core.md": "dft/dft-scf-core.md",
     "dft-stress-variable-cell.md": "dft/dft-stress-variable-cell.md",
+    "delivery-history.md": "project/delivery-history.md",
+    "mvenus-validation.md": "project/mvenus-validation.md",
     "mlmm-explicit-water.md": "project/mlmm-explicit-water.md",
     "pet-mad.md": "project/pet-mad.md",
     "release.md": "project/release.md",

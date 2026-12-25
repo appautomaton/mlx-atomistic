@@ -177,12 +177,69 @@ uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m g
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
 ```
 
+## Device placement
+
+Plan each operation before assigning work. Describe the production shape
+or batch, where its inputs and outputs live, the required precision and
+the cost of synchronizing with the next operation. Choose the CPU, Metal
+GPU or a split between them. For automatic dispatch, specify when each
+route is eligible and what happens if hardware, accuracy or memory limits
+exclude it. Revisit the choice when the workload changes.
+
+`project-derived` These are planning targets. The linked implementations
+and tests identify current coverage. A target alone gives no timing evidence.
+
+| Operation and workload | Production placement and rationale | Smallest useful check |
+| --- | --- | --- |
+| Four or five state kinetics, gate counts, lifetime fits and sums of channel rates | CPU float64 for small matrices and scalar statistics. Consider batching only when many independent protocols dominate the run. | Use analytic photon counts and hold out one intensity. Check signed gaps and spin factors. |
+| Protein preparation, atom mapping and [whole-group charge selection](../src/mlx_atomistic/qc/embedding_selection.py) | CPU for topology, spatial queries and discrete selections. Reuse indices for the same frame and selection. | Keep a complete water across a cutoff and check atom order and total charge. |
+| State assignment and excited-state forces | CPU for matching a few roots in a common orbital basis. Eligible [tensor contractions](../src/mlx_atomistic/qc/_excited_metal.py) and [gradients](../tests/test_qc_embedding_and_grad_metal.py) can run on Metal. | Change orbital phases without changing the physical state. Compare a matched gradient on both paths. |
+| [Embedding potentials](../src/mlx_atomistic/qc/_embedding_metal.py), exchange and correlation | Use the existing size and precision policies. Small or accuracy-sensitive work can stay on CPU. Eligible large contractions use Metal within the workspace budget. | Check a CPU case and a case that reaches the intended kernel. Verify the reason for any fallback. |
+| Repeated MD force evaluation, periodic DFT grid transforms and ML potential inference | Target Metal for supported repeated array work. Keep intermediates on device across steps. Prepare inputs and summarize results on CPU where needed. | Run one representative step, transform or batch. Check [device residency](../tests/test_wave_e_gpu_residency.py) and numerical parity. |
+| New ML models | Establish a CPU reference on a small case. Identify candidate Metal operations before designing the data layout. | Compare energies, gradients or state order at fixed inputs. Verify each accelerated operation before claiming GPU coverage. |
+| [Molecular DFT](../src/mlx_atomistic/qc/mol_ks.py), [TDDFT](../src/mlx_atomistic/qc/mol_tddft.py), [dispersion](../src/mlx_atomistic/qc/dispersion.py), [periodic](../src/mlx_atomistic/qc/periodic_embedding.py) and [polarizable embedding](../src/mlx_atomistic/qc/polarizable_embedding.py), and [ensemble spectroscopy](../src/mlx_atomistic/qc/ensemble_spectroscopy.py) | CPU float64 for reference quadrature, [D3(BJ) dispersion](../src/mlx_atomistic/qc/dispersion.py), exchange-correlation and Becke-weight terms of [KS nuclear gradients](../src/mlx_atomistic/qc/mol_ks_grad.py) (their three-center integral and point-charge terms can use Metal), [RHF/UHF stability and spin-purity gates](../src/mlx_atomistic/qc/stability.py), [FSSH](../src/mlx_atomistic/qc/nonadiabatic.py), and small systems. Opt-in Metal FP32 uses IEEE-754 24-bit `_gpu_gemm_fp32_nn` and `_gpu_gemm_fp32_nt` contractions (never raw 10-bit TF32 `mx.matmul`) with bounded cache caps for grid XC contractions, RI exchange/response builds, Ewald reciprocal sums, induced-dipole iterations, and batched cross-frame spectra. | Compare energies, gradients, excitation spectra, and state order on matched CPU and Metal fixtures. Verify each accelerated kernel before claiming GPU coverage. |
+
+For molecular DFT, TDDFT and mVenus workloads, check these additional constraints.
+
+1. **Precision and screening on Metal.** `source` Molecular DFT and
+   TDDFT contractions on Metal keep IEEE-754 24-bit precision through
+   `_gpu_gemm_fp32_nn` and `_gpu_gemm_fp32_nt` (never raw 10-bit TF32
+   `mx.matmul`) inside bounded scratch and cache limits. Three-center
+   integral builds screen primitive pairs and can apply Cauchy-Schwarz
+   bounds. Molecular grids prune angular points and negligible weights, and
+   XC kernels mask low densities. `current-verified`
+   [`eval_ao_on_grid`](../src/mlx_atomistic/qc/mol_grids.py) screens
+   atomic-orbital shells against each grid chunk bounding box and point
+   using conservative `1e-15` upper-bound cutoffs, while
+   [`eval_ao_on_grid_deriv2`](../src/mlx_atomistic/qc/mol_ks_grad.py)
+   remains unscreened so GGA nuclear gradients gain no AO speedup there.
+2. **Ensemble batching and frozen holdouts.** `current-verified`
+   [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py)
+   batches the broadening of precomputed transitions across frames.
+   [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py)
+   fingerprints a declared protocol with SHA-256 and compares dark-state
+   mechanisms by BIC. See [what it covers](./mvenus-validation.md#5-freeze-the-prediction-protocol) in step 5.
+3. **Excited-state gradient quantum fallback and responsive dynamics (`project-derived` fallback policy, `current-verified` supporting modules).**
+   If paired `S1` geometry relaxation exceeds the `15 meV` `RI-CIS` Stokes-shift
+   budget, use the `RI-TDA` hybrid and range-separated excited-state analytical
+   gradients in [`mol_tda_grad.py`](../src/mlx_atomistic/qc/mol_tda_grad.py) as
+   the quantum fallback. They are tested on small molecules only and have not
+   run on `mVenus`. The other supporting modules are
+   [`nonadiabatic.py`](../src/mlx_atomistic/qc/nonadiabatic.py) (`FSSH` surface
+   hopping) and [`polarizable_embedding.py`](../src/mlx_atomistic/qc/polarizable_embedding.py)
+   (AMOEBA Thole induced dipoles).
+
+For each task, name the analytic or CPU reference, tolerance and the
+[check on the intended device](#verifying-the-execution-device).
+Independent CPU checks can run in parallel. Coordinate Metal checks across
+worktrees so one job uses the GPU at a time.
+
 ## Verifying the execution device
 
 Linux CPU tests provide the routine correctness baseline. Metal is a local
 target for GPU validation and performance checks on Apple Silicon.
 
-Start with the [production operation](./roadmap.md#device-placement) and
+Start with the [production operation](#device-placement) and
 the question the check should answer. A code review or a call-count assertion
 can establish that a redundant calculation was removed. Time an operation
 only when the decision depends on its cost.
@@ -226,6 +283,45 @@ buffer for another shape, so the cache can fill the memory of the Mac. Check
 `mx.get_active_memory() + mx.get_cache_memory()`, because `mx.get_peak_memory()` leaves
 out the cache. The [PET-MAD page](./pet-mad.md#memory-with-many-different-structures)
 shows an example and the measurements.
+
+## Derivatives and numerical precision
+
+`source` The default `backend="auto"` in `RHFConfig`, `UHFConfig`,
+`RIMP2Config` and `RIUMP2Config` chooses CPU float64 or Ozaki-II once
+per solve. The [planner](../src/mlx_atomistic/qc/_dispatch.py) checks
+device and memory constraints, exchange tolerances, or active spin
+channels and energy gaps before rounding inputs. Inspect `backend_used`
+and `gemm_info` to see what ran. Production solves do not time both
+backends or repeat a calculation for parity.
+
+`project-derived` The [Ozaki-II tests](#ozaki-ii-precision-checks)
+check admitted raw dots against a single rounding to IEEE 754 binary64.
+QC row rounding and the double-float energy reduction need separate
+[analytic energy checks](../tests/test_qc_auto.py). Use the
+[structural planner](#checking-automatic-qc-dispatch) during
+development. Change thresholds only after an approved offline calibration
+on a quiescent host with normal power mode and AC power. Compare warmed wall
+times, numerical differences and actual routes. Include active and cached
+memory in performance reports.
+
+Keep a pure MLX energy path as the derivative reference. Check forces with
+coordinate perturbations, virials with homogeneous strain, and parameter
+gradients with a short fixed-seed trajectory. Track neighbor-list validity over
+the entire perturbation, keep discrete choices such as image indices outside the
+gradient, and add custom vector-Jacobian products only after matching the
+reference.
+
+| Operation | Precision experiment | Decision criterion |
+| --- | --- | --- |
+| Model message passing | Compare FP16 and BF16 with FP32 on supported hardware | Force tails and derivative errors at a measured latency and memory cost |
+| Geometry and integration | Compare FP32 with compensated / dual-single position, velocity, and SHAKE updates | Long-run drift, constraint residuals, and restart reproducibility |
+| Compact DFT and QC reductions | Compare device sums with Ozaki-II and selective CPU FP64 over shared memory | SCF residuals, force balance, stress, and wall time including synchronization |
+
+Do not infer storage traffic, accelerator use, power, or throughput from unified
+memory capacity. The
+[MgO frozen-operator study](./dft-gth-transferability.md#precision-at-higher-cutoffs)
+shows why an accurate final scalar sum alone can leave inaccurate orbital
+actions. Test higher-precision kernels where the measured error originates.
 
 ## Ozaki-II precision checks
 

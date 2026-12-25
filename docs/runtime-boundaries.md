@@ -20,6 +20,18 @@ future spec explicitly changes that boundary.
   [`src/mlx_atomistic/prep/ff_data/FF_DATA_NOTICES.txt`](../src/mlx_atomistic/prep/ff_data/FF_DATA_NOTICES.txt)).
   OpenMM and LAMMPS never sit on the runtime or preparation path.
 
+## Scope of the native tools
+
+- Supply classical parameters for novel ligands through templates, custom
+  XML, converted force fields or a supported adapter. General parameter
+  fitting and empirical pKa prediction are outside the core. Use explicit
+  protonation overrides for scientific hypotheses.
+- Reconstruct missing side-chain atoms from templates. Use an external
+  structure model for missing loops and an existing topology for a
+  prebuilt membrane. The builder does not pack asymmetric bilayers.
+- Use the core trajectory analysis functions and `trajectory_adapters.py`
+  for interchange. Full graphical visualization stays outside the runtime.
+
 ## Platform Boundary
 
 `mlx_atomistic.runtime.get_platform_boundary_report()` describes the local
