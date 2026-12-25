@@ -65,3 +65,43 @@ np.savez(
 )
 '
 ```
+
+## `mvenus_q0_7pnn.json`
+
+Structure record of the mVenus chromophore region Q0: residue `CR2` A66 of PDB
+entry 7PNN with one link hydrogen at each peptide cut (31 atoms, charge -1,
+singlet, 136 electrons). It holds inputs only and no reference energy.
+
+- **Coordinates**: `source`. The 29 atoms are deposited positions in their
+  original order, with serial numbers and names. The cleaned input of the MD
+  preparation has the same coordinates under slightly different names.
+- **Link hydrogens**: `project-derived`. They replace `LEU` A65 `C` and `LEU`
+  A67 `N`, on the cut bond at 1.01 Angstrom from nitrogen and 1.09 Angstrom from
+  carbon, the rule of `extract_nested_qm_regions`. `strip_covalent_active_region`
+  scales the bond instead and gives other positions.
+- **Phenolate**: `project-derived` hypothesis. The deposited model has a phenol
+  (C-O 1.363 Angstrom). Its hydrogen is removed and nothing is relaxed, so the
+  geometry serves to compare codes and not to predict spectra or forces.
+- **Environment**: none. MM charges of the MD system belong to another geometry.
+- **Frozen core**: 19 orbitals, for later correlated or excited-state
+  comparisons. The all-electron RHF energy does not use them.
+
+Compare atom, electron and basis counts and the nuclear repulsion with PySCF:
+
+```bash
+uv run python scripts/prepare_mvenus_q0_reference.py compare
+```
+
+Adding `--solve` runs density-fitted RHF/def2-SVP with `def2-svp-jkfit` in both
+codes. The three-index tensor of Q0 alone takes 1.4 GB per copy. That run has not
+been done yet, and its default tolerance of 1e-6 Hartree is a starting point.
+The solver route is tested on water.
+
+Regenerate the record from the two source files, whose SHA-256 the script checks:
+
+```bash
+uv run python scripts/prepare_mvenus_q0_reference.py prepare \
+  --deposited results/mvenus/inputs/7PNN.pdb \
+  --clean results/mvenus/inputs/7PNN_clean_anionic.pdb \
+  --output tests/fixtures/qc/mvenus_q0_7pnn.json
+```
