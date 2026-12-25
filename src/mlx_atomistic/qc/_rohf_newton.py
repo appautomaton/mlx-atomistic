@@ -16,8 +16,9 @@ _TAIL_MIN_RADIUS = 0.1
 _MAX_CG_ITERATIONS = 25
 _PRECONDITIONER_FLOOR_HA = 0.2
 _RELATIVE_CURVATURE_TOL = 1e-10
-# Rounding in the total energy hides smaller changes.
-_ENERGY_NOISE_HA = 1e-8
+# Rounding in the total energy hides smaller changes. The energy of one determinant scatters by
+# 6e-12 Ha at 11,000 Ha. A much larger limit makes the minimizer cycle near convergence.
+_ENERGY_NOISE_HA = 1e-11
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,8 @@ class ROHFPoint:
         max_err: Largest orthonormalized orbital-gradient entry.
         e_elec: Electronic energy in Hartree.
         e_tot: Total energy in Hartree.
+        energy_error: Largest expected error of ``e_tot`` from FP32 rounding, or zero for a
+            float64 build.
     """
 
     u_orth: np.ndarray
@@ -46,6 +49,7 @@ class ROHFPoint:
     max_err: float
     e_elec: float
     e_tot: float
+    energy_error: float = 0.0
 
 
 def rotation_pairs(n_mo: int, n_closed: int, n_alpha: int) -> tuple[np.ndarray, np.ndarray]:
@@ -195,7 +199,7 @@ def _trust_region_step(
 
 def minimize_rohf_energy(
     evaluate: Callable[[np.ndarray], ROHFPoint],
-    u_orth: np.ndarray,
+    start: ROHFPoint,
     b_tensor: np.ndarray,
     n_closed: int,
     n_alpha: int,
@@ -203,11 +207,11 @@ def minimize_rohf_energy(
     grad_tol: float,
     max_evaluations: int,
 ) -> tuple[ROHFPoint, int]:
-    """Minimize the energy from ``u_orth`` with a trust-region Newton method.
+    """Minimize the energy from ``start`` with a trust-region Newton method.
 
     Args:
         evaluate: Builds the `ROHFPoint` of a set of orthonormal orbitals.
-        u_orth: Starting orbitals in the orthonormal AO basis.
+        start: Starting point, built in float64.
         b_tensor: RI three-center tensor ``(n_aux, n_ao, n_ao)``.
         n_closed: Number of closed orbitals.
         n_alpha: Number of closed and open orbitals.
@@ -219,9 +223,9 @@ def minimize_rohf_energy(
         stationary if its ``max_err`` is within ``grad_tol``.
     """
 
-    point = evaluate(u_orth)
-    n_evaluations = 1
-    n_mo = u_orth.shape[1]
+    point = start
+    n_evaluations = 0
+    n_mo = point.mo_coeff.shape[1]
     pairs = rotation_pairs(n_mo, n_closed, n_alpha)
     radius = _INITIAL_RADIUS
     model: tuple[Callable[[np.ndarray], np.ndarray], np.ndarray] | None = None
@@ -236,14 +240,17 @@ def minimize_rohf_energy(
         step, predicted = _trust_region_step(*model[:1], gradient, model[1], radius)
         trial = evaluate(point.u_orth @ scipy.linalg.expm(rotation_matrix(step, pairs, n_mo)))
         n_evaluations += 1
+        # A rejected step can be much shorter than the radius. Shrinking the radius alone would
+        # then repeat the same step.
+        smaller_radius = 0.25 * float(np.linalg.norm(step))
         if abs(predicted) < _ENERGY_NOISE_HA:
             accepted = np.linalg.norm(trial.gradient) < np.linalg.norm(point.gradient)
-            radius = max(radius, _TAIL_MIN_RADIUS) if accepted else 0.25 * radius
+            radius = max(radius, _TAIL_MIN_RADIUS) if accepted else smaller_radius
         else:
             ratio = (trial.e_tot - point.e_tot) / predicted
             accepted = ratio > 0.05
             if not accepted:
-                radius *= 0.25
+                radius = smaller_radius
             elif ratio < 0.25:
                 radius *= 0.5
             elif ratio > 0.7:
