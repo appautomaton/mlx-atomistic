@@ -5,12 +5,15 @@ from __future__ import annotations
 import ast
 import inspect
 import tracemalloc
+from collections import Counter
+from functools import partial
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
 import mlx_atomistic.qc._response_exec as response_exec
+import mlx_atomistic.qc._ump2_metal as ump2_metal
 import mlx_atomistic.qc.mol_tda_grad as mol_tda_grad
 from mlx_atomistic.qc._response_exec import (
     RICPUResponseExecutor,
@@ -639,6 +642,121 @@ def test_metal_executor_guards_and_supplied_tda_cpu_validation_lifetime(
     assert cpks_metal_refs == [fake_metal]
     assert fake_metal.is_closed is True  # type: ignore[attr-defined]
     assert fake_metal.apply_count == 3 + res.cpks_iterations  # type: ignore[attr-defined]
+
+
+def test_padded_exchange_budget_counts_whole_operand_copies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check padded slab budgets by arithmetic only, without any Metal allocation.
+
+    The expected bytes list each FP32 array of both products by shape.
+    """
+
+    slab_bytes = partial(response_exec._exchange_slab_bytes, mpp=True)
+    # 65 AOs, 1 auxiliary, first product: 2 (65, 65), 2 (128, 65) copies, 1 (128, 128).
+    assert slab_bytes(65, 1) == 4 * (2 * 65 * 65 + 2 * 128 * 65 + 128 * 128)
+    # 260 AOs, 62 auxiliaries, second product: 2 (16120, 260), 2 (384, 16120) copies and
+    # the part of the (384, 384) result beyond (260, 260).
+    assert slab_bytes(260, 62) == 4 * (2 * 16120 * 260 + 2 * 384 * 16120 + 384**2 - 260**2)
+    # 64 AOs need no padding, but 3 * 64 rows pad to 256 and 4 * 64 rows do not.
+    assert slab_bytes(64, 3) == 4 * (2 * 192 * 64 + 256 * 64 + 64 * 64 + 256 * 64)
+    assert slab_bytes(64, 4) == 4 * (2 * 256 * 64 + 64 * 64 + 256 * 64)
+
+    # The 64 MiB slab cap used to admit 62 streamed auxiliaries for 260 AOs. With the host
+    # stage and the Coulomb vectors, 41 fit and 42 do not.
+    largest = partial(response_exec._largest_slab_size, mpp=True)
+    cap = 64 << 20
+    assert largest(260, 1313, 0, cap, streamed=True) == 41
+    assert slab_bytes(260, 41) + 41 * (4 * 260 * 260 + 8) <= cap
+    assert slab_bytes(260, 42) + 42 * (4 * 260 * 260 + 8) > cap
+
+    # A tail of 3 needs more than the full slab of 4, in either channel.
+    avail = slab_bytes(64, 4) + 4 * 8
+    assert largest(64, 8, 0, avail, streamed=False) == 4
+    assert largest(64, 7, 0, avail, streamed=False) == 2
+    assert largest(64, 8, 7, avail, streamed=False) == 2
+
+    # The constructor rejects one byte less than the smallest real 65 AO working set.
+    monkeypatch.setattr(response_exec, "_exchange_uses_mpp", lambda _n_ao: True)
+    monkeypatch.setattr(response_exec.mx, "set_cache_limit", lambda _limit: 0)
+    monkeypatch.setattr(response_exec.mx.metal, "is_available", lambda: True)
+    b_one = np.zeros((1, 65, 65))
+    minimum = 36 * 65 * 65 + slab_bytes(65, 1) + 4 * 65 * 65 + 8
+    with pytest.raises(ValueError, match="below minimum simultaneous working set"):
+        RIMetalFP32ResponseExecutor(b_one, workspace_budget_bytes=minimum - 1)
+    with RIMetalFP32ResponseExecutor(b_one, workspace_budget_bytes=minimum) as op:
+        assert op.telemetry.scf_slab_size == 1
+
+    # Without the MPP kernel nothing is padded.
+    assert slab_bytes(260, 62, mpp=False) == 3 * 62 * 4 * 260 * 260
+
+
+@pytest.mark.gpu
+def test_metal_padded_exchange_stays_inside_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Measure real memory of padded full and tail slabs with mixed residency."""
+
+    if not (mx.metal.is_available() and response_exec._exchange_uses_mpp(65)):
+        pytest.skip("the padded MPP route needs Apple GPU family 10 and macOS 26")
+
+    rng = np.random.default_rng(65)
+    n_ao, n_aux, n_aux_lr = 65, 23, 71
+    b_scf = 0.25 * _sym_ri_tensor(rng, n_aux, n_ao)
+    b_lr = 0.25 * _sym_ri_tensor(rng, n_aux_lr, n_ao)
+    matrix = rng.standard_normal((n_ao, n_ao))
+    weights = {"c_j": 1.0, "c_k": -0.19, "c_klr": -0.46}
+    with RICPUResponseExecutor(b_scf, b_lr) as cpu_op:
+        reference = {sym: cpu_op.apply(matrix, symmetric=sym, **weights) for sym in (True, False)}
+
+    routes: Counter[tuple[tuple[int, ...], tuple[int, ...]]] = Counter()
+    real_kernel = ump2_metal._mpp_fp32_kernel
+
+    def _spy_kernel(rows_per_group: int):
+        kernel = real_kernel(rows_per_group)
+
+        def _call(**kwargs):
+            lhs, rhs, _dims = kwargs["inputs"]
+            routes[(tuple(lhs.shape), tuple(rhs.shape))] += 1
+            return kernel(**kwargs)
+
+        return _call
+
+    monkeypatch.setattr(ump2_metal, "_mpp_fp32_kernel", _spy_kernel)
+
+    # Resident b_scf, fixed matrices, and one streamed slab of 16. The budget leaves no room
+    # for the buffer cache, so active memory is all the memory that Metal holds.
+    budget = 23 * 16_900 + 36 * 65 * 65 + 1_654_396 + 16 * (16_900 + 8)
+    sentinel = 12_345_678
+    orig_limit = mx.set_cache_limit(sentinel)
+    try:
+        mx.clear_cache()
+        gpu_start = mx.get_active_memory()
+        with RIMetalFP32ResponseExecutor(b_scf, b_lr, workspace_budget_bytes=budget) as op:
+            op.apply(matrix, symmetric=False, **weights)
+            tel = op.telemetry
+            assert (tel.scf_is_resident, tel.lr_is_resident) == (True, False)
+            assert (tel.scf_slab_size, tel.lr_slab_size) == (16, 16)
+            # Slabs of 16 and 7 give 1040 and 455 rows, which pad to 1152 and 512.
+            assert routes == {
+                ((1152, 65), (128, 65)): 5,
+                ((128, 1040), (128, 1040)): 5,
+                ((512, 65), (128, 65)): 2,
+                ((128, 455), (128, 455)): 2,
+            }
+
+            for symmetric in (True, False):
+                mx.reset_peak_memory()
+                got = op.apply(matrix, symmetric=symmetric, **weights)
+                gpu_peak = mx.get_peak_memory() - gpu_start
+                host_arrays = (got, op._m_sym_buf, op._m_f32_stage, op._slab_f32_host)
+                measured = gpu_peak + sum(array.nbytes for array in host_arrays)
+                atol = 1e-6 * float(np.max(np.abs(reference[symmetric])))
+                np.testing.assert_allclose(got, reference[symmetric], rtol=0.0, atol=atol)
+                # Metal rounds each of the eight live buffers up to a 16 KiB page.
+                assert measured <= budget + 8 * 16_384
+            assert op.telemetry.peak_live_bytes <= budget
+        assert mx.set_cache_limit(sentinel) == sentinel
+    finally:
+        mx.set_cache_limit(orig_limit)
 
 
 @pytest.mark.gpu
