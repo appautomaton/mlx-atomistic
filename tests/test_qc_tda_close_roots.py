@@ -6,6 +6,7 @@ rounding of the Metal solver, and float32 rounding of the integrals for the Meta
 
 from __future__ import annotations
 
+import pickle
 from dataclasses import replace
 
 import mlx.core as mx
@@ -17,7 +18,7 @@ from mlx_atomistic.qc._response_exec import RICPUResponseExecutor
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_grids import build_molecular_grid
-from mlx_atomistic.qc.mol_ks import RKSConfig, run_ri_rks, run_rks
+from mlx_atomistic.qc.mol_ks import RKSConfig, UKSConfig, run_ri_rks, run_rks, run_uks
 from mlx_atomistic.qc.mol_tddft import run_ri_tda
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.state_tracking import StateTrackingError
@@ -42,6 +43,13 @@ def _nh3(decimals: int = 4) -> np.ndarray:
     angles = 2 * np.pi * np.arange(3) / 3
     hydrogens = [[r_xy * np.cos(a), r_xy * np.sin(a), z_h] for a in angles]
     return np.round([[0.0, 0.0, 0.0], *hydrogens], decimals)
+
+
+def _rotated_nh3() -> np.ndarray:
+    """Return NH3 without mirror planes on the axes. Rounding cannot mix roots across those."""
+
+    rotation, _ = np.linalg.qr(np.random.default_rng(5).normal(size=(3, 3)))
+    return _nh3() @ rotation
 
 
 def _system(coords: np.ndarray) -> MolecularSystem:
@@ -221,9 +229,7 @@ def _emulate_metal_integrals(monkeypatch) -> list[str]:
 def test_fp32_integrals_are_rebuilt_for_a_close_root(monkeypatch):
     """Verify the rebuild, the kept reference frame, and the refusal of explicit FP32 inputs."""
 
-    # Rounding cannot mix roots of different mirror symmetry, so the molecule is rotated.
-    rotation, _ = np.linalg.qr(np.random.default_rng(5).normal(size=(3, 3)))
-    system = _system(_nh3() @ rotation)
+    system = _system(_rotated_nh3())
     options = {
         "functional": "pbe0", "grid_level": "coarse", "backend": "cpu", "grid_backend": "cpu",
     }
@@ -281,6 +287,122 @@ def test_fp32_orbitals_are_refused_for_a_close_root(nh3_case):
         tda_grad.run_ri_tda_gradient(system, basis, state_index=2, **options)
     isolated = tda_grad.run_ri_tda_gradient(system, basis, state_index=1, **options)
     np.testing.assert_allclose(isolated.gradient, exact[1].gradient, rtol=0.0, atol=1e-9)
+
+
+def _rounded(integrals, label: str):
+    """Return integrals with the rounding of float32 in a float64 array."""
+
+    b_tensor = integrals.b_tensor.astype(np.float32).astype(np.float64)
+    return replace(integrals, b_tensor=b_tensor, eri_precision=label)
+
+
+@pytest.fixture(scope="module")
+def rotated_case():
+    """Return rotated NH3, its integrals, an SCF on rounded integrals, and exact gradients."""
+
+    system = _system(_rotated_nh3())
+    basis = load_basis(system, "sto-3g")
+    integrals = build_ri_integrals(system, basis)
+    grid = build_molecular_grid(system, level="coarse")
+    options = {"functional": "pbe0", "grid": grid, "backend": "cpu", "grid_backend": "cpu"}
+    exact = {
+        state: tda_grad.run_ri_tda_gradient(
+            system, basis, state_index=state, integrals=integrals, rks_config=_TIGHT, **options
+        ).gradient
+        for state in (1, 2)
+    }
+    rounded_scf = run_rks(
+        _rounded(integrals, "fp32"), basis, grid, functional="pbe0", config=_TIGHT
+    )
+    return system, basis, integrals, options, rounded_scf, exact
+
+
+@pytest.mark.parametrize(
+    ("label", "message"),
+    (
+        ("fp32", "need float64 integrals"),
+        # A result stored before the label existed, and one whose integrals lost theirs in a cast.
+        (None, "Fock matrix error"),
+        ("fp64", "Fock matrix error"),
+    ),
+)
+def test_scf_on_fp32_integrals_is_refused_for_a_close_root(label, message, rotated_case):
+    """Verify an SCF on FP32 integrals cannot be reused without them. S2 was off by 2.3e-4."""
+
+    system, basis, integrals, options, rounded_scf, exact = rotated_case
+    assert rounded_scf.eri_precision == "fp32"
+    options = {**options, "rks_result": replace(rounded_scf, eri_precision=label)}
+    with pytest.raises(ValueError, match=message):
+        tda_grad.run_ri_tda_gradient(system, basis, state_index=2, **options)
+
+    # Exact roots on inaccurate orbitals do not help.
+    roots = run_ri_tda(
+        options["rks_result"], integrals, system=system, basis=basis, grid=options["grid"],
+        n_roots=4, tol=1e-10,
+    )
+    with pytest.raises(ValueError, match=message):
+        tda_grad.run_ri_tda_gradient(system, basis, state_index=2, tda_result=roots, **options)
+
+    isolated = tda_grad.run_ri_tda_gradient(system, basis, state_index=1, **options)
+    np.testing.assert_allclose(isolated.gradient, exact[1], rtol=0.0, atol=2e-6)
+
+
+def test_accurate_scf_without_a_label_is_accepted(rotated_case):
+    """Verify an older float64 result at default SCF thresholds still works for a close root."""
+
+    system, basis, integrals, options, _, exact = rotated_case
+    config = RKSConfig(functional="pbe0", grid_level="coarse", backend="cpu")
+    scf = run_rks(integrals, basis, options["grid"], functional="pbe0", config=config)
+    legacy = replace(scf, eri_precision=None)
+    for supplied in ({}, {"integrals": integrals}):
+        res = tda_grad.run_ri_tda_gradient(
+            system, basis, state_index=2, rks_result=legacy, **supplied, **options
+        )
+        np.testing.assert_allclose(res.gradient, exact[2], rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("is_scf_supplied", (False, True))
+def test_mislabeled_integrals_are_refused_for_a_close_root(is_scf_supplied, rotated_case):
+    """Verify rounded integrals labeled float64 fail with their own SCF and an accurate one."""
+
+    system, basis, integrals, options, _, exact = rotated_case
+    options = {**options, "integrals": _rounded(integrals, "fp64")}
+    if is_scf_supplied:
+        options["rks_result"] = run_rks(
+            integrals, basis, options["grid"], functional="pbe0", config=_TIGHT
+        )
+    with pytest.raises(ValueError, match="Fock matrix error"):
+        tda_grad.run_ri_tda_gradient(system, basis, state_index=2, **options)
+    isolated = tda_grad.run_ri_tda_gradient(system, basis, state_index=1, **options)
+    np.testing.assert_allclose(isolated.gradient, exact[1], rtol=0.0, atol=2e-6)
+
+
+@pytest.mark.parametrize(("solve", "config"), ((run_rks, RKSConfig), (run_uks, UKSConfig)))
+def test_ks_results_record_the_precision_of_their_integrals(solve, config):
+    """Verify the label, its equality and pickling, and a result stored before it existed."""
+
+    system = MolecularSystem.from_positions(
+        ["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr"
+    )
+    basis = load_basis(system, "sto-3g")
+    integrals = build_ri_integrals(system, basis)
+    grid = build_molecular_grid(system, level="coarse", n_radial=10, angular_degree=7)
+    options = {"functional": "lda", "config": config(functional="lda", grid_level="coarse")}
+    result = solve(integrals, basis, grid, **options)
+    fp32 = solve(replace(integrals, eri_precision="fp32"), basis, grid, **options)
+    assert (result.eri_precision, fp32.eri_precision) == ("fp64", "fp32")
+    assert result != fp32
+    assert result == replace(fp32, eri_precision="fp64")
+    assert pickle.loads(pickle.dumps(fp32)) == fp32
+
+    legacy = object.__new__(type(result))
+    legacy.__dict__.update(
+        {name: value for name, value in vars(result).items() if name != "eri_precision"}
+    )
+    assert legacy.eri_precision is None
+    assert pickle.loads(pickle.dumps(legacy)) == replace(result, eri_precision=None)
+    with pytest.raises(ValueError, match="eri_precision must be"):
+        replace(result, eri_precision="fp16")
 
 
 @pytest.mark.gpu

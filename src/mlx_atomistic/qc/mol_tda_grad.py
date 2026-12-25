@@ -198,6 +198,9 @@ _GXC_REL_STEP: float = 2e-3
 _GXC_MIN_REL_SCALE: float = 1e-150
 _FP32_CPKS_TOL_FLOOR: float = 1e-5
 _GMRES_RESTART: int = 20
+# Largest error in Hartree of the Fock matrix behind a close root, for supplied integrals and SCF
+# results. Default SCF thresholds leave about 1e-8 and FP32 integrals about 1e-6.
+_CLOSE_ROOT_FOCK_TOL_HA: float = 1e-7
 _GRID_LEVEL_INT_MAP: dict[int, GridLevel] = {
     1: "coarse",
     2: "medium",
@@ -2245,6 +2248,17 @@ def _run_ri_tda_gradient_once(
     else:
         eff_rks_cfg = replace(rks_config, functional=spec, grid_level=mol_grid.level)
 
+    def _build_core_hamiltonian() -> tuple[np.ndarray, np.ndarray]:
+        kinetic = compute_kinetic_matrix(orb_basis)
+        nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
+        if pc_field is not None and pc_field.n_charges > 0:
+            nuclear = nuclear + compute_point_charge_attraction(
+                pc_field,
+                orb_basis,
+                backend="cpu",
+            )
+        return kinetic, nuclear
+
     if integrals is None:
         eri_3c_scf_raw = compute_eri_3c_for_grad(
             orb_basis,
@@ -2272,14 +2286,7 @@ def _run_ri_tda_gradient_once(
             eri_3c_scf_raw,
             lindep=lindep_val,
         )
-        kinetic = compute_kinetic_matrix(orb_basis)
-        nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
-        if pc_field is not None and pc_field.n_charges > 0:
-            nuclear = nuclear + compute_point_charge_attraction(
-                pc_field,
-                orb_basis,
-                backend="cpu",
-            )
+        kinetic, nuclear = _build_core_hamiltonian()
         ints_work = _make_local_ri_integrals(
             system,
             orb_basis,
@@ -2402,20 +2409,24 @@ def _run_ri_tda_gradient_once(
     c_act = np.ascontiguousarray(c_mo[:, n_frz:n_occ], dtype=np.float64)
     c_vir = np.ascontiguousarray(c_mo[:, n_occ:n_mo], dtype=np.float64)
 
+    def _build_fock(density: np.ndarray, h_core: np.ndarray, b_tensor: np.ndarray) -> np.ndarray:
+        return _build_rks_fock(
+            density,
+            h_core,
+            orb_basis,
+            mol_grid,
+            spec,
+            b_tensor,
+            b_lr,
+            ao_cache=ao_cache,
+            density_floor=eff_rks_cfg.density_floor,
+        )
+
+    h_core_work = ints_work.kinetic + ints_work.nuclear
     if rks_result is not None:
         validate_supplied_scf(
             rks,
-            lambda density: _build_rks_fock(
-                density,
-                ints_work.kinetic + ints_work.nuclear,
-                orb_basis,
-                mol_grid,
-                spec,
-                b_scf,
-                b_lr,
-                ao_cache=ao_cache,
-                density_floor=eff_rks_cfg.density_floor,
-            ),
+            lambda density: _build_fock(density, h_core_work, b_scf),
             "rks_result",
             is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used),
         )
@@ -2490,20 +2501,56 @@ def _run_ri_tda_gradient_once(
     is_fp32_scf = rks.backend_used == "mlx_fp32" or (
         spec.has_dft_xc and rks.grid_backend_used == "mlx_fp32"
     )
+    is_fp32_reference = is_fp32_eri or is_fp32_scf or rks.eri_precision == "fp32"
+
+    def _require_float64_reference() -> None:
+        # Rounding of the integrals or orbitals stays in them after a cast to float64, and an
+        # older or edited result can carry no label or a wrong one. The labels only refuse early.
+        if is_fp32_reference:
+            msg = (
+                "RI-TDA roots within 1e-3 Ha need float64 integrals and Kohn-Sham orbitals. "
+                "Pass eri_precision='fp64', do not supply FP32 integrals or an rks_result that "
+                "was solved in FP32 or with FP32 integrals, and use backend='cpu' and "
+                "grid_backend='cpu' in rks_config"
+            )
+            raise ValueError(msg)
+        if integrals is None and rks_result is None:
+            return
+        fock = _build_fock(rks.density_matrix, h_core_work, b_scf)
+        error = float(np.max(np.abs(c_mo.T @ fock @ c_mo - np.diag(eps_mo))))
+        if integrals is not None:
+            eri_3c = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                schwarz_tol=scf_schwarz_tol,
+                precision="fp64",
+                backend="cpu",
+            )
+            if scf_schwarz_active:
+                apply_eri_3c_schwarz_mask(
+                    eri_3c, orb_basis, scf_aux, schwarz_tol=scf_schwarz_tol, in_place=True
+                )
+            _, b_exact = _build_b_from_factor(j2c_scf_sym, factor_scf, eri_3c, lindep=lindep_val)
+            exact = _build_fock(rks.density_matrix, sum(_build_core_hamiltonian()), b_exact)
+            error = max(error, float(np.max(np.abs(c_mo.T @ (fock - exact) @ c_mo))))
+        if not error <= _CLOSE_ROOT_FOCK_TOL_HA:
+            msg = (
+                "RI-TDA roots within 1e-3 Ha need more accurate inputs than the supplied "
+                f"integrals or rks_result (Fock matrix error {error:.1e} Ha > "
+                f"{_CLOSE_ROOT_FOCK_TOL_HA:.0e} Ha). Build the integrals with "
+                "eri_precision='fp64' and solve the SCF with its default or tighter thresholds, "
+                "or omit both"
+            )
+            raise ValueError(msg)
 
     def _refine_roots(n_requested: int) -> TDDFTResult:
-        # A float64 solve cannot remove rounding that the integrals or orbitals already hold.
         nonlocal root_backends
         is_own_choice = integrals is None and rks_result is None and eri_prec_opt is None
         if is_fp32_eri and not is_fp32_scf and is_own_choice:
             raise _NeedsTDAFloat64Integrals((orb_basis, c_act, c_vir))
-        if is_fp32_eri or is_fp32_scf:
-            msg = (
-                "RI-TDA roots within 1e-3 Ha need float64 integrals and Kohn-Sham orbitals. "
-                "Pass eri_precision='fp64', do not supply FP32 integrals or an FP32 rks_result, "
-                "and use backend='cpu' and grid_backend='cpu' in rks_config"
-            )
-            raise ValueError(msg)
+        if is_fp32_reference:
+            _require_float64_reference()
         root_backends = ("cpu", "cpu")
         return _solve_roots(n_requested)
 
@@ -2593,7 +2640,7 @@ def _run_ri_tda_gradient_once(
     # FP32 rounding of size r rotates two roots into each other by about r / gap, and the force
     # error follows that angle. A fresh solve with a close root is therefore repeated in float64.
     can_refine = tda_result is None and (
-        is_fp32_eri or is_fp32_scf or "mlx_fp32" in (tda.backend_used, tda.grid_backend_used)
+        is_fp32_reference or "mlx_fp32" in (tda.backend_used, tda.grid_backend_used)
     )
     n_refine = 0
     probe_energies: np.ndarray | None = None
@@ -2629,9 +2676,10 @@ def _run_ri_tda_gradient_once(
     selected_state_idx = root0 + 1
 
     def _solve_check_energies(n_needed: int) -> np.ndarray:
-        if probe_energies is not None:
-            return probe_energies
-        return _solve_roots(n_needed).excitation_energies
+        nonlocal probe_energies
+        if probe_energies is None:
+            probe_energies = _solve_roots(n_needed).excitation_energies
+        return probe_energies
 
     omega = float(tda.excitation_energies[root0])
     validate_nondegenerate_root(
@@ -2643,6 +2691,9 @@ def _run_ri_tda_gradient_once(
         tol=_EXCITED_STATE_DEGENERACY_TOL,
         solve_energies=_solve_check_energies if tda_result is None else None,
     )
+    energies = tda.excitation_energies if probe_energies is None else probe_energies
+    if _min_root_gap(energies, root0, omega_ref=omega) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+        _require_float64_reference()
 
     x_amp = np.ascontiguousarray(phase_sign * tda.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
@@ -3193,7 +3244,10 @@ def run_ri_tda_gradient(
             ``point_charges``. Its functional parameters and density floor must
             match. Its orbitals and orbital energies must satisfy the Fock matrix
             rebuilt on the current grid. If they do so on an explicit ``grid`` other
-            than the one of the SCF, a `RuntimeWarning` says so.
+            than the one of the SCF, a `RuntimeWarning` says so. If another root lies
+            within ``1e-3`` Hartree of the target, the result must also be accurate
+            to ``1e-7`` Hartree in that matrix and must not come from an FP32 solver
+            or FP32 integrals. The default thresholds of `run_rks` are enough.
         tda_result: Optional converged `TDDFTResult` with ``method="tda"``
             matching ``rks_result``, ``functional``, ``spin_state``, and
             ``n_frozen``, with orthonormal amplitudes, every root below the
@@ -3204,7 +3258,8 @@ def run_ri_tda_gradient(
             both have used the functional parameters, grid, and density floor of
             this gradient. A result that does not record them is not compared.
         integrals: Optional `RIIntegrals` matching the requested bases and
-            embedding.
+            embedding. For a target with another root within ``1e-3`` Hartree, they
+            are compared with integrals rebuilt in float64.
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids.
         rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted. An
@@ -3268,8 +3323,8 @@ def run_ri_tda_gradient(
             ``state_index`` exceeds the TDA space, SCF or TDA fails to
             converge, precomputed results are unconverged or mismatched, the
             target state is degenerate with an adjacent root within ``1e-6``
-            Hartree, or a freshly solved target has another root within ``1e-3``
-            Hartree while FP32 integrals or an FP32 Kohn-Sham reference were
+            Hartree, or another root lies within ``1e-3`` Hartree of the target
+            while FP32 or otherwise inaccurate integrals or Kohn-Sham orbitals were
             requested or supplied.
         StateTrackingError: If ``reference_amplitudes`` is supplied and state
             tracking fails overlap or ambiguity checks.
