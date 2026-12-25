@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
@@ -26,6 +27,7 @@ from mlx_atomistic.qc.integrals import (
 from mlx_atomistic.qc.mol_grids import (
     GridAOCache,
     MolecularGrid,
+    _validate_grid_geometry,
     build_molecular_grid,
     prepare_grid_ao_cache,
 )
@@ -257,6 +259,11 @@ class TDDFTResult:
             ``"mlx_fp32"``).
         grid_backend_used: Resolved XC grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
+        scf_model: Functional parameters, density floor and grid identity of the SCF
+            reference, or ``None`` if the reference does not record them.
+        response_model: The same for the response kernel. After an override it can
+            describe another method. ``response_model.differences_from(scf_model)``
+            lists the differences.
     """
 
     excitation_energies: np.ndarray
@@ -279,6 +286,8 @@ class TDDFTResult:
     n_virt: int
     backend_used: TDDFTBackend
     grid_backend_used: GridBackend
+    scf_model: KSModel | None = None
+    response_model: KSModel | None = None
 
     def __post_init__(self) -> None:
         e_ha = _freeze_array(self.excitation_energies, "excitation_energies")
@@ -351,6 +360,8 @@ class TDDFTResult:
             and self.n_virt == other.n_virt
             and self.backend_used == other.backend_used
             and self.grid_backend_used == other.grid_backend_used
+            and self.scf_model == other.scf_model
+            and self.response_model == other.response_model
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
@@ -404,6 +415,11 @@ class UTDAResult:
             ``"mlx_fp32"``).
         grid_backend_used: Resolved XC grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
+        scf_model: Functional parameters, density floor and grid identity of the SCF
+            reference, or ``None`` if the reference does not record them.
+        response_model: The same for the response kernel. After an override it can
+            describe another method. ``response_model.differences_from(scf_model)``
+            lists the differences.
     """
 
     excitation_energies: np.ndarray
@@ -428,6 +444,8 @@ class UTDAResult:
     n_virt_beta: int
     backend_used: TDDFTBackend
     grid_backend_used: GridBackend
+    scf_model: KSModel | None = None
+    response_model: KSModel | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.functional, str) or not self.functional.strip():
@@ -527,6 +545,8 @@ class UTDAResult:
             and self.n_virt_beta == other.n_virt_beta
             and self.backend_used == other.backend_used
             and self.grid_backend_used == other.grid_backend_used
+            and self.scf_model == other.scf_model
+            and self.response_model == other.response_model
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
@@ -580,6 +600,11 @@ class SFTDAResult:
             ``"mlx_fp32"``).
         grid_backend_used: Resolved XC grid contraction backend (``"cpu"`` or
             ``"mlx_fp32"``).
+        scf_model: Functional parameters, density floor and grid identity of the SCF
+            reference, or ``None`` if the reference does not record them.
+        response_model: The same for the response kernel. After an override it can
+            describe another method. ``response_model.differences_from(scf_model)``
+            lists the differences.
     """
 
     excitation_energies: np.ndarray
@@ -598,6 +623,8 @@ class SFTDAResult:
     n_virt_beta: int
     backend_used: TDDFTBackend
     grid_backend_used: GridBackend
+    scf_model: KSModel | None = None
+    response_model: KSModel | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.functional, str) or not self.functional.strip():
@@ -668,6 +695,8 @@ class SFTDAResult:
             and self.n_virt_beta == other.n_virt_beta
             and self.backend_used == other.backend_used
             and self.grid_backend_used == other.grid_backend_used
+            and self.scf_model == other.scf_model
+            and self.response_model == other.response_model
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
@@ -2364,6 +2393,93 @@ def _ri_diag_j_and_k1(
     return j_diag, k1_diag
 
 
+def _inherit_ks_options(
+    result: RKSResult | UKSResult,
+    functional: str | FunctionalSpec | None,
+    grid: MolecularGrid | None,
+    density_floor: float | None,
+    name: str,
+) -> tuple[FunctionalSpec, MolecularGrid | None, float]:
+    """Fill omitted options with those of the SCF.
+
+    The grid stays ``None`` if it has to be built from ``result.grid_level``.
+    """
+
+    model = result.ks_model
+    if model is None:
+        spec = resolve_functional(result.functional if functional is None else functional)
+        return spec, grid, _DEFAULT_DENSITY_FLOOR if density_floor is None else density_floor
+    if result.functional != model.functional.name or (
+        model.grid_fingerprint is not None
+        and (result.grid_level, result.grid_points) != (model.grid_level, model.grid_points)
+    ):
+        msg = (
+            f"{name}.functional, grid_level or grid_points does not match {name}.ks_model. Pass "
+            "the result as returned by the SCF, and use the functional and grid arguments to "
+            "select another response method"
+        )
+        raise ValueError(msg)
+    spec = model.functional if functional is None else resolve_functional(functional)
+    if density_floor is None:
+        density_floor = model.density_floor
+    return (
+        spec,
+        model.grid if grid is None else grid,
+        _DEFAULT_DENSITY_FLOOR if density_floor is None else density_floor,
+    )
+
+
+def _resolve_ks_models(
+    result: RKSResult | UKSResult,
+    spec: FunctionalSpec,
+    basis: BasisSet,
+    grid: MolecularGrid | None,
+    density_floor: float,
+    *,
+    is_grid_omitted: bool,
+    name: str,
+    method: str,
+) -> tuple[KSModel | None, KSModel]:
+    """Return the models of the SCF and of the response, and compare them.
+
+    An explicit override that changes the model raises a warning. Omitting the grid asks for
+    the one of the SCF, so another grid is then an error. Neither model keeps a reference to
+    the grid, because no later step inherits from a response.
+    """
+
+    if grid is not None and spec.has_dft_xc:
+        _validate_grid_geometry(grid, basis)
+    response_model = KSModel.from_inputs(spec, density_floor, grid).without_grid()
+    if result.ks_model is None:
+        return None, response_model
+    scf_model = result.ks_model.without_grid()
+    if (
+        is_grid_omitted
+        and scf_model.grid_fingerprint is not None
+        and response_model.grid_fingerprint is not None
+        and response_model.grid_fingerprint != scf_model.grid_fingerprint
+    ):
+        source = (
+            f"The grid rebuilt from {name}.grid_level"
+            if result.ks_model.grid is None
+            else f"{name}.ks_model.grid"
+        )
+        msg = (
+            f"{source} is not the grid that the SCF used. Pass the SCF grid as grid, or rerun "
+            "the SCF"
+        )
+        raise ValueError(msg)
+    differences = response_model.differences_from(scf_model)
+    if differences:
+        msg = (
+            f"{method} uses another Kohn-Sham model than its SCF reference: "
+            f"{', '.join(differences)}. The orbitals and the response kernel then belong to "
+            "different methods. Omit functional, grid and density_floor to use those of the SCF"
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=3)
+    return scf_model, response_model
+
+
 def _resolve_basis_grid_and_lr(
     system: MolecularSystem,
     basis: str | BasisSet,
@@ -2959,7 +3075,7 @@ def run_ri_tda(
     functional: str | FunctionalSpec | None = None,
     dipole_ao: np.ndarray | None = None,
     ao_cache: GridAOCache | None = None,
-    density_floor: float = _DEFAULT_DENSITY_FLOOR,
+    density_floor: float | None = None,
 ) -> TDDFTResult:
     """Compute closed-shell density-fitted Tamm-Dancoff TDDFT (RI-TDA) states.
 
@@ -2978,8 +3094,9 @@ def run_ri_tda(
             ``B_lr(omega)`` for range-separated hybrids such as ``"cam-b3lyp"``.
         aux_basis: Optional SCF auxiliary basis used to construct ``b_lr_tensor``
             when omitted for range-separated hybrids.
-        grid: Optional prebuilt `MolecularGrid`. Built at
-            ``rks_result.grid_level`` when omitted.
+        grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
+            omitted, and raises if that grid cannot be recovered. A result without
+            ``ks_model`` uses the standard grid of ``rks_result.grid_level``.
         n_roots: Number of lowest excited states to compute. Defaults to ``4``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
             Defaults to ``"singlet"``.
@@ -2992,13 +3109,18 @@ def run_ri_tda(
             subspace accumulation).
         grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
             or ``"mlx_fp32"``.
-        functional: Optional functional name or `FunctionalSpec` overriding
-            ``rks_result.functional``.
+        functional: Optional functional name or `FunctionalSpec`. Uses the functional
+            of the SCF with all its parameters when omitted. A result without
+            ``ks_model`` supplies only its name.
         dipole_ao: Optional precomputed AO electric dipole tensor of shape
             ``(3, n_ao, n_ao)``.
         ao_cache: Optional precomputed `GridAOCache` reused for XC response.
-        density_floor: Positive density cutoff masking quadrature tail points.
-            Defaults to ``1e-15``.
+        density_floor: Positive density cutoff masking quadrature tail points. Uses
+            the value of the SCF when omitted, or ``1e-15`` if the result does not
+            record it.
+
+    An explicit functional, grid or floor may differ from the SCF. This raises a
+    `RuntimeWarning`, and ``scf_model`` and ``response_model`` of the result record both.
 
     Returns:
         Frozen `TDDFTResult` with ``method="tda"``, excitation energies,
@@ -3015,7 +3137,8 @@ def run_ri_tda(
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
-    floor = _require_pos_float(density_floor, "density_floor")
+    if density_floor is not None:
+        density_floor = _require_pos_float(density_floor, "density_floor")
     ao_cache_val = _validate_optional_ao_cache(ao_cache)
     resolved_backend = resolve_tddft_backend(backend)
     resolved_grid_backend = resolve_grid_backend(grid_backend)
@@ -3027,12 +3150,14 @@ def run_ri_tda(
         msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
         raise ValueError(msg)
 
-    spec = resolve_functional(rks_result.functional if functional is None else functional)
+    spec, response_grid, floor = _inherit_ks_options(
+        rks_result, functional, grid, density_floor, "rks_result"
+    )
     orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
         system,
         basis,
         aux_basis,
-        grid,
+        response_grid,
         rks_result.grid_level,
         b_lr_tensor,
         spec,
@@ -3040,6 +3165,16 @@ def run_ri_tda(
     )
     n_occ_act, n_virt = _validate_rks_and_integrals(
         rks_result, integrals, system, orb_basis, scf_aux, n_frz
+    )
+    scf_model, response_model = _resolve_ks_models(
+        rks_result,
+        spec,
+        orb_basis,
+        mol_grid,
+        floor,
+        is_grid_omitted=grid is None,
+        name="rks_result",
+        method="RI-TDA",
     )
     n_dim = n_occ_act * n_virt
     if n_req > n_dim:
@@ -3178,6 +3313,8 @@ def run_ri_tda(
         n_virt=n_virt,
         backend_used=resolved_backend,
         grid_backend_used=resolved_grid_backend,
+        scf_model=scf_model,
+        response_model=response_model,
     )
 
 
@@ -3200,7 +3337,7 @@ def run_ri_tddft(
     functional: str | FunctionalSpec | None = None,
     dipole_ao: np.ndarray | None = None,
     ao_cache: GridAOCache | None = None,
-    density_floor: float = _DEFAULT_DENSITY_FLOOR,
+    density_floor: float | None = None,
 ) -> TDDFTResult:
     """Compute closed-shell full Casida linear-response RI-TDDFT (RPA) states.
 
@@ -3221,8 +3358,9 @@ def run_ri_tddft(
             ``B_lr(omega)`` for range-separated hybrids such as ``"cam-b3lyp"``.
         aux_basis: Optional SCF auxiliary basis used to construct ``b_lr_tensor``
             when omitted for range-separated hybrids.
-        grid: Optional prebuilt `MolecularGrid`. Built at
-            ``rks_result.grid_level`` when omitted.
+        grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
+            omitted, and raises if that grid cannot be recovered. A result without
+            ``ks_model`` uses the standard grid of ``rks_result.grid_level``.
         n_roots: Number of lowest excited states to compute. Defaults to ``4``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
             Defaults to ``"singlet"``.
@@ -3234,13 +3372,18 @@ def run_ri_tddft(
             ``"mlx_fp32"``.
         grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
             or ``"mlx_fp32"``.
-        functional: Optional functional name or `FunctionalSpec` overriding
-            ``rks_result.functional``.
+        functional: Optional functional name or `FunctionalSpec`. Uses the functional
+            of the SCF with all its parameters when omitted. A result without
+            ``ks_model`` supplies only its name.
         dipole_ao: Optional precomputed AO electric dipole tensor of shape
             ``(3, n_ao, n_ao)``.
         ao_cache: Optional precomputed `GridAOCache` reused for XC response.
-        density_floor: Positive density cutoff masking quadrature tail points.
-            Defaults to ``1e-15``.
+        density_floor: Positive density cutoff masking quadrature tail points. Uses
+            the value of the SCF when omitted, or ``1e-15`` if the result does not
+            record it.
+
+    An explicit functional, grid or floor may differ from the SCF. This raises a
+    `RuntimeWarning`, and ``scf_model`` and ``response_model`` of the result record both.
 
     Returns:
         Frozen `TDDFTResult` with ``method="rpa"``, excitation energies,
@@ -3259,7 +3402,8 @@ def run_ri_tddft(
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
-    floor = _require_pos_float(density_floor, "density_floor")
+    if density_floor is not None:
+        density_floor = _require_pos_float(density_floor, "density_floor")
     ao_cache_val = _validate_optional_ao_cache(ao_cache)
     resolved_backend = resolve_tddft_backend(backend)
     resolved_grid_backend = resolve_grid_backend(grid_backend)
@@ -3271,12 +3415,14 @@ def run_ri_tddft(
         msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
         raise ValueError(msg)
 
-    spec = resolve_functional(rks_result.functional if functional is None else functional)
+    spec, response_grid, floor = _inherit_ks_options(
+        rks_result, functional, grid, density_floor, "rks_result"
+    )
     orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
         system,
         basis,
         aux_basis,
-        grid,
+        response_grid,
         rks_result.grid_level,
         b_lr_tensor,
         spec,
@@ -3284,6 +3430,16 @@ def run_ri_tddft(
     )
     n_occ_act, n_virt = _validate_rks_and_integrals(
         rks_result, integrals, system, orb_basis, scf_aux, n_frz
+    )
+    scf_model, response_model = _resolve_ks_models(
+        rks_result,
+        spec,
+        orb_basis,
+        mol_grid,
+        floor,
+        is_grid_omitted=grid is None,
+        name="rks_result",
+        method="RI-TDDFT",
     )
     n_dim = n_occ_act * n_virt
     if n_req > n_dim:
@@ -3498,6 +3654,8 @@ def run_ri_tddft(
         n_virt=n_virt,
         backend_used=resolved_backend,
         grid_backend_used=resolved_grid_backend,
+        scf_model=scf_model,
+        response_model=response_model,
     )
 
 
@@ -3519,7 +3677,7 @@ def run_ri_utda(
     functional: str | FunctionalSpec | None = None,
     dipole_ao: np.ndarray | None = None,
     ao_cache: GridAOCache | None = None,
-    density_floor: float = _DEFAULT_DENSITY_FLOOR,
+    density_floor: float | None = None,
 ) -> UTDAResult:
     """Compute spin-unrestricted open-shell collinear RI-UTDA excited states.
 
@@ -3538,8 +3696,9 @@ def run_ri_utda(
             ``B_lr(omega)`` for range-separated hybrids.
         aux_basis: Optional SCF auxiliary basis used to build ``b_lr_tensor``
             when omitted for range-separated hybrids.
-        grid: Optional prebuilt `MolecularGrid`. Built at
-            ``uks_result.grid_level`` when omitted.
+        grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
+            omitted, and raises if that grid cannot be recovered. A result without
+            ``ks_model`` uses the standard grid of ``uks_result.grid_level``.
         n_roots: Number of lowest excited states to compute. Defaults to ``4``.
         n_frozen: Number of lowest core orbitals to freeze per spin channel.
             Defaults to ``0``.
@@ -3549,13 +3708,18 @@ def run_ri_utda(
             ``"mlx_fp32"``.
         grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
             or ``"mlx_fp32"``.
-        functional: Optional functional name or `FunctionalSpec` overriding
-            ``uks_result.functional``.
+        functional: Optional functional name or `FunctionalSpec`. Uses the functional
+            of the SCF with all its parameters when omitted. A result without
+            ``ks_model`` supplies only its name.
         dipole_ao: Optional precomputed AO electric dipole tensor of shape
             ``(3, n_ao, n_ao)``.
         ao_cache: Optional precomputed `GridAOCache` reused for XC response.
-        density_floor: Positive density cutoff masking quadrature tail points.
-            Defaults to ``1e-15``.
+        density_floor: Positive density cutoff masking quadrature tail points. Uses
+            the value of the SCF when omitted, or ``1e-15`` if the result does not
+            record it.
+
+    An explicit functional, grid or floor may differ from the SCF. This raises a
+    `RuntimeWarning`, and ``scf_model`` and ``response_model`` of the result record both.
 
     Returns:
         Frozen `UTDAResult` with excitation energies, spin-resolved amplitudes,
@@ -3570,7 +3734,8 @@ def run_ri_utda(
     n_frz = _require_nonneg_int(n_frozen, "n_frozen")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
-    floor = _require_pos_float(density_floor, "density_floor")
+    if density_floor is not None:
+        density_floor = _require_pos_float(density_floor, "density_floor")
     ao_cache_val = _validate_optional_ao_cache(ao_cache)
     resolved_backend = resolve_tddft_backend(backend)
     resolved_grid_backend = resolve_grid_backend(grid_backend)
@@ -3582,18 +3747,30 @@ def run_ri_utda(
         msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
         raise ValueError(msg)
 
-    spec = resolve_functional(uks_result.functional if functional is None else functional)
+    spec, response_grid, floor = _inherit_ks_options(
+        uks_result, functional, grid, density_floor, "uks_result"
+    )
     orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
         system,
         basis,
         aux_basis,
-        grid,
+        response_grid,
         uks_result.grid_level,
         b_lr_tensor,
         spec,
         integrals.n_ao,
     )
     _validate_uks_and_integrals(uks_result, integrals, system, orb_basis, scf_aux)
+    scf_model, response_model = _resolve_ks_models(
+        uks_result,
+        spec,
+        orb_basis,
+        mol_grid,
+        floor,
+        is_grid_omitted=grid is None,
+        name="uks_result",
+        method="RI-UTDA",
+    )
 
     max_frozen = min(int(uks_result.n_alpha), int(uks_result.n_beta))
     if n_frz > max_frozen:
@@ -3922,6 +4099,8 @@ def run_ri_utda(
         n_virt_beta=nvb,
         backend_used=resolved_backend,
         grid_backend_used=resolved_grid_backend,
+        scf_model=scf_model,
+        response_model=response_model,
     )
 
 
@@ -3983,7 +4162,7 @@ def run_ri_sftda(
     grid_backend: GridBackend = "cpu",
     functional: str | FunctionalSpec | None = None,
     ao_cache: GridAOCache | None = None,
-    density_floor: float = _DEFAULT_DENSITY_FLOOR,
+    density_floor: float | None = None,
 ) -> SFTDAResult:
     """Compute collinear spin-flip RI-SF-TDA states (alpha_occ -> beta_virt).
 
@@ -4023,8 +4202,9 @@ def run_ri_sftda(
             ``B_lr(omega)`` for range-separated hybrids.
         aux_basis: Optional SCF auxiliary basis used to build ``b_lr_tensor``
             when omitted for range-separated hybrids.
-        grid: Optional prebuilt `MolecularGrid`. Built at
-            ``uks_result.grid_level`` when omitted.
+        grid: Optional prebuilt `MolecularGrid`. Uses the grid of the SCF when
+            omitted, and raises if that grid cannot be recovered. A result without
+            ``ks_model`` uses the standard grid of ``uks_result.grid_level``.
         n_roots: Number of lowest spin-flip states to compute. Defaults to ``4``.
         tol: Davidson residual convergence tolerance. Defaults to ``1e-7``.
         max_iter: Maximum Davidson iterations. Defaults to ``200``.
@@ -4032,11 +4212,16 @@ def run_ri_sftda(
             ``"mlx_fp32"``.
         grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
             or ``"mlx_fp32"``.
-        functional: Optional functional name or `FunctionalSpec` overriding
-            ``uks_result.functional``.
+        functional: Optional functional name or `FunctionalSpec`. Uses the functional
+            of the SCF with all its parameters when omitted. A result without
+            ``ks_model`` supplies only its name.
         ao_cache: Optional precomputed `GridAOCache` reused for XC response.
-        density_floor: Positive density cutoff masking quadrature tail points.
-            Defaults to ``1e-15``.
+        density_floor: Positive density cutoff masking quadrature tail points. Uses
+            the value of the SCF when omitted, or ``1e-15`` if the result does not
+            record it.
+
+    An explicit functional, grid or floor may differ from the SCF. This raises a
+    `RuntimeWarning`, and ``scf_model`` and ``response_model`` of the result record both.
 
     Returns:
         Frozen `SFTDAResult` with spin-flip excitation energies, normalized
@@ -4051,7 +4236,8 @@ def run_ri_sftda(
     n_req = _require_pos_int(n_roots, "n_roots")
     tol_val = _require_pos_float(tol, "tol")
     max_it = _require_pos_int(max_iter, "max_iter")
-    floor = _require_pos_float(density_floor, "density_floor")
+    if density_floor is not None:
+        density_floor = _require_pos_float(density_floor, "density_floor")
     ao_cache_val = _validate_optional_ao_cache(ao_cache)
     resolved_backend = resolve_tddft_backend(backend)
     resolved_grid_backend = resolve_grid_backend(grid_backend)
@@ -4063,18 +4249,30 @@ def run_ri_sftda(
         msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
         raise ValueError(msg)
 
-    spec = resolve_functional(uks_result.functional if functional is None else functional)
+    spec, response_grid, floor = _inherit_ks_options(
+        uks_result, functional, grid, density_floor, "uks_result"
+    )
     orb_basis, scf_aux, mol_grid, b_lr = _resolve_basis_grid_and_lr(
         system,
         basis,
         aux_basis,
-        grid,
+        response_grid,
         uks_result.grid_level,
         b_lr_tensor,
         spec,
         integrals.n_ao,
     )
     _validate_uks_and_integrals(uks_result, integrals, system, orb_basis, scf_aux)
+    scf_model, response_model = _resolve_ks_models(
+        uks_result,
+        spec,
+        orb_basis,
+        mol_grid,
+        floor,
+        is_grid_omitted=grid is None,
+        name="uks_result",
+        method="RI-SF-TDA",
+    )
 
     n_mo = int(uks_result.n_mo)
     noa = int(uks_result.n_alpha)
@@ -4213,4 +4411,6 @@ def run_ri_sftda(
         n_virt_beta=nvb,
         backend_used=resolved_backend,
         grid_backend_used=resolved_grid_backend,
+        scf_model=scf_model,
+        response_model=response_model,
     )
