@@ -16,6 +16,20 @@ The periodic implementation has verified results for specific workloads, but
 is not broadly chemically certified. Capability claims are tied to the
 [material-validation summary](./benchmarks/dft-material-validation.md).
 
+## Hamiltonian precision on Metal
+
+`source` Set `PeriodicSCFConfig(hpsi_precision="compensated")` to use
+compensated direct Fourier sums for the local Hamiltonian action and shorter
+GTH projector reductions. This mode requires Metal. It keeps complex64
+storage and can cost more than the default FFT, especially on large grids.
+The selection applies to one solve and is recorded in the batch policy.
+It does not change the XC functional or the convergence thresholds.
+
+Use a tighter inner Davidson tolerance if the returned orbitals need
+additional accuracy. The [60 Ha cold-start check](./dft-gth-transferability.md#cold-start-metal-precision-check-at-60-ha)
+uses `1.45e-6` internally and checks every orbital against `2e-6` using
+an independent complex128 application.
+
 ## Nonlocal Pseudopotentials
 
 The legacy UPF and GTH metadata path converts projectors into normalized

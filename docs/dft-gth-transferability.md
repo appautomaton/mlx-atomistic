@@ -388,6 +388,35 @@ MLX_ATOMISTIC_DEVICE=cpu uv run --no-sync python scripts/compare_mgo_120g80_cont
   --json
 ```
 
+### Cold-start Metal precision check at 60 Ha
+
+`current-verified` On 25 December 2026, the public `run_periodic_scf` path
+with `hpsi_precision="compensated"` converged from a uniform density at
+q10 volume index 5 (60 Ha, 48³ grid, eight explicit k-points). The runtime
+fingerprint was `4a9b110092225496691e7eb1b510a21e2ca8beb3372be86ea0b74f196a451ce2`.
+All 408 observed Hamiltonian applications used Metal. The method uses
+compensated direct Fourier sums for the local potential, 32-term blocks
+for nonlocal projector overlaps and a tighter inner Davidson tolerance
+of `1.45e-6`. The outer orbital limit stays at `2e-6`. The standalone
+process caps the trial at 22 iterations and leaves runtime defaults intact.
+
+The cold solve took 16 SCF iterations. The maximum reported orbital
+residual was `1.4472e-6` or less. Reapplying the final input Hamiltonian
+to the returned orbitals with NumPy complex128 gave a maximum of
+`1.6096e-6` or less across all 64 eigenpairs. This check tests arithmetic
+on the same rounded operator inputs. It does not establish cutoff
+convergence, forces, transferability or production speed. The original
+rejection remains in the matrix. Keep this as a regression case unless
+a production workload needs the high-cutoff path.
+
+Run in a separate process on Metal. The script prints one JSON report
+and saves no density, orbitals or checkpoints.
+
+```bash
+MLX_ATOMISTIC_DEVICE=gpu uv run --locked python scripts/diagnose_mgo_metal_precision.py \
+  --manifest results/dft-mgo-transferability/workload-v2/manifest.json
+```
+
 ### Repeating the diagnostics
 
 `source` inputs use the q10 workload fingerprint above and DFT runtime

@@ -618,6 +618,10 @@ class _PeriodicSCFController:
     ) -> _PeriodicSCFController:
         scf_config = PeriodicSCFConfig() if config is None else config
         compact_policy = scf_config._compact_batch_policy()
+        if compact_policy.hpsi_precision == "compensated" and (
+            mx.default_device().type != mx.DeviceType.gpu or not mx.metal.is_available()
+        ):
+            raise RuntimeError("compensated Hpsi requires Metal")
         spin = scf_config.spin
         if spin is not None and xc_functional is not None:
             msg = "collinear spin does not accept an unpolarized xc_functional"

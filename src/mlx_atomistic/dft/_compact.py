@@ -234,6 +234,7 @@ class _CompactBatchPolicy:
     max_padding_fraction: float = _COMPACT_DEFAULT_MAX_PADDING_FRACTION
     max_transient_bytes: int = _COMPACT_DEFAULT_MAX_TRANSIENT_BYTES
     shape_policy: str = "stable"
+    hpsi_precision: str = "standard"
 
     LANE_CAPACITY_BUCKETS: ClassVar[tuple[int, ...]] = (1, 2, 4, 8)
     VECTOR_CAPACITY_BUCKETS: ClassVar[tuple[int, ...]] = (4, 8, 16)
@@ -253,6 +254,8 @@ class _CompactBatchPolicy:
         if type(self.max_transient_bytes) is not int or self.max_transient_bytes <= 0:
             msg = "compact max_transient_bytes must be a positive non-bool integer"
             raise ValueError(msg)
+        if self.hpsi_precision not in ("standard", "compensated"):
+            raise ValueError("hpsi_precision must be 'standard' or 'compensated'")
         if self.shape_policy not in {"stable", "finite-buckets"}:
             msg = "compact shape_policy must be 'stable' or 'finite-buckets'"
             raise ValueError(msg)
@@ -1070,6 +1073,7 @@ class _CompactBatch:
     lane_padding_elements: int
     vector_padding_elements: int
     estimated_transient_bytes: int
+    hpsi_precision: str = "standard"
 
     _DEFAULT_MAX_PADDING_FRACTION = _COMPACT_DEFAULT_MAX_PADDING_FRACTION
     _DEFAULT_MAX_TRANSIENT_BYTES = _COMPACT_DEFAULT_MAX_TRANSIENT_BYTES
@@ -1126,6 +1130,7 @@ class _CompactBatch:
             lane_padding_elements=plan.lane_padding_elements,
             vector_padding_elements=plan.vector_padding_elements,
             estimated_transient_bytes=plan.estimated_transient_bytes,
+            hpsi_precision=policy.hpsi_precision,
         )
 
     @property
@@ -1456,6 +1461,11 @@ class _CompactBatch:
         """Apply a local potential and return unscaled phase-shifted orbitals."""
 
         batched_field = self._batched_potential_field(potential)
+        if self.hpsi_precision == "compensated":
+            from mlx_atomistic.dft._compensated_fourier import compensated_local_pair
+
+            raw, orbitals = compensated_local_pair(self.scatter(), batched_field)
+            return self.gather(raw) / self.grid_size, orbitals
         plan = self._rod_fft_plan()
         if plan is not None:
             tilde_real = self._rod_inverse_unscaled(plan)
