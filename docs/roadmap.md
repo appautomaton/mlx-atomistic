@@ -9,6 +9,10 @@ solvent and protein environment.
 
 ## Delivery and next steps
 
+Track [molecular QC architecture](#molecular-qc-architecture) separately
+from application milestones. Each new method needs its own numerical checks.
+An mVenus prediction tests only the methods and execution paths it uses.
+
 **The next mVenus milestone is to predict a decay rate at a held-out
 light intensity.** The runtime modules and a synthetic check of the
 measurement model are in place. Next, close the
@@ -190,8 +194,9 @@ crystal structure (`7PNN` `mVenus`) end to end.
 
 ### Wave C: Metal-Accelerated Quantum Chemistry and Excited-State Photophysics
 
-Wave C targets visible absorption and emission, dark-state kinetics and
-near-infrared modulation above 700 nm in mVenus and its variants.
+Wave C develops molecular solvers, gradients and photophysics for use
+across systems. Study visible absorption and emission, dark-state kinetics
+and near-infrared modulation above 700 nm in mVenus and its variants.
 Treat anionic `CR2` and protonated `Glu221` as a starting model. Test that
 protonation choice and the role of the lowest triplet (T1) against independent
 observations.
@@ -227,6 +232,65 @@ observations.
    and photophysical rate/kinetics modeling (`einstein_radiative_rate`,
    `broadened_spectrum`, `marcus_jortner_isc_rate`, `solve_master_equation`,
    `compute_optical_modulation_curve`).
+
+#### Molecular QC architecture
+
+`project-derived` This plan extends checks that individual solvers already
+perform. Preserve the public entry points and keep each self-consistent
+field (SCF) loop separate during migration. Keep molecule-specific choices
+in the calling application.
+
+**Separate the electronic model from orbital optimization.** The model
+should compute the energy, spin Fock matrices and the first-order change in
+those matrices under a perturbation. Reuse this response in optimization,
+stability analysis and excited-state calculations for compatible
+perturbations and spin channels. Each solver controls occupations, allowed
+rotations and orbital updates. For example, restricted open-shell
+Hartree–Fock builds its effective Fock matrix from the spin matrices and the
+current closed, open and virtual orbital subspaces.
+
+1. **Preserve method and state identity.** Molecular Kohn–Sham results
+   record the functional name, grid level and point count. Carry the full
+   functional parameters, density floor and grid identity, including points
+   and weights, into response and gradients alongside the basis, embedding,
+   spin and occupations. The RI-TDA gradient already rebuilds the Fock
+   matrix for a supplied result. Test that changing coefficients under the
+   same name or weights at fixed grid size invalidates a previous solution.
+   Distinguish an initial guess from a solution valid for the current
+   inputs. The low-level `run_uks` receives prebuilt integrals and defaults
+   to `spin = n_electrons % 2`. Check that callers with a molecule pass its
+   spin explicitly, as `run_ri_uks` does.
+2. **Check the returned state.** Verify the energy, density and orbital
+   gradient without a level shift against the returned orbitals. Report
+   stationarity, local stability and state selection separately. Mark
+   unchecked stability as unknown. Preserve an explicitly targeted state.
+   RI-CIS and RI-TDA gradients check supplied roots and reject degenerate
+   targets. Apply the same residual and state identity checks to fresh and
+   reused roots. Track nearly degenerate states together and withhold a
+   single-state force if the requested state remains ambiguous.
+3. **Extend the exchange-correlation (XC) interface before adding a new
+   family.** `FunctionalSpec` holds mixing weights, the range-separation
+   parameter and a flag for density gradients. Have each component declare
+   its inputs, spin channels and supported derivative orders. Reject
+   unsupported requests before allocating solver workspaces. Keep pointwise
+   XC evaluation separate from molecular and periodic grid integration,
+   exact exchange and dispersion. Share the molecular code that turns grid
+   derivatives into orbital operators and their response. A meta-GGA such as
+   r²SCAN, which is not supported yet, also needs the contribution from
+   orbital kinetic energy density. For range-separated hybrids, carry the
+   exchange fractions and range parameters through every stage. As each
+   functional moves to this interface, compare energies, potentials,
+   response and gradients with independent float64 references.
+4. **Reuse numerical operations.** Where more than one solver needs a
+   trust-region step, share one routine that minimizes a quadratic model
+   within a step limit. Each method supplies a symmetric Hessian-vector
+   product in its allowed rotation space. Check the Fock response against
+   finite differences along an allowed rotation. If incremental Coulomb and
+   exchange builds are added, test them separately from nonlinear XC
+   updates. Count all buffers in use at the same time against the memory
+   budget. Follow the [device plan](#device-placement), record the actual
+   backend, precision and fallback reason, and compare each optimized path
+   with CPU float64.
 
 #### Parallel development for mVenus
 
