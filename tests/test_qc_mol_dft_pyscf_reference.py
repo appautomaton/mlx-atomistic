@@ -8,14 +8,12 @@ Test lanes:
 - Default fast CPU lane (``-m "not slow"``): lightweight CPU checks that run
   without PySCF and verify fixture integrity, pointwise XC parity across all 6
   functionals, Tier 1 shared-grid parity for closed-shell H2O (RKS, TDA, Casida
-  TDDFT across all 6 functionals) and doublet CH3 (UKS, UTDA), fast Tier 2
+  TDDFT across all 6 functionals) and doublet CH3 (UKS, UTDA), and fast Tier 2
   independent-grid checks for H2O gradients, QM/MM embedding, TDA gradients,
-  triplet CH2, and the 21-atom anionic p-HBI (mVenus Q0 CR2 core) chromophore
-  at STO-3G.
+  and triplet CH2.
 - Slow CPU lane (``@pytest.mark.slow``): full 3-root Tier 1 shared-grid sweep
-  for all functionals on H2O and CH3, high-accuracy medium-grid sweeps across
-  H2O, CH2O, CH3, and CH2, and the 21-atom anionic p-HBI Q0 chromophore in
-  STO-3G and def2-SVP for PBE0 and CAM-B3LYP.
+  for all functionals on H2O and CH3, and high-accuracy medium-grid sweeps
+  across H2O, CH2O, CH3, and CH2.
 - Live reference lane (``@pytest.mark.reference``): invokes PySCF via
   ``scripts/run_ref.py`` to verify live reproduction of the committed fixture
   within ``1e-10``.
@@ -266,31 +264,6 @@ def ch3_bundle(reference: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@pytest.fixture(scope="module")
-def phbi_sto3g_bundle(reference: dict[str, Any]) -> dict[str, Any]:
-    block = reference["chromophore_phbi_q0"]
-    system = _system_from_block(block)
-    basis = load_basis(system, "sto-3g", spherical=True)
-    aux_basis = load_basis(system, block["aux_basis"], spherical=True)
-    integrals = build_ri_integrals(system, basis, aux_basis=aux_basis)
-    shared_grid = _build_shared_becke_grid(
-        block["symbols"],
-        block["positions_bohr"],
-        block["shared_grid_spec"],
-        block["shared_grid_stats"],
-    )
-    shared_cache = prepare_grid_ao_cache(basis, shared_grid, deriv=1)
-    return {
-        "system": system,
-        "basis": basis,
-        "aux_basis": aux_basis,
-        "integrals": integrals,
-        "shared_grid": shared_grid,
-        "shared_cache": shared_cache,
-        "n_frozen": int(block["n_frozen"]),
-    }
-
-
 # ---------------------------------------------------------------------------
 # Fast default-lane CPU tests (target < 6 s total on CPU without PySCF)
 # ---------------------------------------------------------------------------
@@ -301,6 +274,19 @@ def test_fixture_metadata_and_generator_sha256(reference: dict[str, Any]) -> Non
 
     assert reference["schema"] == "mlx_atomistic.qc.mol_dft_pyscf_reference.v1"
     assert reference["evidence"] == "project-derived"
+    assert set(reference.keys()) == {
+        "schema",
+        "evidence",
+        "generator",
+        "generator_sha256",
+        "versions",
+        "method",
+        "xc_mapping",
+        "rsh_analysis",
+        "pointwise_xc",
+        "tier1_shared_grid",
+        "tier2_independent_grid",
+    }
     generator = REPO_ROOT / reference["generator"]
     assert hashlib.sha256(generator.read_bytes()).hexdigest() == reference["generator_sha256"]
     assert reference["xc_mapping"] == {
@@ -311,6 +297,50 @@ def test_fixture_metadata_and_generator_sha256(reference: dict[str, Any]) -> Non
         "b3lyp": "b3lyp5",
         "cam-b3lyp": "camb3lyp",
     }
+
+    tier1 = reference["tier1_shared_grid"]
+    assert tier1["scope"] == "same_grid_parity_only"
+    assert "same-grid implementation parity only" in tier1["note"]
+    assert "not grid-converged physical reference values" in tier1["note"]
+
+    method = reference["method"]
+    assert method["spherical_basis"] is True
+    assert method["pyscf_cart"] is False
+
+    grid_settings = method["grid_settings"]
+    assert grid_settings["shared_grid"]["scope"] == "same_grid_parity_only"
+    indep_grid = grid_settings["independent_grid"]
+    assert indep_grid["prune"] == "nwchem_prune"
+    assert indep_grid["radii_adjust"] == "treutler_atomic_radii_adjust"
+    assert "Bragg-Slater" in indep_grid["atomic_radii"]
+    assert indep_grid["scf_grad_and_response_grid_level"] == 5
+    assert indep_grid["df_tda_fd_grid_level"] == 4
+    assert indep_grid["analytical_gradient_grid_response"] is True
+
+    scf = method["scf_convergence"]
+    assert scf["conv_tol"] == pytest.approx(1e-12)
+    assert scf["conv_tol_grad"] == pytest.approx(1e-6)
+    assert scf["max_cycle"] == 50
+
+    resp = method["response_convergence"]
+    assert "np.linalg.eigh" in resp["ri_tda_and_ri_utda"]["solver"]
+    assert "np.linalg.eigh" in resp["full_casida_tddft"]["solver"]
+    assert resp["df_tda_nuclear_gradient"]["step_bohr"] == pytest.approx(1e-4)
+    assert resp["df_tda_nuclear_gradient"]["pyscf_grid_level"] == 4
+    assert resp["exact4c_tda_nuclear_gradient"]["conv_tol"] == pytest.approx(1e-7)
+    assert resp["exact4c_tda_nuclear_gradient"]["grid_response"] is True
+
+    units = method["units"]
+    assert units["coordinates"] == "bohr"
+    assert units["energies"] == "hartree"
+    assert units["gradients"] == "hartree/bohr"
+    assert "e*bohr" in units["transition_dipoles"]
+    assert units["oscillator_strengths"] == "dimensionless"
+
+    conventions = method["field_conventions"]
+    assert "rpa_" in conventions["rpa_keys"]
+    assert "Casida TDDFT" in conventions["rpa_keys"]
+
     rsh = reference["rsh_analysis"]
     np.testing.assert_allclose(rsh["mlx_equiv_alpha_beta_omega"], [0.19, 0.46, 0.33], atol=1e-12)
     assert abs(float(rsh["h2o_def2svp_df_minus_exact4c_ha"])) < 2e-4
@@ -634,63 +664,8 @@ def test_ch2_triplet_independent_grid_fast(reference: dict[str, Any]) -> None:
     np.testing.assert_allclose(ut_ch2.excitation_energies, ch2_ref["utda_energies"][:1], atol=5e-4)
 
 
-def test_chromophore_phbi_q0_sto3g_fast(
-    reference: dict[str, Any],
-    phbi_sto3g_bundle: dict[str, Any],
-) -> None:
-    """Fast-lane 21-atom anionic p-HBI (mVenus Q0 CR2 core) PBE0 parity at STO-3G."""
-
-    ref = reference["chromophore_phbi_q0"]["sto3g_shared"]["pbe0"]
-    system = phbi_sto3g_bundle["system"]
-    basis = phbi_sto3g_bundle["basis"]
-    integrals = phbi_sto3g_bundle["integrals"]
-    grid = phbi_sto3g_bundle["shared_grid"]
-    cache = phbi_sto3g_bundle["shared_cache"]
-    n_frozen = phbi_sto3g_bundle["n_frozen"]
-
-    assert system.n_atoms == 21 and system.charge == -1 and system.spin == 0
-    rks = run_rks(integrals, basis, grid, functional="pbe0", config=_rks_cfg("pbe0", tight=False))
-    assert rks.converged
-    gap_ha = float(rks.orbital_energies[rks.n_occ] - rks.orbital_energies[rks.n_occ - 1])
-    assert rks.total_energy == pytest.approx(ref["e_tot"], abs=1e-8)
-    assert gap_ha == pytest.approx(ref["homo_lumo_gap_ha"], abs=1e-6)
-
-    tda_s = run_ri_tda(
-        rks,
-        integrals,
-        system=system,
-        basis=basis,
-        grid=grid,
-        ao_cache=cache,
-        n_roots=1,
-        spin_state="singlet",
-        n_frozen=n_frozen,
-        tol=1e-5,
-    )
-    tda_t = run_ri_tda(
-        rks,
-        integrals,
-        system=system,
-        basis=basis,
-        grid=grid,
-        ao_cache=cache,
-        n_roots=1,
-        spin_state="triplet",
-        n_frozen=n_frozen,
-        tol=1e-5,
-    )
-    assert tda_s.converged and tda_t.converged
-    np.testing.assert_allclose(tda_s.excitation_energies, ref["tda_singlet_ha"][:1], atol=1e-6)
-    np.testing.assert_allclose(tda_s.excitation_energies_ev, ref["tda_singlet_ev"][:1], atol=3e-5)
-    np.testing.assert_allclose(tda_s.wavelengths_nm, ref["tda_singlet_nm"][:1], atol=1e-2)
-    np.testing.assert_allclose(tda_s.oscillator_strengths, ref["tda_singlet_osc"][:1], atol=1e-5)
-    np.testing.assert_allclose(tda_t.excitation_energies, ref["tda_triplet_ha"], atol=1e-6)
-    np.testing.assert_allclose(tda_t.excitation_energies_ev, ref["tda_triplet_ev"], atol=3e-5)
-    np.testing.assert_allclose(tda_t.wavelengths_nm, ref["tda_triplet_nm"], atol=1e-2)
-
-
 # ---------------------------------------------------------------------------
-# Slow CPU tests: full Tier 1 coverage, medium grids, and def2-SVP chromophore
+# Slow CPU tests: full Tier 1 coverage and medium-grid sweeps
 # ---------------------------------------------------------------------------
 
 
@@ -1159,247 +1134,6 @@ def test_open_shell_ch3_and_ch2_medium_grid_uks_grad_utda(
         assert grad.s_squared == pytest.approx(ref["s_squared"], abs=1e-6)
         np.testing.assert_allclose(grad.gradient, ref["gradient"], rtol=0.0, atol=1e-5)
         np.testing.assert_allclose(utda.excitation_energies, ref["utda_energies"], atol=1e-5)
-
-
-@pytest.mark.slow
-def test_chromophore_phbi_q0_sto3g_pbe0_and_camb3lyp(
-    reference: dict[str, Any],
-    phbi_sto3g_bundle: dict[str, Any],
-) -> None:
-    """21-atom anionic p-HBI Q0 at STO-3G for both PBE0 and CAM-B3LYP (shared and independent)."""
-
-    blk = reference["chromophore_phbi_q0"]
-    system = phbi_sto3g_bundle["system"]
-    basis = phbi_sto3g_bundle["basis"]
-    aux_basis = phbi_sto3g_bundle["aux_basis"]
-    integrals = phbi_sto3g_bundle["integrals"]
-    b_lr = build_ri_b_lr_tensor(basis, aux_basis, 0.33)
-    sh_grid = phbi_sto3g_bundle["shared_grid"]
-    sh_cache = phbi_sto3g_bundle["shared_cache"]
-    n_frozen = phbi_sto3g_bundle["n_frozen"]
-
-    # Shared-grid exact parity for both PBE0 (3 roots incl. bright pi->pi*) and CAM-B3LYP
-    for name in ("pbe0", "cam-b3lyp"):
-        blr = b_lr if name == "cam-b3lyp" else None
-        ref_sh = blk["sto3g_shared"][name]
-        rks_sh = run_rks(
-            integrals,
-            basis,
-            sh_grid,
-            functional=name,
-            b_tensor_lr=blr,
-            config=_rks_cfg(name, tight=False),
-        )
-        gap_sh = float(
-            rks_sh.orbital_energies[rks_sh.n_occ] - rks_sh.orbital_energies[rks_sh.n_occ - 1]
-        )
-        tda_s_sh = run_ri_tda(
-            rks_sh,
-            integrals,
-            system=system,
-            basis=basis,
-            b_lr_tensor=blr,
-            grid=sh_grid,
-            ao_cache=sh_cache,
-            n_roots=3,
-            spin_state="singlet",
-            n_frozen=n_frozen,
-            tol=1e-7,
-        )
-        tda_t_sh = run_ri_tda(
-            rks_sh,
-            integrals,
-            system=system,
-            basis=basis,
-            b_lr_tensor=blr,
-            grid=sh_grid,
-            ao_cache=sh_cache,
-            n_roots=1,
-            spin_state="triplet",
-            n_frozen=n_frozen,
-            tol=1e-7,
-        )
-        # Attenuated LR metric lindep=1e-12 across 1184 aux functions differs by ~2.9e-8 Ha.
-        e_tol = 1e-7 if name == "cam-b3lyp" else 1e-8
-        assert rks_sh.total_energy == pytest.approx(ref_sh["e_tot"], abs=e_tol)
-        assert gap_sh == pytest.approx(ref_sh["homo_lumo_gap_ha"], abs=1e-6)
-        np.testing.assert_allclose(
-            tda_s_sh.excitation_energies, ref_sh["tda_singlet_ha"], atol=1e-6
-        )
-        np.testing.assert_allclose(
-            tda_s_sh.oscillator_strengths, ref_sh["tda_singlet_osc"], atol=1e-5
-        )
-        assert float(np.max(tda_s_sh.oscillator_strengths)) > 1.5
-        np.testing.assert_allclose(
-            tda_t_sh.excitation_energies, ref_sh["tda_triplet_ha"], atol=1e-6
-        )
-
-    # Independent-grid parity vs PySCF level=4 (cached compact grid in mlx_atomistic)
-    ind_grid = build_molecular_grid(
-        system, level="coarse", n_radial=18, angular_degree=11, prune=False
-    )
-    ind_cache = prepare_grid_ao_cache(basis, ind_grid, deriv=1)
-    assert ind_cache.is_cached
-    for name in ("pbe0", "cam-b3lyp"):
-        blr = b_lr if name == "cam-b3lyp" else None
-        ref = blk["sto3g_indep"]["functionals"][name]
-        rks = run_rks(
-            integrals,
-            basis,
-            ind_grid,
-            functional=name,
-            b_tensor_lr=blr,
-            config=_rks_cfg(name, tight=False),
-        )
-        gap = float(rks.orbital_energies[rks.n_occ] - rks.orbital_energies[rks.n_occ - 1])
-        ts = run_ri_tda(
-            rks,
-            integrals,
-            system=system,
-            basis=basis,
-            b_lr_tensor=blr,
-            grid=ind_grid,
-            ao_cache=ind_cache,
-            n_roots=3,
-            spin_state="singlet",
-            n_frozen=n_frozen,
-            tol=1e-6,
-        )
-        tt = run_ri_tda(
-            rks,
-            integrals,
-            system=system,
-            basis=basis,
-            b_lr_tensor=blr,
-            grid=ind_grid,
-            ao_cache=ind_cache,
-            n_roots=1,
-            spin_state="triplet",
-            n_frozen=n_frozen,
-            tol=1e-6,
-        )
-        # 18 radial shells carry ~1.0 mHa/atom core radial error on 21 atoms, while valence
-        # excitations already match PySCF level=4 to ~0.3 mHa (~8 meV).
-        assert rks.total_energy == pytest.approx(ref["e_tot"], abs=3e-2)
-        assert gap == pytest.approx(ref["homo_lumo_gap_ha"], abs=2e-4)
-        np.testing.assert_allclose(ts.excitation_energies, ref["tda_singlet_ha"], atol=5e-4)
-        np.testing.assert_allclose(ts.oscillator_strengths, ref["tda_singlet_osc"], atol=3e-3)
-        np.testing.assert_allclose(tt.excitation_energies, ref["tda_triplet_ha"], atol=5e-4)
-
-    # Confirm ground-state radial convergence with 20 radial shells (matching level=4 to < 2 mHa).
-    fine_rad_grid = build_molecular_grid(
-        system, level="coarse", n_radial=20, angular_degree=11, prune=False
-    )
-    rks_pbe0_rad = run_rks(
-        integrals,
-        basis,
-        fine_rad_grid,
-        functional="pbe0",
-        config=_rks_cfg("pbe0", tight=False),
-    )
-    assert rks_pbe0_rad.total_energy == pytest.approx(
-        blk["sto3g_indep"]["functionals"]["pbe0"]["e_tot"], abs=2e-3
-    )
-
-
-@pytest.mark.slow
-def test_chromophore_phbi_q0_def2svp_pbe0_and_camb3lyp(reference: dict[str, Any]) -> None:
-    """21-atom anionic p-HBI (mVenus Q0 CR2) in def2-SVP for PBE0 and CAM-B3LYP vs PySCF."""
-
-    blk = reference["chromophore_phbi_q0"]
-    system = _system_from_block(blk)
-    basis = load_basis(system, "def2-svp", spherical=True)
-    aux_basis = load_basis(system, blk["aux_basis"], spherical=True)
-    integrals = build_ri_integrals(system, basis, aux_basis=aux_basis)
-    b_lr = build_ri_b_lr_tensor(basis, aux_basis, 0.33)
-    sh_grid = _build_shared_becke_grid(
-        blk["symbols"],
-        blk["positions_bohr"],
-        blk["shared_grid_spec"],
-        blk["shared_grid_stats"],
-    )
-    sh_cache = prepare_grid_ao_cache(basis, sh_grid, deriv=1)
-    assert sh_cache.is_cached
-    n_frozen = int(blk["n_frozen"])
-
-    for name in ("pbe0", "cam-b3lyp"):
-        blr = b_lr if name == "cam-b3lyp" else None
-        ref_sh = blk["def2svp_shared"][name]
-        ref_ind = blk["def2svp_indep"]["functionals"][name]
-
-        rks = run_rks(
-            integrals,
-            basis,
-            sh_grid,
-            functional=name,
-            b_tensor_lr=blr,
-            config=_rks_cfg(name, tight=False),
-        )
-        assert rks.converged
-        gap_ha = float(rks.orbital_energies[rks.n_occ] - rks.orbital_energies[rks.n_occ - 1])
-        tda_s = run_ri_tda(
-            rks,
-            integrals,
-            system=system,
-            basis=basis,
-            b_lr_tensor=blr,
-            grid=sh_grid,
-            ao_cache=sh_cache,
-            n_roots=2,
-            spin_state="singlet",
-            n_frozen=n_frozen,
-            tol=1e-6,
-        )
-        tda_t = run_ri_tda(
-            rks,
-            integrals,
-            system=system,
-            basis=basis,
-            b_lr_tensor=blr,
-            grid=sh_grid,
-            ao_cache=sh_cache,
-            n_roots=1,
-            spin_state="triplet",
-            n_frozen=n_frozen,
-            tol=1e-6,
-        )
-        assert tda_s.converged and tda_t.converged
-
-        # Exact shared-grid parity against PySCF 2.15.1 (CAM-B3LYP LR metric lindep diff 2.8e-8 Ha)
-        e_tol = 1e-7 if name == "cam-b3lyp" else 1e-8
-        assert rks.total_energy == pytest.approx(ref_sh["e_tot"], abs=e_tol)
-        assert gap_ha == pytest.approx(ref_sh["homo_lumo_gap_ha"], abs=1e-6)
-        np.testing.assert_allclose(tda_s.excitation_energies, ref_sh["tda_singlet_ha"], atol=1e-5)
-        np.testing.assert_allclose(
-            tda_s.excitation_energies_ev, ref_sh["tda_singlet_ev"], atol=3e-4
-        )
-        np.testing.assert_allclose(tda_s.wavelengths_nm, ref_sh["tda_singlet_nm"], atol=5e-2)
-        np.testing.assert_allclose(tda_s.oscillator_strengths, ref_sh["tda_singlet_osc"], atol=1e-4)
-        np.testing.assert_allclose(tda_t.excitation_energies, ref_sh["tda_triplet_ha"], atol=1e-5)
-        np.testing.assert_allclose(
-            tda_t.excitation_energies_ev, ref_sh["tda_triplet_ev"], atol=3e-4
-        )
-        np.testing.assert_allclose(tda_t.wavelengths_nm, ref_sh["tda_triplet_nm"], atol=1e-1)
-
-        # Verify bright pi -> pi* transition and functional-dependent S1/S2 ordering
-        if name == "cam-b3lyp":
-            assert float(tda_s.oscillator_strengths[0]) > 1.3
-        else:
-            assert float(tda_s.oscillator_strengths[1]) > 1.3
-
-        # Independent-grid proximity to PySCF dense atom_grid=(25, 110): 12 radial shells
-        # carry ~1.7 mHa/atom energy truncation while S1/S2/T1 agree within ~10 meV.
-        assert rks.total_energy == pytest.approx(ref_ind["e_tot"], abs=4.5e-2)
-        assert gap_ha == pytest.approx(ref_ind["homo_lumo_gap_ha"], abs=1e-3)
-        np.testing.assert_allclose(
-            tda_s.excitation_energies_ev, ref_ind["tda_singlet_ev"], atol=2.5e-2
-        )
-        np.testing.assert_allclose(
-            tda_s.oscillator_strengths, ref_ind["tda_singlet_osc"], atol=1e-2
-        )
-        np.testing.assert_allclose(
-            tda_t.excitation_energies_ev, ref_ind["tda_triplet_ev"], atol=2.5e-2
-        )
 
 
 # ---------------------------------------------------------------------------

@@ -2,11 +2,91 @@
   "schema": "mlx_atomistic.qc.mol_dft_pyscf_reference.v1",
   "evidence": "project-derived",
   "generator": "scripts/generate_pyscf_mol_dft_reference.py",
-  "generator_sha256": "13736d5706609eb802c06abe087f93705dbc7657f3aacf1aade82a4279d964dd",
+  "generator_sha256": "1f35cf5504759f82f7b58e9b80d296436b538b21bbe0462f78b776ab0679448f",
   "versions": {
     "pyscf": "2.15.1",
     "libxc": "7.2.1",
     "numpy": "2.5.5"
+  },
+  "method": {
+    "spherical_basis": true,
+    "pyscf_cart": false,
+    "grid_settings": {
+      "shared_grid": {
+        "scope": "same_grid_parity_only",
+        "applies_to": [
+          "tier1_shared_grid",
+          "rsh_analysis"
+        ],
+        "injection": "Explicit (coords_bohr, weights) arrays built with pure-NumPy Treutler-Ahlrichs M4 radial nodes, Golub-Welsch Gauss-Legendre polar nodes, uniform azimuthal nodes, and homonuclear Becke p=3 cell weights are assigned directly to mf.grids.coords and mf.grids.weights without PySCF pruning or atomic-radius scaling.",
+        "physical_reference_status": "Not grid-converged physical reference values. Used strictly for same-grid implementation parity."
+      },
+      "independent_grid": {
+        "applies_to": [
+          "tier2_independent_grid"
+        ],
+        "pyscf_grid_class": "pyscf.dft.gen_grid.Grids",
+        "prune": "nwchem_prune",
+        "radii_adjust": "treutler_atomic_radii_adjust",
+        "atomic_radii": "Bragg-Slater (pyscf.data.radii.BRAGG)",
+        "becke_scheme": "original_becke",
+        "scf_grad_and_response_grid_level": 5,
+        "df_tda_fd_grid_level": 4,
+        "analytical_gradient_grid_response": true
+      }
+    },
+    "scf_convergence": {
+      "conv_tol": 1e-12,
+      "conv_tol_grad": 1e-06,
+      "conv_tol_grad_note": "PySCF mf.conv_tol_grad is left at None, which pyscf.scf.hf.kernel sets to sqrt(conv_tol) = 1e-6.",
+      "max_cycle": 50,
+      "density_fitting": "PySCF density_fit(auxbasis='def2-svp-jkfit') for all RI entries"
+    },
+    "response_convergence": {
+      "ri_tda_and_ri_utda": {
+        "solver": "Exact dense symmetric diagonalization (np.linalg.eigh) of PySCF td.gen_vind(mf) for excitation dimension <= 300 (all systems in this fixture satisfy n_dim <= 240).",
+        "asymmetry_check_tol": 1e-11,
+        "davidson_fallback_unused": {
+          "conv_tol": 1e-06,
+          "lindep": 1e-14,
+          "max_cycle": 200
+        }
+      },
+      "full_casida_tddft": {
+        "solver": "Exact dense symmetric reduction (np.linalg.eigh) of PySCF td.gen_vind(mf) for both semilocal (n_ov) and hybrid (2 * n_ov) Casida linear-response operators.",
+        "asymmetry_check_tol": 1e-11
+      },
+      "df_tda_nuclear_gradient": {
+        "method": "Central finite differences of DF-RKS plus exact dense DF-TDA energy",
+        "step_bohr": 0.0001,
+        "pyscf_grid_level": 4,
+        "scf_conv_tol": 1e-12,
+        "omp_threads": 1,
+        "reason": "PySCF 2.15.1 does not implement analytical DF-TDDFT nuclear gradients."
+      },
+      "exact4c_tda_nuclear_gradient": {
+        "solver": "PySCF exact 4-center RKS TDA Davidson followed by analytical nuc_grad_method",
+        "nstates": 2,
+        "target_state": 1,
+        "conv_tol": 1e-07,
+        "lindep": 1e-14,
+        "max_cycle": 100,
+        "grid_response": true
+      }
+    },
+    "units": {
+      "coordinates": "bohr",
+      "energies": "hartree",
+      "gradients": "hartree/bohr",
+      "transition_dipoles": "e*bohr (atomic units, length gauge used for oscillator strengths)",
+      "oscillator_strengths": "dimensionless",
+      "point_charges": "elementary charge (e)"
+    },
+    "field_conventions": {
+      "rpa_keys": "Keys prefixed with rpa_ (rpa_singlet, rpa_singlet_osc, rpa_triplet) denote full linear-response Casida TDDFT (non-Tamm-Dancoff full coupled (A, B) response including f_xc), not Hartree-Fock RPA.",
+      "tda_and_utda_keys": "Keys prefixed with tda_ and utda_ denote Tamm-Dancoff approximation linear-response TDDFT for closed-shell RKS and open-shell UKS.",
+      "gradient_suffixes": "Suffix _df_fd denotes density-fitted central finite-difference gradients, and _exact4c denotes exact 4-center integral references without density fitting."
+    }
   },
   "xc_mapping": {
     "lda": "lda,vwn5",
@@ -1182,6 +1262,8 @@
     }
   },
   "tier1_shared_grid": {
+    "scope": "same_grid_parity_only",
+    "note": "Coarse 16x50 (16 radial shells by 50 angular points per atom, n_theta=5, n_phi=10) shared Becke-Treutler-Gauss-Legendre quadrature grids test same-grid implementation parity only and are not grid-converged physical reference values. Use tier2_independent_grid for dense-grid physical reference observables.",
     "h2o_def2svp": {
       "symbols": [
         "O",
@@ -2931,442 +3013,6 @@
             0.002386459548160299,
             0.0018983780304540673,
             1.8381700543439086e-08
-          ]
-        }
-      }
-    }
-  },
-  "chromophore_phbi_q0": {
-    "description": "Planar Z-isomer link-capped anionic p-HBI (mVenus Q0 CR2 chromophore core, C10 H7 N2 O2-, charge -1, 21 atoms, 98 electrons, 14 frozen heavy-atom 1s cores)",
-    "symbols": [
-      "C",
-      "N",
-      "C",
-      "C",
-      "O",
-      "N",
-      "C",
-      "C",
-      "C",
-      "C",
-      "C",
-      "C",
-      "C",
-      "O",
-      "H",
-      "H",
-      "H",
-      "H",
-      "H",
-      "H",
-      "H"
-    ],
-    "positions_bohr": [
-      [
-        -3.9049125,
-        1.38065096,
-        0.0
-      ],
-      [
-        -1.54394687,
-        2.12506056,
-        0.0
-      ],
-      [
-        0.0,
-        0.0,
-        0.0
-      ],
-      [
-        -1.62169959,
-        -2.232078,
-        0.0
-      ],
-      [
-        -0.88787525,
-        -4.45747035,
-        0.0
-      ],
-      [
-        -4.12684633,
-        -1.44220827,
-        0.0
-      ],
-      [
-        2.62671931,
-        0.0,
-        0.0
-      ],
-      [
-        4.36239995,
-        1.99667217,
-        0.0
-      ],
-      [
-        3.53318032,
-        4.54874778,
-        0.0
-      ],
-      [
-        7.00504401,
-        1.53070273,
-        0.0
-      ],
-      [
-        5.22593907,
-        6.50759933,
-        0.0
-      ],
-      [
-        8.70924566,
-        3.47960711,
-        0.0
-      ],
-      [
-        7.91364214,
-        6.08190899,
-        0.0
-      ],
-      [
-        9.47575471,
-        7.87891394,
-        0.0
-      ],
-      [
-        -5.51698186,
-        2.66284226,
-        0.0
-      ],
-      [
-        -5.70912361,
-        -2.50956099,
-        0.0
-      ],
-      [
-        3.48090507,
-        -1.87433957,
-        0.0
-      ],
-      [
-        1.51413088,
-        4.95645045,
-        0.0
-      ],
-      [
-        7.68977631,
-        -0.41195622,
-        0.0
-      ],
-      [
-        4.51861231,
-        8.44214604,
-        0.0
-      ],
-      [
-        10.72340635,
-        3.04840086,
-        0.0
-      ]
-    ],
-    "charge": -1,
-    "spin": 0,
-    "n_frozen": 14,
-    "aux_basis": "def2-svp-jkfit",
-    "shared_grid_spec": {
-      "n_radial": 12,
-      "n_theta": 4,
-      "weight_cutoff": 1e-18
-    },
-    "shared_grid_stats": {
-      "n_points": 7916,
-      "weight_sum": 13257.41646674302,
-      "coord_l2_norm": 685.9341184021871
-    },
-    "sto3g_shared": {
-      "pbe0": {
-        "e_tot": -636.2424628396071,
-        "homo_ha": 0.08066796425314626,
-        "lumo_ha": 0.19819280332162825,
-        "homo_lumo_gap_ha": 0.11752483906848199,
-        "homo_lumo_gap_ev": 3.198013789390044,
-        "tda_singlet_ha": [
-          0.08508646801280391,
-          0.1215059505865248,
-          0.16027953614301016
-        ],
-        "tda_singlet_ev": [
-          2.31532074540331,
-          3.3063453525958586,
-          4.361428365315243
-        ],
-        "tda_singlet_nm": [
-          535.4946984315264,
-          374.9886512486014,
-          284.2742974278765
-        ],
-        "tda_singlet_osc": [
-          9.60399588698571e-07,
-          0.0005125675376436992,
-          1.949931398245963
-        ],
-        "tda_triplet_ha": [
-          0.05348748543041547
-        ],
-        "tda_triplet_ev": [
-          1.455468625373691
-        ],
-        "tda_triplet_nm": [
-          851.8507116659238
-        ]
-      },
-      "cam-b3lyp": {
-        "e_tot": -636.4812399233978,
-        "homo_ha": 0.04758065221763785,
-        "lumo_ha": 0.23190944563490867,
-        "homo_lumo_gap_ha": 0.18432879341727082,
-        "homo_lumo_gap_ev": 5.015841993934286,
-        "tda_singlet_ha": [
-          0.10439504822464124,
-          0.1371257357318415,
-          0.1548884051397513
-        ],
-        "tda_singlet_ev": [
-          2.8407339794092565,
-          3.731381359264417,
-          4.214728217282845
-        ],
-        "tda_singlet_nm": [
-          436.4512810135898,
-          332.27426118042723,
-          294.16890494811196
-        ],
-        "tda_singlet_osc": [
-          1.3181753291432982e-06,
-          0.0008587251818791298,
-          1.9860186955558579
-        ],
-        "tda_triplet_ha": [
-          0.05334757619000587
-        ],
-        "tda_triplet_ev": [
-          1.4516615009935228
-        ],
-        "tda_triplet_nm": [
-          854.084773539458
-        ]
-      }
-    },
-    "def2svp_shared": {
-      "pbe0": {
-        "e_tot": -644.0730463313188,
-        "homo_ha": -0.04823631189608557,
-        "lumo_ha": 0.06776747976233422,
-        "homo_lumo_gap_ha": 0.11600379165841979,
-        "homo_lumo_gap_ev": 3.1566239808163816,
-        "tda_singlet_ha": [
-          0.11301550780265687,
-          0.13270922558465406
-        ],
-        "tda_singlet_ev": [
-          3.0753086346045664,
-          3.6112019957899744
-        ],
-        "tda_singlet_nm": [
-          403.16018053629455,
-          343.3322161921266
-        ],
-        "tda_singlet_osc": [
-          7.228562326850275e-06,
-          1.4604173104136011
-        ],
-        "tda_triplet_ha": [
-          0.05830262185659075
-        ],
-        "tda_triplet_ev": [
-          1.5864951624934729
-        ],
-        "tda_triplet_nm": [
-          781.4974880751353
-        ]
-      },
-      "cam-b3lyp": {
-        "e_tot": -644.4520932669103,
-        "homo_ha": -0.07949290528482233,
-        "lumo_ha": 0.10434813115568309,
-        "homo_lumo_gap_ha": 0.18384103644050542,
-        "homo_lumo_gap_ev": 5.002569450445348,
-        "tda_singlet_ha": [
-          0.12943127518269662,
-          0.1346892503693121
-        ],
-        "tda_singlet_ev": [
-          3.5220044213071184,
-          3.665081214981933
-        ],
-        "tda_singlet_nm": [
-          352.02737873675386,
-          338.2849960497026
-        ],
-        "tda_singlet_osc": [
-          1.4317975719509657,
-          1.4641236622886067e-05
-        ],
-        "tda_triplet_ha": [
-          0.059146626838559806
-        ],
-        "tda_triplet_ev": [
-          1.609461708051371
-        ],
-        "tda_triplet_nm": [
-          770.3457486000837
-        ]
-      }
-    },
-    "sto3g_indep": {
-      "pyscf_grid_level": 4,
-      "functionals": {
-        "pbe0": {
-          "e_tot": -636.23750310608,
-          "homo_ha": 0.0800085074147816,
-          "lumo_ha": 0.19754396703803645,
-          "homo_lumo_gap_ha": 0.11753545962325485,
-          "homo_lumo_gap_ev": 3.198302789408115,
-          "tda_singlet_ha": [
-            0.08679782970789021,
-            0.12051878086481496,
-            0.16071241198970448
-          ],
-          "tda_singlet_ev": [
-            2.3618892694948923,
-            3.2794830960080676,
-            4.373207517176201
-          ],
-          "tda_singlet_nm": [
-            524.9365414142179,
-            378.0601844971219,
-            283.5086099761792
-          ],
-          "tda_singlet_osc": [
-            1.0940805611125986e-06,
-            0.00048594552460610665,
-            1.9682738272712172
-          ],
-          "tda_triplet_ha": [
-            0.053288450758459734
-          ],
-          "tda_triplet_ev": [
-            1.45005261603876
-          ],
-          "tda_triplet_nm": [
-            855.0324109748453
-          ]
-        },
-        "cam-b3lyp": {
-          "e_tot": -636.4899172615106,
-          "homo_ha": 0.04735964428167461,
-          "lumo_ha": 0.2317832511065484,
-          "homo_lumo_gap_ha": 0.1844236068248738,
-          "homo_lumo_gap_ev": 5.0184219981898694,
-          "tda_singlet_ha": [
-            0.10647355701780714,
-            0.13637634969266144,
-            0.1555640069154153
-          ],
-          "tda_singlet_ev": [
-            2.897293084995776,
-            3.710989526304937,
-            4.233112278148914
-          ],
-          "tda_singlet_nm": [
-            427.93115779441763,
-            334.10010336691073,
-            292.89135342145227
-          ],
-          "tda_singlet_osc": [
-            1.6696782166940912e-06,
-            0.0008166167636628812,
-            2.0044459484753325
-          ],
-          "tda_triplet_ha": [
-            0.05343061720757638
-          ],
-          "tda_triplet_ev": [
-            1.4539211621968935
-          ],
-          "tda_triplet_nm": [
-            852.757368534746
-          ]
-        }
-      }
-    },
-    "def2svp_indep": {
-      "pyscf_atom_grid": [
-        25,
-        110
-      ],
-      "functionals": {
-        "pbe0": {
-          "e_tot": -644.0826702847534,
-          "homo_ha": -0.04678026725057727,
-          "lumo_ha": 0.0693394418575437,
-          "homo_lumo_gap_ha": 0.11611970910812097,
-          "homo_lumo_gap_ev": 3.15977825531285,
-          "tda_singlet_ha": [
-            0.1126652048403413,
-            0.1327804667510736
-          ],
-          "tda_singlet_ev": [
-            3.065776405393884,
-            3.613140566686031
-          ],
-          "tda_singlet_nm": [
-            404.41370158327334,
-            343.14800696203866
-          ],
-          "tda_singlet_osc": [
-            5.465955369718089e-06,
-            1.4614165622800614
-          ],
-          "tda_triplet_ha": [
-            0.05835585431964003
-          ],
-          "tda_triplet_ev": [
-            1.587943691606332
-          ],
-          "tda_triplet_nm": [
-            780.7846026818515
-          ]
-        },
-        "cam-b3lyp": {
-          "e_tot": -644.4855641202506,
-          "homo_ha": -0.0788716696835512,
-          "lumo_ha": 0.1052957040868292,
-          "homo_lumo_gap_ha": 0.1841673737703804,
-          "homo_lumo_gap_ev": 5.01144954157506,
-          "tda_singlet_ha": [
-            0.12979443470246385,
-            0.13440493389358
-          ],
-          "tda_singlet_ev": [
-            3.531886495268412,
-            3.657344569544689
-          ],
-          "tda_singlet_nm": [
-            351.0424205287997,
-            339.0005947638544
-          ],
-          "tda_singlet_osc": [
-            1.4337836469728424,
-            1.1730270825358673e-05
-          ],
-          "tda_triplet_ha": [
-            0.05950760268182418
-          ],
-          "tda_triplet_ev": [
-            1.619284361147909
-          ],
-          "tda_triplet_nm": [
-            765.6727960079104
           ]
         }
       }

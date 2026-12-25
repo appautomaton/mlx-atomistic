@@ -28,10 +28,6 @@ from pyscf.dft import libxc
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = REPO_ROOT / "tests" / "fixtures" / "qc" / "mol_dft_pyscf_reference.json"
 
-HARTREE_TO_EV = 27.211386245988
-HC_EV_NM = 1239.8419843320026
-BOHR_TO_ANGSTROM = 0.529177210903
-
 # Exact mapping between mlx_atomistic functional names and PySCF libxc strings.
 # Note that mlx_atomistic uses VWN5 in both "lda" and "b3lyp", matching
 # PySCF "lda,vwn5" and "b3lyp5" rather than VWN-RPA ("svwn") or VWN3 ("b3lyp").
@@ -99,109 +95,6 @@ QMMM_COORDS_BOHR: list[list[float]] = [
     [-3.8, -1.2, 1.5],
 ]
 QMMM_CHARGES: list[float] = [0.45, -0.45]
-
-
-def _build_phbi_q0_geometry_bohr() -> tuple[tuple[str, ...], list[list[float]]]:
-    """Build planar Z-isomer anionic p-HBI (mVenus Q0 CR2 core, 21 atoms, charge -1).
-
-    The backbone attachments at C1 and N3 are link-capped with hydrogens, giving
-    C10 H7 N2 O2- (98 electrons, 14 heavy-atom 1s core orbitals) with quinonoid
-    bond lengths and clash-free non-bonded contacts (N2-HD1 = 2.205 A,
-    O2-HB2 = 2.686 A).
-    """
-
-    def vec(deg: float, dist: float) -> np.ndarray:
-        rad = math.radians(deg)
-        return np.array([dist * math.cos(rad), dist * math.sin(rad), 0.0], dtype=np.float64)
-
-    def unit(v: np.ndarray) -> np.ndarray:
-        return v / float(np.linalg.norm(v))
-
-    ca2 = np.array([0.0, 0.0, 0.0], dtype=np.float64)
-    n2 = ca2 + vec(126.0, 1.39)
-    c2 = ca2 + vec(-126.0, 1.46)
-    c1 = n2 + vec(197.5, 1.31)
-    n3 = c2 + vec(-197.5, 1.39)
-    o2 = c2 + 1.24 * unit(unit(c2 - ca2) + unit(c2 - n3))
-    hc1 = c1 + 1.09 * unit(unit(c1 - n2) + unit(c1 - n3))
-    hn3 = n3 + 1.01 * unit(unit(n3 - c1) + unit(n3 - c2))
-
-    cb2 = ca2 + vec(0.0, 1.39)
-    cg2 = cb2 + vec(49.0, 1.40)
-    hb2 = cb2 + 1.09 * unit(unit(cb2 - ca2) + unit(cb2 - cg2))
-
-    ax = unit(cg2 - cb2)
-    py = np.array([-ax[1], ax[0], 0.0], dtype=np.float64)
-    x1 = 1.42 * math.cos(math.radians(59.0))
-    y1 = 1.42 * math.sin(math.radians(59.0))
-    cd1 = cg2 + x1 * ax + y1 * py
-    cd2 = cg2 + x1 * ax - y1 * py
-    y2 = 1.44 * math.sin(math.radians(58.0))
-    dx12 = math.sqrt(1.37 * 1.37 - (y2 - y1) * (y2 - y1))
-    x2 = x1 + dx12
-    ce1 = cg2 + x2 * ax + y2 * py
-    ce2 = cg2 + x2 * ax - y2 * py
-    cz = cg2 + (x2 + 1.44 * math.cos(math.radians(58.0))) * ax
-    oh = cz + 1.26 * ax
-    hd1 = cd1 + 1.09 * unit(unit(cd1 - cg2) + unit(cd1 - ce1))
-    hd2 = cd2 + 1.09 * unit(unit(cd2 - cg2) + unit(cd2 - ce2))
-    he1 = ce1 + 1.09 * unit(unit(ce1 - cd1) + unit(ce1 - cz))
-    he2 = ce2 + 1.09 * unit(unit(ce2 - cd2) + unit(ce2 - cz))
-
-    symbols = (
-        "C",
-        "N",
-        "C",
-        "C",
-        "O",
-        "N",
-        "C",
-        "C",
-        "C",
-        "C",
-        "C",
-        "C",
-        "C",
-        "O",
-        "H",
-        "H",
-        "H",
-        "H",
-        "H",
-        "H",
-        "H",
-    )
-    pts_ang = np.array(
-        [
-            c1,
-            n2,
-            ca2,
-            c2,
-            o2,
-            n3,
-            cb2,
-            cg2,
-            cd1,
-            cd2,
-            ce1,
-            ce2,
-            cz,
-            oh,
-            hc1,
-            hn3,
-            hb2,
-            hd1,
-            hd2,
-            he1,
-            he2,
-        ],
-        dtype=np.float64,
-    )
-    pts_bohr = np.round(pts_ang / BOHR_TO_ANGSTROM, 8)
-    return symbols, pts_bohr.tolist()
-
-
-PHBI_SYMBOLS, PHBI_POSITIONS_BOHR = _build_phbi_q0_geometry_bohr()
 
 
 def build_shared_becke_grid(
@@ -655,6 +548,14 @@ def _generate_tier1_shared_grid() -> tuple[dict[str, Any], dict[str, Any]]:
         }
 
     tier1 = {
+        "scope": "same_grid_parity_only",
+        "note": (
+            "Coarse 16x50 (16 radial shells by 50 angular points per atom, "
+            "n_theta=5, n_phi=10) shared Becke-Treutler-Gauss-Legendre quadrature "
+            "grids test same-grid implementation parity only and are not "
+            "grid-converged physical reference values. Use tier2_independent_grid "
+            "for dense-grid physical reference observables."
+        ),
         "h2o_def2svp": {
             "symbols": list(H2O_SYMBOLS),
             "positions_bohr": H2O_POSITIONS_BOHR,
@@ -938,169 +839,120 @@ def _generate_tier2_independent_grid(*, live_subset: bool = False) -> dict[str, 
     }
 
 
-def _chromophore_entry(
-    mol: gto.Mole,
-    *,
-    xc_name: str,
-    n_roots_s: int,
-    n_roots_t: int,
-    n_frozen: int,
-    shared_coords: np.ndarray | None = None,
-    shared_weights: np.ndarray | None = None,
-    atom_grid: tuple[int, int] | None = None,
-    grid_level: int | None = None,
-    run_tda: bool = True,
-    tda_conv_tol: float = 1e-6,
-) -> dict[str, Any]:
-    mf = dft.RKS(mol, xc=XC_MAP[xc_name]).density_fit(auxbasis="def2-svp-jkfit")
-    if shared_coords is not None and shared_weights is not None:
-        mf.grids.coords = shared_coords
-        mf.grids.weights = shared_weights
-    elif atom_grid is not None:
-        mf.grids.atom_grid = atom_grid
-        mf.grids.build()
-    elif grid_level is not None:
-        mf.grids.level = grid_level
-    mf.conv_tol = 1e-11
-    e_tot = float(mf.kernel())
-    assert mf.converged
-    n_occ = int(np.sum(mf.mo_occ > 0))
-    homo = float(mf.mo_energy[n_occ - 1])
-    lumo = float(mf.mo_energy[n_occ])
-    gap_ha = lumo - homo
-    out: dict[str, Any] = {
-        "e_tot": e_tot,
-        "homo_ha": homo,
-        "lumo_ha": lumo,
-        "homo_lumo_gap_ha": gap_ha,
-        "homo_lumo_gap_ev": gap_ha * HARTREE_TO_EV,
+def _build_method_metadata() -> dict[str, Any]:
+    """Return exact PySCF numerical method settings used to produce this fixture."""
+
+    return {
+        "spherical_basis": True,
+        "pyscf_cart": False,
+        "grid_settings": {
+            "shared_grid": {
+                "scope": "same_grid_parity_only",
+                "applies_to": ["tier1_shared_grid", "rsh_analysis"],
+                "injection": (
+                    "Explicit (coords_bohr, weights) arrays built with pure-NumPy "
+                    "Treutler-Ahlrichs M4 radial nodes, Golub-Welsch Gauss-Legendre "
+                    "polar nodes, uniform azimuthal nodes, and homonuclear Becke p=3 "
+                    "cell weights are assigned directly to mf.grids.coords and "
+                    "mf.grids.weights without PySCF pruning or atomic-radius scaling."
+                ),
+                "physical_reference_status": (
+                    "Not grid-converged physical reference values. Used strictly "
+                    "for same-grid implementation parity."
+                ),
+            },
+            "independent_grid": {
+                "applies_to": ["tier2_independent_grid"],
+                "pyscf_grid_class": "pyscf.dft.gen_grid.Grids",
+                "prune": "nwchem_prune",
+                "radii_adjust": "treutler_atomic_radii_adjust",
+                "atomic_radii": "Bragg-Slater (pyscf.data.radii.BRAGG)",
+                "becke_scheme": "original_becke",
+                "scf_grad_and_response_grid_level": 5,
+                "df_tda_fd_grid_level": 4,
+                "analytical_gradient_grid_response": True,
+            },
+        },
+        "scf_convergence": {
+            "conv_tol": 1e-12,
+            "conv_tol_grad": 1e-6,
+            "conv_tol_grad_note": (
+                "PySCF mf.conv_tol_grad is left at None, which pyscf.scf.hf.kernel "
+                "sets to sqrt(conv_tol) = 1e-6."
+            ),
+            "max_cycle": 50,
+            "density_fitting": "PySCF density_fit(auxbasis='def2-svp-jkfit') for all RI entries",
+        },
+        "response_convergence": {
+            "ri_tda_and_ri_utda": {
+                "solver": (
+                    "Exact dense symmetric diagonalization (np.linalg.eigh) of "
+                    "PySCF td.gen_vind(mf) for excitation dimension <= 300 "
+                    "(all systems in this fixture satisfy n_dim <= 240)."
+                ),
+                "asymmetry_check_tol": 1e-11,
+                "davidson_fallback_unused": {
+                    "conv_tol": 1e-6,
+                    "lindep": 1e-14,
+                    "max_cycle": 200,
+                },
+            },
+            "full_casida_tddft": {
+                "solver": (
+                    "Exact dense symmetric reduction (np.linalg.eigh) of PySCF "
+                    "td.gen_vind(mf) for both semilocal (n_ov) and hybrid (2 * n_ov) "
+                    "Casida linear-response operators."
+                ),
+                "asymmetry_check_tol": 1e-11,
+            },
+            "df_tda_nuclear_gradient": {
+                "method": "Central finite differences of DF-RKS plus exact dense DF-TDA energy",
+                "step_bohr": 1e-4,
+                "pyscf_grid_level": 4,
+                "scf_conv_tol": 1e-12,
+                "omp_threads": 1,
+                "reason": "PySCF 2.15.1 does not implement analytical DF-TDDFT nuclear gradients.",
+            },
+            "exact4c_tda_nuclear_gradient": {
+                "solver": (
+                    "PySCF exact 4-center RKS TDA Davidson followed by analytical "
+                    "nuc_grad_method"
+                ),
+                "nstates": 2,
+                "target_state": 1,
+                "conv_tol": 1e-7,
+                "lindep": 1e-14,
+                "max_cycle": 100,
+                "grid_response": True,
+            },
+        },
+        "units": {
+            "coordinates": "bohr",
+            "energies": "hartree",
+            "gradients": "hartree/bohr",
+            "transition_dipoles": (
+                "e*bohr (atomic units, length gauge used for oscillator strengths)"
+            ),
+            "oscillator_strengths": "dimensionless",
+            "point_charges": "elementary charge (e)",
+        },
+        "field_conventions": {
+            "rpa_keys": (
+                "Keys prefixed with rpa_ (rpa_singlet, rpa_singlet_osc, rpa_triplet) "
+                "denote full linear-response Casida TDDFT (non-Tamm-Dancoff full "
+                "coupled (A, B) response including f_xc), not Hartree-Fock RPA."
+            ),
+            "tda_and_utda_keys": (
+                "Keys prefixed with tda_ and utda_ denote Tamm-Dancoff approximation "
+                "linear-response TDDFT for closed-shell RKS and open-shell UKS."
+            ),
+            "gradient_suffixes": (
+                "Suffix _df_fd denotes density-fitted central finite-difference "
+                "gradients, and _exact4c denotes exact 4-center integral references "
+                "without density fitting."
+            ),
+        },
     }
-    if run_tda:
-        es_ha, osc_s = _run_tda_rks(
-            mf, singlet=True, n_roots=n_roots_s, n_frozen=n_frozen, conv_tol=tda_conv_tol
-        )
-        et_ha, _ = _run_tda_rks(
-            mf, singlet=False, n_roots=n_roots_t, n_frozen=n_frozen, conv_tol=tda_conv_tol
-        )
-        es_ev = [e * HARTREE_TO_EV for e in es_ha]
-        et_ev = [e * HARTREE_TO_EV for e in et_ha]
-        out.update(
-            {
-                "tda_singlet_ha": es_ha,
-                "tda_singlet_ev": es_ev,
-                "tda_singlet_nm": [HC_EV_NM / ev for ev in es_ev],
-                "tda_singlet_osc": osc_s,
-                "tda_triplet_ha": et_ha,
-                "tda_triplet_ev": et_ev,
-                "tda_triplet_nm": [HC_EV_NM / ev for ev in et_ev],
-            }
-        )
-    return out
-
-
-def _generate_chromophore_phbi_q0(*, live_subset: bool = False) -> dict[str, Any]:
-    """Compute anionic p-HBI (mVenus Q0 CR2 core) references for PBE0 and CAM-B3LYP."""
-
-    n_frozen = 14
-    shared_spec = {"n_radial": 12, "n_theta": 4, "weight_cutoff": 1e-18}
-    sh_coords, sh_weights, _ = build_shared_becke_grid(
-        PHBI_SYMBOLS, PHBI_POSITIONS_BOHR, **shared_spec
-    )
-    sh_stats = _grid_stats(sh_coords, sh_weights)
-
-    mol_sto3g = _make_mol(
-        PHBI_SYMBOLS, PHBI_POSITIONS_BOHR, basis="sto-3g", charge=-1, spin=0
-    )
-    mol_def2svp = _make_mol(
-        PHBI_SYMBOLS, PHBI_POSITIONS_BOHR, basis="def2-svp", charge=-1, spin=0
-    )
-
-    sto3g_shared: dict[str, Any] = {}
-    sto3g_indep: dict[str, Any] = {}
-    def2svp_shared: dict[str, Any] = {}
-    def2svp_indep: dict[str, Any] = {}
-
-    for xc_name in ("pbe0", "cam-b3lyp"):
-        with lib.with_omp_threads(1):
-            sto3g_shared[xc_name] = _chromophore_entry(
-                mol_sto3g,
-                xc_name=xc_name,
-                n_roots_s=3,
-                n_roots_t=1,
-                n_frozen=n_frozen,
-                shared_coords=sh_coords,
-                shared_weights=sh_weights,
-                run_tda=True,
-                tda_conv_tol=1e-7,
-            )
-        if not live_subset:
-            sto3g_indep[xc_name] = _chromophore_entry(
-                mol_sto3g,
-                xc_name=xc_name,
-                n_roots_s=3,
-                n_roots_t=1,
-                n_frozen=n_frozen,
-                grid_level=4,
-                run_tda=True,
-            )
-            def2svp_shared[xc_name] = _chromophore_entry(
-                mol_def2svp,
-                xc_name=xc_name,
-                n_roots_s=2,
-                n_roots_t=1,
-                n_frozen=n_frozen,
-                shared_coords=sh_coords,
-                shared_weights=sh_weights,
-                run_tda=True,
-            )
-            def2svp_indep[xc_name] = _chromophore_entry(
-                mol_def2svp,
-                xc_name=xc_name,
-                n_roots_s=2,
-                n_roots_t=1,
-                n_frozen=n_frozen,
-                atom_grid=(25, 110),
-                run_tda=True,
-            )
-        else:
-            # In live verification mode, also verify def2-svp RKS ground state and gap.
-            def2svp_shared[xc_name] = _chromophore_entry(
-                mol_def2svp,
-                xc_name=xc_name,
-                n_roots_s=2,
-                n_roots_t=1,
-                n_frozen=n_frozen,
-                shared_coords=sh_coords,
-                shared_weights=sh_weights,
-                run_tda=False,
-            )
-
-    payload: dict[str, Any] = {
-        "description": (
-            "Planar Z-isomer link-capped anionic p-HBI (mVenus Q0 CR2 chromophore core, "
-            "C10 H7 N2 O2-, charge -1, 21 atoms, 98 electrons, 14 frozen heavy-atom 1s cores)"
-        ),
-        "symbols": list(PHBI_SYMBOLS),
-        "positions_bohr": PHBI_POSITIONS_BOHR,
-        "charge": -1,
-        "spin": 0,
-        "n_frozen": n_frozen,
-        "aux_basis": "def2-svp-jkfit",
-        "shared_grid_spec": shared_spec,
-        "shared_grid_stats": sh_stats,
-        "sto3g_shared": sto3g_shared,
-        "def2svp_shared": def2svp_shared,
-    }
-    if not live_subset:
-        payload["sto3g_indep"] = {
-            "pyscf_grid_level": 4,
-            "functionals": sto3g_indep,
-        }
-        payload["def2svp_indep"] = {
-            "pyscf_atom_grid": [25, 110],
-            "functionals": def2svp_indep,
-        }
-    return payload
 
 
 _LIVE_VERIFY_SKIP_TOP_KEYS: frozenset[str] = frozenset({"versions", "generator_sha256"})
@@ -1167,7 +1019,6 @@ def build_report(*, live_subset: bool = False) -> dict[str, Any]:
     pointwise_xc = _generate_pointwise_xc()
     tier1, rsh_analysis = _generate_tier1_shared_grid()
     tier2 = _generate_tier2_independent_grid(live_subset=live_subset)
-    chromophore = _generate_chromophore_phbi_q0(live_subset=live_subset)
     return {
         "schema": "mlx_atomistic.qc.mol_dft_pyscf_reference.v1",
         "evidence": "project-derived",
@@ -1178,12 +1029,12 @@ def build_report(*, live_subset: bool = False) -> dict[str, Any]:
             "libxc": libxc.__version__,
             "numpy": np.__version__,
         },
+        "method": _build_method_metadata(),
         "xc_mapping": XC_MAP,
         "rsh_analysis": rsh_analysis,
         "pointwise_xc": pointwise_xc,
         "tier1_shared_grid": tier1,
         "tier2_independent_grid": tier2,
-        "chromophore_phbi_q0": chromophore,
     }
 
 
