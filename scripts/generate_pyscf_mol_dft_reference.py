@@ -107,7 +107,7 @@ def _build_phbi_q0_geometry_bohr() -> tuple[tuple[str, ...], list[list[float]]]:
     The backbone attachments at C1 and N3 are link-capped with hydrogens, giving
     C10 H7 N2 O2- (98 electrons, 14 heavy-atom 1s core orbitals) with quinonoid
     bond lengths and clash-free non-bonded contacts (N2-HD1 = 2.205 A,
-    O2-HB2 = 2.715 A).
+    O2-HB2 = 2.686 A).
     """
 
     def vec(deg: float, dist: float) -> np.ndarray:
@@ -323,10 +323,12 @@ def _solve_casida_rpa_exact(
 ) -> tuple[list[float], list[float]]:
     """Solve full Casida RPA via exact symmetric reduction of PySCF's DF vind operator.
 
-    PySCF 2.15.1's non-Hermitian Davidson driver ``real_eig`` fails to converge
-    on hybrid DF-TDDFT under NumPy 2.5. Extracting ``(A + B)`` and ``(A - B)``
-    directly from PySCF's own ``td.gen_vind(mf)`` operator yields machine-exact
-    FP64 Casida excitation energies and length-gauge oscillator strengths.
+    Both the pure semilocal ``CasidaTDDFT`` operator (dimension ``n_ov``) and
+    the hybrid ``TDDFT`` operator (dimension ``2 * n_ov``) are extracted
+    directly from PySCF's own ``td.gen_vind(mf)`` and diagonalized with
+    ``np.linalg.eigh``. This avoids Davidson convergence instability across
+    OpenMP thread counts and yields machine-exact FP64 Casida excitation
+    energies and length-gauge oscillator strengths.
     """
 
     td = mf.TDDFT()
@@ -337,20 +339,38 @@ def _solve_casida_rpa_exact(
     n_ov = n_occ * n_vir
     vind, hdiag = td.gen_vind(mf)
     if len(hdiag) == n_ov:
-        # Pure semilocal functional: PySCF returns Hermitian CasidaTDDFT (dim = n_ov).
-        td.conv_tol = 1e-7
-        td.lindep = 1e-14
-        td.max_cycle = 200
-        td.max_space = 200
-        energies, _ = td.kernel()
-        if not all(td.converged):
-            msg = f"PySCF CasidaTDDFT did not converge (singlet={singlet}): {td.converged}"
+        # Pure semilocal functional: PySCF vind applies
+        # Omega = diag(sqrt(eps_diff)) (A + B) diag(sqrt(eps_diff)).
+        eye = np.eye(n_ov, dtype=np.float64)
+        omega2_mat = vind(eye).T
+        sym_err = float(np.max(np.abs(omega2_mat - omega2_mat.T)))
+        if sym_err > 1e-11:
+            msg = f"asymmetric semilocal Casida operator: max diff = {sym_err:.3e}"
             raise RuntimeError(msg)
+        w2, z_vecs = np.linalg.eigh(0.5 * (omega2_mat + omega2_mat.T))
+        if float(w2[0]) <= 1e-12:
+            msg = f"semilocal Casida operator is not positive definite: min w2 = {float(w2[0]):.3e}"
+            raise RuntimeError(msg)
+        eps_diff = (mf.mo_energy[n_occ:][None, :] - mf.mo_energy[:n_occ][:, None]).ravel()
+        if float(np.min(eps_diff)) <= 1e-12:
+            msg = f"non-positive orbital energy gap: min eps_diff = {float(np.min(eps_diff)):.3e}"
+            raise RuntimeError(msg)
+        omegas = np.sqrt(w2[:n_roots])
+        d_half = np.sqrt(eps_diff)
+        d_invh = 1.0 / d_half
+        u_vecs = (d_half[:, None] * z_vecs[:, :n_roots]) / np.sqrt(omegas)[None, :]
+        v_vecs = (d_invh[:, None] * z_vecs[:, :n_roots]) * np.sqrt(omegas)[None, :]
+        td.e = omegas
+        scale = 0.5 / math.sqrt(2.0)
+        td.xy = [
+            (
+                (scale * (u_vecs[:, k] + v_vecs[:, k])).reshape(n_occ, n_vir),
+                (scale * (u_vecs[:, k] - v_vecs[:, k])).reshape(n_occ, n_vir),
+            )
+            for k in range(n_roots)
+        ]
         osc = td.oscillator_strength() if singlet else np.zeros(n_roots, dtype=np.float64)
-        return (
-            np.asarray(energies, dtype=np.float64).tolist(),
-            np.asarray(osc, dtype=np.float64).tolist(),
-        )
+        return omegas.tolist(), np.asarray(osc, dtype=np.float64).tolist()
 
     assert len(hdiag) == 2 * n_ov
     eye = np.eye(n_ov, dtype=np.float64)
@@ -395,6 +415,9 @@ def _solve_casida_rpa_exact(
     return omegas.tolist(), np.asarray(osc, dtype=np.float64).tolist()
 
 
+_EXACT_TDA_MAX_DIM = 300
+
+
 def _run_tda_rks(
     mf: Any,
     *,
@@ -408,10 +431,32 @@ def _run_tda_rks(
     td.singlet = singlet
     if n_frozen > 0:
         td.frozen = n_frozen
+    vind, hdiag = td.gen_vind(mf)
+    n_ov = len(hdiag)
+    if n_frozen == 0 and n_ov <= _EXACT_TDA_MAX_DIM:
+        # Exact dense diagonalization eliminates Davidson eigenvector drift across thread counts.
+        amat = vind(np.eye(n_ov, dtype=np.float64)).T
+        sym_err = float(np.max(np.abs(amat - amat.T)))
+        if sym_err > 1e-11:
+            msg = f"asymmetric RKS-TDA operator (singlet={singlet}): max diff = {sym_err:.3e}"
+            raise RuntimeError(msg)
+        evals, evecs = np.linalg.eigh(0.5 * (amat + amat.T))
+        n_occ = int(np.sum(mf.mo_occ > 0))
+        n_vir = int(mf.mo_coeff.shape[1] - n_occ)
+        td.e = evals[:n_roots]
+        scale = 1.0 / math.sqrt(2.0)
+        td.xy = [
+            ((scale * evecs[:, k]).reshape(n_occ, n_vir), 0)
+            for k in range(n_roots)
+        ]
+        osc = td.oscillator_strength() if singlet else np.zeros(n_roots, dtype=np.float64)
+        return (
+            np.asarray(td.e, dtype=np.float64).tolist(),
+            np.asarray(osc, dtype=np.float64).tolist(),
+        )
     td.conv_tol = conv_tol
     td.lindep = 1e-14
     td.max_cycle = 200
-    td.max_space = 200
     energies, _ = td.kernel()
     if not all(td.converged):
         msg = f"PySCF RKS-TDA did not converge (singlet={singlet}): {td.converged}"
@@ -431,10 +476,40 @@ def _run_utda(
 ) -> tuple[list[float], list[float]]:
     td = mf.TDA()
     td.nstates = n_roots
+    vind, hdiag = td.gen_vind(mf)
+    n_tot = len(hdiag)
+    if n_tot <= _EXACT_TDA_MAX_DIM:
+        amat = vind(np.eye(n_tot, dtype=np.float64)).T
+        sym_err = float(np.max(np.abs(amat - amat.T)))
+        if sym_err > 1e-11:
+            msg = f"asymmetric UKS-TDA operator: max diff = {sym_err:.3e}"
+            raise RuntimeError(msg)
+        evals, evecs = np.linalg.eigh(0.5 * (amat + amat.T))
+        na_occ = int(np.sum(mf.mo_occ[0] > 0))
+        nb_occ = int(np.sum(mf.mo_occ[1] > 0))
+        n_mo = int(mf.mo_coeff[0].shape[1])
+        na_vir = n_mo - na_occ
+        nb_vir = n_mo - nb_occ
+        n_a = na_occ * na_vir
+        td.e = evals[:n_roots]
+        td.xy = [
+            (
+                (
+                    evecs[:n_a, k].reshape(na_occ, na_vir),
+                    evecs[n_a:, k].reshape(nb_occ, nb_vir),
+                ),
+                (0, 0),
+            )
+            for k in range(n_roots)
+        ]
+        osc = td.oscillator_strength()
+        return (
+            np.asarray(td.e, dtype=np.float64).tolist(),
+            np.asarray(osc, dtype=np.float64).tolist(),
+        )
     td.conv_tol = conv_tol
     td.lindep = 1e-14
     td.max_cycle = 200
-    td.max_space = 200
     energies, _ = td.kernel()
     if not all(td.converged):
         msg = f"PySCF UKS-TDA did not converge: {td.converged}"
@@ -1028,17 +1103,42 @@ def _generate_chromophore_phbi_q0(*, live_subset: bool = False) -> dict[str, Any
     return payload
 
 
-def _compare_nested(live: Any, committed: Any, *, path: str = "", tol: float = 1e-10) -> list[str]:
-    """Compare every numeric leaf present in ``live`` against ``committed``."""
+_LIVE_VERIFY_SKIP_TOP_KEYS: frozenset[str] = frozenset({"versions", "generator_sha256"})
+
+
+def _compare_nested(
+    live: Any,
+    committed: Any,
+    *,
+    path: str = "",
+    tol: float = 1e-10,
+    skip_top_keys: frozenset[str] = _LIVE_VERIFY_SKIP_TOP_KEYS,
+) -> list[str]:
+    """Compare every numeric and structural leaf in ``live`` against ``committed``.
+
+    Top-level keys listed in ``skip_top_keys`` (``versions`` and
+    ``generator_sha256``) are skipped during live physics verification so minor
+    external environment patch updates do not fail when all physics values match.
+    """
 
     failures: list[str] = []
     if isinstance(live, dict):
         for key, val in live.items():
+            if not path and key in skip_top_keys:
+                continue
             sub_path = f"{path}.{key}" if path else str(key)
             if key not in committed:
                 failures.append(f"missing key in committed fixture: {sub_path}")
                 continue
-            failures.extend(_compare_nested(val, committed[key], path=sub_path, tol=tol))
+            failures.extend(
+                _compare_nested(
+                    val,
+                    committed[key],
+                    path=sub_path,
+                    tol=tol,
+                    skip_top_keys=skip_top_keys,
+                )
+            )
     elif isinstance(live, list):
         if not isinstance(committed, list) or len(live) != len(committed):
             failures.append(f"list length mismatch at {path}")

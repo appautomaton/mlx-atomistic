@@ -5,15 +5,17 @@ fixture ``tests/fixtures/qc/mol_dft_pyscf_reference.json`` strictly inside the
 external PySCF environment without importing ``mlx_atomistic``.
 
 Test lanes:
-- Default fast CPU lane (``-m "not slow"``): finishes in under 6 seconds on CPU
-  and checks fixture integrity, pointwise XC parity across all 6 functionals,
-  Tier 1 shared-grid parity for closed-shell H2O (RKS, TDA, Casida TDDFT across
-  all 6 functionals) and doublet CH3 (UKS, UTDA), fast Tier 2 independent-grid
-  checks for H2O gradients, QM/MM embedding, TDA gradients, triplet CH2,
-  and the 21-atom anionic p-HBI (mVenus Q0 CR2 core) chromophore at STO-3G.
-- Slow CPU lane (``@pytest.mark.slow``): full high-accuracy medium-grid sweeps
-  and the 21-atom anionic p-HBI Q0 chromophore in def2-SVP for PBE0 and
-  CAM-B3LYP.
+- Default fast CPU lane (``-m "not slow"``): lightweight CPU checks that run
+  without PySCF and verify fixture integrity, pointwise XC parity across all 6
+  functionals, Tier 1 shared-grid parity for closed-shell H2O (RKS, TDA, Casida
+  TDDFT across all 6 functionals) and doublet CH3 (UKS, UTDA), fast Tier 2
+  independent-grid checks for H2O gradients, QM/MM embedding, TDA gradients,
+  triplet CH2, and the 21-atom anionic p-HBI (mVenus Q0 CR2 core) chromophore
+  at STO-3G.
+- Slow CPU lane (``@pytest.mark.slow``): full 3-root Tier 1 shared-grid sweep
+  for all functionals on H2O and CH3, high-accuracy medium-grid sweeps across
+  H2O, CH2O, CH3, and CH2, and the 21-atom anionic p-HBI Q0 chromophore in
+  STO-3G and def2-SVP for PBE0 and CAM-B3LYP.
 - Live reference lane (``@pytest.mark.reference``): invokes PySCF via
   ``scripts/run_ref.py`` to verify live reproduction of the committed fixture
   within ``1e-10``.
@@ -388,7 +390,7 @@ def test_h2o_shared_grid_rks_tda_tddft_all_functionals(
             ao_cache=cache,
             n_roots=1,
             spin_state="singlet",
-            tol=1e-7,
+            tol=1e-6,
         )
         assert tda_s.converged
         np.testing.assert_allclose(tda_s.excitation_energies, ref["tda_singlet"][:1], atol=1e-6)
@@ -407,7 +409,7 @@ def test_h2o_shared_grid_rks_tda_tddft_all_functionals(
                 ao_cache=cache,
                 n_roots=1,
                 spin_state="triplet",
-                tol=1e-7,
+                tol=1e-6,
             )
             assert tda_t.converged
             np.testing.assert_allclose(tda_t.excitation_energies, ref["tda_triplet"][:1], atol=1e-6)
@@ -423,7 +425,7 @@ def test_h2o_shared_grid_rks_tda_tddft_all_functionals(
                 ao_cache=cache,
                 n_roots=1,
                 spin_state="singlet",
-                tol=1e-7,
+                tol=1e-6,
             )
             rpa_t = run_ri_tddft(
                 rks,
@@ -435,7 +437,7 @@ def test_h2o_shared_grid_rks_tda_tddft_all_functionals(
                 ao_cache=cache,
                 n_roots=1,
                 spin_state="triplet",
-                tol=1e-7,
+                tol=1e-6,
             )
             assert rpa_s.converged and rpa_t.converged
             np.testing.assert_allclose(rpa_s.excitation_energies, ref["rpa_singlet"][:1], atol=1e-6)
@@ -486,7 +488,7 @@ def test_ch3_doublet_shared_grid_uks_utda(
             grid=grid,
             ao_cache=cache,
             n_roots=1,
-            tol=1e-7,
+            tol=1e-6,
         )
         assert utda.converged
         np.testing.assert_allclose(utda.excitation_energies, ref["utda_energies"][:1], atol=1e-6)
@@ -580,8 +582,8 @@ def test_h2o_independent_grid_tda_gradients_fast(
         rks_result=h2o_bundle["pbe0_coarse_rks"],
         integrals=h2o_bundle["integrals"],
         rks_config=_rks_cfg("pbe0"),
-        tda_tol=1e-7,
-        cpks_tol=1e-7,
+        tda_tol=1e-6,
+        cpks_tol=1e-6,
         backend="cpu",
         grid_backend="cpu",
     )
@@ -688,8 +690,142 @@ def test_chromophore_phbi_q0_sto3g_fast(
 
 
 # ---------------------------------------------------------------------------
-# Slow CPU tests: high-accuracy medium grids and def2-SVP Q0 chromophore
+# Slow CPU tests: full Tier 1 coverage, medium grids, and def2-SVP chromophore
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.slow
+def test_tier1_shared_grid_all_roots_and_functionals(
+    reference: dict[str, Any],
+    h2o_bundle: dict[str, Any],
+    ch3_bundle: dict[str, Any],
+) -> None:
+    """Assert every committed Tier 1 shared-grid key across all 3 roots on H2O and CH3."""
+
+    # H2O: all 6 functionals, all 3 singlet and triplet roots for both TDA and Casida RPA
+    h2o_refs = reference["tier1_shared_grid"]["h2o_def2svp"]["functionals"]
+    h2o_sys = h2o_bundle["system"]
+    h2o_basis = h2o_bundle["basis"]
+    h2o_ints = h2o_bundle["integrals"]
+    h2o_blr = h2o_bundle["b_lr"]
+    h2o_grid = h2o_bundle["shared_grid"]
+    h2o_cache = h2o_bundle["shared_cache"]
+
+    for name in ALL_FUNCTIONALS:
+        blr = h2o_blr if name == "cam-b3lyp" else None
+        ref = h2o_refs[name]
+        rks = run_rks(
+            h2o_ints,
+            h2o_basis,
+            h2o_grid,
+            functional=name,
+            b_tensor_lr=blr,
+            config=_rks_cfg(name),
+        )
+        assert rks.converged
+        assert rks.total_energy == pytest.approx(ref["e_tot"], abs=1e-11)
+        assert (rks.xc_energy + rks.exact_exchange_energy) == pytest.approx(
+            ref["e_xc_plus_exx"], abs=1e-6
+        )
+        np.testing.assert_allclose(rks.orbital_energies, ref["mo_energies"], rtol=0.0, atol=1e-6)
+
+        tda_s = run_ri_tda(
+            rks,
+            h2o_ints,
+            system=h2o_sys,
+            basis=h2o_basis,
+            b_lr_tensor=blr,
+            grid=h2o_grid,
+            ao_cache=h2o_cache,
+            n_roots=3,
+            spin_state="singlet",
+            tol=1e-9,
+        )
+        tda_t = run_ri_tda(
+            rks,
+            h2o_ints,
+            system=h2o_sys,
+            basis=h2o_basis,
+            b_lr_tensor=blr,
+            grid=h2o_grid,
+            ao_cache=h2o_cache,
+            n_roots=3,
+            spin_state="triplet",
+            tol=1e-9,
+        )
+        rpa_s = run_ri_tddft(
+            rks,
+            h2o_ints,
+            system=h2o_sys,
+            basis=h2o_basis,
+            b_lr_tensor=blr,
+            grid=h2o_grid,
+            ao_cache=h2o_cache,
+            n_roots=3,
+            spin_state="singlet",
+            tol=1e-9,
+        )
+        rpa_t = run_ri_tddft(
+            rks,
+            h2o_ints,
+            system=h2o_sys,
+            basis=h2o_basis,
+            b_lr_tensor=blr,
+            grid=h2o_grid,
+            ao_cache=h2o_cache,
+            n_roots=3,
+            spin_state="triplet",
+            tol=1e-9,
+        )
+        assert tda_s.converged and tda_t.converged and rpa_s.converged and rpa_t.converged
+        np.testing.assert_allclose(tda_s.excitation_energies, ref["tda_singlet"], atol=1e-6)
+        np.testing.assert_allclose(tda_s.oscillator_strengths, ref["tda_singlet_osc"], atol=1e-6)
+        np.testing.assert_allclose(tda_t.excitation_energies, ref["tda_triplet"], atol=1e-6)
+        np.testing.assert_allclose(rpa_s.excitation_energies, ref["rpa_singlet"], atol=1e-6)
+        np.testing.assert_allclose(rpa_s.oscillator_strengths, ref["rpa_singlet_osc"], atol=1e-6)
+        np.testing.assert_allclose(rpa_t.excitation_energies, ref["rpa_triplet"], atol=1e-6)
+
+    # CH3 doublet: all 3 functionals (pbe, pbe0, cam-b3lyp), all 3 UTDA roots
+    ch3_refs = reference["tier1_shared_grid"]["ch3_doublet_def2svp"]["functionals"]
+    ch3_sys = ch3_bundle["system"]
+    ch3_basis = ch3_bundle["basis"]
+    ch3_ints = ch3_bundle["integrals"]
+    ch3_blr = ch3_bundle["b_lr"]
+    ch3_grid = ch3_bundle["shared_grid"]
+    ch3_cache = ch3_bundle["shared_cache"]
+
+    for name in HYBRID_AND_PBE:
+        blr = ch3_blr if name == "cam-b3lyp" else None
+        ref = ch3_refs[name]
+        uks = run_uks(
+            ch3_ints,
+            ch3_basis,
+            ch3_grid,
+            spin=1,
+            functional=name,
+            b_tensor_lr=blr,
+            config=_uks_cfg(name),
+        )
+        assert uks.converged
+        assert uks.total_energy == pytest.approx(ref["e_tot"], abs=1e-11)
+        assert uks.s_squared == pytest.approx(ref["s_squared"], abs=1e-8)
+        np.testing.assert_allclose(uks.mo_energies_alpha, ref["mo_energies_alpha"], atol=1e-6)
+        np.testing.assert_allclose(uks.mo_energies_beta, ref["mo_energies_beta"], atol=1e-6)
+
+        utda = run_ri_utda(
+            uks,
+            ch3_ints,
+            system=ch3_sys,
+            basis=ch3_basis,
+            b_lr_tensor=blr,
+            grid=ch3_grid,
+            ao_cache=ch3_cache,
+            n_roots=3,
+            tol=1e-9,
+        )
+        assert utda.converged
+        np.testing.assert_allclose(utda.excitation_energies, ref["utda_energies"], atol=1e-6)
+        np.testing.assert_allclose(utda.oscillator_strengths, ref["utda_osc"], atol=1e-6)
 
 
 @pytest.mark.slow
