@@ -1057,7 +1057,7 @@ def test_rks_gradient_requires_a_result_that_fits_the_inputs(
 
     np.testing.assert_allclose(gradient(rks), gradient(None), rtol=0.0, atol=1e-6)
 
-    advice = "max Fock residual.*grid, functional, point charges and integrals.*density_floor"
+    advice = "max Fock residual.*point charges and integrals.*grid and functional.*density_floor"
     with pytest.raises(ValueError, match=advice):
         gradient(rks, grid_b)
     ramp = 1e-3 * np.arange(rks.n_mo)

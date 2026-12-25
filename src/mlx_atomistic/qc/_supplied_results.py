@@ -20,8 +20,9 @@ _SUPPLIED_ROOT_RESIDUAL_RANGE: tuple[tuple[float, float], tuple[float, float]] =
     (1e-4, 1e-3),
 )
 _FOCK_RESIDUAL_ADVICE: str = (
-    "Pass the grid, functional, point charges and integrals that the SCF used, and its config "
-    "if that changed density_floor. If they already match, rerun the SCF with tighter thresholds"
+    "Pass the point charges and integrals that the SCF used. A Kohn-Sham result also needs its "
+    "grid and functional, and its config if that changed density_floor. If the inputs already "
+    "match, rerun the SCF with tighter thresholds"
 )
 
 
