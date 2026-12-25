@@ -701,4 +701,3 @@ def test_fssh_step_linear_td_nac_interpolation_matches_analytic_rotation() -> No
     assert abs(abs(res.next_state.amplitudes[0]) ** 2 - math.cos(angle) ** 2) < 1e-12
     assert abs(abs(res.next_state.amplitudes[1]) ** 2 - math.sin(angle) ** 2) < 1e-12
     assert abs(res.hopping_probabilities[1] - math.sin(angle) ** 2) < 1e-6
-
