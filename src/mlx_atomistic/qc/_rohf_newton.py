@@ -24,7 +24,7 @@ _RELATIVE_CURVATURE_TOL = 1e-10
 # 6e-12 Ha at 11,000 Ha. A much larger limit makes the minimizer cycle near convergence.
 _ENERGY_NOISE_HA = 1e-11
 _CURVATURE_TOL_HA = 1e-4
-_SCREEN_RESIDUAL_HA = 1e-3
+_SCREEN_RESIDUAL_HA = 1e-4
 _SCREEN_DIAGONAL_FLOOR_HA = 0.1
 _MAX_SCREEN_PRODUCTS = 60
 

@@ -237,7 +237,8 @@ class ROCISResult:
         backend_used: Concrete execution backend used (``"cpu"`` or
             ``"mlx_fp32"``).
         reference_stability: ``ROHFResult.stability`` of the reference. States
-            built on an ``"unstable"`` reference belong to a saddle point.
+            built on an ``"unstable"`` reference belong to a saddle point. Any
+            other value does not prove that the reference is the lowest state.
     """
 
     ground_energy: float

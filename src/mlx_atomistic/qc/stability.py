@@ -956,8 +956,8 @@ def analyze_rohf_stability(
     """Compute the lowest orbital Hessian eigenvalues of an ROHF state.
 
     `run_rohf` only searches briefly for a negative curvature. This function
-    converges the lowest eigenvalues, which costs several times more. Use it to
-    choose a reference state.
+    converges the lowest eigenvalues, which takes much longer. Use it to choose
+    a reference state.
 
     The Hessian covers the closed-open, closed-virtual and open-virtual
     rotations together. For ``C(t) = C @ expm(t * K)``, the energy curvature is

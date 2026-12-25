@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -74,6 +75,8 @@ _ORDER_TOL_HA = 1e-6
 _LOWER_STATE_TOL_HA = 1e-8
 _FOLLOW_STEP = 0.3
 _MAX_STABILITY_MOVES = 3
+# Two displaced starts and one step of the minimizer.
+_MIN_FOLLOW_BUILDS = 3
 _DEFAULT_ENERGY_TOL = 1e-10
 _DEFAULT_DENSITY_TOL = 1e-8
 
@@ -333,11 +336,12 @@ class ROHFResult:
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
             propagated from the SCF `RIIntegrals` container.
         stability: Result of the curvature search. ``"unstable"`` proves a
-            saddle point. ``"marginal"`` means that the lowest curvature found
-            is within 1e-4 Hartree of zero, as for a rotation of an open p
-            shell. ``"no_instability_found"`` does not prove a minimum.
-            ``"not_checked"`` means that the search was off or that the result
-            is unconverged.
+            saddle point if ``grad_tol`` is 1e-5 or smaller. With a larger value
+            it can also appear close to a minimum. ``"marginal"`` means that the
+            lowest curvature found is within 1e-4 Hartree of zero, as for a
+            rotation of an open p shell. ``"no_instability_found"`` does not
+            prove a minimum. ``"not_checked"`` means that the search was off or
+            that the result is unconverged.
         lowest_curvature: Lowest energy curvature found, in Hartree. This is an
             upper bound on the lowest eigenvalue of the orbital Hessian. It is
             ``None`` without a search or without any orbital rotation.
@@ -990,8 +994,8 @@ def run_rohf(
 
     A converged result is a stationary point of the energy, with or without a
     retry. By default a short curvature search follows and warns about a saddle
-    point. See ``ROHFConfig.stability``. The search cannot find a local minimum
-    that lies above the lowest state.
+    point. See ``ROHFConfig.stability``. The search cannot tell whether a
+    minimum is the lowest one.
 
     Args:
         integrals: Validated `RIIntegrals` container.
@@ -1152,12 +1156,14 @@ def run_rohf(
     point: ROHFPoint | None = None
     lowest: ROHFPoint | None = None
     saved: ROHFPoint | None = None
+    is_callers_state = False
     if initial_mo_coefficients is not None:
         # Judge the caller's orbitals in float64 on every backend. A stationary state is kept,
-        # even a saddle point.
+        # even a saddle point and even with stability="follow".
         iterations = 1
         point = lowest = evaluate(u_orth)
-        if point.max_err <= cfg.grad_tol:
+        is_callers_state = point.max_err <= cfg.grad_tol
+        if is_callers_state:
             n_diis = 0
 
     allocator_ctx = bounded_qc_allocator() if backend != "cpu" else nullcontext()
@@ -1315,7 +1321,6 @@ def run_rohf(
     screen: CurvatureScreen | None = None
     stability_moves = 0
     if point.max_err <= cfg.grad_tol and cfg.stability != "off":
-        is_callers_state = iterations == 1 and initial_mo_coefficients is not None
         may_move = cfg.stability == "follow" and not is_callers_state
         while True:
             screen = screen_curvature(point, b_tensor, n_closed, n_alpha, refine_mode=may_move)
@@ -1324,7 +1329,7 @@ def run_rohf(
                 screen.mode is None
                 or not may_move
                 or stability_moves == _MAX_STABILITY_MOVES
-                or budget < 3
+                or budget < _MIN_FOLLOW_BUILDS
             ):
                 break
             generator = rotation_matrix(
@@ -1354,7 +1359,11 @@ def run_rohf(
             )
             if cfg.stability == "check":
                 msg += ". Set ROHFConfig(stability='follow') to look for a lower state"
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            elif may_move and cfg.max_iterations - iterations < _MIN_FOLLOW_BUILDS:
+                msg += ". Following stopped early, and a larger max_iterations may help"
+            # Name the line outside this package, also for calls through run_ri_rohf.
+            package = (os.path.dirname(__file__),)
+            warnings.warn(msg, RuntimeWarning, skip_file_prefixes=package)
 
     eps_final, mo_final = _canonicalize_occupation_blocks(
         point.f_eff_ao, point.mo_coeff, n_closed, n_alpha
