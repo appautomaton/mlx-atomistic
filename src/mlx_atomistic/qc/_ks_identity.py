@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from mlx_atomistic.qc._validation import _update_f64_array, _update_int
 from mlx_atomistic.qc.mol_grids import GridLevel, MolecularGrid
 from mlx_atomistic.qc.mol_xc import FunctionalSpec
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult
 
 _GRID_DOMAIN = b"mlx_atomistic.qc.molecular_grid.v1\0"
 
@@ -78,16 +82,31 @@ class KSModel:
 
         return self if self.grid is None else replace(self, grid=None)
 
-    def differences_from(self, reference: KSModel) -> list[str]:
+    def has_functional_of(self, reference: KSModel) -> bool:
+        """Return whether both functionals have the same parameters, whatever their names."""
+
+        return replace(self.functional, name=reference.functional.name) == reference.functional
+
+    def has_grid_of(self, reference: KSModel) -> bool:
+        """Return whether both use the same points and weights, or one of them uses no grid."""
+
+        return (
+            self.grid_fingerprint is None
+            or reference.grid_fingerprint is None
+            or self.grid_fingerprint == reference.grid_fingerprint
+        )
+
+    def differences_from(self, reference: KSModel, *, ignore_grid: bool = False) -> list[str]:
         """Describe how this model differs from ``reference``.
 
         The list is empty if both define the same energy expression. The name of a
         functional and the level of a grid do not count, only their parameters and points.
+        ``ignore_grid`` leaves out the grid but not the density floor.
         """
 
         differences = []
         own, other = self.functional, reference.functional
-        if replace(own, name=other.name) != other:
+        if not self.has_functional_of(reference):
             differences.append(
                 f"functional {own.name!r} with other parameters"
                 if own.name == other.name
@@ -96,7 +115,7 @@ class KSModel:
         # A grid and a floor are comparable only if both functionals use them.
         if self.grid_fingerprint is None or reference.grid_fingerprint is None:
             return differences
-        if self.grid_fingerprint != reference.grid_fingerprint:
+        if not ignore_grid and not self.has_grid_of(reference):
             differences.append(
                 f"another grid ({self.grid_level!r}, {self.grid_points} points) than "
                 f"({reference.grid_level!r}, {reference.grid_points} points)"
@@ -106,3 +125,78 @@ class KSModel:
                 f"density_floor {self.density_floor!r} instead of {reference.density_floor!r}"
             )
         return differences
+
+
+def recorded_ks_model(result: RKSResult | UKSResult, name: str) -> KSModel | None:
+    """Return the model that an SCF result records, or ``None`` if it is unknown.
+
+    Raises:
+        ValueError: If the functional name or grid labels of the result were edited, so
+            that they disagree with the model.
+    """
+
+    model = result.ks_model
+    if model is None:
+        return None
+    if result.functional != model.functional.name or (
+        model.grid_fingerprint is not None
+        and (result.grid_level, result.grid_points) != (model.grid_level, model.grid_points)
+    ):
+        msg = (
+            f"{name}.functional, grid_level or grid_points does not match {name}.ks_model. Pass "
+            "the result as returned by the SCF"
+        )
+        raise ValueError(msg)
+    return model
+
+
+def require_scf_model(
+    used: KSModel, result: RKSResult | UKSResult, name: str, *, is_grid_omitted: bool
+) -> bool:
+    """Require a calculation that reuses ``result`` as its solution to use the same model.
+
+    This compares records and does not replace a check of the orbitals. It finds changes
+    that are too small for a residual limit, and it says what differs.
+
+    A grid that the caller passed is not rejected here. Coordinates that were rounded to
+    FP32 give another fingerprint for practically the same grid, so its effect on the Fock
+    matrix has to decide.
+
+    Args:
+        used: Model of the new calculation.
+        result: SCF result to reuse. Nothing is compared if its model is unknown.
+        name: Argument name used in error messages.
+        is_grid_omitted: Whether the caller left the grid to this result.
+
+    Returns:
+        Whether the grid is known to be the one of the SCF, or the model is unknown.
+
+    Raises:
+        ValueError: If the functional or density floor differs, or if an omitted grid
+            could not be recovered.
+    """
+
+    scf = result.ks_model
+    if scf is None:
+        return True
+    is_same_grid = used.has_grid_of(scf)
+    if is_grid_omitted and not is_same_grid:
+        source = (
+            f"The grid rebuilt from {name}.grid_level"
+            if scf.grid is None
+            else f"{name}.ks_model.grid"
+        )
+        msg = (
+            f"{source} is not the grid that the SCF used. Pass the SCF grid as grid, or rerun "
+            "the SCF"
+        )
+        raise ValueError(msg)
+    differences = used.differences_from(scf, ignore_grid=True)
+    if differences:
+        msg = (
+            f"{name} solves another Kohn-Sham model than the one requested: "
+            f"{', '.join(differences)}. Omit these options, and a config that only sets "
+            "density_floor, to use those of the SCF. Otherwise rerun the SCF with them"
+        )
+        raise ValueError(msg)
+    return is_same_grid
