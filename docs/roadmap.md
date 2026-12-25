@@ -12,9 +12,9 @@ solvent and protein environment.
 **The next mVenus milestone is to predict a decay rate at a held-out
 light intensity.** First check the measurement model on synthetic data.
 Develop state tracking, matched protein structures and embedding tools in
-parallel. The
-[implementation queue](#parallel-development-for-mvenus) identifies the small
-checks that each feature needs before the [molecular study](#mvenus-validation).
+parallel. Use the [device plan](#device-placement) and
+[implementation queue](#parallel-development-for-mvenus) to choose the
+smallest checks for each feature before the [molecular study](#mvenus-validation).
 The independent MD task is to certify equilibrium sampling in bulk water and
 dihydrofolate reductase (DHFR) at constant pressure and temperature (NPT).
 
@@ -38,6 +38,32 @@ Periodic DFT follows its own
 [eight-phase roadmap](./dft-roadmap.md#general-core-exit-criteria).
 See [runtime boundaries](./runtime-boundaries.md) and the
 [validation ledger](./validation-and-performance.md) for supported uses.
+
+## Device placement
+
+Plan each operation before assigning work. Describe the production shape
+or batch, where its inputs and outputs live, the required precision and
+the cost of synchronizing with the next operation. Choose the CPU, Metal
+GPU or a split between them. For automatic dispatch, specify when each
+route is eligible and what happens if hardware, accuracy or memory limits
+exclude it. Revisit the choice when the workload changes.
+
+`project-derived` These are planning targets. The linked implementations
+and tests identify current coverage. A target alone gives no timing evidence.
+
+| Operation and workload | Production placement and rationale | Smallest useful check |
+| --- | --- | --- |
+| Four or five state kinetics, gate counts, lifetime fits and sums of channel rates | CPU float64 for small matrices and scalar statistics. Consider batching only when many independent protocols dominate the run. | Use analytic photon counts and hold out one intensity. Check signed gaps and spin factors. |
+| Protein preparation, atom mapping and [whole-group charge selection](../src/mlx_atomistic/qc/embedding_selection.py) | CPU for topology, spatial queries and discrete selections. Reuse indices for the same frame and selection. | Keep a complete water across a cutoff and check atom order and total charge. |
+| State assignment and excited-state forces | CPU for matching a few roots in a common orbital basis. Eligible [tensor contractions](../src/mlx_atomistic/qc/_excited_metal.py) and [gradients](../tests/test_qc_embedding_and_grad_metal.py) can run on Metal. | Change orbital phases without changing the physical state. Compare a matched gradient on both paths. |
+| [Embedding potentials](../src/mlx_atomistic/qc/_embedding_metal.py), exchange and correlation | Use the existing size and precision policies. Small or accuracy-sensitive work can stay on CPU. Eligible large contractions use Metal within the workspace budget. | Check a CPU case and a case that reaches the intended kernel. Verify the reason for any fallback. |
+| Repeated MD force evaluation, periodic DFT grid transforms and ML potential inference | Target Metal for supported repeated array work. Keep intermediates on device across steps. Prepare inputs and summarize results on CPU where needed. | Run one representative step, transform or batch. Check [device residency](../tests/test_wave_e_gpu_residency.py) and numerical parity. |
+| Proposed molecular DFT and new ML models | Establish a CPU reference on a small case. Identify candidate Metal operations such as batched grid evaluation, exchange or model inference before designing the data layout. | Compare energies, gradients or state order at fixed inputs. Verify each accelerated operation before claiming GPU coverage. |
+
+For each task, name the analytic or CPU reference, tolerance and the
+[check on the intended device](./testing.md#verifying-the-execution-device).
+Independent CPU checks can run in parallel. Coordinate Metal checks across
+worktrees so one job uses the GPU at a time.
 
 ## Foundation before Wave A
 
@@ -171,9 +197,9 @@ observations.
 #### Parallel development for mVenus
 
 `project-derived` Each row can start independently with a small CPU fixture.
-The last column describes what must agree when the pieces come together.
-Passing a fixture establishes software behavior. Molecular accuracy requires
-the separate checks in [mVenus validation](#mvenus-validation).
+For accelerated operations, add a focused Metal check from the
+[device plan](#device-placement). Molecular accuracy requires the separate
+checks in [mVenus validation](#mvenus-validation).
 
 | Capability | First regression test | Integration check |
 | --- | --- | --- |
