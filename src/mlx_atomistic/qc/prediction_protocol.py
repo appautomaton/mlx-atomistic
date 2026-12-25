@@ -133,7 +133,7 @@ def _rebuild_record(cls: type, values: dict[str, object]) -> object:
 
 
 def _reduce_record(self: object) -> tuple[object, ...]:
-    """Implement ``__reduce__`` for records with read-only mappings, which cannot be pickled."""
+    """Implement ``__reduce__`` so pickled and copied records re-run constructor validation."""
 
     values = {f.name: getattr(self, f.name) for f in fields(self)}  # type: ignore[arg-type]
     plain = {k: dict(v) if isinstance(v, MappingProxyType) else v for k, v in values.items()}
@@ -304,8 +304,12 @@ def _update_opt_str(hasher: hashlib._Hash, text: str | None) -> None:
 
 
 def _update_f64(hasher: hashlib._Hash, value: float) -> None:
+    clean = _canonical_float(value)
+    if not math.isfinite(clean):
+        msg = f"cannot hash non-finite float value {value!r}"
+        raise ValueError(msg)
     hasher.update(b"F")
-    hasher.update(struct.pack("<d", _canonical_float(value)))
+    hasher.update(struct.pack("<d", clean))
 
 
 def _update_i64_seq(hasher: hashlib._Hash, values: Sequence[int]) -> None:
@@ -317,19 +321,25 @@ def _update_i64_seq(hasher: hashlib._Hash, values: Sequence[int]) -> None:
 
 
 def _update_f64_seq(hasher: hashlib._Hash, values: Sequence[float]) -> None:
+    arr = np.asarray([_canonical_float(v) for v in values], dtype="<f8")
+    if arr.size and not np.all(np.isfinite(arr)):
+        msg = "cannot hash non-finite float sequence"
+        raise ValueError(msg)
     hasher.update(b"FSEQ")
     hasher.update(struct.pack("<Q", len(values)))
-    if values:
-        arr = np.asarray([_canonical_float(v) for v in values], dtype="<f8")
+    if arr.size:
         hasher.update(arr.tobytes())
 
 
 def _update_f64_array(hasher: hashlib._Hash, arr: np.ndarray) -> None:
+    clean = np.ascontiguousarray(np.asarray(arr, dtype="<f8") + 0.0, dtype="<f8")
+    if clean.size and not np.all(np.isfinite(clean)):
+        msg = "cannot hash non-finite float array"
+        raise ValueError(msg)
     hasher.update(b"FARR")
-    hasher.update(struct.pack("<Q", arr.ndim))
-    for dim in arr.shape:
+    hasher.update(struct.pack("<Q", clean.ndim))
+    for dim in clean.shape:
         hasher.update(struct.pack("<Q", int(dim)))
-    clean = np.ascontiguousarray(arr + 0.0, dtype="<f8")
     hasher.update(clean.tobytes())
 
 
@@ -381,6 +391,8 @@ class RateParameterEntry:
     origin: ParameterOrigin
     uncertainty_bounds: tuple[float, float] | None = None
     reference_note: str = ""
+
+    __reduce__ = _reduce_record
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", _require_nonblank_str(self.name, "name"))
@@ -500,6 +512,8 @@ class HoldoutSettings:
     detection_efficiency: float = 1.0
     include_stimulated_emission: bool = False
     signal_floor: float = 1e-12
+
+    __reduce__ = _reduce_record
 
     def __post_init__(self) -> None:
         clean: dict[str, object] = {
@@ -666,11 +680,19 @@ class ProtocolInputs:
                 f"selected_mm_indices length ({len(mm_indices)})"
             )
             raise ValueError(msg)
-        field_charge = math.fsum(self.mm_field.charges)
-        if abs(field_charge - self.mm_net_charge) > _MM_NET_CHARGE_ABS_TOL:
+        try:
+            field_charge = math.fsum(self.mm_field.charges)
+        except OverflowError as exc:
+            msg = "sum of the mm_field charges overflowed float64"
+            raise ValueError(msg) from exc
+        if not math.isfinite(field_charge):
+            msg = f"sum of the mm_field charges must be finite, got {field_charge!r}"
+            raise ValueError(msg)
+        charge_diff = field_charge - self.mm_net_charge
+        if not math.isfinite(charge_diff) or abs(charge_diff) > _MM_NET_CHARGE_ABS_TOL:
             msg = (
-                f"mm_net_charge ({self.mm_net_charge:g}) must match the sum of the "
-                f"mm_field charges ({field_charge:g})"
+                f"mm_net_charge ({self.mm_net_charge:.12g}) must match the sum of the "
+                f"mm_field charges ({field_charge:.12g}, diff={charge_diff:+.6g})"
             )
             raise ValueError(msg)
         for name, low in (("qm_charge", -_INT64_MAX), ("qm_spin", 0)):
@@ -1434,16 +1456,24 @@ def _predict_rate_se_and_halfwidth(
     )
     scale = float(intensity.max())
     design = np.column_stack((np.ones_like(intensity), intensity / scale))
-    weights = np.ones_like(rates) if sigma is None else sigma.min() / sigma
-    u, s, vt = np.linalg.svd(design * weights[:, None], full_matrices=False)
-    inverse = vt.T / s
-    coefficients = inverse @ (u.T @ (weights * (rates - rates[0])))
-    coefficients[0] += rates[0]
-    residuals = rates - design @ coefficients
     if sigma is None:
+        u, s, vt = np.linalg.svd(design, full_matrices=False)
+        inverse = vt.T / s
+        # Anchor residuals in shifted coordinates so large baseline offsets
+        # never cancel when estimating unweighted OLS residual variance.
+        anchor = float(rates[0])
+        with np.errstate(over="ignore", invalid="ignore"):
+            shifted = rates - anchor
+        if np.all(np.isfinite(shifted)):
+            residuals = shifted - u @ (u.T @ shifted)
+        else:
+            residuals = rates - u @ (u.T @ rates)
         noise = float(np.hypot.reduce(residuals)) / math.sqrt(rates.size - 2)
         critical = float(stdtrit(rates.size - 2, 0.975))
     else:
+        weights = sigma.min() / sigma
+        _, s, vt = np.linalg.svd(design * weights[:, None], full_matrices=False)
+        inverse = vt.T / s
         noise = float(sigma.min())
         critical = float(ndtri(0.975))
 

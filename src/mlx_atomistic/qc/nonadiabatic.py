@@ -54,6 +54,7 @@ __all__ = [
 _SQRT2: float = math.sqrt(2.0)
 _TIEBREAK_EPS: float = 1e-12
 _ROTATION_TIE_TOL: float = 1e-9
+_IDENTITY_ROTATION_FASTPATH_BOUND: float = 0.5 * math.pi * math.pi
 _NORM_TOL: float = 1e-8
 _SKEW_TOL: float = 1e-10
 _POP_ZERO_TOL: float = 1e-30
@@ -329,11 +330,6 @@ def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
     """
 
     n_states = int(u_orth.shape[0])
-    first, second = np.triu_indices(n_states, 1)
-    flips = np.ones((first.size, n_states), dtype=np.float64)
-    rows = np.arange(first.size)
-    flips[rows, first] = -1.0
-    flips[rows, second] = -1.0
 
     def squared_angles(mats: np.ndarray) -> np.ndarray:
         return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
@@ -343,7 +339,21 @@ def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
     signs = np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
     if float(np.linalg.det(u_orth * signs)) < 0.0:
         signs[_first_smallest(diag * signs)] *= -1.0
+    if n_states <= 1:
+        return signs
     size = float(squared_angles(u_orth * signs))
+    # On SO(n) with bi-invariant geodesic distance d(I, Q) = sqrt(size), every
+    # pair sign flip F has d(Q, Q F) = d(I, F) = sqrt(2) * pi. By the triangle
+    # inequality, size <= pi^2 / 2 guarantees d(I, Q F) >= sqrt(size), so no
+    # pair flip can beat size - _ROTATION_TIE_TOL.
+    if size <= _IDENTITY_ROTATION_FASTPATH_BOUND:
+        return signs
+
+    first, second = np.triu_indices(n_states, 1)
+    flips = np.ones((first.size, n_states), dtype=np.float64)
+    rows = np.arange(first.size)
+    flips[rows, first] = -1.0
+    flips[rows, second] = -1.0
     while first.size:
         sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
         best = _first_smallest(sizes)
