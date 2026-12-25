@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import math
 import os
 import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import pytest
@@ -394,13 +396,14 @@ def _build_periodic_pocket_charges(
         charges.extend([-0.86, 0.43, 0.43])
     group_ids.extend([10, 10, 10])
 
-    # Group 20: Conserved near-field pocket water HOH434 straddling a tight cutoff boundary.
+    # Group 20: Conserved near-field pocket water HOH434, fully inside 8.0 Bohr.
     coords.extend([[4.2, -2.5, 2.4], [5.4, -2.1, 3.0], [3.4, -3.5, 2.8]])
     charges.extend([-0.834, 0.417, 0.417])
     group_ids.extend([20, 20, 20])
 
-    # Group 30: Secondary shell water with one hydrogen inside 8.0 Bohr and oxygen outside.
-    coords.extend([[-5.5, 4.5, -3.5], [-6.5, 5.1, -3.0], [-4.8, 5.4, -4.1]])
+    # Group 30: Secondary shell water with one hydrogen inside 8.0 Bohr of the chromophore.
+    # Its oxygen and second hydrogen lie outside.
+    coords.extend([[-7.36, 5.96, -4.61], [-6.24, 4.73, -3.91], [-6.35, 7.45, -4.79]])
     charges.extend([-0.834, 0.417, 0.417])
     group_ids.extend([30, 30, 30])
 
@@ -459,38 +462,9 @@ try:
     import mlx_atomistic.prep as prep_pkg
     import mlx_atomistic.qc as qc_pkg
 
-    heavy_qc = (
-        "mlx_atomistic.qc.dispersion",
-        "mlx_atomistic.qc.embedding_selection",
-        "mlx_atomistic.qc.ensemble_spectroscopy",
-        "mlx_atomistic.qc.isc_channels",
-        "mlx_atomistic.qc.model_eval",
-        "mlx_atomistic.qc.mol_grids",
-        "mlx_atomistic.qc.mol_ks",
-        "mlx_atomistic.qc.mol_ks_grad",
-        "mlx_atomistic.qc.mol_tddft",
-        "mlx_atomistic.qc.mol_xc",
-        "mlx_atomistic.qc.nonadiabatic",
-        "mlx_atomistic.qc.oadf_inference",
-        "mlx_atomistic.qc.periodic_embedding",
-        "mlx_atomistic.qc.photophysics",
-        "mlx_atomistic.qc.polarizable_embedding",
-        "mlx_atomistic.qc.prediction_protocol",
-        "mlx_atomistic.qc.rohf",
-        "mlx_atomistic.qc.rohf_excited",
-        "mlx_atomistic.qc.stability",
-    )
-    loaded_qc = [name for name in heavy_qc if name in sys.modules]
-    assert loaded_qc == [], f"eagerly imported qc submodules: {loaded_qc}"
-
-    heavy_prep = (
-        "mlx_atomistic.prep.builder",
-        "mlx_atomistic.prep.gpcrmd",
-        "mlx_atomistic.prep.paired_variants",
-        "mlx_atomistic.prep.runner",
-    )
-    loaded_prep = [name for name in heavy_prep if name in sys.modules]
-    assert loaded_prep == [], f"eagerly imported prep submodules: {loaded_prep}"
+    for pkg_name in ("mlx_atomistic.qc", "mlx_atomistic.prep"):
+        loaded = sorted(name for name in sys.modules if name.startswith(pkg_name + "."))
+        assert loaded == [], f"eagerly imported {pkg_name} submodules: {loaded}"
 
     forbidden_external = ("torch", "openmm", "pyscf", "jax", "lammps", "libcint")
     leaked_before = [name for name in forbidden_external if name in sys.modules]
@@ -554,6 +528,28 @@ finally:
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("package", [qc, prep], ids=["qc", "prep"])
+def test_type_checking_imports_match_lazy_exports(package: ModuleType) -> None:
+    """Verify static ``TYPE_CHECKING`` imports list exactly the lazy runtime exports."""
+
+    tree = ast.parse(Path(package.__file__).read_text(encoding="utf-8"))
+    guards = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "TYPE_CHECKING"
+    ]
+    assert len(guards) == 1
+    static_exports = {
+        alias.asname or alias.name: (node.module, alias.name)
+        for node in guards[0].body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert static_exports == dict(package._EXPORTS)
 
 
 @pytest.mark.integration
@@ -654,6 +650,12 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
 
     cell_wt, field_wt, groups_wt = _build_periodic_pocket_charges(variant=False)
     cell_mut, field_mut, groups_mut = _build_periodic_pocket_charges(variant=True)
+
+    # Group 30 straddles the cutoff, so atom-wise selection would split the water.
+    for field in (field_wt, field_mut):
+        water_30 = field.coords_bohr[6:9, None, :] - chromophore.positions_bohr[None, :, :]
+        inside = np.min(np.linalg.norm(water_30, axis=2), axis=1) < 8.0
+        assert inside.tolist() == [False, True, False]
 
     shell_wt = qc.select_embedding_shell(
         field_wt,
@@ -797,7 +799,6 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert tda_s_mut.converged and tda_t_mut.converged
     assert tda_s_wt.oscillator_strengths is not None
     assert tda_s_mut.oscillator_strengths is not None
-    assert abs(float(tda_s_mut.excitation_energies_ev[0] - tda_s_wt.excitation_energies_ev[0])) > 0
 
     # 4. State tracking across parent and variant orbital bases, SOC, and matched ISC rates.
     n_occ = rks_wt.n_occ
@@ -812,6 +813,11 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     tracking_s = qc.match_excited_states(proj_s_wt, tda_s_mut.amplitudes)
     assert tracking_s.is_ambiguous is False
     assert tracking_s.min_assigned_overlap > 0.85
+    tracked_s1_mut = int(tracking_s.reference_to_target[0])
+    s1_shift_ev = float(
+        tda_s_mut.excitation_energies_ev[tracked_s1_mut] - tda_s_wt.excitation_energies_ev[0]
+    )
+    assert abs(s1_shift_ev) > 1.0e-3
 
     proj_t_wt = qc.project_cis_amplitudes_across_geometries(
         tda_t_wt.amplitudes,
@@ -842,33 +848,46 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert soc_s1_t1.rms_cm_inv > 0.0
     assert soc_s1_t2.rms_cm_inv > 1.0
 
-    # Feed matched S1 -> T1/T2 couplings with mVenus-scale adiabatic gaps into ISC channel rates.
+    # Energies and couplings come from the same proxy RI-TDA states. Vertical gaps stand in for
+    # adiabatic ones here, so the rate checks the handoff and does not predict mVenus. The bath
+    # is assumed: 0.25 eV classical reorganization and one 0.17 eV (about 1370 cm^-1) stretching
+    # mode with a Huang-Rhys factor of 1.0.
     isc_energies = {
-        "S1": 2.41,
-        "T1": 1.98,
-        "T2": 2.38,
+        "S1": float(tda_s_wt.excitation_energies_ev[0]),
+        "T1": float(tda_t_wt.excitation_energies_ev[0]),
+        "T2": float(tda_t_wt.excitation_energies_ev[1]),
     }
     couplings = (
         qc.ISCChannelCoupling("S1", "T1", soc_s1_t1.rms_cm_inv),
-        qc.ISCChannelCoupling("S1", "T2", min(soc_s1_t2.rms_cm_inv, 2.0)),
+        qc.ISCChannelCoupling("S1", "T2", soc_s1_t2.rms_cm_inv),
     )
-    isc_fwd = qc.compute_isc_channel_rates(
-        "S1",
-        isc_energies,
-        couplings,
-        reorganization_energy_ev=0.25,
-        initial_spin="singlet",
-    )
-    isc_rev = qc.compute_isc_channel_rates(
-        "S1",
-        isc_energies,
-        tuple(reversed(couplings)),
-        reorganization_energy_ev=0.25,
-        initial_spin="singlet",
+    isc_fwd, isc_rev, isc_low, isc_high = (
+        qc.compute_isc_channel_rates(
+            "S1",
+            isc_energies,
+            channel_order,
+            reorganization_energy_ev=0.25,
+            initial_spin="singlet",
+            high_freq_mode_ev=0.17,
+            huang_rhys=huang_rhys,
+        )
+        for channel_order, huang_rhys in (
+            (couplings, 1.0),
+            (tuple(reversed(couplings)), 1.0),
+            (couplings, 0.5),
+            (couplings, 1.5),
+        )
     )
     assert isc_fwd.total_rate_s_inv > 0.0
     assert isc_fwd.total_rate_s_inv == pytest.approx(isc_rev.total_rate_s_inv, rel=1e-14)
+    # T2 couples far more strongly but lies well above S1, so its own gap closes the channel.
+    rate_t1, rate_t2 = isc_fwd.channels
+    assert (rate_t1.final_state, rate_t2.final_state) == ("T1", "T2")
+    assert rate_t1.delta_e_ev < 0.0 < rate_t2.delta_e_ev
+    assert rate_t2.spin_summed_soc_cm_inv > 10.0 * rate_t1.spin_summed_soc_cm_inv
+    assert rate_t2.rate_s_inv < 1.0e-12 * rate_t1.rate_s_inv
 
+    # The proxy absorbs in the far ultraviolet, so its radiative rate is checked but not handed on.
     bright_idx = int(np.argmax(tda_s_wt.oscillator_strengths))
     k_r_bright, tau_r_bright = qc.einstein_radiative_rate(
         float(tda_s_wt.excitation_energies_ev[bright_idx]),
@@ -879,11 +898,11 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert tau_r_bright == pytest.approx(1.0 / k_r_bright, rel=1e-12)
 
     # 5. Three-observable photophysics (CW, SAFIRe, multi-intensity OADF) and linear fit.
-    k_isc_model = float(np.clip(isc_fwd.total_rate_s_inv, 1.0e5, 5.0e6))
+    # Only k_isc comes from the calculation above. The other constants are fixture values.
     parent_rates = qc.PhotophysicalRates(
         k_r=2.0e8,
         k_ic=1.0e8,
-        k_isc=k_isc_model,
+        k_isc=isc_fwd.total_rate_s_inv,
         k_t1_decay=2000.0,
         k_tn_ic=9.0e10,
         k_risc=8.0e9,
@@ -948,15 +967,24 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert pred_holdout == pytest.approx(1.0 / holdout_gate.inferred_decay_lifetime_s, rel=5e-3)
 
     # 6. Pre-registered SHA-256 frozen protocol, blind holdout, 1-ULP tamper check, and BIC.
-    isc_entry = qc.rate_entry_from_isc_channels("k_isc_ab_initio", isc_fwd)
+    # The name must match the PhotophysicalRates field for the holdout check to compare values.
+    isc_entry = qc.rate_entry_from_isc_channels(
+        "k_isc",
+        isc_fwd,
+        origin="assumed",
+        uncertainty_bounds=(isc_low.total_rate_s_inv, isc_high.total_rate_s_inv),
+        reference_note="Proxy vertical RI-TDA gaps and SOC with assumed bath, S from 0.5 to 1.5",
+    )
+    assert isc_entry.value == parent_rates.k_isc
     proto_entries = (
         isc_entry,
         qc.RateParameterEntry(
             name="k_r",
             value=parent_rates.k_r,
             unit="s^-1",
-            origin="experimental_source",
-            reference_note="mVenus radiative baseline",
+            origin="assumed",
+            uncertainty_bounds=(1.0e8, 3.0e8),
+            reference_note="Illustrative fixture value",
         ),
         qc.RateParameterEntry(
             name="k_t1_decay",
@@ -1014,6 +1042,16 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert holdout_report.integrity.valid is True
     assert holdout_report.passed_error_budget is True
     assert holdout_report.simulated_holdout_rel_error < 0.01
+
+    # Simulating with a rate that differs from the frozen value must fail closed.
+    with pytest.raises(qc.ProtocolInvalidatedError, match="k_isc"):
+        qc.evaluate_frozen_oadf_holdout(
+            frozen,
+            proto_inputs,
+            replace(parent_rates, k_isc=2.0 * parent_rates.k_isc),
+            prep_primary_intensity_w_cm2=2.0e4,
+            holdout_secondary_intensity_w_cm2=500.0,
+        )
 
     # Single-ULP geometry tamper must fail closed before holdout evaluation.
     tampered_geom = proto_inputs.geometry_positions_bohr.copy()
@@ -1153,14 +1191,11 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     )
     assert stokes_fail.passes_geometry_budget is False
 
-    # Confirm chromophore internal-mode diagnostic works cleanly in Angstroms.
-    mode_coords = np.stack(
-        [
-            chromophore.positions_bohr * BOHR_TO_ANGSTROM,
-            chromophore.positions_bohr * BOHR_TO_ANGSTROM + np.array([0.0, 0.0, 0.02]),
-        ],
-        axis=0,
-    )
+    # Stretch only the C=O bond by 0.02 Angstrom so the bond-length alternation changes.
+    frame_a = chromophore.positions_bohr * BOHR_TO_ANGSTROM
+    frame_b = frame_a.copy()
+    frame_b[1, 2] += 0.02
+    mode_coords = np.stack([frame_a, frame_b], axis=0)
     mode_spec = qc.ChromophoreModeSpec(
         single_bond_pairs=((0, 2), (0, 3)),
         double_bond_pairs=((0, 1),),
@@ -1169,7 +1204,8 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     )
     mode_summary = qc.measure_chromophore_modes(mode_coords, mode_spec)
     assert mode_summary.n_frames == 2
-    assert math.isfinite(mode_summary.mean_bla_angstrom)
+    assert float(np.diff(mode_summary.bla_angstrom)[0]) == pytest.approx(-0.02, abs=1e-12)
+    assert mode_summary.std_bla_angstrom == pytest.approx(0.01, abs=1e-12)
 
     # Candidate model fallback and paired shift evaluation via model_eval.
     omni_spec = qc.CANONICAL_CANDIDATE_SPECS["omni_p3x"]
