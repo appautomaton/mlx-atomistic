@@ -33,7 +33,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
-from mlx_atomistic.qc._ks_identity import KSModel
+from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model
 from mlx_atomistic.qc._response_exec import (
     RICPUResponseExecutor,
     RIMetalFP32ResponseExecutor,
@@ -1930,6 +1930,39 @@ def _build_tda_r_2e_densities(
     return gamma_3c, gamma_2c
 
 
+def _require_reference_functional(
+    label: str,
+    models: dict[str, KSModel | None],
+    spec: FunctionalSpec,
+    name: str,
+) -> None:
+    """Require a tracking reference to come from the functional of the gradient.
+
+    The recorded parameters decide, so another name for the same functional is accepted. The
+    grid and the density floor may differ, because the reference can belong to another
+    geometry. If no model is recorded, only the names can be compared.
+
+    Args:
+        label: Functional name of the reference.
+        models: Recorded model, or ``None``, of each calculation behind the reference.
+        spec: Functional of the gradient.
+        name: Argument name used in error messages.
+    """
+
+    recorded = {part: model for part, model in models.items() if model is not None}
+    if not recorded and label != spec.name:
+        msg = f"{name}.functional ({label!r}) does not match functional ({spec.name!r})"
+        raise ValueError(msg)
+    for part, model in recorded.items():
+        differences = model.differences_from(KSModel(spec))
+        if differences:
+            msg = (
+                f"{name} cannot select a state of this gradient, because its {part} used "
+                f"{', '.join(differences)}. Solve the reference with the same functional"
+            )
+            raise ValueError(msg)
+
+
 def _validate_reference_tddft_identity(
     reference: Any,
     spec: FunctionalSpec,
@@ -1948,12 +1981,19 @@ def _validate_reference_tddft_identity(
         msg = f"{name} TDDFTResult must have method='tda', got {reference.method!r}"
         raise ValueError(msg)
     validate_reference_result(reference, name)
-    if reference.functional != spec.name:
+    response_model = reference.response_model
+    if response_model is not None and reference.functional != response_model.functional.name:
         msg = (
             f"{name}.functional ({reference.functional!r}) does not match "
-            f"functional ({spec.name!r})"
+            f"{name}.response_model. Pass the result as returned by run_ri_tda"
         )
         raise ValueError(msg)
+    _require_reference_functional(
+        reference.functional,
+        {"SCF": reference.scf_model, "response kernel": response_model},
+        spec,
+        name,
+    )
 
 
 def _resolve_tda_gradient_model(
@@ -3382,7 +3422,8 @@ def run_ri_tda_gradient(
         reference_amplitudes: Optional reference TDA amplitudes (3D array,
             single-state 2D array, flattened 2D array, or `TDDFTResult`) for
             one-to-one overlap-based root selection in the current MO frame. A
-            `TDDFTResult` must be converged and use the same functional.
+            `TDDFTResult` must be converged and use the same functional parameters. Its
+            geometry and grid may differ. Arrays carry no method and are not checked.
         track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
             ``reference_amplitudes`` is supplied. Defaults to ``0.5``.
         allow_ambiguous_state_match: If ``False``, fail closed with
@@ -3569,10 +3610,11 @@ class TDAForceTerm:
                 ``initial_reference_rks`` and ``initial_reference_positions``
                 so amplitudes are transported across SCF orbital gauges and
                 geometries. A `TDDFTResult` must be converged, use the same
-                functional, and come from ``initial_reference_rks``. Defaults
-                to ``None``.
+                functional parameters, and come from ``initial_reference_rks``.
+                Defaults to ``None``.
             initial_reference_rks: Optional converged `RKSResult` defining the
-                MO basis of ``initial_reference_amplitudes``. Required when
+                MO basis of ``initial_reference_amplitudes``. It must use the same
+                functional parameters, but its grid may differ. Required when
                 ``track_state`` is ``True`` and
                 ``initial_reference_amplitudes`` is provided. Defaults to
                 ``None``.
@@ -3769,12 +3811,12 @@ class TDAForceTerm:
             ):
                 msg = "initial_reference_rks must be a converged RKSResult"
                 raise ValueError(msg)
-            if initial_reference_rks.functional != spec.name:
-                msg = (
-                    f"initial_reference_rks.functional ({initial_reference_rks.functional!r}) "
-                    f"does not match functional ({spec.name!r})"
-                )
-                raise ValueError(msg)
+            _require_reference_functional(
+                initial_reference_rks.functional,
+                {"SCF": recorded_ks_model(initial_reference_rks, "initial_reference_rks")},
+                spec,
+                "initial_reference_rks",
+            )
             validate_reference_result(
                 initial_reference_amplitudes,
                 "initial_reference_amplitudes",
