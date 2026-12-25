@@ -1,14 +1,21 @@
-"""Focused CPU structural and numerical tests for scoped RI response execution."""
+"""Focused CPU and Metal FP32 tests for scoped RI response execution."""
 
 from __future__ import annotations
 
+import ast
+import inspect
 import tracemalloc
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.qc._response_exec as response_exec
 import mlx_atomistic.qc.mol_tda_grad as mol_tda_grad
-from mlx_atomistic.qc._response_exec import RICPUResponseExecutor
+from mlx_atomistic.qc._response_exec import (
+    RICPUResponseExecutor,
+    RIMetalFP32ResponseExecutor,
+)
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_grids import build_molecular_grid
@@ -480,3 +487,441 @@ def test_mol_tda_grad_cpu_cpks_reuses_single_scoped_executor(
         energies_pm.append(float(rks_p.total_energy + tda_p.excitation_energies[0]))
     fd_oz = (energies_pm[1] - energies_pm[0]) / (2.0 * step)
     assert abs(float(res_cam.gradient[0, 2]) - fd_oz) <= 5e-6
+
+
+def test_metal_executor_guards_and_supplied_tda_cpu_validation_lifetime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Metal guardrails, no raw TF32 matmul, and closed CPU validator before Metal init."""
+
+    # Static check: _response_exec must never call raw TF32 MLX products or @ inside GPU blocks.
+    forbidden = {"matmul", "tensordot", "einsum", "inner", "addmm"}
+    tree = ast.parse(inspect.getsource(response_exec))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and ast.unparse(node.value) == "mx":
+            assert node.attr not in forbidden, f"mx.{node.attr} at line {node.lineno}"
+        if isinstance(node, ast.With) and any(
+            ast.unparse(item.context_expr) == "mx.stream(mx.gpu)" for item in node.items
+        ):
+            for inner in ast.walk(node):
+                assert not isinstance(inner, ast.MatMult)
+
+    # Telemetry backend tag on CPU executor.
+    b_tiny = np.eye(3, dtype=np.float64)[None, :, :]
+    with RICPUResponseExecutor(b_tiny) as cpu_op:
+        assert cpu_op.telemetry.backend_used == "cpu"
+
+    # Unavailable Metal fails explicitly before modifying cache limits.
+    cache_calls: list[int] = []
+    monkeypatch.setattr(response_exec.mx, "set_cache_limit", lambda val: cache_calls.append(val))
+    monkeypatch.setattr(response_exec.mx.metal, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match="Metal GPU"):
+        RIMetalFP32ResponseExecutor(b_tiny)
+    assert cache_calls == []
+
+    # Under-budget Metal init fails before modifying cache limits.
+    monkeypatch.setattr(response_exec.mx.metal, "is_available", lambda: True)
+    n_ao_t = 3
+    ao_f32_t = 4 * n_ao_t * n_ao_t
+    min_stream_req = 36 * n_ao_t * n_ao_t + (4 * ao_f32_t + 8)
+    with pytest.raises(ValueError, match="below minimum simultaneous working set"):
+        RIMetalFP32ResponseExecutor(b_tiny, workspace_budget_bytes=min_stream_req - 1)
+    assert cache_calls == []
+
+    # Supplied tda_result on resolved_backend='mlx_fp32' closes check_cpu_exec before Metal init.
+    h2o = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [0.0, 1.43, 1.11], [0.0, -1.43, 1.11]],
+        unit="bohr",
+    )
+    spec_cam = resolve_functional("cam-b3lyp")
+    grid = build_molecular_grid(h2o, level="coarse", n_radial=10, angular_degree=7)
+    orb_b = load_basis(h2o, "sto-3g")
+    aux_b = load_basis(h2o, "def2-svp-jkfit")
+    ints = build_ri_integrals(h2o, orb_b, aux_basis=aux_b)
+    b_lr = build_ri_b_lr_tensor(orb_b, aux_b, spec_cam.range_sep_omega_bohr_inv)
+    rks_cfg = RKSConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10, backend="cpu")
+    rks = run_rks(ints, orb_b, grid, functional=spec_cam, b_tensor_lr=b_lr, config=rks_cfg)
+    tda = run_ri_tda(
+        rks,
+        ints,
+        system=h2o,
+        basis=orb_b,
+        grid=grid,
+        functional=spec_cam,
+        b_lr_tensor=b_lr,
+        n_roots=2,
+        spin_state="singlet",
+        tol=1e-10,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+
+    real_cpu_cls = RICPUResponseExecutor
+    cpu_created: list[RICPUResponseExecutor] = []
+    metal_created: list[object] = []
+    cpu_state_at_metal_init: list[tuple[bool, int]] = []
+    cpu_state_at_cpks_start: list[tuple[bool, int]] = []
+    cpks_metal_refs: list[object] = []
+
+    def _recording_cpu(*args: object, **kwargs: object) -> RICPUResponseExecutor:
+        inst = real_cpu_cls(*args, **kwargs)  # type: ignore[arg-type]
+        cpu_created.append(inst)
+        return inst
+
+    class _FakeMetalExecutor:
+        def __init__(
+            self,
+            b_scf: np.ndarray,
+            b_lr_arg: np.ndarray | None = None,
+        ) -> None:
+            cpu_state_at_metal_init.extend(
+                (ex.is_closed, ex.live_owned_bytes) for ex in cpu_created
+            )
+            self._delegate = real_cpu_cls(b_scf, b_lr_arg)
+            self.is_closed = False
+            self.apply_count = 0
+            metal_created.append(self)
+
+        def __enter__(self) -> _FakeMetalExecutor:
+            return self
+
+        def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+            self.close()
+
+        def close(self) -> None:
+            self._delegate.close()
+            self.is_closed = True
+
+        def apply(self, *args: object, **kwargs: object) -> np.ndarray:
+            self.apply_count += 1
+            return self._delegate.apply(*args, **kwargs)  # type: ignore[arg-type]
+
+    real_cpks = mol_tda_grad._solve_cpks_zvector
+
+    def _spy_cpks(*args: object, **kwargs: object) -> tuple[np.ndarray, bool, int, float]:
+        cpu_state_at_cpks_start.extend(
+            (ex.is_closed, ex.live_owned_bytes) for ex in cpu_created
+        )
+        cpks_metal_refs.append(kwargs.get("metal_ri_exec"))
+        return real_cpks(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(mol_tda_grad, "resolve_tda_grad_backend", lambda *a, **k: "mlx_fp32")
+    monkeypatch.setattr(mol_tda_grad, "RICPUResponseExecutor", _recording_cpu)
+    monkeypatch.setattr(mol_tda_grad, "RIMetalFP32ResponseExecutor", _FakeMetalExecutor)
+    monkeypatch.setattr(mol_tda_grad, "_solve_cpks_zvector", _spy_cpks)
+
+    res = run_ri_tda_gradient(
+        h2o,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        functional=spec_cam,
+        state_index=1,
+        spin_state="singlet",
+        grid=grid,
+        integrals=ints,
+        rks_result=rks,
+        tda_result=tda,
+        backend="mlx_fp32",
+        grid_backend="cpu",
+    )
+
+    assert res.backend_used == "mlx_fp32"
+    assert res.grid_backend_used == "cpu"
+    assert res.cpks_converged is True
+    assert len(cpu_created) == 1
+    assert cpu_created[0].is_closed is True
+    assert cpu_created[0].live_owned_bytes == 0
+    assert cpu_state_at_metal_init == [(True, 0)]
+    assert cpu_state_at_cpks_start == [(True, 0)]
+    assert len(metal_created) == 1
+    fake_metal = metal_created[0]
+    assert cpks_metal_refs == [fake_metal]
+    assert fake_metal.is_closed is True  # type: ignore[attr-defined]
+    assert fake_metal.apply_count == 3 + res.cpks_iterations  # type: ignore[attr-defined]
+
+
+@pytest.mark.gpu
+def test_metal_fp32_ri_response_microcheck_resident_stream_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Metal FP32 resident, streaming, sentinel restore, and H2O gradient reuse."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    rng = np.random.default_rng(20261225)
+    n_ao = 18
+    n_aux = 7
+    n_aux_lr = 5
+    ao_f32 = 4 * n_ao * n_ao
+    fixed_bytes = 36 * n_ao * n_ao
+    # Scale synthetic B tensors to realistic QC magnitudes so FP32 rounding stays well below 2e-5.
+    b_scf = np.ascontiguousarray(0.25 * _sym_ri_tensor(rng, n_aux, n_ao), dtype=np.float64)
+    b_lr = np.ascontiguousarray(0.25 * _sym_ri_tensor(rng, n_aux_lr, n_ao), dtype=np.float64)
+    m_cpks = rng.standard_normal((n_ao, n_ao))
+    r_tda = rng.standard_normal((n_ao, n_ao))
+    alpha, beta = 0.19, 0.46
+
+    with RICPUResponseExecutor(b_scf, b_lr) as cpu_op:
+        assert cpu_op.telemetry.backend_used == "cpu"
+        ref_sym = cpu_op.apply(
+            m_cpks,
+            symmetric=True,
+            c_j=1.0,
+            c_k=-0.5 * alpha,
+            c_klr=-0.5 * beta,
+        )
+        ref_nonsym = cpu_op.apply(
+            r_tda,
+            symmetric=False,
+            c_j=2.0,
+            c_k=-alpha,
+            c_klr=-beta,
+        )
+
+    # 1. Resident budget with slab_size=4 ([4, 3] and [4, 1], bp * n_ao = 72 >= 64).
+    per_p_res = 3 * ao_f32 + 8
+    res_budget = (n_aux + n_aux_lr) * ao_f32 + fixed_bytes + 4 * per_p_res
+    with RIMetalFP32ResponseExecutor(
+        b_scf, b_lr, workspace_budget_bytes=res_budget
+    ) as res_op:
+        tel0 = res_op.telemetry
+        assert tel0.backend_used == "mlx_fp32"
+        assert tel0.scf_is_resident is True
+        assert tel0.lr_is_resident is True
+        assert tel0.scf_slab_size == 4
+        assert tel0.lr_slab_size == 4
+        assert tel0.repack_bytes == 0
+        assert res_op.live_owned_bytes == 0
+
+        got_sym = res_op.apply(
+            m_cpks,
+            symmetric=True,
+            c_j=1.0,
+            c_k=-0.5 * alpha,
+            c_klr=-0.5 * beta,
+        )
+        np.testing.assert_allclose(got_sym, ref_sym, rtol=0.0, atol=2e-5)
+        np.testing.assert_array_equal(got_sym, got_sym.T)
+        tel1 = res_op.telemetry
+        assert tel1.scf_slab_visits == 2
+        assert tel1.j_contractions == 2
+        assert tel1.k_contractions == 2
+        assert tel1.lr_slab_visits == 2
+        assert tel1.klr_contractions == 2
+        assert tel1.repack_bytes == 4 * (n_aux + n_aux_lr) * n_ao * n_ao
+        assert tel1.peak_live_bytes <= res_budget
+
+        got_nonsym = res_op.apply(
+            r_tda,
+            symmetric=False,
+            c_j=2.0,
+            c_k=-alpha,
+            c_klr=-beta,
+        )
+        np.testing.assert_allclose(got_nonsym, ref_nonsym, rtol=0.0, atol=2e-5)
+        assert not np.allclose(got_nonsym, got_nonsym.T)
+        tel2 = res_op.telemetry
+        assert tel2.action_count == 2
+        assert tel2.scf_slab_visits == 4
+        assert tel2.lr_slab_visits == 4
+        assert tel2.repack_bytes == tel1.repack_bytes
+        assert tel2.peak_live_bytes <= res_budget
+
+    assert res_op.is_closed is True
+    assert res_op.live_owned_bytes == 0
+
+    # 2. 2x2 nonsymmetric identity K and lazy zero-weight b_lr skip on Metal.
+    b_ident = np.eye(2, dtype=np.float64)[None, :, :]
+    b_lr_unused = np.eye(2, dtype=np.float64)[None, :, :]
+    r_ident = np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.float64)
+    with RIMetalFP32ResponseExecutor(b_ident, b_lr_unused) as id_op:
+        k_gen = id_op.apply(r_ident, symmetric=False, c_k=1.0, c_klr=0.0)
+        k_sym = id_op.apply(r_ident, symmetric=True, c_k=1.0, c_klr=0.0)
+        np.testing.assert_allclose(k_gen, r_ident, rtol=0.0, atol=1e-7)
+        np.testing.assert_allclose(
+            k_sym,
+            np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.float64),
+            rtol=0.0,
+            atol=1e-7,
+        )
+        tel_id = id_op.telemetry
+        assert tel_id.lr_slab_visits == 0
+        assert tel_id.klr_contractions == 0
+        assert tel_id.repack_bytes == 4 * 1 * 2 * 2
+
+    # 3. Forced streaming budget with full + tail (slab_size=4 -> [4,4,4,3] and [4,4,4,1])
+    #    plus cache-limit sentinel restoration across normal and exception exits.
+    n_aux_s = 15
+    n_aux_lr_s = 13
+    b_scf_s = np.ascontiguousarray(0.25 * _sym_ri_tensor(rng, n_aux_s, n_ao), dtype=np.float64)
+    b_lr_s = np.ascontiguousarray(0.25 * _sym_ri_tensor(rng, n_aux_lr_s, n_ao), dtype=np.float64)
+    with RICPUResponseExecutor(b_scf_s, b_lr_s) as cpu_s_op:
+        ref_s_sym = cpu_s_op.apply(
+            m_cpks,
+            symmetric=True,
+            c_j=1.0,
+            c_k=-0.5 * alpha,
+            c_klr=-0.5 * beta,
+        )
+        ref_s_nonsym = cpu_s_op.apply(
+            r_tda,
+            symmetric=False,
+            c_j=2.0,
+            c_k=-alpha,
+            c_klr=-beta,
+        )
+
+    per_p_stream = 4 * ao_f32 + 8
+    stream_budget = fixed_bytes + 4 * per_p_stream
+    sentinel = 12_345_678
+    orig_limit = mx.set_cache_limit(sentinel)
+    try:
+        with RIMetalFP32ResponseExecutor(
+            b_scf_s, b_lr_s, workspace_budget_bytes=stream_budget
+        ) as stream_op:
+            tel_s0 = stream_op.telemetry
+            assert tel_s0.scf_is_resident is False
+            assert tel_s0.lr_is_resident is False
+            assert tel_s0.scf_slab_size == 4
+            assert tel_s0.lr_slab_size == 4
+
+            got_s_sym = stream_op.apply(
+                m_cpks,
+                symmetric=True,
+                c_j=1.0,
+                c_k=-0.5 * alpha,
+                c_klr=-0.5 * beta,
+            )
+            got_s_nonsym = stream_op.apply(
+                r_tda,
+                symmetric=False,
+                c_j=2.0,
+                c_k=-alpha,
+                c_klr=-beta,
+            )
+            np.testing.assert_allclose(got_s_sym, ref_s_sym, rtol=0.0, atol=2e-5)
+            np.testing.assert_allclose(got_s_nonsym, ref_s_nonsym, rtol=0.0, atol=2e-5)
+            tel_s = stream_op.telemetry
+            assert tel_s.scf_slab_visits == 8
+            assert tel_s.lr_slab_visits == 8
+            assert tel_s.peak_live_bytes <= stream_budget
+
+        assert stream_op.is_closed is True
+        assert stream_op.live_owned_bytes == 0
+        assert mx.set_cache_limit(sentinel) == sentinel
+
+        with (
+            pytest.raises(RuntimeError, match="forced failure"),
+            RIMetalFP32ResponseExecutor(
+                b_scf_s, b_lr_s, workspace_budget_bytes=stream_budget
+            ) as err_op,
+        ):
+            _ = err_op.apply(m_cpks, symmetric=True, c_j=1.0)
+            raise RuntimeError("forced failure")
+        assert err_op.is_closed is True
+        assert err_op.live_owned_bytes == 0
+        assert mx.set_cache_limit(sentinel) == sentinel
+    finally:
+        mx.set_cache_limit(orig_limit)
+
+    # 4. Tiny H2O/sto-3g CAM-B3LYP gradient spy check on Metal with supplied tda_result.
+    h2o = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [0.0, 1.43, 1.11], [0.0, -1.43, 1.11]],
+        unit="bohr",
+    )
+    spec_cam = resolve_functional("cam-b3lyp")
+    grid = build_molecular_grid(h2o, level="coarse", n_radial=10, angular_degree=7)
+    orb_b = load_basis(h2o, "sto-3g")
+    aux_b = load_basis(h2o, "def2-svp-jkfit")
+    ints = build_ri_integrals(h2o, orb_b, aux_basis=aux_b)
+    b_lr_h2o = build_ri_b_lr_tensor(orb_b, aux_b, spec_cam.range_sep_omega_bohr_inv)
+    rks_cfg = RKSConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10, backend="cpu")
+    rks = run_rks(ints, orb_b, grid, functional=spec_cam, b_tensor_lr=b_lr_h2o, config=rks_cfg)
+    tda = run_ri_tda(
+        rks,
+        ints,
+        system=h2o,
+        basis=orb_b,
+        grid=grid,
+        functional=spec_cam,
+        b_lr_tensor=b_lr_h2o,
+        n_roots=2,
+        spin_state="singlet",
+        tol=1e-10,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    res_cpu = run_ri_tda_gradient(
+        h2o,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        functional=spec_cam,
+        state_index=1,
+        spin_state="singlet",
+        grid=grid,
+        integrals=ints,
+        rks_result=rks,
+        tda_result=tda,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+
+    real_cpu_cls = RICPUResponseExecutor
+    real_metal_cls = RIMetalFP32ResponseExecutor
+    cpu_created: list[RICPUResponseExecutor] = []
+    metal_created: list[RIMetalFP32ResponseExecutor] = []
+    cpu_state_at_metal_init: list[tuple[bool, int]] = []
+
+    def _recording_cpu(*args: object, **kwargs: object) -> RICPUResponseExecutor:
+        inst = real_cpu_cls(*args, **kwargs)  # type: ignore[arg-type]
+        cpu_created.append(inst)
+        return inst
+
+    def _recording_metal(*args: object, **kwargs: object) -> RIMetalFP32ResponseExecutor:
+        cpu_state_at_metal_init.extend(
+            (ex.is_closed, ex.live_owned_bytes) for ex in cpu_created
+        )
+        inst = real_metal_cls(*args, **kwargs)  # type: ignore[arg-type]
+        metal_created.append(inst)
+        return inst
+
+    monkeypatch.setattr(mol_tda_grad, "RICPUResponseExecutor", _recording_cpu)
+    monkeypatch.setattr(mol_tda_grad, "RIMetalFP32ResponseExecutor", _recording_metal)
+
+    res_gpu = run_ri_tda_gradient(
+        h2o,
+        "sto-3g",
+        aux_basis="def2-svp-jkfit",
+        functional=spec_cam,
+        state_index=1,
+        spin_state="singlet",
+        grid=grid,
+        integrals=ints,
+        rks_result=rks,
+        tda_result=tda,
+        backend="mlx_fp32",
+        grid_backend="cpu",
+    )
+
+    assert res_gpu.backend_used == "mlx_fp32"
+    assert res_gpu.grid_backend_used == "cpu"
+    assert res_gpu.cpks_converged is True
+    assert len(cpu_created) == 1
+    assert cpu_state_at_metal_init == [(True, 0)]
+    assert len(metal_created) == 1
+    metal_exec = metal_created[0]
+    assert metal_exec.is_closed is True
+    assert metal_exec.live_owned_bytes == 0
+    tel_m = metal_exec.telemetry
+    assert tel_m.backend_used == "mlx_fp32"
+    assert tel_m.scf_is_resident is True
+    assert tel_m.lr_is_resident is True
+    assert tel_m.action_count == 3 + res_gpu.cpks_iterations
+    expected_upload_bytes = (
+        4 * (ints.b_tensor.shape[0] + b_lr_h2o.shape[0]) * ints.n_ao * ints.n_ao
+    )
+    assert tel_m.repack_bytes == expected_upload_bytes
+    assert float(np.max(np.abs(res_gpu.forces - res_cpu.forces))) <= 5e-5
