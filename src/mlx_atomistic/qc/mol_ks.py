@@ -120,6 +120,7 @@ _KS_GPU_FP32_RESIDENT_CAP_BYTES = 512 << 20
 _SOFT_CHECK_DENSITY_FLOOR = 1e-4
 _SOFT_CHECK_MOVED_ELECTRONS = 0.5
 _SOFT_CHECK_ENERGY_MARGIN_HA = 1e-6
+_RESTART_SPIN_CONTAMINATION = 0.5
 # Largest difference between the stored potential and the one of the returned density. FP32
 # noise in ordinary molecules reaches about 1e-5 Ha.
 _VXC_CONSISTENCY_TOL_HA = 1e-7
@@ -1100,6 +1101,8 @@ class UKSConfig:
         level_shift: Nonnegative virtual-orbital level shift in Hartree.
         lindep_ao: Overlap eigenvalue cutoff for canonical orthogonalization.
         density_floor: Density threshold masking tiny quadrature tail points.
+            A value of 1e-4 or more also turns off the charge-transfer test that
+            `run_uks` applies to PBE correlation.
         mix_homo_lumo: Whether to break alpha/beta spin symmetry on the default
             initial guess by mixing HOMO and LUMO orbitals.
         backend: RI Coulomb and full-range exchange backend (``"auto"``,
@@ -1364,8 +1367,10 @@ class UKSResult:
 
     Attributes:
         converged: Whether all SCF convergence criteria were satisfied. With PBE
-            correlation, the stored XC potential must also match the returned
-            densities.
+            correlation, the stored XC potential must also match the one of the
+            returned densities, to 1e-7 Ha (1e-4 Ha if any part runs in FP32) or
+            to ``10 * grad_tol`` if that is larger. The state must also pass the
+            charge-transfer test of `run_uks`.
         iterations: Number of SCF iterations executed. With PBE correlation a
             repeated SCF can add two more stages. All stages are counted, so the
             total can exceed ``max_iterations``.
@@ -1420,6 +1425,8 @@ class UKSResult:
         core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding
             ``overlap``, ``kinetic``, and ``nuclear`` matrices.
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold.
+        charge_transfer_suspected: Whether ``converged`` is ``False`` because the
+            state failed the charge-transfer test of `run_uks`.
     """
 
     converged: bool
@@ -1464,6 +1471,7 @@ class UKSResult:
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
+    charge_transfer_suspected: bool = False
 
     def __post_init__(self) -> None:
         n_mo = int(self.n_mo)
@@ -1520,6 +1528,7 @@ class UKSResult:
             and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and self.eri_schwarz_tol == other.eri_schwarz_tol
+            and self.charge_transfer_suspected == other.charge_transfer_suspected
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -2092,13 +2101,25 @@ def run_uks(
 
     PBE correlation (``"pbe"`` and ``"pbe0"``) can hold an electron on the wrong
     fragment of a separated system, because its potential diverges where one spin
-    density vanishes. For these functionals the converged state is tested once with
-    a softened potential. If an electron would move, the SCF is repeated from the
-    softened solution. Unless that ends in a lower state that passes the test, the
-    result has ``converged=False`` and a ``RuntimeWarning`` is raised. This is
-    common for separated ions such as He2+ or F- and H, where these functionals
-    favor fractional charges. The test removes one known kind of wrong state and
-    does not prove that the result is the ground state.
+    density vanishes. For these functionals the converged state is tested with a
+    softened potential. The SCF is then repeated once, through a softened solution,
+    in three cases:
+
+    - An electron would move. Unless the repeated SCF ends in a lower state that
+      passes the test, the result has ``converged=False`` and a
+      ``RuntimeWarning`` is raised. This is common for separated ions such as
+      He2+ or F- and H, where these functionals favor fractional charges.
+    - The SCF did not converge. The new state is used if it converges and passes
+      the test.
+    - ``spin_contamination`` exceeds 0.5, as for a fragment in the wrong spin
+      state. The new state must also be lower, unless the first SCF did not
+      converge. Broken-symmetry states that are already the lowest are kept, but
+      take longer. The softened solution then starts from the default guess, and
+      otherwise from the densities of the first SCF.
+
+    This removes known kinds of wrong states and does not prove that the result is
+    the ground state. There is no test and no repeated SCF if
+    ``config.density_floor`` is 1e-4 or more.
 
     Args:
         integrals: Validated `RIIntegrals` container.
@@ -2113,9 +2134,9 @@ def run_uks(
         config: Optional `UKSConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
-            The state reached from it is kept even if the softened test finds
-            that an electron would move. That case only raises a
-            ``RuntimeWarning``, so this is the way to keep a chosen charge state.
+            The SCF is never repeated then. If the softened test finds that an
+            electron would move, the state is kept with a ``RuntimeWarning``, so
+            this is the way to keep a chosen charge state.
 
     Returns:
         Frozen `UKSResult` containing converged energies, energy breakdown,
@@ -2131,7 +2152,7 @@ def run_uks(
 
     def solve(
         stage_config: UKSConfig | None, start: tuple[np.ndarray, np.ndarray] | None
-    ) -> tuple[UKSResult, float]:
+    ) -> tuple[UKSResult, float | None]:
         return _run_uks_scf(
             integrals,
             basis,
@@ -2144,35 +2165,49 @@ def run_uks(
         )
 
     result, moved = solve(config, initial_density)
-    if moved <= _SOFT_CHECK_MOVED_ELECTRONS:
+    if moved is None:
         return result
+    is_suspect = moved > _SOFT_CHECK_MOVED_ELECTRONS
     reason = (
         f"a state with charge moved between fragments appears to be lower. {result.functional!r} "
         "can hold an electron back, because its correlation potential diverges where a spin "
         "density vanishes."
     )
     if initial_density is not None:
-        msg = f"RI-UKS kept the state reached from initial_density, but {reason}"
-        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        if is_suspect:
+            msg = f"RI-UKS kept the state reached from initial_density, but {reason}"
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return result
 
-    cfg = replace(UKSConfig() if config is None else config, mix_homo_lumo=False)
-    soft_cfg = replace(cfg, density_floor=_SOFT_CHECK_DENSITY_FLOOR)
-    soft, _ = solve(soft_cfg, (result.density_matrix_alpha, result.density_matrix_beta))
-    retry, moved = solve(cfg, (soft.density_matrix_alpha, soft.density_matrix_beta))
+    cfg = UKSConfig() if config is None else config
+    restart_cfg = replace(cfg, mix_homo_lumo=False)
+    soft_cfg = replace(restart_cfg, density_floor=_SOFT_CHECK_DENSITY_FLOOR)
+    if result.spin_contamination > _RESTART_SPIN_CONTAMINATION:
+        # A fragment in the wrong spin state needs one move in each spin channel. The test
+        # sees single moves, and a softened SCF from this state would stay in it. Start again.
+        soft, _ = solve(replace(soft_cfg, mix_homo_lumo=cfg.mix_homo_lumo), None)
+    elif is_suspect or not result.converged:
+        soft, _ = solve(soft_cfg, (result.density_matrix_alpha, result.density_matrix_beta))
+    else:
+        return result
+    retry, retry_moved = solve(restart_cfg, (soft.density_matrix_alpha, soft.density_matrix_beta))
     is_lower = retry.total_energy < result.total_energy - _SOFT_CHECK_ENERGY_MARGIN_HA
-    converged = is_lower and retry.converged and moved <= _SOFT_CHECK_MOVED_ELECTRONS
-    if not converged:
+    is_settled = retry.converged and retry_moved <= _SOFT_CHECK_MOVED_ELECTRONS
+    stages = (result, soft, retry)
+    if is_settled and (is_lower or not result.converged):
+        result, is_suspect = retry, False
+    elif is_suspect:
         msg = (
             f"RI-UKS is reported as not converged: {reason} Restarting did not settle in that "
             "state. Check the charge on each fragment. To keep a chosen state, pass its densities "
             "as initial_density."
         )
         warnings.warn(msg, RuntimeWarning, stacklevel=2)
-    stages = (result, soft, retry)
+        result = retry if is_lower else result
     return replace(
-        retry if is_lower else result,
-        converged=converged,
+        result,
+        converged=result.converged and not is_suspect,
+        charge_transfer_suspected=is_suspect,
         iterations=sum(stage.iterations for stage in stages),
         gemm_info=tuple(info for stage in stages for info in stage.gemm_info),
     )
@@ -2205,7 +2240,7 @@ def _run_uks_scf(
     b_tensor_lr: np.ndarray | None,
     config: UKSConfig | None,
     initial_density: tuple[np.ndarray, np.ndarray] | None,
-) -> tuple[UKSResult, float]:
+) -> tuple[UKSResult, float | None]:
     """Run one UKS SCF and return it with its softened-check electron count."""
 
     cfg = UKSConfig() if config is None else config
@@ -2658,8 +2693,9 @@ def _run_uks_scf(
         n_alpha,
         n_beta,
     )
-    moved = 0.0
-    if converged and has_steep_vxc and cfg.density_floor < _SOFT_CHECK_DENSITY_FLOOR:
+    is_checked = has_steep_vxc and cfg.density_floor < _SOFT_CHECK_DENSITY_FLOOR
+    moved = 0.0 if is_checked else None
+    if converged and is_checked:
         _, v_soft_a, v_soft_b, _ = build_vxc(p_a_f, p_b_f, _SOFT_CHECK_DENSITY_FLOOR)
         moved = _softened_moved_electrons(
             (v_xc_a, v_xc_b), (v_soft_a, v_soft_b), (eps_a, eps_b), (c_a, c_b), (n_alpha, n_beta)

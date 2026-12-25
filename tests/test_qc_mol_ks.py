@@ -6,6 +6,7 @@ import math
 import tracemalloc
 import warnings
 import weakref
+from dataclasses import replace
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -385,18 +386,27 @@ def test_separated_radical_and_closed_shell_atom_energy_is_additive(
 
 
 def _uks_on_axis(
+    symbols: list[str], z_bohr: list[float], spin: int, functional: str, **options
+) -> tuple[UKSResult, list[UKSResult], list[str]]:
+    """Call `_uks_stages` for atoms on the z axis."""
+
+    return _uks_stages(symbols, [[0.0, 0.0, z] for z in z_bohr], spin, functional, **options)
+
+
+def _uks_stages(
     symbols: list[str],
-    z_bohr: list[float],
+    positions: list[list[float]],
     spin: int,
     functional: str,
     *,
     charge: int = 0,
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
+    config: UKSConfig | None = None,
 ) -> tuple[UKSResult, list[UKSResult], list[str]]:
     """Run CPU UKS and return the result, every SCF stage, and the warnings."""
 
     mol = MolecularSystem.from_positions(
-        symbols, [[0.0, 0.0, z] for z in z_bohr], unit="bohr", spin=spin, charge=charge
+        symbols, positions, unit="bohr", spin=spin, charge=charge
     )
     basis = load_basis(mol, "def2-svp")
     stages: list[UKSResult] = []
@@ -416,7 +426,7 @@ def _uks_on_axis(
             build_molecular_grid(mol, level="coarse"),
             spin=spin,
             functional=functional,
-            config=UKSConfig(backend="cpu"),
+            config=UKSConfig(backend="cpu") if config is None else config,
             initial_density=initial_density,
         )
     return result, stages, [str(w.message) for w in caught if w.category is RuntimeWarning]
@@ -455,6 +465,7 @@ def test_uks_reports_unresolved_charge_transfer_and_keeps_a_chosen_state() -> No
     assert stages[0].converged is True
     assert stages[0].total_energy - fragments > 0.1
     assert pair.converged is False
+    assert pair.charge_transfer_suspected is True
     assert len(messages) == 1
     assert "reported as not converged" in messages[0]
 
@@ -467,6 +478,7 @@ def test_uks_reports_unresolved_charge_transfer_and_keeps_a_chosen_state() -> No
         initial_density=(stages[0].density_matrix_alpha, stages[0].density_matrix_beta),
     )
     assert chosen.converged is True
+    assert chosen.charge_transfer_suspected is False
     assert len(chosen_stages) == 1
     assert abs(chosen.total_energy - stages[0].total_energy) < 1e-8
     assert len(chosen_messages) == 1
@@ -496,6 +508,100 @@ def test_uks_does_not_repeat_the_scf_for_correct_states(
     assert messages == []
 
 
+@pytest.mark.parametrize(
+    ("functional", "max_iterations", "converges", "contamination"),
+    [("pbe", 100, False, 0.0), ("pbe0", 100, True, 1.0), ("pbe0", 20, False, 1.0)],
+)
+def test_uks_repeats_the_scf_for_failed_runs_and_wrong_fragment_spin(
+    functional: str, max_iterations: int, converges: bool, contamination: float
+) -> None:
+    """Verify CH3 + H2, which stalls with PBE and gives CH3 beside triplet H2 with PBE0."""
+
+    methyl = [[0.0, 0.0, 0.0], [2.04, 0.0, 0.0], [-1.02, 1.7667, 0.0], [-1.02, -1.7667, 0.0]]
+    hydrogen = [[0.0, 0.0, 18.0], [0.0, 0.0, 19.4]]
+    fragments = (
+        _uks_stages(["C", "H", "H", "H"], methyl, 1, functional)[0].total_energy
+        + _uks_stages(["H", "H"], hydrogen, 0, functional)[0].total_energy
+    )
+    pair, stages, messages = _uks_stages(
+        ["C", "H", "H", "H", "H", "H"],
+        methyl + hydrogen,
+        1,
+        functional,
+        config=UKSConfig(backend="cpu", max_iterations=max_iterations),
+    )
+    assert stages[0].converged is converges
+    assert stages[0].total_energy - fragments > 0.3
+    if contamination:
+        assert abs(stages[0].spin_contamination - contamination) < 0.1
+    assert len(stages) == 3
+    assert pair.converged is True
+    assert pair.charge_transfer_suspected is False
+    assert abs(pair.total_energy - fragments) < 1e-4
+    assert pair.iterations == sum(stage.iterations for stage in stages)
+    assert messages == []
+
+
+def test_uks_keeps_a_broken_symmetry_state_and_a_callers_start() -> None:
+    """Verify a repeated SCF that finds nothing better does not change the result."""
+
+    mixed = UKSConfig(backend="cpu", mix_homo_lumo=True)
+    result, stages, messages = _uks_on_axis(["H", "H"], [0.0, 6.0], 0, "pbe0", config=mixed)
+    assert len(stages) == 3
+    assert result.converged is True and result.spin_contamination > 0.9
+    assert messages == []
+    assert result == replace(stages[0], iterations=sum(stage.iterations for stage in stages))
+
+    # A start from the caller is never repeated.
+    start = (result.density_matrix_alpha, result.density_matrix_beta)
+    for config in (None, UKSConfig(backend="cpu", max_iterations=2)):
+        kept, stages, messages = _uks_on_axis(
+            ["H", "H"], [0.0, 6.4], 0, "pbe0", initial_density=start, config=config
+        )
+        assert len(stages) == 1
+        assert kept.converged is (config is None) and kept.spin_contamination > 0.9
+        assert messages == []
+
+
+def test_uks_finishes_a_run_that_ends_just_before_convergence() -> None:
+    """Verify a state with the right energy is accepted although it is not lower."""
+
+    def solve(max_iterations: int) -> tuple[UKSResult, list[UKSResult], list[str]]:
+        config = UKSConfig(backend="cpu", max_iterations=max_iterations)
+        return _uks_on_axis(["O", "H"], [0.0, 1.834], 1, "pbe", config=config)
+
+    full, _, _ = solve(100)
+    result, stages, messages = solve(full.iterations - 1)
+    assert [stage.converged for stage in stages] == [False, True, True]
+    assert abs(stages[0].total_energy - full.total_energy) < 1e-7
+    assert result.converged is True and result.charge_transfer_suspected is False
+    assert abs(result.total_energy - full.total_energy) < 1e-9
+    assert messages == []
+
+    result, stages, messages = solve(2)
+    assert len(stages) == 3
+    assert result.converged is False and result.charge_transfer_suspected is False
+    assert messages == []
+    assert result == replace(stages[0], iterations=sum(stage.iterations for stage in stages))
+
+
+@pytest.mark.parametrize(
+    ("functional", "density_floor", "distance"), [("pbe", 1e-4, 16.0), ("blyp", 1e-15, 1.8)]
+)
+def test_uks_does_not_test_other_functionals_or_coarse_floors(
+    functional: str, density_floor: float, distance: float
+) -> None:
+    """Verify an unconverged run is not repeated where the test does not apply."""
+
+    config = UKSConfig(backend="cpu", density_floor=density_floor, max_iterations=2)
+    result, stages, messages = _uks_on_axis(
+        ["N", "He"], [0.0, distance], 3, functional, config=config
+    )
+    assert result.converged is False
+    assert len(stages) == 1
+    assert messages == []
+
+
 @pytest.mark.parametrize("level_shift", [0.0, 0.3])
 def test_uks_potential_matches_the_returned_density(
     level_shift: float, monkeypatch: pytest.MonkeyPatch
@@ -509,8 +615,12 @@ def test_uks_potential_matches_the_returned_density(
     ints = build_ri_integrals(mol, basis, eri_backend="cpu")
     grid = build_molecular_grid(mol, level="coarse")
 
-    def solve(start: tuple[np.ndarray, np.ndarray] | None) -> tuple[UKSResult, float]:
-        config = UKSConfig(backend="cpu", level_shift=level_shift, max_iterations=200)
+    def solve(
+        start: tuple[np.ndarray, np.ndarray] | None, grad_tol: float = 1e-8
+    ) -> tuple[UKSResult, float]:
+        config = UKSConfig(
+            backend="cpu", level_shift=level_shift, max_iterations=200, grad_tol=grad_tol
+        )
         result = run_uks(
             ints, basis, grid, spin=1, functional="pbe0", config=config, initial_density=start
         )
@@ -523,6 +633,8 @@ def test_uks_potential_matches_the_returned_density(
         )
 
     assert solve(None)[1] <= 1e-7
+    # A looser gradient threshold also loosens this limit, to ten times its value.
+    assert 1e-7 < solve(None, grad_tol=1e-6)[1] <= 1e-5
 
     # A start that meets every other criterion at the first iteration must settle as well.
     with monkeypatch.context() as patch:

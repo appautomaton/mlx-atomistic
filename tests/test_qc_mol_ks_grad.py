@@ -977,6 +977,29 @@ def test_qmmm_point_charge_embedding_rks_and_uks_fd_parity() -> None:
     assert abs(float(res_u.mm_gradient[0, 1]) - (ep_u - em_u) / (2.0 * h)) < 2e-6
 
 
+def test_uks_gradient_names_a_suspected_charge_transfer() -> None:
+    """Verify He+ next to Ne, which fails the test in run_uks, is not called an SCF failure."""
+
+    positions = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 12.0]])
+    mol = MolecularSystem.from_positions(["He", "Ne"], positions, charge=1, spin=1, unit="bohr")
+    options = {"functional": "pbe", "grid_level": "coarse"}
+    config = UKSConfig(backend="cpu")
+    with pytest.warns(RuntimeWarning, match="reported as not converged"):
+        flagged = run_ri_uks(mol, "def2-svp", config=config, **options)
+    assert flagged.converged is False
+    reason = "charge-transfer test of run_uks"
+    with pytest.raises(ValueError, match=f"requires a converged UKSResult. .*{reason}"):
+        run_uks_gradient(mol, "def2-svp", uks_result=flagged, backend="cpu", **options)
+    with pytest.warns(RuntimeWarning), pytest.raises(ValueError, match=reason):
+        run_uks_gradient(mol, "def2-svp", backend="cpu", uks_config=config, **options)
+
+    term = KSForceTerm(
+        ["He", "Ne"], "def2-svp", charge=1, spin=1, unrestricted=True, backend="cpu", **options
+    )
+    with pytest.warns(RuntimeWarning), pytest.raises(ValueError, match=reason):
+        term.energy_forces(positions * BOHR_TO_ANGSTROM)
+
+
 def test_ks_gradient_fail_closed_validation() -> None:
     """Verify fail-closed ValueErrors on unconverged or mismatched KS references."""
 
