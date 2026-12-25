@@ -2,7 +2,7 @@
   "schema": "mlx_atomistic.qc.mol_dft_pyscf_reference.v1",
   "evidence": "project-derived",
   "generator": "scripts/generate_pyscf_mol_dft_reference.py",
-  "generator_sha256": "1f35cf5504759f82f7b58e9b80d296436b538b21bbe0462f78b776ab0679448f",
+  "generator_sha256": "2414a08142f7a2a9e2f49d31ba62783be5a94f9e0d04a63453df0e1e8a126525",
   "versions": {
     "pyscf": "2.15.1",
     "libxc": "7.2.1",
@@ -32,7 +32,7 @@
         "becke_scheme": "original_becke",
         "scf_grad_and_response_grid_level": 5,
         "df_tda_fd_grid_level": 4,
-        "analytical_gradient_grid_response": true
+        "ground_state_gradient_grid_response": true
       }
     },
     "scf_convergence": {
@@ -71,7 +71,8 @@
         "conv_tol": 1e-07,
         "lindep": 1e-14,
         "max_cycle": 100,
-        "grid_response": true
+        "grid_response": false,
+        "grid_response_note": "PySCF TDDFT gradients have no grid-response option, so their sum over atoms is not exactly zero."
       }
     },
     "units": {

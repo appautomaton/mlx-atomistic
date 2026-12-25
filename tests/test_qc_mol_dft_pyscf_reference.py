@@ -315,7 +315,7 @@ def test_fixture_metadata_and_generator_sha256(reference: dict[str, Any]) -> Non
     assert "Bragg-Slater" in indep_grid["atomic_radii"]
     assert indep_grid["scf_grad_and_response_grid_level"] == 5
     assert indep_grid["df_tda_fd_grid_level"] == 4
-    assert indep_grid["analytical_gradient_grid_response"] is True
+    assert indep_grid["ground_state_gradient_grid_response"] is True
 
     scf = method["scf_convergence"]
     assert scf["conv_tol"] == pytest.approx(1e-12)
@@ -328,7 +328,7 @@ def test_fixture_metadata_and_generator_sha256(reference: dict[str, Any]) -> Non
     assert resp["df_tda_nuclear_gradient"]["step_bohr"] == pytest.approx(1e-4)
     assert resp["df_tda_nuclear_gradient"]["pyscf_grid_level"] == 4
     assert resp["exact4c_tda_nuclear_gradient"]["conv_tol"] == pytest.approx(1e-7)
-    assert resp["exact4c_tda_nuclear_gradient"]["grid_response"] is True
+    assert resp["exact4c_tda_nuclear_gradient"]["grid_response"] is False
 
     units = method["units"]
     assert units["coordinates"] == "bohr"

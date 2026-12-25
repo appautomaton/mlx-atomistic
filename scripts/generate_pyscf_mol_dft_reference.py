@@ -316,17 +316,14 @@ def _run_tda_rks(
     *,
     singlet: bool,
     n_roots: int,
-    n_frozen: int = 0,
     conv_tol: float = 1e-6,
 ) -> tuple[list[float], list[float]]:
     td = mf.TDA()
     td.nstates = n_roots
     td.singlet = singlet
-    if n_frozen > 0:
-        td.frozen = n_frozen
     vind, hdiag = td.gen_vind(mf)
     n_ov = len(hdiag)
-    if n_frozen == 0 and n_ov <= _EXACT_TDA_MAX_DIM:
+    if n_ov <= _EXACT_TDA_MAX_DIM:
         # Exact dense diagonalization eliminates Davidson eigenvector drift across thread counts.
         amat = vind(np.eye(n_ov, dtype=np.float64)).T
         sym_err = float(np.max(np.abs(amat - amat.T)))
@@ -692,7 +689,6 @@ def _generate_tier2_independent_grid(*, live_subset: bool = False) -> dict[str, 
             es_ex, _ = td_exs.kernel()
             assert all(td_exs.converged)
             g_exs = td_exs.nuc_grad_method()
-            g_exs.grid_response = True
             grad_exs = g_exs.kernel(state=1)
 
             td_ext = mf_ex.TDA()
@@ -703,7 +699,6 @@ def _generate_tier2_independent_grid(*, live_subset: bool = False) -> dict[str, 
             et_ex, _ = td_ext.kernel()
             assert all(td_ext.converged)
             g_ext = td_ext.nuc_grad_method()
-            g_ext.grid_response = True
             grad_ext = g_ext.kernel(state=1)
 
             entry["tda_s1_energy_exact4c"] = float(es_ex[0])
@@ -870,7 +865,7 @@ def _build_method_metadata() -> dict[str, Any]:
                 "becke_scheme": "original_becke",
                 "scf_grad_and_response_grid_level": 5,
                 "df_tda_fd_grid_level": 4,
-                "analytical_gradient_grid_response": True,
+                "ground_state_gradient_grid_response": True,
             },
         },
         "scf_convergence": {
@@ -923,7 +918,11 @@ def _build_method_metadata() -> dict[str, Any]:
                 "conv_tol": 1e-7,
                 "lindep": 1e-14,
                 "max_cycle": 100,
-                "grid_response": True,
+                "grid_response": False,
+                "grid_response_note": (
+                    "PySCF TDDFT gradients have no grid-response option, so their "
+                    "sum over atoms is not exactly zero."
+                ),
             },
         },
         "units": {
