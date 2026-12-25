@@ -96,3 +96,27 @@ def test_exclude_blanks_and_reject_unidentifiable_fits(intensity, rates, errors)
         fit_oadf_intensity_series(
             intensity, rates, secondary_wavelength_nm=830, rate_standard_errors_s_inv=errors
         )
+
+
+def test_wls_low_weight_outlier_at_index_zero_preserves_precision_and_order_invariance():
+    fit_first = fit_oadf_intensity_series(
+        [5.0, 1.0, 2.0, 3.0],
+        [1.0e16, 102.0, 104.0, 106.0],
+        secondary_wavelength_nm=830,
+        rate_standard_errors_s_inv=[1.0e16, 1.0, 1.0, 1.0],
+    )
+    fit_last = fit_oadf_intensity_series(
+        [1.0, 2.0, 3.0, 5.0],
+        [102.0, 104.0, 106.0, 1.0e16],
+        secondary_wavelength_nm=830,
+        rate_standard_errors_s_inv=[1.0, 1.0, 1.0, 1.0e16],
+    )
+    assert fit_first.zero_intensity_rate_s_inv == pytest.approx(100.0, rel=1e-12, abs=0.0)
+    assert fit_first.slope_cm2_per_j == pytest.approx(2.0, rel=1e-12, abs=0.0)
+    assert fit_first.zero_intensity_rate_s_inv == pytest.approx(
+        fit_last.zero_intensity_rate_s_inv, rel=1e-12, abs=0.0
+    )
+    assert fit_first.slope_cm2_per_j == pytest.approx(
+        fit_last.slope_cm2_per_j, rel=1e-12, abs=0.0
+    )
+    assert fit_first.lifetime_s == pytest.approx(0.01, rel=1e-12, abs=0.0)

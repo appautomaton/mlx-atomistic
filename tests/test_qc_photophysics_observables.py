@@ -954,3 +954,148 @@ def test_photophysics_new_apis_validation_and_qc_export_parity():
     for name in photophysics_mod.__all__:
         assert name in qc_pkg.__all__, f"{name} missing from mlx_atomistic.qc.__all__"
         assert getattr(qc_pkg, name) is getattr(photophysics_mod, name)
+
+
+def test_stiff_defective_master_equation_unit_sum_and_clean_fail_closed():
+    from mlx_atomistic.qc.photophysics import _clean_population_vector
+
+    # Defective 4-state chain: repeated fast rate 1e12 s^-1 + slow rate 10 s^-1.
+    a_rate = 1.0e12
+    b_rate = 10.0
+    k4 = np.array(
+        [
+            [-a_rate, 0.0, 0.0, 0.0],
+            [a_rate, -a_rate, 0.0, 0.0],
+            [0.0, a_rate, -b_rate, 0.0],
+            [0.0, 0.0, b_rate, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    times = np.logspace(-12, -2, 41)
+    res4 = solve_master_equation(k4, [1.0, 0.0, 0.0, 0.0], times)
+    assert float(np.max(np.abs(np.sum(res4.populations, axis=1) - 1.0))) < 1e-14
+    assert float(np.min(res4.populations)) >= 0.0
+
+    # Verify close agreement against the closed-form defective chain solution.
+    for idx, t_val in enumerate(times):
+        t_f = float(t_val)
+        ea = math.exp(-a_rate * t_f) if (a_rate * t_f) < 745.0 else 0.0
+        eb = math.exp(-b_rate * t_f)
+        p0_ex = ea
+        p1_ex = (a_rate * t_f) * ea if ea > 0.0 else 0.0
+        p2_ex = ((a_rate / (a_rate - b_rate)) ** 2) * (eb - ea * (1.0 + (a_rate - b_rate) * t_f))
+        p3_ex = 1.0 - p0_ex - p1_ex - p2_ex
+        np.testing.assert_allclose(
+            res4.populations[idx], [p0_ex, p1_ex, p2_ex, p3_ex], atol=1e-11, rtol=0.0
+        )
+
+    # Defective 5-state chain with three repeated 1e12 s^-1 rates + 100 s^-1 slow rate.
+    k5 = np.array(
+        [
+            [-a_rate, 0.0, 0.0, 0.0, 0.0],
+            [a_rate, -a_rate, 0.0, 0.0, 0.0],
+            [0.0, a_rate, -a_rate, 0.0, 0.0],
+            [0.0, 0.0, a_rate, -100.0, 0.0],
+            [0.0, 0.0, 0.0, 100.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    res5 = solve_master_equation(k5, [1.0, 0.0, 0.0, 0.0, 0.0], times)
+    assert float(np.max(np.abs(np.sum(res5.populations, axis=1) - 1.0))) < 1e-14
+    assert float(np.min(res5.populations)) >= 0.0
+
+    # _clean_population_vector renormalizes positive drift and fails closed on large errors.
+    cleaned_pos = _clean_population_vector(np.array([0.5, 0.5 + 1.0e-9]))
+    assert abs(float(np.sum(cleaned_pos)) - 1.0) < 1e-15
+    cleaned_neg = _clean_population_vector(np.array([-1.0e-10, 1.0 + 1.0e-10]))
+    assert float(np.min(cleaned_neg)) == 0.0
+    assert abs(float(np.sum(cleaned_neg)) - 1.0) < 1e-15
+
+    with pytest.raises(ValueError, match="negative entry"):
+        _clean_population_vector(np.array([-1.0e-8, 1.0 + 1.0e-8]))
+    with pytest.raises(ValueError, match="deviated from 1.0"):
+        _clean_population_vector(np.array([0.5, 0.5 + 2.0e-6]))
+
+
+def test_stiff_propagator_conserves_population_before_the_final_cleanup():
+    """Column rescaling keeps the propagator accurate, not only the reported sum."""
+
+    from mlx_atomistic.qc.photophysics import _gth_extrap_propagate
+
+    # Without rescaling, this step loses about 1e-9 of the population.
+    fast, slow, t_val = 1.0e12, 1.0e4, 10.0**-8.5
+    rates = np.zeros((4, 4), dtype=np.float64)
+    rates[1, 0] = rates[2, 1] = fast
+    rates[3, 2] = slow
+    pops = _gth_extrap_propagate(rates, np.array([1.0, 0.0, 0.0, 0.0]), t_val)
+    remaining = (fast / (fast - slow)) ** 2 * math.exp(-slow * t_val)
+    expected = [0.0, 0.0, remaining, 1.0 - remaining]
+    np.testing.assert_allclose(pops, expected, rtol=0.0, atol=1e-11)
+
+
+def test_safire_weak_modulation_cancellation_and_sine_half_cycle_symmetry(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    rates = PhotophysicalRates(
+        k_r=2.0e8,
+        k_ic=1.0e8,
+        k_isc=1.0e6,
+        k_t1_decay=2000.0,
+        k_tn_ic=1.0e11,
+        k_risc=1.0e10,
+        sigma_s0_s1_cm2=2.0e-16,
+        sigma_t1_tn_cm2=5.0e-17,
+        primary_wavelength_nm=515.0,
+        secondary_wavelength_nm=800.0,
+    )
+
+    # Weak modulation at high frequency preserves linear-response scaling without p_cur - p_c loss.
+    ref_res = simulate_safire_frequency_response(
+        rates,
+        primary_intensity_w_cm2=1.0e7,
+        secondary_high_w_cm2=1.0e-3,
+        frequencies_hz=[1.0e7],
+        waveform="sine",
+        sine_steps_per_cycle=128,
+        phase_amplitude_floor=0.0,
+    )
+    weak_res = simulate_safire_frequency_response(
+        rates,
+        primary_intensity_w_cm2=1.0e7,
+        secondary_high_w_cm2=1.0e-10,
+        frequencies_hz=[1.0e7],
+        waveform="sine",
+        sine_steps_per_cycle=128,
+        phase_amplitude_floor=0.0,
+    )
+    gain_ref = float(ref_res.modulation_amplitudes[0]) / 1.0e-3
+    gain_weak = float(weak_res.modulation_amplitudes[0]) / 1.0e-10
+    assert gain_weak == pytest.approx(gain_ref, rel=1e-3, abs=0.0)
+    assert float(weak_res.phase_lags_rad[0]) == pytest.approx(
+        float(ref_res.phase_lags_rad[0]), rel=1e-3, abs=0.0
+    )
+
+    # Half-cycle cosine symmetry halves segment-integral evaluations for both even and odd N.
+    orig_seg = photophysics_mod._segment_periodic_integrals
+    for n_steps in (32, 17):
+        call_count = 0
+
+        def _counting_seg(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            return orig_seg(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(photophysics_mod, "_segment_periodic_integrals", _counting_seg)
+            res_sym = simulate_safire_frequency_response(
+                rates,
+                primary_intensity_w_cm2=1.0e4,
+                secondary_high_w_cm2=5.0e3,
+                frequencies_hz=[1.0e3, 1.0e5],
+                waveform="sine",
+                sine_steps_per_cycle=n_steps,
+            )
+        expected_calls = 2 * ((n_steps + 1) // 2)
+        assert call_count == expected_calls
+        assert float(np.max(res_sym.cycle_residuals)) < 1e-11
+        assert np.all(res_sym.modulation_amplitudes > 0.0)

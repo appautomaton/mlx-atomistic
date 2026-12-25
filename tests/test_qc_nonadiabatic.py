@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import replace
 
@@ -701,3 +702,143 @@ def test_fssh_step_linear_td_nac_interpolation_matches_analytic_rotation() -> No
     assert abs(abs(res.next_state.amplitudes[0]) ** 2 - math.cos(angle) ** 2) < 1e-12
     assert abs(abs(res.next_state.amplitudes[1]) ** 2 - math.sin(angle) ** 2) < 1e-12
     assert abs(res.hopping_probabilities[1] - math.sin(angle) ** 2) < 1e-6
+
+
+def test_nonadiabatic_even_cycle_double_crossing_and_pi_rotation_no_logm_collapse() -> None:
+    from mlx_atomistic.qc.nonadiabatic import _phase_align_overlap_columns
+
+    dt_au = 0.25
+    swap_2 = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float64)
+    u_dbl = scipy.linalg.block_diag(np.array([[1.0]]), swap_2, swap_2)
+
+    # 1. Phase alignment decomposes disjoint even cycles so each 2-cycle becomes SO(2).
+    u_aligned = _phase_align_overlap_columns(u_dbl)
+    assert np.linalg.det(u_aligned) == pytest.approx(1.0, abs=1e-14)
+    t_aligned = compute_time_derivative_nac(u_aligned, dt_au, scheme="logm")
+    assert float(np.max(np.abs(t_aligned + t_aligned.T))) < 1e-14
+    np.testing.assert_allclose(t_aligned[0, :], 0.0, atol=1e-14)
+    np.testing.assert_allclose(t_aligned[:, 0], 0.0, atol=1e-14)
+    np.testing.assert_allclose(t_aligned[1:3, 3:5], 0.0, atol=1e-14)
+    np.testing.assert_allclose(t_aligned[3:5, 1:3], 0.0, atol=1e-14)
+    assert abs(abs(t_aligned[1, 2]) - (0.5 * math.pi / dt_au)) < 1e-13
+    assert abs(abs(t_aligned[3, 4]) - (0.5 * math.pi / dt_au)) < 1e-13
+    np.testing.assert_allclose(scipy.linalg.expm(t_aligned * dt_au), u_aligned, atol=1e-13)
+
+    # Arbitrary excited column sign flips leave aligned overlaps invariant.
+    u_dbl_flipped = u_dbl * np.array([1.0, -1.0, 1.0, -1.0, -1.0])[None, :]
+    np.testing.assert_allclose(_phase_align_overlap_columns(u_dbl_flipped), u_aligned, atol=1e-15)
+
+    # 2. A raw double crossing couples the states that swap, with random column signs
+    # and mixing noise. expm(T * dt) reproduces the overlap up to column signs, which
+    # alone would also accept couplings between unrelated pairs.
+    rng = np.random.default_rng(11)
+    for _ in range(200):
+        noise = rng.standard_normal((5, 5)) * 0.01
+        signs = rng.choice([-1.0, 1.0], size=5)
+        u_noisy = (u_dbl @ scipy.linalg.expm(noise - noise.T)) * signs[None, :]
+        t_direct = compute_time_derivative_nac(u_noisy, dt_au, scheme="logm")
+        assert abs(t_direct[1, 2]) * dt_au == pytest.approx(0.5 * math.pi, abs=0.1)
+        assert abs(t_direct[3, 4]) * dt_au == pytest.approx(0.5 * math.pi, abs=0.1)
+        assert float(np.max(np.abs(t_direct[1:3, 3:5]))) * dt_au < 0.1
+        assert float(np.max(np.abs(t_direct[0]))) * dt_au < 0.1
+        np.testing.assert_allclose(
+            np.abs(scipy.linalg.expm(t_direct * dt_au)), np.abs(u_noisy), rtol=0.0, atol=1e-12
+        )
+
+    # Weak unswapped overlaps keep a positive diagonal even when det(U) < 0.
+    weak = np.array([[0.65, 0.64, 0.6], [0.64, 0.65, -0.1], [0.6, -0.1, 0.65]])
+    u_weak = scipy.linalg.block_diag(np.array([[1.0]]), weak)
+    assert np.linalg.det(u_weak) < 0.0
+    assert np.all(np.diag(_phase_align_overlap_columns(u_weak)) > 0.0)
+
+    # 3. Single 4-cycle excited permutation becomes proper SO(4) with no -1 eigenvalues.
+    p4 = np.array(
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    u_c4 = scipy.linalg.block_diag(np.array([[1.0]]), p4)
+    u_c4_aligned = _phase_align_overlap_columns(u_c4)
+    assert np.linalg.det(u_c4_aligned) == pytest.approx(1.0, abs=1e-14)
+    t_c4 = compute_time_derivative_nac(u_c4_aligned, dt_au, scheme="logm")
+    np.testing.assert_allclose(scipy.linalg.expm(t_c4 * dt_au), u_c4_aligned, atol=1e-13)
+
+
+def test_logm_coupling_is_the_smallest_rotation_for_any_column_signs() -> None:
+    """Raw column signs are arbitrary, so they must not change the coupling."""
+
+    # Both columns negated used to turn 60 degrees into -120 without an error.
+    for degrees in (30.0, 44.9, 45.1, 60.0, 80.0, 89.0):
+        angle = math.radians(degrees)
+        rot = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+        for signs in itertools.product((1.0, -1.0), repeat=2):
+            t_mat = compute_time_derivative_nac(rot * np.array(signs), 1.0)
+            assert t_mat[1, 0] == pytest.approx(angle, abs=1e-13)
+
+    # Several mixed states: compare with every sign choice that gives a rotation.
+    rng = np.random.default_rng(23)
+    all_signs = np.array(list(itertools.product((1.0, -1.0), repeat=5)))
+    for case in range(60):
+        gen = np.triu(rng.normal(0.0, 0.4 if case % 2 else 0.02, size=(5, 5)), 1)
+        if case % 2 == 0:
+            gen[1, 2], gen[3, 4] = rng.uniform(0.0, 0.5 * math.pi, size=2)
+        overlap = scipy.linalg.expm(gen - gen.T)
+        choices = overlap[None, :, :] * all_signs[:, None, :]
+        rotations = choices[np.linalg.det(choices) > 0.0]
+        angles = np.angle(np.linalg.eigvals(rotations))
+        smallest = math.sqrt(float(np.min(np.sum(angles * angles, axis=1))))
+
+        t_ref = compute_time_derivative_nac(overlap, 1.0)
+        assert float(np.linalg.norm(t_ref)) == pytest.approx(smallest, abs=1e-10)
+        for signs in all_signs[rng.integers(0, len(all_signs), size=3)]:
+            np.testing.assert_allclose(
+                compute_time_derivative_nac(overlap * signs, 1.0), t_ref, rtol=0.0, atol=1e-11
+            )
+
+    # A three-state pi rotation about (1, 1, 1) has a smaller equivalent, never zero.
+    u_pi = np.full((3, 3), 2.0 / 3.0) - np.eye(3)
+    t_pi = compute_time_derivative_nac(u_pi, 1.0)
+    assert float(np.linalg.norm(t_pi)) == pytest.approx(math.sqrt(2.0) * math.acos(-1.0 / 3.0))
+
+
+@pytest.mark.parametrize("degrees", [(90.0, 20.0, 90.0), (88.0, 40.0, 80.0)])
+def test_logm_sign_search_improves_on_the_positive_diagonal_choice(
+    degrees: tuple[float, float, float],
+) -> None:
+    """Strongly mixed chains need the pair-flip search, not only its starting signs."""
+
+    gen = np.zeros((4, 4))
+    gen[[0, 1, 2], [1, 2, 3]] = np.radians(degrees)
+    overlap = scipy.linalg.expm(gen.T - gen)
+    all_signs = np.array(list(itertools.product((1.0, -1.0), repeat=4)))
+    choices = overlap[None, :, :] * all_signs[:, None, :]
+    angles = np.angle(np.linalg.eigvals(choices[np.linalg.det(choices) > 0.0]))
+    smallest = math.sqrt(float(np.min(np.sum(angles * angles, axis=1))))
+    for signs in all_signs:
+        t_mat = compute_time_derivative_nac(overlap * signs, 1.0)
+        assert float(np.linalg.norm(t_mat)) == pytest.approx(smallest, abs=1e-10)
+
+
+def test_real_orthogonal_logm_is_exact_up_to_pi() -> None:
+    from mlx_atomistic.qc.nonadiabatic import _real_orthogonal_logm
+
+    for axis in (np.array([1.0, 1.0, 1.0]), np.array([1.0, 1.05, -0.95])):
+        v = axis / float(np.linalg.norm(axis))
+        u_pi = 2.0 * np.outer(v, v) - np.eye(3, dtype=np.float64)
+        log_pi = _real_orthogonal_logm(u_pi)
+        assert float(np.linalg.norm(log_pi)) == pytest.approx(math.sqrt(2.0) * math.pi, rel=1e-13)
+        np.testing.assert_allclose(scipy.linalg.expm(log_pi), u_pi, rtol=0.0, atol=1e-13)
+
+    # The logarithm stays accurate across angles approaching and at pi.
+    for angle in (math.pi - 1e-12, math.pi - 1e-15, math.pi):
+        r_near = np.array(
+            [[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]],
+            dtype=np.float64,
+        )
+        log_r = _real_orthogonal_logm(r_near)
+        assert float(np.max(np.abs(log_r + log_r.T))) < 1e-14
+        np.testing.assert_allclose(scipy.linalg.expm(log_r), r_near, atol=1e-13)

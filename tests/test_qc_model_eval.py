@@ -1023,3 +1023,27 @@ def test_mlx_single_conversion_handoff_and_precision_constants():
 def test_malformed_inputs_fail_closed(bad_call):
     with pytest.raises(ValueError):
         bad_call()
+
+
+def test_weighted_block_stats_extreme_weight_scales_and_peaked_boltzmann_variance():
+    # Prescaling weights prevents overflow/underflow in w_slice * v_slice inside each block.
+    large_stats = compute_weighted_block_stats([1.0e10, 2.0e10], [1.0e305, 1.0e305], block_size=2)
+    assert large_stats.mean == pytest.approx(1.5e10, rel=1e-14, abs=0.0)
+    assert large_stats.block_variance is None
+
+    tiny_stats = compute_weighted_block_stats(
+        [1.0e-10, 2.0e-10], [1.0e-315, 1.0e-315], block_size=2
+    )
+    assert tiny_stats.mean == pytest.approx(1.5e-10, rel=1e-14, abs=0.0)
+    assert tiny_stats.block_variance is None
+
+    # Peaked Boltzmann weights [1, eps, eps] avoid 1 - sum(p^2) cancellation down to 1e-30.
+    vals = [10.0, 20.0, 30.0]
+    for eps in (1.0e-12, 1.0e-15, 1.0e-17, 1.0e-30):
+        stats = compute_weighted_block_stats(vals, [1.0, eps, eps], block_size=1)
+        assert stats.block_variance is not None
+        assert stats.standard_error is not None
+        # Analytic limit as eps -> 0:
+        # wsq = eps * (10^2 + 20^2) = 500 * eps, denom = 4 * eps, var = 125.0.
+        assert stats.block_variance == pytest.approx(125.0, rel=1e-11, abs=0.0)
+        assert stats.standard_error == pytest.approx(math.sqrt(125.0), rel=1e-11, abs=0.0)

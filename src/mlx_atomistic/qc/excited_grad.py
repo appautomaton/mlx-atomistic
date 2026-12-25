@@ -445,21 +445,34 @@ def _build_cis_r_2e_densities(
     *,
     delta_s: float,
     eri_3c_scf_raw: np.ndarray | None,
+    gamma_3c_out: np.ndarray | None = None,
+    gamma_2c_out: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Build 3-center and 2-center auxiliary densities for CIS transition 2e energy."""
+    """Build or accumulate 3-center and 2-center auxiliary densities for CIS 2e energy."""
 
     n_eff, n_ao, _ = b_scf.shape
     n_aux = factor_scf.n_aux
     n_occ_act = c_act.shape[1]
     n_virt = c_vir.shape[1]
 
-    gamma_3c = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
-    gamma_2c = np.zeros((n_aux, n_aux), dtype=np.float64)
+    gamma_3c = (
+        np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+        if gamma_3c_out is None
+        else gamma_3c_out
+    )
+    gamma_2c = (
+        np.zeros((n_aux, n_aux), dtype=np.float64)
+        if gamma_2c_out is None
+        else gamma_2c_out
+    )
+    p_blk_aux = max(1, min(n_aux, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
 
     if delta_s != 0.0:
         b_flat = b_scf.reshape(n_eff, n_ao * n_ao)
         c_r = factor_scf.apply_inv_sqrt_t((b_flat @ r_sym.ravel())[:, None]).ravel()
-        gamma_3c += (4.0 * delta_s) * c_r[:, None, None] * r_sym[None, :, :]
+        for p0 in range(0, n_aux, p_blk_aux):
+            p1 = min(n_aux, p0 + p_blk_aux)
+            gamma_3c[p0:p1] += ((4.0 * delta_s) * c_r[p0:p1])[:, None, None] * r_sym[None, :, :]
         gamma_2c += (2.0 * delta_s) * np.outer(c_r, c_r)
         if factor_scf.has_dropped:
             assert eri_3c_scf_raw is not None
@@ -479,9 +492,9 @@ def _build_cis_r_2e_densities(
         bp = p1 - p0
         b_2d = b_scf[p0:p1].reshape(bp * n_ao, n_ao)
         tmp_u = (b_2d @ c_act_x).reshape(bp, n_ao, n_virt)
-        u_q[p0:p1] = np.einsum("ui,pub->pib", c_act, tmp_u)
+        u_q[p0:p1] = np.matmul(c_act.T, tmp_u)
         tmp_w = (b_2d @ c_vir).reshape(bp, n_ao, n_virt)
-        w_q[p0:p1] = np.einsum("ui,pub->pib", c_vir_xt, tmp_w)
+        w_q[p0:p1] = np.matmul(c_vir_xt.T, tmp_w)
 
     tu_2d = factor_scf.apply_inv_sqrt_t(u_q.reshape(n_eff, n_occ_act * n_virt))
     tw_2d = factor_scf.apply_inv_sqrt_t(w_q.reshape(n_eff, n_occ_act * n_virt))
@@ -489,7 +502,6 @@ def _build_cis_r_2e_densities(
     tw = tw_2d.reshape(n_aux, n_occ_act, n_virt)
 
     # 3-center exchange contraction in bounded P-chunks.
-    p_blk_aux = max(1, min(n_aux, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
     for p0 in range(0, n_aux, p_blk_aux):
         p1 = min(n_aux, p0 + p_blk_aux)
         bp = p1 - p0
@@ -497,11 +509,11 @@ def _build_cis_r_2e_densities(
             bp, n_occ_act, n_occ_act
         )
         oo_tmp = (tw_xt.reshape(bp * n_occ_act, n_occ_act) @ c_act.T).reshape(bp, n_occ_act, n_ao)
-        blk_oo = np.einsum("ui,piv->puv", c_act, oo_tmp)
+        blk_oo = np.matmul(c_act, oo_tmp)
 
-        xt_tu = np.einsum("ia,pib->pab", x_amp, tu[p0:p1])
+        xt_tu = np.matmul(x_amp.T, tu[p0:p1])
         vv_tmp = (xt_tu.reshape(bp * n_virt, n_virt) @ c_vir.T).reshape(bp, n_virt, n_ao)
-        blk_vv = np.einsum("ua,pav->puv", c_vir, vv_tmp)
+        blk_vv = np.matmul(c_vir, vv_tmp)
 
         gamma_3c[p0:p1] -= 0.5 * (blk_oo + blk_oo.transpose(0, 2, 1))
         gamma_3c[p0:p1] -= 0.5 * (blk_vv + blk_vv.transpose(0, 2, 1))
@@ -518,12 +530,12 @@ def _build_cis_r_2e_densities(
             bp = p1 - p0
             e_2d = eri_3c_scf_raw[p0:p1].reshape(bp * n_ao, n_ao)
             tmp_u = (e_2d @ c_act_x).reshape(bp, n_ao, n_virt)
-            u_raw[p0:p1] = np.einsum("ui,pub->pib", c_act, tmp_u)
+            u_raw[p0:p1] = np.matmul(c_act.T, tmp_u)
             tmp_w = (e_2d @ c_vir).reshape(bp, n_ao, n_virt)
-            w_raw[p0:p1] = np.einsum("ui,pub->pib", c_vir_xt, tmp_w)
+            w_raw[p0:p1] = np.matmul(c_vir_xt.T, tmp_w)
         gamma_2c += factor_scf.dropped_2c_correction(u_raw, w_raw, coeff=-1.0)
 
-    gamma_2c = 0.5 * gamma_2c + 0.5 * gamma_2c.T
+    gamma_2c[:] = 0.5 * (gamma_2c + gamma_2c.T)
     return gamma_3c, gamma_2c
 
 
@@ -738,6 +750,7 @@ def _run_ri_cis_gradient_core(
     j2c_scf_sym = _symmetrize_matrix(compute_eri_2c_matrix(scf_aux))
     factor_scf = _factorize_metric_2c(j2c_scf_sym, lindep=lindep_val)
     eri_3c_scf_raw: np.ndarray | None = None
+    ints_work: RIIntegrals | None = None
 
     if integrals is None:
         eri_3c_scf_raw = compute_eri_3c_for_grad(
@@ -762,27 +775,32 @@ def _run_ri_cis_gradient_core(
             eri_3c_scf_raw,
             lindep=lindep_val,
         )
-        kinetic = compute_kinetic_matrix(orb_basis)
-        nuclear = compute_nuclear_matrix(system.atomic_numbers, system.positions_bohr, orb_basis)
-        if pc_field is not None and pc_field.n_charges > 0:
-            nuclear = nuclear + compute_point_charge_attraction(
-                pc_field,
-                orb_basis,
-                backend=backend_req,
+        if not factor_scf.has_dropped:
+            eri_3c_scf_raw = None
+        if rhf_result is None or cis_result is None:
+            kinetic = compute_kinetic_matrix(orb_basis)
+            nuclear = compute_nuclear_matrix(
+                system.atomic_numbers, system.positions_bohr, orb_basis
             )
-        ints_work = _make_local_ri_integrals(
-            system,
-            orb_basis,
-            scf_aux,
-            overlap=overlap_exact,
-            kinetic=kinetic,
-            nuclear=nuclear,
-            b_scf=b_scf,
-            nuclear_repulsion_energy=expected_e_nuc,
-            point_charges=pc_field,
-            eri_precision=actual_eri_precision,
-            eri_schwarz_tol=scf_schwarz_tol,
-        )
+            if pc_field is not None and pc_field.n_charges > 0:
+                nuclear = nuclear + compute_point_charge_attraction(
+                    pc_field,
+                    orb_basis,
+                    backend=backend_req,
+                )
+            ints_work = _make_local_ri_integrals(
+                system,
+                orb_basis,
+                scf_aux,
+                overlap=overlap_exact,
+                kinetic=kinetic,
+                nuclear=nuclear,
+                b_scf=b_scf,
+                nuclear_repulsion_energy=expected_e_nuc,
+                point_charges=pc_field,
+                eri_precision=actual_eri_precision,
+                eri_schwarz_tol=scf_schwarz_tol,
+            )
     else:
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
@@ -835,6 +853,7 @@ def _run_ri_cis_gradient_core(
         ints_work = integrals
 
     if rhf_result is None:
+        assert ints_work is not None
         cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
         rhf = run_rhf(ints_work, config=cfg)
         if not rhf.converged:
@@ -910,6 +929,7 @@ def _run_ri_cis_gradient_core(
     # Solve or validate CIS state, ensuring at least one upper neighbor root
     # when available so excited-state degeneracies fail closed cleanly.
     if cis_result is None:
+        assert ints_work is not None
         n_min_check = min(n_cis_dim, state_idx + 1)
         ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
         n_solve = (
@@ -1020,6 +1040,7 @@ def _run_ri_cis_gradient_core(
             raise ValueError(msg)
     x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
+    r_ao = np.ascontiguousarray(c_act @ x_amp @ c_vir.T, dtype=np.float64)
 
     # Transition dipole and oscillator strength for the target state.
     if cis.transition_dipoles is not None and cis.oscillator_strengths is not None:
@@ -1031,8 +1052,7 @@ def _run_ri_cis_gradient_core(
             osc = 0.0
         else:
             dip_ao = compute_dipole_integrals(orb_basis)
-            r_ov = np.einsum("xuv,ui,va->xia", dip_ao, c_act, c_vir)
-            tdip = math.sqrt(2.0) * np.einsum("ia,xia->x", x_amp, r_ov)
+            tdip = math.sqrt(2.0) * (dip_ao.reshape(3, -1) @ r_ao.ravel())
             osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
 
     # 1. Ground-state RI-RHF gradient component.
@@ -1081,7 +1101,6 @@ def _run_ri_cis_gradient_core(
         mm_grad_rhf = g_nuc_mm_mm + g_el_mm_mm_rhf
 
     # 2. Excited-state CIS densities, Z-vector Lagrangian, and energy-weighted density.
-    r_ao = c_act @ x_amp @ c_vir.T
     r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
     h_r = _build_cis_r_response_ao(b_scf, r_ao, delta_s=delta_s)
 
@@ -1171,7 +1190,7 @@ def _run_ri_cis_gradient_core(
         p_rel_ao,
         eri_3c_scf_raw=eri_3c_scf_raw,
     )
-    gamma_3c_r, gamma_2c_r = _build_cis_r_2e_densities(
+    _build_cis_r_2e_densities(
         b_scf,
         factor_scf,
         c_act,
@@ -1180,10 +1199,9 @@ def _run_ri_cis_gradient_core(
         r_sym,
         delta_s=delta_s,
         eri_3c_scf_raw=eri_3c_scf_raw,
+        gamma_3c_out=gamma_3c_cis,
+        gamma_2c_out=gamma_2c_cis,
     )
-    gamma_3c_cis += gamma_3c_r
-    gamma_2c_cis += gamma_2c_r
-    del gamma_3c_r, gamma_2c_r
 
     g_1e_cis = contract_1e_gradients(system, orb_basis, p_rel_ao, w_cis_ao)
     g_2e_cis = _contract_eri_3c_gradient_with_schwarz(
@@ -1977,6 +1995,10 @@ class CISForceTerm:
                     t_j = int(t_j_raw)
                     if t_j >= 0:
                         next_ref[r_i] = res.tracking_result.phase_signs[t_j] * cis_amps[t_j]
+                    else:
+                        row_norm = float(np.linalg.norm(next_ref[r_i]))
+                        if row_norm > 0.0 and math.isfinite(row_norm):
+                            next_ref[r_i] /= row_norm
                 next_ref.setflags(write=False)
                 self.reference_amplitudes = next_ref
 

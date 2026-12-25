@@ -410,11 +410,7 @@ def project_cis_amplitudes_across_geometries(
     s_oo = c_ot.T @ s_ao.T @ c_or
     s_vv = c_vt.T @ s_ao.T @ c_vr
 
-    proj = (
-        s_oo @ amps @ s_vv.T
-        if amps.ndim == 2
-        else np.einsum("ij,rja,ba->rib", s_oo, amps, s_vv)
-    )
+    proj = np.matmul(np.matmul(s_oo, amps), s_vv.T)
 
     if not np.all(np.isfinite(proj)):
         msg = "projected CIS amplitudes contain non-finite values"
