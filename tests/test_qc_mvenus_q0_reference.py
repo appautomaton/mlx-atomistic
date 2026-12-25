@@ -60,6 +60,9 @@ def _write_sources(record: dict[str, Any], folder: Path) -> tuple[Path, Path]:
 
 def test_record_describes_the_capped_phenolate(record: dict[str, Any]) -> None:
     q0.validate_record(record)
+    # Pins every coordinate. The test on the real 7PNN files shows that they give this record.
+    pinned = "41a29ab7a647e2d80ceeb152e54528054c6f2641d2fa256401d42ee73ec00322"
+    assert record["record_sha256"] == pinned
     atoms = record["atoms"]
     names = [atom.get("pdb_name") for atom in atoms]
     positions = np.array([atom["position_angstrom"] for atom in atoms])
@@ -151,6 +154,26 @@ def test_no_solver_starts_after_a_failed_setup_check(
     assert calls == [False]
 
 
+def test_comparison_reports_disagreement(
+    record: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = q0.mlx_values(record, solve=False)
+    solved = {"converged": True, "total_energy": -1.0, "occupied_energies": [-0.5, -0.4]}
+    monkeypatch.setattr(q0, "mlx_values", lambda _, solve: {**values, **solved})
+
+    def run(**changes: Any) -> dict[str, Any]:
+        monkeypatch.setattr(q0, "run_pyscf", lambda _, solve: {**values, **solved, **changes})
+        return q0.compare(record, solve=True)
+
+    assert run()["within_tolerance"]
+    assert not run(total_energy=-1.0 + 2e-8)["within_tolerance"]
+    assert not run(occupied_energies=[-0.5, -0.4 + 2e-6])["within_tolerance"]
+    with pytest.raises(ValueError, match="nuclear repulsion differs"):
+        run(nuclear_repulsion=values["nuclear_repulsion"] + 1e-8)
+    with pytest.raises(RuntimeError, match="PySCF RHF did not converge"):
+        run(converged=False)
+
+
 @pytest.mark.data
 def test_real_7pnn_files_give_the_committed_record(record: dict[str, Any]) -> None:
     folder = Path(
@@ -184,6 +207,6 @@ def test_comparison_route_solves_water_in_both_codes(record: dict[str, Any]) -> 
         ],
         "cuts": [],
     }
-    report = q0.compare(q0.seal_record(water), solve=True, tol=1e-8)
+    report = q0.compare(q0.seal_record(water), solve=True)
     assert report["within_tolerance"], report
     assert len(report["pyscf"]["occupied_energies"]) == 5

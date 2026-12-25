@@ -7,9 +7,11 @@ basis counts and the nuclear repulsion in both codes. Only ``--solve`` runs the 
 calculations, in vacuum with density-fitted RHF/def2-SVP. PySCF runs in the external
 reference environment through ``scripts/run_ref.py``.
 
-The heavy atoms and hydrogens are deposited coordinates. The deposited model has a phenol. This
-script removes its hydrogen to model the phenolate, and relaxes nothing, so the geometry serves
-to compare codes and does not predict properties of the protein.
+The 29 residue atoms are deposited coordinates, with hydrogens that the refinement placed at
+ideal bond lengths. The deposited model has a phenol. This script removes its hydrogen to model
+the phenolate and relaxes nothing. The link hydrogens turn the two amide ends into an amine and
+an aldehyde. The structure serves to compare codes and does not predict properties of the
+protein.
 
 Examples:
     python scripts/prepare_mvenus_q0_reference.py prepare \
@@ -43,6 +45,10 @@ PHENOL_HYDROGEN = "HOH"
 CLEAN_NAMES = {"N1": "N", "C3": "C", "O3": "O", "HA1": "HA11"}
 # PySCF has another Bohr radius built in, so both codes receive positions in Bohr.
 BOHR_TO_ANGSTROM = 0.529177210903
+# Largest accepted RHF differences in Hartree. Water and other small molecules agree within 1e-12
+# in the total energy and 1e-7 in the orbital energies, which depend more on SCF convergence.
+TOTAL_ENERGY_TOL = 1e-8
+ORBITAL_ENERGY_TOL = 1e-6
 Q0_COUNTS = {"n_atoms": 31, "n_electrons": 136, "n_ao": 326}
 METHOD = {
     "reference": "rhf",
@@ -172,8 +178,7 @@ def prepare_record(deposited: Path, clean: Path, *, check_source: bool = True) -
     row_of = {index: row for row, (index, _, _) in enumerate(frame)}
     bonds = [(row_of[i], row_of[j]) for i, j in structure.bonds if i in row_of and j in row_of]
     q0_rows = tuple(row for row, (_, res, _) in enumerate(frame) if res.key == CHROMOPHORE)
-    # Zero charges, because Q0 has no embedding. Charges of the MD system belong to another
-    # geometry.
+    # Zero charges, because Q0 has no embedding. The MD charges go with minimized coordinates.
     (region,) = extract_nested_qm_regions(
         np.array([atom.position for _, _, atom in frame]),
         [atom.element for _, _, atom in frame],
@@ -236,6 +241,7 @@ def prepare_record(deposited: Path, clean: Path, *, check_source: bool = True) -
             "evidence": {
                 "coordinates of deposited atoms": "source",
                 "link hydrogens": "project-derived, fixed distance along the cut bond",
+                "boundary groups": "CA1-NH2 and CA3-CHO in place of the two peptide bonds",
                 "phenolate": "project-derived hypothesis, the deposited model has a phenol",
                 "geometry": "not relaxed after the phenol hydrogen was removed",
             },
@@ -262,7 +268,11 @@ def prepare_record(deposited: Path, clean: Path, *, check_source: bool = True) -
 
 
 def validate_record(record: dict[str, Any]) -> None:
-    """Refuse an edited record, or one whose atoms, electrons or link hydrogens do not fit."""
+    """Check the checksum, method, units, atom count and link hydrogens of a record.
+
+    The checksum finds accidental edits. It does not prove that the record came from 7PNN, which
+    only ``prepare`` can show.
+    """
 
     if record.get("schema") != SCHEMA:
         msg = f"unsupported schema {record.get('schema')!r}"
@@ -391,11 +401,13 @@ def _require_matching_setup(
         raise ValueError(msg)
 
 
-def compare(record: dict[str, Any], *, solve: bool = False, tol: float = 1e-6) -> dict[str, Any]:
+def compare(
+    record: dict[str, Any], *, solve: bool = False, tol: float = TOTAL_ENERGY_TOL
+) -> dict[str, Any]:
     """Compare both codes. The SCF runs only with ``solve`` and after the setup checks passed.
 
-    ``tol`` is the largest accepted difference in Hartree of the total energy and of each
-    occupied orbital energy.
+    ``tol`` is the largest accepted difference of the total energies in Hartree. Occupied orbital
+    energies must agree within ``ORBITAL_ENERGY_TOL``.
     """
 
     validate_record(record)
@@ -418,9 +430,10 @@ def compare(record: dict[str, Any], *, solve: bool = False, tol: float = 1e-6) -
         report["total_energy_error"] = abs(ours["total_energy"] - reference["total_energy"])
         report["occupied_energy_error"] = float(np.max(np.abs(occupied)))
         report["within_tolerance"] = (
-            max(report["total_energy_error"], report["occupied_energy_error"]) <= tol
+            report["total_energy_error"] <= tol
+            and report["occupied_energy_error"] <= ORBITAL_ENERGY_TOL
         )
-        report["tolerance"] = tol
+        report["tolerances"] = {"total_energy": tol, "occupied_energies": ORBITAL_ENERGY_TOL}
     return {**report, "mlx_atomistic": ours, "pyscf": reference}
 
 
@@ -436,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("compare", help="check the setup in both codes")
     check.add_argument("--structure", type=Path, default=DEFAULT_RECORD)
     check.add_argument("--solve", action="store_true", help="also run both SCF calculations")
-    check.add_argument("--tol", type=float, default=1e-6, help="energy tolerance in Hartree")
+    check.add_argument("--tol", type=float, default=TOTAL_ENERGY_TOL, help="total energy, Hartree")
     worker = commands.add_parser("pyscf-worker", help="internal, reads a record from stdin")
     worker.add_argument("--solve", action="store_true")
     args = parser.parse_args(argv)

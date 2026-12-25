@@ -1,7 +1,7 @@
 {
   "schema": "mvenus-q0-structure-v1",
   "source": {"pdb_id": "7PNN", "residue": "CR2 A66", "deposited_sha256": "af9dade8086004ba671d958612b94963cd27c1749a9e81d185350d00ed486fbf", "clean_sha256": "d9fd30fd880a170a8cba7fa36efd0e9beed2f943a5149cdf8685b30bbe61062e"},
-  "evidence": {"coordinates of deposited atoms": "source", "link hydrogens": "project-derived, fixed distance along the cut bond", "phenolate": "project-derived hypothesis, the deposited model has a phenol", "geometry": "not relaxed after the phenol hydrogen was removed"},
+  "evidence": {"coordinates of deposited atoms": "source", "link hydrogens": "project-derived, fixed distance along the cut bond", "boundary groups": "CA1-NH2 and CA3-CHO in place of the two peptide bonds", "phenolate": "project-derived hypothesis, the deposited model has a phenol", "geometry": "not relaxed after the phenol hydrogen was removed"},
   "removed_hydrogen": {"pdb_name": "HOH", "pdb_serial": 1009, "position_angstrom": [24.217, 36.472, 4.381]},
   "charge": -1,
   "spin": 0,
@@ -46,5 +46,5 @@
     {"q0_atom": 0, "link_atom": 29, "host": "LEU A65 C", "host_serial": 963, "host_position_angstrom": [21.951, 31.209, 14.02], "link_distance_angstrom": 1.01},
     {"q0_atom": 9, "link_atom": 30, "host": "LEU A67 N", "host_serial": 1010, "host_position_angstrom": [20.022, 27.961, 10.553], "link_distance_angstrom": 1.09}
   ],
-  "record_sha256": "841c78f79586db73b768366670d2563f2cff6b0e96752ee95a5a7b4da72bfafb"
+  "record_sha256": "41a29ab7a647e2d80ceeb152e54528054c6f2641d2fa256401d42ee73ec00322"
 }
