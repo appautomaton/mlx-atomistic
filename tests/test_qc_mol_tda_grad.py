@@ -12,6 +12,7 @@ import pytest
 
 import mlx_atomistic.qc.mol_tda_grad as mol_tda_grad
 from mlx_atomistic.core import Cell
+from mlx_atomistic.qc._gto_kernels import compute_overlap_matrix
 from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.excited_grad import run_ri_cis_gradient
@@ -252,8 +253,10 @@ def test_hf_parity_with_ri_cis_gradient(h2o_sto3g_fd_bundles):
             grid=grid0,
             integrals=ints0,
             backend="cpu",
-            grid_backend="cpu",
+            # HF has no grid work, so this request must not be reported as executed.
+            grid_backend="mlx_fp32",
         )
+        assert tda_res.grid_backend_used == "cpu"
         assert ri_tda_gradient is run_ri_tda_gradient
         assert tda_res.functional == "hf"
         assert tda_res.cpks_converged
@@ -361,7 +364,11 @@ def test_dft_nuclear_gradient_fd_parity(functional, h2o_sto3g_fd_bundles):
 
 
 def test_cam_b3lyp_631gs_frozen_core_fd_parity():
-    """Verify CAM-B3LYP H2O / 6-31G* with n_frozen=1 matches central FD for S1 and T1."""
+    """Verify CAM-B3LYP H2O / 6-31G* with n_frozen=2 matches central FD for S1 and T1.
+
+    Freezing the O 2s orbital makes the frozen-active density about 2.6e-5
+    Hartree/bohr of the gradient. With only O 1s frozen it is 7e-7, too small to test.
+    """
 
     spec = resolve_functional("cam-b3lyp")
     cfg = _tight_rks_config("cam-b3lyp")
@@ -413,7 +420,7 @@ def test_cam_b3lyp_631gs_frozen_core_fd_parity():
             functional="cam-b3lyp",
             spin_state=spin,
             state_index=1,
-            n_frozen=1,
+            n_frozen=2,
             aux_basis=aux0,
             grid=grid0,
             rks_result=rks0,
@@ -423,7 +430,7 @@ def test_cam_b3lyp_631gs_frozen_core_fd_parity():
             grid_backend="cpu",
         )
         assert res.cpks_converged
-        assert res.n_frozen == 1
+        assert res.n_frozen == 2
         assert float(np.max(np.abs(np.sum(res.gradient, axis=0)))) <= 1e-12
 
         for u, bp, rks_p, bm, rks_m in disp_dirs:
@@ -436,7 +443,7 @@ def test_cam_b3lyp_631gs_frozen_core_fd_parity():
                 grid=bp[4],
                 n_roots=2,
                 spin_state=spin,
-                n_frozen=1,
+                n_frozen=2,
                 tol=1e-11,
                 ao_cache=bp[5],
             )
@@ -449,7 +456,7 @@ def test_cam_b3lyp_631gs_frozen_core_fd_parity():
                 grid=bm[4],
                 n_roots=2,
                 spin_state=spin,
-                n_frozen=1,
+                n_frozen=2,
                 tol=1e-11,
                 ao_cache=bm[5],
             )
@@ -671,8 +678,9 @@ def test_tda_force_term_state_tracking_orbital_flip_and_energy_consistency():
     for bad_ref, pattern in (
         (replace(tda_s, functional="cam-b3lyp"), "functional"),
         (replace(tda_s, ground_energy=tda_s.ground_energy + 1e-6), "ground_energy"),
+        (replace(tda_s, converged=False), "converged TDDFTResult"),
     ):
-        with pytest.raises(ValueError, match=rf"initial_reference_amplitudes\.{pattern}"):
+        with pytest.raises(ValueError, match=rf"initial_reference_amplitudes.*{pattern}"):
             TDAForceTerm(
                 _H2O_SYMBOLS,
                 "sto-3g",
@@ -729,12 +737,15 @@ def test_tda_force_term_state_tracking_orbital_flip_and_energy_consistency():
             initial_reference_positions=pos_ang,
         )
 
-    # Flip an occupied MO column sign AND global excited-state phase sign on reference.
+    # Swap the two highest occupied reference MOs, flip one of them, and flip the state phase.
+    # S1 is HOMO to LUMO, so its amplitudes are unreadable without orbital transport.
     mo_flipped = np.array(rks0.mo_coefficients, dtype=np.float64, copy=True)
-    mo_flipped[:, 2] *= -1.0
+    mo_flipped[:, [3, 4]] = mo_flipped[:, [4, 3]]
+    mo_flipped[:, 3] *= -1.0
     rks_flipped = replace(rks0, mo_coefficients=mo_flipped)
     amps_flipped = np.array(tda_s.amplitudes, dtype=np.float64, copy=True)
-    amps_flipped[:, 2, :] *= -1.0
+    amps_flipped[:, [3, 4], :] = amps_flipped[:, [4, 3], :]
+    amps_flipped[:, 3, :] *= -1.0
     amps_flipped[0] *= -1.0
 
     ft = TDAForceTerm(
@@ -815,6 +826,11 @@ def test_tda_force_term_follows_target_across_root_crossing():
         assert term.last_result is not None
         assert term.last_result.state_index == expected_root
 
+    # Repeating a geometry gives unit overlap only if the last step updated the reference.
+    term.energy_forces(mx.array(pos, dtype=mx.float64))
+    assert term.last_tracking is not None
+    assert float(term.last_tracking.assigned_overlaps[1]) > 1.0 - 1e-9
+
     fixed = run_ri_tda_gradient(
         _make_h2o(pos),
         "sto-3g",
@@ -878,6 +894,201 @@ def test_cpks_iteration_cap_bounds_gmres_fallback(h2o_sto3g_fd_bundles):
     )
     with pytest.raises(RuntimeError, match="did not converge"):
         term.energy_forces(mx.array(_H2O_POS_BOHR, dtype=mx.float64))
+
+
+def test_supplied_rks_result_must_satisfy_current_fock(h2o_sto3g_fd_bundles):
+    """Verify results from another quadrature or with edited orbital energies are rejected."""
+
+    sys0, orb0, aux0, ints0, _, _, _ = h2o_sto3g_fd_bundles[0]
+    # Two quadratures with the same level and point count.
+    grid_a, grid_b = (
+        build_molecular_grid(
+            sys0,
+            level="coarse",
+            n_radial=n_radial,
+            angular_degree=degree,
+            prune=False,
+            weight_cutoff=0.0,
+        )
+        for n_radial, degree in ((25, 7), (16, 9))
+    )
+    assert grid_a.n_grid == grid_b.n_grid
+    options = {
+        "functional": "lda",
+        "aux_basis": aux0,
+        "integrals": ints0,
+        "backend": "cpu",
+        "grid_backend": "cpu",
+    }
+    # Default SCF thresholds must pass.
+    config = RKSConfig(functional="lda", grid_level="coarse", backend="cpu")
+    rks_a = run_rks(ints0, orb0, grid_a, functional="lda", config=config)
+    assert run_ri_tda_gradient(sys0, orb0, grid=grid_a, rks_result=rks_a, **options).cpks_converged
+
+    shifted = rks_a.orbital_energies + 1e-3 * np.arange(rks_a.n_mo)
+    for grid, result in ((grid_b, rks_a), (grid_a, replace(rks_a, orbital_energies=shifted))):
+        with pytest.raises(ValueError, match="max Fock residual"):
+            run_ri_tda_gradient(sys0, orb0, grid=grid, rks_result=result, **options)
+
+
+def test_supplied_tda_result_accuracy_near_crossing():
+    """Verify near-crossing solver output is accepted and inaccurate roots are rejected."""
+
+    # Roots 2 and 3 are 7e-4 Hartree apart here.
+    system = _make_h2o(_H2O_POS_BOHR + 0.02 * _H2O_DIRECTIONS[0])
+    orb = load_basis(system, "sto-3g")
+    aux = load_basis(system, default_aux_basis("sto-3g", role="jkfit"))
+    ints = build_ri_integrals(system, orb, aux_basis=aux)
+    grid = build_molecular_grid(system, level="coarse")
+    rks = run_rks(ints, orb, grid, functional="lda", config=_tight_rks_config("lda"))
+    tda = run_ri_tda(rks, ints, system=system, basis=orb, grid=grid, n_roots=4)
+    gap = float(tda.excitation_energies[2] - tda.excitation_energies[1])
+    assert gap < 1e-3
+
+    def gradient(result, state_index=2):
+        return run_ri_tda_gradient(
+            system,
+            orb,
+            functional="lda",
+            state_index=state_index,
+            aux_basis=aux,
+            grid=grid,
+            integrals=ints,
+            rks_result=rks,
+            tda_result=result,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+
+    assert gradient(tda).cpks_converged
+
+    def rotated(first, second, angle):
+        amps = np.array(tda.amplitudes)
+        cos, sin = np.cos(angle), np.sin(angle)
+        amps[first], amps[second] = (
+            cos * tda.amplitudes[first] + sin * tda.amplitudes[second],
+            cos * tda.amplitudes[second] - sin * tda.amplitudes[first],
+        )
+        return replace(tda, amplitudes=amps, x_amplitudes=amps)
+
+    def without(result, *roots):
+        keep = [k for k in range(result.excitation_energies.shape[0]) if k not in roots]
+        names = (
+            "excitation_energies",
+            "excitation_energies_ev",
+            "wavelengths_nm",
+            "amplitudes",
+            "x_amplitudes",
+            "y_amplitudes",
+            "transition_dipoles",
+            "oscillator_strengths",
+            "excited_total_energies",
+        )
+        return replace(result, **{name: getattr(result, name)[keep] for name in names})
+
+    energies = tda.excitation_energies + 5e-5
+    inaccurate = "not an accurate eigenpair"
+    for bad, pattern in (
+        # This rotation leaves a residual of only 7e-6 Hartree.
+        (rotated(1, 2, 0.01), inaccurate),
+        # The mixed-in root is not part of the result, and the energy error is only 6e-7 Hartree.
+        (without(rotated(1, 3, 0.002), 3), inaccurate),
+        (replace(tda, excitation_energies=energies), inaccurate),
+        (without(tda, 0), "missing a root below"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            gradient(bad)
+
+
+def test_reference_phase_sets_state_phase(h2o_sto3g_fd_bundles):
+    """Verify amplitudes and transition dipole follow the sign of the reference state."""
+
+    sys0, orb0, aux0, ints0, grid0, _, _ = h2o_sto3g_fd_bundles[0]
+    options = {
+        "functional": "lda",
+        "aux_basis": aux0,
+        "grid": grid0,
+        "integrals": ints0,
+        "backend": "cpu",
+        "grid_backend": "cpu",
+    }
+    base = run_ri_tda_gradient(sys0, orb0, **options)
+    assert base.state_amplitudes is not None
+    for sign in (1.0, -1.0):
+        res = run_ri_tda_gradient(
+            sys0, orb0, reference_amplitudes=sign * base.state_amplitudes, **options
+        )
+        np.testing.assert_allclose(res.state_amplitudes, sign * base.state_amplitudes, atol=1e-10)
+        np.testing.assert_allclose(res.transition_dipole, sign * base.transition_dipole, atol=1e-10)
+        np.testing.assert_allclose(res.gradient, base.gradient, atol=1e-10)
+
+
+def test_dropped_ao_subspace_gradient_fd_parity():
+    """Verify the gradient matches central FD when the SCF drops an AO combination."""
+
+    overlap_evals = np.linalg.eigvalsh(compute_overlap_matrix(load_basis(_make_h2o(), "sto-3g")))
+    config = replace(
+        _tight_rks_config("pbe"), lindep_ao=float(np.sqrt(overlap_evals[0] * overlap_evals[1]))
+    )
+
+    def evaluate(pos):
+        system = _make_h2o(pos)
+        return run_ri_tda_gradient(
+            system,
+            "sto-3g",
+            functional="pbe",
+            grid=_make_fast_grid(system),
+            rks_config=config,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+
+    direction = _H2O_DIRECTIONS[1]
+    res = evaluate(_H2O_POS_BOHR)
+    assert res.state_amplitudes is not None
+    assert res.state_amplitudes.shape == (5, 1)
+    plus = evaluate(_H2O_POS_BOHR + _FD_STEP_BOHR * direction).total_energy
+    minus = evaluate(_H2O_POS_BOHR - _FD_STEP_BOHR * direction).total_energy
+    fd_val = (plus - minus) / (2.0 * _FD_STEP_BOHR)
+    assert abs(float(np.sum(res.gradient * direction)) - fd_val) <= 1e-6
+
+
+def test_gpu_blocks_use_only_fp32_gemm_helpers():
+    """Verify Metal blocks avoid every product that can reach the reduced-precision path."""
+
+    forbidden = {"matmul", "tensordot", "einsum", "inner", "addmm"}
+
+    def is_gpu_block(node):
+        if isinstance(node, ast.FunctionDef):
+            return "metal" in node.name
+        return isinstance(node, ast.With) and any(
+            ast.unparse(item.context_expr) == "mx.stream(mx.gpu)" for item in node.items
+        )
+
+    tree = ast.parse(inspect.getsource(mol_tda_grad))
+    blocks = [node for node in ast.walk(tree) if is_gpu_block(node)]
+    assert len(blocks) >= 5
+    for node in (inner for block in blocks for inner in ast.walk(block)):
+        assert not isinstance(node, ast.MatMult), "matrix operator @ inside a Metal block"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and ast.unparse(node.value) == "mx":
+            assert node.attr not in forbidden, f"mx.{node.attr} at line {node.lineno}"
+
+
+def test_metal_cache_guard_restores_limit_after_exception(monkeypatch):
+    """Verify the cache limit is restored when guarded Metal work raises."""
+
+    limits = [123]
+
+    def set_cache_limit(limit):
+        limits.append(limit)
+        return limits[-2]
+
+    monkeypatch.setattr(mol_tda_grad.mx, "set_cache_limit", set_cache_limit)
+    with pytest.raises(RuntimeError, match="boom"), mol_tda_grad._metal_cache_guard(456):
+        assert limits[-1] == 456
+        raise RuntimeError("boom")
+    assert limits == [123, 456, 123]
 
 
 def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
@@ -989,13 +1200,13 @@ def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
             integrals=ints0,
         )
 
-    # Supplied results from another functional or SCF solution, or without unit norm, rejected.
+    # Supplied results from another functional or SCF solution, or not orthonormal, rejected.
     for bad_tda, pattern in (
         (replace(tda_pbe, functional="blyp"), "functional"),
         (replace(tda_pbe, ground_energy=tda_pbe.ground_energy + 1e-6), "ground_energy"),
-        (replace(tda_pbe, amplitudes=2.0 * tda_pbe.amplitudes), "unit norm"),
-        (replace(tda_pbe, amplitudes=tda_pbe.amplitudes / np.sqrt(2.0)), "unit norm"),
-        (replace(tda_pbe, amplitudes=0.0 * tda_pbe.amplitudes), "unit norm"),
+        (replace(tda_pbe, amplitudes=2.0 * tda_pbe.amplitudes), "orthonormal"),
+        (replace(tda_pbe, amplitudes=tda_pbe.amplitudes / np.sqrt(2.0)), "orthonormal"),
+        (replace(tda_pbe, amplitudes=0.0 * tda_pbe.amplitudes), "orthonormal"),
     ):
         with pytest.raises(ValueError, match=pattern):
             run_ri_tda_gradient(
@@ -1034,6 +1245,18 @@ def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
             rks_result=rks_pbe,
             tda_result=tda_pbe,
             reference_amplitudes=replace(tda_pbe, functional="lda"),
+            integrals=ints0,
+        )
+    with pytest.raises(ValueError, match="reference_amplitudes must be a converged"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=tda_pbe,
+            reference_amplitudes=replace(tda_pbe, converged=False),
             integrals=ints0,
         )
 
@@ -1092,17 +1315,6 @@ def test_metal_fp32_cam_b3lyp_parity_and_gemm_route(monkeypatch):
 
     if not mx.metal.is_available():
         pytest.skip("Metal GPU not available")
-
-    # Confirm zero raw mx.matmul calls in mol_tda_grad source AST.
-    tree = ast.parse(inspect.getsource(mol_tda_grad))
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and node.attr == "matmul"
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "mx"
-        ):
-            raise AssertionError("raw mx.matmul found in mol_tda_grad.py")
 
     sys0 = _make_h2o()
     grid0 = _make_fast_grid(sys0)
@@ -1222,3 +1434,75 @@ def test_auto_backend_metal_route_matches_cpu(monkeypatch, basis_name, ri_backen
     assert abs(res_auto.total_energy - res_cpu.total_energy) <= 5e-5
     max_diff = float(np.max(np.abs(res_auto.forces - res_cpu.forces)))
     assert max_diff <= 5e-5, f"auto Metal force diff vs CPU FP64: {max_diff:.3e} Ha/bohr"
+
+
+@pytest.mark.gpu
+def test_supplied_fp32_results_are_accepted():
+    """Verify FP32 RKS and TDA results pass the supplied-result checks on both routes."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    system = MolecularSystem.from_positions(
+        ("C", "O", "H", "H"),
+        [[0.02, -0.01, 0.0], [0.03, 0.04, 2.28], [0.05, 1.77, -1.10], [-0.04, -1.80, -1.06]],
+        unit="bohr",
+    )
+    orb = load_basis(system, "def2-svp")
+    aux = load_basis(system, default_aux_basis("def2-svp", role="jkfit"))
+    ints = build_ri_integrals(system, orb, aux_basis=aux)
+    grid = build_molecular_grid(system, level="coarse", n_radial=20, angular_degree=13)
+    spec = resolve_functional("cam-b3lyp")
+    b_lr = build_ri_b_lr_tensor(orb, aux, spec.range_sep_omega_bohr_inv)
+    rks = run_rks(
+        ints,
+        orb,
+        grid,
+        functional=spec,
+        b_tensor_lr=b_lr,
+        config=RKSConfig(
+            functional=spec,
+            grid_level="coarse",
+            backend="mlx_fp32",
+            grid_backend="mlx_fp32",
+            energy_tol=1e-6,
+            density_tol=1e-5,
+            grad_tol=1e-5,
+        ),
+    )
+    tda = run_ri_tda(
+        rks,
+        ints,
+        system=system,
+        basis=orb,
+        b_lr_tensor=b_lr,
+        aux_basis=aux,
+        grid=grid,
+        n_roots=4,
+        functional=spec,
+        backend="mlx_fp32",
+        grid_backend="mlx_fp32",
+    )
+    assert rks.backend_used == tda.backend_used == tda.grid_backend_used == "mlx_fp32"
+
+    options = {
+        "functional": spec,
+        "aux_basis": aux,
+        "grid": grid,
+        "integrals": ints,
+        "b_tensor_lr": b_lr,
+    }
+    reference = run_ri_tda_gradient(system, orb, backend="cpu", grid_backend="cpu", **options)
+    for route in ("cpu", "mlx_fp32"):
+        res = run_ri_tda_gradient(
+            system,
+            orb,
+            rks_result=rks,
+            tda_result=tda,
+            backend=route,
+            grid_backend=route,
+            **options,
+        )
+        assert res.backend_used == res.grid_backend_used == route
+        max_diff = float(np.max(np.abs(res.forces - reference.forces)))
+        assert max_diff <= 5e-5, f"{route} force diff vs CPU FP64: {max_diff:.3e} Ha/bohr"
