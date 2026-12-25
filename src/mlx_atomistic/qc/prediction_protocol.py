@@ -21,6 +21,11 @@ from there. It does not cover:
   frozen evaluation.
 - When the held-out data became known. Freeze before that, and keep the
   fingerprint somewhere with an independent date.
+
+To evaluate in a later session, pickle the frozen record together with its
+`ProtocolInputs`. Loading validates both again, and the evaluation checks them
+against each other. Only load pickle files you trust, because loading one can run
+code.
 """
 
 from __future__ import annotations
@@ -106,34 +111,33 @@ _COMPONENT_NAMES: tuple[str, ...] = (
     "evaluation",
 )
 
+# Every field except the on/off switch, so a new rate needs a provenance entry too.
 _PHOTOPHYSICAL_RATE_FLOAT_FIELDS: frozenset[str] = frozenset(
-    {
-        "k_r",
-        "k_ic",
-        "k_isc",
-        "k_t1_decay",
-        "k_tn_ic",
-        "k_risc",
-        "sigma_s0_s1_cm2",
-        "sigma_t1_tn_cm2",
-        "primary_wavelength_nm",
-        "secondary_wavelength_nm",
-        "k_tn_to_s0",
-        "k_s1_to_d",
-        "k_t1_to_d",
-        "k_d_decay",
-        "sigma_d_to_s0_cm2",
-        "sigma_d_to_s1_cm2",
-    }
+    f.name for f in fields(PhotophysicalRates) if f.name != "include_second_dark"
 )
 
 _HOLDOUT_LEAKAGE_REL_TOL: float = 1e-9
 _GATE_WIDTH_REL_TOL: float = 1e-9
+_MM_NET_CHARGE_ABS_TOL: float = 1e-6
 _INT64_MAX: int = int(np.iinfo(np.int64).max)
 
 
 class ProtocolInvalidatedError(RuntimeError):
     """Raised when a frozen prediction protocol is tampered, leaked, or unverified."""
+
+
+def _rebuild_record(cls: type, values: dict[str, object]) -> object:
+    """Rebuild a pickled or copied record through its validating constructor."""
+
+    return cls(**values)
+
+
+def _reduce_record(self: object) -> tuple[object, ...]:
+    """Implement ``__reduce__`` for records with read-only mappings, which cannot be pickled."""
+
+    values = {f.name: getattr(self, f.name) for f in fields(self)}  # type: ignore[arg-type]
+    plain = {k: dict(v) if isinstance(v, MappingProxyType) else v for k, v in values.items()}
+    return _rebuild_record, (type(self), plain)
 
 
 def _canonical_float(value: float) -> float:
@@ -582,7 +586,9 @@ class ProtocolInputs:
             wavelengths must match the two above.
         rate_parameters: Tuple of uniquely named `RateParameterEntry` records.
             Every nonzero rate and cross section in ``rates`` needs an entry
-            with the same name and value.
+            with the same name and value. Entries with other names are kept as
+            notes, so a misspelled name is only reported when the real rate is
+            nonzero.
         holdout_settings: `HoldoutSettings` of the held-out evaluation.
         error_budgets: Immutable mapping of budget names to strictly positive
             tolerances.
@@ -611,6 +617,8 @@ class ProtocolInputs:
     rate_parameters: tuple[RateParameterEntry, ...]
     holdout_settings: HoldoutSettings
     error_budgets: Mapping[str, float]
+
+    __reduce__ = _reduce_record
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -656,6 +664,13 @@ class ProtocolInputs:
             msg = (
                 f"mm_field rows ({self.mm_field.n_charges}) must match "
                 f"selected_mm_indices length ({len(mm_indices)})"
+            )
+            raise ValueError(msg)
+        field_charge = math.fsum(self.mm_field.charges)
+        if abs(field_charge - self.mm_net_charge) > _MM_NET_CHARGE_ABS_TOL:
+            msg = (
+                f"mm_net_charge ({self.mm_net_charge:g}) must match the sum of the "
+                f"mm_field charges ({field_charge:g})"
             )
             raise ValueError(msg)
         for name, low in (("qm_charge", -_INT64_MAX), ("qm_spin", 0)):
@@ -1120,6 +1135,8 @@ class FrozenPredictionProtocol:
     assumed_or_fitted_parameters: tuple[str, ...]
     evaluation_sha256: str | None = None
 
+    __reduce__ = _reduce_record
+
     def __post_init__(self) -> None:
         object.__setattr__(
             self,
@@ -1217,6 +1234,42 @@ class ProtocolIntegrityReport:
     observed_fingerprint: str
     component_matches: Mapping[str, bool]
 
+    __reduce__ = _reduce_record
+
+    def __post_init__(self) -> None:
+        matches = MappingProxyType(dict(self.component_matches))
+        object.__setattr__(self, "component_matches", matches)
+
+
+def _require_gradable_holdout(inputs: ProtocolInputs) -> None:
+    """Reject inputs whose held-out evaluation could never be graded."""
+
+    settings = inputs.holdout_settings
+    if inputs.min_state_overlap < settings.min_state_overlap_threshold:
+        msg = (
+            f"Unverified state assignment: min_state_overlap "
+            f"({inputs.min_state_overlap:.6f}) is below required threshold "
+            f"({settings.min_state_overlap_threshold:.6f})"
+        )
+        raise ProtocolInvalidatedError(msg)
+
+    if "oadf_holdout_rel_rate" not in inputs.error_budgets:
+        msg = (
+            "Protocol error_budgets must include 'oadf_holdout_rel_rate' "
+            "for OADF holdout grading"
+        )
+        raise ProtocolInvalidatedError(msg)
+
+    holdout_i2 = settings.holdout_secondary_intensity_w_cm2
+    for cal_i2 in inputs.calibration_secondary_intensities_w_cm2:
+        if _rates_match(holdout_i2, cal_i2):
+            msg = (
+                f"Calibration-into-holdout leakage detected: holdout intensity "
+                f"{holdout_i2:g} W/cm^2 matches calibration intensity "
+                f"{cal_i2:g} W/cm^2 within 1e-9 relative tolerance"
+            )
+            raise ProtocolInvalidatedError(msg)
+
 
 def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtocol:
     """Freeze `ProtocolInputs` into a tamper-evident cryptographic protocol record.
@@ -1224,6 +1277,11 @@ def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtoc
     Computes deterministic per-component SHA-256 digests and a master
     ``protocol_fingerprint`` over canonical length-prefixed UTF-8 and IEEE-754
     little-endian ``<f8`` and ``<i8`` byte representations.
+
+    Protocols that could never be graded are rejected here, while they can still be
+    corrected without losing the blind test. Whether every simulated trace resolves
+    is only known after a simulation, so run `evaluate_frozen_oadf_holdout` once
+    without an observation right after freezing.
 
     Args:
         inputs: Validated `ProtocolInputs`. Every field is covered.
@@ -1235,11 +1293,16 @@ def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtoc
 
     Raises:
         ValueError: If ``inputs`` is not a `ProtocolInputs` instance.
+        ProtocolInvalidatedError: If state assignment overlap is below its threshold,
+            the held-out intensity matches a calibration intensity within ``1e-9``
+            relative tolerance, or ``error_budgets`` has no
+            ``"oadf_holdout_rel_rate"``.
     """
 
     if not isinstance(inputs, ProtocolInputs):
         msg = f"inputs must be a ProtocolInputs instance, got {type(inputs).__name__}"
         raise ValueError(msg)
+    _require_gradable_holdout(inputs)
     digests = _compute_component_digests(inputs)
     origins = {entry.name: entry.origin for entry in inputs.rate_parameters}
     assumed_or_fitted = tuple(
@@ -1283,7 +1346,8 @@ def verify_protocol_integrity(
 
     Raises:
         ValueError: If ``frozen`` or ``live_inputs`` has an invalid type.
-        ProtocolInvalidatedError: If ``frozen`` was made with format v1.
+        ProtocolInvalidatedError: If ``frozen`` has no evaluation digest, as in
+            format v1.
     """
 
     if not isinstance(frozen, FrozenPredictionProtocol):
@@ -1298,10 +1362,11 @@ def verify_protocol_integrity(
 
     if frozen.evaluation_sha256 is None:
         msg = (
-            f"Protocol {frozen.protocol_fingerprint[:12]} was frozen with format v1, which did "
-            "not record the MM field, QM charge and spin, complete rate model, holdout settings, "
-            "or software revision, so it cannot be verified. Freeze the protocol again before "
-            "the held-out data are known. If they are already known, the new freeze is not blind."
+            f"Protocol {frozen.protocol_fingerprint[:12]} has no evaluation digest, as in format "
+            "v1. That format did not record the MM field, QM charge and spin, complete rate "
+            "model, holdout settings, or software revision, so the record cannot be verified. "
+            "Freeze the protocol again before the held-out data are known. If they are already "
+            "known, the new freeze is not blind."
         )
         raise ProtocolInvalidatedError(msg)
 
@@ -1347,7 +1412,7 @@ def verify_protocol_integrity(
         changed_components=tuple(changed),
         expected_fingerprint=frozen.protocol_fingerprint,
         observed_fingerprint=live_digests["master"],
-        component_matches=MappingProxyType(matches),
+        component_matches=matches,
     )
 
 
@@ -1486,8 +1551,8 @@ def evaluate_frozen_oadf_holdout(
         held-out prediction, confidence interval, errors, and budget grade.
 
     Raises:
-        ProtocolInvalidatedError: If protocol integrity fails, the frozen record uses
-            format v1, state assignment overlap is below the frozen threshold, the
+        ProtocolInvalidatedError: If protocol integrity fails, the frozen record has
+            no evaluation digest, state assignment overlap is below the frozen threshold, the
             held-out intensity matches a calibration intensity within ``1e-9``
             relative tolerance, or ``"oadf_holdout_rel_rate"`` is absent from
             ``frozen.error_budgets``.
@@ -1506,32 +1571,10 @@ def evaluate_frozen_oadf_holdout(
 
     rates = live_inputs.rates
     settings = live_inputs.holdout_settings
-    if live_inputs.min_state_overlap < settings.min_state_overlap_threshold:
-        msg = (
-            f"Unverified state assignment: min_state_overlap "
-            f"({live_inputs.min_state_overlap:.6f}) is below required threshold "
-            f"({settings.min_state_overlap_threshold:.6f})"
-        )
-        raise ProtocolInvalidatedError(msg)
-
-    if "oadf_holdout_rel_rate" not in frozen.error_budgets:
-        msg = (
-            "Frozen protocol error_budgets must include 'oadf_holdout_rel_rate' "
-            "for OADF holdout grading"
-        )
-        raise ProtocolInvalidatedError(msg)
+    _require_gradable_holdout(live_inputs)
     budget = float(frozen.error_budgets["oadf_holdout_rel_rate"])
-
     holdout_i2 = settings.holdout_secondary_intensity_w_cm2
     cal_intensities = live_inputs.calibration_secondary_intensities_w_cm2
-    for cal_i2 in cal_intensities:
-        if _rates_match(holdout_i2, cal_i2):
-            msg = (
-                f"Calibration-into-holdout leakage detected: holdout intensity "
-                f"{holdout_i2:g} W/cm^2 matches calibration intensity "
-                f"{cal_i2:g} W/cm^2 within 1e-9 relative tolerance"
-            )
-            raise ProtocolInvalidatedError(msg)
 
     obs_holdout: float | None = (
         None

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import math
+import pickle
+import struct
+import subprocess
+import sys
 from dataclasses import fields, replace
 
 import numpy as np
@@ -76,6 +81,13 @@ def _mvenus_h148s_rates() -> PhotophysicalRates:
         sigma_d_to_s0_cm2=4.0e-19,
         sigma_d_to_s1_cm2=1.0e-19,
     )
+
+
+def _all_nonzero_rates() -> PhotophysicalRates:
+    """Return a 5-state model where every rate is nonzero, including any added later."""
+
+    known = _mvenus_h148s_rates()
+    return replace(known, **{f.name: getattr(known, f.name) or 1.0 for f in fields(known)})
 
 
 def _default_oadf_gates() -> np.ndarray:
@@ -310,16 +322,12 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
             ),
         )
         with pytest.raises(ProtocolInvalidatedError, match="leakage"):
-            evaluate_frozen_oadf_holdout(freeze_prediction_protocol(leaked), leaked)
+            freeze_prediction_protocol(leaked)
 
     # Low-overlap unverified state assignment (e.g. unresolved T2 overlap 0.080) is rejected.
     unverified_inputs = replace(inputs, min_state_overlap=0.08)
-    frozen_unverified = freeze_prediction_protocol(unverified_inputs)
     with pytest.raises(ProtocolInvalidatedError, match="Unverified state assignment"):
-        evaluate_frozen_oadf_holdout(
-            frozen_unverified,
-            unverified_inputs,
-        )
+        freeze_prediction_protocol(unverified_inputs)
 
     # Wavelength drift between the protocol and its rate model is rejected.
     with pytest.raises(ValueError, match="wavelengths"):
@@ -327,12 +335,8 @@ def test_protocol_freeze_immutability_and_tamper_invalidation():
 
     # Missing required error budget is rejected.
     no_oadf_budget = replace(inputs, error_budgets={"stokes_shift_mev": 15.0})
-    frozen_no_budget = freeze_prediction_protocol(no_oadf_budget)
     with pytest.raises(ProtocolInvalidatedError, match="oadf_holdout_rel_rate"):
-        evaluate_frozen_oadf_holdout(
-            frozen_no_budget,
-            no_oadf_budget,
-        )
+        freeze_prediction_protocol(no_oadf_budget)
 
 
 def test_protocol_inputs_validation_rejects_unmatched_states_and_bad_gates():
@@ -1140,7 +1144,7 @@ def test_cross_section_precision_and_hardening_invariants():
 def test_every_protocol_field_changes_the_fingerprint():
     """Change each input in turn, and fail when a new field has no check here."""
 
-    rates = _mvenus_h148s_rates()
+    rates = _all_nonzero_rates()
     rate_names = [f.name for f in fields(PhotophysicalRates) if f.name != "include_second_dark"]
     settings = HoldoutSettings(
         holdout_secondary_intensity_w_cm2=500.0,
@@ -1265,8 +1269,16 @@ def test_undeclared_rates_mismatched_fields_and_v1_records_are_rejected():
     )
     with pytest.raises(ValueError, match="entry for nonzero PhotophysicalRates.k_isc"):
         replace(inputs, rate_parameters=renamed)
+    model = _all_nonzero_rates()
+    names = [f.name for f in fields(model) if f.name.startswith(("k_", "sigma_"))]
+    for missing in names:
+        declared = tuple(_rate_entry(model, name) for name in names if name != missing)
+        with pytest.raises(ValueError, match=f"entry for nonzero PhotophysicalRates.{missing}"):
+            replace(inputs, rates=model, rate_parameters=declared)
     with pytest.raises(ValueError, match="mm_field rows"):
         replace(inputs, selected_mm_indices=(0, 1))
+    with pytest.raises(ValueError, match="sum of the mm_field charges"):
+        replace(inputs, mm_net_charge=inputs.mm_net_charge + 1.0e-3)
     with pytest.raises(ValueError, match="must match calibration intensities"):
         replace(
             inputs,
@@ -1282,3 +1294,59 @@ def test_undeclared_rates_mismatched_fields_and_v1_records_are_rejected():
     for check in (verify_protocol_integrity, evaluate_frozen_oadf_holdout):
         with pytest.raises(ProtocolInvalidatedError, match="Freeze the protocol again before"):
             check(v1_record, inputs)
+
+
+def test_pickled_records_verify_in_another_process_and_reject_tampering():
+    """Carry a protocol to a later session, and catch edits made to the stored bytes."""
+
+    inputs = _sample_protocol_inputs()
+    frozen = freeze_prediction_protocol(inputs)
+
+    def edited(record: object, old: float, new: float) -> bytes:
+        """Return the pickled record with one stored array or scalar value replaced."""
+
+        data = pickle.dumps(record)
+        for order in ("<d", ">d"):
+            data = data.replace(struct.pack(order, old), struct.pack(order, new))
+        assert data != pickle.dumps(record)
+        return data
+
+    stored_inputs, stored_frozen = pickle.dumps(inputs), pickle.dumps(frozen)
+    cases = [
+        (stored_frozen, stored_inputs),
+        (stored_frozen, edited(inputs, 2.64561657, 2.64561658)),
+        (stored_frozen, edited(inputs, 500.0, 550.0)),
+        (edited(frozen, 0.05, 0.5), stored_inputs),
+    ]
+    child = (
+        "import pickle, sys\n"
+        "from mlx_atomistic.qc.prediction_protocol import verify_protocol_integrity\n"
+        "for pair in pickle.load(sys.stdin.buffer):\n"
+        "    report = verify_protocol_integrity(*map(pickle.loads, pair))\n"
+        "    print(report.valid, *report.changed_components)\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child], input=pickle.dumps(cases), capture_output=True, check=True
+    )
+    assert result.stdout.decode().splitlines() == [
+        "True",
+        "False geometry",
+        "False evaluation",
+        "False protocol_fingerprint",
+    ]
+
+    # Loading goes through the constructors, so an invalid stored value is refused at once.
+    for record in (inputs, frozen):
+        with pytest.raises(ValueError, match="error_budgets"):
+            pickle.loads(edited(record, 0.05, -0.05))
+
+    # Copies stay read-only, and the evaluation report can be stored as well.
+    report = evaluate_frozen_oadf_holdout(copy.deepcopy(frozen), copy.deepcopy(inputs))
+    assert pickle.loads(pickle.dumps(report)).integrity == report.integrity
+    for mapping in (
+        copy.deepcopy(inputs).error_budgets,
+        copy.deepcopy(frozen).parameter_origins,
+        copy.deepcopy(report).integrity.component_matches,
+    ):
+        with pytest.raises(TypeError):
+            mapping["geometry"] = True  # type: ignore[index]
