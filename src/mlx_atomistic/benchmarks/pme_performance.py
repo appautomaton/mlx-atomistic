@@ -44,6 +44,7 @@ from mlx_atomistic.pme import (
 from mlx_atomistic.runtime import get_runtime_info
 
 DEFAULT_OUTPUT_DIR = PME_PROFILE_OUTPUT_ROOT
+PME_CACHE_LIMIT_BYTES = 256 << 20
 MISSING_FIXTURE_LABEL = Path("user-provided-pme-fixture")
 SYNC_TIMING_BLOCKER = (
     "PME exposes stage-level mx.eval barriers in the profiler, but exact "
@@ -93,6 +94,7 @@ def _time(
 ) -> TimingRow:
     for _ in range(warmups):
         eval_outputs(fn())
+    mx.synchronize()
 
     samples = []
     for _ in range(iterations):
@@ -108,6 +110,25 @@ def _time(
         median_s=float(median(samples)),
         min_s=float(min(samples)),
         max_s=float(max(samples)),
+    )
+
+
+def _inverse_fft_potential_and_fields(
+    influence: mx.array,
+    rho_hat: mx.array,
+    k_components: tuple[mx.array, ...] | list[mx.array],
+    grid_size: int,
+) -> tuple[mx.array, ...]:
+    """Compute inverse-FFT potential and field grids from a single phi_hat product."""
+
+    phi_hat = influence * rho_hat
+    scale = float(grid_size)
+    return (
+        mx.real(mx.fft.ifftn(phi_hat)) * scale,
+        *[
+            mx.real(mx.fft.ifftn((-1j * k_axis) * phi_hat)) * scale
+            for k_axis in k_components
+        ],
     )
 
 
@@ -762,6 +783,14 @@ def _mlx_memory_value(name: str) -> int | None:
         return None
 
 
+def _active_plus_cache_memory_bytes() -> int | None:
+    active = _mlx_memory_value("get_active_memory")
+    cache = _mlx_memory_value("get_cache_memory")
+    if active is None or cache is None:
+        return None
+    return active + cache
+
+
 def build_payload(
     *,
     fixture_dir: Path | None = None,
@@ -1038,393 +1067,410 @@ def build_payload(
             },
         )
 
-    charge_grid = _assign_charges_bspline_mx(
-        positions,
-        charges,
-        cell_lengths,
-        config.mesh_shape,
-        assignment_order=config.assignment_order,
+    has_metal = mx.metal.is_available()
+    prev_cache_limit = (
+        mx.set_cache_limit(PME_CACHE_LIMIT_BYTES) if has_metal else None
     )
-    mx.eval(charge_grid)
-    rho_hat = mx.fft.fftn(charge_grid)
-    influence, k_components, _ = _influence_function_mx(
-        cell_lengths_np,
-        config.mesh_shape,
-        alpha=config.alpha,
-        coulomb_constant=nonbonded.coulomb_constant,
-        deconvolve_assignment=config.deconvolve_assignment,
-        assignment_order=config.assignment_order,
-    )
-    mx.eval(rho_hat, influence, *k_components)
-    phi_hat = influence * rho_hat
-    grid_size = int(np.prod(config.mesh_shape))
-    potential_grid = mx.real(mx.fft.ifftn(phi_hat)) * float(grid_size)
-    field_grid = mx.stack(
-        [
-            mx.real(mx.fft.ifftn((-1j * k_axis) * phi_hat)) * float(grid_size)
-            for k_axis in k_components
-        ],
-        axis=-1,
-    )
-    mx.eval(potential_grid, field_grid)
-
-    production_order5_metal = (
-        config.assignment_order == 5
-        and "gpu" in str(mx.default_device()).lower()
-    )
-    if production_order5_metal:
-        production_charge_grid = pme_order5_charge_grid(
+    peak_active_plus_cache: int | None = None
+    try:
+        charge_grid = _assign_charges_bspline_mx(
             positions,
             charges,
             cell_lengths,
             config.mesh_shape,
+            assignment_order=config.assignment_order,
         )
-        mx.eval(production_charge_grid)
-        rfft_last_axis = config.mesh_shape[-1] // 2 + 1
-        rfft_influence = nonbonded.pme_plan.influence[..., :rfft_last_axis]
-        production_rho_hat = mx.fft.rfftn(production_charge_grid)
-        mx.eval(production_rho_hat)
-        production_potential_grid = mx.fft.irfftn(
-            rfft_influence * production_rho_hat,
-            s=config.mesh_shape,
-            axes=(0, 1, 2),
+        mx.eval(charge_grid)
+        rho_hat = mx.fft.fftn(charge_grid)
+        influence, k_components, _ = _influence_function_mx(
+            cell_lengths_np,
+            config.mesh_shape,
+            alpha=config.alpha,
+            coulomb_constant=nonbonded.coulomb_constant,
+            deconvolve_assignment=config.deconvolve_assignment,
+            assignment_order=config.assignment_order,
         )
-        mx.eval(production_potential_grid)
+        mx.eval(rho_hat, influence, *k_components)
+        phi_hat = influence * rho_hat
+        grid_size = int(np.prod(config.mesh_shape))
+        potential_grid = mx.real(mx.fft.ifftn(phi_hat)) * float(grid_size)
+        field_grid = mx.stack(
+            [
+                mx.real(mx.fft.ifftn((-1j * k_axis) * phi_hat)) * float(grid_size)
+                for k_axis in k_components
+            ],
+            axis=-1,
+        )
+        mx.eval(potential_grid, field_grid)
 
-    correction_pairs = nonbonded._ewald_correction_pairs()
-    one_four_pairs = nonbonded._ewald_one_four_pairs()
-    exception_pairs = nonbonded.exception_pairs
-
-    def correction_components() -> tuple[mx.array, mx.array]:
-        if correction_pairs.shape[0] == 0:
-            return _empty_correction_result(positions)
-        i = correction_pairs[:, 0]
-        j = correction_pairs[:, 1]
-        return nonbonded._bare_coulomb_components(
-            positions,
-            system.cell,
-            correction_pairs,
-            -(nonbonded.charges[i] * nonbonded.charges[j]),
+        production_order5_metal = (
+            config.assignment_order == 5
+            and "gpu" in str(mx.default_device()).lower()
         )
-
-    def exception_components() -> tuple[mx.array, mx.array]:
-        if exception_pairs.shape[0] == 0:
-            return _empty_correction_result(positions)
-        return nonbonded._bare_coulomb_components(
-            positions,
-            system.cell,
-            exception_pairs,
-            nonbonded.exception_charge_products,
-        )
-
-    def one_four_components() -> tuple[mx.array, mx.array]:
-        if one_four_pairs.shape[0] == 0:
-            return _empty_correction_result(positions)
-        i = one_four_pairs[:, 0]
-        j = one_four_pairs[:, 1]
-        charge_products = (nonbonded.coulomb_one_four_scale - 1.0) * (
-            nonbonded.charges[i] * nonbonded.charges[j]
-        )
-        return nonbonded._bare_coulomb_components(
-            positions,
-            system.cell,
-            one_four_pairs,
-            charge_products,
-        )
-
-    dense_reference_supported = artifact.atom_count <= 4096
-    rows = [
-        _time(
-            "real_space_coulomb",
-            "pme",
-            lambda: pme_coulomb_direct_space_energy_forces(
+        if production_order5_metal:
+            production_charge_grid = pme_order5_charge_grid(
                 positions,
                 charges,
+                cell_lengths,
+                config.mesh_shape,
+            )
+            mx.eval(production_charge_grid)
+            rfft_last_axis = config.mesh_shape[-1] // 2 + 1
+            rfft_influence = nonbonded.pme_plan.influence[..., :rfft_last_axis]
+            production_rho_hat = mx.fft.rfftn(production_charge_grid)
+            mx.eval(production_rho_hat)
+            production_potential_grid = mx.fft.irfftn(
+                rfft_influence * production_rho_hat,
+                s=config.mesh_shape,
+                axes=(0, 1, 2),
+            )
+            mx.eval(production_potential_grid)
+
+        correction_pairs = nonbonded._ewald_correction_pairs()
+        one_four_pairs = nonbonded._ewald_one_four_pairs()
+        exception_pairs = nonbonded.exception_pairs
+
+        def correction_components() -> tuple[mx.array, mx.array]:
+            if correction_pairs.shape[0] == 0:
+                return _empty_correction_result(positions)
+            i = correction_pairs[:, 0]
+            j = correction_pairs[:, 1]
+            return nonbonded._bare_coulomb_components(
+                positions,
                 system.cell,
-                coulomb_constant=nonbonded.coulomb_constant,
-                config=config,
-                pairs=direct_space_interactions,
-            ),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        *(
-            [
-                _time(
-                    "real_space_coulomb_dense_reference",
-                    "pme_reference",
-                    lambda: _real_space_energy_forces_mx(
-                        positions,
-                        charges,
-                        cell_lengths,
-                        cell_lengths_np,
-                        alpha=config.alpha,
-                        cutoff=real_cutoff,
-                        coulomb_constant=nonbonded.coulomb_constant,
-                    ),
-                    eval_outputs=_eval_all,
-                    warmups=warmups,
-                    iterations=iterations,
+                correction_pairs,
+                -(nonbonded.charges[i] * nonbonded.charges[j]),
+            )
+
+        def exception_components() -> tuple[mx.array, mx.array]:
+            if exception_pairs.shape[0] == 0:
+                return _empty_correction_result(positions)
+            return nonbonded._bare_coulomb_components(
+                positions,
+                system.cell,
+                exception_pairs,
+                nonbonded.exception_charge_products,
+            )
+
+        def one_four_components() -> tuple[mx.array, mx.array]:
+            if one_four_pairs.shape[0] == 0:
+                return _empty_correction_result(positions)
+            i = one_four_pairs[:, 0]
+            j = one_four_pairs[:, 1]
+            charge_products = (nonbonded.coulomb_one_four_scale - 1.0) * (
+                nonbonded.charges[i] * nonbonded.charges[j]
+            )
+            return nonbonded._bare_coulomb_components(
+                positions,
+                system.cell,
+                one_four_pairs,
+                charge_products,
+            )
+
+        if has_metal:
+            mx.clear_cache()
+            mx.reset_peak_memory()
+
+        def _record_time(
+            name: str,
+            category: str,
+            fn: Callable[[], object],
+            *,
+            eval_outputs: Callable[[object], None],
+        ) -> TimingRow:
+            nonlocal peak_active_plus_cache
+            row = _time(
+                name,
+                category,
+                fn,
+                eval_outputs=eval_outputs,
+                warmups=warmups,
+                iterations=iterations,
+            )
+            sample = _active_plus_cache_memory_bytes()
+            if sample is not None:
+                peak_active_plus_cache = (
+                    sample
+                    if peak_active_plus_cache is None
+                    else max(peak_active_plus_cache, sample)
                 )
-            ]
-            if dense_reference_supported
-            else []
-        ),
-        _time(
-            "charge_assignment_bspline",
-            "pme",
-            lambda: _assign_charges_bspline_mx(
-                positions,
-                charges,
-                cell_lengths,
-                config.mesh_shape,
-                assignment_order=config.assignment_order,
+            return row
+
+        dense_reference_supported = artifact.atom_count <= 4096
+        rows = [
+            _record_time(
+                "real_space_coulomb",
+                "pme",
+                lambda: pme_coulomb_direct_space_energy_forces(
+                    positions,
+                    charges,
+                    system.cell,
+                    coulomb_constant=nonbonded.coulomb_constant,
+                    config=config,
+                    pairs=direct_space_interactions,
+                ),
+                eval_outputs=_eval_all,
             ),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        *(
-            [
-                _time(
-                    "charge_assignment_order5_metal",
-                    "pme_production_force",
-                    lambda: pme_order5_charge_grid(
+            *(
+                [
+                    _record_time(
+                        "real_space_coulomb_dense_reference",
+                        "pme_reference",
+                        lambda: _real_space_energy_forces_mx(
+                            positions,
+                            charges,
+                            cell_lengths,
+                            cell_lengths_np,
+                            alpha=config.alpha,
+                            cutoff=real_cutoff,
+                            coulomb_constant=nonbonded.coulomb_constant,
+                        ),
+                        eval_outputs=_eval_all,
+                    )
+                ]
+                if dense_reference_supported
+                else []
+            ),
+            _record_time(
+                "charge_assignment_bspline",
+                "pme",
+                lambda: _assign_charges_bspline_mx(
+                    positions,
+                    charges,
+                    cell_lengths,
+                    config.mesh_shape,
+                    assignment_order=config.assignment_order,
+                ),
+                eval_outputs=_eval_all,
+            ),
+            *(
+                [
+                    _record_time(
+                        "charge_assignment_order5_metal",
+                        "pme_production_force",
+                        lambda: pme_order5_charge_grid(
+                            positions,
+                            charges,
+                            cell_lengths,
+                            config.mesh_shape,
+                        ),
+                        eval_outputs=_eval_all,
+                    ),
+                    _record_time(
+                        "forward_real_fft_force_path",
+                        "pme_production_force",
+                        lambda: mx.fft.rfftn(production_charge_grid),
+                        eval_outputs=_eval_all,
+                    ),
+                    _record_time(
+                        "inverse_real_fft_influence_force_path",
+                        "pme_production_force",
+                        lambda: mx.fft.irfftn(
+                            rfft_influence * production_rho_hat,
+                            s=config.mesh_shape,
+                            axes=(0, 1, 2),
+                        ),
+                        eval_outputs=_eval_all,
+                    ),
+                    _record_time(
+                        "interpolate_normalized_real_grid_force_only",
+                        "pme_production_force",
+                        lambda: _pme_order5_forces_from_normalized_real_grid(
+                            positions,
+                            charges,
+                            production_potential_grid,
+                            cell_lengths,
+                        ),
+                        eval_outputs=_eval_all,
+                    ),
+                    _record_time(
+                        "reciprocal_force_only",
+                        "pme_production_force",
+                        lambda: _mesh_reciprocal_forces_mx(
+                            positions,
+                            charges,
+                            cell_lengths,
+                            cell_lengths_np,
+                            config=config,
+                            coulomb_constant=nonbonded.coulomb_constant,
+                            plan=nonbonded.pme_plan,
+                        ),
+                        eval_outputs=_eval_all,
+                    ),
+                ]
+                if production_order5_metal
+                else []
+            ),
+            _record_time(
+                "forward_fft",
+                "pme",
+                lambda: mx.fft.fftn(charge_grid),
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "influence_function",
+                "pme",
+                lambda: _influence_function_mx(
+                    cell_lengths_np,
+                    config.mesh_shape,
+                    alpha=config.alpha,
+                    coulomb_constant=nonbonded.coulomb_constant,
+                    deconvolve_assignment=config.deconvolve_assignment,
+                    assignment_order=config.assignment_order,
+                ),
+                eval_outputs=lambda value: mx.eval(value[0], *value[1]),
+            ),
+            _record_time(
+                "inverse_fft_potential_and_fields",
+                "pme",
+                lambda: _inverse_fft_potential_and_fields(
+                    influence,
+                    rho_hat,
+                    k_components,
+                    grid_size,
+                ),
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "interpolate_potential",
+                "pme",
+                lambda: _interpolate_bspline_mx(
+                    positions,
+                    potential_grid,
+                    cell_lengths,
+                    assignment_order=config.assignment_order,
+                ),
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "interpolate_field",
+                "pme",
+                lambda: _interpolate_bspline_mx(
+                    positions,
+                    field_grid,
+                    cell_lengths,
+                    assignment_order=config.assignment_order,
+                ),
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "reciprocal_full",
+                "pme",
+                lambda: _mesh_reciprocal_energy_forces_mx(
+                    positions,
+                    charges,
+                    cell_lengths,
+                    cell_lengths_np,
+                    config=config,
+                    coulomb_constant=nonbonded.coulomb_constant,
+                    plan=nonbonded.pme_plan,
+                )[:2],
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "pme_coulomb_full",
+                "pme",
+                lambda: pme_coulomb_energy_forces(
+                    positions,
+                    charges,
+                    system.cell,
+                    coulomb_constant=nonbonded.coulomb_constant,
+                    config=config,
+                    direct_space_pairs=direct_space_interactions,
+                    plan=nonbonded.pme_plan,
+                )[:2],
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "pme_coulomb_full_reused_plan",
+                "pme",
+                lambda: pme_coulomb_energy_forces(
+                    positions,
+                    charges,
+                    system.cell,
+                    coulomb_constant=nonbonded.coulomb_constant,
+                    config=config,
+                    direct_space_pairs=direct_space_interactions,
+                    plan=nonbonded.pme_plan,
+                )[:2],
+                eval_outputs=_eval_all,
+            ),
+            _record_time(
+                "lj_regular_plus_exception",
+                "non_pme_lj",
+                lambda: (
+                    nonbonded._regular_lj_components(
                         positions,
-                        charges,
-                        cell_lengths,
-                        config.mesh_shape,
+                        system.cell,
+                        direct_space_interactions,
                     ),
-                    eval_outputs=_eval_all,
-                    warmups=warmups,
-                    iterations=iterations,
+                    nonbonded._exception_lj_components(positions, system.cell),
                 ),
-                _time(
-                    "forward_real_fft_force_path",
-                    "pme_production_force",
-                    lambda: mx.fft.rfftn(production_charge_grid),
-                    eval_outputs=_eval_all,
-                    warmups=warmups,
-                    iterations=iterations,
+                eval_outputs=lambda value: mx.eval(
+                    value[0][0], value[0][1], value[1][0], value[1][1]
                 ),
-                _time(
-                    "inverse_real_fft_influence_force_path",
-                    "pme_production_force",
-                    lambda: mx.fft.irfftn(
-                        rfft_influence * production_rho_hat,
-                        s=config.mesh_shape,
-                        axes=(0, 1, 2),
-                    ),
-                    eval_outputs=_eval_all,
-                    warmups=warmups,
-                    iterations=iterations,
-                ),
-                _time(
-                    "interpolate_normalized_real_grid_force_only",
-                    "pme_production_force",
-                    lambda: _pme_order5_forces_from_normalized_real_grid(
-                        positions,
-                        charges,
-                        production_potential_grid,
-                        cell_lengths,
-                    ),
-                    eval_outputs=_eval_all,
-                    warmups=warmups,
-                    iterations=iterations,
-                ),
-                _time(
-                    "reciprocal_force_only",
-                    "pme_production_force",
-                    lambda: _mesh_reciprocal_forces_mx(
-                        positions,
-                        charges,
-                        cell_lengths,
-                        cell_lengths_np,
-                        config=config,
-                        coulomb_constant=nonbonded.coulomb_constant,
-                        plan=nonbonded.pme_plan,
-                    ),
-                    eval_outputs=_eval_all,
-                    warmups=warmups,
-                    iterations=iterations,
-                ),
-            ]
-            if production_order5_metal
-            else []
-        ),
-        _time(
-            "forward_fft",
-            "pme",
-            lambda: mx.fft.fftn(charge_grid),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "influence_function",
-            "pme",
-            lambda: _influence_function_mx(
-                cell_lengths_np,
-                config.mesh_shape,
-                alpha=config.alpha,
-                coulomb_constant=nonbonded.coulomb_constant,
-                deconvolve_assignment=config.deconvolve_assignment,
-                assignment_order=config.assignment_order,
             ),
-            eval_outputs=lambda value: mx.eval(value[0], *value[1]),
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "inverse_fft_potential_and_fields",
-            "pme",
-            lambda: (
-                mx.real(mx.fft.ifftn(influence * rho_hat)) * float(grid_size),
-                *[
-                    mx.real(mx.fft.ifftn((-1j * k_axis) * influence * rho_hat))
-                    * float(grid_size)
-                    for k_axis in k_components
-                ],
+            _record_time(
+                "coulomb_exclusion_correction",
+                "pme_corrections",
+                correction_components,
+                eval_outputs=_eval_all,
             ),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "interpolate_potential",
-            "pme",
-            lambda: _interpolate_bspline_mx(
-                positions,
-                potential_grid,
-                cell_lengths,
-                assignment_order=config.assignment_order,
+            _record_time(
+                "coulomb_exception",
+                "pme_corrections",
+                exception_components,
+                eval_outputs=_eval_all,
             ),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "interpolate_field",
-            "pme",
-            lambda: _interpolate_bspline_mx(
-                positions,
-                field_grid,
-                cell_lengths,
-                assignment_order=config.assignment_order,
+            _record_time(
+                "coulomb_one_four_correction",
+                "pme_corrections",
+                one_four_components,
+                eval_outputs=_eval_all,
             ),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "reciprocal_full",
-            "pme",
-            lambda: _mesh_reciprocal_energy_forces_mx(
-                positions,
-                charges,
-                cell_lengths,
-                cell_lengths_np,
-                config=config,
-                coulomb_constant=nonbonded.coulomb_constant,
-                plan=nonbonded.pme_plan,
-            )[:2],
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "pme_coulomb_full",
-            "pme",
-            lambda: pme_coulomb_energy_forces(
-                positions,
-                charges,
-                system.cell,
-                coulomb_constant=nonbonded.coulomb_constant,
-                config=config,
-                direct_space_pairs=direct_space_interactions,
-                plan=nonbonded.pme_plan,
-            )[:2],
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "pme_coulomb_full_reused_plan",
-            "pme",
-            lambda: pme_coulomb_energy_forces(
-                positions,
-                charges,
-                system.cell,
-                coulomb_constant=nonbonded.coulomb_constant,
-                config=config,
-                direct_space_pairs=direct_space_interactions,
-                plan=nonbonded.pme_plan,
-            )[:2],
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "lj_regular_plus_exception",
-            "non_pme_lj",
-            lambda: (
-                nonbonded._regular_lj_components(
+            _record_time(
+                "production_nonbonded_pme_path",
+                "full_nonbonded",
+                lambda: nonbonded._pme_energy_forces_with_components(
                     positions,
                     system.cell,
                     direct_space_interactions,
-                ),
-                nonbonded._exception_lj_components(positions, system.cell),
+                )[:2],
+                eval_outputs=_eval_all,
             ),
-            eval_outputs=lambda value: mx.eval(value[0][0], value[0][1], value[1][0], value[1][1]),
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "coulomb_exclusion_correction",
-            "pme_corrections",
-            correction_components,
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "coulomb_exception",
-            "pme_corrections",
-            exception_components,
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "coulomb_one_four_correction",
-            "pme_corrections",
-            one_four_components,
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "production_nonbonded_pme_path",
-            "full_nonbonded",
-            lambda: nonbonded._pme_energy_forces_with_components(
-                positions,
-                system.cell,
-                direct_space_interactions,
-            )[:2],
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-        _time(
-            "synchronization",
-            "runtime",
-            lambda: mx.sum(positions[:, 0]),
-            eval_outputs=_eval_all,
-            warmups=warmups,
-            iterations=iterations,
-        ),
-    ]
+            _record_time(
+                "synchronization",
+                "runtime",
+                lambda: mx.sum(positions[:, 0]),
+                eval_outputs=_eval_all,
+            ),
+        ]
+
+        active_mem = _mlx_memory_value("get_active_memory")
+        peak_mem = _mlx_memory_value("get_peak_memory")
+        cache_mem = _mlx_memory_value("get_cache_memory")
+        final_active_plus_cache = (
+            None if active_mem is None or cache_mem is None else active_mem + cache_mem
+        )
+        if final_active_plus_cache is not None:
+            peak_active_plus_cache = (
+                final_active_plus_cache
+                if peak_active_plus_cache is None
+                else max(peak_active_plus_cache, final_active_plus_cache)
+            )
+        memory_diagnostics = {
+            "max_rss_mb": max_rss_mb(),
+            "mlx_active_memory_bytes": active_mem,
+            "mlx_peak_memory_bytes": peak_mem,
+            "mlx_cache_memory_bytes": cache_mem,
+            "mlx_active_plus_cache_bytes": peak_active_plus_cache,
+        }
+        production_spectrum_shape = (
+            list(production_rho_hat.shape) if production_order5_metal else None
+        )
+    finally:
+        if prev_cache_limit is not None:
+            mx.set_cache_limit(prev_cache_limit)
 
     diagnostics = {
         "fixture_dir": str(fixture_label),
@@ -1442,15 +1488,8 @@ def build_payload(
         "direct_space_neighbor": direct_space_neighbor_report,
         "plan": nonbonded.pme_plan.to_dict(),
         "topology": topology_diagnostics,
-        "memory": {
-            "max_rss_mb": max_rss_mb(),
-            "mlx_active_memory_bytes": _mlx_memory_value("get_active_memory"),
-            "mlx_peak_memory_bytes": _mlx_memory_value("get_peak_memory"),
-            "mlx_cache_memory_bytes": _mlx_memory_value("get_cache_memory"),
-        },
-        "production_force_spectrum_shape": (
-            list(production_rho_hat.shape) if production_order5_metal else None
-        ),
+        "memory": memory_diagnostics,
+        "production_force_spectrum_shape": production_spectrum_shape,
     }
     missing_splits = []
     if not dense_reference_supported:
@@ -1552,10 +1591,13 @@ def build_payload(
 
 
 def _write_payload(path: Path, payload: dict) -> None:
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_file() and path.read_bytes() == encoded:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    path.write_bytes(encoded)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1565,11 +1607,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--prepared", type=Path, default=None)
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--out-dir", type=Path, default=None)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="Optional directory for writing pme-profile.json.",
+    )
     parser.add_argument(
         "--no-out",
         action="store_true",
-        help="Do not write pme-profile.json to disk.",
+        help="Compatibility flag kept as a no-op when --out-dir is omitted.",
     )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
@@ -1590,11 +1637,10 @@ def main(argv: list[str] | None = None) -> None:
         iterations=args.iterations,
         warmups=args.warmups,
     )
-    if args.no_out:
+    if args.no_out or args.out_dir is None:
         payload["raw_output_path"] = None
     else:
-        out_dir = DEFAULT_OUTPUT_DIR if args.out_dir is None else args.out_dir
-        raw_output_path = out_dir / "pme-profile.json"
+        raw_output_path = args.out_dir / "pme-profile.json"
         payload["raw_output_path"] = str(raw_output_path)
         _write_payload(raw_output_path, payload)
 

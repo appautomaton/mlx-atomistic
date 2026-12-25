@@ -25,6 +25,8 @@ DEADLINE = 240
 REPEATS = 5
 SPEEDUP = 1.20
 SEED = 771
+_CACHE_LIMIT_BYTES = 256 << 20
+_NORMAL_POWER_MODES = frozenset({"normal", "0", "powermode 0", "lowpowermode 0"})
 
 
 @dataclass(frozen=True)
@@ -127,66 +129,108 @@ def _power_mode() -> str | None:
     return None
 
 
+def _is_normal_power_mode(mode: str | None) -> bool:
+    """Return whether a recorded macOS power mode indicates normal power."""
+    if not isinstance(mode, str):
+        return False
+    return mode.strip().lower() in _NORMAL_POWER_MODES
+
+
+def _evidence_label(backend: str, records: list[dict]) -> str:
+    """Return current-verified only for accurate normal-power GPU runs."""
+    if backend != "gpu" or not records:
+        return "project-derived"
+    if not all(
+        record.get("status") == "ok"
+        and record.get("accurate") is True
+        and _is_normal_power_mode(record.get("cpu", {}).get("power_mode"))
+        and _is_normal_power_mode(record.get("gpu", {}).get("power_mode"))
+        for record in records
+    ):
+        return "project-derived"
+    return "current-verified"
+
+
 def _measure(case: Case, backend: str, workspace: int) -> dict:
     """Time synchronous end-to-end products with identical seeded inputs per route."""
+    mx = None
+    metal_active = False
+    prev_cache_limit = None
     if backend == "gpu":
         import mlx.core as mx
 
-        mx.reset_peak_memory()
-    rng = np.random.default_rng(SEED)
-    samples, copies, peaks = [], [], []
-    fingerprints = []
-    dots = []
-    relative_error = None
-    b = None
-    for run in range(REPEATS + 2):
-        a = _matrix(rng, (case.m, case.k), case.distribution, case.low)
-        if case.family == "gram":
-            b = a.T
-        elif b is None or not case.reuse_b:
-            b = _matrix(rng, (case.k, case.n), case.distribution, case.low)
-        start = perf_counter()
-        result, info = gemm(a, b, backend=backend, workspace=workspace, return_info=True)
-        # gemm returns a materialized NumPy array after the last output tile.
-        elapsed = perf_counter() - start
-        if info.route != ("gpu" if backend == "gpu" else "blas"):
-            raise RuntimeError(f"Unexpected execution route {info.route}")
-        if run == 0:
-            cold = elapsed
-        elif run > 1:
-            samples.append(elapsed)
-            copies.append(info.copy_bytes)
-            peaks.append(info.peak_bytes)
-        if case.distribution == "binary64":
-            dots.append(_sample(a, b, result))
-        else:
-            # Both routes hash every exact dyadic product before discarding it.
-            fingerprints.append(hashlib.sha256(np.ascontiguousarray(result)).hexdigest())
-        if run != REPEATS + 1:
-            del result
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    if dots:
-        wide_ok = all(_wide_matches(sample, exact=backend == "gpu") for sample in dots)
-        reference = a @ b
-        error = float(np.linalg.norm(result - reference) / np.linalg.norm(reference))
-        relative_error = error if math.isfinite(error) else None
-        wide_ok &= relative_error is not None and relative_error <= 5e-15
-    return {
-        "cold_s": cold,
-        "median_s": statistics.median(samples),
-        "range_s": [min(samples), max(samples)],
-        "samples_s": samples,
-        "peak_bytes": max(peaks),
-        "copy_bytes": max(copies),
-        "process_peak_rss_bytes": rss if sys.platform == "darwin" else rss * 1024,
-        "mlx_peak_bytes": mx.get_peak_memory() if backend == "gpu" else None,
-        "tiles": info.tiles,
-        "prefixes": info.prefixes,
-        "route": info.route,
-        "slabs": info.slabs,
-        "relative_frobenius_error": relative_error,
-        "validation": wide_ok if case.distribution == "binary64" else fingerprints,
-    }
+        metal_active = bool(mx.metal.is_available())
+        if metal_active:
+            prev_cache_limit = mx.set_cache_limit(min(workspace, _CACHE_LIMIT_BYTES))
+            mx.clear_cache()
+            mx.reset_peak_memory()
+    try:
+        rng = np.random.default_rng(SEED)
+        samples, copies, peaks = [], [], []
+        fingerprints = []
+        dots = []
+        relative_error = None
+        max_active_plus_cache = None
+        b = None
+        for run in range(REPEATS + 2):
+            a = _matrix(rng, (case.m, case.k), case.distribution, case.low)
+            if case.family == "gram":
+                b = a.T
+            elif b is None or not case.reuse_b:
+                b = _matrix(rng, (case.k, case.n), case.distribution, case.low)
+            start = perf_counter()
+            result, info = gemm(a, b, backend=backend, workspace=workspace, return_info=True)
+            # gemm returns a materialized NumPy array after the last output tile.
+            elapsed = perf_counter() - start
+            if metal_active and mx is not None:
+                active_plus_cache = int(mx.get_active_memory() + mx.get_cache_memory())
+                max_active_plus_cache = (
+                    active_plus_cache
+                    if max_active_plus_cache is None
+                    else max(max_active_plus_cache, active_plus_cache)
+                )
+            if info.route != ("gpu" if backend == "gpu" else "blas"):
+                raise RuntimeError(f"Unexpected execution route {info.route}")
+            if run == 0:
+                cold = elapsed
+            elif run > 1:
+                samples.append(elapsed)
+                copies.append(info.copy_bytes)
+                peaks.append(info.peak_bytes)
+            if case.distribution == "binary64":
+                dots.append(_sample(a, b, result))
+            else:
+                # Both routes hash every exact dyadic product before discarding it.
+                fingerprints.append(hashlib.sha256(np.ascontiguousarray(result)).hexdigest())
+            if run != REPEATS + 1:
+                del result
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if dots:
+            wide_ok = all(_wide_matches(sample, exact=backend == "gpu") for sample in dots)
+            reference = a @ b
+            error = float(np.linalg.norm(result - reference) / np.linalg.norm(reference))
+            relative_error = error if math.isfinite(error) else None
+            wide_ok &= relative_error is not None and relative_error <= 5e-15
+        return {
+            "cold_s": cold,
+            "median_s": statistics.median(samples),
+            "range_s": [min(samples), max(samples)],
+            "samples_s": samples,
+            "peak_bytes": max(peaks),
+            "copy_bytes": max(copies),
+            "process_peak_rss_bytes": rss if sys.platform == "darwin" else rss * 1024,
+            "mlx_peak_bytes": mx.get_peak_memory() if metal_active and mx is not None else None,
+            "mlx_active_plus_cache_bytes": max_active_plus_cache if metal_active else None,
+            "tiles": info.tiles,
+            "prefixes": info.prefixes,
+            "route": info.route,
+            "slabs": info.slabs,
+            "relative_frobenius_error": relative_error,
+            "validation": wide_ok if case.distribution == "binary64" else fingerprints,
+        }
+    finally:
+        if mx is not None and prev_cache_limit is not None:
+            mx.set_cache_limit(prev_cache_limit)
 
 
 def _worker(name: str, backend: str, workspace: int) -> dict:
@@ -309,12 +353,11 @@ def main(argv: list[str] | None = None) -> int:
             run_case(c, args.backend, args.workspace, order_seed=args.order_seed) for c in selected
         ]
     )
-    passed = bool(records) and all(r["status"] == "ok" for r in records)
     report = {
         "gate": "G10",
         "dry_run": args.dry_run,
         "backend": args.backend,
-        "evidence": "current-verified" if passed else "project-derived",
+        "evidence": _evidence_label(args.backend, records),
         "order_seed": args.order_seed,
         "validation": {
             "binary64": (

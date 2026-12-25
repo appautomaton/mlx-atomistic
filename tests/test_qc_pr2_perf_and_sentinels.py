@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
@@ -1202,13 +1203,16 @@ def test_benchmark_qc_dispatch_dev_numerical_smoke_and_missing_candidate(
         mp.setattr(bench.mx, "get_active_memory", _mem_boom)
         assert bench._active_plus_cache_bytes() is None
 
-    # Route verifier allows mixed BLAS + GPU on Ozaki and rejects GPU on CPU.
+    # Route verifier allows mixed BLAS and GPU on Ozaki, rejects all-BLAS
+    # Ozaki fallback, and raises on GPU contractions under CPU routing.
     mixed = (
         GemmInfo("blas", "exact cpu coulomb j"),
         GemmInfo("gpu", "prepacked Metal 4"),
     )
-    bench._verify_route("mp2", "auto", "ozaki", mixed)
-    bench._verify_route("rhf", "ozaki", "ozaki", (GemmInfo("blas", "small half-transform"),))
+    assert bench._verify_route("mp2", "auto", "ozaki", mixed) == (True, None)
+    assert bench._verify_route(
+        "rhf", "ozaki", "ozaki", (GemmInfo("blas", "small half-transform"),)
+    ) == (False, "ozaki_fell_back_to_blas")
     with pytest.raises(RuntimeError, match="Unexpected GPU contraction"):
         bench._verify_route("mp2", "cpu", "cpu", (GemmInfo("gpu", "bad"),))
 
@@ -1434,3 +1438,183 @@ def test_benchmark_qc_dispatch_formal_intent_and_eligibility_gate(
         peak_row = json.loads(peak_lines[1])
         assert peak_row["memory_gate_passed"] is False
         assert "memory_exceeded_declared_cap" in peak_row["calibration_disqualifications"]
+
+
+def test_benchmark_qc_dispatch_rejects_silent_ozaki_blas_fallback_all_methods(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench = _load_benchmark_qc_dispatch()
+    blas_only = (GemmInfo("blas", "fell back to host BLAS"),)
+
+    for method in ("exchange", "rhf", "uhf", "mp2", "ump2"):
+        assert bench._verify_route(method, "ozaki", "ozaki", blas_only) == (
+            False,
+            "ozaki_fell_back_to_blas",
+        )
+        assert bench._verify_route(method, "ozaki", "ozaki", ()) == (
+            False,
+            "ozaki_fell_back_to_blas",
+        )
+        assert bench._verify_route(method, "auto", "ozaki", blas_only) == (
+            False,
+            "ozaki_fell_back_to_blas",
+        )
+
+    # Spy RHF returning backend_used="ozaki" while every GEMM fell back to BLAS.
+    fock_stub = np.eye(8, dtype=np.float64)
+
+    def _spy_run_rhf(integrals, *, config, initial_density=None):
+        del integrals, initial_density
+        if config.backend == "ozaki":
+            return SimpleNamespace(
+                total_energy=-1.25,
+                fock_matrix=fock_stub,
+                gemm_info=blas_only,
+                backend_used="ozaki",
+                converged=True,
+            )
+        return SimpleNamespace(
+            total_energy=-1.25,
+            fock_matrix=fock_stub,
+            gemm_info=(),
+            backend_used="cpu",
+            converged=True,
+        )
+
+    monkeypatch.setattr(bench, "run_rhf", _spy_run_rhf)
+    rhf_row = bench._measure(
+        "rhf",
+        bench._BenchCase("spy_rhf", (8, 4, 8)),
+        1,
+        mode="dev",
+        include_ozaki=True,
+        power_mode="powermode 0",
+        source_sha="deadbeef",
+        source_sha256="0" * 64,
+        memory_cap_bytes=512 << 20,
+    )
+    assert rhf_row["route_checks_passed"] is False
+    assert rhf_row["ozaki_gpu_executed"] is False
+    assert rhf_row["calibration_eligible"] is False
+    assert rhf_row["speedup"] is None
+    assert rhf_row["executed_route"] == "cpu"
+    assert "ozaki_fell_back_to_blas" in rhf_row["route_failure_reasons"]
+    assert "route verification did not pass" in rhf_row["calibration_disqualifications"]
+    assert "ozaki_fell_back_to_blas" in rhf_row["calibration_disqualifications"]
+
+    # Spy MP2 returning backend_used="ozaki" with all-BLAS GemmInfo.
+    def _spy_rimp2(reference, integrals, *, config, profile=None):
+        del reference, integrals
+        if profile is not None:
+            profile["b_iap_transform_s"] = 0.001
+            profile["prepack_s"] = 0.001
+            profile["contract_reduce_s"] = 0.002
+        if config.backend == "ozaki":
+            return SimpleNamespace(
+                same_spin_energy=-0.1,
+                opposite_spin_energy=-0.2,
+                correlation_energy=-0.3,
+                gemm_info=blas_only,
+                backend_used="ozaki",
+            )
+        return SimpleNamespace(
+            same_spin_energy=-0.1,
+            opposite_spin_energy=-0.2,
+            correlation_energy=-0.3,
+            gemm_info=(),
+            backend_used="cpu",
+        )
+
+    monkeypatch.setattr(bench, "_run_rimp2_impl", _spy_rimp2)
+    mp2_row = bench._measure(
+        "mp2",
+        bench._BenchCase("spy_mp2", (4, 4, 8, 0)),
+        1,
+        mode="dev",
+        include_ozaki=True,
+        power_mode="powermode 0",
+        source_sha="deadbeef",
+        source_sha256="0" * 64,
+        memory_cap_bytes=512 << 20,
+    )
+    assert mp2_row["route_checks_passed"] is False
+    assert mp2_row["ozaki_gpu_executed"] is False
+    assert mp2_row["calibration_eligible"] is False
+    assert mp2_row["speedup"] is None
+    assert mp2_row["executed_route"] == "cpu"
+    assert "ozaki_fell_back_to_blas" in mp2_row["route_failure_reasons"]
+    assert "route verification did not pass" in mp2_row["calibration_disqualifications"]
+
+
+def test_benchmark_qc_dispatch_ozaki_gpu_flag_and_per_backend_peak_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bench = _load_benchmark_qc_dispatch()
+    fock_stub = np.eye(8, dtype=np.float64)
+    current_peak = {"value": 0}
+    reset_count = {"value": 0}
+    call_index = {"value": 0}
+
+    def _spy_reset() -> None:
+        reset_count["value"] += 1
+        current_peak["value"] = 0
+
+    def _spy_run_rhf(integrals, *, config, initial_density=None):
+        del integrals, initial_density
+        idx = call_index["value"]
+        call_index["value"] += 1
+        # Warmup (first 3 calls for 3 backends) spikes memory high.
+        if idx < 3:
+            current_peak["value"] = max(current_peak["value"], 999_999)
+        elif config.backend == "ozaki":
+            current_peak["value"] = max(current_peak["value"], 4096)
+        else:
+            current_peak["value"] = max(current_peak["value"], 1024)
+        if config.backend == "ozaki":
+            return SimpleNamespace(
+                total_energy=-1.25,
+                fock_matrix=fock_stub,
+                gemm_info=(
+                    GemmInfo("blas", "exact cpu coulomb j"),
+                    GemmInfo("gpu", "ozaki metal"),
+                ),
+                backend_used="ozaki",
+                converged=True,
+            )
+        return SimpleNamespace(
+            total_energy=-1.25,
+            fock_matrix=fock_stub,
+            gemm_info=(),
+            backend_used="cpu",
+            converged=True,
+        )
+
+    monkeypatch.setattr(bench, "run_rhf", _spy_run_rhf)
+    monkeypatch.setattr(bench, "_reset_peak_memory", _spy_reset)
+    monkeypatch.setattr(bench, "_peak_memory_bytes", lambda: current_peak["value"])
+    monkeypatch.setattr(bench, "_active_plus_cache_bytes", lambda: current_peak["value"])
+
+    row = bench._measure(
+        "rhf",
+        bench._BenchCase("spy_rhf_gpu", (8, 4, 8)),
+        6,
+        mode="formal",
+        include_ozaki=True,
+        power_mode="powermode 0",
+        source_sha="deadbeef",
+        source_sha256="0" * 64,
+        memory_cap_bytes=512 << 20,
+    )
+    assert row["route_checks_passed"] is True
+    assert row["ozaki_gpu_executed"] is True
+    assert row["auto_backend"] == "cpu"
+    assert row["executed_route"] == "ozaki"
+    assert row["speedup"] is not None
+    # 6 measured repeats across 3 backends reset peak memory 18 times after warmup.
+    assert reset_count["value"] == 18
+    assert row["peak_active_bytes"] == 4096
+    assert row["peak_active_bytes_by_backend"] == {
+        "cpu": 1024,
+        "auto": 1024,
+        "ozaki": 4096,
+    }

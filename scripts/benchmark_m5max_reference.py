@@ -16,7 +16,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import ExitStack
 from importlib import metadata
 from pathlib import Path
 from typing import Any
@@ -150,8 +152,8 @@ OPENMM_CASES: dict[str, dict[str, Any]] = {
 }
 
 
-def main() -> None:
-    args = _parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
     if args.command == "environment":
         payload = build_environment_payload(output_path=args.output)
     elif args.command == "lammps":
@@ -176,7 +178,7 @@ def main() -> None:
 
     if getattr(args, "output", None) is not None:
         _write_json(args.output, payload)
-    if args.command == "run":
+    if args.command == "run" and args.output_root is not None:
         _write_json(args.output_root / "manifest.json", payload)
     if getattr(args, "json", False):
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -186,24 +188,30 @@ def main() -> None:
         print(_format_payload(payload))
 
 
-def run_suite(*, output_root: Path = RESULT_ROOT, seconds: float = 30.0) -> dict[str, Any]:
-    """Run the full reference benchmark suite and write manifest artifacts."""
+def run_suite(
+    *, output_root: Path | None = None, seconds: float = 30.0
+) -> dict[str, Any]:
+    """Run the full reference benchmark suite and optionally write manifests."""
 
-    environment = build_environment_payload(output_path=output_root / "environment.json")
-    _write_json(output_root / "environment.json", environment)
+    env_output = output_root / "environment.json" if output_root is not None else None
+    environment = build_environment_payload(output_path=env_output)
+    if env_output is not None:
+        _write_json(env_output, environment)
     lammps_payload = build_lammps_payload(
         cases=["all"],
         classify_only=False,
         output_root=output_root,
     )
-    _write_json(output_root / "lammps" / "manifest.json", lammps_payload)
+    if output_root is not None:
+        _write_json(output_root / "lammps" / "manifest.json", lammps_payload)
     openmm_payload = build_openmm_payload(
         cases=["all"],
         dry_run=False,
         output_root=output_root,
         seconds=seconds,
     )
-    _write_json(output_root / "openmm" / "manifest.json", openmm_payload)
+    if output_root is not None:
+        _write_json(output_root / "openmm" / "manifest.json", openmm_payload)
 
     statuses = {
         "environment": environment["status"],
@@ -227,7 +235,7 @@ def run_suite(*, output_root: Path = RESULT_ROOT, seconds: float = 30.0) -> dict
         "status": status,
         "blocker": "; ".join(blockers) if blockers else None,
         "created_at_unix": time.time(),
-        "result_root": str(output_root),
+        "result_root": str(output_root) if output_root is not None else None,
         "environment": environment,
         "lammps": lammps_payload,
         "openmm": openmm_payload,
@@ -255,7 +263,7 @@ def build_environment_payload(*, output_path: Path | None = None) -> dict[str, A
         ]
         blocker = "; ".join(blockers) or "reference environment probe incomplete"
 
-    raw_output_path = output_path or RESULT_ROOT / "environment.json"
+    raw_output_path = str(output_path) if output_path is not None else None
     payload = {
         "status": status,
         "benchmark_name": BENCHMARK_NAME,
@@ -305,10 +313,10 @@ def build_openmm_payload(
     *,
     cases: list[str],
     dry_run: bool,
-    output_root: Path = RESULT_ROOT,
+    output_root: Path | None = None,
     seconds: float = 30.0,
 ) -> dict[str, Any]:
-    """Return OpenMM official benchmark dry-run records."""
+    """Return OpenMM official benchmark dry-run or execution records."""
 
     selected = list(OPENMM_CASES) if cases == ["all"] else cases
     unknown = sorted(set(selected) - set(OPENMM_CASES))
@@ -366,7 +374,9 @@ def build_openmm_payload(
         status=status,
         blocker=blocker,
         command=_openmm_harness_command(cases=selected, dry_run=dry_run),
-        raw_output_path=output_root / "openmm" / "manifest.json",
+        raw_output_path=(
+            output_root / "openmm" / "manifest.json" if output_root is not None else None
+        ),
     )
 
 
@@ -374,13 +384,17 @@ def _build_openmm_case_record(
     case: str,
     *,
     dry_run: bool,
-    output_root: Path,
+    output_root: Path | None,
     seconds: float,
 ) -> dict[str, Any]:
     repo_root = _repo_root()
     spec = OPENMM_CASES[case]
-    raw_output_path = output_root / "openmm" / f"{case}.json"
-    upstream_raw_output_path = output_root / "openmm" / f"{case}-upstream.json"
+    raw_output_path = (
+        output_root / "openmm" / f"{case}.json" if output_root is not None else None
+    )
+    upstream_raw_output_path = (
+        output_root / "openmm" / f"{case}-upstream.json" if output_root is not None else None
+    )
     benchmark_script = _resolve_repo_or_abs(
         default_reference_input_path(OPENMM_BENCHMARK_SCRIPT_ASSET_ID),
         repo_root,
@@ -441,8 +455,10 @@ def _build_openmm_case_record(
         "inputs": [_display_path(path, repo_root) for path in input_paths],
         "external_inputs": list(spec["external_inputs"]),
         "input_policy": "external inputs stay under results/inputs",
-        "raw_output_path": str(raw_output_path),
-        "upstream_raw_output_path": str(upstream_raw_output_path),
+        "raw_output_path": str(raw_output_path) if raw_output_path is not None else None,
+        "upstream_raw_output_path": (
+            str(upstream_raw_output_path) if upstream_raw_output_path is not None else None
+        ),
         "command": _openmm_case_command(
             case=case,
             working_directory=working_directory,
@@ -467,9 +483,9 @@ def build_lammps_payload(
     *,
     cases: list[str],
     classify_only: bool,
-    output_root: Path = RESULT_ROOT,
+    output_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Return LAMMPS official benchmark classification records."""
+    """Return LAMMPS official benchmark classification or execution records."""
 
     selected = sorted(LAMMPS_CASES) if cases == ["all"] else cases
     unknown = sorted(set(selected) - set(LAMMPS_CASES))
@@ -521,7 +537,9 @@ def build_lammps_payload(
         status=status,
         blocker=blocker,
         command=_lammps_harness_command(cases=selected, classify_only=classify_only),
-        raw_output_path=output_root / "lammps" / "manifest.json",
+        raw_output_path=(
+            output_root / "lammps" / "manifest.json" if output_root is not None else None
+        ),
     )
 
 
@@ -529,7 +547,7 @@ def _build_lammps_case_record(
     case: str,
     *,
     classify_only: bool,
-    output_root: Path,
+    output_root: Path | None,
 ) -> dict[str, Any]:
     repo_root = _repo_root()
     spec = LAMMPS_CASES[case]
@@ -563,8 +581,12 @@ def _build_lammps_case_record(
                 integrity_errors.append(str(exc))
     styles = [_style_mapping(style) for style in spec["styles"]]
     acceleration_class = _acceleration_class(styles)
-    work_dir = output_root / "lammps" / case / "work"
-    raw_output_path = output_root / "lammps" / f"{case}.json"
+    work_dir = (
+        output_root / "lammps" / case / "work" if output_root is not None else None
+    )
+    raw_output_path = (
+        output_root / "lammps" / f"{case}.json" if output_root is not None else None
+    )
     command = _lammps_case_command(case=case, classify_only=classify_only)
 
     if missing:
@@ -597,8 +619,8 @@ def _build_lammps_case_record(
         "description": spec["description"],
         "input_script": _display_path(input_script, repo_root),
         "dependencies": [_display_path(path, repo_root) for path in dependency_paths],
-        "work_dir": str(work_dir),
-        "raw_output_path": str(raw_output_path),
+        "work_dir": str(work_dir) if work_dir is not None else None,
+        "raw_output_path": str(raw_output_path) if raw_output_path is not None else None,
         "styles": styles,
         "acceleration_classification": acceleration_class,
         "status": status,
@@ -721,9 +743,17 @@ def _read_lammps_build_config(dist: metadata.Distribution) -> dict[str, Any]:
     return {}
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_json(path: Path, payload: dict[str, Any]) -> bool:
+    """Write formatted JSON only when target is absent, a symlink, or differs."""
+
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    if path.is_symlink():
+        path.unlink()
+    elif path.is_file() and path.read_bytes() == encoded:
+        return False
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    path.write_bytes(encoded)
+    return True
 
 
 def validate_manifest(path: Path) -> dict[str, Any]:
@@ -848,18 +878,21 @@ def _openmm_case_command(
     case: str,
     working_directory: Path,
     script: Path,
-    output_path: Path,
+    output_path: Path | None,
     seconds: float,
 ) -> str:
     spec = OPENMM_CASES[case]
     repo_root = _repo_root().resolve()
-    outfile = _absolute_output_path(output_path)
-    return (
+    base = (
         f"cd {shlex.quote(str(working_directory))} && "
         f"uv run --project {shlex.quote(str(repo_root))} "
         f"python {shlex.quote(str(script))} --platform OpenCL --test {spec['tests']} "
-        f"--seconds {seconds:g} --precision single --outfile {shlex.quote(outfile)}"
+        f"--seconds {seconds:g} --precision single"
     )
+    if output_path is None:
+        return base
+    outfile = _absolute_output_path(output_path)
+    return f"{base} --outfile {shlex.quote(outfile)}"
 
 
 def _absolute_output_path(output_path: Path) -> str:
@@ -870,95 +903,108 @@ def _execute_openmm_case(record: dict[str, Any]) -> dict[str, Any]:
     repo_root = _repo_root().resolve()
     working_directory = _resolve_repo_or_abs(Path(record["working_directory"]), repo_root)
     working_directory.mkdir(parents=True, exist_ok=True)
-    upstream = repo_root / record["upstream_raw_output_path"]
-    upstream.parent.mkdir(parents=True, exist_ok=True)
-    args = [
-        sys.executable,
-        str(record["script"]),
-        "--platform",
-        "OpenCL",
-        "--test",
-        record["tests"],
-        "--seconds",
-        str(record["seconds"]),
-        "--precision",
-        "single",
-        "--outfile",
-        _absolute_output_path(Path(record["upstream_raw_output_path"])),
-    ]
-    try:
-        result = subprocess.run(
-            args,
-            cwd=working_directory,
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=float(record["timeout_s"]),
-        )
-    except subprocess.TimeoutExpired as exc:
-        record["command_args"] = args
-        record["stdout"] = _subprocess_output_text(exc.stdout)
-        record["stderr"] = _subprocess_output_text(exc.stderr)
-        record["returncode"] = None
-        record.update(
-            {
-                "status": "blocked",
-                "blocker": f"OpenMM command exceeded timeout_s={record['timeout_s']}",
-                "finite": False,
-            }
-        )
-        _write_json(repo_root / record["raw_output_path"], record)
-        return record
-
-    record["command_args"] = args
-    record["stdout"] = result.stdout
-    record["stderr"] = result.stderr
-    record["returncode"] = result.returncode
-    if result.returncode != 0:
-        failure_excerpt = _last_nonempty_line(result.stderr) or _last_nonempty_line(result.stdout)
-        record.update(
-            {
-                "status": "blocked",
-                "blocker": (
-                    f"OpenMM command failed with return code {result.returncode}: "
-                    f"{failure_excerpt}"
-                    if failure_excerpt
-                    else f"OpenMM command failed with return code {result.returncode}"
-                ),
-                "failure_excerpt": failure_excerpt,
-                "finite": False,
-            }
-        )
-    else:
-        benchmarks = _load_openmm_benchmarks(upstream)
-        if benchmarks:
-            values = [
-                float(row["ns_per_day"])
-                for row in benchmarks
-                if row.get("ns_per_day") is not None
-            ]
-            record.update(
-                {
-                    "status": "ok",
-                    "blocker": None,
-                    "benchmarks": benchmarks,
-                    "benchmark_count": len(benchmarks),
-                    "ns_per_day": min(values) if values else None,
-                    "timing_value": min(values) if values else None,
-                    "finite": bool(values),
-                }
-            )
+    raw_output_rel = record.get("raw_output_path")
+    upstream_rel = record.get("upstream_raw_output_path")
+    with ExitStack() as stack:
+        if upstream_rel is None:
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="m5max-openmm-")))
+            upstream = tmp_dir / f"{record.get('case', 'case')}-upstream.json"
+            outfile_arg = str(upstream.resolve())
         else:
+            upstream = _resolve_repo_or_abs(Path(upstream_rel), repo_root)
+            upstream.parent.mkdir(parents=True, exist_ok=True)
+            outfile_arg = _absolute_output_path(Path(upstream_rel))
+        args = [
+            sys.executable,
+            str(record["script"]),
+            "--platform",
+            "OpenCL",
+            "--test",
+            record["tests"],
+            "--seconds",
+            str(record["seconds"]),
+            "--precision",
+            "single",
+            "--outfile",
+            outfile_arg,
+        ]
+        try:
+            result = subprocess.run(
+                args,
+                cwd=working_directory,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=float(record["timeout_s"]),
+            )
+        except subprocess.TimeoutExpired as exc:
+            record["command_args"] = args
+            record["stdout"] = _subprocess_output_text(exc.stdout)
+            record["stderr"] = _subprocess_output_text(exc.stderr)
+            record["returncode"] = None
             record.update(
                 {
-                    "status": "diagnostic",
-                    "blocker": "OpenMM command produced no benchmark rows",
-                    "benchmarks": [],
-                    "benchmark_count": 0,
+                    "status": "blocked",
+                    "blocker": f"OpenMM command exceeded timeout_s={record['timeout_s']}",
                     "finite": False,
                 }
             )
-    _write_json(repo_root / record["raw_output_path"], record)
+            if raw_output_rel is not None:
+                _write_json(_resolve_repo_or_abs(Path(raw_output_rel), repo_root), record)
+            return record
+
+        record["command_args"] = args
+        record["stdout"] = result.stdout
+        record["stderr"] = result.stderr
+        record["returncode"] = result.returncode
+        if result.returncode != 0:
+            failure_excerpt = (
+                _last_nonempty_line(result.stderr) or _last_nonempty_line(result.stdout)
+            )
+            record.update(
+                {
+                    "status": "blocked",
+                    "blocker": (
+                        f"OpenMM command failed with return code {result.returncode}: "
+                        f"{failure_excerpt}"
+                        if failure_excerpt
+                        else f"OpenMM command failed with return code {result.returncode}"
+                    ),
+                    "failure_excerpt": failure_excerpt,
+                    "finite": False,
+                }
+            )
+        else:
+            benchmarks = _load_openmm_benchmarks(upstream)
+            if benchmarks:
+                values = [
+                    float(row["ns_per_day"])
+                    for row in benchmarks
+                    if row.get("ns_per_day") is not None
+                ]
+                record.update(
+                    {
+                        "status": "ok",
+                        "blocker": None,
+                        "benchmarks": benchmarks,
+                        "benchmark_count": len(benchmarks),
+                        "ns_per_day": min(values) if values else None,
+                        "timing_value": min(values) if values else None,
+                        "finite": bool(values),
+                    }
+                )
+            else:
+                record.update(
+                    {
+                        "status": "diagnostic",
+                        "blocker": "OpenMM command produced no benchmark rows",
+                        "benchmarks": [],
+                        "benchmark_count": 0,
+                        "finite": False,
+                    }
+                )
+    if raw_output_rel is not None:
+        _write_json(_resolve_repo_or_abs(Path(raw_output_rel), repo_root), record)
     return record
 
 
@@ -1008,6 +1054,7 @@ def _stage_file_if_changed(source: Path, dest: Path) -> bool:
 
 def _execute_lammps_case(record: dict[str, Any]) -> dict[str, Any]:
     repo_root = _repo_root()
+    raw_output_rel = record.get("raw_output_path")
     probe = _probe_lammps()
     executable = probe.get("packaged_executable")
     if not executable:
@@ -1018,44 +1065,55 @@ def _execute_lammps_case(record: dict[str, Any]) -> dict[str, Any]:
                 "finite": False,
             }
         )
-        _write_json(repo_root / record["raw_output_path"], record)
+        if raw_output_rel is not None:
+            _write_json(_resolve_repo_or_abs(Path(raw_output_rel), repo_root), record)
         return record
 
-    work_dir = repo_root / record["work_dir"]
-    work_dir.mkdir(parents=True, exist_ok=True)
-    for relative in (record["input_script"], *record["dependencies"]):
-        source = _resolve_repo_or_abs(Path(relative), repo_root)
-        _stage_file_if_changed(source, work_dir / source.name)
-    screen_path = work_dir / "screen.txt"
-    log_path = work_dir / "log.lammps"
-    args = [
-        str(executable),
-        "-screen",
-        str(screen_path),
-        "-log",
-        str(log_path),
-        "-nocite",
-        "-sf",
-        "gpu",
-        "-pk",
-        "gpu",
-        "1",
-        "platform",
-        "0",
-        "-in",
-        Path(record["input_script"]).name,
-    ]
-    result = subprocess.run(args, cwd=work_dir, text=True, capture_output=True, check=False)
-    record["command_args"] = args
-    record["stdout"] = result.stdout
-    record["stderr"] = result.stderr
-    record["returncode"] = result.returncode
-    record["screen_output_path"] = str(screen_path.relative_to(repo_root))
-    record["log_output_path"] = str(log_path.relative_to(repo_root))
-    text = (
-        _read_text(log_path) + "\n" + _read_text(screen_path) + "\n"
-        + result.stdout + result.stderr
-    )
+    work_dir_rel = record.get("work_dir")
+    with ExitStack() as stack:
+        ephemeral = work_dir_rel is None
+        if ephemeral:
+            work_dir = Path(
+                stack.enter_context(tempfile.TemporaryDirectory(prefix="m5max-lammps-"))
+            )
+        else:
+            work_dir = _resolve_repo_or_abs(Path(work_dir_rel), repo_root)
+            work_dir.mkdir(parents=True, exist_ok=True)
+        for relative in (record["input_script"], *record["dependencies"]):
+            source = _resolve_repo_or_abs(Path(relative), repo_root)
+            _stage_file_if_changed(source, work_dir / source.name)
+        screen_path = work_dir / "screen.txt"
+        log_path = work_dir / "log.lammps"
+        args = [
+            str(executable),
+            "-screen",
+            str(screen_path),
+            "-log",
+            str(log_path),
+            "-nocite",
+            "-sf",
+            "gpu",
+            "-pk",
+            "gpu",
+            "1",
+            "platform",
+            "0",
+            "-in",
+            Path(record["input_script"]).name,
+        ]
+        result = subprocess.run(args, cwd=work_dir, text=True, capture_output=True, check=False)
+        record["command_args"] = args
+        record["stdout"] = result.stdout
+        record["stderr"] = result.stderr
+        record["returncode"] = result.returncode
+        record["screen_output_path"] = (
+            None if ephemeral else _display_path(screen_path, repo_root)
+        )
+        record["log_output_path"] = None if ephemeral else _display_path(log_path, repo_root)
+        text = (
+            _read_text(log_path) + "\n" + _read_text(screen_path) + "\n"
+            + result.stdout + result.stderr
+        )
     loop = _parse_lammps_loop_time(text)
     if result.returncode != 0:
         failure_excerpt = _first_lammps_error_line(text)
@@ -1103,7 +1161,8 @@ def _execute_lammps_case(record: dict[str, Any]) -> dict[str, Any]:
                 "finite": loop_time_s > 0.0,
             }
         )
-    _write_json(repo_root / record["raw_output_path"], record)
+    if raw_output_rel is not None:
+        _write_json(_resolve_repo_or_abs(Path(raw_output_rel), repo_root), record)
     return record
 
 
@@ -1138,7 +1197,7 @@ def _parse_lammps_loop_time(text: str) -> tuple[float, int, int, int] | None:
     )
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1154,7 +1213,7 @@ def _parse_args() -> argparse.Namespace:
         default=None,
     )
     lammps.add_argument("--classify-only", action="store_true")
-    lammps.add_argument("--output-root", type=Path, default=RESULT_ROOT)
+    lammps.add_argument("--output-root", type=Path, default=None)
     lammps.add_argument("--json", action="store_true")
     lammps.add_argument("--output", type=Path)
 
@@ -1167,20 +1226,20 @@ def _parse_args() -> argparse.Namespace:
     )
     openmm.add_argument("--dry-run", action="store_true")
     openmm.add_argument("--seconds", type=float, default=30.0)
-    openmm.add_argument("--output-root", type=Path, default=RESULT_ROOT)
+    openmm.add_argument("--output-root", type=Path, default=None)
     openmm.add_argument("--json", action="store_true")
     openmm.add_argument("--output", type=Path)
 
     run = subparsers.add_parser("run")
     run.add_argument("--seconds", type=float, default=30.0)
-    run.add_argument("--output-root", type=Path, default=RESULT_ROOT)
+    run.add_argument("--output-root", type=Path, default=None)
     run.add_argument("--json", action="store_true")
 
     validate = subparsers.add_parser("validate")
     validate.add_argument("--manifest", type=Path, required=True)
     validate.add_argument("--json", action="store_true")
 
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":

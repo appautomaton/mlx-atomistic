@@ -1,11 +1,12 @@
+import builtins
 import importlib.util
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import mlx.core as mx
 import numpy as np
 import pytest
 
@@ -59,6 +60,35 @@ _EXPLICIT_PREP_PATH = ROOT / "scripts" / "prepare_openmm_dhfr_explicit.py"
 _EXPLICIT_PREP = _load_script_module("prepare_openmm_dhfr_explicit_under_test", _EXPLICIT_PREP_PATH)
 _OPENMM_BENCH_PATH = ROOT / "scripts" / "benchmark_openmm_opencl.py"
 _OPENMM_BENCH = _load_script_module("benchmark_openmm_opencl_under_test", _OPENMM_BENCH_PATH)
+_OPENMM_DHFR_BENCH_PATH = ROOT / "scripts" / "benchmark_openmm_dhfr.py"
+_OPENMM_DHFR_BENCH = _load_script_module(
+    "benchmark_openmm_dhfr_under_test", _OPENMM_DHFR_BENCH_PATH
+)
+_LAMMPS_BENCH_PATH = ROOT / "scripts" / "benchmark_lammps_opencl.py"
+_LAMMPS_BENCH = _load_script_module("benchmark_lammps_opencl_under_test", _LAMMPS_BENCH_PATH)
+_M5MAX_BENCH_PATH = ROOT / "scripts" / "benchmark_m5max_reference.py"
+_M5MAX_BENCH = _load_script_module(
+    "benchmark_m5max_reference_cli_under_test", _M5MAX_BENCH_PATH
+)
+
+
+def _block_openmm_imports(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Intercept imports of openmm in-process without spawning a subprocess."""
+
+    attempted: list[str] = []
+    for name in list(sys.modules):
+        if name == "openmm" or name.startswith("openmm."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    real_import = builtins.__import__
+
+    def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "openmm" or name.startswith("openmm."):
+            attempted.append(name)
+            raise ImportError("synthetic missing openmm")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _guarded_import)
+    return attempted
 
 
 def test_benchmark_documentation_has_one_index_and_decision_ledgers():
@@ -850,14 +880,17 @@ def test_cadence_sensitivity_compares_each_size_to_own_baseline():
     assert all(item["evaluation_sync_delta"] == 1 for item in comparisons)
 
 
-def test_openmm_opencl_unavailable_platform_non_json_does_not_crash(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
+def test_openmm_opencl_unavailable_platform_non_json_does_not_crash(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
     csv_path = tmp_path / "blocked-openmm.csv"
-
-    result = subprocess.run(
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_BENCH_PATH),
             "--platform",
             "DefinitelyMissing",
             "--particles",
@@ -869,15 +902,14 @@ def test_openmm_opencl_unavailable_platform_non_json_does_not_crash(tmp_path):
             "--csv",
             str(csv_path),
         ],
-        text=True,
-        capture_output=True,
-        check=False,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "blocked" in result.stdout
-    assert "DefinitelyMissing" in result.stdout
-    assert "available_platforms=" in result.stdout
+    _OPENMM_BENCH.main()
+    stdout = capsys.readouterr().out
+
+    assert "blocked" in stdout
+    assert "DefinitelyMissing" in stdout
+    assert "available_platforms=" in stdout
     csv_text = csv_path.read_text()
     assert "status" in csv_text
     assert "blocked" in csv_text
@@ -1318,17 +1350,13 @@ def test_openmm_controlled_tip4p_case_reference_ok():
     _assert_tip4p_controlled_ok(payload)
 
 
-def test_openmm_import_failure_reports_blocked_json(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-    repo_root = Path(__file__).resolve().parents[1]
-    (tmp_path / "openmm.py").write_text("raise ImportError('synthetic missing openmm')\n")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(repo_root)))
-
-    result = subprocess.run(
+def test_openmm_import_failure_reports_blocked_json(monkeypatch, capsys):
+    attempted = _block_openmm_imports(monkeypatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_BENCH_PATH),
             "--platform",
             "OpenCL",
             "--particles",
@@ -1337,15 +1365,12 @@ def test_openmm_import_failure_reports_blocked_json(tmp_path):
             "1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
-        cwd=repo_root,
-        env=env,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    payload = json.loads(result.stdout)
+    _OPENMM_BENCH.main()
+    payload = json.loads(capsys.readouterr().out)
+
+    assert attempted
     _assert_reference_payload(
         payload,
         engine="openmm-reference",
@@ -1354,15 +1379,15 @@ def test_openmm_import_failure_reports_blocked_json(tmp_path):
     )
     assert payload["status"] == "blocked"
     assert "OpenMM import unavailable" in payload["blocker"]
+    assert "synthetic missing openmm" in payload["blocker"]
 
 
-def test_openmm_invalid_input_exits_nonzero():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-
-    result = subprocess.run(
+def test_openmm_invalid_input_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_BENCH_PATH),
             "--platform",
             "DefinitelyMissing",
             "--particles",
@@ -1371,26 +1396,19 @@ def test_openmm_invalid_input_exits_nonzero():
             "1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
     )
 
-    assert result.returncode != 0
-    assert "particles must be positive" in result.stderr
+    with pytest.raises(ValueError, match="particles must be positive"):
+        _OPENMM_BENCH.main()
 
 
-def test_openmm_import_failure_does_not_mask_invalid_input(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-    repo_root = Path(__file__).resolve().parents[1]
-    (tmp_path / "openmm.py").write_text("raise ImportError('synthetic missing openmm')\n")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(repo_root)))
-
-    result = subprocess.run(
+def test_openmm_import_failure_does_not_mask_invalid_input(monkeypatch):
+    attempted = _block_openmm_imports(monkeypatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_BENCH_PATH),
             "--platform",
             "OpenCL",
             "--particles",
@@ -1399,16 +1417,11 @@ def test_openmm_import_failure_does_not_mask_invalid_input(tmp_path):
             "1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
-        cwd=repo_root,
-        env=env,
     )
 
-    assert result.returncode != 0
-    assert "particles must be positive" in result.stderr
-    assert "synthetic missing openmm" not in result.stderr
+    with pytest.raises(ValueError, match="particles must be positive"):
+        _OPENMM_BENCH.main()
+    assert attempted == []
 
 
 def test_openmm_jac_missing_inputs_report_normalized_blocker(tmp_path):
@@ -1483,17 +1496,13 @@ def test_openmm_dhfr_unavailable_platform_reports_blocked_json():
     assert payload["atom_count"] and payload["atom_count"] > 0
 
 
-def test_openmm_dhfr_invalid_input_exits_nonzero_before_import(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_dhfr.py"
-    repo_root = Path(__file__).resolve().parents[1]
-    (tmp_path / "openmm.py").write_text("raise ImportError('synthetic missing openmm')\n")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(repo_root)))
-
-    result = subprocess.run(
+def test_openmm_dhfr_invalid_input_exits_nonzero_before_import(monkeypatch):
+    attempted = _block_openmm_imports(monkeypatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_DHFR_BENCH_PATH),
             "--case",
             "dhfr-implicit",
             "--platform",
@@ -1502,25 +1511,19 @@ def test_openmm_dhfr_invalid_input_exits_nonzero_before_import(tmp_path):
             "-1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
-        cwd=repo_root,
-        env=env,
     )
 
-    assert result.returncode != 0
-    assert "steps must be positive" in result.stderr
-    assert "synthetic missing openmm" not in result.stderr
+    with pytest.raises(ValueError, match="steps must be positive"):
+        _OPENMM_DHFR_BENCH.main()
+    assert attempted == []
 
 
-def test_openmm_controlled_case_invalid_input_exits_nonzero():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-
-    result = subprocess.run(
+def test_openmm_controlled_case_invalid_input_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_BENCH_PATH),
             "--case",
             "gbsa-obc-small",
             "--platform",
@@ -1531,26 +1534,19 @@ def test_openmm_controlled_case_invalid_input_exits_nonzero():
             "1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
     )
 
-    assert result.returncode != 0
-    assert "particles must be positive" in result.stderr
+    with pytest.raises(ValueError, match="particles must be positive"):
+        _OPENMM_BENCH.main()
 
 
-def test_openmm_tip4p_invalid_particle_count_exits_nonzero_before_import(tmp_path):
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_openmm_opencl.py"
-    repo_root = Path(__file__).resolve().parents[1]
-    (tmp_path / "openmm.py").write_text("raise ImportError('synthetic missing openmm')\n")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join((str(tmp_path), str(repo_root)))
-
-    result = subprocess.run(
+def test_openmm_tip4p_invalid_particle_count_exits_nonzero_before_import(monkeypatch):
+    attempted = _block_openmm_imports(monkeypatch)
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_OPENMM_BENCH_PATH),
             "--case",
             "tip4p-ew-water",
             "--platform",
@@ -1561,16 +1557,11 @@ def test_openmm_tip4p_invalid_particle_count_exits_nonzero_before_import(tmp_pat
             "1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
-        cwd=repo_root,
-        env=env,
     )
 
-    assert result.returncode != 0
-    assert "particles must be a multiple of 4 for tip4p-ew-water" in result.stderr
-    assert "synthetic missing openmm" not in result.stderr
+    with pytest.raises(ValueError, match="particles must be a multiple of 4 for tip4p-ew-water"):
+        _OPENMM_BENCH.main()
+    assert attempted == []
 
 
 def test_same_workload_comparison_summary_computes_only_comparable_ratios():
@@ -2809,26 +2800,22 @@ def test_lammps_opencl_unsupported_fixture_reports_normalized_blocker():
     assert payload["opencl_device_applied"] is False
 
 
-def test_lammps_invalid_input_exits_nonzero():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_lammps_opencl.py"
-
-    result = subprocess.run(
+def test_lammps_invalid_input_exits_nonzero(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
         [
-            sys.executable,
-            str(script),
+            str(_LAMMPS_BENCH_PATH),
             "--particles",
             "-1",
             "--steps",
             "1",
             "--json",
         ],
-        text=True,
-        capture_output=True,
-        check=False,
     )
 
-    assert result.returncode != 0
-    assert "particles must be positive" in result.stderr
+    with pytest.raises(ValueError, match="particles must be positive"):
+        _LAMMPS_BENCH.main()
 
 
 def test_reference_payload_allows_diagnostic_status():
@@ -2884,7 +2871,7 @@ def test_m5max_reference_environment_probe_reports_reference_engines():
         timing_metric="environment_probe",
     )
     assert payload["status"] in {"ok", "diagnostic"}
-    assert payload["raw_output_path"] == "results/m5max-reference/environment.json"
+    assert payload["raw_output_path"] is None
     cases = {case["engine"]: case for case in payload["cases"]}
     assert {"openmm-reference", "lammps-reference"} == set(cases)
     assert cases["openmm-reference"]["status"] in {"ok", "diagnostic"}
@@ -2897,30 +2884,16 @@ def test_m5max_reference_environment_probe_reports_reference_engines():
 
 
 @pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
-def test_m5max_reference_lammps_classify_only_covers_official_cases():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_m5max_reference.py"
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "lammps",
-            "--classify-only",
-            "--json",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    payload = json.loads(result.stdout)
+def test_m5max_reference_lammps_classify_only_covers_official_cases(capsys, tmp_path):
+    _M5MAX_BENCH.main(["lammps", "--classify-only", "--json"])
+    payload = json.loads(capsys.readouterr().out)
     _assert_reference_payload(
         payload,
         engine="lammps-reference",
         benchmark_name="m5max_lammps_official",
         timing_metric="loop_time_s",
     )
+    assert payload["raw_output_path"] is None
     cases = {case["case"]: case for case in payload["cases"]}
     assert set(cases) == {"lj", "chain", "eam", "chute", "rhodo"}
     assert payload["status"] == "diagnostic"
@@ -2936,36 +2909,33 @@ def test_m5max_reference_lammps_classify_only_covers_official_cases():
             assert "vendors" not in Path(dep).parts
         assert "lammps/stable_22Jul2025" in case["input_script"]
         assert Path(case["input_script"]).name == f"in.{case['case']}"
-        assert case["work_dir"].startswith("results/m5max-reference/lammps/")
+        assert case["work_dir"] is None
+        assert case["raw_output_path"] is None
         assert case["command"].startswith("uv run python scripts/benchmark_m5max_reference.py")
         assert case["blocker"] == "classification only; benchmark not executed"
 
+    out_root = tmp_path / "m5max-lammps"
+    _M5MAX_BENCH.main(
+        ["lammps", "--classify-only", "--output-root", str(out_root), "--json"]
+    )
+    opt_in = json.loads(capsys.readouterr().out)
+    assert opt_in["raw_output_path"] == str(out_root / "lammps" / "manifest.json")
+    for case in opt_in["cases"]:
+        assert case["work_dir"] == str(out_root / "lammps" / case["case"] / "work")
+        assert case["raw_output_path"] == str(out_root / "lammps" / f"{case['case']}.json")
+
 
 @pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
-def test_m5max_reference_openmm_dry_run_covers_named_systems():
-    script = Path(__file__).resolve().parents[1] / "scripts" / "benchmark_m5max_reference.py"
-
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(script),
-            "openmm",
-            "--dry-run",
-            "--json",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    payload = json.loads(result.stdout)
+def test_m5max_reference_openmm_dry_run_covers_named_systems(capsys, tmp_path):
+    _M5MAX_BENCH.main(["openmm", "--dry-run", "--json"])
+    payload = json.loads(capsys.readouterr().out)
     _assert_reference_payload(
         payload,
         engine="openmm-reference",
         benchmark_name="m5max_openmm_official",
         timing_metric="ns_per_day",
     )
+    assert payload["raw_output_path"] is None
     cases = {case["case"]: case for case in payload["cases"]}
     assert set(cases) == {"dhfr", "apoa1", "amber20"}
     assert [case["case"] for case in payload["cases"]] == ["dhfr", "apoa1", "amber20"]
@@ -2987,8 +2957,17 @@ def test_m5max_reference_openmm_dry_run_covers_named_systems():
         assert "--platform OpenCL" in case["command"]
         assert "--precision single" in case["command"]
         assert case["timeout_s"] == 1200
-        assert case["raw_output_path"].startswith("results/m5max-reference/openmm/")
+        assert case["raw_output_path"] is None
         assert case["blocker"] == "dry run; benchmark not executed"
+
+    out_root = tmp_path / "m5max-openmm"
+    _M5MAX_BENCH.main(
+        ["openmm", "--dry-run", "--output-root", str(out_root), "--json"]
+    )
+    opt_in = json.loads(capsys.readouterr().out)
+    assert opt_in["raw_output_path"] == str(out_root / "openmm" / "manifest.json")
+    for case in opt_in["cases"]:
+        assert case["raw_output_path"] == str(out_root / "openmm" / f"{case['case']}.json")
 
 
 @pytest.mark.data  # needs materialized reference inputs, skipped on CI fast lane
@@ -3290,3 +3269,268 @@ def test_dft_relaxation_benchmark_json_and_csv_smoke(tmp_path, capsys):
     assert payload["steps_completed"] == 1
     assert "stress" in payload
     assert csv_path.read_text().startswith("status,steps_completed")
+
+
+def test_pme_performance_default_cli_skips_disk_write_and_syncs_before_zero_warmup(
+    monkeypatch,
+    capsys,
+):
+    stub_payload = {
+        "benchmark_name": "pme_performance",
+        "status": "ok",
+        "finite": True,
+        "parity": {"fixture": "small", "status": "ok", "passed": True},
+        "diagnostics": {"atom_count": 4, "mesh_shape": [4, 4, 4]},
+        "timings": [],
+        "raw_output_path": "placeholder",
+    }
+    monkeypatch.setattr(pme_performance, "build_payload", lambda **_kw: dict(stub_payload))
+
+    def _forbidden_write(*_args, **_kwargs):
+        raise AssertionError("_write_payload must not run when --out-dir is omitted")
+
+    monkeypatch.setattr(pme_performance, "_write_payload", _forbidden_write)
+    pme_performance.main(["--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["raw_output_path"] is None
+
+    events: list[str] = []
+    real_sync = pme_performance.mx.synchronize
+    real_clock = pme_performance.perf_counter
+
+    def _spy_sync(*args, **kwargs):
+        events.append("sync")
+        return real_sync(*args, **kwargs)
+
+    def _spy_clock():
+        events.append("clock")
+        return real_clock()
+
+    monkeypatch.setattr(pme_performance.mx, "synchronize", _spy_sync)
+    monkeypatch.setattr(pme_performance, "perf_counter", _spy_clock)
+    row = pme_performance._time(
+        "zero_warmup_sync",
+        "pme",
+        lambda: mx.array([1.0], dtype=mx.float32),
+        eval_outputs=pme_performance._eval_all,
+        warmups=0,
+        iterations=1,
+    )
+    assert row.iterations == 1
+    assert events[:2] == ["sync", "clock"]
+
+    influence = mx.ones((4, 4, 4), dtype=mx.float32) * 2.0
+    rho_hat = mx.ones((4, 4, 4), dtype=mx.complex64) * (1.0 + 0.5j)
+    k_components = [
+        mx.ones((4, 4, 4), dtype=mx.float32) * float(axis + 1)
+        for axis in range(3)
+    ]
+    out = pme_performance._inverse_fft_potential_and_fields(
+        influence,
+        rho_hat,
+        k_components,
+        64,
+    )
+    mx.eval(*out)
+    ref = (
+        mx.real(mx.fft.ifftn(influence * rho_hat)) * 64.0,
+        *[
+            mx.real(mx.fft.ifftn((-1j * k_axis) * influence * rho_hat)) * 64.0
+            for k_axis in k_components
+        ],
+    )
+    mx.eval(*ref)
+    for actual, expected in zip(out, ref, strict=True):
+        np.testing.assert_allclose(np.asarray(actual), np.asarray(expected), atol=1e-5)
+
+    monkeypatch.setattr(pme_performance.mx, "get_active_memory", lambda: 1000)
+    monkeypatch.setattr(pme_performance.mx, "get_cache_memory", lambda: 2500)
+    assert pme_performance._active_plus_cache_memory_bytes() == 3500
+    monkeypatch.setattr(
+        pme_performance.mx,
+        "get_cache_memory",
+        lambda: (_ for _ in ()).throw(RuntimeError("unavailable")),
+    )
+    assert pme_performance._active_plus_cache_memory_bytes() is None
+
+
+def test_m5max_reference_opt_in_output_and_unchanged_json_skip(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    target = tmp_path / "env.json"
+    payload = {"status": "ok", "value": 1}
+    assert _M5MAX_BENCH._write_json(target, payload) is True
+    mtime_first = target.stat().st_mtime_ns
+    assert _M5MAX_BENCH._write_json(target, payload) is False
+    assert target.stat().st_mtime_ns == mtime_first
+    assert _M5MAX_BENCH._write_json(target, {"status": "ok", "value": 2}) is True
+
+    outside = tmp_path / "outside.json"
+    outside.write_text('{"keep": true}\n', encoding="utf-8")
+    link_target = tmp_path / "link.json"
+    link_target.symlink_to(outside)
+    assert _M5MAX_BENCH._write_json(link_target, payload) is True
+    assert not link_target.is_symlink()
+    assert json.loads(outside.read_text(encoding="utf-8")) == {"keep": True}
+
+    out_env = tmp_path / "explicit-env.json"
+    _M5MAX_BENCH.main(["environment", "--output", str(out_env), "--json"])
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["raw_output_path"] == str(out_env)
+    assert out_env.is_file()
+
+    write_calls: list[Path] = []
+    real_write = _M5MAX_BENCH._write_json
+
+    def _spy_write(path: Path, data: dict):
+        write_calls.append(Path(path))
+        return real_write(path, data)
+
+    monkeypatch.setattr(_M5MAX_BENCH, "_write_json", _spy_write)
+    monkeypatch.setattr(
+        _M5MAX_BENCH,
+        "build_lammps_payload",
+        lambda **_kw: {"status": "diagnostic", "blocker": None, "cases": []},
+    )
+    monkeypatch.setattr(
+        _M5MAX_BENCH,
+        "build_openmm_payload",
+        lambda **_kw: {"status": "diagnostic", "blocker": None, "cases": []},
+    )
+    _M5MAX_BENCH.main(["run", "--json"])
+    run_stdout = json.loads(capsys.readouterr().out)
+    assert run_stdout["result_root"] is None
+    assert run_stdout["environment"]["raw_output_path"] is None
+    assert write_calls == []
+
+    explicit_root = tmp_path / "suite-out"
+    _M5MAX_BENCH.main(["run", "--output-root", str(explicit_root), "--json"])
+    run_written = json.loads(capsys.readouterr().out)
+    assert run_written["result_root"] == str(explicit_root)
+    assert (explicit_root / "manifest.json").is_file()
+    assert (explicit_root / "environment.json").is_file()
+    assert (explicit_root / "lammps" / "manifest.json").is_file()
+    assert (explicit_root / "openmm" / "manifest.json").is_file()
+
+
+def test_md_performance_rss_platform_units_and_pre_timer_eval(monkeypatch):
+    monkeypatch.setattr(
+        md_performance.resource,
+        "getrusage",
+        lambda _who: SimpleNamespace(ru_maxrss=2 * 1024 * 1024),
+    )
+    monkeypatch.setattr(md_performance.sys, "platform", "darwin")
+    assert md_performance._max_rss_mb() == pytest.approx(2.0)
+
+    monkeypatch.setattr(
+        md_performance.resource,
+        "getrusage",
+        lambda _who: SimpleNamespace(ru_maxrss=12_000_000),
+    )
+    monkeypatch.setattr(md_performance.sys, "platform", "linux")
+    assert md_performance._max_rss_mb() == pytest.approx(12_000_000 / 1024.0)
+
+    events: list[str] = []
+    real_eval = md_performance.mx.eval
+    real_clock = md_performance.perf_counter
+
+    def _spy_eval(*args, **kwargs):
+        events.append("eval")
+        return real_eval(*args, **kwargs)
+
+    def _spy_clock():
+        events.append("clock")
+        return real_clock()
+
+    monkeypatch.setattr(md_performance.mx, "eval", _spy_eval)
+    monkeypatch.setattr(md_performance, "perf_counter", _spy_clock)
+    md_performance.run_synthetic_case(particles=8, steps=1, dt=0.002, mode="dense")
+    assert events[0] == "eval"
+    assert "clock" in events
+
+    events.clear()
+    md_performance.run_batched_synthetic_case(particles=8, replicas=2, steps=1, dt=0.002)
+    assert events[0] == "eval"
+    assert "clock" in events
+
+    sync_events: list[str] = []
+    real_sync = md_performance.mx.synchronize
+
+    def _spy_sync(*args, **kwargs):
+        sync_events.append("sync")
+        return real_sync(*args, **kwargs)
+
+    def _spy_atp_clock():
+        sync_events.append("clock")
+        return real_clock()
+
+    from mlx_atomistic.prep.io import synthetic_prepared_system
+
+    monkeypatch.setattr(md_performance.mx, "synchronize", _spy_sync)
+    monkeypatch.setattr(md_performance, "perf_counter", _spy_atp_clock)
+    md_performance.run_atp_case(
+        prepared=synthetic_prepared_system(),
+        steps=1,
+        dt=0.001,
+        sample_interval=1,
+        diagnostic_interval=1,
+        constraint_max_iterations=2,
+        require_production=False,
+    )
+    assert sync_events[0] == "sync"
+    assert "clock" in sync_events
+
+
+def test_aceff2_benchmark_caches_package_identity_without_extra_weight_load(monkeypatch):
+    bench = _load_script_module(
+        "benchmark_aceff2_dedup_under_test", ROOT / "scripts" / "benchmark_aceff2.py"
+    )
+    from tests.helpers.tensornet2_numpy_oracle import make_synthetic_tensornet2_fixture
+
+    cfg_dict, sd = make_synthetic_tensornet2_fixture(seed=0, coulomb_cutoff=None, scale=0.05)
+    load_calls = {"count": 0}
+    min_trace: list[str] = []
+
+    def _fake_load_package(_target):
+        load_calls["count"] += 1
+        mx_sd = {k: mx.array(np.asarray(v, dtype=np.float32)) for k, v in sd.items()}
+        return SimpleNamespace(
+            config=cfg_dict,
+            weights=mx_sd,
+            manifest={
+                "identity": {"source_sha256": "src_sha_test"},
+                "files": [{"path": "model.safetensors", "sha256": "model_sha_test"}],
+            },
+        )
+
+    real_eval = bench.mx.eval
+    real_min = bench.minimize_energy
+
+    def _spy_eval(*args, **kwargs):
+        if len(args) == 1 and getattr(args[0], "shape", None) == (7, 3):
+            min_trace.append("eval_pos1")
+        return real_eval(*args, **kwargs)
+
+    def _spy_minimize(*args, **kwargs):
+        min_trace.append("minimize_energy")
+        return real_min(*args, **kwargs)
+
+    monkeypatch.setattr(bench, "load_mlip_safetensors_package", _fake_load_package)
+    monkeypatch.setattr(bench.mx, "eval", _spy_eval)
+    monkeypatch.setattr(bench, "minimize_energy", _spy_minimize)
+    payload = bench.run_benchmark(
+        mode="dev",
+        fixture="acetate",
+        batch_sizes=(1,),
+        order=("cpu",),
+        synthetic=False,
+        warmup=0,
+        repeats=1,
+    )
+    # One slot loads the package once instead of loading and discarding an extra time.
+    assert load_calls["count"] == 1
+    assert payload["runtime"]["source_sha256"] == "src_sha_test"
+    assert payload["runtime"]["model_sha256"] == "model_sha_test"
+    assert min_trace[:2] == ["eval_pos1", "minimize_energy"]

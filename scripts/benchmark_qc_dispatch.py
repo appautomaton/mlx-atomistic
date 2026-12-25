@@ -516,6 +516,7 @@ def _evaluate_formal_row_eligibility(
     ac_power_verified: bool = False,
     quiescent_host_verified: bool = False,
     calibration_window_approved: bool = False,
+    route_failure_reasons: tuple[str, ...] | list[str] = (),
 ) -> tuple[bool, str, list[str]]:
     reasons: list[str] = []
     if mode != "formal":
@@ -534,6 +535,9 @@ def _evaluate_formal_row_eligibility(
         reasons.append("ozaki backend was not compared against CPU baseline")
     if not route_checks_passed:
         reasons.append("route verification did not pass")
+        for reason in route_failure_reasons:
+            if reason and reason not in reasons:
+                reasons.append(reason)
     if memory_cap_bytes is None or memory_cap_bytes <= 0:
         reasons.append("memory_cap_undeclared")
     if not memory_checked:
@@ -601,6 +605,9 @@ def _build_structural_only_row(
             "calibration_window_approved": False,
         },
         "ozaki_available": None,
+        "ozaki_gpu_executed": False,
+        "route_checks_passed": False,
+        "route_failure_reasons": [],
         "executed_route": None,
         "auto_backend": None,
         "comparison_status": "not_compared",
@@ -624,6 +631,8 @@ def _build_structural_only_row(
         "memory_gate_passed": None,
         "sampled_active_plus_cache_bytes": None,
         "peak_active_bytes": None,
+        "sampled_active_plus_cache_bytes_by_backend": {},
+        "peak_active_bytes_by_backend": {},
         "source_sha": source_sha,
         "source_sha256": source_sha256,
         "fixture_digest": _fixture_digest(method, case),
@@ -667,19 +676,25 @@ def _stage_telemetry(resolved: str, infos: tuple[Any, ...]) -> dict[str, Any]:
     }
 
 
-def _verify_route(method: str, request: str, resolved: str, infos: tuple[Any, ...]) -> None:
+def _verify_route(
+    method: str,
+    request: str,
+    resolved: str,
+    infos: tuple[Any, ...],
+) -> tuple[bool, str | None]:
+    """Validate observed QC backend routing against the requested route."""
     if resolved not in ("cpu", "ozaki") or (request != "auto" and request != resolved):
         raise RuntimeError(f"Unexpected QC route {request} -> {resolved}")
     if resolved == "cpu":
         if any(info.route == "gpu" for info in infos):
             raise RuntimeError(f"Unexpected GPU contraction on CPU route for {method}")
-        return
-    # Legitimate mixed BLAS + GPU routes occur for exact CPU Coulomb J,
+        return True, None
+    # Legitimate mixed BLAS and GPU routes occur for exact CPU Coulomb J,
     # half-transforms with occ < 256, and small tail blocks.
     if any(info.route not in ("blas", "gpu") for info in infos):
         raise RuntimeError(f"Unexpected route label in {request} -> {resolved}")
-    if method == "exchange" and not any(info.route == "gpu" for info in infos):
-        raise RuntimeError("Forced Ozaki exchange did not execute on GPU")
+    if not infos or not any(info.route == "gpu" for info in infos):
+        return False, "ozaki_fell_back_to_blas"
     if (
         method in ("mp2", "ump2")
         and request == "auto"
@@ -689,6 +704,16 @@ def _verify_route(method: str, request: str, resolved: str, infos: tuple[Any, ..
         )
     ):
         raise RuntimeError("Automatic correlation dispatch missed the prepacked path")
+    return True, None
+
+
+def _reset_peak_memory() -> None:
+    if not mx.metal.is_available():
+        return
+    try:
+        mx.reset_peak_memory()
+    except RuntimeError:
+        return
 
 
 def _active_plus_cache_bytes() -> int | None:
@@ -934,22 +959,36 @@ def _measure(
     orders = tuple(permutations(backends))
     chosen: str | None = None
     sampled_memory: int | None = None
+    peak_active: int | None = None
+    sampled_by_backend: dict[str, int | None] = {b: None for b in backends}
+    peak_by_backend: dict[str, int | None] = {b: None for b in backends}
+    route_checks_passed = True
+    route_failure_reasons: list[str] = []
+    ozaki_gpu_seen: list[bool] = []
     errors: dict[str, float] = {}
     compared_backends: list[str] = []
     iterations = repeats if mode == "dev" else repeats + 1
 
     for pair in range(iterations):
         outputs: dict[str, dict[str, Any]] = {}
+        record = mode == "dev" or pair > 0
         for backend in orders[pair % len(orders)]:
+            if record:
+                _reset_peak_memory()
             start = perf_counter()
             payload, infos, resolved, stage_t = run(backend)
             elapsed = perf_counter() - start
-            _verify_route(method, backend, resolved, infos)
+            route_ok, route_reason = _verify_route(method, backend, resolved, infos)
+            if not route_ok:
+                route_checks_passed = False
+                if route_reason and route_reason not in route_failure_reasons:
+                    route_failure_reasons.append(route_reason)
+            if resolved == "ozaki":
+                ozaki_gpu_seen.append(bool(infos) and any(info.route == "gpu" for info in infos))
             if backend == "auto":
                 if chosen is not None and chosen != resolved:
                     raise RuntimeError(f"Unstable dispatch for {method} {case.name}")
                 chosen = resolved
-            record = mode == "dev" or pair > 0
             if record:
                 timings[backend].append(elapsed)
                 if stage_t["transform_s"] is not None:
@@ -958,12 +997,27 @@ def _measure(
                     prepack_s[backend].append(float(stage_t["prepack_s"]))
                 if stage_t["contraction_s"] is not None:
                     contraction_s[backend].append(float(stage_t["contraction_s"]))
+                current_mem = _active_plus_cache_bytes()
+                if current_mem is not None:
+                    prev_sampled = sampled_by_backend[backend]
+                    sampled_by_backend[backend] = (
+                        current_mem if prev_sampled is None else max(prev_sampled, current_mem)
+                    )
+                    sampled_memory = (
+                        current_mem
+                        if sampled_memory is None
+                        else max(sampled_memory, current_mem)
+                    )
+                current_peak = _peak_memory_bytes()
+                if current_peak is not None:
+                    prev_peak = peak_by_backend[backend]
+                    peak_by_backend[backend] = (
+                        current_peak if prev_peak is None else max(prev_peak, current_peak)
+                    )
+                    peak_active = (
+                        current_peak if peak_active is None else max(peak_active, current_peak)
+                    )
             telemetry[backend] = _stage_telemetry(resolved, infos)
-            current_mem = _active_plus_cache_bytes()
-            if current_mem is not None:
-                sampled_memory = (
-                    current_mem if sampled_memory is None else max(sampled_memory, current_mem)
-                )
             outputs[backend] = payload
         baseline = outputs.pop("cpu")
         if outputs:
@@ -989,11 +1043,11 @@ def _measure(
         parity_passed = None
         check_passed = None
 
-    executed_route = chosen if chosen is not None else ("ozaki" if "ozaki" in backends else "cpu")
+    ozaki_gpu_executed = bool(ozaki_gpu_seen) and all(ozaki_gpu_seen)
+    executed_route = "ozaki" if ozaki_gpu_executed else "cpu"
     counterbalanced = (
         len(backends) >= 2 and repeats >= len(orders) and repeats % len(orders) == 0
     )
-    peak_active = _peak_memory_bytes()
     memory_checked = sampled_memory is not None and peak_active is not None
     if not memory_checked or memory_cap_bytes is None:
         memory_gate_passed: bool | None = None
@@ -1010,7 +1064,7 @@ def _measure(
         parity_checked=parity_checked,
         parity_passed=parity_passed,
         compared_backends=compared_backends,
-        route_checks_passed=True,
+        route_checks_passed=route_checks_passed,
         memory_checks_passed=memory_gate_passed,
         power_mode=power_mode,
         memory_checked=memory_checked,
@@ -1018,6 +1072,7 @@ def _measure(
         ac_power_verified=False,
         quiescent_host_verified=False,
         calibration_window_approved=False,
+        route_failure_reasons=route_failure_reasons,
     )
     workload = (
         "formal-calibration"
@@ -1030,12 +1085,14 @@ def _measure(
     )
     oz_speedup = (
         median(timings["cpu"]) / median(timings["ozaki"])
-        if "ozaki" in timings and timings["ozaki"]
+        if "ozaki" in timings and timings["ozaki"] and ozaki_gpu_executed
         else None
     )
     auto_speedup = (
         median(timings["cpu"]) / median(timings["auto"])
-        if "auto" in timings and timings["auto"]
+        if "auto" in timings
+        and timings["auto"]
+        and (chosen != "ozaki" or ozaki_gpu_executed)
         else None
     )
     row: dict[str, Any] = {
@@ -1056,6 +1113,9 @@ def _measure(
             "calibration_window_approved": False,
         },
         "ozaki_available": ozaki_ok,
+        "ozaki_gpu_executed": ozaki_gpu_executed,
+        "route_checks_passed": route_checks_passed,
+        "route_failure_reasons": route_failure_reasons,
         "executed_route": executed_route,
         "auto_backend": chosen,
         "comparison_status": comparison_status,
@@ -1079,6 +1139,8 @@ def _measure(
         "memory_gate_passed": memory_gate_passed,
         "sampled_active_plus_cache_bytes": sampled_memory,
         "peak_active_bytes": peak_active,
+        "sampled_active_plus_cache_bytes_by_backend": sampled_by_backend,
+        "peak_active_bytes_by_backend": peak_by_backend,
         "source_sha": source_sha,
         "source_sha256": source_sha256,
         "fixture_digest": _fixture_digest(method, case),
