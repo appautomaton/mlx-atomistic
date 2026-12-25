@@ -1490,3 +1490,56 @@ def test_scf_retains_projector_cache_for_forces_without_regeneration(monkeypatch
         np.asarray(uncached_forces.forces),
         atol=1.0e-6,
     )
+
+
+def test_compensated_hpsi_policy_is_explicit_and_budgeted():
+    system, mesh, config = _paired_scf_problem(batch_size=2)
+    with pytest.raises(ValueError, match="hpsi_precision"):
+        replace(config, hpsi_precision="unknown")
+    accurate = replace(config, hpsi_precision="compensated")
+    assert "hpsi_precision" not in config.batch_policy()
+    assert accurate.batch_policy()["hpsi_precision"] == "compensated"
+    with mx.stream(mx.cpu), pytest.raises(RuntimeError, match="requires Metal"):
+        run_periodic_scf(system, cutoff_hartree=2.5, kpoint_mesh=mesh, config=accurate)
+    first, _ = _bases()
+    state = _state(first, seed=14)
+    op = PeriodicKohnShamOperator(first, mx.ones(first.grid.shape))
+    standard = _CompactBatch.from_states((state,))
+    limit = op._estimated_batch_transient_bytes((op,), standard)
+    policy = replace(accurate._compact_batch_policy(), max_transient_bytes=limit)
+    with pytest.raises(ValueError, match="transient byte budget"):
+        op._apply_compact(state, policy=policy, prepared_batch=standard)
+
+
+@pytest.mark.gpu
+def test_public_compensated_hpsi_hydrogen_scf_matches_cpu_and_restores_fft(monkeypatch):
+    if not mx.metal.is_available():
+        pytest.skip("Metal unavailable")
+    with mx.stream(mx.cpu):
+        system, mesh, config = _paired_scf_problem(batch_size=2)
+        reference = run_periodic_scf(
+            system, cutoff_hartree=2.5, kpoint_mesh=mesh, n_bands=1, config=config
+        )
+    assert reference.converged
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+    with mx.stream(mx.gpu):
+        system, mesh, config = _paired_scf_problem(batch_size=2)
+        for mode in ("compensated", "standard"):
+            seen = []
+            observer = RuntimeObserver(callback=lambda row, seen=seen: seen.append(row["event"]))
+            result = run_periodic_scf(
+                system,
+                cutoff_hartree=2.5,
+                kpoint_mesh=mesh,
+                n_bands=1,
+                config=replace(config, hpsi_precision=mode),
+                observer=observer,
+            )
+            assert result.converged
+            work = observer.snapshot()["work_counters"]
+            assert work["hpsi_calls"] > 0
+            assert seen.count("compensated_hpsi") == (
+                work["hpsi_calls"] if mode == "compensated" else 0
+            )
+            assert result.total_energy == pytest.approx(reference.total_energy, abs=2e-5, rel=0)
+            np.testing.assert_allclose(result.density, reference.density, atol=2e-5, rtol=0)

@@ -95,6 +95,11 @@ def _estimated_batch_transient_bytes(
         + kinetic_index_bytes
         + captured_density_lanes * batch.grid_size * 4
     )
+    if batch.hpsi_precision == "compensated":
+        # Two grid buffers are already included. Reserve the live orbitals,
+        # potential product, roots and their conjugates during the forward pass.
+        estimate += 2 * lane_count * batch.vector_count * batch.grid_size * 8
+        estimate += 2 * sum(batch.grid_shape) * 8 + 6 * 2 * 4
     first_potential = operators[0]._effective_local_potential
     if not all(operator._effective_local_potential is first_potential for operator in operators):
         estimate += lane_count * batch.grid_size * 8
@@ -157,7 +162,7 @@ class _CompactHamiltonianExecutor:
         self.projector_metrics: dict[int, dict[str, int]] = {}
         self.batch: _CompactBatch | None = None
         self.estimated_transient_bytes = 0
-        self.executed_fft = False
+        self.executed_local = False
 
     def _resolve_observer(self, observer: RuntimeObserver | None) -> RuntimeObserver | None:
         operator_observers = {
@@ -191,7 +196,7 @@ class _CompactHamiltonianExecutor:
             actions=self.actions,
             orbital_densities=self.orbital_densities,
             failures=self.failures,
-            batch=self.batch if self.executed_fft else None,
+            batch=self.batch if self.executed_local else None,
         )
 
     def _admit_lanes(self) -> None:
@@ -249,6 +254,7 @@ class _CompactHamiltonianExecutor:
         prepared = self.prepared_batch
         if (
             prepared is not None
+            and prepared.hpsi_precision == self.policy.hpsi_precision
             and self.ready_indices == list(range(len(self.coefficients)))
             and len(prepared.layouts) == len(ready_states)
             and all(
@@ -345,6 +351,9 @@ class _CompactHamiltonianExecutor:
         self,
         lane_indices: Sequence[int],
     ) -> None:
+        if self.policy.hpsi_precision == "compensated":
+            # The individual projector fallback uses the default reduction policy.
+            raise RuntimeError("cannot fall back to standard projector reductions")
         for lane_index in lane_indices:
             nonlocal_operator = self.operators[lane_index].nonlocal_operator
             try:
@@ -375,7 +384,7 @@ class _CompactHamiltonianExecutor:
             local_action = self.batch.apply_local(
                 self._batched_potentials(),
             )
-        self.executed_fft = True
+        self.executed_local = True
         combined_action = kinetic_action + local_action
         if nonlocal_values is not None:
             combined_action = combined_action + nonlocal_values
@@ -533,7 +542,7 @@ class _CompactHamiltonianExecutor:
         )
 
     def _record_execution(self) -> None:
-        if self.batch is None or not self.executed_fft:
+        if self.batch is None or not self.executed_local:
             return
         logical_vector_count = self.batch.logical_vector_count
         submitted_vector_count = self.batch.lane_capacity * self.batch.vector_count
@@ -554,6 +563,9 @@ class _CompactHamiltonianExecutor:
         traffic = self._projector_metric("projector_traffic_elements")
         cache_hits = self._projector_metric("projector_cache_hits")
         cache_misses = self._projector_metric("projector_cache_misses")
+        compensated = self.batch.hpsi_precision == "compensated"
+        if compensated and self.observer is not None and self.observer.detail_events:
+            self.observer.emit("compensated_hpsi", device="metal", vectors=logical_vector_count)
         add_observed_work(
             self.observer,
             {
@@ -562,8 +574,8 @@ class _CompactHamiltonianExecutor:
                 "hpsi_submitted_vector_equivalents": submitted_vector_count,
                 "hpsi_lane_padding_vector_equivalents": lane_padding_vector_count,
                 "hpsi_vector_padding_equivalents": vector_padding_count,
-                "fft_submissions": 2,
-                "fft_vector_equivalents": 2 * logical_vector_count,
+                "fft_submissions": 0 if compensated else 2,
+                "fft_vector_equivalents": 0 if compensated else 2 * logical_vector_count,
                 "projector_elements_generated": generated,
                 "projector_elements_loaded": loaded,
                 "projector_traffic_elements": traffic,
@@ -592,6 +604,8 @@ class _CompactHamiltonianExecutor:
             * self.batch.grid_size
             * 8
         )
+        if self.batch.hpsi_precision == "compensated":
+            fft_workspace_bytes = 0
         self.observer.record_peak_memory("fft_workspace_bytes", fft_workspace_bytes)
         self.observer.record_peak_memory("hpsi_fft_workspace_bytes", fft_workspace_bytes)
         self.observer.record_peak_memory(

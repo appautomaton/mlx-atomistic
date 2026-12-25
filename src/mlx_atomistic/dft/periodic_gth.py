@@ -35,6 +35,11 @@ from mlx_atomistic.dft.pseudopotentials import (
 _GTH_OVERLAP_CHUNK_SIZE = 1024
 
 
+def _overlap_chunk_size(batch: _CompactBatch) -> int:
+    # Shorten the uncompensated dot products inside the compensated sum.
+    return 32 if batch.hpsi_precision == "compensated" else _GTH_OVERLAP_CHUNK_SIZE
+
+
 def _validated_gth(pseudopotential: PseudopotentialData) -> None:
     if str(pseudopotential.format) != "gth":
         msg = "periodic GTH operators require a GTH pseudopotential"
@@ -887,7 +892,7 @@ class PeriodicGTHNonlocalOperator:
         estimate = lane_count * bucket_size * (1 + harmonic_width) * 4
         projector_bytes = lane_count * reference._projector_count * bucket_size * 8
         overlap_bytes = lane_count * reference._projector_count * vector_count * 8
-        overlap_chunks = ceil(bucket_size / _GTH_OVERLAP_CHUNK_SIZE)
+        overlap_chunks = ceil(bucket_size / _overlap_chunk_size(batch))
         estimate += (
             2 * projector_bytes
             + (4 * overlap_chunks + 3) * overlap_bytes
@@ -1138,8 +1143,9 @@ class PeriodicGTHNonlocalOperator:
         )
         overlaps = mx.zeros(overlap_shape, dtype=mx.complex64)
         compensation = mx.zeros_like(overlaps)
-        for start in range(0, batch.bucket_size, _GTH_OVERLAP_CHUNK_SIZE):
-            stop = min(start + _GTH_OVERLAP_CHUNK_SIZE, batch.bucket_size)
+        chunk_size = _overlap_chunk_size(batch)
+        for start in range(0, batch.bucket_size, chunk_size):
+            stop = min(start + chunk_size, batch.bucket_size)
             partial = mx.matmul(
                 mx.conjugate(beta_batch[:, :, start:stop]),
                 mx.transpose(batch.values[:, :, start:stop], (0, 2, 1)),

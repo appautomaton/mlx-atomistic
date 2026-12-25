@@ -413,7 +413,13 @@ class PeriodicCollinearSpinConfig:
 
 @dataclass(frozen=True)
 class PeriodicSCFConfig:
-    """Controls for weighted k-point self-consistent field iteration."""
+    """Controls for weighted k-point self-consistent field iteration.
+
+    Set ``hpsi_precision="compensated"`` on Metal for direct Fourier sums
+    in the local Hamiltonian action and shorter GTH overlap reductions.
+    This trades speed for accuracy without changing solver tolerances.
+    The default ``"standard"`` keeps the FFT path.
+    """
 
     max_iterations: int = 40
     density_tolerance: float = 1e-5
@@ -432,6 +438,7 @@ class PeriodicSCFConfig:
     eigensolver_tolerance_scale: float = 0.1
     smearing: PeriodicFermiDiracSmearing | None = None
     spin: PeriodicCollinearSpinConfig | None = None
+    hpsi_precision: Literal["standard", "compensated"] = "standard"
 
     def __post_init__(self) -> None:
         self._validate_iteration_controls()
@@ -505,6 +512,7 @@ class PeriodicSCFConfig:
             max_padding_fraction=self.max_batch_padding_fraction,
             max_transient_bytes=self.max_batch_transient_bytes,
             shape_policy=self.hpsi_shape_policy,
+            hpsi_precision=self.hpsi_precision,
         )
 
     def batch_policy(self) -> dict[str, int | float | str | list[int]]:
@@ -516,6 +524,9 @@ class PeriodicSCFConfig:
             "max_batch_padding_fraction": float(policy.max_padding_fraction),
             "max_batch_transient_bytes": policy.max_transient_bytes,
             "hpsi_shape_policy": policy.shape_policy,
+            # Preserve existing default checkpoint and calculation identities.
+            **({"hpsi_precision": policy.hpsi_precision}
+               if policy.hpsi_precision != "standard" else {}),
             "hpsi_lane_capacity_buckets": list(policy.LANE_CAPACITY_BUCKETS),
             "hpsi_vector_capacity_buckets": list(policy.VECTOR_CAPACITY_BUCKETS),
         }

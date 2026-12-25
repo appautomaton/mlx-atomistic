@@ -390,9 +390,11 @@ MLX_ATOMISTIC_DEVICE=cpu uv run --no-sync python scripts/compare_mgo_120g80_cont
 
 ### Cold-start Metal precision check at 60 Ha
 
-`project-derived` On 25 December 2026, a separate diagnostic at base
-`6691d3e` converged from a uniform density at the previously failing q10
-volume index 5 (60 Ha, 48³ grid, eight explicit k-points). It uses
+`current-verified` On 25 December 2026, the public `run_periodic_scf` path
+with `hpsi_precision="compensated"` converged from a uniform density at
+q10 volume index 5 (60 Ha, 48³ grid, eight explicit k-points). The runtime
+fingerprint was `4a9b110092225496691e7eb1b510a21e2ca8beb3372be86ea0b74f196a451ce2`.
+All 408 observed Hamiltonian applications used Metal. The method uses
 compensated direct Fourier sums for the local potential, 32-term blocks
 for nonlocal projector overlaps and a tighter inner Davidson tolerance
 of `1.45e-6`. The outer orbital limit stays at `2e-6`. The standalone

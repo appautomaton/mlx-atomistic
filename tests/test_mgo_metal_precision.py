@@ -35,19 +35,21 @@ def test_cpu_check_uses_each_bands_eigenvalue_and_complex_projectors(probe):
 
 
 @pytest.mark.gpu
-def test_compensated_local_action_and_density_match_complex128(probe):
+@pytest.mark.parametrize("grid", [(8, 8, 8), (5, 6, 7)])
+def test_compensated_local_action_and_density_match_complex128(grid):
+    from mlx_atomistic.dft._compensated_fourier import compensated_local_pair
+
     if not mx.metal.is_available():
         pytest.skip("requires Metal")
     rng = np.random.default_rng(60)
-    shape = (2, 2, 8, 8, 8)
+    shape = (2, 2, *grid)
     z = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
-    v = rng.normal(size=(2, 1, 8, 8, 8)).astype(np.float32)
+    v = rng.normal(size=(2, 1, *grid)).astype(np.float32)
     axes = (-3, -2, -1)
     orbitals = np.fft.ifftn(z.astype(complex), axes=axes)
     action = np.fft.fftn(orbitals * v, axes=axes)
     with mx.stream(mx.gpu):
-        roots = mx.array(np.exp(2j * np.pi * np.arange(8) / 8).astype(np.complex64))
-        raw, psi = probe._local_pair(mx.array(z), mx.array(v), roots)
+        raw, psi = compensated_local_pair(mx.array(z), mx.array(v))
         mx.eval(raw, psi)
         np.testing.assert_allclose(np.asarray(psi), orbitals, atol=4e-8, rtol=0)
-        np.testing.assert_allclose(np.asarray(raw) / 512, action, atol=1e-6, rtol=0)
+        np.testing.assert_allclose(np.asarray(raw) / np.prod(grid), action, atol=1e-6, rtol=0)

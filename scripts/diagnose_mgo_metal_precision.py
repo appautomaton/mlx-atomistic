@@ -1,7 +1,7 @@
 """Cold-start the 60 Ha MgO q10 v5 diagnostic in a standalone Metal process.
 
-Only this probe substitutes a compensated separable Fourier sum for the local
-FFT pair. Reapply the final Hamiltonian to all returned orbitals with NumPy
+Use the public compensated periodic SCF path.
+Reapply the final Hamiltonian to all returned orbitals with NumPy
 complex128. Keep the original physical inputs and outer acceptance limits.
 """
 
@@ -10,15 +10,11 @@ from __future__ import annotations
 import argparse
 import json
 from dataclasses import replace
-from functools import cache
-from math import prod
 from pathlib import Path
-from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
 
-import mlx_atomistic.dft.periodic_gth as gth
 from mlx_atomistic._artifact_identity import sha256_file
 from mlx_atomistic.benchmarks._dft_eos_runner_core import runtime_fingerprint
 from mlx_atomistic.benchmarks.dft_mgo import load_mgo_workload
@@ -31,68 +27,31 @@ from mlx_atomistic.benchmarks.dft_mgo_eos_runner import (
 )
 from mlx_atomistic.benchmarks.dft_mgo_q10_forces import _check_workload
 from mlx_atomistic.benchmarks.dft_silicon import ANGSTROM_TO_BOHR
-from mlx_atomistic.dft import PeriodicDFTSystem, read_gth
-from mlx_atomistic.dft._compact import _CompactBatch
-from mlx_atomistic.dft._periodic_scf_engine import _PeriodicSCFController, _ProjectorCache
+from mlx_atomistic.dft import PeriodicDFTSystem, read_gth, run_periodic_scf
+from mlx_atomistic.dft._runtime_observer import RuntimeObserver
+from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
+from mlx_atomistic.dft.periodic_gth import (
+    PeriodicGTHNonlocalOperator,
+    _ProjectorCache,
+    gth_local_potential_grid,
+)
+from mlx_atomistic.dft.potentials import hartree_potential
 
 _SYSTEM = "fe9b869c19a1073e7ee51000cbcb5809e8c01eacbf4900a2a5f407440456ac4e"
 _INNER_TOL = 1.45e-6
-_CHUNK = 32
 
 
-@cache
-def _kernel():
-    # One thread per Fourier coefficient. The table is rounded once from complex128.
-    return mx.fast.metal_kernel(
-        name="compensated_fourier",
-        input_names=["x", "w", "s"],
-        output_names=["out"],
-        source="""
-        uint i = thread_position_in_grid.x;
-        uint n = s[0], stride = s[1];
-        uint k = (i / stride) % n;
-        uint first = i - k * stride;
-        float2 acc = 0, c = 0;
-        for (uint j = 0; j < n; j++) {
-            uint r = 2 * ((k * j) % n), t = 2 * (first + j * stride);
-            float2 a = float2(x[t], x[t+1]);
-            float2 b = float2(w[r], w[r+1]);
-            float2 term = a.x * b + a.y * float2(-b.y, b.x);
-            float2 y = term - c;
-            float2 v = acc + y;
-            c = (v - acc) - y;
-            acc = v;
-        }
-        out[i*2] = acc.x;
-        out[i*2+1] = acc.y;
-        """,
-    )
+class _ObservedPBE:
+    """Keep the last input to PBE, since SCF returns the output density."""
 
+    name = ProductionPBEExchangeCorrelation.name
 
-def _transform(z, axis, roots):
-    n = z.shape[axis]
-    stride = prod(z.shape[z.ndim + axis + 1 :])
-    (out,) = _kernel()(
-        inputs=[z.view(mx.float32), roots.view(mx.float32), mx.array([n, stride])],
-        output_shapes=[(*z.shape[:-1], 2 * z.shape[-1])],
-        output_dtypes=[mx.float32],
-        grid=(z.size, 1, 1),
-        threadgroup=(128, 1, 1),
-    )
-    return out.view(mx.complex64)
-
-
-def _local_pair(z, field, roots):
-    """Return the potential action and the normalized inverse transform."""
-    for axis in (-1, -2, -3):
-        z = _transform(z, axis, roots)
-    size = prod(z.shape[-3:])
-    orbitals = z / size
-    z = z * field
-    forward = mx.conjugate(roots)
-    for axis in (-3, -2, -1):
-        z = _transform(z, axis, forward)
-    return z, orbitals
+    def evaluate(self, density, grid=None, *, density_floor=1e-12):
+        self.density = density
+        self.result = ProductionPBEExchangeCorrelation().evaluate(
+            density, grid, density_floor=density_floor
+        )
+        return self.result
 
 
 def _residuals(point, nonlocal_op, potential):
@@ -133,57 +92,51 @@ def _run(manifest: Path):
     if system.fingerprint != _SYSTEM:
         raise ValueError("Unexpected MgO v5 system identity")
     cfg = _scf_config(workload, max_batch_transient_bytes=settings["max_batch_transient_bytes"])
-    cfg = replace(cfg, max_iterations=22, davidson=replace(cfg.davidson, tolerance=_INNER_TOL))
-    roots = mx.array(np.exp(2j * np.pi * np.arange(48) / 48).astype(np.complex64))
+    cfg = replace(
+        cfg,
+        hpsi_precision="compensated",
+        max_iterations=22,
+        davidson=replace(cfg.davidson, tolerance=_INNER_TOL),
+    )
+    xc = _ObservedPBE()
     calls = 0
-    live = []
+    max_live = 0
 
-    def local(batch, potential):
-        nonlocal calls
-        calls += 1
-        field = batch._batched_potential_field(potential)
-        transformed, orbitals = _local_pair(batch.scatter(), field, roots)
-        return batch.gather(transformed) / batch.grid_size, orbitals
+    def observe(event):
+        nonlocal calls, max_live
+        if event["event"] == "compensated_hpsi":
+            calls += 1
+            max_live = max(max_live, mx.get_active_memory() + mx.get_cache_memory())
 
-    # These private hooks apply only in the dedicated CLI process and unwind on failure.
-    with (
-        _ProjectorCache() as cache_,
-        patch.object(gth, "_GTH_OVERLAP_CHUNK_SIZE", _CHUNK),
-        patch.object(_CompactBatch, "_apply_local_with_unscaled_real", local),
+    observer = RuntimeObserver(callback=observe)
+    result = run_periodic_scf(
+        system,
+        cutoff_hartree=60.0,
+        kpoint_mesh=_kpoint_mesh(settings, cell),
+        n_bands=8,
+        config=cfg,
+        xc_functional=xc,
+        observer=observer,
+    )
+    if (
+        not calls
+        or calls != observer.snapshot()["work_counters"]["hpsi_calls"]
+        or len(result.owned_kpoints) != 8
     ):
-        ctrl = _PeriodicSCFController.create(
-            system,
-            cutoff_hartree=60.0,
-            kpoint_mesh=_kpoint_mesh(settings, cell),
-            n_bands=8,
-            config=cfg,
-            xc_functional=None,
-            initial_density=None,
-            initial_coefficients=None,
-            basis_integer_g=None,
-            observer=None,
-            projector_cache=cache_,
-            resume_state=None,
-            checkpoint_callback=None,
-            checkpoint_iteration=None,
-        )
-        original = ctrl._effective_potential
-        last = None
-
-        def capture():
-            nonlocal last
-            hartree, xc, last = original()
-            live.append(mx.get_active_memory() + mx.get_cache_memory())
-            return hartree, xc, last
-
-        with patch.object(ctrl, "_effective_potential", capture):
-            result = ctrl.run()
-        if last is None or not calls or tuple(ctrl.setup.owned_indices) != tuple(range(8)):
-            raise RuntimeError("Expected all eight explicit lanes and Metal local actions")
-        potential = np.asarray(last, dtype=np.float64)
-        lanes = []
-        for i, point in enumerate(result.kpoints):
-            residuals = _residuals(point, ctrl.setup.nonlocal_operators[i], potential)
+        raise RuntimeError("Expected all eight explicit lanes and compensated Metal actions")
+    local = gth_local_potential_grid(
+        system.pseudopotentials, result.kpoints[0].basis, system.positions
+    )
+    potential = np.asarray(
+        local + hartree_potential(xc.density, system.grid) + xc.result.potential, dtype=np.float64
+    )
+    lanes = []
+    with _ProjectorCache() as cache_:
+        for point in result.kpoints:
+            op = PeriodicGTHNonlocalOperator(
+                system.pseudopotentials, point.basis, system.positions, cache=cache_
+            )
+            residuals = _residuals(point, op, potential)
             lanes.append(
                 dict(
                     kpoint=point.reduced_kpoint,
@@ -215,10 +168,10 @@ def _run(manifest: Path):
         script_sha256=sha256_file(Path(__file__)),
         device=str(mx.default_device()),
         metal_local_calls=calls,
-        projector_chunk=_CHUNK,
+        batch_policy=result.batch_policy,
         inner_tolerance=_INNER_TOL,
         orbital_gate=cfg.orbital_tolerance,
-        max_sampled_active_plus_cache_bytes=max(live),
+        max_sampled_active_plus_cache_bytes=max_live,
         iterations=result.iterations,
         final_iteration=result.history[-1],
         lanes=lanes,
