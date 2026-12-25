@@ -24,7 +24,7 @@ __all__ = ["OADFIntensityFit", "fit_oadf_intensity_series"]
 class OADFIntensityFit:
     """Low-flux fit of a single pump-off decay mode at one secondary wavelength.
 
-    Attributes:
+    Args:
         secondary_wavelength_nm: Secondary wavelength in nanometers.
         zero_intensity_rate_s_inv: Extrapolated rate at zero secondary intensity.
         slope_cm2_per_j: Signed change in rate per unit irradiance in W/cm².
@@ -69,8 +69,7 @@ class OADFIntensityFit:
                 calibration wavelength.
 
         Returns:
-            Signed model prediction in inverse seconds. A nonpositive value
-            indicates a failure of physical extrapolation.
+            Signed prediction in inverse seconds. Nonpositive rates are unphysical.
         """
         intensity = _require_nonneg_float(secondary_intensity_w_cm2, "secondary_intensity_w_cm2")
         prediction = self.zero_intensity_rate_s_inv + intensity * self.slope_cm2_per_j
@@ -92,7 +91,9 @@ def fit_oadf_intensity_series(
     construct, wavelength and detector protocol throughout. Exclude dark blanks,
     unresolved traces and held-out conditions before calling. Inspect residuals
     and held-out predictions for curvature before interpreting a lifetime.
-    This fit cannot establish the molecular identity of the mode.
+    The slope times photon energy gives an effective depletion cross section.
+    It cannot resolve the individual absorption and branching factors or
+    establish the molecular identity of the mode.
 
     The model is k(I) = k(0) + slope * I. It assumes independent Gaussian rate
     errors and negligible irradiance error. Known absolute standard errors give

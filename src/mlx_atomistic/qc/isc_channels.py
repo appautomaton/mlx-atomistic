@@ -21,7 +21,7 @@ __all__ = [
 class ISCChannelCoupling:
     """Spin-orbit coupling for one directed channel between matched states.
 
-    Attributes:
+    Args:
         initial_state: Exact identifier of the initial electronic state.
         final_state: Exact identifier of the final electronic state.
         spin_summed_soc_cm_inv: Norm over the three triplet spin sublevels
@@ -37,7 +37,7 @@ class ISCChannelCoupling:
 class ISCChannelRate:
     """Rate to one final state from the initial state of an ISC calculation.
 
-    Attributes:
+    Args:
         final_state: Exact identifier of the final electronic state.
         delta_e_ev: Signed adiabatic gap ``E_final - E_initial`` in eV.
         spin_summed_soc_cm_inv: Input coupling norm in inverse centimeters.
@@ -54,7 +54,7 @@ class ISCChannelRate:
 class ISCChannelRates:
     """Intersystem crossing rates from one initial electronic state.
 
-    Attributes:
+    Args:
         initial_state: Exact identifier of the initial electronic state.
         initial_spin: Spin multiplicity of the initial state.
         channels: Channel results sorted by final-state identifier.

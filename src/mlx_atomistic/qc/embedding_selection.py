@@ -19,7 +19,7 @@ __all__ = ["EmbeddingShell", "select_embedding_shell"]
 class EmbeddingShell:
     """A selected finite embedding field and its original row indices.
 
-    Attributes:
+    Args:
         field: Selected point charges in original row order.
         selected_indices: Zero-based rows in the input field, in increasing order.
         net_charge: Sum of the selected charges in elementary charge units.
