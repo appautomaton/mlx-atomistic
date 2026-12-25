@@ -39,6 +39,7 @@ from mlx_atomistic.qc.mol_tddft import (
     run_ri_utda,
 )
 from mlx_atomistic.qc.mol_xc import (
+    FunctionalSpec,
     build_vxc_matrix,
     build_vxc_matrix_uks,
     resolve_functional,
@@ -959,6 +960,9 @@ def test_gga_sftda_nodal_surface_stability_ch3_and_o2() -> None:
         (["H", "H"], [0.0, 2.5], 2, "blyp", []),
         (["H"], [0.0], 1, "pbe", []),
         (["H", "He"], [0.0, 16.0], 1, "pbe", []),
+        (["H", "He"], [0.0, 11.0], 1, "pbe0", []),
+        (["H", "Ne"], [0.0, 11.0], 1, "pbe", []),
+        (["Li", "H"], [0.0, 6.0], 2, "pbe", []),
     ],
 )
 def test_sftda_flags_only_roots_that_depend_on_the_density_floor(
@@ -1008,6 +1012,23 @@ def test_sftda_flags_only_roots_that_depend_on_the_density_floor(
         assert lowest.converged is True and lowest_messages == []
         assert abs(float(lowest.excitation_energies[0])) < 1e-6
         assert abs(float(lowest.excited_s_squared[0]) - 2.0) < 1e-3
+
+
+def test_sftda_floor_check_ignores_functionals_without_gradients() -> None:
+    """Verify PBE correlation used without gradients does not reach the gradient-based check."""
+
+    mol = MolecularSystem.from_positions(["H"], [[0.0, 0.0, 0.0]], spin=1, unit="bohr")
+    basis = load_basis(mol, "def2-svp")
+    ints = build_ri_integrals(mol, basis)
+    grid = build_molecular_grid(mol, level="coarse")
+    spec = FunctionalSpec("local_pbe_c", False, 0.0, 0.0, 0.0, pbe_c_weight=1.0)
+    uks = run_uks(
+        ints, basis, grid, spin=1, functional=spec, config=UKSConfig(backend="cpu")
+    )
+    result = run_ri_sftda(
+        uks, ints, system=mol, basis=basis, grid=grid, n_roots=1, functional=spec
+    )
+    assert result.converged is True
 
 
 def test_iterative_casida_fp32_asymmetry_convergence_and_p2_guards(

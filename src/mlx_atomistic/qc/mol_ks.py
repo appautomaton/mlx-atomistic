@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -114,6 +115,15 @@ __all__ = [
 _KS_HOST_BUFFER_CAP_BYTES = 128 << 20
 _KS_GPU_FP32_SLAB_CAP_BYTES = 256 << 20
 _KS_GPU_FP32_RESIDENT_CAP_BYTES = 512 << 20
+
+# Softened check for PBE correlation. A correct state moves far less than half an electron.
+_SOFT_CHECK_DENSITY_FLOOR = 1e-4
+_SOFT_CHECK_MOVED_ELECTRONS = 0.5
+_SOFT_CHECK_ENERGY_MARGIN_HA = 1e-6
+# Largest difference between the stored potential and the one of the returned density. FP32
+# noise in ordinary molecules reaches about 1e-5 Ha.
+_VXC_CONSISTENCY_TOL_HA = 1e-7
+_VXC_CONSISTENCY_TOL_FP32_HA = 1e-4
 _SYMMETRY_TOL = 1e-10
 
 
@@ -1078,7 +1088,7 @@ class UKSConfig:
         grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
             or ``"mlx_fp32"`` (Metal FP32 contractions with float64 host
             reduction and clean CPU fallback).
-        max_iterations: Maximum SCF iterations. Defaults to ``100``.
+        max_iterations: Maximum iterations of each SCF stage. Defaults to ``100``.
         energy_tol: Total-energy convergence threshold in Hartree.
         density_tol: Maximum spin-channel RMS density-change threshold.
         grad_tol: Maximum absolute orthogonalized commutator threshold across
@@ -1353,8 +1363,12 @@ class UKSResult:
     """Result container for an open-shell molecular RI-UKS SCF calculation.
 
     Attributes:
-        converged: Whether all SCF convergence criteria were satisfied.
-        iterations: Number of SCF iterations executed.
+        converged: Whether all SCF convergence criteria were satisfied. With PBE
+            correlation, the stored XC potential must also match the returned
+            densities.
+        iterations: Number of SCF iterations executed. With PBE correlation a
+            repeated SCF can add two more stages. All stages are counted, so the
+            total can exceed ``max_iterations``.
         total_energy: Total Kohn-Sham energy including nuclear repulsion in Ha.
         electronic_energy: Electronic Kohn-Sham energy in Ha.
         nuclear_repulsion_energy: Nuclear (plus optional nuclear-MM) repulsion
@@ -2076,6 +2090,16 @@ def run_uks(
 ) -> UKSResult:
     """Run open-shell density-fitted molecular UKS SCF on prebuilt integrals.
 
+    PBE correlation (``"pbe"`` and ``"pbe0"``) can hold an electron on the wrong
+    fragment of a separated system, because its potential diverges where one spin
+    density vanishes. For these functionals the converged state is tested once with
+    a softened potential. If an electron would move, the SCF is repeated from the
+    softened solution. Unless that ends in a lower state that passes the test, the
+    result has ``converged=False`` and a ``RuntimeWarning`` is raised. This is
+    common for separated ions such as He2+ or F- and H, where these functionals
+    favor fractional charges. The test removes one known kind of wrong state and
+    does not prove that the result is the ground state.
+
     Args:
         integrals: Validated `RIIntegrals` container.
         basis: Orbital `BasisSet` matching ``integrals.n_ao``.
@@ -2089,6 +2113,9 @@ def run_uks(
         config: Optional `UKSConfig`. Uses defaults when omitted.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
+            The state reached from it is kept even if the softened test finds
+            that an electron would move. That case only raises a
+            ``RuntimeWarning``, so this is the way to keep a chosen charge state.
 
     Returns:
         Frozen `UKSResult` containing converged energies, energy breakdown,
@@ -2101,6 +2128,85 @@ def run_uks(
         RuntimeError: If an explicit Metal backend is requested on an
             unsupported host.
     """
+
+    def solve(
+        stage_config: UKSConfig | None, start: tuple[np.ndarray, np.ndarray] | None
+    ) -> tuple[UKSResult, float]:
+        return _run_uks_scf(
+            integrals,
+            basis,
+            grid,
+            spin=spin,
+            functional=functional,
+            b_tensor_lr=b_tensor_lr,
+            config=stage_config,
+            initial_density=start,
+        )
+
+    result, moved = solve(config, initial_density)
+    if moved <= _SOFT_CHECK_MOVED_ELECTRONS:
+        return result
+    reason = (
+        f"a state with charge moved between fragments appears to be lower. {result.functional!r} "
+        "can hold an electron back, because its correlation potential diverges where a spin "
+        "density vanishes."
+    )
+    if initial_density is not None:
+        msg = f"RI-UKS kept the state reached from initial_density, but {reason}"
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        return result
+
+    cfg = replace(UKSConfig() if config is None else config, mix_homo_lumo=False)
+    soft_cfg = replace(cfg, density_floor=_SOFT_CHECK_DENSITY_FLOOR)
+    soft, _ = solve(soft_cfg, (result.density_matrix_alpha, result.density_matrix_beta))
+    retry, moved = solve(cfg, (soft.density_matrix_alpha, soft.density_matrix_beta))
+    is_lower = retry.total_energy < result.total_energy - _SOFT_CHECK_ENERGY_MARGIN_HA
+    converged = is_lower and retry.converged and moved <= _SOFT_CHECK_MOVED_ELECTRONS
+    if not converged:
+        msg = (
+            f"RI-UKS is reported as not converged: {reason} Restarting did not settle in that "
+            "state. Check the charge on each fragment. To keep a chosen state, pass its densities "
+            "as initial_density."
+        )
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    stages = (result, soft, retry)
+    return replace(
+        retry if is_lower else result,
+        converged=converged,
+        iterations=sum(stage.iterations for stage in stages),
+        gemm_info=tuple(info for stage in stages for info in stage.gemm_info),
+    )
+
+
+def _softened_moved_electrons(
+    v_xc: tuple[np.ndarray, np.ndarray],
+    v_soft: tuple[np.ndarray, np.ndarray],
+    mo_energies: tuple[np.ndarray, np.ndarray],
+    mo_coefficients: tuple[np.ndarray, np.ndarray],
+    n_occ: tuple[int, int],
+) -> float:
+    """Count electrons that leave the occupied space when ``v_soft`` replaces ``v_xc``."""
+
+    moved = 0.0
+    for v, v_s, eps, c, n in zip(v_xc, v_soft, mo_energies, mo_coefficients, n_occ, strict=True):
+        f_mo = np.diag(eps) + c.T @ (v_s - v) @ c
+        _, u = scipy.linalg.eigh(0.5 * (f_mo + f_mo.T), check_finite=False)
+        moved += n - float(np.sum(u[:n, :n] ** 2))
+    return moved
+
+
+def _run_uks_scf(
+    integrals: RIIntegrals,
+    basis: BasisSet,
+    grid: MolecularGrid,
+    *,
+    spin: int | None,
+    functional: str | FunctionalSpec | None,
+    b_tensor_lr: np.ndarray | None,
+    config: UKSConfig | None,
+    initial_density: tuple[np.ndarray, np.ndarray] | None,
+) -> tuple[UKSResult, float]:
+    """Run one UKS SCF and return it with its softened-check electron count."""
 
     cfg = UKSConfig() if config is None else config
     if not isinstance(cfg, UKSConfig):
@@ -2202,11 +2308,41 @@ def run_uks(
     )
     h_raw = integrals.kinetic + integrals.nuclear
     h_core = np.ascontiguousarray(0.5 * (h_raw + h_raw.T), dtype=np.float64)
+    # PBE correlation has no finite potential where one spin density vanishes, so the stored
+    # potential can differ from the one of the returned density even when the SCF has converged.
+    has_steep_vxc = spec.is_gga and spec.pbe_c_weight != 0.0 and n_beta > 0
+    uses_fp32 = "mlx_fp32" in (resolved_backend, resolved_grid_backend)
+    vxc_tol = max(
+        _VXC_CONSISTENCY_TOL_FP32_HA if uses_fp32 else _VXC_CONSISTENCY_TOL_HA,
+        10.0 * cfg.grad_tol,
+    )
+
     b_tensor = integrals.b_tensor
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
     ao_cache = prepare_grid_ao_cache(basis, grid, deriv=1 if spec.is_gga else 0)
+
+    def build_vxc(
+        p_alpha: np.ndarray, p_beta: np.ndarray, floor: float
+    ) -> tuple[float, np.ndarray, np.ndarray, float]:
+        return build_vxc_matrix_uks(
+            basis,
+            grid,
+            p_alpha,
+            p_beta,
+            spec,
+            ao_cache=ao_cache,
+            grid_backend=resolved_grid_backend,
+            density_floor=floor,
+        )
+
+    def is_vxc_consistent(p_alpha: np.ndarray, p_beta: np.ndarray) -> bool:
+        if not has_steep_vxc:
+            return True
+        _, v_a, v_b, _ = build_vxc(p_alpha, p_beta, cfg.density_floor)
+        mismatch = max(np.max(np.abs(v_a - v_xc_a)), np.max(np.abs(v_b - v_xc_b)))
+        return bool(mismatch <= vxc_tol)
 
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
@@ -2335,16 +2471,7 @@ def run_uks(
                     k_lr_a = np.zeros((n_ao, n_ao), dtype=np.float64)
                     k_lr_b = np.zeros((n_ao, n_ao), dtype=np.float64)
 
-                e_xc, v_xc_a, v_xc_b, n_elec_int = build_vxc_matrix_uks(
-                    basis,
-                    grid,
-                    p_a,
-                    p_b,
-                    spec,
-                    ao_cache=ao_cache,
-                    grid_backend=resolved_grid_backend,
-                    density_floor=cfg.density_floor,
-                )
+                e_xc, v_xc_a, v_xc_b, n_elec_int = build_vxc(p_a, p_b, cfg.density_floor)
 
                 k_eff_a = spec.hf_exchange_alpha * k_a + spec.lr_exchange_beta * k_lr_a
                 k_eff_b = spec.hf_exchange_alpha * k_b + spec.lr_exchange_beta * k_lr_b
@@ -2405,38 +2532,39 @@ def run_uks(
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
                     ):
-                        if cfg.level_shift > 0.0:
-                            _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
-                                f_a, ortho, n_alpha
-                            )
-                            _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
-                                f_b, ortho, n_beta
-                            )
-                            rms_unsh = max(
-                                float(np.linalg.norm(p_a_u - p_a)) / n_ao,
-                                float(np.linalg.norm(p_b_u - p_b)) / n_ao,
-                            )
-                            if rms_unsh <= cfg.density_tol:
-                                converged = True
-                                break
-                            if it == cfg.max_iterations:
-                                break
-                            if diis is not None:
-                                diis = _JointUHFDIIS(max_space=cfg.diis_space)
-                            prev_p_a = p_a
-                            prev_p_b = p_b
-                            prev_f_a = f_a
-                            prev_f_b = f_b
-                            prev_e_tot = e_tot
-                            p_a = p_a_u
-                            p_b = p_b_u
-                            c_occ_a = c_a_u
-                            c_occ_b = c_b_u
-                            p_orth_a = p_orth_a_u
-                            p_orth_b = p_orth_b_u
-                            continue
-                        converged = True
-                        break
+                        if not (has_steep_vxc or cfg.level_shift > 0.0):
+                            converged = True
+                            break
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                            f_a, ortho, n_alpha
+                        )
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                            f_b, ortho, n_beta
+                        )
+                        rms_unsh = max(
+                            float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                            float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+                        )
+                        is_unshifted = cfg.level_shift == 0.0 or rms_unsh <= cfg.density_tol
+                        if is_unshifted and is_vxc_consistent(p_a_u, p_b_u):
+                            converged = True
+                            break
+                        if it == cfg.max_iterations:
+                            break
+                        if diis is not None and not is_unshifted:
+                            diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                        prev_p_a = p_a
+                        prev_p_b = p_b
+                        prev_f_a = f_a
+                        prev_f_b = f_b
+                        prev_e_tot = e_tot
+                        p_a = p_a_u
+                        p_b = p_b_u
+                        c_occ_a = c_a_u
+                        c_occ_b = c_b_u
+                        p_orth_a = p_orth_a_u
+                        p_orth_b = p_orth_b_u
+                        continue
 
                 if it == cfg.max_iterations and it > 1:
                     break
@@ -2494,6 +2622,7 @@ def run_uks(
                         rms_d1 <= cfg.density_tol
                         and de1 <= cfg.energy_tol
                         and tr_err <= cfg.density_tol
+                        and is_vxc_consistent(p_a_u, p_b_u)
                     ):
                         converged = True
                         break
@@ -2529,8 +2658,14 @@ def run_uks(
         n_alpha,
         n_beta,
     )
+    moved = 0.0
+    if converged and has_steep_vxc and cfg.density_floor < _SOFT_CHECK_DENSITY_FLOOR:
+        _, v_soft_a, v_soft_b, _ = build_vxc(p_a_f, p_b_f, _SOFT_CHECK_DENSITY_FLOOR)
+        moved = _softened_moved_electrons(
+            (v_xc_a, v_xc_b), (v_soft_a, v_soft_b), (eps_a, eps_b), (c_a, c_b), (n_alpha, n_beta)
+        )
     prov = _extract_provenance(integrals)
-    return UKSResult(
+    result = UKSResult(
         converged=converged,
         iterations=iterations,
         total_energy=e_tot,
@@ -2577,6 +2712,7 @@ def run_uks(
         core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
         eri_schwarz_tol=prov.eri_schwarz_tol,
     )
+    return result, moved
 
 
 def run_ri_uks(
@@ -2633,6 +2769,7 @@ def run_ri_uks(
             Defaults to ``"auto"``.
         initial_density_alpha: Optional symmetric ``(n_ao, n_ao)`` initial
             alpha density matrix. Must be paired with ``initial_density_beta``.
+            See `run_uks` for how a state reached this way is treated.
         initial_density_beta: Optional symmetric ``(n_ao, n_ao)`` initial beta
             density matrix. Must be paired with ``initial_density_alpha``.
 

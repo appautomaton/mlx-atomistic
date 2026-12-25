@@ -794,7 +794,8 @@ def _pbe_c_uks(
 
     # Algebraic form of dphi/drho_sigma avoids inf * 0 NaNs at full spin polarization.
     # The slope diverges as rho_sigma**(-1/3), so evaluate it at no less than the density
-    # floor, as libxc does. The cap at 1 leaves equal-spin points unchanged.
+    # floor. libxc 7.2.1 does the same up to a total density of about 9 and drops the slope
+    # above it. The cap at 1 leaves equal-spin points unchanged.
     x13_floor = np.cbrt(np.minimum(2.0 * floor / r, 1.0))
     xa13_safe = np.maximum(xa13, x13_floor)
     xb13_safe = np.maximum(xb13, x13_floor)
