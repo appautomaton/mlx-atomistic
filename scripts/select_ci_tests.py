@@ -389,14 +389,19 @@ def _first_domain_reference(
         and isinstance(node.body[0].value, ast.Constant)
         and isinstance(node.body[0].value.value, str)
     }
-    root_aliases: set[str] = set()
+    pkg_aliases: dict[str, str] = {}
     for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "mlx_atomistic":
-                    root_aliases.add(alias.asname or "mlx_atomistic")
-                elif _matches_module(alias.name):
+                if _matches_module(alias.name):
                     return f"{prefix}_import:{path}"
+                if alias.name == "mlx_atomistic":
+                    pkg_aliases[alias.asname or "mlx_atomistic"] = "mlx_atomistic"
+                elif alias.name.startswith("mlx_atomistic."):
+                    if alias.asname:
+                        pkg_aliases[alias.asname] = alias.name
+                    else:
+                        pkg_aliases["mlx_atomistic"] = "mlx_atomistic"
         elif isinstance(node, ast.ImportFrom):
             mod = _resolve_relative_module(path, node.module, node.level)
             if _matches_module(mod):
@@ -409,6 +414,24 @@ def _first_domain_reference(
                         or alias.name in special
                     ):
                         return f"{prefix}_reexport:{path}:{alias.name}"
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                submod = f"{mod}.{alias.name}" if mod else alias.name
+                if _matches_module(submod):
+                    return f"{prefix}_import:{path}"
+                if submod == "mlx_atomistic" or submod.startswith("mlx_atomistic."):
+                    pkg_aliases[alias.asname or alias.name] = submod
+
+    def _attr_module_path(attr_node: ast.Attribute) -> str | None:
+        parts = [attr_node.attr]
+        cur: ast.expr = attr_node.value
+        while isinstance(cur, ast.Attribute):
+            parts.append(cur.attr)
+            cur = cur.value
+        if isinstance(cur, ast.Name) and cur.id in pkg_aliases:
+            return ".".join([pkg_aliases[cur.id], *reversed(parts)])
+        return None
 
     for node in nodes:
         if special and isinstance(node, ast.Name) and node.id in special:
@@ -416,10 +439,14 @@ def _first_domain_reference(
         if isinstance(node, ast.Attribute):
             if special and node.attr in special:
                 return f"{prefix}_force_term:{path}:{node.attr}"
-            if (
-                isinstance(node.value, ast.Name)
-                and node.value.id in root_aliases
-                and (node.attr == stem or node.attr in domain_exports)
+            attr_mod = _attr_module_path(node)
+            if attr_mod is not None and (
+                _matches_module(attr_mod)
+                or (
+                    isinstance(node.value, ast.Name)
+                    and pkg_aliases.get(node.value.id) == "mlx_atomistic"
+                    and (node.attr == stem or node.attr in domain_exports)
+                )
             ):
                 return f"{prefix}_root_attr:{path}:{node.attr}"
         if (
@@ -428,12 +455,17 @@ def _first_domain_reference(
             and node.func.id == "getattr"
             and len(node.args) >= 2
             and isinstance(node.args[0], ast.Name)
-            and node.args[0].id in root_aliases
+            and node.args[0].id in pkg_aliases
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, str)
-            and (node.args[1].value == stem or node.args[1].value in domain_exports)
         ):
-            return f"{prefix}_root_getattr:{path}:{node.args[1].value}"
+            base_pkg = pkg_aliases[node.args[0].id]
+            attr_name = node.args[1].value
+            if _matches_module(f"{base_pkg}.{attr_name}") or (
+                base_pkg == "mlx_atomistic"
+                and (attr_name == stem or attr_name in domain_exports)
+            ):
+                return f"{prefix}_root_getattr:{path}:{attr_name}"
         if (
             isinstance(node, ast.Call)
             and (
@@ -444,12 +476,18 @@ def _first_domain_reference(
             and isinstance(node.args[0], ast.Constant)
             and isinstance(node.args[0].value, str)
             and node.args[0].value.startswith(".")
-            and (
-                node.args[0].value.lstrip(".") == stem
-                or node.args[0].value.lstrip(".").startswith(stem_sub)
-            )
         ):
-            return f"{prefix}_rel_import_module:{path}"
+            raw_rel = node.args[0].value
+            stripped_rel = raw_rel.lstrip(".")
+            rel_level = len(raw_rel) - len(stripped_rel)
+            resolved_rel = _resolve_relative_module(path, stripped_rel or None, rel_level)
+            if (
+                stripped_rel == stem
+                or stripped_rel.startswith(stem_sub)
+                or _matches_module(resolved_rel)
+                or (stripped_rel and _matches_module(f"mlx_atomistic.{stripped_rel}"))
+            ):
+                return f"{prefix}_rel_import_module:{path}"
         if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
@@ -522,16 +560,6 @@ def scan_domain_consumer_drift(
     return tuple(findings)
 
 
-def scan_qc_consumer_drift(
-    tracked_modes: Mapping[str, str],
-    blob_loader: Callable[[Iterable[str]], Mapping[str, bytes]],
-    candidate_tests: AbstractSet[str],
-) -> tuple[str, ...]:
-    """Detect direct, re-exported, string, or force-term QC consumers outside reviewed files."""
-
-    return scan_domain_consumer_drift(QC_DOMAIN_RULE, tracked_modes, blob_loader, candidate_tests)
-
-
 def _domain_for_path(path: str) -> str:
     if path in ALLOWLISTED_QC_MODULES:
         return "qc-allowlist"
@@ -576,7 +604,6 @@ def decide_selection(
     merge_sha: str = "",
     tree_sha: str = "",
     precheck_error: str | None = None,
-    required_crossing_tests: AbstractSet[str] | None = None,
     historical_base_modes: Mapping[str, str] | None = None,
 ) -> SelectionPlan:
     """Evaluate the shared fail-broad selection rule on tracked Git records."""
@@ -644,7 +671,7 @@ def decide_selection(
                     f"disallowed_{rule.name}_module_change:"
                     f"{rec.status}:{rec.old_mode}->{rec.new_mode}:{rec.path}"
                 )
-        elif rule.allowlisted_test_re.fullmatch(rec.path):
+        else:
             valid_edit = rec.status == "M" and rec.old_mode == "100644" and rec.new_mode == "100644"
             valid_add = rec.status == "A" and rec.old_mode == "000000" and rec.new_mode == "100644"
             if not (valid_edit or valid_add) or tracked_modes.get(rec.path) != "100644":
@@ -653,13 +680,9 @@ def decide_selection(
                     f"{rec.status}:{rec.old_mode}->{rec.new_mode}:{rec.path}"
                 )
             changed_tests.append(rec.path)
-        else:
-            return _broad(f"path_outside_allowlist:{rec.status}:{rec.path}")
 
-    if required_crossing_tests is not None:
-        effective_crossing: AbstractSet[str] = required_crossing_tests
-    elif historical_base_modes is not None:
-        effective_crossing = frozenset(
+    if historical_base_modes is not None:
+        effective_crossing: AbstractSet[str] = frozenset(
             path
             for path in rule.required_crossing_tests
             if path in historical_base_modes or path in tracked_modes

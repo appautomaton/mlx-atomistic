@@ -273,6 +273,14 @@ def test_periodic_dft_missing_required_files_go_broad(repo_tracked) -> None:
         == "consumer_drift:non_regular_python_file:src/mlx_atomistic/benchmarks/dft_silicon.py"
     )
 
+    symlink_bench = {**modes, "src/mlx_atomistic/benchmarks/dft_silicon.py": "120000"}
+    plan_symlink_bench = sel.decide_selection(valid_change, symlink_bench, loader)
+    assert plan_symlink_bench.proposed_scope == "broad"
+    assert (
+        plan_symlink_bench.reason
+        == "consumer_drift:non_regular_python_file:src/mlx_atomistic/benchmarks/dft_silicon.py"
+    )
+
 
 @pytest.mark.parametrize(
     ("new_path", "snippet", "should_flag"),
@@ -325,6 +333,41 @@ def test_periodic_dft_missing_required_files_go_broad(repo_tracked) -> None:
         (
             "tests/test_unlisted_bench_dft.py",
             "from mlx_atomistic.benchmarks.dft_silicon import run_silicon_benchmark\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bench_from_pkg.py",
+            "from mlx_atomistic.benchmarks import dft_silicon\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bomd_from_root.py",
+            "from mlx_atomistic import bomd\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_bomd_from.py",
+            "from . import bomd\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_root_bomd_attr.py",
+            "import mlx_atomistic as ma\nx = ma.bomd\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_root_bomd_getattr.py",
+            "import mlx_atomistic as ma\nx = getattr(ma, 'bomd')\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_bomd_dyn.py",
+            "import importlib\nimportlib.import_module('.bomd', __package__)\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_bench_dyn.py",
+            "import importlib\nimportlib.import_module('.benchmarks.dft_silicon', __package__)\n",
             True,
         ),
         (
@@ -586,6 +629,81 @@ def test_ci_merge_parent_verification_and_step_summary(tmp_path: Path) -> None:
     assert "Planned scope: `narrow`" in summary_md
     assert "Target execution scope: `broad`" in summary_md
     assert "MLX CPU cache status: `exact`" in summary_md
+
+
+def test_periodic_dft_ci_merge_parent_verification_and_missing_crossing_guard(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "dft_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.com")
+    _git(repo, "config", "user.name", "CI")
+
+    dft_crossing = sel.PERIODIC_DFT_DOMAIN_RULE.required_crossing_tests
+    for rel in (
+        *sel.ALLOWLISTED_PERIODIC_DFT_MODULES,
+        *(p for p in dft_crossing if p != "tests/test_ase_bridge.py"),
+        *sel.REVIEWED_PERIODIC_DFT_CONSUMERS,
+        "tests/test_dft_periodic_scf.py",
+    ):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if rel == "src/mlx_atomistic/__init__.py":
+            target.write_text(
+                '_EXPORTS = {"run_periodic_scf": ("mlx_atomistic.dft", "run_periodic_scf")}\n'
+            )
+        else:
+            target.write_text("VALUE = 1\n")
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base missing crossing test")
+    base_missing = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "pr-missing")
+    (repo / "src/mlx_atomistic/dft/periodic_scf.py").write_text("VALUE = 2\n")
+    _git(repo, "commit", "-am", "edit periodic_scf without crossing test")
+    head_missing = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "-m", "Merge PR missing", "pr-missing")
+    event_missing = tmp_path / "event_missing.json"
+    event_missing.write_text(
+        json.dumps({"pull_request": {"base": {"sha": base_missing}, "head": {"sha": head_missing}}})
+    )
+    missing_plan = sel.plan_from_ci_env(
+        repo,
+        env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_missing)},
+    )
+    assert missing_plan.proposed_scope == "broad"
+    assert missing_plan.reason == "missing_required_crossing_test:tests/test_ase_bridge.py"
+
+    # Once all required crossing tests exist on base, plan_from_ci_env proposes narrow.
+    (repo / "tests/test_ase_bridge.py").write_text("VALUE = 1\n")
+    _git(repo, "add", "tests/test_ase_bridge.py")
+    _git(repo, "commit", "-m", "restore crossing test")
+    base_ok = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "pr-ok")
+    (repo / "src/mlx_atomistic/dft/periodic_scf.py").write_text("VALUE = 3\n")
+    _git(repo, "commit", "-am", "edit periodic_scf")
+    head_ok = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "-m", "Merge PR ok", "pr-ok")
+    merge_ok = _git(repo, "rev-parse", "HEAD")
+    event_ok = tmp_path / "event_ok.json"
+    event_ok.write_text(
+        json.dumps({"pull_request": {"base": {"sha": base_ok}, "head": {"sha": head_ok}}})
+    )
+    ok_plan = sel.plan_from_ci_env(
+        repo,
+        env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_ok)},
+    )
+    assert ok_plan.proposed_scope == "narrow"
+    assert ok_plan.actual_scope == "broad"
+    assert ok_plan.reason == "eligible_periodic_dft_allowlist"
+    assert ok_plan.merge_sha == merge_ok
 
 
 def test_replay_pr163_pr164_and_recent_main_merges() -> None:
