@@ -51,8 +51,9 @@ def test_allowlisted_edits_and_new_qc_test_select_candidate_set(repo_tracked) ->
     assert "tests/test_qc_new_case.py" in plan.selected_tests
     assert sel.SELECTOR_CONTRACT_TEST in plan.selected_tests
     assert tuple(sorted(plan.selected_tests)) == plan.selected_tests
-    # 69 baseline candidate files at 934cee8 + this selector test + synthetic new QC test.
-    assert len(plan.selected_tests) == 71
+    # 69 baseline candidate files at 934cee8 + 2 XC test files + this selector test + synthetic
+    # new QC test.
+    assert len(plan.selected_tests) == 73
 
 
 @pytest.mark.parametrize(
