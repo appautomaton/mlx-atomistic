@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import itertools
 import math
+import textwrap
 from dataclasses import replace
 
 import numpy as np
 import pytest
 import scipy.linalg
 
+from mlx_atomistic.qc import nonadiabatic
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.excited import run_ri_cis
 from mlx_atomistic.qc.integrals import build_ri_integrals
@@ -923,6 +927,43 @@ def test_multi_step_populations_do_not_depend_on_state_signs() -> None:
         np.testing.assert_allclose(populations, reference, rtol=0.0, atol=1e-12)
 
 
+def test_documented_multi_step_loop_matches_exact_propagation() -> None:
+    """Run the loop printed in the module docstring, so it cannot drift from the code."""
+
+    doc = inspect.getdoc(nonadiabatic)
+    assert doc is not None
+    after_marker = doc.split("::\n\n", 1)[1]
+    lines = itertools.takewhile(lambda line: not line or line[0] == " ", after_marker.split("\n"))
+    loop = textwrap.dedent("\n".join(lines))
+
+    dt_au, energies, overlaps, exact = _three_state_scan(40)
+    rng = np.random.default_rng(17)
+    for raw_overlaps in (overlaps, _flip_step_signs(overlaps, rng)):
+        # Each model solution is its step index. The overlap lookup stands in for CIS.
+        def model_overlaps(
+            previous: int, _current: int, *, phase_align: bool, raw: list = raw_overlaps
+        ) -> np.ndarray:
+            assert phase_align is False
+            return raw[previous]
+
+        namespace = {
+            **vars(nonadiabatic),
+            "itertools": itertools,
+            "compute_cis_wavefunction_overlaps": model_overlaps,
+            "fssh_step": functools.partial(fssh_step, decoherence_c_ha=0.0),
+            "solutions": [(k,) for k in range(len(overlaps) + 1)],
+            "energies_ha": energies,
+            "state": FSSHState(1, np.array([0.0, 1.0, 0.0, 0.0], dtype=np.complex128), energies[0]),
+            "velocities_au": np.array([[0.0025, 0.0, 0.0]]),
+            "masses_au": np.array([16000.0]),
+            "dt_au": dt_au,
+            "rng": np.random.default_rng(0),
+        }
+        exec(compile(loop, "nonadiabatic module docstring", "exec"), namespace)
+        populations = np.abs(namespace["state"].amplitudes) ** 2
+        np.testing.assert_allclose(populations, exact, rtol=0.0, atol=0.01)
+
+
 def test_multi_step_cis_run_does_not_depend_on_root_signs() -> None:
     """Flipping real CIS root vectors at every geometry leaves populations unchanged."""
 
@@ -955,6 +996,26 @@ def test_multi_step_cis_run_does_not_depend_on_root_signs() -> None:
     rng = np.random.default_rng(8)
     for _ in range(4):
         np.testing.assert_allclose(run(rng), reference, rtol=0.0, atol=1e-12)
+
+
+def test_aligned_signs_and_coupling_agree_at_exact_ties() -> None:
+    """Special angles create ties, where two separate searches could pick different signs."""
+
+    rng = np.random.default_rng(41)
+    for _ in range(500):
+        overlap = np.eye(6)
+        for _ in range(8):
+            i, j = rng.choice(6, size=2, replace=False)
+            angle = math.radians(float(rng.choice([30.0, 60.0, 90.0])))
+            turn = np.eye(6)
+            turn[[i, j], [i, j]] = math.cos(angle)
+            turn[i, j], turn[j, i] = -math.sin(angle), math.sin(angle)
+            overlap = overlap @ turn
+        aligned, _ = align_overlap_signs(overlap * rng.choice([-1.0, 1.0], size=6))
+        _, repeated = align_overlap_signs(aligned)
+        np.testing.assert_array_equal(repeated, np.ones(6))
+        td_nac = compute_time_derivative_nac(aligned, 1.0)
+        np.testing.assert_allclose(scipy.linalg.expm(td_nac), aligned, rtol=0.0, atol=1e-10)
 
 
 def test_align_overlap_signs_matches_the_coupling_rule_and_validates() -> None:

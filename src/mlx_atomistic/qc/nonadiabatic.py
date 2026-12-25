@@ -2,14 +2,29 @@
 
 The sign of every CIS state is arbitrary and changes between geometries. A run over
 several steps must carry the chosen signs forward, or later couplings act on the
-electronic amplitudes with the wrong sign::
+electronic amplitudes with the wrong sign. Each entry of ``solutions`` below holds
+the ``(basis, rhf, cis)`` results of one geometry, and ``energies_ha`` holds the
+matching state energies::
 
     signs = None
-    for previous, current in steps:
+    for k, (previous, current) in enumerate(itertools.pairwise(solutions)):
         raw = compute_cis_wavefunction_overlaps(*previous, *current, phase_align=False)
         overlap, signs = align_overlap_signs(raw, signs)
-        td_nac = compute_time_derivative_nac(overlap, dt_au)
-        result = fssh_step(state, td_nac_au=td_nac, dt_au=dt_au, ...)
+        result = fssh_step(
+            state,
+            energies_prev_ha=energies_ha[k],
+            energies_curr_ha=energies_ha[k + 1],
+            td_nac_au=compute_time_derivative_nac(overlap, dt_au),
+            velocities_au=velocities_au,
+            masses_au=masses_au,
+            dt_au=dt_au,
+            rng=rng,
+        )
+        state = result.next_state
+        velocities_au = result.velocities_au
+
+When the nuclei respond, solve the next geometry inside the loop with the updated
+velocities. To retry a failed step, first restore the signs from before that step.
 """
 
 from __future__ import annotations
@@ -287,20 +302,16 @@ def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
 
     Wavefunction signs are arbitrary, so every sign choice with ``det = +1`` is an
     equally valid overlap. The one with the smallest rotation angles is the
-    continuous path over a short step, and it does not depend on the input signs.
-    Starting from the choice closest to the identity, pairs of columns are flipped
-    while that shrinks the rotation. Ties, such as an exact swap, keep the signs.
-    This descent is not exhaustive. For many strongly mixed states it can stop at a
-    rotation a fraction of a percent larger than the smallest one.
+    continuous path over a short step. Ties, such as an exact swap, keep the input
+    signs. The search is not exhaustive. For many strongly mixed states it can stop
+    at a rotation a fraction of a percent larger than the smallest one.
+
+    The search restarts from its own answer until that no longer improves. An
+    overlap that already has these signs is therefore returned unchanged, which
+    keeps `align_overlap_signs` and `compute_time_derivative_nac` in agreement.
     """
 
     n_states = int(u_orth.shape[0])
-    signs = np.where(np.diag(u_orth) < -_ROTATION_TIE_TOL, -1.0, 1.0)
-    if float(np.linalg.det(u_orth * signs)) < 0.0:
-        signs[int(np.argmin(np.diag(u_orth) * signs))] *= -1.0
-    if n_states == 1:
-        return signs
-
     first, second = np.triu_indices(n_states, 1)
     flips = np.ones((first.size, n_states), dtype=np.float64)
     rows = np.arange(first.size)
@@ -310,14 +321,30 @@ def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
     def squared_angles(mats: np.ndarray) -> np.ndarray:
         return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
 
-    current = float(squared_angles(u_orth * signs))
+    def descend(start: np.ndarray) -> tuple[np.ndarray, float]:
+        # Begin at the choice closest to the identity, then flip pairs of columns.
+        diag = np.diag(u_orth) * start
+        signs = start * np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
+        if float(np.linalg.det(u_orth * signs)) < 0.0:
+            signs[int(np.argmin(np.diag(u_orth) * signs))] *= -1.0
+        size = float(squared_angles(u_orth * signs))
+        while first.size:
+            sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
+            best = int(np.argmin(sizes))
+            if float(sizes[best]) >= size - _ROTATION_TIE_TOL:
+                break
+            signs = signs * flips[best]
+            size = float(sizes[best])
+        return signs, size
+
+    signs = np.ones((n_states,), dtype=np.float64)
+    is_rotation = float(np.linalg.det(u_orth)) > 0.0
+    size = float(squared_angles(u_orth)) if is_rotation else math.inf
     while True:
-        sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
-        best = int(np.argmin(sizes))
-        if float(sizes[best]) >= current - _ROTATION_TIE_TOL:
+        candidate, candidate_size = descend(signs)
+        if candidate_size >= size - _ROTATION_TIE_TOL:
             return signs
-        signs = signs * flips[best]
-        current = float(sizes[best])
+        signs, size = candidate, candidate_size
 
 
 def _real_orthogonal_logm(u_orth: np.ndarray) -> np.ndarray:
@@ -501,6 +528,16 @@ def align_overlap_signs(
     Signs are chosen by the rule that `compute_time_derivative_nac` uses, so the
     coupling computed from the aligned overlap refers to the returned signs.
 
+    Signs cannot repair a lost state. If a state leaves the computed set and another
+    enters, the newcomer takes its column. As long as the smallest singular value of
+    the overlap stays above the ``min_singular_value`` floor of
+    `compute_time_derivative_nac` (``1e-3`` by default), no error is raised and the
+    newcomer inherits the lost state's amplitude. Compute enough roots, and check the
+    singular values when states may enter or leave.
+
+    At an exact swap two sign choices are equally valid. For a coherent superposition
+    with a finite energy gap they can give different populations within that step.
+
     Args:
         overlap_raw: Square overlap matrix ``<Psi_I(t) | Psi_J(t + dt)>`` in the
             solver's own signs.
@@ -560,7 +597,13 @@ def compute_time_derivative_nac(
 
     Runs over several steps must take ``overlap_step`` from `align_overlap_signs`.
     Overlaps aligned one step at a time give couplings whose signs no longer match
-    the electronic amplitudes.
+    the electronic amplitudes. A weak overlap above ``min_singular_value`` raises no
+    error, so a state that enters the computed set can inherit the amplitude of the
+    state it replaces.
+
+    Prefer ``"logm"`` when states swap almost completely within one step. The
+    ``"hst"`` formula then gives a rotation of 1 rad instead of ``pi / 2``, and
+    shorter steps may not remove the error.
 
     Args:
         overlap_step: Square float64 wavefunction overlap matrix of shape
