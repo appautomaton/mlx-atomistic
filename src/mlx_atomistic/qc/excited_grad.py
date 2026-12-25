@@ -124,8 +124,9 @@ __all__ = [
 
 _EXCITED_STATE_DEGENERACY_TOL: float = 1e-6
 _FP32_CLOSEROOT_REFINEMENT_GAP_HA: float = 1e-3
-# Fock residual in Hartree on float64 integrals. A float64 SCF at default thresholds stays
-# below 1e-8. Orbitals solved on FP32 integrals leave about 1e-6, whatever their labels say.
+# Limit in Hartree for a supplied RHF result and for the Fock matrix of supplied integrals.
+# Float64 integrals and default SCF thresholds stay below 1e-8. FP32 integrals cause about
+# 1e-6, whatever their labels say.
 _CLOSEROOT_FOCK_RESIDUAL_TOL: float = 1e-7
 _MATCHED_ROOT_MIN_OVERLAP: float = 0.99
 
@@ -1146,6 +1147,54 @@ def _run_ri_cis_gradient_once(
         residual = c_mo.T @ fock @ c_mo - np.diag(eps_mo)
         return float(np.max(np.abs(residual))) > _CLOSEROOT_FOCK_RESIDUAL_TOL
 
+    def _require_accurate_integrals() -> None:
+        # Rounding stays in integrals after a cast to float64, and an RHF result that was solved
+        # on them agrees with them. Only integrals built here can show it.
+        if integrals is None or has_fp32_inputs:
+            return
+        raw = eri_3c_scf_raw if actual_eri_precision == "fp64" else None
+        if raw is None:
+            raw = compute_eri_3c_for_grad(
+                orb_basis,
+                scf_aux,
+                pair_screen_tol=screen_tol,
+                schwarz_tol=scf_schwarz_tol,
+                precision="fp64",
+                backend="cpu",
+            )
+            if scf_schwarz_active:
+                apply_eri_3c_schwarz_mask(
+                    raw, orb_basis, scf_aux, schwarz_tol=scf_schwarz_tol, in_place=True
+                )
+        exact = compute_kinetic_matrix(orb_basis) + compute_nuclear_matrix(
+            system.atomic_numbers, system.positions_bohr, orb_basis
+        )
+        if pc_field is not None and pc_field.n_charges > 0:
+            exact = exact + compute_point_charge_attraction(pc_field, orb_basis, backend="cpu")
+        # Contract the raw integrals directly. A second full RI tensor is not needed.
+        n_ao = orb_basis.n_ao
+        raw_flat = raw.reshape(raw.shape[0], n_ao * n_ao)
+        density = 2.0 * (c_occ @ c_occ.T)
+        fitted = factor_scf.apply_inv_sqrt((raw_flat @ density.ravel())[:, None])
+        exact = exact + (factor_scf.apply_inv_sqrt_t(fitted).ravel() @ raw_flat).reshape(n_ao, n_ao)
+        half = factor_scf.apply_inv_sqrt((raw @ c_occ).reshape(raw.shape[0], n_ao * n_occ))
+        half = half.reshape(-1, n_ao, n_occ).transpose(1, 0, 2).reshape(n_ao, -1)
+        exact = exact - half @ half.T
+        supplied = (
+            ints_work.kinetic
+            + ints_work.nuclear
+            + _ri_jk_response(b_scf, density, backend="cpu")
+        )
+        error = float(np.max(np.abs(c_mo.T @ (supplied - exact) @ c_mo)))
+        if not error <= _CLOSEROOT_FOCK_RESIDUAL_TOL:
+            msg = (
+                "RI-CIS roots within 1e-3 Ha need accurate float64 integrals, but the supplied "
+                f"integrals change the Fock matrix by {error:.1e} Ha (limit "
+                f"{_CLOSEROOT_FOCK_RESIDUAL_TOL:.0e} Ha). Build them with eri_precision='fp64' "
+                "and solve the RHF and CIS results on them again, or omit all three"
+            )
+            raise ValueError(msg)
+
     def _float64_rerun(
         n_requested: int, *, supplied_root: np.ndarray | None = None
     ) -> _NeedsFloat64Rerun:
@@ -1311,6 +1360,7 @@ def _run_ri_cis_gradient_once(
                         <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
                     )
                 if should_refine:
+                    _require_accurate_integrals()
                     n_refine = max(
                         cis.excitation_energies.shape[0],
                         min(n_cis_dim, state_idx + 1),
@@ -1334,7 +1384,12 @@ def _run_ri_cis_gradient_once(
     if (
         cis_result is None
         and not refined_on_cpu
-        and (cis.backend_used == "metal" or has_fp32_inputs or rhf_result is not None)
+        and (
+            cis.backend_used == "metal"
+            or has_fp32_inputs
+            or rhf_result is not None
+            or integrals is not None
+        )
     ):
         n_needed = min(n_cis_dim, root0 + 2)
         min_gap = _min_root_gap(cis.excitation_energies, root0)
@@ -1352,16 +1407,16 @@ def _run_ri_cis_gradient_once(
                     omega_ref=float(cis.excitation_energies[root0]),
                 ),
             )
-        if min_gap <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA and (
-            cis.backend_used == "metal" or has_fp32_inputs or _is_rhf_too_loose()
-        ):
-            n_refine = max(cis.excitation_energies.shape[0], n_needed)
-            cis = _refine_roots(n_refine)
-            refined_on_cpu = True
-            probe_energies = None
-            if ref_amps_match is not None:
-                tracking_res, root0, phase_sign = _match_target(cis)
-                selected_state_idx = root0 + 1
+        if min_gap <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+            _require_accurate_integrals()
+            if cis.backend_used == "metal" or has_fp32_inputs or _is_rhf_too_loose():
+                n_refine = max(cis.excitation_energies.shape[0], n_needed)
+                cis = _refine_roots(n_refine)
+                refined_on_cpu = True
+                probe_energies = None
+                if ref_amps_match is not None:
+                    tracking_res, root0, phase_sign = _match_target(cis)
+                    selected_state_idx = root0 + 1
 
     omega = float(cis.excitation_energies[root0])
 
@@ -1419,13 +1474,13 @@ def _run_ri_cis_gradient_once(
                 return False
             return True
 
-        if _min_root_gap(cis.excitation_energies, root0) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA and (
-            has_fp32_inputs or _is_rhf_too_loose() or not _meets_float64_limits()
-        ):
-            raise _float64_rerun(
-                max(cis.excitation_energies.shape[0], min(n_cis_dim, root0 + 2)),
-                supplied_root=phase_sign * cis.amplitudes[root0],
-            )
+        if _min_root_gap(cis.excitation_energies, root0) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+            _require_accurate_integrals()
+            if has_fp32_inputs or _is_rhf_too_loose() or not _meets_float64_limits():
+                raise _float64_rerun(
+                    max(cis.excitation_energies.shape[0], min(n_cis_dim, root0 + 2)),
+                    supplied_root=phase_sign * cis.amplitudes[root0],
+                )
 
     if _supplied_root is not None:
         root_in_frame = project_cis_amplitudes_across_geometries(
@@ -1743,7 +1798,10 @@ def run_ri_cis_gradient(
             the result is only accurate to FP32, the roots are solved again in
             float64 and the selected one must be found again.
         integrals: Optional `RIIntegrals` matching the requested bases and
-            embedding.
+            embedding. If another root lies within ``1e-3`` Hartree of the target,
+            the Fock matrix that they give is compared with one from integrals
+            rebuilt in float64, and a difference above ``1e-7`` Hartree raises
+            ``ValueError``.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
         grad_config: Optional `RIMP2GradientConfig` controlling the CPHF
             Z-vector tolerance, iteration limit, execution backend, and

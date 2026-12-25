@@ -156,6 +156,37 @@ def test_rhf_from_fp32_integrals_is_converged_again(
             assert sign * overlap > 0.99
 
 
+def test_mislabeled_fp32_integrals_are_refused_next_to_a_close_root(
+    nh3: _Case, exact: dict[int, np.ndarray], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Results solved on rounded integrals agree with them, so only a rebuild shows it."""
+
+    rebuilds: list[str] = []
+    build = grad_mod.compute_eri_3c_for_grad
+
+    def spy(*args: Any, **kwargs: Any) -> np.ndarray:
+        rebuilds.append(kwargs["precision"])
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(grad_mod, "compute_eri_3c_for_grad", spy)
+    inputs = {"integrals": replace(nh3.ints32, eri_precision="fp64")}
+    results = {
+        "rhf_result": nh3.rhf32,
+        "cis_result": replace(nh3.cis32, eri_precision="fp64"),
+    }
+    for options in (inputs, inputs | results):
+        with pytest.raises(ValueError, match="supplied integrals change the Fock matrix"):
+            nh3.gradient(2, **options)
+        assert rebuilds == ["fp64"]
+        rebuilds.clear()
+        isolated = nh3.gradient(1, **options)
+        assert rebuilds == []
+        np.testing.assert_allclose(isolated.gradient, exact[1], rtol=0.0, atol=5e-5)
+    accurate = nh3.gradient(2, integrals=nh3.ints)
+    assert rebuilds == ["fp64"]
+    np.testing.assert_allclose(accurate.gradient, exact[2], rtol=0.0, atol=1e-10)
+
+
 def test_refinement_does_not_repair_wrong_supplied_roots(cis_calls: list[int]) -> None:
     case = _Case(_nh3_system(delta_x_bohr=1e-4), "sto-3g")
     inputs = {"rhf_result": case.rhf, "integrals": case.ints}
