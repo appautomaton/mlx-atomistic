@@ -49,10 +49,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp, n_cart
-from mlx_atomistic.qc._supplied_results import (
-    validate_supplied_occupied_orbitals,
-    validate_supplied_scf,
-)
+from mlx_atomistic.qc._supplied_results import validate_supplied_occupied_orbitals
 from mlx_atomistic.qc._validation import validate_integrals_identity, validate_scf_identity
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import (
@@ -2649,9 +2646,12 @@ def run_rks_gradient(
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         rks_result: Optional converged `RKSResult` computed with the matching
-            basis, auxiliary basis, functional, and grid. Its orbitals, orbital
-            energies, and Fock matrix must reproduce the Fock matrix of these
-            inputs, which costs one extra Fock build. Runs tight RI-RKS when
+            basis, auxiliary basis, functional, and grid. Its occupied orbitals
+            and their energies must fit the Fock matrix of these inputs. This
+            costs one extra Fock build, and a core Hamiltonian build when
+            ``integrals`` is omitted. Virtual orbitals are not checked, so an
+            accepted result is not certified for excited-state methods. The
+            total energy is copied without a check. Runs tight RI-RKS when
             omitted.
         integrals: Optional `RIIntegrals` matching ``system``, ``basis``, and
             ``aux_basis``. Built automatically when omitted.
@@ -2946,24 +2946,6 @@ def run_rks_gradient(
         integrals=integrals,
         expected_schwarz_tol=exp_scf_schwarz_tol,
     )
-    if rks_result is not None:
-        h_core = _core_hamiltonian(system, orb_basis, integrals, pc_field, backend_req)
-        validate_supplied_scf(
-            rks,
-            lambda density: _build_rks_fock(
-                density,
-                h_core,
-                orb_basis,
-                mol_grid,
-                spec,
-                b_scf,
-                b_lr,
-                density_floor=eff_rks_cfg.density_floor,
-            ),
-            "rks_result",
-            is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used)
-            or actual_eri_precision == "fp32",
-        )
     dropped_ao = _build_dropped_ao_subspace(overlap_exact, c_mo)
 
     n_occ = rks.n_occ
@@ -2971,6 +2953,27 @@ def run_rks_gradient(
     eps_occ = eps_mo[:n_occ]
     d_mat = 2.0 * (c_occ @ c_occ.T)
     d_mat = 0.5 * d_mat + 0.5 * d_mat.T
+    if rks_result is not None:
+        fock_rebuilt = _build_rks_fock(
+            d_mat,
+            _core_hamiltonian(system, orb_basis, integrals, pc_field, backend_req),
+            orb_basis,
+            mol_grid,
+            spec,
+            b_scf,
+            b_lr,
+            density_floor=eff_rks_cfg.density_floor,
+        )
+        validate_supplied_occupied_orbitals(
+            (c_mo,),
+            (eps_mo,),
+            (n_occ,),
+            (fock_rebuilt,),
+            None if dropped_ao is None else (fock_ao,),
+            "rks_result",
+            is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used)
+            or actual_eri_precision == "fp32",
+        )
     w_mat = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_mat = 0.5 * w_mat + 0.5 * w_mat.T
     if dropped_ao is not None:
@@ -3110,10 +3113,13 @@ def run_uks_gradient(
             or ``"fine"``). Cannot be passed together with ``grid``.
         uks_result: Optional converged `UKSResult` computed with the matching
             basis, auxiliary basis, functional, and grid. Its occupied orbitals
-            and their energies must fit the Fock matrices of these inputs, which
-            costs one extra Fock build. Virtual orbitals are not checked, so an
+            and their energies must fit the Fock matrices of these inputs. This
+            costs one extra Fock build, and a core Hamiltonian build when
+            ``integrals`` is omitted. Virtual orbitals are not checked, so an
             accepted result is not certified for excited-state methods such as
-            `run_ri_utda` and `run_ri_sftda`. Runs tight RI-UKS when omitted.
+            `run_ri_utda` and `run_ri_sftda`. The total energy and spin
+            expectation value are copied without a check. Runs tight RI-UKS
+            when omitted.
         integrals: Optional `RIIntegrals` matching ``system``, ``basis``, and
             ``aux_basis``. Built automatically when omitted.
         b_tensor_lr: Optional precomputed range-separated RI tensor

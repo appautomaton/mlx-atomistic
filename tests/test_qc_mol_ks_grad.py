@@ -9,6 +9,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
+import mlx_atomistic.qc.mol_ks_grad as _mol_ks_grad_mod
 from mlx_atomistic.core import Cell
 from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.qc._gto_grad_kernels import (
@@ -22,6 +23,7 @@ from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_grids import MolecularGrid, build_molecular_grid, eval_ao_on_grid
 from mlx_atomistic.qc.mol_ks import (
     RKSConfig,
+    RKSResult,
     UKSConfig,
     UKSResult,
     build_ri_b_lr_tensor,
@@ -1024,7 +1026,7 @@ def _equal_size_grids(system: MolecularSystem) -> tuple[MolecularGrid, Molecular
 def test_rks_gradient_requires_a_result_that_fits_the_inputs(
     functional: str, supply_integrals: bool
 ) -> None:
-    """Verify a supplied RKS result must reproduce its Fock matrix on the current inputs."""
+    """Verify a supplied RKS result is checked for the quantities its gradient uses."""
 
     mol = _bent_h2o()
     charges = PointChargeField(coords_bohr=np.array([[0.0, 0.0, 7.0]]), charges=np.array([0.4]))
@@ -1049,26 +1051,25 @@ def test_rks_gradient_requires_a_result_that_fits_the_inputs(
         "eri_backend": "cpu",
         **({"integrals": ints} if supply_integrals else {}),
     }
-    supplied = run_rks_gradient(mol, basis, grid=grid_a, rks_result=rks, **options)
-    internal = run_rks_gradient(mol, basis, grid=grid_a, **options)
-    np.testing.assert_allclose(supplied.gradient, internal.gradient, rtol=0.0, atol=1e-6)
 
-    shifted = rks.orbital_energies + 1e-3 * np.arange(rks.n_mo)
-    for grid, result in (
-        (grid_b, rks),
-        (grid_a, replace(rks, orbital_energies=shifted)),
-        (grid_a, replace(rks, fock_matrix=rks.fock_matrix + 1e-3)),
+    def gradient(result: RKSResult | None, grid: MolecularGrid = grid_a) -> np.ndarray:
+        return run_rks_gradient(mol, basis, grid=grid, rks_result=result, **options).gradient
+
+    np.testing.assert_allclose(gradient(rks), gradient(None), rtol=0.0, atol=1e-6)
+
+    advice = "max Fock residual.*grid, functional, point charges and integrals.*density_floor"
+    with pytest.raises(ValueError, match=advice):
+        gradient(rks, grid_b)
+    ramp = 1e-3 * np.arange(rks.n_mo)
+    with pytest.raises(ValueError, match="max Fock residual"):
+        gradient(replace(rks, orbital_energies=rks.orbital_energies + ramp))
+    # The gradient does not use these, so they are neither checked nor certified.
+    virtual = np.where(np.arange(rks.n_mo) < rks.n_occ, 0.0, 1e-2)
+    for edited in (
+        replace(rks, orbital_energies=rks.orbital_energies + virtual),
+        replace(rks, density_matrix=0.999 * rks.density_matrix),
     ):
-        with pytest.raises(ValueError, match="max Fock residual"):
-            run_rks_gradient(mol, basis, grid=grid, rks_result=result, **options)
-    with pytest.raises(ValueError, match="does not match its occupied orbitals"):
-        run_rks_gradient(
-            mol,
-            basis,
-            grid=grid_a,
-            rks_result=replace(rks, density_matrix=0.999 * rks.density_matrix),
-            **options,
-        )
+        np.testing.assert_array_equal(gradient(edited), gradient(rks))
 
 
 @pytest.mark.parametrize("supply_integrals", [True, False])
@@ -1119,10 +1120,13 @@ def test_uks_gradient_requires_occupied_orbitals_that_fit_the_inputs(
     np.testing.assert_array_equal(gradient(edited), gradient(uks))
 
 
-def test_uks_gradient_checks_the_stored_fock_matrix_only_when_it_is_used() -> None:
+@pytest.mark.parametrize("unrestricted", [False, True])
+def test_ks_gradient_checks_the_stored_fock_matrix_only_when_it_is_used(
+    unrestricted: bool,
+) -> None:
     """Verify an edited Fock matrix is rejected when the basis has dropped functions."""
 
-    mol = _oh_radical()
+    mol = _oh_radical() if unrestricted else _bent_h2o()
     basis = load_basis(mol, "sto-3g")
     aux = load_basis(mol, default_aux_basis("sto-3g", role="jkfit"))
     ints = build_ri_integrals(mol, basis, aux_basis=aux)
@@ -1130,23 +1134,97 @@ def test_uks_gradient_checks_the_stored_fock_matrix_only_when_it_is_used() -> No
     cutoff = 1.01 * float(np.linalg.eigvalsh(ints.overlap)[0])
     options = {"functional": "blyp", "aux_basis": aux, "integrals": ints, "backend": "cpu"}
 
-    def solve(lindep_ao: float) -> UKSResult:
-        config = UKSConfig(
-            functional="blyp", grid_level="coarse", backend="cpu", lindep_ao=lindep_ao
-        )
-        return run_uks(ints, basis, grid, spin=1, config=config)
+    def solve(lindep_ao: float) -> RKSResult | UKSResult:
+        settings = {"grid_level": "coarse", "backend": "cpu", "lindep_ao": lindep_ao}
+        if unrestricted:
+            config = UKSConfig(functional="blyp", **settings)
+            return run_uks(ints, basis, grid, spin=1, config=config)
+        return run_rks(ints, basis, grid, config=RKSConfig(functional="blyp", **settings))
 
-    def gradient(result: UKSResult) -> np.ndarray:
-        return run_uks_gradient(mol, basis, grid=grid, uks_result=result, **options).gradient
+    def gradient(result: RKSResult | UKSResult) -> np.ndarray:
+        if unrestricted:
+            res = run_uks_gradient(mol, basis, grid=grid, uks_result=result, **options)
+        else:
+            res = run_rks_gradient(mol, basis, grid=grid, rks_result=result, **options)
+        return res.gradient
 
     full, dropped = solve(1e-10), solve(cutoff)
     assert (full.n_mo, dropped.n_mo) == (basis.n_ao, basis.n_ao - 1)
     gradient(dropped)
-    for name in ("fock_matrix_alpha", "fock_matrix_beta"):
+    names = ("fock_matrix_alpha", "fock_matrix_beta") if unrestricted else ("fock_matrix",)
+    for name in names:
         edited = replace(full, **{name: getattr(full, name) + 1e-3})
         np.testing.assert_array_equal(gradient(edited), gradient(full))
         with pytest.raises(ValueError, match="max Fock residual"):
             gradient(replace(dropped, **{name: getattr(dropped, name) + 1e-3}))
+
+
+def _benzene() -> MolecularSystem:
+    angles = np.arange(6) * np.pi / 3.0
+    unit = np.stack([np.cos(angles), np.sin(angles), np.zeros(6)], axis=1)
+    positions = np.concatenate([1.397 * unit, 2.481 * unit])
+    return MolecularSystem.from_positions(["C"] * 6 + ["H"] * 6, positions, unit="angstrom")
+
+
+def test_rks_gradient_accepts_a_result_when_it_rebuilds_fp32_integrals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify rounded integrals, which change only the virtual block noticeably, are accepted."""
+
+    mol = _benzene()
+    basis = load_basis(mol, "def2-svp")
+    ints = build_ri_integrals(mol, basis, eri_backend="cpu")
+    grid = build_molecular_grid(mol, level="coarse", n_radial=12, angular_degree=7)
+    config = RKSConfig(functional="pbe", grid_level="coarse", backend="cpu")
+    rks = run_rks(ints, basis, grid, config=config)
+    options = {"functional": "pbe", "grid": grid, "rks_result": rks, "backend": "cpu"}
+    reference = run_rks_gradient(mol, basis, integrals=ints, **options).gradient
+
+    build = _mol_ks_grad_mod.compute_eri_3c_for_grad
+    rounded = []
+
+    def build_rounded(*args, **kwargs) -> np.ndarray:
+        rounded.append(build(*args, **kwargs).astype(np.float32).astype(np.float64))
+        return rounded[-1]
+
+    monkeypatch.setattr(_mol_ks_grad_mod, "compute_eri_3c_for_grad", build_rounded)
+    supplied = run_rks_gradient(mol, basis, schwarz_tol=0.0, eri_backend="cpu", **options).gradient
+    assert len(rounded) == 1
+    np.testing.assert_allclose(supplied, reference, rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("functional", ["pbe", "pbe0"])
+def test_rks_gradient_accepts_a_float64_result_when_metal_rebuilds_the_integrals(
+    functional: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify a float64 SCF result passes when omitted integrals are rebuilt in FP32."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    mol = _benzene()
+    basis = load_basis(mol, "def2-svp")
+    ints = build_ri_integrals(mol, basis, eri_backend="cpu")
+    grid = build_molecular_grid(mol, level="coarse")
+    config = RKSConfig(functional=functional, grid_level="coarse", backend="cpu")
+    rks = run_rks(ints, basis, grid, config=config)
+    options = {"functional": functional, "grid": grid, "rks_result": rks}
+    reference = run_rks_gradient(mol, basis, integrals=ints, backend="cpu", **options).gradient
+
+    build = _mol_ks_grad_mod.compute_eri_3c_for_grad
+    routes = []
+
+    def record(*args, **kwargs) -> np.ndarray:
+        routes.append((kwargs["precision"], kwargs["backend"]))
+        return build(*args, **kwargs)
+
+    monkeypatch.setattr(_mol_ks_grad_mod, "compute_eri_3c_for_grad", record)
+    supplied = run_rks_gradient(
+        mol, basis, schwarz_tol=0.0, backend="metal", eri_backend="metal", **options
+    ).gradient
+    assert routes == [("fp32", "metal")]
+    np.testing.assert_allclose(supplied, reference, rtol=0.0, atol=1e-5)
 
 
 @pytest.mark.gpu
