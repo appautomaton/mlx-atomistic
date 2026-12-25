@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Literal
 
@@ -12,7 +12,7 @@ import numpy as np
 import scipy.special
 
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp
-from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.basis import BasisSet, BasisShell
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 
 GridLevel = Literal["coarse", "medium", "fine"]
@@ -32,6 +32,8 @@ __all__ = [
 _DEFAULT_GRID_CHUNK_SIZE = 2048
 _GRID_SCRATCH_CAP_BYTES = 32 << 20
 _AO_CACHE_BUDGET_BYTES = 64 << 20
+_AO_SCREEN_TOL = 1e-15
+_AO_SUBSET_MIN_POINTS = 64
 # Allowed difference per coordinate is this constant plus twice the FP32 rounding of the
 # coordinate. It covers unit conversion and FP32 positions, and stays below 2.5e-5 bohr up to
 # 200 bohr from the origin. For water on a coarse grid, a shift of one hydrogen changed forces
@@ -448,44 +450,109 @@ def _becke_heteroatom_matrix(radii_bohr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(a_ij, dtype=np.float64)
 
 
+def _becke_chunk_plan(
+    n_atoms: int,
+    *,
+    scratch_cap_bytes: int = _GRID_SCRATCH_CAP_BYTES,
+) -> tuple[int, int]:
+    """Return ``(point_chunk_size, atom_slice_size)`` bounded by ``scratch_cap_bytes``."""
+
+    if n_atoms <= 1:
+        return _DEFAULT_GRID_CHUNK_SIZE, 1
+    effective_cap = max(1, (3 * scratch_cap_bytes) // 4)
+    # Base resident buffers per point: dists (8*n_atoms), cell_p (8*n_atoms), and 1D vectors.
+    base_bytes_per_pt = 16 * n_atoms + 64
+    chunk_size = max(
+        1,
+        min(_DEFAULT_GRID_CHUNK_SIZE, ((2 * effective_cap) // 3) // base_bytes_per_pt),
+    )
+    rem_bytes = max(16 * chunk_size, effective_cap - chunk_size * base_bytes_per_pt)
+    j_chunk = max(1, min(n_atoms - 1, rem_bytes // (16 * chunk_size)))
+    return chunk_size, j_chunk
+
+
 def _becke_partition_weights_chunked(
     coords: np.ndarray,
     parent_atom: int,
     atom_positions: np.ndarray,
     pair_distances: np.ndarray,
     a_ij: np.ndarray,
+    *,
+    _scratch_cap_bytes: int = _GRID_SCRATCH_CAP_BYTES,
 ) -> np.ndarray:
     """Compute Becke 1988 (k = 3) atomic partition weights in bounded scratch chunks."""
 
     n_pts = int(coords.shape[0])
     n_atoms = int(atom_positions.shape[0])
+    if n_pts == 0:
+        return np.empty(0, dtype=np.float64)
     if n_atoms == 1:
         return np.ones(n_pts, dtype=np.float64)
 
     out = np.empty(n_pts, dtype=np.float64)
-    bytes_per_pt = max(1, 32 * n_atoms + 24 * n_atoms)
-    chunk_size = max(1, min(_DEFAULT_GRID_CHUNK_SIZE, _GRID_SCRATCH_CAP_BYTES // bytes_per_pt))
+    chunk_size, j_chunk = _becke_chunk_plan(n_atoms, scratch_cap_bytes=_scratch_cap_bytes)
+
+    ax = atom_positions[:, 0]
+    ay = atom_positions[:, 1]
+    az = atom_positions[:, 2]
 
     for g0 in range(0, n_pts, chunk_size):
         g1 = min(n_pts, g0 + chunk_size)
         blk = coords[g0:g1]
         n_blk = g1 - g0
-        dists = np.linalg.norm(blk[:, None, :] - atom_positions[None, :, :], axis=2)
-        cell_p = np.ones((n_blk, n_atoms), dtype=np.float64)
-        for i in range(n_atoms):
-            di = dists[:, i]
-            for j in range(i + 1, n_atoms):
-                mu = (di - dists[:, j]) / pair_distances[i, j]
-                mu = np.clip(mu, -1.0, 1.0)
-                nu = mu + a_ij[i, j] * (1.0 - mu * mu)
+
+        # Use (n_atoms, n_blk) layout so atom-slice views stay C-contiguous.
+        diff = blk[None, :, 0] - ax[:, None]
+        dists = np.multiply(diff, diff)
+        np.subtract(blk[None, :, 1], ay[:, None], out=diff)
+        diff *= diff
+        dists += diff
+        np.subtract(blk[None, :, 2], az[:, None], out=diff)
+        diff *= diff
+        dists += diff
+        del diff
+        np.sqrt(dists, out=dists)
+
+        cell_p = np.ones((n_atoms, n_blk), dtype=np.float64)
+        max_j = min(j_chunk, n_atoms - 1)
+        mu_pool = np.empty((max_j, n_blk), dtype=np.float64)
+        nu_pool = np.empty((max_j, n_blk), dtype=np.float64)
+        prod_buf = np.empty(n_blk, dtype=np.float64)
+
+        for i in range(n_atoms - 1):
+            di = dists[i : i + 1, :]
+            for j0 in range(i + 1, n_atoms, j_chunk):
+                j1 = min(n_atoms, j0 + j_chunk)
+                j_blk = j1 - j0
+                mu = mu_pool[:j_blk, :]
+                nu = nu_pool[:j_blk, :]
+
+                np.subtract(di, dists[j0:j1, :], out=mu)
+                mu /= pair_distances[i, j0:j1, None]
+                np.clip(mu, -1.0, 1.0, out=mu)
+
+                np.multiply(mu, mu, out=nu)
+                np.subtract(1.0, nu, out=nu)
+                nu *= a_ij[i, j0:j1, None]
+                nu += mu
+
                 # Three Becke polynomial iterations p(x) = 1.5 x - 0.5 x^3.
                 for _ in range(3):
-                    nu = 1.5 * nu - 0.5 * nu * nu * nu
-                s_ij = 0.5 * (1.0 - nu)
-                cell_p[:, i] *= s_ij
-                cell_p[:, j] *= 1.0 - s_ij
-        denom = np.sum(cell_p, axis=1)
-        out[g0:g1] = np.where(denom > 0.0, cell_p[:, parent_atom] / denom, 0.0)
+                    np.multiply(nu, nu, out=mu)
+                    mu *= -0.5
+                    mu += 1.5
+                    nu *= mu
+
+                np.subtract(1.0, nu, out=nu)
+                nu *= 0.5
+                np.prod(nu, axis=0, out=prod_buf)
+                cell_p[i, :] *= prod_buf
+                np.subtract(1.0, nu, out=nu)
+                cell_p[j0:j1, :] *= nu
+
+        denom = np.sum(cell_p, axis=0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out[g0:g1] = np.where(denom > 0.0, cell_p[parent_atom, :] / denom, 0.0)
     return out
 
 
@@ -691,6 +758,469 @@ def _validate_grid_geometry(
         raise ValueError(msg)
 
 
+@lru_cache(maxsize=32)
+def _spherical_row_l1_max(ang: int) -> float:
+    """Return the maximum L1 row norm of ``cart_to_sph_matrix(ang)`` for ``ang >= 2``."""
+
+    if ang < 2:
+        return 1.0
+    return float(np.max(np.sum(np.abs(cart_to_sph_matrix(ang)), axis=1)))
+
+
+@lru_cache(maxsize=512)
+def _shell_cutoff_radius_cached(
+    ang: int,
+    spherical: bool,
+    exps_bytes: bytes,
+    coeffs_bytes: bytes,
+    n_contr: int,
+    deriv: int,
+    tol: float,
+) -> float:
+    """Compute a conservative cutoff radius in Bohr where the shell envelope is <= tol."""
+
+    exps = np.frombuffer(exps_bytes, dtype=np.float64)
+    coeffs = np.frombuffer(coeffs_bytes, dtype=np.float64).reshape(exps.shape[0], n_contr)
+    eff_c = coeffs * common_fac_sp(ang)
+    gamma_sph = _spherical_row_l1_max(ang) if (spherical and ang >= 2) else 1.0
+    c_p = np.max(np.abs(eff_c), axis=1) * gamma_sph
+
+    pos = c_p > 0.0
+    if not np.any(pos):
+        return 0.0
+
+    active_exps = tuple(float(a) for a in exps[pos])
+    active_log_c = tuple(math.log(float(c)) for c in c_p[pos])
+    alpha_min = min(active_exps)
+    # Beyond r_peak, every positive term in U(r) is strictly decreasing.
+    r_peak = math.sqrt((ang + 2.0) / (2.0 * alpha_min))
+
+    def _envelope(r: float) -> float:
+        r2 = r * r
+        log_r = math.log(r)
+        l_log_r = ang * log_r if ang > 0 else 0.0
+        lm1_log_r = (ang - 1) * log_r if ang > 1 else 0.0
+        total = 0.0
+        for alpha, log_c in zip(active_exps, active_log_c, strict=True):
+            ar2 = alpha * r2
+            log_val = l_log_r - ar2
+            if deriv == 0:
+                log_m = log_val
+            elif ang == 0:
+                log_grad = math.log(2.0 * alpha * r) - ar2
+                log_m = log_val if log_val >= log_grad else log_grad
+            else:
+                log_grad = lm1_log_r + math.log(ang + 2.0 * ar2) - ar2
+                log_m = log_val if log_val >= log_grad else log_grad
+            exponent = log_c + log_m
+            if exponent > 700.0:
+                return math.inf
+            if exponent > -745.0:
+                total += math.exp(exponent)
+        return total
+
+    if _envelope(r_peak) <= tol:
+        return r_peak
+
+    r_lo = r_peak
+    r_hi = max(2.0 * r_peak, r_peak + 1.0)
+    while _envelope(r_hi) > tol:
+        r_lo = r_hi
+        r_hi *= 2.0
+
+    for _ in range(44):
+        mid = 0.5 * (r_lo + r_hi)
+        if _envelope(mid) > tol:
+            r_lo = mid
+        else:
+            r_hi = mid
+    return r_hi
+
+
+def _shell_cutoff_radius(
+    shell: BasisShell,
+    *,
+    deriv: int = 1,
+    tol: float = _AO_SCREEN_TOL,
+) -> float:
+    """Return the conservative spatial screening cutoff radius in Bohr for ``shell``."""
+
+    return _shell_cutoff_radius_cached(
+        shell.angular_momentum,
+        shell.spherical,
+        shell.exponents.tobytes(),
+        shell.coefficients.tobytes(),
+        shell.n_contractions,
+        deriv,
+        tol,
+    )
+
+
+def _basis_shell_cutoffs_sq(
+    basis: BasisSet,
+    *,
+    deriv: int = 1,
+    tol: float = _AO_SCREEN_TOL,
+) -> tuple[float, ...]:
+    """Return squared screening cutoffs in Bohr^2 for every shell in ``basis``."""
+
+    out: list[float] = []
+    for sh in basis.shells:
+        r_cut = _shell_cutoff_radius(sh, deriv=deriv, tol=tol)
+        out.append(-1.0 if r_cut == 0.0 else r_cut * r_cut)
+    return tuple(out)
+
+
+@dataclass
+class _AOScreeningStats:
+    """Counters recording chunk-level and point-level shell screening decisions."""
+
+    total_shell_chunks: int = 0
+    skipped_aabb_shell_chunks: int = 0
+    skipped_empty_shell_chunks: int = 0
+    subset_shell_chunks: int = 0
+    full_shell_chunks: int = 0
+    total_point_shells: int = 0
+    evaluated_point_shells: int = 0
+
+    @property
+    def skipped_point_shells(self) -> int:
+        """Return total point-shell evaluations skipped by screening."""
+
+        return self.total_point_shells - self.evaluated_point_shells
+
+    @property
+    def skipped_point_shell_fraction(self) -> float:
+        """Return fraction of point-shell evaluations skipped by screening."""
+
+        if self.total_point_shells == 0:
+            return 0.0
+        return self.skipped_point_shells / float(self.total_point_shells)
+
+    @property
+    def skipped_shell_chunk_fraction(self) -> float:
+        """Return fraction of shell-chunk evaluations skipped entirely."""
+
+        if self.total_shell_chunks == 0:
+            return 0.0
+        skipped = self.skipped_aabb_shell_chunks + self.skipped_empty_shell_chunks
+        return skipped / float(self.total_shell_chunks)
+
+
+def _eval_radial_contractions(
+    r2: np.ndarray,
+    exps: np.ndarray,
+    eff_c: np.ndarray,
+    *,
+    need_grad: bool,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Evaluate contracted radial Gaussian values and optional ``-2 * alpha`` derivatives.
+
+    Summing over primitives explicitly avoids allocating an ``(n_pts, n_prim)``
+    exponential matrix and keeps per-point accumulation order invariant to
+    chunk size and active-subset cardinality.
+    """
+
+    n_prim, n_contr = eff_c.shape
+    if n_contr == 1:
+        a0 = float(exps[0])
+        c0 = float(eff_c[0, 0])
+        with np.errstate(under="ignore", over="ignore"):
+            e0 = np.exp(-a0 * r2)
+            rad_1d = c0 * e0
+            rad_g_1d = (-2.0 * a0 * c0) * e0 if need_grad else None
+            for p in range(1, n_prim):
+                ap = float(exps[p])
+                cp = float(eff_c[p, 0])
+                ep = np.exp(-ap * r2)
+                rad_1d += cp * ep
+                if need_grad:
+                    assert rad_g_1d is not None
+                    rad_g_1d += (-2.0 * ap * cp) * ep
+        return rad_1d[:, None], (rad_g_1d[:, None] if rad_g_1d is not None else None)
+
+    with np.errstate(under="ignore", over="ignore"):
+        rad = np.zeros((r2.shape[0], n_contr), dtype=np.float64)
+        rad_g = np.zeros((r2.shape[0], n_contr), dtype=np.float64) if need_grad else None
+        for p in range(n_prim):
+            ap = float(exps[p])
+            ep = np.exp(-ap * r2)
+            term = ep[:, None] * eff_c[p : p + 1, :]
+            rad += term
+            if need_grad:
+                assert rad_g is not None
+                rad_g += (-2.0 * ap) * term
+    return rad, rad_g
+
+
+def _eval_ao_on_grid_impl(
+    basis: BasisSet,
+    coords_bohr: np.ndarray,
+    *,
+    deriv: int = 1,
+    screen: bool = True,
+    shell_r_cut_sq: tuple[float, ...] | None = None,
+    stats: _AOScreeningStats | None = None,
+    validate: bool = True,
+) -> np.ndarray:
+    """Evaluate contracted GTO basis functions on a grid with optional spatial screening."""
+
+    if validate:
+        if not isinstance(basis, BasisSet):
+            msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+            raise ValueError(msg)
+        if (
+            isinstance(deriv, bool)
+            or not isinstance(deriv, (int, np.integer))
+            or int(deriv) not in (0, 1)
+        ):
+            msg = f"deriv must be 0 or 1, got {deriv!r}"
+            raise ValueError(msg)
+        deriv_order = int(deriv)
+
+        if np.iscomplexobj(coords_bohr):
+            msg = "coords_bohr must be real-valued"
+            raise ValueError(msg)
+        raw = np.asarray(coords_bohr)
+        if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+            msg = f"coords_bohr must contain real numeric values, got dtype {raw.dtype}"
+            raise ValueError(msg)
+        coords = np.ascontiguousarray(raw, dtype=np.float64)
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            msg = f"coords_bohr must have shape (n_pts, 3), got {coords.shape}"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(coords)):
+            msg = "coords_bohr must contain only finite values"
+            raise ValueError(msg)
+    else:
+        deriv_order = int(deriv)
+        coords = coords_bohr
+
+    n_pts = int(coords.shape[0])
+    n_ao = basis.n_ao
+    if n_pts == 0:
+        if deriv_order == 0:
+            return np.empty((0, n_ao), dtype=np.float64)
+        return np.empty((4, 0, n_ao), dtype=np.float64)
+
+    if deriv_order == 1:
+        # Views into the returned array avoid holding a second full copy.
+        out = np.zeros((4, n_pts, n_ao), dtype=np.float64)
+        out_val, out_dx, out_dy, out_dz = out
+    else:
+        out = out_val = np.zeros((n_pts, n_ao), dtype=np.float64)
+
+    cutoffs_sq: tuple[float, ...] | None = None
+    bmin0 = bmin1 = bmin2 = 0.0
+    bmax0 = bmax1 = bmax2 = 0.0
+    if screen:
+        # Use the deriv=1 upper-bound cutoff for both deriv=0 and deriv=1 so that
+        # eval_ao_on_grid(..., deriv=1)[0] stays bitwise equal to deriv=0 while
+        # bounding every returned value and gradient component below 1e-15.
+        cutoffs_sq = (
+            shell_r_cut_sq
+            if shell_r_cut_sq is not None
+            else _basis_shell_cutoffs_sq(basis, deriv=1)
+        )
+        bbox_min = np.min(coords, axis=0)
+        bbox_max = np.max(coords, axis=0)
+        bmin0, bmin1, bmin2 = float(bbox_min[0]), float(bbox_min[1]), float(bbox_min[2])
+        bmax0, bmax1, bmax2 = float(bbox_max[0]), float(bbox_max[1]), float(bbox_max[2])
+
+    coords_x = coords[:, 0]
+    coords_y = coords[:, 1]
+    coords_z = coords[:, 2]
+    last_center: tuple[float, float, float] | None = None
+    dx_all = dy_all = dz_all = r2_all = np.empty(0, dtype=np.float64)
+    subset_cap = (3 * n_pts) // 4
+
+    col0 = 0
+    for sh_idx, sh in enumerate(basis.shells):
+        n_sh_ao = sh.n_functions
+        if stats is not None:
+            stats.total_shell_chunks += 1
+            stats.total_point_shells += n_pts
+
+        center = sh.center_bohr
+        cx, cy, cz = float(center[0]), float(center[1]), float(center[2])
+
+        if screen:
+            assert cutoffs_sq is not None
+            r_cut_sq = cutoffs_sq[sh_idx]
+            ddx = bmin0 - cx if cx < bmin0 else (cx - bmax0 if cx > bmax0 else 0.0)
+            ddy = bmin1 - cy if cy < bmin1 else (cy - bmax1 if cy > bmax1 else 0.0)
+            ddz = bmin2 - cz if cz < bmin2 else (cz - bmax2 if cz > bmax2 else 0.0)
+            if ddx * ddx + ddy * ddy + ddz * ddz > r_cut_sq:
+                if stats is not None:
+                    stats.skipped_aabb_shell_chunks += 1
+                col0 += n_sh_ao
+                continue
+
+        center_key = (cx, cy, cz)
+        if last_center != center_key:
+            dx_all = coords_x - cx
+            dy_all = coords_y - cy
+            dz_all = coords_z - cz
+            r2_all = dx_all * dx_all + dy_all * dy_all + dz_all * dz_all
+            last_center = center_key
+
+        use_subset = False
+        idx: np.ndarray | None = None
+        if screen:
+            assert cutoffs_sq is not None
+            mask = r2_all <= cutoffs_sq[sh_idx]
+            active_count = int(np.count_nonzero(mask))
+            if active_count == 0:
+                if stats is not None:
+                    stats.skipped_empty_shell_chunks += 1
+                col0 += n_sh_ao
+                continue
+            if n_pts >= _AO_SUBSET_MIN_POINTS and active_count < subset_cap:
+                use_subset = True
+                idx = np.flatnonzero(mask)
+                dx = dx_all[idx]
+                dy = dy_all[idx]
+                dz = dz_all[idx]
+                r2 = r2_all[idx]
+                n_act = active_count
+                if stats is not None:
+                    stats.subset_shell_chunks += 1
+                    stats.evaluated_point_shells += n_act
+            else:
+                dx = dx_all
+                dy = dy_all
+                dz = dz_all
+                r2 = r2_all
+                n_act = n_pts
+                if stats is not None:
+                    stats.full_shell_chunks += 1
+                    stats.evaluated_point_shells += n_pts
+        else:
+            dx = dx_all
+            dy = dy_all
+            dz = dz_all
+            r2 = r2_all
+            n_act = n_pts
+            if stats is not None:
+                stats.full_shell_chunks += 1
+                stats.evaluated_point_shells += n_pts
+
+        ang = sh.angular_momentum
+        n_contr = sh.n_contractions
+        sp_fac = common_fac_sp(ang)
+        exps = sh.exponents
+        eff_c = sh.coefficients * sp_fac
+
+        rad, rad_g = _eval_radial_contractions(r2, exps, eff_c, need_grad=(deriv_order == 1))
+
+        if ang == 0:
+            if use_subset:
+                assert idx is not None
+                for k in range(n_contr):
+                    rk = rad[:, k]
+                    out_val[idx, col0] = rk
+                    if deriv_order == 1:
+                        assert rad_g is not None
+                        gk = rad_g[:, k]
+                        out_dx[idx, col0] = gk * dx
+                        out_dy[idx, col0] = gk * dy
+                        out_dz[idx, col0] = gk * dz
+                    col0 += 1
+            else:
+                for k in range(n_contr):
+                    rk = rad[:, k]
+                    out_val[:, col0] = rk
+                    if deriv_order == 1:
+                        assert rad_g is not None
+                        gk = rad_g[:, k]
+                        out_dx[:, col0] = gk * dx
+                        out_dy[:, col0] = gk * dy
+                        out_dz[:, col0] = gk * dz
+                    col0 += 1
+            continue
+
+        # Precompute powers of dx, dy, dz up to ang for value and gradient assembly.
+        px = np.ones((ang + 1, n_act), dtype=np.float64)
+        py = np.ones((ang + 1, n_act), dtype=np.float64)
+        pz = np.ones((ang + 1, n_act), dtype=np.float64)
+        for p in range(1, ang + 1):
+            px[p] = px[p - 1] * dx
+            py[p] = py[p - 1] * dy
+            pz[p] = pz[p - 1] * dz
+
+        cart_exps = cart_exponents(ang)
+        n_c = len(cart_exps)
+        use_sph = sh.spherical and ang >= 2
+        c2s_t = cart_to_sph_matrix(ang).T if use_sph else None
+        n_func = sh.n_functions_per_contraction
+
+        ang_cart = np.empty((n_act, n_c), dtype=np.float64)
+        for ic, (lx, ly, lz) in enumerate(cart_exps):
+            ang_cart[:, ic] = px[lx] * py[ly] * pz[lz]
+
+        if deriv_order == 0:
+            ang_eff = ang_cart @ c2s_t if c2s_t is not None else ang_cart
+            if use_subset:
+                assert idx is not None
+                for k in range(n_contr):
+                    out_val[idx, col0 : col0 + n_func] = rad[:, k : k + 1] * ang_eff
+                    col0 += n_func
+            else:
+                for k in range(n_contr):
+                    out_val[:, col0 : col0 + n_func] = rad[:, k : k + 1] * ang_eff
+                    col0 += n_func
+            continue
+
+        assert rad_g is not None
+        ang_eff = ang_cart @ c2s_t if c2s_t is not None else ang_cart
+        # Precompute polynomial derivatives d/dx_c (dx^lx dy^ly dz^lz) so each
+        # contraction costs only vector products.
+        d_poly_x = np.zeros((n_act, n_c), dtype=np.float64)
+        d_poly_y = np.zeros((n_act, n_c), dtype=np.float64)
+        d_poly_z = np.zeros((n_act, n_c), dtype=np.float64)
+        for ic, (lx, ly, lz) in enumerate(cart_exps):
+            if lx > 0:
+                d_poly_x[:, ic] = float(lx) * px[lx - 1] * py[ly] * pz[lz]
+            if ly > 0:
+                d_poly_y[:, ic] = float(ly) * px[lx] * py[ly - 1] * pz[lz]
+            if lz > 0:
+                d_poly_z[:, ic] = float(lz) * px[lx] * py[ly] * pz[lz - 1]
+
+        if c2s_t is not None:
+            d_poly_x_eff = d_poly_x @ c2s_t
+            d_poly_y_eff = d_poly_y @ c2s_t
+            d_poly_z_eff = d_poly_z @ c2s_t
+        else:
+            d_poly_x_eff = d_poly_x
+            d_poly_y_eff = d_poly_y
+            d_poly_z_eff = d_poly_z
+
+        dx_col = dx[:, None]
+        dy_col = dy[:, None]
+        dz_col = dz[:, None]
+        if use_subset:
+            assert idx is not None
+            for k in range(n_contr):
+                rk = rad[:, k : k + 1]
+                gk = rad_g[:, k : k + 1]
+                out_val[idx, col0 : col0 + n_func] = rk * ang_eff
+                out_dx[idx, col0 : col0 + n_func] = rk * d_poly_x_eff + (gk * dx_col) * ang_eff
+                out_dy[idx, col0 : col0 + n_func] = rk * d_poly_y_eff + (gk * dy_col) * ang_eff
+                out_dz[idx, col0 : col0 + n_func] = rk * d_poly_z_eff + (gk * dz_col) * ang_eff
+                col0 += n_func
+        else:
+            for k in range(n_contr):
+                rk = rad[:, k : k + 1]
+                gk = rad_g[:, k : k + 1]
+                out_val[:, col0 : col0 + n_func] = rk * ang_eff
+                out_dx[:, col0 : col0 + n_func] = rk * d_poly_x_eff + (gk * dx_col) * ang_eff
+                out_dy[:, col0 : col0 + n_func] = rk * d_poly_y_eff + (gk * dy_col) * ang_eff
+                out_dz[:, col0 : col0 + n_func] = rk * d_poly_z_eff + (gk * dz_col) * ang_eff
+                col0 += n_func
+
+    return out
+
+
 def eval_ao_on_grid(
     basis: BasisSet,
     coords_bohr: np.ndarray,
@@ -701,7 +1231,9 @@ def eval_ao_on_grid(
 
     Matches the exact AO ordering, radial normalization, ``common_fac_sp``
     angular factors, and real solid harmonic transforms (``cart_to_sph_matrix``)
-    used by ``mlx_atomistic.qc._gto_kernels``.
+    used by ``mlx_atomistic.qc._gto_kernels``. Shells whose conservative
+    upper-bound cutoff envelope falls below ``1e-15`` are screened at both the
+    chunk bounding-box and point levels.
 
     Args:
         basis: Validated orbital `BasisSet` instance.
@@ -722,139 +1254,7 @@ def eval_ao_on_grid(
             values.
     """
 
-    if not isinstance(basis, BasisSet):
-        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
-        raise ValueError(msg)
-    if isinstance(deriv, bool) or not isinstance(deriv, (int, np.integer)) or int(deriv) not in (
-        0,
-        1,
-    ):
-        msg = f"deriv must be 0 or 1, got {deriv!r}"
-        raise ValueError(msg)
-    deriv_order = int(deriv)
-
-    if np.iscomplexobj(coords_bohr):
-        msg = "coords_bohr must be real-valued"
-        raise ValueError(msg)
-    raw = np.asarray(coords_bohr)
-    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
-        msg = f"coords_bohr must contain real numeric values, got dtype {raw.dtype}"
-        raise ValueError(msg)
-    coords = np.ascontiguousarray(raw, dtype=np.float64)
-    if coords.ndim != 2 or coords.shape[1] != 3:
-        msg = f"coords_bohr must have shape (n_pts, 3), got {coords.shape}"
-        raise ValueError(msg)
-    if not np.all(np.isfinite(coords)):
-        msg = "coords_bohr must contain only finite values"
-        raise ValueError(msg)
-
-    n_pts = int(coords.shape[0])
-    n_ao = basis.n_ao
-    if n_pts == 0:
-        if deriv_order == 0:
-            return np.empty((0, n_ao), dtype=np.float64)
-        return np.empty((4, 0, n_ao), dtype=np.float64)
-
-    if deriv_order == 1:
-        # Views into the returned array avoid holding a second full copy.
-        out = np.empty((4, n_pts, n_ao), dtype=np.float64)
-        out_val, out_dx, out_dy, out_dz = out
-    else:
-        out = out_val = np.empty((n_pts, n_ao), dtype=np.float64)
-
-    col0 = 0
-    for sh in basis.shells:
-        ang = sh.angular_momentum
-        n_contr = sh.n_contractions
-        sp_fac = common_fac_sp(ang)
-        exps = sh.exponents
-        eff_c = sh.coefficients * sp_fac
-
-        disp = coords - sh.center_bohr[None, :]
-        dx = disp[:, 0]
-        dy = disp[:, 1]
-        dz = disp[:, 2]
-        r2 = dx * dx + dy * dy + dz * dz
-
-        with np.errstate(under="ignore", over="ignore"):
-            exp_mat = np.exp(-r2[:, None] * exps[None, :])
-            rad = exp_mat @ eff_c
-            rad_g = exp_mat @ ((-2.0 * exps)[:, None] * eff_c) if deriv_order == 1 else None
-
-        if ang == 0:
-            for k in range(n_contr):
-                rk = rad[:, k]
-                out_val[:, col0] = rk
-                if deriv_order == 1:
-                    assert rad_g is not None
-                    gk = rad_g[:, k]
-                    out_dx[:, col0] = gk * dx
-                    out_dy[:, col0] = gk * dy
-                    out_dz[:, col0] = gk * dz
-                col0 += 1
-            continue
-
-        # Precompute powers of dx, dy, dz up to ang + 1 for value and gradient assembly.
-        max_pow = ang + 1 if deriv_order == 1 else ang
-        px = np.ones((max_pow + 1, n_pts), dtype=np.float64)
-        py = np.ones((max_pow + 1, n_pts), dtype=np.float64)
-        pz = np.ones((max_pow + 1, n_pts), dtype=np.float64)
-        for p in range(1, max_pow + 1):
-            px[p] = px[p - 1] * dx
-            py[p] = py[p - 1] * dy
-            pz[p] = pz[p - 1] * dz
-
-        cart_exps = cart_exponents(ang)
-        n_c = len(cart_exps)
-        use_sph = sh.spherical and ang >= 2
-        c2s_t = cart_to_sph_matrix(ang).T if use_sph else None
-        n_func = sh.n_functions_per_contraction
-
-        ang_cart = np.empty((n_pts, n_c), dtype=np.float64)
-        for ic, (lx, ly, lz) in enumerate(cart_exps):
-            ang_cart[:, ic] = px[lx] * py[ly] * pz[lz]
-
-        if deriv_order == 0:
-            ang_eff = ang_cart @ c2s_t if c2s_t is not None else ang_cart
-            for k in range(n_contr):
-                out_val[:, col0 : col0 + n_func] = rad[:, k : k + 1] * ang_eff
-                col0 += n_func
-            continue
-
-        assert rad_g is not None
-        ang_eff = ang_cart @ c2s_t if c2s_t is not None else ang_cart
-        # Precompute polynomial derivatives d/dx_c (dx^lx dy^ly dz^lz) and r-shifted
-        # monomials x_c * dx^lx dy^ly dz^lz so each contraction costs only vector products.
-        d_poly_x = np.zeros((n_pts, n_c), dtype=np.float64)
-        d_poly_y = np.zeros((n_pts, n_c), dtype=np.float64)
-        d_poly_z = np.zeros((n_pts, n_c), dtype=np.float64)
-        for ic, (lx, ly, lz) in enumerate(cart_exps):
-            if lx > 0:
-                d_poly_x[:, ic] = float(lx) * px[lx - 1] * py[ly] * pz[lz]
-            if ly > 0:
-                d_poly_y[:, ic] = float(ly) * px[lx] * py[ly - 1] * pz[lz]
-            if lz > 0:
-                d_poly_z[:, ic] = float(lz) * px[lx] * py[ly] * pz[lz - 1]
-
-        if c2s_t is not None:
-            d_poly_x_eff = d_poly_x @ c2s_t
-            d_poly_y_eff = d_poly_y @ c2s_t
-            d_poly_z_eff = d_poly_z @ c2s_t
-        else:
-            d_poly_x_eff = d_poly_x
-            d_poly_y_eff = d_poly_y
-            d_poly_z_eff = d_poly_z
-
-        for k in range(n_contr):
-            rk = rad[:, k : k + 1]
-            gk = rad_g[:, k : k + 1]
-            out_val[:, col0 : col0 + n_func] = rk * ang_eff
-            out_dx[:, col0 : col0 + n_func] = rk * d_poly_x_eff + (gk * dx[:, None]) * ang_eff
-            out_dy[:, col0 : col0 + n_func] = rk * d_poly_y_eff + (gk * dy[:, None]) * ang_eff
-            out_dz[:, col0 : col0 + n_func] = rk * d_poly_z_eff + (gk * dz[:, None]) * ang_eff
-            col0 += n_func
-
-    return out
+    return _eval_ao_on_grid_impl(basis, coords_bohr, deriv=deriv, screen=True)
 
 
 def _chunk_size_for_ao(n_ao: int, *, deriv: int, max_chunk: int = _DEFAULT_GRID_CHUNK_SIZE) -> int:
@@ -891,6 +1291,7 @@ class GridAOCache:
     deriv: int
     chunk_size: int
     cached_chunks: tuple[tuple[np.ndarray, np.ndarray], ...] | None
+    _shell_r_cut_sq: tuple[float, ...] | None = field(default=None, repr=False, compare=False)
 
     @property
     def is_cached(self) -> bool:
@@ -913,10 +1314,25 @@ class GridAOCache:
         n_pts = self.grid.n_grid
         coords = self.grid.coords_bohr
         weights = self.grid.weights
+        cutoffs_sq = (
+            self._shell_r_cut_sq
+            if self._shell_r_cut_sq is not None
+            else _basis_shell_cutoffs_sq(self.basis, deriv=1)
+        )
         for g0 in range(0, n_pts, self.chunk_size):
             g1 = min(n_pts, g0 + self.chunk_size)
             # Yield without a local name so a released batch is freed before the next one.
-            yield weights[g0:g1], eval_ao_on_grid(self.basis, coords[g0:g1], deriv=self.deriv)
+            yield (
+                weights[g0:g1],
+                _eval_ao_on_grid_impl(
+                    self.basis,
+                    coords[g0:g1],
+                    deriv=self.deriv,
+                    screen=True,
+                    shell_r_cut_sq=cutoffs_sq,
+                    validate=False,
+                ),
+            )
 
 
 def prepare_grid_ao_cache(
@@ -953,9 +1369,14 @@ def prepare_grid_ao_cache(
         msg = f"grid must be a MolecularGrid, got {type(grid).__name__}"
         raise ValueError(msg)
     _validate_grid_geometry(grid, basis)
-    if isinstance(deriv, bool) or not isinstance(deriv, (int, np.integer)) or int(deriv) not in (
-        0,
-        1,
+    if (
+        isinstance(deriv, bool)
+        or not isinstance(deriv, (int, np.integer))
+        or int(deriv)
+        not in (
+            0,
+            1,
+        )
     ):
         msg = f"deriv must be 0 or 1, got {deriv!r}"
         raise ValueError(msg)
@@ -973,6 +1394,7 @@ def prepare_grid_ao_cache(
     eff_chunk = _chunk_size_for_ao(basis.n_ao, deriv=deriv_order, max_chunk=req_chunk)
     n_comp = 4 if deriv_order == 1 else 1
     total_ao_bytes = n_comp * grid.n_grid * basis.n_ao * 8
+    cutoffs_sq = _basis_shell_cutoffs_sq(basis, deriv=1)
 
     if total_ao_bytes <= budget:
         chunks: list[tuple[np.ndarray, np.ndarray]] = []
@@ -980,7 +1402,14 @@ def prepare_grid_ao_cache(
         weights = grid.weights
         for g0 in range(0, grid.n_grid, eff_chunk):
             g1 = min(grid.n_grid, g0 + eff_chunk)
-            ao_blk = eval_ao_on_grid(basis, coords[g0:g1], deriv=deriv_order)
+            ao_blk = _eval_ao_on_grid_impl(
+                basis,
+                coords[g0:g1],
+                deriv=deriv_order,
+                screen=True,
+                shell_r_cut_sq=cutoffs_sq,
+                validate=False,
+            )
             ao_blk.setflags(write=False)
             chunks.append((weights[g0:g1], ao_blk))
         return GridAOCache(
@@ -989,6 +1418,7 @@ def prepare_grid_ao_cache(
             deriv=deriv_order,
             chunk_size=eff_chunk,
             cached_chunks=tuple(chunks),
+            _shell_r_cut_sq=cutoffs_sq,
         )
 
     return GridAOCache(
@@ -997,4 +1427,5 @@ def prepare_grid_ao_cache(
         deriv=deriv_order,
         chunk_size=eff_chunk,
         cached_chunks=None,
+        _shell_r_cut_sq=cutoffs_sq,
     )
