@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import math
+import tracemalloc
+import weakref
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
+from mlx_atomistic.qc import mol_grids
 from mlx_atomistic.qc._gto_kernels import compute_overlap_matrix
 from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField, nuclear_mm_repulsion_energy
@@ -623,6 +626,41 @@ def test_open_shell_uks_and_qmmm_point_charge_embedding(
     assert u_li_emb.converged
     assert abs(u_li_emb.total_energy - u_li.total_energy) > 1e-4
     assert u_li_emb.electronic_embedding_fingerprint != u_li.electronic_embedding_fingerprint
+
+
+def test_eval_ao_on_grid_gradients_stay_within_scratch_cap() -> None:
+    """One AO evaluation fits the scratch cap, and streaming keeps no reference to it."""
+
+    waters = [
+        [x, y + 6.0 * i, z]
+        for i in range(4)
+        for x, y, z in ([0.0, 0.0, 0.0], [0.0, 1.43, 1.11], [0.0, -1.43, 1.11])
+    ]
+    mol = MolecularSystem.from_positions(["O", "H", "H"] * 4, waters, unit="bohr")
+    basis = load_basis(mol, "def2-svp")
+    n_pts = mol_grids._chunk_size_for_ao(basis.n_ao, deriv=1, max_chunk=1 << 30)
+    coords = np.random.default_rng(4).uniform(-6.0, 6.0, size=(n_pts, 3))
+
+    tracemalloc.start()
+    try:
+        ao = eval_ao_on_grid(basis, coords, deriv=1)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert ao.shape == (4, n_pts, basis.n_ao)
+    assert ao.flags.c_contiguous
+    assert peak <= mol_grids._GRID_SCRATCH_CAP_BYTES
+    np.testing.assert_array_equal(ao[0], eval_ao_on_grid(basis, coords, deriv=0))
+
+    grid = build_molecular_grid(_h2o_molecule(), level="coarse", n_radial=12, angular_degree=7)
+    cache = prepare_grid_ao_cache(
+        load_basis(_h2o_molecule(), "sto-3g"), grid, chunk_size=64, cache_budget_bytes=0
+    )
+    batches = cache.iter_batches()
+    _, batch = next(batches)
+    released = weakref.ref(batch)
+    del batch
+    assert released() is None
 
 
 def test_validation_guards_for_grids_xc_and_ks(h2o_coarse_grid: MolecularGrid) -> None:

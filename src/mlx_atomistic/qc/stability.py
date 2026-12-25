@@ -356,9 +356,9 @@ def _exchange_contractions_chunked(
         # K1: sum_{p, j, b} B_oo[p, i, j] X[j, b] B_vv[p, a, b]
         t_pib = (b_oo[p0:p1].reshape(bp * n_occ, n_occ) @ x_c).reshape(bp, n_occ, n_virt)
         t_2d = np.ascontiguousarray(t_pib.transpose(1, 0, 2)).reshape(n_occ, bp * n_virt)
-        bvv_2d = np.ascontiguousarray(b_vv[p0:p1].transpose(1, 0, 2)).reshape(n_virt, bp * n_virt)
-        out += t_2d @ bvv_2d.T
-        del t_pib, t_2d, bvv_2d
+        # B_vv[p] is symmetric, so its natural layout serves as (b, a) without a copy.
+        out += t_2d @ b_vv[p0:p1].reshape(bp * n_virt, n_virt)
+        del t_pib, t_2d
 
         # K2: sum_{p, j, b} B_ov[p, i, b] X[j, b] B_ov[p, j, a]
         bov_2d = b_ov[p0:p1].reshape(bp * n_occ, n_virt)
