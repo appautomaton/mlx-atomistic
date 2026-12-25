@@ -123,6 +123,32 @@ __all__ = [
 ]
 
 _EXCITED_STATE_DEGENERACY_TOL: float = 1e-6
+_FP32_CLOSEROOT_REFINEMENT_GAP_HA: float = 1e-3
+
+
+def _min_root_gap(
+    energies: np.ndarray,
+    root0: int,
+    *,
+    omega_ref: float | None = None,
+) -> float:
+    """Return the minimum energy gap in Hartree from ``root0`` to any other root."""
+
+    if energies.shape[0] <= 1:
+        return math.inf
+    omega = float(energies[root0]) if omega_ref is None else omega_ref
+    gaps = np.abs(energies - omega)
+    self_idx = root0 if omega_ref is None else int(np.argmin(gaps))
+    gaps[self_idx] = np.inf
+    return float(np.min(gaps))
+
+
+def _min_adjacent_gap(energies: np.ndarray) -> float:
+    """Return the smallest energy gap in Hartree between any two distinct roots."""
+
+    if energies.shape[0] <= 1:
+        return math.inf
+    return float(np.min(np.diff(np.sort(energies))))
 
 
 def _freeze_mm_grad_array(arr: np.ndarray, name: str) -> np.ndarray:
@@ -940,7 +966,11 @@ def _run_ri_cis_gradient_core(
 
     # Solve or validate CIS state, ensuring at least one upper neighbor root
     # when available so excited-state degeneracies fail closed cleanly.
-    def _solve_roots(n_requested: int) -> CISResult:
+    def _solve_roots(
+        n_requested: int,
+        *,
+        solve_backend: Literal["cpu", "metal"] = resolved_backend,
+    ) -> CISResult:
         solved = run_ri_cis(
             rhf,
             ints_work,
@@ -948,9 +978,9 @@ def _run_ri_cis_gradient_core(
             spin_state=spin_norm,
             n_frozen=n_frz,
             basis=orb_basis,
-            tol=max(cis_tol_val, 1e-6) if resolved_backend == "metal" else cis_tol_val,
+            tol=max(cis_tol_val, 1e-6) if solve_backend == "metal" else cis_tol_val,
             max_iter=cis_max_it,
-            backend=resolved_backend,
+            backend=solve_backend,
         )
         if not solved.converged:
             msg = (
@@ -1010,6 +1040,26 @@ def _run_ri_cis_gradient_core(
     tracking_res: StateTrackingResult | None = None
     ref_amps_match: np.ndarray | None = None
     phase_sign = 1.0
+    refined_on_cpu = False
+    probe_energies: np.ndarray | None = None
+
+    def _match_target(
+        cis_cur: CISResult,
+    ) -> tuple[StateTrackingResult, int, float]:
+        assert ref_amps_match is not None
+        tr = match_excited_states(
+            ref_amps_match,
+            cis_cur,
+            min_overlap=track_min_ovlp,
+        )
+        matched_root0, matched_sign = resolve_tracked_root(
+            ref_root0,
+            tr,
+            min_overlap=track_min_ovlp,
+            allow_ambiguous=allow_ambig_match,
+        )
+        return tr, matched_root0, matched_sign
+
     if ref_amps_3d is not None:
         if reference_orbital_frame is not None:
             ref_basis, ref_c_act, ref_c_vir = reference_orbital_frame
@@ -1029,18 +1079,82 @@ def _run_ri_cis_gradient_core(
             cis,
             min_overlap=track_min_ovlp,
         )
-        root0, phase_sign = resolve_tracked_root(
-            ref_root0,
-            tracking_res,
-            min_overlap=track_min_ovlp,
-            allow_ambiguous=allow_ambig_match,
-        )
+        try:
+            root0, phase_sign = resolve_tracked_root(
+                ref_root0,
+                tracking_res,
+                min_overlap=track_min_ovlp,
+                allow_ambiguous=allow_ambig_match,
+            )
+        except StateTrackingError:
+            if cis_result is None and cis.backend_used == "metal":
+                cand = int(tracking_res.reference_to_target[ref_root0])
+                n_needed_cand = min(n_cis_dim, cand + 2) if cand >= 0 else 0
+                should_refine = (
+                    _min_adjacent_gap(cis.excitation_energies)
+                    <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+                )
+                if not should_refine and cis.excitation_energies.shape[0] < n_needed_cand:
+                    cis_probe = _solve_roots(n_needed_cand, solve_backend="metal")
+                    should_refine = (
+                        _min_adjacent_gap(cis_probe.excitation_energies)
+                        <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+                    )
+                if should_refine:
+                    n_refine = max(
+                        cis.excitation_energies.shape[0],
+                        min(n_cis_dim, state_idx + 1),
+                        n_needed_cand,
+                    )
+                    cis = _solve_roots(n_refine, solve_backend="cpu")
+                    refined_on_cpu = True
+                    tracking_res, root0, phase_sign = _match_target(cis)
+                else:
+                    raise
+            else:
+                raise
         selected_state_idx = root0 + 1
     else:
         root0 = state_idx - 1
         selected_state_idx = state_idx
 
+    # Refine fresh Metal FP32 solves on float64 CPU when the target root sits
+    # within _FP32_CLOSEROOT_REFINEMENT_GAP_HA of another root so FP32 operator
+    # noise cannot mix the close pair by r / gap.
+    if cis_result is None and cis.backend_used == "metal" and not refined_on_cpu:
+        n_needed = min(n_cis_dim, root0 + 2)
+        min_gap = _min_root_gap(cis.excitation_energies, root0)
+        if (
+            min_gap > _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+            and cis.excitation_energies.shape[0] < n_needed
+        ):
+            cis_probe = _solve_roots(n_needed, solve_backend="metal")
+            probe_energies = cis_probe.excitation_energies
+            min_gap = min(
+                min_gap,
+                _min_root_gap(
+                    probe_energies,
+                    root0,
+                    omega_ref=float(cis.excitation_energies[root0]),
+                ),
+            )
+        if min_gap <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+            n_refine = max(cis.excitation_energies.shape[0], n_needed)
+            cis = _solve_roots(n_refine, solve_backend="cpu")
+            refined_on_cpu = True
+            probe_energies = None
+            if ref_amps_match is not None:
+                tracking_res, root0, phase_sign = _match_target(cis)
+                selected_state_idx = root0 + 1
+
     omega = float(cis.excitation_energies[root0])
+
+    def _solve_check_energies(n_req: int) -> np.ndarray:
+        if probe_energies is not None and probe_energies.shape[0] >= n_req:
+            return probe_energies
+        check_backend: Literal["cpu", "metal"] = "cpu" if refined_on_cpu else resolved_backend
+        return _solve_roots(n_req, solve_backend=check_backend).excitation_energies
+
     validate_nondegenerate_root(
         cis.excitation_energies,
         root0,
@@ -1048,11 +1162,7 @@ def _run_ri_cis_gradient_core(
         "RI-CIS",
         "cis_result",
         tol=_EXCITED_STATE_DEGENERACY_TOL,
-        solve_energies=(
-            (lambda n_needed: _solve_roots(n_needed).excitation_energies)
-            if cis_result is None
-            else None
-        ),
+        solve_energies=_solve_check_energies if cis_result is None else None,
     )
 
     if cis_result is not None:
@@ -1073,8 +1183,7 @@ def _run_ri_cis_gradient_core(
             _apply_cis,
             eps_diff,
             "cis_result",
-            # CISResult does not record its solver, so allow for a Metal FP32 one.
-            is_fp32=True,
+            is_fp32=cis.backend_used != "cpu",
         )
 
     x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
@@ -2032,7 +2141,11 @@ class CISForceTerm:
                 next_ref = np.array(cis_amps, dtype=np.float64, copy=True)
                 next_ref.setflags(write=False)
                 self.reference_amplitudes = next_ref
-            elif ref_arg.ndim == 2 and ref_arg.shape == cis_amps.shape[1:]:
+            elif (
+                ref_arg.ndim == 2
+                and ref_frame is not None
+                and ref_arg.shape == (ref_frame[1].shape[1], ref_frame[2].shape[1])
+            ):
                 self.reference_amplitudes = res.state_amplitudes
             else:
                 assert res.tracking_result is not None and ref_amps_proj is not None
