@@ -1,7 +1,7 @@
 # DFT Roadmap
 
 The next DFT priority is a reproducible small-cell reference for the
-[local ML/MM workbench](./roadmap.md#3-establish-a-small-cell-dft-reference).
+[independent validation work](./roadmap.md#periodic-dft).
 The original general-core gates below remain in force. A successful UPF
 benchmark cannot close the GTH transferability matrix.
 

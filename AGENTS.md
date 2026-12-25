@@ -26,7 +26,7 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   metadata. Label every piece of evidence `source`, `project-derived`,
   `historical-frozen`, or `current-verified`, and never treat missing outputs or
   a mismatched source fingerprint as current verification.
-- Before assigning numerical work, [plan device placement](docs/roadmap.md#device-placement)
+- Before assigning numerical work, [plan device placement](docs/testing.md#device-placement)
   for each operation. Name the production workload, CPU or Metal target,
   precision, dispatch and fallback conditions, and the smallest check that
   exercises the intended path. [Verify the executed route](docs/testing.md#verifying-the-execution-device)
@@ -118,9 +118,11 @@ merge. Leave host-managed or detached checkouts with their owner.
   dependency groups, and opt-in reference, data, and GPU commands.
 - [`docs/production-md.md`](docs/production-md.md): prepared macromolecular MD
   workflows and OpenMM runner commands.
-- [`docs/roadmap.md`](docs/roadmap.md): local ML/MM, AceFF-2.0,
-  `MLIPForceTerm` differentiable active regions, BioEmu-2 Chignolin, and MLIP
-  porting rules.
+- [`docs/roadmap.md`](docs/roadmap.md) lists open work and acceptance criteria.
+  Move completed milestones to [the delivery history](docs/delivery-history.md)
+  with a PR or evidence link. Keep unresolved scientific checks on the roadmap.
+- [`docs/mvenus-validation.md`](docs/mvenus-validation.md) defines the optical
+  and molecular comparisons for mVenus and its variants.
 - [`scripts/demo_bioemu2_chignolin.py`](scripts/demo_bioemu2_chignolin.py) and
   [`src/mlx_atomistic/BIOEMU2_NOTICES.txt`](src/mlx_atomistic/BIOEMU2_NOTICES.txt):
   Torch-free BioEmu-2 Chignolin demo runner, Gate A smoke checks, and bundled
