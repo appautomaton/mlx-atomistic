@@ -1077,7 +1077,7 @@ _PARAMETERIZED_PME_DIRECT_SOURCE = r"""
 
         float qij = charges[i] * charges[j];
         float erfc_term =
-            1.0f - mlx_atomistic_erf(params[7] * distance);
+            mlx_atomistic_erfc_nonnegative(params[7] * distance);
 #ifndef MLX_ATOMISTIC_FORCE_ONLY
         coulomb_energy_value =
             params[6] * qij * erfc_term / distance;
@@ -4153,7 +4153,7 @@ _PME_CUTOFF_CORRECTION_VIRIAL_SOURCE = r"""
                         mask_delta
                         * params[3]
                         * qij
-                        * (1.0f - mlx_atomistic_erf(params[4] * distance))
+                        * mlx_atomistic_erfc_nonnegative(params[4] * distance)
                         / distance
                     );
                 }

@@ -8,13 +8,18 @@ first run. Run with ``-s`` to print the measured values.
 
 import functools
 import json
+import math
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
 import pytest
+from scipy.special import erfc
 
+import mlx_atomistic.metal_kernels as metal_kernels
+import mlx_atomistic.mlmm as mlmm_module
 from mlx_atomistic.artifacts import build_mlx_system_from_artifact
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import SimulationConfig, simulate_nve
@@ -22,6 +27,8 @@ from mlx_atomistic.mlmm import (
     AceFFRespSoluteForceTerm,
     AceFFSoluteForceTerm,
     SoluteGeometryError,
+    _erfc_nonnegative,
+    _ReciprocalLattice,
     conformer_averaged_charges,
 )
 from mlx_atomistic.neighbors import NeighborListManager
@@ -41,6 +48,7 @@ from tests.helpers.mlmm_alanine import (
     solute_atomic_numbers,
 )
 from tests.helpers.mlmm_resp import (
+    COULOMB,
     EV,
     R4_ALPHA_LIMIT_KJ_MOL,
     R4_FORCE_LIMIT_EV_ANGSTROM,
@@ -537,6 +545,142 @@ def test_stripped_artifact_supplies_the_term_and_runs_in_nve(
     for name, value in parts.items():
         recorded = first.energy_by_term[f"aceff_resp_solute.{name}"].item()
         assert recorded == pytest.approx(value, abs=EMBEDDING_LIMIT_KJ_MOL)
+
+
+def test_erfc_nonnegative_and_direct_part_avoid_cancellation(synthetic, solute):
+    """Verify cancellation-free erfc and _direct_part accuracy at large alpha * r."""
+
+    xs = np.array(
+        [0.0, 0.5, 1.5, 3.0, 3.5, 3.8, 4.0, 4.2, 4.5, 5.0, 6.0, 7.0, 8.0, 9.0],
+        dtype=np.float32,
+    )
+    actual = np.asarray(_erfc_nonnegative(mx.array(xs, dtype=mx.float32)), dtype=np.float64)
+    expected = erfc(xs.astype(np.float64))
+    assert actual[0] == 1.0
+    rel_errors = np.abs(actual - expected) / expected
+    assert float(rel_errors.max()) < 2.0e-6
+    # Confirm naive 1 - erf(4.5) suffers total float32 cancellation while our helper does not.
+    assert float((1.0 - mx.erf(mx.array(4.5, dtype=mx.float32))).item()) == 0.0
+    idx_45 = int(np.where(xs == np.float32(4.5))[0][0])
+    assert rel_errors[idx_45] < 2.0e-6
+
+    # Large and infinite arguments underflow cleanly to 0.0 without NaN.
+    tail = np.asarray(
+        _erfc_nonnegative(mx.array([12.0, 1.0e10, np.inf], dtype=mx.float32)),
+        dtype=np.float64,
+    )
+    np.testing.assert_array_equal(tail, np.zeros(3, dtype=np.float64))
+
+    # Exercise _direct_part directly on single-environment pairs spanning alpha * r in [0.5, 5.0].
+    n_solute = SOLUTE.size
+    box = np.array([40.0, 40.0, 40.0], dtype=np.float32)
+    charges = np.zeros(n_solute + 1, dtype=np.float64)
+    charges[n_solute] = 1.0
+    term = AceFFRespSoluteForceTerm(
+        _model(synthetic, solute),
+        np.arange(n_solute, dtype=np.int64),
+        solute[2],
+        atom_count=n_solute + 1,
+        real_cutoff=REAL_CUTOFF,
+        units=MDUnitSystem(coordinates="angstrom"),
+        charges=charges,
+        alpha=ALPHA,
+        arm="dynamic",
+    )
+    lengths = term._cell_lengths(Cell.orthorhombic(box))
+    unit_diff = mx.array(
+        np.eye(1, n_solute, dtype=np.float32).reshape(-1),
+        dtype=mx.float32,
+    )
+    for alpha_r in (0.5, 3.0, 3.5, 3.8, 4.2, 4.5, 5.0):
+        pos = np.zeros((n_solute + 1, 3), dtype=np.float32)
+        pos[:n_solute] = solute[0].astype(np.float32)
+        pos[n_solute] = pos[0] + np.array([alpha_r / ALPHA, 0.0, 0.0], dtype=np.float32)
+        potential, forces_at = term._direct_part(mx.array(pos, dtype=mx.float32), lengths)
+        on_solute, on_env = forces_at(unit_diff)
+        pot_val = float(potential[0].item())
+        force_val = float(on_env[0, 0].item())
+        assert float(on_solute[0, 0].item()) == pytest.approx(-force_val, rel=1.0e-6, abs=0.0)
+
+        r64 = float(pos[n_solute, 0].astype(np.float64) - pos[0, 0].astype(np.float64))
+        x64 = ALPHA * r64
+        expected_pot = COULOMB * float(erfc(x64)) / r64
+        expected_force = COULOMB * (
+            float(erfc(x64)) / (r64 * r64)
+            + (2.0 * ALPHA / math.sqrt(math.pi)) * math.exp(-(x64 * x64)) / r64
+        )
+        assert abs(pot_val - expected_pot) / expected_pot < 2.0e-6
+        assert abs(force_val - expected_force) / expected_force < 2.0e-6
+
+
+def test_reciprocal_lattice_field_routes_through_matmul_fp32(monkeypatch):
+    """Verify _ReciprocalLattice.field uses matmul_fp32 and keeps 24-bit FP32 precision."""
+
+    calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    original_matmul_fp32 = mlmm_module.matmul_fp32
+
+    def spy_matmul_fp32(a: mx.array, b: mx.array) -> mx.array:
+        calls.append((tuple(a.shape), tuple(b.shape)))
+        return original_matmul_fp32(a, b)
+
+    monkeypatch.setattr(mlmm_module, "matmul_fp32", spy_matmul_fp32)
+    lattice = _ReciprocalLattice(mx.array(BOX, dtype=mx.float32), ALPHA, 2.0)
+
+    # Standard multi-atom evaluation routes field_xy through matmul_fp32.
+    rng = np.random.default_rng(19)
+    points = mx.array(rng.uniform(0.0, 10.0, size=(6, 3)).astype(np.float32))
+    sources = mx.array(rng.normal(0.0, 0.5, size=(6,)).astype(np.float32))
+    waves = lattice.waves(points)
+    density = lattice.density(waves, sources)
+    potential, field = lattice.field(waves, density)
+    assert potential.shape == (6,)
+    assert field.shape == (6, 3)
+    n_k_rows = int(lattice._k_rows.shape[0])
+    assert calls == [((6, n_k_rows), (n_k_rows, 2))]
+
+    # High-mantissa 1.0 + 2**-14 probe discriminates 24-bit FP32 from 10-bit TF32.
+    calls.clear()
+    n_atoms = 4
+    n_kz = int(lattice._axes[2].shape[0])
+    high_mantissa = np.float32(1.0 + 2.0**-14)
+    probe_rows = mx.ones((n_atoms, n_k_rows), dtype=mx.complex64)
+    probe_cols_np = np.zeros((n_atoms, n_kz), dtype=np.complex64)
+    probe_cols_np[:, 0] = np.complex64(-1.0j * high_mantissa)
+    probe_density_np = np.zeros((n_k_rows, n_kz), dtype=np.complex64)
+    probe_density_np[:, 0] = np.complex64(1.0 + 0.0j)
+    monkeypatch.setattr(lattice, "_k_rows", mx.ones((n_k_rows, 2), dtype=mx.float32))
+    _, probe_field = lattice.field(
+        (probe_rows, mx.array(probe_cols_np)),
+        mx.array(probe_density_np),
+    )
+    assert calls == [((n_atoms, n_k_rows), (n_k_rows, 2))]
+    expected_xy = -float(n_k_rows) * float(high_mantissa)
+    tf32_xy = -float(n_k_rows)
+    measured_xy = np.asarray(probe_field[:, :2], dtype=np.float64)
+    assert abs(expected_xy - tf32_xy) > 1.0e-3
+    np.testing.assert_allclose(measured_xy, expected_xy, rtol=1.0e-6, atol=0.0)
+
+    # Single-atom M = 1 evaluation stays exact without hitting block_masked_mm gemv.
+    single_waves = (probe_rows[:1], mx.array(probe_cols_np[:1]))
+    _, single_field = lattice.field(single_waves, mx.array(probe_density_np))
+    np.testing.assert_allclose(
+        np.asarray(single_field[:, :2], dtype=np.float64),
+        expected_xy,
+        rtol=1.0e-6,
+        atol=0.0,
+    )
+
+
+def test_metal_kernels_have_no_cancelling_erf_subtraction():
+    """Verify PME Metal kernel sources never compute 1.0f - mlx_atomistic_erf(...)."""
+
+    assert "1.0f - mlx_atomistic_erf" not in metal_kernels._PARAMETERIZED_PME_DIRECT_SOURCE
+    assert "1.0f - mlx_atomistic_erf" not in metal_kernels._PME_CUTOFF_CORRECTION_VIRIAL_SOURCE
+    assert "mlx_atomistic_erfc_nonnegative(" in metal_kernels._PARAMETERIZED_PME_DIRECT_SOURCE
+    assert "mlx_atomistic_erfc_nonnegative(" in metal_kernels._PME_CUTOFF_CORRECTION_VIRIAL_SOURCE
+    assert "float mlx_atomistic_erfc_nonnegative(" in metal_kernels._ERF_HEADER
+    full_source = Path(metal_kernels.__file__).read_text(encoding="utf-8")
+    assert "1.0f - mlx_atomistic_erf" not in full_source
 
 
 # --- Gates R3 and R4 ---------------------------------------------------------------------
