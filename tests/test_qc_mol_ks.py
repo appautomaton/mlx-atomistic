@@ -332,6 +332,56 @@ def test_xc_streaming_cache_parity_and_boundary_safety(
         assert resolve_grid_backend("mlx_fp32") == "mlx_fp32"
 
 
+def test_pbe_correlation_potential_is_bounded_at_vanishing_spin_density() -> None:
+    """Match libxc as one spin density vanishes and stay consistent with the energy."""
+
+    # Reference: libxc 7.2.1 gga_c_pbe at rho_a = 0.3, |grad rho_a| = 0.6, grad rho_b = 0.
+    rho_b = np.array([1e-4, 1e-8, 1e-12, 1e-15, 1e-20, 1e-40, 0.0])
+    v_ref = np.array([-0.0851455413, 3.5358929653, 81.8029240040] + [820.4981117874] * 4)
+    pbe_c = FunctionalSpec("pbe_c", True, 0.0, 0.0, 0.0, pbe_c_weight=1.0)
+
+    def evaluate(rho_minor: np.ndarray, *, swap: bool = False) -> tuple[np.ndarray, np.ndarray]:
+        major = np.full_like(rho_minor, 0.3)
+        sig_major = np.full_like(rho_minor, 0.36)
+        zeros = np.zeros_like(rho_minor)
+        if swap:
+            res = eval_xc_uks(pbe_c, rho_minor, major, zeros, zeros, sig_major)
+            return res.exc, res.v_rho_a
+        res = eval_xc_uks(pbe_c, major, rho_minor, sig_major, zeros, zeros)
+        return res.exc, res.v_rho_b
+
+    for swap in (False, True):
+        np.testing.assert_allclose(evaluate(rho_b, swap=swap)[1], v_ref, rtol=1e-8)
+
+    above_floor = np.array([1e-8, 1e-10, 1e-12, 1e-14])
+    step = 3e-2 * above_floor
+    slope = (evaluate(above_floor + step)[0] - evaluate(above_floor - step)[0]) / (2.0 * step)
+    np.testing.assert_allclose(evaluate(above_floor)[1], slope, rtol=2e-4)
+
+
+@pytest.mark.parametrize(("functional", "distance"), [("pbe", 16.0), ("pbe0", 15.75)])
+def test_separated_radical_and_closed_shell_atom_energy_is_additive(
+    functional: str, distance: float
+) -> None:
+    """Verify H + He far apart does not converge to a wrong charge-transfer state."""
+
+    config = UKSConfig(backend="cpu")
+
+    def solve(symbols: list[str], positions: list[list[float]], spin: int):
+        mol = MolecularSystem.from_positions(symbols, positions, unit="bohr", spin=spin)
+        return run_ri_uks(
+            mol, "def2-svp", functional=functional, grid_level="coarse", config=config
+        )
+
+    hydrogen = solve(["H"], [[0.0, 0.0, 0.0]], 1)
+    helium = solve(["He"], [[0.0, 0.0, 0.0]], 0)
+    pair = solve(["H", "He"], [[0.0, 0.0, 0.0], [0.0, 0.0, distance]], 1)
+
+    assert pair.converged is True
+    assert abs(pair.total_energy - hydrogen.total_energy - helium.total_energy) < 1e-4
+    assert float(np.max(np.abs(pair.vxc_matrix_beta))) < 1e4
+
+
 def test_range_separated_ri_b_lr_limits_and_monotonicity() -> None:
     """Verify B_lr(omega) exact full-range limit (< 1e-10 Ha) and monotonic decay."""
 

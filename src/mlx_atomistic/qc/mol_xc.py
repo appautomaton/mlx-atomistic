@@ -793,8 +793,11 @@ def _pbe_c_uks(
     phi3 = phi2 * phi
 
     # Algebraic form of dphi/drho_sigma avoids inf * 0 NaNs at full spin polarization.
-    xa13_safe = np.maximum(xa13, 1e-12)
-    xb13_safe = np.maximum(xb13, 1e-12)
+    # The slope diverges as rho_sigma**(-1/3), so evaluate it at no less than the density
+    # floor, as libxc does. The cap at 1 leaves equal-spin points unchanged.
+    x13_floor = np.cbrt(np.minimum(2.0 * floor / r, 1.0))
+    xa13_safe = np.maximum(xa13, x13_floor)
+    xb13_safe = np.maximum(xb13, x13_floor)
     dphi_dra = (xb / xa13_safe - xb23) / (3.0 * r)
     dphi_drb = (xa / xb13_safe - xa23) / (3.0 * r)
 
@@ -973,7 +976,9 @@ def eval_xc_uks(
         sigma_bb: Optional ``|grad rho_b|^2`` of shape ``(n_pts,)`` (required
             for GGA functionals).
         density_floor: Positive density threshold below which grid points are
-            masked to zero to prevent ``0/0`` NaNs. Defaults to ``1e-15``.
+            masked to zero to prevent ``0/0`` NaNs. PBE correlation also uses
+            it as the smallest spin density in its spin-polarization slope,
+            which would otherwise diverge. Defaults to ``1e-15``.
 
     Returns:
         `UKSXCEval` holding float64 ``exc``, ``v_rho_a``, ``v_rho_b``,
