@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import warnings
-from dataclasses import replace
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 import numpy as np
@@ -23,6 +24,7 @@ from mlx_atomistic.qc import (
     UHFConfig,
     UHFResult,
     build_ri_integrals,
+    default_aux_basis,
     nuclear_mm_repulsion_energy,
     run_rhf,
     run_ri_rhf,
@@ -105,6 +107,121 @@ def _make_system(
         spin=spin,
         unit="angstrom",
     )
+
+
+def _h2o_cation() -> MolecularSystem:
+    return _make_system(
+        [("O", (0.0, 0.0, 0.0)), ("H", (0.79, 0.61, 0.0)), ("H", (-0.79, 0.61, 0.0))],
+        charge=1,
+        spin=1,
+    )
+
+
+def _nh2() -> MolecularSystem:
+    return _make_system(
+        [("N", (0.0, 0.0, 0.0)), ("H", (0.8, 0.6, 0.0)), ("H", (-0.8, 0.6, 0.0))], spin=1
+    )
+
+
+@dataclass(frozen=True)
+class _RIInputKey:
+    atomic_numbers: tuple[int, ...]
+    positions_bohr: bytes
+    charge: int
+    spin: int
+    basis: str
+    aux_basis: str
+
+
+def _ri_input_key(
+    system: MolecularSystem,
+    basis: str,
+    *,
+    aux_basis: str | None = None,
+) -> _RIInputKey:
+    resolved_aux = default_aux_basis(basis, role="jkfit") if aux_basis is None else aux_basis
+    return _RIInputKey(
+        atomic_numbers=system.atomic_numbers,
+        positions_bohr=np.ascontiguousarray(system.positions_bohr, dtype=np.float64).tobytes(),
+        charge=system.charge,
+        spin=system.spin,
+        basis=basis,
+        aux_basis=resolved_aux,
+    )
+
+
+_REUSABLE_RI_INPUTS: frozenset[_RIInputKey] = frozenset(
+    _ri_input_key(system, basis, aux_basis="def2-svp-jkfit")
+    for system, basis in (
+        (_make_system(_OH_ANGSTROM, spin=1), "sto-3g"),
+        (_make_system(_H2O_ANGSTROM, spin=0), "sto-3g"),
+        (_make_system(_H2O_ANGSTROM, spin=0), "def2-svp"),
+        (
+            _make_system([("H", (0.0, 0.0, 0.0)), ("Cl", (0.0, 0.0, 8.0))], charge=-1, spin=1),
+            "sto-3g",
+        ),
+        (
+            _make_system([("F", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 1.95))], charge=-1, spin=1),
+            "sto-3g",
+        ),
+        (
+            _make_system([("H", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 8.0))], charge=-1, spin=1),
+            "def2-svp",
+        ),
+        (_make_system(_O2_ANGSTROM, spin=2), "sto-3g"),
+        (_make_system([("H", (0.0, 0.0, 0.0))], spin=1), "sto-3g"),
+        (_make_system([("H", (0.0, 0.0, 0.0))], spin=1), "def2-svp"),
+        (_h2o_cation(), "def2-svp"),
+        (_nh2(), "sto-3g"),
+        (_make_system([("H", (0.0, 0.0, 0.0)), ("H", (0.0, 0.0, 0.74))], spin=0), "sto-3g"),
+        (_make_system([("He", (0.0, 0.0, 0.0))], spin=0), "sto-3g"),
+    )
+)
+
+_ACTIVE_RI_CACHE: dict[_RIInputKey, RIIntegrals] | None = None
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _scoped_ri_input_reuse() -> Iterator[None]:
+    """Bound identical immutable small-molecule RI input reuse to this module."""
+
+    global _ACTIVE_RI_CACHE
+    cache: dict[_RIInputKey, RIIntegrals] = {}
+    _ACTIVE_RI_CACHE = cache
+    try:
+        yield
+    finally:
+        cache.clear()
+        _ACTIVE_RI_CACHE = None
+
+
+def _assert_immutable_ri_integrals(integrals: RIIntegrals) -> None:
+    for arr in (integrals.overlap, integrals.kinetic, integrals.nuclear, integrals.b_tensor):
+        assert not arr.flags.writeable
+
+
+def _shared_ri_integrals(
+    system: MolecularSystem,
+    basis: str,
+    *,
+    aux_basis: str | None = None,
+) -> RIIntegrals:
+    """Reuse identical frozen RI integrals only for multi-hit allowlisted inputs."""
+
+    cache = _ACTIVE_RI_CACHE
+    if cache is None:
+        return build_ri_integrals(system, basis, aux_basis=aux_basis)
+    key = _ri_input_key(system, basis, aux_basis=aux_basis)
+    if key not in _REUSABLE_RI_INPUTS:
+        return build_ri_integrals(system, basis, aux_basis=aux_basis)
+    cached = cache.get(key)
+    if cached is not None:
+        _assert_immutable_ri_integrals(cached)
+        return cached
+    built = build_ri_integrals(system, basis, aux_basis=aux_basis)
+    _assert_immutable_ri_integrals(built)
+    cache[key] = built
+    return built
 
 
 def _eval_uhf_energy_from_orbitals(
@@ -216,7 +333,7 @@ def test_closed_shell_rohf_matches_rhf(basis: str) -> None:
     h2o = _make_system(_H2O_ANGSTROM, spin=0)
 
     for system in (h2, h2o):
-        ri = build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
+        ri = _shared_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
         rhf = run_rhf(ri, config=_TIGHT_RHF_CFG)
         rohf = run_rohf(ri, spin=0, config=_TIGHT_ROHF_CFG)
         rohf_auto = run_ri_rohf(system, basis, aux_basis="def2-svp-jkfit", config=_TIGHT_ROHF_CFG)
@@ -259,7 +376,7 @@ def test_open_shell_rohf_doublets_triplets_and_embedding_parity() -> None:
     # 1. H atom (STO-3G and def2-SVP): exact 1-electron energy and self-interaction cancellation.
     h_atom = _make_system([("H", (0.0, 0.0, 0.0))], spin=1)
     for basis in ("sto-3g", "def2-svp"):
-        ri_h = build_ri_integrals(h_atom, basis, aux_basis="def2-svp-jkfit")
+        ri_h = _shared_ri_integrals(h_atom, basis, aux_basis="def2-svp-jkfit")
         rohf_h = run_rohf(ri_h, spin=1, config=_TIGHT_ROHF_CFG)
         uhf_h = run_uhf(ri_h, spin=1, config=_TIGHT_UHF_CFG)
         _assert_rohf_stationarity_and_invariants(rohf_h, ri_h)
@@ -281,7 +398,7 @@ def test_open_shell_rohf_doublets_triplets_and_embedding_parity() -> None:
     ]
     for name, atoms, spin, basis, expected_s2, expected_mult in cases:
         sys = _make_system(atoms, spin=spin)
-        ri = build_ri_integrals(sys, basis, aux_basis="def2-svp-jkfit")
+        ri = _shared_ri_integrals(sys, basis, aux_basis="def2-svp-jkfit")
         rohf = run_rohf(ri, spin=spin, config=_TIGHT_ROHF_CFG)
         _assert_rohf_stationarity_and_invariants(rohf, ri)
         assert rohf.s_squared == expected_s2
@@ -388,7 +505,7 @@ def test_open_shell_rohf_doublets_triplets_and_embedding_parity() -> None:
 
     # 4. He atom (STO-3G: n_occ=1, n_virt=0) closes out zero-virtual closed-shell ROHF.
     he_sys = _make_system([("He", (0.0, 0.0, 0.0))], spin=0)
-    ri_he = build_ri_integrals(he_sys, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_he = _shared_ri_integrals(he_sys, "sto-3g", aux_basis="def2-svp-jkfit")
     rohf_he = run_rohf(ri_he, spin=0, config=_TIGHT_ROHF_CFG)
     rhf_he = run_rhf(ri_he, config=_TIGHT_RHF_CFG)
     _assert_rohf_stationarity_and_invariants(rohf_he, ri_he)
@@ -397,12 +514,12 @@ def test_open_shell_rohf_doublets_triplets_and_embedding_parity() -> None:
 
     # 5. ROHF with explicit level_shift and damping converges to the exact same unshifted minimum.
     rohf_oh_plain = run_rohf(
-        build_ri_integrals(oh_sys, "sto-3g", aux_basis="def2-svp-jkfit"),
+        _shared_ri_integrals(oh_sys, "sto-3g", aux_basis="def2-svp-jkfit"),
         spin=1,
         config=_TIGHT_ROHF_CFG,
     )
     rohf_oh_shifted = run_rohf(
-        build_ri_integrals(oh_sys, "sto-3g", aux_basis="def2-svp-jkfit"),
+        _shared_ri_integrals(oh_sys, "sto-3g", aux_basis="def2-svp-jkfit"),
         spin=1,
         config=replace(_TIGHT_ROHF_CFG, level_shift=0.3, damping=0.2),
     )
@@ -414,7 +531,7 @@ def test_rohf_validation_and_backend_fail_closed(monkeypatch: pytest.MonkeyPatch
     """Verify ROHF rejects invalid spin parity and fails closed when Metal is absent."""
 
     h2o = _make_system(_H2O_ANGSTROM, spin=0)
-    ri_h2o = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_h2o = _shared_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
 
     with pytest.raises(ValueError, match="parity"):
         run_rohf(ri_h2o, spin=1)
@@ -502,7 +619,7 @@ def test_stability_hvps_match_second_order_finite_differences() -> None:
 
     # 2. RHF singlet and triplet channels on H2O/STO-3G (n_occ=5, n_virt=2, dim=10).
     h2o = _make_system(_H2O_ANGSTROM, spin=0)
-    ri_h2o = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_h2o = _shared_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
     rhf_h2o = run_rhf(ri_h2o, config=_TIGHT_RHF_CFG)
     n_occ = rhf_h2o.n_occ
     n_virt = rhf_h2o.n_mo - n_occ
@@ -544,7 +661,7 @@ def test_stability_hvps_match_second_order_finite_differences() -> None:
 
     # 3. UHF internal channel on open-shell OH radical (STO-3G: n_a=5, v_a=1, n_b=4, v_b=2).
     oh = _make_system(_OH_ANGSTROM, spin=1)
-    ri_oh = build_ri_integrals(oh, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_oh = _shared_ri_integrals(oh, "sto-3g", aux_basis="def2-svp-jkfit")
     uhf_oh = run_uhf(ri_oh, spin=1, config=_TIGHT_UHF_CFG)
     dim_a = uhf_oh.n_alpha * (uhf_oh.n_mo - uhf_oh.n_alpha)
     dim_b = uhf_oh.n_beta * (uhf_oh.n_mo - uhf_oh.n_beta)
@@ -630,7 +747,7 @@ def test_stretched_h2_instability_rotation_and_uhf_stabilization() -> None:
 
     # Equilibrium H2 (R = 0.74 A, STO-3G) is strictly stable in both channels.
     h2_eq = _make_system([("H", (0.0, 0.0, 0.0)), ("H", (0.0, 0.0, 0.74))], spin=0)
-    ri_eq = build_ri_integrals(h2_eq, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_eq = _shared_ri_integrals(h2_eq, "sto-3g", aux_basis="def2-svp-jkfit")
     rhf_eq = run_rhf(ri_eq, config=_TIGHT_RHF_CFG)
     stab_eq = analyze_rhf_stability(rhf_eq, ri_eq, n_roots=3)
     for chan in ("rhf_internal_singlet", "rhf_to_uhf_triplet"):
@@ -728,7 +845,7 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
 
     # 1. Completely filled shell (H atom in STO-3G: n_virt_a=0, n_occ_b=0 -> dim=0).
     h_sys = _make_system([("H", (0.0, 0.0, 0.0))], spin=1)
-    ri_h_min = build_ri_integrals(h_sys, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_h_min = _shared_ri_integrals(h_sys, "sto-3g", aux_basis="def2-svp-jkfit")
     uhf_h_min = run_uhf(ri_h_min, spin=1, config=_TIGHT_UHF_CFG)
     stab_h_min = analyze_uhf_stability(uhf_h_min, ri_h_min)
     assert stab_h_min.converged
@@ -739,7 +856,7 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
     assert stab_h_min.iterations == 0
 
     # 2. H atom in def2-SVP (n_occ_a=1, n_virt_a=4, n_occ_b=0): exact 1e cancellation.
-    ri_h_svp = build_ri_integrals(h_sys, "def2-svp", aux_basis="def2-svp-jkfit")
+    ri_h_svp = _shared_ri_integrals(h_sys, "def2-svp", aux_basis="def2-svp-jkfit")
     uhf_h_svp = run_uhf(ri_h_svp, spin=1, config=_TIGHT_UHF_CFG)
     stab_h_svp = analyze_uhf_stability(uhf_h_svp, ri_h_svp, n_roots=4)
     h_core = ri_h_svp.kinetic + ri_h_svp.nuclear
@@ -755,7 +872,7 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
 
     # 3. H2O in def2-SVP (n_occ=5, n_virt=19 -> dim=95 > 64) exercises iterative Davidson.
     h2o = _make_system(_H2O_ANGSTROM, spin=0)
-    ri_h2o = build_ri_integrals(h2o, "def2-svp", aux_basis="def2-svp-jkfit")
+    ri_h2o = _shared_ri_integrals(h2o, "def2-svp", aux_basis="def2-svp-jkfit")
     rhf_h2o = run_rhf(ri_h2o, config=_TIGHT_RHF_CFG)
     uhf_h2o = run_uhf(ri_h2o, spin=0, config=_TIGHT_UHF_CFG)
     assert rhf_h2o.n_occ * (rhf_h2o.n_mo - rhf_h2o.n_occ) > 64
@@ -779,7 +896,7 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
 
     # 4. Multi-slab chunking in stability contractions matches single-slab results to < 1e-12.
     oh_sys = _make_system(_OH_ANGSTROM, spin=1)
-    ri_oh = build_ri_integrals(oh_sys, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_oh = _shared_ri_integrals(oh_sys, "sto-3g", aux_basis="def2-svp-jkfit")
     uhf_oh = run_uhf(ri_oh, spin=1, config=_TIGHT_UHF_CFG)
     stab_single = analyze_uhf_stability(uhf_oh, ri_oh, n_roots=3)
     with monkeypatch.context() as patch:
@@ -794,7 +911,7 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
 
     # 5. Vacuous closed-shell RHF (He/STO-3G, n_virt == 0) and mismatched integrals fail closed.
     he_sys = _make_system([("He", (0.0, 0.0, 0.0))], spin=0)
-    ri_he = build_ri_integrals(he_sys, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_he = _shared_ri_integrals(he_sys, "sto-3g", aux_basis="def2-svp-jkfit")
     rhf_he = run_rhf(ri_he, config=_TIGHT_RHF_CFG)
     stab_he = analyze_rhf_stability(rhf_he, ri_he)
     for chan in ("rhf_internal_singlet", "rhf_to_uhf_triplet"):
@@ -804,7 +921,7 @@ def test_stability_edge_cases_analytic_1e_and_iterative_davidson(
         analyze_rhf_stability(rhf_he, ri_h2o)
 
     # 6. Unconverged RHF and UHF references fail closed, including zero-dim channels.
-    ri_h2o_min = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_h2o_min = _shared_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
     rhf_unconv = run_rhf(ri_h2o_min, config=replace(_TIGHT_RHF_CFG, max_iterations=1))
     assert not rhf_unconv.converged
     with pytest.raises(ValueError, match="converged"):
@@ -836,7 +953,7 @@ def test_stability_rejects_integrals_from_another_auxiliary_basis() -> None:
     """The orbital Hessian must use the same fitted repulsion as the SCF energy."""
 
     h2o = _make_system(_H2O_ANGSTROM, spin=0)
-    ri = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-jkfit")
     other = build_ri_integrals(h2o, "sto-3g", aux_basis="def2-svp-rifit")
     rhf = run_rhf(ri, config=_TIGHT_RHF_CFG)
     uhf = run_uhf(ri, spin=0, config=_TIGHT_UHF_CFG)
@@ -855,7 +972,7 @@ def test_spin_contamination_gate_passes_clean_and_rejects_contaminated() -> None
 
     # 1. Pure ROHF triplet (O2): exact <S^2> == 2.0 passes with zero deviation.
     o2 = _make_system(_O2_ANGSTROM, spin=2)
-    ri_o2 = build_ri_integrals(o2, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_o2 = _shared_ri_integrals(o2, "sto-3g", aux_basis="def2-svp-jkfit")
     rohf_o2 = run_rohf(ri_o2, spin=2, config=_TIGHT_ROHF_CFG)
     gate_rohf = evaluate_spin_contamination_gate(rohf_o2, max_s2_deviation=0.05)
     assert isinstance(gate_rohf, SpinPurityGateResult)
@@ -867,7 +984,7 @@ def test_spin_contamination_gate_passes_clean_and_rejects_contaminated() -> None
 
     # 2. Clean UHF doublet (OH) and clean UHF triplet (O2) pass within 0.05.
     oh = _make_system(_OH_ANGSTROM, spin=1)
-    ri_oh = build_ri_integrals(oh, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri_oh = _shared_ri_integrals(oh, "sto-3g", aux_basis="def2-svp-jkfit")
     uhf_oh = run_uhf(ri_oh, spin=1, config=_TIGHT_UHF_CFG)
     gate_oh = evaluate_spin_contamination_gate(uhf_oh, max_s2_deviation=0.05)
     assert gate_oh.reference_kind == "uhf"
@@ -911,7 +1028,7 @@ def _ion_pair(halogen: str, basis: str) -> tuple[MolecularSystem, RIIntegrals]:
     system = MolecularSystem.from_positions(
         ["H", halogen], [[0.0, 0.0, 0.0], [0.0, 0.0, 8.0]], charge=-1, spin=1, unit="angstrom"
     )
-    return system, build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
+    return system, _shared_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
 
 
 def _saddle_point(ri: RIIntegrals, spin: int, grad_tol: float = 1e-8) -> ROHFResult:
@@ -942,7 +1059,7 @@ def _fluorine_anion_saddle(grad_tol: float = 1e-8) -> tuple[RIIntegrals, ROHFRes
     """Return a saddle point of F2- with overlapping levels, which a retry would leave."""
 
     f2 = _make_system([("F", (0.0, 0.0, 0.0)), ("F", (0.0, 0.0, 1.95))], charge=-1, spin=1)
-    ri = build_ri_integrals(f2, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(f2, "sto-3g", aux_basis="def2-svp-jkfit")
     saddle = _saddle_point(ri, 1, grad_tol)
     assert abs(saddle.total_energy + 195.515299) < 1e-5
     assert saddle.orbital_energies[saddle.n_closed] < saddle.orbital_energies[saddle.n_closed - 1]
@@ -1084,7 +1201,7 @@ def test_rohf_retry_leaves_saddle_points(
     system = MolecularSystem.from_positions(
         symbols, [[0.0, 0.0, 0.0], [0.0, 0.0, distance]], charge=charge, spin=spin, unit="angstrom"
     )
-    ri = build_ri_integrals(system, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(system, "sto-3g", aux_basis="def2-svp-jkfit")
     config = ROHFConfig(backend="cpu", level_shift=shift, damping=damping)
     result = run_rohf(ri, spin=spin, config=config)
     assert result.converged and result.total_energy < limit
@@ -1245,7 +1362,7 @@ def test_rohf_minimizer_finishes_in_a_flat_valley() -> None:
 def test_rohf_minimizer_shortens_every_rejected_step(size: float, judge: str) -> None:
     """Verify that the minimizer does not try the same rejected step again."""
 
-    ri = build_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
+    ri = _shared_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
     rohf = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", grad_tol=1e-10))
     seen = []
 
@@ -1313,8 +1430,8 @@ def test_rohf_confirms_fp32_states_in_float64(monkeypatch: pytest.MonkeyPatch) -
 def test_rohf_fp32_checks_count_as_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that the float64 checks stay within max_iterations, also when a retry follows."""
 
-    _emulate_fp32_route(monkeypatch)
     _, ri = _ion_pair("Cl", "sto-3g")
+    _emulate_fp32_route(monkeypatch)
     for max_iterations in (2, 3, 4):
         config = ROHFConfig(backend="mlx_fp32", max_iterations=max_iterations, grad_tol=1e-6)
         result = run_rohf(ri, spin=1, config=config)
@@ -1360,7 +1477,7 @@ def test_rohf_minimizer_alone_and_its_hessian(
 ) -> None:
     """Verify the Hessian product at displaced orbitals and a run that uses almost no DIIS."""
 
-    ri = build_ri_integrals(_make_system(atoms, spin=spin), "sto-3g", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(_make_system(atoms, spin=spin), "sto-3g", aux_basis="def2-svp-jkfit")
     points = []
     minimize = _rohf_mod.minimize_rohf_energy
 
@@ -1409,7 +1526,7 @@ def test_rohf_config_deprecates_the_energy_and_density_thresholds() -> None:
 
     with pytest.warns(DeprecationWarning, match="use grad_tol") as record:
         config = ROHFConfig(energy_tol=1e-6)
-        ri = build_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
+        ri = _shared_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
         run_rohf(ri, spin=1, config=config)
     assert len(record) == 1
     with pytest.warns(DeprecationWarning, match="use grad_tol"):
@@ -1430,25 +1547,11 @@ def test_rohf_dispatch_ignores_the_deprecated_thresholds(monkeypatch: pytest.Mon
         return plan(config, *args, **options)
 
     monkeypatch.setattr(_rohf_mod, "plan_exchange", record)
-    ri = build_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
+    ri = _shared_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
     with pytest.warns(DeprecationWarning, match="use grad_tol"):
         config = ROHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-7)
     run_rohf(ri, spin=1, config=config)
     assert seen == [(1e-10, 1e-8, 1e-7)]
-
-
-def _h2o_cation() -> MolecularSystem:
-    return _make_system(
-        [("O", (0.0, 0.0, 0.0)), ("H", (0.79, 0.61, 0.0)), ("H", (-0.79, 0.61, 0.0))],
-        charge=1,
-        spin=1,
-    )
-
-
-def _nh2() -> MolecularSystem:
-    return _make_system(
-        [("N", (0.0, 0.0, 0.0)), ("H", (0.8, 0.6, 0.0)), ("H", (-0.8, 0.6, 0.0))], spin=1
-    )
 
 
 def _n2_triplet() -> MolecularSystem:
@@ -1491,7 +1594,7 @@ def test_rohf_reports_a_saddle_point_and_follows_it_on_request(
     """Verify check keeps the state, and follow reaches one without a negative curvature."""
 
     system = make_system()
-    ri = build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
     near_saddle = _saddle_point(ri, system.spin, grad_tol=1e-4).mo_coefficients
 
     def run(stability: str, start: np.ndarray = near_saddle) -> ROHFResult:
@@ -1531,7 +1634,7 @@ def test_rohf_follow_repairs_the_level_shifted_o2_run() -> None:
     """Verify the run that once stopped 0.26 Ha too high reaches the lowest known state."""
 
     oxygen = _make_system(_O2_ANGSTROM, spin=2)
-    ri = build_ri_integrals(oxygen, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(oxygen, "sto-3g", aux_basis="def2-svp-jkfit")
     config = ROHFConfig(backend="cpu", level_shift=0.3, damping=0.2, stability="follow")
     result = run_rohf(ri, spin=2, config=config)
     assert result.converged and result.stability != "unstable"
@@ -1541,7 +1644,7 @@ def test_rohf_follow_repairs_the_level_shifted_o2_run() -> None:
 def test_rohf_follow_without_iterations_left_reports_the_saddle_point() -> None:
     """Verify follow respects max_iterations and still says that the state is unstable."""
 
-    ri = build_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
     start = _saddle_point(ri, 1, grad_tol=1e-4).mo_coefficients
     config = ROHFConfig(backend="cpu", stability="off")
     used = run_rohf(ri, spin=1, config=config, initial_mo_coefficients=start)
@@ -1560,7 +1663,7 @@ def test_rohf_follow_without_iterations_left_reports_the_saddle_point() -> None:
 def test_rohf_saddle_point_warning_names_the_line_that_called_run_ri_rohf() -> None:
     """Verify the warning does not point into the library."""
 
-    start = _saddle_point(build_ri_integrals(_nh2(), "sto-3g"), 1).mo_coefficients
+    start = _saddle_point(_shared_ri_integrals(_nh2(), "sto-3g"), 1).mo_coefficients
     config = ROHFConfig(backend="cpu", grad_tol=1e-6)
     with pytest.warns(RuntimeWarning, match="saddle point") as record:
         run_ri_rohf(_nh2(), "sto-3g", config=config, initial_mo_coefficients=start)
@@ -1572,7 +1675,7 @@ def test_rohf_follow_tries_both_directions_along_a_refined_mode(
 ) -> None:
     """Verify that the minimizer starts from the lower one of two displaced states."""
 
-    ri = build_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
     near_saddle = _saddle_point(ri, 1, grad_tol=1e-4).mo_coefficients
     energies, starts, refined = [], [], []
     build = _rohf_mod._build_spin_focks_and_energy_cpu
@@ -1621,7 +1724,7 @@ def test_rohf_follow_tries_both_directions_along_a_refined_mode(
 def test_rohf_follow_stops_after_three_moves(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify the limit, with a search that never ends and a minimizer that always gains."""
 
-    ri = build_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
+    ri = _shared_ri_integrals(_make_system(_OH_ANGSTROM, spin=1), "sto-3g")
     energies = []
 
     def gain(evaluate, start, *args, **options):
@@ -1685,7 +1788,7 @@ def test_rohf_curvature_check_does_not_warn_without_an_instability() -> None:
             (_H2O_ANGSTROM, 0, "no_instability_found"),
             (hydrogen, 1, "no_instability_found"),
         ):
-            ri = build_ri_integrals(
+            ri = _shared_ri_integrals(
                 _make_system(atoms, spin=spin), "sto-3g", aux_basis="def2-svp-jkfit"
             )
             result = run_rohf(ri, spin=spin, config=ROHFConfig(backend="cpu"))
@@ -1711,7 +1814,7 @@ def test_rohf_curvature_screen_covers_closed_virtual_rotations(
     """Verify the screen finds an instability that does not involve the open shell."""
 
     hydroxyl = _make_system(_OH_ANGSTROM, spin=1)
-    ri = build_ri_integrals(hydroxyl, "sto-3g", aux_basis="def2-svp-jkfit")
+    ri = _shared_ri_integrals(hydroxyl, "sto-3g", aux_basis="def2-svp-jkfit")
     points = []
     minimize = _rohf_mod.minimize_rohf_energy
 
