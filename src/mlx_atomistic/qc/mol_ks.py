@@ -37,6 +37,7 @@ from mlx_atomistic.qc._gto_kernels import (
     _tuv_count,
     _tuv_index_map,
 )
+from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, n_cart
 from mlx_atomistic.qc._ump2_metal import (
     _gpu_coulomb_df,
@@ -1251,6 +1252,10 @@ class RKSResult:
         core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding
             ``overlap``, ``kinetic``, and ``nuclear`` matrices.
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold.
+        ks_model: Functional parameters, density floor and grid identity that the SCF
+            used. The response solvers take omitted options from it. A grid passed by
+            the caller is kept as a reference. ``None`` if unknown, as for a result
+            stored before this field existed.
     """
 
     converged: bool
@@ -1285,6 +1290,7 @@ class RKSResult:
     electronic_embedding_fingerprint: str | None = None
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
+    ks_model: KSModel | None = None
 
     def __post_init__(self) -> None:
         n_mo = int(self.n_mo)
@@ -1352,6 +1358,7 @@ class RKSResult:
             and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and self.eri_schwarz_tol == other.eri_schwarz_tol
+            and self.ks_model == other.ks_model
             and np.array_equal(self.orbital_energies, other.orbital_energies)
             and np.array_equal(self.mo_coefficients, other.mo_coefficients)
             and np.array_equal(self.density_matrix, other.density_matrix)
@@ -1430,6 +1437,10 @@ class UKSResult:
             charge-transfer test of `run_uks` and repeating it did not resolve this.
             ``converged`` is then ``False``. Stays ``False`` for a state kept from
             ``initial_density``.
+        ks_model: Functional parameters, density floor and grid identity that the SCF
+            used. The response solvers take omitted options from it. A grid passed by
+            the caller is kept as a reference. ``None`` if unknown, as for a result
+            stored before this field existed.
     """
 
     converged: bool
@@ -1475,6 +1486,7 @@ class UKSResult:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     charge_transfer_suspected: bool = False
+    ks_model: KSModel | None = None
 
     def __post_init__(self) -> None:
         n_mo = int(self.n_mo)
@@ -1532,6 +1544,7 @@ class UKSResult:
             and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
             and self.eri_schwarz_tol == other.eri_schwarz_tol
             and self.charge_transfer_suspected == other.charge_transfer_suspected
+            and self.ks_model == other.ks_model
             and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
             and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
             and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
@@ -1606,6 +1619,18 @@ def _extract_provenance(integrals: RIIntegrals) -> _SCFProvenance:
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
     )
+
+
+def _drop_rebuildable_grid[KSResultT: (RKSResult, UKSResult)](result: KSResultT) -> KSResultT:
+    """Release the grid of a driver that built it from its level.
+
+    Its level and fingerprint are enough to rebuild and check it.
+    """
+
+    model = result.ks_model
+    if model is None or model.grid is None:
+        return result
+    return replace(result, ks_model=model.without_grid())
 
 
 def _resolve_bases_for_driver(
@@ -1966,6 +1991,7 @@ def run_rks(
         electronic_embedding_fingerprint=prov.electronic_embedding_fingerprint,
         core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
         eri_schwarz_tol=prov.eri_schwarz_tol,
+        ks_model=KSModel.from_inputs(spec, cfg.density_floor, grid),
     )
 
 
@@ -2078,7 +2104,7 @@ def run_ri_rks(
             lindep=lindep,
             pair_screen_tol=pair_screen_tol,
         )
-    return run_rks(
+    result = run_rks(
         integrals,
         orb_basis,
         mol_grid,
@@ -2087,6 +2113,7 @@ def run_ri_rks(
         config=cfg,
         initial_density=initial_density,
     )
+    return result if grid is not None else _drop_rebuildable_grid(result)
 
 
 def run_uks(
@@ -2761,6 +2788,7 @@ def _run_uks_scf(
         electronic_embedding_fingerprint=prov.electronic_embedding_fingerprint,
         core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
         eri_schwarz_tol=prov.eri_schwarz_tol,
+        ks_model=KSModel.from_inputs(spec, cfg.density_floor, grid),
     )
     return result, moved
 
@@ -2880,7 +2908,7 @@ def run_ri_uks(
             lindep=lindep,
             pair_screen_tol=pair_screen_tol,
         )
-    return run_uks(
+    result = run_uks(
         integrals,
         orb_basis,
         mol_grid,
@@ -2890,3 +2918,4 @@ def run_ri_uks(
         config=cfg,
         initial_density=init_pair,
     )
+    return result if grid is not None else _drop_rebuildable_grid(result)

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 import os
+import warnings
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -32,6 +33,11 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._ks_identity import KSModel
+from mlx_atomistic.qc._response_exec import (
+    RICPUResponseExecutor,
+    RIMetalFP32ResponseExecutor,
+)
 from mlx_atomistic.qc._supplied_results import (
     validate_nondegenerate_root,
     validate_reference_result,
@@ -39,7 +45,7 @@ from mlx_atomistic.qc._supplied_results import (
     validate_supplied_scf,
 )
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
-from mlx_atomistic.qc._validation import validate_integrals_identity
+from mlx_atomistic.qc._validation import compute_geometry_fingerprint, validate_integrals_identity
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import (
     compute_point_charge_attraction,
@@ -99,7 +105,6 @@ from mlx_atomistic.qc.mol_grids import (
     GridLevel,
     MolecularGrid,
     _validate_grid_geometry,
-    build_molecular_grid,
     eval_ao_on_grid,
     prepare_grid_ao_cache,
 )
@@ -120,7 +125,9 @@ from mlx_atomistic.qc.mol_ks_grad import (
     _chunk_size_for_ao_deriv2,
     _iter_atom_grid_chunks,
     _ks_energy_scale_from_hartree,
+    _other_grid_message,
     _prepare_lr_factor_and_b,
+    _resolve_ks_options,
     _validate_rks_result_for_gradient,
     contract_eri_2c_lr_gradient,
     contract_eri_3c_lr_gradient,
@@ -153,7 +160,6 @@ from mlx_atomistic.qc.molecule import (
     MolecularSystem,
     _validate_real_numeric_positions,
 )
-from mlx_atomistic.qc.rhf import _build_exchange_half_from_density
 from mlx_atomistic.qc.state_tracking import (
     StateTrackingError,
     StateTrackingResult,
@@ -1338,11 +1344,28 @@ def contract_tda_xc_gradient_rks(
     return grad_ao, grad_wt
 
 
+_REAL_METAL_RI_EXECUTOR = RIMetalFP32ResponseExecutor
+
+
+def _open_metal_ri_response_executor(
+    b_scf: np.ndarray,
+    b_lr: np.ndarray | None = None,
+) -> RIMetalFP32ResponseExecutor:
+    """Create a Metal FP32 RI response executor wired to this module's GEMM helpers."""
+
+    inst = RIMetalFP32ResponseExecutor(b_scf, b_lr)
+    if isinstance(inst, _REAL_METAL_RI_EXECUTOR):
+        inst._gemm_nn = _gpu_gemm_fp32_nn
+        inst._gemm_nt = _gpu_gemm_fp32_nt
+    return inst
+
+
 def _ri_j_action_ao(
     b_tensor: np.ndarray,
     m_sym: np.ndarray,
     *,
     backend: TDDFTBackend,
+    metal_ri_exec: RIMetalFP32ResponseExecutor | None = None,
 ) -> np.ndarray:
     """Compute ``J(M) = sum_P B_P * Tr(B_P M)`` in bounded slabs on CPU or Metal FP32."""
 
@@ -1350,42 +1373,17 @@ def _ri_j_action_ao(
     if n_eff == 0 or not np.any(m_sym):
         return np.zeros((n_ao, n_ao), dtype=np.float64)
 
-    m_flat = np.ascontiguousarray(m_sym.ravel(), dtype=np.float64)
-    b_flat = b_tensor.reshape(n_eff, n_ao * n_ao)
-
     if backend == "mlx_fp32":
-        p_blk = max(1, min(n_eff, _METAL_CHUNK_CAP_BYTES // max(1, 4 * n_ao * n_ao)))
-        j_flat = np.zeros(n_ao * n_ao, dtype=np.float64)
-        with _metal_cache_guard(), mx.stream(mx.gpu):
-            m_row = mx.array(
-                np.ascontiguousarray(m_flat.reshape(1, n_ao * n_ao), dtype=np.float32),
-                dtype=mx.float32,
-            )
-            for p0 in range(0, n_eff, p_blk):
-                p1 = min(n_eff, p0 + p_blk)
-                b_s = mx.array(
-                    np.ascontiguousarray(b_flat[p0:p1], dtype=np.float32),
-                    dtype=mx.float32,
-                )
-                v_q = _gpu_gemm_fp32_nt(b_s, m_row)
-                v_q_t = mx.contiguous(mx.transpose(v_q))
-                j_blk = _gpu_gemm_fp32_nn(v_q_t, b_s)
-                mx.eval(j_blk)
-                j_flat += np.asarray(j_blk, dtype=np.float64).ravel()
-                del b_s, v_q, v_q_t, j_blk
-            del m_row
-        j_ao = j_flat.reshape(n_ao, n_ao)
-        return np.ascontiguousarray(0.5 * (j_ao + j_ao.T), dtype=np.float64)
+        if metal_ri_exec is not None:
+            return metal_ri_exec.apply(m_sym, symmetric=True, c_j=1.0)
+        with _open_metal_ri_response_executor(b_tensor) as local_exec:
+            return local_exec.apply(m_sym, symmetric=True, c_j=1.0)
 
-    p_blk = max(1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
-    j_flat = np.zeros(n_ao * n_ao, dtype=np.float64)
-    for p0 in range(0, n_eff, p_blk):
-        p1 = min(n_eff, p0 + p_blk)
-        b_s = b_flat[p0:p1]
-        v_q = b_s @ m_flat
-        j_flat += v_q @ b_s
-    j_ao = j_flat.reshape(n_ao, n_ao)
-    return np.ascontiguousarray(0.5 * (j_ao + j_ao.T), dtype=np.float64)
+    with RICPUResponseExecutor(
+        b_tensor,
+        workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+    ) as cpu_exec:
+        return cpu_exec.apply(m_sym, symmetric=True, c_j=1.0)
 
 
 def _ri_k_action_ao(
@@ -1394,6 +1392,7 @@ def _ri_k_action_ao(
     *,
     backend: TDDFTBackend,
     symmetric_input: bool = False,
+    metal_ri_exec: RIMetalFP32ResponseExecutor | None = None,
 ) -> np.ndarray:
     """Compute ``K(M) = sum_P B_P @ M @ B_P`` for symmetric or non-symmetric ``M``."""
 
@@ -1402,55 +1401,16 @@ def _ri_k_action_ao(
         return np.zeros((n_ao, n_ao), dtype=np.float64)
 
     if backend == "mlx_fp32":
-        bytes_per_p = max(1, 8 * n_ao * n_ao)
-        p_blk = max(1, min(n_eff, _METAL_CHUNK_CAP_BYTES // bytes_per_p))
-        k_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
-        with _metal_cache_guard(), mx.stream(mx.gpu):
-            m_gpu = mx.array(np.ascontiguousarray(m_ao, dtype=np.float32), dtype=mx.float32)
-            for p0 in range(0, n_eff, p_blk):
-                p1 = min(n_eff, p0 + p_blk)
-                bp = p1 - p0
-                b_blk = mx.array(
-                    np.ascontiguousarray(b_tensor[p0:p1], dtype=np.float32),
-                    dtype=mx.float32,
-                )
-                b_2d = mx.reshape(b_blk, (bp * n_ao, n_ao))
-                bm_2d = (
-                    _gpu_gemm_fp32_nt(b_2d, m_gpu)
-                    if symmetric_input
-                    else _gpu_gemm_fp32_nn(b_2d, m_gpu)
-                )
-                bm_3d = mx.reshape(bm_2d, (bp, n_ao, n_ao))
-                bm_t = mx.reshape(
-                    mx.contiguous(mx.transpose(bm_3d, (1, 0, 2))),
-                    (n_ao, bp * n_ao),
-                )
-                k_blk = _gpu_gemm_fp32_nn(bm_t, b_2d)
-                mx.eval(k_blk)
-                k_ao += np.asarray(k_blk, dtype=np.float64)
-                del b_blk, b_2d, bm_2d, bm_3d, bm_t, k_blk
-            del m_gpu
-        if symmetric_input:
-            k_ao = 0.5 * (k_ao + k_ao.T)
-        return np.ascontiguousarray(k_ao, dtype=np.float64)
+        if metal_ri_exec is not None:
+            return metal_ri_exec.apply(m_ao, symmetric=symmetric_input, c_k=1.0)
+        with _open_metal_ri_response_executor(b_tensor) as local_exec:
+            return local_exec.apply(m_ao, symmetric=symmetric_input, c_k=1.0)
 
-    if symmetric_input:
-        m_sym = np.ascontiguousarray(0.5 * (m_ao + m_ao.T), dtype=np.float64)
-        k_half = _build_exchange_half_from_density(b_tensor, m_sym)
-        return np.ascontiguousarray(k_half + k_half.T, dtype=np.float64)
-
-    p_blk = max(1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
-    k_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
-    m_c = np.ascontiguousarray(m_ao, dtype=np.float64)
-    for p0 in range(0, n_eff, p_blk):
-        p1 = min(n_eff, p0 + p_blk)
-        bp = p1 - p0
-        b_blk = b_tensor[p0:p1]
-        br = np.matmul(b_blk, m_c)
-        k_ao += np.ascontiguousarray(br.transpose(1, 0, 2)).reshape(n_ao, bp * n_ao) @ (
-            b_blk.reshape(bp * n_ao, n_ao)
-        )
-    return np.ascontiguousarray(k_ao, dtype=np.float64)
+    with RICPUResponseExecutor(
+        b_tensor,
+        workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+    ) as cpu_exec:
+        return cpu_exec.apply(m_ao, symmetric=symmetric_input, c_k=1.0)
 
 
 def _ks_fock_response_ao(
@@ -1462,22 +1422,63 @@ def _ks_fock_response_ao(
     hf_exchange_alpha: float,
     lr_exchange_beta: float,
     backend: TDDFTBackend,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
+    metal_ri_exec: RIMetalFP32ResponseExecutor | None = None,
 ) -> np.ndarray:
     """Compute closed-shell KS response ``J - 0.5 c_x K - 0.5 c_lr K_lr + f_xc``."""
 
-    m_sym = np.ascontiguousarray(0.5 * (m_ao + m_ao.T), dtype=np.float64)
-    g_ao = _ri_j_action_ao(b_scf, m_sym, backend=backend)
-    if hf_exchange_alpha != 0.0:
-        g_ao -= (0.5 * hf_exchange_alpha) * _ri_k_action_ao(
-            b_scf, m_sym, backend=backend, symmetric_input=True
+    has_lr = b_lr is not None and b_lr.shape[0] > 0
+    eff_klr = -0.5 * lr_exchange_beta if (lr_exchange_beta != 0.0 and has_lr) else 0.0
+    if backend == "mlx_fp32":
+        if metal_ri_exec is not None:
+            g_ao = metal_ri_exec.apply(
+                m_ao,
+                symmetric=True,
+                c_j=1.0,
+                c_k=-0.5 * hf_exchange_alpha,
+                c_klr=eff_klr,
+            )
+        else:
+            with _open_metal_ri_response_executor(
+                b_scf,
+                b_lr if has_lr else None,
+            ) as local_metal_exec:
+                g_ao = local_metal_exec.apply(
+                    m_ao,
+                    symmetric=True,
+                    c_j=1.0,
+                    c_k=-0.5 * hf_exchange_alpha,
+                    c_klr=eff_klr,
+                )
+    elif cpu_ri_exec is not None:
+        g_ao = cpu_ri_exec.apply(
+            m_ao,
+            symmetric=True,
+            c_j=1.0,
+            c_k=-0.5 * hf_exchange_alpha,
+            c_klr=eff_klr,
         )
-    if lr_exchange_beta != 0.0 and b_lr is not None and b_lr.shape[0] > 0:
-        g_ao -= (0.5 * lr_exchange_beta) * _ri_k_action_ao(
-            b_lr, m_sym, backend=backend, symmetric_input=True
-        )
+    else:
+        with RICPUResponseExecutor(
+            b_scf,
+            b_lr if has_lr else None,
+            workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+        ) as local_exec:
+            g_ao = local_exec.apply(
+                m_ao,
+                symmetric=True,
+                c_j=1.0,
+                c_k=-0.5 * hf_exchange_alpha,
+                c_klr=eff_klr,
+            )
+
     if xc_singlet_kernel is not None:
-        g_ao += xc_singlet_kernel.contract(m_sym)
-    return np.ascontiguousarray(0.5 * (g_ao + g_ao.T), dtype=np.float64)
+        v_xc = xc_singlet_kernel.contract(m_ao)
+        g_ao += v_xc
+        np.copyto(v_xc, g_ao.T)
+        g_ao += v_xc
+        g_ao *= 0.5
+    return g_ao
 
 
 def _build_tda_r_response_ao(
@@ -1490,25 +1491,59 @@ def _build_tda_r_response_ao(
     hf_exchange_alpha: float,
     lr_exchange_beta: float,
     backend: TDDFTBackend,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
+    metal_ri_exec: RIMetalFP32ResponseExecutor | None = None,
 ) -> np.ndarray:
     """Compute non-symmetric TDA response ``2 delta_s J - c_x K - c_lr K_lr + f_xc``."""
 
-    n_ao = int(r_ao.shape[0])
-    r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
-    h_r = np.zeros((n_ao, n_ao), dtype=np.float64)
-    if delta_s != 0.0:
-        h_r += (2.0 * delta_s) * _ri_j_action_ao(b_scf, r_sym, backend=backend)
-    if hf_exchange_alpha != 0.0:
-        h_r -= hf_exchange_alpha * _ri_k_action_ao(
-            b_scf, r_ao, backend=backend, symmetric_input=False
+    has_lr = b_lr is not None and b_lr.shape[0] > 0
+    eff_klr = -lr_exchange_beta if (lr_exchange_beta != 0.0 and has_lr) else 0.0
+    if backend == "mlx_fp32":
+        if metal_ri_exec is not None:
+            h_r = metal_ri_exec.apply(
+                r_ao,
+                symmetric=False,
+                c_j=2.0 * delta_s,
+                c_k=-hf_exchange_alpha,
+                c_klr=eff_klr,
+            )
+        else:
+            with _open_metal_ri_response_executor(
+                b_scf,
+                b_lr if has_lr else None,
+            ) as local_metal_exec:
+                h_r = local_metal_exec.apply(
+                    r_ao,
+                    symmetric=False,
+                    c_j=2.0 * delta_s,
+                    c_k=-hf_exchange_alpha,
+                    c_klr=eff_klr,
+                )
+    elif cpu_ri_exec is not None:
+        h_r = cpu_ri_exec.apply(
+            r_ao,
+            symmetric=False,
+            c_j=2.0 * delta_s,
+            c_k=-hf_exchange_alpha,
+            c_klr=eff_klr,
         )
-    if lr_exchange_beta != 0.0 and b_lr is not None and b_lr.shape[0] > 0:
-        h_r -= lr_exchange_beta * _ri_k_action_ao(
-            b_lr, r_ao, backend=backend, symmetric_input=False
-        )
+    else:
+        with RICPUResponseExecutor(
+            b_scf,
+            b_lr if has_lr else None,
+            workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+        ) as local_exec:
+            h_r = local_exec.apply(
+                r_ao,
+                symmetric=False,
+                c_j=2.0 * delta_s,
+                c_k=-hf_exchange_alpha,
+                c_klr=eff_klr,
+            )
+
     if xc_tda_kernel is not None:
         h_r += xc_tda_kernel.contract(r_ao + r_ao.T)
-    return np.ascontiguousarray(h_r, dtype=np.float64)
+    return h_r
 
 
 def _solve_cpks_zvector(
@@ -1527,6 +1562,8 @@ def _solve_cpks_zvector(
     max_iter: int,
     backend: TDDFTBackend,
     use_fp32: bool,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
+    metal_ri_exec: RIMetalFP32ResponseExecutor | None = None,
 ) -> tuple[np.ndarray, bool, int, float]:
     """Solve the closed-shell CPKS Z-vector equation via preconditioned CG with GMRES fallback.
 
@@ -1546,6 +1583,55 @@ def _solve_cpks_zvector(
     if rhs_norm <= eff_tol:
         return np.zeros_like(rhs), True, 0, rhs_norm
 
+    if backend == "mlx_fp32" and metal_ri_exec is None:
+        has_lr = b_lr is not None and b_lr.shape[0] > 0
+        with _open_metal_ri_response_executor(
+            b_scf,
+            b_lr if has_lr else None,
+        ) as owned_metal_exec:
+            return _solve_cpks_zvector(
+                b_scf,
+                b_lr,
+                xc_singlet_kernel,
+                c_occ,
+                c_vir,
+                eps_occ,
+                eps_vir,
+                lagrangian_vo,
+                hf_exchange_alpha=hf_exchange_alpha,
+                lr_exchange_beta=lr_exchange_beta,
+                tol=tol,
+                max_iter=max_iter,
+                backend=backend,
+                use_fp32=use_fp32,
+                metal_ri_exec=owned_metal_exec,
+            )
+
+    if backend != "mlx_fp32" and cpu_ri_exec is None:
+        has_lr = b_lr is not None and b_lr.shape[0] > 0
+        with RICPUResponseExecutor(
+            b_scf,
+            b_lr if has_lr else None,
+            workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+        ) as owned_exec:
+            return _solve_cpks_zvector(
+                b_scf,
+                b_lr,
+                xc_singlet_kernel,
+                c_occ,
+                c_vir,
+                eps_occ,
+                eps_vir,
+                lagrangian_vo,
+                hf_exchange_alpha=hf_exchange_alpha,
+                lr_exchange_beta=lr_exchange_beta,
+                tol=tol,
+                max_iter=max_iter,
+                backend=backend,
+                use_fp32=use_fp32,
+                cpu_ri_exec=owned_exec,
+            )
+
     inv_diag = 1.0 / eps_diff
 
     def matvec(z_mat: np.ndarray) -> np.ndarray:
@@ -1559,6 +1645,8 @@ def _solve_cpks_zvector(
             hf_exchange_alpha=hf_exchange_alpha,
             lr_exchange_beta=lr_exchange_beta,
             backend=backend,
+            cpu_ri_exec=cpu_ri_exec,
+            metal_ri_exec=metal_ri_exec,
         )
         return eps_diff * z_mat + 2.0 * (c_vir.T @ g_ao @ c_occ)
 
@@ -1854,6 +1942,83 @@ def _validate_reference_tddft_identity(
         raise ValueError(msg)
 
 
+def _resolve_tda_gradient_model(
+    system: MolecularSystem,
+    *,
+    functional: str | FunctionalSpec | None,
+    grid: MolecularGrid | None,
+    grid_level: GridLevel | None,
+    rks_result: RKSResult | None,
+    tda_result: TDDFTResult | None,
+    rks_config: RKSConfig | None,
+) -> tuple[FunctionalSpec, MolecularGrid, float, bool]:
+    """Resolve the Kohn-Sham model of the gradient and check it against supplied results.
+
+    Omitted options come from ``rks_result``. Without one, the gradient runs its own SCF,
+    and ``tda_result`` supplies the functional and whatever ``rks_config`` does not set.
+
+    Both the SCF and the response of ``tda_result`` must have used exactly this model. Unlike
+    for ``rks_result``, another grid is always an error, because the later check of the roots
+    can miss a small difference. Nothing is compared for a model that is not recorded.
+
+    A tracking reference is not checked here. It belongs to another geometry, so its grid
+    differs, and its amplitudes only select a root.
+
+    Returns:
+        The functional, grid and density floor, and ``False`` if the caller passed a grid
+        other than the one of ``rks_result``.
+    """
+
+    tda_model = None if tda_result is None else tda_result.response_model
+    if tda_model is not None and tda_result.functional != tda_model.functional.name:
+        msg = (
+            "tda_result.functional does not match tda_result.response_model. Pass the result "
+            "as returned by run_ri_tda"
+        )
+        raise ValueError(msg)
+    is_floor_from_tda = False
+    if rks_result is None and tda_result is not None:
+        if functional is None:
+            functional = tda_result.functional if tda_model is None else tda_model.functional
+        if tda_model is not None and rks_config is None:
+            if grid is None and grid_level is None:
+                grid_level = tda_model.grid_level
+            is_floor_from_tda = tda_model.density_floor is not None
+
+    spec, mol_grid, density_floor, is_scf_grid = _resolve_ks_options(
+        system,
+        functional=functional,
+        grid=grid,
+        grid_level=grid_level,
+        ks_result=rks_result,
+        ks_config=rks_config,
+        name="rks_result",
+    )
+    if is_floor_from_tda:
+        density_floor = tda_model.density_floor
+
+    # For an SCF of another geometry, the later check of the geometry gives the better error.
+    is_same_frame = rks_result is None or rks_result.geometry_fingerprint in (
+        None,
+        compute_geometry_fingerprint(system),
+    )
+    if tda_result is not None and is_same_frame:
+        used = KSModel.from_inputs(spec, density_floor, mol_grid)
+        for part, model in (
+            ("SCF reference", tda_result.scf_model),
+            ("response kernel", tda_result.response_model),
+        ):
+            differences = [] if model is None else used.differences_from(model)
+            if differences:
+                msg = (
+                    f"the {part} of tda_result used another Kohn-Sham model or geometry than "
+                    f"this gradient, which has {', '.join(differences)}. Solve the SCF, the TDA "
+                    "and the gradient with the same functional, grid and density_floor"
+                )
+                raise ValueError(msg)
+    return spec, mol_grid, density_floor, is_scf_grid
+
+
 def _run_ri_tda_gradient_core(
     system: MolecularSystem,
     basis: str | BasisSet,
@@ -1947,17 +2112,6 @@ def _run_ri_tda_gradient_core(
     eri_prec_opt = _validate_optional_eri_precision(eri_precision, "eri_precision")
     eri_bk_opt = _validate_optional_eri_backend(eri_backend, "eri_backend")
 
-    if functional is not None:
-        spec = resolve_functional(functional)
-    elif rks_result is not None:
-        spec = resolve_functional(rks_result.functional)
-    elif tda_result is not None:
-        spec = resolve_functional(tda_result.functional)
-    elif rks_config is not None:
-        spec = resolve_functional(rks_config.functional)
-    else:
-        spec = resolve_functional("pbe")
-
     orb_basis, scf_aux, _ = _resolve_bases_for_gradient(
         system,
         basis,
@@ -1966,20 +2120,15 @@ def _run_ri_tda_gradient_core(
         spherical=spherical,
     )
 
-    if grid is not None:
-        if spec.has_dft_xc:
-            _validate_grid_geometry(grid, system, require_atom_positions=True)
-        mol_grid = grid
-    else:
-        if norm_grid_level is not None:
-            eff_level: GridLevel = norm_grid_level
-        elif rks_result is not None:
-            eff_level = rks_result.grid_level
-        elif rks_config is not None:
-            eff_level = rks_config.grid_level
-        else:
-            eff_level = "medium"
-        mol_grid = build_molecular_grid(system, level=eff_level)
+    spec, mol_grid, density_floor, is_scf_grid = _resolve_tda_gradient_model(
+        system,
+        functional=functional,
+        grid=grid,
+        grid_level=norm_grid_level,
+        rks_result=rks_result,
+        tda_result=tda_result,
+        rks_config=rks_config,
+    )
 
     resolved_backend = resolve_tda_grad_backend(
         backend,
@@ -2052,6 +2201,7 @@ def _run_ri_tda_gradient_core(
             energy_tol=1e-12,
             density_tol=1e-10,
             grad_tol=1e-10,
+            density_floor=density_floor,
             backend="cpu",
         )
     else:
@@ -2231,6 +2381,8 @@ def _run_ri_tda_gradient_core(
             "rks_result",
             is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used),
         )
+        if not is_scf_grid:
+            warnings.warn(_other_grid_message("rks_result"), RuntimeWarning, stacklevel=3)
 
     eps_frz = eps_mo[:n_frz]
     eps_occ = eps_mo[:n_occ]
@@ -2310,7 +2462,8 @@ def _run_ri_tda_gradient_core(
         if not tda_result.converged:
             msg = "RI-TDA analytical gradient requires a converged TDDFTResult"
             raise ValueError(msg)
-        if tda_result.functional != spec.name:
+        # A recorded model was already compared by its parameters, whatever its name.
+        if tda_result.response_model is None and tda_result.functional != spec.name:
             msg = (
                 f"tda_result.functional ({tda_result.functional!r}) does not match "
                 f"requested functional ({spec.name!r})"
@@ -2522,19 +2675,9 @@ def _run_ri_tda_gradient_core(
     r_ao = c_act @ x_amp @ c_vir.T
     r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
     p_r_ao = np.ascontiguousarray(r_ao + r_ao.T, dtype=np.float64)
+    b_lr_resp = b_lr if (need_lr and b_lr is not None and b_lr.shape[0] > 0) else None
 
-    h_r = _build_tda_r_response_ao(
-        b_scf,
-        b_lr if need_lr else None,
-        xc_tda_kernel,
-        r_ao,
-        delta_s=delta_s,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        backend=resolved_backend,
-    )
-
-    if tda_result is not None:
+    def _validate_supplied_tda_root(check_exec: RICPUResponseExecutor) -> None:
         # Check in float64 on CPU, so FP32 rounding of this run cannot reject a good result.
         check_kernel = xc_tda_kernel
         if resolved_grid_backend != "cpu":
@@ -2560,6 +2703,7 @@ def _run_ri_tda_gradient_core(
                 hf_exchange_alpha=spec.hf_exchange_alpha,
                 lr_exchange_beta=spec.lr_exchange_beta,
                 backend="cpu",
+                cpu_ri_exec=check_exec,
             )
             return eps_diff * x_mat + c_act.T @ response @ c_vir
 
@@ -2573,86 +2717,131 @@ def _run_ri_tda_gradient_core(
             is_fp32="mlx_fp32" in (tda.backend_used, tda.grid_backend_used),
         )
 
-    v_gxc = (
-        build_gxc_contraction_rks(
-            orb_basis,
-            mol_grid,
-            d_rks,
-            p_r_ao,
-            spec,
-            spin_state=spin_norm,
-            ao_cache=ao_cache,
-            grid_backend=resolved_grid_backend,
-            density_floor=eff_rks_cfg.density_floor,
-        )
-        if spec.has_dft_xc
-        else np.zeros((orb_basis.n_ao, orb_basis.n_ao), dtype=np.float64)
-    )
+    if tda_result is not None and resolved_backend == "mlx_fp32":
+        with RICPUResponseExecutor(
+            b_scf,
+            b_lr_resp,
+            workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+        ) as check_cpu_exec:
+            _validate_supplied_tda_root(check_cpu_exec)
 
-    x_ao_act = 2.0 * (h_r @ c_vir @ x_amp.T)
-    y_ao_vir = 2.0 * (h_r.T @ c_act @ x_amp)
+    with ExitStack() as resp_stack:
+        cpu_ri_exec: RICPUResponseExecutor | None = None
+        metal_ri_exec: RIMetalFP32ResponseExecutor | None = None
+        if resolved_backend == "mlx_fp32":
+            metal_ri_exec = resp_stack.enter_context(
+                _open_metal_ri_response_executor(b_scf, b_lr_resp)
+            )
+        else:
+            cpu_ri_exec = resp_stack.enter_context(
+                RICPUResponseExecutor(
+                    b_scf,
+                    b_lr_resp,
+                    workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+                )
+            )
+            if tda_result is not None:
+                _validate_supplied_tda_root(cpu_ri_exec)
 
-    p_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
-    p_oo_act = -(x_amp @ x_amp.T)
-    p_vv = x_amp.T @ x_amp
-    p_mo[n_frz:n_occ, n_frz:n_occ] = 0.5 * (p_oo_act + p_oo_act.T)
-    p_mo[n_occ:n_mo, n_occ:n_mo] = 0.5 * (p_vv + p_vv.T)
-    if n_frz > 0:
-        c_frz = c_mo[:, :n_frz]
-        x_frz_act = c_frz.T @ x_ao_act
-        p_frz_act = x_frz_act / (2.0 * (eps_act[None, :] - eps_frz[:, None]))
-        p_mo[:n_frz, n_frz:n_occ] = p_frz_act
-        p_mo[n_frz:n_occ, :n_frz] = p_frz_act.T
-
-    p_unrel_ao = c_mo @ p_mo @ c_mo.T
-    p_unrel_ao = 0.5 * p_unrel_ao + 0.5 * p_unrel_ao.T
-
-    g_p_unrel = _ks_fock_response_ao(
-        b_scf,
-        b_lr if need_lr else None,
-        xc_singlet_kernel,
-        p_unrel_ao,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        backend=resolved_backend,
-    )
-    lag_vo = 4.0 * (c_vir.T @ (g_p_unrel + v_gxc) @ c_occ) - (c_occ.T @ y_ao_vir).T
-    lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
-
-    z_vo, cpks_converged, cpks_iters, cpks_res = _solve_cpks_zvector(
-        b_scf,
-        b_lr if need_lr else None,
-        xc_singlet_kernel,
-        c_occ,
-        c_vir,
-        eps_occ,
-        eps_vir,
-        lag_vo,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        tol=cpks_tol_val,
-        max_iter=cpks_max_it,
-        backend=resolved_backend,
-        use_fp32=use_fp32,
-    )
-
-    p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
-    p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
-    p_rel_ao = c_mo @ p_mo @ c_mo.T
-    p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
-
-    g_p_rel_tot = (
-        _ks_fock_response_ao(
+        h_r = _build_tda_r_response_ao(
             b_scf,
             b_lr if need_lr else None,
-            xc_singlet_kernel,
-            p_rel_ao,
+            xc_tda_kernel,
+            r_ao,
+            delta_s=delta_s,
             hf_exchange_alpha=spec.hf_exchange_alpha,
             lr_exchange_beta=spec.lr_exchange_beta,
             backend=resolved_backend,
+            cpu_ri_exec=cpu_ri_exec,
+            metal_ri_exec=metal_ri_exec,
         )
-        + v_gxc
-    )
+
+        v_gxc = (
+            build_gxc_contraction_rks(
+                orb_basis,
+                mol_grid,
+                d_rks,
+                p_r_ao,
+                spec,
+                spin_state=spin_norm,
+                ao_cache=ao_cache,
+                grid_backend=resolved_grid_backend,
+                density_floor=eff_rks_cfg.density_floor,
+            )
+            if spec.has_dft_xc
+            else np.zeros((orb_basis.n_ao, orb_basis.n_ao), dtype=np.float64)
+        )
+
+        x_ao_act = 2.0 * (h_r @ c_vir @ x_amp.T)
+        y_ao_vir = 2.0 * (h_r.T @ c_act @ x_amp)
+
+        p_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
+        p_oo_act = -(x_amp @ x_amp.T)
+        p_vv = x_amp.T @ x_amp
+        p_mo[n_frz:n_occ, n_frz:n_occ] = 0.5 * (p_oo_act + p_oo_act.T)
+        p_mo[n_occ:n_mo, n_occ:n_mo] = 0.5 * (p_vv + p_vv.T)
+        if n_frz > 0:
+            c_frz = c_mo[:, :n_frz]
+            x_frz_act = c_frz.T @ x_ao_act
+            p_frz_act = x_frz_act / (2.0 * (eps_act[None, :] - eps_frz[:, None]))
+            p_mo[:n_frz, n_frz:n_occ] = p_frz_act
+            p_mo[n_frz:n_occ, :n_frz] = p_frz_act.T
+
+        p_unrel_ao = c_mo @ p_mo @ c_mo.T
+        p_unrel_ao = 0.5 * p_unrel_ao + 0.5 * p_unrel_ao.T
+
+        g_p_unrel = _ks_fock_response_ao(
+            b_scf,
+            b_lr if need_lr else None,
+            xc_singlet_kernel,
+            p_unrel_ao,
+            hf_exchange_alpha=spec.hf_exchange_alpha,
+            lr_exchange_beta=spec.lr_exchange_beta,
+            backend=resolved_backend,
+            cpu_ri_exec=cpu_ri_exec,
+            metal_ri_exec=metal_ri_exec,
+        )
+        lag_vo = 4.0 * (c_vir.T @ (g_p_unrel + v_gxc) @ c_occ) - (c_occ.T @ y_ao_vir).T
+        lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
+
+        z_vo, cpks_converged, cpks_iters, cpks_res = _solve_cpks_zvector(
+            b_scf,
+            b_lr if need_lr else None,
+            xc_singlet_kernel,
+            c_occ,
+            c_vir,
+            eps_occ,
+            eps_vir,
+            lag_vo,
+            hf_exchange_alpha=spec.hf_exchange_alpha,
+            lr_exchange_beta=spec.lr_exchange_beta,
+            tol=cpks_tol_val,
+            max_iter=cpks_max_it,
+            backend=resolved_backend,
+            use_fp32=use_fp32,
+            cpu_ri_exec=cpu_ri_exec,
+            metal_ri_exec=metal_ri_exec,
+        )
+
+        p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
+        p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
+        p_rel_ao = c_mo @ p_mo @ c_mo.T
+        p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
+
+        g_p_rel_tot = (
+            _ks_fock_response_ao(
+                b_scf,
+                b_lr if need_lr else None,
+                xc_singlet_kernel,
+                p_rel_ao,
+                hf_exchange_alpha=spec.hf_exchange_alpha,
+                lr_exchange_beta=spec.lr_exchange_beta,
+                backend=resolved_backend,
+                cpu_ri_exec=cpu_ri_exec,
+                metal_ri_exec=metal_ri_exec,
+            )
+            + v_gxc
+        )
 
     a_tot = 2.0 * (eps_mo[:, None] * p_mo)
     a_tot[:, :n_occ] += 4.0 * (c_mo.T @ g_p_rel_tot @ c_occ)
@@ -2877,8 +3066,9 @@ def run_ri_tda_gradient(
         system: Closed-shell `MolecularSystem` in Bohr.
         basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
         functional: Optional canonical functional name or `FunctionalSpec`.
-            Inferred from ``rks_result``, ``tda_result``, or ``rks_config``
-            when omitted, defaulting to ``"pbe"``.
+            When omitted, uses the one of ``rks_result`` with all its parameters,
+            then the one of ``tda_result``, then the one of ``rks_config``, then
+            ``"pbe"``.
         spin_state: Spin multiplicity channel, ``"singlet"`` or ``"triplet"``.
             Defaults to ``"singlet"``.
         state_index: One-based index of the excited state to differentiate
@@ -2893,29 +3083,35 @@ def run_ri_tda_gradient(
             passed together with ``grid_level``.
         grid_level: Optional quadrature grid level, either a literal
             (``"coarse"``, ``"medium"``, ``"fine"``) or integer alias
-            (``1``, ``2``, ``3``). Defaults to ``"medium"`` (``2``) when
-            neither ``grid`` nor ``rks_result`` sets a level.
+            (``1``, ``2``, ``3``). When ``grid`` and ``grid_level`` are omitted,
+            uses the grid of ``rks_result``, or without one the level of
+            ``rks_config``, then of ``tda_result``, then ``"medium"``.
         point_charges: Optional `PointChargeField` or duck-typed point-charge
             object exposing ``.coords_bohr``, ``.charges``, and optional
             ``.include_nuc_mm``.
         rks_result: Optional converged `RKSResult` matching ``system``,
             ``basis``, ``aux_basis``, ``functional``, ``grid``, and
-            ``point_charges``. Its orbitals and orbital energies must satisfy
-            the Fock matrix rebuilt on the current grid.
+            ``point_charges``. Its functional parameters and density floor must
+            match. Its orbitals and orbital energies must satisfy the Fock matrix
+            rebuilt on the current grid. If they do so on an explicit ``grid`` other
+            than the one of the SCF, a `RuntimeWarning` says so.
         tda_result: Optional converged `TDDFTResult` with ``method="tda"``
             matching ``rks_result``, ``functional``, ``spin_state``, and
             ``n_frozen``, with orthonormal amplitudes, every root below the
             selected one, and the next root above it unless none exists. A
             root that mixes with a neighbor or is otherwise inaccurate is
             rejected. A missing lower root is rejected when one trial vector
-            reveals it, which does not catch every case.
+            reveals it, which does not catch every case. Its SCF and response must
+            both have used the functional parameters, grid, and density floor of
+            this gradient. A result that does not record them is not compared.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids.
         rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted. An
             explicit ``functional``, ``grid``, or ``grid_level`` overrides the
-            matching config field.
+            matching config field. With a result only ``density_floor`` is used,
+            and it must be the one of the SCF.
         tda_tol: Davidson residual tolerance when solving RI-TDA internally.
             Defaults to ``1e-10``.
         tda_max_iter: Maximum Davidson iterations when solving RI-TDA

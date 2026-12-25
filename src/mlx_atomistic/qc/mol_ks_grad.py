@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -48,9 +49,14 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._ks_identity import KSModel, recorded_ks_model, require_scf_model
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp, n_cart
 from mlx_atomistic.qc._supplied_results import validate_supplied_occupied_orbitals
-from mlx_atomistic.qc._validation import validate_integrals_identity, validate_scf_identity
+from mlx_atomistic.qc._validation import (
+    compute_geometry_fingerprint,
+    validate_integrals_identity,
+    validate_scf_identity,
+)
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import (
     PointChargeField,
@@ -2309,6 +2315,32 @@ def _build_rks_fock(
     return _symmetrize_matrix(fock)
 
 
+def _validate_result_grid_labels(
+    ks_result: RKSResult | UKSResult,
+    spec: FunctionalSpec,
+    mol_grid: MolecularGrid,
+    name: str,
+) -> None:
+    """Require the grid level and size of ``ks_result`` unless its model makes them irrelevant.
+
+    Labels that differ are accepted only if the recorded functional is the requested one and
+    either uses no grid or used exactly the points, weights and owners of ``mol_grid``.
+    """
+
+    if ks_result.grid_level == mol_grid.level and ks_result.grid_points == mol_grid.n_grid:
+        return
+    model = ks_result.ks_model
+    if model is not None:
+        used = KSModel.from_inputs(spec, model.density_floor, mol_grid)
+        if not used.differences_from(model):
+            return
+    msg = (
+        f"{name} grid ({ks_result.grid_level!r}, {ks_result.grid_points} pts) "
+        f"does not match grid ({mol_grid.level!r}, {mol_grid.n_grid} pts)"
+    )
+    raise ValueError(msg)
+
+
 def _validate_rks_result_for_gradient(
     rks_result: RKSResult,
     system: MolecularSystem,
@@ -2337,12 +2369,7 @@ def _validate_rks_result_for_gradient(
             f"requested functional ({spec.name!r})"
         )
         raise ValueError(msg)
-    if rks_result.grid_level != mol_grid.level or rks_result.grid_points != mol_grid.n_grid:
-        msg = (
-            f"rks_result grid ({rks_result.grid_level!r}, {rks_result.grid_points} pts) "
-            f"does not match grid ({mol_grid.level!r}, {mol_grid.n_grid} pts)"
-        )
-        raise ValueError(msg)
+    _validate_result_grid_labels(rks_result, spec, mol_grid, "rks_result")
 
     n_ao = orb_basis.n_ao
     n_occ = _require_nonneg_int(rks_result.n_occ, "rks_result.n_occ")
@@ -2455,12 +2482,7 @@ def _validate_uks_result_for_gradient(
             f"requested functional ({spec.name!r})"
         )
         raise ValueError(msg)
-    if uks_result.grid_level != mol_grid.level or uks_result.grid_points != mol_grid.n_grid:
-        msg = (
-            f"uks_result grid ({uks_result.grid_level!r}, {uks_result.grid_points} pts) "
-            f"does not match grid ({mol_grid.level!r}, {mol_grid.n_grid} pts)"
-        )
-        raise ValueError(msg)
+    _validate_result_grid_labels(uks_result, spec, mol_grid, "uks_result")
 
     n_ao = orb_basis.n_ao
     n_alpha = _require_nonneg_int(uks_result.n_alpha, "uks_result.n_alpha")
@@ -2553,7 +2575,17 @@ def _validate_uks_result_for_gradient(
     return c_a, c_b, eps_a, eps_b, _symmetrize_matrix(fock_a), _symmetrize_matrix(fock_b)
 
 
-def _resolve_ks_functional_and_grid(
+def _other_grid_message(name: str) -> str:
+    """Describe a grid that differs from the one of the SCF but passed the residual check."""
+
+    return (
+        f"grid does not have the points and weights that {name} was solved on. The Fock matrix "
+        "agrees within the limit for supplied results, but the gradient is not exactly the "
+        "derivative of the SCF energy. Omit grid and grid_level to use the SCF grid"
+    )
+
+
+def _resolve_ks_options(
     system: MolecularSystem,
     *,
     functional: str | FunctionalSpec | None,
@@ -2561,8 +2593,14 @@ def _resolve_ks_functional_and_grid(
     grid_level: GridLevel | None,
     ks_result: RKSResult | UKSResult | None,
     ks_config: RKSConfig | UKSConfig | None,
-) -> tuple[FunctionalSpec, MolecularGrid]:
-    """Resolve the functional spec and molecular grid consistently across inputs."""
+    name: str,
+) -> tuple[FunctionalSpec, MolecularGrid, float, bool]:
+    """Resolve the functional, grid and density floor consistently across inputs.
+
+    Omitted options come from the model that ``ks_result`` records, and options that
+    contradict it are rejected. The last value is ``False`` if the caller passed a grid
+    other than the one of ``ks_result``, which the residual check then has to judge.
+    """
 
     if grid is not None and grid_level is not None:
         msg = "pass either grid or grid_level, not both"
@@ -2576,8 +2614,13 @@ def _resolve_ks_functional_and_grid(
         msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {grid_level!r}"
         raise ValueError(msg)
 
+    scf_model = None if ks_result is None else recorded_ks_model(ks_result, name)
     if functional is not None:
         spec = resolve_functional(functional)
+        if scf_model is not None and KSModel(spec).has_functional_of(scf_model):
+            spec = scf_model.functional
+    elif scf_model is not None:
+        spec = scf_model.functional
     elif ks_result is not None:
         spec = resolve_functional(ks_result.functional)
     elif ks_config is not None:
@@ -2585,6 +2628,9 @@ def _resolve_ks_functional_and_grid(
     else:
         spec = resolve_functional("pbe")
 
+    is_grid_omitted = grid is None and grid_level is None
+    if is_grid_omitted and scf_model is not None:
+        grid = scf_model.grid
     if grid is not None:
         if spec.has_dft_xc:
             _validate_grid_geometry(grid, system, require_atom_positions=True)
@@ -2600,7 +2646,25 @@ def _resolve_ks_functional_and_grid(
             eff_level = "medium"
         mol_grid = build_molecular_grid(system, level=eff_level)
 
-    return spec, mol_grid
+    if ks_config is not None:
+        density_floor = ks_config.density_floor
+    elif scf_model is not None and scf_model.density_floor is not None:
+        density_floor = scf_model.density_floor
+    else:
+        density_floor = _DEFAULT_DENSITY_FLOOR
+    is_scf_grid = True
+    # For a result of another geometry, the later check of the geometry gives the better error.
+    if ks_result is not None and ks_result.geometry_fingerprint in (
+        None,
+        compute_geometry_fingerprint(system),
+    ):
+        is_scf_grid = require_scf_model(
+            KSModel.from_inputs(spec, density_floor, mol_grid),
+            ks_result,
+            name,
+            is_grid_omitted=is_grid_omitted,
+        )
+    return spec, mol_grid, density_floor, is_scf_grid
 
 
 def run_rks_gradient(
@@ -2637,17 +2701,20 @@ def run_rks_gradient(
     Args:
         system: Closed-shell `MolecularSystem` in Bohr.
         basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
-        functional: Optional functional name or `FunctionalSpec`. Inferred from
-            ``rks_result`` or ``rks_config`` when omitted, defaulting to
-            ``"pbe"``.
+        functional: Optional functional name or `FunctionalSpec`. When omitted, uses
+            the one of ``rks_result`` with all its parameters, then the one of
+            ``rks_config``, then ``"pbe"``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             ``default_aux_basis(basis.name, role="jkfit")`` when omitted.
-        grid: Optional pre-built `MolecularGrid` built for ``system``.
+        grid: Optional pre-built `MolecularGrid` built for ``system``. When ``grid`` and
+            ``grid_level`` are omitted, uses the grid of ``rks_result``. Another grid
+            raises a `RuntimeWarning` if ``rks_result`` still fits, or an error.
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         rks_result: Optional converged `RKSResult` computed with the matching
-            basis, auxiliary basis, functional, and grid. Its occupied orbitals
-            and their energies must fit the Fock matrix of these inputs. This
+            basis, auxiliary basis, functional, grid, and density floor. Options
+            that are omitted here are taken from it. Its occupied orbitals and
+            their energies must fit the Fock matrix of these inputs. This
             costs one extra Fock build, and a core Hamiltonian build when
             ``integrals`` is omitted. Virtual orbitals are not checked, so an
             accepted result is not certified for excited-state methods. The
@@ -2658,7 +2725,8 @@ def run_rks_gradient(
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids. Built automatically
             when omitted.
-        rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted.
+        rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted. With a
+            result only ``density_floor`` is used, and it must be the one of the SCF.
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
         grad_config: Optional `RKSGradientConfig` selecting the execution
@@ -2735,13 +2803,14 @@ def run_rks_gradient(
         aux_basis_mp2=None,
         spherical=spherical,
     )
-    spec, mol_grid = _resolve_ks_functional_and_grid(
+    spec, mol_grid, density_floor, is_scf_grid = _resolve_ks_options(
         system,
         functional=functional,
         grid=grid,
         grid_level=grid_level,
         ks_result=rks_result,
         ks_config=rks_config,
+        name="rks_result",
     )
     resolved_backend = resolve_grad_backend(
         backend_req,
@@ -2809,6 +2878,7 @@ def run_rks_gradient(
             energy_tol=1e-12,
             density_tol=1e-10,
             grad_tol=1e-10,
+            density_floor=density_floor,
         )
     else:
         eff_rks_cfg = replace(rks_config, functional=spec, grid_level=mol_grid.level)
@@ -2974,6 +3044,8 @@ def run_rks_gradient(
             is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used)
             or actual_eri_precision == "fp32",
         )
+        if not is_scf_grid:
+            warnings.warn(_other_grid_message("rks_result"), RuntimeWarning, stacklevel=2)
     w_mat = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_mat = 0.5 * w_mat + 0.5 * w_mat.T
     if dropped_ao is not None:
@@ -3103,17 +3175,20 @@ def run_uks_gradient(
     Args:
         system: Target `MolecularSystem` in Bohr with ``spin >= 0``.
         basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
-        functional: Optional functional name or `FunctionalSpec`. Inferred from
-            ``uks_result`` or ``uks_config`` when omitted, defaulting to
-            ``"pbe"``.
+        functional: Optional functional name or `FunctionalSpec`. When omitted, uses
+            the one of ``uks_result`` with all its parameters, then the one of
+            ``uks_config``, then ``"pbe"``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             ``default_aux_basis(basis.name, role="jkfit")`` when omitted.
-        grid: Optional pre-built `MolecularGrid` built for ``system``.
+        grid: Optional pre-built `MolecularGrid` built for ``system``. When ``grid`` and
+            ``grid_level`` are omitted, uses the grid of ``uks_result``. Another grid
+            raises a `RuntimeWarning` if ``uks_result`` still fits, or an error.
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         uks_result: Optional converged `UKSResult` computed with the matching
-            basis, auxiliary basis, functional, and grid. Its occupied orbitals
-            and their energies must fit the Fock matrices of these inputs. This
+            basis, auxiliary basis, functional, grid, and density floor. Options
+            that are omitted here are taken from it. Its occupied orbitals and
+            their energies must fit the Fock matrices of these inputs. This
             costs one extra Fock build, and a core Hamiltonian build when
             ``integrals`` is omitted. Virtual orbitals are not checked, so an
             accepted result is not certified for excited-state methods such as
@@ -3125,7 +3200,8 @@ def run_uks_gradient(
         b_tensor_lr: Optional precomputed range-separated RI tensor
             ``B_lr(omega)`` for range-separated hybrids. Built automatically
             when omitted.
-        uks_config: Optional `UKSConfig` used when ``uks_result`` is omitted.
+        uks_config: Optional `UKSConfig` used when ``uks_result`` is omitted. With a
+            result only ``density_floor`` is used, and it must be the one of the SCF.
             Defaults to tight convergence (``energy_tol=1e-12``,
             ``density_tol=1e-10``, ``grad_tol=1e-10``).
         grad_config: Optional `UKSGradientConfig` selecting the execution
@@ -3203,13 +3279,14 @@ def run_uks_gradient(
         spherical=spherical,
         allow_open_shell=True,
     )
-    spec, mol_grid = _resolve_ks_functional_and_grid(
+    spec, mol_grid, density_floor, is_scf_grid = _resolve_ks_options(
         system,
         functional=functional,
         grid=grid,
         grid_level=grid_level,
         ks_result=uks_result,
         ks_config=uks_config,
+        name="uks_result",
     )
     resolved_backend = resolve_grad_backend(
         backend_req,
@@ -3277,6 +3354,7 @@ def run_uks_gradient(
             energy_tol=1e-12,
             density_tol=1e-10,
             grad_tol=1e-10,
+            density_floor=density_floor,
         )
     else:
         eff_uks_cfg = replace(uks_config, functional=spec, grid_level=mol_grid.level)
@@ -3435,6 +3513,8 @@ def run_uks_gradient(
             is_fp32="mlx_fp32" in (uks.backend_used, uks.grid_backend_used)
             or actual_eri_precision == "fp32",
         )
+        if not is_scf_grid:
+            warnings.warn(_other_grid_message("uks_result"), RuntimeWarning, stacklevel=2)
     eps_occ_a = eps_a[:n_alpha]
     eps_occ_b = eps_b[:n_beta]
 
