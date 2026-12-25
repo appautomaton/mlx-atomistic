@@ -365,6 +365,7 @@ def test_g10_cli_dry_run_cpu_and_invalid_requests(monkeypatch, capsys):
         ("square-512", "cpu", MAX_WORKSPACE),
         ("gram", "cpu", MAX_WORKSPACE),
     ]
+    assert data["evidence"] == "project-derived"
     _assert_cpu_report(data, ["square-512", "gram"])
 
     for bad_args in (
@@ -378,21 +379,102 @@ def test_g10_cli_dry_run_cpu_and_invalid_requests(monkeypatch, capsys):
         capsys.readouterr()
 
 
-def test_g10_cli_smoke_and_micro_measure():
-    dry = _cli("--dry-run", "--case", "split-k")
-    assert dry.returncode == 0, dry.stderr
-    plan = json.loads(dry.stdout)
+def test_g10_cli_smoke_and_micro_measure(capsys):
+    assert bench.main(["--dry-run", "--case", "split-k"]) == 0
+    plan = json.loads(capsys.readouterr().out)
     assert plan["dry_run"] is True
+    assert plan["evidence"] == "project-derived"
     assert [c["name"] for c in plan["cases"]] == ["split-k"]
     assert plan["measurements"] == []
 
     micro = bench._measure(bench.Case("micro", "square", 8, 8, 8), "cpu", MAX_WORKSPACE)
     assert micro["route"] == "blas"
+    assert micro["mlx_peak_bytes"] is None
+    assert micro["mlx_active_plus_cache_bytes"] is None
     assert len(micro["samples_s"]) == 5 and micro["cold_s"] > 0
     assert micro["range_s"][0] <= micro["median_s"] <= micro["range_s"][1]
     assert micro["peak_bytes"] == micro["copy_bytes"] == 0
     assert micro["process_peak_rss_bytes"] > 0
     assert len(micro["validation"]) == 7
+
+
+def test_g10_evidence_gate_and_gpu_cache_limit_restoration(monkeypatch):
+    import mlx.core as mx
+
+    from mlx_atomistic._ozaki.reference import GemmInfo
+
+    base_record = {
+        "case": "square-512",
+        "status": "ok",
+        "accurate": True,
+        "cpu": {"power_mode": "powermode 0"},
+        "gpu": {"power_mode": "powermode 0"},
+    }
+    assert bench._evidence_label("cpu", [base_record]) == "project-derived"
+    assert bench._evidence_label("gpu", []) == "project-derived"
+    assert bench._evidence_label("gpu", [base_record]) == "current-verified"
+    for bad_power in (None, "powermode 1", "lowpowermode 1", "unknown"):
+        bad_record = {
+            **base_record,
+            "gpu": {"power_mode": bad_power},
+        }
+        assert bench._evidence_label("gpu", [bad_record]) == "project-derived"
+    assert (
+        bench._evidence_label("gpu", [{**base_record, "accurate": False}])
+        == "project-derived"
+    )
+
+    cache_limit_state = {"current": 77 << 20}
+    set_calls: list[int] = []
+    clear_calls = {"count": 0}
+    reset_calls = {"count": 0}
+
+    def _spy_set_cache_limit(limit: int) -> int:
+        prev = cache_limit_state["current"]
+        cache_limit_state["current"] = limit
+        set_calls.append(limit)
+        return prev
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(mx, "set_cache_limit", _spy_set_cache_limit)
+    monkeypatch.setattr(
+        mx,
+        "clear_cache",
+        lambda: clear_calls.__setitem__("count", clear_calls["count"] + 1),
+    )
+    monkeypatch.setattr(
+        mx,
+        "reset_peak_memory",
+        lambda: reset_calls.__setitem__("count", reset_calls["count"] + 1),
+    )
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 4096)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: 8192)
+    monkeypatch.setattr(mx, "get_peak_memory", lambda: 16384)
+    monkeypatch.setattr(
+        bench,
+        "gemm",
+        lambda a, b, **kw: (a @ b, GemmInfo("gpu", "stub", tiles=1, slabs=1, prefixes=(16,))),
+    )
+
+    measured = bench._measure(bench.Case("micro", "square", 8, 8, 8), "gpu", MAX_WORKSPACE)
+    assert clear_calls["count"] == 1
+    assert reset_calls["count"] == 1
+    assert set_calls == [bench._CACHE_LIMIT_BYTES, 77 << 20]
+    assert cache_limit_state["current"] == 77 << 20
+    assert measured["mlx_peak_bytes"] == 16384
+    assert measured["mlx_active_plus_cache_bytes"] == 12288
+
+    # Cache limit is still restored when gemm raises inside the GPU worker loop.
+    set_calls.clear()
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("injected ozaki failure")
+
+    monkeypatch.setattr(bench, "gemm", _boom)
+    with pytest.raises(RuntimeError, match="injected ozaki failure"):
+        bench._measure(bench.Case("micro", "square", 8, 8, 8), "gpu", MAX_WORKSPACE)
+    assert set_calls == [bench._CACHE_LIMIT_BYTES, 77 << 20]
+    assert cache_limit_state["current"] == 77 << 20
 
 
 @pytest.mark.perf

@@ -114,8 +114,24 @@ def _tile_batch(
     return z_all, pos_all, q_all
 
 
+def _identity_from_manifest(manifest: dict[str, Any]) -> dict[str, str]:
+    """Extract source and model SHA-256 provenance from a verified manifest."""
+
+    return {
+        "source_sha256": manifest["identity"]["source_sha256"],
+        "model_sha256": next(
+            entry["sha256"]
+            for entry in manifest["files"]
+            if entry["path"] == "model.safetensors"
+        ),
+    }
+
+
 def _build_bundle(
-    model_dir: Path | None, synthetic: bool
+    model_dir: Path | None,
+    synthetic: bool,
+    *,
+    identity_out: dict[str, str] | None = None,
 ) -> tuple[TensorNet2Weights, TensorNet2Config]:
     if synthetic:
         # Direct script execution puts scripts/ rather than the checkout on sys.path.
@@ -132,6 +148,8 @@ def _build_bundle(
 
     target = DEFAULT_ACEFF2_DIR if model_dir is None else model_dir
     pkg = load_mlip_safetensors_package(target)
+    if identity_out is not None and not identity_out:
+        identity_out.update(_identity_from_manifest(pkg.manifest))
     cfg = TensorNet2Config.from_mapping(pkg.config)
     return TensorNet2Weights.from_state_dict(pkg.weights, cfg), cfg
 
@@ -432,6 +450,7 @@ def _run_slot(
     batch_size: int,
     warmup: int,
     repeats: int,
+    identity_out: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     prev_device = mx.default_device()
     has_metal = mx.metal.is_available()
@@ -443,12 +462,20 @@ def _run_slot(
             mx.clear_cache()
             _reset_mlx_peak_memory()
 
-        weights, cfg = _build_bundle(model_dir, synthetic=synthetic)
+        if identity_out is None:
+            weights, cfg = _build_bundle(model_dir, synthetic=synthetic)
+        else:
+            weights, cfg = _build_bundle(
+                model_dir,
+                synthetic=synthetic,
+                identity_out=identity_out,
+            )
         z1, pos1, charge = _load_fixture_geometry(fixture)
         z_np, pos_np, q_np = _tile_batch(z1, pos1, charge, batch_size)
         z_mx = mx.array(z_np.astype(np.int32))
         pos_mx = mx.array(pos_np.astype(np.float32))
         q_mx = mx.array(q_np.astype(np.float32))
+        mx.eval(z_mx, pos_mx, q_mx)
         sampled_mem: int | None = None
 
         # Cold first call (includes compilation and kernel setup).
@@ -538,9 +565,11 @@ def _run_slot(
                 coulomb_cutoff=None,
                 remove_ref_energy=True,
             )
+            pos1_mx = mx.array(pos1.astype(np.float32))
+            mx.eval(pos1_mx)
             t_min = time.perf_counter()
             min_res = minimize_energy(
-                mx.array(pos1.astype(np.float32)),
+                pos1_mx,
                 term,
                 cell=None,
                 method="l-bfgs",
@@ -626,18 +655,7 @@ def run_benchmark(
         raise ValueError("Metal GPU is unavailable, run with --devices cpu")
 
     host = collect_host_provenance()
-    identity = {}
-    if not synthetic:
-        package = load_mlip_safetensors_package(model_dir or DEFAULT_ACEFF2_DIR)
-        identity = {
-            "source_sha256": package.manifest["identity"]["source_sha256"],
-            "model_sha256": next(
-                entry["sha256"]
-                for entry in package.manifest["files"]
-                if entry["path"] == "model.safetensors"
-            ),
-        }
-        del package
+    identity: dict[str, str] = {}
 
     prev_device = mx.default_device()
     has_metal = mx.metal.is_available()
@@ -656,6 +674,7 @@ def run_benchmark(
                     batch_size=batch_size,
                     warmup=resolved_warmup,
                     repeats=resolved_repeats,
+                    identity_out=None if (synthetic or identity) else identity,
                 )
                 row["abba_slot"] = slot_idx
                 slot_outputs.append(row)

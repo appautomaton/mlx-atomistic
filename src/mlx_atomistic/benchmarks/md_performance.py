@@ -6,6 +6,7 @@ import argparse
 import csv
 import json
 import resource
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from time import perf_counter
@@ -135,9 +136,9 @@ def _with_large_sizes(sizes: tuple[int, ...]) -> tuple[int, ...]:
 
 
 def _max_rss_mb() -> float:
-    # macOS reports ru_maxrss in bytes; Linux reports KiB. Keep this diagnostic approximate.
+    # macOS reports ru_maxrss in bytes while Linux reports KiB.
     rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-    if rss > 10_000_000:
+    if sys.platform == "darwin":
         return rss / (1024.0 * 1024.0)
     return rss / 1024.0
 
@@ -427,6 +428,7 @@ def run_synthetic_case(
         compile_force_evaluator=neighbor_manager is None,
         block_size=block_size,
     )
+    mx.eval(positions, velocities)
     start = perf_counter()
     result = simulate_nvt(
         positions,
@@ -573,6 +575,15 @@ def run_batched_synthetic_case(
     key = mx.random.key(seed)
     velocity_decay = float(np.exp(-friction * dt))
     noise_scale = float(np.sqrt((1.0 - velocity_decay * velocity_decay) * temperature))
+    mx.eval(
+        positions,
+        velocities,
+        potential_energy,
+        forces,
+        total_energies[0],
+        temperatures[0],
+        key,
+    )
     start = perf_counter()
     for step in range(1, steps + 1):
         velocities_half = velocities + 0.5 * dt * forces
@@ -695,6 +706,7 @@ def run_atp_case(
     else:
         prepared_system = prepared
 
+    mx.synchronize()
     start = perf_counter()
     result = run_mlx(
         prepared_system,
