@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from operator import index
 from types import MappingProxyType
 from typing import Literal
@@ -30,7 +32,7 @@ from mlx_atomistic.prep.builder._chemistry import (
     normalize_element,
 )
 from mlx_atomistic.prep.builder._protonation import VARIANT_ALIASES
-from mlx_atomistic.prep.builder._structure import AtomRecord, Residue, ResidueKey, Structure
+from mlx_atomistic.prep.builder._structure import AtomRecord, Chain, Residue, ResidueKey, Structure
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell, select_embedding_shell
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
@@ -961,7 +963,8 @@ def _build_sidechain_coords(
     return [(name, elements[name], coords[name]) for name in built_order]
 
 
-def _intra_residue_nonbonded_backbone_pairs(target_aa3: str) -> dict[str, tuple[str, ...]]:
+@lru_cache(maxsize=32)
+def _intra_residue_nonbonded_backbone_pairs(target_aa3: str) -> Mapping[str, tuple[str, ...]]:
     """Return backbone heavy atoms at graph distance >= 4 from each side-chain atom."""
 
     heavy_names = set(CANONICAL_HEAVY_ATOMS[target_aa3])
@@ -990,7 +993,83 @@ def _intra_residue_nonbonded_backbone_pairs(target_aa3: str) -> dict[str, tuple[
         )
         if far_backbone:
             result[atom_name] = far_backbone
-    return result
+    return MappingProxyType(result)
+
+
+def _clone_structure_fast(
+    template: Structure,
+    *,
+    mutated_loc: tuple[int, int] | None = None,
+    sidechain_offset: int = 0,
+    sidechain_positions: Sequence[np.ndarray] | None = None,
+) -> Structure:
+    """Clone a validated Structure with independent mutable objects and coordinate arrays."""
+
+    new_chains: list[Chain] = []
+    for chain_idx, chain in enumerate(template.chains):
+        new_residues: list[Residue] = []
+        for res_idx, residue in enumerate(chain.residues):
+            is_mutated = (
+                mutated_loc is not None
+                and sidechain_positions is not None
+                and chain_idx == mutated_loc[0]
+                and res_idx == mutated_loc[1]
+            )
+            new_atoms: list[AtomRecord] = []
+            for atom_idx, atom in enumerate(residue.atoms):
+                cloned_atom = object.__new__(AtomRecord)
+                cloned_atom.name = atom.name
+                cloned_atom.element = atom.element
+                if is_mutated and atom_idx >= sidechain_offset:
+                    assert sidechain_positions is not None
+                    cloned_atom.position = sidechain_positions[atom_idx - sidechain_offset].copy()
+                else:
+                    cloned_atom.position = atom.position.copy()
+                cloned_atom.serial = atom.serial
+                cloned_atom.altloc = atom.altloc
+                cloned_atom.occupancy = atom.occupancy
+                cloned_atom.b_factor = atom.b_factor
+                cloned_atom.is_hetatm = atom.is_hetatm
+                cloned_atom.formal_charge = atom.formal_charge
+                new_atoms.append(cloned_atom)
+            cloned_res = object.__new__(Residue)
+            cloned_res.name = residue.name
+            cloned_res.resid = residue.resid
+            cloned_res.insertion_code = residue.insertion_code
+            cloned_res.chain_id = residue.chain_id
+            cloned_res.atoms = new_atoms
+            cloned_res.is_hetatm = residue.is_hetatm
+            cloned_res.variant = residue.variant
+            new_residues.append(cloned_res)
+        new_chains.append(Chain(chain_id=chain.chain_id, residues=new_residues))
+    return Structure(
+        chains=new_chains,
+        box_lengths=None if template.box_lengths is None else template.box_lengths.copy(),
+        box_matrix=None if template.box_matrix is None else template.box_matrix.copy(),
+        cross_links=list(template.cross_links),
+        bonds=list(template.bonds),
+        source_path=template.source_path,
+        metadata=copy.deepcopy(template.metadata) if template.metadata else {},
+    )
+
+
+def _mutated_residue_h_bonds(
+    atoms: Sequence[AtomRecord],
+) -> tuple[tuple[int, int], ...]:
+    """Return local (h_idx, nearest_heavy_idx) pairs within 1.55 A for a canonical residue."""
+
+    heavy = [(idx, atom) for idx, atom in enumerate(atoms) if atom.element != "H"]
+    hyds = [(idx, atom) for idx, atom in enumerate(atoms) if atom.element == "H"]
+    if not heavy or not hyds:
+        return ()
+    heavy_xyz = np.asarray([atom.position for _, atom in heavy], dtype=np.float64)
+    pairs: list[tuple[int, int]] = []
+    for h_idx, h_atom in hyds:
+        dists = np.linalg.norm(heavy_xyz - h_atom.position, axis=1)
+        nearest = int(np.argmin(dists))
+        if float(dists[nearest]) <= 1.55:
+            pairs.append((h_idx, heavy[nearest][0]))
+    return tuple(pairs)
 
 
 def _clash_cutoff_angstrom(elem_a: str, elem_b: str) -> float:
@@ -1279,12 +1358,89 @@ def build_paired_point_variant(
             )
             chi_tuples = [(chi1, chi2) for chi1 in chi1_vals for chi2 in chi2_vals]
 
+    # Build the mutated template structure once (including renumber_serials and infer_bonds).
+    first_sidechain = _build_sidechain_coords(
+        backbone_heavy_coords,
+        spec.target_aa3,
+        chi_tuples[0],
+    )
+    template_struct = _clone_structure_fast(parent_copy)
+    mut_res = _find_residue_on_chain(template_struct, resolved_key)
+    if mut_res is None:
+        msg = f"internal error: mutated residue {resolved_key} disappeared during copy"
+        raise ValueError(msg)
+
+    mut_loc: tuple[int, int] | None = None
+    for chain_idx, chain in enumerate(template_struct.chains):
+        for res_idx, residue in enumerate(chain.residues):
+            if residue is mut_res:
+                mut_loc = (chain_idx, res_idx)
+                break
+        if mut_loc is not None:
+            break
+    if mut_loc is None:
+        msg = f"internal error: mutated residue {resolved_key} location was not found"
+        raise ValueError(msg)
+
+    template_atoms: list[AtomRecord] = []
+    for bb_atom in preserved_atoms:
+        template_atoms.append(
+            AtomRecord(
+                name=bb_atom.name,
+                element=bb_atom.element,
+                position=bb_atom.position.copy(),
+                serial=bb_atom.serial,
+                altloc="",
+                occupancy=bb_atom.occupancy,
+                b_factor=bb_atom.b_factor,
+                is_hetatm=bb_atom.is_hetatm,
+                formal_charge=bb_atom.formal_charge,
+            )
+        )
+    sidechain_offset = len(template_atoms)
+    for sc_name, sc_elem, sc_pos in first_sidechain:
+        template_atoms.append(
+            AtomRecord(
+                name=sc_name,
+                element=sc_elem,
+                position=sc_pos.copy(),
+                serial=0,
+                altloc="",
+                occupancy=1.0,
+                b_factor=amap["CA"].b_factor,
+                is_hetatm=mut_res.is_hetatm,
+                formal_charge=0,
+            )
+        )
+
+    mut_res.name = spec.target_aa3
+    mut_res.variant = None
+    mut_res.atoms = template_atoms
+
+    # Drop any cross-link referencing a side-chain atom removed by mutation.
+    valid_mut_names = {a.name for a in template_atoms}
+    template_struct.cross_links = [
+        link
+        for link in template_struct.cross_links
+        if (link.atom1[:3] != resolved_key or link.atom1[3] in valid_mut_names)
+        and (link.atom2[:3] != resolved_key or link.atom2[3] in valid_mut_names)
+    ]
+    template_struct.renumber_serials()
+    template_struct.bonds = []
+    template_struct.infer_bonds()
+    template_h_bonds = _mutated_residue_h_bonds(mut_res.atoms)
+    has_preserved_h = any(atom.element == "H" for atom in preserved_atoms)
+
     scored_proposals: list[tuple[tuple[float, int, float, int], RotamerProposal]] = []
     for order_idx, chi_angles in enumerate(chi_tuples):
-        sidechain_built = _build_sidechain_coords(
-            backbone_heavy_coords,
-            spec.target_aa3,
-            chi_angles,
+        sidechain_built = (
+            first_sidechain
+            if order_idx == 0
+            else _build_sidechain_coords(
+                backbone_heavy_coords,
+                spec.target_aa3,
+                chi_angles,
+            )
         )
         min_dist, clash_score, hbond_count = _score_rotamer_geometry(
             sidechain_built,
@@ -1295,57 +1451,21 @@ def build_paired_point_variant(
             env_elements,
         )
 
-        variant_struct = parent_copy.copy()
-        mut_res = _find_residue_on_chain(variant_struct, resolved_key)
-        if mut_res is None:
-            msg = f"internal error: mutated residue {resolved_key} disappeared during copy"
-            raise ValueError(msg)
-
-        new_atoms: list[AtomRecord] = []
-        for bb_atom in preserved_atoms:
-            new_atoms.append(
-                AtomRecord(
-                    name=bb_atom.name,
-                    element=bb_atom.element,
-                    position=bb_atom.position.copy(),
-                    serial=bb_atom.serial,
-                    altloc="",
-                    occupancy=bb_atom.occupancy,
-                    b_factor=bb_atom.b_factor,
-                    is_hetatm=bb_atom.is_hetatm,
-                    formal_charge=bb_atom.formal_charge,
-                )
+        if order_idx == 0:
+            variant_struct = template_struct
+        else:
+            sc_positions = [sc_pos for _, _, sc_pos in sidechain_built]
+            variant_struct = _clone_structure_fast(
+                template_struct,
+                mutated_loc=mut_loc,
+                sidechain_offset=sidechain_offset,
+                sidechain_positions=sc_positions,
             )
-        for sc_name, sc_elem, sc_pos in sidechain_built:
-            new_atoms.append(
-                AtomRecord(
-                    name=sc_name,
-                    element=sc_elem,
-                    position=sc_pos.copy(),
-                    serial=0,
-                    altloc="",
-                    occupancy=1.0,
-                    b_factor=amap["CA"].b_factor,
-                    is_hetatm=mut_res.is_hetatm,
-                    formal_charge=0,
-                )
-            )
-
-        mut_res.name = spec.target_aa3
-        mut_res.variant = None
-        mut_res.atoms = new_atoms
-
-        # Drop any cross-link referencing a side-chain atom removed by mutation.
-        valid_mut_names = {a.name for a in new_atoms}
-        variant_struct.cross_links = [
-            link
-            for link in variant_struct.cross_links
-            if (link.atom1[:3] != resolved_key or link.atom1[3] in valid_mut_names)
-            and (link.atom2[:3] != resolved_key or link.atom2[3] in valid_mut_names)
-        ]
-        variant_struct.renumber_serials()
-        variant_struct.bonds = []
-        variant_struct.infer_bonds()
+            if has_preserved_h:
+                cand_mut_res = variant_struct.chains[mut_loc[0]].residues[mut_loc[1]]
+                if _mutated_residue_h_bonds(cand_mut_res.atoms) != template_h_bonds:
+                    variant_struct.bonds = []
+                    variant_struct.infer_bonds()
 
         proposal = RotamerProposal(
             chi_angles_deg=chi_angles,

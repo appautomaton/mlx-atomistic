@@ -17,6 +17,7 @@ from mlx_atomistic.prep.paired_variants import (
     NestedQMRegionSpec,
     ResidueNumberMap,
     _dihedral_iupac_deg,
+    _intra_residue_nonbonded_backbone_pairs,
     audit_chromophore_linkages,
     build_paired_point_variant,
     enumerate_pocket_protonation_states,
@@ -817,6 +818,102 @@ def test_paired_variant_chi1_chi2_and_zero_chi_targets() -> None:
     )
     assert len(gly_bundle.rotamer_proposals) == 1
     assert gly_bundle.selected_rotamer.chi_angles_deg == ()
+
+
+def test_paired_variant_single_template_cloning_isolation_and_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rotamer enumeration builds the mutated template once and keeps all proposals isolated."""
+
+    parent = _build_mini_7pnn_pocket()
+    parent.box_lengths = np.array([40.0, 40.0, 40.0], dtype=np.float64)
+    parent.box_matrix = np.diag([40.0, 40.0, 40.0])
+    parent.metadata = {"tag": "parent", "nested": [1, 2]}
+    parent.cross_links.append(
+        CrossLink(atom1=("A", 147, "", "NE2"), atom2=("A", 202, "", "OH"), kind="drop_sc")
+    )
+    parent.cross_links.append(
+        CrossLink(atom1=("A", 147, "", "CA"), atom2=("A", 202, "", "CA"), kind="keep_bb")
+    )
+    parent.renumber_serials()
+    parent.infer_bonds()
+
+    copy_calls = 0
+    renumber_calls = 0
+    infer_calls = 0
+    orig_copy = Structure.copy
+    orig_renumber = Structure.renumber_serials
+    orig_infer = Structure.infer_bonds
+
+    def _spy_copy(self: Structure) -> Structure:
+        nonlocal copy_calls
+        copy_calls += 1
+        return orig_copy(self)
+
+    def _spy_renumber(self: Structure) -> None:
+        nonlocal renumber_calls
+        renumber_calls += 1
+        orig_renumber(self)
+
+    def _spy_infer(self: Structure, *args, **kwargs):
+        nonlocal infer_calls
+        infer_calls += 1
+        return orig_infer(self, *args, **kwargs)
+
+    monkeypatch.setattr(Structure, "copy", _spy_copy)
+    monkeypatch.setattr(Structure, "renumber_serials", _spy_renumber)
+    monkeypatch.setattr(Structure, "infer_bonds", _spy_infer)
+
+    _intra_residue_nonbonded_backbone_pairs.cache_clear()
+    bundle = build_paired_point_variant(
+        parent,
+        "A:H148Y",
+        residue_map=MVENUS_7PNN_CHAIN_A_MAP,
+        candidate_chi1_deg=(-60.0, 60.0, 180.0),
+        candidate_chi2_deg=(90.0, 0.0),
+    )
+
+    assert len(bundle.rotamer_proposals) == 6
+    # Only one deepcopy (parent_copy) and one renumber_serials + infer_bonds across 6 rotamers.
+    assert copy_calls == 1
+    assert renumber_calls == 1
+    assert infer_calls == 1
+
+    # @lru_cache hits across all remaining rotamers of the same residue type.
+    cache_info = _intra_residue_nonbonded_backbone_pairs.cache_info()
+    assert cache_info.misses == 1
+    assert cache_info.hits == 5
+
+    # Restore spies before running ground-truth reference verification on every proposal.
+    monkeypatch.setattr(Structure, "copy", orig_copy)
+    monkeypatch.setattr(Structure, "renumber_serials", orig_renumber)
+    monkeypatch.setattr(Structure, "infer_bonds", orig_infer)
+
+    for proposal in bundle.rotamer_proposals:
+        assert all(link.kind != "drop_sc" for link in proposal.structure.cross_links)
+        assert any(link.kind == "keep_bb" for link in proposal.structure.cross_links)
+        ref = proposal.structure.copy()
+        ref.renumber_serials()
+        ref.bonds = []
+        ref.infer_bonds()
+        assert proposal.structure.bonds == ref.bonds
+        assert [a.serial for a in proposal.structure.atoms()] == [a.serial for a in ref.atoms()]
+
+    # Mutating one proposal does not leak into sibling proposals or parent.
+    other = bundle.rotamer_proposals[1].structure
+    other_pos_before = other.positions().copy()
+    chosen = bundle.rotamer_proposals[0].structure
+    chosen.chains[0].residues[0].atoms[0].position[0] += 50.0
+    chosen.bonds.append((999, 1000))
+    chosen.metadata["nested"].append(3)
+    assert chosen.box_lengths is not None and other.box_lengths is not None
+    chosen.box_lengths[0] += 5.0
+
+    np.testing.assert_array_equal(other.positions(), other_pos_before)
+    assert (999, 1000) not in other.bonds
+    assert other.metadata["nested"] == [1, 2]
+    assert other.box_lengths[0] == 40.0
+    assert bundle.parent.metadata["nested"] == [1, 2]
 
 
 def test_enumerate_pocket_protonation_states_matrix_and_validation() -> None:
