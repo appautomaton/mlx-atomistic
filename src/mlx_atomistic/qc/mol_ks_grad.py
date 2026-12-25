@@ -102,6 +102,7 @@ from mlx_atomistic.qc.mol_grids import (
     GridLevel,
     MolecularGrid,
     _becke_heteroatom_matrix,
+    _validate_grid_geometry,
     bragg_slater_radius_bohr,
     build_molecular_grid,
     eval_ao_on_grid,
@@ -595,9 +596,7 @@ def contract_becke_weight_gradient(
     grad = np.zeros((n_atoms, 3), dtype=np.float64)
     if grid.n_grid == 0 or n_atoms < 2:
         return grad
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(grid, system, require_atom_positions=True)
 
     positions, pair_dist, pair_unit, a_ij = _becke_geometry_tables(system)
     sorted_atoms = bool(np.all(grid.atom_indices[:-1] <= grid.atom_indices[1:]))
@@ -761,9 +760,11 @@ def contract_xc_gradient_rks(
     grad_wt = np.zeros((n_atoms, 3), dtype=np.float64)
     if not spec.has_dft_xc or grid.n_grid == 0:
         return grad_ao, grad_wt
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(
+        grid,
+        system,
+        require_atom_positions=include_grid_translation or include_weight_gradient,
+    )
 
     ao_atom_idx = _ao_atom_indices(basis)
     chunk_size = _chunk_size_for_ao_deriv2(n_ao, is_gga=spec.is_gga)
@@ -913,9 +914,11 @@ def contract_xc_gradient_uks(
     grad_wt = np.zeros((n_atoms, 3), dtype=np.float64)
     if not spec.has_dft_xc or grid.n_grid == 0:
         return grad_ao, grad_wt
-    if bool(np.any(grid.atom_indices >= n_atoms)):
-        msg = f"grid.atom_indices contains index >= system.n_atoms ({n_atoms})"
-        raise ValueError(msg)
+    _validate_grid_geometry(
+        grid,
+        system,
+        require_atom_positions=include_grid_translation or include_weight_gradient,
+    )
 
     ao_atom_idx = _ao_atom_indices(basis)
     chunk_size = _chunk_size_for_ao_deriv2(n_ao, is_gga=spec.is_gga)
@@ -2477,6 +2480,8 @@ def _resolve_ks_functional_and_grid(
         spec = resolve_functional("pbe")
 
     if grid is not None:
+        if spec.has_dft_xc:
+            _validate_grid_geometry(grid, system, require_atom_positions=True)
         mol_grid = grid
     else:
         if grid_level is not None:
@@ -2531,7 +2536,7 @@ def run_rks_gradient(
             ``"pbe"``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             ``default_aux_basis(basis.name, role="jkfit")`` when omitted.
-        grid: Optional pre-built `MolecularGrid` matching ``system``.
+        grid: Optional pre-built `MolecularGrid` built for ``system``.
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         rks_result: Optional converged `RKSResult` computed with the matching
@@ -2971,7 +2976,7 @@ def run_uks_gradient(
             ``"pbe"``.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
             ``default_aux_basis(basis.name, role="jkfit")`` when omitted.
-        grid: Optional pre-built `MolecularGrid` matching ``system``.
+        grid: Optional pre-built `MolecularGrid` built for ``system``.
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         uks_result: Optional converged `UKSResult` computed with the matching
@@ -3566,9 +3571,9 @@ class KSForceTerm:
         symbols_or_numbers: Sequence[str | int | np.integer],
         basis: str,
         *,
-        functional: str | FunctionalSpec = "pbe",
+        functional: str | FunctionalSpec | None = None,
         aux_basis: str | None = None,
-        grid_level: GridLevel = "medium",
+        grid_level: GridLevel | None = None,
         charge: int = 0,
         spin: int = 0,
         unrestricted: bool | None = None,
@@ -3595,11 +3600,15 @@ class KSForceTerm:
                 ``"def2-svp"``).
             functional: Canonical functional name (``"lda"``, ``"pbe"``,
                 ``"blyp"``, ``"pbe0"``, ``"b3lyp"``, ``"cam-b3lyp"``, ``"hf"``)
-                or `FunctionalSpec`. Defaults to ``"pbe"``.
+                or `FunctionalSpec`. When omitted, taken from ``rks_config`` or
+                ``uks_config``, or ``"pbe"`` without one. An explicit value
+                overrides the config.
             aux_basis: Optional SCF auxiliary basis name. Uses the bundled
                 default ``jkfit`` pairing when omitted.
             grid_level: Becke quadrature grid level (``"coarse"``,
-                ``"medium"``, or ``"fine"``). Defaults to ``"medium"``.
+                ``"medium"``, or ``"fine"``). When omitted, taken from
+                ``rks_config`` or ``uks_config``, or ``"medium"`` without one.
+                An explicit value overrides the config.
             charge: Net molecular charge. Defaults to ``0``.
             spin: Spin excess ``N_alpha - N_beta >= 0``. Defaults to ``0``.
             unrestricted: Whether to run spin-unrestricted UKS. Defaults to
@@ -3643,10 +3652,6 @@ class KSForceTerm:
         if aux_basis is not None and not isinstance(aux_basis, str):
             msg = f"aux_basis must be a basis name string or None, got {type(aux_basis).__name__}"
             raise ValueError(msg)
-        spec = resolve_functional(functional)
-        if not isinstance(grid_level, str) or grid_level not in ("coarse", "medium", "fine"):
-            msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {grid_level!r}"
-            raise ValueError(msg)
         if unrestricted is not None and not isinstance(unrestricted, bool):
             msg = f"unrestricted must be a bool or None, got {unrestricted!r}"
             raise ValueError(msg)
@@ -3661,6 +3666,16 @@ class KSForceTerm:
             raise ValueError(msg)
         if uks_config is not None and not isinstance(uks_config, UKSConfig):
             msg = f"uks_config must be a UKSConfig or None, got {type(uks_config).__name__}"
+            raise ValueError(msg)
+        # Passing the config of the other spin treatment is rejected below.
+        ks_config = rks_config if rks_config is not None else uks_config
+        if functional is None:
+            functional = "pbe" if ks_config is None else ks_config.functional
+        if grid_level is None:
+            grid_level = "medium" if ks_config is None else ks_config.grid_level
+        spec = resolve_functional(functional)
+        if not isinstance(grid_level, str) or grid_level not in ("coarse", "medium", "fine"):
+            msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {grid_level!r}"
             raise ValueError(msg)
         if grad_config is not None and not isinstance(
             grad_config, (RKSGradientConfig, UKSGradientConfig)

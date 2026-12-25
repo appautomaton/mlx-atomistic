@@ -30,6 +30,12 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._supplied_results import (
+    validate_nondegenerate_root,
+    validate_reference_result,
+    validate_supplied_root,
+    validate_supplied_scf,
+)
 from mlx_atomistic.qc._validation import (
     validate_integrals_identity,
     validate_rhf_identity,
@@ -750,7 +756,6 @@ def _run_ri_cis_gradient_core(
     j2c_scf_sym = _symmetrize_matrix(compute_eri_2c_matrix(scf_aux))
     factor_scf = _factorize_metric_2c(j2c_scf_sym, lindep=lindep_val)
     eri_3c_scf_raw: np.ndarray | None = None
-    ints_work: RIIntegrals | None = None
 
     if integrals is None:
         eri_3c_scf_raw = compute_eri_3c_for_grad(
@@ -777,30 +782,29 @@ def _run_ri_cis_gradient_core(
         )
         if not factor_scf.has_dropped:
             eri_3c_scf_raw = None
-        if rhf_result is None or cis_result is None:
-            kinetic = compute_kinetic_matrix(orb_basis)
-            nuclear = compute_nuclear_matrix(
-                system.atomic_numbers, system.positions_bohr, orb_basis
-            )
-            if pc_field is not None and pc_field.n_charges > 0:
-                nuclear = nuclear + compute_point_charge_attraction(
-                    pc_field,
-                    orb_basis,
-                    backend=backend_req,
-                )
-            ints_work = _make_local_ri_integrals(
-                system,
+        kinetic = compute_kinetic_matrix(orb_basis)
+        nuclear = compute_nuclear_matrix(
+            system.atomic_numbers, system.positions_bohr, orb_basis
+        )
+        if pc_field is not None and pc_field.n_charges > 0:
+            nuclear = nuclear + compute_point_charge_attraction(
+                pc_field,
                 orb_basis,
-                scf_aux,
-                overlap=overlap_exact,
-                kinetic=kinetic,
-                nuclear=nuclear,
-                b_scf=b_scf,
-                nuclear_repulsion_energy=expected_e_nuc,
-                point_charges=pc_field,
-                eri_precision=actual_eri_precision,
-                eri_schwarz_tol=scf_schwarz_tol,
+                backend=backend_req,
             )
+        ints_work = _make_local_ri_integrals(
+            system,
+            orb_basis,
+            scf_aux,
+            overlap=overlap_exact,
+            kinetic=kinetic,
+            nuclear=nuclear,
+            b_scf=b_scf,
+            nuclear_repulsion_energy=expected_e_nuc,
+            point_charges=pc_field,
+            eri_precision=actual_eri_precision,
+            eri_schwarz_tol=scf_schwarz_tol,
+        )
     else:
         if integrals.n_ao != orb_basis.n_ao or integrals.n_electrons != system.n_electrons:
             msg = "integrals dimensions do not match system and basis"
@@ -853,7 +857,6 @@ def _run_ri_cis_gradient_core(
         ints_work = integrals
 
     if rhf_result is None:
-        assert ints_work is not None
         cfg = _DEFAULT_GRAD_RHF_CONFIG if rhf_config is None else rhf_config
         rhf = run_rhf(ints_work, config=cfg)
         if not rhf.converged:
@@ -908,10 +911,19 @@ def _run_ri_cis_gradient_core(
                 f"(min |eps_act - eps_frz| = {min_fa_gap:.3e} Ha)"
             )
             raise ValueError(msg)
+    if rhf_result is not None:
+        h_core = ints_work.kinetic + ints_work.nuclear
+        validate_supplied_scf(
+            rhf,
+            lambda density: h_core + _ri_jk_response(b_scf, density, backend="cpu"),
+            "rhf_result",
+            is_fp32=rhf.backend_used == "mlx_fp32",
+        )
 
     ref_amps_3d: np.ndarray | None = None
     ref_root0 = state_idx - 1
     if reference_amplitudes is not None:
+        validate_reference_result(reference_amplitudes, "reference_amplitudes")
         if reference_orbital_frame is not None:
             ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
             ref_n_virt = int(reference_orbital_frame[2].shape[1])
@@ -928,19 +940,11 @@ def _run_ri_cis_gradient_core(
 
     # Solve or validate CIS state, ensuring at least one upper neighbor root
     # when available so excited-state degeneracies fail closed cleanly.
-    if cis_result is None:
-        assert ints_work is not None
-        n_min_check = min(n_cis_dim, state_idx + 1)
-        ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
-        n_solve = (
-            min(n_cis_dim, max(state_idx + 2, ref_floor, 4))
-            if n_roots_val is None
-            else min(n_cis_dim, max(n_roots_val, n_min_check))
-        )
-        cis = run_ri_cis(
+    def _solve_roots(n_requested: int) -> CISResult:
+        solved = run_ri_cis(
             rhf,
             ints_work,
-            n_roots=n_solve,
+            n_roots=n_requested,
             spin_state=spin_norm,
             n_frozen=n_frz,
             basis=orb_basis,
@@ -948,12 +952,23 @@ def _run_ri_cis_gradient_core(
             max_iter=cis_max_it,
             backend=resolved_backend,
         )
-        if not cis.converged:
+        if not solved.converged:
             msg = (
-                f"RI-CIS failed to converge in {cis.iterations} iterations "
-                f"for state_index={state_idx}"
+                f"RI-CIS failed to converge in {solved.iterations} iterations "
+                f"for {n_requested} root(s)"
             )
             raise ValueError(msg)
+        return solved
+
+    if cis_result is None:
+        n_min_check = min(n_cis_dim, state_idx + 1)
+        ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
+        n_solve = (
+            min(n_cis_dim, max(state_idx + 2, ref_floor, 4))
+            if n_roots_val is None
+            else min(n_cis_dim, max(n_roots_val, n_min_check))
+        )
+        cis = _solve_roots(n_solve)
     else:
         if not isinstance(cis_result, CISResult):
             msg = f"cis_result must be a CISResult or None, got {type(cis_result).__name__}"
@@ -1026,34 +1041,54 @@ def _run_ri_cis_gradient_core(
         selected_state_idx = state_idx
 
     omega = float(cis.excitation_energies[root0])
-    n_avail = int(cis.excitation_energies.shape[0])
-    for other_idx in range(n_avail):
-        if other_idx == root0:
-            continue
-        gap = abs(float(cis.excitation_energies[other_idx]) - omega)
-        if gap <= _EXCITED_STATE_DEGENERACY_TOL:
-            msg = (
-                f"RI-CIS target state {selected_state_idx} is degenerate with "
-                f"state {other_idx + 1} "
-                f"(gap = {gap:.3e} Ha <= {_EXCITED_STATE_DEGENERACY_TOL:.1e} Ha)"
+    validate_nondegenerate_root(
+        cis.excitation_energies,
+        root0,
+        n_cis_dim,
+        "RI-CIS",
+        "cis_result",
+        tol=_EXCITED_STATE_DEGENERACY_TOL,
+        solve_energies=(
+            (lambda n_needed: _solve_roots(n_needed).excitation_energies)
+            if cis_result is None
+            else None
+        ),
+    )
+
+    if cis_result is not None:
+        eps_diff = eps_vir[None, :] - eps_act[:, None]
+
+        def _apply_cis(x_mat: np.ndarray) -> np.ndarray:
+            response = _build_cis_r_response_ao(
+                b_scf,
+                c_act @ x_mat @ c_vir.T,
+                delta_s=1.0 if spin_norm == "singlet" else 0.0,
             )
-            raise ValueError(msg)
+            return eps_diff * x_mat + c_act.T @ response @ c_vir
+
+        validate_supplied_root(
+            cis.amplitudes,
+            cis.excitation_energies,
+            root0,
+            _apply_cis,
+            eps_diff,
+            "cis_result",
+            # CISResult does not record its solver, so allow for a Metal FP32 one.
+            is_fp32=True,
+        )
+
     x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
     r_ao = np.ascontiguousarray(c_act @ x_amp @ c_vir.T, dtype=np.float64)
 
     # Transition dipole and oscillator strength for the target state.
-    if cis.transition_dipoles is not None and cis.oscillator_strengths is not None:
-        tdip = np.ascontiguousarray(phase_sign * cis.transition_dipoles[root0], dtype=np.float64)
-        osc = float(cis.oscillator_strengths[root0])
+    # Computed here because dipoles in a supplied result are not otherwise verified.
+    if spin_norm == "triplet":
+        tdip = np.zeros(3, dtype=np.float64)
     else:
-        if spin_norm == "triplet":
-            tdip = np.zeros(3, dtype=np.float64)
-            osc = 0.0
-        else:
-            dip_ao = compute_dipole_integrals(orb_basis)
-            tdip = math.sqrt(2.0) * (dip_ao.reshape(3, -1) @ r_ao.ravel())
-            osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
+        dip_ao = compute_dipole_integrals(orb_basis)
+        tdip = math.sqrt(2.0) * (dip_ao.reshape(3, -1) @ r_ao.ravel())
+    osc = (2.0 / 3.0) * omega * float(np.dot(tdip, tdip))
 
     # 1. Ground-state RI-RHF gradient component.
     d_hf = 2.0 * (c_occ @ c_occ.T)
@@ -1323,9 +1358,14 @@ def run_ri_cis_gradient(
         point_charges: Optional duck-typed MM point-charge field exposing
             ``.coords_bohr``, ``.charges``, and optional ``.include_nuc_mm``.
         rhf_result: Optional converged `RHFResult` matching ``system``,
-            ``basis``, ``aux_basis``, and ``point_charges``.
+            ``basis``, ``aux_basis``, and ``point_charges``. Its orbitals and
+            orbital energies must satisfy the Fock matrix rebuilt from them.
         cis_result: Optional converged `CISResult` matching ``spin_state`` and
-            ``n_frozen``.
+            ``n_frozen``, with orthonormal amplitudes, every root below the
+            selected one, and the next root above it unless none exists. A
+            root that mixes with a neighbor or is otherwise inaccurate is
+            rejected. A missing lower root is rejected when one trial vector
+            reveals it, which does not catch every case.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
@@ -1720,6 +1760,12 @@ class CISForceTerm:
             ):
                 msg = "initial_reference_rhf must be a converged RHFResult"
                 raise ValueError(msg)
+            validate_reference_result(
+                initial_reference_amplitudes,
+                "initial_reference_amplitudes",
+                scf_energy=float(initial_reference_rhf.total_energy),
+                scf_name="initial_reference_rhf",
+            )
 
             raw_ref_pos = _validate_real_numeric_positions(
                 initial_reference_positions, "initial_reference_positions"
