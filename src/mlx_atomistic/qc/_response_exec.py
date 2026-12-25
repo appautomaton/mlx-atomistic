@@ -1,18 +1,27 @@
-"""Scoped CPU float64 RI Coulomb and exchange linear-response helper."""
+"""Scoped CPU float64 and Metal FP32 RI Coulomb and exchange linear-response helpers."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal
 
+import mlx.core as mx
 import numpy as np
+
+from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 
 __all__ = [
     "RICPUResponseExecutor",
+    "RIMetalFP32ResponseExecutor",
     "ResponseTelemetry",
 ]
 
 _DEFAULT_RESPONSE_WORKSPACE_BYTES: int = 64 << 20
+_DEFAULT_METAL_RESPONSE_WORKSPACE_BYTES: int = 512 << 20
+_DEFAULT_METAL_SLAB_CAP_BYTES: int = 64 << 20
+_DEFAULT_METAL_CACHE_CAP_BYTES: int = 64 << 20
 
 
 def _require_positive_int(value: object, name: str) -> int:
@@ -98,7 +107,7 @@ def _validate_ao_perturbation(matrix_ao: object, n_ao: int, name: str) -> np.nda
 
 @dataclass(frozen=True)
 class ResponseTelemetry:
-    """Memory and slab-traversal counters for `RICPUResponseExecutor`."""
+    """Memory and slab-traversal counters for scoped RI response executors."""
 
     workspace_budget_bytes: int
     peak_live_bytes: int
@@ -115,6 +124,7 @@ class ResponseTelemetry:
     k_contractions: int
     klr_contractions: int
     allocated_channels: tuple[str, ...]
+    backend_used: Literal["cpu", "mlx_fp32"] = "cpu"
 
 
 class RICPUResponseExecutor:
@@ -249,6 +259,7 @@ class RICPUResponseExecutor:
             k_contractions=self._k_contractions,
             klr_contractions=self._klr_contractions,
             allocated_channels=tuple(self._allocated_channels),
+            backend_used="cpu",
         )
 
     def close(self) -> None:
@@ -518,5 +529,559 @@ class RICPUResponseExecutor:
         if symmetric and stage_ao is not None:
             np.copyto(stage_ao, out_ao.T)
             out_ao += stage_ao
+            out_ao *= 0.5
+        return out_ao
+
+
+class RIMetalFP32ResponseExecutor:
+    """Scoped Metal FP32 RI Coulomb and exchange executor for CPKS and TDA.
+
+    Uses exact IEEE-754 float32 Metal GEMM helpers to evaluate combined
+    ``c_j * J + c_k * K + c_klr * K_lr`` contractions in float64-accumulated
+    slabs inside ``workspace_budget_bytes``. Resident FP32 copies of ``b_scf``
+    and ``b_lr`` are uploaded lazily on first use of each channel, and tensors
+    that do not fit within the workspace budget stream slab-by-slab through one
+    reusable host staging buffer.
+    """
+
+    def __init__(
+        self,
+        b_scf: np.ndarray,
+        b_lr: np.ndarray | None = None,
+        *,
+        workspace_budget_bytes: int = _DEFAULT_METAL_RESPONSE_WORKSPACE_BYTES,
+        slab_cap_bytes: int = _DEFAULT_METAL_SLAB_CAP_BYTES,
+    ) -> None:
+        if not mx.metal.is_available():
+            msg = "RIMetalFP32ResponseExecutor requires an Apple Silicon Metal GPU"
+            raise RuntimeError(msg)
+
+        budget = _require_positive_int(workspace_budget_bytes, "workspace_budget_bytes")
+        slab_cap = _require_positive_int(slab_cap_bytes, "slab_cap_bytes")
+        scf_arr, n_aux, n_ao, _, scf_ao_sym = _inspect_ri_tensor(b_scf, "b_scf")
+
+        has_b_lr = b_lr is not None
+        if has_b_lr:
+            lr_arr, n_aux_lr, _, _, lr_ao_sym = _inspect_ri_tensor(
+                b_lr, "b_lr", expected_n_ao=n_ao
+            )
+        else:
+            lr_arr = None
+            n_aux_lr = 0
+            lr_ao_sym = True
+
+        ao_f32 = 4 * n_ao * n_ao
+        ao_f64 = 8 * n_ao * n_ao
+        mpp_pad_bytes = (2 * 4 * 64 * n_ao) if n_ao >= 64 else 0
+        fixed_bytes = 36 * n_ao * n_ao + mpp_pad_bytes
+
+        scf_fp32 = n_aux * ao_f32
+        scf_is_resident = (n_aux == 0) or (
+            2 * scf_fp32 + ao_f64 <= budget
+            and scf_fp32 + fixed_bytes + ((4 if n_aux_lr > 0 else 3) * ao_f32 + 8) <= budget
+        )
+        lr_fp32 = n_aux_lr * ao_f32
+        scf_res_bytes = scf_fp32 if scf_is_resident else 0
+        lr_is_resident = (
+            (not has_b_lr)
+            or (n_aux_lr == 0)
+            or (
+                scf_res_bytes + 2 * lr_fp32 + ao_f64 <= budget
+                and scf_res_bytes
+                + lr_fp32
+                + fixed_bytes
+                + ((3 if scf_is_resident else 4) * ao_f32 + (8 if n_aux > 0 else 0))
+                <= budget
+            )
+        )
+
+        if n_aux == 0 and n_aux_lr == 0:
+            if budget < ao_f64:
+                msg = (
+                    f"workspace_budget_bytes ({budget}) is below minimum output matrix size "
+                    f"({ao_f64} bytes) for n_ao={n_ao}"
+                )
+                raise ValueError(msg)
+            scf_slab_size = 0
+            lr_slab_size = 0
+            planned_active = ao_f64
+        else:
+            res_plan = scf_res_bytes + (lr_fp32 if (has_b_lr and lr_is_resident) else 0)
+            needs_stream = (n_aux > 0 and not scf_is_resident) or (
+                n_aux_lr > 0 and not lr_is_resident
+            )
+            per_p = (4 if needs_stream else 3) * ao_f32 + (8 if n_aux > 0 else 0)
+            min_req = res_plan + fixed_bytes + per_p
+            if budget < min_req:
+                msg = (
+                    f"workspace_budget_bytes ({budget}) is below minimum simultaneous working "
+                    f"set ({min_req} bytes) for n_ao={n_ao}"
+                )
+                raise ValueError(msg)
+            avail = min(slab_cap, budget - res_plan - fixed_bytes)
+            p_max = max(1, avail // per_p)
+            scf_slab_size = min(n_aux, p_max) if n_aux > 0 else 0
+            lr_slab_size = min(n_aux_lr, p_max) if n_aux_lr > 0 else 0
+            planned_active = res_plan + fixed_bytes + max(scf_slab_size, lr_slab_size) * per_p
+
+        self._n_ao = n_ao
+        self._n_aux = n_aux
+        self._n_aux_lr = n_aux_lr
+        self._has_b_lr = has_b_lr
+        self._scf_ao_sym = scf_ao_sym
+        self._lr_ao_sym = lr_ao_sym
+        self._scf_is_resident = scf_is_resident
+        self._lr_is_resident = lr_is_resident
+        self._b_scf: np.ndarray | None = scf_arr
+        self._b_lr: np.ndarray | None = lr_arr
+        self._b_scf_gpu: mx.array | None = None
+        self._b_lr_gpu: mx.array | None = None
+        self._workspace_budget_bytes = budget
+        self._scf_slab_size = scf_slab_size
+        self._lr_slab_size = lr_slab_size
+        self._max_slab_size = max(scf_slab_size, lr_slab_size)
+        self._mpp_pad_bytes = mpp_pad_bytes
+        self._closed = False
+
+        self._owned_persistent_bytes = 0
+        self._peak_live_bytes = 0
+        self._m_sym_buf: np.ndarray | None = None
+        self._m_f32_stage: np.ndarray | None = None
+        self._slab_f32_host: np.ndarray | None = None
+        self._allocated_channels: list[str] = []
+
+        self._repack_bytes = 0
+        self._action_count = 0
+        self._scf_slab_visits = 0
+        self._lr_slab_visits = 0
+        self._j_contractions = 0
+        self._k_contractions = 0
+        self._klr_contractions = 0
+
+        self._gemm_nn: Callable[[mx.array, mx.array], mx.array] = _gpu_gemm_fp32_nn
+        self._gemm_nt: Callable[[mx.array, mx.array], mx.array] = _gpu_gemm_fp32_nt
+
+        cache_cap = min(_DEFAULT_METAL_CACHE_CAP_BYTES, max(0, budget - planned_active))
+        self._prev_cache_limit: int | None = mx.set_cache_limit(cache_cap)
+
+    @property
+    def is_closed(self) -> bool:
+        """Return whether the executor has released its workspace."""
+
+        return self._closed
+
+    @property
+    def live_owned_bytes(self) -> int:
+        """Return bytes currently owned by resident tensors and reusable host scratch."""
+
+        return self._owned_persistent_bytes
+
+    @property
+    def telemetry(self) -> ResponseTelemetry:
+        """Return an immutable snapshot of memory and slab-traversal counters."""
+
+        return ResponseTelemetry(
+            workspace_budget_bytes=self._workspace_budget_bytes,
+            peak_live_bytes=self._peak_live_bytes,
+            live_owned_bytes=self._owned_persistent_bytes,
+            scf_is_resident=self._scf_is_resident,
+            lr_is_resident=self._lr_is_resident,
+            scf_slab_size=self._scf_slab_size,
+            lr_slab_size=self._lr_slab_size,
+            repack_bytes=self._repack_bytes,
+            action_count=self._action_count,
+            scf_slab_visits=self._scf_slab_visits,
+            lr_slab_visits=self._lr_slab_visits,
+            j_contractions=self._j_contractions,
+            k_contractions=self._k_contractions,
+            klr_contractions=self._klr_contractions,
+            allocated_channels=tuple(self._allocated_channels),
+            backend_used="mlx_fp32",
+        )
+
+    def close(self) -> None:
+        """Release all host and Metal references and restore the MLX cache limit."""
+
+        if self._closed:
+            return
+        prev_limit = self._prev_cache_limit
+        self._prev_cache_limit = None
+        try:
+            self._closed = True
+            self._b_scf = None
+            self._b_lr = None
+            self._b_scf_gpu = None
+            self._b_lr_gpu = None
+            self._m_sym_buf = None
+            self._m_f32_stage = None
+            self._slab_f32_host = None
+            self._owned_persistent_bytes = 0
+        finally:
+            if prev_limit is not None:
+                mx.set_cache_limit(prev_limit)
+
+    def __enter__(self) -> RIMetalFP32ResponseExecutor:
+        if self._closed:
+            msg = "cannot enter a closed RIMetalFP32ResponseExecutor"
+            raise RuntimeError(msg)
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
+
+    def _record_live(self, live_bytes: int) -> None:
+        if live_bytes > self._peak_live_bytes:
+            self._peak_live_bytes = live_bytes
+
+    def _alloc_host_owned(
+        self,
+        shape: int | tuple[int, ...],
+        dtype: np.dtype[np.floating],
+        *,
+        out_bytes: int,
+    ) -> np.ndarray:
+        n_elem = shape if isinstance(shape, int) else math.prod(shape)
+        add_bytes = int(dtype.itemsize) * int(n_elem)
+        projected = self._owned_persistent_bytes + add_bytes + out_bytes
+        if projected > self._workspace_budget_bytes:
+            msg = (
+                f"simultaneous response workspace ({projected} bytes) would exceed "
+                f"workspace_budget_bytes ({self._workspace_budget_bytes})"
+            )
+            raise ValueError(msg)
+        buf = np.empty(shape, dtype=dtype)
+        self._owned_persistent_bytes += int(buf.nbytes)
+        self._record_live(self._owned_persistent_bytes + out_bytes)
+        return buf
+
+    def _release_host_scratch(self) -> None:
+        for attr in ("_m_sym_buf", "_m_f32_stage", "_slab_f32_host"):
+            buf = getattr(self, attr)
+            if buf is not None:
+                self._owned_persistent_bytes -= int(buf.nbytes)
+                setattr(self, attr, None)
+
+    def _ensure_m_sym_buf(self, *, out_bytes: int) -> np.ndarray:
+        if self._m_sym_buf is None:
+            self._m_sym_buf = self._alloc_host_owned(
+                (self._n_ao, self._n_ao), np.dtype(np.float64), out_bytes=out_bytes
+            )
+        return self._m_sym_buf
+
+    def _ensure_m_f32_stage(self, *, out_bytes: int) -> np.ndarray:
+        if self._m_f32_stage is None:
+            self._m_f32_stage = self._alloc_host_owned(
+                (self._n_ao, self._n_ao), np.dtype(np.float32), out_bytes=out_bytes
+            )
+        return self._m_f32_stage
+
+    def _ensure_slab_f32_host(self, *, out_bytes: int) -> np.ndarray:
+        if self._slab_f32_host is None:
+            n_elems = max(1, self._max_slab_size) * self._n_ao * self._n_ao
+            self._slab_f32_host = self._alloc_host_owned(
+                n_elems, np.dtype(np.float32), out_bytes=out_bytes
+            )
+        return self._slab_f32_host
+
+    def _fill_m_sym(self, raw_m: np.ndarray, *, out_bytes: int) -> np.ndarray:
+        buf = self._ensure_m_sym_buf(out_bytes=out_bytes)
+        np.copyto(buf, raw_m, casting="unsafe")
+        buf += raw_m.T
+        buf *= 0.5
+        return buf
+
+    def _ensure_resident_gpu(self, *, is_lr: bool, out_bytes: int) -> mx.array:
+        existing = self._b_lr_gpu if is_lr else self._b_scf_gpu
+        if existing is not None:
+            return existing
+        src = self._b_lr if is_lr else self._b_scf
+        assert src is not None
+        n_aux = self._n_aux_lr if is_lr else self._n_aux
+        tensor_fp32_bytes = 4 * n_aux * self._n_ao * self._n_ao
+        if self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes > (
+            self._workspace_budget_bytes
+        ):
+            self._release_host_scratch()
+        if (
+            not is_lr
+            and self._b_lr_gpu is not None
+            and self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes
+            > self._workspace_budget_bytes
+        ):
+            lr_bytes = 4 * self._n_aux_lr * self._n_ao * self._n_ao
+            self._b_lr_gpu = None
+            self._owned_persistent_bytes -= lr_bytes
+        upload_peak = self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes
+        if upload_peak > self._workspace_budget_bytes:
+            msg = (
+                f"resident FP32 upload staging ({upload_peak} bytes) would exceed "
+                f"workspace_budget_bytes ({self._workspace_budget_bytes})"
+            )
+            raise ValueError(msg)
+        self._record_live(upload_peak)
+        tmp_f32 = np.ascontiguousarray(src, dtype=np.float32)
+        gpu_arr = mx.array(tmp_f32, dtype=mx.float32)
+        mx.eval(gpu_arr)
+        del tmp_f32
+        self._owned_persistent_bytes += tensor_fp32_bytes
+        self._repack_bytes += tensor_fp32_bytes
+        self._record_live(self._owned_persistent_bytes + out_bytes)
+        if is_lr:
+            self._b_lr_gpu = gpu_arr
+        else:
+            self._b_scf_gpu = gpu_arr
+        return gpu_arr
+
+    def _get_slab_gpu(self, *, is_lr: bool, p0: int, p1: int, out_bytes: int) -> mx.array:
+        resident = self._lr_is_resident if is_lr else self._scf_is_resident
+        if resident:
+            gpu_src = self._b_lr_gpu if is_lr else self._b_scf_gpu
+            assert gpu_src is not None
+            n_total = self._n_aux_lr if is_lr else self._n_aux
+            if p0 == 0 and p1 == n_total:
+                return gpu_src
+            return gpu_src[p0:p1]
+
+        src = self._b_lr if is_lr else self._b_scf
+        assert src is not None
+        bp = p1 - p0
+        n_ao = self._n_ao
+        host_buf = self._ensure_slab_f32_host(out_bytes=out_bytes)
+        stage_view = host_buf[: bp * n_ao * n_ao].reshape(bp, n_ao, n_ao)
+        np.copyto(stage_view, src[p0:p1], casting="unsafe")
+        b_blk = mx.array(stage_view, dtype=mx.float32)
+        mx.eval(b_blk)
+        self._repack_bytes += int(stage_view.nbytes)
+        return b_blk
+
+    def _contract_exchange_slab(
+        self,
+        b_blk: mx.array,
+        m_exch_gpu: mx.array,
+        scale: float,
+        out_ao: np.ndarray,
+        decode_buf: np.ndarray,
+        *,
+        symmetric: bool,
+        is_lr: bool,
+        base_live_bytes: int,
+    ) -> None:
+        bp = int(b_blk.shape[0])
+        n_ao = self._n_ao
+        ao_f32 = 4 * n_ao * n_ao
+        b_2d = mx.reshape(b_blk, (bp * n_ao, n_ao))
+        bm_2d = (
+            self._gemm_nt(b_2d, m_exch_gpu)
+            if symmetric
+            else self._gemm_nn(b_2d, m_exch_gpu)
+        )
+        bm_t = mx.reshape(
+            mx.contiguous(mx.transpose(mx.reshape(bm_2d, (bp, n_ao, n_ao)), (1, 0, 2))),
+            (n_ao, bp * n_ao),
+        )
+        mx.eval(bm_t)
+        self._record_live(base_live_bytes + 3 * bp * ao_f32 + self._mpp_pad_bytes)
+        del bm_2d
+        k_blk = self._gemm_nn(bm_t, b_2d)
+        mx.eval(k_blk)
+        self._record_live(base_live_bytes + 3 * bp * ao_f32 + 2 * ao_f32 + self._mpp_pad_bytes)
+        np.copyto(decode_buf, np.asarray(k_blk, dtype=np.float32), casting="unsafe")
+        del b_2d, bm_t, k_blk
+        decode_buf *= scale
+        out_ao += decode_buf
+        if is_lr:
+            self._klr_contractions += 1
+        else:
+            self._k_contractions += 1
+
+    def apply(
+        self,
+        matrix_ao: np.ndarray,
+        *,
+        symmetric: bool,
+        c_j: float = 0.0,
+        c_k: float = 0.0,
+        c_klr: float = 0.0,
+    ) -> np.ndarray:
+        """Accumulate ``c_j * J + c_k * K + c_klr * K_lr`` on Metal FP32.
+
+        When ``symmetric`` is ``True``, ``matrix_ao`` is symmetrized as
+        ``M = 0.5 * (matrix_ao + matrix_ao.T)`` for all terms and the float64
+        output is symmetrized. When ``symmetric`` is ``False``, Coulomb
+        contracts ``0.5 * (matrix_ao + matrix_ao.T)`` while full and long-range
+        exchange contract the nonsymmetric ``matrix_ao`` directly.
+        """
+
+        if self._closed:
+            msg = "cannot call apply() on a closed RIMetalFP32ResponseExecutor"
+            raise RuntimeError(msg)
+        if not isinstance(symmetric, bool):
+            msg = f"symmetric must be a bool, got {symmetric!r}"
+            raise ValueError(msg)
+        w_j = _require_finite_weight(c_j, "c_j")
+        w_k = _require_finite_weight(c_k, "c_k")
+        w_klr = _require_finite_weight(c_klr, "c_klr")
+        if w_klr != 0.0 and not self._has_b_lr:
+            msg = "c_klr is nonzero, pass b_lr to RIMetalFP32ResponseExecutor or set c_klr=0.0"
+            raise ValueError(msg)
+
+        raw_m = _validate_ao_perturbation(matrix_ao, self._n_ao, "matrix_ao")
+        n_ao = self._n_ao
+        n_ao2 = n_ao * n_ao
+        ao_f32 = 4 * n_ao2
+        out_bytes = 8 * n_ao2
+        if self._owned_persistent_bytes + out_bytes > self._workspace_budget_bytes:
+            msg = (
+                f"output allocation ({self._owned_persistent_bytes + out_bytes} bytes) "
+                f"exceeds workspace_budget_bytes ({self._workspace_budget_bytes})"
+            )
+            raise ValueError(msg)
+        out_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
+        self._record_live(self._owned_persistent_bytes + out_bytes)
+        self._action_count += 1
+
+        if (w_j == 0.0 and w_k == 0.0 and w_klr == 0.0) or not bool(np.any(raw_m)):
+            return out_ao
+
+        j_scale = 0.0
+        if symmetric or w_j != 0.0:
+            m_sym = self._fill_m_sym(raw_m, out_bytes=out_bytes)
+            j_scale = float(np.max(np.abs(m_sym)))
+
+        k_scale = 0.0
+        if w_k != 0.0 or w_klr != 0.0:
+            if symmetric:
+                k_scale = j_scale
+            elif raw_m.dtype in (np.float64, np.float32):
+                k_scale = float(np.max(np.abs(raw_m)))
+            else:
+                k_scale = float(np.max(np.abs(raw_m.astype(np.float64, copy=False))))
+
+        need_j = (w_j != 0.0) and (self._n_aux > 0) and (j_scale > 0.0)
+        need_k = (w_k != 0.0) and (self._n_aux > 0) and (k_scale > 0.0)
+        need_klr = (w_klr != 0.0) and (self._n_aux_lr > 0) and (k_scale > 0.0)
+        if not (need_j or need_k or need_klr):
+            return out_ao
+
+        if need_j and "coulomb" not in self._allocated_channels:
+            self._allocated_channels.append("coulomb")
+        if (need_k or need_klr) and "exchange" not in self._allocated_channels:
+            self._allocated_channels.append("exchange")
+
+        with mx.stream(mx.gpu):
+            if (need_j or need_k) and self._scf_is_resident:
+                self._ensure_resident_gpu(is_lr=False, out_bytes=out_bytes)
+            if need_klr and self._lr_is_resident:
+                self._ensure_resident_gpu(is_lr=True, out_bytes=out_bytes)
+
+            if (symmetric or need_j) and self._m_sym_buf is None:
+                self._fill_m_sym(raw_m, out_bytes=out_bytes)
+
+            decode_buf = self._ensure_m_sym_buf(out_bytes=out_bytes)
+            stage_f32 = self._ensure_m_f32_stage(out_bytes=out_bytes)
+
+            m_row_gpu: mx.array | None = None
+            m_exch_gpu: mx.array | None = None
+            m_gpu_bytes = 0
+
+            if need_k or need_klr:
+                if symmetric:
+                    decode_buf /= k_scale
+                    np.copyto(stage_f32, decode_buf, casting="unsafe")
+                    m_exch_gpu = mx.array(stage_f32, dtype=mx.float32)
+                    mx.eval(m_exch_gpu)
+                    m_gpu_bytes = ao_f32
+                    if need_j:
+                        m_row_gpu = mx.reshape(m_exch_gpu, (1, n_ao2))
+                        j_scale = k_scale
+                else:
+                    if need_j:
+                        decode_buf /= j_scale
+                        np.copyto(stage_f32, decode_buf, casting="unsafe")
+                        m_row_gpu = mx.reshape(mx.array(stage_f32, dtype=mx.float32), (1, n_ao2))
+                        mx.eval(m_row_gpu)
+                        m_gpu_bytes += ao_f32
+                    np.copyto(decode_buf, raw_m, casting="unsafe")
+                    decode_buf /= k_scale
+                    np.copyto(stage_f32, decode_buf, casting="unsafe")
+                    m_exch_gpu = mx.array(stage_f32, dtype=mx.float32)
+                    mx.eval(m_exch_gpu)
+                    m_gpu_bytes += ao_f32
+            elif need_j:
+                decode_buf /= j_scale
+                np.copyto(stage_f32, decode_buf, casting="unsafe")
+                m_row_gpu = mx.reshape(mx.array(stage_f32, dtype=mx.float32), (1, n_ao2))
+                mx.eval(m_row_gpu)
+                m_gpu_bytes = ao_f32
+
+            if need_j or need_k:
+                step = self._scf_slab_size
+                for p0 in range(0, self._n_aux, step):
+                    p1 = min(self._n_aux, p0 + step)
+                    bp = p1 - p0
+                    b_blk = self._get_slab_gpu(is_lr=False, p0=p0, p1=p1, out_bytes=out_bytes)
+                    self._scf_slab_visits += 1
+                    base_live = self._owned_persistent_bytes + out_bytes + m_gpu_bytes
+                    if need_j:
+                        assert m_row_gpu is not None
+                        b_flat = mx.reshape(b_blk, (bp, n_ao2))
+                        v_q = self._gemm_nt(b_flat, m_row_gpu)
+                        v_q_t = mx.contiguous(mx.transpose(v_q))
+                        j_blk = self._gemm_nn(v_q_t, b_flat)
+                        mx.eval(j_blk)
+                        self._record_live(base_live + bp * ao_f32 + 8 * bp + 2 * ao_f32)
+                        np.copyto(
+                            decode_buf,
+                            np.asarray(j_blk, dtype=np.float32).reshape(n_ao, n_ao),
+                            casting="unsafe",
+                        )
+                        del b_flat, v_q, v_q_t, j_blk
+                        if self._scf_ao_sym:
+                            decode_buf *= w_j * j_scale
+                            out_ao += decode_buf
+                        else:
+                            decode_buf *= 0.5 * w_j * j_scale
+                            out_ao += decode_buf
+                            out_ao += decode_buf.T
+                        self._j_contractions += 1
+                    if need_k:
+                        assert m_exch_gpu is not None
+                        self._contract_exchange_slab(
+                            b_blk,
+                            m_exch_gpu,
+                            w_k * k_scale,
+                            out_ao,
+                            decode_buf,
+                            symmetric=symmetric,
+                            is_lr=False,
+                            base_live_bytes=base_live,
+                        )
+                    del b_blk
+
+            if need_klr:
+                assert m_exch_gpu is not None
+                step_lr = self._lr_slab_size
+                for p0 in range(0, self._n_aux_lr, step_lr):
+                    p1 = min(self._n_aux_lr, p0 + step_lr)
+                    b_lr_blk = self._get_slab_gpu(is_lr=True, p0=p0, p1=p1, out_bytes=out_bytes)
+                    self._lr_slab_visits += 1
+                    base_live = self._owned_persistent_bytes + out_bytes + m_gpu_bytes
+                    self._contract_exchange_slab(
+                        b_lr_blk,
+                        m_exch_gpu,
+                        w_klr * k_scale,
+                        out_ao,
+                        decode_buf,
+                        symmetric=symmetric,
+                        is_lr=True,
+                        base_live_bytes=base_live,
+                    )
+                    del b_lr_blk
+
+            del m_row_gpu, m_exch_gpu
+
+        if symmetric:
+            np.copyto(decode_buf, out_ao.T)
+            out_ao += decode_buf
             out_ao *= 0.5
         return out_ao
