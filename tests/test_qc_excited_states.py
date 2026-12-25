@@ -1059,3 +1059,125 @@ def test_ri_cis_gradient_fails_closed_on_degenerate_tetrahedral_ch4():
     assert res.cphf_converged
     g_fd = _central_fd_cis_qm_gradient(ch4_dist, "sto-3g", state_index=1, spin_state="singlet")
     np.testing.assert_allclose(res.gradient, g_fd, rtol=0.0, atol=1e-7)
+
+
+def test_ri_cis_gradient_verifies_supplied_results() -> None:
+    """Verify supplied RHF and CIS results must be accurate for the current inputs."""
+
+    from dataclasses import replace
+
+    h2o = _sys_from_atoms(_H2O_ANGSTROM)
+    bas = load_basis(h2o, "sto-3g")
+    ints = build_ri_integrals(h2o, bas)
+    rhf = run_rhf(ints)
+    cis = run_ri_cis(rhf, ints, n_roots=4, basis=bas)
+
+    def gradient(rhf_result=rhf, cis_result=cis, state_index=2, **options):
+        return run_ri_cis_gradient(
+            h2o,
+            bas,
+            rhf_result=rhf_result,
+            cis_result=cis_result,
+            integrals=ints,
+            state_index=state_index,
+            backend="cpu",
+            **options,
+        )
+
+    # Default solver thresholds pass and agree with a fresh calculation.
+    fresh = run_ri_cis_gradient(h2o, bas, integrals=ints, state_index=2, backend="cpu")
+    accepted = gradient()
+    np.testing.assert_allclose(accepted.gradient, fresh.gradient, rtol=0.0, atol=1e-6)
+    np.testing.assert_allclose(
+        accepted.transition_dipole, cis.transition_dipoles[1], rtol=0.0, atol=1e-12
+    )
+    # Edited dipoles in a supplied result are not passed on.
+    edited = gradient(
+        cis_result=replace(
+            cis,
+            transition_dipoles=5.0 * cis.transition_dipoles,
+            oscillator_strengths=25.0 * cis.oscillator_strengths,
+        )
+    )
+    np.testing.assert_array_equal(edited.transition_dipole, accepted.transition_dipole)
+    assert edited.oscillator_strength == accepted.oscillator_strength
+
+    amps = cis.amplitudes
+    mixed = np.array(amps)
+    cos, sin = np.cos(0.01), np.sin(0.01)
+    mixed[1], mixed[2] = cos * amps[1] + sin * amps[2], cos * amps[2] - sin * amps[1]
+    without_lowest = replace(
+        cis,
+        **{
+            name: getattr(cis, name)[1:]
+            for name in (
+                "excitation_energies",
+                "excitation_energies_ev",
+                "wavelengths_nm",
+                "amplitudes",
+                "transition_dipoles",
+                "oscillator_strengths",
+                "excited_total_energies",
+            )
+        },
+    )
+    for bad_cis, pattern in (
+        (replace(cis, amplitudes=2.0 * amps), "orthonormal"),
+        (replace(cis, amplitudes=0.0 * amps), "orthonormal"),
+        (replace(cis, amplitudes=mixed), "not an accurate eigenpair"),
+        (
+            replace(cis, excitation_energies=cis.excitation_energies + 1e-3),
+            "not an accurate eigenpair",
+        ),
+        (without_lowest, "missing a root below"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            gradient(cis_result=bad_cis)
+
+    shifted = rhf.orbital_energies + 1e-3 * np.arange(rhf.n_mo)
+    with pytest.raises(ValueError, match="max Fock residual"):
+        gradient(rhf_result=replace(rhf, orbital_energies=shifted))
+    with pytest.raises(ValueError, match="non-degeneracy cannot be verified"):
+        gradient(state_index=1, reference_amplitudes=amps[3])
+    with pytest.raises(ValueError, match="reference_amplitudes must be a converged CISResult"):
+        gradient(reference_amplitudes=replace(cis, converged=False))
+    with pytest.raises(ValueError, match="initial_reference_amplitudes.ground_energy"):
+        CISForceTerm(
+            h2o.symbols,
+            "sto-3g",
+            unit="bohr",
+            track_state=True,
+            initial_reference_amplitudes=replace(cis, ground_energy=cis.ground_energy + 1e-3),
+            initial_reference_rhf=rhf,
+            initial_reference_positions=h2o.positions_bohr,
+        )
+
+
+@pytest.mark.gpu
+def test_ri_cis_gradient_accepts_metal_solver_result() -> None:
+    """Verify a CIS result from the Metal FP32 solver passes the supplied-result checks."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    ch2o = MolecularSystem.from_positions(
+        ("C", "O", "H", "H"),
+        [[0.02, -0.01, 0.0], [0.03, 0.04, 2.28], [0.05, 1.77, -1.10], [-0.04, -1.80, -1.06]],
+        unit="bohr",
+    )
+    bas = load_basis(ch2o, "def2-svp")
+    ints = build_ri_integrals(ch2o, bas)
+    rhf = run_rhf(ints)
+    for spin_state in ("singlet", "triplet"):
+        cis = run_ri_cis(rhf, ints, n_roots=4, spin_state=spin_state, basis=bas, backend="metal")
+        for state_index in (1, 3):
+            options = {
+                "spin_state": spin_state,
+                "state_index": state_index,
+                "integrals": ints,
+                "rhf_result": rhf,
+                "backend": "cpu",
+            }
+            supplied = run_ri_cis_gradient(ch2o, bas, cis_result=cis, **options)
+            fresh = run_ri_cis_gradient(ch2o, bas, **options)
+            np.testing.assert_allclose(supplied.gradient, fresh.gradient, rtol=0.0, atol=5e-5)

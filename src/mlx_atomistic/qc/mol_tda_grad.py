@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -31,6 +31,12 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_kinetic_matrix,
     compute_nuclear_matrix,
     compute_overlap_matrix,
+)
+from mlx_atomistic.qc._supplied_results import (
+    validate_reference_result,
+    validate_supplied_root,
+    validate_supplied_scf,
+    validate_upper_root_available,
 )
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import validate_integrals_identity
@@ -181,18 +187,6 @@ _GXC_REL_STEP: float = 2e-3
 # Smallest relative perturbation given a stencil. The hyperkernel is quadratic in the
 # perturbation, so skipped points contribute below 1e-300, and 24 * h**2 stays finite.
 _GXC_MIN_REL_SCALE: float = 1e-150
-_AMPLITUDE_ORTHONORMALITY_TOL: float = 1e-6
-# Limits for supplied results, as (float64, FP32) pairs in Hartree or radians. They sit well
-# above converged solver output. An edit just inside a limit can still change forces by a few
-# 1e-5 Hartree/bohr.
-_SUPPLIED_DENSITY_TOL: float = 1e-8
-_SUPPLIED_FOCK_TOL: tuple[float, float] = (3e-5, 1e-4)
-_SUPPLIED_TDA_ENERGY_TOL: tuple[float, float] = (1e-6, 5e-5)
-_SUPPLIED_TDA_MIXING_TOL: tuple[float, float] = (1e-5, 3e-4)
-_SUPPLIED_TDA_RESIDUAL_RANGE: tuple[tuple[float, float], tuple[float, float]] = (
-    (1e-6, 1e-4),
-    (1e-4, 1e-3),
-)
 _FP32_CPKS_TOL_FLOOR: float = 1e-5
 _GMRES_RESTART: int = 20
 _GRID_LEVEL_INT_MAP: dict[int, GridLevel] = {
@@ -1834,8 +1828,8 @@ def _build_tda_r_2e_densities(
     return gamma_3c, gamma_2c
 
 
-def _validate_supplied_rks_fock(
-    rks: RKSResult,
+def _build_rks_fock(
+    density: np.ndarray,
     integrals: RIIntegrals,
     basis: BasisSet,
     grid: MolecularGrid,
@@ -1845,25 +1839,9 @@ def _validate_supplied_rks_fock(
     *,
     ao_cache: GridAOCache | None,
     density_floor: float,
-) -> None:
-    """Require a supplied `RKSResult` to be self-consistent on the current inputs.
+) -> np.ndarray:
+    """Build the float64 closed-shell KS Fock matrix for ``density`` on CPU."""
 
-    Rebuilds the float64 Fock matrix from the occupied orbitals and compares it with
-    the stored Fock matrix, orbitals, and orbital energies. This detects results
-    from another quadrature or functional definition, which can share the grid
-    label, the point count, and the functional name.
-    """
-
-    c_mo = rks.mo_coefficients
-    c_occ = c_mo[:, : rks.n_occ]
-    density = np.ascontiguousarray(2.0 * (c_occ @ c_occ.T), dtype=np.float64)
-    density_err = float(np.max(np.abs(density - rks.density_matrix)))
-    if not density_err <= _SUPPLIED_DENSITY_TOL:
-        msg = (
-            "rks_result.density_matrix does not match its occupied orbitals "
-            f"(max error {density_err:.3e})"
-        )
-        raise ValueError(msg)
     fock = integrals.kinetic + integrals.nuclear
     fock = fock + _ks_fock_response_ao(
         b_scf,
@@ -1884,91 +1862,7 @@ def _validate_supplied_rks_fock(
             density_floor=density_floor,
         )
         fock = fock + v_xc
-    fock_mo = c_mo.T @ fock @ c_mo
-    residual = max(
-        float(np.max(np.abs(fock_mo - np.diag(rks.orbital_energies)))),
-        float(np.max(np.abs(fock - rks.fock_matrix))),
-    )
-    is_fp32 = "mlx_fp32" in (rks.backend_used, rks.grid_backend_used)
-    tol = _SUPPLIED_FOCK_TOL[is_fp32]
-    if not residual <= tol:
-        msg = (
-            "rks_result orbitals, orbital energies, or Fock matrix are inconsistent with the "
-            f"current grid, functional, or integrals (max Fock residual {residual:.3e} Ha > "
-            f"{tol:.1e} Ha). Rerun the SCF on these inputs, with tighter thresholds if it was "
-            "loosely converged"
-        )
-        raise ValueError(msg)
-
-
-def _validate_supplied_tda_root(
-    tda: TDDFTResult,
-    root0: int,
-    apply_tda: Callable[[np.ndarray], np.ndarray],
-    eps_diff: np.ndarray,
-) -> None:
-    """Require the selected root of a supplied `TDDFTResult` to be an accurate eigenpair.
-
-    A plain residual limit is not enough, because a residual ``r`` can hide a
-    rotation of about ``r / gap`` into a nearby root. Projecting the residual onto
-    the other supplied roots gives each rotation angle directly. Solver output has
-    none at any tolerance, since its roots come from one subspace diagonalization.
-    """
-
-    amps = tda.amplitudes
-    energies = tda.excitation_energies
-    n_roots = int(energies.shape[0])
-    if amps.shape != (n_roots, *eps_diff.shape):
-        expected = (n_roots, *eps_diff.shape)
-        msg = f"tda_result.amplitudes must have shape {expected}, got {amps.shape}"
-        raise ValueError(msg)
-    vecs = amps.reshape(n_roots, -1)
-    ortho_err = float(np.max(np.abs(vecs @ vecs.T - np.eye(n_roots))))
-    if not ortho_err <= _AMPLITUDE_ORTHONORMALITY_TOL:
-        msg = f"tda_result.amplitudes must be orthonormal (max error {ortho_err:.3e})"
-        raise ValueError(msg)
-
-    is_fp32 = "mlx_fp32" in (tda.backend_used, tda.grid_backend_used)
-    omega = float(energies[root0])
-    residual = apply_tda(amps[root0]).ravel() - omega * vecs[root0]
-    overlaps = vecs @ residual
-    others = np.arange(n_roots) != root0
-    gaps = np.abs(energies[others] - omega)
-    energy_err = abs(float(overlaps[root0]))
-    mixing = float(np.max(np.abs(overlaps[others]) / gaps, initial=0.0))
-    outside = float(np.linalg.norm(residual - overlaps @ vecs))
-    # A root missing from the result lies at least this far away.
-    outer_gap = max(float(np.max(energies)) - omega, 0.0)
-    outside_tol = float(np.clip(1e-3 * outer_gap, *_SUPPLIED_TDA_RESIDUAL_RANGE[is_fp32]))
-    if not (
-        energy_err <= _SUPPLIED_TDA_ENERGY_TOL[is_fp32]
-        and mixing <= _SUPPLIED_TDA_MIXING_TOL[is_fp32]
-        and outside <= outside_tol
-    ):
-        msg = (
-            f"supplied tda_result root {root0 + 1} is not an accurate eigenpair for these inputs "
-            f"(energy error {energy_err:.3e} Ha, mixing with other roots {mixing:.3e} rad, "
-            f"remaining residual {outside:.3e} Ha). Omit tda_result or solve it with a tighter tol"
-        )
-        raise ValueError(msg)
-
-    # A trial vector orthogonal to every supplied root cannot have a Rayleigh quotient
-    # below the selected energy unless a lower root is missing.
-    remainder = 1.0 - np.sum(vecs * vecs, axis=0)
-    candidates = np.where(remainder > 0.5, eps_diff.ravel(), np.inf)
-    seed = int(np.argmin(candidates))
-    if not np.isfinite(candidates[seed]):
-        return
-    trial = -vecs.T @ vecs[:, seed]
-    trial[seed] += 1.0
-    trial /= float(np.linalg.norm(trial))
-    quotient = float(trial @ apply_tda(trial.reshape(eps_diff.shape)).ravel())
-    if quotient < omega - _SUPPLIED_TDA_ENERGY_TOL[is_fp32]:
-        msg = (
-            f"supplied tda_result is missing a root below root {root0 + 1} "
-            f"(found an energy at or below {quotient:.6f} Ha, selected {omega:.6f} Ha)"
-        )
-        raise ValueError(msg)
+    return fock
 
 
 def _validate_reference_tddft_identity(
@@ -1988,9 +1882,7 @@ def _validate_reference_tddft_identity(
     if reference.method != "tda":
         msg = f"{name} TDDFTResult must have method='tda', got {reference.method!r}"
         raise ValueError(msg)
-    if not reference.converged:
-        msg = f"{name} must be a converged TDDFTResult"
-        raise ValueError(msg)
+    validate_reference_result(reference, name)
     if reference.functional != spec.name:
         msg = (
             f"{name}.functional ({reference.functional!r}) does not match "
@@ -2360,16 +2252,21 @@ def _run_ri_tda_gradient_core(
     c_vir = np.ascontiguousarray(c_mo[:, n_occ:n_mo], dtype=np.float64)
 
     if rks_result is not None:
-        _validate_supplied_rks_fock(
+        validate_supplied_scf(
             rks,
-            ints_work,
-            orb_basis,
-            mol_grid,
-            spec,
-            b_scf,
-            b_lr,
-            ao_cache=ao_cache,
-            density_floor=eff_rks_cfg.density_floor,
+            lambda density: _build_rks_fock(
+                density,
+                ints_work,
+                orb_basis,
+                mol_grid,
+                spec,
+                b_scf,
+                b_lr,
+                ao_cache=ao_cache,
+                density_floor=eff_rks_cfg.density_floor,
+            ),
+            "rks_result",
+            is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used),
         )
 
     eps_frz = eps_mo[:n_frz]
@@ -2515,13 +2412,7 @@ def _run_ri_tda_gradient_core(
 
     omega = float(tda.excitation_energies[root0])
     n_avail = int(tda.excitation_energies.shape[0])
-    if n_avail < min(n_tda_dim, root0 + 2):
-        msg = (
-            f"tracked RI-TDA state {selected_state_idx} is the highest of {n_avail} available "
-            "root(s), so its non-degeneracy cannot be verified. Increase n_roots or supply a "
-            "tda_result with more roots"
-        )
-        raise ValueError(msg)
+    validate_upper_root_available(n_avail, n_tda_dim, root0, "RI-TDA", "tda_result")
     for other_idx in range(n_avail):
         if other_idx == root0:
             continue
@@ -2705,7 +2596,15 @@ def _run_ri_tda_gradient_core(
             )
             return eps_diff * x_mat + c_act.T @ response @ c_vir
 
-        _validate_supplied_tda_root(tda, root0, _apply_tda, eps_diff)
+        validate_supplied_root(
+            tda.amplitudes,
+            tda.excitation_energies,
+            root0,
+            _apply_tda,
+            eps_diff,
+            "tda_result",
+            is_fp32="mlx_fp32" in (tda.backend_used, tda.grid_backend_used),
+        )
 
     v_gxc = (
         build_gxc_contraction_rks(
@@ -3472,20 +3371,12 @@ class TDAForceTerm:
                     f"does not match functional ({spec.name!r})"
                 )
                 raise ValueError(msg)
-            if isinstance(initial_reference_amplitudes, TDDFTResult) and (
-                abs(
-                    initial_reference_amplitudes.ground_energy
-                    - float(initial_reference_rks.total_energy)
-                )
-                > 1e-10
-            ):
-                msg = (
-                    "initial_reference_amplitudes.ground_energy does not match "
-                    "initial_reference_rks.total_energy "
-                    f"({initial_reference_amplitudes.ground_energy:.12f} vs "
-                    f"{initial_reference_rks.total_energy:.12f})"
-                )
-                raise ValueError(msg)
+            validate_reference_result(
+                initial_reference_amplitudes,
+                "initial_reference_amplitudes",
+                scf_energy=float(initial_reference_rks.total_energy),
+                scf_name="initial_reference_rks",
+            )
 
             raw_ref_pos = _validate_real_numeric_positions(
                 initial_reference_positions, "initial_reference_positions"

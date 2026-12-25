@@ -1,0 +1,193 @@
+"""Checks that caller-supplied SCF and excited-state results fit the current inputs."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+
+_AMPLITUDE_ORTHONORMALITY_TOL: float = 1e-6
+# Limits for supplied results, as (float64, FP32) pairs in Hartree or radians. They sit well
+# above converged solver output. An edit just inside a limit can still change forces by a few
+# 1e-5 Hartree/bohr.
+_SUPPLIED_DENSITY_TOL: float = 1e-8
+_SUPPLIED_FOCK_TOL: tuple[float, float] = (3e-5, 1e-4)
+_SUPPLIED_ROOT_ENERGY_TOL: tuple[float, float] = (1e-6, 5e-5)
+_SUPPLIED_ROOT_MIXING_TOL: tuple[float, float] = (1e-5, 3e-4)
+_SUPPLIED_ROOT_RESIDUAL_RANGE: tuple[tuple[float, float], tuple[float, float]] = (
+    (1e-6, 1e-4),
+    (1e-4, 1e-3),
+)
+
+
+def validate_supplied_scf(
+    result: Any,
+    build_fock: Callable[[np.ndarray], np.ndarray],
+    name: str,
+    *,
+    is_fp32: bool,
+) -> None:
+    """Require a supplied closed-shell SCF result to be self-consistent on the current inputs.
+
+    ``build_fock`` maps an AO density to the float64 Fock matrix for the current
+    inputs. The matrix built from the occupied orbitals must reproduce the stored Fock
+    matrix, orbitals, and orbital energies. For KS results this also detects another
+    quadrature or functional definition behind the same grid label, point count, and
+    functional name.
+    """
+
+    c_mo = result.mo_coefficients
+    c_occ = c_mo[:, : result.n_occ]
+    density = np.ascontiguousarray(2.0 * (c_occ @ c_occ.T), dtype=np.float64)
+    density_err = float(np.max(np.abs(density - result.density_matrix)))
+    if not density_err <= _SUPPLIED_DENSITY_TOL:
+        msg = (
+            f"{name}.density_matrix does not match its occupied orbitals "
+            f"(max error {density_err:.3e})"
+        )
+        raise ValueError(msg)
+    fock = build_fock(density)
+    fock_mo = c_mo.T @ fock @ c_mo
+    residual = max(
+        float(np.max(np.abs(fock_mo - np.diag(result.orbital_energies)))),
+        float(np.max(np.abs(fock - result.fock_matrix))),
+    )
+    tol = _SUPPLIED_FOCK_TOL[is_fp32]
+    if not residual <= tol:
+        msg = (
+            f"{name} orbitals, orbital energies, or Fock matrix are inconsistent with the "
+            f"current inputs (max Fock residual {residual:.3e} Ha > {tol:.1e} Ha). Rerun the "
+            "SCF on these inputs, with tighter thresholds if it was loosely converged"
+        )
+        raise ValueError(msg)
+
+
+def validate_supplied_root(
+    amplitudes: np.ndarray,
+    energies: np.ndarray,
+    root0: int,
+    apply_operator: Callable[[np.ndarray], np.ndarray],
+    eps_diff: np.ndarray,
+    name: str,
+    *,
+    is_fp32: bool,
+) -> None:
+    """Require the selected root of a supplied singles result to be an accurate eigenpair.
+
+    A plain residual limit is not enough, because a residual ``r`` can hide a
+    rotation of about ``r / gap`` into a nearby root. Projecting the residual onto
+    the other supplied roots gives each rotation angle directly. Solver output has
+    none at any tolerance, since its roots come from one subspace diagonalization.
+
+    Args:
+        amplitudes: Singles amplitudes of shape ``(n_roots, n_occ_active, n_virt)``.
+        energies: Excitation energies in Hartree of shape ``(n_roots,)``.
+        root0: Zero-based index of the selected root.
+        apply_operator: Float64 product of the singles Hamiltonian with one amplitude
+            matrix.
+        eps_diff: Orbital energy differences of shape ``(n_occ_active, n_virt)``.
+        name: Argument name used in error messages.
+        is_fp32: Whether the result may come from an FP32 solver.
+
+    Raises:
+        ValueError: If the amplitudes are not orthonormal, the root is inaccurate, or a
+            lower root is found to be missing.
+    """
+
+    n_roots = int(energies.shape[0])
+    expected = (n_roots, *eps_diff.shape)
+    if amplitudes.shape != expected:
+        msg = f"{name}.amplitudes must have shape {expected}, got {amplitudes.shape}"
+        raise ValueError(msg)
+    vecs = amplitudes.reshape(n_roots, -1)
+    ortho_err = float(np.max(np.abs(vecs @ vecs.T - np.eye(n_roots))))
+    if not ortho_err <= _AMPLITUDE_ORTHONORMALITY_TOL:
+        msg = f"{name}.amplitudes must be orthonormal (max error {ortho_err:.3e})"
+        raise ValueError(msg)
+
+    omega = float(energies[root0])
+    residual = apply_operator(amplitudes[root0]).ravel() - omega * vecs[root0]
+    overlaps = vecs @ residual
+    others = np.arange(n_roots) != root0
+    # Callers reject degenerate roots separately, so the floor only avoids division by zero.
+    gaps = np.maximum(np.abs(energies[others] - omega), 1e-12)
+    energy_err = abs(float(overlaps[root0]))
+    mixing = float(np.max(np.abs(overlaps[others]) / gaps, initial=0.0))
+    outside = float(np.linalg.norm(residual - overlaps @ vecs))
+    # A root missing from the result lies at least this far away.
+    outer_gap = max(float(np.max(energies)) - omega, 0.0)
+    outside_tol = float(np.clip(1e-3 * outer_gap, *_SUPPLIED_ROOT_RESIDUAL_RANGE[is_fp32]))
+    if not (
+        energy_err <= _SUPPLIED_ROOT_ENERGY_TOL[is_fp32]
+        and mixing <= _SUPPLIED_ROOT_MIXING_TOL[is_fp32]
+        and outside <= outside_tol
+    ):
+        msg = (
+            f"supplied {name} root {root0 + 1} is not an accurate eigenpair for these inputs "
+            f"(energy error {energy_err:.3e} Ha, mixing with other roots {mixing:.3e} rad, "
+            f"remaining residual {outside:.3e} Ha). Omit {name} or solve it with a tighter tol"
+        )
+        raise ValueError(msg)
+
+    # A trial vector orthogonal to every supplied root cannot have a Rayleigh quotient
+    # below the selected energy unless a lower root is missing.
+    remainder = 1.0 - np.sum(vecs * vecs, axis=0)
+    candidates = np.where(remainder > 0.5, eps_diff.ravel(), np.inf)
+    seed = int(np.argmin(candidates))
+    if not np.isfinite(candidates[seed]):
+        return
+    trial = -vecs.T @ vecs[:, seed]
+    trial[seed] += 1.0
+    trial /= float(np.linalg.norm(trial))
+    quotient = float(trial @ apply_operator(trial.reshape(eps_diff.shape)).ravel())
+    if quotient < omega - _SUPPLIED_ROOT_ENERGY_TOL[is_fp32]:
+        msg = (
+            f"supplied {name} is missing a root below root {root0 + 1} "
+            f"(found an energy at or below {quotient:.6f} Ha, selected {omega:.6f} Ha)"
+        )
+        raise ValueError(msg)
+
+
+def validate_upper_root_available(
+    n_available: int,
+    n_dim: int,
+    root0: int,
+    method: str,
+    name: str,
+) -> None:
+    """Require a root above the tracked one, so its non-degeneracy can be checked."""
+
+    if n_available < min(n_dim, root0 + 2):
+        msg = (
+            f"tracked {method} state {root0 + 1} is the highest of {n_available} available "
+            "root(s), so its non-degeneracy cannot be verified. Increase n_roots or supply a "
+            f"{name} with more roots"
+        )
+        raise ValueError(msg)
+
+
+def validate_reference_result(
+    reference: Any,
+    name: str,
+    *,
+    scf_energy: float | None = None,
+    scf_name: str = "",
+) -> None:
+    """Require a state-tracking reference result to be converged and to match its SCF.
+
+    Plain amplitude arrays carry neither property and pass through.
+    """
+
+    if not getattr(reference, "converged", True):
+        msg = f"{name} must be a converged {type(reference).__name__}"
+        raise ValueError(msg)
+    ground_energy = getattr(reference, "ground_energy", None)
+    if scf_energy is None or ground_energy is None:
+        return
+    if not abs(float(ground_energy) - scf_energy) <= 1e-10:
+        msg = (
+            f"{name}.ground_energy does not match {scf_name}.total_energy "
+            f"({float(ground_energy):.12f} vs {scf_energy:.12f})"
+        )
+        raise ValueError(msg)

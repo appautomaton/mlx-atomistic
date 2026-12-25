@@ -563,9 +563,9 @@ def test_excited_grad_reuses_supplied_states_and_releases_raw_integrals(
     from mlx_atomistic.qc.integrals import build_ri_integrals
     from mlx_atomistic.qc.rhf import run_rhf
 
-    # 1. run_ri_cis_gradient skips dead 1e assembly when both rhf_result and cis_result
-    #    are supplied, matches full gradient, handles transition-dipole fallback, and
-    #    preserves dropped-eigenvalue auxiliary parity.
+    # 1. run_ri_cis_gradient accepts supplied rhf_result and cis_result without integrals,
+    #    matches the full gradient, fills in missing transition dipoles, and preserves
+    #    dropped-eigenvalue auxiliary parity.
     lih = _lih_system(1.60)
     orb = load_basis(lih, "sto-3g")
     ints = build_ri_integrals(lih, orb)
@@ -574,13 +574,6 @@ def test_excited_grad_reuses_supplied_states_and_releases_raw_integrals(
     g_full = run_ri_cis_gradient(
         lih, orb, state_index=1, integrals=ints, rhf_result=rhf, cis_result=cis
     )
-
-    one_e_calls = 0
-
-    def _fail_if_called(*args, **kwargs):
-        nonlocal one_e_calls
-        one_e_calls += 1
-        raise AssertionError("1e integral builder should be skipped when rhf and cis are supplied")
 
     density_kwargs: list[dict[str, object]] = []
     orig_densities = excited_grad_mod._build_cis_r_2e_densities
@@ -592,8 +585,6 @@ def test_excited_grad_reuses_supplied_states_and_releases_raw_integrals(
     cis_no_tdip = replace(cis, transition_dipoles=None, oscillator_strengths=None)
     with monkeypatch.context() as patch:
         patch.setattr(excited_grad_mod, "_build_cis_r_2e_densities", _spy_densities)
-        patch.setattr(excited_grad_mod, "compute_kinetic_matrix", _fail_if_called)
-        patch.setattr(excited_grad_mod, "compute_nuclear_matrix", _fail_if_called)
         g_fast = run_ri_cis_gradient(
             lih,
             orb,
@@ -601,7 +592,6 @@ def test_excited_grad_reuses_supplied_states_and_releases_raw_integrals(
             rhf_result=rhf,
             cis_result=cis_no_tdip,
         )
-    assert one_e_calls == 0
     # The raw three-center tensor is released, and densities accumulate in place.
     assert len(density_kwargs) == 1
     assert density_kwargs[0]["eri_3c_scf_raw"] is None
