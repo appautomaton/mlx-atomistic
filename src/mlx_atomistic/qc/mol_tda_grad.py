@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -32,6 +32,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._response_exec import RICPUResponseExecutor
 from mlx_atomistic.qc._supplied_results import (
     validate_nondegenerate_root,
     validate_reference_result,
@@ -153,7 +154,6 @@ from mlx_atomistic.qc.molecule import (
     MolecularSystem,
     _validate_real_numeric_positions,
 )
-from mlx_atomistic.qc.rhf import _build_exchange_half_from_density
 from mlx_atomistic.qc.state_tracking import (
     StateTrackingError,
     StateTrackingResult,
@@ -1377,15 +1377,11 @@ def _ri_j_action_ao(
         j_ao = j_flat.reshape(n_ao, n_ao)
         return np.ascontiguousarray(0.5 * (j_ao + j_ao.T), dtype=np.float64)
 
-    p_blk = max(1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
-    j_flat = np.zeros(n_ao * n_ao, dtype=np.float64)
-    for p0 in range(0, n_eff, p_blk):
-        p1 = min(n_eff, p0 + p_blk)
-        b_s = b_flat[p0:p1]
-        v_q = b_s @ m_flat
-        j_flat += v_q @ b_s
-    j_ao = j_flat.reshape(n_ao, n_ao)
-    return np.ascontiguousarray(0.5 * (j_ao + j_ao.T), dtype=np.float64)
+    with RICPUResponseExecutor(
+        b_tensor,
+        workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+    ) as cpu_exec:
+        return cpu_exec.apply(m_sym, symmetric=True, c_j=1.0)
 
 
 def _ri_k_action_ao(
@@ -1434,23 +1430,11 @@ def _ri_k_action_ao(
             k_ao = 0.5 * (k_ao + k_ao.T)
         return np.ascontiguousarray(k_ao, dtype=np.float64)
 
-    if symmetric_input:
-        m_sym = np.ascontiguousarray(0.5 * (m_ao + m_ao.T), dtype=np.float64)
-        k_half = _build_exchange_half_from_density(b_tensor, m_sym)
-        return np.ascontiguousarray(k_half + k_half.T, dtype=np.float64)
-
-    p_blk = max(1, min(n_eff, _GRAD_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
-    k_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
-    m_c = np.ascontiguousarray(m_ao, dtype=np.float64)
-    for p0 in range(0, n_eff, p_blk):
-        p1 = min(n_eff, p0 + p_blk)
-        bp = p1 - p0
-        b_blk = b_tensor[p0:p1]
-        br = np.matmul(b_blk, m_c)
-        k_ao += np.ascontiguousarray(br.transpose(1, 0, 2)).reshape(n_ao, bp * n_ao) @ (
-            b_blk.reshape(bp * n_ao, n_ao)
-        )
-    return np.ascontiguousarray(k_ao, dtype=np.float64)
+    with RICPUResponseExecutor(
+        b_tensor,
+        workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+    ) as cpu_exec:
+        return cpu_exec.apply(m_ao, symmetric=symmetric_input, c_k=1.0)
 
 
 def _ks_fock_response_ao(
@@ -1462,8 +1446,41 @@ def _ks_fock_response_ao(
     hf_exchange_alpha: float,
     lr_exchange_beta: float,
     backend: TDDFTBackend,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
 ) -> np.ndarray:
     """Compute closed-shell KS response ``J - 0.5 c_x K - 0.5 c_lr K_lr + f_xc``."""
+
+    if backend != "mlx_fp32":
+        has_lr = b_lr is not None and b_lr.shape[0] > 0
+        eff_klr = -0.5 * lr_exchange_beta if (lr_exchange_beta != 0.0 and has_lr) else 0.0
+        if cpu_ri_exec is not None:
+            g_ao = cpu_ri_exec.apply(
+                m_ao,
+                symmetric=True,
+                c_j=1.0,
+                c_k=-0.5 * hf_exchange_alpha,
+                c_klr=eff_klr,
+            )
+        else:
+            with RICPUResponseExecutor(
+                b_scf,
+                b_lr if has_lr else None,
+                workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+            ) as local_exec:
+                g_ao = local_exec.apply(
+                    m_ao,
+                    symmetric=True,
+                    c_j=1.0,
+                    c_k=-0.5 * hf_exchange_alpha,
+                    c_klr=eff_klr,
+                )
+        if xc_singlet_kernel is not None:
+            v_xc = xc_singlet_kernel.contract(m_ao)
+            g_ao += v_xc
+            np.copyto(v_xc, g_ao.T)
+            g_ao += v_xc
+            g_ao *= 0.5
+        return g_ao
 
     m_sym = np.ascontiguousarray(0.5 * (m_ao + m_ao.T), dtype=np.float64)
     g_ao = _ri_j_action_ao(b_scf, m_sym, backend=backend)
@@ -1490,8 +1507,37 @@ def _build_tda_r_response_ao(
     hf_exchange_alpha: float,
     lr_exchange_beta: float,
     backend: TDDFTBackend,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
 ) -> np.ndarray:
     """Compute non-symmetric TDA response ``2 delta_s J - c_x K - c_lr K_lr + f_xc``."""
+
+    if backend != "mlx_fp32":
+        has_lr = b_lr is not None and b_lr.shape[0] > 0
+        eff_klr = -lr_exchange_beta if (lr_exchange_beta != 0.0 and has_lr) else 0.0
+        if cpu_ri_exec is not None:
+            h_r = cpu_ri_exec.apply(
+                r_ao,
+                symmetric=False,
+                c_j=2.0 * delta_s,
+                c_k=-hf_exchange_alpha,
+                c_klr=eff_klr,
+            )
+        else:
+            with RICPUResponseExecutor(
+                b_scf,
+                b_lr if has_lr else None,
+                workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+            ) as local_exec:
+                h_r = local_exec.apply(
+                    r_ao,
+                    symmetric=False,
+                    c_j=2.0 * delta_s,
+                    c_k=-hf_exchange_alpha,
+                    c_klr=eff_klr,
+                )
+        if xc_tda_kernel is not None:
+            h_r += xc_tda_kernel.contract(r_ao + r_ao.T)
+        return h_r
 
     n_ao = int(r_ao.shape[0])
     r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
@@ -1527,6 +1573,7 @@ def _solve_cpks_zvector(
     max_iter: int,
     backend: TDDFTBackend,
     use_fp32: bool,
+    cpu_ri_exec: RICPUResponseExecutor | None = None,
 ) -> tuple[np.ndarray, bool, int, float]:
     """Solve the closed-shell CPKS Z-vector equation via preconditioned CG with GMRES fallback.
 
@@ -1546,6 +1593,31 @@ def _solve_cpks_zvector(
     if rhs_norm <= eff_tol:
         return np.zeros_like(rhs), True, 0, rhs_norm
 
+    if backend != "mlx_fp32" and cpu_ri_exec is None:
+        has_lr = b_lr is not None and b_lr.shape[0] > 0
+        with RICPUResponseExecutor(
+            b_scf,
+            b_lr if has_lr else None,
+            workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+        ) as owned_exec:
+            return _solve_cpks_zvector(
+                b_scf,
+                b_lr,
+                xc_singlet_kernel,
+                c_occ,
+                c_vir,
+                eps_occ,
+                eps_vir,
+                lagrangian_vo,
+                hf_exchange_alpha=hf_exchange_alpha,
+                lr_exchange_beta=lr_exchange_beta,
+                tol=tol,
+                max_iter=max_iter,
+                backend=backend,
+                use_fp32=use_fp32,
+                cpu_ri_exec=owned_exec,
+            )
+
     inv_diag = 1.0 / eps_diff
 
     def matvec(z_mat: np.ndarray) -> np.ndarray:
@@ -1559,6 +1631,7 @@ def _solve_cpks_zvector(
             hf_exchange_alpha=hf_exchange_alpha,
             lr_exchange_beta=lr_exchange_beta,
             backend=backend,
+            cpu_ri_exec=cpu_ri_exec,
         )
         return eps_diff * z_mat + 2.0 * (c_vir.T @ g_ao @ c_occ)
 
@@ -2522,137 +2595,157 @@ def _run_ri_tda_gradient_core(
     r_ao = c_act @ x_amp @ c_vir.T
     r_sym = np.ascontiguousarray(0.5 * (r_ao + r_ao.T), dtype=np.float64)
     p_r_ao = np.ascontiguousarray(r_ao + r_ao.T, dtype=np.float64)
+    b_lr_resp = b_lr if (need_lr and b_lr is not None and b_lr.shape[0] > 0) else None
 
-    h_r = _build_tda_r_response_ao(
-        b_scf,
-        b_lr if need_lr else None,
-        xc_tda_kernel,
-        r_ao,
-        delta_s=delta_s,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        backend=resolved_backend,
-    )
-
-    if tda_result is not None:
-        # Check in float64 on CPU, so FP32 rounding of this run cannot reject a good result.
-        check_kernel = xc_tda_kernel
-        if resolved_grid_backend != "cpu":
-            check_kernel = _RKSGridKernel(
-                orb_basis,
-                mol_grid,
-                d_rks,
-                spec,
-                is_singlet=spin_norm == "singlet",
-                ao_cache=ao_cache,
-                grid_backend="cpu",
-                density_floor=eff_rks_cfg.density_floor,
+    with ExitStack() as resp_stack:
+        cpu_ri_exec = (
+            resp_stack.enter_context(
+                RICPUResponseExecutor(
+                    b_scf,
+                    b_lr_resp,
+                    workspace_budget_bytes=_GRAD_HOST_BUFFER_CAP_BYTES,
+                )
             )
-        eps_diff = eps_vir[None, :] - eps_act[:, None]
-
-        def _apply_tda(x_mat: np.ndarray) -> np.ndarray:
-            response = _build_tda_r_response_ao(
-                b_scf,
-                b_lr if need_lr else None,
-                check_kernel,
-                c_act @ x_mat @ c_vir.T,
-                delta_s=delta_s,
-                hf_exchange_alpha=spec.hf_exchange_alpha,
-                lr_exchange_beta=spec.lr_exchange_beta,
-                backend="cpu",
-            )
-            return eps_diff * x_mat + c_act.T @ response @ c_vir
-
-        validate_supplied_root(
-            tda.amplitudes,
-            tda.excitation_energies,
-            root0,
-            _apply_tda,
-            eps_diff,
-            "tda_result",
-            is_fp32="mlx_fp32" in (tda.backend_used, tda.grid_backend_used),
+            if (resolved_backend == "cpu" or tda_result is not None)
+            else None
         )
+        active_cpu_exec = cpu_ri_exec if resolved_backend == "cpu" else None
 
-    v_gxc = (
-        build_gxc_contraction_rks(
-            orb_basis,
-            mol_grid,
-            d_rks,
-            p_r_ao,
-            spec,
-            spin_state=spin_norm,
-            ao_cache=ao_cache,
-            grid_backend=resolved_grid_backend,
-            density_floor=eff_rks_cfg.density_floor,
-        )
-        if spec.has_dft_xc
-        else np.zeros((orb_basis.n_ao, orb_basis.n_ao), dtype=np.float64)
-    )
-
-    x_ao_act = 2.0 * (h_r @ c_vir @ x_amp.T)
-    y_ao_vir = 2.0 * (h_r.T @ c_act @ x_amp)
-
-    p_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
-    p_oo_act = -(x_amp @ x_amp.T)
-    p_vv = x_amp.T @ x_amp
-    p_mo[n_frz:n_occ, n_frz:n_occ] = 0.5 * (p_oo_act + p_oo_act.T)
-    p_mo[n_occ:n_mo, n_occ:n_mo] = 0.5 * (p_vv + p_vv.T)
-    if n_frz > 0:
-        c_frz = c_mo[:, :n_frz]
-        x_frz_act = c_frz.T @ x_ao_act
-        p_frz_act = x_frz_act / (2.0 * (eps_act[None, :] - eps_frz[:, None]))
-        p_mo[:n_frz, n_frz:n_occ] = p_frz_act
-        p_mo[n_frz:n_occ, :n_frz] = p_frz_act.T
-
-    p_unrel_ao = c_mo @ p_mo @ c_mo.T
-    p_unrel_ao = 0.5 * p_unrel_ao + 0.5 * p_unrel_ao.T
-
-    g_p_unrel = _ks_fock_response_ao(
-        b_scf,
-        b_lr if need_lr else None,
-        xc_singlet_kernel,
-        p_unrel_ao,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        backend=resolved_backend,
-    )
-    lag_vo = 4.0 * (c_vir.T @ (g_p_unrel + v_gxc) @ c_occ) - (c_occ.T @ y_ao_vir).T
-    lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
-
-    z_vo, cpks_converged, cpks_iters, cpks_res = _solve_cpks_zvector(
-        b_scf,
-        b_lr if need_lr else None,
-        xc_singlet_kernel,
-        c_occ,
-        c_vir,
-        eps_occ,
-        eps_vir,
-        lag_vo,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        tol=cpks_tol_val,
-        max_iter=cpks_max_it,
-        backend=resolved_backend,
-        use_fp32=use_fp32,
-    )
-
-    p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
-    p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
-    p_rel_ao = c_mo @ p_mo @ c_mo.T
-    p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
-
-    g_p_rel_tot = (
-        _ks_fock_response_ao(
+        h_r = _build_tda_r_response_ao(
             b_scf,
             b_lr if need_lr else None,
-            xc_singlet_kernel,
-            p_rel_ao,
+            xc_tda_kernel,
+            r_ao,
+            delta_s=delta_s,
             hf_exchange_alpha=spec.hf_exchange_alpha,
             lr_exchange_beta=spec.lr_exchange_beta,
             backend=resolved_backend,
+            cpu_ri_exec=active_cpu_exec,
         )
-        + v_gxc
-    )
+
+        if tda_result is not None:
+            # Check in float64 on CPU, so FP32 rounding of this run cannot reject a good result.
+            check_kernel = xc_tda_kernel
+            if resolved_grid_backend != "cpu":
+                check_kernel = _RKSGridKernel(
+                    orb_basis,
+                    mol_grid,
+                    d_rks,
+                    spec,
+                    is_singlet=spin_norm == "singlet",
+                    ao_cache=ao_cache,
+                    grid_backend="cpu",
+                    density_floor=eff_rks_cfg.density_floor,
+                )
+            eps_diff = eps_vir[None, :] - eps_act[:, None]
+
+            def _apply_tda(x_mat: np.ndarray) -> np.ndarray:
+                response = _build_tda_r_response_ao(
+                    b_scf,
+                    b_lr if need_lr else None,
+                    check_kernel,
+                    c_act @ x_mat @ c_vir.T,
+                    delta_s=delta_s,
+                    hf_exchange_alpha=spec.hf_exchange_alpha,
+                    lr_exchange_beta=spec.lr_exchange_beta,
+                    backend="cpu",
+                    cpu_ri_exec=cpu_ri_exec,
+                )
+                return eps_diff * x_mat + c_act.T @ response @ c_vir
+
+            validate_supplied_root(
+                tda.amplitudes,
+                tda.excitation_energies,
+                root0,
+                _apply_tda,
+                eps_diff,
+                "tda_result",
+                is_fp32="mlx_fp32" in (tda.backend_used, tda.grid_backend_used),
+            )
+
+        v_gxc = (
+            build_gxc_contraction_rks(
+                orb_basis,
+                mol_grid,
+                d_rks,
+                p_r_ao,
+                spec,
+                spin_state=spin_norm,
+                ao_cache=ao_cache,
+                grid_backend=resolved_grid_backend,
+                density_floor=eff_rks_cfg.density_floor,
+            )
+            if spec.has_dft_xc
+            else np.zeros((orb_basis.n_ao, orb_basis.n_ao), dtype=np.float64)
+        )
+
+        x_ao_act = 2.0 * (h_r @ c_vir @ x_amp.T)
+        y_ao_vir = 2.0 * (h_r.T @ c_act @ x_amp)
+
+        p_mo = np.zeros((n_mo, n_mo), dtype=np.float64)
+        p_oo_act = -(x_amp @ x_amp.T)
+        p_vv = x_amp.T @ x_amp
+        p_mo[n_frz:n_occ, n_frz:n_occ] = 0.5 * (p_oo_act + p_oo_act.T)
+        p_mo[n_occ:n_mo, n_occ:n_mo] = 0.5 * (p_vv + p_vv.T)
+        if n_frz > 0:
+            c_frz = c_mo[:, :n_frz]
+            x_frz_act = c_frz.T @ x_ao_act
+            p_frz_act = x_frz_act / (2.0 * (eps_act[None, :] - eps_frz[:, None]))
+            p_mo[:n_frz, n_frz:n_occ] = p_frz_act
+            p_mo[n_frz:n_occ, :n_frz] = p_frz_act.T
+
+        p_unrel_ao = c_mo @ p_mo @ c_mo.T
+        p_unrel_ao = 0.5 * p_unrel_ao + 0.5 * p_unrel_ao.T
+
+        g_p_unrel = _ks_fock_response_ao(
+            b_scf,
+            b_lr if need_lr else None,
+            xc_singlet_kernel,
+            p_unrel_ao,
+            hf_exchange_alpha=spec.hf_exchange_alpha,
+            lr_exchange_beta=spec.lr_exchange_beta,
+            backend=resolved_backend,
+            cpu_ri_exec=active_cpu_exec,
+        )
+        lag_vo = 4.0 * (c_vir.T @ (g_p_unrel + v_gxc) @ c_occ) - (c_occ.T @ y_ao_vir).T
+        lag_vo[:, n_frz:n_occ] += c_vir.T @ x_ao_act
+
+        z_vo, cpks_converged, cpks_iters, cpks_res = _solve_cpks_zvector(
+            b_scf,
+            b_lr if need_lr else None,
+            xc_singlet_kernel,
+            c_occ,
+            c_vir,
+            eps_occ,
+            eps_vir,
+            lag_vo,
+            hf_exchange_alpha=spec.hf_exchange_alpha,
+            lr_exchange_beta=spec.lr_exchange_beta,
+            tol=cpks_tol_val,
+            max_iter=cpks_max_it,
+            backend=resolved_backend,
+            use_fp32=use_fp32,
+            cpu_ri_exec=active_cpu_exec,
+        )
+
+        p_mo[n_occ:n_mo, :n_occ] = 0.5 * z_vo
+        p_mo[:n_occ, n_occ:n_mo] = 0.5 * z_vo.T
+        p_rel_ao = c_mo @ p_mo @ c_mo.T
+        p_rel_ao = 0.5 * p_rel_ao + 0.5 * p_rel_ao.T
+
+        g_p_rel_tot = (
+            _ks_fock_response_ao(
+                b_scf,
+                b_lr if need_lr else None,
+                xc_singlet_kernel,
+                p_rel_ao,
+                hf_exchange_alpha=spec.hf_exchange_alpha,
+                lr_exchange_beta=spec.lr_exchange_beta,
+                backend=resolved_backend,
+                cpu_ri_exec=active_cpu_exec,
+            )
+            + v_gxc
+        )
 
     a_tot = 2.0 * (eps_mo[:, None] * p_mo)
     a_tot[:, :n_occ] += 4.0 * (c_mo.T @ g_p_rel_tot @ c_occ)
