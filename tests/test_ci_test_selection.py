@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import subprocess
-from fnmatch import fnmatchcase
+import sys
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -34,6 +35,67 @@ def repo_tracked():
     return tracked
 
 
+@pytest.fixture(scope="module")
+def root_init_bytes() -> bytes:
+    return (ROOT / "src/mlx_atomistic/__init__.py").read_bytes()
+
+
+def _synthetic_tracked(
+    rule: sel.DomainRule,
+    init_bytes: bytes,
+    extra_tests: tuple[str, ...] = (),
+):
+    paths = (
+        *rule.allowlisted_modules,
+        *rule.required_crossing_tests,
+        *rule.reviewed_app_consumers,
+        *extra_tests,
+    )
+    modes = {path: "100644" for path in paths}
+
+    def _loader(req_paths):
+        out: dict[str, bytes] = {}
+        for path in dict.fromkeys(req_paths):
+            if path == "src/mlx_atomistic/__init__.py":
+                out[path] = init_bytes
+            elif path in modes:
+                out[path] = b"VALUE = 1\n"
+        return out
+
+    return modes, _loader
+
+
+def _is_expected_qc_test(path: str, crossing: frozenset[str]) -> bool:
+    if path in crossing:
+        return True
+    pure = PurePosixPath(path)
+    if pure.parent != PurePosixPath("tests"):
+        return False
+    name = pure.name
+    return any(
+        fnmatch.fnmatchcase(name, pattern)
+        for pattern in (
+            "test_qc_*.py",
+            "test_*mlmm*.py",
+            "test_*ozaki*.py",
+            "test_native_builder*.py",
+        )
+    )
+
+
+def _is_expected_periodic_dft_test(path: str, crossing: frozenset[str]) -> bool:
+    if path in crossing:
+        return True
+    pure = PurePosixPath(path)
+    if pure.parent != PurePosixPath("tests"):
+        return False
+    name = pure.name
+    return name in {"test_dft.py", "test_bomd.py"} or any(
+        fnmatch.fnmatchcase(name, pattern)
+        for pattern in ("test_dft_*.py", "test_mgo_*.py", "test_pbe_*.py", "test_bomd_*.py")
+    )
+
+
 def test_allowlisted_edits_and_new_qc_test_select_candidate_set(repo_tracked) -> None:
     modes, loader = repo_tracked
     modes_with_new = {**modes, "tests/test_qc_new_case.py": "100644"}
@@ -51,15 +113,294 @@ def test_allowlisted_edits_and_new_qc_test_select_candidate_set(repo_tracked) ->
     assert plan.reason == "eligible_qc_allowlist"
     assert "tests/test_qc_new_case.py" in plan.selected_tests
     assert sel.SELECTOR_CONTRACT_TEST in plan.selected_tests
-    # Every tracked file with one of these names must be selected once, however many there are.
-    names = ("test_qc_*.py", "test_*mlmm*.py", "test_*ozaki*.py", "test_native_builder*.py")
-    tests = [PurePosixPath(path) for path in modes_with_new]
-    expected = {
-        str(path)
-        for path in tests
-        if str(path.parent) == "tests" and any(fnmatchcase(path.name, name) for name in names)
-    }
-    assert plan.selected_tests == tuple(sorted(expected | sel.REQUIRED_CROSSING_TESTS))
+    assert tuple(sorted(plan.selected_tests)) == plan.selected_tests
+    qc_crossing = frozenset(
+        {
+            "tests/test_ci_test_selection.py",
+            "tests/test_covalent_mlmm.py",
+            "tests/test_mvenus_photophysics_pipeline.py",
+            "tests/test_native_builder.py",
+            "tests/test_ozaki_metal.py",
+            "tests/test_ozaki_precision.py",
+            "tests/test_paired_variants.py",
+            "tests/test_resp1_gates.py",
+            "tests/test_runtime_boundaries.py",
+            "tests/test_site_docs.py",
+            "tests/test_tensornet2_resp.py",
+            "tests/test_wave_e_gpu_residency.py",
+        }
+    )
+    expected = tuple(
+        sorted(
+            p
+            for p, mode in modes_with_new.items()
+            if mode == "100644" and _is_expected_qc_test(p, qc_crossing)
+        )
+    )
+    assert plan.selected_tests == expected
+    assert len(plan.selected_tests) >= 71
+
+
+def test_allowlisted_edits_and_new_periodic_dft_test_select_candidate_set(repo_tracked) -> None:
+    modes, loader = repo_tracked
+    modes_with_new = {**modes, "tests/test_dft_new_case.py": "100644"}
+    changes = sel.parse_raw_diff_z(
+        _raw_diff(
+            [
+                ("100644", "100644", "M", "src/mlx_atomistic/dft/periodic_scf.py"),
+                ("000000", "100644", "A", "tests/test_dft_new_case.py"),
+            ]
+        )
+    )
+    plan = sel.decide_selection(changes, modes_with_new, loader)
+    assert plan.proposed_scope == "narrow"
+    assert plan.actual_scope == "broad"
+    assert plan.reason == "eligible_periodic_dft_allowlist"
+    assert plan.affected_domains == ("periodic-dft-allowlist", "periodic-dft-tests")
+    assert "tests/test_dft_new_case.py" in plan.selected_tests
+    dft_crossing = frozenset(
+        {
+            "tests/test_ase_bridge.py",
+            "tests/test_benchmarks.py",
+            "tests/test_bomd.py",
+            "tests/test_ci_test_selection.py",
+            "tests/test_minimize.py",
+            "tests/test_real_mm_core.py",
+            "tests/test_runtime_boundaries.py",
+            "tests/test_site_docs.py",
+            "tests/test_wave_e_gpu_residency.py",
+            "tests/test_wave_f_handoff_residency.py",
+        }
+    )
+    for crossing_test in sorted(dft_crossing):
+        assert crossing_test in plan.selected_tests
+    assert tuple(sorted(plan.selected_tests)) == plan.selected_tests
+    expected = tuple(
+        sorted(
+            p
+            for p, mode in modes_with_new.items()
+            if mode == "100644" and _is_expected_periodic_dft_test(p, dft_crossing)
+        )
+    )
+    assert plan.selected_tests == expected
+    assert len(plan.selected_tests) >= 68
+
+
+@pytest.mark.parametrize(
+    ("entries", "expected_prefix"),
+    [
+        ([("100644", "100644", "M", "src/mlx_atomistic/dft/system.py")], "path_outside_allowlist"),
+        (
+            [("100644", "100644", "M", "src/mlx_atomistic/dft/_geometry_math.py")],
+            "path_outside_allowlist",
+        ),
+        ([("100644", "100644", "M", "src/mlx_atomistic/dft/fft.py")], "path_outside_allowlist"),
+        (
+            [("100644", "100644", "M", "src/mlx_atomistic/dft/__init__.py")],
+            "path_outside_allowlist",
+        ),
+        ([("100644", "100644", "M", "src/mlx_atomistic/bomd.py")], "path_outside_allowlist"),
+        (
+            [
+                ("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),
+                ("100644", "100644", "M", "src/mlx_atomistic/dft/periodic_scf.py"),
+            ],
+            "mixed_domain_changes:periodic_dft,qc",
+        ),
+        (
+            [("000000", "100644", "A", "src/mlx_atomistic/dft/periodic_scf.py")],
+            "disallowed_periodic_dft_module_change:",
+        ),
+        (
+            [("100644", "000000", "D", "src/mlx_atomistic/dft/periodic_scf.py")],
+            "disallowed_periodic_dft_module_change:",
+        ),
+        (
+            [("100644", "100755", "M", "src/mlx_atomistic/dft/periodic_scf.py")],
+            "disallowed_periodic_dft_module_change:",
+        ),
+        (
+            [("100644", "000000", "D", "tests/test_dft_periodic_scf.py")],
+            "disallowed_periodic_dft_test_change:",
+        ),
+        (
+            [("100644", "100644", "M", "src/mlx_atomistic/unknown_feature.py")],
+            "path_outside_allowlist",
+        ),
+        ([("100644", "100644", "M", "docs/dft-roadmap.md")], "path_outside_allowlist"),
+        ([("000000", "100644", "A", "unknown/path.txt")], "path_outside_allowlist"),
+    ],
+)
+def test_periodic_dft_broad_fallbacks_on_shared_mixed_disallowed_and_unknown_paths(
+    repo_tracked,
+    entries: list[tuple[str, str, str, str]],
+    expected_prefix: str,
+) -> None:
+    modes, loader = repo_tracked
+    extra = {p: nm for _, nm, st, p in entries if st != "D"}
+    plan = sel.decide_selection(
+        sel.parse_raw_diff_z(_raw_diff(entries)),
+        {**modes, **extra},
+        loader,
+    )
+    assert plan.proposed_scope == "broad"
+    assert plan.actual_scope == "broad"
+    assert plan.selected_tests == ()
+    assert plan.reason.startswith(expected_prefix), plan.reason
+
+
+def test_periodic_dft_missing_required_files_go_broad(repo_tracked) -> None:
+    modes, loader = repo_tracked
+    valid_change = (
+        sel.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/dft/periodic_scf.py"),
+    )
+
+    missing_cross = {k: v for k, v in modes.items() if k != "tests/test_ase_bridge.py"}
+    plan_cross = sel.decide_selection(valid_change, missing_cross, loader)
+    assert plan_cross.proposed_scope == "broad"
+    assert plan_cross.reason == "missing_required_crossing_test:tests/test_ase_bridge.py"
+
+    missing_app = {k: v for k, v in modes.items() if k != "src/mlx_atomistic/ase.py"}
+    plan_app = sel.decide_selection(valid_change, missing_app, loader)
+    assert plan_app.proposed_scope == "broad"
+    assert plan_app.reason == "consumer_drift:missing_reviewed_consumer:src/mlx_atomistic/ase.py"
+
+    bad_bench = {**modes, "src/mlx_atomistic/benchmarks/dft_silicon.py": "100755"}
+    plan_bench = sel.decide_selection(valid_change, bad_bench, loader)
+    assert plan_bench.proposed_scope == "broad"
+    assert (
+        plan_bench.reason
+        == "consumer_drift:non_regular_python_file:src/mlx_atomistic/benchmarks/dft_silicon.py"
+    )
+
+    symlink_bench = {**modes, "src/mlx_atomistic/benchmarks/dft_silicon.py": "120000"}
+    plan_symlink_bench = sel.decide_selection(valid_change, symlink_bench, loader)
+    assert plan_symlink_bench.proposed_scope == "broad"
+    assert (
+        plan_symlink_bench.reason
+        == "consumer_drift:non_regular_python_file:src/mlx_atomistic/benchmarks/dft_silicon.py"
+    )
+
+
+@pytest.mark.parametrize(
+    ("new_path", "snippet", "should_flag"),
+    [
+        (
+            "tests/test_unlisted_dft.py",
+            "from mlx_atomistic.dft.periodic_scf import run_periodic_scf\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_dft_reexport.py",
+            "from mlx_atomistic import run_periodic_scf\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_dft_attr.py",
+            "import mlx_atomistic as ma\nx = ma.run_periodic_scf\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_dft_getattr.py",
+            "import mlx_atomistic as ma\nx = getattr(ma, 'run_periodic_scf')\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_dft_rel_dyn.py",
+            "import importlib\nimportlib.import_module('.dft.periodic_scf', __package__)\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_dft_str.py",
+            "import sys\nm = sys.modules.get('mlx_atomistic.dft.periodic_scf')\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bomd_reexport.py",
+            "from mlx_atomistic import PeriodicDFTForceTerm\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bomd_direct.py",
+            "from mlx_atomistic.bomd import PeriodicDFTForceTerm\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_ase_dft.py",
+            "from mlx_atomistic import periodic_dft_system_from_ase\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bench_dft.py",
+            "from mlx_atomistic.benchmarks.dft_silicon import run_silicon_benchmark\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bench_from_pkg.py",
+            "from mlx_atomistic.benchmarks import dft_silicon\n",
+            True,
+        ),
+        (
+            "tests/test_unlisted_bomd_from_root.py",
+            "from mlx_atomistic import bomd\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_bomd_from.py",
+            "from . import bomd\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_root_bomd_attr.py",
+            "import mlx_atomistic as ma\nx = ma.bomd\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_root_bomd_getattr.py",
+            "import mlx_atomistic as ma\nx = getattr(ma, 'bomd')\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_bomd_dyn.py",
+            "import importlib\nimportlib.import_module('.bomd', __package__)\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_bench_dyn.py",
+            "import importlib\nimportlib.import_module('.benchmarks.dft_silicon', __package__)\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/dft_doc_only.py",
+            '"""Mentions mlx_atomistic.dft and PeriodicDFTForceTerm in prose."""\nx = 1\n',
+            False,
+        ),
+    ],
+)
+def test_periodic_dft_consumer_drift_guard_catches_new_consumers_and_ignores_docstrings(
+    root_init_bytes: bytes,
+    new_path: str,
+    snippet: str,
+    should_flag: bool,
+) -> None:
+    modes, loader = _synthetic_tracked(sel.PERIODIC_DFT_DOMAIN_RULE, root_init_bytes)
+    patched_modes = {**modes, new_path: "100644"}
+
+    def _patched_loader(paths):
+        data = loader(paths)
+        if new_path in paths:
+            data[new_path] = snippet.encode("utf-8")
+        return data
+
+    valid_change = (
+        sel.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/dft/periodic_scf.py"),
+    )
+    plan = sel.decide_selection(valid_change, patched_modes, _patched_loader)
+    if should_flag:
+        assert plan.proposed_scope == "broad"
+        assert plan.reason.startswith("consumer_drift:"), plan.reason
+    else:
+        assert plan.proposed_scope == "narrow", plan.reason
 
 
 @pytest.mark.parametrize(
@@ -173,12 +514,12 @@ def test_malformed_raw_diff_and_missing_required_files_go_broad(repo_tracked) ->
     ],
 )
 def test_consumer_drift_guard_catches_new_consumers_and_ignores_docstrings(
-    repo_tracked,
+    root_init_bytes: bytes,
     new_path: str,
     snippet: str,
     should_flag: bool,
 ) -> None:
-    modes, loader = repo_tracked
+    modes, loader = _synthetic_tracked(sel.QC_DOMAIN_RULE, root_init_bytes)
     patched_modes = {**modes, new_path: "100644"}
 
     def _patched_loader(paths):
@@ -290,6 +631,81 @@ def test_ci_merge_parent_verification_and_step_summary(tmp_path: Path) -> None:
     assert "MLX CPU cache status: `exact`" in summary_md
 
 
+def test_periodic_dft_ci_merge_parent_verification_and_missing_crossing_guard(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "dft_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.com")
+    _git(repo, "config", "user.name", "CI")
+
+    dft_crossing = sel.PERIODIC_DFT_DOMAIN_RULE.required_crossing_tests
+    for rel in (
+        *sel.ALLOWLISTED_PERIODIC_DFT_MODULES,
+        *(p for p in dft_crossing if p != "tests/test_ase_bridge.py"),
+        *sel.REVIEWED_PERIODIC_DFT_CONSUMERS,
+        "tests/test_dft_periodic_scf.py",
+    ):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if rel == "src/mlx_atomistic/__init__.py":
+            target.write_text(
+                '_EXPORTS = {"run_periodic_scf": ("mlx_atomistic.dft", "run_periodic_scf")}\n'
+            )
+        else:
+            target.write_text("VALUE = 1\n")
+
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base missing crossing test")
+    base_missing = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "pr-missing")
+    (repo / "src/mlx_atomistic/dft/periodic_scf.py").write_text("VALUE = 2\n")
+    _git(repo, "commit", "-am", "edit periodic_scf without crossing test")
+    head_missing = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "-m", "Merge PR missing", "pr-missing")
+    event_missing = tmp_path / "event_missing.json"
+    event_missing.write_text(
+        json.dumps({"pull_request": {"base": {"sha": base_missing}, "head": {"sha": head_missing}}})
+    )
+    missing_plan = sel.plan_from_ci_env(
+        repo,
+        env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_missing)},
+    )
+    assert missing_plan.proposed_scope == "broad"
+    assert missing_plan.reason == "missing_required_crossing_test:tests/test_ase_bridge.py"
+
+    # Once all required crossing tests exist on base, plan_from_ci_env proposes narrow.
+    (repo / "tests/test_ase_bridge.py").write_text("VALUE = 1\n")
+    _git(repo, "add", "tests/test_ase_bridge.py")
+    _git(repo, "commit", "-m", "restore crossing test")
+    base_ok = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "-b", "pr-ok")
+    (repo / "src/mlx_atomistic/dft/periodic_scf.py").write_text("VALUE = 3\n")
+    _git(repo, "commit", "-am", "edit periodic_scf")
+    head_ok = _git(repo, "rev-parse", "HEAD")
+
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--no-ff", "-m", "Merge PR ok", "pr-ok")
+    merge_ok = _git(repo, "rev-parse", "HEAD")
+    event_ok = tmp_path / "event_ok.json"
+    event_ok.write_text(
+        json.dumps({"pull_request": {"base": {"sha": base_ok}, "head": {"sha": head_ok}}})
+    )
+    ok_plan = sel.plan_from_ci_env(
+        repo,
+        env={"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_ok)},
+    )
+    assert ok_plan.proposed_scope == "narrow"
+    assert ok_plan.actual_scope == "broad"
+    assert ok_plan.reason == "eligible_periodic_dft_allowlist"
+    assert ok_plan.merge_sha == merge_ok
+
+
 def test_replay_pr163_pr164_and_recent_main_merges() -> None:
     if sel._rev_parse_hex(ROOT, "934cee8~20^{commit}") is None:
         pytest.skip("requires at least 20 commits of main history")
@@ -302,6 +718,17 @@ def test_replay_pr163_pr164_and_recent_main_merges() -> None:
     assert "tests/test_qc_tda_close_roots.py" in plan_164.selected_tests
     assert len(plan_164.selected_tests) == 69
 
+    if sel._rev_parse_hex(ROOT, "179beed^{commit}") is not None:
+        plan_166 = sel.plan_local_diff(ROOT, "0ce2907^1", "0ce2907")
+        assert plan_166.proposed_scope == "broad"
+        assert plan_166.reason == "path_outside_allowlist:M:src/mlx_atomistic/qc/_response_exec.py"
+
+        plan_167 = sel.plan_local_diff(ROOT, "179beed^1", "179beed")
+        assert plan_167.proposed_scope == "narrow", plan_167.reason
+        assert plan_167.reason == "eligible_qc_allowlist"
+        assert "tests/test_qc_xc_capabilities.py" in plan_167.selected_tests
+        assert "tests/test_qc_xc_components.py" in plan_167.selected_tests
+
     revs = _git(ROOT, "rev-list", "--first-parent", "-n", "20", "934cee8").splitlines()
     narrow_shas = [
         rev[:7]
@@ -309,6 +736,26 @@ def test_replay_pr163_pr164_and_recent_main_merges() -> None:
         if sel.plan_local_diff(ROOT, f"{rev}^1", rev).proposed_scope == "narrow"
     ]
     assert narrow_shas == ["934cee8", "41cd918", "54ca559", "de3df4c", "2e334a3"]
+
+
+def test_replay_periodic_dft_and_wave_f_commits() -> None:
+    required_revs = ("1c92075^1^{commit}", "6e2c224^1^{commit}", "5ea9bf6^1^{commit}")
+    if any(sel._rev_parse_hex(ROOT, rev) is None for rev in required_revs):
+        pytest.skip("requires Periodic DFT and Wave F commits in local history")
+
+    plan_1c = sel.plan_local_diff(ROOT, "1c92075^1", "1c92075")
+    assert plan_1c.proposed_scope == "narrow", plan_1c.reason
+    assert plan_1c.reason == "eligible_periodic_dft_allowlist"
+    assert "tests/test_dft_batching.py" in plan_1c.selected_tests
+    assert "tests/test_dft_incremental_davidson.py" in plan_1c.selected_tests
+
+    plan_6e = sel.plan_local_diff(ROOT, "6e2c224^1", "6e2c224")
+    assert plan_6e.proposed_scope == "narrow", plan_6e.reason
+    assert plan_6e.reason == "eligible_periodic_dft_allowlist"
+
+    plan_wave_f = sel.plan_local_diff(ROOT, "5ea9bf6^1", "5ea9bf6")
+    assert plan_wave_f.proposed_scope == "broad", plan_wave_f.reason
+    assert plan_wave_f.reason.startswith("path_outside_allowlist:")
 
 
 def _extract_fast_pytest_shell_block() -> str:
@@ -324,10 +771,14 @@ def _extract_fast_pytest_shell_block() -> str:
 
 
 def test_activation_modes_nul_outputs_and_workflow_shell_runner(
-    repo_tracked,
+    root_init_bytes: bytes,
     tmp_path: Path,
 ) -> None:
-    modes, loader = repo_tracked
+    modes, loader = _synthetic_tracked(
+        sel.QC_DOMAIN_RULE,
+        root_init_bytes,
+        ("tests/test_qc_mol_ks.py",),
+    )
     change = (sel.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),)
 
     enforce_pr = sel.decide_selection(
@@ -384,7 +835,7 @@ def test_activation_modes_nul_outputs_and_workflow_shell_runner(
     step_sum = tmp_path / "step_summary.md"
     uv_stub = bin_dir / "uv"
     uv_stub.write_text(
-        "#!/usr/bin/env python3\n"
+        f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "with open(os.environ['UV_CALLS_LOG'], 'a', encoding='utf-8') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"

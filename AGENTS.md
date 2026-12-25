@@ -79,6 +79,11 @@ managed tree under `.agents/worktrees/<name>` from the repository root:
     uv run --no-project scripts/worktree.py list
     uv run --no-project scripts/worktree.py remove feat-x
 
+For independent work, let `create` fetch and pin `origin/main`. Use `--base HEAD`
+only to build on the calling checkout, or `--base <SHA>` for a specific commit.
+The script's `--offline` flag uses a cached remote ref that may be stale.
+Creating a tree never fast-forwards the primary checkout.
+
 Keep the primary checkout on `main` and never switch branches inside a worktree
 that another session is using. Inside your assigned worktree, write only in that
 tree and its `results/` directory, and use its own `.venv` rather than creating

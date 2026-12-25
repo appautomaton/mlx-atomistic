@@ -483,6 +483,7 @@ def test_external_engine_imports_stay_in_documented_reference_scripts():
         Path("scripts/generate_pyscf_silicon_reference.py"),
         Path("scripts/generate_qc_basis_bundle.py"),
         Path("scripts/openmm_mlx_parity.py"),
+        Path("scripts/prepare_mvenus_q0_reference.py"),
         Path("scripts/prepare_openmm_dhfr_implicit.py"),
         Path("scripts/run_charged_pme_parity.py"),
         Path("scripts/run_openmm_mlx_npt_parity.py"),
@@ -918,6 +919,21 @@ def test_pull_request_test_selector_workflow_and_consumer_boundaries():
     )
     assert plan.proposed_scope == "narrow", plan.reason
     assert plan.consumer_drift == ()
+
+    dft_plan = select_ci_tests.decide_selection(
+        (
+            select_ci_tests.ChangedRecord(
+                "100644",
+                "100644",
+                "M",
+                "src/mlx_atomistic/dft/periodic_scf.py",
+            ),
+        ),
+        modes,
+        loader,
+    )
+    assert dft_plan.proposed_scope == "narrow", dft_plan.reason
+    assert dft_plan.consumer_drift == ()
 
 
 def test_pull_request_and_release_jobs_run_the_same_package_checks():

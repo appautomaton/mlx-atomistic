@@ -7,8 +7,8 @@ Usage (from primary checkout or any linked worktree):
     uv run --no-project scripts/worktree.py list
     uv run --no-project scripts/worktree.py remove NAME
 
-Resolves PRIMARY via Git so trees never nest, branches from the current committed
-HEAD (or --base), syncs a per-tree test .venv via `uv sync --locked`, symlinks
+Resolves PRIMARY via Git so trees never nest, branches from a freshly fetched
+origin/main by default, syncs a per-tree test .venv via `uv sync --locked`, symlinks
 shared `vendors/`, `results/models`, and `results/reference-inputs` (read-only
 by convention), keeps per-tree `results/` isolated inside the worktree, blocks
 removal of dirty or unarchived outputs, preserves branches unconditionally, and
@@ -229,6 +229,43 @@ def inspect_tree(wt_path: Path, meta: dict[str, Any] | None) -> tuple[list[str],
     return dirty, unexpected
 
 
+def _resolve_base(current: Path, base: str | None, *, offline: bool) -> tuple[str, str]:
+    """Pin the requested commit before creating any branch, checkout or metadata."""
+    ref = "HEAD" if base is None else base
+    source = ref
+    if base in (None, "origin/main", "refs/remotes/origin/main") and (
+        "origin" in _git(["remote"], current).stdout.splitlines()
+    ):
+        ref = "refs/remotes/origin/main"
+        source = "origin/main (offline, cached)" if offline else "origin/main (fetched)"
+        if not offline:
+            # Other worktrees share the remote-tracking ref. Never use their FETCH_HEAD.
+            fetch = _git(
+                [
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--no-write-fetch-head",
+                    "--refmap=",
+                    "origin",
+                    f"refs/heads/main:{ref}",
+                ],
+                current,
+                check=False,
+            )
+            if fetch.returncode:
+                raise WorktreeError(
+                    "Could not refresh origin/main. Check the remote or pass --base <commit> "
+                    f"to use a local revision.\n{fetch.stderr.strip()}"
+                )
+    resolved = _git(
+        ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], current, check=False
+    )
+    if resolved.returncode:
+        raise WorktreeError(f"Cannot resolve {source}. Fetch it first or pass --base <commit>.")
+    return source, resolved.stdout.strip()
+
+
 def create_worktree(
     name: str,
     *,
@@ -266,8 +303,7 @@ def create_worktree(
         if ref.lower() == branch_name.lower():
             raise WorktreeError(f"Branch {ref!r} already exists. Choose a different --branch.")
 
-    base_ref = base or "HEAD"
-    base_sha = _git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], current).stdout.strip()
+    base_source, base_sha = _resolve_base(current, base, offline=offline)
 
     wt_root = _safe_dir(primary, WORKTREES_REL, create=True)
     _safe_dir(primary, WORKTREES_REL / META_DIR, create=True)
@@ -315,6 +351,7 @@ def create_worktree(
         "path": str(target.resolve()),
         "branch": branch_name,
         "base_commit": base_sha,
+        "base_source": base_source,
         "vendors_target": vendors_target,
         "models_target": models_target,
         "reference_inputs_target": reference_inputs_target,
@@ -462,10 +499,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_create = sub.add_parser("create", help="Create a linked worktree, links, and test .venv.")
     p_create.add_argument("name", help="Lowercase worktree name under .agents/worktrees/.")
-    p_create.add_argument("--base", default=None, help="Committed base ref (default: HEAD).")
+    p_create.add_argument(
+        "--base", help="Start from this ref (default: fresh origin/main, or HEAD without origin)."
+    )
     p_create.add_argument("--branch", default=None, help="New branch name (default: feat/<name>).")
     p_create.add_argument("--no-sync", action="store_true", help="Skip `uv sync --locked`.")
-    p_create.add_argument("--offline", action="store_true", help="Pass --offline to `uv sync`.")
+    p_create.add_argument(
+        "--offline", action="store_true", help="Use cached origin/main and run uv sync offline."
+    )
 
     sub.add_parser("list", help="List primary checkout, managed worktrees, and other worktrees.")
     p_rm = sub.add_parser("remove", help="Remove a clean managed worktree (keeps Git branch).")
@@ -483,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
                 offline=args.offline,
             )
             print(f"Created: {res['path']}")
+            print(f"Base:    {res['base_source']}")
             print(f"Branch:  {res['branch']} (from {res['base_commit'][:7]})")
         elif args.cmd == "list":
             info = list_worktrees(repo=args.repo)
