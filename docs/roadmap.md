@@ -9,6 +9,10 @@ solvent and protein environment.
 
 ## Delivery and next steps
 
+Track [molecular QC architecture](#molecular-qc-architecture) separately
+from application milestones. Each new method needs its own numerical checks.
+An mVenus prediction tests only the methods and execution paths it uses.
+
 **The next mVenus milestone is to predict a decay rate at a held-out
 light intensity.** The runtime modules and a synthetic check of the
 measurement model are in place. Next, close the
@@ -190,8 +194,9 @@ crystal structure (`7PNN` `mVenus`) end to end.
 
 ### Wave C: Metal-Accelerated Quantum Chemistry and Excited-State Photophysics
 
-Wave C targets visible absorption and emission, dark-state kinetics and
-near-infrared modulation above 700 nm in mVenus and its variants.
+Wave C develops molecular solvers, gradients and photophysics for use
+across systems. The mVenus study targets visible absorption and emission,
+dark-state kinetics and near-infrared modulation above 700 nm.
 Treat anionic `CR2` and protonated `Glu221` as a starting model. Test that
 protonation choice and the role of the lowest triplet (T1) against independent
 observations.
@@ -227,6 +232,44 @@ observations.
    and photophysical rate/kinetics modeling (`einstein_radiative_rate`,
    `broadened_spectrum`, `marcus_jortner_isc_rate`, `solve_master_equation`,
    `compute_optical_modulation_curve`).
+
+#### Molecular QC architecture
+
+`project-derived` Keep the public solver entry points. Share numerical
+algorithms where the mathematics agrees. Each self-consistent field (SCF)
+solver retains its orbital constraints, occupation rules and Fock build.
+Keep molecule-specific choices in the application.
+
+1. **Preserve method and state identity.** Carry the full functional
+   specification, density floor, grid identity, basis, embedding, spin and
+   occupations from SCF into response and gradients. Test that reuse checks
+   distinguish two functionals with the same name but different coefficients
+   and two grids with the same point count but different weights. Check that
+   `run_uks` honors the molecule's spin when the caller omits the override.
+2. **Check the returned state.** Current work covers PBE convergence,
+   restricted open-shell Hartree–Fock (ROHF) stability and validation of
+   ground-state gradients. Rebuild the energy, density and unshifted orbital
+   gradient from the returned orbitals. Report stationarity, local stability
+   and state selection separately. Mark unchecked stability as unknown.
+   Preserve an explicitly targeted state. Check the residual and state
+   identity of both fresh and supplied excitation roots. Near degeneracy,
+   track the subspace and withhold a single-state force if the root remains
+   ambiguous.
+3. **Define the exchange-correlation (XC) interface before adding a new
+   family.** Each component declares its inputs, spin channels and supported
+   derivative orders. For example, a meta-GGA such as r²SCAN needs orbital
+   kinetic energy density as well as density and its gradient. Reject
+   unsupported combinations before allocating solver workspaces. Check
+   existing energies, potentials, response and gradients against independent
+   float64 references during migration. Keep exact exchange, dispersion and
+   [periodic integration](./dft-roadmap.md#architecture-rules) separate from
+   pointwise XC evaluation.
+4. **Reuse solver operations incrementally.** Share the trust-region step
+   while each method supplies its own symmetric Hessian action. Test
+   incremental Coulomb and exchange builds separately from nonlinear XC
+   updates. Budget all simultaneously live buffers. Follow the
+   [device plan](#device-placement), record the actual backend, precision
+   and fallback reason, and compare each optimized path with CPU float64.
 
 #### Parallel development for mVenus
 
