@@ -1221,7 +1221,7 @@ def test_rohf_minimizer_finishes_in_a_flat_valley() -> None:
 
     system = _make_system([("Ni", (0.0, 0.0, 0.0))], spin=2)
     ri = build_ri_integrals(system, "def2-svp", aux_basis="def2-svp-jkfit")
-    config = ROHFConfig(backend="cpu")
+    config = ROHFConfig(backend="cpu", max_iterations=200)
     rohf = run_rohf(ri, spin=2, config=config)
     assert rohf.converged
     for size in (0.1, 0.2, 0.3):
@@ -1443,7 +1443,7 @@ def test_rohf_mlx_fp32_metal_dispatch_and_cpu_parity() -> None:
     _assert_result_describes_one_state(rohf_gpu, ri_oh)
     assert rohf_gpu.s_squared == 0.75
     assert rohf_gpu.multiplicity == 2
-    # A run that stalls in FP32 uses all 30 DIIS iterations before the CPU finishes it.
+    # A run that stalls in FP32 uses all 60 DIIS iterations before the CPU finishes it.
     assert rohf_gpu.iterations < _rohf_mod._MAX_DIIS_ITERATIONS
 
 

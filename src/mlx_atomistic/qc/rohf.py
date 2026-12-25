@@ -58,7 +58,9 @@ _ADAPTIVE_RISE_TOL = 1e-8
 _ADAPTIVE_RESET_TOL = 1e-3
 _ADAPTIVE_DAMPING = 0.35
 _ADAPTIVE_LEVEL_SHIFT = 0.25
-_MAX_DIIS_ITERATIONS = 30
+# After 30 builds DIIS can still be far from any solution. The minimizer then went downhill
+# into a higher state for 13 of 798 metal complexes, among them Cu + CO, and for none at 60.
+_MAX_DIIS_ITERATIONS = 60
 _ORDER_TOL_HA = 1e-6
 _LOWER_STATE_TOL_HA = 1e-8
 _DEFAULT_ENERGY_TOL = 1e-10
@@ -131,11 +133,12 @@ class ROHFConfig:
     """Configuration for density-fitted restricted open-shell Hartree-Fock SCF.
 
     Attributes:
-        max_iterations: Maximum number of Fock builds. The first 30 belong to
-            the DIIS iterations, and ``diis_space``, ``damping`` and
-            ``level_shift`` apply only there. Any others are second-order
-            steps. The Hessian products inside a step are not counted, so this
-            number does not bound their cost.
+        max_iterations: Maximum number of Fock builds. At most 60 DIIS
+            iterations come first, and ``diis_space``, ``damping`` and
+            ``level_shift`` apply only there. The rest are second-order steps
+            and float64 checks of ``"mlx_fp32"`` states. The Hessian products
+            inside a step are not counted, so this number does not bound their
+            cost.
         energy_tol: Deprecated and ignored. Convergence depends on ``grad_tol``
             alone.
         density_tol: Deprecated and ignored, like ``energy_tol``.
@@ -912,7 +915,7 @@ def run_rohf(
     each SCF iteration, accelerates convergence with `PulayDIIS` on the exact
     orthonormalized orbital-gradient commutator, and applies adaptive damping
     and subspace level-shifting if the variational energy rises during SCF.
-    After 30 iterations without convergence, a second-order trust-region
+    After 60 iterations without convergence, a second-order trust-region
     minimizer continues from the lowest-energy orbitals seen. It also takes
     over when these iterations reach a stationary state above orbitals already
     seen. The minimizer runs on the CPU in float64 for every backend.
@@ -924,9 +927,9 @@ def run_rohf(
     If the DIIS iterations reach a stationary state whose levels overlap, the
     solver retries once. A state found by the second-order minimizer is not
     retried. For the retry, the solver saves the state and continues from the
-    orbitals sorted by level. It returns the saved state unless the retry finds
-    lower orbitals. There is no retry when ``initial_mo_coefficients`` are
-    already stationary.
+    orbitals sorted by level. It returns the saved state unless it has seen lower
+    orbitals, before or during the retry. There is no retry when
+    ``initial_mo_coefficients`` are already stationary.
 
     A converged result is a stationary point of the energy, with or without a
     retry. It can be a saddle point or a local minimum above the lowest state.
