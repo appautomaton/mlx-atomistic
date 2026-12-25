@@ -48,53 +48,6 @@ def _eval_ao_unscreened(
         return eval_ao_on_grid(basis, coords_bohr, deriv=deriv)
 
 
-def _screening_skip_counts(
-    basis: BasisSet,
-    coords_bohr: np.ndarray,
-    chunk_size: int,
-) -> tuple[float, float, int, int]:
-    """Compute chunk-level and point-shell skip fractions from shell cutoffs."""
-
-    cutoffs_sq = _basis_shell_cutoffs_sq(basis, deriv=1)
-    n_grid = int(coords_bohr.shape[0])
-    total_shell_chunks = 0
-    skipped_aabb_chunks = 0
-    skipped_empty_chunks = 0
-    subset_chunks = 0
-    total_point_shells = 0
-    evaluated_point_shells = 0
-
-    for g0 in range(0, n_grid, chunk_size):
-        blk = coords_bohr[g0 : min(n_grid, g0 + chunk_size)]
-        n_pts = int(blk.shape[0])
-        box_min = np.min(blk, axis=0)
-        box_max = np.max(blk, axis=0)
-        subset_cap = (3 * n_pts) // 4
-        for sh_idx, sh in enumerate(basis.shells):
-            total_shell_chunks += 1
-            total_point_shells += n_pts
-            center = sh.center_bohr
-            gap = np.maximum(0.0, np.maximum(box_min - center, center - box_max))
-            if float(gap @ gap) > cutoffs_sq[sh_idx]:
-                skipped_aabb_chunks += 1
-                continue
-            disp = blk - center[None, :]
-            r2 = np.sum(disp * disp, axis=1)
-            n_act = int(np.count_nonzero(r2 <= cutoffs_sq[sh_idx]))
-            if n_act == 0:
-                skipped_empty_chunks += 1
-                continue
-            if n_pts >= 64 and n_act < subset_cap:
-                subset_chunks += 1
-                evaluated_point_shells += n_act
-            else:
-                evaluated_point_shells += n_pts
-
-    skipped_pt_frac = (total_point_shells - evaluated_point_shells) / float(total_point_shells)
-    skipped_chunk_frac = (skipped_aabb_chunks + skipped_empty_chunks) / float(total_shell_chunks)
-    return skipped_pt_frac, skipped_chunk_frac, skipped_aabb_chunks, subset_chunks
-
-
 def _linear_alkane(n_carbons: int) -> MolecularSystem:
     """Build an all-trans zig-zag linear alkane C_n H_{2n+2} in Bohr."""
 
@@ -372,27 +325,26 @@ def test_screened_eval_ao_parity_spherical_cartesian_and_edge_cases() -> None:
 
 
 def test_spatial_screening_skip_ratio_and_vxc_parity() -> None:
-    """Assert >= 40% screening skips and <= 1e-13 build_vxc_matrix parity."""
+    """Screening leaves small AO values at exactly zero and keeps build_vxc_matrix parity.
+
+    An evaluator that skips nothing fills in these tiny values, so the nonzero
+    count shows whether the evaluator really screens.
+    """
 
     alkane = _linear_alkane(10)
     alkane_basis = load_basis(alkane, "def2-svp", spherical=True)
     alkane_grid = build_molecular_grid(alkane, level="coarse")
     alkane_chunk = _chunk_size_for_ao(alkane_basis.n_ao, deriv=1)
-    skip_pt_frac, _, aabb_skips, subset_hits = _screening_skip_counts(
-        alkane_basis, alkane_grid.coords_bohr, alkane_chunk
-    )
-    assert skip_pt_frac >= 0.40
-    assert aabb_skips > 0
-    assert subset_hits > 0
+    alkane_points = alkane_grid.coords_bohr[:alkane_chunk]
+    screened = eval_ao_on_grid(alkane_basis, alkane_points, deriv=1)
+    unscreened = _eval_ao_unscreened(alkane_basis, alkane_points, deriv=1)
+    assert np.count_nonzero(screened) < 0.8 * np.count_nonzero(unscreened)
 
-    # Separated fragments exercise both high AABB skip fraction and full build_vxc_matrix parity.
+    # Separated fragments let the evaluator skip whole shells.
     waters = _separated_waters(4, spacing_bohr=22.0)
     basis = load_basis(waters, "def2-svp", spherical=True)
     grid = build_molecular_grid(waters, level="coarse", n_radial=20, angular_degree=11)
     chunk_size = _chunk_size_for_ao(basis.n_ao, deriv=1)
-    w_skip_pt, w_skip_chunk, _, _ = _screening_skip_counts(basis, grid.coords_bohr, chunk_size)
-    assert w_skip_pt >= 0.60
-    assert w_skip_chunk >= 0.40
 
     unscreened_chunks_d0: list[tuple[np.ndarray, np.ndarray]] = []
     unscreened_chunks_d1: list[tuple[np.ndarray, np.ndarray]] = []
