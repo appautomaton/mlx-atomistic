@@ -10,6 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent, _supports_mpp_fp32
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 
 __all__ = [
@@ -22,6 +23,12 @@ _DEFAULT_RESPONSE_WORKSPACE_BYTES: int = 64 << 20
 _DEFAULT_METAL_RESPONSE_WORKSPACE_BYTES: int = 512 << 20
 _DEFAULT_METAL_SLAB_CAP_BYTES: int = 64 << 20
 _DEFAULT_METAL_CACHE_CAP_BYTES: int = 64 << 20
+# Allowance for Metal allocation rounding on the MPP exchange route. MLX rounds a buffer up to
+# a 16 KiB page and may reuse a cached buffer that is one page larger, so a buffer exceeds its
+# array by less than two pages. At most eight arrays are live in an exchange product: two
+# tensors or slabs, two AO matrices, two operand copies, the transposed product, and either the
+# raw product or the result. The ninth entry covers the kernel constants.
+_METAL_MPP_ROUNDING_BYTES: int = 9 * 2 * 16_384
 
 
 def _require_positive_int(value: object, name: str) -> int:
@@ -107,7 +114,11 @@ def _validate_ao_perturbation(matrix_ao: object, n_ao: int, name: str) -> np.nda
 
 @dataclass(frozen=True)
 class ResponseTelemetry:
-    """Memory and slab-traversal counters for scoped RI response executors."""
+    """Memory and slab-traversal counters for scoped RI response executors.
+
+    ``peak_live_bytes`` and ``live_owned_bytes`` add up array payloads. They are
+    not physical bounds, because allocators round buffers up.
+    """
 
     workspace_budget_bytes: int
     peak_live_bytes: int
@@ -533,6 +544,81 @@ class RICPUResponseExecutor:
         return out_ao
 
 
+def _exchange_uses_mpp(n_ao: int) -> bool:
+    """Return whether both exchange products of ``n_ao`` orbitals take the padded MPP kernel.
+
+    The hardware check reads the default device, so it runs under the GPU stream
+    that ``apply`` uses. A CPU default device would otherwise hide the route.
+    """
+
+    if n_ao < 64:
+        return False
+    with mx.stream(mx.gpu):
+        return _supports_mpp_fp32()
+
+
+def _exchange_slab_bytes(n_ao: int, bp: int, *, mpp: bool) -> int:
+    """Return peak FP32 bytes of one exchange slab beyond the fixed AO matrices.
+
+    The fixed set already holds the ``(n_ao, n_ao)`` result and its host copy.
+    A resident slab is a view, so its own bytes are a margin in this bound.
+    The MPP kernel pads by copying a whole operand, and it also copies a
+    transposed operand that needs no padding. The bound ignores the element
+    limit above which the GEMM helpers leave the MPP kernel, because that
+    fallback needs less memory.
+    """
+
+    rows = bp * n_ao
+    slab = 4 * rows * n_ao
+    if not mpp:
+        return 3 * slab
+    padded_rows = _fp32_padded_extent(rows)
+    padded_ao = _fp32_padded_extent(n_ao)
+    # B @ M: slab, padded slab, packed M, padded product, transposed product.
+    lhs_copy = 4 * padded_rows * n_ao if padded_rows != rows else 0
+    first = 2 * slab + lhs_copy + 4 * padded_ao * n_ao + 4 * padded_rows * padded_ao
+    # (B @ M).T @ B: slab, transposed product, padded copy of it, packed slab, padded result.
+    lhs_copy = 4 * padded_ao * rows if padded_ao != n_ao else 0
+    second = 2 * slab + lhs_copy + 4 * padded_ao * rows + 4 * (padded_ao**2 - n_ao**2)
+    return max(first, second)
+
+
+def _slab_workspace_bytes(
+    n_ao: int, n_aux: int, n_aux_lr: int, slab_size: int, *, streamed: bool, mpp: bool
+) -> int:
+    """Return peak bytes of slab passes that visit at most ``slab_size`` auxiliaries.
+
+    Tail slabs count on their own, because a short slab that needs padding can
+    exceed a longer slab that does not.
+    """
+
+    exchange = 0
+    for n_total in (n_aux, n_aux_lr):
+        if n_total > 0:
+            full = min(n_total, slab_size)
+            for bp in (full, n_total % full or full):
+                exchange = max(exchange, _exchange_slab_bytes(n_ao, bp, mpp=mpp))
+    host_stage = 4 * slab_size * n_ao * n_ao if streamed else 0
+    return exchange + host_stage + (8 * slab_size if n_aux > 0 else 0)
+
+
+def _largest_slab_size(
+    n_ao: int, n_aux: int, n_aux_lr: int, avail_bytes: int, *, streamed: bool, mpp: bool
+) -> int:
+    """Return the largest slab size whose passes fit ``avail_bytes``, or 1."""
+
+    # The unpadded cost per auxiliary bounds the search from above. The padded cost is not
+    # monotonic in the slab size, so the search steps down instead of bisecting.
+    per_aux = (4 if streamed else 3) * 4 * n_ao * n_ao + (8 if n_aux > 0 else 0)
+    size = min(max(n_aux, n_aux_lr), avail_bytes // per_aux)
+    while size > 1 and (
+        _slab_workspace_bytes(n_ao, n_aux, n_aux_lr, size, streamed=streamed, mpp=mpp)
+        > avail_bytes
+    ):
+        size -= 1
+    return max(1, size)
+
+
 class RIMetalFP32ResponseExecutor:
     """Scoped Metal FP32 RI Coulomb and exchange executor for CPKS and TDA.
 
@@ -542,6 +628,14 @@ class RIMetalFP32ResponseExecutor:
     and ``b_lr`` are uploaded lazily on first use of each channel, and tensors
     that do not fit within the workspace budget stream slab-by-slab through one
     reusable host staging buffer.
+
+    The budget covers the arrays that this executor allocates. From 64 orbitals
+    on the MPP kernel, the plan also reserves a fixed allowance for Metal
+    allocation rounding. Other routes count array payloads only. The budget
+    excludes the borrowed input tensors, Python objects, memory of other
+    operators, and the process-global MLX buffer cache. The executor lowers the
+    cache limit to the unplanned part of the budget, but MLX can hold one freed
+    buffer above that limit until its next allocation.
     """
 
     def __init__(
@@ -572,13 +666,17 @@ class RIMetalFP32ResponseExecutor:
 
         ao_f32 = 4 * n_ao * n_ao
         ao_f64 = 8 * n_ao * n_ao
-        mpp_pad_bytes = (2 * 4 * 64 * n_ao) if n_ao >= 64 else 0
-        fixed_bytes = 36 * n_ao * n_ao + mpp_pad_bytes
+        mpp = _exchange_uses_mpp(n_ao)
+        rounding_bytes = _METAL_MPP_ROUNDING_BYTES if mpp else 0
+        fixed_bytes = 36 * n_ao * n_ao + rounding_bytes
 
         scf_fp32 = n_aux * ao_f32
         scf_is_resident = (n_aux == 0) or (
-            2 * scf_fp32 + ao_f64 <= budget
-            and scf_fp32 + fixed_bytes + ((4 if n_aux_lr > 0 else 3) * ao_f32 + 8) <= budget
+            2 * scf_fp32 + ao_f64 + rounding_bytes <= budget
+            and scf_fp32
+            + fixed_bytes
+            + _slab_workspace_bytes(n_ao, n_aux, n_aux_lr, 1, streamed=n_aux_lr > 0, mpp=mpp)
+            <= budget
         )
         lr_fp32 = n_aux_lr * ao_f32
         scf_res_bytes = scf_fp32 if scf_is_resident else 0
@@ -586,11 +684,13 @@ class RIMetalFP32ResponseExecutor:
             (not has_b_lr)
             or (n_aux_lr == 0)
             or (
-                scf_res_bytes + 2 * lr_fp32 + ao_f64 <= budget
+                scf_res_bytes + 2 * lr_fp32 + ao_f64 + rounding_bytes <= budget
                 and scf_res_bytes
                 + lr_fp32
                 + fixed_bytes
-                + ((3 if scf_is_resident else 4) * ao_f32 + (8 if n_aux > 0 else 0))
+                + _slab_workspace_bytes(
+                    n_ao, n_aux, n_aux_lr, 1, streamed=not scf_is_resident, mpp=mpp
+                )
                 <= budget
             )
         )
@@ -610,8 +710,11 @@ class RIMetalFP32ResponseExecutor:
             needs_stream = (n_aux > 0 and not scf_is_resident) or (
                 n_aux_lr > 0 and not lr_is_resident
             )
-            per_p = (4 if needs_stream else 3) * ao_f32 + (8 if n_aux > 0 else 0)
-            min_req = res_plan + fixed_bytes + per_p
+            min_req = (
+                res_plan
+                + fixed_bytes
+                + _slab_workspace_bytes(n_ao, n_aux, n_aux_lr, 1, streamed=needs_stream, mpp=mpp)
+            )
             if budget < min_req:
                 msg = (
                     f"workspace_budget_bytes ({budget}) is below minimum simultaneous working "
@@ -619,10 +722,18 @@ class RIMetalFP32ResponseExecutor:
                 )
                 raise ValueError(msg)
             avail = min(slab_cap, budget - res_plan - fixed_bytes)
-            p_max = max(1, avail // per_p)
-            scf_slab_size = min(n_aux, p_max) if n_aux > 0 else 0
-            lr_slab_size = min(n_aux_lr, p_max) if n_aux_lr > 0 else 0
-            planned_active = res_plan + fixed_bytes + max(scf_slab_size, lr_slab_size) * per_p
+            p_max = _largest_slab_size(
+                n_ao, n_aux, n_aux_lr, avail, streamed=needs_stream, mpp=mpp
+            )
+            scf_slab_size = min(n_aux, p_max)
+            lr_slab_size = min(n_aux_lr, p_max)
+            planned_active = (
+                res_plan
+                + fixed_bytes
+                + _slab_workspace_bytes(
+                    n_ao, n_aux, n_aux_lr, p_max, streamed=needs_stream, mpp=mpp
+                )
+            )
 
         self._n_ao = n_ao
         self._n_aux = n_aux
@@ -640,7 +751,8 @@ class RIMetalFP32ResponseExecutor:
         self._scf_slab_size = scf_slab_size
         self._lr_slab_size = lr_slab_size
         self._max_slab_size = max(scf_slab_size, lr_slab_size)
-        self._mpp_pad_bytes = mpp_pad_bytes
+        self._exchange_mpp = mpp
+        self._rounding_bytes = rounding_bytes
         self._closed = False
 
         self._owned_persistent_bytes = 0
@@ -798,24 +910,23 @@ class RIMetalFP32ResponseExecutor:
         assert src is not None
         n_aux = self._n_aux_lr if is_lr else self._n_aux
         tensor_fp32_bytes = 4 * n_aux * self._n_ao * self._n_ao
-        if self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes > (
-            self._workspace_budget_bytes
-        ):
+        array_budget = self._workspace_budget_bytes - self._rounding_bytes
+        if self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes > array_budget:
             self._release_host_scratch()
         if (
             not is_lr
             and self._b_lr_gpu is not None
             and self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes
-            > self._workspace_budget_bytes
+            > array_budget
         ):
             lr_bytes = 4 * self._n_aux_lr * self._n_ao * self._n_ao
             self._b_lr_gpu = None
             self._owned_persistent_bytes -= lr_bytes
         upload_peak = self._owned_persistent_bytes + 2 * tensor_fp32_bytes + out_bytes
-        if upload_peak > self._workspace_budget_bytes:
+        if upload_peak > array_budget:
             msg = (
-                f"resident FP32 upload staging ({upload_peak} bytes) would exceed "
-                f"workspace_budget_bytes ({self._workspace_budget_bytes})"
+                f"resident FP32 upload staging ({upload_peak + self._rounding_bytes} bytes) "
+                f"would exceed workspace_budget_bytes ({self._workspace_budget_bytes})"
             )
             raise ValueError(msg)
         self._record_live(upload_peak)
@@ -854,6 +965,18 @@ class RIMetalFP32ResponseExecutor:
         self._repack_bytes += int(stage_view.nbytes)
         return b_blk
 
+    def _release_product_buffers(self) -> None:
+        """Wait until Metal has released the temporaries of a finished product.
+
+        ``mx.eval`` returns when the result is ready, which can be before the
+        command buffer drops its temporaries. The next product would then
+        allocate on top of them. Only the MPP route plans with exact copies, so
+        other routes skip the wait.
+        """
+
+        if self._exchange_mpp:
+            mx.synchronize(mx.default_stream(mx.gpu))
+
     def _contract_exchange_slab(
         self,
         b_blk: mx.array,
@@ -880,13 +1003,15 @@ class RIMetalFP32ResponseExecutor:
             (n_ao, bp * n_ao),
         )
         mx.eval(bm_t)
-        self._record_live(base_live_bytes + 3 * bp * ao_f32 + self._mpp_pad_bytes)
         del bm_2d
+        self._release_product_buffers()
         k_blk = self._gemm_nn(bm_t, b_2d)
         mx.eval(k_blk)
-        self._record_live(base_live_bytes + 3 * bp * ao_f32 + 2 * ao_f32 + self._mpp_pad_bytes)
+        slab_bytes = _exchange_slab_bytes(n_ao, bp, mpp=self._exchange_mpp)
+        self._record_live(base_live_bytes + slab_bytes + 2 * ao_f32)
         np.copyto(decode_buf, np.asarray(k_blk, dtype=np.float32), casting="unsafe")
         del b_2d, bm_t, k_blk
+        self._release_product_buffers()
         decode_buf *= scale
         out_ao += decode_buf
         if is_lr:
@@ -1036,6 +1161,7 @@ class RIMetalFP32ResponseExecutor:
                             casting="unsafe",
                         )
                         del b_flat, v_q, v_q_t, j_blk
+                        self._release_product_buffers()
                         if self._scf_ao_sym:
                             decode_buf *= w_j * j_scale
                             out_ao += decode_buf
