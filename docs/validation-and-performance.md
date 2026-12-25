@@ -137,11 +137,11 @@ files cover:
   precision check, and conversion checks with `--run-data --run-gpu` and
   `MLX_ENABLE_TF32=0`) and `scripts/benchmark_aceff2.py` (batch latency and
   memory across isolated molecules). See
-  [`docs/roadmap.md#run-aceff-20-locally`](./roadmap.md#run-aceff-20-locally).
+  [Run AceFF 2.0 locally](#run-aceff-20-locally).
 - **Differentiable active regions (`MLIPForceTerm`):** `tests/test_mlip.py`
   (unit and MD integration checks on CPU) and `tests/test_mlip_dhfr.py`
   (periodic 5DFR graph and analytic derivative check with `--run-data --run-gpu`).
-  See [`docs/roadmap.md#try-a-differentiable-active-region`](./roadmap.md#try-a-differentiable-active-region).
+  See [Try a differentiable active region](#try-a-differentiable-active-region).
 - **BioEmu-2 Chignolin:** `tests/test_bioemu2_smoke.py` (contract tests in the
   default lane, plus real-weight Gate A smoke check with `--run-data --run-gpu`
   and `MLX_ENABLE_TF32=0`) and `scripts/demo_bioemu2_chignolin.py`
@@ -167,6 +167,192 @@ files cover:
   XS, `tests/test_pet_metal_gates.py` its Metal gates, and
   `tests/test_pet_size_gates.py` all gates of S and M. See the
   [commands](./pet-mad.md#run-the-gates).
+
+### Model validation criteria
+
+Choose a whole molecule in explicit water or a covalently embedded active
+region. `AceFF-2.0` and `AceFF-2-RESP-1` supply the
+active region's internal energy while classical MM keeps the surrounding
+solvent, protein scaffold, and coupling interactions. The active region's
+classical internal terms must be removed first so interactions are never double
+counted.
+
+| Milestone | Evidence needed before moving on |
+| --- | --- |
+| Periodic neighbor graph | Reconstruct directed edge vectors from integer image shifts. Check skin crossings, atom reordering, active-region indices, and zero gradients on excluded atoms against independent geometry. |
+| Native energy and forces | Compare energy, forces, and a parameter gradient with a reference model on identical structures. Check finite differences, total force, translations, rotations, and permutations. Exercise an actual MD step with an MM term. |
+| Covalent hybrid accounting | Specify removed MM terms and preserved cross-boundary terms. Differentiate link-atom placement back to both boundary atoms `Q1` and `M1` against central finite differences. Validate mechanical embedding first, then PME electrostatic embedding with boundary charge redistribution accounted for once. |
+| Pressure and long trajectories | Verify the full `3 x 3` virial against cell derivatives, including embedding and constraints. Reject NPT for any term without that support. |
+
+Use an optional inbound ASE calculator outside the core runtime only for
+external parity checks. Keep PyTorch and JAX out of core installation,
+verification suites, and benchmark runners. Choose additional model ports by
+measured force accuracy, supported chemistry, FP32 stability, and complete-step
+latency.
+
+The December 2026 comparison set included AIMNet2-2025 as a latency
+baseline and OrbMol-v2 as a candidate for charged and open-shell
+molecules. Model selection requires evidence for the intended observable.
+See the [mVenus method selection criteria](./mvenus-validation.md#4-select-the-ensemble-solver-before-a-blind-test).
+
+### Run AceFF 2.0 locally
+
+`source` [Acellera/AceFF-2.0](https://huggingface.co/Acellera/AceFF-2.0/tree/67ad6a3b06ee9b44cfbac3bc32117dd6276e9122)
+provides the checkpoint under Apache 2.0. The trained elements are H, B, C,
+N, O, F, Si, P, S, Cl, Br, and I. Molecular charges range from -2 to +2 in
+integer steps. The force term supports isolated molecules and has no periodic
+embedding, cell virial, or NPT support.
+
+From a checkout with the Hugging Face CLI, download and convert once. The
+converter checks the source size and SHA-256 before reading any tensors. Use a
+new output directory. An existing shared package can be linked at
+`results/models/aceff_2_0` with `mlx-fp32/` inside it.
+
+```bash
+model=results/models/aceff_2_0
+hf download Acellera/AceFF-2.0 aceff_v2.0.ckpt \
+  --revision 67ad6a3b06ee9b44cfbac3bc32117dd6276e9122 \
+  --local-dir "$model/original"
+uv run --locked python scripts/convert_aceff2_weights.py \
+  --ckpt "$model/original/aceff_v2.0.ckpt" --output "$model/mlx-fp32"
+```
+
+Run the two gas-phase examples at a force tolerance of 0.001 eV/A. Each JSON
+file contains atomic numbers, relaxed coordinates in A, interaction energies in
+eV, the largest absolute force component, and the reason each optimization
+stopped.
+
+```bash
+uv run --locked python scripts/demo_aceff_conformers.py --system alanine \
+  --force-tolerance 0.001 --output results/demos/alanine.json
+uv run --locked python scripts/demo_aceff_conformers.py --system ejm_31 \
+  --force-tolerance 0.001 --output results/demos/ejm_31.json
+```
+
+`source` The runtime reads 86 tensors from MLX safetensors and keeps
+coordinate-independent reference energies separate from the FP32 interaction
+energy. On Metal a one-time numerical check selects an exact FP32 matrix product
+when the default kernel rounds inputs to TF32. The scripts default to
+`MLX_ENABLE_TF32=0` before importing MLX.
+
+`historical-frozen` The [OpenMM-ML 1.9 toluene test](https://github.com/openmm/openmm-ml/blob/1.9/test/TestTorchMDNetPotential.py)
+supplies one energy and the first atom's three force components (12 A reaction
+field, dielectric 78.3, no atom references).
+
+```bash
+MLX_ENABLE_TF32=0 uv run --locked python -m pytest tests/test_aceff2_verification.py \
+  --run-data --run-gpu
+for molecule in toluene alanine ejm_31 acetate methylammonium
+do
+  uv run --locked python scripts/benchmark_aceff2.py --fixture "$molecule" \
+    --batch-sizes 1 32 --warmup 3 --repeats 9
+done
+```
+
+`historical-frozen` at `e0c8759` on an M5 Max with MLX 0.31.2: converting the
+12,047,031-byte source twice produced the same 3,989,651-byte safetensors file
+(SHA-256 `09b0fc5b2d30a79a4c7dcc1699531793e56c5a86f48146848313ddd54fd2a66c`).
+Against the frozen toluene energy (-362.461298 kJ/mol), MLX returned -362.461243
+on CPU, -362.461456 on default Metal with the precision check, and -362.461395
+on Metal with TF32 disabled. Across all five molecules in both Coulomb modes,
+the largest absolute difference from NumPy FP64 was 3.73e-6 eV for energy,
+8.65e-5 eV/A for a force component, and 4.09e-6 e for a charge channel.
+
+`historical-frozen` at `0d0d98a`: the demo uses
+[FIRE](https://doi.org/10.1103/PhysRevLett.97.170201) fallback inside the
+500-step budget when L-BFGS stops short of 0.001 eV/A, reaching the tighter
+target on all nine conformer starts. The table below records both slot medians
+in **ms per batch** (energy plus forces with sync, Low Power Mode, AC power)
+plus the larger batch-32 Metal peak memory in decimal MB.
+
+| Molecule | Atoms | CPU x1 | Metal x1 | CPU x32 | Metal x32 | Peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Acetate (-1) | 7 | 6.61 / 6.58 | 5.59 / 5.58 | 42.31 / 42.14 | 8.76 / 8.80 | 326 |
+| Methylammonium (+1) | 8 | 6.89 / 6.79 | 5.81 / 5.88 | 50.21 / 50.64 | 9.18 / 9.31 | 392 |
+| Toluene | 15 | 8.35 / 8.42 | 6.37 / 5.28 | 125.15 / 126.90 | 15.83 / 26.14 | 990 |
+| Alanine dipeptide | 22 | 11.52 / 11.75 | 5.87 / 5.69 | 240.01 / 235.79 | 23.50 / 51.60 | 1,619 |
+| `ejm_31` | 32 | 17.16 / 17.24 | 6.33 / 6.33 | 440.90 / 440.25 | 80.26 / 99.37 | 2,214 |
+
+Gate R6 recorded
+[7.4 to 8.4 ms per hybrid MD step](./mlmm-explicit-water.md#short-dynamics-in-gate-r6)
+with `AceFF-2-RESP-1` in Low Power Mode as a validation run rather than a
+normal-power benchmark.
+
+### `Graph v2` and embedding notes
+
+`Graph v2` landed with `PET-MAD` in `mlx_atomistic.mlip_graph`, providing
+multi-image crystal graphs alongside non-periodic mode, the split
+`E_total = E_ref + E_interaction(R)` avoiding FP32 loss of `0.094` to
+`0.754 kJ/mol`, fixed-step capacity padding, and exact cell and strain
+derivatives at fixed fractional coordinates. Waves A and B added covalent
+link atoms and PET-MAD coupling to classical MM. Open work includes
+polarization, batched multi-structure graphs, GPU graph construction and
+periodic position-dependent charges.
+
+### Try a differentiable active region
+
+`source` The first interface is `mlx_atomistic.mlip.MLIPForceTerm`. Pass a
+callable that maps an `MLIPGraph` to one scalar MLX energy in the simulation's
+units. The following example uses an analytic energy to make the force
+derivative easy to inspect. No model weights are included.
+
+```python
+import mlx.core as mx
+from mlx_atomistic.core import Cell
+from mlx_atomistic.mlip import MLIPForceTerm
+from mlx_atomistic.neighbors import build_neighbor_list
+
+def correction(g):
+    distance2 = mx.sum(g.edge_vectors**2, axis=1)
+    envelope = 1.0 - distance2 / 25.0
+    return 0.5 * mx.sum(mx.where(g.edge_mask, envelope**3, 0.0))
+
+cell = Cell.cubic(20.0)
+x = mx.array([[0.5, 0, 0], [19.0, 0, 0], [2.0, 1, 0]])
+pairs = build_neighbor_list(x, cell, cutoff=5.0, skin=1.0).pairs
+term = MLIPForceTerm(correction, [6, 8, 1], cutoff=5.0, active_indices=[0, 1])
+energy, forces = term.energy_forces(x, cell, pairs)
+```
+
+Each active pair produces two directed edges, hence the one-half factor for this
+symmetric pair energy. Use `edge_mask` before summing messages, since the Verlet
+list can contain pairs outside the model cutoff. For MD, supply a matching
+periodic `NeighborListManager` with a physical cutoff at least as large as the
+model cutoff, and use fixed-cell NVE or NVT unless the active term provides a
+verified virial.
+
+### 5DFR graph check
+
+`historical-frozen` at `e4bacfb` on CPU and M5 Max Metal: a 5 A model cutoff and
+1 A skin gave 1,034,062 candidate pairs on the 23,558-atom prepared system and
+matched an independent periodic SciPy tree search exactly across rigid
+translation, wrapping, and small displacements. Against independent float64
+analytic derivatives, the largest force component error was `4.04e-7` on CPU and
+`3.45e-7` on Metal, with inactive forces identically zero.
+
+```bash
+uv run --locked --no-default-groups --extra prep --group test python -m pytest \
+  tests/test_mlip.py tests/test_mlip_dhfr.py --run-data --run-gpu
+```
+
+### How to measure the benefit
+
+`historical-frozen` at `a219226`: the 94,232-atom fixed-cell JAC 4-cell workload
+took `1.8169 ms/step` on M5 Max in normal power mode
+([ledger](./benchmarks/md-performance-decisions-m5max.md)). `historical-frozen`
+at `bba2594`: the 39,710-atom monomeric `mVenus` CHARMM36+NBFIX+CMAP+PME box
+took `1.672 ms/step` (`103.32 ns/day`, `skin=3.5` A, 3,500 steps) on M5 Max
+Metal against `1.559 ms/step` (`110.85 ns/day`, single) and `1.519 ms/step`
+(`113.75 ns/day`, mixed) on OpenMM 8.7 native Metal.
+
+During an approved calibration window, measure MLX CPU and MLX Metal
+head to head on matched non-periodic frames before
+evaluating hybrid MM-plus-model steps. Keep cutoff, neighbor rebuilds, timestep,
+and diagnostics fixed. Record cold first call, graph build, warm-up, median and
+tail latency, active plus cache plus peak memory, host transfers,
+synchronization, device, power mode, thermal pressure, and precision. Label any
+optional OpenMM CPU, OpenCL, or Metal baseline explicitly with its release
+version and precision mode.
 
 ## PET-MAD Gates
 

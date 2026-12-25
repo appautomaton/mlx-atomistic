@@ -1,0 +1,209 @@
+# mVenus validation protocol
+
+The target is a prediction of delayed-fluorescence decay at a withheld
+light intensity for mVenus and its variants. Separate the [tests of the
+implementation](./delivery-history.md#mvenus-capabilities-and-evidence)
+from validation against measurements. See the [active work](./roadmap.md)
+for the order of the next checks.
+
+## Define the input
+
+`source` The [Q0 structure](../tests/fixtures/qc/mvenus_q0_7pnn.json)
+uses 29 atoms of CR2 A66 from [7PNN](https://doi.org/10.2210/pdb7PNN/pdb)
+and two link hydrogens. The deposited model includes a phenolic hydrogen.
+Removing it, choosing a charge of −1 and keeping the geometry unrelaxed
+are modeling decisions. The caps produce an amine and an aldehyde at
+the boundary. Use this vacuum system for comparing codes. Its excited
+states need not represent the protein.
+
+`project-derived` Compare the same 136-electron singlet in both codes with
+spherical def2-SVP and def2-SVP-JKFIT. Check the atom order, positions, basis
+functions and nuclear repulsion before comparing SCF results. The
+[fixture instructions](../tests/fixtures/qc/README.md#mvenus_q0_7pnnjson)
+separate the input check, an explicit solve, reuse and evidence verification.
+Use all electrons for RHF. Reserve the 19 frozen core orbitals for later
+correlated or excited-state comparisons. Never combine the vacuum record
+with MM charges from another geometry.
+
+## Historical calculations
+
+`historical-frozen` The exploratory 7PNN runs on an MD snapshot used a
+capped 31-atom quantum region, the `def2-SVP` orbital basis and 19 frozen orbitals. The local `photophysics_e2e_summary.json`
+snapshot (SHA-256 prefix `31044d2e232b`) combines earlier results with
+partial full-box checkpoints. Use these single-geometry diagnostics to
+design checks. They do not establish ensemble predictions.
+
+| Check | Recorded result | Interpretation |
+| --- | --- | --- |
+| Vertical RI-ADC(2) absorption | The first excited singlet (S1) was 513.8 nm with 3,823 charges in the protein and a 16 Å hydration shell. The full-box selection gave 529.5 nm with 39,648 nonzero MM charges and net MM charge `+1.000003 e`. | The difference is about +15.7 nm or −71 meV (`project-derived`). Both values are absorption energies. The second does not establish emission at 528 nm. Recheck the shift with identical inputs apart from the charge selection. |
+| State matching | Absolute CIS–ADC(2) singles overlaps were 0.943 for S1, 0.944 for T1 and 0.080 for T2 in the full-box checkpoint. | T2 is unresolved. Low overlap alone cannot identify a root swap. Exclude its spin–orbit coupling (SOC) from rate estimates until the assignment is secure. |
+| Open-shell reference | The earlier UHF triplet gave `<S²> = 3.0825` versus 2 for a pure triplet. The UMP2 ground-to-triplet gap was 5.705 eV. | Exclude this reference and its UMP2 gap from quantitative predictions. Suspend UADC(2) on this reference until step 2 passes. The cause of the gap remains open. |
+
+## 1. Distinguish the optical measurements
+
+Combine optical and molecular results for `mVenus` only after state identity,
+structural pairing and charge selection pass.
+
+`source`
+[Peng et al. (2021), Fig. 3c and the mVenus results](https://pmc.ncbi.nlm.nih.gov/articles/PMC8767457/)
+report a roughly 0.5 ms component in parent mVenus and a
+delayed-fluorescence decay rate that varies with 830 nm secondary intensity.
+For mVenus/H148S, the text gives about 100 ms for a second modulation
+component and [Figure S5](https://doi.org/10.1021/acs.jpcb.1c00649.s001)
+gives about 50 ms. Use the additional component as a qualitative check.
+The two-component fit in Figure S4 and the simulations in Figure 7 concern
+EYFP/H148S. Table 1 lists optical recovery products for T → S0 and D → S0
+but omits the T → S1 product in Equation 1. Identify any value assumed or
+fitted for that branch. The former 25 µs test value was an assumption.
+
+`project-derived` Keep the default S0, S1, T1, Tn model and its continuous
+illumination behavior. Reuse the population solver across constant segments.
+Add independent nonemissive Tn → S0 recovery and an optional dark state D.
+The paper's D is distinct from Tn. Before replacing Tn by effective return
+rates, compare gated counts with the explicit model at the intended pulse
+widths and intensities. Count each exit once.
+
+| Observable | Acceptance check |
+| --- | --- |
+| Continuous-wave (CW) enhancement | Compare steady emission under both beams with primary-only illumination. A separate nonemissive return to the ground state must be able to increase CW fluorescence with zero delayed photons. |
+| Synchronously amplified fluorescence image recovery (SAFIRe) | With the primary on, find the periodic state reachable from the preparation. Check cycle closure and the complex first harmonic against a first-order response at `ω = 2πf`. Report the mean F0, depth `2 abs(F1) / F0` for positive F0, and phase relative to the drive. Zero amplitude has no phase. |
+| Optically activated delayed fluorescence (OADF) | Prepare with the pump pulse, switch it off and integrate delayed photons in the detector gate. Subtract matched pump-only and secondary-only traces and add back the dark blank. Check the photon counter against an exponential with a decay shorter than the sampling interval. |
+
+Integrate the detected emission rate over each gate with an augmented
+matrix exponential. Fit the resolved pump-off decay at each secondary
+intensity. A blank with no delayed photons supplies no decay time. Never
+fill a missing measurement with a population or the slowest eigenvalue.
+Fit the pump-on frequency response separately.
+
+Use `fit_oadf_intensity_series` on a single resolved mode in the low-flux
+regime. Fit rates before inverting the zero-intensity intercept and its
+confidence bounds. The slope constrains
+the product of absorption cross section and depletion yield. It cannot
+separate absorption from branching. Keep calibration and test traces apart.
+Test protonation, isomerization and charge separation against independent
+observations before assigning a molecular identity to the slow component.
+
+## 2. Establish the T1 reference and track states
+
+Compare Fock matrices and energies against an independent double-precision
+reference at the same geometry, basis, charge field and starting density. Then compare
+high-spin occupations and orbital stability, spin density, natural
+occupations and correlation denominators on matched small fixtures.
+Use restricted open-shell Hartree–Fock (ROHF) as a control with a compatible
+response method. Recheck state character and energies against an independent
+reference. Keep the [limitations of open-shell ADC](https://doi.org/10.1063/5.0207684)
+in view. Spin scaling alone cannot repair the state vectors.
+
+Match transition densities or amplitudes in a common orbital basis across
+methods and geometries. Require one-to-one assignments or track a nearly
+degenerate subspace jointly. Preserve the mapping on restart and apply it
+to gradients and SOC. For near-infrared absorption, compute `T1 → Tn`
+moments on relaxed or sampled T1 geometries. A ground-to-T1 gap cannot
+supply this transition. Report whether a bright root lies strictly above
+700 nm and separately predict the response at fixed experimental laser
+wavelengths, including 830 nm.
+
+## 3. Check S1 relaxation and the quantum region
+
+`source`
+[Lee et al., Table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC11971446/#Tab1)
+reports 515/532 nm excitation/emission for mVenus. FPbase lists 515/527 nm
+for [mVenus](https://www.fpbase.org/protein/mvenus/) and 515/528 nm for
+[Venus](https://www.fpbase.org/protein/venus/). Match construct, buffer,
+temperature, pH, oxygenation, illumination and detection before comparing
+results. An excitation scan alone cannot validate an absorption spectrum.
+
+`project-derived` The nominal 515 to 528 nm separation is 59.3 meV.
+Use RI-CIS relaxation followed by an RI-ADC(2) vertical emission energy
+as an intermediate check, graded by
+[`evaluate_ensemble_stokes_shift`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py).
+Compare with better S1 geometries or correlated derivatives along bond-length
+alternation, ring torsions and key hydrogen bonds. Hold the vertical
+energy method fixed. The proposed geometry budget requires the absolute
+change in predicted Stokes shift to be **less than 15 meV** on each paired
+validation case. Report uncertainty and tighten the budget for smaller
+mutant effects. If paired `S1` relaxation exceeds the `15 meV` `RI-CIS`
+Stokes budget, switch to the `RI-TDA` hybrid and range-separated
+excited-state analytical gradients before scaling up. They have not run on
+`mVenus` yet.
+
+`source` Use [7PNN](https://www.rcsb.org/structure/7PNN) chain A author
+numbering. Conventional GFP Tyr203, His148, Glu222, Ser205 and Arg96 map
+to Tyr202, His147, Glu221, Ser204 and Arg95, respectively.
+[6VIO](https://www.rcsb.org/structure/6VIO) is EYFP/H148S at 3.60 Å.
+Use it for structural comparison. Build mVenus/H148S from the same 1.43 Å
+7PNN parent as the control. Repack and relax local side chains. Record
+missing residues, caps, both CR2 linkages, protonation and solvent composition.
+Identify any departure from the experimental phosphate-buffered saline.
+Compare nested quantum regions on identical frames.
+
+| Region | Composition and purpose |
+| --- | --- |
+| Q0 | CR2 A66 with two link hydrogens. Retain it for regression. |
+| Q1 | Add the Tyr202 ring, His147, Arg95, Glu221 and the water site occupied by HOH434 in the crystal. Track water exchange across frames. |
+| Q2 | Add Ser204, Gln93 and other waters or groups selected by occupancy and electronic response. For proton transfer, include the complete participating chain from the outset. |
+
+Check boundary charges, protonation and force projection for each region.
+For a finite field, apply imaging and boundary charge shifts and exclude
+quantum atoms before calling `select_embedding_shell`. Record the imaging
+convention, distance rule, selected atom indices and net charge. A nearest-atom
+cutoff and a molecular centroid cutoff can select different waters even at
+the same radius.
+Vary environment size and polarization separately. A finite box of point
+charges does not reproduce periodic electrostatics by construction. Compare
+spectra, state ordering and mutant shifts against a larger quantum region
+or [responsive embedding](https://doi.org/10.1021/acs.jctc.5b00650).
+
+## 4. Select the ensemble solver before a blind test
+
+Compare a range-separated hybrid (`CAM-B3LYP`) and a global hybrid
+(`PBE0` or `B3LYP`) in the
+Tamm-Dancoff approximation against correlated reference calculations on the
+same `mVenus` geometries (`project-derived`, unexecuted). Check state
+character and oscillator strengths. Check the `RI-TDA` gradients against finite
+differences on tracked `mVenus` states. Keep the [periodic DFT roadmap](./dft-roadmap.md)
+independent.
+
+`project-derived` Evaluate machine learning candidates by the observable
+they can supply using [`model_eval.py`](../src/mlx_atomistic/qc/model_eval.py).
+Test [OMNI-P3x](https://zenodo.org/records/24344108)
+on anionic singlet cases with a matched embedding baseline. Compare
+[UMA](https://facebookresearch.github.io/fairchem/uma) on ground-state
+energies and forces. Treat [LOGOS](https://arxiv.org/abs/2606.16905)
+sequence scores as proposals. Require separate evidence for triplet
+transitions and couplings. Keep external reference engines off the runtime
+path and retain a quantum fallback for unvalidated states.
+
+Use separate ground, emitting and triplet ensembles via
+[`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py).
+Select by error in observables and mutant differences, state identity,
+convergence failures, wall time and memory. Use independent replicas,
+decorrelated frames and block uncertainty estimates. Preserve sampling
+weights when clustering.
+
+## 5. Freeze the prediction protocol
+
+Use `compute_isc_channel_rates` for
+matched channels with a common initial state and bath parameters. Pair each
+SOC with the signed final-minus-initial energy difference for the same states
+and sum the rates. A vertical gap is only exploratory input to a model requiring
+adiabatic energies. Test reverse intersystem crossing against competing
+relaxation channels. Label assumed or fitted rates, sweep their uncertainty,
+discriminate competing dark-state hypotheses by BIC, and keep calibration data
+separate using [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py).
+Freeze the SHA-256 source and geometry hashes, state mapping, charge selection,
+method, parameters, measurement protocol and error budgets before revealing
+held-out variant or illumination data. Invalidate the comparison when an input
+changes. The known H148S response is a positive control.
+
+`current-verified` The fingerprint covers every field of `ProtocolInputs`,
+including the MM positions and charges, QM charge and spin, complete rate model,
+calibration data and all holdout settings. A test changes each field in turn. The
+held-out observation is the only new input after the freeze. Protocols frozen
+before these fields were added cannot be verified. Freeze them again before the
+held-out data are known.
+
+`source` The geometry, method, rates and software revision are recorded as
+declared. The prediction protocol does not independently verify that a
+calculation used them. SAFIRe, Stokes-shift and dark-state comparisons
+do not go through the frozen evaluation.

@@ -59,7 +59,7 @@ finite difference. The variable-cell controller uses this stress API.
 No UPF material relaxation is certified.
 
 The real-file Si ONCVPSP test runs one Γ-only SCF iteration at 4 Ha.
-It checks execution and projector use. The [next material check](./roadmap.md#3-establish-a-small-cell-dft-reference)
+It checks execution and projector use. The [next material check](./roadmap.md#periodic-dft)
 requires converged relative energies, forces and stress against a
 same-file reference.
 
