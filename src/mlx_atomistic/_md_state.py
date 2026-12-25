@@ -57,6 +57,12 @@ class SimulationConfig:
     ``(0, 3, 3)``. The final state is still returned in ``final_state``, scalar
     diagnostic series are still recorded on ``diagnostic_interval``, and every
     registered reporter still receives all ``"sample"`` events.
+
+    ``max_barostat_proposal_history`` caps how many recent proposal records are
+    retained in NPT ``barostat_metadata["proposal_history"]``. Passing ``None``
+    keeps the full proposal history when ``retain_sampled_frames`` is ``True``,
+    and keeps the most recent 256 proposals when ``retain_sampled_frames`` is
+    ``False``.
     """
 
     dt: float = 0.005
@@ -78,6 +84,7 @@ class SimulationConfig:
     wrap_positions: bool = True
     runtime_profile: bool = False
     retain_sampled_frames: bool = True
+    max_barostat_proposal_history: int | None = None
 
     @classmethod
     def production(
@@ -167,6 +174,19 @@ class SimulationConfig:
         ):
             msg = "center_of_mass_motion_interval must be positive or None"
             raise ValueError(msg)
+        if self.max_barostat_proposal_history is not None:
+            if (
+                isinstance(self.max_barostat_proposal_history, bool)
+                or not isinstance(self.max_barostat_proposal_history, (int, np.integer))
+                or int(self.max_barostat_proposal_history) < 0
+            ):
+                msg = "max_barostat_proposal_history must be a non-negative integer or None"
+                raise ValueError(msg)
+            object.__setattr__(
+                self,
+                "max_barostat_proposal_history",
+                int(self.max_barostat_proposal_history),
+            )
 
 
 @dataclass(frozen=True)
