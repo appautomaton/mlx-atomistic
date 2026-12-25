@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, get_args
 
 import mlx.core as mx
 import numpy as np
@@ -21,7 +21,14 @@ from mlx_atomistic.qc._backend import (
 )
 from mlx_atomistic.qc._diis import PulayDIIS
 from mlx_atomistic.qc._dispatch import _half_transform_block, plan_exchange
-from mlx_atomistic.qc._rohf_newton import ROHFPoint, minimize_rohf_energy
+from mlx_atomistic.qc._rohf_newton import (
+    CurvatureScreen,
+    ROHFPoint,
+    minimize_rohf_energy,
+    rotation_matrix,
+    rotation_pairs,
+    screen_curvature,
+)
 from mlx_atomistic.qc._validation import (
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
@@ -41,12 +48,14 @@ from mlx_atomistic.qc.uhf import _MetalFP32UHFFockBuilder
 
 ROHFBackend = Literal["auto", "cpu", "ozaki", "mlx_fp32"]
 ROHFResolvedBackend = Literal["cpu", "ozaki", "mlx_fp32"]
+ROHFStability = Literal["not_checked", "unstable", "marginal", "no_instability_found"]
 
 __all__ = [
     "ROHFBackend",
     "ROHFConfig",
     "ROHFResolvedBackend",
     "ROHFResult",
+    "ROHFStability",
     "run_ri_rohf",
     "run_rohf",
 ]
@@ -63,6 +72,8 @@ _ADAPTIVE_LEVEL_SHIFT = 0.25
 _MAX_DIIS_ITERATIONS = 60
 _ORDER_TOL_HA = 1e-6
 _LOWER_STATE_TOL_HA = 1e-8
+_FOLLOW_STEP = 0.3
+_MAX_STABILITY_MOVES = 3
 _DEFAULT_ENERGY_TOL = 1e-10
 _DEFAULT_DENSITY_TOL = 1e-8
 
@@ -119,6 +130,12 @@ def _require_nonneg_float(value: object, name: str) -> float:
     return out
 
 
+def _require_stability(value: object, name: str) -> None:
+    if value not in get_args(ROHFStability):
+        msg = f"{name} must be one of {get_args(ROHFStability)}, got {value!r}"
+        raise ValueError(msg)
+
+
 def _freeze_array(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
     out = _as_real_f64_contiguous(arr, name, copy=True)
     if out.shape != expected_shape or not np.all(np.isfinite(out)):
@@ -152,6 +169,12 @@ class ROHFConfig:
         level_shift: Nonnegative open-shell and virtual level shift in Hartree
             applied during SCF diagonalization to stabilize small-gap systems.
         lindep_ao: Overlap eigenvalue threshold for canonical orthogonalization.
+        stability: What to do about saddle points after convergence. ``"check"``
+            searches briefly for a rotation that lowers the energy, and warns
+            if it finds one. It never changes the state. ``"follow"`` also
+            moves along that rotation and minimizes the energy again, up to
+            three times. The new state can have lower symmetry. ``"off"`` skips
+            the search. The search runs on the CPU in float64.
         backend: Execution backend for Coulomb and exchange builds. ``"auto"``
             chooses ``"cpu"`` or ``"ozaki"`` via `plan_exchange`. ``"cpu"``
             uses float64 BLAS. ``"ozaki"`` uses Apple10 Ozaki-II FP64 exchange.
@@ -172,6 +195,7 @@ class ROHFConfig:
     damping: float = 0.0
     level_shift: float = 0.0
     lindep_ao: float = 1e-10
+    stability: Literal["off", "check", "follow"] = "check"
     backend: ROHFBackend = "auto"
     ozaki_workspace_bytes: int = MAX_WORKSPACE
     ozaki_target_prefix: Literal[16, 18] = 18
@@ -201,6 +225,13 @@ class ROHFConfig:
             raise ValueError(msg)
         level_shift = _require_nonneg_float(self.level_shift, "level_shift")
         lindep_ao = _require_nonneg_float(self.lindep_ao, "lindep_ao")
+        if not isinstance(self.stability, str) or self.stability not in (
+            "off",
+            "check",
+            "follow",
+        ):
+            msg = f"stability must be 'off', 'check', or 'follow', got {self.stability!r}"
+            raise ValueError(msg)
         if not isinstance(self.backend, str) or self.backend not in (
             "auto",
             "cpu",
@@ -273,7 +304,8 @@ class ROHFResult:
             ``0.5 * n_open * (0.5 * n_open + 1.0)``.
         multiplicity: Exact spin multiplicity ``n_open + 1``.
         converged: Whether ``max_diis_error`` is within ``ROHFConfig.grad_tol``.
-            The state is then stationary, but not always a minimum.
+            The state is then stationary, but not always a minimum. See
+            ``stability``.
         iterations: Number of Fock builds, including second-order steps and
             float64 checks of ``"mlx_fp32"`` states.
         max_diis_error: Final maximum absolute orthonormalized orbital-gradient
@@ -300,6 +332,17 @@ class ROHFResult:
             (``"fp64"`` or ``"fp32"``).
         eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold
             propagated from the SCF `RIIntegrals` container.
+        stability: Result of the curvature search. ``"unstable"`` proves a
+            saddle point. ``"marginal"`` means that the lowest curvature found
+            is within 1e-4 Hartree of zero, as for a rotation of an open p
+            shell. ``"no_instability_found"`` does not prove a minimum.
+            ``"not_checked"`` means that the search was off or that the result
+            is unconverged.
+        lowest_curvature: Lowest energy curvature found, in Hartree. This is an
+            upper bound on the lowest eigenvalue of the orbital Hessian. It is
+            ``None`` without a search or without any orbital rotation.
+        stability_moves: Number of saddle points that ``stability="follow"``
+            left behind.
     """
 
     total_energy: float
@@ -333,6 +376,9 @@ class ROHFResult:
     electronic_embedding_fingerprint: str | None = None
     eri_precision: Literal["fp64", "fp32"] = "fp64"
     eri_schwarz_tol: float | None = None
+    stability: ROHFStability = "not_checked"
+    lowest_curvature: float | None = None
+    stability_moves: int = 0
 
     def __post_init__(self) -> None:
         total_energy = _require_finite_real_scalar(self.total_energy, "total_energy")
@@ -396,6 +442,12 @@ class ROHFResult:
         if not isinstance(self.eri_precision, str) or self.eri_precision not in ("fp64", "fp32"):
             msg = f"eri_precision must be 'fp64' or 'fp32', got {self.eri_precision!r}"
             raise ValueError(msg)
+
+        _require_stability(self.stability, "stability")
+        lowest_curvature = self.lowest_curvature
+        if lowest_curvature is not None:
+            lowest_curvature = _require_finite_real_scalar(lowest_curvature, "lowest_curvature")
+        stability_moves = _require_nonneg_int(self.stability_moves, "stability_moves")
 
         c_raw = _as_real_f64_contiguous(self.mo_coefficients, "mo_coefficients")
         if c_raw.ndim != 2 or c_raw.shape[0] < n_mo or c_raw.shape[1] != n_mo:
@@ -476,6 +528,8 @@ class ROHFResult:
         object.__setattr__(self, "electronic_embedding_fingerprint", emb_fp)
         object.__setattr__(self, "eri_precision", self.eri_precision)
         object.__setattr__(self, "eri_schwarz_tol", eri_s_tol)
+        object.__setattr__(self, "lowest_curvature", lowest_curvature)
+        object.__setattr__(self, "stability_moves", stability_moves)
 
     @property
     def spin(self) -> int:
@@ -512,6 +566,9 @@ class ROHFResult:
             and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
             and self.eri_precision == other.eri_precision
             and self.eri_schwarz_tol == other.eri_schwarz_tol
+            and self.stability == other.stability
+            and self.lowest_curvature == other.lowest_curvature
+            and self.stability_moves == other.stability_moves
             and np.array_equal(self.mo_coefficients, other.mo_coefficients)
             and np.array_equal(self.orbital_energies, other.orbital_energies)
             and np.array_equal(self.fock_alpha, other.fock_alpha)
@@ -932,8 +989,9 @@ def run_rohf(
     ``initial_mo_coefficients`` are already stationary.
 
     A converged result is a stationary point of the energy, with or without a
-    retry. It can be a saddle point or a local minimum above the lowest state.
-    This function does not check for either.
+    retry. By default a short curvature search follows and warns about a saddle
+    point. See ``ROHFConfig.stability``. The search cannot find a local minimum
+    that lies above the lowest state.
 
     Args:
         integrals: Validated `RIIntegrals` container.
@@ -944,7 +1002,7 @@ def run_rohf(
             initial spatial orbital matrix. Uses the core Hamiltonian guess
             when omitted. A state that is stationary in float64 is returned as
             supplied, apart from rotations within the closed, open and virtual
-            blocks.
+            blocks, even with ``stability="follow"``.
 
     Returns:
         Frozen `ROHFResult` with total and electronic energies, canonical
@@ -1254,6 +1312,50 @@ def run_rohf(
         )
         iterations += n_evaluations
 
+    screen: CurvatureScreen | None = None
+    stability_moves = 0
+    if point.max_err <= cfg.grad_tol and cfg.stability != "off":
+        is_callers_state = iterations == 1 and initial_mo_coefficients is not None
+        may_move = cfg.stability == "follow" and not is_callers_state
+        while True:
+            screen = screen_curvature(point, b_tensor, n_closed, n_alpha, refine_mode=may_move)
+            budget = cfg.max_iterations - iterations
+            if (
+                screen.mode is None
+                or not may_move
+                or stability_moves == _MAX_STABILITY_MOVES
+                or budget < 3
+            ):
+                break
+            generator = rotation_matrix(
+                _FOLLOW_STEP * screen.mode, rotation_pairs(n_mo, n_closed, n_alpha), n_mo
+            )
+            starts = [
+                evaluate(point.u_orth @ scipy.linalg.expm(sign * generator)) for sign in (1.0, -1.0)
+            ]
+            lower, n_evaluations = minimize_rohf_energy(
+                evaluate,
+                min(starts, key=lambda start: start.e_tot),
+                b_tensor,
+                n_closed,
+                n_alpha,
+                grad_tol=cfg.grad_tol,
+                max_evaluations=budget - 2,
+            )
+            iterations += 2 + n_evaluations
+            if lower.max_err > cfg.grad_tol or not _is_clearly_lower(lower, point):
+                break
+            point = lower
+            stability_moves += 1
+        if screen.status == "unstable":
+            msg = (
+                "RI-ROHF converged to a saddle point. The energy falls along an orbital rotation "
+                f"(curvature {screen.curvature:.1e} Ha or lower)"
+            )
+            if cfg.stability == "check":
+                msg += ". Set ROHFConfig(stability='follow') to look for a lower state"
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+
     eps_final, mo_final = _canonicalize_occupation_blocks(
         point.f_eff_ao, point.mo_coeff, n_closed, n_alpha
     )
@@ -1312,6 +1414,11 @@ def run_rohf(
         electronic_embedding_fingerprint=emb_fp,
         eri_precision=eri_precision,
         eri_schwarz_tol=eri_s_tol,
+        stability="not_checked" if screen is None else screen.status,
+        lowest_curvature=(
+            None if screen is None or screen.n_products == 0 else screen.curvature
+        ),
+        stability_moves=stability_moves,
     )
 
 

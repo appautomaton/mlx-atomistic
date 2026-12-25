@@ -10,6 +10,12 @@ from typing import Literal
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc._rohf_newton import (
+    build_rohf_hessian_product,
+    orbital_energy_differences,
+    rotation_matrix,
+    rotation_pairs,
+)
 from mlx_atomistic.qc._validation import validate_scf_integrals_pair
 from mlx_atomistic.qc.excited import davidson_eigensolver
 from mlx_atomistic.qc.integrals import RIIntegrals, _as_real_f64_contiguous
@@ -17,8 +23,10 @@ from mlx_atomistic.qc.rhf import RHFResult
 from mlx_atomistic.qc.rohf import ROHFResult
 from mlx_atomistic.qc.uhf import UHFResult
 
-StabilityReferenceKind = Literal["rhf", "uhf"]
-StabilityChannel = Literal["rhf_internal_singlet", "rhf_to_uhf_triplet", "uhf_internal"]
+StabilityReferenceKind = Literal["rhf", "rohf", "uhf"]
+StabilityChannel = Literal[
+    "rhf_internal_singlet", "rhf_to_uhf_triplet", "rohf_internal", "uhf_internal"
+]
 RHFStabilityChannel = Literal["rhf_internal_singlet", "rhf_to_uhf_triplet"]
 
 __all__ = [
@@ -28,10 +36,12 @@ __all__ = [
     "StabilityChannel",
     "StabilityReferenceKind",
     "analyze_rhf_stability",
+    "analyze_rohf_stability",
     "analyze_uhf_stability",
     "build_rhf_stability_hvp",
     "build_uhf_stability_hvp",
     "evaluate_spin_contamination_gate",
+    "rotate_rohf_orbitals",
     "rotate_uhf_orbitals",
 ]
 
@@ -125,16 +135,17 @@ def _canonicalize_unit_vector(vec: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class OrbitalStabilityResult:
-    """Result container for real internal RHF or UHF orbital stability analysis.
+    """Result container for real RHF, ROHF or UHF orbital stability analysis.
 
     All array fields are defensively copied, C-contiguous, and read-only
     float64 arrays.
 
     Attributes:
-        reference_kind: Electronic reference type, ``"rhf"`` or ``"uhf"``.
+        reference_kind: Electronic reference type, ``"rhf"``, ``"rohf"`` or
+            ``"uhf"``.
         stability_channel: Hessian channel evaluated, one of
-            ``"rhf_internal_singlet"``, ``"rhf_to_uhf_triplet"``, or
-            ``"uhf_internal"``.
+            ``"rhf_internal_singlet"``, ``"rhf_to_uhf_triplet"``,
+            ``"rohf_internal"``, or ``"uhf_internal"``.
         lowest_eigenvalues: Read-only 1D float64 array of the lowest stability
             Hessian eigenvalues in Hartree, sorted ascending. Empty when the
             occupied-virtual rotation space has zero dimension.
@@ -161,17 +172,23 @@ class OrbitalStabilityResult:
     max_residual: float
 
     def __post_init__(self) -> None:
-        if not isinstance(self.reference_kind, str) or self.reference_kind not in ("rhf", "uhf"):
-            msg = f"reference_kind must be 'rhf' or 'uhf', got {self.reference_kind!r}"
+        if not isinstance(self.reference_kind, str) or self.reference_kind not in (
+            "rhf",
+            "rohf",
+            "uhf",
+        ):
+            msg = f"reference_kind must be 'rhf', 'rohf' or 'uhf', got {self.reference_kind!r}"
             raise ValueError(msg)
         if not isinstance(self.stability_channel, str) or self.stability_channel not in (
             "rhf_internal_singlet",
             "rhf_to_uhf_triplet",
+            "rohf_internal",
             "uhf_internal",
         ):
             msg = (
                 "stability_channel must be 'rhf_internal_singlet', "
-                f"'rhf_to_uhf_triplet', or 'uhf_internal', got {self.stability_channel!r}"
+                "'rhf_to_uhf_triplet', 'rohf_internal', or 'uhf_internal', "
+                f"got {self.stability_channel!r}"
             )
             raise ValueError(msg)
         evals = _freeze_1d_array(self.lowest_eigenvalues, "lowest_eigenvalues")
@@ -925,6 +942,125 @@ def analyze_uhf_stability(
         stability_tol=stab_tol_val,
         max_iter=max_iter_val,
     )
+
+
+def analyze_rohf_stability(
+    rohf_result: ROHFResult,
+    integrals: RIIntegrals,
+    *,
+    n_roots: int = 3,
+    tol: float = 1e-7,
+    stability_tol: float = 1e-4,
+    max_iter: int = 200,
+) -> OrbitalStabilityResult:
+    """Compute the lowest orbital Hessian eigenvalues of an ROHF state.
+
+    `run_rohf` only searches briefly for a negative curvature. This function
+    converges the lowest eigenvalues, which costs several times more. Use it to
+    choose a reference state.
+
+    The Hessian covers the closed-open, closed-virtual and open-virtual
+    rotations together. For ``C(t) = C @ expm(t * K)``, the energy curvature is
+    ``d^2 E / dt^2 = kappa^T H kappa``, where ``kappa`` holds the entries of
+    ``K`` above the diagonal for these pairs, row by row. This is a factor of
+    two larger than the convention of `build_uhf_stability_hvp`.
+
+    Args:
+        rohf_result: Converged `ROHFResult`.
+        integrals: Matching `RIIntegrals` container.
+        n_roots: Maximum number of lowest eigenvalues to compute. Defaults to
+            ``3``.
+        tol: Residual norm convergence tolerance for the Davidson eigensolver.
+            Defaults to ``1e-7``.
+        stability_tol: Nonnegative threshold below zero marking an eigenvalue
+            unstable. Atoms and linear molecules can have zero eigenvalues, so
+            it should not be zero. Defaults to ``1e-4``.
+        max_iter: Maximum number of Davidson iterations. Defaults to ``200``.
+
+    Returns:
+        Frozen `OrbitalStabilityResult` with ``reference_kind="rohf"`` and
+        ``stability_channel="rohf_internal"``.
+
+    Raises:
+        ValueError: If ``rohf_result`` is unconverged, or if ``rohf_result``,
+            ``integrals``, or solver parameters are invalid or mismatched.
+    """
+
+    n_roots_val = _require_pos_int(n_roots, "n_roots")
+    tol_val = _require_pos_float(tol, "tol")
+    stab_tol_val = _require_nonneg_float(stability_tol, "stability_tol")
+    max_iter_val = _require_pos_int(max_iter, "max_iter")
+    if not isinstance(rohf_result, ROHFResult):
+        msg = f"rohf_result must be an ROHFResult instance, got {type(rohf_result).__name__}"
+        raise ValueError(msg)
+    if not rohf_result.converged:
+        msg = "rohf_result must be converged before stability analysis"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    validate_scf_integrals_pair(
+        rohf_result, integrals, check_aux_basis=True, context="rohf_result"
+    )
+
+    c_mo = rohf_result.mo_coefficients
+    n_closed, n_alpha = rohf_result.n_closed, rohf_result.n_alpha
+    orbitals = np.arange(rohf_result.n_mo)
+    occ = (orbitals < n_alpha).astype(np.float64) + (orbitals < n_closed)
+    f_eff_mo = c_mo.T @ rohf_result.effective_fock @ c_mo
+    gradient = 2.0 * f_eff_mo * (occ[None, :] - occ[:, None])
+    focks = (rohf_result.fock_alpha, rohf_result.fock_beta)
+    return _solve_stability_channel(
+        build_rohf_hessian_product(
+            c_mo, *focks, gradient, integrals.b_tensor, n_closed, n_alpha
+        ),
+        orbital_energy_differences(c_mo, *focks, n_closed, n_alpha),
+        reference_kind="rohf",
+        stability_channel="rohf_internal",
+        n_roots=n_roots_val,
+        tol=tol_val,
+        stability_tol=stab_tol_val,
+        max_iter=max_iter_val,
+    )
+
+
+def rotate_rohf_orbitals(
+    rohf_result: ROHFResult, rotation_vector: np.ndarray, *, step_size: float = 0.25
+) -> np.ndarray:
+    """Rotate the orbitals of an ROHF state along a vector from `analyze_rohf_stability`.
+
+    Pass the result to `run_rohf` as ``initial_mo_coefficients`` to look for a
+    lower state. The energy can fall in one direction only, so also try the
+    opposite sign of ``step_size``.
+
+    Args:
+        rohf_result: `ROHFResult` that the vector belongs to.
+        rotation_vector: One real finite entry per closed-open, closed-virtual
+            and open-virtual pair, in the order of `analyze_rohf_stability`.
+        step_size: Finite real factor on the vector. Defaults to ``0.25``.
+
+    Returns:
+        S-orthonormal MO coefficients of shape ``(n_ao, n_mo)``.
+
+    Raises:
+        ValueError: If inputs have invalid types, shapes, or non-finite values.
+    """
+
+    if not isinstance(rohf_result, ROHFResult):
+        msg = f"rohf_result must be an ROHFResult instance, got {type(rohf_result).__name__}"
+        raise ValueError(msg)
+    step = _require_finite_real_scalar(step_size, "step_size")
+    vec = _as_real_f64_contiguous(rotation_vector, "rotation_vector")
+    n_mo = rohf_result.n_mo
+    pairs = rotation_pairs(n_mo, rohf_result.n_closed, rohf_result.n_alpha)
+    if vec.shape != pairs[0].shape or not np.all(np.isfinite(vec)):
+        msg = (
+            f"rotation_vector must be a finite 1D real array of length {pairs[0].size}, "
+            f"got shape {vec.shape}"
+        )
+        raise ValueError(msg)
+    rotation = scipy.linalg.expm(rotation_matrix(step * vec, pairs, n_mo))
+    return np.ascontiguousarray(rohf_result.mo_coefficients @ rotation, dtype=np.float64)
 
 
 def _apply_expm_ov_rotation(

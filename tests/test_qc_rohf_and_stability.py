@@ -33,16 +33,19 @@ from mlx_atomistic.qc._rohf_newton import (
     minimize_rohf_energy,
     rotation_matrix,
     rotation_pairs,
+    screen_curvature,
 )
 from mlx_atomistic.qc.rohf import ROHFConfig, ROHFResult, run_ri_rohf, run_rohf
 from mlx_atomistic.qc.stability import (
     OrbitalStabilityResult,
     SpinPurityGateResult,
     analyze_rhf_stability,
+    analyze_rohf_stability,
     analyze_uhf_stability,
     build_rhf_stability_hvp,
     build_uhf_stability_hvp,
     evaluate_spin_contamination_gate,
+    rotate_rohf_orbitals,
     rotate_uhf_orbitals,
 )
 
@@ -1366,7 +1369,15 @@ def test_rohf_minimizer_alone_and_its_hessian(
     assert np.max(np.abs(point.gradient)) > 1e-2
     n_mo = result.n_mo
     pairs = rotation_pairs(n_mo, result.n_closed, result.n_alpha)
-    product = build_rohf_hessian_product(point, ri.b_tensor, result.n_closed, result.n_alpha)
+    product = build_rohf_hessian_product(
+        point.mo_coeff,
+        point.f_alpha,
+        point.f_beta,
+        point.gradient,
+        ri.b_tensor,
+        result.n_closed,
+        result.n_alpha,
+    )
     x, y = np.random.default_rng(3).standard_normal((2, pairs[0].size))
     x, y = x / np.linalg.norm(x), y / np.linalg.norm(y)
     assert abs(float(y @ product(x)) - float(x @ product(y))) < 1e-12
@@ -1413,6 +1424,252 @@ def test_rohf_dispatch_ignores_the_deprecated_thresholds(monkeypatch: pytest.Mon
         config = ROHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-7)
     run_rohf(ri, spin=1, config=config)
     assert seen == [(1e-10, 1e-8, 1e-7)]
+
+
+def _h2o_cation() -> MolecularSystem:
+    return _make_system(
+        [("O", (0.0, 0.0, 0.0)), ("H", (0.79, 0.61, 0.0)), ("H", (-0.79, 0.61, 0.0))],
+        charge=1,
+        spin=1,
+    )
+
+
+def _nh2() -> MolecularSystem:
+    return _make_system(
+        [("N", (0.0, 0.0, 0.0)), ("H", (0.8, 0.6, 0.0)), ("H", (-0.8, 0.6, 0.0))], spin=1
+    )
+
+
+def _n2_triplet() -> MolecularSystem:
+    return _make_system([("N", (0.0, 0.0, 0.0)), ("N", (0.0, 0.0, 1.25))], spin=2)
+
+
+def _dense_hessian(product, n_dim: int, *, tol: float = 1e-10) -> np.ndarray:
+    dense = np.array([product(unit) for unit in np.eye(n_dim)])
+    np.testing.assert_allclose(dense, dense.T, rtol=0.0, atol=tol)
+    return 0.5 * (dense + dense.T)
+
+
+def _result_hessian(result: ROHFResult, integrals: RIIntegrals) -> np.ndarray:
+    """Return the dense Hessian at a stationary state, leaving out the tiny gradient."""
+
+    pairs = rotation_pairs(result.n_mo, result.n_closed, result.n_alpha)
+    product = build_rohf_hessian_product(
+        result.mo_coefficients,
+        result.fock_alpha,
+        result.fock_beta,
+        np.zeros((result.n_mo, result.n_mo)),
+        integrals.b_tensor,
+        result.n_closed,
+        result.n_alpha,
+    )
+    return _dense_hessian(product, pairs[0].size, tol=1e-7)
+
+
+@pytest.mark.parametrize(
+    ("make_system", "basis", "gain"),
+    [
+        (_h2o_cation, "def2-svp", 0.078661),
+        (_nh2, "sto-3g", 0.086917),
+        (_n2_triplet, "def2-svp", 0.083691),
+    ],
+)
+def test_rohf_reports_a_saddle_point_and_follows_it_on_request(
+    make_system, basis: str, gain: float
+) -> None:
+    """Verify check keeps the state, and follow reaches one without a negative curvature."""
+
+    system = make_system()
+    ri = build_ri_integrals(system, basis, aux_basis="def2-svp-jkfit")
+
+    def run(stability: str, **options) -> ROHFResult:
+        config = ROHFConfig(backend="cpu", stability=stability)  # type: ignore[arg-type]
+        return run_rohf(ri, spin=system.spin, config=config, **options)
+
+    off = run("off")
+    assert (off.stability, off.lowest_curvature, off.stability_moves) == ("not_checked", None, 0)
+    with pytest.warns(RuntimeWarning, match="saddle point.*stability='follow'"):
+        checked = run("check")
+    assert checked.converged and checked.stability == "unstable"
+    assert replace(checked, stability="not_checked", lowest_curvature=None) == off
+    for change in ({"stability": "marginal"}, {"lowest_curvature": 1.0}, {"stability_moves": 1}):
+        assert replace(off, **change) != off
+    lowest = np.linalg.eigvalsh(_result_hessian(checked, ri))[0]
+    assert lowest <= checked.lowest_curvature < -1e-4
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        lower = run("follow")
+    assert lower.converged and lower.stability_moves == 1
+    assert lower.stability in ("marginal", "no_instability_found")
+    assert lower.iterations > checked.iterations
+    assert abs(checked.total_energy - lower.total_energy - gain) < 1e-6
+    assert np.linalg.eigvalsh(_result_hessian(lower, ri))[0] > -1e-4
+    _assert_result_describes_one_state(lower, ri)
+
+    # The caller chose this saddle point, so even follow keeps it.
+    with pytest.warns(RuntimeWarning, match="saddle point"):
+        kept = run("follow", initial_mo_coefficients=checked.mo_coefficients)
+    assert (kept.stability, kept.stability_moves, kept.iterations) == ("unstable", 0, 1)
+    assert abs(kept.total_energy - checked.total_energy) < 1e-11
+
+
+def test_rohf_follow_repairs_the_level_shifted_o2_run() -> None:
+    """Verify the run that once stopped 0.26 Ha too high reaches the lowest known state."""
+
+    oxygen = _make_system(_O2_ANGSTROM, spin=2)
+    ri = build_ri_integrals(oxygen, "sto-3g", aux_basis="def2-svp-jkfit")
+    config = ROHFConfig(backend="cpu", level_shift=0.3, damping=0.2, stability="follow")
+    result = run_rohf(ri, spin=2, config=config)
+    assert result.converged and result.stability != "unstable"
+    assert abs(result.total_energy + 147.633636) < 1e-6
+
+
+def test_rohf_follow_without_iterations_left_reports_the_saddle_point() -> None:
+    """Verify follow respects max_iterations and still says that the state is unstable."""
+
+    ri = build_ri_integrals(_h2o_cation(), "def2-svp", aux_basis="def2-svp-jkfit")
+    used = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", stability="off"))
+    for spare in (0, 4):
+        config = ROHFConfig(
+            backend="cpu", stability="follow", max_iterations=used.iterations + spare
+        )
+        with pytest.warns(RuntimeWarning, match="saddle point"):
+            result = run_rohf(ri, spin=1, config=config)
+        assert result.converged and result.stability == "unstable"
+        assert result.stability_moves == 0 and result.iterations <= config.max_iterations
+        assert result.total_energy == used.total_energy
+
+
+def test_rohf_curvature_check_does_not_warn_without_an_instability() -> None:
+    """Verify zero modes, missing rotations and unconverged runs give no warning."""
+
+    oxygen = [("O", (0.0, 0.0, 0.0))]
+    hydrogen = [("H", (0.0, 0.0, 0.0))]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for atoms, spin, status in (
+            (_OH_ANGSTROM, 1, "marginal"),
+            (oxygen, 2, "marginal"),
+            (_H2O_ANGSTROM, 0, "no_instability_found"),
+            (hydrogen, 1, "no_instability_found"),
+        ):
+            ri = build_ri_integrals(
+                _make_system(atoms, spin=spin), "sto-3g", aux_basis="def2-svp-jkfit"
+            )
+            result = run_rohf(ri, spin=spin, config=ROHFConfig(backend="cpu"))
+            assert result.stability == status
+            if atoms is hydrogen:
+                assert result.lowest_curvature is None
+            else:
+                limits = (-1e-4, 1e-4) if status == "marginal" else (0.1, 10.0)
+                assert limits[0] <= result.lowest_curvature <= limits[1]
+        _, ri = _ion_pair("F", "def2-svp")
+        result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", max_iterations=10))
+        assert not result.converged
+        assert (result.stability, result.lowest_curvature) == ("not_checked", None)
+    with pytest.raises(ValueError, match="stability must be"):
+        ROHFConfig(stability="always")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="stability must be one of"):
+        replace(result, stability="stable")  # type: ignore[arg-type]
+
+
+def test_rohf_curvature_screen_covers_closed_virtual_rotations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the screen finds an instability that does not involve the open shell."""
+
+    hydroxyl = _make_system(_OH_ANGSTROM, spin=1)
+    ri = build_ri_integrals(hydroxyl, "sto-3g", aux_basis="def2-svp-jkfit")
+    points = []
+    minimize = _rohf_mod.minimize_rohf_energy
+
+    def record(evaluate, u_orth, *args, **options):
+        points.append(evaluate)
+        return minimize(evaluate, u_orth, *args, **options)
+
+    monkeypatch.setattr(_rohf_mod, "_MAX_DIIS_ITERATIONS", 1)
+    monkeypatch.setattr(_rohf_mod, "minimize_rohf_energy", record)
+    result = run_rohf(ri, spin=1, config=ROHFConfig(backend="cpu", stability="off"))
+    # Put a closed orbital of the minimum into the virtual space.
+    s_val, s_vec = scipy.linalg.eigh(result.overlap_matrix)
+    order = np.arange(result.n_mo)
+    order[[2, -1]] = order[[-1, 2]]
+    u_orth = (s_vec * np.sqrt(s_val)).T @ result.mo_coefficients[:, order]
+    point = points[0](u_orth)
+    product = build_rohf_hessian_product(
+        point.mo_coeff,
+        point.f_alpha,
+        point.f_beta,
+        point.gradient,
+        ri.b_tensor,
+        result.n_closed,
+        result.n_alpha,
+    )
+    rows, cols = rotation_pairs(result.n_mo, result.n_closed, result.n_alpha)
+    values, vectors = np.linalg.eigh(_dense_hessian(product, rows.size))
+    closed_virtual = (rows < result.n_closed) & (cols >= result.n_alpha)
+    assert values[0] < -0.1 and np.sum(vectors[closed_virtual, 0] ** 2) > 0.9
+
+    screen = screen_curvature(
+        point, ri.b_tensor, result.n_closed, result.n_alpha, refine_mode=True
+    )
+    assert screen.status == "unstable"
+    assert values[0] - 1e-10 <= screen.curvature < -1e-4
+    assert abs(float(screen.mode @ product(screen.mode)) - screen.curvature) < 1e-10
+
+
+def test_rohf_stability_analysis_matches_dense_hessian_and_energy() -> None:
+    """Verify the full analysis at the O2 saddle point, which has two equal unstable modes."""
+
+    oxygen = _make_system(_O2_ANGSTROM, spin=2)
+    ri = build_ri_integrals(oxygen, "def2-svp", aux_basis="def2-svp-jkfit")
+    result = run_rohf(ri, spin=2, config=replace(_TIGHT_ROHF_CFG, stability="off"))
+    dense = _result_hessian(result, ri)
+    assert dense.shape[0] > 64
+    values, vectors = np.linalg.eigh(dense)
+    assert abs(values[0] - values[1]) < 1e-8 and values[2] > values[1] + 0.01
+
+    analysis = analyze_rohf_stability(result, ri)
+    assert (analysis.reference_kind, analysis.stability_channel) == ("rohf", "rohf_internal")
+    assert analysis.converged and not analysis.is_stable
+    np.testing.assert_allclose(analysis.lowest_eigenvalues, values[:3], rtol=0.0, atol=1e-8)
+    # Any combination of the two equal modes is a valid answer, so compare with their space.
+    mode = analysis.unstable_rotation_vector
+    assert abs(np.linalg.norm(vectors[:, :2].T @ mode) - 1.0) < 1e-6
+
+    # The Hessian stays symmetric for a loosely converged state, so the solver still converges.
+    config = ROHFConfig(backend="cpu", grad_tol=1e-3, stability="off")
+    loose = run_rohf(ri, spin=2, config=config)
+    assert loose.max_diis_error > 1e-6
+    loose_analysis = analyze_rohf_stability(loose, ri)
+    assert loose_analysis.converged and loose_analysis.max_residual < 1e-6
+
+    h = 0.02
+    energies = []
+    for step in (h, -h, 2.0 * h, -2.0 * h):
+        c_mo = rotate_rohf_orbitals(result, mode, step_size=step)
+        np.testing.assert_allclose(
+            c_mo.T @ ri.overlap @ c_mo, np.eye(result.n_mo), rtol=0.0, atol=1e-11
+        )
+        energies.append(
+            _eval_uhf_energy_from_orbitals(ri, c_mo, c_mo, result.n_alpha, result.n_beta)
+        )
+    second = 16.0 * sum(energies[:2]) - sum(energies[2:]) - 30.0 * result.total_energy
+    assert abs(second / (12.0 * h * h) - values[0]) < 1e-5
+
+    start = rotate_rohf_orbitals(result, mode, step_size=0.3)
+    lower = run_rohf(
+        ri, spin=2, config=ROHFConfig(backend="cpu"), initial_mo_coefficients=start
+    )
+    assert lower.converged and lower.total_energy < result.total_energy - 2e-4
+
+    with pytest.raises(ValueError, match="length 185"):
+        rotate_rohf_orbitals(result, np.ones(3))
+    with pytest.raises(ValueError, match="must be converged"):
+        analyze_rohf_stability(replace(result, converged=False), ri)
+    with pytest.raises(ValueError, match="must be an ROHFResult"):
+        analyze_rohf_stability(ri, ri)  # type: ignore[arg-type]
 
 
 @pytest.mark.gpu
@@ -1501,3 +1758,24 @@ def test_rohf_gpu_backends_reach_the_cpu_state_after_stalls_and_retries(backend:
         assert gpu.converged and gpu.backend_used == backend
         assert gpu.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=1e-8)
         _assert_result_describes_one_state(gpu, ri)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["mlx_fp32", "ozaki"])
+def test_rohf_gpu_backends_report_and_follow_a_saddle_point(backend: str) -> None:
+    """Verify the curvature check and follow mode after GPU iterations match the CPU."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Apple Silicon Metal GPU unavailable")
+
+    ri = build_ri_integrals(_nh2(), "sto-3g", aux_basis="def2-svp-jkfit")
+    follow = ROHFConfig(backend="cpu", stability="follow")
+    cpu = run_rohf(ri, spin=1, config=follow)
+    config = ROHFConfig(backend=backend, grad_tol=1e-6)  # type: ignore[arg-type]
+    with pytest.warns(RuntimeWarning, match="saddle point"):
+        checked = run_rohf(ri, spin=1, config=config)
+    assert checked.converged and checked.stability == "unstable"
+    lower = run_rohf(ri, spin=1, config=replace(config, stability="follow"))
+    assert lower.converged and lower.stability == cpu.stability == "no_instability_found"
+    assert lower.stability_moves == cpu.stability_moves == 1
+    assert lower.total_energy == pytest.approx(cpu.total_energy, rel=0.0, abs=2e-5)
