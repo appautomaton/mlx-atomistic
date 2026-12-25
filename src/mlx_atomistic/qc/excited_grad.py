@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -42,7 +43,7 @@ from mlx_atomistic.qc._validation import (
     validate_integrals_identity,
     validate_rhf_identity,
 )
-from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.basis import BasisSet, load_basis
 from mlx_atomistic.qc.embedding import (
     PointChargeField,
     compute_point_charge_attraction,
@@ -100,6 +101,7 @@ from mlx_atomistic.qc.integrals import (
     _as_real_f64_contiguous,
     _check_matrix_finite_and_symmetric,
     _symmetrize_matrix,
+    _validate_basis_matches_system,
     _validate_nonneg_real,
 )
 from mlx_atomistic.qc.molecule import (
@@ -657,6 +659,157 @@ def _build_cis_r_2e_densities(
 _ReferenceOrbitalFrame = tuple[BasisSet, np.ndarray, np.ndarray]
 
 
+def _reference_orbital_frame(
+    scf: Any,
+    name: str,
+    scf_type: type,
+    system: MolecularSystem,
+    geometry_name: str,
+    basis: str | BasisSet,
+    *,
+    spherical: bool | None,
+    n_frozen: int,
+) -> _ReferenceOrbitalFrame:
+    """Return the basis and the active occupied and virtual orbitals of a reference SCF.
+
+    The result must be converged and belong to ``system`` and ``basis``. A `BasisSet` may be
+    centered on another geometry of the same atoms.
+    """
+
+    if not isinstance(scf, scf_type):
+        msg = f"{name} must be an {scf_type.__name__}, got {type(scf).__name__}"
+        raise ValueError(msg)
+    if not isinstance(scf.converged, bool) or not scf.converged:
+        msg = f"{name} must be a converged {scf_type.__name__}"
+        raise ValueError(msg)
+    if isinstance(basis, BasisSet):
+        shells = tuple(
+            replace(shell, center_bohr=system.positions_bohr[shell.atom_index])
+            for shell in basis.shells
+        )
+        orb_basis = replace(basis, shells=shells)
+    else:
+        orb_basis = load_basis(system, basis, spherical=spherical)
+
+    n_occ = _require_nonneg_int(scf.n_occ, f"{name}.n_occ")
+    n_mo = _require_nonneg_int(scf.n_mo, f"{name}.n_mo")
+    if 2 * n_occ != system.n_electrons:
+        msg = f"2 * {name}.n_occ ({2 * n_occ}) does not match n_electrons ({system.n_electrons})"
+        raise ValueError(msg)
+    if n_frozen >= n_occ or n_mo <= n_occ or n_mo > orb_basis.n_ao:
+        msg = (
+            f"{name} orbital counts are incompatible with n_frozen={n_frozen} and basis "
+            f"n_ao={orb_basis.n_ao}"
+        )
+        raise ValueError(msg)
+    c_mo = _as_real_f64_contiguous(scf.mo_coefficients, f"{name}.mo_coefficients")
+    if c_mo.shape != (orb_basis.n_ao, n_mo) or not np.all(np.isfinite(c_mo)):
+        msg = (
+            f"{name}.mo_coefficients must be finite with shape {(orb_basis.n_ao, n_mo)}, "
+            f"got {c_mo.shape}"
+        )
+        raise ValueError(msg)
+    expected = compute_overlap_matrix(orb_basis)
+    overlap = _as_real_f64_contiguous(scf.overlap_matrix, f"{name}.overlap_matrix")
+    if overlap.shape != expected.shape:
+        msg = f"{name}.overlap_matrix shape {overlap.shape} does not match basis {expected.shape}"
+        raise ValueError(msg)
+    error = float(np.max(np.abs(overlap - expected)))
+    if not error <= 1e-10:
+        msg = (
+            f"{name}.overlap_matrix disagrees with {geometry_name} and basis by {error:.3e}. "
+            "Pass the geometry and the basis of that SCF"
+        )
+        raise ValueError(msg)
+
+    c_act = np.array(c_mo[:, n_frozen:n_occ], dtype=np.float64, copy=True)
+    c_vir = np.array(c_mo[:, n_occ:n_mo], dtype=np.float64, copy=True)
+    c_act.setflags(write=False)
+    c_vir.setflags(write=False)
+    return orb_basis, c_act, c_vir
+
+
+def _supplied_reference_frame(
+    scf: Any,
+    name: str,
+    scf_type: type,
+    reference_amplitudes: Any,
+    *,
+    reference_system: MolecularSystem | None,
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    spherical: bool | None,
+    n_frozen: int,
+) -> _ReferenceOrbitalFrame | None:
+    """Return the orbitals of reference amplitudes that were passed to a gradient function."""
+
+    if scf is None:
+        if reference_system is not None:
+            msg = f"reference_system requires {name}"
+            raise ValueError(msg)
+        return None
+    if reference_amplitudes is None:
+        msg = f"{name} requires reference_amplitudes"
+        raise ValueError(msg)
+    geometry_name = "system" if reference_system is None else "reference_system"
+    ref_system = system if reference_system is None else reference_system
+    for value, label in ((system, "system"), (ref_system, geometry_name)):
+        if not isinstance(value, MolecularSystem):
+            msg = f"{label} must be a MolecularSystem, got {type(value).__name__}"
+            raise ValueError(msg)
+    if (
+        not np.array_equal(ref_system.atomic_numbers, system.atomic_numbers)
+        or ref_system.charge != system.charge
+        or ref_system.spin != system.spin
+    ):
+        msg = "reference_system must have the atoms, charge and spin of system"
+        raise ValueError(msg)
+    if isinstance(basis, BasisSet):
+        _validate_basis_matches_system(system, basis, "basis")
+    frame = _reference_orbital_frame(
+        scf,
+        name,
+        scf_type,
+        ref_system,
+        geometry_name,
+        basis,
+        spherical=spherical,
+        n_frozen=_require_nonneg_int(n_frozen, "n_frozen"),
+    )
+    validate_reference_result(
+        reference_amplitudes,
+        "reference_amplitudes",
+        scf_energy=float(scf.total_energy),
+        scf_name=name,
+    )
+    return frame
+
+
+def _warn_if_reference_orbitals_are_unknown(
+    reference_amplitudes: Any,
+    scf_result: Any,
+    name: str,
+) -> None:
+    """Warn unless the caller passed the SCF that the reference amplitudes can belong to.
+
+    A new SCF can return the same orbitals with other signs, and only a result with an energy
+    shows from which SCF it comes. Called from a single-pass driver.
+    """
+
+    ground_energy = getattr(reference_amplitudes, "ground_energy", None)
+    if scf_result is not None and (
+        ground_energy is None or float(ground_energy) == float(scf_result.total_energy)
+    ):
+        return
+    warnings.warn(
+        "reference_amplitudes may belong to other orbitals than those of this gradient. Another "
+        "SCF can return other signs or another order, and a wrong state can then be selected. "
+        f"Pass the SCF result behind the amplitudes as {name}",
+        RuntimeWarning,
+        stacklevel=5,
+    )
+
+
 def _prepare_reference_amplitudes(
     reference_amplitudes: Any,
     *,
@@ -1198,6 +1351,9 @@ def _run_ri_cis_gradient_once(
             ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
             ref_n_virt = int(reference_orbital_frame[2].shape[1])
         else:
+            _warn_if_reference_orbitals_are_unknown(
+                reference_amplitudes, rhf_result, "reference_rhf"
+            )
             ref_n_occ_act = n_occ_act
             ref_n_virt = n_virt
         ref_amps_3d, ref_root0 = _prepare_reference_amplitudes(
@@ -1853,6 +2009,8 @@ def run_ri_cis_gradient(
     eri_backend: EriBackend | None = None,
     backend: GradBackend = "auto",
     reference_amplitudes: np.ndarray | CISResult | None = None,
+    reference_rhf: RHFResult | None = None,
+    reference_system: MolecularSystem | None = None,
     track_min_overlap: float = 0.5,
     allow_ambiguous_state_match: bool = False,
 ) -> RICISGradientResult:
@@ -1936,11 +2094,17 @@ def run_ri_cis_gradient(
         reference_amplitudes: Optional reference CIS amplitudes (3D array
             ``(n_ref, n_occ_active, n_virt)``, single-state 2D array
             ``(n_occ_active, n_virt)``, flattened 2D array, or `CISResult`)
-            enabling one-to-one overlap-based state tracking in the current MO
-            frame. When matching across different geometries or independent SCF
-            orbital gauges, project reference amplitudes into the target MO
-            basis first with `compute_cross_ao_overlap` and
-            `project_cis_amplitudes_across_geometries`. Defaults to ``None``.
+            enabling one-to-one overlap-based state tracking. Without
+            ``reference_rhf`` they are read in the orbitals of this gradient,
+            which is only correct for amplitudes of ``rhf_result``. A
+            `RuntimeWarning` says when they cannot belong to it. Defaults to
+            ``None``.
+        reference_rhf: Optional converged `RHFResult` that ``reference_amplitudes``
+            were solved on. The amplitudes are then transformed to the orbitals of
+            this gradient, so other orbital signs, another order or another
+            geometry cannot select a wrong state unnoticed. Defaults to ``None``.
+        reference_system: Optional geometry of ``reference_rhf`` in Bohr with the
+            atoms, charge and spin of ``system``. Defaults to ``system``.
         track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
             ``reference_amplitudes`` is supplied. Defaults to ``0.5``.
         allow_ambiguous_state_match: If ``False``, fail closed with
@@ -1966,6 +2130,17 @@ def run_ri_cis_gradient(
             requested without an available Apple Silicon Metal GPU.
     """
 
+    reference_orbital_frame = _supplied_reference_frame(
+        reference_rhf,
+        "reference_rhf",
+        RHFResult,
+        reference_amplitudes,
+        reference_system=reference_system,
+        system=system,
+        basis=basis,
+        spherical=spherical,
+        n_frozen=n_frozen,
+    )
     res, *_ = _run_ri_cis_gradient_core(
         system,
         basis,
@@ -1990,6 +2165,7 @@ def run_ri_cis_gradient(
         eri_backend=eri_backend,
         backend=backend,
         reference_amplitudes=reference_amplitudes,
+        reference_orbital_frame=reference_orbital_frame,
         track_min_overlap=track_min_overlap,
         allow_ambiguous_state_match=allow_ambiguous_state_match,
     )
@@ -2292,24 +2468,6 @@ class CISForceTerm:
         init_ref_pos_ro: np.ndarray | None = None
         if track_state_val and init_ref_arr is not None:
             assert initial_reference_rhf is not None and initial_reference_positions is not None
-            if not isinstance(initial_reference_rhf, RHFResult):
-                msg = (
-                    "initial_reference_rhf must be an RHFResult, "
-                    f"got {type(initial_reference_rhf).__name__}"
-                )
-                raise ValueError(msg)
-            if not isinstance(initial_reference_rhf.converged, bool) or (
-                not initial_reference_rhf.converged
-            ):
-                msg = "initial_reference_rhf must be a converged RHFResult"
-                raise ValueError(msg)
-            validate_reference_result(
-                initial_reference_amplitudes,
-                "initial_reference_amplitudes",
-                scf_energy=float(initial_reference_rhf.total_energy),
-                scf_name="initial_reference_rhf",
-            )
-
             raw_ref_pos = _validate_real_numeric_positions(
                 initial_reference_positions, "initial_reference_positions"
             )
@@ -2327,76 +2485,29 @@ class CISForceTerm:
                 spin=probe_sys.spin,
                 unit=unit_lit,
             )
-            ref_orb_basis, _, _ = _resolve_bases_for_gradient(
+            init_ref_frame = _reference_orbital_frame(
+                initial_reference_rhf,
+                "initial_reference_rhf",
+                RHFResult,
                 ref_sys,
+                "initial_reference_positions",
                 basis,
-                aux_basis=aux_basis,
-                aux_basis_mp2=None,
                 spherical=spherical,
+                n_frozen=n_frz,
             )
-            ref_n_occ = _require_nonneg_int(
-                initial_reference_rhf.n_occ, "initial_reference_rhf.n_occ"
+            validate_reference_result(
+                initial_reference_amplitudes,
+                "initial_reference_amplitudes",
+                scf_energy=float(initial_reference_rhf.total_energy),
+                scf_name="initial_reference_rhf",
             )
-            ref_n_mo = _require_nonneg_int(
-                initial_reference_rhf.n_mo, "initial_reference_rhf.n_mo"
-            )
-            if 2 * ref_n_occ != ref_sys.n_electrons:
-                msg = (
-                    f"2 * initial_reference_rhf.n_occ ({2 * ref_n_occ}) does not match "
-                    f"n_electrons ({ref_sys.n_electrons})"
-                )
-                raise ValueError(msg)
-            if n_frz >= ref_n_occ or ref_n_mo <= ref_n_occ or ref_n_mo > ref_orb_basis.n_ao:
-                msg = (
-                    "initial_reference_rhf orbital counts are incompatible with "
-                    f"n_frozen={n_frz} and basis n_ao={ref_orb_basis.n_ao}"
-                )
-                raise ValueError(msg)
-            ref_c_mo = _as_real_f64_contiguous(
-                initial_reference_rhf.mo_coefficients,
-                "initial_reference_rhf.mo_coefficients",
-            )
-            if ref_c_mo.shape != (ref_orb_basis.n_ao, ref_n_mo) or not np.all(
-                np.isfinite(ref_c_mo)
-            ):
-                msg = (
-                    "initial_reference_rhf.mo_coefficients must be finite with shape "
-                    f"{(ref_orb_basis.n_ao, ref_n_mo)}, got {ref_c_mo.shape}"
-                )
-                raise ValueError(msg)
-            ref_ovlp_expected = compute_overlap_matrix(ref_orb_basis)
-            ref_ovlp_given = _as_real_f64_contiguous(
-                initial_reference_rhf.overlap_matrix,
-                "initial_reference_rhf.overlap_matrix",
-            )
-            if ref_ovlp_given.shape != ref_ovlp_expected.shape:
-                msg = (
-                    "initial_reference_rhf.overlap_matrix shape "
-                    f"{ref_ovlp_given.shape} does not match basis {ref_ovlp_expected.shape}"
-                )
-                raise ValueError(msg)
-            ovlp_err = float(np.max(np.abs(ref_ovlp_given - ref_ovlp_expected)))
-            if not np.isfinite(ovlp_err) or ovlp_err > 1e-10:
-                msg = (
-                    "initial_reference_rhf.overlap_matrix disagrees with "
-                    f"initial_reference_positions and basis by {ovlp_err:.3e}"
-                )
-                raise ValueError(msg)
-
-            ref_n_occ_act = ref_n_occ - n_frz
-            ref_n_virt = ref_n_mo - ref_n_occ
             _prepare_reference_amplitudes(
                 init_ref_arr,
                 state_idx=state_idx,
-                n_occ_act=ref_n_occ_act,
-                n_virt=ref_n_virt,
+                n_occ_act=init_ref_frame[1].shape[1],
+                n_virt=init_ref_frame[2].shape[1],
                 spin_state=spin_norm,
             )
-            ref_c_act = np.array(ref_c_mo[:, n_frz:ref_n_occ], dtype=np.float64, copy=True)
-            ref_c_vir = np.array(ref_c_mo[:, ref_n_occ:ref_n_mo], dtype=np.float64, copy=True)
-            ref_c_act.setflags(write=False)
-            ref_c_vir.setflags(write=False)
-            init_ref_frame = (ref_orb_basis, ref_c_act, ref_c_vir)
             init_ref_rhf_val = initial_reference_rhf
             init_ref_pos_ro = np.array(ref_pos_np, dtype=np.float64, copy=True)
             init_ref_pos_ro.setflags(write=False)
