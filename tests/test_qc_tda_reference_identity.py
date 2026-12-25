@@ -109,19 +109,20 @@ def test_either_calculation_behind_a_reference_can_refuse_it(solved, part: str, 
 def test_same_functional_under_another_name_tracks_the_same_state(solved) -> None:
     """Verify another geometry and another grid, which must both stay allowed."""
 
-    rks, _ = solved["same"]
-    energies = []
-    for rks, tda in (solved["same"], solved["renamed"]):
-        for amplitudes in (tda, tda.amplitudes):
-            term = _term(rks, amplitudes, state_index=2)
-            energies.append(float(term.energy_forces(_NEXT)[0]))
-            assert term.last_result.state_index == 2
-            assert float(term.last_tracking.assigned_overlaps[1]) > 0.99
-            # The next step reads the state of this one.
-            term.energy_forces(_START)
-            assert term.last_result.state_index == 2
+    rks, tda = solved["renamed"]
+    term = _term(rks, tda, state_index=2)
+    energy = float(term.energy_forces(_NEXT)[0])
+    assert term.last_result.state_index == 2
+    assert float(term.last_tracking.assigned_overlaps[1]) > 0.99
     assert rks.ks_model.grid_fingerprint != term.reference_rks.ks_model.grid_fingerprint
-    np.testing.assert_allclose(energies, energies[0], rtol=0.0, atol=1e-6)
+    # The next step reads the state of this one.
+    term.energy_forces(_START)
+    assert term.last_result.state_index == 2
+
+    # Bare amplitudes of the plain functional give the same state.
+    rks, tda = solved["same"]
+    plain = _term(rks, tda.amplitudes, state_index=2).energy_forces(_NEXT)[0]
+    assert abs(float(plain) - energy) < 1e-6
 
 
 def test_results_without_a_record_are_compared_by_name(solved) -> None:

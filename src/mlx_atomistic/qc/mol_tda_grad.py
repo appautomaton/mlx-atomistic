@@ -3427,7 +3427,11 @@ def run_ri_tda_gradient(
             single-state 2D array, flattened 2D array, or `TDDFTResult`) for
             one-to-one overlap-based root selection in the current MO frame. A
             `TDDFTResult` must be converged and use the same functional parameters. Its
-            geometry and grid may differ. Arrays carry no method and are not checked.
+            geometry and grid are not checked, and arrays carry no method to check. The
+            amplitudes are read as they are, so the orbitals behind them must have the
+            order and signs of those of this gradient. Another SCF does not ensure that,
+            and another state can then be selected without an error. `TDAForceTerm`
+            takes the reference orbitals as well and transports the amplitudes.
         track_min_overlap: Minimum required overlap in ``[0.0, 1.0]`` when
             ``reference_amplitudes`` is supplied. Defaults to ``0.5``.
         allow_ambiguous_state_match: If ``False``, fail closed with
