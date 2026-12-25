@@ -16,13 +16,15 @@ from mlx_atomistic.qc import (
     CISResult,
     MolecularSystem,
     RHFConfig,
+    RIIntegrals,
+    StateTrackingError,
     build_ri_integrals,
     load_basis,
     run_rhf,
     run_ri_cis,
     run_ri_cis_gradient,
 )
-from mlx_atomistic.qc.excited_grad import _build_cis_r_response_ao
+from mlx_atomistic.qc.excited_grad import _build_cis_r_response_ao, _min_root_gap
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM
 
 _TIGHT_RHF_CFG = RHFConfig(
@@ -114,7 +116,7 @@ def _patch_metal_grad_on_cpu(
 
 
 def test_cis_result_backend_used_validation_equality_and_solver_recording() -> None:
-    """Verify CISResult.backend_used default, validation, equality, and run_ri_cis provenance."""
+    """Verify CISResult backend_used and eri_precision defaults, validation, and provenance."""
 
     e_ha = np.array([0.4], dtype=np.float64)
     e_ev = e_ha * _excited_mod._HARTREE_TO_EV
@@ -122,7 +124,7 @@ def test_cis_result_backend_used_validation_equality_and_solver_recording() -> N
     amps = np.array([[[1.0]]], dtype=np.float64)
     e_tot = np.array([-0.7], dtype=np.float64)
 
-    # Positional construction without backend_used remains backwards-compatible.
+    # Positional construction without trailing provenance fields remains backwards-compatible.
     manual_pos = CISResult(
         e_ha,
         e_ev,
@@ -140,6 +142,7 @@ def test_cis_result_backend_used_validation_equality_and_solver_recording() -> N
         1,
     )
     assert manual_pos.backend_used is None
+    assert manual_pos.eri_precision is None
 
     manual_kw_none = CISResult(
         excitation_energies=e_ha,
@@ -158,20 +161,29 @@ def test_cis_result_backend_used_validation_equality_and_solver_recording() -> N
         n_virt=1,
     )
     assert manual_kw_none.backend_used is None
+    assert manual_kw_none.eri_precision is None
     assert manual_pos == manual_kw_none
 
-    manual_cpu = replace(manual_pos, backend_used="cpu")
-    manual_metal = replace(manual_pos, backend_used="metal")
+    manual_cpu = replace(manual_pos, backend_used="cpu", eri_precision="fp64")
+    manual_cpu_fp32 = replace(manual_pos, backend_used="cpu", eri_precision="fp32")
+    manual_metal = replace(manual_pos, backend_used="metal", eri_precision="fp64")
     assert manual_cpu.backend_used == "cpu"
+    assert manual_cpu.eri_precision == "fp64"
+    assert manual_cpu_fp32.eri_precision == "fp32"
     assert manual_metal.backend_used == "metal"
-    assert manual_cpu == replace(manual_kw_none, backend_used="cpu")
+    assert manual_cpu == replace(manual_kw_none, backend_used="cpu", eri_precision="fp64")
     assert manual_cpu != manual_pos
     assert manual_cpu != manual_metal
+    assert manual_cpu != manual_cpu_fp32
     assert manual_metal != manual_pos
 
     for bad_backend in ("auto", "mlx_fp32", "CPU", "", 123, True, b"cpu"):
         with pytest.raises(ValueError, match="backend_used"):
             replace(manual_pos, backend_used=bad_backend)  # type: ignore[arg-type]
+
+    for bad_prec in ("fp16", "FP64", "", 123, True, b"fp64"):
+        with pytest.raises(ValueError, match="eri_precision"):
+            replace(manual_pos, eri_precision=bad_prec)  # type: ignore[arg-type]
 
     h2o = _h2o_system()
     bas = load_basis(h2o, "sto-3g")
@@ -180,11 +192,30 @@ def test_cis_result_backend_used_validation_equality_and_solver_recording() -> N
     cis_cpu = run_ri_cis(rhf, ints, n_roots=2, basis=bas, tol=1e-10, backend="cpu")
     cis_auto = run_ri_cis(rhf, ints, n_roots=2, basis=bas, tol=1e-10, backend="auto")
     assert cis_cpu.backend_used == "cpu"
+    assert cis_cpu.eri_precision == "fp64"
     assert cis_auto.backend_used == "cpu"
+    assert cis_auto.eri_precision == "fp64"
+
+    # CPU CIS solved on integrals tagged eri_precision="fp32" records eri_precision="fp32".
+    ints_fp32 = RIIntegrals(
+        overlap=ints.overlap,
+        kinetic=ints.kinetic,
+        nuclear=ints.nuclear,
+        b_tensor=ints.b_tensor,
+        nuclear_repulsion_energy=ints.nuclear_repulsion_energy,
+        n_electrons=ints.n_electrons,
+        eri_precision="fp32",
+    )
+    rhf_fp32 = run_rhf(ints_fp32, config=_TIGHT_RHF_CFG)
+    cis_cpu_on_fp32 = run_ri_cis(
+        rhf_fp32, ints_fp32, n_roots=2, basis=bas, tol=1e-10, backend="cpu"
+    )
+    assert cis_cpu_on_fp32.backend_used == "cpu"
+    assert cis_cpu_on_fp32.eri_precision == "fp32"
 
 
 def test_supplied_cis_result_enforces_strict_float64_tolerances_for_cpu_backend() -> None:
-    """Verify supplied CPU CISResult uses float64 tolerances while Metal/None use FP32 limits."""
+    """Verify supplied CISResult tolerance gating for backend_used, eri_precision, and noise."""
 
     h2o = _h2o_system()
     bas = load_basis(h2o, "sto-3g")
@@ -192,6 +223,7 @@ def test_supplied_cis_result_enforces_strict_float64_tolerances_for_cpu_backend(
     rhf = run_rhf(ints, config=_TIGHT_RHF_CFG)
     cis = run_ri_cis(rhf, ints, n_roots=4, basis=bas, tol=1e-10, backend="cpu")
     assert cis.backend_used == "cpu"
+    assert cis.eri_precision == "fp64"
 
     fresh = run_ri_cis_gradient(
         h2o,
@@ -224,12 +256,12 @@ def test_supplied_cis_result_enforces_strict_float64_tolerances_for_cpu_backend(
             state_index=2,
             backend="cpu",
         )
-    for fp32_tag in ("metal", None):
+    for backend_tag, prec_tag in (("metal", "fp64"), (None, None), ("cpu", "fp32")):
         res_ok = run_ri_cis_gradient(
             h2o,
             bas,
             rhf_result=rhf,
-            cis_result=replace(cis_energy_shift, backend_used=fp32_tag),
+            cis_result=replace(cis_energy_shift, backend_used=backend_tag, eri_precision=prec_tag),
             integrals=ints,
             state_index=2,
             backend="cpu",
@@ -249,17 +281,96 @@ def test_supplied_cis_result_enforces_strict_float64_tolerances_for_cpu_backend(
             state_index=2,
             backend="cpu",
         )
-    for fp32_tag in ("metal", None):
+    for backend_tag, prec_tag in (("metal", "fp64"), (None, None), ("cpu", "fp32")):
         res_ok = run_ri_cis_gradient(
             h2o,
             bas,
             rhf_result=rhf,
-            cis_result=replace(cis_mixed, backend_used=fp32_tag),
+            cis_result=replace(cis_mixed, backend_used=backend_tag, eri_precision=prec_tag),
             integrals=ints,
             state_index=2,
             backend="cpu",
         )
         assert res_ok.cphf_converged
+
+    # CPU CIS solved on FP32-precision RIIntegrals (1e-7 relative error, near FP32 eps)
+    # on close-root NH3 must not be falsely rejected when integrals=None rebuilds FP64 b_scf,
+    # whereas tagging the same result eri_precision="fp64" fails the strict float64 mixing limit.
+    nh3 = _nh3_system(delta_x_bohr=1e-4)
+    bas_nh3 = load_basis(nh3, "sto-3g")
+    ints_nh3 = build_ri_integrals(nh3, bas_nh3)
+    rng_fp32 = np.random.default_rng(7)
+    raw_fp32 = rng_fp32.standard_normal(ints_nh3.b_tensor.shape)
+    b_fp32 = ints_nh3.b_tensor * (1.0 + 1e-7 * raw_fp32)
+    b_fp32 = 0.5 * (b_fp32 + b_fp32.transpose(0, 2, 1))
+    ints_fp32 = RIIntegrals(
+        overlap=ints_nh3.overlap,
+        kinetic=ints_nh3.kinetic,
+        nuclear=ints_nh3.nuclear,
+        b_tensor=b_fp32,
+        nuclear_repulsion_energy=ints_nh3.nuclear_repulsion_energy,
+        n_electrons=ints_nh3.n_electrons,
+        eri_precision="fp32",
+    )
+    rhf_fp32 = run_rhf(ints_fp32, config=_TIGHT_RHF_CFG)
+    cis_fp32 = run_ri_cis(
+        rhf_fp32, ints_fp32, n_roots=4, basis=bas_nh3, tol=1e-10, backend="cpu"
+    )
+    assert cis_fp32.backend_used == "cpu"
+    assert cis_fp32.eri_precision == "fp32"
+    grad_fp32_cis = run_ri_cis_gradient(
+        nh3,
+        bas_nh3,
+        rhf_result=rhf_fp32,
+        cis_result=cis_fp32,
+        state_index=2,
+        backend="cpu",
+    )
+    assert grad_fp32_cis.cphf_converged
+    with pytest.raises(ValueError, match="not an accurate eigenpair"):
+        run_ri_cis_gradient(
+            nh3,
+            bas_nh3,
+            rhf_result=rhf_fp32,
+            cis_result=replace(cis_fp32, eri_precision="fp64"),
+            state_index=2,
+            backend="cpu",
+        )
+
+    # 4e-15 integral/b_tensor noise between run_ri_cis and run_ri_cis_gradient passes cleanly
+    # on both H2O and close-root distorted NH3 (gap ~ 3.15e-5 Ha) under strict float64 limits.
+    rng = np.random.default_rng(202612)
+    for sys_obj, state_idx in ((h2o, 2), (_nh3_system(delta_x_bohr=1e-4), 2)):
+        bas_cur = load_basis(sys_obj, "sto-3g")
+        ints_cur = build_ri_integrals(sys_obj, bas_cur)
+        noise = rng.standard_normal(ints_cur.b_tensor.shape)
+        noise = 0.5 * (noise + noise.transpose(0, 2, 1))
+        b_noisy = ints_cur.b_tensor + 4e-15 * noise
+        ints_noisy = RIIntegrals(
+            overlap=ints_cur.overlap,
+            kinetic=ints_cur.kinetic,
+            nuclear=ints_cur.nuclear,
+            b_tensor=b_noisy,
+            nuclear_repulsion_energy=ints_cur.nuclear_repulsion_energy,
+            n_electrons=ints_cur.n_electrons,
+            eri_precision="fp64",
+        )
+        rhf_cur = run_rhf(ints_cur, config=_TIGHT_RHF_CFG)
+        cis_noisy = run_ri_cis(
+            rhf_cur, ints_noisy, n_roots=4, basis=bas_cur, tol=1e-10, backend="cpu"
+        )
+        assert cis_noisy.backend_used == "cpu"
+        assert cis_noisy.eri_precision == "fp64"
+        res_noisy = run_ri_cis_gradient(
+            sys_obj,
+            bas_cur,
+            rhf_result=rhf_cur,
+            cis_result=cis_noisy,
+            integrals=ints_cur,
+            state_index=state_idx,
+            backend="cpu",
+        )
+        assert res_noisy.cphf_converged
 
 
 def test_fresh_fp32_close_root_refinement_on_distorted_nh3(
@@ -567,6 +678,96 @@ def test_fresh_fp32_edge_cases_degeneracy_jitter_upper_probe_and_1d_cis(
         )
     assert res_h2.cphf_converged
     assert calls == [("metal", 1)]
+
+    # 4. _min_root_gap anchors self_idx inside probe_energies rather than mixing solves.
+    shifted_probe = np.array([0.40, 0.502, 0.5025], dtype=np.float64)
+    anchored_gap = _min_root_gap(shifted_probe, 1, omega_ref=0.500)
+    assert anchored_gap == pytest.approx(5e-4, rel=0.0, abs=1e-15)
+
+    # 5. Probe failure inside StateTrackingError recovery re-raises original StateTrackingError.
+    bad_ref = _rotate_root_pair(cis_h2o.amplitudes, 1, 2, np.pi / 4.0)[1]
+
+    def _failing_probe_metal_cis(*args, **kwargs) -> CISResult:
+        req_backend = str(kwargs.get("backend", "auto"))
+        n_req = int(kwargs.get("n_roots", 5))
+        if req_backend == "metal" and n_req > 2:
+            msg = "simulated probe failure"
+            raise RuntimeError(msg)
+        res = orig_run_ri_cis(*args, **{**kwargs, "backend": "cpu", "tol": 1e-10})
+        return replace(res, backend_used="metal") if req_backend == "metal" else res
+
+    with monkeypatch.context() as patch:
+        _patch_metal_grad_on_cpu(patch, fake_run_ri_cis=_failing_probe_metal_cis)
+        with pytest.raises(StateTrackingError, match="below min_overlap|ambiguous"):
+            run_ri_cis_gradient(
+                h2o,
+                bas_h2o,
+                rhf_result=rhf_h2o,
+                integrals=ints_h2o,
+                state_index=1,
+                n_roots=2,
+                reference_amplitudes=bad_ref,
+                track_min_overlap=0.95,
+                backend="auto",
+            )
+
+
+def test_ordinary_use_highest_root_and_default_settings() -> None:
+    """Verify ordinary use on default settings and highest-root selections."""
+
+    # 1. Default settings for fresh and supplied CPU gradients on H2O / STO-3G.
+    h2o = _h2o_system()
+    bas = load_basis(h2o, "sto-3g")
+    ints = build_ri_integrals(h2o, bas)
+    rhf = run_rhf(ints)
+    cis = run_ri_cis(rhf, ints, n_roots=4, basis=bas)
+    assert cis.backend_used == "cpu"
+    assert cis.eri_precision == "fp64"
+
+    g_fresh_default = run_ri_cis_gradient(h2o, "sto-3g")
+    g_supplied_default = run_ri_cis_gradient(
+        h2o, bas, rhf_result=rhf, cis_result=cis, integrals=ints
+    )
+    assert g_fresh_default.cphf_converged and g_supplied_default.cphf_converged
+    np.testing.assert_allclose(
+        g_supplied_default.gradient, g_fresh_default.gradient, rtol=0.0, atol=1e-6
+    )
+
+    # 2. Highest available root with state_index == n_roots < n_cis_dim auto-checks upper root.
+    g_s2_n2 = run_ri_cis_gradient(
+        h2o, bas, rhf_result=rhf, integrals=ints, state_index=2, n_roots=2, backend="cpu"
+    )
+    g_s2_ref = run_ri_cis_gradient(
+        h2o, bas, rhf_result=rhf, integrals=ints, state_index=2, backend="cpu"
+    )
+    np.testing.assert_allclose(g_s2_n2.gradient, g_s2_ref.gradient, rtol=0.0, atol=1e-12)
+
+    # 3. Last root of full CIS space (state_index == n_roots == n_cis_dim) both fresh and supplied.
+    n_cis_h2o = rhf.n_occ * (rhf.n_mo - rhf.n_occ)
+    assert n_cis_h2o == 10
+    cis_all = run_ri_cis(rhf, ints, n_roots=n_cis_h2o, basis=bas, tol=1e-10, backend="cpu")
+    g_last_fresh = run_ri_cis_gradient(
+        h2o,
+        bas,
+        rhf_result=rhf,
+        integrals=ints,
+        state_index=n_cis_h2o,
+        n_roots=n_cis_h2o,
+        backend="cpu",
+    )
+    g_last_supplied = run_ri_cis_gradient(
+        h2o,
+        bas,
+        rhf_result=rhf,
+        cis_result=cis_all,
+        integrals=ints,
+        state_index=n_cis_h2o,
+        backend="cpu",
+    )
+    assert g_last_fresh.cphf_converged and g_last_supplied.cphf_converged
+    np.testing.assert_allclose(
+        g_last_supplied.gradient, g_last_fresh.gradient, rtol=0.0, atol=1e-12
+    )
 
 
 def test_cis_force_term_2d_reference_amplitudes_across_lindep_ao_n_virt_change() -> None:

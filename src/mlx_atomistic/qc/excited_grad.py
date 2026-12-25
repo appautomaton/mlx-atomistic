@@ -136,9 +136,9 @@ def _min_root_gap(
 
     if energies.shape[0] <= 1:
         return math.inf
-    omega = float(energies[root0]) if omega_ref is None else omega_ref
+    self_idx = root0 if omega_ref is None else int(np.argmin(np.abs(energies - omega_ref)))
+    omega = float(energies[self_idx])
     gaps = np.abs(energies - omega)
-    self_idx = root0 if omega_ref is None else int(np.argmin(gaps))
     gaps[self_idx] = np.inf
     return float(np.min(gaps))
 
@@ -1086,7 +1086,7 @@ def _run_ri_cis_gradient_core(
                 min_overlap=track_min_ovlp,
                 allow_ambiguous=allow_ambig_match,
             )
-        except StateTrackingError:
+        except StateTrackingError as exc:
             if cis_result is None and cis.backend_used == "metal":
                 cand = int(tracking_res.reference_to_target[ref_root0])
                 n_needed_cand = min(n_cis_dim, cand + 2) if cand >= 0 else 0
@@ -1095,7 +1095,10 @@ def _run_ri_cis_gradient_core(
                     <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
                 )
                 if not should_refine and cis.excitation_energies.shape[0] < n_needed_cand:
-                    cis_probe = _solve_roots(n_needed_cand, solve_backend="metal")
+                    try:
+                        cis_probe = _solve_roots(n_needed_cand, solve_backend="metal")
+                    except Exception:
+                        raise exc from None
                     should_refine = (
                         _min_adjacent_gap(cis_probe.excitation_energies)
                         <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
@@ -1183,7 +1186,7 @@ def _run_ri_cis_gradient_core(
             _apply_cis,
             eps_diff,
             "cis_result",
-            is_fp32=cis.backend_used != "cpu",
+            is_fp32=cis.backend_used != "cpu" or cis.eri_precision == "fp32",
         )
 
     x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)

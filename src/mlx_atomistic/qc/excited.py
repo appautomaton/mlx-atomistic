@@ -1122,6 +1122,9 @@ class CISResult:
         backend_used: Execution backend used by the CIS solver, ``"cpu"``,
             ``"metal"``, or ``None`` when omitted on manually constructed
             instances.
+        eri_precision: Three-center ERI precision of the `RIIntegrals` used by
+            the CIS solver, ``"fp64"``, ``"fp32"``, or ``None`` when omitted on
+            manually constructed instances.
     """
 
     excitation_energies: np.ndarray
@@ -1139,6 +1142,7 @@ class CISResult:
     n_occ_active: int
     n_virt: int
     backend_used: Literal["cpu", "metal"] | None = None
+    eri_precision: Literal["fp64", "fp32"] | None = None
 
     def __post_init__(self) -> None:
         e_ha = _freeze_array(self.excitation_energies, "excitation_energies")
@@ -1164,6 +1168,7 @@ class CISResult:
         n_oa = _require_pos_int(self.n_occ_active, "n_occ_active")
         n_v = _require_pos_int(self.n_virt, "n_virt")
         backend_used = _validate_optional_resolved_backend(self.backend_used, "backend_used")
+        eri_precision = _validate_optional_eri_precision(self.eri_precision)
 
         object.__setattr__(self, "excitation_energies", e_ha)
         object.__setattr__(self, "excitation_energies_ev", e_ev)
@@ -1180,6 +1185,7 @@ class CISResult:
         object.__setattr__(self, "n_occ_active", n_oa)
         object.__setattr__(self, "n_virt", n_v)
         object.__setattr__(self, "backend_used", backend_used)
+        object.__setattr__(self, "eri_precision", eri_precision)
 
     def __eq__(self, other: object) -> bool:
         """Compare two `CISResult` instances by exact value equality."""
@@ -1195,6 +1201,7 @@ class CISResult:
             and self.n_occ_active == other.n_occ_active
             and self.n_virt == other.n_virt
             and self.backend_used == other.backend_used
+            and self.eri_precision == other.eri_precision
             and np.array_equal(self.excitation_energies, other.excitation_energies)
             and np.array_equal(self.excitation_energies_ev, other.excitation_energies_ev)
             and np.array_equal(self.wavelengths_nm, other.wavelengths_nm)
@@ -2475,6 +2482,7 @@ def run_ri_cis(
         n_occ_active=n_occ_act,
         n_virt=n_virt,
         backend_used=resolved_backend,
+        eri_precision=ri_ints.eri_precision,
     )
 
 
