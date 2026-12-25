@@ -831,10 +831,11 @@ def test_testing_documentation_matches_linux_cpu_ci_and_opt_in_tiers():
     assert set(release) == {"build", "pypi-publish"}
     fast, full, build = ci["fast"], ci["full"], release["build"]
 
-    # Each lane runs exactly these options, and the documented commands are the same ones.
+    # Each lane runs these options, and the documented local commands match them.
     fast_command, options = _pytest_command(fast)
-    assert options == [*PARALLEL_FAST_OPTIONS, "--durations=25"]
-    assert fast_command in testing_doc
+    assert options == [*PARALLEL_FAST_OPTIONS, "--durations=25", "${args[@]+${args[@]}}"]
+    local_fast_command = fast_command.removesuffix(' ${args[@]+"${args[@]}"}')
+    assert local_fast_command in testing_doc
     full_command, options = _pytest_command(full)
     assert options == ["-rs", "--durations=25"]
     assert full_command in testing_doc
@@ -873,23 +874,39 @@ def test_pull_request_test_selector_workflow_and_consumer_boundaries():
     fast = _workflow_jobs("ci.yml")["fast"]
     step_names = list(fast)
 
+    assert 'CI_TEST_SELECTION_MODE: "report-only"\n' in fast[""]
     assert "fetch-depth: 2\n" in fast["Check out repository"]
     assert "id: mlx-cache\n" in fast["Cache MLX CPU kernels"]
+    assert "uses: actions/cache/restore@v6\n" in fast["Cache MLX CPU kernels"]
     planner_step = fast["Plan pull-request test selection"]
+    assert "id: test-plan\n" in planner_step
     assert "continue-on-error: true\n" in planner_step
     assert (
-        "run: uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --ci\n"
-        in planner_step
+        "run: uv run --no-project --python 3.13.12 python scripts/select_ci_tests.py --ci "
+        '--output-nul "${{ runner.temp }}/ci-selected-tests.nul"\n' in planner_step
     )
     assert "GITHUB_EVENT_NAME: ${{ github.event_name }}\n" in planner_step
     assert "GITHUB_EVENT_PATH: ${{ github.event_path }}\n" in planner_step
     assert "MLX_CPU_CACHE_HIT: ${{ steps.mlx-cache.outputs.cache-hit }}\n" in planner_step
     assert (
+        "MLX_CPU_CACHE_MATCHED_KEY: ${{ steps.mlx-cache.outputs.cache-matched-key }}\n"
+        in planner_step
+    )
+    save_step = fast["Save MLX CPU kernels"]
+    assert "id: cpu-tests\n" in fast["CPU test suite (not slow)"]
+    assert "uses: actions/cache/save@v6\n" in save_step
+    assert (
+        "if: steps.mlx-cache.outputs.cache-hit != 'true' && "
+        "steps.cpu-tests.outputs.executed_scope == 'broad'\n" in save_step
+    )
+    assert (
         step_names.index("Cache MLX CPU kernels")
         < step_names.index("Plan pull-request test selection")
         < step_names.index("CPU test suite (not slow)")
+        < step_names.index("Save MLX CPU kernels")
     )
     assert "scripts/select_ci_tests.py --base main --target HEAD" in testing_doc
+    assert 'CI_TEST_SELECTION_MODE: "report-only"' in testing_doc
 
     tracked = select_ci_tests.read_worktree_tracked(ROOT)
     assert tracked is not None

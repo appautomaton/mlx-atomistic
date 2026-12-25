@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import hashlib
 import json
 import os
 import platform
@@ -23,6 +24,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
+ALLOWED_MODES: frozenset[str] = frozenset({"report-only", "enforce", "broad"})
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 QC_TEST_RE = re.compile(r"^tests/test_qc_[A-Za-z0-9_]+\.py$")
 SAFE_TEST_RE = re.compile(r"^tests/test_[A-Za-z0-9_]+\.py$")
@@ -238,6 +240,34 @@ def _first_qc_reference(path: str, src: bytes, qc_exports: AbstractSet[str]) -> 
             ):
                 return f"qc_root_attr:{path}:{node.attr}"
         if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id in root_aliases
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and (node.args[1].value == "qc" or node.args[1].value in qc_exports)
+        ):
+            return f"qc_root_getattr:{path}:{node.args[1].value}"
+        if (
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Name) and node.func.id == "import_module")
+                or (isinstance(node.func, ast.Attribute) and node.func.attr == "import_module")
+            )
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith(".")
+            and (
+                node.args[0].value.lstrip(".") == "qc"
+                or node.args[0].value.lstrip(".").startswith("qc.")
+            )
+        ):
+            return f"qc_rel_import_module:{path}"
+        if (
             isinstance(node, ast.Constant)
             and isinstance(node.value, str)
             and id(node) not in doc_ids
@@ -355,8 +385,10 @@ def decide_selection(
             consumer_drift=drift,
         )
 
-    if mode != "report-only":
+    if mode not in ALLOWED_MODES:
         return _broad(f"invalid_mode:{mode}")
+    if mode == "broad":
+        return _broad("mode_forced_broad")
     if precheck_error is not None:
         return _broad(precheck_error)
     if changes is None:
@@ -408,11 +440,12 @@ def decide_selection(
     if drift:
         return _broad(f"consumer_drift:{drift[0]}", drift=drift)
 
+    actual_scope = "narrow" if (mode == "enforce" and event_name == "pull_request") else "broad"
     return SelectionPlan(
         mode=mode,
         event_name=event_name,
         proposed_scope="narrow",
-        actual_scope="broad",
+        actual_scope=actual_scope,
         reason="eligible_qc_allowlist",
         base_sha=base_sha,
         head_sha=head_sha,
@@ -711,11 +744,11 @@ def format_summary(plan: SelectionPlan, runner: RunnerSummary) -> str:
         else f"{plan.total_test_files} / {plan.total_test_files} (all non-slow)"
     )
     lines = [
-        "### Pull-request test selection summary",
+        "### Pull-request test selection plan",
         "",
         f"- Mode: `{plan.mode}` (event `{plan.event_name}`)",
-        f"- Proposed scope: `{plan.proposed_scope}`",
-        f"- Executed scope: `{plan.actual_scope}`",
+        f"- Planned scope: `{plan.proposed_scope}`",
+        f"- Target execution scope: `{plan.actual_scope}`",
         f"- Reason: `{plan.reason}`",
         f"- Revisions: base `{plan.base_sha[:12] or 'unknown'}`, "
         f"head `{plan.head_sha[:12] or 'unknown'}`, "
@@ -744,6 +777,48 @@ def format_summary(plan: SelectionPlan, runner: RunnerSummary) -> str:
     return "\n".join(lines) + "\n"
 
 
+def write_ci_outputs(
+    plan: SelectionPlan,
+    *,
+    output_nul: Path | None = None,
+    github_output: Path | None = None,
+) -> tuple[int, str]:
+    """Write an atomic NUL manifest plus count and SHA-256 outputs for pre-launch verification."""
+
+    narrow_ready = (
+        plan.mode == "enforce"
+        and plan.event_name == "pull_request"
+        and plan.actual_scope == "narrow"
+        and bool(plan.selected_tests)
+        and all(SAFE_TEST_RE.fullmatch(path) for path in plan.selected_tests)
+    )
+    target_scope = "narrow" if narrow_ready else "broad"
+    manifest_count = 0
+    manifest_sha256 = ""
+
+    if output_nul is not None:
+        tmp_nul = output_nul.with_name(f".{output_nul.name}.{os.getpid()}.tmp")
+        with contextlib.suppress(OSError):
+            output_nul.unlink()
+        with contextlib.suppress(OSError):
+            tmp_nul.unlink()
+        if narrow_ready:
+            payload = "".join(f"{path}\x00" for path in plan.selected_tests).encode("ascii")
+            output_nul.parent.mkdir(parents=True, exist_ok=True)
+            tmp_nul.write_bytes(payload)
+            os.replace(tmp_nul, output_nul)
+            manifest_count = len(plan.selected_tests)
+            manifest_sha256 = hashlib.sha256(payload).hexdigest()
+
+    if github_output is not None:
+        with github_output.open("a", encoding="utf-8") as handle:
+            handle.write(f"planned_scope={plan.proposed_scope}\n")
+            handle.write(f"target_scope={target_scope}\n")
+            handle.write(f"manifest_count={manifest_count}\n")
+            handle.write(f"manifest_sha256={manifest_sha256}\n")
+    return manifest_count, manifest_sha256
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -758,6 +833,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Target Git revision for local diff replay (default: HEAD).",
     )
     parser.add_argument(
+        "--mode",
+        default=None,
+        help="Selection mode: report-only (default), enforce, or broad.",
+    )
+    parser.add_argument(
+        "--output-nul",
+        type=Path,
+        default=None,
+        help="Write NUL-delimited selected test files when actual_scope is narrow.",
+    )
+    parser.add_argument(
         "--repo",
         type=Path,
         default=Path(__file__).resolve().parent.parent,
@@ -768,20 +854,34 @@ def main(argv: list[str] | None = None) -> int:
     if not args.ci and not args.base:
         parser.error("pass --ci for GitHub Actions or --base <rev> for local replay")
 
+    raw_mode = args.mode if args.mode is not None else os.environ.get("CI_TEST_SELECTION_MODE")
+    eff_mode = (raw_mode if raw_mode is not None else "report-only").strip() or "report-only"
+    gh_out_raw = os.environ.get("GITHUB_OUTPUT", "").strip()
+    gh_out = Path(gh_out_raw) if gh_out_raw else None
+
     try:
         plan = (
-            plan_from_ci_env(args.repo, mode="report-only")
+            plan_from_ci_env(args.repo, mode=eff_mode)
             if args.ci
-            else plan_local_diff(args.repo, args.base, args.target, mode="report-only")
+            else plan_local_diff(args.repo, args.base, args.target, mode=eff_mode)
         )
         runner = collect_runner_summary()
         report = format_summary(plan, runner)
+        write_ci_outputs(plan, output_nul=args.output_nul, github_output=gh_out)
     except Exception as exc:
+        if args.output_nul is not None:
+            with contextlib.suppress(OSError):
+                args.output_nul.unlink()
+        if gh_out is not None:
+            with contextlib.suppress(OSError), gh_out.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    "planned_scope=broad\ntarget_scope=broad\nmanifest_count=0\nmanifest_sha256=\n"
+                )
         report = (
-            "### Pull-request test selection summary\n\n"
-            "- Mode: `report-only`\n"
-            "- Proposed scope: `broad`\n"
-            "- Executed scope: `broad`\n"
+            "### Pull-request test selection plan\n\n"
+            f"- Mode: `{eff_mode}`\n"
+            "- Planned scope: `broad`\n"
+            "- Target execution scope: `broad`\n"
             f"- Reason: `planner_exception:{type(exc).__name__}`\n"
         )
 

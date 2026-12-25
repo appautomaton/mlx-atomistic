@@ -149,6 +149,16 @@ def test_malformed_raw_diff_and_missing_required_files_go_broad(repo_tracked) ->
         ),
         ("tests/helpers/unlisted_helper.py", "def f(term):\n    return KSForceTerm\n", True),
         (
+            "tests/test_unlisted_getattr.py",
+            "import mlx_atomistic as ma\nx = getattr(ma, 'run_rhf')\n",
+            True,
+        ),
+        (
+            "src/mlx_atomistic/unlisted_rel_dyn.py",
+            "import importlib\nimportlib.import_module('.qc.mol_xc', __package__)\n",
+            True,
+        ),
+        (
             "src/mlx_atomistic/doc_only.py",
             '"""Mentions `QCForceTerm` and mlx_atomistic.qc in prose."""\nx = 1\n',
             False,
@@ -268,8 +278,8 @@ def test_ci_merge_parent_verification_and_step_summary(tmp_path: Path) -> None:
     assert sel.classify_mlx_cache({}) == "unknown"
 
     summary_md = sel.format_summary(plan, sel.collect_runner_summary(env))
-    assert "Proposed scope: `narrow`" in summary_md
-    assert "Executed scope: `broad`" in summary_md
+    assert "Planned scope: `narrow`" in summary_md
+    assert "Target execution scope: `broad`" in summary_md
     assert "MLX CPU cache status: `exact`" in summary_md
 
 
@@ -292,3 +302,258 @@ def test_replay_pr163_pr164_and_recent_main_merges() -> None:
         if sel.plan_local_diff(ROOT, f"{rev}^1", rev).proposed_scope == "narrow"
     ]
     assert narrow_shas == ["934cee8", "41cd918", "54ca559", "de3df4c", "2e334a3"]
+
+
+def _extract_fast_pytest_shell_block() -> str:
+    lines = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8").splitlines()
+    start = lines.index("      - name: CPU test suite (not slow)")
+    run_idx = next(i for i in range(start, len(lines)) if lines[i] == "        run: |")
+    body: list[str] = []
+    for line in lines[run_idx + 1 :]:
+        if line and not line.startswith(" " * 10):
+            break
+        body.append(line[10:] if line.startswith(" " * 10) else "")
+    return "\n".join(body).strip() + "\n"
+
+
+def test_activation_modes_nul_outputs_and_workflow_shell_runner(
+    repo_tracked,
+    tmp_path: Path,
+) -> None:
+    modes, loader = repo_tracked
+    change = (sel.ChangedRecord("100644", "100644", "M", "src/mlx_atomistic/qc/mol_xc.py"),)
+
+    enforce_pr = sel.decide_selection(
+        change,
+        modes,
+        loader,
+        mode="enforce",
+        event_name="pull_request",
+    )
+    assert enforce_pr.proposed_scope == "narrow" and enforce_pr.actual_scope == "narrow"
+
+    enforce_push = sel.decide_selection(change, modes, loader, mode="enforce", event_name="push")
+    assert enforce_push.proposed_scope == "narrow" and enforce_push.actual_scope == "broad"
+
+    forced_broad = sel.decide_selection(
+        change,
+        modes,
+        loader,
+        mode="broad",
+        event_name="pull_request",
+    )
+    assert forced_broad.proposed_scope == "broad" and forced_broad.reason == "mode_forced_broad"
+
+    bad_mode = sel.decide_selection(change, modes, loader, mode="bogus", event_name="pull_request")
+    assert bad_mode.proposed_scope == "broad" and bad_mode.reason == "invalid_mode:bogus"
+
+    nul_path = tmp_path / "ci-selected-tests.nul"
+    gh_out = tmp_path / "github_output.txt"
+    exp_count, exp_sha = sel.write_ci_outputs(
+        enforce_pr,
+        output_nul=nul_path,
+        github_output=gh_out,
+    )
+    assert nul_path.is_file()
+    assert exp_count == len(enforce_pr.selected_tests) and len(exp_sha) == 64
+    out_txt = gh_out.read_text(encoding="utf-8")
+    assert "planned_scope=narrow\n" in out_txt and "target_scope=narrow\n" in out_txt
+
+    # Switching back to report-only or broad deletes any stale NUL manifest.
+    gh_out_broad = tmp_path / "github_output_broad.txt"
+    b_count, b_sha = sel.write_ci_outputs(
+        forced_broad,
+        output_nul=nul_path,
+        github_output=gh_out_broad,
+    )
+    assert not nul_path.exists() and b_count == 0 and b_sha == ""
+    assert "target_scope=broad\n" in gh_out_broad.read_text(encoding="utf-8")
+
+    # Exercise the real ci.yml shell block with a stubbed uv executable.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_log = tmp_path / "uv_calls.jsonl"
+    step_out = tmp_path / "cpu_tests_output.txt"
+    step_sum = tmp_path / "step_summary.md"
+    uv_stub = bin_dir / "uv"
+    uv_stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "with open(os.environ['UV_CALLS_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "sys.exit(int(os.environ.get('UV_FAKE_EXIT', '0')))\n",
+        encoding="utf-8",
+    )
+    uv_stub.chmod(0o755)
+    raw_block = _extract_fast_pytest_shell_block()
+
+    def _run_block(
+        *,
+        event: str,
+        mode: str,
+        plan_outcome: str,
+        target_scope: str,
+        count_str: str,
+        sha_str: str,
+        exit_code: int = 0,
+    ) -> tuple[int, list[list[str]], str, str]:
+        calls_log.unlink(missing_ok=True)
+        step_out.unlink(missing_ok=True)
+        step_sum.unlink(missing_ok=True)
+        script = (
+            raw_block.replace("${{ steps.test-plan.outcome }}", plan_outcome)
+            .replace("${{ steps.test-plan.outputs.target_scope }}", target_scope)
+            .replace("${{ steps.test-plan.outputs.manifest_count }}", count_str)
+            .replace("${{ steps.test-plan.outputs.manifest_sha256 }}", sha_str)
+            .replace("${{ runner.temp }}", str(tmp_path))
+        )
+        env = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "GITHUB_EVENT_NAME": event,
+            "CI_TEST_SELECTION_MODE": mode,
+            "GITHUB_OUTPUT": str(step_out),
+            "GITHUB_STEP_SUMMARY": str(step_sum),
+            "UV_CALLS_LOG": str(calls_log),
+            "UV_FAKE_EXIT": str(exit_code),
+        }
+        proc = subprocess.run(
+            ["/bin/bash", "-euo", "pipefail", "-c", script],
+            cwd=ROOT,
+            env=env,
+            check=False,
+        )
+        recorded = [
+            json.loads(line)
+            for line in calls_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        return (
+            proc.returncode,
+            recorded,
+            step_out.read_text(encoding="utf-8"),
+            step_sum.read_text(encoding="utf-8"),
+        )
+
+    exp_count, exp_sha = sel.write_ci_outputs(enforce_pr, output_nul=nul_path)
+
+    # 1. Default report-only runs broad even when NUL file exists.
+    rc, calls, out_kv, sum_txt = _run_block(
+        event="pull_request",
+        mode="report-only",
+        plan_outcome="success",
+        target_scope="broad",
+        count_str="0",
+        sha_str="",
+    )
+    assert rc == 0 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+    assert "executed_scope=broad\n" in out_kv
+
+    # 2. Enforce on pull_request with verified outcome, count, and SHA-256 narrows cleanly.
+    rc, calls, out_kv, sum_txt = _run_block(
+        event="pull_request",
+        mode="enforce",
+        plan_outcome="success",
+        target_scope="narrow",
+        count_str=str(exp_count),
+        sha_str=exp_sha,
+    )
+    assert rc == 0 and len(calls) == 1
+    idx = calls[0].index("--durations=25")
+    assert tuple(calls[0][idx + 1 :]) == enforce_pr.selected_tests
+    assert "executed_scope=narrow\n" in out_kv
+    assert "Actual test launch: `narrow`" in sum_txt
+
+    # 3. Failed planner outcome stays broad even if narrow outputs and valid file exist.
+    rc, calls, out_kv, sum_txt = _run_block(
+        event="pull_request",
+        mode="enforce",
+        plan_outcome="failure",
+        target_scope="narrow",
+        count_str=str(exp_count),
+        sha_str=exp_sha,
+    )
+    assert rc == 0 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+    assert "executed_scope=broad\n" in out_kv
+    assert "planner_outcome_failure" in sum_txt
+
+    # 4. Truncated NUL manifest with a valid first path + fake failing pytest goes broad
+    #    without accepting the valid prefix, records broad fallback, and keeps exit code 1.
+    import hashlib
+
+    truncated_bytes = b"tests/test_qc_mol_xc.py\x00tests/test_qc_mol_ks.p"
+    nul_path.write_bytes(truncated_bytes)
+    rc, calls, out_kv, sum_txt = _run_block(
+        event="pull_request",
+        mode="enforce",
+        plan_outcome="success",
+        target_scope="narrow",
+        count_str=str(exp_count),
+        sha_str=exp_sha,
+        exit_code=1,
+    )
+    assert rc == 1 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+    assert "executed_scope=broad\n" in out_kv
+    assert "manifest_digest_mismatch" in sum_txt
+
+    # Even if a truncated stream somehow matched its digest, trailing non-NUL bytes or
+    # wrong entry count still reject the prefix and fall back broad while keeping exit 1.
+    trunc_sha = hashlib.sha256(truncated_bytes).hexdigest()
+    rc, calls, out_kv, sum_txt = _run_block(
+        event="pull_request",
+        mode="enforce",
+        plan_outcome="success",
+        target_scope="narrow",
+        count_str="2",
+        sha_str=trunc_sha,
+        exit_code=1,
+    )
+    assert rc == 1 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+    assert "executed_scope=broad\n" in out_kv
+    assert "manifest_entry_or_count_mismatch" in sum_txt
+
+    # 5. Unreadable or symlinked manifest falls back broad without aborting under set -eo pipefail.
+    if hasattr(nul_path, "chmod"):
+        sel.write_ci_outputs(enforce_pr, output_nul=nul_path)
+        nul_path.chmod(0o000)
+        try:
+            rc, calls, out_kv, sum_txt = _run_block(
+                event="pull_request",
+                mode="enforce",
+                plan_outcome="success",
+                target_scope="narrow",
+                count_str=str(exp_count),
+                sha_str=exp_sha,
+            )
+        finally:
+            nul_path.chmod(0o644)
+        assert rc == 0 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+        assert "executed_scope=broad\n" in out_kv
+
+    real_nul = tmp_path / "real-manifest.nul"
+    sel.write_ci_outputs(enforce_pr, output_nul=real_nul)
+    nul_path.unlink(missing_ok=True)
+    nul_path.symlink_to(real_nul)
+    rc, calls, out_kv, _ = _run_block(
+        event="pull_request",
+        mode="enforce",
+        plan_outcome="success",
+        target_scope="narrow",
+        count_str=str(exp_count),
+        sha_str=exp_sha,
+    )
+    assert rc == 0 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+    assert "executed_scope=broad\n" in out_kv
+    nul_path.unlink()
+
+    # 6. Push event never narrows even if mode=enforce.
+    sel.write_ci_outputs(enforce_pr, output_nul=nul_path)
+    rc, calls, out_kv, _ = _run_block(
+        event="push",
+        mode="enforce",
+        plan_outcome="success",
+        target_scope="narrow",
+        count_str=str(exp_count),
+        sha_str=exp_sha,
+    )
+    assert rc == 0 and len(calls) == 1 and calls[0][-1] == "--durations=25"
+    assert "executed_scope=broad\n" in out_kv
