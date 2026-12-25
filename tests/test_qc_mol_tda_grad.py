@@ -1,0 +1,988 @@
+"""Deterministic tests for analytical molecular RI-TDA gradients and TDAForceTerm."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+from dataclasses import replace
+
+import mlx.core as mx
+import numpy as np
+import pytest
+
+import mlx_atomistic.qc.mol_tda_grad as mol_tda_grad
+from mlx_atomistic.core import Cell
+from mlx_atomistic.qc.basis import default_aux_basis, load_basis
+from mlx_atomistic.qc.embedding import PointChargeField
+from mlx_atomistic.qc.excited_grad import run_ri_cis_gradient
+from mlx_atomistic.qc.integrals import build_ri_integrals
+from mlx_atomistic.qc.mol_grids import build_molecular_grid, prepare_grid_ao_cache
+from mlx_atomistic.qc.mol_ks import RKSConfig, build_ri_b_lr_tensor, run_rks
+from mlx_atomistic.qc.mol_tda_grad import (
+    RITDAGradientResult,
+    TDAForceTerm,
+    build_gxc_contraction_rks,
+    resolve_tda_grad_backend,
+    resolve_tda_grid_backend,
+    ri_tda_gradient,
+    run_ri_tda_gradient,
+)
+from mlx_atomistic.qc.mol_tddft import (
+    build_fxc_contraction_rks,
+    run_ri_tda,
+    run_ri_tddft,
+)
+from mlx_atomistic.qc.mol_xc import resolve_functional
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+from mlx_atomistic.qc.state_tracking import StateTrackingError
+
+_H2O_SYMBOLS = ("O", "H", "H")
+_H2O_POS_BOHR = np.array(
+    [
+        [0.02, -0.03, 0.01],
+        [0.05, 1.48, 1.07],
+        [-0.04, -1.39, 1.15],
+    ],
+    dtype=np.float64,
+)
+_FD_STEP_BOHR = 1e-4
+_TEST_GRID_RADIAL = 10
+_TEST_GRID_ANGULAR = 7
+_ALL_DFT_FUNCTIONALS = ("svwn", "pbe", "blyp", "pbe0", "b3lyp", "cam-b3lyp")
+
+
+def _make_h2o(pos_bohr: np.ndarray | None = None) -> MolecularSystem:
+    coords = _H2O_POS_BOHR if pos_bohr is None else pos_bohr
+    return MolecularSystem.from_positions(_H2O_SYMBOLS, coords, unit="bohr")
+
+
+def _make_fast_grid(system: MolecularSystem):
+    return build_molecular_grid(
+        system,
+        level="coarse",
+        n_radial=_TEST_GRID_RADIAL,
+        angular_degree=_TEST_GRID_ANGULAR,
+    )
+
+
+def _tight_rks_config(functional: str) -> RKSConfig:
+    return RKSConfig(
+        functional=functional,
+        grid_level="coarse",
+        grid_backend="cpu",
+        max_iterations=150,
+        energy_tol=1e-12,
+        density_tol=1e-10,
+        grad_tol=1e-10,
+        backend="cpu",
+    )
+
+
+def _build_geom_bundle(
+    pos_bohr: np.ndarray,
+    basis_name: str,
+    *,
+    point_charges: PointChargeField | None = None,
+    need_lr: bool = True,
+    n_radial: int = _TEST_GRID_RADIAL,
+    angular_degree: int = _TEST_GRID_ANGULAR,
+):
+    sys = _make_h2o(pos_bohr)
+    orb = load_basis(sys, basis_name)
+    aux = load_basis(sys, default_aux_basis(basis_name, role="jkfit"))
+    ints = build_ri_integrals(sys, orb, aux_basis=aux, point_charges=point_charges)
+    grid = build_molecular_grid(
+        sys,
+        level="coarse",
+        n_radial=n_radial,
+        angular_degree=angular_degree,
+    )
+    ao_cache = prepare_grid_ao_cache(orb, grid, deriv=1)
+    b_lr = build_ri_b_lr_tensor(orb, aux, 0.33) if need_lr else None
+    return sys, orb, aux, ints, grid, ao_cache, b_lr
+
+
+_H2O_DIRECTIONS: tuple[np.ndarray, ...] = tuple(
+    v / float(np.linalg.norm(v))
+    for v in (
+        np.array([[0.5, -0.3, 0.2], [-0.4, 0.6, -0.1], [-0.1, -0.3, -0.1]], dtype=np.float64),
+        np.array([[-0.2, 0.5, -0.4], [0.3, -0.2, 0.5], [-0.1, -0.3, -0.1]], dtype=np.float64),
+        np.array([[0.1, 0.2, 0.6], [0.5, 0.1, -0.4], [-0.6, -0.3, -0.2]], dtype=np.float64),
+    )
+)
+
+
+@pytest.fixture(scope="module")
+def h2o_sto3g_fd_bundles():
+    """Precompute displaced STO-3G geometry bundles once for all functional FD checks."""
+
+    base = _build_geom_bundle(_H2O_POS_BOHR, "sto-3g", need_lr=True)
+    displaced = []
+    for u in _H2O_DIRECTIONS[:2]:
+        displaced.append(
+            (
+                u,
+                _build_geom_bundle(_H2O_POS_BOHR + _FD_STEP_BOHR * u, "sto-3g", need_lr=True),
+                _build_geom_bundle(_H2O_POS_BOHR - _FD_STEP_BOHR * u, "sto-3g", need_lr=True),
+            )
+        )
+    return base, displaced
+
+
+def test_gxc_hyperkernel_matches_finite_difference(h2o_sto3g_fd_bundles):
+    """Verify V_gxc matches central FD of <X | f_xc[D + eps * M] | X> to <= 1e-10."""
+
+    sys0, orb0, _, ints0, grid0, cache0, b_lr0 = h2o_sto3g_fd_bundles[0]
+    rng = np.random.default_rng(17)
+
+    for func in ("lda", "pbe", "blyp", "pbe0", "b3lyp", "cam-b3lyp"):
+        spec = resolve_functional(func)
+        b_lr_use = b_lr0 if spec.lr_exchange_beta != 0.0 else None
+        rks = run_rks(
+            ints0,
+            orb0,
+            grid0,
+            functional=spec,
+            b_tensor_lr=b_lr_use,
+            config=_tight_rks_config(spec.name),
+        )
+        d0 = rks.density_matrix
+        c_occ = rks.mo_coefficients[:, : rks.n_occ]
+        c_vir = rks.mo_coefficients[:, rks.n_occ :]
+        k_vo = rng.standard_normal((c_vir.shape[1], c_occ.shape[1])) * 0.2
+        delta_p = c_vir @ k_vo @ c_occ.T
+        delta_p = delta_p + delta_p.T
+
+        for spin in ("singlet", "triplet"):
+            tda = run_ri_tda(
+                rks,
+                ints0,
+                system=sys0,
+                basis=orb0,
+                b_lr_tensor=b_lr_use,
+                grid=grid0,
+                n_roots=2,
+                spin_state=spin,
+                tol=1e-11,
+                ao_cache=cache0,
+            )
+            r_ao = c_occ @ tda.amplitudes[0] @ c_vir.T
+            p_r = r_ao + r_ao.T
+
+            v_gxc = build_gxc_contraction_rks(
+                orb0,
+                grid0,
+                d0,
+                p_r,
+                spec,
+                spin_state=spin,
+                ao_cache=cache0,
+                grid_backend="cpu",
+            )
+            assert np.allclose(v_gxc, v_gxc.T, atol=1e-14)
+            ana = float(np.sum(delta_p * v_gxc))
+
+            eps = 5e-4
+            f_p1 = build_fxc_contraction_rks(
+                orb0, grid0, d0 + eps * delta_p, p_r, spec, spin_state=spin, ao_cache=cache0
+            )
+            f_m1 = build_fxc_contraction_rks(
+                orb0, grid0, d0 - eps * delta_p, p_r, spec, spin_state=spin, ao_cache=cache0
+            )
+            f_p2 = build_fxc_contraction_rks(
+                orb0, grid0, d0 + 2.0 * eps * delta_p, p_r, spec, spin_state=spin, ao_cache=cache0
+            )
+            f_m2 = build_fxc_contraction_rks(
+                orb0, grid0, d0 - 2.0 * eps * delta_p, p_r, spec, spin_state=spin, ao_cache=cache0
+            )
+            e_p1 = 0.5 * float(np.sum(p_r * f_p1))
+            e_m1 = 0.5 * float(np.sum(p_r * f_m1))
+            e_p2 = 0.5 * float(np.sum(p_r * f_p2))
+            e_m2 = 0.5 * float(np.sum(p_r * f_m2))
+            fd = (-e_p2 + 8.0 * e_p1 - 8.0 * e_m1 + e_m2) / (12.0 * eps)
+            assert abs(ana - fd) <= 1e-10, (
+                f"{func} {spin}: ana={ana}, fd={fd}, diff={abs(ana - fd)}"
+            )
+
+
+def test_hf_parity_with_ri_cis_gradient(h2o_sto3g_fd_bundles):
+    """Verify functional='hf' reproduces run_ri_cis_gradient to machine precision."""
+
+    sys0, orb0, aux0, ints0, grid0, _, _ = h2o_sto3g_fd_bundles[0]
+    for spin in ("singlet", "triplet"):
+        cis_res = run_ri_cis_gradient(
+            sys0,
+            orb0,
+            state_index=1,
+            spin_state=spin,
+            aux_basis=aux0,
+            integrals=ints0,
+            backend="cpu",
+        )
+        tda_res = run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="hf",
+            state_index=1,
+            spin_state=spin,
+            aux_basis=aux0,
+            grid=grid0,
+            integrals=ints0,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+        assert ri_tda_gradient is run_ri_tda_gradient
+        assert tda_res.functional == "hf"
+        assert tda_res.cpks_converged
+        assert np.allclose(tda_res.gradient, cis_res.gradient, atol=1e-12, rtol=0.0)
+        assert np.allclose(tda_res.rks_gradient, cis_res.rhf_gradient, atol=1e-12, rtol=0.0)
+        assert np.allclose(
+            tda_res.tda_excitation_gradient,
+            cis_res.cis_excitation_gradient,
+            atol=1e-12,
+            rtol=0.0,
+        )
+
+
+@pytest.mark.parametrize("functional", _ALL_DFT_FUNCTIONALS)
+def test_dft_nuclear_gradient_fd_parity(functional, h2o_sto3g_fd_bundles):
+    """Verify full 9-coord central FD parity for S1 and T1 across all DFT functionals."""
+
+    base, displaced = h2o_sto3g_fd_bundles
+    sys0, orb0, aux0, ints0, grid0, cache0, b_lr0 = base
+    spec = resolve_functional(functional)
+    b_lr_use = b_lr0 if spec.lr_exchange_beta != 0.0 else None
+    cfg = _tight_rks_config(spec.name)
+
+    rks0 = run_rks(ints0, orb0, grid0, functional=spec, b_tensor_lr=b_lr_use, config=cfg)
+
+    disp_rks: list[tuple[np.ndarray, object, object]] = []
+    for u, bp, bm in displaced:
+        rks_p = run_rks(
+            bp[3],
+            bp[1],
+            bp[4],
+            functional=spec,
+            b_tensor_lr=bp[6] if spec.lr_exchange_beta != 0.0 else None,
+            config=cfg,
+            initial_density=rks0.density_matrix,
+        )
+        rks_m = run_rks(
+            bm[3],
+            bm[1],
+            bm[4],
+            functional=spec,
+            b_tensor_lr=bm[6] if spec.lr_exchange_beta != 0.0 else None,
+            config=cfg,
+            initial_density=rks0.density_matrix,
+        )
+        disp_rks.append((u, (bp, rks_p), (bm, rks_m)))
+
+    for spin in ("singlet", "triplet"):
+        res = run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional=functional,
+            spin_state=spin,
+            state_index=1,
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks0,
+            integrals=ints0,
+            b_tensor_lr=b_lr_use,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+        assert res.cpks_converged
+        assert res.functional == spec.name
+        assert res.spin_state == spin
+        assert res.state_index == 1
+        assert res.backend_used == "cpu"
+        assert res.grid_backend_used == "cpu"
+        assert float(np.max(np.abs(np.sum(res.gradient, axis=0)))) <= 1e-12
+
+        max_err = 0.0
+        for u, (bp, rks_p), (bm, rks_m) in disp_rks:
+            tda_p = run_ri_tda(
+                rks_p,
+                bp[3],
+                system=bp[0],
+                basis=bp[1],
+                b_lr_tensor=bp[6] if spec.lr_exchange_beta != 0.0 else None,
+                grid=bp[4],
+                n_roots=2,
+                spin_state=spin,
+                tol=1e-11,
+                ao_cache=bp[5],
+            )
+            tda_m = run_ri_tda(
+                rks_m,
+                bm[3],
+                system=bm[0],
+                basis=bm[1],
+                b_lr_tensor=bm[6] if spec.lr_exchange_beta != 0.0 else None,
+                grid=bm[4],
+                n_roots=2,
+                spin_state=spin,
+                tol=1e-11,
+                ao_cache=bm[5],
+            )
+            ep = float(rks_p.total_energy) + float(tda_p.excitation_energies[0])
+            em = float(rks_m.total_energy) + float(tda_m.excitation_energies[0])
+            fd_val = (ep - em) / (2.0 * _FD_STEP_BOHR)
+            ana_val = float(np.sum(res.gradient * u))
+            max_err = max(max_err, abs(ana_val - fd_val))
+
+        assert max_err <= 2e-5, f"{functional} {spin} max_fd_err={max_err:.3e}"
+        assert max_err <= 1e-6, f"{functional} {spin} exceeded tight 1e-6 target: {max_err:.3e}"
+
+
+def test_cam_b3lyp_631gs_frozen_core_fd_parity():
+    """Verify CAM-B3LYP H2O / 6-31G* with n_frozen=1 matches central FD for S1 and T1."""
+
+    spec = resolve_functional("cam-b3lyp")
+    cfg = _tight_rks_config("cam-b3lyp")
+    sys0, orb0, aux0, ints0, grid0, _, b_lr0 = _build_geom_bundle(
+        _H2O_POS_BOHR, "6-31g*", need_lr=True, n_radial=8, angular_degree=5
+    )
+    rks0 = run_rks(ints0, orb0, grid0, functional=spec, b_tensor_lr=b_lr0, config=cfg)
+
+    disp_dirs = []
+    for u in _H2O_DIRECTIONS[:2]:
+        bp = _build_geom_bundle(
+            _H2O_POS_BOHR + _FD_STEP_BOHR * u,
+            "6-31g*",
+            need_lr=True,
+            n_radial=8,
+            angular_degree=5,
+        )
+        bm = _build_geom_bundle(
+            _H2O_POS_BOHR - _FD_STEP_BOHR * u,
+            "6-31g*",
+            need_lr=True,
+            n_radial=8,
+            angular_degree=5,
+        )
+        rks_p = run_rks(
+            bp[3],
+            bp[1],
+            bp[4],
+            functional=spec,
+            b_tensor_lr=bp[6],
+            config=cfg,
+            initial_density=rks0.density_matrix,
+        )
+        rks_m = run_rks(
+            bm[3],
+            bm[1],
+            bm[4],
+            functional=spec,
+            b_tensor_lr=bm[6],
+            config=cfg,
+            initial_density=rks0.density_matrix,
+        )
+        disp_dirs.append((u, bp, rks_p, bm, rks_m))
+
+    for spin in ("singlet", "triplet"):
+        res = run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="cam-b3lyp",
+            spin_state=spin,
+            state_index=1,
+            n_frozen=1,
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks0,
+            integrals=ints0,
+            b_tensor_lr=b_lr0,
+            backend="cpu",
+            grid_backend="cpu",
+        )
+        assert res.cpks_converged
+        assert res.n_frozen == 1
+        assert float(np.max(np.abs(np.sum(res.gradient, axis=0)))) <= 1e-12
+
+        for u, bp, rks_p, bm, rks_m in disp_dirs:
+            tda_p = run_ri_tda(
+                rks_p,
+                bp[3],
+                system=bp[0],
+                basis=bp[1],
+                b_lr_tensor=bp[6],
+                grid=bp[4],
+                n_roots=2,
+                spin_state=spin,
+                n_frozen=1,
+                tol=1e-11,
+                ao_cache=bp[5],
+            )
+            tda_m = run_ri_tda(
+                rks_m,
+                bm[3],
+                system=bm[0],
+                basis=bm[1],
+                b_lr_tensor=bm[6],
+                grid=bm[4],
+                n_roots=2,
+                spin_state=spin,
+                n_frozen=1,
+                tol=1e-11,
+                ao_cache=bm[5],
+            )
+            ep = float(rks_p.total_energy) + float(tda_p.excitation_energies[0])
+            em = float(rks_m.total_energy) + float(tda_m.excitation_energies[0])
+            fd_dir = (ep - em) / (2.0 * _FD_STEP_BOHR)
+            ana_dir = float(np.sum(res.gradient * u))
+            assert abs(ana_dir - fd_dir) <= 2e-6
+
+
+def test_qmmm_point_charge_gradient_fd_parity_and_translational_invariance():
+    """Verify QM and MM gradients match central FD and satisfy sum(F_QM + F_MM) == 0."""
+
+    from mlx_atomistic.qc._gto_kernels import compute_nuclear_matrix
+    from mlx_atomistic.qc.embedding import (
+        compute_point_charge_attraction,
+        nuclear_mm_repulsion_energy,
+    )
+    from mlx_atomistic.qc.grad import _make_local_ri_integrals
+
+    pc = PointChargeField(
+        coords_bohr=np.array(
+            [[3.2, -0.8, 1.5], [-2.7, 2.1, -1.3], [0.9, -3.1, -2.2]],
+            dtype=np.float64,
+        ),
+        charges=np.array([0.45, -0.35, 0.25], dtype=np.float64),
+    )
+    spec = resolve_functional("cam-b3lyp")
+    cfg = _tight_rks_config("cam-b3lyp")
+    sys0, orb0, aux0, ints0, grid0, cache0, b_lr0 = _build_geom_bundle(
+        _H2O_POS_BOHR, "sto-3g", point_charges=pc, need_lr=True
+    )
+    nuc_qm0 = compute_nuclear_matrix(sys0.atomic_numbers, sys0.positions_bohr, orb0)
+
+    rks0_mm = run_rks(ints0, orb0, grid0, functional=spec, b_tensor_lr=b_lr0, config=cfg)
+    res = run_ri_tda_gradient(
+        sys0,
+        orb0,
+        functional="cam-b3lyp",
+        spin_state="singlet",
+        state_index=1,
+        aux_basis=aux0,
+        grid=grid0,
+        point_charges=pc,
+        rks_result=rks0_mm,
+        integrals=ints0,
+        b_tensor_lr=b_lr0,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    assert res.cpks_converged
+    assert res.mm_gradient is not None and res.mm_forces is not None
+    assert res.mm_gradient.shape == (3, 3)
+
+    net_force = np.sum(res.forces, axis=0) + np.sum(res.mm_forces, axis=0)
+    assert float(np.max(np.abs(net_force))) <= 1e-11
+
+    def _eval_qm_displaced(pos_qm: np.ndarray) -> float:
+        s, orb, _, ints, grid, cache, b_lr = _build_geom_bundle(
+            pos_qm, "sto-3g", point_charges=pc, need_lr=True
+        )
+        rks = run_rks(
+            ints,
+            orb,
+            grid,
+            functional=spec,
+            b_tensor_lr=b_lr,
+            config=cfg,
+            initial_density=rks0_mm.density_matrix,
+        )
+        tda = run_ri_tda(
+            rks,
+            ints,
+            system=s,
+            basis=orb,
+            b_lr_tensor=b_lr,
+            grid=grid,
+            n_roots=2,
+            spin_state="singlet",
+            tol=1e-11,
+            ao_cache=cache,
+        )
+        return float(rks.total_energy) + float(tda.excitation_energies[0])
+
+    def _eval_mm_displaced(pc_cur: PointChargeField) -> float:
+        v_mm = compute_point_charge_attraction(pc_cur, orb0, backend="cpu")
+        e_nuc_tot = sys0.nuclear_repulsion_energy + nuclear_mm_repulsion_energy(sys0, pc_cur)
+        ints_cur = _make_local_ri_integrals(
+            sys0,
+            orb0,
+            aux0,
+            overlap=ints0.overlap,
+            kinetic=ints0.kinetic,
+            nuclear=nuc_qm0 + v_mm,
+            b_scf=ints0.b_tensor,
+            nuclear_repulsion_energy=e_nuc_tot,
+            point_charges=pc_cur,
+            eri_precision=ints0.eri_precision,
+            eri_schwarz_tol=ints0.eri_schwarz_tol,
+        )
+        rks = run_rks(
+            ints_cur,
+            orb0,
+            grid0,
+            functional=spec,
+            b_tensor_lr=b_lr0,
+            config=cfg,
+            initial_density=rks0_mm.density_matrix,
+        )
+        tda = run_ri_tda(
+            rks,
+            ints_cur,
+            system=sys0,
+            basis=orb0,
+            b_lr_tensor=b_lr0,
+            grid=grid0,
+            n_roots=2,
+            spin_state="singlet",
+            tol=1e-11,
+            ao_cache=cache0,
+        )
+        return float(rks.total_energy) + float(tda.excitation_energies[0])
+
+    # Check QM forces across two independent full-molecule directions.
+    for u in _H2O_DIRECTIONS[:2]:
+        ep = _eval_qm_displaced(_H2O_POS_BOHR + _FD_STEP_BOHR * u)
+        em = _eval_qm_displaced(_H2O_POS_BOHR - _FD_STEP_BOHR * u)
+        fd_qm = (ep - em) / (2.0 * _FD_STEP_BOHR)
+        ana_qm = float(np.sum(res.gradient * u))
+        assert abs(ana_qm - fd_qm) <= 2e-5
+
+    # Check MM point-charge forces across three independent full-MM directions.
+    for u_mm in _H2O_DIRECTIONS:
+        ep = _eval_mm_displaced(PointChargeField(pc.coords_bohr + _FD_STEP_BOHR * u_mm, pc.charges))
+        em = _eval_mm_displaced(PointChargeField(pc.coords_bohr - _FD_STEP_BOHR * u_mm, pc.charges))
+        fd_mm = (ep - em) / (2.0 * _FD_STEP_BOHR)
+        ana_mm = float(np.sum(res.mm_gradient * u_mm))
+        assert abs(ana_mm - fd_mm) <= 2e-5
+
+
+def test_grid_level_aliases_and_backend_resolution(monkeypatch, h2o_sto3g_fd_bundles):
+    """Verify string and integer grid_level aliases and backend fallback rules."""
+
+    sys0, orb0, aux0, ints0, grid0, _, _ = h2o_sto3g_fd_bundles[0]
+    res_str = run_ri_tda_gradient(
+        sys0,
+        orb0,
+        functional="lda",
+        aux_basis=aux0,
+        integrals=ints0,
+        grid_level="coarse",
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    res_int = run_ri_tda_gradient(
+        sys0,
+        orb0,
+        functional="lda",
+        aux_basis=aux0,
+        integrals=ints0,
+        grid_level=1,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    assert res_str == res_int
+
+    for bad_level in (0, 4, True, "ultra"):
+        with pytest.raises(ValueError, match="grid_level"):
+            run_ri_tda_gradient(sys0, orb0, functional="lda", grid_level=bad_level)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="either grid or grid_level"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="lda",
+            grid=grid0,
+            grid_level=1,
+        )
+
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    assert resolve_tda_grad_backend("mlx_fp32", n_ao=7, n_aux=56) == "cpu"
+    assert resolve_tda_grid_backend("mlx_fp32", n_ao=7, n_grid=256) == "cpu"
+    with pytest.raises(RuntimeError, match="Metal GPU"):
+        resolve_tda_grad_backend("metal", n_ao=7, n_aux=56)
+
+
+def test_tda_force_term_state_tracking_orbital_flip_and_energy_consistency():
+    """Verify TDAForceTerm cross-geometry orbital-frame tracking, guards, and forces."""
+
+    pos_ang = _H2O_POS_BOHR * BOHR_TO_ANGSTROM
+    sys0 = _make_h2o()
+    orb0 = load_basis(sys0, "sto-3g")
+    aux0 = load_basis(sys0, default_aux_basis("sto-3g", role="jkfit"))
+    ints0 = build_ri_integrals(sys0, orb0, aux_basis=aux0)
+    grid0 = build_molecular_grid(sys0, level="coarse")
+    rks0 = run_rks(ints0, orb0, grid0, functional="lda", config=_tight_rks_config("lda"))
+    tda_s = run_ri_tda(
+        rks0, ints0, system=sys0, basis=orb0, grid=grid0, n_roots=3, spin_state="singlet", tol=1e-10
+    )
+    tda_t = run_ri_tda(
+        rks0, ints0, system=sys0, basis=orb0, grid=grid0, n_roots=3, spin_state="triplet", tol=1e-10
+    )
+
+    # Reject spin-state mismatch, missing orbital frame, missing reference, unconverged RKS.
+    with pytest.raises(ValueError, match="spin_state"):
+        TDAForceTerm(
+            _H2O_SYMBOLS,
+            "sto-3g",
+            functional="lda",
+            spin_state="singlet",
+            grid_level=1,
+            track_state=True,
+            initial_reference_amplitudes=tda_t,
+            initial_reference_rks=rks0,
+            initial_reference_positions=pos_ang,
+        )
+
+    with pytest.raises(StateTrackingError, match="initial_reference_rks"):
+        TDAForceTerm(
+            _H2O_SYMBOLS,
+            "sto-3g",
+            functional="lda",
+            grid_level=1,
+            track_state=True,
+            initial_reference_amplitudes=tda_s,
+            initial_reference_positions=pos_ang,
+        )
+
+    with pytest.raises(StateTrackingError, match="initial_reference_positions"):
+        TDAForceTerm(
+            _H2O_SYMBOLS,
+            "sto-3g",
+            functional="lda",
+            grid_level=1,
+            track_state=True,
+            initial_reference_amplitudes=tda_s,
+            initial_reference_rks=rks0,
+        )
+
+    with pytest.raises(StateTrackingError, match="require_reference_on_track"):
+        TDAForceTerm(
+            _H2O_SYMBOLS,
+            "sto-3g",
+            functional="lda",
+            grid_level=1,
+            track_state=True,
+            require_reference_on_track=True,
+        )
+
+    rks_unconv = replace(rks0, converged=False)
+    with pytest.raises(ValueError, match="converged RKSResult"):
+        TDAForceTerm(
+            _H2O_SYMBOLS,
+            "sto-3g",
+            functional="lda",
+            grid_level=1,
+            track_state=True,
+            initial_reference_amplitudes=tda_s,
+            initial_reference_rks=rks_unconv,
+            initial_reference_positions=pos_ang,
+        )
+
+    # Flip an occupied MO column sign AND global excited-state phase sign on reference.
+    mo_flipped = np.array(rks0.mo_coefficients, dtype=np.float64, copy=True)
+    mo_flipped[:, 2] *= -1.0
+    rks_flipped = replace(rks0, mo_coefficients=mo_flipped)
+    amps_flipped = np.array(tda_s.amplitudes, dtype=np.float64, copy=True)
+    amps_flipped[:, 2, :] *= -1.0
+    amps_flipped[0] *= -1.0
+
+    ft = TDAForceTerm(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        functional="lda",
+        state_index=1,
+        spin_state="singlet",
+        grid_level=1,
+        unit="angstrom",
+        energy_unit="kJ/mol",
+        backend="cpu",
+        grid_backend="cpu",
+        track_state=True,
+        initial_reference_amplitudes=amps_flipped,
+        initial_reference_rks=rks_flipped,
+        initial_reference_positions=pos_ang,
+    )
+
+    with pytest.raises(ValueError, match="cell must be None"):
+        ft.energy_forces(
+            mx.array(pos_ang, dtype=mx.float64),
+            cell=Cell.orthorhombic([10.0, 10.0, 10.0]),
+        )
+
+    # Displace slightly and evaluate tracked forces.
+    pos_disp = pos_ang.copy()
+    pos_disp[1, 0] += 0.015
+    pos_disp[2, 2] -= 0.010
+    e_disp, f_disp = ft.energy_forces(mx.array(pos_disp, dtype=mx.float64))
+    assert ft.last_result is not None and ft.last_tracking is not None
+    assert ft.last_result.state_index == 1
+    assert float(ft.last_tracking.assigned_overlaps[0]) > 0.99
+
+    # Verify TDAForceTerm forces match directional numerical derivative of TDAForceTerm energy.
+    ft_fd = TDAForceTerm(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        functional="lda",
+        state_index=1,
+        spin_state="singlet",
+        grid_level=1,
+        unit="angstrom",
+        energy_unit="kJ/mol",
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    h_ang = 1e-4
+    f_disp_np = np.asarray(f_disp, dtype=np.float64)
+    u_dir = _H2O_DIRECTIONS[0]
+    ep, _ = ft_fd.energy_forces(mx.array(pos_disp + h_ang * u_dir, dtype=mx.float64))
+    em, _ = ft_fd.energy_forces(mx.array(pos_disp - h_ang * u_dir, dtype=mx.float64))
+    f_num_dir = -(float(ep.item()) - float(em.item())) / (2.0 * h_ang)
+    f_ana_dir = float(np.sum(f_disp_np * u_dir))
+    assert abs(f_ana_dir - f_num_dir) <= 1e-2  # <= 2e-6 Ha/bohr in kJ/(mol*A)
+
+    assert np.isfinite(float(e_disp.item()))
+
+
+def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
+    """Verify fail-closed guards on inputs, degeneracy, identity, and read-only outputs."""
+
+    sys0, orb0, aux0, ints0, grid0, cache0, _ = h2o_sto3g_fd_bundles[0]
+    pc = PointChargeField(
+        coords_bohr=np.array([[3.0, 0.0, 0.0]], dtype=np.float64),
+        charges=np.array([0.3], dtype=np.float64),
+    )
+
+    rks_pbe = run_rks(ints0, orb0, grid0, functional="pbe", config=_tight_rks_config("pbe"))
+    tda_pbe = run_ri_tda(
+        rks_pbe,
+        ints0,
+        system=sys0,
+        basis=orb0,
+        grid=grid0,
+        n_roots=2,
+        spin_state="singlet",
+        tol=1e-10,
+        ao_cache=cache0,
+    )
+    rpa_pbe = run_ri_tddft(
+        rks_pbe,
+        ints0,
+        system=sys0,
+        basis=orb0,
+        grid=grid0,
+        n_roots=2,
+        spin_state="singlet",
+        tol=1e-10,
+        ao_cache=cache0,
+    )
+
+    # Unconverged RKSResult rejected.
+    with pytest.raises(ValueError, match="converged RKSResult"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=replace(rks_pbe, converged=False),
+            integrals=ints0,
+        )
+
+    # Mismatched functional between rks_result and gradient arguments rejected.
+    with pytest.raises(ValueError, match="functional"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="blyp",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            integrals=ints0,
+        )
+
+    # Mismatched point_charges between rks_result and gradient arguments rejected.
+    with pytest.raises(ValueError, match="point_charges|nuclear_repulsion|embedding"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            point_charges=pc,
+        )
+
+    # Casida RPA result rejected when tda_result is supplied.
+    with pytest.raises(ValueError, match="method='tda'"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=rpa_pbe,
+            integrals=ints0,
+        )
+
+    # Unconverged TDDFTResult rejected.
+    with pytest.raises(ValueError, match="converged TDDFTResult"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=replace(tda_pbe, converged=False),
+            integrals=ints0,
+        )
+
+    # Mismatched spin_state between tda_result and gradient arguments rejected.
+    with pytest.raises(ValueError, match="spin_state"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            spin_state="triplet",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=tda_pbe,
+            integrals=ints0,
+        )
+
+    # Invalid state_index rejected.
+    with pytest.raises(ValueError, match="state_index"):
+        run_ri_tda_gradient(sys0, orb0, functional="pbe", state_index=0, grid=grid0)
+    with pytest.raises(ValueError, match="n_roots"):
+        run_ri_tda_gradient(sys0, orb0, functional="pbe", state_index=3, n_roots=2, grid=grid0)
+
+    # Degenerate target root within _EXCITED_STATE_DEGENERACY_TOL rejected.
+    e_deg = np.array(tda_pbe.excitation_energies, dtype=np.float64, copy=True)
+    e_deg[1] = e_deg[0] + 1e-7
+    tda_deg = replace(tda_pbe, excitation_energies=e_deg)
+    with pytest.raises(ValueError, match="degenerate"):
+        run_ri_tda_gradient(
+            sys0,
+            orb0,
+            functional="pbe",
+            aux_basis=aux0,
+            grid=grid0,
+            rks_result=rks_pbe,
+            tda_result=tda_deg,
+            integrals=ints0,
+        )
+
+    # Returned arrays are read-only float64.
+    res_mm = run_ri_tda_gradient(
+        sys0,
+        orb0,
+        functional="pbe",
+        aux_basis=aux0,
+        grid=grid0,
+        point_charges=pc,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+    assert isinstance(res_mm, RITDAGradientResult)
+    for arr in (
+        res_mm.gradient,
+        res_mm.forces,
+        res_mm.rks_gradient,
+        res_mm.tda_excitation_gradient,
+        res_mm.mm_gradient,
+        res_mm.mm_forces,
+        res_mm.transition_dipole,
+        res_mm.state_amplitudes,
+    ):
+        assert arr is not None
+        assert arr.dtype == np.float64
+        assert arr.flags.writeable is False
+
+
+@pytest.mark.gpu
+def test_metal_fp32_cam_b3lyp_parity_and_gemm_route(monkeypatch):
+    """Verify Metal FP32 route executes IEEE-754 GEMMs and matches CPU FP64 within 5e-5."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU not available")
+
+    # Confirm zero raw mx.matmul calls in mol_tda_grad source AST.
+    tree = ast.parse(inspect.getsource(mol_tda_grad))
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "matmul"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "mx"
+        ):
+            raise AssertionError("raw mx.matmul found in mol_tda_grad.py")
+
+    sys0 = _make_h2o()
+    grid0 = _make_fast_grid(sys0)
+
+    res_cpu = run_ri_tda_gradient(
+        sys0,
+        "sto-3g",
+        functional="cam-b3lyp",
+        spin_state="singlet",
+        state_index=1,
+        grid=grid0,
+        backend="cpu",
+        grid_backend="cpu",
+    )
+
+    orig_nn = mol_tda_grad._gpu_gemm_fp32_nn
+    orig_nt = mol_tda_grad._gpu_gemm_fp32_nt
+    nn_calls = 0
+    nt_calls = 0
+
+    def spy_nn(lhs, rhs):
+        nonlocal nn_calls
+        nn_calls += 1
+        return orig_nn(lhs, rhs)
+
+    def spy_nt(lhs, rhs):
+        nonlocal nt_calls
+        nt_calls += 1
+        return orig_nt(lhs, rhs)
+
+    monkeypatch.setattr(mol_tda_grad, "_gpu_gemm_fp32_nn", spy_nn)
+    monkeypatch.setattr(mol_tda_grad, "_gpu_gemm_fp32_nt", spy_nt)
+
+    sentinel_cache = 96 << 20
+    orig_cache = mx.set_cache_limit(sentinel_cache)
+    try:
+        res_gpu = run_ri_tda_gradient(
+            sys0,
+            "sto-3g",
+            functional="cam-b3lyp",
+            spin_state="singlet",
+            state_index=1,
+            grid=grid0,
+            backend="mlx_fp32",
+            grid_backend="mlx_fp32",
+        )
+        assert mx.set_cache_limit(sentinel_cache) == sentinel_cache
+    finally:
+        mx.set_cache_limit(orig_cache)
+
+    assert res_gpu.cpks_converged
+    assert res_gpu.backend_used == "mlx_fp32"
+    assert res_gpu.grid_backend_used == "mlx_fp32"
+    assert nn_calls > 0
+    assert nt_calls > 0
+    max_diff = float(np.max(np.abs(res_gpu.forces - res_cpu.forces)))
+    assert max_diff <= 5e-5, f"Metal FP32 force diff vs CPU FP64: {max_diff:.3e} Ha/bohr"
