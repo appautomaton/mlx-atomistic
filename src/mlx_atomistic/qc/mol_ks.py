@@ -77,7 +77,6 @@ from mlx_atomistic.qc.rhf import (
     _build_exchange_half,
     _build_exchange_half_from_density,
     _build_exchange_half_from_density_ozaki,
-    _diagonalize_fock,
     _validate_initial_density,
 )
 from mlx_atomistic.qc.uhf import (
@@ -122,11 +121,16 @@ _SOFT_CHECK_DENSITY_FLOOR = 1e-4
 _SOFT_CHECK_MOVED_ELECTRONS = 0.5
 _SOFT_CHECK_ENERGY_MARGIN_HA = 1e-6
 _RESTART_SPIN_CONTAMINATION = 0.5
-# Largest difference between the stored potential and the one of the returned density. FP32
-# noise in ordinary molecules reaches about 1e-5 Ha.
+# Largest change of the potential in one more SCF step. FP32 noise in ordinary molecules
+# reaches about 1e-5 Ha.
 _VXC_CONSISTENCY_TOL_HA = 1e-7
 _VXC_CONSISTENCY_TOL_FP32_HA = 1e-4
 _SYMMETRY_TOL = 1e-10
+# Largest distance of an occupation number from 0 or 1 in the density of a determinant.
+_OCCUPATION_TOL = 1e-10
+# How much lower a state with moved electrons must be to replace a stationary one. The grid
+# separates the equivalent orientations of an open-shell atom by about 1e-5 Ha.
+_MOVED_ENERGY_MARGIN_HA = 1e-4
 
 
 def _require_nonneg_int(value: object, name: str) -> int:
@@ -1228,8 +1232,11 @@ class RKSResult:
         functional: Canonical lowercase functional name.
         grid_level: Quadrature grid quality preset used.
         grid_points: Number of quadrature points on the molecular grid.
-        orbital_energies: Read-only canonical MO eigenvalues ``(n_mo,)``.
-        mo_coefficients: Read-only canonical MO coefficients ``(n_ao, n_mo)``.
+        orbital_energies: Read-only orbital energies ``(n_mo,)``. If ``converged``, orbitals are
+            canonical within the occupied and the virtual space, with the occupied ones first.
+            Fock matrix elements between the two are the orbital gradient, which ``grad_tol``
+            limits.
+        mo_coefficients: Read-only MO coefficients ``(n_ao, n_mo)``.
         density_matrix: Read-only closed-shell density matrix ``(n_ao, n_ao)``.
         overlap_matrix: Read-only AO overlap matrix ``(n_ao, n_ao)``.
         fock_matrix: Read-only final unextrapolated KS Fock matrix
@@ -1407,8 +1414,11 @@ class UKSResult:
         functional: Canonical lowercase functional name.
         grid_level: Quadrature grid quality preset used.
         grid_points: Number of quadrature points on the molecular grid.
-        mo_energies_alpha: Read-only canonical alpha MO eigenvalues ``(n_mo,)``.
-        mo_energies_beta: Read-only canonical beta MO eigenvalues ``(n_mo,)``.
+        mo_energies_alpha: Read-only alpha orbital energies ``(n_mo,)``. If ``converged``,
+            orbitals are canonical within the occupied and the virtual space, with the
+            occupied ones first. Fock matrix elements between the two are the orbital
+            gradient, which ``grad_tol`` limits.
+        mo_energies_beta: Read-only beta orbital energies ``(n_mo,)``.
         mo_coefficients_alpha: Read-only alpha MO coefficients ``(n_ao, n_mo)``.
         mo_coefficients_beta: Read-only beta MO coefficients ``(n_ao, n_mo)``.
         density_matrix_alpha: Read-only alpha spin density ``(n_ao, n_ao)``.
@@ -1704,6 +1714,94 @@ def _resolve_bases_for_driver(
     return orb_basis, scf_aux
 
 
+def _orbitals_of_density(
+    fock: np.ndarray, ortho: np.ndarray, p_orth: np.ndarray, n_occ: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Return the orbitals of a converged density without changing that density.
+
+    Diagonalizing the converged Fock matrix gives the orbitals of the next iteration. For
+    separated fragments these can hold an electron on another fragment although the orbital
+    gradient is tiny. The energy and the Fock matrix would then belong to another state. Here
+    the orbitals are rotated only within the occupied and within the virtual space.
+
+    Args:
+        fock: Fock matrix built from the density.
+        ortho: Orthogonalizer of shape ``(n_ao, n_mo)``.
+        p_orth: Density of one spin in the orthonormal basis.
+        n_occ: Number of occupied orbitals.
+
+    Returns:
+        Orbital energies, MO coefficients and the occupied orbitals in the orthonormal basis,
+        with the occupied orbitals first. ``None`` if an occupation is neither 0 nor 1.
+    """
+
+    n_virt = p_orth.shape[0] - n_occ
+    occupations, basis = scipy.linalg.eigh(p_orth, check_finite=False)
+    expected = np.repeat((0.0, 1.0), (n_virt, n_occ))
+    if float(np.max(np.abs(occupations - expected))) > _OCCUPATION_TOL:
+        return None
+    f_orth = ortho.T @ fock @ ortho
+    f_orth = 0.5 * f_orth + 0.5 * f_orth.T
+    energies: list[np.ndarray] = []
+    orbitals: list[np.ndarray] = []
+    for space in (basis[:, n_virt:], basis[:, :n_virt]):
+        if space.shape[1] > 0:
+            eps, u = scipy.linalg.eigh(space.T @ f_orth @ space, check_finite=False)
+            energies.append(eps)
+            orbitals.append(space @ u)
+    c_orth = np.concatenate(orbitals, axis=1)
+    mo_coeff = np.ascontiguousarray(ortho @ c_orth, dtype=np.float64)
+    return np.concatenate(energies), mo_coeff, np.ascontiguousarray(c_orth[:, :n_occ])
+
+
+def _has_lowest_occupied(eps: np.ndarray, n_occ: int, tol: float) -> bool:
+    """Return whether no occupied orbital lies above an empty one by more than ``tol``."""
+
+    return n_occ in (0, eps.size) or bool(eps[n_occ - 1] <= eps[n_occ] + tol)
+
+
+def _warn_about_left_state(
+    name: str,
+    left: tuple[np.ndarray, ...] | None,
+    start: tuple[np.ndarray, ...] | None,
+    final: tuple[np.ndarray, ...],
+    *,
+    converged: bool,
+    stacklevel: int,
+) -> None:
+    """Explain a run that left a stationary state to move electrons to lower orbitals.
+
+    Args:
+        name: Method name used in the message.
+        left: Density of the first stationary state that the SCF left, or ``None``. This and
+            the next two hold one matrix per spin in the orthonormal basis.
+        start: Stationary state reached from the ``initial_density`` of the caller, or ``None``.
+        final: Density of the result.
+        converged: Whether the result is converged.
+        stacklevel: Stack level of the warning, counted from the calling function.
+    """
+
+    if not converged and left is not None:
+        msg = (
+            f"{name} is not converged. It reached a stationary state, but moving electrons to "
+            "lower orbitals gives a lower energy, and the SCF did not settle there. This is "
+            "common for separated fragments, where the functional favors fractional charges."
+        )
+    elif (
+        converged
+        and start is not None
+        and sum(0.5 * float(np.sum((p - q) ** 2)) for p, q in zip(final, start, strict=True))
+        > _SOFT_CHECK_MOVED_ELECTRONS
+    ):
+        msg = (
+            f"{name} did not keep the stationary state reached from initial_density, because "
+            "one of its occupied orbitals lies above an empty one. It returns another state."
+        )
+    else:
+        return
+    warnings.warn(msg, RuntimeWarning, stacklevel=stacklevel + 1)
+
+
 def run_rks(
     integrals: RIIntegrals,
     basis: BasisSet,
@@ -1716,6 +1814,14 @@ def run_rks(
 ) -> RKSResult:
     """Run closed-shell density-fitted molecular RKS SCF on prebuilt integrals.
 
+    With ``converged=True`` the energies, orbitals, density, Fock and XC matrices all describe
+    one stationary state. If an occupied orbital of that state lies above an empty one, the
+    state is kept only if moving the electrons down does not lower the energy. Otherwise the
+    SCF continues from the lower state, and if it does not settle, the result has
+    ``converged=False`` and a ``RuntimeWarning`` is raised. This is common for separated
+    fragments, where many functionals favor fractional charges. No other test of stability is
+    made, so the state need not be the ground state.
+
     Args:
         integrals: Validated `RIIntegrals` container with an even electron
             count.
@@ -1727,11 +1833,12 @@ def run_rks(
             ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
         config: Optional `RKSConfig`. Uses defaults when omitted.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
-            matrix. Uses the core Hamiltonian guess when omitted.
+            matrix. Uses the core Hamiltonian guess when omitted. A ``RuntimeWarning``
+            is raised if the SCF leaves a stationary state reached from it.
 
     Returns:
         Frozen `RKSResult` containing converged energies, energy breakdown,
-        canonical orbitals, density, Fock and XC matrices, and provenance.
+        orbitals, density, Fock and XC matrices, and provenance.
 
     Raises:
         ValueError: If electron count is odd, dimensions mismatch, overlap is
@@ -1834,10 +1941,13 @@ def run_rks(
 
     c_occ: np.ndarray | None
     if initial_density is None:
-        _, _, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
+        _, _, c_occ, p_spin, p_orth, _ = _diagonalize_spin_fock(h_core, ortho, n_occ)
+        density = 2.0 * p_spin
     else:
         density = _validate_initial_density(initial_density, n_ao)
         c_occ = None
+        s_x = overlap @ ortho
+        p_orth = 0.5 * (s_x.T @ density @ s_x)
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
     gemm_infos: list[GemmInfo] = []
@@ -1845,6 +1955,11 @@ def run_rks(
     prev_density: np.ndarray | None = None
     prev_fock: np.ndarray | None = None
     converged = False
+    returned: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    held: tuple | None = None
+    held_energy = 0.0
+    p_left: tuple[np.ndarray, ...] | None = None
+    p_start: tuple[np.ndarray, ...] | None = None
     iterations = 0
     max_err = float("inf")
     fock = h_core
@@ -1930,37 +2045,71 @@ def run_rks(
                     msg = f"RI-RKS Fock matrix or energy diverged at iteration {it}"
                     raise ValueError(msg)
 
+                if held is not None:
+                    if e_tot >= held_energy - _MOVED_ENERGY_MARGIN_HA:
+                        density, p_orth, fock, v_xc, returned, max_err, *energies = held
+                        e_1e, e_j, e_x_hf, e_xc, e_elec, e_tot, n_elec_int = energies
+                        converged = True
+                        break
+                    if p_left is None:
+                        p_left = (held[1], held[1])
+                    held = None
+
                 comm = fock @ density @ overlap - overlap @ density @ fock
                 err_orth = ortho.T @ comm @ ortho
                 max_err = float(np.max(np.abs(err_orth)))
 
+                is_first = it == 1 and initial_density is not None
+                is_stationary = is_first and max_err <= cfg.grad_tol
                 if it >= 2 and prev_e_tot is not None and prev_density is not None:
                     delta_e = abs(e_tot - prev_e_tot)
                     rms_d = float(np.linalg.norm(density - prev_density)) / n_ao
-                    if (
+                    is_stationary = (
                         delta_e <= cfg.energy_tol
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
-                    ):
-                        converged = True
-                        break
-
-                if it == cfg.max_iterations and not (initial_density is not None and it == 1):
+                    )
+                returned = (
+                    _orbitals_of_density(fock, ortho, p_orth, n_occ) if is_stationary else None
+                )
+                can_move_down = returned is not None and not _has_lowest_occupied(
+                    returned[0], n_occ, cfg.grad_tol
+                )
+                if returned is not None and not can_move_down and not is_first:
+                    converged = True
                     break
 
-                f_step = (
-                    diis.update(fock, err_orth)
-                    if diis is not None and it >= cfg.diis_start
-                    else fock
-                )
-                if cfg.damping > 0.0 and prev_fock is not None:
-                    f_step = (1.0 - cfg.damping) * f_step + cfg.damping * prev_fock
-                    f_step = 0.5 * (f_step + f_step.T)
+                if it == cfg.max_iterations and not is_first:
+                    break
 
-                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
-                if initial_density is not None and it == 1:
+                if is_first and is_stationary:
+                    p_start = (p_orth, p_orth)
+                if can_move_down:
+                    # Compare with the energy of the lowest orbitals of this Fock matrix. The
+                    # extrapolation would return to this density, so restart it.
+                    held = (density, p_orth, fock, v_xc, returned, max_err)
+                    held += (e_1e, e_j, e_x_hf, e_xc, e_elec, e_tot, n_elec_int)
+                    held_energy = e_tot
+                    if diis is not None:
+                        diis = PulayDIIS(max_space=cfg.diis_space)
+                    f_step = fock
+                else:
+                    f_step = (
+                        diis.update(fock, err_orth)
+                        if diis is not None and it >= cfg.diis_start
+                        else fock
+                    )
+                    if cfg.damping > 0.0 and prev_fock is not None:
+                        f_step = (1.0 - cfg.damping) * f_step + cfg.damping * prev_fock
+                        f_step = 0.5 * (f_step + f_step.T)
+
+                _, _, c_occ_next, p_spin, p_orth_next, _ = _diagonalize_spin_fock(
+                    f_step, ortho, n_occ
+                )
+                density_next = 2.0 * p_spin
+                if is_first and returned is not None and not can_move_down:
                     rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
-                    if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
+                    if rms_d1 <= cfg.density_tol:
                         converged = True
                         break
 
@@ -1969,11 +2118,25 @@ def run_rks(
                 prev_e_tot = e_tot
                 density = density_next
                 c_occ = c_occ_next
+                p_orth = p_orth_next
         finally:
             if fp32_jk is not None:
                 fp32_jk.close()
 
-    eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    if converged:
+        assert returned is not None
+        eps, mo_coeff, _ = returned
+    else:
+        eps, mo_coeff, _, p_spin, _, _ = _diagonalize_spin_fock(fock, ortho, n_occ)
+        density = 2.0 * p_spin
+    _warn_about_left_state(
+        "RI-RKS",
+        p_left,
+        p_left if p_start is None and initial_density is not None else p_start,
+        (p_orth, p_orth),
+        converged=converged,
+        stacklevel=2,
+    )
     prov = _extract_provenance(integrals)
     return RKSResult(
         converged=converged,
@@ -1991,7 +2154,7 @@ def run_rks(
         grid_points=grid.n_grid,
         orbital_energies=eps,
         mo_coefficients=mo_coeff,
-        density_matrix=density_final,
+        density_matrix=density,
         overlap_matrix=overlap,
         fock_matrix=fock,
         vxc_matrix=v_xc,
@@ -2150,6 +2313,14 @@ def run_uks(
 ) -> UKSResult:
     """Run open-shell density-fitted molecular UKS SCF on prebuilt integrals.
 
+    With ``converged=True`` the energies, orbitals, densities, Fock and XC matrices all
+    describe one stationary state. If an occupied orbital of that state lies above an empty
+    one, as in some open-shell atoms, the state is kept only if moving the electrons down does
+    not lower the energy. Otherwise the SCF continues from the lower state, and if it does not
+    settle, the result has ``converged=False`` and a ``RuntimeWarning`` is raised. This is
+    common for separated fragments, where many functionals favor fractional charges. With PBE
+    correlation the SCF always continues, and the test below applies.
+
     PBE correlation (``"pbe"`` and ``"pbe0"``) can hold an electron on the wrong
     fragment of a separated system, because its potential diverges where one spin
     density vanishes. For these functionals the converged state is tested with a
@@ -2190,7 +2361,8 @@ def run_uks(
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
             The SCF is never repeated then. If the softened test finds that an
             electron would move, the state is kept with a ``RuntimeWarning``, so
-            this is the way to keep a chosen charge state.
+            this is the way to keep a chosen charge state. A ``RuntimeWarning`` is
+            also raised if the SCF leaves a stationary state reached from it.
 
     Returns:
         Frozen `UKSResult` containing converged energies, energy breakdown,
@@ -2216,6 +2388,7 @@ def run_uks(
             b_tensor_lr=b_tensor_lr,
             config=stage_config,
             initial_density=start,
+            is_start_chosen=initial_density is not None,
         )
 
     result, moved = solve(config, initial_density)
@@ -2302,8 +2475,12 @@ def _run_uks_scf(
     b_tensor_lr: np.ndarray | None,
     config: UKSConfig | None,
     initial_density: tuple[np.ndarray, np.ndarray] | None,
+    is_start_chosen: bool,
 ) -> tuple[UKSResult, float | None]:
-    """Run one UKS SCF. Also return its softened-check electron count, or None if not checked."""
+    """Run one UKS SCF. Also return its softened-check electron count, or None if not checked.
+
+    ``is_start_chosen`` tells an ``initial_density`` of the caller from one of a repeated SCF.
+    """
 
     cfg = UKSConfig() if config is None else config
     if not isinstance(cfg, UKSConfig):
@@ -2405,8 +2582,9 @@ def _run_uks_scf(
     )
     h_raw = integrals.kinetic + integrals.nuclear
     h_core = np.ascontiguousarray(0.5 * (h_raw + h_raw.T), dtype=np.float64)
-    # PBE correlation has no finite potential where one spin density vanishes, so the stored
-    # potential can differ from the one of the returned density even when the SCF has converged.
+    # PBE correlation has no finite potential where one spin density vanishes. The potential,
+    # and with it the virtual orbital energies, can still move by 0.1 Ha after the usual
+    # criteria are met.
     has_steep_vxc = spec.is_gga and spec.pbe_c_weight != 0.0 and n_beta > 0
     uses_fp32 = "mlx_fp32" in (resolved_backend, resolved_grid_backend)
     vxc_tol = max(
@@ -2434,7 +2612,23 @@ def _run_uks_scf(
             density_floor=floor,
         )
 
-    def is_vxc_consistent(p_alpha: np.ndarray, p_beta: np.ndarray) -> bool:
+    def orbitals_of_densities() -> tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] | None:
+        alpha = _orbitals_of_density(f_a, ortho, p_orth_a, n_alpha)
+        beta = _orbitals_of_density(f_b, ortho, p_orth_b, n_beta)
+        return None if alpha is None or beta is None else (alpha, beta)
+
+    def can_move_down() -> bool:
+        return returned is not None and not (
+            _has_lowest_occupied(returned[0][0], n_alpha, cfg.grad_tol)
+            and _has_lowest_occupied(returned[1][0], n_beta, cfg.grad_tol)
+        )
+
+    def current_state() -> tuple:
+        energies = (e_1e, e_j, e_x_hf, e_xc, e_elec, e_tot, n_elec_int)
+        matrices = (p_a, p_b, p_orth_a, p_orth_b, f_a, f_b, v_xc_a, v_xc_b)
+        return *matrices, returned, max_err, *energies
+
+    def is_vxc_settled(p_alpha: np.ndarray, p_beta: np.ndarray) -> bool:
         if not has_steep_vxc:
             return True
         _, v_a, v_b, _ = build_vxc(p_alpha, p_beta, cfg.density_floor)
@@ -2470,6 +2664,11 @@ def _run_uks_scf(
     prev_f_a: np.ndarray | None = None
     prev_f_b: np.ndarray | None = None
     converged = False
+    returned: tuple[tuple[np.ndarray, np.ndarray, np.ndarray], ...] | None = None
+    held: tuple | None = None
+    held_energy = 0.0
+    p_left: tuple[np.ndarray, ...] | None = None
+    p_start: tuple[np.ndarray, ...] | None = None
     iterations = 0
     max_err = float("inf")
     f_a = h_core
@@ -2594,6 +2793,17 @@ def _run_uks_scf(
                     msg = f"RI-UKS Fock matrix or energy diverged at iteration {it}"
                     raise ValueError(msg)
 
+                if held is not None:
+                    if e_tot >= held_energy - _MOVED_ENERGY_MARGIN_HA and not has_steep_vxc:
+                        p_a, p_b, p_orth_a, p_orth_b, f_a, f_b, v_xc_a, v_xc_b = held[:8]
+                        returned, max_err, *energies = held[8:]
+                        e_1e, e_j, e_x_hf, e_xc, e_elec, e_tot, n_elec_int = energies
+                        converged = True
+                        break
+                    if p_left is None:
+                        p_left = (held[2], held[3])
+                    held = None
+
                 if c_occ_a is not None:
                     f_orth_a = ortho.T @ f_a @ ortho
                     f_orth_a = 0.5 * (f_orth_a + f_orth_a.T)
@@ -2629,7 +2839,15 @@ def _run_uks_scf(
                         and rms_d <= cfg.density_tol
                         and max_err <= cfg.grad_tol
                     ):
-                        if not (has_steep_vxc or cfg.level_shift > 0.0):
+                        returned = orbitals_of_densities()
+                        is_out_of_order = can_move_down()
+                        needs_step = (
+                            is_out_of_order
+                            or has_steep_vxc
+                            or cfg.level_shift > 0.0
+                            or returned is None
+                        )
+                        if not needs_step:
                             converged = True
                             break
                         _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
@@ -2642,13 +2860,21 @@ def _run_uks_scf(
                             float(np.linalg.norm(p_a_u - p_a)) / n_ao,
                             float(np.linalg.norm(p_b_u - p_b)) / n_ao,
                         )
-                        is_unshifted = cfg.level_shift == 0.0 or rms_unsh <= cfg.density_tol
-                        if is_unshifted and is_vxc_consistent(p_a_u, p_b_u):
+                        must_leave = (
+                            is_out_of_order
+                            or returned is None
+                            or (cfg.level_shift > 0.0 and rms_unsh > cfg.density_tol)
+                        )
+                        if not must_leave and is_vxc_settled(p_a_u, p_b_u):
                             converged = True
                             break
                         if it == cfg.max_iterations:
                             break
-                        if diis is not None and not is_unshifted:
+                        if is_out_of_order:
+                            # Compare with the energy of the lowest orbitals.
+                            held, held_energy = current_state(), e_tot
+                        # The extrapolation would return to these densities, so restart it.
+                        if diis is not None and must_leave:
                             diis = _JointUHFDIIS(max_space=cfg.diis_space)
                         prev_p_a = p_a
                         prev_p_b = p_b
@@ -2715,15 +2941,25 @@ def _run_uks_scf(
                         abs(float(np.sum(p_a * overlap)) - float(n_alpha)),
                         abs(float(np.sum(p_b * overlap)) - float(n_beta)),
                     )
+                    if is_start_chosen:
+                        p_start = (p_orth_a, p_orth_b)
+                    returned = orbitals_of_densities()
+                    is_out_of_order = can_move_down()
                     if (
-                        rms_d1 <= cfg.density_tol
+                        returned is not None
+                        and not is_out_of_order
+                        and rms_d1 <= cfg.density_tol
                         and de1 <= cfg.energy_tol
                         and tr_err <= cfg.density_tol
-                        and is_vxc_consistent(p_a_u, p_b_u)
+                        and is_vxc_settled(p_a_u, p_b_u)
                     ):
                         converged = True
                         break
-                    if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
+                    if is_out_of_order:
+                        held, held_energy = current_state(), e_tot
+                    if is_out_of_order or (
+                        cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol
+                    ):
                         c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
                         c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
                         if diis is not None:
@@ -2747,8 +2983,23 @@ def _run_uks_scf(
             if fp32_jk is not None:
                 fp32_jk.close()
 
-    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
-    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    if converged:
+        assert returned is not None
+        (eps_a, c_a, c_orth_occ_a_f), (eps_b, c_b, c_orth_occ_b_f) = returned
+        p_a_f, p_b_f = p_a, p_b
+    else:
+        eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+        eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    # `run_uks` explains unconverged runs with a steep potential itself.
+    if converged or not has_steep_vxc:
+        _warn_about_left_state(
+            "RI-UKS",
+            p_left,
+            p_left if p_start is None and is_start_chosen else p_start,
+            (p_orth_a, p_orth_b),
+            converged=converged,
+            stacklevel=4,
+        )
     s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
         c_orth_occ_a_f,
         c_orth_occ_b_f,
