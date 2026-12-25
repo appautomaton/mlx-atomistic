@@ -3,8 +3,12 @@
 Implements self-contained float64 Becke-Johnson rational-damped DFT-D3(BJ)
 dispersion (Grimme, Antony, Ehrlich, Krieg, J. Chem. Phys. 2010, 132, 154104
 and Grimme, Ehrlich, Goerigk, J. Comput. Chem. 2011, 32, 1456) for elements
-``Z = 1..36`` (H through Kr). All pairwise evaluations run in tiled CPU float64
-below a 32 MiB scratch cap with exact analytical chain-rule nuclear gradients.
+``Z = 1..36`` (H through Kr). Pairwise ``C6_ref_AB`` tables are constructed
+from homoatomic ``C6_AA(CN)`` references combined via the London /
+Slater-Kirkwood rule with static free-atom dipole polarizabilities rather than
+Grimme's tabulated Casimir-Polder ``c6ab`` dataset. All pairwise evaluations
+run in tiled CPU float64 below a 32 MiB scratch cap with exact analytical
+chain-rule nuclear gradients.
 """
 
 from __future__ import annotations
@@ -273,15 +277,23 @@ def _build_reference_tables() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 _CN_REF_GRID, _CN_REF_MASK, _C6_REF_PAIR_TABLE = _build_reference_tables()
 
 
-def _require_nonneg_real(value: object, name: str) -> float:
+def _require_finite_real(value: object, name: str) -> float:
     if isinstance(value, (complex, np.complexfloating)):
         msg = f"{name} must be real-valued"
         raise ValueError(msg)
     if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
-        msg = f"{name} must be a finite nonnegative real number, got {value!r}"
+        msg = f"{name} must be a finite real number, got {value!r}"
         raise ValueError(msg)
     out = float(value)
-    if not math.isfinite(out) or out < 0.0:
+    if not math.isfinite(out):
+        msg = f"{name} must be finite, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_nonneg_real(value: object, name: str) -> float:
+    out = _require_finite_real(value, name)
+    if out < 0.0:
         msg = f"{name} must be a finite nonnegative real number, got {out!r}"
         raise ValueError(msg)
     return out
@@ -442,10 +454,9 @@ class D3DispersionResult:
         cn.setflags(write=False)
         n_atoms = int(cn.shape[0])
 
-        for label, val in (("energy", self.energy), ("e6", self.e6), ("e8", self.e8)):
-            if not math.isfinite(float(val)):
-                msg = f"{label} must be finite, got {val!r}"
-                raise ValueError(msg)
+        energy_val = _require_finite_real(self.energy, "energy")
+        e6_val = _require_finite_real(self.e6, "e6")
+        e8_val = _require_finite_real(self.e8, "e8")
 
         grad_ro: np.ndarray | None = None
         forces_ro: np.ndarray | None = None
@@ -457,9 +468,9 @@ class D3DispersionResult:
             msg = "gradient and forces must either both be provided or both be None"
             raise ValueError(msg)
 
-        object.__setattr__(self, "energy", float(self.energy))
-        object.__setattr__(self, "e6", float(self.e6))
-        object.__setattr__(self, "e8", float(self.e8))
+        object.__setattr__(self, "energy", energy_val)
+        object.__setattr__(self, "e6", e6_val)
+        object.__setattr__(self, "e8", e8_val)
         object.__setattr__(self, "coordination_numbers", cn)
         object.__setattr__(self, "gradient", grad_ro)
         object.__setattr__(self, "forces", forces_ro)
@@ -496,21 +507,43 @@ class D3DispersionResult:
         )
 
 
+_D3_FAR_DIST_BOHR: float = 1e30
+_D3_SIGMOID_CUTOFF: float = 750.0
+
+
+def _pairwise_distances(disp: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute pairwise distances ``r`` and ``r^2`` without overflow or underflow."""
+
+    max_abs = np.max(np.abs(disp), axis=2)
+    needs_scale = (max_abs > 1e140) | ((max_abs > 0.0) & (max_abs < 1e-140))
+    if not np.any(needs_scale):
+        r2 = np.sum(disp * disp, axis=2)
+        return np.sqrt(r2), r2
+    scale = np.where(max_abs > 0.0, max_abs, 1.0)
+    scaled = disp / scale[:, :, None]
+    r = np.sqrt(np.sum(scaled * scaled, axis=2)) * scale
+    with np.errstate(over="ignore", under="ignore"):
+        r2 = r * r
+    return r, r2
+
+
 def _stable_sigmoid(u: np.ndarray) -> np.ndarray:
     """Evaluate ``1 / (1 + exp(-u))`` without overflow across all real ``u``."""
 
     pos = u >= 0.0
     out = np.empty_like(u, dtype=np.float64)
-    out[pos] = 1.0 / (1.0 + np.exp(-u[pos]))
-    exp_u = np.exp(u[~pos])
-    out[~pos] = exp_u / (1.0 + exp_u)
+    with np.errstate(under="ignore"):
+        out[pos] = 1.0 / (1.0 + np.exp(-u[pos]))
+        exp_u = np.exp(u[~pos])
+        out[~pos] = exp_u / (1.0 + exp_u)
     return out
 
 
 def _stable_sigmoid_deriv(u: np.ndarray) -> np.ndarray:
     """Evaluate ``sigma(u) * (1 - sigma(u))`` without overflow or cancellation."""
 
-    exp_neg_abs = np.exp(-np.abs(u))
+    with np.errstate(under="ignore"):
+        exp_neg_abs = np.exp(-np.abs(u))
     denom = 1.0 + exp_neg_abs
     return exp_neg_abs / (denom * denom)
 
@@ -597,36 +630,46 @@ def _compute_d3bj_raw(
             j1 = min(n_atoms, j0 + tile)
             bj = j1 - j0
             disp = pos_i[:, None, :] - pos[None, j0:j1, :]
-            r2 = np.sum(disp * disp, axis=2)
+            r_raw, _ = _pairwise_distances(disp)
 
             if i0 == j0:
                 upper = np.triu(np.ones((bi, bj), dtype=np.bool_), k=1)
-                if np.any(r2[upper] == 0.0):
+                if np.any(r_raw[upper] == 0.0):
                     msg = "Coincident nuclei are not allowed in DFT-D3(BJ)"
                     raise ValueError(msg)
-                r_safe = np.sqrt(np.where(upper, r2, 1.0))
+                r_safe = np.where(upper, r_raw, 1.0)
                 rcov_sum = rcov_i[:, None] + scaled_rcov[None, j0:j1]
-                u = _D3_K1 * (rcov_sum / r_safe - 1.0)
+                with np.errstate(over="ignore", under="ignore"):
+                    u = _D3_K1 * (rcov_sum / r_safe - 1.0)
                 f_cn = np.where(upper, _stable_sigmoid(u), 0.0)
             else:
-                if np.any(r2 == 0.0):
+                if np.any(r_raw == 0.0):
                     msg = "Coincident nuclei are not allowed in DFT-D3(BJ)"
                     raise ValueError(msg)
-                r_safe = np.sqrt(r2)
                 rcov_sum = rcov_i[:, None] + scaled_rcov[None, j0:j1]
-                u = _D3_K1 * (rcov_sum / r_safe - 1.0)
+                with np.errstate(over="ignore", under="ignore"):
+                    u = _D3_K1 * (rcov_sum / r_raw - 1.0)
                 f_cn = _stable_sigmoid(u)
 
             cn[i0:i1] += np.sum(f_cn, axis=1)
             cn[j0:j1] += np.sum(f_cn, axis=0)
 
-    # Precompute per-atom Gaussian CN weights and compact element-indexed contractions.
+    # Precompute per-atom Gaussian CN weights and tiled element-indexed contractions.
     w_hat, dw_dcn = _cn_gaussian_weights_and_derivs(z_arr, cn)
     unique_z, elem_idx = np.unique(z_arr, return_inverse=True)
-    # table_atom[A, e_B, i, j] = C6_ref[Z_A, unique_z[e_B], i, j]
-    pair_ref_sub = _C6_REF_PAIR_TABLE[z_arr[:, None], unique_z[None, :]]  # (N, n_elem, 5, 5)
-    u_mat = np.einsum("ai,aeij->aej", w_hat, pair_ref_sub)  # (N, n_elem, 5)
-    du_mat = np.einsum("ai,aeij->aej", dw_dcn, pair_ref_sub) if compute_gradient else None
+    n_elem = int(unique_z.shape[0])
+    u_mat = np.empty((n_atoms, n_elem, _D3_MAX_REFS), dtype=np.float64)
+    du_mat = (
+        np.empty((n_atoms, n_elem, _D3_MAX_REFS), dtype=np.float64)
+        if compute_gradient
+        else None
+    )
+    for i0 in range(0, n_atoms, tile):
+        i1 = min(n_atoms, i0 + tile)
+        pair_ref_tile = _C6_REF_PAIR_TABLE[z_arr[i0:i1, None], unique_z[None, :]]
+        u_mat[i0:i1] = np.einsum("ai,aeij->aej", w_hat[i0:i1], pair_ref_tile)
+        if du_mat is not None:
+            du_mat[i0:i1] = np.einsum("ai,aeij->aej", dw_dcn[i0:i1], pair_ref_tile)
 
     s6 = params.s6
     a1 = params.a1
@@ -651,13 +694,15 @@ def _compute_d3bj_raw(
             j1 = min(n_atoms, j0 + tile)
             bj = j1 - j0
             disp = pos_i[:, None, :] - pos[None, j0:j1, :]
-            r2 = np.sum(disp * disp, axis=2)
+            r_raw, r2 = _pairwise_distances(disp)
 
             if i0 == j0:
                 upper = np.triu(np.ones((bi, bj), dtype=np.bool_), k=1)
+                r_safe = np.where(upper, r_raw, 1.0)
                 r2_safe = np.where(upper, r2, 1.0)
             else:
                 upper = None
+                r_safe = r_raw
                 r2_safe = r2
 
             ej = elem_idx[j0:j1]
@@ -673,14 +718,27 @@ def _compute_d3bj_raw(
             r_bj6 = r_bj2 * r_bj2 * r_bj2
             r_bj8 = r_bj6 * r_bj2
 
-            r4 = r2_safe * r2_safe
-            r6 = r4 * r2_safe
-            r8 = r4 * r4
-            d6 = r6 + r_bj6
-            d8 = r8 + r_bj8
+            far = r_safe >= _D3_FAR_DIST_BOHR
+            r2_near = np.where(far, 1.0, r2_safe)
+            with np.errstate(under="ignore"):
+                r4_near = r2_near * r2_near
+                r6_near = r4_near * r2_near
+                r8_near = r4_near * r4_near
+            inv_d6_near = 1.0 / (r6_near + r_bj6)
+            inv_d8_near = 1.0 / (r8_near + r_bj8)
 
-            inv_d6 = 1.0 / d6
-            inv_d8 = 1.0 / d8
+            if np.any(far):
+                with np.errstate(under="ignore"):
+                    inv_r = np.where(far, 1.0 / r_safe, 0.0)
+                    inv_r2 = inv_r * inv_r
+                    inv_d6_far = inv_r2 * inv_r2 * inv_r2
+                    inv_d8_far = inv_d6_far * inv_r2
+                    inv_d6 = np.where(far, inv_d6_far, inv_d6_near)
+                    inv_d8 = np.where(far, inv_d8_far, inv_d8_near)
+            else:
+                inv_d6 = inv_d6_near
+                inv_d8 = inv_d8_near
+
             term6 = s6 * c6 * inv_d6
             term8 = s8 * c8 * inv_d8
             if upper is not None:
@@ -692,10 +750,19 @@ def _compute_d3bj_raw(
 
             if compute_gradient:
                 assert grad is not None and g_cn is not None and du_i is not None
-                rad_fac = (
-                    (6.0 * s6 * c6 * r4) * (inv_d6 * inv_d6)
-                    + (8.0 * s8 * c8 * r6) * (inv_d8 * inv_d8)
-                )
+                with np.errstate(under="ignore"):
+                    rad_fac_near = (
+                        (6.0 * s6 * c6 * r4_near) * (inv_d6_near * inv_d6_near)
+                        + (8.0 * s8 * c8 * r6_near) * (inv_d8_near * inv_d8_near)
+                    )
+                    if np.any(far):
+                        rad_fac_far = (
+                            6.0 * s6 * c6 * inv_d8_far
+                            + 8.0 * s8 * c8 * (inv_d8_far * inv_r2)
+                        )
+                        rad_fac = np.where(far, rad_fac_far, rad_fac_near)
+                    else:
+                        rad_fac = rad_fac_near
                 e_unit = -(s6 * inv_d6 + s8 * gamma * inv_d8)
                 if upper is not None:
                     rad_fac = np.where(upper, rad_fac, 0.0)
@@ -724,23 +791,35 @@ def _compute_d3bj_raw(
                 j1 = min(n_atoms, j0 + tile)
                 bj = j1 - j0
                 disp = pos_i[:, None, :] - pos[None, j0:j1, :]
-                r2 = np.sum(disp * disp, axis=2)
+                r_raw, r2 = _pairwise_distances(disp)
 
                 if i0 == j0:
                     upper = np.triu(np.ones((bi, bj), dtype=np.bool_), k=1)
+                    r_safe = np.where(upper, r_raw, 1.0)
                     r2_safe = np.where(upper, r2, 1.0)
                 else:
                     upper = None
+                    r_safe = r_raw
                     r2_safe = r2
 
-                r_safe = np.sqrt(r2_safe)
                 rcov_sum = rcov_i[:, None] + scaled_rcov[None, j0:j1]
-                u = _D3_K1 * (rcov_sum / r_safe - 1.0)
-                # (d f_cn / d R) / R = -sigma'(u) * k1 * rcov_sum / R^3
-                df_over_r = -_stable_sigmoid_deriv(u) * (_D3_K1 * rcov_sum / (r2_safe * r_safe))
-                cn_fac = (g_i[:, None] + g_cn[None, j0:j1]) * df_over_r
+                with np.errstate(over="ignore", under="ignore"):
+                    u = _D3_K1 * (rcov_sum / r_safe - 1.0)
+                # For |u| >= 750, sigma'(u) underflows to exact 0.0 in float64,
+                # so masking avoids r^3 underflow and 0 * inf at tiny separations.
+                active_cn = (np.abs(u) < _D3_SIGMOID_CUTOFF) & (r_safe < _D3_FAR_DIST_BOHR)
                 if upper is not None:
-                    cn_fac = np.where(upper, cn_fac, 0.0)
+                    active_cn = active_cn & upper
+                if not np.any(active_cn):
+                    continue
+                u_safe = np.where(active_cn, u, 0.0)
+                r3_safe = np.where(active_cn, r2_safe * r_safe, 1.0)
+                df_over_r = np.where(
+                    active_cn,
+                    -_stable_sigmoid_deriv(u_safe) * (_D3_K1 * rcov_sum / r3_safe),
+                    0.0,
+                )
+                cn_fac = (g_i[:, None] + g_cn[None, j0:j1]) * df_over_r
 
                 pair_cn_grad = cn_fac[:, :, None] * disp
                 grad[i0:i1] += np.sum(pair_cn_grad, axis=1)
@@ -772,7 +851,10 @@ def compute_d3bj_dispersion(
     pairwise ``C6_AB(CN_A, CN_B)`` and ``C8_AB = 3 * C6_AB * sqrt(Q_A * Q_B)``
     coefficients, Becke-Johnson rational-damped dispersion energy in Hartree,
     and optionally the exact analytical nuclear gradient including the full
-    coordination-number chain rule.
+    coordination-number chain rule. Pairwise reference ``C6_ref_AB`` tables are
+    generated from homoatomic ``C6_AA(CN)`` reference states combined via the
+    London / Slater-Kirkwood rule with static free-atom dipole polarizabilities
+    rather than Grimme's tabulated Casimir-Polder ``c6ab`` dataset.
 
     Args:
         system: Validated `MolecularSystem` in Bohr with atomic numbers in

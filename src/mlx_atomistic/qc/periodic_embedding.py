@@ -65,29 +65,31 @@ def _require_bool(value: object, name: str) -> bool:
     return value
 
 
-def _require_pos_float(value: object, name: str) -> float:
+def _require_finite_real(value: object, name: str) -> float:
     if isinstance(value, (complex, np.complexfloating)):
         msg = f"{name} must be real-valued"
         raise ValueError(msg)
     if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
-        msg = f"{name} must be a positive finite real number, got {value!r}"
+        msg = f"{name} must be a finite real number, got {value!r}"
         raise ValueError(msg)
     out = float(value)
-    if not math.isfinite(out) or out <= 0.0:
+    if not math.isfinite(out):
+        msg = f"{name} must be finite, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_float(value: object, name: str) -> float:
+    out = _require_finite_real(value, name)
+    if out <= 0.0:
         msg = f"{name} must be positive and finite, got {out!r}"
         raise ValueError(msg)
     return out
 
 
 def _require_nonneg_float(value: object, name: str) -> float:
-    if isinstance(value, (complex, np.complexfloating)):
-        msg = f"{name} must be real-valued"
-        raise ValueError(msg)
-    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
-        msg = f"{name} must be a nonnegative finite real number, got {value!r}"
-        raise ValueError(msg)
-    out = float(value)
-    if not math.isfinite(out) or out < 0.0:
+    out = _require_finite_real(value, name)
+    if out < 0.0:
         msg = f"{name} must be nonnegative and finite, got {out!r}"
         raise ValueError(msg)
     return out
@@ -260,10 +262,9 @@ class EwaldPotentialResult:
             "n_recip_vectors",
             _require_int_at_least(self.n_recip_vectors, "n_recip_vectors", 0),
         )
-        bg = float(self.background_potential_ha_per_e)
-        if not math.isfinite(bg):
-            msg = f"background_potential_ha_per_e must be finite, got {bg!r}"
-            raise ValueError(msg)
+        bg = _require_finite_real(
+            self.background_potential_ha_per_e, "background_potential_ha_per_e"
+        )
         object.__setattr__(self, "background_potential_ha_per_e", bg)
 
     def __eq__(self, other: object) -> bool:
@@ -409,6 +410,23 @@ def _ewald_real_tile_cpu(
     return phi_tile, e_tile
 
 
+def _minimum_image_base_disp(
+    p_sub: np.ndarray,
+    mm_sub: np.ndarray,
+    cell: np.ndarray,
+    inv_cell: np.ndarray,
+) -> np.ndarray:
+    """Compute minimum-image displacements in fractional ``[-0.5, 0.5]^3`` cleanly."""
+
+    raw_disp = p_sub[:, None, :] - mm_sub[None, :, :]
+    frac = raw_disp @ inv_cell
+    np.round(frac, out=frac)
+    shift_cart = frac @ cell
+    del frac
+    raw_disp -= shift_cart
+    return raw_disp
+
+
 def _ewald_real_cpu(
     cell: np.ndarray,
     inv_cell: np.ndarray,
@@ -428,17 +446,15 @@ def _ewald_real_cpu(
     e_field = np.zeros((n_probes, 3), dtype=np.float64)
     cutoff_sq = r_cut * r_cut
 
-    # Keep per-tile working set <= 64 MiB (about 128 bytes per (probe, mm) pair).
+    # Keep per-tile working set <= 64 MiB (budgeting 256 bytes per (probe, mm) pair).
     p_chunk = min(n_probes, 256)
-    m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, p_chunk * 128))
+    m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, p_chunk * 256))
     for p0 in range(0, n_probes, p_chunk):
         p1 = min(n_probes, p0 + p_chunk)
         p_sub = probes[p0:p1]
         for m0 in range(0, n_mm, m_chunk):
             m1 = min(n_mm, m0 + m_chunk)
-            raw_disp = p_sub[:, None, :] - mm_pos[None, m0:m1, :]
-            frac = raw_disp @ inv_cell
-            base_disp = raw_disp - np.round(frac) @ cell
+            base_disp = _minimum_image_base_disp(p_sub, mm_pos[m0:m1], cell, inv_cell)
             phi_blk, e_blk = _ewald_real_tile_cpu(
                 base_disp,
                 mm_q[m0:m1],
@@ -545,9 +561,9 @@ def _ewald_real_mlx_fp32(
     shifts_gpu = mx.array(np.ascontiguousarray(shifts, dtype=np.float32), dtype=mx.float32)
     mx.eval(shifts_gpu)
 
-    # Cap per-tile FP32 GPU + FP64 staging scratch strictly within 64 MiB.
+    # Cap combined host + FP32 GPU tile scratch strictly within 64 MiB.
     p_chunk = min(n_probes, 256)
-    m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, p_chunk * 192))
+    m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, p_chunk * 256))
 
     for p0 in range(0, n_probes, p_chunk):
         p1 = min(n_probes, p0 + p_chunk)
@@ -555,9 +571,7 @@ def _ewald_real_mlx_fp32(
         p_sub = probes[p0:p1]
         for m0 in range(0, n_mm, m_chunk):
             m1 = min(n_mm, m0 + m_chunk)
-            raw_disp = p_sub[:, None, :] - mm_pos[None, m0:m1, :]
-            frac = raw_disp @ inv_cell
-            base_disp_f64 = raw_disp - np.round(frac) @ cell
+            base_disp_f64 = _minimum_image_base_disp(p_sub, mm_pos[m0:m1], cell, inv_cell)
             q_sub_f64 = mm_q[m0:m1]
 
             base_disp_gpu = mx.array(
@@ -606,10 +620,8 @@ def _ewald_real_mlx_fp32(
                     * q_row_gpu
                 )
                 e_acc = e_acc + mx.sum(e_kernel[:, :, None] * disp, axis=1)
-                if (s_idx + 1) % 4 == 0:
-                    mx.eval(phi_acc, e_acc)
+                mx.eval(phi_acc, e_acc)
 
-            mx.eval(phi_acc, e_acc)
             phi[p0:p1] += np.asarray(phi_acc, dtype=np.float64)
             e_field[p0:p1] += np.asarray(e_acc, dtype=np.float64)
 
@@ -726,11 +738,15 @@ def compute_periodic_ewald_potential(
     - Reciprocal-space sum ``(4 * pi / V) sum_{G != 0} exp(-|G|^2 / (4 alpha^2))
       / |G|^2 * Re[exp(i G . r_p) S^*(G)]`` for ``0 < |G| <= g_cut``.
     - Neutralizing uniform background plasma term
-      ``-pi * sum(q_j) / (alpha^2 * V)``.
+      ``-pi * sum(q_j) / (alpha^2 * V)``. Non-neutral periodic cells carry an
+      isotropic quadratic background curvature ``O(|Q_mm| r^2 / V)`` in their
+      potential.
     - Macroscopic surface boundary term: zero for ``"tinfoil"`` (conducting
       boundary) and ``+(4 * pi / (3 * V)) * (r_p . M_cell)`` for potential
       (with field ``-(4 * pi / (3 * V)) * M_cell``, corresponding to cell
       dipole energy ``(2 * pi / (3 * V)) * |M_cell|^2``) for ``"vacuum"``.
+      Note that the ``"vacuum"`` dipole term is origin-dependent whenever
+      ``sum(mm_charges) != 0``.
 
     Args:
         cell_bohr: Non-singular ``(3, 3)`` row-vector periodic cell matrix in
@@ -955,18 +971,17 @@ def _min_distance_to_mm(
         return min_d
 
     if near_coords.shape[0] > 0:
-        m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_pts * 64))
+        m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_pts * 96))
         for m0 in range(0, near_coords.shape[0], m_chunk):
             m1 = min(near_coords.shape[0], m0 + m_chunk)
             d_blk = np.linalg.norm(points[:, None, :] - near_coords[None, m0:m1, :], axis=2)
             np.minimum(min_d, np.min(d_blk, axis=1), out=min_d)
 
     if box_mm_pos.shape[0] > 0:
-        m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_pts * 96))
+        m_chunk = max(1, _EWALD_SCRATCH_CAP_BYTES // max(1, n_pts * 128))
         for m0 in range(0, box_mm_pos.shape[0], m_chunk):
             m1 = min(box_mm_pos.shape[0], m0 + m_chunk)
-            raw = points[:, None, :] - box_mm_pos[None, m0:m1, :]
-            wrapped = raw - np.round(raw @ inv_cell) @ cell
+            wrapped = _minimum_image_base_disp(points, box_mm_pos[m0:m1], cell, inv_cell)
             d_blk = np.linalg.norm(wrapped, axis=2)
             np.minimum(min_d, np.min(d_blk, axis=1), out=min_d)
 
@@ -1057,20 +1072,86 @@ class PeriodicEmbeddingResult:
             msg = f"qm_center_bohr must have shape (3,), got {center.shape}"
             raise ValueError(msg)
 
+        pot_offset = _require_finite_real(
+            self.potential_offset_ha_per_e, "potential_offset_ha_per_e"
+        )
+        rms_err = _require_nonneg_float(
+            self.rms_potential_error_ha_per_e, "rms_potential_error_ha_per_e"
+        )
+        max_err = _require_nonneg_float(
+            self.max_abs_potential_error_ha_per_e, "max_abs_potential_error_ha_per_e"
+        )
+        uncomp_err = _require_nonneg_float(
+            self.uncompensated_rms_error_ha_per_e, "uncompensated_rms_error_ha_per_e"
+        )
+        surf_r = _require_pos_float(self.surface_radius_bohr, "surface_radius_bohr")
+        probe_r = _require_pos_float(self.probe_radius_bohr, "probe_radius_bohr")
+        n_near = _require_int_at_least(self.n_near_charges, "n_near_charges", 0)
+        n_surf = _require_int_at_least(self.n_surface_charges, "n_surface_charges", 0)
+        ewald_alpha = _require_pos_float(self.ewald_alpha_bohr_inv, "ewald_alpha_bohr_inv")
+        preserve_q = _require_bool(self.preserve_shell_net_charge, "preserve_shell_net_charge")
+        boundary_val = _validate_surface_boundary(self.surface_boundary)
+        backend_val = _validate_backend(self.backend)
+
+        if n_near != self.near_field.n_charges:
+            msg = (
+                f"n_near_charges ({n_near}) must match near_field.n_charges "
+                f"({self.near_field.n_charges})"
+            )
+            raise ValueError(msg)
+        if n_surf != surf_coords.shape[0]:
+            msg = (
+                f"n_surface_charges ({n_surf}) must match surface_coords_bohr rows "
+                f"({surf_coords.shape[0]})"
+            )
+            raise ValueError(msg)
+        if self.compensated_field.n_charges != n_near + n_surf:
+            msg = (
+                f"compensated_field.n_charges ({self.compensated_field.n_charges}) must equal "
+                f"n_near_charges + n_surface_charges ({n_near + n_surf})"
+            )
+            raise ValueError(msg)
+
         object.__setattr__(self, "surface_coords_bohr", surf_coords)
         object.__setattr__(self, "surface_charges", surf_q)
         object.__setattr__(self, "qm_center_bohr", center)
-        object.__setattr__(
-            self,
-            "preserve_shell_net_charge",
-            _require_bool(self.preserve_shell_net_charge, "preserve_shell_net_charge"),
+        object.__setattr__(self, "potential_offset_ha_per_e", pot_offset)
+        object.__setattr__(self, "rms_potential_error_ha_per_e", rms_err)
+        object.__setattr__(self, "max_abs_potential_error_ha_per_e", max_err)
+        object.__setattr__(self, "uncompensated_rms_error_ha_per_e", uncomp_err)
+        object.__setattr__(self, "surface_radius_bohr", surf_r)
+        object.__setattr__(self, "probe_radius_bohr", probe_r)
+        object.__setattr__(self, "preserve_shell_net_charge", preserve_q)
+        object.__setattr__(self, "n_near_charges", n_near)
+        object.__setattr__(self, "n_surface_charges", n_surf)
+        object.__setattr__(self, "ewald_alpha_bohr_inv", ewald_alpha)
+        object.__setattr__(self, "surface_boundary", boundary_val)
+        object.__setattr__(self, "backend", backend_val)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `PeriodicEmbeddingResult` instances by exact value equality."""
+
+        if not isinstance(other, PeriodicEmbeddingResult):
+            return NotImplemented
+        return (
+            self.compensated_field == other.compensated_field
+            and self.near_field == other.near_field
+            and self.potential_offset_ha_per_e == other.potential_offset_ha_per_e
+            and self.rms_potential_error_ha_per_e == other.rms_potential_error_ha_per_e
+            and self.max_abs_potential_error_ha_per_e == other.max_abs_potential_error_ha_per_e
+            and self.uncompensated_rms_error_ha_per_e == other.uncompensated_rms_error_ha_per_e
+            and self.surface_radius_bohr == other.surface_radius_bohr
+            and self.probe_radius_bohr == other.probe_radius_bohr
+            and self.preserve_shell_net_charge == other.preserve_shell_net_charge
+            and self.n_near_charges == other.n_near_charges
+            and self.n_surface_charges == other.n_surface_charges
+            and self.ewald_alpha_bohr_inv == other.ewald_alpha_bohr_inv
+            and self.surface_boundary == other.surface_boundary
+            and self.backend == other.backend
+            and np.array_equal(self.surface_coords_bohr, other.surface_coords_bohr)
+            and np.array_equal(self.surface_charges, other.surface_charges)
+            and np.array_equal(self.qm_center_bohr, other.qm_center_bohr)
         )
-        object.__setattr__(
-            self,
-            "surface_boundary",
-            _validate_surface_boundary(self.surface_boundary),
-        )
-        object.__setattr__(self, "backend", _validate_backend(self.backend))
 
     def energy_offset_ha(self, qm_charge: int | float) -> float:
         """Return the constant periodic gauge energy correction in Hartree.
@@ -1089,13 +1170,7 @@ class PeriodicEmbeddingResult:
             ValueError: If ``qm_charge`` is not a finite real number.
         """
 
-        if isinstance(qm_charge, (complex, np.complexfloating, bool)):
-            msg = f"qm_charge must be a finite real number, got {qm_charge!r}"
-            raise ValueError(msg)
-        q_val = float(qm_charge)
-        if not math.isfinite(q_val):
-            msg = f"qm_charge must be finite, got {q_val!r}"
-            raise ValueError(msg)
+        q_val = _require_finite_real(qm_charge, "qm_charge")
         return q_val * self.potential_offset_ha_per_e
 
 
@@ -1129,7 +1204,11 @@ def build_periodic_compensated_embedding(
     to match the long-range periodic residual potential
     ``delta_phi(r) = phi_ewald(r) - phi_near_shell(r)`` inside the QM volume,
     subject to exact ``sum(surface_charges) == 0`` when
-    ``preserve_shell_net_charge=True``.
+    ``preserve_shell_net_charge=True``. When the periodic MM box carries a
+    nonzero net charge ``Q_mm = sum(box_mm_charges) != 0``, the neutralizing
+    Ewald background plasma contributes a non-harmonic isotropic quadratic
+    curvature floor ``O(|Q_mm| r_probe^2 / V)`` that exterior point charges
+    cannot cancel, and ``surface_boundary="vacuum"`` is origin-dependent.
 
     Args:
         qm_positions_bohr: QM nuclear coordinates of shape ``(n_qm, 3)`` in
@@ -1225,10 +1304,11 @@ def build_periodic_compensated_embedding(
 
     if surface_radius_bohr is not None:
         surf_radius = _require_pos_float(surface_radius_bohr, "surface_radius_bohr")
-        if surf_radius <= probe_radius:
+        min_inner_radius = max(probe_radius, r_qm)
+        if surf_radius <= min_inner_radius:
             msg = (
-                f"surface_radius_bohr ({surf_radius:.3f}) must exceed "
-                f"r_probe_max_bohr ({probe_radius:.3f})"
+                f"surface_radius_bohr ({surf_radius:.3f}) must exceed both "
+                f"r_probe_max_bohr ({probe_radius:.3f}) and QM extent r_qm ({r_qm:.3f})"
             )
             raise ValueError(msg)
         if near_coords.shape[0] > 0 and surf_radius <= max_shell_radius:
@@ -1238,7 +1318,11 @@ def build_periodic_compensated_embedding(
             )
             raise ValueError(msg)
     else:
-        surf_radius = max(max_shell_radius + margin, probe_radius + max(margin, 2.0))
+        surf_radius = max(
+            max_shell_radius + margin,
+            r_qm + margin,
+            probe_radius + max(margin, 2.0),
+        )
 
     if n_probe_points is None:
         n_outer = max(2 * n_surf, 128)
@@ -1313,6 +1397,9 @@ def build_periodic_compensated_embedding(
         dtype=np.float64,
     )
     a_dists = np.linalg.norm(train_probes[:, None, :] - surface_coords[None, :, :], axis=2)
+    if np.any(a_dists < _COINCIDENT_TOL_BOHR):
+        msg = "auxiliary surface charge coincides with a QM training probe point"
+        raise ValueError(msg)
     a_train = 1.0 / a_dists
 
     if preserve_q:
@@ -1322,7 +1409,8 @@ def build_periodic_compensated_embedding(
         z_basis = _zero_sum_orthonormal_basis(n_surf)
         u_mat, s_vals, vt_mat = scipy.linalg.svd(a_centered @ z_basis, full_matrices=False)
         lam = (reg * float(s_vals[0])) ** 2 if s_vals.size > 0 and s_vals[0] > 0.0 else 0.0
-        filt = np.where(s_vals > 0.0, s_vals / (s_vals * s_vals + lam), 0.0)
+        denom = s_vals * s_vals + lam
+        filt = np.divide(s_vals, denom, out=np.zeros_like(s_vals), where=s_vals > 0.0)
         y_sol = vt_mat.T @ (filt * (u_mat.T @ b_centered))
         q_surf = z_basis @ y_sol
         q_surf = q_surf - math.fsum(q_surf.tolist()) / float(n_surf)
@@ -1330,7 +1418,8 @@ def build_periodic_compensated_embedding(
     else:
         u_mat, s_vals, vt_mat = scipy.linalg.svd(a_train, full_matrices=False)
         lam = (reg * float(s_vals[0])) ** 2 if s_vals.size > 0 and s_vals[0] > 0.0 else 0.0
-        filt = np.where(s_vals > 0.0, s_vals / (s_vals * s_vals + lam), 0.0)
+        denom = s_vals * s_vals + lam
+        filt = np.divide(s_vals, denom, out=np.zeros_like(s_vals), where=s_vals > 0.0)
         q_surf = vt_mat.T @ (filt * (u_mat.T @ delta_phi_train))
         delta_phi_0 = 0.0
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import FrozenInstanceError
 
 import mlx.core as mx
@@ -13,6 +14,7 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import _energy_forces_from_terms
 from mlx_atomistic.qc.dispersion import (
     D3BJParams,
+    D3DispersionResult,
     D3ForceTerm,
     compute_d3bj_dispersion,
     resolve_d3bj_params,
@@ -346,3 +348,60 @@ def test_d3bj_immutability_and_validation_guards() -> None:
             mx.array([[0.0, 0.0, 0.0], [1.4, 0.0, 0.0]], dtype=mx.float64),
             cell=Cell(np.eye(3) * 10.0),
         )
+
+    # Scalar type validation on D3DispersionResult rejects bool and complex values.
+    params = resolve_d3bj_params("pbe")
+    with pytest.raises(ValueError, match="finite real number"):
+        D3DispersionResult(
+            energy=True,  # type: ignore[arg-type]
+            e6=0.0,
+            e8=0.0,
+            coordination_numbers=np.zeros((1,), dtype=np.float64),
+            gradient=None,
+            forces=None,
+            params=params,
+        )
+    with pytest.raises(ValueError, match="real-valued"):
+        D3DispersionResult(
+            energy=0.0,
+            e6=complex(1.0, 0.0),  # type: ignore[arg-type]
+            e8=0.0,
+            coordination_numbers=np.zeros((1,), dtype=np.float64),
+            gradient=None,
+            forces=None,
+            params=params,
+        )
+
+
+def test_d3bj_extreme_separations_emit_no_warnings_or_nans() -> None:
+    # Extreme separations (R = 1e40, 1e100, and 1e-120 Bohr) must produce finite
+    # energies and gradients with zero RuntimeWarnings.
+    far_40 = MolecularSystem.from_positions(
+        ["C", "O"], [[0.0, 0.0, 0.0], [1e40, 0.0, 0.0]], unit="bohr"
+    )
+    far_100 = MolecularSystem.from_positions(
+        ["C", "O"], [[0.0, 0.0, 0.0], [1e100, 0.0, 0.0]], unit="bohr"
+    )
+    near_dimer = MolecularSystem.from_positions(
+        ["C", "O"], [[0.0, 0.0, 0.0], [1e-120, 0.0, 0.0]], unit="bohr"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res_40 = compute_d3bj_dispersion(far_40, "b3lyp", compute_gradient=True)
+        res_100 = compute_d3bj_dispersion(far_100, "b3lyp", compute_gradient=True)
+        res_near = compute_d3bj_dispersion(near_dimer, "b3lyp", compute_gradient=True)
+
+    assert res_40.gradient is not None and res_40.forces is not None
+    assert res_100.gradient is not None and res_100.forces is not None
+    assert res_near.gradient is not None and res_near.forces is not None
+
+    assert math.isfinite(res_40.energy) and abs(res_40.energy) < 1e-200
+    assert np.all(np.isfinite(res_40.gradient))
+    assert float(np.max(np.abs(res_40.gradient))) < 1e-250
+
+    assert res_100.energy == 0.0
+    assert float(np.max(np.abs(res_100.gradient))) == 0.0
+
+    assert math.isfinite(res_near.energy) and res_near.energy < 0.0
+    assert np.all(np.isfinite(res_near.gradient))
+    assert float(np.max(np.abs(res_near.gradient))) == 0.0

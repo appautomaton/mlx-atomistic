@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import tracemalloc
+import warnings
 from dataclasses import FrozenInstanceError
 
 import mlx.core as mx
@@ -11,9 +13,14 @@ import pytest
 
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
-from mlx_atomistic.qc.embedding_selection import select_embedding_shell
+from mlx_atomistic.qc.embedding_selection import EmbeddingShell, select_embedding_shell
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.periodic_embedding import (
+    EwaldPotentialResult,
+    PeriodicEmbeddingResult,
+    _ewald_real_cpu,
+    _fibonacci_sphere_unit_vectors,
+    _validate_cell_bohr,
     build_periodic_compensated_embedding,
     compute_periodic_ewald_potential,
 )
@@ -403,6 +410,193 @@ def test_periodic_embedding_edge_cases_and_validation_guards() -> None:
             r_probe_max_bohr=2.0,
         )
 
+    # Enforce surface_radius_bohr > r_qm even when near_shell is empty and r_probe_max_bohr < r_qm.
+    empty_shell = EmbeddingShell(PointChargeField.from_positions([], []), (), 0.0)
+    wide_qm = np.array([[-2.5, 0.0, 0.0], [2.5, 0.0, 0.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="r_qm"):
+        build_periodic_compensated_embedding(
+            wide_qm,
+            empty_shell,
+            cell_b,
+            box_pos,
+            box_q,
+            r_probe_max_bohr=1.0,
+            surface_radius_bohr=2.0,
+        )
+
+    # Vertex coincidence guard: QM atom aligned to Fibonacci vertex 0 within < 1e-12 Bohr.
+    v0 = _fibonacci_sphere_unit_vectors(64, phase_offset=0.0)[0]
+    coinc_qm = np.vstack((2.0 * v0, -2.0 * v0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        with pytest.raises(ValueError, match="coincides"):
+            build_periodic_compensated_embedding(
+                coinc_qm,
+                empty_shell,
+                cell_b,
+                box_pos,
+                box_q,
+                n_surface_charges=64,
+                r_probe_max_bohr=1.0,
+                surface_radius_bohr=2.0 + 5e-13,
+            )
+
+    # regularization=0.0 with rank-deficient inputs must not emit 0/0 RuntimeWarning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        res_zero_reg = build_periodic_compensated_embedding(
+            h2o.positions_bohr,
+            near_shell,
+            cell_b,
+            box_pos,
+            box_q,
+            n_surface_charges=64,
+            regularization=0.0,
+        )
+    assert np.all(np.isfinite(res_zero_reg.surface_charges))
+
+
+def test_periodic_result_equality_and_scalar_validation() -> None:
+    h2o = _water_system()
+    cell_b, box_pos, box_q, group_ids = _dipolar_water_ion_box()
+    near_shell = select_embedding_shell(
+        PointChargeField(box_pos, box_q), h2o.positions_bohr, group_ids, cutoff_bohr=9.0
+    )
+
+    res1 = build_periodic_compensated_embedding(
+        h2o.positions_bohr, near_shell, cell_b, box_pos, box_q, n_surface_charges=64
+    )
+    res2 = build_periodic_compensated_embedding(
+        h2o.positions_bohr, near_shell, cell_b, box_pos, box_q, n_surface_charges=64
+    )
+    assert res1 == res2
+
+    # Validate rejection of invalid scalar types and length mismatches in PeriodicEmbeddingResult.
+    base_kwargs = {
+        "compensated_field": res1.compensated_field,
+        "near_field": res1.near_field,
+        "surface_coords_bohr": res1.surface_coords_bohr,
+        "surface_charges": res1.surface_charges,
+        "potential_offset_ha_per_e": res1.potential_offset_ha_per_e,
+        "rms_potential_error_ha_per_e": res1.rms_potential_error_ha_per_e,
+        "max_abs_potential_error_ha_per_e": res1.max_abs_potential_error_ha_per_e,
+        "uncompensated_rms_error_ha_per_e": res1.uncompensated_rms_error_ha_per_e,
+        "qm_center_bohr": res1.qm_center_bohr,
+        "surface_radius_bohr": res1.surface_radius_bohr,
+        "probe_radius_bohr": res1.probe_radius_bohr,
+        "preserve_shell_net_charge": res1.preserve_shell_net_charge,
+        "n_near_charges": res1.n_near_charges,
+        "n_surface_charges": res1.n_surface_charges,
+        "ewald_alpha_bohr_inv": res1.ewald_alpha_bohr_inv,
+        "surface_boundary": res1.surface_boundary,
+        "backend": res1.backend,
+    }
+    with pytest.raises(ValueError, match="finite real number"):
+        PeriodicEmbeddingResult(**{**base_kwargs, "potential_offset_ha_per_e": True})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="real-valued"):
+        PeriodicEmbeddingResult(**{**base_kwargs, "rms_potential_error_ha_per_e": 1.0 + 0.0j})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="nonnegative"):
+        PeriodicEmbeddingResult(**{**base_kwargs, "max_abs_potential_error_ha_per_e": -1e-6})
+    with pytest.raises(ValueError, match="positive"):
+        PeriodicEmbeddingResult(**{**base_kwargs, "surface_radius_bohr": 0.0})
+    with pytest.raises(ValueError, match="integer"):
+        PeriodicEmbeddingResult(**{**base_kwargs, "n_surface_charges": True})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must match"):
+        PeriodicEmbeddingResult(**{**base_kwargs, "n_near_charges": res1.n_near_charges + 1})
+
+    # EwaldPotentialResult rejects bool and complex background potentials.
+    with pytest.raises(ValueError, match="finite real number"):
+        EwaldPotentialResult(
+            potential_ha_per_e=np.zeros((1,), dtype=np.float64),
+            electric_field_ha_per_e_bohr=np.zeros((1, 3), dtype=np.float64),
+            alpha_bohr_inv=0.3,
+            r_cut_bohr=10.0,
+            g_cut_bohr_inv=2.0,
+            surface_boundary="tinfoil",
+            backend="cpu",
+            n_real_shifts=1,
+            n_recip_vectors=1,
+            background_potential_ha_per_e=True,  # type: ignore[arg-type]
+        )
+
+
+def test_real_space_ewald_cpu_scratch_stays_within_64_mib() -> None:
+    rng = np.random.default_rng(7)
+    cell, inv_cell, _ = _validate_cell_bohr(np.diag([40.0, 40.0, 40.0]))
+    mm_pos = rng.uniform(0.0, 40.0, size=(2048, 3))
+    mm_q = rng.uniform(-0.5, 0.5, size=(2048,))
+    probes = rng.uniform(0.0, 40.0, size=(256, 3))
+    shifts = np.zeros((1, 3), dtype=np.float64)
+
+    tracemalloc.start()
+    try:
+        phi, e_field = _ewald_real_cpu(
+            cell, inv_cell, mm_pos, mm_q, probes, shifts, alpha=0.1, r_cut=60.0
+        )
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert phi.shape == (256,)
+    assert e_field.shape == (256, 3)
+    assert peak_bytes <= 64 << 20
+
+
+def test_charged_qm_ion_energy_offset_parity_with_ri_rhf() -> None:
+    # Hydronium cation (H3O+, charge=+1) in a periodic water/ion box.
+    # Comparing constrained (zero-sum surface charges + Q_qm * potential_offset_ha_per_e)
+    # against unconstrained (surface charges absorbing the constant gauge offset)
+    # verifies both the sign and magnitude of energy_offset_ha end-to-end in RI-RHF.
+    h3o_plus = MolecularSystem.from_positions(
+        ["O", "H", "H", "H"],
+        [
+            [0.0, 0.0, 0.0],
+            [0.97, 0.0, 0.28],
+            [-0.485, 0.84, 0.28],
+            [-0.485, -0.84, 0.28],
+        ],
+        charge=1,
+        spin=0,
+        unit="angstrom",
+    )
+    cell_b, box_pos, box_q, group_ids = _dipolar_water_ion_box()
+    near_shell = select_embedding_shell(
+        PointChargeField(box_pos, box_q), h3o_plus.positions_bohr, group_ids, cutoff_bohr=9.0
+    )
+
+    res_con = build_periodic_compensated_embedding(
+        h3o_plus.positions_bohr,
+        near_shell,
+        cell_b,
+        box_pos,
+        box_q,
+        n_surface_charges=64,
+        preserve_shell_net_charge=True,
+        backend="cpu",
+    )
+    res_uncon = build_periodic_compensated_embedding(
+        h3o_plus.positions_bohr,
+        near_shell,
+        cell_b,
+        box_pos,
+        box_q,
+        n_surface_charges=64,
+        preserve_shell_net_charge=False,
+        backend="cpu",
+    )
+
+    assert abs(res_con.potential_offset_ha_per_e) > 1e-4
+    basis = load_basis(h3o_plus, "sto-3g")
+    cfg = RHFConfig(backend="cpu", energy_tol=1e-11, density_tol=1e-9, grad_tol=1e-9)
+    rhf_con = run_ri_rhf(h3o_plus, basis, config=cfg, point_charges=res_con.compensated_field)
+    rhf_uncon = run_ri_rhf(h3o_plus, basis, config=cfg, point_charges=res_uncon.compensated_field)
+
+    assert rhf_con.converged and rhf_uncon.converged
+    e_with_offset = rhf_con.total_energy + res_con.energy_offset_ha(h3o_plus.charge)
+    assert abs(e_with_offset - rhf_uncon.total_energy) < 1e-5
+    # Verify the offset actually corrected a genuine gauge shift (not a no-op).
+    assert abs(rhf_con.total_energy - rhf_uncon.total_energy) > 1e-4
+
 
 @pytest.mark.gpu
 def test_periodic_ewald_mlx_fp32_parity_and_cache_limit_restoration() -> None:
@@ -423,7 +617,8 @@ def test_periodic_ewald_mlx_fp32_parity_and_cache_limit_restoration() -> None:
     mm_q = rng.uniform(-0.8, 0.8, size=n_mm)
     mm_q = mm_q - np.mean(mm_q)
 
-    # Keep probes well separated from MM charges for clean FP32 parity.
+    # Keep probes well separated from all periodic images of MM charges for FP32 parity.
+    inv_cell = np.linalg.inv(cell)
     probes = np.array(
         [
             [0.1, 0.1, 0.1],
@@ -433,9 +628,12 @@ def test_periodic_ewald_mlx_fp32_parity_and_cache_limit_restoration() -> None:
         ],
         dtype=np.float64,
     ) @ cell
-    # Push any probe slightly away if it happens to sit near an MM atom.
     for idx in range(probes.shape[0]):
-        while float(np.min(np.linalg.norm(mm_pos - probes[idx], axis=1))) < 1.5:
+        while True:
+            raw = mm_pos - probes[idx][None, :]
+            wrapped = raw - np.round(raw @ inv_cell) @ cell
+            if float(np.min(np.linalg.norm(wrapped, axis=1))) >= 1.5:
+                break
             probes[idx] += np.array([0.5, 0.3, 0.2])
 
     res_cpu = compute_periodic_ewald_potential(
