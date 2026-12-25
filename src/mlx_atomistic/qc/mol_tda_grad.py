@@ -115,6 +115,7 @@ from mlx_atomistic.qc.mol_ks_grad import (
     _ao_atom_indices,
     _becke_geometry_tables,
     _build_rks_2e_densities,
+    _build_rks_fock,
     _build_rks_lr_exchange_densities,
     _chunk_size_for_ao_deriv2,
     _iter_atom_grid_chunks,
@@ -142,7 +143,6 @@ from mlx_atomistic.qc.mol_xc import (
     _DEFAULT_DENSITY_FLOOR,
     FunctionalSpec,
     GridBackend,
-    build_vxc_matrix,
     eval_xc_rks,
     eval_xc_uks,
     resolve_functional,
@@ -1828,43 +1828,6 @@ def _build_tda_r_2e_densities(
     return gamma_3c, gamma_2c
 
 
-def _build_rks_fock(
-    density: np.ndarray,
-    integrals: RIIntegrals,
-    basis: BasisSet,
-    grid: MolecularGrid,
-    spec: FunctionalSpec,
-    b_scf: np.ndarray,
-    b_lr: np.ndarray | None,
-    *,
-    ao_cache: GridAOCache | None,
-    density_floor: float,
-) -> np.ndarray:
-    """Build the float64 closed-shell KS Fock matrix for ``density`` on CPU."""
-
-    fock = integrals.kinetic + integrals.nuclear
-    fock = fock + _ks_fock_response_ao(
-        b_scf,
-        b_lr,
-        None,
-        density,
-        hf_exchange_alpha=spec.hf_exchange_alpha,
-        lr_exchange_beta=spec.lr_exchange_beta,
-        backend="cpu",
-    )
-    if spec.has_dft_xc:
-        _, v_xc, _ = build_vxc_matrix(
-            basis,
-            grid,
-            density,
-            spec,
-            ao_cache=ao_cache,
-            density_floor=density_floor,
-        )
-        fock = fock + v_xc
-    return fock
-
-
 def _validate_reference_tddft_identity(
     reference: Any,
     spec: FunctionalSpec,
@@ -2256,7 +2219,7 @@ def _run_ri_tda_gradient_core(
             rks,
             lambda density: _build_rks_fock(
                 density,
-                ints_work,
+                ints_work.kinetic + ints_work.nuclear,
                 orb_basis,
                 mol_grid,
                 spec,

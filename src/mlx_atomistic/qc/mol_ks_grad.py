@@ -49,6 +49,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp, n_cart
+from mlx_atomistic.qc._supplied_results import validate_supplied_occupied_orbitals
 from mlx_atomistic.qc._validation import validate_integrals_identity, validate_scf_identity
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.embedding import (
@@ -99,6 +100,7 @@ from mlx_atomistic.qc.integrals import (
 from mlx_atomistic.qc.mol_grids import (
     _DEFAULT_GRID_CHUNK_SIZE,
     _GRID_SCRATCH_CAP_BYTES,
+    GridAOCache,
     GridLevel,
     MolecularGrid,
     _becke_heteroatom_matrix,
@@ -113,6 +115,7 @@ from mlx_atomistic.qc.mol_ks import (
     UKSConfig,
     UKSResult,
     _attenuated_rho_and_scale,
+    build_lr_exchange_matrix,
     compute_eri_2c_lr,
     compute_eri_3c_lr,
     run_rks,
@@ -121,6 +124,8 @@ from mlx_atomistic.qc.mol_ks import (
 from mlx_atomistic.qc.mol_xc import (
     _DEFAULT_DENSITY_FLOOR,
     FunctionalSpec,
+    build_vxc_matrix,
+    build_vxc_matrix_uks,
     eval_xc_rks,
     eval_xc_uks,
     resolve_functional,
@@ -2220,6 +2225,90 @@ def _build_uks_lr_exchange_densities(
     return gamma_3c, gamma_2c
 
 
+def _core_hamiltonian(
+    system: MolecularSystem,
+    orb_basis: BasisSet,
+    integrals: RIIntegrals | None,
+    pc_field: PointChargeField | None,
+    backend: GradBackend,
+) -> np.ndarray:
+    """Return the core Hamiltonian from ``integrals``, or build it when they are omitted."""
+
+    if integrals is not None:
+        return integrals.kinetic + integrals.nuclear
+    h_core = compute_kinetic_matrix(orb_basis) + compute_nuclear_matrix(
+        system.atomic_numbers, system.positions_bohr, orb_basis
+    )
+    if pc_field is not None and pc_field.n_charges > 0:
+        h_core = h_core + compute_point_charge_attraction(pc_field, orb_basis, backend=backend)
+    return h_core
+
+
+def _build_uks_focks(
+    c_occ: tuple[np.ndarray, np.ndarray],
+    h_core: np.ndarray,
+    basis: BasisSet,
+    grid: MolecularGrid,
+    spec: FunctionalSpec,
+    b_scf: np.ndarray,
+    b_lr: np.ndarray | None,
+    *,
+    density_floor: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build the float64 alpha and beta KS Fock matrices for occupied orbitals on CPU."""
+
+    densities = [_symmetrize_matrix(c @ c.T) for c in c_occ]
+    b_flat = b_scf.reshape(b_scf.shape[0], -1)
+    total = densities[0] + densities[1]
+    h_coulomb = h_core + ((b_flat @ total.ravel()) @ b_flat).reshape(total.shape)
+    focks = [h_coulomb.copy(), h_coulomb.copy()]
+    for fock, density in zip(focks, densities, strict=True):
+        if spec.hf_exchange_alpha != 0.0:
+            fock -= spec.hf_exchange_alpha * build_lr_exchange_matrix(b_scf, density)
+        if spec.lr_exchange_beta != 0.0 and b_lr is not None:
+            fock -= spec.lr_exchange_beta * build_lr_exchange_matrix(b_lr, density)
+    if spec.has_dft_xc:
+        _, v_xc_a, v_xc_b, _ = build_vxc_matrix_uks(
+            basis, grid, densities[0], densities[1], spec, density_floor=density_floor
+        )
+        focks[0] += v_xc_a
+        focks[1] += v_xc_b
+    return _symmetrize_matrix(focks[0]), _symmetrize_matrix(focks[1])
+
+
+def _build_rks_fock(
+    density: np.ndarray,
+    h_core: np.ndarray,
+    basis: BasisSet,
+    grid: MolecularGrid,
+    spec: FunctionalSpec,
+    b_scf: np.ndarray,
+    b_lr: np.ndarray | None,
+    *,
+    ao_cache: GridAOCache | None = None,
+    density_floor: float = _DEFAULT_DENSITY_FLOOR,
+) -> np.ndarray:
+    """Build the float64 closed-shell KS Fock matrix for ``density`` on CPU."""
+
+    b_flat = b_scf.reshape(b_scf.shape[0], -1)
+    fock = h_core + ((b_flat @ density.ravel()) @ b_flat).reshape(density.shape)
+    if spec.hf_exchange_alpha != 0.0:
+        fock -= 0.5 * spec.hf_exchange_alpha * build_lr_exchange_matrix(b_scf, density)
+    if spec.lr_exchange_beta != 0.0 and b_lr is not None:
+        fock -= 0.5 * spec.lr_exchange_beta * build_lr_exchange_matrix(b_lr, density)
+    if spec.has_dft_xc:
+        _, v_xc, _ = build_vxc_matrix(
+            basis,
+            grid,
+            density,
+            spec,
+            ao_cache=ao_cache,
+            density_floor=density_floor,
+        )
+        fock += v_xc
+    return _symmetrize_matrix(fock)
+
+
 def _validate_rks_result_for_gradient(
     rks_result: RKSResult,
     system: MolecularSystem,
@@ -2557,8 +2646,13 @@ def run_rks_gradient(
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         rks_result: Optional converged `RKSResult` computed with the matching
-            basis, auxiliary basis, functional, and grid. Runs tight RI-RKS
-            when omitted.
+            basis, auxiliary basis, functional, and grid. Its occupied orbitals
+            and their energies must fit the Fock matrix of these inputs. This
+            costs one extra Fock build, and a core Hamiltonian build when
+            ``integrals`` is omitted. Virtual orbitals are not checked, so an
+            accepted result is not certified for excited-state methods. The
+            total energy is copied without a check. Runs tight RI-RKS when
+            omitted.
         integrals: Optional `RIIntegrals` matching ``system``, ``basis``, and
             ``aux_basis``. Built automatically when omitted.
         b_tensor_lr: Optional precomputed range-separated RI tensor
@@ -2595,8 +2689,8 @@ def run_rks_gradient(
 
     Raises:
         ValueError: If inputs are invalid, ``system`` is open-shell,
-            ``rks_result`` is unconverged or mismatched, or SCF fails to
-            converge.
+            ``rks_result`` is unconverged, mismatched, or inconsistent with
+            these inputs, or SCF fails to converge.
         RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
             requested without an available Apple Silicon Metal GPU.
     """
@@ -2859,6 +2953,27 @@ def run_rks_gradient(
     eps_occ = eps_mo[:n_occ]
     d_mat = 2.0 * (c_occ @ c_occ.T)
     d_mat = 0.5 * d_mat + 0.5 * d_mat.T
+    if rks_result is not None:
+        fock_rebuilt = _build_rks_fock(
+            d_mat,
+            _core_hamiltonian(system, orb_basis, integrals, pc_field, backend_req),
+            orb_basis,
+            mol_grid,
+            spec,
+            b_scf,
+            b_lr,
+            density_floor=eff_rks_cfg.density_floor,
+        )
+        validate_supplied_occupied_orbitals(
+            (c_mo,),
+            (eps_mo,),
+            (n_occ,),
+            (fock_rebuilt,),
+            None if dropped_ao is None else (fock_ao,),
+            "rks_result",
+            is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used)
+            or actual_eri_precision == "fp32",
+        )
     w_mat = 2.0 * ((c_occ * eps_occ[None, :]) @ c_occ.T)
     w_mat = 0.5 * w_mat + 0.5 * w_mat.T
     if dropped_ao is not None:
@@ -2997,7 +3112,13 @@ def run_uks_gradient(
         grid_level: Optional quadrature grid level (``"coarse"``, ``"medium"``,
             or ``"fine"``). Cannot be passed together with ``grid``.
         uks_result: Optional converged `UKSResult` computed with the matching
-            basis, auxiliary basis, functional, and grid. Runs tight RI-UKS
+            basis, auxiliary basis, functional, and grid. Its occupied orbitals
+            and their energies must fit the Fock matrices of these inputs. This
+            costs one extra Fock build, and a core Hamiltonian build when
+            ``integrals`` is omitted. Virtual orbitals are not checked, so an
+            accepted result is not certified for excited-state methods such as
+            `run_ri_utda` and `run_ri_sftda`. The total energy and spin
+            expectation value are copied without a check. Runs tight RI-UKS
             when omitted.
         integrals: Optional `RIIntegrals` matching ``system``, ``basis``, and
             ``aux_basis``. Built automatically when omitted.
@@ -3034,8 +3155,9 @@ def run_uks_gradient(
         atomic units (Hartree/bohr).
 
     Raises:
-        ValueError: If inputs are invalid, ``uks_result`` is unconverged or
-            mismatched, or SCF fails to converge.
+        ValueError: If inputs are invalid, ``uks_result`` is unconverged,
+            mismatched, or inconsistent with these inputs, or SCF fails to
+            converge.
         RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
             requested without an available Apple Silicon Metal GPU.
     """
@@ -3293,6 +3415,26 @@ def run_uks_gradient(
     n_beta = uks.n_beta
     c_occ_a = np.ascontiguousarray(c_a[:, :n_alpha], dtype=np.float64)
     c_occ_b = np.ascontiguousarray(c_b[:, :n_beta], dtype=np.float64)
+    if uks_result is not None:
+        validate_supplied_occupied_orbitals(
+            (c_a, c_b),
+            (eps_a, eps_b),
+            (n_alpha, n_beta),
+            _build_uks_focks(
+                (c_occ_a, c_occ_b),
+                _core_hamiltonian(system, orb_basis, integrals, pc_field, backend_req),
+                orb_basis,
+                mol_grid,
+                spec,
+                b_scf,
+                b_lr,
+                density_floor=eff_uks_cfg.density_floor,
+            ),
+            None if dropped_ao is None else (fock_a, fock_b),
+            "uks_result",
+            is_fp32="mlx_fp32" in (uks.backend_used, uks.grid_backend_used)
+            or actual_eri_precision == "fp32",
+        )
     eps_occ_a = eps_a[:n_alpha]
     eps_occ_b = eps_b[:n_beta]
 

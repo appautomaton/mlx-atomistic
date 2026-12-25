@@ -19,6 +19,11 @@ _SUPPLIED_ROOT_RESIDUAL_RANGE: tuple[tuple[float, float], tuple[float, float]] =
     (1e-6, 1e-4),
     (1e-4, 1e-3),
 )
+_FOCK_RESIDUAL_ADVICE: str = (
+    "Pass the point charges and integrals that the SCF used. A Kohn-Sham result also needs its "
+    "grid and functional, and its config if that changed density_floor. If the inputs already "
+    "match, rerun the SCF with tighter thresholds"
+)
 
 
 def validate_supplied_scf(
@@ -57,8 +62,63 @@ def validate_supplied_scf(
     if not residual <= tol:
         msg = (
             f"{name} orbitals, orbital energies, or Fock matrix are inconsistent with the "
-            f"current inputs (max Fock residual {residual:.3e} Ha > {tol:.1e} Ha). Rerun the "
-            "SCF on these inputs, with tighter thresholds if it was loosely converged"
+            f"current inputs (max Fock residual {residual:.3e} Ha > {tol:.1e} Ha). "
+            f"{_FOCK_RESIDUAL_ADVICE}"
+        )
+        raise ValueError(msg)
+
+
+def validate_supplied_occupied_orbitals(
+    c_mo: tuple[np.ndarray, ...],
+    mo_energies: tuple[np.ndarray, ...],
+    n_occ: tuple[int, ...],
+    focks: tuple[np.ndarray, ...],
+    stored_focks: tuple[np.ndarray, ...] | None,
+    name: str,
+    *,
+    is_fp32: bool,
+) -> None:
+    """Require the occupied orbitals of a supplied KS result to fit the current inputs.
+
+    This covers what a ground-state gradient is computed from. ``total_energy`` and
+    ``s_squared``, which the gradient result only copies, are not checked.
+
+    Virtual orbitals are not checked either, so passing does not qualify a result for
+    excited-state methods. They would reject valid results. Integrals rebuilt in FP32 change
+    the virtual block of benzene by 6e-4 Ha. The PBE potential of an empty orbital also
+    diverges where one spin density vanishes, and FP32 results differ there by about 1e-3 Ha.
+
+    Args:
+        c_mo: MO coefficients of shape ``(n_ao, n_mo)``. This and the other tuples have one
+            entry for RKS, or an alpha and a beta entry for UKS.
+        mo_energies: Orbital energies of shape ``(n_mo,)``.
+        n_occ: Occupied counts.
+        focks: Float64 Fock matrices, rebuilt from the occupied orbitals on the current
+            inputs.
+        stored_focks: Fock matrices of the result when the gradient uses them, otherwise
+            ``None``.
+        name: Argument name used in error messages.
+        is_fp32: Whether the result may come from an FP32 solver.
+
+    Raises:
+        ValueError: If a residual exceeds its limit.
+    """
+
+    residual = 0.0
+    for spin in range(len(c_mo)):
+        c_occ = c_mo[spin][:, : n_occ[spin]]
+        fock_occ = c_mo[spin].T @ focks[spin] @ c_occ
+        fock_occ[np.diag_indices(n_occ[spin])] -= mo_energies[spin][: n_occ[spin]]
+        residual = max(residual, float(np.max(np.abs(fock_occ), initial=0.0)))
+        if stored_focks is not None:
+            stored_err = (focks[spin] - stored_focks[spin]) @ c_occ
+            residual = max(residual, float(np.max(np.abs(stored_err), initial=0.0)))
+    tol = _SUPPLIED_FOCK_TOL[is_fp32]
+    if not residual <= tol:
+        msg = (
+            f"{name} occupied orbitals, their energies, or Fock matrices are inconsistent with "
+            f"the current inputs (max Fock residual {residual:.3e} Ha > {tol:.1e} Ha). "
+            f"{_FOCK_RESIDUAL_ADVICE}"
         )
         raise ValueError(msg)
 
