@@ -119,6 +119,63 @@ class StaticContext:
 
 
 @dataclass(frozen=True)
+class _DenoiseStaticFeatures:
+    """Pre-converted MLX static conditioning tensors for repeated denoising steps."""
+
+    atom_pad_mask: mx.array
+    is_padded_atom: mx.array
+    atom_mask_exp: mx.array
+    token_pad_mask: mx.array
+    token_idx_at_atom: mx.array
+    token_center_atom_index: mx.array
+    cond_coords_exp: mx.array
+    is_dyn_exp: mx.array
+    dt_exp: mx.array
+    multiplicity: int
+    batch_base: int
+    num_atoms: int
+    num_tokens: int
+
+
+def _prepare_denoise_static_features(
+    features: BioEmu2Features,
+    multiplicity: int,
+) -> _DenoiseStaticFeatures:
+    """Convert and expand static denoising feature tensors onto MLX once."""
+    atom_pad_mask = _as_mlx(features.atom_pad_mask, mx.bool_)
+    atom_mask = _as_mlx(features.atom_mask, mx.bool_)
+    token_pad_mask = _as_mlx(features.token_pad_mask, mx.bool_)
+    token_idx_at_atom = _as_mlx(features.token_idx_at_atom, mx.int32)
+    token_center_atom_index = _as_mlx(features.token_center_atom_index, mx.int32)
+    coords_cond = _as_mlx(features.coords_cond, mx.float32)
+    is_dyn = _as_mlx(features.is_dynamics_conditioned, mx.bool_)
+    dt = _as_mlx(features.dt, mx.float32)
+
+    is_padded_atom = ~atom_pad_mask
+    atom_mask_exp = mx.repeat(atom_mask, multiplicity, axis=0) if multiplicity > 1 else atom_mask
+    is_dyn_exp = mx.repeat(is_dyn, multiplicity, axis=0) if multiplicity > 1 else is_dyn
+    dt_exp = mx.repeat(dt, multiplicity, axis=0) if multiplicity > 1 else dt
+    cond_coords_exp = (
+        mx.repeat(coords_cond, multiplicity, axis=0) if multiplicity > 1 else coords_cond
+    )
+    return _DenoiseStaticFeatures(
+        atom_pad_mask=atom_pad_mask,
+        is_padded_atom=is_padded_atom,
+        atom_mask_exp=atom_mask_exp,
+        token_pad_mask=token_pad_mask,
+        token_idx_at_atom=token_idx_at_atom,
+        token_center_atom_index=token_center_atom_index,
+        cond_coords_exp=cond_coords_exp,
+        is_dyn_exp=is_dyn_exp,
+        dt_exp=dt_exp,
+        multiplicity=multiplicity,
+        batch_base=int(atom_pad_mask.shape[0]),
+        num_atoms=int(atom_pad_mask.shape[1]),
+        num_tokens=int(token_pad_mask.shape[1]),
+    )
+
+
+@dataclass(frozen=True)
 class DenoiseOutput:
     """Output of a single preconditioned BioMoaC denoising step.
 
@@ -1260,6 +1317,7 @@ def denoise_step(
     config: BioEmu2Config,
     *,
     multiplicity: int = 1,
+    _static_features: _DenoiseStaticFeatures | None = None,
 ) -> DenoiseOutput:
     """Evaluate one preconditioned BioMoaC denoising step.
 
@@ -1272,6 +1330,8 @@ def denoise_step(
         weights: Checkpoint parameter mapping with stripped key names.
         config: Model architecture configuration.
         multiplicity: Number of independent samples sharing the trunk batch.
+        _static_features: Optional pre-converted static MLX feature cache reused
+            across steps inside ``run_edm_sampler``.
 
     Returns:
         Preconditioned denoised coordinates and raw score network output.
@@ -1280,17 +1340,29 @@ def denoise_step(
         msg = f"multiplicity must be >= 1, got {multiplicity}."
         raise ValueError(msg)
 
-    atom_pad_mask = _as_mlx(features.atom_pad_mask, mx.bool_)
-    atom_mask = _as_mlx(features.atom_mask, mx.bool_)
-    token_pad_mask = _as_mlx(features.token_pad_mask, mx.bool_)
-    token_idx_at_atom = _as_mlx(features.token_idx_at_atom, mx.int32)
-    token_center_atom_index = _as_mlx(features.token_center_atom_index, mx.int32)
-    coords_cond = _as_mlx(features.coords_cond, mx.float32)
-    is_dyn = _as_mlx(features.is_dynamics_conditioned, mx.bool_)
-    dt = _as_mlx(features.dt, mx.float32)
+    if _static_features is None:
+        static_feats = _prepare_denoise_static_features(features, multiplicity)
+    else:
+        if _static_features.multiplicity != multiplicity:
+            raise ValueError(
+                f"_static_features multiplicity ({_static_features.multiplicity}) must match "
+                f"multiplicity ({multiplicity})."
+            )
+        static_feats = _static_features
 
-    batch_base, num_atoms = int(atom_pad_mask.shape[0]), int(atom_pad_mask.shape[1])
-    num_tokens = int(token_pad_mask.shape[1])
+    atom_pad_mask = static_feats.atom_pad_mask
+    is_padded_atom = static_feats.is_padded_atom
+    atom_mask_exp = static_feats.atom_mask_exp
+    token_pad_mask = static_feats.token_pad_mask
+    token_idx_at_atom = static_feats.token_idx_at_atom
+    token_center_atom_index = static_feats.token_center_atom_index
+    cond_coords_exp = static_feats.cond_coords_exp
+    is_dyn_exp = static_feats.is_dyn_exp
+    dt_exp = static_feats.dt_exp
+
+    batch_base = static_feats.batch_base
+    num_atoms = static_feats.num_atoms
+    num_tokens = static_feats.num_tokens
     if int(trunk.s_trunk.shape[0]) != batch_base:
         raise ValueError(
             f"trunk batch dimension ({int(trunk.s_trunk.shape[0])}) must match "
@@ -1330,14 +1402,6 @@ def denoise_step(
         raise ValueError(
             f"sigmas must have shape {expected_sigmas_shape}, got {tuple(sigmas.shape)}."
         )
-
-    is_padded_atom = ~atom_pad_mask
-    atom_mask_exp = mx.repeat(atom_mask, multiplicity, axis=0) if multiplicity > 1 else atom_mask
-    is_dyn_exp = mx.repeat(is_dyn, multiplicity, axis=0) if multiplicity > 1 else is_dyn
-    dt_exp = mx.repeat(dt, multiplicity, axis=0) if multiplicity > 1 else dt
-    cond_coords_exp = (
-        mx.repeat(coords_cond, multiplicity, axis=0) if multiplicity > 1 else coords_cond
-    )
 
     coords_f = coords.astype(mx.float32)
     sigmas_f = sigmas.astype(mx.float32)
@@ -1788,6 +1852,13 @@ def _freeze_ro(arr: np.ndarray, *, dtype: np.dtype[object] | type = np.float32) 
     return out
 
 
+def _freeze_ro_owned(arr: np.ndarray) -> np.ndarray:
+    """Mark a newly allocated contiguous NumPy array read-only without copying."""
+    out = np.ascontiguousarray(arr)
+    out.setflags(write=False)
+    return out
+
+
 def run_edm_sampler(
     features: BioEmu2Features,
     trunk: TrunkEmbeddings,
@@ -1885,11 +1956,23 @@ def run_edm_sampler(
         frozenset(validated_record_steps) if validated_record_steps is not None else frozenset()
     )
 
-    atom_mask = _as_mlx(features.atom_mask, mx.bool_)
-    batch_base, num_atoms = atom_mask.shape
+    static_features = _prepare_denoise_static_features(features, num_samples)
+    batch_base = static_features.batch_base
+    num_atoms = static_features.num_atoms
     batch_total = batch_base * num_samples
-    atom_mask_exp = mx.repeat(atom_mask, num_samples, axis=0) if num_samples > 1 else atom_mask
-    atom_mask_f = atom_mask_exp.astype(mx.float32)
+    atom_mask_f = static_features.atom_mask_exp.astype(mx.float32)
+    mx.eval(
+        static_features.atom_pad_mask,
+        static_features.is_padded_atom,
+        static_features.atom_mask_exp,
+        static_features.token_pad_mask,
+        static_features.token_idx_at_atom,
+        static_features.token_center_atom_index,
+        static_features.cond_coords_exp,
+        static_features.is_dyn_exp,
+        static_features.dt_exp,
+        atom_mask_f,
+    )
 
     sigmas_mx = edm_sample_schedule(
         num_steps, config.sigma_min, config.sigma_max, config.sigma_data, rho=rho
@@ -2001,6 +2084,7 @@ def run_edm_sampler(
             weights,
             config,
             multiplicity=num_samples,
+            _static_features=static_features,
         ).denoised_coords
 
         if alignment_reverse_diff:
@@ -2026,9 +2110,9 @@ def run_edm_sampler(
     traj_denoised: np.ndarray | None = None
     traj_sigmas: np.ndarray | None = None
     if validated_record_steps is not None:
-        traj_coords = _freeze_ro(np.stack(recorded_coords, axis=0), dtype=np.float32)
-        traj_denoised = _freeze_ro(np.stack(recorded_denoised, axis=0), dtype=np.float32)
-        traj_sigmas = _freeze_ro(np.asarray(recorded_sigmas, dtype=np.float32), dtype=np.float32)
+        traj_coords = _freeze_ro_owned(np.stack(recorded_coords, axis=0))
+        traj_denoised = _freeze_ro_owned(np.stack(recorded_denoised, axis=0))
+        traj_sigmas = _freeze_ro_owned(np.array(recorded_sigmas, dtype=np.float32))
 
     return SamplingDiagnostics(
         coords=atom_coords,
@@ -2408,10 +2492,10 @@ def sample_bioemu2_ensemble(
                 record_steps=validated_record_steps,
                 mode=resolved_mode if method_feature is None else None,
             )
-            coords_np = np.asarray(diag.coords, dtype=np.float32).reshape(
-                batch_base, chunk_size, num_atoms, 3
-            )
-            chunk_coords_list.append(coords_np.copy())
+            # Detach a host copy from the MLX buffer view before releasing the chunk.
+            chunk_coords = np.array(diag.coords, dtype=np.float32, copy=True)
+            chunk_coords.shape = (batch_base, chunk_size, num_atoms, 3)
+            chunk_coords_list.append(chunk_coords)
 
             if validated_record_steps is not None:
                 assert diag.trajectory_coords is not None
@@ -2436,27 +2520,31 @@ def sample_bioemu2_ensemble(
     finally:
         mx.set_cache_limit(old_cache_limit)
 
-    concat_coords = np.concatenate(chunk_coords_list, axis=1).reshape(
-        batch_base * total_samples, num_atoms, 3
-    )
-    coords_ro = _freeze_ro(concat_coords, dtype=np.float32)
+    if len(chunk_coords_list) == 1:
+        concat_coords = chunk_coords_list[0]
+    else:
+        concat_coords = np.concatenate(chunk_coords_list, axis=1)
+    concat_coords.shape = (batch_base * total_samples, num_atoms, 3)
+    coords_ro = _freeze_ro_owned(concat_coords)
 
     out_traj_coords: np.ndarray | None = None
     out_traj_denoised: np.ndarray | None = None
     if validated_record_steps is not None:
         n_rec = len(validated_record_steps)
-        out_traj_coords = _freeze_ro(
-            np.concatenate(chunk_traj_coords, axis=2).reshape(
+        if len(chunk_traj_coords) == 1:
+            out_traj_coords = chunk_traj_coords[0].reshape(
                 n_rec, batch_base * total_samples, num_atoms, 3
-            ),
-            dtype=np.float32,
-        )
-        out_traj_denoised = _freeze_ro(
-            np.concatenate(chunk_traj_denoised, axis=2).reshape(
+            )
+            out_traj_denoised = chunk_traj_denoised[0].reshape(
                 n_rec, batch_base * total_samples, num_atoms, 3
-            ),
-            dtype=np.float32,
-        )
+            )
+        else:
+            concat_traj_coords = np.concatenate(chunk_traj_coords, axis=2)
+            concat_traj_coords.shape = (n_rec, batch_base * total_samples, num_atoms, 3)
+            out_traj_coords = _freeze_ro_owned(concat_traj_coords)
+            concat_traj_denoised = np.concatenate(chunk_traj_denoised, axis=2)
+            concat_traj_denoised.shape = (n_rec, batch_base * total_samples, num_atoms, 3)
+            out_traj_denoised = _freeze_ro_owned(concat_traj_denoised)
 
     return EnsembleSamplingDiagnostics(
         coords=coords_ro,

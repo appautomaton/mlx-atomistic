@@ -69,7 +69,7 @@ from mlx_atomistic.dft._runtime_observer import (
     observed_phase,
 )
 from mlx_atomistic.dft.gga import ProductionPBEExchangeCorrelation
-from mlx_atomistic.dft.grids import RealSpaceGrid, ReciprocalGrid
+from mlx_atomistic.dft.grids import ReciprocalGrid
 from mlx_atomistic.dft.kpoints import (
     KPointMesh,
     TimeReversalOwnership,
@@ -309,11 +309,6 @@ def _scf_eigensolver_tolerance(
             electron_count,
         )
     return tolerance
-
-
-def _density_residual(current: mx.array, target: mx.array, grid: RealSpaceGrid) -> float:
-    delta = np.asarray(target - current, dtype=np.float64)
-    return float(np.sqrt(np.sum(delta * delta, dtype=np.float64) * grid.dv))
 
 
 def _default_periodic_band_count(
@@ -1304,15 +1299,25 @@ class _PeriodicSCFController:
             if current_spin is None:
                 raise RuntimeError("spin iteration has no accepted channel densities")
             current_magnetization = current_spin[0] - current_spin[1]
-            charge_residual = _density_residual(
-                self.progress.density,
+            mx.eval(
+                target_channels[0],
+                target_channels[1],
                 target_density,
-                self.setup.system.grid,
-            )
-            magnetization_residual = _density_residual(
-                current_magnetization,
                 target_magnetization,
-                self.setup.system.grid,
+                self.progress.density,
+                current_magnetization,
+            )
+            charge_residual = _float64_scaled_diff_norm(
+                target_density,
+                1.0,
+                self.progress.density,
+                dv,
+            )
+            magnetization_residual = _float64_scaled_diff_norm(
+                target_magnetization,
+                1.0,
+                current_magnetization,
+                dv,
             )
             density_residual = max(charge_residual, magnetization_residual)
 
@@ -2043,10 +2048,7 @@ class _PeriodicSCFController:
             if spin_densities is None:
                 raise RuntimeError("spin finalization has no channel densities")
             channel_counts = tuple(
-                float(
-                    np.sum(np.asarray(density, dtype=np.float32), dtype=np.float64)
-                    * self.setup.system.grid.dv
-                )
+                _float64_grid_integral(density, self.setup.system.grid.dv)
                 for density in spin_densities
             )
             final_history = self.progress.history[-1]
@@ -2070,12 +2072,9 @@ class _PeriodicSCFController:
             )
             magnetization_density = spin_densities[0] - spin_densities[1]
             integrated_magnetization = channel_counts[0] - channel_counts[1]
-        electron_count = float(
-            np.sum(
-                np.asarray(self.progress.density, dtype=np.float32),
-                dtype=np.float64,
-            )
-            * self.setup.system.grid.dv
+        electron_count = _float64_grid_integral(
+            self.progress.density,
+            self.setup.system.grid.dv,
         )
         final_history = self.progress.history[-1]
         self._emit_completion(iteration)

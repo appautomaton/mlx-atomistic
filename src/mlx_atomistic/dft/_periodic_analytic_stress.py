@@ -445,8 +445,8 @@ class _PeriodicAnalyticStressGraph:
                 len(system.positions),
                 expected_format=PseudopotentialFormat.UPF,
             )
-        positions = np.asarray(system.positions, dtype=np.float32)
-        full_vectors = np.asarray(reciprocal.vectors, dtype=np.float32)
+        positions = np.asarray(system.positions, dtype=np.float64)
+        full_vectors = np.asarray(reciprocal.vectors, dtype=np.float64)
 
         species_index_by_fp: dict[str, int] = {}
         species_pseudos: list[PseudopotentialData] = []
@@ -454,9 +454,7 @@ class _PeriodicAnalyticStressGraph:
         ion_species_indices: list[int] = []
         for pseudo, center in zip(self.pseudopotentials, positions, strict=True):
             fp = _pseudopotential_fingerprint(pseudo)
-            phase_np = np.exp(
-                -1j * np.sum(full_vectors * center, axis=-1)
-            ).astype(np.complex64)
+            phase_np = np.exp(-1j * np.sum(full_vectors * center, axis=-1))
             species_idx = species_index_by_fp.get(fp)
             if species_idx is None:
                 species_idx = len(species_pseudos)
@@ -469,7 +467,9 @@ class _PeriodicAnalyticStressGraph:
                 )
             ion_species_indices.append(species_idx)
         self.species_pseudopotentials = tuple(species_pseudos)
-        self.species_phases = tuple(mx.array(phase) for phase in species_phase_sums)
+        self.species_phases = tuple(
+            mx.array(phase.astype(np.complex64)) for phase in species_phase_sums
+        )
         self.ion_species_indices = tuple(ion_species_indices)
 
         points = []
@@ -478,18 +478,19 @@ class _PeriodicAnalyticStressGraph:
             state = point.eigen._compact_coefficients
             if not isinstance(state, _CompactLaneState):
                 raise ValueError("analytic stress requires retained compact orbitals")
+            active_vectors = point.basis.active_shifted_vectors
             base_vectors = np.asarray(
-                point.basis.active_shifted_vectors,
-                dtype=np.float32,
+                active_vectors,
+                dtype=np.float64,
             )
             if base_vectors.size:
                 point_q = float(
-                    np.max(np.sqrt(np.sum(base_vectors.astype(np.float64) ** 2, axis=1)))
+                    np.max(np.sqrt(np.sum(base_vectors**2, axis=1)))
                 )
                 max_k_q = max(max_k_q, point_q)
             points.append(
                 _AnalyticKPoint(
-                    base_vectors=mx.array(base_vectors),
+                    base_vectors=mx.array(active_vectors, dtype=mx.float32),
                     coefficients=state.values,
                     occupations=_occupations(point, state.vector_count),
                     integration_weight=float(point.integration_weight),
@@ -516,7 +517,7 @@ class _PeriodicAnalyticStressGraph:
             ] = ()
         else:
             full_q_max = float(
-                np.max(np.sqrt(np.sum(full_vectors.astype(np.float64) ** 2, axis=-1)))
+                np.max(np.sqrt(np.sum(full_vectors**2, axis=-1)))
             )
             spline_q_max = (
                 max(full_q_max, max_k_q) * _STRAIN_Q_MARGIN_SCALE

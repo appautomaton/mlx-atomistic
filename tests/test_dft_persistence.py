@@ -291,12 +291,23 @@ def _clone_checkpoint_seed(tmp_path: Path, seed):
     ("mixer", "adaptive"),
     [("linear", False), ("diis", False), ("diis", True)],
 )
-def test_resume_trajectory_equivalence_and_timing_admission(tmp_path, mixer, adaptive):
-    system, mesh, config, context, checkpoint, partial = _run_to_checkpoint(
-        tmp_path,
-        mixer=mixer,
-        adaptive=adaptive,
-    )
+def test_resume_trajectory_equivalence_and_timing_admission(
+    tmp_path,
+    mixer,
+    adaptive,
+    diis_checkpoint_seed,
+):
+    if mixer == "diis" and not adaptive:
+        system, mesh, config, context, checkpoint, partial = _clone_checkpoint_seed(
+            tmp_path,
+            diis_checkpoint_seed,
+        )
+    else:
+        system, mesh, config, context, checkpoint, partial = _run_to_checkpoint(
+            tmp_path,
+            mixer=mixer,
+            adaptive=adaptive,
+        )
     uninterrupted = run_periodic_scf(
         system,
         cutoff_hartree=4.0,
@@ -1266,7 +1277,10 @@ def test_legacy_restart_is_not_reinterpreted_as_periodic_resume(tmp_path):
 def test_dft_artifacts_cli_serialization_is_read_only_and_json_stable(
     tmp_path,
     diis_checkpoint_seed,
+    capsys,
 ):
+    from mlx_atomistic.benchmarks import dft_artifacts
+
     _, _, _, context, checkpoint, _ = _clone_checkpoint_seed(tmp_path, diis_checkpoint_seed)
     context_path = tmp_path / "execution-context.json"
     context_path.write_bytes(canonical_json_bytes(context) + b"\n")
@@ -1304,45 +1318,36 @@ def test_dft_artifacts_cli_serialization_is_read_only_and_json_stable(
 
     mismatched = _mutated_context(context, "runtime_fingerprint", "9" * 64)
     context_path.write_bytes(canonical_json_bytes(mismatched) + b"\n")
-    blocked = subprocess.run(
+    capsys.readouterr()
+    blocked_rc = dft_artifacts.main(
         [
-            sys.executable,
-            "-m",
-            "mlx_atomistic.benchmarks.dft_artifacts",
             "inspect",
             "--artifact",
             str(checkpoint),
             "--expected-execution-context",
             str(context_path),
             "--json",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
+        ]
     )
-    assert blocked.returncode == 2
-    assert json.loads(blocked.stdout)["status"] == "blocked"
+    blocked_io = capsys.readouterr()
+    assert blocked_rc == 2
+    assert json.loads(blocked_io.out)["status"] == "blocked"
 
     context_path.write_text("[]\n")
-    malformed = subprocess.run(
+    malformed_rc = dft_artifacts.main(
         [
-            sys.executable,
-            "-m",
-            "mlx_atomistic.benchmarks.dft_artifacts",
             "inspect",
             "--artifact",
             str(checkpoint),
             "--expected-execution-context",
             str(context_path),
             "--json",
-        ],
-        text=True,
-        capture_output=True,
-        check=False,
+        ]
     )
-    assert malformed.returncode == 2
-    assert json.loads(malformed.stdout)["status"] == "blocked"
-    assert malformed.stderr == ""
+    malformed_io = capsys.readouterr()
+    assert malformed_rc == 2
+    assert json.loads(malformed_io.out)["status"] == "blocked"
+    assert malformed_io.err == ""
 
 
 def test_docs_only_is_identity_stable_and_hot_path_mismatch_is_runtime_scoped(
@@ -1422,3 +1427,68 @@ def test_spin_calculation_contract_uses_spin_band_default_and_spin_pbe_id():
             config=spin_config,
             xc_functional=ProductionPBEExchangeCorrelation(),
         )
+
+
+def test_checkpoint_publish_streams_npy_writes_with_atomic_rollback(
+    tmp_path,
+    diis_checkpoint_seed,
+    monkeypatch,
+):
+    import mlx_atomistic.dft._periodic_checkpoint_codec as codec_module
+
+    system, mesh, config, context, _, partial = diis_checkpoint_seed
+    events: list[str] = []
+    orig_npy_bytes = codec_module._npy_bytes
+    orig_write_bytes = AtomicGeneration.write_bytes
+
+    def tracked_npy_bytes(values):
+        events.append("serialize")
+        return orig_npy_bytes(values)
+
+    def tracked_write_bytes(self, relative_path, payload):
+        if str(relative_path).endswith(".npy"):
+            events.append("write")
+        return orig_write_bytes(self, relative_path, payload)
+
+    monkeypatch.setattr(codec_module, "_npy_bytes", tracked_npy_bytes)
+    monkeypatch.setattr(AtomicGeneration, "write_bytes", tracked_write_bytes)
+
+    streamed = tmp_path / "streamed-checkpoint"
+    publish_periodic_scf_checkpoint(
+        streamed,
+        partial,
+        system=system,
+        cutoff_hartree=4.0,
+        kpoint_mesh=mesh,
+        n_bands=1,
+        config=config,
+        execution_context=context,
+    )
+    assert len(events) >= 4
+    assert events == ["serialize", "write"] * (len(events) // 2)
+    assert inspect_periodic_scf_checkpoint(streamed)["status"] == "ok"
+
+    serialize_calls = 0
+
+    def failing_npy_bytes(values):
+        nonlocal serialize_calls
+        serialize_calls += 1
+        if serialize_calls == 2:
+            raise RuntimeError("injected mid-stream serialization error")
+        return orig_npy_bytes(values)
+
+    monkeypatch.setattr(codec_module, "_npy_bytes", failing_npy_bytes)
+    failed = tmp_path / "failed-stream-checkpoint"
+    with pytest.raises(RuntimeError, match="injected mid-stream serialization error"):
+        publish_periodic_scf_checkpoint(
+            failed,
+            partial,
+            system=system,
+            cutoff_hartree=4.0,
+            kpoint_mesh=mesh,
+            n_bands=1,
+            config=config,
+            execution_context=context,
+        )
+    assert not failed.exists()
+    assert not list(tmp_path.glob(f".{failed.name}.tmp-*"))
