@@ -471,8 +471,8 @@ def test_oadf_gate_whole_protocol_factorial_controls_and_gate_primary_suppressio
     )
     gate_2bin = [(1.0e-6, 11.0e-6), (11.0e-6, 21.0e-6)]
 
-    # (a) Exact nondefault secondary-off blank with nonzero gate_primary_intensity_w_cm2.
-    res_oracle = simulate_oadf_gate(
+    # (a) Secondary-off blank with nonzero gate_primary_intensity_w_cm2.
+    res_gate_primary_blank = simulate_oadf_gate(
         rates,
         gate_windows_s=gate_2bin,
         prep_primary_intensity_w_cm2=5.0e4,
@@ -480,11 +480,15 @@ def test_oadf_gate_whole_protocol_factorial_controls_and_gate_primary_suppressio
         gate_primary_intensity_w_cm2=100.0,
         detection_efficiency=0.5,
     )
-    np.testing.assert_array_equal(res_oracle.both_photons, res_oracle.pump_only_photons)
-    np.testing.assert_array_equal(res_oracle.secondary_only_photons, res_oracle.dark_photons)
-    np.testing.assert_array_equal(res_oracle.net_delayed_photons, np.zeros(2))
-    assert res_oracle.total_net_delayed_photons == 0.0
-    assert res_oracle.inferred_decay_lifetime_s is None
+    np.testing.assert_array_equal(
+        res_gate_primary_blank.both_photons, res_gate_primary_blank.pump_only_photons
+    )
+    np.testing.assert_array_equal(
+        res_gate_primary_blank.secondary_only_photons, res_gate_primary_blank.dark_photons
+    )
+    np.testing.assert_array_equal(res_gate_primary_blank.net_delayed_photons, np.zeros(2))
+    assert res_gate_primary_blank.total_net_delayed_photons == 0.0
+    assert res_gate_primary_blank.inferred_decay_lifetime_s is None
 
     # (b) Secondary-off and primary-off blanks with nonzero active beams on the other channel.
     blank_specs = [
@@ -587,8 +591,8 @@ def test_oadf_gate_whole_protocol_factorial_controls_and_gate_primary_suppressio
     assert res_active_gp.inferred_decay_lifetime_s is None
 
 
-def test_oracle_counterexample3_parameter_non_identifiability_fast_vs_slow_tn():
-    # Oracle Counterexample #3: product-equivalent (sigma, Y1, Y0) models match asymptotically
+def test_tn_branching_product_equivalence_fast_vs_slow_relaxation():
+    # Product-equivalent (sigma, Y1, Y0) Tn branching models match asymptotically
     # in the fast-Tn relaxation limit (Gamma >> k_exc2, 1/dt) and diverge at slow finite Gamma.
     def _make_model(sigma_cm2: float, y1: float, y0: float, gamma: float) -> PhotophysicalRates:
         return PhotophysicalRates(
@@ -810,9 +814,9 @@ def test_safire_frequency_response_one_pole_transfer_waveforms_and_reachable_clo
         )
 
 
-def test_oracle_counterexample2_fixed_protocol_spectrum_ranking_reversal():
-    # Oracle Counterexample #2: single lines A (730 nm, f=0.6) vs B (830 nm, f=0.5),
-    # Gaussian fwhm_ev=0.25, n=1.333 evaluated at fixed probe 830 nm.
+def test_fixed_protocol_spectrum_peak_vs_probe_ranking_reversal():
+    # Two single-transition spectra, A (730 nm, f=0.6) and B (830 nm, f=0.5),
+    # broadened with a Gaussian fwhm_ev=0.25 at n=1.333 and probed at 830 nm.
     e_a = EV_NM_PRODUCT / 730.0
     e_b = EV_NM_PRODUCT / 830.0
 

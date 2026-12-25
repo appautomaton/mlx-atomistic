@@ -39,8 +39,8 @@ def _lih_system(bond_angstrom: float = 1.60) -> MolecularSystem:
     )
 
 
-def test_oracle_counterexample1_one_to_one_assignment_and_ambiguity():
-    # Oracle Counterexample #1: reference I_3, target with two orthonormal states.
+def test_one_to_one_assignment_rejects_ambiguous_symmetric_overlap():
+    # Three-state orthonormal reference I_3 matched against two orthonormal target states.
     # Greedy row-wise matching would collide on target 0, while global one-to-one
     # assignment matches two distinct targets and flags ambiguity between refs 1 and 2.
     ref = np.eye(3, dtype=np.float64)
