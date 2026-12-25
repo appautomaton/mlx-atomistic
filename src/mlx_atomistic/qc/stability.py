@@ -528,7 +528,8 @@ def build_rhf_stability_hvp(
 
     Raises:
         ValueError: If ``rhf_result`` is unconverged, or if ``rhf_result``,
-            ``integrals``, or ``channel`` is invalid or mismatched.
+            ``integrals``, or ``channel`` is invalid or mismatched. This
+            includes integrals built with another SCF auxiliary basis.
     """
 
     if not isinstance(rhf_result, RHFResult):
@@ -549,7 +550,9 @@ def build_rhf_stability_hvp(
             f"got {channel!r}"
         )
         raise ValueError(msg)
-    validate_scf_integrals_pair(rhf_result, integrals, context="rhf_result")
+    validate_scf_integrals_pair(
+        rhf_result, integrals, check_aux_basis=True, context="rhf_result"
+    )
 
     n_occ = int(rhf_result.n_occ)
     n_mo = int(rhf_result.n_mo)
@@ -621,7 +624,8 @@ def analyze_rhf_stability(
 
     Raises:
         ValueError: If ``rhf_result`` is unconverged, or if ``rhf_result``,
-            ``integrals``, or solver parameters are invalid or mismatched.
+            ``integrals``, or solver parameters are invalid or mismatched. This
+            includes integrals built with another SCF auxiliary basis.
     """
 
     if not isinstance(rhf_result, RHFResult):
@@ -637,7 +641,9 @@ def analyze_rhf_stability(
     tol_val = _require_pos_float(tol, "tol")
     stab_tol_val = _require_nonneg_float(stability_tol, "stability_tol")
     max_iter_val = _require_pos_int(max_iter, "max_iter")
-    validate_scf_integrals_pair(rhf_result, integrals, context="rhf_result")
+    validate_scf_integrals_pair(
+        rhf_result, integrals, check_aux_basis=True, context="rhf_result"
+    )
 
     n_occ = int(rhf_result.n_occ)
     n_mo = int(rhf_result.n_mo)
@@ -731,7 +737,8 @@ def build_uhf_stability_hvp(
 
     Raises:
         ValueError: If ``uhf_result`` is unconverged, or if ``uhf_result`` or
-            ``integrals`` is invalid or mismatched.
+            ``integrals`` is invalid or mismatched. This
+            includes integrals built with another SCF auxiliary basis.
     """
 
     if not isinstance(uhf_result, UHFResult):
@@ -743,7 +750,9 @@ def build_uhf_stability_hvp(
     if not isinstance(integrals, RIIntegrals):
         msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
         raise ValueError(msg)
-    validate_scf_integrals_pair(uhf_result, integrals, context="uhf_result")
+    validate_scf_integrals_pair(
+        uhf_result, integrals, check_aux_basis=True, context="uhf_result"
+    )
 
     n_mo = int(uhf_result.n_mo)
     n_occ_a = int(uhf_result.n_alpha)
@@ -896,7 +905,8 @@ def analyze_uhf_stability(
 
     Raises:
         ValueError: If ``uhf_result`` is unconverged, or if ``uhf_result``,
-            ``integrals``, or solver parameters are invalid or mismatched.
+            ``integrals``, or solver parameters are invalid or mismatched. This
+            includes integrals built with another SCF auxiliary basis.
     """
 
     n_roots_val = _require_pos_int(n_roots, "n_roots")
