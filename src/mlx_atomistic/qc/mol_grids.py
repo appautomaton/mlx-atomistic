@@ -1,0 +1,867 @@
+"""Atom-centered Becke-Lebedev molecular quadrature grids and AO grid evaluation."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Literal
+
+import numpy as np
+import scipy.special
+
+from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, common_fac_sp
+from mlx_atomistic.qc.basis import BasisSet
+from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+
+GridLevel = Literal["coarse", "medium", "fine"]
+
+__all__ = [
+    "GridAOCache",
+    "GridLevel",
+    "MolecularGrid",
+    "bragg_slater_radius_bohr",
+    "build_molecular_grid",
+    "eval_ao_on_grid",
+    "prepare_grid_ao_cache",
+    "spherical_quadrature_rule",
+    "treutler_ahlrichs_radial_grid",
+]
+
+_DEFAULT_GRID_CHUNK_SIZE = 2048
+_GRID_SCRATCH_CAP_BYTES = 32 << 20
+_AO_CACHE_BUDGET_BYTES = 64 << 20
+
+# Bragg-Slater atomic radii in Angstrom (Slater 1964, with Becke 1988 H radius
+# and noble-gas values for Z = 1..36).
+_BRAGG_SLATER_ANGSTROM: dict[int, float] = {
+    1: 0.35,
+    2: 0.35,
+    3: 1.45,
+    4: 1.05,
+    5: 0.85,
+    6: 0.70,
+    7: 0.65,
+    8: 0.60,
+    9: 0.50,
+    10: 0.45,
+    11: 1.80,
+    12: 1.50,
+    13: 1.25,
+    14: 1.10,
+    15: 1.00,
+    16: 1.00,
+    17: 1.00,
+    18: 0.95,
+    19: 2.20,
+    20: 1.80,
+    21: 1.60,
+    22: 1.40,
+    23: 1.35,
+    24: 1.40,
+    25: 1.40,
+    26: 1.40,
+    27: 1.35,
+    28: 1.35,
+    29: 1.35,
+    30: 1.35,
+    31: 1.30,
+    32: 1.25,
+    33: 1.15,
+    34: 1.15,
+    35: 1.15,
+    36: 1.10,
+}
+_DEFAULT_BRAGG_SLATER_ANGSTROM = 1.40
+
+# Treutler-Ahlrichs M4 radial scale factors xi in Bohr (JCP 102, 346 (1995)).
+_TA_XI_BOHR: dict[int, float] = {
+    1: 0.8,
+    2: 0.9,
+    3: 1.8,
+    4: 1.4,
+    5: 1.3,
+    6: 1.1,
+    7: 0.9,
+    8: 1.1,
+    9: 0.9,
+    10: 0.9,
+    11: 1.4,
+    12: 1.3,
+    13: 1.3,
+    14: 1.2,
+    15: 1.1,
+    16: 1.0,
+    17: 1.0,
+    18: 1.0,
+    19: 1.5,
+    20: 1.4,
+    21: 1.3,
+    22: 1.2,
+    23: 1.2,
+    24: 1.2,
+    25: 1.2,
+    26: 1.2,
+    27: 1.2,
+    28: 1.1,
+    29: 1.1,
+    30: 1.1,
+    31: 1.1,
+    32: 1.0,
+    33: 0.9,
+    34: 0.9,
+    35: 0.9,
+    36: 0.9,
+}
+
+# Preset (n_radial, max_angular_degree) pairs tuned for sub-1e-5 electron count
+# accuracy on medium grids and sub-1e-7 electron count / sub-1e-6 overlap
+# accuracy on fine grids.
+_GRID_PRESETS: dict[GridLevel, tuple[int, int]] = {
+    "coarse": (35, 17),
+    "medium": (50, 35),
+    "fine": (75, 41),
+}
+
+
+def _require_pos_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a positive integer, got {value!r}"
+        raise ValueError(msg)
+    out = int(value)
+    if out < 1:
+        msg = f"{name} must be at least 1, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_nonneg_float(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite nonnegative real number, got {value!r}"
+        raise ValueError(msg)
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    out = float(value)
+    if not math.isfinite(out) or out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+def bragg_slater_radius_bohr(atomic_number: int) -> float:
+    """Return the Bragg-Slater atomic radius in Bohr for an element.
+
+    Covers hydrogen through krypton (``Z = 1..36``) explicitly and returns a
+    sensible default radius for heavier elements.
+
+    Args:
+        atomic_number: Positive integer nuclear charge ``Z >= 1``.
+
+    Returns:
+        Atomic Bragg-Slater radius in Bohr.
+
+    Raises:
+        ValueError: If ``atomic_number`` is not a positive integer.
+    """
+
+    z = _require_pos_int(atomic_number, "atomic_number")
+    angstrom = _BRAGG_SLATER_ANGSTROM.get(z, _DEFAULT_BRAGG_SLATER_ANGSTROM)
+    return angstrom / BOHR_TO_ANGSTROM
+
+
+def _radial_scale_bohr(atomic_number: int) -> float:
+    z = _require_pos_int(atomic_number, "atomic_number")
+    xi = _TA_XI_BOHR.get(z)
+    if xi is not None:
+        return xi
+    return min(1.8, max(0.8, 0.5 * bragg_slater_radius_bohr(z)))
+
+
+@lru_cache(maxsize=64)
+def _spherical_rule_cached(n_theta: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build a Gauss-Legendre-Chebyshev spherical product rule for ``n_theta`` rings."""
+
+    mu, w_mu = scipy.special.roots_legendre(n_theta)
+    sin_theta = np.sqrt(np.maximum(0.0, 1.0 - mu * mu))
+    n_phi = 2 * n_theta
+    phi = np.linspace(0.0, 2.0 * math.pi, n_phi, endpoint=False, dtype=np.float64)
+    w_phi = (2.0 * math.pi) / float(n_phi)
+
+    x = (sin_theta[:, None] * np.cos(phi)[None, :]).ravel()
+    y = (sin_theta[:, None] * np.sin(phi)[None, :]).ravel()
+    z = np.broadcast_to(mu[:, None], (n_theta, n_phi)).ravel()
+    unit_xyz = np.ascontiguousarray(np.column_stack((x, y, z)), dtype=np.float64)
+    weights = np.ascontiguousarray(
+        np.broadcast_to(w_mu[:, None] * w_phi, (n_theta, n_phi)).ravel(),
+        dtype=np.float64,
+    )
+    unit_xyz.setflags(write=False)
+    weights.setflags(write=False)
+    return unit_xyz, weights
+
+
+def spherical_quadrature_rule(degree: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return a degree-certified spherical quadrature rule on the unit sphere.
+
+    Constructs an exact Gauss-Legendre polar and uniform azimuthal product rule
+    with ``n_theta = degree // 2 + 1`` polar nodes and ``n_phi = 2 * n_theta``
+    azimuthal nodes. All spherical harmonics and Cartesian monomials
+    ``x^a y^b z^c`` of total degree ``a + b + c <= 2 * n_theta - 1`` integrate
+    exactly to machine precision with strictly positive weights summing to
+    ``4 * pi``.
+
+    Args:
+        degree: Minimum exact spherical polynomial integration degree ``>= 1``.
+
+    Returns:
+        Tuple ``(unit_coords, weights)`` of read-only float64 arrays with shapes
+        ``(n_ang, 3)`` and ``(n_ang,)``.
+
+    Raises:
+        ValueError: If ``degree`` is not a positive integer.
+    """
+
+    deg = _require_pos_int(degree, "degree")
+    n_theta = (deg // 2) + 1
+    return _spherical_rule_cached(n_theta)
+
+
+def treutler_ahlrichs_radial_grid(
+    n_radial: int,
+    scale_bohr: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a Treutler-Ahlrichs M4 radial quadrature grid on ``(0, inf)``.
+
+    Maps Gauss-Chebyshev type-II nodes ``x_i = cos(i * pi / (n_radial + 1))``
+    to ``r_i = (scale_bohr / ln 2) * (1 + x_i)^0.6 * ln(2 / (1 - x_i))`` and
+    includes the spherical volume Jacobian ``r^2 dr`` directly in the returned
+    weights.
+
+    Args:
+        n_radial: Number of radial shells ``>= 1``.
+        scale_bohr: Positive radial scaling factor in Bohr.
+
+    Returns:
+        Tuple ``(radii_bohr, radial_weights)`` of contiguous float64 arrays
+        with shape ``(n_radial,)``.
+
+    Raises:
+        ValueError: If ``n_radial`` is not a positive integer or ``scale_bohr``
+            is not a finite positive real number.
+    """
+
+    n_rad = _require_pos_int(n_radial, "n_radial")
+    xi = _require_nonneg_float(scale_bohr, "scale_bohr")
+    if xi <= 0.0:
+        msg = f"scale_bohr must be strictly positive, got {scale_bohr!r}"
+        raise ValueError(msg)
+
+    idx = np.arange(1, n_rad + 1, dtype=np.float64)
+    theta = idx * (math.pi / float(n_rad + 1))
+    x = np.cos(theta)
+    one_plus_x = 1.0 + x
+    one_minus_x = 1.0 - x
+    ln2 = math.log(2.0)
+    alpha = 0.6
+
+    log_term = np.log(2.0 / one_minus_x)
+    pow_term = np.power(one_plus_x, alpha)
+    pref = xi / ln2
+    radii = pref * pow_term * log_term
+    dr_dx = pref * pow_term * ((alpha / one_plus_x) * log_term + 1.0 / one_minus_x)
+    weights = (math.pi / float(n_rad + 1)) * np.sin(theta) * dr_dx * radii * radii
+    return (
+        np.ascontiguousarray(radii, dtype=np.float64),
+        np.ascontiguousarray(weights, dtype=np.float64),
+    )
+
+
+@dataclass(frozen=True)
+class MolecularGrid:
+    """Immutable atom-centered Becke molecular quadrature grid in Bohr.
+
+    All arrays are defensively copied, C-contiguous, and marked read-only so
+    grid coordinates and weights can be reused safely across SCF iterations.
+
+    Attributes:
+        coords_bohr: Read-only float64 coordinates of shape ``(n_grid, 3)`` in
+            Bohr.
+        weights: Read-only nonnegative float64 quadrature weights of shape
+            ``(n_grid,)`` including Becke atomic partitioning and spherical
+            volume elements.
+        atom_indices: Read-only int64 parent atom index for each grid point of
+            shape ``(n_grid,)``.
+        level: Quadrature quality preset, one of ``"coarse"``, ``"medium"``,
+            or ``"fine"``.
+    """
+
+    coords_bohr: np.ndarray
+    weights: np.ndarray
+    atom_indices: np.ndarray
+    level: GridLevel
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.level, str) or self.level not in ("coarse", "medium", "fine"):
+            msg = f"level must be 'coarse', 'medium', or 'fine', got {self.level!r}"
+            raise ValueError(msg)
+
+        if np.iscomplexobj(self.coords_bohr) or np.iscomplexobj(self.weights):
+            msg = "grid coordinates and weights must be real-valued"
+            raise ValueError(msg)
+        raw_coords = np.asarray(self.coords_bohr)
+        raw_weights = np.asarray(self.weights)
+        raw_atoms = np.asarray(self.atom_indices)
+        if (
+            raw_coords.dtype == np.bool_
+            or not np.issubdtype(raw_coords.dtype, np.number)
+            or raw_weights.dtype == np.bool_
+            or not np.issubdtype(raw_weights.dtype, np.number)
+        ):
+            msg = "coords_bohr and weights must contain real numeric values"
+            raise ValueError(msg)
+        if raw_atoms.dtype == np.bool_ or not np.issubdtype(raw_atoms.dtype, np.integer):
+            msg = f"atom_indices must contain integers, got dtype {raw_atoms.dtype}"
+            raise ValueError(msg)
+
+        coords = np.array(raw_coords, dtype=np.float64, copy=True, order="C")
+        weights = np.array(raw_weights, dtype=np.float64, copy=True, order="C")
+        atoms = np.array(raw_atoms, dtype=np.int64, copy=True, order="C")
+
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            msg = f"coords_bohr must have shape (n_grid, 3), got {coords.shape}"
+            raise ValueError(msg)
+        n_pts = int(coords.shape[0])
+        if weights.shape != (n_pts,):
+            msg = f"weights must have shape ({n_pts},), got {weights.shape}"
+            raise ValueError(msg)
+        if atoms.shape != (n_pts,):
+            msg = f"atom_indices must have shape ({n_pts},), got {atoms.shape}"
+            raise ValueError(msg)
+        if not np.all(np.isfinite(coords)) or not np.all(np.isfinite(weights)):
+            msg = "coords_bohr and weights must contain only finite values"
+            raise ValueError(msg)
+        if n_pts > 0 and bool(np.any(weights < 0.0)):
+            msg = "grid weights must be nonnegative"
+            raise ValueError(msg)
+        if n_pts > 0 and bool(np.any(atoms < 0)):
+            msg = "atom_indices must be nonnegative"
+            raise ValueError(msg)
+
+        coords.setflags(write=False)
+        weights.setflags(write=False)
+        atoms.setflags(write=False)
+        object.__setattr__(self, "coords_bohr", coords)
+        object.__setattr__(self, "weights", weights)
+        object.__setattr__(self, "atom_indices", atoms)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `MolecularGrid` instances by exact value equality."""
+
+        if not isinstance(other, MolecularGrid):
+            return NotImplemented
+        return (
+            self.level == other.level
+            and np.array_equal(self.coords_bohr, other.coords_bohr)
+            and np.array_equal(self.weights, other.weights)
+            and np.array_equal(self.atom_indices, other.atom_indices)
+        )
+
+    @property
+    def n_grid(self) -> int:
+        """Return the total number of quadrature points."""
+
+        return int(self.weights.shape[0])
+
+
+def _becke_heteroatom_matrix(radii_bohr: np.ndarray) -> np.ndarray:
+    """Return the antisymmetric Becke 1988 Bragg-Slater shift matrix ``a_ij``."""
+
+    chi = radii_bohr[:, None] / radii_bohr[None, :]
+    u = (chi - 1.0) / (chi + 1.0)
+    a_ij = np.clip(u / (u * u - 1.0), -0.5, 0.5)
+    np.fill_diagonal(a_ij, 0.0)
+    return np.ascontiguousarray(a_ij, dtype=np.float64)
+
+
+def _becke_partition_weights_chunked(
+    coords: np.ndarray,
+    parent_atom: int,
+    atom_positions: np.ndarray,
+    pair_distances: np.ndarray,
+    a_ij: np.ndarray,
+) -> np.ndarray:
+    """Compute Becke 1988 (k = 3) atomic partition weights in bounded scratch chunks."""
+
+    n_pts = int(coords.shape[0])
+    n_atoms = int(atom_positions.shape[0])
+    if n_atoms == 1:
+        return np.ones(n_pts, dtype=np.float64)
+
+    out = np.empty(n_pts, dtype=np.float64)
+    bytes_per_pt = max(1, 32 * n_atoms + 24 * n_atoms)
+    chunk_size = max(1, min(_DEFAULT_GRID_CHUNK_SIZE, _GRID_SCRATCH_CAP_BYTES // bytes_per_pt))
+
+    for g0 in range(0, n_pts, chunk_size):
+        g1 = min(n_pts, g0 + chunk_size)
+        blk = coords[g0:g1]
+        n_blk = g1 - g0
+        dists = np.linalg.norm(blk[:, None, :] - atom_positions[None, :, :], axis=2)
+        cell_p = np.ones((n_blk, n_atoms), dtype=np.float64)
+        for i in range(n_atoms):
+            di = dists[:, i]
+            for j in range(i + 1, n_atoms):
+                mu = (di - dists[:, j]) / pair_distances[i, j]
+                mu = np.clip(mu, -1.0, 1.0)
+                nu = mu + a_ij[i, j] * (1.0 - mu * mu)
+                # Three Becke polynomial iterations p(x) = 1.5 x - 0.5 x^3.
+                for _ in range(3):
+                    nu = 1.5 * nu - 0.5 * nu * nu * nu
+                s_ij = 0.5 * (1.0 - nu)
+                cell_p[:, i] *= s_ij
+                cell_p[:, j] *= 1.0 - s_ij
+        denom = np.sum(cell_p, axis=1)
+        out[g0:g1] = np.where(denom > 0.0, cell_p[:, parent_atom] / denom, 0.0)
+    return out
+
+
+def build_molecular_grid(
+    system: MolecularSystem,
+    *,
+    level: GridLevel = "medium",
+    n_radial: int | None = None,
+    angular_degree: int | None = None,
+    prune: bool = True,
+    weight_cutoff: float = 1e-18,
+) -> MolecularGrid:
+    """Build a deterministic atom-centered Becke molecular quadrature grid.
+
+    Combines Treutler-Ahlrichs M4 radial quadrature, exact spherical
+    Gauss-Legendre-Chebyshev angular rules, radial-zone core/tail angular
+    pruning, and Becke 1988 (``k = 3``) fuzzy Voronoi partitioning with
+    Bragg-Slater heteroatom boundary adjustments.
+
+    Args:
+        system: Target `MolecularSystem` in Bohr.
+        level: Quadrature quality preset (``"coarse"``, ``"medium"``, or
+            ``"fine"``). Defaults to ``"medium"``.
+        n_radial: Optional override for the number of radial shells per atom.
+        angular_degree: Optional override for the maximum exact spherical
+            integration degree.
+        prune: Whether to reduce angular degree in the deep core and far tail
+            shells where atomic integrands have low angular complexity.
+            Defaults to ``True``.
+        weight_cutoff: Minimum total quadrature weight retained after Becke
+            partitioning. Points with smaller weights are pruned. Defaults to
+            ``1e-18``.
+
+    Returns:
+        Frozen `MolecularGrid` with read-only coordinates, weights, and parent
+        atom indices.
+
+    Raises:
+        ValueError: If ``system``, ``level``, ``n_radial``, ``angular_degree``,
+            ``prune``, or ``weight_cutoff`` is invalid.
+    """
+
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if not isinstance(level, str) or level not in _GRID_PRESETS:
+        msg = f"level must be 'coarse', 'medium', or 'fine', got {level!r}"
+        raise ValueError(msg)
+    if not isinstance(prune, bool):
+        msg = f"prune must be a bool, got {prune!r}"
+        raise ValueError(msg)
+
+    default_n_rad, default_ang_deg = _GRID_PRESETS[level]
+    n_rad = default_n_rad if n_radial is None else _require_pos_int(n_radial, "n_radial")
+    max_deg = (
+        default_ang_deg
+        if angular_degree is None
+        else _require_pos_int(angular_degree, "angular_degree")
+    )
+    cutoff = _require_nonneg_float(weight_cutoff, "weight_cutoff")
+
+    positions = system.positions_bohr
+    n_atoms = system.n_atoms
+    radii_bs = np.array(
+        [bragg_slater_radius_bohr(z) for z in system.atomic_numbers],
+        dtype=np.float64,
+    )
+    pair_dist = np.linalg.norm(positions[:, None, :] - positions[None, :, :], axis=2)
+    a_ij = _becke_heteroatom_matrix(radii_bs)
+
+    max_nt = (max_deg // 2) + 1
+    coords_parts: list[np.ndarray] = []
+    weights_parts: list[np.ndarray] = []
+    atom_parts: list[np.ndarray] = []
+
+    for atom_idx in range(n_atoms):
+        z = system.atomic_numbers[atom_idx]
+        center = positions[atom_idx]
+        ra = float(radii_bs[atom_idx])
+        r_nodes, w_rad = treutler_ahlrichs_radial_grid(n_rad, _radial_scale_bohr(z))
+
+        atom_coords_list: list[np.ndarray] = []
+        atom_weights_list: list[np.ndarray] = []
+        for ir in range(n_rad):
+            rr = float(r_nodes[ir])
+            if prune and max_nt > 6:
+                if rr < 0.25 * ra:
+                    nt = min(6, max_nt)
+                elif rr < 0.50 * ra:
+                    nt = min(max(9, max_nt // 2), max_nt)
+                elif rr > 6.0 * ra:
+                    nt = min(max(10, (2 * max_nt) // 3), max_nt)
+                else:
+                    nt = max_nt
+            else:
+                nt = max_nt
+            ang_xyz, ang_w = _spherical_rule_cached(nt)
+            atom_coords_list.append(center[None, :] + rr * ang_xyz)
+            atom_weights_list.append(float(w_rad[ir]) * ang_w)
+
+        atom_coords = np.vstack(atom_coords_list)
+        atom_w = np.concatenate(atom_weights_list)
+        becke_w = _becke_partition_weights_chunked(
+            atom_coords,
+            atom_idx,
+            positions,
+            pair_dist,
+            a_ij,
+        )
+        total_w = atom_w * becke_w
+        if cutoff > 0.0:
+            keep = total_w >= cutoff
+            atom_coords = atom_coords[keep]
+            total_w = total_w[keep]
+        if total_w.size > 0:
+            coords_parts.append(atom_coords)
+            weights_parts.append(total_w)
+            atom_parts.append(np.full(total_w.size, atom_idx, dtype=np.int64))
+
+    if not coords_parts:
+        empty_c = np.empty((0, 3), dtype=np.float64)
+        empty_w = np.empty(0, dtype=np.float64)
+        empty_a = np.empty(0, dtype=np.int64)
+        return MolecularGrid(
+            coords_bohr=empty_c,
+            weights=empty_w,
+            atom_indices=empty_a,
+            level=level,
+        )
+
+    return MolecularGrid(
+        coords_bohr=np.vstack(coords_parts),
+        weights=np.concatenate(weights_parts),
+        atom_indices=np.concatenate(atom_parts),
+        level=level,
+    )
+
+
+def eval_ao_on_grid(
+    basis: BasisSet,
+    coords_bohr: np.ndarray,
+    *,
+    deriv: int = 1,
+) -> np.ndarray:
+    """Evaluate contracted GTO basis functions and optional gradients on grid points.
+
+    Matches the exact AO ordering, radial normalization, ``common_fac_sp``
+    angular factors, and real solid harmonic transforms (``cart_to_sph_matrix``)
+    used by ``mlx_atomistic.qc._gto_kernels``.
+
+    Args:
+        basis: Validated orbital `BasisSet` instance.
+        coords_bohr: Real finite grid coordinates of shape ``(n_pts, 3)`` in
+            Bohr.
+        deriv: Derivative order to evaluate. ``0`` returns AO values with shape
+            ``(n_pts, n_ao)``. ``1`` returns AO values and Cartesian gradients
+            with shape ``(4, n_pts, n_ao)`` ordered ``[chi, d_x chi, d_y chi,
+            d_z chi]``. Defaults to ``1``.
+
+    Returns:
+        Contiguous float64 array of shape ``(n_pts, n_ao)`` for ``deriv == 0``
+        or ``(4, n_pts, n_ao)`` for ``deriv == 1``.
+
+    Raises:
+        ValueError: If ``basis`` is not a `BasisSet`, ``deriv`` is not ``0`` or
+            ``1``, or ``coords_bohr`` has invalid shape, dtype, or non-finite
+            values.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if isinstance(deriv, bool) or not isinstance(deriv, (int, np.integer)) or int(deriv) not in (
+        0,
+        1,
+    ):
+        msg = f"deriv must be 0 or 1, got {deriv!r}"
+        raise ValueError(msg)
+    deriv_order = int(deriv)
+
+    if np.iscomplexobj(coords_bohr):
+        msg = "coords_bohr must be real-valued"
+        raise ValueError(msg)
+    raw = np.asarray(coords_bohr)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number):
+        msg = f"coords_bohr must contain real numeric values, got dtype {raw.dtype}"
+        raise ValueError(msg)
+    coords = np.ascontiguousarray(raw, dtype=np.float64)
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        msg = f"coords_bohr must have shape (n_pts, 3), got {coords.shape}"
+        raise ValueError(msg)
+    if not np.all(np.isfinite(coords)):
+        msg = "coords_bohr must contain only finite values"
+        raise ValueError(msg)
+
+    n_pts = int(coords.shape[0])
+    n_ao = basis.n_ao
+    if n_pts == 0:
+        if deriv_order == 0:
+            return np.empty((0, n_ao), dtype=np.float64)
+        return np.empty((4, 0, n_ao), dtype=np.float64)
+
+    out_val = np.empty((n_pts, n_ao), dtype=np.float64)
+    if deriv_order == 1:
+        out_dx = np.empty((n_pts, n_ao), dtype=np.float64)
+        out_dy = np.empty((n_pts, n_ao), dtype=np.float64)
+        out_dz = np.empty((n_pts, n_ao), dtype=np.float64)
+
+    col0 = 0
+    for sh in basis.shells:
+        ang = sh.angular_momentum
+        n_contr = sh.n_contractions
+        sp_fac = common_fac_sp(ang)
+        exps = sh.exponents
+        eff_c = sh.coefficients * sp_fac
+
+        disp = coords - sh.center_bohr[None, :]
+        dx = disp[:, 0]
+        dy = disp[:, 1]
+        dz = disp[:, 2]
+        r2 = dx * dx + dy * dy + dz * dz
+
+        with np.errstate(under="ignore", over="ignore"):
+            exp_mat = np.exp(-r2[:, None] * exps[None, :])
+            rad = exp_mat @ eff_c
+            rad_g = exp_mat @ ((-2.0 * exps)[:, None] * eff_c) if deriv_order == 1 else None
+
+        if ang == 0:
+            for k in range(n_contr):
+                rk = rad[:, k]
+                out_val[:, col0] = rk
+                if deriv_order == 1:
+                    assert rad_g is not None
+                    gk = rad_g[:, k]
+                    out_dx[:, col0] = gk * dx
+                    out_dy[:, col0] = gk * dy
+                    out_dz[:, col0] = gk * dz
+                col0 += 1
+            continue
+
+        # Precompute powers of dx, dy, dz up to ang + 1 for value and gradient assembly.
+        max_pow = ang + 1 if deriv_order == 1 else ang
+        px = np.ones((max_pow + 1, n_pts), dtype=np.float64)
+        py = np.ones((max_pow + 1, n_pts), dtype=np.float64)
+        pz = np.ones((max_pow + 1, n_pts), dtype=np.float64)
+        for p in range(1, max_pow + 1):
+            px[p] = px[p - 1] * dx
+            py[p] = py[p - 1] * dy
+            pz[p] = pz[p - 1] * dz
+
+        cart_exps = cart_exponents(ang)
+        n_c = len(cart_exps)
+        use_sph = sh.spherical and ang >= 2
+        c2s_t = cart_to_sph_matrix(ang).T if use_sph else None
+        n_func = sh.n_functions_per_contraction
+
+        ang_cart = np.empty((n_pts, n_c), dtype=np.float64)
+        for ic, (lx, ly, lz) in enumerate(cart_exps):
+            ang_cart[:, ic] = px[lx] * py[ly] * pz[lz]
+
+        if deriv_order == 0:
+            ang_eff = ang_cart @ c2s_t if c2s_t is not None else ang_cart
+            for k in range(n_contr):
+                out_val[:, col0 : col0 + n_func] = rad[:, k : k + 1] * ang_eff
+                col0 += n_func
+            continue
+
+        assert rad_g is not None
+        ang_eff = ang_cart @ c2s_t if c2s_t is not None else ang_cart
+        # Precompute polynomial derivatives d/dx_c (dx^lx dy^ly dz^lz) and r-shifted
+        # monomials x_c * dx^lx dy^ly dz^lz so each contraction costs only vector products.
+        d_poly_x = np.zeros((n_pts, n_c), dtype=np.float64)
+        d_poly_y = np.zeros((n_pts, n_c), dtype=np.float64)
+        d_poly_z = np.zeros((n_pts, n_c), dtype=np.float64)
+        for ic, (lx, ly, lz) in enumerate(cart_exps):
+            if lx > 0:
+                d_poly_x[:, ic] = float(lx) * px[lx - 1] * py[ly] * pz[lz]
+            if ly > 0:
+                d_poly_y[:, ic] = float(ly) * px[lx] * py[ly - 1] * pz[lz]
+            if lz > 0:
+                d_poly_z[:, ic] = float(lz) * px[lx] * py[ly] * pz[lz - 1]
+
+        if c2s_t is not None:
+            d_poly_x_eff = d_poly_x @ c2s_t
+            d_poly_y_eff = d_poly_y @ c2s_t
+            d_poly_z_eff = d_poly_z @ c2s_t
+        else:
+            d_poly_x_eff = d_poly_x
+            d_poly_y_eff = d_poly_y
+            d_poly_z_eff = d_poly_z
+
+        for k in range(n_contr):
+            rk = rad[:, k : k + 1]
+            gk = rad_g[:, k : k + 1]
+            out_val[:, col0 : col0 + n_func] = rk * ang_eff
+            out_dx[:, col0 : col0 + n_func] = rk * d_poly_x_eff + (gk * dx[:, None]) * ang_eff
+            out_dy[:, col0 : col0 + n_func] = rk * d_poly_y_eff + (gk * dy[:, None]) * ang_eff
+            out_dz[:, col0 : col0 + n_func] = rk * d_poly_z_eff + (gk * dz[:, None]) * ang_eff
+            col0 += n_func
+
+    if deriv_order == 0:
+        return out_val
+    return np.ascontiguousarray(np.stack((out_val, out_dx, out_dy, out_dz), axis=0))
+
+
+def _chunk_size_for_ao(n_ao: int, *, deriv: int, max_chunk: int = _DEFAULT_GRID_CHUNK_SIZE) -> int:
+    """Return a grid batch size keeping AO scratch within ``_GRID_SCRATCH_CAP_BYTES``."""
+
+    n_comp = 4 if deriv == 1 else 1
+    # Reserve space for AO evaluation, weighted AO panel, and gradient buffers.
+    bytes_per_pt = max(1, 8 * (n_comp + 2) * max(1, n_ao) + 64)
+    return max(1, min(max_chunk, _GRID_SCRATCH_CAP_BYTES // bytes_per_pt))
+
+
+@dataclass(frozen=True)
+class GridAOCache:
+    """Bounded in-memory cache or streaming descriptor for AO grid batches.
+
+    When the evaluated AO tensor fits within ``cache_budget_bytes`` (default
+    ``64 MiB``), chunked read-only AO arrays are materialized once and reused
+    across SCF iterations. Larger grids stream chunks on demand within a
+    ``32 MiB`` scratch cap.
+
+    Attributes:
+        basis: Orbital `BasisSet` evaluated on the grid.
+        grid: Read-only `MolecularGrid` providing coordinates and weights.
+        deriv: Derivative order (``0`` for LDA, ``1`` for GGA).
+        chunk_size: Maximum number of grid points processed per batch.
+        cached_chunks: Tuple of precomputed ``(weights, ao_batch)`` read-only
+            batches when cached, or ``None`` when streaming on demand.
+    """
+
+    basis: BasisSet
+    grid: MolecularGrid
+    deriv: int
+    chunk_size: int
+    cached_chunks: tuple[tuple[np.ndarray, np.ndarray], ...] | None
+
+    @property
+    def is_cached(self) -> bool:
+        """Return whether AO batches are cached in memory."""
+
+        return self.cached_chunks is not None
+
+    def iter_batches(self) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        """Yield ``(weights_chunk, ao_chunk)`` pairs across the full grid.
+
+        Yields:
+            Tuple ``(weights_chunk, ao_chunk)`` where ``weights_chunk`` has
+            shape ``(n_blk,)`` and ``ao_chunk`` has shape ``(n_blk, n_ao)`` for
+            ``deriv == 0`` or ``(4, n_blk, n_ao)`` for ``deriv == 1``.
+        """
+
+        if self.cached_chunks is not None:
+            yield from self.cached_chunks
+            return
+        n_pts = self.grid.n_grid
+        coords = self.grid.coords_bohr
+        weights = self.grid.weights
+        for g0 in range(0, n_pts, self.chunk_size):
+            g1 = min(n_pts, g0 + self.chunk_size)
+            ao_blk = eval_ao_on_grid(self.basis, coords[g0:g1], deriv=self.deriv)
+            yield weights[g0:g1], ao_blk
+
+
+def prepare_grid_ao_cache(
+    basis: BasisSet,
+    grid: MolecularGrid,
+    *,
+    deriv: int = 1,
+    chunk_size: int = _DEFAULT_GRID_CHUNK_SIZE,
+    cache_budget_bytes: int = _AO_CACHE_BUDGET_BYTES,
+) -> GridAOCache:
+    """Prepare a bounded AO cache or streaming plan for repeated XC integration.
+
+    Args:
+        basis: Validated orbital `BasisSet`.
+        grid: Validated `MolecularGrid`.
+        deriv: Derivative order (``0`` for LDA or ``1`` for GGA). Defaults to
+            ``1``.
+        chunk_size: Preferred maximum points per chunk. Defaults to ``2048``.
+        cache_budget_bytes: Maximum memory budget in bytes for caching AO
+            batches across SCF iterations. Defaults to ``64 MiB``.
+
+    Returns:
+        Frozen `GridAOCache` ready for iteration across SCF steps.
+
+    Raises:
+        ValueError: If arguments have invalid types or out-of-range values.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(grid, MolecularGrid):
+        msg = f"grid must be a MolecularGrid, got {type(grid).__name__}"
+        raise ValueError(msg)
+    if isinstance(deriv, bool) or not isinstance(deriv, (int, np.integer)) or int(deriv) not in (
+        0,
+        1,
+    ):
+        msg = f"deriv must be 0 or 1, got {deriv!r}"
+        raise ValueError(msg)
+    deriv_order = int(deriv)
+    req_chunk = _require_pos_int(chunk_size, "chunk_size")
+    if (
+        isinstance(cache_budget_bytes, bool)
+        or not isinstance(cache_budget_bytes, (int, np.integer))
+        or int(cache_budget_bytes) < 0
+    ):
+        msg = f"cache_budget_bytes must be a nonnegative integer, got {cache_budget_bytes!r}"
+        raise ValueError(msg)
+    budget = int(cache_budget_bytes)
+
+    eff_chunk = _chunk_size_for_ao(basis.n_ao, deriv=deriv_order, max_chunk=req_chunk)
+    n_comp = 4 if deriv_order == 1 else 1
+    total_ao_bytes = n_comp * grid.n_grid * basis.n_ao * 8
+
+    if total_ao_bytes <= budget:
+        chunks: list[tuple[np.ndarray, np.ndarray]] = []
+        coords = grid.coords_bohr
+        weights = grid.weights
+        for g0 in range(0, grid.n_grid, eff_chunk):
+            g1 = min(grid.n_grid, g0 + eff_chunk)
+            ao_blk = eval_ao_on_grid(basis, coords[g0:g1], deriv=deriv_order)
+            ao_blk.setflags(write=False)
+            chunks.append((weights[g0:g1], ao_blk))
+        return GridAOCache(
+            basis=basis,
+            grid=grid,
+            deriv=deriv_order,
+            chunk_size=eff_chunk,
+            cached_chunks=tuple(chunks),
+        )
+
+    return GridAOCache(
+        basis=basis,
+        grid=grid,
+        deriv=deriv_order,
+        chunk_size=eff_chunk,
+        cached_chunks=None,
+    )

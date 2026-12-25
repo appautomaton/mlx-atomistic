@@ -1,0 +1,2668 @@
+"""Density-fitted molecular Kohn-Sham DFT solvers (RKS and UKS) with hybrid exchange."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
+from typing import Literal
+
+import mlx.core as mx
+import numpy as np
+import scipy.linalg
+
+from mlx_atomistic._ozaki import GemmInfo
+from mlx_atomistic._ozaki.policy import MAX_WORKSPACE
+from mlx_atomistic.qc._backend import bounded_qc_allocator, ensure_metal_fp32_available
+from mlx_atomistic.qc._diis import PulayDIIS
+from mlx_atomistic.qc._dispatch import plan_exchange
+from mlx_atomistic.qc._gto_kernels import (
+    _ERI2C_SCRATCH_CAP_BYTES,
+    _ERI3C_SCRATCH_CAP_BYTES,
+    _IGNORE_FP,
+    _TWO_PI_5_2,
+    _ao_indices_for_shell_chunk,
+    _aux_screening_log_scale,
+    _build_pair_e3d,
+    _check_finite_array,
+    _collect_ao_pair_batch,
+    _coulomb_r_tensor,
+    _expand_basis,
+    _group_aux_by_l,
+    _group_shell_pairs_by_l,
+    _shell_slice_chunks,
+    _tuv_add_table,
+    _tuv_count,
+    _tuv_index_map,
+)
+from mlx_atomistic.qc._spherical import cart_exponents, cart_to_sph_matrix, n_cart
+from mlx_atomistic.qc._ump2_metal import (
+    _gpu_coulomb_df,
+    _gpu_gemm_fp32_nn,
+    _gpu_gemm_fp32_nt,
+    _gpu_syrk_df,
+)
+from mlx_atomistic.qc._validation import (
+    compute_core_hamiltonian_fingerprint,
+    compute_electronic_embedding_fingerprint,
+)
+from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
+from mlx_atomistic.qc.embedding import PointChargeField
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _as_real_f64_contiguous,
+    _validate_basis_matches_system,
+    build_ri_integrals,
+)
+from mlx_atomistic.qc.mol_grids import (
+    GridLevel,
+    MolecularGrid,
+    build_molecular_grid,
+    prepare_grid_ao_cache,
+)
+from mlx_atomistic.qc.mol_xc import (
+    FunctionalSpec,
+    GridBackend,
+    build_vxc_matrix,
+    build_vxc_matrix_uks,
+    resolve_functional,
+    resolve_grid_backend,
+)
+from mlx_atomistic.qc.molecule import MolecularSystem
+from mlx_atomistic.qc.rhf import (
+    RHFConfig,
+    _build_exchange_half,
+    _build_exchange_half_from_density,
+    _build_exchange_half_from_density_ozaki,
+    _diagonalize_fock,
+    _validate_initial_density,
+)
+from mlx_atomistic.qc.uhf import (
+    UHFConfig,
+    _build_spin_exchange_from_density,
+    _build_spin_exchange_from_density_ozaki,
+    _build_spin_exchange_from_mo,
+    _build_spin_exchange_from_mo_ozaki,
+    _compute_spin_diagnostics,
+    _diagonalize_spin_fock,
+    _initial_guess,
+    _JointUHFDIIS,
+    _validate_initial_density_pair,
+)
+
+KSBackend = Literal["auto", "cpu", "ozaki", "mlx_fp32"]
+KSResolvedBackend = Literal["cpu", "ozaki", "mlx_fp32"]
+
+__all__ = [
+    "KSBackend",
+    "KSResolvedBackend",
+    "RKSConfig",
+    "RKSResult",
+    "UKSConfig",
+    "UKSResult",
+    "build_lr_exchange_matrix",
+    "build_ri_b_lr_tensor",
+    "compute_eri_2c_lr",
+    "compute_eri_3c_lr",
+    "run_ri_rks",
+    "run_ri_uks",
+    "run_rks",
+    "run_uks",
+]
+
+_KS_HOST_BUFFER_CAP_BYTES = 128 << 20
+_KS_GPU_FP32_SLAB_CAP_BYTES = 256 << 20
+_KS_GPU_FP32_RESIDENT_CAP_BYTES = 512 << 20
+_SYMMETRY_TOL = 1e-10
+
+
+def _require_nonneg_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        msg = f"{name} must be a nonnegative integer, got {value!r}"
+        raise ValueError(msg)
+    out = int(value)
+    if out < 0:
+        msg = f"{name} must be nonnegative, got {out}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_finite_real(value: object, name: str) -> float:
+    if isinstance(value, (complex, np.complexfloating)):
+        msg = f"{name} must be real-valued"
+        raise ValueError(msg)
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
+        msg = f"{name} must be a finite real number, got {value!r}"
+        raise ValueError(msg)
+    out = float(value)
+    if not math.isfinite(out):
+        msg = f"{name} must be finite, got {value!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_pos_float(value: object, name: str) -> float:
+    out = _require_finite_real(value, name)
+    if out <= 0.0:
+        msg = f"{name} must be positive and finite, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _require_nonneg_float(value: object, name: str) -> float:
+    out = _require_finite_real(value, name)
+    if out < 0.0:
+        msg = f"{name} must be finite and nonnegative, got {out!r}"
+        raise ValueError(msg)
+    return out
+
+
+def _freeze_array(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
+    out = _as_real_f64_contiguous(arr, name, copy=True)
+    if out.shape != expected_shape or not np.all(np.isfinite(out)):
+        msg = f"{name} must be a finite float64 array of shape {expected_shape}, got {out.shape}"
+        raise ValueError(msg)
+    out.setflags(write=False)
+    return out
+
+
+def _attenuated_rho_and_scale(
+    rho: np.ndarray,
+    omega: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(rho_eff, theta)`` for ``erf(omega * r12) / r12`` without overflow."""
+
+    with np.errstate(**_IGNORE_FP):
+        denom = np.hypot(np.sqrt(rho), omega)
+        theta = omega / denom
+        rho_eff = rho * (theta * theta)
+    return rho_eff, theta
+
+
+def compute_eri_2c_lr(aux_basis: BasisSet, omega: float) -> np.ndarray:
+    """Compute the two-center range-separated Coulomb metric ``(P | erf(w r12)/r12 | Q)``.
+
+    Uses the exact Gaussian range-separation identity on McMurchie-Davidson
+    Hermite primitives, replacing reduced pair exponent ``rho`` by
+    ``rho_eff = rho * omega^2 / (rho + omega^2)`` and scaling the Coulomb
+    auxiliary integral by ``omega / sqrt(rho + omega^2)``.
+
+    Args:
+        aux_basis: Auxiliary `BasisSet` instance.
+        omega: Nonnegative range-separation parameter in inverse Bohr. Returns
+            a zero matrix when ``omega == 0.0``.
+
+    Returns:
+        Contiguous symmetric float64 matrix of shape ``(n_aux, n_aux)``.
+
+    Raises:
+        ValueError: If ``aux_basis`` is not a `BasisSet`, ``omega`` is
+            negative or non-finite, or intermediate values overflow.
+    """
+
+    if not isinstance(aux_basis, BasisSet):
+        msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
+        raise ValueError(msg)
+    w_val = _require_nonneg_float(omega, "omega")
+    n_aux = aux_basis.n_ao
+    out = np.zeros((n_aux, n_aux), dtype=np.float64)
+    if w_val == 0.0:
+        return out
+
+    subs = _expand_basis(aux_basis)
+    groups = _group_aux_by_l(subs, spherical=aux_basis.spherical)
+
+    for gi_idx, gp in enumerate(groups):
+        lp = gp.ang
+        n_fp = gp.n_func
+        for gj_idx in range(gi_idx, len(groups)):
+            gq = groups[gj_idx]
+            lq = gq.ang
+            n_fq = gq.n_func
+            l_tot = lp + lq
+            n_tuv_tot = _tuv_count(l_tot)
+
+            if aux_basis.spherical:
+                r_g_elems = n_cart(lp) * n_cart(lq)
+            else:
+                r_g_elems = _tuv_count(lp) * _tuv_count(lq) + n_fp * _tuv_count(lq)
+            bytes_per_pair = max(1, 24 * n_tuv_tot + 16 * r_g_elems)
+            max_pairs = max(1, _ERI2C_SCRATCH_CAP_BYTES // bytes_per_pair)
+            side = max(1, int(math.sqrt(max_pairs)))
+            p_chunks = _shell_slice_chunks(gp.prim_starts, gp.exponents.size, side)
+            q_chunks = _shell_slice_chunks(gq.prim_starts, gq.exponents.size, side)
+
+            if aux_basis.spherical:
+                c_p = cart_to_sph_matrix(lp)
+                c_q = cart_to_sph_matrix(lq)
+                p_exps = cart_exponents(lp)
+                q_exps = cart_exponents(lq)
+                tot_map = _tuv_index_map(l_tot)
+                add_idx = np.empty((len(p_exps), len(q_exps)), dtype=np.intp)
+                for ip, (tp, up, vp) in enumerate(p_exps):
+                    for iq, (tq, uq, vq) in enumerate(q_exps):
+                        add_idx[ip, iq] = tot_map[(tp + tq, up + uq, vp + vq)]
+                assert gp.sph_scale_bra is not None and gq.sph_scale_ket is not None
+            else:
+                add_idx = _tuv_add_table(lp, lq, ket_exact_deg=False)
+                assert gp.cart_h_bra is not None and gq.cart_h_ket is not None
+
+            for p_sh0, p_sh1, pp0, pp1 in p_chunks:
+                n_pp = pp1 - pp0
+                n_psh = p_sh1 - p_sh0
+                p_rel_starts = gp.prim_starts[p_sh0:p_sh1] - pp0
+                p_ao_idx = _ao_indices_for_shell_chunk(gp.ao_starts[p_sh0:p_sh1], n_fp)
+                exp_p = gp.exponents[pp0:pp1]
+                cen_p = gp.centers[pp0:pp1]
+
+                for q_sh0, q_sh1, qp0, qp1 in q_chunks:
+                    if gi_idx == gj_idx and q_sh1 <= p_sh0:
+                        continue
+                    n_qp = qp1 - qp0
+                    n_qsh = q_sh1 - q_sh0
+                    q_rel_starts = gq.prim_starts[q_sh0:q_sh1] - qp0
+                    q_ao_idx = _ao_indices_for_shell_chunk(gq.ao_starts[q_sh0:q_sh1], n_fq)
+                    exp_q = gq.exponents[qp0:qp1]
+                    cen_q = gq.centers[qp0:qp1]
+
+                    alpha = exp_p[:, None]
+                    beta = exp_q[None, :]
+                    with np.errstate(**_IGNORE_FP):
+                        p_sum = alpha + beta
+                        rho = (alpha / p_sum) * beta
+                        rho_eff, theta = _attenuated_rho_and_scale(rho, w_val)
+                        pref = (_TWO_PI_5_2 * theta) / (alpha * beta * np.sqrt(p_sum))
+                    if (
+                        not np.all(np.isfinite(p_sum))
+                        or not np.all(np.isfinite(rho_eff))
+                        or not np.all(np.isfinite(pref))
+                    ):
+                        msg = "range-separated two-center ERI prefactor overflowed"
+                        raise ValueError(msg)
+                    disp = (cen_p[:, None, :] - cen_q[None, :, :]).reshape(n_pp * n_qp, 3)
+                    r_tot = _coulomb_r_tensor(l_tot, rho_eff.ravel(), disp).reshape(
+                        n_tuv_tot, n_pp, n_qp
+                    )
+
+                    with np.errstate(**_IGNORE_FP):
+                        if aux_basis.spherical:
+                            assert gp.sph_scale_bra is not None and gq.sph_scale_ket is not None
+                            scale = (
+                                pref
+                                * gp.sph_scale_bra[pp0:pp1, None]
+                                * gq.sph_scale_ket[None, qp0:qp1]
+                            )
+                            r_tot *= scale[None, :, :]
+                            r_g = r_tot[add_idx]
+                            if lp >= 2:
+                                r_g = np.tensordot(c_p, r_g, axes=([1], [0]))
+                            if lq >= 2:
+                                r_g = np.tensordot(c_q, r_g, axes=([1], [1])).transpose(1, 0, 2, 3)
+                            j_blk = np.add.reduceat(r_g, p_rel_starts, axis=2)
+                            j_blk = np.add.reduceat(j_blk, q_rel_starts, axis=3)
+                        else:
+                            assert gp.cart_h_bra is not None and gq.cart_h_ket is not None
+                            r_tot *= pref[None, :, :]
+                            r_g = r_tot[add_idx]
+                            hp = gp.cart_h_bra[pp0:pp1]
+                            hq = gq.cart_h_ket[qp0:qp1]
+                            tmp = np.einsum("pmk,klpq->mlpq", hp, r_g)
+                            j_prim = np.einsum("qnl,mlpq->mnpq", hq, tmp)
+                            j_blk = np.add.reduceat(j_prim, p_rel_starts, axis=2)
+                            j_blk = np.add.reduceat(j_blk, q_rel_starts, axis=3)
+
+                    mat = j_blk.transpose(2, 0, 3, 1).reshape(n_psh * n_fp, n_qsh * n_fq)
+                    out[np.ix_(p_ao_idx, q_ao_idx)] = mat
+                    if gi_idx != gj_idx or p_sh0 != q_sh0:
+                        out[np.ix_(q_ao_idx, p_ao_idx)] = mat.T
+
+    res = np.ascontiguousarray(0.5 * out + 0.5 * out.T, dtype=np.float64)
+    _check_finite_array(res, "eri_2c_lr")
+    return res
+
+
+def compute_eri_3c_lr(
+    basis: BasisSet,
+    aux_basis: BasisSet,
+    omega: float,
+    *,
+    pair_screen_tol: float = 1e-15,
+) -> np.ndarray:
+    """Compute the three-center range-separated ERI tensor ``(P | erf(w r12)/r12 | mu nu)``.
+
+    Args:
+        basis: Orbital `BasisSet` instance.
+        aux_basis: Auxiliary `BasisSet` instance.
+        omega: Nonnegative range-separation parameter in inverse Bohr. Returns
+            a zero tensor when ``omega == 0.0``.
+        pair_screen_tol: Conservative primitive-pair screening threshold.
+            Defaults to ``1e-15``.
+
+    Returns:
+        Contiguous float64 tensor of shape ``(n_aux, n_ao, n_ao)`` with
+        symmetric ``(n_ao, n_ao)`` slices.
+
+    Raises:
+        ValueError: If inputs are invalid or intermediate values overflow.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(aux_basis, BasisSet):
+        msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
+        raise ValueError(msg)
+    w_val = _require_nonneg_float(omega, "omega")
+    screen_tol = _require_nonneg_float(pair_screen_tol, "pair_screen_tol")
+
+    n_ao = basis.n_ao
+    n_aux = aux_basis.n_ao
+    out = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+    if w_val == 0.0:
+        return out
+
+    ao_subs = _expand_basis(basis)
+    aux_subs = _expand_basis(aux_basis)
+    ao_buckets = _group_shell_pairs_by_l(ao_subs)
+    aux_groups = _group_aux_by_l(aux_subs, spherical=aux_basis.spherical)
+    log_aux_scale = _aux_screening_log_scale(aux_subs) if screen_tol > 0.0 else 0.0
+
+    for (l_a, l_b), pairs in ao_buckets.items():
+        l_ab = l_a + l_b
+        n_tuv_ab = _tuv_count(l_ab)
+        n_fa = (2 * l_a + 1) if basis.spherical else n_cart(l_a)
+        n_fb = (2 * l_b + 1) if basis.spherical else n_cart(l_b)
+        n_ab = n_fa * n_fb
+
+        kept_all, starts_all, p_all, p_pos_all, pa_all, pb_all, k_all, c_all = (
+            _collect_ao_pair_batch(
+                ao_subs,
+                pairs,
+                l_a,
+                l_b,
+                screen_tol=screen_tol,
+                log_aux_scale=log_aux_scale,
+            )
+        )
+        if not kept_all:
+            continue
+
+        n_pp_total = p_all.shape[0]
+        n_ca = n_cart(l_a)
+        n_cb = n_cart(l_b)
+        max_pp_e = max(
+            1,
+            _ERI3C_SCRATCH_CAP_BYTES // max(1, 16 * (n_ca * n_cb + n_ab) * n_tuv_ab),
+        )
+        ao_chunks = _shell_slice_chunks(starts_all, n_pp_total, min(max_pp_e, 512))
+
+        for sp0, sp1, pp0, pp1 in ao_chunks:
+            n_pp = pp1 - pp0
+            sp_starts = starts_all[sp0:sp1] - pp0
+            chunk_kept = kept_all[sp0:sp1]
+            p_c = p_all[pp0:pp1]
+            p_pos_c = p_pos_all[pp0:pp1]
+            pa_c = pa_all[pp0:pp1]
+            pb_c = pb_all[pp0:pp1]
+            with np.errstate(**_IGNORE_FP):
+                kc_ab = k_all[pp0:pp1] * c_all[pp0:pp1]
+
+            e_3d = _build_pair_e3d(
+                l_a,
+                l_b,
+                p_c,
+                pa_c,
+                pb_c,
+                spherical_a=basis.spherical,
+                spherical_b=basis.spherical,
+            )
+
+            for gq in aux_groups:
+                lq = gq.ang
+                n_fq = gq.n_func
+                l_tot = l_ab + lq
+                n_tuv_tot = _tuv_count(l_tot)
+
+                r_g_per_q = (
+                    16 * n_tuv_ab * n_cart(lq)
+                    if aux_basis.spherical
+                    else 8 * n_tuv_ab * _tuv_count(lq)
+                )
+                bytes_per_q = max(
+                    1,
+                    (24 * n_tuv_tot + r_g_per_q + 8 * (n_tuv_ab + n_ab) * n_fq) * n_pp,
+                )
+                max_q = max(1, _ERI3C_SCRATCH_CAP_BYTES // bytes_per_q)
+                q_chunks = _shell_slice_chunks(gq.prim_starts, gq.exponents.size, max_q)
+
+                if aux_basis.spherical:
+                    add_idx = _tuv_add_table(l_ab, lq, ket_exact_deg=True)
+                    c_q = cart_to_sph_matrix(lq)
+                    n_cq = c_q.shape[1]
+                    assert gq.sph_scale_ket is not None
+                else:
+                    add_idx = _tuv_add_table(l_ab, lq, ket_exact_deg=False)
+                    assert gq.cart_h_ket is not None
+
+                for q_sh0, q_sh1, qp0, qp1 in q_chunks:
+                    n_qp = qp1 - qp0
+                    n_qsh = q_sh1 - q_sh0
+                    q_rel_starts = gq.prim_starts[q_sh0:q_sh1] - qp0
+                    q_ao_idx = _ao_indices_for_shell_chunk(gq.ao_starts[q_sh0:q_sh1], n_fq)
+                    exp_q = gq.exponents[qp0:qp1]
+                    cen_q = gq.centers[qp0:qp1]
+
+                    with np.errstate(**_IGNORE_FP):
+                        pq_sum = p_c[:, None] + exp_q[None, :]
+                        rho = (p_c[:, None] / pq_sum) * exp_q[None, :]
+                        rho_eff, theta = _attenuated_rho_and_scale(rho, w_val)
+                        pref = (
+                            (_TWO_PI_5_2 * kc_ab[:, None] * theta)
+                            / (p_c[:, None] * exp_q[None, :] * np.sqrt(pq_sum))
+                        )
+                    if (
+                        not np.all(np.isfinite(pq_sum))
+                        or not np.all(np.isfinite(rho_eff))
+                        or not np.all(np.isfinite(pref))
+                    ):
+                        msg = "range-separated three-center ERI prefactor overflowed"
+                        raise ValueError(msg)
+                    disp = (p_pos_c[:, None, :] - cen_q[None, :, :]).reshape(n_pp * n_qp, 3)
+                    r_tot = _coulomb_r_tensor(l_tot, rho_eff.ravel(), disp).reshape(
+                        n_tuv_tot, n_pp, n_qp
+                    )
+
+                    with np.errstate(**_IGNORE_FP):
+                        if aux_basis.spherical:
+                            assert gq.sph_scale_ket is not None
+                            r_tot *= (pref * gq.sph_scale_ket[None, qp0:qp1])[None, :, :]
+                            r_g = r_tot[add_idx]
+                            if lq >= 2:
+                                r_g_2d = np.ascontiguousarray(r_g.transpose(1, 0, 2, 3)).reshape(
+                                    n_cq, n_tuv_ab * n_pp * n_qp
+                                )
+                                r_sph = (c_q @ r_g_2d).reshape(n_fq, n_tuv_ab, n_pp, n_qp)
+                                r_for_ab = np.ascontiguousarray(
+                                    r_sph.transpose(2, 1, 0, 3)
+                                ).reshape(n_pp, n_tuv_ab, n_fq * n_qp)
+                            else:
+                                r_for_ab = np.ascontiguousarray(
+                                    r_g.transpose(2, 0, 1, 3)
+                                ).reshape(n_pp, n_tuv_ab, n_fq * n_qp)
+                        else:
+                            assert gq.cart_h_ket is not None
+                            r_tot *= pref[None, :, :]
+                            r_g = r_tot[add_idx]
+                            hq = gq.cart_h_ket[qp0:qp1]
+                            r_sph = np.einsum("qmk,tkpq->ptmq", hq, r_g)
+                            r_for_ab = np.ascontiguousarray(r_sph).reshape(
+                                n_pp, n_tuv_ab, n_fq * n_qp
+                            )
+
+                        eri_pp = np.matmul(e_3d, r_for_ab).reshape(n_pp, n_fa, n_fb, n_fq, n_qp)
+                        eri_sp = np.add.reduceat(eri_pp, sp_starts, axis=0)
+                        if n_qsh < n_qp:
+                            eri_sp = np.add.reduceat(eri_sp, q_rel_starts, axis=4)
+                        eri_chunk = np.ascontiguousarray(
+                            eri_sp.transpose(0, 4, 3, 1, 2).reshape(
+                                len(chunk_kept), n_qsh * n_fq, n_fa, n_fb
+                            )
+                        )
+
+                    for s_i, (ia_sh, ib_sh) in enumerate(chunk_kept):
+                        sa = ao_subs[ia_sh]
+                        sb = ao_subs[ib_sh]
+                        blk = eri_chunk[s_i]
+                        if ia_sh == ib_sh:
+                            blk = 0.5 * (blk + blk.transpose(0, 2, 1))
+                            out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
+                        else:
+                            out[q_ao_idx, sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = blk
+                            out[
+                                q_ao_idx,
+                                sb.ao_start : sb.ao_stop,
+                                sa.ao_start : sa.ao_stop,
+                            ] = blk.transpose(0, 2, 1)
+
+    _check_finite_array(out, "eri_3c_lr")
+    return out
+
+
+def build_ri_b_lr_tensor(
+    basis: BasisSet,
+    aux_basis: BasisSet,
+    omega: float,
+    *,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+) -> np.ndarray:
+    """Build the range-separated RI factor ``B_lr(omega) = J_lr^{-1/2} (P|erf(w r12)/r12|mu nu)``.
+
+    Factorizes the two-center range-separated metric ``J_2c_lr(omega)`` using
+    symmetric eigendecomposition with PSD eigenvalue cutoff ``lindep`` so small
+    values of ``omega`` remain numerically stable.
+
+    Args:
+        basis: Orbital `BasisSet` instance.
+        aux_basis: Auxiliary `BasisSet` instance.
+        omega: Nonnegative range-separation parameter in inverse Bohr. Returns
+            an empty read-only ``(0, n_ao, n_ao)`` tensor when ``omega == 0.0``
+            or when all metric eigenvalues lie at or below ``lindep``.
+        lindep: Positive eigenvalue floor for symmetric ``J_2c_lr^{-1/2}``.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Conservative primitive-pair screening threshold.
+            Defaults to ``1e-15``.
+
+    Returns:
+        Read-only contiguous float64 tensor of shape ``(n_aux_eff, n_ao, n_ao)``
+        with symmetric ``(n_ao, n_ao)`` slices.
+
+    Raises:
+        ValueError: If inputs are invalid or ``J_2c_lr`` has significantly
+            negative eigenvalues below ``-1e-8``.
+    """
+
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(aux_basis, BasisSet):
+        msg = f"aux_basis must be a BasisSet, got {type(aux_basis).__name__}"
+        raise ValueError(msg)
+    w_val = _require_nonneg_float(omega, "omega")
+    lindep_val = _require_nonneg_float(lindep, "lindep")
+    screen_tol = _require_nonneg_float(pair_screen_tol, "pair_screen_tol")
+    n_ao = basis.n_ao
+
+    if w_val == 0.0:
+        empty = np.zeros((0, n_ao, n_ao), dtype=np.float64)
+        empty.setflags(write=False)
+        return empty
+
+    j2c_lr = compute_eri_2c_lr(aux_basis, w_val)
+    evals, evecs = scipy.linalg.eigh(j2c_lr, check_finite=False)
+    if not np.all(np.isfinite(evals)):
+        msg = "J_2c_lr eigendecomposition produced non-finite eigenvalues"
+        raise ValueError(msg)
+    if float(evals[0]) < -1e-8:
+        msg = f"J_2c_lr is not positive semidefinite, min eigenvalue = {float(evals[0]):.3e}"
+        raise ValueError(msg)
+
+    keep = evals > lindep_val
+    if not np.any(keep):
+        empty = np.zeros((0, n_ao, n_ao), dtype=np.float64)
+        empty.setflags(write=False)
+        return empty
+
+    eri3c_lr = compute_eri_3c_lr(basis, aux_basis, w_val, pair_screen_tol=screen_tol)
+    inv_sqrt = 1.0 / np.sqrt(evals[keep])
+    projector = np.ascontiguousarray(inv_sqrt[:, None] * evecs[:, keep].T, dtype=np.float64)
+    n_aux = aux_basis.n_ao
+    n_aux_eff = int(projector.shape[0])
+    eri_2d = eri3c_lr.reshape(n_aux, n_ao * n_ao)
+
+    # Contract in bounded host chunks to respect the 128 MiB chunk cap.
+    row_blk = max(1, min(n_aux_eff, _KS_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
+    b_lr = np.empty((n_aux_eff, n_ao, n_ao), dtype=np.float64)
+    for r0 in range(0, n_aux_eff, row_blk):
+        r1 = min(n_aux_eff, r0 + row_blk)
+        blk = (projector[r0:r1] @ eri_2d).reshape(r1 - r0, n_ao, n_ao)
+        b_lr[r0:r1] = 0.5 * (blk + blk.transpose(0, 2, 1))
+    _check_finite_array(b_lr, "b_tensor_lr")
+    b_lr.setflags(write=False)
+    return b_lr
+
+
+def build_lr_exchange_matrix(b_tensor_lr: np.ndarray, density: np.ndarray) -> np.ndarray:
+    """Contract the range-separated RI exchange matrix ``K_lr(D)`` from ``B_lr(omega)``.
+
+    Computes ``K_lr[mu, nu] = sum_P sum_{lam, sig} B_lr[P, mu, lam] D[lam, sig] B_lr[P, sig, nu]``
+    in bounded host slabs capped at ``128 MiB``.
+
+    Args:
+        b_tensor_lr: Range-separated RI tensor of shape ``(n_aux_eff, n_ao, n_ao)``.
+        density: Symmetric AO density matrix of shape ``(n_ao, n_ao)``.
+
+    Returns:
+        Contiguous symmetric float64 exchange matrix of shape ``(n_ao, n_ao)``.
+
+    Raises:
+        ValueError: If shapes or values are invalid.
+    """
+
+    b_arr = _as_real_f64_contiguous(b_tensor_lr, "b_tensor_lr")
+    d_arr = _as_real_f64_contiguous(density, "density")
+    if b_arr.ndim != 3 or b_arr.shape[1] != b_arr.shape[2] or b_arr.shape[1] < 1:
+        msg = f"b_tensor_lr must have shape (n_aux, n_ao, n_ao), got {b_arr.shape}"
+        raise ValueError(msg)
+    n_aux_lr, n_ao, _ = b_arr.shape
+    if d_arr.shape != (n_ao, n_ao):
+        msg = f"density must have shape {(n_ao, n_ao)}, got {d_arr.shape}"
+        raise ValueError(msg)
+    if n_aux_lr == 0 or not np.any(d_arr):
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+    d_sym = 0.5 * (d_arr + d_arr.T)
+    p_blk = max(1, min(n_aux_lr, _KS_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_ao)))
+    k_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for p0 in range(0, n_aux_lr, p_blk):
+        p1 = min(n_aux_lr, p0 + p_blk)
+        bp = p1 - p0
+        b_blk = b_arr[p0:p1]
+        t_blk = np.matmul(d_sym, b_blk)
+        k_acc += b_blk.reshape(bp * n_ao, n_ao).T @ t_blk.reshape(bp * n_ao, n_ao)
+    return np.ascontiguousarray(0.5 * (k_acc + k_acc.T), dtype=np.float64)
+
+
+def _build_lr_exchange_from_mo(b_tensor_lr: np.ndarray, c_occ: np.ndarray) -> np.ndarray:
+    """Contract ``sum_{P, i} (B_lr[P] C_occ)_i (B_lr[P] C_occ)_i^T`` in bounded slabs."""
+
+    n_aux_lr, n_ao, _ = b_tensor_lr.shape
+    n_occ = int(c_occ.shape[1])
+    if n_aux_lr == 0 or n_occ == 0:
+        return np.zeros((n_ao, n_ao), dtype=np.float64)
+    p_blk = max(1, min(n_aux_lr, _KS_HOST_BUFFER_CAP_BYTES // max(1, 8 * n_ao * n_occ)))
+    k_mat = np.zeros((n_ao, n_ao), dtype=np.float64)
+    for p0 in range(0, n_aux_lr, p_blk):
+        p1 = min(n_aux_lr, p0 + p_blk)
+        bp = p1 - p0
+        l_pui = (b_tensor_lr[p0:p1].reshape(bp * n_ao, n_ao) @ c_occ).reshape(bp, n_ao, n_occ)
+        l_2d = np.ascontiguousarray(l_pui.transpose(1, 0, 2)).reshape(n_ao, bp * n_occ)
+        k_mat += l_2d @ l_2d.T
+    return np.ascontiguousarray(0.5 * (k_mat + k_mat.T), dtype=np.float64)
+
+
+class _MetalFP32KSJKBuilder:
+    """Chunked Metal FP32 Coulomb and optional exact exchange builder with host FP64 reduction."""
+
+    def __init__(self, b_tensor: np.ndarray) -> None:
+        self._b_tensor = b_tensor
+        self._n_aux, self._n_ao, _ = b_tensor.shape
+        bytes_per_p = max(1, 20 * self._n_ao * self._n_ao)
+        self._p_blk = max(1, min(self._n_aux, _KS_GPU_FP32_SLAB_CAP_BYTES // bytes_per_p))
+        self._b_gpu_full: mx.array | None = None
+        self._b_full_bytes = 0
+        self._b_full_reported = False
+        b_fp32_bytes = 4 * self._n_aux * self._n_ao * self._n_ao
+        if b_fp32_bytes <= _KS_GPU_FP32_RESIDENT_CAP_BYTES:
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = np.ascontiguousarray(b_tensor, dtype=np.float32)
+            self._b_gpu_full = mx.array(arr, dtype=mx.float32)
+            mx.eval(self._b_gpu_full)
+            self._b_full_bytes = int(arr.nbytes)
+
+    def close(self) -> None:
+        self._b_gpu_full = None
+
+    def _iter_slabs(self) -> Iterator[tuple[int, mx.array, int, bool]]:
+        if self._b_gpu_full is not None:
+            copy_bytes = 0 if self._b_full_reported else self._b_full_bytes
+            self._b_full_reported = True
+            if self._p_blk >= self._n_aux:
+                yield self._n_aux, self._b_gpu_full, copy_bytes, False
+                return
+            for p0 in range(0, self._n_aux, self._p_blk):
+                p1 = min(self._n_aux, p0 + self._p_blk)
+                slab_copy = copy_bytes if p0 == 0 else 0
+                yield p1 - p0, self._b_gpu_full[p0:p1], slab_copy, False
+            return
+        for p0 in range(0, self._n_aux, self._p_blk):
+            p1 = min(self._n_aux, p0 + self._p_blk)
+            bp = p1 - p0
+            with np.errstate(over="ignore", invalid="ignore"):
+                arr = np.ascontiguousarray(self._b_tensor[p0:p1], dtype=np.float32)
+            yield bp, mx.array(arr, dtype=mx.float32), int(arr.nbytes), True
+
+    @staticmethod
+    def _upload_f32(arr: np.ndarray) -> tuple[mx.array, int]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = np.ascontiguousarray(arr, dtype=np.float32)
+        return mx.array(raw, dtype=mx.float32), int(raw.nbytes)
+
+    @staticmethod
+    def _upload_df(arr: np.ndarray) -> tuple[mx.array, int]:
+        with np.errstate(over="ignore", invalid="ignore"):
+            raw = np.ascontiguousarray(arr, dtype=np.float64).ravel()
+            hi = raw.astype(np.float32)
+            lo = (raw - hi.astype(np.float64)).astype(np.float32)
+            packed = np.ascontiguousarray(
+                np.stack([hi, lo], axis=-1).reshape(-1),
+                dtype=np.float32,
+            )
+        return mx.array(packed, dtype=mx.float32), int(packed.nbytes)
+
+    def build_rks_jk(
+        self,
+        density: np.ndarray,
+        c_occ: np.ndarray | None,
+        *,
+        need_k: bool,
+    ) -> tuple[np.ndarray, np.ndarray, list[GemmInfo]]:
+        n_ao = self._n_ao
+        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+        k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
+        infos: list[GemmInfo] = []
+
+        d_df, copy_in = self._upload_df(density)
+        c_gpu: mx.array | None = None
+        d_gpu: mx.array | None = None
+        n_occ = 0 if c_occ is None else int(c_occ.shape[1])
+        if need_k:
+            if c_occ is not None and n_occ > 0:
+                c_gpu, c_bytes = self._upload_f32(c_occ)
+                copy_in += c_bytes
+            elif c_occ is None and bool(np.any(density)):
+                d_gpu, d_bytes = self._upload_f32(density)
+                copy_in += d_bytes
+
+        first_slab = True
+        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+            j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, d_df, n_ao)
+            coulomb += j_blk
+            slab_peak = j_peak
+            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+            first_slab = False
+            del b_flat_gpu
+
+            if need_k:
+                b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+                if c_gpu is not None:
+                    l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, c_gpu), (bp, n_ao, n_occ))
+                    l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_occ))
+                    k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                    k_half += k_blk
+                    slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
+                    slab_copy += k_out
+                    del l_pui, l_2d
+                elif d_gpu is not None:
+                    b_mat_dens = mx.reshape(
+                        mx.transpose(b_blk_gpu, (1, 0, 2)),
+                        (n_ao, bp * n_ao),
+                    )
+                    w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, d_gpu), (bp, n_ao, n_ao))
+                    w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                    k_full_blk = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                    mx.eval(k_full_blk)
+                    k_half += 0.5 * np.asarray(k_full_blk, dtype=np.float64)
+                    slab_peak = max(
+                        slab_peak,
+                        int(
+                            b_blk_gpu.nbytes
+                            + b_mat_dens.nbytes
+                            + w_3d.nbytes
+                            + w_mat.nbytes
+                            + k_full_blk.nbytes
+                        ),
+                    )
+                    slab_copy += int(k_full_blk.nbytes)
+                    del b_mat_dens, w_3d, w_mat, k_full_blk
+                del b_2d
+
+            if owns_slab:
+                del b_blk_gpu
+            infos.append(
+                GemmInfo(
+                    "gpu_fp32",
+                    "mlx_fp32 metal",
+                    tiles=1,
+                    peak_bytes=slab_peak,
+                    copy_bytes=slab_copy,
+                )
+            )
+
+        del d_df, c_gpu, d_gpu
+        return 0.5 * (coulomb + coulomb.T), 0.5 * (k_half + k_half.T), infos
+
+    def build_uks_jk(
+        self,
+        p_tot: np.ndarray,
+        p_a: np.ndarray,
+        p_b: np.ndarray,
+        c_occ_a: np.ndarray | None,
+        c_occ_b: np.ndarray | None,
+        *,
+        need_k: bool,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[GemmInfo]]:
+        n_ao = self._n_ao
+        coulomb = np.zeros((n_ao, n_ao), dtype=np.float64)
+        k_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+        k_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+        infos: list[GemmInfo] = []
+
+        p_tot_df, copy_in = self._upload_df(p_tot)
+        ca_gpu: mx.array | None = None
+        cb_gpu: mx.array | None = None
+        pa_gpu: mx.array | None = None
+        pb_gpu: mx.array | None = None
+        n_oa = 0 if c_occ_a is None else int(c_occ_a.shape[1])
+        n_ob = 0 if c_occ_b is None else int(c_occ_b.shape[1])
+        if need_k:
+            if c_occ_a is not None and n_oa > 0:
+                ca_gpu, b1 = self._upload_f32(c_occ_a)
+                copy_in += b1
+            elif c_occ_a is None and bool(np.any(p_a)):
+                pa_gpu, b1 = self._upload_f32(p_a)
+                copy_in += b1
+            if c_occ_b is not None and n_ob > 0:
+                cb_gpu, b2 = self._upload_f32(c_occ_b)
+                copy_in += b2
+            elif c_occ_b is None and bool(np.any(p_b)):
+                pb_gpu, b2 = self._upload_f32(p_b)
+                copy_in += b2
+
+        first_slab = True
+        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+            j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, p_tot_df, n_ao)
+            coulomb += j_blk
+            slab_peak = j_peak
+            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+            first_slab = False
+            del b_flat_gpu
+
+            if need_k:
+                b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+                b_mat_dens: mx.array | None = None
+                if ca_gpu is not None:
+                    l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, ca_gpu), (bp, n_ao, n_oa))
+                    l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_oa))
+                    k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                    k_a += k_blk
+                    slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
+                    slab_copy += k_out
+                    del l_pui, l_2d
+                elif pa_gpu is not None:
+                    b_mat_dens = mx.reshape(
+                        mx.transpose(b_blk_gpu, (1, 0, 2)),
+                        (n_ao, bp * n_ao),
+                    )
+                    w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, pa_gpu), (bp, n_ao, n_ao))
+                    w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                    k_blk_g = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                    mx.eval(k_blk_g)
+                    k_a += np.asarray(k_blk_g, dtype=np.float64)
+                    slab_copy += int(k_blk_g.nbytes)
+                    del w_3d, w_mat, k_blk_g
+
+                if cb_gpu is not None:
+                    l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, cb_gpu), (bp, n_ao, n_ob))
+                    l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_ob))
+                    k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                    k_b += k_blk
+                    slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
+                    slab_copy += k_out
+                    del l_pui, l_2d
+                elif pb_gpu is not None:
+                    if b_mat_dens is None:
+                        b_mat_dens = mx.reshape(
+                            mx.transpose(b_blk_gpu, (1, 0, 2)),
+                            (n_ao, bp * n_ao),
+                        )
+                    w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, pb_gpu), (bp, n_ao, n_ao))
+                    w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                    k_blk_g = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                    mx.eval(k_blk_g)
+                    k_b += np.asarray(k_blk_g, dtype=np.float64)
+                    slab_copy += int(k_blk_g.nbytes)
+                    del w_3d, w_mat, k_blk_g
+
+                if b_mat_dens is not None:
+                    del b_mat_dens
+                del b_2d
+
+            if owns_slab:
+                del b_blk_gpu
+            infos.append(
+                GemmInfo(
+                    "gpu_fp32",
+                    "mlx_fp32 metal",
+                    tiles=1,
+                    peak_bytes=slab_peak,
+                    copy_bytes=slab_copy,
+                )
+            )
+
+        del p_tot_df, ca_gpu, cb_gpu, pa_gpu, pb_gpu
+        return 0.5 * (coulomb + coulomb.T), 0.5 * (k_a + k_a.T), 0.5 * (k_b + k_b.T), infos
+
+
+@dataclass(frozen=True)
+class RKSConfig:
+    """Configuration for closed-shell density-fitted molecular RKS SCF.
+
+    Attributes:
+        functional: Canonical functional name or `FunctionalSpec`. Defaults to
+            ``"pbe"``.
+        grid_level: Becke quadrature grid quality preset (``"coarse"``,
+            ``"medium"``, or ``"fine"``). Defaults to ``"medium"``.
+        grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
+            or ``"mlx_fp32"`` (Metal FP32 contractions with float64 host
+            reduction and clean CPU fallback).
+        max_iterations: Maximum SCF iterations. Defaults to ``100``.
+        energy_tol: Total-energy convergence threshold in Hartree.
+        density_tol: RMS density-change convergence threshold.
+        grad_tol: Max absolute orthogonalized commutator threshold.
+        diis_space: Maximum number of Fock vectors retained by Pulay DIIS.
+        diis_start: First 1-indexed iteration applying DIIS extrapolation.
+        damping: Linear Fock damping factor in ``[0.0, 1.0)``.
+        lindep_ao: Overlap eigenvalue cutoff for canonical orthogonalization.
+        density_floor: Density threshold masking tiny quadrature tail points.
+        backend: RI Coulomb and full-range exchange backend (``"auto"``,
+            ``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``). Defaults to ``"auto"``.
+        ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
+        ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
+        ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
+        ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
+    """
+
+    functional: str | FunctionalSpec = "pbe"
+    grid_level: GridLevel = "medium"
+    grid_backend: GridBackend = "cpu"
+    max_iterations: int = 100
+    energy_tol: float = 1e-10
+    density_tol: float = 1e-8
+    grad_tol: float = 1e-8
+    diis_space: int = 8
+    diis_start: int = 1
+    damping: float = 0.0
+    lindep_ao: float = 1e-10
+    density_floor: float = 1e-15
+    backend: KSBackend = "auto"
+    ozaki_workspace_bytes: int = MAX_WORKSPACE
+    ozaki_target_prefix: Literal[16, 18] = 18
+    ozaki_min_dim: int = 256
+    ozaki_min_ops: int = 2**31
+
+    def __post_init__(self) -> None:
+        resolve_functional(self.functional)
+        if not isinstance(self.grid_level, str) or self.grid_level not in (
+            "coarse",
+            "medium",
+            "fine",
+        ):
+            msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {self.grid_level!r}"
+            raise ValueError(msg)
+        if not isinstance(self.grid_backend, str) or self.grid_backend not in ("cpu", "mlx_fp32"):
+            msg = f"grid_backend must be 'cpu' or 'mlx_fp32', got {self.grid_backend!r}"
+            raise ValueError(msg)
+        max_iter = _require_nonneg_int(self.max_iterations, "max_iterations")
+        if max_iter < 1:
+            msg = f"max_iterations must be at least 1, got {max_iter}"
+            raise ValueError(msg)
+        energy_tol = _require_pos_float(self.energy_tol, "energy_tol")
+        density_tol = _require_pos_float(self.density_tol, "density_tol")
+        grad_tol = _require_pos_float(self.grad_tol, "grad_tol")
+        diis_space = _require_nonneg_int(self.diis_space, "diis_space")
+        diis_start = _require_nonneg_int(self.diis_start, "diis_start")
+        damping = _require_nonneg_float(self.damping, "damping")
+        if damping >= 1.0:
+            msg = f"damping must lie in [0.0, 1.0), got {damping!r}"
+            raise ValueError(msg)
+        lindep_ao = _require_nonneg_float(self.lindep_ao, "lindep_ao")
+        density_floor = _require_pos_float(self.density_floor, "density_floor")
+        if not isinstance(self.backend, str) or self.backend not in (
+            "auto",
+            "cpu",
+            "ozaki",
+            "mlx_fp32",
+        ):
+            msg = f"backend must be 'auto', 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+            raise ValueError(msg)
+        if (
+            isinstance(self.ozaki_target_prefix, bool)
+            or not isinstance(self.ozaki_target_prefix, (int, np.integer))
+            or int(self.ozaki_target_prefix) not in (16, 18)
+        ):
+            msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
+            raise ValueError(msg)
+        target_prefix: Literal[16, 18] = 16 if int(self.ozaki_target_prefix) == 16 else 18
+        workspace = _require_nonneg_int(self.ozaki_workspace_bytes, "ozaki_workspace_bytes")
+        min_dim = _require_nonneg_int(self.ozaki_min_dim, "ozaki_min_dim")
+        min_ops = _require_nonneg_int(self.ozaki_min_ops, "ozaki_min_ops")
+
+        object.__setattr__(self, "max_iterations", max_iter)
+        object.__setattr__(self, "energy_tol", energy_tol)
+        object.__setattr__(self, "density_tol", density_tol)
+        object.__setattr__(self, "grad_tol", grad_tol)
+        object.__setattr__(self, "diis_space", diis_space)
+        object.__setattr__(self, "diis_start", diis_start)
+        object.__setattr__(self, "damping", damping)
+        object.__setattr__(self, "lindep_ao", lindep_ao)
+        object.__setattr__(self, "density_floor", density_floor)
+        object.__setattr__(self, "ozaki_workspace_bytes", workspace)
+        object.__setattr__(self, "ozaki_target_prefix", target_prefix)
+        object.__setattr__(self, "ozaki_min_dim", min_dim)
+        object.__setattr__(self, "ozaki_min_ops", min_ops)
+
+
+@dataclass(frozen=True)
+class UKSConfig:
+    """Configuration for open-shell density-fitted molecular UKS SCF.
+
+    Attributes:
+        functional: Canonical functional name or `FunctionalSpec`. Defaults to
+            ``"pbe"``.
+        grid_level: Becke quadrature grid quality preset (``"coarse"``,
+            ``"medium"``, or ``"fine"``). Defaults to ``"medium"``.
+        grid_backend: Grid AO contraction backend, ``"cpu"`` (default float64)
+            or ``"mlx_fp32"`` (Metal FP32 contractions with float64 host
+            reduction and clean CPU fallback).
+        max_iterations: Maximum SCF iterations. Defaults to ``100``.
+        energy_tol: Total-energy convergence threshold in Hartree.
+        density_tol: Maximum spin-channel RMS density-change threshold.
+        grad_tol: Maximum absolute orthogonalized commutator threshold across
+            alpha and beta spin channels.
+        diis_space: Maximum number of joint alpha/beta Fock vectors retained by
+            CDIIS. Set to ``0`` to disable DIIS.
+        diis_start: First 1-indexed iteration applying DIIS extrapolation.
+        damping: Linear Fock damping factor in ``[0.0, 1.0)``.
+        level_shift: Nonnegative virtual-orbital level shift in Hartree.
+        lindep_ao: Overlap eigenvalue cutoff for canonical orthogonalization.
+        density_floor: Density threshold masking tiny quadrature tail points.
+        mix_homo_lumo: Whether to break alpha/beta spin symmetry on the default
+            initial guess by mixing HOMO and LUMO orbitals.
+        backend: RI Coulomb and full-range exchange backend (``"auto"``,
+            ``"cpu"``, ``"ozaki"``, or ``"mlx_fp32"``). Defaults to ``"auto"``.
+        ozaki_workspace_bytes: Metal workspace cap in bytes for Ozaki-II GEMMs.
+        ozaki_target_prefix: CRT modulus prefix target, ``16`` or ``18``.
+        ozaki_min_dim: Minimum matrix dimension for Ozaki-II dispatch.
+        ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
+    """
+
+    functional: str | FunctionalSpec = "pbe"
+    grid_level: GridLevel = "medium"
+    grid_backend: GridBackend = "cpu"
+    max_iterations: int = 100
+    energy_tol: float = 1e-10
+    density_tol: float = 1e-8
+    grad_tol: float = 1e-8
+    diis_space: int = 8
+    diis_start: int = 1
+    damping: float = 0.0
+    level_shift: float = 0.0
+    lindep_ao: float = 1e-10
+    density_floor: float = 1e-15
+    mix_homo_lumo: bool = False
+    backend: KSBackend = "auto"
+    ozaki_workspace_bytes: int = MAX_WORKSPACE
+    ozaki_target_prefix: Literal[16, 18] = 18
+    ozaki_min_dim: int = 256
+    ozaki_min_ops: int = 2**31
+
+    def __post_init__(self) -> None:
+        resolve_functional(self.functional)
+        if not isinstance(self.grid_level, str) or self.grid_level not in (
+            "coarse",
+            "medium",
+            "fine",
+        ):
+            msg = f"grid_level must be 'coarse', 'medium', or 'fine', got {self.grid_level!r}"
+            raise ValueError(msg)
+        if not isinstance(self.grid_backend, str) or self.grid_backend not in ("cpu", "mlx_fp32"):
+            msg = f"grid_backend must be 'cpu' or 'mlx_fp32', got {self.grid_backend!r}"
+            raise ValueError(msg)
+        max_iter = _require_nonneg_int(self.max_iterations, "max_iterations")
+        if max_iter < 1:
+            msg = f"max_iterations must be at least 1, got {max_iter}"
+            raise ValueError(msg)
+        energy_tol = _require_pos_float(self.energy_tol, "energy_tol")
+        density_tol = _require_pos_float(self.density_tol, "density_tol")
+        grad_tol = _require_pos_float(self.grad_tol, "grad_tol")
+        diis_space = _require_nonneg_int(self.diis_space, "diis_space")
+        diis_start = _require_nonneg_int(self.diis_start, "diis_start")
+        damping = _require_nonneg_float(self.damping, "damping")
+        if damping >= 1.0:
+            msg = f"damping must lie in [0.0, 1.0), got {damping!r}"
+            raise ValueError(msg)
+        level_shift = _require_nonneg_float(self.level_shift, "level_shift")
+        lindep_ao = _require_nonneg_float(self.lindep_ao, "lindep_ao")
+        density_floor = _require_pos_float(self.density_floor, "density_floor")
+        if not isinstance(self.mix_homo_lumo, bool):
+            msg = f"mix_homo_lumo must be a bool, got {self.mix_homo_lumo!r}"
+            raise ValueError(msg)
+        if not isinstance(self.backend, str) or self.backend not in (
+            "auto",
+            "cpu",
+            "ozaki",
+            "mlx_fp32",
+        ):
+            msg = f"backend must be 'auto', 'cpu', 'ozaki', or 'mlx_fp32', got {self.backend!r}"
+            raise ValueError(msg)
+        if (
+            isinstance(self.ozaki_target_prefix, bool)
+            or not isinstance(self.ozaki_target_prefix, (int, np.integer))
+            or int(self.ozaki_target_prefix) not in (16, 18)
+        ):
+            msg = f"ozaki_target_prefix must be 16 or 18, got {self.ozaki_target_prefix!r}"
+            raise ValueError(msg)
+        target_prefix: Literal[16, 18] = 16 if int(self.ozaki_target_prefix) == 16 else 18
+        workspace = _require_nonneg_int(self.ozaki_workspace_bytes, "ozaki_workspace_bytes")
+        min_dim = _require_nonneg_int(self.ozaki_min_dim, "ozaki_min_dim")
+        min_ops = _require_nonneg_int(self.ozaki_min_ops, "ozaki_min_ops")
+
+        object.__setattr__(self, "max_iterations", max_iter)
+        object.__setattr__(self, "energy_tol", energy_tol)
+        object.__setattr__(self, "density_tol", density_tol)
+        object.__setattr__(self, "grad_tol", grad_tol)
+        object.__setattr__(self, "diis_space", diis_space)
+        object.__setattr__(self, "diis_start", diis_start)
+        object.__setattr__(self, "damping", damping)
+        object.__setattr__(self, "level_shift", level_shift)
+        object.__setattr__(self, "lindep_ao", lindep_ao)
+        object.__setattr__(self, "density_floor", density_floor)
+        object.__setattr__(self, "ozaki_workspace_bytes", workspace)
+        object.__setattr__(self, "ozaki_target_prefix", target_prefix)
+        object.__setattr__(self, "ozaki_min_dim", min_dim)
+        object.__setattr__(self, "ozaki_min_ops", min_ops)
+
+
+@dataclass(frozen=True)
+class RKSResult:
+    """Result container for a closed-shell molecular RI-RKS SCF calculation.
+
+    Attributes:
+        converged: Whether all SCF convergence criteria were satisfied.
+        iterations: Number of SCF iterations executed.
+        total_energy: Total Kohn-Sham energy including nuclear repulsion in Ha.
+        electronic_energy: Electronic Kohn-Sham energy in Ha.
+        nuclear_repulsion_energy: Nuclear (plus optional nuclear-MM) repulsion
+            energy in Ha.
+        one_electron_energy: One-electron core Hamiltonian energy ``Tr(D H)``.
+        coulomb_energy: Classical electron-electron Coulomb energy
+            ``0.5 * Tr(D J)``.
+        exact_exchange_energy: Exact Hartree-Fock plus range-separated exchange
+            energy in Ha.
+        xc_energy: Semilocal DFT exchange-correlation energy ``E_xc`` in Ha.
+        integrated_electrons: Numerical integral ``sum_g w_g rho(r_g)``.
+        functional: Canonical lowercase functional name.
+        grid_level: Quadrature grid quality preset used.
+        grid_points: Number of quadrature points on the molecular grid.
+        orbital_energies: Read-only canonical MO eigenvalues ``(n_mo,)``.
+        mo_coefficients: Read-only canonical MO coefficients ``(n_ao, n_mo)``.
+        density_matrix: Read-only closed-shell density matrix ``(n_ao, n_ao)``.
+        overlap_matrix: Read-only AO overlap matrix ``(n_ao, n_ao)``.
+        fock_matrix: Read-only final unextrapolated KS Fock matrix
+            ``(n_ao, n_ao)``.
+        vxc_matrix: Read-only final AO exchange-correlation potential matrix
+            ``(n_ao, n_ao)``.
+        n_occ: Number of doubly occupied spatial orbitals.
+        n_mo: Number of linearly independent molecular orbitals.
+        backend_used: Resolved RI J/K backend (``"cpu"``, ``"ozaki"``, or
+            ``"mlx_fp32"``).
+        grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
+            ``"mlx_fp32"``).
+        gemm_info: Recorded GEMM routing metadata from RI exchange and Fock
+            builds.
+        max_diis_error: Maximum absolute entry of the final orbital gradient.
+        geometry_fingerprint: Optional SHA-256 fingerprint of molecular
+            geometry.
+        basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis.
+        aux_basis_fingerprint: Optional SHA-256 fingerprint of the SCF
+            auxiliary basis.
+        geometry_basis_fingerprint: Optional SHA-256 fingerprint binding
+            geometry and orbital basis.
+        electronic_embedding_fingerprint: Optional SHA-256 fingerprint of the
+            electronic point-charge field.
+        core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding
+            ``overlap``, ``kinetic``, and ``nuclear`` matrices.
+        eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold.
+    """
+
+    converged: bool
+    iterations: int
+    total_energy: float
+    electronic_energy: float
+    nuclear_repulsion_energy: float
+    one_electron_energy: float
+    coulomb_energy: float
+    exact_exchange_energy: float
+    xc_energy: float
+    integrated_electrons: float
+    functional: str
+    grid_level: GridLevel
+    grid_points: int
+    orbital_energies: np.ndarray
+    mo_coefficients: np.ndarray
+    density_matrix: np.ndarray
+    overlap_matrix: np.ndarray
+    fock_matrix: np.ndarray
+    vxc_matrix: np.ndarray
+    n_occ: int
+    n_mo: int
+    backend_used: KSResolvedBackend
+    grid_backend_used: GridBackend
+    gemm_info: tuple[GemmInfo, ...]
+    max_diis_error: float
+    geometry_fingerprint: str | None = None
+    basis_fingerprint: str | None = None
+    aux_basis_fingerprint: str | None = None
+    geometry_basis_fingerprint: str | None = None
+    electronic_embedding_fingerprint: str | None = None
+    core_hamiltonian_fingerprint: str | None = None
+    eri_schwarz_tol: float | None = None
+
+    def __post_init__(self) -> None:
+        n_mo = int(self.n_mo)
+        n_ao = int(np.asarray(self.overlap_matrix).shape[0])
+        object.__setattr__(
+            self,
+            "orbital_energies",
+            _freeze_array(self.orbital_energies, (n_mo,), "orbital_energies"),
+        )
+        object.__setattr__(
+            self,
+            "mo_coefficients",
+            _freeze_array(self.mo_coefficients, (n_ao, n_mo), "mo_coefficients"),
+        )
+        object.__setattr__(
+            self,
+            "density_matrix",
+            _freeze_array(self.density_matrix, (n_ao, n_ao), "density_matrix"),
+        )
+        object.__setattr__(
+            self,
+            "overlap_matrix",
+            _freeze_array(self.overlap_matrix, (n_ao, n_ao), "overlap_matrix"),
+        )
+        object.__setattr__(
+            self,
+            "fock_matrix",
+            _freeze_array(self.fock_matrix, (n_ao, n_ao), "fock_matrix"),
+        )
+        object.__setattr__(
+            self,
+            "vxc_matrix",
+            _freeze_array(self.vxc_matrix, (n_ao, n_ao), "vxc_matrix"),
+        )
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `RKSResult` instances by exact value equality."""
+
+        if not isinstance(other, RKSResult):
+            return NotImplemented
+        return (
+            self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.total_energy == other.total_energy
+            and self.electronic_energy == other.electronic_energy
+            and self.nuclear_repulsion_energy == other.nuclear_repulsion_energy
+            and self.one_electron_energy == other.one_electron_energy
+            and self.coulomb_energy == other.coulomb_energy
+            and self.exact_exchange_energy == other.exact_exchange_energy
+            and self.xc_energy == other.xc_energy
+            and self.integrated_electrons == other.integrated_electrons
+            and self.functional == other.functional
+            and self.grid_level == other.grid_level
+            and self.grid_points == other.grid_points
+            and self.n_occ == other.n_occ
+            and self.n_mo == other.n_mo
+            and self.backend_used == other.backend_used
+            and self.grid_backend_used == other.grid_backend_used
+            and self.gemm_info == other.gemm_info
+            and self.max_diis_error == other.max_diis_error
+            and self.geometry_fingerprint == other.geometry_fingerprint
+            and self.basis_fingerprint == other.basis_fingerprint
+            and self.aux_basis_fingerprint == other.aux_basis_fingerprint
+            and self.geometry_basis_fingerprint == other.geometry_basis_fingerprint
+            and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
+            and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
+            and self.eri_schwarz_tol == other.eri_schwarz_tol
+            and np.array_equal(self.orbital_energies, other.orbital_energies)
+            and np.array_equal(self.mo_coefficients, other.mo_coefficients)
+            and np.array_equal(self.density_matrix, other.density_matrix)
+            and np.array_equal(self.overlap_matrix, other.overlap_matrix)
+            and np.array_equal(self.fock_matrix, other.fock_matrix)
+            and np.array_equal(self.vxc_matrix, other.vxc_matrix)
+        )
+
+
+@dataclass(frozen=True)
+class UKSResult:
+    """Result container for an open-shell molecular RI-UKS SCF calculation.
+
+    Attributes:
+        converged: Whether all SCF convergence criteria were satisfied.
+        iterations: Number of SCF iterations executed.
+        total_energy: Total Kohn-Sham energy including nuclear repulsion in Ha.
+        electronic_energy: Electronic Kohn-Sham energy in Ha.
+        nuclear_repulsion_energy: Nuclear (plus optional nuclear-MM) repulsion
+            energy in Ha.
+        one_electron_energy: One-electron core Hamiltonian energy.
+        coulomb_energy: Classical electron-electron Coulomb energy in Ha.
+        exact_exchange_energy: Exact Hartree-Fock plus range-separated exchange
+            energy in Ha.
+        xc_energy: Semilocal DFT exchange-correlation energy ``E_xc`` in Ha.
+        integrated_electrons: Numerical integral ``sum_g w_g (rho_a + rho_b)``.
+        functional: Canonical lowercase functional name.
+        grid_level: Quadrature grid quality preset used.
+        grid_points: Number of quadrature points on the molecular grid.
+        mo_energies_alpha: Read-only canonical alpha MO eigenvalues ``(n_mo,)``.
+        mo_energies_beta: Read-only canonical beta MO eigenvalues ``(n_mo,)``.
+        mo_coefficients_alpha: Read-only alpha MO coefficients ``(n_ao, n_mo)``.
+        mo_coefficients_beta: Read-only beta MO coefficients ``(n_ao, n_mo)``.
+        density_matrix_alpha: Read-only alpha spin density ``(n_ao, n_ao)``.
+        density_matrix_beta: Read-only beta spin density ``(n_ao, n_ao)``.
+        overlap_matrix: Read-only AO overlap matrix ``(n_ao, n_ao)``.
+        fock_matrix_alpha: Read-only final alpha KS Fock matrix ``(n_ao, n_ao)``.
+        fock_matrix_beta: Read-only final beta KS Fock matrix ``(n_ao, n_ao)``.
+        vxc_matrix_alpha: Read-only final alpha XC potential ``(n_ao, n_ao)``.
+        vxc_matrix_beta: Read-only final beta XC potential ``(n_ao, n_ao)``.
+        n_alpha: Number of occupied alpha spin orbitals.
+        n_beta: Number of occupied beta spin orbitals.
+        n_mo: Number of linearly independent molecular orbitals.
+        spin: Spin excess ``n_alpha - n_beta``.
+        s_squared: Expectation value ``<S^2>`` of the Kohn-Sham determinant.
+        spin_contamination: Difference ``<S^2> - Sz * (Sz + 1)``.
+        multiplicity: Effective spin multiplicity ``sqrt(1 + 4 * <S^2>)``.
+        backend_used: Resolved RI J/K backend (``"cpu"``, ``"ozaki"``, or
+            ``"mlx_fp32"``).
+        grid_backend_used: Resolved grid contraction backend (``"cpu"`` or
+            ``"mlx_fp32"``).
+        gemm_info: Recorded GEMM routing metadata from RI exchange and Fock
+            builds.
+        max_diis_error: Maximum absolute orthonormal commutator entry.
+        geometry_fingerprint: Optional SHA-256 fingerprint of molecular
+            geometry.
+        basis_fingerprint: Optional SHA-256 fingerprint of the orbital basis.
+        aux_basis_fingerprint: Optional SHA-256 fingerprint of the SCF
+            auxiliary basis.
+        geometry_basis_fingerprint: Optional SHA-256 fingerprint binding
+            geometry and orbital basis.
+        electronic_embedding_fingerprint: Optional SHA-256 fingerprint of the
+            electronic point-charge field.
+        core_hamiltonian_fingerprint: Optional SHA-256 fingerprint binding
+            ``overlap``, ``kinetic``, and ``nuclear`` matrices.
+        eri_schwarz_tol: Optional applied Cauchy-Schwarz screening threshold.
+    """
+
+    converged: bool
+    iterations: int
+    total_energy: float
+    electronic_energy: float
+    nuclear_repulsion_energy: float
+    one_electron_energy: float
+    coulomb_energy: float
+    exact_exchange_energy: float
+    xc_energy: float
+    integrated_electrons: float
+    functional: str
+    grid_level: GridLevel
+    grid_points: int
+    mo_energies_alpha: np.ndarray
+    mo_energies_beta: np.ndarray
+    mo_coefficients_alpha: np.ndarray
+    mo_coefficients_beta: np.ndarray
+    density_matrix_alpha: np.ndarray
+    density_matrix_beta: np.ndarray
+    overlap_matrix: np.ndarray
+    fock_matrix_alpha: np.ndarray
+    fock_matrix_beta: np.ndarray
+    vxc_matrix_alpha: np.ndarray
+    vxc_matrix_beta: np.ndarray
+    n_alpha: int
+    n_beta: int
+    n_mo: int
+    spin: int
+    s_squared: float
+    spin_contamination: float
+    multiplicity: float
+    backend_used: KSResolvedBackend
+    grid_backend_used: GridBackend
+    gemm_info: tuple[GemmInfo, ...]
+    max_diis_error: float
+    geometry_fingerprint: str | None = None
+    basis_fingerprint: str | None = None
+    aux_basis_fingerprint: str | None = None
+    geometry_basis_fingerprint: str | None = None
+    electronic_embedding_fingerprint: str | None = None
+    core_hamiltonian_fingerprint: str | None = None
+    eri_schwarz_tol: float | None = None
+
+    def __post_init__(self) -> None:
+        n_mo = int(self.n_mo)
+        n_ao = int(np.asarray(self.overlap_matrix).shape[0])
+        for name, shape in (
+            ("mo_energies_alpha", (n_mo,)),
+            ("mo_energies_beta", (n_mo,)),
+            ("mo_coefficients_alpha", (n_ao, n_mo)),
+            ("mo_coefficients_beta", (n_ao, n_mo)),
+            ("density_matrix_alpha", (n_ao, n_ao)),
+            ("density_matrix_beta", (n_ao, n_ao)),
+            ("overlap_matrix", (n_ao, n_ao)),
+            ("fock_matrix_alpha", (n_ao, n_ao)),
+            ("fock_matrix_beta", (n_ao, n_ao)),
+            ("vxc_matrix_alpha", (n_ao, n_ao)),
+            ("vxc_matrix_beta", (n_ao, n_ao)),
+        ):
+            object.__setattr__(self, name, _freeze_array(getattr(self, name), shape, name))
+
+    def __eq__(self, other: object) -> bool:
+        """Compare two `UKSResult` instances by exact value equality."""
+
+        if not isinstance(other, UKSResult):
+            return NotImplemented
+        return (
+            self.converged == other.converged
+            and self.iterations == other.iterations
+            and self.total_energy == other.total_energy
+            and self.electronic_energy == other.electronic_energy
+            and self.nuclear_repulsion_energy == other.nuclear_repulsion_energy
+            and self.one_electron_energy == other.one_electron_energy
+            and self.coulomb_energy == other.coulomb_energy
+            and self.exact_exchange_energy == other.exact_exchange_energy
+            and self.xc_energy == other.xc_energy
+            and self.integrated_electrons == other.integrated_electrons
+            and self.functional == other.functional
+            and self.grid_level == other.grid_level
+            and self.grid_points == other.grid_points
+            and self.n_alpha == other.n_alpha
+            and self.n_beta == other.n_beta
+            and self.n_mo == other.n_mo
+            and self.spin == other.spin
+            and self.s_squared == other.s_squared
+            and self.spin_contamination == other.spin_contamination
+            and self.multiplicity == other.multiplicity
+            and self.backend_used == other.backend_used
+            and self.grid_backend_used == other.grid_backend_used
+            and self.gemm_info == other.gemm_info
+            and self.max_diis_error == other.max_diis_error
+            and self.geometry_fingerprint == other.geometry_fingerprint
+            and self.basis_fingerprint == other.basis_fingerprint
+            and self.aux_basis_fingerprint == other.aux_basis_fingerprint
+            and self.geometry_basis_fingerprint == other.geometry_basis_fingerprint
+            and self.electronic_embedding_fingerprint == other.electronic_embedding_fingerprint
+            and self.core_hamiltonian_fingerprint == other.core_hamiltonian_fingerprint
+            and self.eri_schwarz_tol == other.eri_schwarz_tol
+            and np.array_equal(self.mo_energies_alpha, other.mo_energies_alpha)
+            and np.array_equal(self.mo_energies_beta, other.mo_energies_beta)
+            and np.array_equal(self.mo_coefficients_alpha, other.mo_coefficients_alpha)
+            and np.array_equal(self.mo_coefficients_beta, other.mo_coefficients_beta)
+            and np.array_equal(self.density_matrix_alpha, other.density_matrix_alpha)
+            and np.array_equal(self.density_matrix_beta, other.density_matrix_beta)
+            and np.array_equal(self.overlap_matrix, other.overlap_matrix)
+            and np.array_equal(self.fock_matrix_alpha, other.fock_matrix_alpha)
+            and np.array_equal(self.fock_matrix_beta, other.fock_matrix_beta)
+            and np.array_equal(self.vxc_matrix_alpha, other.vxc_matrix_alpha)
+            and np.array_equal(self.vxc_matrix_beta, other.vxc_matrix_beta)
+        )
+
+
+def _validate_b_tensor_lr(
+    b_tensor_lr: np.ndarray | None,
+    spec: FunctionalSpec,
+    n_ao: int,
+) -> np.ndarray | None:
+    if spec.lr_exchange_beta == 0.0:
+        return None
+    if spec.range_sep_omega_bohr_inv == 0.0:
+        empty = np.zeros((0, n_ao, n_ao), dtype=np.float64)
+        empty.setflags(write=False)
+        return empty
+    if b_tensor_lr is None:
+        msg = (
+            f"range-separated functional {spec.name!r} (beta={spec.lr_exchange_beta}, "
+            f"omega={spec.range_sep_omega_bohr_inv}) requires b_tensor_lr"
+        )
+        raise ValueError(msg)
+    arr = _as_real_f64_contiguous(b_tensor_lr, "b_tensor_lr")
+    if arr.ndim != 3 or arr.shape[1:] != (n_ao, n_ao):
+        msg = f"b_tensor_lr must have shape (n_aux_lr, {n_ao}, {n_ao}), got {arr.shape}"
+        raise ValueError(msg)
+    _check_finite_array(arr, "b_tensor_lr")
+    return arr
+
+
+@dataclass(frozen=True)
+class _SCFProvenance:
+    """Typed provenance bundle propagated from `RIIntegrals` into KS results."""
+
+    geometry_fingerprint: str | None
+    basis_fingerprint: str | None
+    aux_basis_fingerprint: str | None
+    geometry_basis_fingerprint: str | None
+    electronic_embedding_fingerprint: str | None
+    core_hamiltonian_fingerprint: str | None
+    eri_schwarz_tol: float | None
+
+
+def _extract_provenance(integrals: RIIntegrals) -> _SCFProvenance:
+    emb_fp = getattr(integrals, "electronic_embedding_fingerprint", None)
+    if emb_fp is None:
+        emb_fp = compute_electronic_embedding_fingerprint(
+            getattr(integrals, "point_charges", None)
+        )
+    hcore_fp = getattr(integrals, "core_hamiltonian_fingerprint", None)
+    if hcore_fp is None:
+        hcore_fp = compute_core_hamiltonian_fingerprint(
+            integrals.overlap,
+            integrals.kinetic,
+            integrals.nuclear,
+        )
+    return _SCFProvenance(
+        geometry_fingerprint=getattr(integrals, "geometry_fingerprint", None),
+        basis_fingerprint=getattr(integrals, "basis_fingerprint", None),
+        aux_basis_fingerprint=getattr(integrals, "aux_basis_fingerprint", None),
+        geometry_basis_fingerprint=getattr(integrals, "geometry_basis_fingerprint", None),
+        electronic_embedding_fingerprint=emb_fp,
+        core_hamiltonian_fingerprint=hcore_fp,
+        eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
+    )
+
+
+def _resolve_bases_for_driver(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    aux_basis: str | BasisSet | None,
+    spherical: bool | None,
+) -> tuple[BasisSet, BasisSet]:
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if spherical is not None and not isinstance(spherical, bool):
+        msg = f"spherical must be a bool or None, got {spherical!r}"
+        raise ValueError(msg)
+
+    if isinstance(basis, str):
+        orb_basis = load_basis(system, basis, spherical=spherical)
+    elif isinstance(basis, BasisSet):
+        if spherical is not None and basis.spherical != spherical:
+            msg = (
+                f"spherical={spherical} conflicts with pre-built basis.spherical={basis.spherical}"
+            )
+            raise ValueError(msg)
+        _validate_basis_matches_system(system, basis, "basis")
+        orb_basis = basis
+    else:
+        msg = f"basis must be a basis name string or BasisSet, got {type(basis).__name__}"
+        raise ValueError(msg)
+
+    if aux_basis is None:
+        try:
+            aux_name = default_aux_basis(orb_basis.name, role="jkfit")
+        except ValueError as exc:
+            msg = (
+                f"cannot determine default auxiliary basis for {orb_basis.name!r}, "
+                "pass aux_basis explicitly"
+            )
+            raise ValueError(msg) from exc
+        scf_aux = load_basis(system, aux_name)
+    elif isinstance(aux_basis, str):
+        scf_aux = load_basis(system, aux_basis)
+    elif isinstance(aux_basis, BasisSet):
+        _validate_basis_matches_system(system, aux_basis, "aux_basis")
+        scf_aux = aux_basis
+    else:
+        msg = (
+            "aux_basis must be a basis name string, BasisSet, or None, "
+            f"got {type(aux_basis).__name__}"
+        )
+        raise ValueError(msg)
+    return orb_basis, scf_aux
+
+
+def run_rks(
+    integrals: RIIntegrals,
+    basis: BasisSet,
+    grid: MolecularGrid,
+    *,
+    functional: str | FunctionalSpec | None = None,
+    b_tensor_lr: np.ndarray | None = None,
+    config: RKSConfig | None = None,
+    initial_density: np.ndarray | None = None,
+) -> RKSResult:
+    """Run closed-shell density-fitted molecular RKS SCF on prebuilt integrals.
+
+    Args:
+        integrals: Validated `RIIntegrals` container with an even electron
+            count.
+        basis: Orbital `BasisSet` matching ``integrals.n_ao``.
+        grid: Read-only `MolecularGrid` used for XC integration.
+        functional: Optional override for the functional name or
+            `FunctionalSpec`. Uses ``config.functional`` when omitted.
+        b_tensor_lr: Optional precomputed range-separated RI tensor
+            ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
+        config: Optional `RKSConfig`. Uses defaults when omitted.
+        initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
+            matrix. Uses the core Hamiltonian guess when omitted.
+
+    Returns:
+        Frozen `RKSResult` containing converged energies, energy breakdown,
+        canonical orbitals, density, Fock and XC matrices, and provenance.
+
+    Raises:
+        ValueError: If electron count is odd, dimensions mismatch, overlap is
+            not positive semidefinite, or required range-separated integrals
+            are missing.
+        RuntimeError: If an explicit Metal backend is requested on an
+            unsupported host.
+    """
+
+    cfg = RKSConfig() if config is None else config
+    if not isinstance(cfg, RKSConfig):
+        msg = f"config must be an RKSConfig instance, got {type(cfg).__name__}"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet instance, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(grid, MolecularGrid):
+        msg = f"grid must be a MolecularGrid instance, got {type(grid).__name__}"
+        raise ValueError(msg)
+    if basis.n_ao != integrals.n_ao:
+        msg = f"basis.n_ao ({basis.n_ao}) does not match integrals.n_ao ({integrals.n_ao})"
+        raise ValueError(msg)
+    if integrals.n_electrons % 2 != 0:
+        msg = f"closed-shell RI-RKS requires an even electron count, got {integrals.n_electrons}"
+        raise ValueError(msg)
+
+    spec = resolve_functional(cfg.functional if functional is None else functional)
+    n_occ = integrals.n_electrons // 2
+    n_ao = integrals.n_ao
+    n_aux = integrals.n_aux
+    b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
+
+    overlap = np.ascontiguousarray(0.5 * (integrals.overlap + integrals.overlap.T))
+    s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
+    if (
+        not np.all(np.isfinite(s_evals))
+        or float(s_evals[0]) < -_SYMMETRY_TOL
+        or float(s_evals[-1]) <= 0.0
+    ):
+        msg = (
+            "overlap must be positive semidefinite with positive maximum eigenvalue, "
+            f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
+        )
+        raise ValueError(msg)
+    keep = s_evals > cfg.lindep_ao
+    n_mo = int(np.sum(keep))
+    if n_mo < n_occ:
+        msg = f"linearly independent orbital count ({n_mo}) is smaller than n_occ ({n_occ})"
+        raise ValueError(msg)
+
+    need_full_k = spec.hf_exchange_alpha != 0.0
+    need_lr_k = spec.lr_exchange_beta != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    rhf_plan_cfg = RHFConfig(
+        max_iterations=cfg.max_iterations,
+        energy_tol=cfg.energy_tol,
+        density_tol=cfg.density_tol,
+        grad_tol=cfg.grad_tol,
+        diis_space=cfg.diis_space,
+        diis_start=cfg.diis_start,
+        lindep_ao=cfg.lindep_ao,
+        backend=cfg.backend,
+        ozaki_workspace_bytes=cfg.ozaki_workspace_bytes,
+        ozaki_target_prefix=cfg.ozaki_target_prefix,
+        ozaki_min_dim=cfg.ozaki_min_dim,
+        ozaki_min_ops=cfg.ozaki_min_ops,
+    )
+    automatic = cfg.backend == "auto"
+    if not need_full_k and cfg.backend == "auto":
+        resolved_backend: KSResolvedBackend = "cpu"
+        p_blk = n_aux
+    elif not need_full_k and cfg.backend == "mlx_fp32":
+        ensure_metal_fp32_available()
+        resolved_backend = "mlx_fp32"
+        p_blk = n_aux
+    else:
+        resolved_backend, (p_blk,) = plan_exchange(
+            rhf_plan_cfg,
+            n_ao,
+            n_aux,
+            (n_occ,),
+            extra_factors=integrals.b_tensor_mp2,
+            has_initial_density=initial_density is not None,
+        )
+    rhf_exec_cfg = replace(rhf_plan_cfg, backend=resolved_backend)
+    resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
+
+    ortho = np.ascontiguousarray(
+        s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
+        dtype=np.float64,
+    )
+    h_raw = integrals.kinetic + integrals.nuclear
+    h_core = np.ascontiguousarray(0.5 * (h_raw + h_raw.T), dtype=np.float64)
+    b_tensor = integrals.b_tensor
+    b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
+    e_nuc = integrals.nuclear_repulsion_energy
+
+    ao_cache = prepare_grid_ao_cache(basis, grid, deriv=1 if spec.is_gga else 0)
+
+    c_occ: np.ndarray | None
+    if initial_density is None:
+        _, _, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
+    else:
+        density = _validate_initial_density(initial_density, n_ao)
+        c_occ = None
+
+    diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
+    gemm_infos: list[GemmInfo] = []
+    prev_e_tot: float | None = None
+    prev_density: np.ndarray | None = None
+    prev_fock: np.ndarray | None = None
+    converged = False
+    iterations = 0
+    max_err = float("inf")
+    fock = h_core
+    v_xc = np.zeros((n_ao, n_ao), dtype=np.float64)
+    e_1e = 0.0
+    e_j = 0.0
+    e_x_hf = 0.0
+    e_xc = 0.0
+    e_elec = 0.0
+    e_tot = e_nuc
+    n_elec_int = 0.0
+
+    allocator_ctx = bounded_qc_allocator() if resolved_backend != "cpu" else nullcontext()
+    stream_ctx = mx.stream(mx.gpu) if resolved_backend == "mlx_fp32" else nullcontext()
+    with allocator_ctx, stream_ctx:
+        fp32_jk = _MetalFP32KSJKBuilder(b_tensor) if resolved_backend == "mlx_fp32" else None
+        try:
+            for it in range(1, cfg.max_iterations + 1):
+                iterations = it
+                if resolved_backend == "mlx_fp32":
+                    assert fp32_jk is not None
+                    coulomb, k_half, step_infos = fp32_jk.build_rks_jk(
+                        density,
+                        c_occ,
+                        need_k=need_full_k,
+                    )
+                    gemm_infos.extend(step_infos)
+                else:
+                    v_aux = b_flat @ density.ravel()
+                    coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+                    coulomb = 0.5 * (coulomb + coulomb.T)
+                    if need_full_k:
+                        if c_occ is not None:
+                            k_half, step_infos = _build_exchange_half(
+                                b_tensor,
+                                c_occ,
+                                p_blk=p_blk,
+                                config=rhf_exec_cfg,
+                            )
+                            gemm_infos.extend(step_infos)
+                        elif resolved_backend == "ozaki":
+                            k_half, step_infos = _build_exchange_half_from_density_ozaki(
+                                b_tensor,
+                                density,
+                                config=rhf_exec_cfg,
+                            )
+                            gemm_infos.extend(step_infos)
+                        else:
+                            k_half = _build_exchange_half_from_density(b_tensor, density)
+                    else:
+                        k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
+
+                if need_lr_k:
+                    assert b_lr is not None
+                    if c_occ is not None:
+                        k_lr_half = _build_lr_exchange_from_mo(b_lr, c_occ)
+                    else:
+                        k_lr_half = 0.5 * build_lr_exchange_matrix(b_lr, density)
+                else:
+                    k_lr_half = np.zeros((n_ao, n_ao), dtype=np.float64)
+
+                e_xc, v_xc, n_elec_int = build_vxc_matrix(
+                    basis,
+                    grid,
+                    density,
+                    spec,
+                    ao_cache=ao_cache,
+                    grid_backend=resolved_grid_backend,
+                    density_floor=cfg.density_floor,
+                )
+
+                k_eff_half = spec.hf_exchange_alpha * k_half + spec.lr_exchange_beta * k_lr_half
+                fock = h_core + coulomb - k_eff_half + v_xc
+                fock = np.ascontiguousarray(0.5 * (fock + fock.T), dtype=np.float64)
+
+                e_1e = float(np.sum(density * h_core))
+                e_j = 0.5 * float(np.sum(density * coulomb))
+                e_x_hf = -0.5 * float(np.sum(density * k_eff_half))
+                e_elec = e_1e + e_j + e_x_hf + e_xc
+                e_tot = e_elec + e_nuc
+
+                if not (np.all(np.isfinite(fock)) and math.isfinite(e_tot)):
+                    msg = f"RI-RKS Fock matrix or energy diverged at iteration {it}"
+                    raise ValueError(msg)
+
+                comm = fock @ density @ overlap - overlap @ density @ fock
+                err_orth = ortho.T @ comm @ ortho
+                max_err = float(np.max(np.abs(err_orth)))
+
+                if it >= 2 and prev_e_tot is not None and prev_density is not None:
+                    delta_e = abs(e_tot - prev_e_tot)
+                    rms_d = float(np.linalg.norm(density - prev_density)) / n_ao
+                    if (
+                        delta_e <= cfg.energy_tol
+                        and rms_d <= cfg.density_tol
+                        and max_err <= cfg.grad_tol
+                    ):
+                        converged = True
+                        break
+
+                if it == cfg.max_iterations and not (initial_density is not None and it == 1):
+                    break
+
+                f_step = (
+                    diis.update(fock, err_orth)
+                    if diis is not None and it >= cfg.diis_start
+                    else fock
+                )
+                if cfg.damping > 0.0 and prev_fock is not None:
+                    f_step = (1.0 - cfg.damping) * f_step + cfg.damping * prev_fock
+                    f_step = 0.5 * (f_step + f_step.T)
+
+                _, _, c_occ_next, density_next = _diagonalize_fock(f_step, ortho, n_occ)
+                if initial_density is not None and it == 1:
+                    rms_d1 = float(np.linalg.norm(density_next - density)) / n_ao
+                    if max_err <= cfg.grad_tol and rms_d1 <= cfg.density_tol:
+                        converged = True
+                        break
+
+                prev_density = density
+                prev_fock = fock
+                prev_e_tot = e_tot
+                density = density_next
+                c_occ = c_occ_next
+        finally:
+            if fp32_jk is not None:
+                fp32_jk.close()
+
+    eps, mo_coeff, _, density_final = _diagonalize_fock(fock, ortho, n_occ)
+    prov = _extract_provenance(integrals)
+    return RKSResult(
+        converged=converged,
+        iterations=iterations,
+        total_energy=e_tot,
+        electronic_energy=e_elec,
+        nuclear_repulsion_energy=e_nuc,
+        one_electron_energy=e_1e,
+        coulomb_energy=e_j,
+        exact_exchange_energy=e_x_hf,
+        xc_energy=e_xc,
+        integrated_electrons=n_elec_int,
+        functional=spec.name,
+        grid_level=grid.level,
+        grid_points=grid.n_grid,
+        orbital_energies=eps,
+        mo_coefficients=mo_coeff,
+        density_matrix=density_final,
+        overlap_matrix=overlap,
+        fock_matrix=fock,
+        vxc_matrix=v_xc,
+        n_occ=n_occ,
+        n_mo=n_mo,
+        backend_used="cpu" if automatic and not gemm_infos else resolved_backend,
+        grid_backend_used=resolved_grid_backend,
+        gemm_info=tuple(gemm_infos),
+        max_diis_error=max_err,
+        geometry_fingerprint=prov.geometry_fingerprint,
+        basis_fingerprint=prov.basis_fingerprint,
+        aux_basis_fingerprint=prov.aux_basis_fingerprint,
+        geometry_basis_fingerprint=prov.geometry_basis_fingerprint,
+        electronic_embedding_fingerprint=prov.electronic_embedding_fingerprint,
+        core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
+        eri_schwarz_tol=prov.eri_schwarz_tol,
+    )
+
+
+def run_ri_rks(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    functional: str | FunctionalSpec | None = None,
+    aux_basis: str | BasisSet | None = None,
+    grid: MolecularGrid | None = None,
+    grid_level: GridLevel | None = None,
+    config: RKSConfig | None = None,
+    point_charges: PointChargeField | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    initial_density: np.ndarray | None = None,
+) -> RKSResult:
+    """Build RI integrals, molecular grid, and run closed-shell RI-RKS SCF.
+
+    Supports semilocal (`LDA`, `PBE`, `BLYP`), global hybrid (`PBE0`, `B3LYP`),
+    and range-separated hybrid (`CAM-B3LYP`) functionals with optional QM/MM
+    electrostatic embedding via `PointChargeField`.
+
+    Args:
+        system: Closed-shell `MolecularSystem` in Bohr.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        functional: Optional functional name or `FunctionalSpec` overriding
+            ``config.functional``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            the bundled ``jkfit`` pairing for ``basis``.
+        grid: Optional pre-built `MolecularGrid`. Built automatically at
+            ``grid_level`` when omitted.
+        grid_level: Optional quadrature grid level overriding
+            ``config.grid_level`` when ``grid`` is omitted.
+        config: Optional `RKSConfig`. Uses defaults when omitted.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue threshold for two-center RI metric factorization.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `build_ri_integrals`. Defaults to ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``.
+        initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
+            matrix.
+
+    Returns:
+        Frozen `RKSResult` with converged energies, orbitals, potentials, and
+        provenance metadata.
+
+    Raises:
+        ValueError: If ``system`` is open-shell or any basis, grid, embedding,
+            or SCF input is invalid.
+        RuntimeError: If an explicit GPU backend is requested on an unsupported
+            host.
+    """
+
+    cfg = RKSConfig() if config is None else config
+    if not isinstance(cfg, RKSConfig):
+        msg = f"config must be an RKSConfig instance, got {type(cfg).__name__}"
+        raise ValueError(msg)
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if system.spin != 0 or system.n_electrons % 2 != 0:
+        msg = (
+            "closed-shell RI-RKS requires spin == 0 and an even electron count, "
+            f"got spin={system.spin}, n_electrons={system.n_electrons}"
+        )
+        raise ValueError(msg)
+
+    if grid is not None and grid_level is not None:
+        msg = "pass either grid or grid_level, not both"
+        raise ValueError(msg)
+    spec = resolve_functional(cfg.functional if functional is None else functional)
+    orb_basis, scf_aux = _resolve_bases_for_driver(system, basis, aux_basis, spherical)
+    mol_grid = (
+        build_molecular_grid(system, level=cfg.grid_level if grid_level is None else grid_level)
+        if grid is None
+        else grid
+    )
+    integrals = build_ri_integrals(
+        system,
+        orb_basis,
+        aux_basis=scf_aux,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
+        point_charges=point_charges,
+    )
+    b_lr: np.ndarray | None = None
+    if spec.lr_exchange_beta != 0.0:
+        b_lr = build_ri_b_lr_tensor(
+            orb_basis,
+            scf_aux,
+            spec.range_sep_omega_bohr_inv,
+            lindep=lindep,
+            pair_screen_tol=pair_screen_tol,
+        )
+    return run_rks(
+        integrals,
+        orb_basis,
+        mol_grid,
+        functional=spec,
+        b_tensor_lr=b_lr,
+        config=cfg,
+        initial_density=initial_density,
+    )
+
+
+def run_uks(
+    integrals: RIIntegrals,
+    basis: BasisSet,
+    grid: MolecularGrid,
+    *,
+    spin: int | None = None,
+    functional: str | FunctionalSpec | None = None,
+    b_tensor_lr: np.ndarray | None = None,
+    config: UKSConfig | None = None,
+    initial_density: tuple[np.ndarray, np.ndarray] | None = None,
+) -> UKSResult:
+    """Run open-shell density-fitted molecular UKS SCF on prebuilt integrals.
+
+    Args:
+        integrals: Validated `RIIntegrals` container.
+        basis: Orbital `BasisSet` matching ``integrals.n_ao``.
+        grid: Read-only `MolecularGrid` used for XC integration.
+        spin: Spin excess ``n_alpha - n_beta >= 0``. Defaults to
+            ``integrals.n_electrons % 2``.
+        functional: Optional override for the functional name or
+            `FunctionalSpec`. Uses ``config.functional`` when omitted.
+        b_tensor_lr: Optional precomputed range-separated RI tensor
+            ``B_lr(omega)`` required when ``lr_exchange_beta != 0``.
+        config: Optional `UKSConfig`. Uses defaults when omitted.
+        initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
+            matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
+
+    Returns:
+        Frozen `UKSResult` containing converged energies, energy breakdown,
+        spin diagnostics, alpha and beta orbitals, densities, Fock and XC
+        matrices, and provenance.
+
+    Raises:
+        ValueError: If spin parity, orbital counts, overlap PSD check, or
+            inputs are invalid.
+        RuntimeError: If an explicit Metal backend is requested on an
+            unsupported host.
+    """
+
+    cfg = UKSConfig() if config is None else config
+    if not isinstance(cfg, UKSConfig):
+        msg = f"config must be a UKSConfig instance, got {type(cfg).__name__}"
+        raise ValueError(msg)
+    if not isinstance(integrals, RIIntegrals):
+        msg = f"integrals must be an RIIntegrals instance, got {type(integrals).__name__}"
+        raise ValueError(msg)
+    if not isinstance(basis, BasisSet):
+        msg = f"basis must be a BasisSet instance, got {type(basis).__name__}"
+        raise ValueError(msg)
+    if not isinstance(grid, MolecularGrid):
+        msg = f"grid must be a MolecularGrid instance, got {type(grid).__name__}"
+        raise ValueError(msg)
+    if basis.n_ao != integrals.n_ao:
+        msg = f"basis.n_ao ({basis.n_ao}) does not match integrals.n_ao ({integrals.n_ao})"
+        raise ValueError(msg)
+    if initial_density is not None and cfg.mix_homo_lumo:
+        msg = "mix_homo_lumo=True cannot be combined with explicit initial_density"
+        raise ValueError(msg)
+
+    resolved_spin = (
+        integrals.n_electrons % 2 if spin is None else _require_nonneg_int(spin, "spin")
+    )
+    n_elec = integrals.n_electrons
+    if resolved_spin > n_elec:
+        msg = f"spin ({resolved_spin}) cannot exceed n_electrons ({n_elec})"
+        raise ValueError(msg)
+    if (n_elec - resolved_spin) % 2 != 0:
+        msg = f"n_electrons ({n_elec}) and spin ({resolved_spin}) have inconsistent parity"
+        raise ValueError(msg)
+    n_alpha = (n_elec + resolved_spin) // 2
+    n_beta = (n_elec - resolved_spin) // 2
+    n_ao = integrals.n_ao
+    n_aux = integrals.n_aux
+
+    spec = resolve_functional(cfg.functional if functional is None else functional)
+    b_lr = _validate_b_tensor_lr(b_tensor_lr, spec, n_ao)
+
+    overlap = np.ascontiguousarray(0.5 * (integrals.overlap + integrals.overlap.T))
+    s_evals, s_evecs = scipy.linalg.eigh(overlap, check_finite=False)
+    if (
+        not np.all(np.isfinite(s_evals))
+        or float(s_evals[0]) < -_SYMMETRY_TOL
+        or float(s_evals[-1]) <= 0.0
+    ):
+        msg = (
+            "overlap must be positive semidefinite with positive maximum eigenvalue, "
+            f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
+        )
+        raise ValueError(msg)
+    keep = s_evals > cfg.lindep_ao
+    n_mo = int(np.sum(keep))
+    if n_mo < n_alpha:
+        msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
+        raise ValueError(msg)
+
+    need_full_k = spec.hf_exchange_alpha != 0.0
+    need_lr_k = spec.lr_exchange_beta != 0.0 and b_lr is not None and b_lr.shape[0] > 0
+    uhf_plan_cfg = UHFConfig(
+        max_iterations=cfg.max_iterations,
+        energy_tol=cfg.energy_tol,
+        density_tol=cfg.density_tol,
+        grad_tol=cfg.grad_tol,
+        diis_space=cfg.diis_space,
+        diis_start=cfg.diis_start,
+        damping=cfg.damping,
+        level_shift=cfg.level_shift,
+        lindep_ao=cfg.lindep_ao,
+        mix_homo_lumo=cfg.mix_homo_lumo,
+        backend=cfg.backend,
+        ozaki_workspace_bytes=cfg.ozaki_workspace_bytes,
+        ozaki_target_prefix=cfg.ozaki_target_prefix,
+        ozaki_min_dim=cfg.ozaki_min_dim,
+        ozaki_min_ops=cfg.ozaki_min_ops,
+    )
+    automatic = cfg.backend == "auto"
+    if not need_full_k and cfg.backend == "auto":
+        resolved_backend: KSResolvedBackend = "cpu"
+        p_blk_a, p_blk_b = n_aux, n_aux
+    elif not need_full_k and cfg.backend == "mlx_fp32":
+        ensure_metal_fp32_available()
+        resolved_backend = "mlx_fp32"
+        p_blk_a, p_blk_b = n_aux, n_aux
+    else:
+        resolved_backend, (p_blk_a, p_blk_b) = plan_exchange(
+            uhf_plan_cfg,
+            n_ao,
+            n_aux,
+            (n_alpha, n_beta),
+            extra_factors=integrals.b_tensor_mp2,
+            has_initial_density=initial_density is not None,
+        )
+    uhf_exec_cfg = replace(uhf_plan_cfg, backend=resolved_backend)
+    resolved_grid_backend = resolve_grid_backend(cfg.grid_backend)
+
+    ortho = np.ascontiguousarray(
+        s_evecs[:, keep] * (1.0 / np.sqrt(s_evals[keep]))[None, :],
+        dtype=np.float64,
+    )
+    h_raw = integrals.kinetic + integrals.nuclear
+    h_core = np.ascontiguousarray(0.5 * (h_raw + h_raw.T), dtype=np.float64)
+    b_tensor = integrals.b_tensor
+    b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
+    e_nuc = integrals.nuclear_repulsion_energy
+
+    ao_cache = prepare_grid_ao_cache(basis, grid, deriv=1 if spec.is_gga else 0)
+
+    c_occ_a: np.ndarray | None
+    c_occ_b: np.ndarray | None
+    if initial_density is None:
+        c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
+            h_core,
+            overlap,
+            ortho,
+            n_alpha,
+            n_beta,
+            mix_homo_lumo=cfg.mix_homo_lumo,
+        )
+    else:
+        p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        c_occ_a = None
+        c_occ_b = None
+        s_x = overlap @ ortho
+        p_orth_a = s_x.T @ p_a @ s_x
+        p_orth_a = 0.5 * (p_orth_a + p_orth_a.T)
+        p_orth_b = s_x.T @ p_b @ s_x
+        p_orth_b = 0.5 * (p_orth_b + p_orth_b.T)
+
+    diis = _JointUHFDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None
+    gemm_infos: list[GemmInfo] = []
+    prev_e_tot: float | None = None
+    prev_p_a: np.ndarray | None = None
+    prev_p_b: np.ndarray | None = None
+    prev_f_a: np.ndarray | None = None
+    prev_f_b: np.ndarray | None = None
+    converged = False
+    iterations = 0
+    max_err = float("inf")
+    f_a = h_core
+    f_b = h_core
+    v_xc_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+    v_xc_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+    e_1e = 0.0
+    e_j = 0.0
+    e_x_hf = 0.0
+    e_xc = 0.0
+    e_elec = 0.0
+    e_tot = e_nuc
+    n_elec_int = 0.0
+
+    allocator_ctx = bounded_qc_allocator() if resolved_backend != "cpu" else nullcontext()
+    stream_ctx = mx.stream(mx.gpu) if resolved_backend == "mlx_fp32" else nullcontext()
+    with allocator_ctx, stream_ctx:
+        fp32_jk = _MetalFP32KSJKBuilder(b_tensor) if resolved_backend == "mlx_fp32" else None
+        try:
+            for it in range(1, cfg.max_iterations + 1):
+                iterations = it
+                p_tot = p_a + p_b
+                if resolved_backend == "mlx_fp32":
+                    assert fp32_jk is not None
+                    coulomb, k_a, k_b, step_infos = fp32_jk.build_uks_jk(
+                        p_tot,
+                        p_a,
+                        p_b,
+                        c_occ_a,
+                        c_occ_b,
+                        need_k=need_full_k,
+                    )
+                    gemm_infos.extend(step_infos)
+                else:
+                    v_aux = b_flat @ p_tot.ravel()
+                    coulomb = (v_aux @ b_flat).reshape(n_ao, n_ao)
+                    coulomb = 0.5 * (coulomb + coulomb.T)
+                    if need_full_k:
+                        if resolved_backend == "ozaki":
+                            if c_occ_a is not None:
+                                k_a, infos_a = _build_spin_exchange_from_mo_ozaki(
+                                    b_tensor,
+                                    c_occ_a,
+                                    p_blk=p_blk_a,
+                                    config=uhf_exec_cfg,
+                                )
+                            else:
+                                k_a, infos_a = _build_spin_exchange_from_density_ozaki(
+                                    b_tensor,
+                                    p_a,
+                                    config=uhf_exec_cfg,
+                                )
+                            gemm_infos.extend(infos_a)
+                            if c_occ_b is not None:
+                                k_b, infos_b = _build_spin_exchange_from_mo_ozaki(
+                                    b_tensor,
+                                    c_occ_b,
+                                    p_blk=p_blk_b,
+                                    config=uhf_exec_cfg,
+                                )
+                            else:
+                                k_b, infos_b = _build_spin_exchange_from_density_ozaki(
+                                    b_tensor,
+                                    p_b,
+                                    config=uhf_exec_cfg,
+                                )
+                            gemm_infos.extend(infos_b)
+                        else:
+                            k_a = (
+                                _build_spin_exchange_from_mo(b_tensor, c_occ_a)
+                                if c_occ_a is not None
+                                else _build_spin_exchange_from_density(b_tensor, p_a)
+                            )
+                            k_b = (
+                                _build_spin_exchange_from_mo(b_tensor, c_occ_b)
+                                if c_occ_b is not None
+                                else _build_spin_exchange_from_density(b_tensor, p_b)
+                            )
+                    else:
+                        k_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+                        k_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+
+                if need_lr_k:
+                    assert b_lr is not None
+                    k_lr_a = (
+                        _build_lr_exchange_from_mo(b_lr, c_occ_a)
+                        if c_occ_a is not None
+                        else build_lr_exchange_matrix(b_lr, p_a)
+                    )
+                    k_lr_b = (
+                        _build_lr_exchange_from_mo(b_lr, c_occ_b)
+                        if c_occ_b is not None
+                        else build_lr_exchange_matrix(b_lr, p_b)
+                    )
+                else:
+                    k_lr_a = np.zeros((n_ao, n_ao), dtype=np.float64)
+                    k_lr_b = np.zeros((n_ao, n_ao), dtype=np.float64)
+
+                e_xc, v_xc_a, v_xc_b, n_elec_int = build_vxc_matrix_uks(
+                    basis,
+                    grid,
+                    p_a,
+                    p_b,
+                    spec,
+                    ao_cache=ao_cache,
+                    grid_backend=resolved_grid_backend,
+                    density_floor=cfg.density_floor,
+                )
+
+                k_eff_a = spec.hf_exchange_alpha * k_a + spec.lr_exchange_beta * k_lr_a
+                k_eff_b = spec.hf_exchange_alpha * k_b + spec.lr_exchange_beta * k_lr_b
+
+                f_a = np.ascontiguousarray(h_core + coulomb - k_eff_a + v_xc_a, dtype=np.float64)
+                f_a = 0.5 * (f_a + f_a.T)
+                f_b = np.ascontiguousarray(h_core + coulomb - k_eff_b + v_xc_b, dtype=np.float64)
+                f_b = 0.5 * (f_b + f_b.T)
+
+                e_1e = float(np.sum(p_tot * h_core))
+                e_j = 0.5 * float(np.sum(p_tot * coulomb))
+                e_x_hf = -0.5 * (
+                    float(np.sum(p_a * k_eff_a)) + float(np.sum(p_b * k_eff_b))
+                )
+                e_elec = e_1e + e_j + e_x_hf + e_xc
+                e_tot = e_elec + e_nuc
+
+                if not (
+                    np.all(np.isfinite(f_a))
+                    and np.all(np.isfinite(f_b))
+                    and math.isfinite(e_tot)
+                ):
+                    msg = f"RI-UKS Fock matrix or energy diverged at iteration {it}"
+                    raise ValueError(msg)
+
+                if c_occ_a is not None:
+                    f_orth_a = ortho.T @ f_a @ ortho
+                    f_orth_a = 0.5 * (f_orth_a + f_orth_a.T)
+                    err_a = f_orth_a @ p_orth_a - p_orth_a @ f_orth_a
+                else:
+                    comm_a = f_a @ p_a @ overlap - overlap @ p_a @ f_a
+                    err_a = ortho.T @ comm_a @ ortho
+                if c_occ_b is not None:
+                    f_orth_b = ortho.T @ f_b @ ortho
+                    f_orth_b = 0.5 * (f_orth_b + f_orth_b.T)
+                    err_b = f_orth_b @ p_orth_b - p_orth_b @ f_orth_b
+                else:
+                    comm_b = f_b @ p_b @ overlap - overlap @ p_b @ f_b
+                    err_b = ortho.T @ comm_b @ ortho
+                max_err = max(float(np.max(np.abs(err_a))), float(np.max(np.abs(err_b))))
+                if not math.isfinite(max_err):
+                    msg = f"RI-UKS orbital gradient diverged at iteration {it}"
+                    raise ValueError(msg)
+
+                if (
+                    it >= 2
+                    and prev_e_tot is not None
+                    and prev_p_a is not None
+                    and prev_p_b is not None
+                ):
+                    delta_e = abs(e_tot - prev_e_tot)
+                    rms_d = max(
+                        float(np.linalg.norm(p_a - prev_p_a)) / n_ao,
+                        float(np.linalg.norm(p_b - prev_p_b)) / n_ao,
+                    )
+                    if (
+                        delta_e <= cfg.energy_tol
+                        and rms_d <= cfg.density_tol
+                        and max_err <= cfg.grad_tol
+                    ):
+                        if cfg.level_shift > 0.0:
+                            _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                                f_a, ortho, n_alpha
+                            )
+                            _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                                f_b, ortho, n_beta
+                            )
+                            rms_unsh = max(
+                                float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                                float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+                            )
+                            if rms_unsh <= cfg.density_tol:
+                                converged = True
+                                break
+                            if it == cfg.max_iterations:
+                                break
+                            if diis is not None:
+                                diis = _JointUHFDIIS(max_space=cfg.diis_space)
+                            prev_p_a = p_a
+                            prev_p_b = p_b
+                            prev_f_a = f_a
+                            prev_f_b = f_b
+                            prev_e_tot = e_tot
+                            p_a = p_a_u
+                            p_b = p_b_u
+                            c_occ_a = c_a_u
+                            c_occ_b = c_b_u
+                            p_orth_a = p_orth_a_u
+                            p_orth_b = p_orth_b_u
+                            continue
+                        converged = True
+                        break
+
+                if it == cfg.max_iterations and it > 1:
+                    break
+
+                if diis is not None and it >= cfg.diis_start:
+                    f_step_a, f_step_b = diis.update(f_a, f_b, err_a, err_b)
+                else:
+                    f_step_a, f_step_b = f_a, f_b
+
+                if cfg.damping > 0.0 and prev_f_a is not None and prev_f_b is not None:
+                    f_step_a = (1.0 - cfg.damping) * f_step_a + cfg.damping * prev_f_a
+                    f_step_b = (1.0 - cfg.damping) * f_step_b + cfg.damping * prev_f_b
+                    f_step_a = 0.5 * (f_step_a + f_step_a.T)
+                    f_step_b = 0.5 * (f_step_b + f_step_b.T)
+
+                _, _, c_occ_a_next, p_a_next, p_orth_a_next, _ = _diagonalize_spin_fock(
+                    f_step_a,
+                    ortho,
+                    n_alpha,
+                    level_shift=cfg.level_shift,
+                    prev_p_orth=p_orth_a,
+                )
+                _, _, c_occ_b_next, p_b_next, p_orth_b_next, _ = _diagonalize_spin_fock(
+                    f_step_b,
+                    ortho,
+                    n_beta,
+                    level_shift=cfg.level_shift,
+                    prev_p_orth=p_orth_b,
+                )
+
+                if it == 1 and max_err <= cfg.grad_tol:
+                    if cfg.level_shift > 0.0:
+                        _, _, c_a_u, p_a_u, p_orth_a_u, _ = _diagonalize_spin_fock(
+                            f_a, ortho, n_alpha
+                        )
+                        _, _, c_b_u, p_b_u, p_orth_b_u, _ = _diagonalize_spin_fock(
+                            f_b, ortho, n_beta
+                        )
+                    else:
+                        c_a_u, p_a_u, p_orth_a_u = c_occ_a_next, p_a_next, p_orth_a_next
+                        c_b_u, p_b_u, p_orth_b_u = c_occ_b_next, p_b_next, p_orth_b_next
+
+                    rms_d1 = max(
+                        float(np.linalg.norm(p_a_u - p_a)) / n_ao,
+                        float(np.linalg.norm(p_b_u - p_b)) / n_ao,
+                    )
+                    de1 = abs(
+                        float(np.sum((p_a_u - p_a) * f_a)) + float(np.sum((p_b_u - p_b) * f_b))
+                    )
+                    tr_err = max(
+                        abs(float(np.sum(p_a * overlap)) - float(n_alpha)),
+                        abs(float(np.sum(p_b * overlap)) - float(n_beta)),
+                    )
+                    if (
+                        rms_d1 <= cfg.density_tol
+                        and de1 <= cfg.energy_tol
+                        and tr_err <= cfg.density_tol
+                    ):
+                        converged = True
+                        break
+                    if cfg.level_shift > 0.0 and rms_d1 > cfg.density_tol:
+                        c_occ_a_next, p_a_next, p_orth_a_next = c_a_u, p_a_u, p_orth_a_u
+                        c_occ_b_next, p_b_next, p_orth_b_next = c_b_u, p_b_u, p_orth_b_u
+                        if diis is not None:
+                            diis = _JointUHFDIIS(max_space=cfg.diis_space)
+
+                if it == cfg.max_iterations:
+                    break
+
+                prev_p_a = p_a
+                prev_p_b = p_b
+                prev_f_a = f_a
+                prev_f_b = f_b
+                prev_e_tot = e_tot
+                p_a = p_a_next
+                p_b = p_b_next
+                c_occ_a = c_occ_a_next
+                c_occ_b = c_occ_b_next
+                p_orth_a = p_orth_a_next
+                p_orth_b = p_orth_b_next
+        finally:
+            if fp32_jk is not None:
+                fp32_jk.close()
+
+    eps_a, c_a, _, p_a_f, _, c_orth_occ_a_f = _diagonalize_spin_fock(f_a, ortho, n_alpha)
+    eps_b, c_b, _, p_b_f, _, c_orth_occ_b_f = _diagonalize_spin_fock(f_b, ortho, n_beta)
+    s_squared, spin_contamination, multiplicity = _compute_spin_diagnostics(
+        c_orth_occ_a_f,
+        c_orth_occ_b_f,
+        n_alpha,
+        n_beta,
+    )
+    prov = _extract_provenance(integrals)
+    return UKSResult(
+        converged=converged,
+        iterations=iterations,
+        total_energy=e_tot,
+        electronic_energy=e_elec,
+        nuclear_repulsion_energy=e_nuc,
+        one_electron_energy=e_1e,
+        coulomb_energy=e_j,
+        exact_exchange_energy=e_x_hf,
+        xc_energy=e_xc,
+        integrated_electrons=n_elec_int,
+        functional=spec.name,
+        grid_level=grid.level,
+        grid_points=grid.n_grid,
+        mo_energies_alpha=eps_a,
+        mo_energies_beta=eps_b,
+        mo_coefficients_alpha=c_a,
+        mo_coefficients_beta=c_b,
+        density_matrix_alpha=p_a_f,
+        density_matrix_beta=p_b_f,
+        overlap_matrix=overlap,
+        fock_matrix_alpha=f_a,
+        fock_matrix_beta=f_b,
+        vxc_matrix_alpha=v_xc_a,
+        vxc_matrix_beta=v_xc_b,
+        n_alpha=n_alpha,
+        n_beta=n_beta,
+        n_mo=n_mo,
+        spin=resolved_spin,
+        s_squared=s_squared,
+        spin_contamination=spin_contamination,
+        multiplicity=multiplicity,
+        backend_used="cpu" if automatic and not gemm_infos else resolved_backend,
+        grid_backend_used=resolved_grid_backend,
+        gemm_info=tuple(gemm_infos),
+        max_diis_error=max_err,
+        geometry_fingerprint=prov.geometry_fingerprint,
+        basis_fingerprint=prov.basis_fingerprint,
+        aux_basis_fingerprint=prov.aux_basis_fingerprint,
+        geometry_basis_fingerprint=prov.geometry_basis_fingerprint,
+        electronic_embedding_fingerprint=prov.electronic_embedding_fingerprint,
+        core_hamiltonian_fingerprint=prov.core_hamiltonian_fingerprint,
+        eri_schwarz_tol=prov.eri_schwarz_tol,
+    )
+
+
+def run_ri_uks(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    *,
+    functional: str | FunctionalSpec | None = None,
+    aux_basis: str | BasisSet | None = None,
+    grid: MolecularGrid | None = None,
+    grid_level: GridLevel | None = None,
+    config: UKSConfig | None = None,
+    point_charges: PointChargeField | None = None,
+    spherical: bool | None = None,
+    lindep: float = 1e-12,
+    pair_screen_tol: float = 1e-15,
+    schwarz_tol: float = 1e-12,
+    eri_precision: Literal["fp64", "fp32"] = "fp64",
+    eri_backend: Literal["auto", "cpu", "metal"] = "auto",
+    initial_density_alpha: np.ndarray | None = None,
+    initial_density_beta: np.ndarray | None = None,
+) -> UKSResult:
+    """Build RI integrals, molecular grid, and run open-shell RI-UKS SCF.
+
+    Supports semilocal (`LDA`, `PBE`, `BLYP`), global hybrid (`PBE0`, `B3LYP`),
+    and range-separated hybrid (`CAM-B3LYP`) functionals with optional QM/MM
+    electrostatic embedding via `PointChargeField`.
+
+    Args:
+        system: Target `MolecularSystem` in Bohr with any valid ``spin >= 0``.
+        basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
+        functional: Optional functional name or `FunctionalSpec` overriding
+            ``config.functional``.
+        aux_basis: Optional SCF auxiliary basis name or `BasisSet`. Defaults to
+            the bundled ``jkfit`` pairing for ``basis``.
+        grid: Optional pre-built `MolecularGrid`. Built automatically at
+            ``grid_level`` when omitted.
+        grid_level: Optional quadrature grid level overriding
+            ``config.grid_level`` when ``grid`` is omitted.
+        config: Optional `UKSConfig`. Uses defaults when omitted.
+        point_charges: Optional classical `PointChargeField` for QM/MM
+            electrostatic embedding.
+        spherical: Optional spherical/Cartesian override when ``basis`` is a
+            basis name string.
+        lindep: Eigenvalue threshold for two-center RI metric factorization.
+            Defaults to ``1e-12``.
+        pair_screen_tol: Primitive-pair screening tolerance for three-center
+            integrals. Defaults to ``1e-15``.
+        schwarz_tol: Cauchy-Schwarz shell-triple screening threshold forwarded
+            to `build_ri_integrals`. Defaults to ``1e-12``.
+        eri_precision: Three-center ERI evaluation precision, ``"fp64"`` or
+            ``"fp32"``. Defaults to ``"fp64"``.
+        eri_backend: Execution backend for three-center ERIs and point-charge
+            embedding integrals, ``"auto"``, ``"cpu"``, or ``"metal"``.
+            Defaults to ``"auto"``.
+        initial_density_alpha: Optional symmetric ``(n_ao, n_ao)`` initial
+            alpha density matrix. Must be paired with ``initial_density_beta``.
+        initial_density_beta: Optional symmetric ``(n_ao, n_ao)`` initial beta
+            density matrix. Must be paired with ``initial_density_alpha``.
+
+    Returns:
+        Frozen `UKSResult` with converged energies, spin diagnostics, orbitals,
+        potentials, and provenance metadata.
+
+    Raises:
+        ValueError: If only one of ``initial_density_alpha`` and
+            ``initial_density_beta`` is provided, or if any input is invalid.
+        RuntimeError: If an explicit GPU backend is requested on an unsupported
+            host.
+    """
+
+    cfg = UKSConfig() if config is None else config
+    if not isinstance(cfg, UKSConfig):
+        msg = f"config must be a UKSConfig instance, got {type(cfg).__name__}"
+        raise ValueError(msg)
+    if not isinstance(system, MolecularSystem):
+        msg = f"system must be a MolecularSystem, got {type(system).__name__}"
+        raise ValueError(msg)
+    if (initial_density_alpha is None) != (initial_density_beta is None):
+        msg = "initial_density_alpha and initial_density_beta must both be provided or both be None"
+        raise ValueError(msg)
+    init_pair = (
+        None
+        if initial_density_alpha is None or initial_density_beta is None
+        else (initial_density_alpha, initial_density_beta)
+    )
+
+    if grid is not None and grid_level is not None:
+        msg = "pass either grid or grid_level, not both"
+        raise ValueError(msg)
+    spec = resolve_functional(cfg.functional if functional is None else functional)
+    orb_basis, scf_aux = _resolve_bases_for_driver(system, basis, aux_basis, spherical)
+    mol_grid = (
+        build_molecular_grid(system, level=cfg.grid_level if grid_level is None else grid_level)
+        if grid is None
+        else grid
+    )
+    integrals = build_ri_integrals(
+        system,
+        orb_basis,
+        aux_basis=scf_aux,
+        lindep=lindep,
+        pair_screen_tol=pair_screen_tol,
+        schwarz_tol=schwarz_tol,
+        eri_precision=eri_precision,
+        eri_backend=eri_backend,
+        point_charges=point_charges,
+    )
+    b_lr: np.ndarray | None = None
+    if spec.lr_exchange_beta != 0.0:
+        b_lr = build_ri_b_lr_tensor(
+            orb_basis,
+            scf_aux,
+            spec.range_sep_omega_bohr_inv,
+            lindep=lindep,
+            pair_screen_tol=pair_screen_tol,
+        )
+    return run_uks(
+        integrals,
+        orb_basis,
+        mol_grid,
+        spin=system.spin,
+        functional=spec,
+        b_tensor_lr=b_lr,
+        config=cfg,
+        initial_density=init_pair,
+    )
