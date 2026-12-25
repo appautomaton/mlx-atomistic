@@ -66,8 +66,11 @@ from mlx_atomistic.qc.excited import (
 )
 from mlx_atomistic.qc.excited_grad import (
     _EXCITED_STATE_DEGENERACY_TOL,
+    _FP32_CLOSEROOT_REFINEMENT_GAP_HA,
     _freeze_mm_grad_array,
     _freeze_vec3,
+    _min_adjacent_gap,
+    _min_root_gap,
     _prepare_reference_amplitudes,
 )
 from mlx_atomistic.qc.grad import (
@@ -2019,7 +2022,42 @@ def _resolve_tda_gradient_model(
     return spec, mol_grid, density_floor, is_scf_grid
 
 
+class _NeedsTDAFloat64Integrals(Exception):
+    """Internal signal that close RI-TDA roots need float64 integrals."""
+
+    def __init__(self, orbital_frame: _ReferenceOrbitalFrame) -> None:
+        super().__init__()
+        self.orbital_frame = orbital_frame
+
+
 def _run_ri_tda_gradient_core(
+    system: MolecularSystem,
+    basis: str | BasisSet,
+    **options: Any,
+) -> tuple[
+    RITDAGradientResult,
+    np.ndarray,
+    RKSResult,
+    BasisSet,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+]:
+    """Run the RI-TDA gradient, and again on float64 integrals if close roots need them."""
+
+    try:
+        return _run_ri_tda_gradient_once(system, basis, **options)
+    except _NeedsTDAFloat64Integrals as exc:
+        first_frame = exc.orbital_frame
+    # New integrals give new orbitals, which can differ in sign or rotate within a near-degenerate
+    # pair. Reference amplitudes without a frame of their own belong to the first orbitals.
+    options = {**options, "eri_precision": "fp64"}
+    if options.get("reference_orbital_frame") is None:
+        options["reference_orbital_frame"] = first_frame
+    return _run_ri_tda_gradient_once(system, basis, **options)
+
+
+def _run_ri_tda_gradient_once(
     system: MolecularSystem,
     basis: str | BasisSet,
     *,
@@ -2382,7 +2420,7 @@ def _run_ri_tda_gradient_core(
             is_fp32="mlx_fp32" in (rks.backend_used, rks.grid_backend_used),
         )
         if not is_scf_grid:
-            warnings.warn(_other_grid_message("rks_result"), RuntimeWarning, stacklevel=3)
+            warnings.warn(_other_grid_message("rks_result"), RuntimeWarning, stacklevel=4)
 
     eps_frz = eps_mo[:n_frz]
     eps_occ = eps_mo[:n_occ]
@@ -2418,6 +2456,8 @@ def _run_ri_tda_gradient_core(
             spin_state=spin_norm,
         )
 
+    root_backends = (resolved_backend, resolved_grid_backend)
+
     def _solve_roots(n_requested: int) -> TDDFTResult:
         solved = run_ri_tda(
             rks,
@@ -2432,8 +2472,8 @@ def _run_ri_tda_gradient_core(
             n_frozen=n_frz,
             tol=tda_tol_val,
             max_iter=tda_max_it,
-            backend=resolved_backend,
-            grid_backend=resolved_grid_backend,
+            backend=root_backends[0],
+            grid_backend=root_backends[1],
             functional=spec,
             ao_cache=ao_cache,
             density_floor=eff_rks_cfg.density_floor,
@@ -2445,6 +2485,27 @@ def _run_ri_tda_gradient_core(
             )
             raise ValueError(msg)
         return solved
+
+    is_fp32_eri = ints_work.eri_precision == "fp32"
+    is_fp32_scf = rks.backend_used == "mlx_fp32" or (
+        spec.has_dft_xc and rks.grid_backend_used == "mlx_fp32"
+    )
+
+    def _refine_roots(n_requested: int) -> TDDFTResult:
+        # A float64 solve cannot remove rounding that the integrals or orbitals already hold.
+        nonlocal root_backends
+        is_own_choice = integrals is None and rks_result is None and eri_prec_opt is None
+        if is_fp32_eri and not is_fp32_scf and is_own_choice:
+            raise _NeedsTDAFloat64Integrals((orb_basis, c_act, c_vir))
+        if is_fp32_eri or is_fp32_scf:
+            msg = (
+                "RI-TDA roots within 1e-3 Ha need float64 integrals and Kohn-Sham orbitals. "
+                "Pass eri_precision='fp64', do not supply FP32 integrals or an FP32 rks_result, "
+                "and use backend='cpu' and grid_backend='cpu' in rks_config"
+            )
+            raise ValueError(msg)
+        root_backends = ("cpu", "cpu")
+        return _solve_roots(n_requested)
 
     if tda_result is None:
         n_min_check = min(n_tda_dim, state_idx + 1)
@@ -2496,9 +2557,7 @@ def _run_ri_tda_gradient_core(
             raise ValueError(msg)
         tda = tda_result
 
-    tracking_res: StateTrackingResult | None = None
     ref_amps_match: np.ndarray | None = None
-    phase_sign = 1.0
     if ref_amps_3d is not None:
         if reference_orbital_frame is not None:
             ref_basis, ref_c_act, ref_c_vir = reference_orbital_frame
@@ -2513,22 +2572,66 @@ def _run_ri_tda_gradient_core(
             )
         else:
             ref_amps_match = ref_amps_3d
-        tracking_res = match_excited_states(
+
+    def _select_root(solved: TDDFTResult) -> tuple[StateTrackingResult | None, int, float]:
+        if ref_amps_match is None:
+            return None, state_idx - 1, 1.0
+        tracked = match_excited_states(
             ref_amps_match,
-            tda.amplitudes,
-            target_energies_ev=tda.excitation_energies_ev,
+            solved.amplitudes,
+            target_energies_ev=solved.excitation_energies_ev,
             min_overlap=track_min_ovlp,
         )
-        root0, phase_sign = resolve_tracked_root(
+        selected, sign = resolve_tracked_root(
             ref_root0,
-            tracking_res,
+            tracked,
             min_overlap=track_min_ovlp,
             allow_ambiguous=allow_ambig_match,
         )
-        selected_state_idx = root0 + 1
+        return tracked, selected, sign
+
+    # FP32 rounding of size r rotates two roots into each other by about r / gap, and the force
+    # error follows that angle. A fresh solve with a close root is therefore repeated in float64.
+    can_refine = tda_result is None and (
+        is_fp32_eri or is_fp32_scf or "mlx_fp32" in (tda.backend_used, tda.grid_backend_used)
+    )
+    n_refine = 0
+    probe_energies: np.ndarray | None = None
+    try:
+        tracking_res, root0, phase_sign = _select_root(tda)
+    except StateTrackingError:
+        # The rotation can also hide the tracked state.
+        if not (
+            can_refine
+            and _min_adjacent_gap(tda.excitation_energies) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+        ):
+            raise
+        n_refine = tda.excitation_energies.shape[0]
     else:
-        root0 = state_idx - 1
-        selected_state_idx = state_idx
+        if can_refine:
+            energies = tda.excitation_energies
+            omega = float(energies[root0])
+            n_needed = min(n_tda_dim, root0 + 2)
+            if (
+                _min_root_gap(energies, root0) > _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+                and energies.shape[0] < n_needed
+            ):
+                energies = probe_energies = _solve_roots(n_needed).excitation_energies
+            if (
+                _min_root_gap(energies, root0, omega_ref=omega)
+                <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+            ):
+                n_refine = max(tda.excitation_energies.shape[0], n_needed)
+    if n_refine > 0:
+        tda = _refine_roots(n_refine)
+        probe_energies = None
+        tracking_res, root0, phase_sign = _select_root(tda)
+    selected_state_idx = root0 + 1
+
+    def _solve_check_energies(n_needed: int) -> np.ndarray:
+        if probe_energies is not None:
+            return probe_energies
+        return _solve_roots(n_needed).excitation_energies
 
     omega = float(tda.excitation_energies[root0])
     validate_nondegenerate_root(
@@ -2538,11 +2641,7 @@ def _run_ri_tda_gradient_core(
         "RI-TDA",
         "tda_result",
         tol=_EXCITED_STATE_DEGENERACY_TOL,
-        solve_energies=(
-            (lambda n_needed: _solve_roots(n_needed).excitation_energies)
-            if tda_result is None
-            else None
-        ),
+        solve_energies=_solve_check_energies if tda_result is None else None,
     )
 
     x_amp = np.ascontiguousarray(phase_sign * tda.amplitudes[root0], dtype=np.float64)
@@ -3139,10 +3238,14 @@ def run_ri_tda_gradient(
             ``"cpu"``, or ``"metal"``.
         backend: Execution backend selector for RI response contractions, one
             of ``"auto"``, ``"cpu"``, ``"mlx_fp32"``, or ``"metal"``. Defaults
-            to ``"auto"``.
+            to ``"auto"``. When a fresh FP32 solve finds another root within
+            ``1e-3`` Hartree of the target, the roots are solved again in
+            float64 on the CPU. FP32 integrals built here because of
+            ``eri_backend="metal"`` are then rebuilt in float64 too. The
+            remaining response keeps this backend, and the result reports it.
         grid_backend: Execution backend selector for XC grid contractions, one
             of ``"auto"``, ``"cpu"``, or ``"mlx_fp32"``. Defaults to
-            ``"auto"``.
+            ``"auto"``. Close roots are solved as described for ``backend``.
         reference_amplitudes: Optional reference TDA amplitudes (3D array,
             single-state 2D array, flattened 2D array, or `TDDFTResult`) for
             one-to-one overlap-based root selection in the current MO frame. A
@@ -3163,9 +3266,11 @@ def run_ri_tda_gradient(
     Raises:
         ValueError: If inputs are invalid, ``system`` is open-shell,
             ``state_index`` exceeds the TDA space, SCF or TDA fails to
-            converge, precomputed results are unconverged or mismatched, or the
+            converge, precomputed results are unconverged or mismatched, the
             target state is degenerate with an adjacent root within ``1e-6``
-            Hartree.
+            Hartree, or a freshly solved target has another root within ``1e-3``
+            Hartree while FP32 integrals or an FP32 Kohn-Sham reference were
+            requested or supplied.
         StateTrackingError: If ``reference_amplitudes`` is supplied and state
             tracking fails overlap or ambiguity checks.
         RuntimeError: If ``backend="metal"`` or ``eri_backend="metal"`` is
@@ -3317,7 +3422,8 @@ class TDAForceTerm:
                 ``"cpu"``, or ``"metal"``.
             backend: Execution backend selector for RI contractions, one of
                 ``"auto"``, ``"cpu"``, ``"mlx_fp32"``, or ``"metal"``. Defaults
-                to ``"auto"``.
+                to ``"auto"``. Close roots are solved again in float64 as
+                described in `run_ri_tda_gradient`.
             grid_backend: Execution backend selector for XC grid contractions,
                 one of ``"auto"``, ``"cpu"``, or ``"mlx_fp32"``. Defaults to
                 ``"auto"``.
