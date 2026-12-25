@@ -317,8 +317,15 @@ def test_xc_streaming_cache_parity_and_boundary_safety(
         assert np.all(np.isfinite(u_res.v_rho_a))
         assert np.all(np.isfinite(u_res.v_rho_b))
 
+    assert resolve_grid_backend("cpu") == "cpu"
     monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "cpu")
-    assert resolve_grid_backend("mlx_fp32") == "cpu"
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.metal, "is_available", lambda: False)
+        assert resolve_grid_backend("mlx_fp32") == "cpu"
+    with monkeypatch.context() as mp:
+        mp.setattr(mx.metal, "is_available", lambda: True)
+        mp.setattr(mx, "get_active_memory", lambda: 0)
+        assert resolve_grid_backend("mlx_fp32") == "mlx_fp32"
 
 
 def test_range_separated_ri_b_lr_limits_and_monotonicity() -> None:
@@ -677,6 +684,8 @@ def test_metal_fp32_grid_and_jk_parity_and_cache_restore() -> None:
         assert r_gpu.converged
         assert r_gpu.backend_used == "mlx_fp32"
         assert r_gpu.grid_backend_used == "mlx_fp32"
+        assert r_gpu.gemm_info and all(info.route == "gpu_fp32" for info in r_gpu.gemm_info)
+        assert all(info.peak_bytes > 0 for info in r_gpu.gemm_info)
         assert abs(r_gpu.total_energy - r_cpu.total_energy) < 5e-5
         assert abs(r_gpu.xc_energy - r_cpu.xc_energy) < 5e-5
     finally:

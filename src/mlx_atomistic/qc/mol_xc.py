@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -322,12 +321,17 @@ def resolve_functional(functional: str | FunctionalSpec) -> FunctionalSpec:
 def resolve_grid_backend(grid_backend: GridBackend) -> GridBackend:
     """Resolve the active grid contraction backend with clean CPU fallback.
 
+    An explicit ``"mlx_fp32"`` request selects Metal whenever
+    ``mx.metal.is_available()`` is ``True`` (ignoring
+    ``MLX_ATOMISTIC_DEVICE=cpu``), falling back to ``"cpu"`` only when Metal
+    is genuinely unavailable.
+
     Args:
         grid_backend: Requested grid backend, ``"cpu"`` or ``"mlx_fp32"``.
 
     Returns:
-        ``"mlx_fp32"`` when requested and an Apple Silicon Metal GPU is active,
-        or ``"cpu"`` otherwise.
+        ``"mlx_fp32"`` when requested and an Apple Silicon Metal GPU is
+        available, or ``"cpu"`` otherwise.
 
     Raises:
         ValueError: If ``grid_backend`` is neither ``"cpu"`` nor ``"mlx_fp32"``.
@@ -337,8 +341,6 @@ def resolve_grid_backend(grid_backend: GridBackend) -> GridBackend:
         msg = f"grid_backend must be 'cpu' or 'mlx_fp32', got {grid_backend!r}"
         raise ValueError(msg)
     if grid_backend == "cpu":
-        return "cpu"
-    if os.environ.get("MLX_ATOMISTIC_DEVICE", "").strip().lower() == "cpu":
         return "cpu"
     if not mx.metal.is_available():
         return "cpu"
@@ -1222,27 +1224,30 @@ def _chunk_density_and_grad_metal_fp32(
     *,
     is_gga: bool,
 ) -> tuple[np.ndarray, np.ndarray | None, mx.array, mx.array | None]:
-    if is_gga:
-        chi_gpu = mx.array(np.ascontiguousarray(ao_blk[0], dtype=np.float32), dtype=mx.float32)
-        dchi_gpu = mx.array(np.ascontiguousarray(ao_blk[1:4], dtype=np.float32), dtype=mx.float32)
+    with mx.stream(mx.gpu):
+        if is_gga:
+            chi_gpu = mx.array(np.ascontiguousarray(ao_blk[0], dtype=np.float32), dtype=mx.float32)
+            dchi_gpu = mx.array(
+                np.ascontiguousarray(ao_blk[1:4], dtype=np.float32), dtype=mx.float32
+            )
+            f_gpu = mx.matmul(chi_gpu, d_gpu)
+            rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
+            gx_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[0], axis=1)
+            gy_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[1], axis=1)
+            gz_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[2], axis=1)
+            grad_gpu = mx.stack([gx_gpu, gy_gpu, gz_gpu], axis=1)
+            mx.eval(rho_gpu, grad_gpu)
+            return (
+                np.asarray(rho_gpu, dtype=np.float64),
+                np.asarray(grad_gpu, dtype=np.float64),
+                chi_gpu,
+                dchi_gpu,
+            )
+        chi_gpu = mx.array(np.ascontiguousarray(ao_blk, dtype=np.float32), dtype=mx.float32)
         f_gpu = mx.matmul(chi_gpu, d_gpu)
         rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
-        gx_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[0], axis=1)
-        gy_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[1], axis=1)
-        gz_gpu = 2.0 * mx.sum(f_gpu * dchi_gpu[2], axis=1)
-        grad_gpu = mx.stack([gx_gpu, gy_gpu, gz_gpu], axis=1)
-        mx.eval(rho_gpu, grad_gpu)
-        return (
-            np.asarray(rho_gpu, dtype=np.float64),
-            np.asarray(grad_gpu, dtype=np.float64),
-            chi_gpu,
-            dchi_gpu,
-        )
-    chi_gpu = mx.array(np.ascontiguousarray(ao_blk, dtype=np.float32), dtype=mx.float32)
-    f_gpu = mx.matmul(chi_gpu, d_gpu)
-    rho_gpu = mx.sum(f_gpu * chi_gpu, axis=1)
-    mx.eval(rho_gpu)
-    return np.asarray(rho_gpu, dtype=np.float64), None, chi_gpu, None
+        mx.eval(rho_gpu)
+        return np.asarray(rho_gpu, dtype=np.float64), None, chi_gpu, None
 
 
 def _chunk_vxc_metal_fp32(
@@ -1254,20 +1259,21 @@ def _chunk_vxc_metal_fp32(
     *,
     is_gga: bool,
 ) -> np.ndarray:
-    a_gpu = mx.array(np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32))
-    w_gpu = a_gpu[:, None] * chi_gpu
-    if is_gga:
-        assert dchi_gpu is not None and grad_coeff is not None
-        b_gpu = mx.array(np.ascontiguousarray(grad_coeff, dtype=np.float32))
-        w_gpu = (
-            w_gpu
-            + b_gpu[:, 0:1] * dchi_gpu[0]
-            + b_gpu[:, 1:2] * dchi_gpu[1]
-            + b_gpu[:, 2:3] * dchi_gpu[2]
-        )
-    m_gpu = mx.matmul(mx.transpose(chi_gpu), w_gpu)
-    mx.eval(m_gpu)
-    return np.asarray(m_gpu, dtype=np.float64)
+    with mx.stream(mx.gpu):
+        a_gpu = mx.array(np.ascontiguousarray(0.5 * weights * v_rho, dtype=np.float32))
+        w_gpu = a_gpu[:, None] * chi_gpu
+        if is_gga:
+            assert dchi_gpu is not None and grad_coeff is not None
+            b_gpu = mx.array(np.ascontiguousarray(grad_coeff, dtype=np.float32))
+            w_gpu = (
+                w_gpu
+                + b_gpu[:, 0:1] * dchi_gpu[0]
+                + b_gpu[:, 1:2] * dchi_gpu[1]
+                + b_gpu[:, 2:3] * dchi_gpu[2]
+            )
+        m_gpu = mx.matmul(mx.transpose(chi_gpu), w_gpu)
+        mx.eval(m_gpu)
+        return np.asarray(m_gpu, dtype=np.float64)
 
 
 def build_vxc_matrix(

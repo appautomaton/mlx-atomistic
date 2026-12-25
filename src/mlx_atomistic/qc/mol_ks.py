@@ -686,8 +686,9 @@ class _MetalFP32KSJKBuilder:
         if b_fp32_bytes <= _KS_GPU_FP32_RESIDENT_CAP_BYTES:
             with np.errstate(over="ignore", invalid="ignore"):
                 arr = np.ascontiguousarray(b_tensor, dtype=np.float32)
-            self._b_gpu_full = mx.array(arr, dtype=mx.float32)
-            mx.eval(self._b_gpu_full)
+            with mx.stream(mx.gpu):
+                self._b_gpu_full = mx.array(arr, dtype=mx.float32)
+                mx.eval(self._b_gpu_full)
             self._b_full_bytes = int(arr.nbytes)
 
     def close(self) -> None:
@@ -703,20 +704,26 @@ class _MetalFP32KSJKBuilder:
             for p0 in range(0, self._n_aux, self._p_blk):
                 p1 = min(self._n_aux, p0 + self._p_blk)
                 slab_copy = copy_bytes if p0 == 0 else 0
-                yield p1 - p0, self._b_gpu_full[p0:p1], slab_copy, False
+                with mx.stream(mx.gpu):
+                    slab_view = self._b_gpu_full[p0:p1]
+                yield p1 - p0, slab_view, slab_copy, False
             return
         for p0 in range(0, self._n_aux, self._p_blk):
             p1 = min(self._n_aux, p0 + self._p_blk)
             bp = p1 - p0
             with np.errstate(over="ignore", invalid="ignore"):
                 arr = np.ascontiguousarray(self._b_tensor[p0:p1], dtype=np.float32)
-            yield bp, mx.array(arr, dtype=mx.float32), int(arr.nbytes), True
+            with mx.stream(mx.gpu):
+                slab_gpu = mx.array(arr, dtype=mx.float32)
+            yield bp, slab_gpu, int(arr.nbytes), True
 
     @staticmethod
     def _upload_f32(arr: np.ndarray) -> tuple[mx.array, int]:
         with np.errstate(over="ignore", invalid="ignore"):
             raw = np.ascontiguousarray(arr, dtype=np.float32)
-        return mx.array(raw, dtype=mx.float32), int(raw.nbytes)
+        with mx.stream(mx.gpu):
+            gpu_arr = mx.array(raw, dtype=mx.float32)
+        return gpu_arr, int(raw.nbytes)
 
     @staticmethod
     def _upload_df(arr: np.ndarray) -> tuple[mx.array, int]:
@@ -728,7 +735,9 @@ class _MetalFP32KSJKBuilder:
                 np.stack([hi, lo], axis=-1).reshape(-1),
                 dtype=np.float32,
             )
-        return mx.array(packed, dtype=mx.float32), int(packed.nbytes)
+        with mx.stream(mx.gpu):
+            gpu_arr = mx.array(packed, dtype=mx.float32)
+        return gpu_arr, int(packed.nbytes)
 
     def build_rks_jk(
         self,
@@ -742,75 +751,76 @@ class _MetalFP32KSJKBuilder:
         k_half = np.zeros((n_ao, n_ao), dtype=np.float64)
         infos: list[GemmInfo] = []
 
-        d_df, copy_in = self._upload_df(density)
-        c_gpu: mx.array | None = None
-        d_gpu: mx.array | None = None
-        n_occ = 0 if c_occ is None else int(c_occ.shape[1])
-        if need_k:
-            if c_occ is not None and n_occ > 0:
-                c_gpu, c_bytes = self._upload_f32(c_occ)
-                copy_in += c_bytes
-            elif c_occ is None and bool(np.any(density)):
-                d_gpu, d_bytes = self._upload_f32(density)
-                copy_in += d_bytes
-
-        first_slab = True
-        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
-            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
-            j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, d_df, n_ao)
-            coulomb += j_blk
-            slab_peak = j_peak
-            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
-            first_slab = False
-            del b_flat_gpu
-
+        with mx.stream(mx.gpu):
+            d_df, copy_in = self._upload_df(density)
+            c_gpu: mx.array | None = None
+            d_gpu: mx.array | None = None
+            n_occ = 0 if c_occ is None else int(c_occ.shape[1])
             if need_k:
-                b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
-                if c_gpu is not None:
-                    l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, c_gpu), (bp, n_ao, n_occ))
-                    l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_occ))
-                    k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
-                    k_half += k_blk
-                    slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
-                    slab_copy += k_out
-                    del l_pui, l_2d
-                elif d_gpu is not None:
-                    b_mat_dens = mx.reshape(
-                        mx.transpose(b_blk_gpu, (1, 0, 2)),
-                        (n_ao, bp * n_ao),
-                    )
-                    w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, d_gpu), (bp, n_ao, n_ao))
-                    w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
-                    k_full_blk = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
-                    mx.eval(k_full_blk)
-                    k_half += 0.5 * np.asarray(k_full_blk, dtype=np.float64)
-                    slab_peak = max(
-                        slab_peak,
-                        int(
-                            b_blk_gpu.nbytes
-                            + b_mat_dens.nbytes
-                            + w_3d.nbytes
-                            + w_mat.nbytes
-                            + k_full_blk.nbytes
-                        ),
-                    )
-                    slab_copy += int(k_full_blk.nbytes)
-                    del b_mat_dens, w_3d, w_mat, k_full_blk
-                del b_2d
+                if c_occ is not None and n_occ > 0:
+                    c_gpu, c_bytes = self._upload_f32(c_occ)
+                    copy_in += c_bytes
+                elif c_occ is None and bool(np.any(density)):
+                    d_gpu, d_bytes = self._upload_f32(density)
+                    copy_in += d_bytes
 
-            if owns_slab:
-                del b_blk_gpu
-            infos.append(
-                GemmInfo(
-                    "gpu_fp32",
-                    "mlx_fp32 metal",
-                    tiles=1,
-                    peak_bytes=slab_peak,
-                    copy_bytes=slab_copy,
+            first_slab = True
+            for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+                b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+                j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, d_df, n_ao)
+                coulomb += j_blk
+                slab_peak = j_peak
+                slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+                first_slab = False
+                del b_flat_gpu
+
+                if need_k:
+                    b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+                    if c_gpu is not None:
+                        l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, c_gpu), (bp, n_ao, n_occ))
+                        l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_occ))
+                        k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                        k_half += k_blk
+                        slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
+                        slab_copy += k_out
+                        del l_pui, l_2d
+                    elif d_gpu is not None:
+                        b_mat_dens = mx.reshape(
+                            mx.transpose(b_blk_gpu, (1, 0, 2)),
+                            (n_ao, bp * n_ao),
+                        )
+                        w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, d_gpu), (bp, n_ao, n_ao))
+                        w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                        k_full_blk = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                        mx.eval(k_full_blk)
+                        k_half += 0.5 * np.asarray(k_full_blk, dtype=np.float64)
+                        slab_peak = max(
+                            slab_peak,
+                            int(
+                                b_blk_gpu.nbytes
+                                + b_mat_dens.nbytes
+                                + w_3d.nbytes
+                                + w_mat.nbytes
+                                + k_full_blk.nbytes
+                            ),
+                        )
+                        slab_copy += int(k_full_blk.nbytes)
+                        del b_mat_dens, w_3d, w_mat, k_full_blk
+                    del b_2d
+
+                if owns_slab:
+                    del b_blk_gpu
+                infos.append(
+                    GemmInfo(
+                        "gpu_fp32",
+                        "mlx_fp32 metal",
+                        tiles=1,
+                        peak_bytes=slab_peak,
+                        copy_bytes=slab_copy,
+                    )
                 )
-            )
 
-        del d_df, c_gpu, d_gpu
+            del d_df, c_gpu, d_gpu
         return 0.5 * (coulomb + coulomb.T), 0.5 * (k_half + k_half.T), infos
 
     def build_uks_jk(
@@ -829,100 +839,121 @@ class _MetalFP32KSJKBuilder:
         k_b = np.zeros((n_ao, n_ao), dtype=np.float64)
         infos: list[GemmInfo] = []
 
-        p_tot_df, copy_in = self._upload_df(p_tot)
-        ca_gpu: mx.array | None = None
-        cb_gpu: mx.array | None = None
-        pa_gpu: mx.array | None = None
-        pb_gpu: mx.array | None = None
-        n_oa = 0 if c_occ_a is None else int(c_occ_a.shape[1])
-        n_ob = 0 if c_occ_b is None else int(c_occ_b.shape[1])
-        if need_k:
-            if c_occ_a is not None and n_oa > 0:
-                ca_gpu, b1 = self._upload_f32(c_occ_a)
-                copy_in += b1
-            elif c_occ_a is None and bool(np.any(p_a)):
-                pa_gpu, b1 = self._upload_f32(p_a)
-                copy_in += b1
-            if c_occ_b is not None and n_ob > 0:
-                cb_gpu, b2 = self._upload_f32(c_occ_b)
-                copy_in += b2
-            elif c_occ_b is None and bool(np.any(p_b)):
-                pb_gpu, b2 = self._upload_f32(p_b)
-                copy_in += b2
-
-        first_slab = True
-        for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
-            b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
-            j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, p_tot_df, n_ao)
-            coulomb += j_blk
-            slab_peak = j_peak
-            slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
-            first_slab = False
-            del b_flat_gpu
-
+        with mx.stream(mx.gpu):
+            p_tot_df, copy_in = self._upload_df(p_tot)
+            ca_gpu: mx.array | None = None
+            cb_gpu: mx.array | None = None
+            pa_gpu: mx.array | None = None
+            pb_gpu: mx.array | None = None
+            n_oa = 0 if c_occ_a is None else int(c_occ_a.shape[1])
+            n_ob = 0 if c_occ_b is None else int(c_occ_b.shape[1])
             if need_k:
-                b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
-                b_mat_dens: mx.array | None = None
-                if ca_gpu is not None:
-                    l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, ca_gpu), (bp, n_ao, n_oa))
-                    l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_oa))
-                    k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
-                    k_a += k_blk
-                    slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
-                    slab_copy += k_out
-                    del l_pui, l_2d
-                elif pa_gpu is not None:
-                    b_mat_dens = mx.reshape(
-                        mx.transpose(b_blk_gpu, (1, 0, 2)),
-                        (n_ao, bp * n_ao),
-                    )
-                    w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, pa_gpu), (bp, n_ao, n_ao))
-                    w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
-                    k_blk_g = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
-                    mx.eval(k_blk_g)
-                    k_a += np.asarray(k_blk_g, dtype=np.float64)
-                    slab_copy += int(k_blk_g.nbytes)
-                    del w_3d, w_mat, k_blk_g
+                if c_occ_a is not None and n_oa > 0:
+                    ca_gpu, b1 = self._upload_f32(c_occ_a)
+                    copy_in += b1
+                elif c_occ_a is None and bool(np.any(p_a)):
+                    pa_gpu, b1 = self._upload_f32(p_a)
+                    copy_in += b1
+                if c_occ_b is not None and n_ob > 0:
+                    cb_gpu, b2 = self._upload_f32(c_occ_b)
+                    copy_in += b2
+                elif c_occ_b is None and bool(np.any(p_b)):
+                    pb_gpu, b2 = self._upload_f32(p_b)
+                    copy_in += b2
 
-                if cb_gpu is not None:
-                    l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, cb_gpu), (bp, n_ao, n_ob))
-                    l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_ob))
-                    k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
-                    k_b += k_blk
-                    slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
-                    slab_copy += k_out
-                    del l_pui, l_2d
-                elif pb_gpu is not None:
-                    if b_mat_dens is None:
+            first_slab = True
+            for bp, b_blk_gpu, slab_copy_bytes, owns_slab in self._iter_slabs():
+                b_flat_gpu = mx.reshape(b_blk_gpu, (bp, n_ao * n_ao))
+                j_blk, j_peak, j_out = _gpu_coulomb_df(b_flat_gpu, p_tot_df, n_ao)
+                coulomb += j_blk
+                slab_peak = j_peak
+                slab_copy = slab_copy_bytes + (copy_in if first_slab else 0) + j_out
+                first_slab = False
+                del b_flat_gpu
+
+                if need_k:
+                    b_2d = mx.reshape(b_blk_gpu, (bp * n_ao, n_ao))
+                    b_mat_dens: mx.array | None = None
+                    if ca_gpu is not None:
+                        l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, ca_gpu), (bp, n_ao, n_oa))
+                        l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_oa))
+                        k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                        k_a += k_blk
+                        slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
+                        slab_copy += k_out
+                        del l_pui, l_2d
+                    elif pa_gpu is not None:
                         b_mat_dens = mx.reshape(
                             mx.transpose(b_blk_gpu, (1, 0, 2)),
                             (n_ao, bp * n_ao),
                         )
-                    w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, pb_gpu), (bp, n_ao, n_ao))
-                    w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
-                    k_blk_g = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
-                    mx.eval(k_blk_g)
-                    k_b += np.asarray(k_blk_g, dtype=np.float64)
-                    slab_copy += int(k_blk_g.nbytes)
-                    del w_3d, w_mat, k_blk_g
+                        w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, pa_gpu), (bp, n_ao, n_ao))
+                        w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                        k_blk_g = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                        mx.eval(k_blk_g)
+                        k_a += np.asarray(k_blk_g, dtype=np.float64)
+                        slab_peak = max(
+                            slab_peak,
+                            int(
+                                b_blk_gpu.nbytes
+                                + b_mat_dens.nbytes
+                                + w_3d.nbytes
+                                + w_mat.nbytes
+                                + k_blk_g.nbytes
+                            ),
+                        )
+                        slab_copy += int(k_blk_g.nbytes)
+                        del w_3d, w_mat, k_blk_g
 
-                if b_mat_dens is not None:
-                    del b_mat_dens
-                del b_2d
+                    if cb_gpu is not None:
+                        l_pui = mx.reshape(_gpu_gemm_fp32_nn(b_2d, cb_gpu), (bp, n_ao, n_ob))
+                        l_2d = mx.reshape(mx.transpose(l_pui, (1, 0, 2)), (n_ao, bp * n_ob))
+                        k_blk, k_peak, k_out = _gpu_syrk_df(l_2d)
+                        k_b += k_blk
+                        slab_peak = max(slab_peak, int(b_blk_gpu.nbytes + l_pui.nbytes) + k_peak)
+                        slab_copy += k_out
+                        del l_pui, l_2d
+                    elif pb_gpu is not None:
+                        if b_mat_dens is None:
+                            b_mat_dens = mx.reshape(
+                                mx.transpose(b_blk_gpu, (1, 0, 2)),
+                                (n_ao, bp * n_ao),
+                            )
+                        w_3d = mx.reshape(_gpu_gemm_fp32_nt(b_2d, pb_gpu), (bp, n_ao, n_ao))
+                        w_mat = mx.reshape(mx.transpose(w_3d, (1, 0, 2)), (n_ao, bp * n_ao))
+                        k_blk_g = _gpu_gemm_fp32_nt(w_mat, b_mat_dens)
+                        mx.eval(k_blk_g)
+                        k_b += np.asarray(k_blk_g, dtype=np.float64)
+                        slab_peak = max(
+                            slab_peak,
+                            int(
+                                b_blk_gpu.nbytes
+                                + b_mat_dens.nbytes
+                                + w_3d.nbytes
+                                + w_mat.nbytes
+                                + k_blk_g.nbytes
+                            ),
+                        )
+                        slab_copy += int(k_blk_g.nbytes)
+                        del w_3d, w_mat, k_blk_g
 
-            if owns_slab:
-                del b_blk_gpu
-            infos.append(
-                GemmInfo(
-                    "gpu_fp32",
-                    "mlx_fp32 metal",
-                    tiles=1,
-                    peak_bytes=slab_peak,
-                    copy_bytes=slab_copy,
+                    if b_mat_dens is not None:
+                        del b_mat_dens
+                    del b_2d
+
+                if owns_slab:
+                    del b_blk_gpu
+                infos.append(
+                    GemmInfo(
+                        "gpu_fp32",
+                        "mlx_fp32 metal",
+                        tiles=1,
+                        peak_bytes=slab_peak,
+                        copy_bytes=slab_copy,
+                    )
                 )
-            )
 
-        del p_tot_df, ca_gpu, cb_gpu, pa_gpu, pb_gpu
+            del p_tot_df, ca_gpu, cb_gpu, pa_gpu, pb_gpu
         return 0.5 * (coulomb + coulomb.T), 0.5 * (k_a + k_a.T), 0.5 * (k_b + k_b.T), infos
 
 
