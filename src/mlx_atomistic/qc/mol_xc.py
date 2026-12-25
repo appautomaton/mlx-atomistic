@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -189,19 +190,7 @@ class FunctionalSpec:
     def has_dft_xc(self) -> bool:
         """Return whether any semilocal DFT exchange or correlation term is active."""
 
-        return any(
-            w != 0.0
-            for w in (
-                self.slater_x_weight,
-                self.pbe_x_weight,
-                self.b88_x_weight,
-                self.sr_b88_x_weight,
-                self.vwn5_c_weight,
-                self.pw92_c_weight,
-                self.pbe_c_weight,
-                self.lyp_c_weight,
-            )
-        )
+        return bool(_xc_terms(self))
 
 
 _CANONICAL_FUNCTIONALS: dict[str, FunctionalSpec] = {
@@ -954,6 +943,120 @@ def _lyp_c_uks(
     return exc, vra, vrb, vsaa, vsab, vsbb
 
 
+_SigmaDerivatives = tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]
+
+# What the molecular grid code can pass to a formula. "sigma" stands for the products of the
+# spin density gradients, and "omega" for the range-separation parameter.
+_XC_INPUTS = frozenset({"rho", "sigma", "omega"})
+
+# What a caller can ask of a functional.
+# "potential": the energy density and all of its first derivatives, by both spin densities and
+# by the three gradient products, at any two spin densities.
+_XCRequest = Literal["potential"]
+
+
+@dataclass(frozen=True)
+class _XCComponent:
+    """One semilocal term of the molecular functionals and what its formula supports.
+
+    A formula returns the energy density and its first derivatives in float64. The
+    ``is_gga`` flag of a functional does not change what a term can use. If it is ``False``,
+    a term with the input ``"sigma"`` is evaluated at zero gradient.
+
+    Attributes:
+        weight_field: Field of `FunctionalSpec` that holds the weight of the term.
+        formula: Pointwise formula. It takes the inputs in order, then the density floor.
+        inputs: Quantities that the formula depends on.
+        couples_spins: Whether the formula takes both spins at once. Otherwise it takes one,
+            and the term is the sum over the two spins.
+        supports: Requests that the formula can serve.
+    """
+
+    weight_field: str
+    formula: Callable[..., tuple[np.ndarray, ...]]
+    inputs: tuple[str, ...]
+    couples_spins: bool
+    supports: frozenset[_XCRequest] = frozenset({"potential"})
+
+    def evaluate(
+        self,
+        rho: tuple[np.ndarray, np.ndarray],
+        sigma: tuple[np.ndarray, np.ndarray, np.ndarray],
+        omega: float,
+        floor: float,
+    ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray], _SigmaDerivatives]:
+        """Return the energy density and its derivatives by ``rho`` and by ``sigma``.
+
+        ``sigma`` holds the ``aa``, ``ab`` and ``bb`` gradient products. A derivative by
+        ``sigma`` is ``None`` if the term does not depend on that product.
+        """
+
+        def call(rho_in: tuple[np.ndarray, ...], sigma_in: tuple[np.ndarray, ...]) -> list:
+            given = {"rho": rho_in, "sigma": sigma_in, "omega": (omega,)}
+            return list(self.formula(*(x for name in self.inputs for x in given[name]), floor))
+
+        if self.couples_spins:
+            exc, v_a, v_b, *v_sigma = call(rho, sigma)
+            return exc, (v_a, v_b), tuple(v_sigma) if v_sigma else (None, None, None)
+        e_a, v_a, *v_aa = call(rho[:1], sigma[:1])
+        e_b, v_b, *v_bb = call(rho[1:], sigma[2:])
+        v_sigma = (v_aa[0], None, v_bb[0]) if v_aa else (None, None, None)
+        return e_a + e_b, (v_a, v_b), v_sigma
+
+
+# Terms are summed in this order, which fixes the rounding of the result.
+_XC_COMPONENTS: tuple[_XCComponent, ...] = (
+    _XCComponent("slater_x_weight", _slater_x_spin, ("rho",), couples_spins=False),
+    _XCComponent("pbe_x_weight", _pbe_x_spin, ("rho", "sigma"), couples_spins=False),
+    _XCComponent("b88_x_weight", _b88_x_spin, ("rho", "sigma"), couples_spins=False),
+    _XCComponent(
+        "sr_b88_x_weight", _sr_b88_x_spin, ("rho", "sigma", "omega"), couples_spins=False
+    ),
+    _XCComponent("vwn5_c_weight", _vwn5_c_uks, ("rho",), couples_spins=True),
+    _XCComponent("pw92_c_weight", _pw92_c_uks, ("rho",), couples_spins=True),
+    _XCComponent("pbe_c_weight", _pbe_c_uks, ("rho", "sigma"), couples_spins=True),
+    _XCComponent("lyp_c_weight", _lyp_c_uks, ("rho", "sigma"), couples_spins=True),
+)
+
+
+def _xc_terms(spec: FunctionalSpec) -> tuple[tuple[float, _XCComponent], ...]:
+    """Return the weight and component of every semilocal term with a nonzero weight."""
+
+    return tuple(
+        (weight, component)
+        for component in _XC_COMPONENTS
+        if (weight := getattr(spec, component.weight_field)) != 0.0
+    )
+
+
+def _require_xc_support(
+    spec: FunctionalSpec, request: _XCRequest
+) -> tuple[tuple[float, _XCComponent], ...]:
+    """Return the active terms of ``spec`` after checking that all of them serve ``request``.
+
+    A functional without semilocal terms, such as Hartree-Fock, supports every request.
+
+    Raises:
+        ValueError: If a term needs an input that the grid code does not provide, or does not
+            support ``request``.
+    """
+
+    terms = _xc_terms(spec)
+    for _, component in terms:
+        term = component.weight_field.removesuffix("_weight")
+        unknown = sorted(set(component.inputs) - _XC_INPUTS)
+        if unknown:
+            msg = (
+                f"functional {spec.name!r} needs {', '.join(unknown)} for its {term} term, "
+                "which the molecular grid code does not provide"
+            )
+            raise ValueError(msg)
+        if request not in component.supports:
+            msg = f"the {term} term of functional {spec.name!r} does not support {request!r}"
+            raise ValueError(msg)
+    return terms
+
+
 def eval_xc_uks(
     functional: str | FunctionalSpec,
     rho_a: np.ndarray,
@@ -991,6 +1094,7 @@ def eval_xc_uks(
     """
 
     spec = resolve_functional(functional)
+    terms = _require_xc_support(spec, "potential")
     floor = _require_finite_real(density_floor, "density_floor")
     if floor <= 0.0:
         msg = f"density_floor must be strictly positive, got {density_floor!r}"
@@ -1025,81 +1129,18 @@ def eval_xc_uks(
     vsab = np.zeros(n_pts, dtype=np.float64)
     vsbb = np.zeros(n_pts, dtype=np.float64)
 
-    if n_pts == 0 or not spec.has_dft_xc:
+    if n_pts == 0:
         return UKSXCEval(exc, vra, vrb, vsaa, vsab, vsbb)
 
-    if spec.slater_x_weight != 0.0:
-        w = spec.slater_x_weight
-        ea, va = _slater_x_spin(ra, floor)
-        eb, vb = _slater_x_spin(rb, floor)
-        exc += w * (ea + eb)
-        vra += w * va
-        vrb += w * vb
-
-    if spec.pbe_x_weight != 0.0:
-        w = spec.pbe_x_weight
-        ea, va, sa = _pbe_x_spin(ra, s_aa, floor)
-        eb, vb, sb = _pbe_x_spin(rb, s_bb, floor)
-        exc += w * (ea + eb)
-        vra += w * va
-        vrb += w * vb
-        vsaa += w * sa
-        vsbb += w * sb
-
-    if spec.b88_x_weight != 0.0:
-        w = spec.b88_x_weight
-        ea, va, sa = _b88_x_spin(ra, s_aa, floor)
-        eb, vb, sb = _b88_x_spin(rb, s_bb, floor)
-        exc += w * (ea + eb)
-        vra += w * va
-        vrb += w * vb
-        vsaa += w * sa
-        vsbb += w * sb
-
-    if spec.sr_b88_x_weight != 0.0:
-        w = spec.sr_b88_x_weight
-        omega = spec.range_sep_omega_bohr_inv
-        ea, va, sa = _sr_b88_x_spin(ra, s_aa, omega, floor)
-        eb, vb, sb = _sr_b88_x_spin(rb, s_bb, omega, floor)
-        exc += w * (ea + eb)
-        vra += w * va
-        vrb += w * vb
-        vsaa += w * sa
-        vsbb += w * sb
-
-    if spec.vwn5_c_weight != 0.0:
-        w = spec.vwn5_c_weight
-        ec, va, vb = _vwn5_c_uks(ra, rb, floor)
-        exc += w * ec
-        vra += w * va
-        vrb += w * vb
-
-    if spec.pw92_c_weight != 0.0:
-        w = spec.pw92_c_weight
-        ec, va, vb = _pw92_c_uks(ra, rb, floor)
-        exc += w * ec
-        vra += w * va
-        vrb += w * vb
-
-    if spec.pbe_c_weight != 0.0:
-        w = spec.pbe_c_weight
-        ec, va, vb, saa, sab, sbb = _pbe_c_uks(ra, rb, s_aa, s_ab, s_bb, floor)
-        exc += w * ec
-        vra += w * va
-        vrb += w * vb
-        vsaa += w * saa
-        vsab += w * sab
-        vsbb += w * sbb
-
-    if spec.lyp_c_weight != 0.0:
-        w = spec.lyp_c_weight
-        ec, va, vb, saa, sab, sbb = _lyp_c_uks(ra, rb, s_aa, s_ab, s_bb, floor)
-        exc += w * ec
-        vra += w * va
-        vrb += w * vb
-        vsaa += w * saa
-        vsab += w * sab
-        vsbb += w * sbb
+    omega = spec.range_sep_omega_bohr_inv
+    for w, component in terms:
+        e_term, v_rho, v_sigma = component.evaluate((ra, rb), (s_aa, s_ab, s_bb), omega, floor)
+        exc += w * e_term
+        vra += w * v_rho[0]
+        vrb += w * v_rho[1]
+        for total, part in zip((vsaa, vsab, vsbb), v_sigma, strict=True):
+            if part is not None:
+                total += w * part
 
     return UKSXCEval(exc, vra, vrb, vsaa, vsab, vsbb)
 
@@ -1336,6 +1377,8 @@ def build_vxc_matrix(
         msg = f"grid must be a MolecularGrid, got {type(grid).__name__}"
         raise ValueError(msg)
     spec = resolve_functional(functional)
+    # Refuse an unsupported functional before the AO values are computed.
+    has_xc = bool(_require_xc_support(spec, "potential"))
     resolved_gb = resolve_grid_backend(grid_backend)
     n_ao = basis.n_ao
     d_sym = _validate_density_matrix(density, n_ao, "density")
@@ -1370,7 +1413,7 @@ def build_vxc_matrix(
                         is_gga=spec.is_gga,
                     )
                     n_elec += float(np.dot(w_blk, rho))
-                    if not spec.has_dft_xc:
+                    if not has_xc:
                         continue
                     sigma = (
                         np.sum(grad * grad, axis=1)
@@ -1400,7 +1443,7 @@ def build_vxc_matrix(
             ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
             rho, grad = _chunk_density_and_grad_cpu(ao_blk, d_sym, is_gga=spec.is_gga)
             n_elec += float(np.dot(w_blk, rho))
-            if not spec.has_dft_xc:
+            if not has_xc:
                 continue
             sigma = np.sum(grad * grad, axis=1) if (spec.is_gga and grad is not None) else None
             xc = eval_xc_rks(spec, rho, sigma=sigma, density_floor=density_floor)
@@ -1468,6 +1511,8 @@ def build_vxc_matrix_uks(
         msg = f"grid must be a MolecularGrid, got {type(grid).__name__}"
         raise ValueError(msg)
     spec = resolve_functional(functional)
+    # Refuse an unsupported functional before the AO values are computed.
+    has_xc = bool(_require_xc_support(spec, "potential"))
     resolved_gb = resolve_grid_backend(grid_backend)
     n_ao = basis.n_ao
     pa_sym = _validate_density_matrix(density_alpha, n_ao, "density_alpha")
@@ -1525,7 +1570,7 @@ def build_vxc_matrix_uks(
                         grad_b = None
 
                     n_elec += float(np.dot(w_blk, rho_a + rho_b))
-                    if not spec.has_dft_xc:
+                    if not has_xc:
                         continue
                     if spec.is_gga:
                         assert grad_a is not None and grad_b is not None
@@ -1584,7 +1629,7 @@ def build_vxc_matrix_uks(
             rho_a, grad_a = _chunk_density_and_grad_cpu(ao_blk, pa_sym, is_gga=spec.is_gga)
             rho_b, grad_b = _chunk_density_and_grad_cpu(ao_blk, pb_sym, is_gga=spec.is_gga)
             n_elec += float(np.dot(w_blk, rho_a + rho_b))
-            if not spec.has_dft_xc:
+            if not has_xc:
                 continue
             if spec.is_gga:
                 assert grad_a is not None and grad_b is not None
