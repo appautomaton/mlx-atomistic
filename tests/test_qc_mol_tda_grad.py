@@ -187,7 +187,8 @@ def test_gxc_hyperkernel_matches_finite_difference(h2o_sto3g_fd_bundles):
             assert np.allclose(v_gxc, v_gxc.T, atol=1e-14)
             ana = float(np.sum(delta_p * v_gxc))
 
-            eps = 5e-4
+            # Rounding dominates below this step: at 5e-4 the difference can pass 1e-10.
+            eps = 2e-3
             f_p1 = build_fxc_contraction_rks(
                 orb0, grid0, d0 + eps * delta_p, p_r, spec, spin_state=spin, ao_cache=cache0
             )
