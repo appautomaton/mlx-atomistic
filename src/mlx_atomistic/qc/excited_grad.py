@@ -31,10 +31,10 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._supplied_results import (
+    validate_nondegenerate_root,
     validate_reference_result,
     validate_supplied_root,
     validate_supplied_scf,
-    validate_upper_root_available,
 )
 from mlx_atomistic.qc._validation import (
     validate_integrals_identity,
@@ -940,6 +940,26 @@ def _run_ri_cis_gradient_core(
 
     # Solve or validate CIS state, ensuring at least one upper neighbor root
     # when available so excited-state degeneracies fail closed cleanly.
+    def _solve_roots(n_requested: int) -> CISResult:
+        solved = run_ri_cis(
+            rhf,
+            ints_work,
+            n_roots=n_requested,
+            spin_state=spin_norm,
+            n_frozen=n_frz,
+            basis=orb_basis,
+            tol=max(cis_tol_val, 1e-6) if resolved_backend == "metal" else cis_tol_val,
+            max_iter=cis_max_it,
+            backend=resolved_backend,
+        )
+        if not solved.converged:
+            msg = (
+                f"RI-CIS failed to converge in {solved.iterations} iterations "
+                f"for {n_requested} root(s)"
+            )
+            raise ValueError(msg)
+        return solved
+
     if cis_result is None:
         n_min_check = min(n_cis_dim, state_idx + 1)
         ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
@@ -948,23 +968,7 @@ def _run_ri_cis_gradient_core(
             if n_roots_val is None
             else min(n_cis_dim, max(n_roots_val, n_min_check))
         )
-        cis = run_ri_cis(
-            rhf,
-            ints_work,
-            n_roots=n_solve,
-            spin_state=spin_norm,
-            n_frozen=n_frz,
-            basis=orb_basis,
-            tol=max(cis_tol_val, 1e-6) if resolved_backend == "metal" else cis_tol_val,
-            max_iter=cis_max_it,
-            backend=resolved_backend,
-        )
-        if not cis.converged:
-            msg = (
-                f"RI-CIS failed to converge in {cis.iterations} iterations "
-                f"for state_index={state_idx}"
-            )
-            raise ValueError(msg)
+        cis = _solve_roots(n_solve)
     else:
         if not isinstance(cis_result, CISResult):
             msg = f"cis_result must be a CISResult or None, got {type(cis_result).__name__}"
@@ -1036,6 +1040,21 @@ def _run_ri_cis_gradient_core(
         root0 = state_idx - 1
         selected_state_idx = state_idx
 
+    omega = float(cis.excitation_energies[root0])
+    validate_nondegenerate_root(
+        cis.excitation_energies,
+        root0,
+        n_cis_dim,
+        "RI-CIS",
+        "cis_result",
+        tol=_EXCITED_STATE_DEGENERACY_TOL,
+        solve_energies=(
+            (lambda n_needed: _solve_roots(n_needed).excitation_energies)
+            if cis_result is None
+            else None
+        ),
+    )
+
     if cis_result is not None:
         eps_diff = eps_vir[None, :] - eps_act[:, None]
 
@@ -1058,20 +1077,6 @@ def _run_ri_cis_gradient_core(
             is_fp32=True,
         )
 
-    omega = float(cis.excitation_energies[root0])
-    n_avail = int(cis.excitation_energies.shape[0])
-    validate_upper_root_available(n_avail, n_cis_dim, root0, "RI-CIS", "cis_result")
-    for other_idx in range(n_avail):
-        if other_idx == root0:
-            continue
-        gap = abs(float(cis.excitation_energies[other_idx]) - omega)
-        if gap <= _EXCITED_STATE_DEGENERACY_TOL:
-            msg = (
-                f"RI-CIS target state {selected_state_idx} is degenerate with "
-                f"state {other_idx + 1} "
-                f"(gap = {gap:.3e} Ha <= {_EXCITED_STATE_DEGENERACY_TOL:.1e} Ha)"
-            )
-            raise ValueError(msg)
     x_amp = np.ascontiguousarray(phase_sign * cis.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
     r_ao = np.ascontiguousarray(c_act @ x_amp @ c_vir.T, dtype=np.float64)
@@ -1356,9 +1361,11 @@ def run_ri_cis_gradient(
             ``basis``, ``aux_basis``, and ``point_charges``. Its orbitals and
             orbital energies must satisfy the Fock matrix rebuilt from them.
         cis_result: Optional converged `CISResult` matching ``spin_state`` and
-            ``n_frozen``, with orthonormal amplitudes and every root below the
-            selected one. A root that mixes with a neighbor or is otherwise
-            inaccurate is rejected.
+            ``n_frozen``, with orthonormal amplitudes, every root below the
+            selected one, and the next root above it unless none exists. A
+            root that mixes with a neighbor or is otherwise inaccurate is
+            rejected. A missing lower root is rejected when one trial vector
+            reveals it, which does not catch every case.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         rhf_config: Optional `RHFConfig` used when ``rhf_result`` is omitted.
@@ -1627,9 +1634,6 @@ class CISForceTerm:
 
         init_ref_arr: np.ndarray | None = None
         if initial_reference_amplitudes is not None:
-            validate_reference_result(
-                initial_reference_amplitudes, "initial_reference_amplitudes"
-            )
             if hasattr(initial_reference_amplitudes, "spin_state"):
                 ref_spin = _require_spin_state(initial_reference_amplitudes.spin_state)
                 if ref_spin != spin_norm:

@@ -33,10 +33,10 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._supplied_results import (
+    validate_nondegenerate_root,
     validate_reference_result,
     validate_supplied_root,
     validate_supplied_scf,
-    validate_upper_root_available,
 )
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import validate_integrals_identity
@@ -2303,15 +2303,8 @@ def _run_ri_tda_gradient_core(
             spin_state=spin_norm,
         )
 
-    if tda_result is None:
-        n_min_check = min(n_tda_dim, state_idx + 1)
-        ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
-        n_solve = (
-            min(n_tda_dim, max(state_idx + 2, ref_floor, 4))
-            if n_roots_val is None
-            else min(n_tda_dim, max(n_roots_val, n_min_check))
-        )
-        tda = run_ri_tda(
+    def _solve_roots(n_requested: int) -> TDDFTResult:
+        solved = run_ri_tda(
             rks,
             ints_work,
             system=system,
@@ -2319,7 +2312,7 @@ def _run_ri_tda_gradient_core(
             b_lr_tensor=b_lr if need_lr else None,
             aux_basis=scf_aux,
             grid=mol_grid,
-            n_roots=n_solve,
+            n_roots=n_requested,
             spin_state=spin_norm,
             n_frozen=n_frz,
             tol=tda_tol_val,
@@ -2330,12 +2323,23 @@ def _run_ri_tda_gradient_core(
             ao_cache=ao_cache,
             density_floor=eff_rks_cfg.density_floor,
         )
-        if not tda.converged:
+        if not solved.converged:
             msg = (
-                f"RI-TDA failed to converge in {tda.iterations} iterations "
-                f"for state_index={state_idx}"
+                f"RI-TDA failed to converge in {solved.iterations} iterations "
+                f"for {n_requested} root(s)"
             )
             raise ValueError(msg)
+        return solved
+
+    if tda_result is None:
+        n_min_check = min(n_tda_dim, state_idx + 1)
+        ref_floor = (ref_amps_3d.shape[0] + 1) if ref_amps_3d is not None else 0
+        n_solve = (
+            min(n_tda_dim, max(state_idx + 2, ref_floor, 4))
+            if n_roots_val is None
+            else min(n_tda_dim, max(n_roots_val, n_min_check))
+        )
+        tda = _solve_roots(n_solve)
     else:
         if tda_result.method != "tda":
             msg = f"tda_result must have method='tda', got {tda_result.method!r}"
@@ -2411,19 +2415,19 @@ def _run_ri_tda_gradient_core(
         selected_state_idx = state_idx
 
     omega = float(tda.excitation_energies[root0])
-    n_avail = int(tda.excitation_energies.shape[0])
-    validate_upper_root_available(n_avail, n_tda_dim, root0, "RI-TDA", "tda_result")
-    for other_idx in range(n_avail):
-        if other_idx == root0:
-            continue
-        gap = abs(float(tda.excitation_energies[other_idx]) - omega)
-        if gap <= _EXCITED_STATE_DEGENERACY_TOL:
-            msg = (
-                f"RI-TDA target state {selected_state_idx} is degenerate with "
-                f"state {other_idx + 1} "
-                f"(gap = {gap:.3e} Ha <= {_EXCITED_STATE_DEGENERACY_TOL:.1e} Ha)"
-            )
-            raise ValueError(msg)
+    validate_nondegenerate_root(
+        tda.excitation_energies,
+        root0,
+        n_tda_dim,
+        "RI-TDA",
+        "tda_result",
+        tol=_EXCITED_STATE_DEGENERACY_TOL,
+        solve_energies=(
+            (lambda n_needed: _solve_roots(n_needed).excitation_energies)
+            if tda_result is None
+            else None
+        ),
+    )
 
     x_amp = np.ascontiguousarray(phase_sign * tda.amplitudes[root0], dtype=np.float64)
     delta_s = 1.0 if spin_norm == "singlet" else 0.0
@@ -2937,9 +2941,11 @@ def run_ri_tda_gradient(
             the Fock matrix rebuilt on the current grid.
         tda_result: Optional converged `TDDFTResult` with ``method="tda"``
             matching ``rks_result``, ``functional``, ``spin_state``, and
-            ``n_frozen``, with orthonormal amplitudes and every root below
-            the selected one. A root that mixes with a neighbor or is
-            otherwise inaccurate is rejected.
+            ``n_frozen``, with orthonormal amplitudes, every root below the
+            selected one, and the next root above it unless none exists. A
+            root that mixes with a neighbor or is otherwise inaccurate is
+            rejected. A missing lower root is rejected when one trial vector
+            reveals it, which does not catch every case.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding.
         b_tensor_lr: Optional precomputed range-separated RI tensor

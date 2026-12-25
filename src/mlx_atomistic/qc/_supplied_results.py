@@ -9,8 +9,8 @@ import numpy as np
 
 _AMPLITUDE_ORTHONORMALITY_TOL: float = 1e-6
 # Limits for supplied results, as (float64, FP32) pairs in Hartree or radians. They sit well
-# above converged solver output. An edit just inside a limit can still change forces by a few
-# 1e-5 Hartree/bohr.
+# above converged solver output. An edit just inside a float64 limit can still change forces by
+# a few 1e-5 Hartree/bohr, and one inside an FP32 limit by up to 3e-4.
 _SUPPLIED_DENSITY_TOL: float = 1e-8
 _SUPPLIED_FOCK_TOL: tuple[float, float] = (3e-5, 1e-4)
 _SUPPLIED_ROOT_ENERGY_TOL: tuple[float, float] = (1e-6, 5e-5)
@@ -44,7 +44,7 @@ def validate_supplied_scf(
     if not density_err <= _SUPPLIED_DENSITY_TOL:
         msg = (
             f"{name}.density_matrix does not match its occupied orbitals "
-            f"(max error {density_err:.3e})"
+            f"(max error {density_err:.3e}). Pass the result as returned by the SCF solver"
         )
         raise ValueError(msg)
     fock = build_fock(density)
@@ -103,7 +103,10 @@ def validate_supplied_root(
     vecs = amplitudes.reshape(n_roots, -1)
     ortho_err = float(np.max(np.abs(vecs @ vecs.T - np.eye(n_roots))))
     if not ortho_err <= _AMPLITUDE_ORTHONORMALITY_TOL:
-        msg = f"{name}.amplitudes must be orthonormal (max error {ortho_err:.3e})"
+        msg = (
+            f"{name}.amplitudes must be orthonormal (max error {ortho_err:.3e}). Pass the result "
+            f"as returned by the solver, or omit {name}"
+        )
         raise ValueError(msg)
 
     omega = float(energies[root0])
@@ -144,25 +147,49 @@ def validate_supplied_root(
     if quotient < omega - _SUPPLIED_ROOT_ENERGY_TOL[is_fp32]:
         msg = (
             f"supplied {name} is missing a root below root {root0 + 1} "
-            f"(found an energy at or below {quotient:.6f} Ha, selected {omega:.6f} Ha)"
+            f"(found an energy at or below {quotient:.6f} Ha, selected {omega:.6f} Ha). Supply "
+            f"every root up to the selected one, or omit {name}"
         )
         raise ValueError(msg)
 
 
-def validate_upper_root_available(
-    n_available: int,
-    n_dim: int,
+def validate_nondegenerate_root(
+    energies: np.ndarray,
     root0: int,
+    n_dim: int,
     method: str,
     name: str,
+    *,
+    tol: float,
+    solve_energies: Callable[[int], np.ndarray] | None,
 ) -> None:
-    """Require a root above the tracked one, so its non-degeneracy can be checked."""
+    """Require the selected root to be separated from every other root by more than ``tol``.
 
-    if n_available < min(n_dim, root0 + 2):
+    The check needs a root above the selected one when the singles space has one. State
+    tracking can select the highest root available. ``solve_energies`` then returns the
+    energies of a larger solve, used only for this check, so the selected state and the
+    root order stay as they were. Pass ``None`` for a supplied result, which is rejected
+    instead.
+    """
+
+    omega = float(energies[root0])
+    n_needed = min(n_dim, root0 + 2)
+    if energies.shape[0] < n_needed:
+        if solve_energies is None:
+            msg = (
+                f"{method} state {root0 + 1} is the highest root in the supplied {name}, so its "
+                f"non-degeneracy cannot be verified. Supply a {name} with at least {n_needed} "
+                f"roots, or omit {name}"
+            )
+            raise ValueError(msg)
+        energies = solve_energies(n_needed)
+    gaps = np.abs(energies - omega)
+    gaps[root0 if gaps[root0] <= tol else int(np.argmin(gaps))] = np.inf
+    nearest = int(np.argmin(gaps))
+    if gaps[nearest] <= tol:
         msg = (
-            f"tracked {method} state {root0 + 1} is the highest of {n_available} available "
-            "root(s), so its non-degeneracy cannot be verified. Increase n_roots or supply a "
-            f"{name} with more roots"
+            f"{method} target state {root0 + 1} is degenerate with state {nearest + 1} "
+            f"(gap = {gaps[nearest]:.3e} Ha <= {tol:.1e} Ha)"
         )
         raise ValueError(msg)
 
@@ -180,7 +207,10 @@ def validate_reference_result(
     """
 
     if not getattr(reference, "converged", True):
-        msg = f"{name} must be a converged {type(reference).__name__}"
+        msg = (
+            f"{name} must be a converged {type(reference).__name__}. Solve it again with more "
+            "iterations or a looser tol"
+        )
         raise ValueError(msg)
     ground_energy = getattr(reference, "ground_energy", None)
     if scf_energy is None or ground_energy is None:
@@ -188,6 +218,7 @@ def validate_reference_result(
     if not abs(float(ground_energy) - scf_energy) <= 1e-10:
         msg = (
             f"{name}.ground_energy does not match {scf_name}.total_energy "
-            f"({float(ground_energy):.12f} vs {scf_energy:.12f})"
+            f"({float(ground_energy):.12f} vs {scf_energy:.12f}). Pass the SCF result that "
+            "produced the reference"
         )
         raise ValueError(msg)

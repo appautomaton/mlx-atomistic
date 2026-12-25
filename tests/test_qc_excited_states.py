@@ -1134,6 +1134,13 @@ def test_ri_cis_gradient_verifies_supplied_results() -> None:
         with pytest.raises(ValueError, match=pattern):
             gradient(cis_result=bad_cis)
 
+    # A degenerate pair is reported as such, not as an inaccurate root.
+    hf = MolecularSystem.from_positions(("H", "F"), [[0, 0, 0], [0, 0, 1.75]], unit="bohr")
+    hf_rhf = run_rhf(build_ri_integrals(hf, "sto-3g"))
+    hf_cis = run_ri_cis(hf_rhf, build_ri_integrals(hf, "sto-3g"), n_roots=4)
+    with pytest.raises(ValueError, match="state 1 is degenerate with state 2"):
+        run_ri_cis_gradient(hf, "sto-3g", rhf_result=hf_rhf, cis_result=hf_cis, backend="cpu")
+
     shifted = rhf.orbital_energies + 1e-3 * np.arange(rhf.n_mo)
     with pytest.raises(ValueError, match="max Fock residual"):
         gradient(rhf_result=replace(rhf, orbital_energies=shifted))
@@ -1141,16 +1148,20 @@ def test_ri_cis_gradient_verifies_supplied_results() -> None:
         gradient(state_index=1, reference_amplitudes=amps[3])
     with pytest.raises(ValueError, match="reference_amplitudes must be a converged CISResult"):
         gradient(reference_amplitudes=replace(cis, converged=False))
-    with pytest.raises(ValueError, match="initial_reference_amplitudes.ground_energy"):
-        CISForceTerm(
-            h2o.symbols,
-            "sto-3g",
-            unit="bohr",
-            track_state=True,
-            initial_reference_amplitudes=replace(cis, ground_energy=cis.ground_energy + 1e-3),
-            initial_reference_rhf=rhf,
-            initial_reference_positions=h2o.positions_bohr,
-        )
+    for bad_reference, pattern in (
+        (replace(cis, ground_energy=cis.ground_energy + 1e-3), "ground_energy"),
+        (replace(cis, converged=False), "converged CISResult"),
+    ):
+        with pytest.raises(ValueError, match=f"initial_reference_amplitudes.*{pattern}"):
+            CISForceTerm(
+                h2o.symbols,
+                "sto-3g",
+                unit="bohr",
+                track_state=True,
+                initial_reference_amplitudes=bad_reference,
+                initial_reference_rhf=rhf,
+                initial_reference_positions=h2o.positions_bohr,
+            )
 
 
 @pytest.mark.gpu

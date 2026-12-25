@@ -11,12 +11,14 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+import mlx_atomistic.qc.excited_grad as excited_grad
 import mlx_atomistic.qc.mol_tda_grad as mol_tda_grad
 from mlx_atomistic.core import Cell
 from mlx_atomistic.qc._gto_kernels import compute_overlap_matrix
 from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField
-from mlx_atomistic.qc.excited_grad import run_ri_cis_gradient
+from mlx_atomistic.qc.excited import run_ri_cis
+from mlx_atomistic.qc.excited_grad import CISForceTerm, run_ri_cis_gradient
 from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.mol_grids import build_molecular_grid, prepare_grid_ao_cache
 from mlx_atomistic.qc.mol_ks import RKSConfig, build_ri_b_lr_tensor, run_rks
@@ -36,6 +38,7 @@ from mlx_atomistic.qc.mol_tddft import (
 )
 from mlx_atomistic.qc.mol_xc import resolve_functional
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
+from mlx_atomistic.qc.rhf import run_rhf
 from mlx_atomistic.qc.state_tracking import StateTrackingError
 
 _H2O_SYMBOLS = ("O", "H", "H")
@@ -1332,6 +1335,111 @@ def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):
         assert arr is not None
         assert arr.dtype == np.float64
         assert arr.flags.writeable is False
+
+
+@pytest.mark.parametrize("method", ("cis", "tda"))
+def test_tracked_highest_root_solves_one_more(method, monkeypatch, h2o_sto3g_fd_bundles):
+    """Verify tracking onto the highest solved root adds a root only for the degeneracy check."""
+
+    sys0, orb0, aux0, ints0, grid0, _, _ = h2o_sto3g_fd_bundles[0]
+    if method == "cis":
+        module, solver, run = excited_grad, "run_ri_cis", run_ri_cis_gradient
+        options = {"aux_basis": aux0, "integrals": ints0, "backend": "cpu"}
+    else:
+        module, solver, run = mol_tda_grad, "run_ri_tda", run_ri_tda_gradient
+        options = {
+            "functional": "lda",
+            "aux_basis": aux0,
+            "integrals": ints0,
+            "grid": grid0,
+            "backend": "cpu",
+            "grid_backend": "cpu",
+        }
+    original = getattr(module, solver)
+    requested = []
+    degenerate = False
+
+    def spy(*args, **kwargs):
+        requested.append(kwargs["n_roots"])
+        result = original(*args, **kwargs)
+        if degenerate and len(requested) == 2:
+            energies = np.array(result.excitation_energies)
+            energies[-1] = energies[-2] + 1e-8
+            result = replace(result, excitation_energies=energies)
+        return result
+
+    monkeypatch.setattr(module, solver, spy)
+    root2 = run(sys0, orb0, state_index=2, n_roots=3, **options)
+    assert requested == [3]
+    root4 = run(sys0, orb0, state_index=4, n_roots=5, **options)
+
+    # The reference is the second root and only two are requested, or the last of the default four.
+    for reference, extra, expected, solves in (
+        (root2, {"n_roots": 2}, 2, [2, 3]),
+        (root4, {}, 4, [4, 5]),
+    ):
+        requested.clear()
+        res = run(sys0, orb0, reference_amplitudes=reference.state_amplitudes, **extra, **options)
+        assert requested == solves
+        assert res.state_index == expected
+        assert res.excitation_energy == pytest.approx(reference.excitation_energy, abs=1e-12)
+        np.testing.assert_allclose(res.gradient, reference.gradient, rtol=0.0, atol=1e-9)
+
+    # The added root still has to be separated from the tracked one.
+    requested.clear()
+    degenerate = True
+    with pytest.raises(ValueError, match="state 2 is degenerate with state 3"):
+        run(sys0, orb0, n_roots=2, reference_amplitudes=root2.state_amplitudes, **options)
+
+    # H2 in a minimal basis has one singles state, so there is no further root to solve.
+    degenerate = False
+    h2 = MolecularSystem.from_positions(("H", "H"), [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], unit="bohr")
+    h2_options = {"backend": "cpu"}
+    if method == "tda":
+        h2_options |= {"functional": "lda", "grid": _make_fast_grid(h2), "grid_backend": "cpu"}
+    requested.clear()
+    run(h2, "sto-3g", reference_amplitudes=np.ones((1, 1)), **h2_options)
+    assert requested == [1]
+
+
+def test_force_terms_follow_target_onto_highest_root():
+    """Verify tracked trajectories continue when the target becomes the highest solved root."""
+
+    # LDA roots 2 and 3 cross near 0.017 bohr, so root 3 of 3 is the target afterwards.
+    options = {"unit": "bohr", "energy_unit": "hartree", "backend": "cpu", "track_state": True}
+    tda_term = TDAForceTerm(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        functional="lda",
+        state_index=2,
+        n_roots=3,
+        grid_level=1,
+        grid_backend="cpu",
+        **options,
+    )
+    for step_bohr, expected_root in ((0.0, 2), (0.03, 3)):
+        pos = _H2O_POS_BOHR + step_bohr * _H2O_DIRECTIONS[0]
+        tda_term.energy_forces(mx.array(pos, dtype=mx.float64))
+        assert tda_term.last_result.state_index == expected_root
+
+    sys0 = _make_h2o()
+    orb0 = load_basis(sys0, "sto-3g")
+    ints0 = build_ri_integrals(sys0, orb0)
+    rhf = run_rhf(ints0)
+    cis = run_ri_cis(rhf, ints0, n_roots=2)
+    cis_term = CISForceTerm(
+        _H2O_SYMBOLS,
+        "sto-3g",
+        n_roots=2,
+        initial_reference_amplitudes=cis.amplitudes[1],
+        initial_reference_rhf=rhf,
+        initial_reference_positions=_H2O_POS_BOHR,
+        **options,
+    )
+    for step_bohr in (0.0, 0.01):
+        pos = _H2O_POS_BOHR + step_bohr * _H2O_DIRECTIONS[0]
+        cis_term.energy_forces(mx.array(pos, dtype=mx.float64))
+        assert cis_term.last_result.state_index == 2
 
 
 @pytest.mark.gpu
