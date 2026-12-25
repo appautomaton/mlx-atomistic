@@ -16,6 +16,7 @@ from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.nonadiabatic import (
     FSSHState,
+    align_overlap_signs,
     compute_cis_wavefunction_overlaps,
     compute_time_derivative_nac,
     fssh_step,
@@ -842,3 +843,146 @@ def test_real_orthogonal_logm_is_exact_up_to_pi() -> None:
         log_r = _real_orthogonal_logm(r_near)
         assert float(np.max(np.abs(log_r + log_r.T))) < 1e-14
         np.testing.assert_allclose(scipy.linalg.expm(log_r), r_near, atol=1e-13)
+
+
+def _three_state_scan(
+    n_steps: int,
+) -> tuple[float, np.ndarray, list[np.ndarray], np.ndarray]:
+    """Return ``(dt, energies, raw overlaps, exact final populations)`` for a crossing model."""
+
+    def hamiltonian(x: float) -> np.ndarray:
+        ham = np.diag([-0.3, 0.02 * x, 0.0, -0.02 * x])
+        ham[1, 2] = ham[2, 1] = ham[2, 3] = ham[3, 2] = 0.004
+        return ham
+
+    dt_au = 800.0 / n_steps
+    grid = np.linspace(-1.0, 1.0, n_steps + 1)
+    energies, states = zip(*(np.linalg.eigh(hamiltonian(x)) for x in grid), strict=True)
+    overlaps = [states[k].T @ states[k + 1] for k in range(n_steps)]
+
+    # Propagate in the fixed diabatic basis, where no state signs are involved.
+    fine = 200
+    psi = states[0][:, 1].astype(np.complex128)
+    for k in range(n_steps * fine):
+        w, q = np.linalg.eigh(hamiltonian(-1.0 + 2.0 * (k + 0.5) / (n_steps * fine)))
+        psi = q @ (np.exp(-1j * w * dt_au / fine) * (q.T @ psi))
+    return dt_au, np.array(energies), overlaps, np.abs(states[-1].T @ psi) ** 2
+
+
+def _propagate_with_carried_signs(
+    overlaps: list[np.ndarray], energies: np.ndarray, dt_au: float, amplitudes: np.ndarray
+) -> np.ndarray:
+    active = int(np.argmax(np.abs(amplitudes)))
+    state = FSSHState(active, amplitudes, energies[0])
+    signs = None
+    td_nac_prev = None
+    for k, raw in enumerate(overlaps):
+        overlap, signs = align_overlap_signs(raw, signs)
+        td_nac = compute_time_derivative_nac(overlap, dt_au)
+        result = fssh_step(
+            state,
+            energies_prev_ha=energies[k],
+            energies_curr_ha=energies[k + 1],
+            td_nac_au=td_nac,
+            td_nac_prev_au=td_nac_prev,
+            velocities_au=np.ones((1, 3)),
+            masses_au=np.array([1.0e6]),
+            dt_au=dt_au,
+            rng=np.random.default_rng(0),
+            decoherence_c_ha=0.0,
+        )
+        state = replace(result.next_state, active_state=active)
+        td_nac_prev = td_nac
+    return np.abs(state.amplitudes) ** 2
+
+
+def _flip_step_signs(
+    overlaps: list[np.ndarray], rng: np.random.Generator
+) -> list[np.ndarray]:
+    """Give every geometry after the first new random excited-state signs."""
+
+    n_states = overlaps[0].shape[0]
+    signs = np.ones((len(overlaps) + 1, n_states))
+    signs[1:, 1:] = rng.choice([-1.0, 1.0], size=(len(overlaps), n_states - 1))
+    return [signs[k][:, None] * u * signs[k + 1] for k, u in enumerate(overlaps)]
+
+
+def test_multi_step_populations_do_not_depend_on_state_signs() -> None:
+    """Carried signs reproduce exact three-state propagation for any solver signs."""
+
+    dt_au, energies, overlaps, exact = _three_state_scan(40)
+    start = np.array([0.0, 1.0, 0.0, 0.0], dtype=np.complex128)
+    reference = _propagate_with_carried_signs(overlaps, energies, dt_au, start)
+    np.testing.assert_allclose(reference, exact, rtol=0.0, atol=0.01)
+    assert np.count_nonzero(exact > 0.1) == 3
+
+    rng = np.random.default_rng(3)
+    for _ in range(6):
+        flipped = _flip_step_signs(overlaps, rng)
+        populations = _propagate_with_carried_signs(flipped, energies, dt_au, start)
+        np.testing.assert_allclose(populations, reference, rtol=0.0, atol=1e-12)
+
+
+def test_multi_step_cis_run_does_not_depend_on_root_signs() -> None:
+    """Flipping real CIS root vectors at every geometry leaves populations unchanged."""
+
+    geometries = []
+    for t in np.linspace(0.0, 1.0, 7):
+        xyz = [[0.0, 0.0, 0.0], [0.757 + 0.3 * t, 0.586, 0.1 * t], [-0.757, 0.586, 0.0]]
+        system = MolecularSystem.from_positions(["O", "H", "H"], xyz, unit="angstrom")
+        geometries.append(_run_rhf_and_cis(system, "sto-3g", n_roots=3))
+    energies = np.array(
+        [np.r_[rhf.total_energy, rhf.total_energy + cis.excitation_energies]
+         for _, rhf, cis in geometries]
+    )
+    start = np.array([0.0, 1.0, 1.0j, 1.0], dtype=np.complex128) / math.sqrt(3.0)
+
+    def run(rng: np.random.Generator | None) -> np.ndarray:
+        steps = list(geometries)
+        if rng is not None:
+            for k in range(1, len(steps)):
+                basis, rhf, cis = steps[k]
+                signs = rng.choice([-1.0, 1.0], size=3)[:, None, None]
+                steps[k] = (basis, rhf, replace(cis, amplitudes=cis.amplitudes * signs))
+        overlaps = [
+            compute_cis_wavefunction_overlaps(*prev, *curr, phase_align=False)
+            for prev, curr in itertools.pairwise(steps)
+        ]
+        return _propagate_with_carried_signs(overlaps, energies, 5.0, start)
+
+    reference = run(None)
+    assert float(np.max(np.abs(reference - np.abs(start) ** 2))) > 1e-3
+    rng = np.random.default_rng(8)
+    for _ in range(4):
+        np.testing.assert_allclose(run(rng), reference, rtol=0.0, atol=1e-12)
+
+
+def test_align_overlap_signs_matches_the_coupling_rule_and_validates() -> None:
+    """Aligned overlaps pass through again unchanged and generate the coupling exactly."""
+
+    rng = np.random.default_rng(29)
+    swap = np.array([[0.0, 1.0], [1.0, 0.0]])
+    exact_swaps = scipy.linalg.block_diag(np.array([[1.0]]), swap, swap)
+    cases = [exact_swaps]
+    for case in range(40):
+        gen = np.triu(rng.normal(0.0, 0.4 if case % 2 else 0.02, size=(5, 5)), 1)
+        base = exact_swaps if case % 4 == 0 else np.eye(5)
+        cases.append(base @ scipy.linalg.expm(gen - gen.T))
+    for overlap in cases:
+        rows = rng.choice([-1.0, 1.0], size=5)
+        raw = rows[:, None] * overlap * rng.choice([-1.0, 1.0], size=5)
+        aligned, signs = align_overlap_signs(raw, rows)
+        np.testing.assert_array_equal(aligned, rows[:, None] * raw * signs)
+        again, unchanged = align_overlap_signs(aligned)
+        np.testing.assert_array_equal(unchanged, np.ones(5))
+        np.testing.assert_array_equal(again, aligned)
+        td_nac = compute_time_derivative_nac(aligned, 1.0)
+        np.testing.assert_allclose(scipy.linalg.expm(td_nac), aligned, rtol=0.0, atol=1e-12)
+
+    aligned, signs = align_overlap_signs(np.array([[-0.9]]))
+    assert aligned[0, 0] == 0.9 and signs[0] == -1.0
+    for bad in (np.ones(3), np.array([1.0, 0.0]), np.array([1.0, np.nan])):
+        with pytest.raises(ValueError, match="previous_signs"):
+            align_overlap_signs(np.eye(2), bad)
+    with pytest.raises(ValueError, match="square"):
+        align_overlap_signs(np.ones((2, 3)))

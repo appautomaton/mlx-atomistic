@@ -1,4 +1,16 @@
-"""Time-derivative nonadiabatic couplings and Tully FSSH surface hopping."""
+"""Time-derivative nonadiabatic couplings and Tully FSSH surface hopping.
+
+The sign of every CIS state is arbitrary and changes between geometries. A run over
+several steps must carry the chosen signs forward, or later couplings act on the
+electronic amplitudes with the wrong sign::
+
+    signs = None
+    for previous, current in steps:
+        raw = compute_cis_wavefunction_overlaps(*previous, *current, phase_align=False)
+        overlap, signs = align_overlap_signs(raw, signs)
+        td_nac = compute_time_derivative_nac(overlap, dt_au)
+        result = fssh_step(state, td_nac_au=td_nac, dt_au=dt_au, ...)
+"""
 
 from __future__ import annotations
 
@@ -18,6 +30,7 @@ from mlx_atomistic.qc.state_tracking import compute_cross_ao_overlap
 __all__ = [
     "FSSHState",
     "FSSHStepResult",
+    "align_overlap_signs",
     "compute_cis_wavefunction_overlaps",
     "compute_time_derivative_nac",
     "fssh_step",
@@ -269,8 +282,8 @@ def _phase_align_overlap_columns(u_raw: np.ndarray) -> np.ndarray:
     return u_aligned
 
 
-def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
-    """Choose column signs that turn an orthogonal overlap into its smallest rotation.
+def _smallest_rotation_signs(u_orth: np.ndarray) -> np.ndarray:
+    """Return column signs that turn an orthogonal overlap into its smallest rotation.
 
     Wavefunction signs are arbitrary, so every sign choice with ``det = +1`` is an
     equally valid overlap. The one with the smallest rotation angles is the
@@ -281,13 +294,15 @@ def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
     rotation a fraction of a percent larger than the smallest one.
     """
 
-    diag = np.diag(u_orth)
-    u_rot = u_orth * np.where(diag < -_ROTATION_TIE_TOL, -1.0, 1.0)
-    if float(np.linalg.det(u_rot)) < 0.0:
-        u_rot[:, int(np.argmin(np.diag(u_rot)))] *= -1.0
+    n_states = int(u_orth.shape[0])
+    signs = np.where(np.diag(u_orth) < -_ROTATION_TIE_TOL, -1.0, 1.0)
+    if float(np.linalg.det(u_orth * signs)) < 0.0:
+        signs[int(np.argmin(np.diag(u_orth) * signs))] *= -1.0
+    if n_states == 1:
+        return signs
 
-    first, second = np.triu_indices(u_rot.shape[0], 1)
-    flips = np.ones((first.size, u_rot.shape[0]), dtype=np.float64)
+    first, second = np.triu_indices(n_states, 1)
+    flips = np.ones((first.size, n_states), dtype=np.float64)
     rows = np.arange(first.size)
     flips[rows, first] = -1.0
     flips[rows, second] = -1.0
@@ -295,14 +310,13 @@ def _smallest_rotation(u_orth: np.ndarray) -> np.ndarray:
     def squared_angles(mats: np.ndarray) -> np.ndarray:
         return np.sum(np.angle(np.linalg.eigvals(mats)) ** 2, axis=-1)
 
-    current = float(squared_angles(u_rot))
+    current = float(squared_angles(u_orth * signs))
     while True:
-        candidates = u_rot[None, :, :] * flips[:, None, :]
-        sizes = squared_angles(candidates)
+        sizes = squared_angles((u_orth * signs)[None, :, :] * flips[:, None, :])
         best = int(np.argmin(sizes))
         if float(sizes[best]) >= current - _ROTATION_TIE_TOL:
-            return u_rot
-        u_rot = candidates[best]
+            return signs
+        signs = signs * flips[best]
         current = float(sizes[best])
 
 
@@ -385,8 +399,10 @@ def compute_cis_wavefunction_overlaps(
             root count and orbital space dimensions.
         phase_align: If ``True``, align excited-state column signs so tracked
             states retain positive continuity overlaps (``diag(U) > 0`` on
-            non-swapped adiabatic steps). Set to ``False`` to return raw
-            signed overlaps matching the input amplitudes. Defaults to ``True``.
+            non-swapped adiabatic steps). This is enough for a single step.
+            Runs over several steps must set ``False`` and pass the raw signed
+            overlaps to `align_overlap_signs`, which carries the signs forward.
+            Defaults to ``True``.
 
     Returns:
         Contiguous float64 array of shape ``(1 + n_roots, 1 + n_roots)``
@@ -470,6 +486,53 @@ def compute_cis_wavefunction_overlaps(
     return np.ascontiguousarray(u_mat, dtype=np.float64)
 
 
+def align_overlap_signs(
+    overlap_raw: np.ndarray,
+    previous_signs: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Align one step's overlap and return the state signs to pass to the next step.
+
+    Surface hopping over several steps needs this function. Electronic amplitudes
+    keep the state signs chosen at earlier steps, while each CIS solution arrives
+    with new arbitrary signs. Pass raw overlaps from
+    ``compute_cis_wavefunction_overlaps(..., phase_align=False)`` and feed the
+    returned signs back in at the next step.
+
+    Signs are chosen by the rule that `compute_time_derivative_nac` uses, so the
+    coupling computed from the aligned overlap refers to the returned signs.
+
+    Args:
+        overlap_raw: Square overlap matrix ``<Psi_I(t) | Psi_J(t + dt)>`` in the
+            solver's own signs.
+        previous_signs: Signs returned for the previous step, or ``None`` at the
+            first step.
+
+    Returns:
+        Tuple ``(overlap_aligned, signs)``, where ``overlap_aligned`` equals
+        ``previous_signs[:, None] * overlap_raw * signs`` and ``signs`` holds
+        ``+1.0`` or ``-1.0`` for each state at ``t + dt``.
+
+    Raises:
+        ValueError: If ``overlap_raw`` is not a nonempty square finite matrix, or
+            ``previous_signs`` does not hold one ``+1`` or ``-1`` per state.
+    """
+
+    u_mat = _as_real_f64_array(overlap_raw, "overlap_raw")
+    if u_mat.ndim != 2 or u_mat.shape[0] < 1 or u_mat.shape[0] != u_mat.shape[1]:
+        msg = f"overlap_raw must be a nonempty square 2D array, got shape {u_mat.shape}"
+        raise ValueError(msg)
+    if previous_signs is not None:
+        row_signs = _as_real_f64_array(previous_signs, "previous_signs")
+        if row_signs.shape != (u_mat.shape[0],) or not np.all(np.abs(row_signs) == 1.0):
+            msg = f"previous_signs must hold {u_mat.shape[0]} values of +1 or -1"
+            raise ValueError(msg)
+        u_mat = row_signs[:, None] * u_mat
+
+    u_svd, _, vt_svd = scipy.linalg.svd(u_mat, check_finite=False)
+    signs = _smallest_rotation_signs(u_svd @ vt_svd)
+    return np.ascontiguousarray(u_mat * signs), signs
+
+
 def compute_time_derivative_nac(
     overlap_step: np.ndarray,
     dt_au: float,
@@ -492,8 +555,12 @@ def compute_time_derivative_nac(
     ``expm(T * dt_au)`` can differ from the orthogonalized overlap by column
     signs. For many strongly mixed states the result can be a fraction of a percent
     above the minimum. An exact swap has two equally small rotations that differ
-    only in the sign of the coupling. The ``"hst"`` scheme uses the signs as given and expects
-    a phase-aligned overlap.
+    only in the sign of the coupling. The ``"hst"`` scheme uses the signs as given
+    and expects a phase-aligned overlap.
+
+    Runs over several steps must take ``overlap_step`` from `align_overlap_signs`.
+    Overlaps aligned one step at a time give couplings whose signs no longer match
+    the electronic amplitudes.
 
     Args:
         overlap_step: Square float64 wavefunction overlap matrix of shape
@@ -550,7 +617,7 @@ def compute_time_derivative_nac(
     # Polar / Loewdin orthogonalization: U @ (U^T U)^{-1/2} = U_svd @ Vt_svd.
     u_orth = np.ascontiguousarray(u_svd @ vt_svd, dtype=np.float64)
 
-    log_u = _real_orthogonal_logm(_smallest_rotation(u_orth))
+    log_u = _real_orthogonal_logm(u_orth * _smallest_rotation_signs(u_orth))
     t_raw = log_u / dt_val
     t_mat = 0.5 * (t_raw - t_raw.T)
     if not np.all(np.isfinite(t_mat)):
@@ -773,7 +840,9 @@ def fssh_step(
             shape ``(n_states,)``.
         td_nac_au: Skew-symmetric time-derivative nonadiabatic coupling matrix
             ``T[I, J] = <Psi_I | d/dt | Psi_J>`` of shape
-            ``(n_states, n_states)`` in inverse atomic time units.
+            ``(n_states, n_states)`` in inverse atomic time units. Its state
+            signs must match ``state.amplitudes``. Over several steps, obtain
+            them from `align_overlap_signs`.
         velocities_au: Nuclear velocities of shape ``(n_atoms, 3)`` in atomic
             units at the end of the nuclear step.
         masses_au: Strictly positive nuclear masses of shape ``(n_atoms,)`` in
