@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -39,6 +39,7 @@ from mlx_atomistic.qc._response_exec import (
     RIMetalFP32ResponseExecutor,
 )
 from mlx_atomistic.qc._supplied_results import (
+    _SUPPLIED_ROOT_ENERGY_TOL,
     validate_nondegenerate_root,
     validate_reference_result,
     validate_supplied_root,
@@ -201,6 +202,9 @@ _GMRES_RESTART: int = 20
 # Largest error in Hartree of the Fock matrix behind a close root, for supplied integrals and SCF
 # results. Default SCF thresholds leave about 1e-8 and FP32 integrals about 1e-6.
 _CLOSE_ROOT_FOCK_TOL_HA: float = 1e-7
+# Largest element error of a supplied long-range RI tensor behind a close root. The same tensor
+# rounded to float32 is off by about 1e-8.
+_CLOSE_ROOT_LR_TENSOR_TOL: float = 1e-9
 _GRID_LEVEL_INT_MAP: dict[int, GridLevel] = {
     1: "coarse",
     2: "medium",
@@ -2025,6 +2029,91 @@ def _resolve_tda_gradient_model(
     return spec, mol_grid, density_floor, is_scf_grid
 
 
+def _require_accurate_lr_tensor(
+    factor_lr: _MetricFactor | None,
+    b_lr: np.ndarray,
+    eri_3c_lr_raw: np.ndarray | None,
+) -> None:
+    """Compare a supplied long-range RI tensor with float64 integrals that are in memory.
+
+    Those integrals exist when the metric dropped eigenvectors. Building them only for
+    this check would cost as much as omitting the tensor, so the tensor is refused then.
+    """
+
+    error = math.inf
+    if factor_lr is not None and eri_3c_lr_raw is not None:
+        raw = eri_3c_lr_raw.reshape(eri_3c_lr_raw.shape[0], -1)
+        supplied = b_lr.reshape(b_lr.shape[0], -1)
+        step = max(1, _GRAD_HOST_BUFFER_CAP_BYTES // (8 * raw.shape[0]))
+        error = 0.0
+        for start in range(0, raw.shape[1], step):
+            block = factor_lr.apply_inv_sqrt(raw[:, start : start + step])
+            block -= supplied[:, start : start + step]
+            error = max(error, float(np.max(np.abs(block))))
+    if not error <= _CLOSE_ROOT_LR_TENSOR_TOL:
+        reason = "cannot be verified" if math.isinf(error) else f"is off by {error:.1e}"
+        msg = (
+            "RI-TDA roots within 1e-3 Ha need a long-range RI tensor that is accurate to "
+            f"float64, and the supplied b_tensor_lr {reason}. Omit b_tensor_lr to build it here"
+        )
+        raise ValueError(msg)
+
+
+def _require_supplied_neighbors(
+    amplitudes: np.ndarray,
+    energies: np.ndarray,
+    root0: int,
+    apply_tda: Callable[[np.ndarray], np.ndarray],
+    eps_diff: np.ndarray,
+    *,
+    energy_tol: float,
+) -> None:
+    """Require the close neighbors of a supplied root to be present and in energy order.
+
+    Each root of an exchanged pair is an exact eigenpair, so checking the selected one cannot
+    show that it is the other state. Only the order of the energies of the pair can.
+    """
+
+    vecs = amplitudes.reshape(amplitudes.shape[0], -1)
+
+    def energy_of(vec: np.ndarray) -> float:
+        return float(vec @ apply_tda(vec.reshape(eps_diff.shape)).ravel())
+
+    omega = float(energies[root0])
+    gaps = np.abs(energies - omega)
+    gaps[root0] = np.inf
+    close = np.flatnonzero(gaps <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA)
+    if close.size > 0:
+        selected = energy_of(vecs[root0])
+        for other in close:
+            gap = energy_of(vecs[other]) - selected
+            if not (gap if other > root0 else -gap) > _EXCITED_STATE_DEGENERACY_TOL:
+                msg = (
+                    f"supplied tda_result roots {root0 + 1} and {other + 1} are degenerate or not "
+                    f"in the order of their energies (root {other + 1} is {gap:+.1e} Ha away)"
+                )
+                raise ValueError(msg)
+
+    # A trial vector orthogonal to every supplied root bounds the lowest missing root from above.
+    # One below the next supplied root could be a close neighbor that nobody has seen.
+    above = energies[energies > omega]
+    uncovered = np.where(np.sum(vecs * vecs, axis=0) < 0.5, eps_diff.ravel(), np.inf)
+    seed = int(np.argmin(uncovered))
+    if above.size == 0 or not np.isfinite(uncovered[seed]):
+        return
+    trial = -vecs.T @ vecs[:, seed]
+    trial[seed] += 1.0
+    trial /= float(np.linalg.norm(trial))
+    bound = energy_of(trial)
+    if bound < float(np.min(above)) - energy_tol:
+        msg = (
+            f"supplied tda_result is missing a root above root {root0 + 1} (found an energy at or "
+            f"below {bound:.6f} Ha, next supplied {float(np.min(above)):.6f} Ha). Supply every "
+            "root up to the one above the selected root, or omit tda_result"
+        )
+        raise ValueError(msg)
+
+
 class _NeedsTDAFloat64Integrals(Exception):
     """Internal signal that close RI-TDA roots need float64 integrals."""
 
@@ -2514,6 +2603,8 @@ def _run_ri_tda_gradient_once(
                 "grid_backend='cpu' in rks_config"
             )
             raise ValueError(msg)
+        if b_tensor_lr is not None and b_lr is not None and b_lr.shape[0] > 0:
+            _require_accurate_lr_tensor(factor_lr, b_lr, eri_3c_lr_raw)
         if integrals is None and rks_result is None:
             return
         fock = _build_fock(rks.density_matrix, h_core_work, b_scf)
@@ -2692,7 +2783,10 @@ def _run_ri_tda_gradient_once(
         solve_energies=_solve_check_energies if tda_result is None else None,
     )
     energies = tda.excitation_energies if probe_energies is None else probe_energies
-    if _min_root_gap(energies, root0, omega_ref=omega) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA:
+    is_close_root = (
+        _min_root_gap(energies, root0, omega_ref=omega) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+    )
+    if is_close_root:
         _require_float64_reference()
 
     x_amp = np.ascontiguousarray(phase_sign * tda.amplitudes[root0], dtype=np.float64)
@@ -2857,15 +2951,33 @@ def _run_ri_tda_gradient_once(
             )
             return eps_diff * x_mat + c_act.T @ response @ c_vir
 
-        validate_supplied_root(
-            tda.amplitudes,
-            tda.excitation_energies,
-            root0,
-            _apply_tda,
-            eps_diff,
-            "tda_result",
-            is_fp32="mlx_fp32" in (tda.backend_used, tda.grid_backend_used),
-        )
+        is_fp32 = "mlx_fp32" in (tda.backend_used, tda.grid_backend_used)
+        try:
+            validate_supplied_root(
+                tda.amplitudes,
+                tda.excitation_energies,
+                root0,
+                _apply_tda,
+                eps_diff,
+                "tda_result",
+                is_fp32=is_fp32 and not is_close_root,
+            )
+            _require_supplied_neighbors(
+                tda.amplitudes,
+                tda.excitation_energies,
+                root0,
+                _apply_tda,
+                eps_diff,
+                energy_tol=_SUPPLIED_ROOT_ENERGY_TOL[is_fp32],
+            )
+        except ValueError as exc:
+            if not is_close_root:
+                raise
+            msg = (
+                f"{exc}. Another root lies within 1e-3 Ha, so tda_result must be accurate to "
+                "float64. Omit it, or solve it with backend='cpu' and grid_backend='cpu'"
+            )
+            raise ValueError(msg) from None
 
     if tda_result is not None and resolved_backend == "mlx_fp32":
         with RICPUResponseExecutor(
@@ -3254,14 +3366,20 @@ def run_ri_tda_gradient(
             selected one, and the next root above it unless none exists. A
             root that mixes with a neighbor or is otherwise inaccurate is
             rejected. A missing lower root is rejected when one trial vector
-            reveals it, which does not catch every case. Its SCF and response must
+            reveals it, which does not catch every case. The same holds for a root
+            missing between the selected and the next supplied one. If another
+            supplied root lies within ``1e-3`` Hartree, the result must be accurate
+            to float64 and list the close roots in ascending energy, so most FP32
+            results are rejected there. Its SCF and response must
             both have used the functional parameters, grid, and density floor of
             this gradient. A result that does not record them is not compared.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding. For a target with another root within ``1e-3`` Hartree, they
             are compared with integrals rebuilt in float64.
         b_tensor_lr: Optional precomputed range-separated RI tensor
-            ``B_lr(omega)`` for range-separated hybrids.
+            ``B_lr(omega)`` for range-separated hybrids. For a target with another
+            root within ``1e-3`` Hartree, a tensor that is not accurate to float64
+            or cannot be verified is rejected. Omitting it always works.
         rks_config: Optional `RKSConfig` used when ``rks_result`` is omitted. An
             explicit ``functional``, ``grid``, or ``grid_level`` overrides the
             matching config field. With a result only ``density_floor`` is used,
