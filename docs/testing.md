@@ -149,12 +149,45 @@ uv run --locked --no-default-groups --group test python -m pytest --run-gpu -m g
 uv run --locked --no-default-groups --extra prep --group test python -m pytest --run-perf -m perf
 ```
 
-Linux CPU numerics are the routine correctness baseline. Metal is a local
-development and optimization instrument on Apple Silicon: run `--run-gpu` after
-touching Metal code paths (`metal_kernels.py`, `interaction_engine.py`,
-`dft/_compact.py`, `_metal_precision.py`, `tensornet2.py`, `pet.py`, or
-`_bioemu2_model.py`), and verify that Metal fast paths match CPU results within
-declared floating-point tolerances.
+## Verifying the execution device
+
+Start with the [production operation](./roadmap.md#device-placement) and
+the question the check should answer. A code review or a call-count assertion
+can establish that a redundant calculation was removed. Time an operation
+only when the decision depends on its cost.
+
+1. **Check numerical correctness.** Use a small analytic case or a CPU reference
+   with declared tolerances. For a change to a
+   Metal path, run the focused `--run-gpu` test and check parity on the same
+   inputs. The flag enables the test. The test must select the intended
+   device or backend and verify execution.
+2. **Check dispatch.** Choose the smallest case that still exercises the
+   production kernel, precision and data layout. Record the requested and
+   observed routes. For [automatic QC](#checking-automatic-qc-dispatch),
+   inspect `backend_used` and the `route`, `reason` and `copy_bytes` of each
+   relevant `gemm_info` entry. A small product
+   can run on CPU BLAS even when the solver requests Ozaki. A skipped test,
+   a simulated hardware profile or a CPU fallback leaves GPU execution
+   unverified. A forced Metal run checks the kernel only. Check automatic
+   selection separately when it matters.
+3. **Measure on the target device when needed.** Time CPU work on CPU and
+   Metal work on Metal. For a mixed path, account for the handoff as well as
+   each stage. Prepare inputs before timing a kernel and finish pending work.
+   For lazy MLX results, call `mx.eval` on the outputs before stopping the clock.
+   Include packing, copies and synchronization in a whole-stage measurement.
+   Keep reference calculation and file output outside the interval unless
+   they are part of the operation being measured.
+
+For example, a change to the charge selector needs a CPU check of group
+membership, atom order and charge. A change to the Metal potential kernel
+needs a case that actually evaluates that kernel on the selected field.
+For a change to the handoff, also check how often the field is packed or
+read back. Unified memory still allows copies and synchronization stalls.
+
+Keep daily probes to seconds and label timing `dev-qualitative` with
+`calibration_eligible=false`. If the smallest representative case exceeds
+the development budget, record the unverified route and defer its timing.
+Reserve crossover changes for an approved calibration window.
 
 A Metal test that evaluates many array shapes must limit the MLX buffer cache with
 `mx.set_cache_limit` and restore the old limit in `finally`. MLX 0.33.0 rarely reuses a

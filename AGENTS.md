@@ -26,6 +26,12 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
   metadata. Label every piece of evidence `source`, `project-derived`,
   `historical-frozen`, or `current-verified`, and never treat missing outputs or
   a mismatched source fingerprint as current verification.
+- Before assigning numerical work, [plan device placement](docs/roadmap.md#device-placement)
+  for each operation. Name the production workload, CPU or Metal target,
+  precision, dispatch and fallback conditions, and the smallest check that
+  exercises the intended path. [Verify the executed route](docs/testing.md#verifying-the-execution-device)
+  before reporting a target-device result. A CPU reference establishes
+  correctness only for the code it runs.
 - CPU numerics are the routine correctness baseline, and `pytest` defaults to
   the CPU backend. The opt-in markers `reference`, `data`, `gpu`, `perf` stay
   skipped unless their matching flag is passed. Pass `--run-gpu` after touching
