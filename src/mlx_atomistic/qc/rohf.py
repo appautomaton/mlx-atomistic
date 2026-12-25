@@ -133,7 +133,7 @@ class ROHFConfig:
     """Configuration for density-fitted restricted open-shell Hartree-Fock SCF.
 
     Attributes:
-        max_iterations: Maximum number of Fock builds. At most 60 DIIS
+        max_iterations: Maximum number of Fock builds, 150 by default. At most 60 DIIS
             iterations come first, and ``diis_space``, ``damping`` and
             ``level_shift`` apply only there. The rest are second-order steps
             and float64 checks of ``"mlx_fp32"`` states. The Hessian products
@@ -163,7 +163,7 @@ class ROHFConfig:
         ozaki_min_ops: Minimum ``2*m*n*k`` flop count for Ozaki-II dispatch.
     """
 
-    max_iterations: int = 100
+    max_iterations: int = 150
     energy_tol: float = _DEFAULT_ENERGY_TOL
     density_tol: float = _DEFAULT_DENSITY_TOL
     grad_tol: float = 1e-8
