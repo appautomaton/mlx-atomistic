@@ -456,6 +456,137 @@ def test_oadf_gate_analytical_stiff_coarse_split_invariance_and_blanks():
     assert not res_bins.net_delayed_photons.flags.writeable
 
 
+def test_oadf_gate_whole_protocol_factorial_controls_and_gate_primary_suppression():
+    rates = PhotophysicalRates(
+        2.0e8,
+        1.0e8,
+        1.0e6,
+        1.0e5,  # 10 us intrinsic T1 lifetime
+        9.9e11,
+        1.0e10,
+        2.0e-16,
+        1.0e-17,
+        515.0,
+        830.0,
+    )
+    gate_2bin = [(1.0e-6, 11.0e-6), (11.0e-6, 21.0e-6)]
+
+    # (a) Exact nondefault secondary-off blank with nonzero gate_primary_intensity_w_cm2.
+    res_oracle = simulate_oadf_gate(
+        rates,
+        gate_windows_s=gate_2bin,
+        prep_primary_intensity_w_cm2=5.0e4,
+        secondary_intensity_w_cm2=0.0,
+        gate_primary_intensity_w_cm2=100.0,
+        detection_efficiency=0.5,
+    )
+    np.testing.assert_array_equal(res_oracle.both_photons, res_oracle.pump_only_photons)
+    np.testing.assert_array_equal(res_oracle.secondary_only_photons, res_oracle.dark_photons)
+    np.testing.assert_array_equal(res_oracle.net_delayed_photons, np.zeros(2))
+    assert res_oracle.total_net_delayed_photons == 0.0
+    assert res_oracle.inferred_decay_lifetime_s is None
+
+    # (b) Secondary-off and primary-off blanks with nonzero active beams on the other channel.
+    blank_specs = [
+        (5.0e4, 0.0, 0.0, 100.0),
+        (0.0, 1.0e3, 2.0e3, 0.0),
+        (0.0, 1.0e3, 0.0, 0.0),
+    ]
+    for i1_p, i2_p, i2_g, i1_g in blank_specs:
+        res_blank = simulate_oadf_gate(
+            rates,
+            gate_windows_s=gate_2bin,
+            prep_primary_intensity_w_cm2=i1_p,
+            prep_secondary_intensity_w_cm2=i2_p,
+            secondary_intensity_w_cm2=i2_g,
+            gate_primary_intensity_w_cm2=i1_g,
+            detection_efficiency=0.5,
+        )
+        np.testing.assert_array_equal(res_blank.net_delayed_photons, np.zeros(2))
+        assert res_blank.total_net_delayed_photons == 0.0
+        assert res_blank.inferred_decay_lifetime_s is None
+
+    # (c) Nonzero prep_secondary_intensity_w_cm2 must stay excluded from pump_only prep.
+    #     Use a high-yield OADF rate set where prep_secondary strongly alters T1 shelving.
+    rates_strong = PhotophysicalRates(
+        2.0e8,
+        1.0e8,
+        1.0e6,
+        4.0e3,
+        1.0e11,
+        1.0e10,
+        2.0e-16,
+        5.0e-17,
+        515.0,
+        800.0,
+    )
+    res_prep_sec = simulate_oadf_gate(
+        rates_strong,
+        gate_windows_s=gate_2bin,
+        prep_primary_intensity_w_cm2=5.0e4,
+        prep_secondary_intensity_w_cm2=1.0e3,
+        secondary_intensity_w_cm2=2.0e3,
+        gate_primary_intensity_w_cm2=0.0,
+        detection_efficiency=0.5,
+    )
+    res_pump_ctrl = simulate_oadf_gate(
+        rates_strong,
+        gate_windows_s=gate_2bin,
+        prep_primary_intensity_w_cm2=5.0e4,
+        prep_secondary_intensity_w_cm2=0.0,
+        secondary_intensity_w_cm2=0.0,
+        gate_primary_intensity_w_cm2=0.0,
+        detection_efficiency=0.5,
+    )
+    # pump_only uses (i1_prep, 0.0) preparation, matching the explicit secondary-off control.
+    np.testing.assert_allclose(
+        res_prep_sec.pump_only_photons, res_pump_ctrl.both_photons, rtol=1e-14, atol=0.0
+    )
+    # Confirm prep_secondary actually shifted the both prepared state relative to pump_only prep.
+    assert not np.allclose(
+        res_prep_sec.prepared_populations, res_pump_ctrl.prepared_populations, rtol=1e-3
+    )
+    # Also verify pump_only differs from leaking i2_prep into pump_only on a short early gate
+    # where prompt S1 emission depends on prep_secondary depletion of T1.
+    early_gate = [(0.0, 20.0e-9)]
+    res_early = simulate_oadf_gate(
+        rates_strong,
+        gate_windows_s=early_gate,
+        prep_primary_intensity_w_cm2=5.0e4,
+        prep_secondary_intensity_w_cm2=1.0e5,
+        secondary_intensity_w_cm2=2.0e3,
+    )
+    res_early_pump = simulate_oadf_gate(
+        rates_strong,
+        gate_windows_s=early_gate,
+        prep_primary_intensity_w_cm2=5.0e4,
+        prep_secondary_intensity_w_cm2=0.0,
+        secondary_intensity_w_cm2=0.0,
+    )
+    np.testing.assert_allclose(
+        res_early.pump_only_photons, res_early_pump.both_photons, rtol=1e-14, atol=0.0
+    )
+    # Prompt S1 photons under leaked prep_secondary=1e5 would exceed pump_only by > 4x.
+    leaked_s1_ratio = float(
+        res_early.prepared_populations[1] / res_early_pump.prepared_populations[1]
+    )
+    assert leaked_s1_ratio > 4.0
+
+    # Active OADF with gate_primary_intensity_w_cm2 > 0 produces nonzero net signal
+    # while suppressing pump-off inferred_decay_lifetime_s to None.
+    res_active_gp = simulate_oadf_gate(
+        rates_strong,
+        gate_windows_s=gate_2bin,
+        prep_primary_intensity_w_cm2=5.0e4,
+        secondary_intensity_w_cm2=2.0e3,
+        gate_primary_intensity_w_cm2=50.0,
+        detection_efficiency=0.5,
+    )
+    assert np.all(res_active_gp.net_delayed_photons > 0.0)
+    assert res_active_gp.total_net_delayed_photons > 0.0
+    assert res_active_gp.inferred_decay_lifetime_s is None
+
+
 def test_oracle_counterexample3_parameter_non_identifiability_fast_vs_slow_tn():
     # Oracle Counterexample #3: product-equivalent (sigma, Y1, Y0) models match asymptotically
     # in the fast-Tn relaxation limit (Gamma >> k_exc2, 1/dt) and diverge at slow finite Gamma.

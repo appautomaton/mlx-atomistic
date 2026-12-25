@@ -2573,9 +2573,11 @@ class OADFGateResult:
             gates.
         inferred_decay_lifetime_s: Observable-only decay lifetime in seconds
             regressed strictly from ``net_delayed_photons`` across
-            non-overlapping equal-width gates with a negative log-count slope,
-            or ``None`` when accepted gates have unequal widths or no decaying
-            net delayed photon signal is present.
+            non-overlapping equal-width gates with a negative log-count slope
+            under pump-off gate conditions
+            (``gate_primary_intensity_w_cm2 == 0.0``), or ``None`` when gate
+            primary excitation is active, accepted gates have unequal widths,
+            or no decaying net delayed photon signal is present.
     """
 
     gate_windows_s: np.ndarray
@@ -2626,15 +2628,20 @@ def simulate_oadf_gate(
 
     Integrates detected photons ``C = int_{t_start}^{t_end} eta * k_r * p[S1](t) dt``
     analytically over every gate window using exact scaling-and-squaring of the
-    augmented generator ``[[K, 0], [c^T, 0]]``. Evaluates all four matched
-    controls (``both``, ``pump_only``, ``secondary_only``, and ``dark``) with
-    identical preparation duration and gate windows. Any inferred decay
-    lifetime is derived strictly from ``net_delayed_photons`` across
-    non-overlapping equal-width gate bins with a negative log-count slope
-    (positive observed decay rate ``k_obs = -slope > 0``). It returns ``None``
-    when accepted gate bins have unequal widths or when no decaying net delayed
-    photon signal is present, and it never substitutes latent dark-state
-    populations or generator eigenvalues.
+    augmented generator ``[[K, 0], [c^T, 0]]``. Evaluates all four whole-protocol
+    2x2 factorial beam-toggle controls with identical preparation duration and
+    gate windows: ``both`` (primary on, secondary on), ``pump_only`` (primary
+    on, secondary off in both prep and gate), ``secondary_only`` (primary off
+    in both prep and gate, secondary on), and ``dark`` (both beams off in prep
+    and gate). Any inferred decay lifetime is derived strictly from
+    ``net_delayed_photons`` across non-overlapping equal-width gate bins with a
+    negative log-count slope (positive observed decay rate
+    ``k_obs = -slope > 0``) only under pump-off gate conditions
+    (``gate_primary_intensity_w_cm2 == 0.0``). It returns ``None`` when
+    ``gate_primary_intensity_w_cm2 > 0.0``, when accepted gate bins have
+    unequal widths, or when no decaying net delayed photon signal is present,
+    and it never substitutes latent dark-state populations or generator
+    eigenvalues.
 
     Args:
         rates: Validated `PhotophysicalRates` parameter container.
@@ -2747,19 +2754,32 @@ def simulate_oadf_gate(
             return solve_master_equation(k_prep, p0, [0.0]).steady_state.copy()
         return solve_master_equation(k_prep, p0, [t_prep]).populations[0].copy()
 
-    # Four matched illumination conditions: (prep_i1, prep_i2, gate_i1, gate_i2).
-    k_prep_both = _build_k(i1_prep, i2_prep)
-    k_prep_sec = _build_k(0.0, i2_prep)
+    # Whole-protocol 2x2 factorial beam toggles: (primary_enabled, secondary_enabled).
     k_prep_dark = _build_k(0.0, 0.0)
-
-    p_prep_both = _prepare_state(k_prep_both)
-    p_prep_pump = p_prep_both.copy()
-    p_prep_sec = _prepare_state(k_prep_sec)
     p_prep_dark = _prepare_state(k_prep_dark)
+
+    if i1_prep == 0.0 and i2_prep == 0.0:
+        p_prep_both = p_prep_dark.copy()
+    else:
+        p_prep_both = _prepare_state(_build_k(i1_prep, i2_prep))
+
+    if i2_prep == 0.0:
+        p_prep_pump = p_prep_both.copy()
+    elif i1_prep == 0.0:
+        p_prep_pump = p_prep_dark.copy()
+    else:
+        p_prep_pump = _prepare_state(_build_k(i1_prep, 0.0))
+
+    if i1_prep == 0.0:
+        p_prep_sec = p_prep_both.copy()
+    elif i2_prep == 0.0:
+        p_prep_sec = p_prep_dark.copy()
+    else:
+        p_prep_sec = _prepare_state(_build_k(0.0, i2_prep))
 
     k_gate_both = _build_k(i1_gate, i2_gate)
     k_gate_pump = _build_k(i1_gate, 0.0)
-    k_gate_sec = k_gate_both
+    k_gate_sec = _build_k(0.0, i2_gate)
     k_gate_dark = _build_k(0.0, 0.0)
 
     c_vec = np.zeros(n_states, dtype=np.float64)
@@ -2779,7 +2799,7 @@ def simulate_oadf_gate(
         dt_k = float(dts[k_idx])
         max_norm = max(
             float(np.linalg.norm(k_g * dt_k, ord=1))
-            for k_g in (k_gate_both, k_gate_pump, k_gate_dark)
+            for k_g in (k_gate_both, k_gate_pump, k_gate_sec, k_gate_dark)
         )
         if not np.isfinite(max_norm):
             msg = "OADF gate propagation norm overflowed to a non-finite value"
@@ -2850,12 +2870,16 @@ def simulate_oadf_gate(
 
     both_c = _integrate_condition(p_prep_both, (i1_gate, i2_gate), k_gate_both)
     pump_c = _integrate_condition(p_prep_pump, (i1_gate, 0.0), k_gate_pump)
-    sec_c = _integrate_condition(p_prep_sec, (i1_gate, i2_gate), k_gate_sec)
+    sec_c = _integrate_condition(p_prep_sec, (0.0, i2_gate), k_gate_sec)
     dark_c = _integrate_condition(p_prep_dark, (0.0, 0.0), k_gate_dark)
 
-    net_c = np.ascontiguousarray(both_c - pump_c - sec_c + dark_c, dtype=np.float64)
+    if i1_prep == 0.0 and i1_gate == 0.0:
+        net_raw = (both_c - sec_c) - (pump_c - dark_c)
+    else:
+        net_raw = (both_c - pump_c) - (sec_c - dark_c)
+    net_c = np.ascontiguousarray(net_raw, dtype=np.float64)
     total_net = float(np.sum(net_c))
-    inferred_tau = _infer_oadf_decay_lifetime(windows, net_c, floor)
+    inferred_tau = _infer_oadf_decay_lifetime(windows, net_c, floor) if i1_gate == 0.0 else None
 
     windows_ro = np.array(windows, dtype=np.float64, copy=True)
     prep_ro = np.ascontiguousarray(p_prep_both, dtype=np.float64)
