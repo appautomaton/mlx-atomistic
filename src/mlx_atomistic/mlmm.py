@@ -21,6 +21,7 @@ from typing import Any, ClassVar
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic._metal_precision import matmul_fp32
 from mlx_atomistic.artifacts import PreparedMLXArtifact
 from mlx_atomistic.core import Cell, _matmul_3x3, as_mx_array
 from mlx_atomistic.mlip import MLIPForceTerm
@@ -81,6 +82,77 @@ _RECIPROCAL_CUTOFF_PER_ANGSTROM = 2.0
 _RECIPROCAL_TAIL_LIMIT = 3.0e-6
 # Forces on the solute and on its environment for given charge differences.
 _PartForces = Callable[[mx.array], tuple[mx.array, mx.array]]
+# Degree-12 Chebyshev polynomial coefficients (highest power first) for
+# erfcx(x) / t with t = 2 / (x + 2) and u = 1 - 2 * t in [-1, 1], following
+# Shepherd and Laframboise (1981). Relative error is below 2e-9 in float64 and
+# below 3e-7 in float32 across all x >= 0 without branching or division by x.
+_ERFCX_CHEBYSHEV_COEFFS: tuple[float, ...] = (
+    -8.5088685118e-06,
+    1.3273962967e-06,
+    6.7687803059e-05,
+    3.2951537339e-05,
+    -3.2810014401e-04,
+    -4.2702014905e-04,
+    1.5440476812e-03,
+    3.2418548947e-03,
+    -1.0755116152e-02,
+    -1.8221384246e-02,
+    1.3973603266e-01,
+    -3.4358033297e-01,
+    5.1079135276e-01,
+)
+
+
+def _erfcx_nonnegative(x: mx.array) -> mx.array:
+    """Evaluate the scaled complementary error function ``exp(x**2) * erfc(x)``.
+
+    Args:
+        x: Non-negative real MLX array.
+
+    Returns:
+        MLX array with the same shape and dtype as ``x`` containing ``erfcx(x)``.
+    """
+
+    t = 2.0 / (x + 2.0)
+    u = 1.0 - 2.0 * t
+    poly = mx.array(_ERFCX_CHEBYSHEV_COEFFS[0], dtype=x.dtype)
+    for coeff in _ERFCX_CHEBYSHEV_COEFFS[1:]:
+        poly = poly * u + coeff
+    return t * poly
+
+
+def _erfc_exp_nonnegative(x: mx.array, exp_neg_x2: mx.array) -> mx.array:
+    """Evaluate ``erfc(x)`` for ``x >= 0`` reusing a precomputed ``exp(-x**2)``.
+
+    Args:
+        x: Non-negative real MLX array.
+        exp_neg_x2: Precomputed ``mx.exp(-(x * x))`` array matching ``x``.
+
+    Returns:
+        Cancellation-free ``erfc(x)`` array matching ``x``.
+    """
+
+    return _erfcx_nonnegative(x) * exp_neg_x2
+
+
+def _erfc_nonnegative(x: mx.array) -> mx.array:
+    """Evaluate ``erfc(x)`` for ``x >= 0`` without ``1.0 - erf(x)`` cancellation.
+
+    Uses Cody's exact-square splitting before exponentiation so ``float32``
+    rounding of ``x * x`` does not amplify at large ``x``.
+
+    Args:
+        x: Non-negative real MLX array.
+
+    Returns:
+        Cancellation-free ``erfc(x)`` array matching ``x``.
+    """
+
+    limit = 12.0 if x.dtype == mx.float32 else 28.0
+    x_clamped = mx.minimum(x, limit)
+    x_hi = mx.floor(16.0 * x_clamped) * 0.0625
+    exp_neg_x2 = mx.exp(-(x_hi * x_hi)) * mx.exp(-(x_clamped - x_hi) * (x_clamped + x_hi))
+    return _erfc_exp_nonnegative(x, exp_neg_x2)
 
 
 class SoluteGeometryError(ValueError):
@@ -708,8 +780,11 @@ class AceFFRespSoluteForceTerm(AceFFSoluteForceTerm):
         delta = delta - lengths * mx.round(delta / lengths)
         r2 = mx.sum(delta * delta, axis=-1)
         distance = mx.sqrt(r2)
-        pair_potential = self._sources * (1.0 - mx.erf(self.alpha * distance)) / distance
-        gaussian = (2.0 * self.alpha / float(np.sqrt(np.pi))) * mx.exp(-(self.alpha**2) * r2)
+        alpha_distance = self.alpha * distance
+        exp_term = mx.exp(-(self.alpha**2) * r2)
+        erfc_term = _erfc_exp_nonnegative(alpha_distance, exp_term)
+        pair_potential = self._sources * erfc_term / distance
+        gaussian = (2.0 * self.alpha / float(np.sqrt(np.pi))) * exp_term
         radial = (pair_potential + self._sources * gaussian) / r2
         # Force on solute atom i from environment atom j for unit charge on i.
         unit_forces = radial[..., None] * delta
@@ -801,7 +876,12 @@ class _ReciprocalLattice:
         rows, columns = (mx.conj(factor) for factor in waves)
         terms = rows * mx.matmul(columns, density.T)
         terms_z = rows * mx.matmul(columns, (density * self._axes[2]).T)
-        field_xy = -mx.matmul(mx.imag(terms), self._k_rows)
+        imag_terms = mx.imag(terms)
+        if imag_terms.shape[0] <= 1:
+            # Avoid MLX block_masked_mm gemv kernel misses for M <= 1 with narrow N = 2.
+            field_xy = -mx.sum(imag_terms[:, :, None] * self._k_rows[None, :, :], axis=1)
+        else:
+            field_xy = -matmul_fp32(imag_terms, self._k_rows)
         field_z = -mx.sum(mx.imag(terms_z), axis=1, keepdims=True)
         return mx.sum(mx.real(terms), axis=1), mx.concatenate([field_xy, field_z], axis=1)
 

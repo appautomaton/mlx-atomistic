@@ -322,16 +322,81 @@ def synthetic_resp():
     return config, TensorNet2Weights.from_state_dict(arrays, config), raw, state
 
 
+@pytest.fixture(scope="module")
+def resp_oracle(synthetic_resp):
+    """Return a bounded FP64 RESP forward cache keyed on charge, active indices, and geometry."""
+
+    _, _, raw, state = synthetic_resp
+
+    @functools.lru_cache(maxsize=512)
+    def evaluate(
+        total_charge: int,
+        active_bytes: bytes,
+        atomic_numbers_bytes: bytes,
+        coordinates_bytes: bytes,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        del active_bytes
+        atomic_numbers = np.frombuffer(atomic_numbers_bytes, dtype=np.int32)
+        molecule = np.frombuffer(coordinates_bytes, dtype=np.float64).reshape(-1, 3)
+        energy, charges = tensornet2_resp_numpy_forward(
+            raw,
+            state,
+            atomic_numbers,
+            molecule,
+            q=np.array([float(total_charge)]),
+        )
+        energy_arr = np.asarray(energy, dtype=np.float64)
+        charges_arr = np.asarray(charges, dtype=np.float64)
+        energy_arr.setflags(write=False)
+        charges_arr.setflags(write=False)
+        return energy_arr, charges_arr
+
+    def call(
+        atomic_numbers: np.ndarray,
+        active_indices: np.ndarray,
+        molecule: np.ndarray,
+        total_charge: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        z_arr = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
+        active_arr = np.ascontiguousarray(active_indices, dtype=np.int64)
+        pos_arr = np.ascontiguousarray(molecule, dtype=np.float64)
+        return evaluate(int(total_charge), active_arr.tobytes(), z_arr.tobytes(), pos_arr.tobytes())
+
+    call.cache_info = evaluate.cache_info
+    return call
+
+
+@pytest.fixture(scope="module")
+def charged_alanine_fixtures(alanine, tmp_path_factory):
+    """Cache prepared, stripped, and on-disk alanine fixtures once per net solute charge."""
+
+    base_dir = tmp_path_factory.mktemp("charged_alanine")
+    cache: dict[int, tuple[object, object, object]] = {}
+
+    def get(solute_charge: int):
+        if solute_charge not in cache:
+            charged = (
+                alanine
+                if solute_charge == 0
+                else _prepared_with_charged_solute(alanine, solute_charge)
+            )
+            stripped = strip_solute_internal_terms(
+                charged, SOLUTE, expected_charge=solute_charge
+            )
+            artifact = artifact_from_disk(stripped, base_dir / f"q_{solute_charge}")
+            cache[solute_charge] = (charged, stripped, artifact)
+        return cache[solute_charge]
+
+    return get
+
+
 # --- 1. prep/mlmm.py: strip_solute_internal_terms with charged solutes -------------------
 
 
 @pytest.mark.parametrize("expected_charge", [-2, 1])
-def test_strip_charged_solute_with_counterions(alanine, expected_charge, tmp_path):
-    charged = _prepared_with_charged_solute(alanine, expected_charge)
+def test_strip_charged_solute_with_counterions(charged_alanine_fixtures, expected_charge):
+    charged, stripped, artifact = charged_alanine_fixtures(expected_charge)
     assert str(np.asarray(charged.pme_background_policy)[0]) == "reject_non_neutral"
-    stripped = strip_solute_internal_terms(
-        charged, SOLUTE, expected_charge=expected_charge
-    )
     record = stripped.metadata.protocol_metadata["mlmm"]
     assert record["solute_charge"] == expected_charge
     assert type(record["solute_charge"]) is int
@@ -340,7 +405,6 @@ def test_strip_charged_solute_with_counterions(alanine, expected_charge, tmp_pat
         0.0, abs=1.0e-4
     )
 
-    artifact = artifact_from_disk(stripped, tmp_path / f"q_{expected_charge}")
     system, terms, _ = build_mlx_system_from_artifact(artifact)
     assert system.atom_count == charged.atom_count
     assert any(term.name == "nonbonded" for term in terms)
@@ -353,8 +417,8 @@ def test_strip_default_records_zero_solute_charge(alanine):
     assert type(record["solute_charge"]) is int
 
 
-def test_strip_rejects_mismatched_and_invalid_charges(alanine):
-    charged_m2 = _prepared_with_charged_solute(alanine, -2)
+def test_strip_rejects_mismatched_and_invalid_charges(alanine, charged_alanine_fixtures):
+    charged_m2, _, _ = charged_alanine_fixtures(-2)
     with pytest.raises(SoluteStripError, match="solute charge must be zero"):
         strip_solute_internal_terms(charged_m2, SOLUTE)
     with pytest.raises(SoluteStripError, match="solute charge must be -1 e"):
@@ -532,12 +596,10 @@ def test_solute_force_term_charged_matches_central_fd(synthetic_aceff, total_cha
 
 @pytest.mark.parametrize("total_charge", [-2, 1])
 def test_solute_from_artifact_reads_charge_and_rejects_mismatch(
-    alanine, synthetic_aceff, total_charge, tmp_path
+    charged_alanine_fixtures, synthetic_aceff, total_charge
 ):
     config, weights, _, _ = synthetic_aceff
-    charged = _prepared_with_charged_solute(alanine, total_charge)
-    stripped = strip_solute_internal_terms(charged, SOLUTE, expected_charge=total_charge)
-    artifact = artifact_from_disk(stripped, tmp_path / f"art_{total_charge}")
+    charged, _, artifact = charged_alanine_fixtures(total_charge)
 
     term = AceFFSoluteForceTerm.from_artifact(artifact, weights, config)
     assert term.total_charge == total_charge
@@ -565,11 +627,10 @@ def test_solute_from_artifact_reads_charge_and_rejects_mismatch(
 
 
 def test_solute_from_artifact_legacy_metadata_defaults_to_zero(
-    alanine, synthetic_aceff, tmp_path
+    charged_alanine_fixtures, synthetic_aceff
 ):
     config, weights, _, _ = synthetic_aceff
-    stripped = strip_solute_internal_terms(alanine, SOLUTE)
-    artifact = artifact_from_disk(stripped, tmp_path / "legacy")
+    _, _, artifact = charged_alanine_fixtures(0)
     # Simulate an artifact saved before solute_charge was recorded.
     legacy_meta = dict(artifact.metadata)
     legacy_mlmm = dict(legacy_meta["protocol_metadata"]["mlmm"])
@@ -670,8 +731,10 @@ def _fp64_ewald_potential(positions, active, charges, alpha, *, reciprocal=True)
 
 @pytest.mark.parametrize("total_charge", [-2, -1])
 @pytest.mark.parametrize("arm", ["static", "dynamic"])
-def test_resp_charged_solute_energy_charges_and_fd_forces(synthetic_resp, total_charge, arm):
-    config, weights, raw, state = synthetic_resp
+def test_resp_charged_solute_energy_charges_and_fd_forces(
+    synthetic_resp, resp_oracle, total_charge, arm
+):
+    config, weights, _, _ = synthetic_resp
     box_data = _build_solvated_charged_box(total_charge, seed=70 + total_charge)
     active = box_data["active"]
     charges = box_data["charges"]
@@ -730,8 +793,8 @@ def test_resp_charged_solute_energy_charges_and_fd_forces(synthetic_resp, total_
     assert abs(float(np.sum(q_resp_mlx - charges[active]))) <= CHARGE_SUM_LIMIT_E
 
     # Independent FP64 Ewald energy difference E_Ewald(q_used) - E_Ewald(q_mm).
-    model_e_fp64, q_resp_fp64 = tensornet2_resp_numpy_forward(
-        raw, state, box_data["atomic_numbers"], solute_start, q=np.array([float(total_charge)])
+    model_e_fp64, q_resp_fp64 = resp_oracle(
+        box_data["atomic_numbers"], active, solute_start, total_charge
     )
     q_used = static_q if arm == "static" else q_resp_fp64[:, -1]
     phi_fp64 = _fp64_ewald_potential(start, active, charges, ALPHA, reciprocal=True)
@@ -761,9 +824,7 @@ def test_resp_charged_solute_energy_charges_and_fd_forces(synthetic_resp, total_
 
     # Full central finite-difference force verification (including -(dq/dR)^T (dE/dq)).
     def _reference_total_energy(pos: np.ndarray) -> float:
-        e_mol, q_all = tensornet2_resp_numpy_forward(
-            raw, state, box_data["atomic_numbers"], pos[active], q=np.array([float(total_charge)])
-        )
+        e_mol, q_all = resp_oracle(box_data["atomic_numbers"], active, pos[active], total_charge)
         q_arm = static_q if arm == "static" else q_all[:, -1]
         phi = _fp64_ewald_potential(pos, active, charges, ALPHA, reciprocal=True)
         return float(EV * e_mol.item() + (q_arm - charges[active]) @ phi)
@@ -802,25 +863,18 @@ def test_resp_charged_solute_energy_charges_and_fd_forces(synthetic_resp, total_
         _, fixed_forces_mx, _ = fixed_at_q.energy_forces_with_components(mx.array(stored), cell)
         response = forces - np.asarray(fixed_forces_mx, dtype=np.float64)
         expected_response = np.zeros_like(forces)
-        expected_response[active] = EV * (
-            tensornet2_resp_numpy_forces(
-                raw,
-                state,
-                box_data["atomic_numbers"],
-                solute_start,
-                q=np.array([float(total_charge)]),
-                charge_cotangent=phi_fp64 / EV,
-                eps=1.0e-5,
-            )
-            - tensornet2_resp_numpy_forces(
-                raw,
-                state,
-                box_data["atomic_numbers"],
-                solute_start,
-                q=np.array([float(total_charge)]),
-                eps=1.0e-5,
-            )
-        )
+        solute_response = np.zeros_like(solute_start)
+        for idx in np.ndindex(solute_start.shape):
+            plus = solute_start.copy()
+            minus = solute_start.copy()
+            plus[idx] += step
+            minus[idx] -= step
+            _, q_plus = resp_oracle(box_data["atomic_numbers"], active, plus, total_charge)
+            _, q_minus = resp_oracle(box_data["atomic_numbers"], active, minus, total_charge)
+            solute_response[idx] = -(
+                float(phi_fp64 @ q_plus[:, -1]) - float(phi_fp64 @ q_minus[:, -1])
+            ) / (2.0 * step)
+        expected_response[active] = solute_response
         assert np.abs(expected_response[active]).max() / EV > 10.0 * FORCE_LIMIT_EV_ANGSTROM
         np.testing.assert_allclose(
             response / EV, expected_response / EV, rtol=0.0, atol=FORCE_LIMIT_EV_ANGSTROM
@@ -863,11 +917,9 @@ def test_resp_charged_ewald_is_alpha_independent_with_neutral_difference(synthet
     assert float(np.ptp(embeddings)) <= EWALD_DIFF_LIMIT_KJ_MOL
 
 
-def test_resp_from_artifact_and_charge_validation(alanine, synthetic_resp, tmp_path):
+def test_resp_from_artifact_and_charge_validation(charged_alanine_fixtures, synthetic_resp):
     config, weights, _, _ = synthetic_resp
-    charged = _prepared_with_charged_solute(alanine, -2)
-    stripped = strip_solute_internal_terms(charged, SOLUTE, expected_charge=-2)
-    artifact = artifact_from_disk(stripped, tmp_path / "resp_m2")
+    charged, _, artifact = charged_alanine_fixtures(-2)
 
     term = AceFFRespSoluteForceTerm.from_artifact(artifact, weights, config, arm="dynamic")
     assert term.total_charge == -2
