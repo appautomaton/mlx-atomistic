@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -9,6 +10,15 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
+from mlx_atomistic.qc._gto_kernels import (
+    _check_finite_array,
+    _expand_basis,
+    _gaussian_pair_decay,
+    _hermite_e_1d,
+    _transform_2d_block,
+)
+from mlx_atomistic.qc._spherical import cart_exponents
+from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.excited import (
     ADC2Result,
     CISDResult,
@@ -20,6 +30,7 @@ from mlx_atomistic.qc.excited import (
 __all__ = [
     "StateTrackingError",
     "StateTrackingResult",
+    "compute_cross_ao_overlap",
     "match_excited_states",
     "project_cis_amplitudes_across_geometries",
     "resolve_tracked_root",
@@ -165,6 +176,141 @@ class StateTrackingResult:
         )
 
 
+def compute_cross_ao_overlap(
+    basis_ref: BasisSet,
+    basis_target: BasisSet,
+) -> np.ndarray:
+    """Compute the cross-geometry AO overlap matrix ``<chi_{mu, ref} | chi_{nu, target}>``.
+
+    Evaluates exact float64 McMurchie-Davidson overlap integrals between two
+    Gaussian orbital `BasisSet` instances (for example, the same molecule at
+    two displaced nuclear geometries) with matching Cartesian or spherical
+    angular conventions. When ``basis_ref`` and ``basis_target`` share the same
+    centers and shells, matches `compute_overlap` to machine precision.
+
+    Args:
+        basis_ref: Reference orbital `BasisSet` defining the row AO functions.
+        basis_target: Target orbital `BasisSet` defining the column AO
+            functions. Must have the same ``spherical`` flag as ``basis_ref``.
+
+    Returns:
+        Contiguous float64 array of shape ``(basis_ref.n_ao, basis_target.n_ao)``
+        holding ``<chi_{mu, ref} | chi_{nu, target}>``.
+
+    Raises:
+        ValueError: If either argument is not a `BasisSet`, if their
+            ``spherical`` conventions differ, or if intermediate exponents or
+            integrals overflow to non-finite values.
+    """
+
+    if not isinstance(basis_ref, BasisSet):
+        msg = f"basis_ref must be a BasisSet, got {type(basis_ref).__name__}"
+        raise ValueError(msg)
+    if not isinstance(basis_target, BasisSet):
+        msg = f"basis_target must be a BasisSet, got {type(basis_target).__name__}"
+        raise ValueError(msg)
+    if basis_ref.spherical != basis_target.spherical:
+        msg = (
+            "basis_ref and basis_target must use the same spherical convention, "
+            f"got {basis_ref.spherical} vs {basis_target.spherical}"
+        )
+        raise ValueError(msg)
+
+    subs_ref = _expand_basis(basis_ref)
+    subs_tgt = _expand_basis(basis_target)
+    out = np.zeros((basis_ref.n_ao, basis_target.n_ao), dtype=np.float64)
+
+    buckets: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for i_ref, sa in enumerate(subs_ref):
+        for j_tgt, sb in enumerate(subs_tgt):
+            buckets.setdefault((sa.ang, sb.ang), []).append((i_ref, j_tgt))
+
+    for (l_a, l_b), pairs in buckets.items():
+        kept: list[tuple[int, int]] = []
+        starts: list[int] = []
+        p_chunks: list[np.ndarray] = []
+        pa_chunks: list[np.ndarray] = []
+        pb_chunks: list[np.ndarray] = []
+        k_chunks: list[np.ndarray] = []
+        c_chunks: list[np.ndarray] = []
+        cursor = 0
+
+        for idx_a, idx_b in pairs:
+            sa = subs_ref[idx_a]
+            sb = subs_tgt[idx_b]
+            alpha = sa.exponents[:, None]
+            beta = sb.exponents[None, :]
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                p = (alpha + beta).ravel()
+            if not np.all(np.isfinite(p)) or bool(np.any(p <= 0.0)):
+                msg = "combined primitive exponents overflowed to non-finite values"
+                raise ValueError(msg)
+            alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()
+            beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
+            ab = sa.center - sb.center
+            r_norm = math.hypot(float(ab[0]), float(ab[1]), float(ab[2]))
+            _, k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                c_ab = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel()
+                p_pos = (
+                    (alpha_f / p)[:, None] * sa.center[None, :]
+                    + (beta_f / p)[:, None] * sb.center[None, :]
+                )
+            pa = p_pos - sa.center[None, :]
+            pb = p_pos - sb.center[None, :]
+
+            kept.append((idx_a, idx_b))
+            starts.append(cursor)
+            cursor += p.shape[0]
+            p_chunks.append(p)
+            pa_chunks.append(pa)
+            pb_chunks.append(pb)
+            k_chunks.append(k_ab)
+            c_chunks.append(c_ab)
+
+        if not kept:
+            continue
+
+        p_all = np.concatenate(p_chunks)
+        pa_all = np.concatenate(pa_chunks, axis=0)
+        pb_all = np.concatenate(pb_chunks, axis=0)
+        k_all = np.concatenate(k_chunks)
+        c_all = np.concatenate(c_chunks)
+        starts_arr = np.asarray(starts, dtype=np.intp)
+
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            ex = _hermite_e_1d(l_a, l_b, p_all, pa_all[:, 0], pb_all[:, 0])[:, :, 0, :]
+            ey = _hermite_e_1d(l_a, l_b, p_all, pa_all[:, 1], pb_all[:, 1])[:, :, 0, :]
+            ez = _hermite_e_1d(l_a, l_b, p_all, pa_all[:, 2], pb_all[:, 2])[:, :, 0, :]
+            pref = c_all * k_all * np.power(math.pi / p_all, 1.5)
+
+            exps_a = cart_exponents(l_a)
+            exps_b = cart_exponents(l_b)
+            na_c, nb_c = len(exps_a), len(exps_b)
+            s_prim = np.empty((p_all.shape[0], na_c, nb_c), dtype=np.float64)
+            for ia, (ax, ay, az) in enumerate(exps_a):
+                for ib, (bx, by, bz) in enumerate(exps_b):
+                    s_prim[:, ia, ib] = pref * ex[ax, bx] * ey[ay, by] * ez[az, bz]
+
+            s_shell = np.add.reduceat(s_prim, starts_arr, axis=0)
+            s_shell = _transform_2d_block(
+                s_shell,
+                l_a,
+                l_b,
+                spherical_a=basis_ref.spherical,
+                spherical_b=basis_target.spherical,
+            )
+
+        for k_sp, (ia_sh, ib_sh) in enumerate(kept):
+            sa = subs_ref[ia_sh]
+            sb = subs_tgt[ib_sh]
+            out[sa.ao_start : sa.ao_stop, sb.ao_start : sb.ao_stop] = s_shell[k_sp]
+
+    res = np.ascontiguousarray(out, dtype=np.float64)
+    _check_finite_array(res, "cross_ao_overlap")
+    return res
+
+
 def project_cis_amplitudes_across_geometries(
     ref_amplitudes: np.ndarray,
     *,
@@ -288,8 +434,15 @@ def _extract_state_vectors(
         if amps.ndim != 3 or amps.shape[0] < 1 or amps.shape[1] < 1 or amps.shape[2] < 1:
             msg = f"{name}.amplitudes must have nonempty 3D shape, got {amps.shape}"
             raise ValueError(msg)
+        if not isinstance(states.spin_state, str):
+            msg = f"{name}.spin_state must be 'singlet' or 'triplet', got {states.spin_state!r}"
+            raise ValueError(msg)
+        spin_norm = states.spin_state.strip().lower()
+        if spin_norm not in ("singlet", "triplet"):
+            msg = f"{name}.spin_state must be 'singlet' or 'triplet', got {states.spin_state!r}"
+            raise ValueError(msg)
         vecs = np.ascontiguousarray(amps.reshape(amps.shape[0], -1), dtype=np.float64)
-        tag: tuple[object, ...] = ("closed", int(amps.shape[1]), int(amps.shape[2]))
+        tag: tuple[object, ...] = ("closed", int(amps.shape[1]), int(amps.shape[2]), spin_norm)
         energies_ev = _as_real_f64_array(
             states.excitation_energies_ev, f"{name}.excitation_energies_ev"
         )
@@ -329,7 +482,7 @@ def _extract_state_vectors(
                 msg = f"{name} 3D array must be nonempty, got shape {arr.shape}"
                 raise ValueError(msg)
             vecs = np.ascontiguousarray(arr.reshape(arr.shape[0], -1), dtype=np.float64)
-            tag = ("closed", int(arr.shape[1]), int(arr.shape[2]))
+            tag = ("closed", int(arr.shape[1]), int(arr.shape[2]), None)
         else:
             msg = (
                 f"{name} must be a supported excited-state result or 2D/3D array, "
@@ -360,12 +513,21 @@ def _validate_compatible_state_tags(
     if ref_tag[0] == "closed" and tgt_tag[0] == "open":
         msg = "cannot match closed-shell reference states against open-shell target states"
         raise ValueError(msg)
-    if ref_tag[0] == "closed" and tgt_tag[0] == "closed" and ref_tag != tgt_tag:
-        msg = (
-            f"closed-shell amplitude shape mismatch: reference {ref_tag[1:]} "
-            f"vs target {tgt_tag[1:]}"
-        )
-        raise ValueError(msg)
+    if ref_tag[0] == "closed" and tgt_tag[0] == "closed":
+        if ref_tag[1:3] != tgt_tag[1:3]:
+            msg = (
+                f"closed-shell amplitude shape mismatch: reference {ref_tag[1:3]} "
+                f"vs target {tgt_tag[1:3]}"
+            )
+            raise ValueError(msg)
+        ref_spin = ref_tag[3]
+        tgt_spin = tgt_tag[3]
+        if ref_spin is not None and tgt_spin is not None and ref_spin != tgt_spin:
+            msg = (
+                f"closed-shell spin_state mismatch: reference ({ref_spin!r}) "
+                f"vs target ({tgt_spin!r})"
+            )
+            raise ValueError(msg)
     if ref_tag[0] == "open" and tgt_tag[0] == "open" and ref_tag != tgt_tag:
         msg = (
             f"open-shell amplitude shape mismatch: reference {ref_tag[1:]} "

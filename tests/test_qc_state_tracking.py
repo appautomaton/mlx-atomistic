@@ -17,6 +17,7 @@ from mlx_atomistic.qc import (
     MolecularSystem,
     StateTrackingError,
     StateTrackingResult,
+    compute_cross_ao_overlap,
     compute_overlap,
     load_basis,
     match_excited_states,
@@ -345,11 +346,38 @@ def test_ri_cis_gradient_permutation_sign_flip_invariance_and_force_term_restart
     assert term.reference_amplitudes is not None
     e1, f1 = term.energy_forces(pos1)
     assert term.last_tracking is not None
-    assert term.last_tracking.min_assigned_overlap > 0.9
+    assert float(term.last_tracking.assigned_overlaps[0]) > 0.99
+    assert 0 not in term.last_tracking.ambiguous_reference_states
     assert float(np.asarray(e0)) != float(np.asarray(e1))
     assert np.all(np.isfinite(np.asarray(f0))) and np.all(np.isfinite(np.asarray(f1)))
 
-    # Restarting with require_reference_on_track=True succeeds using saved reference amplitudes.
+    # Restarting with initial_reference_amplitudes requires both RHF and positions.
+    with pytest.raises(StateTrackingError, match="initial_reference_rhf"):
+        CISForceTerm(
+            ["Li", "H"],
+            "sto-3g",
+            state_index=1,
+            unit="angstrom",
+            energy_unit="hartree",
+            track_state=True,
+            initial_reference_amplitudes=term.reference_amplitudes,
+            require_reference_on_track=True,
+        )
+    with pytest.raises(StateTrackingError, match="initial_reference_positions"):
+        CISForceTerm(
+            ["Li", "H"],
+            "sto-3g",
+            state_index=1,
+            unit="angstrom",
+            energy_unit="hartree",
+            track_state=True,
+            initial_reference_amplitudes=term.reference_amplitudes,
+            initial_reference_rhf=term.reference_rhf,
+            require_reference_on_track=True,
+        )
+
+    # Restarting with require_reference_on_track=True succeeds with full reference orbital frame.
+    assert term.reference_rhf is not None and term.reference_positions is not None
     term_restart = CISForceTerm(
         ["Li", "H"],
         "sto-3g",
@@ -358,6 +386,8 @@ def test_ri_cis_gradient_permutation_sign_flip_invariance_and_force_term_restart
         energy_unit="hartree",
         track_state=True,
         initial_reference_amplitudes=term.reference_amplitudes,
+        initial_reference_rhf=term.reference_rhf,
+        initial_reference_positions=term.reference_positions,
         require_reference_on_track=True,
     )
     e1_r, f1_r = term_restart.energy_forces(pos1)
@@ -368,3 +398,158 @@ def test_ri_cis_gradient_permutation_sign_flip_invariance_and_force_term_restart
     for name in state_tracking_mod.__all__:
         assert name in qc_pkg.__all__, f"{name} missing from mlx_atomistic.qc.__all__"
         assert getattr(qc_pkg, name) is getattr(state_tracking_mod, name)
+
+
+def test_typed_spin_state_mismatch_rejection_and_cross_ao_orbital_frame_transport():
+    # (a) H2 / STO-3G singlet vs triplet CISResult share identical spatial amplitude [[1.0]]
+    #     yet must be rejected with ValueError across match_excited_states, run_ri_cis_gradient,
+    #     and CISForceTerm.
+    h2 = MolecularSystem.from_positions(
+        ["H", "H"], [[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], unit="angstrom"
+    )
+    cis_s = run_ri_cis(h2, "sto-3g", n_roots=1, spin_state="singlet")
+    cis_t = run_ri_cis(h2, "sto-3g", n_roots=1, spin_state="triplet")
+
+    with pytest.raises(ValueError, match="spin_state"):
+        match_excited_states(cis_s, cis_t)
+    with pytest.raises(ValueError, match="spin_state"):
+        run_ri_cis_gradient(
+            h2,
+            "sto-3g",
+            state_index=1,
+            spin_state="singlet",
+            cis_result=cis_s,
+            reference_amplitudes=cis_t,
+        )
+    with pytest.raises(ValueError, match="spin_state"):
+        CISForceTerm(
+            ["H", "H"],
+            "sto-3g",
+            state_index=1,
+            spin_state="singlet",
+            track_state=True,
+            initial_reference_amplitudes=cis_t,
+        )
+
+    # (b) compute_cross_ao_overlap parity with compute_overlap for spherical and Cartesian bases,
+    #     plus spherical mismatch rejection.
+    h2o = MolecularSystem.from_positions(
+        ["O", "H", "H"],
+        [[0.0, 0.0, 0.0], [0.0, -0.757, 0.587], [0.0, 0.757, 0.587]],
+        unit="angstrom",
+    )
+    for bname, sph in (("def2-svp", True), ("6-31g*", False)):
+        bs = load_basis(h2o, bname, spherical=sph)
+        s_same = compute_overlap(bs)
+        s_cross = compute_cross_ao_overlap(bs, bs)
+        assert s_cross.shape == s_same.shape
+        np.testing.assert_allclose(s_cross, s_same, rtol=1e-13, atol=1e-14)
+
+    bs_sph = load_basis(h2o, "6-31g*", spherical=True)
+    bs_cart = load_basis(h2o, "6-31g*", spherical=False)
+    with pytest.raises(ValueError, match="spherical"):
+        compute_cross_ao_overlap(bs_sph, bs_cart)
+
+    # Virtual-orbital column sign flip: A = [[[1, 1]], [[1, -1]]] / sqrt(2) vs B = A * [1, -1].
+    # Unprojected matching misassigns [1, 0], while orbital-frame transport recovers exact [0, 1].
+    inv_sqrt2 = 1.0 / math.sqrt(2.0)
+    amps_a = np.array([[[1.0, 1.0]], [[1.0, -1.0]]], dtype=np.float64) * inv_sqrt2
+    amps_b = amps_a * np.array([1.0, -1.0], dtype=np.float64)[None, None, :]
+
+    trk_unproj = match_excited_states(amps_a, amps_b)
+    np.testing.assert_array_equal(trk_unproj.reference_to_target, [1, 0])
+
+    # Build orthonormal occupied (1) and virtual (2) MOs on H2O / STO-3G (or H2 / 6-31G*).
+    h2_631 = load_basis(h2, "6-31g*", spherical=False)
+    s_h2 = compute_cross_ao_overlap(h2_631, h2_631)
+    evals, evecs = scipy.linalg.eigh(s_h2)
+    s_inv_sqrt = (evecs / np.sqrt(evals)[None, :]) @ evecs.T
+    c_occ_ref = s_inv_sqrt[:, :1]
+    c_vir_ref = s_inv_sqrt[:, 1:3]
+    c_occ_tgt = c_occ_ref.copy()
+    c_vir_tgt = c_vir_ref * np.array([1.0, -1.0], dtype=np.float64)[None, :]
+
+    amps_a_proj = project_cis_amplitudes_across_geometries(
+        amps_a,
+        c_occ_ref=c_occ_ref,
+        c_vir_ref=c_vir_ref,
+        c_occ_target=c_occ_tgt,
+        c_vir_target=c_vir_tgt,
+        ao_overlap_ref_target=s_h2,
+    )
+    trk_proj = match_excited_states(amps_a_proj, amps_b)
+    np.testing.assert_array_equal(trk_proj.reference_to_target, [0, 1])
+    np.testing.assert_allclose(trk_proj.assigned_overlaps, [1.0, 1.0], atol=1e-13)
+
+    # (c) CISForceTerm cross-step tracking with an injected per-orbital MO sign flip on LiH.
+    pos0 = mx.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.60]], dtype=mx.float64)
+    pos1 = mx.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1.64]], dtype=mx.float64)
+
+    term_base = CISForceTerm(
+        ["Li", "H"],
+        "sto-3g",
+        state_index=1,
+        unit="angstrom",
+        energy_unit="hartree",
+        track_state=True,
+    )
+    term_base.energy_forces(pos0)
+    assert (
+        term_base.reference_amplitudes is not None
+        and term_base.reference_rhf is not None
+        and term_base.reference_positions is not None
+    )
+    ref_amps_0 = term_base.reference_amplitudes.copy()
+    ref_rhf_0 = term_base.reference_rhf
+    ref_pos_0 = term_base.reference_positions.copy()
+
+    e1_base, f1_base = term_base.energy_forces(pos1)
+    assert term_base.last_tracking is not None
+    assert term_base.last_result is not None
+
+    # Inject arbitrary per-orbital sign flips on occupied orbital 1 and virtual orbitals 0, 2.
+    # Both MO columns and amplitudes transform covariantly, representing the exact same state.
+    n_occ = ref_rhf_0.n_occ
+    n_mo = ref_rhf_0.n_mo
+    n_vir = n_mo - n_occ
+    occ_signs = np.ones(n_occ, dtype=np.float64)
+    occ_signs[1] = -1.0
+    vir_signs = np.ones(n_vir, dtype=np.float64)
+    vir_signs[0] = -1.0
+    if n_vir > 2:
+        vir_signs[2] = -1.0
+
+    c_mo_flip = ref_rhf_0.mo_coefficients.copy()
+    c_mo_flip[:, :n_occ] *= occ_signs[None, :]
+    c_mo_flip[:, n_occ:n_mo] *= vir_signs[None, :]
+    rhf_flip = replace(ref_rhf_0, mo_coefficients=c_mo_flip)
+    amps_flip = ref_amps_0 * occ_signs[None, :, None] * vir_signs[None, None, :]
+
+    term_flip = CISForceTerm(
+        ["Li", "H"],
+        "sto-3g",
+        state_index=1,
+        unit="angstrom",
+        energy_unit="hartree",
+        track_state=True,
+        initial_reference_amplitudes=amps_flip,
+        initial_reference_rhf=rhf_flip,
+        initial_reference_positions=ref_pos_0,
+        require_reference_on_track=True,
+    )
+    e1_flip, f1_flip = term_flip.energy_forces(pos1)
+    assert term_flip.last_tracking is not None
+    assert term_flip.last_result is not None
+    assert term_flip.last_result.state_index == term_base.last_result.state_index
+    np.testing.assert_array_equal(
+        term_flip.last_tracking.reference_to_target,
+        term_base.last_tracking.reference_to_target,
+    )
+    np.testing.assert_allclose(
+        term_flip.last_tracking.assigned_overlaps,
+        term_base.last_tracking.assigned_overlaps,
+        rtol=1e-12,
+        atol=1e-13,
+    )
+    assert float(np.asarray(e1_flip)) == pytest.approx(float(np.asarray(e1_base)), rel=1e-13)
+    np.testing.assert_allclose(np.asarray(f1_flip), np.asarray(f1_base), rtol=0.0, atol=1e-13)

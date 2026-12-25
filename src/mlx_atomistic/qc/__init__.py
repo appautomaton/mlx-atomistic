@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     from mlx_atomistic.qc.state_tracking import (
         StateTrackingError,
         StateTrackingResult,
+        compute_cross_ao_overlap,
         match_excited_states,
         project_cis_amplitudes_across_geometries,
         resolve_tracked_root,
@@ -185,6 +186,10 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "compute_aux_schwarz_bounds",
     ),
     "compute_cis_soc": ("mlx_atomistic.qc.soc", "compute_cis_soc"),
+    "compute_cross_ao_overlap": (
+        "mlx_atomistic.qc.state_tracking",
+        "compute_cross_ao_overlap",
+    ),
     "compute_dipole_integrals": ("mlx_atomistic.qc.excited", "compute_dipole_integrals"),
     "compute_eri_2c": ("mlx_atomistic.qc.integrals", "compute_eri_2c"),
     "compute_eri_3c": ("mlx_atomistic.qc.integrals", "compute_eri_3c"),
@@ -331,6 +336,7 @@ __all__ = [
     "can_use_metal_eri_3c",
     "compute_aux_schwarz_bounds",
     "compute_cis_soc",
+    "compute_cross_ao_overlap",
     "compute_dipole_integrals",
     "compute_eri_2c",
     "compute_eri_3c",
