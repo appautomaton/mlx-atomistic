@@ -425,9 +425,9 @@ def test_supplied_close_roots_must_be_accurate_and_in_order(nh3_case):
     for result, message in (
         # Amplitudes only, then with their energies. Wide FP32 limits passed both.
         (supplied(swapped, kept, **fp32), "accurate eigenpair.*backend='cpu'"),
-        (supplied(swapped, **fp32), "not in the order of their energies"),
+        (supplied(swapped, **fp32), "energies must not decrease"),
         # The second kind also passed the float64 limits.
-        (supplied(swapped), "not in the order of their energies"),
+        (supplied(swapped), "energies must not decrease"),
         (supplied(mixing=_OBSERVED_MIXING / 4, **fp32), "accurate eigenpair.*backend='cpu'"),
         # S3 is left out, so S2 looks isolated.
         (supplied((0, 1, 3), mixing=_OBSERVED_MIXING, **fp32), "missing a root above root 2"),

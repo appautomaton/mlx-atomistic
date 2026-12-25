@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import os
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -73,6 +73,9 @@ from mlx_atomistic.qc.excited_grad import (
     _min_adjacent_gap,
     _min_root_gap,
     _prepare_reference_amplitudes,
+    _require_energy_order,
+    _require_supplied_neighbors,
+    _sort_roots,
 )
 from mlx_atomistic.qc.grad import (
     _FROZEN_ACTIVE_GAP_TOL,
@@ -2060,61 +2063,6 @@ def _require_accurate_lr_tensor(
         raise ValueError(msg)
 
 
-def _require_supplied_neighbors(
-    amplitudes: np.ndarray,
-    energies: np.ndarray,
-    root0: int,
-    apply_tda: Callable[[np.ndarray], np.ndarray],
-    eps_diff: np.ndarray,
-    *,
-    energy_tol: float,
-) -> None:
-    """Require the close neighbors of a supplied root to be present and in energy order.
-
-    Each root of an exchanged pair is an exact eigenpair, so checking the selected one cannot
-    show that it is the other state. Only the order of the energies of the pair can.
-    """
-
-    vecs = amplitudes.reshape(amplitudes.shape[0], -1)
-
-    def energy_of(vec: np.ndarray) -> float:
-        return float(vec @ apply_tda(vec.reshape(eps_diff.shape)).ravel())
-
-    omega = float(energies[root0])
-    gaps = np.abs(energies - omega)
-    gaps[root0] = np.inf
-    close = np.flatnonzero(gaps <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA)
-    if close.size > 0:
-        selected = energy_of(vecs[root0])
-        for other in close:
-            gap = energy_of(vecs[other]) - selected
-            if not (gap if other > root0 else -gap) > _EXCITED_STATE_DEGENERACY_TOL:
-                msg = (
-                    f"supplied tda_result roots {root0 + 1} and {other + 1} are degenerate or not "
-                    f"in the order of their energies (root {other + 1} is {gap:+.1e} Ha away)"
-                )
-                raise ValueError(msg)
-
-    # A trial vector orthogonal to every supplied root bounds the lowest missing root from above.
-    # One below the next supplied root could be a close neighbor that nobody has seen.
-    above = energies[energies > omega]
-    uncovered = np.where(np.sum(vecs * vecs, axis=0) < 0.5, eps_diff.ravel(), np.inf)
-    seed = int(np.argmin(uncovered))
-    if above.size == 0 or not np.isfinite(uncovered[seed]):
-        return
-    trial = -vecs.T @ vecs[:, seed]
-    trial[seed] += 1.0
-    trial /= float(np.linalg.norm(trial))
-    bound = energy_of(trial)
-    if bound < float(np.min(above)) - energy_tol:
-        msg = (
-            f"supplied tda_result is missing a root above root {root0 + 1} (found an energy at or "
-            f"below {bound:.6f} Ha, next supplied {float(np.min(above)):.6f} Ha). Supply every "
-            "root up to the one above the selected root, or omit tda_result"
-        )
-        raise ValueError(msg)
-
-
 class _NeedsTDAFloat64Integrals(Exception):
     """Internal signal that close RI-TDA roots need float64 integrals."""
 
@@ -2781,9 +2729,10 @@ def _run_ri_tda_gradient_once(
         return probe_energies
 
     omega = float(tda.excitation_energies[root0])
+    if tda_result is not None and ref_amps_match is None:
+        _require_energy_order(tda.excitation_energies, "tda_result")
     validate_nondegenerate_root(
-        tda.excitation_energies,
-        root0,
+        *_sort_roots(tda.excitation_energies, root0),
         n_tda_dim,
         "RI-TDA",
         "tda_result",
@@ -2976,6 +2925,7 @@ def _run_ri_tda_gradient_once(
                 root0,
                 _apply_tda,
                 eps_diff,
+                "tda_result",
                 energy_tol=_SUPPLIED_ROOT_ENERGY_TOL[is_fp32],
             )
         except ValueError as exc:
@@ -3377,10 +3327,12 @@ def run_ri_tda_gradient(
             reveals it, which does not catch every case. The same holds for a root
             missing between the selected and the next supplied one. If another
             supplied root lies within ``1e-3`` Hartree, the result must be accurate
-            to float64 and list the close roots in ascending energy, so most FP32
-            results are rejected there. Its SCF and response must
-            both have used the functional parameters, grid, and density floor of
-            this gradient. A result that does not record them is not compared.
+            to float64, so most FP32 results are rejected there. Without
+            ``reference_amplitudes`` the energies must not decrease, because
+            ``state_index`` counts the states by energy. With them the roots may come
+            in any order. Its SCF and response must both have used the functional
+            parameters, grid, and density floor of this gradient. A result that does
+            not record them is not compared.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding. For a target with another root within ``1e-3`` Hartree, they
             are compared with integrals rebuilt in float64.

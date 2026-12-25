@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -31,6 +31,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_overlap_matrix,
 )
 from mlx_atomistic.qc._supplied_results import (
+    _SUPPLIED_ROOT_ENERGY_TOL,
     validate_nondegenerate_root,
     validate_reference_result,
     validate_supplied_root,
@@ -154,6 +155,87 @@ def _min_adjacent_gap(energies: np.ndarray) -> float:
     if energies.shape[0] <= 1:
         return math.inf
     return float(np.min(np.diff(np.sort(energies))))
+
+
+def _require_energy_order(energies: np.ndarray, name: str) -> None:
+    """Require nondecreasing energies of a supplied result whose root is chosen by its index."""
+
+    if np.any(np.diff(energies) < 0.0):
+        msg = (
+            f"{name}.excitation_energies must not decrease, because state_index counts the states "
+            "by energy. Pass the result as returned by the solver, or select the state with "
+            "reference_amplitudes"
+        )
+        raise ValueError(msg)
+
+
+def _sort_roots(energies: np.ndarray, root0: int) -> tuple[np.ndarray, int]:
+    """Return ascending energies and the place of ``root0`` among them.
+
+    State tracking may select from a result in any order, so the position of a root in the
+    arrays does not say which roots lie above it. Solver output is ascending already.
+    """
+
+    order = np.argsort(energies, kind="stable")
+    return energies[order], int(np.flatnonzero(order == root0)[0])
+
+
+def _require_supplied_neighbors(
+    amplitudes: np.ndarray,
+    energies: np.ndarray,
+    root0: int,
+    apply_operator: Callable[[np.ndarray], np.ndarray],
+    eps_diff: np.ndarray,
+    name: str,
+    *,
+    energy_tol: float,
+) -> None:
+    """Require the neighbors of a supplied root to be present and to have the reported energies.
+
+    The other roots matter only by their energies, not by their position in the arrays. A close
+    root must lie on the reported side of the selected one, or the two may be exchanged or
+    degenerate. The amplitudes give its energy through the float64 operator.
+    """
+
+    vecs = amplitudes.reshape(amplitudes.shape[0], -1)
+
+    def energy_of(vec: np.ndarray) -> float:
+        return float(vec @ apply_operator(vec.reshape(eps_diff.shape)).ravel())
+
+    omega = float(energies[root0])
+    reported = energies - omega
+    close = np.abs(reported) <= _FP32_CLOSEROOT_REFINEMENT_GAP_HA
+    close[root0] = False
+    if np.any(close):
+        selected = energy_of(vecs[root0])
+        for other in np.flatnonzero(close):
+            gap = energy_of(vecs[other]) - selected
+            if not np.sign(reported[other]) * gap > _EXCITED_STATE_DEGENERACY_TOL:
+                msg = (
+                    f"supplied {name} roots {root0 + 1} and {other + 1} are degenerate or their "
+                    f"energies do not belong to their amplitudes (reported {reported[other]:+.1e} "
+                    f"Ha apart, actual {gap:+.1e} Ha)"
+                )
+                raise ValueError(msg)
+
+    # A trial vector orthogonal to every supplied root bounds the lowest missing root from above.
+    # One below the next supplied root could be a close neighbor that nobody has seen.
+    above = energies[energies > omega]
+    uncovered = np.where(np.sum(vecs * vecs, axis=0) < 0.5, eps_diff.ravel(), np.inf)
+    seed = int(np.argmin(uncovered))
+    if above.size == 0 or not np.isfinite(uncovered[seed]):
+        return
+    trial = -vecs.T @ vecs[:, seed]
+    trial[seed] += 1.0
+    trial /= float(np.linalg.norm(trial))
+    bound = energy_of(trial)
+    if bound < float(np.min(above)) - energy_tol:
+        msg = (
+            f"supplied {name} is missing a root above root {root0 + 1} (found an energy at or "
+            f"below {bound:.6f} Ha, next supplied {float(np.min(above)):.6f} Ha). Supply every "
+            f"root up to the one above the selected root, or omit {name}"
+        )
+        raise ValueError(msg)
 
 
 def _freeze_mm_grad_array(arr: np.ndarray, name: str) -> np.ndarray:
@@ -1426,9 +1508,10 @@ def _run_ri_cis_gradient_once(
         check_backend: Literal["cpu", "metal"] = "cpu" if refined_on_cpu else resolved_backend
         return _solve_roots(n_req, solve_backend=check_backend).excitation_energies
 
+    if cis_result is not None and ref_amps_match is None:
+        _require_energy_order(cis.excitation_energies, "cis_result")
     validate_nondegenerate_root(
-        cis.excitation_energies,
-        root0,
+        *_sort_roots(cis.excitation_energies, root0),
         n_cis_dim,
         "RI-CIS",
         "cis_result",
@@ -1447,6 +1530,7 @@ def _run_ri_cis_gradient_once(
             )
             return eps_diff * x_mat + c_act.T @ response @ c_vir
 
+        is_fp32_result = cis.backend_used != "cpu" or cis.eri_precision == "fp32"
         validate_supplied_root(
             cis.amplitudes,
             cis.excitation_energies,
@@ -1454,7 +1538,7 @@ def _run_ri_cis_gradient_once(
             _apply_cis,
             eps_diff,
             "cis_result",
-            is_fp32=cis.backend_used != "cpu" or cis.eri_precision == "fp32",
+            is_fp32=is_fp32_result,
         )
 
         # The FP32 limits above are too wide next to a close root. There the result has to
@@ -1481,6 +1565,15 @@ def _run_ri_cis_gradient_once(
                     max(cis.excitation_energies.shape[0], min(n_cis_dim, root0 + 2)),
                     supplied_root=phase_sign * cis.amplitudes[root0],
                 )
+        _require_supplied_neighbors(
+            cis.amplitudes,
+            cis.excitation_energies,
+            root0,
+            _apply_cis,
+            eps_diff,
+            "cis_result",
+            energy_tol=_SUPPLIED_ROOT_ENERGY_TOL[is_fp32_result],
+        )
 
     if _supplied_root is not None:
         root_in_frame = project_cis_amplitudes_across_geometries(
@@ -1793,10 +1886,14 @@ def run_ri_cis_gradient(
             rejected. Loosely solved supplied CPU results (with ``tol`` of
             ``1e-5`` or looser) can be rejected by the residual consistency
             check, and solving with a tighter ``tol`` resolves it. A missing
-            lower root is rejected when one trial vector reveals it, which does
-            not catch every case. If another root lies within ``1e-3`` Hartree and
-            the result is only accurate to FP32, the roots are solved again in
-            float64 and the selected one must be found again.
+            lower root, or one between the selected and the next supplied root, is
+            rejected when one trial vector reveals it, which does not catch every
+            case. If another root lies within ``1e-3`` Hartree and the result is
+            only accurate to FP32, the roots are solved again in float64 and the
+            selected one must be found again. Without
+            ``reference_amplitudes`` the energies must not decrease, because
+            ``state_index`` counts the states by energy. With them the roots may come
+            in any order.
         integrals: Optional `RIIntegrals` matching the requested bases and
             embedding. If another root lies within ``1e-3`` Hartree of the target,
             the Fock matrix that they give is compared with one from integrals
