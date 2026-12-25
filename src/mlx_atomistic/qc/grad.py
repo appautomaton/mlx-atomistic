@@ -39,6 +39,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
+from mlx_atomistic.qc._response_exec import RICPUResponseExecutor, cpu_response_budget
 from mlx_atomistic.qc._validation import (
     compute_basis_fingerprint,
     compute_core_hamiltonian_fingerprint,
@@ -85,7 +86,6 @@ from mlx_atomistic.qc.rhf import (
 from mlx_atomistic.qc.uhf import (
     UHFConfig,
     UHFResult,
-    _build_spin_exchange_from_density,
     run_uhf,
 )
 from mlx_atomistic.qc.ump2 import RIUMP2Config, _build_spin_b_iap
@@ -1926,6 +1926,13 @@ def _ri_jk_response(
     return 0.5 * g_ao + 0.5 * g_ao.T
 
 
+def _open_spin_response_executor(b_scf: np.ndarray) -> RICPUResponseExecutor:
+    """Open the float64 CPU executor for the spin pairs of open-shell CPHF."""
+
+    budget = cpu_response_budget(b_scf.shape[1], _GRAD_HOST_BUFFER_CAP_BYTES, spin_pair=True)
+    return RICPUResponseExecutor(b_scf, workspace_budget_bytes=budget, spin_pair=True)
+
+
 def _ri_uhf_jk_response(
     b_tensor: np.ndarray,
     matrix_a: np.ndarray,
@@ -1933,29 +1940,24 @@ def _ri_uhf_jk_response(
     *,
     backend: GradBackend = "cpu",
     metal_op: OpenShellCPHFMetalOperator | None = None,
+    cpu_op: RICPUResponseExecutor | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute spin-separated ``(J(M_a + M_b) - K(M_a), J(M_a + M_b) - K(M_b))``."""
+    """Compute spin-separated ``(J(M_a + M_b) - K(M_a), J(M_a + M_b) - K(M_b))``.
+
+    Pass an open ``cpu_op`` of ``b_tensor`` to reuse its workspace over several calls.
+    """
 
     backend_req = validate_grad_backend(backend)
     if metal_op is not None:
         return metal_op.response(matrix_a, matrix_b)
+    if cpu_op is not None:
+        return cpu_op.apply_spin_pair(matrix_a, matrix_b)
     n_aux, n_ao, _ = b_tensor.shape
     resolved = resolve_grad_backend(backend_req, n_ao=n_ao, n_aux=n_aux)
     if resolved == "metal":
         return ri_uhf_jk_response_metal(b_tensor, matrix_a, matrix_b)
-
-    ma_sym = np.ascontiguousarray(0.5 * matrix_a + 0.5 * matrix_a.T, dtype=np.float64)
-    mb_sym = np.ascontiguousarray(0.5 * matrix_b + 0.5 * matrix_b.T, dtype=np.float64)
-    m_tot = ma_sym + mb_sym
-    b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
-    v_aux = b_flat @ m_tot.ravel()
-    j_ao = (v_aux @ b_flat).reshape(n_ao, n_ao)
-    j_ao = 0.5 * j_ao + 0.5 * j_ao.T
-    k_a = _build_spin_exchange_from_density(b_tensor, ma_sym)
-    k_b = _build_spin_exchange_from_density(b_tensor, mb_sym)
-    g_a = j_ao - k_a
-    g_b = j_ao - k_b
-    return 0.5 * g_a + 0.5 * g_a.T, 0.5 * g_b + 0.5 * g_b.T
+    with _open_spin_response_executor(b_tensor) as local_op:
+        return local_op.apply_spin_pair(matrix_a, matrix_b)
 
 
 def _solve_cphf_zvector(
@@ -2164,6 +2166,7 @@ def _solve_uhf_cphf_zvector(
     max_iter: int,
     backend: GradBackend = "cpu",
     metal_op: OpenShellCPHFMetalOperator | None = None,
+    cpu_op: RICPUResponseExecutor | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, int, float]:
     """Solve coupled spin-separated ``H_UHF_CPHF [Z_a, Z_b] = -[L_a, L_b]``."""
 
@@ -2224,7 +2227,9 @@ def _solve_uhf_cphf_zvector(
     inv_diag_b = (1.0 / eps_diff_b) if size_b > 0 else np.empty((n_vb, n_ob), dtype=np.float64)
     zeros_ao = np.zeros((n_ao, n_ao), dtype=np.float64)
 
-    def matvec_pair_cpu(za: np.ndarray, zb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def matvec_pair_cpu(
+        za: np.ndarray, zb: np.ndarray, spin_op: RICPUResponseExecutor
+    ) -> tuple[np.ndarray, np.ndarray]:
         if size_a > 0:
             half_a = c_vir_a @ za @ c_occ_a.T
             m_a = 0.5 * (half_a + half_a.T)
@@ -2235,7 +2240,7 @@ def _solve_uhf_cphf_zvector(
             m_b = 0.5 * (half_b + half_b.T)
         else:
             m_b = zeros_ao
-        g_a, g_b = _ri_uhf_jk_response(b_scf, m_a, m_b, backend="cpu")
+        g_a, g_b = spin_op.apply_spin_pair(m_a, m_b)
         out_a = (
             eps_diff_a * za + 2.0 * (c_vir_a.T @ g_a @ c_occ_a)
             if size_a > 0
@@ -2253,37 +2258,44 @@ def _solve_uhf_cphf_zvector(
         xb_cand: np.ndarray,
         iters_used: int,
     ) -> tuple[np.ndarray, np.ndarray, bool, int, float]:
-        if np.all(np.isfinite(xa_cand)) and np.all(np.isfinite(xb_cand)):
-            oa_cpu, ob_cpu = matvec_pair_cpu(xa_cand, xb_cand)
-            res_cpu = max_abs_pair(rhs_a - oa_cpu, rhs_b - ob_cpu)
-            if np.isfinite(res_cpu) and res_cpu <= cert_tol:
-                return xa_cand, xb_cand, True, iters_used, res_cpu
-        return _solve_uhf_cphf_zvector(
-            b_scf,
-            c_occ_a,
-            c_vir_a,
-            eps_occ_a,
-            eps_vir_a,
-            c_occ_b,
-            c_vir_b,
-            eps_occ_b,
-            eps_vir_b,
-            lag_vo_a,
-            lag_vo_b,
-            tol=cert_tol,
-            max_iter=max_iter,
-            backend="cpu",
-            metal_op=None,
-        )
+        # The Metal route needs the CPU workspace only here, for the check and a CPU solve after it.
+        with _open_spin_response_executor(b_scf) as check_op:
+            if np.all(np.isfinite(xa_cand)) and np.all(np.isfinite(xb_cand)):
+                oa_cpu, ob_cpu = matvec_pair_cpu(xa_cand, xb_cand, check_op)
+                res_cpu = max_abs_pair(rhs_a - oa_cpu, rhs_b - ob_cpu)
+                if np.isfinite(res_cpu) and res_cpu <= cert_tol:
+                    return xa_cand, xb_cand, True, iters_used, res_cpu
+            return _solve_uhf_cphf_zvector(
+                b_scf,
+                c_occ_a,
+                c_vir_a,
+                eps_occ_a,
+                eps_vir_a,
+                c_occ_b,
+                c_vir_b,
+                eps_occ_b,
+                eps_vir_b,
+                lag_vo_a,
+                lag_vo_b,
+                tol=cert_tol,
+                max_iter=max_iter,
+                backend="cpu",
+                metal_op=None,
+                cpu_op=check_op,
+            )
 
     with ExitStack() as stack:
         active_op = metal_op
         if active_op is None and resolved == "metal":
             active_op = stack.enter_context(OpenShellCPHFMetalOperator(b_scf))
+        spin_op = cpu_op
+        if active_op is None and spin_op is None:
+            spin_op = stack.enter_context(_open_spin_response_executor(b_scf))
 
         def matvec_pair(za: np.ndarray, zb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
             if active_op is None:
-                return matvec_pair_cpu(za, zb)
+                assert spin_op is not None
+                return matvec_pair_cpu(za, zb, spin_op)
             if size_a > 0:
                 half_a = c_vir_a @ za @ c_occ_a.T
                 m_a = 0.5 * (half_a + half_a.T)
@@ -5071,12 +5083,18 @@ def run_riump2_gradient(
             if resolved_backend == "metal"
             else None
         )
+        spin_op = (
+            None
+            if cphf_op is not None
+            else cphf_stack.enter_context(_open_spin_response_executor(b_scf))
+        )
         g_unrel_a, g_unrel_b = _ri_uhf_jk_response(
             b_scf,
             p2_unrel_a_ao,
             p2_unrel_b_ao,
             backend=resolved_backend,
             metal_op=cphf_op,
+            cpu_op=spin_op,
         )
         lag_vo_a = np.zeros((n_va, n_alpha), dtype=np.float64)
         if n_va > 0 and n_alpha > 0:
@@ -5105,6 +5123,7 @@ def run_riump2_gradient(
             max_iter=g_cfg.cphf_max_iter,
             backend=resolved_backend,
             metal_op=cphf_op,
+            cpu_op=spin_op,
         )
 
         # Complete relaxed spin-separated 1-RDMs P_rel_a and P_rel_b.
@@ -5127,6 +5146,7 @@ def run_riump2_gradient(
             p_rel_b_ao,
             backend=resolved_backend,
             metal_op=cphf_op,
+            cpu_op=spin_op,
         )
 
     w2_mo_a = np.zeros((n_mo, n_mo), dtype=np.float64)

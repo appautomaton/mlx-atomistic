@@ -30,7 +30,7 @@ from mlx_atomistic.qc._gto_kernels import (
     compute_nuclear_matrix,
     compute_overlap_matrix,
 )
-from mlx_atomistic.qc._response_exec import RICPUResponseExecutor
+from mlx_atomistic.qc._response_exec import RICPUResponseExecutor, cpu_response_budget
 from mlx_atomistic.qc._supplied_results import (
     _SUPPLIED_ROOT_ENERGY_TOL,
     validate_nondegenerate_root,
@@ -524,16 +524,11 @@ def _validate_rhf_for_cis_grad(
 
 
 def _open_cis_response_executor(b_scf: np.ndarray) -> RICPUResponseExecutor:
-    """Open the float64 CPU response executor of a CIS gradient.
+    """Open the float64 CPU response executor of a CIS gradient."""
 
-    The executor refuses a budget that cannot hold one auxiliary slice. It needs at most seven
-    AO matrices for that, so a very large basis raises the budget and is not refused.
-    """
-
-    n_ao = b_scf.shape[1]
     return RICPUResponseExecutor(
         b_scf,
-        workspace_budget_bytes=max(_GRAD_HOST_BUFFER_CAP_BYTES, 8 * (7 * n_ao * n_ao + 1)),
+        workspace_budget_bytes=cpu_response_budget(b_scf.shape[1], _GRAD_HOST_BUFFER_CAP_BYTES),
     )
 
 
