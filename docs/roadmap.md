@@ -10,22 +10,25 @@ solvent and protein environment.
 ## Delivery and next steps
 
 **The next mVenus milestone is to predict a decay rate at a held-out
-light intensity.** First check the measurement model on synthetic data.
-Develop state tracking, matched protein structures and embedding tools in
-parallel. Use the [device plan](#device-placement) and
-[implementation queue](#parallel-development-for-mvenus) to choose the
-smallest checks for each feature before the [molecular study](#mvenus-validation).
+light intensity.** The runtime modules and a synthetic check of the
+measurement model are in place. Next, close the
+[remaining small checks](#parallel-development-for-mvenus), then start the
+[molecular study](#mvenus-validation). Use the [device plan](#device-placement)
+to choose the smallest check for each operation.
 The independent MD task is to certify equilibrium sampling in bulk water and
 dihydrofolate reductase (DHFR) at constant pressure and temperature (NPT).
 
-As of 24 December 2026, seven of the eight numbered items in Waves A–C
-are marked landed (`project-derived`). The remaining item, B1, has working
-code and an open equilibrium study. This count tracks the current feature
-list. Scientific acceptance and optional extensions are tracked separately.
-The ensemble solver will be selected by comparison with reference cases.
-The `AceFF-2-OMOL` port depends on a need for metal ions in the active region.
+As of 24 December 2026, seven of the eight numbered items in Waves A to C
+are marked landed (`project-derived`), and the core mVenus photophysics,
+paired-variant preparation, molecular DFT/TDDFT, and frozen-protocol runtime
+modules are implemented and unit-tested (`current-verified`). Full `mVenus`
+production MD and QM/MM ensemble campaigns have not been executed yet and
+remain `project-derived` and uncalibrated. The remaining Wave B item, B1,
+has working code and an open equilibrium study. Scientific acceptance and
+optional extensions are tracked separately. The `AceFF-2-OMOL` port depends
+on a need for metal ions in the active region.
 
-| Track | Selected deliveries through `7182274` (`source`) | What remains |
+| Track | Selected deliveries (`source`) | What remains |
 | --- | --- | --- |
 | A · Native preparation and MD | [#105](https://github.com/appautomaton/mlx-atomistic/pull/105) and [#106](https://github.com/appautomaton/mlx-atomistic/pull/106) delivered both items. | Keep preparation, boundary forces and restart behavior covered by regression tests. |
 | B · Production MD and analysis | [#107](https://github.com/appautomaton/mlx-atomistic/pull/107) added triclinic PME, virials and cell rescaling. [#108](https://github.com/appautomaton/mlx-atomistic/pull/108) delivered analysis, PET-MAD coupling and the BioEmu-2 bridge. | Complete the two multi-nanosecond NPT studies with uncertainty and effective sample size estimates. |
@@ -33,6 +36,7 @@ The `AceFF-2-OMOL` port depends on a need for metal ions in the active region.
 | D · Metal QC | [#113](https://github.com/appautomaton/mlx-atomistic/pull/113) accelerated excited states, UHF and UMP2. [#117](https://github.com/appautomaton/mlx-atomistic/pull/117) added Metal embedding and gradients. [#119](https://github.com/appautomaton/mlx-atomistic/pull/119) added [transforms and driver options](#wave-d-metal-quantum-chemistry). | Check route selection, numerical parity and memory on representative cases as drivers change. |
 | E and F · Device residency and precision | [#111](https://github.com/appautomaton/mlx-atomistic/pull/111) and [#112](https://github.com/appautomaton/mlx-atomistic/pull/112) removed targeted host transfers and added compensated reductions. | Measure remaining transfers, synchronization and memory on complete workloads. |
 | QC backend selection | [#114](https://github.com/appautomaton/mlx-atomistic/pull/114) added Ozaki-II precision checks and buffer reuse. [#115](https://github.com/appautomaton/mlx-atomistic/pull/115) made four solvers select a backend automatically. | Keep the defaults until an approved [calibration run](./testing.md#checking-automatic-qc-dispatch) on a quiescent host. |
+| Molecular DFT, TDDFT and mVenus photophysics stack | [#126](https://github.com/appautomaton/mlx-atomistic/pull/126), [#128](https://github.com/appautomaton/mlx-atomistic/pull/128), and [#130](https://github.com/appautomaton/mlx-atomistic/pull/130) to [#137](https://github.com/appautomaton/mlx-atomistic/pull/137) delivered the solvers and structure tools. [#138](https://github.com/appautomaton/mlx-atomistic/pull/138) added [dispersion](../src/mlx_atomistic/qc/dispersion.py) and [periodic embedding](../src/mlx_atomistic/qc/periodic_embedding.py), [#139](https://github.com/appautomaton/mlx-atomistic/pull/139) the [prediction protocol](../src/mlx_atomistic/qc/prediction_protocol.py), and [#140](https://github.com/appautomaton/mlx-atomistic/pull/140) [ensemble spectroscopy](../src/mlx_atomistic/qc/ensemble_spectroscopy.py). All have lazy [`qc`](../src/mlx_atomistic/qc/__init__.py) / [`prep`](../src/mlx_atomistic/prep/__init__.py) exports (`current-verified` by unit tests, with a subset composed in a synthetic CPU integration test). | Run production `mVenus` parent and `H148S` ensembles, benchmark hybrid `RI-TDA` against reference calculations, add hybrid/range-separated `RI-TDA` excited-state analytical gradients if `RI-CIS` exceeds the 15 meV Stokes budget, and run blind holdout validation (`project-derived`, uncalibrated). |
 
 Periodic DFT follows its own
 [eight-phase roadmap](./dft-roadmap.md#general-core-exit-criteria).
@@ -58,7 +62,37 @@ and tests identify current coverage. A target alone gives no timing evidence.
 | State assignment and excited-state forces | CPU for matching a few roots in a common orbital basis. Eligible [tensor contractions](../src/mlx_atomistic/qc/_excited_metal.py) and [gradients](../tests/test_qc_embedding_and_grad_metal.py) can run on Metal. | Change orbital phases without changing the physical state. Compare a matched gradient on both paths. |
 | [Embedding potentials](../src/mlx_atomistic/qc/_embedding_metal.py), exchange and correlation | Use the existing size and precision policies. Small or accuracy-sensitive work can stay on CPU. Eligible large contractions use Metal within the workspace budget. | Check a CPU case and a case that reaches the intended kernel. Verify the reason for any fallback. |
 | Repeated MD force evaluation, periodic DFT grid transforms and ML potential inference | Target Metal for supported repeated array work. Keep intermediates on device across steps. Prepare inputs and summarize results on CPU where needed. | Run one representative step, transform or batch. Check [device residency](../tests/test_wave_e_gpu_residency.py) and numerical parity. |
-| Proposed molecular DFT and new ML models | Establish a CPU reference on a small case. Identify candidate Metal operations such as batched grid evaluation, exchange or model inference before designing the data layout. | Compare energies, gradients or state order at fixed inputs. Verify each accelerated operation before claiming GPU coverage. |
+| New ML models | Establish a CPU reference on a small case. Identify candidate Metal operations before designing the data layout. | Compare energies, gradients or state order at fixed inputs. Verify each accelerated operation before claiming GPU coverage. |
+| [Molecular DFT](../src/mlx_atomistic/qc/mol_ks.py), [TDDFT](../src/mlx_atomistic/qc/mol_tddft.py), [dispersion](../src/mlx_atomistic/qc/dispersion.py), [periodic](../src/mlx_atomistic/qc/periodic_embedding.py) and [polarizable embedding](../src/mlx_atomistic/qc/polarizable_embedding.py), and [ensemble spectroscopy](../src/mlx_atomistic/qc/ensemble_spectroscopy.py) | CPU float64 for reference quadrature, [D3(BJ) dispersion](../src/mlx_atomistic/qc/dispersion.py), exchange-correlation and Becke-weight terms of [KS nuclear gradients](../src/mlx_atomistic/qc/mol_ks_grad.py) (their three-center integral and point-charge terms can use Metal), [RHF/UHF stability and spin-purity gates](../src/mlx_atomistic/qc/stability.py), [FSSH](../src/mlx_atomistic/qc/nonadiabatic.py), and small systems. Opt-in Metal FP32 uses IEEE-754 24-bit `_gpu_gemm_fp32_nn` and `_gpu_gemm_fp32_nt` contractions (never raw 10-bit TF32 `mx.matmul`) with bounded cache caps for grid XC contractions, RI exchange/response builds, Ewald reciprocal sums, induced-dipole iterations, and batched cross-frame spectra. | Compare energies, gradients, excitation spectra, and state order on matched CPU and Metal fixtures. Verify each accelerated kernel before claiming GPU coverage. |
+
+Three architectural rules govern the molecular DFT, TDDFT, and mVenus
+photophysics runtime:
+
+1. **Precision and screening on Metal.** `source` Molecular DFT and
+   TDDFT contractions on Metal keep IEEE-754 24-bit precision through
+   `_gpu_gemm_fp32_nn` and `_gpu_gemm_fp32_nt` (never raw 10-bit TF32
+   `mx.matmul`) inside bounded scratch and cache limits. Three-center
+   integral builds screen primitive pairs and can apply Cauchy-Schwarz
+   bounds. Molecular grids prune angular points and negligible weights, and
+   XC kernels mask low densities. `project-derived` Spatial screening of
+   atomic-orbital shells against each grid chunk is not implemented. The
+   grid evaluator still computes every shell at every point, so add this
+   screening before scaling to large quantum regions.
+2. **Ensemble batching and frozen holdouts.** `current-verified`
+   [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py)
+   batches the broadening of precomputed transitions across frames.
+   [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py)
+   fingerprints a declared protocol with SHA-256 and compares dark-state
+   mechanisms by BIC. The fingerprint does not cover every input. See
+   [what it covers](#mvenus-validation) in step 5.
+3. **Excited-state gradient quantum fallback and responsive dynamics (`project-derived` fallback policy, `current-verified` supporting modules).**
+   If paired `S1` geometry relaxation exceeds the `15 meV` `RI-CIS` Stokes-shift
+   budget, implement and engage `RI-TDA` hybrid and range-separated excited-state
+   analytical gradients as the quantum fallback. These gradients are not yet
+   implemented. The supporting modules have landed:
+   [`nonadiabatic.py`](../src/mlx_atomistic/qc/nonadiabatic.py) (`FSSH` surface
+   hopping) and [`polarizable_embedding.py`](../src/mlx_atomistic/qc/polarizable_embedding.py)
+   (AMOEBA Thole induced dipoles).
 
 For each task, name the analytic or CPU reference, tolerance and the
 [check on the intended device](./testing.md#verifying-the-execution-device).
@@ -196,27 +230,59 @@ observations.
 
 #### Parallel development for mVenus
 
-`project-derived` Each row can start independently with a small CPU fixture.
-For accelerated operations, add a focused Metal check from the
-[device plan](#device-placement). Molecular accuracy requires the separate
-checks in [mVenus validation](#mvenus-validation).
+`current-verified` The runtime modules below are implemented, lazily exported
+from [`mlx_atomistic.qc`](../src/mlx_atomistic/qc/__init__.py) and
+[`mlx_atomistic.prep`](../src/mlx_atomistic/prep/__init__.py), and verified by
+unit tests. A subset is also composed in the synthetic CPU integration test
+[`tests/test_mvenus_photophysics_pipeline.py`](../tests/test_mvenus_photophysics_pipeline.py).
+`project-derived` Full `mVenus` production MD and QM/MM ensemble campaigns,
+external reference benchmarks, and experimental blind validation have not been
+executed yet and remain uncalibrated.
 
-| Capability | First regression test | Integration check |
+| Capability | Evidence and runtime module | Regression and integration coverage |
 | --- | --- | --- |
-| Illumination and photon counting | Conserve population across switches and photons across split gates. Recover the gain and phase of a known periodic response. | Run all three measurements below with one protocol and matched blanks. |
-| [Decay-rate inference](../src/mlx_atomistic/qc/oadf_inference.py) | Recover a known intercept and predict the rate at a withheld irradiance. Suppress the lifetime when the intercept is unresolved. | Use rates from resolved pump-off traces and inspect residuals for curvature. |
-| Electronic-state tracking | Permute roots, flip signs and rotate a degenerate pair. Reject a restart missing the required state identity. | Follow the same state or subspace through gradients, spectra and spin–orbit couplings. |
-| [Intersystem crossing](../src/mlx_atomistic/qc/isc_channels.py) | Pair each coupling with its own signed energy gap. Changing channel order must preserve the summed rate. | Use only assigned states with compatible energies and one common initial state. |
-| Matched structures | Check residue mapping, both chromophore bonds, terminal chemistry, rotamers and protonation on a small pocket. | Prepare parent and variant with the same procedure. Record all differences. |
-| [Electrostatic embedding](../src/mlx_atomistic/qc/embedding_selection.py) | Change the cutoff on one frame. Keep whole waters, required groups and original atom indices. | Change the charge selection alone before changing the quantum region or geometry. |
+| Three-observable photophysics (`CW`, `SAFIRe`, `OADF`) | `current-verified` [`photophysics.py`](../src/mlx_atomistic/qc/photophysics.py) | Conserves population across switches and photons across gates, verifies cycle closure and first-harmonic amplitude/phase, and subtracts matched blanks. |
+| Decay-rate inference | `current-verified` [`oadf_inference.py`](../src/mlx_atomistic/qc/oadf_inference.py) | Recovers known intercepts, predicts decay rates at withheld irradiances, and suppresses unresolved lifetimes. |
+| Electronic-state tracking and nonadiabatic dynamics | `current-verified` [`state_tracking.py`](../src/mlx_atomistic/qc/state_tracking.py), [`nonadiabatic.py`](../src/mlx_atomistic/qc/nonadiabatic.py) | Tracks phase-invariant 1-to-1 assignments across orbital bases and geometries, and provides time-derivative NACs plus Tully `FSSH`. |
+| Matched intersystem crossing | `current-verified` [`isc_channels.py`](../src/mlx_atomistic/qc/isc_channels.py) | Pairs each spin-orbit coupling with its signed adiabatic gap and enforces channel-order invariance. |
+| Paired variants and nested QM regions | `current-verified` [`paired_variants.py`](../src/mlx_atomistic/prep/paired_variants.py) | Maps `7PNN` chain A residues, audits both `CR2` peptide linkages, ranks clash-free rotamers on identical backbones, enumerates pocket protonation states, and extracts nested link-capped `Q0`/`Q1`/`Q2` regions. |
+| Neutral, periodic, and polarizable embedding plus dispersion | `current-verified` [`embedding_selection.py`](../src/mlx_atomistic/qc/embedding_selection.py), [`periodic_embedding.py`](../src/mlx_atomistic/qc/periodic_embedding.py), [`polarizable_embedding.py`](../src/mlx_atomistic/qc/polarizable_embedding.py), [`dispersion.py`](../src/mlx_atomistic/qc/dispersion.py) | Keeps whole neutral MM groups across cutoffs, compensates finite shells with 3D Ewald outer-sphere surface charges, couples AMOEBA Thole induced dipoles, and adds Grimme `DFT-D3(BJ)` energies and gradients. |
+| Spin-pure open-shell reference and triplet NIR | `current-verified` [`rohf.py`](../src/mlx_atomistic/qc/rohf.py), [`stability.py`](../src/mlx_atomistic/qc/stability.py), [`rohf_excited.py`](../src/mlx_atomistic/qc/rohf_excited.py) | Provides density-fitted `RI-ROHF`, matrix-free `RHF`/`UHF` orbital stability and `<S^2>` spin-purity gates, and spin-pure `RI-ROCIS` `T1 -> Tn` NIR diagnostics. |
+| Molecular DFT, gradients, and TDDFT | `current-verified` [`mol_grids.py`](../src/mlx_atomistic/qc/mol_grids.py), [`mol_xc.py`](../src/mlx_atomistic/qc/mol_xc.py), [`mol_ks.py`](../src/mlx_atomistic/qc/mol_ks.py), [`mol_ks_grad.py`](../src/mlx_atomistic/qc/mol_ks_grad.py), [`mol_tddft.py`](../src/mlx_atomistic/qc/mol_tddft.py) | Delivers Becke-Lebedev quadrature grids, semilocal/global/range-separated hybrid `RI-RKS`/`RI-UKS`, analytical `KSForceTerm` nuclear gradients, and `RI-TDA`/`RI-TDDFT`/`RI-UTDA`/`RI-SF-TDA`. The opt-in Metal FP32 routes have separate GPU tests. |
+| Ensemble spectroscopy, model panel, and frozen protocol | `current-verified` [`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py), [`model_eval.py`](../src/mlx_atomistic/qc/model_eval.py), [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py) | Runs replica decorrelation, weighted conformer clustering, chromophore mode summaries, batched ensemble spectra, the 15 meV paired Stokes gate, candidate model fallback gating, SHA-256 protocol fingerprints, withheld-intensity OADF checks, and BIC dark-state selection. |
 
-**First integration.** Generate synthetic photon traces at several intensities.
-Withhold one trace, fit the others and predict its decay rate. Independently
-compare a capped chromophore with a double-precision reference.
-Combine the optical and molecular calculations
-only after state identity, structural pairing and charge selection pass.
-Evaluate a new molecular DFT method or machine learning model on this same
-small panel before committing to a native implementation.
+**First integration (`current-verified` on synthetic fixtures, `project-derived`
+for production `mVenus`).**
+[`tests/test_mvenus_photophysics_pipeline.py`](../tests/test_mvenus_photophysics_pipeline.py)
+composes paired variant construction, whole-group neutral and
+periodic-compensated embedding, embedded `RI-RKS` + `RI-TDA` + `DFT-D3(BJ)`,
+cross-basis state tracking, Breit-Pauli SOC, matched ISC rates, all three
+optical observables (`CW`, `SAFIRe`, `OADF`), a frozen protocol, dark-state BIC
+selection, and the paired Stokes and model-evaluation gates in memory on CPU.
+It checks that the interfaces fit together and does not test accuracy:
+
+- The electronic-structure stages use a four-atom formaldehyde proxy. It runs
+  alongside the `CR2` region extraction check and does not consume its output.
+- The ISC rate uses vertical gaps and an assumed bath. The other kinetic
+  constants are fixture values.
+- The pocket charges, emission ensembles, panel predictions and mechanism
+  observations are constructed inputs.
+- The withheld-intensity check is a self-consistency test, because one
+  simulator supplies both the calibration and the holdout.
+
+Combine optical and molecular results for `mVenus` only after state identity,
+structural pairing and charge selection pass.
+
+**Remaining small checks.** `project-derived` Close these before the
+[molecular study](#mvenus-validation):
+
+- Compare a capped chromophore with an independent double-precision reference.
+- Fit rates from resolved pump-off traces and inspect the residuals for curvature.
+- Change the charge selection alone before changing the quantum region or geometry.
+- Freeze the inputs that the protocol does not cover yet, as described in step 5
+  of [mVenus validation](#mvenus-validation), and test each hashed field.
+- Evaluate each new molecular DFT method or machine learning model on the same
+  small panel before committing to a native implementation.
 
 **Compute budget.** Keep daily checks to seconds, with bounded in-memory
 fixtures, numerical tolerances and structural checks. Label any timing
@@ -307,13 +373,17 @@ results. An excitation scan alone cannot validate an absorption spectrum.
 
 `project-derived` The nominal 515 to 528 nm separation is 59.3 meV.
 Use RI-CIS relaxation followed by an RI-ADC(2) vertical emission energy
-as an intermediate check.
+as an intermediate check, graded by
+[`evaluate_ensemble_stokes_shift`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py).
 Compare with better S1 geometries or correlated derivatives along bond-length
 alternation, ring torsions and key hydrogen bonds. Hold the vertical
 energy method fixed. The proposed geometry budget requires the absolute
 change in predicted Stokes shift to be **less than 15 meV** on each paired
 validation case. Report uncertainty and tighten the budget for smaller
-mutant effects. If it fails, improve the gradients before scaling up.
+mutant effects. If paired `S1` relaxation exceeds the `15 meV` `RI-CIS`
+Stokes budget, implement and engage the `RI-TDA` hybrid and range-separated
+excited-state analytical gradient fallback (not yet implemented) before
+scaling up.
 
 `source` Use [7PNN](https://www.rcsb.org/structure/7PNN) chain A author
 numbering. Conventional GFP Tyr203, His148, Glu222, Ser205 and Arg96 map
@@ -342,18 +412,20 @@ charges does not reproduce periodic electrostatics by construction. Compare
 spectra, state ordering and mutant shifts against a larger quantum region
 or [responsive embedding](https://doi.org/10.1021/acs.jctc.5b00650).
 
-**4. Select the ensemble solver before a blind test.** Compare molecular
-time-dependent DFT with resolution of the identity (`RI-TD-DFT`) against
-correlated reference calculations. Test a range-separated and a global
-hybrid in the Tamm–Dancoff approximation on the same geometries. Check state
-character, oscillator strengths and gradients. If the comparison supports
-a native implementation, start with molecular Gaussian-basis Kohn–Sham
-energies and potentials. Validate hybrid exchange before adding the response
-solver, then check excited-state gradients against finite differences on
-tracked states. Keep the [periodic DFT roadmap](./dft-roadmap.md) independent.
+**4. Select the ensemble solver before a blind test.** Native molecular
+Kohn-Sham DFT and `RI-TD-DFT` (`RI-RKS`/`RI-UKS`, analytical `KSForceTerm`
+nuclear gradients, `RI-TDA`, full Casida `RI-TDDFT`, `RI-UTDA`, and
+`RI-SF-TDA`) are landed (`current-verified` on unit fixtures). Compare a
+range-separated (`CAM-B3LYP`) and a global hybrid (`PBE0`, `B3LYP`) in the
+Tamm-Dancoff approximation against correlated reference calculations on the
+same `mVenus` geometries (`project-derived`, unexecuted). Check state
+character and oscillator strengths. Once `RI-TDA` gradients are implemented,
+check them against finite differences on tracked states. Keep the [periodic DFT roadmap](./dft-roadmap.md)
+independent.
 
 `project-derived` Evaluate machine learning candidates by the observable
-they can supply. Test [OMNI-P3x](https://zenodo.org/records/24344108)
+they can supply using [`model_eval.py`](../src/mlx_atomistic/qc/model_eval.py).
+Test [OMNI-P3x](https://zenodo.org/records/24344108)
 on anionic singlet cases with a matched embedding baseline. Compare
 [UMA](https://facebookresearch.github.io/fairchem/uma) on ground-state
 energies and forces. Treat [LOGOS](https://arxiv.org/abs/2606.16905)
@@ -361,22 +433,41 @@ sequence scores as proposals. Require separate evidence for triplet
 transitions and couplings. Keep external reference engines off the runtime
 path and retain a quantum fallback for unvalidated states.
 
-Use separate ground, emitting and triplet ensembles. Select by error in
-observables and mutant differences, state identity, convergence failures,
-wall time and memory. Use independent replicas, decorrelated frames and
-block uncertainty estimates. Preserve sampling weights when clustering.
+Use separate ground, emitting and triplet ensembles via
+[`ensemble_spectroscopy.py`](../src/mlx_atomistic/qc/ensemble_spectroscopy.py).
+Select by error in observables and mutant differences, state identity,
+convergence failures, wall time and memory. Use independent replicas,
+decorrelated frames and block uncertainty estimates. Preserve sampling
+weights when clustering.
 
 **5. Freeze the prediction protocol.** Use `compute_isc_channel_rates` for
 matched channels with a common initial state and bath parameters. Pair each
 SOC with the signed final-minus-initial energy difference for the same states
 and sum the rates. A vertical gap is only exploratory input to a model requiring
 adiabatic energies. Test reverse intersystem crossing against competing
-relaxation channels. Label assumed or fitted rates, sweep their uncertainty
-and keep calibration data separate. Freeze the source and geometry hashes,
-state mapping, charge selection, method, parameters, measurement protocol
-and error budgets before revealing held-out variant or illumination data.
-Invalidate the comparison when an input changes. The known H148S response
-is a positive control.
+relaxation channels. Label assumed or fitted rates, sweep their uncertainty,
+discriminate competing dark-state hypotheses by BIC, and keep calibration data
+separate using [`prediction_protocol.py`](../src/mlx_atomistic/qc/prediction_protocol.py).
+Freeze the SHA-256 source and geometry hashes, state mapping, charge selection,
+method, parameters, measurement protocol and error budgets before revealing
+held-out variant or illumination data. Invalidate the comparison when an input
+changes. The known H148S response is a positive control.
+
+The current fingerprint hashes the fields of `ProtocolInputs` and nothing else.
+`current-verified` Tests confirm that it detects changes to the geometry (down
+to 1 ULP), selected MM indices, state map, electronic method, rate entries and
+error budgets. `source` It also hashes the remaining fields. Among these, the
+net MM charge, orbital basis and illumination schedule have no tamper test. The
+holdout check compares a rate entry with the simulated rates only when its name
+is a `PhotophysicalRates` field, within a relative tolerance of `1e-9`.
+
+`source` Anything outside `ProtocolInputs` is not frozen. This includes the
+withheld intensity, preparation settings and other options passed to the holdout
+evaluation, and the positions and charges of individual MM atoms. A
+protocol frozen for the parent can therefore accept a mutant pocket that keeps
+the same construct ID, atom indices and net charge. Until this is fixed, record
+all evaluation arguments, the MM charge field and the QM charge and spin
+separately before revealing held-out data.
 
 ### Wave D: Metal quantum chemistry
 
