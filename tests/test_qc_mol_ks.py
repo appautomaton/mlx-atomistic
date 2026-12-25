@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 import tracemalloc
 import weakref
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
-from mlx_atomistic.qc import mol_grids
+from mlx_atomistic.qc import _dispatch, mol_grids
 from mlx_atomistic.qc._gto_kernels import compute_overlap_matrix
 from mlx_atomistic.qc.basis import default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import PointChargeField, nuclear_mm_repulsion_energy
@@ -683,6 +684,52 @@ def test_validation_guards_for_grids_xc_and_ks(h2o_coarse_grid: MolecularGrid) -
 
     with pytest.raises(ValueError, match="even electron count"):
         run_ri_rks(_h_atom(), "def2-svp", functional="pbe", grid_level="coarse")
+
+
+@pytest.mark.parametrize("functional", ["lda", "pbe"])
+def test_explicit_ozaki_reports_cpu_when_no_exact_exchange_runs(
+    functional: str, h2o_coarse_grid: MolecularGrid, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pure functionals run no Ozaki product, so results must not claim that backend."""
+
+    monkeypatch.setattr(
+        _dispatch,
+        "ensure_ozaki_available",
+        lambda **_kwargs: SimpleNamespace(recommended_bytes=8 << 30),
+    )
+    h2o = _h2o_molecule()
+    basis = load_basis(h2o, "sto-3g")
+    ints = build_ri_integrals(h2o, basis)
+    rks = run_rks(
+        ints, basis, h2o_coarse_grid, functional=functional, config=RKSConfig(backend="ozaki")
+    )
+    uks = run_uks(
+        ints,
+        basis,
+        h2o_coarse_grid,
+        functional=functional,
+        spin=0,
+        config=UKSConfig(backend="ozaki"),
+    )
+    for res in (rks, uks):
+        assert res.converged
+        assert res.gemm_info == ()
+        assert res.backend_used == "cpu"
+
+    # An explicit request still fails on a host without Ozaki support.
+    def _unavailable(**_kwargs: object) -> None:
+        raise RuntimeError("no Ozaki host")
+
+    monkeypatch.setattr(_dispatch, "ensure_ozaki_available", _unavailable)
+    for run, config in ((run_rks, RKSConfig), (run_uks, UKSConfig)):
+        with pytest.raises(RuntimeError, match="no Ozaki host"):
+            run(
+                ints,
+                basis,
+                h2o_coarse_grid,
+                functional=functional,
+                config=config(backend="ozaki"),
+            )
 
 
 @pytest.mark.gpu
