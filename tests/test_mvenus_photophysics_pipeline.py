@@ -431,6 +431,7 @@ import builtins
 import importlib
 import io
 import os
+import pkgutil
 import sys
 
 write_attempts = []
@@ -465,6 +466,15 @@ try:
     for pkg_name in ("mlx_atomistic.qc", "mlx_atomistic.prep"):
         loaded = sorted(name for name in sys.modules if name.startswith(pkg_name + "."))
         assert loaded == [], f"eagerly imported {pkg_name} submodules: {loaded}"
+
+    # Resolve one submodule per package before any export loads it.
+    for pkg, sub_name in ((qc_pkg, "isc_channels"), (prep_pkg, "schema")):
+        full_name = f"{pkg.__name__}.{sub_name}"
+        assert getattr(pkg, sub_name) is sys.modules[full_name]
+
+    # Every public qc module on disk must contribute at least one export.
+    public_qc = {m.name for m in pkgutil.iter_modules(qc_pkg.__path__) if m.name[0] != "_"}
+    assert public_qc == set(qc_pkg._SUBMODULES)
 
     forbidden_external = ("torch", "openmm", "pyscf", "jax", "lammps", "libcint")
     leaked_before = [name for name in forbidden_external if name in sys.modules]
@@ -966,7 +976,8 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     pred_holdout = oadf_fit.predict_rate_s_inv(500.0)
     assert pred_holdout == pytest.approx(1.0 / holdout_gate.inferred_decay_lifetime_s, rel=5e-3)
 
-    # 6. Pre-registered SHA-256 frozen protocol, blind holdout, 1-ULP tamper check, and BIC.
+    # 6. Frozen protocol, withheld-intensity self-consistency, tamper checks, and BIC. The same
+    # simulator supplies calibration and holdout, so this does not test predictive accuracy.
     # The name must match the PhotophysicalRates field for the holdout check to compare values.
     isc_entry = qc.rate_entry_from_isc_channels(
         "k_isc",
@@ -978,34 +989,25 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert isc_entry.value == parent_rates.k_isc
     proto_entries = (
         isc_entry,
-        qc.RateParameterEntry(
-            name="k_r",
-            value=parent_rates.k_r,
-            unit="s^-1",
-            origin="assumed",
-            uncertainty_bounds=(1.0e8, 3.0e8),
-            reference_note="Illustrative fixture value",
-        ),
-        qc.RateParameterEntry(
-            name="k_t1_decay",
-            value=parent_rates.k_t1_decay,
-            unit="s^-1",
-            origin="calibration_fitted",
-            uncertainty_bounds=(1500.0, 2500.0),
-        ),
-        qc.RateParameterEntry(
-            name="k_risc",
-            value=parent_rates.k_risc,
-            unit="s^-1",
-            origin="assumed",
-            uncertainty_bounds=(2.0e9, 1.6e10),
-        ),
-        qc.RateParameterEntry(
-            name="k_tn_to_s0",
-            value=parent_rates.k_tn_to_s0,
-            unit="s^-1",
-            origin="assumed",
-            uncertainty_bounds=(0.0, 8.0e9),
+        *(
+            qc.RateParameterEntry(
+                name=name,
+                value=getattr(parent_rates, name),
+                unit=unit,
+                origin="assumed",
+                uncertainty_bounds=bounds,
+                reference_note="Illustrative fixture value",
+            )
+            for name, unit, bounds in (
+                ("k_r", "s^-1", (1.0e8, 3.0e8)),
+                ("k_ic", "s^-1", (5.0e7, 2.0e8)),
+                ("k_t1_decay", "s^-1", (1500.0, 2500.0)),
+                ("k_tn_ic", "s^-1", (5.0e10, 2.0e11)),
+                ("k_risc", "s^-1", (2.0e9, 1.6e10)),
+                ("k_tn_to_s0", "s^-1", (0.0, 8.0e9)),
+                ("sigma_s0_s1_cm2", "cm^2", (1.0e-16, 4.0e-16)),
+                ("sigma_t1_tn_cm2", "cm^2", (2.0e-17, 1.0e-16)),
+            )
         ),
     )
     proto_inputs = qc.ProtocolInputs.from_components(
@@ -1043,15 +1045,17 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert holdout_report.passed_error_budget is True
     assert holdout_report.simulated_holdout_rel_error < 0.01
 
-    # Simulating with a rate that differs from the frozen value must fail closed.
-    with pytest.raises(qc.ProtocolInvalidatedError, match="k_isc"):
-        qc.evaluate_frozen_oadf_holdout(
-            frozen,
-            proto_inputs,
-            replace(parent_rates, k_isc=2.0 * parent_rates.k_isc),
-            prep_primary_intensity_w_cm2=2.0e4,
-            holdout_secondary_intensity_w_cm2=500.0,
-        )
+    # The holdout check compares only declared rates, so every nonzero model rate is declared.
+    # Simulating with any of them changed must fail closed.
+    for entry in proto_entries:
+        with pytest.raises(qc.ProtocolInvalidatedError, match=entry.name):
+            qc.evaluate_frozen_oadf_holdout(
+                frozen,
+                proto_inputs,
+                replace(parent_rates, **{entry.name: 2.0 * entry.value}),
+                prep_primary_intensity_w_cm2=2.0e4,
+                holdout_secondary_intensity_w_cm2=500.0,
+            )
 
     # Single-ULP geometry tamper must fail closed before holdout evaluation.
     tampered_geom = proto_inputs.geometry_positions_bohr.copy()
@@ -1131,7 +1135,8 @@ def test_mvenus_paired_photophysics_end_to_end_pipeline() -> None:
     assert bic_variant.selected_include_second_dark is True
     assert len(bic_variant.unverified_structural_evidence) > 0
 
-    # 7. Ensemble spectroscopy, Stokes shift 15 meV gate, and model_eval fallback gate.
+    # 7. Ensemble spectroscopy, Stokes shift 15 meV gate, and model_eval fallback gate. The
+    # emission energies and panel predictions are typed offsets that exercise the interfaces.
     e_abs = float(tda_s_wt.excitation_energies_ev[bright_idx])
     f_abs = max(float(tda_s_wt.oscillator_strengths[bright_idx]), 0.01)
     e_em_primary = e_abs - 0.0593
