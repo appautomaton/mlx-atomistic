@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -74,7 +74,15 @@ _MATVEC_SCRATCH_CAP_BYTES: int = 64 << 20
 _FIELD_INT_SCRATCH_CAP_BYTES: int = 32 << 20
 _POL_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
 _METAL_FP32_CG_TOL_FLOOR: float = 1e-5
-_SMALL_V_TAYLOR_CUTOFF: float = 1e-4
+_SMALL_V_TAYLOR_CUTOFF_F64: float = 0.1
+_SMALL_V_TAYLOR_CUTOFF_F32: float = 0.25
+_MAX_EXP_ARG_F64: float = 700.0
+_MAX_EXP_ARG_F32: float = 80.0
+_LANCZOS_MAX_STEPS: int = 512
+_LANCZOS_MISS_PROBABILITY: float = 1.0e-6
+_LANCZOS_SEED: int = 0x504F4C4152
+_FP64_GERSHGORIN_CERT_LIMIT: float = 1.0 - 1.0e-12
+_FP32_GERSHGORIN_CERT_LIMIT: float = 1.0 - 1.0e-4
 _SYMMETRY_TOL: float = 1e-10
 _POL_CATASTROPHE_MSG: str = (
     "polarization catastrophe: dipole response matrix is not positive definite"
@@ -116,6 +124,39 @@ def _require_pos_float(value: object, name: str) -> float:
 def _as_real_f64_copy(value: object, name: str) -> np.ndarray:
     raw = _validate_real_numeric_positions(value, name)
     return np.array(raw, dtype=np.float64, copy=True, order="C")
+
+
+_THOLE_FE_OVER_V_COEFFS_F64: tuple[float, ...] = (
+    1.0,
+    -0.5,
+    1.0 / 6.0,
+    -1.0 / 24.0,
+    1.0 / 120.0,
+    -1.0 / 720.0,
+    1.0 / 5040.0,
+    -1.0 / 40320.0,
+    1.0 / 362880.0,
+)
+_THOLE_FT_OVER_V2_COEFFS_F64: tuple[float, ...] = (
+    0.5,
+    -1.0 / 3.0,
+    0.125,
+    -1.0 / 30.0,
+    1.0 / 144.0,
+    -1.0 / 840.0,
+    1.0 / 5760.0,
+    -1.0 / 45360.0,
+    1.0 / 403200.0,
+)
+
+
+def _horner_f64(v: np.ndarray, coeffs: tuple[float, ...]) -> np.ndarray:
+    """Evaluate a float64 power series via Horner's method."""
+
+    acc = np.full(v.shape, coeffs[-1], dtype=np.float64)
+    for coeff in reversed(coeffs[:-1]):
+        acc = acc * v + coeff
+    return acc
 
 
 def _validate_dipole_backend(backend: object) -> DipoleBackend:
@@ -178,13 +219,12 @@ def thole_damping_factors(
     with np.errstate(**_IGNORE_FP):
         r_b, am_b, an_b = np.broadcast_arrays(r_arr, am_arr, an_arr)
         v = a_val * (r_b * r_b * r_b) / np.sqrt(am_b * an_b)
-        f_e = -np.expm1(-v)
-        small = v < _SMALL_V_TAYLOR_CUTOFF
-        v_small = np.where(small, v, 0.0)
-        f_t_small = (v_small * v_small) * (
-            0.5 - v_small * (1.0 / 3.0 - v_small * (0.125 - v_small / 30.0))
-        )
-        f_t_reg = f_e - v * np.exp(-v)
+        v_exp = np.minimum(v, _MAX_EXP_ARG_F64)
+        f_e = -np.expm1(-v_exp)
+        small = v < _SMALL_V_TAYLOR_CUTOFF_F64
+        v_s = np.where(small, v, 0.0)
+        f_t_small = (v_s * v_s) * _horner_f64(v_s, _THOLE_FT_OVER_V2_COEFFS_F64)
+        f_t_reg = f_e - np.where(v > _MAX_EXP_ARG_F64, 0.0, v_exp * np.exp(-v_exp))
         f_t = np.where(small, f_t_small, f_t_reg)
     return (
         np.asarray(f_e, dtype=np.float64),
@@ -576,9 +616,15 @@ def compute_electric_field_integrals(
                                     sa.ao_start : sa.ao_stop,
                                 ] = blk.transpose(0, 2, 1)
 
-    res = np.ascontiguousarray(0.5 * out + 0.5 * out.swapaxes(-1, -2), dtype=np.float64)
-    _check_finite_array(res.reshape(-1, n_ao, n_ao), "electric_field_integrals")
-    return res
+    tmp = np.empty((n_ao, n_ao), dtype=np.float64)
+    for m in range(n_sites):
+        for axis in range(3):
+            blk = out[m, axis]
+            blk *= 0.5
+            np.add(blk, blk.T, out=tmp)
+            blk[...] = tmp
+    _check_finite_array(out.reshape(-1, n_ao, n_ao), "electric_field_integrals")
+    return out
 
 
 def compute_permanent_mm_field(field: PolarizableSiteField) -> np.ndarray:
@@ -646,21 +692,112 @@ def compute_permanent_mm_field(field: PolarizableSiteField) -> np.ndarray:
 
                 r2_safe = np.where(skip, 1.0, r2)
                 r = np.sqrt(r2_safe)
-                inv_r3 = np.where(skip, 0.0, 1.0 / (r2_safe * r))
+                r3 = r2_safe * r
 
                 sa_prod = sa_i[:, None] * sa_j[None, :]
                 both_pol = (sa_prod > 0.0) & (~skip)
                 sa_safe = np.where(both_pol, sa_prod, 1.0)
-                v = thole_a * (r2_safe * r) / sa_safe
-                f_e = np.where(both_pol, -np.expm1(-v), 1.0)
+                c_mn = np.where(both_pol, thole_a / sa_safe, 0.0)
+                v = c_mn * r3
+                small_pol = both_pol & (v < _SMALL_V_TAYLOR_CUTOFF_F64)
+                v_s = np.where(small_pol, v, 0.0)
+                fe_over_v_s = _horner_f64(v_s, _THOLE_FE_OVER_V_COEFFS_F64)
+                r3_reg = np.where(skip | small_pol, 1.0, r3)
+                inv_r3_reg = np.where(skip | small_pol, 0.0, 1.0 / r3_reg)
+                v_exp = np.minimum(v, _MAX_EXP_ARG_F64)
+                f_e_reg = np.where(both_pol, -np.expm1(-v_exp), 1.0)
+                fe_over_r3 = np.where(small_pol, c_mn * fe_over_v_s, f_e_reg * inv_r3_reg)
 
-                weight = (f_e * inv_r3) * q_j[None, :]
+                weight = fe_over_r3 * q_j[None, :]
                 out[i0:i1] += np.einsum("ij,ijk->ik", weight, disp)
 
     if not np.all(np.isfinite(out)):
         msg = "permanent MM electric field contains non-finite values"
         raise ValueError(msg)
     return np.ascontiguousarray(out, dtype=np.float64)
+
+
+def _thole_reduced_kernels_f64(
+    r2_safe: np.ndarray,
+    r: np.ndarray,
+    inv_sqrt_a_prod: np.ndarray,
+    thole_a: float,
+    skip_mask: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute overflow-free ``(f_e / r^3, 3 * f_t / r^5)`` in float64."""
+
+    c_mn = thole_a * inv_sqrt_a_prod
+    r3 = r2_safe * r
+    v = c_mn * r3
+    small = v < _SMALL_V_TAYLOR_CUTOFF_F64
+    v_s = np.where(small, v, 0.0)
+    fe_over_v_s = _horner_f64(v_s, _THOLE_FE_OVER_V_COEFFS_F64)
+    ft_over_v2_s = _horner_f64(v_s, _THOLE_FT_OVER_V2_COEFFS_F64)
+    fe_over_r3_small = c_mn * fe_over_v_s
+    ft3_over_r5_small = (3.0 * c_mn) * (c_mn * r) * ft_over_v2_s
+
+    skip_reg = small if skip_mask is None else (small | skip_mask)
+    r2_reg = np.where(skip_reg, 1.0, r2_safe)
+    r_reg = np.where(skip_reg, 1.0, r)
+    inv_r3_reg = 1.0 / (r2_reg * r_reg)
+    inv_r5_reg = inv_r3_reg / r2_reg
+    v_reg = np.where(skip_reg, 1.0, np.minimum(v, _MAX_EXP_ARG_F64))
+    fe_reg = -np.expm1(-v_reg)
+    ft_reg = fe_reg - np.where(v > _MAX_EXP_ARG_F64, 0.0, v_reg * np.exp(-v_reg))
+
+    fe_over_r3 = np.where(small, fe_over_r3_small, fe_reg * inv_r3_reg)
+    ft3_over_r5 = np.where(small, ft3_over_r5_small, (3.0 * ft_reg) * inv_r5_reg)
+    if skip_mask is not None:
+        fe_over_r3 = np.where(skip_mask, 0.0, fe_over_r3)
+        ft3_over_r5 = np.where(skip_mask, 0.0, ft3_over_r5)
+    return fe_over_r3, ft3_over_r5
+
+
+def _thole_reduced_kernels_mlx_fp32(
+    r2_safe: mx.array,
+    r: mx.array,
+    inv_sqrt_a_prod: mx.array,
+    thole_a_f32: float,
+    skip_mask: mx.array | None,
+) -> tuple[mx.array, mx.array]:
+    """Compute overflow-free ``(f_e / r^3, 3 * f_t / r^5)`` in MLX float32."""
+
+    zero_f32 = mx.array(0.0, dtype=mx.float32)
+    one_f32 = mx.array(1.0, dtype=mx.float32)
+    max_exp_f32 = mx.array(_MAX_EXP_ARG_F32, dtype=mx.float32)
+
+    c_mn = thole_a_f32 * inv_sqrt_a_prod
+    r3 = r2_safe * r
+    v = c_mn * r3
+    small = v < _SMALL_V_TAYLOR_CUTOFF_F32
+    v_s = mx.where(small, v, zero_f32)
+    # Five-term Horner expansions hold relative accuracy near v = 0.25 without
+    # catastrophic cancellation or division by r^3 and r^5.
+    fe_over_v_s = 1.0 - v_s * (
+        0.5 - v_s * ((1.0 / 6.0) - v_s * ((1.0 / 24.0) - v_s * (1.0 / 120.0)))
+    )
+    ft_over_v2_s = 0.5 - v_s * (
+        (1.0 / 3.0) - v_s * (0.125 - v_s * ((1.0 / 30.0) - v_s * (1.0 / 144.0)))
+    )
+    fe_over_r3_small = c_mn * fe_over_v_s
+    ft3_over_r5_small = (3.0 * c_mn) * (c_mn * r) * ft_over_v2_s
+
+    skip_reg = small if skip_mask is None else (small | skip_mask)
+    r2_reg = mx.where(skip_reg, one_f32, r2_safe)
+    r_reg = mx.where(skip_reg, one_f32, r)
+    inv_r3_reg = 1.0 / (r2_reg * r_reg)
+    inv_r5_reg = inv_r3_reg / r2_reg
+    v_reg = mx.where(skip_reg, one_f32, mx.minimum(v, max_exp_f32))
+    exp_mv = mx.exp(-v_reg)
+    fe_over_r3_reg = (1.0 - exp_mv) * inv_r3_reg
+    ft3_over_r5_reg = (3.0 * (1.0 - (1.0 + v_reg) * exp_mv)) * inv_r5_reg
+
+    fe_over_r3 = mx.where(small, fe_over_r3_small, fe_over_r3_reg)
+    ft3_over_r5 = mx.where(small, ft3_over_r5_small, ft3_over_r5_reg)
+    if skip_mask is not None:
+        fe_over_r3 = mx.where(skip_mask, zero_f32, fe_over_r3)
+        ft3_over_r5 = mx.where(skip_mask, zero_f32, ft3_over_r5)
+    return fe_over_r3, ft3_over_r5
 
 
 def _build_dipole_response_matrix(
@@ -681,24 +818,23 @@ def _build_dipole_response_matrix(
     with np.errstate(**_IGNORE_FP):
         r2_safe = np.where(self_mask, 1.0, r2)
         r = np.sqrt(r2_safe)
-        inv_r3 = np.where(self_mask, 0.0, 1.0 / (r2_safe * r))
-        inv_r5 = np.where(self_mask, 0.0, inv_r3 / r2_safe)
-
-        sqrt_a = np.sqrt(alpha_pol)
-        v = thole_a * (r2_safe * r) / (sqrt_a[:, None] * sqrt_a[None, :])
-        f_e = -np.expm1(-v)
-        small = v < _SMALL_V_TAYLOR_CUTOFF
-        v_s = np.where(small, v, 0.0)
-        f_t_s = (v_s * v_s) * (0.5 - v_s * (1.0 / 3.0 - v_s * (0.125 - v_s / 30.0)))
-        f_t = np.where(small, f_t_s, f_e - v * np.exp(-v))
+        inv_sqrt_a = 1.0 / np.sqrt(alpha_pol)
+        inv_sa_prod = inv_sqrt_a[:, None] * inv_sqrt_a[None, :]
+        fe_over_r3, ft3_over_r5 = _thole_reduced_kernels_f64(
+            r2_safe,
+            r,
+            inv_sa_prod,
+            thole_a,
+            self_mask,
+        )
 
         # T_{mn, ab} = 3 f_t r_a r_b / r^5 - f_e delta_{ab} / r^3
         # Response matrix A = alpha^{-1} I - T_dd.
-        t_blocks = (3.0 * f_t * inv_r5)[:, :, None, None] * (
+        t_blocks = ft3_over_r5[:, :, None, None] * (
             disp[:, :, :, None] * disp[:, :, None, :]
         )
         eye3 = np.eye(3, dtype=np.float64)
-        t_blocks -= (f_e * inv_r3)[:, :, None, None] * eye3[None, None, :, :]
+        t_blocks -= fe_over_r3[:, :, None, None] * eye3[None, None, :, :]
 
         a_blocks = -t_blocks
         idx = np.arange(n_pol)
@@ -722,17 +858,18 @@ def _tiled_dipole_matvec_cpu(
 
     n_pol = int(pos_pol.shape[0])
     out = np.zeros((n_pol, 3), dtype=np.float64)
+    inv_sqrt_alpha = 1.0 / sqrt_alpha
     tile = max(1, min(n_pol, int(math.sqrt(_MATVEC_SCRATCH_CAP_BYTES / 256.0))))
 
     with np.errstate(**_IGNORE_FP):
         for i0 in range(0, n_pol, tile):
             i1 = min(n_pol, i0 + tile)
             pos_i = pos_pol[i0:i1]
-            sa_i = sqrt_alpha[i0:i1]
+            isa_i = inv_sqrt_alpha[i0:i1]
             for j0 in range(0, n_pol, tile):
                 j1 = min(n_pol, j0 + tile)
                 pos_j = pos_pol[j0:j1]
-                sa_j = sqrt_alpha[j0:j1]
+                isa_j = inv_sqrt_alpha[j0:j1]
                 vec_j = vec[j0:j1]
 
                 disp = pos_i[:, None, :] - pos_j[None, :, :]
@@ -750,22 +887,18 @@ def _tiled_dipole_matvec_cpu(
                     r2_safe = r2
 
                 r = np.sqrt(r2_safe)
-                inv_r3 = 1.0 / (r2_safe * r)
-                if self_mask is not None:
-                    inv_r3 = np.where(self_mask, 0.0, inv_r3)
-                inv_r5 = inv_r3 / r2_safe
-
-                v = thole_a * (r2_safe * r) / (sa_i[:, None] * sa_j[None, :])
-                f_e = -np.expm1(-v)
-                small = v < _SMALL_V_TAYLOR_CUTOFF
-                v_s = np.where(small, v, 0.0)
-                f_t_s = (v_s * v_s) * (0.5 - v_s * (1.0 / 3.0 - v_s * (0.125 - v_s / 30.0)))
-                f_t = np.where(small, f_t_s, f_e - v * np.exp(-v))
+                inv_sa_prod = isa_i[:, None] * isa_j[None, :]
+                fe_over_r3, ft3_over_r5 = _thole_reduced_kernels_f64(
+                    r2_safe,
+                    r,
+                    inv_sa_prod,
+                    thole_a,
+                    self_mask,
+                )
 
                 dot_rv = np.einsum("ijk,jk->ij", disp, vec_j)
-                c1 = (3.0 * f_t * inv_r5) * dot_rv
-                c2 = f_e * inv_r3
-                out[i0:i1] += np.einsum("ij,ijk->ik", c1, disp) - (c2 @ vec_j)
+                c1 = ft3_over_r5 * dot_rv
+                out[i0:i1] += np.einsum("ij,ijk->ik", c1, disp) - (fe_over_r3 @ vec_j)
 
     return out
 
@@ -777,12 +910,12 @@ def _tiled_dipole_matvec_mlx_fp32(
     vec_f64: np.ndarray,
     *,
     tile: int,
-    check_coincident: bool,
 ) -> np.ndarray:
     """Compute ``T_dd @ vec`` on Metal GPU in tiled FP32 (<= 64 MiB tile scratch)."""
 
     n_pol = int(pos_gpu.shape[0])
     vec_gpu = mx.array(np.ascontiguousarray(vec_f64, dtype=np.float32), dtype=mx.float32)
+    one_f32 = mx.array(1.0, dtype=mx.float32)
     out_chunks: list[mx.array] = []
 
     for i0 in range(0, n_pol, tile):
@@ -802,43 +935,30 @@ def _tiled_dipole_matvec_mlx_fp32(
             r2 = mx.sum(disp * disp, axis=2)
 
             if i0 == j0:
-                self_mask = mx.eye(bi, dtype=mx.bool_)
-                if check_coincident:
-                    has_zero = mx.any((r2 == 0.0) & (~self_mask))
-                    mx.eval(has_zero)
-                    if bool(has_zero.item()):
-                        msg = "coincident polarizable sites are not allowed"
-                        raise ValueError(msg)
-                r2_safe = mx.where(self_mask, mx.array(1.0, dtype=mx.float32), r2)
+                self_mask: mx.array | None = mx.eye(bi, dtype=mx.bool_)
+                r2_safe = mx.where(self_mask, one_f32, r2)
             else:
-                if check_coincident:
-                    has_zero = mx.any(r2 == 0.0)
-                    mx.eval(has_zero)
-                    if bool(has_zero.item()):
-                        msg = "coincident polarizable sites are not allowed"
-                        raise ValueError(msg)
+                self_mask = None
                 r2_safe = r2
 
             r = mx.sqrt(r2_safe)
-            r3 = r2_safe * r
-            inv_r3 = 1.0 / r3
-            if i0 == j0:
-                inv_r3 = mx.where(self_mask, mx.array(0.0, dtype=mx.float32), inv_r3)
-            inv_r5 = inv_r3 / r2_safe
-
-            v = thole_a_f32 * r3 * (isa_i[:, None] * isa_j[None, :])
-            exp_mv = mx.exp(-v)
-            small = v < 1.0e-2
-            v_s = mx.where(small, v, mx.array(0.0, dtype=mx.float32))
-            f_e_s = v_s * (1.0 - v_s * (0.5 - v_s * (1.0 / 6.0)))
-            f_t_s = (v_s * v_s) * (0.5 - v_s * (1.0 / 3.0 - v_s * 0.125))
-            f_e = mx.where(small, f_e_s, 1.0 - exp_mv)
-            f_t = mx.where(small, f_t_s, 1.0 - (1.0 + v) * exp_mv)
+            inv_sa_prod = isa_i[:, None] * isa_j[None, :]
+            fe_over_r3, ft3_over_r5 = _thole_reduced_kernels_mlx_fp32(
+                r2_safe,
+                r,
+                inv_sa_prod,
+                thole_a_f32,
+                self_mask,
+            )
 
             dot_rv = mx.sum(disp * vec_j[None, :, :], axis=2)
-            c1 = (3.0 * f_t * inv_r5) * dot_rv
-            c2 = f_e * inv_r3
-            acc_i = acc_i + mx.sum(c1[:, :, None] * disp, axis=1) - _gpu_gemm_fp32_nn(c2, vec_j)
+            c1 = ft3_over_r5 * dot_rv
+            acc_i = (
+                acc_i
+                + mx.sum(c1[:, :, None] * disp, axis=1)
+                - _gpu_gemm_fp32_nn(fe_over_r3, vec_j)
+            )
+            # Evaluate per tile so only one tile's scratch is ever in flight.
             mx.eval(acc_i)
 
         out_chunks.append(acc_i)
@@ -848,118 +968,467 @@ def _tiled_dipole_matvec_mlx_fp32(
     return np.ascontiguousarray(np.asarray(out_gpu, dtype=np.float64), dtype=np.float64)
 
 
-def _solve_induced_dipoles_pcg(
+def _scan_dipole_stability_cpu(
     pos_pol: np.ndarray,
-    alpha_pol: np.ndarray,
+    sqrt_alpha: np.ndarray,
     thole_a: float,
-    e_pol: np.ndarray,
-    *,
-    tol: float,
-    max_iter: int,
-    backend: DipoleBackend,
-) -> np.ndarray:
-    """Solve ``(alpha^{-1} - T_dd) mu = E`` via Jacobi-preconditioned CG."""
+) -> tuple[float, np.ndarray]:
+    """Compute pairwise spectral norm max and block Gershgorin row sums on CPU."""
 
     n_pol = int(pos_pol.shape[0])
-    inv_alpha = 1.0 / alpha_pol
-    sqrt_alpha = np.sqrt(alpha_pol)
-    b_norm = float(np.linalg.norm(e_pol))
+    g_row = np.zeros((n_pol,), dtype=np.float64)
+    if n_pol <= 1:
+        return 0.0, g_row
 
-    if backend == "mlx_fp32":
-        if not mx.metal.is_available():
-            msg = "polarizable embedding backend='mlx_fp32' requires Apple Silicon Metal GPU"
-            raise RuntimeError(msg)
-        eff_tol = max(tol, _METAL_FP32_CG_TOL_FLOOR)
-        tile = max(1, min(n_pol, int(math.sqrt(_MATVEC_SCRATCH_CAP_BYTES / 256.0))))
-        prev_cache = mx.set_cache_limit(_POL_METAL_CACHE_LIMIT_BYTES)
-        try:
-            with mx.stream(mx.gpu):
-                pos_gpu = mx.array(
-                    np.ascontiguousarray(pos_pol, dtype=np.float32), dtype=mx.float32
-                )
-                isa_gpu = mx.array(
-                    np.ascontiguousarray(1.0 / sqrt_alpha, dtype=np.float32), dtype=mx.float32
-                )
-                mx.eval(pos_gpu, isa_gpu)
-                checked = False
+    inv_sqrt_alpha = 1.0 / sqrt_alpha
+    tile = max(1, min(n_pol, int(math.sqrt(_MATVEC_SCRATCH_CAP_BYTES / 256.0))))
+    max_pair = 0.0
 
-                def apply_a_gpu(v_arr: np.ndarray) -> np.ndarray:
-                    nonlocal checked
-                    t_v = _tiled_dipole_matvec_mlx_fp32(
+    with np.errstate(**_IGNORE_FP):
+        for i0 in range(0, n_pol, tile):
+            i1 = min(n_pol, i0 + tile)
+            pos_i = pos_pol[i0:i1]
+            sa_i = sqrt_alpha[i0:i1]
+            isa_i = inv_sqrt_alpha[i0:i1]
+            for j0 in range(0, n_pol, tile):
+                j1 = min(n_pol, j0 + tile)
+                pos_j = pos_pol[j0:j1]
+                sa_j = sqrt_alpha[j0:j1]
+                isa_j = inv_sqrt_alpha[j0:j1]
+
+                disp = pos_i[:, None, :] - pos_j[None, :, :]
+                r2 = np.sum(disp * disp, axis=2)
+                self_mask = np.eye(i1 - i0, dtype=bool) if i0 == j0 else None
+                if self_mask is not None:
+                    if bool(np.any((r2 == 0.0) & (~self_mask))):
+                        msg = "coincident polarizable sites are not allowed"
+                        raise ValueError(msg)
+                    r2_safe = np.where(self_mask, 1.0, r2)
+                else:
+                    if bool(np.any(r2 == 0.0)):
+                        msg = "coincident polarizable sites are not allowed"
+                        raise ValueError(msg)
+                    r2_safe = r2
+
+                r = np.sqrt(r2_safe)
+                inv_sa_prod = isa_i[:, None] * isa_j[None, :]
+                fe_over_r3, ft3_over_r5 = _thole_reduced_kernels_f64(
+                    r2_safe,
+                    r,
+                    inv_sa_prod,
+                    thole_a,
+                    self_mask,
+                )
+                sa_prod = sa_i[:, None] * sa_j[None, :]
+                lam_par = sa_prod * (r2_safe * ft3_over_r5 - fe_over_r3)
+                lam_perp = sa_prod * fe_over_r3
+                pair_norm = np.maximum(np.abs(lam_par), lam_perp)
+                if self_mask is not None:
+                    pair_norm = np.where(self_mask, 0.0, pair_norm)
+                tile_max = float(np.max(pair_norm))
+                if not math.isfinite(tile_max):
+                    raise ValueError(_POL_CATASTROPHE_MSG)
+                if tile_max > max_pair:
+                    max_pair = tile_max
+                g_row[i0:i1] += np.sum(pair_norm, axis=1)
+
+    if not math.isfinite(max_pair) or not np.all(np.isfinite(g_row)):
+        raise ValueError(_POL_CATASTROPHE_MSG)
+    return max_pair, g_row
+
+
+def _scan_dipole_stability_mlx_fp32(
+    pos_gpu: mx.array,
+    isa_gpu: mx.array,
+    sa_gpu: mx.array,
+    thole_a_f32: float,
+    *,
+    tile: int,
+) -> tuple[float, np.ndarray]:
+    """Compute coincidence check, pairwise spectral max, and Gershgorin sums on Metal."""
+
+    n_pol = int(pos_gpu.shape[0])
+    if n_pol <= 1:
+        return 0.0, np.zeros((n_pol,), dtype=np.float64)
+
+    zero_f32 = mx.array(0.0, dtype=mx.float32)
+    one_f32 = mx.array(1.0, dtype=mx.float32)
+    any_zero = mx.array(False, dtype=mx.bool_)
+    max_pair = mx.array(0.0, dtype=mx.float32)
+    g_chunks: list[mx.array] = []
+
+    for i0 in range(0, n_pol, tile):
+        i1 = min(n_pol, i0 + tile)
+        bi = i1 - i0
+        pos_i = pos_gpu[i0:i1]
+        isa_i = isa_gpu[i0:i1]
+        sa_i = sa_gpu[i0:i1]
+        g_i = mx.zeros((bi,), dtype=mx.float32)
+
+        for j0 in range(0, n_pol, tile):
+            j1 = min(n_pol, j0 + tile)
+            pos_j = pos_gpu[j0:j1]
+            isa_j = isa_gpu[j0:j1]
+            sa_j = sa_gpu[j0:j1]
+
+            disp = pos_i[:, None, :] - pos_j[None, :, :]
+            r2 = mx.sum(disp * disp, axis=2)
+
+            if i0 == j0:
+                self_mask: mx.array | None = mx.eye(bi, dtype=mx.bool_)
+                tile_zero = mx.any((r2 == 0.0) & (~self_mask))
+                r2_safe = mx.where(self_mask, one_f32, r2)
+            else:
+                self_mask = None
+                tile_zero = mx.any(r2 == 0.0)
+                r2_safe = r2
+
+            any_zero = mx.logical_or(any_zero, tile_zero)
+            r = mx.sqrt(r2_safe)
+            inv_sa_prod = isa_i[:, None] * isa_j[None, :]
+            fe_over_r3, ft3_over_r5 = _thole_reduced_kernels_mlx_fp32(
+                r2_safe,
+                r,
+                inv_sa_prod,
+                thole_a_f32,
+                self_mask,
+            )
+            sa_prod = sa_i[:, None] * sa_j[None, :]
+            lam_par = sa_prod * (r2_safe * ft3_over_r5 - fe_over_r3)
+            lam_perp = sa_prod * fe_over_r3
+            pair_norm = mx.maximum(mx.abs(lam_par), lam_perp)
+            if self_mask is not None:
+                pair_norm = mx.where(self_mask, zero_f32, pair_norm)
+            max_pair = mx.maximum(max_pair, mx.max(pair_norm))
+            g_i = g_i + mx.sum(pair_norm, axis=1)
+            mx.eval(any_zero, max_pair, g_i)
+
+        g_chunks.append(g_i)
+
+    g_gpu = g_chunks[0] if len(g_chunks) == 1 else mx.concatenate(g_chunks, axis=0)
+    mx.eval(any_zero, max_pair, g_gpu)
+    if bool(any_zero.item()):
+        msg = "coincident polarizable sites are not allowed"
+        raise ValueError(msg)
+    max_pair_val = float(max_pair.item())
+    g_row = np.ascontiguousarray(np.asarray(g_gpu, dtype=np.float64), dtype=np.float64)
+    if not math.isfinite(max_pair_val) or not np.all(np.isfinite(g_row)):
+        raise ValueError(_POL_CATASTROPHE_MSG)
+    return max_pair_val, g_row
+
+
+def _lanczos_verify_spd(
+    apply_a: Callable[[np.ndarray], np.ndarray],
+    sqrt_alpha: np.ndarray,
+    max_eigenvalue_bound: float,
+) -> None:
+    """Certify that ``alpha^{1/2} A alpha^{1/2}`` is positive definite or fail closed.
+
+    The smallest Ritz value is always an upper bound on the smallest eigenvalue,
+    so a positive value alone proves nothing. For a random start vector, the
+    Kuczynski-Wozniakowski bound limits the probability that the smallest Ritz
+    value after ``k`` steps still exceeds the smallest eigenvalue by a fraction
+    ``eps`` of the spectral spread to ``1.648 sqrt(dim) exp(-(2k - 1) sqrt(eps))``.
+    Hiding a nonpositive eigenvalue needs ``eps >= min_ritz / max_eigenvalue``, so
+    iteration stops once that has probability below ``_LANCZOS_MISS_PROBABILITY``.
+    ``max_eigenvalue_bound`` must be a strict bound such as Gershgorin, because
+    the largest Ritz value can miss the same isolated cluster. Matrices too close
+    to singular to certify within ``_LANCZOS_MAX_STEPS`` are rejected.
+    """
+
+    n_pol = int(sqrt_alpha.shape[0])
+    dim = 3 * n_pol
+    max_steps = min(dim, _LANCZOS_MAX_STEPS)
+    log_miss = math.log(1.648 * math.sqrt(float(dim)) / _LANCZOS_MISS_PROBABILITY)
+    scale = sqrt_alpha[:, None]
+
+    # The bound requires a uniformly random direction, so the start is unweighted.
+    q = np.random.default_rng(_LANCZOS_SEED).standard_normal(dim)
+    q /= np.linalg.norm(q)
+    basis = np.empty((max_steps, dim), dtype=np.float64)
+    diag = np.empty((max_steps,), dtype=np.float64)
+    offdiag = np.empty((max_steps,), dtype=np.float64)
+
+    for j in range(max_steps):
+        basis[j] = q
+        w = (scale * apply_a(scale * q.reshape(n_pol, 3))).ravel()
+        diag[j] = float(np.dot(q, w))
+        # Two Gram-Schmidt passes keep the basis orthonormal for FP64 and FP32 products.
+        q_span = basis[: j + 1]
+        w = w - (q_span @ w) @ q_span
+        w = w - (q_span @ w) @ q_span
+        offdiag[j] = float(np.linalg.norm(w))
+        if not (math.isfinite(diag[j]) and math.isfinite(offdiag[j])):
+            raise ValueError(_POL_CATASTROPHE_MSG)
+
+        min_ritz = float(
+            scipy.linalg.eigh_tridiagonal(
+                diag[: j + 1], offdiag[:j], eigvals_only=True, check_finite=False
+            )[0]
+        )
+        if min_ritz <= 0.0:
+            raise ValueError(_POL_CATASTROPHE_MSG)
+        # A random start reaches every eigenspace, so an exhausted Krylov space is exact.
+        if j + 1 == dim or offdiag[j] <= 1e-13:
+            return
+        if (2 * j + 1) * math.sqrt(min_ritz / max_eigenvalue_bound) >= log_miss:
+            return
+        q = w / offdiag[j]
+
+    msg = (
+        "polarization catastrophe: dipole response matrix is too close to singular "
+        f"to certify positive definiteness within {max_steps} Lanczos steps"
+    )
+    raise ValueError(msg)
+
+
+class _PolarizableDipoleSolver:
+    """Reusable induced-dipole response solver across SCF iterations.
+
+    Caches the float64 Cholesky factorization for CPU ``n_pol <= 512``, certifies
+    SPD stability once per site geometry for iterative PCG, keeps float64-centered
+    site tensors resident on Metal GPU across SCF iterations, and returns the
+    variational second-order-accurate polarization energy ``0.5 * mu . (A mu) - mu . E``.
+    """
+
+    def __init__(
+        self,
+        pos_pol: np.ndarray,
+        alpha_pol: np.ndarray,
+        thole_a: float,
+        *,
+        backend: DipoleBackend,
+        force_pcg: bool = False,
+    ) -> None:
+        self.pos_pol = np.ascontiguousarray(pos_pol, dtype=np.float64)
+        self.alpha_pol = np.ascontiguousarray(alpha_pol, dtype=np.float64)
+        self.thole_a = float(thole_a)
+        self.backend: DipoleBackend = backend
+        self.n_pol = int(self.pos_pol.shape[0])
+        self.inv_alpha = (
+            1.0 / self.alpha_pol if self.n_pol > 0 else np.empty((0,), dtype=np.float64)
+        )
+        self.sqrt_alpha = (
+            np.sqrt(self.alpha_pol) if self.n_pol > 0 else np.empty((0,), dtype=np.float64)
+        )
+        self._a_mat: np.ndarray | None = None
+        self._cho: tuple[np.ndarray, bool] | None = None
+        self._pos_gpu: mx.array | None = None
+        self._isa_gpu: mx.array | None = None
+        self._tile: int = 1
+
+        if self.n_pol == 0:
+            return
+
+        if backend == "cpu" and not force_pcg and self.n_pol <= _DIRECT_SOLVE_MAX_SITES:
+            a_mat = _build_dipole_response_matrix(self.pos_pol, self.alpha_pol, self.thole_a)
+            try:
+                cho = scipy.linalg.cho_factor(a_mat, lower=True, check_finite=False)
+            except scipy.linalg.LinAlgError as exc:
+                raise ValueError(_POL_CATASTROPHE_MSG) from exc
+            self._a_mat = a_mat
+            self._cho = cho
+            return
+
+        if backend == "mlx_fp32":
+            if not mx.metal.is_available():
+                msg = "polarizable embedding backend='mlx_fp32' requires Apple Silicon Metal GPU"
+                raise RuntimeError(msg)
+            self._tile = max(
+                1, min(self.n_pol, int(math.sqrt(_MATVEC_SCRATCH_CAP_BYTES / 256.0)))
+            )
+            # Center coordinates in float64 before float32 cast to prevent origin-shift loss.
+            pos_centered = self.pos_pol - np.mean(self.pos_pol, axis=0, keepdims=True)
+            prev_cache = mx.set_cache_limit(_POL_METAL_CACHE_LIMIT_BYTES)
+            try:
+                with mx.stream(mx.gpu):
+                    pos_gpu = mx.array(
+                        np.ascontiguousarray(pos_centered, dtype=np.float32),
+                        dtype=mx.float32,
+                    )
+                    isa_gpu = mx.array(
+                        np.ascontiguousarray(1.0 / self.sqrt_alpha, dtype=np.float32),
+                        dtype=mx.float32,
+                    )
+                    sa_gpu = mx.array(
+                        np.ascontiguousarray(self.sqrt_alpha, dtype=np.float32),
+                        dtype=mx.float32,
+                    )
+                    mx.eval(pos_gpu, isa_gpu, sa_gpu)
+                    max_pair, g_row = _scan_dipole_stability_mlx_fp32(
                         pos_gpu,
                         isa_gpu,
-                        float(thole_a),
-                        v_arr,
-                        tile=tile,
-                        check_coincident=not checked,
+                        sa_gpu,
+                        self.thole_a,
+                        tile=self._tile,
                     )
-                    checked = True
-                    return inv_alpha[:, None] * v_arr - t_v
+                    if max_pair >= 1.0:
+                        raise ValueError(_POL_CATASTROPHE_MSG)
+                    self._pos_gpu = pos_gpu
+                    self._isa_gpu = isa_gpu
+                    g_max = float(np.max(g_row))
+                    if g_max >= _FP32_GERSHGORIN_CERT_LIMIT:
+                        _lanczos_verify_spd(self._apply_a_gpu, self.sqrt_alpha, 1.0 + g_max)
+            except Exception:
+                self._pos_gpu = None
+                self._isa_gpu = None
+                raise
+            finally:
+                mx.set_cache_limit(prev_cache)
+            return
 
-                return _run_pcg_loop(
-                    apply_a_gpu,
-                    alpha_pol,
-                    e_pol,
-                    b_norm=b_norm,
-                    tol=eff_tol,
-                    max_iter=max_iter,
-                )
-        finally:
-            mx.set_cache_limit(prev_cache)
+        max_pair, g_row = _scan_dipole_stability_cpu(
+            self.pos_pol,
+            self.sqrt_alpha,
+            self.thole_a,
+        )
+        if max_pair >= 1.0:
+            raise ValueError(_POL_CATASTROPHE_MSG)
+        g_max = float(np.max(g_row))
+        if g_max >= _FP64_GERSHGORIN_CERT_LIMIT:
+            _lanczos_verify_spd(self._apply_a_cpu, self.sqrt_alpha, 1.0 + g_max)
 
-    def apply_a_cpu(v_arr: np.ndarray) -> np.ndarray:
-        t_v = _tiled_dipole_matvec_cpu(pos_pol, sqrt_alpha, thole_a, v_arr)
-        return inv_alpha[:, None] * v_arr - t_v
+    def _apply_a_cpu(self, v_arr: np.ndarray) -> np.ndarray:
+        t_v = _tiled_dipole_matvec_cpu(self.pos_pol, self.sqrt_alpha, self.thole_a, v_arr)
+        return self.inv_alpha[:, None] * v_arr - t_v
 
-    return _run_pcg_loop(
-        apply_a_cpu,
-        alpha_pol,
-        e_pol,
-        b_norm=b_norm,
-        tol=tol,
-        max_iter=max_iter,
-    )
+    def _apply_a_gpu(self, v_arr: np.ndarray) -> np.ndarray:
+        assert self._pos_gpu is not None and self._isa_gpu is not None
+        t_v = _tiled_dipole_matvec_mlx_fp32(
+            self._pos_gpu,
+            self._isa_gpu,
+            self.thole_a,
+            v_arr,
+            tile=self._tile,
+        )
+        return self.inv_alpha[:, None] * v_arr - t_v
+
+    def solve(
+        self,
+        e_pol: np.ndarray,
+        *,
+        tol: float,
+        max_iter: int,
+        initial_guess: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, float]:
+        """Solve for ``(mu_pol, variational_e_pol)`` over polarizable sites."""
+
+        if self.n_pol == 0:
+            return np.empty((0, 3), dtype=np.float64), 0.0
+
+        b_norm = float(np.linalg.norm(e_pol))
+        if b_norm == 0.0:
+            return np.zeros((self.n_pol, 3), dtype=np.float64), 0.0
+
+        if self._cho is not None and self._a_mat is not None:
+            rhs = e_pol.ravel()
+            mu_vec = scipy.linalg.cho_solve(self._cho, rhs, check_finite=False)
+            a_mu_vec = self._a_mat @ mu_vec
+            quad = float(mu_vec @ a_mu_vec)
+            if not math.isfinite(quad) or quad <= 0.0:
+                raise ValueError(_POL_CATASTROPHE_MSG)
+            e_var = 0.5 * quad - float(mu_vec @ rhs)
+            return np.ascontiguousarray(mu_vec.reshape(self.n_pol, 3), dtype=np.float64), e_var
+
+        if self.backend == "mlx_fp32":
+            eff_tol = max(tol, _METAL_FP32_CG_TOL_FLOOR)
+            prev_cache = mx.set_cache_limit(_POL_METAL_CACHE_LIMIT_BYTES)
+            try:
+                with mx.stream(mx.gpu):
+                    mu_pol, ax_final = _run_pcg_loop(
+                        self._apply_a_gpu,
+                        self.alpha_pol,
+                        e_pol,
+                        b_norm=b_norm,
+                        tol=eff_tol,
+                        max_iter=max_iter,
+                        initial_guess=initial_guess,
+                    )
+            finally:
+                mx.set_cache_limit(prev_cache)
+        else:
+            mu_pol, ax_final = _run_pcg_loop(
+                self._apply_a_cpu,
+                self.alpha_pol,
+                e_pol,
+                b_norm=b_norm,
+                tol=tol,
+                max_iter=max_iter,
+                initial_guess=initial_guess,
+            )
+
+        e_var = 0.5 * float(np.sum(mu_pol * ax_final)) - float(np.sum(mu_pol * e_pol))
+        return mu_pol, e_var
+
+    def close(self) -> None:
+        """Release resident GPU arrays and cached factorization buffers."""
+
+        self._pos_gpu = None
+        self._isa_gpu = None
+        self._a_mat = None
+        self._cho = None
 
 
 def _run_pcg_loop(
-    apply_a: object,
+    apply_a: Callable[[np.ndarray], np.ndarray],
     alpha_pol: np.ndarray,
     e_pol: np.ndarray,
     *,
     b_norm: float,
     tol: float,
     max_iter: int,
-) -> np.ndarray:
-    """Execute Jacobi-preconditioned Conjugate Gradient with SPD catastrophe checks."""
+    initial_guess: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Execute Jacobi-preconditioned CG returning ``(mu, A @ mu)`` with true-residual check."""
 
     n_pol = int(alpha_pol.shape[0])
     if b_norm == 0.0:
-        # Probe a unit vector to verify positive definiteness even for zero field.
-        probe = np.zeros((n_pol, 3), dtype=np.float64)
-        probe[:, 0] = 1.0 / math.sqrt(float(n_pol))
-        ap_probe = apply_a(probe)  # type: ignore[operator]
-        if float(np.sum(probe * ap_probe)) <= 0.0:
+        zeros = np.zeros((n_pol, 3), dtype=np.float64)
+        return zeros, zeros.copy()
+
+    use_warm = (
+        initial_guess is not None
+        and initial_guess.shape == (n_pol, 3)
+        and bool(np.all(np.isfinite(initial_guess)))
+        and bool(np.any(initial_guess))
+    )
+    if use_warm:
+        assert initial_guess is not None
+        x = np.array(initial_guess, dtype=np.float64, copy=True, order="C")
+        ax = apply_a(x)
+        x_ax = float(np.sum(x * ax))
+        if not math.isfinite(x_ax) or x_ax <= 0.0:
             raise ValueError(_POL_CATASTROPHE_MSG)
-        return np.zeros((n_pol, 3), dtype=np.float64)
+        r = e_pol - ax
+        r_norm0 = float(np.linalg.norm(r))
+        if r_norm0 <= tol * b_norm:
+            return np.ascontiguousarray(x, dtype=np.float64), np.ascontiguousarray(
+                ax, dtype=np.float64
+            )
+        if r_norm0 > b_norm:
+            use_warm = False
 
-    # Initial guess from uncoupled polarizability mu_0 = alpha * E.
-    x = alpha_pol[:, None] * e_pol
-    ax = apply_a(x)  # type: ignore[operator]
-    x_ax = float(np.sum(x * ax))
-    if not math.isfinite(x_ax) or x_ax <= 0.0:
-        raise ValueError(_POL_CATASTROPHE_MSG)
-
-    r = e_pol - ax
-    if float(np.linalg.norm(r)) <= tol * b_norm:
-        return np.ascontiguousarray(x, dtype=np.float64)
+    if not use_warm:
+        # Initial guess from uncoupled polarizability mu_0 = alpha * E.
+        x = alpha_pol[:, None] * e_pol
+        ax = apply_a(x)
+        x_ax = float(np.sum(x * ax))
+        if not math.isfinite(x_ax) or x_ax <= 0.0:
+            raise ValueError(_POL_CATASTROPHE_MSG)
+        r = e_pol - ax
+        if float(np.linalg.norm(r)) <= tol * b_norm:
+            return np.ascontiguousarray(x, dtype=np.float64), np.ascontiguousarray(
+                ax, dtype=np.float64
+            )
 
     z = alpha_pol[:, None] * r
     p = z.copy()
     rz = float(np.sum(r * z))
 
     converged = False
+    ax_final: np.ndarray | None = None
     for _ in range(max_iter):
-        ap = apply_a(p)  # type: ignore[operator]
+        ap = apply_a(p)
         pap = float(np.sum(p * ap))
         if not math.isfinite(pap) or pap <= 0.0:
             raise ValueError(_POL_CATASTROPHE_MSG)
@@ -972,8 +1441,26 @@ def _run_pcg_loop(
         if not math.isfinite(r_norm):
             raise ValueError(_POL_CATASTROPHE_MSG)
         if r_norm <= tol * b_norm:
-            converged = True
-            break
+            ax_cand = apply_a(x)
+            quad_cand = float(np.sum(x * ax_cand))
+            if not math.isfinite(quad_cand) or quad_cand <= 0.0:
+                raise ValueError(_POL_CATASTROPHE_MSG)
+            r_true = e_pol - ax_cand
+            r_true_norm = float(np.linalg.norm(r_true))
+            if not math.isfinite(r_true_norm):
+                raise ValueError(_POL_CATASTROPHE_MSG)
+            if r_true_norm <= tol * b_norm:
+                ax_final = ax_cand
+                converged = True
+                break
+            # Recursive residual drifted: reset search direction from true residual.
+            r = r_true
+            z = alpha_pol[:, None] * r
+            p = z.copy()
+            rz = float(np.sum(r * z))
+            if rz <= 0.0:
+                break
+            continue
 
         z_next = alpha_pol[:, None] * r
         rz_next = float(np.sum(r * z_next))
@@ -983,62 +1470,27 @@ def _run_pcg_loop(
         p = z_next + beta * p
         rz = rz_next
 
-    if not converged:
+    if not converged or ax_final is None:
         msg = (
             f"induced-dipole PCG failed to converge within {max_iter} iterations "
             f"(relative residual {float(np.linalg.norm(r)) / b_norm:.3e} > tol {tol:.3e})"
         )
         raise RuntimeError(msg)
 
-    ax_final = apply_a(x)  # type: ignore[operator]
-    quad_final = float(np.sum(x * ax_final))
-    if not math.isfinite(quad_final) or quad_final <= 0.0:
-        raise ValueError(_POL_CATASTROPHE_MSG)
-    return np.ascontiguousarray(x, dtype=np.float64)
+    return np.ascontiguousarray(x, dtype=np.float64), np.ascontiguousarray(
+        ax_final, dtype=np.float64
+    )
 
 
-def solve_induced_dipoles(
+def _solve_induced_dipoles_with_energy(
     field: PolarizableSiteField,
     external_field_at_sites: np.ndarray,
     *,
     tol: float = 1e-11,
     max_iter: int = 300,
     backend: DipoleBackend = "cpu",
-) -> np.ndarray:
-    """Solve the Thole-damped isotropic induced-dipole linear system.
-
-    Solves ``(alpha^{-1} - T_dd) mu_ind = E_ext`` over all sites with strictly
-    positive polarizability (sites with ``alpha_m == 0`` receive identically
-    zero induced dipoles). Uses exact float64 Cholesky factorization on CPU
-    for ``n_pol <= 512`` and matrix-free tiled Jacobi-preconditioned Conjugate
-    Gradient (capped at 64 MiB tile scratch) for larger ``n_pol`` or explicit
-    ``backend="mlx_fp32"``. On ``backend="mlx_fp32"``, the dipole-dipole field
-    products execute on Metal GPU in FP32 with bounded MLX cache limits
-    restored in ``finally`` and effective residual tolerance floored at
-    ``1e-5``. Fails closed with ``ValueError`` if polarization catastrophe
-    makes ``alpha^{-1} - T_dd`` non-positive-definite.
-
-    Args:
-        field: Validated `PolarizableSiteField` in Bohr.
-        external_field_at_sites: Electric field vector at each site of shape
-            ``(field.n_sites, 3)`` in atomic units.
-        tol: Relative Euclidean residual convergence tolerance for iterative
-            CG solves. Defaults to ``1e-11``.
-        max_iter: Maximum number of CG iterations. Defaults to ``300``.
-        backend: Execution backend, ``"cpu"`` or ``"mlx_fp32"``. Defaults to
-            ``"cpu"``.
-
-    Returns:
-        Contiguous float64 induced-dipole array of shape ``(field.n_sites, 3)``
-        in atomic units (e * bohr).
-
-    Raises:
-        ValueError: If inputs are invalid, polarizable sites coincide, or the
-            dipole response matrix is not positive definite (polarization
-            catastrophe).
-        RuntimeError: If ``backend="mlx_fp32"`` is requested without Metal GPU
-            support, or if iterative CG does not converge within ``max_iter``.
-    """
+) -> tuple[np.ndarray, float]:
+    """Solve for induced dipoles and variational polarization energy together."""
 
     if not isinstance(field, PolarizableSiteField):
         msg = f"field must be a PolarizableSiteField, got {type(field).__name__}"
@@ -1062,42 +1514,83 @@ def solve_induced_dipoles(
 
     mu_full = np.zeros((field.n_sites, 3), dtype=np.float64)
     pol_idx = np.flatnonzero(field.polarizabilities_bohr3 > 0.0)
-    n_pol = int(pol_idx.shape[0])
-    if n_pol == 0:
-        return mu_full
+    if pol_idx.size == 0:
+        return mu_full, 0.0
 
     pos_pol = np.ascontiguousarray(field.positions_bohr[pol_idx], dtype=np.float64)
     alpha_pol = np.ascontiguousarray(field.polarizabilities_bohr3[pol_idx], dtype=np.float64)
     e_pol = np.ascontiguousarray(e_ext[pol_idx], dtype=np.float64)
 
-    if backend_val == "cpu" and n_pol <= _DIRECT_SOLVE_MAX_SITES:
-        a_mat = _build_dipole_response_matrix(pos_pol, alpha_pol, field.thole_damping)
-        try:
-            cho = scipy.linalg.cho_factor(a_mat, lower=True, check_finite=False)
-        except scipy.linalg.LinAlgError as exc:
-            raise ValueError(_POL_CATASTROPHE_MSG) from exc
-        if np.any(e_pol):
-            rhs = e_pol.ravel()
-            mu_vec = scipy.linalg.cho_solve(cho, rhs, check_finite=False)
-            quad = float(mu_vec @ (a_mat @ mu_vec))
-            if not math.isfinite(quad) or quad <= 0.0:
-                raise ValueError(_POL_CATASTROPHE_MSG)
-            mu_pol = mu_vec.reshape(n_pol, 3)
-        else:
-            mu_pol = np.zeros((n_pol, 3), dtype=np.float64)
-    else:
-        mu_pol = _solve_induced_dipoles_pcg(
-            pos_pol,
-            alpha_pol,
-            field.thole_damping,
-            e_pol,
-            tol=tol_val,
-            max_iter=max_it,
-            backend=backend_val,
-        )
+    solver = _PolarizableDipoleSolver(
+        pos_pol,
+        alpha_pol,
+        field.thole_damping,
+        backend=backend_val,
+    )
+    try:
+        mu_pol, e_var = solver.solve(e_pol, tol=tol_val, max_iter=max_it)
+    finally:
+        solver.close()
 
     mu_full[pol_idx] = mu_pol
-    return np.ascontiguousarray(mu_full, dtype=np.float64)
+    return np.ascontiguousarray(mu_full, dtype=np.float64), float(e_var)
+
+
+def solve_induced_dipoles(
+    field: PolarizableSiteField,
+    external_field_at_sites: np.ndarray,
+    *,
+    tol: float = 1e-11,
+    max_iter: int = 300,
+    backend: DipoleBackend = "cpu",
+) -> np.ndarray:
+    """Solve the Thole-damped isotropic induced-dipole linear system.
+
+    Solves ``(alpha^{-1} - T_dd) mu_ind = E_ext`` over all sites with strictly
+    positive polarizability (sites with ``alpha_m == 0`` receive identically
+    zero induced dipoles). Uses exact float64 Cholesky factorization on CPU
+    for ``n_pol <= 512`` and matrix-free tiled Jacobi-preconditioned Conjugate
+    Gradient (capped at 64 MiB tile scratch) for larger ``n_pol`` or explicit
+    ``backend="mlx_fp32"``. On ``backend="mlx_fp32"``, the dipole-dipole field
+    products execute on Metal GPU in FP32 with bounded MLX cache limits
+    restored in ``finally`` and effective residual tolerance floored at
+    ``1e-5``. Fails closed with ``ValueError`` if polarization catastrophe
+    makes ``alpha^{-1} - T_dd`` non-positive-definite. Iterative solves certify
+    this independently of the applied field and also reject matrices too close
+    to singular to certify. The FP32 path resolves coordinates relative to the
+    site centroid, so distinct sites closer than FP32 spacing at that distance
+    are reported as coincident.
+
+    Args:
+        field: Validated `PolarizableSiteField` in Bohr.
+        external_field_at_sites: Electric field vector at each site of shape
+            ``(field.n_sites, 3)`` in atomic units.
+        tol: Relative Euclidean residual convergence tolerance for iterative
+            CG solves. Defaults to ``1e-11``.
+        max_iter: Maximum number of CG iterations. Defaults to ``300``.
+        backend: Execution backend, ``"cpu"`` or ``"mlx_fp32"``. Defaults to
+            ``"cpu"``.
+
+    Returns:
+        Contiguous float64 induced-dipole array of shape ``(field.n_sites, 3)``
+        in atomic units (e * bohr).
+
+    Raises:
+        ValueError: If inputs are invalid, polarizable sites coincide, or the
+            dipole response matrix is not positive definite (polarization
+            catastrophe).
+        RuntimeError: If ``backend="mlx_fp32"`` is requested without Metal GPU
+            support, or if iterative CG does not converge within ``max_iter``.
+    """
+
+    mu_full, _ = _solve_induced_dipoles_with_energy(
+        field,
+        external_field_at_sites,
+        tol=tol,
+        max_iter=max_iter,
+        backend=backend,
+    )
+    return mu_full
 
 
 def _compute_nuclear_field_at_sites(
@@ -1153,7 +1646,9 @@ class PolarizableRHFResult:
         total_field_au: Read-only float64 array of shape ``(n_sites, 3)``
             containing the total polarizing electric field at each site.
         polarization_energy: Variational induced-dipole polarization energy
-            ``-0.5 * sum_m mu_ind_m . E_tot_m`` in Hartree.
+            ``0.5 * mu_ind^T (alpha^{-1} - T_dd) mu_ind - mu_ind^T E_tot`` in
+            Hartree (equal to ``-0.5 * sum_m mu_ind_m . E_tot_m`` at exact
+            dipole convergence).
         unpolarized_rhf_energy: Permanent-charge embedded RHF energy evaluated
             at the converged density excluding ``polarization_energy``, in
             Hartree.
@@ -1361,7 +1856,12 @@ def run_polarizable_ri_rhf(
     e_perm_sites = compute_permanent_mm_field(polarizable_field)
     e_non_elec = e_perm_sites + e_nuc_sites + e_ext
 
-    has_pol = polarizable_field.n_polarizable > 0
+    pol_idx = np.flatnonzero(polarizable_field.polarizabilities_bohr3 > 0.0)
+    has_pol = pol_idx.size > 0
+    pos_pol = np.ascontiguousarray(polarizable_field.positions_bohr[pol_idx], dtype=np.float64)
+    alpha_pol = np.ascontiguousarray(
+        polarizable_field.polarizabilities_bohr3[pol_idx], dtype=np.float64
+    )
 
     c_occ: np.ndarray | None
     if initial_density is None:
@@ -1375,6 +1875,7 @@ def run_polarizable_ri_rhf(
     prev_e_tot: float | None = None
     prev_density: np.ndarray | None = None
     prev_mu: np.ndarray | None = None
+    prev_mu_pol: np.ndarray | None = None
     converged = False
     iterations = 0
     max_err = float("inf")
@@ -1389,7 +1890,8 @@ def run_polarizable_ri_rhf(
     e_pol = 0.0
     e_tot = e_nuc
 
-    mu_conv_tol = max(cfg.density_tol, dip_tol)
+    eff_dip_tol = max(dip_tol, _METAL_FP32_CG_TOL_FLOOR) if dip_backend == "mlx_fp32" else dip_tol
+    mu_conv_tol = max(cfg.density_tol, eff_dip_tol)
     allocator_ctx = bounded_qc_allocator() if cfg.backend != "cpu" else nullcontext()
     stream_ctx = mx.stream(mx.gpu) if cfg.backend == "mlx_fp32" else nullcontext()
     with allocator_ctx, stream_ctx:
@@ -1398,7 +1900,15 @@ def run_polarizable_ri_rhf(
             if cfg.backend == "mlx_fp32"
             else None
         )
+        dipole_solver: _PolarizableDipoleSolver | None = None
         try:
+            if has_pol:
+                dipole_solver = _PolarizableDipoleSolver(
+                    pos_pol,
+                    alpha_pol,
+                    polarizable_field.thole_damping,
+                    backend=dip_backend,
+                )
             for it in range(1, cfg.max_iterations + 1):
                 iterations = it
                 if cfg.backend == "mlx_fp32":
@@ -1446,19 +1956,22 @@ def run_polarizable_ri_rhf(
                 e_tot_sites = e_perm_sites + e_qm_sites + e_ext
 
                 if has_pol:
-                    mu_ind = solve_induced_dipoles(
-                        polarizable_field,
-                        e_tot_sites,
+                    assert dipole_solver is not None
+                    e_pol_sites = np.ascontiguousarray(e_tot_sites[pol_idx], dtype=np.float64)
+                    mu_pol, e_pol = dipole_solver.solve(
+                        e_pol_sites,
                         tol=dip_tol,
                         max_iter=dip_max_iter,
-                        backend=dip_backend,
+                        initial_guess=prev_mu_pol,
                     )
-                    e_pol = -0.5 * float(np.sum(mu_ind * e_tot_sites))
+                    mu_ind = np.zeros((n_sites, 3), dtype=np.float64)
+                    mu_ind[pol_idx] = mu_pol
                     v_pol_raw = -(mu_ind.ravel() @ field_ints_flat).reshape(n_ao, n_ao)
                     v_pol = np.ascontiguousarray(
                         0.5 * v_pol_raw + 0.5 * v_pol_raw.T, dtype=np.float64
                     )
                 else:
+                    mu_pol = np.empty((0, 3), dtype=np.float64)
                     mu_ind = np.zeros((n_sites, 3), dtype=np.float64)
                     e_pol = 0.0
                     v_pol = np.zeros((n_ao, n_ao), dtype=np.float64)
@@ -1511,10 +2024,13 @@ def run_polarizable_ri_rhf(
 
                 prev_density = density
                 prev_mu = mu_ind
+                prev_mu_pol = mu_pol if has_pol else None
                 density = density_next
                 c_occ = c_occ_next
                 prev_e_tot = e_tot
         finally:
+            if dipole_solver is not None:
+                dipole_solver.close()
             if fp32_builder is not None:
                 fp32_builder.close()
 
@@ -1671,15 +2187,13 @@ def compute_state_specific_polarization_shift(
     delta_e_qm = (f_ints.reshape(field.n_sites * 3, n_ao * n_ao) @ d_sym.ravel()).reshape(
         field.n_sites, 3
     )
-    delta_mu = solve_induced_dipoles(
+    _, reorg_shift = _solve_induced_dipoles_with_energy(
         field,
         delta_e_qm,
         tol=tol,
         max_iter=max_iter,
         backend=dip_backend,
     )
-
-    reorg_shift = -0.5 * float(np.sum(delta_e_qm * delta_mu))
     if not inc_frozen:
         return reorg_shift
     frozen_shift = -float(np.sum(polarizable_rhf_result.induced_dipoles_au * delta_e_qm))

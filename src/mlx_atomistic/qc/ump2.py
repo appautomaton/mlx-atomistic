@@ -21,6 +21,7 @@ from mlx_atomistic.qc._backend import (
 )
 from mlx_atomistic.qc._dispatch import (
     ozaki_correlation_channel_safe,
+    ozaki_opposite_spin_safe,
     plan_auto_correlation,
     resident_factor_bytes,
 )
@@ -985,9 +986,18 @@ def _run_riump2_impl(
             target_prefix=cfg.ozaki_target_prefix,
             allow_zero=True,
         )
+        safe_os = (
+            ozaki_opposite_spin_safe(
+                b_iap_a,
+                b_iap_b,
+                target_prefix=cfg.ozaki_target_prefix,
+            )
+            if (do_os and safe_a and safe_b and b_iap_a is not None and b_iap_b is not None)
+            else False
+        )
         use_oz_aa = do_aa and safe_a
         use_oz_bb = do_bb and safe_b
-        use_oz_os = do_os and safe_a and safe_b
+        use_oz_os = do_os and safe_a and safe_b and safe_os
 
         # Run any CPU fallback channels before in-place pre-rounding mutates b_iap.
         if do_aa and not use_oz_aa:

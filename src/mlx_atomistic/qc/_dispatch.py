@@ -272,6 +272,38 @@ def ozaki_correlation_channel_safe(
     return ozaki_operands_safe(flat, flat.T, max_width=max_width, shared=True)
 
 
+def ozaki_opposite_spin_safe(
+    b_a: np.ndarray,
+    b_b: np.ndarray,
+    *,
+    target_prefix: Literal[16, 18] = 18,
+) -> bool:
+    """Screen cross-channel ``b_a @ b_b.T`` dynamic range before opposite-spin Ozaki MP2.
+
+    Args:
+        b_a: Alpha transformed three-center factors with trailing auxiliary axis.
+        b_b: Beta transformed three-center factors with trailing auxiliary axis.
+        target_prefix: CRT modulus prefix target, ``16`` or ``18``.
+
+    Returns:
+        ``True`` when row pre-rounding stays accurate for opposite-spin
+        contractions across both spin channels.
+    """
+
+    if b_a.size == 0 or b_b.size == 0:
+        return True
+    flat_a = b_a.reshape(-1, b_a.shape[-1])
+    flat_b = b_b.reshape(-1, b_b.shape[-1])
+    n_aux = flat_a.shape[1]
+    if flat_b.shape[1] != n_aux:
+        return False
+    try:
+        max_width = max_width_for_ozaki(n_aux, target_prefix=target_prefix)
+    except ValueError:
+        return False
+    return ozaki_operands_safe(flat_a, flat_b.T, max_width=max_width, shared=False)
+
+
 def _safe_reduction(
     factors: np.ndarray,
     occupied: np.ndarray,
@@ -338,5 +370,11 @@ def plan_auto_correlation(
             continue
         if not all(_safe_reduction(b, o, v, target_prefix=prefix) for b, o, v in active):
             return cpu
+        for idx_a in range(len(active)):
+            for idx_b in range(idx_a + 1, len(active)):
+                if not ozaki_opposite_spin_safe(
+                    active[idx_a][0], active[idx_b][0], target_prefix=prefix
+                ):
+                    return cpu
         return host, block
     return cpu

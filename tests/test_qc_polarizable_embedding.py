@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import math
+
 import mlx.core as mx
 import numpy as np
 import pytest
+import scipy.linalg
 
+from mlx_atomistic.qc import polarizable_embedding as _pe_mod
 from mlx_atomistic.qc.basis import load_basis
 from mlx_atomistic.qc.embedding import PointChargeField, compute_point_charge_attraction
 from mlx_atomistic.qc.excited import run_ri_cis
@@ -13,7 +17,8 @@ from mlx_atomistic.qc.integrals import build_ri_integrals
 from mlx_atomistic.qc.molecule import BOHR_TO_ANGSTROM, MolecularSystem
 from mlx_atomistic.qc.polarizable_embedding import (
     PolarizableSiteField,
-    _solve_induced_dipoles_pcg,
+    _PolarizableDipoleSolver,
+    _thole_reduced_kernels_mlx_fp32,
     _tiled_dipole_matvec_cpu,
     compute_electric_field_integrals,
     compute_permanent_mm_field,
@@ -23,6 +28,27 @@ from mlx_atomistic.qc.polarizable_embedding import (
     thole_damping_factors,
 )
 from mlx_atomistic.qc.rhf import RHFConfig, run_ri_rhf
+
+
+def _solve_pcg(
+    pos_pol: np.ndarray,
+    alpha_pol: np.ndarray,
+    thole_a: float,
+    e_pol: np.ndarray,
+    *,
+    tol: float,
+    max_iter: int,
+    backend: str,
+) -> np.ndarray:
+    """Solve with the iterative path even below the direct Cholesky site limit."""
+
+    solver = _PolarizableDipoleSolver(
+        pos_pol, alpha_pol, thole_a, backend=backend, force_pcg=True
+    )
+    try:
+        return solver.solve(e_pol, tol=tol, max_iter=max_iter)[0]
+    finally:
+        solver.close()
 
 
 def _water_system() -> MolecularSystem:
@@ -167,7 +193,7 @@ def test_thole_damping_derivative_consistency_and_two_site_analytic_polarizabili
     with pytest.raises(ValueError, match="polarization catastrophe"):
         solve_induced_dipoles(cat_field, e_par, backend="cpu")
     with pytest.raises(ValueError, match="polarization catastrophe"):
-        _solve_induced_dipoles_pcg(
+        _solve_pcg(
             cat_field.positions_bohr,
             cat_field.polarizabilities_bohr3,
             cat_field.thole_damping,
@@ -207,7 +233,7 @@ def test_tiled_pcg_matches_direct_cholesky_and_exclusion_groups() -> None:
     np.testing.assert_allclose(mu_direct[[0, 7, 15]], 0.0, atol=0.0)
 
     pol_idx = np.flatnonzero(alphas > 0.0)
-    mu_pcg = _solve_induced_dipoles_pcg(
+    mu_pcg = _solve_pcg(
         positions[pol_idx],
         alphas[pol_idx],
         field.thole_damping,
@@ -524,3 +550,455 @@ def test_solve_induced_dipoles_mlx_fp32_parity_and_cache_limit_restoration() -> 
         mx.set_cache_limit(orig_limit)
 
     np.testing.assert_allclose(mu_gpu, mu_cpu, atol=1e-4, rtol=1e-4)
+
+
+def test_pcg_catastrophe_guard_catches_zero_orthogonal_and_collective_modes() -> None:
+    """Iterative PCG must fail closed on indefinite A regardless of E_pol direction."""
+
+    # 1. Two-site z-aligned catastrophe fails closed under zero field and perpendicular x-field.
+    pos2 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float64)
+    alpha2 = np.array([10.0, 10.0], dtype=np.float64)
+    for e_vec in (
+        np.zeros((2, 3), dtype=np.float64),
+        np.array([[0.15, 0.0, 0.0], [0.15, 0.0, 0.0]], dtype=np.float64),
+    ):
+        with pytest.raises(ValueError, match="polarization catastrophe"):
+            _solve_pcg(
+                pos2, alpha2, 10.0, e_vec, tol=1e-11, max_iter=100, backend="cpu"
+            )
+
+    # 2. Small-r antisymmetric perpendicular catastrophe (thole_a = 1.5, 3*f_t - f_e < 0
+    # while alpha * f_e / r^3 > 1) fails closed on both direct Cholesky and PCG.
+    pos_perp = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]], dtype=np.float64)
+    field_perp = PolarizableSiteField(
+        pos_perp, np.zeros(2), alpha2, thole_damping=1.5
+    )
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        solve_induced_dipoles(field_perp, np.zeros((2, 3)), backend="cpu")
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        _solve_pcg(
+            pos_perp, alpha2, 1.5, np.zeros((2, 3)), tol=1e-11, max_iter=100, backend="cpu"
+        )
+
+    # 3. Three-site collinear collective catastrophe where every individual pair is stable
+    # (||D_mn||_2 < 1) yet collective min_eig(S) < 0 fails closed even for orthogonal E_pol.
+    sep = 2.95
+    pos3 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, sep], [0.0, 0.0, 2.0 * sep]], dtype=np.float64)
+    alpha3 = np.array([10.0, 10.0, 10.0], dtype=np.float64)
+    fe3, ft3 = thole_damping_factors(sep, 10.0, 10.0, thole_damping=10.0)
+    assert 10.0 * (3.0 * float(ft3) - float(fe3)) / (sep**3) < 1.0
+    for e3 in (
+        np.zeros((3, 3), dtype=np.float64),
+        np.array([[0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0]], dtype=np.float64),
+    ):
+        with pytest.raises(ValueError, match="polarization catastrophe"):
+            _solve_pcg(
+                pos3, alpha3, 10.0, e3, tol=1e-11, max_iter=100, backend="cpu"
+            )
+
+    # 4. Hidden collective 3-site catastrophe embedded in a > 512-site system (auto PCG path)
+    # fails closed under an orthogonal x-polarized field.
+    rng = np.random.default_rng(19)
+    grid = np.array(
+        [
+            [6.0 * ix, 6.0 * iy, 6.0 * iz]
+            for ix in range(9)
+            for iy in range(10)
+            for iz in range(6)
+        ],
+        dtype=np.float64,
+    )
+    alphas_540 = rng.uniform(3.0, 8.0, size=540)
+    grid[:3] = pos3 + np.array([400.0, 400.0, 400.0])
+    alphas_540[:3] = 10.0
+    e_orth = np.zeros((540, 3), dtype=np.float64)
+    e_orth[:, 0] = 0.05
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        solve_induced_dipoles(
+            PolarizableSiteField(grid, np.zeros(540), alphas_540, thole_damping=10.0),
+            e_orth,
+            tol=1e-11,
+            max_iter=100,
+            backend="cpu",
+        )
+
+
+def _trio_min_eigenvalue(sep: float) -> float:
+    fe, ft = thole_damping_factors(
+        np.array([sep, 2.0 * sep]), 10.0, 10.0, thole_damping=10.0
+    )
+    near, far = 10.0 * (3.0 * ft - fe) / np.array([sep, 2.0 * sep]) ** 3
+    s_par = np.array([[1.0, -near, -far], [-near, 1.0, -near], [-far, -near, 1.0]])
+    return float(np.linalg.eigvalsh(s_par)[0])
+
+
+def _trio_separation(min_eigenvalue: float) -> float:
+    """Return the collinear trio spacing whose scaled response has this minimum."""
+
+    lo, hi = 2.0, 4.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _trio_min_eigenvalue(mid) < min_eigenvalue:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def _near_singular_trios(
+    first_min_eigenvalue: float, others: tuple[float, float]
+) -> PolarizableSiteField:
+    """Build 200 isolated trios whose near-singular modes crowd the spectrum edge."""
+
+    rng = np.random.default_rng(5)
+    targets = [first_min_eigenvalue, *rng.uniform(*others, size=199)]
+    pos = [
+        np.array([[0.0, 0.0, 0.0], [0.0, 0.0, sep], [0.0, 0.0, 2.0 * sep]])
+        + 300.0 * np.array([i % 6, (i // 6) % 6, i // 36])
+        for i, sep in enumerate(_trio_separation(t) for t in targets)
+    ]
+    return PolarizableSiteField(
+        np.concatenate(pos), np.zeros(600), np.full(600, 10.0), thole_damping=10.0
+    )
+
+
+def test_iterative_guard_does_not_certify_unconverged_or_near_singular_matrices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-field solves have no CG curvature check, so only the certificate protects them."""
+
+    zero = np.zeros((600, 3), dtype=np.float64)
+
+    # The unstable mode at -1e-4 hides behind 199 stable modes from 1e-3 to 0.05, so the
+    # smallest Ritz value is still positive after 48 steps.
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        solve_induced_dipoles(_near_singular_trios(-1.0e-4, (1.0e-3, 0.05)), zero, backend="cpu")
+
+    # A crowded but stable spectrum is accepted.
+    stable = _near_singular_trios(0.02, (0.02, 0.2))
+    np.testing.assert_array_equal(
+        solve_induced_dipoles(stable, zero, backend="cpu"), zero
+    )
+
+    # Running out of steps rejects the matrix instead of silently accepting it.
+    monkeypatch.setattr(_pe_mod, "_LANCZOS_MAX_STEPS", 8)
+    with pytest.raises(ValueError, match="too close to singular to certify"):
+        solve_induced_dipoles(stable, zero, backend="cpu")
+
+
+def test_small_r_reduced_thole_kernels_and_fp32_coordinate_centering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Small-r Thole pairs stay finite and accurate in FP64 and centered MLX FP32."""
+
+    # 1. FP64 extreme small-r (1e-62 Bohr where r^5 underflows) matches exact r -> 0 limit.
+    pos_tiny64 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 1e-62]], dtype=np.float64)
+    alpha2 = np.array([10.0, 10.0], dtype=np.float64)
+    field_tiny64 = PolarizableSiteField(
+        pos_tiny64, np.array([-0.5, 0.5]), alpha2, thole_damping=0.39
+    )
+    e_z = np.array([[0.0, 0.0, 0.1], [0.0, 0.0, 0.1]], dtype=np.float64)
+    expected_lim = (10.0 / (1.0 + 0.39)) * 0.1
+    mu_direct = solve_induced_dipoles(field_tiny64, e_z, backend="cpu")
+    mu_pcg = _solve_pcg(
+        pos_tiny64, alpha2, 0.39, e_z, tol=1e-12, max_iter=100, backend="cpu"
+    )
+    e_perm = compute_permanent_mm_field(field_tiny64)
+    assert np.all(np.isfinite(mu_direct))
+    assert np.all(np.isfinite(mu_pcg))
+    assert np.all(np.isfinite(e_perm))
+    np.testing.assert_allclose(mu_direct[:, 2], expected_lim, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(mu_pcg[:, 2], expected_lim, atol=1e-12, rtol=1e-12)
+
+    # Large-r v -> inf in thole_damping_factors yields exact (1.0, 1.0) without NaN.
+    fe_inf, ft_inf = thole_damping_factors(1e110, 10.0, 10.0, thole_damping=0.39)
+    assert float(fe_inf) == 1.0 and float(ft_inf) == 1.0
+
+    # 2. MLX FP32 reduced kernels on mx.cpu stream (no Metal GPU contention):
+    # r = 1e-8 Bohr (< 1.24e-8 where 1/r^5 overflows FP32) and v in [0.005, 0.3] accuracy.
+    with mx.stream(mx.cpu):
+        vs_f64 = np.logspace(-3, -0.5, 64, dtype=np.float64)
+        rs_f64 = np.cbrt(vs_f64 * 10.0 / 0.39)
+        r2_m = mx.array((rs_f64**2).astype(np.float32), dtype=mx.float32)
+        r_m = mx.sqrt(r2_m)
+        isa_m = mx.full(r2_m.shape, np.float32(0.1), dtype=mx.float32)
+        fe_r3_m, ft3_r5_m = _thole_reduced_kernels_mlx_fp32(r2_m, r_m, isa_m, 0.39, None)
+        mx.eval(fe_r3_m, ft3_r5_m)
+        fe_ref, ft_ref = thole_damping_factors(rs_f64, 10.0, 10.0, thole_damping=0.39)
+        rel_fe = np.max(
+            np.abs(np.asarray(fe_r3_m, dtype=np.float64) * (rs_f64**3) - fe_ref) / fe_ref
+        )
+        rel_ft = np.max(
+            np.abs(np.asarray(ft3_r5_m, dtype=np.float64) * (rs_f64**5) / 3.0 - ft_ref) / ft_ref
+        )
+        assert rel_fe < 5e-6
+        assert rel_ft < 5e-6
+
+    # 3. Exercise full mlx_fp32 solver code path on mx.cpu stream via monkeypatch:
+    # shifted origin (1e5 Bohr) + r = 1e-8 Bohr SPD pair succeeds without NaN or false catastrophe.
+    orig_stream = mx.stream
+    monkeypatch.setattr(_pe_mod.mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(_pe_mod.mx, "set_cache_limit", lambda limit: limit)
+    monkeypatch.setattr(_pe_mod.mx, "stream", lambda _dev: orig_stream(mx.cpu))
+    monkeypatch.setattr(_pe_mod, "_gpu_gemm_fp32_nn", lambda a, b: mx.matmul(a, b))
+
+    pos_shifted = np.array(
+        [[1.0e5, -2.0e5, 3.0e5], [1.0e5, -2.0e5, 3.0e5 + 1.0e-8]],
+        dtype=np.float64,
+    )
+    field_shifted = PolarizableSiteField(pos_shifted, np.zeros(2), alpha2, thole_damping=0.39)
+    mu_fp32_shifted = solve_induced_dipoles(field_shifted, e_z, tol=1e-5, backend="mlx_fp32")
+    assert np.all(np.isfinite(mu_fp32_shifted))
+    np.testing.assert_allclose(mu_fp32_shifted[:, 2], expected_lim, atol=1e-5, rtol=1e-5)
+
+    # Catastrophe guard on mlx_fp32 path also catches orthogonal-field 2-site and 3-site modes.
+    pos2 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float64)
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        _solve_pcg(
+            pos2,
+            alpha2,
+            10.0,
+            np.array([[0.15, 0.0, 0.0], [0.15, 0.0, 0.0]], dtype=np.float64),
+            tol=1e-5,
+            max_iter=100,
+            backend="mlx_fp32",
+        )
+    sep = 2.95
+    pos3 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, sep], [0.0, 0.0, 2.0 * sep]], dtype=np.float64)
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        _solve_pcg(
+            pos3,
+            np.array([10.0, 10.0, 10.0]),
+            10.0,
+            np.array([[0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0]], dtype=np.float64),
+            tol=1e-5,
+            max_iter=100,
+            backend="mlx_fp32",
+        )
+
+
+def test_variational_polarization_energy_and_scf_solver_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify O(tol^2) variational energy, single Cholesky per SCF, and FP32 warm-start."""
+
+    # 1. Variational energy 0.5 * mu.(A mu) - mu.E is O(tol^2) accurate vs O(tol) for -0.5 * mu.E.
+    rng = np.random.default_rng(7)
+    n = 24
+    grid = np.array(
+        [[4.2 * ix, 4.2 * iy, 4.2 * iz] for ix in range(3) for iy in range(4) for iz in range(2)],
+        dtype=np.float64,
+    )
+    pos = grid + rng.uniform(-0.3, 0.3, size=(n, 3))
+    alpha = rng.uniform(3.0, 9.0, size=n)
+    e_ext = rng.uniform(-0.1, 0.1, size=(n, 3))
+
+    direct_solver = _PolarizableDipoleSolver(pos, alpha, 0.39, backend="cpu", force_pcg=False)
+    _, e_exact = direct_solver.solve(e_ext, tol=1e-13, max_iter=200)
+    direct_solver.close()
+
+    pcg_solver = _PolarizableDipoleSolver(pos, alpha, 0.39, backend="cpu", force_pcg=True)
+    mu_loose, e_var_loose = pcg_solver.solve(e_ext, tol=1e-3, max_iter=200)
+    pcg_solver.close()
+
+    e_nonvar_loose = -0.5 * float(np.sum(mu_loose * e_ext))
+    err_nonvar = abs(e_nonvar_loose - e_exact)
+    err_var = abs(e_var_loose - e_exact)
+    assert err_nonvar > 1e-6
+    assert err_var < 0.02 * err_nonvar
+
+    # 2. run_polarizable_ri_rhf factorizes Cholesky exactly once across all SCF iterations.
+    system = _water_system()
+    basis = load_basis(system, "sto-3g")
+    field = PolarizableSiteField(
+        positions_bohr=np.array(
+            [[0.0, 5.2, 0.4], [1.4, 6.2, -0.3], [-4.8, -1.5, 2.0]], dtype=np.float64
+        ),
+        charges=np.array([-0.7, 0.35, 0.35], dtype=np.float64),
+        polarizabilities_bohr3=np.array([8.0, 3.0, 6.5], dtype=np.float64),
+        thole_damping=0.39,
+    )
+    factor_calls = 0
+    solve_calls = 0
+    orig_factor = scipy.linalg.cho_factor
+    orig_solve = scipy.linalg.cho_solve
+
+    def _spy_factor(*args, **kwargs):
+        nonlocal factor_calls
+        factor_calls += 1
+        return orig_factor(*args, **kwargs)
+
+    def _spy_solve(*args, **kwargs):
+        nonlocal solve_calls
+        solve_calls += 1
+        return orig_solve(*args, **kwargs)
+
+    monkeypatch.setattr(_pe_mod.scipy.linalg, "cho_factor", _spy_factor)
+    monkeypatch.setattr(_pe_mod.scipy.linalg, "cho_solve", _spy_solve)
+    res_cpu = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=RHFConfig(backend="cpu", energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10),
+    )
+    assert res_cpu.converged
+    assert res_cpu.iterations >= 3
+    assert factor_calls == 1
+    assert solve_calls == res_cpu.iterations
+
+    # 3. SCF with dipole_backend="mlx_fp32" (on mx.cpu stream via monkeypatch):
+    # keeps GPU site tensors resident once, warm-starts PCG across SCF steps, and respects
+    # _METAL_FP32_CG_TOL_FLOOR in mu_conv_tol so SCF converges cleanly even when dipole_tol=1e-11.
+    orig_stream = mx.stream
+    monkeypatch.setattr(_pe_mod.scipy.linalg, "cho_factor", orig_factor)
+    monkeypatch.setattr(_pe_mod.scipy.linalg, "cho_solve", orig_solve)
+    monkeypatch.setattr(_pe_mod.mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(_pe_mod.mx, "set_cache_limit", lambda limit: limit)
+    monkeypatch.setattr(_pe_mod.mx, "stream", lambda _dev: orig_stream(mx.cpu))
+    monkeypatch.setattr(_pe_mod, "_gpu_gemm_fp32_nn", lambda a, b: mx.matmul(a, b))
+
+    init_calls = 0
+    matvec_calls_per_step: list[int] = []
+    cur_step_mv = 0
+    orig_init = _PolarizableDipoleSolver.__init__
+    orig_solve_method = _PolarizableDipoleSolver.solve
+    orig_gpu_mv = _pe_mod._tiled_dipole_matvec_mlx_fp32
+
+    def _spy_init(self, *args, **kwargs):
+        nonlocal init_calls
+        init_calls += 1
+        return orig_init(self, *args, **kwargs)
+
+    def _spy_gpu_mv(*args, **kwargs):
+        nonlocal cur_step_mv
+        cur_step_mv += 1
+        return orig_gpu_mv(*args, **kwargs)
+
+    def _spy_solver_solve(self, *args, **kwargs):
+        nonlocal cur_step_mv
+        cur_step_mv = 0
+        out = orig_solve_method(self, *args, **kwargs)
+        matvec_calls_per_step.append(cur_step_mv)
+        return out
+
+    monkeypatch.setattr(_PolarizableDipoleSolver, "__init__", _spy_init)
+    monkeypatch.setattr(_PolarizableDipoleSolver, "solve", _spy_solver_solve)
+    monkeypatch.setattr(_pe_mod, "_tiled_dipole_matvec_mlx_fp32", _spy_gpu_mv)
+
+    res_fp32 = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=RHFConfig(backend="cpu", energy_tol=1e-8, density_tol=1e-7, grad_tol=1e-7),
+        dipole_tol=1e-11,
+        dipole_backend="mlx_fp32",
+    )
+    assert res_fp32.converged
+    assert init_calls == 1
+    assert len(matvec_calls_per_step) == res_fp32.iterations
+    # Near SCF convergence, warm-starting converges in a single verification matvec.
+    assert matvec_calls_per_step[-1] <= matvec_calls_per_step[0]
+    assert matvec_calls_per_step[-1] == 1
+    assert abs(res_fp32.total_energy - res_cpu.total_energy) < 1e-6
+
+
+@pytest.mark.gpu
+def test_mlx_fp32_small_r_shifted_coords_and_catastrophe_guard_on_metal() -> None:
+    """Verify small-r FP32 safety, coordinate centering, and catastrophe guard on Metal."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    alpha2 = np.array([10.0, 10.0], dtype=np.float64)
+    e_z = np.array([[0.0, 0.0, 0.1], [0.0, 0.0, 0.1]], dtype=np.float64)
+    pos_shifted = np.array(
+        [[1.0e5, -2.0e5, 3.0e5], [1.0e5, -2.0e5, 3.0e5 + 1.0e-8]],
+        dtype=np.float64,
+    )
+    field_shifted = PolarizableSiteField(pos_shifted, np.zeros(2), alpha2, thole_damping=0.39)
+    expected_lim = (10.0 / (1.0 + 0.39)) * 0.1
+
+    mu_gpu = solve_induced_dipoles(field_shifted, e_z, tol=1e-5, backend="mlx_fp32")
+    assert np.all(np.isfinite(mu_gpu))
+    np.testing.assert_allclose(mu_gpu[:, 2], expected_lim, atol=1e-5, rtol=1e-5)
+
+    # Catastrophe guard on real Metal GPU for zero-field and orthogonal-field pairs and 3-site mode.
+    pos2 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 2.0]], dtype=np.float64)
+    field_cat2 = PolarizableSiteField(pos2, np.zeros(2), alpha2, thole_damping=10.0)
+    for e_vec in (
+        np.zeros((2, 3), dtype=np.float64),
+        np.array([[0.15, 0.0, 0.0], [0.15, 0.0, 0.0]], dtype=np.float64),
+    ):
+        with pytest.raises(ValueError, match="polarization catastrophe"):
+            solve_induced_dipoles(field_cat2, e_vec, tol=1e-5, backend="mlx_fp32")
+
+    sep = 2.95
+    pos3 = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, sep], [0.0, 0.0, 2.0 * sep]], dtype=np.float64)
+    field_cat3 = PolarizableSiteField(
+        pos3, np.zeros(3), np.array([10.0, 10.0, 10.0]), thole_damping=10.0
+    )
+    with pytest.raises(ValueError, match="polarization catastrophe"):
+        solve_induced_dipoles(
+            field_cat3,
+            np.array([[0.1, 0.0, 0.0], [0.1, 0.0, 0.0], [0.1, 0.0, 0.0]], dtype=np.float64),
+            tol=1e-5,
+            backend="mlx_fp32",
+        )
+
+    # Coupled SCF with resident warm-started Metal FP32 solver converges cleanly.
+    system = _water_system()
+    basis = load_basis(system, "sto-3g")
+    field = PolarizableSiteField(
+        positions_bohr=np.array(
+            [[0.0, 5.2, 0.4], [1.4, 6.2, -0.3], [-4.8, -1.5, 2.0]], dtype=np.float64
+        ),
+        charges=np.array([-0.7, 0.35, 0.35], dtype=np.float64),
+        polarizabilities_bohr3=np.array([8.0, 3.0, 6.5], dtype=np.float64),
+        thole_damping=0.39,
+    )
+    res_cpu = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=RHFConfig(backend="cpu", energy_tol=1e-10, density_tol=1e-9, grad_tol=1e-9),
+    )
+    res_gpu = run_polarizable_ri_rhf(
+        system,
+        basis,
+        polarizable_field=field,
+        rhf_config=RHFConfig(backend="cpu", energy_tol=1e-8, density_tol=1e-7, grad_tol=1e-7),
+        dipole_tol=1e-11,
+        dipole_backend="mlx_fp32",
+    )
+    assert res_gpu.converged
+    assert abs(res_gpu.total_energy - res_cpu.total_energy) < 1e-6
+
+
+@pytest.mark.gpu
+def test_mlx_fp32_multi_tile_scratch_stays_within_documented_cap() -> None:
+    """Keep one tile of Metal scratch in flight when sites span several tiles."""
+
+    if not mx.metal.is_available():
+        pytest.skip("Metal GPU unavailable")
+
+    tile = int(math.sqrt(_pe_mod._MATVEC_SCRATCH_CAP_BYTES / 256.0))
+    n_pol = 3 * tile
+    side = math.ceil(n_pol ** (1.0 / 3.0))
+    grid = 6.0 * np.stack(np.unravel_index(np.arange(n_pol), (side,) * 3), axis=1)
+    alpha = np.full(n_pol, 6.0)
+    e_ext = np.random.default_rng(3).uniform(-0.05, 0.05, size=(n_pol, 3))
+
+    mx.synchronize()
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    mx.reset_peak_memory()
+    solver = _PolarizableDipoleSolver(grid, alpha, 0.39, backend="mlx_fp32")
+    try:
+        mu_gpu, _ = solver.solve(e_ext, tol=1e-5, max_iter=100)
+        # Peak active memory excludes the cache, so check the bounded cache separately.
+        assert mx.get_peak_memory() - base <= _pe_mod._MATVEC_SCRATCH_CAP_BYTES
+        assert mx.get_cache_memory() <= _pe_mod._POL_METAL_CACHE_LIMIT_BYTES
+    finally:
+        solver.close()
+    mu_cpu = _solve_pcg(grid, alpha, 0.39, e_ext, tol=1e-11, max_iter=100, backend="cpu")
+    np.testing.assert_allclose(mu_gpu, mu_cpu, rtol=0.0, atol=2e-5 * np.max(np.abs(mu_cpu)))

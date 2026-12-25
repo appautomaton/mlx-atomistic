@@ -1268,3 +1268,162 @@ def test_p2_2_run_rimp2_rejects_open_shell_system() -> None:
     rhf = run_rhf(ri, config=RHFConfig(energy_tol=1e-12, density_tol=1e-10, grad_tol=1e-10))
     with pytest.raises(ValueError, match="spin == 0"):
         run_rimp2(rhf, ri, system=h2_open)
+
+
+def test_ump2_opposite_spin_cross_channel_ozaki_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Screen complementary B_alpha and B_beta dynamic range before opposite-spin Ozaki."""
+
+    # 1. Prefix-16 complementary pair where each single-spin Gram check passes while
+    # pre-rounding B_alpha wipes out 100% of opposite-spin B_alpha @ B_beta.T.
+    n_aux = 512
+    mw16 = _backend.max_width_for_ozaki(n_aux, target_prefix=16)
+    w16 = mw16 - 1 if mw16 >= 53 else mw16 - 2
+    half_grid = math.ldexp(0.5, 5 - w16)
+
+    b_a = np.zeros((2, 2, n_aux), dtype=np.float64)
+    b_b = np.zeros((2, 2, n_aux), dtype=np.float64)
+    b_a[:, :, 0] = 60.0
+    b_a[:, :, 1:] = 0.9 * half_grid
+    b_b[:, :, 1:] = 60.0 / math.sqrt(float(n_aux - 1))
+
+    eps_o = np.array([-0.5, -0.4], dtype=np.float64)
+    eps_v = np.array([0.5, 0.6], dtype=np.float64)
+    assert _dispatch.ozaki_correlation_channel_safe(b_a, eps_o, eps_v, target_prefix=16)
+    assert _dispatch.ozaki_correlation_channel_safe(b_b, eps_o, eps_v, target_prefix=16)
+    assert not _dispatch.ozaki_opposite_spin_safe(b_a, b_b, target_prefix=16)
+    assert not _dispatch.ozaki_opposite_spin_safe(b_b, b_a, target_prefix=16)
+
+    # Confirm pre-rounding b_a alone would zero out the entire opposite-spin contraction.
+    fa = b_a.reshape(-1, n_aux)
+    fb = b_b.reshape(-1, n_aux)
+    assert float(np.linalg.norm(fa @ fb.T)) > 1e-12
+    assert float(np.linalg.norm(_backend.round_rows_for_ozaki(fa, max_width=mw16) @ fb.T)) == 0.0
+
+    # 2. Prefix-18 single-row beta partner also fails cross-channel check despite passing per-spin.
+    n_aux_18 = 64
+    mw18 = _backend.max_width_for_ozaki(n_aux_18, target_prefix=18)
+    w18 = mw18 - 1 if mw18 >= 53 else mw18 - 2
+    half_grid_18 = math.ldexp(0.5, 5 - w18)
+    b_a18 = np.zeros((2, 2, n_aux_18), dtype=np.float64)
+    b_b18 = np.zeros((1, 1, n_aux_18), dtype=np.float64)
+    b_a18[:, :, 0] = 60.0
+    b_a18[:, :, 1] = 0.9 * half_grid_18
+    b_b18[0, 0, 1] = 60.0
+    assert _dispatch.ozaki_correlation_channel_safe(b_a18, eps_o, eps_v, target_prefix=18)
+    assert _dispatch.ozaki_correlation_channel_safe(b_b18, eps_o[:1], eps_v[:1], target_prefix=18)
+    assert not _dispatch.ozaki_opposite_spin_safe(b_a18, b_b18, target_prefix=18)
+    assert not _dispatch.ozaki_opposite_spin_safe(b_b18, b_a18, target_prefix=18)
+
+    # Well-conditioned open-shell factors pass cross-channel screening cleanly.
+    rng = np.random.default_rng(31)
+    b_good_a = rng.standard_normal((4, 4, 64)) * 0.1
+    b_good_b = rng.standard_normal((4, 4, 64)) * 0.1
+    assert _dispatch.ozaki_opposite_spin_safe(b_good_a, b_good_b, target_prefix=18)
+    assert _dispatch.ozaki_opposite_spin_safe(b_good_a, b_good_b, target_prefix=16)
+
+    # 3. plan_auto_correlation must reject Ozaki when cross-channel safety fails.
+    monkeypatch.setattr(_dispatch, "_auto_host", lambda ws: (_FAKE_APPLE10, 24 << 30))
+    monkeypatch.setattr(_dispatch, "_MIN_CORRELATION_ROWS", 1)
+    cfg_auto = RIUMP2Config(
+        backend="auto",
+        ozaki_target_prefix=16,
+        ozaki_min_dim=1,
+        ozaki_min_ops=1,
+    )
+    assert _dispatch.plan_auto_correlation(
+        cfg_auto,
+        n_aux,
+        ((b_a, eps_o, eps_v), (b_b, eps_o, eps_v)),
+    ) == (None, None)
+
+    # 4. End-to-end run_riump2 with explicit backend="ozaki" falls back opposite-spin to CPU
+    # before pre-rounding, never invoking run_riump2_os_ozaki_metal, and preserves exact E_os.
+    # Use n_alpha=1, n_beta=1, n_virt=1 per spin (2x2 AO space, pure opposite-spin channel)
+    # with distinct alpha and beta MO bases so B_alpha and B_beta realize the complementary pair.
+    n_ao = 4
+    b_ao = np.zeros((n_aux, n_ao, n_ao), dtype=np.float64)
+    # Alpha uses orbitals (0, 1) while beta uses orbitals (2, 3).
+    b_ao[:, 0, 1] = b_a[0, 0]
+    b_ao[:, 1, 0] = b_a[0, 0]
+    b_ao[:, 2, 3] = b_b[0, 0]
+    b_ao[:, 3, 2] = b_b[0, 0]
+
+    c_alpha = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    c_beta = np.array(
+        [
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    eps_mo = np.array([-0.5, 0.5, 1.0, 1.5], dtype=np.float64)
+    uhf_os = UHFResult(
+        converged=True,
+        iterations=1,
+        total_energy=-1.0,
+        electronic_energy=-1.0,
+        nuclear_repulsion_energy=0.0,
+        mo_energies_alpha=eps_mo,
+        mo_energies_beta=eps_mo,
+        mo_coefficients_alpha=c_alpha,
+        mo_coefficients_beta=c_beta,
+        density_matrix_alpha=c_alpha[:, :1] @ c_alpha[:, :1].T,
+        density_matrix_beta=c_beta[:, :1] @ c_beta[:, :1].T,
+        overlap_matrix=np.eye(n_ao, dtype=np.float64),
+        fock_matrix_alpha=c_alpha @ np.diag(eps_mo) @ c_alpha.T,
+        fock_matrix_beta=c_beta @ np.diag(eps_mo) @ c_beta.T,
+        n_alpha=1,
+        n_beta=1,
+        n_mo=n_ao,
+        spin=0,
+        s_squared=0.0,
+        spin_contamination=0.0,
+        multiplicity=1.0,
+        max_diis_error=0.0,
+    )
+
+    ref_cpu = run_riump2(uhf_os, b_tensor=b_ao, config=RIUMP2Config(backend="cpu"))
+    assert ref_cpu.opposite_spin_energy < 0.0
+
+    def _fail_if_os_metal_called(*args, **kwargs):
+        pytest.fail("Opposite-spin Ozaki must fall back to CPU before pre-rounding")
+
+    ht_calls: list[tuple[int, int, int, bool]] = []
+    monkeypatch.setattr(_ump2_mod, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_backend, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_mp2_metal, "ensure_ozaki_available", _fake_ozaki_available)
+    monkeypatch.setattr(_ump2_mod, "_preround_b_iap_inplace", _fail_if_os_metal_called)
+    monkeypatch.setattr(_ump2_mod, "run_riump2_os_ozaki_metal", _fail_if_os_metal_called)
+    monkeypatch.setattr(
+        _backend,
+        "ozaki_gemm",
+        _make_budget_checked_ozaki_spy(MAX_WORKSPACE, ht_calls),
+    )
+    monkeypatch.setattr(_backend.mx, "stream", lambda dev: nullcontext())
+
+    got_oz = run_riump2(
+        uhf_os,
+        b_tensor=b_ao,
+        config=RIUMP2Config(
+            backend="ozaki",
+            ozaki_target_prefix=16,
+            ozaki_min_dim=0,
+            ozaki_min_ops=0,
+        ),
+    )
+    assert got_oz.opposite_spin_energy == pytest.approx(
+        ref_cpu.opposite_spin_energy, rel=0.0, abs=1e-24
+    )
+    assert any(info.route == "blas" for info in got_oz.gemm_info)
