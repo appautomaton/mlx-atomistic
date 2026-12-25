@@ -464,6 +464,10 @@ def _orth_single_against(
     return None
 
 
+# Plain Krylov vectors that the missed-root check needs before it may certify.
+_ROOT_CHECK_KRYLOV_VECTORS = 20
+
+
 def _certify_orthogonal_complement(
     matvec: Callable[[np.ndarray], np.ndarray],
     diag: np.ndarray,
@@ -480,9 +484,13 @@ def _certify_orthogonal_complement(
 ) -> tuple[Literal["found", "certified", "unresolved"], np.ndarray, np.ndarray, int]:
     """Certify the orthogonal complement of converged Ritz vectors ``u_conv``.
 
-    Drives a diagonally preconditioned Davidson search on
-    ``P_{U_conv^perp} A P_{U_conv^perp}`` seeded by a dense Gaussian vector
-    until one of three outcomes occurs: ``"found"`` (a lower Ritz root or
+    Searches ``P_{U_conv^perp} A P_{U_conv^perp}`` from a dense Gaussian vector.
+    Preconditioned residuals and plain Krylov vectors expand the subspace in
+    turn. The first kind converges quickly. The second kind also reaches roots
+    that live on high diagonals, which the preconditioner suppresses, so
+    ``_ROOT_CHECK_KRYLOV_VECTORS`` of them are required.
+
+    The search ends with one of three outcomes: ``"found"`` (a lower Ritz root or
     improved combined Ritz value is discovered), ``"certified"`` (the
     complement lowest eigenpair converges above ``theta_cut`` or the complement
     space is exhausted with verified symmetry), or ``"unresolved"`` (the step
@@ -582,10 +590,9 @@ def _certify_orthogonal_complement(
     if steps >= max_steps:
         return "unresolved", empty, empty, steps
 
-    # The spectrum spans tens of Hartree because of core excitations, so an
-    # unpreconditioned Lanczos search needs hundreds of steps. Dividing the residual
-    # by this positive diagonal reaches the lowest root in tens of steps. The floor
-    # keeps every coordinate in the search.
+    # The spectrum spans tens of Hartree because of core excitations, so a plain
+    # Lanczos search needs hundreds of steps. Dividing the residual by this positive
+    # diagonal reaches the lowest root in tens of steps.
     diag_shifted = diag - theta_cut
     precond = np.maximum(diag_shifted, 1e-3 * max(float(np.max(np.abs(diag_shifted))), 1e-12))
 
@@ -596,6 +603,7 @@ def _certify_orthogonal_complement(
     h_uu_raw = np.empty((max_u, max_u), dtype=np.float64)
     k_u = 0
     restarted = False
+    n_krylov = 1
 
     def _append_basis(vec: np.ndarray, avec: np.ndarray) -> None:
         nonlocal k_u
@@ -615,6 +623,7 @@ def _certify_orthogonal_complement(
     au0 = _apply_matvec(matvec, u0, n_dim)
     steps += 1
     _append_basis(u0, au0)
+    krylov_next = au0
 
     # Exact diagonal fast path: when A agrees with diag on dense random vectors
     # in U_conv^perp and every uncovered diagonal lies above theta_cut, certify.
@@ -693,13 +702,24 @@ def _certify_orthogonal_complement(
                 return "unresolved", empty, empty, steps
             return "certified", empty, empty, steps
 
-        if search_conv:
+        if search_conv and n_krylov >= _ROOT_CHECK_KRYLOV_VECTORS:
             return "certified", empty, empty, steps
 
         if steps >= max_steps:
             return "unresolved", empty, empty, steps
 
-        new_u = _orth_single_against(u_conv, u_buf, k_u, r0_perp / precond)
+        new_u = None
+        is_krylov = False
+        if n_krylov < _ROOT_CHECK_KRYLOV_VECTORS and k_u % 2 == 0:
+            new_u = _orth_single_against(u_conv, u_buf, k_u, krylov_next)
+            is_krylov = new_u is not None
+            if not is_krylov:
+                # The basis already holds the whole Krylov space of the seed.
+                n_krylov = _ROOT_CHECK_KRYLOV_VECTORS
+        if new_u is None:
+            # In FP32 the in-basis part of the residual is only operator asymmetry.
+            r_expand = r0_perp if anti_tol_val is None else r0_orth
+            new_u = _orth_single_against(u_conv, u_buf, k_u, r_expand / precond)
         if new_u is None:
             if anti_tol_val is not None and res0_anti > anti_tol_val:
                 return "unresolved", empty, empty, steps
@@ -735,6 +755,9 @@ def _certify_orthogonal_complement(
         new_au = _apply_matvec(matvec, new_u, n_dim)
         steps += 1
         _append_basis(new_u, new_au)
+        if is_krylov:
+            n_krylov += 1
+            krylov_next = new_au
 
 
 def _davidson_eigensolver_impl(
