@@ -682,18 +682,24 @@ def test_uks_potential_matches_the_returned_density(
             float(np.max(np.abs(v_b - result.vxc_matrix_beta))),
         )
 
-    assert solve(None)[1] <= 1e-7
-    # A looser gradient threshold also loosens this limit, to ten times its value.
-    assert 1e-7 < solve(None, grad_tol=1e-6)[1] <= 1e-5
+    reference, mismatch = solve(None)
+    assert mismatch <= 1e-7
+    # The returned orbitals keep the density of the potential, whatever the threshold.
+    assert solve(None, grad_tol=1e-6)[1] <= 1e-7
 
     # A start that meets every other criterion at the first iteration must settle as well.
     with monkeypatch.context() as patch:
         patch.setattr(mol_ks, "_VXC_CONSISTENCY_TOL_HA", math.inf)
-        unsettled, mismatch = solve(None)
-    assert mismatch > 1e-4
+        unsettled, _ = solve(None)
     settled, mismatch = solve((unsettled.density_matrix_alpha, unsettled.density_matrix_beta))
     assert settled.iterations > 1
     assert mismatch <= 1e-7
+    # Without the test of the potential, the energies of empty orbitals are still far off.
+    shift = np.abs(unsettled.mo_energies_beta - reference.mo_energies_beta)
+    assert float(np.max(shift)) > 1e-4
+    np.testing.assert_allclose(
+        settled.mo_energies_beta, reference.mo_energies_beta, rtol=0.0, atol=1e-5
+    )
 
 
 def test_range_separated_ri_b_lr_limits_and_monotonicity() -> None:
