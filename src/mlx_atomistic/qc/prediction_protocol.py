@@ -10,6 +10,22 @@ and 5-state dark-state kinetic mechanisms.
 All numerical operations execute in deterministic CPU float64 with bounded
 in-memory handoffs across ``photophysics``, ``oadf_inference``,
 ``isc_channels``, ``embedding_selection``, and ``state_tracking``.
+
+The fingerprint covers every field of `ProtocolInputs`, and
+`evaluate_frozen_oadf_holdout` reads everything except the held-out observation
+from there. It does not cover:
+
+- Whether the declared geometry, method, rates, or software revision were really
+  used. These are recorded as declared.
+- SAFIRe, Stokes-shift, and dark-state comparisons. They do not go through the
+  frozen evaluation.
+- When the held-out data became known. Freeze before that, and keep the
+  fingerprint somewhere with an independent date.
+
+To evaluate in a later session, pickle the frozen record together with its
+`ProtocolInputs`. Loading validates both again, and the evaluation checks them
+against each other. Only load pickle files you trust, because loading one can run
+code.
 """
 
 from __future__ import annotations
@@ -19,7 +35,7 @@ import itertools
 import math
 import struct
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from operator import index
 from types import MappingProxyType
 from typing import Literal
@@ -27,6 +43,7 @@ from typing import Literal
 import numpy as np
 from scipy.special import ndtri, stdtrit
 
+from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell
 from mlx_atomistic.qc.isc_channels import ISCChannelRates
 from mlx_atomistic.qc.oadf_inference import OADFIntensityFit, fit_oadf_intensity_series
@@ -48,6 +65,7 @@ from mlx_atomistic.qc.state_tracking import StateTrackingResult
 __all__ = [
     "FrozenHoldoutReport",
     "FrozenPredictionProtocol",
+    "HoldoutSettings",
     "MechanismComparisonResult",
     "MechanismHypothesis",
     "MechanismScore",
@@ -90,36 +108,36 @@ _COMPONENT_NAMES: tuple[str, ...] = (
     "illumination",
     "parameters",
     "budgets",
+    "evaluation",
 )
 
+# Every field except the on/off switch, so a new rate needs a provenance entry too.
 _PHOTOPHYSICAL_RATE_FLOAT_FIELDS: frozenset[str] = frozenset(
-    {
-        "k_r",
-        "k_ic",
-        "k_isc",
-        "k_t1_decay",
-        "k_tn_ic",
-        "k_risc",
-        "sigma_s0_s1_cm2",
-        "sigma_t1_tn_cm2",
-        "primary_wavelength_nm",
-        "secondary_wavelength_nm",
-        "k_tn_to_s0",
-        "k_s1_to_d",
-        "k_t1_to_d",
-        "k_d_decay",
-        "sigma_d_to_s0_cm2",
-        "sigma_d_to_s1_cm2",
-    }
+    f.name for f in fields(PhotophysicalRates) if f.name != "include_second_dark"
 )
 
 _HOLDOUT_LEAKAGE_REL_TOL: float = 1e-9
 _GATE_WIDTH_REL_TOL: float = 1e-9
+_MM_NET_CHARGE_ABS_TOL: float = 1e-6
 _INT64_MAX: int = int(np.iinfo(np.int64).max)
 
 
 class ProtocolInvalidatedError(RuntimeError):
     """Raised when a frozen prediction protocol is tampered, leaked, or unverified."""
+
+
+def _rebuild_record(cls: type, values: dict[str, object]) -> object:
+    """Rebuild a pickled or copied record through its validating constructor."""
+
+    return cls(**values)
+
+
+def _reduce_record(self: object) -> tuple[object, ...]:
+    """Implement ``__reduce__`` for records with read-only mappings, which cannot be pickled."""
+
+    values = {f.name: getattr(self, f.name) for f in fields(self)}  # type: ignore[arg-type]
+    plain = {k: dict(v) if isinstance(v, MappingProxyType) else v for k, v in values.items()}
+    return _rebuild_record, (type(self), plain)
 
 
 def _canonical_float(value: float) -> float:
@@ -263,6 +281,10 @@ def _require_sha256_hex(value: object, name: str) -> str:
     return value
 
 
+def _rates_match(left: float, right: float) -> bool:
+    return math.isclose(left, right, rel_tol=_HOLDOUT_LEAKAGE_REL_TOL, abs_tol=0.0)
+
+
 def _update_bytes(hasher: hashlib._Hash, payload: bytes) -> None:
     hasher.update(struct.pack("<Q", len(payload)))
     hasher.update(payload)
@@ -309,6 +331,27 @@ def _update_f64_array(hasher: hashlib._Hash, arr: np.ndarray) -> None:
         hasher.update(struct.pack("<Q", int(dim)))
     clean = np.ascontiguousarray(arr + 0.0, dtype="<f8")
     hasher.update(clean.tobytes())
+
+
+def _update_record(hasher: hashlib._Hash, record: object) -> None:
+    """Hash every field of a flat dataclass, so a field added later is covered too."""
+
+    for item in fields(record):  # type: ignore[arg-type]
+        value = getattr(record, item.name)
+        _update_str(hasher, item.name)
+        if value is None:
+            hasher.update(b"N")
+        elif isinstance(value, bool):
+            hasher.update(b"T" if value else b"F")
+        elif isinstance(value, float):
+            hasher.update(b"D")
+            _update_f64(hasher, value)
+        elif isinstance(value, tuple):
+            hasher.update(b"S")
+            _update_f64_seq(hasher, value)
+        else:
+            msg = f"cannot hash {item.name!r} of type {type(value).__name__}"
+            raise TypeError(msg)
 
 
 @dataclass(frozen=True)
@@ -425,6 +468,83 @@ def rate_entry_from_isc_channels(
 
 
 @dataclass(frozen=True)
+class HoldoutSettings:
+    """Settings of the held-out OADF evaluation, fixed before the held-out data are known.
+
+    Attributes:
+        holdout_secondary_intensity_w_cm2: Withheld positive secondary irradiance in
+            ``W cm^-2``.
+        prep_primary_intensity_w_cm2: Nonnegative preparation-stage primary
+            irradiance in ``W cm^-2``.
+        prep_duration_s: Positive preparation duration in seconds, or ``None`` for
+            the exact steady state.
+        calibration_observed_rates_s_inv: Measured positive decay rates in ``s^-1``,
+            one per calibration intensity. When ``None``, the rates come from
+            forward `simulate_oadf_gate` traces.
+        calibration_rate_standard_errors_s_inv: Positive absolute standard errors of
+            the calibration rates in ``s^-1``, or ``None``.
+        min_state_overlap_threshold: Minimum ``min_state_overlap`` in ``[0.0, 1.0]``
+            for the state assignment to count as verified.
+        detection_efficiency: Photon collection efficiency in ``(0, 1]``.
+        include_stimulated_emission: Forwarded to `simulate_oadf_gate`.
+        signal_floor: Nonnegative delayed-photon floor forwarded to
+            `simulate_oadf_gate`.
+    """
+
+    holdout_secondary_intensity_w_cm2: float
+    prep_primary_intensity_w_cm2: float
+    prep_duration_s: float | None = None
+    calibration_observed_rates_s_inv: tuple[float, ...] | None = None
+    calibration_rate_standard_errors_s_inv: tuple[float, ...] | None = None
+    min_state_overlap_threshold: float = 0.5
+    detection_efficiency: float = 1.0
+    include_stimulated_emission: bool = False
+    signal_floor: float = 1e-12
+
+    def __post_init__(self) -> None:
+        clean: dict[str, object] = {
+            "holdout_secondary_intensity_w_cm2": _canonical_float(
+                _require_pos_float(
+                    self.holdout_secondary_intensity_w_cm2, "holdout_secondary_intensity_w_cm2"
+                )
+            ),
+            "prep_primary_intensity_w_cm2": _canonical_float(
+                _require_nonneg_float(
+                    self.prep_primary_intensity_w_cm2, "prep_primary_intensity_w_cm2"
+                )
+            ),
+            "min_state_overlap_threshold": _require_unit_interval_float(
+                self.min_state_overlap_threshold, "min_state_overlap_threshold"
+            ),
+            "detection_efficiency": _require_pos_float(
+                self.detection_efficiency, "detection_efficiency"
+            ),
+            "include_stimulated_emission": _require_bool(
+                self.include_stimulated_emission, "include_stimulated_emission"
+            ),
+            "signal_floor": _canonical_float(
+                _require_nonneg_float(self.signal_floor, "signal_floor")
+            ),
+        }
+        if clean["detection_efficiency"] > 1.0:  # type: ignore[operator]
+            msg = f"detection_efficiency must be in (0, 1], got {self.detection_efficiency!r}"
+            raise ValueError(msg)
+        if self.prep_duration_s is not None:
+            clean["prep_duration_s"] = _require_pos_float(self.prep_duration_s, "prep_duration_s")
+        for name in ("calibration_observed_rates_s_inv", "calibration_rate_standard_errors_s_inv"):
+            raw = getattr(self, name)
+            if raw is None:
+                continue
+            arr = _as_real_f64_1d(raw, name)
+            if bool(np.any(arr <= 0.0)):
+                msg = f"{name} must contain strictly positive values"
+                raise ValueError(msg)
+            clean[name] = tuple(float(v) for v in arr)
+        for name, value in clean.items():
+            object.__setattr__(self, name, value)
+
+
+@dataclass(frozen=True)
 class ProtocolInputs:
     """Complete pre-registered inputs defining a frozen photophysical prediction protocol.
 
@@ -438,6 +558,10 @@ class ProtocolInputs:
             `EmbeddingShell`.
         mm_net_charge: Total net charge of the selected MM field in elementary
             charge units.
+        mm_field: Selected `PointChargeField`, with one row per entry of
+            ``selected_mm_indices``.
+        qm_charge: Total charge of the QM region in elementary charge units.
+        qm_spin: Number of unpaired electrons in the QM reference state.
         state_assignment_map: Nonempty tuple of unique nonnegative matched
             target state indices from `StateTrackingResult`.
         min_state_overlap: Minimum assigned excited-state overlap in
@@ -445,6 +569,9 @@ class ProtocolInputs:
         electronic_method: Nonblank electronic structure method name.
         orbital_basis: Nonblank orbital basis set name.
         aux_basis: Optional auxiliary RI basis set name.
+        software_revision: Nonblank revision of the code that produces the
+            prediction, for example a commit hash. It is recorded as declared
+            and is not checked against the running code.
         primary_wavelength_nm: Primary excitation laser wavelength in nm.
         secondary_wavelength_nm: Secondary modulation laser wavelength in nm.
         oadf_gate_windows_s: Read-only contiguous float64 array of shape
@@ -455,7 +582,14 @@ class ProtocolInputs:
             ``W cm^-2``.
         safire_frequencies_hz: Tuple of strictly positive SAFIRe modulation
             frequencies in Hz.
+        rates: Complete `PhotophysicalRates` model used by the evaluation. Its
+            wavelengths must match the two above.
         rate_parameters: Tuple of uniquely named `RateParameterEntry` records.
+            Every nonzero rate and cross section in ``rates`` needs an entry
+            with the same name and value. Entries with other names are kept as
+            notes, so a misspelled name is only reported when the real rate is
+            nonzero.
+        holdout_settings: `HoldoutSettings` of the held-out evaluation.
         error_budgets: Immutable mapping of budget names to strictly positive
             tolerances.
     """
@@ -465,18 +599,26 @@ class ProtocolInputs:
     atomic_numbers: tuple[int, ...]
     selected_mm_indices: tuple[int, ...]
     mm_net_charge: float
+    mm_field: PointChargeField
+    qm_charge: int
+    qm_spin: int
     state_assignment_map: tuple[int, ...]
     min_state_overlap: float
     electronic_method: str
     orbital_basis: str
     aux_basis: str | None
+    software_revision: str
     primary_wavelength_nm: float
     secondary_wavelength_nm: float
     oadf_gate_windows_s: np.ndarray
     calibration_secondary_intensities_w_cm2: tuple[float, ...]
     safire_frequencies_hz: tuple[float, ...]
+    rates: PhotophysicalRates
     rate_parameters: tuple[RateParameterEntry, ...]
+    holdout_settings: HoldoutSettings
     error_budgets: Mapping[str, float]
+
+    __reduce__ = _reduce_record
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -515,6 +657,31 @@ class ProtocolInputs:
             "mm_net_charge",
             _canonical_float(_require_real_float(self.mm_net_charge, "mm_net_charge")),
         )
+        if not isinstance(self.mm_field, PointChargeField):
+            msg = f"mm_field must be a PointChargeField, got {type(self.mm_field).__name__}"
+            raise ValueError(msg)
+        if self.mm_field.n_charges != len(mm_indices):
+            msg = (
+                f"mm_field rows ({self.mm_field.n_charges}) must match "
+                f"selected_mm_indices length ({len(mm_indices)})"
+            )
+            raise ValueError(msg)
+        field_charge = math.fsum(self.mm_field.charges)
+        if abs(field_charge - self.mm_net_charge) > _MM_NET_CHARGE_ABS_TOL:
+            msg = (
+                f"mm_net_charge ({self.mm_net_charge:g}) must match the sum of the "
+                f"mm_field charges ({field_charge:g})"
+            )
+            raise ValueError(msg)
+        for name, low in (("qm_charge", -_INT64_MAX), ("qm_spin", 0)):
+            value = _as_int_tuple(
+                (getattr(self, name),),
+                name,
+                min_value=low,
+                allow_empty=False,
+                require_unique=False,
+            )[0]
+            object.__setattr__(self, name, value)
 
         state_map = _as_int_tuple(
             self.state_assignment_map,
@@ -544,6 +711,11 @@ class ProtocolInputs:
             self,
             "aux_basis",
             _require_opt_nonblank_str(self.aux_basis, "aux_basis"),
+        )
+        object.__setattr__(
+            self,
+            "software_revision",
+            _require_nonblank_str(self.software_revision, "software_revision"),
         )
         object.__setattr__(
             self,
@@ -623,6 +795,7 @@ class ProtocolInputs:
                 raise ValueError(msg)
             seen_names.add(entry.name)
         object.__setattr__(self, "rate_parameters", entries)
+        self._check_rates_and_settings()
 
         if not isinstance(self.error_budgets, Mapping):
             msg = "error_budgets must be a mapping from budget names to positive floats"
@@ -636,6 +809,46 @@ class ProtocolInputs:
             budgets_clean[clean_key] = clean_val
         object.__setattr__(self, "error_budgets", MappingProxyType(budgets_clean))
 
+    def _check_rates_and_settings(self) -> None:
+        """Require a consistent rate model, provenance entries, and holdout settings."""
+
+        if not isinstance(self.rates, PhotophysicalRates):
+            msg = f"rates must be a PhotophysicalRates instance, got {type(self.rates).__name__}"
+            raise ValueError(msg)
+        for name in ("primary_wavelength_nm", "secondary_wavelength_nm"):
+            if not _rates_match(getattr(self.rates, name), getattr(self, name)):
+                msg = (
+                    f"PhotophysicalRates laser wavelengths do not match the protocol: {name} is "
+                    f"{getattr(self.rates, name):g} nm in rates and {getattr(self, name):g} nm here"
+                )
+                raise ValueError(msg)
+        entries = {entry.name: entry for entry in self.rate_parameters}
+        for name in sorted(_PHOTOPHYSICAL_RATE_FLOAT_FIELDS):
+            model_value = float(getattr(self.rates, name))
+            entry = entries.get(name)
+            if entry is not None and not _rates_match(model_value, entry.value):
+                msg = (
+                    f"PhotophysicalRates.{name} ({model_value!r}) does not match "
+                    f"rate_parameters entry {name!r} ({entry.value!r})"
+                )
+                raise ValueError(msg)
+            if entry is None and model_value != 0.0 and not name.endswith("_wavelength_nm"):
+                msg = f"rate_parameters needs an entry for nonzero PhotophysicalRates.{name}"
+                raise ValueError(msg)
+
+        if not isinstance(self.holdout_settings, HoldoutSettings):
+            msg = (
+                "holdout_settings must be a HoldoutSettings instance, "
+                f"got {type(self.holdout_settings).__name__}"
+            )
+            raise ValueError(msg)
+        n_cal = len(self.calibration_secondary_intensities_w_cm2)
+        for name in ("calibration_observed_rates_s_inv", "calibration_rate_standard_errors_s_inv"):
+            series = getattr(self.holdout_settings, name)
+            if series is not None and len(series) != n_cal:
+                msg = f"{name} length ({len(series)}) must match calibration intensities ({n_cal})"
+                raise ValueError(msg)
+
     @classmethod
     def from_components(
         cls,
@@ -644,16 +857,21 @@ class ProtocolInputs:
         geometry_positions_bohr: Sequence[Sequence[float]] | np.ndarray,
         atomic_numbers: Sequence[int] | np.ndarray,
         embedding_shell: EmbeddingShell,
+        qm_charge: int,
+        qm_spin: int,
         state_tracking: StateTrackingResult,
         electronic_method: str,
         orbital_basis: str,
         aux_basis: str | None,
+        software_revision: str,
         primary_wavelength_nm: float,
         secondary_wavelength_nm: float,
         oadf_gate_windows_s: Sequence[tuple[float, float]] | np.ndarray,
         calibration_secondary_intensities_w_cm2: Sequence[float] | np.ndarray,
         safire_frequencies_hz: Sequence[float] | np.ndarray,
+        rates: PhotophysicalRates,
         rate_parameters: Sequence[RateParameterEntry],
+        holdout_settings: HoldoutSettings,
         error_budgets: Mapping[str, float],
         allow_ambiguous_state_tracking: bool = False,
     ) -> ProtocolInputs:
@@ -665,11 +883,15 @@ class ProtocolInputs:
                 in Bohr.
             atomic_numbers: Positive atomic numbers matching the QM coordinates.
             embedding_shell: Finite MM charge selection from
-                `select_embedding_shell`.
+                `select_embedding_shell`. Its positions and charges are frozen too.
+            qm_charge: Total charge of the QM region.
+            qm_spin: Number of unpaired electrons in the QM reference state.
             state_tracking: Excited-state assignment from `match_excited_states`.
             electronic_method: Electronic structure method identifier.
             orbital_basis: Orbital basis set name.
             aux_basis: Optional auxiliary RI basis set name.
+            software_revision: Declared code revision, not checked against the
+                running code.
             primary_wavelength_nm: Primary laser wavelength in nm.
             secondary_wavelength_nm: Secondary laser wavelength in nm.
             oadf_gate_windows_s: Strictly equal-width non-overlapping gate
@@ -677,7 +899,10 @@ class ProtocolInputs:
             calibration_secondary_intensities_w_cm2: At least three distinct
                 nonnegative secondary calibration intensities in ``W cm^-2``.
             safire_frequencies_hz: Strictly positive SAFIRe frequencies in Hz.
-            rate_parameters: Sequence of `RateParameterEntry` objects.
+            rates: Complete `PhotophysicalRates` model used by the evaluation.
+            rate_parameters: `RateParameterEntry` objects, one for every nonzero
+                rate and cross section in ``rates``.
+            holdout_settings: `HoldoutSettings` of the held-out evaluation.
             error_budgets: Mapping of budget names to positive tolerances.
             allow_ambiguous_state_tracking: If ``False``, reject ambiguous
                 `StateTrackingResult` assignments with `ProtocolInvalidatedError`.
@@ -719,11 +944,15 @@ class ProtocolInputs:
             atomic_numbers=atomic_numbers,  # type: ignore[arg-type]
             selected_mm_indices=embedding_shell.selected_indices,
             mm_net_charge=embedding_shell.net_charge,
+            mm_field=embedding_shell.field,
+            qm_charge=qm_charge,
+            qm_spin=qm_spin,
             state_assignment_map=state_tracking.reference_to_target,  # type: ignore[arg-type]
             min_state_overlap=state_tracking.min_assigned_overlap,
             electronic_method=electronic_method,
             orbital_basis=orbital_basis,
             aux_basis=aux_basis,
+            software_revision=software_revision,
             primary_wavelength_nm=primary_wavelength_nm,
             secondary_wavelength_nm=secondary_wavelength_nm,
             oadf_gate_windows_s=oadf_gate_windows_s,  # type: ignore[arg-type]
@@ -731,7 +960,9 @@ class ProtocolInputs:
                 calibration_secondary_intensities_w_cm2  # type: ignore[arg-type]
             ),
             safire_frequencies_hz=safire_frequencies_hz,  # type: ignore[arg-type]
+            rates=rates,
             rate_parameters=rate_parameters,  # type: ignore[arg-type]
+            holdout_settings=holdout_settings,
             error_budgets=error_budgets,
         )
 
@@ -746,18 +977,24 @@ class ProtocolInputs:
             and self.atomic_numbers == other.atomic_numbers
             and self.selected_mm_indices == other.selected_mm_indices
             and self.mm_net_charge == other.mm_net_charge
+            and self.mm_field == other.mm_field
+            and self.qm_charge == other.qm_charge
+            and self.qm_spin == other.qm_spin
             and self.state_assignment_map == other.state_assignment_map
             and self.min_state_overlap == other.min_state_overlap
             and self.electronic_method == other.electronic_method
             and self.orbital_basis == other.orbital_basis
             and self.aux_basis == other.aux_basis
+            and self.software_revision == other.software_revision
             and self.primary_wavelength_nm == other.primary_wavelength_nm
             and self.secondary_wavelength_nm == other.secondary_wavelength_nm
             and np.array_equal(self.oadf_gate_windows_s, other.oadf_gate_windows_s)
             and self.calibration_secondary_intensities_w_cm2
             == other.calibration_secondary_intensities_w_cm2
             and self.safire_frequencies_hz == other.safire_frequencies_hz
+            and self.rates == other.rates
             and self.rate_parameters == other.rate_parameters
+            and self.holdout_settings == other.holdout_settings
             and dict(self.error_budgets) == dict(other.error_budgets)
         )
 
@@ -772,9 +1009,13 @@ def _compute_component_digests(inputs: ProtocolInputs) -> dict[str, str]:
     _update_f64_array(h_geom, inputs.geometry_positions_bohr)
 
     h_emb = hashlib.sha256()
-    _update_str(h_emb, "protocol.component.embedding.v1")
+    _update_str(h_emb, "protocol.component.embedding.v2")
     _update_i64_seq(h_emb, inputs.selected_mm_indices)
     _update_f64(h_emb, inputs.mm_net_charge)
+    # Adding 0.0 maps -0.0 to 0.0, as for the QM geometry.
+    _update_f64_array(h_emb, inputs.mm_field.coords_bohr + 0.0)
+    _update_f64_seq(h_emb, tuple(float(q) + 0.0 for q in inputs.mm_field.charges))
+    h_emb.update(b"T" if inputs.mm_field.include_nuc_mm else b"F")
 
     h_state = hashlib.sha256()
     _update_str(h_state, "protocol.component.state_map.v1")
@@ -782,10 +1023,12 @@ def _compute_component_digests(inputs: ProtocolInputs) -> dict[str, str]:
     _update_f64(h_state, inputs.min_state_overlap)
 
     h_method = hashlib.sha256()
-    _update_str(h_method, "protocol.component.method.v1")
+    _update_str(h_method, "protocol.component.method.v2")
     _update_str(h_method, inputs.electronic_method)
     _update_str(h_method, inputs.orbital_basis)
     _update_opt_str(h_method, inputs.aux_basis)
+    _update_i64_seq(h_method, (inputs.qm_charge, inputs.qm_spin))
+    _update_str(h_method, inputs.software_revision)
 
     h_illum = hashlib.sha256()
     _update_str(h_illum, "protocol.component.illumination.v1")
@@ -796,7 +1039,7 @@ def _compute_component_digests(inputs: ProtocolInputs) -> dict[str, str]:
     _update_f64_seq(h_illum, inputs.safire_frequencies_hz)
 
     h_params = hashlib.sha256()
-    _update_str(h_params, "protocol.component.parameters.v1")
+    _update_str(h_params, "protocol.component.parameters.v2")
     sorted_entries = sorted(inputs.rate_parameters, key=lambda entry: entry.name)
     h_params.update(struct.pack("<Q", len(sorted_entries)))
     for entry in sorted_entries:
@@ -811,6 +1054,7 @@ def _compute_component_digests(inputs: ProtocolInputs) -> dict[str, str]:
             _update_f64(h_params, entry.uncertainty_bounds[0])
             _update_f64(h_params, entry.uncertainty_bounds[1])
         _update_str(h_params, entry.reference_note)
+    _update_record(h_params, inputs.rates)
 
     h_budgets = hashlib.sha256()
     _update_str(h_budgets, "protocol.component.budgets.v1")
@@ -820,6 +1064,10 @@ def _compute_component_digests(inputs: ProtocolInputs) -> dict[str, str]:
         _update_str(h_budgets, key)
         _update_f64(h_budgets, val)
 
+    h_eval = hashlib.sha256()
+    _update_str(h_eval, "protocol.component.evaluation.v1")
+    _update_record(h_eval, inputs.holdout_settings)
+
     digests = {
         "geometry": h_geom.hexdigest(),
         "embedding": h_emb.hexdigest(),
@@ -828,10 +1076,11 @@ def _compute_component_digests(inputs: ProtocolInputs) -> dict[str, str]:
         "illumination": h_illum.hexdigest(),
         "parameters": h_params.hexdigest(),
         "budgets": h_budgets.hexdigest(),
+        "evaluation": h_eval.hexdigest(),
     }
 
     h_master = hashlib.sha256()
-    _update_str(h_master, "protocol.master.v1")
+    _update_str(h_master, "protocol.master.v2")
     for comp in _COMPONENT_NAMES:
         _update_str(h_master, comp)
         _update_str(h_master, digests[comp])
@@ -849,14 +1098,16 @@ class FrozenPredictionProtocol:
             digests.
         geometry_sha256: SHA-256 digest of construct id, atomic numbers, and
             little-endian float64 coordinates.
-        embedding_sha256: SHA-256 digest of selected MM indices and net charge.
+        embedding_sha256: SHA-256 digest of selected MM indices, net charge, and
+            MM positions and charges.
         state_map_sha256: SHA-256 digest of state assignment map and minimum
             overlap.
-        method_sha256: SHA-256 digest of electronic method and basis names.
+        method_sha256: SHA-256 digest of electronic method, basis names, QM charge
+            and spin, and declared software revision.
         illumination_sha256: SHA-256 digest of wavelengths, OADF gate windows,
             calibration intensities, and SAFIRe frequencies.
-        parameters_sha256: SHA-256 digest of sorted rate parameter entries and
-            provenance metadata.
+        parameters_sha256: SHA-256 digest of the complete rate model and the sorted
+            rate parameter entries with their provenance metadata.
         budgets_sha256: SHA-256 digest of sorted pre-registered error budgets.
         calibration_secondary_intensities_w_cm2: Frozen tuple of calibration
             secondary intensities in ``W cm^-2``.
@@ -865,6 +1116,8 @@ class FrozenPredictionProtocol:
             `ParameterOrigin` label.
         assumed_or_fitted_parameters: Sorted tuple of parameter names labeled
             ``"assumed"`` or ``"calibration_fitted"``.
+        evaluation_sha256: SHA-256 digest of the holdout settings. ``None`` marks
+            a record from format v1, which cannot be verified.
     """
 
     construct_id: str
@@ -880,6 +1133,9 @@ class FrozenPredictionProtocol:
     error_budgets: Mapping[str, float]
     parameter_origins: Mapping[str, ParameterOrigin]
     assumed_or_fitted_parameters: tuple[str, ...]
+    evaluation_sha256: str | None = None
+
+    __reduce__ = _reduce_record
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -901,6 +1157,12 @@ class FrozenPredictionProtocol:
                 self,
                 field_name,
                 _require_sha256_hex(getattr(self, field_name), field_name),
+            )
+        if self.evaluation_sha256 is not None:
+            object.__setattr__(
+                self,
+                "evaluation_sha256",
+                _require_sha256_hex(self.evaluation_sha256, "evaluation_sha256"),
             )
         cal_arr = _as_real_f64_1d(
             self.calibration_secondary_intensities_w_cm2,
@@ -972,6 +1234,42 @@ class ProtocolIntegrityReport:
     observed_fingerprint: str
     component_matches: Mapping[str, bool]
 
+    __reduce__ = _reduce_record
+
+    def __post_init__(self) -> None:
+        matches = MappingProxyType(dict(self.component_matches))
+        object.__setattr__(self, "component_matches", matches)
+
+
+def _require_gradable_holdout(inputs: ProtocolInputs) -> None:
+    """Reject inputs whose held-out evaluation could never be graded."""
+
+    settings = inputs.holdout_settings
+    if inputs.min_state_overlap < settings.min_state_overlap_threshold:
+        msg = (
+            f"Unverified state assignment: min_state_overlap "
+            f"({inputs.min_state_overlap:.6f}) is below required threshold "
+            f"({settings.min_state_overlap_threshold:.6f})"
+        )
+        raise ProtocolInvalidatedError(msg)
+
+    if "oadf_holdout_rel_rate" not in inputs.error_budgets:
+        msg = (
+            "Protocol error_budgets must include 'oadf_holdout_rel_rate' "
+            "for OADF holdout grading"
+        )
+        raise ProtocolInvalidatedError(msg)
+
+    holdout_i2 = settings.holdout_secondary_intensity_w_cm2
+    for cal_i2 in inputs.calibration_secondary_intensities_w_cm2:
+        if _rates_match(holdout_i2, cal_i2):
+            msg = (
+                f"Calibration-into-holdout leakage detected: holdout intensity "
+                f"{holdout_i2:g} W/cm^2 matches calibration intensity "
+                f"{cal_i2:g} W/cm^2 within 1e-9 relative tolerance"
+            )
+            raise ProtocolInvalidatedError(msg)
+
 
 def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtocol:
     """Freeze `ProtocolInputs` into a tamper-evident cryptographic protocol record.
@@ -980,10 +1278,13 @@ def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtoc
     ``protocol_fingerprint`` over canonical length-prefixed UTF-8 and IEEE-754
     little-endian ``<f8`` and ``<i8`` byte representations.
 
+    Protocols that could never be graded are rejected here, while they can still be
+    corrected without losing the blind test. Whether every simulated trace resolves
+    is only known after a simulation, so run `evaluate_frozen_oadf_holdout` once
+    without an observation right after freezing.
+
     Args:
-        inputs: Validated `ProtocolInputs` defining the construct, geometry,
-            embedding mask, state assignment, electronic structure method,
-            illumination schedule, rate parameters, and error budgets.
+        inputs: Validated `ProtocolInputs`. Every field is covered.
 
     Returns:
         Immutable `FrozenPredictionProtocol` carrying all component digests,
@@ -992,11 +1293,16 @@ def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtoc
 
     Raises:
         ValueError: If ``inputs`` is not a `ProtocolInputs` instance.
+        ProtocolInvalidatedError: If state assignment overlap is below its threshold,
+            the held-out intensity matches a calibration intensity within ``1e-9``
+            relative tolerance, or ``error_budgets`` has no
+            ``"oadf_holdout_rel_rate"``.
     """
 
     if not isinstance(inputs, ProtocolInputs):
         msg = f"inputs must be a ProtocolInputs instance, got {type(inputs).__name__}"
         raise ValueError(msg)
+    _require_gradable_holdout(inputs)
     digests = _compute_component_digests(inputs)
     origins = {entry.name: entry.origin for entry in inputs.rate_parameters}
     assumed_or_fitted = tuple(
@@ -1016,6 +1322,7 @@ def freeze_prediction_protocol(inputs: ProtocolInputs) -> FrozenPredictionProtoc
         error_budgets=inputs.error_budgets,
         parameter_origins=origins,
         assumed_or_fitted_parameters=assumed_or_fitted,
+        evaluation_sha256=digests["evaluation"],
     )
 
 
@@ -1026,9 +1333,8 @@ def verify_protocol_integrity(
     """Verify live `ProtocolInputs` against a previously frozen protocol.
 
     Recomputes every component SHA-256 digest from ``live_inputs`` and reports
-    the exact list of mutated components, detecting any 1-ULP coordinate edit,
-    embedding mask change, state-map change, illumination edit, parameter tweak,
-    or error-budget alteration.
+    the exact list of mutated components. Any change to a `ProtocolInputs` field is
+    detected, down to 1 ULP.
 
     Args:
         frozen: Previously frozen `FrozenPredictionProtocol`.
@@ -1040,6 +1346,8 @@ def verify_protocol_integrity(
 
     Raises:
         ValueError: If ``frozen`` or ``live_inputs`` has an invalid type.
+        ProtocolInvalidatedError: If ``frozen`` has no evaluation digest, as in
+            format v1.
     """
 
     if not isinstance(frozen, FrozenPredictionProtocol):
@@ -1052,6 +1360,16 @@ def verify_protocol_integrity(
         msg = f"live_inputs must be a ProtocolInputs instance, got {type(live_inputs).__name__}"
         raise ValueError(msg)
 
+    if frozen.evaluation_sha256 is None:
+        msg = (
+            f"Protocol {frozen.protocol_fingerprint[:12]} has no evaluation digest, as in format "
+            "v1. That format did not record the MM field, QM charge and spin, complete rate "
+            "model, holdout settings, or software revision, so the record cannot be verified. "
+            "Freeze the protocol again before the held-out data are known. If they are already "
+            "known, the new freeze is not blind."
+        )
+        raise ProtocolInvalidatedError(msg)
+
     live_digests = _compute_component_digests(live_inputs)
     frozen_map = {
         "geometry": frozen.geometry_sha256,
@@ -1061,6 +1379,7 @@ def verify_protocol_integrity(
         "illumination": frozen.illumination_sha256,
         "parameters": frozen.parameters_sha256,
         "budgets": frozen.budgets_sha256,
+        "evaluation": frozen.evaluation_sha256,
     }
 
     matches: dict[str, bool] = {}
@@ -1093,7 +1412,7 @@ def verify_protocol_integrity(
         changed_components=tuple(changed),
         expected_fingerprint=frozen.protocol_fingerprint,
         observed_fingerprint=live_digests["master"],
-        component_matches=MappingProxyType(matches),
+        component_matches=matches,
     )
 
 
@@ -1207,74 +1526,38 @@ class FrozenHoldoutReport:
 def evaluate_frozen_oadf_holdout(
     frozen: FrozenPredictionProtocol,
     live_inputs: ProtocolInputs,
-    rates: PhotophysicalRates,
     *,
-    prep_primary_intensity_w_cm2: float,
-    calibration_observed_rates_s_inv: Sequence[float] | None = None,
-    holdout_secondary_intensity_w_cm2: float,
     holdout_observed_rate_s_inv: float | None = None,
-    prep_duration_s: float | None = None,
-    calibration_rate_standard_errors_s_inv: Sequence[float] | None = None,
-    min_state_overlap_threshold: float = 0.5,
-    detection_efficiency: float = 1.0,
-    include_stimulated_emission: bool = False,
-    signal_floor: float = 1e-12,
 ) -> FrozenHoldoutReport:
     """Evaluate a blind held-out OADF intensity prediction under a frozen protocol.
 
-    Verifies cryptographic protocol integrity, state-assignment overlap
-    verification, wavelength consistency, and zero calibration-into-holdout
-    leakage before running any simulation or fit. Simulates matched fixed-gate
-    OADF traces across every calibration intensity, fits the low-flux linear
-    rate model via `fit_oadf_intensity_series`, predicts the held-out decay rate
-    and 95% confidence interval, compares against both the forward held-out
-    simulation and optional experimental observation, and grades against
-    ``frozen.error_budgets["oadf_holdout_rel_rate"]``.
+    Reads the rate model and all evaluation settings from the verified
+    ``live_inputs``, so the held-out observation is the only new input after the
+    freeze. Simulates matched fixed-gate OADF traces across every calibration
+    intensity, fits the low-flux linear rate model via `fit_oadf_intensity_series`,
+    predicts the held-out decay rate and 95% confidence interval, compares against
+    both the forward held-out simulation and the optional experimental observation,
+    and grades against ``frozen.error_budgets["oadf_holdout_rel_rate"]``.
 
     Args:
         frozen: Previously frozen `FrozenPredictionProtocol`.
         live_inputs: Live `ProtocolInputs` verified against ``frozen``.
-        rates: `PhotophysicalRates` parameter set matching the frozen protocol
-            laser wavelengths.
-        prep_primary_intensity_w_cm2: Preparation-stage primary excitation
-            irradiance in ``W cm^-2``.
-        calibration_observed_rates_s_inv: Optional observed calibration decay
-            rates in ``s^-1`` matching ``calibration_secondary_intensities_w_cm2``.
-            When ``None``, uses resolved ``1 / inferred_decay_lifetime_s`` from
-            forward `simulate_oadf_gate` traces and fails closed on any
-            unresolved trace.
-        holdout_secondary_intensity_w_cm2: Withheld positive test secondary
-            irradiance in ``W cm^-2``. Must not match any calibration intensity
-            within ``1e-9`` relative tolerance.
-        holdout_observed_rate_s_inv: Optional experimental decay rate in
-            ``s^-1`` measured at ``holdout_secondary_intensity_w_cm2``.
-        prep_duration_s: Optional positive preparation duration in seconds.
-            When ``None``, prepares the exact steady state.
-        calibration_rate_standard_errors_s_inv: Optional positive absolute
-            standard errors for the calibration decay rates in ``s^-1``.
-        min_state_overlap_threshold: Minimum required ``min_state_overlap`` in
-            ``[0.0, 1.0]`` for state assignments to count as verified. Defaults
-            to ``0.5``.
-        detection_efficiency: Photon collection efficiency in ``(0, 1]``.
-            Defaults to ``1.0``.
-        include_stimulated_emission: Forwarded to `simulate_oadf_gate`.
-            Defaults to ``False``.
-        signal_floor: Nonnegative delayed-photon floor forwarded to
-            `simulate_oadf_gate`. Defaults to ``1e-12``.
+        holdout_observed_rate_s_inv: Optional experimental decay rate in ``s^-1``
+            measured at the frozen held-out intensity. Without it, the result only
+            shows that the model agrees with its own simulation.
 
     Returns:
         Frozen `FrozenHoldoutReport` summarizing verification, calibration fit,
         held-out prediction, confidence interval, errors, and budget grade.
 
     Raises:
-        ProtocolInvalidatedError: If protocol integrity fails, state assignment
-            overlap is below ``min_state_overlap_threshold``, laser wavelengths
-            or frozen ``PhotophysicalRates`` parameters disagree with ``rates``,
-            ``holdout_secondary_intensity_w_cm2`` overlaps any calibration
-            intensity within ``1e-9`` relative tolerance, or
-            ``"oadf_holdout_rel_rate"`` is absent from ``frozen.error_budgets``.
-        ValueError: If numeric inputs are invalid or any required OADF trace is
-            unresolved.
+        ProtocolInvalidatedError: If protocol integrity fails, the frozen record has
+            no evaluation digest, state assignment overlap is below the frozen threshold, the
+            held-out intensity matches a calibration intensity within ``1e-9``
+            relative tolerance, or ``"oadf_holdout_rel_rate"`` is absent from
+            ``frozen.error_budgets``.
+        ValueError: If ``holdout_observed_rate_s_inv`` is invalid or any required
+            OADF trace is unresolved.
     """
 
     integrity = verify_protocol_integrity(frozen, live_inputs)
@@ -1286,103 +1569,19 @@ def evaluate_frozen_oadf_holdout(
         )
         raise ProtocolInvalidatedError(msg)
 
-    if not isinstance(rates, PhotophysicalRates):
-        msg = f"rates must be a PhotophysicalRates instance, got {type(rates).__name__}"
-        raise ValueError(msg)
-
-    min_ovlp_req = _require_unit_interval_float(
-        min_state_overlap_threshold, "min_state_overlap_threshold"
-    )
-    if live_inputs.min_state_overlap < min_ovlp_req:
-        msg = (
-            f"Unverified state assignment: min_state_overlap "
-            f"({live_inputs.min_state_overlap:.6f}) is below required threshold "
-            f"({min_ovlp_req:.6f})"
-        )
-        raise ProtocolInvalidatedError(msg)
-
-    if not math.isclose(
-        rates.primary_wavelength_nm,
-        live_inputs.primary_wavelength_nm,
-        rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
-        abs_tol=0.0,
-    ) or not math.isclose(
-        rates.secondary_wavelength_nm,
-        live_inputs.secondary_wavelength_nm,
-        rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
-        abs_tol=0.0,
-    ):
-        msg = (
-            "PhotophysicalRates laser wavelengths do not match the frozen protocol "
-            f"({rates.primary_wavelength_nm:g}/{rates.secondary_wavelength_nm:g} nm vs "
-            f"{live_inputs.primary_wavelength_nm:g}/{live_inputs.secondary_wavelength_nm:g} nm)"
-        )
-        raise ProtocolInvalidatedError(msg)
-
-    for entry in live_inputs.rate_parameters:
-        if entry.name in _PHOTOPHYSICAL_RATE_FLOAT_FIELDS:
-            live_rate_val = float(getattr(rates, entry.name))
-            if not math.isclose(
-                live_rate_val,
-                entry.value,
-                rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
-                abs_tol=0.0,
-            ):
-                msg = (
-                    f"PhotophysicalRates.{entry.name} ({live_rate_val!r}) does not match "
-                    f"frozen protocol parameter {entry.name!r} ({entry.value!r})"
-                )
-                raise ProtocolInvalidatedError(msg)
-
-    if "oadf_holdout_rel_rate" not in frozen.error_budgets:
-        msg = (
-            "Frozen protocol error_budgets must include 'oadf_holdout_rel_rate' "
-            "for OADF holdout grading"
-        )
-        raise ProtocolInvalidatedError(msg)
+    rates = live_inputs.rates
+    settings = live_inputs.holdout_settings
+    _require_gradable_holdout(live_inputs)
     budget = float(frozen.error_budgets["oadf_holdout_rel_rate"])
-
-    holdout_i2_raw = _require_nonneg_float(
-        holdout_secondary_intensity_w_cm2, "holdout_secondary_intensity_w_cm2"
-    )
+    holdout_i2 = settings.holdout_secondary_intensity_w_cm2
     cal_intensities = live_inputs.calibration_secondary_intensities_w_cm2
-    for cal_i2 in cal_intensities:
-        if math.isclose(
-            holdout_i2_raw,
-            cal_i2,
-            rel_tol=_HOLDOUT_LEAKAGE_REL_TOL,
-            abs_tol=0.0,
-        ):
-            msg = (
-                f"Calibration-into-holdout leakage detected: holdout intensity "
-                f"{holdout_i2_raw:g} W/cm^2 matches calibration intensity "
-                f"{cal_i2:g} W/cm^2 within 1e-9 relative tolerance"
-            )
-            raise ProtocolInvalidatedError(msg)
-    holdout_i2 = _require_pos_float(holdout_i2_raw, "holdout_secondary_intensity_w_cm2")
 
-    i1_prep = _require_nonneg_float(prep_primary_intensity_w_cm2, "prep_primary_intensity_w_cm2")
     obs_holdout: float | None = (
         None
         if holdout_observed_rate_s_inv is None
         else _require_pos_float(holdout_observed_rate_s_inv, "holdout_observed_rate_s_inv")
     )
-
-    cal_obs_rates: tuple[float, ...] | None = None
-    if calibration_observed_rates_s_inv is not None:
-        obs_arr = _as_real_f64_1d(
-            calibration_observed_rates_s_inv, "calibration_observed_rates_s_inv"
-        )
-        if obs_arr.size != len(cal_intensities):
-            msg = (
-                "calibration_observed_rates_s_inv length "
-                f"({obs_arr.size}) must match calibration intensities ({len(cal_intensities)})"
-            )
-            raise ValueError(msg)
-        if bool(np.any(obs_arr <= 0.0)):
-            msg = "calibration_observed_rates_s_inv must contain strictly positive values"
-            raise ValueError(msg)
-        cal_obs_rates = tuple(float(v) for v in obs_arr)
+    cal_obs_rates = settings.calibration_observed_rates_s_inv
 
     cal_gate_results: list[OADFGateResult] = []
     cal_sim_rates: list[float | None] = []
@@ -1390,14 +1589,14 @@ def evaluate_frozen_oadf_holdout(
         gate_res = simulate_oadf_gate(
             rates,
             gate_windows_s=live_inputs.oadf_gate_windows_s,
-            prep_primary_intensity_w_cm2=i1_prep,
+            prep_primary_intensity_w_cm2=settings.prep_primary_intensity_w_cm2,
             secondary_intensity_w_cm2=cal_i2,
-            prep_duration_s=prep_duration_s,
-            detection_efficiency=detection_efficiency,
+            prep_duration_s=settings.prep_duration_s,
+            detection_efficiency=settings.detection_efficiency,
             primary_wavelength_nm=live_inputs.primary_wavelength_nm,
             secondary_wavelength_nm=live_inputs.secondary_wavelength_nm,
-            include_stimulated_emission=include_stimulated_emission,
-            signal_floor=signal_floor,
+            include_stimulated_emission=settings.include_stimulated_emission,
+            signal_floor=settings.signal_floor,
         )
         cal_gate_results.append(gate_res)
         if gate_res.inferred_decay_lifetime_s is None:
@@ -1421,28 +1620,28 @@ def evaluate_frozen_oadf_holdout(
         cal_intensities,
         rates_for_fit,
         secondary_wavelength_nm=live_inputs.secondary_wavelength_nm,
-        rate_standard_errors_s_inv=calibration_rate_standard_errors_s_inv,
+        rate_standard_errors_s_inv=settings.calibration_rate_standard_errors_s_inv,
     )
     pred_rate = intensity_fit.predict_rate_s_inv(holdout_i2)
     pred_se, pred_half = _predict_rate_se_and_halfwidth(
         cal_intensities,
         rates_for_fit,
         holdout_i2,
-        rate_standard_errors_s_inv=calibration_rate_standard_errors_s_inv,
+        rate_standard_errors_s_inv=settings.calibration_rate_standard_errors_s_inv,
     )
     pred_ci95 = (pred_rate - pred_half, pred_rate + pred_half)
 
     holdout_gate = simulate_oadf_gate(
         rates,
         gate_windows_s=live_inputs.oadf_gate_windows_s,
-        prep_primary_intensity_w_cm2=i1_prep,
+        prep_primary_intensity_w_cm2=settings.prep_primary_intensity_w_cm2,
         secondary_intensity_w_cm2=holdout_i2,
-        prep_duration_s=prep_duration_s,
-        detection_efficiency=detection_efficiency,
+        prep_duration_s=settings.prep_duration_s,
+        detection_efficiency=settings.detection_efficiency,
         primary_wavelength_nm=live_inputs.primary_wavelength_nm,
         secondary_wavelength_nm=live_inputs.secondary_wavelength_nm,
-        include_stimulated_emission=include_stimulated_emission,
-        signal_floor=signal_floor,
+        include_stimulated_emission=settings.include_stimulated_emission,
+        signal_floor=settings.signal_floor,
     )
     if holdout_gate.inferred_decay_lifetime_s is None:
         msg = (
