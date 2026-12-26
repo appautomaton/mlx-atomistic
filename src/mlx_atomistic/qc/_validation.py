@@ -15,6 +15,7 @@ from mlx_atomistic.qc.molecule import MolecularSystem
 if TYPE_CHECKING:
     from mlx_atomistic.qc.integrals import RIIntegrals
     from mlx_atomistic.qc.rhf import RHFResult
+    from mlx_atomistic.qc.scf_guess import SCFGuess
     from mlx_atomistic.qc.uhf import UHFResult
 
 __all__ = [
@@ -78,6 +79,47 @@ def _update_f64_array(hasher: hashlib._Hash, arr: np.ndarray, name: str) -> None
     for dim in shape:
         _update_int(hasher, dim)
     hasher.update(payload)
+
+
+def _scf_overlap_mask(values: np.ndarray, cutoff: float) -> np.ndarray:
+    """Discard numerically null AO directions consistently in projection and SCF."""
+    floor = values.size * np.finfo(np.float64).eps * values[-1]
+    return values > max(cutoff, floor)
+
+
+def _validate_scf_guess(
+    guess: SCFGuess,
+    integrals: RIIntegrals,
+    *,
+    spin: int,
+    lindep_ao: float,
+    channels: int,
+    other_start: object,
+) -> None:
+    """Bind an orbital guess to the actual solver inputs before the first Fock build."""
+    from mlx_atomistic.qc.scf_guess import SCFGuess, _check_orthonormal
+
+    if not isinstance(guess, SCFGuess) or other_start is not None:
+        raise ValueError("initial_guess must be an SCFGuess and the only initial state")
+    if (
+        not guess.geometry_basis_fingerprint
+        or guess.geometry_basis_fingerprint != integrals.geometry_basis_fingerprint
+        or guess.n_electrons != integrals.n_electrons
+        or guess.spin != spin
+        or guess.lindep_ao != lindep_ao
+    ):
+        raise ValueError("initial_guess geometry, basis, electron count, spin or cutoff mismatch")
+    if (
+        len(guess.occupied_coefficients) != channels
+        or (guess.initial_mo_coefficients is not None) != (channels == 0)
+    ):
+        raise ValueError("initial_guess orbital layout does not match the solver")
+    # ROHF validates the full common orbital frame in its own orthogonal basis.
+    for idx, c in enumerate(guess.occupied_coefficients):
+        count = (integrals.n_electrons + (spin if idx == 0 else -spin)) // 2
+        if c.shape != (integrals.n_ao, count) or c.dtype != np.float64:
+            raise ValueError("initial_guess has invalid occupied coefficients")
+        _check_orthonormal(c, integrals.overlap)
 
 
 def _require_optional_eri_precision(value: object) -> None:

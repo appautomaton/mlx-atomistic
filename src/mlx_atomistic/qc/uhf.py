@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.scf_guess import SCFGuess
 
 import mlx.core as mx
 import numpy as np
@@ -33,8 +36,10 @@ from mlx_atomistic.qc._ump2_metal import (
 )
 from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
+    _scf_overlap_mask,
     _validate_optional_fingerprint,
     _validate_optional_schwarz_tol,
+    _validate_scf_guess,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -1621,6 +1626,7 @@ def run_uhf(
     eri_backend: Literal["auto", "cpu", "metal"] | None = None,
     config: UHFConfig | None = None,
     initial_density: tuple[np.ndarray, np.ndarray] | None = None,
+    initial_guess: SCFGuess | None = None,
     point_charges: PointChargeField | None = None,
 ) -> UHFResult:
     """Run open-shell resolution-of-the-identity UHF on CPU or Metal GPU.
@@ -1672,6 +1678,8 @@ def run_uhf(
             directly on ``mx.gpu`` and raises `RuntimeError` if Metal is
             unavailable.
         config: Optional `UHFConfig`. Uses defaults when omitted.
+        initial_guess: Orbitals from `project_scf_guess` for these integrals.
+            Mutually exclusive with `initial_density`.
         initial_density: Optional ``(P_alpha, P_beta)`` symmetric AO density
             matrices. Cannot be combined with ``config.mix_homo_lumo=True``.
             The run does not keep a stationary state with an occupied orbital
@@ -1755,7 +1763,7 @@ def run_uhf(
         )
         raise ValueError(msg)
 
-    if initial_density is not None and cfg.mix_homo_lumo:
+    if (initial_density is not None or initial_guess is not None) and cfg.mix_homo_lumo:
         msg = "mix_homo_lumo=True cannot be combined with explicit initial_density"
         raise ValueError(msg)
 
@@ -1787,7 +1795,7 @@ def run_uhf(
             f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
         )
         raise ValueError(msg)
-    keep = s_evals > cfg.lindep_ao
+    keep = _scf_overlap_mask(s_evals, cfg.lindep_ao)
     n_mo = int(np.sum(keep))
     if n_mo < n_alpha:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_alpha ({n_alpha})"
@@ -1817,6 +1825,12 @@ def run_uhf(
     c_occ_a: np.ndarray | None
     c_occ_b: np.ndarray | None
     init_pair: tuple[np.ndarray, np.ndarray] | None = None
+    if initial_guess is not None:
+        _validate_scf_guess(
+            initial_guess, integrals, spin=resolved_spin, lindep_ao=cfg.lindep_ao,
+            channels=2, other_start=initial_density,
+        )
+        initial_density = initial_guess._densities()
     if initial_density is None:
         c_occ_a, c_occ_b, p_a, p_b, p_orth_a, p_orth_b = _initial_guess(
             h_core,
@@ -1827,10 +1841,13 @@ def run_uhf(
             mix_homo_lumo=cfg.mix_homo_lumo,
         )
     else:
-        p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+        if initial_guess is None:
+            p_a, p_b = _validate_initial_density_pair(initial_density, n_ao)
+            c_occ_a = c_occ_b = None
+        else:
+            p_a, p_b = initial_density
+            c_occ_a, c_occ_b = initial_guess.occupied_coefficients
         init_pair = (p_a, p_b)
-        c_occ_a = None
-        c_occ_b = None
         s_x = overlap @ ortho
         p_orth_a = s_x.T @ p_a @ s_x
         p_orth_a = 0.5 * p_orth_a + 0.5 * p_orth_a.T

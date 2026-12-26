@@ -6,7 +6,10 @@ import warnings
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, fields, replace
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from mlx_atomistic.qc.scf_guess import SCFGuess
 
 import mlx.core as mx
 import numpy as np
@@ -35,6 +38,8 @@ from mlx_atomistic.qc._ump2_metal import (
 )
 from mlx_atomistic.qc._validation import (
     _require_optional_eri_precision,
+    _scf_overlap_mask,
+    _validate_scf_guess,
     compute_core_hamiltonian_fingerprint,
     compute_electronic_embedding_fingerprint,
 )
@@ -220,6 +225,7 @@ class RHFResult:
             propagated from the SCF `RIIntegrals` container.
         eri_precision: Effective three-center SCF integral precision, independent
             of the Fock backend. ``None`` means the precision is unknown.
+        polarizable: Whether the Fock matrix includes induced-dipole response.
     """
 
     converged: bool
@@ -245,9 +251,12 @@ class RHFResult:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     eri_precision: Literal["fp64", "fp32"] | None = None
+    polarizable: bool = False
 
     def __post_init__(self) -> None:
         _require_optional_eri_precision(self.eri_precision)
+        if not isinstance(self.polarizable, bool):
+            raise ValueError("polarizable must be a bool")
 
     def __eq__(self, other: object) -> bool:
         """Compare arrays by value and retain all SCF provenance in equality."""
@@ -919,12 +928,15 @@ def run_rhf(
     *,
     config: RHFConfig | None = None,
     initial_density: np.ndarray | None = None,
+    initial_guess: SCFGuess | None = None,
 ) -> RHFResult:
     """Run closed-shell resolution-of-the-identity RHF on CPU or Metal GPU.
 
     Args:
         integrals: Validated `RIIntegrals` container with an even electron count.
         config: Optional `RHFConfig`. Uses automatic dispatch when omitted.
+        initial_guess: Orbitals from `project_scf_guess` for these integrals.
+            Mutually exclusive with `initial_density`.
         initial_density: Optional symmetric ``(n_ao, n_ao)`` initial density
             matrix. Uses the core Hamiltonian guess when omitted. A
             ``RuntimeWarning`` is raised if the run converges to another state
@@ -966,7 +978,7 @@ def run_rhf(
             f"got eigenvalue range [{float(s_evals[0]):.3e}, {float(s_evals[-1]):.3e}]"
         )
         raise ValueError(msg)
-    keep = s_evals > cfg.lindep_ao
+    keep = _scf_overlap_mask(s_evals, cfg.lindep_ao)
     n_mo = int(np.sum(keep))
     if n_mo < n_occ:
         msg = f"linearly independent orbital count ({n_mo}) is smaller than n_occ ({n_occ})"
@@ -993,12 +1005,22 @@ def run_rhf(
     c_occ: np.ndarray | None
     # All orbitals of the current density. c_occ is a view of the same array.
     mo_current: np.ndarray | None
+    if initial_guess is not None:
+        _validate_scf_guess(
+            initial_guess, integrals, spin=0, lindep_ao=cfg.lindep_ao,
+            channels=1, other_start=initial_density,
+        )
+        initial_density = initial_guess._densities()[0]
     if initial_density is None:
         _, mo_current, c_occ, density = _diagonalize_fock(h_core, ortho, n_occ)
     else:
-        density = _validate_initial_density(initial_density, n_ao)
         mo_current = None
-        c_occ = None
+        if initial_guess is None:
+            density = _validate_initial_density(initial_density, n_ao)
+            c_occ = None
+        else:
+            density = initial_density
+            c_occ = initial_guess.occupied_coefficients[0]
     start: np.ndarray | None = None  # A stationary initial_density that the SCF leaves.
 
     diis = PulayDIIS(max_space=cfg.diis_space) if cfg.diis_space > 0 else None

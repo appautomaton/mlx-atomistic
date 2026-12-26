@@ -327,6 +327,8 @@ if TYPE_CHECKING:
         evaluate_triplet_nir_response,
         run_ri_rocis,
     )
+    from mlx_atomistic.qc.scf_guess import SCFGuess, project_scf_guess
+    from mlx_atomistic.qc.scf_summary import SCFSummary, summarize_scf
     from mlx_atomistic.qc.soc import (
         FINE_STRUCTURE_ALPHA,
         HARTREE_TO_CM_INV,
@@ -541,6 +543,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "ReplicaTrajectorySlice",
     ),
     "SAFIReFrequencyResult": ("mlx_atomistic.qc.photophysics", "SAFIReFrequencyResult"),
+    "SCFGuess": ("mlx_atomistic.qc.scf_guess", "SCFGuess"),
+    "SCFSummary": ("mlx_atomistic.qc.scf_summary", "SCFSummary"),
     "SFTDAResult": ("mlx_atomistic.qc.mol_tddft", "SFTDAResult"),
     "SIGMA_EV_CM2_PREFACTOR": ("mlx_atomistic.qc.photophysics", "SIGMA_EV_CM2_PREFACTOR"),
     "SOCResult": ("mlx_atomistic.qc.soc", "SOCResult"),
@@ -803,6 +807,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "mlx_atomistic.qc.state_tracking",
         "project_cis_amplitudes_across_geometries",
     ),
+    "project_scf_guess": ("mlx_atomistic.qc.scf_guess", "project_scf_guess"),
     "rate_entry_from_isc_channels": (
         "mlx_atomistic.qc.prediction_protocol",
         "rate_entry_from_isc_channels",
@@ -877,6 +882,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "solve_master_equation": ("mlx_atomistic.qc.photophysics", "solve_master_equation"),
     "spherical_quadrature_rule": ("mlx_atomistic.qc.mol_grids", "spherical_quadrature_rule"),
+    "summarize_scf": ("mlx_atomistic.qc.scf_summary", "summarize_scf"),
     "sweep_assumed_rate_uncertainty": (
         "mlx_atomistic.qc.prediction_protocol",
         "sweep_assumed_rate_uncertainty",
@@ -1016,6 +1022,8 @@ __all__ = [
     "ReplicaDecorrelationInfo",
     "ReplicaTrajectorySlice",
     "SAFIReFrequencyResult",
+    "SCFGuess",
+    "SCFSummary",
     "SFTDAResult",
     "SIGMA_EV_CM2_PREFACTOR",
     "SOCResult",
@@ -1149,6 +1157,7 @@ __all__ = [
     "nuclear_mm_repulsion_gradients",
     "prepare_grid_ao_cache",
     "project_cis_amplitudes_across_geometries",
+    "project_scf_guess",
     "rate_entry_from_isc_channels",
     "resolve_d3bj_params",
     "resolve_functional",
@@ -1208,6 +1217,7 @@ __all__ = [
     "solve_induced_dipoles",
     "solve_master_equation",
     "spherical_quadrature_rule",
+    "summarize_scf",
     "sweep_assumed_rate_uncertainty",
     "thole_damping_factors",
     "treutler_ahlrichs_radial_grid",

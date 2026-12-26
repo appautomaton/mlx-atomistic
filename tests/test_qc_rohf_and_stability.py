@@ -1661,6 +1661,26 @@ def test_rohf_follow_repairs_the_level_shifted_o2_run() -> None:
     assert abs(result.total_energy + 147.633636) < 1e-6
 
 
+def test_projected_stationary_rohf_start_can_follow_a_saddle() -> None:
+    from mlx_atomistic.qc import load_basis, project_scf_guess
+
+    system = _nh2()
+    ri = _shared_ri_integrals(system, "sto-3g", aux_basis="def2-svp-jkfit")
+    basis = load_basis(system, "sto-3g")
+    saddle = _saddle_point(ri, system.spin)
+    assert saddle.stability == "not_checked"
+    guess = project_scf_guess(
+        saddle, source_system=system, source_basis=basis, target_system=system,
+        target_basis=basis, target_integrals=ri,
+    )
+    result = run_rohf(
+        ri, spin=system.spin, config=ROHFConfig(backend="cpu", stability="follow"),
+        initial_guess=guess,
+    )
+    assert result.converged and result.total_energy < saddle.total_energy - 0.01
+    assert result.stability in ("marginal", "no_instability_found")
+
+
 def test_rohf_follow_without_iterations_left_reports_the_saddle_point() -> None:
     """Verify follow respects max_iterations and still says that the state is unstable."""
 
