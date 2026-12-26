@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from dataclasses import fields, replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,6 +20,7 @@ from mlx_atomistic.qc import (
     run_ri_rhf,
 )
 from mlx_atomistic.qc._ks_identity import KSModel
+from mlx_atomistic.qc._validation import compute_core_hamiltonian_fingerprint
 from mlx_atomistic.qc.counterpoise import compute_counterpoise_interaction
 
 _AUX_BASIS = "def2-svp-jkfit"
@@ -42,21 +44,24 @@ def _joined(a, b):
     )
 
 
+def _record_calls(monkeypatch, name):
+    """Return a list that collects the arguments and result of each call to ``name``."""
+    function, calls = getattr(counterpoise, name), []
+
+    def wrapper(*args, **kwargs):
+        calls.append((args, kwargs, function(*args, **kwargs)))
+        return calls[-1][-1]
+
+    monkeypatch.setattr(counterpoise, name, wrapper)
+    return calls
+
+
 def test_fragments_share_the_ri_factor_and_keep_only_their_own_nuclei(monkeypatch):
     fragments = _helium(), _helium_hydride(4.0)
     dimer = _joined(*fragments)
     grid = build_molecular_grid(dimer, level="coarse", n_radial=12, angular_degree=7)
-    builds, solves = [], []
-
-    def record(store, function):
-        def wrapper(*args, **kwargs):
-            store.append((args, kwargs, function(*args, **kwargs)))
-            return store[-1][-1]
-
-        return wrapper
-
-    for store, name in ((builds, "build_ri_integrals"), (solves, "run_rks")):
-        monkeypatch.setattr(counterpoise, name, record(store, getattr(counterpoise, name)))
+    builds = _record_calls(monkeypatch, "build_ri_integrals")
+    solves = _record_calls(monkeypatch, "run_rks")
     result = compute_counterpoise_interaction(*fragments, "sto-3g", grid=grid, config=_COARSE)
 
     assert len(builds) == 1 and len(solves) == 3
@@ -68,10 +73,27 @@ def test_fragments_share_the_ri_factor_and_keep_only_their_own_nuclei(monkeypatc
     for part, fragment in zip(parts, fragments, strict=True):
         assert part.n_electrons == fragment.n_electrons == 2
         assert part.nuclear_repulsion_energy == fragment.nuclear_repulsion_energy
+        changed = {
+            f.name for f in fields(part) if getattr(part, f.name) is not getattr(whole, f.name)
+        }
+        assert changed == {
+            "nuclear",
+            "nuclear_repulsion_energy",
+            "n_electrons",
+            "geometry_fingerprint",
+            "geometry_basis_fingerprint",
+            "core_hamiltonian_fingerprint",
+            "_vacuum_core_fingerprint",
+        }
         assert part.geometry_fingerprint is None and part.geometry_basis_fingerprint is None
+        assert part._vacuum_core_fingerprint is None and not part.nuclear.flags.writeable
+        assert part.core_hamiltonian_fingerprint == compute_core_hamiltonian_fingerprint(
+            part.overlap, part.kinetic, part.nuclear
+        )
     attraction = compute_nuclear_attraction(dimer, load_basis(dimer, "sto-3g"))
     np.testing.assert_allclose(parts[0].nuclear + parts[1].nuclear, attraction, atol=1e-12)
     assert np.abs(parts[0].nuclear - parts[1].nuclear).max() > 0.1
+    assert whole.n_electrons == 4 and np.array_equal(whole.nuclear, attraction)
 
     energies = [solved.total_energy for *_, solved in solves]
     assert [result.dimer_energy, result.fragment_a_energy, result.fragment_b_energy] == energies
@@ -82,6 +104,29 @@ def test_fragments_share_the_ri_factor_and_keep_only_their_own_nuclei(monkeypatc
     assert result.basis_fingerprint == whole.basis_fingerprint
     assert result.ks_model == solves[0][-1].ks_model and result.ks_model.grid is None
     assert not any(isinstance(value, np.ndarray) for value in vars(result).values())
+
+
+def test_redundant_auxiliary_functions_keep_one_shared_factor_and_the_energies(monkeypatch):
+    fragments = _helium(), _helium(6.0)
+    dimer = _joined(*fragments)
+    grid = build_molecular_grid(dimer, n_radial=2, angular_degree=3)
+    aux = load_basis(dimer, _AUX_BASIS)
+    repeated = aux.shells[0]
+    redundant = replace(aux, shells=(*aux.shells, repeated), n_ao=aux.n_ao + repeated.n_functions)
+    solves = _record_calls(monkeypatch, "run_rks")
+    expected, result = (
+        compute_counterpoise_interaction(
+            *fragments, "sto-3g", aux_basis=basis, functional="hf", grid=grid
+        )
+        for basis in (aux, redundant)
+    )
+
+    # Dropping the repeated function leaves a factor that is a view of another array.
+    factors = [args[0].b_tensor for args, _, _ in solves[3:]]
+    assert factors[0].base is not None and factors[0].shape[0] == aux.n_ao
+    assert all(factor is factors[0] for factor in factors)
+    for name in ("dimer_energy", "fragment_a_energy", "fragment_b_energy"):
+        assert getattr(result, name) == pytest.approx(getattr(expected, name), abs=1e-9)
 
 
 def test_distant_fragments_keep_their_isolated_energies():

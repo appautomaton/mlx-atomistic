@@ -8,15 +8,24 @@ cancels from the difference.
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, replace
 
 import numpy as np
 
 from mlx_atomistic.qc._gto_kernels import compute_nuclear_matrix
 from mlx_atomistic.qc._ks_identity import KSModel
-from mlx_atomistic.qc._validation import compute_geometry_fingerprint
+from mlx_atomistic.qc._validation import (
+    compute_core_hamiltonian_fingerprint,
+    compute_geometry_fingerprint,
+)
 from mlx_atomistic.qc.basis import BasisSet
-from mlx_atomistic.qc.integrals import RIIntegrals, build_ri_integrals
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _check_matrix_finite_and_symmetric,
+    _symmetrize_matrix,
+    build_ri_integrals,
+)
 from mlx_atomistic.qc.mol_grids import (
     MolecularGrid,
     _validate_grid_geometry,
@@ -195,22 +204,33 @@ def compute_counterpoise_interaction(
 def _fragment_integrals(
     dimer: RIIntegrals, fragment: MolecularSystem, basis: BasisSet
 ) -> RIIntegrals:
-    """Give a fragment its own nuclei and electrons in the basis of the dimer."""
+    """Give a fragment its own nuclei and electrons in the basis of the dimer.
 
-    # The geometry fingerprints stay empty. They bind a molecule to a basis on its own
-    # atoms, and this basis also covers the atoms of the other fragment.
-    integrals = RIIntegrals(
-        overlap=dimer.overlap,
-        kinetic=dimer.kinetic,
-        nuclear=compute_nuclear_matrix(fragment.atomic_numbers, fragment.positions_bohr, basis),
-        b_tensor=dimer.b_tensor,
-        nuclear_repulsion_energy=fragment.nuclear_repulsion_energy,
-        n_electrons=fragment.n_electrons,
-        basis_fingerprint=dimer.basis_fingerprint,
-        aux_basis_fingerprint=dimer.aux_basis_fingerprint,
-        eri_schwarz_tol=dimer.eri_schwarz_tol,
-    )
-    if integrals.b_tensor is not dimer.b_tensor:
-        msg = "the fragments must share the three-center integrals of the dimer"
-        raise RuntimeError(msg)
+    ``dimer`` has to be the unchanged vacuum result of `build_ri_integrals` for ``basis``.
+    """
+
+    nuclear = compute_nuclear_matrix(fragment.atomic_numbers, fragment.positions_bohr, basis)
+    _check_matrix_finite_and_symmetric(nuclear, "nuclear")
+    nuclear = _symmetrize_matrix(nuclear)
+    nuclear.setflags(write=False)
+
+    # The constructor would copy the three-center factor if it is a view, which happens when
+    # redundant auxiliary functions are dropped. Copy only the container, as
+    # `RIIntegrals.with_point_charges` does, and replace all that depends on the molecule.
+    # The geometry fingerprints stay empty. They bind a molecule to a basis on its own atoms,
+    # and this basis also covers the atoms of the other fragment.
+    integrals = copy(dimer)
+    for name, value in (
+        ("nuclear", nuclear),
+        ("nuclear_repulsion_energy", fragment.nuclear_repulsion_energy),
+        ("n_electrons", fragment.n_electrons),
+        ("geometry_fingerprint", None),
+        ("geometry_basis_fingerprint", None),
+        (
+            "core_hamiltonian_fingerprint",
+            compute_core_hamiltonian_fingerprint(dimer.overlap, dimer.kinetic, nuclear),
+        ),
+        ("_vacuum_core_fingerprint", None),
+    ):
+        object.__setattr__(integrals, name, value)
     return integrals
