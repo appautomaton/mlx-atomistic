@@ -125,6 +125,7 @@ def test_allowlisted_edits_and_new_qc_test_select_candidate_set(repo_tracked) ->
             "tests/test_paired_variants.py",
             "tests/test_resp1_gates.py",
             "tests/test_runtime_boundaries.py",
+            "tests/test_session_model_contracts.py",
             "tests/test_site_docs.py",
             "tests/test_tensornet2_resp.py",
             "tests/test_wave_e_gpu_residency.py",

@@ -12,6 +12,7 @@ import mlx.core as mx
 import numpy as np
 
 from mlx_atomistic._artifact_identity import canonical_json_bytes
+from mlx_atomistic._session.model_contracts import model_inputs
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell, as_mx_array
 from mlx_atomistic.force_evaluation import ForceTerm
@@ -112,6 +113,10 @@ def _digest_value(digest: Any, value: Any) -> None:
         if arr.size:
             digest.update(memoryview(arr).cast("B"))
         return
+    if (inputs := model_inputs(value)) is not None:
+        digest.update(canonical_json_bytes(["model", type(value).__qualname__]))
+        _digest_value(digest, inputs)
+        return
     if isinstance(value, (list, tuple)):
         digest.update(canonical_json_bytes(["seq", len(value)]))
         for item in value:
@@ -166,11 +171,12 @@ def force_terms_identity(force_terms: Sequence[ForceTerm]) -> list[dict[str, str
                 digest.update(canonical_json_bytes(fld.name))
                 _digest_value(digest, getattr(term, fld.name))
         elif hasattr(term, "__dict__"):
-            for key in sorted(term.__dict__.keys()):
-                if key.startswith("_"):
-                    continue
+            inputs = model_inputs(term)
+            if inputs is None:
+                inputs = {k: v for k, v in vars(term).items() if not k.startswith("_")}
+            for key in sorted(inputs):
                 digest.update(canonical_json_bytes(key))
-                _digest_value(digest, term.__dict__[key])
+                _digest_value(digest, inputs[key])
         identities.append(
             {
                 "class": type(term).__qualname__,

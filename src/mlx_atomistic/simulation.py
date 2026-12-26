@@ -23,6 +23,7 @@ from mlx_atomistic._session.carry import (
     NPTHotCarry,
     NVTHotCarry,
     SteeredHotCarry,
+    _normalize_force_terms,
     _restore_and_validate_unit_system,
     _session_boundary_identity,
     _validate_checkpoint_constraints_and_virtual_sites,
@@ -31,6 +32,7 @@ from mlx_atomistic._session.carry import (
     _validate_steered_pressure,
 )
 from mlx_atomistic._session.memory import SessionMemory
+from mlx_atomistic._session.model_contracts import require_model_units
 from mlx_atomistic._session.npz import plan_cell_export
 from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
@@ -204,7 +206,9 @@ class Simulation:
             Defaults to ``True``.
         compile_force_evaluator: Compile force evaluation when eligible.
             Defaults to ``False``.
-        unit_system: Optional `MDUnitSystem`. Defaults to ``None``.
+        unit_system: Optional `MDUnitSystem`. Physical units reject a built-in
+            model passed directly in ``force_terms`` that is set up for other
+            units, such as AceFF energies in eV. Defaults to ``None``.
         virtual_sites: Optional `VirtualSiteManager`. Defaults to ``None``.
         symbols: Optional element symbols used for exports. Defaults to ``None``.
         retention: Explicit `RetentionPolicy` for in-memory frame and diagnostic
@@ -261,6 +265,7 @@ class Simulation:
             raise ValueError(msg)
 
         if _carry is None:
+            require_model_units(_normalize_force_terms(force_terms), unit_system)
             if barostat is not None:
                 carry: Any = NPTHotCarry.create(
                     positions,
@@ -441,6 +446,7 @@ class Simulation:
         """
 
         _validate_steered_pressure(pressure_diagnostics)
+        require_model_units(_normalize_force_terms(force_terms), unit_system)
         carry = SteeredHotCarry.create(
             positions,
             velocities,
@@ -584,7 +590,8 @@ class Simulation:
         Raises:
             ValueError: If ``force_terms`` is ``None`` or mismatches the
                 checkpoint, if session settings or physics constraints disagree
-                with the checkpoint, or if NPT and steering are combined.
+                with the checkpoint, if a built-in model is set up for other
+                units, or if NPT and steering are combined.
         """
 
         expected = checkpoint.metadata.get("session_boundary_sha256")
@@ -662,6 +669,7 @@ class Simulation:
             virtual_sites=virtual_sites,
         )
         resolved_unit_system = _restore_and_validate_unit_system(session_meta, unit_system)
+        require_model_units(validated_terms, resolved_unit_system)
 
         has_explicit_steering = any(
             item is not None
@@ -886,9 +894,14 @@ class Simulation:
 
         Args:
             force_terms: New force term or sequence of force terms.
+
+        Raises:
+            ValueError: If a built-in model is set up for other units than
+                ``unit_system``, or a term does not support this session.
         """
 
         self._require_committed_state()
+        require_model_units(_normalize_force_terms(force_terms), self._carry.unit_system)
         self._carry.set_force_terms(force_terms, pressure_diagnostics=self._pressure_diagnostics)
         self._diagnostics.invalidate_latest()
 
