@@ -71,8 +71,9 @@ class LabeledStructure:
     pbc: tuple[bool, ...]
     atomization_energy: float
     forces: np.ndarray
-    frame_id: int | None = None
+    frame_id: int | str | None = None
     stress: np.ndarray | None = None
+    atomization_energy_sp: float | None = None
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,7 @@ class StructureObservableErrors:
     """Native CPU float64 errors of one PET evaluation against MAD DFT labels."""
 
     subset: str
-    frame_id: int | None
+    frame_id: int | str | None
     natoms: int
     energy_mae_mev_per_atom: float
     force_mae_mev_per_angstrom: float
@@ -117,13 +118,17 @@ def compare_pet_sample_cpu_fp64(
     energy_reference: Literal["default", "nsp"] = "default",
     solver: str = "upstream",
 ) -> list[StructureObservableErrors]:
-    """Evaluate one PET model in native MLX CPU float64 against MAD DFT labels."""
+    """Compare against the MAD label with the same isolated-atom reference as the model."""
 
+    use_sp = energy_reference == "default" and weights.nsp_composition_energies is not None
+    if use_sp and any(item.atomization_energy_sp is None for item in sample):
+        raise ValueError("missing atomization_energy_sp label, use energy_reference='nsp'")
     previous_device = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:
         results: list[StructureObservableErrors] = []
         for item in sample:
+            label = item.atomization_energy_sp if use_sp else item.atomization_energy
             count = len(item.numbers)
             term = PETForceTerm(
                 weights,
@@ -143,7 +148,7 @@ def compare_pet_sample_cpu_fp64(
             } != {mx.float64}:
                 raise RuntimeError("expected native MLX CPU float64 execution")
             total_ev = float(energy_kj) / EV_TO_KJ_MOL_CODATA + float(term._composition.sum())
-            energy_err = 1e3 * abs(total_ev - item.atomization_energy) / count
+            energy_err = 1e3 * abs(total_ev - label) / count
             forces_ev = np.asarray(forces_kj, dtype=np.float64) / EV_TO_KJ_MOL_CODATA
             if item.forces.shape != forces_ev.shape:
                 raise ValueError("labeled forces shape does not match predicted forces")
@@ -192,7 +197,12 @@ def _parse(header: str, rows: list[str]) -> LabeledStructure:
         cell = np.array(items["Lattice"].split(), dtype=np.float64).reshape(3, 3)
     elif any(pbc):
         raise ValueError("a periodic structure needs a cell")
-    frame_id = int(items["frame_id"]) if "frame_id" in items else None
+    frame_id = items.get("frame_id")
+    if frame_id is not None:
+        # MAD uses integers. MADBench-2 preserves source IDs, including leading zeros.
+        source = "mvt" if items["subset"] == "matpes" else items["subset"]
+        if not re.fullmatch(rf"{re.escape(source)}-r[0-9]+", frame_id):
+            frame_id = int(frame_id)
     stress = None
     if "stress" in items:
         if pbc != (True, True, True) or cell is None:
@@ -212,6 +222,9 @@ def _parse(header: str, rows: list[str]) -> LabeledStructure:
         cell=cell,
         pbc=pbc,
         atomization_energy=float(items["atomization_energy"]),
+        atomization_energy_sp=(
+            float(items["atomization_energy_sp"]) if "atomization_energy_sp" in items else None
+        ),
         forces=values[:, 3:],
         frame_id=frame_id,
         stress=stress,
