@@ -9,6 +9,7 @@ import pytest
 from ase.mep import NEB as ASENEB
 from ase.optimize import FIRE as ASEFIRE
 
+import mlx_atomistic.neb as neb_module
 from mlx_atomistic.ase import EV_TO_KJ_PER_MOL, KJ_PER_MOL_TO_EV, MLXCalculator
 from mlx_atomistic.core import Cell
 from mlx_atomistic.md import LennardJonesPotential
@@ -18,6 +19,7 @@ from mlx_atomistic.neb import (
     _GlobalFireState,
     _idpp_energy_forces,
     _kabsch_align,
+    _minimum_image_np,
     _upwind_tangent,
     interpolate_neb_path,
     run_neb,
@@ -154,6 +156,56 @@ class PeriodicCosineBarrier:
         energy = mx.sum(e_x) + 0.5 * mx.sum(dy * dy + dz * dz)
         forces = mx.stack([f_x, -dy, -dz], axis=1)
         return energy, forces
+
+
+class PeriodicIonHop:
+    """One ion hopping between two inequivalent sites along a curved periodic valley.
+
+    With fractional coordinates ``s``, hop coordinate ``t = 4 pi (s[axis] - 0.9)`` and the
+    other two axes ``u`` and ``w``, the energy is ``-cos(2 t) + 0.8 cos(t)
+    + 10 (10 u - 5 - 0.5 sin(t))^2 + 10 (10 w - 5)^2``. It is stationary only on the valley
+    floor where ``sin(t) (4 cos(t) - 0.8) = 0``. The energies there hold for every cell shape:
+
+    - site A at ``t = 0``: ``E = -1 + 0.8 = -0.2``
+    - site B at ``t = pi``: ``E = -1 - 0.8 = -1.8``
+    - saddle at ``cos(t) = 0.2``: ``E = 1 - 2 * 0.04 + 0.16 = 1.08``
+    """
+
+    energy_a, energy_b, energy_saddle = -0.2, -1.8, 1.08
+
+    def __init__(self, matrix: np.ndarray, axis: int) -> None:
+        self.matrix, self.axis = matrix, axis
+        self.inverse = mx.array(np.linalg.inv(matrix), dtype=mx.float32)
+        # The hop crosses the cell face between site A at 0.9 and the saddle just above 1.0.
+        self.site_a = self._cartesian(0.9, 0.5)
+        self.site_b = self._cartesian(0.15, 0.5)
+        self.saddle = self._cartesian(
+            np.arccos(0.2) / (4.0 * np.pi) - 0.1, 0.5 + 0.05 * np.sqrt(0.96)
+        )
+
+    def _cartesian(self, hop: float, valley: float) -> np.ndarray:
+        fractional = np.full(3, 0.5)
+        fractional[self.axis], fractional[(self.axis + 1) % 3] = hop, valley
+        return fractional @ self.matrix
+
+    def _energy(self, positions):
+        fractional = (positions @ self.inverse)[0]
+        t = 4.0 * np.pi * (fractional[self.axis] - 0.9)
+        valley = 10.0 * fractional[(self.axis + 1) % 3] - 5.0 - 0.5 * mx.sin(t)
+        other = 10.0 * fractional[(self.axis + 2) % 3] - 5.0
+        well = 10.0 * (valley * valley + other * other)
+        return -mx.cos(2.0 * t) + 0.8 * mx.cos(t) + well
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        energy, grad = mx.value_and_grad(self._energy)(positions)
+        return energy, -grad
+
+
+class DownhillX:
+    """A slope ``0.5 x^2`` with harmonic y and z. It has a minimum and no saddle."""
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        return 0.5 * mx.sum(positions * positions), -positions
 
 
 class _NaNOnCallForceTerm:
@@ -502,6 +554,53 @@ def test_periodic_boundary_crossing_interpolation_and_neb():
     np.testing.assert_allclose(b_steps, expected_step, atol=1e-4)
 
 
+@pytest.mark.parametrize(
+    ("matrix", "axis"),
+    [
+        ([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], 0),
+        # Crossing the b face of this skewed cell also shifts x.
+        ([[10.0, 0.0, 0.0], [4.0, 9.0, 0.0], [-2.0, 3.0, 8.0]], 1),
+    ],
+    ids=["cubic", "skewed"],
+)
+def test_periodic_asymmetric_hop_matches_exact_barriers(matrix, axis):
+    matrix = np.array(matrix)
+    hop, cell = PeriodicIonHop(matrix, axis), Cell(matrix)
+    config = NEBConfig(climb_after_steps=5, force_tolerance=2e-4, max_steps=400)
+
+    def solve(start, end, config=config):
+        band = interpolate_neb_path(start[None], end[None], 7, cell=cell)
+        return run_neb(band, hop, cell=cell, config=config)
+
+    site_a, site_b = hop.site_a, hop.site_b
+    lattice = np.array([1.0, -1.0, 2.0]) @ matrix
+    for start, end, energy_start, energy_end in (
+        (site_a, site_b, hop.energy_a, hop.energy_b),
+        # Reversing the path swaps the barriers.
+        (site_b, site_a, hop.energy_b, hop.energy_a),
+        # Moving the whole path or one end by a lattice vector describes the same hop.
+        (site_a + lattice, site_b + lattice, hop.energy_a, hop.energy_b),
+        (site_a, site_b + lattice, hop.energy_a, hop.energy_b),
+    ):
+        result = solve(start, end)
+        assert result.converged and result.convergence_reason == "force_tolerance"
+        assert result.barrier_status == "resolved" and result.has_resolved_barrier
+        np.testing.assert_allclose(result.energies[[0, -1]], (energy_start, energy_end), atol=2e-6)
+        assert abs(result.saddle_energy - hop.energy_saddle) <= 2e-6
+        assert abs(result.forward_barrier - (hop.energy_saddle - energy_start)) <= 2e-6
+        assert abs(result.reverse_barrier - (hop.energy_saddle - energy_end)) <= 2e-6
+        offset = np.asarray(result.images[result.saddle_index])[0] - hop.saddle
+        np.testing.assert_allclose(_minimum_image_np(offset, cell), 0.0, atol=1e-4)
+
+    # Stopping early leaves a wrong barrier, so the result must not present it as physical.
+    short = NEBConfig(climb_after_steps=0, force_tolerance=2e-4, max_steps=3)
+    stopped = solve(site_a, site_b, short)
+    assert not stopped.converged and stopped.convergence_reason == "max_steps"
+    assert stopped.steps == 3 and stopped.max_neb_force > 2e-4
+    assert abs(stopped.saddle_energy - hop.energy_saddle) > 0.01
+    assert stopped.barrier_status == "not_converged" and not stopped.has_resolved_barrier
+
+
 def test_idpp_avoids_steric_clash_relative_to_linear():
     # Atom 3 swings around atom 0, passing 0.05 A from atom 0 under linear interpolation.
     reactant = np.array(
@@ -674,6 +773,105 @@ def test_climb_does_not_prematurely_converge_before_climb_after_steps():
     assert non_climb.converged
     assert non_climb.convergence_reason == "force_tolerance"
     assert non_climb.steps == 0
+
+
+@pytest.mark.parametrize("ends", [(2.0, 0.0), (0.0, 2.0), (-2.0, 1.5)])
+def test_paths_without_a_barrier_converge_and_say_so(ends):
+    # The climbing image used to run away past the higher endpoint and never converged.
+    start, end = (np.array([[x, 0.0, 0.0]], dtype=np.float32) for x in ends)
+    band = interpolate_neb_path(start, end, 7)
+    result = run_neb(band, DownhillX(), config=NEBConfig(force_tolerance=1e-3))
+    assert result.converged
+    np.testing.assert_allclose(np.asarray(result.images), np.asarray(band), atol=1e-3)
+    assert min(result.forward_barrier, result.reverse_barrier) < 0.0
+    assert result.barrier_status == "below_endpoints" and not result.has_resolved_barrier
+
+
+@pytest.mark.parametrize(
+    ("reactant", "n_images"),
+    [
+        (0.0, 7),
+        # A reactant that is not fully relaxed has a force pointing into the band.
+        (-0.006, 7),
+        # Here the first climb jumps over both the barrier and the reactant.
+        (0.0, 5),
+        (-0.006, 5),
+    ],
+)
+def test_climbing_finds_a_barrier_hidden_before_the_first_image(reactant, n_images):
+    # E = 6 x^2 - 40 x^3 / 3 has a minimum at 0 and its only maximum at x = 0.3, E = 0.18.
+    # The first image starts beyond it and below the reactant.
+    class HiddenBarrier:
+        def energy_forces(self, positions, cell=None, pairs=None):
+            x = positions[:, 0]
+            rest = positions[:, 1:]
+            energy = mx.sum(6.0 * x**2 - 40.0 * x**3 / 3.0) + 0.5 * mx.sum(rest * rest)
+            return energy, mx.concatenate([(40.0 * x**2 - 12.0 * x)[:, None], -rest], axis=1)
+
+    ends = np.array([[reactant, 0.0, 0.0]]), np.array([[3.0, 0.0, 0.0]])
+    band = interpolate_neb_path(*ends, n_images)
+    assert float(HiddenBarrier().energy_forces(band[1])[0]) < 0.0
+    for path, index in ((band, 1), (band[::-1], n_images - 2)):
+        result = run_neb(path, HiddenBarrier(), config=NEBConfig(force_tolerance=1e-3))
+        assert result.has_resolved_barrier and result.saddle_index == index
+        assert abs(result.saddle_energy - 0.18) <= 1e-5
+
+
+def test_barrier_status_separates_flat_and_unrefined_bands():
+    # Evenly spaced images without climbing converge on both sides of the saddle at E = 1.
+    band = interpolate_neb_path(np.array([[-1.0, 0.0, 0.0]]), np.array([[1.0, 0.0, 0.0]]), 4)
+    result = run_neb(band, DoubleWell1D(), config=NEBConfig(climb=False, force_tolerance=1e-3))
+    assert result.converged and result.saddle_energy == pytest.approx((8.0 / 9.0) ** 2, abs=1e-5)
+    assert result.barrier_status == "not_climbed" and not result.has_resolved_barrier
+
+    class RoundingNoise:
+        """A flat surface whose float32 energies differ in the last bit."""
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            bit = 0.0078125 * float(abs(float(positions[0, 0])) < 0.9)
+            return mx.array(1e5 + bit, dtype=mx.float32), mx.zeros_like(positions)
+
+    flat = run_neb(band, RoundingNoise(), config=NEBConfig(spring_constant=1e-6))
+    assert flat.converged and flat.forward_barrier > 0.0
+    assert flat.barrier_status == "below_endpoints"
+
+    class Trough:
+        """A valley floor along x with no barrier, ``E = 0.5 y^2``."""
+
+        def energy_forces(self, positions, cell=None, pairs=None):
+            y = positions[0, 1]
+            zero = mx.zeros_like(y)
+            return 0.5 * y * y, mx.stack([zero, -y, zero])[None]
+
+    # The middle image sits slightly up the wall. Its energy is only unconverged force.
+    band = np.array([[[-1.0, 0.0, 0.0]], [[0.0, 0.01, 0.0]], [[1.0, 0.0, 0.0]]], dtype=np.float32)
+    trough = run_neb(band, Trough(), config=NEBConfig(climb_after_steps=0))
+    assert trough.converged and 4e-5 < trough.forward_barrier < 6e-5
+    assert trough.barrier_status == "below_endpoints"
+
+
+def test_each_image_evaluation_reads_one_energy_and_one_force_array(monkeypatch):
+    reads = []
+
+    class CountingNumpy:
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def asarray(self, value, *args, **kwargs):
+            if isinstance(value, mx.array):
+                reads.append(value.shape)
+            return np.asarray(value, *args, **kwargs)
+
+    band = interpolate_neb_path(np.array([[-1.0, 0.2, 0.0]]), np.array([[1.0, 0.2, 0.0]]), 5)
+    monkeypatch.setattr(neb_module, "np", CountingNumpy())
+    counts = []
+    for steps in (2, 6):
+        reads.clear()
+        config = NEBConfig(climb_after_steps=0, force_tolerance=1e-12, max_steps=steps)
+        assert run_neb(band, DoubleWell1D(), config=config).steps == steps
+        counts.append((reads.count(()), reads.count((1, 3))))
+    # Four more steps of three interior images.
+    assert (counts[1][0] - counts[0][0], counts[1][1] - counts[0][1]) == (12, 12)
 
 
 def test_non_finite_force_term_never_reports_converged():
