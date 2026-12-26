@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import tracemalloc
 import weakref
 from dataclasses import replace
 
@@ -698,6 +699,27 @@ def test_cross_overlap_is_refused_before_any_array_exists(monkeypatch):
     with pytest.raises(MemoryError, match="insufficient headroom"):
         compute_cross_ao_overlap(basis, basis)
     assert requests == [state_tracking_mod._cross_overlap_bytes(basis, basis)]
+
+
+@pytest.mark.parametrize("target_ang", [0, 5])
+def test_cross_overlap_request_covers_the_scratch_of_one_large_shell_pair(target_ang, monkeypatch):
+    # A single pair fills its bucket, so arrays that outlive the pair loop cannot hide.
+    ref, target = _basis((0, 64, 1)), _basis((target_ang, 64, 1))
+    ref, target = (
+        replace(basis, shells=(replace(basis.shells[0], exponents=np.geomspace(0.1, 20.0, 64)),))
+        for basis in (ref, target)
+    )
+    requests = []
+    monkeypatch.setattr(
+        state_tracking_mod._admission, "admit", lambda **request: requests.append(request)
+    )
+    tracemalloc.start()
+    try:
+        compute_cross_ao_overlap(ref, target)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak <= requests[0]["additional_bytes"]
 
 
 @pytest.mark.parametrize(

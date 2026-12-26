@@ -462,18 +462,22 @@ def test_projection_is_admitted_once_before_either_field(
         projected = real_project(amplitudes, **arrays)
         copies = sum(array.nbytes for array in arrays.values() if not array.flags.c_contiguous)
         (n_ao, n_virt), n_new = arrays["c_vir_ref"].shape, arrays["c_vir_target"].shape[1]
-        half_map, half_rows = 8 * n_new * n_ao, amplitudes.nbytes
+        n_occ = arrays["c_occ_ref"].shape[1]
         # The second direction still holds the selected and projected rows of the first.
         earlier = rows[-1] if len(rows) % 2 else 0
         rows.append(amplitudes.nbytes + projected.nbytes)
-        peak = max(half_map, half_rows + projected.nbytes)
-        held.append(earlier + amplitudes.nbytes + copies + 8 * n_virt * n_new + peak)
+        # The half-transformed occupied map is gone before the virtual map exists.
+        virtual_stage = 8 * n_virt * n_new + max(8 * n_new * n_ao, rows[-1])
+        peak = 8 * n_occ**2 + max(8 * n_occ * n_ao, virtual_stage)
+        held.append(earlier + amplitudes.nbytes + copies + peak)
         return projected
 
     monkeypatch.setattr(ec_mod._admission, "admit", _admit)
     monkeypatch.setattr(ec_mod, "project_cis_amplitudes_across_geometries", _project)
-    # Projected rows set the peak for the doublet, and the half-transformed map for He.
-    for inputs in (doublet, doublet[2:] + doublet[:2], [res4, b4, res2, b2]):
+    # The peak comes from the projected rows, from the half-transformed occupied map in
+    # the minimal basis pair, or from the half-transformed virtual map for He.
+    small = doublet[2:]
+    for inputs in (doublet, small + doublet[:2], small * 2, [res4, b4, res2, b2]):
         requests.clear()
         held.clear()
         compare_pbe0_tda_embedding_bases(*inputs)  # type: ignore[arg-type]

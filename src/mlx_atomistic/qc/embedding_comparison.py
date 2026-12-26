@@ -1249,12 +1249,16 @@ def _projection_bytes(
 
     (ao_a, ao_b), (virt_a, virt_b) = n_ao, n_virt
     rows = rank * n_occ * (virt_a + virt_b)
-    # Each direction copies the orbital slices, builds a half-transformed virtual
-    # map and then forms half-projected and projected rows.
-    shared = ao_a * (n_occ + virt_a) + ao_b * (n_occ + virt_b) + n_occ**2 + virt_a * virt_b
-    forward = max(virt_b * ao_a, rows)
+    virt_map = virt_a * virt_b
+    # Each direction copies the orbital slices. It builds the occupied map, then the
+    # virtual map, each through a half-transformed product, and then projects the rows.
+    # Checking the projected rows for finite values adds one byte per value.
+    projecting = rows + rows // 8
+    shared = ao_a * (n_occ + virt_a) + ao_b * (n_occ + virt_b) + n_occ**2
+    forward = max(n_occ * ao_a, virt_map + max(virt_b * ao_a, projecting))
     # The reverse direction also copies the transposed overlap and keeps the forward rows.
-    reverse = ao_a * ao_b + rank * n_occ * virt_b + max(virt_a * ao_b, rows)
+    reverse = max(n_occ * ao_b, virt_map + max(virt_a * ao_b, projecting))
+    reverse += ao_a * ao_b + rank * n_occ * virt_b
     return 8 * (rows + max(shared + max(forward, reverse), rows + rank * n_roots))
 
 

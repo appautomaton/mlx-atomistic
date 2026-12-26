@@ -199,11 +199,52 @@ def _cross_overlap_bytes(basis_ref: BasisSet, basis_target: BasisSet) -> int:
         cart = powers * (l_a + 2) * (l_b + 2) // 4
         # Each primitive pair keeps 8 values and three t = 0 slices. The last full
         # Hermite table is gone before the products and contracted blocks exist.
+        # Flattening one shell pair takes up to 7 values per primitive pair, but it
+        # ends before the slices and tables, which need at least 9.
         tables = prims * (powers * (l_a + l_b + 1) + 5)
         blocks = 1 + basis_ref.spherical * ((l_a >= 2) + (l_b >= 2))
         products = prims * (cart + 4) + shells * cart * blocks
         largest = max(largest, shells + prims * (8 + 3 * powers) + max(tables, products))
     return 8 * (basis_ref.n_ao * basis_target.n_ao + largest)
+
+
+def _cross_primitive_pairs(
+    subs_a: list[_ContractedSubShell], subs_b: list[_ContractedSubShell]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Flatten one angular bucket. The scratch of a shell pair ends with this call."""
+
+    n_prim = sum(sa.exponents.size for sa in subs_a) * sum(sb.exponents.size for sb in subs_b)
+    starts = np.empty(len(subs_a) * len(subs_b), dtype=np.intp)
+    p_all, ck_all = np.empty(n_prim), np.empty(n_prim)
+    pa_all, pb_all = np.empty((n_prim, 3)), np.empty((n_prim, 3))
+    cursor = 0
+
+    for k_sp, (sa, sb) in enumerate(itertools.product(subs_a, subs_b)):
+        alpha = sa.exponents[:, None]
+        beta = sb.exponents[None, :]
+        starts[k_sp] = cursor
+        block = slice(cursor, cursor + sa.exponents.size * sb.exponents.size)
+        cursor = block.stop
+        p, pa, pb = p_all[block], pa_all[block], pb_all[block]
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            p[:] = (alpha + beta).ravel()
+        if not np.all(np.isfinite(p)) or bool(np.any(p <= 0.0)):
+            msg = "combined primitive exponents overflowed to non-finite values"
+            raise ValueError(msg)
+        alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()
+        beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
+        ab = sa.center - sb.center
+        r_norm = math.hypot(float(ab[0]), float(ab[1]), float(ab[2]))
+        k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)[1]
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            ck_all[block] = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel() * k_ab
+            # Build the product center P in place, then store P - A and P - B.
+            np.multiply((alpha_f / p)[:, None], sa.center, out=pa)
+            np.multiply((beta_f / p)[:, None], sb.center, out=pb)
+            pa += pb
+        np.subtract(pa, sb.center, out=pb)
+        pa -= sa.center
+    return starts, p_all, ck_all, pa_all, pb_all
 
 
 def _fill_cross_overlap_bucket(
@@ -214,38 +255,7 @@ def _fill_cross_overlap_bucket(
     """Fill the blocks of one angular pair. All primitive arrays end with this call."""
 
     l_a, l_b = subs_a[0].ang, subs_b[0].ang
-    n_prim = sum(sa.exponents.size for sa in subs_a) * sum(sb.exponents.size for sb in subs_b)
-    starts = np.empty(len(subs_a) * len(subs_b), dtype=np.intp)
-    p_all, ck_all = np.empty(n_prim), np.empty(n_prim)
-    pa_all, pb_all = np.empty((n_prim, 3)), np.empty((n_prim, 3))
-    cursor = 0
-
-    for k_sp, (sa, sb) in enumerate(itertools.product(subs_a, subs_b)):
-        alpha = sa.exponents[:, None]
-        beta = sb.exponents[None, :]
-        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-            p = (alpha + beta).ravel()
-        if not np.all(np.isfinite(p)) or bool(np.any(p <= 0.0)):
-            msg = "combined primitive exponents overflowed to non-finite values"
-            raise ValueError(msg)
-        alpha_f = np.broadcast_to(alpha, (sa.exponents.size, sb.exponents.size)).ravel()
-        beta_f = np.broadcast_to(beta, (sa.exponents.size, sb.exponents.size)).ravel()
-        ab = sa.center - sb.center
-        r_norm = math.hypot(float(ab[0]), float(ab[1]), float(ab[2]))
-        _, k_ab = _gaussian_pair_decay(alpha_f, beta_f, p, r_norm)
-        starts[k_sp] = cursor
-        block = slice(cursor, cursor + p.size)
-        cursor = block.stop
-        p_all[block] = p
-        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-            ck_all[block] = (sa.eff_coeffs[:, None] * sb.eff_coeffs[None, :]).ravel() * k_ab
-            p_pos = (
-                (alpha_f / p)[:, None] * sa.center[None, :]
-                + (beta_f / p)[:, None] * sb.center[None, :]
-            )
-        pa_all[block] = p_pos - sa.center[None, :]
-        pb_all[block] = p_pos - sb.center[None, :]
-
+    starts, p_all, ck_all, pa_all, pb_all = _cross_primitive_pairs(subs_a, subs_b)
     with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
         # Copy the t = 0 slice so that each full Hermite table is released at once.
         ex, ey, ez = (
@@ -256,7 +266,7 @@ def _fill_cross_overlap_bucket(
 
         exps_a = cart_exponents(l_a)
         exps_b = cart_exponents(l_b)
-        s_prim = np.empty((n_prim, len(exps_a), len(exps_b)), dtype=np.float64)
+        s_prim = np.empty((p_all.size, len(exps_a), len(exps_b)), dtype=np.float64)
         for ia, (ax, ay, az) in enumerate(exps_a):
             for ib, (bx, by, bz) in enumerate(exps_b):
                 s_prim[:, ia, ib] = pref * ex[ax, bx] * ey[ay, by] * ez[az, bz]
