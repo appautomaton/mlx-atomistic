@@ -13,6 +13,7 @@ import mlx.core as mx
 import numpy as np
 import scipy.linalg
 
+from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ks_identity import KSModel
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc._validation import compute_basis_fingerprint, validate_scf_integrals_pair
@@ -226,11 +227,8 @@ def resolve_tddft_backend(backend: TDDFTBackend) -> TDDFTBackend:
 def _metal_cache_guard(limit_bytes: int = _METAL_CACHE_LIMIT_BYTES) -> Iterator[None]:
     """Bound the MLX Metal buffer cache during GPU work and restore it on exit."""
 
-    prev_cache = mx.set_cache_limit(limit_bytes)
-    try:
+    with bounded_qc_cache(limit_bytes):
         yield
-    finally:
-        mx.set_cache_limit(prev_cache)
 
 
 @dataclass(frozen=True)

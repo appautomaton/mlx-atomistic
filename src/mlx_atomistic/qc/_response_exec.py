@@ -10,6 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._mp2_metal import _fp32_padded_extent, _supports_mpp_fp32
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 
@@ -895,7 +896,8 @@ class RIMetalFP32ResponseExecutor:
         self._gemm_nt: Callable[[mx.array, mx.array], mx.array] = _gpu_gemm_fp32_nt
 
         cache_cap = min(_DEFAULT_METAL_CACHE_CAP_BYTES, max(0, budget - planned_active))
-        self._prev_cache_limit: int | None = mx.set_cache_limit(cache_cap)
+        self._cache_scope = bounded_qc_cache(cache_cap)
+        self._cache_scope.__enter__()
 
     @property
     def is_closed(self) -> bool:
@@ -937,8 +939,6 @@ class RIMetalFP32ResponseExecutor:
 
         if self._closed:
             return
-        prev_limit = self._prev_cache_limit
-        self._prev_cache_limit = None
         try:
             self._closed = True
             self._b_scf = None
@@ -950,8 +950,7 @@ class RIMetalFP32ResponseExecutor:
             self._slab_f32_host = None
             self._owned_persistent_bytes = 0
         finally:
-            if prev_limit is not None:
-                mx.set_cache_limit(prev_limit)
+            self._cache_scope.__exit__(None, None, None)
 
     def __enter__(self) -> RIMetalFP32ResponseExecutor:
         if self._closed:

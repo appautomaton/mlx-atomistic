@@ -20,6 +20,7 @@ import numpy as np
 import scipy.linalg
 import scipy.special
 
+from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn, _gpu_gemm_fp32_nt
 from mlx_atomistic.qc.embedding import PointChargeField
 from mlx_atomistic.qc.embedding_selection import EmbeddingShell
@@ -826,32 +827,28 @@ def compute_periodic_ewald_potential(
     g_vecs, g2 = _enumerate_half_recip_vectors(cell, inv_cell, g_cut_val)
 
     if backend_val == "mlx_fp32":
-        prev_cache = mx.set_cache_limit(_EWALD_METAL_CACHE_LIMIT_BYTES)
-        try:
-            with mx.stream(mx.gpu):
-                phi_real, e_real = _ewald_real_mlx_fp32(
-                    cell,
-                    inv_cell,
-                    mm_pos,
-                    mm_q,
-                    probes,
-                    shifts,
-                    alpha=alpha_val,
-                    r_cut=r_cut_val,
-                )
-                phi_recip, e_recip = _ewald_recip_mlx_fp32(
-                    cell,
-                    inv_cell,
-                    volume,
-                    mm_pos,
-                    mm_q,
-                    probes,
-                    g_vecs,
-                    g2,
-                    alpha=alpha_val,
-                )
-        finally:
-            mx.set_cache_limit(prev_cache)
+        with bounded_qc_cache(_EWALD_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
+            phi_real, e_real = _ewald_real_mlx_fp32(
+                cell,
+                inv_cell,
+                mm_pos,
+                mm_q,
+                probes,
+                shifts,
+                alpha=alpha_val,
+                r_cut=r_cut_val,
+            )
+            phi_recip, e_recip = _ewald_recip_mlx_fp32(
+                cell,
+                inv_cell,
+                volume,
+                mm_pos,
+                mm_q,
+                probes,
+                g_vecs,
+                g2,
+                alpha=alpha_val,
+            )
     else:
         phi_real, e_real = _ewald_real_cpu(
             cell,

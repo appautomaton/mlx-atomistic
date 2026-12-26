@@ -15,6 +15,7 @@ import numpy as np
 import scipy.sparse.linalg
 
 from mlx_atomistic.core import Cell, as_mx_array
+from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._eri_metal import apply_eri_3c_schwarz_mask
 from mlx_atomistic.qc._grad_metal import (
     _AUTO_MIN_FLOP_PROXY,
@@ -364,11 +365,8 @@ def resolve_tda_grid_backend(
 def _metal_cache_guard(limit_bytes: int = _METAL_CACHE_LIMIT_BYTES) -> Iterator[None]:
     """Bound the MLX Metal buffer cache during GPU contractions and restore it on exit."""
 
-    prev_cache = mx.set_cache_limit(limit_bytes)
-    try:
+    with bounded_qc_cache(limit_bytes):
         yield
-    finally:
-        mx.set_cache_limit(prev_cache)
 
 
 @dataclass(frozen=True)

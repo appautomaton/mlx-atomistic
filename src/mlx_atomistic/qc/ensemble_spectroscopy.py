@@ -10,7 +10,7 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
-from mlx_atomistic.qc._backend import bounded_qc_allocator
+from mlx_atomistic.qc._backend import bounded_qc_allocator, bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.photophysics import (
     _SIGMA_CM2_TO_EPSILON_M_INV_CM_INV,
@@ -1555,40 +1555,35 @@ def _evaluate_spectrum_mlx_fp32(
         inv_width = 1.0 / gamma
         host_prefactor = scale * f_scale / (math.pi * gamma)
 
-    with bounded_qc_allocator():
-        prev_cache = mx.set_cache_limit(cache_cap)
-        try:
-            with mx.stream(mx.gpu):
-                e_grid_gpu = mx.array(e_grid_f32, dtype=mx.float32)
-                e_sticks_gpu = mx.array(e_sticks_f32, dtype=mx.float32)
-                f_sticks_gpu = mx.array(f_scaled, dtype=mx.float32)
-                inv_w_gpu = mx.array(inv_width, dtype=mx.float32)
-                neg_half_gpu = mx.array(-0.5, dtype=mx.float32)
-                one_gpu = mx.array(1.0, dtype=mx.float32)
-                clip_lim_gpu = mx.array(20.0, dtype=mx.float32)
-                neg_clip_lim_gpu = mx.array(-20.0, dtype=mx.float32)
+    with bounded_qc_allocator(), bounded_qc_cache(cache_cap), mx.stream(mx.gpu):
+        e_grid_gpu = mx.array(e_grid_f32, dtype=mx.float32)
+        e_sticks_gpu = mx.array(e_sticks_f32, dtype=mx.float32)
+        f_sticks_gpu = mx.array(f_scaled, dtype=mx.float32)
+        inv_w_gpu = mx.array(inv_width, dtype=mx.float32)
+        neg_half_gpu = mx.array(-0.5, dtype=mx.float32)
+        one_gpu = mx.array(1.0, dtype=mx.float32)
+        clip_lim_gpu = mx.array(20.0, dtype=mx.float32)
+        neg_clip_lim_gpu = mx.array(-20.0, dtype=mx.float32)
 
-                for m0 in range(0, n_grid, m_chunk):
-                    m1 = min(n_grid, m0 + m_chunk)
-                    e_m_gpu = e_grid_gpu[m0:m1]
-                    for s0 in range(0, n_sticks, k_chunk):
-                        s1 = min(n_sticks, s0 + k_chunk)
-                        delta = e_m_gpu[:, None] - e_sticks_gpu[None, s0:s1]
-                        scaled = delta * inv_w_gpu
-                        if lineshape == "gaussian":
-                            scaled = mx.minimum(
-                                mx.maximum(scaled, neg_clip_lim_gpu), clip_lim_gpu
-                            )
-                            profile = mx.exp(neg_half_gpu * (scaled * scaled))
-                        else:
-                            profile = one_gpu / (scaled * scaled + one_gpu)
-                        partial_gpu = _gpu_gemm_fp32_nn(profile, f_sticks_gpu[s0:s1])
-                        mx.eval(partial_gpu)
-                        acc_f64[m0:m1] += np.asarray(partial_gpu, dtype=np.float64)[:, 0]
-                        del partial_gpu, profile, delta, scaled
-                        n_chunks += 1
-        finally:
-            mx.set_cache_limit(prev_cache)
+        for m0 in range(0, n_grid, m_chunk):
+            m1 = min(n_grid, m0 + m_chunk)
+            e_m_gpu = e_grid_gpu[m0:m1]
+            for s0 in range(0, n_sticks, k_chunk):
+                s1 = min(n_sticks, s0 + k_chunk)
+                delta = e_m_gpu[:, None] - e_sticks_gpu[None, s0:s1]
+                scaled = delta * inv_w_gpu
+                if lineshape == "gaussian":
+                    scaled = mx.minimum(
+                        mx.maximum(scaled, neg_clip_lim_gpu), clip_lim_gpu
+                    )
+                    profile = mx.exp(neg_half_gpu * (scaled * scaled))
+                else:
+                    profile = one_gpu / (scaled * scaled + one_gpu)
+                partial_gpu = _gpu_gemm_fp32_nn(profile, f_sticks_gpu[s0:s1])
+                mx.eval(partial_gpu)
+                acc_f64[m0:m1] += np.asarray(partial_gpu, dtype=np.float64)[:, 0]
+                del partial_gpu, profile, delta, scaled
+                n_chunks += 1
 
     return np.ascontiguousarray(host_prefactor * acc_f64, dtype=np.float64), n_chunks
 

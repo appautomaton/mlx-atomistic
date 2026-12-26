@@ -1203,7 +1203,7 @@ def test_gpu_blocks_use_only_fp32_gemm_helpers():
 def test_metal_cache_guard_restores_limit_after_exception(monkeypatch):
     """Verify the cache limit is restored when guarded Metal work raises."""
 
-    limits = [123]
+    limits = [789]
 
     def set_cache_limit(limit):
         limits.append(limit)
@@ -1213,7 +1213,7 @@ def test_metal_cache_guard_restores_limit_after_exception(monkeypatch):
     with pytest.raises(RuntimeError, match="boom"), mol_tda_grad._metal_cache_guard(456):
         assert limits[-1] == 456
         raise RuntimeError("boom")
-    assert limits == [123, 456, 123]
+    assert limits == [789, 456, 789]
 
 
 def test_validation_guards_degeneracy_and_immutability(h2o_sto3g_fd_bundles):

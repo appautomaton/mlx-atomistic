@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 import scipy.special
 
+from mlx_atomistic.qc._backend import bounded_qc_cache
 from mlx_atomistic.qc._ump2_metal import _gpu_gemm_fp32_nn
 from mlx_atomistic.qc.basis import BasisSet
 from mlx_atomistic.qc.mol_grids import (
@@ -1478,43 +1479,35 @@ def build_vxc_matrix(
     v_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
 
     if resolved_gb == "mlx_fp32":
-        prev_cache = mx.set_cache_limit(_GRID_METAL_CACHE_LIMIT_BYTES)
-        try:
-            with mx.stream(mx.gpu):
-                d_gpu = mx.array(np.ascontiguousarray(d_sym, dtype=np.float32), dtype=mx.float32)
-                for w_blk, ao_raw in cache.iter_batches():
-                    ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
-                    rho, grad, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
-                        ao_blk,
-                        d_gpu,
-                        is_gga=spec.is_gga,
-                    )
-                    n_elec += float(np.dot(w_blk, rho))
-                    if not has_xc:
-                        continue
-                    sigma = (
-                        np.sum(grad * grad, axis=1)
-                        if (spec.is_gga and grad is not None)
-                        else None
-                    )
-                    xc = eval_xc_rks(spec, rho, sigma=sigma, density_floor=density_floor)
-                    e_xc += float(np.dot(w_blk, xc.exc))
-                    grad_coeff = (
-                        (2.0 * w_blk * xc.v_sigma)[:, None] * grad
-                        if (spec.is_gga and grad is not None)
-                        else None
-                    )
-                    v_acc += _chunk_contract_ao_metal_fp32(
-                        chi_gpu,
-                        dchi_gpu,
-                        w_blk,
-                        xc.v_rho,
-                        grad_coeff,
-                        is_gga=spec.is_gga,
-                    )
-                del d_gpu
-        finally:
-            mx.set_cache_limit(prev_cache)
+        with bounded_qc_cache(_GRID_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
+            d_gpu = mx.array(np.ascontiguousarray(d_sym, dtype=np.float32), dtype=mx.float32)
+            for w_blk, ao_raw in cache.iter_batches():
+                ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
+                rho, grad, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
+                    ao_blk,
+                    d_gpu,
+                    is_gga=spec.is_gga,
+                )
+                n_elec += float(np.dot(w_blk, rho))
+                if not has_xc:
+                    continue
+                sigma = np.sum(grad * grad, axis=1) if (spec.is_gga and grad is not None) else None
+                xc = eval_xc_rks(spec, rho, sigma=sigma, density_floor=density_floor)
+                e_xc += float(np.dot(w_blk, xc.exc))
+                grad_coeff = (
+                    (2.0 * w_blk * xc.v_sigma)[:, None] * grad
+                    if (spec.is_gga and grad is not None)
+                    else None
+                )
+                v_acc += _chunk_contract_ao_metal_fp32(
+                    chi_gpu,
+                    dchi_gpu,
+                    w_blk,
+                    xc.v_rho,
+                    grad_coeff,
+                    is_gga=spec.is_gga,
+                )
+            del d_gpu
     else:
         for w_blk, ao_raw in cache.iter_batches():
             ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
@@ -1614,96 +1607,90 @@ def build_vxc_matrix_uks(
     vb_acc = np.zeros((n_ao, n_ao), dtype=np.float64)
 
     if resolved_gb == "mlx_fp32":
-        prev_cache = mx.set_cache_limit(_GRID_METAL_CACHE_LIMIT_BYTES)
-        try:
-            with mx.stream(mx.gpu):
-                pa_gpu = mx.array(np.ascontiguousarray(pa_sym, dtype=np.float32), dtype=mx.float32)
-                pb_gpu = mx.array(np.ascontiguousarray(pb_sym, dtype=np.float32), dtype=mx.float32)
-                for w_blk, ao_raw in cache.iter_batches():
-                    ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
-                    rho_a, grad_a, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
-                        ao_blk,
-                        pa_gpu,
-                        is_gga=spec.is_gga,
+        with bounded_qc_cache(_GRID_METAL_CACHE_LIMIT_BYTES), mx.stream(mx.gpu):
+            pa_gpu = mx.array(np.ascontiguousarray(pa_sym, dtype=np.float32), dtype=mx.float32)
+            pb_gpu = mx.array(np.ascontiguousarray(pb_sym, dtype=np.float32), dtype=mx.float32)
+            for w_blk, ao_raw in cache.iter_batches():
+                ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
+                rho_a, grad_a, chi_gpu, dchi_gpu = _chunk_density_and_grad_metal_fp32(
+                    ao_blk,
+                    pa_gpu,
+                    is_gga=spec.is_gga,
+                )
+                fb_gpu = _gpu_gemm_fp32_nn(chi_gpu, pb_gpu)
+                rho_b_gpu = mx.sum(fb_gpu * chi_gpu, axis=1)
+                if spec.is_gga:
+                    assert dchi_gpu is not None
+                    gb_gpu = mx.stack(
+                        [
+                            2.0 * mx.sum(fb_gpu * dchi_gpu[0], axis=1),
+                            2.0 * mx.sum(fb_gpu * dchi_gpu[1], axis=1),
+                            2.0 * mx.sum(fb_gpu * dchi_gpu[2], axis=1),
+                        ],
+                        axis=1,
                     )
-                    fb_gpu = _gpu_gemm_fp32_nn(chi_gpu, pb_gpu)
-                    rho_b_gpu = mx.sum(fb_gpu * chi_gpu, axis=1)
-                    if spec.is_gga:
-                        assert dchi_gpu is not None
-                        gb_gpu = mx.stack(
-                            [
-                                2.0 * mx.sum(fb_gpu * dchi_gpu[0], axis=1),
-                                2.0 * mx.sum(fb_gpu * dchi_gpu[1], axis=1),
-                                2.0 * mx.sum(fb_gpu * dchi_gpu[2], axis=1),
-                            ],
-                            axis=1,
-                        )
-                        mx.eval(rho_b_gpu, gb_gpu)
-                        rho_b = np.asarray(rho_b_gpu, dtype=np.float64)
-                        grad_b: np.ndarray | None = np.asarray(gb_gpu, dtype=np.float64)
-                    else:
-                        mx.eval(rho_b_gpu)
-                        rho_b = np.asarray(rho_b_gpu, dtype=np.float64)
-                        grad_b = None
+                    mx.eval(rho_b_gpu, gb_gpu)
+                    rho_b = np.asarray(rho_b_gpu, dtype=np.float64)
+                    grad_b: np.ndarray | None = np.asarray(gb_gpu, dtype=np.float64)
+                else:
+                    mx.eval(rho_b_gpu)
+                    rho_b = np.asarray(rho_b_gpu, dtype=np.float64)
+                    grad_b = None
 
-                    n_elec += float(np.dot(w_blk, rho_a + rho_b))
-                    if not has_xc:
-                        continue
-                    if spec.is_gga:
-                        assert grad_a is not None and grad_b is not None
-                        s_aa: np.ndarray | None = np.sum(grad_a * grad_a, axis=1)
-                        s_ab: np.ndarray | None = np.sum(grad_a * grad_b, axis=1)
-                        s_bb: np.ndarray | None = np.sum(grad_b * grad_b, axis=1)
-                    else:
-                        s_aa = None
-                        s_ab = None
-                        s_bb = None
-                    xc = eval_xc_uks(
-                        spec,
-                        rho_a,
-                        rho_b,
-                        sigma_aa=s_aa,
-                        sigma_ab=s_ab,
-                        sigma_bb=s_bb,
-                        density_floor=density_floor,
+                n_elec += float(np.dot(w_blk, rho_a + rho_b))
+                if not has_xc:
+                    continue
+                if spec.is_gga:
+                    assert grad_a is not None and grad_b is not None
+                    s_aa: np.ndarray | None = np.sum(grad_a * grad_a, axis=1)
+                    s_ab: np.ndarray | None = np.sum(grad_a * grad_b, axis=1)
+                    s_bb: np.ndarray | None = np.sum(grad_b * grad_b, axis=1)
+                else:
+                    s_aa = None
+                    s_ab = None
+                    s_bb = None
+                xc = eval_xc_uks(
+                    spec,
+                    rho_a,
+                    rho_b,
+                    sigma_aa=s_aa,
+                    sigma_ab=s_ab,
+                    sigma_bb=s_bb,
+                    density_floor=density_floor,
+                )
+                e_xc += float(np.dot(w_blk, xc.exc))
+                if spec.is_gga:
+                    assert grad_a is not None and grad_b is not None
+                    coeff_a: np.ndarray | None = w_blk[:, None] * (
+                        (2.0 * xc.v_sigma_aa)[:, None] * grad_a + xc.v_sigma_ab[:, None] * grad_b
                     )
-                    e_xc += float(np.dot(w_blk, xc.exc))
-                    if spec.is_gga:
-                        assert grad_a is not None and grad_b is not None
-                        coeff_a: np.ndarray | None = w_blk[:, None] * (
-                            (2.0 * xc.v_sigma_aa)[:, None] * grad_a
-                            + xc.v_sigma_ab[:, None] * grad_b
-                        )
-                        coeff_b: np.ndarray | None = w_blk[:, None] * (
-                            (2.0 * xc.v_sigma_bb)[:, None] * grad_b
-                            + xc.v_sigma_ab[:, None] * grad_a
-                        )
-                    else:
-                        coeff_a = None
-                        coeff_b = None
-                    chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
-                    va_acc += _chunk_contract_ao_metal_fp32(
-                        chi_gpu,
-                        dchi_gpu,
-                        w_blk,
-                        xc.v_rho_a,
-                        coeff_a,
-                        is_gga=spec.is_gga,
-                        chi_t_gpu=chi_t_gpu,
+                    coeff_b: np.ndarray | None = w_blk[:, None] * (
+                        (2.0 * xc.v_sigma_bb)[:, None] * grad_b + xc.v_sigma_ab[:, None] * grad_a
                     )
-                    vb_acc += _chunk_contract_ao_metal_fp32(
-                        chi_gpu,
-                        dchi_gpu,
-                        w_blk,
-                        xc.v_rho_b,
-                        coeff_b,
-                        is_gga=spec.is_gga,
-                        chi_t_gpu=chi_t_gpu,
-                    )
-                    del chi_t_gpu
-                del pa_gpu, pb_gpu
-        finally:
-            mx.set_cache_limit(prev_cache)
+                else:
+                    coeff_a = None
+                    coeff_b = None
+                chi_t_gpu = mx.contiguous(mx.transpose(chi_gpu))
+                va_acc += _chunk_contract_ao_metal_fp32(
+                    chi_gpu,
+                    dchi_gpu,
+                    w_blk,
+                    xc.v_rho_a,
+                    coeff_a,
+                    is_gga=spec.is_gga,
+                    chi_t_gpu=chi_t_gpu,
+                )
+                vb_acc += _chunk_contract_ao_metal_fp32(
+                    chi_gpu,
+                    dchi_gpu,
+                    w_blk,
+                    xc.v_rho_b,
+                    coeff_b,
+                    is_gga=spec.is_gga,
+                    chi_t_gpu=chi_t_gpu,
+                )
+                del chi_t_gpu
+            del pa_gpu, pb_gpu
     else:
         for w_blk, ao_raw in cache.iter_batches():
             ao_blk = ao_raw[0] if (not spec.is_gga and use_ao_deriv == 1) else ao_raw
