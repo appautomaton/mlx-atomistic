@@ -249,8 +249,13 @@ def _energy_forces_from_terms(
     cell: Cell | None,
     pairs: object | None,
     virtual_sites: VirtualSiteManager | None = None,
+    position_dtype: mx.Dtype | None = None,
 ) -> tuple[mx.array, mx.array]:
-    real_positions = as_mx_array(positions)
+    real_positions = (
+        as_mx_array(positions)
+        if position_dtype is None
+        else as_mx_array(positions, dtype=position_dtype)
+    )
     eval_positions = _virtual_site_evaluation_positions(
         real_positions,
         virtual_sites,

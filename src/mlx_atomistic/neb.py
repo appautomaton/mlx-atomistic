@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Literal
 
@@ -309,10 +309,36 @@ def _kabsch_align(mobile: np.ndarray, reference: np.ndarray) -> np.ndarray:
 def _minimum_image_np(displacement: np.ndarray, cell: Cell | None) -> np.ndarray:
     if cell is None:
         return displacement
-    mic_mx = np.asarray(cell.minimum_image(as_mx_array(displacement)), dtype=np.float64)
+    disp = np.asarray(displacement, dtype=np.float64)
     matrix = np.asarray(cell.matrix, dtype=np.float64)
-    image_shifts = np.round((displacement - mic_mx) @ np.linalg.inv(matrix))
-    return displacement - image_shifts @ matrix
+    if cell.is_orthorhombic:
+        lengths = (
+            np.asarray(cell._lengths, dtype=np.float64)
+            if cell._lengths is not None
+            else np.diag(matrix)
+        )
+        return disp - np.round(disp / lengths) @ matrix
+    inv_matrix = np.linalg.inv(matrix)
+    base_shifts = np.round(disp @ inv_matrix)
+    reduced = disp - base_shifts @ matrix
+    mic_mx = np.asarray(cell.minimum_image(as_mx_array(reduced)), dtype=np.float64)
+    extra_shifts = np.round((reduced - mic_mx) @ inv_matrix)
+    return disp - (base_shifts + extra_shifts) @ matrix
+
+
+def _make_host_wrapper_f64(cell: Cell) -> Callable[[np.ndarray], np.ndarray]:
+    """Build a float64 host lattice wrapper from ``cell`` once per NEB call."""
+
+    matrix = np.asarray(cell.matrix, dtype=np.float64)
+    if cell.is_orthorhombic:
+        lengths = (
+            np.asarray(cell._lengths, dtype=np.float64)
+            if cell._lengths is not None
+            else np.diag(matrix)
+        )
+        return lambda coords: coords - np.floor(coords / lengths) @ matrix
+    inv_matrix = np.linalg.inv(matrix)
+    return lambda coords: coords - np.floor(coords @ inv_matrix) @ matrix
 
 
 def _unwrap_band(initial_images: mx.array, cell: Cell | None) -> np.ndarray:
@@ -333,15 +359,23 @@ def _evaluate_image(
     cell: Cell | None,
     neighbor_manager: NeighborListManager | None,
     dtype: mx.Dtype,
+    host_wrap: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> tuple[mx.array, np.floating, np.ndarray]:
     """Return wrapped positions, the energy in its own precision, and float64 forces."""
 
-    eval_pos = as_mx_array(unwrapped, dtype=dtype)
-    if cell is not None:
-        eval_pos = cell.wrap(eval_pos)
+    if dtype == mx.float64 and cell is not None and host_wrap is None:
+        host_wrap = _make_host_wrapper_f64(cell)
+    if host_wrap is not None:
+        eval_pos = as_mx_array(host_wrap(unwrapped), dtype=dtype)
+    else:
+        eval_pos = as_mx_array(unwrapped, dtype=dtype)
+        if cell is not None:
+            eval_pos = cell.wrap(eval_pos)
     neighbor_list = neighbor_manager.update(eval_pos) if neighbor_manager is not None else None
     pairs = None if neighbor_list is None else neighbor_list.interactions
-    energy_mx, forces_mx = _energy_forces_from_terms(eval_pos, terms, cell=cell, pairs=pairs)
+    energy_mx, forces_mx = _energy_forces_from_terms(
+        eval_pos, terms, cell=cell, pairs=pairs, position_dtype=dtype
+    )
     mx.eval(energy_mx, forces_mx)
     return eval_pos, np.asarray(energy_mx).reshape(())[()], np.asarray(forces_mx, dtype=np.float64)
 
@@ -698,7 +732,9 @@ def run_neb(
             ``(n_images, n_atoms, 3)`` with ``n_images >= 3``. Endpoints
             ``initial_images[0]`` and ``initial_images[-1]`` remain fixed. With
             a ``cell``, adjacent images are joined by their minimum image, so
-            keep every atom step shorter than half a cell height.
+            keep every atom step shorter than half a cell height. Explicit
+            ``mx.float64`` bands keep float64 coordinates on the CPU, subject
+            to the float32 lattice vectors stored on ``cell``.
         force_terms: Single ``ForceTerm`` or non-empty sequence of force terms.
         cell: Optional periodic simulation cell. Returned ``images`` are
             wrapped into the primary cell when provided.
@@ -741,6 +777,7 @@ def run_neb(
     _admission.admit(additional_bytes=state + history_bytes + force_bytes)
     _admission.cover_workspace(force_bytes)
     unwrapped = _unwrap_band(images_mx, cell)
+    host_wrap = _make_host_wrapper_f64(cell) if (dtype == mx.float64 and cell is not None) else None
 
     history: dict[str, list[np.ndarray]] | None = (
         {"images": [], "energies": [], "f_perp": [], "f_spring": [], "tangents": []}
@@ -770,7 +807,12 @@ def run_neb(
         finite = True
         for idx in range(n_interior):
             pos_mx, e_val, f_val = _evaluate_image(
-                band[idx + 1], terms, cell=cell, neighbor_manager=neighbor_manager, dtype=dtype
+                band[idx + 1],
+                terms,
+                cell=cell,
+                neighbor_manager=neighbor_manager,
+                dtype=dtype,
+                host_wrap=host_wrap,
             )
             eval_list.append(pos_mx)
             interior_e[idx] = e_val
@@ -802,8 +844,11 @@ def run_neb(
             status = "below_endpoints"
         else:
             status = "resolved" if climbed else "not_climbed"
+        stacked_images = mx.stack(eval_imgs)
+        if dtype == mx.float64:
+            mx.eval(stacked_images)
         return NEBResult(
-            images=mx.stack(eval_imgs),
+            images=stacked_images,
             energies=_as_readonly_f64(energies_arr),
             max_neb_force=float(max_force),
             saddle_index=int(saddle_idx),
@@ -825,12 +870,23 @@ def run_neb(
             barrier_status=status,
         )
 
-    with _strict_neighbor_checks(neighbor_manager):
+    exec_stream = mx.stream(mx.cpu) if dtype == mx.float64 else nullcontext()
+    with exec_stream, _strict_neighbor_checks(neighbor_manager):
         eval_start, e_start, f_start = _evaluate_image(
-            unwrapped[0], terms, cell=cell, neighbor_manager=neighbor_manager, dtype=dtype
+            unwrapped[0],
+            terms,
+            cell=cell,
+            neighbor_manager=neighbor_manager,
+            dtype=dtype,
+            host_wrap=host_wrap,
         )
         eval_end, e_end, f_end = _evaluate_image(
-            unwrapped[-1], terms, cell=cell, neighbor_manager=neighbor_manager, dtype=dtype
+            unwrapped[-1],
+            terms,
+            cell=cell,
+            neighbor_manager=neighbor_manager,
+            dtype=dtype,
+            host_wrap=host_wrap,
         )
         endpoints_finite = bool(
             np.isfinite(e_start)

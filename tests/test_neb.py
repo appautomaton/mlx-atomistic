@@ -1014,3 +1014,161 @@ def test_neb_config_and_input_validation():
     manager = NeighborListManager(cell=Cell.cubic(10.0), cutoff=3.0, skin=0.5)
     with pytest.raises(ValueError, match="cell must be provided"):
         run_neb(np.zeros((3, 1, 3), dtype=np.float32), term, cell=None, neighbor_manager=manager)
+
+
+def test_periodic_float64_neb_preserves_sub_float32_precision_and_cell_limit(monkeypatch):
+    delta = 1e-10
+    two_pi = 2.0 * np.pi
+    tri_h = np.array([[8.0, 0.0, 0.0], [2.0, 8.0, 0.0], [-2.0, 4.0, 8.0]], dtype=np.float64)
+    ortho_h = np.diag([8.0, 8.0, 8.0])
+    cells = (
+        (Cell.orthorhombic([8.0, 8.0, 8.0]), ortho_h),
+        (Cell(ortho_h.tolist()), ortho_h),
+        (Cell.triclinic(tri_h.tolist()), tri_h),
+    )
+
+    class PeriodicLatticeWave:
+        def __init__(self, h_inv_np: np.ndarray, *, autograd: bool = False) -> None:
+            self.h_inv_np = h_inv_np
+            self.use_autograd_forces = autograd
+            self.seen_dtypes: list[mx.Dtype] = []
+
+        def potential_energy(self, positions: mx.array, cell: Cell | None = None) -> mx.array:
+            del cell
+            self.seen_dtypes.append(positions.dtype)
+            h_inv = mx.array(self.h_inv_np, dtype=positions.dtype)
+            return mx.sum(1.0 - mx.cos(two_pi * (positions @ h_inv)))
+
+        def energy_forces(self, positions: mx.array, cell: Cell | None = None, pairs=None):
+            del cell, pairs
+            self.seen_dtypes.append(positions.dtype)
+            h_inv = mx.array(self.h_inv_np, dtype=positions.dtype)
+            s = positions @ h_inv
+            return mx.sum(1.0 - mx.cos(two_pi * s)), -((two_pi * mx.sin(two_pi * s)) @ h_inv.T)
+
+    for cell, h_mat in cells:
+        h_inv = np.linalg.inv(h_mat)
+        s_energy = np.array(
+            [
+                [[1.25, 1.0 - delta, -2.0 + delta]],
+                [[1.25 + delta, 1.0 + delta, -2.0 + 2.0 * delta]],
+                [[1.25 + 2.0 * delta, 1.0 + 3.0 * delta, -2.0 + 3.0 * delta]],
+            ],
+            dtype=np.float64,
+        )
+        band_energy = mx.array(s_energy @ h_mat, dtype=mx.float64)
+        expected_s = np.array(
+            [
+                [0.25, 1.0 - delta, delta],
+                [0.25 + delta, delta, 2.0 * delta],
+                [0.25 + 2.0 * delta, 3.0 * delta, 3.0 * delta],
+            ],
+            dtype=np.float64,
+        )
+        expected_e = np.sum(1.0 - np.cos(two_pi * expected_s), axis=1)
+
+        for autograd in (False, True):
+            wave = PeriodicLatticeWave(h_inv, autograd=autograd)
+            res = run_neb(
+                band_energy,
+                wave,
+                cell=cell,
+                config=NEBConfig(climb=False, max_steps=0, record_history=True),
+            )
+            assert res.images.dtype == mx.float64
+            assert wave.seen_dtypes == [mx.float64, mx.float64, mx.float64]
+            wrapped_s = np.asarray(res.images, dtype=np.float64)[:, 0, :] @ h_inv
+            np.testing.assert_allclose(wrapped_s, expected_s, rtol=0.0, atol=1e-15)
+            np.testing.assert_allclose(
+                res.energies - res.energies[0],
+                expected_e - expected_e[0],
+                rtol=0.0,
+                atol=1e-15,
+            )
+
+        s_force = np.array(
+            [[[1.0 + delta, -0.1, 0.0]], [[1.0 + delta, 0.0, 0.0]], [[1.0 + delta, 0.1, 0.0]]],
+            dtype=np.float64,
+        )
+        res_f = run_neb(
+            mx.array(s_force @ h_mat, dtype=mx.float64),
+            PeriodicLatticeWave(h_inv),
+            cell=cell,
+            config=NEBConfig(climb=False, force_tolerance=1e-11, max_steps=0),
+        )
+        assert not res_f.converged
+        tau = h_mat[1] / np.linalg.norm(h_mat[1])
+        true_f1 = -np.array([two_pi * np.sin(two_pi * delta), 0.0, 0.0]) @ h_inv.T
+        expected_f_perp = float(np.linalg.norm(true_f1 - np.dot(true_f1, tau) * tau))
+        assert res_f.max_neb_force == pytest.approx(expected_f_perp, rel=0.0, abs=1e-15)
+
+    # Periodic float64 interpolation keeps sub-float32 half-box shifts, and float32 stays float32.
+    ortho_cell = Cell.cubic(8.0)
+    interp64 = interpolate_neb_path(
+        mx.array([[0.0, 0.0, 0.0]], dtype=mx.float64),
+        mx.array([[12.0 - delta, 0.0, 0.0]], dtype=mx.float64),
+        3,
+        cell=ortho_cell,
+    )
+    assert interp64.dtype == mx.float64
+    np.testing.assert_allclose(
+        np.asarray(interp64[1], dtype=np.float64),
+        [[2.0 - 0.5 * delta, 0.0, 0.0]],
+        rtol=0.0,
+        atol=1e-15,
+    )
+    wave_f32 = PeriodicLatticeWave(np.linalg.inv(ortho_h))
+    res_f32 = run_neb(
+        np.asarray(s_force @ ortho_h, dtype=np.float32),
+        wave_f32,
+        cell=ortho_cell,
+        config=NEBConfig(climb=False, max_steps=0),
+    )
+    assert res_f32.images.dtype == mx.float32
+    assert all(dt == mx.float32 for dt in wave_f32.seen_dtypes)
+
+    # Periodic float64 optimization reads only one energy and one force array per image evaluation.
+    reads: list[tuple[int, ...]] = []
+
+    class CountingNumpy:
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+        def asarray(self, value, *args, **kwargs):
+            if isinstance(value, mx.array):
+                reads.append(value.shape)
+            return np.asarray(value, *args, **kwargs)
+
+    monkeypatch.setattr(neb_module, "np", CountingNumpy())
+    counts = []
+    step_band = mx.array(s_force @ tri_h, dtype=mx.float64)
+    for steps in (1, 4):
+        reads.clear()
+        cfg = NEBConfig(climb=False, force_tolerance=1e-15, max_steps=steps)
+        assert (
+            run_neb(
+                step_band, PeriodicLatticeWave(np.linalg.inv(tri_h)), cell=cells[2][0], config=cfg
+            ).steps
+            == steps
+        )
+        counts.append((reads.count(()), reads.count((1, 3)), len(reads)))
+    assert tuple(counts[1][i] - counts[0][i] for i in range(3)) == (3, 3, 6)
+    monkeypatch.undo()
+
+    # Residual Cell binary32 limit: interior offsets stay exact, and boundary wraps use float32(L).
+    non_dyadic_cell = Cell.cubic(10.1)
+    l_stored = float(np.asarray(non_dyadic_cell.matrix, dtype=np.float64)[0, 0])
+    assert abs(l_stored - 10.1) > 1e-7
+    nd_band = mx.array(
+        [[[5.0 + delta, 0.0, 0.0]], [[11.0 + delta, 0.0, 0.0]], [[5.0 + 2.0 * delta, 0.0, 0.0]]],
+        dtype=mx.float64,
+    )
+    nd_res = run_neb(
+        nd_band,
+        PeriodicLatticeWave(np.diag([1.0 / l_stored] * 3)),
+        cell=non_dyadic_cell,
+        config=NEBConfig(climb=False, max_steps=0),
+    )
+    nd_wrapped = np.asarray(nd_res.images, dtype=np.float64)[:, 0, 0]
+    assert nd_wrapped[0] == pytest.approx(5.0 + delta, rel=0.0, abs=1e-15)
+    assert nd_wrapped[1] == pytest.approx((11.0 + delta) - l_stored, rel=0.0, abs=1e-15)
