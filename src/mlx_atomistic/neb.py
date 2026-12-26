@@ -87,7 +87,9 @@ def _as_float_mx_array(values: mx.array | np.ndarray, name: str) -> mx.array:
     return as_mx_array(values)
 
 
-BarrierStatus = Literal["resolved", "not_converged", "no_barrier", "not_climbed", "not_assessed"]
+BarrierStatus = Literal[
+    "resolved", "not_converged", "below_endpoints", "not_climbed", "not_assessed"
+]
 
 
 @dataclass(frozen=True)
@@ -98,10 +100,11 @@ class NEBConfig:
         spring_constant: Parallel elastic spring constant connecting adjacent
             images along the band.
         climb: Whether to enable the climbing image on the highest-energy
-            interior image once ``climb_after_steps`` steps have completed. An
-            image next to a higher endpoint does not climb while the force on
-            that endpoint points into the band by more than ``force_tolerance``,
-            because the path then runs downhill and has no maximum to climb.
+            interior image once ``climb_after_steps`` steps have completed. On a
+            downhill path the image would climb past the higher endpoint. It is
+            then put back between its neighbors to try once more with small
+            steps. If it passes the endpoint again, it stops climbing while it
+            is below that endpoint.
         climb_after_steps: Minimum number of optimization steps before
             activating the climbing image. When ``climb=True``, convergence is
             not declared before this step.
@@ -198,9 +201,10 @@ class NEBResult:
             Jonsson upwind unit tangents on interior images.
         barrier_status: What the barriers mean. ``"resolved"`` is a converged
             climbing image above both endpoints. ``"not_converged"`` covers
-            every unconverged exit. ``"no_barrier"`` is a converged band whose
-            interior never rises above both endpoints within energy rounding,
-            such as a downhill path. ``"not_climbed"`` is a converged band above
+            every unconverged exit. ``"below_endpoints"`` is a converged band
+            with no interior image above both endpoints beyond energy rounding,
+            such as a downhill path. A barrier narrower than the image spacing
+            is not excluded. ``"not_climbed"`` is a converged band above
             both endpoints without a climbing image, which generally
             underestimates the saddle energy. ``"not_assessed"`` is the default
             of a result that ``run_neb`` did not create.
@@ -371,31 +375,6 @@ def _upwind_tangent(
         if fb_norm > _TANGENT_NORM_EPS:
             return fallback / fb_norm
     return np.zeros_like(tau_plus)
-
-
-def _climbs(
-    unwrapped: np.ndarray,
-    energies: np.ndarray,
-    endpoint_forces: tuple[np.ndarray, np.ndarray],
-    force_tolerance: float,
-) -> bool:
-    """Whether the highest interior image has an energy maximum to climb.
-
-    A maximum lies next to an image that is lower than its neighboring endpoint
-    only if the energy first rises from that endpoint. If the endpoint force
-    points into the band, inverting the force would push the image out of the
-    path instead.
-    """
-
-    saddle = 1 + int(np.argmax(energies[1:-1]))
-    for endpoint, neighbor, force in ((0, 1, endpoint_forces[0]), (-1, -2, endpoint_forces[1])):
-        if saddle != neighbor % len(energies) or energies[endpoint] <= energies[saddle]:
-            continue
-        inward = unwrapped[neighbor] - unwrapped[endpoint]
-        length = float(np.linalg.norm(inward))
-        if float(np.vdot(force, inward)) > force_tolerance * length:
-            return False
-    return True
 
 
 def _compute_neb_forces(
@@ -801,7 +780,7 @@ def run_neb(
         if not converged:
             status = "not_converged"
         elif not saddle_e - max(float(energies_arr[0]), float(energies_arr[-1])) > rounding:
-            status = "no_barrier"
+            status = "below_endpoints"
         else:
             status = "resolved" if climbed else "not_climbed"
         return NEBResult(
@@ -855,17 +834,26 @@ def run_neb(
             record(eval_images, energies, nan_interior, nan_interior, nan_interior)
             return build_result(eval_images, energies, float("nan"), 1, 0, False, "non_finite")
 
-        def climbs(band: np.ndarray, band_energies: np.ndarray, step: int) -> bool:
+        # How often a climbing image has moved out of the band past each endpoint.
+        times_passed = {0: 0, n_images - 1: 0}
+
+        def climbs(band_energies: np.ndarray, step: int) -> bool:
+            highest = 1 + int(np.argmax(band_energies[1:-1]))
             return (
                 cfg.climb
                 and step >= cfg.climb_after_steps
-                and _climbs(band, band_energies, (f_start, f_end), cfg.force_tolerance)
+                and not any(
+                    count > 1
+                    and abs(highest - end) == 1
+                    and band_energies[end] >= band_energies[highest]
+                    for end, count in times_passed.items()
+                )
             )
 
         def may_converge(step: int) -> bool:
             return not cfg.climb or step >= cfg.climb_after_steps
 
-        climbing_active = climbs(unwrapped, energies, 0)
+        climbing_active = climbs(energies, 0)
         neb_forces, f_perp, f_spring, tangents, saddle_index = _compute_neb_forces(
             unwrapped,
             energies,
@@ -900,6 +888,16 @@ def run_neb(
                 break
             trial_unwrapped = unwrapped.copy()
             trial_unwrapped[1:-1] = unwrapped[1:-1] + displacement
+            for end, count in times_passed.items():
+                if not climbing_active or count > 1 or abs(saddle_index - end) != 1:
+                    continue
+                inner = 2 * saddle_index - end
+                to_image, to_inner = trial_unwrapped[[saddle_index, inner]] - trial_unwrapped[end]
+                if float(np.vdot(to_image, to_inner)) < 0.0:
+                    times_passed[end] += 1
+                    trial_unwrapped[saddle_index] = trial_unwrapped[end] + 0.5 * to_inner
+                    fire.reset_velocity()
+                    fire.dt = cfg.dt_init
             # Forces are evaluated from float32 positions, so larger values would overflow.
             if not float(np.max(np.abs(trial_unwrapped))) <= _MAX_FLOAT32:
                 convergence_reason, converged = "non_finite", False
@@ -911,7 +909,7 @@ def run_neb(
 
             trial_energies = energies.copy()
             trial_energies[1:-1] = trial_e
-            trial_climbing = climbs(trial_unwrapped, trial_energies, step)
+            trial_climbing = climbs(trial_energies, step)
             (
                 trial_neb_forces,
                 trial_f_perp,

@@ -777,19 +777,30 @@ def test_climb_does_not_prematurely_converge_before_climb_after_steps():
 
 @pytest.mark.parametrize("ends", [(2.0, 0.0), (0.0, 2.0), (-2.0, 1.5)])
 def test_paths_without_a_barrier_converge_and_say_so(ends):
-    # The climbing image used to leave these paths and never converged.
+    # The climbing image used to run away past the higher endpoint and never converged.
     start, end = (np.array([[x, 0.0, 0.0]], dtype=np.float32) for x in ends)
     band = interpolate_neb_path(start, end, 7)
-    result = run_neb(band, DownhillX(), config=NEBConfig(force_tolerance=1e-3, max_steps=20))
-    assert result.converged and result.steps == NEBConfig().climb_after_steps
-    np.testing.assert_allclose(np.asarray(result.images), np.asarray(band), atol=1e-6)
+    result = run_neb(band, DownhillX(), config=NEBConfig(force_tolerance=1e-3))
+    assert result.converged
+    np.testing.assert_allclose(np.asarray(result.images), np.asarray(band), atol=1e-3)
     assert min(result.forward_barrier, result.reverse_barrier) < 0.0
-    assert result.barrier_status == "no_barrier" and not result.has_resolved_barrier
+    assert result.barrier_status == "below_endpoints" and not result.has_resolved_barrier
 
 
-def test_climbing_finds_a_barrier_hidden_before_the_first_image():
+@pytest.mark.parametrize(
+    ("reactant", "n_images"),
+    [
+        (0.0, 7),
+        # A reactant that is not fully relaxed has a force pointing into the band.
+        (-0.006, 7),
+        # Here the first climb jumps over both the barrier and the reactant.
+        (0.0, 5),
+        (-0.006, 5),
+    ],
+)
+def test_climbing_finds_a_barrier_hidden_before_the_first_image(reactant, n_images):
     # E = 6 x^2 - 40 x^3 / 3 has a minimum at 0 and its only maximum at x = 0.3, E = 0.18.
-    # The first image starts beyond it and below the reactant, which has zero force.
+    # The first image starts beyond it and below the reactant.
     class HiddenBarrier:
         def energy_forces(self, positions, cell=None, pairs=None):
             x = positions[:, 0]
@@ -797,12 +808,11 @@ def test_climbing_finds_a_barrier_hidden_before_the_first_image():
             energy = mx.sum(6.0 * x**2 - 40.0 * x**3 / 3.0) + 0.5 * mx.sum(rest * rest)
             return energy, mx.concatenate([(40.0 * x**2 - 12.0 * x)[:, None], -rest], axis=1)
 
-    ends = np.zeros((1, 3)), np.array([[3.0, 0.0, 0.0]])
-    band = interpolate_neb_path(*ends, 7)
+    ends = np.array([[reactant, 0.0, 0.0]]), np.array([[3.0, 0.0, 0.0]])
+    band = interpolate_neb_path(*ends, n_images)
     assert float(HiddenBarrier().energy_forces(band[1])[0]) < 0.0
-    config = NEBConfig(force_tolerance=1e-3, max_steps=800)
-    for path, index in ((band, 1), (band[::-1], 5)):
-        result = run_neb(path, HiddenBarrier(), config=config)
+    for path, index in ((band, 1), (band[::-1], n_images - 2)):
+        result = run_neb(path, HiddenBarrier(), config=NEBConfig(force_tolerance=1e-3))
         assert result.has_resolved_barrier and result.saddle_index == index
         assert abs(result.saddle_energy - 0.18) <= 1e-5
 
@@ -825,7 +835,7 @@ def test_barrier_status_separates_flat_and_unrefined_bands():
 
     flat = run_neb(band, RoundingNoise(), config=NEBConfig(spring_constant=1e-6))
     assert flat.converged and flat.forward_barrier > 0.0
-    assert flat.barrier_status == "no_barrier"
+    assert flat.barrier_status == "below_endpoints"
 
 
 def test_each_image_evaluation_reads_one_energy_and_one_force_array(monkeypatch):
