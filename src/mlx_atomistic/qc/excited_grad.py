@@ -40,6 +40,8 @@ from mlx_atomistic.qc._supplied_results import (
     validate_supplied_scf,
 )
 from mlx_atomistic.qc._validation import (
+    compute_basis_fingerprint,
+    compute_geometry_fingerprint,
     validate_integrals_identity,
     validate_rhf_identity,
 )
@@ -721,6 +723,24 @@ def _reference_orbital_frame(
             "Pass the geometry and the basis of that SCF"
         )
         raise ValueError(msg)
+    ortho_err = float(np.max(np.abs(c_mo.T @ expected @ c_mo - np.eye(n_mo))))
+    if not ortho_err <= 1e-6:
+        msg = f"{name}.mo_coefficients are not S-orthonormal (max error {ortho_err:.3e})"
+        raise ValueError(msg)
+    actual_geom = getattr(scf, "geometry_fingerprint", None)
+    if actual_geom is not None and actual_geom != compute_geometry_fingerprint(system):
+        msg = (
+            f"{name} was solved at another geometry than {geometry_name}. "
+            "Pass the geometry of that SCF"
+        )
+        raise ValueError(msg)
+    actual_basis = getattr(scf, "basis_fingerprint", None)
+    if actual_basis is not None and actual_basis != compute_basis_fingerprint(orb_basis):
+        msg = (
+            f"{name} orbital basis does not match basis at {geometry_name}. "
+            "Pass the geometry and the basis of that SCF"
+        )
+        raise ValueError(msg)
 
     c_act = np.array(c_mo[:, n_frozen:n_occ], dtype=np.float64, copy=True)
     c_vir = np.array(c_mo[:, n_occ:n_mo], dtype=np.float64, copy=True)
@@ -785,29 +805,71 @@ def _supplied_reference_frame(
     return frame
 
 
-def _warn_if_reference_orbitals_are_unknown(
-    reference_amplitudes: Any,
-    scf_result: Any,
-    name: str,
-) -> None:
-    """Warn unless the caller passed the SCF that the reference amplitudes can belong to.
+def _warn_reference_orbitals(name: str, *, stacklevel: int = 5) -> None:
+    """Warn that reference amplitudes may belong to another orbital gauge."""
 
-    A new SCF can return the same orbitals with other signs, and only a result with an energy
-    shows from which SCF it comes. Called from a single-pass driver.
-    """
-
-    ground_energy = getattr(reference_amplitudes, "ground_energy", None)
-    if scf_result is not None and (
-        ground_energy is None or float(ground_energy) == float(scf_result.total_energy)
-    ):
-        return
     warnings.warn(
         "reference_amplitudes may belong to other orbitals than those of this gradient. Another "
         "SCF can return other signs or another order, and a wrong state can then be selected. "
         f"Pass the SCF result behind the amplitudes as {name}",
         RuntimeWarning,
-        stacklevel=5,
+        stacklevel=stacklevel,
     )
+
+
+def _warn_if_reference_orbitals_are_unknown(
+    reference_amplitudes: Any,
+    scf_result: Any,
+    name: str,
+) -> bool:
+    """Warn unless the caller passed the SCF that the reference amplitudes can belong to.
+
+    Returns ``True`` when bare amplitudes are trusted next to ``scf_result`` or a warning
+    was emitted, and ``False`` when the match must still verify that the reference fits the
+    solved roots. Called from a single-pass driver.
+    """
+
+    ground_energy = getattr(reference_amplitudes, "ground_energy", None)
+    if scf_result is not None:
+        if ground_energy is None:
+            return True
+        ref_scf_model = getattr(reference_amplitudes, "scf_model", None)
+        cur_ks_model = getattr(scf_result, "ks_model", None)
+        models_differ = (
+            ref_scf_model is not None
+            and cur_ks_model is not None
+            and bool(ref_scf_model.differences_from(cur_ks_model))
+        )
+        if not models_differ and float(ground_energy) == float(scf_result.total_energy):
+            return False
+    _warn_reference_orbitals(name, stacklevel=6)
+    return True
+
+
+def _reference_disagrees_with_solved_roots(
+    reference_amplitudes: Any,
+    tracking_res: StateTrackingResult,
+    ref_root0: int,
+    target_energies_ha: np.ndarray,
+    *,
+    is_fp32: bool,
+) -> bool:
+    """Return whether a reference result disagrees with the roots solved on this SCF."""
+
+    matched_j = int(tracking_res.reference_to_target[ref_root0])
+    if matched_j < 0:
+        return True
+    if not float(tracking_res.assigned_overlaps[ref_root0]) >= 1.0 - 1e-3:
+        return True
+    ref_energies = getattr(reference_amplitudes, "excitation_energies", None)
+    if ref_energies is not None:
+        ref_energies_arr = np.asarray(ref_energies, dtype=np.float64)
+        if ref_energies_arr.ndim == 1 and ref_root0 < ref_energies_arr.shape[0]:
+            tol = 1e-4 if is_fp32 else 1e-6
+            diff = abs(float(ref_energies_arr[ref_root0]) - float(target_energies_ha[matched_j]))
+            if not diff <= tol:
+                return True
+    return False
 
 
 def _prepare_reference_amplitudes(
@@ -1345,13 +1407,14 @@ def _run_ri_cis_gradient_once(
 
     ref_amps_3d: np.ndarray | None = None
     ref_root0 = state_idx - 1
+    warned_ref_orbitals = True
     if reference_amplitudes is not None:
         validate_reference_result(reference_amplitudes, "reference_amplitudes")
         if reference_orbital_frame is not None:
             ref_n_occ_act = int(reference_orbital_frame[1].shape[1])
             ref_n_virt = int(reference_orbital_frame[2].shape[1])
         else:
-            _warn_if_reference_orbitals_are_unknown(
+            warned_ref_orbitals = _warn_if_reference_orbitals_are_unknown(
                 reference_amplitudes, rhf_result, "reference_rhf"
             )
             ref_n_occ_act = n_occ_act
@@ -1565,6 +1628,23 @@ def _run_ri_cis_gradient_once(
             cis,
             min_overlap=track_min_ovlp,
         )
+        if reference_orbital_frame is None and not warned_ref_orbitals:
+            is_fp32_match = (
+                has_fp32_inputs
+                or cis.backend_used != "cpu"
+                or cis.eri_precision == "fp32"
+                or getattr(reference_amplitudes, "backend_used", None) not in (None, "cpu")
+                or getattr(reference_amplitudes, "eri_precision", None) == "fp32"
+            )
+            if _reference_disagrees_with_solved_roots(
+                reference_amplitudes,
+                tracking_res,
+                ref_root0,
+                cis.excitation_energies,
+                is_fp32=is_fp32_match,
+            ):
+                _warn_reference_orbitals("reference_rhf", stacklevel=5)
+                warned_ref_orbitals = True
         try:
             root0, phase_sign = resolve_tracked_root(
                 ref_root0,
@@ -2097,8 +2177,10 @@ def run_ri_cis_gradient(
             enabling one-to-one overlap-based state tracking. Without
             ``reference_rhf`` they are read in the orbitals of this gradient,
             which is only correct for amplitudes of ``rhf_result``. A
-            `RuntimeWarning` says when they cannot belong to it. Defaults to
-            ``None``.
+            `RuntimeWarning` is emitted when no ``rhf_result`` is supplied or
+            when a reference result comes from another SCF or disagrees with
+            the orbitals of ``rhf_result``. Bare arrays passed next to
+            ``rhf_result`` are trusted. Defaults to ``None``.
         reference_rhf: Optional converged `RHFResult` that ``reference_amplitudes``
             were solved on. The amplitudes are then transformed to the orbitals of
             this gradient, so other orbital signs, another order or another
