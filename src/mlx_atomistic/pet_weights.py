@@ -19,6 +19,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._artifact_identity import (
     AtomicGeneration,
     canonical_json_bytes,
@@ -458,6 +459,13 @@ def load_pet_checkpoint(path: str | Path, checkpoint: str = "pet-mad-xs-v1.6.0")
         )
         shapes = _check_inventory(pinned, config, tensors, uncertainty)
 
+        # The verified energy group is retained. The largest raw tensor storage
+        # is staging for one read, and the scale group covers decoded buffers.
+        staging_bytes = max(spec.storage.numel * spec.storage.token.itemsize
+                            for spec in tensors.values())
+        _admission.admit(
+            additional_bytes=pinned.groups["energy"][1] + pinned.groups["scale"][1] + staging_bytes
+        )
         table, _ = archive.read_tensor(tensors[_INDEX_TABLE])
         expected_table = np.full(max(config.atomic_types) + 1, -1)
         expected_table[list(config.atomic_types)] = np.arange(len(config.atomic_types))
@@ -567,6 +575,8 @@ def load_pet_package(package_dir: str | Path) -> PETWeights:
             raise ValueError(f"{key} must be floating-point numbers")
         return np.array(values, dtype=np.float64)
 
+    # The safetensors arrays may be lazy before making a NumPy copy.
+    _admission.admit(additional_bytes=2 * sum(array.nbytes for array in package.weights.values()))
     weights = _checked_weights(
         checkpoint,
         config,

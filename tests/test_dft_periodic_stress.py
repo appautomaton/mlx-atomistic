@@ -204,7 +204,8 @@ def test_periodic_entry_guards_work_and_restores_allocator_on_failure(monkeypatc
     with pytest.raises(RuntimeError, match="injected failure"):
         if entry == "davidson":
             monkeypatch.setattr(_periodic_davidson, "_initial_trial", fail_inside_guard)
-            operator = SimpleNamespace(observer=None, basis=SimpleNamespace(active_count=1))
+            basis = SimpleNamespace(active_count=1, grid=SimpleNamespace(size=1))
+            operator = SimpleNamespace(observer=None, basis=basis)
             _periodic_davidson.solve_periodic_eigenproblem(operator, n_bands=1)
         else:
             monkeypatch.setattr(periodic_stress, "run_periodic_scf", fail_inside_guard)

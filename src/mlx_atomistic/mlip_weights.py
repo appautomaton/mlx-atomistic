@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import stat
@@ -29,6 +30,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._artifact_identity import (
     ArtifactIntegrityError,
     AtomicGeneration,
@@ -823,6 +825,15 @@ def load_aceff2_zip_checkpoint(
             if key in hp:
                 _assert_no_opaque_stubs(hp[key], f"hyper_parameters.{key}")
 
+        specs = [spec for spec in raw["state_dict"].values() if isinstance(spec, _TensorSpec)]
+        # Views can expand a small storage into a much larger contiguous tensor.
+        # Materialization holds all outputs plus one raw storage read.
+        output_bytes = sum(math.prod(spec.size) * spec.storage.token.itemsize for spec in specs)
+        staging_bytes = max(
+            (spec.storage.numel * spec.storage.token.itemsize for spec in specs), default=0
+        )
+        _admission.admit(additional_bytes=output_bytes + staging_bytes)
+
         materialized: dict[str, np.ndarray] = {}
         bfloat16_keys: list[str] = []
         for key, value in raw["state_dict"].items():
@@ -1563,6 +1574,8 @@ def load_mlip_safetensors_package(package_dir: str | Path) -> LoadedMLIPPackage:
     weights_path = confined_path(resolved, "model.safetensors", must_exist=True)
     if weights_path.is_symlink() or not weights_path.is_file():
         raise ArtifactIntegrityError("MLIP package model.safetensors must be a regular file")
+    # Native tensor payload. The process footprint includes other live models.
+    _admission.admit(additional_bytes=weights_path.stat().st_size)
     loaded = mx.load(str(weights_path), format="safetensors", return_metadata=True)
     if not isinstance(loaded, tuple) or len(loaded) != 2 or not isinstance(loaded[0], dict):
         raise ValueError("Unexpected result from mx.load(..., return_metadata=True)")

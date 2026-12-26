@@ -1027,7 +1027,8 @@ def test_implicit_resume_is_never_attempted_and_invalid_explicit_has_no_fallback
     def forbidden_load(*_args, **_kwargs):
         raise AssertionError("implicit resume was attempted")
 
-    monkeypatch.setattr(checkpoint_module, "load_periodic_scf_checkpoint", forbidden_load)
+    monkeypatch.setattr(checkpoint_module, "_validated_checkpoint_metadata", forbidden_load)
+    monkeypatch.setattr(checkpoint_module, "_load_checkpoint_state", forbidden_load)
     fresh = run_periodic_scf_checkpointed(
         system,
         cutoff_hartree=4.0,

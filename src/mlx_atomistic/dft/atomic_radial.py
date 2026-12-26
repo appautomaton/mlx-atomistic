@@ -9,7 +9,9 @@ from types import MappingProxyType
 
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._atomic_radial_numerics import (
+    XCName,
     anderson_mix,
     build_pseudopotential_projectors,
     compute_radial_logarithmic_derivatives,
@@ -202,7 +204,7 @@ def _run_radial_scf(
     rp: np.ndarray,
     step: float,
     occupations: dict[tuple[int, int], float],
-    xc_name: str,
+    xc_name: XCName,
     max_iterations: int,
     tolerance: float,
     mixing_beta: float,
@@ -211,7 +213,6 @@ def _run_radial_scf(
     nonlocal_by_l: Mapping[int, tuple[np.ndarray, np.ndarray]] | None,
     pseudo: PseudopotentialData | None,
 ) -> RadialAtomResult:
-    resolved_xc = normalize_xc_name(xc_name)
     by_l: dict[int, list[tuple[int, float]]] = {}
     for (n_q, l_q), occ in occupations.items():
         by_l.setdefault(l_q, []).append((n_q, occ))
@@ -265,9 +266,9 @@ def _run_radial_scf(
             v_h = radial_hartree_potential(r, rp, step, q_rad)
         else:
             v_h = np.zeros_like(r)
-        if resolved_xc != "none" and has_density:
+        if xc_name != "none" and has_density:
             n_elec = q_rad / (4.0 * pi * r * r)
-            eps_xc, v_xc = evaluate_radial_xc(resolved_xc, n_elec, r, rp, step)
+            eps_xc, v_xc = evaluate_radial_xc(xc_name, n_elec, r, rp, step)
         else:
             eps_xc = np.zeros_like(r)
             v_xc = np.zeros_like(r)
@@ -377,6 +378,9 @@ def solve_all_electron_atom(
         )
         raise ValueError(msg)
 
+    resolved_xc = normalize_xc_name(xc)
+    # Tridiagonal work, orbital copies and the retained radial state.
+    _admission.admit(additional_bytes=8 * count * (32 + 2 * max_required + len(parsed_occ)))
     r, rp, step = make_shifted_log_grid(grid_scale=scale, r_max=rmax, n_grid=count)
     v_ext = -float(z_val) / r
     return _run_radial_scf(
@@ -385,7 +389,7 @@ def solve_all_electron_atom(
         rp=rp,
         step=step,
         occupations=parsed_occ,
-        xc_name=xc,
+        xc_name=resolved_xc,
         max_iterations=max_iter,
         tolerance=tol,
         mixing_beta=beta,
@@ -469,6 +473,18 @@ def solve_pseudopotential_atom(
         )
         raise ValueError(msg)
 
+    resolved_xc = normalize_xc_name(xc)
+    projector_count = (
+        sum(channel.projector_count for channel in pseudo.gth_channels)
+        + len(pseudo.nonlocal_projectors)
+    )
+    nonlocal_channels = {channel.angular_momentum for channel in pseudo.gth_channels}
+    nonlocal_channels.update(projector.angular_momentum for projector in pseudo.nonlocal_projectors)
+    workspace_bytes = 8 * count * (32 + 2 * max_required + len(parsed_occ) + projector_count)
+    if nonlocal_channels.intersection(counts_by_l):
+        # A nonlocal channel uses a dense float64 Hamiltonian and LAPACK work.
+        workspace_bytes += 4 * 8 * count**2
+    _admission.admit(additional_bytes=workspace_bytes)
     r, rp, step = make_shifted_log_grid(grid_scale=scale, r_max=rmax, n_grid=count)
     v_ext = evaluate_pseudopotential_local(pseudo, r)
     if not np.isfinite(v_ext).all():
@@ -481,7 +497,7 @@ def solve_pseudopotential_atom(
         rp=rp,
         step=step,
         occupations=parsed_occ,
-        xc_name=xc,
+        xc_name=resolved_xc,
         max_iterations=max_iter,
         tolerance=tol,
         mixing_beta=beta,

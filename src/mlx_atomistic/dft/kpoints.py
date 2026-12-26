@@ -10,6 +10,8 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic.dft._memory import _dense_hamiltonian_bytes
 from mlx_atomistic.dft.nonlocal_pseudopotential import NonlocalPseudopotentialOperator
 from mlx_atomistic.dft.operators import DenseHamiltonianReference, KohnShamOperator
 from mlx_atomistic.dft.scf import SCFResult
@@ -1486,7 +1488,6 @@ def run_band_structure(
         msg = "n_bands cannot exceed the real-space grid size"
         raise ValueError(msg)
     _validate_cartesian_band_path(band_path)
-    v_local = system.pseudopotential.field(system.grid)
     nonlocal_available = bool(system.ions is not None and system.ions.nonlocal_available)
     should_apply_nonlocal = (
         scf_result.nonlocal_applied if apply_nonlocal is None else bool(apply_nonlocal)
@@ -1498,6 +1499,12 @@ def run_band_structure(
     ):
         msg = "nonlocal band diagnostics are currently limited to Γ-point paths"
         raise ValueError(msg)
+    workspace_bytes = (
+        _dense_hamiltonian_bytes(system.grid.size)
+        + 4 * int(n_bands) * len(band_path.points)
+    )
+    _admission.admit(additional_bytes=workspace_bytes)
+    v_local = system.pseudopotential.field(system.grid)
     nonlocal_operator = None
     nonlocal_projector_count = 0
     if should_apply_nonlocal and nonlocal_available and system.ions is not None:
@@ -1514,7 +1521,7 @@ def run_band_structure(
             nonlocal_operator=nonlocal_operator,
             kpoint=point.vector,
         )
-        diagonalized = DenseHamiltonianReference(operator).diagonalize(n_bands)
+        diagonalized = DenseHamiltonianReference(operator)._diagonalize(n_bands)
         values.append(np.array(diagonalized.eigenvalues, dtype=np.float32))
     return BandStructureResult(
         kpoints=band_path.points,

@@ -24,12 +24,14 @@ import mlx.core as mx
 import numpy as np
 from scipy.spatial import cKDTree
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 
 CAPACITY_BUCKETS = (16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
 MAX_CANDIDATE_EDGES = 1024
 MAX_KEPT_EDGES = 256
 _MAX_IMAGE_ROWS = 10_000_000
+_GRAPH_BUILD_ADMISSION = _admission.Workspace()
 
 
 def edge_capacity(
@@ -345,6 +347,8 @@ def build_candidate_graph(
     width = edge_capacity(
         counts, limit=MAX_CANDIDATE_EDGES, minimum=minimum_capacity, atom_indices=active
     )
+    # Dense index and image-shift staging plus the resulting MLX graph buffers.
+    _GRAPH_BUILD_ADMISSION.check(len(active) * width * 64)
     first = np.cumsum(counts) - counts
     slot = source * width + np.arange(len(source)) - first[source]
     shape = (len(active), width)
@@ -691,8 +695,11 @@ def _periodic_images(
         start = fractional[atom, axis]
         low, high = start.min(), start.max()
         steps_per_side = int(reach + high - low)
-        if len(atom) * (2 * steps_per_side + 1) > _MAX_IMAGE_ROWS:
+        image_rows = len(atom) * (2 * steps_per_side + 1)
+        if image_rows > _MAX_IMAGE_ROWS:
             raise ValueError("too many periodic images, check the units of positions and cell")
+        # Image-selection indices and three-component shifts, plus tree coordinates.
+        _GRAPH_BUILD_ADMISSION.check(64 * image_rows)
         steps = np.arange(-steps_per_side, steps_per_side + 1)
         coordinate = start + steps[:, None]
         near = (coordinate >= low - reach) & (coordinate <= high + reach)
@@ -713,11 +720,14 @@ def _directed_edges(
     centers = cKDTree(wrapped)
     # Search slightly too far. The exact test below decides.
     search = radius * (1.0 + 1e-9)
-    if centers.count_neighbors(images, search) > (MAX_CANDIDATE_EDGES + 1) * count:
+    found_count = centers.count_neighbors(images, search)
+    if found_count > (MAX_CANDIDATE_EDGES + 1) * count:
         raise ValueError(
             f"atoms have more than {MAX_CANDIDATE_EDGES} edges on average, "
             "check the units of positions and cell"
         )
+    # Sparse records, FP64 displacement scratch and sorted edge/reverse arrays.
+    _GRAPH_BUILD_ADMISSION.check(int(found_count) * 128)
     found = centers.sparse_distance_matrix(images, search, output_type="ndarray")
     source = found["i"].astype(np.int64)
     target, shift = image_atom[found["j"]], image_shift[found["j"]]

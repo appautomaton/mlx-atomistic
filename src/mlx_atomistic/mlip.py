@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.core import Cell, as_mx_array
 
 
@@ -171,6 +172,7 @@ class MLIPForceTerm:
         self._numbers = as_mx_array(active_numbers, dtype=mx.int32)
         self._cached_edges: tuple[mx.array, mx.array] | None = None
         self._cached_dense_edges: mx.array | None = None
+        self._graph_admission = _admission.Workspace()
 
     @property
     def required_neighbor_cutoff(self) -> float | None:
@@ -184,6 +186,9 @@ class MLIPForceTerm:
 
     def _dense_active_edge_index(self) -> mx.array:
         if self._cached_dense_edges is None:
+            # NumPy index staging and one directed graph's index, shift, vector
+            # and mask buffers.
+            self._graph_admission.check(self._n_active * (self._n_active - 1) * 64)
             src, dst = np.triu_indices(self._n_active, k=1)
             src_i32 = src.astype(np.int32)
             dst_i32 = dst.astype(np.int32)
@@ -210,6 +215,7 @@ class MLIPForceTerm:
             i, j = pairs[:, 0], pairs[:, 1]
             if not mx.all((i >= 0) & (i < j) & (j < self._n_atoms)).item():
                 raise ValueError("compact pairs must satisfy 0 <= i < j < atom count")
+            self._graph_admission.check(2 * pairs.shape[0] * 64)
             if self._lookup is not None:
                 local = _induced_pairs(pairs, self._lookup)
         edge_index = mx.concatenate((local.T, local.T[::-1]), axis=1)

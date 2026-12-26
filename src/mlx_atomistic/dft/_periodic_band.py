@@ -8,12 +8,18 @@ from time import perf_counter
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import (
     _CompactBatchPolicy,
     _CompactLaneState,
     _remap_initial_coefficients,
 )
-from mlx_atomistic.dft._memory import _bounded_dft_allocator
+from mlx_atomistic.dft._memory import (
+    _active_plane_wave_bound,
+    _bounded_dft_allocator,
+    _compact_davidson_bytes,
+    _compact_projector_bytes,
+)
 from mlx_atomistic.dft._periodic_davidson import (
     _DavidsonEngine,
     _DavidsonLaneRequest,
@@ -46,6 +52,7 @@ from mlx_atomistic.dft.potentials import hartree_potential
 from mlx_atomistic.dft.xc import ExchangeCorrelationFunctional
 
 _BAND_WAVE_SIZE = 8
+_BAND_POLICY = _CompactBatchPolicy(batch_cap=_BAND_WAVE_SIZE, shape_policy="finite-buckets")
 _BAND_WARM_START_MAX_DISTANCE = 0.15
 
 
@@ -271,20 +278,44 @@ class _PeriodicBandController:
         )
 
     def run(self) -> PeriodicBandStructureResult:
+        request = self.request
         total_start = perf_counter()
+        unique_indices: list[int] = []
+        first_by_vector: dict[tuple[float, float, float], int] = {}
+        reuse_source_by_index: dict[int, int] = {}
+        for point_index, point in enumerate(request.band_path.points):
+            first = first_by_vector.get(point.vector)
+            if first is None:
+                first_by_vector[point.vector] = point_index
+                unique_indices.append(point_index)
+            else:
+                reuse_source_by_index[point_index] = first
+
+        grid = request.system.grid
+        active = _active_plane_wave_bound(grid, request.source.cutoff_hartree)
+        wave = (active,) * min(_BAND_WAVE_SIZE, len(unique_indices))
+        retained_bytes = active * (56 + 8 * request.solved_bands) * len(unique_indices)
+        workspace_bytes = (
+            96 * grid.size
+            + retained_bytes
+            + _compact_davidson_bytes(
+                grid.size,
+                wave,
+                n_bands=request.solved_bands,
+                max_subspace_size=request.solver_config.max_subspace_size,
+                batch_cap=_BAND_POLICY.batch_cap,
+                max_transient_bytes=_BAND_POLICY.max_transient_bytes,
+            )
+            + _compact_projector_bytes(
+                request.system.pseudopotentials,
+                wave,
+                _ProjectorCache.DEFAULT_BUDGET_BYTES,
+                cached_active_total=active * len(unique_indices),
+            )
+        )
+        _admission.admit(additional_bytes=workspace_bytes)
         with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
             reciprocal, effective_potential = self._build_effective_potential()
-            unique_indices: list[int] = []
-            first_by_vector: dict[tuple[float, float, float], int] = {}
-            reuse_source_by_index: dict[int, int] = {}
-            for point_index, point in enumerate(self.request.band_path.points):
-                first = first_by_vector.get(point.vector)
-                if first is None:
-                    first_by_vector[point.vector] = point_index
-                    unique_indices.append(point_index)
-                else:
-                    reuse_source_by_index[point_index] = first
-
             solved_by_index: dict[int, PeriodicBandPointResult] = {}
             warm_states: list[tuple[np.ndarray, _CompactLaneState]] = []
             for wave_start in range(0, len(unique_indices), _BAND_WAVE_SIZE):
@@ -435,11 +466,7 @@ class _PeriodicBandController:
                     trial_is_orthonormal=True,
                 )
             )
-        policy = _CompactBatchPolicy(
-            batch_cap=_BAND_WAVE_SIZE,
-            shape_policy="finite-buckets",
-        )
-        engine = _DavidsonEngine(scheduler=_DavidsonScheduler(policy=policy))
+        engine = _DavidsonEngine(scheduler=_DavidsonScheduler(policy=_BAND_POLICY))
         start = perf_counter()
         outcome = engine.solve(requests)
         self.timings["eigensolver"] += (perf_counter() - start) * 1000.0

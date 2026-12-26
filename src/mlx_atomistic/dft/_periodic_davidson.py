@@ -10,12 +10,14 @@ from typing import Literal
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import (
+    _DEFAULT_COMPACT_BATCH_POLICY,
     _CompactLaneState,
     _remap_initial_coefficients,
     _require_layout,
 )
-from mlx_atomistic.dft._memory import _bounded_dft_allocator
+from mlx_atomistic.dft._memory import _bounded_dft_allocator, _compact_davidson_bytes
 from mlx_atomistic.dft._periodic_davidson_context import _FixedHamiltonianToken
 from mlx_atomistic.dft._periodic_davidson_scheduler import (
     _DavidsonApplicationTicket,
@@ -1929,6 +1931,17 @@ def solve_periodic_eigenproblem(
     if type(n_bands) is not int or n_bands <= 0 or n_bands > basis.active_count:
         msg = "n_bands must be a positive non-bool integer no larger than the active basis size"
         raise ValueError(msg)
+    if solver_config.max_subspace_size < n_bands:
+        raise ValueError("max_subspace_size cannot be smaller than n_bands")
+    workspace_bytes = _compact_davidson_bytes(
+        basis.grid.size,
+        (basis.active_count,),
+        n_bands=n_bands,
+        max_subspace_size=solver_config.max_subspace_size,
+        batch_cap=_DEFAULT_COMPACT_BATCH_POLICY.batch_cap,
+        max_transient_bytes=_DEFAULT_COMPACT_BATCH_POLICY.max_transient_bytes,
+    )
+    _admission.admit(additional_bytes=workspace_bytes)
     trial = _initial_trial(basis, n_bands, initial_coefficients)
     lane_id = basis._layout.lane_id
     request = _DavidsonLaneRequest(

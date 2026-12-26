@@ -18,8 +18,9 @@ from mlx_atomistic.dft._periodic_artifact_contracts import (
 )
 from mlx_atomistic.dft._periodic_checkpoint_codec import (
     PeriodicSCFCheckpoint,
+    _load_checkpoint_state,
     _publish_checkpoint_state,
-    load_periodic_scf_checkpoint,
+    _validated_checkpoint_metadata,
 )
 from mlx_atomistic.dft._periodic_models import (
     PeriodicDFTSystem,
@@ -115,22 +116,20 @@ def run_periodic_scf_checkpointed(
 
     loaded: PeriodicSCFCheckpoint | None = None
     if resume_from is not None:
-        loaded = load_periodic_scf_checkpoint(
+        root, manifest, metadata = _validated_checkpoint_metadata(
             resume_from,
-            system=system,
-            cutoff_hartree=cutoff_hartree,
-            kpoint_mesh=kpoint_mesh,
-            execution_context=identity,
-            n_bands=n_bands,
-            config=scf_config,
-            xc_functional=xc_functional,
+            expected_identity=identity,
+            expected_calculation=calculation,
         )
         if (
             checkpoint_iteration is not None
-            and checkpoint_iteration <= loaded._state.completed_iteration
+            and checkpoint_iteration <= int(metadata["completed_iteration"])
         ):
             msg = "new checkpoint iteration must follow the resumed iteration"
             raise ValueError(msg)
+        loaded = _load_checkpoint_state(
+            root, manifest, metadata, grid_shape=system.grid.shape, identity=identity
+        )
 
     published: dict[str, object] | None = None
 

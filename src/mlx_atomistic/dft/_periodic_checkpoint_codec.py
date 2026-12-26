@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import io
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +10,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic._array_io import _read_npy_header
 from mlx_atomistic._artifact_identity import (
     ArtifactIntegrityError,
     AtomicGeneration,
@@ -343,7 +345,11 @@ def _read_npy(
         msg = "periodic checkpoint numerical payload is not a regular file"
         raise ArtifactIntegrityError(msg)
     try:
-        loaded = np.load(io.BytesIO(path.read_bytes()), allow_pickle=False)
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            _read_npy_header(stream, member=relative_path, file_size=size)
+            stream.seek(0)
+            loaded = np.load(stream, allow_pickle=False)
     except (OSError, ValueError) as error:
         msg = "periodic checkpoint numerical payload is not a safe NPY array"
         raise ArtifactIntegrityError(msg) from error
@@ -352,7 +358,7 @@ def _read_npy(
             loaded.close()
         msg = "periodic checkpoint numerical payload must be one NPY array"
         raise ArtifactIntegrityError(msg)
-    return np.array(loaded, copy=True)
+    return loaded
 
 
 def _validate_metadata_identity(
@@ -1072,12 +1078,36 @@ def load_periodic_scf_checkpoint(
         expected_identity=identity,
         expected_calculation=calculation,
     )
+    return _load_checkpoint_state(
+        root, manifest, metadata, grid_shape=system.grid.shape, identity=identity
+    )
+
+
+def _load_checkpoint_state(
+    root: Path,
+    manifest: dict[str, object],
+    metadata: dict[str, object],
+    *,
+    grid_shape: tuple[int, int, int],
+    identity: PeriodicSCFExecutionIdentity,
+) -> PeriodicSCFCheckpoint:
     declared_paths = _declared_payload_paths(manifest)
+    # Both direct loads and resumed solves reach this point after validation.
+    # The largest single coefficient or a full mixer history may coexist
+    # with the corresponding MLX arrays during conversion.
+    sizes = {
+        item["path"]: item["byte_size"]
+        for item in manifest["files"]
+        if item["path"].endswith(".npy")
+    }
+    history = sum(size for path, size in sizes.items() if "mixer/" in path)
+    staging = max(history, max(sizes.values(), default=0))
+    _admission.admit(additional_bytes=sum(sizes.values()) + staging)
     density = _load_checkpoint_density(
         root,
         metadata,
         declared_paths=declared_paths,
-        grid_shape=system.grid.shape,
+        grid_shape=grid_shape,
     )
     owned_lanes, owned_coefficients = _load_checkpoint_owners(
         root,
@@ -1088,7 +1118,7 @@ def load_periodic_scf_checkpoint(
         root,
         metadata,
         declared_paths=declared_paths,
-        grid_shape=system.grid.shape,
+        grid_shape=grid_shape,
     )
     (
         spin_densities,
@@ -1099,7 +1129,7 @@ def load_periodic_scf_checkpoint(
         root,
         metadata,
         declared_paths=declared_paths,
-        grid_shape=system.grid.shape,
+        grid_shape=grid_shape,
     )
     scalars = _load_checkpoint_scalars(metadata)
     # The validated execution identity already records how the first solve

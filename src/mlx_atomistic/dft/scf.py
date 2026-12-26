@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from operator import index as integer_index
 from time import perf_counter
 from typing import Literal
 
 import mlx.core as mx
 import numpy as np
 
+from mlx_atomistic import _admission
+from mlx_atomistic.dft._memory import _dense_hamiltonian_bytes
 from mlx_atomistic.dft.density import density_from_orbitals
 from mlx_atomistic.dft.fft import fft_backend
 from mlx_atomistic.dft.grids import RealSpaceGrid, ReciprocalGrid
@@ -202,7 +205,7 @@ class SCFResult:
         }
 
 
-def _occupations(electron_count: float, n_orbitals: int | None = None) -> list[float]:
+def _orbital_count(electron_count: float, n_orbitals: int | None) -> int:
     if electron_count <= 0.0:
         msg = "electron_count must be positive"
         raise ValueError(msg)
@@ -214,6 +217,10 @@ def _occupations(electron_count: float, n_orbitals: int | None = None) -> list[f
     if electron_count > 2.0 * n_orbitals:
         msg = "spin-unpolarized occupations cannot exceed 2 electrons per orbital"
         raise ValueError(msg)
+    return integer_index(n_orbitals)
+
+
+def _occupations(electron_count: float, n_orbitals: int) -> list[float]:
     remaining = float(electron_count)
     occupations: list[float] = []
     for _ in range(n_orbitals):
@@ -697,7 +704,7 @@ def _solve_scf_orbitals(
             density_floor=config.density_floor,
             nonlocal_operator=nonlocal_operator,
         )
-        diagonalized = DavidsonDiagonalizer(config.eigensolver_config).solve(
+        diagonalized = DavidsonDiagonalizer(config.eigensolver_config)._solve(
             operator,
             n_orbitals=n_orbitals,
             initial_orbitals=orbitals,
@@ -868,10 +875,21 @@ def run_scf(
         electron_count,
     )
     xc_functional = LDAExchangeCorrelation() if xc_functional is None else xc_functional
-    occupation_values = _occupations(electron_count_value, n_orbitals)
-    n_occ_orbitals = len(occupation_values)
+    n_occ_orbitals = _orbital_count(electron_count_value, n_orbitals)
+    if n_occ_orbitals > grid.size:
+        raise ValueError("n_orbitals cannot exceed the real-space grid size")
     solver = _choose_solver(config, grid)
     mixer = _build_mixer(config)
+    dense = solver == "dense" or (
+        solver == "davidson" and grid.size <= config.eigensolver_config.dense_fallback_size
+    )
+    field_count = 16 + 2 * mixer.history_size if isinstance(mixer, PulayDIISMixer) else 16
+    # Include the full-grid complex orbital stacks used by the legacy solver.
+    workspace_bytes = grid.size * (4 * field_count + 6 * 8 * n_occ_orbitals)
+    if dense:
+        workspace_bytes += _dense_hamiltonian_bytes(grid.size)
+    _admission.admit(additional_bytes=workspace_bytes)
+    occupation_values = _occupations(electron_count_value, n_occ_orbitals)
     timings = _empty_timings()
     total_start = perf_counter()
 

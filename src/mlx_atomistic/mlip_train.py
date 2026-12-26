@@ -23,8 +23,9 @@ import mlx.optimizers as optim
 import mlx.utils as mutils
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic._metal_precision import linear_fp32
-from mlx_atomistic.core import Cell, _bounded_metal_limit_bytes, as_mx_array
+from mlx_atomistic.core import Cell, _bounded_metal_limit_bytes, _stricter_limit, as_mx_array
 from mlx_atomistic.mlip import MLIPForceTerm, MLIPGraph
 
 # CODATA 2018 physical unit conversion constants.
@@ -117,11 +118,8 @@ def _bounded_metal_cache() -> Iterator[None]:
     limit = _bounded_metal_limit_bytes(
         cap_bytes=1_000_000_000, fraction=0.10, floor_bytes=128_000_000
     )
-    previous = mx.set_cache_limit(limit)
-    try:
+    with _stricter_limit(mx.set_cache_limit, limit):
         yield
-    finally:
-        mx.set_cache_limit(previous)
 
 
 @dataclass(frozen=True)
@@ -900,6 +898,16 @@ class BehlerParrinelloMLP(nn.Module):
         self._descriptor_standardized = False
         self._validated_z_array: mx.array | None = None
 
+        self._inference_admission = _admission.Workspace()
+        widths = (self._descriptor_dim, *config.hidden_dims, 1)
+        parameter_count = len(config.species) * sum(
+            (fan_in + 1) * fan_out
+            for fan_in, fan_out in zip(widths[:-1], widths[1:], strict=True)
+        )
+        # MLX parameters and buffers, plus FP64 random initialization and FP32 cast
+        # staging. Using the full parameter count for staging is conservative.
+        _admission.admit(additional_bytes=16 * parameter_count + 8 * self._descriptor_dim)
+
         # Prefix keys with "z" so mlx.utils.tree_unflatten preserves dict structure.
         self.species_nets = {
             f"z{z}": _SpeciesMLP(
@@ -949,7 +957,19 @@ class BehlerParrinelloMLP(nn.Module):
     def _forward_batch(
         self, vec: mx.array, adj: mx.array, atomic_numbers: mx.array
     ) -> tuple[mx.array, mx.array, mx.array, tuple[mx.array, ...]]:
-        descriptors = _compute_descriptors_batch(vec, adj, atomic_numbers, self._config)
+        config = self._config
+        batch, atoms = vec.shape[:2]
+        pair_values = atoms**2 * (16 + 4 * len(config.radial_etas))
+        angular_terms = (
+            len(config.angular_etas) * len(config.angular_zetas) * len(config.angular_lambdas)
+        )
+        if angular_terms:
+            centers = atoms if atoms <= _ANGULAR_CHUNK_THRESHOLD else _ANGULAR_CHUNK_SIZE
+            pair_values += centers * atoms**2 * (12 + 4 * angular_terms)
+        atom_values = atoms * (4 * self._descriptor_dim + 3 * sum(config.hidden_dims))
+        itemsize = 8 if vec.dtype == mx.float64 else 4
+        self._inference_admission.check(itemsize * batch * (pair_values + atom_values))
+        descriptors = _compute_descriptors_batch(vec, adj, atomic_numbers, config)
         norm_desc = (descriptors - self.descriptor_mean) / self.descriptor_std
         batch_size, n_atoms, _ = descriptors.shape
         dtype = descriptors.dtype
@@ -1076,6 +1096,10 @@ class BehlerParrinelloMLP(nn.Module):
         if set(expected) != set(state):
             missing, extra = sorted(set(expected) - set(state)), sorted(set(state) - set(expected))
             raise ValueError(f"state_dict key mismatch: missing={missing}, extra={extra}")
+        # The previous parameters stay live until all replacements are validated.
+        # The largest tensor can have an FP64 temporary and an FP32 staging copy.
+        sizes = [target.size for target in expected.values()]
+        _admission.admit(additional_bytes=4 * sum(sizes) + 12 * max(sizes, default=0))
         updates: list[tuple[str, mx.array]] = []
         for key, target in expected.items():
             val_np = _require_f64(state[key], f"state_dict[{key!r}]", tuple(target.shape))
@@ -1120,6 +1144,7 @@ class BehlerParrinelloMLP(nn.Module):
             raise ValueError(f"safetensors path must end with '.safetensors', got {src!s}")
         if not src.is_file():
             raise FileNotFoundError(f"safetensors file not found: {src}")
+        _admission.admit(additional_bytes=src.stat().st_size)
         try:
             loaded = mx.load(str(src), format="safetensors", return_metadata=True)
         except (RuntimeError, ValueError, OSError) as exc:

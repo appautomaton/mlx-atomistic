@@ -11,6 +11,7 @@ import mlx.core as mx
 import numpy as np
 
 import mlx_atomistic.dft._periodic_resume as _periodic_resume
+from mlx_atomistic import _admission
 from mlx_atomistic.dft._compact import (
     _CompactBatch,
     _CompactBatchPolicy,
@@ -18,7 +19,12 @@ from mlx_atomistic.dft._compact import (
     _remap_initial_coefficients,
     _require_layout,
 )
-from mlx_atomistic.dft._memory import _bounded_dft_allocator
+from mlx_atomistic.dft._memory import (
+    _active_plane_wave_bound,
+    _bounded_dft_allocator,
+    _compact_davidson_bytes,
+    _compact_projector_bytes,
+)
 from mlx_atomistic.dft._periodic_davidson import (
     _DavidsonEngine,
     _DavidsonLaneRequest,
@@ -688,6 +694,29 @@ class _PeriodicSCFController:
             resume_state=resume_state,
             config=scf_config,
         )
+        if not np.isfinite(cutoff_hartree) or cutoff_hartree <= 0.0:
+            raise ValueError("cutoff_hartree must be finite and positive")
+        grid_size = system.grid.size
+        active_bound = _active_plane_wave_bound(system.grid, cutoff_hartree)
+        channels = 1 if spin is None else 2
+        layout_elements = active_bound * len(kpoint_mesh.points)
+        if basis_integer_g is not None:
+            layout_elements = sum(len(values) for values in basis_integer_g)
+        reduction = kpoint_mesh._symmetry_reduction
+        setup_grid_bytes = 64 * grid_size
+        if reduction is not None:
+            operations = {
+                member.reciprocal_operation
+                for orbit in reduction.orbits
+                for member in orbit.members
+            }
+            # Each permutation has a NumPy index array, its deduplication key,
+            # and a device copy. Construct one full-grid coordinate map at a time.
+            setup_grid_bytes += (96 + 12 * len(operations)) * grid_size
+        # One shared reciprocal grid and its setup workspace, plus each
+        # compact layout's host and device indices and kinetic metadata.
+        setup_bytes = setup_grid_bytes + 56 * (active_bound + channels * layout_elements)
+        _admission.admit(additional_bytes=setup_bytes)
         if observer is not None:
             observer.emit(
                 "setup",
@@ -770,6 +799,33 @@ class _PeriodicSCFController:
                 )
             owned_indices = ownership.owned_indices
             gamma_basis = fixed_plan.gamma_basis
+            active_counts = tuple(bases[index].active_count for index in owned_indices)
+            density_fields = 24 if spin is None else 40
+            if scf_config.mixer == "diis":
+                density_fields += 2 * PulayDIISMixer.history_size
+            if density_symmetry_plan is not None:
+                density_fields += density_symmetry_plan.bucket_count
+            if scf_config.smearing is None:
+                # Direct validation can keep one real density per solved lane.
+                density_fields += channels * len(owned_indices)
+            orbital_bytes = 8 * channels * band_count * sum(active_counts)
+            if pause is not None or checkpoint_callback is not None:
+                orbital_bytes *= 2
+            workspace_bytes = (
+                4 * density_fields * grid_size + orbital_bytes
+                + _compact_davidson_bytes(
+                    grid_size,
+                    active_counts,
+                    n_bands=band_count,
+                    max_subspace_size=scf_config.davidson.max_subspace_size,
+                    batch_cap=compact_policy.batch_cap,
+                    max_transient_bytes=compact_policy.max_transient_bytes,
+                )
+                + _compact_projector_bytes(
+                    system.pseudopotentials, active_counts, projector_cache.byte_budget
+                )
+            )
+            _admission.admit(additional_bytes=workspace_bytes)
             pseudopotential_format = _periodic_pseudopotential_format(
                 system.pseudopotentials
             )
