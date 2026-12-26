@@ -4,12 +4,13 @@
 Usage (from primary checkout or any linked worktree):
 
     uv run --no-project scripts/worktree.py create NAME [--base REF] [--branch BRANCH]
+    uv run --no-project scripts/worktree.py run python -m pytest
     uv run --no-project scripts/worktree.py list
     uv run --no-project scripts/worktree.py remove NAME
 
 Resolves PRIMARY via Git so trees never nest, branches from a freshly fetched
-origin/main by default, syncs a per-tree test .venv via `uv sync --locked`, symlinks
-shared `vendors/`, `results/models`, and `results/reference-inputs` (read-only
+origin/main by default, runs tools from the primary .venv with local src/ first,
+symlinks shared `vendors/`, `results/models`, and `results/reference-inputs` (read-only
 by convention), keeps per-tree `results/` isolated inside the worktree, blocks
 removal of dirty or unarchived outputs, preserves branches unconditionally, and
 keeps failed checkouts intact.
@@ -36,6 +37,7 @@ STRIP_ENV = (
     "VIRTUAL_ENV",
     "VIRTUAL_ENV_PROMPT",
     "UV_ACTIVE",
+    "UV_NO_PROJECT",
     "CONDA_PREFIX",
     "CONDA_DEFAULT_ENV",
     "PYTHONHOME",
@@ -117,11 +119,41 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
-def sanitized_uv_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ if base_env is None else base_env)
-    for key in STRIP_ENV:
-        env.pop(key, None)
-    return env
+def run_in_worktree(command: list[str], *, repo: Path | None = None) -> None:
+    """Run a primary environment tool with this checkout's code and working directory."""
+    if not command or not command[0] or Path(command[0]).name != command[0]:
+        raise WorktreeError("Expected a tool name from the primary .venv/bin, e.g. python or ruff.")
+    primary, current, _ = resolve_roots(repo)
+    venv = primary / ".venv"
+    bin_dir = venv / "bin"
+    tool = bin_dir / command[0]
+    if not (venv / "pyvenv.cfg").is_file() or not (bin_dir / "python").is_file():
+        raise WorktreeError(f"Missing shared environment. Run `uv sync --locked` in {primary}.")
+    if not tool.is_file() or not os.access(tool, os.X_OK):
+        raise WorktreeError(f"Tool is not installed in the shared environment: {tool}")
+    for name in (".python-version", "uv.lock"):
+        local = current / name
+        base = primary / name
+        if not local.is_file() or not base.is_file() or local.read_bytes() != base.read_bytes():
+            raise WorktreeError(f"{name} is missing or differs from {primary}. Check dependencies.")
+    src = current / "src"
+    if not (src / "mlx_atomistic" / "__init__.py").is_file():
+        raise WorktreeError(f"Missing local package under {src}. Refusing to import primary code.")
+
+    env = {key: value for key, value in os.environ.items() if key not in STRIP_ENV}
+    env.update(
+        VIRTUAL_ENV=str(venv),
+        UV_PROJECT_ENVIRONMENT=str(venv),
+        UV_NO_SYNC="1",
+        PYTHONPATH=str(src),
+        PYTHONDONTWRITEBYTECODE="1",
+        PATH=os.pathsep.join((str(bin_dir), os.environ.get("PATH", os.defpath))),
+    )
+    try:
+        os.chdir(current)
+        os.execve(tool, [str(tool), *command[1:]], env)
+    except OSError as exc:
+        raise WorktreeError(f"Cannot run {tool}: {exc}") from exc
 
 
 def _symlink_matches(link: Path, expected: str | None) -> bool:
@@ -272,9 +304,7 @@ def create_worktree(
     repo: Path | None = None,
     base: str | None = None,
     branch: str | None = None,
-    sync: bool = True,
     offline: bool = False,
-    uv_bin: str = "uv",
 ) -> dict[str, Any]:
     validate_name(name)
     primary, current, entries = resolve_roots(repo)
@@ -359,30 +389,6 @@ def create_worktree(
     }
     _write_meta(meta_file, meta)
 
-    if sync:
-        cmd = [uv_bin, "sync", "--locked", *(["--offline"] if offline else [])]
-        try:
-            proc = subprocess.run(
-                cmd, cwd=target, env=sanitized_uv_env(), text=True, capture_output=True, check=False
-            )
-        except FileNotFoundError as exc:
-            raise WorktreeError(
-                f"uv executable not found ({uv_bin!r}). Worktree preserved at {target} "
-                f"(branch {branch_name}) for manual recovery."
-            ) from exc
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()
-            raise WorktreeError(
-                f"`{' '.join(cmd)}` failed:\n{detail}\n"
-                f"Worktree preserved at {target} (branch {branch_name}). Fix and retry "
-                f"`uv sync --locked` there, or run `scripts/worktree.py remove {name}` if clean."
-            )
-        venv = target / ".venv"
-        if not venv.is_dir() or venv.is_symlink():
-            raise WorktreeError(
-                f"Expected per-tree .venv at {venv}. Worktree preserved at {target}."
-            )
-
     return meta
 
 
@@ -422,7 +428,7 @@ def list_worktrees(*, repo: Path | None = None) -> dict[str, Any]:
                     "branch": entry.get("branch"),
                     "head": (entry.get("head") or "")[:7],
                     "status": status,
-                    "venv": (path / ".venv").is_dir() and not (path / ".venv").is_symlink(),
+                    "local_venv": os.path.lexists(path / ".venv"),
                 }
             )
         else:
@@ -497,17 +503,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=None, help="Path inside the Git repository.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_create = sub.add_parser("create", help="Create a linked worktree, links, and test .venv.")
+    p_create = sub.add_parser("create", help="Create a linked worktree without a new environment.")
     p_create.add_argument("name", help="Lowercase worktree name under .agents/worktrees/.")
     p_create.add_argument(
         "--base", help="Start from this ref (default: fresh origin/main, or HEAD without origin)."
     )
     p_create.add_argument("--branch", default=None, help="New branch name (default: feat/<name>).")
-    p_create.add_argument("--no-sync", action="store_true", help="Skip `uv sync --locked`.")
     p_create.add_argument(
-        "--offline", action="store_true", help="Use cached origin/main and run uv sync offline."
+        "--offline", action="store_true", help="Use the cached origin/main without fetching."
     )
 
+    p_run = sub.add_parser("run", help="Use the primary .venv and the current checkout's src/.")
+    p_run.add_argument("command", nargs=argparse.REMAINDER, metavar="TOOL ...")
     sub.add_parser("list", help="List primary checkout, managed worktrees, and other worktrees.")
     p_rm = sub.add_parser("remove", help="Remove a clean managed worktree (keeps Git branch).")
     p_rm.add_argument("name", help="Managed worktree name to remove.")
@@ -520,23 +527,25 @@ def main(argv: list[str] | None = None) -> int:
                 repo=args.repo,
                 base=args.base,
                 branch=args.branch,
-                sync=not args.no_sync,
                 offline=args.offline,
             )
             print(f"Created: {res['path']}")
             print(f"Base:    {res['base_source']}")
             print(f"Branch:  {res['branch']} (from {res['base_commit'][:7]})")
+        elif args.cmd == "run":
+            run_in_worktree(args.command, repo=args.repo)
         elif args.cmd == "list":
             info = list_worktrees(repo=args.repo)
             p = info["primary"]
             head = (p.get("head") or "")[:7]
             print(f"Primary: {p['path']} [{p.get('branch') or 'detached'} @ {head}]")
+            print(f"Shared environment: {p['path'] / '.venv'}")
             for m in info["managed"]:
                 tag = "" if m["managed"] else ", unmanaged"
-                venv = "venv" if m["venv"] else "no-venv"
+                local = ", local .venv present" if m["local_venv"] else ""
                 print(
                     f"  {m['name']}: [{m['branch'] or 'detached'} @ {m['head']}] "
-                    f"{m['status']} ({venv}{tag}) -> {m['path']}"
+                    f"{m['status']}{local}{tag} -> {m['path']}"
                 )
             for o in info["other"]:
                 print(f"  other: {o['path']} [{o['branch'] or 'detached'} @ {o['head']}]")

@@ -117,8 +117,8 @@ uv run --no-project --python 3.13 --with mlx-atomistic \
   python -c "import mlx_atomistic as ma; print(ma.__version__)"
 ```
 
-For minimal everyday development from a checkout (uses `.python-version` 3.13 and installs
-the core package plus the lightweight `test` group into the checkout's single `.venv`):
+For everyday development, install the core package and lightweight `test` group once
+in the primary checkout's `.venv` using Python 3.13.
 
 ```bash
 uv sync --locked
@@ -156,17 +156,29 @@ without an `origin` remote default to the calling checkout's committed `HEAD`.
 
 - Pass `--base HEAD` to build on the current branch or `--base <SHA>` to pin a local commit.
   An explicit `--base origin/main` also refreshes that ref.
-- Pass `--offline` to use the cached `origin/main` and cached wheels. A cached ref can
-  be stale. If it is missing, fetch first or choose an explicit local base.
-- Pass `--no-sync` to skip environment setup. The Git refresh still runs unless offline.
+- Pass `--offline` to use the cached `origin/main`. If the ref is missing, fetch first
+  or choose an explicit local base.
 
-The script resolves the primary checkout via Git and runs `uv sync --locked` with inherited
-`UV_PROJECT_ENVIRONMENT` and `VIRTUAL_ENV` stripped so the worktree gets its own test
-`.venv` from the global `uv` cache via copy-on-write. Shared `.env` (when
-present), `vendors/`, `results/models`, and `results/reference-inputs` are linked by symlink
-when present (read-only by convention, not enforced by the OS), per-tree outputs stay isolated
-inside the worktree's own `results/` directory, failed setup leaves the checkout intact for
-recovery, and `remove` blocks on dirty or unarchived outputs while keeping the Git branch intact.
+All linked worktrees share the primary checkout's `.venv`. Creating a worktree never
+installs dependencies or changes that environment. From a linked checkout, run
+project tools with the worktree runner.
+
+```bash
+uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider
+uv run --no-project scripts/worktree.py run ruff check --no-cache src tests scripts
+```
+
+The runner selects tools in the primary `.venv/bin`, puts the current checkout's
+`src/` first on `PYTHONPATH`, and disables bytecode writes and automatic dependency
+sync for child commands. It stops if `.python-version` or `uv.lock` differs from the
+primary checkout. Coordinate dependency updates there before running more jobs.
+Plain `uv run` in a linked worktree can create another environment. A symlink to
+the shared `.venv` would let a sync change other workers' editable imports.
+
+The script links shared `.env`, `vendors/`, `results/models`, and
+`results/reference-inputs` when present. Treat these as read-only. Each worktree
+has its own `results/` directory. The `remove` command blocks on dirty files or
+unarchived outputs and keeps the Git branch intact.
 
 For short one-off runs where local bytecode or pytest caches are unwanted, pass
 `PYTHONDONTWRITEBYTECODE=1` and `pytest -p no:cacheprovider` rather than disabling the global

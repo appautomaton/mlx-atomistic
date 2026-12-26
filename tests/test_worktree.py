@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -79,36 +78,6 @@ def _init_repo(
     return repo.resolve()
 
 
-def _make_uv_stub(tmp_path: Path, mode: str) -> tuple[Path, Path]:
-    log = tmp_path / f"uv-{mode}.json"
-    stub = tmp_path / f"uv-{mode}.py"
-    stub.write_text(
-        f"""#!{sys.executable}
-import json, os, pathlib, sys
-cwd = pathlib.Path.cwd()
-pathlib.Path({str(log)!r}).write_text(json.dumps({{
-    "argv": sys.argv[1:],
-    "cwd": str(cwd.resolve()),
-    "env": {{
-        k: os.environ.get(k) for k in ("UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV", "UV_CACHE_DIR")
-    }},
-}}))
-mode = {mode!r}
-if mode == "ok":
-    (cwd / ".venv" / "bin").mkdir(parents=True, exist_ok=True)
-    sys.exit(0)
-if mode == "fail_dirty":
-    (cwd / "notes.txt").write_text("keep\\n")
-    (cwd / ".env").write_text("SECRET=1\\n")
-    sys.exit(42)
-sys.exit(2)
-""",
-        encoding="utf-8",
-    )
-    stub.chmod(stub.stat().st_mode | stat.S_IXUSR)
-    return stub, log
-
-
 def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     base_sha = _git(repo, "rev-parse", "HEAD")
@@ -117,12 +86,13 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     (repo / "README.md").write_text("dirty\n", encoding="utf-8")
     (repo / "untracked.txt").write_text("wip\n", encoding="utf-8")
 
-    a = wt.create_worktree("alpha", repo=repo, sync=False)
+    a = wt.create_worktree("alpha", repo=repo)
     wt_a = Path(a["path"])
     assert wt_a == repo / ".agents" / "worktrees" / "alpha"
     assert a["branch"] == "feat/alpha"
     assert a["base_commit"] == base_sha
     assert (wt_a / "README.md").read_text(encoding="utf-8") == "demo\n"
+    assert not os.path.lexists(wt_a / ".venv")
     assert _git(wt_a, "status", "--porcelain") == ""
 
     # Real results/ dir keeps git check-ignore working inside worktrees, and git add -A stays empty.
@@ -137,10 +107,12 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
     ).resolve()
 
     # Creating from a subdirectory inside linked worktree alpha still targets PRIMARY.
-    b = wt.create_worktree("beta", repo=wt_a / "pkg", sync=False)
+    b = wt.create_worktree("beta", repo=wt_a / "pkg")
     wt_b = Path(b["path"])
     assert wt_b == repo / ".agents" / "worktrees" / "beta"
     assert not (wt_a / ".agents").exists()
+    assert not os.path.lexists(wt_b / ".venv")
+    assert not any(m["local_venv"] for m in wt.list_worktrees(repo=wt_b)["managed"])
 
     # Per-tree results stay isolated, and unarchived results block removal until moved/cleaned.
     (wt_a / "results" / "out.json").write_text('{"a": 1}\n', encoding="utf-8")
@@ -168,7 +140,7 @@ def test_create_list_remove_primary_and_linked_isolation(tmp_path: Path) -> None
 
 def test_remove_blocks_if_reference_inputs_symlink_is_replaced(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
-    created = wt.create_worktree("refguard", repo=repo, sync=False)
+    created = wt.create_worktree("refguard", repo=repo)
     wt_path = Path(created["path"])
     ref_link = wt_path / "results" / "reference-inputs"
     ref_link.unlink()
@@ -185,10 +157,17 @@ def test_default_base_refreshes_origin_main_even_from_linked_tree(tmp_path: Path
     repo = tmp_path / "clone"
     _git(tmp_path, "clone", str(upstream), str(repo))
     original = _git(repo, "rev-parse", "HEAD")
-    linked = Path(wt.create_worktree("first", repo=repo, sync=False)["path"])
+    linked = Path(wt.create_worktree("first", repo=repo)["path"])
     _git(
-        linked, "-c", "user.name=Test", "-c", "user.email=test@example.com",
-        "commit", "--allow-empty", "-m", "private feature",
+        linked,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "private feature",
     )
     feature = _git(linked, "rev-parse", "HEAD")
     (repo / "README.md").write_text("local edits\n", encoding="utf-8")
@@ -197,7 +176,7 @@ def test_default_base_refreshes_origin_main_even_from_linked_tree(tmp_path: Path
     latest = _git(upstream, "rev-parse", "HEAD")
     assert _git(repo, "rev-parse", "origin/main") == original
 
-    created = wt.create_worktree("next", repo=linked / "pkg", sync=False)
+    created = wt.create_worktree("next", repo=linked / "pkg")
     target = Path(created["path"])
     assert created["base_commit"] == _git(target, "rev-parse", "HEAD") == latest
     assert json.loads(wt._meta_path(repo, "next").read_text())["base_commit"] == latest
@@ -212,12 +191,12 @@ def test_unreachable_origin_never_silently_uses_stale_main(tmp_path: Path, capsy
     repo = _init_repo(tmp_path)
     _git(repo, "remote", "add", "origin", str(tmp_path / "missing"))
     with pytest.raises(wt.WorktreeError, match="origin/main"):
-        wt.create_worktree("missing", repo=repo, sync=False, offline=True)
+        wt.create_worktree("missing", repo=repo, offline=True)
     _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     cached = _git(repo, "rev-parse", "HEAD")
     _git(repo, "commit", "--allow-empty", "-m", "local only")
     local = _git(repo, "rev-parse", "HEAD")
-    argv = ["--repo", str(repo), "create", "example", "--no-sync"]
+    argv = ["--repo", str(repo), "create", "example"]
     assert wt.main(argv) == 1
     assert "origin/main" in capsys.readouterr().err
     assert not (repo / wt.WORKTREES_REL).exists()
@@ -227,7 +206,7 @@ def test_unreachable_origin_never_silently_uses_stale_main(tmp_path: Path, capsy
     output = capsys.readouterr()
     assert "offline" in (output.out + output.err).lower()
     assert _git(repo, "rev-parse", "feat/example") == cached
-    pinned = wt.create_worktree("pinned", repo=repo, base="HEAD", sync=False)
+    pinned = wt.create_worktree("pinned", repo=repo, base="HEAD")
     assert pinned["base_commit"] == local
 
 
@@ -236,7 +215,7 @@ def test_dotenv_symlink_is_linked_and_replacement_blocks_remove(tmp_path: Path) 
     primary_env = repo / ".env"
     primary_env.write_text("MLX_ATOMISTIC_REF_PYTHON=/tmp/ref-python\n", encoding="utf-8")
 
-    created = wt.create_worktree("envlink", repo=repo, sync=False)
+    created = wt.create_worktree("envlink", repo=repo)
     wt_path = Path(created["path"])
     wt_env = wt_path / ".env"
     assert wt_env.is_symlink()
@@ -262,7 +241,7 @@ def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     for bad in ("", "../x", "a/b", ".dot", "-dash", "Upper", "a..b", "a.", "a.lock"):
         with pytest.raises(wt.WorktreeError):
-            wt.create_worktree(bad, repo=repo, sync=False)
+            wt.create_worktree(bad, repo=repo)
         with pytest.raises(wt.WorktreeError):
             wt.remove_worktree(bad, repo=repo)
 
@@ -270,7 +249,7 @@ def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
     outside.mkdir()
     os.symlink(outside, repo / ".agents")
     with pytest.raises(wt.WorktreeError, match="symlinked directory"):
-        wt.create_worktree("ok", repo=repo, sync=False)
+        wt.create_worktree("ok", repo=repo)
     (repo / ".agents").unlink()
 
     # Preexisting path and preexisting branch are never touched or destroyed.
@@ -278,49 +257,85 @@ def test_name_traversal_symlink_and_preexisting_guards(tmp_path: Path) -> None:
     pre.mkdir(parents=True)
     (pre / "keep.txt").write_text("safe\n", encoding="utf-8")
     with pytest.raises(wt.WorktreeError, match="already exists"):
-        wt.create_worktree("taken", repo=repo, sync=False)
+        wt.create_worktree("taken", repo=repo)
     assert (pre / "keep.txt").read_text(encoding="utf-8") == "safe\n"
 
     _git(repo, "branch", "feat/used")
     used_sha = _git(repo, "rev-parse", "refs/heads/feat/used")
     with pytest.raises(wt.WorktreeError, match="Branch .* already exists"):
-        wt.create_worktree("used", repo=repo, sync=False)
+        wt.create_worktree("used", repo=repo)
     assert _git(repo, "rev-parse", "refs/heads/feat/used") == used_sha
 
 
-def test_uv_env_sanitization_and_failed_setup_preserved(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_uses_primary_tools_with_local_code(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
-    monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/tmp/wrong")
-    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/wrong")
-    monkeypatch.setenv("UV_CACHE_DIR", "/tmp/shared-cache")
+    package = repo / "src" / "mlx_atomistic"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("ORIGIN = 'primary'\n")
+    (repo / ".python-version").write_text("3.13\n")
+    (repo / "uv.lock").write_text("locked\n")
+    _git(repo, "add", "src", "uv.lock", ".python-version")
+    _git(repo, "commit", "-m", "seed project")
+    local = Path(wt.create_worktree("feature", repo=repo)["path"])
+    local_init = local / "src" / "mlx_atomistic" / "__init__.py"
+    local_init.write_text("ORIGIN = 'feature'\n")
 
-    ok_stub, ok_log = _make_uv_stub(tmp_path, "ok")
-    created = wt.create_worktree("synced", repo=repo, sync=True, uv_bin=str(ok_stub))
-    data = json.loads(ok_log.read_text(encoding="utf-8"))
-    assert data["argv"] == ["sync", "--locked"]
-    assert data["cwd"] == str(Path(created["path"]).resolve())
-    assert data["env"]["UV_PROJECT_ENVIRONMENT"] is None
-    assert data["env"]["VIRTUAL_ENV"] is None
-    assert data["env"]["UV_CACHE_DIR"] == "/tmp/shared-cache"
+    # Use a lightweight stand-in for the primary interpreter. Never install anything.
+    venv = repo / ".venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").touch()
+    (venv / "bin" / "python").symlink_to(sys.executable)
+    probe = """
+import json, os, pathlib, mlx_atomistic
+print(json.dumps([
+    str(pathlib.Path.cwd()), mlx_atomistic.ORIGIN, os.environ["VIRTUAL_ENV"],
+    os.environ["UV_PROJECT_ENVIRONMENT"], os.environ["UV_NO_SYNC"],
+    os.environ["PYTHONPATH"], os.environ["PATH"].split(os.pathsep)[0],
+]))
+"""
+    argv = [sys.executable, str(SCRIPT_PATH), "run", "python", "-B", "-c", probe]
+    env = dict(
+        os.environ,
+        UV_PROJECT_ENVIRONMENT="/wrong",
+        VIRTUAL_ENV="/wrong",
+        PYTHONPATH=str(repo / "src"),
+    )
+    for checkout, origin in ((local, "feature"), (repo, "primary")):
+        proc = subprocess.run(
+            argv, cwd=checkout / "pkg", env=env, text=True, capture_output=True, check=True
+        )
+        assert json.loads(proc.stdout) == [
+            str(checkout),
+            origin,
+            str(venv),
+            str(venv),
+            "1",
+            str(checkout / "src"),
+            str(venv / "bin"),
+        ]
+    assert not os.path.lexists(local / ".venv")
+    local_init.unlink()
+    proc = subprocess.run(argv, cwd=local, text=True, capture_output=True)
+    assert proc.returncode == 1 and "Missing local package" in proc.stderr
+    (local / "uv.lock").write_text("other dependencies\n")
+    proc = subprocess.run(argv, cwd=local, text=True, capture_output=True)
+    assert proc.returncode == 1 and "uv.lock" in proc.stderr
+    assert (repo / "uv.lock").read_text() == "locked\n"
 
-    # Failed uv sync preserves checkout, new files, links, metadata, and branch (no force delete).
-    dirty_stub, _ = _make_uv_stub(tmp_path, "fail_dirty")
-    with pytest.raises(wt.WorktreeError, match="Worktree preserved"):
-        wt.create_worktree("failed", repo=repo, sync=True, uv_bin=str(dirty_stub))
-    wt_fail = repo / ".agents" / "worktrees" / "failed"
-    assert (wt_fail / "notes.txt").read_text(encoding="utf-8") == "keep\n"
-    assert (wt_fail / ".env").read_text(encoding="utf-8") == "SECRET=1\n"
-    assert (wt_fail / "results" / "models").is_symlink()
-    assert (repo / ".agents" / "worktrees" / ".meta" / "failed.json").is_file()
-    assert _git(repo, "branch", "--list", "feat/failed") != ""
+
+def test_run_refuses_missing_environment_or_external_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    missing = SCRIPT_PATH.parent / "missing-primary"
+    monkeypatch.setattr(wt, "resolve_roots", lambda repo: (missing, missing, []))
+    with pytest.raises(wt.WorktreeError, match="uv sync --locked"):
+        wt.run_in_worktree(["python"])
+    for command in ([], ["../other/python"], ["/usr/bin/python"]):
+        with pytest.raises(wt.WorktreeError, match="tool name"):
+            wt.run_in_worktree(command)
 
 
 def test_remove_guards_and_unconditional_branch_preservation(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
-    ok_stub, _ = _make_uv_stub(tmp_path, "ok")
-    created = wt.create_worktree("guard", repo=repo, sync=True, uv_bin=str(ok_stub))
+    created = wt.create_worktree("guard", repo=repo)
     wt_path = Path(created["path"])
 
     # Ephemeral caches are allowed on clean removal.
@@ -372,7 +387,7 @@ def test_cli_subprocess_smoke(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path, vendors=False, models=False, reference_inputs=False)
     for args in (
         ["--help"],
-        ["create", "cli-ok", "--no-sync"],
+        ["create", "cli-ok"],
         ["list"],
         ["remove", "cli-ok"],
     ):

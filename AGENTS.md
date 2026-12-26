@@ -11,8 +11,9 @@ sits on the `mlx_atomistic` runtime path or generates trajectories in its place.
 ## Shared rules
 
 - Run Python, tests, linters, and scripts from the repository root through `uv`
-  targeting Python 3.13 (`.python-version`). Plain `uv sync` (or
-  `uv sync --locked`) installs the lightweight `test` group for everyday work.
+  targeting Python 3.13 (`.python-version`). Run `uv sync --locked` only in the
+  primary checkout. Linked worktrees share that environment through the
+  [worktree runner](#worktrees-and-parallel-work).
   Do not add heavyweight dependencies without a concrete need, and keep
   gitignored `vendors/` and `results/` out of the runtime and packaging paths.
 - For OpenMM, PySCF, or other external reference runs, use a persistent
@@ -93,9 +94,17 @@ The script's `--offline` flag uses a cached remote ref that may be stale.
 Creating a tree never fast-forwards the primary checkout.
 
 Keep the primary checkout on `main` and never switch branches inside a worktree
-that another session is using. Inside your assigned worktree, write only in that
-tree and its `results/` directory, and use its own `.venv` rather than creating
-extra environments or downloading models unless the assignment asks for them.
+that another session is using. Write only in your assigned worktree. Run tools
+from its root using the primary checkout's single `.venv` and the local `src/`.
+
+    uv run --no-project scripts/worktree.py run python -m pytest -p no:cacheprovider
+    uv run --no-project scripts/worktree.py run ruff check --no-cache src tests scripts
+
+Use this wrapper for project commands in linked checkouts. Plain `uv run` can
+create a local environment. Never run `uv sync`, change shared packages or
+create a `.venv` symlink from a worktree. Coordinate dependency changes in the
+primary checkout. Avoid model downloads unless the assignment requests them.
+
 The linked `.env` (when present), `vendors/`, `results/models`, and
 `results/reference-inputs` paths are symlinks (read-only by convention, not
 enforced by the OS), so treat them strictly as read-only inputs and keep the
@@ -110,7 +119,7 @@ merge. Leave host-managed or detached checkouts with their owner.
 ## Where to look for this task
 
 - [`README.md`](README.md): quick start, worktree flags (`--base`, `--branch`,
-  `--no-sync`, `--offline`), optional short-job cache flags, and editor
+  `--offline`), the shared environment, optional short-job cache flags, and editor
   exclusions.
 - [`docs/runtime-boundaries.md`](docs/runtime-boundaries.md): runtime vs
   reference engines, `vendors/`, and `results/` boundaries.
