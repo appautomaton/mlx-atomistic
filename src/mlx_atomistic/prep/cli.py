@@ -20,9 +20,6 @@ from mlx_atomistic.io import (
     ScalarLogReporter,
     SimulationCheckpoint,
     StreamingDCDReporter,
-    load_npz_trajectory,
-    load_simulation_checkpoint,
-    read_dcd_frames,
     write_xyz,
 )
 from mlx_atomistic.md import (
@@ -32,6 +29,7 @@ from mlx_atomistic.md import (
     simulate_nvt,
 )
 from mlx_atomistic.minimize import minimize_energy
+from mlx_atomistic.prep._inspect import inspect_dcd, inspect_npz
 from mlx_atomistic.prep.builder import (
     DEFAULT_FORCEFIELD_FILES,
     XMLForceField,
@@ -1099,44 +1097,10 @@ def _cmd_inspect(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     if suffix == ".dcd":
-        dcd = read_dcd_frames(target)
-        return {
-            "kind": "dcd_trajectory",
-            "path": str(target),
-            "n_frames": dcd.n_frames,
-            "n_atoms": dcd.n_atoms,
-            "dt": dcd.dt,
-            "istart": dcd.istart,
-            "nsavc": dcd.nsavc,
-            "has_unit_cell": dcd.unit_cell_lengths is not None,
-            "first_cell": (
-                None if dcd.unit_cell_lengths is None else dcd.unit_cell_lengths[0].tolist()
-            ),
-        }
+        return inspect_dcd(target)
 
     if suffix == ".npz":
-        try:
-            traj = load_npz_trajectory(target)
-            return {
-                "kind": "npz_trajectory",
-                "path": str(target),
-                "n_frames": int(traj.sampled_positions.shape[0]),
-                "n_atoms": int(traj.sampled_positions.shape[1]),
-                "steps": traj.sampled_steps.tolist(),
-                "final_potential_energy": (
-                    float(traj.potential_energy[-1]) if traj.potential_energy.size else None
-                ),
-            }
-        except Exception:
-            ckpt = load_simulation_checkpoint(target)
-            return {
-                "kind": "simulation_checkpoint",
-                "path": str(target),
-                "n_atoms": int(ckpt.positions.shape[0]),
-                "step": int(ckpt.step),
-                "time_ps": float(ckpt.time),
-                "force_terms": list(ckpt.force_terms),
-            }
+        return inspect_npz(target)
 
     if suffix == ".xml":
         ff = XMLForceField(target)
