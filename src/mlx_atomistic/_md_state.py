@@ -84,6 +84,7 @@ class SimulationConfig:
     wrap_positions: bool = True
     runtime_profile: bool = False
     retain_sampled_frames: bool = True
+    retain_diagnostics: bool = True
     max_barostat_proposal_history: int | None = None
 
     @classmethod
@@ -95,6 +96,7 @@ class SimulationConfig:
         sample_interval: int = 1000,
         diagnostic_interval: int = 1000,
         retain_sampled_frames: bool = False,
+        retain_diagnostics: bool = False,
         pressure_diagnostics: bool = False,
         **kwargs: Any,
     ) -> SimulationConfig:
@@ -110,6 +112,10 @@ class SimulationConfig:
             retain_sampled_frames: Whether to accumulate sampled coordinate and
                 velocity frames in memory. Defaults to ``False`` so long runs
                 stream frames through reporters instead of growing RAM.
+            retain_diagnostics: Whether to accumulate full diagnostic time
+                series in memory. Defaults to ``False`` so long runs retain only
+                the latest diagnostic snapshot while streaming all events to
+                reporters.
             pressure_diagnostics: Whether to compute configurational virial and
                 pressure tensors at each diagnostic step. Defaults to ``False``.
             **kwargs: Additional `SimulationConfig` fields forwarded directly to
@@ -125,6 +131,7 @@ class SimulationConfig:
             sample_interval=sample_interval,
             diagnostic_interval=diagnostic_interval,
             retain_sampled_frames=retain_sampled_frames,
+            retain_diagnostics=retain_diagnostics,
             pressure_diagnostics=pressure_diagnostics,
             **kwargs,
         )
