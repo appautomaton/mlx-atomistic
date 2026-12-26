@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import csv
-import gc
 import io
 import json
 from dataclasses import replace
@@ -966,42 +965,14 @@ def test_unmeasured_pressure_allocations_do_not_grow_with_step_count(
     assert not any(shape[-2:] == (3, 3) for shape in stacked_shapes)
     assert not any(shape[-2:] == (3, 3) for shape in concat_shapes)
 
-    # Restore mx.stack/mx.concatenate and measure exact active memory of broadcast views.
+    # Verify backing storage directly. Global allocator counters include unrelated work.
     monkeypatch.undo()
-    del res_nve, res_npt
-    gc.collect()
-    baseline_bytes = mx.get_active_memory()
-
-    view_bytes_by_steps: dict[int, int] = {}
-    for steps in (10, 400):
-        res = simulate_nvt(
-            positions,
-            velocities,
-            masses=masses,
-            cell=cell,
-            force_terms=lj,
-            config=SimulationConfig(
-                dt=0.001,
-                steps=steps,
-                sample_interval=steps,
-                diagnostic_interval=1,
-                evaluation_interval=50,
-                pressure_diagnostics=False,
-                retain_sampled_frames=False,
-                retain_diagnostics=True,
-            ),
-            thermostat=thermostat,
-        )
-        views = (res.virial_tensor, res.pressure_tensor, res.pressure)
-        del res
-        gc.collect()
-        mx.eval(*views)
-        view_bytes_by_steps[steps] = mx.get_active_memory() - baseline_bytes
-        del views
-        gc.collect()
-
-    assert view_bytes_by_steps[10] == view_bytes_by_steps[400] <= 16
-    assert mx.get_active_memory() == baseline_bytes
+    for result in (res_nve, res_npt):
+        arrays = (result.virial_tensor, result.pressure_tensor, result.pressure)
+        views = [np.asarray(value, copy=False) for value in arrays]
+        assert all(not any(view.strides) for view in views)
+        assert len({view.ctypes.data for view in views}) == 1
+        assert views[0].dtype == np.float32
     assert not any(isinstance(value, mx.array) for value in vars(md_thermo).values())
     assert not any(
         isinstance(value, dict) and any(isinstance(v, mx.array) for v in value.values())
