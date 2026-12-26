@@ -24,8 +24,8 @@ from mlx_atomistic._session.carry import (
     _validate_checkpoint_constraints_and_virtual_sites,
     _validate_checkpoint_force_terms,
 )
+from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
-    BoundedDiagnosticSummary,
     BoundedFrameStore,
     ExportEstimate,
     RetentionPolicy,
@@ -279,6 +279,8 @@ class Simulation:
         )
         self._diagnostics = BoundedDiagnosticSummary(
             max_records=self._retention.max_diagnostic_records,
+            block_size=self._retention.diagnostic_block_size,
+            measure_pressure=self._pressure_diagnostics,
         )
         self._sinks: list[RuntimeReporter] = list(sinks)
 
@@ -1081,7 +1083,6 @@ class Simulation:
                 cell=self.cell,
                 metadata=metadata,
                 max_bytes=max_bytes,
-                include_pressure=self._pressure_diagnostics,
             )
         if resolved in {"checkpoint", "ckpt"}:
             return export_checkpoint(

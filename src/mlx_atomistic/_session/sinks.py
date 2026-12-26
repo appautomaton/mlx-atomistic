@@ -10,8 +10,8 @@ from typing import Any, BinaryIO, TextIO
 import numpy as np
 
 from mlx_atomistic._session.npz import needs_cell_history, write_archive, write_npz
+from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
-    BoundedDiagnosticSummary,
     BoundedFrameStore,
     ExportEstimate,
     estimate_export_bytes,
@@ -105,7 +105,6 @@ def export_npz(
     cell: Cell | None = None,
     metadata: dict[str, Any] | None = None,
     max_bytes: int | None = None,
-    include_pressure: bool = False,
 ) -> dict[str, Any]:
     """Export retained frames and bounded scalar diagnostics to an NPZ file or stream.
 
@@ -143,7 +142,8 @@ def export_npz(
     records = diagnostics.records()
 
     def column(name: str, dtype=np.float32) -> np.ndarray:
-        return np.asarray([0 if r[name] is None else r[name] for r in records], dtype=dtype)
+        missing = np.nan if np.issubdtype(dtype, np.floating) else 0
+        return np.asarray([missing if r[name] is None else r[name] for r in records], dtype=dtype)
 
     arrays = {
         "symbols": np.asarray([] if symbols is None else symbols, dtype=str),
@@ -160,8 +160,8 @@ def export_npz(
         "rebuild_count": column("rebuild_count", np.int32),
         "constraint_max_error": column("constraint_max_error"),
     }
-    if include_pressure or diagnostics.has_pressure_measurements:
-        arrays["pressure"] = column("pressure")
+    if any(row["pressure"] is not None for row in records):
+        arrays["pressure"] = np.asarray([row["pressure"] for row in records], dtype=np.float32)
     if not frame_store.policy.retain_velocities:
         arrays["sampled_velocities"] = np.empty((0, frame_store.n_atoms, 3), dtype=np.float32)
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -14,17 +13,6 @@ from mlx_atomistic.md import ReporterEvent
 
 RetentionMode = Literal["none", "strict", "ring"]
 
-_SCALAR_DIAGNOSTIC_FIELDS: tuple[str, ...] = (
-    "potential_energy",
-    "kinetic_energy",
-    "total_energy",
-    "temperature",
-    "pressure",
-    "volume",
-    "constraint_max_error",
-    "pair_count",
-    "rebuild_count",
-)
 _DCD_FIXED_HEADER_BYTES = 84 + 8 + (4 + 80 + 8) + (4 + 8)
 _DCD_UNIT_CELL_RECORD_BYTES = 48 + 8
 _NPZ_ENTRY_ZIP_OVERHEAD_BYTES = 256
@@ -62,13 +50,15 @@ class RetentionPolicy:
         retain_velocities: Whether retained frames also store float32 velocities
             alongside coordinates. Defaults to ``False``.
         max_diagnostic_records: Maximum number of recent scalar diagnostic
-            records kept in the bounded summary ring. Defaults to ``256``.
+            records and completed block means to keep for each history.
+        diagnostic_block_size: Optional number of diagnostic events in a non-overlapping block.
     """
 
     mode: RetentionMode = "none"
     max_bytes: int | None = None
     retain_velocities: bool = False
     max_diagnostic_records: int = 256
+    diagnostic_block_size: int | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"none", "strict", "ring"}:
@@ -93,19 +83,33 @@ class RetentionPolicy:
             _validate_nonnegative_int(self.max_diagnostic_records, "max_diagnostic_records"),
         )
 
+        if self.diagnostic_block_size is not None:
+            object.__setattr__(
+                self,
+                "diagnostic_block_size",
+                _validate_positive_int(self.diagnostic_block_size, "diagnostic_block_size"),
+            )
+
     @classmethod
-    def none(cls, *, max_diagnostic_records: int = 256) -> RetentionPolicy:
+    def none(
+        cls, *, max_diagnostic_records: int = 256, diagnostic_block_size: int | None = None
+    ) -> RetentionPolicy:
         """Retain only the current state and bounded scalar diagnostics.
 
         Args:
             max_diagnostic_records: Capacity of the recent diagnostic ring.
                 Defaults to ``256``.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
 
         Returns:
             A zero-frame `RetentionPolicy`.
         """
 
-        return cls(mode="none", max_diagnostic_records=max_diagnostic_records)
+        return cls(
+            mode="none",
+            max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
+        )
 
     @classmethod
     def strict(
@@ -114,6 +118,7 @@ class RetentionPolicy:
         max_bytes: int,
         retain_velocities: bool = False,
         max_diagnostic_records: int = 256,
+        diagnostic_block_size: int | None = None,
     ) -> RetentionPolicy:
         """Retain every sampled frame and fail before stepping if the budget is exceeded.
 
@@ -123,6 +128,7 @@ class RetentionPolicy:
                 Defaults to ``False``.
             max_diagnostic_records: Capacity of the recent diagnostic ring.
                 Defaults to ``256``.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
 
         Returns:
             A strict bounded `RetentionPolicy`.
@@ -133,6 +139,7 @@ class RetentionPolicy:
             max_bytes=max_bytes,
             retain_velocities=retain_velocities,
             max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
         )
 
     @classmethod
@@ -142,6 +149,7 @@ class RetentionPolicy:
         max_bytes: int,
         retain_velocities: bool = False,
         max_diagnostic_records: int = 256,
+        diagnostic_block_size: int | None = None,
     ) -> RetentionPolicy:
         """Retain the most recent sampled frames inside a fixed-capacity ring buffer.
 
@@ -151,6 +159,7 @@ class RetentionPolicy:
                 Defaults to ``False``.
             max_diagnostic_records: Capacity of the recent diagnostic ring.
                 Defaults to ``256``.
+            diagnostic_block_size: Optional number of diagnostic events per block mean.
 
         Returns:
             A ring-buffered `RetentionPolicy`.
@@ -161,6 +170,7 @@ class RetentionPolicy:
             max_bytes=max_bytes,
             retain_velocities=retain_velocities,
             max_diagnostic_records=max_diagnostic_records,
+            diagnostic_block_size=diagnostic_block_size,
         )
 
 
@@ -765,179 +775,3 @@ class BoundedFrameStore:
             "first_retained_step": first_step,
             "last_retained_step": last_step,
         }
-
-
-def _to_float_or_none(value: Any) -> float | None:
-    if value is None:
-        return None
-    arr = np.asarray(value)
-    if arr.shape != ():
-        return None
-    val = float(arr.item())
-    return val if np.isfinite(val) else val
-
-
-@dataclass
-class _RunningScalarStats:
-    count: int = 0
-    total: float = 0.0
-    minimum: float = float("inf")
-    maximum: float = float("-inf")
-    latest: float | None = None
-
-    def update(self, value: float | None) -> None:
-        if value is None:
-            return
-        self.count += 1
-        self.total += value
-        if value < self.minimum:
-            self.minimum = value
-        if value > self.maximum:
-            self.maximum = value
-        self.latest = value
-
-    def to_dict(self) -> dict[str, float | int | None]:
-        if self.count == 0:
-            return {"count": 0, "latest": None, "mean": None, "min": None, "max": None}
-        return {
-            "count": self.count,
-            "latest": self.latest,
-            "mean": self.total / self.count,
-            "min": self.minimum,
-            "max": self.maximum,
-        }
-
-
-class BoundedDiagnosticSummary:
-    """O(1) running scalar diagnostics plus a bounded ring of recent records."""
-
-    def __init__(self, *, max_records: int = 256) -> None:
-        self._max_records = _validate_nonnegative_int(max_records, "max_records")
-        self._records: deque[dict[str, Any]] = deque(maxlen=self._max_records)
-        self._stats: dict[str, _RunningScalarStats] = {
-            name: _RunningScalarStats() for name in _SCALAR_DIAGNOSTIC_FIELDS
-        }
-        self._total_records = 0
-        self._dropped_records = 0
-        self._last_step: int | None = None
-        self._last_time: float | None = None
-        self._latest_record: dict[str, Any] | None = None
-        self._has_pressure_measurements = False
-
-    @property
-    def max_records(self) -> int:
-        """Maximum recent scalar records retained in the ring."""
-
-        return self._max_records
-
-    @property
-    def total_records(self) -> int:
-        """Total diagnostic events observed."""
-
-        return self._total_records
-
-    @property
-    def dropped_records(self) -> int:
-        """Older diagnostic records evicted from the bounded ring."""
-
-        return self._dropped_records
-
-    @property
-    def retained_records(self) -> int:
-        """Number of diagnostic records currently retained."""
-
-        return len(self._records)
-
-    @property
-    def last_step(self) -> int | None:
-        """Step index of the latest observed diagnostic event."""
-
-        return self._last_step
-
-    @property
-    def last_time(self) -> float | None:
-        """Simulation time of the latest observed diagnostic event."""
-
-        return self._last_time
-
-    @property
-    def has_pressure_measurements(self) -> bool:
-        """Whether any observed diagnostic event carried measured pressure."""
-
-        return self._has_pressure_measurements
-
-    @property
-    def latest(self) -> dict[str, Any] | None:
-        """Copy of the most recent diagnostic record, or ``None`` if empty."""
-
-        return None if self._latest_record is None else dict(self._latest_record)
-
-    def records(self) -> list[dict[str, Any]]:
-        """Return retained recent diagnostic records in chronological order."""
-
-        return [dict(item) for item in self._records]
-
-    def __call__(self, event: ReporterEvent) -> None:
-        """Consume a runtime reporter event, recording ``"diagnostic"`` scalars."""
-
-        if event.event_type != "diagnostic":
-            return
-        volume = None if event.cell is None else _to_float_or_none(event.cell.volume)
-        pressure_val = _to_float_or_none(event.pressure)
-        virial_present = event.virial_tensor is not None and bool(
-            np.any(np.asarray(event.virial_tensor) != 0.0)
-        )
-        if pressure_val is not None and (pressure_val != 0.0 or virial_present):
-            self._has_pressure_measurements = True
-        record: dict[str, Any] = {
-            "step": int(event.step),
-            "time": float(event.time),
-            "ensemble": str(event.ensemble),
-            "potential_energy": _to_float_or_none(event.potential_energy),
-            "kinetic_energy": _to_float_or_none(event.kinetic_energy),
-            "total_energy": _to_float_or_none(event.total_energy),
-            "temperature": _to_float_or_none(event.temperature),
-            "pressure": pressure_val,
-            "volume": volume,
-            "pair_count": _to_float_or_none(event.pair_count),
-            "rebuild_count": _to_float_or_none(event.rebuild_count),
-            "constraint_max_error": _to_float_or_none(event.constraint_max_error),
-        }
-        for name in _SCALAR_DIAGNOSTIC_FIELDS:
-            self._stats[name].update(record[name])
-        self._total_records += 1
-        self._last_step = int(event.step)
-        self._last_time = float(event.time)
-        self._latest_record = record
-        if self._max_records == 0:
-            self._dropped_records += 1
-        else:
-            if len(self._records) == self._max_records:
-                self._dropped_records += 1
-            self._records.append(record)
-
-    def summary(self) -> dict[str, Any]:
-        """Return bounded summary statistics across all observed diagnostics."""
-
-        return {
-            "total_records": self._total_records,
-            "retained_records": len(self._records),
-            "dropped_records": self._dropped_records,
-            "max_records": self._max_records,
-            "last_step": self._last_step,
-            "last_time": self._last_time,
-            "latest": self.latest,
-            "stats": {name: stat.to_dict() for name, stat in self._stats.items()},
-        }
-
-    def clear(self) -> None:
-        """Reset retained records and running summary counters."""
-
-        self._records.clear()
-        self._stats = {name: _RunningScalarStats() for name in _SCALAR_DIAGNOSTIC_FIELDS}
-        self._total_records = 0
-        self._dropped_records = 0
-        self._last_step = None
-        self._last_time = None
-        self._latest_record = None
-        self._has_pressure_measurements = False

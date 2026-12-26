@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 
 from mlx_atomistic._session import npz, retention, sinks
+from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
-    BoundedDiagnosticSummary,
     BoundedFrameStore,
     RetentionPolicy,
     frame_record_bytes,
