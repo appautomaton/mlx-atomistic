@@ -576,6 +576,26 @@ def test_rohf_validation_and_backend_fail_closed(monkeypatch: pytest.MonkeyPatch
         )
 
 
+def test_stability_verdict_checks_the_direct_residual(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Independent action validation can reject a nominally converged root."""
+    monkeypatch.setattr(
+        _stability_mod, "davidson_eigensolver",
+        lambda *args, **kwargs: (np.ones(1), np.eye(2, 1), True, 1),
+    )
+    matrix = np.array([[1.0, 2.0], [2.0, 1.0]])
+    result = _stability_mod._solve_stability_channel(
+        matrix.__matmul__, matrix.diagonal(), reference_kind="uhf",
+        stability_channel="uhf_internal", n_roots=1, tol=1e-7, stability_tol=1e-5, max_iter=1,
+    )
+    assert result.max_residual == 2.0
+    assert not result.converged and result.status == "inconclusive"
+    assert result.is_stable is None and result.unstable_rotation_vector is None
+    with pytest.raises(ValueError, match="converged channel"):
+        replace(result, is_stable=True)
+    with pytest.raises(ValueError, match="reference_kind"):
+        replace(result, reference_kind="rhf")
+
+
 def test_stability_hvps_match_second_order_finite_differences() -> None:
     """Verify all three matrix-free stability HVPs against E(t) central second derivatives."""
 
