@@ -528,8 +528,8 @@ class Simulation:
                 steering. Defaults to restoring from ``checkpoint.steering``.
             constraints: Optional distance constraints matching the checkpoint.
                 Defaults to ``None``.
-            neighbor_manager: Optional `NeighborListManager` to restore neighbor
-                reference state into. Defaults to ``None``.
+            neighbor_manager: Supply a manager with the same search policy if
+                the saved session used one. Otherwise leave this unset.
             dt: Optional integration timestep override verified against saved
                 session metadata. Defaults to restoring from checkpoint.
             sample_interval: Optional sampling stride verified against saved

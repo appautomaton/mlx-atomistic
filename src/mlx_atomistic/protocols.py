@@ -338,7 +338,12 @@ def run_minimize_then_nvt(
     reporters: RuntimeReporter | list[RuntimeReporter] | tuple[RuntimeReporter, ...] | None = None,
     segment_carry: _NVTSegmentCarry | None = None,
 ) -> ProtocolResult:
-    """Run minimization, optional NVT equilibration, and NVT production in MLX."""
+    """Run minimization, optional NVT equilibration, and NVT production in MLX.
+
+    With ``pressure_diagnostics=None``, omit periodic measurements that would
+    strain constrained bonds or virtual sites without molecular groups. Set
+    ``True`` to require support before minimization or ``False`` to skip them.
+    """
 
     if protocol is None:
         protocol = MinimizeThenNVTProtocol()
