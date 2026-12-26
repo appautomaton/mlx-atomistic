@@ -1532,6 +1532,31 @@ class NeighborListManager:
         if _uses_metal_device() and not _MLX_MD_CACHE_POLICY_ACTIVE.get():
             mx.clear_cache()
 
+    def _checkpoint_state(self) -> dict[str, Any]:
+        state = {
+            "rebuild_count": int(self.rebuild_count),
+            "last_max_displacement": float(self.last_max_displacement),
+            "updates_since_check": int(self.updates_since_check),
+        }
+        if self.backend == "mlx_interaction32":
+            # A block can end on the outer schedule even after moving back inside.
+            state["inner_active"] = (
+                self.neighbor_list is not None
+                and self.neighbor_list is self._interaction32.inner_neighbor_list
+            )
+        return state
+
+    def _restore_checkpoint_schedule(self, state: dict[str, Any], displacement: float) -> None:
+        """Select a safe schedule before the first boundary force evaluation."""
+        outer = self._interaction32.outer_neighbor_list
+        if outer is None:
+            return
+        # Unknown prior admission must never shrink a live schedule.
+        selected = self._interaction32.select_schedule(displacement)
+        self.neighbor_list = (
+            selected if state.get("inner_active") is True and selected is not None else outer
+        )
+
     def build_cell_candidate(
         self,
         positions,

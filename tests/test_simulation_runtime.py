@@ -1953,3 +1953,120 @@ def test_virtual_site_identity_checks_weights_at_equal_counts():
     first = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), 3)
     other = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2, om_distance=0.2),), 3)
     assert carry_mod.virtual_sites_identity(first) != carry_mod.virtual_sites_identity(other)
+
+
+@pytest.mark.parametrize("ensemble", ["nvt", "npt", "steered"])
+def test_restart_requires_the_same_neighbor_policy_before_touching_the_manager(ensemble):
+    coords, velocities, masses, cell = _lj_periodic_fixture()
+    term = LennardJonesPotential(cutoff=4.0)
+    options = dict(cutoff=4.0, skin=1.0, check_interval=7, backend="mlx_cell_pairs")
+    kwargs = dict(
+        masses=masses, cell=cell, force_terms=term,
+        neighbor_manager=NeighborListManager(cell, **options),
+    )
+    if ensemble == "npt":
+        kwargs["barostat"] = MonteCarloBarostat(interval=7, seed=1)
+    if ensemble == "steered":
+        session = Simulation.steered(
+            coords, velocities, ligand_indices=[0, 1], direction=[1.0, 0.0, 0.0],
+            target_start=1.55, target_velocity=2.0, bias_k=1.0, **kwargs,
+        )
+    else:
+        session = Simulation(coords, velocities, **kwargs)
+    session.run(2)
+    saved = session.checkpoint()
+    assert saved.neighbor_state["updates_since_check"] > 0
+    with pytest.raises(ValueError, match="neighbor"):
+        Simulation.from_checkpoint(saved, force_terms=term)
+    for change in (
+        {"cutoff": 3.9}, {"skin": 0.2}, {"check_interval": 1},
+        {"backend": "periodic_cell_list"}, {"inner_skin": 0.3},
+    ):
+        other_cell = Cell.cubic(12)
+        candidate = NeighborListManager(other_cell, **(options | change))
+        with pytest.raises(ValueError, match="neighbor"):
+            Simulation.from_checkpoint(saved, force_terms=term, neighbor_manager=candidate)
+        assert candidate.cell is other_cell
+        assert candidate.rebuild_count == 0
+    matching = NeighborListManager(cell, **options)
+    restored = Simulation.from_checkpoint(saved, force_terms=term, neighbor_manager=matching)
+    assert restored.checkpoint().neighbor_state == saved.neighbor_state
+    assert restored.checkpoint().neighbor_policy == saved.neighbor_policy
+
+
+def test_invalid_neighbor_state_never_changes_a_callers_active_list():
+    from dataclasses import replace
+
+    coords, velocities, masses, cell = _lj_periodic_fixture()
+    term = LennardJonesPotential(cutoff=4.0)
+    manager = NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=7)
+    session = Simulation(
+        coords, velocities, masses=masses, cell=cell, force_terms=term,
+        neighbor_manager=manager,
+    )
+    session.run(1)
+    saved = session.checkpoint()
+    previous = manager.neighbor_list
+    for change in (
+        {"neighbor_state": {**saved.neighbor_state, "updates_since_check": 7}},
+        {"neighbor_reference_positions": saved.neighbor_reference_positions[:-1]},
+        {"neighbor_reference_positions": np.full_like(saved.neighbor_reference_positions, np.nan)},
+    ):
+        malformed = replace(saved, **change)
+        with pytest.raises(ValueError, match="neighbor"):
+            carry_mod._restore_neighbor_manager_from_checkpoint(manager, malformed, cell=cell)
+        assert manager.neighbor_list is previous
+
+
+@pytest.mark.gpu
+def test_checkpoint_restores_active_interaction32_schedule_before_force_recompute(monkeypatch):
+    from mlx_atomistic.prep.runner import _restore_checkpoint_neighbor_state
+
+    if not mx.metal.is_available():
+        pytest.skip("requires Metal")
+    monkeypatch.setenv("MLX_ATOMISTIC_DEVICE", "gpu")
+    with mx.stream(mx.gpu):
+        assert mx.default_device() == mx.gpu
+        grid = np.stack(
+            np.meshgrid(np.arange(4), np.arange(4), np.arange(6), indexing="ij"), axis=-1
+        )
+        reference = 4.0 + 2.0 * grid.reshape((-1, 3)).astype(np.float32)
+        cell = Cell.cubic(40.0)
+        term = LennardJonesPotential(cutoff=9.0)
+
+        def new_manager():
+            return NeighborListManager(
+                cell, cutoff=9.0, skin=5.5, inner_skin=3.0,
+                check_interval=1, backend="mlx_interaction32",
+            )
+
+        manager = new_manager()
+        inner = manager.update(reference)
+        assert inner.compaction_backend == "metal_interaction32_outer_inner_compactor"
+        inner_state = manager._checkpoint_state()
+        coords = reference.copy()
+        coords[0, 0] -= 1.6
+        assert manager.update(coords) is manager._interaction32.outer_neighbor_list
+        session = Simulation(
+            coords, np.zeros_like(coords), masses=np.ones(len(coords), dtype=np.float32),
+            cell=cell, force_terms=term, neighbor_manager=manager,
+        )
+        session.run(1)
+        saved = session.checkpoint()
+        assert saved.neighbor_state["inner_active"] is False
+        restored = new_manager()
+        resumed = Simulation.from_checkpoint(saved, force_terms=term, neighbor_manager=restored)
+        resumed.set_force_terms((LennardJonesPotential(cutoff=8.5),))
+        assert restored.neighbor_list is restored._interaction32.outer_neighbor_list
+        assert restored.active_rebuild_threshold == manager.active_rebuild_threshold
+        resumed.run(1)
+        assert np.isfinite(np.asarray(resumed.state.forces)).all()
+        prepared = new_manager()
+        _restore_checkpoint_neighbor_state(
+            saved, neighbor_manager=prepared, positions_shape=coords.shape
+        )
+        assert prepared.neighbor_list is prepared._interaction32.outer_neighbor_list
+        prepared._restore_checkpoint_schedule(inner_state, 0.0)
+        assert prepared.neighbor_list is prepared._interaction32.inner_neighbor_list
+        prepared._restore_checkpoint_schedule(inner_state, 1.6)
+        assert prepared.neighbor_list is prepared._interaction32.outer_neighbor_list
