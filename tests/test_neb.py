@@ -156,6 +156,35 @@ class PeriodicCosineBarrier:
         return energy, forces
 
 
+class PeriodicIonHop:
+    """One ion hopping between two inequivalent sites along a curved periodic valley.
+
+    With ``t = 4 pi (x - 9) / 10`` the energy is
+    ``-cos(2 t) + 0.8 cos(t) + 10 (y - 5 - 0.5 sin(t))^2 + 10 (z - 5)^2``.
+    On the valley floor ``dE/dt = sin(t) (4 cos(t) - 0.8)``, which gives the exact values
+
+    - site A at ``t = 0``: ``E = -1 + 0.8 = -0.2``
+    - site B at ``t = pi``: ``E = -1 - 0.8 = -1.8``
+    - saddle at ``cos(t) = 0.2``: ``E = 1 - 2 * 0.04 + 0.16 = 1.08``
+    """
+
+    box = 10.0
+    site_a = (9.0, 5.0, 5.0)
+    site_b = (1.5, 5.0, 5.0)
+    energy_a, energy_b, energy_saddle = -0.2, -1.8, 1.08
+    saddle = (9.0 + 10.0 * np.arccos(0.2) / (4.0 * np.pi) - box, 5.0 + 0.5 * np.sqrt(0.96), 5.0)
+
+    def _energy(self, positions):
+        x, y, z = positions[0, 0], positions[0, 1], positions[0, 2]
+        t = 4.0 * np.pi * (x - 9.0) / self.box
+        valley = y - 5.0 - 0.5 * mx.sin(t)
+        return -mx.cos(2.0 * t) + 0.8 * mx.cos(t) + 10.0 * (valley * valley + (z - 5.0) ** 2)
+
+    def energy_forces(self, positions, cell=None, pairs=None):
+        energy, grad = mx.value_and_grad(self._energy)(positions)
+        return energy, -grad
+
+
 class _NaNOnCallForceTerm:
     """ForceTerm that returns NaN energy once call count reaches fail_after."""
 
@@ -500,6 +529,42 @@ def test_periodic_boundary_crossing_interpolation_and_neb():
     b_steps = [float(np.linalg.norm(b_band[k + 1] - b_band[k])) for k in range(4)]
     expected_step = 0.1 * float(np.linalg.norm(cell_mat[1])) * np.sqrt(2.0) / 4.0
     np.testing.assert_allclose(b_steps, expected_step, atol=1e-4)
+
+
+def test_periodic_asymmetric_hop_matches_exact_barriers():
+    hop = PeriodicIonHop()
+    cell = Cell.cubic(hop.box)
+    config = NEBConfig(climb_after_steps=5, force_tolerance=1e-4, max_steps=300)
+
+    def solve(start, end, config=config):
+        ends = [mx.array(site[None], dtype=mx.float64) for site in (start, end)]
+        return run_neb(interpolate_neb_path(*ends, 7, cell=cell), hop, cell=cell, config=config)
+
+    site_a, site_b = np.array(hop.site_a), np.array(hop.site_b)
+    lattice = np.array([hop.box, -hop.box, 2.0 * hop.box])
+    for start, end, energy_start, energy_end in (
+        (site_a, site_b, hop.energy_a, hop.energy_b),
+        # Reversing the path swaps the barriers.
+        (site_b, site_a, hop.energy_b, hop.energy_a),
+        # Moving the whole path or one end by a lattice vector describes the same hop.
+        (site_a + lattice, site_b + lattice, hop.energy_a, hop.energy_b),
+        (site_a, site_b + lattice, hop.energy_a, hop.energy_b),
+    ):
+        result = solve(start, end)
+        assert result.converged and result.convergence_reason == "force_tolerance"
+        np.testing.assert_allclose(result.energies[[0, -1]], (energy_start, energy_end), atol=1e-6)
+        assert abs(result.saddle_energy - hop.energy_saddle) <= 1e-6
+        assert abs(result.forward_barrier - (hop.energy_saddle - energy_start)) <= 1e-6
+        assert abs(result.reverse_barrier - (hop.energy_saddle - energy_end)) <= 1e-6
+        ion = np.asarray(result.images[result.saddle_index])[0]
+        np.testing.assert_allclose(ion, hop.saddle, atol=1e-4)
+
+    # Stopping early leaves a wrong barrier, so the result must not claim convergence.
+    short = NEBConfig(climb_after_steps=0, force_tolerance=1e-4, max_steps=3)
+    stopped = solve(site_a, site_b, short)
+    assert not stopped.converged and stopped.convergence_reason == "max_steps"
+    assert stopped.steps == 3 and stopped.max_neb_force > 1e-4
+    assert abs(stopped.saddle_energy - hop.energy_saddle) > 0.01
 
 
 def test_idpp_avoids_steric_clash_relative_to_linear():
