@@ -379,7 +379,6 @@ class NVTHotCarry:
         )
         if cell is not None:
             terms = _cell_bound_force_terms(terms, cell, rebuild_plans=False)
-        _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
 
         if "initialized" in session_meta:
             initialized = bool(session_meta["initialized"])
@@ -393,6 +392,7 @@ class NVTHotCarry:
             )
 
         state = checkpoint.state()
+        _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
             cell=cell,
@@ -637,30 +637,9 @@ class NVTHotCarry:
                 "chain_velocity": float(self.thermostat.chain_velocity),
             }
 
-        neighbor_policy: dict[str, Any] = {}
-        neighbor_state: dict[str, Any] = {}
-        neighbor_ref = np.empty((0, 3), dtype=np.float32)
-        if self.neighbor_manager is not None:
-            neighbor_policy = {
-                "skin": float(self.neighbor_manager.skin),
-                "check_interval": int(self.neighbor_manager.check_interval),
-                "backend": (
-                    None
-                    if self.last_result is None
-                    else self.last_result.nonbonded_report.get("backend")
-                ),
-            }
-            if self.neighbor_manager.reference_positions is not None:
-                neighbor_ref = np.asarray(
-                    self.neighbor_manager.reference_positions,
-                    dtype=np.float32,
-                ).copy()
-            neighbor_state = {
-                "rebuild_count": int(self.neighbor_manager.rebuild_count),
-                "last_max_displacement": float(self.neighbor_manager.last_max_displacement),
-                "updates_since_check": int(self.neighbor_manager.updates_since_check),
-            }
-
+        neighbor_policy, neighbor_state, neighbor_ref = _build_neighbor_checkpoint_payload(
+            self.neighbor_manager
+        )
         raw_cell = _cell_payload(self.cell)
         cursor = (
             int(diagnostic_cursor)
@@ -981,30 +960,66 @@ def _restore_thermostat_and_prng(
     return active_thermostat, live_key, resolved_offset
 
 
+def _neighbor_policy(manager: NeighborListManager) -> dict[str, Any]:
+    """Capture configured candidate selection, independent of the last executed route."""
+    policy = {
+        "cutoff": float(manager.cutoff),
+        "skin": float(manager.skin),
+        "inner_skin": None if manager.inner_skin is None else float(manager.inner_skin),
+        "check_interval": int(manager.check_interval),
+        "backend": manager.backend,
+        "sort_pairs": bool(manager.sort_pairs),
+        "displacement_check_backend": manager.displacement_check_backend,
+        "block_size": int(manager.block_size),
+        "max_mlx_dense_atoms": int(manager.max_mlx_dense_atoms),
+    }
+    if manager.backend == "mlx_interaction32":
+        digest = hashlib.sha256()
+        _digest_value(digest, manager.interaction32_exclusion_pairs)
+        _digest_value(digest, manager.interaction32_one_four_pairs)
+        policy["pair_rules"] = digest.hexdigest()
+        policy["ordinary_tiles_per_group"] = int(manager.interaction32_ordinary_tiles_per_group)
+    return policy
+
+
 def _restore_neighbor_manager_from_checkpoint(
     neighbor_manager: NeighborListManager | None,
     checkpoint: SimulationCheckpoint,
     *,
     cell: Cell | None,
 ) -> None:
+    policy = checkpoint.neighbor_policy
+    state = checkpoint.neighbor_state
+    reference = np.asarray(checkpoint.neighbor_reference_positions, dtype=np.float32)
     if neighbor_manager is None:
+        if policy or state or reference.size:
+            raise ValueError("checkpoint requires a matching neighbor manager")
         return
-    if cell is not None:
-        neighbor_manager.cell = cell
-    if checkpoint.neighbor_reference_positions.size > 0:
-        ref = np.asarray(checkpoint.neighbor_reference_positions, dtype=np.float32)
-        neighbor_manager.rebuild(ref)
-        nstate = dict(checkpoint.neighbor_state or {})
-        if "rebuild_count" in nstate:
-            neighbor_manager.rebuild_count = int(nstate["rebuild_count"])
-        if "updates_since_check" in nstate:
-            neighbor_manager.updates_since_check = int(nstate["updates_since_check"])
-        if "last_max_displacement" in nstate:
-            neighbor_manager.last_max_displacement = float(nstate["last_max_displacement"])
+    if cell is None or _neighbor_policy(neighbor_manager) != policy:
+        raise ValueError("neighbor policy does not match checkpoint")
+    cursor = state.get("updates_since_check")
+    count = state.get("rebuild_count")
+    displacement = float(state.get("last_max_displacement", np.nan))
+    if type(cursor) is not int or not 0 <= cursor < neighbor_manager.check_interval:
+        raise ValueError("invalid checkpoint neighbor cursor")
+    if type(count) is not int or count < 0 or not np.isfinite(displacement) or displacement < 0:
+        raise ValueError("invalid checkpoint neighbor rebuild state")
+    session = checkpoint.metadata["session"]
+    if reference.size:
+        sites = session.get("virtual_sites_identity")
+        atoms = checkpoint.positions.shape[0] if sites is None else sites["n_total_atoms"]
+        if count == 0 or reference.shape != (atoms, 3) or not np.isfinite(reference).all():
+            raise ValueError("invalid checkpoint neighbor reference positions")
+        # Build privately so a failure cannot damage the caller's manager.
+        candidate = neighbor_manager.build_cell_candidate(reference, cell)
+        neighbor_manager.commit_cell_candidate(candidate)
     else:
-        neighbor_manager.neighbor_list = None
-        neighbor_manager.reference_positions = None
-        neighbor_manager.updates_since_check = 0
+        if session["boundary_valid"] or cursor or reference.shape != (0, 3):
+            raise ValueError("missing checkpoint neighbor reference positions")
+        _rebuild_neighbor_manager_for_cell(neighbor_manager, cell)
+    neighbor_manager.rebuild_count = count
+    neighbor_manager.updates_since_check = cursor
+    neighbor_manager.last_max_displacement = displacement
 
 
 def _build_thermostat_checkpoint_payload(
@@ -1052,18 +1067,12 @@ def _build_thermostat_checkpoint_payload(
 
 def _build_neighbor_checkpoint_payload(
     neighbor_manager: NeighborListManager | None,
-    *,
-    backend: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any], np.ndarray]:
     neighbor_policy: dict[str, Any] = {}
     neighbor_state: dict[str, Any] = {}
     neighbor_ref = np.empty((0, 3), dtype=np.float32)
     if neighbor_manager is not None:
-        neighbor_policy = {
-            "skin": float(neighbor_manager.skin),
-            "check_interval": int(neighbor_manager.check_interval),
-            "backend": backend,
-        }
+        neighbor_policy = _neighbor_policy(neighbor_manager)
         if neighbor_manager.reference_positions is not None:
             neighbor_ref = np.asarray(
                 neighbor_manager.reference_positions,
@@ -1501,7 +1510,6 @@ class NPTHotCarry:
         _validate_barostat_cell_support(cell, active_barostat)
         terms = _cell_bound_force_terms(terms, cell, rebuild_plans=False)
 
-        _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         _validate_dynamic_cell_cutoffs(terms, cell, neighbor_manager=neighbor_manager)
 
         state = checkpoint.state()
@@ -1627,6 +1635,7 @@ class NPTHotCarry:
             ),
             barostat_state_initialized=True,
         )
+        _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
             cell=cell,
@@ -1861,14 +1870,8 @@ class NPTHotCarry:
             rng_step_offset=self.segment_carry.rng_step_offset,
             step=int(self.state.step),
         )
-        backend = (
-            None
-            if self.last_result is None
-            else self.last_result.production.nonbonded_report.get("backend")
-        )
         neighbor_policy, neighbor_state, neighbor_ref = _build_neighbor_checkpoint_payload(
             self.neighbor_manager,
-            backend=backend,
         )
         raw_cell = _cell_payload(self.cell)
         cursor = (
@@ -2289,7 +2292,6 @@ class SteeredHotCarry:
 
         if cell is not None:
             terms = _cell_bound_force_terms(terms, cell, rebuild_plans=False)
-        _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
 
         initialized = (
             bool(session_meta["initialized"])
@@ -2313,6 +2315,7 @@ class SteeredHotCarry:
             protocol_time=protocol_time,
             last_diagnostic_step=int(checkpoint.diagnostic_cursor),
         )
+        _restore_neighbor_manager_from_checkpoint(neighbor_manager, checkpoint, cell=cell)
         return cls(
             state=state,
             cell=cell,

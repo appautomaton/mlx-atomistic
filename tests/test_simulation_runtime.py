@@ -1953,3 +1953,66 @@ def test_virtual_site_identity_checks_weights_at_equal_counts():
     first = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), 3)
     other = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2, om_distance=0.2),), 3)
     assert carry_mod.virtual_sites_identity(first) != carry_mod.virtual_sites_identity(other)
+
+
+@pytest.mark.parametrize("ensemble", ["nvt", "npt", "steered"])
+def test_restart_requires_the_same_neighbor_policy_before_touching_the_manager(ensemble):
+    coords, velocities, masses, cell = _lj_periodic_fixture()
+    term = LennardJonesPotential(cutoff=4.0)
+    options = dict(cutoff=4.0, skin=1.0, check_interval=7, backend="mlx_cell_pairs")
+    kwargs = dict(
+        masses=masses, cell=cell, force_terms=term,
+        neighbor_manager=NeighborListManager(cell, **options),
+    )
+    if ensemble == "npt":
+        kwargs["barostat"] = MonteCarloBarostat(interval=7, seed=1)
+    if ensemble == "steered":
+        session = Simulation.steered(
+            coords, velocities, ligand_indices=[0, 1], direction=[1.0, 0.0, 0.0],
+            target_start=1.55, target_velocity=2.0, bias_k=1.0, **kwargs,
+        )
+    else:
+        session = Simulation(coords, velocities, **kwargs)
+    session.run(2)
+    saved = session.checkpoint()
+    assert saved.neighbor_state["updates_since_check"] > 0
+    with pytest.raises(ValueError, match="neighbor"):
+        Simulation.from_checkpoint(saved, force_terms=term)
+    for change in (
+        {"cutoff": 3.9}, {"skin": 0.2}, {"check_interval": 1},
+        {"backend": "periodic_cell_list"}, {"inner_skin": 0.3},
+    ):
+        other_cell = Cell.cubic(12)
+        candidate = NeighborListManager(other_cell, **(options | change))
+        with pytest.raises(ValueError, match="neighbor"):
+            Simulation.from_checkpoint(saved, force_terms=term, neighbor_manager=candidate)
+        assert candidate.cell is other_cell
+        assert candidate.rebuild_count == 0
+    matching = NeighborListManager(cell, **options)
+    restored = Simulation.from_checkpoint(saved, force_terms=term, neighbor_manager=matching)
+    assert restored.checkpoint().neighbor_state == saved.neighbor_state
+    assert restored.checkpoint().neighbor_policy == saved.neighbor_policy
+
+
+def test_invalid_neighbor_state_never_changes_a_callers_active_list():
+    from dataclasses import replace
+
+    coords, velocities, masses, cell = _lj_periodic_fixture()
+    term = LennardJonesPotential(cutoff=4.0)
+    manager = NeighborListManager(cell, cutoff=4.0, skin=1.0, check_interval=7)
+    session = Simulation(
+        coords, velocities, masses=masses, cell=cell, force_terms=term,
+        neighbor_manager=manager,
+    )
+    session.run(1)
+    saved = session.checkpoint()
+    previous = manager.neighbor_list
+    for change in (
+        {"neighbor_state": {**saved.neighbor_state, "updates_since_check": 7}},
+        {"neighbor_reference_positions": saved.neighbor_reference_positions[:-1]},
+        {"neighbor_reference_positions": np.full_like(saved.neighbor_reference_positions, np.nan)},
+    ):
+        malformed = replace(saved, **change)
+        with pytest.raises(ValueError, match="neighbor"):
+            carry_mod._restore_neighbor_manager_from_checkpoint(manager, malformed, cell=cell)
+        assert manager.neighbor_list is previous
