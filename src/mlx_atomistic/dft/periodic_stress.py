@@ -298,7 +298,8 @@ def _validate_scf_state(
         if (
             expected.coordinate_system != "reduced"
             or point.reduced_kpoint != expected.vector
-            or point.weight != expected.weight
+            # A reconstructed mesh normalizes weights a second time.
+            or not np.isclose(point.weight, expected.weight, rtol=8 * np.finfo(float).eps, atol=0)
         ):
             raise ValueError(f"{label} k-point coordinates or weights do not match the mesh")
         if n_bands is not None and point.eigen.eigenvalues.shape != (n_bands,):

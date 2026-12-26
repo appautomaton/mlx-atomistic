@@ -238,6 +238,8 @@ def test_stress_rejects_mismatched_supplied_basis_before_computing(monkeypatch, 
     ):
         with pytest.raises(ValueError, match=error):
             stress(system, base_result=source, **(controls | override))
+    source.kpoints[0].weight = np.nextafter(1.0, 0.0)
+    module._validate_scf_state(system, source, label="base_result", **controls)
     source.kpoints[0].weight = 0.5
     with pytest.raises(ValueError, match="weights"):
         stress(system, base_result=source, **controls)
