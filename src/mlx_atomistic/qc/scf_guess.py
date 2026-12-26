@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -15,12 +16,16 @@ from mlx_atomistic.qc._validation import (
     validate_scf_identity,
 )
 from mlx_atomistic.qc.basis import BasisSet
-from mlx_atomistic.qc.integrals import RIIntegrals, _validate_basis_matches_system
+from mlx_atomistic.qc.integrals import (
+    RIIntegrals,
+    _validate_basis_matches_system,
+    compute_overlap,
+)
 from mlx_atomistic.qc.mol_ks import RKSResult, UKSResult
 from mlx_atomistic.qc.molecule import MolecularSystem
 from mlx_atomistic.qc.rhf import RHFResult
 from mlx_atomistic.qc.rohf import ROHFResult
-from mlx_atomistic.qc.state_tracking import compute_cross_ao_overlap
+from mlx_atomistic.qc.state_tracking import _cross_overlap_bytes, compute_cross_ao_overlap
 from mlx_atomistic.qc.uhf import UHFResult, _require_nonneg_float
 
 __all__ = ["SCFGuess", "project_scf_guess"]
@@ -239,6 +244,7 @@ def _project_channel(
     threshold: float,
     *,
     shared_orbitals: bool,
+    overlap_cond_sqrt: float,
 ) -> tuple[np.ndarray, float]:
     # X.T S X = I. Work in that orthonormal frame to solve the least-squares
     # problem without an explicit inverse of the target overlap matrix.
@@ -254,13 +260,34 @@ def _project_channel(
     weight = 1.0
     if singular.size:
         rounding = overlap.shape[0] * np.finfo(float).eps
-        if singular[0] > 1 + _ORTHO_TOL or singular[-1] <= rounding:
+        proj_noise = rounding * overlap_cond_sqrt
+        rank_floor = max(rounding, 16.0 * proj_noise)
+        norm_tol = max(_ORTHO_TOL, occupied.shape[1] * _ORTHO_TOL, 16.0 * proj_noise)
+        if (
+            not np.all(np.isfinite(singular))
+            or float(singular[0]) > 1.0 + norm_tol
+            or float(singular[-1]) <= rank_floor
+        ):
             raise ValueError("occupied projection has invalid norm or lost rank")
         weight = min(1.0, float(singular[-1]) ** 2)
-        if weight + 8 * rounding < threshold:
+        if weight + min(1e-6, 8.0 * proj_noise) < threshold:
             raise ValueError(f"minimum projected weight {weight:.8g} is below {threshold:.8g}")
+    if shared_orbitals:
+        if not np.all(np.isfinite(frame)):
+            raise ValueError("projected orbital frame must be finite")
+        gram = frame.T @ frame
+        gram[np.diag_indices_from(gram)] -= 1.0
+        if float(np.max(np.abs(gram), initial=0.0)) > _ORTHO_TOL:
+            raise ValueError("projected orbital frame is not orthonormal")
+        del gram
     c = x @ frame
-    _check_orthonormal(c, overlap)
+    del frame
+    if shared_orbitals:
+        if not np.all(np.isfinite(c)):
+            raise ValueError("projected orbitals must be finite")
+        _check_orthonormal(c[:, : occupied.shape[1]], overlap)
+    else:
+        _check_orthonormal(c, overlap)
     return c, weight
 
 
@@ -323,30 +350,51 @@ def project_scf_guess(
         validate_integrals_identity(
             target_integrals, system=target_system, basis=target_basis, check_embedding=False
         )
-    # Overlaps and the orthogonalizer coexist with SVD/QR, density and Gram
-    # buffers. The overlap kernel separately admits its primitive-pair scratch.
-    _admission.admit(additional_bytes=8 * (9 + int(target_integrals is None)) * n**2)
+    # Include primitive-pair overlap scratch upfront and run cross overlap
+    # before target overlap, eigh and projection so its internal admission
+    # reuses this grant without charging on top of live matrices.
+    cross_bytes = _cross_overlap_bytes(target_basis, source_basis)
+    dense_bytes = 8 * (9 + int(target_integrals is None)) * n**2
+    _admission.admit(additional_bytes=max(cross_bytes + 3 * 8 * n**2, dense_bytes))
     channels = _source_channels(result, n)
 
-    overlap = (
-        compute_cross_ao_overlap(target_basis, target_basis)
-        if target_integrals is None
-        else target_integrals.overlap
-    )
-    values, vectors = scipy.linalg.eigh(overlap)
-    keep = values > lindep
+    cross = compute_cross_ao_overlap(target_basis, source_basis)
+    if target_integrals is None:
+        overlap = compute_overlap(target_basis)
+    else:
+        raw_overlap = target_integrals.overlap
+        overlap = (
+            raw_overlap
+            if np.array_equal(raw_overlap, raw_overlap.T)
+            else np.ascontiguousarray(0.5 * raw_overlap + 0.5 * raw_overlap.T)
+        )
+    values, vectors = scipy.linalg.eigh(overlap, check_finite=False)
+    if not np.all(np.isfinite(values)) or float(values[0]) < -1e-10 or float(values[-1]) <= 0.0:
+        raise ValueError(
+            "target overlap must be positive semidefinite with positive maximum eigenvalue, "
+            f"got eigenvalue range [{float(values[0]):.3e}, {float(values[-1]):.3e}]"
+        )
+    eig_floor = n * np.finfo(float).eps * float(values[-1])
+    keep = values > max(lindep, eig_floor)
     if np.count_nonzero(keep) < channels[0].shape[1]:
         raise ValueError("target overlap rank is too small for the occupied space")
-    x = vectors[:, keep] / np.sqrt(values[keep])
+    kept_values = values[keep]
+    overlap_cond_sqrt = math.sqrt(float(kept_values[-1]) / float(kept_values[0]))
+    x = vectors[:, keep] / np.sqrt(kept_values)
     del vectors
-    cross = compute_cross_ao_overlap(target_basis, source_basis)
     weight = 1.0
     frames: list[np.ndarray] = []
     orbitals = None
     shared = isinstance(result, ROHFResult)
     for occupied in channels:
         c, retained = _project_channel(
-            occupied, x, cross, overlap, threshold, shared_orbitals=shared
+            occupied,
+            x,
+            cross,
+            overlap,
+            threshold,
+            shared_orbitals=shared,
+            overlap_cond_sqrt=overlap_cond_sqrt,
         )
         weight = min(weight, retained)
         c.setflags(write=False)

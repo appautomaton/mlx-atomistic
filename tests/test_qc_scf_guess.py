@@ -26,6 +26,7 @@ from mlx_atomistic.qc import (
 )
 from mlx_atomistic.qc import scf_guess as sg
 from mlx_atomistic.qc._validation import compute_geometry_basis_fingerprint
+from mlx_atomistic.qc.state_tracking import _cross_overlap_bytes
 
 
 def _lih(x, *, charge=0, spin=0):
@@ -198,6 +199,7 @@ def test_target_overlap_reuse_requires_bound_integrals(monkeypatch, restricted):
         return compute_cross_ao_overlap(a, b)
 
     monkeypatch.setattr(sg, "compute_cross_ao_overlap", cross_only)
+    monkeypatch.setattr(sg, "compute_overlap", lambda *_: pytest.fail("target overlap rebuilt"))
     for bad in (
         build_ri_integrals(source, args["source_basis"], eri_backend="cpu"),
         replace(ints, geometry_basis_fingerprint=None),
@@ -317,12 +319,141 @@ def test_zero_beta_channel():
 
 def test_admission_precedes_overlaps(monkeypatch, restricted):
     source, result = restricted
+    args = _args(source, source)
+    expected_cross = _cross_overlap_bytes(args["target_basis"], args["source_basis"])
 
     def refuse(*, additional_bytes):
-        assert additional_bytes > result.overlap_matrix.nbytes
+        assert additional_bytes >= expected_cross + 3 * result.overlap_matrix.nbytes
         raise MemoryError("denied")
 
     monkeypatch.setattr(sg._admission, "admit", refuse)
     monkeypatch.setattr(sg, "compute_cross_ao_overlap", lambda *_: pytest.fail("overlap built"))
+    monkeypatch.setattr(sg, "compute_overlap", lambda *_: pytest.fail("target overlap built"))
     with pytest.raises(MemoryError, match="denied"):
-        sg.project_scf_guess(result, **_args(source, source))
+        sg.project_scf_guess(result, **args)
+
+
+def test_upfront_budget_covers_cross_overlap_and_uses_symmetric_overlap(monkeypatch, restricted):
+    source, result = restricted
+    target = _lih(0.02)
+    args = _args(source, target)
+    events: list[tuple[str, int]] = []
+    real_admit = sg._admission.admit
+    real_eigh = sg.scipy.linalg.eigh
+
+    def record_admit(*a, additional_bytes=0, **kw):
+        events.append(("admit", additional_bytes))
+        return real_admit(*a, additional_bytes=additional_bytes, **kw)
+
+    def record_cross(a, b):
+        assert a is args["target_basis"] and b is args["source_basis"]
+        events.append(("cross", 0))
+        return compute_cross_ao_overlap(a, b)
+
+    def record_overlap(basis):
+        assert basis is args["target_basis"]
+        events.append(("overlap", 0))
+        return compute_overlap(basis)
+
+    def record_eigh(*a, **kw):
+        events.append(("eigh", 0))
+        return real_eigh(*a, **kw)
+
+    monkeypatch.setattr(sg._admission, "admit", record_admit)
+    monkeypatch.setattr(sg, "compute_cross_ao_overlap", record_cross)
+    monkeypatch.setattr(sg, "compute_overlap", record_overlap)
+    monkeypatch.setattr(sg.scipy.linalg, "eigh", record_eigh)
+    guess = sg.project_scf_guess(result, **args)
+    assert np.array_equal(guess.initial_density, guess.initial_density.T)
+    order = [name for name, _ in events]
+    assert order == ["admit", "cross", "admit", "overlap", "eigh"]
+    upfront, inner = events[0][1], events[2][1]
+    assert inner == _cross_overlap_bytes(args["target_basis"], args["source_basis"])
+    assert upfront > inner
+
+
+def test_target_overlap_psd_and_symmetry_guard(restricted):
+    source, result = restricted
+    target = _lih(0.02)
+    args = _args(source, target)
+    ints = build_ri_integrals(target, args["target_basis"], eri_backend="cpu")
+    bad_overlap = ints.overlap.copy()
+    bad_overlap[0, 0] = -1.0
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        sg.project_scf_guess(result, target_integrals=replace(ints, overlap=bad_overlap), **args)
+
+    asym_overlap = ints.overlap.copy()
+    asym_overlap[0, 1] += 4e-11
+    asym_overlap[1, 0] -= 4e-11
+    guess = sg.project_scf_guess(
+        result, target_integrals=replace(ints, overlap=asym_overlap), **args
+    )
+    baseline = sg.project_scf_guess(result, target_integrals=ints, **args)
+    assert np.array_equal(guess.initial_density, guess.initial_density.T)
+    np.testing.assert_allclose(guess.initial_density, baseline.initial_density, rtol=0, atol=1e-12)
+
+
+def test_lindep_zero_and_ill_conditioned_projection():
+    # 1. A duplicated shell creates a numerical-zero overlap eigenvalue that lindep_ao=0 must drop.
+    source = _lih(0)
+    target = _lih(0.02)
+    base_src = load_basis(source, "sto-3g")
+    base_tgt = load_basis(target, "sto-3g")
+    dup_src = replace(
+        base_src,
+        shells=(*base_src.shells, base_src.shells[-1]),
+        n_ao=base_src.n_ao + base_src.shells[-1].n_functions,
+    )
+    dup_tgt = replace(
+        base_tgt,
+        shells=(*base_tgt.shells, base_tgt.shells[-1]),
+        n_ao=base_tgt.n_ao + base_tgt.shells[-1].n_functions,
+    )
+    src_ints = build_ri_integrals(source, dup_src, eri_backend="cpu")
+    src_res = run_rhf(src_ints, config=RHFConfig(backend="cpu"))
+    guess_zero = sg.project_scf_guess(
+        src_res,
+        source_system=source,
+        source_basis=dup_src,
+        target_system=target,
+        target_basis=dup_tgt,
+        lindep_ao=0.0,
+    )
+    guess_ref = sg.project_scf_guess(
+        src_res,
+        source_system=source,
+        source_basis=dup_src,
+        target_system=target,
+        target_basis=dup_tgt,
+        lindep_ao=1e-10,
+    )
+    assert np.array_equal(guess_zero.initial_density, guess_zero.initial_density.T)
+    np.testing.assert_allclose(
+        guess_zero.initial_density, guess_ref.initial_density, rtol=0, atol=1e-12
+    )
+
+    # 2. Condition-number-scaled rank floor rejects roundoff-sized singular values at threshold=0.
+    rng = np.random.default_rng(7)
+    q, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+    evals = np.array([1e-10, 1e-6, 1e-3, 0.1, 0.5, 2.0, 10.0, 50.0], dtype=np.float64)
+    overlap = q @ np.diag(evals) @ q.T
+    overlap = 0.5 * (overlap + overlap.T)
+    e_vals, e_vecs = sg.scipy.linalg.eigh(overlap, check_finite=False)
+    x = e_vecs / np.sqrt(e_vals)
+    cond_sqrt = float(np.sqrt(e_vals[-1] / e_vals[0]))
+    occ = e_vecs[:, [-1]] / np.sqrt(e_vals[-1])
+    noise_cross = 1e-11 * (e_vecs[:, [0]] * np.sqrt(e_vals[0])) @ (occ.T @ overlap)
+    with pytest.raises(ValueError, match="lost rank"):
+        sg._project_channel(
+            occ, x, noise_cross, overlap, 0.0, shared_orbitals=False, overlap_cond_sqrt=cond_sqrt
+        )
+
+    # 3. Ill-conditioned ROHF full-virtual frame passes despite virtual AO cancellation error.
+    c_rohf, weight = sg._project_channel(
+        occ, x, overlap, overlap, 0.9, shared_orbitals=True, overlap_cond_sqrt=cond_sqrt
+    )
+    assert c_rohf.shape == (8, 8) and np.all(np.isfinite(c_rohf))
+    assert weight == pytest.approx(1.0, abs=1e-10)
+    full_ao_err = float(np.max(np.abs(c_rohf.T @ overlap @ c_rohf - np.eye(8))))
+    assert full_ao_err > sg._ORTHO_TOL
+    np.testing.assert_allclose(c_rohf[:, :1].T @ overlap @ c_rohf[:, :1], np.eye(1), atol=1e-12)
