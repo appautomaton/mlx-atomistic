@@ -11,6 +11,7 @@ from typing import Literal
 
 import numpy as np
 
+from mlx_atomistic import _admission
 from mlx_atomistic.qc._ks_identity import recorded_ks_model
 from mlx_atomistic.qc._validation import compute_basis_fingerprint
 from mlx_atomistic.qc.basis import BasisSet, load_basis
@@ -1241,6 +1242,22 @@ def _normalize_comparison_side(
     return ref_1b, tgt_1b, shift_ev
 
 
+def _projection_bytes(
+    n_ao: tuple[int, int], n_virt: tuple[int, int], *, n_occ: int, rank: int, n_roots: int
+) -> int:
+    """Forecast one field's projections. The other field reuses this space afterward."""
+
+    (ao_a, ao_b), (virt_a, virt_b) = n_ao, n_virt
+    rows = rank * n_occ * (virt_a + virt_b)
+    # Each direction copies the orbital slices, builds a half-transformed virtual
+    # map and then forms half-projected and projected rows.
+    shared = ao_a * (n_occ + virt_a) + ao_b * (n_occ + virt_b) + n_occ**2 + virt_a * virt_b
+    forward = max(virt_b * ao_a, rows)
+    # The reverse direction also copies the transposed overlap and keeps the forward rows.
+    reverse = ao_a * ao_b + rank * n_occ * virt_b + max(virt_a * ao_b, rows)
+    return 8 * (rows + max(shared + max(forward, reverse), rows + rank * n_roots))
+
+
 def _verify_cross_basis_field(
     field_name: str,
     rks_ref: RKSResult,
@@ -1440,6 +1457,7 @@ def compare_pbe0_tda_embedding_bases(
         StateTrackingError: If either field's selection hits a truncated window top,
             splits a degenerate or mixed cluster, falls below ``min_overlap`` or
             ``min_retention``, or leaks ambiguously outside the matched cluster.
+        MemoryError: If the shared compute budget refuses the overlap or projections.
     """
 
     min_ovlp = _require_unit_interval_float(min_overlap, "min_overlap")
@@ -1591,6 +1609,16 @@ def compare_pbe0_tda_embedding_bases(
             )
 
     ao_overlap = compute_cross_ao_overlap(reference_basis, target_basis)
+    roots, n_occ, virtuals = zip(*(tda.amplitudes.shape for _, tda, _ in solves), strict=True)
+    _admission.admit(
+        additional_bytes=_projection_bytes(
+            ao_overlap.shape,
+            (virtuals[0], virtuals[2]),
+            n_occ=n_occ[0],
+            rank=len(ref_1b_a),
+            n_roots=sum(roots),
+        )
+    )
     ref_match = _verify_cross_basis_field(
         "reference",
         reference_result.reference_rks,

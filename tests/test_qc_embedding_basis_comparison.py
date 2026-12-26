@@ -436,6 +436,57 @@ def test_rotated_subspace_cluster_invariance_and_split_rejection(
         compare_pbe0_tda_embedding_bases(_split_first(sub_sto), b_sto, _split_first(sub_631), b_631)  # type: ignore[arg-type]
 
 
+def test_projection_is_admitted_once_before_either_field(
+    hf_pi_subspace_fixture: dict[str, object],
+    he_embedded_bases: _HeFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirm one projection request that covers its arrays and refuses before them."""
+
+    names = ("sub_631", "b_631", "sub_sto", "b_sto")
+    doublet = [hf_pi_subspace_fixture[name] for name in names]
+    b2, res2, b4, res4 = _embed_he_amplitudes(he_embedded_bases, (0.8, 0.6))
+    requests: list[int] = []
+    rows: list[int] = []
+    held: list[int] = []
+    denied: list[int] = []
+    real_project = ec_mod.project_cis_amplitudes_across_geometries
+
+    def _admit(*, additional_bytes: int) -> None:
+        requests.append(additional_bytes)
+        if len(requests) in denied:
+            raise MemoryError("insufficient headroom")
+
+    def _project(amplitudes: np.ndarray, **arrays: np.ndarray) -> np.ndarray:
+        assert len(requests) == 2
+        projected = real_project(amplitudes, **arrays)
+        copies = sum(array.nbytes for array in arrays.values() if not array.flags.c_contiguous)
+        (n_ao, n_virt), n_new = arrays["c_vir_ref"].shape, arrays["c_vir_target"].shape[1]
+        half_map, half_rows = 8 * n_new * n_ao, amplitudes.nbytes
+        # The second direction still holds the selected and projected rows of the first.
+        earlier = rows[-1] if len(rows) % 2 else 0
+        rows.append(amplitudes.nbytes + projected.nbytes)
+        peak = max(half_map, half_rows + projected.nbytes)
+        held.append(earlier + amplitudes.nbytes + copies + 8 * n_virt * n_new + peak)
+        return projected
+
+    monkeypatch.setattr(ec_mod._admission, "admit", _admit)
+    monkeypatch.setattr(ec_mod, "project_cis_amplitudes_across_geometries", _project)
+    # Projected rows set the peak for the doublet, and the half-transformed map for He.
+    for inputs in (doublet, doublet[2:] + doublet[:2], [res4, b4, res2, b2]):
+        requests.clear()
+        held.clear()
+        compare_pbe0_tda_embedding_bases(*inputs)  # type: ignore[arg-type]
+        assert (len(requests), len(held)) == (2, 4)
+        assert max(held) <= requests[1] < 1.1 * max(held)
+
+    requests.clear()
+    denied.append(2)
+    with pytest.raises(MemoryError, match="insufficient headroom"):
+        compare_pbe0_tda_embedding_bases(res4, b4, res2, b2)
+    assert len(held) == 4
+
+
 def test_provenance_truncation_and_leakage_rejections(
     h2o_basis_fixture: dict[str, object],
     hf_pi_subspace_fixture: dict[str, object],
