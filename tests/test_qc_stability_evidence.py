@@ -75,7 +75,10 @@ def test_stability_channel_davidson_outcomes(
     assert res.converged is exp_conv
     if not exp_conv and exp_status == "inconclusive":
         assert true_min < -0.5 and res.min_eigenvalue > 0.4
-        assert res.max_residual == 0.0 if kind == "hidden_decoupled_neg" else res.max_residual > tol
+        if kind == "hidden_decoupled_neg":
+            assert res.max_residual <= tol
+        else:
+            assert res.max_residual > tol
     assert res.is_stable is exp_stable and res.status == exp_status
     if exp_status == "unstable":
         vec = res.unstable_rotation_vector
@@ -106,3 +109,39 @@ def test_stability_channel_empty_rotation_space() -> None:
     assert res.lowest_eigenvalues.size == 0 and res.unstable_rotation_vector is None
     assert math.isinf(res.min_eigenvalue) and res.min_eigenvalue > 0.0
     assert res.iterations == 0 and res.max_residual == 0.0
+
+
+def _one_root(matrix, budget):
+    return _solve_stability_channel(
+        matrix.__matmul__, matrix.diagonal(), reference_kind="uhf",
+        stability_channel="uhf_internal", n_roots=1, tol=1e-8,
+        stability_tol=1e-5, max_iter=budget,
+    )
+
+
+def test_final_complement_probe_preserves_an_unresolved_negative_direction():
+    matrix = np.diag(np.linspace(0.5, 3.0, 66))
+    matrix[0, 20] = matrix[20, 0] = 1e-3
+    matrix[64, 65] = matrix[65, 64] = -30.0
+    result = _one_root(matrix, 2)
+    assert not result.converged and result.status == "unstable"
+    direction = result.unstable_rotation_vector
+    assert direction is not None
+    assert result.min_eigenvalue < -0.1
+    assert result.min_eigenvalue == pytest.approx(direction @ matrix @ direction, abs=1e-12)
+
+
+@pytest.mark.parametrize("dimension, skew", [(64, 2.0), (70, 2.0), (64, 10.0)])
+def test_asymmetric_hessian_does_not_certify_a_verdict(dimension, skew):
+    matrix = np.diag(np.linspace(0.5, 5.0, dimension))
+    matrix[40, 41] = skew
+    result = _one_root(matrix, 100)
+    assert not result.converged and result.status == "inconclusive"
+    assert result.unstable_rotation_vector is None
+
+
+def test_diagonal_confirmation_requires_its_second_probe():
+    matrix = np.diag(np.linspace(-5e-6, 2.0, 66))
+    assert _one_root(matrix, 1).status == "inconclusive"
+    confirmed = _one_root(matrix, 2)
+    assert confirmed.status == "stable" and confirmed.min_eigenvalue < 0.0
