@@ -1,3 +1,7 @@
+from dataclasses import replace
+from io import BytesIO
+from types import SimpleNamespace
+
 import mlx.core as mx
 import numpy as np
 import pytest
@@ -295,6 +299,193 @@ def _tip4p_prepared_system() -> PreparedSystem:
             dtype=np.float32,
         ),
         virtual_site_types=np.asarray(["tip4p_ew"], dtype=str),
+    )
+
+
+def _interleaved_tip4p():
+    """One rigid water across a box edge, with the M site between O and H1."""
+    base = _tip4p_prepared_system()
+    order = np.array([0, 3, 1, 2])
+    constraints = np.array([[0, 2], [0, 3], [2, 3]], dtype=np.int32)
+    xyz = base.positions[order]
+    distances = np.linalg.norm(xyz[constraints[:, 0]] - xyz[constraints[:, 1]], axis=1)
+    positions = (xyz + np.array([9.95, 5.0, 5.0], dtype=np.float32)) % 10
+    fields = {
+        name: values[order]
+        for name, values in vars(base).items()
+        if isinstance(values, np.ndarray) and values.shape[:1] == (4,)
+    }
+    fields.update(
+        positions=positions,
+        reference_positions=positions.copy(),
+        cell_lengths=np.full(3, 10.0, dtype=np.float32),
+        water_mask=np.ones(4, dtype=bool),
+        molecule_ids=np.zeros(4, dtype=np.int32),
+        charges=np.zeros(4, dtype=np.float32),
+        virtual_site_parent_atoms=np.array([[0, 2, 3, 1]], dtype=np.int32),
+        constraints=constraints,
+        constraint_distance=distances,
+    )
+    return replace(base, **fields)
+
+
+@pytest.mark.parametrize("method", ["steepest_descent", "l-bfgs", "conjugate_gradient"])
+def test_minimizer_uses_one_periodic_site_geometry_for_pairs_and_force(method):
+    from mlx_atomistic.minimize import minimize_energy
+    from mlx_atomistic.neighbors import NeighborListManager
+
+    cell = Cell.cubic(10)
+    manager = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), n_real_atoms=3)
+    neighbors = NeighborListManager(cell, cutoff=3.0, skin=0.5)
+    real = _interleaved_tip4p().positions[[0, 2, 3]]
+    seen = []
+
+    class SiteWell:
+        def energy_forces(self, positions, cell, pairs):
+            assert pairs is not None and positions.shape == (4, 3)
+            seen.append(np.asarray(positions[3]))
+            displacement = cell.minimum_image(positions[3] - positions[0])
+            forces = mx.zeros_like(positions).at[3].add(-displacement)
+            forces = forces.at[0].add(displacement)
+            return 0.5 * mx.sum(displacement**2), forces
+
+    result = minimize_energy(
+        real, SiteWell(), cell=cell, virtual_sites=manager, neighbor_manager=neighbors,
+        max_steps=1, method=method, record_trajectory=True,
+    )
+    assert result.positions.shape == (3, 3)
+    np.testing.assert_allclose(
+        seen[0], [9.95 + TIP4P_EW_OM_DISTANCE_ANGSTROM, 5.0, 5.0], atol=2e-6,
+    )
+    np.testing.assert_allclose(
+        np.asarray(result.forces_history[0]).sum(axis=0), np.zeros(3), atol=1e-6,
+    )
+    assert neighbors.reference_positions.shape == (4, 3)
+
+
+def test_rigid_water_startup_keeps_neighbor_layout_and_uses_constraint_dof(monkeypatch):
+    from mlx_atomistic.constraints import SettleWaterConstraints
+    from mlx_atomistic.neighbors import NeighborListManager
+    from mlx_atomistic.prep import runner
+
+    prepared = _interleaved_tip4p()
+    bundle = runner.build_mlx_simulation_bundle(prepared, require_production=True)
+    assert isinstance(bundle.constraints, SettleWaterConstraints)
+    neighbors = NeighborListManager(bundle.system.cell, cutoff=3.0, skin=0.5)
+    monkeypatch.setattr(runner, "_production_neighbor_manager", lambda *a, **k: neighbors)
+    result = runner.run_mlx(
+        prepared, steps=1, minimize_steps=1, equilibration_steps=0, temperature=300.0,
+        require_production=True, retain_diagnostics=True, sample_interval=1, restraint_k=0.0,
+    )
+    # Three real atoms, three distance constraints, and removal of center-of-mass motion.
+    assert float(result.temperature[0]) == pytest.approx(300.0, abs=2e-4)
+    assert result.pressure_measured
+    assert neighbors.reference_positions.shape == (4, 3)
+    assert result.final_state.positions.shape == (3, 3)
+
+
+def test_analytic_virial_cannot_ignore_virtual_sites():
+    from mlx_atomistic.md import configurational_virial_tensor
+
+    positions = mx.array(_interleaved_tip4p().positions[[0, 2, 3]])
+    manager = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), n_real_atoms=3)
+    with pytest.raises(ValueError, match="analytic virial does not support virtual sites"):
+        configurational_virial_tensor(
+            positions, mx.zeros_like(positions), (_VirtualXEnergy(),),
+            cell=Cell.cubic(10), pairs=None, virtual_sites=manager, virial_mode="analytic",
+        )
+
+
+def test_prepared_session_minimizes_and_exports_only_integrated_water_atoms():
+    from mlx_atomistic import RetentionPolicy
+    from mlx_atomistic.io import load_npz_trajectory
+    from mlx_atomistic.prep import simulation_from_prepared
+
+    sim = simulation_from_prepared(
+        _interleaved_tip4p(), sample_interval=1, restraint_k=0.0,
+        retention=RetentionPolicy.strict(max_bytes=4096),
+    )
+    assert sim.minimize(max_steps=1).positions.shape == (3, 3)
+    sim.run(1)
+    output = BytesIO()
+    sim.export(output, fmt="npz")
+    output.seek(0)
+    record = load_npz_trajectory(output)
+    assert record.symbols == ("O", "H", "H")
+    assert record.sampled_positions.shape == (2, 3, 3)
+
+
+@pytest.mark.parametrize("ensemble", ["nvt", "npt"])
+def test_staged_water_restores_prepared_order_and_streams_real_atoms(monkeypatch, ensemble):
+    from mlx_atomistic._session.retention import estimate_export_bytes
+    from mlx_atomistic.io import StreamingDCDReporter, read_dcd_frames
+    from mlx_atomistic.prep import cli
+    from mlx_atomistic.trajectory_adapters import _frame_topology
+
+    prepared = _interleaved_tip4p()
+    dcd = BytesIO()
+    monkeypatch.setattr(
+        cli, "StreamingDCDReporter", lambda target, **kwargs: StreamingDCDReporter(dcd, **kwargs)
+    )
+    budget = estimate_export_bytes("dcd", n_atoms=3, n_frames=2, has_cell=True).estimated_bytes
+    result = cli.run_staged_protocol(
+        prepared,
+        config=cli.StagedProtocolConfig(
+            ensemble=ensemble, minimize_steps=1, heat_steps=1, equil_steps=1, production_steps=1,
+            sample_interval=1, diagnostic_interval=1, restraint_k=0.0,
+        ),
+        dcd_out="water.dcd", max_trajectory_bytes=budget,
+    )
+    assert len(dcd.getvalue()) == budget
+    assert result.checkpoint.metadata["atom_count"] == 3
+    if ensemble == "npt":
+        assert not result.production_result.pressure_measured
+    final = result.final_prepared
+    final.validate()
+    assert final.symbols.tolist() == ["O", "M", "H", "H"]
+    real = np.asarray(result.production_result.final_state.positions)
+    np.testing.assert_array_equal(final.positions[[0, 2, 3]], real)
+    cell = Cell(final.cell_matrix if final.cell_matrix.size else final.cell_lengths)
+    expected = tip4p_ew_virtual_site(0, 1, 2).compute_position(mx.array(real), cell=cell)
+    np.testing.assert_allclose(final.positions[1], np.asarray(expected), atol=2e-6)
+    dcd.seek(0)
+    assert read_dcd_frames(dcd).positions.shape == (2, 3, 3)
+    assert _frame_topology(final).atom_names.tolist() == ["O", "H1", "H2"]
+
+
+def test_water_xtc_and_npz_match_real_atom_order(monkeypatch):
+    from mlx_atomistic import trajectory_adapters
+    from mlx_atomistic.prep import runner
+
+    prepared = _interleaved_tip4p()
+    xtc = []
+    symbols = []
+
+    class Writer:
+        def __init__(self, path, mode):
+            assert (path, mode) == ("water.xtc", "w")
+
+        def write(self, xyz, **kwargs):
+            xtc.append(xyz.copy())
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        trajectory_adapters, "_import_mdtraj",
+        lambda: SimpleNamespace(formats=SimpleNamespace(XTCTrajectoryFile=Writer)),
+    )
+    monkeypatch.setattr(
+        runner, "_save_trajectory",
+        lambda target, result, **kwargs: symbols.extend(kwargs["symbols"]),
+    )
+    result = runner.run_mlx(
+        prepared, steps=1, sample_interval=1, minimize_steps=0, equilibration_steps=0,
+        out="water.npz", xtc_out="water.xtc", restraint_k=0.0,
+    )
+    assert symbols == ["O", "H", "H"]
+    np.testing.assert_allclose(
+        np.concatenate(xtc), np.asarray(result.sampled_positions) / 10, atol=1e-6
     )
 
 

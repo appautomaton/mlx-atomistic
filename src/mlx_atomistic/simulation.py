@@ -835,6 +835,7 @@ class Simulation:
             step_size=step_size,
             force_tolerance=force_tolerance,
             neighbor_manager=self._carry.neighbor_manager,
+            virtual_sites=self._carry.virtual_sites,
         )
         new_pos = result.positions
         new_vel = self._carry.state.velocities

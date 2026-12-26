@@ -13,7 +13,6 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, TextIO
 
 import mlx.core as mx
@@ -66,7 +65,6 @@ from mlx_atomistic.md import (
     _simulate_nvt,
     missing_analytic_virial_support,
 )
-from mlx_atomistic.minimize import minimize_energy
 from mlx_atomistic.mm import MMSystem
 from mlx_atomistic.neighbors import NeighborListManager
 from mlx_atomistic.pme import (
@@ -583,145 +581,6 @@ def _npt_sampled_frame_count(
     if recorded is None:
         return retained_frames
     return int(recorded)
-
-
-class _VirtualSiteForceAdapter:
-    name = "virtual_site_force_adapter"
-    supports_virial = True
-
-    def __init__(self, force_terms, virtual_sites):
-        self.force_terms = tuple(force_terms)
-        self.virtual_sites = virtual_sites
-
-    def energy_forces(self, positions, cell=None, pairs=None):
-        del pairs
-        eval_positions = self.virtual_sites.extend_positions(positions)
-        total = mx.array(0.0, dtype=mx.float32)
-        total_forces = mx.zeros_like(eval_positions)
-        for term in self.force_terms:
-            energy, forces = term.energy_forces(eval_positions, cell=cell, pairs=None)
-            total = total + energy
-            total_forces = total_forces + forces
-        return total, self.virtual_sites.redistribute_forces(total_forces, eval_positions)
-
-
-def _run_virtual_site_minimize_then_nvt(
-    positions,
-    velocities,
-    masses,
-    force_terms,
-    *,
-    protocol: MinimizeThenNVTProtocol,
-    virtual_sites,
-    cell,
-    constraints,
-    unit_system,
-    neighbor_manager=None,
-    pressure_diagnostics=True,
-    reporters=None,
-    segment_carry: _NVTSegmentCarry | None = None,
-):
-    simulation_units = {}
-    if unit_system is not None:
-        simulation_units = {
-            "kinetic_energy_scale": unit_system.kinetic_energy_scale,
-            "force_to_acceleration_scale": unit_system.force_to_acceleration_scale,
-            "boltzmann_constant": unit_system.boltzmann_constant,
-        }
-    minimized = minimize_energy(
-        positions,
-        _VirtualSiteForceAdapter(force_terms, virtual_sites),
-        cell=cell,
-        max_steps=protocol.minimize_steps,
-        step_size=protocol.minimize_step_size,
-        force_tolerance=protocol.force_tolerance,
-        neighbor_manager=neighbor_manager,
-    )
-    thermostat = LangevinThermostat(
-        temperature=protocol.temperature,
-        friction=protocol.friction,
-        seed=protocol.seed,
-    )
-    start_positions = minimized.positions
-    start_velocities = velocities
-    if constraints is not None:
-        start_positions, _ = constraints.apply_positions(start_positions, masses, cell)
-        start_velocities = constraints.apply_velocities(
-            start_positions,
-            start_velocities,
-            masses,
-            cell,
-        )
-    start_velocities = _project_and_rescale_velocities(
-        np.asarray(start_velocities, dtype=np.float32),
-        positions=np.asarray(start_positions, dtype=np.float32),
-        masses=masses,
-        constraints=None,
-        cell=cell,
-        temperature=protocol.temperature,
-        kinetic_energy_scale=simulation_units.get("kinetic_energy_scale", 1.0),
-        boltzmann_constant=simulation_units.get("boltzmann_constant", 1.0),
-    )
-    active_carry = _NVTSegmentCarry() if segment_carry is None else segment_carry
-    if protocol.equilibration_steps > 0:
-        equilibration = _simulate_nvt(
-            start_positions,
-            start_velocities,
-            masses=masses,
-            cell=cell,
-            force_terms=force_terms,
-            neighbor_manager=neighbor_manager,
-            config=SimulationConfig(
-                dt=protocol.dt,
-                steps=protocol.equilibration_steps,
-                sample_interval=max(1, protocol.equilibration_steps),
-                diagnostic_interval=max(1, protocol.equilibration_steps),
-                compile_force_evaluator=protocol.compile_force_evaluator,
-                retain_sampled_frames=False,
-                retain_diagnostics=False,
-                pressure_diagnostics=pressure_diagnostics,
-                virtual_sites=virtual_sites,
-                center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
-                **simulation_units,
-            ),
-            thermostat=thermostat,
-            constraints=constraints,
-            segment_carry=active_carry,
-        )
-        start_positions = equilibration.final_state.positions
-        start_velocities = equilibration.final_state.velocities
-    production_thermostat = LangevinThermostat(
-        temperature=protocol.temperature,
-        friction=protocol.friction,
-        seed=protocol.seed,
-        rng_step_offset=protocol.equilibration_steps,
-    )
-    production = _simulate_nvt(
-        start_positions,
-        start_velocities,
-        masses=masses,
-        cell=cell,
-        force_terms=force_terms,
-        neighbor_manager=neighbor_manager,
-        config=SimulationConfig(
-            dt=protocol.dt,
-            steps=protocol.production_steps,
-            sample_interval=protocol.sample_interval,
-            diagnostic_interval=protocol.diagnostic_interval,
-            compile_force_evaluator=protocol.compile_force_evaluator,
-            retain_sampled_frames=protocol.retain_sampled_frames,
-            retain_diagnostics=protocol.retain_diagnostics,
-            pressure_diagnostics=pressure_diagnostics,
-            virtual_sites=virtual_sites,
-            center_of_mass_motion_interval=protocol.center_of_mass_motion_interval,
-            **simulation_units,
-        ),
-        thermostat=production_thermostat,
-        constraints=constraints,
-        reporters=reporters,
-        segment_carry=active_carry,
-    )
-    return SimpleNamespace(minimization=minimized, equilibration=None, production=production)
 
 
 def _temperature_degrees_of_freedom(atom_count: int, constraint_count: int) -> int:
@@ -1987,6 +1846,11 @@ def run_mlx(
             if use_npt
             else "disabled_large_system_finite_difference_virial"
         )
+    elif use_npt and system.virtual_sites is not None:
+        # Monte Carlo volume proposals use energies. The optional analytic
+        # virial does not yet include the virtual-site strain response.
+        pressure_diagnostics = False
+        pressure_diagnostics_reason = "disabled_virtual_sites_without_analytic_virial"
     elif use_npt:
         pressure_diagnostics = analytic_virial_supported and (not uses_pme or lazy_nonbonded)
         pressure_diagnostics_reason = (
@@ -2138,7 +2002,7 @@ def run_mlx(
     dcd_stride = None
     if dcd_out is not None or effective_out is not None:
         npz_budget, dcd_stride = _preflight_trajectory_outputs(
-            n_atoms=artifact.atom_count,
+            n_atoms=system.atom_count,
             steps=steps,
             sample_interval=sample_interval,
             start_step=initial_step,
@@ -2150,7 +2014,9 @@ def run_mlx(
         )
 
     xtc_reporter = (
-        None if xtc_out is None else _StreamingXTCReporter(xtc_out, prepared_system)
+        None
+        if xtc_out is None
+        else _StreamingXTCReporter(xtc_out, prepared_system, n_atoms=system.atom_count)
     )
     if planned_topology_path is not None:
         planned_topology_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2264,37 +2130,21 @@ def run_mlx(
                 membrane_barostat=protocol_report.metadata["membrane_barostat"],
             )
             captured_nvt_carry = _NVTSegmentCarry()
-            if system.virtual_sites is None:
-                protocol_result = run_minimize_then_nvt(
-                    run_positions,
-                    velocities,
-                    masses=masses,
-                    force_terms=force_terms,
-                    protocol=protocol,
-                    cell=system.cell,
-                    constraints=constraints,
-                    unit_system=unit_system,
-                    neighbor_manager=neighbor_manager,
-                    pressure_diagnostics=pressure_diagnostics,
-                    reporters=active_reporters,
-                    segment_carry=captured_nvt_carry,
-                )
-            else:
-                protocol_result = _run_virtual_site_minimize_then_nvt(
-                    run_positions,
-                    velocities,
-                    masses=masses,
-                    force_terms=force_terms,
-                    protocol=protocol,
-                    virtual_sites=system.virtual_sites,
-                    cell=run_cell,
-                    constraints=constraints,
-                    unit_system=unit_system,
-                    neighbor_manager=neighbor_manager,
-                    pressure_diagnostics=pressure_diagnostics,
-                    reporters=active_reporters,
-                    segment_carry=captured_nvt_carry,
-                )
+            protocol_result = run_minimize_then_nvt(
+                run_positions,
+                velocities,
+                masses=masses,
+                force_terms=force_terms,
+                protocol=protocol,
+                virtual_sites=system.virtual_sites,
+                cell=run_cell,
+                constraints=constraints,
+                unit_system=unit_system,
+                neighbor_manager=neighbor_manager,
+                pressure_diagnostics=pressure_diagnostics,
+                reporters=active_reporters,
+                segment_carry=captured_nvt_carry,
+            )
             minimize_steps = int(protocol_result.minimization.steps)
             result = protocol_result.production
         else:
@@ -2437,7 +2287,7 @@ def run_mlx(
             "force_identity_sha256": force_identity,
             "constraint_max_iterations": constraint_max_iterations,
             "constraint_solver_report": constraint_solver_report,
-            "atom_count": artifact.atom_count,
+            "atom_count": system.atom_count,
             "dt": dt,
             "initial_velocity_policy": (
                 "checkpoint"
@@ -2496,6 +2346,7 @@ def run_mlx(
             )
         if _capture_outputs is not None:
             raw_cell = _cell_payload(checkpoint_cell)
+            _capture_outputs["virtual_sites"] = system.virtual_sites
             _capture_outputs["checkpoint"] = SimulationCheckpoint(
                 positions=np.asarray(result.final_state.positions),
                 velocities=np.asarray(result.final_state.velocities),
@@ -2631,7 +2482,7 @@ def run_mlx(
         }
         metadata["platform_boundary"] = platform_boundary
         trajectory_cell = result.final_cell if use_npt else system.cell
-        trajectory_symbols = tuple(str(item) for item in prepared_system.symbols.tolist())
+        trajectory_symbols = tuple(system.symbols)
         _save_trajectory(
             effective_out,
             result,
@@ -2778,7 +2629,7 @@ def simulation_from_prepared(
         compile_force_evaluator=_compile_force_evaluator_safe(force_terms),
         unit_system=unit_system,
         virtual_sites=system.virtual_sites,
-        symbols=tuple(str(item) for item in prepared_system.symbols.tolist()),
+        symbols=tuple(system.symbols),
         retention=retention,
         sinks=sinks,
     )
