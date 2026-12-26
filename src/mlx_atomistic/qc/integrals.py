@@ -18,6 +18,7 @@ from mlx_atomistic.qc._backend import (
     max_width_for_ozaki,
     ozaki_operands_safe,
 )
+from mlx_atomistic.qc._embedding_metal import validate_embedding_backend
 from mlx_atomistic.qc._eri_metal import (
     Eri3cExecutionInfo,
     can_use_metal_eri_3c,
@@ -44,6 +45,7 @@ from mlx_atomistic.qc._validation import (
 )
 from mlx_atomistic.qc.basis import BasisSet, default_aux_basis, load_basis
 from mlx_atomistic.qc.embedding import (
+    EmbeddingBackend,
     PointChargeField,
     compute_point_charge_attraction,
     nuclear_mm_repulsion_energy,
@@ -560,7 +562,7 @@ def _add_point_charges(
     nuclear: np.ndarray,
     field: PointChargeField,
     *,
-    backend: Literal["auto", "cpu", "metal"],
+    backend: EmbeddingBackend,
 ) -> tuple[np.ndarray, float]:
     energy = system.nuclear_repulsion_energy + nuclear_mm_repulsion_energy(system, field)
     if field.n_charges:
@@ -722,17 +724,23 @@ class RIIntegrals:
         system: MolecularSystem,
         basis: BasisSet,
         point_charges: PointChargeField,
+        *,
+        backend: EmbeddingBackend = "cpu",
     ) -> RIIntegrals:
         """Embed one external field at fixed geometry using vacuum RI factors.
 
         Call this on the same vacuum result from `build_ri_integrals` for each
-        field. Only the point-charge potential and nuclear-MM energy are
-        evaluated, in CPU float64. Solve the electronic state for each field.
+        field. Recompute the point-charge potential and nuclear-MM energy,
+        then solve the electronic state separately for each field.
 
         Args:
             system: Original QM geometry and electron count.
             basis: Original orbital basis, including shell order.
             point_charges: External charges and nuclear-MM energy convention.
+            backend: Electronic potential route. The default ``"cpu"`` preserves
+                float64 reference behavior. Use ``"auto"`` for size-based dispatch
+                or ``"metal"`` to request Metal. Unsupported shell pairs and unsafe
+                ranges use CPU float64. The nuclear-MM energy stays on CPU.
 
         Returns:
             A new container sharing the read-only overlap, kinetic and RI
@@ -740,8 +748,10 @@ class RIIntegrals:
 
         Raises:
             ValueError: If the source is not an original vacuum build, the
-                inputs disagree, or the integral arrays are writable.
+                inputs disagree, the backend is invalid or the arrays are writable.
+            RuntimeError: If Metal is explicitly requested and unavailable.
         """
+        backend = validate_embedding_backend(backend)
         if not isinstance(system, MolecularSystem) or not isinstance(basis, BasisSet):
             raise ValueError("Expected the original MolecularSystem and orbital BasisSet")
         if not isinstance(point_charges, PointChargeField):
@@ -759,7 +769,7 @@ class RIIntegrals:
         ):
             raise ValueError("Vacuum one-electron integrals have changed")
         nuclear, energy = _add_point_charges(
-            system, basis, self.nuclear, point_charges, backend="cpu"
+            system, basis, self.nuclear, point_charges, backend=backend
         )
         _check_matrix_finite_and_symmetric(nuclear, "nuclear")
         if not np.isfinite(energy):
