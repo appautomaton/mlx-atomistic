@@ -1194,9 +1194,10 @@ def _pressure_atm_to_internal(
     return pressure_atm
 
 
-def _npt_boundary_sha256(
+def _integration_boundary_sha256(
     state,
     *,
+    ensemble: str,
     force_identity: str,
     cell: np.ndarray,
     neighbor_reference_positions,
@@ -1208,7 +1209,7 @@ def _npt_boundary_sha256(
     digest = hashlib.sha256(
         canonical_json_bytes(
             {
-                "schema": "mlx-atomistic.npt-boundary.v1",
+                "schema": f"mlx-atomistic.{ensemble}-boundary.v1",
                 "force_identity": force_identity,
                 "step": int(state.step),
                 "time": float(state.time),
@@ -1293,12 +1294,7 @@ def _validate_resume_checkpoint(
             system.cell.lengths if system.cell.is_orthorhombic else system.cell.matrix,
             dtype=np.float32,
         )
-        if np.asarray(checkpoint.cell).shape != expected_cell.shape or not np.allclose(
-            checkpoint.cell,
-            expected_cell,
-            rtol=1e-6,
-            atol=1e-6,
-        ):
+        if not np.array_equal(checkpoint.cell, expected_cell):
             msg = "resume checkpoint cell does not match the fixed prepared cell"
             raise ValueError(msg)
     elif fixed_cell and checkpoint.cell is not None:
@@ -1419,8 +1415,9 @@ def _validate_resume_checkpoint(
         raise ValueError(msg)
     if force_identity is not None:
         saved_identity = checkpoint.metadata.get("force_identity_sha256")
-        if saved_identity is None and not fixed_cell:
-            msg = "NPT resume checkpoint lacks a force identity. Start a new run."
+        if saved_identity is None:
+            ensemble = "NVT" if fixed_cell else "NPT"
+            msg = f"{ensemble} resume checkpoint lacks a force identity. Start a new run."
             raise ValueError(msg)
         if saved_identity is not None and saved_identity != force_identity:
             msg = "resume checkpoint force identity does not match the prepared artifact"
@@ -2025,6 +2022,8 @@ def run_mlx(
             constraint_max_iterations=constraint_max_iterations,
         )
     resume_prng_key = None
+    ensemble = "npt" if use_npt else "nvt"
+    boundary_key = f"{ensemble}_boundary_sha256"
     if checkpoint is not None:
         if _capture_outputs is not None:
             _capture_outputs["resumed_checkpoint"] = checkpoint
@@ -2062,20 +2061,26 @@ def run_mlx(
             force_terms = _rebind_pme_plans_for_cell(force_terms, run_cell)
             barostat_state = checkpoint.barostat
             cell_history_cursor = checkpoint.cell_history_cursor
-            # Older checkpoints identify the force field but do not bind their
-            # force array to the saved coordinates. Recompute those forces.
-            if "npt_boundary_sha256" in checkpoint.metadata:
-                observed = _npt_boundary_sha256(
-                    checkpoint,
-                    force_identity=force_identity,
-                    cell=checkpoint.cell,
-                    neighbor_reference_positions=checkpoint.neighbor_reference_positions,
-                    neighbor_policy=checkpoint.neighbor_policy,
-                    neighbor_state=checkpoint.neighbor_state,
-                )
-                if observed != checkpoint.metadata["npt_boundary_sha256"]:
-                    raise ValueError("NPT resume checkpoint boundary checksum mismatch")
-                resume_forces = checkpoint.forces
+        # Reuse the integration force only if it belongs to this exact boundary.
+        if not use_npt and boundary_key not in checkpoint.metadata:
+            raise ValueError("NVT resume checkpoint lacks a boundary checksum")
+        if boundary_key in checkpoint.metadata:
+            observed = _integration_boundary_sha256(
+                checkpoint,
+                ensemble=ensemble,
+                force_identity=force_identity,
+                cell=(
+                    checkpoint.cell
+                    if checkpoint.cell is not None
+                    else np.empty(0, dtype=np.float32)
+                ),
+                neighbor_reference_positions=checkpoint.neighbor_reference_positions,
+                neighbor_policy=checkpoint.neighbor_policy,
+                neighbor_state=checkpoint.neighbor_state,
+            )
+            if observed != checkpoint.metadata[boundary_key]:
+                raise ValueError(f"{ensemble.upper()} resume checkpoint boundary checksum mismatch")
+            resume_forces = checkpoint.forces
     else:
         # An explicit stage boundary can legitimately have zero velocities.
         velocities = (
@@ -2319,6 +2324,8 @@ def run_mlx(
                 neighbor_manager=neighbor_manager,
                 reporters=active_reporters,
                 segment_carry=captured_nvt_carry,
+                resumed_boundary=checkpoint is not None,
+                initial_forces=None if resume_forces is None else mx.array(resume_forces),
             )
     elapsed_wall_seconds = time.perf_counter() - run_started
     if use_npt:
@@ -2450,15 +2457,15 @@ def run_mlx(
             "pme_execution_plans": pme_execution_plans,
             "runtime_execution_contract": runtime_execution_contract,
         }
-        if use_npt:
-            checkpoint_metadata["npt_boundary_sha256"] = _npt_boundary_sha256(
-                result.final_state,
-                force_identity=force_identity,
-                cell=_cell_payload(checkpoint_cell),
-                neighbor_reference_positions=checkpoint_neighbor_ref,
-                neighbor_policy=checkpoint_neighbor_policy,
-                neighbor_state=checkpoint_neighbor_state,
-            )
+        checkpoint_metadata[boundary_key] = _integration_boundary_sha256(
+            result.final_state,
+            ensemble=ensemble,
+            force_identity=force_identity,
+            cell=_cell_payload(checkpoint_cell),
+            neighbor_reference_positions=checkpoint_neighbor_ref,
+            neighbor_policy=checkpoint_neighbor_policy,
+            neighbor_state=checkpoint_neighbor_state,
+        )
         if checkpoint_out is not None:
             save_simulation_checkpoint(
                 checkpoint_out,

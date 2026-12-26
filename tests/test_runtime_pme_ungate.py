@@ -1056,3 +1056,36 @@ def test_settle_metal_compatible_requires_float32_arrays(monkeypatch: pytest.Mon
     f16 = mx.zeros((3, 3), dtype=mx.float16)
     assert settle._metal_compatible(None, f32) is True
     assert settle._metal_compatible(None, f32, f16) is False
+
+
+@pytest.mark.parametrize("npt", [False, True])
+def test_session_restore_distinguishes_pme_inputs_from_the_execution_plan(npt):
+    from dataclasses import replace
+
+    from mlx_atomistic._session.carry import force_terms_identity
+    from mlx_atomistic.simulation import Simulation
+
+    cell, positions, velocities, masses, term = _tiny_pme_setup()
+    session = Simulation(
+        positions,
+        velocities,
+        masses=masses,
+        cell=cell,
+        force_terms=term,
+        barostat=MonteCarloBarostat(pressure=1.0, temperature=1.0) if npt else None,
+        molecule_ids=np.arange(4) if npt else None,
+    )
+    saved = session.checkpoint()
+    assert saved.metadata["session"]["force_terms_identity"] == force_terms_identity([term])
+    restored = Simulation.from_checkpoint(saved, force_terms=term)
+    assert restored._carry.force_terms[0].pme_plan is not None
+    changed = replace(term, pme_config=replace(term.pme_config, alpha=0.36))
+    with pytest.raises(ValueError, match="force-term parameters"):
+        Simulation.from_checkpoint(saved, force_terms=changed)
+    if npt:
+        original_terms = restored._carry.force_terms
+        original_cell = restored.cell
+        with pytest.raises(ValueError, match="real_cutoff"):
+            restored.set_cell(Cell.cubic(9.0))
+        assert restored.cell is original_cell
+        assert restored._carry.force_terms is original_terms

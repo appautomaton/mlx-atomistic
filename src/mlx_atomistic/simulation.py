@@ -21,6 +21,7 @@ from mlx_atomistic._session.carry import (
     NVTHotCarry,
     SteeredHotCarry,
     _restore_and_validate_unit_system,
+    _session_boundary_identity,
     _validate_checkpoint_constraints_and_virtual_sites,
     _validate_checkpoint_force_terms,
 )
@@ -263,6 +264,7 @@ class Simulation:
             carry = _carry
 
         self._carry = carry
+        self._advance_incomplete = False
         self._dt = float(dt)
         self._sample_interval = int(sample_interval)
         self._diagnostic_interval = int(resolved_diag)
@@ -523,6 +525,13 @@ class Simulation:
                 with the checkpoint, or if NPT and steering are combined.
         """
 
+        expected = checkpoint.metadata.get("session_boundary_sha256")
+        if expected is None:
+            raise ValueError(
+                "missing Simulation boundary checksum. Resume prepared checkpoints with run_mlx"
+            )
+        if expected != _session_boundary_identity(checkpoint):
+            raise ValueError("Simulation checkpoint boundary checksum mismatch")
         raw_session = checkpoint.metadata.get("session")
         session_meta = dict(raw_session) if isinstance(raw_session, dict) else {}
         if "dt" not in session_meta and "dt" in checkpoint.metadata:
@@ -762,6 +771,7 @@ class Simulation:
             temperature: New thermostat target temperature.
         """
 
+        self._require_committed_state()
         self._carry.set_temperature(temperature)
 
     def set_cell(self, cell: Cell | None) -> None:
@@ -771,6 +781,7 @@ class Simulation:
             cell: New periodic `Cell`, or ``None``.
         """
 
+        self._require_committed_state()
         if self._retention.mode == "none" or isinstance(self._carry, NPTHotCarry):
             self._carry.set_cell(cell)
             return
@@ -794,6 +805,7 @@ class Simulation:
             force_terms: New force term or sequence of force terms.
         """
 
+        self._require_committed_state()
         self._carry.set_force_terms(force_terms)
 
     def minimize(
@@ -814,6 +826,7 @@ class Simulation:
             The `MinimizationResult` for the executed relaxation.
         """
 
+        self._require_committed_state()
         result = minimize_energy(
             self._carry.state.positions,
             self._carry.force_terms,
@@ -840,6 +853,13 @@ class Simulation:
         mx.eval(new_pos, new_vel)
         self._carry.update_state(positions=new_pos, velocities=new_vel, reset_neighbors=True)
         return result
+
+    def _require_committed_state(self) -> None:
+        if self._advance_incomplete:
+            raise RuntimeError(
+                "simulation advance is incomplete. After a failed advance, restore a "
+                "checkpoint taken before the failure"
+            )
 
     def run(
         self,
@@ -876,6 +896,9 @@ class Simulation:
             A bounded `SegmentSummary` describing the completed segment.
         """
 
+        self._require_committed_state()
+        if isinstance(steps, bool) or not isinstance(steps, (int, np.integer)) or steps < 0:
+            raise ValueError("steps must be a non-negative integer")
         stride = self._sample_interval if sample_interval is None else int(sample_interval)
         diag_stride = (
             self._diagnostic_interval if diagnostic_interval is None else int(diagnostic_interval)
@@ -914,6 +937,9 @@ class Simulation:
         while True:
             count = remaining if limit is None else min(remaining, self._evaluation_interval)
             with _bounded_metal_md_cache(max_cache_bytes=cache_limit):
+                # A failing reporter can leave random streams and observations ahead of
+                # the physical state. Never resume or publish that partial boundary.
+                self._advance_incomplete = True
                 self._carry.advance(
                     count,
                     dt=self._dt,
@@ -929,6 +955,7 @@ class Simulation:
                     retain_sampled_frames=False,
                     retain_diagnostics=False,
                 )
+                self._advance_incomplete = False
             remaining -= count
             cache_limit = self._memory.check(
                 step=self.step,
@@ -960,6 +987,7 @@ class Simulation:
             barostat or steered-MD progress metadata.
         """
 
+        self._require_committed_state()
         payload: dict[str, Any] = {
             "ensemble": self.ensemble,
             "n_atoms": self._carry.n_atoms,
@@ -1009,6 +1037,7 @@ class Simulation:
             PRNG key when using a Langevin thermostat.
         """
 
+        self._require_committed_state()
         merged = dict(metadata or {})
         session_meta = dict(merged.get("session") or {})
         session_meta.update(
@@ -1025,10 +1054,12 @@ class Simulation:
             }
         )
         merged["session"] = session_meta
-        return self._carry.to_checkpoint(
+        checkpoint = self._carry.to_checkpoint(
             diagnostic_cursor=self._diagnostics.last_step,
             metadata=merged,
         )
+        checkpoint.metadata["session_boundary_sha256"] = _session_boundary_identity(checkpoint)
+        return checkpoint
 
     def estimate_export_bytes(self, fmt: str) -> ExportEstimate:
         """Estimate byte size for an explicit export before touching disk.
@@ -1116,6 +1147,7 @@ class Simulation:
             MemoryError: If estimated export bytes exceed ``max_bytes``.
         """
 
+        self._require_committed_state()
         if fmt is not None:
             resolved = fmt.strip().lower().lstrip(".")
         elif not hasattr(target, "write"):
