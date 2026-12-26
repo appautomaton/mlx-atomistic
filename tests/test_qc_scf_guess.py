@@ -122,6 +122,11 @@ def test_displaced_scf(kind):
     warm = _solve(kind, target, b, ints, guess)
     cold = _solve(kind, target, b, ints)
     assert warm.converged and cold.converged
+    retained = guess.occupied_overlap(warm)
+    assert 0.99 < retained <= 1.0
+    assert guess.occupied_overlap(cold) == pytest.approx(retained, abs=2e-7)
+    with pytest.raises(ValueError, match="target geometry"):
+        guess.occupied_overlap(src)
     assert warm.backend_used == cold.backend_used == src.backend_used == "cpu"
     assert warm.total_energy == pytest.approx(cold.total_energy, rel=0, abs=1e-9)
     fields = ("density_matrix",)
@@ -216,6 +221,20 @@ def test_projecting_the_same_occupied_subspace_is_gauge_invariant(restricted):
     guess = sg.project_scf_guess(rotated, **_args(source, source), min_projected_weight=1)
     assert guess.min_projected_weight == pytest.approx(1)
     np.testing.assert_allclose(guess.initial_density, result.density_matrix, atol=1e-12, rtol=0)
+
+
+def test_projected_weight_does_not_hide_a_change_of_occupied_state(restricted):
+    source, result = restricted
+    guess = sg.project_scf_guess(result, **_args(source, source))
+    assert guess.min_projected_weight == pytest.approx(1.0)
+    assert guess.occupied_overlap(result) == pytest.approx(1.0)
+    mo = result.mo_coefficients.copy()
+    mo[:, [0, -1]] = mo[:, [-1, 0]]
+    c = mo[:, : result.n_occ]
+    switched = replace(result, mo_coefficients=mo, density_matrix=2 * c @ c.T)
+    assert guess.occupied_overlap(switched) == pytest.approx(0, abs=1e-12)
+    with pytest.raises(ValueError, match="converged"):
+        guess.occupied_overlap(replace(result, converged=False))
 
 
 def test_projection_loss_and_rank_rejected(restricted):

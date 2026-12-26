@@ -2123,6 +2123,7 @@ def run_polarizable_ri_rhf(
         core_hamiltonian_fingerprint=hcore_fp,
         eri_schwarz_tol=getattr(integrals, "eri_schwarz_tol", None),
         eri_precision=_scf_eri_precision(integrals),
+        polarizable=True,
     )
 
     mu_ro = np.ascontiguousarray(mu_ind, dtype=np.float64)

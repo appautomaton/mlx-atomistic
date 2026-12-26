@@ -327,6 +327,8 @@ if TYPE_CHECKING:
         evaluate_triplet_nir_response,
         run_ri_rocis,
     )
+    from mlx_atomistic.qc.scf_guess import SCFGuess, project_scf_guess
+    from mlx_atomistic.qc.scf_summary import SCFSummary, summarize_scf
     from mlx_atomistic.qc.soc import (
         FINE_STRUCTURE_ALPHA,
         HARTREE_TO_CM_INV,
@@ -548,6 +550,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "STATE_LABELS_5STATE": ("mlx_atomistic.qc.photophysics", "STATE_LABELS_5STATE"),
     "SUBSPACE_WEIGHT_LABELS": ("mlx_atomistic.qc.rohf_excited", "SUBSPACE_WEIGHT_LABELS"),
     "SpectrumResult": ("mlx_atomistic.qc.photophysics", "SpectrumResult"),
+    "SCFGuess": ("mlx_atomistic.qc.scf_guess", "SCFGuess"),
+    "SCFSummary": ("mlx_atomistic.qc.scf_summary", "SCFSummary"),
     "SpinPurityGateResult": ("mlx_atomistic.qc.stability", "SpinPurityGateResult"),
     "SplitEvaluationMetrics": ("mlx_atomistic.qc.model_eval", "SplitEvaluationMetrics"),
     "SplitKind": ("mlx_atomistic.qc.model_eval", "SplitKind"),
@@ -799,6 +803,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "nuclear_mm_repulsion_gradients",
     ),
     "prepare_grid_ao_cache": ("mlx_atomistic.qc.mol_grids", "prepare_grid_ao_cache"),
+    "project_scf_guess": ("mlx_atomistic.qc.scf_guess", "project_scf_guess"),
     "project_cis_amplitudes_across_geometries": (
         "mlx_atomistic.qc.state_tracking",
         "project_cis_amplitudes_across_geometries",
@@ -876,6 +881,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "solve_induced_dipoles",
     ),
     "solve_master_equation": ("mlx_atomistic.qc.photophysics", "solve_master_equation"),
+    "summarize_scf": ("mlx_atomistic.qc.scf_summary", "summarize_scf"),
     "spherical_quadrature_rule": ("mlx_atomistic.qc.mol_grids", "spherical_quadrature_rule"),
     "sweep_assumed_rate_uncertainty": (
         "mlx_atomistic.qc.prediction_protocol",
@@ -1023,6 +1029,8 @@ __all__ = [
     "STATE_LABELS_5STATE",
     "SUBSPACE_WEIGHT_LABELS",
     "SpectrumResult",
+    "SCFGuess",
+    "SCFSummary",
     "SpinPurityGateResult",
     "SplitEvaluationMetrics",
     "SplitKind",
@@ -1149,6 +1157,7 @@ __all__ = [
     "nuclear_mm_repulsion_gradients",
     "prepare_grid_ao_cache",
     "project_cis_amplitudes_across_geometries",
+    "project_scf_guess",
     "rate_entry_from_isc_channels",
     "resolve_d3bj_params",
     "resolve_functional",
@@ -1207,6 +1216,7 @@ __all__ = [
     "simulate_safire_frequency_response",
     "solve_induced_dipoles",
     "solve_master_equation",
+    "summarize_scf",
     "spherical_quadrature_rule",
     "sweep_assumed_rate_uncertainty",
     "thole_damping_factors",

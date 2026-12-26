@@ -44,6 +44,7 @@ class SCFGuess:
         geometry_basis_fingerprint: Target geometry and orbital basis identity.
         charge: Net molecular charge in units of the elementary charge.
         spin: Alpha minus beta electron count to use in the target solve.
+        n_electrons: Number of electrons in the target molecule.
     """
 
     initial_density: _Density | None
@@ -52,6 +53,69 @@ class SCFGuess:
     geometry_basis_fingerprint: str
     charge: int
     spin: int
+    n_electrons: int
+
+    def occupied_overlap(self, result: _Result) -> float:
+        """Measure how much of the guess survived a fresh SCF calculation.
+
+        Args:
+            result: Converged result at the target geometry with matching
+                occupations and the same restricted or unrestricted layout.
+
+        Returns:
+            Smallest squared principal overlap with the guess in either
+            occupied space, in [0, 1]. A zero indicates a lost direction.
+            A high value alone cannot establish stability.
+
+        Raises:
+            ValueError: For incompatible targets or inconsistent orbitals.
+        """
+        if not isinstance(result, (RHFResult, RKSResult, ROHFResult, UHFResult, UKSResult)):
+            raise ValueError("expected a molecular SCF result")
+        if (
+            not isinstance(result.converged, (bool, np.bool_))
+            or not result.converged
+            or result.geometry_basis_fingerprint != self.geometry_basis_fingerprint
+        ):
+            raise ValueError("expected a converged result for the target geometry and basis")
+        alpha, beta = _occupations(result)
+        if alpha + beta != self.n_electrons or alpha - beta != self.spin:
+            raise ValueError("target occupations do not match the guess")
+        s = result.overlap_matrix
+        _admission.admit(additional_bytes=8 * 8 * s.shape[0] ** 2)
+        occupied = _source_channels(result, s.shape[0])
+        orbitals, density = self.initial_mo_coefficients, self.initial_density
+        if isinstance(result, ROHFResult) and orbitals is not None:
+            # Check the closed span as well as the full alpha span.
+            weights = [
+                scipy.linalg.svdvals(orbitals[:, :k].T @ s @ occupied[0][:, :k])[-1] ** 2
+                for k in (beta, alpha) if k
+            ]
+        elif isinstance(result, (RHFResult, RKSResult)) and isinstance(density, np.ndarray):
+            weights = [_retained_weight(occupied[0], s, density, 2)]
+        elif isinstance(result, (UHFResult, UKSResult)) and isinstance(density, tuple):
+            weights = [_retained_weight(c, s, p, 1) for c, p in zip(occupied, density, strict=True)]
+        else:
+            raise ValueError("orbital layout does not match the guess")
+        weight = min(weights, default=1.0)
+        if not -_ORTHO_TOL <= weight <= 1 + _ORTHO_TOL:
+            raise ValueError("invalid occupied-space overlap")
+        return float(np.clip(weight, 0.0, 1.0))
+
+
+def _occupations(result: _Result) -> tuple[int, int]:
+    if isinstance(result, (RHFResult, RKSResult)):
+        return result.n_occ, result.n_occ
+    return result.n_alpha, result.n_beta
+
+
+def _retained_weight(c: np.ndarray, s: np.ndarray, p: np.ndarray, occupation: int) -> float:
+    if c.shape[1] == 0:
+        return 1.0
+    # In the new occupied frame the eigenvalues of the guess projector
+    # are the squared cosines of the principal angles between the spaces.
+    sc = s @ c
+    return float(scipy.linalg.eigvalsh(sc.T @ p @ sc, subset_by_index=[0, 0])[0]) / occupation
 
 
 def _check_inputs(
@@ -78,10 +142,7 @@ def _check_inputs(
         or source_system.spin != target_system.spin
     ):
         raise ValueError("SCF projection requires the same ordered elements, charge and spin")
-    if isinstance(result, (RHFResult, RKSResult)):
-        alpha = beta = result.n_occ
-    else:
-        alpha, beta = result.n_alpha, result.n_beta
+    alpha, beta = _occupations(result)
     if alpha + beta != source_system.n_electrons or alpha - beta != source_system.spin:
         raise ValueError("source occupations disagree with the molecular charge or spin")
 
@@ -285,4 +346,5 @@ def project_scf_guess(
         geometry_basis_fingerprint=target_id,
         charge=target_system.charge,
         spin=target_system.spin,
+        n_electrons=target_system.n_electrons,
     )

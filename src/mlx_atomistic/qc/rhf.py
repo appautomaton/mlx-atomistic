@@ -220,6 +220,7 @@ class RHFResult:
             propagated from the SCF `RIIntegrals` container.
         eri_precision: Effective three-center SCF integral precision, independent
             of the Fock backend. ``None`` means the precision is unknown.
+        polarizable: Whether the Fock matrix includes induced-dipole response.
     """
 
     converged: bool
@@ -245,9 +246,12 @@ class RHFResult:
     core_hamiltonian_fingerprint: str | None = None
     eri_schwarz_tol: float | None = None
     eri_precision: Literal["fp64", "fp32"] | None = None
+    polarizable: bool = False
 
     def __post_init__(self) -> None:
         _require_optional_eri_precision(self.eri_precision)
+        if not isinstance(self.polarizable, bool):
+            raise ValueError("polarizable must be a bool")
 
     def __eq__(self, other: object) -> bool:
         """Compare arrays by value and retain all SCF provenance in equality."""
