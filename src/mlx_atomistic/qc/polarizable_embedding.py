@@ -72,6 +72,7 @@ DipoleBackend = Literal["cpu", "mlx_fp32"]
 _DIRECT_SOLVE_MAX_SITES: int = 512
 _MATVEC_SCRATCH_CAP_BYTES: int = 64 << 20
 _FIELD_INT_SCRATCH_CAP_BYTES: int = 32 << 20
+_DEFAULT_FIELD_INTEGRAL_BYTES: int = 512 << 20
 _POL_METAL_CACHE_LIMIT_BYTES: int = 64 << 20
 _METAL_FP32_CG_TOL_FLOOR: float = 1e-5
 _SMALL_V_TAYLOR_CUTOFF_F64: float = 0.1
@@ -480,9 +481,23 @@ class PolarizableSiteField:
         )
 
 
+def _check_field_integral_budget(n_sites: int, n_ao: int, max_bytes: int) -> None:
+    """Admit the full site-resolved tensor before building RI factors or allocating it."""
+
+    limit = _require_pos_int(max_bytes, "max_field_integral_bytes")
+    required = n_sites * 3 * n_ao**2 * np.dtype(np.float64).itemsize
+    if required > limit:
+        raise MemoryError(
+            f"Electric field integrals for {n_sites} sites and {n_ao} AOs require "
+            f"{required} bytes, exceeding max_field_integral_bytes={limit}"
+        )
+
+
 def compute_electric_field_integrals(
     basis: BasisSet,
     site_positions_bohr: np.ndarray,
+    *,
+    max_field_integral_bytes: int = _DEFAULT_FIELD_INTEGRAL_BYTES,
 ) -> np.ndarray:
     """Compute exact float64 1-electron GTO electric-field operator matrices.
 
@@ -497,6 +512,8 @@ def compute_electric_field_integrals(
         basis: Validated orbital `BasisSet` instance.
         site_positions_bohr: Float64 site coordinates of shape ``(n_sites, 3)``
             in Bohr.
+        max_field_integral_bytes: Positive byte limit for the returned tensor,
+            excluding scratch space. Defaults to 512 MiB.
 
     Returns:
         Contiguous float64 array of shape ``(n_sites, 3, n_ao, n_ao)`` whose
@@ -504,25 +521,28 @@ def compute_electric_field_integrals(
 
     Raises:
         ValueError: If ``basis`` is not a `BasisSet`, ``site_positions_bohr``
-            has an invalid shape or non-finite values, or integral evaluation
-            produces non-finite values.
+            has an invalid shape or non-finite values, the limit is invalid,
+            or integral evaluation produces non-finite values.
+        MemoryError: If the dense tensor exceeds ``max_field_integral_bytes``.
     """
 
     if not isinstance(basis, BasisSet):
         msg = f"basis must be a BasisSet, got {type(basis).__name__}"
         raise ValueError(msg)
-    coords = _as_real_f64_copy(site_positions_bohr, "site_positions_bohr")
+    coords = _validate_real_numeric_positions(site_positions_bohr, "site_positions_bohr")
     if coords.ndim == 1 and coords.size == 0:
         coords = np.empty((0, 3), dtype=np.float64)
     if coords.ndim != 2 or coords.shape[1] != 3:
         msg = f"site_positions_bohr must have shape (n_sites, 3), got {coords.shape}"
         raise ValueError(msg)
+    n_sites = int(coords.shape[0])
+    n_ao = basis.n_ao
+    _check_field_integral_budget(n_sites, n_ao, max_field_integral_bytes)
+    coords = np.ascontiguousarray(coords, dtype=np.float64)
     if not np.all(np.isfinite(coords)):
         msg = "site_positions_bohr must contain only finite values"
         raise ValueError(msg)
 
-    n_sites = int(coords.shape[0])
-    n_ao = basis.n_ao
     out = np.zeros((n_sites, 3, n_ao, n_ao), dtype=np.float64)
     if n_sites == 0:
         return out
@@ -1687,6 +1707,7 @@ def run_polarizable_ri_rhf(
     basis: str | BasisSet = "def2-svp",
     *,
     polarizable_field: PolarizableSiteField,
+    max_field_integral_bytes: int = _DEFAULT_FIELD_INTEGRAL_BYTES,
     aux_basis: str | BasisSet | None = None,
     rhf_config: RHFConfig | None = None,
     spherical: bool | None = None,
@@ -1716,6 +1737,10 @@ def run_polarizable_ri_rhf(
         basis: Orbital basis name or pre-built `BasisSet` matching ``system``.
             Defaults to ``"def2-svp"``.
         polarizable_field: Validated `PolarizableSiteField` in Bohr.
+        max_field_integral_bytes: Positive byte limit for the retained electric
+            field integrals. The full tensor needs ``24 * n_sites * n_ao**2``
+            bytes, including sites with zero polarizability. Defaults to
+            512 MiB. RI factors and solver workspaces are separate.
         aux_basis: Optional SCF auxiliary basis name or `BasisSet`.
         rhf_config: Optional `RHFConfig` controlling SCF convergence and
             exchange dispatch.
@@ -1755,6 +1780,8 @@ def run_polarizable_ri_rhf(
             SCF validation fails.
         RuntimeError: If a requested Metal backend is unavailable or iterative
             dipole solves fail to converge.
+        MemoryError: If the field tensor exceeds ``max_field_integral_bytes``.
+            The check precedes the RI integral build.
     """
 
     if not isinstance(system, MolecularSystem):
@@ -1778,6 +1805,13 @@ def run_polarizable_ri_rhf(
     dip_backend = _validate_dipole_backend(dipole_backend)
 
     n_sites = polarizable_field.n_sites
+    if isinstance(basis, BasisSet):
+        _validate_basis_matches_system(system, basis, "basis")
+        basis_obj = basis
+    else:
+        basis_obj = load_basis(system, basis, spherical=spherical)
+    _check_field_integral_budget(n_sites, basis_obj.n_ao, max_field_integral_bytes)
+
     if external_field_at_sites is None:
         e_ext = np.zeros((n_sites, 3), dtype=np.float64)
     else:
@@ -1788,12 +1822,6 @@ def run_polarizable_ri_rhf(
                 f"got {e_ext.shape}"
             )
             raise ValueError(msg)
-
-    if isinstance(basis, BasisSet):
-        _validate_basis_matches_system(system, basis, "basis")
-        basis_obj = basis
-    else:
-        basis_obj = load_basis(system, basis, spherical=spherical)
 
     pc_field = polarizable_field.to_point_charge_field()
     integrals = build_ri_integrals(
@@ -1850,7 +1878,11 @@ def run_polarizable_ri_rhf(
     b_flat = b_tensor.reshape(n_aux, n_ao * n_ao)
     e_nuc = integrals.nuclear_repulsion_energy
 
-    field_ints = compute_electric_field_integrals(basis_obj, polarizable_field.positions_bohr)
+    field_ints = compute_electric_field_integrals(
+        basis_obj,
+        polarizable_field.positions_bohr,
+        max_field_integral_bytes=max_field_integral_bytes,
+    )
     field_ints_flat = field_ints.reshape(n_sites * 3, n_ao * n_ao)
     e_nuc_sites = _compute_nuclear_field_at_sites(system, polarizable_field.positions_bohr)
     e_perm_sites = compute_permanent_mm_field(polarizable_field)

@@ -111,6 +111,69 @@ def test_electric_field_integrals_match_finite_difference_of_point_charge_attrac
     assert empty.shape == (0, 3, basis.n_ao, basis.n_ao)
 
 
+def test_field_tensor_budget_counts_all_sites_before_ri_or_tensor_build(monkeypatch):
+    system = _water_system()
+    basis = load_basis(system, "sto-3g")
+    field = PolarizableSiteField(
+        np.array([[0.0, 4.8, 0.0], [2.5, -3.5, 1.2]]),
+        np.array([-0.5, 0.5]),
+        np.array([5.0, 0.0]),
+    )
+    sites = field.positions_bohr
+    shape = (field.n_sites, 3, basis.n_ao, basis.n_ao)
+    required = math.prod(shape) * np.dtype(np.float64).itemsize
+    expected = compute_electric_field_integrals(basis, sites)
+    result = run_polarizable_ri_rhf(
+        system, basis, polarizable_field=field, rhf_config=RHFConfig(backend="cpu"),
+        eri_backend="cpu", max_field_integral_bytes=required,
+    )
+    assert result.converged
+    assert result.electric_field_integrals.nbytes == required
+    assert not result.electric_field_integrals.flags.writeable
+    np.testing.assert_array_equal(result.electric_field_integrals, expected)
+    assert np.any(expected[1])
+
+    original = np.zeros
+
+    def guard_tensor(size, *args, **kwargs):
+        if isinstance(size, tuple) and size == shape:
+            pytest.fail("allocated the over-budget field tensor")
+        return original(size, *args, **kwargs)
+
+    def guard_ri(*args, **kwargs):
+        pytest.fail("started the RI build before admitting the field tensor")
+
+    monkeypatch.setattr(_pe_mod.np, "zeros", guard_tensor)
+    monkeypatch.setattr(_pe_mod, "build_ri_integrals", guard_ri)
+    with pytest.raises(MemoryError, match=f"{required} bytes"):
+        compute_electric_field_integrals(basis, sites, max_field_integral_bytes=required - 1)
+    with pytest.raises(MemoryError, match=f"{required} bytes"):
+        run_polarizable_ri_rhf(
+            system, basis, polarizable_field=field, max_field_integral_bytes=required - 1
+        )
+
+
+def test_field_tensor_default_budget_precedes_coordinate_copy(monkeypatch):
+    basis = load_basis(_water_system(), "def2-svp")
+    n_sites = (512 << 20) // (24 * basis.n_ao**2) + 1
+    sites = np.broadcast_to(np.zeros(3), (n_sites, 3))
+
+    def guard_copy(*args, **kwargs):
+        pytest.fail("copied coordinates before checking the field tensor size")
+
+    monkeypatch.setattr(_pe_mod.np, "ascontiguousarray", guard_copy)
+    monkeypatch.setattr(_pe_mod.np, "zeros", guard_copy)
+    with pytest.raises(MemoryError, match="max_field_integral_bytes"):
+        compute_electric_field_integrals(basis, sites)
+
+
+@pytest.mark.parametrize("limit", [False, -1, 0, 1.5])
+def test_field_tensor_requires_a_positive_integer_budget(limit):
+    basis = load_basis(_water_system(), "sto-3g")
+    with pytest.raises(ValueError, match="max_field_integral_bytes"):
+        compute_electric_field_integrals(basis, [], max_field_integral_bytes=limit)
+
+
 def test_thole_damping_derivative_consistency_and_two_site_analytic_polarizability() -> None:
     alpha = 8.5
     thole_a = 0.39
