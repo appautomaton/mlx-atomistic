@@ -1,4 +1,9 @@
-"""Run the bounded bulk-silicon workload with reference-only Quantum ESPRESSO."""
+"""Prepare or run reference-only Quantum ESPRESSO silicon calculations.
+
+The default mode runs the eight-atom GTH workload from its manifest. With
+``--oncv-case`` the script only prints the input for one two-atom ONCV case, or
+checks a finished output for that case. The two workloads are not comparable.
+"""
 
 from __future__ import annotations
 
@@ -22,6 +27,18 @@ from mlx_atomistic.benchmarks.dft_silicon import (
     ANGSTROM_TO_BOHR,
     fit_lattice_curve,
     inspect_workload,
+)
+from mlx_atomistic.benchmarks.dft_silicon_oncv import (
+    CASE_IDS,
+    CUTOFF_HARTREE,
+    ELECTRON_COUNT,
+    FFT_SHAPE,
+    OCCUPIED_BAND_COUNT,
+    TARGET_ID,
+    UPF_MD5,
+    silicon_oncv_case,
+    silicon_oncv_kpoint_mesh,
+    silicon_oncv_upf_path,
 )
 from mlx_atomistic.benchmarks.dft_silicon_parity import (
     NORMALIZED_UNITS,
@@ -132,6 +149,33 @@ def render_qe_input(
     if positions.shape != (atom_count, 3) or not np.isfinite(positions).all():
         msg = f"positions must have finite shape ({atom_count}, 3)"
         raise ValueError(msg)
+    return _render_pwscf_input(
+        settings=settings,
+        band_count=int(manifest["system"]["occupied_band_count"]),
+        cell_lines=[
+            f"{lattice_bohr:.15g} 0.0 0.0",
+            f"0.0 {lattice_bohr:.15g} 0.0",
+            f"0.0 0.0 {lattice_bohr:.15g}",
+        ],
+        positions=positions,
+        kpoints=_kpoints(settings["kpoint_mesh"]),
+        pseudopotential=pseudopotential,
+        scratch=scratch,
+        prefix=prefix,
+    )
+
+
+def _render_pwscf_input(
+    *,
+    settings: dict[str, Any],
+    band_count: int,
+    cell_lines: list[str],
+    positions: np.ndarray,
+    kpoints: list[tuple[float, float, float, float]],
+    pseudopotential: Path,
+    scratch: Path,
+    prefix: str,
+) -> str:
     fft = settings["fft_shape"]
     lines = [
         "&CONTROL",
@@ -147,9 +191,9 @@ def render_qe_input(
         "/",
         "&SYSTEM",
         "  ibrav = 0,",
-        f"  nat = {atom_count},",
+        f"  nat = {len(positions)},",
         "  ntyp = 1,",
-        f"  nbnd = {int(manifest['system']['occupied_band_count'])},",
+        f"  nbnd = {band_count},",
         f"  ecutwfc = {settings['ecutwfc_rydberg']:.12g},",
         f"  ecutrho = {settings['ecutrho_rydberg']:.12g},",
         f"  nr1 = {fft[0]}, nr2 = {fft[1]}, nr3 = {fft[2]},",
@@ -172,16 +216,79 @@ def render_qe_input(
         "ATOMIC_SPECIES",
         f"Si 28.0855 {pseudopotential.name}",
         "CELL_PARAMETERS bohr",
-        f"{lattice_bohr:.15g} 0.0 0.0",
-        f"0.0 {lattice_bohr:.15g} 0.0",
-        f"0.0 0.0 {lattice_bohr:.15g}",
+        *cell_lines,
         "ATOMIC_POSITIONS bohr",
     ]
     lines.extend(f"Si {row[0]:.15g} {row[1]:.15g} {row[2]:.15g}" for row in positions)
-    points = _kpoints(settings["kpoint_mesh"])
-    lines.extend(["K_POINTS crystal", str(len(points))])
-    lines.extend(f"{x:.15g} {y:.15g} {z:.15g} {weight:.15g}" for x, y, z, weight in points)
+    lines.extend(["K_POINTS crystal", str(len(kpoints))])
+    lines.extend(f"{x:.15g} {y:.15g} {z:.15g} {weight:.15g}" for x, y, z, weight in kpoints)
     return "\n".join(lines) + "\n"
+
+
+def render_silicon_oncv_input(
+    case_id: str,
+    *,
+    scratch: Path,
+    upf: str | Path | None = None,
+) -> str:
+    """Render the PWscf input for one matched two-atom ONCV case.
+
+    Args:
+        case_id: Case name from `CASE_IDS`.
+        scratch: Directory that QE will use for temporary data. It is not
+            created here.
+        upf: Explicit UPF path. Defaults to the pinned reference input.
+
+    Returns:
+        Complete PWscf input text.
+
+    Raises:
+        ValueError: If the case is unknown or the UPF bytes differ from the
+            pinned file.
+        FileNotFoundError: If the UPF does not exist.
+    """
+
+    case = silicon_oncv_case(case_id)
+    return _render_pwscf_input(
+        settings={
+            "fft_shape": FFT_SHAPE,
+            "ecutwfc_rydberg": CUTOFF_HARTREE / RYDBERG_TO_HARTREE,
+            "ecutrho_rydberg": 4.0 * CUTOFF_HARTREE / RYDBERG_TO_HARTREE,
+            "conv_thr_rydberg": 1e-12,
+            "electron_maxstep": 100,
+            "mixing_beta": 0.7,
+            "occupations": "fixed",
+            "input_dft": "PBE",
+        },
+        band_count=OCCUPIED_BAND_COUNT,
+        cell_lines=[f"{x:.15g} {y:.15g} {z:.15g}" for x, y, z in case.cell_bohr],
+        positions=case.positions_bohr,
+        kpoints=[(*point.vector, point.weight) for point in silicon_oncv_kpoint_mesh().points],
+        pseudopotential=silicon_oncv_upf_path(upf),
+        scratch=scratch,
+        prefix=f"si_oncv_{case_id}",
+    )
+
+
+def _total_forces(output: str, atom_count: int) -> np.ndarray:
+    # High verbosity prints every force contribution after the total, in the same format.
+    # Only rows directly below the last total heading belong to the total.
+    _, heading, tail = output.rpartition("Forces acting on atoms (cartesian axes, Ry/au):")
+    pattern = re.compile(
+        rf"\s*atom\s+(\d+)\s+type\s+\d+\s+force\s*=\s*"
+        rf"({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*"
+    )
+    rows = []
+    for line in tail.lstrip().splitlines() if heading else ():
+        match = pattern.fullmatch(line)
+        if match is None:
+            break
+        rows.append(match.groups())
+    if not rows:
+        raise ValueError("QE complete force array is missing")
+    if [int(row[0]) for row in rows] != list(range(1, atom_count + 1)):
+        raise ValueError("QE force atom ordering is incomplete")
+    return np.asarray([[_float(value) for value in row[1:]] for row in rows], dtype=np.float64)
 
 
 def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
@@ -204,11 +311,7 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         output,
         flags=re.MULTILINE,
     )
-    force_matches = re.findall(
-        rf"atom\s+(\d+)\s+type\s+\d+\s+force\s*=\s*"
-        rf"({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})",
-        output,
-    )
+    forces = _total_forces(output, atom_count)
     accuracy_matches = re.findall(
         rf"estimated scf accuracy\s*<\s*({_NUMBER})\s+Ry",
         output,
@@ -237,15 +340,6 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         raise ValueError("QE SCF did not converge")
     if "JOB DONE." not in output:
         raise ValueError("QE job completion marker is missing")
-    if len(force_matches) < atom_count:
-        raise ValueError("QE complete force array is missing")
-    forces = np.asarray(
-        [[_float(value) for value in row[1:]] for row in force_matches[-atom_count:]],
-        dtype=np.float64,
-    )
-    atom_indices = [int(row[0]) for row in force_matches[-atom_count:]]
-    if atom_indices != list(range(1, atom_count + 1)):
-        raise ValueError("QE force atom ordering is incomplete")
     stress = np.asarray(stress_rows, dtype=np.float64)
     if stress.shape != (3, 3):
         raise ValueError("QE complete stress tensor is missing")
@@ -269,6 +363,88 @@ def parse_qe_output(output: str, *, atom_count: int) -> dict[str, Any]:
         "total_energy_hartree": energy_hartree,
         "forces_hartree_per_bohr": forces_hartree_per_bohr.tolist(),
         "stress_gpa": stress_gpa.tolist(),
+    }
+
+
+def parse_silicon_oncv_output(output: str, *, case_id: str) -> dict[str, Any]:
+    """Parse one PWscf output after checking that it belongs to an ONCV case.
+
+    The stress keeps the QE sign, in which compression is positive. The native
+    periodic stress uses the same sign. QE also subtracts the mean force from
+    every atom, so remove the native net force before comparing.
+
+    Args:
+        output: PWscf standard output text from one single-point calculation.
+        case_id: Case name from `CASE_IDS`.
+
+    Returns:
+        Payload from :func:`parse_qe_output` with its target and case names.
+
+    Raises:
+        ValueError: If the output is incomplete or describes another
+            pseudopotential, geometry or numerical setting.
+    """
+
+    case = silicon_oncv_case(case_id)
+    alat = float(np.linalg.norm(case.cell_bohr[0]))
+    ecutwfc = CUTOFF_HARTREE / RYDBERG_TO_HARTREE
+    vector = rf"\(\s*({_NUMBER})\s+({_NUMBER})\s+({_NUMBER})\s*\)"
+    # QE weights sum to 2 without spin polarization. The native weights sum to 1.
+    kpoints = [(*point.vector, 2.0 * point.weight) for point in silicon_oncv_kpoint_mesh().points]
+    # Tolerances cover the printed digits only. Exact values use zero.
+    checks = (
+        ("atom count", r"atoms/cell\s*=\s*(\d+)", 2, 0.0),
+        ("electron count", rf"number of electrons\s*=\s*({_NUMBER})", ELECTRON_COUNT, 0.0),
+        ("band count", r"Kohn-Sham states\s*=\s*(\d+)", OCCUPIED_BAND_COUNT, 0.0),
+        ("wavefunction cutoff", rf"kinetic-energy cutoff\s*=\s*({_NUMBER})", ecutwfc, 0.0),
+        ("density cutoff", rf"density cutoff\s*=\s*({_NUMBER})", 4.0 * ecutwfc, 0.0),
+        (
+            "FFT grid",
+            r"FFT dimensions:\s*\(\s*(\d+),\s*(\d+),\s*(\d+)\)",
+            FFT_SHAPE,
+            0.0,
+        ),
+        # Smearing or tetrahedra would add text after the count.
+        (
+            "k-point count or occupations",
+            r"(?m)number of k points=\s*(\d+)\s*$",
+            len(kpoints),
+            0.0,
+        ),
+        (
+            "k points",
+            rf"\bk\(\s*\d+\)\s*=\s*{vector},\s*wk\s*=\s*({_NUMBER})",
+            kpoints,
+            1e-7,
+        ),
+        ("lattice scale", rf"celldm\(1\)\s*=\s*({_NUMBER})", alat, 1e-6),
+        ("cell", rf"\ba\(\d\)\s*=\s*{vector}", case.cell_bohr / alat, 1e-6),
+        ("positions", rf"\btau\(\s*\d+\)\s*=\s*{vector}", case.positions_bohr / alat, 1e-7),
+    )
+    mismatches = []
+    if re.findall(r"MD5 check sum:\s*([0-9a-f]{32})", output) != [UPF_MD5]:
+        mismatches.append("pseudopotential")
+    labels = re.findall(r"Exchange-correlation\s*=\s*(.+)", output)
+    if [label.split() for label in labels] not in ([["PBE"]], [["SLA", "PW", "PBX", "PBC"]]):
+        mismatches.append("functional")
+    # High verbosity prints atoms and k points in Cartesian, then crystal coordinates.
+    sections = {
+        "positions": output.partition("cryst. coord.")[0],
+        "k points": output.rpartition("cryst. coord.")[2],
+    }
+    for name, pattern, expected, tolerance in checks:
+        matches = re.findall(pattern, sections.get(name, output))
+        found = np.asarray(matches, dtype=np.float64).ravel()
+        target = np.asarray(expected, dtype=np.float64).ravel()
+        if found.shape != target.shape or np.max(np.abs(found - target)) > tolerance:
+            mismatches.append(name)
+    if mismatches:
+        msg = f"QE output does not match ONCV case {case_id!r}: {', '.join(mismatches)}"
+        raise ValueError(msg)
+    return {
+        **parse_qe_output(output, atom_count=2),
+        "target_id": TARGET_ID,
+        "case_id": case_id,
     }
 
 
@@ -570,20 +746,46 @@ def run_qe_reference(
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Run the Quantum ESPRESSO silicon reference CLI.
+    """Run the GTH reference, or prepare and check one ONCV case.
 
     Args:
         argv: Optional argument vector. Defaults to process arguments.
     """
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pw-x", required=True)
-    parser.add_argument("--manifest", type=Path, required=True)
+    parser.add_argument("--pw-x")
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--gth", type=Path)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--timeout-seconds", type=float, default=3600.0)
     parser.add_argument("--json", action="store_true")
+    oncv = parser.add_argument_group("two-atom ONCV preparation, runs nothing")
+    oncv.add_argument("--oncv-case", choices=CASE_IDS, help="print the input for this case")
+    oncv.add_argument("--upf", type=Path, help="UPF path, checked against the pinned SHA-256")
+    oncv.add_argument(
+        "--qe-output",
+        type=Path,
+        help="check this finished output for the case and print its values as JSON",
+    )
     args = parser.parse_args(argv)
+    gth_arguments = {"--pw-x": args.pw_x, "--manifest": args.manifest, "--out": args.out}
+    if args.oncv_case is not None:
+        gth_arguments["--gth"] = args.gth
+        used = [name for name, value in gth_arguments.items() if value is not None]
+        if used:
+            parser.error(f"--oncv-case cannot be combined with {', '.join(used)}")
+        if args.qe_output is not None:
+            payload = parse_silicon_oncv_output(args.qe_output.read_text(), case_id=args.oncv_case)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return
+        scratch = Path("results/qe-silicon-oncv")
+        print(render_silicon_oncv_input(args.oncv_case, scratch=scratch, upf=args.upf), end="")
+        return
+    if args.upf is not None or args.qe_output is not None:
+        parser.error("--upf and --qe-output need --oncv-case")
+    missing = [name for name, value in gth_arguments.items() if value is None]
+    if missing:
+        parser.error(f"the following arguments are required: {', '.join(missing)}")
     payload = run_qe_reference(
         pw_x=args.pw_x,
         manifest_path=args.manifest,
