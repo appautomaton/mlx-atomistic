@@ -23,14 +23,14 @@ def prepared(monkeypatch):
     return system
 
 
-def _command(staged):
+def _command(staged, steps=6):
     return [
         "--json",
         "run",
         "fixture",
         "--allow-nonproduction",
         "--steps",
-        "5",
+        str(steps),
         "--temperature",
         "1",
         "--sample-interval",
@@ -71,6 +71,22 @@ def test_only_explicit_trajectories_announce_one_plan_before_open(
     assert f"DCD {len(stream.getvalue()):,} bytes" in notice
     assert "NPZ ~" in notice and "before compression" in notice
     assert "velocities and diagnostics" in notice
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_irregular_dcd_rejected_before_opening_outputs(staged, prepared, monkeypatch):
+    def forbidden(*a, **kw):
+        pytest.fail("opened an output before checking DCD sampling")
+
+    for module in (runner, cli):
+        monkeypatch.setattr(module, "StreamingDCDReporter", forbidden)
+        monkeypatch.setattr(module, "write_view_pdb", forbidden)
+    with pytest.raises(ValueError, match="uniform step spacing"):
+        cli.main(
+            _command(staged, steps=5) + ["--dcd-out", "out.dcd", "--topology-out", "view.pdb"]
+        )
+    with pytest.raises(ValueError, match="uniform step spacing"):
+        runner.run_mlx(prepared, steps=5, sample_interval=2, dcd_out="out.dcd")
 
 
 @pytest.mark.parametrize("staged", [False, True])

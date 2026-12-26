@@ -498,6 +498,12 @@ class BoundedFrameStore:
 
         return self._store_cells
 
+    @property
+    def fixed_cell(self) -> Cell | None:
+        """The single cell shared by all retained frames, when known."""
+
+        return self._fixed_cell
+
     def prepare_cell_change(self) -> None:
         """Materialize earlier cells only when the caller actually changes a fixed box."""
         if self._fixed_cell is None:
@@ -609,6 +615,13 @@ class BoundedFrameStore:
             if vel_np.shape != (self._n_atoms, 3):
                 msg = f"expected velocities shape {(self._n_atoms, 3)}, got {vel_np.shape}"
                 raise ValueError(msg)
+        if (
+            self._fixed_cell is not None
+            and cell is not None
+            and cell is not self._fixed_cell
+            and not np.array_equal(np.asarray(cell.matrix), np.asarray(self._fixed_cell.matrix))
+        ):
+            self.prepare_cell_change()
         cell_np = (
             None
             if not self._store_cells or self._fixed_cell is not None

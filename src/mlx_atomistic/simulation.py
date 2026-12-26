@@ -25,7 +25,7 @@ from mlx_atomistic._session.carry import (
     _validate_checkpoint_force_terms,
 )
 from mlx_atomistic._session.memory import SessionMemory
-from mlx_atomistic._session.npz import needs_cell_history
+from mlx_atomistic._session.npz import plan_cell_export
 from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
     BoundedFrameStore,
@@ -44,7 +44,7 @@ from mlx_atomistic._session.sinks import (
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm
-from mlx_atomistic.io import SimulationCheckpoint, _cell_payload
+from mlx_atomistic.io import SimulationCheckpoint
 from mlx_atomistic.md import (
     Barostat,
     LangevinThermostat,
@@ -1082,9 +1082,7 @@ class Simulation:
                 self._carry.neighbor_manager is not None
                 and self._carry.neighbor_manager.reference_positions is not None
             ),
-            variable_cell=(
-                normalized == "npz" and needs_cell_history(self._frames, _cell_payload(self.cell))
-            ),
+            variable_cell=normalized == "npz" and plan_cell_export(self._frames, self.cell)[1],
             metadata_bytes=meta_bytes,
         )
 

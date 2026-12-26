@@ -1039,8 +1039,6 @@ class StreamingDCDReporter:
         self._has_unit_cell = has_unit_cell
         self._istart = None if istart is None else int(istart)
         self._nsavc = None if nsavc is None else int(nsavc)
-        self._explicit_nsavc = nsavc is not None
-        self._last_step: int | None = None
         self._frame_count = 0
         self._header_dirty = False
         self._handle: BinaryIO | None = None
@@ -1152,12 +1150,7 @@ class StreamingDCDReporter:
             return
         istart = 0 if self._istart is None else self._istart
         nsavc = 1 if self._nsavc is None else self._nsavc
-        if self._last_step is not None:
-            nstep = self._last_step
-        elif self._frame_count > 0:
-            nstep = istart + (self._frame_count - 1) * nsavc
-        else:
-            nstep = istart
+        nstep = istart + max(0, self._frame_count - 1) * nsavc
         self._handle.seek(8, os.SEEK_SET)
         self._handle.write(struct.pack("<4i", self._frame_count, istart, nsavc, nstep))
         self._handle.seek(0, os.SEEK_END)
@@ -1197,6 +1190,14 @@ class StreamingDCDReporter:
             msg = "positions written to DCD must be finite"
             raise ValueError(msg)
 
+        # A DCD has no per-frame timestamps. Validate before opening or appending.
+        stride = self._nsavc or 1
+        if step is not None and self._istart is not None:
+            if self._frame_count == 1 and self._nsavc is None:
+                stride = int(step) - self._istart
+            if stride <= 0 or int(step) != self._istart + self._frame_count * stride:
+                raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
+
         frame_cell = cell if cell is not None else self._default_cell
         n_atoms = int(coords.shape[0])
         if self._handle is None:
@@ -1223,15 +1224,6 @@ class StreamingDCDReporter:
             if self._has_unit_cell and frame_cell is None:
                 msg = "periodic DCD stream requires a cell for every frame"
                 raise ValueError(msg)
-
-        if (
-            self._frame_count == 1
-            and not self._explicit_nsavc
-            and step is not None
-            and self._istart is not None
-            and int(step) > self._istart
-        ):
-            self._nsavc = int(step) - self._istart
 
         assert self._handle is not None
         coord_bytes = n_atoms * 4
@@ -1263,9 +1255,9 @@ class StreamingDCDReporter:
         self._handle.write(frame_buf)
 
         self._frame_count += 1
+        if self._frame_count == 2:
+            self._nsavc = stride
         self._header_dirty = True
-        if step is not None:
-            self._last_step = int(step)
         if self._frame_count % self._flush_interval == 0:
             self._update_header_counts()
 

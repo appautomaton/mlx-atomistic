@@ -20,6 +20,75 @@ from mlx_atomistic.core import Cell
 from mlx_atomistic.io import load_npz_trajectory
 
 
+@pytest.mark.parametrize("policy", [RetentionPolicy.ring, RetentionPolicy.strict])
+@pytest.mark.parametrize("supply_cell", [True, False])
+def test_imported_fixed_cell_keeps_exact_matrix_without_storing_history(policy, supply_cell):
+    from mlx_atomistic.prep._parsing import cell_matrix_from_lengths_angles
+
+    matrix = cell_matrix_from_lengths_angles([10, 11, 12], [90, 90, 90])
+    cell = Cell(matrix)
+    frames = BoundedFrameStore(n_atoms=2, policy=policy(max_bytes=1024), fixed_cell=cell)
+    for i in range(3):
+        frames.append(positions=np.zeros((2, 3)), step=i, time=i, cell=cell)
+    assert frames.cells().strides[0] == 0
+    stream = io.BytesIO()
+    sinks.export_npz(
+        stream, frames, BoundedDiagnosticSummary(), cell=cell if supply_cell else None
+    )
+    stream.seek(0)
+    with np.load(stream, allow_pickle=False) as payload:
+        assert "cell_history" not in payload.files
+    stream.seek(0)
+    record = load_npz_trajectory(stream)
+    assert record.cell_history.strides[0] == 0
+    np.testing.assert_array_equal(record.cell_history, np.broadcast_to(matrix, (3, 3, 3)))
+
+
+def test_direct_append_preserves_changed_box_after_a_broadcast_chunk():
+    first, second = Cell.cubic(10), Cell.cubic(11)
+    frames = BoundedFrameStore(
+        n_atoms=2, policy=RetentionPolicy.ring(max_bytes=512), fixed_cell=first
+    )
+    for i, cell in enumerate((first, first, second)):
+        frames.append(positions=np.zeros((2, 3)), step=i, time=i, cell=cell)
+    assert frames.allocated_bytes <= frames.policy.max_bytes
+    stream = io.BytesIO()
+    sinks.export_npz(stream, frames, BoundedDiagnosticSummary(), cell=second)
+    stream.seek(0)
+    np.testing.assert_array_equal(load_npz_trajectory(stream).cell_history[:, 0, 0], [10, 10, 11])
+
+
+def test_npz_strided_views_stream_bounded_c_order_blocks(monkeypatch):
+    from zipfile import ZipFile
+
+    monkeypatch.setattr(npz, "_BLOCK_BYTES", 16)
+    source = np.arange(9, dtype=np.float32).reshape(3, 3).T
+    cells = np.broadcast_to(source, (13, 3, 3))
+    writes = []
+    original = ZipFile.open
+
+    def observe(archive, *args, **kwargs):
+        member = original(archive, *args, **kwargs)
+        write = member.write
+
+        def track(data):
+            writes.append(len(data))
+            return write(data)
+
+        member.write = track
+        return member
+
+    stream = io.BytesIO()
+    with monkeypatch.context() as patch, ZipFile(stream, "w") as archive:
+        patch.setattr(ZipFile, "open", observe)
+        npz._write_member(archive, "cell_history", cells.shape, cells.dtype, (cells,))
+    assert sum(writes[1:]) == cells.nbytes
+    assert max(writes[1:]) <= npz._BLOCK_BYTES
+    stream.seek(0)
+    with np.load(stream, allow_pickle=False) as payload:
+        np.testing.assert_array_equal(payload["cell_history"], cells)
+
+
 @pytest.mark.parametrize("ring", [False, True])
 @pytest.mark.parametrize("velocities", [False, True])
 def test_chunked_npz_preserves_retained_rows(monkeypatch, ring, velocities):
@@ -254,7 +323,7 @@ def test_staged_npz_reserves_dcd_bytes_from_shared_limit(monkeypatch):
         minimize_steps=0,
         heat_steps=0,
         equil_steps=0,
-        production_steps=5,
+        production_steps=6,
         sample_interval=2,
         diagnostic_interval=1,
         temperature=1.0,

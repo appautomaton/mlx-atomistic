@@ -1663,12 +1663,10 @@ def _preflight_trajectory_outputs(
     dcd_requested: bool,
     npz_requested: bool,
     max_trajectory_bytes: int | None,
-) -> int | None:
-    """Check planned output size and reserve the exact DCD bytes before NPZ export."""
+) -> tuple[int | None, int | None]:
+    """Return the remaining NPZ budget and the exact stride for a requested DCD."""
 
     notice = _trajectory_notice.get()
-    if max_trajectory_bytes is None and notice is None:
-        return None
     if max_trajectory_bytes is not None and (
         isinstance(max_trajectory_bytes, bool)
         or not isinstance(max_trajectory_bytes, (int, np.integer))
@@ -1684,7 +1682,17 @@ def _preflight_trajectory_outputs(
         include_final=True,
     )
     dcd_bytes = 0
+    dcd_stride = None
     if dcd_requested:
+        # Always emit both endpoints. With two or more interior samples their
+        # separation fixes the stride, even for a resume between grid points.
+        dcd_stride = sample_interval
+        if n_frames > 1:
+            dcd_stride = min(steps, sample_interval - start_step % sample_interval)
+            if steps != (n_frames - 1) * dcd_stride or (
+                n_frames > 3 and dcd_stride != sample_interval
+            ):
+                raise ValueError("DCD requires uniform step spacing. Use NPZ for irregular frames.")
         dcd_bytes = estimate_export_bytes(
             "dcd",
             n_atoms=n_atoms,
@@ -1721,7 +1729,7 @@ def _preflight_trajectory_outputs(
         )
         _trajectory_notice.set(None)
     if max_trajectory_bytes is None:
-        return None
+        return None, dcd_stride
     total_bytes = dcd_bytes + npz_bytes
     limit = int(max_trajectory_bytes)
     if total_bytes > limit:
@@ -1730,7 +1738,7 @@ def _preflight_trajectory_outputs(
             f"({n_frames} frames x {n_atoms} atoms), exceeding max_trajectory_bytes {limit:,}"
         )
         raise MemoryError(msg)
-    return limit - dcd_bytes if npz_requested else None
+    return (limit - dcd_bytes if npz_requested else None), dcd_stride
 
 
 def _save_trajectory(
@@ -2088,8 +2096,9 @@ def run_mlx(
         )
 
     npz_budget = None
+    dcd_stride = None
     if dcd_out is not None or effective_out is not None:
-        npz_budget = _preflight_trajectory_outputs(
+        npz_budget, dcd_stride = _preflight_trajectory_outputs(
             n_atoms=artifact.atom_count,
             steps=steps,
             sample_interval=sample_interval,
@@ -2125,7 +2134,7 @@ def run_mlx(
                         flush_interval=dcd_flush_interval,
                         n_atoms=int(run_positions.shape[0]),
                         istart=initial_step,
-                        nsavc=sample_interval,
+                        nsavc=dcd_stride,
                     )
                 )
             )
