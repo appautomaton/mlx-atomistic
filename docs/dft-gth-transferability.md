@@ -1,21 +1,19 @@
 # Periodic GTH Transferability
 
-This document is the scientific and engineering contract for Phase 7 of the
-[DFT roadmap](./dft-roadmap.md). It defines the production boundary of the
-periodic Goedecker-Teter-Hutter (GTH) path. Universal pseudopotential accuracy
-is not inferred from parser support, projector identities, or one material.
+This guide records how periodic Goedecker-Teter-Hutter (GTH)
+pseudopotentials perform across materials. The validation matrix ties each
+claim to a specific input, observable and tolerance.
 
 ## Runtime Boundary
 
 The product runtime remains element-agnostic. `PeriodicDFTSystem` supplies one
 `PseudopotentialData` value per ion, and the local potential, nonlocal
 projectors, forces, stress, and self-consistent field controller dispatch from
-that data. Phase 7 must not add element names, material names, or fitted
-corrections to the runtime path.
+that data. The runtime applies no material-specific fitted corrections.
 
 The admitted GTH envelope supports real nonlocal channels through angular
-momentum `l = 2`. Parsed UPF input and GTH channels above this boundary remain
-proof-level and are not promoted by this phase.
+momentum `l = 2`. This evidence excludes UPF files and higher GTH channels.
+See the [pseudopotential guide](./dft-pseudopotentials.md) for supported inputs.
 
 ## Transferability Matrix
 
@@ -57,10 +55,8 @@ and k-point gates. Force coverage requires both:
 The existing Mg-q2/O-q6 MgO case passes its locked lattice, bulk-modulus, and
 equation-of-state shape gates, but its bulk derivative remains outside the
 strict 15 percent gate and three finite-difference force components remain
-outside `1e-4 Ha/bohr`. Those values remain failures. Phase 7 may evaluate the
-already prepared Mg-q10 alternative, but only after one bounded feasibility
-point passes numerical, memory, and complete-wall controls. Thresholds are not
-changed after observing a result.
+outside `1e-4 Ha/bohr`. The [Mg-q10 comparison](#mgo-q10-seven-volume-result)
+uses a different pseudopotential and cannot change the Mg-q2 result.
 
 ## Report Semantics
 
@@ -369,7 +365,7 @@ narrow the Metal precision picture at `a6f1022`:
   8 lanes below `2e-6` (`5.59e-7` to `1.92e-6`), with a thin margin at
   lane 3 (`1.92e-6`).
 
-Phase 7 remains blocked in `dft_gth_transferability`
+The `dft_gth_transferability` report still rejects broad transferability
 (`production_envelope_verified = false`). The failing locked metrics
 remain `rocksalt-mgo-q2-q6` bulk derivative relative error (`0.1689` vs
 `0.15`) and total force (`0.0002246` vs `0.0001 Ha/bohr`), both q10

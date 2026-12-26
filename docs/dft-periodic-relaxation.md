@@ -1,21 +1,11 @@
 # DFT Periodic Fixed-Cell Relaxation
 
-This document records the completed scientific and engineering contract for
-Phase 2 of the [DFT roadmap](./dft-roadmap.md). It promotes ionic relaxation
-from the legacy teaching surface to the periodic PBE/GTH runtime without
-adding variable-cell physics or a reference-engine dependency.
+Relax the ions of a periodic PBE/GTH system while holding the cell fixed.
+For changes to lattice vectors, see [variable-cell relaxation](./dft-stress-variable-cell.md).
 
-## Objective
-
-Add a restartable fixed-cell optimizer for `PeriodicDFTSystem`. Every energy
-and force evaluation must use the existing weighted-k-point periodic SCF and
-analytic periodic-force paths. The workflow must reuse accepted electronic
-state in memory, fail closed on unconverged SCF, and retain immutable
-calculation identity across an outer restart.
-
-The implementation may share pure optimization mathematics with the legacy
-workflow. It must not reuse the legacy controller or its permissive SCF status
-policy.
+The optimizer evaluates energies and analytic forces with the weighted
+k-point SCF solver. It reuses accepted electronic states in memory, rejects
+unconverged evaluations and verifies the calculation identity on restart.
 
 ## Public Contract
 
@@ -110,9 +100,8 @@ workload:
 - one atom on the `(0.25, 0.25, 0.25)` sublattice displaced by
   `(+0.04, -0.03, +0.02) A` from the ideal source-defined position.
 
-The fixed local lattice is intentional: this phase validates internal ionic
-relaxation, not cell relaxation or exact reproduction of the source EOS
-protocol. Geometry comparison removes one uniform periodic translation before
+The fixed lattice isolates internal ionic relaxation. This test does not
+measure the equilibrium cell or reproduce the full source equation of state. Geometry comparison removes one uniform periodic translation before
 measuring atom-wise minimum-image error.
 
 ## Acceptance Criteria
@@ -167,24 +156,8 @@ accepted step. Exact split-run versus uninterrupted restart equivalence is
 covered by the deterministic CPU oracle. A second minutes-long Silicon resume
 run was intentionally not used as duplicate evidence.
 
-## Delivery
-
-Delivered in this phase:
-
-1. Shared pure optimization mathematics without changing the legacy numerical
-   trajectory.
-2. A fail-closed periodic optimizer and immutable `with_positions` system
-   operation.
-3. Atomic accepted-step checkpoints with strict resume identity.
-4. CPU correctness, continuation, failure, and restart tests.
-5. A source-bound Silicon validation on Metal; raw calculations remain under
-   gitignored `results/`.
-6. Updated capability and evidence boundaries. Repository CI remains the merge
-   gate.
-
 ## Out Of Scope
 
-This phase does not add general cells, stress, variable-cell relaxation,
-constraints, symmetry enforcement, molecular DFT, spin polarization,
-transition-state search, or a general optimizer plugin system. These remain
-separate roadmap work.
+The reported accuracy applies to fixed-cell ionic relaxation. Consult the
+[general-cell checks](./dft-general-cell-geometry.md) for nonorthogonal cells
+and the [stress checks](./dft-stress-variable-cell.md) for lattice changes.

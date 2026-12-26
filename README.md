@@ -27,7 +27,6 @@
   <a href="https://appautomaton.com/mlx-atomistic/overview/">Overview</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/mm/molecular-mechanics/">Molecular mechanics</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/dft/dft-production-core/">DFT</a> ·
-  <a href="https://appautomaton.com/mlx-atomistic/project/roadmap/">Roadmap</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/api/">API reference</a> ·
   <a href="https://appautomaton.com/mlx-atomistic/benchmarks/">Benchmarks</a>
 </p>
@@ -39,9 +38,9 @@
 **mlx-atomistic is an experimental Apple Silicon-native runtime for molecular dynamics (MD),
 density functional theory (DFT), Torch-free ML interatomic potentials, and conformational
 sampling**, built directly on Apple's [MLX](https://github.com/ml-explore/mlx)
-array framework and Metal kernels. The [engineering roadmap](docs/roadmap.md)
-lists open work and acceptance criteria. The [delivery history](docs/delivery-history.md)
-links shipped capabilities to their evidence.
+array framework and Metal kernels. See the [user guides](docs/overview.md)
+for supported workflows and the [validation results](docs/validation-and-performance.md)
+for accuracy and performance on tested systems.
 
 `mlx_atomistic` owns trajectory generation and electronic-structure calculations in this
 repository. OpenMM, LAMMPS, Quantum ESPRESSO, CP2K, GROMACS, and the source trees under `vendors/`
@@ -214,8 +213,7 @@ lives at **[appautomaton.com/mlx-atomistic](https://appautomaton.com/mlx-atomist
 - [Density functional theory](https://appautomaton.com/mlx-atomistic/dft/dft-production-core/): periodic plane-wave SCF, GTH/UPF pseudopotentials, spin, smearing, stress, bands, and phonons.
 - [API reference](https://appautomaton.com/mlx-atomistic/api/): generated directly from package docstrings.
 - [Benchmarks](https://appautomaton.com/mlx-atomistic/benchmarks/): validation gauntlet, MD and DFT decision ledgers, and material validation.
-- [Open work and acceptance criteria](docs/roadmap.md)
-- [Engineering delivery history](docs/delivery-history.md)
+- [Validation and performance](docs/validation-and-performance.md)
 - [mVenus validation protocol](docs/mvenus-validation.md)
 
 Canonical narrative and benchmark docs live in [`docs/`](docs/). Site narrative pages are

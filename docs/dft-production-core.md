@@ -172,10 +172,23 @@ MLX-versus-QE PWscf cross-engine parity is still diagnostic, not closed.
 features. Deferred, anti-goal, and unknown features report blockers before any
 production-suite claim can be emitted.
 
-The ordered path from this bounded capability to a general solid-state core is
-maintained in the [DFT roadmap](./dft-roadmap.md). That roadmap separates
-scientific protocol research from implementation and defines the material-level
-exit gate for every new capability.
+## Validation by workflow
+
+Use the [material results](./benchmarks/dft-material-validation.md) to match
+the cell, pseudopotential, functional and observable to a tested case.
+
+- For metallic occupations, check the [aluminum reference](./dft-metallic-validation.md)
+  and its free-energy convention. For magnets, check the
+  [spin calculation](./dft-periodic-spin.md).
+- For structural changes, distinguish [fixed-cell relaxation](./dft-periodic-relaxation.md)
+  in a [general cell](./dft-general-cell-geometry.md) from
+  [stress and variable-cell relaxation](./dft-stress-variable-cell.md).
+- For spectra, see [density of states and convergence](./dft-core-observables.md)
+  and the [Gamma-point phonon checks](./dft-finite-displacement-phonons.md).
+- For a new material, check [pseudopotential support](./dft-pseudopotentials.md)
+  and [GTH transferability](./dft-gth-transferability.md). The MgO force and
+  equation-of-state discrepancies and missing provenance for older results
+  limit claims across materials.
 
 ## Hot-Path Recommendation
 

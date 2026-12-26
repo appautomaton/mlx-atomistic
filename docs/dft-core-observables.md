@@ -1,9 +1,7 @@
 # DFT Core Observables And Convergence
 
-This document is the scientific and engineering contract for Phase 6 of the
-[DFT roadmap](./dft-roadmap.md). It adds analysis and reproducibility surfaces
-above converged periodic SCF results without changing the Hamiltonian or SCF
-controller.
+Use converged periodic self-consistent field (SCF) results to compute the
+density of states, export densities and compare convergence settings.
 
 ## Density Of States
 
@@ -18,8 +16,8 @@ The public density-of-states result uses one shared energy grid and reports:
 
 For Fermi-Dirac calculations, the SCF chemical potential is authoritative.
 Fixed-occupation calculations without an empty computed band report the
-highest occupied computed state, not an invented mid-gap value. Projected DOS
-is outside this phase.
+highest occupied computed state, not an invented mid-gap value. This calculation
+does not resolve orbital projections.
 
 `periodic_density_of_states` returns `PeriodicDOSResult`; each physical
 channel is a `PeriodicDOSChannel`. The sampled arrays remain MLX arrays so

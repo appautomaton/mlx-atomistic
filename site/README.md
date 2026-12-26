@@ -27,8 +27,11 @@ npm run preview  # preview the build
 
 ## Docstrings and lint gates
 
-`scripts/sync_site_docs.py` renders narrative and benchmark pages from `../docs/`,
-and `scripts/gen_api_docs.py` builds the grouped MD, DFT, and ML API reference
+`scripts/sync_site_docs.py` publishes user guides, validation reports and
+benchmarks from `../docs/`. Keep internal plans and assignment notes in the
+primary checkout's ignored `.agents/` directory. Use Git for change history.
+
+`scripts/gen_api_docs.py` builds the grouped MD, DFT, QC and ML API reference
 statically with Griffe without importing `mlx_atomistic` or MLX. The Astro
 build also emits `llms.txt`, `llms-full.txt`, and `llms-small.txt`.
 
