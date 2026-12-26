@@ -1945,3 +1945,11 @@ def test_session_checkpoint_cannot_reuse_forces_after_boundary_mutation():
             Simulation.from_checkpoint(changed, force_terms=term)
     saved.metadata["annotation"] = "optional user note"
     Simulation.from_checkpoint(saved, force_terms=term)
+
+
+def test_virtual_site_identity_checks_weights_at_equal_counts():
+    from mlx_atomistic.virtual_sites import VirtualSiteManager, tip4p_ew_virtual_site
+
+    first = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2),), 3)
+    other = VirtualSiteManager((tip4p_ew_virtual_site(0, 1, 2, om_distance=0.2),), 3)
+    assert carry_mod.virtual_sites_identity(first) != carry_mod.virtual_sites_identity(other)

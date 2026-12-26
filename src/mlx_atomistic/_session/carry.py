@@ -184,12 +184,15 @@ def unit_system_identity(unit_system: MDUnitSystem | None) -> dict[str, float] |
     }
 
 
-def virtual_sites_identity(virtual_sites: VirtualSiteManager | None) -> dict[str, int] | None:
-    """Serialize virtual-site atom counts for checkpoint verification."""
+def virtual_sites_identity(virtual_sites: VirtualSiteManager | None) -> dict[str, Any] | None:
+    """Bind the ordered site definitions, including parents and weights."""
 
     if virtual_sites is None:
         return None
+    digest = hashlib.sha256()
+    _digest_value(digest, virtual_sites.virtual_sites)
     return {
+        "sha256": digest.hexdigest(),
         "n_total_atoms": int(virtual_sites.n_total_atoms),
         "n_virtual_sites": int(virtual_sites.n_virtual_sites),
     }

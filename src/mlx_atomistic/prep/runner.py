@@ -2705,13 +2705,17 @@ def simulation_from_prepared(
     unit_system = artifact.unit_system
     ke_scale = 1.0 if unit_system is None else unit_system.kinetic_energy_scale
     kb = 1.0 if unit_system is None else unit_system.boltzmann_constant
-    velocities = _initialize_system_velocities(
-        system,
-        masses,
-        temperature=temperature,
-        seed=seed,
-        kinetic_energy_scale=ke_scale,
-        boltzmann_constant=kb,
+    velocities = (
+        _initialize_system_velocities(
+            system,
+            masses,
+            temperature=temperature,
+            seed=seed,
+            kinetic_energy_scale=ke_scale,
+            boltzmann_constant=kb,
+        )
+        if rescale_initial_velocities
+        else np.asarray(system.velocities, dtype=np.float32)
     )
     velocities = _project_and_rescale_velocities(
         velocities,
