@@ -25,7 +25,10 @@ from mlx_atomistic.dft.plane_wave import PlaneWaveBasis
 from mlx_atomistic.dft.pseudopotentials import PseudopotentialData
 
 if TYPE_CHECKING:
-    from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
+    from mlx_atomistic.dft._periodic_state import (
+        PeriodicSCFContinuation,
+        _PeriodicSCFContinuationState,
+    )
 
 
 _ANGSTROM_TO_BOHR = 1.8897261254578281
@@ -857,7 +860,8 @@ class PeriodicSCFResult:
 
     ``total_energy`` is the variational free energy when smearing is active and
     the internal energy otherwise. ``internal_energy`` always excludes the
-    electronic entropy correction.
+    electronic entropy correction. ``continuation`` holds a process-local
+    next-iteration handle when ``status`` is ``paused``.
     """
 
     converged: bool
@@ -907,6 +911,11 @@ class PeriodicSCFResult:
         compare=False,
     )
     _artifact_calculation_fingerprint: str | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    continuation: PeriodicSCFContinuation | None = field(
         default=None,
         repr=False,
         compare=False,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 import mlx.core as mx
 
@@ -48,7 +49,14 @@ from mlx_atomistic.dft._periodic_models import (
 from mlx_atomistic.dft._periodic_models import (
     _eigensolve_provenance as _periodic_eigensolve_provenance,
 )
-from mlx_atomistic.dft._periodic_scf_engine import _run_periodic_scf_controlled
+from mlx_atomistic.dft._periodic_scf_engine import (
+    _PeriodicSCFPause,
+    _run_periodic_scf_controlled,
+)
+from mlx_atomistic.dft._periodic_state import (
+    PeriodicSCFContinuation as PeriodicSCFContinuation,
+)
+from mlx_atomistic.dft._periodic_state import _PeriodicSCFContinuationState
 from mlx_atomistic.dft._runtime_observer import RuntimeObserver
 from mlx_atomistic.dft.kpoints import BandPath, KPointMesh
 from mlx_atomistic.dft.periodic_observables import (
@@ -80,6 +88,9 @@ def run_periodic_scf(
     initial_density: mx.array | None = None,
     initial_coefficients: Sequence[mx.array] | None = None,
     observer: RuntimeObserver | None = None,
+    pause_after_iteration: int | None = None,
+    continue_from: PeriodicSCFContinuation | None = None,
+    continuation_max_array_bytes: int | None = None,
 ) -> PeriodicSCFResult:
     """Run weighted self-consistent periodic plane-wave DFT.
 
@@ -95,12 +106,93 @@ def run_periodic_scf(
         initial_density: Optional starting density on the FFT grid.
         initial_coefficients: Optional orbital stack per k-point.
         observer: Optional progress, synchronized timing, and work observer.
+        pause_after_iteration: Accepted, unconverged iteration at which to pause.
+            The iteration must precede the configured limit and follow any
+            continued iteration. A paused production PBE result contains a
+            continuation handle.
+        continue_from: Same-process handle returned by a paused run. Requires the
+            same calculation inputs and excludes initial density and orbitals.
+        continuation_max_array_bytes: Optional positive limit on array storage
+            owned by a new handle. Requires ``pause_after_iteration``.
 
     Returns:
         Periodic SCF result with complete weighted k-point diagnostics.
+
+    Raises:
+        TypeError: If a continuation handle has the wrong type.
+        ValueError: If continuation inputs differ or the pause boundary is unavailable.
+        MemoryError: If the requested snapshot would exceed its array storage limit.
     """
 
-    return _run_periodic_scf_controlled(
+    if continuation_max_array_bytes is not None and (
+        pause_after_iteration is None
+        or type(continuation_max_array_bytes) is not int
+        or continuation_max_array_bytes <= 0
+    ):
+        msg = "continuation_max_array_bytes must be a positive integer and requires a pause"
+        raise ValueError(msg)
+
+    resume_state = None
+    pause = None
+    captured = None
+    if pause_after_iteration is not None or continue_from is not None:
+        from mlx_atomistic.dft._periodic_artifact_contracts import (
+            _calculation_fingerprint,
+            periodic_scf_calculation_contract,
+        )
+
+        config = PeriodicSCFConfig() if config is None else config
+        if pause_after_iteration is not None and (
+            type(pause_after_iteration) is not int
+            or not 0 < pause_after_iteration < config.max_iterations
+        ):
+            msg = "pause_after_iteration must be a positive integer before the SCF iteration limit"
+            raise ValueError(msg)
+        if continue_from is not None:
+            if type(continue_from) is not PeriodicSCFContinuation:
+                msg = "continue_from must be a PeriodicSCFContinuation handle"
+                raise TypeError(msg)
+            if initial_density is not None or initial_coefficients is not None:
+                msg = "periodic SCF continuation cannot also use fresh initial guesses"
+                raise ValueError(msg)
+            continue_from._require_same_process()
+            if (
+                pause_after_iteration is not None
+                and pause_after_iteration <= continue_from.completed_iteration
+            ):
+                msg = "pause_after_iteration must follow the continued iteration"
+                raise ValueError(msg)
+
+        def calculation_fingerprint() -> str:
+            calculation = periodic_scf_calculation_contract(
+                system,
+                cutoff_hartree=cutoff_hartree,
+                kpoint_mesh=kpoint_mesh,
+                n_bands=n_bands,
+                config=config,
+                xc_functional=xc_functional,
+            )
+            return _calculation_fingerprint(calculation)
+
+        fingerprint = calculation_fingerprint()
+        if continue_from is not None:
+            if continue_from.calculation_fingerprint != fingerprint:
+                msg = "periodic SCF continuation calculation identity does not match the request"
+                raise ValueError(msg)
+            state = continue_from._state
+            resume_state = replace(state, lineage=(*state.lineage, continue_from.provenance_id))
+
+        def capture(state: _PeriodicSCFContinuationState) -> None:
+            nonlocal captured
+            if calculation_fingerprint() != fingerprint:
+                msg = "periodic SCF calculation identity changed before the pause boundary"
+                raise ValueError(msg)
+            captured = PeriodicSCFContinuation._capture(state, fingerprint)
+
+        if pause_after_iteration is not None:
+            pause = _PeriodicSCFPause(pause_after_iteration, continuation_max_array_bytes, capture)
+
+    result = _run_periodic_scf_controlled(
         system,
         cutoff_hartree=cutoff_hartree,
         kpoint_mesh=kpoint_mesh,
@@ -110,7 +202,15 @@ def run_periodic_scf(
         initial_density=initial_density,
         initial_coefficients=initial_coefficients,
         observer=observer,
+        resume_state=resume_state,
+        pause=pause,
     )
+    if pause is None:
+        return result
+    if captured is None:
+        msg = "SCF converged before a continuation could be captured at the requested boundary"
+        raise ValueError(msg)
+    return replace(result, continuation=captured)
 
 
 def _run_periodic_scf_fixed_topology(

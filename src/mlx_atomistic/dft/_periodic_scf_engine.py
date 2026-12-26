@@ -543,7 +543,7 @@ class _PeriodicSCFProgress:
         tuple[PeriodicKPointResult, ...],
     ] | None = None
     converged: bool = False
-    stopped_for_checkpoint: bool = False
+    stopped_at_boundary: bool = False
     final_checkpoint_state: _PeriodicSCFContinuationState | None = None
     density_residual: float = float("inf")
     energy_delta: float | None = None
@@ -581,8 +581,15 @@ class _PeriodicSCFIterationResult:
     eigen_residuals_directly_validated: bool
 
 
+@dataclass(frozen=True)
+class _PeriodicSCFPause:
+    iteration: int
+    max_array_bytes: int | None
+    capture: Callable[[_PeriodicSCFContinuationState], None]
+
+
 class _PeriodicSCFController:
-    """Own setup, iteration transitions, checkpoints, and finalization."""
+    """Own setup, iteration transitions, continuation, and finalization."""
 
     def __init__(
         self,
@@ -591,11 +598,13 @@ class _PeriodicSCFController:
         *,
         checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None,
         checkpoint_iteration: int | None,
+        pause: _PeriodicSCFPause | None,
     ) -> None:
         self.setup = setup
         self.progress = progress
         self.checkpoint_callback = checkpoint_callback
         self.checkpoint_iteration = checkpoint_iteration
+        self.pause = pause
 
     @classmethod
     def create(
@@ -615,6 +624,7 @@ class _PeriodicSCFController:
         resume_state: _PeriodicSCFContinuationState | None,
         checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None,
         checkpoint_iteration: int | None,
+        pause: _PeriodicSCFPause | None,
     ) -> _PeriodicSCFController:
         scf_config = PeriodicSCFConfig() if config is None else config
         compact_policy = scf_config._compact_batch_policy()
@@ -937,6 +947,7 @@ class _PeriodicSCFController:
             progress,
             checkpoint_callback=checkpoint_callback,
             checkpoint_iteration=checkpoint_iteration,
+            pause=pause,
         )
 
     @staticmethod
@@ -1100,8 +1111,8 @@ class _PeriodicSCFController:
             if self._accept_converged(iteration, outcome):
                 break
             self._advance_unconverged(outcome)
-            if self._checkpoint(iteration):
-                self.progress.stopped_for_checkpoint = True
+            if self._stop_at_boundary(iteration):
+                self.progress.stopped_at_boundary = True
                 break
         self.progress.timings["total"] = (perf_counter() - total_start) * 1000.0
         return self._finalize(iteration)
@@ -1960,7 +1971,11 @@ class _PeriodicSCFController:
             self.progress.spin_densities = (up, down)
             self.progress.density = total
 
-    def _checkpoint(self, iteration: int) -> bool:
+    def _stop_at_boundary(self, iteration: int) -> bool:
+        pause = self.pause
+        if pause is not None and iteration == pause.iteration:
+            pause.capture(self._capture_boundary(iteration, max_array_bytes=pause.max_array_bytes))
+            return True
         if self.checkpoint_callback is None or (
             self.checkpoint_iteration is not None and self.checkpoint_iteration != iteration
         ):
@@ -1975,25 +1990,7 @@ class _PeriodicSCFController:
             )
         try:
             with observed_phase(observer, "persistence"):
-                spin_owned = self.progress.final_spin_owned_results
-                checkpoint_state = _periodic_resume._continuation_state_from_boundary(
-                    completed_iteration=iteration,
-                    density=self.progress.density,
-                    owned_results=(
-                        self.progress.final_owned_results
-                        if spin_owned is None
-                        else spin_owned[0]
-                    ),
-                    previous_energy=float(self.progress.energy_terms["total"]),
-                    energy_by_term=self.progress.energy_terms,
-                    history=self.progress.history,
-                    mixer=self.setup.mixer,
-                    ownership=self.setup.ownership,
-                    lineage=self.progress.lineage,
-                    spin_densities=self.progress.spin_densities,
-                    down_owned_results=() if spin_owned is None else spin_owned[1],
-                    magnetization_mixer=self.setup.magnetization_mixer,
-                )
+                checkpoint_state = self._capture_boundary(iteration)
                 self.progress.final_checkpoint_state = checkpoint_state
                 stop_after_checkpoint = bool(self.checkpoint_callback(checkpoint_state))
         except Exception as error:
@@ -2014,6 +2011,31 @@ class _PeriodicSCFController:
                 resume_eligible=True,
             )
         return stop_after_checkpoint
+
+    def _capture_boundary(
+        self,
+        iteration: int,
+        *,
+        max_array_bytes: int | None = None,
+    ) -> _PeriodicSCFContinuationState:
+        spin_owned = self.progress.final_spin_owned_results
+        return _periodic_resume._continuation_state_from_boundary(
+            completed_iteration=iteration,
+            density=self.progress.density,
+            owned_results=(
+                self.progress.final_owned_results if spin_owned is None else spin_owned[0]
+            ),
+            previous_energy=float(self.progress.energy_terms["total"]),
+            energy_by_term=self.progress.energy_terms,
+            history=self.progress.history,
+            mixer=self.setup.mixer,
+            ownership=self.setup.ownership,
+            lineage=self.progress.lineage,
+            spin_densities=self.progress.spin_densities,
+            down_owned_results=() if spin_owned is None else spin_owned[1],
+            magnetization_mixer=self.setup.magnetization_mixer,
+            max_array_bytes=max_array_bytes,
+        )
 
     def _finalize(self, iteration: int) -> PeriodicSCFResult:
         if self.progress.final_spin_owned_results is None:
@@ -2086,8 +2108,10 @@ class _PeriodicSCFController:
         timing_admission_status = (
             "ineligible_resumed_state"
             if self.setup.resumed
+            else "ineligible_paused"
+            if result_status == "paused"
             else "ineligible_checkpointed"
-            if self.progress.stopped_for_checkpoint
+            if result_status == "checkpointed"
             else "fresh"
         )
         result = PeriodicSCFResult(
@@ -2199,8 +2223,8 @@ class _PeriodicSCFController:
     def _result_status(self) -> str:
         if self.progress.converged:
             return "converged"
-        if self.progress.stopped_for_checkpoint:
-            return "checkpointed"
+        if self.progress.stopped_at_boundary:
+            return "paused" if self.pause is not None else "checkpointed"
         return "max_iterations"
 
 
@@ -2220,6 +2244,7 @@ def _run_periodic_scf_with_projector_cache(
     resume_state: _PeriodicSCFContinuationState | None = None,
     checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
     checkpoint_iteration: int | None = None,
+    pause: _PeriodicSCFPause | None = None,
 ) -> PeriodicSCFResult:
     """Run periodic SCF inside a caller-owned projector-cache lifetime."""
 
@@ -2238,6 +2263,7 @@ def _run_periodic_scf_with_projector_cache(
         resume_state=resume_state,
         checkpoint_callback=checkpoint_callback,
         checkpoint_iteration=checkpoint_iteration,
+        pause=pause,
     ).run()
 
 
@@ -2256,6 +2282,7 @@ def _run_periodic_scf_controlled(
     resume_state: _PeriodicSCFContinuationState | None = None,
     checkpoint_callback: Callable[[_PeriodicSCFContinuationState], bool] | None = None,
     checkpoint_iteration: int | None = None,
+    pause: _PeriodicSCFPause | None = None,
 ) -> PeriodicSCFResult:
     with _bounded_dft_allocator(), _ProjectorCache() as projector_cache:
         return _run_periodic_scf_with_projector_cache(
@@ -2273,4 +2300,5 @@ def _run_periodic_scf_controlled(
             resume_state=resume_state,
             checkpoint_callback=checkpoint_callback,
             checkpoint_iteration=checkpoint_iteration,
+            pause=pause,
         )
