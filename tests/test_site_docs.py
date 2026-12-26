@@ -1,82 +1,45 @@
-"""Regression checks for links between published documentation pages."""
+"""Source checks for guides and public API documentation."""
 
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest import TestCase
 
-from scripts.check_site_links import check_links
-from scripts.sync_site_docs import DOCS, _published_sources, _site_link
+import pytest
+
+from scripts import check_docs
+
+ROOT = Path(__file__).resolve().parents[1]
+GUIDE = ROOT / "docs" / "overview.md"
 
 
-class PublishedLinkTests(TestCase):
-    def test_published_guides_exclude_internal_plans(self):
-        for source, target in _published_sources().items():
-            self.assertTrue(source.is_relative_to(DOCS), str(source))
-            self.assertNotIn("roadmap", target.stem)
-            self.assertNotEqual(target.stem, "delivery-history")
+def test_guides_have_titles_and_resolvable_source_links():
+    guides = sorted((ROOT / "docs").rglob("*.md"))
+    assert GUIDE in guides
+    for source in guides:
+        assert "roadmap" not in source.stem and source.stem != "delivery-history"
+        assert not check_docs.guide_errors(source, source.read_text(encoding="utf-8"), ROOT)
 
-    def test_sibling_cross_section_and_index_urls(self):
-        published = _published_sources()
-        cases = [
-            (
-                "dft-production-core.md",
-                "dft-core-observables.md#density-of-states",
-                "/mlx-atomistic/dft/dft-core-observables/#density-of-states",
-            ),
-            (
-                "dft-geometry-optimization.md",
-                "dft-periodic-relaxation.md",
-                "/mlx-atomistic/dft/dft-periodic-relaxation/",
-            ),
-            (
-                "dft-production-core.md",
-                "dft-metallic-validation.md",
-                "/mlx-atomistic/dft/dft-metallic-validation/",
-            ),
-            (
-                "dft-production-core.md",
-                "dft-finite-displacement-phonons.md",
-                "/mlx-atomistic/dft/dft-finite-displacement-phonons/",
-            ),
-            (
-                "dft-production-core.md",
-                "dft-gth-transferability.md",
-                "/mlx-atomistic/dft/dft-gth-transferability/",
-            ),
-            (
-                "dft-production-core.md",
-                "dft-periodic-spin.md",
-                "/mlx-atomistic/dft/dft-periodic-spin/",
-            ),
-            ("dft-production-core.md", "benchmarks/README.md", "/mlx-atomistic/benchmarks/"),
-            ("benchmarks/README.md", "md-suite.md", "/mlx-atomistic/benchmarks/md-suite/"),
-        ]
-        for source, target, expected in cases:
-            with self.subTest(source=source, target=target):
-                source_path = (DOCS / source).resolve()
-                self.assertEqual(
-                    _site_link(
-                        target,
-                        source=source_path,
-                        site_target=published[source_path],
-                        published=published,
-                    ),
-                    expected,
-                )
 
-    def test_build_check_catches_markdown_and_nested_relative_links(self):
-        with TemporaryDirectory() as directory:
-            dist = Path(directory)
-            page = dist / "dft" / "core" / "index.html"
-            page.parent.mkdir(parents=True)
-            target = dist / "dft" / "forces" / "index.html"
-            target.parent.mkdir(parents=True)
-            target.write_text("<h1>Forces</h1>")
-            page.write_text(
-                '<a href="./forces.md">broken file link</a>'
-                '<a href="./forces/">wrong nesting</a>'
-                '<a href="/mlx-atomistic/dft/forces/#next">valid published link</a>'
-                '<a href="https://github.com/org/repo/blob/main/README.md">source</a>'
-                '<a href="/">organization home</a>'
-            )
-            self.assertEqual(len(check_links(dist)), 2)
+def test_links_resolve_from_the_guide_without_a_generated_tree():
+    source = ROOT / "docs" / "benchmarks" / "README.md"
+    text = """# Benchmarks
+
+[Suite](./md-suite.md)
+[Guide](../units.md#units)
+[Source](../../src/mlx_atomistic/core.py)
+[Fragment](#benchmarks)
+[Web](https://appautomaton.com/mlx-atomistic/)
+"""
+    assert check_docs.guide_errors(source, text, ROOT) == []
+
+
+@pytest.mark.parametrize("heading", ["", "# ", "## Nested", "Missing heading"])
+def test_guide_requires_a_nonempty_title(heading):
+    errors = check_docs.guide_errors(GUIDE, f"{heading}\n# Later title", ROOT)
+    assert len(errors) == 1 and "docs/overview.md" in errors[0]
+
+
+def test_bad_destinations_report_the_source_and_original_target():
+    text = "# Guide\n[Missing](unknown.md#section) and [Escape](../../)"
+    assert check_docs.guide_errors(GUIDE, text, ROOT) == [
+        "docs/overview.md: broken relative link ../../",
+        "docs/overview.md: broken relative link unknown.md#section",
+    ]

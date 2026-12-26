@@ -117,5 +117,5 @@ retained or rejected decision. Record the result, boundary, source commit, and
 reproducer in the appropriate ledger first.
 
 The repository `.gitignore` already excludes `results/`, `outputs/`, common
-array and trajectory formats, Python caches, macOS metadata, and generated site
-content. Do not add redundant per-experiment ignore rules.
+array and trajectory formats, Python caches and macOS metadata. Do not add
+redundant per-experiment ignore rules.
