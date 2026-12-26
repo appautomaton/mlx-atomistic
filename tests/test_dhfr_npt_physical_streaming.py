@@ -828,7 +828,8 @@ def test_real_mlx_cpu_dense_vs_streaming_chunked_parity(tmp_path):
     # Dense single-shot run (sample_interval == diagnostic_interval == interval).
     dense = run_mlx(
         prepared,
-        out=tmp_path / "dense.npz",
+        retain_sampled_frames=True,
+        retain_diagnostics=True,
         steps=total_steps,
         **{
             **common,
@@ -844,43 +845,9 @@ def test_real_mlx_cpu_dense_vs_streaming_chunked_parity(tmp_path):
     stream_dir.mkdir()
     observed_frame_counts: list[int] = []
 
-    def real_chunk(
-        *,
-        prepared,
-        workload,
-        steps,
-        sample_interval,
-        diagnostic_interval,
-        checkpoint_out,
-        resume_checkpoint,
-        reporter,
-    ):
-        result = run_mlx(
-            prepared,
-            out=None,
-            checkpoint_out=checkpoint_out,
-            resume_checkpoint=resume_checkpoint,
-            protocol_overrides=common["protocol_overrides"],
-            steps=steps,
-            sample_interval=sample_interval,
-            diagnostic_interval=diagnostic_interval,
-            dt=float(workload["dt_ps"]),
-            temperature=float(workload["temperature_K"]),
-            friction=float(workload["friction_per_ps"]),
-            seed=int(workload["seeds"][0]),
-            pressure_atm=float(workload["pressure_atm"]),
-            barostat_interval=int(workload["barostat"]["interval"]),
-            barostat_mode="anisotropic",
-            barostat_axes=tuple(workload["barostat"]["axes"]),
-            barostat_max_log_volume_scale=float(workload["barostat"]["max_log_volume_scale"]),
-            restraint_k=0.0,
-            require_production=True,
-            minimize_steps=0,
-            equilibration_steps=0,
-            constraint_max_iterations=int(workload["constraint_max_iterations"]),
-            eager_nonbonded_pair_limit=0,
-            reporters=(reporter,),
-        )
+    def real_chunk(**kwargs):
+        result = physical._run_mlx_stream_chunk(**kwargs)
+        assert len(result.diagnostic_steps) == 1
         observed_frame_counts.append(int(np.asarray(result.sampled_positions).shape[0]))
         return result
 

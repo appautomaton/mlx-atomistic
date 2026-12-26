@@ -4988,11 +4988,13 @@ def _simulate_nvt(
                 runtime_sync=runtime_sync,
             )
         if current_step % config.evaluation_interval == 0 or local_step == config.steps:
-            thermostat_eval_values = (
-                (nh_chain_position, nh_chain_velocity)
-                if isinstance(thermostat, NoseHooverThermostat)
-                else ((key,) if key is not None else ())
-            )
+            if isinstance(thermostat, NoseHooverThermostat):
+                thermostat_eval_values = (nh_chain_position, nh_chain_velocity)
+            elif key is not None and (segment_carry is not None or local_step < config.steps):
+                # Bound the lazy key chain only while another step or segment can use it.
+                thermostat_eval_values = (key,)
+            else:
+                thermostat_eval_values = ()
             extra_eval_values = (*thermostat_eval_values, *pending_diagnostic_eval)
             if diagnostic_step and energy_by_term is not None:
                 _eval_step_state(
@@ -5023,7 +5025,8 @@ def _simulate_nvt(
             pending_diagnostic_eval.clear()
 
     if segment_carry is not None:
-        if key is not None:
+        # Nonempty runs already evaluate the key at the final step or compiled block.
+        if config.steps == 0 and key is not None:
             mx.eval(key)
         segment_carry.prng_key = key
         segment_carry.rng_step_offset = (
