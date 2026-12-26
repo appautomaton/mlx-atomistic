@@ -25,6 +25,7 @@ from mlx_atomistic._session.carry import (
     _validate_checkpoint_force_terms,
 )
 from mlx_atomistic._session.memory import SessionMemory
+from mlx_atomistic._session.npz import needs_cell_history
 from mlx_atomistic._session.observation import BoundedDiagnosticSummary
 from mlx_atomistic._session.retention import (
     BoundedFrameStore,
@@ -43,7 +44,7 @@ from mlx_atomistic._session.sinks import (
 from mlx_atomistic.constraints import DistanceConstraints
 from mlx_atomistic.core import Cell
 from mlx_atomistic.force_evaluation import ForceTerm
-from mlx_atomistic.io import SimulationCheckpoint
+from mlx_atomistic.io import SimulationCheckpoint, _cell_payload
 from mlx_atomistic.md import (
     Barostat,
     LangevinThermostat,
@@ -281,6 +282,10 @@ class Simulation:
             n_atoms=self._carry.n_atoms,
             policy=self._retention,
             store_cells=self._carry.cell is not None,
+            fixed_cell=(
+                None if isinstance(carry, NPTHotCarry) or self._retention.mode == "none"
+                else carry.cell
+            ),
         )
         self._diagnostics = BoundedDiagnosticSummary(
             max_records=self._retention.max_diagnostic_records,
@@ -766,7 +771,21 @@ class Simulation:
             cell: New periodic `Cell`, or ``None``.
         """
 
+        if self._retention.mode == "none" or isinstance(self._carry, NPTHotCarry):
+            self._carry.set_cell(cell)
+            return
+        replacement = None
+        if (self.cell is None) != (cell is None):
+            if self._frames.retained_count:
+                raise ValueError("clear retained frames before changing periodicity")
+            replacement = BoundedFrameStore(
+                n_atoms=self._carry.n_atoms, policy=self._retention, fixed_cell=cell
+            )
+        elif cell is not self.cell:
+            self._frames.prepare_cell_change()
         self._carry.set_cell(cell)
+        if replacement is not None:
+            self._frames = replacement
 
     def set_force_terms(self, force_terms: ForceTerm | Sequence[ForceTerm]) -> None:
         """Replace force terms (for example restraint changes) and invalidate cached forces.
@@ -1063,7 +1082,9 @@ class Simulation:
                 self._carry.neighbor_manager is not None
                 and self._carry.neighbor_manager.reference_positions is not None
             ),
-            variable_cell=self._frames.store_cells and self._frames.has_nonzero_cells(),
+            variable_cell=(
+                normalized == "npz" and needs_cell_history(self._frames, _cell_payload(self.cell))
+            ),
             metadata_bytes=meta_bytes,
         )
 

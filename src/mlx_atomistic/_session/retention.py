@@ -13,6 +13,7 @@ from mlx_atomistic.md import ReporterEvent
 
 RetentionMode = Literal["none", "strict", "ring", "decimate"]
 
+_CELL_BYTES = 3 * 3 * 4
 _DCD_FIXED_HEADER_BYTES = 84 + 8 + (4 + 80 + 8) + (4 + 8)
 _DCD_UNIT_CELL_RECORD_BYTES = 48 + 8
 _NPZ_ENTRY_ZIP_OVERHEAD_BYTES = 256
@@ -210,7 +211,7 @@ def frame_record_bytes(
 
     atoms = _validate_positive_int(n_atoms, "n_atoms")
     coord_bytes = atoms * 3 * 4 * (2 if retain_velocities else 1)
-    cell_bytes = 9 * 4 if store_cells else 0
+    cell_bytes = _CELL_BYTES if store_cells else 0
     axis_bytes = 8 + 8  # step (int64) + time (float64)
     return coord_bytes + cell_bytes + axis_bytes
 
@@ -384,7 +385,7 @@ class _FrameChunk:
         while start < kept:
             stop = min(2 * start, kept)
             for values in (self.positions, self.velocities, self.cells, self.steps, self.times):
-                if values is not None:
+                if values is not None and values.flags.writeable:
                     values[start:stop] = values[2 * start : 2 * stop : 2]
             start = stop
         self.count = kept
@@ -407,10 +408,13 @@ class BoundedFrameStore:
         n_atoms: int,
         policy: RetentionPolicy,
         store_cells: bool = False,
+        fixed_cell: Cell | None = None,
     ) -> None:
         self._n_atoms = _validate_positive_int(n_atoms, "n_atoms")
         self._policy = policy
-        self._store_cells = bool(store_cells)
+        self._store_cells = bool(store_cells or fixed_cell is not None)
+        # Reserve space for a future box change, but use one matrix until then.
+        self._fixed_cell = fixed_cell
         self._per_frame_bytes = frame_record_bytes(
             self._n_atoms,
             retain_velocities=policy.retain_velocities,
@@ -485,7 +489,8 @@ class BoundedFrameStore:
     def allocated_bytes(self) -> int:
         """Currently allocated host NumPy storage bytes (never exceeds ``max_bytes``)."""
 
-        return self._allocated_capacity * self._per_frame_bytes
+        size = self._per_frame_bytes - (_CELL_BYTES if self._fixed_cell is not None else 0)
+        return self._allocated_capacity * size
 
     @property
     def store_cells(self) -> bool:
@@ -493,7 +498,24 @@ class BoundedFrameStore:
 
         return self._store_cells
 
+    def prepare_cell_change(self) -> None:
+        """Materialize earlier cells only when the caller actually changes a fixed box."""
+        if self._fixed_cell is None:
+            return
+        chunks = self._strict_chunks if self._fixed_chunk is None else [self._fixed_chunk]
+        for chunk in chunks:
+            if chunk.cells is not None:
+                cells = np.empty_like(chunk.cells, order="C")
+                cells[: chunk.count] = chunk.cells[: chunk.count]
+                chunk.cells = cells
+        self._fixed_cell = None
+
     def _allocate_chunk(self, cap: int) -> _FrameChunk:
+        cells = None
+        if self._fixed_cell is not None:
+            cells = np.broadcast_to(np.asarray(self._fixed_cell.matrix), (cap, 3, 3))
+        elif self._store_cells:
+            cells = np.empty((cap, 3, 3), dtype=np.float32)
         return _FrameChunk(
             positions=np.empty((cap, self._n_atoms, 3), dtype=np.float32),
             velocities=(
@@ -501,7 +523,7 @@ class BoundedFrameStore:
                 if self._policy.retain_velocities
                 else None
             ),
-            cells=(np.empty((cap, 3, 3), dtype=np.float32) if self._store_cells else None),
+            cells=cells,
             steps=np.empty((cap,), dtype=np.int64),
             times=np.empty((cap,), dtype=np.float64),
             count=0,
@@ -589,7 +611,7 @@ class BoundedFrameStore:
                 raise ValueError(msg)
         cell_np = (
             None
-            if not self._store_cells
+            if not self._store_cells or self._fixed_cell is not None
             else (
                 np.zeros((3, 3), dtype=np.float32)
                 if cell is None
@@ -752,6 +774,8 @@ class BoundedFrameStore:
             return None
         if self._count == 0:
             return np.empty((0, 3, 3), dtype=np.float32)
+        if self._fixed_cell is not None:
+            return np.broadcast_to(np.asarray(self._fixed_cell.matrix), (self._count, 3, 3))
         chunks = [cells for _, _, cells, _, _ in self.iter_chunk_views() if cells is not None]
         if len(chunks) == 1:
             return chunks[0].copy()

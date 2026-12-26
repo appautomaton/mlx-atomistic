@@ -220,7 +220,7 @@ def _cell_history_payload(result, cell: Cell | None) -> np.ndarray:
     matrix = _cell_matrix_payload(cell)
     if matrix is None:
         return np.asarray([], dtype=np.float32)
-    return np.broadcast_to(matrix, (sampled_count, 3, 3)).copy()
+    return np.broadcast_to(matrix, (sampled_count, 3, 3))
 
 
 def _load_cell_history(
@@ -247,7 +247,7 @@ def _load_cell_history(
     if matrix.shape != (3, 3):
         msg = "stored trajectory cell must have shape (3,) or (3, 3)"
         raise ValueError(msg)
-    return np.broadcast_to(matrix, (sampled_count, 3, 3)).copy()
+    return np.broadcast_to(matrix, (sampled_count, 3, 3))
 
 
 def read_xyz(path: str | Path) -> tuple[tuple[str, ...], np.ndarray, str]:

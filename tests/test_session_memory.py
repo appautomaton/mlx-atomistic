@@ -86,8 +86,9 @@ def test_budget_rejects_before_allocating_or_advancing_and_counts_simultaneous_m
     assert sim.memory_usage()["sampled_peak_bytes"] == 190
     sim.run(5, max_working_set_bytes=170 + 4 * size)
     usage = sim.memory_usage()
-    assert usage["total_bytes"] == 170 + 4 * size
-    assert usage["frame_bytes"] == 4 * size
+    # Admission reserves a possible box change. The unchanged box is still one view.
+    assert usage["total_bytes"] == 170 + 4 * (size - 36)
+    assert usage["frame_bytes"] == 4 * (size - 36)
 
 
 def test_budget_stops_only_at_committed_boundary_and_can_resume(monkeypatch):
@@ -163,3 +164,31 @@ def test_metal_budget_uses_real_counters_and_restores_the_enclosing_cache(monkey
             assert mx.set_cache_limit(sentinel) == sentinel
     finally:
         mx.set_cache_limit(previous)
+
+
+@pytest.mark.parametrize(
+    "policy", [RetentionPolicy.ring, RetentionPolicy.strict, RetentionPolicy.decimate]
+)
+def test_fixed_boxes_stay_broadcast_until_the_user_changes_the_cell(policy):
+    import io
+
+    from mlx_atomistic.io import load_npz_trajectory
+
+    sim = _session(policy=policy(max_bytes=4 * frame_record_bytes(3, store_cells=True)))
+    sim.run(6)
+    assert sim.frames.cells().strides[0] == 0
+    stream = io.BytesIO()
+    sim.export(stream, fmt="npz")
+    stream.seek(0)
+    assert load_npz_trajectory(stream).cell_history.strides[0] == 0
+    sim.set_cell(Cell.cubic(11.0))
+    sim.run(5)
+    np.testing.assert_array_equal(sim.frames.cells()[:, 0, 0], [10, 10, 11])
+    assert sim.frames.allocated_bytes <= sim.frames.policy.max_bytes
+    stream = io.BytesIO()
+    sim.export(stream, fmt="npz")
+    stream.seek(0)
+    np.testing.assert_array_equal(load_npz_trajectory(stream).cell_history, sim.frames.cells())
+    with pytest.raises(ValueError, match="changing periodicity"):
+        sim.set_cell(None)
+    assert sim.cell is not None

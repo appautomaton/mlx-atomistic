@@ -155,6 +155,11 @@ are kept independently. Set `max_diagnostic_records=0` to keep just the latest
 observation and aggregate statistics. A checkpoint restores integration state.
 A new session starts fresh histories and statistics.
 
+A fixed periodic cell is shared across frames as a read-only matrix view.
+Frame admission reserves room for per-frame cells in case you change the
+box later. Clear retained frames before switching between periodic and
+nonperiodic systems so that all frames share the same box convention.
+
 For a boundary check, pass `max_working_set_bytes` to `sim.run`. It counts
 process-wide MLX active and cached bytes plus this session's projected NumPy
 frame allocation, including unused capacity. The first check precedes frame
