@@ -80,6 +80,10 @@ available. Resume with `sim.run(additional_steps)` on that object.
   restarting from the original inputs.
 - Keep handoffs in memory. Do not use a trajectory, temporary file or RAM
   disk to pass state. Use `sim.checkpoint()` for an in-memory restart point.
+- For live sample analysis in another trusted local process, use the opt-in
+  [shared trajectory reader](docs/md-shared-memory.md). Budget the whole
+  segment and finish every lease before reuse. Readers observe samples, and
+  the original process retains the integrator and its random streams.
 - Default to no frame history. If history is needed, select a bounded
   retention policy before advancing. Only export requested artifacts. Report
   the estimated size and retained range first, and enforce any byte limit.

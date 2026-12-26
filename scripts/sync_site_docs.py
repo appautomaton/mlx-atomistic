@@ -25,6 +25,7 @@ NARRATIVE_TARGETS = {
     "metal-interaction-engine.md": "mm/metal-interaction-engine.md",
     "molecular-mechanics.md": "mm/molecular-mechanics.md",
     "production-md.md": "mm/production-md.md",
+    "md-shared-memory.md": "mm/md-shared-memory.md",
     "real-mm-core.md": "mm/real-mm-core.md",
     "dft-core-observables.md": "dft/dft-core-observables.md",
     "dft-finite-displacement-phonons.md": "dft/dft-finite-displacement-phonons.md",
