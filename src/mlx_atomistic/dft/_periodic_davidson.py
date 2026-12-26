@@ -15,6 +15,7 @@ from mlx_atomistic.dft._compact import (
     _remap_initial_coefficients,
     _require_layout,
 )
+from mlx_atomistic.dft._memory import _bounded_dft_allocator
 from mlx_atomistic.dft._periodic_davidson_context import _FixedHamiltonianToken
 from mlx_atomistic.dft._periodic_davidson_scheduler import (
     _DavidsonApplicationTicket,
@@ -1898,6 +1899,7 @@ class _DavidsonEngine:
         return results
 
 
+@_bounded_dft_allocator()
 def solve_periodic_eigenproblem(
     operator: PeriodicKohnShamOperator,
     *,

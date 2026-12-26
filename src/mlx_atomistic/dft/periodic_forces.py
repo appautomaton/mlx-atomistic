@@ -281,8 +281,8 @@ def periodic_scf_forces(
     pseudopotential_format = _periodic_pseudopotential_format(
         system.pseudopotentials
     ).value
-    retained_cache = getattr(result, "_retained_projector_cache", None)
-    retained_operators = getattr(result, "_retained_nonlocal_operators", None)
+    retained_cache = result._retained_projector_cache
+    retained_operators = result._retained_nonlocal_operators
     use_retained = isinstance(retained_cache, _ProjectorCache) and not retained_cache._closed
     cache_context = (
         nullcontext(retained_cache) if use_retained else _ProjectorCache()

@@ -1481,9 +1481,16 @@ def test_scf_retains_projector_cache_for_forces_without_regeneration(monkeypatch
     cached_forces = periodic_scf_forces(system, result)
     assert generate_calls == 0
 
-    # Compare against an uncached force evaluation.
-    uncached_result = replace(result)
-    uncached_forces = periodic_scf_forces(system, uncached_result)
+    # Keeping the result for an equation-of-state sweep need not pin projectors.
+    before = result.to_dict()
+    assert replace(result)._retained_projector_cache is None
+    result.release_runtime_caches()
+    result.release_runtime_caches()
+    assert result.to_dict() == before
+    assert retained_cache.current_bytes == 0 and retained_cache._closed
+    assert result._retained_projector_cache is None
+    assert result._retained_nonlocal_operators is None
+    uncached_forces = periodic_scf_forces(system, result)
     assert generate_calls > 0
     np.testing.assert_allclose(
         np.asarray(cached_forces.forces),

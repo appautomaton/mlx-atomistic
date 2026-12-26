@@ -172,3 +172,23 @@ def test_bounded_dft_allocator_falls_back_to_max_buffer_and_sysconf(monkeypatch)
         int(0.80 * working_set),
         int(0.125 * working_set),
     )
+
+
+def test_nested_dft_operation_keeps_a_stricter_caller_budget(monkeypatch):
+    state = {"memory": 700, "cache": 0}
+
+    def setter(key):
+        def set_limit(value):
+            old, state[key] = state[key], value
+            return old
+
+        return set_limit
+
+    monkeypatch.setattr(_memory.mx, "default_device", lambda: "gpu")
+    monkeypatch.setattr(_memory.mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(_memory.mx, "set_memory_limit", setter("memory"))
+    monkeypatch.setattr(_memory.mx, "set_cache_limit", setter("cache"))
+    monkeypatch.setattr(_memory, "_effective_dft_allocator_limits", lambda: (900, 100))
+    with _memory._bounded_dft_allocator(), _memory._bounded_dft_allocator():
+        assert state == {"memory": 700, "cache": 0}
+    assert state == {"memory": 700, "cache": 0}

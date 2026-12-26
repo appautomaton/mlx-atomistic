@@ -102,6 +102,7 @@ def _mock_elastic_scf(
         ):
             integer_g[1, 0] = 2
         basis = SimpleNamespace(
+            cutoff_hartree=kwargs["cutoff_hartree"],
             active_integer_g=integer_g,
             active_count=integer_g.shape[0],
         )
@@ -118,7 +119,9 @@ def _mock_elastic_scf(
             kpoints=(
                 SimpleNamespace(
                     basis=basis,
-                    eigen=SimpleNamespace(_compact_coefficients=object()),
+                    reduced_kpoint=(0.0, 0.0, 0.0),
+                    weight=1.0,
+                    eigen=SimpleNamespace(_compact_coefficients=object(), eigenvalues=np.zeros(1)),
                 ),
             ),
             energy_by_term={"total": energy},
@@ -139,6 +142,7 @@ def _mock_volume_only_scf(monkeypatch, pressure):
         volume = float(system.grid.volume)
         energy = -pressure * volume
         basis = SimpleNamespace(
+            cutoff_hartree=_kwargs["cutoff_hartree"],
             active_integer_g=np.asarray(((0, 0, 0),), dtype=np.int32),
             active_count=1,
         )
@@ -154,7 +158,9 @@ def _mock_volume_only_scf(monkeypatch, pressure):
             kpoints=(
                 SimpleNamespace(
                     basis=basis,
-                    eigen=SimpleNamespace(_compact_coefficients=object()),
+                    reduced_kpoint=(0.0, 0.0, 0.0),
+                    weight=1.0,
+                    eigen=SimpleNamespace(_compact_coefficients=object(), eigenvalues=np.zeros(1)),
                 ),
             ),
             energy_by_term={"total": energy},
@@ -165,6 +171,79 @@ def _mock_volume_only_scf(monkeypatch, pressure):
 
     monkeypatch.setattr(module, "run_periodic_scf", run_scf)
     monkeypatch.setattr(module, "_run_periodic_scf_fixed_topology", run_scf)
+
+
+@pytest.mark.parametrize("entry", ["analytic", "finite_difference", "davidson"])
+def test_periodic_entry_guards_work_and_restores_allocator_on_failure(monkeypatch, entry):
+    from mlx_atomistic.dft import _memory, _periodic_davidson, periodic_stress
+
+    # Simulate only the allocator API. No actual device or global MLX limit changes.
+    limits = {"memory": 1000, "cache": 120}
+
+    def set_limit(name, value):
+        previous = limits[name]
+        limits[name] = value
+        return previous
+
+    monkeypatch.setattr(_memory, "_effective_dft_allocator_limits", lambda: (800, 100))
+    monkeypatch.setattr(
+        _memory,
+        "mx",
+        SimpleNamespace(
+            default_device=lambda: "gpu",
+            get_active_memory=lambda: 0,
+            set_memory_limit=lambda value: set_limit("memory", value),
+            set_cache_limit=lambda value: set_limit("cache", value),
+        ),
+    )
+
+    def fail_inside_guard(*args, **kwargs):
+        assert limits == {"memory": 800, "cache": 100}
+        raise RuntimeError("injected failure inside periodic operation")
+
+    with pytest.raises(RuntimeError, match="injected failure"):
+        if entry == "davidson":
+            monkeypatch.setattr(_periodic_davidson, "_initial_trial", fail_inside_guard)
+            operator = SimpleNamespace(observer=None, basis=SimpleNamespace(active_count=1))
+            _periodic_davidson.solve_periodic_eigenproblem(operator, n_bands=1)
+        else:
+            monkeypatch.setattr(periodic_stress, "run_periodic_scf", fail_inside_guard)
+            stress = (
+                periodic_analytic_stress
+                if entry == "analytic"
+                else periodic_finite_difference_stress
+            )
+            stress(_system(), cutoff_hartree=2.0, kpoint_mesh=_mesh())
+    assert limits == {"memory": 1000, "cache": 120}
+
+
+@pytest.mark.parametrize("stress", [periodic_analytic_stress, periodic_finite_difference_stress])
+def test_stress_rejects_mismatched_supplied_basis_before_computing(monkeypatch, stress):
+    import mlx_atomistic.dft.periodic_stress as module
+
+    system = _system()
+    calls = _mock_elastic_scf(monkeypatch, system, np.eye(3))
+    source = module.run_periodic_scf(system, cutoff_hartree=2.0)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("mismatched state reached a frozen calculation")
+
+    monkeypatch.setattr(module, "_evaluate_periodic_frozen_energy", unexpected)
+    controls = dict(cutoff_hartree=2.0, kpoint_mesh=_mesh(), n_bands=1)
+    other_mesh = KPointMesh([KPoint((0.25, 0.0, 0.0), coordinate_system="reduced")])
+    for override, error in (
+        ({"cutoff_hartree": 2.5}, "cutoff_hartree"),
+        ({"kpoint_mesh": other_mesh}, "k-point"),
+        ({"n_bands": 2}, "band count"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            stress(system, base_result=source, **(controls | override))
+    source.kpoints[0].weight = np.nextafter(1.0, 0.0)
+    module._validate_scf_state(system, source, label="base_result", **controls)
+    source.kpoints[0].weight = 0.5
+    with pytest.raises(ValueError, match="weights"):
+        stress(system, base_result=source, **controls)
+    assert calls == [None]
 
 
 def test_periodic_stress_modes_recover_compression_positive_elastic_oracle(monkeypatch):
@@ -314,7 +393,12 @@ def test_periodic_stress_config_fails_closed():
         PeriodicStressConfig(reuse_scf_state=1)  # type: ignore[arg-type]
 
 
-def test_frozen_variational_stress_uses_one_real_base_scf():
+def test_frozen_variational_stress_uses_one_real_base_scf(monkeypatch):
+    from mlx_atomistic.dft import (
+        PeriodicGTHNonlocalOperator,
+        _periodic_analytic_stress,
+        _periodic_frozen_energy,
+    )
     from mlx_atomistic.dft._periodic_analytic_stress import (
         _PeriodicAnalyticStressGraph,
     )
@@ -336,16 +420,36 @@ def test_frozen_variational_stress_uses_one_real_base_scf():
         config=PeriodicStressConfig(mode="isotropic"),
         scf_config=scf_config,
     )
-    analytic = periodic_analytic_stress(
-        system,
-        cutoff_hartree=2.0,
-        kpoint_mesh=mesh,
-        n_bands=2,
-        config=PeriodicStressConfig(mode="isotropic"),
-        scf_config=scf_config,
-        base_result=report.base_scf,
-    )
+    density_calls = []
+    density_from_kpoints = _periodic_frozen_energy._density_from_kpoints
 
+    def build_density(*args, **kwargs):
+        density_calls.append(1)
+        return density_from_kpoints(*args, **kwargs)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("base stress rebuilt an existing immutable input")
+
+    cache = report.base_scf._retained_projector_cache
+    assert cache is not None and cache.current_bytes > 0
+    retained_bytes = cache.current_bytes
+    with monkeypatch.context() as patch:
+        patch.setattr(_periodic_frozen_energy, "_density_from_kpoints", build_density)
+        patch.setattr(_periodic_analytic_stress, "_density_from_kpoints", unexpected)
+        patch.setattr(_periodic_analytic_stress, "periodic_ewald_energy", unexpected)
+        patch.setattr(PeriodicGTHNonlocalOperator, "_generate_flattened_projectors", unexpected)
+        analytic = periodic_analytic_stress(
+            system,
+            cutoff_hartree=2.0,
+            kpoint_mesh=mesh,
+            n_bands=2,
+            config=PeriodicStressConfig(mode="isotropic"),
+            scf_config=scf_config,
+            base_result=report.base_scf,
+        )
+
+    assert density_calls == [1]
+    assert cache.current_bytes == retained_bytes and not cache._closed
     assert np.isfinite(report.pressure)
     assert report.scf_evaluations == 1
     assert report.base_variational_energy_error is not None

@@ -8,6 +8,7 @@ from typing import Literal
 
 import numpy as np
 
+from mlx_atomistic.dft._memory import _bounded_dft_allocator
 from mlx_atomistic.dft._periodic_analytic_stress import (
     _evaluate_periodic_analytic_stress,
 )
@@ -262,6 +263,9 @@ def _validate_scf_state(
     system: PeriodicDFTSystem,
     result: PeriodicSCFResult,
     *,
+    cutoff_hartree: float,
+    kpoint_mesh: KPointMesh,
+    n_bands: int | None,
     label: str,
 ) -> None:
     if not isinstance(result, PeriodicSCFResult):
@@ -282,6 +286,24 @@ def _validate_scf_state(
         or result.system_fingerprint != system.fingerprint
     ):
         raise ValueError(f"{label} must be a converged finite state for the exact system")
+    # The system fingerprint identifies the geometry and Hamiltonian inputs.
+    # A different basis or mesh can still have exactly that fingerprint.
+    if n_bands is not None and (type(n_bands) is not int or n_bands < 1):
+        raise ValueError("n_bands must be a positive integer")
+    if len(result.kpoints) != len(kpoint_mesh.points):
+        raise ValueError(f"{label} k-point count does not match the requested mesh")
+    for point, expected in zip(result.kpoints, kpoint_mesh.points, strict=True):
+        if point.basis.cutoff_hartree != cutoff_hartree:
+            raise ValueError(f"{label} plane-wave cutoff does not match cutoff_hartree")
+        if (
+            expected.coordinate_system != "reduced"
+            or point.reduced_kpoint != expected.vector
+            # A reconstructed mesh normalizes weights a second time.
+            or not np.isclose(point.weight, expected.weight, rtol=8 * np.finfo(float).eps, atol=0)
+        ):
+            raise ValueError(f"{label} k-point coordinates or weights do not match the mesh")
+        if n_bands is not None and point.eigen.eigenvalues.shape != (n_bands,):
+            raise ValueError(f"{label} band count does not match n_bands")
 
 
 def _topology_matches(
@@ -295,6 +317,7 @@ def _topology_matches(
     )
 
 
+@_bounded_dft_allocator()
 def periodic_analytic_stress(
     system: PeriodicDFTSystem,
     *,
@@ -369,7 +392,14 @@ def periodic_analytic_stress(
             observer=observer,
         )
         scf_evaluations = 1
-    _validate_scf_state(system, base_result, label="base_result")
+    _validate_scf_state(
+        system,
+        base_result,
+        cutoff_hartree=cutoff_hartree,
+        kpoint_mesh=kpoint_mesh,
+        n_bands=n_bands,
+        label="base_result",
+    )
     frozen_reference = _evaluate_periodic_frozen_energy(
         system,
         base_result,
@@ -385,7 +415,7 @@ def periodic_analytic_stress(
         xc_functional=functional,
         mode=resolved.mode,
         variational_energy_tolerance=resolved.variational_energy_tolerance,
-        reference_energy=frozen_reference.total_energy,
+        frozen_reference=frozen_reference,
     )
     return PeriodicStressResult(
         stress=evaluation.stress,
@@ -402,6 +432,7 @@ def periodic_analytic_stress(
     )
 
 
+@_bounded_dft_allocator()
 def periodic_finite_difference_stress(
     system: PeriodicDFTSystem,
     *,
@@ -475,10 +506,17 @@ def periodic_finite_difference_stress(
             observer=observer,
         )
         scf_evaluations += 1
-    _validate_scf_state(system, base_result, label="base_result")
+    _validate_scf_state(
+        system,
+        base_result,
+        cutoff_hartree=cutoff_hartree,
+        kpoint_mesh=kpoint_mesh,
+        n_bands=n_bands,
+        label="base_result",
+    )
     base_variational_error = None
     if resolved.electronic_response == "frozen_variational":
-        frozen_base = _evaluate_periodic_frozen_energy(
+        frozen_base_energy = _evaluate_periodic_frozen_energy(
             system,
             base_result,
             cutoff_hartree=cutoff_hartree,
@@ -486,10 +524,8 @@ def periodic_finite_difference_stress(
             config=resolved_scf,
             xc_functional=xc_functional,
             observer=observer,
-        )
-        base_variational_error = abs(
-            frozen_base.total_energy - base_result.total_energy
-        )
+        ).total_energy
+        base_variational_error = abs(frozen_base_energy - base_result.total_energy)
         if base_variational_error > resolved.variational_energy_tolerance:
             raise ValueError(
                 "base frozen variational energy differs from the converged SCF by "
@@ -566,7 +602,14 @@ def periodic_finite_difference_stress(
             result = run_periodic_scf(strained, **scf_kwargs)
         scf_evaluations += 1
         continuation_uses += int(density_seed is not None)
-        _validate_scf_state(strained, result, label=f"{component}:{sign:+d}")
+        _validate_scf_state(
+            strained,
+            result,
+            cutoff_hartree=cutoff_hartree,
+            kpoint_mesh=kpoint_mesh,
+            n_bands=n_bands,
+            label=f"{component}:{sign:+d}",
+        )
         sample = PeriodicStressSample(
             component=component,
             level=level,

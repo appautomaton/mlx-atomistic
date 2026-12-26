@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import pi, sqrt
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import mlx.core as mx
 import numpy as np
@@ -51,6 +51,9 @@ from mlx_atomistic.dft.xc import (
     ExchangeCorrelationFunctional,
     _float64_grid_integral,
 )
+
+if TYPE_CHECKING:
+    from mlx_atomistic.dft._periodic_frozen_energy import _PeriodicFrozenEnergyResult
 
 _ENERGY_TERM_NAMES_GTH = (
     "kinetic",
@@ -413,6 +416,8 @@ class _PeriodicAnalyticStressGraph:
         system: PeriodicDFTSystem,
         result: PeriodicSCFResult,
         xc_functional: ExchangeCorrelationFunctional,
+        *,
+        frozen_reference: _PeriodicFrozenEnergyResult | None = None,
     ) -> None:
         self.functional = xc_functional
         self.base_volume = float(system.grid.volume)
@@ -420,16 +425,28 @@ class _PeriodicAnalyticStressGraph:
         self.pseudopotential_format = _periodic_pseudopotential_format(
             system.pseudopotentials
         )
-        density = _density_from_kpoints(
-            result.owned_kpoints,
-            occupation=2.0 if result.smearing_width_hartree is None else None,
-        )
-        density_count = _float64_grid_integral(density, system.grid.dv)
-        if not np.isfinite(density_count) or density_count <= 0.0:
-            raise ValueError("analytic stress orbital density is non-finite or empty")
-        self.base_density = (
-            density * (system.electron_count / density_count)
-        ).astype(mx.float32)
+        # Only the zero-strain orbital density and Ewald scalar are constant.
+        # The graph still differentiates density scaling and reconstructs
+        # strain-dependent projectors. The Ewald derivative is analytic.
+        if frozen_reference is not None:
+            self.base_density = frozen_reference.density
+            self.ewald_energy = frozen_reference.energy_by_term["ion_ewald"]
+        else:
+            density = _density_from_kpoints(
+                result.owned_kpoints,
+                occupation=2.0 if result.smearing_width_hartree is None else None,
+            )
+            density_count = _float64_grid_integral(density, system.grid.dv)
+            if not np.isfinite(density_count) or density_count <= 0.0:
+                raise ValueError("analytic stress orbital density is non-finite or empty")
+            self.base_density = (
+                density * (system.electron_count / density_count)
+            ).astype(mx.float32)
+            self.ewald_energy = periodic_ewald_energy(
+                system.charges,
+                system.positions,
+                system.grid.cell,
+            )
         self.base_density_g = mx.fft.fftn(self.base_density)
         mx.eval(self.base_density, self.base_density_g)
         reciprocal = ReciprocalGrid.from_real_space(system.grid)
@@ -539,11 +556,6 @@ class _PeriodicAnalyticStressGraph:
                 _upf_angular_blocks(pseudo)
                 for pseudo in self.species_pseudopotentials
             )
-        self.ewald_energy = periodic_ewald_energy(
-            system.charges,
-            system.positions,
-            system.grid.cell,
-        )
         self.entropy_correction = -(
             0.0
             if result.smearing_width_hartree is None
@@ -688,11 +700,13 @@ def _evaluate_periodic_analytic_stress(
     xc_functional: ExchangeCorrelationFunctional,
     mode: str,
     variational_energy_tolerance: float,
-    reference_energy: float,
+    frozen_reference: _PeriodicFrozenEnergyResult,
 ) -> _PeriodicAnalyticStressEvaluation:
     """Differentiate one converged fixed-topology periodic free energy."""
 
-    graph = _PeriodicAnalyticStressGraph(system, result, xc_functional)
+    graph = _PeriodicAnalyticStressGraph(
+        system, result, xc_functional, frozen_reference=frozen_reference
+    )
     zero = mx.zeros((3, 3), dtype=mx.float32)
 
     (grid_total, (local_term, hartree_term, xc_term)), grid_grad = mx.value_and_grad(
@@ -725,7 +739,7 @@ def _evaluate_periodic_analytic_stress(
         + graph.ewald_energy
         + graph.entropy_correction
     )
-    correction = float(reference_energy) - base_total
+    correction = float(frozen_reference.total_energy) - base_total
     correction_per_electron = abs(correction) / system.electron_count
     if correction_per_electron > _MAX_STATIONARY_CALIBRATION_HARTREE_PER_ELECTRON:
         raise ValueError(
